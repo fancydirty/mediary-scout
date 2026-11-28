@@ -21,6 +21,7 @@ import {
   createTmdbMetadataProvider,
   TMDB_DIRECT_BASE_URL,
   type TmdbAccess,
+  type ConnectedStorage,
   episodeCode,
   FakeResourceProvider,
   FakeStorageExecutor,
@@ -1467,6 +1468,22 @@ export async function getAssrtToken(
  *  for a tokenless user. The workers.dev URL still serves older releases. */
 export const DEFAULT_TMDB_PROXY_BASE_URL = "https://tmdb-proxy.mediaryscout.app";
 
+/** Default TMDB image proxy base URL for Virtual Emby artwork (posters + backdrops).
+ *  Routes through the author-hosted `workers/tmdb-proxy` `/img/t/p` binary passthrough so
+ *  mainland Emby players (Infuse / 网易爆米花 / Yamby / AfuseKt) load posters reliably
+ *  without hitting GFW-blocked `image.tmdb.org`. Override via `TMDB_IMAGE_BASE_URL` (full
+ *  image base) or `TMDB_PROXY_BASE_URL` (self-hosted worker origin). */
+export function getVirtualEmbyTmdbImageBaseUrl(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const explicit = env.TMDB_IMAGE_BASE_URL?.trim();
+  if (explicit) {
+    return explicit.replace(/\/+$/, "");
+  }
+  const proxyBase = (env.TMDB_PROXY_BASE_URL?.trim() || DEFAULT_TMDB_PROXY_BASE_URL).replace(/\/+$/, "");
+  return `${proxyBase}/img/t/p`;
+}
+
 /** Ordered TMDB access channels: user's own key (direct) → env token (direct) →
  *  the proxy Worker (always last, no token — the Worker injects the author's).
  *  Each HTTP call tries them in order; a dead user key falls through to the proxy. */
@@ -2626,6 +2643,27 @@ function extractStorageCredential(
   return { cookie, credential: null };
 }
 
+/** Build a fresh StorageExecutor for interactive playback URL resolution (`getDownloadUrl`).
+ *  Reuses the canonical credential extraction and token-refresh persister (Guangya / Tianyi)
+ *  while zeroing 115's acquisition pacing delay so clicking Play starts instantaneously. */
+export function createPlaybackExecutorForStorage(storage: ConnectedStorage): StorageExecutor {
+  const { cookie, credential } = extractStorageCredential(storage.provider, storage.payload);
+  const scopeCids = [storage.rootCid, storage.moviesCid, storage.tvCid, storage.animeCid].filter(
+    (cid): cid is string => Boolean(cid),
+  );
+  const brand = isRegisteredStorageProvider(storage.provider) ? getStorageBrand(storage.provider) : null;
+  return createExecutorForBrand({
+    provider: storage.provider,
+    cookie,
+    ...(credential !== null ? { credential } : {}),
+    scopeCids,
+    env: { ...process.env, MEDIA_TRACK_115_MIN_DELAY_MS: "1" },
+    ...(brand?.authKind === "token"
+      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
+      : {}),
+  });
+}
+
 /**
  * Provision a drive's media tree (Mediary Scout/{Movies,TV,Anime}) under the
  * account root and return the CIDs. Uses an UNRESTRICTED bootstrap executor — a
@@ -2972,6 +3010,7 @@ async function probeStorageConnection(
   if (provider === "tianyi") {
     const blob = (credential ?? {}) as {
       sessionKey?: string;
+      sessionSecret?: string;
       accessToken?: string;
       refreshToken?: string;
       familySessionKey?: string;
@@ -2983,6 +3022,7 @@ async function probeStorageConnection(
     // failing throws TianyiAuthError (caller freezes). rootCid unused.
     await new TianyiClient({
       sessionKey: blob.sessionKey ?? "",
+      ...(blob.sessionSecret === undefined ? {} : { sessionSecret: blob.sessionSecret }),
       accessToken: blob.accessToken ?? "",
       refreshToken: blob.refreshToken ?? "",
       ...(blob.familySessionKey === undefined ? {} : { familySessionKey: blob.familySessionKey }),
@@ -4106,6 +4146,7 @@ async function bindTianyiConnectedStorage(session: TianyiSession): Promise<{ pro
   // top-level blob on every renewal). familySessionKey rides along only when present.
   const credentialBlob: Record<string, unknown> = {
     sessionKey: session.sessionKey,
+    ...(session.sessionSecret ? { sessionSecret: session.sessionSecret } : {}),
     accessToken: session.accessToken,
     refreshToken: session.refreshToken,
     ...(session.familySessionKey ? { familySessionKey: session.familySessionKey } : {}),

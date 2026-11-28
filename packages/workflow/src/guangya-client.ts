@@ -1,5 +1,7 @@
 import { parseFiniteMetric } from "./domain.js";
 import { fetchWithTimeout } from "./fetch-with-timeout.js";
+import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
+import { assertSafeExternalHttpUrl } from "./safe-external-url.js";
 
 /**
  * 光鸭云盘 (GuangYaPan) HTTP client — the brand-3 analogue of Pan115CookieClient
@@ -357,6 +359,50 @@ export class GuangYaClient {
       return null;
     }
     return { totalBytes, usedBytes };
+  }
+
+  /** Resolve a direct CDN download URL for a 光鸭 file id (`POST /nd.bizuserres.s/v1/get_res_download_url`).
+   *  Rides `postAPI`, so expired access tokens auto-refresh once and persist via `onTokensRefreshed`. */
+  async getDownloadUrl(input: { fileId: string }): Promise<DriveDownloadLink> {
+    let data: unknown;
+    try {
+      data = await this.postAPI("/nd.bizuserres.s/v1/get_res_download_url", { fileId: input.fileId });
+    } catch (error) {
+      if (isGuangYaAuthError(error)) {
+        throw error;
+      }
+      if (
+        error instanceof Error &&
+        /文件不存在|不存在|已删除|not\s*found|deleted|\bcode=(?:143|203|204|404)\b/i.test(error.message)
+      ) {
+        throw new DriveFileNotFoundError("guangya", input.fileId, error.message);
+      }
+      throw error;
+    }
+    const rawUrl =
+      stringValue(recordValue(data, "signedURL")) ||
+      stringValue(recordValue(data, "signedUrl")) ||
+      stringValue(recordValue(data, "downloadUrl")) ||
+      stringValue(recordValue(data, "url"));
+    if (!rawUrl) {
+      throw new Error("GUANGYA_DOWNLOAD_FAILED: response missing signedURL/downloadUrl");
+    }
+    const url = assertSafeExternalHttpUrl(rawUrl, "GUANGYA_DOWNLOAD_FAILED");
+    const fileName = stringValue(recordValue(data, "fileName"));
+    const fileSize = numberValue(recordValue(data, "fileSize"));
+    const urlDurationSec = numberValue(recordValue(data, "urlDuration"));
+    const ttlMs =
+      Number.isFinite(urlDurationSec) && urlDurationSec > 0
+        ? Math.min(30 * 60 * 1000, Math.max(60 * 1000, Math.floor(urlDurationSec * 500)))
+        : 15 * 60 * 1000;
+    return {
+      url,
+      headers: {},
+      supportsRedirect: true,
+      ...(fileName ? { fileName } : {}),
+      ...(fileSize > 0 ? { fileSize } : {}),
+      ttlMs,
+    };
   }
 
   /**
