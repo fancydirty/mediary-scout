@@ -265,7 +265,8 @@ export function VirtualEmbyPanel({
                 <span className="panel-note" style={{ flex: 1 }}>
                   {formatBackfillMessage(backfill, unindexedSeasons, unindexedCountError)}
                 </span>
-                {(unindexedSeasons > 0 ||
+                {isOwner &&
+                (unindexedSeasons > 0 ||
                   unindexedCountError ||
                   backfill?.status === "running" ||
                   backfill?.status === "failed") ? (

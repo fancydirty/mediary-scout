@@ -373,13 +373,6 @@ export async function streamProxiedDownload(input: {
     if (clientRequestedEnd !== null) {
       firstChunkEnd = Math.min(firstChunkEnd, clientRequestedEnd);
     }
-    if (
-      input.link.fileSize !== undefined &&
-      Number.isSafeInteger(input.link.fileSize) &&
-      input.link.fileSize > clientStart
-    ) {
-      firstChunkEnd = Math.min(firstChunkEnd, input.link.fileSize - 1);
-    }
     initialUpstreamRange = `bytes=${clientStart}-${firstChunkEnd}`;
   }
 
@@ -586,7 +579,7 @@ export async function streamProxiedDownload(input: {
             ? parseContentRangeHeader(next.upstream.headers.get("content-range"))
             : null;
         const nextEtag = next.upstream.headers.get("etag")?.trim() || null;
-        const etagMismatch = expectedEtag !== null && nextEtag !== null && nextEtag !== expectedEtag;
+        const etagMismatch = expectedEtag !== nextEtag;
         const expectedSpan = chunkEnd - chunkStart + 1;
         const nextRawCl = next.upstream.headers.get("content-length");
         const nextLengthMismatch =

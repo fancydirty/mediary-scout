@@ -1685,10 +1685,14 @@ export interface VirtualEmbyBackfillActionResult {
 }
 
 /** Start asynchronous historical library indexing (`storageDirectoryId` -> `episode_copies`)
- *  for the current account so pre-existing media appears in Virtual Emby. */
+ *  for the current account so pre-existing media appears in Virtual Emby (owner-only). */
 export async function startVirtualEmbyBackfillAction(): Promise<VirtualEmbyBackfillActionResult> {
   assertNotDemo();
   try {
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { ok: false, message: "只有站主可以触发历史片源索引。" };
+    }
     const { after } = await import("next/server");
     const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const { startVirtualEmbyBackfill } = await import("../lib/virtual-emby-backfill-runner");

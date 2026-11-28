@@ -313,32 +313,51 @@ export async function startVirtualEmbyBackfill(
   };
   // Serialize fenced CAS writes so progress heartbeats and terminal writes never race each other.
   let writeChain: Promise<void> = Promise.resolve();
-  const fencePersist = (nextSnapshot: VirtualEmbyBackfillJobSnapshot): Promise<void> => {
+  const fencePersist = (
+    nextSnapshot: VirtualEmbyBackfillJobSnapshot,
+    opts?: { terminal?: boolean },
+  ): Promise<void> => {
     writeChain = writeChain.then(async () => {
       if (leaseLost) return;
       const nextJson = JSON.stringify(nextSnapshot);
       if (nextJson === lastOwnedJson) return;
-      try {
-        const ok = await repository.compareAndSetAccountSetting(
-          accountId,
-          BACKFILL_STATUS_SETTING_KEY,
-          lastOwnedJson,
-          nextJson,
-        );
-        if (ok) {
-          lastOwnedJson = nextJson;
-          if (jobs.get(accountId)?.leaseId === leaseId) {
-            jobs.set(accountId, nextSnapshot);
+      const maxAttempts = opts?.terminal ? 3 : 1;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        try {
+          const ok = await repository.compareAndSetAccountSetting(
+            accountId,
+            BACKFILL_STATUS_SETTING_KEY,
+            lastOwnedJson,
+            nextJson,
+          );
+          if (ok) {
+            lastOwnedJson = nextJson;
+            if (jobs.get(accountId)?.leaseId === leaseId) {
+              jobs.set(accountId, nextSnapshot);
+            }
+            return;
           }
-        } else {
           // Another worker took over the lease after a stall — abort immediately so we
           // never clobber the newer job's state.
           leaseLost = true;
           stopHeartbeat();
           scanAbort.abort(new Error("Backfill lease superseded by another worker"));
+          return;
+        } catch {
+          if (attempt + 1 < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+            continue;
+          }
+          // Exhausted terminal retries: still reflect terminal state in-memory so this process
+          // does not stay stuck reporting `running`; persisted lease recovers via stale TTL.
+          if (opts?.terminal && jobs.get(accountId)?.leaseId === leaseId) {
+            jobs.set(accountId, {
+              ...nextSnapshot,
+              status: "failed",
+              fatalError: nextSnapshot.fatalError ?? "同步状态持久化失败，请稍后刷新确认",
+            });
+          }
         }
-      } catch {
-        // Transient DB hiccup on a heartbeat; leave lastOwnedJson intact so next CAS retries cleanly.
       }
     });
     return writeChain;
@@ -405,7 +424,7 @@ export async function startVirtualEmbyBackfill(
         durationMs: result.durationMs,
         fatalError: result.cancelled ? "历史片源索引已被取消" : null,
       };
-      await fencePersist(finalSnapshot);
+      await fencePersist(finalSnapshot, { terminal: true });
     })
     .catch(async (error) => {
       stopHeartbeat();
@@ -420,7 +439,7 @@ export async function startVirtualEmbyBackfill(
         finishedAt,
         fatalError: error instanceof Error ? error.message : String(error),
       };
-      await fencePersist(failedSnapshot);
+      await fencePersist(failedSnapshot, { terminal: true });
     })
     .finally(() => {
       stopHeartbeat();
