@@ -23,6 +23,7 @@ const BACKFILL_STATUS_SETTING_KEY = "virtual_emby_backfill_status";
 const STALE_RUNNING_MS = 2 * 60 * 1000;
 const MAX_FUTURE_CLOCK_SKEW_MS = 60 * 1000;
 const PROGRESS_PERSIST_INTERVAL_MS = 1_500;
+const HEARTBEAT_INTERVAL_MS = 15_000;
 const VALID_STATUSES = new Set<VirtualEmbyBackfillJobSnapshot["status"]>([
   "idle",
   "running",
@@ -277,6 +278,13 @@ export async function startVirtualEmbyBackfill(
 
   const scanAbort = new AbortController();
   let leaseLost = false;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  const stopHeartbeat = () => {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  };
   // Serialize fenced CAS writes so progress heartbeats and terminal writes never race each other.
   let writeChain: Promise<void> = Promise.resolve();
   const fencePersist = (nextSnapshot: VirtualEmbyBackfillJobSnapshot): Promise<void> => {
@@ -300,6 +308,7 @@ export async function startVirtualEmbyBackfill(
           // Another worker took over the lease after a stall — abort immediately so we
           // never clobber the newer job's state.
           leaseLost = true;
+          stopHeartbeat();
           scanAbort.abort(new Error("Backfill lease superseded by another worker"));
         }
       } catch {
@@ -308,6 +317,23 @@ export async function startVirtualEmbyBackfill(
     });
     return writeChain;
   };
+
+  // Independent periodic heartbeat extends the lease even during a long single-folder listing.
+  heartbeatTimer = setInterval(() => {
+    if (leaseLost) {
+      stopHeartbeat();
+      return;
+    }
+    const current = jobs.get(accountId);
+    if (current?.leaseId === leaseId && current.status === "running") {
+      void fencePersist({ ...current, updatedAt: new Date().toISOString() });
+    } else {
+      stopHeartbeat();
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+  if (typeof heartbeatTimer.unref === "function") {
+    heartbeatTimer.unref();
+  }
 
   let lastPersistedMs = nowMs;
   void backfillVirtualEmbyCopies({
@@ -334,6 +360,7 @@ export async function startVirtualEmbyBackfill(
     },
   })
     .then(async (result) => {
+      stopHeartbeat();
       if (leaseLost) return;
       const finishedAt = new Date().toISOString();
       const finalSnapshot: VirtualEmbyBackfillJobSnapshot = {
@@ -355,6 +382,7 @@ export async function startVirtualEmbyBackfill(
       await fencePersist(finalSnapshot);
     })
     .catch(async (error) => {
+      stopHeartbeat();
       if (leaseLost) return;
       const finishedAt = new Date().toISOString();
       const current = jobs.get(accountId)?.leaseId === leaseId ? jobs.get(accountId)! : initial;

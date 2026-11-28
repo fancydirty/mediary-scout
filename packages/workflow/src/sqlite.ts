@@ -1499,7 +1499,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     if (expectedValue === null) {
       const res = this.db
         .prepare(
-          "INSERT OR IGNORE INTO account_settings (account_id, key, value) VALUES (?, ?, ?)",
+          "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO NOTHING",
         )
         .run(accountId, key, nextValue);
       return Number(res.changes ?? 0) === 1;
@@ -1946,8 +1946,9 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {
     if (copies.length === 0) return 0;
     const stmt = this.db.prepare(
-      "INSERT OR IGNORE INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?)",
+      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?) " +
+        "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO NOTHING",
     );
     let inserted = 0;
     const tx = this.db.transaction(() => {
