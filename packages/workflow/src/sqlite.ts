@@ -1487,6 +1487,28 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       .run(accountId, key, value);
   }
 
+  async compareAndSetAccountSetting(
+    accountId: string,
+    key: string,
+    expectedValue: string | null,
+    nextValue: string,
+  ): Promise<boolean> {
+    if (expectedValue === null) {
+      const res = this.db
+        .prepare(
+          "INSERT OR IGNORE INTO account_settings (account_id, key, value) VALUES (?, ?, ?)",
+        )
+        .run(accountId, key, nextValue);
+      return Number(res.changes ?? 0) === 1;
+    }
+    const res = this.db
+      .prepare(
+        "UPDATE account_settings SET value = ? WHERE account_id = ? AND key = ? AND value = ?",
+      )
+      .run(nextValue, accountId, key, expectedValue);
+    return Number(res.changes ?? 0) === 1;
+  }
+
   async setAccountSettingIfAbsent(accountId: string, key: string, value: string): Promise<string> {
     return this.db.transaction(() => {
       this.db

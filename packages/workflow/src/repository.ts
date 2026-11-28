@@ -410,6 +410,15 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   /** Per-account settings: LLM/TMDB/Prowlarr/PanSou/画质/语言/push, etc. */
   getAccountSetting(accountId: string, key: string): Promise<string | null>;
   setAccountSetting(accountId: string, key: string, value: string): Promise<void>;
+  /** Atomically compare-and-set an account setting. When `expectedValue === null`, inserts
+   *  ONLY if no row exists; otherwise updates ONLY if the stored value matches `expectedValue`.
+   *  Returns true iff this caller won the write. */
+  compareAndSetAccountSetting?(
+    accountId: string,
+    key: string,
+    expectedValue: string | null,
+    nextValue: string,
+  ): Promise<boolean>;
   /** One-shot idempotent migration: pin legacy tracked_seasons/workflow_runs rows
    *  whose connected_storage_id is null to their account's earliest (primary)
    *  drive. Accounts with no drive are skipped. Returns how many rows were filled. */
@@ -584,6 +593,25 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       this.accountSettings.set(accountId, bucket);
     }
     bucket.set(key, value);
+  }
+
+  async compareAndSetAccountSetting(
+    accountId: string,
+    key: string,
+    expectedValue: string | null,
+    nextValue: string,
+  ): Promise<boolean> {
+    let bucket = this.accountSettings.get(accountId);
+    const current = bucket?.get(key) ?? null;
+    if (current !== expectedValue) {
+      return false;
+    }
+    if (!bucket) {
+      bucket = new Map<string, string>();
+      this.accountSettings.set(accountId, bucket);
+    }
+    bucket.set(key, nextValue);
+    return true;
   }
 
   async setAccountSettingIfAbsent(accountId: string, key: string, value: string): Promise<string> {

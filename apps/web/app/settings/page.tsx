@@ -945,8 +945,12 @@ async function VirtualEmbySection() {
     isVirtualEmbyEnabled(repository),
     repository.getAccountById(accountId),
     loadVirtualEmbyPlayableCounts(repository, accountId, { allowProxyStreams: !isRemote }),
-    countUnindexedVirtualEmbySeasons(repository, accountId),
-    getVirtualEmbyBackfillStatus(accountId),
+    countUnindexedVirtualEmbySeasons(repository, accountId).catch(() => ({
+      unindexedSeasons: 0,
+      unindexedMovies: 0,
+      unindexedSeriesSeasons: 0,
+    })),
+    getVirtualEmbyBackfillStatus(accountId).catch(() => undefined),
   ]);
   const token = enabled ? await ensureVirtualEmbyToken(repository, accountId) : "";
   const initialServerUrl = `${resolveRequestOrigin(hdrs)}/emby`;

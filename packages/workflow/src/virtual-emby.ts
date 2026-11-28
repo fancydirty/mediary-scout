@@ -41,6 +41,8 @@ export const VIRTUAL_EMBY_SETTING_KEYS = {
   enabled: "virtual_emby_enabled",
   /** Instance-level stable 32-hex Emby ServerId. */
   serverId: "virtual_emby_server_id",
+  /** Instance-level 64-hex HMAC secret for stateless signed library cover tags. */
+  imageSecret: "virtual_emby_image_secret",
   /** Per-account 48-hex Emby AccessToken (stored in account_settings). */
   token: "virtual_emby_token",
 } as const;
@@ -85,6 +87,21 @@ export async function ensureVirtualEmbyServerId(
     return repo.setSettingIfAbsent(VIRTUAL_EMBY_SETTING_KEYS.serverId, generated);
   }
   await repo.setSetting(VIRTUAL_EMBY_SETTING_KEYS.serverId, generated);
+  return generated;
+}
+
+async function ensureVirtualEmbyImageSecret(
+  repo: Pick<WorkflowRepository, "getSetting" | "setSetting" | "setSettingIfAbsent">,
+): Promise<string> {
+  const existing = (await repo.getSetting(VIRTUAL_EMBY_SETTING_KEYS.imageSecret))?.trim();
+  if (existing && /^[0-9a-f]{64}$/i.test(existing)) {
+    return existing;
+  }
+  const generated = randomBytes(32).toString("hex");
+  if (repo.setSettingIfAbsent) {
+    return repo.setSettingIfAbsent(VIRTUAL_EMBY_SETTING_KEYS.imageSecret, generated);
+  }
+  await repo.setSetting(VIRTUAL_EMBY_SETTING_KEYS.imageSecret, generated);
   return generated;
 }
 
@@ -1072,55 +1089,51 @@ function buildUserDataDto(progress: PlaybackProgress | null, unplayedItemCount?:
   };
 }
 
-const LIBRARY_COVER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-const LIBRARY_COVER_CACHE_MAX_ENTRIES = 256;
+const SAFE_TMDB_IMAGE_PATH_RE = /^\/[A-Za-z0-9._-]+\.(?:jpg|jpeg|png|webp)$/i;
 
-const libraryCoverTagCache = new Map<string, { path: string; expiresAt: number }>();
-
-/** Mint a server-keyed, account-bound opaque cover tag for a library folder and register it
- *  in the bounded O(1) lookup map so unauthenticated image requests never scan the database
- *  or leak cross-account artwork. */
+/** Mint a stateless, self-contained, HMAC-authenticated cover tag for a library folder
+ *  so any web worker (including after restarts) can verify and redirect in O(1) without
+ *  process-local state or cross-account database scans. */
 function issueLibraryCoverTag(
   serverId: string,
-  accountId: string,
-  masterToken: string,
+  imageSecret: string,
   library: "movies" | "tv" | "anime",
   coverImagePath: string,
-  nowMs: number,
-): string {
-  const tag = createHmac("sha256", masterToken)
-    .update(`libcover:${serverId}:${accountId}:${library}:${coverImagePath}`)
+): string | undefined {
+  const normalized = coverImagePath.startsWith("/") ? coverImagePath : `/${coverImagePath}`;
+  if (!SAFE_TMDB_IMAGE_PATH_RE.test(normalized)) return undefined;
+  const encodedPath = Buffer.from(normalized, "utf8").toString("base64url");
+  const sig = createHmac("sha256", imageSecret)
+    .update(`libcover:${serverId}:${library}:${normalized}`)
     .digest("hex")
     .slice(0, 16);
-  const cacheKey = `${serverId}:${library}:${tag}`;
-  libraryCoverTagCache.delete(cacheKey);
-  if (libraryCoverTagCache.size >= LIBRARY_COVER_CACHE_MAX_ENTRIES) {
-    const oldestKey = libraryCoverTagCache.keys().next().value;
-    if (oldestKey !== undefined) {
-      libraryCoverTagCache.delete(oldestKey);
-    }
-  }
-  libraryCoverTagCache.set(cacheKey, {
-    path: coverImagePath,
-    expiresAt: nowMs + LIBRARY_COVER_CACHE_TTL_MS,
-  });
-  return tag;
+  return `${encodedPath}.${sig}`;
 }
 
-function lookupLibraryCoverPath(
+function verifyLibraryCoverTag(
   serverId: string,
+  imageSecret: string,
   library: "movies" | "tv" | "anime",
   tag: string,
-  nowMs: number,
 ): string | null {
-  const cacheKey = `${serverId}:${library}:${tag}`;
-  const hit = libraryCoverTagCache.get(cacheKey);
-  if (!hit) return null;
-  if (nowMs >= hit.expiresAt) {
-    libraryCoverTagCache.delete(cacheKey);
+  const dot = tag.indexOf(".");
+  if (dot <= 0 || dot !== tag.lastIndexOf(".")) return null;
+  const encodedPath = tag.slice(0, dot);
+  const sig = tag.slice(dot + 1);
+  if (!/^[0-9a-f]{16}$/i.test(sig) || encodedPath.length > 128) return null;
+  let decodedPath: string;
+  try {
+    decodedPath = Buffer.from(encodedPath, "base64url").toString("utf8");
+  } catch {
     return null;
   }
-  return hit.path;
+  if (!SAFE_TMDB_IMAGE_PATH_RE.test(decodedPath)) return null;
+  const expectedSig = createHmac("sha256", imageSecret)
+    .update(`libcover:${serverId}:${library}:${decodedPath}`)
+    .digest("hex")
+    .slice(0, 16);
+  if (!safeTokenEquals(sig.toLowerCase(), expectedSig)) return null;
+  return decodedPath;
 }
 
 function imageTagHash(imagePath: string): string {
@@ -1145,7 +1158,7 @@ function imageTagsFor(posterPath: string | null | undefined, backdropPath: strin
 
 function buildLibraryDto(
   library: "movies" | "tv" | "anime",
-  dtoCtx: Pick<DtoContext, "serverId" | "accountId" | "token" | "nowMs">,
+  dtoCtx: Pick<DtoContext, "serverId" | "imageSecret">,
   childCount: number,
   coverImagePath?: string | null,
 ): Record<string, unknown> {
@@ -1156,7 +1169,7 @@ function buildLibraryDto(
         ? { id: EMBY_LIBRARY_IDS.tv, name: "剧集", collectionType: "tvshows" }
         : { id: EMBY_LIBRARY_IDS.anime, name: "动漫", collectionType: "tvshows" };
   const coverTag = coverImagePath
-    ? issueLibraryCoverTag(dtoCtx.serverId, dtoCtx.accountId, dtoCtx.token, library, coverImagePath, dtoCtx.nowMs)
+    ? issueLibraryCoverTag(dtoCtx.serverId, dtoCtx.imageSecret, library, coverImagePath)
     : undefined;
   return {
     Name: meta.name,
@@ -1174,6 +1187,7 @@ function buildLibraryDto(
 
 interface DtoContext {
   serverId: string;
+  imageSecret: string;
   accountId: string;
   token: string;
   nowMs: number;
@@ -1575,8 +1589,11 @@ export async function handleVirtualEmbyRequest(
 
   // ── 4. Catalog-backed endpoints ──────────────────────────────────────────
 
-  const catalog = await loadAccountCatalog(ctx.repository, account.id, { allowProxyStreams });
-  const dtoCtx: DtoContext = { serverId, accountId: account.id, token, nowMs };
+  const [catalog, imageSecret] = await Promise.all([
+    loadAccountCatalog(ctx.repository, account.id, { allowProxyStreams }),
+    ensureVirtualEmbyImageSecret(ctx.repository),
+  ]);
+  const dtoCtx: DtoContext = { serverId, imageSecret, accountId: account.id, token, nowMs };
 
   // Views / MediaFolders / VirtualFolders
   if (
@@ -1919,17 +1936,17 @@ async function handleItemImageRequest(
     if (!trimmedTag) {
       return { kind: "empty", status: 404 };
     }
-    // O(1) lookup against server-keyed, account-bound tags issued by authenticated Views —
-    // zero DB scan and impossible to retrieve another account's library cover by guessing a hash.
-    const coverPath = lookupLibraryCoverPath(opts.serverId, ref.library, trimmedTag, opts.nowMs);
+    // Stateless HMAC verification of self-contained library cover tag — works across
+    // multiple web workers and restarts with zero DB catalog scans.
+    const imageSecret = await ensureVirtualEmbyImageSecret(repo);
+    const coverPath = verifyLibraryCoverTag(opts.serverId, imageSecret, ref.library, trimmedTag);
     if (!coverPath) {
       return { kind: "empty", status: 404 };
     }
-    const normalizedPath = coverPath.startsWith("/") ? coverPath : `/${coverPath}`;
     return {
       kind: "redirect",
       status: 302,
-      location: `${base}/w1280${normalizedPath}`,
+      location: `${base}/w1280${coverPath}`,
       headers: { "Cache-Control": "public, max-age=86400" },
     };
   }

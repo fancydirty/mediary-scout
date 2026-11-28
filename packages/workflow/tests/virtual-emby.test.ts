@@ -840,8 +840,8 @@ describe("Virtual Emby Server", () => {
       expect(thumb.location).toBe("https://tmdb-proxy.mediaryscout.app/img/t/p/w1280/fc-bg.jpg");
     }
 
-    // 3. Views issue a 16-hex HMAC library cover tag; matching tag resolves 302 in O(1),
-    //    while untagged or guessed/wrong-library requests return 404 without DB scanning.
+    // 3. Views issue a stateless HMAC-authenticated library cover tag; matching tag resolves 302 in O(1),
+    //    while untagged, tampered, or wrong-library requests return 404 without DB scanning.
     const views = await handleVirtualEmbyRequest(
       makeReq("GET", "/Users/u1/Views", { token: ownerToken }),
       ctx,
@@ -852,7 +852,7 @@ describe("Virtual Emby Server", () => {
       const items = (views.body as { Items: Array<{ Id: string; ImageTags: Record<string, string> }> }).Items;
       const movLib = items.find((i) => i.Id === "lib_movies");
       movieLibTag = movLib?.ImageTags["Primary"] ?? "";
-      expect(movieLibTag).toMatch(/^[0-9a-f]{16}$/);
+      expect(movieLibTag).toMatch(/^[A-Za-z0-9_-]+\.[0-9a-f]{16}$/);
     }
     const libCover = await handleVirtualEmbyRequest(
       makeReq("GET", "/Items/lib_movies/Images/Primary", { query: { tag: movieLibTag } }),
@@ -872,5 +872,12 @@ describe("Virtual Emby Server", () => {
       ctx,
     );
     expect(statusOf(wrongLibTag)).toBe(404);
+    const tamperedTag = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/lib_movies/Images/Primary", {
+        query: { tag: `${Buffer.from("/evil.jpg").toString("base64url")}.0000000000000000` },
+      }),
+      ctx,
+    );
+    expect(statusOf(tamperedTag)).toBe(404);
   });
 });

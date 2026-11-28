@@ -386,9 +386,9 @@ export async function backfillVirtualEmbyCopies(input: {
             if (inserted > 0) {
               progress.indexedSeasons += 1;
               progress.indexedEpisodes += inserted;
-            } else {
-              progress.skippedEmptySeasons += 1;
             }
+            // If inserted === 0 on a non-empty listing, another concurrent writer already
+            // persisted those rows — do NOT misclassify as an empty directory.
           } else {
             progress.skippedEmptySeasons += 1;
           }

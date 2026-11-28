@@ -361,7 +361,8 @@ export async function streamProxiedDownload(input: {
     ((parsedRange.kind === "range" &&
       (parsedRange.end === null || parsedRange.end - parsedRange.start + 1 > chunkSizeBytes)) ||
       (parsedRange.kind === "none" &&
-        (input.link.fileSize === undefined || input.link.fileSize > chunkSizeBytes)));
+        input.link.fileSize !== undefined &&
+        input.link.fileSize > chunkSizeBytes));
 
   const clientStart = parsedRange.kind === "range" ? parsedRange.start : 0;
   const clientRequestedEnd = parsedRange.kind === "range" ? parsedRange.end : null;
@@ -441,34 +442,37 @@ export async function streamProxiedDownload(input: {
   // Multi-chunk streaming path: stitch bounded 16 MiB upstream sub-ranges into the
   // player's exact requested 200 or 206 byte range without buffering chunks in memory.
   if (shouldChunk) {
-    // A range-ignoring upstream returning 200 is only valid when the client asked for the
-    // full stream starting at byte 0 with no upper bound; otherwise reject rather than
-    // silently returning a wrong-offset full body.
+    // When shouldChunk is true, we sent an explicit bounded sub-range request upstream;
+    // a 200 response means the CDN ignored Range and must not be passed through blindly.
     if (upstream.status === 200) {
-      if (clientStart > 0 || clientRequestedEnd !== null) {
-        await upstream.body.cancel().catch(() => undefined);
-        controller.abort();
-        cleanup();
-        outHeaders.delete("content-length");
-        outHeaders.delete("content-range");
-        outHeaders.set("Content-Type", "text/plain; charset=utf-8");
-        return new Response("Upstream media server ignored Range request", {
-          status: 502,
-          headers: outHeaders,
-        });
-      }
-      // Fall through below to stream the full 200 OK body cleanly.
+      await upstream.body.cancel().catch(() => undefined);
+      controller.abort();
+      cleanup();
+      outHeaders.delete("content-length");
+      outHeaders.delete("content-range");
+      outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+      return new Response("Upstream media server ignored Range request", {
+        status: 502,
+        headers: outHeaders,
+      });
     } else if (upstream.status === 206) {
       const firstContentRange = parseContentRangeHeader(upstream.headers.get("content-range"));
       const expectedFirstEnd =
         firstContentRange && firstChunkEnd !== null
           ? Math.min(firstChunkEnd, firstContentRange.total - 1)
           : null;
+      const expectedFirstLen =
+        expectedFirstEnd !== null ? expectedFirstEnd - clientStart + 1 : null;
+      const firstRawCl = upstream.headers.get("content-length");
+      const firstLengthMismatch =
+        firstRawCl !== null &&
+        (!/^\d+$/.test(firstRawCl.trim()) || Number(firstRawCl.trim()) !== expectedFirstLen);
       if (
         !firstContentRange ||
         firstContentRange.start !== clientStart ||
         expectedFirstEnd === null ||
-        firstContentRange.end !== expectedFirstEnd
+        firstContentRange.end !== expectedFirstEnd ||
+        firstLengthMismatch
       ) {
         await upstream.body.cancel().catch(() => undefined);
         controller.abort();
@@ -568,6 +572,11 @@ export async function streamProxiedDownload(input: {
             : null;
         const nextEtag = next.upstream.headers.get("etag")?.trim() || null;
         const etagMismatch = expectedEtag !== null && nextEtag !== null && nextEtag !== expectedEtag;
+        const expectedSpan = chunkEnd - chunkStart + 1;
+        const nextRawCl = next.upstream.headers.get("content-length");
+        const nextLengthMismatch =
+          nextRawCl !== null &&
+          (!/^\d+$/.test(nextRawCl.trim()) || Number(nextRawCl.trim()) !== expectedSpan);
 
         if (
           cancelled ||
@@ -576,7 +585,8 @@ export async function streamProxiedDownload(input: {
           nextCr.start !== chunkStart ||
           nextCr.end !== chunkEnd ||
           nextCr.total !== totalSize ||
-          etagMismatch
+          etagMismatch ||
+          nextLengthMismatch
         ) {
           await next.upstream.body?.cancel().catch(() => undefined);
           next.controller.abort();

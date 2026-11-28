@@ -25,7 +25,26 @@ export interface VirtualEmbyPanelProps {
     episodes: number;
   };
   unindexedSeasons?: number;
-  initialBackfillStatus?: VirtualEmbyBackfillJobSnapshot;
+  initialBackfillStatus?: VirtualEmbyBackfillJobSnapshot | undefined;
+}
+
+function formatBackfillMessage(
+  backfill: VirtualEmbyBackfillJobSnapshot | null,
+  unindexedSeasons: number,
+): string {
+  if (backfill?.status === "running") {
+    const total = backfill.totalSeasons || unindexedSeasons;
+    return `正在索引：${backfill.scannedSeasons} / ${total} 季 · 已新增 ${backfill.indexedEpisodes} 集…`;
+  }
+  if (backfill?.status === "completed") {
+    const failNote = backfill.failedSeasons > 0 ? `（${backfill.failedSeasons} 季跳过/失败）` : "";
+    const remainNote = unindexedSeasons > 0 ? ` · 仍有 ${unindexedSeasons} 季待索引` : "";
+    return `✅ 上次同步完成：新入库 ${backfill.indexedSeasons} 季 · ${backfill.indexedEpisodes} 集${failNote}${remainNote}`;
+  }
+  if (backfill?.status === "failed") {
+    return `❌ 历史片源索引失败：${backfill.fatalError ?? "未知错误"}`;
+  }
+  return `检测到 ${unindexedSeasons} 个早期已获取目录尚未写入播放索引，同步后即可在 Emby 播放器直接观看`;
 }
 
 export function VirtualEmbyPanel({
@@ -237,15 +256,7 @@ export function VirtualEmbyPanel({
               <label className="push-label">历史片源索引</label>
               <div className="virtual-emby-copy-line">
                 <span className="panel-note" style={{ flex: 1 }}>
-                  {backfill?.status === "running"
-                    ? `正在索引：${backfill.scannedSeasons} / ${backfill.totalSeasons || unindexedSeasons} 季 · 已新增 ${backfill.indexedEpisodes} 集…`
-                    : backfill?.status === "completed"
-                      ? `✅ 上次同步完成：新入库 ${backfill.indexedSeasons} 季 · ${backfill.indexedEpisodes} 集${
-                          backfill.failedSeasons > 0 ? `（${backfill.failedSeasons} 季跳过/失败）` : ""
-                        }${unindexedSeasons > 0 ? ` · 仍有 ${unindexedSeasons} 季待索引` : ""}`
-                      : backfill?.status === "failed"
-                        ? `❌ 历史片源索引失败：${backfill.fatalError ?? "未知错误"}`
-                        : `检测到 ${unindexedSeasons} 个早期已获取目录尚未写入播放索引，同步后即可在 Emby 播放器直接观看`}
+                  {formatBackfillMessage(backfill, unindexedSeasons)}
                 </span>
                 {(unindexedSeasons > 0 ||
                   backfill?.status === "running" ||

@@ -1349,6 +1349,28 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     );
   }
 
+  async compareAndSetAccountSetting(
+    accountId: string,
+    key: string,
+    expectedValue: string | null,
+    nextValue: string,
+  ): Promise<boolean> {
+    await this.ensureSchema();
+    if (expectedValue === null) {
+      const res = await this.pool.query(
+        "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+          "ON CONFLICT (account_id, key) DO NOTHING",
+        [accountId, key, nextValue],
+      );
+      return Number(res.rowCount ?? 0) === 1;
+    }
+    const res = await this.pool.query(
+      "UPDATE account_settings SET value = $1 WHERE account_id = $2 AND key = $3 AND value = $4",
+      [nextValue, accountId, key, expectedValue],
+    );
+    return Number(res.rowCount ?? 0) === 1;
+  }
+
   async setAccountSettingIfAbsent(accountId: string, key: string, value: string): Promise<string> {
     await this.ensureSchema();
     return this.withTransaction(async (client) => {
