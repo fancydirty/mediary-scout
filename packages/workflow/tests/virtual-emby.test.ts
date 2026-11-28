@@ -738,12 +738,13 @@ describe("Virtual Emby Server", () => {
       expect(sources[0]?.Name).not.toContain("代理");
     }
 
-    // Direct stream hit on Quark-only movie is 404 when remote
+    // Direct stream hit on a known Quark-only movie returns 403 (LAN-only) without calling resolveDownloadLink!
     const remoteQuarkStream = await handleVirtualEmbyRequest(
       makeReq("GET", "/Videos/mov_999/stream", { token: ownerToken }),
       { repository: repo, resolveDownloadLink: resolveLink, allowProxyStreams: false },
     );
-    expect(statusOf(remoteQuarkStream)).toBe(404);
+    expect(statusOf(remoteQuarkStream)).toBe(403);
+    expect(resolveLink).not.toHaveBeenCalled();
 
     // Belt-and-suspenders: even if a redirect-provider resolver returns supportsRedirect=false on remote, refuse with 403
     const remoteUnexpectedProxy = await handleVirtualEmbyRequest(
@@ -759,5 +760,18 @@ describe("Virtual Emby Server", () => {
       },
     );
     expect(statusOf(remoteUnexpectedProxy)).toBe(403);
+
+    // Multi-drive item where 115 copy is deleted on drive while Quark copy still exists on LAN -> 403 (not false 404)
+    const remote115GoneQuarkStillPresent = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Videos/mov_550/stream", { token: ownerToken }),
+      {
+        repository: repo,
+        resolveDownloadLink: async (input) => {
+          throw new DriveFileNotFoundError(input.storage.provider, input.fileId, "deleted on 115");
+        },
+        allowProxyStreams: false,
+      },
+    );
+    expect(statusOf(remote115GoneQuarkStillPresent)).toBe(403);
   });
 });

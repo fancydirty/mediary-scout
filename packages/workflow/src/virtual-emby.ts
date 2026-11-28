@@ -818,14 +818,15 @@ export async function loadVirtualEmbyPlayableCounts(
 }
 
 /** Targeted playable-copy loader for stream/download requests — avoids scanning the entire
- *  account's episode_copies and playback_progress tables on every HTTP Range request. */
+ *  account's episode_copies and playback_progress tables on every HTTP Range request.
+ *  Keeps all connected drives (including proxy-only Quark/UC) so `handleVideoStream` can
+ *  distinguish "item missing (404)" from "item exists only on proxy-only drive during remote
+ *  access (403)" without calling the proxy drive's API. */
 async function loadPlayableCopiesForItem(
   repo: WorkflowRepository,
   accountId: string,
   itemId: string,
-  options?: { allowProxyStreams?: boolean },
 ): Promise<PlayableCopy[]> {
-  const allowProxyStreams = options?.allowProxyStreams ?? true;
   const ref = parseEmbyItemId(itemId);
   if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
     return [];
@@ -852,10 +853,7 @@ async function loadPlayableCopiesForItem(
       driveOrder = [];
     }
   }
-  const eligibleStorages = allowProxyStreams
-    ? storages
-    : storages.filter((s) => isDirectRedirectProvider(s.provider));
-  const orderedStorages = sortDrivesByOrder(eligibleStorages, driveOrder);
+  const orderedStorages = sortDrivesByOrder(storages, driveOrder);
   const driveRank = new Map<string, number>();
   orderedStorages.forEach((s, idx) => driveRank.set(s.id, idx));
   const storagesById = new Map<string, ConnectedStorage>(orderedStorages.map((s) => [s.id, s]));
@@ -1394,9 +1392,7 @@ export async function handleVirtualEmbyRequest(
     const itemId = segments[1];
     const mediaSourceId = req.query.get("MediaSourceId") ?? req.query.get("mediaSourceId") ?? undefined;
     const userAgent = req.headers.get("user-agent") ?? undefined;
-    const copies = await loadPlayableCopiesForItem(ctx.repository, account.id, itemId, {
-      allowProxyStreams,
-    });
+    const copies = await loadPlayableCopiesForItem(ctx.repository, account.id, itemId);
     return handleVideoStream(
       copies,
       itemId,
@@ -1906,8 +1902,20 @@ async function handleVideoStream(
     return { kind: "json", status: 404, body: { error: `Playable item not found: ${itemId}` } };
   }
 
+  const eligibleCopies = allowProxyStreams
+    ? filteredCopies
+    : filteredCopies.filter((c) => isDirectRedirectProvider(c.storage.provider));
+  const skippedProxyCopy = eligibleCopies.length < filteredCopies.length;
+  if (eligibleCopies.length === 0) {
+    return {
+      kind: "json",
+      status: 403,
+      body: { error: "Proxy-only cloud drives are only available on local network" },
+    };
+  }
+
   // Order candidates: requested MediaSourceId first (if valid), then remaining healthy copies for automatic failover.
-  let candidates = [...filteredCopies];
+  let candidates = [...eligibleCopies];
   if (mediaSourceId) {
     const decoded = decodeEmbyMediaSourceId(mediaSourceId);
     if (decoded) {
@@ -1923,7 +1931,8 @@ async function handleVideoStream(
 
   let lastError: unknown = null;
   let allMissingOnDrive = true;
-  let proxyBlocked = false;
+  let proxyBlocked = skippedProxyCopy;
+  let hadNonMissingError = false;
 
   for (const copy of candidates) {
     try {
@@ -1979,22 +1988,23 @@ async function handleVideoStream(
         continue;
       }
       allMissingOnDrive = false;
+      hadNonMissingError = true;
       // Try sibling copy if another drive holds this item; otherwise bubble up error after loop.
     }
   }
 
+  if (proxyBlocked && !hadNonMissingError) {
+    return {
+      kind: "json",
+      status: 403,
+      body: { error: "Proxy-only cloud drives are only available on local network" },
+    };
+  }
   if (allMissingOnDrive) {
     return {
       kind: "json",
       status: 404,
       body: { error: "Media file no longer exists on any connected drive" },
-    };
-  }
-  if (proxyBlocked && lastError === null) {
-    return {
-      kind: "json",
-      status: 403,
-      body: { error: "Proxy-only cloud drives are only available on local network" },
     };
   }
   const message = lastError instanceof Error ? lastError.message : String(lastError ?? "upstream error");
