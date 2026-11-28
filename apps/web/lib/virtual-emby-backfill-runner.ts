@@ -3,19 +3,27 @@
  *
  * Listing 100+ legacy `storageDirectoryId` folders across gently-paced cloud drives
  * takes ~30–90 seconds, which can approach reverse-proxy / Cloudflare Tunnel timeouts
- * if awaited inside a synchronous HTTP POST. This runner deduplicates concurrent starts
- * per account, runs asynchronously in the Node process, and exposes live progress snapshots.
+ * if awaited inside a synchronous HTTP POST. This runner persists job snapshots into
+ * `account_settings` (with heartbeat timestamps and stale-lock recovery) so status
+ * polling and duplicate-start guards remain consistent across restarts and multiple
+ * web worker processes.
  */
 
 import {
   backfillVirtualEmbyCopies,
   type VirtualEmbyBackfillProgress,
+  type WorkflowRepository,
 } from "@media-track/workflow";
 import { createScanExecutorForStorage, getWorkflowRepository } from "./workflow-runtime";
+
+const BACKFILL_STATUS_SETTING_KEY = "virtual_emby_backfill_status";
+const STALE_RUNNING_MS = 2 * 60 * 1000;
+const PROGRESS_PERSIST_INTERVAL_MS = 1_500;
 
 export interface VirtualEmbyBackfillJobSnapshot extends VirtualEmbyBackfillProgress {
   status: "idle" | "running" | "completed" | "failed";
   startedAt: string | null;
+  updatedAt: string | null;
   finishedAt: string | null;
   durationMs: number | null;
   fatalError: string | null;
@@ -31,6 +39,7 @@ const IDLE_SNAPSHOT: VirtualEmbyBackfillJobSnapshot = {
   failedSeasons: 0,
   errors: [],
   startedAt: null,
+  updatedAt: null,
   finishedAt: null,
   durationMs: null,
   fatalError: null,
@@ -47,48 +56,145 @@ function getJobsMap(): Map<string, VirtualEmbyBackfillJobSnapshot> {
   return globalForBackfill.__mediaryVirtualEmbyBackfillJobs;
 }
 
-export function getVirtualEmbyBackfillStatus(accountId: string): VirtualEmbyBackfillJobSnapshot {
-  const hit = getJobsMap().get(accountId);
-  if (!hit) return { ...IDLE_SNAPSHOT, errors: [] };
-  return { ...hit, errors: [...hit.errors] };
+function cloneSnapshot(s: VirtualEmbyBackfillJobSnapshot): VirtualEmbyBackfillJobSnapshot {
+  return { ...s, errors: [...s.errors] };
 }
 
-export function startVirtualEmbyBackfill(accountId: string): VirtualEmbyBackfillJobSnapshot {
+function isFreshRunning(snapshot: VirtualEmbyBackfillJobSnapshot, nowMs: number): boolean {
+  if (snapshot.status !== "running") return false;
+  const ts = Date.parse(snapshot.updatedAt ?? snapshot.startedAt ?? "");
+  return Number.isFinite(ts) && nowMs - ts < STALE_RUNNING_MS;
+}
+
+async function persistSnapshot(
+  repository: WorkflowRepository | null,
+  accountId: string,
+  snapshot: VirtualEmbyBackfillJobSnapshot,
+): Promise<void> {
+  if (!repository) return;
+  try {
+    await repository.setAccountSetting(accountId, BACKFILL_STATUS_SETTING_KEY, JSON.stringify(snapshot));
+  } catch {
+    // Non-fatal: in-memory state stays authoritative for this process.
+  }
+}
+
+async function loadPersistedSnapshot(accountId: string): Promise<VirtualEmbyBackfillJobSnapshot | null> {
+  try {
+    const repository = getWorkflowRepository();
+    const raw = await repository.getAccountSetting(accountId, BACKFILL_STATUS_SETTING_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<VirtualEmbyBackfillJobSnapshot>;
+    if (!parsed || typeof parsed.status !== "string") return null;
+    return {
+      ...IDLE_SNAPSHOT,
+      ...parsed,
+      errors: Array.isArray(parsed.errors) ? parsed.errors.filter((e): e is string => typeof e === "string") : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function getVirtualEmbyBackfillStatus(
+  accountId: string,
+): Promise<VirtualEmbyBackfillJobSnapshot> {
+  const nowMs = Date.now();
+  const local = getJobsMap().get(accountId);
+  if (local && isFreshRunning(local, nowMs)) {
+    return cloneSnapshot(local);
+  }
+  const persisted = await loadPersistedSnapshot(accountId);
+  const effective = persisted ?? local;
+  if (!effective) {
+    return cloneSnapshot(IDLE_SNAPSHOT);
+  }
+  if (effective.status === "running" && !isFreshRunning(effective, nowMs)) {
+    const recovered: VirtualEmbyBackfillJobSnapshot = {
+      ...effective,
+      status: "failed",
+      updatedAt: new Date(nowMs).toISOString(),
+      finishedAt: new Date(nowMs).toISOString(),
+      fatalError: "上次历史片源索引因服务重启中断，可点击重新同步",
+    };
+    getJobsMap().set(accountId, recovered);
+    try {
+      await persistSnapshot(getWorkflowRepository(), accountId, recovered);
+    } catch {
+      // ignore if repository unavailable
+    }
+    return cloneSnapshot(recovered);
+  }
+  return cloneSnapshot(effective);
+}
+
+export async function startVirtualEmbyBackfill(
+  accountId: string,
+): Promise<VirtualEmbyBackfillJobSnapshot> {
   const jobs = getJobsMap();
-  const existing = jobs.get(accountId);
-  if (existing?.status === "running") {
-    return { ...existing, errors: [...existing.errors] };
+  const nowMs = Date.now();
+  const local = jobs.get(accountId);
+  if (local && isFreshRunning(local, nowMs)) {
+    return cloneSnapshot(local);
+  }
+  const persisted = await loadPersistedSnapshot(accountId);
+  if (persisted && isFreshRunning(persisted, nowMs)) {
+    jobs.set(accountId, persisted);
+    return cloneSnapshot(persisted);
   }
 
-  const startedAt = new Date().toISOString();
+  const startedAt = new Date(nowMs).toISOString();
   const initial: VirtualEmbyBackfillJobSnapshot = {
     ...IDLE_SNAPSHOT,
     status: "running",
     startedAt,
+    updatedAt: startedAt,
     errors: [],
   };
   jobs.set(accountId, initial);
 
-  void Promise.resolve()
-    .then(() => {
-      const repository = getWorkflowRepository();
-      return backfillVirtualEmbyCopies({
-        repository,
-        accountId,
-        createExecutor: createScanExecutorForStorage,
-        onProgress: (p) => {
-          const current = jobs.get(accountId);
-          if (!current || current.status !== "running") return;
-          jobs.set(accountId, {
-            ...current,
-            ...p,
-            errors: [...p.errors],
-          });
-        },
-      });
-    })
-    .then((result) => {
-      jobs.set(accountId, {
+  let repository: WorkflowRepository;
+  try {
+    repository = getWorkflowRepository();
+  } catch (error) {
+    const failed: VirtualEmbyBackfillJobSnapshot = {
+      ...initial,
+      status: "failed",
+      updatedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+      fatalError: error instanceof Error ? error.message : String(error),
+    };
+    jobs.set(accountId, failed);
+    return cloneSnapshot(failed);
+  }
+
+  await persistSnapshot(repository, accountId, initial);
+
+  let lastPersistedMs = nowMs;
+  void backfillVirtualEmbyCopies({
+    repository,
+    accountId,
+    createExecutor: createScanExecutorForStorage,
+    onProgress: (p) => {
+      const current = jobs.get(accountId);
+      if (!current || current.status !== "running") return;
+      const tickMs = Date.now();
+      const updated: VirtualEmbyBackfillJobSnapshot = {
+        ...current,
+        ...p,
+        updatedAt: new Date(tickMs).toISOString(),
+        errors: [...p.errors],
+      };
+      jobs.set(accountId, updated);
+      if (tickMs - lastPersistedMs >= PROGRESS_PERSIST_INTERVAL_MS) {
+        lastPersistedMs = tickMs;
+        void persistSnapshot(repository, accountId, updated);
+      }
+    },
+  })
+    .then(async (result) => {
+      const finishedAt = new Date().toISOString();
+      const finalSnapshot: VirtualEmbyBackfillJobSnapshot = {
         status: result.cancelled ? "failed" : "completed",
         totalSeasons: result.totalSeasons,
         scannedSeasons: result.scannedSeasons,
@@ -98,20 +204,27 @@ export function startVirtualEmbyBackfill(accountId: string): VirtualEmbyBackfill
         failedSeasons: result.failedSeasons,
         errors: [...result.errors],
         startedAt,
-        finishedAt: new Date().toISOString(),
+        updatedAt: finishedAt,
+        finishedAt,
         durationMs: result.durationMs,
         fatalError: result.cancelled ? "历史片源索引已被取消" : null,
-      });
+      };
+      jobs.set(accountId, finalSnapshot);
+      await persistSnapshot(repository, accountId, finalSnapshot);
     })
-    .catch((error) => {
+    .catch(async (error) => {
+      const finishedAt = new Date().toISOString();
       const current = jobs.get(accountId) ?? initial;
-      jobs.set(accountId, {
+      const failedSnapshot: VirtualEmbyBackfillJobSnapshot = {
         ...current,
         status: "failed",
-        finishedAt: new Date().toISOString(),
+        updatedAt: finishedAt,
+        finishedAt,
         fatalError: error instanceof Error ? error.message : String(error),
-      });
+      };
+      jobs.set(accountId, failedSnapshot);
+      await persistSnapshot(repository, accountId, failedSnapshot);
     });
 
-  return { ...initial, errors: [] };
+  return cloneSnapshot(initial);
 }

@@ -365,9 +365,10 @@ export async function streamProxiedDownload(input: {
 
   const clientStart = parsedRange.kind === "range" ? parsedRange.start : 0;
   const clientRequestedEnd = parsedRange.kind === "range" ? parsedRange.end : null;
+  let firstChunkEnd: number | null = null;
   let initialUpstreamRange = input.rangeHeader;
   if (shouldChunk) {
-    let firstChunkEnd = clientStart + chunkSizeBytes - 1;
+    firstChunkEnd = clientStart + chunkSizeBytes - 1;
     if (clientRequestedEnd !== null) {
       firstChunkEnd = Math.min(firstChunkEnd, clientRequestedEnd);
     }
@@ -439,202 +440,242 @@ export async function streamProxiedDownload(input: {
 
   // Multi-chunk streaming path: stitch bounded 16 MiB upstream sub-ranges into the
   // player's exact requested 200 or 206 byte range without buffering chunks in memory.
-  const firstContentRange =
-    shouldChunk && upstream.status === 206
-      ? parseContentRangeHeader(upstream.headers.get("content-range"))
-      : null;
+  if (shouldChunk) {
+    // A range-ignoring upstream returning 200 is only valid when the client asked for the
+    // full stream starting at byte 0 with no upper bound; otherwise reject rather than
+    // silently returning a wrong-offset full body.
+    if (upstream.status === 200) {
+      if (clientStart > 0 || clientRequestedEnd !== null) {
+        await upstream.body.cancel().catch(() => undefined);
+        controller.abort();
+        cleanup();
+        outHeaders.delete("content-length");
+        outHeaders.delete("content-range");
+        outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+        return new Response("Upstream media server ignored Range request", {
+          status: 502,
+          headers: outHeaders,
+        });
+      }
+      // Fall through below to stream the full 200 OK body cleanly.
+    } else if (upstream.status === 206) {
+      const firstContentRange = parseContentRangeHeader(upstream.headers.get("content-range"));
+      const expectedFirstEnd =
+        firstContentRange && firstChunkEnd !== null
+          ? Math.min(firstChunkEnd, firstContentRange.total - 1)
+          : null;
+      if (
+        !firstContentRange ||
+        firstContentRange.start !== clientStart ||
+        expectedFirstEnd === null ||
+        firstContentRange.end !== expectedFirstEnd
+      ) {
+        await upstream.body.cancel().catch(() => undefined);
+        controller.abort();
+        cleanup();
+        outHeaders.delete("content-length");
+        outHeaders.delete("content-range");
+        outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+        return new Response("Upstream media server returned mismatched Content-Range", {
+          status: 502,
+          headers: outHeaders,
+        });
+      }
 
-  if (firstContentRange && firstContentRange.start === clientStart) {
-    const totalSize = firstContentRange.total;
-    const clientEnd =
-      clientRequestedEnd !== null ? Math.min(clientRequestedEnd, totalSize - 1) : totalSize - 1;
-    if (clientEnd < clientStart) {
+      const totalSize = firstContentRange.total;
+      const clientEnd =
+        clientRequestedEnd !== null ? Math.min(clientRequestedEnd, totalSize - 1) : totalSize - 1;
+      if (clientEnd < clientStart) {
+        await upstream.body.cancel().catch(() => undefined);
+        controller.abort();
+        cleanup();
+        outHeaders.delete("content-length");
+        outHeaders.set("Content-Range", `bytes */${totalSize}`);
+        return new Response(null, { status: 416, headers: outHeaders });
+      }
+
+      const totalResponseBytes = clientEnd - clientStart + 1;
+      const responseStatus = parsedRange.kind === "none" ? 200 : 206;
+      outHeaders.set("Content-Length", String(totalResponseBytes));
+      if (responseStatus === 206) {
+        outHeaders.set("Content-Range", `bytes ${clientStart}-${clientEnd}/${totalSize}`);
+      } else {
+        outHeaders.delete("Content-Range");
+      }
+
+      const expectedEtag = upstream.headers.get("etag")?.trim() || null;
+
+      // Combined abort signal for subsequent chunk fetches: aborts immediately on EITHER
+      // incoming client disconnect (`input.signal`) OR downstream stream `.cancel()`.
+      const streamAbort = new AbortController();
+      const onRequestAbort = () => streamAbort.abort(input.signal?.reason);
+      if (input.signal) {
+        if (input.signal.aborted) {
+          streamAbort.abort(input.signal.reason);
+        } else {
+          input.signal.addEventListener("abort", onRequestAbort, { once: true });
+        }
+      }
+      const releaseStreamAbort = () => {
+        if (input.signal) {
+          input.signal.removeEventListener("abort", onRequestAbort);
+        }
+      };
+
+      let currentReader: ReadableStreamDefaultReader<Uint8Array> | null = upstream.body.getReader();
+      let currentController: AbortController | null = controller;
+      let currentCleanup: (() => void) | null = cleanup;
+      let currentChunkRemaining = Math.min(
+        firstContentRange.end - firstContentRange.start + 1,
+        totalResponseBytes,
+      );
+      let nextByte = firstContentRange.start + currentChunkRemaining;
+      let cancelled = false;
+
+      const closeCurrentChunk = async (abortReason?: unknown) => {
+        const r = currentReader;
+        const c = currentController;
+        const fn = currentCleanup;
+        currentReader = null;
+        currentController = null;
+        currentCleanup = null;
+        if (abortReason !== undefined) {
+          c?.abort(abortReason);
+        }
+        fn?.();
+        if (r) {
+          await r.cancel(abortReason).catch(() => undefined);
+        }
+      };
+
+      const openNextChunk = async (): Promise<void> => {
+        const chunkStart = nextByte;
+        const chunkEnd = Math.min(clientEnd, chunkStart + chunkSizeBytes - 1);
+        const chunkRange = `bytes=${chunkStart}-${chunkEnd}`;
+        const chunkDeadline = Date.now() + PROXY_CONNECT_TIMEOUT_MS;
+        const next = await fetchWithSelfHeal(
+          activeLink,
+          chunkRange,
+          chunkDeadline,
+          false,
+          streamAbort.signal,
+        );
+        activeLink = next.link;
+
+        const nextCr =
+          next.upstream.status === 206
+            ? parseContentRangeHeader(next.upstream.headers.get("content-range"))
+            : null;
+        const nextEtag = next.upstream.headers.get("etag")?.trim() || null;
+        const etagMismatch = expectedEtag !== null && nextEtag !== null && nextEtag !== expectedEtag;
+
+        if (
+          cancelled ||
+          !next.upstream.body ||
+          !nextCr ||
+          nextCr.start !== chunkStart ||
+          nextCr.end !== chunkEnd ||
+          nextCr.total !== totalSize ||
+          etagMismatch
+        ) {
+          await next.upstream.body?.cancel().catch(() => undefined);
+          next.controller.abort();
+          next.cleanup();
+          if (cancelled) return;
+          if (etagMismatch) {
+            throw new Error("VIRTUAL_EMBY_PROXY: upstream file changed mid-stream (ETag mismatch)");
+          }
+          throw new Error(
+            `VIRTUAL_EMBY_PROXY: unexpected upstream response for sub-range ${chunkRange} (HTTP ${next.upstream.status})`,
+          );
+        }
+
+        const spanBytes = chunkEnd - chunkStart + 1;
+        currentReader = next.upstream.body.getReader();
+        currentController = next.controller;
+        currentCleanup = next.cleanup;
+        currentChunkRemaining = spanBytes;
+        nextByte = chunkStart + spanBytes;
+      };
+
+      const chunkedStream = new ReadableStream<Uint8Array>({
+        async pull(streamController) {
+          try {
+            while (true) {
+              if (cancelled) return;
+              if (!currentReader) {
+                if (nextByte > clientEnd) {
+                  releaseStreamAbort();
+                  streamController.close();
+                  return;
+                }
+                await openNextChunk();
+                if (cancelled) {
+                  await closeCurrentChunk("cancelled");
+                  return;
+                }
+              }
+              const reader = currentReader!;
+              const { done, value } = await reader.read();
+              if (done) {
+                const leftover = currentChunkRemaining;
+                currentCleanup?.();
+                currentCleanup = null;
+                currentReader = null;
+                currentController = null;
+                if (leftover > 0) {
+                  throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN truncated sub-range before Content-Range end");
+                }
+                if (nextByte > clientEnd) {
+                  releaseStreamAbort();
+                  streamController.close();
+                  return;
+                }
+                continue;
+              }
+              if (!value || value.byteLength === 0) {
+                continue;
+              }
+              if (value.byteLength > currentChunkRemaining) {
+                throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN exceeded declared sub-range length");
+              }
+              currentChunkRemaining -= value.byteLength;
+              streamController.enqueue(value);
+              return;
+            }
+          } catch (error) {
+            streamAbort.abort(error);
+            await closeCurrentChunk(error);
+            releaseStreamAbort();
+            if (!cancelled) {
+              streamController.error(error);
+            }
+          }
+        },
+        async cancel(reason) {
+          cancelled = true;
+          streamAbort.abort(reason);
+          await closeCurrentChunk(reason);
+          releaseStreamAbort();
+        },
+      });
+
+      return new Response(chunkedStream, {
+        status: responseStatus,
+        headers: outHeaders,
+      });
+    } else if (upstream.status !== 416 && upstream.status !== 304) {
       await upstream.body.cancel().catch(() => undefined);
       controller.abort();
       cleanup();
       outHeaders.delete("content-length");
-      outHeaders.set("Content-Range", `bytes */${totalSize}`);
-      return new Response(null, { status: 416, headers: outHeaders });
+      outHeaders.delete("content-range");
+      outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+      return new Response(`Upstream media server returned unexpected HTTP ${upstream.status}`, {
+        status: 502,
+        headers: outHeaders,
+      });
     }
-
-    const totalResponseBytes = clientEnd - clientStart + 1;
-    const responseStatus = parsedRange.kind === "none" ? 200 : 206;
-    outHeaders.set("Content-Length", String(totalResponseBytes));
-    if (responseStatus === 206) {
-      outHeaders.set("Content-Range", `bytes ${clientStart}-${clientEnd}/${totalSize}`);
-    } else {
-      outHeaders.delete("Content-Range");
-    }
-
-    const expectedEtag = upstream.headers.get("etag")?.trim() || null;
-
-    // Combined abort signal for subsequent chunk fetches: aborts immediately on EITHER
-    // incoming client disconnect (`input.signal`) OR downstream stream `.cancel()`.
-    const streamAbort = new AbortController();
-    const onRequestAbort = () => streamAbort.abort(input.signal?.reason);
-    if (input.signal) {
-      if (input.signal.aborted) {
-        streamAbort.abort(input.signal.reason);
-      } else {
-        input.signal.addEventListener("abort", onRequestAbort, { once: true });
-      }
-    }
-    const releaseStreamAbort = () => {
-      if (input.signal) {
-        input.signal.removeEventListener("abort", onRequestAbort);
-      }
-    };
-
-    let currentReader: ReadableStreamDefaultReader<Uint8Array> | null = upstream.body.getReader();
-    let currentController: AbortController | null = controller;
-    let currentCleanup: (() => void) | null = cleanup;
-    let currentChunkRemaining = Math.min(
-      firstContentRange.end - firstContentRange.start + 1,
-      totalResponseBytes,
-    );
-    let nextByte = firstContentRange.start + currentChunkRemaining;
-    let cancelled = false;
-
-    const closeCurrentChunk = async (abortReason?: unknown) => {
-      const r = currentReader;
-      const c = currentController;
-      const fn = currentCleanup;
-      currentReader = null;
-      currentController = null;
-      currentCleanup = null;
-      if (abortReason !== undefined) {
-        c?.abort(abortReason);
-      }
-      fn?.();
-      if (r) {
-        await r.cancel(abortReason).catch(() => undefined);
-      }
-    };
-
-    const openNextChunk = async (): Promise<void> => {
-      const chunkStart = nextByte;
-      const chunkEnd = Math.min(clientEnd, chunkStart + chunkSizeBytes - 1);
-      const chunkRange = `bytes=${chunkStart}-${chunkEnd}`;
-      const chunkDeadline = Date.now() + PROXY_CONNECT_TIMEOUT_MS;
-      const next = await fetchWithSelfHeal(
-        activeLink,
-        chunkRange,
-        chunkDeadline,
-        false,
-        streamAbort.signal,
-      );
-      activeLink = next.link;
-
-      const nextCr =
-        next.upstream.status === 206
-          ? parseContentRangeHeader(next.upstream.headers.get("content-range"))
-          : null;
-      const nextEtag = next.upstream.headers.get("etag")?.trim() || null;
-      const etagMismatch = expectedEtag !== null && nextEtag !== null && nextEtag !== expectedEtag;
-
-      if (
-        cancelled ||
-        !next.upstream.body ||
-        !nextCr ||
-        nextCr.start !== chunkStart ||
-        nextCr.total !== totalSize ||
-        etagMismatch
-      ) {
-        await next.upstream.body?.cancel().catch(() => undefined);
-        next.controller.abort();
-        next.cleanup();
-        if (cancelled) return;
-        if (etagMismatch) {
-          throw new Error("VIRTUAL_EMBY_PROXY: upstream file changed mid-stream (ETag mismatch)");
-        }
-        throw new Error(
-          `VIRTUAL_EMBY_PROXY: unexpected upstream response for sub-range ${chunkRange} (HTTP ${next.upstream.status})`,
-        );
-      }
-
-      const spanBytes = Math.min(nextCr.end - nextCr.start + 1, clientEnd - chunkStart + 1);
-      currentReader = next.upstream.body.getReader();
-      currentController = next.controller;
-      currentCleanup = next.cleanup;
-      currentChunkRemaining = spanBytes;
-      nextByte = chunkStart + spanBytes;
-    };
-
-    const chunkedStream = new ReadableStream<Uint8Array>({
-      async pull(streamController) {
-        try {
-          while (true) {
-            if (cancelled) return;
-            if (!currentReader) {
-              if (nextByte > clientEnd) {
-                releaseStreamAbort();
-                streamController.close();
-                return;
-              }
-              await openNextChunk();
-              if (cancelled) {
-                await closeCurrentChunk("cancelled");
-                return;
-              }
-            }
-            const reader = currentReader!;
-            const { done, value } = await reader.read();
-            if (done) {
-              const leftover = currentChunkRemaining;
-              currentCleanup?.();
-              currentCleanup = null;
-              currentReader = null;
-              currentController = null;
-              if (leftover > 0) {
-                throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN truncated sub-range before Content-Range end");
-              }
-              if (nextByte > clientEnd) {
-                releaseStreamAbort();
-                streamController.close();
-                return;
-              }
-              continue;
-            }
-            if (!value || value.byteLength === 0) {
-              continue;
-            }
-            if (value.byteLength >= currentChunkRemaining) {
-              const slice =
-                value.byteLength > currentChunkRemaining
-                  ? value.subarray(0, currentChunkRemaining)
-                  : value;
-              currentChunkRemaining = 0;
-              if (value.byteLength > slice.byteLength) {
-                await closeCurrentChunk("clamped");
-              }
-              streamController.enqueue(slice);
-              return;
-            }
-            currentChunkRemaining -= value.byteLength;
-            streamController.enqueue(value);
-            return;
-          }
-        } catch (error) {
-          streamAbort.abort(error);
-          await closeCurrentChunk(error);
-          releaseStreamAbort();
-          if (!cancelled) {
-            streamController.error(error);
-          }
-        }
-      },
-      async cancel(reason) {
-        cancelled = true;
-        streamAbort.abort(reason);
-        await closeCurrentChunk(reason);
-        releaseStreamAbort();
-      },
-    });
-
-    return new Response(chunkedStream, {
-      status: responseStatus,
-      headers: outHeaders,
-    });
   }
 
   // Standard single-response zero-buffering passthrough stream (small bounded ranges,

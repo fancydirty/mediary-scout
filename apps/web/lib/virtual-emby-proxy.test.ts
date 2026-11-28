@@ -199,7 +199,10 @@ describe("streamProxiedDownload (zero-buffering Range proxy)", () => {
             c.enqueue(new Uint8Array([1, 2, 3]));
           },
         });
-        return new Response(stream, { status: 206 });
+        return new Response(stream, {
+          status: 206,
+          headers: { "Content-Range": "bytes 0-2/3" },
+        });
       }),
     });
     await cancelRes.body?.cancel("player seeked");
@@ -433,6 +436,33 @@ describe("streamProxiedDownload (zero-buffering Range proxy)", () => {
       fetchImpl: makeRangeFetch({ changeEtagOnSecondChunk: true }),
     });
     await expect(mismatchRes.text()).rejects.toThrow(/ETag mismatch/);
+
+    // 5. Malformed/mismatched 206 Content-Range or 200 on non-zero Range rejects with 502 instead of truncating
+    const malformedRes = await streamProxiedDownload({
+      method: "GET",
+      rangeHeader: "bytes=0-",
+      chunkSizeBytes: 10,
+      link: { url: "https://dl.quark.example/bad.mkv", headers: {}, supportsRedirect: false, fileSize: 36 },
+      storageId: "cs_qk",
+      fileId: "fid_bad_cr",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async () => new Response("01234", { status: 206, headers: { "Content-Range": "bytes 0-4/36" } })),
+    });
+    expect(malformedRes.status).toBe(502);
+
+    const ignoredRangeRes = await streamProxiedDownload({
+      method: "GET",
+      rangeHeader: "bytes=10-",
+      chunkSizeBytes: 10,
+      link: { url: "https://dl.quark.example/bad.mkv", headers: {}, supportsRedirect: false, fileSize: 36 },
+      storageId: "cs_qk",
+      fileId: "fid_ignored_range",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async () => new Response(payload, { status: 200 })),
+    });
+    expect(ignoredRangeRes.status).toBe(502);
   });
 });
 

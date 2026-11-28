@@ -1692,7 +1692,7 @@ export async function startVirtualEmbyBackfillAction(): Promise<VirtualEmbyBackf
     const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const { startVirtualEmbyBackfill } = await import("../lib/virtual-emby-backfill-runner");
     const accountId = await requireAuthenticatedAccountId();
-    const snapshot = startVirtualEmbyBackfill(accountId);
+    const snapshot = await startVirtualEmbyBackfill(accountId);
     return { ok: true, snapshot };
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : String(error) };
@@ -1705,7 +1705,7 @@ export async function getVirtualEmbyBackfillStatusAction(): Promise<VirtualEmbyB
     const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const { getVirtualEmbyBackfillStatus } = await import("../lib/virtual-emby-backfill-runner");
     const accountId = await requireAuthenticatedAccountId();
-    const snapshot = getVirtualEmbyBackfillStatus(accountId);
+    const snapshot = await getVirtualEmbyBackfillStatus(accountId);
     if (snapshot.status === "completed") {
       revalidatePath("/settings");
       revalidatePath("/show/[tmdbId]", "page");
