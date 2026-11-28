@@ -775,7 +775,7 @@ describe("Virtual Emby Server", () => {
     expect(statusOf(remote115GoneQuarkStillPresent)).toBe(403);
   });
 
-  it("exposes Container/Bitrate/Video resolution hints, Thumb artwork, and tag-scoped library covers", async () => {
+  it("exposes exact Bitrate when duration is known, Thumb artwork, and O(1) HMAC-tagged library covers without leaking untagged covers", async () => {
     const repo = new InMemoryWorkflowRepository();
     const { ownerToken } = await seedCatalog(repo);
     const ctx = {
@@ -784,23 +784,40 @@ describe("Virtual Emby Server", () => {
       tmdbImageBaseUrl: "https://tmdb-proxy.mediaryscout.app/img/t/p",
     };
 
-    // 1. PlaybackInfo exposes mkv container, positive bitrate, and 4K/1080p video dimension hints
-    const pb = await handleVirtualEmbyRequest(
+    // 1. Without real durationTicks, PlaybackInfo omits Container, Bitrate, and fabricated MediaStreams
+    const pbBefore = await handleVirtualEmbyRequest(
       makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
       ctx,
     );
-    expect(statusOf(pb)).toBe(200);
-    if (pb.kind === "json") {
-      const sources = (pb.body as { MediaSources: Array<Record<string, unknown>> }).MediaSources;
-      expect(sources[0]?.["Container"]).toBe("mkv");
-      expect(Number(sources[0]?.["Bitrate"])).toBeGreaterThan(0);
-      const streams0 = sources[0]?.["MediaStreams"] as Array<Record<string, unknown>>;
-      expect(streams0).toHaveLength(1);
-      expect(streams0[0]).toMatchObject({ Type: "Video", Width: 3840, Height: 2160, DisplayTitle: "4K" });
+    expect(statusOf(pbBefore)).toBe(200);
+    if (pbBefore.kind === "json") {
+      const sources = (pbBefore.body as { MediaSources: Array<Record<string, unknown>> }).MediaSources;
+      expect(sources[0]?.["Container"]).toBeUndefined();
+      expect(sources[0]?.["Bitrate"]).toBeUndefined();
+      expect(sources[0]?.["MediaStreams"]).toEqual([]);
+    }
 
-      const streams1 = sources[1]?.["MediaStreams"] as Array<Record<string, unknown>>;
-      expect(streams1).toHaveLength(1);
-      expect(streams1[0]).toMatchObject({ Type: "Video", Width: 1920, Height: 1080, DisplayTitle: "1080p" });
+    // Once real durationTicks is recorded, Bitrate is computed from exact (sizeBytes, durationTicks)
+    await repo.upsertPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeNumber: 1,
+      positionTicks: 10_000_000,
+      durationTicks: 72_000_000_000, // 7200s = 2h
+      played: false,
+      playCount: 0,
+      lastPlayedAt: "2026-11-28T00:00:00.000Z",
+    });
+    const pbAfter = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(pbAfter)).toBe(200);
+    if (pbAfter.kind === "json") {
+      const sources = (pbAfter.body as { MediaSources: Array<Record<string, unknown>> }).MediaSources;
+      expect(sources[0]?.["Bitrate"]).toBe(Math.round((12_000_000_000 * 8) / 7200));
     }
 
     // 2. Movie DTO carries ImageTags.Thumb and /Images/Thumb resolves to w1280 backdrop
@@ -823,7 +840,8 @@ describe("Virtual Emby Server", () => {
       expect(thumb.location).toBe("https://tmdb-proxy.mediaryscout.app/img/t/p/w1280/fc-bg.jpg");
     }
 
-    // 3. Views include library cover tag; tagged request resolves 302, while untagged request stays 404 in multi-user mode
+    // 3. Views issue a 16-hex HMAC library cover tag; matching tag resolves 302 in O(1),
+    //    while untagged or guessed/wrong-library requests return 404 without DB scanning.
     const views = await handleVirtualEmbyRequest(
       makeReq("GET", "/Users/u1/Views", { token: ownerToken }),
       ctx,
@@ -834,7 +852,7 @@ describe("Virtual Emby Server", () => {
       const items = (views.body as { Items: Array<{ Id: string; ImageTags: Record<string, string> }> }).Items;
       const movLib = items.find((i) => i.Id === "lib_movies");
       movieLibTag = movLib?.ImageTags["Primary"] ?? "";
-      expect(movieLibTag).toMatch(/^[0-9a-f]{12}$/);
+      expect(movieLibTag).toMatch(/^[0-9a-f]{16}$/);
     }
     const libCover = await handleVirtualEmbyRequest(
       makeReq("GET", "/Items/lib_movies/Images/Primary", { query: { tag: movieLibTag } }),
@@ -844,11 +862,15 @@ describe("Virtual Emby Server", () => {
     if (libCover.kind === "redirect") {
       expect(libCover.location).toBe("https://tmdb-proxy.mediaryscout.app/img/t/p/w1280/fc-bg.jpg");
     }
-    // Multi-user repo (seedCatalog creates owner + guest): untagged library image must NOT leak artwork
     const untaggedLibCover = await handleVirtualEmbyRequest(
       makeReq("GET", "/Items/lib_movies/Images/Primary"),
       ctx,
     );
     expect(statusOf(untaggedLibCover)).toBe(404);
+    const wrongLibTag = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/lib_tv/Images/Primary", { query: { tag: movieLibTag } }),
+      ctx,
+    );
+    expect(statusOf(wrongLibTag)).toBe(404);
   });
 });

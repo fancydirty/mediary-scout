@@ -299,6 +299,141 @@ describe("streamProxiedDownload (zero-buffering Range proxy)", () => {
     await expect(promise).rejects.toThrow(/client closed tab|refresh aborted/);
     expect(refreshSignalAborted).toBe(true);
   });
+
+  it("chunks open-ended, large bounded, and no-Range requests into bounded sub-ranges and refreshes expired links mid-stream", async () => {
+    const payload = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"; // 36 bytes
+    const seenRanges: string[] = [];
+
+    const makeRangeFetch = (opts?: { expireOnSecondChunk?: boolean; changeEtagOnSecondChunk?: boolean }) =>
+      vi.fn(async (url: string, init: RequestInit) => {
+        const hdrs = (init.headers ?? {}) as Record<string, string>;
+        const range = hdrs["Range"] ?? "";
+        seenRanges.push(range);
+        const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+        if (!match) {
+          return new Response(payload, { status: 200 });
+        }
+        const start = Number(match[1]);
+        const end = Math.min(Number(match[2]), payload.length - 1);
+        if (opts?.expireOnSecondChunk && start >= 10 && url.endsWith("/stale")) {
+          return new Response("Expired", { status: 412 });
+        }
+        const etag = opts?.changeEtagOnSecondChunk && start >= 10 ? '"v2"' : '"v1"';
+        return new Response(payload.slice(start, end + 1), {
+          status: 206,
+          headers: {
+            "Content-Type": "video/x-matroska",
+            "Content-Range": `bytes ${start}-${end}/${payload.length}`,
+            "Content-Length": String(end - start + 1),
+            ETag: etag,
+          },
+        });
+      });
+
+    // 1. Open-ended `Range: bytes=0-` stitched across 4 bounded 10-byte sub-ranges + mid-stream 412 link refresh
+    seenRanges.length = 0;
+    const resolveFreshLink = vi.fn(async () => ({
+      url: "https://dl.quark.example/fresh",
+      headers: { Cookie: "__puus=rotated" },
+      supportsRedirect: false,
+      fileSize: payload.length,
+    }));
+    const openRes = await streamProxiedDownload({
+      method: "GET",
+      rangeHeader: "bytes=0-",
+      chunkSizeBytes: 10,
+      link: {
+        url: "https://dl.quark.example/stale",
+        headers: { Cookie: "__puus=old" },
+        supportsRedirect: false,
+        fileSize: payload.length,
+      },
+      storageId: "cs_qk",
+      fileId: "fid_chunked",
+      resolveFreshLink,
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: makeRangeFetch({ expireOnSecondChunk: true }),
+    });
+    expect(openRes.status).toBe(206);
+    expect(openRes.headers.get("content-range")).toBe(`bytes 0-${payload.length - 1}/${payload.length}`);
+    expect(openRes.headers.get("content-length")).toBe(String(payload.length));
+    expect(await openRes.text()).toBe(payload);
+    expect(resolveFreshLink).toHaveBeenCalledTimes(1);
+    expect(seenRanges).toEqual([
+      "bytes=0-9",
+      "bytes=10-19", // 412 on stale link
+      "bytes=10-19", // retried on fresh link
+      "bytes=20-29",
+      "bytes=30-35",
+    ]);
+
+    // 2. Large bounded `Range: bytes=5-24` returns exact 20 bytes stitched from 2 chunks
+    seenRanges.length = 0;
+    const boundedRes = await streamProxiedDownload({
+      method: "GET",
+      rangeHeader: "bytes=5-24",
+      chunkSizeBytes: 10,
+      link: {
+        url: "https://dl.quark.example/fresh",
+        headers: {},
+        supportsRedirect: false,
+        fileSize: payload.length,
+      },
+      storageId: "cs_qk",
+      fileId: "fid_bounded",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: makeRangeFetch(),
+    });
+    expect(boundedRes.status).toBe(206);
+    expect(boundedRes.headers.get("content-range")).toBe(`bytes 5-24/${payload.length}`);
+    expect(boundedRes.headers.get("content-length")).toBe("20");
+    expect(await boundedRes.text()).toBe(payload.slice(5, 25));
+    expect(seenRanges).toEqual(["bytes=5-14", "bytes=15-24"]);
+
+    // 3. No-Range GET on a large file returns 200 OK with full Content-Length (no Content-Range)
+    seenRanges.length = 0;
+    const fullRes = await streamProxiedDownload({
+      method: "GET",
+      rangeHeader: null,
+      chunkSizeBytes: 12,
+      link: {
+        url: "https://dl.quark.example/fresh",
+        headers: {},
+        supportsRedirect: false,
+        fileSize: payload.length,
+      },
+      storageId: "cs_qk",
+      fileId: "fid_full",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: makeRangeFetch(),
+    });
+    expect(fullRes.status).toBe(200);
+    expect(fullRes.headers.get("content-range")).toBeNull();
+    expect(fullRes.headers.get("content-length")).toBe(String(payload.length));
+    expect(await fullRes.text()).toBe(payload);
+    expect(seenRanges).toEqual(["bytes=0-11", "bytes=12-23", "bytes=24-35"]);
+
+    // 4. ETag change mid-stream errors the stream instead of splicing mismatched bytes
+    const mismatchRes = await streamProxiedDownload({
+      method: "GET",
+      rangeHeader: "bytes=0-",
+      chunkSizeBytes: 10,
+      link: {
+        url: "https://dl.quark.example/fresh",
+        headers: {},
+        supportsRedirect: false,
+        fileSize: payload.length,
+      },
+      storageId: "cs_qk",
+      fileId: "fid_etag",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: makeRangeFetch({ changeEtagOnSecondChunk: true }),
+    });
+    await expect(mismatchRes.text()).rejects.toThrow(/ETag mismatch/);
+  });
 });
 
 describe("getVirtualEmbyTmdbImageBaseUrl", () => {

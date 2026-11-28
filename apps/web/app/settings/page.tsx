@@ -12,6 +12,7 @@ import { UnbindStorageButton } from "../../components/unbind-storage-button";
 import { PushNotificationForm } from "../../components/push-notification-form";
 import { MediaServerRefreshForm } from "../../components/media-server-refresh-form";
 import { VirtualEmbyPanel } from "../../components/virtual-emby-panel";
+import { getVirtualEmbyBackfillStatus } from "../../lib/virtual-emby-backfill-runner";
 import { PreferredLanguageForm } from "../../components/preferred-language-form";
 import { SelectionPreferenceForm } from "../../components/selection-preference-form";
 import { LlmConfigForm } from "../../components/llm-config-form";
@@ -92,6 +93,7 @@ import {
 import {
   brandSupportsProwlarr,
   brandsSupportingProwlarr,
+  countUnindexedVirtualEmbySeasons,
   ensureVirtualEmbyToken,
   formatDriveSpaceSummary,
   FREE_LLM_PRESET,
@@ -939,13 +941,15 @@ async function VirtualEmbySection() {
   if (!accountId || accountId === "acct_unauthenticated") return null;
   const repository = getWorkflowRepository();
   const isRemote = isRemoteRequest(hdrs);
-  const [enabled, account, counts] = await Promise.all([
+  const [enabled, account, counts, unindexed] = await Promise.all([
     isVirtualEmbyEnabled(repository),
     repository.getAccountById(accountId),
     loadVirtualEmbyPlayableCounts(repository, accountId, { allowProxyStreams: !isRemote }),
+    countUnindexedVirtualEmbySeasons(repository, accountId),
   ]);
   const token = enabled ? await ensureVirtualEmbyToken(repository, accountId) : "";
   const initialServerUrl = `${resolveRequestOrigin(hdrs)}/emby`;
+  const initialBackfillStatus = getVirtualEmbyBackfillStatus(accountId);
 
   return (
     <section id="virtual-emby" className="panel" style={{ maxWidth: 720 }}>
@@ -968,6 +972,8 @@ async function VirtualEmbySection() {
         isOwner={isOwner}
         isRemote={isRemote}
         counts={counts}
+        unindexedSeasons={unindexed.unindexedSeasons}
+        initialBackfillStatus={initialBackfillStatus}
       />
     </section>
   );

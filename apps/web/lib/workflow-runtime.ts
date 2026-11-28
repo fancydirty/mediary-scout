@@ -2664,6 +2664,31 @@ export function createPlaybackExecutorForStorage(storage: ConnectedStorage): Sto
   });
 }
 
+/** Build a gently-paced StorageExecutor for bulk read-only library indexing (e.g.
+ *  backfilling legacy `tracked_seasons.storageDirectoryId` into `episode_copies`).
+ *  Uses safe 115 pacing (500ms) and a generous read-only API call ceiling (2000). */
+export function createScanExecutorForStorage(storage: ConnectedStorage): StorageExecutor {
+  const { cookie, credential } = extractStorageCredential(storage.provider, storage.payload);
+  const scopeCids = [storage.rootCid, storage.moviesCid, storage.tvCid, storage.animeCid].filter(
+    (cid): cid is string => Boolean(cid),
+  );
+  const brand = isRegisteredStorageProvider(storage.provider) ? getStorageBrand(storage.provider) : null;
+  return createExecutorForBrand({
+    provider: storage.provider,
+    cookie,
+    ...(credential !== null ? { credential } : {}),
+    scopeCids,
+    env: {
+      ...process.env,
+      MEDIA_TRACK_115_MIN_DELAY_MS: process.env.MEDIA_TRACK_115_MIN_DELAY_MS ?? "500",
+      MEDIA_TRACK_115_MAX_API_CALLS: "2000",
+    },
+    ...(brand?.authKind === "token"
+      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
+      : {}),
+  });
+}
+
 /**
  * Provision a drive's media tree (Mediary Scout/{Movies,TV,Anime}) under the
  * account root and return the CIDs. Uses an UNRESTRICTED bootstrap executor — a

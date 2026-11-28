@@ -2,11 +2,14 @@
 
 import { useCallback, useEffect, useRef, useState, useTransition } from "react";
 import { useRouter } from "../lib/use-router";
-import { Check, Copy, Eye, EyeOff, LoaderCircle, Power, RefreshCw } from "lucide-react";
+import { Check, Copy, DatabaseBackup, Eye, EyeOff, LoaderCircle, Power, RefreshCw } from "lucide-react";
 import {
+  getVirtualEmbyBackfillStatusAction,
   regenerateVirtualEmbyTokenAction,
   setVirtualEmbyEnabledAction,
+  startVirtualEmbyBackfillAction,
 } from "../app/actions";
+import type { VirtualEmbyBackfillJobSnapshot } from "../lib/virtual-emby-backfill-runner";
 import { runAction } from "../lib/run-action";
 
 export interface VirtualEmbyPanelProps {
@@ -21,6 +24,8 @@ export interface VirtualEmbyPanelProps {
     series: number;
     episodes: number;
   };
+  unindexedSeasons?: number;
+  initialBackfillStatus?: VirtualEmbyBackfillJobSnapshot;
 }
 
 export function VirtualEmbyPanel({
@@ -31,6 +36,8 @@ export function VirtualEmbyPanel({
   isOwner,
   isRemote = false,
   counts,
+  unindexedSeasons = 0,
+  initialBackfillStatus,
 }: VirtualEmbyPanelProps) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
@@ -40,6 +47,10 @@ export function VirtualEmbyPanel({
   const [copiedField, setCopiedField] = useState<"url" | "user" | "token" | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [clientOrigin, setClientOrigin] = useState<string | null>(null);
+  const [backfill, setBackfill] = useState<VirtualEmbyBackfillJobSnapshot | null>(
+    initialBackfillStatus ?? null,
+  );
+  const [isStartingBackfill, setIsStartingBackfill] = useState(false);
 
   useEffect(() => {
     setEnabled(initialEnabled);
@@ -70,6 +81,67 @@ export function VirtualEmbyPanel({
     },
     [],
   );
+
+  useEffect(() => {
+    if (backfill?.status !== "running") return;
+    let active = true;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    const poll = async () => {
+      try {
+        const res = await getVirtualEmbyBackfillStatusAction();
+        if (!active) return;
+        if (res.ok && res.snapshot) {
+          setBackfill(res.snapshot);
+          if (res.snapshot.status === "completed") {
+            showStatus(
+              `✅ 历史片源索引完成：新入库 ${res.snapshot.indexedSeasons} 季 · ${res.snapshot.indexedEpisodes} 集`,
+              6000,
+            );
+            router.refresh();
+            return;
+          }
+          if (res.snapshot.status === "failed") {
+            showStatus(`❌ 历史片源索引失败：${res.snapshot.fatalError ?? "未知错误"}`, 6000);
+            return;
+          }
+        }
+      } catch {
+        // Keep polling transiently
+      }
+      if (active) {
+        pollTimer = setTimeout(() => {
+          void poll();
+        }, 2000);
+      }
+    };
+    pollTimer = setTimeout(() => {
+      void poll();
+    }, 1500);
+    return () => {
+      active = false;
+      if (pollTimer) clearTimeout(pollTimer);
+    };
+  }, [backfill?.status, router, showStatus]);
+
+  const handleStartBackfill = async () => {
+    if (isStartingBackfill || backfill?.status === "running") return;
+    setIsStartingBackfill(true);
+    try {
+      const r = await runAction(
+        () => startVirtualEmbyBackfillAction(),
+        (msg) => showStatus(`❌ ${msg}`),
+      );
+      if (!r.ok) return;
+      if (r.value.ok && r.value.snapshot) {
+        setBackfill(r.value.snapshot);
+        showStatus("⏳ 已在后台开始同步历史片源索引，可留在页面查看进度...", 4000);
+      } else {
+        showStatus(`❌ ${r.value.message ?? "启动同步失败"}`);
+      }
+    } finally {
+      setIsStartingBackfill(false);
+    }
+  };
 
   const serverUrl = clientOrigin ? `${clientOrigin}/emby` : initialServerUrl;
 
@@ -157,6 +229,32 @@ export function VirtualEmbyPanel({
 
       {enabled ? (
         <div className="virtual-emby-fields">
+          {(unindexedSeasons > 0 || backfill?.status === "running") ? (
+            <div className="virtual-emby-row">
+              <label className="push-label">历史片源索引</label>
+              <div className="virtual-emby-copy-line">
+                <span className="panel-note" style={{ flex: 1 }}>
+                  {backfill?.status === "running"
+                    ? `正在索引：${backfill.scannedSeasons} / ${backfill.totalSeasons || unindexedSeasons} 季 · 已新增 ${backfill.indexedEpisodes} 集…`
+                    : `检测到 ${unindexedSeasons} 个早期已获取目录尚未写入播放索引，同步后即可在 Emby 播放器直接观看`}
+                </span>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={handleStartBackfill}
+                  disabled={isStartingBackfill || backfill?.status === "running"}
+                >
+                  {isStartingBackfill || backfill?.status === "running" ? (
+                    <LoaderCircle size={13} className="spin" aria-hidden />
+                  ) : (
+                    <DatabaseBackup size={13} aria-hidden />
+                  )}
+                  {backfill?.status === "running" ? "索引中…" : "同步历史片源"}
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           <div className="virtual-emby-row">
             <label className="push-label">服务器地址（Emby）</label>
             <div className="virtual-emby-copy-line">

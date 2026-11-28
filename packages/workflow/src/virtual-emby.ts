@@ -992,39 +992,9 @@ function shortBrandLabel(storage: ConnectedStorage): string {
   return storage.provider;
 }
 
-function inferVideoDimensions(
-  quality: string | null,
-  sizeBytes: number | null,
-  isMovie: boolean,
-): { width: number; height: number; displayTitle: string } | null {
-  const q = quality?.trim() ?? "";
-  if (/(?:4k|2160|uhd)/i.test(q)) {
-    return { width: 3840, height: 2160, displayTitle: "4K" };
-  }
-  if (/1080/i.test(q)) {
-    return { width: 1920, height: 1080, displayTitle: "1080p" };
-  }
-  if (/720/i.test(q)) {
-    return { width: 1280, height: 720, displayTitle: "720p" };
-  }
-  if (sizeBytes !== null && sizeBytes > 0) {
-    const gib = 1024 * 1024 * 1024;
-    const mib = 1024 * 1024;
-    if (isMovie) {
-      if (sizeBytes >= 15 * gib) return { width: 3840, height: 2160, displayTitle: "4K" };
-      if (sizeBytes >= 2 * gib) return { width: 1920, height: 1080, displayTitle: "1080p" };
-    } else {
-      if (sizeBytes >= 4 * gib) return { width: 3840, height: 2160, displayTitle: "4K" };
-      if (sizeBytes >= 600 * mib) return { width: 1920, height: 1080, displayTitle: "1080p" };
-    }
-  }
-  return null;
-}
-
-function estimateBitrate(sizeBytes: number | null, durationTicks: number, isMovie: boolean): number | undefined {
-  if (sizeBytes === null || sizeBytes <= 0) return undefined;
-  const durationSec =
-    durationTicks > 0 ? durationTicks / EMBY_TICKS_PER_SECOND : isMovie ? 7200 : 2700;
+function computeExactBitrate(sizeBytes: number | null, durationTicks: number): number | undefined {
+  if (sizeBytes === null || sizeBytes <= 0 || durationTicks <= 0) return undefined;
+  const durationSec = durationTicks / EMBY_TICKS_PER_SECOND;
   if (durationSec <= 0) return undefined;
   const bps = Math.round((sizeBytes * 8) / durationSec);
   return Number.isFinite(bps) && bps > 0 ? bps : undefined;
@@ -1039,7 +1009,6 @@ function buildMediaSourceDto(
   nowMs?: number,
 ): Record<string, unknown> {
   const msId = encodeEmbyMediaSourceId(copy.storage.id, copy.fileId);
-  const isMovie = itemId.startsWith("mov_");
   const labelParts = [`[${shortBrandLabel(copy.storage)}]`];
   if (copy.quality) labelParts.push(copy.quality);
   if (copy.sizeBytes !== null && copy.sizeBytes > 0) labelParts.push(formatByteSize(copy.sizeBytes));
@@ -1055,30 +1024,15 @@ function buildMediaSourceDto(
     ...(nowMs !== undefined ? { nowMs } : {}),
   });
   const streamPath = `/emby/Videos/${itemId}/stream?Static=true&MediaSourceId=${encodeURIComponent(msId)}&api_key=${encodeURIComponent(playbackToken)}`;
-  const videoDim = inferVideoDimensions(copy.quality, copy.sizeBytes, isMovie);
-  const bitrate = estimateBitrate(copy.sizeBytes, durationTicks, isMovie);
-  // Provide only resolution hints (no fabricated codec/audio streams) so players like Yamby/AfuseKt
-  // show 4K/1080p instead of "SD / 0Kbps / strm" while still probing real tracks via SupportsProbing=true.
-  const mediaStreams: Record<string, unknown>[] = videoDim
-    ? [
-        {
-          Type: "Video",
-          Index: 0,
-          Width: videoDim.width,
-          Height: videoDim.height,
-          DisplayTitle: videoDim.displayTitle,
-          IsDefault: true,
-          IsExternal: false,
-        },
-      ]
-    : [];
+  // Only report Bitrate when real durationTicks is known; omit Container and MediaStreams
+  // rather than fabricating format/codec/dimension metadata so players probe real tracks.
+  const bitrate = computeExactBitrate(copy.sizeBytes, durationTicks);
 
   return {
     Protocol: "Http",
     Id: msId,
     Path: streamPath,
     Type: "Default",
-    Container: "mkv",
     Size: copy.sizeBytes ?? undefined,
     ...(bitrate !== undefined ? { Bitrate: bitrate } : {}),
     Name: name,
@@ -1092,7 +1046,7 @@ function buildMediaSourceDto(
     RequiresClosing: false,
     SupportsProbing: true,
     DirectStreamUrl: streamPath,
-    MediaStreams: mediaStreams,
+    MediaStreams: [],
     Formats: [],
     RequiredHttpHeaders: {},
     ReadAtNativeFramerate: false,
@@ -1118,6 +1072,57 @@ function buildUserDataDto(progress: PlaybackProgress | null, unplayedItemCount?:
   };
 }
 
+const LIBRARY_COVER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const LIBRARY_COVER_CACHE_MAX_ENTRIES = 256;
+
+const libraryCoverTagCache = new Map<string, { path: string; expiresAt: number }>();
+
+/** Mint a server-keyed, account-bound opaque cover tag for a library folder and register it
+ *  in the bounded O(1) lookup map so unauthenticated image requests never scan the database
+ *  or leak cross-account artwork. */
+function issueLibraryCoverTag(
+  serverId: string,
+  accountId: string,
+  masterToken: string,
+  library: "movies" | "tv" | "anime",
+  coverImagePath: string,
+  nowMs: number,
+): string {
+  const tag = createHmac("sha256", masterToken)
+    .update(`libcover:${serverId}:${accountId}:${library}:${coverImagePath}`)
+    .digest("hex")
+    .slice(0, 16);
+  const cacheKey = `${serverId}:${library}:${tag}`;
+  libraryCoverTagCache.delete(cacheKey);
+  if (libraryCoverTagCache.size >= LIBRARY_COVER_CACHE_MAX_ENTRIES) {
+    const oldestKey = libraryCoverTagCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      libraryCoverTagCache.delete(oldestKey);
+    }
+  }
+  libraryCoverTagCache.set(cacheKey, {
+    path: coverImagePath,
+    expiresAt: nowMs + LIBRARY_COVER_CACHE_TTL_MS,
+  });
+  return tag;
+}
+
+function lookupLibraryCoverPath(
+  serverId: string,
+  library: "movies" | "tv" | "anime",
+  tag: string,
+  nowMs: number,
+): string | null {
+  const cacheKey = `${serverId}:${library}:${tag}`;
+  const hit = libraryCoverTagCache.get(cacheKey);
+  if (!hit) return null;
+  if (nowMs >= hit.expiresAt) {
+    libraryCoverTagCache.delete(cacheKey);
+    return null;
+  }
+  return hit.path;
+}
+
 function imageTagHash(imagePath: string): string {
   return createHash("md5").update(imagePath).digest("hex").slice(0, 12);
 }
@@ -1140,7 +1145,7 @@ function imageTagsFor(posterPath: string | null | undefined, backdropPath: strin
 
 function buildLibraryDto(
   library: "movies" | "tv" | "anime",
-  serverId: string,
+  dtoCtx: Pick<DtoContext, "serverId" | "accountId" | "token" | "nowMs">,
   childCount: number,
   coverImagePath?: string | null,
 ): Record<string, unknown> {
@@ -1150,10 +1155,12 @@ function buildLibraryDto(
       : library === "tv"
         ? { id: EMBY_LIBRARY_IDS.tv, name: "剧集", collectionType: "tvshows" }
         : { id: EMBY_LIBRARY_IDS.anime, name: "动漫", collectionType: "tvshows" };
-  const coverTag = coverImagePath ? imageTagHash(coverImagePath) : undefined;
+  const coverTag = coverImagePath
+    ? issueLibraryCoverTag(dtoCtx.serverId, dtoCtx.accountId, dtoCtx.token, library, coverImagePath, dtoCtx.nowMs)
+    : undefined;
   return {
     Name: meta.name,
-    ServerId: serverId,
+    ServerId: dtoCtx.serverId,
     Id: meta.id,
     IsFolder: true,
     Type: "CollectionFolder",
@@ -1397,7 +1404,13 @@ export async function handleVirtualEmbyRequest(
       segments[3],
       ctx.repository,
       ctx.tmdbImageBaseUrl ?? DEFAULT_TMDB_IMAGE_BASE,
-      req.query.get("tag") ?? req.query.get("Tag") ?? undefined,
+      {
+        serverId,
+        nowMs,
+        ...(req.query.get("tag") ?? req.query.get("Tag")
+          ? { tag: (req.query.get("tag") ?? req.query.get("Tag"))! }
+          : {}),
+      },
     );
   }
 
@@ -1571,7 +1584,7 @@ export async function handleVirtualEmbyRequest(
     ((lower[0] === "users" && lower[2] === "views") ||
       (lower[0] === "library" && (lower[1] === "mediafolders" || lower[1] === "virtualfolders")))
   ) {
-    const views = buildLibraryViews(catalog, serverId);
+    const views = buildLibraryViews(catalog, dtoCtx);
     if (lower[1] === "virtualfolders") {
       return {
         kind: "json",
@@ -1893,38 +1906,22 @@ async function handleItemImageRequest(
   imageType: string,
   repo: WorkflowRepository,
   tmdbImageBaseUrl: string,
-  tag?: string,
+  opts: { serverId: string; nowMs: number; tag?: string },
 ): Promise<VirtualEmbyResult> {
   const ref = parseEmbyItemId(itemId);
   if (!ref) {
     return { kind: "empty", status: 404 };
   }
-  const states = await repo.listAllTrackedSeasonStates();
   const base = tmdbImageBaseUrl.replace(/\/+$/, "");
 
   if (ref.kind === "library") {
-    const targetType: MediaType =
-      ref.library === "movies" ? "movie" : ref.library === "anime" ? "anime" : "tv";
-    const candidates = states.filter((s) => s.title.type === targetType);
-    const trimmedTag = tag?.trim();
-    let coverPath: string | null = null;
-    if (trimmedTag) {
-      for (const s of candidates) {
-        const candidatePath = s.title.backdropPath ?? s.title.posterPath;
-        if (candidatePath && imageTagHash(candidatePath) === trimmedTag) {
-          coverPath = candidatePath;
-          break;
-        }
-      }
-    } else {
-      // Only fall back without a tag on single-account instances so multi-user instances
-      // never leak another user's private library artwork via unauthenticated library URLs.
-      const accounts = await repo.listAccounts();
-      if (accounts.length <= 1) {
-        const withArt = candidates.find((s) => Boolean(s.title.backdropPath ?? s.title.posterPath));
-        coverPath = withArt ? (withArt.title.backdropPath ?? withArt.title.posterPath ?? null) : null;
-      }
+    const trimmedTag = opts.tag?.trim();
+    if (!trimmedTag) {
+      return { kind: "empty", status: 404 };
     }
+    // O(1) lookup against server-keyed, account-bound tags issued by authenticated Views —
+    // zero DB scan and impossible to retrieve another account's library cover by guessing a hash.
+    const coverPath = lookupLibraryCoverPath(opts.serverId, ref.library, trimmedTag, opts.nowMs);
     if (!coverPath) {
       return { kind: "empty", status: 404 };
     }
@@ -1937,6 +1934,7 @@ async function handleItemImageRequest(
     };
   }
 
+  const states = await repo.listAllTrackedSeasonStates();
   const targetMediaType: MediaType = ref.kind === "movie" ? "movie" : ref.mediaType;
   const matched = states.find(
     (s) => s.title.tmdbId === ref.tmdbId && s.title.type === targetMediaType,
@@ -2233,21 +2231,21 @@ function pickLibraryCoverPath(
   return null;
 }
 
-function buildLibraryViews(catalog: AccountCatalog, serverId: string): Record<string, unknown>[] {
+function buildLibraryViews(catalog: AccountCatalog, dtoCtx: DtoContext): Record<string, unknown>[] {
   const views: Record<string, unknown>[] = [];
   if (catalog.movies.length > 0) {
-    views.push(buildLibraryDto("movies", serverId, catalog.movies.length, pickLibraryCoverPath(catalog.movies)));
+    views.push(buildLibraryDto("movies", dtoCtx, catalog.movies.length, pickLibraryCoverPath(catalog.movies)));
   }
   if (catalog.tvSeries.length > 0) {
-    views.push(buildLibraryDto("tv", serverId, catalog.tvSeries.length, pickLibraryCoverPath(catalog.tvSeries)));
+    views.push(buildLibraryDto("tv", dtoCtx, catalog.tvSeries.length, pickLibraryCoverPath(catalog.tvSeries)));
   }
   if (catalog.animeSeries.length > 0) {
-    views.push(buildLibraryDto("anime", serverId, catalog.animeSeries.length, pickLibraryCoverPath(catalog.animeSeries)));
+    views.push(buildLibraryDto("anime", dtoCtx, catalog.animeSeries.length, pickLibraryCoverPath(catalog.animeSeries)));
   }
   // Never return an empty Views list (some Emby clients error if Views is empty).
   if (views.length === 0) {
-    views.push(buildLibraryDto("movies", serverId, 0));
-    views.push(buildLibraryDto("tv", serverId, 0));
+    views.push(buildLibraryDto("movies", dtoCtx, 0));
+    views.push(buildLibraryDto("tv", dtoCtx, 0));
   }
   return views;
 }
@@ -2258,13 +2256,13 @@ function findSingleItemDto(
   dtoCtx: DtoContext,
 ): Record<string, unknown> | null {
   if (itemId === EMBY_LIBRARY_IDS.movies) {
-    return buildLibraryDto("movies", dtoCtx.serverId, catalog.movies.length, pickLibraryCoverPath(catalog.movies));
+    return buildLibraryDto("movies", dtoCtx, catalog.movies.length, pickLibraryCoverPath(catalog.movies));
   }
   if (itemId === EMBY_LIBRARY_IDS.tv) {
-    return buildLibraryDto("tv", dtoCtx.serverId, catalog.tvSeries.length, pickLibraryCoverPath(catalog.tvSeries));
+    return buildLibraryDto("tv", dtoCtx, catalog.tvSeries.length, pickLibraryCoverPath(catalog.tvSeries));
   }
   if (itemId === EMBY_LIBRARY_IDS.anime) {
-    return buildLibraryDto("anime", dtoCtx.serverId, catalog.animeSeries.length, pickLibraryCoverPath(catalog.animeSeries));
+    return buildLibraryDto("anime", dtoCtx, catalog.animeSeries.length, pickLibraryCoverPath(catalog.animeSeries));
   }
 
   const movie = catalog.movieById.get(itemId);

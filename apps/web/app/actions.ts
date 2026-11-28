@@ -1678,3 +1678,41 @@ export async function regenerateVirtualEmbyTokenAction(): Promise<VirtualEmbyAct
   }
 }
 
+export interface VirtualEmbyBackfillActionResult {
+  ok: boolean;
+  snapshot?: import("../lib/virtual-emby-backfill-runner").VirtualEmbyBackfillJobSnapshot;
+  message?: string;
+}
+
+/** Start asynchronous historical library indexing (`storageDirectoryId` -> `episode_copies`)
+ *  for the current account so pre-existing media appears in Virtual Emby. */
+export async function startVirtualEmbyBackfillAction(): Promise<VirtualEmbyBackfillActionResult> {
+  assertNotDemo();
+  try {
+    const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const { startVirtualEmbyBackfill } = await import("../lib/virtual-emby-backfill-runner");
+    const accountId = await requireAuthenticatedAccountId();
+    const snapshot = startVirtualEmbyBackfill(accountId);
+    return { ok: true, snapshot };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** Poll live status of the current account's historical Virtual Emby library backfill job. */
+export async function getVirtualEmbyBackfillStatusAction(): Promise<VirtualEmbyBackfillActionResult> {
+  try {
+    const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const { getVirtualEmbyBackfillStatus } = await import("../lib/virtual-emby-backfill-runner");
+    const accountId = await requireAuthenticatedAccountId();
+    const snapshot = getVirtualEmbyBackfillStatus(accountId);
+    if (snapshot.status === "completed") {
+      revalidatePath("/settings");
+      revalidatePath("/show/[tmdbId]", "page");
+    }
+    return { ok: true, snapshot };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
