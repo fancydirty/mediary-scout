@@ -279,7 +279,8 @@ describe("Virtual Emby historical library backfill", () => {
 
     const exec115 = makeFakeExecutor({
       dir_interstellar: [
-        makeFile("fid_trailer", "trailer.mp4", 15_000_000, "dir_interstellar", null),
+        // Even an oversized trailer/featurette file must be skipped in favor of the feature film
+        makeFile("fid_trailer_huge", "Interstellar.Official.Trailer.4K.mkv", 200_000_000_000, "dir_interstellar", null),
         makeFile("fid_interstellar_4k", "Interstellar.2014.2160p.REMUX.mkv", 114_000_000_000, "dir_interstellar", null),
       ],
     });
@@ -444,7 +445,90 @@ describe("Virtual Emby historical library backfill", () => {
     expect(result.errors).toHaveLength(1);
     expect(result.errors[0]).toMatch(/登录凭证已失效/);
     // Stopped 115 after first auth error instead of calling dir_2
+    expect(result.cancelled).toBe(false);
     expect(exec115.listVideoFiles).toHaveBeenCalledTimes(1);
     expect(exec123.listVideoFiles).toHaveBeenCalledTimes(1);
+  });
+
+  it("accounts for remaining directories and reports cancelled=true when aborted mid-scan", async () => {
+    const repo = createSqliteWorkflowRepository({ path: ":memory:" });
+    await repo.upsertConnectedStorage(makeStorage({ id: "cs_115", provider: "pan115" }));
+    for (const [id, tmdbId, dir] of [
+      ["ts_c1", 201, "dir_c1"],
+      ["ts_c2", 202, "dir_c2"],
+    ] as const) {
+      await repo.saveWorkflowRunSnapshot({
+        accountId: "acct_default",
+        connectedStorageId: "cs_115",
+        title: {
+          id: `mt_${tmdbId}`,
+          tmdbId,
+          type: "movie",
+          title: `Movie ${tmdbId}`,
+          originalTitle: `Movie ${tmdbId}`,
+          year: 2026,
+          aliases: [],
+        },
+        season: {
+          id,
+          mediaTitleId: `mt_${tmdbId}`,
+          seasonNumber: 1,
+          totalEpisodes: 1,
+          latestAiredEpisode: 1,
+          latestAiredSource: "metadata",
+          status: "completed",
+          qualityPreference: "4K",
+          storageDirectoryId: dir,
+        },
+        workflowRun: {
+          id: `run_${tmdbId}`,
+          kind: "type2_init",
+          status: "succeeded",
+          trackedSeasonId: id,
+          startedAt: "2026-01-01T00:00:00.000Z",
+          finishedAt: "2026-01-01T00:01:00.000Z",
+          auditEvents: [],
+        },
+        episodes: [
+          {
+            trackedSeasonId: id,
+            episodeCode: "S01E01",
+            airStatus: "aired",
+            obtained: true,
+            verifiedFileIds: [],
+            metadataStatus: "confirmed",
+            title: `Movie ${tmdbId}`,
+            airDate: "2026-01-01",
+          },
+        ],
+        resourceSnapshots: [],
+        decisions: [],
+        transferAttempts: [],
+        notifications: [],
+      });
+    }
+
+    const abortController = new AbortController();
+    const exec115 = {
+      listVideoFiles: vi.fn(async (dir: string) => {
+        abortController.abort();
+        return [makeFile(`fid_${dir}`, `Movie.${dir}.mkv`, 5_000_000_000, dir, null)];
+      }),
+    } as unknown as StorageExecutor;
+
+    const result = await backfillVirtualEmbyCopies({
+      repository: repo,
+      accountId: "acct_default",
+      perDriveDelayMs: 0,
+      signal: abortController.signal,
+      createExecutor: () => exec115,
+    });
+
+    expect(result.cancelled).toBe(true);
+    expect(result.totalSeasons).toBe(2);
+    expect(result.scannedSeasons).toBe(2);
+    expect(result.indexedSeasons).toBe(1);
+    expect(result.failedSeasons).toBe(1);
+    expect(result.errors[0]).toMatch(/已取消/);
   });
 });

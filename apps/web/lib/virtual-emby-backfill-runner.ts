@@ -89,7 +89,7 @@ export function startVirtualEmbyBackfill(accountId: string): VirtualEmbyBackfill
     })
     .then((result) => {
       jobs.set(accountId, {
-        status: "completed",
+        status: result.cancelled ? "failed" : "completed",
         totalSeasons: result.totalSeasons,
         scannedSeasons: result.scannedSeasons,
         indexedSeasons: result.indexedSeasons,
@@ -100,7 +100,7 @@ export function startVirtualEmbyBackfill(accountId: string): VirtualEmbyBackfill
         startedAt,
         finishedAt: new Date().toISOString(),
         durationMs: result.durationMs,
-        fatalError: null,
+        fatalError: result.cancelled ? "历史片源索引已被取消" : null,
       });
     })
     .catch((error) => {

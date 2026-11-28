@@ -30,6 +30,14 @@ const DEFAULT_PER_DRIVE_DELAY_MS = 150;
 const MAIN_VIDEO_THRESHOLD_BYTES = 100 * 1024 * 1024;
 const SAMPLE_FILTER_BYTES = 20 * 1024 * 1024;
 const BACKFILL_RUN_ID = "virtual_emby_backfill";
+const EXTRA_OR_TRAILER_RE =
+  /(?:^|[\s._\-[\]()])(?:trailer|teaser|sample|featurette|behind[\s._-]*the[\s._-]*scenes|making[\s._-]*of|deleted[\s._-]*scenes?|bonus|extras?|preview|promo|ncop|nced)(?:$|[\s._\-[\]()])|(?:预告片?|花絮|片花|特辑|幕后|删减片段|彩蛋)/i;
+
+function isExtraOrTrailerFileName(name: string | undefined): boolean {
+  if (!name) return false;
+  const stem = name.replace(/\.[A-Za-z0-9]+$/, "");
+  return EXTRA_OR_TRAILER_RE.test(stem);
+}
 
 export interface VirtualEmbyUnindexedCounts {
   unindexedSeasons: number;
@@ -48,6 +56,7 @@ export interface VirtualEmbyBackfillProgress {
 }
 
 export interface VirtualEmbyBackfillResult extends VirtualEmbyBackfillProgress {
+  cancelled: boolean;
   durationMs: number;
 }
 
@@ -181,8 +190,12 @@ function buildCopiesFromDirectoryListing(
 
   if (state.title.type === "movie") {
     if (existingCodes.size > 0) return [];
-    const sorted = sortVideosDesc(videoFiles);
-    const primary = sorted[0];
+    const featureCandidates = videoFiles.filter(
+      (vf) => Boolean(vf.id) && !isExtraOrTrailerFileName(vf.name),
+    );
+    if (featureCandidates.length === 0) return [];
+    const filtered = filterOutTinySamples(sortVideosDesc(featureCandidates));
+    const primary = filtered[0];
     if (!primary?.id) return [];
     return [
       {
@@ -297,9 +310,10 @@ export async function backfillVirtualEmbyCopies(input: {
   emitProgress();
 
   if (candidates.length === 0 || !input.repository.insertEpisodeCopiesIfAbsent) {
-    return { ...progress, durationMs: Date.now() - startedMs };
+    return { ...progress, cancelled: Boolean(input.signal?.aborted), durationMs: Date.now() - startedMs };
   }
 
+  let cancelled = false;
   // Group candidates by storageId so different drives scan in parallel while each
   // single drive lists directories strictly one by one.
   const byDrive = new Map<string, { storage: ConnectedStorage; items: CandidateSeason[] }>();
@@ -314,6 +328,24 @@ export async function backfillVirtualEmbyCopies(input: {
 
   await Promise.all(
     [...byDrive.values()].map(async ({ storage, items }) => {
+      const recordCancelledRemainder = (startIndex: number) => {
+        cancelled = true;
+        const remaining = items.length - startIndex;
+        if (remaining > 0) {
+          progress.failedSeasons += remaining;
+          progress.scannedSeasons += remaining;
+          progress.errors.push(
+            `${storage.label || storage.provider}: 索引已取消，剩余 ${remaining} 个目录未处理`,
+          );
+          emitProgress();
+        }
+      };
+
+      if (input.signal?.aborted) {
+        recordCancelledRemainder(0);
+        return;
+      }
+
       let executor: StorageExecutor;
       try {
         executor = input.createExecutor(storage);
@@ -327,11 +359,17 @@ export async function backfillVirtualEmbyCopies(input: {
       }
 
       for (let i = 0; i < items.length; i += 1) {
-        if (input.signal?.aborted) break;
+        if (input.signal?.aborted) {
+          recordCancelledRemainder(i);
+          break;
+        }
         const candidate = items[i]!;
         if (i > 0 && perDriveDelayMs > 0) {
           await delayWithAbort(perDriveDelayMs, input.signal);
-          if (input.signal?.aborted) break;
+          if (input.signal?.aborted) {
+            recordCancelledRemainder(i);
+            break;
+          }
         }
         try {
           const videoFiles = await executor.listVideoFiles(candidate.state.season.storageDirectoryId);
@@ -376,6 +414,7 @@ export async function backfillVirtualEmbyCopies(input: {
 
   return {
     ...progress,
+    cancelled,
     errors: [...progress.errors],
     durationMs: Date.now() - startedMs,
   };
