@@ -99,8 +99,11 @@ async function ensureVirtualEmbyImageSecret(
     return existing;
   }
   const generated = randomBytes(32).toString("hex");
-  if (repo.setSettingIfAbsent) {
-    return repo.setSettingIfAbsent(VIRTUAL_EMBY_SETTING_KEYS.imageSecret, generated);
+  if (!existing && repo.setSettingIfAbsent) {
+    const stored = (await repo.setSettingIfAbsent(VIRTUAL_EMBY_SETTING_KEYS.imageSecret, generated)).trim();
+    if (/^[0-9a-f]{64}$/i.test(stored)) {
+      return stored;
+    }
   }
   await repo.setSetting(VIRTUAL_EMBY_SETTING_KEYS.imageSecret, generated);
   return generated;
@@ -1145,14 +1148,19 @@ function verifyLibraryCoverTag(
   if (dot <= 0 || dot !== tag.lastIndexOf(".")) return null;
   const encodedPath = tag.slice(0, dot);
   const sig = tag.slice(dot + 1);
-  if (!/^[0-9a-f]{16}$/i.test(sig) || encodedPath.length > 128) return null;
+  if (!/^[0-9a-f]{16}$/i.test(sig) || !/^[A-Za-z0-9_-]{1,128}$/.test(encodedPath)) return null;
   let decodedPath: string;
   try {
     decodedPath = Buffer.from(encodedPath, "base64url").toString("utf8");
   } catch {
     return null;
   }
-  if (!SAFE_TMDB_IMAGE_PATH_RE.test(decodedPath)) return null;
+  if (
+    !SAFE_TMDB_IMAGE_PATH_RE.test(decodedPath) ||
+    Buffer.from(decodedPath, "utf8").toString("base64url") !== encodedPath
+  ) {
+    return null;
+  }
   const expectedSig = createHmac("sha256", imageSecret)
     .update(`libcover:${serverId}:${library}:${decodedPath}`)
     .digest("hex")

@@ -488,7 +488,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   /** Atomically insert episode copies ONLY when `(tracked_season_id, episode_code, storage_id)`
    *  does not already exist — never overwrites existing rows or `missing_on_drive` tombstones.
    *  Returns the count of newly inserted rows. */
-  insertEpisodeCopiesIfAbsent?(copies: readonly EpisodeCopy[]): Promise<number>;
+  insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number>;
   /** Lazily update physical file status of one drive copy (e.g. `missing_on_drive` on 404)
    *  WITHOUT mutating `episode_states.obtained`, so patrol never resurrects user-deleted files. */
   setEpisodeCopyFileStatus?(input: {

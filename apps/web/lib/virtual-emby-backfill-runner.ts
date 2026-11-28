@@ -428,7 +428,13 @@ export async function startVirtualEmbyBackfill(
     });
 
   if (options?.schedule) {
-    options.schedule(runTask);
+    try {
+      options.schedule(runTask);
+    } catch (error) {
+      scanAbort.abort(error);
+      await runTask;
+      throw error;
+    }
   } else {
     void runTask;
   }

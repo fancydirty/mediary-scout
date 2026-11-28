@@ -265,7 +265,7 @@ function buildCopiesFromDirectoryListing(
   );
   const filesByCode = new Map<string, Array<{ id: string; sizeBytes: number }>>();
   for (const vf of videoFiles) {
-    if (!vf.id) continue;
+    if (!vf.id || !vf.name?.trim() || isExtraOrTrailerFileName(vf.name)) continue;
     const code = inferSeasonFileEpisodeCode(vf.name, state.season.seasonNumber, vf.episodeCode);
     if (!code) continue;
     if (!obtainedCodes.has(code) || existingCodes.has(code)) continue;
@@ -354,13 +354,7 @@ export async function backfillVirtualEmbyCopies(input: {
   };
   emitProgress();
 
-  if (candidates.length === 0 || !input.repository.insertEpisodeCopiesIfAbsent) {
-    if (candidates.length > 0 && input.signal?.aborted) {
-      progress.scannedSeasons = candidates.length;
-      progress.failedSeasons = candidates.length;
-      progress.errors.push(`索引已取消，剩余 ${candidates.length} 个目录未处理`);
-      emitProgress();
-    }
+  if (candidates.length === 0) {
     return { ...progress, cancelled: Boolean(input.signal?.aborted), durationMs: Date.now() - startedMs };
   }
 
@@ -427,7 +421,7 @@ export async function backfillVirtualEmbyCopies(input: {
           const nowIso = nowFn().toISOString();
           const newCopies = buildCopiesFromDirectoryListing(candidate, videoFiles, nowIso);
           if (newCopies.length > 0) {
-            const inserted = await input.repository.insertEpisodeCopiesIfAbsent!(newCopies);
+            const inserted = await input.repository.insertEpisodeCopiesIfAbsent(newCopies);
             if (inserted > 0) {
               progress.indexedSeasons += 1;
               progress.indexedEpisodes += inserted;

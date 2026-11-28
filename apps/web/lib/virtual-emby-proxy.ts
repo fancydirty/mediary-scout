@@ -644,6 +644,9 @@ export async function streamProxiedDownload(input: {
               const { done, value } = await reader.read();
               if (done) {
                 const leftover = currentChunkRemaining;
+                if (leftover > 0) {
+                  currentController?.abort(new Error("VIRTUAL_EMBY_PROXY: upstream CDN truncated sub-range"));
+                }
                 currentCleanup?.();
                 currentCleanup = null;
                 currentReader = null;
@@ -701,6 +704,13 @@ export async function streamProxiedDownload(input: {
         headers: outHeaders,
       });
     }
+  }
+
+  if (upstream.status === 304 || upstream.status === 416) {
+    await initialBody.cancel().catch(() => undefined);
+    controller.abort();
+    cleanup();
+    return new Response(null, { status: upstream.status, headers: outHeaders });
   }
 
   // Standard single-response zero-buffering passthrough stream (small bounded ranges,
