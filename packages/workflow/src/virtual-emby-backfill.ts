@@ -191,7 +191,7 @@ function buildCopiesFromDirectoryListing(
   if (state.title.type === "movie") {
     if (existingCodes.size > 0) return [];
     const featureCandidates = videoFiles.filter(
-      (vf) => Boolean(vf.id) && !isExtraOrTrailerFileName(vf.name),
+      (vf) => Boolean(vf.id) && Boolean(vf.name?.trim()) && !isExtraOrTrailerFileName(vf.name),
     );
     if (featureCandidates.length === 0) return [];
     const filtered = filterOutTinySamples(sortVideosDesc(featureCandidates));
@@ -310,6 +310,12 @@ export async function backfillVirtualEmbyCopies(input: {
   emitProgress();
 
   if (candidates.length === 0 || !input.repository.insertEpisodeCopiesIfAbsent) {
+    if (candidates.length > 0 && input.signal?.aborted) {
+      progress.scannedSeasons = candidates.length;
+      progress.failedSeasons = candidates.length;
+      progress.errors.push(`索引已取消，剩余 ${candidates.length} 个目录未处理`);
+      emitProgress();
+    }
     return { ...progress, cancelled: Boolean(input.signal?.aborted), durationMs: Date.now() - startedMs };
   }
 
