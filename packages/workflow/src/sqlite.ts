@@ -1918,6 +1918,34 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     tx();
   }
 
+  async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {
+    if (copies.length === 0) return 0;
+    const stmt = this.db.prepare(
+      "INSERT OR IGNORE INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?)",
+    );
+    let inserted = 0;
+    const tx = this.db.transaction(() => {
+      for (const copy of copies) {
+        const res = stmt.run(
+          copy.trackedSeasonId,
+          copy.episodeCode,
+          copy.storageId,
+          JSON.stringify(copy.fileIds),
+          copy.sizeBytes !== null && Number.isFinite(copy.sizeBytes) ? Math.trunc(copy.sizeBytes) : null,
+          copy.quality,
+          copy.runId,
+          copy.recordedAt,
+          copy.fileStatus ?? null,
+          copy.verifiedAt ?? null,
+        );
+        inserted += Number(res.changes ?? 0);
+      }
+    });
+    tx();
+    return inserted;
+  }
+
   async markEpisodeCopyFileMissing(input: {
     trackedSeasonId: string;
     episodeCode: string;

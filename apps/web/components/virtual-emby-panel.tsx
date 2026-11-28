@@ -229,28 +229,41 @@ export function VirtualEmbyPanel({
 
       {enabled ? (
         <div className="virtual-emby-fields">
-          {(unindexedSeasons > 0 || backfill?.status === "running") ? (
+          {(unindexedSeasons > 0 ||
+            backfill?.status === "running" ||
+            backfill?.status === "completed" ||
+            backfill?.status === "failed") ? (
             <div className="virtual-emby-row">
               <label className="push-label">历史片源索引</label>
               <div className="virtual-emby-copy-line">
                 <span className="panel-note" style={{ flex: 1 }}>
                   {backfill?.status === "running"
                     ? `正在索引：${backfill.scannedSeasons} / ${backfill.totalSeasons || unindexedSeasons} 季 · 已新增 ${backfill.indexedEpisodes} 集…`
-                    : `检测到 ${unindexedSeasons} 个早期已获取目录尚未写入播放索引，同步后即可在 Emby 播放器直接观看`}
+                    : backfill?.status === "completed"
+                      ? `✅ 上次同步完成：新入库 ${backfill.indexedSeasons} 季 · ${backfill.indexedEpisodes} 集${
+                          backfill.failedSeasons > 0 ? `（${backfill.failedSeasons} 季跳过/失败）` : ""
+                        }${unindexedSeasons > 0 ? ` · 仍有 ${unindexedSeasons} 季待索引` : ""}`
+                      : backfill?.status === "failed"
+                        ? `❌ 历史片源索引失败：${backfill.fatalError ?? "未知错误"}`
+                        : `检测到 ${unindexedSeasons} 个早期已获取目录尚未写入播放索引，同步后即可在 Emby 播放器直接观看`}
                 </span>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  onClick={handleStartBackfill}
-                  disabled={isStartingBackfill || backfill?.status === "running"}
-                >
-                  {isStartingBackfill || backfill?.status === "running" ? (
-                    <LoaderCircle size={13} className="spin" aria-hidden />
-                  ) : (
-                    <DatabaseBackup size={13} aria-hidden />
-                  )}
-                  {backfill?.status === "running" ? "索引中…" : "同步历史片源"}
-                </button>
+                {(unindexedSeasons > 0 ||
+                  backfill?.status === "running" ||
+                  backfill?.status === "failed") ? (
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={handleStartBackfill}
+                    disabled={isStartingBackfill || backfill?.status === "running"}
+                  >
+                    {isStartingBackfill || backfill?.status === "running" ? (
+                      <LoaderCircle size={13} className="spin" aria-hidden />
+                    ) : (
+                      <DatabaseBackup size={13} aria-hidden />
+                    )}
+                    {backfill?.status === "running" ? "索引中…" : "同步历史片源"}
+                  </button>
+                ) : null}
               </div>
             </div>
           ) : null}

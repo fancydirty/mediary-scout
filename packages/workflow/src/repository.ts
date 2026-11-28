@@ -475,6 +475,10 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   findAccountBySetting?(key: string, value: string): Promise<Account | null>;
   /** Record or update physical episode copies landed on a drive (`episode_copies`, C8). */
   upsertEpisodeCopies?(copies: readonly EpisodeCopy[]): Promise<void>;
+  /** Atomically insert episode copies ONLY when `(tracked_season_id, episode_code, storage_id)`
+   *  does not already exist — never overwrites existing rows or `missing_on_drive` tombstones.
+   *  Returns the count of newly inserted rows. */
+  insertEpisodeCopiesIfAbsent?(copies: readonly EpisodeCopy[]): Promise<number>;
   /** Lazily update physical file status of one drive copy (e.g. `missing_on_drive` on 404)
    *  WITHOUT mutating `episode_states.obtained`, so patrol never resurrects user-deleted files. */
   setEpisodeCopyFileStatus?(input: {
@@ -879,6 +883,35 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       }
       this.episodeCopies.set(key, next);
     }
+  }
+
+  async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {
+    let inserted = 0;
+    for (const copy of copies) {
+      const key = `${copy.trackedSeasonId}::${copy.episodeCode}::${copy.storageId}`;
+      if (this.episodeCopies.has(key)) continue;
+      const sizeBytes =
+        copy.sizeBytes !== null && Number.isFinite(copy.sizeBytes) ? Math.trunc(copy.sizeBytes) : null;
+      const next: EpisodeCopy = {
+        trackedSeasonId: copy.trackedSeasonId,
+        episodeCode: copy.episodeCode,
+        storageId: copy.storageId,
+        fileIds: [...copy.fileIds],
+        sizeBytes,
+        quality: copy.quality ?? null,
+        runId: copy.runId,
+        recordedAt: copy.recordedAt,
+      };
+      if (copy.fileStatus === "missing_on_drive") {
+        next.fileStatus = "missing_on_drive";
+      }
+      if (copy.verifiedAt) {
+        next.verifiedAt = copy.verifiedAt;
+      }
+      this.episodeCopies.set(key, next);
+      inserted += 1;
+    }
+    return inserted;
   }
 
   async markEpisodeCopyFileMissing(input: {

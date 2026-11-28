@@ -184,6 +184,16 @@ describe("Virtual Emby historical library backfill", () => {
           title: "第3集",
           airDate: "2009-04-03",
         },
+        {
+          trackedSeasonId: "ts_lurk_s1",
+          episodeCode: "S01E04",
+          airStatus: "aired",
+          obtained: false,
+          verifiedFileIds: [],
+          metadataStatus: "confirmed",
+          title: "第4集",
+          airDate: "2009-04-04",
+        },
       ],
       resourceSnapshots: [],
       decisions: [],
@@ -280,6 +290,8 @@ describe("Virtual Emby historical library backfill", () => {
         makeFile("fid_lurk_e02", "Lurk.S01E02.2160p.mkv", 6_100_000_000, "dir_lurk_s1", "S01E02"),
         makeFile("fid_lurk_e02_sample", "Lurk.S01E02.sample.mkv", 5_000_000, "dir_lurk_s1", "S01E02"),
         makeFile("fid_lurk_e03", "Lurk.EP03.4K.mkv", 6_200_000_000, "dir_lurk_s1", null),
+        // Stray unverified file for obtained=false episode S01E04 must NOT be indexed
+        makeFile("fid_lurk_e04_stray", "Lurk.S01E04.2160p.mkv", 6_300_000_000, "dir_lurk_s1", "S01E04"),
       ],
     });
 
@@ -314,12 +326,39 @@ describe("Virtual Emby historical library backfill", () => {
     expect(byCode.get("S01E01")?.fileIds).toEqual(["old_deleted_e01"]);
     expect(byCode.get("S01E02")?.fileIds).toEqual(["fid_lurk_e02"]);
     expect(byCode.get("S01E03")?.fileIds).toEqual(["fid_lurk_e03"]);
+    expect(byCode.has("S01E04")).toBe(false);
 
     // After backfill: Virtual Emby now sees 1 movie, 1 series, 2 playable episodes; 0 unindexed!
     const afterPlayable = await loadVirtualEmbyPlayableCounts(repo, "acct_default");
     expect(afterPlayable).toEqual({ movies: 1, series: 1, episodes: 2 });
     const afterUnindexed = await countUnindexedVirtualEmbySeasons(repo, "acct_default");
     expect(afterUnindexed.unindexedSeasons).toBe(0);
+
+    // Concurrent tombstone written after discovery must win over atomic insertEpisodeCopiesIfAbsent
+    await repo.setEpisodeCopyFileStatus({
+      trackedSeasonId: "ts_lurk_s1",
+      episodeCode: "S01E02",
+      storageId: "cs_123",
+      fileStatus: "missing_on_drive",
+      verifiedAt: "2026-11-29T01:00:00.000Z",
+    });
+    const raceInserted = await repo.insertEpisodeCopiesIfAbsent([
+      {
+        trackedSeasonId: "ts_lurk_s1",
+        episodeCode: "S01E02",
+        storageId: "cs_123",
+        fileIds: ["fid_lurk_e02_race"],
+        sizeBytes: 6_100_000_000,
+        quality: "4K",
+        runId: "virtual_emby_backfill",
+        recordedAt: "2026-11-29T01:00:01.000Z",
+        fileStatus: "present",
+        verifiedAt: "2026-11-29T01:00:01.000Z",
+      },
+    ]);
+    expect(raceInserted).toBe(0);
+    const postRaceCopies = await repo.listEpisodeCopies("ts_lurk_s1");
+    expect(postRaceCopies.find((c) => c.episodeCode === "S01E02")?.fileStatus).toBe("missing_on_drive");
   });
 
   it("stops scanning a drive immediately on auth failure without blocking sibling drives", async () => {

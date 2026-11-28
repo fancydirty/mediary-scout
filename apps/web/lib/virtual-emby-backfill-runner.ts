@@ -69,21 +69,24 @@ export function startVirtualEmbyBackfill(accountId: string): VirtualEmbyBackfill
   };
   jobs.set(accountId, initial);
 
-  const repository = getWorkflowRepository();
-  void backfillVirtualEmbyCopies({
-    repository,
-    accountId,
-    createExecutor: createScanExecutorForStorage,
-    onProgress: (p) => {
-      const current = jobs.get(accountId);
-      if (!current || current.status !== "running") return;
-      jobs.set(accountId, {
-        ...current,
-        ...p,
-        errors: [...p.errors],
+  void Promise.resolve()
+    .then(() => {
+      const repository = getWorkflowRepository();
+      return backfillVirtualEmbyCopies({
+        repository,
+        accountId,
+        createExecutor: createScanExecutorForStorage,
+        onProgress: (p) => {
+          const current = jobs.get(accountId);
+          if (!current || current.status !== "running") return;
+          jobs.set(accountId, {
+            ...current,
+            ...p,
+            errors: [...p.errors],
+          });
+        },
       });
-    },
-  })
+    })
     .then((result) => {
       jobs.set(accountId, {
         status: "completed",

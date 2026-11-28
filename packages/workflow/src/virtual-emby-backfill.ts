@@ -200,13 +200,17 @@ function buildCopiesFromDirectoryListing(
     ];
   }
 
-  // TV / Anime: map video files into episode codes using the canonical season-directory parser.
+  // TV / Anime: map video files into episode codes using the canonical season-directory parser,
+  // restricted strictly to episodes marked `obtained` so stray/unverified files are never exposed.
+  const obtainedCodes = new Set(
+    state.episodes.filter((ep) => ep.obtained).map((ep) => ep.episodeCode),
+  );
   const filesByCode = new Map<string, Array<{ id: string; sizeBytes: number }>>();
   for (const vf of videoFiles) {
     if (!vf.id) continue;
     const code = inferSeasonFileEpisodeCode(vf.name, state.season.seasonNumber, vf.episodeCode);
     if (!code) continue;
-    if (existingCodes.has(code)) continue;
+    if (!obtainedCodes.has(code) || existingCodes.has(code)) continue;
     let bucket = filesByCode.get(code);
     if (!bucket) {
       bucket = [];
@@ -292,7 +296,7 @@ export async function backfillVirtualEmbyCopies(input: {
   };
   emitProgress();
 
-  if (candidates.length === 0 || !input.repository.upsertEpisodeCopies) {
+  if (candidates.length === 0 || !input.repository.insertEpisodeCopiesIfAbsent) {
     return { ...progress, durationMs: Date.now() - startedMs };
   }
 
@@ -334,9 +338,13 @@ export async function backfillVirtualEmbyCopies(input: {
           const nowIso = nowFn().toISOString();
           const newCopies = buildCopiesFromDirectoryListing(candidate, videoFiles, nowIso);
           if (newCopies.length > 0) {
-            await input.repository.upsertEpisodeCopies!(newCopies);
-            progress.indexedSeasons += 1;
-            progress.indexedEpisodes += newCopies.length;
+            const inserted = await input.repository.insertEpisodeCopiesIfAbsent!(newCopies);
+            if (inserted > 0) {
+              progress.indexedSeasons += 1;
+              progress.indexedEpisodes += inserted;
+            } else {
+              progress.skippedEmptySeasons += 1;
+            }
           } else {
             progress.skippedEmptySeasons += 1;
           }
