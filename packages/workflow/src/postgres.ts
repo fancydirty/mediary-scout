@@ -1355,6 +1355,9 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     expectedValue: string | null,
     nextValue: string,
   ): Promise<boolean> {
+    if (expectedValue === nextValue) {
+      return false;
+    }
     await this.ensureSchema();
     if (expectedValue === null) {
       const res = await this.pool.query(
@@ -1365,7 +1368,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       return Number(res.rowCount ?? 0) === 1;
     }
     const res = await this.pool.query(
-      "UPDATE account_settings SET value = $1 WHERE account_id = $2 AND key = $3 AND value = $4",
+      "UPDATE account_settings SET value = $1 WHERE account_id = $2 AND key = $3 AND value = $4 AND value IS DISTINCT FROM $1",
       [nextValue, accountId, key, expectedValue],
     );
     return Number(res.rowCount ?? 0) === 1;

@@ -411,9 +411,10 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   getAccountSetting(accountId: string, key: string): Promise<string | null>;
   setAccountSetting(accountId: string, key: string, value: string): Promise<void>;
   /** Atomically compare-and-set an account setting. When `expectedValue === null`, inserts
-   *  ONLY if no row exists; otherwise updates ONLY if the stored value matches `expectedValue`.
-   *  Returns true iff this caller won the write. */
-  compareAndSetAccountSetting?(
+   *  ONLY if no row exists; otherwise updates ONLY if the stored value matches `expectedValue`
+   *  and differs from `nextValue` (same-value CAS returns false). Returns true iff this caller
+   *  won the transition. */
+  compareAndSetAccountSetting(
     accountId: string,
     key: string,
     expectedValue: string | null,
@@ -601,6 +602,9 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     expectedValue: string | null,
     nextValue: string,
   ): Promise<boolean> {
+    if (expectedValue === nextValue) {
+      return false;
+    }
     let bucket = this.accountSettings.get(accountId);
     const current = bucket?.get(key) ?? null;
     if (current !== expectedValue) {
@@ -865,9 +869,42 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return entry ? { ...entry } : null;
   }
 
+  private episodeCopyKey(trackedSeasonId: string, episodeCode: string, storageId: string): string {
+    return JSON.stringify([trackedSeasonId, episodeCode, storageId]);
+  }
+
+  /** Normalize an EpisodeCopy to match SqliteWorkflowRepository and PostgresWorkflowRepository
+   *  readback semantics (`fileStatus` is omitted when "present"; `verifiedAt` is omitted when null/empty). */
+  private normalizeEpisodeCopy(
+    copy: EpisodeCopy,
+    resolvedStatus: EpisodeCopyFileStatus | undefined,
+    resolvedVerifiedAt: string | null | undefined,
+    overrides?: { fileIds?: string[]; sizeBytes?: number | null; quality?: string | null },
+  ): EpisodeCopy {
+    const rawSize = overrides?.sizeBytes !== undefined ? overrides.sizeBytes : copy.sizeBytes;
+    const sizeBytes = rawSize !== null && Number.isFinite(rawSize) ? Math.trunc(rawSize) : null;
+    const next: EpisodeCopy = {
+      trackedSeasonId: copy.trackedSeasonId,
+      episodeCode: copy.episodeCode,
+      storageId: copy.storageId,
+      fileIds: overrides?.fileIds ? [...overrides.fileIds] : [...copy.fileIds],
+      sizeBytes,
+      quality: overrides?.quality !== undefined ? overrides.quality : (copy.quality ?? null),
+      runId: copy.runId,
+      recordedAt: copy.recordedAt,
+    };
+    if (resolvedStatus === "missing_on_drive") {
+      next.fileStatus = "missing_on_drive";
+    }
+    if (typeof resolvedVerifiedAt === "string" && resolvedVerifiedAt.length > 0) {
+      next.verifiedAt = resolvedVerifiedAt;
+    }
+    return next;
+  }
+
   async upsertEpisodeCopies(copies: readonly EpisodeCopy[]): Promise<void> {
     for (const copy of copies) {
-      const key = `${copy.trackedSeasonId}::${copy.episodeCode}::${copy.storageId}`;
+      const key = this.episodeCopyKey(copy.trackedSeasonId, copy.episodeCode, copy.storageId);
       const existing = this.episodeCopies.get(key);
       const sizeBytes =
         copy.sizeBytes !== null && Number.isFinite(copy.sizeBytes) ? Math.trunc(copy.sizeBytes) : null;
@@ -877,20 +914,6 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
         (copy.fileIds.length === 0 ||
           (existing.fileIds.length === mergedFileIds.length &&
             existing.fileIds.every((id, idx) => id === mergedFileIds[idx])));
-      // Unknown facts never erase known ones (mirrors the SQL engines).
-      // Preserve an existing `missing_on_drive` tombstone when an inventory refresh
-      // re-upserts the same physical fileIds without an explicit `fileStatus`; only
-      // reset when explicitly specified or when genuinely new fileIds are landed.
-      const next: EpisodeCopy = {
-        trackedSeasonId: copy.trackedSeasonId,
-        episodeCode: copy.episodeCode,
-        storageId: copy.storageId,
-        fileIds: mergedFileIds,
-        sizeBytes: sizeBytes ?? existing?.sizeBytes ?? null,
-        quality: copy.quality ?? existing?.quality ?? null,
-        runId: copy.runId,
-        recordedAt: copy.recordedAt,
-      };
       let resolvedStatus: EpisodeCopyFileStatus | undefined;
       if (copy.fileStatus !== undefined) {
         resolvedStatus = copy.fileStatus;
@@ -903,12 +926,11 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       } else if (copy.fileStatus === undefined && samePhysicalFiles) {
         resolvedVerifiedAt = existing?.verifiedAt;
       }
-      if (resolvedStatus === "missing_on_drive") {
-        next.fileStatus = "missing_on_drive";
-      }
-      if (resolvedVerifiedAt) {
-        next.verifiedAt = resolvedVerifiedAt;
-      }
+      const next = this.normalizeEpisodeCopy(copy, resolvedStatus, resolvedVerifiedAt, {
+        fileIds: mergedFileIds,
+        sizeBytes: sizeBytes ?? existing?.sizeBytes ?? null,
+        quality: copy.quality ?? existing?.quality ?? null,
+      });
       this.episodeCopies.set(key, next);
     }
   }
@@ -916,26 +938,9 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {
     let inserted = 0;
     for (const copy of copies) {
-      const key = `${copy.trackedSeasonId}::${copy.episodeCode}::${copy.storageId}`;
+      const key = this.episodeCopyKey(copy.trackedSeasonId, copy.episodeCode, copy.storageId);
       if (this.episodeCopies.has(key)) continue;
-      const sizeBytes =
-        copy.sizeBytes !== null && Number.isFinite(copy.sizeBytes) ? Math.trunc(copy.sizeBytes) : null;
-      const next: EpisodeCopy = {
-        trackedSeasonId: copy.trackedSeasonId,
-        episodeCode: copy.episodeCode,
-        storageId: copy.storageId,
-        fileIds: [...copy.fileIds],
-        sizeBytes,
-        quality: copy.quality ?? null,
-        runId: copy.runId,
-        recordedAt: copy.recordedAt,
-      };
-      if (copy.fileStatus === "missing_on_drive") {
-        next.fileStatus = "missing_on_drive";
-      }
-      if (copy.verifiedAt) {
-        next.verifiedAt = copy.verifiedAt;
-      }
+      const next = this.normalizeEpisodeCopy(copy, copy.fileStatus, copy.verifiedAt);
       this.episodeCopies.set(key, next);
       inserted += 1;
     }
@@ -949,7 +954,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     fileId: string;
     verifiedAt: string;
   }): Promise<void> {
-    const key = `${input.trackedSeasonId}::${input.episodeCode}::${input.storageId}`;
+    const key = this.episodeCopyKey(input.trackedSeasonId, input.episodeCode, input.storageId);
     const existing = this.episodeCopies.get(key);
     if (existing && existing.fileIds.length > 0 && !existing.fileIds.includes(input.fileId)) {
       // Ignore stale/mismatched 404 after the copy was refreshed with a different fileId.
@@ -958,18 +963,12 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     if (existing && existing.fileIds.length > 1) {
       const remaining = existing.fileIds.filter((id) => id !== input.fileId);
       if (remaining.length > 0) {
-        this.episodeCopies.set(key, {
-          trackedSeasonId: existing.trackedSeasonId,
-          episodeCode: existing.episodeCode,
-          storageId: existing.storageId,
-          fileIds: remaining,
-          sizeBytes: existing.sizeBytes,
-          quality: existing.quality,
-          runId: existing.runId,
-          recordedAt: existing.recordedAt,
-          ...(existing.fileStatus ? { fileStatus: existing.fileStatus } : {}),
-          verifiedAt: input.verifiedAt,
-        });
+        this.episodeCopies.set(
+          key,
+          this.normalizeEpisodeCopy(existing, existing.fileStatus, input.verifiedAt, {
+            fileIds: remaining,
+          }),
+        );
         return;
       }
     }
@@ -989,29 +988,9 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     fileStatus: EpisodeCopyFileStatus;
     verifiedAt: string;
   }): Promise<void> {
-    const key = `${input.trackedSeasonId}::${input.episodeCode}::${input.storageId}`;
+    const key = this.episodeCopyKey(input.trackedSeasonId, input.episodeCode, input.storageId);
     const existing = this.episodeCopies.get(key);
-    if (existing) {
-      const updated: EpisodeCopy = {
-        trackedSeasonId: existing.trackedSeasonId,
-        episodeCode: existing.episodeCode,
-        storageId: existing.storageId,
-        fileIds: [...existing.fileIds],
-        sizeBytes: existing.sizeBytes,
-        quality: existing.quality,
-        runId: existing.runId,
-        recordedAt: existing.recordedAt,
-      };
-      if (input.fileStatus === "missing_on_drive") {
-        updated.fileStatus = "missing_on_drive";
-      }
-      if (input.verifiedAt) {
-        updated.verifiedAt = input.verifiedAt;
-      }
-      this.episodeCopies.set(key, updated);
-      return;
-    }
-    const created: EpisodeCopy = {
+    const base: EpisodeCopy = existing ?? {
       trackedSeasonId: input.trackedSeasonId,
       episodeCode: input.episodeCode,
       storageId: input.storageId,
@@ -1021,13 +1000,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       runId: "",
       recordedAt: input.verifiedAt,
     };
-    if (input.fileStatus === "missing_on_drive") {
-      created.fileStatus = "missing_on_drive";
-    }
-    if (input.verifiedAt) {
-      created.verifiedAt = input.verifiedAt;
-    }
-    this.episodeCopies.set(key, created);
+    this.episodeCopies.set(key, this.normalizeEpisodeCopy(base, input.fileStatus, input.verifiedAt));
   }
 
   async listEpisodeCopies(trackedSeasonId: string): Promise<EpisodeCopy[]> {

@@ -509,23 +509,9 @@ export async function streamProxiedDownload(input: {
 
       const expectedEtag = upstream.headers.get("etag")?.trim() || null;
 
-      // Combined abort signal for subsequent chunk fetches: aborts immediately on EITHER
-      // incoming client disconnect (`input.signal`) OR downstream stream `.cancel()`.
+      // Combined abort signal for BOTH the first chunk AND subsequent chunks: aborts
+      // immediately on incoming client disconnect (`input.signal`) OR stream `.cancel()`.
       const streamAbort = new AbortController();
-      const onRequestAbort = () => streamAbort.abort(input.signal?.reason);
-      if (input.signal) {
-        if (input.signal.aborted) {
-          streamAbort.abort(input.signal.reason);
-        } else {
-          input.signal.addEventListener("abort", onRequestAbort, { once: true });
-        }
-      }
-      const releaseStreamAbort = () => {
-        if (input.signal) {
-          input.signal.removeEventListener("abort", onRequestAbort);
-        }
-      };
-
       let currentReader: ReadableStreamDefaultReader<Uint8Array> | null = upstream.body.getReader();
       let currentController: AbortController | null = controller;
       let currentCleanup: (() => void) | null = cleanup;
@@ -549,6 +535,24 @@ export async function streamProxiedDownload(input: {
         fn?.();
         if (r) {
           await r.cancel(abortReason).catch(() => undefined);
+        }
+      };
+
+      const onRequestAbort = () => {
+        cancelled = true;
+        streamAbort.abort(input.signal?.reason);
+        void closeCurrentChunk(input.signal?.reason);
+      };
+      if (input.signal) {
+        if (input.signal.aborted) {
+          onRequestAbort();
+        } else {
+          input.signal.addEventListener("abort", onRequestAbort, { once: true });
+        }
+      }
+      const releaseStreamAbort = () => {
+        if (input.signal) {
+          input.signal.removeEventListener("abort", onRequestAbort);
         }
       };
 

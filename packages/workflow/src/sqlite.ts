@@ -1493,6 +1493,9 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     expectedValue: string | null,
     nextValue: string,
   ): Promise<boolean> {
+    if (expectedValue === nextValue) {
+      return false;
+    }
     if (expectedValue === null) {
       const res = this.db
         .prepare(
@@ -1503,9 +1506,9 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     }
     const res = this.db
       .prepare(
-        "UPDATE account_settings SET value = ? WHERE account_id = ? AND key = ? AND value = ?",
+        "UPDATE account_settings SET value = ? WHERE account_id = ? AND key = ? AND value = ? AND value != ?",
       )
-      .run(nextValue, accountId, key, expectedValue);
+      .run(nextValue, accountId, key, expectedValue, nextValue);
     return Number(res.changes ?? 0) === 1;
   }
 

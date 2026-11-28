@@ -4,11 +4,14 @@
  * Listing 100+ legacy `storageDirectoryId` folders across gently-paced cloud drives
  * takes ~30–90 seconds, which can approach reverse-proxy / Cloudflare Tunnel timeouts
  * if awaited inside a synchronous HTTP POST. This runner coordinates single-active-job
- * ownership via an atomic database compare-and-set lease in `account_settings` (with
- * strict snapshot validation and stale-heartbeat recovery) so status polling and
- * duplicate-start prevention remain accurate across restarts and multiple web workers.
+ * ownership via a fenced database compare-and-set lease (`leaseId`) in `account_settings`:
+ * every acquisition, heartbeat/progress update, terminal write, and stale-lease recovery
+ * executes through `compareAndSetAccountSetting` against the worker's last-owned JSON,
+ * and a worker whose lease is lost aborts its scan immediately instead of overwriting a
+ * newer job.
  */
 
+import { randomUUID } from "node:crypto";
 import {
   backfillVirtualEmbyCopies,
   type VirtualEmbyBackfillProgress,
@@ -29,6 +32,7 @@ const VALID_STATUSES = new Set<VirtualEmbyBackfillJobSnapshot["status"]>([
 
 export interface VirtualEmbyBackfillJobSnapshot extends VirtualEmbyBackfillProgress {
   status: "idle" | "running" | "completed" | "failed";
+  leaseId: string | null;
   startedAt: string | null;
   updatedAt: string | null;
   finishedAt: string | null;
@@ -38,6 +42,7 @@ export interface VirtualEmbyBackfillJobSnapshot extends VirtualEmbyBackfillProgr
 
 const IDLE_SNAPSHOT: VirtualEmbyBackfillJobSnapshot = {
   status: "idle",
+  leaseId: null,
   totalSeasons: 0,
   scannedSeasons: 0,
   indexedSeasons: 0,
@@ -90,6 +95,10 @@ function parsePersistedSnapshot(raw: string | null): VirtualEmbyBackfillJobSnaps
   if (typeof status !== "string" || !VALID_STATUSES.has(status as VirtualEmbyBackfillJobSnapshot["status"])) {
     return null;
   }
+  const leaseId = obj["leaseId"];
+  if (leaseId !== null && (typeof leaseId !== "string" || leaseId.length === 0)) {
+    return null;
+  }
   if (
     !isNonNegSafeInt(obj["totalSeasons"]) ||
     !isNonNegSafeInt(obj["scannedSeasons"]) ||
@@ -121,6 +130,7 @@ function parsePersistedSnapshot(raw: string | null): VirtualEmbyBackfillJobSnaps
   }
   return {
     status: status as VirtualEmbyBackfillJobSnapshot["status"],
+    leaseId,
     totalSeasons: obj["totalSeasons"],
     scannedSeasons: obj["scannedSeasons"],
     indexedSeasons: obj["indexedSeasons"],
@@ -140,22 +150,8 @@ function isFreshRunning(snapshot: VirtualEmbyBackfillJobSnapshot, nowMs: number)
   if (snapshot.status !== "running") return false;
   const ts = Date.parse(snapshot.updatedAt ?? snapshot.startedAt ?? "");
   if (!Number.isFinite(ts)) return false;
-  // Reject corrupt far-future timestamps as well as expired leases.
   if (ts > nowMs + MAX_FUTURE_CLOCK_SKEW_MS) return false;
   return nowMs - ts < STALE_RUNNING_MS;
-}
-
-async function persistSnapshot(
-  repository: WorkflowRepository | null,
-  accountId: string,
-  snapshot: VirtualEmbyBackfillJobSnapshot,
-): Promise<void> {
-  if (!repository) return;
-  try {
-    await repository.setAccountSetting(accountId, BACKFILL_STATUS_SETTING_KEY, JSON.stringify(snapshot));
-  } catch {
-    // Non-fatal: in-memory state stays authoritative for this process.
-  }
 }
 
 export async function getVirtualEmbyBackfillStatus(
@@ -166,12 +162,13 @@ export async function getVirtualEmbyBackfillStatus(
   if (local && isFreshRunning(local, nowMs)) {
     return cloneSnapshot(local);
   }
+  let persistedRaw: string | null = null;
   let persisted: VirtualEmbyBackfillJobSnapshot | null = null;
   let repository: WorkflowRepository | null = null;
   try {
     repository = getWorkflowRepository();
-    const raw = await repository.getAccountSetting(accountId, BACKFILL_STATUS_SETTING_KEY);
-    persisted = parsePersistedSnapshot(raw);
+    persistedRaw = await repository.getAccountSetting(accountId, BACKFILL_STATUS_SETTING_KEY);
+    persisted = parsePersistedSnapshot(persistedRaw);
   } catch {
     persisted = null;
   }
@@ -187,8 +184,27 @@ export async function getVirtualEmbyBackfillStatus(
       finishedAt: new Date(nowMs).toISOString(),
       fatalError: "上次历史片源索引因服务重启中断，可点击重新同步",
     };
+    if (repository && persistedRaw !== null) {
+      const wonRecovery = await repository
+        .compareAndSetAccountSetting(
+          accountId,
+          BACKFILL_STATUS_SETTING_KEY,
+          persistedRaw,
+          JSON.stringify(recovered),
+        )
+        .catch(() => false);
+      if (!wonRecovery) {
+        const latestRaw = await repository
+          .getAccountSetting(accountId, BACKFILL_STATUS_SETTING_KEY)
+          .catch(() => null);
+        const latest = parsePersistedSnapshot(latestRaw);
+        if (latest) {
+          getJobsMap().set(accountId, latest);
+          return cloneSnapshot(latest);
+        }
+      }
+    }
     getJobsMap().set(accountId, recovered);
-    await persistSnapshot(repository, accountId, recovered);
     return cloneSnapshot(recovered);
   }
   return cloneSnapshot(effective);
@@ -228,47 +244,81 @@ export async function startVirtualEmbyBackfill(
     return cloneSnapshot(persisted);
   }
 
+  const leaseId = randomUUID();
   const startedAt = new Date(nowMs).toISOString();
   const initial: VirtualEmbyBackfillJobSnapshot = {
     ...IDLE_SNAPSHOT,
     status: "running",
+    leaseId,
     startedAt,
     updatedAt: startedAt,
     errors: [],
   };
-  const initialJson = JSON.stringify(initial);
+  let lastOwnedJson = JSON.stringify(initial);
 
   // Atomically claim the per-account job lease across processes before launching the scan.
-  if (repository.compareAndSetAccountSetting) {
-    const won = await repository.compareAndSetAccountSetting(
-      accountId,
-      BACKFILL_STATUS_SETTING_KEY,
-      prevRaw,
-      initialJson,
-    );
-    if (!won) {
-      const winnerRaw = await repository.getAccountSetting(accountId, BACKFILL_STATUS_SETTING_KEY);
-      const winner = parsePersistedSnapshot(winnerRaw);
-      if (winner) {
-        jobs.set(accountId, winner);
-        return cloneSnapshot(winner);
-      }
-      return cloneSnapshot(IDLE_SNAPSHOT);
+  const won = await repository.compareAndSetAccountSetting(
+    accountId,
+    BACKFILL_STATUS_SETTING_KEY,
+    prevRaw,
+    lastOwnedJson,
+  );
+  if (!won) {
+    const winnerRaw = await repository.getAccountSetting(accountId, BACKFILL_STATUS_SETTING_KEY);
+    const winner = parsePersistedSnapshot(winnerRaw);
+    if (winner) {
+      jobs.set(accountId, winner);
+      return cloneSnapshot(winner);
     }
-  } else {
-    await persistSnapshot(repository, accountId, initial);
+    return cloneSnapshot(IDLE_SNAPSHOT);
   }
 
   jobs.set(accountId, initial);
+
+  const scanAbort = new AbortController();
+  let leaseLost = false;
+  // Serialize fenced CAS writes so progress heartbeats and terminal writes never race each other.
+  let writeChain: Promise<void> = Promise.resolve();
+  const fencePersist = (nextSnapshot: VirtualEmbyBackfillJobSnapshot): Promise<void> => {
+    writeChain = writeChain.then(async () => {
+      if (leaseLost) return;
+      const nextJson = JSON.stringify(nextSnapshot);
+      if (nextJson === lastOwnedJson) return;
+      try {
+        const ok = await repository.compareAndSetAccountSetting(
+          accountId,
+          BACKFILL_STATUS_SETTING_KEY,
+          lastOwnedJson,
+          nextJson,
+        );
+        if (ok) {
+          lastOwnedJson = nextJson;
+          if (jobs.get(accountId)?.leaseId === leaseId) {
+            jobs.set(accountId, nextSnapshot);
+          }
+        } else {
+          // Another worker took over the lease after a stall — abort immediately so we
+          // never clobber the newer job's state.
+          leaseLost = true;
+          scanAbort.abort(new Error("Backfill lease superseded by another worker"));
+        }
+      } catch {
+        // Transient DB hiccup on a heartbeat; leave lastOwnedJson intact so next CAS retries cleanly.
+      }
+    });
+    return writeChain;
+  };
 
   let lastPersistedMs = nowMs;
   void backfillVirtualEmbyCopies({
     repository,
     accountId,
     createExecutor: createScanExecutorForStorage,
+    signal: scanAbort.signal,
     onProgress: (p) => {
+      if (leaseLost) return;
       const current = jobs.get(accountId);
-      if (!current || current.status !== "running") return;
+      if (!current || current.leaseId !== leaseId || current.status !== "running") return;
       const tickMs = Date.now();
       const updated: VirtualEmbyBackfillJobSnapshot = {
         ...current,
@@ -279,14 +329,16 @@ export async function startVirtualEmbyBackfill(
       jobs.set(accountId, updated);
       if (tickMs - lastPersistedMs >= PROGRESS_PERSIST_INTERVAL_MS) {
         lastPersistedMs = tickMs;
-        void persistSnapshot(repository, accountId, updated);
+        void fencePersist(updated);
       }
     },
   })
     .then(async (result) => {
+      if (leaseLost) return;
       const finishedAt = new Date().toISOString();
       const finalSnapshot: VirtualEmbyBackfillJobSnapshot = {
         status: result.cancelled ? "failed" : "completed",
+        leaseId,
         totalSeasons: result.totalSeasons,
         scannedSeasons: result.scannedSeasons,
         indexedSeasons: result.indexedSeasons,
@@ -300,21 +352,21 @@ export async function startVirtualEmbyBackfill(
         durationMs: result.durationMs,
         fatalError: result.cancelled ? "历史片源索引已被取消" : null,
       };
-      jobs.set(accountId, finalSnapshot);
-      await persistSnapshot(repository, accountId, finalSnapshot);
+      await fencePersist(finalSnapshot);
     })
     .catch(async (error) => {
+      if (leaseLost) return;
       const finishedAt = new Date().toISOString();
-      const current = jobs.get(accountId) ?? initial;
+      const current = jobs.get(accountId)?.leaseId === leaseId ? jobs.get(accountId)! : initial;
       const failedSnapshot: VirtualEmbyBackfillJobSnapshot = {
         ...current,
         status: "failed",
+        leaseId,
         updatedAt: finishedAt,
         finishedAt,
         fatalError: error instanceof Error ? error.message : String(error),
       };
-      jobs.set(accountId, failedSnapshot);
-      await persistSnapshot(repository, accountId, failedSnapshot);
+      await fencePersist(failedSnapshot);
     });
 
   return cloneSnapshot(initial);

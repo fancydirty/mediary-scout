@@ -25,12 +25,14 @@ export interface VirtualEmbyPanelProps {
     episodes: number;
   };
   unindexedSeasons?: number;
+  unindexedCountError?: boolean;
   initialBackfillStatus?: VirtualEmbyBackfillJobSnapshot | undefined;
 }
 
 function formatBackfillMessage(
   backfill: VirtualEmbyBackfillJobSnapshot | null,
   unindexedSeasons: number,
+  unindexedCountError: boolean,
 ): string {
   if (backfill?.status === "running") {
     const total = backfill.totalSeasons || unindexedSeasons;
@@ -44,6 +46,9 @@ function formatBackfillMessage(
   if (backfill?.status === "failed") {
     return `❌ 历史片源索引失败：${backfill.fatalError ?? "未知错误"}`;
   }
+  if (unindexedCountError) {
+    return "暂时无法统计待索引历史目录，仍可点击手动触发同步";
+  }
   return `检测到 ${unindexedSeasons} 个早期已获取目录尚未写入播放索引，同步后即可在 Emby 播放器直接观看`;
 }
 
@@ -56,6 +61,7 @@ export function VirtualEmbyPanel({
   isRemote = false,
   counts,
   unindexedSeasons = 0,
+  unindexedCountError = false,
   initialBackfillStatus,
 }: VirtualEmbyPanelProps) {
   const router = useRouter();
@@ -249,6 +255,7 @@ export function VirtualEmbyPanel({
       {enabled ? (
         <div className="virtual-emby-fields">
           {(unindexedSeasons > 0 ||
+            unindexedCountError ||
             backfill?.status === "running" ||
             backfill?.status === "completed" ||
             backfill?.status === "failed") ? (
@@ -256,9 +263,10 @@ export function VirtualEmbyPanel({
               <label className="push-label">历史片源索引</label>
               <div className="virtual-emby-copy-line">
                 <span className="panel-note" style={{ flex: 1 }}>
-                  {formatBackfillMessage(backfill, unindexedSeasons)}
+                  {formatBackfillMessage(backfill, unindexedSeasons, unindexedCountError)}
                 </span>
                 {(unindexedSeasons > 0 ||
+                  unindexedCountError ||
                   backfill?.status === "running" ||
                   backfill?.status === "failed") ? (
                   <button

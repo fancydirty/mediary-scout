@@ -3,11 +3,13 @@ import {
   backfillVirtualEmbyCopies,
   countUnindexedVirtualEmbySeasons,
   createSqliteWorkflowRepository,
+  InMemoryWorkflowRepository,
   loadVirtualEmbyPlayableCounts,
   Pan115AuthError,
   type ConnectedStorage,
   type StorageExecutor,
   type VerifiedFile,
+  type WorkflowRepository,
 } from "../src/index.js";
 
 function makeStorage(overrides: Partial<ConnectedStorage> & { id: string; provider: string }): ConnectedStorage {
@@ -530,5 +532,110 @@ describe("Virtual Emby historical library backfill", () => {
     expect(result.indexedSeasons).toBe(1);
     expect(result.failedSeasons).toBe(1);
     expect(result.errors[0]).toMatch(/已取消/);
+  });
+
+  it("enforces identical insertEpisodeCopiesIfAbsent and compareAndSetAccountSetting semantics across InMemory and SQLite repositories", async () => {
+    const engines: Array<{ name: string; create: () => WorkflowRepository }> = [
+      { name: "in-memory", create: () => new InMemoryWorkflowRepository() },
+      { name: "sqlite", create: () => createSqliteWorkflowRepository({ path: ":memory:" }) },
+    ];
+
+    for (const engine of engines) {
+      const repo = engine.create();
+      // 1. insertEpisodeCopiesIfAbsent: present row, tombstone row, null verifiedAt, duplicate, and `::` delimiter collision check
+      const firstCount = await repo.insertEpisodeCopiesIfAbsent!([
+        {
+          trackedSeasonId: "a::b",
+          episodeCode: "S01E01",
+          storageId: "c",
+          fileIds: ["f1"],
+          sizeBytes: 1234.9,
+          quality: "4K",
+          runId: "r1",
+          recordedAt: "2026-01-01T00:00:00.000Z",
+          fileStatus: "present",
+          verifiedAt: null,
+        },
+        {
+          trackedSeasonId: "a",
+          episodeCode: "b::S01E01",
+          storageId: "c",
+          fileIds: ["f2"],
+          sizeBytes: 5678,
+          quality: null,
+          runId: "r1",
+          recordedAt: "2026-01-01T00:00:00.000Z",
+          fileStatus: "missing_on_drive",
+          verifiedAt: "2026-01-02T00:00:00.000Z",
+        },
+      ]);
+      expect(firstCount, `${engine.name} initial insert count`).toBe(2);
+
+      // Re-inserting existing keys (present or tombstone) must insert 0 and preserve existing rows
+      const dupCount = await repo.insertEpisodeCopiesIfAbsent!([
+        {
+          trackedSeasonId: "a::b",
+          episodeCode: "S01E01",
+          storageId: "c",
+          fileIds: ["f1_dup"],
+          sizeBytes: 9999,
+          quality: "1080p",
+          runId: "r2",
+          recordedAt: "2026-01-03T00:00:00.000Z",
+          fileStatus: "missing_on_drive",
+          verifiedAt: "2026-01-03T00:00:00.000Z",
+        },
+        {
+          trackedSeasonId: "a",
+          episodeCode: "b::S01E01",
+          storageId: "c",
+          fileIds: ["f2_dup"],
+          sizeBytes: 9999,
+          quality: "4K",
+          runId: "r2",
+          recordedAt: "2026-01-03T00:00:00.000Z",
+          fileStatus: "present",
+          verifiedAt: "2026-01-03T00:00:00.000Z",
+        },
+      ]);
+      expect(dupCount, `${engine.name} duplicate insert count`).toBe(0);
+
+      const copiesA = await repo.listEpisodeCopies!("a::b");
+      const copiesB = await repo.listEpisodeCopies!("a");
+      expect(copiesA, `${engine.name} present row`).toEqual([
+        {
+          trackedSeasonId: "a::b",
+          episodeCode: "S01E01",
+          storageId: "c",
+          fileIds: ["f1"],
+          sizeBytes: 1234,
+          quality: "4K",
+          runId: "r1",
+          recordedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ]);
+      expect(copiesB, `${engine.name} tombstone row`).toEqual([
+        {
+          trackedSeasonId: "a",
+          episodeCode: "b::S01E01",
+          storageId: "c",
+          fileIds: ["f2"],
+          sizeBytes: 5678,
+          quality: null,
+          runId: "r1",
+          recordedAt: "2026-01-01T00:00:00.000Z",
+          fileStatus: "missing_on_drive",
+          verifiedAt: "2026-01-02T00:00:00.000Z",
+        },
+      ]);
+
+      // 2. compareAndSetAccountSetting: initial claim, competing claim fails, same-value CAS fails, valid transition succeeds
+      expect(await repo.compareAndSetAccountSetting("acct_1", "lease_key", null, "v1")).toBe(true);
+      expect(await repo.compareAndSetAccountSetting("acct_1", "lease_key", null, "v2")).toBe(false);
+      expect(await repo.compareAndSetAccountSetting("acct_1", "lease_key", "v1", "v1")).toBe(false);
+      expect(await repo.compareAndSetAccountSetting("acct_1", "lease_key", "wrong", "v2")).toBe(false);
+      expect(await repo.compareAndSetAccountSetting("acct_1", "lease_key", "v1", "v2")).toBe(true);
+      expect(await repo.getAccountSetting("acct_1", "lease_key")).toBe("v2");
+    }
   });
 });

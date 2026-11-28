@@ -941,15 +941,13 @@ async function VirtualEmbySection() {
   if (!accountId || accountId === "acct_unauthenticated") return null;
   const repository = getWorkflowRepository();
   const isRemote = isRemoteRequest(hdrs);
-  const [enabled, account, counts, unindexed, initialBackfillStatus] = await Promise.all([
+  const [enabled, account, counts, unindexedState, initialBackfillStatus] = await Promise.all([
     isVirtualEmbyEnabled(repository),
     repository.getAccountById(accountId),
     loadVirtualEmbyPlayableCounts(repository, accountId, { allowProxyStreams: !isRemote }),
-    countUnindexedVirtualEmbySeasons(repository, accountId).catch(() => ({
-      unindexedSeasons: 0,
-      unindexedMovies: 0,
-      unindexedSeriesSeasons: 0,
-    })),
+    countUnindexedVirtualEmbySeasons(repository, accountId)
+      .then((value) => ({ count: value.unindexedSeasons, error: false }))
+      .catch(() => ({ count: 0, error: true })),
     getVirtualEmbyBackfillStatus(accountId).catch(() => undefined),
   ]);
   const token = enabled ? await ensureVirtualEmbyToken(repository, accountId) : "";
@@ -976,7 +974,8 @@ async function VirtualEmbySection() {
         isOwner={isOwner}
         isRemote={isRemote}
         counts={counts}
-        unindexedSeasons={unindexed.unindexedSeasons}
+        unindexedSeasons={unindexedState.count}
+        unindexedCountError={unindexedState.error}
         initialBackfillStatus={initialBackfillStatus}
       />
     </section>
