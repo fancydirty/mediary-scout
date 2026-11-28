@@ -5,6 +5,7 @@ import {
   formatPlaybackProgressLabel,
   getStorageBrand,
   getTrackedSeasonStatusView,
+  isDirectRedirectProvider,
   isMovieUnreleased,
   isRegisteredStorageProvider,
   isUserVisibleWorkflowKind,
@@ -235,7 +236,12 @@ function driveBadgeLabel(provider: string | undefined, fallbackLabel?: string | 
   return provider ?? "网盘";
 }
 
-export async function getTitleHubView(tmdbId: number, storageId?: string): Promise<TitleHubView | null> {
+export async function getTitleHubView(
+  tmdbId: number,
+  storageId?: string,
+  options?: { allowProxyStreams?: boolean },
+): Promise<TitleHubView | null> {
+  const allowProxyStreams = options?.allowProxyStreams ?? true;
   const repository = getWorkflowRepository();
   const scope = await getActiveWorkspaceScope(storageId);
   await ensureDemoSeeded(repository);
@@ -252,6 +258,11 @@ export async function getTitleHubView(tmdbId: number, storageId?: string): Promi
   const storageMetaById = new Map(
     storages.map((s) => [s.id, { provider: s.provider, label: s.label }]),
   );
+  const isStoragePlayable = (id: string): boolean => {
+    const metaInfo = storageMetaById.get(id);
+    if (!metaInfo) return false;
+    return allowProxyStreams || isDirectRedirectProvider(metaInfo.provider);
+  };
 
   const dbTitle = trackedStates[0]?.title;
   const resolvedMediaType: "tv" | "anime" = dbTitle?.type === "anime" ? "anime" : "tv";
@@ -329,6 +340,18 @@ export async function getTitleHubView(tmdbId: number, storageId?: string): Promi
               storageMetaById.has(d.storageId),
           ) ||
           (rawDrives.length === 0 && ep.verifiedFileCount > 0 && storageMetaById.size > 0);
+        const hasDirectPlayableFile =
+          rawDrives.some(
+            (d) =>
+              d.fileStatus !== "missing_on_drive" &&
+              d.fileIds.some((id) => Boolean(id)) &&
+              isStoragePlayable(d.storageId),
+          ) ||
+          (rawDrives.length === 0 &&
+            ep.verifiedFileCount > 0 &&
+            seasonGroup.some((s) =>
+              Boolean(s.connectedStorageId && isStoragePlayable(s.connectedStorageId)),
+            ));
         let episodeNumber = 0;
         try {
           episodeNumber = episodePartsFromCode(ep.episodeCode).episodeNumber;
@@ -340,7 +363,7 @@ export async function getTitleHubView(tmdbId: number, storageId?: string): Promi
             ? formatPlaybackProgressLabel(progressBySeasonEp.get(`${seasonNumber}::${episodeNumber}`))
             : null;
         const embyItemId =
-          ep.obtained && !allMissingOnDrive && hasUsableFile && episodeNumber > 0
+          ep.obtained && !allMissingOnDrive && hasUsableFile && hasDirectPlayableFile && episodeNumber > 0
             ? buildEmbyItemId({
                 kind: "episode",
                 mediaType: resolvedMediaType,
@@ -423,7 +446,9 @@ export async function getDetailView(
   tmdbId: number,
   storageId?: string,
   typeHint?: "movie" | "tv" | "anime",
+  options?: { allowProxyStreams?: boolean },
 ): Promise<DetailView | null> {
+  const allowProxyStreams = options?.allowProxyStreams ?? true;
   const repository = getWorkflowRepository();
   const scope = await getActiveWorkspaceScope(storageId);
   await ensureDemoSeeded(repository);
@@ -441,10 +466,16 @@ export async function getDetailView(
     let obtained = movieStates.some((s) => s.episodes.some((episode) => episode.obtained));
     const driveBadges: EpisodeDriveBadge[] = [];
     let hasUsableMovieFile = false;
+    let hasDirectPlayableMovieFile = false;
     const storages = await repository.listConnectedStorages(scope.accountId);
     const storageMetaById = new Map(
       storages.map((s) => [s.id, { provider: s.provider, label: s.label }]),
     );
+    const isStoragePlayable = (id: string): boolean => {
+      const metaInfo = storageMetaById.get(id);
+      if (!metaInfo) return false;
+      return allowProxyStreams || isDirectRedirectProvider(metaInfo.provider);
+    };
     if (repository.obtainedEpisodesForSeason) {
       const union = await repository.obtainedEpisodesForSeason(movieState.season.id, scope.accountId);
       if (scope.connectedStorageId === null && union.some((c) => c.obtained)) {
@@ -460,6 +491,9 @@ export async function getDetailView(
             storageMetaById.has(d.storageId)
           ) {
             hasUsableMovieFile = true;
+            if (isStoragePlayable(d.storageId)) {
+              hasDirectPlayableMovieFile = true;
+            }
           }
           if (driveBadges.some((b) => b.storageId === d.storageId)) continue;
           const metaInfo = storageMetaById.get(d.storageId);
@@ -487,6 +521,17 @@ export async function getDetailView(
           s.episodes.some((ep) => ep.obtained && ep.verifiedFileIds.some((id) => Boolean(id))),
       );
     }
+    if (!hasDirectPlayableMovieFile) {
+      hasDirectPlayableMovieFile = movieStates.some(
+        (s) =>
+          Boolean(
+            s.connectedStorageId &&
+              isStoragePlayable(s.connectedStorageId) &&
+              !tombstonedStorages.has(s.connectedStorageId),
+          ) &&
+          s.episodes.some((ep) => ep.obtained && ep.verifiedFileIds.some((id) => Boolean(id))),
+      );
+    }
     const allMissingOnDrive =
       obtained &&
       !hasUsableMovieFile &&
@@ -503,7 +548,7 @@ export async function getDetailView(
       : null;
     const progressLabel = formatPlaybackProgressLabel(movieProgress);
     const embyItemId =
-      obtained && !allMissingOnDrive && hasUsableMovieFile
+      obtained && !allMissingOnDrive && hasUsableMovieFile && hasDirectPlayableMovieFile
         ? buildEmbyItemId({ kind: "movie", tmdbId })
         : undefined;
     const reserved = isMovieUnreleased(movieState.title.releaseDate, now);
@@ -536,7 +581,7 @@ export async function getDetailView(
   }
 
   // Season-shaped (tv/anime) hub — same drive scope. Covers tracked tv + TMDB tv target.
-  const tv = await getTitleHubView(tmdbId, storageId);
+  const tv = await getTitleHubView(tmdbId, storageId, { allowProxyStreams });
   if (tv) {
     return tv;
   }

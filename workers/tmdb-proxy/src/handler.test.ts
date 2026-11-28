@@ -459,7 +459,47 @@ describe("poster image proxy", () => {
       originFetch: async () => new Response("nope", { status: 200 }),
     });
     expect(res.status).toBe(405);
-    expect(res.headers.get("Allow")).toBe("GET");
+    expect(res.headers.get("Allow")).toBe("GET, HEAD");
+  });
+
+  it("proxies w1280 backdrop images and supports HEAD probes for Emby clients", async () => {
+    let seenUrl = "";
+    let seenMethod = "";
+    const getRes = await handleTmdbProxy({
+      request: new Request("https://w.example/img/t/p/w1280/back_01.jpg"),
+      kv: fakeKv(),
+      token: "k",
+      originFetch: async (url, init) => {
+        seenUrl = String(url);
+        seenMethod = init?.method ?? "GET";
+        return new Response(new Uint8Array([0xff, 0xd8]), {
+          status: 200,
+          headers: { "Content-Type": "image/jpeg", "Content-Length": "2" },
+        });
+      },
+    });
+    expect(getRes.status).toBe(200);
+    expect(seenUrl).toBe("https://image.tmdb.org/t/p/w1280/back_01.jpg");
+    expect(seenMethod).toBe("GET");
+
+    const headRes = await handleTmdbProxy({
+      request: new Request("https://w.example/img/t/p/w500/poster_01.jpg", { method: "HEAD" }),
+      kv: fakeKv(),
+      token: "k",
+      originFetch: async (url, init) => {
+        seenUrl = String(url);
+        seenMethod = init?.method ?? "GET";
+        return new Response(null, {
+          status: 200,
+          headers: { "Content-Type": "image/jpeg", "Content-Length": "4096" },
+        });
+      },
+    });
+    expect(headRes.status).toBe(200);
+    expect(seenUrl).toBe("https://image.tmdb.org/t/p/w500/poster_01.jpg");
+    expect(seenMethod).toBe("HEAD");
+    expect(headRes.headers.get("Content-Length")).toBe("4096");
+    expect(headRes.body).toBeNull();
   });
 
   it("allows underscores in filenames (future-proofing)", async () => {

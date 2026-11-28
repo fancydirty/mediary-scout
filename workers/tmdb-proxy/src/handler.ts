@@ -1,10 +1,10 @@
 const TMDB_ORIGIN = "https://api.themoviedb.org/3";
 const TMDB_IMAGE_ORIGIN = "https://image.tmdb.org";
 
-// Poster image proxy: image.tmdb.org is GFW-blocked for mainland visitors, so
-// the landing site loads posters through the worker. Tight shape allowlist
-// (two sizes, hash-like filename) keeps this from being a general image proxy.
-const IMG_PATH_RE = /^t\/p\/(w342|w500)\/[A-Za-z0-9_]+\.(jpg|png)$/;
+// Poster & backdrop image proxy: image.tmdb.org is GFW-blocked for mainland visitors,
+// so the landing site and Virtual Emby server load posters (w342/w500) and backdrops
+// (w1280) through the worker. Tight shape allowlist keeps this from being a general proxy.
+const IMG_PATH_RE = /^t\/p\/(w342|w500|w1280)\/[A-Za-z0-9_]+\.(jpg|png)$/;
 
 // Only the metadata read paths the app actually uses — keeps the worker from
 // being abusable as a general HTTP proxy. Prefix match after the leading slash.
@@ -154,11 +154,15 @@ function isAllowed(path: string): boolean {
  *  tags, which need none). Anything off the strict shape allowlist is 404. */
 async function handleImageProxy(
   rest: string,
+  method: "GET" | "HEAD",
   originFetch: typeof fetch,
   timeoutMs: number,
 ): Promise<Response> {
   if (!IMG_PATH_RE.test(rest)) {
-    return new Response("Not Found", { status: 404, headers: { "Cache-Control": "no-store" } });
+    return new Response(method === "HEAD" ? null : "Not Found", {
+      status: 404,
+      headers: { "Cache-Control": "no-store" },
+    });
   }
   // NOTE: no cf cache overrides on purpose. cacheEverything+cacheTtl would
   // pin origin 404s/5xx at the edge for a year, and per-status TTLs
@@ -168,13 +172,16 @@ async function handleImageProxy(
   let originResponse: Response;
   try {
     originResponse = await originFetch(`${TMDB_IMAGE_ORIGIN}/${rest}`, {
-      method: "GET",
+      method,
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
     // A hung image origin must not hold the request open — the <img> breaks
     // and the browser retries on the next paint; nothing to serve stale here.
-    return new Response("Bad Gateway", { status: 502, headers: { "Cache-Control": "no-store" } });
+    return new Response(method === "HEAD" ? null : "Bad Gateway", {
+      status: 502,
+      headers: { "Cache-Control": "no-store" },
+    });
   }
   const headers: Record<string, string> = {
     "Cache-Control": originResponse.ok ? "public, max-age=31536000, immutable" : "no-store",
@@ -182,6 +189,14 @@ async function handleImageProxy(
   const contentType = originResponse.headers.get("Content-Type");
   if (contentType !== null) {
     headers["Content-Type"] = contentType;
+  }
+  const contentLength = originResponse.headers.get("Content-Length");
+  if (contentLength !== null) {
+    headers["Content-Length"] = contentLength;
+  }
+  if (method === "HEAD") {
+    await originResponse.body?.cancel().catch(() => undefined);
+    return new Response(null, { status: originResponse.status, headers });
   }
   return new Response(originResponse.body, { status: originResponse.status, headers });
 }
@@ -194,18 +209,28 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
   const { request, token } = deps;
   const originFetch = deps.originFetch ?? fetch;
 
-  if (request.method !== "GET") {
+  const path = pathOf(request);
+  const isImagePath = path.startsWith("img/");
+
+  if (request.method !== "GET" && !(request.method === "HEAD" && isImagePath)) {
     // CORS on error branches: without ACAO an allowlisted origin sees an opaque
     // CORS TypeError instead of an inspectable 405/404 (debuggability, not caching).
-    return new Response("Method Not Allowed", { status: 405, headers: { ...corsHeadersFor(request), Allow: "GET" } });
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: { ...corsHeadersFor(request), Allow: isImagePath ? "GET, HEAD" : "GET" },
+    });
   }
 
   const timeoutMs = deps.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
   const now = deps.now ?? Date.now;
 
-  const path = pathOf(request);
-  if (path.startsWith("img/")) {
-    return handleImageProxy(path.slice("img/".length), originFetch, timeoutMs);
+  if (isImagePath) {
+    return handleImageProxy(
+      path.slice("img/".length),
+      request.method === "HEAD" ? "HEAD" : "GET",
+      originFetch,
+      timeoutMs,
+    );
   }
   if (!isAllowed(path)) {
     return new Response("Not Found", { status: 404, headers: corsHeadersFor(request) });

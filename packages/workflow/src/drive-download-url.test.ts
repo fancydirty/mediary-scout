@@ -294,7 +294,12 @@ describe("Guangya getDownloadUrl", () => {
         return new Response(
           JSON.stringify({
             msg: "success",
-            data: { signedUrl: "https://cdn.guangya.example/movie.mkv", fileName: "movie.mkv", fileSize: 1234 },
+            data: {
+              signedURL: "https://cdn.guangya.example/movie.mkv",
+              urlDuration: 21600,
+              fileName: "movie.mkv",
+              fileSize: 1234,
+            },
           }),
           { status: 200 },
         );
@@ -305,15 +310,26 @@ describe("Guangya getDownloadUrl", () => {
     expect(refreshed).toBe(true);
     expect(link.url).toBe("https://cdn.guangya.example/movie.mkv");
     expect(link.supportsRedirect).toBe(true);
+    expect(link.ttlMs).toBe(30 * 60 * 1000);
 
     const notFoundClient = new GuangYaClient({
       accessToken: "at",
       refreshToken: "rt",
-      fetchImpl: async () => new Response(JSON.stringify({ code: 203, msg: "文件不存在" }), { status: 200 }),
+      fetchImpl: async () => new Response(JSON.stringify({ code: 143, msg: "文件不存在" }), { status: 200 }),
     });
     await expect(notFoundClient.getDownloadUrl({ fileId: "missing" })).rejects.toBeInstanceOf(
       DriveFileNotFoundError,
     );
+
+    const ssrfClient = new GuangYaClient({
+      accessToken: "at",
+      refreshToken: "rt",
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ msg: "success", data: { signedURL: "http://127.0.0.1/secret.mkv" } }), {
+          status: 200,
+        }),
+    });
+    await expect(ssrfClient.getDownloadUrl({ fileId: "ssrf" })).rejects.toThrow(/private\/internal/);
 
     const deadClient = new GuangYaClient({
       accessToken: "at",

@@ -12,7 +12,11 @@ import {
   recordLoginSuccess,
 } from "../../../lib/login-throttle";
 import { resolveRequestOrigin } from "../../../lib/request-origin";
-import { getWorkflowRepository } from "../../../lib/workflow-runtime";
+import {
+  getVirtualEmbyTmdbImageBaseUrl,
+  getWorkflowRepository,
+  isRemoteRequest,
+} from "../../../lib/workflow-runtime";
 import {
   getDownloadLinkCache,
   resolveCachedDriveDownloadLink,
@@ -173,6 +177,8 @@ async function dispatch(
   const { path = [] } = await context.params;
   const cache = getDownloadLinkCache();
   const excludeCopyKeys = new Set<string>();
+  const allowProxyStreams = !isRemoteRequest(request.headers);
+  const tmdbImageBaseUrl = getVirtualEmbyTmdbImageBaseUrl();
 
   for (let attempt = 0; attempt < MAX_PROXY_FAILOVER_ATTEMPTS; attempt += 1) {
     const result = await handleVirtualEmbyRequest(
@@ -190,6 +196,8 @@ async function dispatch(
         resolveDownloadLink: (input) =>
           resolveCachedDriveDownloadLink({ ...input, cache, signal: request.signal }),
         loginThrottle: embyLoginThrottle,
+        tmdbImageBaseUrl,
+        allowProxyStreams,
       },
     );
 
@@ -215,6 +223,12 @@ async function dispatch(
           headers: mergeHeaders(corsHeaders, { Location: result.location, ...(result.headers ?? {}) }),
         });
       case "proxy": {
+        if (!allowProxyStreams) {
+          return NextResponse.json(
+            { error: "Proxy-only cloud drives (Quark/UC) are only available on local network" },
+            { status: 403, headers: corsHeaders },
+          );
+        }
         const userAgent = request.headers.get("user-agent") ?? undefined;
         try {
           return await streamProxiedDownload({

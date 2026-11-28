@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { headers } from "next/headers";
 import { connection } from "next/server";
 import { Suspense, cache, type ReactNode } from "react";
 import { TriangleAlert } from "lucide-react";
@@ -44,6 +45,7 @@ import {
   getCurrentAccountId,
   getDailySweepTimes,
   getWorkflowRepository,
+  isRemoteRequest,
   resolveGlobalWorkspace,
 } from "../../../lib/workflow-runtime";
 
@@ -133,8 +135,11 @@ async function ShowContent({
   const typeHint = tRaw === "movie" || tRaw === "tv" || tRaw === "anime" ? tRaw : undefined;
   const { tmdbId: tmdbIdParam } = await params;
   const tmdbId = Number(tmdbIdParam);
+  const allowProxyStreams = !isRemoteRequest(await headers());
   const view = Number.isInteger(tmdbId)
-    ? await getDetailView(tmdbId, workspace.connectedStorageId ?? undefined, typeHint)
+    ? await getDetailView(tmdbId, workspace.connectedStorageId ?? undefined, typeHint, {
+        allowProxyStreams,
+      })
     : null;
 
   type VirtualEmbyAuth = { accountId: string; masterToken: string };

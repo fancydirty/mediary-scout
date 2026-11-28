@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { DriveDownloadLinkCache } from "@media-track/workflow";
 import { streamProxiedDownload } from "./virtual-emby-proxy";
+import { getVirtualEmbyTmdbImageBaseUrl } from "./workflow-runtime";
 
 describe("streamProxiedDownload (zero-buffering Range proxy)", () => {
   it("passes Range header, preserves 206 Partial Content & Content-Range, and supports HEAD", async () => {
@@ -297,5 +298,20 @@ describe("streamProxiedDownload (zero-buffering Range proxy)", () => {
     clientAbort.abort(new Error("client closed tab"));
     await expect(promise).rejects.toThrow(/client closed tab|refresh aborted/);
     expect(refreshSignalAborted).toBe(true);
+  });
+});
+
+describe("getVirtualEmbyTmdbImageBaseUrl", () => {
+  it("defaults to tmdb-proxy /img/t/p and respects TMDB_PROXY_BASE_URL / TMDB_IMAGE_BASE_URL overrides", () => {
+    expect(getVirtualEmbyTmdbImageBaseUrl({})).toBe("https://tmdb-proxy.mediaryscout.app/img/t/p");
+    expect(
+      getVirtualEmbyTmdbImageBaseUrl({ TMDB_PROXY_BASE_URL: "https://my-proxy.example.com/" }),
+    ).toBe("https://my-proxy.example.com/img/t/p");
+    expect(
+      getVirtualEmbyTmdbImageBaseUrl({
+        TMDB_PROXY_BASE_URL: "https://my-proxy.example.com/",
+        TMDB_IMAGE_BASE_URL: "https://image.tmdb.org/t/p/",
+      }),
+    ).toBe("https://image.tmdb.org/t/p");
   });
 });

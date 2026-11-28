@@ -1468,6 +1468,22 @@ export async function getAssrtToken(
  *  for a tokenless user. The workers.dev URL still serves older releases. */
 export const DEFAULT_TMDB_PROXY_BASE_URL = "https://tmdb-proxy.mediaryscout.app";
 
+/** Default TMDB image proxy base URL for Virtual Emby artwork (posters + backdrops).
+ *  Routes through the author-hosted `workers/tmdb-proxy` `/img/t/p` binary passthrough so
+ *  mainland Emby players (Infuse / 网易爆米花 / Yamby / AfuseKt) load posters reliably
+ *  without hitting GFW-blocked `image.tmdb.org`. Override via `TMDB_IMAGE_BASE_URL` (full
+ *  image base) or `TMDB_PROXY_BASE_URL` (self-hosted worker origin). */
+export function getVirtualEmbyTmdbImageBaseUrl(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const explicit = env.TMDB_IMAGE_BASE_URL?.trim();
+  if (explicit) {
+    return explicit.replace(/\/+$/, "");
+  }
+  const proxyBase = (env.TMDB_PROXY_BASE_URL?.trim() || DEFAULT_TMDB_PROXY_BASE_URL).replace(/\/+$/, "");
+  return `${proxyBase}/img/t/p`;
+}
+
 /** Ordered TMDB access channels: user's own key (direct) → env token (direct) →
  *  the proxy Worker (always last, no token — the Worker injects the author's).
  *  Each HTTP call tries them in order; a dead user key falls through to the proxy. */

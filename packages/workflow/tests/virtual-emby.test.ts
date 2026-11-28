@@ -622,4 +622,142 @@ describe("Virtual Emby Server", () => {
       episodes: 2,
     });
   });
+
+  it("hides proxy-only drives (Quark / UC) when allowProxyStreams=false (remote Connect access) while keeping 302 drives", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    const resolveLink = vi.fn(async (input: { storage: { provider: string } }) => ({
+      url: `https://cdn.${input.storage.provider}.example/file.mkv`,
+      headers: {},
+      supportsRedirect: input.storage.provider !== "quark" && input.storage.provider !== "uc",
+    }));
+
+    // Seed a Quark-only movie (tmdbId 999) in addition to the existing 115+Quark movie (tmdbId 550)
+    await repo.saveWorkflowRunSnapshot({
+      accountId: DEFAULT_ACCOUNT_ID,
+      connectedStorageId: "cs_quark",
+      title: {
+        id: "tmdb_movie_999",
+        tmdbId: 999,
+        type: "movie",
+        title: "Quark Only Film",
+        originalTitle: "Quark Only Film",
+        year: 2025,
+        aliases: [],
+        releaseDate: "2025-01-01",
+        posterPath: "/q.jpg",
+        backdropPath: "/qb.jpg",
+        overview: "Only on Quark",
+      },
+      season: {
+        id: "tmdb_movie_999_movie",
+        mediaTitleId: "tmdb_movie_999",
+        seasonNumber: 1,
+        status: "completed",
+        qualityPreference: "4K",
+        storageDirectoryId: "dir_qm",
+        totalEpisodes: 1,
+        latestAiredEpisode: 1,
+        latestAiredSource: "manual",
+      },
+      workflowRun: {
+        id: "run_q_only",
+        kind: "movie_init",
+        status: "succeeded",
+        trackedSeasonId: "tmdb_movie_999_movie",
+        startedAt: "2026-11-28T00:00:00.000Z",
+        finishedAt: "2026-11-28T00:01:00.000Z",
+        auditEvents: [],
+      },
+      episodes: [
+        {
+          trackedSeasonId: "tmdb_movie_999_movie",
+          episodeCode: "S01E01",
+          airDate: "2025-01-01",
+          title: "Quark Only Film",
+          airStatus: "aired",
+          obtained: true,
+          metadataStatus: "confirmed",
+          verifiedFileIds: ["q_only_fid"],
+        },
+      ],
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+    await repo.upsertEpisodeCopies([
+      {
+        trackedSeasonId: "tmdb_movie_999_movie",
+        episodeCode: "S01E01",
+        storageId: "cs_quark",
+        fileIds: ["q_only_fid"],
+        sizeBytes: 3_000_000_000,
+        quality: "4K",
+        runId: "run_q_only",
+        recordedAt: "2026-11-28T00:00:00.000Z",
+      },
+    ]);
+
+    // LAN (allowProxyStreams=true): both movies visible, mov_550 has 2 sources (115 + Quark)
+    expect(await loadVirtualEmbyPlayableCounts(repo, DEFAULT_ACCOUNT_ID, { allowProxyStreams: true })).toEqual({
+      movies: 2,
+      series: 1,
+      episodes: 2,
+    });
+
+    // Remote (allowProxyStreams=false): Quark-only movie hidden, mov_550 keeps ONLY 115
+    expect(await loadVirtualEmbyPlayableCounts(repo, DEFAULT_ACCOUNT_ID, { allowProxyStreams: false })).toEqual({
+      movies: 1,
+      series: 1,
+      episodes: 2,
+    });
+
+    const remoteMovies = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items", {
+        token: ownerToken,
+        query: { ParentId: "lib_movies" },
+      }),
+      { repository: repo, resolveDownloadLink: resolveLink, allowProxyStreams: false },
+    );
+    expect(statusOf(remoteMovies)).toBe(200);
+    if (remoteMovies.kind === "json") {
+      const items = (remoteMovies.body as { Items: Array<{ Id: string }> }).Items;
+      expect(items.map((i) => i.Id)).toEqual(["mov_550"]);
+    }
+
+    const remotePlaybackInfo = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      { repository: repo, resolveDownloadLink: resolveLink, allowProxyStreams: false },
+    );
+    expect(statusOf(remotePlaybackInfo)).toBe(200);
+    if (remotePlaybackInfo.kind === "json") {
+      const sources = (remotePlaybackInfo.body as { MediaSources: Array<{ Name: string }> }).MediaSources;
+      expect(sources).toHaveLength(1);
+      expect(sources[0]?.Name).toContain("直链");
+      expect(sources[0]?.Name).not.toContain("代理");
+    }
+
+    // Direct stream hit on Quark-only movie is 404 when remote
+    const remoteQuarkStream = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Videos/mov_999/stream", { token: ownerToken }),
+      { repository: repo, resolveDownloadLink: resolveLink, allowProxyStreams: false },
+    );
+    expect(statusOf(remoteQuarkStream)).toBe(404);
+
+    // Belt-and-suspenders: even if a redirect-provider resolver returns supportsRedirect=false on remote, refuse with 403
+    const remoteUnexpectedProxy = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Videos/mov_550/stream", { token: ownerToken }),
+      {
+        repository: repo,
+        resolveDownloadLink: async () => ({
+          url: "https://cdn.example/no-redirect.mkv",
+          headers: {},
+          supportsRedirect: false,
+        }),
+        allowProxyStreams: false,
+      },
+    );
+    expect(statusOf(remoteUnexpectedProxy)).toBe(403);
+  });
 });

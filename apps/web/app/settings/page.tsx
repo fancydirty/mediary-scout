@@ -53,6 +53,7 @@ import {
   getCurrentAccountId,
   getCurrentAccountSummary,
   isMultiUserEnabled,
+  isRemoteRequest,
   listManagedAccounts,
   getDailySweepTimes,
   getPatrolConcurrency,
@@ -937,10 +938,11 @@ async function VirtualEmbySection() {
   ]);
   if (!accountId || accountId === "acct_unauthenticated") return null;
   const repository = getWorkflowRepository();
+  const isRemote = isRemoteRequest(hdrs);
   const [enabled, account, counts] = await Promise.all([
     isVirtualEmbyEnabled(repository),
     repository.getAccountById(accountId),
-    loadVirtualEmbyPlayableCounts(repository, accountId),
+    loadVirtualEmbyPlayableCounts(repository, accountId, { allowProxyStreams: !isRemote }),
   ]);
   const token = enabled ? await ensureVirtualEmbyToken(repository, accountId) : "";
   const initialServerUrl = `${resolveRequestOrigin(hdrs)}/emby`;
@@ -954,7 +956,7 @@ async function VirtualEmbySection() {
             内置虚拟 Emby 服务（零扫库直播）
           </h2>
           <p className="panel-note">
-            直接把已连接的六大网盘聚合成一台 Emby 服务器：网易爆米花 / Infuse / VidHub 连上即看，免挂载、免 STRM、免扫库
+            直接把已连接的网盘聚合成一台 Emby 服务器：网易爆米花 / Infuse / Yamby / AfuseKt 连上即看，免挂载、免 STRM、免扫库
           </p>
         </div>
       </div>
@@ -964,6 +966,7 @@ async function VirtualEmbySection() {
         username={account?.username ?? "default"}
         initialToken={token}
         isOwner={isOwner}
+        isRemote={isRemote}
         counts={counts}
       />
     </section>

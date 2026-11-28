@@ -15,6 +15,7 @@ export interface VirtualEmbyPanelProps {
   username: string;
   initialToken: string;
   isOwner: boolean;
+  isRemote?: boolean;
   counts: {
     movies: number;
     series: number;
@@ -28,6 +29,7 @@ export function VirtualEmbyPanel({
   username,
   initialToken,
   isOwner,
+  isRemote = false,
   counts,
 }: VirtualEmbyPanelProps) {
   const router = useRouter();
@@ -133,6 +135,7 @@ export function VirtualEmbyPanel({
           </span>
           <span className="panel-note">
             当前可播：{counts.movies} 部电影 · {counts.series} 部剧集（{counts.episodes} 集）
+            {isRemote ? " · 外网仅展示 302 直链网盘" : ""}
           </span>
         </div>
         {isOwner ? (
@@ -220,14 +223,14 @@ export function VirtualEmbyPanel({
 
           <div className="virtual-emby-tips">
             <p>
-              <strong>播放器接入（网易爆米花 / Infuse / VidHub / SenPlayer）：</strong>
+              <strong>播放器接入（网易爆米花 / Infuse / Yamby / AfuseKt / VidHub）：</strong>
               添加媒体服务器 → 选择 <strong>Emby</strong> → 地址填上方服务地址（含 <code>/emby</code>），用户名填{" "}
               <code>{username}</code>，密码填上方<strong>访问令牌</strong>（已设访问密码时也可直接用登录密码）。
             </p>
             <p>
-              <strong>六盘统一播放：</strong>
-              115 / 123 / 光鸭 / 天翼走 <strong>302 直链</strong>（零服务器流量），夸克 / UC 自动走{" "}
-              <strong>流式 Range 代理</strong>；同一影片存在多盘副本时支持在播放器内切换版本，若某盘文件被删会自动切到另一块盘，且巡检不会把你手动删掉的影片重新下回来。
+              <strong>网盘播放策略：</strong>
+              115 / 123 / 光鸭 / 天翼走 <strong>302 直链</strong>（局域网与外网 Mediary Connect 均支持，零服务器流量）；夸克 / UC 走{" "}
+              <strong>流式 Range 代理</strong>，仅在局域网内可用（外网隧道访问时自动隐藏）。同一影片多盘并存支持切换版本，某盘文件被删会自动故障转移，且巡检不会把你手动删掉的影片重新下回来。
             </p>
           </div>
         </div>

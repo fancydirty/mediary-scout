@@ -53,6 +53,13 @@ const COMPLETION_RATIO_THRESHOLD = 0.9;
 
 const REDIRECT_PRIORITY_PROVIDERS = new Set(["pan115", "pan123", "guangya", "tianyi"]);
 
+/** True when a storage provider delivers pure HTTP 302 CDN redirects (0 server proxy bandwidth).
+ *  Proxy-only providers (Quark / UC) require our server to stream bytes with rotated `__puus`
+ *  Cookie + Referer headers and are restricted to local-network access (`allowProxyStreams`). */
+export function isDirectRedirectProvider(provider: string): boolean {
+  return REDIRECT_PRIORITY_PROVIDERS.has(provider);
+}
+
 // ── Settings & Token Helpers ─────────────────────────────────────────────────
 
 export async function isVirtualEmbyEnabled(repo: Pick<WorkflowRepository, "getSetting">): Promise<boolean> {
@@ -286,6 +293,10 @@ export interface VirtualEmbyContext {
   tmdbImageBaseUrl?: string;
   now?: () => string;
   loginThrottle?: VirtualEmbyLoginThrottle;
+  /** When false (remote tunnel access such as Mediary Connect), proxy-only drives
+   *  (Quark / UC) are excluded from the catalog and refused on stream routes so
+   *  large video bytes never traverse the tunnel. Defaults to true (LAN). */
+  allowProxyStreams?: boolean;
 }
 
 export type VirtualEmbyResult =
@@ -450,7 +461,12 @@ function parseClientHeader(headers: Headers): { client: string; device: string; 
 
 // ── Catalog Builder ──────────────────────────────────────────────────────────
 
-async function loadAccountCatalog(repo: WorkflowRepository, accountId: string): Promise<AccountCatalog> {
+async function loadAccountCatalog(
+  repo: WorkflowRepository,
+  accountId: string,
+  options?: { allowProxyStreams?: boolean },
+): Promise<AccountCatalog> {
+  const allowProxyStreams = options?.allowProxyStreams ?? true;
   const [trackedStates, storages, driveOrderRaw, progressRows] = await Promise.all([
     repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
     repo.listConnectedStorages(accountId),
@@ -470,7 +486,10 @@ async function loadAccountCatalog(repo: WorkflowRepository, accountId: string): 
     }
   }
 
-  const orderedStorages = sortDrivesByOrder(storages, driveOrder);
+  const eligibleStorages = allowProxyStreams
+    ? storages
+    : storages.filter((s) => isDirectRedirectProvider(s.provider));
+  const orderedStorages = sortDrivesByOrder(eligibleStorages, driveOrder);
   const driveRank = new Map<string, number>();
   orderedStorages.forEach((s, idx) => driveRank.set(s.id, idx));
   const storagesById = new Map<string, ConnectedStorage>(orderedStorages.map((s) => [s.id, s]));
@@ -788,8 +807,9 @@ async function loadAccountCatalog(repo: WorkflowRepository, accountId: string): 
 export async function loadVirtualEmbyPlayableCounts(
   repo: WorkflowRepository,
   accountId: string,
+  options?: { allowProxyStreams?: boolean },
 ): Promise<{ movies: number; series: number; episodes: number }> {
-  const catalog = await loadAccountCatalog(repo, accountId);
+  const catalog = await loadAccountCatalog(repo, accountId, options);
   return {
     movies: catalog.movies.length,
     series: catalog.tvSeries.length + catalog.animeSeries.length,
@@ -803,7 +823,9 @@ async function loadPlayableCopiesForItem(
   repo: WorkflowRepository,
   accountId: string,
   itemId: string,
+  options?: { allowProxyStreams?: boolean },
 ): Promise<PlayableCopy[]> {
+  const allowProxyStreams = options?.allowProxyStreams ?? true;
   const ref = parseEmbyItemId(itemId);
   if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
     return [];
@@ -830,7 +852,10 @@ async function loadPlayableCopiesForItem(
       driveOrder = [];
     }
   }
-  const orderedStorages = sortDrivesByOrder(storages, driveOrder);
+  const eligibleStorages = allowProxyStreams
+    ? storages
+    : storages.filter((s) => isDirectRedirectProvider(s.provider));
+  const orderedStorages = sortDrivesByOrder(eligibleStorages, driveOrder);
   const driveRank = new Map<string, number>();
   orderedStorages.forEach((s, idx) => driveRank.set(s.id, idx));
   const storagesById = new Map<string, ConnectedStorage>(orderedStorages.map((s) => [s.id, s]));
@@ -1361,14 +1386,27 @@ export async function handleVirtualEmbyRequest(
     };
   }
 
+  const allowProxyStreams = ctx.allowProxyStreams ?? true;
+
   // Fast path for media stream/download requests: resolve only the requested item's
   // playable copies instead of rebuilding the full account catalog on every Range request.
   if (isStreamRoute && segments[1]) {
     const itemId = segments[1];
     const mediaSourceId = req.query.get("MediaSourceId") ?? req.query.get("mediaSourceId") ?? undefined;
     const userAgent = req.headers.get("user-agent") ?? undefined;
-    const copies = await loadPlayableCopiesForItem(ctx.repository, account.id, itemId);
-    return handleVideoStream(copies, itemId, mediaSourceId, userAgent, ctx, nowIso, req.excludeCopyKeys);
+    const copies = await loadPlayableCopiesForItem(ctx.repository, account.id, itemId, {
+      allowProxyStreams,
+    });
+    return handleVideoStream(
+      copies,
+      itemId,
+      mediaSourceId,
+      userAgent,
+      ctx,
+      nowIso,
+      req.excludeCopyKeys,
+      allowProxyStreams,
+    );
   }
 
   // ── 3. Authenticated System / User / Session endpoints ───────────────────
@@ -1463,7 +1501,7 @@ export async function handleVirtualEmbyRequest(
 
   // ── 4. Catalog-backed endpoints ──────────────────────────────────────────
 
-  const catalog = await loadAccountCatalog(ctx.repository, account.id);
+  const catalog = await loadAccountCatalog(ctx.repository, account.id, { allowProxyStreams });
   const dtoCtx: DtoContext = { serverId, accountId: account.id, token, nowMs };
 
   // Views / MediaFolders / VirtualFolders
@@ -1818,10 +1856,11 @@ async function handleItemImageRequest(
   }
   const size = isBackdrop ? "w1280" : "w500";
   const base = tmdbImageBaseUrl.replace(/\/+$/, "");
+  const normalizedPath = imagePath.startsWith("/") ? imagePath : `/${imagePath}`;
   return {
     kind: "redirect",
     status: 302,
-    location: `${base}/${size}${imagePath}`,
+    location: `${base}/${size}${normalizedPath}`,
     headers: { "Cache-Control": "public, max-age=86400" },
   };
 }
@@ -1858,6 +1897,7 @@ async function handleVideoStream(
   ctx: VirtualEmbyContext,
   nowIso: string,
   excludeCopyKeys?: ReadonlySet<string>,
+  allowProxyStreams = true,
 ): Promise<VirtualEmbyResult> {
   const filteredCopies = excludeCopyKeys?.size
     ? baseCopies.filter((c) => !excludeCopyKeys.has(`${c.storage.id}::${c.fileId}`))
@@ -1883,6 +1923,7 @@ async function handleVideoStream(
 
   let lastError: unknown = null;
   let allMissingOnDrive = true;
+  let proxyBlocked = false;
 
   for (const copy of candidates) {
     try {
@@ -1898,6 +1939,11 @@ async function handleVideoStream(
           location: link.url,
           headers: { "Cache-Control": "no-store" },
         };
+      }
+      if (!allowProxyStreams) {
+        allMissingOnDrive = false;
+        proxyBlocked = true;
+        continue;
       }
       return {
         kind: "proxy",
@@ -1942,6 +1988,13 @@ async function handleVideoStream(
       kind: "json",
       status: 404,
       body: { error: "Media file no longer exists on any connected drive" },
+    };
+  }
+  if (proxyBlocked && lastError === null) {
+    return {
+      kind: "json",
+      status: 403,
+      body: { error: "Proxy-only cloud drives are only available on local network" },
     };
   }
   const message = lastError instanceof Error ? lastError.message : String(lastError ?? "upstream error");
