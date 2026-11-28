@@ -436,8 +436,19 @@ export async function streamProxiedDownload(input: {
     await upstream.body?.cancel().catch(() => undefined);
     controller.abort();
     cleanup();
+    // A chunked GET without an upstream body (other than 304/416) is a malformed CDN response.
+    if (!isHead && shouldChunk && upstream.status !== 304 && upstream.status !== 416) {
+      outHeaders.delete("content-length");
+      outHeaders.delete("content-range");
+      outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+      return new Response("Upstream media server returned an empty response body", {
+        status: 502,
+        headers: outHeaders,
+      });
+    }
     return new Response(null, { status: upstream.status, headers: outHeaders });
   }
+  const initialBody = upstream.body;
 
   // Multi-chunk streaming path: stitch bounded 16 MiB upstream sub-ranges into the
   // player's exact requested 200 or 206 byte range without buffering chunks in memory.
@@ -445,7 +456,7 @@ export async function streamProxiedDownload(input: {
     // When shouldChunk is true, we sent an explicit bounded sub-range request upstream;
     // a 200 response means the CDN ignored Range and must not be passed through blindly.
     if (upstream.status === 200) {
-      await upstream.body.cancel().catch(() => undefined);
+      await initialBody.cancel().catch(() => undefined);
       controller.abort();
       cleanup();
       outHeaders.delete("content-length");
@@ -474,7 +485,7 @@ export async function streamProxiedDownload(input: {
         firstContentRange.end !== expectedFirstEnd ||
         firstLengthMismatch
       ) {
-        await upstream.body.cancel().catch(() => undefined);
+        await initialBody.cancel().catch(() => undefined);
         controller.abort();
         cleanup();
         outHeaders.delete("content-length");
@@ -490,7 +501,7 @@ export async function streamProxiedDownload(input: {
       const clientEnd =
         clientRequestedEnd !== null ? Math.min(clientRequestedEnd, totalSize - 1) : totalSize - 1;
       if (clientEnd < clientStart) {
-        await upstream.body.cancel().catch(() => undefined);
+        await initialBody.cancel().catch(() => undefined);
         controller.abort();
         cleanup();
         outHeaders.delete("content-length");
@@ -512,7 +523,7 @@ export async function streamProxiedDownload(input: {
       // Combined abort signal for BOTH the first chunk AND subsequent chunks: aborts
       // immediately on incoming client disconnect (`input.signal`) OR stream `.cancel()`.
       const streamAbort = new AbortController();
-      let currentReader: ReadableStreamDefaultReader<Uint8Array> | null = upstream.body.getReader();
+      let currentReader: ReadableStreamDefaultReader<Uint8Array> | null = initialBody.getReader();
       let currentController: AbortController | null = controller;
       let currentCleanup: (() => void) | null = cleanup;
       let currentChunkRemaining = Math.min(
@@ -679,7 +690,7 @@ export async function streamProxiedDownload(input: {
         headers: outHeaders,
       });
     } else if (upstream.status !== 416 && upstream.status !== 304) {
-      await upstream.body.cancel().catch(() => undefined);
+      await initialBody.cancel().catch(() => undefined);
       controller.abort();
       cleanup();
       outHeaders.delete("content-length");
@@ -694,7 +705,7 @@ export async function streamProxiedDownload(input: {
 
   // Standard single-response zero-buffering passthrough stream (small bounded ranges,
   // suffix/multi-ranges, or upstreams returning 200 without Content-Range).
-  const reader = upstream.body.getReader();
+  const reader = initialBody.getReader();
   const passthrough = new ReadableStream<Uint8Array>({
     async pull(streamController) {
       try {

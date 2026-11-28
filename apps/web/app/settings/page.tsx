@@ -93,11 +93,10 @@ import {
 import {
   brandSupportsProwlarr,
   brandsSupportingProwlarr,
-  countUnindexedVirtualEmbySeasons,
   ensureVirtualEmbyToken,
   formatDriveSpaceSummary,
   FREE_LLM_PRESET,
-  loadVirtualEmbyPlayableCounts,
+  loadVirtualEmbySettingsSummary,
   getStorageBrand,
   isFreeLlmPreset,
   isRegisteredStorageProvider,
@@ -941,15 +940,22 @@ async function VirtualEmbySection() {
   if (!accountId || accountId === "acct_unauthenticated") return null;
   const repository = getWorkflowRepository();
   const isRemote = isRemoteRequest(hdrs);
-  const [enabled, account, counts, unindexedState, initialBackfillStatus] = await Promise.all([
+  const [enabled, account, summaryState, initialBackfillStatus] = await Promise.all([
     isVirtualEmbyEnabled(repository),
     repository.getAccountById(accountId),
-    loadVirtualEmbyPlayableCounts(repository, accountId, { allowProxyStreams: !isRemote }),
-    countUnindexedVirtualEmbySeasons(repository, accountId)
-      .then((value) => ({ count: value.unindexedSeasons, error: false }))
-      .catch(() => ({ count: 0, error: true })),
+    loadVirtualEmbySettingsSummary(repository, accountId, { allowProxyStreams: !isRemote })
+      .then((value) => ({ value, error: false }))
+      .catch(() => ({
+        value: { movies: 0, series: 0, episodes: 0, unindexedSeasons: 0 },
+        error: true,
+      })),
     getVirtualEmbyBackfillStatus(accountId).catch(() => undefined),
   ]);
+  const counts = {
+    movies: summaryState.value.movies,
+    series: summaryState.value.series,
+    episodes: summaryState.value.episodes,
+  };
   const token = enabled ? await ensureVirtualEmbyToken(repository, accountId) : "";
   const initialServerUrl = `${resolveRequestOrigin(hdrs)}/emby`;
 
@@ -974,8 +980,8 @@ async function VirtualEmbySection() {
         isOwner={isOwner}
         isRemote={isRemote}
         counts={counts}
-        unindexedSeasons={unindexedState.count}
-        unindexedCountError={unindexedState.error}
+        unindexedSeasons={summaryState.value.unindexedSeasons}
+        unindexedCountError={summaryState.error}
         initialBackfillStatus={initialBackfillStatus}
       />
     </section>

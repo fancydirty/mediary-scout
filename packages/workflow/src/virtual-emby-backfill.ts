@@ -68,14 +68,11 @@ interface CandidateSeason {
   existingCodes: Set<string>;
 }
 
-async function loadCandidateSeasons(
-  repository: WorkflowRepository,
-  accountId: string,
-): Promise<CandidateSeason[]> {
-  const [allStates, storages] = await Promise.all([
-    repository.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
-    repository.listConnectedStorages(accountId),
-  ]);
+function selectCandidateSeasons(
+  allStates: readonly TrackedSeasonState[],
+  storages: readonly ConnectedStorage[],
+  existingCopies: readonly EpisodeCopy[],
+): CandidateSeason[] {
   const activeStorageById = new Map<string, ConnectedStorage>();
   for (const s of storages) {
     if (s.status === "active") {
@@ -96,13 +93,6 @@ async function loadCandidateSeasons(
     eligible.push({ state, storage });
   }
   if (eligible.length === 0) return [];
-
-  const distinctSeasonIds = [...new Set(eligible.map((e) => e.state.season.id))];
-  const existingCopies: EpisodeCopy[] = repository.listEpisodeCopiesForSeasons
-    ? await repository.listEpisodeCopiesForSeasons(distinctSeasonIds)
-    : repository.listEpisodeCopies
-      ? (await Promise.all(distinctSeasonIds.map((id) => repository.listEpisodeCopies!(id)))).flat()
-      : [];
 
   // Index existing copies by (trackedSeasonId, storageId) -> Set<episodeCode>
   // Note: includes BOTH `present` and `missing_on_drive` rows so tombstones are never resurrected.
@@ -136,6 +126,61 @@ async function loadCandidateSeasons(
     }
   }
   return candidates;
+}
+
+/** Pure in-memory count of unindexed legacy seasons from already-loaded catalog data
+ *  (zero extra DB queries when computed alongside `loadVirtualEmbyPlayableCounts`). */
+export function countUnindexedSeasonsFromLoadedData(
+  allStates: readonly TrackedSeasonState[],
+  storages: readonly ConnectedStorage[],
+  existingCopies: readonly EpisodeCopy[],
+): VirtualEmbyUnindexedCounts {
+  const candidates = selectCandidateSeasons(allStates, storages, existingCopies);
+  let unindexedMovies = 0;
+  let unindexedSeriesSeasons = 0;
+  for (const c of candidates) {
+    if (c.state.title.type === "movie") {
+      unindexedMovies += 1;
+    } else {
+      unindexedSeriesSeasons += 1;
+    }
+  }
+  return {
+    unindexedSeasons: candidates.length,
+    unindexedMovies,
+    unindexedSeriesSeasons,
+  };
+}
+
+async function loadCandidateSeasons(
+  repository: WorkflowRepository,
+  accountId: string,
+): Promise<CandidateSeason[]> {
+  const [allStates, storages] = await Promise.all([
+    repository.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
+    repository.listConnectedStorages(accountId),
+  ]);
+  const activeStorageIds = new Set(storages.filter((s) => s.status === "active").map((s) => s.id));
+  const distinctSeasonIds = [
+    ...new Set(
+      allStates
+        .filter(
+          (st) =>
+            Boolean(st.connectedStorageId && activeStorageIds.has(st.connectedStorageId)) &&
+            st.season.storageDirectoryId.trim().length > 0,
+        )
+        .map((st) => st.season.id),
+    ),
+  ];
+  if (distinctSeasonIds.length === 0) return [];
+
+  const existingCopies: EpisodeCopy[] = repository.listEpisodeCopiesForSeasons
+    ? await repository.listEpisodeCopiesForSeasons(distinctSeasonIds)
+    : repository.listEpisodeCopies
+      ? (await Promise.all(distinctSeasonIds.map((id) => repository.listEpisodeCopies!(id)))).flat()
+      : [];
+
+  return selectCandidateSeasons(allStates, storages, existingCopies);
 }
 
 /** Fast DB-only count of legacy tracked seasons with a known `storageDirectoryId` on an active

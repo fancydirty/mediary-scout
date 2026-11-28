@@ -35,6 +35,7 @@ import {
 import { isDriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
+import { countUnindexedSeasonsFromLoadedData } from "./virtual-emby-backfill.js";
 
 export const VIRTUAL_EMBY_SETTING_KEYS = {
   /** Instance-level toggle ("1" = enabled). */
@@ -402,6 +403,7 @@ interface AccountCatalog {
   seasonById: Map<string, CatalogSeason>;
   episodeById: Map<string, CatalogEpisode>;
   storagesById: Map<string, ConnectedStorage>;
+  unindexedSeasons: number;
 }
 
 // ── Auth Helpers ─────────────────────────────────────────────────────────────
@@ -807,6 +809,12 @@ async function loadAccountCatalog(
     }
   }
 
+  const unindexedSeasons = countUnindexedSeasonsFromLoadedData(
+    trackedStates,
+    storages,
+    allCopies,
+  ).unindexedSeasons;
+
   return {
     movies,
     tvSeries,
@@ -816,6 +824,7 @@ async function loadAccountCatalog(
     seasonById,
     episodeById,
     storagesById,
+    unindexedSeasons,
   };
 }
 
@@ -831,6 +840,22 @@ export async function loadVirtualEmbyPlayableCounts(
     movies: catalog.movies.length,
     series: catalog.tvSeries.length + catalog.animeSeries.length,
     episodes: catalog.episodeById.size,
+  };
+}
+
+/** Load both playable counts AND unindexed legacy season count in a single catalog pass
+ *  so opening Settings never performs duplicate full-library queries. */
+export async function loadVirtualEmbySettingsSummary(
+  repo: WorkflowRepository,
+  accountId: string,
+  options?: { allowProxyStreams?: boolean },
+): Promise<{ movies: number; series: number; episodes: number; unindexedSeasons: number }> {
+  const catalog = await loadAccountCatalog(repo, accountId, options);
+  return {
+    movies: catalog.movies.length,
+    series: catalog.tvSeries.length + catalog.animeSeries.length,
+    episodes: catalog.episodeById.size,
+    unindexedSeasons: catalog.unindexedSeasons,
   };
 }
 

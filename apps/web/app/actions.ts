@@ -1689,10 +1689,13 @@ export interface VirtualEmbyBackfillActionResult {
 export async function startVirtualEmbyBackfillAction(): Promise<VirtualEmbyBackfillActionResult> {
   assertNotDemo();
   try {
+    const { after } = await import("next/server");
     const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const { startVirtualEmbyBackfill } = await import("../lib/virtual-emby-backfill-runner");
     const accountId = await requireAuthenticatedAccountId();
-    const snapshot = await startVirtualEmbyBackfill(accountId);
+    const snapshot = await startVirtualEmbyBackfill(accountId, {
+      schedule: (task) => after(() => task),
+    });
     return { ok: true, snapshot };
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : String(error) };
