@@ -12,6 +12,7 @@ import { UnbindStorageButton } from "../../components/unbind-storage-button";
 import { PushNotificationForm } from "../../components/push-notification-form";
 import { MediaServerRefreshForm } from "../../components/media-server-refresh-form";
 import { VirtualEmbyPanel } from "../../components/virtual-emby-panel";
+import { getVirtualEmbyBackfillStatus } from "../../lib/virtual-emby-backfill-runner";
 import { PreferredLanguageForm } from "../../components/preferred-language-form";
 import { SelectionPreferenceForm } from "../../components/selection-preference-form";
 import { LlmConfigForm } from "../../components/llm-config-form";
@@ -95,7 +96,7 @@ import {
   ensureVirtualEmbyToken,
   formatDriveSpaceSummary,
   FREE_LLM_PRESET,
-  loadVirtualEmbyPlayableCounts,
+  loadVirtualEmbySettingsSummary,
   getStorageBrand,
   isFreeLlmPreset,
   isRegisteredStorageProvider,
@@ -939,11 +940,22 @@ async function VirtualEmbySection() {
   if (!accountId || accountId === "acct_unauthenticated") return null;
   const repository = getWorkflowRepository();
   const isRemote = isRemoteRequest(hdrs);
-  const [enabled, account, counts] = await Promise.all([
+  const [enabled, account, summaryState, initialBackfillStatus] = await Promise.all([
     isVirtualEmbyEnabled(repository),
     repository.getAccountById(accountId),
-    loadVirtualEmbyPlayableCounts(repository, accountId, { allowProxyStreams: !isRemote }),
+    loadVirtualEmbySettingsSummary(repository, accountId, { allowProxyStreams: !isRemote })
+      .then((value) => ({ value, error: false }))
+      .catch(() => ({
+        value: { movies: 0, series: 0, episodes: 0, unindexedSeasons: 0 },
+        error: true,
+      })),
+    getVirtualEmbyBackfillStatus(accountId).catch(() => undefined),
   ]);
+  const counts = {
+    movies: summaryState.value.movies,
+    series: summaryState.value.series,
+    episodes: summaryState.value.episodes,
+  };
   const token = enabled ? await ensureVirtualEmbyToken(repository, accountId) : "";
   const initialServerUrl = `${resolveRequestOrigin(hdrs)}/emby`;
 
@@ -968,6 +980,9 @@ async function VirtualEmbySection() {
         isOwner={isOwner}
         isRemote={isRemote}
         counts={counts}
+        unindexedSeasons={summaryState.value.unindexedSeasons}
+        unindexedCountError={summaryState.error}
+        initialBackfillStatus={initialBackfillStatus}
       />
     </section>
   );

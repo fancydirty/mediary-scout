@@ -1678,3 +1678,48 @@ export async function regenerateVirtualEmbyTokenAction(): Promise<VirtualEmbyAct
   }
 }
 
+export interface VirtualEmbyBackfillActionResult {
+  ok: boolean;
+  snapshot?: import("../lib/virtual-emby-backfill-runner").VirtualEmbyBackfillJobSnapshot;
+  message?: string;
+}
+
+/** Start asynchronous historical library indexing (`storageDirectoryId` -> `episode_copies`)
+ *  for the current account so pre-existing media appears in Virtual Emby (owner-only). */
+export async function startVirtualEmbyBackfillAction(): Promise<VirtualEmbyBackfillActionResult> {
+  assertNotDemo();
+  try {
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { ok: false, message: "只有站主可以触发历史片源索引。" };
+    }
+    const { after } = await import("next/server");
+    const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const { startVirtualEmbyBackfill } = await import("../lib/virtual-emby-backfill-runner");
+    const accountId = await requireAuthenticatedAccountId();
+    const snapshot = await startVirtualEmbyBackfill(accountId, {
+      schedule: (task) => after(() => task),
+    });
+    return { ok: true, snapshot };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** Poll live status of the current account's historical Virtual Emby library backfill job. */
+export async function getVirtualEmbyBackfillStatusAction(): Promise<VirtualEmbyBackfillActionResult> {
+  try {
+    const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const { getVirtualEmbyBackfillStatus } = await import("../lib/virtual-emby-backfill-runner");
+    const accountId = await requireAuthenticatedAccountId();
+    const snapshot = await getVirtualEmbyBackfillStatus(accountId);
+    if (snapshot.status === "completed") {
+      revalidatePath("/settings");
+      revalidatePath("/show/[tmdbId]", "page");
+    }
+    return { ok: true, snapshot };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+

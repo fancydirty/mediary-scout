@@ -774,4 +774,110 @@ describe("Virtual Emby Server", () => {
     );
     expect(statusOf(remote115GoneQuarkStillPresent)).toBe(403);
   });
+
+  it("exposes exact Bitrate when duration is known, Thumb artwork, and O(1) HMAC-tagged library covers without leaking untagged covers", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    const ctx = {
+      repository: repo,
+      resolveDownloadLink: vi.fn(),
+      tmdbImageBaseUrl: "https://tmdb-proxy.mediaryscout.app/img/t/p",
+    };
+
+    // 1. Without real durationTicks, PlaybackInfo omits Container, Bitrate, and fabricated MediaStreams
+    const pbBefore = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(pbBefore)).toBe(200);
+    if (pbBefore.kind === "json") {
+      const sources = (pbBefore.body as { MediaSources: Array<Record<string, unknown>> }).MediaSources;
+      expect(sources[0]?.["Container"]).toBeUndefined();
+      expect(sources[0]?.["Bitrate"]).toBeUndefined();
+      expect(sources[0]?.["MediaStreams"]).toEqual([]);
+    }
+
+    // Once real durationTicks is recorded, Bitrate is computed from exact (sizeBytes, durationTicks)
+    await repo.upsertPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeNumber: 1,
+      positionTicks: 10_000_000,
+      durationTicks: 72_000_000_000, // 7200s = 2h
+      played: false,
+      playCount: 0,
+      lastPlayedAt: "2026-11-28T00:00:00.000Z",
+    });
+    const pbAfter = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(pbAfter)).toBe(200);
+    if (pbAfter.kind === "json") {
+      const sources = (pbAfter.body as { MediaSources: Array<Record<string, unknown>> }).MediaSources;
+      expect(sources[0]?.["Bitrate"]).toBe(Math.round((12_000_000_000 * 8) / 7200));
+    }
+
+    // 2. Movie DTO carries ImageTags.Thumb and /Images/Thumb resolves to w1280 backdrop
+    const movie = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/mov_550", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(movie)).toBe(200);
+    if (movie.kind === "json") {
+      const tags = (movie.body as { ImageTags: Record<string, string> }).ImageTags;
+      expect(tags["Primary"]).toBeTruthy();
+      expect(tags["Thumb"]).toBeTruthy();
+    }
+    const thumb = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/mov_550/Images/Thumb"),
+      ctx,
+    );
+    expect(thumb.kind).toBe("redirect");
+    if (thumb.kind === "redirect") {
+      expect(thumb.location).toBe("https://tmdb-proxy.mediaryscout.app/img/t/p/w1280/fc-bg.jpg");
+    }
+
+    // 3. Views issue a stateless HMAC-authenticated library cover tag; matching tag resolves 302 in O(1),
+    //    while untagged, tampered, or wrong-library requests return 404 without DB scanning.
+    const views = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Views", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(views)).toBe(200);
+    let movieLibTag = "";
+    if (views.kind === "json") {
+      const items = (views.body as { Items: Array<{ Id: string; ImageTags: Record<string, string> }> }).Items;
+      const movLib = items.find((i) => i.Id === "lib_movies");
+      movieLibTag = movLib?.ImageTags["Primary"] ?? "";
+      expect(movieLibTag).toMatch(/^[A-Za-z0-9_-]+\.[0-9a-f]{16}$/);
+    }
+    const libCover = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/lib_movies/Images/Primary", { query: { tag: movieLibTag } }),
+      ctx,
+    );
+    expect(libCover.kind).toBe("redirect");
+    if (libCover.kind === "redirect") {
+      expect(libCover.location).toBe("https://tmdb-proxy.mediaryscout.app/img/t/p/w1280/fc-bg.jpg");
+    }
+    const untaggedLibCover = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/lib_movies/Images/Primary"),
+      ctx,
+    );
+    expect(statusOf(untaggedLibCover)).toBe(404);
+    const wrongLibTag = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/lib_tv/Images/Primary", { query: { tag: movieLibTag } }),
+      ctx,
+    );
+    expect(statusOf(wrongLibTag)).toBe(404);
+    const tamperedTag = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/lib_movies/Images/Primary", {
+        query: { tag: `${Buffer.from("/evil.jpg").toString("base64url")}.0000000000000000` },
+      }),
+      ctx,
+    );
+    expect(statusOf(tamperedTag)).toBe(404);
+  });
 });

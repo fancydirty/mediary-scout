@@ -1349,6 +1349,31 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     );
   }
 
+  async compareAndSetAccountSetting(
+    accountId: string,
+    key: string,
+    expectedValue: string | null,
+    nextValue: string,
+  ): Promise<boolean> {
+    if (expectedValue === nextValue) {
+      return false;
+    }
+    await this.ensureSchema();
+    if (expectedValue === null) {
+      const res = await this.pool.query(
+        "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+          "ON CONFLICT (account_id, key) DO NOTHING",
+        [accountId, key, nextValue],
+      );
+      return Number(res.rowCount ?? 0) === 1;
+    }
+    const res = await this.pool.query(
+      "UPDATE account_settings SET value = $1 WHERE account_id = $2 AND key = $3 AND value = $4 AND value IS DISTINCT FROM $1",
+      [nextValue, accountId, key, expectedValue],
+    );
+    return Number(res.rowCount ?? 0) === 1;
+  }
+
   async setAccountSettingIfAbsent(accountId: string, key: string, value: string): Promise<string> {
     await this.ensureSchema();
     return this.withTransaction(async (client) => {
@@ -1727,6 +1752,35 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         );
       }
     });
+  }
+
+  async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {
+    if (copies.length === 0) return 0;
+    await this.ensureSchema();
+    let inserted = 0;
+    await this.withTransaction(async (client) => {
+      for (const copy of copies) {
+        const res = await client.query(
+          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
+            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text) " +
+            "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO NOTHING",
+          [
+            copy.trackedSeasonId,
+            copy.episodeCode,
+            copy.storageId,
+            JSON.stringify(copy.fileIds),
+            copy.sizeBytes !== null && Number.isFinite(copy.sizeBytes) ? Math.trunc(copy.sizeBytes) : null,
+            copy.quality,
+            copy.runId,
+            copy.recordedAt,
+            copy.fileStatus ?? null,
+            copy.verifiedAt ?? null,
+          ],
+        );
+        inserted += Number(res.rowCount ?? 0);
+      }
+    });
+    return inserted;
   }
 
   async markEpisodeCopyFileMissing(input: {
