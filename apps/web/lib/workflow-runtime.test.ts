@@ -1259,7 +1259,7 @@ describe("importForeignWorkFiles rechecks the update hold inside the in-flight g
     setUpdateHold(Date.now(), 60_000);
     try {
       await expect(
-        importForeignWorkFiles({ providerFileIds: ["1"], movieTitle: "沙丘", year: 2021 }),
+        importForeignWorkFiles({ workflowRunId: "run_fw_hold", providerFileIds: ["1"], movieTitle: "沙丘", year: 2021 }),
       ).rejects.toBeInstanceOf(UpdateInProgressError);
       // The guard released even though the work threw.
       expect(inFlightCount()).toBe(0);

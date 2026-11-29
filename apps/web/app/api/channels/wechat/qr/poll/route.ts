@@ -99,10 +99,14 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // Confirmed! Drain any existing WeChat poller FIRST inside the per-account transition lock,
-    // then atomically persist credentials/allowFrom/reset cursors, then reconcile the new runner.
-    await deleteWeixinQrSession(sessionId, accountId, repo);
-    await withAccountChannelTransition(accountId, "wechat", async () => {
+    // Confirmed! Run strictly inside the per-account transition lock: verify the QR session is
+    // still unclaimed, drain any existing WeChat poller FIRST, atomically persist credentials,
+    // reconcile the new runner, and delete the QR session ONLY after persistence & startup succeed.
+    const outcome = await withAccountChannelTransition(accountId, "wechat", async () => {
+      const stillPending = await getWeixinQrSessionForAccount(sessionId, accountId, repo);
+      if (!stillPending) {
+        return { alreadyHandled: true as const };
+      }
       const prev = await getWeixinConfig(repo, accountId);
       const sameBotAccount = prev.credentials?.accountId === result.credentials.accountId;
       const bindEntries: Array<{ key: string; value: string }> = [
@@ -123,9 +127,23 @@ export async function POST(request: NextRequest) {
       if (repo.setAccountSettingsBatch) {
         await repo.setAccountSettingsBatch(accountId, bindEntries);
       } else {
-        await Promise.all(bindEntries.map((e) => repo.setAccountSetting(accountId, e.key, e.value)));
+        const writes = await Promise.allSettled(
+          bindEntries.map((e) => repo.setAccountSetting(accountId, e.key, e.value)),
+        );
+        const failed = writes.find((w) => w.status === "rejected");
+        if (failed?.status === "rejected") throw failed.reason;
       }
+      await deleteWeixinQrSession(sessionId, accountId, repo).catch(() => undefined);
+      return { alreadyHandled: false as const };
     });
+
+    if (outcome.alreadyHandled) {
+      return NextResponse.json({
+        status: "confirmed",
+        ownerUserIdMask: maskSecretToken(result.credentials.ownerUserId),
+        message: "微信影伴已完成绑定。",
+      });
+    }
 
     return NextResponse.json({
       status: "confirmed",

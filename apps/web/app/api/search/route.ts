@@ -85,9 +85,9 @@ export async function GET(request: NextRequest) {
       totalAiredEpisodes: entry.totalAiredEpisodes,
     }));
 
-  if (!q) {
+  if (!q || unresolvedExplicitDrive) {
     return NextResponse.json<DualSearchResponse>({
-      query: "",
+      query: q,
       local: localMatches,
       external: [],
       interpretedQuery: null,

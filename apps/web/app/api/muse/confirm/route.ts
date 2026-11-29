@@ -213,34 +213,18 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const rollbackClaimAndMessage = async () => {
-      await repo
-        .appendMuseMessage!({
-          ...matchedMsg!,
-          partsJson: JSON.stringify(matchedParts),
-        })
-        .catch(() => undefined);
+    const releaseClaimOnly = async () => {
       await repo
         .compareAndSetAccountSetting(accountId, durableClaimKey, claimToken, "")
         .catch(() => undefined);
     };
 
+    // Do NOT write an intermediate `approval-responded` row before execution: the durable CAS
+    // claim above already serializes cross-worker requests, so if this worker crashes mid-flight,
+    // `muse_messages` stays cleanly `approval-requested` and recovers automatically once the lease expires.
     let result: MuseActionExecutionResult;
+    let executionSucceeded = false;
     try {
-      const respondedParts = [...matchedParts];
-      respondedParts[matchedPartIdx] = {
-        ...storedPart,
-        state: "approval-responded",
-        approval: {
-          id: storedPart.approval?.id ?? toolCallId,
-          approved: true,
-        },
-      };
-      await repo.appendMuseMessage({
-        ...matchedMsg,
-        partsJson: JSON.stringify(respondedParts),
-      });
-
       const scope = await getActiveWorkspaceScope(actionInput.storageId);
       result = await executeMuseAction({
         input: actionInput,
@@ -250,14 +234,41 @@ export async function POST(request: NextRequest) {
       });
 
       if (!result.ok) {
-        // Retryable/fixable failure (e.g. invalid storage, missing subtitle token): restore
-        // pending state & release our claim so the user can fix the issue and confirm again.
-        await rollbackClaimAndMessage();
+        // Retryable/fixable failure (e.g. invalid storage, missing subtitle token): release
+        // our claim without touching `muse_messages` so the user can fix the issue and confirm again.
+        await releaseClaimOnly();
       } else {
-        const settledParts = [...respondedParts];
-        settledParts[matchedPartIdx] = {
-          ...(respondedParts[matchedPartIdx] as StoredToolPart),
+        executionSucceeded = true;
+        // Mark durable claim permanently settled FIRST — even if the UI history write below
+        // fails transiently, the approval can NEVER be reopened or re-executed!
+        await repo
+          .compareAndSetAccountSetting(accountId, durableClaimKey, claimToken, "settled")
+          .catch(() => undefined);
+
+        // Re-read the latest message row so we only patch THIS toolCallId part without
+        // clobbering sibling tool parts updated concurrently in the same message.
+        const latestRows = await repo.listMuseMessages(accountId, { limit: 60 });
+        const latestMsg = latestRows.find((m) => m.id === matchedMsg!.id) ?? matchedMsg;
+        let latestParts: unknown[] = [...matchedParts];
+        try {
+          const parsedLatest = JSON.parse(latestMsg.partsJson) as unknown;
+          if (Array.isArray(parsedLatest)) latestParts = parsedLatest;
+        } catch {
+          // keep matchedParts fallback
+        }
+        const targetIdx = latestParts.findIndex((rawPart) => {
+          if (!rawPart || typeof rawPart !== "object") return false;
+          return (rawPart as StoredToolPart).toolCallId === toolCallId;
+        });
+        const patchIdx = targetIdx >= 0 ? targetIdx : matchedPartIdx;
+        const basePart = (latestParts[patchIdx] as StoredToolPart | undefined) ?? storedPart;
+        latestParts[patchIdx] = {
+          ...basePart,
           state: "output-available",
+          approval: {
+            id: basePart.approval?.id ?? toolCallId,
+            approved: true,
+          },
           output: {
             ok: result.ok,
             status: result.status,
@@ -265,16 +276,23 @@ export async function POST(request: NextRequest) {
             ...(result.landedCount !== undefined ? { landedCount: result.landedCount } : {}),
           },
         };
-        await repo.appendMuseMessage({
-          ...matchedMsg,
-          partsJson: JSON.stringify(settledParts),
-        });
         await repo
-          .compareAndSetAccountSetting(accountId, durableClaimKey, claimToken, "settled")
-          .catch(() => undefined);
+          .appendMuseMessage({
+            ...latestMsg,
+            partsJson: JSON.stringify(latestParts),
+          })
+          .catch((persistErr) => {
+            // Side effect already succeeded & claim is settled; log warning instead of reopening!
+            console.warn(
+              "[muse/confirm] Action succeeded but failed to persist settled message part:",
+              persistErr instanceof Error ? persistErr.message : String(persistErr),
+            );
+          });
       }
     } catch (err) {
-      await rollbackClaimAndMessage();
+      if (!executionSucceeded) {
+        await releaseClaimOnly();
+      }
       return NextResponse.json(
         {
           ok: false,

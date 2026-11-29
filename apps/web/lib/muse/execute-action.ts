@@ -156,6 +156,33 @@ async function claimDurableToolCall(
   }
 }
 
+async function renewDurableToolCallLease(
+  accountId: string,
+  toolCallId: string,
+  token: string,
+): Promise<void> {
+  try {
+    const repo = getWorkflowRepository();
+    const now = Date.now();
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const raw = await repo.getAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY);
+      const next = pruneDurableDict(parseDurableDict(raw), now);
+      const cur = next[toolCallId];
+      if (!cur || cur.state !== "in_progress" || cur.token !== token) return;
+      next[toolCallId] = { state: "in_progress", token, expiresAt: now + IN_PROGRESS_LEASE_MS };
+      const won = await repo.compareAndSetAccountSetting(
+        accountId,
+        DURABLE_IDEMPOTENCY_KEY,
+        raw,
+        JSON.stringify(next),
+      );
+      if (won) return;
+    }
+  } catch {
+    // best-effort heartbeat
+  }
+}
+
 async function settleDurableToolCall(
   accountId: string,
   toolCallId: string,
@@ -169,17 +196,16 @@ async function settleDurableToolCall(
       const raw = await repo.getAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY);
       const next = pruneDurableDict(parseDurableDict(raw), now);
       const cur = next[toolCallId];
+      // Strictly require matching in_progress state & exact unique token for BOTH done & release
+      // so an evicted worker whose lease lapsed can NEVER overwrite a newer worker's result!
+      if (!cur || cur.state !== "in_progress" || cur.token !== token) return;
       if (outcome.kind === "done") {
-        // Only overwrite our own in_progress reservation (or insert if lease expired without replacement)
-        if (cur && cur.state === "in_progress" && cur.token && cur.token !== token) return;
         next[toolCallId] = {
           state: "done",
           result: outcome.result,
           expiresAt: now + IDEMPOTENCY_TTL_MS,
         };
       } else {
-        // Only release if the stored reservation still belongs to THIS execution's unique token!
-        if (!cur || cur.state !== "in_progress" || cur.token !== token) return;
         delete next[toolCallId];
       }
       const serialized = JSON.stringify(next);
@@ -250,6 +276,13 @@ export async function executeMuseAction(params: {
   if (dedupKey) {
     inFlightByKey.set(dedupKey, runPromise);
   }
+  const leaseHeartbeat =
+    claimToken && cleanToolCallId
+      ? setInterval(() => {
+          void renewDurableToolCallLease(accountId, cleanToolCallId, claimToken);
+        }, 60_000)
+      : null;
+  leaseHeartbeat?.unref?.();
 
   try {
     const result = await runPromise;
@@ -270,6 +303,7 @@ export async function executeMuseAction(params: {
     }
     throw err;
   } finally {
+    if (leaseHeartbeat) clearInterval(leaseHeartbeat);
     if (dedupKey) {
       inFlightByKey.delete(dedupKey);
     }

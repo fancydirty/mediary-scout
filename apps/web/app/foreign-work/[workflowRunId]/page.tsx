@@ -98,7 +98,6 @@ async function ForeignWorkSurface({
                 </ul>
                 <ForeignWorkImportForm
                   workflowRunId={review.workflowRunId}
-                  storageId={review.connectedStorageId ?? workspace.connectedStorageId}
                   providerFileIds={finding.files.map((file) => file.providerFileId)}
                 />
               </article>

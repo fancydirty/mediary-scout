@@ -168,7 +168,11 @@ export async function DELETE(request: NextRequest) {
     if (repo.setAccountSettingsBatch) {
       await repo.setAccountSettingsBatch(accountId, clearEntries);
     } else {
-      await Promise.all(clearEntries.map((e) => repo.setAccountSetting(accountId, e.key, e.value)));
+      const writes = await Promise.allSettled(
+        clearEntries.map((e) => repo.setAccountSetting(accountId, e.key, e.value)),
+      );
+      const failed = writes.find((w) => w.status === "rejected");
+      if (failed?.status === "rejected") throw failed.reason;
     }
   });
 

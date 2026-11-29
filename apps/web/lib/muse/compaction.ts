@@ -347,7 +347,11 @@ export async function maybeCompactMuseThread(
 async function runCompactMuseThreadInternal(
   input: CompactMuseThreadInput,
 ): Promise<MuseThreadRecord | null> {
-  if (!input.repo.listMuseMessages || !input.repo.getMuseThread || !input.repo.upsertMuseThread) {
+  if (
+    !input.repo.listMuseMessages ||
+    !input.repo.getMuseThread ||
+    !input.repo.compareAndUpsertMuseThread
+  ) {
     return null;
   }
 
@@ -501,10 +505,6 @@ async function runCompactMuseThreadInternal(
   // Database-side atomic CAS validates BOTH cursor and thread epoch inside the same
   // transaction/lock as `clearMuseMessages`, so neither concurrent compaction nor a
   // concurrent history clear can ever lose updates or resurrect cleared summaries.
-  // Fail closed when a repository lacks atomic CAS rather than risking a non-atomic upsert.
-  if (!input.repo.compareAndUpsertMuseThread) {
-    return null;
-  }
   const won = await input.repo.compareAndUpsertMuseThread(
     updated,
     existing?.compactedThroughId ?? null,

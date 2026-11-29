@@ -297,16 +297,6 @@ export async function fetchWithPinnedAddress(
       });
       res.on("end", () => {
         if (settled) return;
-        settled = true;
-        const headers = new Headers();
-        for (const [k, v] of Object.entries(res.headers)) {
-          if (v === undefined) continue;
-          if (Array.isArray(v)) {
-            for (const item of v) headers.append(k, item);
-          } else {
-            headers.set(k, v);
-          }
-        }
         const effectiveStatus = status || 502;
         if (effectiveStatus < 200 || effectiveStatus > 599) {
           finishError(new Error(`Unsupported HTTP response status: ${effectiveStatus}`));
@@ -314,11 +304,24 @@ export async function fetchWithPinnedAddress(
         }
         const bodyless = effectiveStatus === 204 || effectiveStatus === 205 || effectiveStatus === 304;
         const buf = bodyless ? null : Buffer.concat(chunks);
+        let response: Response;
         try {
-          resolve(new Response(buf, { status: effectiveStatus, headers }));
+          const headers = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (v === undefined) continue;
+            if (Array.isArray(v)) {
+              for (const item of v) headers.append(k, item);
+            } else {
+              headers.set(k, v);
+            }
+          }
+          response = new Response(buf, { status: effectiveStatus, headers });
         } catch (err) {
           finishError(err instanceof Error ? err : new Error(String(err)));
+          return;
         }
+        settled = true;
+        resolve(response);
       });
       res.on("error", (err) => finishError(err));
     });

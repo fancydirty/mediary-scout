@@ -3250,12 +3250,16 @@ function createUnconfiguredStorageExecutor(): StorageExecutor {
 async function getWorkerStorageExecutor(
   accountId: string = DEFAULT_ACCOUNT_ID,
   connectedStorageId?: string | null,
+  options?: { strictId?: boolean },
 ): Promise<StorageExecutor> {
   const adapter = process.env.MEDIA_TRACK_STORAGE_ADAPTER ?? "fake";
   // "115" is the legacy name for "real storage mode"; the actual brand now comes
   // from the resolved drive's provider, so a quark drive works under the same gate.
   if (adapter === "115") {
-    const creds = await getAccountStorageCredentials(accountId, connectedStorageId);
+    const creds = await getAccountStorageCredentials(accountId, connectedStorageId, options);
+    if (connectedStorageId && options?.strictId && !creds) {
+      throw new Error("该任务所属网盘已解绑或不可用，无法执行跨盘操作");
+    }
     if (creds) {
       // Scope writes to THIS drive's own provisioned dirs — not the global env CIDs
       // (which belong to the default account's drive). Dispatch by the drive's
@@ -3314,6 +3318,7 @@ async function getWorkerStorageExecutor(
 async function getWorkerStorageParents(
   accountId: string = DEFAULT_ACCOUNT_ID,
   connectedStorageId?: string | null,
+  options?: { strictId?: boolean },
 ): Promise<{
   tv: string;
   anime: string;
@@ -3321,8 +3326,11 @@ async function getWorkerStorageParents(
 }> {
   const creds =
     process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115"
-      ? await getAccountStorageCredentials(accountId, connectedStorageId)
+      ? await getAccountStorageCredentials(accountId, connectedStorageId, options)
       : null;
+  if (process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115" && connectedStorageId && options?.strictId && !creds) {
+    throw new Error("该任务所属网盘已解绑或不可用，无法解析目标目录");
+  }
   return {
     tv: creds?.tvCid || storageParentDirectoryId(),
     anime: creds?.animeCid || creds?.tvCid || animeParentDirectoryId(),
@@ -3569,8 +3577,7 @@ export async function getForeignWorkReview(workflowRunId: string): Promise<Forei
 }
 
 export async function importForeignWorkFiles(input: {
-  workflowRunId?: string | undefined;
-  storageId?: string | null | undefined;
+  workflowRunId: string;
   providerFileIds: string[];
   movieTitle: string;
   year: number;
@@ -3584,36 +3591,47 @@ export async function importForeignWorkFiles(input: {
     // inFlightCount() === 0 (busy:false), then swap mid-move. Ordering the increment before
     // this check closes that gap: if the hold is on here, the swap has not been cleared yet.
     if (isUpdateHoldActive(Date.now())) throw new UpdateInProgressError();
+    const runId = input.workflowRunId.trim();
+    if (!runId) {
+      throw new Error("缺少有效的工作流标识，无法验证待入库文件来源");
+    }
     // Foreign-work UI is free-text title/year only (no TMDB id). Folder stays the
     // legacy `Title (Year)` form on purpose — `importForeignWorkAsMovie` supports
     // `{tmdb-N}` only when a caller passes tmdbId.
     const accountId = await getCurrentAccountId();
     const repository = getWorkflowRepository();
-    let targetStorageId: string | null | undefined = input.storageId;
-
-    if (input.workflowRunId) {
-      const snapshot = await repository.getWorkflowRunSnapshot(input.workflowRunId, accountId);
-      if (!snapshot) {
-        throw new Error("未找到对应的工作流记录或无访问权限");
+    const snapshot = await repository.getWorkflowRunSnapshot(runId, accountId);
+    if (!snapshot) {
+      throw new Error("未找到对应的工作流记录或无访问权限");
+    }
+    const allowedIds = new Set<string>();
+    for (const ev of snapshot.workflowRun.auditEvents) {
+      if (ev.type !== "foreign_work_detected") continue;
+      const finding = ev.data as unknown as ForeignWorkFinding;
+      if (!Array.isArray(finding?.files)) continue;
+      for (const f of finding.files) {
+        if (typeof f?.providerFileId === "string") allowedIds.add(f.providerFileId);
       }
-      const allowedIds = new Set<string>();
-      for (const ev of snapshot.workflowRun.auditEvents) {
-        if (ev.type !== "foreign_work_detected") continue;
-        const finding = ev.data as unknown as ForeignWorkFinding;
-        if (!Array.isArray(finding?.files)) continue;
-        for (const f of finding.files) {
-          if (typeof f?.providerFileId === "string") allowedIds.add(f.providerFileId);
-        }
-      }
-      if (input.providerFileIds.some((id) => !allowedIds.has(id))) {
-        throw new Error("提交的文件不属于该任务记录的待确认隔离区");
-      }
-      targetStorageId = snapshot.connectedStorageId ?? targetStorageId;
+    }
+    if (input.providerFileIds.some((id) => !allowedIds.has(id))) {
+      throw new Error("提交的文件不属于该任务记录的待确认隔离区");
     }
 
-    const parents = await getWorkerStorageParents(accountId, targetStorageId);
+    // Strictly derive target drive from server-trusted run metadata (NEVER client-supplied storageId).
+    const targetStorageId = snapshot.connectedStorageId;
+    if (!targetStorageId) {
+      const registered = (await repository.listConnectedStorages(accountId)).filter((s) =>
+        isRegisteredStorageProvider(s.provider),
+      );
+      if (registered.length > 1) {
+        throw new Error("该历史任务未记录所属网盘，多盘环境下无法安全确定目标盘");
+      }
+    }
+
+    const strictOpts = targetStorageId ? { strictId: true } : undefined;
+    const parents = await getWorkerStorageParents(accountId, targetStorageId, strictOpts);
     return importForeignWorkAsMovie({
-      storage: await getWorkerStorageExecutor(accountId, targetStorageId),
+      storage: await getWorkerStorageExecutor(accountId, targetStorageId, strictOpts),
       providerFileIds: input.providerFileIds,
       movieTitle: input.movieTitle,
       year: input.year,

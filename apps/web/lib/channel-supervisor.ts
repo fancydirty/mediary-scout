@@ -252,10 +252,28 @@ export async function withAccountChannelTransition<T>(
   const nextLock = prevLock
     .catch(() => undefined)
     .then(async () => {
+      // Re-verify shutdown/generation barrier INSIDE the serialized lock before mutating!
+      if (state.stopping || state.generation !== capturedGen) {
+        caughtErr = new Error("通道切换因服务关闭而中断，请稍后重试");
+        hasErr = true;
+        return;
+      }
       const prev = state.handles.get(key);
       if (prev) {
+        // Do NOT remove handle or proceed if stopping the old runner fails — prevents dual pollers!
+        try {
+          await prev.stop();
+        } catch (stopErr) {
+          caughtErr = stopErr;
+          hasErr = true;
+          return;
+        }
         state.handles.delete(key);
-        await prev.stop().catch(() => undefined);
+      }
+      if (state.stopping || state.generation !== capturedGen) {
+        caughtErr = new Error("通道切换因服务关闭而中断，请稍后重试");
+        hasErr = true;
+        return;
       }
       try {
         result = await mutate();
@@ -263,7 +281,15 @@ export async function withAccountChannelTransition<T>(
         caughtErr = err;
         hasErr = true;
       } finally {
-        await startAccountChannelUnlocked(accountId, channel, capturedGen).catch(() => undefined);
+        try {
+          await startAccountChannelUnlocked(accountId, channel, capturedGen);
+        } catch (reconcileErr) {
+          // Preserve original mutation error if one occurred; otherwise propagate reconciliation failure!
+          if (!hasErr) {
+            caughtErr = reconcileErr;
+            hasErr = true;
+          }
+        }
       }
     });
 

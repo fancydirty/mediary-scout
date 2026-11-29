@@ -7,12 +7,10 @@ import { runAction } from "../lib/run-action";
 
 export function ForeignWorkImportForm({
   workflowRunId,
-  storageId,
   providerFileIds,
   suggestedTitle,
 }: {
-  workflowRunId?: string;
-  storageId?: string | null;
+  workflowRunId: string;
   providerFileIds: string[];
   suggestedTitle?: string;
 }) {
@@ -34,8 +32,7 @@ export function ForeignWorkImportForm({
           const r = await runAction(
             () =>
               importForeignWorkAction({
-                ...(workflowRunId ? { workflowRunId } : {}),
-                ...(storageId !== undefined ? { storageId } : {}),
+                workflowRunId,
                 providerFileIds,
                 movieTitle,
                 year: Number(year),

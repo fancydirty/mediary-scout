@@ -313,17 +313,9 @@ export async function runMuseChannelTurn(opts: RunMuseChannelTurnOptions): Promi
   // cleanly retries instead of being permanently swallowed!
   // Collision-free deterministic user/reply IDs (SHA-256 of raw externalMessageId so e.g.
   // "a.b" and "ab" never collide and non-ASCII/punctuation IDs remain stable across retries).
-  // Also recognize the legacy sanitized reply ID during rollout so delayed webhook redeliveries
-  // from before upgrade are still deduplicated.
   const safeExtId = createStableExternalId(input.externalMessageId);
-  // Only match the legacy sanitized reply ID when raw ID is injective under legacy sanitization
-  // so distinct IDs like "a.b" and "ab" can never cross-deduplicate!
-  const legacySafeExtId = /^[a-zA-Z0-9_-]{1,48}$/.test(input.externalMessageId)
-    ? input.externalMessageId
-    : null;
   const userMessageId = `ch_${input.channel}_${safeExtId}`;
   const replyMessageId = `${userMessageId}_reply`;
-  const legacyReplyMessageId = legacySafeExtId ? `ch_${input.channel}_${legacySafeExtId}_reply` : null;
   const inFlightKey = `${accountId}:${userMessageId}`;
 
   if (inFlightChannelMessages.has(inFlightKey)) {
@@ -333,11 +325,7 @@ export async function runMuseChannelTurn(opts: RunMuseChannelTurnOptions): Promi
   let alreadyHasUserMessage = false;
   if (repo.listMuseMessages) {
     const recentCheck = await repo.listMuseMessages(accountId, { limit: 80 });
-    if (
-      recentCheck.some(
-        (m) => m.id === replyMessageId || (legacyReplyMessageId !== null && m.id === legacyReplyMessageId),
-      )
-    ) {
+    if (recentCheck.some((m) => m.id === replyMessageId)) {
       return { text: "", deduplicated: true };
     }
     alreadyHasUserMessage = recentCheck.some((m) => m.id === userMessageId);

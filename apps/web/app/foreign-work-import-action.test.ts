@@ -22,7 +22,7 @@ const { UpdateInProgressError } = await import("../lib/workflow-runtime");
 
 import { importForeignWorkAction } from "./actions";
 
-const INPUT = { providerFileIds: ["1", "2"], movieTitle: "沙丘", year: 2021 };
+const INPUT = { workflowRunId: "run_fw_1", providerFileIds: ["1", "2"], movieTitle: "沙丘", year: 2021 };
 
 const prevDemo = process.env.MEDIA_TRACK_DEMO_MODE;
 afterEach(() => {
@@ -62,6 +62,7 @@ describe("importForeignWorkAction", () => {
       message: "已入库到 沙丘 (2021)。",
     });
     expect(importForeignWorkFiles).toHaveBeenCalledWith({
+      workflowRunId: "run_fw_1",
       providerFileIds: ["1", "2"],
       movieTitle: "沙丘",
       year: 2021,

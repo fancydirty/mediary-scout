@@ -293,13 +293,16 @@ export interface ForeignWorkImportActionResult {
 }
 
 export async function importForeignWorkAction(input: {
-  workflowRunId?: string;
-  storageId?: string | null;
+  workflowRunId: string;
   providerFileIds: string[];
   movieTitle: string;
   year: number;
 }): Promise<ForeignWorkImportActionResult> {
   assertNotDemo();
+  const workflowRunId = typeof input.workflowRunId === "string" ? input.workflowRunId.trim() : "";
+  if (!workflowRunId) {
+    return { status: "failed", message: "缺少有效的工作流标识。" };
+  }
   const movieTitle = input.movieTitle.trim();
   const year = Number(input.year);
   if (!movieTitle || !Number.isInteger(year) || year < 1880 || year > 2100) {
@@ -318,8 +321,7 @@ export async function importForeignWorkAction(input: {
   }
   try {
     await importForeignWorkFiles({
-      ...(input.workflowRunId ? { workflowRunId: input.workflowRunId } : {}),
-      ...(input.storageId !== undefined ? { storageId: input.storageId } : {}),
+      workflowRunId,
       providerFileIds: input.providerFileIds,
       movieTitle,
       year,
