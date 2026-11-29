@@ -80,8 +80,10 @@ describe("telegram-bot pure helpers", () => {
     }
   });
 
-  it("normalizes Telegram apiRoot and keeps all InlineKeyboard callback_data <= 64 bytes", () => {
+  it("normalizes Telegram apiRoot (HTTPS only) and keeps all InlineKeyboard callback_data <= 64 bytes", () => {
     expect(normalizeTelegramApiRoot("https://tg.example.com/bot/")).toBe("https://tg.example.com");
+    expect(normalizeTelegramApiRoot("http://tg.example.com/bot/")).toBeUndefined();
+    expect(normalizeTelegramApiRoot("https://user:pass@tg.example.com")).toBeUndefined();
     expect(normalizeTelegramApiRoot("ftp://bad.example.com")).toBeUndefined();
 
     const confirmKb = buildConfirmationKeyboard("ab12cd34");

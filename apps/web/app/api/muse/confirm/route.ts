@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
   MuseActionInputSchema,
   executeMuseAction,
+  type MuseActionExecutionResult,
   type MuseActionInput,
   type MuseActionType,
 } from "../../../../lib/muse/execute-action";
@@ -174,7 +176,30 @@ export async function POST(request: NextRequest) {
     }
     const actionInput: MuseActionInput = validatedAction.data;
 
-    // Immediately settle part to `approval-responded` before side effect to close concurrent races
+    // Cross-worker atomic CAS claim in shared storage BEFORE mutating `muse_messages` or executing.
+    // Prevents two separate workers from both reading `approval-requested` and double-executing.
+    const durableClaimKey = `muse:approval_claim:${toolCallId}`;
+    const claimToken = `claiming:${randomUUID()}:${Date.now()}`;
+    const currentClaim = await repo.getAccountSetting(accountId, durableClaimKey);
+    if (currentClaim && currentClaim !== "") {
+      return NextResponse.json(
+        { error: "该确认操作正在执行或已处理完成，请勿重复提交" },
+        { status: 409 },
+      );
+    }
+    const wonClaim = await repo.compareAndSetAccountSetting(
+      accountId,
+      durableClaimKey,
+      currentClaim,
+      claimToken,
+    );
+    if (!wonClaim) {
+      return NextResponse.json(
+        { error: "该确认操作已被其他请求认领，请勿重复提交" },
+        { status: 409 },
+      );
+    }
+
     const respondedParts = [...matchedParts];
     respondedParts[matchedPartIdx] = {
       ...storedPart,
@@ -190,12 +215,36 @@ export async function POST(request: NextRequest) {
     });
 
     const scope = await getActiveWorkspaceScope(actionInput.storageId);
-    const result = await executeMuseAction({
-      input: actionInput,
-      accountId,
-      scope,
-      toolCallId,
-    });
+    let result: MuseActionExecutionResult;
+    try {
+      result = await executeMuseAction({
+        input: actionInput,
+        accountId,
+        scope,
+        toolCallId,
+      });
+    } catch (err) {
+      // Restore pending state & release our CAS claim so transient failures remain retryable!
+      await repo
+        .appendMuseMessage({
+          ...matchedMsg,
+          partsJson: JSON.stringify(matchedParts),
+        })
+        .catch(() => undefined);
+      await repo
+        .compareAndSetAccountSetting(accountId, durableClaimKey, claimToken, "")
+        .catch(() => undefined);
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            err instanceof Error && err.message.trim()
+              ? `执行操作时发生异常：${err.message.slice(0, 200)}`
+              : "执行操作时发生暂时异常，请稍后重试",
+        },
+        { status: 500 },
+      );
+    }
 
     const settledParts = [...respondedParts];
     settledParts[matchedPartIdx] = {
@@ -212,6 +261,9 @@ export async function POST(request: NextRequest) {
       ...matchedMsg,
       partsJson: JSON.stringify(settledParts),
     });
+    await repo
+      .compareAndSetAccountSetting(accountId, durableClaimKey, claimToken, "settled")
+      .catch(() => undefined);
 
     if (!result.ok && result.httpStatus >= 400) {
       return NextResponse.json(

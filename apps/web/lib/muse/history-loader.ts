@@ -68,6 +68,8 @@ export function recordToMuseUIMessage(rec: MuseMessageRecord): MuseUIMessage {
     const parsed: unknown = JSON.parse(rec.partsJson);
     if (Array.isArray(parsed)) {
       parts = parsed as MuseUIMessage["parts"];
+    } else {
+      parts = [{ type: "text", text: rec.partsJson }];
     }
   } catch {
     parts = [{ type: "text", text: rec.partsJson }];

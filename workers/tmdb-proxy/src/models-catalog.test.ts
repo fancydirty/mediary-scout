@@ -160,6 +160,38 @@ describe("distillModelsDevPayload (v2 3-tier priority)", () => {
     const distilled = distillModelsDevPayload(bigRaw, "2026-11-30T00:00:00.000Z");
     const sizeBytes = Buffer.byteLength(JSON.stringify(distilled), "utf8");
     expect(sizeBytes).toBeLessThanOrEqual(MODELS_CATALOG_MAX_BYTES);
+    // Every picker entry must still resolve inside the canonical `models` index!
+    for (const entries of Object.values(distilled.providerModels)) {
+      for (const entry of entries) {
+        const lower = entry.id.toLowerCase();
+        const bare = lower.includes("/") ? lower.slice(lower.lastIndexOf("/") + 1) : lower;
+        expect(distilled.models[bare]).toBeDefined();
+      }
+    }
+  });
+
+  it("caps distilled payload strictly within 75 KB even with huge multibyte upstream model names", () => {
+    const hugeName = "超大汉字模型名称".repeat(400); // ~9.6 KB per entry in UTF-8
+    const bigRaw: Record<string, { id: string; models: Record<string, unknown> }> = {
+      deepseek: {
+        id: "deepseek",
+        models: Object.fromEntries(
+          Array.from({ length: 12 }, (_, i) => [
+            `deepseek-giant-${i}`,
+            {
+              id: `deepseek-giant-${i}`,
+              name: `${hugeName}-${i}`,
+              tool_call: true,
+              structured_output: true,
+              release_date: "2026-10-01",
+              limit: { context: 256_000, output: 32_000 },
+            },
+          ]),
+        ),
+      },
+    };
+    const distilled = distillModelsDevPayload(bigRaw, "2026-11-30T00:00:00.000Z");
+    expect(Buffer.byteLength(JSON.stringify(distilled), "utf8")).toBeLessThanOrEqual(MODELS_CATALOG_MAX_BYTES);
   });
 
   it("handles malformed upstream input gracefully", () => {

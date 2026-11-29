@@ -4,6 +4,7 @@ import { reloadChannel } from "../../../../../../lib/channel-supervisor";
 import { isDemoMode } from "../../../../../../lib/demo-mode";
 import {
   CHANNEL_WX_ALLOW_FROM_KEY,
+  CHANNEL_WX_CONTEXT_TOKENS_KEY,
   CHANNEL_WX_CREDENTIALS_KEY,
   CHANNEL_WX_ENABLED_KEY,
   CHANNEL_WX_STATUS_KEY,
@@ -103,17 +104,26 @@ export async function POST(request: NextRequest) {
     const prev = await getWeixinConfig(repo, accountId);
     const sameBotAccount = prev.credentials?.accountId === result.credentials.accountId;
 
-    await Promise.all([
-      repo.setAccountSetting(accountId, CHANNEL_WX_CREDENTIALS_KEY, JSON.stringify(result.credentials)),
-      repo.setAccountSetting(accountId, CHANNEL_WX_ALLOW_FROM_KEY, JSON.stringify([result.credentials.ownerUserId])),
-      repo.setAccountSetting(accountId, CHANNEL_WX_ENABLED_KEY, "1"),
-      ...(sameBotAccount ? [] : [repo.setAccountSetting(accountId, CHANNEL_WX_SYNC_BUF_KEY, "")]),
-      repo.setAccountSetting(
-        accountId,
-        CHANNEL_WX_STATUS_KEY,
-        JSON.stringify({ state: "running", lastPollAt: new Date().toISOString() }),
-      ),
-    ]);
+    const bindEntries: Array<{ key: string; value: string }> = [
+      { key: CHANNEL_WX_CREDENTIALS_KEY, value: JSON.stringify(result.credentials) },
+      { key: CHANNEL_WX_ALLOW_FROM_KEY, value: JSON.stringify([result.credentials.ownerUserId]) },
+      { key: CHANNEL_WX_ENABLED_KEY, value: "1" },
+      ...(sameBotAccount
+        ? []
+        : [
+            { key: CHANNEL_WX_SYNC_BUF_KEY, value: "" },
+            { key: CHANNEL_WX_CONTEXT_TOKENS_KEY, value: "{}" },
+          ]),
+      {
+        key: CHANNEL_WX_STATUS_KEY,
+        value: JSON.stringify({ state: "running", lastPollAt: new Date().toISOString() }),
+      },
+    ];
+    if (repo.setAccountSettingsBatch) {
+      await repo.setAccountSettingsBatch(accountId, bindEntries);
+    } else {
+      await Promise.all(bindEntries.map((e) => repo.setAccountSetting(accountId, e.key, e.value)));
+    }
 
     await reloadChannel(accountId, "wechat");
 

@@ -414,67 +414,98 @@ export function MuseChannelsSection() {
   };
 
   const wxStatusBadge = (() => {
-    if (!wx?.bound) return { label: "未绑定", cls: "border-white/10 bg-white/[0.04] text-[var(--m2-ink-3)]" };
+    if (!wx?.bound) {
+      return {
+        label: "未绑定",
+        cls: "border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] text-[var(--m2-ink-3)]",
+      };
+    }
     if (wx.status.state === "session_expired") {
-      return { label: "登录已过期 · 需重扫", cls: "border-amber-400/30 bg-amber-400/12 text-amber-200" };
+      return {
+        label: "登录已过期 · 需重扫",
+        cls: "border-[var(--m2-warn)]/40 bg-[var(--m2-warn-soft)] text-[var(--m2-warn)]",
+      };
     }
     if (wx.status.state === "error") {
-      return { label: "连接波动", cls: "border-rose-400/30 bg-rose-400/12 text-rose-200" };
+      return {
+        label: "连接波动",
+        cls: "border-[var(--m2-danger)]/40 bg-[var(--m2-danger-soft)] text-[var(--m2-danger)]",
+      };
     }
     if (!wx.enabled || wx.status.state === "stopped") {
-      return { label: "已暂停", cls: "border-white/15 bg-white/[0.05] text-[var(--m2-ink-2)]" };
+      return {
+        label: "已暂停",
+        cls: "border-[var(--m2-rule)] bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)]",
+      };
     }
-    return { label: "已连接", cls: "border-emerald-400/30 bg-emerald-400/12 text-emerald-200" };
+    return {
+      label: "已连接",
+      cls: "border-[var(--m2-ok)]/40 bg-[var(--m2-ok-soft)] text-[var(--m2-ok)]",
+    };
   })();
 
   const tgStatusBadge = (() => {
-    if (!tg?.configured) return { label: "未配置", cls: "border-white/10 bg-white/[0.04] text-[var(--m2-ink-3)]" };
+    if (!tg?.configured) {
+      return {
+        label: "未配置",
+        cls: "border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] text-[var(--m2-ink-3)]",
+      };
+    }
     if (tg.status.state === "conflict_409") {
-      return { label: "双设备冲突 · 已暂停", cls: "border-rose-400/30 bg-rose-400/12 text-rose-200" };
+      return {
+        label: "双设备冲突 · 已暂停",
+        cls: "border-[var(--m2-danger)]/40 bg-[var(--m2-danger-soft)] text-[var(--m2-danger)]",
+      };
     }
     if (tg.status.state === "auth_error") {
-      return { label: "令牌无效", cls: "border-rose-400/30 bg-rose-400/12 text-rose-200" };
+      return {
+        label: "令牌无效",
+        cls: "border-[var(--m2-danger)]/40 bg-[var(--m2-danger-soft)] text-[var(--m2-danger)]",
+      };
     }
     if (tg.status.state === "network_error") {
-      return { label: "网络重试中", cls: "border-amber-400/30 bg-amber-400/12 text-amber-200" };
+      return {
+        label: "网络重试中",
+        cls: "border-[var(--m2-warn)]/40 bg-[var(--m2-warn-soft)] text-[var(--m2-warn)]",
+      };
     }
     if (!tg.enabled || tg.status.state === "stopped") {
-      return { label: "已暂停", cls: "border-white/15 bg-white/[0.05] text-[var(--m2-ink-2)]" };
+      return {
+        label: "已暂停",
+        cls: "border-[var(--m2-rule)] bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)]",
+      };
     }
     return {
       label: tg.status.botUsername ? `已连接 @${tg.status.botUsername}` : "已连接",
-      cls: "border-emerald-400/30 bg-emerald-400/12 text-emerald-200",
+      cls: "border-[var(--m2-ok)]/40 bg-[var(--m2-ok-soft)] text-[var(--m2-ok)]",
     };
   })();
 
   return (
-    <section
-      id="muse-channels"
-      className="settings-card rounded-2xl border border-white/[0.08] bg-[var(--m2-surface)] p-5 sm:p-6"
-    >
+    <section id="muse-channels" className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
       <div className="mb-5">
         <div className="flex flex-wrap items-center gap-2.5">
-          <h2 className="text-base font-medium tracking-tight text-[var(--m2-ink)]">影伴远程通道</h2>
-          <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 text-[11px] text-[var(--m2-ink-2)]">
+          <h2 className="panel-title m-0">影伴远程通道</h2>
+          <span className="rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-2.5 py-0.5 text-[11px] text-[var(--m2-ink-2)]">
             双向对话 · 免公网端口
           </span>
         </div>
-        <p className="mt-1.5 text-sm leading-relaxed text-[var(--m2-ink-2)]">
+        <p className="panel-note mt-1.5 leading-relaxed">
           在微信或 Telegram 里直接和影伴聊片、查追更进度、一键确认入库或补字幕；聊天记录与网页端「影伴」同一条主线实时同步，仅限主人本人使用。
         </p>
       </div>
 
       {loading ? (
-        <div className="h-24 animate-pulse rounded-xl bg-white/[0.03]" />
+        <div className="h-24 animate-pulse rounded-xl bg-[var(--m2-paper-2)]" />
       ) : (
         <div className="grid gap-4 lg:grid-cols-2">
           {/* ---- WeChat Card ---- */}
-          <div className="flex flex-col justify-between rounded-xl border border-white/[0.08] bg-white/[0.02] p-4 sm:p-5">
+          <div className="flex flex-col justify-between rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)]/70 p-4 sm:p-5">
             <div>
               <div className="flex items-start justify-between gap-3">
-                <div>
-                  <h3 className="text-sm font-medium text-[var(--m2-ink)]">微信影伴</h3>
-                  <p className="mt-0.5 text-xs text-[var(--m2-ink-3)]">
+                <div className="min-w-0">
+                  <h3 className="m-0 text-sm font-semibold text-[var(--m2-ink)]">微信影伴</h3>
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--m2-ink-3)]">
                     手机微信扫码即用，入库/换源前通过回复「确认」安全拍板
                   </p>
                 </div>
@@ -484,20 +515,20 @@ export function MuseChannelsSection() {
               </div>
 
               {wx?.status.lastError && (wx.status.state === "session_expired" || wx.status.state === "error") ? (
-                <div className="mt-3 rounded-lg border border-amber-400/25 bg-amber-400/10 px-3 py-2 text-xs leading-relaxed text-amber-100">
+                <div className="mt-3 rounded-xl border border-[var(--m2-warn)]/35 bg-[var(--m2-warn-soft)] px-3 py-2 text-xs leading-relaxed text-[var(--m2-warn)]">
                   {wx.status.lastError}
                 </div>
               ) : null}
 
               {wx?.bound && !qrSession ? (
-                <div className="mt-3.5 space-y-2 rounded-lg border border-white/[0.06] bg-black/20 px-3 py-2.5 text-xs text-[var(--m2-ink-2)]">
+                <div className="mt-3.5 space-y-2 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-3 py-2.5 text-xs text-[var(--m2-ink-2)]">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[var(--m2-ink-3)]">已绑定微信主人</span>
                     <span className="font-mono text-[var(--m2-ink)]">{wx.ownerUserIdMask ?? "已授权"}</span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[var(--m2-ink-3)]">陌生人保护</span>
-                    <span className="text-emerald-300">仅允许本人微信号对话</span>
+                    <span className="text-[var(--m2-ok)]">仅允许本人微信号对话</span>
                   </div>
                   {!wx.hasContextToken ? (
                     <p className="pt-1 text-[11px] leading-relaxed text-[var(--m2-ink-3)]">
@@ -508,7 +539,7 @@ export function MuseChannelsSection() {
               ) : null}
 
               {qrSession ? (
-                <div className="mt-4 flex flex-col items-center rounded-xl border border-white/10 bg-black/30 p-4 text-center">
+                <div className="mt-4 flex flex-col items-center rounded-xl border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] p-4 text-center">
                   <div className="rounded-xl bg-white p-2.5 shadow-lg">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
@@ -527,13 +558,13 @@ export function MuseChannelsSection() {
                         onChange={(e) => setWxVerifyCode(e.target.value)}
                         placeholder="输入手机上的配对数字"
                         aria-label="微信安全配对数字"
-                        className="min-w-0 flex-1 rounded-lg border border-white/15 bg-black/40 px-3 py-1.5 text-xs text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-accent)] focus:outline-none"
+                        className="min-w-0 flex-1 rounded-lg border border-[var(--m2-rule)] bg-[var(--m2-paper)] px-3 py-1.5 text-xs text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-accent)] focus:outline-none"
                       />
                       <button
                         type="button"
                         disabled={wxBusy || !wxVerifyCode.trim()}
                         onClick={() => void submitWxVerifyCode()}
-                        className="shrink-0 rounded-lg bg-[var(--m2-accent)] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+                        className="shrink-0 cursor-pointer rounded-full bg-[var(--m2-accent)] px-3.5 py-1.5 text-xs font-semibold text-[var(--m2-accent-ink)] hover:bg-[var(--m2-accent-hover)] disabled:opacity-50"
                       >
                         提交
                       </button>
@@ -545,14 +576,14 @@ export function MuseChannelsSection() {
                       type="button"
                       onClick={() => void startQrFlow(false)}
                       disabled={wxBusy}
-                      className="rounded-lg border border-white/15 px-3 py-1 text-xs text-[var(--m2-ink-2)] hover:bg-white/[0.06]"
+                      className="cursor-pointer rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] px-3 py-1 text-xs text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
                     >
                       刷新二维码
                     </button>
                     <button
                       type="button"
                       onClick={stopQrPolling}
-                      className="rounded-lg px-3 py-1 text-xs text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
+                      className="cursor-pointer rounded-full px-3 py-1 text-xs text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
                     >
                       取消
                     </button>
@@ -563,7 +594,7 @@ export function MuseChannelsSection() {
               {wxNotice ? (
                 <p
                   className={`mt-3 text-xs leading-relaxed ${
-                    wxNotice.kind === "ok" ? "text-emerald-300" : "text-rose-300"
+                    wxNotice.kind === "ok" ? "text-[var(--m2-ok)]" : "text-[var(--m2-danger)]"
                   }`}
                 >
                   {wxNotice.text}
@@ -571,13 +602,13 @@ export function MuseChannelsSection() {
               ) : null}
             </div>
 
-            <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-3.5">
+            <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--m2-rule-subtle)] pt-3.5">
               {!wx?.bound ? (
                 <button
                   type="button"
                   disabled={wxBusy}
                   onClick={() => void startQrFlow(false)}
-                  className="rounded-lg bg-[var(--m2-accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:brightness-110 disabled:opacity-50"
+                  className="cursor-pointer rounded-full bg-[var(--m2-accent)] px-4 py-1.5 text-xs font-semibold text-[var(--m2-accent-ink)] transition hover:bg-[var(--m2-accent-hover)] disabled:opacity-50"
                 >
                   {wxBusy ? "正在生成…" : "生成绑定二维码"}
                 </button>
@@ -587,7 +618,7 @@ export function MuseChannelsSection() {
                     type="button"
                     disabled={wxBusy}
                     onClick={() => void handleWxAction("toggle", !wx.enabled)}
-                    className="rounded-lg border border-white/15 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-[var(--m2-ink)] hover:bg-white/[0.08] disabled:opacity-50"
+                    className="cursor-pointer rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-3.5 py-1.5 text-xs font-medium text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)] disabled:opacity-50"
                   >
                     {wx.enabled ? "暂停接收" : "恢复接收"}
                   </button>
@@ -595,7 +626,7 @@ export function MuseChannelsSection() {
                     type="button"
                     disabled={wxBusy}
                     onClick={() => void handleWxAction("test")}
-                    className="rounded-lg border border-white/15 bg-white/[0.04] px-3 py-1.5 text-xs text-[var(--m2-ink-2)] hover:bg-white/[0.08] disabled:opacity-50"
+                    className="cursor-pointer rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-3.5 py-1.5 text-xs text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)] disabled:opacity-50"
                   >
                     发测试消息
                   </button>
@@ -603,7 +634,7 @@ export function MuseChannelsSection() {
                     type="button"
                     disabled={wxBusy}
                     onClick={() => void startQrFlow(false)}
-                    className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-[var(--m2-ink-2)] hover:bg-white/[0.06] disabled:opacity-50"
+                    className="cursor-pointer rounded-full border border-[var(--m2-rule-subtle)] px-3.5 py-1.5 text-xs text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)] disabled:opacity-50"
                   >
                     重新扫码
                   </button>
@@ -612,7 +643,7 @@ export function MuseChannelsSection() {
                       type="button"
                       disabled={wxBusy}
                       onClick={() => setConfirmUnbindWx(true)}
-                      className="ml-auto rounded-lg px-2.5 py-1.5 text-xs text-rose-300/80 hover:bg-rose-500/10 hover:text-rose-200"
+                      className="ml-auto cursor-pointer rounded-full px-2.5 py-1.5 text-xs text-[var(--m2-danger)] hover:bg-[var(--m2-danger-soft)]"
                     >
                       解绑
                     </button>
@@ -622,14 +653,14 @@ export function MuseChannelsSection() {
                         type="button"
                         disabled={wxBusy}
                         onClick={() => void handleWxUnbind()}
-                        className="rounded-lg bg-rose-500/80 px-2.5 py-1 text-xs font-medium text-white hover:bg-rose-500"
+                        className="cursor-pointer rounded-full bg-[var(--m2-danger)] px-3 py-1 text-xs font-semibold text-[var(--m2-paper)] hover:brightness-110"
                       >
                         确认解绑
                       </button>
                       <button
                         type="button"
                         onClick={() => setConfirmUnbindWx(false)}
-                        className="rounded-lg px-2 py-1 text-xs text-[var(--m2-ink-3)]"
+                        className="cursor-pointer rounded-full px-2 py-1 text-xs text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
                       >
                         取消
                       </button>
@@ -641,12 +672,12 @@ export function MuseChannelsSection() {
           </div>
 
           {/* ---- Telegram Card ---- */}
-          <div className="flex flex-col justify-between rounded-xl border border-white/[0.08] bg-white/[0.02] p-4 sm:p-5">
+          <div className="flex flex-col justify-between rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)]/70 p-4 sm:p-5">
             <div>
               <div className="flex items-start justify-between gap-3">
-                <div>
-                  <h3 className="text-sm font-medium text-[var(--m2-ink)]">Telegram 影伴</h3>
-                  <p className="mt-0.5 text-xs text-[var(--m2-ink-3)]">
+                <div className="min-w-0">
+                  <h3 className="m-0 text-sm font-semibold text-[var(--m2-ink)]">Telegram 影伴</h3>
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--m2-ink-3)]">
                     支持电影海报与一键确认按钮，通过配对码严格锁定主人账号
                   </p>
                 </div>
@@ -656,14 +687,14 @@ export function MuseChannelsSection() {
               </div>
 
               {tg?.status.lastError && tg.status.state !== "running" && tg.status.state !== "stopped" ? (
-                <div className="mt-3 rounded-lg border border-rose-400/25 bg-rose-400/10 px-3 py-2 text-xs leading-relaxed text-rose-100">
+                <div className="mt-3 rounded-xl border border-[var(--m2-danger)]/35 bg-[var(--m2-danger-soft)] px-3 py-2 text-xs leading-relaxed text-[var(--m2-danger)]">
                   {tg.status.lastError}
                 </div>
               ) : null}
 
               <div className="mt-3.5 space-y-3">
                 <div>
-                  <label className="mb-1 block text-xs text-[var(--m2-ink-2)]" htmlFor="tg-bot-token">
+                  <label className="mb-1.5 block text-xs text-[var(--m2-ink-2)]" htmlFor="tg-bot-token">
                     Bot Token（向 @BotFather 申请）
                   </label>
                   <div className="flex items-center gap-2">
@@ -676,13 +707,13 @@ export function MuseChannelsSection() {
                         tg?.tokenMask ? `已保存 ${tg.tokenMask}（留空则沿用已存密钥）` : "粘贴 123456:ABC-DEF..."
                       }
                       autoComplete="off"
-                      className="min-w-0 flex-1 rounded-lg border border-white/12 bg-black/30 px-3 py-1.5 text-xs text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-accent)] focus:outline-none"
+                      className="min-w-0 flex-1 rounded-xl border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-3 py-2 text-xs text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-accent)] focus:outline-none"
                     />
                     <button
                       type="button"
                       onClick={() => setTgTokenVisible((v) => !v)}
                       aria-label={tgTokenVisible ? "隐藏 Bot Token" : "显示 Bot Token"}
-                      className="rounded-lg border border-white/12 px-2.5 py-1.5 text-xs text-[var(--m2-ink-2)] hover:bg-white/[0.06]"
+                      className="shrink-0 cursor-pointer rounded-xl border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-2.5 py-2 text-xs text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
                     >
                       {tgTokenVisible ? "隐藏" : "显示"}
                     </button>
@@ -693,7 +724,7 @@ export function MuseChannelsSection() {
                   <button
                     type="button"
                     onClick={() => setShowTgAdvanced((v) => !v)}
-                    className="text-[11px] text-[var(--m2-ink-3)] underline decoration-white/20 underline-offset-4 hover:text-[var(--m2-ink-2)]"
+                    className="cursor-pointer text-[11px] text-[var(--m2-ink-3)] underline decoration-[var(--m2-rule)] underline-offset-4 hover:text-[var(--m2-ink-2)]"
                   >
                     {showTgAdvanced ? "收起自定义反代地址" : "可选：配置自定义 Telegram 反代地址"}
                   </button>
@@ -704,20 +735,20 @@ export function MuseChannelsSection() {
                       onChange={(e) => setTgApiRoot(e.target.value)}
                       placeholder="默认留空（官方地址，若已配系统代理无需填写）"
                       aria-label="Telegram 反代地址"
-                      className="mt-2 w-full rounded-lg border border-white/12 bg-black/30 px-3 py-1.5 text-xs text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-accent)] focus:outline-none"
+                      className="mt-2 w-full rounded-xl border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-3 py-2 text-xs text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-accent)] focus:outline-none"
                     />
                   ) : null}
                 </div>
 
                 {/* Pairing approval & allowlist section */}
                 {tg?.configured ? (
-                  <div className="space-y-2.5 rounded-lg border border-white/[0.06] bg-black/20 p-3">
+                  <div className="space-y-2.5 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] p-3">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-medium text-[var(--m2-ink)]">主人配对审核</span>
                       <button
                         type="button"
                         onClick={() => void loadChannels()}
-                        className="text-[11px] text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
+                        className="cursor-pointer text-[11px] text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
                       >
                         刷新列表
                       </button>
@@ -728,10 +759,10 @@ export function MuseChannelsSection() {
                         {tg.pendingPairings.map((p) => (
                           <div
                             key={p.code}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/20 bg-amber-400/[0.06] px-2.5 py-2 text-xs"
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--m2-warn)]/30 bg-[var(--m2-warn-soft)] px-2.5 py-2 text-xs"
                           >
                             <div className="min-w-0">
-                              <span className="font-mono font-semibold text-amber-200">{p.code}</span>
+                              <span className="font-mono font-semibold text-[var(--m2-warn)]">{p.code}</span>
                               <span className="ml-2 text-[var(--m2-ink-2)]">
                                 {p.firstName || (p.username ? `@${p.username}` : `用户 ${p.userId}`)}
                               </span>
@@ -744,7 +775,7 @@ export function MuseChannelsSection() {
                                 type="button"
                                 disabled={tgBusy}
                                 onClick={() => void handleTgAction({ action: "approve_pairing", code: p.code })}
-                                className="rounded-md bg-emerald-500/85 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500"
+                                className="cursor-pointer rounded-full bg-[var(--m2-accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--m2-accent-ink)] hover:bg-[var(--m2-accent-hover)]"
                               >
                                 批准绑定
                               </button>
@@ -752,7 +783,7 @@ export function MuseChannelsSection() {
                                 type="button"
                                 disabled={tgBusy}
                                 onClick={() => void handleTgAction({ action: "reject_pairing", code: p.code })}
-                                className="rounded-md border border-white/15 px-2 py-1 text-[11px] text-[var(--m2-ink-2)] hover:bg-white/[0.06]"
+                                className="cursor-pointer rounded-full border border-[var(--m2-rule)] px-2 py-1 text-[11px] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-2)]"
                               >
                                 拒绝
                               </button>
@@ -777,7 +808,7 @@ export function MuseChannelsSection() {
                         placeholder="或手动输入 8 位配对码"
                         aria-label="Telegram 配对码"
                         maxLength={12}
-                        className="min-w-0 flex-1 rounded-lg border border-white/10 bg-black/30 px-2.5 py-1 font-mono text-xs text-[var(--m2-ink)] placeholder:font-sans placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-accent)] focus:outline-none"
+                        className="min-w-0 flex-1 rounded-lg border border-[var(--m2-rule)] bg-[var(--m2-paper)] px-2.5 py-1.5 font-mono text-xs text-[var(--m2-ink)] placeholder:font-sans placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-accent)] focus:outline-none"
                       />
                       <button
                         type="button"
@@ -787,7 +818,7 @@ export function MuseChannelsSection() {
                           setManualPairCode("");
                           void handleTgAction({ action: "approve_pairing", code });
                         }}
-                        className="shrink-0 rounded-lg border border-white/15 px-2.5 py-1 text-xs text-[var(--m2-ink)] hover:bg-white/[0.08] disabled:opacity-40"
+                        className="shrink-0 cursor-pointer rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] px-3 py-1 text-xs text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)] disabled:opacity-40"
                       >
                         批准
                       </button>
@@ -800,7 +831,7 @@ export function MuseChannelsSection() {
                           {tg.allowFrom.map((uid) => (
                             <span
                               key={uid}
-                              className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-400/10 px-2.5 py-0.5 font-mono text-[11px] text-emerald-200"
+                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--m2-ok)]/35 bg-[var(--m2-ok-soft)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--m2-ok)]"
                             >
                               {uid}
                               <button
@@ -808,7 +839,7 @@ export function MuseChannelsSection() {
                                 disabled={tgBusy}
                                 onClick={() => void handleTgAction({ action: "remove_allowed", userId: uid })}
                                 aria-label={`移除授权用户 ${uid}`}
-                                className="text-emerald-200/70 hover:text-white"
+                                className="cursor-pointer opacity-75 hover:opacity-100"
                               >
                                 ×
                               </button>
@@ -824,7 +855,7 @@ export function MuseChannelsSection() {
               {tgNotice ? (
                 <p
                   className={`mt-3 text-xs leading-relaxed ${
-                    tgNotice.kind === "ok" ? "text-emerald-300" : "text-rose-300"
+                    tgNotice.kind === "ok" ? "text-[var(--m2-ok)]" : "text-[var(--m2-danger)]"
                   }`}
                 >
                   {tgNotice.text}
@@ -832,7 +863,7 @@ export function MuseChannelsSection() {
               ) : null}
             </div>
 
-            <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-3.5">
+            <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--m2-rule-subtle)] pt-3.5">
               <button
                 type="button"
                 disabled={tgBusy || (!tgToken.trim() && !tg?.configured)}
@@ -847,7 +878,7 @@ export function MuseChannelsSection() {
                     true,
                   )
                 }
-                className="rounded-lg bg-[var(--m2-accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:brightness-110 disabled:opacity-50"
+                className="cursor-pointer rounded-full bg-[var(--m2-accent)] px-4 py-1.5 text-xs font-semibold text-[var(--m2-accent-ink)] transition hover:bg-[var(--m2-accent-hover)] disabled:opacity-50"
               >
                 {tgBusy ? "保存中…" : tg?.configured ? "更新配置" : "保存并启动"}
               </button>
@@ -858,7 +889,7 @@ export function MuseChannelsSection() {
                     type="button"
                     disabled={tgBusy}
                     onClick={() => void handleTgAction({ action: "toggle", enabled: !tg.enabled })}
-                    className="rounded-lg border border-white/15 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-[var(--m2-ink)] hover:bg-white/[0.08] disabled:opacity-50"
+                    className="cursor-pointer rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-3.5 py-1.5 text-xs font-medium text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)] disabled:opacity-50"
                   >
                     {tg.enabled ? "暂停接收" : "恢复接收"}
                   </button>
@@ -866,7 +897,7 @@ export function MuseChannelsSection() {
                     type="button"
                     disabled={tgBusy}
                     onClick={() => void handleTgAction({ action: "test" })}
-                    className="rounded-lg border border-white/15 bg-white/[0.04] px-3 py-1.5 text-xs text-[var(--m2-ink-2)] hover:bg-white/[0.08] disabled:opacity-50"
+                    className="cursor-pointer rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-3.5 py-1.5 text-xs text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)] disabled:opacity-50"
                   >
                     发测试消息
                   </button>
@@ -875,7 +906,7 @@ export function MuseChannelsSection() {
                       type="button"
                       disabled={tgBusy}
                       onClick={() => setConfirmUnbindTg(true)}
-                      className="ml-auto rounded-lg px-2.5 py-1.5 text-xs text-rose-300/80 hover:bg-rose-500/10 hover:text-rose-200"
+                      className="ml-auto cursor-pointer rounded-full px-2.5 py-1.5 text-xs text-[var(--m2-danger)] hover:bg-[var(--m2-danger-soft)]"
                     >
                       断开
                     </button>
@@ -885,14 +916,14 @@ export function MuseChannelsSection() {
                         type="button"
                         disabled={tgBusy}
                         onClick={() => void handleTgUnbind()}
-                        className="rounded-lg bg-rose-500/80 px-2.5 py-1 text-xs font-medium text-white hover:bg-rose-500"
+                        className="cursor-pointer rounded-full bg-[var(--m2-danger)] px-3 py-1 text-xs font-semibold text-[var(--m2-paper)] hover:brightness-110"
                       >
                         确认断开
                       </button>
                       <button
                         type="button"
                         onClick={() => setConfirmUnbindTg(false)}
-                        className="rounded-lg px-2 py-1 text-xs text-[var(--m2-ink-3)]"
+                        className="cursor-pointer rounded-full px-2 py-1 text-xs text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
                       >
                         取消
                       </button>

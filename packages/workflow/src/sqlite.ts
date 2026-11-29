@@ -2553,12 +2553,13 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       channel: string;
       created_at: string;
     };
+    const validPredicate = "role IN ('user', 'assistant') AND channel IN ('web', 'telegram', 'wechat')";
     let rows: Row[];
     if (options?.after) {
       rows = this.db
         .prepare(
           "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
-            "WHERE account_id = ? AND (created_at > ? OR (created_at = ? AND id > ?)) " +
+            `WHERE account_id = ? AND ${validPredicate} AND (created_at > ? OR (created_at = ? AND id > ?)) ` +
             "ORDER BY created_at ASC, id ASC LIMIT ?",
         )
         .all(accountId, options.after.createdAt, options.after.createdAt, options.after.id, limit) as Row[];
@@ -2567,7 +2568,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         .prepare(
           "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
             "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
-            "WHERE account_id = ? AND (created_at < ? OR (created_at = ? AND id < ?)) " +
+            `WHERE account_id = ? AND ${validPredicate} AND (created_at < ? OR (created_at = ? AND id < ?)) ` +
             "ORDER BY created_at DESC, id DESC LIMIT ?" +
             ") ORDER BY created_at ASC, id ASC",
         )
@@ -2577,7 +2578,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         .prepare(
           "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
             "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
-            "WHERE account_id = ? ORDER BY created_at DESC, id DESC LIMIT ?" +
+            `WHERE account_id = ? AND ${validPredicate} ORDER BY created_at DESC, id DESC LIMIT ?` +
             ") ORDER BY created_at ASC, id ASC",
         )
         .all(accountId, limit) as Row[];
@@ -2674,40 +2675,53 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   async compareAndUpsertMuseThread(
     entry: MuseThreadRecord,
     expectedCompactedThroughId: string | null,
+    expectedEpoch?: string | null,
   ): Promise<boolean> {
-    if (expectedCompactedThroughId === null) {
+    const tx = this.db.transaction(() => {
+      if (expectedEpoch !== undefined) {
+        const epochRow = this.db
+          .prepare("SELECT value FROM account_settings WHERE account_id = ? AND key = ?")
+          .get(entry.accountId, MUSE_THREAD_EPOCH_SETTING_KEY) as { value: string } | undefined;
+        const currentRaw = epochRow?.value ?? null;
+        const normCurrent = currentRaw && currentRaw !== "0" ? currentRaw : "0";
+        const normExpected = expectedEpoch && expectedEpoch !== "0" ? expectedEpoch : "0";
+        if (normCurrent !== normExpected) return false;
+      }
+      if (expectedCompactedThroughId === null) {
+        const res = this.db
+          .prepare(
+            "INSERT INTO muse_threads (account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account_id) DO NOTHING",
+          )
+          .run(
+            entry.accountId,
+            entry.summary,
+            entry.compactedThroughId,
+            entry.compactedThroughCreatedAt ?? "",
+            entry.lastPromptTokens ?? 0,
+            entry.compactedCount,
+            entry.updatedAt,
+          );
+        return Number(res.changes ?? 0) === 1;
+      }
       const res = this.db
         .prepare(
-          "INSERT INTO muse_threads (account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account_id) DO NOTHING",
+          "UPDATE muse_threads SET summary = ?, compacted_through_id = ?, compacted_through_created_at = ?, last_prompt_tokens = ?, compacted_count = ?, updated_at = ? " +
+            "WHERE account_id = ? AND compacted_through_id = ?",
         )
         .run(
-          entry.accountId,
           entry.summary,
           entry.compactedThroughId,
           entry.compactedThroughCreatedAt ?? "",
           entry.lastPromptTokens ?? 0,
           entry.compactedCount,
           entry.updatedAt,
+          entry.accountId,
+          expectedCompactedThroughId,
         );
       return Number(res.changes ?? 0) === 1;
-    }
-    const res = this.db
-      .prepare(
-        "UPDATE muse_threads SET summary = ?, compacted_through_id = ?, compacted_through_created_at = ?, last_prompt_tokens = ?, compacted_count = ?, updated_at = ? " +
-          "WHERE account_id = ? AND compacted_through_id = ?",
-      )
-      .run(
-        entry.summary,
-        entry.compactedThroughId,
-        entry.compactedThroughCreatedAt ?? "",
-        entry.lastPromptTokens ?? 0,
-        entry.compactedCount,
-        entry.updatedAt,
-        entry.accountId,
-        expectedCompactedThroughId,
-      );
-    return Number(res.changes ?? 0) === 1;
+    });
+    return tx();
   }
 
   async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {

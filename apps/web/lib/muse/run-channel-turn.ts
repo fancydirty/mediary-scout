@@ -313,9 +313,13 @@ export async function runMuseChannelTurn(opts: RunMuseChannelTurnOptions): Promi
   // cleanly retries instead of being permanently swallowed!
   // Collision-free deterministic user/reply IDs (SHA-256 of raw externalMessageId so e.g.
   // "a.b" and "ab" never collide and non-ASCII/punctuation IDs remain stable across retries).
+  // Also recognize the legacy sanitized reply ID during rollout so delayed webhook redeliveries
+  // from before upgrade are still deduplicated.
   const safeExtId = createStableExternalId(input.externalMessageId);
+  const legacySafeExtId = input.externalMessageId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
   const userMessageId = `ch_${input.channel}_${safeExtId}`;
   const replyMessageId = `${userMessageId}_reply`;
+  const legacyReplyMessageId = legacySafeExtId ? `ch_${input.channel}_${legacySafeExtId}_reply` : null;
   const inFlightKey = `${accountId}:${userMessageId}`;
 
   if (inFlightChannelMessages.has(inFlightKey)) {
@@ -325,7 +329,11 @@ export async function runMuseChannelTurn(opts: RunMuseChannelTurnOptions): Promi
   let alreadyHasUserMessage = false;
   if (repo.listMuseMessages) {
     const recentCheck = await repo.listMuseMessages(accountId, { limit: 80 });
-    if (recentCheck.some((m) => m.id === replyMessageId)) {
+    if (
+      recentCheck.some(
+        (m) => m.id === replyMessageId || (legacyReplyMessageId !== null && m.id === legacyReplyMessageId),
+      )
+    ) {
       return { text: "", deduplicated: true };
     }
     alreadyHasUserMessage = recentCheck.some((m) => m.id === userMessageId);
@@ -443,27 +451,56 @@ async function executeMuseChannelTurnInner(params: {
         await restorePendingConfirmation({ repo, accountId, record: pending }).catch(() => undefined);
         throw err;
       }
-      markConfirmConsumedRecently(`${accountId}:${pending.confirmId}`);
+      if (!res.ok) {
+        // Restore pending confirmation on non-terminal/fixable failures (e.g. missing subtitle
+        // token, invalid drive, or transient queue rejection) so user can retry after fixing.
+        await restorePendingConfirmation({ repo, accountId, record: pending }).catch(() => undefined);
+      } else {
+        markConfirmConsumedRecently(`${accountId}:${pending.confirmId}`);
+      }
       await persistAssistantTurn(res.message);
       return { text: res.message };
     }
   }
 
-  // Shortcut 2: Quick numeric selection ("1".."4") against recently presented choices (WeChat UX)
+  // Shortcut 2: Structured quick-pick callback (`selectedChoice`) or numeric reply ("1".."4")
+  // resolved deterministically against recently presented choices.
   let effectiveUserPrompt = cleanText;
-  const numMatch = CHOICE_NUM_RE.exec(cleanText);
-  if (numMatch) {
+  if (input.selectedChoice) {
     const recentChoices = await getRecentChoicesForUser({
       repo,
       accountId,
       channel: input.channel,
       externalUserId: input.externalUserId,
     });
-    const picked = recentChoices?.[Number(numMatch[1]) - 1];
+    const picked = recentChoices?.find(
+      (c) =>
+        c.tmdbId === input.selectedChoice!.tmdbId && c.mediaType === input.selectedChoice!.mediaType,
+    );
     if (picked) {
-      effectiveUserPrompt = `我选第 ${numMatch[1]} 部：《${picked.title}》(${picked.year}, ${
+      effectiveUserPrompt = `我点选了刚推荐的《${picked.title}》(${picked.year}, ${
         picked.mediaType === "movie" ? "电影" : "剧集"
-      }, 编号 ${picked.tmdbId}${picked.inLibrary ? "，已在片库" : "，尚未入库"}）。请根据状态告诉我怎么播放，或直接发起入库确认。`;
+      }, 编号 ${picked.tmdbId}${picked.candidateId ? `, 候选 ${picked.candidateId}` : ""}${
+        picked.inLibrary ? "，已在片库" : "，尚未入库"
+      })。请根据状态告诉我怎么播放，或直接发起入库确认。`;
+    }
+  } else {
+    const numMatch = CHOICE_NUM_RE.exec(cleanText);
+    if (numMatch) {
+      const recentChoices = await getRecentChoicesForUser({
+        repo,
+        accountId,
+        channel: input.channel,
+        externalUserId: input.externalUserId,
+      });
+      const picked = recentChoices?.[Number(numMatch[1]) - 1];
+      if (picked) {
+        effectiveUserPrompt = `我选第 ${numMatch[1]} 部：《${picked.title}》(${picked.year}, ${
+          picked.mediaType === "movie" ? "电影" : "剧集"
+        }, 编号 ${picked.tmdbId}${picked.candidateId ? `, 候选 ${picked.candidateId}` : ""}${
+          picked.inLibrary ? "，已在片库" : "，尚未入库"
+        }）。请根据状态告诉我怎么播放，或直接发起入库确认。`;
+      }
     }
   }
 
@@ -705,6 +742,12 @@ export async function handleChannelConfirmCallback(params: {
     recentlyConsumedConfirmations.delete(recentKey);
     await restorePendingConfirmation({ repo, accountId: params.accountId, record }).catch(() => undefined);
     throw err;
+  }
+
+  if (!res.ok) {
+    // Restore pending confirmation & release consumed marker on fixable failure so user can retry!
+    recentlyConsumedConfirmations.delete(recentKey);
+    await restorePendingConfirmation({ repo, accountId: params.accountId, record }).catch(() => undefined);
   }
 
   if (repo.appendMuseMessage) {

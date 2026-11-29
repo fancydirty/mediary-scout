@@ -60,7 +60,9 @@ export function normalizeTelegramApiRoot(raw?: string | null): string | undefine
   if (!cleaned) return undefined;
   try {
     const parsed = new URL(cleaned);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    // Strict HTTPS only — Bot Token is placed in the URL path (`/bot<token>/...`), so
+    // cleartext HTTP or embedded credentials must never be accepted.
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
       return undefined;
     }
     cleaned = parsed.toString().replace(/\/+$/, "");
@@ -279,7 +281,7 @@ export class TelegramMuseBot {
   readonly bot: Bot;
   private readonly opts: TelegramMuseBotOptions;
   private readonly activeTypingTimers = new Set<ReturnType<typeof setInterval>>();
-  private readonly stopController = new AbortController();
+  private stopController = new AbortController();
   private loopPromise: Promise<void> | null = null;
   private botUsername: string | undefined;
   private stopping = false;
@@ -316,9 +318,16 @@ export class TelegramMuseBot {
     replyMarkup?: InlineKeyboard,
   ): Promise<void> {
     const html = markdownToTelegramHtml(mdChunk);
-    const safeHtml = html.length <= TELEGRAM_MAX_MESSAGE_LEN ? html : escapeTelegramHtml(mdChunk).slice(0, TELEGRAM_MAX_MESSAGE_LEN);
+    if (html.length > TELEGRAM_MAX_MESSAGE_LEN) {
+      // HTML escaping expanded past Telegram's raw payload limit — send clean plain text
+      // without entity parsing so no content is silently dropped by slicing escaped entities.
+      await this.bot.api.sendMessage(chatId, mdChunk.slice(0, TELEGRAM_MAX_MESSAGE_LEN) || "（已完成）", {
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      });
+      return;
+    }
     try {
-      await this.bot.api.sendMessage(chatId, safeHtml || "（已完成）", {
+      await this.bot.api.sendMessage(chatId, html || "（已完成）", {
         parse_mode: "HTML",
         ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
       });
@@ -409,7 +418,7 @@ export class TelegramMuseBot {
         return;
       }
 
-      const senderId = ctx.from?.id != null ? String(ctx.from.id) : "";
+      const senderId = typeof ctx.from?.id === "number" ? String(ctx.from.id) : "";
       if (!senderId || !/^\d+$/.test(senderId)) {
         return;
       }
@@ -517,14 +526,30 @@ export class TelegramMuseBot {
         })
         .catch(() => undefined);
 
-      // Remove inline buttons immediately so user gets instant tactile feedback and avoids double taps
-      await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
+      let res: ChannelConfirmCallbackResult;
+      try {
+        res = await this.opts.onConfirmAction({
+          confirmId,
+          decision,
+          externalUserId: senderId,
+        });
+      } catch (err) {
+        // Keep confirmation buttons intact so user can retry after transient failure!
+        if (ctx.chat) {
+          const errMsg = err instanceof Error ? err.message : "操作暂时失败，请稍后重试。";
+          await this.sendHtmlChunk(ctx.chat.id, `操作执行失败（可重新点击上方按钮重试）：${errMsg.slice(0, 200)}`).catch(
+            () => undefined,
+          );
+        }
+        return;
+      }
 
-      const res = await this.opts.onConfirmAction({
-        confirmId,
-        decision,
-        externalUserId: senderId,
-      });
+      // Clear buttons ONLY once the confirmation is terminal (succeeded, cancelled, expired, or already handled).
+      // Retryable failures (`ok === false && !expired && !alreadyConsumed`) preserve the buttons!
+      const isTerminal = decision === "no" || res.ok || Boolean(res.expired) || Boolean(res.alreadyConsumed);
+      if (isTerminal) {
+        await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
+      }
 
       if (!res.alreadyConsumed && ctx.chat) {
         await this.sendHtmlChunk(ctx.chat.id, res.message);
@@ -547,6 +572,7 @@ export class TelegramMuseBot {
           externalUserId: senderId,
           externalMessageId: `cb_${ctx.callbackQuery.id}`,
           text: `我选定了刚推荐的这部${mediaType === "movie" ? "电影" : "剧集"}（编号 ${tmdbId}），请帮我确认当前片库状态或准备入库确认。`,
+          selectedChoice: { tmdbId, mediaType },
         });
         await this.deliverReply(ctx.chat.id, reply);
       } finally {
@@ -619,6 +645,9 @@ export class TelegramMuseBot {
   start(): void {
     if (this.loopPromise) return;
     this.stopping = false;
+    if (this.stopController.signal.aborted) {
+      this.stopController = new AbortController();
+    }
     this.loopPromise = this.runPollingLoop();
   }
 

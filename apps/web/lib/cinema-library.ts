@@ -139,27 +139,45 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
 
   // Real Continue Watching shelf from `playback_progress`, keyed by (mediaType, tmdbId)
   // because TMDB IDs are only unique within a media type.
-  const continueWatching: CinemaContinueItem[] = [];
-  const seenContinue = new Set<string>();
+  // Explicitly sort by recency (`lastPlayedAt` desc) so latest-watched semantics never depend on
+  // repository query order, and if the newest episode row is already `played: true`, do not
+  // resurrect an older half-watched episode ahead of it.
+  const sortedProgressRows = [...progressRows].sort((a, b) => {
+    const tA = a.lastPlayedAt ?? "";
+    const tB = b.lastPlayedAt ?? "";
+    if (tA !== tB) return tA > tB ? -1 : 1;
+    if (a.seasonNumber !== b.seasonNumber) return b.seasonNumber - a.seasonNumber;
+    return b.episodeNumber - a.episodeNumber;
+  });
+
+  const finishedLatestKeys = new Set<string>();
+  const seenLatestKeys = new Set<string>();
   const bestResumableByKey = new Map<string, PlaybackProgress>();
-  for (const row of progressRows) {
+  for (const row of sortedProgressRows) {
     const key = mediaKey(row.mediaType, row.tmdbId);
+    if (!seenLatestKeys.has(key)) {
+      seenLatestKeys.add(key);
+      if (row.played) {
+        finishedLatestKeys.add(key);
+        continue;
+      }
+    }
+    if (finishedLatestKeys.has(key) || bestResumableByKey.has(key)) continue;
     if (row.played || row.positionTicks <= 0) continue;
     if (
-      !isMeaningfulResumePosition(
+      isMeaningfulResumePosition(
         row.positionTicks / PLAYBACK_TICKS_PER_SECOND,
         row.durationTicks / PLAYBACK_TICKS_PER_SECOND,
       )
     ) {
-      continue;
-    }
-    if (!bestResumableByKey.has(key)) {
       bestResumableByKey.set(key, row);
     }
-    if (seenContinue.has(key)) continue;
+  }
+
+  const continueWatching: CinemaContinueItem[] = [];
+  for (const [key, row] of bestResumableByKey.entries()) {
     const entry = entryByKey.get(key);
     if (!entry) continue;
-    seenContinue.add(key);
     const pct = calcPercent(row);
     continueWatching.push({
       tmdbId: entry.tmdbId,
@@ -175,20 +193,6 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
       remainingLabel: formatRemainingLabel(row),
     });
     if (continueWatching.length >= 3) break;
-  }
-
-  // Ensure every poster entry outside the top-3 continue shelf still resolves its best resumable episode
-  for (const row of progressRows) {
-    const key = mediaKey(row.mediaType, row.tmdbId);
-    if (bestResumableByKey.has(key) || row.played || row.positionTicks <= 0) continue;
-    if (
-      isMeaningfulResumePosition(
-        row.positionTicks / PLAYBACK_TICKS_PER_SECOND,
-        row.durationTicks / PLAYBACK_TICKS_PER_SECOND,
-      )
-    ) {
-      bestResumableByKey.set(key, row);
-    }
   }
 
   // Hero items: prioritize in-progress titles, then titles with real backdrops

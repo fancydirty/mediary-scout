@@ -795,9 +795,9 @@ export function MuseChatClient({
 
       {/* Bottom Docked Area: Quick Chips + Meta Muse Background Approval Cap + Composer */}
       <div className="shrink-0 pt-2">
-        {/* Horizontal-scrollable Quick Prompt Chips on mobile */}
+        {/* Horizontal-scrollable Quick Prompt Chips on mobile, wrap cleanly on desktop */}
         <div
-          className="mb-2.5 flex gap-2 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          className="mb-2.5 flex gap-2 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:flex-wrap sm:overflow-visible"
           aria-label="快捷提问"
         >
           {QUICK_PROMPTS.map((prompt) => (

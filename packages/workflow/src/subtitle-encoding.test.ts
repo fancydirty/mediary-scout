@@ -58,4 +58,20 @@ describe("decodeSubtitleBytes (chardet + Node 22 TextDecoder)", () => {
     const tinyBig5 = Buffer.from([0xc1, 0x63, 0xc5, 0xe9, 0xa6, 0x72, 0xb9, 0xf5]);
     expect(decodeSubtitleBytes(tinyBig5, "电影.繁中.srt")).toBe("繁體字幕");
   });
+
+  it("detects ISO-2022-JP escapes appearing after >64 KiB ASCII preamble and long single-line GB18030", () => {
+    const asciiPreamble = Buffer.from("A".repeat(70_000) + "\n", "ascii");
+    // ESC $ B "日本" ESC ( B
+    const isoJpTail = Buffer.from([0x1b, 0x24, 0x42, 0x46, 0x7c, 0x4b, 0x5c, 0x1b, 0x28, 0x42]);
+    const decodedIso = decodeSubtitleBytes(Buffer.concat([asciiPreamble, isoJpTail]));
+    expect(decodedIso).toContain("日本");
+
+    // >64 KiB GB18030 with NO newlines in the final 256 bytes of the 64 KiB boundary
+    const gbChunk = Buffer.from("bcf2cce5d6d0cec4", "hex"); // "简体中文" (8 bytes)
+    const chunks: Buffer[] = [];
+    for (let i = 0; i < 9_000; i++) chunks.push(gbChunk);
+    const decodedLongGb = decodeSubtitleBytes(Buffer.concat(chunks));
+    expect(decodedLongGb.startsWith("简体中文")).toBe(true);
+    expect(decodedLongGb).not.toContain("\uFFFD");
+  });
 });

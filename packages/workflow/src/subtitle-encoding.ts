@@ -92,17 +92,16 @@ function mapCharsetLabel(rawName: string): string | null {
   return CHARDET_TO_WHATWG[key] ?? null;
 }
 
-function tryFatalDecode(bytes: Uint8Array, label: string): string | null {
+function tryFatalDecode(bytes: Uint8Array, label: string, stream = false): string | null {
   try {
-    return new TextDecoder(label, { fatal: true }).decode(bytes).replace(/^\uFEFF/, "");
+    return new TextDecoder(label, { fatal: true }).decode(bytes, { stream }).replace(/^\uFEFF/, "");
   } catch {
     return null;
   }
 }
 
 function hasIso2022JpEscape(bytes: Uint8Array): boolean {
-  const limit = Math.min(bytes.byteLength - 2, 65_536);
-  for (let i = 0; i < limit; i++) {
+  for (let i = 0; i < bytes.byteLength - 2; i++) {
     if (bytes[i] !== 0x1b) continue;
     const b1 = bytes[i + 1];
     const b2 = bytes[i + 2];
@@ -112,16 +111,16 @@ function hasIso2022JpEscape(bytes: Uint8Array): boolean {
   return false;
 }
 
-function alignSampleToNewline(body: Uint8Array, maxBytes: number): Uint8Array {
-  if (body.byteLength <= maxBytes) return body;
+function alignSampleToNewline(body: Uint8Array, maxBytes: number): { sample: Uint8Array; truncated: boolean } {
+  if (body.byteLength <= maxBytes) return { sample: body, truncated: false };
   const slice = body.subarray(0, maxBytes);
-  // Trim to the last LF so multi-byte sequences aren't split across the 64 KiB boundary
+  // Trim to the last LF when available so chardet sees complete lines
   for (let i = slice.byteLength - 1; i >= Math.max(0, slice.byteLength - 256); i--) {
     if (slice[i] === 0x0a) {
-      return slice.subarray(0, i + 1);
+      return { sample: slice.subarray(0, i + 1), truncated: true };
     }
   }
-  return slice.subarray(0, Math.max(0, slice.byteLength - 4));
+  return { sample: slice, truncated: true };
 }
 
 /**
@@ -171,7 +170,7 @@ export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string)
 
   // 4. `chardet` statistical analysis FIRST (bounded to first 64 KB)
   if (body.byteLength >= 24) {
-    const sample = alignSampleToNewline(body, 65_536);
+    const { sample, truncated } = alignSampleToNewline(body, 65_536);
     const rawCandidates = chardet.analyse(sample);
     const deduped = new Map<string, number>();
     for (const c of rawCandidates) {
@@ -193,7 +192,7 @@ export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string)
         const hintEntry = ranked.find((r) => r.label === hintLabel);
         const closeTie = hintEntry !== undefined && top.confidence - hintEntry.confidence <= 15;
         if (closeTie || top.confidence < 35) {
-          if (tryFatalDecode(sample, hintLabel) !== null) {
+          if (tryFatalDecode(sample, hintLabel, truncated) !== null) {
             const hintDecoded = tryFatalDecode(body, hintLabel);
             if (hintDecoded !== null) return hintDecoded;
           }
@@ -202,8 +201,8 @@ export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string)
 
       for (const candidate of ranked) {
         if (candidate.confidence < 35 && candidate.label !== "gb18030") continue;
-        // Validate on the bounded sample before allocating a full-body decode
-        if (tryFatalDecode(sample, candidate.label) === null) continue;
+        // Validate on the bounded sample (`stream: true` when truncated tolerates a split trailing char)
+        if (tryFatalDecode(sample, candidate.label, truncated) === null) continue;
         const decoded = tryFatalDecode(body, candidate.label);
         if (decoded !== null) return decoded;
       }

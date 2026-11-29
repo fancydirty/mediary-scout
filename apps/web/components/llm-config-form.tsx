@@ -283,6 +283,8 @@ export function LlmConfigForm({
   const invalidateInFlightRequests = () => {
     discoverGenRef.current += 1;
     probeGenRef.current += 1;
+    setDiscovering(false);
+    setProbing(false);
   };
 
   const selectProvider = (preset: LlmProviderPreset) => {
@@ -510,11 +512,11 @@ export function LlmConfigForm({
             ) : null}
           </div>
         </div>
-        <div className="relative flex items-center">
+        <div className="relative flex w-full items-center">
           <input
             ref={apiKeyInputRef}
             type={showApiKey ? "text" : "password"}
-            className="setting-control !pr-9"
+            className="setting-control w-full !pr-10"
             value={apiKey}
             onChange={(event) => {
               probeGenRef.current += 1;
@@ -530,7 +532,7 @@ export function LlmConfigForm({
             type="button"
             aria-label={showApiKey ? "隐藏 API Key" : "显示 API Key"}
             onClick={() => setShowApiKey((v) => !v)}
-            className="absolute right-2.5 flex h-6 w-6 cursor-pointer items-center justify-center rounded text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
+            className="absolute right-3 flex h-6 w-6 cursor-pointer items-center justify-center rounded text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
           >
             {showApiKey ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
           </button>
@@ -556,7 +558,7 @@ export function LlmConfigForm({
           </button>
         </div>
 
-        <div className="relative">
+        <div className="relative w-full">
           <input
             type="text"
             role="combobox"
@@ -565,7 +567,7 @@ export function LlmConfigForm({
             aria-activedescendant={activeOptionId}
             aria-autocomplete="list"
             aria-label="LLM Model ID"
-            className="setting-control !pr-8"
+            className="setting-control w-full !pr-10"
             value={modelId}
             onFocus={() => {
               setModelFilter("");
@@ -613,7 +615,7 @@ export function LlmConfigForm({
               setModelFilter("");
               setComboOpen((v) => !v);
             }}
-            className="absolute top-1/2 right-2.5 flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
+            className="absolute top-1/2 right-3 flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
           >
             <ChevronDown size={14} aria-hidden="true" />
           </button>
@@ -698,11 +700,11 @@ export function LlmConfigForm({
             <span>接口地址：{baseURL || activePreset.baseURL}（默认官方 · 点此自定义中转）</span>
           </button>
         ) : (
-          <div>
+          <div className="flex w-full flex-col gap-1.5">
             <label className="push-label">接口地址（Base URL）</label>
             <input
               type="text"
-              className="setting-control"
+              className="setting-control w-full"
               value={baseURL}
               onChange={(event) => {
                 const val = event.target.value;

@@ -252,6 +252,54 @@ function runMusePersistenceSuite(name: string, createRepo: () => MuseRepo) {
       await repo.deleteUserMemory("acct_default", "taste:no_horror");
       expect((await repo.listUserMemories("acct_default")).map((m) => m.key)).toEqual(["language:sub"]);
     });
+
+    it("compareAndUpsertMuseThread rejects stale compaction atomically after clearMuseMessages bumps thread epoch", async () => {
+      const repo = createRepo();
+      await repo.appendMuseMessage({
+        id: "m_before_clear",
+        accountId: "acct_epoch",
+        role: "user",
+        partsJson: JSON.stringify([{ type: "text", text: "旧消息" }]),
+        channel: "web",
+        createdAt: "2026-11-30T10:00:00.000Z",
+      });
+      const epochBefore = await repo.getAccountSetting("acct_epoch", "muse:thread_epoch");
+      // User clears history before first compaction finishes
+      await repo.clearMuseMessages("acct_epoch");
+
+      // Stale first-time compaction MUST be rejected even though muse_threads row is absent!
+      const staleWon = await repo.compareAndUpsertMuseThread(
+        {
+          accountId: "acct_epoch",
+          summary: "不应复活的旧摘要",
+          compactedThroughId: "m_before_clear",
+          compactedThroughCreatedAt: "2026-11-30T10:00:00.000Z",
+          compactedCount: 1,
+          updatedAt: "2026-11-30T10:01:00.000Z",
+        },
+        null,
+        epochBefore,
+      );
+      expect(staleWon).toBe(false);
+      expect(await repo.getMuseThread("acct_epoch")).toBeNull();
+
+      // Fresh compaction with current epoch succeeds cleanly
+      const epochAfter = await repo.getAccountSetting("acct_epoch", "muse:thread_epoch");
+      const freshWon = await repo.compareAndUpsertMuseThread(
+        {
+          accountId: "acct_epoch",
+          summary: "清空后的新摘要",
+          compactedThroughId: "m_after_clear",
+          compactedThroughCreatedAt: "2026-11-30T10:05:00.000Z",
+          compactedCount: 1,
+          updatedAt: "2026-11-30T10:06:00.000Z",
+        },
+        null,
+        epochAfter,
+      );
+      expect(freshWon).toBe(true);
+      expect((await repo.getMuseThread("acct_epoch"))?.summary).toBe("清空后的新摘要");
+    });
   });
 }
 

@@ -603,11 +603,15 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
    * Atomically compare-and-upsert a rolling Muse thread summary/cursor.
    * When `expectedCompactedThroughId === null`, inserts ONLY if no row exists; otherwise
    * updates ONLY if the stored `compacted_through_id` matches `expectedCompactedThroughId`.
+   * When `expectedEpoch` is provided, also verifies the account's `muse:thread_epoch`
+   * inside the same atomic transaction/lock as `clearMuseMessages` so a concurrent clear
+   * can NEVER have its deleted summary resurrected.
    * Returns `true` iff this caller won the transition.
    */
   compareAndUpsertMuseThread?(
     entry: MuseThreadRecord,
     expectedCompactedThroughId: string | null,
+    expectedEpoch?: string | null,
   ): Promise<boolean>;
   /** Upsert a declarative living Space keyed by `(accountId, slug)`. */
   upsertMuseSpace?(entry: MuseSpaceRecord): Promise<void>;
@@ -1402,8 +1406,14 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       if (msg.accountId === accountId) this.museMessages.delete(id);
     }
     this.museThreads.delete(accountId);
-    const prevEpoch = Number(await this.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY)) || 0;
-    await this.setAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY, String(prevEpoch + 1));
+    // Synchronous update so overlapping clears NEVER read the same epoch across an await.
+    let bucket = this.accountSettings.get(accountId);
+    if (!bucket) {
+      bucket = new Map<string, string>();
+      this.accountSettings.set(accountId, bucket);
+    }
+    const prevEpoch = Number(bucket.get(MUSE_THREAD_EPOCH_SETTING_KEY)) || 0;
+    bucket.set(MUSE_THREAD_EPOCH_SETTING_KEY, String(prevEpoch + 1));
   }
 
   async getMuseThread(accountId: string): Promise<MuseThreadRecord | null> {
@@ -1418,7 +1428,14 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   async compareAndUpsertMuseThread(
     entry: MuseThreadRecord,
     expectedCompactedThroughId: string | null,
+    expectedEpoch?: string | null,
   ): Promise<boolean> {
+    if (expectedEpoch !== undefined) {
+      const currentRaw = this.accountSettings.get(entry.accountId)?.get(MUSE_THREAD_EPOCH_SETTING_KEY) ?? null;
+      const normCurrent = currentRaw && currentRaw !== "0" ? currentRaw : "0";
+      const normExpected = expectedEpoch && expectedEpoch !== "0" ? expectedEpoch : "0";
+      if (normCurrent !== normExpected) return false;
+    }
     const existing = this.museThreads.get(entry.accountId) ?? null;
     if (expectedCompactedThroughId === null) {
       if (existing !== null) return false;

@@ -124,7 +124,13 @@ export function SettingsTabs(props: {
 
   return (
     <div className="m2-settings-grid">
-      <div className="m2-settings-rail" role="tablist" aria-label="设置分区" onKeyDown={onTablistKeyDown}>
+      <div
+        className="m2-settings-rail"
+        role="tablist"
+        aria-orientation="vertical"
+        aria-label="设置分区"
+        onKeyDown={onTablistKeyDown}
+      >
         {visibleTabs.map((tab) => (
           <button
             key={tab.id}

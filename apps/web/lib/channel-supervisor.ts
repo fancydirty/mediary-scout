@@ -46,6 +46,8 @@ export interface ChannelRunnerFactories {
 interface SupervisorState {
   started: boolean;
   generation: number;
+  stopping: boolean;
+  stopPromise: Promise<void> | null;
   handles: Map<string, ManagedChannelHandle>;
   serialLocks: Map<string, Promise<void>>;
   holdWatcher: ReturnType<typeof setInterval> | null;
@@ -60,6 +62,8 @@ function getState(): SupervisorState {
   store[SUPERVISOR_KEY] ??= {
     started: false,
     generation: 0,
+    stopping: false,
+    stopPromise: null,
     handles: new Map(),
     serialLocks: new Map(),
     holdWatcher: null,
@@ -100,7 +104,7 @@ async function startAccountChannelUnlocked(
   expectedGeneration: number,
 ): Promise<void> {
   const state = getState();
-  if (state.generation !== expectedGeneration) return;
+  if (state.stopping || state.generation !== expectedGeneration) return;
   const key = handleKey(accountId, channel);
   const prev = state.handles.get(key);
   if (prev) {
@@ -108,14 +112,14 @@ async function startAccountChannelUnlocked(
     await prev.stop().catch(() => undefined);
   }
 
-  if (state.generation !== expectedGeneration || isDemoMode() || isUpdateHoldActive(Date.now())) {
+  if (state.stopping || state.generation !== expectedGeneration || isDemoMode() || isUpdateHoldActive(Date.now())) {
     return;
   }
 
   if (channel === "telegram" && state.testFactories?.createTelegram) {
     const custom = await state.testFactories.createTelegram(accountId);
     if (custom) {
-      if (state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) {
+      if (state.stopping || state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) {
         await custom.stop().catch(() => undefined);
         return;
       }
@@ -126,7 +130,7 @@ async function startAccountChannelUnlocked(
   if (channel === "wechat" && state.testFactories?.createWeixin) {
     const custom = await state.testFactories.createWeixin(accountId);
     if (custom) {
-      if (state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) {
+      if (state.stopping || state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) {
         await custom.stop().catch(() => undefined);
         return;
       }
@@ -182,7 +186,7 @@ async function startAccountChannelUnlocked(
       resolvePosterBuffer: resolvePosterImageBuffer,
     });
 
-    if (state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) {
+    if (state.stopping || state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) {
       await bot.stop().catch(() => undefined);
       return;
     }
@@ -193,7 +197,7 @@ async function startAccountChannelUnlocked(
 
   // channel === "wechat"
   const wxCfg = await getWeixinConfig(repo, accountId);
-  if (state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) return;
+  if (state.stopping || state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) return;
   if (!wxCfg.enabled || !wxCfg.credentials) {
     await setWeixinStatus(repo, accountId, { state: "stopped" }).catch(() => undefined);
     return;
@@ -214,7 +218,7 @@ async function startAccountChannelUnlocked(
     resolvePosterBuffer: resolvePosterImageBuffer,
   });
 
-  if (state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) {
+  if (state.stopping || state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) {
     await wxBot.stop().catch(() => undefined);
     return;
   }
@@ -224,10 +228,16 @@ async function startAccountChannelUnlocked(
 
 /**
  * Serialized reload for a single `(accountId, channel)` pair:
- * strictly awaits the old instance's `stop()` BEFORE spawning the new poller.
+ * strictly awaits any in-flight `stopAllChannels()` shutdown barrier and the old instance's
+ * `stop()` BEFORE capturing generation or spawning the new poller.
  */
 export async function reloadChannel(accountId: string, channel: ExternalChannelKind): Promise<void> {
   const state = getState();
+  // Reject reload attempts racing directly with an active shutdown drain!
+  if (state.stopping || state.stopPromise) {
+    await state.stopPromise?.catch(() => undefined);
+    return;
+  }
   const capturedGen = state.generation;
   const key = handleKey(accountId, channel);
   const prevLock = state.serialLocks.get(key) ?? Promise.resolve();
@@ -246,22 +256,39 @@ export async function reloadChannel(accountId: string, channel: ExternalChannelK
 
 export async function stopAllChannels(): Promise<void> {
   const state = getState();
-  // Bump generation barrier first so any queued `reloadChannel()` aborts cleanly instead of spawning after stop
+  if (state.stopPromise) {
+    await state.stopPromise;
+    return;
+  }
+  state.stopping = true;
   state.generation += 1;
-  const entries = [...state.handles.entries()];
-  state.handles.clear();
-  await Promise.allSettled(entries.map(([, h]) => h.stop()));
 
-  // Drain any queued reload chains that were already in flight, then sweep any handle created during race
-  const pendingLocks = [...state.serialLocks.values()];
-  if (pendingLocks.length > 0) {
-    await Promise.allSettled(pendingLocks);
-  }
-  if (state.handles.size > 0) {
-    const stragglers = [...state.handles.entries()];
-    state.handles.clear();
-    await Promise.allSettled(stragglers.map(([, h]) => h.stop()));
-  }
+  const runStop = (async () => {
+    try {
+      const entries = [...state.handles.entries()];
+      state.handles.clear();
+      await Promise.allSettled(entries.map(([, h]) => h.stop()));
+
+      // Drain any queued reload chains that were already in flight, then sweep any handle created during race
+      while (state.serialLocks.size > 0 || state.handles.size > 0) {
+        const pendingLocks = [...state.serialLocks.values()];
+        if (pendingLocks.length > 0) {
+          await Promise.allSettled(pendingLocks);
+        }
+        if (state.handles.size > 0) {
+          const stragglers = [...state.handles.entries()];
+          state.handles.clear();
+          await Promise.allSettled(stragglers.map(([, h]) => h.stop()));
+        }
+      }
+    } finally {
+      state.stopping = false;
+      state.stopPromise = null;
+    }
+  })();
+
+  state.stopPromise = runStop;
+  await runStop;
 }
 
 /** Check update hold once and stop all active channel pollers if a swap is pending. */

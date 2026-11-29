@@ -116,8 +116,7 @@ if (!gotLock) {
 
     void (async () => {
       try {
-        // 1. Flush final mpv playback progress & gracefully exit mpv WHILE serverProc is still alive!
-        // Flush budget (4.5s) exceeds onProgress fetch timeout (3.5s) so final position is never cut off.
+        // 1. Allow the best-effort final progress sync extra time before beginning mpv teardown.
         await mpvManager.stop({ flushTimeoutMs: 4_500 });
       } finally {
         clearTimeout(failsafe);
@@ -168,8 +167,11 @@ function filterAllowedMpvHeaders(raw: unknown): Record<string, string> | undefin
     if (typeof k !== "string" || typeof v !== "string") continue;
     const lower = k.trim().toLowerCase();
     if (!ALLOWED_MPV_HEADER_NAMES.has(lower)) continue;
-    const cleanVal = v.replace(/[\r\n]/g, "").trim();
+    // Reject CR/LF/NUL and commas so neither mpv CLI list syntax nor header smuggling can inject extra fields
+    if (/[\r\n\u0000,]/.test(k) || /[\r\n\u0000,]/.test(v)) continue;
+    const cleanVal = v.trim();
     if (!cleanVal || cleanVal.length > 512) continue;
+    if ((lower === "referer" || lower === "origin") && !isAllowedMpvMediaUrl(cleanVal)) continue;
     out[k.trim()] = cleanVal;
     count += 1;
     if (count >= 8) break;

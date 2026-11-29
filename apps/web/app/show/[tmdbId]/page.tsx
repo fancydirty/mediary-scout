@@ -79,7 +79,7 @@ export default function ShowPage({
     <Suspense
       fallback={
         <ShowShell active="none">
-          <HubSkeleton backLabel="返回" backHref="/" />
+          <HubSkeleton backLabel="返回" backHref="/?tab=search" />
         </ShowShell>
       }
     >
@@ -101,7 +101,7 @@ function ShowShell({
   return (
     <CinemaShell active={active === "library" || active === "search" ? "library" : "none"} storageId={activeStorageId}>
       <div className="m2-container">
-        <div className="main product-main product-main-hub" style={{ padding: 0, background: "transparent" }}>
+        <div className="main product-main product-main-hub !bg-transparent !p-0">
           {children}
         </div>
       </div>

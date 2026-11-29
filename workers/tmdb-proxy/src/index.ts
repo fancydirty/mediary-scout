@@ -32,7 +32,9 @@ export default {
     env: Env,
     ctx?: { waitUntil(p: Promise<unknown>): void },
   ): Promise<Response> {
-    if (!env.TMDB_READ_TOKEN) {
+    const pathname = new URL(request.url).pathname;
+    const isModelsRoute = pathname === "/models" || pathname === "/models/";
+    if (!env.TMDB_READ_TOKEN && !isModelsRoute) {
       return new Response("Proxy misconfigured: missing TMDB_READ_TOKEN secret", { status: 500 });
     }
     const extraTokens = parseExtraTokens(env.TMDB_READ_TOKENS);
@@ -40,7 +42,7 @@ export default {
     return handleTmdbProxy({
       request,
       kv: env.TMDB_CACHE,
-      token: env.TMDB_READ_TOKEN,
+      token: env.TMDB_READ_TOKEN ?? "",
       ...(extraTokens.length > 0 ? { extraTokens } : {}),
       ...(edgeCache ? { edgeCache } : {}),
       ...(ctx ? { waitUntil: (p) => ctx.waitUntil(p) } : {}),

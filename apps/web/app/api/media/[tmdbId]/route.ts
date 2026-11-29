@@ -109,12 +109,12 @@ export async function GET(
     const posSec = row.positionTicks / PLAYBACK_TICKS_PER_SECOND;
     const durSec = row.durationTicks / PLAYBACK_TICKS_PER_SECOND;
     const hasResume = !row.played && isMeaningfulResumePosition(posSec, durSec);
-    const percent =
-      row.played
-        ? 100
-        : hasResume && row.durationTicks > 0
-          ? Math.min(99, Math.max(1, Math.round((row.positionTicks / row.durationTicks) * 100)))
-          : 0;
+    let percent = 0;
+    if (row.played) {
+      percent = 100;
+    } else if (hasResume && row.durationTicks > 0) {
+      percent = Math.min(99, Math.max(1, Math.round((row.positionTicks / row.durationTicks) * 100)));
+    }
     const remainingMinutes =
       hasResume && row.durationTicks > row.positionTicks
         ? Math.max(1, Math.round((row.durationTicks - row.positionTicks) / (PLAYBACK_TICKS_PER_SECOND * 60)))
@@ -152,7 +152,7 @@ export async function GET(
 
 function normalizeSubtitleScopeKey(seasonNumber: number, episodeCode: string): string {
   const cleaned = episodeCode.trim().toUpperCase();
-  const epMatch = /(?:S\d{1,3})?E(\d{1,4})/i.exec(cleaned);
+  const epMatch = /^(?:S\d{1,3})?E(\d{1,4})$/i.exec(cleaned);
   const normCode = epMatch ? `E${String(Number(epMatch[1])).padStart(2, "0")}` : cleaned;
   return `${seasonNumber}:${normCode}`;
 }

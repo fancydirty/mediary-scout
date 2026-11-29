@@ -414,11 +414,18 @@ function resolveSafeUserMessageId(
     return existing.role === "user" ? cleaned : `${prefix}${generateUserMessageId().replace(/^muse_u_/, "")}`;
   }
   // Always scope client-supplied IDs by account hash so two accounts can NEVER collide
-  // on the global `muse_messages.id` primary key.
+  // on the global `muse_messages.id` primary key; append a deterministic hash suffix when
+  // shortening long IDs so distinct client IDs sharing a 64-char prefix never collide either.
   if (cleaned.startsWith(prefix)) {
-    return cleaned.slice(0, 96);
+    if (cleaned.length <= 96) return cleaned;
+    const suffixHash = createHash("sha256").update(cleaned).digest("hex").slice(0, 12);
+    return `${cleaned.slice(0, 83)}_${suffixHash}`;
   }
-  return `${prefix}${cleaned.slice(0, 64)}`;
+  if (cleaned.length <= 64) {
+    return `${prefix}${cleaned}`;
+  }
+  const suffixHash = createHash("sha256").update(cleaned).digest("hex").slice(0, 12);
+  return `${prefix}${cleaned.slice(0, 51)}_${suffixHash}`;
 }
 
 function hasMeaningfulAssistantParts(parts: readonly unknown[] | undefined): boolean {
@@ -598,17 +605,23 @@ export async function POST(request: NextRequest) {
     isApprovalContinuation = true;
 
     // Immediately persist the user's approval decision so even if the LLM stream fails mid-turn,
-    // the card never reverts to a stale clickable pending state.
+    // the card never reverts to a stale clickable pending state. Release claims if persistence rejects!
     const settledAssistant = canonicalMessages[canonicalMessages.length - 1]!;
     if (repo.appendMuseMessage) {
-      await repo.appendMuseMessage({
-        id: settledAssistant.id,
-        accountId,
-        role: "assistant",
-        partsJson: JSON.stringify(settledAssistant.parts ?? []),
-        channel: settledAssistant.metadata?.channel ?? "web",
-        createdAt: settledAssistant.metadata?.createdAt ?? new Date().toISOString(),
-      });
+      try {
+        await repo.appendMuseMessage({
+          id: settledAssistant.id,
+          accountId,
+          role: "assistant",
+          partsJson: JSON.stringify(settledAssistant.parts ?? []),
+          channel: settledAssistant.metadata?.channel ?? "web",
+          createdAt: settledAssistant.metadata?.createdAt ?? new Date().toISOString(),
+        });
+      } catch (err) {
+        for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
+        claimedApprovalKeys = [];
+        throw err;
+      }
     }
   } else {
     // New user turn (either incremental `body.message` or trailing `user` message in `body.messages`)
@@ -647,64 +660,65 @@ export async function POST(request: NextRequest) {
     }
   }
 
-  const systemPrompt = buildMuseSystemPrompt({
-    memories,
-    existingSpaces,
-    threadState,
-  });
-
-  const tools = createMuseTools({
-    repo,
-    accountId,
-    scope,
-    storageId,
-    llmCfg,
-    requireApproval: true,
-  });
-
-  // Working-context slice: strictly post-compaction window capped at MUSE_RECENT_WINDOW_MESSAGES
-  // and aligned to a `user` turn boundary so we never start mid-tool-turn.
-  let workingSlice =
-    canonicalMessages.length > MUSE_RECENT_WINDOW_MESSAGES
-      ? canonicalMessages.slice(-MUSE_RECENT_WINDOW_MESSAGES)
-      : [...canonicalMessages];
-  const firstUserIdx = workingSlice.findIndex((m) => m.role === "user");
-  if (firstUserIdx > 0) {
-    workingSlice = workingSlice.slice(firstUserIdx);
-  }
-
-  // Per-message fault-tolerant validation: one malformed or legacy row never disables
-  // validation for the rest of the thread or bricks the conversation.
-  const validatedMessages: MuseUIMessage[] = [];
-  for (const msg of workingSlice) {
-    const strictRes = await safeValidateUIMessages<MuseUIMessage>({
-      messages: [msg],
-      metadataSchema: MuseMessageMetadataSchema,
-      tools: tools as never,
-    });
-    if (strictRes.success && strictRes.data.length > 0) {
-      validatedMessages.push(strictRes.data[0]!);
-      continue;
-    }
-    // Legacy rows (e.g., pre-v6 `requestUserConfirmation`) may not match current tools;
-    // keep them only if they still pass base UIMessage + metadata structural validation.
-    const structuralRes = await safeValidateUIMessages<MuseUIMessage>({
-      messages: [msg],
-      metadataSchema: MuseMessageMetadataSchema,
-    });
-    if (structuralRes.success && structuralRes.data.length > 0) {
-      validatedMessages.push(structuralRes.data[0]!);
-    }
-  }
-
-  if (validatedMessages.length === 0) {
-    for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
-    return NextResponse.json({ error: "当前没有有效的对话上下文" }, { status: 400 });
-  }
-
   const startedAtIso = new Date().toISOString();
   let observedInputTokens: number | undefined;
   try {
+    const systemPrompt = buildMuseSystemPrompt({
+      memories,
+      existingSpaces,
+      threadState,
+    });
+
+    const tools = createMuseTools({
+      repo,
+      accountId,
+      scope,
+      storageId,
+      llmCfg,
+      requireApproval: true,
+    });
+
+    // Working-context slice: strictly post-compaction window capped at MUSE_RECENT_WINDOW_MESSAGES
+    // and aligned to a `user` turn boundary so we never start mid-tool-turn.
+    let workingSlice =
+      canonicalMessages.length > MUSE_RECENT_WINDOW_MESSAGES
+        ? canonicalMessages.slice(-MUSE_RECENT_WINDOW_MESSAGES)
+        : [...canonicalMessages];
+    const firstUserIdx = workingSlice.findIndex((m) => m.role === "user");
+    if (firstUserIdx > 0) {
+      workingSlice = workingSlice.slice(firstUserIdx);
+    }
+
+    // Per-message fault-tolerant validation: one malformed or legacy row never disables
+    // validation for the rest of the thread or bricks the conversation.
+    const validatedMessages: MuseUIMessage[] = [];
+    for (const msg of workingSlice) {
+      const strictRes = await safeValidateUIMessages<MuseUIMessage>({
+        messages: [msg],
+        metadataSchema: MuseMessageMetadataSchema,
+        tools: tools as never,
+      });
+      if (strictRes.success && strictRes.data.length > 0) {
+        validatedMessages.push(strictRes.data[0]!);
+        continue;
+      }
+      // Legacy rows (e.g., pre-v6 `requestUserConfirmation`) may not match current tools;
+      // keep them only if they still pass base UIMessage + metadata structural validation.
+      const structuralRes = await safeValidateUIMessages<MuseUIMessage>({
+        messages: [msg],
+        metadataSchema: MuseMessageMetadataSchema,
+      });
+      if (structuralRes.success && structuralRes.data.length > 0) {
+        validatedMessages.push(structuralRes.data[0]!);
+      }
+    }
+
+    if (validatedMessages.length === 0) {
+      for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
+      claimedApprovalKeys = [];
+      return NextResponse.json({ error: "当前没有有效的对话上下文" }, { status: 400 });
+    }
+
     // Close `ai@6.0.201` bug where `ignoreIncompleteToolCalls` forgets `approval-requested`
     // and orphaned historical `approval-responded` tool parts.
     const sanitizedForModel = sanitizePendingToolsForModel(validatedMessages, {

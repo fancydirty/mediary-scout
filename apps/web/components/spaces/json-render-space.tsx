@@ -1259,9 +1259,15 @@ export function createSpaceActionHandlers(refs: {
             reason: `请优先补齐《${title}》当前缺失的已播剧集`,
             ...(d.storageId ? { storageId: d.storageId } : {}),
           });
-          d.showToast(fillRes.message || `已为《${title}》发起缺集补齐任务`);
-          d.refreshActivity();
-          d.router.refresh();
+          d.showToast(
+            fillRes.ok
+              ? fillRes.message || `已为《${title}》发起缺集补齐任务`
+              : fillRes.message || "发起缺集补齐失败",
+          );
+          if (fillRes.ok) {
+            d.refreshActivity();
+            d.router.refresh();
+          }
           return;
         }
         const movieRes = await queueSpaceFillAction({
@@ -1271,9 +1277,13 @@ export function createSpaceActionHandlers(refs: {
           title,
           ...(d.storageId ? { storageId: d.storageId } : {}),
         });
-        d.showToast(movieRes.message || "已发起获取");
-        d.refreshActivity();
-        d.router.refresh();
+        d.showToast(
+          movieRes.ok ? movieRes.message || "已发起获取" : movieRes.message || "发起获取失败",
+        );
+        if (movieRes.ok) {
+          d.refreshActivity();
+          d.router.refresh();
+        }
       } catch {
         d.showToast("发起补齐失败，请稍后重试");
       }

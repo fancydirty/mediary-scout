@@ -1,3 +1,4 @@
+import type { ChannelMediaChoice } from "@media-track/workflow";
 import type { UIMessage } from "ai";
 import { z } from "zod";
 
@@ -7,17 +8,7 @@ export type MuseActionType =
   | "replace_source"
   | "fetch_subtitles";
 
-export interface MuseChoiceCardItem {
-  tmdbId: number;
-  mediaType: "movie" | "tv";
-  title: string;
-  year: number;
-  posterPath: string | null;
-  subtitle: string;
-  meta: string;
-  inLibrary: boolean;
-  candidateId?: string | undefined;
-}
+export type MuseChoiceCardItem = ChannelMediaChoice;
 
 export interface MuseChoiceCardPayload {
   question: string;

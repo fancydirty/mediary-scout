@@ -56,7 +56,9 @@ export async function GET(request: NextRequest) {
   const q = (request.nextUrl.searchParams.get("q") ?? "").trim();
   const rawW = request.nextUrl.searchParams.get("w")?.trim() || undefined;
   const workspace = await resolveGlobalWorkspace(rawW);
-  const storageId = workspace.activeStorageId ?? undefined;
+  // Preserve explicit primary-drive `?w=<id>` via `connectedStorageId`, while omitted `?w`
+  // leaves `connectedStorageId === null` -> `undefined` -> unified cross-drive scope.
+  const storageId = workspace.connectedStorageId ?? undefined;
 
   const [wall, inProgress] = await Promise.all([
     getLibraryWall(storageId),

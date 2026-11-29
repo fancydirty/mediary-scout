@@ -2314,10 +2314,11 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       channel: string;
       created_at: string;
     };
+    const validPredicate = "role IN ('user', 'assistant') AND channel IN ('web', 'telegram', 'wechat')";
     const result = options?.after
       ? await this.pool.query<Row>(
           "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
-            "WHERE account_id = $1 AND (created_at > $2 OR (created_at = $2 AND id > $3)) " +
+            `WHERE account_id = $1 AND ${validPredicate} AND (created_at > $2 OR (created_at = $2 AND id > $3)) ` +
             "ORDER BY created_at ASC, id ASC LIMIT $4",
           [accountId, options.after.createdAt, options.after.id, limit],
         )
@@ -2325,7 +2326,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         ? await this.pool.query<Row>(
             "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
               "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
-              "WHERE account_id = $1 AND (created_at < $2 OR (created_at = $2 AND id < $3)) " +
+              `WHERE account_id = $1 AND ${validPredicate} AND (created_at < $2 OR (created_at = $2 AND id < $3)) ` +
               "ORDER BY created_at DESC, id DESC LIMIT $4" +
               ") sub ORDER BY created_at ASC, id ASC",
             [accountId, options.before.createdAt, options.before.id, limit],
@@ -2333,7 +2334,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         : await this.pool.query<Row>(
             "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
               "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
-              "WHERE account_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2" +
+              `WHERE account_id = $1 AND ${validPredicate} ORDER BY created_at DESC, id DESC LIMIT $2` +
               ") sub ORDER BY created_at ASC, id ASC",
             [accountId, limit],
           );
@@ -2364,16 +2365,22 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   async clearMuseMessages(accountId: string): Promise<void> {
     await this.ensureSchema();
     await this.withTransaction(async (client) => {
-      await client.query("DELETE FROM muse_messages WHERE account_id = $1", [accountId]);
-      await client.query("DELETE FROM muse_threads WHERE account_id = $1", [accountId]);
+      // Ensure the per-account epoch row exists BEFORE FOR UPDATE so concurrent first-time
+      // clears and compactions serialize on the exact same locked row.
+      await client.query(
+        "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, '0') " +
+          "ON CONFLICT (account_id, key) DO NOTHING",
+        [accountId, MUSE_THREAD_EPOCH_SETTING_KEY],
+      );
       const row = await client.query<{ value: string }>(
         "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2 FOR UPDATE",
         [accountId, MUSE_THREAD_EPOCH_SETTING_KEY],
       );
+      await client.query("DELETE FROM muse_messages WHERE account_id = $1", [accountId]);
+      await client.query("DELETE FROM muse_threads WHERE account_id = $1", [accountId]);
       const nextEpoch = String((Number(row.rows[0]?.value) || 0) + 1);
       await client.query(
-        "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
-          "ON CONFLICT (account_id, key) DO UPDATE SET value = EXCLUDED.value",
+        "UPDATE account_settings SET value = $3 WHERE account_id = $1 AND key = $2",
         [accountId, MUSE_THREAD_EPOCH_SETTING_KEY, nextEpoch],
       );
     });
@@ -2431,39 +2438,57 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   async compareAndUpsertMuseThread(
     entry: MuseThreadRecord,
     expectedCompactedThroughId: string | null,
+    expectedEpoch?: string | null,
   ): Promise<boolean> {
     await this.ensureSchema();
-    if (expectedCompactedThroughId === null) {
-      const res = await this.pool.query(
-        "INSERT INTO muse_threads (account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at) " +
-          "VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (account_id) DO NOTHING",
+    return this.withTransaction(async (client) => {
+      if (expectedEpoch !== undefined) {
+        await client.query(
+          "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, '0') " +
+            "ON CONFLICT (account_id, key) DO NOTHING",
+          [entry.accountId, MUSE_THREAD_EPOCH_SETTING_KEY],
+        );
+        const epochRow = await client.query<{ value: string }>(
+          "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2 FOR UPDATE",
+          [entry.accountId, MUSE_THREAD_EPOCH_SETTING_KEY],
+        );
+        const currentRaw = epochRow.rows[0]?.value ?? null;
+        const normCurrent = currentRaw && currentRaw !== "0" ? currentRaw : "0";
+        const normExpected = expectedEpoch && expectedEpoch !== "0" ? expectedEpoch : "0";
+        if (normCurrent !== normExpected) return false;
+      }
+      if (expectedCompactedThroughId === null) {
+        const res = await client.query(
+          "INSERT INTO muse_threads (account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at) " +
+            "VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (account_id) DO NOTHING",
+          [
+            entry.accountId,
+            entry.summary,
+            entry.compactedThroughId,
+            entry.compactedThroughCreatedAt ?? "",
+            entry.lastPromptTokens ?? 0,
+            entry.compactedCount,
+            entry.updatedAt,
+          ],
+        );
+        return Number(res.rowCount ?? 0) === 1;
+      }
+      const res = await client.query(
+        "UPDATE muse_threads SET summary = $1, compacted_through_id = $2, compacted_through_created_at = $3, last_prompt_tokens = $4, compacted_count = $5, updated_at = $6 " +
+          "WHERE account_id = $7 AND compacted_through_id = $8",
         [
-          entry.accountId,
           entry.summary,
           entry.compactedThroughId,
           entry.compactedThroughCreatedAt ?? "",
           entry.lastPromptTokens ?? 0,
           entry.compactedCount,
           entry.updatedAt,
+          entry.accountId,
+          expectedCompactedThroughId,
         ],
       );
       return Number(res.rowCount ?? 0) === 1;
-    }
-    const res = await this.pool.query(
-      "UPDATE muse_threads SET summary = $1, compacted_through_id = $2, compacted_through_created_at = $3, last_prompt_tokens = $4, compacted_count = $5, updated_at = $6 " +
-        "WHERE account_id = $7 AND compacted_through_id = $8",
-      [
-        entry.summary,
-        entry.compactedThroughId,
-        entry.compactedThroughCreatedAt ?? "",
-        entry.lastPromptTokens ?? 0,
-        entry.compactedCount,
-        entry.updatedAt,
-        entry.accountId,
-        expectedCompactedThroughId,
-      ],
-    );
-    return Number(res.rowCount ?? 0) === 1;
+    });
   }
 
   async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {

@@ -453,12 +453,12 @@ async function runCompactMuseThreadInternal(
           }
         }
       }
-      const candidateSummary =
-        structured && typeof structured.summary === "string" && structured.summary.trim()
-          ? structured.summary.trim()
-          : res.text.trim() && !res.text.trim().startsWith("{")
-            ? res.text.trim()
-            : "";
+      let candidateSummary = "";
+      if (structured && typeof structured.summary === "string" && structured.summary.trim()) {
+        candidateSummary = structured.summary.trim();
+      } else if (res.text.trim() && !res.text.trim().startsWith("{")) {
+        candidateSummary = res.text.trim();
+      }
       // Validate LLM summary length & section structure; reject/rebuild oversized output instead of blind slicing.
       if (candidateSummary && candidateSummary.length <= MUSE_MAX_SUMMARY_CHARS) {
         nextSummary = candidateSummary;
@@ -498,14 +498,17 @@ async function runCompactMuseThreadInternal(
     updatedAt: nowIso,
   };
 
-  // Database-side atomic CAS prevents concurrent multi-instance compaction from overwriting a newer cursor
+  // Database-side atomic CAS validates BOTH cursor and thread epoch inside the same
+  // transaction/lock as `clearMuseMessages`, so neither concurrent compaction nor a
+  // concurrent history clear can ever lose updates or resurrect cleared summaries.
   if (input.repo.compareAndUpsertMuseThread) {
     const won = await input.repo.compareAndUpsertMuseThread(
       updated,
       existing?.compactedThroughId ?? null,
+      epochBefore,
     );
     if (!won) {
-      return (await input.repo.getMuseThread(input.accountId)) ?? existing;
+      return (await input.repo.getMuseThread(input.accountId)) ?? null;
     }
   } else {
     await input.repo.upsertMuseThread(updated);

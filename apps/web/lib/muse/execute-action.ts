@@ -51,7 +51,12 @@ interface CachedExecution {
   expiresAt: number;
 }
 
+type DurableExecutionEntry =
+  | { state: "in_progress"; expiresAt: number }
+  | { state?: "done"; result: MuseActionExecutionResult; expiresAt: number };
+
 const IDEMPOTENCY_TTL_MS = 15 * 60 * 1000;
+const IN_PROGRESS_LEASE_MS = 3 * 60 * 1000;
 const IDEMPOTENCY_MAX_ENTRIES = 500;
 const DURABLE_IDEMPOTENCY_KEY = "muse:executed_tool_calls";
 const DURABLE_MAX_ENTRIES = 80;
@@ -74,61 +79,99 @@ function pruneIdempotencyCache(now: number): void {
   }
 }
 
-async function readDurableIdempotencyHit(
-  accountId: string,
-  toolCallId: string,
-  now: number,
-): Promise<MuseActionExecutionResult | null> {
+function parseDurableDict(raw: string | null): Record<string, DurableExecutionEntry> {
+  if (!raw) return {};
   try {
-    const repo = getWorkflowRepository();
-    const raw = await repo.getAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Record<string, CachedExecution>;
-    if (!parsed || typeof parsed !== "object") return null;
-    const hit = parsed[toolCallId];
-    if (hit && typeof hit.expiresAt === "number" && hit.expiresAt > now && hit.result) {
-      return hit.result;
+    const parsed = JSON.parse(raw) as Record<string, DurableExecutionEntry>;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
     }
   } catch {
     // ignore malformed storage
   }
-  return null;
+  return {};
 }
 
-async function writeDurableIdempotencyHit(
+function pruneDurableDict(
+  dict: Record<string, DurableExecutionEntry>,
+  now: number,
+): Record<string, DurableExecutionEntry> {
+  const next: Record<string, DurableExecutionEntry> = {};
+  for (const [k, v] of Object.entries(dict)) {
+    if (v && typeof v.expiresAt === "number" && v.expiresAt > now) {
+      next[k] = v;
+    }
+  }
+  const keys = Object.keys(next);
+  if (keys.length > DURABLE_MAX_ENTRIES) {
+    keys
+      .sort((a, b) => (next[a]?.expiresAt ?? 0) - (next[b]?.expiresAt ?? 0))
+      .slice(0, keys.length - DURABLE_MAX_ENTRIES)
+      .forEach((k) => delete next[k]);
+  }
+  return next;
+}
+
+/**
+ * Atomically claim `toolCallId` in shared repository storage BEFORE running any side effect.
+ * Prevents two concurrent workers from both executing the same action.
+ */
+async function claimDurableToolCall(
   accountId: string,
   toolCallId: string,
-  result: MuseActionExecutionResult,
+  now: number,
+): Promise<
+  | { kind: "claimed" }
+  | { kind: "done"; result: MuseActionExecutionResult }
+  | { kind: "in_progress" }
+> {
+  try {
+    const repo = getWorkflowRepository();
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const raw = await repo.getAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY);
+      const dict = parseDurableDict(raw);
+      const existing = dict[toolCallId];
+      if (existing && typeof existing.expiresAt === "number" && existing.expiresAt > now) {
+        if (existing.state === "in_progress") {
+          return { kind: "in_progress" };
+        }
+        if ("result" in existing && existing.result) {
+          return { kind: "done", result: existing.result };
+        }
+      }
+      const next = pruneDurableDict(dict, now);
+      next[toolCallId] = { state: "in_progress", expiresAt: now + IN_PROGRESS_LEASE_MS };
+      const serialized = JSON.stringify(next);
+      const won = await repo.compareAndSetAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY, raw, serialized);
+      if (won) return { kind: "claimed" };
+    }
+  } catch {
+    // If durable CAS itself is unavailable, fall through to in-process guard
+  }
+  return { kind: "claimed" };
+}
+
+async function settleDurableToolCall(
+  accountId: string,
+  toolCallId: string,
+  outcome: { kind: "done"; result: MuseActionExecutionResult } | { kind: "release" },
   now: number,
 ): Promise<void> {
   try {
     const repo = getWorkflowRepository();
-    for (let attempt = 0; attempt < 4; attempt++) {
+    for (let attempt = 0; attempt < 6; attempt++) {
       const raw = await repo.getAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY);
-      let dict: Record<string, CachedExecution> = {};
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw) as Record<string, CachedExecution>;
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            dict = parsed;
-          }
-        } catch {
-          dict = {};
-        }
-      }
-      const next: Record<string, CachedExecution> = {};
-      for (const [k, v] of Object.entries(dict)) {
-        if (v && typeof v.expiresAt === "number" && v.expiresAt > now) {
-          next[k] = v;
-        }
-      }
-      next[toolCallId] = { result, expiresAt: now + IDEMPOTENCY_TTL_MS };
-      const keys = Object.keys(next);
-      if (keys.length > DURABLE_MAX_ENTRIES) {
-        keys
-          .sort((a, b) => (next[a]?.expiresAt ?? 0) - (next[b]?.expiresAt ?? 0))
-          .slice(0, keys.length - DURABLE_MAX_ENTRIES)
-          .forEach((k) => delete next[k]);
+      const next = pruneDurableDict(parseDurableDict(raw), now);
+      if (outcome.kind === "done") {
+        next[toolCallId] = {
+          state: "done",
+          result: outcome.result,
+          expiresAt: now + IDEMPOTENCY_TTL_MS,
+        };
+      } else {
+        const cur = next[toolCallId];
+        if (!cur || cur.state !== "in_progress") return;
+        delete next[toolCallId];
       }
       const serialized = JSON.stringify(next);
       if (serialized === raw) return;
@@ -136,7 +179,7 @@ async function writeDurableIdempotencyHit(
       if (won) return;
     }
   } catch {
-    // best-effort durable cache; in-memory cache still protects the current process
+    // best-effort settle; lease expires automatically if worker crashes
   }
 }
 
@@ -146,7 +189,7 @@ async function writeDurableIdempotencyHit(
  * 2. Verified `POST /api/muse/confirm` and Spaces `queueSpaceFillAction`
  * 3. External channel turns (Telegram / WeChat) after user inline approval
  *
- * Keying by `(accountId, toolCallId)` across both in-flight memory and repository-backed CAS
+ * Keying by `(accountId, toolCallId)` with pre-execution repository CAS reservation
  * guarantees that double-clicks, restarts, or multi-worker retries never enqueue duplicate actions.
  */
 export async function executeMuseAction(params: {
@@ -159,6 +202,7 @@ export async function executeMuseAction(params: {
   const cleanToolCallId = toolCallId?.trim() || null;
   const dedupKey = cleanToolCallId ? `${accountId}:${cleanToolCallId}` : null;
 
+  let durableClaimed = false;
   if (dedupKey && cleanToolCallId) {
     const now = Date.now();
     const cached = completedByKey.get(dedupKey);
@@ -169,11 +213,20 @@ export async function executeMuseAction(params: {
     if (existingFlight) {
       return existingFlight;
     }
-    const durableHit = await readDurableIdempotencyHit(accountId, cleanToolCallId, now);
-    if (durableHit) {
-      completedByKey.set(dedupKey, { result: durableHit, expiresAt: now + IDEMPOTENCY_TTL_MS });
-      return { ...durableHit, deduplicated: true };
+    const claim = await claimDurableToolCall(accountId, cleanToolCallId, now);
+    if (claim.kind === "done") {
+      completedByKey.set(dedupKey, { result: claim.result, expiresAt: now + IDEMPOTENCY_TTL_MS });
+      return { ...claim.result, deduplicated: true };
     }
+    if (claim.kind === "in_progress") {
+      return {
+        ok: false,
+        status: "already_in_progress",
+        httpStatus: 409,
+        message: "该操作正在执行中，请勿重复提交。",
+      };
+    }
+    durableClaimed = true;
   }
 
   const runPromise = performMuseAction(input, accountId, scope);
@@ -183,13 +236,22 @@ export async function executeMuseAction(params: {
 
   try {
     const result = await runPromise;
-    if (dedupKey && cleanToolCallId && result.ok) {
+    if (dedupKey && cleanToolCallId) {
       const now = Date.now();
-      pruneIdempotencyCache(now);
-      completedByKey.set(dedupKey, { result, expiresAt: now + IDEMPOTENCY_TTL_MS });
-      await writeDurableIdempotencyHit(accountId, cleanToolCallId, result, now);
+      if (result.ok) {
+        pruneIdempotencyCache(now);
+        completedByKey.set(dedupKey, { result, expiresAt: now + IDEMPOTENCY_TTL_MS });
+        await settleDurableToolCall(accountId, cleanToolCallId, { kind: "done", result }, now);
+      } else if (durableClaimed) {
+        await settleDurableToolCall(accountId, cleanToolCallId, { kind: "release" }, now);
+      }
     }
     return result;
+  } catch (err) {
+    if (durableClaimed && cleanToolCallId) {
+      await settleDurableToolCall(accountId, cleanToolCallId, { kind: "release" }, Date.now());
+    }
+    throw err;
   } finally {
     if (dedupKey) {
       inFlightByKey.delete(dedupKey);

@@ -299,45 +299,100 @@ export function distillModelsDevPayload(
     providerModels,
   };
 
-  // Hard-enforce MODELS_CATALOG_MAX_BYTES so upstream growth can never breach the edge budget.
+  // Hard-enforce MODELS_CATALOG_MAX_BYTES without quadratic re-serialization:
+  // estimate entry byte costs once, evict in O(n), sync `providerModels` to retained
+  // canonical keys, and verify exact encoded size before returning.
   const encoder = new TextEncoder();
-  const byteSize = () => encoder.encode(JSON.stringify(catalog)).byteLength;
+  const encodedBytes = (val: unknown) => encoder.encode(JSON.stringify(val)).byteLength;
+  const bareKeyFor = (id: string) => {
+    const lower = id.toLowerCase();
+    return lower.includes("/") ? lower.slice(lower.lastIndexOf("/") + 1) : lower;
+  };
+  const syncPickerWithRetainedModels = () => {
+    for (const pid of Object.keys(providerModels)) {
+      const kept = (providerModels[pid] ?? []).filter((e) => Boolean(models[bareKeyFor(e.id)]));
+      if (kept.length > 0) {
+        providerModels[pid] = kept;
+      } else {
+        delete providerModels[pid];
+      }
+    }
+  };
 
-  if (byteSize() > MODELS_CATALOG_MAX_BYTES) {
+  let currentBytes = encodedBytes(catalog);
+  if (currentBytes > MODELS_CATALOG_MAX_BYTES) {
     // 1. Trim lowest-priority entries from `models` (Tier 3 -> Tier 2 -> Tier 1, oldest first)
     const rankedKeys = Object.entries(models)
-      .map(([key, entry]) => ({ key, tier: providerTier(entry.provider), releaseDate: entry.releaseDate ?? "" }))
+      .map(([key, entry]) => ({
+        key,
+        tier: providerTier(entry.provider),
+        releaseDate: entry.releaseDate ?? "",
+        approxBytes: encodedBytes(key) + encodedBytes(entry) + 4,
+      }))
       .sort((a, b) => b.tier - a.tier || a.releaseDate.localeCompare(b.releaseDate) || b.key.localeCompare(a.key));
 
+    let approxRemoved = 0;
+    const needed = currentBytes - MODELS_CATALOG_MAX_BYTES;
     for (const item of rankedKeys) {
       if (item.tier === 0) break;
       delete models[item.key];
-      catalog.count = Object.keys(models).length;
-      if (byteSize() <= MODELS_CATALOG_MAX_BYTES) break;
+      approxRemoved += item.approxBytes;
+      if (approxRemoved >= needed) {
+        syncPickerWithRetainedModels();
+        catalog.count = Object.keys(models).length;
+        currentBytes = encodedBytes(catalog);
+        if (currentBytes <= MODELS_CATALOG_MAX_BYTES) break;
+        approxRemoved = 0;
+      }
     }
+    syncPickerWithRetainedModels();
+    catalog.count = Object.keys(models).length;
+    currentBytes = encodedBytes(catalog);
   }
 
-  if (byteSize() > MODELS_CATALOG_MAX_BYTES) {
-    // 2. If still over budget, trim tail entries of provider picker lists (non-Tier-0 first)
+  if (currentBytes > MODELS_CATALOG_MAX_BYTES) {
+    // 2. Trim tail entries of provider picker lists (non-Tier-0 first, down to 0 if needed for huge names)
     const pickerIds = Object.keys(providerModels).sort((a, b) => providerTier(b) - providerTier(a));
     for (const pid of pickerIds) {
-      while ((providerModels[pid]?.length ?? 0) > 4 && byteSize() > MODELS_CATALOG_MAX_BYTES) {
-        providerModels[pid]!.pop();
+      const list = providerModels[pid];
+      if (!list) continue;
+      let removedBytes = 0;
+      const needed = currentBytes - MODELS_CATALOG_MAX_BYTES;
+      while (list.length > 0 && removedBytes < needed) {
+        const dropped = list.pop();
+        if (dropped) removedBytes += encodedBytes(dropped) + 2;
       }
-      if (byteSize() <= MODELS_CATALOG_MAX_BYTES) break;
+      if (list.length === 0) delete providerModels[pid];
+      currentBytes = encodedBytes(catalog);
+      if (currentBytes <= MODELS_CATALOG_MAX_BYTES) break;
     }
   }
 
-  if (byteSize() > MODELS_CATALOG_MAX_BYTES) {
-    // 3. Final safety trim of oldest remaining `models` keys
+  if (currentBytes > MODELS_CATALOG_MAX_BYTES) {
+    // 3. Final safety trim of oldest remaining `models` keys (with picker re-sync)
     const remainingKeys = Object.entries(models)
-      .map(([key, entry]) => ({ key, releaseDate: entry.releaseDate ?? "" }))
+      .map(([key, entry]) => ({
+        key,
+        releaseDate: entry.releaseDate ?? "",
+        approxBytes: encodedBytes(key) + encodedBytes(entry) + 4,
+      }))
       .sort((a, b) => a.releaseDate.localeCompare(b.releaseDate) || b.key.localeCompare(a.key));
+
+    let approxRemoved = 0;
+    const needed = currentBytes - MODELS_CATALOG_MAX_BYTES;
     for (const item of remainingKeys) {
       delete models[item.key];
-      catalog.count = Object.keys(models).length;
-      if (byteSize() <= MODELS_CATALOG_MAX_BYTES) break;
+      approxRemoved += item.approxBytes;
+      if (approxRemoved >= needed) {
+        syncPickerWithRetainedModels();
+        catalog.count = Object.keys(models).length;
+        currentBytes = encodedBytes(catalog);
+        if (currentBytes <= MODELS_CATALOG_MAX_BYTES) break;
+        approxRemoved = 0;
+      }
     }
+    syncPickerWithRetainedModels();
+    catalog.count = Object.keys(models).length;
   }
 
   return catalog;

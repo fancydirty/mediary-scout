@@ -1,4 +1,5 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
+import { z } from "zod";
 import { WeixinMuseBot } from "@media-track/workflow";
 import { reloadChannel } from "../../../../lib/channel-supervisor";
 import { isDemoMode } from "../../../../lib/demo-mode";
@@ -51,28 +52,48 @@ export async function GET() {
   });
 }
 
+const WeixinActionBodySchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("toggle"),
+    enabled: z.boolean(),
+  }),
+  z.object({
+    action: z.literal("test"),
+  }),
+]);
+
 export async function POST(request: NextRequest) {
   await connection();
   if (!isSameOriginMutation(request)) {
     return NextResponse.json({ error: "跨站请求已被拦截" }, { status: 403 });
   }
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("application/json")) {
+    return NextResponse.json({ error: "请求必须使用 JSON 格式" }, { status: 415 });
+  }
   const accountOrErr = await requireAuthedAccount();
   if (accountOrErr instanceof NextResponse) return accountOrErr;
   const accountId = accountOrErr;
 
-  const body = (await request.json().catch(() => ({}))) as {
-    action?: string;
-    enabled?: boolean;
-  };
+  let rawBody: unknown;
+  try {
+    rawBody = await request.json();
+  } catch {
+    return NextResponse.json({ error: "请求数据格式无效" }, { status: 400 });
+  }
+  const parsed = WeixinActionBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return NextResponse.json({ error: "操作参数无效" }, { status: 400 });
+  }
+  const body = parsed.data;
   const repo = getWorkflowRepository();
   const current = await getWeixinConfig(repo, accountId);
-  const action = body.action ?? "toggle";
 
-  if (action === "toggle") {
+  if (body.action === "toggle") {
     if (!current.credentials) {
       return NextResponse.json({ error: "请先扫码绑定微信影伴" }, { status: 400 });
     }
-    const nextEnabled = Boolean(body.enabled);
+    const nextEnabled = body.enabled;
     await repo.setAccountSetting(accountId, CHANNEL_WX_ENABLED_KEY, nextEnabled ? "1" : "0");
     await reloadChannel(accountId, "wechat");
     const updated = await getWeixinConfig(repo, accountId);
@@ -83,42 +104,39 @@ export async function POST(request: NextRequest) {
     });
   }
 
-  if (action === "test") {
-    if (!current.credentials) {
-      return NextResponse.json({ error: "请先扫码绑定微信影伴" }, { status: 400 });
-    }
-    const ownerId = current.credentials.ownerUserId;
-    const ctxToken = current.contextTokens[ownerId]?.token;
-    if (!ctxToken) {
-      return NextResponse.json(
-        {
-          error:
-            "微信绑定已完成，但尚未建立会话上下文：请先在手机微信里给影伴发一句「你好」，之后即可双向对话并收发测试消息。",
-        },
-        { status: 400 },
-      );
-    }
-    const bot = new WeixinMuseBot({
-      credentials: current.credentials,
-      getSyncBuf: async () => current.syncBuf,
-      saveSyncBuf: async () => undefined,
-      getAllowFrom: async () => current.allowFrom,
-      getContextToken: async () => ctxToken,
-      saveContextToken: async () => undefined,
-      onUserTurn: async () => ({ text: "" }),
-    });
-    try {
-      await bot.sendTestMessage();
-      return NextResponse.json({ ok: true, message: "测试消息已发送至你的微信，请打开手机查收。" });
-    } catch (err) {
-      return NextResponse.json(
-        { error: `发送测试消息失败：${err instanceof Error ? err.message : String(err)}` },
-        { status: 502 },
-      );
-    }
+  // body.action === "test"
+  if (!current.credentials) {
+    return NextResponse.json({ error: "请先扫码绑定微信影伴" }, { status: 400 });
   }
-
-  return NextResponse.json({ error: "不支持的操作类型" }, { status: 400 });
+  const ownerId = current.credentials.ownerUserId;
+  const ctxToken = current.contextTokens[ownerId]?.token;
+  if (!ctxToken) {
+    return NextResponse.json(
+      {
+        error:
+          "微信绑定已完成，但尚未建立会话上下文：请先在手机微信里给影伴发一句「你好」，之后即可双向对话并收发测试消息。",
+      },
+      { status: 400 },
+    );
+  }
+  const bot = new WeixinMuseBot({
+    credentials: current.credentials,
+    getSyncBuf: async () => current.syncBuf,
+    saveSyncBuf: async () => undefined,
+    getAllowFrom: async () => current.allowFrom,
+    getContextToken: async () => ctxToken,
+    saveContextToken: async () => undefined,
+    onUserTurn: async () => ({ text: "" }),
+  });
+  try {
+    await bot.sendTestMessage();
+    return NextResponse.json({ ok: true, message: "测试消息已发送至你的微信，请打开手机查收。" });
+  } catch (err) {
+    return NextResponse.json(
+      { error: `发送测试消息失败：${err instanceof Error ? err.message : String(err)}` },
+      { status: 502 },
+    );
+  }
 }
 
 export async function DELETE(request: NextRequest) {
@@ -131,15 +149,23 @@ export async function DELETE(request: NextRequest) {
   const accountId = accountOrErr;
 
   const repo = getWorkflowRepository();
-  await Promise.all([
-    repo.setAccountSetting(accountId, CHANNEL_WX_CREDENTIALS_KEY, ""),
-    repo.setAccountSetting(accountId, CHANNEL_WX_ENABLED_KEY, "0"),
-    repo.setAccountSetting(accountId, CHANNEL_WX_SYNC_BUF_KEY, ""),
-    repo.setAccountSetting(accountId, CHANNEL_WX_CONTEXT_TOKENS_KEY, "{}"),
-    repo.setAccountSetting(accountId, CHANNEL_WX_ALLOW_FROM_KEY, "[]"),
-    repo.setAccountSetting(accountId, CHANNEL_WX_STATUS_KEY, JSON.stringify({ state: "stopped" })),
-  ]);
+  // Disable and stop the live poller FIRST so an in-flight batch cannot overwrite cleared keys afterwards!
+  await repo.setAccountSetting(accountId, CHANNEL_WX_ENABLED_KEY, "0");
   await reloadChannel(accountId, "wechat");
+
+  const clearEntries: Array<{ key: string; value: string }> = [
+    { key: CHANNEL_WX_CREDENTIALS_KEY, value: "" },
+    { key: CHANNEL_WX_ENABLED_KEY, value: "0" },
+    { key: CHANNEL_WX_SYNC_BUF_KEY, value: "" },
+    { key: CHANNEL_WX_CONTEXT_TOKENS_KEY, value: "{}" },
+    { key: CHANNEL_WX_ALLOW_FROM_KEY, value: "[]" },
+    { key: CHANNEL_WX_STATUS_KEY, value: JSON.stringify({ state: "stopped" }) },
+  ];
+  if (repo.setAccountSettingsBatch) {
+    await repo.setAccountSettingsBatch(accountId, clearEntries);
+  } else {
+    await Promise.all(clearEntries.map((e) => repo.setAccountSetting(accountId, e.key, e.value)));
+  }
 
   return NextResponse.json({ ok: true, message: "已断开并清除微信影伴绑定" });
 }

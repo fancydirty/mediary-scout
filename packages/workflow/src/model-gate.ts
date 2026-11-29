@@ -307,8 +307,14 @@ export async function fetchWithPinnedAddress(
             headers.set(k, v);
           }
         }
-        const buf = Buffer.concat(chunks);
-        resolve(new Response(buf, { status: status || 502, headers }));
+        const effectiveStatus = status || 502;
+        const bodyless =
+          effectiveStatus === 101 ||
+          effectiveStatus === 204 ||
+          effectiveStatus === 205 ||
+          effectiveStatus === 304;
+        const buf = bodyless ? null : Buffer.concat(chunks);
+        resolve(new Response(buf, { status: effectiveStatus, headers }));
       });
       res.on("error", (err) => finishError(err));
     });

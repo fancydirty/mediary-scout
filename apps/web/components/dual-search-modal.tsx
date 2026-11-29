@@ -83,7 +83,10 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
               local: [],
               external: [],
               interpretedQuery: null,
-              providerError: "搜索暂时不可用，请稍后重试",
+              providerError:
+                res.status === 401
+                  ? "登录状态已过期，请刷新页面重新登录"
+                  : "搜索暂时不可用，请稍后重试",
             });
             return;
           }

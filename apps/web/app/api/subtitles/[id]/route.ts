@@ -65,19 +65,8 @@ export async function GET(
     );
   }
 
-  const etag = `"${record.sha256}-${format || record.ext}"`;
-  if (matchesIfNoneMatch(request.headers.get("if-none-match"), etag)) {
-    return new NextResponse(null, {
-      status: 304,
-      headers: {
-        ETag: etag,
-        "Cache-Control": "private, max-age=300",
-        "Content-Security-Policy": "sandbox",
-        "X-Content-Type-Options": "nosniff",
-      },
-    });
-  }
-
+  // Read & validate backing file BEFORE honoring If-None-Match (304) so missing/removed
+  // or oversized subtitle files always return 404 instead of stale 304 responses.
   const bytes = await readLocalSubtitleFile({ storageKey: record.storageKey });
   if (!bytes) {
     return NextResponse.json(
@@ -86,12 +75,19 @@ export async function GET(
     );
   }
 
+  const etag = `"${record.sha256}-${format || record.ext}"`;
   const commonHeaders = {
     ETag: etag,
     "Cache-Control": "private, max-age=300",
     "Content-Security-Policy": "sandbox",
     "X-Content-Type-Options": "nosniff",
   };
+  if (matchesIfNoneMatch(request.headers.get("if-none-match"), etag)) {
+    return new NextResponse(null, {
+      status: 304,
+      headers: commonHeaders,
+    });
+  }
 
   if (format === "vtt") {
     if (record.ext === "sup") {
@@ -104,11 +100,14 @@ export async function GET(
     let vtt: string;
     try {
       vtt = convertSubtitleToWebVtt(text, record.ext);
-    } catch {
-      return NextResponse.json(
-        { error: "字幕文件损坏或格式不受支持，暂无法转换" },
-        { status: 422, headers: SUBTITLE_NO_STORE },
-      );
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("SUBTITLE_ASS_INVALID")) {
+        return NextResponse.json(
+          { error: "字幕文件损坏或格式不受支持，暂无法转换" },
+          { status: 422, headers: SUBTITLE_NO_STORE },
+        );
+      }
+      throw err;
     }
     return new NextResponse(vtt, {
       status: 200,
@@ -140,12 +139,14 @@ export async function GET(
   const spec = getSubtitleFormatSpec(`sub.${record.ext}`);
   const contentType = spec?.contentType ?? "application/octet-stream";
   const fileName = safeAsciiFilename(record.fileName, record.ext);
-  const body =
-    spec?.isText && (record.ext === "ass" || record.ext === "ssa")
-      ? Buffer.from(sanitizeAssForBrowser(decodeSubtitleBytes(bytes, record.fileName)), "utf8")
-      : spec?.isText
-        ? Buffer.from(decodeSubtitleBytes(bytes, record.fileName), "utf8")
-        : new Uint8Array(bytes);
+  let body: BodyInit;
+  if (spec?.isText && (record.ext === "ass" || record.ext === "ssa")) {
+    body = Buffer.from(sanitizeAssForBrowser(decodeSubtitleBytes(bytes, record.fileName)), "utf8");
+  } else if (spec?.isText) {
+    body = Buffer.from(decodeSubtitleBytes(bytes, record.fileName), "utf8");
+  } else {
+    body = new Uint8Array(bytes);
+  }
 
   return new NextResponse(body, {
     status: 200,

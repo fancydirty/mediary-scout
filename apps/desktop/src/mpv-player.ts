@@ -281,20 +281,47 @@ function ensureOwnerOnlyDir(dirPath: string): boolean {
 }
 
 /**
- * Build a secure, length-bounded IPC endpoint path:
+ * Exclusively create a brand-new `0o700` owner-only directory (`mkdirSync` WITHOUT `recursive: true`
+ * so an already-existing directory throws `EEXIST` and is NEVER claimed as owned by this session!).
+ */
+function createExclusiveOwnerOnlyDir(dirPath: string): boolean {
+  try {
+    mkdirSync(dirPath, { mode: 0o700 });
+    const st = lstatSync(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
+    if ((st.mode & 0o077) !== 0) {
+      chmodSync(dirPath, 0o700);
+      const st2 = lstatSync(dirPath);
+      if (st2.isSymbolicLink() || !st2.isDirectory() || (st2.mode & 0o077) !== 0) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface MpvIpcPathResult {
+  socketPath: string;
+  /** Non-null ONLY when this call exclusively created a fresh per-session fallback directory. */
+  createdDir: string | null;
+}
+
+/**
+ * Build a secure, length-bounded IPC endpoint path with explicit fallback-directory ownership:
  *  - Windows: `\\.\pipe\mediary-mpv-<pid>-<suffix>`
  *  - POSIX: verified `0o700` owner-only non-symlink directory + strict `<= 96` byte check
  *    (macOS 104-byte `sun_path` cap), failing closed if no secure directory can be guaranteed.
  */
-export function buildMpvIpcPath(
+export function buildMpvIpcPathWithOwner(
   platform: NodeJS.Platform = process.platform,
   id?: string,
   options?: { tmpDir?: string; createDir?: boolean },
-): string {
+): MpvIpcPathResult {
   const cleanedId = (id ?? "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16);
   const suffix = cleanedId || randomBytes(6).toString("hex");
   if (platform === "win32") {
-    return `\\\\.\\pipe\\mediary-mpv-${process.pid}-${suffix}`;
+    return { socketPath: `\\\\.\\pipe\\mediary-mpv-${process.pid}-${suffix}`, createdDir: null };
   }
 
   const uid = typeof process.getuid === "function" ? process.getuid() : 0;
@@ -311,18 +338,33 @@ export function buildMpvIpcPath(
 
   if (options?.createDir !== false) {
     if (!ensureOwnerOnlyDir(chosenDir)) {
-      const fallbackDir = path.join("/tmp", `mt-${uid}-${process.pid}-${randomBytes(3).toString("hex")}`);
-      if (!ensureOwnerOnlyDir(fallbackDir)) {
-        throw new Error("MPV_IPC_DIR_INSECURE: unable to create private 0700 directory for mpv IPC socket");
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const fallbackDir = path.join("/tmp", `mt-${uid}-${process.pid}-${randomBytes(3).toString("hex")}`);
+        if (!createExclusiveOwnerOnlyDir(fallbackDir)) continue;
+        const candidatePath = path.join(fallbackDir, `m-${suffix}.sock`);
+        if (Buffer.byteLength(candidatePath, "utf8") > MACOS_SUN_PATH_SAFE_BYTES) {
+          try {
+            rmSync(fallbackDir, { recursive: true, force: true });
+          } catch {
+            // ignore
+          }
+          throw new Error("MPV_IPC_PATH_TOO_LONG: IPC socket path exceeds macOS sun_path limit");
+        }
+        return { socketPath: candidatePath, createdDir: fallbackDir };
       }
-      chosenPath = path.join(fallbackDir, `m-${suffix}.sock`);
-      if (Buffer.byteLength(chosenPath, "utf8") > MACOS_SUN_PATH_SAFE_BYTES) {
-        throw new Error("MPV_IPC_PATH_TOO_LONG: IPC socket path exceeds macOS sun_path limit");
-      }
+      throw new Error("MPV_IPC_DIR_INSECURE: unable to create private 0700 directory for mpv IPC socket");
     }
   }
 
-  return chosenPath;
+  return { socketPath: chosenPath, createdDir: null };
+}
+
+export function buildMpvIpcPath(
+  platform: NodeJS.Platform = process.platform,
+  id?: string,
+  options?: { tmpDir?: string; createDir?: boolean },
+): string {
+  return buildMpvIpcPathWithOwner(platform, id, options).socketPath;
 }
 
 export function isAllowedMpvMediaUrl(rawUrl: string): boolean {
@@ -1009,14 +1051,9 @@ export class MpvPlayerManager {
     let ipcPath: string;
     let createdSocketDir: string | undefined;
     try {
-      ipcPath = buildMpvIpcPath();
-      if (process.platform !== "win32") {
-        const dir = path.dirname(ipcPath);
-        // Only mark per-session randomized fallback dirs (`mt-<uid>-<pid>-<hex>`) for removal
-        if (/^mt-\d+-\d+-[0-9a-f]{6}$/i.test(path.basename(dir))) {
-          createdSocketDir = dir;
-        }
-      }
+      const built = buildMpvIpcPathWithOwner();
+      ipcPath = built.socketPath;
+      createdSocketDir = built.createdDir ?? undefined;
     } catch (err) {
       options.onCleanup?.();
       return {
@@ -1110,7 +1147,9 @@ export class MpvPlayerManager {
     });
 
     let lastEmitAt = 0;
-    let fileLoadedAtMs = 0;
+    let progressAnchorAtMs = 0;
+    let progressAnchorPos = -1;
+    let lastObservedPos = -1;
     let subtitlesAttached = false;
     let urlRefreshRetries = 0;
     const maxRetries = options.maxUrlRefreshRetries ?? DEFAULT_MAX_URL_REFRESH_RETRIES;
@@ -1118,9 +1157,21 @@ export class MpvPlayerManager {
     const emitPeriodic = (force: boolean) => {
       if (!state.fileLoaded || state.durationSeconds <= 0) return;
       const now = Date.now();
-      // Reset URL-refresh retry counter ONLY after playback stays stable >= 10s (not immediately on file-loaded!)
-      if (urlRefreshRetries > 0 && fileLoadedAtMs > 0 && now - fileLoadedAtMs >= 10_000) {
-        urlRefreshRetries = 0;
+      // Reset URL-refresh retry budget ONLY after actual forward playback progress over >= 10s
+      // (a stalled stream emitting periodic/pause events at the same position can NEVER reset it).
+      if (state.positionSeconds > lastObservedPos) {
+        if (progressAnchorAtMs === 0) {
+          progressAnchorAtMs = now;
+          progressAnchorPos = state.positionSeconds;
+        }
+        lastObservedPos = state.positionSeconds;
+        if (
+          urlRefreshRetries > 0 &&
+          now - progressAnchorAtMs >= 10_000 &&
+          state.positionSeconds - progressAnchorPos >= 3
+        ) {
+          urlRefreshRetries = 0;
+        }
       }
       if (!options.onProgress) return;
       if (!force && now - lastEmitAt < 5_000) return;
@@ -1223,7 +1274,9 @@ export class MpvPlayerManager {
       if (this.session?.id !== sessionId) return;
       const kind = applyMpvIpcMessage(state, msg);
       if (kind === "file_loaded") {
-        fileLoadedAtMs = Date.now();
+        progressAnchorAtMs = 0;
+        progressAnchorPos = -1;
+        lastObservedPos = -1;
         // Do NOT reset `urlRefreshRetries = 0` here: a stream that emits `file-loaded` and
         // immediately fails with `end-file (error)` would otherwise retry forever.
         // Switch to `idle=yes` after first load so real mpv stays open on transient `end-file (error)`

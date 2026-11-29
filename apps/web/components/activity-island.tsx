@@ -77,7 +77,7 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
       const res = await fetch(url, { cache: "no-store", signal: ctrl.signal });
       if (!res.ok || ctrl.signal.aborted) return;
       const data = (await res.json()) as ActivityView;
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || pollAbort.current !== ctrl) return;
       for (const run of data.active) {
         seenActive.current.add(run.runId);
       }
