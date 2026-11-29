@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { DriveDownloadLinkCache } from "@media-track/workflow";
-import { streamProxiedDownload } from "./virtual-emby-proxy";
+import { streamProxiedDownload, streamProxiedSubtitle } from "./virtual-emby-proxy";
 import { getVirtualEmbyTmdbImageBaseUrl } from "./workflow-runtime";
 
 describe("streamProxiedDownload (zero-buffering Range proxy)", () => {
@@ -478,5 +478,269 @@ describe("getVirtualEmbyTmdbImageBaseUrl", () => {
         TMDB_IMAGE_BASE_URL: "https://image.tmdb.org/t/p/",
       }),
     ).toBe("https://image.tmdb.org/t/p");
+  });
+});
+
+describe("streamProxiedSubtitle", () => {
+  it("delivers subtitle bytes with safe headers, converts UTF-16LE BOM to UTF-8, and self-heals expired links", async () => {
+    const assBody = "[Script Info]\nTitle: 莉可丽丝\n";
+    // Encode as UTF-16LE with BOM
+    const utf16 = new Uint8Array(2 + assBody.length * 2);
+    utf16[0] = 0xff;
+    utf16[1] = 0xfe;
+    for (let i = 0; i < assBody.length; i += 1) {
+      const code = assBody.charCodeAt(i);
+      utf16[2 + i * 2] = code & 0xff;
+      utf16[2 + i * 2 + 1] = code >> 8;
+    }
+
+    let attempts = 0;
+    const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
+      attempts += 1;
+      if (url.includes("stale")) {
+        return new Response("expired", { status: 403 });
+      }
+      expect((init.headers as Record<string, string>)["User-Agent"]).toBe("115-desktop");
+      return new Response(utf16, {
+        status: 200,
+        headers: { "Content-Type": "application/octet-stream" },
+      });
+    });
+    const resolveFreshLink = vi.fn(async () => ({
+      url: "https://cdn.115.example/fresh.ass",
+      headers: { "User-Agent": "115-desktop" },
+      supportsRedirect: true,
+    }));
+
+    const res = await streamProxiedSubtitle({
+      method: "GET",
+      link: {
+        url: "https://cdn.115.example/stale.ass",
+        headers: { "User-Agent": "115-desktop" },
+        supportsRedirect: true,
+      },
+      storageId: "s1",
+      fileId: "sub_1",
+      fileName: "Lycoris.zh-Hans.ass",
+      isText: true,
+      contentType: "text/x-ssa; charset=utf-8",
+      resolveFreshLink,
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl,
+    });
+
+    expect(attempts).toBe(2);
+    expect(resolveFreshLink).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/x-ssa; charset=utf-8");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("content-security-policy")).toBe("sandbox");
+    expect(await res.text()).toBe(assBody);
+  });
+
+  it("blocks SSRF private targets, strips credentials on cross-origin redirect, rejects HTML pages, and enforces maxBytes", async () => {
+    // 1. Private IP redirect rejected
+    await expect(
+      streamProxiedSubtitle({
+        method: "GET",
+        link: { url: "https://cdn.example/sub.srt", headers: { Cookie: "secret=1" }, supportsRedirect: false },
+        storageId: "s1",
+        fileId: "f1",
+        fileName: "sub.srt",
+        isText: true,
+        contentType: "text/plain; charset=utf-8",
+        resolveFreshLink: vi.fn(),
+        cache: new DriveDownloadLinkCache(),
+        fetchImpl: vi.fn(async () => new Response(null, { status: 302, headers: { Location: "http://127.0.0.1/admin" } })),
+      }),
+    ).rejects.toThrow(/VIRTUAL_EMBY_SUBTITLE/);
+
+    // 2. Cross-origin redirect strips Cookie/Authorization
+    const seenHeaders: Record<string, string>[] = [];
+    const okRedirect = await streamProxiedSubtitle({
+      method: "GET",
+      link: {
+        url: "https://cdn-a.example/sub.srt",
+        headers: { Cookie: "secret=1", Authorization: "Bearer x", "User-Agent": "ua" },
+        supportsRedirect: false,
+      },
+      storageId: "s1",
+      fileId: "f2",
+      fileName: "sub.srt",
+      isText: true,
+      contentType: "text/plain; charset=utf-8",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async (url: string, init: RequestInit) => {
+        seenHeaders.push({ ...(init.headers as Record<string, string>) });
+        if (url.startsWith("https://cdn-a.example")) {
+          return new Response(null, { status: 302, headers: { Location: "https://cdn-b.example/sub.srt" } });
+        }
+        return new Response("1\n00:00:01,000 --> 00:00:02,000\nHi\n", { status: 200 });
+      }),
+    });
+    expect(okRedirect.status).toBe(200);
+    expect(seenHeaders[1]?.["Cookie"]).toBeUndefined();
+    expect(seenHeaders[1]?.["Authorization"]).toBeUndefined();
+    expect(seenHeaders[1]?.["User-Agent"]).toBe("ua");
+
+    // 3. Rejects HTML error page disguised as HTTP 200
+    const htmlRes = await streamProxiedSubtitle({
+      method: "GET",
+      link: { url: "https://cdn.example/sub.srt", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f3",
+      fileName: "sub.srt",
+      isText: true,
+      contentType: "text/plain; charset=utf-8",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async () => new Response("<html>blocked</html>", { status: 200, headers: { "Content-Type": "text/html" } })),
+    });
+    expect(htmlRes.status).toBe(502);
+
+    // 4. Rejects oversized multi-chunk subtitle stream (no Content-Length) BEFORE returning 200
+    const chunkedBig = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("0123456789"));
+        c.enqueue(new TextEncoder().encode("abcdefghij"));
+        c.close();
+      },
+    });
+    const bigRes = await streamProxiedSubtitle({
+      method: "GET",
+      link: { url: "https://cdn.example/big.srt", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f4",
+      fileName: "big.srt",
+      isText: true,
+      contentType: "text/plain; charset=utf-8",
+      maxBytes: 16,
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async () => new Response(chunkedBig, { status: 200 })),
+    });
+    expect(bigRes.status).toBe(502);
+
+    // 5. Enforces subtitle Content-Type allowlist even if caller passes an unsafe MIME
+    const unsafeMimeRes = await streamProxiedSubtitle({
+      method: "GET",
+      link: { url: "https://cdn.example/sub.srt", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f5",
+      fileName: "sub.srt",
+      isText: true,
+      contentType: "text/html; charset=utf-8",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async () => new Response("hello", { status: 200 })),
+    });
+    expect(unsafeMimeRes.status).toBe(200);
+    expect(unsafeMimeRes.headers.get("content-type")).toBe("application/octet-stream");
+
+    // 6. Rejects/errors when upstream truncates before declared Content-Length
+    const truncatedStream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("1\n"));
+        c.enqueue(new TextEncoder().encode("short"));
+        c.close();
+      },
+    });
+    const truncatedRes = await streamProxiedSubtitle({
+      method: "GET",
+      link: { url: "https://cdn.example/trunc.srt", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f6",
+      fileName: "trunc.srt",
+      isText: true,
+      contentType: "text/plain; charset=utf-8",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async () => new Response(truncatedStream, { status: 200, headers: { "Content-Length": "100" } })),
+    });
+    await expect(truncatedRes.text()).rejects.toThrow(/truncated/);
+
+    // 7. Treats gzip Content-Encoding as unknown-length so compressed Content-Length never breaks valid subs
+    const gzipRes = await streamProxiedSubtitle({
+      method: "GET",
+      link: { url: "https://cdn.example/gz.srt", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f7",
+      fileName: "gz.srt",
+      isText: true,
+      contentType: "text/plain; charset=utf-8",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(
+        async () =>
+          new Response("1\n00:00:01,000 --> 00:00:02,000\nDecompressed longer than compressed CL\n", {
+            status: 200,
+            headers: { "Content-Encoding": "gzip", "Content-Length": "12" },
+          }),
+      ),
+    });
+    expect(gzipRes.status).toBe(200);
+    expect(await gzipRes.text()).toContain("Decompressed longer");
+
+    // 8. Rejects unexpected non-200 statuses (e.g. 206 / 304) and omits HEAD Content-Length for text subtitles
+    const partialRes = await streamProxiedSubtitle({
+      method: "GET",
+      link: { url: "https://cdn.example/partial.srt", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f8",
+      fileName: "partial.srt",
+      isText: true,
+      contentType: "text/plain; charset=utf-8",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async () => new Response("partial", { status: 206 })),
+    });
+    expect(partialRes.status).toBe(502);
+
+    const headTextRes = await streamProxiedSubtitle({
+      method: "HEAD",
+      link: { url: "https://cdn.example/sub.ass", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f9",
+      fileName: "sub.ass",
+      isText: true,
+      contentType: "text/x-ssa; charset=utf-8",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async () => new Response("body", { status: 200, headers: { "Content-Length": "100" } })),
+    });
+    expect(headTextRes.status).toBe(200);
+    expect(headTextRes.headers.get("content-length")).toBeNull();
+
+    // 9. UTF-16LE CJK expansion with known Content-Length exceeding maxBytes rejects with 502 BEFORE returning 200
+    const cjkText = "中文测试字幕内容"; // 8 chars -> 18 raw UTF-16LE bytes, 24 UTF-8 bytes
+    const cjkUtf16 = new Uint8Array(2 + cjkText.length * 2);
+    cjkUtf16[0] = 0xff;
+    cjkUtf16[1] = 0xfe;
+    for (let i = 0; i < cjkText.length; i += 1) {
+      const code = cjkText.charCodeAt(i);
+      cjkUtf16[2 + i * 2] = code & 0xff;
+      cjkUtf16[2 + i * 2 + 1] = code >> 8;
+    }
+    const expandedRes = await streamProxiedSubtitle({
+      method: "GET",
+      link: { url: "https://cdn.example/cjk.ass", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f10",
+      fileName: "cjk.ass",
+      isText: true,
+      contentType: "text/x-ssa; charset=utf-8",
+      maxBytes: 20, // raw 18 <= 20, but transcoded UTF-8 24 > 20!
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(
+        async () =>
+          new Response(cjkUtf16, {
+            status: 200,
+            headers: { "Content-Length": String(cjkUtf16.byteLength) },
+          }),
+      ),
+    });
+    expect(expandedRes.status).toBe(502);
   });
 });
