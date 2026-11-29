@@ -482,7 +482,7 @@ export function MuseChannelsSection() {
   })();
 
   return (
-    <section id="muse-channels" className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
+    <section id="muse-channels" className="panel mt-6 max-w-[720px] scroll-mt-20">
       <div className="mb-5">
         <div className="flex flex-wrap items-center gap-2.5">
           <h2 className="panel-title m-0">影伴远程通道</h2>

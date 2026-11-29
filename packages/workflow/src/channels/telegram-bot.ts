@@ -211,10 +211,10 @@ export function buildConfirmationKeyboard(confirmId: string): InlineKeyboard {
 
 export function buildChoicesKeyboard(choices: readonly ChannelMediaChoice[]): InlineKeyboard {
   const kb = new InlineKeyboard();
-  for (const c of choices.slice(0, 4)) {
+  for (const [idx, c] of choices.slice(0, 4).entries()) {
     const tag = c.inLibrary ? "片库已有" : "去获取";
     const label = `${c.title} (${c.year}) · ${tag}`.slice(0, 48);
-    kb.text(label, `pick:${c.tmdbId}:${c.mediaType}`).row();
+    kb.text(label, `pick:${idx}:${c.tmdbId}:${c.mediaType}`).row();
   }
   return kb;
 }
@@ -534,19 +534,21 @@ export class TelegramMuseBot {
           externalUserId: senderId,
         });
       } catch (err) {
+        // Log detail server-side ONLY — never expose raw downstream error strings to chat users.
+        console.warn(
+          "[telegram-bot] confirmation action failed:",
+          err instanceof Error ? err.message : String(err),
+        );
         // Keep confirmation buttons intact so user can retry after transient failure!
         if (ctx.chat) {
-          const errMsg = err instanceof Error ? err.message : "操作暂时失败，请稍后重试。";
-          await this.sendHtmlChunk(ctx.chat.id, `操作执行失败（可重新点击上方按钮重试）：${errMsg.slice(0, 200)}`).catch(
-            () => undefined,
-          );
+          await this.sendHtmlChunk(ctx.chat.id, "操作暂时失败，可重新点击上方按钮重试。").catch(() => undefined);
         }
         return;
       }
 
-      // Clear buttons ONLY once the confirmation is terminal (succeeded, cancelled, expired, or already handled).
+      // Clear buttons ONLY once the confirmation result contract reports a terminal outcome.
       // Retryable failures (`ok === false && !expired && !alreadyConsumed`) preserve the buttons!
-      const isTerminal = decision === "no" || res.ok || Boolean(res.expired) || Boolean(res.alreadyConsumed);
+      const isTerminal = res.ok || Boolean(res.expired) || Boolean(res.alreadyConsumed);
       if (isTerminal) {
         await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
       }
@@ -556,10 +558,12 @@ export class TelegramMuseBot {
       }
     });
 
-    // Choice card quick-pick buttons: `pick:<tmdbId>:<mediaType>`
-    this.bot.callbackQuery(/^pick:(\d+):(movie|tv)$/, async (ctx) => {
-      const tmdbId = Number(ctx.match[1]);
-      const mediaType = ctx.match[2] as "movie" | "tv";
+    // Choice card quick-pick buttons: `pick:<idx>:<tmdbId>:<mediaType>` (backward-compatible with `pick:<tmdbId>:<mediaType>`)
+    this.bot.callbackQuery(/^pick:(?:(\d+):)?(\d+):(movie|tv)$/, async (ctx) => {
+      const idxRaw = ctx.match[1];
+      const index = idxRaw !== undefined ? Number(idxRaw) : undefined;
+      const tmdbId = Number(ctx.match[2]);
+      const mediaType = ctx.match[3] as "movie" | "tv";
       const senderId = String(ctx.from.id);
       await ctx.answerCallbackQuery({ text: "收到，影伴正在为你处理…" }).catch(() => undefined);
       await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
@@ -572,7 +576,11 @@ export class TelegramMuseBot {
           externalUserId: senderId,
           externalMessageId: `cb_${ctx.callbackQuery.id}`,
           text: `我选定了刚推荐的这部${mediaType === "movie" ? "电影" : "剧集"}（编号 ${tmdbId}），请帮我确认当前片库状态或准备入库确认。`,
-          selectedChoice: { tmdbId, mediaType },
+          selectedChoice: {
+            ...(index !== undefined && Number.isInteger(index) ? { index } : {}),
+            tmdbId,
+            mediaType,
+          },
         });
         await this.deliverReply(ctx.chat.id, reply);
       } finally {

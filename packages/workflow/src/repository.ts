@@ -630,8 +630,11 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
 
 export const MUSE_THREAD_EPOCH_SETTING_KEY = "muse:thread_epoch";
 
-const VALID_MUSE_ROLES = new Set<string>(["user", "assistant"]);
-const VALID_MUSE_CHANNELS = new Set<string>(["web", "telegram", "wechat"]);
+export const VALID_MUSE_ROLES_LIST = ["user", "assistant"] as const;
+export const VALID_MUSE_CHANNELS_LIST = ["web", "telegram", "wechat"] as const;
+const VALID_MUSE_ROLES = new Set<string>(VALID_MUSE_ROLES_LIST);
+const VALID_MUSE_CHANNELS = new Set<string>(VALID_MUSE_CHANNELS_LIST);
+export const MUSE_VALID_SQL_PREDICATE = `role IN (${VALID_MUSE_ROLES_LIST.map((r) => `'${r}'`).join(", ")}) AND channel IN (${VALID_MUSE_CHANNELS_LIST.map((c) => `'${c}'`).join(", ")})`;
 
 function normalizeMuseListLimit(limit: number | undefined): number {
   if (typeof limit !== "number" || !Number.isFinite(limit)) return 60;

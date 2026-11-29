@@ -177,11 +177,24 @@ export async function POST(request: NextRequest) {
     const actionInput: MuseActionInput = validatedAction.data;
 
     // Cross-worker atomic CAS claim in shared storage BEFORE mutating `muse_messages` or executing.
-    // Prevents two separate workers from both reading `approval-requested` and double-executing.
+    // Supports lease expiry on crashed `claiming:<uuid>:<ts>` markers so an uncompleted crash
+    // cannot wedge the approval forever, while active/settled claims return 409 immediately.
     const durableClaimKey = `muse:approval_claim:${toolCallId}`;
-    const claimToken = `claiming:${randomUUID()}:${Date.now()}`;
+    const nowMs = Date.now();
+    const claimToken = `claiming:${randomUUID()}:${nowMs}`;
     const currentClaim = await repo.getAccountSetting(accountId, durableClaimKey);
+    const CLAIM_LEASE_MS = 3 * 60 * 1000;
+    let claimActive = false;
     if (currentClaim && currentClaim !== "") {
+      if (currentClaim === "settled") {
+        claimActive = true;
+      } else {
+        const leaseMatch = /^claiming:[^:]+:(\d+)$/.exec(currentClaim);
+        const claimedAt = leaseMatch ? Number(leaseMatch[1]) : NaN;
+        claimActive = !Number.isFinite(claimedAt) || nowMs - claimedAt < CLAIM_LEASE_MS;
+      }
+    }
+    if (claimActive) {
       return NextResponse.json(
         { error: "该确认操作正在执行或已处理完成，请勿重复提交" },
         { status: 409 },
@@ -200,40 +213,68 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const respondedParts = [...matchedParts];
-    respondedParts[matchedPartIdx] = {
-      ...storedPart,
-      state: "approval-responded",
-      approval: {
-        id: storedPart.approval?.id ?? toolCallId,
-        approved: true,
-      },
-    };
-    await repo.appendMuseMessage({
-      ...matchedMsg,
-      partsJson: JSON.stringify(respondedParts),
-    });
-
-    const scope = await getActiveWorkspaceScope(actionInput.storageId);
-    let result: MuseActionExecutionResult;
-    try {
-      result = await executeMuseAction({
-        input: actionInput,
-        accountId,
-        scope,
-        toolCallId,
-      });
-    } catch (err) {
-      // Restore pending state & release our CAS claim so transient failures remain retryable!
+    const rollbackClaimAndMessage = async () => {
       await repo
-        .appendMuseMessage({
-          ...matchedMsg,
+        .appendMuseMessage!({
+          ...matchedMsg!,
           partsJson: JSON.stringify(matchedParts),
         })
         .catch(() => undefined);
       await repo
         .compareAndSetAccountSetting(accountId, durableClaimKey, claimToken, "")
         .catch(() => undefined);
+    };
+
+    let result: MuseActionExecutionResult;
+    try {
+      const respondedParts = [...matchedParts];
+      respondedParts[matchedPartIdx] = {
+        ...storedPart,
+        state: "approval-responded",
+        approval: {
+          id: storedPart.approval?.id ?? toolCallId,
+          approved: true,
+        },
+      };
+      await repo.appendMuseMessage({
+        ...matchedMsg,
+        partsJson: JSON.stringify(respondedParts),
+      });
+
+      const scope = await getActiveWorkspaceScope(actionInput.storageId);
+      result = await executeMuseAction({
+        input: actionInput,
+        accountId,
+        scope,
+        toolCallId,
+      });
+
+      if (!result.ok) {
+        // Retryable/fixable failure (e.g. invalid storage, missing subtitle token): restore
+        // pending state & release our claim so the user can fix the issue and confirm again.
+        await rollbackClaimAndMessage();
+      } else {
+        const settledParts = [...respondedParts];
+        settledParts[matchedPartIdx] = {
+          ...(respondedParts[matchedPartIdx] as StoredToolPart),
+          state: "output-available",
+          output: {
+            ok: result.ok,
+            status: result.status,
+            message: result.message,
+            ...(result.landedCount !== undefined ? { landedCount: result.landedCount } : {}),
+          },
+        };
+        await repo.appendMuseMessage({
+          ...matchedMsg,
+          partsJson: JSON.stringify(settledParts),
+        });
+        await repo
+          .compareAndSetAccountSetting(accountId, durableClaimKey, claimToken, "settled")
+          .catch(() => undefined);
+      }
+    } catch (err) {
+      await rollbackClaimAndMessage();
       return NextResponse.json(
         {
           ok: false,
@@ -245,25 +286,6 @@ export async function POST(request: NextRequest) {
         { status: 500 },
       );
     }
-
-    const settledParts = [...respondedParts];
-    settledParts[matchedPartIdx] = {
-      ...(respondedParts[matchedPartIdx] as StoredToolPart),
-      state: "output-available",
-      output: {
-        ok: result.ok,
-        status: result.status,
-        message: result.message,
-        ...(result.landedCount !== undefined ? { landedCount: result.landedCount } : {}),
-      },
-    };
-    await repo.appendMuseMessage({
-      ...matchedMsg,
-      partsJson: JSON.stringify(settledParts),
-    });
-    await repo
-      .compareAndSetAccountSetting(accountId, durableClaimKey, claimToken, "settled")
-      .catch(() => undefined);
 
     if (!result.ok && result.httpStatus >= 400) {
       return NextResponse.json(

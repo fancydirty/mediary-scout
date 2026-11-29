@@ -310,7 +310,10 @@ export function distillModelsDevPayload(
   };
   const syncPickerWithRetainedModels = () => {
     for (const pid of Object.keys(providerModels)) {
-      const kept = (providerModels[pid] ?? []).filter((e) => Boolean(models[bareKeyFor(e.id)]));
+      const kept = (providerModels[pid] ?? []).filter((e) => {
+        const bare = bareKeyFor(e.id);
+        return Object.prototype.hasOwnProperty.call(models, bare) && models[bare]?.provider === pid;
+      });
       if (kept.length > 0) {
         providerModels[pid] = kept;
       } else {
@@ -332,7 +335,7 @@ export function distillModelsDevPayload(
       .sort((a, b) => b.tier - a.tier || a.releaseDate.localeCompare(b.releaseDate) || b.key.localeCompare(a.key));
 
     let approxRemoved = 0;
-    const needed = currentBytes - MODELS_CATALOG_MAX_BYTES;
+    let needed = currentBytes - MODELS_CATALOG_MAX_BYTES;
     for (const item of rankedKeys) {
       if (item.tier === 0) break;
       delete models[item.key];
@@ -343,6 +346,7 @@ export function distillModelsDevPayload(
         currentBytes = encodedBytes(catalog);
         if (currentBytes <= MODELS_CATALOG_MAX_BYTES) break;
         approxRemoved = 0;
+        needed = currentBytes - MODELS_CATALOG_MAX_BYTES;
       }
     }
     syncPickerWithRetainedModels();
@@ -379,7 +383,7 @@ export function distillModelsDevPayload(
       .sort((a, b) => a.releaseDate.localeCompare(b.releaseDate) || b.key.localeCompare(a.key));
 
     let approxRemoved = 0;
-    const needed = currentBytes - MODELS_CATALOG_MAX_BYTES;
+    let needed = currentBytes - MODELS_CATALOG_MAX_BYTES;
     for (const item of remainingKeys) {
       delete models[item.key];
       approxRemoved += item.approxBytes;
@@ -389,6 +393,7 @@ export function distillModelsDevPayload(
         currentBytes = encodedBytes(catalog);
         if (currentBytes <= MODELS_CATALOG_MAX_BYTES) break;
         approxRemoved = 0;
+        needed = currentBytes - MODELS_CATALOG_MAX_BYTES;
       }
     }
     syncPickerWithRetainedModels();

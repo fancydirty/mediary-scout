@@ -36,8 +36,8 @@ export interface ChannelTurnInput {
   externalUserId: string;
   externalMessageId: string;
   text: string;
-  /** Optional structured selection from interactive choice buttons (`pick:<tmdbId>:<mediaType>`). */
-  selectedChoice?: { tmdbId: number; mediaType: "movie" | "tv" } | undefined;
+  /** Optional structured selection from interactive choice buttons (`pick:<idx>:<tmdbId>:<mediaType>`). */
+  selectedChoice?: { index?: number | undefined; tmdbId: number; mediaType: "movie" | "tv" } | undefined;
 }
 
 export interface ChannelTurnReply {

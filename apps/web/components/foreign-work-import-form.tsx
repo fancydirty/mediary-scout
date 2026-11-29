@@ -6,9 +6,13 @@ import { importForeignWorkAction, type ForeignWorkImportActionResult } from "../
 import { runAction } from "../lib/run-action";
 
 export function ForeignWorkImportForm({
+  workflowRunId,
+  storageId,
   providerFileIds,
   suggestedTitle,
 }: {
+  workflowRunId?: string;
+  storageId?: string | null;
   providerFileIds: string[];
   suggestedTitle?: string;
 }) {
@@ -28,11 +32,14 @@ export function ForeignWorkImportForm({
         event.preventDefault();
         startTransition(async () => {
           const r = await runAction(
-            () => importForeignWorkAction({
-              providerFileIds,
-              movieTitle,
-              year: Number(year),
-            }),
+            () =>
+              importForeignWorkAction({
+                ...(workflowRunId ? { workflowRunId } : {}),
+                ...(storageId !== undefined ? { storageId } : {}),
+                providerFileIds,
+                movieTitle,
+                year: Number(year),
+              }),
             (msg) => setResult({ status: "failed", message: msg }),
           );
           if (!r.ok) return;

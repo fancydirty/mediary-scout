@@ -3545,6 +3545,7 @@ export interface ForeignWorkFinding {
 export interface ForeignWorkReview {
   workflowRunId: string;
   titleName: string;
+  connectedStorageId: string | null;
   findings: ForeignWorkFinding[];
 }
 
@@ -3559,10 +3560,17 @@ export async function getForeignWorkReview(workflowRunId: string): Promise<Forei
     .filter((event) => event.type === "foreign_work_detected")
     .map((event) => event.data as unknown as ForeignWorkFinding)
     .filter((finding) => Array.isArray(finding?.files) && finding.files.length > 0);
-  return { workflowRunId, titleName: snapshot.title.title, findings };
+  return {
+    workflowRunId,
+    titleName: snapshot.title.title,
+    connectedStorageId: snapshot.connectedStorageId ?? null,
+    findings,
+  };
 }
 
 export async function importForeignWorkFiles(input: {
+  workflowRunId?: string | undefined;
+  storageId?: string | null | undefined;
   providerFileIds: string[];
   movieTitle: string;
   year: number;
@@ -3580,9 +3588,32 @@ export async function importForeignWorkFiles(input: {
     // legacy `Title (Year)` form on purpose — `importForeignWorkAsMovie` supports
     // `{tmdb-N}` only when a caller passes tmdbId.
     const accountId = await getCurrentAccountId();
-    const parents = await getWorkerStorageParents(accountId);
+    const repository = getWorkflowRepository();
+    let targetStorageId: string | null | undefined = input.storageId;
+
+    if (input.workflowRunId) {
+      const snapshot = await repository.getWorkflowRunSnapshot(input.workflowRunId, accountId);
+      if (!snapshot) {
+        throw new Error("未找到对应的工作流记录或无访问权限");
+      }
+      const allowedIds = new Set<string>();
+      for (const ev of snapshot.workflowRun.auditEvents) {
+        if (ev.type !== "foreign_work_detected") continue;
+        const finding = ev.data as unknown as ForeignWorkFinding;
+        if (!Array.isArray(finding?.files)) continue;
+        for (const f of finding.files) {
+          if (typeof f?.providerFileId === "string") allowedIds.add(f.providerFileId);
+        }
+      }
+      if (input.providerFileIds.some((id) => !allowedIds.has(id))) {
+        throw new Error("提交的文件不属于该任务记录的待确认隔离区");
+      }
+      targetStorageId = snapshot.connectedStorageId ?? targetStorageId;
+    }
+
+    const parents = await getWorkerStorageParents(accountId, targetStorageId);
     return importForeignWorkAsMovie({
-      storage: await getWorkerStorageExecutor(accountId),
+      storage: await getWorkerStorageExecutor(accountId, targetStorageId),
       providerFileIds: input.providerFileIds,
       movieTitle: input.movieTitle,
       year: input.year,

@@ -293,6 +293,8 @@ export interface ForeignWorkImportActionResult {
 }
 
 export async function importForeignWorkAction(input: {
+  workflowRunId?: string;
+  storageId?: string | null;
   providerFileIds: string[];
   movieTitle: string;
   year: number;
@@ -316,6 +318,8 @@ export async function importForeignWorkAction(input: {
   }
   try {
     await importForeignWorkFiles({
+      ...(input.workflowRunId ? { workflowRunId: input.workflowRunId } : {}),
+      ...(input.storageId !== undefined ? { storageId: input.storageId } : {}),
       providerFileIds: input.providerFileIds,
       movieTitle,
       year,

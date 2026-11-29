@@ -250,6 +250,13 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
       async upsertMuseThread(entry: Parameters<InMemoryWorkflowRepository["upsertMuseThread"]>[0]) {
         return this.inner.upsertMuseThread(entry);
       }
+      async compareAndUpsertMuseThread(
+        entry: Parameters<InMemoryWorkflowRepository["compareAndUpsertMuseThread"]>[0],
+        expected: string | null,
+        expectedEpoch?: string | null,
+      ) {
+        return this.inner.compareAndUpsertMuseThread(entry, expected, expectedEpoch);
+      }
       async upsertUserMemory(entry: Parameters<InMemoryWorkflowRepository["upsertUserMemory"]>[0]) {
         this.flushedKeys.push(entry.key);
         return this.inner.upsertUserMemory(entry);

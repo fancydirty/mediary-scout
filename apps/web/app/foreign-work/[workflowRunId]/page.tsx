@@ -11,7 +11,7 @@ export default function ForeignWorkPage({
   searchParams,
 }: {
   params: Promise<{ workflowRunId: string }>;
-  searchParams?: Promise<{ w?: string }>;
+  searchParams?: Promise<{ w?: string | string[] }>;
 }) {
   return (
     <Suspense
@@ -41,11 +41,13 @@ async function ForeignWorkSurface({
   searchParams,
 }: {
   params: Promise<{ workflowRunId: string }>;
-  searchParams: Promise<{ w?: string }> | undefined;
+  searchParams: Promise<{ w?: string | string[] }> | undefined;
 }) {
   await connection();
   const resolvedSearch = (await searchParams) ?? {};
-  const workspace = await resolveGlobalWorkspace(resolvedSearch.w);
+  const rawW = resolvedSearch.w;
+  const w = Array.isArray(rawW) ? rawW[0] : rawW;
+  const workspace = await resolveGlobalWorkspace(w);
   const backHref = workspace.activeStorageId
     ? `/spaces?w=${encodeURIComponent(workspace.activeStorageId)}`
     : "/spaces";
@@ -95,6 +97,8 @@ async function ForeignWorkSurface({
                   ))}
                 </ul>
                 <ForeignWorkImportForm
+                  workflowRunId={review.workflowRunId}
+                  storageId={review.connectedStorageId ?? workspace.connectedStorageId}
                   providerFileIds={finding.files.map((file) => file.providerFileId)}
                 />
               </article>

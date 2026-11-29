@@ -1,7 +1,7 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { WeixinMuseBot } from "@media-track/workflow";
-import { reloadChannel } from "../../../../lib/channel-supervisor";
+import { withAccountChannelTransition } from "../../../../lib/channel-supervisor";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
   CHANNEL_WX_ALLOW_FROM_KEY,
@@ -90,16 +90,21 @@ export async function POST(request: NextRequest) {
   const current = await getWeixinConfig(repo, accountId);
 
   if (body.action === "toggle") {
-    if (!current.credentials) {
-      return NextResponse.json({ error: "请先扫码绑定微信影伴" }, { status: 400 });
+    const toggleOutcome = await withAccountChannelTransition(accountId, "wechat", async () => {
+      const latest = await getWeixinConfig(repo, accountId);
+      if (!latest.credentials) {
+        return { error: "请先扫码绑定微信影伴" as const };
+      }
+      await repo.setAccountSetting(accountId, CHANNEL_WX_ENABLED_KEY, body.enabled ? "1" : "0");
+      return { ok: true as const };
+    });
+    if ("error" in toggleOutcome) {
+      return NextResponse.json({ error: toggleOutcome.error }, { status: 400 });
     }
-    const nextEnabled = body.enabled;
-    await repo.setAccountSetting(accountId, CHANNEL_WX_ENABLED_KEY, nextEnabled ? "1" : "0");
-    await reloadChannel(accountId, "wechat");
     const updated = await getWeixinConfig(repo, accountId);
     return NextResponse.json({
       ok: true,
-      message: nextEnabled ? "已开启微信影伴通道" : "已暂停微信影伴通道",
+      message: body.enabled ? "已开启微信影伴通道" : "已暂停微信影伴通道",
       state: buildPublicWeixinState(updated),
     });
   }
@@ -149,10 +154,6 @@ export async function DELETE(request: NextRequest) {
   const accountId = accountOrErr;
 
   const repo = getWorkflowRepository();
-  // Disable and stop the live poller FIRST so an in-flight batch cannot overwrite cleared keys afterwards!
-  await repo.setAccountSetting(accountId, CHANNEL_WX_ENABLED_KEY, "0");
-  await reloadChannel(accountId, "wechat");
-
   const clearEntries: Array<{ key: string; value: string }> = [
     { key: CHANNEL_WX_CREDENTIALS_KEY, value: "" },
     { key: CHANNEL_WX_ENABLED_KEY, value: "0" },
@@ -161,11 +162,15 @@ export async function DELETE(request: NextRequest) {
     { key: CHANNEL_WX_ALLOW_FROM_KEY, value: "[]" },
     { key: CHANNEL_WX_STATUS_KEY, value: JSON.stringify({ state: "stopped" }) },
   ];
-  if (repo.setAccountSettingsBatch) {
-    await repo.setAccountSettingsBatch(accountId, clearEntries);
-  } else {
-    await Promise.all(clearEntries.map((e) => repo.setAccountSetting(accountId, e.key, e.value)));
-  }
+  // Strictly serialized with bind/toggle transitions: stops active poller BEFORE clearing
+  // persisted settings and reconciles runner state afterwards.
+  await withAccountChannelTransition(accountId, "wechat", async () => {
+    if (repo.setAccountSettingsBatch) {
+      await repo.setAccountSettingsBatch(accountId, clearEntries);
+    } else {
+      await Promise.all(clearEntries.map((e) => repo.setAccountSetting(accountId, e.key, e.value)));
+    }
+  });
 
   return NextResponse.json({ ok: true, message: "已断开并清除微信影伴绑定" });
 }

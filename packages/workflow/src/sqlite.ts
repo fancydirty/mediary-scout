@@ -98,6 +98,7 @@ import {
   isQueueClaimableKind,
   isStaleActiveWorkflowRun,
   MUSE_THREAD_EPOCH_SETTING_KEY,
+  MUSE_VALID_SQL_PREDICATE,
   passesQueuedRunDriveFilter,
   recoverOrphanRunningRun,
   reservationRequiresTrackedSeason,
@@ -1601,7 +1602,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         stmt.run(accountId, entry.key, entry.value);
       }
     });
-    tx();
+    tx.immediate();
   }
 
   async compareAndSetAccountSetting(
@@ -2057,7 +2058,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         );
       }
     });
-    tx();
+    tx.immediate();
   }
 
   async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {
@@ -2553,7 +2554,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       channel: string;
       created_at: string;
     };
-    const validPredicate = "role IN ('user', 'assistant') AND channel IN ('web', 'telegram', 'wechat')";
+    const validPredicate = MUSE_VALID_SQL_PREDICATE;
     let rows: Row[];
     if (options?.after) {
       rows = this.db
@@ -2619,7 +2620,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         )
         .run(accountId, MUSE_THREAD_EPOCH_SETTING_KEY, nextEpoch);
     });
-    tx();
+    tx.immediate();
   }
 
   async getMuseThread(accountId: string): Promise<MuseThreadRecord | null> {
@@ -2721,7 +2722,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         );
       return Number(res.changes ?? 0) === 1;
     });
-    return tx();
+    return tx.immediate();
   }
 
   async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {

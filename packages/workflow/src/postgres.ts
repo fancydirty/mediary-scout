@@ -53,6 +53,7 @@ import {
   isQueueClaimableKind,
   isStaleActiveWorkflowRun,
   MUSE_THREAD_EPOCH_SETTING_KEY,
+  MUSE_VALID_SQL_PREDICATE,
   reservationRequiresTrackedSeason,
   titleBlockFilter,
   type PersistedWorkflowRunSnapshot,
@@ -2314,7 +2315,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       channel: string;
       created_at: string;
     };
-    const validPredicate = "role IN ('user', 'assistant') AND channel IN ('web', 'telegram', 'wechat')";
+    const validPredicate = MUSE_VALID_SQL_PREDICATE;
     const result = options?.after
       ? await this.pool.query<Row>(
           "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +

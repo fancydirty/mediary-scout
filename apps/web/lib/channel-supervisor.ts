@@ -227,6 +227,59 @@ async function startAccountChannelUnlocked(
 }
 
 /**
+ * Serialized transition helper for bind / toggle / unbind operations on `(accountId, channel)`:
+ * 1. Serializes with all other reloads/transitions for the same `(accountId, channel)` via `serialLocks`.
+ * 2. Stops and drains any currently running poller BEFORE `mutate()` writes persisted settings,
+ *    guaranteeing no in-flight batch (`saveSyncBuf` / `saveContextToken`) can race against reset/unbind.
+ * 3. Reconciles the live runner with the final persisted settings inside `finally`.
+ */
+export async function withAccountChannelTransition<T>(
+  accountId: string,
+  channel: ExternalChannelKind,
+  mutate: () => Promise<T>,
+): Promise<T> {
+  const state = getState();
+  if (state.stopping || state.stopPromise) {
+    await state.stopPromise?.catch(() => undefined);
+  }
+  const capturedGen = state.generation;
+  const key = handleKey(accountId, channel);
+  const prevLock = state.serialLocks.get(key) ?? Promise.resolve();
+  let result!: T;
+  let caughtErr: unknown;
+  let hasErr = false;
+
+  const nextLock = prevLock
+    .catch(() => undefined)
+    .then(async () => {
+      const prev = state.handles.get(key);
+      if (prev) {
+        state.handles.delete(key);
+        await prev.stop().catch(() => undefined);
+      }
+      try {
+        result = await mutate();
+      } catch (err) {
+        caughtErr = err;
+        hasErr = true;
+      } finally {
+        await startAccountChannelUnlocked(accountId, channel, capturedGen).catch(() => undefined);
+      }
+    });
+
+  state.serialLocks.set(key, nextLock);
+  try {
+    await nextLock;
+  } finally {
+    if (state.serialLocks.get(key) === nextLock) {
+      state.serialLocks.delete(key);
+    }
+  }
+  if (hasErr) throw caughtErr;
+  return result;
+}
+
+/**
  * Serialized reload for a single `(accountId, channel)` pair:
  * strictly awaits any in-flight `stopAllChannels()` shutdown barrier and the old instance's
  * `stop()` BEFORE capturing generation or spawning the new poller.

@@ -415,11 +415,9 @@ function resolveSafeUserMessageId(
   }
   // Always scope client-supplied IDs by account hash so two accounts can NEVER collide
   // on the global `muse_messages.id` primary key; append a deterministic hash suffix when
-  // shortening long IDs so distinct client IDs sharing a 64-char prefix never collide either.
+  // shortening long unprefixed IDs so distinct client IDs sharing a 64-char prefix never collide.
   if (cleaned.startsWith(prefix)) {
-    if (cleaned.length <= 96) return cleaned;
-    const suffixHash = createHash("sha256").update(cleaned).digest("hex").slice(0, 12);
-    return `${cleaned.slice(0, 83)}_${suffixHash}`;
+    return cleaned;
   }
   if (cleaned.length <= 64) {
     return `${prefix}${cleaned}`;

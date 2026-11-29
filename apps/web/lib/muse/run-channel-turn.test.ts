@@ -47,6 +47,9 @@ vi.mock("./execute-action", async () => {
 
 vi.mock("../channel-supervisor", () => ({
   reloadChannel: vi.fn().mockResolvedValue(undefined),
+  withAccountChannelTransition: vi.fn(async (_accountId: string, _channel: string, mutate: () => Promise<unknown>) =>
+    mutate(),
+  ),
   stopAllChannels: vi.fn().mockResolvedValue(undefined),
   startChannelSupervisor: vi.fn(),
 }));

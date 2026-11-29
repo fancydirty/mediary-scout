@@ -56,14 +56,17 @@ export async function GET(request: NextRequest) {
   const q = (request.nextUrl.searchParams.get("q") ?? "").trim();
   const rawW = request.nextUrl.searchParams.get("w")?.trim() || undefined;
   const workspace = await resolveGlobalWorkspace(rawW);
-  // Preserve explicit primary-drive `?w=<id>` via `connectedStorageId`, while omitted `?w`
-  // leaves `connectedStorageId === null` -> `undefined` -> unified cross-drive scope.
+  // If an explicit `?w=` was requested but could not resolve to any connected drive
+  // (e.g. account has zero drives), do NOT widen to cross-drive scope; omit `?w` for unified scope.
+  const unresolvedExplicitDrive = Boolean(rawW) && workspace.connectedStorageId === null;
   const storageId = workspace.connectedStorageId ?? undefined;
 
-  const [wall, inProgress] = await Promise.all([
-    getLibraryWall(storageId),
-    getInProgressTitles(storageId),
-  ]);
+  const [wall, inProgress] = unresolvedExplicitDrive
+    ? [[], []]
+    : await Promise.all([
+        getLibraryWall(storageId),
+        getInProgressTitles(storageId),
+      ]);
 
   const lower = q.toLowerCase();
   const localMatches = wall

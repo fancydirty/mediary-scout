@@ -316,7 +316,11 @@ export async function runMuseChannelTurn(opts: RunMuseChannelTurnOptions): Promi
   // Also recognize the legacy sanitized reply ID during rollout so delayed webhook redeliveries
   // from before upgrade are still deduplicated.
   const safeExtId = createStableExternalId(input.externalMessageId);
-  const legacySafeExtId = input.externalMessageId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+  // Only match the legacy sanitized reply ID when raw ID is injective under legacy sanitization
+  // so distinct IDs like "a.b" and "ab" can never cross-deduplicate!
+  const legacySafeExtId = /^[a-zA-Z0-9_-]{1,48}$/.test(input.externalMessageId)
+    ? input.externalMessageId
+    : null;
   const userMessageId = `ch_${input.channel}_${safeExtId}`;
   const replyMessageId = `${userMessageId}_reply`;
   const legacyReplyMessageId = legacySafeExtId ? `ch_${input.channel}_${legacySafeExtId}_reply` : null;
@@ -473,10 +477,20 @@ async function executeMuseChannelTurnInner(params: {
       channel: input.channel,
       externalUserId: input.externalUserId,
     });
-    const picked = recentChoices?.find(
-      (c) =>
-        c.tmdbId === input.selectedChoice!.tmdbId && c.mediaType === input.selectedChoice!.mediaType,
-    );
+    const indexed =
+      input.selectedChoice.index !== undefined
+        ? recentChoices?.[input.selectedChoice.index]
+        : undefined;
+    const picked =
+      indexed &&
+      indexed.tmdbId === input.selectedChoice.tmdbId &&
+      indexed.mediaType === input.selectedChoice.mediaType
+        ? indexed
+        : recentChoices?.find(
+            (c) =>
+              c.tmdbId === input.selectedChoice!.tmdbId &&
+              c.mediaType === input.selectedChoice!.mediaType,
+          );
     if (picked) {
       effectiveUserPrompt = `我点选了刚推荐的《${picked.title}》(${picked.year}, ${
         picked.mediaType === "movie" ? "电影" : "剧集"
@@ -701,14 +715,18 @@ export async function handleChannelConfirmCallback(params: {
   if (params.callback.decision === "no") {
     const msg = `好的，已取消对《${record.input.title}》的操作。`;
     if (repo.appendMuseMessage) {
-      await repo.appendMuseMessage({
-        id: `cb_${record.confirmId}_no`,
-        accountId: params.accountId,
-        role: "assistant",
-        partsJson: JSON.stringify([{ type: "text", text: msg }]),
-        channel: record.channel,
-        createdAt: new Date().toISOString(),
-      });
+      // Confirmation has already been atomically consumed; best-effort history note must not
+      // fail the cancellation contract or leave buttons stuck.
+      await repo
+        .appendMuseMessage({
+          id: `cb_${record.confirmId}_no`,
+          accountId: params.accountId,
+          role: "assistant",
+          partsJson: JSON.stringify([{ type: "text", text: msg }]),
+          channel: record.channel,
+          createdAt: new Date().toISOString(),
+        })
+        .catch(() => undefined);
     }
     return { ok: true, message: msg };
   }

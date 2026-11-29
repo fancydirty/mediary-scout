@@ -308,13 +308,17 @@ export async function fetchWithPinnedAddress(
           }
         }
         const effectiveStatus = status || 502;
-        const bodyless =
-          effectiveStatus === 101 ||
-          effectiveStatus === 204 ||
-          effectiveStatus === 205 ||
-          effectiveStatus === 304;
+        if (effectiveStatus < 200 || effectiveStatus > 599) {
+          finishError(new Error(`Unsupported HTTP response status: ${effectiveStatus}`));
+          return;
+        }
+        const bodyless = effectiveStatus === 204 || effectiveStatus === 205 || effectiveStatus === 304;
         const buf = bodyless ? null : Buffer.concat(chunks);
-        resolve(new Response(buf, { status: effectiveStatus, headers }));
+        try {
+          resolve(new Response(buf, { status: effectiveStatus, headers }));
+        } catch (err) {
+          finishError(err instanceof Error ? err : new Error(String(err)));
+        }
       });
       res.on("error", (err) => finishError(err));
     });

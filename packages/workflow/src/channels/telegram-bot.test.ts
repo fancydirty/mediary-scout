@@ -108,7 +108,7 @@ describe("telegram-bot pure helpers", () => {
       },
     ]);
     const cbBtn = choicesKb.inline_keyboard[0]![0]!;
-    expect("callback_data" in cbBtn && cbBtn.callback_data).toBe("pick:335984:movie");
+    expect("callback_data" in cbBtn && cbBtn.callback_data).toBe("pick:0:335984:movie");
   });
 });
 
