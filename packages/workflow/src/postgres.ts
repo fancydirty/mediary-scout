@@ -1524,26 +1524,40 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
 
   async pruneExpiredMuseToolCallSettings(accountId: string, nowMs: number): Promise<number> {
     await this.ensureSchema();
+    const PAGE_SIZE = 100;
+    const MAX_DELETES = 100;
     const escapedPrefix = MUSE_TOOL_CALL_SETTING_PREFIX.replace(/[\\%_]/g, "\\$&");
-    const res = await this.pool.query<{ key: string; value: string }>(
-      "SELECT key, value FROM account_settings WHERE account_id = $1 AND key LIKE $2 ESCAPE '\\'",
-      [accountId, `${escapedPrefix}%`],
-    );
-    let removed = 0;
-    for (const row of res.rows) {
-      if (
-        !row.key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) ||
-        !isPrunableMuseToolCallSetting(row.value, nowMs)
-      ) {
-        continue;
-      }
-      const del = await this.pool.query(
-        "DELETE FROM account_settings WHERE account_id = $1 AND key = $2 AND value = $3",
-        [accountId, row.key, row.value],
+    const keys: string[] = [];
+    const values: string[] = [];
+    let cursor = "";
+    while (keys.length < MAX_DELETES) {
+      const res = await this.pool.query<{ key: string; value: string }>(
+        "SELECT key, value FROM account_settings WHERE account_id = $1 AND key LIKE $2 ESCAPE '\\' AND key > $3 ORDER BY key ASC LIMIT $4",
+        [accountId, `${escapedPrefix}%`, cursor, PAGE_SIZE],
       );
-      removed += Number(del.rowCount ?? 0);
+      if (res.rows.length === 0) break;
+      cursor = res.rows[res.rows.length - 1]!.key;
+      for (const row of res.rows) {
+        if (
+          row.key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) &&
+          isPrunableMuseToolCallSetting(row.value, nowMs)
+        ) {
+          keys.push(row.key);
+          values.push(row.value);
+          if (keys.length >= MAX_DELETES) break;
+        }
+      }
+      if (res.rows.length < PAGE_SIZE) break;
     }
-    return removed;
+    if (keys.length === 0) return 0;
+
+    // Single bounded value-guarded batch DELETE (eliminates N+1 round trips).
+    const del = await this.pool.query(
+      "DELETE FROM account_settings AS a USING unnest($2::text[], $3::text[]) AS v(k, val) " +
+        "WHERE a.account_id = $1 AND a.key = v.k AND a.value = v.val",
+      [accountId, keys, values],
+    );
+    return Number(del.rowCount ?? 0);
   }
 
   async compareAndSetAccountSetting(

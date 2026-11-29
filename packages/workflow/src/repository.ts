@@ -682,28 +682,128 @@ export class DuplicateUsernameError extends Error {
 
 export const MUSE_TOOL_CALL_SETTING_PREFIX = "muse:tool_call:";
 
+export interface DurableMuseToolCallResult {
+  ok: boolean;
+  status: string;
+  httpStatus: number;
+  message: string;
+  landedCount?: number | undefined;
+  deduplicated?: boolean | undefined;
+}
+
+export interface DurableMuseToolCallUncertainResult {
+  ok: false;
+  status: "aborted_in_flight";
+  httpStatus: 503;
+  message: string;
+}
+
+export type DurableMuseToolCallRecord =
+  | { state: "in_progress"; token: string; expiresAt: number }
+  | { state: "done"; result: DurableMuseToolCallResult; expiresAt: number }
+  | { state: "aborted_uncertain"; result: DurableMuseToolCallUncertainResult }
+  | { state: "released" };
+
+function isValidHttpStatusCode(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 200 && value <= 599;
+}
+
+function parseDurableMuseToolCallResult(raw: unknown): DurableMuseToolCallResult | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.ok !== "boolean") return null;
+  if (typeof r.status !== "string" || r.status.length === 0) return null;
+  if (!isValidHttpStatusCode(r.httpStatus)) return null;
+  if (typeof r.message !== "string") return null;
+  if (
+    r.landedCount !== undefined &&
+    (typeof r.landedCount !== "number" || !Number.isInteger(r.landedCount) || r.landedCount < 0)
+  ) {
+    return null;
+  }
+  if (r.deduplicated !== undefined && typeof r.deduplicated !== "boolean") return null;
+  return {
+    ok: r.ok,
+    status: r.status,
+    httpStatus: r.httpStatus,
+    message: r.message,
+    ...(r.landedCount !== undefined ? { landedCount: r.landedCount } : {}),
+    ...(r.deduplicated !== undefined ? { deduplicated: r.deduplicated } : {}),
+  };
+}
+
+/**
+ * Single canonical parser shared by both claim verification (`execute-action.ts`) and
+ * expired-record pruning (InMemory/SQLite/Postgres repositories). Any record rejected here
+ * (empty string, invalid JSON, missing `token`/`result`, invalid `httpStatus`, etc.) is
+ * treated as malformed fail-closed and NEVER pruned.
+ */
+export function parseDurableMuseToolCallSetting(raw: string): DurableMuseToolCallRecord | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (obj.state === "released") {
+    return { state: "released" };
+  }
+  if (obj.state === "in_progress") {
+    if (
+      typeof obj.token !== "string" ||
+      obj.token.length === 0 ||
+      typeof obj.expiresAt !== "number" ||
+      !Number.isFinite(obj.expiresAt)
+    ) {
+      return null;
+    }
+    return { state: "in_progress", token: obj.token, expiresAt: obj.expiresAt };
+  }
+  if (obj.state === "done") {
+    if (typeof obj.expiresAt !== "number" || !Number.isFinite(obj.expiresAt)) return null;
+    const result = parseDurableMuseToolCallResult(obj.result);
+    if (!result) return null;
+    return { state: "done", result, expiresAt: obj.expiresAt };
+  }
+  if (obj.state === "aborted_uncertain") {
+    const result = parseDurableMuseToolCallResult(obj.result);
+    if (
+      !result ||
+      result.ok !== false ||
+      result.status !== "aborted_in_flight" ||
+      result.httpStatus !== 503 ||
+      result.message.length === 0
+    ) {
+      return null;
+    }
+    return {
+      state: "aborted_uncertain",
+      result: {
+        ok: false,
+        status: "aborted_in_flight",
+        httpStatus: 503,
+        message: result.message,
+      },
+    };
+  }
+  return null;
+}
+
 /**
  * Pure predicate deciding whether a `muse:tool_call:*` account setting is safe to delete.
- * Only `released` records and expired `done`/`in_progress` records are prunable;
- * `aborted_uncertain`, active entries, and malformed values are strictly preserved.
+ * Uses the exact same validator as the claim path so malformed records (e.g. expired `done`
+ * missing `result`, expired `in_progress` missing `token`, invalid `httpStatus`) are NEVER pruned.
  */
 export function isPrunableMuseToolCallSetting(raw: string, nowMs: number): boolean {
-  try {
-    const parsed = JSON.parse(raw) as { state?: unknown; expiresAt?: unknown };
-    if (!parsed || typeof parsed !== "object") return false;
-    if (parsed.state === "released") return true;
-    if (
-      (parsed.state === "done" || parsed.state === "in_progress") &&
-      typeof parsed.expiresAt === "number" &&
-      Number.isFinite(parsed.expiresAt) &&
-      parsed.expiresAt <= nowMs
-    ) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
+  const parsed = parseDurableMuseToolCallSetting(raw);
+  if (!parsed) return false;
+  if (parsed.state === "released") return true;
+  if (parsed.state === "done" || parsed.state === "in_progress") {
+    return parsed.expiresAt <= nowMs;
   }
+  return false;
 }
 
 export class InMemoryWorkflowRepository implements WorkflowRepository {
@@ -803,8 +903,10 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   async pruneExpiredMuseToolCallSettings(accountId: string, nowMs: number): Promise<number> {
     const bucket = this.accountSettings.get(accountId);
     if (!bucket) return 0;
+    const MAX_DELETES = 100;
     let removed = 0;
     for (const [key, value] of [...bucket.entries()]) {
+      if (removed >= MAX_DELETES) break;
       if (key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) && isPrunableMuseToolCallSetting(value, nowMs)) {
         bucket.delete(key);
         removed += 1;

@@ -1634,27 +1634,44 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   async pruneExpiredMuseToolCallSettings(accountId: string, nowMs: number): Promise<number> {
+    const PAGE_SIZE = 100;
+    const MAX_DELETES = 100;
     const escapedPrefix = MUSE_TOOL_CALL_SETTING_PREFIX.replace(/[\\%_]/g, "\\$&");
-    const selectStmt = this.db.prepare(
-      "SELECT key, value FROM account_settings WHERE account_id = ? AND key LIKE ? ESCAPE '\\'",
+    const pageStmt = this.db.prepare(
+      "SELECT key, value FROM account_settings WHERE account_id = ? AND key LIKE ? ESCAPE '\\' AND key > ? ORDER BY key ASC LIMIT ?",
     );
-    const deleteStmt = this.db.prepare(
-      "DELETE FROM account_settings WHERE account_id = ? AND key = ? AND value = ?",
-    );
-    const tx = this.db.transaction(() => {
-      const rows = selectStmt.all(accountId, `${escapedPrefix}%`) as Array<{
+    // Scan and parse in bounded pages OUTSIDE any write lock so unrelated writers are never blocked,
+    // and skip acquiring a write transaction altogether when zero rows qualify for deletion.
+    const candidates: Array<{ key: string; value: string }> = [];
+    let cursor = "";
+    while (candidates.length < MAX_DELETES) {
+      const rows = pageStmt.all(accountId, `${escapedPrefix}%`, cursor, PAGE_SIZE) as Array<{
         key: string;
         value: string;
       }>;
-      let removed = 0;
+      if (rows.length === 0) break;
+      cursor = rows[rows.length - 1]!.key;
       for (const row of rows) {
         if (
           row.key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) &&
           isPrunableMuseToolCallSetting(row.value, nowMs)
         ) {
-          const info = deleteStmt.run(accountId, row.key, row.value);
-          removed += Number(info.changes ?? 0);
+          candidates.push(row);
+          if (candidates.length >= MAX_DELETES) break;
         }
+      }
+      if (rows.length < PAGE_SIZE) break;
+    }
+    if (candidates.length === 0) return 0;
+
+    const deleteStmt = this.db.prepare(
+      "DELETE FROM account_settings WHERE account_id = ? AND key = ? AND value = ?",
+    );
+    const tx = this.db.transaction(() => {
+      let removed = 0;
+      for (const row of candidates) {
+        const info = deleteStmt.run(accountId, row.key, row.value);
+        removed += Number(info.changes ?? 0);
       }
       return removed;
     });
