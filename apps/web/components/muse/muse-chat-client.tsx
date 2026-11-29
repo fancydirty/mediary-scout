@@ -202,7 +202,14 @@ export function MuseChatClient({
             return { body: { ...base, messages: outgoing } };
           }
           if (trigger === "regenerate-message") {
-            return { body: { ...base, mode: "regenerate" } };
+            const lastAssistant = [...outgoing].reverse().find((m) => m.role === "assistant");
+            return {
+              body: {
+                ...base,
+                mode: "regenerate",
+                ...(lastAssistant?.id ? { messageId: lastAssistant.id } : {}),
+              },
+            };
           }
           const last = outgoing[outgoing.length - 1];
           if (last?.role === "assistant") {
@@ -291,7 +298,7 @@ export function MuseChatClient({
     status,
     error,
   } = useChat<MuseUIMessage>({
-    id: `muse:${initialHistory.accountId}`,
+    id: `muse:${initialHistory.accountId}:${storageId ?? "default"}`,
     generateId: generateClientUserMessageId,
     messages: initialHistory.messages,
     transport,
@@ -368,6 +375,9 @@ export function MuseChatClient({
   }, [hasMore, loadingOlder, nextBeforeCursor, setMessages, showToast, storageId]);
 
   const handleClearConfirmed = useCallback(async () => {
+    if (isBusy) {
+      await stop();
+    }
     setClearDialogOpen(false);
     if (isDemo) {
       setMessages([]);
@@ -377,7 +387,11 @@ export function MuseChatClient({
       return;
     }
     try {
-      const res = await fetch(`/api/muse/history?keepMemories=${keepMemoriesOnClear ? "true" : "false"}`, {
+      const qs = new URLSearchParams({
+        keepMemories: keepMemoriesOnClear ? "true" : "false",
+      });
+      if (storageId) qs.set("w", storageId);
+      const res = await fetch(`/api/muse/history?${qs.toString()}`, {
         method: "DELETE",
       });
       if (!res.ok) {
@@ -394,7 +408,7 @@ export function MuseChatClient({
     } catch {
       showToast("清空失败，请检查网络连接");
     }
-  }, [isDemo, keepMemoriesOnClear, setMessages, showToast]);
+  }, [isBusy, isDemo, keepMemoriesOnClear, setMessages, showToast, stop, storageId]);
 
   const handleDeleteMessage = useCallback(
     async (messageId: string) => {
@@ -937,7 +951,7 @@ export function MuseChatClient({
             <Button variant="ghost" size="sm" onClick={() => setClearDialogOpen(false)}>
               取消
             </Button>
-            <Button variant="primary" size="sm" onClick={() => void handleClearConfirmed()}>
+            <Button variant="primary" size="sm" disabled={isBusy} onClick={() => void handleClearConfirmed()}>
               确认清空
             </Button>
           </div>

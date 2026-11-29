@@ -7,8 +7,9 @@ import {
 } from "@media-track/workflow";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
+  fetchPinnedLlmEndpoint,
+  resolveAndValidateLlmEndpoint,
   resolveSafeProbeApiKey,
-  validateLlmEndpointUrl,
 } from "../../../../lib/llm-endpoint-guard";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
@@ -52,7 +53,7 @@ export async function POST(request: NextRequest) {
   const settings = getAccountScopedSettings(accountId);
   const resolved = await resolveAgentModelConfig(settings);
   const rawBaseURL = body.baseURL?.trim() || resolved.baseURL || "";
-  const urlCheck = validateLlmEndpointUrl(rawBaseURL);
+  const urlCheck = await resolveAndValidateLlmEndpoint(rawBaseURL);
   if (!urlCheck.ok) {
     return NextResponse.json({ error: urlCheck.error }, { status: 400 });
   }
@@ -80,19 +81,20 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const res = await fetch(modelsEndpoint, {
+    const res = await fetchPinnedLlmEndpoint(modelsEndpoint, urlCheck.pinned, {
       method: "GET",
       headers,
-      redirect: "error",
       signal: AbortSignal.timeout(6_000),
     });
     if (!res.ok) {
-      const msg =
-        res.status === 401
-          ? "API Key 无效或未填写（HTTP 401）"
-          : res.status === 404
-            ? "该接口未提供 /models 列表接口，请直接输入 Model ID"
-            : `拉取模型列表失败（HTTP ${res.status}）`;
+      let msg: string;
+      if (res.status === 401) {
+        msg = "API Key 无效或未填写（HTTP 401）";
+      } else if (res.status === 404) {
+        msg = "该接口未提供 /models 列表接口，请直接输入 Model ID";
+      } else {
+        msg = `拉取模型列表失败（HTTP ${res.status}）`;
+      }
       return NextResponse.json({ error: msg }, { status: 502 });
     }
 

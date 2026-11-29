@@ -26,6 +26,7 @@ const PlaybackProgressInputSchema = z.object({
   applyToTitle: z.boolean().optional(),
   event: z.enum(["timeupdate", "pause", "seek", "ended", "close"]).optional(),
   clientTimestampMs: z.number().int().positive().optional(),
+  clientSessionId: z.string().min(1).max(64).optional(),
 });
 
 // Bounded per-item client clock watermark so we only reject truly out-of-order packets
@@ -217,7 +218,12 @@ export async function POST(request: NextRequest) {
   // Normalize movie coordinates BEFORE lookup so existing record is always found accurately
   const normSeason = mediaType === "movie" ? 1 : seasonNumber;
   const normEpisode = mediaType === "movie" ? 1 : episodeNumber;
-  const itemKey = `${accountId}:${mediaType}:${tmdbId}:${normSeason}:${normEpisode}`;
+  const clientScope =
+    parsed.data.clientSessionId?.trim() ||
+    request.headers.get("x-mediary-session")?.trim() ||
+    request.headers.get("user-agent")?.trim().slice(0, 64) ||
+    "default";
+  const watermarkKey = `${accountId}:${mediaType}:${tmdbId}:${normSeason}:${normEpisode}:${clientScope}`;
 
   const existing = repo.getPlaybackProgress
     ? (await repo.getPlaybackProgress({
@@ -234,9 +240,9 @@ export async function POST(request: NextRequest) {
       : undefined;
 
   // Reject stale out-of-order `timeupdate` packets using same-client monotonic timestamps only
-  // (immune to browser-vs-NAS clock skew).
+  // (scoped per client session/UA so two devices with different clocks never block each other!).
   if (clientTimestampMs !== undefined) {
-    const lastClientTs = lastClientTimestampByItem.get(itemKey);
+    const lastClientTs = lastClientTimestampByItem.get(watermarkKey);
     if (event === "timeupdate" && lastClientTs !== undefined && clientTimestampMs < lastClientTs) {
       const existingPos = existing?.positionTicks ?? 0;
       const existingDur = existing?.durationTicks ?? 0;
@@ -254,7 +260,7 @@ export async function POST(request: NextRequest) {
         { headers: NO_STORE },
       );
     }
-    recordClientWatermark(itemKey, clientTimestampMs);
+    recordClientWatermark(watermarkKey, clientTimestampMs);
   }
 
   const incomingDurationTicks = Math.round(durationSeconds * PLAYBACK_TICKS_PER_SECOND);
@@ -263,9 +269,12 @@ export async function POST(request: NextRequest) {
     incomingDurationTicks > 0 ? incomingDurationTicks : (existing?.durationTicks ?? 0);
   const effectiveDurationSeconds = effectiveDurationTicks / PLAYBACK_TICKS_PER_SECOND;
 
-  const incomingPositionTicks = Math.round(positionSeconds * PLAYBACK_TICKS_PER_SECOND);
+  // Clamp reported positionSeconds to effectiveDurationSeconds when duration is known
+  const normalizedPositionSeconds =
+    effectiveDurationSeconds > 0 ? Math.min(positionSeconds, effectiveDurationSeconds) : positionSeconds;
+  const incomingPositionTicks = Math.round(normalizedPositionSeconds * PLAYBACK_TICKS_PER_SECOND);
   const reachedEnd =
-    event === "ended" || hasReachedWatchedThreshold(positionSeconds, effectiveDurationSeconds);
+    event === "ended" || hasReachedWatchedThreshold(normalizedPositionSeconds, effectiveDurationSeconds);
 
   // Sticky `played`: rewatching an already-finished item preserves `played: true` unless explicitly toggled false
   const played =
@@ -282,13 +291,13 @@ export async function POST(request: NextRequest) {
   } else if (
     parsed.data.played === undefined &&
     event !== "seek" &&
-    positionSeconds < floorSeconds &&
+    normalizedPositionSeconds < floorSeconds &&
     existingPosTicks > incomingPositionTicks
   ) {
     // Protect an existing meaningful resume point from startup `positionSeconds: 0` or sub-floor
     // `timeupdate` / `pause` / `close` events before initial resume seek settles.
     storedPositionTicks = existingPosTicks;
-  } else if (positionSeconds < floorSeconds && parsed.data.played === undefined) {
+  } else if (normalizedPositionSeconds < floorSeconds && parsed.data.played === undefined) {
     // Do not pollute Continue Watching with accidental <15s opens or explicit seek-to-0 restarts
     storedPositionTicks = 0;
   } else {

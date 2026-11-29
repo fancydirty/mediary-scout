@@ -141,12 +141,9 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
   // because TMDB IDs are only unique within a media type.
   const continueWatching: CinemaContinueItem[] = [];
   const seenContinue = new Set<string>();
-  const latestProgressByKey = new Map<string, PlaybackProgress>();
+  const bestResumableByKey = new Map<string, PlaybackProgress>();
   for (const row of progressRows) {
     const key = mediaKey(row.mediaType, row.tmdbId);
-    if (!latestProgressByKey.has(key)) {
-      latestProgressByKey.set(key, row);
-    }
     if (row.played || row.positionTicks <= 0) continue;
     if (
       !isMeaningfulResumePosition(
@@ -155,6 +152,9 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
       )
     ) {
       continue;
+    }
+    if (!bestResumableByKey.has(key)) {
+      bestResumableByKey.set(key, row);
     }
     if (seenContinue.has(key)) continue;
     const entry = entryByKey.get(key);
@@ -175,6 +175,20 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
       remainingLabel: formatRemainingLabel(row),
     });
     if (continueWatching.length >= 3) break;
+  }
+
+  // Ensure every poster entry outside the top-3 continue shelf still resolves its best resumable episode
+  for (const row of progressRows) {
+    const key = mediaKey(row.mediaType, row.tmdbId);
+    if (bestResumableByKey.has(key) || row.played || row.positionTicks <= 0) continue;
+    if (
+      isMeaningfulResumePosition(
+        row.positionTicks / PLAYBACK_TICKS_PER_SECOND,
+        row.durationTicks / PLAYBACK_TICKS_PER_SECOND,
+      )
+    ) {
+      bestResumableByKey.set(key, row);
+    }
   }
 
   // Hero items: prioritize in-progress titles, then titles with real backdrops
@@ -206,16 +220,7 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
   }
 
   const heroItems: CinemaHeroItem[] = heroPool.map((entry) => {
-    const prog = latestProgressByKey.get(mediaKey(entry.type, entry.tmdbId));
-    const activeProg =
-      prog &&
-      !prog.played &&
-      isMeaningfulResumePosition(
-        prog.positionTicks / PLAYBACK_TICKS_PER_SECOND,
-        prog.durationTicks / PLAYBACK_TICKS_PER_SECOND,
-      )
-        ? prog
-        : null;
+    const activeProg = bestResumableByKey.get(mediaKey(entry.type, entry.tmdbId)) ?? null;
     const typeLabel =
       entry.type === "movie"
         ? "电影"

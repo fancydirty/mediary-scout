@@ -101,7 +101,15 @@ export async function GET(
       );
     }
     const text = decodeSubtitleBytes(bytes, record.fileName);
-    const vtt = convertSubtitleToWebVtt(text, record.ext);
+    let vtt: string;
+    try {
+      vtt = convertSubtitleToWebVtt(text, record.ext);
+    } catch {
+      return NextResponse.json(
+        { error: "字幕文件损坏或格式不受支持，暂无法转换" },
+        { status: 422, headers: SUBTITLE_NO_STORE },
+      );
+    }
     return new NextResponse(vtt, {
       status: 200,
       headers: {

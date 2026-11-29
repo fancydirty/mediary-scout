@@ -385,20 +385,28 @@ export function CinemaWebPlayer({
         if (options.notifyUi) {
           emitLocalProgressSync(positionSeconds, durationSeconds, options.explicitPlayed);
         }
+        const sendFallbackBeacon = () => {
+          if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+            navigator.sendBeacon("/api/playback/progress", new Blob([payload], { type: "application/json" }));
+          }
+        };
         try {
           void fetch("/api/playback/progress", {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: payload,
             keepalive: true,
-          }).catch(() => undefined);
-          return;
+          })
+            .then((res) => {
+              if (!res.ok) sendFallbackBeacon();
+            })
+            .catch(() => {
+              sendFallbackBeacon();
+            });
         } catch {
-          if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
-            navigator.sendBeacon("/api/playback/progress", new Blob([payload], { type: "application/json" }));
-            return;
-          }
+          sendFallbackBeacon();
         }
+        return;
       }
 
       void fetch("/api/playback/progress", {

@@ -851,16 +851,24 @@ export class WeixinMuseBot {
           pollTimeoutMs = Math.min(Math.max(resp.longpolling_timeout_ms, 5_000), 60_000);
         }
 
-        if (resp.get_updates_buf && resp.get_updates_buf !== syncBuf) {
-          syncBuf = resp.get_updates_buf;
-          await this.opts.saveSyncBuf(syncBuf);
-        }
-
         await this.emitStatus({ state: "running", lastPollAt: new Date().toISOString() });
 
+        let batchInterrupted = false;
         for (const msg of resp.msgs ?? []) {
-          if (this.stopping || this.stopController.signal.aborted) break;
+          if (this.stopping || this.stopController.signal.aborted) {
+            batchInterrupted = true;
+            break;
+          }
           await this.handleInboundMessage(msg);
+        }
+
+        // Commit the sync cursor ONLY after every message in the batch has been handled so a
+        // mid-batch crash or shutdown replays unhandled messages (absorbed by inbound dedup).
+        if (!batchInterrupted && !this.stopping && !this.stopController.signal.aborted) {
+          if (resp.get_updates_buf && resp.get_updates_buf !== syncBuf) {
+            syncBuf = resp.get_updates_buf;
+            await this.opts.saveSyncBuf(syncBuf);
+          }
         }
       } catch (err) {
         if (this.stopping || this.stopController.signal.aborted) break;

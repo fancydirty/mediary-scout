@@ -234,7 +234,15 @@ export default function SettingsPage({
   );
 
   return (
-    <Suspense fallback={<CinemaShell active="settings">{content}</CinemaShell>}>
+    <Suspense
+      fallback={
+        <CinemaShell active="settings">
+          <div className="m2-container" aria-busy="true">
+            <div className="h-[320px] rounded-[20px] bg-[var(--m2-paper-1)]" />
+          </div>
+        </CinemaShell>
+      }
+    >
       <SettingsWorkspaceShell searchParams={searchParams}>{content}</SettingsWorkspaceShell>
     </Suspense>
   );
@@ -464,6 +472,7 @@ async function LlmConfigSection() {
           modelId={fromFreePreset ? FREE_LLM_PRESET.modelId : modelId}
           apiKeySet={apiKeySet}
           apiKeyMask={apiKeyMask}
+          hasEffectiveConfig={Boolean(effectiveLlm.baseURL && effectiveLlm.modelId)}
         />
       </ServiceBlock>
       <ServiceBlock

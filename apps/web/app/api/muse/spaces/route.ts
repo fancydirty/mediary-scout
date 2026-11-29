@@ -1,6 +1,7 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { createAgentModel, llmConfigError } from "@media-track/workflow";
 import type { LanguageModel } from "ai";
+import { z } from "zod";
 import { getCinemaLibraryData } from "../../../../lib/cinema-library";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
@@ -55,6 +56,14 @@ export async function GET() {
  * `@json-render` Spec composition (`catalog.prompt()` + `buildUserPrompt()` + `compileSpecStream`
  * + strict validation & repair), or reset a Space cleanly back to its studio preset.
  */
+const SpaceMutationBodySchema = z.object({
+  slug: z.string().max(80).optional(),
+  title: z.string().max(120).optional(),
+  instruction: z.string().max(2000).optional(),
+  storageId: z.string().max(120).optional(),
+  reset: z.boolean().optional(),
+});
+
 export async function POST(request: NextRequest) {
   await connection();
   if (!isSameOriginMutation(request)) {
@@ -65,15 +74,14 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "请求必须使用 JSON 格式" }, { status: 415 });
   }
 
-  const body = (await request.json().catch(() => ({}))) as {
-    slug?: string;
-    title?: string;
-    instruction?: string;
-    storageId?: string;
-    reset?: boolean;
-  };
+  const rawBody = await request.json().catch(() => null);
+  const parsedBody = SpaceMutationBodySchema.safeParse(rawBody);
+  if (!parsedBody.success) {
+    return NextResponse.json({ error: "空间请求参数格式无效" }, { status: 400 });
+  }
+  const body = parsedBody.data;
   const instruction = (body.instruction ?? "").trim();
-  const wantsReset = Boolean(body.reset);
+  const wantsReset = body.reset === true;
   if (!wantsReset && !instruction) {
     return NextResponse.json({ error: "请输入调整说明" }, { status: 400 });
   }
@@ -185,11 +193,17 @@ export async function POST(request: NextRequest) {
     source = tuned.source;
   }
 
-  if (!demo && accountId && accountId !== "acct_unauthenticated" && repo.upsertMuseSpace) {
-    if (wantsReset && BUILTIN_SPACE_TITLES[slug] && repo.deleteMuseSpace) {
+  if (!demo && accountId && accountId !== "acct_unauthenticated") {
+    if (wantsReset && BUILTIN_SPACE_TITLES[slug]) {
+      if (!repo.deleteMuseSpace) {
+        return NextResponse.json({ error: "当前存储不支持重置空间" }, { status: 501 });
+      }
       // Resetting a built-in space deletes its custom override row so preset stays authoritative
       await repo.deleteMuseSpace(accountId, slug);
     } else {
+      if (!repo.upsertMuseSpace) {
+        return NextResponse.json({ error: "当前存储不支持保存空间" }, { status: 501 });
+      }
       await repo.upsertMuseSpace({
         id: existing?.id ?? `space_${slug}_${accountId}`,
         accountId,
@@ -230,8 +244,9 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: "内置空间或非法标识不可删除" }, { status: 400 });
   }
   const repo = getWorkflowRepository();
-  if (repo.deleteMuseSpace) {
-    await repo.deleteMuseSpace(accountId, slug);
+  if (!repo.deleteMuseSpace) {
+    return NextResponse.json({ error: "当前存储不支持删除空间" }, { status: 501 });
   }
+  await repo.deleteMuseSpace(accountId, slug);
   return NextResponse.json({ ok: true });
 }

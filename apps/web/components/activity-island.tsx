@@ -57,15 +57,19 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
   // Reset per-drive observation state whenever the workspace drive changes.
   useEffect(() => {
     pollAbort.current?.abort();
+    pollAbort.current = null;
     seenActive.current = new Set();
     notifiedCompleted.current = new Set();
     setDismissedDoneIds(new Set());
     setView({ active: [], recentCompleted: [] });
   }, [storageId]);
 
-  const poll = useCallback(async () => {
+  const poll = useCallback(async (force = false) => {
     if (typeof document !== "undefined" && document.hidden) return;
-    pollAbort.current?.abort();
+    if (pollAbort.current) {
+      if (!force) return;
+      pollAbort.current.abort();
+    }
     const ctrl = new AbortController();
     pollAbort.current = ctrl;
     try {
@@ -92,20 +96,25 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
       }
     } catch {
       // keep previous snapshot on transient failure or abort
+    } finally {
+      if (pollAbort.current === ctrl) {
+        pollAbort.current = null;
+      }
     }
   }, [storageId]);
 
   useEffect(() => {
-    void poll();
+    void poll(true);
     const onRefresh = (evt: Event) => {
       const detail = (evt as CustomEvent<{ source?: string }>).detail;
       if (detail?.source === "completed") return;
-      void poll();
+      void poll(true);
     };
     window.addEventListener(ACTIVITY_REFRESH_EVENT, onRefresh);
     return () => {
       window.removeEventListener(ACTIVITY_REFRESH_EVENT, onRefresh);
       pollAbort.current?.abort();
+      pollAbort.current = null;
     };
   }, [poll]);
 
@@ -121,6 +130,7 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
   const demoActive = demoInProgressActivityItems(useDemoInProgress());
   const isDemo = isDemoModeClient();
   const demoDone = isDemo ? demoCompletedItems(demoAcq) : [];
+  const unseenDemoDone = demoDone.filter((item) => !dismissedDoneIds.has(item.workflowRunId));
 
   const running = view.active.filter((r) => r.status === "running");
   const queued = view.active
@@ -132,7 +142,8 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
   const unseenCompleted = completed.filter((item) => !dismissedDoneIds.has(item.workflowRunId));
 
   const totalActive = running.length + queued.length + demoActive.length;
-  if (totalActive === 0 && unseenCompleted.length === 0 && !open) {
+  const totalUnseenCompleted = unseenCompleted.length + unseenDemoDone.length;
+  if (totalActive === 0 && totalUnseenCompleted === 0 && !open) {
     return null;
   }
 
@@ -144,15 +155,16 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
     leadRun,
     leadDemo,
     firstQueued: queued[0],
-    completedCount: unseenCompleted.length,
+    completedCount: totalUnseenCompleted,
   });
 
   const handleOpenChange = (nextOpen: boolean) => {
     setOpen(nextOpen);
-    if (!nextOpen && completed.length > 0) {
+    if (!nextOpen && (completed.length > 0 || demoDone.length > 0)) {
       setDismissedDoneIds((prev) => {
         const next = new Set(prev);
         for (const item of completed) next.add(item.workflowRunId);
+        for (const item of demoDone) next.add(item.workflowRunId);
         return next;
       });
     }
@@ -202,7 +214,7 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
           <h2 className="m-0 text-[13px] font-semibold text-[var(--m2-ink)]">后台获取队列</h2>
           <button
             type="button"
-            onClick={() => setOpen(false)}
+            onClick={() => handleOpenChange(false)}
             className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-ghost-bg)] hover:text-[var(--m2-ink)]"
             aria-label="收起队列"
           >

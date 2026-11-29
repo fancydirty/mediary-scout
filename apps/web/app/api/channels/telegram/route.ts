@@ -88,12 +88,15 @@ export async function POST(request: NextRequest) {
     const rawRoot = (body.apiRoot ?? "").trim();
     if (rawRoot) {
       const checked = validateLlmEndpointUrl(rawRoot);
-      if (!checked.ok) {
-        return NextResponse.json({ error: `反代地址无效：${checked.error}` }, { status: 400 });
+      if (!checked.ok || checked.parsed.protocol !== "https:") {
+        return NextResponse.json(
+          { error: checked.ok ? "Telegram 自定义反代地址必须使用 https://" : `反代地址无效：${checked.error}` },
+          { status: 400 },
+        );
       }
       normalizedApiRoot = normalizeTelegramApiRoot(checked.url) ?? "";
       if (!normalizedApiRoot) {
-        return NextResponse.json({ error: "反代地址格式无效，请填写完整的 http(s):// 地址" }, { status: 400 });
+        return NextResponse.json({ error: "反代地址格式无效，请填写完整的 https:// 地址" }, { status: 400 });
       }
     }
 

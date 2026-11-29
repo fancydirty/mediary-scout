@@ -291,11 +291,54 @@ export function distillModelsDevPayload(
     }
   }
 
-  return {
+  const catalog: DistilledModelsCatalog = {
     v: 2,
     updatedAt: nowIso,
     count: Object.keys(models).length,
     models,
     providerModels,
   };
+
+  // Hard-enforce MODELS_CATALOG_MAX_BYTES so upstream growth can never breach the edge budget.
+  const encoder = new TextEncoder();
+  const byteSize = () => encoder.encode(JSON.stringify(catalog)).byteLength;
+
+  if (byteSize() > MODELS_CATALOG_MAX_BYTES) {
+    // 1. Trim lowest-priority entries from `models` (Tier 3 -> Tier 2 -> Tier 1, oldest first)
+    const rankedKeys = Object.entries(models)
+      .map(([key, entry]) => ({ key, tier: providerTier(entry.provider), releaseDate: entry.releaseDate ?? "" }))
+      .sort((a, b) => b.tier - a.tier || a.releaseDate.localeCompare(b.releaseDate) || b.key.localeCompare(a.key));
+
+    for (const item of rankedKeys) {
+      if (item.tier === 0) break;
+      delete models[item.key];
+      catalog.count = Object.keys(models).length;
+      if (byteSize() <= MODELS_CATALOG_MAX_BYTES) break;
+    }
+  }
+
+  if (byteSize() > MODELS_CATALOG_MAX_BYTES) {
+    // 2. If still over budget, trim tail entries of provider picker lists (non-Tier-0 first)
+    const pickerIds = Object.keys(providerModels).sort((a, b) => providerTier(b) - providerTier(a));
+    for (const pid of pickerIds) {
+      while ((providerModels[pid]?.length ?? 0) > 4 && byteSize() > MODELS_CATALOG_MAX_BYTES) {
+        providerModels[pid]!.pop();
+      }
+      if (byteSize() <= MODELS_CATALOG_MAX_BYTES) break;
+    }
+  }
+
+  if (byteSize() > MODELS_CATALOG_MAX_BYTES) {
+    // 3. Final safety trim of oldest remaining `models` keys
+    const remainingKeys = Object.entries(models)
+      .map(([key, entry]) => ({ key, releaseDate: entry.releaseDate ?? "" }))
+      .sort((a, b) => a.releaseDate.localeCompare(b.releaseDate) || b.key.localeCompare(a.key));
+    for (const item of remainingKeys) {
+      delete models[item.key];
+      catalog.count = Object.keys(models).length;
+      if (byteSize() <= MODELS_CATALOG_MAX_BYTES) break;
+    }
+  }
+
+  return catalog;
 }

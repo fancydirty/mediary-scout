@@ -53,6 +53,8 @@ interface CachedExecution {
 
 const IDEMPOTENCY_TTL_MS = 15 * 60 * 1000;
 const IDEMPOTENCY_MAX_ENTRIES = 500;
+const DURABLE_IDEMPOTENCY_KEY = "muse:executed_tool_calls";
+const DURABLE_MAX_ENTRIES = 80;
 const completedByKey = new Map<string, CachedExecution>();
 const inFlightByKey = new Map<string, Promise<MuseActionExecutionResult>>();
 
@@ -72,14 +74,80 @@ function pruneIdempotencyCache(now: number): void {
   }
 }
 
+async function readDurableIdempotencyHit(
+  accountId: string,
+  toolCallId: string,
+  now: number,
+): Promise<MuseActionExecutionResult | null> {
+  try {
+    const repo = getWorkflowRepository();
+    const raw = await repo.getAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, CachedExecution>;
+    if (!parsed || typeof parsed !== "object") return null;
+    const hit = parsed[toolCallId];
+    if (hit && typeof hit.expiresAt === "number" && hit.expiresAt > now && hit.result) {
+      return hit.result;
+    }
+  } catch {
+    // ignore malformed storage
+  }
+  return null;
+}
+
+async function writeDurableIdempotencyHit(
+  accountId: string,
+  toolCallId: string,
+  result: MuseActionExecutionResult,
+  now: number,
+): Promise<void> {
+  try {
+    const repo = getWorkflowRepository();
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const raw = await repo.getAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY);
+      let dict: Record<string, CachedExecution> = {};
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as Record<string, CachedExecution>;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            dict = parsed;
+          }
+        } catch {
+          dict = {};
+        }
+      }
+      const next: Record<string, CachedExecution> = {};
+      for (const [k, v] of Object.entries(dict)) {
+        if (v && typeof v.expiresAt === "number" && v.expiresAt > now) {
+          next[k] = v;
+        }
+      }
+      next[toolCallId] = { result, expiresAt: now + IDEMPOTENCY_TTL_MS };
+      const keys = Object.keys(next);
+      if (keys.length > DURABLE_MAX_ENTRIES) {
+        keys
+          .sort((a, b) => (next[a]?.expiresAt ?? 0) - (next[b]?.expiresAt ?? 0))
+          .slice(0, keys.length - DURABLE_MAX_ENTRIES)
+          .forEach((k) => delete next[k]);
+      }
+      const serialized = JSON.stringify(next);
+      if (serialized === raw) return;
+      const won = await repo.compareAndSetAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY, raw, serialized);
+      if (won) return;
+    }
+  } catch {
+    // best-effort durable cache; in-memory cache still protects the current process
+  }
+}
+
 /**
  * Shared, idempotent domain action executor used by:
  * 1. AI SDK v6 native `needsApproval: true` Muse tools (`acquireMovie` / `acquireSeries` / `replaceSource` / `fetchSubtitles`)
- * 2. Backward-compatible `POST /api/muse/confirm`
+ * 2. Verified `POST /api/muse/confirm` and Spaces `queueSpaceFillAction`
  * 3. External channel turns (Telegram / WeChat) after user inline approval
  *
- * Keying by `(accountId, toolCallId)` guarantees that double-clicks, page refreshes,
- * or transport retries never enqueue duplicate acquisitions or duplicate subtitle jobs.
+ * Keying by `(accountId, toolCallId)` across both in-flight memory and repository-backed CAS
+ * guarantees that double-clicks, restarts, or multi-worker retries never enqueue duplicate actions.
  */
 export async function executeMuseAction(params: {
   input: MuseActionInput;
@@ -88,9 +156,10 @@ export async function executeMuseAction(params: {
   toolCallId?: string | undefined;
 }): Promise<MuseActionExecutionResult> {
   const { input, accountId, scope, toolCallId } = params;
-  const dedupKey = toolCallId?.trim() ? `${accountId}:${toolCallId.trim()}` : null;
+  const cleanToolCallId = toolCallId?.trim() || null;
+  const dedupKey = cleanToolCallId ? `${accountId}:${cleanToolCallId}` : null;
 
-  if (dedupKey) {
+  if (dedupKey && cleanToolCallId) {
     const now = Date.now();
     const cached = completedByKey.get(dedupKey);
     if (cached && cached.expiresAt > now) {
@@ -99,6 +168,11 @@ export async function executeMuseAction(params: {
     const existingFlight = inFlightByKey.get(dedupKey);
     if (existingFlight) {
       return existingFlight;
+    }
+    const durableHit = await readDurableIdempotencyHit(accountId, cleanToolCallId, now);
+    if (durableHit) {
+      completedByKey.set(dedupKey, { result: durableHit, expiresAt: now + IDEMPOTENCY_TTL_MS });
+      return { ...durableHit, deduplicated: true };
     }
   }
 
@@ -109,10 +183,11 @@ export async function executeMuseAction(params: {
 
   try {
     const result = await runPromise;
-    if (dedupKey && result.ok) {
+    if (dedupKey && cleanToolCallId && result.ok) {
       const now = Date.now();
       pruneIdempotencyCache(now);
       completedByKey.set(dedupKey, { result, expiresAt: now + IDEMPOTENCY_TTL_MS });
+      await writeDurableIdempotencyHit(accountId, cleanToolCallId, result, now);
     }
     return result;
   } finally {

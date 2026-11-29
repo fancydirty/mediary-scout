@@ -32,10 +32,11 @@ export async function POST(request: NextRequest) {
       errorCorrectionLevel: "M",
     });
 
-    const session = createWeixinQrSession({
+    const session = await createWeixinQrSession({
       accountId,
       qrcode: started.qrcode,
       baseUrl: started.baseUrl,
+      repo,
     });
 
     return NextResponse.json(

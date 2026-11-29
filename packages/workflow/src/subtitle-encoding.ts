@@ -100,6 +100,30 @@ function tryFatalDecode(bytes: Uint8Array, label: string): string | null {
   }
 }
 
+function hasIso2022JpEscape(bytes: Uint8Array): boolean {
+  const limit = Math.min(bytes.byteLength - 2, 65_536);
+  for (let i = 0; i < limit; i++) {
+    if (bytes[i] !== 0x1b) continue;
+    const b1 = bytes[i + 1];
+    const b2 = bytes[i + 2];
+    if (b1 === 0x24 && (b2 === 0x40 || b2 === 0x42 || b2 === 0x28)) return true;
+    if (b1 === 0x28 && (b2 === 0x42 || b2 === 0x4a || b2 === 0x49)) return true;
+  }
+  return false;
+}
+
+function alignSampleToNewline(body: Uint8Array, maxBytes: number): Uint8Array {
+  if (body.byteLength <= maxBytes) return body;
+  const slice = body.subarray(0, maxBytes);
+  // Trim to the last LF so multi-byte sequences aren't split across the 64 KiB boundary
+  for (let i = slice.byteLength - 1; i >= Math.max(0, slice.byteLength - 256); i--) {
+    if (slice[i] === 0x0a) {
+      return slice.subarray(0, i + 1);
+    }
+  }
+  return slice.subarray(0, Math.max(0, slice.byteLength - 4));
+}
+
 /**
  * Decode raw subtitle bytes into a clean BOM-less UTF-8 JavaScript string.
  */
@@ -122,22 +146,32 @@ export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string)
       : 0;
   const body = utf8Start > 0 ? rawBytes.subarray(utf8Start) : rawBytes;
 
-  // 2. Strict fatal UTF-8
+  // 2. BOM-less UTF-16LE / UTF-16BE MUST precede UTF-8 because ASCII-only UTF-16
+  // bytes are otherwise valid UTF-8 containing embedded NUL bytes.
+  if (utf8Start === 0) {
+    const utf16 = detectBomlessUtf16(body);
+    if (utf16) {
+      const decoded = tryFatalDecode(body, utf16);
+      if (decoded !== null) return decoded;
+    }
+
+    // ISO-2022-JP consists of 7-bit ASCII bytes with ESC $ B / ESC ( B sequences,
+    // so check it before strict UTF-8 accepts it verbatim.
+    if (hasIso2022JpEscape(body)) {
+      const decoded = tryFatalDecode(body, "iso-2022-jp");
+      if (decoded !== null) return decoded;
+    }
+  }
+
+  // 3. Strict fatal UTF-8
   const asUtf8 = tryFatalDecode(body, "utf-8");
   if (asUtf8 !== null) return asUtf8;
-
-  // 3. BOM-less UTF-16LE / UTF-16BE
-  const utf16 = detectBomlessUtf16(body);
-  if (utf16) {
-    const decoded = tryFatalDecode(body, utf16);
-    if (decoded !== null) return decoded;
-  }
 
   const hintLabel = resolveFilenameHintLabel(fileNameHint);
 
   // 4. `chardet` statistical analysis FIRST (bounded to first 64 KB)
   if (body.byteLength >= 24) {
-    const sample = body.byteLength > 65_536 ? body.subarray(0, 65_536) : body;
+    const sample = alignSampleToNewline(body, 65_536);
     const rawCandidates = chardet.analyse(sample);
     const deduped = new Map<string, number>();
     for (const c of rawCandidates) {
@@ -159,13 +193,17 @@ export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string)
         const hintEntry = ranked.find((r) => r.label === hintLabel);
         const closeTie = hintEntry !== undefined && top.confidence - hintEntry.confidence <= 15;
         if (closeTie || top.confidence < 35) {
-          const hintDecoded = tryFatalDecode(body, hintLabel);
-          if (hintDecoded !== null) return hintDecoded;
+          if (tryFatalDecode(sample, hintLabel) !== null) {
+            const hintDecoded = tryFatalDecode(body, hintLabel);
+            if (hintDecoded !== null) return hintDecoded;
+          }
         }
       }
 
       for (const candidate of ranked) {
         if (candidate.confidence < 35 && candidate.label !== "gb18030") continue;
+        // Validate on the bounded sample before allocating a full-body decode
+        if (tryFatalDecode(sample, candidate.label) === null) continue;
         const decoded = tryFatalDecode(body, candidate.label);
         if (decoded !== null) return decoded;
       }

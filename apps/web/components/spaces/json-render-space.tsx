@@ -29,6 +29,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  queueSpaceFillAction,
   requestRemainingAction,
   runPatrolNowAction,
   testStorageConnectionAction,
@@ -1250,41 +1251,27 @@ export function createSpaceActionHandlers(refs: {
             return;
           }
           // All seasons are already tracked -> enqueue a real intra-season missing-episode fill!
-          const fillResp = await fetch("/api/muse/confirm", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              action: "replace_source",
-              tmdbId,
-              mediaType,
-              title,
-              reason: `请优先补齐《${title}》当前缺失的已播剧集`,
-              ...(d.storageId ? { storageId: d.storageId } : {}),
-            }),
+          const fillRes = await queueSpaceFillAction({
+            action: "replace_source",
+            tmdbId,
+            mediaType,
+            title,
+            reason: `请优先补齐《${title}》当前缺失的已播剧集`,
+            ...(d.storageId ? { storageId: d.storageId } : {}),
           });
-          const fillJson = (await fillResp.json().catch(() => ({}))) as { message?: string; error?: string };
-          d.showToast(
-            fillResp.ok
-              ? fillJson.message ?? `已为《${title}》发起缺集补齐任务`
-              : fillJson.error ?? "发起缺集补齐失败",
-          );
+          d.showToast(fillRes.message || `已为《${title}》发起缺集补齐任务`);
           d.refreshActivity();
           d.router.refresh();
           return;
         }
-        const resp = await fetch("/api/muse/confirm", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            action: "acquire_movie",
-            tmdbId,
-            mediaType: "movie",
-            title,
-            ...(d.storageId ? { storageId: d.storageId } : {}),
-          }),
+        const movieRes = await queueSpaceFillAction({
+          action: "acquire_movie",
+          tmdbId,
+          mediaType: "movie",
+          title,
+          ...(d.storageId ? { storageId: d.storageId } : {}),
         });
-        const json = (await resp.json().catch(() => ({}))) as { message?: string; error?: string };
-        d.showToast(json.message ?? json.error ?? "已发起获取");
+        d.showToast(movieRes.message || "已发起获取");
         d.refreshActivity();
         d.router.refresh();
       } catch {

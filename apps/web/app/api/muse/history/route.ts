@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../../lib/demo-mode";
+import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
   loadMuseHistoryData,
   type MuseAttentionItem,
@@ -45,6 +47,9 @@ export async function GET(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   await connection();
+  if (!isSameOriginMutation(request)) {
+    return NextResponse.json({ error: "跨站写入请求已被拦截" }, { status: 403 });
+  }
   if (isDemoMode()) {
     return NextResponse.json({ error: "演示站只读" }, { status: 403 });
   }
@@ -56,20 +61,29 @@ export async function DELETE(request: NextRequest) {
   const sp = request.nextUrl.searchParams;
   const messageId = sp.get("messageId")?.trim();
 
-  // Surgical single-message delete (Meta Muse style)
+  // Surgical single-message delete (Meta Muse style); also resolve account-scoped client ID alias
   if (messageId) {
     if (!repo.deleteMuseMessage) {
       return NextResponse.json({ error: "当前存储不支持单条删除" }, { status: 501 });
     }
     await repo.deleteMuseMessage(accountId, messageId);
+    const tag = createHash("sha256").update(accountId, "utf8").digest("hex").slice(0, 10);
+    const scopedAlias = `muse_u_${tag}_${messageId.slice(0, 64)}`;
+    if (scopedAlias !== messageId) {
+      await repo.deleteMuseMessage(accountId, scopedAlias);
+    }
     return NextResponse.json({ ok: true, deletedId: messageId });
   }
 
   // Full thread clear (defaults to preserving durable taste memories unless keepMemories=false)
   const keepMemories = sp.get("keepMemories") !== "false";
-  if (repo.clearMuseMessages) {
-    await repo.clearMuseMessages(accountId);
+  if (!repo.clearMuseMessages) {
+    return NextResponse.json({ error: "当前存储不支持清空对话" }, { status: 501 });
   }
+  if (!keepMemories && (!repo.listUserMemories || !repo.deleteUserMemory)) {
+    return NextResponse.json({ error: "当前存储不支持清空偏好记忆" }, { status: 501 });
+  }
+  await repo.clearMuseMessages(accountId);
   if (!keepMemories && repo.listUserMemories && repo.deleteUserMemory) {
     const mems = await repo.listUserMemories(accountId);
     for (const mem of mems) {

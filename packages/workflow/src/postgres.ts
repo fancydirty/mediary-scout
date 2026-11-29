@@ -52,6 +52,7 @@ import {
   isActiveWorkflowStatus,
   isQueueClaimableKind,
   isStaleActiveWorkflowRun,
+  MUSE_THREAD_EPOCH_SETTING_KEY,
   reservationRequiresTrackedSeason,
   titleBlockFilter,
   type PersistedWorkflowRunSnapshot,
@@ -1438,6 +1439,23 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     );
   }
 
+  async setAccountSettingsBatch(
+    accountId: string,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    await this.ensureSchema();
+    await this.withTransaction(async (client) => {
+      for (const entry of entries) {
+        await client.query(
+          "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+            "ON CONFLICT (account_id, key) DO UPDATE SET value = EXCLUDED.value",
+          [accountId, entry.key, entry.value],
+        );
+      }
+    });
+  }
+
   async compareAndSetAccountSetting(
     accountId: string,
     key: string,
@@ -2258,6 +2276,12 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   }
 
   async appendMuseMessage(entry: MuseMessageRecord): Promise<void> {
+    if (entry.role !== "user" && entry.role !== "assistant") {
+      throw new Error(`Invalid Muse message role: ${String(entry.role)}`);
+    }
+    if (entry.channel !== "web" && entry.channel !== "telegram" && entry.channel !== "wechat") {
+      throw new Error(`Invalid Muse message channel: ${String(entry.channel)}`);
+    }
     await this.ensureSchema();
     await this.pool.query(
       "INSERT INTO muse_messages (id, account_id, role, parts_json, channel, created_at) " +
@@ -2277,7 +2301,11 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     },
   ): Promise<MuseMessageRecord[]> {
     await this.ensureSchema();
-    const limit = Math.max(1, Math.min(500, Math.trunc(options?.limit ?? 60)));
+    const rawLimit = options?.limit;
+    const limit = Math.max(
+      1,
+      Math.min(500, typeof rawLimit === "number" && Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 60),
+    );
     type Row = {
       id: string;
       account_id: string;
@@ -2309,14 +2337,20 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
               ") sub ORDER BY created_at ASC, id ASC",
             [accountId, limit],
           );
-    return result.rows.map((row) => ({
-      id: String(row.id),
-      accountId: String(row.account_id),
-      role: row.role === "user" ? "user" : "assistant",
-      partsJson: String(row.parts_json),
-      channel: (row.channel === "telegram" || row.channel === "wechat" ? row.channel : "web") as MuseChannel,
-      createdAt: String(row.created_at),
-    }));
+    const out: MuseMessageRecord[] = [];
+    for (const row of result.rows) {
+      if (row.role !== "user" && row.role !== "assistant") continue;
+      if (row.channel !== "web" && row.channel !== "telegram" && row.channel !== "wechat") continue;
+      out.push({
+        id: String(row.id),
+        accountId: String(row.account_id),
+        role: row.role,
+        partsJson: String(row.parts_json),
+        channel: row.channel as MuseChannel,
+        createdAt: String(row.created_at),
+      });
+    }
+    return out;
   }
 
   async deleteMuseMessage(accountId: string, messageId: string): Promise<void> {
@@ -2329,8 +2363,20 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
 
   async clearMuseMessages(accountId: string): Promise<void> {
     await this.ensureSchema();
-    await this.pool.query("DELETE FROM muse_messages WHERE account_id = $1", [accountId]);
-    await this.pool.query("DELETE FROM muse_threads WHERE account_id = $1", [accountId]);
+    await this.withTransaction(async (client) => {
+      await client.query("DELETE FROM muse_messages WHERE account_id = $1", [accountId]);
+      await client.query("DELETE FROM muse_threads WHERE account_id = $1", [accountId]);
+      const row = await client.query<{ value: string }>(
+        "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2 FOR UPDATE",
+        [accountId, MUSE_THREAD_EPOCH_SETTING_KEY],
+      );
+      const nextEpoch = String((Number(row.rows[0]?.value) || 0) + 1);
+      await client.query(
+        "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+          "ON CONFLICT (account_id, key) DO UPDATE SET value = EXCLUDED.value",
+        [accountId, MUSE_THREAD_EPOCH_SETTING_KEY, nextEpoch],
+      );
+    });
   }
 
   async getMuseThread(accountId: string): Promise<MuseThreadRecord | null> {
@@ -2380,6 +2426,44 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         entry.updatedAt,
       ],
     );
+  }
+
+  async compareAndUpsertMuseThread(
+    entry: MuseThreadRecord,
+    expectedCompactedThroughId: string | null,
+  ): Promise<boolean> {
+    await this.ensureSchema();
+    if (expectedCompactedThroughId === null) {
+      const res = await this.pool.query(
+        "INSERT INTO muse_threads (account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at) " +
+          "VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (account_id) DO NOTHING",
+        [
+          entry.accountId,
+          entry.summary,
+          entry.compactedThroughId,
+          entry.compactedThroughCreatedAt ?? "",
+          entry.lastPromptTokens ?? 0,
+          entry.compactedCount,
+          entry.updatedAt,
+        ],
+      );
+      return Number(res.rowCount ?? 0) === 1;
+    }
+    const res = await this.pool.query(
+      "UPDATE muse_threads SET summary = $1, compacted_through_id = $2, compacted_through_created_at = $3, last_prompt_tokens = $4, compacted_count = $5, updated_at = $6 " +
+        "WHERE account_id = $7 AND compacted_through_id = $8",
+      [
+        entry.summary,
+        entry.compactedThroughId,
+        entry.compactedThroughCreatedAt ?? "",
+        entry.lastPromptTokens ?? 0,
+        entry.compactedCount,
+        entry.updatedAt,
+        entry.accountId,
+        expectedCompactedThroughId,
+      ],
+    );
+    return Number(res.rowCount ?? 0) === 1;
   }
 
   async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {

@@ -1,4 +1,20 @@
-import { FREE_LLM_PRESET, isFreeLlmPreset, normalizeLlmBaseUrl, sanitizeLlmApiKey } from "@media-track/workflow";
+import {
+  FREE_LLM_PRESET,
+  fetchWithPinnedAddress,
+  isFreeLlmPreset,
+  normalizeLlmBaseUrl,
+  resolveAndValidateEndpointUrl,
+  sanitizeLlmApiKey,
+  type LlmDnsLookup,
+  type PinnedEndpointAddress,
+} from "@media-track/workflow";
+
+export {
+  fetchWithPinnedAddress,
+  resolveAndValidateEndpointUrl,
+  type LlmDnsLookup,
+  type PinnedEndpointAddress,
+};
 
 const BLOCKED_METADATA_HOSTS = new Set([
   "169.254.169.254",
@@ -128,6 +144,60 @@ export function validateLlmEndpointUrl(
     return { ok: false, error: "出于安全保护，禁止探测云元数据或保留网段地址" };
   }
   return { ok: true, url: norm, parsed };
+}
+
+let testLookupOverride: LlmDnsLookup | null = null;
+let testFetchOverride: typeof fetch | null = null;
+
+/** Test-only hooks so SSRF DNS-rebinding & cross-origin tests run deterministically offline. */
+export function setLlmEndpointTestHooksForTests(hooks: {
+  lookupImpl?: LlmDnsLookup | null;
+  fetchImpl?: typeof fetch | null;
+} | null): void {
+  testLookupOverride = hooks?.lookupImpl ?? null;
+  testFetchOverride = hooks?.fetchImpl ?? null;
+}
+
+export function getLlmPinnedFetchForTests(): typeof fetch | null {
+  return testFetchOverride;
+}
+
+/**
+ * Full async DNS-resolving SSRF guard: validates literal URL rules, resolves DNS, rejects any
+ * cloud-metadata / link-local / unspecified IP (IPv4, IPv6, IPv4-mapped), and returns a pinned
+ * IP address for connection-pinned fetching.
+ */
+export async function resolveAndValidateLlmEndpoint(
+  rawUrl: string,
+  options?: { requireHttps?: boolean; lookupImpl?: LlmDnsLookup },
+) {
+  const lookupImpl = options?.lookupImpl ?? testLookupOverride ?? undefined;
+  return resolveAndValidateEndpointUrl(rawUrl, {
+    ...(options?.requireHttps ? { requireHttps: true } : {}),
+    ...(lookupImpl ? { lookupImpl } : {}),
+  });
+}
+
+export async function fetchPinnedLlmEndpoint(
+  targetUrl: string,
+  pinned: PinnedEndpointAddress,
+  init: {
+    method: "GET" | "POST";
+    headers?: Record<string, string>;
+    body?: string;
+    signal?: AbortSignal;
+  },
+): Promise<Response> {
+  if (testFetchOverride) {
+    return testFetchOverride(targetUrl, {
+      method: init.method,
+      ...(init.headers ? { headers: init.headers } : {}),
+      ...(init.body !== undefined ? { body: init.body } : {}),
+      redirect: "error",
+      ...(init.signal ? { signal: init.signal } : {}),
+    });
+  }
+  return fetchWithPinnedAddress(targetUrl, pinned, init);
 }
 
 const FREE_PRESET_ORIGIN = normalizeHostKey(FREE_LLM_PRESET.baseURL);

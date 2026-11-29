@@ -148,7 +148,9 @@ describe("Headless Muse channel turns (WeChat / Telegram parity & safety)", () =
 
     // Verify unified muse_messages persisted with channel: "wechat"
     const history1 = await repo.listMuseMessages(ACCOUNT_ID, { limit: 20 });
-    expect(history1.some((m) => m.id === "ch_wechat_msg_wx_1001" && m.channel === "wechat")).toBe(true);
+    expect(
+      history1.some((m) => /^ch_wechat_[0-9a-f]{32}$/.test(m.id) && m.channel === "wechat" && m.role === "user"),
+    ).toBe(true);
     expect(history1.some((m) => m.role === "assistant" && m.channel === "wechat")).toBe(true);
 
     // 2. Network redelivery of same externalMessageId -> idempotently ignored!

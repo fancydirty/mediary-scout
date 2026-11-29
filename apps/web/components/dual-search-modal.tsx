@@ -51,12 +51,23 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
   useEffect(() => {
     if (!searchOpen) return;
     const trimmed = query.trim();
+    // Immediately abort any prior in-flight search and clear stale results so pressing Enter
+    // during debounce or after a failed query can NEVER open/acquire a title for the old query.
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    setData({
+      query: trimmed,
+      local: [],
+      external: [],
+      interpretedQuery: null,
+      providerError: null,
+    });
+    setSelectedIndex(0);
+    setLoading(true);
+
     const timer = setTimeout(() => {
       void (async () => {
-        abortRef.current?.abort();
-        const ctrl = new AbortController();
-        abortRef.current = ctrl;
-        setLoading(true);
         try {
           const qs = new URLSearchParams();
           if (trimmed) qs.set("q", trimmed);
@@ -65,13 +76,30 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
             cache: "no-store",
             signal: ctrl.signal,
           });
-          if (!res.ok) return;
+          if (ctrl.signal.aborted) return;
+          if (!res.ok) {
+            setData({
+              query: trimmed,
+              local: [],
+              external: [],
+              interpretedQuery: null,
+              providerError: "搜索暂时不可用，请稍后重试",
+            });
+            return;
+          }
           const json = (await res.json()) as DualSearchResponse;
+          if (ctrl.signal.aborted) return;
           setData(json);
           setSelectedIndex(0);
         } catch (error) {
-          if ((error as { name?: string })?.name !== "AbortError") {
-            // ignore transient network blip
+          if ((error as { name?: string })?.name !== "AbortError" && !ctrl.signal.aborted) {
+            setData({
+              query: trimmed,
+              local: [],
+              external: [],
+              interpretedQuery: null,
+              providerError: "搜索连接中断，请检查网络后重试",
+            });
           }
         } finally {
           if (!ctrl.signal.aborted) setLoading(false);
@@ -79,7 +107,10 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
       })();
     }, trimmed ? 220 : 0);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
   }, [query, searchOpen, storageId]);
 
   const rows: FlatRow[] = [

@@ -48,7 +48,11 @@ async function MuseSurface({
         </Suspense>
       }
     >
-      <MuseChatClient storageId={storageId} initialHistory={initialHistory} />
+      <MuseChatClient
+        key={storageId ?? "default"}
+        storageId={storageId}
+        initialHistory={initialHistory}
+      />
     </CinemaShell>
   );
 }

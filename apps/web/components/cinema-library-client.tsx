@@ -167,6 +167,58 @@ export function CinemaLibraryClient({
       ) : null}
 
       <div className="m2-container">
+        {/* Shelf 0: In-Progress Acquisitions (visible even before first title lands in library) */}
+        {data.inProgress.length > 0 ? (
+          <section className="mb-10" aria-label="正在获取中">
+            <div className="mb-4 flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2.5">
+                <span className="m2-pulse" aria-hidden="true" />
+                <h2 className="m-0 text-xl font-semibold tracking-[-0.015em] text-[var(--m2-ink)]">
+                  正在获取中
+                </h2>
+                <span className="m2-tabular rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-2 py-0.5 text-xs text-[var(--m2-ink-2)]">
+                  {data.inProgress.length}
+                </span>
+              </div>
+            </div>
+            <div className="m2-shelf-grid-6">
+              {data.inProgress.map((item) => {
+                const poster = tmdbImageUrl(item.posterPath, "w342");
+                return (
+                  <div
+                    key={`${item.type}-${item.tmdbId}`}
+                    className="flex min-w-0 flex-col gap-2"
+                    aria-label={`${item.title} 正在获取中`}
+                  >
+                    <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[12px] border border-[var(--m2-accent-ring)] bg-[var(--m2-paper-1)]">
+                      {poster ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={poster}
+                          alt={item.title}
+                          className="h-full w-full object-cover opacity-75"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center px-3 text-center text-xs text-[var(--m2-ink-3)]">
+                          {item.title}
+                        </div>
+                      )}
+                      <span className="absolute right-2 bottom-2 inline-flex items-center gap-1.5 rounded-full bg-black/75 px-2.5 py-1 text-[11px] font-medium text-[var(--m2-accent-text)] backdrop-blur-sm">
+                        <span className="m2-pulse" aria-hidden="true" />
+                        获取中
+                      </span>
+                    </div>
+                    <div className="min-w-0">
+                      <p className="m-0 truncate text-sm font-medium text-[var(--m2-ink)]">{item.title}</p>
+                      <p className="m2-tabular m-0 text-xs text-[var(--m2-ink-3)]">{item.year || "片源寻找中"}</p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        ) : null}
+
         {/* Shelf 1: Real Continue Watching */}
         {data.continueWatching.length > 0 ? (
           <section className="mb-12" aria-label="继续观看">

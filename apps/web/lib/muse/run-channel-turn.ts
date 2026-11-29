@@ -12,6 +12,7 @@
  *    and only executed after explicit inline button click (Telegram) or "确认" reply (WeChat).
  */
 
+import { createHash } from "node:crypto";
 import { generateText, stepCountIs, type LanguageModel, type ModelMessage } from "ai";
 import {
   PLAYBACK_TICKS_PER_SECOND,
@@ -43,6 +44,7 @@ import {
   consumeLatestPendingConfirmationForUser,
   consumePendingConfirmationById,
   getRecentChoicesForUser,
+  restorePendingConfirmation,
   saveRecentChoicesForUser,
   stagePendingConfirmation,
 } from "./channel-store";
@@ -214,15 +216,63 @@ function wasConfirmConsumedRecently(key: string): boolean {
   return true;
 }
 
+function createStableExternalId(rawExternalId: string): string {
+  return createHash("sha256").update(rawExternalId, "utf8").digest("hex").slice(0, 32);
+}
+
+function summarizePersistedToolParts(partsJson: string): string {
+  try {
+    const parsed = JSON.parse(partsJson) as unknown;
+    if (!Array.isArray(parsed)) return "";
+    const notes: string[] = [];
+    for (const part of parsed) {
+      if (!part || typeof part !== "object") continue;
+      const p = part as Record<string, unknown>;
+      const type = typeof p.type === "string" ? p.type : "";
+      if (type === "data-channel-pending" && p.data && typeof p.data === "object") {
+        const d = p.data as { action?: string; title?: string; confirmId?: string };
+        if (d.title) {
+          notes.push(`[已发起待确认操作: ${d.action ?? "action"}《${d.title}》]`);
+        }
+      } else if (type === "data-channel-choices" && Array.isArray(p.data)) {
+        const titles = (p.data as Array<{ title?: string }>)
+          .map((c, idx) => (c?.title ? `${idx + 1}.${c.title}` : ""))
+          .filter(Boolean)
+          .slice(0, 4);
+        if (titles.length > 0) {
+          notes.push(`[已展示候选片单: ${titles.join(" / ")}]`);
+        }
+      } else if (type.startsWith("tool-")) {
+        const toolName = type.slice(5);
+        const state = typeof p.state === "string" ? p.state : "";
+        const inputObj = p.input && typeof p.input === "object" ? (p.input as Record<string, unknown>) : null;
+        const title = typeof inputObj?.title === "string" ? inputObj.title : "";
+        if (state === "approval-requested" && title) {
+          notes.push(`[等待确认: ${toolName}《${title}》]`);
+        } else if (state === "output-available") {
+          const outObj = p.output && typeof p.output === "object" ? (p.output as Record<string, unknown>) : null;
+          const msg = typeof outObj?.message === "string" ? outObj.message.slice(0, 120) : "";
+          if (msg) notes.push(`[已执行 ${toolName}: ${msg}]`);
+        }
+      }
+    }
+    return notes.join(" ");
+  } catch {
+    return "";
+  }
+}
+
 function buildRecentConversationMessages(rows: readonly MuseMessageRecord[]): ModelMessage[] {
   const out: ModelMessage[] = [];
   for (const row of rows) {
     const text = extractPlainTextFromPartsJson(row.partsJson).trim();
-    if (!text) continue;
+    const toolNote = row.role === "assistant" ? summarizePersistedToolParts(row.partsJson) : "";
+    const combined = [text, toolNote].filter(Boolean).join("\n").trim();
+    if (!combined) continue;
     if (row.role === "user") {
-      out.push({ role: "user", content: text });
+      out.push({ role: "user", content: combined });
     } else if (row.role === "assistant") {
-      out.push({ role: "assistant", content: text });
+      out.push({ role: "assistant", content: combined });
     }
   }
   return out;
@@ -261,7 +311,9 @@ export async function runMuseChannelTurn(opts: RunMuseChannelTurnOptions): Promi
   // in-flight OR already has a persisted assistant reply (`${userMessageId}_reply`). That way,
   // if a previous attempt crashed mid-way on a transient LLM 503/timeout, a gateway redelivery
   // cleanly retries instead of being permanently swallowed!
-  const safeExtId = input.externalMessageId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) || String(Date.now());
+  // Collision-free deterministic user/reply IDs (SHA-256 of raw externalMessageId so e.g.
+  // "a.b" and "ab" never collide and non-ASCII/punctuation IDs remain stable across retries).
+  const safeExtId = createStableExternalId(input.externalMessageId);
   const userMessageId = `ch_${input.channel}_${safeExtId}`;
   const replyMessageId = `${userMessageId}_reply`;
   const inFlightKey = `${accountId}:${userMessageId}`;
@@ -335,13 +387,20 @@ async function executeMuseChannelTurnInner(params: {
     });
   }
 
-  const persistAssistantText = async (replyText: string) => {
+  const persistAssistantTurn = async (
+    replyText: string,
+    extraParts?: Array<Record<string, unknown>>,
+  ) => {
     if (!repo.appendMuseMessage || !replyText.trim()) return;
+    const parts: Array<Record<string, unknown>> = [{ type: "text", text: replyText.trim() }];
+    if (extraParts && extraParts.length > 0) {
+      parts.push(...extraParts);
+    }
     await repo.appendMuseMessage({
       id: replyMessageId,
       accountId,
       role: "assistant",
-      partsJson: JSON.stringify([{ type: "text", text: replyText.trim() }]),
+      partsJson: JSON.stringify(parts),
       channel: input.channel,
       createdAt: new Date().toISOString(),
     });
@@ -356,28 +415,36 @@ async function executeMuseChannelTurnInner(params: {
       externalUserId: input.externalUserId,
     });
     if (pending) {
-      markConfirmConsumedRecently(`${accountId}:${pending.confirmId}`);
       if (CANCEL_RE.test(cleanText)) {
+        markConfirmConsumedRecently(`${accountId}:${pending.confirmId}`);
         const msg = `好的，已取消对《${pending.input.title}》的操作。`;
-        await persistAssistantText(msg);
+        await persistAssistantTurn(msg);
         return { text: msg };
       }
-      const res = await executeMuseAction({
-        input: {
-          action: pending.input.action,
-          tmdbId: pending.input.tmdbId,
-          mediaType: pending.input.mediaType,
-          title: pending.input.title,
-          candidateId: pending.input.candidateId,
-          reason: pending.input.reason,
-          storageId: pending.input.storageId,
-          seasonNumber: pending.input.seasonNumber,
-        },
-        accountId,
-        scope,
-        toolCallId: `confirm_${pending.confirmId}`,
-      });
-      await persistAssistantText(res.message);
+      let res: Awaited<ReturnType<typeof executeMuseAction>>;
+      try {
+        res = await executeMuseAction({
+          input: {
+            action: pending.input.action,
+            tmdbId: pending.input.tmdbId,
+            mediaType: pending.input.mediaType,
+            title: pending.input.title,
+            candidateId: pending.input.candidateId,
+            reason: pending.input.reason,
+            storageId: pending.input.storageId,
+            seasonNumber: pending.input.seasonNumber,
+          },
+          accountId,
+          scope,
+          toolCallId: `confirm_${pending.confirmId}`,
+        });
+      } catch (err) {
+        // Restore pending confirmation so transient DB/queue/subtitle errors remain retryable!
+        await restorePendingConfirmation({ repo, accountId, record: pending }).catch(() => undefined);
+        throw err;
+      }
+      markConfirmConsumedRecently(`${accountId}:${pending.confirmId}`);
+      await persistAssistantTurn(res.message);
       return { text: res.message };
     }
   }
@@ -522,7 +589,25 @@ async function executeMuseChannelTurnInner(params: {
         ? "我为你挑了几部候选影片，选一部告诉我吧："
         : "处理好了，有需要随时叫我。");
 
-  await persistAssistantText(replyText);
+  const extraParts: Array<Record<string, unknown>> = [];
+  if (stagedConfirmation) {
+    extraParts.push({
+      type: "data-channel-pending",
+      data: {
+        confirmId: stagedConfirmation.confirmId,
+        action: stagedConfirmation.action,
+        title: stagedConfirmation.title,
+        tmdbId: stagedConfirmation.tmdbId,
+      },
+    });
+  }
+  if (presentedChoices && presentedChoices.length > 0) {
+    extraParts.push({
+      type: "data-channel-choices",
+      data: presentedChoices.map((c) => ({ title: c.title, tmdbId: c.tmdbId, mediaType: c.mediaType })),
+    });
+  }
+  await persistAssistantTurn(replyText, extraParts);
 
   // Trigger unified single-thread rolling compaction asynchronously (same as Web `/muse`)
   const promptTokens =
@@ -598,21 +683,29 @@ export async function handleChannelConfirmCallback(params: {
     connectedStorageId: record.input.storageId ?? activeStorage?.id ?? null,
   };
 
-  const res = await executeMuseAction({
-    input: {
-      action: record.input.action,
-      tmdbId: record.input.tmdbId,
-      mediaType: record.input.mediaType,
-      title: record.input.title,
-      candidateId: record.input.candidateId,
-      reason: record.input.reason,
-      storageId: record.input.storageId,
-      seasonNumber: record.input.seasonNumber,
-    },
-    accountId: params.accountId,
-    scope,
-    toolCallId: `confirm_${record.confirmId}`,
-  });
+  let res: Awaited<ReturnType<typeof executeMuseAction>>;
+  try {
+    res = await executeMuseAction({
+      input: {
+        action: record.input.action,
+        tmdbId: record.input.tmdbId,
+        mediaType: record.input.mediaType,
+        title: record.input.title,
+        candidateId: record.input.candidateId,
+        reason: record.input.reason,
+        storageId: record.input.storageId,
+        seasonNumber: record.input.seasonNumber,
+      },
+      accountId: params.accountId,
+      scope,
+      toolCallId: `confirm_${record.confirmId}`,
+    });
+  } catch (err) {
+    // Restore the pending confirmation & clear consumed mark so transient failures remain retryable!
+    recentlyConsumedConfirmations.delete(recentKey);
+    await restorePendingConfirmation({ repo, accountId: params.accountId, record }).catch(() => undefined);
+    throw err;
+  }
 
   if (repo.appendMuseMessage) {
     await repo.appendMuseMessage({

@@ -6,8 +6,9 @@ import {
 } from "@media-track/workflow";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
+  getLlmPinnedFetchForTests,
+  resolveAndValidateLlmEndpoint,
   resolveSafeProbeApiKey,
-  validateLlmEndpointUrl,
 } from "../../../../lib/llm-endpoint-guard";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
@@ -47,7 +48,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "请先填写接口地址与模型名称" }, { status: 400 });
   }
 
-  const urlCheck = validateLlmEndpointUrl(rawBaseURL);
+  const urlCheck = await resolveAndValidateLlmEndpoint(rawBaseURL);
   if (!urlCheck.ok) {
     return NextResponse.json({ error: urlCheck.error }, { status: 400 });
   }
@@ -66,10 +67,13 @@ export async function POST(request: NextRequest) {
 
   const catalog = await fetchDistilledModelCatalog();
   const verdict = evaluateModelCapability({ baseURL: urlCheck.url, modelId, catalog });
+  const testFetch = getLlmPinnedFetchForTests();
   const probe = await probeModelToolCapability({
     baseURL: urlCheck.url,
     modelId,
     apiKey,
+    pinnedAddress: urlCheck.pinned,
+    ...(testFetch ? { fetchImpl: testFetch } : {}),
     timeoutMs: 10_000,
   });
 

@@ -51,14 +51,10 @@ export default {
   // no user open ever triggers a TMDB request. waitUntil keeps the worker alive
   // until the refresh settles.
   async scheduled(_event: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }): Promise<void> {
-    if (!env.TMDB_READ_TOKEN) {
-      return;
+    const tasks: Array<Promise<unknown>> = [runScheduledModelsRefresh({ kv: env.TMDB_CACHE })];
+    if (env.TMDB_READ_TOKEN) {
+      tasks.push(runScheduledRefresh({ kv: env.TMDB_CACHE, token: env.TMDB_READ_TOKEN }));
     }
-    ctx.waitUntil(
-      Promise.all([
-        runScheduledRefresh({ kv: env.TMDB_CACHE, token: env.TMDB_READ_TOKEN }),
-        runScheduledModelsRefresh({ kv: env.TMDB_CACHE }),
-      ]),
-    );
+    ctx.waitUntil(Promise.all(tasks));
   },
 };

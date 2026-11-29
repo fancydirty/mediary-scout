@@ -14,6 +14,7 @@ import {
   type ExternalChannelKind,
 } from "@media-track/workflow";
 import { isDemoMode } from "./demo-mode";
+import { validateLlmEndpointUrl } from "./llm-endpoint-guard";
 import {
   CHANNEL_TG_PAIRING_PENDING_KEY,
   CHANNEL_WX_SYNC_BUF_KEY,
@@ -44,6 +45,7 @@ export interface ChannelRunnerFactories {
 
 interface SupervisorState {
   started: boolean;
+  generation: number;
   handles: Map<string, ManagedChannelHandle>;
   serialLocks: Map<string, Promise<void>>;
   holdWatcher: ReturnType<typeof setInterval> | null;
@@ -57,6 +59,7 @@ function getState(): SupervisorState {
   const store = globalThis as typeof globalThis & { [SUPERVISOR_KEY]?: SupervisorState };
   store[SUPERVISOR_KEY] ??= {
     started: false,
+    generation: 0,
     handles: new Map(),
     serialLocks: new Map(),
     holdWatcher: null,
@@ -94,8 +97,10 @@ async function resolvePosterImageBuffer(posterPath: string): Promise<Buffer | nu
 async function startAccountChannelUnlocked(
   accountId: string,
   channel: ExternalChannelKind,
+  expectedGeneration: number,
 ): Promise<void> {
   const state = getState();
+  if (state.generation !== expectedGeneration) return;
   const key = handleKey(accountId, channel);
   const prev = state.handles.get(key);
   if (prev) {
@@ -103,18 +108,30 @@ async function startAccountChannelUnlocked(
     await prev.stop().catch(() => undefined);
   }
 
-  if (isDemoMode() || isUpdateHoldActive(Date.now())) {
+  if (state.generation !== expectedGeneration || isDemoMode() || isUpdateHoldActive(Date.now())) {
     return;
   }
 
   if (channel === "telegram" && state.testFactories?.createTelegram) {
     const custom = await state.testFactories.createTelegram(accountId);
-    if (custom) state.handles.set(key, custom);
+    if (custom) {
+      if (state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) {
+        await custom.stop().catch(() => undefined);
+        return;
+      }
+      state.handles.set(key, custom);
+    }
     return;
   }
   if (channel === "wechat" && state.testFactories?.createWeixin) {
     const custom = await state.testFactories.createWeixin(accountId);
-    if (custom) state.handles.set(key, custom);
+    if (custom) {
+      if (state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) {
+        await custom.stop().catch(() => undefined);
+        return;
+      }
+      state.handles.set(key, custom);
+    }
     return;
   }
 
@@ -122,6 +139,7 @@ async function startAccountChannelUnlocked(
 
   if (channel === "telegram") {
     const cfg = await getTelegramConfig(repo, accountId);
+    if (state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) return;
     if (!cfg.enabled || !cfg.token) {
       await setTelegramStatus(repo, accountId, {
         state: "stopped",
@@ -130,9 +148,24 @@ async function startAccountChannelUnlocked(
       return;
     }
 
+    // Revalidate persisted Telegram apiRoot before starting poller (strict HTTPS + SSRF guard)
+    let safeApiRoot: string | undefined;
+    if (cfg.apiRoot) {
+      const checked = validateLlmEndpointUrl(cfg.apiRoot);
+      if (!checked.ok || checked.parsed.protocol !== "https:") {
+        await setTelegramStatus(repo, accountId, {
+          state: "auth_error",
+          botUsername: cfg.status.botUsername,
+          lastError: "已保存的 Telegram 反代地址不符合 HTTPS 安全策略，请在设置中重新配置。",
+        }).catch(() => undefined);
+        return;
+      }
+      safeApiRoot = cfg.apiRoot;
+    }
+
     const bot = new TelegramMuseBot({
       token: cfg.token,
-      apiRoot: cfg.apiRoot || undefined,
+      apiRoot: safeApiRoot,
       getAllowFrom: async () => (await getTelegramConfig(repo, accountId)).allowFrom,
       getPendingPairings: async () => (await getTelegramConfig(repo, accountId)).pendingPairings,
       savePendingPairings: async (entries) => {
@@ -149,6 +182,10 @@ async function startAccountChannelUnlocked(
       resolvePosterBuffer: resolvePosterImageBuffer,
     });
 
+    if (state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) {
+      await bot.stop().catch(() => undefined);
+      return;
+    }
     state.handles.set(key, { stop: () => bot.stop() });
     bot.start();
     return;
@@ -156,6 +193,7 @@ async function startAccountChannelUnlocked(
 
   // channel === "wechat"
   const wxCfg = await getWeixinConfig(repo, accountId);
+  if (state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) return;
   if (!wxCfg.enabled || !wxCfg.credentials) {
     await setWeixinStatus(repo, accountId, { state: "stopped" }).catch(() => undefined);
     return;
@@ -176,6 +214,10 @@ async function startAccountChannelUnlocked(
     resolvePosterBuffer: resolvePosterImageBuffer,
   });
 
+  if (state.generation !== expectedGeneration || isUpdateHoldActive(Date.now())) {
+    await wxBot.stop().catch(() => undefined);
+    return;
+  }
   state.handles.set(key, { stop: () => wxBot.stop() });
   wxBot.start();
 }
@@ -186,11 +228,12 @@ async function startAccountChannelUnlocked(
  */
 export async function reloadChannel(accountId: string, channel: ExternalChannelKind): Promise<void> {
   const state = getState();
+  const capturedGen = state.generation;
   const key = handleKey(accountId, channel);
   const prevLock = state.serialLocks.get(key) ?? Promise.resolve();
   const nextLock = prevLock
     .catch(() => undefined)
-    .then(() => startAccountChannelUnlocked(accountId, channel));
+    .then(() => startAccountChannelUnlocked(accountId, channel, capturedGen));
   state.serialLocks.set(key, nextLock);
   try {
     await nextLock;
@@ -203,9 +246,22 @@ export async function reloadChannel(accountId: string, channel: ExternalChannelK
 
 export async function stopAllChannels(): Promise<void> {
   const state = getState();
+  // Bump generation barrier first so any queued `reloadChannel()` aborts cleanly instead of spawning after stop
+  state.generation += 1;
   const entries = [...state.handles.entries()];
   state.handles.clear();
   await Promise.allSettled(entries.map(([, h]) => h.stop()));
+
+  // Drain any queued reload chains that were already in flight, then sweep any handle created during race
+  const pendingLocks = [...state.serialLocks.values()];
+  if (pendingLocks.length > 0) {
+    await Promise.allSettled(pendingLocks);
+  }
+  if (state.handles.size > 0) {
+    const stragglers = [...state.handles.entries()];
+    state.handles.clear();
+    await Promise.allSettled(stragglers.map(([, h]) => h.stop()));
+  }
 }
 
 /** Check update hold once and stop all active channel pollers if a swap is pending. */

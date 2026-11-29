@@ -334,6 +334,8 @@ export function MuseChannelsSection() {
       }
       if (data.state) setWx(data.state);
       if (data.message) setWxNotice({ kind: "ok", text: data.message });
+    } catch {
+      setWxNotice({ kind: "err", text: "网络请求失败，请检查连接后重试" });
     } finally {
       setWxBusy(false);
     }
@@ -353,6 +355,8 @@ export function MuseChannelsSection() {
       setConfirmUnbindWx(false);
       setWxNotice({ kind: "ok", text: data.message || "已断开微信影伴" });
       await loadChannels();
+    } catch {
+      setWxNotice({ kind: "err", text: "网络请求失败，请稍后重试" });
     } finally {
       setWxBusy(false);
     }
@@ -380,6 +384,8 @@ export function MuseChannelsSection() {
       if (data.state) setTg(data.state);
       if (resetTokenInput) setTgToken("");
       if (data.message) setTgNotice({ kind: "ok", text: data.message });
+    } catch {
+      setTgNotice({ kind: "err", text: "网络请求失败，请检查连接后重试" });
     } finally {
       setTgBusy(false);
     }
@@ -400,6 +406,8 @@ export function MuseChannelsSection() {
       setTgApiRoot("");
       setTgNotice({ kind: "ok", text: data.message || "已断开 Telegram 影伴" });
       await loadChannels();
+    } catch {
+      setTgNotice({ kind: "err", text: "网络请求失败，请稍后重试" });
     } finally {
       setTgBusy(false);
     }

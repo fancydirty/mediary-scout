@@ -16,6 +16,7 @@ const openMediaSheetMock = vi.fn();
 const showToastMock = vi.fn();
 const refreshActivityMock = vi.fn();
 const requestRemainingMock = vi.fn();
+const queueSpaceFillMock = vi.fn();
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({
@@ -33,6 +34,7 @@ vi.mock("../cinema-overlay-context", () => ({
 }));
 
 vi.mock("../../app/actions", () => ({
+  queueSpaceFillAction: (...args: unknown[]) => queueSpaceFillMock(...args),
   requestRemainingAction: (...args: unknown[]) => requestRemainingMock(...args),
   runPatrolNowAction: vi.fn(async () => ({ success: true, message: "已启动巡检" })),
   testStorageConnectionAction: vi.fn(async () => ({ ok: true, message: "连接正常" })),
@@ -281,21 +283,19 @@ describe("M3 <JsonRenderSpace> (slots.actions SSR, real PosterShelf styles, mult
         { key: "movie:157336", played: false },
       ]);
 
-      // `fillMissing` falls back to `replace_source` when `requestRemainingAction` says `already_tracked`
+      // `fillMissing` falls back to `replace_source` via Server Action when `requestRemainingAction` says `already_tracked`
       requestRemainingMock.mockResolvedValueOnce({ status: "already_tracked", message: "所有季都已在追踪。" });
-      let confirmBody: Record<string, unknown> | null = null;
-      globalThis.fetch = vi.fn(async (_url, init) => {
-        confirmBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        return new Response(JSON.stringify({ ok: true, message: "已发起缺集补齐任务" }), { status: 200 });
-      }) as unknown as typeof fetch;
+      queueSpaceFillMock.mockResolvedValueOnce({ ok: true, status: "queued", message: "已发起缺集补齐任务" });
 
       await handlers.fillMissing({ tmdbId: 209867, mediaType: "anime", title: "葬送的芙莉莲" });
-      expect(confirmBody).toMatchObject({
-        action: "replace_source",
-        tmdbId: 209867,
-        mediaType: "anime",
-        storageId: "drive_2",
-      });
+      expect(queueSpaceFillMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "replace_source",
+          tmdbId: 209867,
+          mediaType: "anime",
+          storageId: "drive_2",
+        }),
+      );
       expect(showToastMock).toHaveBeenCalledWith("已发起缺集补齐任务");
 
       // `resetFilters({ mode: "preset" })` restores multi-select preset (`mediaType: "preset"`)!

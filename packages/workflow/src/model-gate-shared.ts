@@ -497,11 +497,15 @@ export function evaluateModelCapability(input: {
     };
   }
 
-  const ctxText = matched.context
-    ? matched.context >= 1_000_000
-      ? `${(matched.context / 1_000_000).toFixed(matched.context % 1_000_000 === 0 ? 0 : 1)}M 上下文`
-      : `${Math.round(matched.context / 1000)}K 上下文`
-    : "大上下文";
+  let ctxText = "大上下文";
+  if (matched.context) {
+    if (matched.context >= 1_000_000) {
+      const precision = matched.context % 1_000_000 === 0 ? 0 : 1;
+      ctxText = `${(matched.context / 1_000_000).toFixed(precision)}M 上下文`;
+    } else {
+      ctxText = `${Math.round(matched.context / 1000)}K 上下文`;
+    }
+  }
   return {
     status: "pass",
     source: "catalog",

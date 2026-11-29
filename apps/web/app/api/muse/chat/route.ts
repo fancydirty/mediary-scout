@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   consumeStream,
@@ -12,9 +13,15 @@ import {
   streamText,
   type UIMessage,
 } from "ai";
-import { createAgentModel, llmConfigError } from "@media-track/workflow";
+import {
+  MUSE_THREAD_EPOCH_SETTING_KEY,
+  createAgentModel,
+  llmConfigError,
+} from "@media-track/workflow";
+import { z } from "zod";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { getCinemaLibraryData } from "../../../../lib/cinema-library";
+import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
   MUSE_RECENT_WINDOW_MESSAGES,
   maybeCompactMuseThread,
@@ -45,6 +52,39 @@ export type { MuseChoiceCardItem, MuseChoiceCardPayload, MuseConfirmCardInput };
 
 const generateAssistantMessageId = createIdGenerator({ prefix: "muse_a", separator: "_", size: 16 });
 const generateUserMessageId = createIdGenerator({ prefix: "muse_u", separator: "_", size: 16 });
+
+const ApprovalDecisionSchema = z.object({
+  id: z.string().trim().min(1).max(160),
+  approved: z.boolean(),
+  reason: z.string().max(240).optional(),
+  overrides: z
+    .object({
+      reason: z.string().max(240).optional(),
+      storageId: z.string().max(120).optional(),
+    })
+    .optional(),
+});
+
+const IncomingMessageSchema = z
+  .object({
+    id: z.string().max(120).optional(),
+    role: z.enum(["user", "assistant", "system"]),
+    parts: z.array(z.unknown()).max(32),
+  })
+  .passthrough();
+
+const MuseChatRequestBodySchema = z.object({
+  mode: z.enum(["message", "approval", "regenerate"]).optional(),
+  message: IncomingMessageSchema.optional(),
+  messageId: z.string().max(120).optional(),
+  approval: ApprovalDecisionSchema.optional(),
+  approvals: z.array(ApprovalDecisionSchema).max(12).optional(),
+  messages: z.array(IncomingMessageSchema).max(120).optional(),
+  storageId: z.string().max(120).optional(),
+});
+
+const inFlightApprovalClaims = new Set<string>();
+const MAX_USER_TURN_TOTAL_CHARS = 24_000;
 
 interface ApprovalDecisionPayload {
   id: string;
@@ -162,13 +202,14 @@ function buildDemoReplyStream(
         const target = libEntries[0];
         const callId = `demo_call_${Date.now()}`;
         const approvalId = `demo_appr_${Date.now()}`;
-        const toolName = /字幕/.test(prompt)
-          ? "fetchSubtitles"
-          : /换源/.test(prompt)
-            ? "replaceSource"
-            : target.type === "movie"
-              ? "acquireMovie"
-              : "acquireSeries";
+        let toolName: string;
+        if (/字幕/.test(prompt)) {
+          toolName = "fetchSubtitles";
+        } else if (/换源/.test(prompt)) {
+          toolName = "replaceSource";
+        } else {
+          toolName = target.type === "movie" ? "acquireMovie" : "acquireSeries";
+        }
         writer.write({
           type: "tool-input-available",
           toolCallId: callId,
@@ -246,15 +287,26 @@ function applyVerifiedApprovalDecisions(
     };
     const name = p.toolName ?? (typeof p.type === "string" ? p.type.replace(/^tool-/, "") : "");
     if (!MUSE_APPROVAL_TOOL_NAMES.has(name)) return part;
-    // Allow genuine pending `approval-requested` parts, plus idempotent retry of an
-    // unfinished `approval-responded` part (if Turn 2 previously failed mid-stream).
-    // Never replay already-settled `output-available` / `output-denied` / `output-error` parts.
-    if ((p.state !== "approval-requested" && p.state !== "approval-responded") || !p.approval?.id) {
-      return part;
-    }
+    if (!p.approval?.id) return part;
 
     const decision = decisionById.get(p.approval.id);
     if (!decision) return part;
+
+    // Strictly immutable once responded:
+    // - `approval-requested`: transition to `approval-responded` and apply whitelisted overrides.
+    // - `approval-responded` (unfinished mid-stream retry): replay ONLY if `approved` matches
+    //   verbatim, NEVER allowing a retry/concurrent caller to flip the decision or mutate overrides!
+    // - `output-available` / `output-denied` / `output-error`: settled forever, ignore.
+    if (p.state === "approval-responded") {
+      if (p.approval.approved === decision.approved) {
+        matchedCount += 1;
+      }
+      return part;
+    }
+    if (p.state !== "approval-requested") {
+      return part;
+    }
+
     matchedCount += 1;
 
     // Allow safe inline overrides ONLY on whitelisted fields (`reason`, `storageId`).
@@ -326,35 +378,47 @@ function extractApprovalDecisionsFromClientMessage(msg: UIMessage | undefined): 
 function sanitizeIncomingUserParts(rawParts: unknown): MuseUIMessage["parts"] {
   if (!Array.isArray(rawParts)) return [];
   const cleaned: MuseUIMessage["parts"] = [];
+  let totalChars = 0;
   for (const part of rawParts) {
     if (!part || typeof part !== "object") continue;
     const p = part as { type?: unknown; text?: unknown };
     if (p.type === "text" && typeof p.text === "string" && p.text.trim().length > 0) {
-      cleaned.push({ type: "text", text: p.text.slice(0, 16_000) });
+      const remaining = MAX_USER_TURN_TOTAL_CHARS - totalChars;
+      if (remaining <= 0) break;
+      const chunk = p.text.slice(0, Math.min(16_000, remaining));
+      cleaned.push({ type: "text", text: chunk });
+      totalChars += chunk.length;
       if (cleaned.length >= 8) break;
     }
   }
   return cleaned;
 }
 
+function accountIdTag(accountId: string): string {
+  return createHash("sha256").update(accountId, "utf8").digest("hex").slice(0, 10);
+}
+
 function resolveSafeUserMessageId(
   rawId: unknown,
+  accountId: string,
   canonicalMessages: readonly MuseUIMessage[],
 ): string {
+  const tag = accountIdTag(accountId);
+  const prefix = `muse_u_${tag}_`;
   const cleaned = typeof rawId === "string" ? rawId.trim() : "";
   if (!cleaned || !/^[A-Za-z0-9_-]{1,80}$/.test(cleaned)) {
-    return generateUserMessageId();
+    return `${prefix}${generateUserMessageId().replace(/^muse_u_/, "")}`;
   }
   const existing = canonicalMessages.find((m) => m.id === cleaned);
   if (existing) {
-    return existing.role === "user" ? cleaned : generateUserMessageId();
+    return existing.role === "user" ? cleaned : `${prefix}${generateUserMessageId().replace(/^muse_u_/, "")}`;
   }
-  // Namespace arbitrary client-supplied IDs under `muse_u_` so they can NEVER collide with
-  // an existing `assistant` row (even one older than the currently loaded working window).
-  if (cleaned.startsWith("muse_u_") || cleaned.startsWith("muse_u-")) {
-    return cleaned;
+  // Always scope client-supplied IDs by account hash so two accounts can NEVER collide
+  // on the global `muse_messages.id` primary key.
+  if (cleaned.startsWith(prefix)) {
+    return cleaned.slice(0, 96);
   }
-  return `muse_u_${cleaned.slice(0, 64)}`;
+  return `${prefix}${cleaned.slice(0, 64)}`;
 }
 
 function hasMeaningfulAssistantParts(parts: readonly unknown[] | undefined): boolean {
@@ -375,6 +439,14 @@ function hasMeaningfulAssistantParts(parts: readonly unknown[] | undefined): boo
 
 export async function POST(request: NextRequest) {
   await connection();
+  if (!isSameOriginMutation(request)) {
+    return NextResponse.json({ error: "跨站写入请求已被拦截" }, { status: 403 });
+  }
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("application/json")) {
+    return NextResponse.json({ error: "请求必须使用 JSON 格式" }, { status: 415 });
+  }
+
   const demo = isDemoMode();
   const repo = getWorkflowRepository();
   await ensureDemoSeeded(repo);
@@ -385,12 +457,17 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "请先登录后再使用影伴" }, { status: 401 });
   }
 
-  let body: MuseChatRequestBody;
+  let rawJson: unknown;
   try {
-    body = (await request.json()) as MuseChatRequestBody;
+    rawJson = await request.json();
   } catch {
     return NextResponse.json({ error: "请求数据格式无效" }, { status: 400 });
   }
+  const parsedBody = MuseChatRequestBodySchema.safeParse(rawJson);
+  if (!parsedBody.success) {
+    return NextResponse.json({ error: "请求参数校验失败" }, { status: 400 });
+  }
+  const body = parsedBody.data as MuseChatRequestBody;
 
   const storageId =
     typeof body.storageId === "string" && body.storageId.trim() ? body.storageId.trim() : undefined;
@@ -417,10 +494,11 @@ export async function POST(request: NextRequest) {
   }
 
   const scope = await getActiveWorkspaceScope(storageId);
-  const [memories, existingSpaces, threadState] = await Promise.all([
+  const [memories, existingSpaces, threadState, threadEpochAtStart] = await Promise.all([
     repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
     repo.listMuseSpaces ? repo.listMuseSpaces(accountId) : Promise.resolve([]),
     repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
+    repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY),
   ]);
 
   // ---- Server-Owned Single-Thread History ----
@@ -461,15 +539,22 @@ export async function POST(request: NextRequest) {
   const explicitMode = body.mode;
 
   let isApprovalContinuation = false;
+  let regenerateTargetId: string | null = null;
+  let claimedApprovalKeys: string[] = [];
 
   if (explicitMode === "regenerate") {
-    // Drop trailing assistant message (if any) from working view & DB before regenerating
+    // Validate optional target messageId against trailing assistant row so a stale tab
+    // cannot delete a newer reply; DEFER actual DB deletion until replacement generation succeeds!
     const last = canonicalMessages[canonicalMessages.length - 1];
+    if (body.messageId && last?.id !== body.messageId) {
+      return NextResponse.json(
+        { error: "对话已更新，请刷新后再重新生成。" },
+        { status: 409 },
+      );
+    }
     if (last?.role === "assistant") {
+      regenerateTargetId = last.id;
       canonicalMessages = canonicalMessages.slice(0, -1);
-      if (repo.deleteMuseMessage) {
-        await repo.deleteMuseMessage(accountId, last.id);
-      }
     }
     if (canonicalMessages.length === 0) {
       return NextResponse.json({ error: "当前没有可重新生成的对话内容" }, { status: 400 });
@@ -486,12 +571,24 @@ export async function POST(request: NextRequest) {
         ? [body.approval]
         : extractApprovalDecisionsFromClientMessage(clientLast);
 
+    const claimKeys = incomingDecisions.map((d) => `${accountId}:${d.id}`);
+    if (claimKeys.some((k) => inFlightApprovalClaims.has(k))) {
+      return NextResponse.json(
+        { error: "该确认请求正在处理中，请稍候。" },
+        { status: 409 },
+      );
+    }
+    for (const k of claimKeys) inFlightApprovalClaims.add(k);
+    claimedApprovalKeys = claimKeys;
+
     const { updated, matchedCount } = applyVerifiedApprovalDecisions(
       canonicalMessages,
       incomingDecisions,
       body.messageId ?? (clientLast?.role === "assistant" ? clientLast.id : undefined),
     );
     if (matchedCount === 0) {
+      for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
+      claimedApprovalKeys = [];
       return NextResponse.json(
         { error: "未找到对应的待确认操作，可能已经处理完成，请刷新查看最新状态。" },
         { status: 409 },
@@ -524,7 +621,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "消息内容不能为空" }, { status: 400 });
     }
     const nowIso = new Date().toISOString();
-    const msgId = resolveSafeUserMessageId(incomingUser.id, canonicalMessages);
+    const msgId = resolveSafeUserMessageId(incomingUser.id, accountId, canonicalMessages);
     const userUiMsg: MuseUIMessage = {
       id: msgId,
       role: "user",
@@ -601,107 +698,125 @@ export async function POST(request: NextRequest) {
   }
 
   if (validatedMessages.length === 0) {
+    for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
     return NextResponse.json({ error: "当前没有有效的对话上下文" }, { status: 400 });
   }
 
-  // Close `ai@6.0.201` bug where `ignoreIncompleteToolCalls` forgets `approval-requested`
-  // and orphaned historical `approval-responded` tool parts.
-  const sanitizedForModel = sanitizePendingToolsForModel(validatedMessages, {
-    preserveLastAssistant: isApprovalContinuation,
-  });
-
-  const rawModelMessages = await convertToModelMessages(sanitizedForModel, {
-    tools,
-    ignoreIncompleteToolCalls: true,
-  });
-
-  // Layer-1 zero-cost context pruning: drop stale bulky read-tool JSON from >4 messages ago
-  const prunedModelMessages = pruneMessages({
-    messages: rawModelMessages,
-    reasoning: "all",
-    toolCalls: [
-      {
-        type: "before-last-4-messages",
-        tools: [
-          "queryLibrary",
-          "searchTmdb",
-          "webSearchMedia",
-          "inspectDrivesAndQueue",
-          "presentMediaChoices",
-        ],
-      },
-    ],
-    emptyMessages: "remove",
-  });
-
-  const model = createAgentModel({
-    ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
-    ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
-    ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
-    providerName: "mediary-muse",
-  });
-
   const startedAtIso = new Date().toISOString();
   let observedInputTokens: number | undefined;
+  try {
+    // Close `ai@6.0.201` bug where `ignoreIncompleteToolCalls` forgets `approval-requested`
+    // and orphaned historical `approval-responded` tool parts.
+    const sanitizedForModel = sanitizePendingToolsForModel(validatedMessages, {
+      preserveLastAssistant: isApprovalContinuation,
+    });
 
-  const result = streamText({
-    model,
-    system: systemPrompt,
-    messages: prunedModelMessages,
-    tools,
-    stopWhen: stepCountIs(6),
-    experimental_transform: smoothStream({
-      delayInMs: 12,
-      chunking: new Intl.Segmenter("zh", { granularity: "word" }),
-    }),
-    onStepFinish: ({ usage }) => {
-      if (typeof usage?.inputTokens === "number" && usage.inputTokens > 0) {
-        observedInputTokens = usage.inputTokens;
-      }
-    },
-  });
+    const rawModelMessages = await convertToModelMessages(sanitizedForModel, {
+      tools,
+      ignoreIncompleteToolCalls: true,
+    });
 
-  // Use AI SDK v6 native `consumeSseStream: consumeStream` so client refreshes/disconnects
-  // finish the stream cleanly and persist the FULL response in `onFinish` (verified in ai@6.0.201).
-  return result.toUIMessageStreamResponse({
-    originalMessages: workingSlice,
-    generateMessageId: generateAssistantMessageId,
-    consumeSseStream: consumeStream,
-    messageMetadata: ({ part }) => {
-      if (part.type === "start") {
-        return { createdAt: startedAtIso, channel: "web" as const };
-      }
-      if (part.type === "finish") {
-        const inputTokens =
-          typeof part.totalUsage?.inputTokens === "number"
-            ? part.totalUsage.inputTokens
-            : observedInputTokens;
-        return {
-          createdAt: startedAtIso,
-          channel: "web" as const,
-          ...(inputTokens !== undefined ? { inputTokens } : {}),
-        };
-      }
-      return undefined;
-    },
-    onFinish: async ({ responseMessage }) => {
-      if (repo.appendMuseMessage && hasMeaningfulAssistantParts(responseMessage.parts)) {
-        const msgId = responseMessage.id || generateAssistantMessageId();
-        await repo.appendMuseMessage({
-          id: msgId,
-          accountId,
-          role: "assistant",
-          partsJson: JSON.stringify(responseMessage.parts ?? []),
-          channel: "web",
-          createdAt: startedAtIso,
-        });
-      }
-      void maybeCompactMuseThread({
-        repo,
-        accountId,
-        model,
-        latestPromptTokens: observedInputTokens,
-      }).catch(() => undefined);
-    },
-  });
+    // Layer-1 zero-cost context pruning: drop stale bulky read-tool JSON from >4 messages ago
+    const prunedModelMessages = pruneMessages({
+      messages: rawModelMessages,
+      reasoning: "all",
+      toolCalls: [
+        {
+          type: "before-last-4-messages",
+          tools: [
+            "queryLibrary",
+            "searchTmdb",
+            "webSearchMedia",
+            "inspectDrivesAndQueue",
+            "presentMediaChoices",
+          ],
+        },
+      ],
+      emptyMessages: "remove",
+    });
+
+    const model = createAgentModel({
+      ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
+      ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
+      ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
+      providerName: "mediary-muse",
+    });
+
+    const result = streamText({
+      model,
+      system: systemPrompt,
+      messages: prunedModelMessages,
+      tools,
+      stopWhen: stepCountIs(6),
+      experimental_transform: smoothStream({
+        delayInMs: 12,
+        chunking: new Intl.Segmenter("zh", { granularity: "word" }),
+      }),
+      onStepFinish: ({ usage }) => {
+        if (typeof usage?.inputTokens === "number" && usage.inputTokens > 0) {
+          observedInputTokens = usage.inputTokens;
+        }
+      },
+    });
+
+    // Use AI SDK v6 native `consumeSseStream: consumeStream` so client refreshes/disconnects
+    // finish the stream cleanly and persist the FULL response in `onFinish` (verified in ai@6.0.201).
+    return result.toUIMessageStreamResponse({
+      originalMessages: workingSlice,
+      generateMessageId: generateAssistantMessageId,
+      consumeSseStream: consumeStream,
+      messageMetadata: ({ part }) => {
+        if (part.type === "start") {
+          return { createdAt: startedAtIso, channel: "web" as const };
+        }
+        if (part.type === "finish") {
+          const inputTokens =
+            typeof part.totalUsage?.inputTokens === "number"
+              ? part.totalUsage.inputTokens
+              : observedInputTokens;
+          return {
+            createdAt: startedAtIso,
+            channel: "web" as const,
+            ...(inputTokens !== undefined ? { inputTokens } : {}),
+          };
+        }
+        return undefined;
+      },
+      onFinish: async ({ responseMessage }) => {
+        try {
+          // Abort persistence if the user cleared the thread while this turn was streaming!
+          const currentEpoch = await repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY);
+          if (currentEpoch !== threadEpochAtStart) {
+            return;
+          }
+          if (repo.appendMuseMessage && hasMeaningfulAssistantParts(responseMessage.parts)) {
+            // Only remove the prior assistant message once replacement generation actually produced output
+            if (regenerateTargetId && repo.deleteMuseMessage) {
+              await repo.deleteMuseMessage(accountId, regenerateTargetId);
+            }
+            const msgId = responseMessage.id || generateAssistantMessageId();
+            await repo.appendMuseMessage({
+              id: msgId,
+              accountId,
+              role: "assistant",
+              partsJson: JSON.stringify(responseMessage.parts ?? []),
+              channel: "web",
+              createdAt: startedAtIso,
+            });
+          }
+          void maybeCompactMuseThread({
+            repo,
+            accountId,
+            model,
+            latestPromptTokens: observedInputTokens,
+          }).catch(() => undefined);
+        } finally {
+          for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
+        }
+      },
+    });
+  } catch (err) {
+    for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
+    throw err;
+  }
 }

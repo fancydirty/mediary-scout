@@ -95,7 +95,11 @@ async function NotificationsSurface({ searchParams }: { searchParams: Promise<{ 
             <p className="m-0 text-sm text-[var(--m2-ink-2)]">近 7 天的入库、追更与异常记录（平时已在「空间 → 片源巡检」中自动收束）。</p>
           </div>
           <Link
-            href="/spaces?space=health"
+            href={
+              workspace.activeStorageId
+                ? `/spaces?space=health&w=${encodeURIComponent(workspace.activeStorageId)}`
+                : "/spaces?space=health"
+            }
             className="inline-flex h-9 items-center rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] px-4 text-xs font-medium text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
           >
             前往片源巡检 →

@@ -111,13 +111,14 @@ if (!gotLock) {
       serverProc?.kill("SIGTERM");
       serverProc = null;
       app.exit(0);
-    }, 5_000);
+    }, 7_000);
     failsafe.unref();
 
     void (async () => {
       try {
         // 1. Flush final mpv playback progress & gracefully exit mpv WHILE serverProc is still alive!
-        await mpvManager.stop({ flushTimeoutMs: 2_500 });
+        // Flush budget (4.5s) exceeds onProgress fetch timeout (3.5s) so final position is never cut off.
+        await mpvManager.stop({ flushTimeoutMs: 4_500 });
       } finally {
         clearTimeout(failsafe);
         // 2. Now SIGTERM the local Next.js server cleanly; WAL keeps SQLite durable.
@@ -150,6 +151,54 @@ const ALLOWED_SUBTITLE_EXTS = new Set(["srt", "ass", "ssa", "vtt", "sup"]);
 const VALID_SUBTITLE_ID_RE = /^lsub_[a-f0-9]{16,64}$/i;
 const MAX_SUBTITLE_BYTES = 20 * 1024 * 1024;
 let playRequestSeq = 0;
+
+const ALLOWED_MPV_HEADER_NAMES = new Set([
+  "user-agent",
+  "referer",
+  "accept",
+  "accept-language",
+  "origin",
+]);
+
+function filterAllowedMpvHeaders(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof k !== "string" || typeof v !== "string") continue;
+    const lower = k.trim().toLowerCase();
+    if (!ALLOWED_MPV_HEADER_NAMES.has(lower)) continue;
+    const cleanVal = v.replace(/[\r\n]/g, "").trim();
+    if (!cleanVal || cleanVal.length > 512) continue;
+    out[k.trim()] = cleanVal;
+    count += 1;
+    if (count >= 8) break;
+  }
+  return count > 0 ? out : undefined;
+}
+
+function sanitizeSubtitleRefs(raw: unknown): MpvStructuredSubtitleRef[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: MpvStructuredSubtitleRef[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.id !== "string" || !VALID_SUBTITLE_ID_RE.test(rec.id)) continue;
+    out.push({
+      id: rec.id,
+      ext: typeof rec.ext === "string" ? rec.ext : "srt",
+      displayTitle: typeof rec.displayTitle === "string" ? rec.displayTitle.slice(0, 120) : "",
+      language: typeof rec.language === "string" ? rec.language.slice(0, 24) : "chi",
+      ...(typeof rec.isDefault === "boolean" ? { isDefault: rec.isDefault } : {}),
+    });
+    if (out.length >= 12) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function isAllowedMediaType(raw: unknown): raw is "movie" | "tv" | "anime" {
+  return raw === "movie" || raw === "tv" || raw === "anime";
+}
 
 function isLoopbackBaseUrl(rawUrl: string | null): rawUrl is string {
   if (!rawUrl) return false;
@@ -282,7 +331,8 @@ function registerMpvIpcHandlers(): void {
     }
 
     const reqSeq = ++playRequestSeq;
-    const prefetched = await prefetchSubtitlesForMpv(input.subtitles);
+    const safeSubtitles = sanitizeSubtitleRefs(input.subtitles);
+    const prefetched = await prefetchSubtitlesForMpv(safeSubtitles);
     const cleanupSubs = () => {
       if (prefetched.tempDir) {
         try {
@@ -299,21 +349,44 @@ function registerMpvIpcHandlers(): void {
       return { ok: false, error: isQuitting ? "应用正在退出" : "已切换至新的播放任务" };
     }
 
-    // Strict whitelist: NEVER trust renderer-supplied `localSubtitles` or unauthenticated `subtitleUrls`!
+    const safeHeaders = filterAllowedMpvHeaders(input.headers);
+    const startSeconds =
+      typeof input.startSeconds === "number" && Number.isFinite(input.startSeconds) && input.startSeconds >= 0
+        ? input.startSeconds
+        : undefined;
+    const knownDurationSeconds =
+      typeof input.knownDurationSeconds === "number" &&
+      Number.isFinite(input.knownDurationSeconds) &&
+      input.knownDurationSeconds > 0
+        ? input.knownDurationSeconds
+        : undefined;
+    const tmdbId =
+      typeof input.tmdbId === "number" && Number.isInteger(input.tmdbId) && input.tmdbId > 0
+        ? input.tmdbId
+        : undefined;
+    const seasonNumber =
+      typeof input.seasonNumber === "number" && Number.isInteger(input.seasonNumber) && input.seasonNumber >= 0
+        ? input.seasonNumber
+        : undefined;
+    const episodeNumber =
+      typeof input.episodeNumber === "number" && Number.isInteger(input.episodeNumber) && input.episodeNumber >= 1
+        ? input.episodeNumber
+        : undefined;
+
+    // Strict whitelist: NEVER trust renderer-supplied `localSubtitles`, unauthenticated `subtitleUrls`,
+    // or credential-bearing HTTP headers (`X-Emby-Token`, `Authorization`, `Cookie`, etc.)!
     const launchRequest: MpvLaunchRequest = {
       url: input.url,
-      title: typeof input.title === "string" ? input.title : "巡影播放",
-      ...(typeof input.startSeconds === "number" ? { startSeconds: input.startSeconds } : {}),
-      ...(typeof input.knownDurationSeconds === "number"
-        ? { knownDurationSeconds: input.knownDurationSeconds }
-        : {}),
-      ...(input.headers && typeof input.headers === "object" ? { headers: input.headers } : {}),
+      title: typeof input.title === "string" && input.title.trim() ? input.title.slice(0, 200) : "巡影播放",
+      ...(startSeconds !== undefined ? { startSeconds } : {}),
+      ...(knownDurationSeconds !== undefined ? { knownDurationSeconds } : {}),
+      ...(safeHeaders ? { headers: safeHeaders } : {}),
       ...(prefetched.files.length > 0 ? { localSubtitles: prefetched.files } : {}),
-      ...(typeof input.embyItemId === "string" ? { embyItemId: input.embyItemId } : {}),
-      ...(typeof input.tmdbId === "number" ? { tmdbId: input.tmdbId } : {}),
-      ...(input.mediaType ? { mediaType: input.mediaType } : {}),
-      ...(typeof input.seasonNumber === "number" ? { seasonNumber: input.seasonNumber } : {}),
-      ...(typeof input.episodeNumber === "number" ? { episodeNumber: input.episodeNumber } : {}),
+      ...(typeof input.embyItemId === "string" ? { embyItemId: input.embyItemId.slice(0, 128) } : {}),
+      ...(tmdbId !== undefined ? { tmdbId } : {}),
+      ...(isAllowedMediaType(input.mediaType) ? { mediaType: input.mediaType } : {}),
+      ...(seasonNumber !== undefined ? { seasonNumber } : {}),
+      ...(episodeNumber !== undefined ? { episodeNumber } : {}),
     };
 
     return mpvManager.launch(launchRequest, {
@@ -355,7 +428,7 @@ function registerMpvIpcHandlers(): void {
             headers,
             body: JSON.stringify(payload),
             redirect: "manual",
-            signal: AbortSignal.timeout(4_000),
+            signal: AbortSignal.timeout(3_500),
           });
         } catch {
           // Best-effort sync

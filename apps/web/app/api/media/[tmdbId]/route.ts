@@ -150,9 +150,16 @@ export async function GET(
   );
 }
 
+function normalizeSubtitleScopeKey(seasonNumber: number, episodeCode: string): string {
+  const cleaned = episodeCode.trim().toUpperCase();
+  const epMatch = /(?:S\d{1,3})?E(\d{1,4})/i.exec(cleaned);
+  const normCode = epMatch ? `E${String(Number(epMatch[1])).padStart(2, "0")}` : cleaned;
+  return `${seasonNumber}:${normCode}`;
+}
+
 function formatSheetSubtitles(subtitles: readonly LocalSubtitle[]): MediaSheetSubtitle[] {
   // Compute deduplicated `#1/#2` labels and `isDefault` strictly PER EPISODE scope
-  // (`seasonNumber:episodeCode`) so a 24-episode season never labels E18 as `#18` or strips defaults from E02..E24!
+  // (`seasonNumber:normalizedEpisodeCode`) so E01 / S01E01 share one scope and never drift!
   const totalsByScope = new Map<string, Map<string, number>>();
   const defaultIdByScope = new Map<string, string>();
   const textByScope = new Map<string, LocalSubtitle[]>();
@@ -165,7 +172,7 @@ function formatSheetSubtitles(subtitles: readonly LocalSubtitle[]): MediaSheetSu
   });
 
   subtitles.forEach((sub, idx) => {
-    const scopeKey = `${sub.seasonNumber}:${sub.episodeCode.toUpperCase()}`;
+    const scopeKey = normalizeSubtitleScopeKey(sub.seasonNumber, sub.episodeCode);
     const baseLabel = baseLabels[idx]!;
     let map = totalsByScope.get(scopeKey);
     if (!map) {
@@ -189,7 +196,7 @@ function formatSheetSubtitles(subtitles: readonly LocalSubtitle[]): MediaSheetSu
 
   const seenByScope = new Map<string, Map<string, number>>();
   return subtitles.map((sub, idx) => {
-    const scopeKey = `${sub.seasonNumber}:${sub.episodeCode.toUpperCase()}`;
+    const scopeKey = normalizeSubtitleScopeKey(sub.seasonNumber, sub.episodeCode);
     const baseLabel = baseLabels[idx]!;
     let seen = seenByScope.get(scopeKey);
     if (!seen) {

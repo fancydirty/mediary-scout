@@ -755,12 +755,22 @@ body {
 }
 
 /* Meta Muse contextual elevation stepping inside dialogs/sheets/popovers */
-.m2-dialog,
-.dark-elevated {
+:root .m2-dialog,
+:root .dark-elevated,
+[data-theme="spotify"] .m2-dialog,
+[data-theme="spotify"] .dark-elevated {
   --m2-paper: oklch(14.5% 0.005 152);
   --m2-paper-1: oklch(18.5% 0.006 152);
   --m2-paper-2: oklch(22.5% 0.007 152);
   --m2-paper-3: oklch(26.5% 0.008 152);
+}
+
+[data-theme="obsidian"] .m2-dialog,
+[data-theme="obsidian"] .dark-elevated {
+  --m2-paper: oklch(14.2% 0.006 68);
+  --m2-paper-1: oklch(18.2% 0.007 68);
+  --m2-paper-2: oklch(22.2% 0.008 68);
+  --m2-paper-3: oklch(26.2% 0.009 68);
 }
 
 @media (prefers-reduced-motion: reduce) {

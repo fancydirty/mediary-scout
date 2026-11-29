@@ -72,7 +72,11 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
-        setSearchOpen((prev) => !prev);
+        setSearchOpen((prev) => {
+          const next = !prev;
+          if (next) setMediaTarget(null);
+          return next;
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);

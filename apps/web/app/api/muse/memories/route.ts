@@ -1,6 +1,7 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { isDemoMode } from "../../../../lib/demo-mode";
+import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
   ensureDemoSeeded,
   getCurrentAccountId,
@@ -29,6 +30,13 @@ export async function GET() {
 
 export async function POST(request: NextRequest) {
   await connection();
+  if (!isSameOriginMutation(request)) {
+    return NextResponse.json({ error: "跨站写入请求已被拦截" }, { status: 403 });
+  }
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("application/json")) {
+    return NextResponse.json({ error: "请求必须使用 JSON 格式" }, { status: 415 });
+  }
   if (isDemoMode()) {
     return NextResponse.json({ error: "演示站只读" }, { status: 403 });
   }
@@ -42,6 +50,9 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "偏好记忆内容无效（需 2–200 字）" }, { status: 400 });
   }
   const repo = getWorkflowRepository();
+  if (!repo.upsertUserMemory) {
+    return NextResponse.json({ error: "当前存储不支持保存偏好记忆" }, { status: 501 });
+  }
   const record = {
     id: `umem_${accountId}_${parsed.data.key}`,
     accountId,
@@ -49,14 +60,15 @@ export async function POST(request: NextRequest) {
     content: parsed.data.content,
     updatedAt: new Date().toISOString(),
   };
-  if (repo.upsertUserMemory) {
-    await repo.upsertUserMemory(record);
-  }
+  await repo.upsertUserMemory(record);
   return NextResponse.json({ ok: true, memory: record });
 }
 
 export async function DELETE(request: NextRequest) {
   await connection();
+  if (!isSameOriginMutation(request)) {
+    return NextResponse.json({ error: "跨站写入请求已被拦截" }, { status: 403 });
+  }
   if (isDemoMode()) {
     return NextResponse.json({ error: "演示站只读" }, { status: 403 });
   }
@@ -67,11 +79,12 @@ export async function DELETE(request: NextRequest) {
   const repo = getWorkflowRepository();
   const resetAll = request.nextUrl.searchParams.get("all") === "true";
   if (resetAll) {
-    if (repo.listUserMemories && repo.deleteUserMemory) {
-      const all = await repo.listUserMemories(accountId);
-      for (const mem of all) {
-        await repo.deleteUserMemory(accountId, mem.key);
-      }
+    if (!repo.listUserMemories || !repo.deleteUserMemory) {
+      return NextResponse.json({ error: "当前存储不支持重置偏好记忆" }, { status: 501 });
+    }
+    const all = await repo.listUserMemories(accountId);
+    for (const mem of all) {
+      await repo.deleteUserMemory(accountId, mem.key);
     }
     return NextResponse.json({ ok: true, clearedAll: true });
   }
@@ -80,8 +93,9 @@ export async function DELETE(request: NextRequest) {
   if (!key) {
     return NextResponse.json({ error: "缺少要删除的偏好标识" }, { status: 400 });
   }
-  if (repo.deleteUserMemory) {
-    await repo.deleteUserMemory(accountId, key);
+  if (!repo.deleteUserMemory) {
+    return NextResponse.json({ error: "当前存储不支持删除偏好记忆" }, { status: 501 });
   }
+  await repo.deleteUserMemory(accountId, key);
   return NextResponse.json({ ok: true });
 }

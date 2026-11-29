@@ -419,6 +419,11 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   /** Per-account settings: LLM/TMDB/Prowlarr/PanSou/画质/语言/push, etc. */
   getAccountSetting(accountId: string, key: string): Promise<string | null>;
   setAccountSetting(accountId: string, key: string, value: string): Promise<void>;
+  /** Atomically persist multiple per-account settings inside a single transaction. */
+  setAccountSettingsBatch?(
+    accountId: string,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<void>;
   /** Atomically compare-and-set an account setting. When `expectedValue === null`, inserts
    *  ONLY if no row exists; otherwise updates ONLY if the stored value matches `expectedValue`
    *  and differs from `nextValue` (same-value CAS returns false). Returns true iff this caller
@@ -594,6 +599,16 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   getMuseThread?(accountId: string): Promise<MuseThreadRecord | null>;
   /** Upsert an account's rolling Muse thread summary & compaction cursor. */
   upsertMuseThread?(entry: MuseThreadRecord): Promise<void>;
+  /**
+   * Atomically compare-and-upsert a rolling Muse thread summary/cursor.
+   * When `expectedCompactedThroughId === null`, inserts ONLY if no row exists; otherwise
+   * updates ONLY if the stored `compacted_through_id` matches `expectedCompactedThroughId`.
+   * Returns `true` iff this caller won the transition.
+   */
+  compareAndUpsertMuseThread?(
+    entry: MuseThreadRecord,
+    expectedCompactedThroughId: string | null,
+  ): Promise<boolean>;
   /** Upsert a declarative living Space keyed by `(accountId, slug)`. */
   upsertMuseSpace?(entry: MuseSpaceRecord): Promise<void>;
   /** List all active/archived Spaces for an account. */
@@ -607,6 +622,16 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   /** Delete one user viewing memory by key. */
   deleteUserMemory?(accountId: string, key: string): Promise<void>;
   // recordDeadLink + listDeadLinkKeys come from DeadLinkStore.
+}
+
+export const MUSE_THREAD_EPOCH_SETTING_KEY = "muse:thread_epoch";
+
+const VALID_MUSE_ROLES = new Set<string>(["user", "assistant"]);
+const VALID_MUSE_CHANNELS = new Set<string>(["web", "telegram", "wechat"]);
+
+function normalizeMuseListLimit(limit: number | undefined): number {
+  if (typeof limit !== "number" || !Number.isFinite(limit)) return 60;
+  return Math.max(1, Math.min(500, Math.trunc(limit)));
 }
 
 /** Thrown by createAccount when the username is already taken. */
@@ -674,6 +699,20 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       this.accountSettings.set(accountId, bucket);
     }
     bucket.set(key, value);
+  }
+
+  async setAccountSettingsBatch(
+    accountId: string,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<void> {
+    let bucket = this.accountSettings.get(accountId);
+    if (!bucket) {
+      bucket = new Map<string, string>();
+      this.accountSettings.set(accountId, bucket);
+    }
+    for (const entry of entries) {
+      bucket.set(entry.key, entry.value);
+    }
   }
 
   async compareAndSetAccountSetting(
@@ -1296,6 +1335,12 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   }
 
   async appendMuseMessage(entry: MuseMessageRecord): Promise<void> {
+    if (!VALID_MUSE_ROLES.has(entry.role)) {
+      throw new Error(`Invalid Muse message role: ${String(entry.role)}`);
+    }
+    if (!VALID_MUSE_CHANNELS.has(entry.channel)) {
+      throw new Error(`Invalid Muse message channel: ${String(entry.channel)}`);
+    }
     const existing = this.museMessages.get(entry.id);
     if (existing) {
       // Idempotent retry: preserve original timestamp, owner, and role so retries never overwrite another role.
@@ -1318,9 +1363,9 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       before?: { createdAt: string; id: string };
     },
   ): Promise<MuseMessageRecord[]> {
-    const limit = Math.max(1, Math.min(500, Math.trunc(options?.limit ?? 60)));
+    const limit = normalizeMuseListLimit(options?.limit);
     let rows = [...this.museMessages.values()]
-      .filter((m) => m.accountId === accountId)
+      .filter((m) => m.accountId === accountId && VALID_MUSE_ROLES.has(m.role) && VALID_MUSE_CHANNELS.has(m.channel))
       .sort((a, b) =>
         a.createdAt < b.createdAt
           ? -1
@@ -1357,6 +1402,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       if (msg.accountId === accountId) this.museMessages.delete(id);
     }
     this.museThreads.delete(accountId);
+    const prevEpoch = Number(await this.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY)) || 0;
+    await this.setAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY, String(prevEpoch + 1));
   }
 
   async getMuseThread(accountId: string): Promise<MuseThreadRecord | null> {
@@ -1366,6 +1413,23 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
   async upsertMuseThread(entry: MuseThreadRecord): Promise<void> {
     this.museThreads.set(entry.accountId, { ...entry });
+  }
+
+  async compareAndUpsertMuseThread(
+    entry: MuseThreadRecord,
+    expectedCompactedThroughId: string | null,
+  ): Promise<boolean> {
+    const existing = this.museThreads.get(entry.accountId) ?? null;
+    if (expectedCompactedThroughId === null) {
+      if (existing !== null) return false;
+      this.museThreads.set(entry.accountId, { ...entry });
+      return true;
+    }
+    if (!existing || existing.compactedThroughId !== expectedCompactedThroughId) {
+      return false;
+    }
+    this.museThreads.set(entry.accountId, { ...entry });
+    return true;
   }
 
   async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {

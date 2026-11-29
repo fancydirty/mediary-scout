@@ -1,6 +1,8 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
+import { isDemoMode } from "../../../lib/demo-mode";
 import { getSearchView } from "../../../lib/search-page";
 import { getInProgressTitles, getLibraryWall } from "../../../lib/title-hub";
+import { getCurrentAccountId, resolveGlobalWorkspace } from "../../../lib/workflow-runtime";
 
 export interface DualSearchLocalItem {
   tmdbId: number;
@@ -45,8 +47,16 @@ export interface DualSearchResponse {
  */
 export async function GET(request: NextRequest) {
   await connection();
+  const demo = isDemoMode();
+  const accountId = await getCurrentAccountId();
+  if (!demo && (!accountId || accountId === "acct_unauthenticated")) {
+    return NextResponse.json({ error: "请先登录" }, { status: 401 });
+  }
+
   const q = (request.nextUrl.searchParams.get("q") ?? "").trim();
-  const storageId = request.nextUrl.searchParams.get("w") ?? undefined;
+  const rawW = request.nextUrl.searchParams.get("w")?.trim() || undefined;
+  const workspace = await resolveGlobalWorkspace(rawW);
+  const storageId = workspace.activeStorageId ?? undefined;
 
   const [wall, inProgress] = await Promise.all([
     getLibraryWall(storageId),

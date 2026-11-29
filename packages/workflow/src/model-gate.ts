@@ -11,6 +11,10 @@
  *    `tool_choice: { type: "auto" }`, avoiding forced-tool 400 on Claude 5.x!)
  */
 
+import { lookup as dnsLookup } from "node:dns/promises";
+import * as http from "node:http";
+import * as https from "node:https";
+import { isIP } from "node:net";
 import {
   BUILTIN_FALLBACK_CATALOG,
   DEEPSEEK_OFFICIAL_BASE_URL,
@@ -53,6 +57,288 @@ export interface FullDistilledModelCatalog {
   models: Record<string, ModelCatalogItem>;
   providerModels: Record<string, ModelCatalogItem[]>;
   updatedAt: string;
+  source?: "live" | "fallback";
+}
+
+export interface PinnedEndpointAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export type LlmDnsLookup = (
+  hostname: string,
+) => Promise<Array<{ address: string; family: number }>>;
+
+const BLOCKED_METADATA_HOSTS = new Set([
+  "169.254.169.254",
+  "169.254.170.2",
+  "100.100.100.200",
+  "metadata.google.internal",
+  "metadata.goog",
+  "metadata",
+  "instance-data",
+  "0.0.0.0",
+  "::",
+  "fd00:ec2::254",
+]);
+
+function isBlockedIpv4Octets(octets: [number, number, number, number]): boolean {
+  const [a, b, c, d] = octets;
+  if (a === 0) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  return false;
+}
+
+function parseDottedIpv4(raw: string): [number, number, number, number] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(raw);
+  if (!m) return null;
+  const nums = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])] as [number, number, number, number];
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return nums;
+}
+
+function extractMappedIpv4FromIpv6(ip6: string): [number, number, number, number] | null {
+  const lower = ip6.toLowerCase();
+  const dotted = /(?:^|::|:)ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(lower);
+  if (dotted) {
+    return parseDottedIpv4(dotted[1]!);
+  }
+  const hexPair = /(?:^|::|:)ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(lower);
+  if (hexPair) {
+    const hi = parseInt(hexPair[1]!, 16);
+    const lo = parseInt(hexPair[2]!, 16);
+    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  }
+  return null;
+}
+
+/**
+ * Checks whether a resolved IPv4/IPv6 address belongs to cloud metadata, link-local,
+ * or unspecified networks (`0.0.0.0/8`, `169.254.0.0/16`, `100.100.100.200`, `::`,
+ * `fe80::/10`, `fd00:ec2::254`, and IPv4-mapped IPv6 variants).
+ * Explicitly permits loopback (`127.0.0.1`, `::1`) and LAN IPs for self-hosted Ollama / LM Studio.
+ */
+export function isBlockedLlmEndpointIp(rawIp: string): boolean {
+  const stripped = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  if (!stripped) return true;
+  const v4 = parseDottedIpv4(stripped);
+  if (v4) return isBlockedIpv4Octets(v4);
+  if (stripped.includes(":")) {
+    if (/^[0:]+$/.test(stripped)) return true;
+    if (stripped === "fd00:ec2::254" || /^fd00:0*ec2:(?:0*:)+0*254$/.test(stripped)) return true;
+    if (/^fe[89ab][0-9a-f]:/.test(stripped)) return true;
+    const mapped = extractMappedIpv4FromIpv6(stripped);
+    if (mapped && isBlockedIpv4Octets(mapped)) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolve and validate an LLM/channel endpoint hostname via DNS before any server-side request,
+ * returning a pinned IP address so TCP/TLS connects strictly to the validated IP (defeating DNS rebinding).
+ */
+export async function resolveAndValidateEndpointUrl(
+  rawUrl: string,
+  options?: {
+    requireHttps?: boolean;
+    lookupImpl?: LlmDnsLookup;
+  },
+): Promise<
+  | { ok: true; url: string; parsed: URL; pinned: PinnedEndpointAddress }
+  | { ok: false; error: string; reason: "invalid_url" | "blocked_host" | "dns_failed" }
+> {
+  const norm = normalizeLlmBaseUrl(rawUrl);
+  if (!norm) {
+    return { ok: false, error: "请先填写有效的接口地址（Base URL）", reason: "invalid_url" };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(norm);
+  } catch {
+    return { ok: false, error: "接口地址格式无效，请填写完整的 http(s):// 地址", reason: "invalid_url" };
+  }
+  if (options?.requireHttps) {
+    if (parsed.protocol !== "https:") {
+      return { ok: false, error: "该地址必须使用 https:// 协议", reason: "invalid_url" };
+    }
+  } else if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: "接口地址仅支持 http:// 或 https:// 协议", reason: "invalid_url" };
+  }
+
+  const bareHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!bareHost) {
+    return { ok: false, error: "接口地址缺少有效主机名", reason: "invalid_url" };
+  }
+  if (
+    BLOCKED_METADATA_HOSTS.has(bareHost) ||
+    bareHost.endsWith(".metadata.google.internal")
+  ) {
+    return { ok: false, error: "出于安全保护，禁止探测云元数据或保留网段地址", reason: "blocked_host" };
+  }
+
+  const ipVer = isIP(bareHost);
+  if (ipVer === 4 || ipVer === 6) {
+    if (isBlockedLlmEndpointIp(bareHost)) {
+      return { ok: false, error: "出于安全保护，禁止探测云元数据或保留网段地址", reason: "blocked_host" };
+    }
+    return { ok: true, url: norm, parsed, pinned: { address: bareHost, family: ipVer } };
+  }
+
+  let addresses: Array<{ address: string; family: number }>;
+  try {
+    const lookupFn =
+      options?.lookupImpl ??
+      ((host: string) => dnsLookup(host, { all: true, verbatim: true }));
+    addresses = await lookupFn(bareHost);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `无法解析主机名 ${bareHost}：${err instanceof Error ? err.message : String(err)}`,
+      reason: "dns_failed",
+    };
+  }
+
+  if (!Array.isArray(addresses) || addresses.length === 0) {
+    return { ok: false, error: `主机名 ${bareHost} 未解析到有效 IP`, reason: "dns_failed" };
+  }
+
+  // Reject if ANY resolved IP points at a blocked metadata/link-local/unspecified address
+  for (const entry of addresses) {
+    if (!entry?.address || isBlockedLlmEndpointIp(entry.address)) {
+      return { ok: false, error: "出于安全保护，目标域名解析到了云元数据或保留网段地址", reason: "blocked_host" };
+    }
+  }
+
+  const first = addresses[0]!;
+  const family: 4 | 6 = first.family === 6 || isIP(first.address) === 6 ? 6 : 4;
+  return {
+    ok: true,
+    url: norm,
+    parsed,
+    pinned: { address: first.address, family },
+  };
+}
+
+/**
+ * Perform an HTTP/HTTPS request whose socket is pinned strictly to `pinned` (preventing DNS
+ * rebinding) and that refuses all 3xx redirects (`redirect: "error"` semantics).
+ */
+export async function fetchWithPinnedAddress(
+  targetUrl: string,
+  pinned: PinnedEndpointAddress,
+  init: {
+    method: "GET" | "POST";
+    headers?: Record<string, string>;
+    body?: string;
+    signal?: AbortSignal;
+    maxResponseBytes?: number;
+  },
+): Promise<Response> {
+  const url = new URL(targetUrl);
+  const isHttps = url.protocol === "https:";
+  const maxBytes = init.maxResponseBytes ?? 4 * 1024 * 1024;
+  const reqHeaders: Record<string, string> = { ...(init.headers ?? {}) };
+  if (init.body !== undefined && !("Content-Length" in reqHeaders) && !("content-length" in reqHeaders)) {
+    reqHeaders["Content-Length"] = String(Buffer.byteLength(init.body, "utf8"));
+  }
+
+  return new Promise<Response>((resolve, reject) => {
+    let settled = false;
+    const finishError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const pinnedLookup = (
+      _hostname: string,
+      options: unknown,
+      callback: (err: NodeJS.ErrnoException | null, address: string | Array<{ address: string; family: number }>, family?: number) => void,
+    ) => {
+      const opts = typeof options === "object" && options !== null ? (options as { all?: boolean }) : {};
+      if (opts.all) {
+        callback(null, [{ address: pinned.address, family: pinned.family }]);
+      } else {
+        callback(null, pinned.address, pinned.family);
+      }
+    };
+
+    const reqOptions: https.RequestOptions = {
+      protocol: url.protocol,
+      hostname: url.hostname.replace(/^\[|\]$/g, ""),
+      port: url.port ? Number(url.port) : isHttps ? 443 : 80,
+      path: `${url.pathname}${url.search}`,
+      method: init.method,
+      headers: reqHeaders,
+      lookup: pinnedLookup as unknown as http.RequestOptions["lookup"],
+      ...(isHttps ? { servername: url.hostname.replace(/^\[|\]$/g, "") } : {}),
+    };
+
+    const transport = isHttps ? https : http;
+    const req = transport.request(reqOptions, (res) => {
+      const status = res.statusCode ?? 0;
+      if (status >= 300 && status < 400 && res.headers.location) {
+        res.destroy();
+        finishError(new TypeError("Redirect disallowed (redirect: error)"));
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      res.on("data", (chunk: Buffer) => {
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) {
+          res.destroy();
+          finishError(new Error("Response body exceeded size limit"));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on("end", () => {
+        if (settled) return;
+        settled = true;
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (v === undefined) continue;
+          if (Array.isArray(v)) {
+            for (const item of v) headers.append(k, item);
+          } else {
+            headers.set(k, v);
+          }
+        }
+        const buf = Buffer.concat(chunks);
+        resolve(new Response(buf, { status: status || 502, headers }));
+      });
+      res.on("error", (err) => finishError(err));
+    });
+
+    req.on("error", (err) => finishError(err));
+
+    const onAbort = () => {
+      const reason = init.signal?.reason;
+      const err =
+        reason instanceof Error
+          ? reason
+          : Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+      req.destroy(err);
+      finishError(err);
+    };
+
+    if (init.signal) {
+      if (init.signal.aborted) {
+        onAbort();
+        return;
+      }
+      init.signal.addEventListener("abort", onAbort, { once: true });
+      req.on("close", () => init.signal?.removeEventListener("abort", onAbort));
+    }
+
+    if (init.body !== undefined) {
+      req.write(init.body, "utf8");
+    }
+    req.end();
+  });
 }
 
 function buildFallbackProviderModels(): Record<string, ModelCatalogItem[]> {
@@ -67,9 +353,85 @@ function buildFallbackProviderModels(): Record<string, ModelCatalogItem[]> {
   return byProvider;
 }
 
+const MAX_REMOTE_CATALOG_ENTRIES = 2_000;
+const MAX_PROVIDER_MODEL_LIST = 100;
+
+function sanitizeCatalogItem(raw: unknown): ModelCatalogItem | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === "string" ? obj.id.trim().slice(0, 160) : "";
+  const name = typeof obj.name === "string" ? obj.name.trim().slice(0, 160) : "";
+  const provider = typeof obj.provider === "string" ? obj.provider.trim().slice(0, 80) : "";
+  if (!id || !name || !provider) return null;
+  if (typeof obj.toolCall !== "boolean") return null;
+  const context = typeof obj.context === "number" && Number.isFinite(obj.context) && obj.context >= 0 ? Math.trunc(obj.context) : 0;
+  const releaseDate =
+    typeof obj.releaseDate === "string" && /^\d{4}-\d{2}(?:-\d{2})?$/.test(obj.releaseDate.trim())
+      ? obj.releaseDate.trim()
+      : null;
+  const output =
+    typeof obj.output === "number" && Number.isFinite(obj.output) && obj.output >= 0
+      ? Math.trunc(obj.output)
+      : 0;
+  const reasoning = typeof obj.reasoning === "boolean" ? obj.reasoning : undefined;
+  const structuredOutput =
+    typeof obj.structuredOutput === "boolean" ? obj.structuredOutput : Boolean(obj.toolCall);
+
+  return {
+    id,
+    name,
+    provider,
+    releaseDate,
+    toolCall: obj.toolCall,
+    structuredOutput,
+    context,
+    output,
+    ...(reasoning !== undefined ? { reasoning } : {}),
+  };
+}
+
+function validateModelCatalogEntries(raw: unknown): Record<string, ModelCatalogItem> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out: Record<string, ModelCatalogItem> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= MAX_REMOTE_CATALOG_ENTRIES) break;
+    const key = k.trim().toLowerCase().slice(0, 160);
+    if (!key) continue;
+    const item = sanitizeCatalogItem(v);
+    if (!item) continue;
+    out[key] = item;
+    count += 1;
+  }
+  return count > 0 ? out : null;
+}
+
+function validateProviderModels(raw: unknown): Record<string, ModelCatalogItem[]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, ModelCatalogItem[]> = {};
+  let providerCount = 0;
+  for (const [pid, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (providerCount >= 64) break;
+    if (!Array.isArray(list)) continue;
+    const cleanList: ModelCatalogItem[] = [];
+    for (const item of list) {
+      if (cleanList.length >= MAX_PROVIDER_MODEL_LIST) break;
+      const clean = sanitizeCatalogItem(item);
+      if (clean) cleanList.push(clean);
+    }
+    if (cleanList.length > 0) {
+      out[pid.trim().slice(0, 80)] = cleanList;
+      providerCount += 1;
+    }
+  }
+  return out;
+}
+
 const CATALOG_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const CATALOG_NEGATIVE_CACHE_TTL_MS = 60 * 1000;
 let cachedCatalog: {
   fetchedAt: number;
+  ttlMs: number;
   url: string;
   full: FullDistilledModelCatalog;
 } | null = null;
@@ -90,7 +452,7 @@ export async function fetchDistilledModelCatalogFull(options?: {
     DEFAULT_MODELS_CATALOG_URL;
   const nowMs = options?.nowMs ?? Date.now();
 
-  if (cachedCatalog && cachedCatalog.url === url && nowMs - cachedCatalog.fetchedAt < CATALOG_CACHE_TTL_MS) {
+  if (cachedCatalog && cachedCatalog.url === url && nowMs - cachedCatalog.fetchedAt < cachedCatalog.ttlMs) {
     return cachedCatalog.full;
   }
 
@@ -98,6 +460,7 @@ export async function fetchDistilledModelCatalogFull(options?: {
     models: { ...BUILTIN_FALLBACK_CATALOG },
     providerModels: buildFallbackProviderModels(),
     updatedAt: "2026-11-30T00:00:00.000Z",
+    source: "fallback",
   };
 
   const fetchImpl = options?.fetchImpl ?? fetch;
@@ -107,27 +470,34 @@ export async function fetchDistilledModelCatalogFull(options?: {
       headers: { Accept: "application/json" },
       signal: AbortSignal.timeout(options?.timeoutMs ?? 4_000),
     });
-    if (!res.ok) return fallbackFull;
+    if (!res.ok) {
+      cachedCatalog = { fetchedAt: nowMs, ttlMs: CATALOG_NEGATIVE_CACHE_TTL_MS, url, full: fallbackFull };
+      return fallbackFull;
+    }
     const payload = (await res.json()) as Partial<ModelCatalogPayload>;
-    if (!payload || typeof payload.models !== "object" || !payload.models) {
+    const remoteModels = validateModelCatalogEntries(payload?.models);
+    if (!remoteModels) {
+      cachedCatalog = { fetchedAt: nowMs, ttlMs: CATALOG_NEGATIVE_CACHE_TTL_MS, url, full: fallbackFull };
       return fallbackFull;
     }
     const mergedModels: Record<string, ModelCatalogItem> = {
       ...BUILTIN_FALLBACK_CATALOG,
-      ...payload.models,
+      ...remoteModels,
     };
     const mergedProviderModels: Record<string, ModelCatalogItem[]> = {
       ...fallbackFull.providerModels,
-      ...(payload.providerModels && typeof payload.providerModels === "object" ? payload.providerModels : {}),
+      ...validateProviderModels(payload?.providerModels),
     };
     const full: FullDistilledModelCatalog = {
       models: mergedModels,
       providerModels: mergedProviderModels,
       updatedAt: typeof payload.updatedAt === "string" ? payload.updatedAt : fallbackFull.updatedAt,
+      source: "live",
     };
-    cachedCatalog = { fetchedAt: nowMs, url, full };
+    cachedCatalog = { fetchedAt: nowMs, ttlMs: CATALOG_CACHE_TTL_MS, url, full };
     return full;
   } catch {
+    cachedCatalog = { fetchedAt: nowMs, ttlMs: CATALOG_NEGATIVE_CACHE_TTL_MS, url, full: fallbackFull };
     return fallbackFull;
   }
 }
@@ -279,6 +649,8 @@ export async function probeModelToolCapability(input: {
   protocol?: "openai-compatible" | "anthropic";
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  pinnedAddress?: PinnedEndpointAddress;
+  lookupImpl?: LlmDnsLookup;
 }): Promise<LiveToolProbeResult> {
   const startedAt = Date.now();
   const base = normalizeLlmBaseUrl(input.baseURL);
@@ -287,17 +659,53 @@ export async function probeModelToolCapability(input: {
   }
   const timeoutMs = input.timeoutMs ?? 10_000;
   const nonce = `m2_${(startedAt % 100_000).toString(36)}`;
-  const fetchImpl = input.fetchImpl ?? fetch;
+
+  let fetchImpl: typeof fetch;
+  if (input.fetchImpl) {
+    fetchImpl = input.fetchImpl;
+  } else {
+    let pinned = input.pinnedAddress;
+    if (!pinned) {
+      const resolved = await resolveAndValidateEndpointUrl(base, {
+        ...(input.lookupImpl ? { lookupImpl: input.lookupImpl } : {}),
+      });
+      if (!resolved.ok) {
+        return {
+          ok: false,
+          latencyMs: Date.now() - startedAt,
+          summary: resolved.error,
+          reason: resolved.reason,
+        };
+      }
+      pinned = resolved.pinned;
+    }
+    const pinnedTarget = pinned;
+    fetchImpl = (target, init) => {
+      const hdrs: Record<string, string> = {};
+      if (init?.headers) {
+        new Headers(init.headers).forEach((val, key) => {
+          hdrs[key] = val;
+        });
+      }
+      return fetchWithPinnedAddress(String(target), pinnedTarget, {
+        method: init?.method === "GET" ? "GET" : "POST",
+        headers: hdrs,
+        ...(typeof init?.body === "string" ? { body: init.body } : {}),
+        ...(init?.signal ? { signal: init.signal } : {}),
+      });
+    };
+  }
   const protocol = input.protocol ?? (isAnthropicBaseUrl(base) ? "anthropic" : "openai-compatible");
 
   try {
+    const initialRemainingMs = Math.max(1, startedAt + timeoutMs - Date.now());
     if (protocol === "anthropic") {
       return await probeAnthropicMessages({
         base,
         modelId: input.modelId,
         apiKey: input.apiKey,
         nonce,
-        timeoutMs,
+        timeoutMs: initialRemainingMs,
         startedAt,
         fetchImpl,
       });
@@ -353,7 +761,7 @@ export async function probeModelToolCapability(input: {
       method: "POST",
       headers,
       redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(initialRemainingMs),
       body: buildOpenAiBody(false),
     });
 
@@ -361,11 +769,20 @@ export async function probeModelToolCapability(input: {
     if (res.status === 400) {
       const errPreview = await res.clone().text().catch(() => "");
       if (/max_tokens|max_completion_tokens/i.test(errPreview)) {
+        const retryRemainingMs = startedAt + timeoutMs - Date.now();
+        if (retryRemainingMs <= 50) {
+          return {
+            ok: false,
+            latencyMs: Date.now() - startedAt,
+            summary: `能力探针超时（>${Math.round(timeoutMs / 1000)} 秒），模型响应过慢或网络/代理不通`,
+            reason: "timeout",
+          };
+        }
         res = await fetchImpl(endpoint, {
           method: "POST",
           headers,
           redirect: "error",
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: AbortSignal.timeout(retryRemainingMs),
           body: buildOpenAiBody(true),
         });
       }

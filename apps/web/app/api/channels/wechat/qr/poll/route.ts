@@ -41,7 +41,8 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "缺少扫码会话标识" }, { status: 400 });
   }
 
-  const session = getWeixinQrSessionForAccount(sessionId, accountId);
+  const repo = getWorkflowRepository();
+  const session = await getWeixinQrSessionForAccount(sessionId, accountId, repo);
   if (!session) {
     return NextResponse.json({ status: "expired", message: "二维码已过期，请点击重新生成" }, { status: 200 });
   }
@@ -55,7 +56,7 @@ export async function POST(request: NextRequest) {
     });
 
     if (result.status === "scaned_but_redirect") {
-      updateWeixinQrSessionBaseUrl(sessionId, result.redirectBaseUrl);
+      await updateWeixinQrSessionBaseUrl(sessionId, accountId, result.redirectBaseUrl, repo);
       return NextResponse.json({
         status: "scaned",
         message: "已扫码，请在手机微信上点击确认登录…",
@@ -85,12 +86,12 @@ export async function POST(request: NextRequest) {
     }
 
     if (result.status === "expired") {
-      deleteWeixinQrSession(sessionId);
+      await deleteWeixinQrSession(sessionId, accountId, repo);
       return NextResponse.json({ status: "expired", message: "二维码已过期，正在为你刷新…" });
     }
 
     if (result.status === "binded_redirect") {
-      deleteWeixinQrSession(sessionId);
+      await deleteWeixinQrSession(sessionId, accountId, repo);
       return NextResponse.json({
         status: "binded_redirect",
         message: "该微信 Bot 已绑定当前实例。",
@@ -98,8 +99,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Confirmed! Persist credentials, lock allowFrom = [ownerUserId], and hot-start poller.
-    deleteWeixinQrSession(sessionId);
-    const repo = getWorkflowRepository();
+    await deleteWeixinQrSession(sessionId, accountId, repo);
     const prev = await getWeixinConfig(repo, accountId);
     const sameBotAccount = prev.credentials?.accountId === result.credentials.accountId;
 

@@ -123,11 +123,13 @@ export function MuseMemoryDrawer({
   };
 
   const handleDelete = async (key: string) => {
+    if (busy) return;
     if (isDemo) {
       onMemoriesChange(memories.filter((m) => m.key !== key));
       if (editingKey === key) setEditingKey(null);
       return;
     }
+    setBusy(true);
     try {
       const res = await fetch(`/api/muse/memories?key=${encodeURIComponent(key)}`, { method: "DELETE" });
       if (!res.ok) {
@@ -139,6 +141,8 @@ export function MuseMemoryDrawer({
       onToast("已忘掉这条偏好");
     } catch {
       onToast("删除失败，请检查网络连接");
+    } finally {
+      setBusy(false);
     }
   };
 

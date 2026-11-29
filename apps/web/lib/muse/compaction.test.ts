@@ -161,7 +161,7 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
       });
     }
 
-    const upsertSpy = vi.spyOn(repo, "upsertMuseThread");
+    const casSpy = vi.spyOn(repo, "compareAndUpsertMuseThread");
     // Fire two concurrent compaction calls for the same account
     const [r1, r2] = await Promise.all([
       maybeCompactMuseThread({
@@ -181,8 +181,8 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
     expect(r1).not.toBeNull();
     expect(r1?.compactedCount).toBeGreaterThanOrEqual(6);
     expect(r2?.compactedCount).toBe(r1?.compactedCount);
-    // Singleflight guarantees only ONE write to `muse_threads`!
-    expect(upsertSpy).toHaveBeenCalledTimes(1);
+    // Singleflight + DB-side CAS guarantees only ONE atomic write to `muse_threads`!
+    expect(casSpy).toHaveBeenCalledTimes(1);
     expect(MUSE_COMPACT_TRIGGER_MESSAGES).toBeGreaterThan(14);
   });
 

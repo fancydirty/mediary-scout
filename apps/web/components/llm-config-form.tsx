@@ -19,10 +19,11 @@ import {
 } from "lucide-react";
 import {
   BUILTIN_FALLBACK_CATALOG,
+  MODEL_GATE_MIN_RELEASE_DATE,
   evaluateModelCapability,
   lookupModelInCatalog,
   type ModelCatalogItem,
-} from "@media-track/workflow/model-gate";
+} from "@media-track/workflow/model-gate-shared";
 import { saveLlmConfigAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
 import {
@@ -66,24 +67,72 @@ function formatCostCompact(cost?: { input: number; output: number } | null): str
   return `$${val}/M`;
 }
 
+function extractOriginKey(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  try {
+    const u = new URL(trimmed);
+    return `${u.protocol}//${u.host.toLowerCase()}`;
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+function resolveVerdictTone(status: string | undefined): "ok" | "warn" | "muted" {
+  if (status === "pass") return "ok";
+  if (
+    status === "warn_no_tools" ||
+    status === "warn_small_context" ||
+    status === "warn_outdated" ||
+    status === "warn_deprecated"
+  ) {
+    return "warn";
+  }
+  return "muted";
+}
+
+function resolveVerdictBannerClass(tone: "ok" | "warn" | "muted"): string {
+  if (tone === "ok") {
+    return "border-[var(--m2-accent-ring)] bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]";
+  }
+  if (tone === "warn") {
+    return "border-[var(--m2-warn)]/40 bg-[var(--m2-warn-soft)] text-[var(--m2-warn)]";
+  }
+  return "border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)]";
+}
+
+function resolveApiKeyPlaceholder(
+  preset: LlmProviderPreset,
+  savedKeyReusable: boolean,
+): string {
+  if (preset.keyOptional) return "本地模型可留空";
+  if (savedKeyReusable) return "已保存（留空沿用当前 Key，输入即替换）";
+  return `粘贴 ${preset.label} API Key（sk-…）`;
+}
+
 export function LlmConfigForm({
   baseURL: initialBaseURL,
   modelId: initialModelId,
   apiKeySet,
   apiKeyMask,
+  hasEffectiveConfig = false,
 }: {
   baseURL: string;
   modelId: string;
   apiKeySet: boolean;
   apiKeyMask?: string | null;
+  hasEffectiveConfig?: boolean;
 }) {
   const router = useRouter();
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const comboboxWrapRef = useRef<HTMLDivElement | null>(null);
+  const discoverGenRef = useRef(0);
+  const probeGenRef = useRef(0);
   const [isPending, startTransition] = useTransition();
 
   const [baseURL, setBaseURL] = useState(initialBaseURL);
   const [modelId, setModelId] = useState(initialModelId);
+  const [modelFilter, setModelFilter] = useState("");
   // API key is NEVER echoed in plaintext from server; blank submit keeps stored key unless `clearApiKey` is set.
   const [apiKey, setApiKey] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
@@ -191,7 +240,7 @@ export function LlmConfigForm({
       const entries = providerModels[pKey] ?? [];
       for (const entry of entries) {
         if (!entry.toolCall || entry.status === "deprecated") continue;
-        if (entry.releaseDate && entry.releaseDate < "2026-06") continue;
+        if (entry.releaseDate && entry.releaseDate < MODEL_GATE_MIN_RELEASE_DATE) continue;
         if (!map.has(entry.id)) {
           map.set(entry.id, {
             id: entry.id,
@@ -207,10 +256,8 @@ export function LlmConfigForm({
   }, [activePreset, catalog, discoveredModels, providerModels]);
 
   const filteredOptions = useMemo(() => {
-    const q = modelId.trim().toLowerCase();
-    // If the input already exactly equals a curated/catalog model and user just opened the picker,
-    // show the full list so they can easily switch models without clearing the input first.
-    if (!q || allModelOptions.some((o) => o.id.toLowerCase() === q)) {
+    const q = modelFilter.trim().toLowerCase();
+    if (!q) {
       return allModelOptions.slice(0, 40);
     }
     return allModelOptions
@@ -221,9 +268,9 @@ export function LlmConfigForm({
           (o.meta?.provider.toLowerCase().includes(q) ?? false),
       )
       .slice(0, 40);
-  }, [allModelOptions, modelId]);
+  }, [allModelOptions, modelFilter]);
 
-  // Shared canonical capability verdict from `@media-track/workflow/model-gate` (includes FREE_LLM_PRESET!)
+  // Shared canonical capability verdict from `@media-track/workflow/model-gate-shared` (includes FREE_LLM_PRESET!)
   const gateVerdict = useMemo(() => {
     if (!modelId.trim()) return null;
     return evaluateModelCapability({
@@ -233,13 +280,26 @@ export function LlmConfigForm({
     });
   }, [baseURL, catalog, modelId]);
 
+  const invalidateInFlightRequests = () => {
+    discoverGenRef.current += 1;
+    probeGenRef.current += 1;
+  };
+
   const selectProvider = (preset: LlmProviderPreset) => {
+    const nextUrl = preset.baseURL || "";
+    const originMoved = extractOriginKey(nextUrl) !== extractOriginKey(baseURL);
+    invalidateInFlightRequests();
     setSelectedProviderId(preset.id);
     setProbeFeedback(null);
     setDiscoverError(null);
     setDiscoveredModels([]);
+    setModelFilter("");
     setComboOpen(false);
     setHighlightIdx(0);
+    if (originMoved) {
+      // Never carry an unsaved draft API key across provider origins!
+      setApiKey("");
+    }
     if (preset.baseURL) {
       setBaseURL(preset.baseURL);
     }
@@ -254,53 +314,56 @@ export function LlmConfigForm({
 
   // Whether the saved API key belongs to the CURRENTLY selected endpoint's origin.
   const sameOriginAsSaved = useMemo(() => {
-    const a = baseURL.trim();
-    const b = initialBaseURL.trim();
-    if (!a || !b) return false;
-    try {
-      const ua = new URL(a);
-      const ub = new URL(b);
-      return `${ua.protocol}//${ua.host.toLowerCase()}` === `${ub.protocol}//${ub.host.toLowerCase()}`;
-    } catch {
-      return false;
-    }
+    const a = extractOriginKey(baseURL);
+    const b = extractOriginKey(initialBaseURL);
+    return Boolean(a && b && a === b);
   }, [baseURL, initialBaseURL]);
   const savedKeyReusable = apiKeySet && sameOriginAsSaved && !clearApiKey;
 
   const handleDiscoverModels = async () => {
     if (discovering || !baseURL.trim()) return;
+    const gen = ++discoverGenRef.current;
+    const reqBaseUrl = baseURL;
     setDiscovering(true);
     setDiscoverError(null);
     try {
       const res = await fetch("/api/llm/discover", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ baseURL, apiKey, clearApiKey }),
+        body: JSON.stringify({ baseURL: reqBaseUrl, apiKey, clearApiKey }),
       });
+      if (discoverGenRef.current !== gen) return;
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         models?: DiscoveredModel[];
         error?: string;
       };
+      if (discoverGenRef.current !== gen) return;
       if (!res.ok || !Array.isArray(json.models)) {
         setDiscoverError(json.error ?? "拉取模型列表失败");
         return;
       }
       setDiscoveredModels(json.models);
+      // Reset filter so all discovered models from custom relays are immediately visible
+      setModelFilter("");
       setComboOpen(true);
       setHighlightIdx(0);
       if (json.models.length === 0) {
         setDiscoverError("服务商返回了空的模型列表，请直接输入 Model ID。");
       }
     } catch {
+      if (discoverGenRef.current !== gen) return;
       setDiscoverError("无法连接服务端拉取模型列表");
     } finally {
-      setDiscovering(false);
+      if (discoverGenRef.current === gen) {
+        setDiscovering(false);
+      }
     }
   };
 
   const handleProbe = async () => {
     if (probing) return;
+    const gen = ++probeGenRef.current;
     setProbing(true);
     setProbeFeedback(null);
     try {
@@ -309,7 +372,9 @@ export function LlmConfigForm({
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ baseURL, modelId, apiKey, clearApiKey }),
       });
+      if (probeGenRef.current !== gen) return;
       const json = (await res.json().catch(() => ({}))) as ProbeResponse;
+      if (probeGenRef.current !== gen) return;
       if (!res.ok) {
         setProbeFeedback({ ok: false, text: json.error ?? "能力实测请求失败" });
         return;
@@ -321,9 +386,12 @@ export function LlmConfigForm({
         });
       }
     } catch {
+      if (probeGenRef.current !== gen) return;
       setProbeFeedback({ ok: false, text: "无法连接服务端执行能力实测" });
     } finally {
-      setProbing(false);
+      if (probeGenRef.current === gen) {
+        setProbing(false);
+      }
     }
   };
 
@@ -348,15 +416,13 @@ export function LlmConfigForm({
     });
   };
 
-  const verdictTone: "ok" | "warn" | "muted" =
-    gateVerdict?.status === "pass"
-      ? "ok"
-      : gateVerdict?.status === "warn_no_tools" ||
-          gateVerdict?.status === "warn_small_context" ||
-          gateVerdict?.status === "warn_outdated" ||
-          gateVerdict?.status === "warn_deprecated"
-        ? "warn"
-        : "muted";
+  const verdictTone = resolveVerdictTone(gateVerdict?.status);
+  const verdictBannerClass = resolveVerdictBannerClass(verdictTone);
+  const apiKeyPlaceholder = resolveApiKeyPlaceholder(activePreset, savedKeyReusable);
+  const canProbe = Boolean((baseURL.trim() && modelId.trim()) || (!baseURL.trim() && !modelId.trim() && hasEffectiveConfig));
+  const listboxVisible = comboOpen && filteredOptions.length > 0;
+  const activeOptionId =
+    listboxVisible && filteredOptions[highlightIdx] ? `llm-model-opt-${highlightIdx}` : undefined;
 
   return (
     <div className="push-form">
@@ -451,17 +517,12 @@ export function LlmConfigForm({
             className="setting-control !pr-9"
             value={apiKey}
             onChange={(event) => {
+              probeGenRef.current += 1;
               setApiKey(event.target.value);
               if (event.target.value.trim()) setClearApiKey(false);
               setProbeFeedback(null);
             }}
-            placeholder={
-              activePreset.keyOptional
-                ? "本地模型可留空"
-                : savedKeyReusable
-                  ? "已保存（留空沿用当前 Key，输入即替换）"
-                  : `粘贴 ${activePreset.label} API Key（sk-…）`
-            }
+            placeholder={apiKeyPlaceholder}
             aria-label="LLM API Key"
             autoComplete="off"
           />
@@ -499,21 +560,28 @@ export function LlmConfigForm({
           <input
             type="text"
             role="combobox"
-            aria-expanded={comboOpen}
+            aria-expanded={listboxVisible}
             aria-controls="llm-model-combobox-list"
+            aria-activedescendant={activeOptionId}
             aria-autocomplete="list"
             aria-label="LLM Model ID"
             className="setting-control !pr-8"
             value={modelId}
-            onFocus={() => setComboOpen(true)}
+            onFocus={() => {
+              setModelFilter("");
+              setComboOpen(true);
+            }}
             onChange={(event) => {
+              probeGenRef.current += 1;
               setModelId(event.target.value);
+              setModelFilter(event.target.value);
               setComboOpen(true);
               setHighlightIdx(0);
               setProbeFeedback(null);
             }}
             onKeyDown={(e) => {
               if (!comboOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+                setModelFilter("");
                 setComboOpen(true);
                 return;
               }
@@ -526,7 +594,9 @@ export function LlmConfigForm({
                 setHighlightIdx((i) => (i - 1 + filteredOptions.length) % filteredOptions.length);
               } else if (e.key === "Enter" && filteredOptions[highlightIdx]) {
                 e.preventDefault();
+                probeGenRef.current += 1;
                 setModelId(filteredOptions[highlightIdx]!.id);
+                setModelFilter("");
                 setComboOpen(false);
                 setProbeFeedback(null);
               } else if (e.key === "Escape") {
@@ -539,13 +609,16 @@ export function LlmConfigForm({
             type="button"
             tabIndex={-1}
             aria-label="展开模型候选列表"
-            onClick={() => setComboOpen((v) => !v)}
+            onClick={() => {
+              setModelFilter("");
+              setComboOpen((v) => !v);
+            }}
             className="absolute top-1/2 right-2.5 flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
           >
             <ChevronDown size={14} aria-hidden="true" />
           </button>
 
-          {comboOpen && filteredOptions.length > 0 ? (
+          {listboxVisible ? (
             <ul
               id="llm-model-combobox-list"
               role="listbox"
@@ -560,12 +633,15 @@ export function LlmConfigForm({
                 return (
                   <li
                     key={opt.id}
+                    id={`llm-model-opt-${idx}`}
                     role="option"
                     aria-selected={selected}
                     onMouseEnter={() => setHighlightIdx(idx)}
                     onMouseDown={(e) => {
                       e.preventDefault();
+                      probeGenRef.current += 1;
                       setModelId(opt.id);
+                      setModelFilter("");
                       setComboOpen(false);
                       setProbeFeedback(null);
                     }}
@@ -621,43 +697,47 @@ export function LlmConfigForm({
             <ChevronRight size={13} aria-hidden="true" />
             <span>接口地址：{baseURL || activePreset.baseURL}（默认官方 · 点此自定义中转）</span>
           </button>
-        ) : null}
-        <div className={showBaseUrlInput || !activePreset.baseURL ? "block" : "sr-only"}>
-          <label className="push-label">接口地址（Base URL）</label>
-          <input
-            type="text"
-            className="setting-control"
-            value={baseURL}
-            onChange={(event) => {
-              const val = event.target.value;
-              setBaseURL(val);
-              setSelectedProviderId(detectLlmProviderPreset(val).id);
-              setProbeFeedback(null);
-            }}
-            placeholder="https://api.deepseek.com/v1"
-            aria-label="LLM Base URL"
-          />
-        </div>
+        ) : (
+          <div>
+            <label className="push-label">接口地址（Base URL）</label>
+            <input
+              type="text"
+              className="setting-control"
+              value={baseURL}
+              onChange={(event) => {
+                const val = event.target.value;
+                const originMoved = extractOriginKey(val) !== extractOriginKey(baseURL);
+                invalidateInFlightRequests();
+                setBaseURL(val);
+                const detected = detectLlmProviderPreset(val);
+                setSelectedProviderId(detected.id);
+                setShowBaseUrlInput(
+                  detected.id === "custom" ||
+                    detected.id === "ollama" ||
+                    val.trim().replace(/\/+$/, "") !== detected.baseURL.replace(/\/+$/, ""),
+                );
+                if (originMoved) {
+                  setApiKey("");
+                  setDiscoveredModels([]);
+                  setDiscoverError(null);
+                }
+                setProbeFeedback(null);
+              }}
+              placeholder="https://api.deepseek.com/v1"
+              aria-label="LLM Base URL"
+            />
+          </div>
+        )}
       </div>
 
-      {/* Live Capability Gate Verdict (from shared `@media-track/workflow/model-gate`) */}
+      {/* Live Capability Gate Verdict (from shared `@media-track/workflow/model-gate-shared`) */}
       {gateVerdict ? (
         <div
-          className={`flex items-start gap-2 rounded-xl border px-3 py-2 text-xs ${
-            verdictTone === "ok"
-              ? "border-[var(--m2-accent-ring)] bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
-              : verdictTone === "warn"
-                ? "border-[var(--m2-warn)]/40 bg-[var(--m2-warn-soft)] text-[var(--m2-warn)]"
-                : "border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)]"
-          }`}
+          className={`flex items-start gap-2 rounded-xl border px-3 py-2 text-xs ${verdictBannerClass}`}
         >
-          {verdictTone === "ok" ? (
-            <CheckCircle2 size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
-          ) : verdictTone === "warn" ? (
-            <ShieldAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
-          ) : (
-            <Sparkles size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
-          )}
+          {verdictTone === "ok" && <CheckCircle2 size={14} className="mt-0.5 shrink-0" aria-hidden="true" />}
+          {verdictTone === "warn" && <ShieldAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />}
+          {verdictTone === "muted" && <Sparkles size={14} className="mt-0.5 shrink-0" aria-hidden="true" />}
           <span>{gateVerdict.summary}</span>
         </div>
       ) : null}
@@ -689,8 +769,8 @@ export function LlmConfigForm({
           type="button"
           className="ghost-button"
           onClick={() => void handleProbe()}
-          disabled={probing || isPending || !baseURL.trim() || !modelId.trim()}
-          title="使用当前表单填写的配置发送一次真实工具调用探针，验证连通性与函数调用能力"
+          disabled={probing || isPending || !canProbe}
+          title="使用当前配置发送一次真实工具调用探针，验证连通性与函数调用能力"
         >
           {probing ? <LoaderCircle size={13} className="spin" aria-hidden /> : <Zap size={13} aria-hidden />}
           实测连通与工具能力

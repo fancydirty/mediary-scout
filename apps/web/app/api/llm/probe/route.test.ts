@@ -6,6 +6,7 @@ import {
   LLM_BASE_URL_SETTING_KEY,
   LLM_MODEL_ID_SETTING_KEY,
 } from "../../../../lib/workflow-runtime";
+import { setLlmEndpointTestHooksForTests } from "../../../../lib/llm-endpoint-guard";
 import { POST as discoverPost } from "../discover/route";
 import { POST as probePost } from "./route";
 
@@ -58,9 +59,22 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
     await repo.setAccountSetting(ACCOUNT_ID, LLM_BASE_URL_SETTING_KEY, "https://api.deepseek.com/v1");
     await repo.setAccountSetting(ACCOUNT_ID, LLM_MODEL_ID_SETTING_KEY, "deepseek-flash");
     await repo.setAccountSetting(ACCOUNT_ID, LLM_API_KEY_SETTING_KEY, "sk-deepseek-secret-9988");
+    setLlmEndpointTestHooksForTests({
+      lookupImpl: async (hostname: string) => {
+        if (hostname === "rebind-imds.evil.test") {
+          return [{ address: "169.254.169.254", family: 4 }];
+        }
+        if (hostname === "rebind-aliyun.evil.test") {
+          return [{ address: "::ffff:100.100.100.200", family: 6 }];
+        }
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      fetchImpl: (input, init) => globalThis.fetch(input, init),
+    });
   });
 
   afterEach(() => {
+    setLlmEndpointTestHooksForTests(null);
     globalThis.fetch = originalFetch;
     state.repo = null;
     vi.restoreAllMocks();
@@ -214,6 +228,8 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
       "http://[::ffff:0.0.0.0]/v1",
       "http://[fe90::1]/v1",
       "http://[fd00:ec2::254]/v1",
+      "https://rebind-imds.evil.test/v1",
+      "https://rebind-aliyun.evil.test/v1",
     ];
 
     for (const badUrl of blockedUrls) {

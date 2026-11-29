@@ -20,14 +20,20 @@ export function ThemeSwitcher() {
   const [theme, setTheme] = useState<MediaryTheme>("spotify");
 
   useEffect(() => {
+    const readDomTheme = (): MediaryTheme =>
+      document.documentElement.dataset.theme === "obsidian" ? "obsidian" : "spotify";
     try {
       const saved = window.localStorage.getItem(STORAGE_KEY);
+      let next: MediaryTheme;
       if (saved === "obsidian" || saved === "spotify") {
-        setTheme(saved);
-        document.documentElement.setAttribute("data-theme", saved);
+        next = saved;
+      } else {
+        next = readDomTheme();
       }
+      setTheme(next);
+      document.documentElement.setAttribute("data-theme", next);
     } catch {
-      // ignore
+      setTheme(readDomTheme());
     }
   }, []);
 

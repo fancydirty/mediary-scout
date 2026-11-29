@@ -206,10 +206,15 @@ export function buildDeterministicRollingSummary(input: {
     return sections.join("\n").trim();
   };
 
+  const boundSingleConstraint = (line: string, maxLen: number): string => {
+    if (line.length <= maxLen) return line;
+    return `${line.slice(0, Math.max(12, maxLen - 1))}…`;
+  };
+
   let curNotes = [...notes];
   let curActions = [...actions];
   let curFocus = [...focus];
-  let curConstraints = [...constraints];
+  let curConstraints = constraints.map((c) => boundSingleConstraint(c, 180));
 
   let out = assemble(curNotes, curActions, curFocus, curConstraints);
   while (out.length > MUSE_MAX_SUMMARY_CHARS && curNotes.length > 0) {
@@ -224,12 +229,16 @@ export function buildDeterministicRollingSummary(input: {
     curFocus = curFocus.slice(1);
     out = assemble(curNotes, curActions, curFocus, curConstraints);
   }
+  // Drop oldest constraints as whole bullets when constraints alone exceed budget; never slice a heading!
   while (out.length > MUSE_MAX_SUMMARY_CHARS && curConstraints.length > 1) {
     curConstraints = curConstraints.slice(1);
     out = assemble(curNotes, curActions, curFocus, curConstraints);
   }
-  if (out.length > MUSE_MAX_SUMMARY_CHARS) {
-    out = out.slice(0, MUSE_MAX_SUMMARY_CHARS);
+  if (out.length > MUSE_MAX_SUMMARY_CHARS && curConstraints.length === 1) {
+    const header = "【明确约束与口味】\n";
+    const remaining = Math.max(24, MUSE_MAX_SUMMARY_CHARS - header.length);
+    curConstraints = [boundSingleConstraint(curConstraints[0]!, remaining)];
+    out = assemble([], [], [], curConstraints);
   }
   return out;
 }
@@ -280,7 +289,8 @@ export interface CompactMuseThreadInput {
   repo: Pick<
     WorkflowRepository,
     "listMuseMessages" | "getMuseThread" | "upsertMuseThread" | "upsertUserMemory"
-  >;
+  > &
+    Partial<Pick<WorkflowRepository, "compareAndUpsertMuseThread" | "getAccountSetting">>;
   accountId: string;
   model?: LanguageModel | null;
   nowIso?: string;
@@ -341,6 +351,9 @@ async function runCompactMuseThreadInternal(
     return null;
   }
 
+  const epochBefore = input.repo.getAccountSetting
+    ? await input.repo.getAccountSetting(input.accountId, "muse:thread_epoch")
+    : null;
   const existing = await input.repo.getMuseThread(input.accountId);
 
   // Monotonic cursor query: fetch ONLY messages strictly after the last compacted cursor.
@@ -440,10 +453,15 @@ async function runCompactMuseThreadInternal(
           }
         }
       }
-      if (structured && typeof structured.summary === "string" && structured.summary.trim()) {
-        nextSummary = structured.summary.trim().slice(0, MUSE_MAX_SUMMARY_CHARS);
-      } else if (res.text.trim() && !res.text.trim().startsWith("{")) {
-        nextSummary = res.text.trim().slice(0, MUSE_MAX_SUMMARY_CHARS);
+      const candidateSummary =
+        structured && typeof structured.summary === "string" && structured.summary.trim()
+          ? structured.summary.trim()
+          : res.text.trim() && !res.text.trim().startsWith("{")
+            ? res.text.trim()
+            : "";
+      // Validate LLM summary length & section structure; reject/rebuild oversized output instead of blind slicing.
+      if (candidateSummary && candidateSummary.length <= MUSE_MAX_SUMMARY_CHARS) {
+        nextSummary = candidateSummary;
       }
     } catch {
       // Fall back to deterministic compaction below
@@ -455,6 +473,14 @@ async function runCompactMuseThreadInternal(
       priorSummary: existing?.summary ?? "",
       olderMessages: delta,
     });
+  }
+
+  // Abort compaction write if the user cleared the thread while summarization was running!
+  if (input.repo.getAccountSetting) {
+    const epochNow = await input.repo.getAccountSetting(input.accountId, "muse:thread_epoch");
+    if (epochNow !== epochBefore) {
+      return null;
+    }
   }
 
   const lastFolded = delta[delta.length - 1]!;
@@ -472,6 +498,17 @@ async function runCompactMuseThreadInternal(
     updatedAt: nowIso,
   };
 
-  await input.repo.upsertMuseThread(updated);
+  // Database-side atomic CAS prevents concurrent multi-instance compaction from overwriting a newer cursor
+  if (input.repo.compareAndUpsertMuseThread) {
+    const won = await input.repo.compareAndUpsertMuseThread(
+      updated,
+      existing?.compactedThroughId ?? null,
+    );
+    if (!won) {
+      return (await input.repo.getMuseThread(input.accountId)) ?? existing;
+    }
+  } else {
+    await input.repo.upsertMuseThread(updated);
+  }
   return updated;
 }

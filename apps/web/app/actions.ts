@@ -638,23 +638,57 @@ export async function saveLlmConfigAction(input: {
     // an older BYO key) as an origin change too so a leftover key is NEVER silently sent to a new host!
     const originChanged = Boolean(baseURL && (!previousBaseURL || !sameLlmOrigin(baseURL, previousBaseURL)));
 
-    await repository.setAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY, baseURL);
-    await repository.setAccountSetting(accountId, LLM_MODEL_ID_SETTING_KEY, baseURL ? input.modelId.trim() : "");
-
     const apiKey = sanitizeLlmApiKey(input.apiKey);
+    const updates: Array<{ key: string; value: string }> = [
+      { key: LLM_BASE_URL_SETTING_KEY, value: baseURL },
+      { key: LLM_MODEL_ID_SETTING_KEY, value: baseURL ? input.modelId.trim() : "" },
+    ];
     if (input.clearApiKey) {
-      await repository.setAccountSetting(accountId, LLM_API_KEY_SETTING_KEY, "");
+      updates.push({ key: LLM_API_KEY_SETTING_KEY, value: "" });
     } else if (apiKey) {
-      await repository.setAccountSetting(accountId, LLM_API_KEY_SETTING_KEY, apiKey);
+      updates.push({ key: LLM_API_KEY_SETTING_KEY, value: apiKey });
     } else if (originChanged) {
       // Switching to a DIFFERENT host/provider without entering a new key MUST clear the old
-      // provider's saved API key so it is NEVER forwarded to the new endpoint!
-      await repository.setAccountSetting(accountId, LLM_API_KEY_SETTING_KEY, "");
+      // provider's saved API key atomically so it is NEVER forwarded to the new endpoint!
+      updates.push({ key: LLM_API_KEY_SETTING_KEY, value: "" });
+    }
+
+    if (repository.setAccountSettingsBatch) {
+      await repository.setAccountSettingsBatch(accountId, updates);
+    } else {
+      for (const item of updates) {
+        await repository.setAccountSetting(accountId, item.key, item.value);
+      }
     }
     return { success: true };
   } catch (error) {
     return { success: false, message: `保存失败：${error instanceof Error ? error.message : String(error)}` };
   }
+}
+
+export async function queueSpaceFillAction(input: {
+  action: "acquire_movie" | "replace_source";
+  tmdbId: number;
+  mediaType: "movie" | "tv" | "anime";
+  title: string;
+  reason?: string | undefined;
+  storageId?: string | undefined;
+}): Promise<{ ok: boolean; status: string; message: string }> {
+  assertNotDemo();
+  const { getActiveWorkspaceScope, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+  const { MuseActionInputSchema, executeMuseAction } = await import("../lib/muse/execute-action");
+  const accountId = await requireAuthenticatedAccountId();
+  const parsed = MuseActionInputSchema.safeParse(input);
+  if (!parsed.success || (parsed.data.action !== "acquire_movie" && parsed.data.action !== "replace_source")) {
+    return { ok: false, status: "invalid", message: "操作参数无效" };
+  }
+  const scope = await getActiveWorkspaceScope(parsed.data.storageId);
+  const res = await executeMuseAction({
+    input: parsed.data,
+    accountId,
+    scope,
+  });
+  return { ok: res.ok, status: res.status, message: res.message };
 }
 
 /** 一键换回出厂免费模型：把 FREE_LLM_PRESET 写进本账号 settings（与

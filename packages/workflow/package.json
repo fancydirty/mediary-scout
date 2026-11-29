@@ -34,6 +34,10 @@
       "default": "./dist/playback-thresholds.js"
     },
     "./model-gate": {
+      "types": "./dist/model-gate.d.ts",
+      "default": "./dist/model-gate.js"
+    },
+    "./model-gate-shared": {
       "types": "./dist/model-gate-shared.d.ts",
       "default": "./dist/model-gate-shared.js"
     }

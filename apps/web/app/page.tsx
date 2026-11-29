@@ -9,6 +9,7 @@ import { DemoSessionLibrary } from "../components/demo-session-library";
 import { getCinemaLibraryData } from "../lib/cinema-library";
 import { resolveConnectNoticeConditions } from "../lib/connect-notice-server";
 import { shouldShowConnectNotice } from "../lib/connect-notice";
+import { resolveGlobalWorkspace } from "../lib/workflow-runtime";
 
 export default function Page({
   searchParams,
@@ -52,18 +53,21 @@ async function HomeSurface({
   await connection();
   const params = (await searchParams) ?? {};
   const query = stringParam(params.q);
+  const requestedW = storageId ?? (stringParam(params.w) || undefined);
+  const workspace = await resolveGlobalWorkspace(requestedW);
+  const activeStorageId = workspace.activeStorageId ?? undefined;
 
   const [data, connectConditions] = await Promise.all([
-    getCinemaLibraryData(storageId),
+    getCinemaLibraryData(activeStorageId),
     resolveConnectNoticeConditions(),
   ]);
 
-  const showConnectNotice = !storageId && shouldShowConnectNotice(connectConditions);
+  const showConnectNotice = !activeStorageId && shouldShowConnectNotice(connectConditions);
 
   return (
     <CinemaShell
       active="library"
-      storageId={storageId}
+      storageId={activeStorageId}
       libraryCount={data.libraryCount}
       hasSpaceAttention={data.hasSpaceAttention}
       accountSlot={

@@ -3527,7 +3527,8 @@ async function handlePlaybackReport(
     hasReachedWatchedThreshold(
       positionTicks / EMBY_TICKS_PER_SECOND,
       durationTicks / EMBY_TICKS_PER_SECOND,
-    );
+    ) ||
+    (durationTicks > 0 && positionTicks / durationTicks >= 0.9);
   const played = Boolean(existing?.played || reachedEnd);
   const playCount = reachedEnd && !existing?.played
     ? (existing?.playCount ?? 0) + 1

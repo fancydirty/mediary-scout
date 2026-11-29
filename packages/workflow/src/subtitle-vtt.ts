@@ -48,10 +48,9 @@ function parseSrtTimestamp(raw: string): number | null {
   return null;
 }
 
-/** Escape plain cue text for WebVTT so literal `<`, `>`, `&`, and `-->` never truncate cues. */
+/** Escape plain cue text for WebVTT so literal `<`, `>`, `&`, and `-->` (`--&gt;`) never break cue parsing. */
 function escapeVttText(text: string): string {
   return text
-    .replace(/-->/g, "—>")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
@@ -61,21 +60,21 @@ function escapeVttText(text: string): string {
  * Sanitize an SRT cue body:
  *  - Detect top alignment (`{\an7}` / `{\an8}` / `{\an9}`) -> cue setting `line:0`
  *  - Preserve safe emphasis tags (`<i>`, `<b>`, `<u>`, `{i}`, `{b}`, `{u}`)
- *  - Strip `<font ...>`, unsafe HTML tags, and residual ASS `{...}` overrides
- *  - Escape literal `&`, `<`, `>`, and `-->` safely without mangling preserved emphasis tags
+ *  - Strip `<font ...>`, unsafe HTML tags, and ASS/SSA `{\...}` override blocks while keeping literal `{text}`
+ *  - Escape literal `&`, `<`, `>` safely without mangling preserved emphasis tags
  */
 function formatSrtCueBody(rawLines: string[]): { text: string; topAligned: boolean } {
   let body = rawLines.join("\n").replace(UNSAFE_HTML_TAG_RE, "").replace(SRT_FONT_TAG_RE, "");
   const topAligned = /\{\\an[789]\}/i.test(body);
 
-  // Convert legacy SRT `{i}...{/i}`, `{b}...{/b}`, `{u}...{/u}` into tokens before stripping `{...}`
+  // Convert legacy SRT `{i}...{/i}`, `{b}...{/b}`, `{u}...{/u}` into tokens before stripping `{\...}`
   body = body
     .replace(/\{([ibu])\}/gi, (_, t: string) => `\u0001${t.toLowerCase()}\u0002`)
     .replace(/\{\/([ibu])\}/gi, (_, t: string) => `\u0001/${t.toLowerCase()}\u0002`)
     .replace(/<([ibu])>/gi, (_, t: string) => `\u0001${t.toLowerCase()}\u0002`)
     .replace(/<\/([ibu])>/gi, (_, t: string) => `\u0001/${t.toLowerCase()}\u0002`)
-    // Strip any remaining ASS/SSA override blocks and other raw HTML tags
-    .replace(/\{[^}]*\}/g, "")
+    // Strip only ASS/SSA override blocks (`{\...}`) so literal `{name}` dialogue is preserved
+    .replace(/\{\\[^}]*\}/g, "")
     .replace(/<\/?[a-z][^>]*>/gi, "");
 
   body = escapeVttText(body)
@@ -163,8 +162,8 @@ function assToWebVtt(raw: string): string {
   let compiled: ReturnType<typeof compileAss>;
   try {
     compiled = compileAss(normalized, {});
-  } catch {
-    return "WEBVTT\n\n";
+  } catch (error) {
+    throw new Error("SUBTITLE_ASS_INVALID", { cause: error });
   }
 
   const cues: VttCue[] = [];

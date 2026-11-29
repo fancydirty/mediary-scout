@@ -97,6 +97,7 @@ import {
   isPrunableFinishedRun,
   isQueueClaimableKind,
   isStaleActiveWorkflowRun,
+  MUSE_THREAD_EPOCH_SETTING_KEY,
   passesQueuedRunDriveFilter,
   recoverOrphanRunningRun,
   reservationRequiresTrackedSeason,
@@ -1587,6 +1588,22 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       .run(accountId, key, value);
   }
 
+  async setAccountSettingsBatch(
+    accountId: string,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    const stmt = this.db.prepare(
+      "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value",
+    );
+    const tx = this.db.transaction(() => {
+      for (const entry of entries) {
+        stmt.run(accountId, entry.key, entry.value);
+      }
+    });
+    tx();
+  }
+
   async compareAndSetAccountSetting(
     accountId: string,
     key: string,
@@ -2499,6 +2516,12 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   async appendMuseMessage(entry: MuseMessageRecord): Promise<void> {
+    if (entry.role !== "user" && entry.role !== "assistant") {
+      throw new Error(`Invalid Muse message role: ${String(entry.role)}`);
+    }
+    if (entry.channel !== "web" && entry.channel !== "telegram" && entry.channel !== "wechat") {
+      throw new Error(`Invalid Muse message channel: ${String(entry.channel)}`);
+    }
     this.db
       .prepare(
         "INSERT INTO muse_messages (id, account_id, role, parts_json, channel, created_at) " +
@@ -2517,7 +2540,11 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       before?: { createdAt: string; id: string };
     },
   ): Promise<MuseMessageRecord[]> {
-    const limit = Math.max(1, Math.min(500, Math.trunc(options?.limit ?? 60)));
+    const rawLimit = options?.limit;
+    const limit = Math.max(
+      1,
+      Math.min(500, typeof rawLimit === "number" && Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 60),
+    );
     type Row = {
       id: string;
       account_id: string;
@@ -2555,14 +2582,20 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         )
         .all(accountId, limit) as Row[];
     }
-    return rows.map((row) => ({
-      id: String(row.id),
-      accountId: String(row.account_id),
-      role: row.role === "user" ? "user" : "assistant",
-      partsJson: String(row.parts_json),
-      channel: (row.channel === "telegram" || row.channel === "wechat" ? row.channel : "web") as MuseChannel,
-      createdAt: String(row.created_at),
-    }));
+    const out: MuseMessageRecord[] = [];
+    for (const row of rows) {
+      if (row.role !== "user" && row.role !== "assistant") continue;
+      if (row.channel !== "web" && row.channel !== "telegram" && row.channel !== "wechat") continue;
+      out.push({
+        id: String(row.id),
+        accountId: String(row.account_id),
+        role: row.role,
+        partsJson: String(row.parts_json),
+        channel: row.channel as MuseChannel,
+        createdAt: String(row.created_at),
+      });
+    }
+    return out;
   }
 
   async deleteMuseMessage(accountId: string, messageId: string): Promise<void> {
@@ -2572,8 +2605,20 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   async clearMuseMessages(accountId: string): Promise<void> {
-    this.db.prepare("DELETE FROM muse_messages WHERE account_id = ?").run(accountId);
-    this.db.prepare("DELETE FROM muse_threads WHERE account_id = ?").run(accountId);
+    const tx = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM muse_messages WHERE account_id = ?").run(accountId);
+      this.db.prepare("DELETE FROM muse_threads WHERE account_id = ?").run(accountId);
+      const row = this.db
+        .prepare("SELECT value FROM account_settings WHERE account_id = ? AND key = ?")
+        .get(accountId, MUSE_THREAD_EPOCH_SETTING_KEY) as { value: string } | undefined;
+      const nextEpoch = String((Number(row?.value) || 0) + 1);
+      this.db
+        .prepare(
+          "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value",
+        )
+        .run(accountId, MUSE_THREAD_EPOCH_SETTING_KEY, nextEpoch);
+    });
+    tx();
   }
 
   async getMuseThread(accountId: string): Promise<MuseThreadRecord | null> {
@@ -2624,6 +2669,45 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         entry.compactedCount,
         entry.updatedAt,
       );
+  }
+
+  async compareAndUpsertMuseThread(
+    entry: MuseThreadRecord,
+    expectedCompactedThroughId: string | null,
+  ): Promise<boolean> {
+    if (expectedCompactedThroughId === null) {
+      const res = this.db
+        .prepare(
+          "INSERT INTO muse_threads (account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account_id) DO NOTHING",
+        )
+        .run(
+          entry.accountId,
+          entry.summary,
+          entry.compactedThroughId,
+          entry.compactedThroughCreatedAt ?? "",
+          entry.lastPromptTokens ?? 0,
+          entry.compactedCount,
+          entry.updatedAt,
+        );
+      return Number(res.changes ?? 0) === 1;
+    }
+    const res = this.db
+      .prepare(
+        "UPDATE muse_threads SET summary = ?, compacted_through_id = ?, compacted_through_created_at = ?, last_prompt_tokens = ?, compacted_count = ?, updated_at = ? " +
+          "WHERE account_id = ? AND compacted_through_id = ?",
+      )
+      .run(
+        entry.summary,
+        entry.compactedThroughId,
+        entry.compactedThroughCreatedAt ?? "",
+        entry.lastPromptTokens ?? 0,
+        entry.compactedCount,
+        entry.updatedAt,
+        entry.accountId,
+        expectedCompactedThroughId,
+      );
+    return Number(res.changes ?? 0) === 1;
   }
 
   async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {

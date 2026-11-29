@@ -25,6 +25,7 @@ import {
   constants,
   lstatSync,
   mkdirSync,
+  rmSync,
   statSync,
   unlinkSync,
 } from "node:fs";
@@ -763,6 +764,7 @@ interface ActiveSession {
   proc: ChildProcess;
   ipc: MpvIpcClient;
   ipcPath: string;
+  createdSocketDir?: string | undefined;
   abortController: AbortController;
   state: MpvSessionState;
   finalFlushPromise: Promise<void> | null;
@@ -800,6 +802,13 @@ export class MpvPlayerManager {
       } catch {
         // ignore missing socket
       }
+      if (session.createdSocketDir) {
+        try {
+          rmSync(session.createdSocketDir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup errors
+        }
+      }
     }
     try {
       session.onCleanup?.();
@@ -831,10 +840,16 @@ export class MpvPlayerManager {
       }
     }
 
+    let timer: ReturnType<typeof setTimeout> | undefined;
     return Promise.race([
       session.finalFlushPromise,
-      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
-    ]);
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(timeoutMs, 100));
+        timer.unref?.();
+      }),
+    ]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
   }
 
   private waitForProcessExit(proc: ChildProcess, timeoutMs: number): Promise<boolean> {
@@ -938,7 +953,7 @@ export class MpvPlayerManager {
 
     const active = this.session;
     if (!active) return;
-    await this.stopSessionInternal(active, opts?.flushTimeoutMs ?? 2_500);
+    await this.stopSessionInternal(active, opts?.flushTimeoutMs ?? 4_500);
   }
 
   async launch(
@@ -992,8 +1007,16 @@ export class MpvPlayerManager {
 
     const sessionId = this.nextSessionId++;
     let ipcPath: string;
+    let createdSocketDir: string | undefined;
     try {
       ipcPath = buildMpvIpcPath();
+      if (process.platform !== "win32") {
+        const dir = path.dirname(ipcPath);
+        // Only mark per-session randomized fallback dirs (`mt-<uid>-<pid>-<hex>`) for removal
+        if (/^mt-\d+-\d+-[0-9a-f]{6}$/i.test(path.basename(dir))) {
+          createdSocketDir = dir;
+        }
+      }
     } catch (err) {
       options.onCleanup?.();
       return {
@@ -1021,6 +1044,7 @@ export class MpvPlayerManager {
       proc,
       ipc,
       ipcPath,
+      ...(createdSocketDir ? { createdSocketDir } : {}),
       abortController,
       state,
       finalFlushPromise: null,
@@ -1086,14 +1110,19 @@ export class MpvPlayerManager {
     });
 
     let lastEmitAt = 0;
+    let fileLoadedAtMs = 0;
     let subtitlesAttached = false;
     let urlRefreshRetries = 0;
     const maxRetries = options.maxUrlRefreshRetries ?? DEFAULT_MAX_URL_REFRESH_RETRIES;
 
     const emitPeriodic = (force: boolean) => {
-      if (!options.onProgress) return;
       if (!state.fileLoaded || state.durationSeconds <= 0) return;
       const now = Date.now();
+      // Reset URL-refresh retry counter ONLY after playback stays stable >= 10s (not immediately on file-loaded!)
+      if (urlRefreshRetries > 0 && fileLoadedAtMs > 0 && now - fileLoadedAtMs >= 10_000) {
+        urlRefreshRetries = 0;
+      }
+      if (!options.onProgress) return;
       if (!force && now - lastEmitAt < 5_000) return;
       lastEmitAt = now;
       const played = computePlayedFlag(state);
@@ -1194,7 +1223,9 @@ export class MpvPlayerManager {
       if (this.session?.id !== sessionId) return;
       const kind = applyMpvIpcMessage(state, msg);
       if (kind === "file_loaded") {
-        urlRefreshRetries = 0;
+        fileLoadedAtMs = Date.now();
+        // Do NOT reset `urlRefreshRetries = 0` here: a stream that emits `file-loaded` and
+        // immediately fails with `end-file (error)` would otherwise retry forever.
         // Switch to `idle=yes` after first load so real mpv stays open on transient `end-file (error)`
         // long enough for our 3x URL-refresh hot-reload! We explicitly send `quit` on EOF/unrecoverable error.
         void ipc.sendCommand(["set_property", "idle", "yes"], 2_000).catch(() => undefined);

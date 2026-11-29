@@ -467,6 +467,32 @@ export async function consumeLatestPendingConfirmationForUser(params: {
   );
 }
 
+export async function restorePendingConfirmation(params: {
+  repo: WorkflowRepository;
+  accountId: string;
+  record: StoredPendingConfirmation;
+}): Promise<void> {
+  const nowMs = Date.now();
+  if (Date.parse(params.record.expiresAt) <= nowMs) return;
+  await updateJsonSettingCas<Record<string, StoredPendingConfirmation>, void>(
+    params.repo,
+    params.accountId,
+    CHANNEL_PENDING_CONFIRMATIONS_KEY,
+    {},
+    (dict) => {
+      const pruned = prunePendingConfirmations(dict, nowMs);
+      if (pruned[params.record.confirmId]) {
+        return { next: pruned, result: undefined, changed: false };
+      }
+      return {
+        next: { ...pruned, [params.record.confirmId]: params.record },
+        result: undefined,
+        changed: true,
+      };
+    },
+  );
+}
+
 export async function clearPendingConfirmationsForUser(params: {
   repo: WorkflowRepository;
   accountId: string;

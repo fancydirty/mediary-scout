@@ -10,7 +10,7 @@ describe("convertSubtitleToWebVtt & sanitizeAssForBrowser", () => {
       "   ",
       "1",
       "00:00:01,250 --> 00:00:03,500 X1:0 X2:100",
-      "A & B < C --> D",
+      "A & B < C --> D {literal_2026}",
       "<script>alert(1)</script>第二行",
       "",
       "3",
@@ -28,7 +28,7 @@ describe("convertSubtitleToWebVtt & sanitizeAssForBrowser", () => {
     const idx2 = vtt.indexOf("00:00:05.500 --> 00:00:08.000 line:0");
     expect(idx1).toBeGreaterThan(0);
     expect(idx2).toBeGreaterThan(idx1);
-    expect(vtt).toContain("A &amp; B &lt; C —&gt; D");
+    expect(vtt).toContain("A &amp; B &lt; C --&gt; D {literal_2026}");
     expect(vtt).toContain("<i>Top sign</i>");
     expect(vtt).toContain("00:00:10.000 --> 00:00:12.000\nShort MM:SS cue without ms");
     expect(vtt).not.toContain("<font");
