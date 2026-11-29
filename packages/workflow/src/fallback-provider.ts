@@ -9,17 +9,20 @@ import {
 export interface FallbackResourceProviderOptions {
   /** 用户自建源。健康时永远优先。 */
   primary: { name: string; provider: ResourceProvider };
-  /** 官方公共源。只有主源不可用时才动用。 */
+  /** 官方公共源。只有主源不可用（或开启 `fallbackOnEmpty` 且主源 0 命中）时才动用。 */
   secondary: { name: string; provider: ResourceProvider };
+  /** 仅对本地/局域网自建 PanSou 启用：墙内无代理时本地容器连不上 Telegram 频道，
+   *  会返回 HTTP 200 + 0 条候选；开启后自动用公共源补搜一次，不误报主源故障。 */
+  fallbackOnEmpty?: boolean;
 }
 
 /**
  * 优先级 fallback:主源不可用才落到备源。
  *
  * 两条刻意的设计:
- * 1. **只有「不可用」才 fallback,「健康但没结果」不 fallback。** 后者是权威的
- *    「确实没有」,再搜一遍备源只会让每一次未命中都翻倍耗时。
- * 2. **fallback 成功后整体仍标 degraded。** 搜索是成功了,但用户配的源是坏的,
+ * 1. **默认只有「不可用」才 fallback,「健康但没结果」不 fallback**（除非显式开启
+ *    `fallbackOnEmpty`，用于墙内无代理运行本地 PanSou 容器时的空结果补搜）。
+ * 2. **异常 fallback 成功后整体仍标 degraded。** 搜索是成功了,但用户配的源是坏的,
  *    必须让他知道 —— 悄悄靠官方源续命,正是一个配置错误能活六天没人发现的原因。
  *
  * 刻意不做熔断器与 hedged request:本产品的搜索是低频后台任务,熔断器要维护
@@ -29,15 +32,32 @@ export interface FallbackResourceProviderOptions {
 export class FallbackResourceProvider implements ResourceProvider {
   private readonly primary: FallbackResourceProviderOptions["primary"];
   private readonly secondary: FallbackResourceProviderOptions["secondary"];
+  private readonly fallbackOnEmpty: boolean;
 
   constructor(options: FallbackResourceProviderOptions) {
     this.primary = options.primary;
     this.secondary = options.secondary;
+    this.fallbackOnEmpty = options.fallbackOnEmpty === true;
   }
 
   async search(input: { keyword: string; workflowRunId?: string }): Promise<ResourceSnapshot> {
     const primary = await attempt(this.primary.provider, input);
     if (primary.ok && isUsable(primary.snapshot)) {
+      if (this.fallbackOnEmpty && primary.snapshot.candidates.length === 0) {
+        const secondary = await attempt(this.secondary.provider, input);
+        if (secondary.ok && isUsable(secondary.snapshot) && secondary.snapshot.candidates.length > 0) {
+          console.warn(
+            `[fallback] primary empty rescued source=${this.primary.name} rescuedBy=${this.secondary.name} count=${secondary.snapshot.candidates.length} keyword=${input.keyword} workflowRunId=${input.workflowRunId ?? "adhoc"}`,
+          );
+          return {
+            ...secondary.snapshot,
+            sourceHealth: mergeSourceHealth([
+              { status: "degraded", source: this.primary.name },
+              { status: "healthy", source: this.secondary.name },
+            ]),
+          };
+        }
+      }
       return primary.snapshot;
     }
     // 主源的真实病因:抛错时来自 classifySourceFailure,自报不健康时来自它

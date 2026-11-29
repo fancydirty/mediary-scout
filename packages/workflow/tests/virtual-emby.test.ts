@@ -4,6 +4,7 @@ import {
   DriveFileNotFoundError,
   EMBY_LIBRARY_IDS,
   InMemoryWorkflowRepository,
+  VirtualEmbyCatalogCache,
   buildEmbyItemId,
   createEpisodeStates,
   createVirtualEmbyPlaybackToken,
@@ -1410,6 +1411,58 @@ describe("Virtual Emby Server", () => {
     );
     if (missYear.kind === "json") {
       expect((missYear.body as { Items: unknown[] }).Items).toHaveLength(0);
+    }
+  });
+
+  it("coalesces concurrent catalog loads via VirtualEmbyCatalogCache, invalidates on writes, uses cacheOnly on detail GET, and tags tmdbImage refs", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    const catalogCache = new VirtualEmbyCatalogCache({ ttlMs: 8_000 });
+    const listSpy = vi.spyOn(repo, "listTrackedSeasonStates");
+    const listDirCalls: Array<{ cacheOnly?: boolean }> = [];
+    const ctx: VirtualEmbyContext = {
+      repository: repo,
+      resolveDownloadLink: vi.fn(),
+      catalogCache,
+      listDirectoryTree: async (input) => {
+        listDirCalls.push({ ...(input.cacheOnly !== undefined ? { cacheOnly: input.cacheOnly } : {}) });
+        return null;
+      },
+    };
+
+    // 1. Burst of concurrent sync calls coalesces into ONE DB catalog load.
+    await Promise.all([
+      handleVirtualEmbyRequest(makeReq("GET", "/Users/u1/Views", { token: ownerToken }), ctx),
+      handleVirtualEmbyRequest(makeReq("GET", "/Users/u1/Items/Latest", { token: ownerToken }), ctx),
+      handleVirtualEmbyRequest(makeReq("GET", "/Users/u1/Items", { token: ownerToken, query: { ParentId: "lib_movies" } }), ctx),
+      handleVirtualEmbyRequest(makeReq("GET", "/Items/Counts", { token: ownerToken }), ctx),
+    ]);
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Marking an item played immediately invalidates the catalog cache so the next read sees Played: true.
+    await handleVirtualEmbyRequest(makeReq("POST", "/Users/u1/PlayedItems/mov_550", { token: ownerToken }), ctx);
+    const afterPlayed = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items/mov_550", { token: ownerToken }),
+      ctx,
+    );
+    expect(listSpy).toHaveBeenCalledTimes(2);
+    if (afterPlayed.kind === "json") {
+      expect((afterPlayed.body as { UserData: { Played: boolean } }).UserData.Played).toBe(true);
+    }
+
+    // 3. Detail GET passes cacheOnly: true (never blocks on live drive listTree), while PlaybackInfo allows live listing.
+    expect(listDirCalls.length).toBeGreaterThan(0);
+    expect(listDirCalls.every((c) => c.cacheOnly === true)).toBe(true);
+    listDirCalls.length = 0;
+    await handleVirtualEmbyRequest(makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }), ctx);
+    expect(listDirCalls.length).toBeGreaterThan(0);
+    expect(listDirCalls.every((c) => c.cacheOnly === undefined)).toBe(true);
+
+    // 4. Image redirects include structured `tmdbImage` refs for zero-redirect local disk serving.
+    const poster = await handleVirtualEmbyRequest(makeReq("GET", "/Items/mov_550/Images/Primary"), ctx);
+    expect(poster.kind).toBe("redirect");
+    if (poster.kind === "redirect") {
+      expect(poster.tmdbImage).toEqual({ size: "w500", fileName: "fc-poster.jpg" });
     }
   });
 });

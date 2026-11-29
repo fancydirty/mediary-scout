@@ -44,6 +44,7 @@ import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
 import {
   isTmdbEnrichmentFresh,
+  isTmdbSeriesStatusEnded,
   mapTmdbSeriesStatusToEmby,
   tmdbEnrichmentCacheKey,
   tmdbKindForMediaType,
@@ -347,11 +348,14 @@ export interface VirtualEmbyContext {
   resolveDownloadLink: (input: VirtualEmbyDownloadResolverInput) => Promise<DriveDownloadLink>;
   /** Optional cached read-only directory lister for external subtitle and real video container
    *  discovery on single-item/PlaybackInfo/subtitle-stream routes. Best-effort: null or errors
-   *  leave MediaStreams empty without affecting video playback. */
+   *  leave MediaStreams empty without affecting video playback.
+   *  When `cacheOnly` is true (detail/browse routes), implementations should return only
+   *  already-cached directory trees without making live cloud-drive API calls. */
   listDirectoryTree?: (input: {
     storage: ConnectedStorage;
     directoryId: string;
     maxDepth?: number;
+    cacheOnly?: boolean;
   }) => Promise<PackageTreeFile[] | null>;
   tmdbImageBaseUrl?: string;
   now?: () => string;
@@ -363,13 +367,29 @@ export interface VirtualEmbyContext {
   /** Optional lazy TMDB enrichment warmer invoked ONLY on focused detail/season/episode/PlaybackInfo
    *  opens when cached metadata is missing or stale (never on library browse endpoints). */
   ensureTmdbEnrichment?: (targets: readonly TmdbEnrichmentTarget[]) => Promise<void>;
+  /** Optional short-TTL single-flight catalog cache to coalesce concurrent player sync requests
+   *  (e.g. VidHub/Yamby issuing 8-12 parallel Views/Items/Latest/Resume calls on launch). */
+  catalogCache?: VirtualEmbyCatalogCache;
+}
+
+export interface VirtualEmbyTmdbImageRef {
+  size: "w342" | "w500" | "w1280";
+  fileName: string;
 }
 
 export type VirtualEmbyResult =
   | { kind: "json"; status: number; body: unknown; headers?: Record<string, string> }
   | { kind: "text"; status: number; body: string; headers?: Record<string, string> }
   | { kind: "empty"; status: number; headers?: Record<string, string> }
-  | { kind: "redirect"; status: 302; location: string; headers?: Record<string, string> }
+  | {
+      kind: "redirect";
+      status: 302;
+      location: string;
+      headers?: Record<string, string>;
+      /** Present for TMDB artwork redirects so the HTTP layer can serve directly from local
+       *  disk cache (HTTP 200, 0 redirects, 0 repeat proxy Worker hits) when available. */
+      tmdbImage?: VirtualEmbyTmdbImageRef;
+    }
   | {
       kind: "proxy";
       link: DriveDownloadLink;
@@ -478,6 +498,98 @@ interface AccountCatalog {
   storagesById: Map<string, ConnectedStorage>;
   enrichmentByKey: Map<string, TmdbEnrichmentRecord>;
   unindexedSeasons: number;
+}
+
+const DEFAULT_CATALOG_CACHE_TTL_MS = 8_000;
+const MAX_CATALOG_CACHE_ENTRIES = 64;
+
+/** Short-TTL single-flight in-memory cache for Virtual Emby account catalogs.
+ *  Coalesces bursts of concurrent player sync calls (Views, Items, Latest, Resume,
+ *  NextUp, Filters) into a single DB pass, with strictly account-isolated invalidation. */
+export class VirtualEmbyCatalogCache {
+  private readonly ttlMs: number;
+  private readonly entries = new Map<string, { catalog: AccountCatalog; expiresAtMs: number; version: number }>();
+  private readonly inFlight = new Map<string, { promise: Promise<AccountCatalog>; version: number }>();
+  private readonly accountVersion = new Map<string, number>();
+  private globalVersion = 0;
+
+  constructor(options?: { ttlMs?: number }) {
+    this.ttlMs = Math.max(500, options?.ttlMs ?? DEFAULT_CATALOG_CACHE_TTL_MS);
+  }
+
+  private keyFor(accountId: string, allowProxyStreams: boolean): string {
+    return `${accountId}::${allowProxyStreams ? "lan" : "remote"}`;
+  }
+
+  private currentVersion(accountId: string): number {
+    return this.globalVersion + (this.accountVersion.get(accountId) ?? 0);
+  }
+
+  invalidate(accountId?: string): void {
+    if (!accountId) {
+      this.globalVersion += 1;
+      this.entries.clear();
+      this.inFlight.clear();
+      return;
+    }
+    this.accountVersion.set(accountId, (this.accountVersion.get(accountId) ?? 0) + 1);
+    for (const key of this.entries.keys()) {
+      if (key.startsWith(`${accountId}::`)) this.entries.delete(key);
+    }
+    for (const key of this.inFlight.keys()) {
+      if (key.startsWith(`${accountId}::`)) this.inFlight.delete(key);
+    }
+  }
+
+  async getOrLoad(
+    accountId: string,
+    allowProxyStreams: boolean,
+    loader: () => Promise<AccountCatalog>,
+    nowMs: number = Date.now(),
+  ): Promise<AccountCatalog> {
+    const key = this.keyFor(accountId, allowProxyStreams);
+    const maxAttempts = 3;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const cached = this.entries.get(key);
+      if (cached && nowMs < cached.expiresAtMs && cached.version === this.currentVersion(accountId)) {
+        return cached.catalog;
+      }
+      const running = this.inFlight.get(key);
+      if (running) {
+        const catalog = await running.promise;
+        if (this.currentVersion(accountId) === running.version) {
+          return catalog;
+        }
+        continue;
+      }
+      const ver = this.currentVersion(accountId);
+      const promise = loader()
+        .then((catalog) => {
+          // Only commit to cache if no write invalidated this account while loading.
+          if (this.currentVersion(accountId) === ver) {
+            if (this.entries.size >= MAX_CATALOG_CACHE_ENTRIES && !this.entries.has(key)) {
+              const oldest = this.entries.keys().next().value;
+              if (oldest !== undefined) this.entries.delete(oldest);
+            }
+            this.entries.set(key, { catalog, expiresAtMs: nowMs + this.ttlMs, version: ver });
+          }
+          return catalog;
+        })
+        .finally(() => {
+          const cur = this.inFlight.get(key);
+          if (cur && cur.promise === promise) {
+            this.inFlight.delete(key);
+          }
+        });
+      this.inFlight.set(key, { promise, version: ver });
+      const catalog = await promise;
+      if (this.currentVersion(accountId) === ver) {
+        return catalog;
+      }
+    }
+    // Under continuous concurrent writes, bypass the cache with one final fresh read.
+    return loader();
+  }
 }
 
 // ── Auth Helpers ─────────────────────────────────────────────────────────────
@@ -622,9 +734,11 @@ async function resolveMetadataForCopies(
   item: { kind: "movie" } | { kind: "episode"; seasonNumber: number; episodeCode: string },
   listDirectoryTree?: VirtualEmbyContext["listDirectoryTree"],
   localSubtitles: readonly LocalSubtitle[] = [],
+  options?: { cacheOnly?: boolean },
 ): Promise<Map<string, CopyDirectoryMetadata>> {
   const out = new Map<string, CopyDirectoryMetadata>();
   if (copies.length === 0) return out;
+  const cacheOnly = options?.cacheOnly === true;
 
   const trees = new Map<string, PackageTreeFile[]>();
   if (listDirectoryTree) {
@@ -658,6 +772,7 @@ async function resolveMetadataForCopies(
                 storage: target.storage,
                 directoryId: target.directoryId,
                 maxDepth: 3,
+                ...(cacheOnly ? { cacheOnly: true } : {}),
               }),
             );
             listPromise.catch(() => undefined);
@@ -1114,8 +1229,15 @@ async function maybeWarmAndHydrateCatalog(input: {
     if (seen.has(key)) continue;
     seen.add(key);
     const existing = input.catalog.enrichmentByKey.get(key);
-    if (!existing || !isTmdbEnrichmentFresh(existing, input.nowMs)) {
-      staleOrMissing.push(target);
+    let seasonSettled = target.seasonSettled === true;
+    if (!seasonSettled && target.tmdbKind === "tv" && target.seasonNumber > 0) {
+      const parentRec = input.catalog.enrichmentByKey.get(`tv:${Math.trunc(target.tmdbId)}:0`);
+      if (isTmdbSeriesStatusEnded(parentRec?.titleData?.status)) {
+        seasonSettled = true;
+      }
+    }
+    if (!existing || !isTmdbEnrichmentFresh(existing, input.nowMs, seasonSettled ? { seasonSettled: true } : undefined)) {
+      staleOrMissing.push(seasonSettled ? { ...target, seasonSettled: true } : target);
     }
   }
   if (staleOrMissing.length === 0) return;
@@ -2217,7 +2339,9 @@ export async function handleVirtualEmbyRequest(
       if (lower[2] === "ping") {
         return { kind: "empty", status: 204 };
       }
-      return handlePlaybackReport(lower[2] ?? "start", req.body, account.id, ctx.repository, nowIso);
+      const res = await handlePlaybackReport(lower[2] ?? "start", req.body, account.id, ctx.repository, nowIso);
+      ctx.catalogCache?.invalidate(account.id);
+      return res;
     }
   }
 
@@ -2230,13 +2354,17 @@ export async function handleVirtualEmbyRequest(
       ItemId: segments[3],
       ...(req.query.get("positionTicks") ? { PositionTicks: Number(req.query.get("positionTicks")) } : {}),
     };
-    return handlePlaybackReport(phase, mergedBody, account.id, ctx.repository, nowIso);
+    const res = await handlePlaybackReport(phase, mergedBody, account.id, ctx.repository, nowIso);
+    ctx.catalogCache?.invalidate(account.id);
+    return res;
   }
 
   // Mark Played / Unplayed: POST/DELETE /Users/{uid}/PlayedItems/{itemId}
   if (lower[0] === "users" && lower[2] === "playeditems" && segments[3]) {
     if (method === "POST" || method === "DELETE") {
-      return handleSetPlayed(segments[3], method === "POST", account.id, ctx.repository, nowIso);
+      const res = await handleSetPlayed(segments[3], method === "POST", account.id, ctx.repository, nowIso);
+      ctx.catalogCache?.invalidate(account.id);
+      return res;
     }
   }
 
@@ -2302,7 +2430,14 @@ export async function handleVirtualEmbyRequest(
   // ── 4. Catalog-backed endpoints ──────────────────────────────────────────
 
   const [catalog, imageSecret] = await Promise.all([
-    loadAccountCatalog(ctx.repository, account.id, { allowProxyStreams }),
+    ctx.catalogCache
+      ? ctx.catalogCache.getOrLoad(
+          account.id,
+          allowProxyStreams,
+          () => loadAccountCatalog(ctx.repository, account.id, { allowProxyStreams }),
+          nowMs,
+        )
+      : loadAccountCatalog(ctx.repository, account.id, { allowProxyStreams }),
     ensureVirtualEmbyImageSecret(ctx.repository),
   ]);
   const dtoCtx: DtoContext = { serverId, imageSecret, accountId: account.id, token, nowMs };
@@ -2446,6 +2581,7 @@ export async function handleVirtualEmbyRequest(
         { kind: "movie" },
         ctx.listDirectoryTree,
         localResult.ok ? localResult.subtitles : [],
+        { cacheOnly: true },
       );
       return { kind: "json", status: 200, body: buildMovieDto(movie, dtoCtx, metadata) };
     }
@@ -2474,6 +2610,7 @@ export async function handleVirtualEmbyRequest(
         { kind: "episode", seasonNumber: episode.seasonNumber, episodeCode: episode.episodeCode },
         ctx.listDirectoryTree,
         localResult.ok ? localResult.subtitles : [],
+        { cacheOnly: true },
       );
       return { kind: "json", status: 200, body: buildEpisodeDto(episode, dtoCtx, metadata) };
     }
@@ -2857,6 +2994,7 @@ async function handleItemImageRequest(
       status: 302,
       location: `${base}/w1280${coverPath}`,
       headers: { "Cache-Control": "public, max-age=86400" },
+      tmdbImage: { size: "w1280", fileName: coverPath.slice(1) },
     };
   }
 
@@ -2875,6 +3013,7 @@ async function handleItemImageRequest(
       status: 302,
       location: `${base}/w342${profilePath}`,
       headers: { "Cache-Control": "public, max-age=86400" },
+      tmdbImage: { size: "w342", fileName: profilePath.slice(1) },
     };
   }
 
@@ -2906,6 +3045,7 @@ async function handleItemImageRequest(
           status: 302,
           location: `${base}/w500${normalizedPath}`,
           headers: { "Cache-Control": "public, max-age=86400" },
+          tmdbImage: { size: "w500", fileName: normalizedPath.slice(1) },
         };
       }
     }
@@ -2920,6 +3060,7 @@ async function handleItemImageRequest(
             status: 302,
             location: `${base}/w1280${normalizedPath}`,
             headers: { "Cache-Control": "public, max-age=86400" },
+            tmdbImage: { size: "w1280", fileName: normalizedPath.slice(1) },
           };
         }
       }
@@ -2933,13 +3074,16 @@ async function handleItemImageRequest(
   if (!imagePath) {
     return { kind: "empty", status: 404 };
   }
-  const size = isLandscape ? "w1280" : "w500";
+  const size: "w500" | "w1280" = isLandscape ? "w1280" : "w500";
   const normalizedPath = imagePath.startsWith("/") ? imagePath : `/${imagePath}`;
   return {
     kind: "redirect",
     status: 302,
     location: `${base}/${size}${normalizedPath}`,
     headers: { "Cache-Control": "public, max-age=86400" },
+    ...(SAFE_TMDB_IMAGE_PATH_RE.test(normalizedPath)
+      ? { tmdbImage: { size, fileName: normalizedPath.slice(1) } }
+      : {}),
   };
 }
 
@@ -3311,6 +3455,7 @@ async function handleVideoStream(
             verifiedAt: nowIso,
           });
         }
+        ctx.catalogCache?.invalidate(copy.storage.accountId);
         continue;
       }
       allMissingOnDrive = false;

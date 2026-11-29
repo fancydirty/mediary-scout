@@ -37,6 +37,37 @@ export function resolveUserPanSouBaseUrl(
  * 只有用户配了**自己的**源才需要 fallback：没配（或配的就是官方源）时无处可退，
  * 包一层只会让每次失败白跑两遍。
  */
+const IPV4_LITERAL_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+
+function isPrivateOrLoopbackIpv4(host: string): boolean {
+  const m = IPV4_LITERAL_RE.exec(host);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  if (a === 127 || a === 10) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  return false;
+}
+
+/** 判定是否为本地/内网自建 PanSou（仅匹配 docker-compose 内置 `http://pansou`、
+ *  显式 loopback、或严格解析后的 RFC1918/loopback IPv4 字面量）。不匹配任意单标签域名
+ *  （如企业内网主机名 `http://internal-company`），避免意外把自定义源关键词外发给公共源。 */
+export function isLocalPanSouBaseUrl(baseURL: string): boolean {
+  try {
+    const host = new URL(baseURL).hostname.toLowerCase();
+    if (host === "pansou" || host === "localhost" || host === "::1" || host === "[::1]") {
+      return true;
+    }
+    return isPrivateOrLoopbackIpv4(host);
+  } catch {
+    return false;
+  }
+}
+
 export function buildPanSouProviderChain(input: {
   userBaseURL: string;
   allowedTypes: ResourceType[];
@@ -73,6 +104,7 @@ export function buildPanSouProviderChain(input: {
         allowedTypes: input.allowedTypes,
       }),
     },
+    fallbackOnEmpty: isLocalPanSouBaseUrl(user),
   });
 }
 

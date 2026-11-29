@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { FallbackResourceProvider, PanSouResourceProvider } from "@media-track/workflow";
 import {
   buildPanSouProviderChain,
+  isLocalPanSouBaseUrl,
   observeHealth,
   normalizePanSouBaseUrl,
   DEFAULT_PANSOU_BASE_URL,
@@ -57,6 +58,20 @@ describe("buildPanSouProviderChain", () => {
     expect(
       buildPanSouProviderChain({ userBaseURL: "http://192.168.1.10:8899", allowedTypes: [] }),
     ).toBeInstanceOf(FallbackResourceProvider);
+  });
+
+  it("classifies local/Docker/LAN PanSou URLs for empty-result fallback while excluding public & arbitrary custom hosts", () => {
+    expect(isLocalPanSouBaseUrl("http://pansou")).toBe(true);
+    expect(isLocalPanSouBaseUrl("http://localhost:8888")).toBe(true);
+    expect(isLocalPanSouBaseUrl("http://127.0.0.1:8888")).toBe(true);
+    expect(isLocalPanSouBaseUrl("http://192.168.10.2:8899")).toBe(true);
+    expect(isLocalPanSouBaseUrl("http://10.0.0.5:8899")).toBe(true);
+    expect(isLocalPanSouBaseUrl("http://172.18.0.3:8888")).toBe(true);
+    expect(isLocalPanSouBaseUrl("https://my-pansou.example.com")).toBe(false);
+    expect(isLocalPanSouBaseUrl("http://172.32.0.1:8888")).toBe(false);
+    expect(isLocalPanSouBaseUrl("http://10.evil.com:8888")).toBe(false);
+    expect(isLocalPanSouBaseUrl("http://192.168.evil.com:8888")).toBe(false);
+    expect(isLocalPanSouBaseUrl("http://internal-company:8888")).toBe(false);
   });
 });
 

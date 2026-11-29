@@ -552,4 +552,193 @@ describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progres
     expect(pass2.fetched).toBe(1);
     expect((await stalledRepo.getTmdbEnrichment({ tmdbKind: "movie", tmdbId: 1000, seasonNumber: 0 }))?.titleData?.runtimeMinutes).toBe(105);
   });
+
+  it("gives completed/ended TV seasons a 60-day TTL instead of re-fetching every 24h", async () => {
+    const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
+    const tenDaysAgo = new Date(nowMs - 10 * 24 * 60 * 60 * 1000).toISOString();
+
+    // 1. Old settled season (episodes aired years ago) stays fresh at 10 days automatically.
+    expect(
+      isTmdbEnrichmentFresh(
+        {
+          tmdbKind: "tv",
+          tmdbId: 1396,
+          seasonNumber: 1,
+          seasonData: {
+            seasonNumber: 1,
+            name: "Season 1",
+            overview: "",
+            airDate: "2008-01-20",
+            posterPath: null,
+            episodes: [
+              { episodeNumber: 1, name: "Pilot", overview: "", airDate: "2008-01-20", runtimeMinutes: 58, stillPath: null, voteAverage: 8.5 },
+            ],
+          },
+          fetchedAt: tenDaysAgo,
+        },
+        nowMs,
+      ),
+    ).toBe(true);
+
+    // 2. Actively airing season refreshes after 72h; concrete future/recent episode air dates override seasonSettled=true!
+    const airingSeasonMeta = {
+      tmdbKind: "tv" as const,
+      tmdbId: 9999,
+      seasonNumber: 1,
+      fetchedAt: tenDaysAgo,
+    };
+    expect(isTmdbEnrichmentFresh(airingSeasonMeta, nowMs)).toBe(false);
+    expect(isTmdbEnrichmentFresh(airingSeasonMeta, nowMs, { seasonSettled: true })).toBe(true);
+    expect(
+      isTmdbEnrichmentFresh(
+        {
+          tmdbKind: "tv",
+          tmdbId: 9999,
+          seasonNumber: 1,
+          seasonData: {
+            seasonNumber: 1,
+            name: "Season 1",
+            overview: "",
+            airDate: "2026-11-01",
+            posterPath: null,
+            episodes: [
+              { episodeNumber: 1, name: "Ep1", overview: "", airDate: "2026-12-05", runtimeMinutes: 45, stillPath: null, voteAverage: null },
+            ],
+          },
+          fetchedAt: tenDaysAgo,
+        },
+        nowMs,
+        { seasonSettled: true },
+      ),
+    ).toBe(false);
+
+    // 3. warmLibraryTmdbEnrichment skips a 10-day-old completed tracked season (0 TMDB calls!).
+    const repo = new InMemoryWorkflowRepository();
+    await repo.saveWorkflowRunSnapshot({
+      accountId: DEFAULT_ACCOUNT_ID,
+      connectedStorageId: "cs_1",
+      title: {
+        id: "tmdb_tv_1396",
+        tmdbId: 1396,
+        type: "tv",
+        title: "绝命毒师",
+        originalTitle: "Breaking Bad",
+        year: 2008,
+        aliases: [],
+      },
+      season: {
+        id: "tmdb_tv_1396_s1",
+        mediaTitleId: "tmdb_tv_1396",
+        seasonNumber: 1,
+        status: "completed",
+        qualityPreference: "4K",
+        storageDirectoryId: "d2",
+        totalEpisodes: 7,
+        latestAiredEpisode: 7,
+        latestAiredSource: "metadata",
+      },
+      workflowRun: {
+        id: "r2",
+        kind: "type2_init",
+        status: "succeeded",
+        trackedSeasonId: "tmdb_tv_1396_s1",
+        startedAt: tenDaysAgo,
+        finishedAt: tenDaysAgo,
+        auditEvents: [],
+      },
+      episodes: [],
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+    await repo.upsertTmdbEnrichment({
+      tmdbKind: "tv",
+      tmdbId: 1396,
+      seasonNumber: 0,
+      titleData: { status: "Ended", genres: ["剧情"], studios: ["AMC"], people: [] },
+      fetchedAt: tenDaysAgo,
+    });
+    await repo.upsertTmdbEnrichment({
+      tmdbKind: "tv",
+      tmdbId: 1396,
+      seasonNumber: 1,
+      seasonData: { seasonNumber: 1, name: "第 1 季", overview: "", airDate: "2008-01-20", posterPath: null, episodes: [] },
+      fetchedAt: tenDaysAgo,
+    });
+
+    let calls = 0;
+    const res = await warmLibraryTmdbEnrichment({
+      repository: repo,
+      nowMs,
+      getProvider: async () => ({
+        getMovieEnrichment: async () => { calls += 1; return { genres: [], studios: [], people: [] }; },
+        getTvEnrichment: async () => { calls += 1; return { genres: [], studios: [], people: [] }; },
+        getTvSeasonEnrichment: async () => { calls += 1; return { seasonNumber: 1, name: "", overview: "", airDate: null, posterPath: null, episodes: [] }; },
+      }),
+    });
+    expect(calls).toBe(0);
+    expect(res.fetched).toBe(0);
+    expect(res.hasMore).toBe(false);
+
+    // 4. Snapshot fetched while actively airing MUST NOT self-promote to 60-day TTL after 35 offline days!
+    const fetchedWhileAiring = "2026-10-20T12:00:00.000Z";
+    const thirtyFiveDaysLater = Date.parse("2026-11-24T12:00:00.000Z");
+    expect(
+      isTmdbEnrichmentFresh(
+        {
+          tmdbKind: "tv",
+          tmdbId: 5555,
+          seasonNumber: 1,
+          seasonData: {
+            seasonNumber: 1,
+            name: "Season 1",
+            overview: "",
+            airDate: "2026-10-01",
+            posterPath: null,
+            episodes: [
+              // Last known episode aired only 2 days before fetchedAt -> season was still airing when snapshotted.
+              { episodeNumber: 3, name: "Ep 3", overview: "", airDate: "2026-10-18", runtimeMinutes: 45, stillPath: null, voteAverage: null },
+            ],
+          },
+          fetchedAt: fetchedWhileAiring,
+        },
+        thirtyFiveDaysLater,
+      ),
+    ).toBe(false);
+
+    // 5. warmLibraryTmdbEnrichment reconciles full seasonData in the 72h-60d band:
+    //    a completed-tracked season whose cached episodes are STILL actively airing IS refreshed!
+    await repo.upsertTmdbEnrichment({
+      tmdbKind: "tv",
+      tmdbId: 1396,
+      seasonNumber: 1,
+      seasonData: {
+        seasonNumber: 1,
+        name: "第 1 季",
+        overview: "",
+        airDate: "2026-11-01",
+        posterPath: null,
+        episodes: [
+          { episodeNumber: 1, name: "Ep 1", overview: "", airDate: "2026-12-05", runtimeMinutes: 45, stillPath: null, voteAverage: null },
+        ],
+      },
+      fetchedAt: tenDaysAgo,
+    });
+    let seasonRefreshCalls = 0;
+    const res2 = await warmLibraryTmdbEnrichment({
+      repository: repo,
+      nowMs,
+      getProvider: async () => ({
+        getMovieEnrichment: async () => ({ genres: [], studios: [], people: [] }),
+        getTvEnrichment: async () => ({ genres: [], studios: [], people: [] }),
+        getTvSeasonEnrichment: async () => {
+          seasonRefreshCalls += 1;
+          return { seasonNumber: 1, name: "第 1 季", overview: "", airDate: "2026-11-01", posterPath: null, episodes: [] };
+        },
+      }),
+    });
+    expect(seasonRefreshCalls).toBe(1);
+    expect(res2.fetched).toBe(1);
+  });
 });

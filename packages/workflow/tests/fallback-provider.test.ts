@@ -113,6 +113,38 @@ describe("FallbackResourceProvider", () => {
     expect(snapshot.sourceHealth?.status).toBe("degraded");
   });
 
+  it("rescues empty primary from secondary when fallbackOnEmpty is enabled and preserves degraded provenance", async () => {
+    const emptyPrimary: ResourceProvider = {
+      search: async () => snapshotWith({ id: "local-empty", candidates: [] }),
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const provider = new FallbackResourceProvider({
+        primary: { name: "local", provider: emptyPrimary },
+        secondary: { name: "official", provider: okProvider("official") },
+        fallbackOnEmpty: true,
+      });
+      const snapshot = await provider.search({ keyword: "奥本海默" });
+      expect(snapshot.id).toBe("official");
+      expect(snapshot.candidates).toHaveLength(1);
+      expect(snapshot.sourceHealth?.status).toBe("degraded");
+      expect(snapshot.sourceHealth?.unhealthySources).toEqual(["local"]);
+      expect(warn).toHaveBeenCalled();
+
+      // When secondary is also empty or fails, returns primary's clean empty snapshot.
+      const bothEmpty = new FallbackResourceProvider({
+        primary: { name: "local", provider: emptyPrimary },
+        secondary: { name: "official", provider: deadProvider() },
+        fallbackOnEmpty: true,
+      });
+      const cleanEmpty = await bothEmpty.search({ keyword: "不存在的冷门片" });
+      expect(cleanEmpty.id).toBe("local-empty");
+      expect(cleanEmpty.candidates).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("keeps the primary's protocol_error visible after falling back (not flattened to unreachable)", async () => {
     // 「地址填错了」and「源挂了」need different remedies. A bare `catch` on the
     // fallback path would discard the cause and the UI would tell a user with a

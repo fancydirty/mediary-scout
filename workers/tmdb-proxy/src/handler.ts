@@ -2,9 +2,9 @@ const TMDB_ORIGIN = "https://api.themoviedb.org/3";
 const TMDB_IMAGE_ORIGIN = "https://image.tmdb.org";
 
 // Poster & backdrop image proxy: image.tmdb.org is GFW-blocked for mainland visitors,
-// so the landing site and Virtual Emby server load posters (w342/w500) and backdrops
-// (w1280) through the worker. Tight shape allowlist keeps this from being a general proxy.
-const IMG_PATH_RE = /^t\/p\/(w342|w500|w1280)\/[A-Za-z0-9_]+\.(jpg|png)$/;
+// so the landing site and self-hosted local image caches fetch posters (w154/w185/w342/w500)
+// and backdrops/stills (w1280) through the worker. Tight shape allowlist prevents open-proxy abuse.
+const IMG_PATH_RE = /^t\/p\/(w154|w185|w342|w500|w1280)\/[A-Za-z0-9_-]+\.(jpg|jpeg|png|webp)$/;
 
 // Only the metadata read paths the app actually uses — keeps the worker from
 // being abusable as a general HTTP proxy. Prefix match after the leading slash.
@@ -30,8 +30,10 @@ function corsHeadersFor(request: Request): Record<string, string> {
   return origin !== null ? { Vary: "Origin" } : {};
 }
 
-const MOVIE_TTL_SECONDS = 7 * 24 * 60 * 60; // movie metadata is effectively static
-const SHORT_TTL_SECONDS = 60 * 60;          // tv/season/search: 追更 needs hourly freshness
+export const MOVIE_TTL_SECONDS = 30 * 24 * 60 * 60;          // 30d: movie metadata is effectively static
+export const TV_CREDITS_TTL_SECONDS = 7 * 24 * 60 * 60;      // 7d: TV credits/genre/config rarely change
+export const TV_SEASON_TTL_SECONDS = 6 * 60 * 60;            // 6h: season episodes & stills
+export const SHORT_TTL_SECONDS = 2 * 60 * 60;                // 2h: patrol series info, search, discover
 
 /** 2026-07-16 incident: TMDB's origin flapped (hangs + instant 504s) for 1h+ and
  *  the worker — whose origin fetch had NO timeout — stalled every live path with
@@ -39,8 +41,113 @@ const SHORT_TTL_SECONDS = 60 * 60;          // tv/season/search: 追更 needs ho
  *  around past its freshness window so an outage degrades to stale data instead
  *  of an error. Stale is only served when origin is outage-shaped (network
  *  failure/timeout/5xx/429) — semantic answers like 404 pass through. */
-const STALE_TAIL_SECONDS = 14 * 24 * 60 * 60;
+export const STALE_TAIL_SECONDS = 14 * 24 * 60 * 60;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 3500; // below the app client's 4.5s budget
+const MAX_JSON_EDGE_TTL_SECONDS = 24 * 60 * 60; // cap edge cache entry at 24h
+
+function edgeCacheOriginFor(request: Request): string {
+  return new URL(request.url).origin;
+}
+
+/** Lightweight per-IP fixed-window rate limiter inside the Worker isolate to stop
+ *  runaway client loops or scrapers from burning Worker/KV quotas while remaining
+ *  invisible to legitimate self-hosted instances. */
+export interface RateLimitConfig {
+  windowMs: number;
+  jsonMaxPerWindow: number;
+  imgMaxPerWindow: number;
+}
+
+export const DEFAULT_RATE_LIMIT_CONFIG: RateLimitConfig = {
+  windowMs: 5 * 60 * 1000, // 5 minutes
+  jsonMaxPerWindow: 600,   // 2 req/s sustained per IP
+  imgMaxPerWindow: 1500,   // 5 req/s sustained per IP
+};
+
+interface RateBucket {
+  resetAtMs: number;
+  count: number;
+}
+
+interface RateDomain {
+  buckets: Map<string, RateBucket>;
+  /** When full of active buckets, remember the earliest expiry so subsequent unknown callers
+   *  reject in O(1) without rescanning all MAX_RATE_BUCKETS entries on every request. */
+  fullUntilMs: number;
+}
+
+const MAX_RATE_BUCKETS_PER_DOMAIN = 5_000;
+
+export class IsolateRateLimiter {
+  private readonly domains = new Map<string, RateDomain>();
+  private readonly maxBucketsPerDomain: number;
+
+  constructor(maxBucketsPerDomain: number = MAX_RATE_BUCKETS_PER_DOMAIN) {
+    this.maxBucketsPerDomain = maxBucketsPerDomain;
+  }
+
+  check(
+    key: string,
+    limit: number,
+    windowMs: number,
+    nowMs: number,
+  ): { allowed: true } | { allowed: false; retryAfterSec: number } {
+    const colonIdx = key.indexOf(":");
+    const domainName = colonIdx > 0 ? key.slice(0, colonIdx) : "default";
+    let domain = this.domains.get(domainName);
+    if (!domain) {
+      domain = { buckets: new Map<string, RateBucket>(), fullUntilMs: 0 };
+      this.domains.set(domainName, domain);
+    }
+
+    const existing = domain.buckets.get(key);
+    if (!existing || nowMs >= existing.resetAtMs) {
+      if (!existing && domain.buckets.size >= this.maxBucketsPerDomain) {
+        if (nowMs < domain.fullUntilMs) {
+          return {
+            allowed: false,
+            retryAfterSec: Math.max(1, Math.ceil((domain.fullUntilMs - nowMs) / 1000)),
+          };
+        }
+        // Evict ONLY expired buckets; never evict an active client's bucket (otherwise IP churn
+        // could reset rate limits). If still full of active buckets, fail closed briefly.
+        let earliestResetMs = nowMs + windowMs;
+        for (const [k, b] of domain.buckets) {
+          if (nowMs >= b.resetAtMs) {
+            domain.buckets.delete(k);
+          } else if (b.resetAtMs < earliestResetMs) {
+            earliestResetMs = b.resetAtMs;
+          }
+        }
+        if (domain.buckets.size >= this.maxBucketsPerDomain) {
+          domain.fullUntilMs = earliestResetMs;
+          return {
+            allowed: false,
+            retryAfterSec: Math.max(1, Math.ceil((earliestResetMs - nowMs) / 1000)),
+          };
+        }
+        domain.fullUntilMs = 0;
+      }
+      domain.buckets.set(key, { resetAtMs: nowMs + windowMs, count: 1 });
+      return { allowed: true };
+    }
+    if (existing.count >= limit) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((existing.resetAtMs - nowMs) / 1000)),
+      };
+    }
+    existing.count += 1;
+    return { allowed: true };
+  }
+}
+
+const defaultIsolateRateLimiter = new IsolateRateLimiter();
+
+export interface EdgeCacheLike {
+  match(request: Request | string): Promise<Response | undefined>;
+  put(request: Request | string, response: Response): Promise<void>;
+}
 
 /** KV value envelope. Legacy entries are the raw TMDB body (a JSON object with
  *  none of these fields) — parseEnvelope returns null for them and they serve
@@ -76,8 +183,22 @@ function envelopeFor(body: string, freshTtlSeconds: number, nowMs: number): stri
   return JSON.stringify(envelope);
 }
 
-function ttlForPath(path: string): number {
-  return path.startsWith("movie/") ? MOVIE_TTL_SECONDS : SHORT_TTL_SECONDS;
+const TV_SEASON_PATH_RE = /^tv\/\d+\/season\/\d+(?:\/|$)/;
+const TV_DETAIL_PATH_RE = /^tv\/\d+$/;
+
+function ttlForRequest(path: string, key: string): number {
+  if (path.startsWith("movie/")) return MOVIE_TTL_SECONDS;
+  if (path.startsWith("genre/") || path === "configuration" || path.startsWith("configuration/")) {
+    return TV_CREDITS_TTL_SECONDS;
+  }
+  if (TV_SEASON_PATH_RE.test(path)) return TV_SEASON_TTL_SECONDS;
+  if (TV_DETAIL_PATH_RE.test(path)) {
+    const queryIdx = key.indexOf("?");
+    if (queryIdx !== -1 && new URLSearchParams(key.slice(queryIdx + 1)).get("append_to_response") === "credits") {
+      return TV_CREDITS_TTL_SECONDS;
+    }
+  }
+  return SHORT_TTL_SECONDS;
 }
 
 /** Stable cache key: path + query with keys sorted (剔除 auth 无关顺序差异). */
@@ -134,6 +255,15 @@ export interface HandleTmdbProxyDeps {
   request: Request;
   kv: KvLike;
   token: string;
+  /** Optional additional TMDB read tokens rotated on 429 for extra concurrency headroom. */
+  extraTokens?: readonly string[];
+  /** Optional Cloudflare Cache API (`caches.default`) layer checked before KV & image origin. */
+  edgeCache?: EdgeCacheLike;
+  /** Optional `ctx.waitUntil` hook for non-blocking edge cache writes. */
+  waitUntil?: (p: Promise<unknown>) => void;
+  /** Optional per-IP rate limiter override (defaults to the isolate-scoped limiter). */
+  rateLimiter?: IsolateRateLimiter;
+  rateLimitConfig?: RateLimitConfig;
   originFetch?: typeof fetch;
   /** Bound on the origin fetch (default 3.5s — below the app client's 4.5s). */
   upstreamTimeoutMs?: number;
@@ -149,14 +279,64 @@ function isAllowed(path: string): boolean {
   return ALLOWED_PREFIXES.some((prefix) => path === prefix || path.startsWith(prefix));
 }
 
-/** Binary passthrough for poster images. No KV (binary content; the immutable
- *  Cache-Control lets the CF edge cache own it) and no CORS (loaded via <img>
- *  tags, which need none). Anything off the strict shape allowlist is 404. */
+function buildTokenPool(primary: string, extra?: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [primary, ...(extra ?? [])]) {
+    const t = raw.trim();
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    out.push(t);
+  }
+  return out;
+}
+
+function hashString(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function scheduleBg(waitUntil: ((p: Promise<unknown>) => void) | undefined, p: Promise<unknown>): void {
+  const safe = p.catch(() => undefined);
+  if (waitUntil) {
+    waitUntil(safe);
+  }
+}
+
+function putJsonEdgeCache(
+  edgeCache: EdgeCacheLike | undefined,
+  waitUntil: ((p: Promise<unknown>) => void) | undefined,
+  cacheKeyUrl: string,
+  body: string,
+  freshnessSeconds: number,
+): void {
+  if (!edgeCache) return;
+  const edgeTtl = Math.min(MAX_JSON_EDGE_TTL_SECONDS, Math.floor(freshnessSeconds));
+  if (edgeTtl < 1) return;
+  const edgeRes = new Response(body, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json;charset=utf-8",
+      "Cache-Control": `public, max-age=${edgeTtl}`,
+    },
+  });
+  scheduleBg(waitUntil, edgeCache.put(cacheKeyUrl, edgeRes));
+}
+
+/** Binary passthrough for poster images backed by the POP edge cache (`caches.default`)
+ *  when available. Never caches non-200 responses or empty HEAD bodies. */
 async function handleImageProxy(
+  edgeOrigin: string,
   rest: string,
   method: "GET" | "HEAD",
   originFetch: typeof fetch,
   timeoutMs: number,
+  edgeCache?: EdgeCacheLike,
+  waitUntil?: (p: Promise<unknown>) => void,
 ): Promise<Response> {
   if (!IMG_PATH_RE.test(rest)) {
     return new Response(method === "HEAD" ? null : "Not Found", {
@@ -164,11 +344,27 @@ async function handleImageProxy(
       headers: { "Cache-Control": "no-store" },
     });
   }
-  // NOTE: no cf cache overrides on purpose. cacheEverything+cacheTtl would
-  // pin origin 404s/5xx at the edge for a year, and per-status TTLs
-  // (cacheTtlByStatus) are Enterprise-only. Default rules cache jpg/png by
-  // extension honoring origin headers, with short negative caching — the
-  // right behavior here.
+
+  const cacheKeyUrl = `${edgeOrigin}/__edge-cache/img/${rest}`;
+  if (edgeCache) {
+    const edgeHit = await edgeCache.match(cacheKeyUrl).catch(() => undefined);
+    if (edgeHit && edgeHit.status === 200) {
+      const hitHeaders: Record<string, string> = {
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Cache": "EDGE-HIT",
+      };
+      const ct = edgeHit.headers.get("Content-Type");
+      if (ct !== null) hitHeaders["Content-Type"] = ct;
+      const cl = edgeHit.headers.get("Content-Length");
+      if (cl !== null) hitHeaders["Content-Length"] = cl;
+      if (method === "HEAD") {
+        await edgeHit.body?.cancel().catch(() => undefined);
+        return new Response(null, { status: 200, headers: hitHeaders });
+      }
+      return new Response(edgeHit.body, { status: 200, headers: hitHeaders });
+    }
+  }
+
   let originResponse: Response;
   try {
     originResponse = await originFetch(`${TMDB_IMAGE_ORIGIN}/${rest}`, {
@@ -176,21 +372,20 @@ async function handleImageProxy(
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
-    // A hung image origin must not hold the request open — the <img> breaks
-    // and the browser retries on the next paint; nothing to serve stale here.
     return new Response(method === "HEAD" ? null : "Bad Gateway", {
       status: 502,
       headers: { "Cache-Control": "no-store" },
     });
   }
+  const contentLength = originResponse.headers.get("Content-Length");
+  const isCacheable200 = originResponse.status === 200 && contentLength !== "0";
   const headers: Record<string, string> = {
-    "Cache-Control": originResponse.ok ? "public, max-age=31536000, immutable" : "no-store",
+    "Cache-Control": isCacheable200 ? "public, max-age=31536000, immutable" : "no-store",
   };
   const contentType = originResponse.headers.get("Content-Type");
   if (contentType !== null) {
     headers["Content-Type"] = contentType;
   }
-  const contentLength = originResponse.headers.get("Content-Length");
   if (contentLength !== null) {
     headers["Content-Length"] = contentLength;
   }
@@ -198,10 +393,17 @@ async function handleImageProxy(
     await originResponse.body?.cancel().catch(() => undefined);
     return new Response(null, { status: originResponse.status, headers });
   }
-  return new Response(originResponse.body, { status: originResponse.status, headers });
+  const response = new Response(originResponse.body, { status: originResponse.status, headers });
+  if (edgeCache && isCacheable200) {
+    scheduleBg(waitUntil, edgeCache.put(cacheKeyUrl, response.clone()));
+  }
+  return response;
 }
 
-function jsonHeaders(cache: "HIT" | "MISS" | "STALE", request: Request): Record<string, string> {
+function jsonHeaders(
+  cache: "EDGE-HIT" | "HIT" | "MISS" | "STALE",
+  request: Request,
+): Record<string, string> {
   return { "Content-Type": "application/json;charset=utf-8", "X-Cache": cache, ...corsHeadersFor(request) };
 }
 
@@ -224,12 +426,37 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
   const timeoutMs = deps.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
   const now = deps.now ?? Date.now;
 
+  // Gentle per-IP rate limiting when Cloudflare passes CF-Connecting-IP.
+  const clientIp = request.headers.get("CF-Connecting-IP")?.trim();
+  if (clientIp) {
+    const limiter = deps.rateLimiter ?? defaultIsolateRateLimiter;
+    const cfg = deps.rateLimitConfig ?? DEFAULT_RATE_LIMIT_CONFIG;
+    const bucketKey = `${isImagePath ? "img" : "json"}:${clientIp}`;
+    const limit = isImagePath ? cfg.imgMaxPerWindow : cfg.jsonMaxPerWindow;
+    const verdict = limiter.check(bucketKey, limit, cfg.windowMs, now());
+    if (!verdict.allowed) {
+      return new Response(JSON.stringify({ error: "rate_limited", retryAfterSec: verdict.retryAfterSec }), {
+        status: 429,
+        headers: {
+          "Content-Type": "application/json;charset=utf-8",
+          "Retry-After": String(verdict.retryAfterSec),
+          "Cache-Control": "no-store",
+          ...corsHeadersFor(request),
+        },
+      });
+    }
+  }
+
+  const edgeOrigin = edgeCacheOriginFor(request);
   if (isImagePath) {
     return handleImageProxy(
+      edgeOrigin,
       path.slice("img/".length),
       request.method === "HEAD" ? "HEAD" : "GET",
       originFetch,
       timeoutMs,
+      deps.edgeCache,
+      deps.waitUntil,
     );
   }
   if (!isAllowed(path)) {
@@ -237,13 +464,33 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
   }
 
   const key = cacheKeyFor(request);
+  const jsonEdgeKey = `${edgeOrigin}/__edge-cache/api/${key}`;
+
+  // 1. Check POP edge cache BEFORE KV (0 KV read cost for hot titles & trending feeds).
+  if (deps.edgeCache) {
+    const edgeHit = await deps.edgeCache.match(jsonEdgeKey).catch(() => undefined);
+    if (edgeHit && edgeHit.status === 200) {
+      return new Response(edgeHit.body, {
+        status: 200,
+        headers: jsonHeaders("EDGE-HIT", request),
+      });
+    }
+  }
+
+  // 2. Check Cloudflare KV shared cache.
   const cachedRaw = await deps.kv.get(key);
   let staleBody: string | null = null;
   if (cachedRaw !== null) {
     const cached = parseEnvelope(cachedRaw);
-    if (cached === null || now() < cached.freshUntil) {
-      // Legacy raw value (fresh until its own physical TTL) or a fresh envelope.
-      return new Response(cached === null ? cachedRaw : cached.body, {
+    const currentNow = now();
+    if (cached === null || currentNow < cached.freshUntil) {
+      const body = cached === null ? cachedRaw : cached.body;
+      // Only populate edge cache for v1 envelopes with a known `freshUntil`; legacy raw KV
+      // entries lack an embedded expiry so caching them at edge could outlive KV expiration.
+      if (cached !== null) {
+        putJsonEdgeCache(deps.edgeCache, deps.waitUntil, jsonEdgeKey, body, (cached.freshUntil - currentNow) / 1000);
+      }
+      return new Response(body, {
         status: 200,
         headers: jsonHeaders("HIT", request),
       });
@@ -251,25 +498,42 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
     staleBody = cached.body;
   }
 
+  // 3. Fetch TMDB origin (with deterministic token pool rotation & single retry on 429,
+  //    sharing one overall timeout budget across attempts).
   const originUrl = `${TMDB_ORIGIN}/${key}`;
-  let originResponse: Response;
-  let body: string;
-  try {
-    originResponse = await originFetch(originUrl, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json;charset=utf-8" },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    body = await originResponse.text();
-  } catch (error) {
+  const tokens = buildTokenPool(token, deps.extraTokens);
+  const startIdx = tokens.length > 1 ? hashString(key) % tokens.length : 0;
+  const upstreamDeadlineSignal = AbortSignal.timeout(timeoutMs);
+  let originResponse: Response | null = null;
+  let body = "";
+  let lastError: unknown = null;
+
+  const maxAttempts = Math.min(2, tokens.length);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const activeToken = tokens[(startIdx + attempt) % tokens.length]!;
+    try {
+      originResponse = await originFetch(originUrl, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${activeToken}`, "Content-Type": "application/json;charset=utf-8" },
+        signal: upstreamDeadlineSignal,
+      });
+      body = await originResponse.text();
+      if (originResponse.status === 429 && attempt + 1 < maxAttempts) {
+        continue;
+      }
+      break;
+    } catch (error) {
+      lastError = error;
+      originResponse = null;
+      break;
+    }
+  }
+
+  if (!originResponse) {
     if (staleBody !== null) {
       return new Response(staleBody, { status: 200, headers: jsonHeaders("STALE", request) });
     }
-    // Public endpoint: keep the error contract to a stable enum. The log gets
-    // only the path (the querystring carries user search terms) and the error
-    // NAME — never the raw message, which some runtimes stuff the full request
-    // URL into.
-    const kind = error instanceof Error ? error.name : "unknown";
+    const kind = lastError instanceof Error ? lastError.name : "unknown";
     console.error(`tmdb origin fetch failed for ${key.split("?")[0]}: ${kind}`);
     const reason = kind === "TimeoutError" ? "timeout" : "network";
     return new Response(JSON.stringify({ error: "tmdb_upstream_unreachable", reason }), {
@@ -285,8 +549,9 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
     }
     return new Response(body, { status: originResponse.status, headers: jsonHeaders("MISS", request) });
   }
-  const ttl = isTrendingFeedRequest(key) ? TRENDING_TTL_SECONDS : ttlForPath(path);
+  const ttl = isTrendingFeedRequest(key) ? TRENDING_TTL_SECONDS : ttlForRequest(path, key);
   await deps.kv.put(key, envelopeFor(body, ttl, now()), { expirationTtl: ttl + STALE_TAIL_SECONDS });
+  putJsonEdgeCache(deps.edgeCache, deps.waitUntil, jsonEdgeKey, body, ttl);
   return new Response(body, { status: 200, headers: jsonHeaders("MISS", request) });
 }
 

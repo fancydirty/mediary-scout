@@ -13,14 +13,17 @@ import {
   recordLoginSuccess,
 } from "../../../lib/login-throttle";
 import { resolveRequestOrigin } from "../../../lib/request-origin";
+import { isDemoMode } from "../../../lib/demo-mode";
 import {
   ensureVirtualEmbyTmdbEnrichment,
+  getLocalTmdbImageCache,
   getVirtualEmbyTmdbImageBaseUrl,
   getWorkflowRepository,
   isRemoteRequest,
 } from "../../../lib/workflow-runtime";
 import {
   getDownloadLinkCache,
+  getVirtualEmbyCatalogCache,
   listCachedDriveDirectoryTree,
   resolveCachedDriveDownloadLink,
   streamProxiedDownload,
@@ -180,6 +183,7 @@ async function dispatch(
 
   const { path = [] } = await context.params;
   const cache = getDownloadLinkCache();
+  const catalogCache = getVirtualEmbyCatalogCache();
   const excludeCopyKeys = new Set<string>();
   const allowProxyStreams = !isRemoteRequest(request.headers);
   const tmdbImageBaseUrl = getVirtualEmbyTmdbImageBaseUrl();
@@ -203,12 +207,14 @@ async function dispatch(
           listCachedDriveDirectoryTree({
             storage: input.storage,
             directoryId: input.directoryId,
+            ...(input.cacheOnly ? { cacheOnly: true } : {}),
             signal: request.signal,
           }),
         loginThrottle: embyLoginThrottle,
         tmdbImageBaseUrl,
         allowProxyStreams,
         ensureTmdbEnrichment: ensureVirtualEmbyTmdbEnrichment,
+        catalogCache,
       },
     );
 
@@ -240,6 +246,58 @@ async function dispatch(
           headers: mergeHeaders(corsHeaders, result.headers),
         });
       case "redirect":
+        if (result.tmdbImage && !isDemoMode()) {
+          const isHead = request.method.toUpperCase() === "HEAD";
+          const imgCache = getLocalTmdbImageCache();
+          if (isHead) {
+            const head = await imgCache.headMeta(result.tmdbImage.size, result.tmdbImage.fileName);
+            if (head.kind === "ok") {
+              return new Response(null, {
+                status: 200,
+                headers: mergeHeaders(corsHeaders, {
+                  "Content-Type": head.contentType,
+                  ...(head.contentLength !== null ? { "Content-Length": String(head.contentLength) } : {}),
+                  "Cache-Control": "public, max-age=31536000, immutable",
+                  "X-Content-Type-Options": "nosniff",
+                  "Content-Security-Policy": "sandbox",
+                  "X-Image-Cache": head.source === "disk" ? "DISK-HIT" : `${head.source.toUpperCase()}-HEAD`,
+                }),
+              });
+            }
+            if (head.kind === "not_found") {
+              return new Response(null, {
+                status: 404,
+                headers: mergeHeaders(corsHeaders, { "Cache-Control": "no-store" }),
+              });
+            }
+          } else {
+            const cachedImg = await imgCache.getOrFetch(
+              result.tmdbImage.size,
+              result.tmdbImage.fileName,
+            );
+            if (cachedImg.kind === "ok") {
+              return new Response(new Uint8Array(cachedImg.data), {
+                status: 200,
+                headers: mergeHeaders(corsHeaders, {
+                  "Content-Type": cachedImg.contentType,
+                  "Content-Length": String(cachedImg.data.byteLength),
+                  "Cache-Control": "public, max-age=31536000, immutable",
+                  "X-Content-Type-Options": "nosniff",
+                  "Content-Security-Policy": "sandbox",
+                  "X-Image-Cache":
+                    cachedImg.source === "disk" ? "DISK-HIT" : `${cachedImg.source.toUpperCase()}-MISS`,
+                }),
+              });
+            }
+            if (cachedImg.kind === "not_found") {
+              return new Response(null, {
+                status: 404,
+                headers: mergeHeaders(corsHeaders, { "Cache-Control": "no-store" }),
+              });
+            }
+          }
+          // Fall back gracefully to 302 redirect if local upstream fetch failed transiently.
+        }
         return new Response(null, {
           status: result.status,
           headers: mergeHeaders(corsHeaders, { Location: result.location, ...(result.headers ?? {}) }),
@@ -296,6 +354,7 @@ async function dispatch(
                 .catch(() => undefined);
             }
             excludeCopyKeys.add(`${result.storage.id}::${result.fileId}`);
+            catalogCache.invalidate(result.storage.accountId);
             // Retry dispatch excluding this newly-tombstoned copy so sibling drives can serve it.
             continue;
           }
