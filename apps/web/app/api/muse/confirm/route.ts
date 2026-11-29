@@ -46,7 +46,36 @@ interface StoredToolPart {
   output?: unknown;
 }
 
+interface DurableSettledRecord {
+  state: "settled";
+  result: {
+    ok: true;
+    status: string;
+    message: string;
+    landedCount?: number;
+  };
+}
+
+function parseSettledClaim(raw: string | null): DurableSettledRecord | "legacy_settled" | null {
+  if (!raw) return null;
+  if (raw === "settled") return "legacy_settled";
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<DurableSettledRecord>;
+      if (parsed.state === "settled" && parsed.result && parsed.result.ok === true) {
+        return parsed as DurableSettledRecord;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 const inFlightConfirmClaims = new Set<string>();
+const CLAIM_LEASE_MS = 3 * 60 * 1000;
+const LEASE_RENEW_INTERVAL_MS = 45 * 1000;
+const ACTION_EXECUTION_BUDGET_MS = 90 * 1000;
 
 /**
  * Hardened explicit confirmation endpoint:
@@ -54,7 +83,7 @@ const inFlightConfirmClaims = new Set<string>();
  * - NEVER trusts client-submitted action arguments! Looks up the server-persisted
  *   `approval-requested` tool part bound to `(accountId, toolCallId)` in `muse_messages`,
  *   executes ONLY the immutable server-stored action arguments, and settles the part
- *   so it cannot be forged or replayed.
+ *   via repository CAS so it cannot be forged, replayed, or clobbered.
  */
 export async function POST(request: NextRequest) {
   await connection();
@@ -176,17 +205,16 @@ export async function POST(request: NextRequest) {
     }
     const actionInput: MuseActionInput = validatedAction.data;
 
-    // Cross-worker atomic CAS claim in shared storage BEFORE mutating `muse_messages` or executing.
-    // Supports lease expiry on crashed `claiming:<uuid>:<ts>` markers so an uncompleted crash
-    // cannot wedge the approval forever, while active/settled claims return 409 immediately.
+    // Cross-worker atomic CAS claim in shared storage BEFORE executing.
+    // Supports lease expiry on crashed `claiming:<uuid>:<ts>` markers while active/settled
+    // claims return 409 immediately.
     const durableClaimKey = `muse:approval_claim:${toolCallId}`;
     const nowMs = Date.now();
     const claimToken = `claiming:${randomUUID()}:${nowMs}`;
     const currentClaim = await repo.getAccountSetting(accountId, durableClaimKey);
-    const CLAIM_LEASE_MS = 3 * 60 * 1000;
     let claimActive = false;
     if (currentClaim && currentClaim !== "") {
-      if (currentClaim === "settled") {
+      if (parseSettledClaim(currentClaim) !== null) {
         claimActive = true;
       } else {
         const leaseMatch = /^claiming:[^:]+:(\d+)$/.exec(currentClaim);
@@ -213,9 +241,23 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // Fail-closed ownership maintenance:
+    // - Renew lease every 45s (135s ahead of the 180s expiry). If renewal EVER fails or throws,
+    //   immediately abort `executionAbort` so no side effect can start or run after lease loss.
+    // - Enforce a hard 90s execution budget (half the 180s lease) so a stalled action never
+    //   approaches lease expiry while still executing.
     let activeClaimToken = claimToken;
     let renewStopped = false;
+    let leaseLost = false;
     let renewInFlight: Promise<void> = Promise.resolve();
+    const executionAbort = new AbortController();
+
+    const budgetTimer = setTimeout(() => {
+      leaseLost = true;
+      executionAbort.abort(new Error("execution_budget_exceeded"));
+    }, ACTION_EXECUTION_BUDGET_MS);
+    budgetTimer.unref?.();
+
     const renewTimer = setInterval(() => {
       if (renewStopped) return;
       renewInFlight = renewInFlight.then(async () => {
@@ -231,17 +273,22 @@ export async function POST(request: NextRequest) {
           );
           if (renewed) {
             activeClaimToken = nextToken;
+          } else {
+            leaseLost = true;
+            executionAbort.abort(new Error("lease_lost"));
           }
         } catch {
-          // Transient renewal error; final settle CAS strictly verifies ownership.
+          leaseLost = true;
+          executionAbort.abort(new Error("lease_renew_error"));
         }
       });
-    }, 60_000);
+    }, LEASE_RENEW_INTERVAL_MS);
     renewTimer.unref?.();
 
     const stopRenewal = async () => {
       renewStopped = true;
       clearInterval(renewTimer);
+      clearTimeout(budgetTimer);
       await renewInFlight;
     };
 
@@ -252,36 +299,50 @@ export async function POST(request: NextRequest) {
         .catch(() => undefined);
     };
 
-    // Do NOT write an intermediate `approval-responded` row before execution: the durable CAS
-    // claim above already serializes cross-worker requests, so if this worker crashes mid-flight,
-    // `muse_messages` stays cleanly `approval-requested` and recovers automatically once the lease expires.
     let result: MuseActionExecutionResult;
     let executionSucceeded = false;
+    let partPersisted = false;
+    let persistenceWarning: string | null = null;
     try {
       const scope = await getActiveWorkspaceScope(actionInput.storageId);
+      if (leaseLost || executionAbort.signal.aborted) {
+        await releaseClaimOnly();
+        return NextResponse.json(
+          { ok: false, error: "审批租约已中断，操作未执行，请刷新页面后重试。" },
+          { status: 503 },
+        );
+      }
+
       result = await executeMuseAction({
         input: actionInput,
         accountId,
         scope,
         toolCallId,
+        signal: executionAbort.signal,
       });
 
       if (!result.ok) {
-        // Retryable/fixable failure (e.g. invalid storage, missing subtitle token): release
-        // our claim without touching `muse_messages` so the user can fix the issue and confirm again.
         await releaseClaimOnly();
       } else {
         executionSucceeded = true;
         await stopRenewal();
-        // Mark durable claim permanently settled FIRST and strictly verify CAS ownership.
-        // Never ignore a rejected/failed settlement or claim `output-available` when ownership was lost!
+        // Persist a structured durable completion record in the claim slot and strictly verify CAS!
+        const settledRecord: DurableSettledRecord = {
+          state: "settled",
+          result: {
+            ok: true,
+            status: result.status,
+            message: result.message,
+            ...(result.landedCount !== undefined ? { landedCount: result.landedCount } : {}),
+          },
+        };
         let settled = false;
         try {
           settled = await repo.compareAndSetAccountSetting(
             accountId,
             durableClaimKey,
             activeClaimToken,
-            "settled",
+            JSON.stringify(settledRecord),
           );
         } catch {
           settled = false;
@@ -298,21 +359,24 @@ export async function POST(request: NextRequest) {
 
         // Conditionally patch ONLY this toolCallId part via repository CAS so concurrent updates
         // to sibling tool parts in the same assistant message are never clobbered.
-        let partPersisted = false;
         try {
           for (let attempt = 0; attempt < 6; attempt++) {
-            const latestRows = await repo.listMuseMessages(accountId, { limit: 60 });
+            const latestRows = await repo.listMuseMessages(accountId, { limit: 200 });
             const latestMsg = latestRows.find((m) => m.id === matchedMsg!.id);
             if (!latestMsg) {
-              partPersisted = true;
+              persistenceWarning = "message_not_found";
               break;
             }
             let latestParts: unknown[];
             try {
               const parsedLatest = JSON.parse(latestMsg.partsJson) as unknown;
-              if (!Array.isArray(parsedLatest)) break;
+              if (!Array.isArray(parsedLatest)) {
+                persistenceWarning = "invalid_parts_json";
+                break;
+              }
               latestParts = parsedLatest;
             } catch {
+              persistenceWarning = "invalid_parts_json";
               break;
             }
             const patchIdx = latestParts.findIndex((rawPart) => {
@@ -320,10 +384,14 @@ export async function POST(request: NextRequest) {
               return (rawPart as StoredToolPart).toolCallId === toolCallId;
             });
             if (patchIdx < 0) {
-              partPersisted = true;
+              persistenceWarning = "tool_part_not_found";
               break;
             }
             const basePart = latestParts[patchIdx] as StoredToolPart;
+            if (basePart.state === "output-available") {
+              partPersisted = true;
+              break;
+            }
             const nextParts = [...latestParts];
             nextParts[patchIdx] = {
               ...basePart,
@@ -332,18 +400,9 @@ export async function POST(request: NextRequest) {
                 id: basePart.approval?.id ?? toolCallId,
                 approved: true,
               },
-              output: {
-                ok: result.ok,
-                status: result.status,
-                message: result.message,
-                ...(result.landedCount !== undefined ? { landedCount: result.landedCount } : {}),
-              },
+              output: settledRecord.result,
             };
             const nextPartsJson = JSON.stringify(nextParts);
-            if (nextPartsJson === latestMsg.partsJson) {
-              partPersisted = true;
-              break;
-            }
             const casWon = await repo.compareAndUpdateMuseMessageParts(
               accountId,
               latestMsg.id,
@@ -355,16 +414,16 @@ export async function POST(request: NextRequest) {
               break;
             }
           }
+          if (!partPersisted && !persistenceWarning) {
+            persistenceWarning = "cas_contention";
+          }
         } catch (persistErr) {
-          console.warn(
-            "[muse/confirm] Action succeeded & claim settled, but message part CAS update failed:",
-            persistErr instanceof Error ? persistErr.message : String(persistErr),
-          );
+          persistenceWarning = persistErr instanceof Error ? persistErr.message : String(persistErr);
         }
         if (!partPersisted) {
           console.warn(
-            "[muse/confirm] Action succeeded & claim settled, but message part CAS contended after 6 retries:",
-            toolCallId,
+            "[muse/confirm] Action succeeded & durable claim settled, but message part was NOT persisted:",
+            { toolCallId, reason: persistenceWarning },
           );
         }
       }
@@ -401,6 +460,12 @@ export async function POST(request: NextRequest) {
         message: result.message,
         ...(result.landedCount !== undefined ? { landedCount: result.landedCount } : {}),
         ...(result.deduplicated ? { deduplicated: true } : {}),
+        ...(result.ok && !partPersisted
+          ? {
+              partPersisted: false,
+              warning: "操作已执行完成，但未能同步更新对话卡片状态，请刷新页面查看最新结果。",
+            }
+          : {}),
       },
       { status: result.httpStatus },
     );

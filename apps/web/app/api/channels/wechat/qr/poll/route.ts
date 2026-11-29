@@ -13,12 +13,13 @@ import {
   maskSecretToken,
 } from "../../../../../../lib/muse/channel-store";
 import {
-  claimWeixinQrSessionForBinding,
+  claimAndPersistWeixinBinding,
   completeWeixinQrSession,
   deleteWeixinQrSession,
   getWeixinQrSessionForAccount,
   releaseWeixinQrSessionClaim,
   updateWeixinQrSessionBaseUrl,
+  type ClaimWeixinQrSessionResult,
 } from "../../../../../../lib/muse/wechat-qr-sessions";
 import { isSameOriginMutation } from "../../../../../../lib/subtitle-api-auth";
 import { getCurrentAccountId, getWorkflowRepository } from "../../../../../../lib/workflow-runtime";
@@ -106,83 +107,87 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    if (result.status === "expired") {
-      await deleteWeixinQrSession(sessionId, accountId, repo);
-      return NextResponse.json({ status: "expired", message: "二维码已过期，正在为你刷新…" });
+    if (result.status === "expired" || result.status === "binded_redirect") {
+      const del = await deleteWeixinQrSession(sessionId, accountId, repo);
+      if (del.state === "completed") {
+        return NextResponse.json({
+          status: "confirmed",
+          ownerUserIdMask: del.ownerUserIdMask ?? "",
+          message: "微信影伴已完成绑定。",
+        });
+      }
+      if (del.state === "binding") {
+        return NextResponse.json({
+          status: "scaned",
+          message: "正在完成微信影伴绑定，请稍候…",
+        });
+      }
+      return NextResponse.json(
+        result.status === "expired"
+          ? { status: "expired", message: "二维码已过期，正在为你刷新…" }
+          : { status: "binded_redirect", message: "该微信 Bot 已绑定当前实例。" },
+      );
     }
 
-    if (result.status === "binded_redirect") {
-      await deleteWeixinQrSession(sessionId, accountId, repo);
-      return NextResponse.json({
-        status: "binded_redirect",
-        message: "该微信 Bot 已绑定当前实例。",
-      });
-    }
-
-    // Require transactional batch support BEFORE claiming or writing any credentials/cursor!
-    if (!repo.setAccountSettingsBatch) {
+    // Require conditional transactional batch support BEFORE entering transition!
+    if (!repo.compareAndSetAccountSettingsBatch) {
       return NextResponse.json(
         { error: "当前存储不支持原子保存微信通道配置，请升级存储后端" },
         { status: 501 },
       );
     }
 
-    // Cross-worker atomic CAS claim on the shared QR session record.
-    const claim = await claimWeixinQrSessionForBinding(sessionId, accountId, repo);
-    if (claim.status === "expired") {
-      return NextResponse.json(
-        { status: "expired", message: "二维码已过期，请点击重新生成" },
-        { status: 200 },
-      );
-    }
-    if (claim.status === "already_completed") {
-      return NextResponse.json({
-        status: "confirmed",
-        ownerUserIdMask: claim.ownerUserIdMask ?? maskSecretToken(result.credentials.ownerUserId),
-        message: "微信影伴已完成绑定。",
-      });
-    }
-    if (claim.status === "in_progress") {
-      return NextResponse.json({
-        status: "scaned",
-        message: "正在完成微信影伴绑定，请稍候…",
-      });
-    }
-
     const ownerUserIdMask = maskSecretToken(result.credentials.ownerUserId) ?? "";
+    let claimedToken: string | null = null;
     let enteredFinalize = false;
+
+    let outcome: ClaimWeixinQrSessionResult;
     try {
-      await withAccountChannelTransition(
+      outcome = await withAccountChannelTransition(
         accountId,
         "wechat",
         async () => {
-          const prev = await getWeixinConfig(repo, accountId);
-          const sameBotAccount = prev.credentials?.accountId === result.credentials.accountId;
-          const bindEntries: Array<{ key: string; value: string }> = [
-            { key: CHANNEL_WX_CREDENTIALS_KEY, value: JSON.stringify(result.credentials) },
-            { key: CHANNEL_WX_ALLOW_FROM_KEY, value: JSON.stringify([result.credentials.ownerUserId]) },
-            { key: CHANNEL_WX_ENABLED_KEY, value: "1" },
-            ...(sameBotAccount
-              ? []
-              : [
-                  { key: CHANNEL_WX_SYNC_BUF_KEY, value: "" },
-                  { key: CHANNEL_WX_CONTEXT_TOKENS_KEY, value: "{}" },
-                ]),
-            {
-              key: CHANNEL_WX_STATUS_KEY,
-              value: JSON.stringify({ state: "running", lastPollAt: new Date().toISOString() }),
+          const claimRes = await claimAndPersistWeixinBinding({
+            sessionId,
+            accountId,
+            repo,
+            buildBindEntries: async () => {
+              const prev = await getWeixinConfig(repo, accountId);
+              const sameBotAccount = prev.credentials?.accountId === result.credentials.accountId;
+              return [
+                { key: CHANNEL_WX_CREDENTIALS_KEY, value: JSON.stringify(result.credentials) },
+                { key: CHANNEL_WX_ALLOW_FROM_KEY, value: JSON.stringify([result.credentials.ownerUserId]) },
+                { key: CHANNEL_WX_ENABLED_KEY, value: "1" },
+                ...(sameBotAccount
+                  ? []
+                  : [
+                      { key: CHANNEL_WX_SYNC_BUF_KEY, value: "" },
+                      { key: CHANNEL_WX_CONTEXT_TOKENS_KEY, value: "{}" },
+                    ]),
+                {
+                  key: CHANNEL_WX_STATUS_KEY,
+                  value: JSON.stringify({ state: "running", lastPollAt: new Date().toISOString() }),
+                },
+              ];
             },
-          ];
-          await repo.setAccountSettingsBatch!(accountId, bindEntries);
+          });
+          if (claimRes.status === "claimed") {
+            claimedToken = claimRes.claimToken;
+          }
+          return claimRes;
         },
         {
-          // Finalize session strictly AFTER runner reconciliation succeeds, under the same lock.
-          afterReconcile: async () => {
+          // Finalize session strictly AFTER runner reconciliation confirms `started`, under the same lock.
+          afterReconcile: async (claimRes, reconcileOutcome) => {
+            if (claimRes.status !== "claimed") return;
+            if (reconcileOutcome !== "started") {
+              throw new Error("微信通道未能成功启动，请稍后重试绑定。");
+            }
             enteredFinalize = true;
             const finalized = await completeWeixinQrSession(
               sessionId,
               accountId,
-              claim.claimToken,
+              claimRes.claimToken,
               ownerUserIdMask,
               repo,
             );
@@ -193,13 +198,32 @@ export async function POST(request: NextRequest) {
         },
       );
     } catch (transitionErr) {
-      if (!enteredFinalize) {
-        // Bind or runner reconciliation failed before completion — release claim so retry can recover.
-        await releaseWeixinQrSessionClaim(sessionId, accountId, claim.claimToken, repo).catch(
+      if (claimedToken && !enteredFinalize) {
+        await releaseWeixinQrSessionClaim(sessionId, accountId, claimedToken, repo).catch(
           () => undefined,
         );
       }
       throw transitionErr;
+    }
+
+    if (outcome.status === "expired") {
+      return NextResponse.json(
+        { status: "expired", message: "二维码已过期，请点击重新生成" },
+        { status: 200 },
+      );
+    }
+    if (outcome.status === "already_completed") {
+      return NextResponse.json({
+        status: "confirmed",
+        ownerUserIdMask: outcome.ownerUserIdMask ?? ownerUserIdMask,
+        message: "微信影伴已完成绑定。",
+      });
+    }
+    if (outcome.status === "in_progress") {
+      return NextResponse.json({
+        status: "scaned",
+        message: "正在完成微信影伴绑定，请稍候…",
+      });
     }
 
     return NextResponse.json({

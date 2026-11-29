@@ -1457,6 +1457,43 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     });
   }
 
+  async compareAndSetAccountSettingsBatch(
+    accountId: string,
+    guardKey: string,
+    expectedValue: string | null,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean> {
+    await this.ensureSchema();
+    return this.withTransaction(async (client) => {
+      if (expectedValue === null) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [accountId, guardKey]);
+        const existing = await client.query<{ value: string }>(
+          "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2",
+          [accountId, guardKey],
+        );
+        if (existing.rows.length > 0) {
+          return false;
+        }
+      } else {
+        const locked = await client.query<{ value: string }>(
+          "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2 FOR UPDATE",
+          [accountId, guardKey],
+        );
+        if (locked.rows.length === 0 || locked.rows[0]!.value !== expectedValue) {
+          return false;
+        }
+      }
+      for (const entry of entries) {
+        await client.query(
+          "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+            "ON CONFLICT (account_id, key) DO UPDATE SET value = EXCLUDED.value",
+          [accountId, entry.key, entry.value],
+        );
+      }
+      return true;
+    });
+  }
+
   async compareAndSetAccountSetting(
     accountId: string,
     key: string,

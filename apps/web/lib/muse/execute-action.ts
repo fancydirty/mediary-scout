@@ -160,7 +160,7 @@ async function renewDurableToolCallLease(
   accountId: string,
   toolCallId: string,
   token: string,
-): Promise<void> {
+): Promise<boolean> {
   try {
     const repo = getWorkflowRepository();
     const now = Date.now();
@@ -168,7 +168,7 @@ async function renewDurableToolCallLease(
       const raw = await repo.getAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY);
       const next = pruneDurableDict(parseDurableDict(raw), now);
       const cur = next[toolCallId];
-      if (!cur || cur.state !== "in_progress" || cur.token !== token) return;
+      if (!cur || cur.state !== "in_progress" || cur.token !== token) return false;
       next[toolCallId] = { state: "in_progress", token, expiresAt: now + IN_PROGRESS_LEASE_MS };
       const won = await repo.compareAndSetAccountSetting(
         accountId,
@@ -176,10 +176,11 @@ async function renewDurableToolCallLease(
         raw,
         JSON.stringify(next),
       );
-      if (won) return;
+      if (won) return true;
     }
+    return false;
   } catch {
-    // best-effort heartbeat
+    return false;
   }
 }
 
@@ -232,8 +233,17 @@ export async function executeMuseAction(params: {
   accountId: string;
   scope: WorkflowScope;
   toolCallId?: string | undefined;
+  signal?: AbortSignal | undefined;
 }): Promise<MuseActionExecutionResult> {
-  const { input, accountId, scope, toolCallId } = params;
+  const { input, accountId, scope, toolCallId, signal } = params;
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      status: "lease_lost",
+      httpStatus: 503,
+      message: "审批租约已中断，操作未执行，请刷新页面后确认状态。",
+    };
+  }
   const cleanToolCallId = toolCallId?.trim() || null;
   const dedupKey = cleanToolCallId ? `${accountId}:${cleanToolCallId}` : null;
 
@@ -272,15 +282,29 @@ export async function executeMuseAction(params: {
     claimToken = claim.token;
   }
 
-  const runPromise = performMuseAction(input, accountId, scope);
+  const leaseAbort = new AbortController();
+  const onParentAbort = () => leaseAbort.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) {
+      leaseAbort.abort(signal.reason);
+    } else {
+      signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  const runPromise = performMuseAction(input, accountId, scope, leaseAbort.signal);
   if (dedupKey) {
     inFlightByKey.set(dedupKey, runPromise);
   }
   const leaseHeartbeat =
     claimToken && cleanToolCallId
       ? setInterval(() => {
-          void renewDurableToolCallLease(accountId, cleanToolCallId, claimToken);
-        }, 60_000)
+          void renewDurableToolCallLease(accountId, cleanToolCallId, claimToken).then((renewed) => {
+            if (!renewed) {
+              leaseAbort.abort(new Error("durable_tool_lease_lost"));
+            }
+          });
+        }, 45_000)
       : null;
   leaseHeartbeat?.unref?.();
 
@@ -304,17 +328,29 @@ export async function executeMuseAction(params: {
     throw err;
   } finally {
     if (leaseHeartbeat) clearInterval(leaseHeartbeat);
+    if (signal) signal.removeEventListener("abort", onParentAbort);
     if (dedupKey) {
       inFlightByKey.delete(dedupKey);
     }
   }
 }
 
+function leaseLostResult(): MuseActionExecutionResult {
+  return {
+    ok: false,
+    status: "lease_lost",
+    httpStatus: 503,
+    message: "审批租约已中断，操作已安全中止，请刷新页面确认状态。",
+  };
+}
+
 async function performMuseAction(
   input: MuseActionInput,
   accountId: string,
   scope: WorkflowScope,
+  signal?: AbortSignal,
 ): Promise<MuseActionExecutionResult> {
+  if (signal?.aborted) return leaseLostResult();
   const { action, tmdbId, mediaType, title, reason, storageId, seasonNumber } = input;
   const repo = getWorkflowRepository();
 
@@ -353,6 +389,8 @@ async function performMuseAction(
   } else {
     candidateId = rawCandidateId || `tmdb_movie_${tmdbId}`;
   }
+
+  if (signal?.aborted) return leaseLostResult();
 
   if (action === "acquire_movie") {
     const res = await queueCandidateTracking(candidateId, targetStorageId ?? undefined, accountId);
@@ -409,6 +447,7 @@ async function performMuseAction(
         message: "这部作品所在的网盘凭证已失效，请先在「设置 → 网盘」重新绑定。",
       };
     }
+    if (signal?.aborted) return leaseLostResult();
     const body = (reason ?? "").trim() || `请为《${title}》更换更清晰的画质或更稳定的片源版本`;
     const now = new Date().toISOString();
     await repo.createUserMessage({
@@ -441,8 +480,10 @@ async function performMuseAction(
       message: "尚未配置字幕库 Token，请先前往「设置 → 资源与服务 → 字幕来源」填入免费 Token。",
     };
   }
+  if (signal?.aborted) return leaseLostResult();
   const provider = new AssrtSubtitleProvider({ token });
   const candidates = await provider.search(title);
+  if (signal?.aborted) return leaseLostResult();
   if (candidates.length === 0) {
     return {
       ok: false,
@@ -453,6 +494,7 @@ async function performMuseAction(
   }
   const top = candidates[0]!;
   const files = await provider.detail(top.id);
+  if (signal?.aborted) return leaseLostResult();
   if (files.length === 0) {
     return {
       ok: false,

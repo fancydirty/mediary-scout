@@ -283,6 +283,7 @@ export class TelegramMuseBot {
   private readonly activeTypingTimers = new Set<ReturnType<typeof setInterval>>();
   private stopController = new AbortController();
   private loopPromise: Promise<void> | null = null;
+  private loopActive = false;
   private botUsername: string | undefined;
   private stopping = false;
 
@@ -651,12 +652,19 @@ export class TelegramMuseBot {
 
   /** Start long-polling in the background with 409/401 fail-fast and network backoff. */
   start(): void {
-    if (this.loopPromise) return;
+    if (this.loopActive || this.loopPromise) return;
     this.stopping = false;
     if (this.stopController.signal.aborted) {
       this.stopController = new AbortController();
     }
-    this.loopPromise = this.runPollingLoop();
+    this.loopActive = true;
+    const p = this.runPollingLoop().finally(() => {
+      this.loopActive = false;
+      if (this.loopPromise === p) {
+        this.loopPromise = null;
+      }
+    });
+    this.loopPromise = p;
   }
 
   private async runPollingLoop(): Promise<void> {
@@ -724,9 +732,9 @@ export class TelegramMuseBot {
     }
   }
 
-  /** Whether the long-polling runner loop is still active (cleared only after exit). */
+  /** Whether the long-polling runner loop is still active (cleared automatically on natural or terminal exit). */
   isActive(): boolean {
-    return this.loopPromise !== null;
+    return this.loopActive;
   }
 
   /** Gracefully stop long-polling and wait for the runner loop to exit cleanly. */
@@ -742,9 +750,9 @@ export class TelegramMuseBot {
     } catch {
       // Ignore if bot was never fully initialized
     }
-    if (this.loopPromise) {
-      await this.loopPromise.catch(() => undefined);
-      this.loopPromise = null;
+    const p = this.loopPromise;
+    if (p) {
+      await p.catch(() => undefined);
     }
   }
 }

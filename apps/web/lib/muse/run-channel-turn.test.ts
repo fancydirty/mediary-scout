@@ -52,10 +52,10 @@ vi.mock("../channel-supervisor", () => ({
       _accountId: string,
       _channel: string,
       mutate: () => Promise<unknown>,
-      options?: { afterReconcile?: (result: unknown) => Promise<void> },
+      options?: { afterReconcile?: (result: unknown, reconcileOutcome: "started" | "stopped") => Promise<void> },
     ) => {
       const res = await mutate();
-      if (options?.afterReconcile) await options.afterReconcile(res);
+      if (options?.afterReconcile) await options.afterReconcile(res, "started");
       return res;
     },
   ),

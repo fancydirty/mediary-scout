@@ -336,6 +336,40 @@ function runMusePersistenceSuite(name: string, createRepo: () => MuseRepo) {
       const rows = await repo.listMuseMessages("acct_cas", { limit: 10 });
       expect(rows[0]?.partsJson).toBe(updatedParts);
     });
+
+    it("compareAndSetAccountSettingsBatch atomically checks guardKey and writes all entries or none", async () => {
+      const repo = createRepo();
+      // Guard null -> initial insert wins
+      expect(
+        await repo.compareAndSetAccountSettingsBatch("acct_batch", "guard", null, [
+          { key: "k1", value: "v1" },
+          { key: "guard", value: "g1" },
+        ]),
+      ).toBe(true);
+      expect(await repo.getAccountSetting("acct_batch", "k1")).toBe("v1");
+      expect(await repo.getAccountSetting("acct_batch", "guard")).toBe("g1");
+
+      // Stale guard rejected without mutating k1!
+      expect(
+        await repo.compareAndSetAccountSettingsBatch("acct_batch", "guard", "wrong_guard", [
+          { key: "k1", value: "v_bad" },
+          { key: "guard", value: "g2" },
+        ]),
+      ).toBe(false);
+      expect(await repo.getAccountSetting("acct_batch", "k1")).toBe("v1");
+
+      // Matching guard commits all entries atomically
+      expect(
+        await repo.compareAndSetAccountSettingsBatch("acct_batch", "guard", "g1", [
+          { key: "k1", value: "v2" },
+          { key: "k2", value: "v3" },
+          { key: "guard", value: "g2" },
+        ]),
+      ).toBe(true);
+      expect(await repo.getAccountSetting("acct_batch", "k1")).toBe("v2");
+      expect(await repo.getAccountSetting("acct_batch", "k2")).toBe("v3");
+      expect(await repo.getAccountSetting("acct_batch", "guard")).toBe("g2");
+    });
   });
 }
 

@@ -4,9 +4,9 @@
  * multi-worker routing, and process restarts while strictly scoped by `accountId` (5-min TTL).
  *
  * State machine (all cross-worker transitions enforced via repository CAS):
- *   `pending` --(claimWeixinQrSessionForBinding)--> `binding` (60s recoverable lease)
- *   `binding` --(releaseWeixinQrSessionClaim)-----> `pending` (recoverable on bind/startup error)
- *   `binding` --(completeWeixinQrSession)---------> `completed` (retained 5m as completion proof)
+ *   `pending` --(claimAndPersistWeixinBinding / claimWeixinQrSessionForBinding)--> `binding` (60s recoverable lease)
+ *   `binding` --(releaseWeixinQrSessionClaim)------------------------------------> `pending` (recoverable on startup error)
+ *   `binding` --(completeWeixinQrSession)----------------------------------------> `completed` (retained 5m as completion proof)
  */
 
 import { randomBytes } from "node:crypto";
@@ -35,10 +35,16 @@ export type ClaimWeixinQrSessionResult =
   | { status: "in_progress" }
   | { status: "expired" };
 
+export type DeleteWeixinQrSessionResult = {
+  deleted: boolean;
+  state: WeixinQrSessionState | "missing";
+  ownerUserIdMask?: string | undefined;
+};
+
 const SESSION_TTL_MS = 5 * 60 * 1000;
 const CLAIM_LEASE_MS = 60 * 1000;
 const MAX_SESSIONS_PER_ACCOUNT = 8;
-const WX_QR_SESSIONS_KEY = "channel:wx_qr_sessions";
+export const WX_QR_SESSIONS_KEY = "channel:wx_qr_sessions";
 
 function parseSessionsDict(raw: string | null): Record<string, WeixinQrLoginSession> {
   if (!raw) return {};
@@ -51,27 +57,38 @@ function parseSessionsDict(raw: string | null): Record<string, WeixinQrLoginSess
   }
 }
 
+function isLiveBinding(s: WeixinQrLoginSession | undefined, now: number): boolean {
+  return Boolean(
+    s && s.state === "binding" && typeof s.claimExpiresAt === "number" && s.claimExpiresAt > now,
+  );
+}
+
 function isSessionRetained(s: WeixinQrLoginSession | undefined, now: number): boolean {
   if (!s) return false;
   if (s.state === "completed") {
     const completedAt = typeof s.completedAt === "number" ? s.completedAt : s.createdAt;
     return completedAt + SESSION_TTL_MS > now;
   }
-  if (s.state === "binding" && typeof s.claimExpiresAt === "number" && s.claimExpiresAt > now) {
+  if (isLiveBinding(s, now)) {
     return true;
   }
   return typeof s.expiresAt === "number" && s.expiresAt > now;
 }
 
+/**
+ * Prune expired entries while NEVER evicting any live `binding` lease under the capacity cap.
+ */
 function pruneDict(
   dict: Record<string, WeixinQrLoginSession>,
   now: number,
 ): Record<string, WeixinQrLoginSession> {
-  const valid = Object.entries(dict)
-    .filter(([, s]) => isSessionRetained(s, now))
+  const retained = Object.entries(dict).filter(([, s]) => isSessionRetained(s, now));
+  const liveBindings = retained.filter(([, s]) => isLiveBinding(s, now));
+  const evictable = retained
+    .filter(([, s]) => !isLiveBinding(s, now))
     .sort(([, a], [, b]) => (b.completedAt ?? b.createdAt) - (a.completedAt ?? a.createdAt))
-    .slice(0, MAX_SESSIONS_PER_ACCOUNT);
-  return Object.fromEntries(valid);
+    .slice(0, Math.max(0, MAX_SESSIONS_PER_ACCOUNT - liveBindings.length));
+  return Object.fromEntries([...liveBindings, ...evictable]);
 }
 
 async function mutateSessionsCas<R>(
@@ -116,6 +133,10 @@ export async function createWeixinQrSession(params: {
   };
   return mutateSessionsCas(repo, params.accountId, (dict) => {
     const pruned = pruneDict(dict, now);
+    const liveCount = Object.values(pruned).filter((s) => isLiveBinding(s, now)).length;
+    if (liveCount >= MAX_SESSIONS_PER_ACCOUNT) {
+      throw new Error("当前正在进行的微信绑定请求过多，请稍后重试");
+    }
     pruned[sessionId] = session;
     return { next: pruneDict(pruned, now), result: session, changed: true };
   });
@@ -155,11 +176,59 @@ export async function updateWeixinQrSessionBaseUrl(
 }
 
 /**
+ * Evaluate and transition a session record in-memory for claiming.
+ * Always checks `completed` and live `binding` lease BEFORE original QR `expiresAt`
+ * so a late concurrent poll can NEVER delete an active binding lease!
+ */
+function evaluateClaimTransition(
+  dict: Record<string, WeixinQrLoginSession>,
+  sessionId: string,
+  accountId: string,
+  claimToken: string,
+  now: number,
+): {
+  next: Record<string, WeixinQrLoginSession>;
+  result: ClaimWeixinQrSessionResult;
+  changed: boolean;
+} {
+  const pruned = pruneDict(dict, now);
+  const hit = pruned[sessionId];
+  if (!hit || hit.accountId !== accountId) {
+    return {
+      next: pruned,
+      result: { status: "expired" },
+      changed: Object.keys(pruned).length !== Object.keys(dict).length,
+    };
+  }
+  if (hit.state === "completed") {
+    return {
+      next: pruned,
+      result: { status: "already_completed", ownerUserIdMask: hit.completedOwnerUserIdMask },
+      changed: false,
+    };
+  }
+  if (isLiveBinding(hit, now)) {
+    return { next: pruned, result: { status: "in_progress" }, changed: false };
+  }
+  if (hit.expiresAt <= now) {
+    delete pruned[sessionId];
+    return { next: pruned, result: { status: "expired" }, changed: true };
+  }
+  pruned[sessionId] = {
+    ...hit,
+    state: "binding",
+    claimToken,
+    claimExpiresAt: now + CLAIM_LEASE_MS,
+  };
+  return {
+    next: pruned,
+    result: { status: "claimed", claimToken },
+    changed: true,
+  };
+}
+
+/**
  * Cross-worker atomic CAS claim for binding a confirmed QR session.
- * - Missing or expired session -> `{ status: "expired" }` (NEVER falsely treated as completed).
- * - Already completed session -> `{ status: "already_completed", ownerUserIdMask }` (explicit proof).
- * - Active lease held by another worker -> `{ status: "in_progress" }`.
- * - Pending or expired lease -> acquires a fresh recoverable `claimToken` (`state: "binding"`).
  */
 export async function claimWeixinQrSessionForBinding(
   sessionId: string,
@@ -168,51 +237,52 @@ export async function claimWeixinQrSessionForBinding(
 ): Promise<ClaimWeixinQrSessionResult> {
   const now = Date.now();
   const claimToken = randomBytes(12).toString("hex");
-  return mutateSessionsCas<ClaimWeixinQrSessionResult>(repo, accountId, (dict) => {
-    const pruned = pruneDict(dict, now);
-    const hit = pruned[sessionId];
-    if (!hit || hit.accountId !== accountId) {
-      return {
-        next: pruned,
-        result: { status: "expired" },
-        changed: Object.keys(pruned).length !== Object.keys(dict).length,
-      };
+  return mutateSessionsCas<ClaimWeixinQrSessionResult>(repo, accountId, (dict) =>
+    evaluateClaimTransition(dict, sessionId, accountId, claimToken, now),
+  );
+}
+
+/**
+ * Atomically claim the QR session (`pending` -> `binding`) AND write all WeChat credential/cursor
+ * settings inside ONE conditional repository transaction (`compareAndSetAccountSettingsBatch`),
+ * guarded on the observed `WX_QR_SESSIONS_KEY` value. Guarantees that a stale or racing worker
+ * can NEVER write credentials after losing session ownership.
+ */
+export async function claimAndPersistWeixinBinding(params: {
+  sessionId: string;
+  accountId: string;
+  repo: WorkflowRepository;
+  buildBindEntries: () => Promise<ReadonlyArray<{ key: string; value: string }>>;
+}): Promise<ClaimWeixinQrSessionResult> {
+  const { sessionId, accountId, repo, buildBindEntries } = params;
+  if (!repo.compareAndSetAccountSettingsBatch) {
+    throw new Error("当前存储不支持原子保存微信通道配置，请升级存储后端");
+  }
+  const claimToken = randomBytes(12).toString("hex");
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const now = Date.now();
+    const raw = await repo.getAccountSetting(accountId, WX_QR_SESSIONS_KEY);
+    const current = parseSessionsDict(raw);
+    const { next, result } = evaluateClaimTransition(current, sessionId, accountId, claimToken, now);
+    if (result.status !== "claimed") {
+      return result;
     }
-    if (hit.state === "completed") {
-      return {
-        next: pruned,
-        result: { status: "already_completed", ownerUserIdMask: hit.completedOwnerUserIdMask },
-        changed: false,
-      };
+    const bindEntries = await buildBindEntries();
+    const allEntries: Array<{ key: string; value: string }> = [
+      ...bindEntries,
+      { key: WX_QR_SESSIONS_KEY, value: JSON.stringify(next) },
+    ];
+    const won = await repo.compareAndSetAccountSettingsBatch(accountId, WX_QR_SESSIONS_KEY, raw, allEntries);
+    if (won) {
+      return result;
     }
-    if (hit.expiresAt <= now) {
-      delete pruned[sessionId];
-      return { next: pruned, result: { status: "expired" }, changed: true };
-    }
-    if (
-      hit.state === "binding" &&
-      typeof hit.claimExpiresAt === "number" &&
-      hit.claimExpiresAt > now
-    ) {
-      return { next: pruned, result: { status: "in_progress" }, changed: false };
-    }
-    pruned[sessionId] = {
-      ...hit,
-      state: "binding",
-      claimToken,
-      claimExpiresAt: now + CLAIM_LEASE_MS,
-    };
-    return {
-      next: pruned,
-      result: { status: "claimed", claimToken },
-      changed: true,
-    };
-  });
+  }
+  throw new Error("微信扫码绑定并发冲突，请稍后重试");
 }
 
 /**
  * Release an active `binding` claim back to `pending` ONLY if still owned by `claimToken`,
- * so a transient write or runner startup failure remains cleanly retryable.
+ * so a transient startup/reconciliation failure remains cleanly retryable.
  */
 export async function releaseWeixinQrSessionClaim(
   sessionId: string,
@@ -272,19 +342,49 @@ export async function completeWeixinQrSession(
   });
 }
 
+/**
+ * Delete a QR session ONLY when it is still `pending` (or legacy stateless), so a stale concurrent
+ * poll returning `expired`/`binded_redirect` can NEVER erase a live `binding` or `completed` record.
+ */
 export async function deleteWeixinQrSession(
   sessionId: string,
   accountId: string,
   repo: WorkflowRepository = getWorkflowRepository(),
-): Promise<void> {
+): Promise<DeleteWeixinQrSessionResult> {
   const now = Date.now();
-  await mutateSessionsCas(repo, accountId, (dict) => {
+  return mutateSessionsCas<DeleteWeixinQrSessionResult>(repo, accountId, (dict) => {
     const pruned = pruneDict(dict, now);
     const hit = pruned[sessionId];
-    if (!hit || hit.state === "completed") {
-      return { next: pruned, result: undefined, changed: Object.keys(pruned).length !== Object.keys(dict).length };
+    if (!hit || hit.accountId !== accountId) {
+      return {
+        next: pruned,
+        result: { deleted: false, state: "missing" },
+        changed: Object.keys(pruned).length !== Object.keys(dict).length,
+      };
+    }
+    if (hit.state === "completed") {
+      return {
+        next: pruned,
+        result: {
+          deleted: false,
+          state: "completed",
+          ownerUserIdMask: hit.completedOwnerUserIdMask,
+        },
+        changed: false,
+      };
+    }
+    if (isLiveBinding(hit, now)) {
+      return {
+        next: pruned,
+        result: { deleted: false, state: "binding" },
+        changed: false,
+      };
     }
     delete pruned[sessionId];
-    return { next: pruned, result: undefined, changed: true };
+    return {
+      next: pruned,
+      result: { deleted: true, state: "pending" },
+      changed: true,
+    };
   });
 }

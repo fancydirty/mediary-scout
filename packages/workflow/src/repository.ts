@@ -424,6 +424,16 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     accountId: string,
     entries: ReadonlyArray<{ key: string; value: string }>,
   ): Promise<void>;
+  /**
+   * Atomically verify `guardKey` equals `expectedValue` and persist all `entries` inside one
+   * single transaction (returns `true` iff the guard matched and every entry was written).
+   */
+  compareAndSetAccountSettingsBatch?(
+    accountId: string,
+    guardKey: string,
+    expectedValue: string | null,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean>;
   /** Atomically compare-and-set an account setting. When `expectedValue === null`, inserts
    *  ONLY if no row exists; otherwise updates ONLY if the stored value matches `expectedValue`
    *  and differs from `nextValue` (same-value CAS returns false). Returns true iff this caller
@@ -731,6 +741,27 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     for (const entry of entries) {
       bucket.set(entry.key, entry.value);
     }
+  }
+
+  async compareAndSetAccountSettingsBatch(
+    accountId: string,
+    guardKey: string,
+    expectedValue: string | null,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean> {
+    let bucket = this.accountSettings.get(accountId);
+    const current = bucket?.get(guardKey) ?? null;
+    if (current !== expectedValue) {
+      return false;
+    }
+    if (!bucket) {
+      bucket = new Map<string, string>();
+      this.accountSettings.set(accountId, bucket);
+    }
+    for (const entry of entries) {
+      bucket.set(entry.key, entry.value);
+    }
+    return true;
   }
 
   async compareAndSetAccountSetting(

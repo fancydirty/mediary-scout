@@ -139,4 +139,49 @@ describe("channel-supervisor lifecycle & concurrency guarantees", () => {
     expect(timeline).toEqual(["start", "stop", "mutate", "start", "after:ok"]);
     expect(getActiveChannelCountForTests()).toBe(1);
   });
+
+  it("coalesces concurrent stop() calls and propagates update-hold interruption instead of running afterReconcile", async () => {
+    let stopInvocations = 0;
+    let releaseStop!: () => void;
+    const stopGate = new Promise<void>((resolve) => {
+      releaseStop = resolve;
+    });
+
+    setChannelSupervisorFactoriesForTests({
+      createWeixin: async () => ({
+        isActive: () => true,
+        stop: async () => {
+          stopInvocations += 1;
+          await stopGate;
+        },
+      }),
+    });
+
+    await reloadChannel("acct_coal", "wechat");
+    const reloadPromise = reloadChannel("acct_coal", "wechat");
+    const stopAllPromise = stopAllChannels();
+    // Both paths share the single in-flight stop promise
+    releaseStop();
+    await Promise.all([reloadPromise, stopAllPromise]);
+    expect(stopInvocations).toBe(1);
+
+    // Update hold during mutate must fail the transition and NEVER invoke afterReconcile!
+    let afterCalled = false;
+    await expect(
+      withAccountChannelTransition(
+        "acct_coal",
+        "wechat",
+        async () => {
+          setUpdateHold(Date.now(), 60_000);
+          return "written";
+        },
+        {
+          afterReconcile: async () => {
+            afterCalled = true;
+          },
+        },
+      ),
+    ).rejects.toThrow("系统正在更新");
+    expect(afterCalled).toBe(false);
+  });
 });

@@ -3334,8 +3334,18 @@ async function getWorkerStorageParents(
     process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115"
       ? await getAccountStorageCredentials(accountId, connectedStorageId, options)
       : null;
-  if (process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115" && options?.strictId && !creds) {
-    throw new Error("该任务所属网盘已解绑或不可用，无法解析目标目录");
+  if (process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115" && options?.strictId) {
+    if (!creds) {
+      throw new Error("该任务所属网盘已解绑或不可用，无法解析目标目录");
+    }
+    if (!creds.moviesCid) {
+      throw new Error("该任务所属网盘尚未完成电影目录初始化，无法安全入库，请先在设置页重新检测网盘目录");
+    }
+    return {
+      tv: creds.tvCid ?? "",
+      anime: creds.animeCid ?? creds.tvCid ?? "",
+      movies: creds.moviesCid,
+    };
   }
   return {
     tv: creds?.tvCid || storageParentDirectoryId(),

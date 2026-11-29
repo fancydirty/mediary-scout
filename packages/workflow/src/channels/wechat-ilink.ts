@@ -751,8 +751,9 @@ export class WeixinMuseBot {
   readonly client: WeixinIlinkClient;
   private readonly configManager: WeixinConfigManager;
   private readonly opts: WeixinMuseBotOptions;
-  private readonly stopController = new AbortController();
+  private stopController = new AbortController();
   private loopPromise: Promise<void> | null = null;
+  private loopActive = false;
   private stopping = false;
 
   constructor(opts: WeixinMuseBotOptions) {
@@ -782,9 +783,19 @@ export class WeixinMuseBot {
   }
 
   start(): void {
-    if (this.loopPromise) return;
+    if (this.loopActive || this.loopPromise) return;
     this.stopping = false;
-    this.loopPromise = this.runLoop();
+    if (this.stopController.signal.aborted) {
+      this.stopController = new AbortController();
+    }
+    this.loopActive = true;
+    const p = this.runLoop().finally(() => {
+      this.loopActive = false;
+      if (this.loopPromise === p) {
+        this.loopPromise = null;
+      }
+    });
+    this.loopPromise = p;
   }
 
   private async runLoop(): Promise<void> {
@@ -1010,17 +1021,17 @@ export class WeixinMuseBot {
     }
   }
 
-  /** Whether the long-polling runner loop is still active (cleared only after exit). */
+  /** Whether the long-polling runner loop is still active (cleared automatically on natural or terminal exit). */
   isActive(): boolean {
-    return this.loopPromise !== null;
+    return this.loopActive;
   }
 
   async stop(): Promise<void> {
     this.stopping = true;
     this.stopController.abort();
-    if (this.loopPromise) {
-      await this.loopPromise.catch(() => undefined);
-      this.loopPromise = null;
+    const p = this.loopPromise;
+    if (p) {
+      await p.catch(() => undefined);
     }
     try {
       await this.client.notifyStop();
