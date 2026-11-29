@@ -5,7 +5,11 @@ import { CinemaShell } from "../../components/cinema-shell";
 import { SpacesClient } from "../../components/spaces/spaces-client";
 import { getSpacesPageData } from "../../lib/spaces/server-data";
 
-export default function SpacesPage() {
+export default function SpacesPage({
+  searchParams,
+}: {
+  searchParams?: Promise<{ w?: string; space?: string }>;
+}) {
   return (
     <Suspense
       fallback={
@@ -14,17 +18,24 @@ export default function SpacesPage() {
         </CinemaShell>
       }
     >
-      <SpacesSurface />
+      <SpacesSurface searchParams={searchParams} />
     </Suspense>
   );
 }
 
-async function SpacesSurface() {
+async function SpacesSurface({
+  searchParams,
+}: {
+  searchParams?: Promise<{ w?: string; space?: string }> | undefined;
+}) {
   await connection();
-  const data = await getSpacesPageData();
+  const params = searchParams ? await searchParams : undefined;
+  const storageId = params?.w?.trim() || undefined;
+  const data = await getSpacesPageData(storageId);
   return (
     <CinemaShell
       active="spaces"
+      storageId={storageId}
       libraryCount={data.libraryCount}
       hasSpaceAttention={data.hasSpaceAttention}
       accountSlot={
@@ -33,7 +44,7 @@ async function SpacesSurface() {
         </Suspense>
       }
     >
-      <SpacesClient data={data} />
+      <SpacesClient data={data} storageId={storageId} />
     </CinemaShell>
   );
 }
