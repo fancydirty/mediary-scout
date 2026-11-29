@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from "pg";
 import {
   DEFAULT_ACCOUNT_ID,
   buildCrossDriveEpisodeOwnership,
+  compareEpisodeCodes,
   episodeNumberFromCode,
   HIDDEN_NOTIFICATION_KINDS,
   isStagingJanitorId,
@@ -1966,18 +1967,47 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return result.rows.map((row) => mapPgPlaybackProgressRow(row));
   }
 
-  async upsertLocalSubtitle(entry: LocalSubtitle): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }> {
+  async upsertLocalSubtitle(
+    entry: LocalSubtitle,
+    options?: { maxPerEpisode?: number },
+  ): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }> {
     await this.ensureSchema();
     const tmdbId = Math.trunc(entry.tmdbId);
     const seasonNumber = Math.trunc(entry.seasonNumber);
     const sizeBytes = Math.max(0, Math.trunc(entry.sizeBytes));
     const cols =
       "id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at";
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const inserted = await this.pool.query<PgLocalSubtitleRow>(
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        `local_subtitles:${entry.accountId}:${entry.mediaType}:${tmdbId}:${seasonNumber}:${entry.episodeCode}`,
+      ]);
+      const existing = await client.query<PgLocalSubtitleRow>(
+        `SELECT ${cols} FROM local_subtitles ` +
+          "WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $3 AND season_number = $4 AND episode_code = $5 AND sha256 = $6",
+        [entry.accountId, tmdbId, entry.mediaType, seasonNumber, entry.episodeCode, entry.sha256],
+      );
+      if (existing.rows[0]) {
+        await client.query("COMMIT");
+        return { subtitle: mapPgLocalSubtitleRow(existing.rows[0]), deduplicated: true };
+      }
+      if (options?.maxPerEpisode !== undefined) {
+        const countRes = await client.query<{ cnt: string }>(
+          "SELECT COUNT(*)::text AS cnt FROM local_subtitles " +
+            "WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $3 AND season_number = $4 AND episode_code = $5",
+          [entry.accountId, tmdbId, entry.mediaType, seasonNumber, entry.episodeCode],
+        );
+        if (Number(countRes.rows[0]?.cnt ?? 0) >= options.maxPerEpisode) {
+          await client.query("ROLLBACK");
+          throw new Error(
+            `LOCAL_SUBTITLE_LIMIT_REACHED: ${entry.episodeCode} already has ${options.maxPerEpisode} local subtitles`,
+          );
+        }
+      }
+      const inserted = await client.query<PgLocalSubtitleRow>(
         `INSERT INTO local_subtitles (${cols}) ` +
           "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) " +
-          "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_code, sha256) DO NOTHING " +
           `RETURNING ${cols}`,
         [
           entry.id,
@@ -2001,19 +2031,14 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
           entry.createdAt,
         ],
       );
-      if (inserted.rows[0]) {
-        return { subtitle: mapPgLocalSubtitleRow(inserted.rows[0]), deduplicated: false };
-      }
-      const existing = await this.pool.query<PgLocalSubtitleRow>(
-        `SELECT ${cols} FROM local_subtitles ` +
-          "WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $3 AND season_number = $4 AND episode_code = $5 AND sha256 = $6",
-        [entry.accountId, tmdbId, entry.mediaType, seasonNumber, entry.episodeCode, entry.sha256],
-      );
-      if (existing.rows[0]) {
-        return { subtitle: mapPgLocalSubtitleRow(existing.rows[0]), deduplicated: true };
-      }
+      await client.query("COMMIT");
+      return { subtitle: mapPgLocalSubtitleRow(inserted.rows[0]!), deduplicated: false };
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
     }
-    throw new Error("LOCAL_SUBTITLE_UPSERT_RACE: failed to insert or read deduplicated local subtitle");
   }
 
   async listLocalSubtitles(input: {
@@ -2036,10 +2061,18 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     }
     const result = await this.pool.query<PgLocalSubtitleRow>(
       "SELECT id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at " +
-        `FROM local_subtitles WHERE ${clauses.join(" AND ")} ORDER BY season_number ASC, episode_code ASC, created_at ASC, id ASC`,
+        `FROM local_subtitles WHERE ${clauses.join(" AND ")}`,
       params,
     );
-    return result.rows.map((row) => mapPgLocalSubtitleRow(row));
+    return result.rows
+      .map((row) => mapPgLocalSubtitleRow(row))
+      .sort(
+        (a, b) =>
+          a.seasonNumber - b.seasonNumber ||
+          compareEpisodeCodes(a.episodeCode, b.episodeCode) ||
+          a.createdAt.localeCompare(b.createdAt) ||
+          a.id.localeCompare(b.id),
+      );
   }
 
   async getLocalSubtitleById(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {

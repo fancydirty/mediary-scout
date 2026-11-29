@@ -47,38 +47,64 @@ export function parseSubtitleMediaType(raw: unknown): MediaType | null {
 }
 
 export function parsePositiveInt(raw: unknown): number | null {
-  const n = typeof raw === "number" ? raw : Number(String(raw ?? "").trim());
+  const str = typeof raw === "number" ? String(raw) : String(raw ?? "").trim();
+  if (!/^\d+$/.test(str)) return null;
+  const n = Number(str);
   if (!Number.isSafeInteger(n) || n <= 0) return null;
   return n;
 }
 
-export function parseAllowedSeasons(raw: unknown): number[] | undefined {
+/** Parse a season number (0 for movies/specials, >=1 for regular seasons). */
+export function parseSeasonNumber(raw: unknown): number | null {
+  const str = typeof raw === "number" ? String(raw) : String(raw ?? "").trim();
+  if (!/^\d+$/.test(str)) return null;
+  const n = Number(str);
+  if (!Number.isSafeInteger(n) || n < 0) return null;
+  return n;
+}
+
+export function parseAllowedSeasons(
+  raw: unknown,
+): { ok: true; value: number[] | undefined } | { ok: false } {
+  if (raw === undefined || raw === null) return { ok: true, value: undefined };
   if (Array.isArray(raw)) {
-    const nums = raw.map((v) => parsePositiveInt(v)).filter((v): v is number => v !== null);
-    return nums.length > 0 ? [...new Set(nums)].sort((a, b) => a - b) : undefined;
+    if (raw.length === 0) return { ok: true, value: undefined };
+    const nums = raw.map((v) => parseSeasonNumber(v));
+    if (nums.some((v) => v === null)) return { ok: false };
+    return { ok: true, value: [...new Set(nums as number[])].sort((a, b) => a - b) };
   }
-  if (typeof raw === "string" && raw.trim()) {
-    const nums = raw
-      .split(",")
-      .map((s) => parsePositiveInt(s))
-      .filter((v): v is number => v !== null);
-    return nums.length > 0 ? [...new Set(nums)].sort((a, b) => a - b) : undefined;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return { ok: true, value: undefined };
+    const parts = trimmed.split(",").map((s) => s.trim());
+    const nums = parts.map((s) => parseSeasonNumber(s));
+    if (nums.some((v) => v === null)) return { ok: false };
+    return { ok: true, value: [...new Set(nums as number[])].sort((a, b) => a - b) };
   }
-  return undefined;
+  return { ok: false };
 }
 
 function isSameOriginMutation(request: NextRequest): boolean {
   const fetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
-  if (fetchSite === "cross-site") {
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
     return false;
   }
+  const expected = resolveRequestOriginOrNull(request.headers)?.replace(/\/+$/, "").toLowerCase();
   const reqOrigin = request.headers.get("origin")?.trim();
   if (reqOrigin) {
-    const expected = resolveRequestOriginOrNull(request.headers);
     if (!expected) return false;
-    return reqOrigin.replace(/\/+$/, "").toLowerCase() === expected.replace(/\/+$/, "").toLowerCase();
+    return reqOrigin.replace(/\/+$/, "").toLowerCase() === expected;
   }
-  return true;
+  const referer = request.headers.get("referer")?.trim();
+  if (referer && expected) {
+    try {
+      return new URL(referer).origin.toLowerCase() === expected;
+    } catch {
+      return false;
+    }
+  }
+  // Fail closed when neither Origin nor Referer proves same-origin (require explicit same-origin Fetch Metadata).
+  return fetchSite === "same-origin";
 }
 
 export async function requireSubtitleApiAuth(

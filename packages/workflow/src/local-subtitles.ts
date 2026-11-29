@@ -190,6 +190,26 @@ export interface ExtractedSubtitleEntry {
   data: Buffer;
 }
 
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Buffer(buf: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.byteLength; i += 1) {
+    c = CRC32_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
 function decodeZipEntryName(rawName: Buffer, utf8Flag: boolean): string {
   if (utf8Flag) {
     return new TextDecoder("utf-8").decode(rawName);
@@ -241,6 +261,11 @@ export function extractSubtitlesFromZip(zipBytes: Buffer): ExtractedSubtitleEntr
   if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
     throw new Error("LOCAL_SUBTITLE_INVALID_ZIP: ZIP64 archives are not supported");
   }
+  if (totalEntries > MAX_ZIP_CENTRAL_ENTRIES) {
+    throw new Error(
+      `LOCAL_SUBTITLE_ZIP_TOO_MANY_ENTRIES: archive contains ${totalEntries} entries (max ${MAX_ZIP_CENTRAL_ENTRIES})`,
+    );
+  }
   if (cdOffset + cdSize > eocdOffset) {
     throw new Error("LOCAL_SUBTITLE_INVALID_ZIP: central directory out of bounds");
   }
@@ -248,14 +273,14 @@ export function extractSubtitlesFromZip(zipBytes: Buffer): ExtractedSubtitleEntr
   const out: ExtractedSubtitleEntry[] = [];
   let cursor = cdOffset;
   let totalExtractedBytes = 0;
-  const maxScan = Math.min(totalEntries, MAX_ZIP_CENTRAL_ENTRIES);
 
-  for (let i = 0; i < maxScan && cursor + 46 <= cdOffset + cdSize; i += 1) {
+  for (let i = 0; i < totalEntries && cursor + 46 <= cdOffset + cdSize; i += 1) {
     if (zipBytes.readUInt32LE(cursor) !== 0x02014b50) {
       throw new Error("LOCAL_SUBTITLE_INVALID_ZIP: corrupt central directory header");
     }
     const flags = zipBytes.readUInt16LE(cursor + 8);
     const method = zipBytes.readUInt16LE(cursor + 10);
+    const expectedCrc = zipBytes.readUInt32LE(cursor + 16);
     const compressedSize = zipBytes.readUInt32LE(cursor + 20);
     const uncompressedSize = zipBytes.readUInt32LE(cursor + 24);
     const nameLen = zipBytes.readUInt16LE(cursor + 28);
@@ -307,6 +332,11 @@ export function extractSubtitlesFromZip(zipBytes: Buffer): ExtractedSubtitleEntr
         data = zlib.inflateRawSync(compressedSlice, { maxOutputLength: maxEntryOut });
       }
     } catch {
+      continue;
+    }
+
+    // Verify extracted integrity against central-directory uncompressed size and CRC32.
+    if (data.byteLength !== uncompressedSize || crc32Buffer(data) !== expectedCrc) {
       continue;
     }
 
@@ -559,6 +589,26 @@ export async function saveLocalSubtitleFile(input: {
   }
   const normalized = normalizeSubtitlePayload(input.rawBytes, spec);
   const sha256 = createHash("sha256").update(normalized).digest("hex");
+  const rootDir = input.rootDir ?? resolveLocalSubtitlesRootDir();
+
+  async function ensureFilePresentOnDisk(storageKey: string): Promise<void> {
+    const existingPath = resolveLocalSubtitleFilePath(rootDir, storageKey);
+    try {
+      const info = await stat(existingPath);
+      if (info.isFile() && info.size > 0) return;
+    } catch {
+      // Missing on disk (e.g. volume recreated) → self-heal by rewriting atomically.
+    }
+    const repairTmp = `${existingPath}.${randomBytes(4).toString("hex")}.tmp`;
+    await mkdir(path.dirname(existingPath), { recursive: true });
+    await writeFile(repairTmp, normalized);
+    try {
+      await rename(repairTmp, existingPath);
+    } catch (err) {
+      await unlink(repairTmp).catch(() => undefined);
+      throw err;
+    }
+  }
 
   const existingForEp = await input.repository.listLocalSubtitles({
     accountId: input.accountId,
@@ -569,6 +619,7 @@ export async function saveLocalSubtitleFile(input: {
   });
   const duplicate = existingForEp.find((row) => row.sha256 === sha256);
   if (duplicate) {
+    await ensureFilePresentOnDisk(duplicate.storageKey);
     return { subtitle: duplicate, deduplicated: true };
   }
   if (existingForEp.length >= MAX_LOCAL_SUBTITLES_PER_EPISODE) {
@@ -577,7 +628,6 @@ export async function saveLocalSubtitleFile(input: {
     );
   }
 
-  const rootDir = input.rootDir ?? resolveLocalSubtitlesRootDir();
   const id = `lsub_${randomBytes(12).toString("hex")}`;
   const seasonSeg = input.mediaType === "movie" ? "movie" : `s${String(input.seasonNumber).padStart(2, "0")}`;
   const storageKey = `${accountDirHash(input.accountId)}/${input.mediaType}_${Math.trunc(input.tmdbId)}/${seasonSeg}/${id}.${spec.ext}`;
@@ -617,9 +667,12 @@ export async function saveLocalSubtitleFile(input: {
   };
 
   try {
-    const result = await input.repository.upsertLocalSubtitle(record);
+    const result = await input.repository.upsertLocalSubtitle(record, {
+      maxPerEpisode: MAX_LOCAL_SUBTITLES_PER_EPISODE,
+    });
     if (result.deduplicated) {
       await unlink(destPath).catch(() => undefined);
+      await ensureFilePresentOnDisk(result.subtitle.storageKey);
     }
     return result;
   } catch (err) {

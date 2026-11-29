@@ -852,7 +852,7 @@ async function TitleSubtitlesSection({
   const repository = getWorkflowRepository();
   const [rows, assrtToken] = await Promise.all([
     repository.listLocalSubtitles
-      ? repository.listLocalSubtitles({ accountId, tmdbId, mediaType })
+      ? repository.listLocalSubtitles({ accountId, tmdbId, mediaType }).catch(() => [])
       : Promise.resolve([]),
     getAssrtToken(getAccountScopedSettings(accountId)).catch(() => undefined),
   ]);

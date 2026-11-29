@@ -533,8 +533,12 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     accountId: string,
     filter?: { tmdbId?: number; mediaType?: MediaType },
   ): Promise<PlaybackProgress[]>;
-  /** Persist a local-volume external subtitle row, deduplicated by `(accountId, tmdbId, mediaType, seasonNumber, episodeCode, sha256)`. */
-  upsertLocalSubtitle?(entry: LocalSubtitle): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }>;
+  /** Persist a local-volume external subtitle row, deduplicated by `(accountId, tmdbId, mediaType, seasonNumber, episodeCode, sha256)`.
+   *  When `options.maxPerEpisode` is provided, rejects inserts that would exceed the per-episode cap atomically. */
+  upsertLocalSubtitle?(
+    entry: LocalSubtitle,
+    options?: { maxPerEpisode?: number },
+  ): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }>;
   /** List local-volume subtitles for an account + title, optionally narrowed to season and/or episode. */
   listLocalSubtitles?(input: {
     accountId: string;
@@ -1086,20 +1090,34 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       .map((entry) => ({ ...entry }));
   }
 
-  async upsertLocalSubtitle(entry: LocalSubtitle): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }> {
+  async upsertLocalSubtitle(
+    entry: LocalSubtitle,
+    options?: { maxPerEpisode?: number },
+  ): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }> {
     const tmdbId = Math.trunc(entry.tmdbId);
     const seasonNumber = Math.trunc(entry.seasonNumber);
+    let existingForEpisodeCount = 0;
     for (const existing of this.localSubtitles.values()) {
       if (
         existing.accountId === entry.accountId &&
         existing.tmdbId === tmdbId &&
         existing.mediaType === entry.mediaType &&
         existing.seasonNumber === seasonNumber &&
-        existing.episodeCode === entry.episodeCode &&
-        existing.sha256 === entry.sha256
+        existing.episodeCode === entry.episodeCode
       ) {
-        return { subtitle: { ...existing }, deduplicated: true };
+        existingForEpisodeCount += 1;
+        if (existing.sha256 === entry.sha256) {
+          return { subtitle: { ...existing }, deduplicated: true };
+        }
       }
+    }
+    if (this.localSubtitles.has(entry.id)) {
+      throw new Error(`LOCAL_SUBTITLE_DUPLICATE_ID: subtitle id ${entry.id} already exists`);
+    }
+    if (options?.maxPerEpisode !== undefined && existingForEpisodeCount >= options.maxPerEpisode) {
+      throw new Error(
+        `LOCAL_SUBTITLE_LIMIT_REACHED: ${entry.episodeCode} already has ${options.maxPerEpisode} local subtitles`,
+      );
     }
     const stored: LocalSubtitle = {
       ...entry,

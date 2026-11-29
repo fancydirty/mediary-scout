@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Search, Subtitles, Trash2, Upload } from "lucide-react";
 import type { AssrtCandidate, MediaType } from "@media-track/workflow";
 import type { LocalSubtitleClientItem } from "../lib/subtitle-api-auth";
@@ -58,14 +58,23 @@ function LocalSubtitlesPanelInner({
 
   const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mutationBusyRef = useRef(false);
 
+  const mutating = uploading || importingId !== null || deletingId !== null;
   const isMovie = mediaType === "movie";
   const singleSeason = seasons.length === 1 ? seasons[0] : undefined;
+
+  useEffect(() => {
+    if (!mutationBusyRef.current) {
+      setSubtitles(initialSubtitles);
+    }
+  }, [initialSubtitles]);
 
   async function handleFileChange(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = "";
-    if (!file) return;
+    if (!file || mutationBusyRef.current) return;
+    mutationBusyRef.current = true;
     setNotice(null);
     setUploading(true);
     try {
@@ -110,6 +119,7 @@ function LocalSubtitlesPanelInner({
     } catch {
       setNotice({ kind: "error", text: "网络异常，字幕上传失败" });
     } finally {
+      mutationBusyRef.current = false;
       setUploading(false);
     }
   }
@@ -137,6 +147,8 @@ function LocalSubtitlesPanelInner({
   }
 
   async function handleAssrtImport(candidateId: number) {
+    if (mutationBusyRef.current) return;
+    mutationBusyRef.current = true;
     setNotice(null);
     setImportingId(candidateId);
     try {
@@ -186,11 +198,14 @@ function LocalSubtitlesPanelInner({
     } catch {
       setNotice({ kind: "error", text: "网络异常，导入字幕失败" });
     } finally {
+      mutationBusyRef.current = false;
       setImportingId(null);
     }
   }
 
   async function handleDelete(id: string) {
+    if (mutationBusyRef.current) return;
+    mutationBusyRef.current = true;
     setNotice(null);
     setDeletingId(id);
     try {
@@ -204,6 +219,7 @@ function LocalSubtitlesPanelInner({
     } catch {
       setNotice({ kind: "error", text: "网络异常，删除失败" });
     } finally {
+      mutationBusyRef.current = false;
       setDeletingId(null);
     }
   }
@@ -231,7 +247,7 @@ function LocalSubtitlesPanelInner({
                 <select
                   value={targetEpisode}
                   onChange={(e) => setTargetEpisode(e.target.value)}
-                  disabled={uploading || importingId !== null}
+                  disabled={mutating}
                 >
                   <option value="auto">按文件名自动匹配（适合整季/压缩包）</option>
                   {episodes.map((code) => (
@@ -254,7 +270,7 @@ function LocalSubtitlesPanelInner({
               type="button"
               className="secondary-button local-subtitles-upload-btn"
               onClick={() => fileInputRef.current?.click()}
-              disabled={uploading}
+              disabled={mutating}
             >
               <Upload size={13} aria-hidden />
               {uploading ? "上传处理中…" : "上传字幕 / ZIP"}
@@ -307,7 +323,7 @@ function LocalSubtitlesPanelInner({
                       <button
                         type="button"
                         className="secondary-button local-subtitles-import-btn"
-                        disabled={importingId !== null}
+                        disabled={mutating}
                         onClick={() => handleAssrtImport(cand.id)}
                       >
                         {importingId === cand.id ? "导入中…" : "导入本地"}
@@ -338,7 +354,7 @@ function LocalSubtitlesPanelInner({
                     type="button"
                     className="local-subtitle-delete"
                     aria-label={`删除字幕 ${item.fileName}`}
-                    disabled={deletingId === item.id}
+                    disabled={mutating}
                     onClick={() => handleDelete(item.id)}
                   >
                     <Trash2 size={13} aria-hidden />

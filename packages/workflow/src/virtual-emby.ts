@@ -551,12 +551,13 @@ async function loadLocalSubtitlesForItem(
     seasonNumber: number;
     episodeCode: string;
   },
-): Promise<LocalSubtitle[]> {
-  if (!repo.listLocalSubtitles) return [];
+): Promise<{ ok: true; subtitles: LocalSubtitle[] } | { ok: false }> {
+  if (!repo.listLocalSubtitles) return { ok: true, subtitles: [] };
   try {
-    return await repo.listLocalSubtitles(input);
+    const subtitles = await repo.listLocalSubtitles(input);
+    return { ok: true, subtitles };
   } catch {
-    return [];
+    return { ok: false };
   }
 }
 
@@ -1992,7 +1993,7 @@ export async function handleVirtualEmbyRequest(
     const itemId = lower[0] === "users" ? segments[3]! : segments[1]!;
     const movie = catalog.movieById.get(itemId);
     if (movie) {
-      const localSubtitles = await loadLocalSubtitlesForItem(ctx.repository, {
+      const localResult = await loadLocalSubtitlesForItem(ctx.repository, {
         accountId: dtoCtx.accountId,
         tmdbId: movie.tmdbId,
         mediaType: "movie",
@@ -2003,13 +2004,13 @@ export async function handleVirtualEmbyRequest(
         movie.copies,
         { kind: "movie" },
         ctx.listDirectoryTree,
-        localSubtitles,
+        localResult.ok ? localResult.subtitles : [],
       );
       return { kind: "json", status: 200, body: buildMovieDto(movie, dtoCtx, metadata) };
     }
     const episode = catalog.episodeById.get(itemId);
     if (episode) {
-      const localSubtitles = await loadLocalSubtitlesForItem(ctx.repository, {
+      const localResult = await loadLocalSubtitlesForItem(ctx.repository, {
         accountId: dtoCtx.accountId,
         tmdbId: episode.tmdbId,
         mediaType: episode.mediaType,
@@ -2020,7 +2021,7 @@ export async function handleVirtualEmbyRequest(
         episode.copies,
         { kind: "episode", seasonNumber: episode.seasonNumber, episodeCode: episode.episodeCode },
         ctx.listDirectoryTree,
-        localSubtitles,
+        localResult.ok ? localResult.subtitles : [],
       );
       return { kind: "json", status: 200, body: buildEpisodeDto(episode, dtoCtx, metadata) };
     }
@@ -2335,7 +2336,7 @@ async function handlePlaybackInfo(
     return { kind: "json", status: 404, body: { error: `Playable item not found: ${itemId}` } };
   }
   const durationTicks = movie?.progress?.durationTicks ?? episode?.progress?.durationTicks ?? 0;
-  const localSubtitles = await loadLocalSubtitlesForItem(
+  const localResult = await loadLocalSubtitlesForItem(
     repository,
     movie
       ? {
@@ -2359,7 +2360,7 @@ async function handlePlaybackInfo(
       ? { kind: "movie" }
       : { kind: "episode", seasonNumber: episode!.seasonNumber, episodeCode: episode!.episodeCode },
     listDirectoryTree,
-    localSubtitles,
+    localResult.ok ? localResult.subtitles : [],
   );
   return {
     kind: "json",
@@ -2424,7 +2425,7 @@ async function handleSubtitleStream(input: {
     };
   }
 
-  const localSubtitles = await loadLocalSubtitlesForItem(
+  const localResult = await loadLocalSubtitlesForItem(
     input.ctx.repository,
     ref.kind === "movie"
       ? {
@@ -2442,11 +2443,30 @@ async function handleSubtitleStream(input: {
           episodeCode: copy.episodeCode,
         },
   );
+  if (!localResult.ok) {
+    return {
+      kind: "json",
+      status: 503,
+      body: { error: "External subtitle temporarily unavailable" },
+    };
+  }
+  const localSubtitles = localResult.subtitles;
 
   // Fast-path: direct local persistent-volume subtitle lookup (0 cloud drive API calls).
   if (input.subFileId && input.subFileId.startsWith(LOCAL_SUBTITLE_FILE_ID_PREFIX)) {
-    const localId = input.subFileId.slice(LOCAL_SUBTITLE_FILE_ID_PREFIX.length);
-    const matchedLocal = localSubtitles.find((s) => s.id === localId);
+    const localMerged = mergeExternalSubtitles({ localSubtitles, driveSubtitles: [] });
+    const localOnlyTrack = localMerged.find((s) => s.fileId === input.subFileId);
+    if (!localOnlyTrack || !localOnlyTrack.localSubtitleId) {
+      return { kind: "json", status: 404, body: { error: `Subtitle track #${subtitleIndex} not found` } };
+    }
+    if (
+      subtitleIndex < localOnlyTrack.index ||
+      subtitleIndex > 24 ||
+      (!input.ctx.listDirectoryTree && subtitleIndex !== localOnlyTrack.index)
+    ) {
+      return { kind: "json", status: 404, body: { error: `Subtitle track #${subtitleIndex} not found` } };
+    }
+    const matchedLocal = localSubtitles.find((s) => s.id === localOnlyTrack.localSubtitleId);
     if (!matchedLocal) {
       return { kind: "json", status: 404, body: { error: `Subtitle track #${subtitleIndex} not found` } };
     }
@@ -2464,8 +2484,9 @@ async function handleSubtitleStream(input: {
     };
   }
 
-  // Resolve cloud drive sibling subtitles (required for drive-side tracks; best-effort
-  // when local tracks exist and caller requested purely by numeric index).
+  // Resolve cloud drive sibling subtitles. If the drive directory listing fails or
+  // returns null, fail explicitly (502/503) rather than resolving an index against a
+  // partial local-only list that could silently shift tracks.
   let driveSubtitles: DiscoveredExternalSubtitle[] = [];
   let driveListUnavailable: 502 | 503 | null = null;
   if (input.ctx.listDirectoryTree && copy.directoryId && copy.storage.status === "active") {
@@ -2498,7 +2519,7 @@ async function handleSubtitleStream(input: {
     return { kind: "json", status: 404, body: { error: "External subtitle unavailable" } };
   }
 
-  if (driveListUnavailable !== null && (Boolean(input.subFileId) || localSubtitles.length === 0)) {
+  if (driveListUnavailable !== null) {
     return {
       kind: "json",
       status: driveListUnavailable,
@@ -2516,13 +2537,6 @@ async function handleSubtitleStream(input: {
     ? merged.find((s) => s.fileId === input.subFileId && s.index === subtitleIndex)
     : merged.find((s) => s.index === subtitleIndex);
   if (!sub) {
-    if (driveListUnavailable !== null) {
-      return {
-        kind: "json",
-        status: driveListUnavailable,
-        body: { error: "External subtitle temporarily unavailable" },
-      };
-    }
     return { kind: "json", status: 404, body: { error: `Subtitle track #${subtitleIndex} not found` } };
   }
   if (input.requestedFormat) {

@@ -987,5 +987,55 @@ describe("Virtual Emby Server", () => {
       ctx,
     );
     expect(indexOnly.kind).toBe("local-subtitle");
+
+    // 5. Out-of-range subtitleIndex on local subFileId fast-path returns 404.
+    const outOfRange = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_550/${encodeURIComponent(quarkMsId)}/Subtitles/25/0/Stream.ass`, {
+        token: ownerToken,
+        query: { subFileId: "local:lsub_111122223333444455556666" },
+      }),
+      ctx,
+    );
+    expect(statusOf(outOfRange)).toBe(404);
+
+    // 6. Drive listing failure on index-only request returns 502 (never silently shifts indexes).
+    const pan115MsId = encodeEmbyMediaSourceId("cs_115", "f_115_fc");
+    const brokenDriveCtx: VirtualEmbyContext = {
+      ...ctx,
+      listDirectoryTree: async () => {
+        throw new Error("drive temporary error");
+      },
+    };
+    const indexWhileDriveDown = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_550/${encodeURIComponent(pan115MsId)}/Subtitles/1/0/Stream.ass`, {
+        token: ownerToken,
+      }),
+      brokenDriveCtx,
+    );
+    expect(statusOf(indexWhileDriveDown)).toBe(502);
+
+    // 7. DB failure on listLocalSubtitles returns 503 on subtitle stream (never shifts indexes),
+    // while PlaybackInfo gracefully falls back to drive tracks.
+    const failingRepo = Object.create(repo) as InMemoryWorkflowRepository;
+    failingRepo.listLocalSubtitles = async () => {
+      throw new Error("db unreachable");
+    };
+    const brokenDbCtx: VirtualEmbyContext = {
+      ...ctx,
+      repository: failingRepo,
+    };
+    const streamWhileDbDown = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_550/${encodeURIComponent(quarkMsId)}/Subtitles/1/0/Stream.ass`, {
+        token: ownerToken,
+        query: { subFileId: "local:lsub_111122223333444455556666" },
+      }),
+      brokenDbCtx,
+    );
+    expect(statusOf(streamWhileDbDown)).toBe(503);
+    const pbWhileDbDown = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      brokenDbCtx,
+    );
+    expect(statusOf(pbWhileDbDown)).toBe(200);
   });
 });

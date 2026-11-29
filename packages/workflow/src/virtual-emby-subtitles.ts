@@ -521,30 +521,8 @@ export function discoverCopyDirectoryMetadata(input: {
   });
 
   const capped = matched.slice(0, MAX_SUBTITLES_PER_MEDIA_SOURCE);
-
-  // Disambiguate duplicate DisplayTitles (e.g. two Chinese ASS tracks in the same folder).
-  const baseLabels = capped.map((c) => {
-    const extUpper = c.spec.ext.toUpperCase();
-    const forcedSuffix = c.lang.isForced ? " · 强制" : "";
-    return `${c.lang.title}${forcedSuffix} (${extUpper})`;
-  });
-  const labelTotals = new Map<string, number>();
-  for (const label of baseLabels) {
-    labelTotals.set(label, (labelTotals.get(label) ?? 0) + 1);
-  }
-  const labelSeen = new Map<string, number>();
-
-  const subtitles: DiscoveredExternalSubtitle[] = capped.map((c, idx) => {
-    const baseLabel = baseLabels[idx]!;
-    const count = (labelSeen.get(baseLabel) ?? 0) + 1;
-    labelSeen.set(baseLabel, count);
-    const displayTitle =
-      (labelTotals.get(baseLabel) ?? 0) > 1 ? `${baseLabel} #${count}` : baseLabel;
-    const isDefault =
-      idx === 0 && (c.lang.language === "chi" || (capped.length === 1 && c.spec.isText));
-
-    return {
-      index: idx + 1,
+  const subtitles = finalizeSubtitleTracks(
+    capped.map((c) => ({
       fileId: c.file.providerFileId,
       fileName: c.fileName,
       path: c.file.path,
@@ -555,15 +533,79 @@ export function discoverCopyDirectoryMetadata(input: {
       contentType: c.spec.contentType,
       language: c.lang.language,
       title: c.lang.title,
-      displayTitle,
-      isDefault,
       isForced: c.lang.isForced,
       isHearingImpaired: c.lang.isHearingImpaired,
-      source: "drive",
-    };
-  });
+      source: "drive" as const,
+    })),
+  );
 
   return { container, videoFileName, subtitles };
+}
+
+interface UnfinalizedSubtitleTrack {
+  fileId: string;
+  fileName: string;
+  path: string;
+  sizeBytes: number;
+  codec: VirtualEmbySubtitleCodec;
+  ext: SubtitleFormatSpec["ext"];
+  isText: boolean;
+  contentType: string;
+  language: string;
+  title: string;
+  isForced: boolean;
+  isHearingImpaired: boolean;
+  source: "local" | "drive";
+  localSubtitleId?: string;
+}
+
+/** Shared finalization for both drive-only discovery and local+drive merges:
+ *  caps at `MAX_SUBTITLES_PER_MEDIA_SOURCE`, disambiguates duplicate DisplayTitles
+ *  (`#1`, `#2`), assigns contiguous 1-based Emby stream indices, and marks at most
+ *  one default track. */
+function finalizeSubtitleTracks(
+  sortedTracks: readonly UnfinalizedSubtitleTrack[],
+): DiscoveredExternalSubtitle[] {
+  const capped = sortedTracks.slice(0, MAX_SUBTITLES_PER_MEDIA_SOURCE);
+  const baseLabels = capped.map((c) => {
+    const extUpper = c.ext.toUpperCase();
+    const forcedSuffix = c.isForced ? " · 强制" : "";
+    return `${c.title}${forcedSuffix} (${extUpper})`;
+  });
+  const labelTotals = new Map<string, number>();
+  for (const label of baseLabels) {
+    labelTotals.set(label, (labelTotals.get(label) ?? 0) + 1);
+  }
+  const labelSeen = new Map<string, number>();
+
+  return capped.map((c, idx) => {
+    const baseLabel = baseLabels[idx]!;
+    const count = (labelSeen.get(baseLabel) ?? 0) + 1;
+    labelSeen.set(baseLabel, count);
+    const displayTitle =
+      (labelTotals.get(baseLabel) ?? 0) > 1 ? `${baseLabel} #${count}` : baseLabel;
+    const isDefault =
+      idx === 0 && (c.language === "chi" || (capped.length === 1 && c.isText));
+    return {
+      index: idx + 1,
+      fileId: c.fileId,
+      fileName: c.fileName,
+      path: c.path,
+      sizeBytes: c.sizeBytes,
+      codec: c.codec,
+      ext: c.ext,
+      isText: c.isText,
+      contentType: c.contentType,
+      language: c.language,
+      title: c.title,
+      displayTitle,
+      isDefault,
+      isForced: c.isForced,
+      isHearingImpaired: c.isHearingImpaired,
+      source: c.source,
+      ...(c.localSubtitleId ? { localSubtitleId: c.localSubtitleId } : {}),
+    };
+  });
 }
 
 function rankForSubtitleLabel(language: string, title: string, fileName: string): number {
@@ -677,28 +719,8 @@ export function mergeExternalSubtitles(input: {
     return a.fileId.localeCompare(b.fileId);
   });
 
-  const capped = items.slice(0, MAX_SUBTITLES_PER_MEDIA_SOURCE);
-  const baseLabels = capped.map((c) => {
-    const extUpper = c.ext.toUpperCase();
-    const forcedSuffix = c.isForced ? " · 强制" : "";
-    return `${c.title}${forcedSuffix} (${extUpper})`;
-  });
-  const labelTotals = new Map<string, number>();
-  for (const label of baseLabels) {
-    labelTotals.set(label, (labelTotals.get(label) ?? 0) + 1);
-  }
-  const labelSeen = new Map<string, number>();
-
-  return capped.map((c, idx) => {
-    const baseLabel = baseLabels[idx]!;
-    const count = (labelSeen.get(baseLabel) ?? 0) + 1;
-    labelSeen.set(baseLabel, count);
-    const displayTitle =
-      (labelTotals.get(baseLabel) ?? 0) > 1 ? `${baseLabel} #${count}` : baseLabel;
-    const isDefault =
-      idx === 0 && (c.language === "chi" || (capped.length === 1 && c.isText));
-    return {
-      index: idx + 1,
+  return finalizeSubtitleTracks(
+    items.map((c) => ({
       fileId: c.fileId,
       fileName: c.fileName,
       path: c.path,
@@ -709,14 +731,12 @@ export function mergeExternalSubtitles(input: {
       contentType: c.contentType,
       language: c.language,
       title: c.title,
-      displayTitle,
-      isDefault,
       isForced: c.isForced,
       isHearingImpaired: c.isHearingImpaired,
-      source: c.isLocal ? "local" : "drive",
+      source: c.isLocal ? ("local" as const) : ("drive" as const),
       ...(c.localSubtitleId ? { localSubtitleId: c.localSubtitleId } : {}),
-    };
-  });
+    })),
+  );
 }
 
 // ── Singleflight Bounded Directory Tree Cache ────────────────────────────────
