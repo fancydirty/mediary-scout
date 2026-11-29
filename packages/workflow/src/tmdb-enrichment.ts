@@ -49,19 +49,29 @@ export function isTmdbSeriesStatusEnded(rawStatus: string | undefined): boolean 
   return status === "ended" || status === "canceled";
 }
 
+function isSeasonRecordActivelyAiring(record: TmdbEnrichmentRecord | TmdbEnrichmentMeta, nowMs: number): boolean {
+  if (record.tmdbKind !== "tv" || record.seasonNumber <= 0) return false;
+  if (!("seasonData" in record) || !record.seasonData) return false;
+  const { episodes } = record.seasonData;
+  if (episodes.length === 0) return false;
+  for (const ep of episodes) {
+    if (!ep.airDate) return true;
+    const ms = Date.parse(ep.airDate);
+    if (!Number.isFinite(ms)) return true;
+    // Any future episode or episode aired within the last 30 days means the season is still active.
+    if (ms > nowMs || nowMs - ms < TMDB_SEASON_SETTLED_AIR_AGE_MS) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isSeasonRecordSettled(record: TmdbEnrichmentRecord | TmdbEnrichmentMeta, nowMs: number): boolean {
   if (record.tmdbKind !== "tv" || record.seasonNumber <= 0) return false;
   if (!("seasonData" in record) || !record.seasonData) return false;
   const { episodes, airDate } = record.seasonData;
   if (episodes.length > 0) {
-    let latestAirMs = 0;
-    for (const ep of episodes) {
-      if (!ep.airDate) return false;
-      const ms = Date.parse(ep.airDate);
-      if (!Number.isFinite(ms) || ms > nowMs) return false;
-      if (ms > latestAirMs) latestAirMs = ms;
-    }
-    return latestAirMs > 0 && nowMs - latestAirMs >= TMDB_SEASON_SETTLED_AIR_AGE_MS;
+    return !isSeasonRecordActivelyAiring(record, nowMs);
   }
   if (airDate) {
     const ms = Date.parse(airDate);
@@ -73,7 +83,8 @@ function isSeasonRecordSettled(record: TmdbEnrichmentRecord | TmdbEnrichmentMeta
 }
 
 export interface TmdbEnrichmentFreshnessOptions {
-  /** True when the tracked season is completed or its parent series has ended/canceled. */
+  /** True when the tracked season is completed or its parent series has ended/canceled.
+   *  Never overrides concrete episode air-date evidence in `seasonData` that the season is still airing. */
   seasonSettled?: boolean;
 }
 
@@ -96,7 +107,8 @@ export function isTmdbEnrichmentFresh(
     const ttl = isTmdbSeriesStatusEnded(rawStatus) ? TMDB_ENDED_TV_ENRICHMENT_TTL_MS : TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS;
     return ageMs < ttl;
   }
-  const settled = Boolean(options?.seasonSettled) || isSeasonRecordSettled(record, nowMs);
+  const activelyAiring = isSeasonRecordActivelyAiring(record, nowMs);
+  const settled = !activelyAiring && (Boolean(options?.seasonSettled) || isSeasonRecordSettled(record, nowMs));
   return ageMs < (settled ? TMDB_ENDED_TV_ENRICHMENT_TTL_MS : TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS);
 }
 

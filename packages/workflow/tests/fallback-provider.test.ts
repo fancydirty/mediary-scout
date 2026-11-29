@@ -113,7 +113,7 @@ describe("FallbackResourceProvider", () => {
     expect(snapshot.sourceHealth?.status).toBe("degraded");
   });
 
-  it("rescues empty primary from secondary when fallbackOnEmpty is enabled (without false degraded alert)", async () => {
+  it("rescues empty primary from secondary when fallbackOnEmpty is enabled and preserves degraded provenance", async () => {
     const emptyPrimary: ResourceProvider = {
       search: async () => snapshotWith({ id: "local-empty", candidates: [] }),
     };
@@ -127,7 +127,8 @@ describe("FallbackResourceProvider", () => {
       const snapshot = await provider.search({ keyword: "奥本海默" });
       expect(snapshot.id).toBe("official");
       expect(snapshot.candidates).toHaveLength(1);
-      expect(snapshot.sourceHealth?.status ?? "healthy").toBe("healthy");
+      expect(snapshot.sourceHealth?.status).toBe("degraded");
+      expect(snapshot.sourceHealth?.unhealthySources).toEqual(["local"]);
       expect(warn).toHaveBeenCalled();
 
       // When secondary is also empty or fails, returns primary's clean empty snapshot.

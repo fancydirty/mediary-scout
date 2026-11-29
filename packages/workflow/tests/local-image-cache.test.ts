@@ -180,5 +180,23 @@ describe("LocalTmdbImageCache", () => {
     const callsAfterFirst = calls;
     expect((await cache.getOrFetch("w342", "missing.jpg")).kind).toBe("not_found");
     expect(calls).toBe(callsAfterFirst);
+
+    // Direct 404 + proxy transient failure must return upstream_error WITHOUT negative-caching 404.
+    let attempt = 0;
+    const mixedFetch = vi.fn(async (url: string | URL | Request) => {
+      attempt += 1;
+      const u = String(url);
+      if (u.startsWith("https://image.tmdb.org/")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      if (attempt <= 2) {
+        return new Response("Bad Gateway", { status: 502 });
+      }
+      return new Response(new Uint8Array(JPEG_BYTES), { status: 200 });
+    }) as unknown as typeof fetch;
+    const cache2 = new LocalTmdbImageCache({ rootDir, fetchFn: mixedFetch });
+    expect((await cache2.getOrFetch("w342", "flaky_proxy.jpg")).kind).toBe("upstream_error");
+    const recovered = await cache2.getOrFetch("w342", "flaky_proxy.jpg");
+    expect(recovered.kind).toBe("ok");
   });
 });

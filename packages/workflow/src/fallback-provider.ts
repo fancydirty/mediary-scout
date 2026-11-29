@@ -49,7 +49,13 @@ export class FallbackResourceProvider implements ResourceProvider {
           console.warn(
             `[fallback] primary empty rescued source=${this.primary.name} rescuedBy=${this.secondary.name} count=${secondary.snapshot.candidates.length} keyword=${input.keyword} workflowRunId=${input.workflowRunId ?? "adhoc"}`,
           );
-          return secondary.snapshot;
+          return {
+            ...secondary.snapshot,
+            sourceHealth: mergeSourceHealth([
+              { status: "degraded", source: this.primary.name },
+              { status: "healthy", source: this.secondary.name },
+            ]),
+          };
         }
       }
       return primary.snapshot;

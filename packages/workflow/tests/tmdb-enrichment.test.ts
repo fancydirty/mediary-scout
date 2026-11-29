@@ -580,7 +580,7 @@ describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progres
       ),
     ).toBe(true);
 
-    // 2. Actively airing season (recent episode) refreshes after 72h, while seasonSettled=true keeps it fresh.
+    // 2. Actively airing season refreshes after 72h; concrete future/recent episode air dates override seasonSettled=true!
     const airingSeasonMeta = {
       tmdbKind: "tv" as const,
       tmdbId: 9999,
@@ -589,6 +589,28 @@ describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progres
     };
     expect(isTmdbEnrichmentFresh(airingSeasonMeta, nowMs)).toBe(false);
     expect(isTmdbEnrichmentFresh(airingSeasonMeta, nowMs, { seasonSettled: true })).toBe(true);
+    expect(
+      isTmdbEnrichmentFresh(
+        {
+          tmdbKind: "tv",
+          tmdbId: 9999,
+          seasonNumber: 1,
+          seasonData: {
+            seasonNumber: 1,
+            name: "Season 1",
+            overview: "",
+            airDate: "2026-11-01",
+            posterPath: null,
+            episodes: [
+              { episodeNumber: 1, name: "Ep1", overview: "", airDate: "2026-12-05", runtimeMinutes: 45, stillPath: null, voteAverage: null },
+            ],
+          },
+          fetchedAt: tenDaysAgo,
+        },
+        nowMs,
+        { seasonSettled: true },
+      ),
+    ).toBe(false);
 
     // 3. warmLibraryTmdbEnrichment skips a 10-day-old completed tracked season (0 TMDB calls!).
     const repo = new InMemoryWorkflowRepository();

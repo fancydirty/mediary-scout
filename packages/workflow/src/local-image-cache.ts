@@ -399,7 +399,6 @@ export class LocalTmdbImageCache {
         // Direct-first: users with overseas network or local proxy hit TMDB CDN directly
         // with 0 hits on the author-hosted Worker.
         const currentNow = this.now();
-        let directConfirmedNotFound = false;
         if (currentNow >= this.directCooldownUntilMs) {
           const directUrl = `${TMDB_DIRECT_IMAGE_BASE_URL}/${size}/${fileName}`;
           const directRes = await this.fetchFromUrl(directUrl, this.directTimeoutMs);
@@ -408,9 +407,7 @@ export class LocalTmdbImageCache {
             await this.persistToDisk(filePath, directRes.data);
             return { kind: "ok", data: directRes.data, contentType: directRes.contentType, source: "direct" };
           }
-          if (directRes.kind === "not_found") {
-            directConfirmedNotFound = true;
-          } else {
+          if (directRes.kind !== "not_found") {
             // Timeout, reset, or ISP hijack page → enter cooldown so mainland users skip
             // waiting 1.8s on every subsequent cold poster.
             this.directCooldownUntilMs = this.now() + this.directCooldownMs;
@@ -425,7 +422,7 @@ export class LocalTmdbImageCache {
           await this.persistToDisk(filePath, proxyRes.data);
           return { kind: "ok", data: proxyRes.data, contentType: proxyRes.contentType, source: "proxy" };
         }
-        if (proxyRes.kind === "not_found" || directConfirmedNotFound) {
+        if (proxyRes.kind === "not_found") {
           this.recordNotFound(key, this.now());
           return { kind: "not_found" };
         }
