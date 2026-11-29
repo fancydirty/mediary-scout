@@ -615,6 +615,44 @@ export interface LocalSubtitle {
   createdAt: string;
 }
 
+export type MuseChannel = "web" | "telegram" | "wechat";
+
+/** One persisted turn in an account's single continuous Muse main timeline. */
+export interface MuseMessageRecord {
+  id: string;
+  accountId: string;
+  role: "user" | "assistant";
+  /** JSON-encoded array of AI SDK v6 UIMessage parts (text, tool invocations, outputs). */
+  partsJson: string;
+  channel: MuseChannel;
+  createdAt: string;
+}
+
+export type MuseSpaceKind = "tonight" | "schedule" | "health" | "custom";
+
+/** A declarative living Space composed strictly from pre-built UI blocks + filter rules. */
+export interface MuseSpaceRecord {
+  id: string;
+  accountId: string;
+  slug: string;
+  title: string;
+  kind: MuseSpaceKind;
+  /** Validated JSON recipe (filters + @json-render spec). */
+  specJson: string;
+  pinned: boolean;
+  status: "active" | "archived";
+  updatedAt: string;
+}
+
+/** Transparent, user-editable viewing taste / habit memory remembered by Muse. */
+export interface UserMemoryRecord {
+  id: string;
+  accountId: string;
+  key: string;
+  content: string;
+  updatedAt: string;
+}
+
 export type TmdbEnrichmentKind = "movie" | "tv";
 
 export interface TmdbEnrichedPerson {

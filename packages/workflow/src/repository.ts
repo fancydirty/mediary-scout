@@ -16,6 +16,8 @@ import {
   type LocalSubtitle,
   type MediaTitle,
   type MediaType,
+  type MuseMessageRecord,
+  type MuseSpaceRecord,
   type NotificationEvent,
   type PlaybackProgress,
   type ResourceSnapshot,
@@ -24,6 +26,7 @@ import {
   type TmdbEnrichmentRecord,
   type TrackedSeason,
   type TransferAttempt,
+  type UserMemoryRecord,
   type WorkflowKind,
   type WorkflowRun,
   type WorkflowRunProgress,
@@ -571,6 +574,24 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   ): Promise<TmdbEnrichmentMeta[]>;
   /** Upsert one persisted TMDB enrichment cache row keyed by `(tmdbKind, tmdbId, seasonNumber)`. */
   upsertTmdbEnrichment?(record: TmdbEnrichmentRecord): Promise<void>;
+  /** Append or replace one message in an account's single continuous Muse timeline. */
+  appendMuseMessage?(entry: MuseMessageRecord): Promise<void>;
+  /** List messages in chronological order (oldest → newest), capped to the most recent `limit`. */
+  listMuseMessages?(accountId: string, options?: { limit?: number }): Promise<MuseMessageRecord[]>;
+  /** Clear an account's Muse message timeline. */
+  clearMuseMessages?(accountId: string): Promise<void>;
+  /** Upsert a declarative living Space keyed by `(accountId, slug)`. */
+  upsertMuseSpace?(entry: MuseSpaceRecord): Promise<void>;
+  /** List all active/archived Spaces for an account. */
+  listMuseSpaces?(accountId: string): Promise<MuseSpaceRecord[]>;
+  /** Delete a custom Space by slug. */
+  deleteMuseSpace?(accountId: string, slug: string): Promise<void>;
+  /** Upsert one transparent viewing preference memory keyed by `(accountId, key)`. */
+  upsertUserMemory?(entry: UserMemoryRecord): Promise<void>;
+  /** List all user viewing memories for an account (newest updated first). */
+  listUserMemories?(accountId: string): Promise<UserMemoryRecord[]>;
+  /** Delete one user viewing memory by key. */
+  deleteUserMemory?(accountId: string, key: string): Promise<void>;
   // recordDeadLink + listDeadLinkKeys come from DeadLinkStore.
 }
 
@@ -602,6 +623,9 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   private readonly playbackProgress = new Map<string, PlaybackProgress>();
   private readonly localSubtitles = new Map<string, LocalSubtitle>();
   private readonly tmdbEnrichments = new Map<string, TmdbEnrichmentRecord>();
+  private readonly museMessages = new Map<string, MuseMessageRecord>();
+  private readonly museSpaces = new Map<string, MuseSpaceRecord>();
+  private readonly userMemories = new Map<string, UserMemoryRecord>();
 
   async getSetting(key: string): Promise<string | null> {
     return this.settings.get(key) ?? null;
@@ -1254,6 +1278,54 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
             fetchedAt: record.fetchedAt,
           });
     this.tmdbEnrichments.set(tmdbEnrichmentKey(normalized), normalized);
+  }
+
+  async appendMuseMessage(entry: MuseMessageRecord): Promise<void> {
+    this.museMessages.set(entry.id, { ...entry });
+  }
+
+  async listMuseMessages(accountId: string, options?: { limit?: number }): Promise<MuseMessageRecord[]> {
+    const limit = Math.max(1, Math.min(200, Math.trunc(options?.limit ?? 60)));
+    const all = [...this.museMessages.values()]
+      .filter((m) => m.accountId === accountId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    return all.slice(-limit).map((m) => ({ ...m }));
+  }
+
+  async clearMuseMessages(accountId: string): Promise<void> {
+    for (const [id, msg] of this.museMessages.entries()) {
+      if (msg.accountId === accountId) this.museMessages.delete(id);
+    }
+  }
+
+  async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {
+    this.museSpaces.set(`${entry.accountId}::${entry.slug}`, { ...entry });
+  }
+
+  async listMuseSpaces(accountId: string): Promise<MuseSpaceRecord[]> {
+    return [...this.museSpaces.values()]
+      .filter((s) => s.accountId === accountId)
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt))
+      .map((s) => ({ ...s }));
+  }
+
+  async deleteMuseSpace(accountId: string, slug: string): Promise<void> {
+    this.museSpaces.delete(`${accountId}::${slug}`);
+  }
+
+  async upsertUserMemory(entry: UserMemoryRecord): Promise<void> {
+    this.userMemories.set(`${entry.accountId}::${entry.key}`, { ...entry });
+  }
+
+  async listUserMemories(accountId: string): Promise<UserMemoryRecord[]> {
+    return [...this.userMemories.values()]
+      .filter((m) => m.accountId === accountId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((m) => ({ ...m }));
+  }
+
+  async deleteUserMemory(accountId: string, key: string): Promise<void> {
+    this.userMemories.delete(`${accountId}::${key}`);
   }
 
   async obtainedEpisodesForSeason(

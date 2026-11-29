@@ -23,6 +23,10 @@ import {
   type LocalSubtitleSource,
   type MediaTitle,
   type MediaType,
+  type MuseChannel,
+  type MuseMessageRecord,
+  type MuseSpaceKind,
+  type MuseSpaceRecord,
   type NotificationEvent,
   type PlaybackProgress,
   type ResourceSnapshot,
@@ -31,6 +35,7 @@ import {
   type TmdbEnrichmentRecord,
   type TrackedSeason,
   type TransferAttempt,
+  type UserMemoryRecord,
   type WorkflowKind,
   type WorkflowRun,
   type WorkflowRunProgress,
@@ -346,6 +351,36 @@ const SCHEMA = `
     payload jsonb NOT NULL,
     fetched_at text NOT NULL,
     PRIMARY KEY (tmdb_kind, tmdb_id, season_number)
+  );
+  CREATE TABLE IF NOT EXISTS muse_messages (
+    id text PRIMARY KEY,
+    account_id text NOT NULL,
+    role text NOT NULL,
+    parts_json text NOT NULL,
+    channel text NOT NULL DEFAULT 'web',
+    created_at text NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS muse_messages_account_time
+    ON muse_messages (account_id, created_at ASC, id ASC);
+  CREATE TABLE IF NOT EXISTS muse_spaces (
+    id text PRIMARY KEY,
+    account_id text NOT NULL,
+    slug text NOT NULL,
+    title text NOT NULL,
+    kind text NOT NULL DEFAULT 'custom',
+    spec_json text NOT NULL,
+    pinned boolean NOT NULL DEFAULT false,
+    status text NOT NULL DEFAULT 'active',
+    updated_at text NOT NULL,
+    UNIQUE (account_id, slug)
+  );
+  CREATE TABLE IF NOT EXISTS user_memories (
+    id text PRIMARY KEY,
+    account_id text NOT NULL,
+    key text NOT NULL,
+    content text NOT NULL,
+    updated_at text NOT NULL,
+    UNIQUE (account_id, key)
   );
   ALTER TABLE tracked_seasons ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'acct_default';
   ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'acct_default';
@@ -2208,6 +2243,143 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         "payload = EXCLUDED.payload, fetched_at = EXCLUDED.fetched_at",
       [record.tmdbKind, Math.trunc(record.tmdbId), seasonNumber, json(payload), record.fetchedAt],
     );
+  }
+
+  async appendMuseMessage(entry: MuseMessageRecord): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query(
+      "INSERT INTO muse_messages (id, account_id, role, parts_json, channel, created_at) " +
+        "VALUES ($1, $2, $3, $4, $5, $6) " +
+        "ON CONFLICT (id) DO UPDATE SET parts_json = EXCLUDED.parts_json, channel = EXCLUDED.channel, created_at = EXCLUDED.created_at",
+      [entry.id, entry.accountId, entry.role, entry.partsJson, entry.channel, entry.createdAt],
+    );
+  }
+
+  async listMuseMessages(accountId: string, options?: { limit?: number }): Promise<MuseMessageRecord[]> {
+    await this.ensureSchema();
+    const limit = Math.max(1, Math.min(200, Math.trunc(options?.limit ?? 60)));
+    const result = await this.pool.query<{
+      id: string;
+      account_id: string;
+      role: string;
+      parts_json: string;
+      channel: string;
+      created_at: string;
+    }>(
+      "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
+        "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
+        "WHERE account_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2" +
+        ") sub ORDER BY created_at ASC, id ASC",
+      [accountId, limit],
+    );
+    return result.rows.map((row) => ({
+      id: String(row.id),
+      accountId: String(row.account_id),
+      role: row.role === "user" ? "user" : "assistant",
+      partsJson: String(row.parts_json),
+      channel: (row.channel === "telegram" || row.channel === "wechat" ? row.channel : "web") as MuseChannel,
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  async clearMuseMessages(accountId: string): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query("DELETE FROM muse_messages WHERE account_id = $1", [accountId]);
+  }
+
+  async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query(
+      "INSERT INTO muse_spaces (id, account_id, slug, title, kind, spec_json, pinned, status, updated_at) " +
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) " +
+        "ON CONFLICT (account_id, slug) DO UPDATE SET " +
+        "title = EXCLUDED.title, kind = EXCLUDED.kind, spec_json = EXCLUDED.spec_json, " +
+        "pinned = EXCLUDED.pinned, status = EXCLUDED.status, updated_at = EXCLUDED.updated_at",
+      [
+        entry.id,
+        entry.accountId,
+        entry.slug,
+        entry.title,
+        entry.kind,
+        entry.specJson,
+        Boolean(entry.pinned),
+        entry.status,
+        entry.updatedAt,
+      ],
+    );
+  }
+
+  async listMuseSpaces(accountId: string): Promise<MuseSpaceRecord[]> {
+    await this.ensureSchema();
+    const result = await this.pool.query<{
+      id: string;
+      account_id: string;
+      slug: string;
+      title: string;
+      kind: string;
+      spec_json: string;
+      pinned: boolean;
+      status: string;
+      updated_at: string;
+    }>(
+      "SELECT id, account_id, slug, title, kind, spec_json, pinned, status, updated_at " +
+        "FROM muse_spaces WHERE account_id = $1 ORDER BY pinned DESC, updated_at DESC",
+      [accountId],
+    );
+    return result.rows.map((row) => ({
+      id: String(row.id),
+      accountId: String(row.account_id),
+      slug: String(row.slug),
+      title: String(row.title),
+      kind: (row.kind === "tonight" || row.kind === "schedule" || row.kind === "health"
+        ? row.kind
+        : "custom") as MuseSpaceKind,
+      specJson: String(row.spec_json),
+      pinned: Boolean(row.pinned),
+      status: row.status === "archived" ? "archived" : "active",
+      updatedAt: String(row.updated_at),
+    }));
+  }
+
+  async deleteMuseSpace(accountId: string, slug: string): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query("DELETE FROM muse_spaces WHERE account_id = $1 AND slug = $2", [accountId, slug]);
+  }
+
+  async upsertUserMemory(entry: UserMemoryRecord): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query(
+      "INSERT INTO user_memories (id, account_id, key, content, updated_at) " +
+        "VALUES ($1, $2, $3, $4, $5) " +
+        "ON CONFLICT (account_id, key) DO UPDATE SET content = EXCLUDED.content, updated_at = EXCLUDED.updated_at",
+      [entry.id, entry.accountId, entry.key, entry.content, entry.updatedAt],
+    );
+  }
+
+  async listUserMemories(accountId: string): Promise<UserMemoryRecord[]> {
+    await this.ensureSchema();
+    const result = await this.pool.query<{
+      id: string;
+      account_id: string;
+      key: string;
+      content: string;
+      updated_at: string;
+    }>(
+      "SELECT id, account_id, key, content, updated_at FROM user_memories WHERE account_id = $1 ORDER BY updated_at DESC",
+      [accountId],
+    );
+    return result.rows.map((row) => ({
+      id: String(row.id),
+      accountId: String(row.account_id),
+      key: String(row.key),
+      content: String(row.content),
+      updatedAt: String(row.updated_at),
+    }));
+  }
+
+  async deleteUserMemory(accountId: string, key: string): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query("DELETE FROM user_memories WHERE account_id = $1 AND key = $2", [accountId, key]);
   }
 
   async obtainedEpisodesForSeason(
