@@ -1664,9 +1664,9 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     }
     if (candidates.length === 0) return 0;
 
-    // Every prunable record (`in_progress` / `done` / `released`) requires a unique per-claim
-    // UUID `token` in `value` (enforced by `parseDurableMuseToolCallSetting`), so a recreated
-    // row can never share `value` and this exact-value guard is immune to ABA deletion.
+    // Guard each deletion by exact `(account_id, key, value)`: `claimDurableToolCall` mints
+    // a fresh UUID v4 `token` per claim (validated by `isValidDurableToolCallToken`), so normal
+    // transitions produce distinct serialized values and never match an older scan candidate.
     const deleteStmt = this.db.prepare(
       "DELETE FROM account_settings WHERE account_id = ? AND key = ? AND value = ?",
     );

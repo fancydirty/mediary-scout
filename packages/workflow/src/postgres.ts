@@ -1556,8 +1556,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     }
     if (keys.length === 0) return 0;
 
-    // Single bounded batch DELETE guarded by BOTH MVCC tuple version identity (ctid + xmin)
-    // and exact value (which itself carries a unique per-claim UUID token), preventing ABA deletion.
+    // Single bounded batch DELETE guarded by PostgreSQL MVCC tuple identity `(ctid, xmin)`
+    // plus exact `(account_id, key, value)`, rejecting any concurrently replaced or recreated row.
     const del = await this.pool.query(
       "DELETE FROM account_settings AS a " +
         "USING unnest($2::tid[], $3::text[], $4::text[], $5::text[]) AS v(row_ctid, row_xmin, k, val) " +
