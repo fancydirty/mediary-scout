@@ -3256,8 +3256,11 @@ async function getWorkerStorageExecutor(
   // "115" is the legacy name for "real storage mode"; the actual brand now comes
   // from the resolved drive's provider, so a quark drive works under the same gate.
   if (adapter === "115") {
+    if (options?.strictId && !connectedStorageId) {
+      throw new Error("该任务未绑定有效网盘，已拒绝回落到默认网盘");
+    }
     const creds = await getAccountStorageCredentials(accountId, connectedStorageId, options);
-    if (connectedStorageId && options?.strictId && !creds) {
+    if (options?.strictId && !creds) {
       throw new Error("该任务所属网盘已解绑或不可用，无法执行跨盘操作");
     }
     if (creds) {
@@ -3324,11 +3327,14 @@ async function getWorkerStorageParents(
   anime: string;
   movies: string;
 }> {
+  if (process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115" && options?.strictId && !connectedStorageId) {
+    throw new Error("该任务未绑定有效网盘，无法安全解析目标目录");
+  }
   const creds =
     process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115"
       ? await getAccountStorageCredentials(accountId, connectedStorageId, options)
       : null;
-  if (process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115" && connectedStorageId && options?.strictId && !creds) {
+  if (process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115" && options?.strictId && !creds) {
     throw new Error("该任务所属网盘已解绑或不可用，无法解析目标目录");
   }
   return {
@@ -3618,17 +3624,15 @@ export async function importForeignWorkFiles(input: {
     }
 
     // Strictly derive target drive from server-trusted run metadata (NEVER client-supplied storageId).
+    // In live storage mode, fail closed for ANY run without a recorded `connectedStorageId` instead
+    // of guessing ownership from the current default drive or env CIDs.
     const targetStorageId = snapshot.connectedStorageId;
-    if (!targetStorageId) {
-      const registered = (await repository.listConnectedStorages(accountId)).filter((s) =>
-        isRegisteredStorageProvider(s.provider),
-      );
-      if (registered.length > 1) {
-        throw new Error("该历史任务未记录所属网盘，多盘环境下无法安全确定目标盘");
-      }
+    const isLiveStorage = (process.env.MEDIA_TRACK_STORAGE_ADAPTER ?? "fake") === "115";
+    if (!targetStorageId && isLiveStorage) {
+      throw new Error("该历史任务未记录所属网盘，实时网盘模式下为防跨盘误操作已拒绝入库");
     }
 
-    const strictOpts = targetStorageId ? { strictId: true } : undefined;
+    const strictOpts = isLiveStorage ? { strictId: true } : undefined;
     const parents = await getWorkerStorageParents(accountId, targetStorageId, strictOpts);
     return importForeignWorkAsMovie({
       storage: await getWorkerStorageExecutor(accountId, targetStorageId, strictOpts),

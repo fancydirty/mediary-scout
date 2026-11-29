@@ -300,6 +300,42 @@ function runMusePersistenceSuite(name: string, createRepo: () => MuseRepo) {
       expect(freshWon).toBe(true);
       expect((await repo.getMuseThread("acct_epoch"))?.summary).toBe("清空后的新摘要");
     });
+
+    it("compareAndUpdateMuseMessageParts conditionally patches partsJson only on exact match and owner", async () => {
+      const repo = createRepo();
+      const initialParts = JSON.stringify([
+        { type: "tool-acquireMovie", toolCallId: "tc_1", state: "approval-requested" },
+        { type: "tool-acquireMovie", toolCallId: "tc_2", state: "approval-requested" },
+      ]);
+      await repo.appendMuseMessage({
+        id: "msg_cas_1",
+        accountId: "acct_cas",
+        role: "assistant",
+        partsJson: initialParts,
+        channel: "web",
+        createdAt: "2026-11-30T11:00:00.000Z",
+      });
+
+      const updatedParts = JSON.stringify([
+        { type: "tool-acquireMovie", toolCallId: "tc_1", state: "output-available" },
+        { type: "tool-acquireMovie", toolCallId: "tc_2", state: "approval-requested" },
+      ]);
+
+      // Wrong account rejected
+      expect(
+        await repo.compareAndUpdateMuseMessageParts("acct_other", "msg_cas_1", initialParts, updatedParts),
+      ).toBe(false);
+      // Matching expectedPartsJson wins
+      expect(
+        await repo.compareAndUpdateMuseMessageParts("acct_cas", "msg_cas_1", initialParts, updatedParts),
+      ).toBe(true);
+      // Stale concurrent writer using old initialParts is rejected instead of clobbering!
+      expect(
+        await repo.compareAndUpdateMuseMessageParts("acct_cas", "msg_cas_1", initialParts, "[]"),
+      ).toBe(false);
+      const rows = await repo.listMuseMessages("acct_cas", { limit: 10 });
+      expect(rows[0]?.partsJson).toBe(updatedParts);
+    });
   });
 }
 

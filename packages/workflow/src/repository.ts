@@ -582,6 +582,17 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   upsertTmdbEnrichment?(record: TmdbEnrichmentRecord): Promise<void>;
   /** Append or replace one message in an account's single continuous Muse timeline. */
   appendMuseMessage?(entry: MuseMessageRecord): Promise<void>;
+  /**
+   * Conditionally update a Muse message's `partsJson` ONLY when the stored value still
+   * matches `expectedPartsJson` (scoped to `accountId` + `messageId`). Prevents concurrent
+   * confirm/tool updates on sibling parts from clobbering each other.
+   */
+  compareAndUpdateMuseMessageParts?(
+    accountId: string,
+    messageId: string,
+    expectedPartsJson: string,
+    nextPartsJson: string,
+  ): Promise<boolean>;
   /** List messages in chronological order (oldest → newest), supporting bidirectional cursor pagination. */
   listMuseMessages?(
     accountId: string,
@@ -1360,6 +1371,20 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       return;
     }
     this.museMessages.set(entry.id, { ...entry });
+  }
+
+  async compareAndUpdateMuseMessageParts(
+    accountId: string,
+    messageId: string,
+    expectedPartsJson: string,
+    nextPartsJson: string,
+  ): Promise<boolean> {
+    const existing = this.museMessages.get(messageId);
+    if (!existing || existing.accountId !== accountId || existing.partsJson !== expectedPartsJson) {
+      return false;
+    }
+    this.museMessages.set(messageId, { ...existing, partsJson: nextPartsJson });
+    return true;
   }
 
   async listMuseMessages(

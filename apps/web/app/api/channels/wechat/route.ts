@@ -154,6 +154,12 @@ export async function DELETE(request: NextRequest) {
   const accountId = accountOrErr;
 
   const repo = getWorkflowRepository();
+  if (!repo.setAccountSettingsBatch) {
+    return NextResponse.json(
+      { error: "当前存储不支持原子解绑微信通道配置，请升级存储后端" },
+      { status: 501 },
+    );
+  }
   const clearEntries: Array<{ key: string; value: string }> = [
     { key: CHANNEL_WX_CREDENTIALS_KEY, value: "" },
     { key: CHANNEL_WX_ENABLED_KEY, value: "0" },
@@ -163,17 +169,9 @@ export async function DELETE(request: NextRequest) {
     { key: CHANNEL_WX_STATUS_KEY, value: JSON.stringify({ state: "stopped" }) },
   ];
   // Strictly serialized with bind/toggle transitions: stops active poller BEFORE clearing
-  // persisted settings and reconciles runner state afterwards.
+  // persisted settings atomically and reconciles runner state afterwards.
   await withAccountChannelTransition(accountId, "wechat", async () => {
-    if (repo.setAccountSettingsBatch) {
-      await repo.setAccountSettingsBatch(accountId, clearEntries);
-    } else {
-      const writes = await Promise.allSettled(
-        clearEntries.map((e) => repo.setAccountSetting(accountId, e.key, e.value)),
-      );
-      const failed = writes.find((w) => w.status === "rejected");
-      if (failed?.status === "rejected") throw failed.reason;
-    }
+    await repo.setAccountSettingsBatch!(accountId, clearEntries);
   });
 
   return NextResponse.json({ ok: true, message: "已断开并清除微信影伴绑定" });

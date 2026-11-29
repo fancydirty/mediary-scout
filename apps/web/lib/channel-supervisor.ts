@@ -36,6 +36,8 @@ import { getLocalTmdbImageCache, getWorkflowRepository } from "./workflow-runtim
 
 export interface ManagedChannelHandle {
   stop: () => Promise<void>;
+  /** Optional liveness check: returns `false` once the underlying poll loop has definitely exited. */
+  isActive?: () => boolean;
 }
 
 export interface ChannelRunnerFactories {
@@ -108,8 +110,16 @@ async function startAccountChannelUnlocked(
   const key = handleKey(accountId, channel);
   const prev = state.handles.get(key);
   if (prev) {
-    state.handles.delete(key);
-    await prev.stop().catch(() => undefined);
+    try {
+      await prev.stop();
+      state.handles.delete(key);
+    } catch (stopErr) {
+      if (prev.isActive && !prev.isActive()) {
+        state.handles.delete(key);
+      } else {
+        throw stopErr;
+      }
+    }
   }
 
   if (state.stopping || state.generation !== expectedGeneration || isDemoMode() || isUpdateHoldActive(Date.now())) {
@@ -190,7 +200,7 @@ async function startAccountChannelUnlocked(
       await bot.stop().catch(() => undefined);
       return;
     }
-    state.handles.set(key, { stop: () => bot.stop() });
+    state.handles.set(key, { stop: () => bot.stop(), isActive: () => bot.isActive() });
     bot.start();
     return;
   }
@@ -222,7 +232,7 @@ async function startAccountChannelUnlocked(
     await wxBot.stop().catch(() => undefined);
     return;
   }
-  state.handles.set(key, { stop: () => wxBot.stop() });
+  state.handles.set(key, { stop: () => wxBot.stop(), isActive: () => wxBot.isActive() });
   wxBot.start();
 }
 
@@ -232,11 +242,15 @@ async function startAccountChannelUnlocked(
  * 2. Stops and drains any currently running poller BEFORE `mutate()` writes persisted settings,
  *    guaranteeing no in-flight batch (`saveSyncBuf` / `saveContextToken`) can race against reset/unbind.
  * 3. Reconciles the live runner with the final persisted settings inside `finally`.
+ * 4. When both `mutate()` and reconciliation succeed, executes optional `afterReconcile` under the same lock.
  */
 export async function withAccountChannelTransition<T>(
   accountId: string,
   channel: ExternalChannelKind,
   mutate: () => Promise<T>,
+  options?: {
+    afterReconcile?: (result: T) => Promise<void>;
+  },
 ): Promise<T> {
   const state = getState();
   if (state.stopping || state.stopPromise) {
@@ -260,15 +274,19 @@ export async function withAccountChannelTransition<T>(
       }
       const prev = state.handles.get(key);
       if (prev) {
-        // Do NOT remove handle or proceed if stopping the old runner fails — prevents dual pollers!
+        // Never spawn a new runner alongside an active one; only drop the handle on stop error
+        // if the runner confirms its loop has already exited so a subsequent retry can recover.
         try {
           await prev.stop();
+          state.handles.delete(key);
         } catch (stopErr) {
+          if (prev.isActive && !prev.isActive()) {
+            state.handles.delete(key);
+          }
           caughtErr = stopErr;
           hasErr = true;
           return;
         }
-        state.handles.delete(key);
       }
       if (state.stopping || state.generation !== capturedGen) {
         caughtErr = new Error("通道切换因服务关闭而中断，请稍后重试");
@@ -289,6 +307,14 @@ export async function withAccountChannelTransition<T>(
             caughtErr = reconcileErr;
             hasErr = true;
           }
+        }
+      }
+      if (!hasErr && options?.afterReconcile) {
+        try {
+          await options.afterReconcile(result);
+        } catch (afterErr) {
+          caughtErr = afterErr;
+          hasErr = true;
         }
       }
     });

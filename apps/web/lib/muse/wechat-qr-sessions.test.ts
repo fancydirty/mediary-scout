@@ -1,0 +1,62 @@
+import { describe, expect, it } from "vitest";
+import { InMemoryWorkflowRepository } from "@media-track/workflow";
+import {
+  claimWeixinQrSessionForBinding,
+  completeWeixinQrSession,
+  createWeixinQrSession,
+  deleteWeixinQrSession,
+  getWeixinQrSessionForAccount,
+  releaseWeixinQrSessionClaim,
+} from "./wechat-qr-sessions";
+
+describe("wechat-qr-sessions cross-worker CAS state machine", () => {
+  it("claims exclusively, blocks concurrent workers as in_progress, recovers on release, and retains completion proof", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const accountId = "acct_wx_cas";
+
+    const created = await createWeixinQrSession({
+      accountId,
+      qrcode: "qr_token_1",
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      repo,
+    });
+
+    // Missing session returns expired (never falsely confirmed!)
+    expect(await claimWeixinQrSessionForBinding("wxqr_missing", accountId, repo)).toEqual({
+      status: "expired",
+    });
+
+    // First worker claims binding lease
+    const claim1 = await claimWeixinQrSessionForBinding(created.sessionId, accountId, repo);
+    expect(claim1.status).toBe("claimed");
+    if (claim1.status !== "claimed") return;
+
+    // Concurrent second worker sees in_progress
+    expect(await claimWeixinQrSessionForBinding(created.sessionId, accountId, repo)).toEqual({
+      status: "in_progress",
+    });
+
+    // Wrong token cannot release or complete
+    expect(await releaseWeixinQrSessionClaim(created.sessionId, accountId, "wrong_token", repo)).toBe(false);
+    expect(await completeWeixinQrSession(created.sessionId, accountId, "wrong_token", "u***1", repo)).toBe(false);
+
+    // Legitimate release restores pending so retry succeeds
+    expect(await releaseWeixinQrSessionClaim(created.sessionId, accountId, claim1.claimToken, repo)).toBe(true);
+    const claim2 = await claimWeixinQrSessionForBinding(created.sessionId, accountId, repo);
+    expect(claim2.status).toBe("claimed");
+    if (claim2.status !== "claimed") return;
+
+    // Finalize as completed after runner reconciliation
+    expect(await completeWeixinQrSession(created.sessionId, accountId, claim2.claimToken, "u***9", repo)).toBe(true);
+
+    // Completed session proves success on repeat polls and resists accidental delete
+    expect(await claimWeixinQrSessionForBinding(created.sessionId, accountId, repo)).toEqual({
+      status: "already_completed",
+      ownerUserIdMask: "u***9",
+    });
+    await deleteWeixinQrSession(created.sessionId, accountId, repo);
+    const persisted = await getWeixinQrSessionForAccount(created.sessionId, accountId, repo);
+    expect(persisted?.state).toBe("completed");
+    expect(persisted?.completedOwnerUserIdMask).toBe("u***9");
+  });
+});

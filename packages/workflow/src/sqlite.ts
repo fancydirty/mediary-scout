@@ -2533,6 +2533,20 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       .run(entry.id, entry.accountId, entry.role, entry.partsJson, entry.channel, entry.createdAt);
   }
 
+  async compareAndUpdateMuseMessageParts(
+    accountId: string,
+    messageId: string,
+    expectedPartsJson: string,
+    nextPartsJson: string,
+  ): Promise<boolean> {
+    const info = this.db
+      .prepare(
+        "UPDATE muse_messages SET parts_json = ? WHERE id = ? AND account_id = ? AND parts_json = ?",
+      )
+      .run(nextPartsJson, messageId, accountId, expectedPartsJson);
+    return info.changes > 0;
+  }
+
   async listMuseMessages(
     accountId: string,
     options?: {

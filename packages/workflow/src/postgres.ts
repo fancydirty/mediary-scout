@@ -2293,6 +2293,20 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     );
   }
 
+  async compareAndUpdateMuseMessageParts(
+    accountId: string,
+    messageId: string,
+    expectedPartsJson: string,
+    nextPartsJson: string,
+  ): Promise<boolean> {
+    await this.ensureSchema();
+    const res = await this.pool.query(
+      "UPDATE muse_messages SET parts_json = $1 WHERE id = $2 AND account_id = $3 AND parts_json = $4",
+      [nextPartsJson, messageId, accountId, expectedPartsJson],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
   async listMuseMessages(
     accountId: string,
     options?: {

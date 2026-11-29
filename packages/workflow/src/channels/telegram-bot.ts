@@ -724,6 +724,11 @@ export class TelegramMuseBot {
     }
   }
 
+  /** Whether the long-polling runner loop is still active (cleared only after exit). */
+  isActive(): boolean {
+    return this.loopPromise !== null;
+  }
+
   /** Gracefully stop long-polling and wait for the runner loop to exit cleanly. */
   async stop(): Promise<void> {
     this.stopping = true;

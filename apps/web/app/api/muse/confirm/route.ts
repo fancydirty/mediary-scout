@@ -90,7 +90,7 @@ export async function POST(request: NextRequest) {
 
   const { toolCallId, overrides } = parsed.data;
   const repo = getWorkflowRepository();
-  if (!repo.listMuseMessages || !repo.appendMuseMessage) {
+  if (!repo.listMuseMessages || !repo.compareAndUpdateMuseMessageParts) {
     return NextResponse.json({ error: "当前存储不支持审批确认" }, { status: 501 });
   }
 
@@ -213,9 +213,42 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    let activeClaimToken = claimToken;
+    let renewStopped = false;
+    let renewInFlight: Promise<void> = Promise.resolve();
+    const renewTimer = setInterval(() => {
+      if (renewStopped) return;
+      renewInFlight = renewInFlight.then(async () => {
+        if (renewStopped) return;
+        const prevToken = activeClaimToken;
+        const nextToken = `claiming:${randomUUID()}:${Date.now()}`;
+        try {
+          const renewed = await repo.compareAndSetAccountSetting(
+            accountId,
+            durableClaimKey,
+            prevToken,
+            nextToken,
+          );
+          if (renewed) {
+            activeClaimToken = nextToken;
+          }
+        } catch {
+          // Transient renewal error; final settle CAS strictly verifies ownership.
+        }
+      });
+    }, 60_000);
+    renewTimer.unref?.();
+
+    const stopRenewal = async () => {
+      renewStopped = true;
+      clearInterval(renewTimer);
+      await renewInFlight;
+    };
+
     const releaseClaimOnly = async () => {
+      await stopRenewal();
       await repo
-        .compareAndSetAccountSetting(accountId, durableClaimKey, claimToken, "")
+        .compareAndSetAccountSetting(accountId, durableClaimKey, activeClaimToken, "")
         .catch(() => undefined);
     };
 
@@ -239,57 +272,104 @@ export async function POST(request: NextRequest) {
         await releaseClaimOnly();
       } else {
         executionSucceeded = true;
-        // Mark durable claim permanently settled FIRST — even if the UI history write below
-        // fails transiently, the approval can NEVER be reopened or re-executed!
-        await repo
-          .compareAndSetAccountSetting(accountId, durableClaimKey, claimToken, "settled")
-          .catch(() => undefined);
-
-        // Re-read the latest message row so we only patch THIS toolCallId part without
-        // clobbering sibling tool parts updated concurrently in the same message.
-        const latestRows = await repo.listMuseMessages(accountId, { limit: 60 });
-        const latestMsg = latestRows.find((m) => m.id === matchedMsg!.id) ?? matchedMsg;
-        let latestParts: unknown[] = [...matchedParts];
+        await stopRenewal();
+        // Mark durable claim permanently settled FIRST and strictly verify CAS ownership.
+        // Never ignore a rejected/failed settlement or claim `output-available` when ownership was lost!
+        let settled = false;
         try {
-          const parsedLatest = JSON.parse(latestMsg.partsJson) as unknown;
-          if (Array.isArray(parsedLatest)) latestParts = parsedLatest;
+          settled = await repo.compareAndSetAccountSetting(
+            accountId,
+            durableClaimKey,
+            activeClaimToken,
+            "settled",
+          );
         } catch {
-          // keep matchedParts fallback
+          settled = false;
         }
-        const targetIdx = latestParts.findIndex((rawPart) => {
-          if (!rawPart || typeof rawPart !== "object") return false;
-          return (rawPart as StoredToolPart).toolCallId === toolCallId;
-        });
-        const patchIdx = targetIdx >= 0 ? targetIdx : matchedPartIdx;
-        const basePart = (latestParts[patchIdx] as StoredToolPart | undefined) ?? storedPart;
-        latestParts[patchIdx] = {
-          ...basePart,
-          state: "output-available",
-          approval: {
-            id: basePart.approval?.id ?? toolCallId,
-            approved: true,
-          },
-          output: {
-            ok: result.ok,
-            status: result.status,
-            message: result.message,
-            ...(result.landedCount !== undefined ? { landedCount: result.landedCount } : {}),
-          },
-        };
-        await repo
-          .appendMuseMessage({
-            ...latestMsg,
-            partsJson: JSON.stringify(latestParts),
-          })
-          .catch((persistErr) => {
-            // Side effect already succeeded & claim is settled; log warning instead of reopening!
-            console.warn(
-              "[muse/confirm] Action succeeded but failed to persist settled message part:",
-              persistErr instanceof Error ? persistErr.message : String(persistErr),
+        if (!settled) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error: "操作已执行，但审批状态未能安全结算，请刷新页面核对结果后再操作。",
+            },
+            { status: 503 },
+          );
+        }
+
+        // Conditionally patch ONLY this toolCallId part via repository CAS so concurrent updates
+        // to sibling tool parts in the same assistant message are never clobbered.
+        let partPersisted = false;
+        try {
+          for (let attempt = 0; attempt < 6; attempt++) {
+            const latestRows = await repo.listMuseMessages(accountId, { limit: 60 });
+            const latestMsg = latestRows.find((m) => m.id === matchedMsg!.id);
+            if (!latestMsg) {
+              partPersisted = true;
+              break;
+            }
+            let latestParts: unknown[];
+            try {
+              const parsedLatest = JSON.parse(latestMsg.partsJson) as unknown;
+              if (!Array.isArray(parsedLatest)) break;
+              latestParts = parsedLatest;
+            } catch {
+              break;
+            }
+            const patchIdx = latestParts.findIndex((rawPart) => {
+              if (!rawPart || typeof rawPart !== "object") return false;
+              return (rawPart as StoredToolPart).toolCallId === toolCallId;
+            });
+            if (patchIdx < 0) {
+              partPersisted = true;
+              break;
+            }
+            const basePart = latestParts[patchIdx] as StoredToolPart;
+            const nextParts = [...latestParts];
+            nextParts[patchIdx] = {
+              ...basePart,
+              state: "output-available",
+              approval: {
+                id: basePart.approval?.id ?? toolCallId,
+                approved: true,
+              },
+              output: {
+                ok: result.ok,
+                status: result.status,
+                message: result.message,
+                ...(result.landedCount !== undefined ? { landedCount: result.landedCount } : {}),
+              },
+            };
+            const nextPartsJson = JSON.stringify(nextParts);
+            if (nextPartsJson === latestMsg.partsJson) {
+              partPersisted = true;
+              break;
+            }
+            const casWon = await repo.compareAndUpdateMuseMessageParts(
+              accountId,
+              latestMsg.id,
+              latestMsg.partsJson,
+              nextPartsJson,
             );
-          });
+            if (casWon) {
+              partPersisted = true;
+              break;
+            }
+          }
+        } catch (persistErr) {
+          console.warn(
+            "[muse/confirm] Action succeeded & claim settled, but message part CAS update failed:",
+            persistErr instanceof Error ? persistErr.message : String(persistErr),
+          );
+        }
+        if (!partPersisted) {
+          console.warn(
+            "[muse/confirm] Action succeeded & claim settled, but message part CAS contended after 6 retries:",
+            toolCallId,
+          );
+        }
       }
     } catch (err) {
+      await stopRenewal();
       if (!executionSucceeded) {
         await releaseClaimOnly();
       }
@@ -303,6 +383,8 @@ export async function POST(request: NextRequest) {
         },
         { status: 500 },
       );
+    } finally {
+      await stopRenewal();
     }
 
     if (!result.ok && result.httpStatus >= 400) {

@@ -8,6 +8,7 @@ import {
   reloadChannel,
   setChannelSupervisorFactoriesForTests,
   stopAllChannels,
+  withAccountChannelTransition,
 } from "./channel-supervisor";
 import { clearUpdateHold, setUpdateHold } from "./update-hold";
 
@@ -85,5 +86,57 @@ describe("channel-supervisor lifecycle & concurrency guarantees", () => {
     // Reload during active update hold must stay stopped!
     await reloadChannel("acct_1", "telegram");
     expect(getActiveChannelCountForTests()).toBe(0);
+  });
+
+  it("withAccountChannelTransition runs afterReconcile after startup and unblocks recovery when a failed stop confirms inactive", async () => {
+    const timeline: string[] = [];
+    let active = true;
+    let firstStop = true;
+
+    setChannelSupervisorFactoriesForTests({
+      createWeixin: async () => {
+        timeline.push("start");
+        return {
+          isActive: () => active,
+          stop: async () => {
+            timeline.push("stop");
+            if (firstStop) {
+              firstStop = false;
+              active = false; // runner exited before post-shutdown cleanup threw
+              throw new Error("transient post-stop notify error");
+            }
+          },
+        };
+      },
+    });
+
+    await reloadChannel("acct_wx", "wechat");
+    expect(getActiveChannelCountForTests()).toBe(1);
+
+    // First transition fails on stop(), but because isActive() is now false, handle is cleared
+    await expect(
+      withAccountChannelTransition("acct_wx", "wechat", async () => {
+        timeline.push("mutate_should_not_run");
+      }),
+    ).rejects.toThrow("transient post-stop notify error");
+    expect(getActiveChannelCountForTests()).toBe(0);
+
+    // Second transition recovers cleanly and executes afterReconcile strictly AFTER start!
+    active = true;
+    await withAccountChannelTransition(
+      "acct_wx",
+      "wechat",
+      async () => {
+        timeline.push("mutate");
+        return "ok";
+      },
+      {
+        afterReconcile: async (val) => {
+          timeline.push(`after:${val}`);
+        },
+      },
+    );
+    expect(timeline).toEqual(["start", "stop", "mutate", "start", "after:ok"]);
+    expect(getActiveChannelCountForTests()).toBe(1);
   });
 });
