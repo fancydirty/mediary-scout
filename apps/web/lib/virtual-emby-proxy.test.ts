@@ -711,5 +711,36 @@ describe("streamProxiedSubtitle", () => {
     });
     expect(headTextRes.status).toBe(200);
     expect(headTextRes.headers.get("content-length")).toBeNull();
+
+    // 9. UTF-16LE CJK expansion with known Content-Length exceeding maxBytes rejects with 502 BEFORE returning 200
+    const cjkText = "中文测试字幕内容"; // 8 chars -> 18 raw UTF-16LE bytes, 24 UTF-8 bytes
+    const cjkUtf16 = new Uint8Array(2 + cjkText.length * 2);
+    cjkUtf16[0] = 0xff;
+    cjkUtf16[1] = 0xfe;
+    for (let i = 0; i < cjkText.length; i += 1) {
+      const code = cjkText.charCodeAt(i);
+      cjkUtf16[2 + i * 2] = code & 0xff;
+      cjkUtf16[2 + i * 2 + 1] = code >> 8;
+    }
+    const expandedRes = await streamProxiedSubtitle({
+      method: "GET",
+      link: { url: "https://cdn.example/cjk.ass", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f10",
+      fileName: "cjk.ass",
+      isText: true,
+      contentType: "text/x-ssa; charset=utf-8",
+      maxBytes: 20, // raw 18 <= 20, but transcoded UTF-8 24 > 20!
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(
+        async () =>
+          new Response(cjkUtf16, {
+            status: 200,
+            headers: { "Content-Length": String(cjkUtf16.byteLength) },
+          }),
+      ),
+    });
+    expect(expandedRes.status).toBe(502);
   });
 });
