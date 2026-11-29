@@ -31,6 +31,7 @@ afterAll(() => {
 
 const makeRequest = (opts: {
   path?: string;
+  rawUrlPath?: string;
   cf?: boolean;
   staleAuthCookie?: boolean;
   session?: boolean;
@@ -47,13 +48,16 @@ const makeRequest = (opts: {
     cookies.set("mt_auth_required", { name: "mt_auth_required", value: "1" });
   if (opts.session) cookies.set("mt_session", { name: "mt_session", value: "sess.sig" });
   const url = new URL(`http://localhost:3000${opts.path ?? "/"}`);
+  // Preserve raw pathname (before WHATWG URL dot-segment normalization) when testing traversal paths.
+  const rawPath = (opts.path ?? "/").split("?")[0] ?? "/";
   return {
+    url: `http://localhost:3000${opts.rawUrlPath ?? opts.path ?? "/"}`,
     headers,
     cookies: { get: (name: string) => cookies.get(name) },
     nextUrl: {
-      pathname: url.pathname,
+      pathname: rawPath,
       clone: () => new URL(url.toString()),
-      search: "",
+      search: url.search,
     },
   } as unknown as NextRequest;
 };
@@ -62,6 +66,11 @@ const makeRequest = (opts: {
 const redirectsToLogin = (req: NextRequest): boolean => {
   const res = proxy(req);
   return res.status >= 300 && res.status < 400 && (res.headers.get("location") ?? "").includes("/login");
+};
+
+const rewriteTarget = (req: NextRequest): string | null => {
+  const res = proxy(req);
+  return res.headers.get("x-middleware-rewrite");
 };
 
 describe("proxy gate — single-user mode (multi-user off)", () => {
@@ -115,6 +124,84 @@ describe("proxy gate — single-user mode (multi-user off)", () => {
     // Path boundary check: /emby-unrelated must still be gated.
     expect(redirectsToLogin(makeRequest({ cf: true, path: "/emby-other" }))).toBe(true);
   });
+
+  it("无 /emby 前缀的标准 Emby/Jellyfin 根路径（网易爆米花等）在局域网与远程均内部重写到 /emby/... 且保留查询参数", () => {
+    const cases: Array<[string, string]> = [
+      ["/System/Info/Public", "http://localhost:3000/emby/System/Info/Public"],
+      ["/system/ping", "http://localhost:3000/emby/system/ping"],
+      ["/Users/AuthenticateByName", "http://localhost:3000/emby/Users/AuthenticateByName"],
+      ["/Users/u1/Views?IncludeExternalContent=false", "http://localhost:3000/emby/Users/u1/Views?IncludeExternalContent=false"],
+      ["/Users", "http://localhost:3000/emby/Users"],
+      ["/Items?ParentId=lib_movies&Limit=20", "http://localhost:3000/emby/Items?ParentId=lib_movies&Limit=20"],
+      ["/Items/mov_550/PlaybackInfo", "http://localhost:3000/emby/Items/mov_550/PlaybackInfo"],
+      ["/Items/mov_550/Images/Primary?tag=abc", "http://localhost:3000/emby/Items/mov_550/Images/Primary?tag=abc"],
+      ["/Shows/tv_1399/Episodes?Season=1", "http://localhost:3000/emby/Shows/tv_1399/Episodes?Season=1"],
+      ["/Videos/mov_550/stream?Static=true&api_key=pt_1", "http://localhost:3000/emby/Videos/mov_550/stream?Static=true&api_key=pt_1"],
+      ["/Sessions/Capabilities/Full", "http://localhost:3000/emby/Sessions/Capabilities/Full"],
+      ["/Library/MediaFolders", "http://localhost:3000/emby/Library/MediaFolders"],
+      ["/DisplayPreferences/usersettings?client=emby", "http://localhost:3000/emby/DisplayPreferences/usersettings?client=emby"],
+      ["/Search/Hints?SearchTerm=dune", "http://localhost:3000/emby/Search/Hints?SearchTerm=dune"],
+      ["/Branding/Configuration", "http://localhost:3000/emby/Branding/Configuration"],
+      ["/Movies/Recommendations", "http://localhost:3000/emby/Movies/Recommendations"],
+      ["/Genres", "http://localhost:3000/emby/Genres"],
+      ["/mediabrowser/System/Info/Public", "http://localhost:3000/emby/System/Info/Public"],
+      ["/jellyfin/System/Info/Public", "http://localhost:3000/emby/System/Info/Public"],
+      ["/EMBY/System/Info/Public", "http://localhost:3000/emby/System/Info/Public"],
+    ];
+    for (const [input, expected] of cases) {
+      // LAN (no CF header) must rewrite so local players don't hit Next.js 404.
+      expect(rewriteTarget(makeRequest({ path: input }))).toBe(expected);
+      // Remote (CF header, no session) must rewrite instead of redirecting to /login.
+      expect(rewriteTarget(makeRequest({ cf: true, path: input }))).toBe(expected);
+      expect(redirectsToLogin(makeRequest({ cf: true, path: input }))).toBe(false);
+    }
+
+    // Strict boundaries: Next.js app routes & subpath-only bare segments stay gated on remote!
+    for (const nonEmbyPath of [
+      "/",
+      "/settings",
+      "/show/550",
+      "/system",
+      "/system/",
+      "/shows",
+      "/videos",
+      "/search",
+      "/movies",
+      "/users-other",
+      "/items-other",
+    ]) {
+      expect(rewriteTarget(makeRequest({ cf: true, path: nonEmbyPath }))).toBeNull();
+      expect(redirectsToLogin(makeRequest({ cf: true, path: nonEmbyPath }))).toBe(true);
+    }
+
+    // Security: path-traversal / single- or double-encoded dot-segment attempts NEVER escape /emby or bypass auth.
+    for (const traversal of [
+      "/Users/../../settings",
+      "/Users/%2e%2e/%2e%2e/settings",
+      "/Users/%252e%252e/%252e%252e/settings",
+      "/emby/../settings",
+      "/emby/%2e%2e/settings",
+      "/System/..%2f..%2fsettings",
+      "/System/Info\\..\\settings",
+    ]) {
+      expect(rewriteTarget(makeRequest({ cf: true, path: traversal }))).toBeNull();
+      expect(redirectsToLogin(makeRequest({ cf: true, path: traversal }))).toBe(true);
+    }
+    // Even if Next.js already normalized nextUrl.pathname while raw request.url kept dot-segments,
+    // remote unauthenticated requests still hit the normal /login gate (never rewritten).
+    expect(
+      rewriteTarget(makeRequest({ cf: true, path: "/settings", rawUrlPath: "/Users/../../settings" })),
+    ).toBeNull();
+    expect(
+      redirectsToLogin(makeRequest({ cf: true, path: "/settings", rawUrlPath: "/Users/../../settings" })),
+    ).toBe(true);
+    expect(
+      rewriteTarget(makeRequest({ cf: true, path: "/emby/settings", rawUrlPath: "/emby/Users/../../settings" })),
+    ).toBeNull();
+    expect(
+      redirectsToLogin(makeRequest({ cf: true, path: "/emby/settings", rawUrlPath: "/emby/Users/../../settings" })),
+    ).toBe(true);
+  });
 });
 
 describe("proxy gate — multi-user mode", () => {
@@ -125,6 +212,10 @@ describe("proxy gate — multi-user mode", () => {
       expect(redirectsToLogin(makeRequest({ cf: true }))).toBe(true);
       expect(redirectsToLogin(makeRequest({ staleAuthCookie: true }))).toBe(true);
       expect(redirectsToLogin(makeRequest({ session: true }))).toBe(false);
+      // Root Emby routes rewrite in multi-user mode too (route handler enforces Emby token auth).
+      expect(rewriteTarget(makeRequest({ path: "/System/Info/Public" }))).toBe(
+        "http://localhost:3000/emby/System/Info/Public",
+      );
     } finally {
       delete process.env.MEDIA_TRACK_MULTI_USER;
     }

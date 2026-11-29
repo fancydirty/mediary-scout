@@ -52,6 +52,17 @@ function formatBackfillMessage(
   return `检测到 ${unindexedSeasons} 个早期已获取目录尚未写入播放索引，同步后即可在 Emby 播放器直接观看`;
 }
 
+function parseServerEndpoint(rawUrl: string): { protocol: string; host: string; port: string } | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const protocol = parsed.protocol === "https:" ? "HTTPS" : "HTTP";
+    const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+    return { protocol, host: parsed.hostname, port };
+  } catch {
+    return null;
+  }
+}
+
 export function VirtualEmbyPanel({
   initialEnabled,
   initialServerUrl,
@@ -69,7 +80,7 @@ export function VirtualEmbyPanel({
   const [enabled, setEnabled] = useState(initialEnabled);
   const [token, setToken] = useState(initialToken);
   const [showToken, setShowToken] = useState(false);
-  const [copiedField, setCopiedField] = useState<"url" | "user" | "token" | null>(null);
+  const [copiedField, setCopiedField] = useState<"url" | "host" | "user" | "token" | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [clientOrigin, setClientOrigin] = useState<string | null>(null);
   const [backfill, setBackfill] = useState<VirtualEmbyBackfillJobSnapshot | null>(
@@ -168,9 +179,10 @@ export function VirtualEmbyPanel({
     }
   };
 
-  const serverUrl = clientOrigin ? `${clientOrigin}/emby` : initialServerUrl;
+  const serverUrl = (clientOrigin ?? initialServerUrl).replace(/\/emby\/?$/i, "").replace(/\/+$/, "");
+  const endpoint = parseServerEndpoint(serverUrl);
 
-  const copyText = async (field: "url" | "user" | "token", value: string) => {
+  const copyText = async (field: "url" | "host" | "user" | "token", value: string) => {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedField(field);
@@ -300,7 +312,24 @@ export function VirtualEmbyPanel({
                 {copiedField === "url" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
                 {copiedField === "url" ? "已复制" : "复制"}
               </button>
+              {endpoint ? (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => copyText("host", endpoint.host)}
+                  title="仅复制域名或 IP（适合网易爆米花 / VidHub 等拆分填写协议、地址、端口的播放器）"
+                >
+                  {copiedField === "host" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
+                  {copiedField === "host" ? "已复制域名" : "复制域名"}
+                </button>
+              ) : null}
             </div>
+            {endpoint ? (
+              <span className="panel-note">
+                拆分填写（网易爆米花 / VidHub）：协议 <code>{endpoint.protocol}</code> · 地址{" "}
+                <code>{endpoint.host}</code> · 端口 <code>{endpoint.port}</code>（路径留空或填 <code>/emby</code> 均可）
+              </span>
+            ) : null}
           </div>
 
           <div className="virtual-emby-row">
@@ -354,9 +383,10 @@ export function VirtualEmbyPanel({
 
           <div className="virtual-emby-tips">
             <p>
-              <strong>播放器接入（网易爆米花 / Infuse / Yamby / AfuseKt / VidHub）：</strong>
-              添加媒体服务器 → 选择 <strong>Emby</strong> → 地址填上方服务地址（含 <code>/emby</code>），用户名填{" "}
-              <code>{username}</code>，密码填上方<strong>访问令牌</strong>（已设访问密码时也可直接用登录密码）。
+              <strong>播放器接入（网易爆米花 / VidHub / Infuse / Yamby / AfuseKt）：</strong>
+              添加媒体服务器 → 选择 <strong>Emby</strong> → 直接填上方地址（支持根地址直连，无需 <code>/emby</code>；网易爆米花等拆分表单按上方协议 / 地址 / 端口填写，注意将默认端口改为{" "}
+              <code>{endpoint?.port ?? "443"}</code>），用户名填 <code>{username}</code>，密码填上方
+              <strong>访问令牌</strong>（已设访问密码时也可直接用登录密码）。
             </p>
             <p>
               <strong>网盘播放策略：</strong>

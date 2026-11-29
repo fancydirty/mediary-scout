@@ -957,7 +957,7 @@ async function VirtualEmbySection() {
     episodes: summaryState.value.episodes,
   };
   const token = enabled ? await ensureVirtualEmbyToken(repository, accountId) : "";
-  const initialServerUrl = `${resolveRequestOrigin(hdrs)}/emby`;
+  const initialServerUrl = resolveRequestOrigin(hdrs);
 
   return (
     <section id="virtual-emby" className="panel" style={{ maxWidth: 720 }}>
