@@ -1464,34 +1464,60 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     entries: ReadonlyArray<{ key: string; value: string }>,
   ): Promise<boolean> {
     await this.ensureSchema();
-    return this.withTransaction(async (client) => {
-      if (expectedValue === null) {
-        await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [accountId, guardKey]);
-        const existing = await client.query<{ value: string }>(
-          "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2",
-          [accountId, guardKey],
-        );
-        if (existing.rows.length > 0) {
-          return false;
+    const guardEntry = entries.find((e) => e.key === guardKey);
+    try {
+      return await this.withTransaction(async (client) => {
+        if (expectedValue === null) {
+          if (guardEntry) {
+            // Arbitrate absent-guard insert natively through the PRIMARY KEY (account_id, key)
+            // constraint so ALL writers (setAccountSetting, compareAndSetAccountSetting, etc.) participate!
+            const inserted = await client.query(
+              "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+                "ON CONFLICT (account_id, key) DO NOTHING",
+              [accountId, guardKey, guardEntry.value],
+            );
+            if (Number(inserted.rowCount ?? 0) !== 1) {
+              return false;
+            }
+          } else {
+            // Guard key is not being inserted in this batch: use PostgreSQL SERIALIZABLE isolation
+            // so any concurrent insert of `guardKey` by any writer fails commit with 40001.
+            await client.query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+            const existing = await client.query<{ value: string }>(
+              "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2",
+              [accountId, guardKey],
+            );
+            if (existing.rows.length > 0) {
+              return false;
+            }
+          }
+        } else {
+          const locked = await client.query<{ value: string }>(
+            "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2 FOR UPDATE",
+            [accountId, guardKey],
+          );
+          if (locked.rows.length === 0 || locked.rows[0]!.value !== expectedValue) {
+            return false;
+          }
         }
-      } else {
-        const locked = await client.query<{ value: string }>(
-          "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2 FOR UPDATE",
-          [accountId, guardKey],
-        );
-        if (locked.rows.length === 0 || locked.rows[0]!.value !== expectedValue) {
-          return false;
+        for (const entry of entries) {
+          if (expectedValue === null && guardEntry && entry.key === guardKey) {
+            continue;
+          }
+          await client.query(
+            "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+              "ON CONFLICT (account_id, key) DO UPDATE SET value = EXCLUDED.value",
+            [accountId, entry.key, entry.value],
+          );
         }
+        return true;
+      });
+    } catch (err) {
+      if (err && typeof err === "object" && (err as { code?: string }).code === "40001") {
+        return false;
       }
-      for (const entry of entries) {
-        await client.query(
-          "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
-            "ON CONFLICT (account_id, key) DO UPDATE SET value = EXCLUDED.value",
-          [accountId, entry.key, entry.value],
-        );
-      }
-      return true;
-    });
+      throw err;
+    }
   }
 
   async compareAndSetAccountSetting(
@@ -2328,6 +2354,72 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         "WHERE muse_messages.account_id = EXCLUDED.account_id AND muse_messages.role = EXCLUDED.role",
       [entry.id, entry.accountId, entry.role, entry.partsJson, entry.channel, entry.createdAt],
     );
+  }
+
+  async getMuseMessageById(accountId: string, messageId: string): Promise<MuseMessageRecord | null> {
+    await this.ensureSchema();
+    type Row = {
+      id: string;
+      account_id: string;
+      role: string;
+      parts_json: string;
+      channel: string;
+      created_at: string;
+    };
+    const res = await this.pool.query<Row>(
+      `SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages ` +
+        `WHERE id = $1 AND account_id = $2 AND ${MUSE_VALID_SQL_PREDICATE}`,
+      [messageId, accountId],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      id: row.id,
+      accountId: row.account_id,
+      role: row.role as MuseMessageRecord["role"],
+      partsJson: row.parts_json,
+      channel: row.channel as MuseMessageRecord["channel"],
+      createdAt: row.created_at,
+    };
+  }
+
+  async findMuseMessageByToolCallId(accountId: string, toolCallId: string): Promise<MuseMessageRecord | null> {
+    await this.ensureSchema();
+    type Row = {
+      id: string;
+      account_id: string;
+      role: string;
+      parts_json: string;
+      channel: string;
+      created_at: string;
+    };
+    const res = await this.pool.query<Row>(
+      `SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages ` +
+        `WHERE account_id = $1 AND role = 'assistant' AND ${MUSE_VALID_SQL_PREDICATE} AND strpos(parts_json, $2) > 0 ` +
+        `ORDER BY created_at DESC, id DESC`,
+      [accountId, toolCallId],
+    );
+    for (const row of res.rows) {
+      try {
+        const parsed = JSON.parse(row.parts_json) as unknown;
+        if (
+          Array.isArray(parsed) &&
+          parsed.some((p) => p && typeof p === "object" && (p as { toolCallId?: unknown }).toolCallId === toolCallId)
+        ) {
+          return {
+            id: row.id,
+            accountId: row.account_id,
+            role: row.role as MuseMessageRecord["role"],
+            partsJson: row.parts_json,
+            channel: row.channel as MuseMessageRecord["channel"],
+            createdAt: row.created_at,
+          };
+        }
+      } catch {
+        continue;
+      }
+    }
+    return null;
   }
 
   async compareAndUpdateMuseMessageParts(

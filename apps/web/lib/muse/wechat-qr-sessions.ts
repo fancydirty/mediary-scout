@@ -373,7 +373,7 @@ export async function deleteWeixinQrSession(
         changed: false,
       };
     }
-    if (isLiveBinding(hit, now)) {
+    if (hit.state === "binding") {
       return {
         next: pruned,
         result: { deleted: false, state: "binding" },

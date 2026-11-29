@@ -2559,6 +2559,71 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       .run(entry.id, entry.accountId, entry.role, entry.partsJson, entry.channel, entry.createdAt);
   }
 
+  async getMuseMessageById(accountId: string, messageId: string): Promise<MuseMessageRecord | null> {
+    type Row = {
+      id: string;
+      account_id: string;
+      role: string;
+      parts_json: string;
+      channel: string;
+      created_at: string;
+    };
+    const row = this.db
+      .prepare(
+        `SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages ` +
+          `WHERE id = ? AND account_id = ? AND ${MUSE_VALID_SQL_PREDICATE}`,
+      )
+      .get(messageId, accountId) as Row | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      accountId: row.account_id,
+      role: row.role as MuseMessageRecord["role"],
+      partsJson: row.parts_json,
+      channel: row.channel as MuseMessageRecord["channel"],
+      createdAt: row.created_at,
+    };
+  }
+
+  async findMuseMessageByToolCallId(accountId: string, toolCallId: string): Promise<MuseMessageRecord | null> {
+    type Row = {
+      id: string;
+      account_id: string;
+      role: string;
+      parts_json: string;
+      channel: string;
+      created_at: string;
+    };
+    const rows = this.db
+      .prepare(
+        `SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages ` +
+          `WHERE account_id = ? AND role = 'assistant' AND ${MUSE_VALID_SQL_PREDICATE} AND instr(parts_json, ?) > 0 ` +
+          `ORDER BY created_at DESC, id DESC`,
+      )
+      .all(accountId, toolCallId) as Row[];
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.parts_json) as unknown;
+        if (
+          Array.isArray(parsed) &&
+          parsed.some((p) => p && typeof p === "object" && (p as { toolCallId?: unknown }).toolCallId === toolCallId)
+        ) {
+          return {
+            id: row.id,
+            accountId: row.account_id,
+            role: row.role as MuseMessageRecord["role"],
+            partsJson: row.parts_json,
+            channel: row.channel as MuseMessageRecord["channel"],
+            createdAt: row.created_at,
+          };
+        }
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
   async compareAndUpdateMuseMessageParts(
     accountId: string,
     messageId: string,

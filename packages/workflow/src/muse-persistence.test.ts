@@ -335,6 +335,14 @@ function runMusePersistenceSuite(name: string, createRepo: () => MuseRepo) {
       ).toBe(false);
       const rows = await repo.listMuseMessages("acct_cas", { limit: 10 });
       expect(rows[0]?.partsJson).toBe(updatedParts);
+
+      // Exact ID and toolCallId lookups work without newest-N cap
+      const byId = await repo.getMuseMessageById("acct_cas", "msg_cas_1");
+      expect(byId?.id).toBe("msg_cas_1");
+      expect(await repo.getMuseMessageById("acct_other", "msg_cas_1")).toBeNull();
+      const byTool = await repo.findMuseMessageByToolCallId("acct_cas", "tc_2");
+      expect(byTool?.id).toBe("msg_cas_1");
+      expect(await repo.findMuseMessageByToolCallId("acct_cas", "tc_nonexistent")).toBeNull();
     });
 
     it("compareAndSetAccountSettingsBatch atomically checks guardKey and writes all entries or none", async () => {

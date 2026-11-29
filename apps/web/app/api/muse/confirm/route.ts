@@ -56,14 +56,21 @@ interface DurableSettledRecord {
   };
 }
 
-function parseSettledClaim(raw: string | null): DurableSettledRecord | "legacy_settled" | null {
+type DurableTerminalState =
+  | { kind: "settled"; record?: DurableSettledRecord }
+  | { kind: "aborted_uncertain" };
+
+function parseTerminalClaim(raw: string | null): DurableTerminalState | null {
   if (!raw) return null;
-  if (raw === "settled") return "legacy_settled";
+  if (raw === "settled") return { kind: "settled" };
   if (raw.startsWith("{")) {
     try {
-      const parsed = JSON.parse(raw) as Partial<DurableSettledRecord>;
+      const parsed = JSON.parse(raw) as { state?: string; result?: DurableSettledRecord["result"] };
       if (parsed.state === "settled" && parsed.result && parsed.result.ok === true) {
-        return parsed as DurableSettledRecord;
+        return { kind: "settled", record: parsed as DurableSettledRecord };
+      }
+      if (parsed.state === "aborted_uncertain") {
+        return { kind: "aborted_uncertain" };
       }
     } catch {
       return null;
@@ -81,9 +88,9 @@ const ACTION_EXECUTION_BUDGET_MS = 90 * 1000;
  * Hardened explicit confirmation endpoint:
  * - Enforces same-origin CSRF & JSON content-type.
  * - NEVER trusts client-submitted action arguments! Looks up the server-persisted
- *   `approval-requested` tool part bound to `(accountId, toolCallId)` in `muse_messages`,
- *   executes ONLY the immutable server-stored action arguments, and settles the part
- *   via repository CAS so it cannot be forged, replayed, or clobbered.
+ *   `approval-requested` tool part bound to `(accountId, toolCallId)` via exact ID lookup
+ *   (no newest-N truncation), executes ONLY immutable server-stored arguments, and settles
+ *   the part via repository CAS so it cannot be forged, replayed, or clobbered.
  */
 export async function POST(request: NextRequest) {
   await connection();
@@ -119,7 +126,11 @@ export async function POST(request: NextRequest) {
 
   const { toolCallId, overrides } = parsed.data;
   const repo = getWorkflowRepository();
-  if (!repo.listMuseMessages || !repo.compareAndUpdateMuseMessageParts) {
+  if (
+    !repo.findMuseMessageByToolCallId ||
+    !repo.getMuseMessageById ||
+    !repo.compareAndUpdateMuseMessageParts
+  ) {
     return NextResponse.json({ error: "当前存储不支持审批确认" }, { status: 501 });
   }
 
@@ -130,36 +141,31 @@ export async function POST(request: NextRequest) {
 
   inFlightConfirmClaims.add(claimKey);
   try {
-    const recent = await repo.listMuseMessages(accountId, { limit: 60 });
-    let matchedMsg: (typeof recent)[number] | null = null;
+    // Exact repository lookup with NO newest-N cap so older approvals are always reachable!
+    const matchedMsg = await repo.findMuseMessageByToolCallId(accountId, toolCallId);
     let matchedParts: unknown[] = [];
     let matchedPartIdx = -1;
     let matchedToolName = "";
 
-    for (let i = recent.length - 1; i >= 0; i -= 1) {
-      const msg = recent[i]!;
-      if (msg.role !== "assistant") continue;
-      let parts: unknown[];
+    if (matchedMsg) {
       try {
-        const parsedJson = JSON.parse(msg.partsJson) as unknown;
-        if (!Array.isArray(parsedJson)) continue;
-        parts = parsedJson;
+        const parsedJson = JSON.parse(matchedMsg.partsJson) as unknown;
+        if (Array.isArray(parsedJson)) {
+          matchedParts = parsedJson;
+          matchedPartIdx = matchedParts.findIndex((rawPart) => {
+            if (!rawPart || typeof rawPart !== "object") return false;
+            const p = rawPart as StoredToolPart;
+            const name = p.toolName ?? (typeof p.type === "string" ? p.type.replace(/^tool-/, "") : "");
+            return MUSE_APPROVAL_TOOL_NAMES.has(name) && p.toolCallId === toolCallId;
+          });
+          if (matchedPartIdx >= 0) {
+            const p = matchedParts[matchedPartIdx] as StoredToolPart;
+            matchedToolName =
+              p.toolName ?? (typeof p.type === "string" ? p.type.replace(/^tool-/, "") : "");
+          }
+        }
       } catch {
-        continue;
-      }
-      const idx = parts.findIndex((rawPart) => {
-        if (!rawPart || typeof rawPart !== "object") return false;
-        const p = rawPart as StoredToolPart;
-        const name = p.toolName ?? (typeof p.type === "string" ? p.type.replace(/^tool-/, "") : "");
-        return MUSE_APPROVAL_TOOL_NAMES.has(name) && p.toolCallId === toolCallId;
-      });
-      if (idx >= 0) {
-        const p = parts[idx] as StoredToolPart;
-        matchedToolName = p.toolName ?? (typeof p.type === "string" ? p.type.replace(/^tool-/, "") : "");
-        matchedMsg = msg;
-        matchedParts = parts;
-        matchedPartIdx = idx;
-        break;
+        matchedPartIdx = -1;
       }
     }
 
@@ -206,21 +212,25 @@ export async function POST(request: NextRequest) {
     const actionInput: MuseActionInput = validatedAction.data;
 
     // Cross-worker atomic CAS claim in shared storage BEFORE executing.
-    // Supports lease expiry on crashed `claiming:<uuid>:<ts>` markers while active/settled
-    // claims return 409 immediately.
     const durableClaimKey = `muse:approval_claim:${toolCallId}`;
     const nowMs = Date.now();
     const claimToken = `claiming:${randomUUID()}:${nowMs}`;
     const currentClaim = await repo.getAccountSetting(accountId, durableClaimKey);
-    let claimActive = false;
-    if (currentClaim && currentClaim !== "") {
-      if (parseSettledClaim(currentClaim) !== null) {
-        claimActive = true;
-      } else {
-        const leaseMatch = /^claiming:[^:]+:(\d+)$/.exec(currentClaim);
-        const claimedAt = leaseMatch ? Number(leaseMatch[1]) : NaN;
-        claimActive = !Number.isFinite(claimedAt) || nowMs - claimedAt < CLAIM_LEASE_MS;
-      }
+    const terminal = parseTerminalClaim(currentClaim);
+    if (terminal?.kind === "aborted_uncertain") {
+      return NextResponse.json(
+        {
+          error:
+            "该审批上次在执行途中因租约或超时中断且结果不确定，已锁定防止重复执行，请刷新页面核对片库与队列。",
+        },
+        { status: 409 },
+      );
+    }
+    let claimActive = terminal !== null;
+    if (!claimActive && currentClaim && currentClaim !== "") {
+      const leaseMatch = /^claiming:[^:]+:(\d+)$/.exec(currentClaim);
+      const claimedAt = leaseMatch ? Number(leaseMatch[1]) : NaN;
+      claimActive = !Number.isFinite(claimedAt) || nowMs - claimedAt < CLAIM_LEASE_MS;
     }
     if (claimActive) {
       return NextResponse.json(
@@ -242,10 +252,9 @@ export async function POST(request: NextRequest) {
     }
 
     // Fail-closed ownership maintenance:
-    // - Renew lease every 45s (135s ahead of the 180s expiry). If renewal EVER fails or throws,
-    //   immediately abort `executionAbort` so no side effect can start or run after lease loss.
-    // - Enforce a hard 90s execution budget (half the 180s lease) so a stalled action never
-    //   approaches lease expiry while still executing.
+    // - Renew lease every 45s (135s ahead of the 180s expiry). If renewal fails or throws,
+    //   immediately abort `executionAbort`.
+    // - Enforce a hard 90s execution budget (half the 180s lease).
     let activeClaimToken = claimToken;
     let renewStopped = false;
     let leaseLost = false;
@@ -299,6 +308,18 @@ export async function POST(request: NextRequest) {
         .catch(() => undefined);
     };
 
+    const lockClaimUncertain = async () => {
+      await stopRenewal();
+      await repo
+        .compareAndSetAccountSetting(
+          accountId,
+          durableClaimKey,
+          activeClaimToken,
+          JSON.stringify({ state: "aborted_uncertain" }),
+        )
+        .catch(() => undefined);
+    };
+
     let result: MuseActionExecutionResult;
     let executionSucceeded = false;
     let partPersisted = false;
@@ -322,11 +343,16 @@ export async function POST(request: NextRequest) {
       });
 
       if (!result.ok) {
-        await releaseClaimOnly();
+        if (result.status === "aborted_in_flight") {
+          // Side effect was already in flight when aborted — lock claim so retries cannot duplicate it!
+          await lockClaimUncertain();
+        } else {
+          await releaseClaimOnly();
+        }
       } else {
         executionSucceeded = true;
         await stopRenewal();
-        // Persist a structured durable completion record in the claim slot and strictly verify CAS!
+        // Persist structured durable completion record and strictly verify CAS ownership.
         const settledRecord: DurableSettledRecord = {
           state: "settled",
           result: {
@@ -357,12 +383,10 @@ export async function POST(request: NextRequest) {
           );
         }
 
-        // Conditionally patch ONLY this toolCallId part via repository CAS so concurrent updates
-        // to sibling tool parts in the same assistant message are never clobbered.
+        // Exact primary-key read + repository CAS update (NO newest-N window cap!).
         try {
           for (let attempt = 0; attempt < 6; attempt++) {
-            const latestRows = await repo.listMuseMessages(accountId, { limit: 200 });
-            const latestMsg = latestRows.find((m) => m.id === matchedMsg!.id);
+            const latestMsg = await repo.getMuseMessageById(accountId, matchedMsg.id);
             if (!latestMsg) {
               persistenceWarning = "message_not_found";
               break;
@@ -430,7 +454,11 @@ export async function POST(request: NextRequest) {
     } catch (err) {
       await stopRenewal();
       if (!executionSucceeded) {
-        await releaseClaimOnly();
+        if (executionAbort.signal.aborted) {
+          await lockClaimUncertain();
+        } else {
+          await releaseClaimOnly();
+        }
       }
       return NextResponse.json(
         {

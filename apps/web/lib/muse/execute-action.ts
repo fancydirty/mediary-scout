@@ -54,7 +54,8 @@ interface CachedExecution {
 
 type DurableExecutionEntry =
   | { state: "in_progress"; token?: string; expiresAt: number }
-  | { state?: "done"; result: MuseActionExecutionResult; expiresAt: number };
+  | { state?: "done"; result: MuseActionExecutionResult; expiresAt: number }
+  | { state: "aborted_uncertain"; result: MuseActionExecutionResult; expiresAt: number };
 
 const IDEMPOTENCY_TTL_MS = 15 * 60 * 1000;
 const IN_PROGRESS_LEASE_MS = 3 * 60 * 1000;
@@ -126,6 +127,7 @@ async function claimDurableToolCall(
 ): Promise<
   | { kind: "claimed"; token: string }
   | { kind: "done"; result: MuseActionExecutionResult }
+  | { kind: "aborted_uncertain"; result: MuseActionExecutionResult }
   | { kind: "in_progress" }
   | { kind: "conflict" }
 > {
@@ -139,6 +141,9 @@ async function claimDurableToolCall(
       if (existing && typeof existing.expiresAt === "number" && existing.expiresAt > now) {
         if (existing.state === "in_progress") {
           return { kind: "in_progress" };
+        }
+        if (existing.state === "aborted_uncertain" && existing.result) {
+          return { kind: "aborted_uncertain", result: existing.result };
         }
         if ("result" in existing && existing.result) {
           return { kind: "done", result: existing.result };
@@ -188,7 +193,10 @@ async function settleDurableToolCall(
   accountId: string,
   toolCallId: string,
   token: string,
-  outcome: { kind: "done"; result: MuseActionExecutionResult } | { kind: "release" },
+  outcome:
+    | { kind: "done"; result: MuseActionExecutionResult }
+    | { kind: "aborted_uncertain"; result: MuseActionExecutionResult }
+    | { kind: "release" },
   now: number,
 ): Promise<void> {
   try {
@@ -203,6 +211,12 @@ async function settleDurableToolCall(
       if (outcome.kind === "done") {
         next[toolCallId] = {
           state: "done",
+          result: outcome.result,
+          expiresAt: now + IDEMPOTENCY_TTL_MS,
+        };
+      } else if (outcome.kind === "aborted_uncertain") {
+        next[toolCallId] = {
+          state: "aborted_uncertain",
           result: outcome.result,
           expiresAt: now + IDEMPOTENCY_TTL_MS,
         };
@@ -263,6 +277,9 @@ export async function executeMuseAction(params: {
       completedByKey.set(dedupKey, { result: claim.result, expiresAt: now + IDEMPOTENCY_TTL_MS });
       return { ...claim.result, deduplicated: true };
     }
+    if (claim.kind === "aborted_uncertain") {
+      return claim.result;
+    }
     if (claim.kind === "in_progress") {
       return {
         ok: false,
@@ -292,7 +309,11 @@ export async function executeMuseAction(params: {
     }
   }
 
-  const runPromise = performMuseAction(input, accountId, scope, leaseAbort.signal);
+  let sideEffectStarted = false;
+  const markSideEffectStarted = () => {
+    sideEffectStarted = true;
+  };
+  const runPromise = performMuseAction(input, accountId, scope, leaseAbort.signal, markSideEffectStarted);
   if (dedupKey) {
     inFlightByKey.set(dedupKey, runPromise);
   }
@@ -316,14 +337,38 @@ export async function executeMuseAction(params: {
         pruneIdempotencyCache(now);
         completedByKey.set(dedupKey, { result, expiresAt: now + IDEMPOTENCY_TTL_MS });
         await settleDurableToolCall(accountId, cleanToolCallId, claimToken, { kind: "done", result }, now);
+      } else if (sideEffectStarted && (leaseAbort.signal.aborted || result.status === "lease_lost")) {
+        // A side effect was ALREADY in flight when ownership/budget aborted — lock the durable
+        // entry as `aborted_uncertain` instead of releasing so retries cannot duplicate it!
+        const uncertain = abortedInFlightResult();
+        await settleDurableToolCall(
+          accountId,
+          cleanToolCallId,
+          claimToken,
+          { kind: "aborted_uncertain", result: uncertain },
+          now,
+        );
+        return uncertain;
       } else {
         await settleDurableToolCall(accountId, cleanToolCallId, claimToken, { kind: "release" }, now);
       }
+    } else if (!result.ok && sideEffectStarted && (leaseAbort.signal.aborted || result.status === "lease_lost")) {
+      return abortedInFlightResult();
     }
     return result;
   } catch (err) {
     if (claimToken && cleanToolCallId) {
-      await settleDurableToolCall(accountId, cleanToolCallId, claimToken, { kind: "release" }, Date.now());
+      if (sideEffectStarted && leaseAbort.signal.aborted) {
+        await settleDurableToolCall(
+          accountId,
+          cleanToolCallId,
+          claimToken,
+          { kind: "aborted_uncertain", result: abortedInFlightResult() },
+          Date.now(),
+        );
+      } else {
+        await settleDurableToolCall(accountId, cleanToolCallId, claimToken, { kind: "release" }, Date.now());
+      }
     }
     throw err;
   } finally {
@@ -344,11 +389,21 @@ function leaseLostResult(): MuseActionExecutionResult {
   };
 }
 
+function abortedInFlightResult(): MuseActionExecutionResult {
+  return {
+    ok: false,
+    status: "aborted_in_flight",
+    httpStatus: 503,
+    message: "操作在执行途中因租约或超时中断且结果不确定，为防重复执行已锁定本审批单，请刷新页面核对片库或队列。",
+  };
+}
+
 async function performMuseAction(
   input: MuseActionInput,
   accountId: string,
   scope: WorkflowScope,
   signal?: AbortSignal,
+  markSideEffectStarted?: () => void,
 ): Promise<MuseActionExecutionResult> {
   if (signal?.aborted) return leaseLostResult();
   const { action, tmdbId, mediaType, title, reason, storageId, seasonNumber } = input;
@@ -393,6 +448,7 @@ async function performMuseAction(
   if (signal?.aborted) return leaseLostResult();
 
   if (action === "acquire_movie") {
+    markSideEffectStarted?.();
     const res = await queueCandidateTracking(candidateId, targetStorageId ?? undefined, accountId);
     const ok = res.status === "queued" || res.status === "already_tracked" || res.status === "already_running";
     const errMsg = res.status === "unsupported" ? res.message : undefined;
@@ -408,6 +464,7 @@ async function performMuseAction(
   }
 
   if (action === "acquire_series") {
+    markSideEffectStarted?.();
     const res = await queueCandidateSeries(candidateId, targetStorageId ?? undefined, accountId);
     const ok = res.status === "queued" || res.status === "already_tracked" || res.status === "already_running";
     const errMsg = res.status === "unsupported" ? res.message : undefined;
@@ -448,6 +505,7 @@ async function performMuseAction(
       };
     }
     if (signal?.aborted) return leaseLostResult();
+    markSideEffectStarted?.();
     const body = (reason ?? "").trim() || `请为《${title}》更换更清晰的画质或更稳定的片源版本`;
     const now = new Date().toISOString();
     await repo.createUserMessage({
@@ -481,7 +539,21 @@ async function performMuseAction(
     };
   }
   if (signal?.aborted) return leaseLostResult();
-  const provider = new AssrtSubtitleProvider({ token });
+  const provider = new AssrtSubtitleProvider({
+    token,
+    ...(signal
+      ? {
+          fetchJson: async (url: string) => {
+            const resp = await fetch(url, {
+              headers: { Accept: "application/json" },
+              signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+            });
+            if (!resp.ok) throw new Error(`assrt HTTP ${resp.status}`);
+            return resp.json();
+          },
+        }
+      : {}),
+  });
   const candidates = await provider.search(title);
   if (signal?.aborted) return leaseLostResult();
   if (candidates.length === 0) {
@@ -504,6 +576,7 @@ async function performMuseAction(
     };
   }
   const normalizedType: MediaType = mediaType;
+  markSideEffectStarted?.();
   const landed = await ingestAssrtSubtitlePackage({
     repository: repo,
     accountId,
@@ -512,8 +585,12 @@ async function performMuseAction(
     candidateId: top.id,
     files,
     refreshFiles: () => provider.detail(top.id),
+    ...(signal ? { signal } : {}),
     ...(seasonNumber ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),
   });
+  if (signal?.aborted && landed.status !== "succeeded") {
+    return abortedInFlightResult();
+  }
   const ok = landed.status === "succeeded";
   return {
     ok,

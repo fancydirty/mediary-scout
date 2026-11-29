@@ -370,9 +370,12 @@ function decodeContentEncodingBounded(
 
 export async function downloadExternalSubtitleBytes(
   rawUrl: string,
-  options: { maxBytes: number; timeoutMs?: number },
+  options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal | undefined },
 ): Promise<Buffer> {
   const errorPrefix = "LOCAL_SUBTITLE_DOWNLOAD_FAILED";
+  if (options.signal?.aborted) {
+    throw new Error(`${errorPrefix}: download aborted`);
+  }
   const maxBytes = options.maxBytes;
   const deadlineMs = Date.now() + (options.timeoutMs ?? SUBTITLE_DOWNLOAD_TIMEOUT_MS);
   const guardedLookup = createGuardedDnsLookup(errorPrefix);
@@ -380,6 +383,9 @@ export async function downloadExternalSubtitleBytes(
   let currentUrl = assertSafeExternalHttpUrl(rawUrl, errorPrefix);
 
   for (let hop = 0; hop <= MAX_DOWNLOAD_REDIRECT_HOPS; hop += 1) {
+    if (options.signal?.aborted) {
+      throw new Error(`${errorPrefix}: download aborted`);
+    }
     const remainingMs = deadlineMs - Date.now();
     if (remainingMs <= 0) {
       throw new Error(`${errorPrefix}: download timed out`);
@@ -417,6 +423,7 @@ export async function downloadExternalSubtitleBytes(
           agent: false,
           lookup: guardedLookup,
           timeout: remainingMs,
+          ...(options.signal ? { signal: options.signal } : {}),
         },
         (res) => {
           const status = res.statusCode ?? 0;
@@ -838,9 +845,15 @@ export async function ingestAssrtSubtitlePackage(input: {
   targetEpisodeCode?: string;
   rootDir?: string;
   fetchBinary?: SubtitleBinaryFetcher;
+  signal?: AbortSignal | undefined;
 }): Promise<LocalSubtitleLandResult> {
   const fetcher: SubtitleBinaryFetcher =
-    input.fetchBinary ?? ((url, opts) => downloadExternalSubtitleBytes(url, opts));
+    input.fetchBinary ??
+    ((url, opts) =>
+      downloadExternalSubtitleBytes(url, {
+        ...opts,
+        ...(input.signal ? { signal: input.signal } : {}),
+      }));
 
   const directEntries = input.files.filter((file) => {
     const clean = sanitizeSubtitleFileName(file.filename);

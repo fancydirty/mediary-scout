@@ -592,6 +592,10 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   upsertTmdbEnrichment?(record: TmdbEnrichmentRecord): Promise<void>;
   /** Append or replace one message in an account's single continuous Muse timeline. */
   appendMuseMessage?(entry: MuseMessageRecord): Promise<void>;
+  /** Exact primary-key lookup of a single Muse message scoped to `accountId` (no newest-N cap). */
+  getMuseMessageById?(accountId: string, messageId: string): Promise<MuseMessageRecord | null>;
+  /** Locate the newest assistant Muse message containing a tool part with exact `toolCallId` (no newest-N cap). */
+  findMuseMessageByToolCallId?(accountId: string, toolCallId: string): Promise<MuseMessageRecord | null>;
   /**
    * Conditionally update a Muse message's `partsJson` ONLY when the stored value still
    * matches `expectedPartsJson` (scoped to `accountId` + `messageId`). Prevents concurrent
@@ -1402,6 +1406,47 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       return;
     }
     this.museMessages.set(entry.id, { ...entry });
+  }
+
+  async getMuseMessageById(accountId: string, messageId: string): Promise<MuseMessageRecord | null> {
+    const existing = this.museMessages.get(messageId);
+    if (
+      !existing ||
+      existing.accountId !== accountId ||
+      !VALID_MUSE_ROLES.has(existing.role) ||
+      !VALID_MUSE_CHANNELS.has(existing.channel)
+    ) {
+      return null;
+    }
+    return { ...existing };
+  }
+
+  async findMuseMessageByToolCallId(accountId: string, toolCallId: string): Promise<MuseMessageRecord | null> {
+    const rows = [...this.museMessages.values()]
+      .filter(
+        (m) =>
+          m.accountId === accountId &&
+          m.role === "assistant" &&
+          VALID_MUSE_CHANNELS.has(m.channel) &&
+          m.partsJson.includes(toolCallId),
+      )
+      .sort((a, b) =>
+        a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : b.id.localeCompare(a.id),
+      );
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.partsJson) as unknown;
+        if (
+          Array.isArray(parsed) &&
+          parsed.some((p) => p && typeof p === "object" && (p as { toolCallId?: unknown }).toolCallId === toolCallId)
+        ) {
+          return { ...row };
+        }
+      } catch {
+        continue;
+      }
+    }
+    return null;
   }
 
   async compareAndUpdateMuseMessageParts(
