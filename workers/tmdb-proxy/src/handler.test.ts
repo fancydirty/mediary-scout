@@ -825,4 +825,63 @@ describe("edge cache, multi-token pool, and isolate rate limiting", () => {
     expect(Number(blocked.headers.get("Retry-After"))).toBeGreaterThan(0);
     expect(blocked.headers.get("Access-Control-Allow-Origin")).toBe("https://mediaryscout.app");
   });
+
+  it("keys edge cache on the incoming request origin, refuses caching 204 images, narrows credits TTL, and isolates img/json rate domains", async () => {
+    // 1. Edge cache keys use the incoming request origin (same zone for Cloudflare Cache API).
+    const edgeCache = fakeEdgeCache();
+    const pending: Promise<unknown>[] = [];
+    await handleTmdbProxy({
+      request: new Request("https://tmdb-proxy.mediaryscout.app/movie/550"),
+      kv: fakeKv(),
+      edgeCache,
+      waitUntil: (p) => pending.push(p),
+      token: "k",
+      originFetch: async () => new Response('{"id":550}', { status: 200 }),
+    });
+    await Promise.all(pending);
+    expect([...edgeCache.entries.keys()]).toEqual(["https://tmdb-proxy.mediaryscout.app/__edge-cache/api/movie/550"]);
+
+    // 2. Non-200 2xx image (204) is never written to edgeCache and returns Cache-Control: no-store.
+    const imgEdge = fakeEdgeCache();
+    const imgPending: Promise<unknown>[] = [];
+    const img204 = await handleTmdbProxy({
+      request: new Request("https://tmdb-proxy.mediaryscout.app/img/t/p/w342/empty.jpg"),
+      kv: fakeKv(),
+      edgeCache: imgEdge,
+      waitUntil: (p) => imgPending.push(p),
+      token: "k",
+      originFetch: async () => new Response(null, { status: 204 }),
+    });
+    await Promise.all(imgPending);
+    expect(img204.status).toBe(204);
+    expect(img204.headers.get("Cache-Control")).toBe("no-store");
+    expect(imgEdge.entries.size).toBe(0);
+
+    // 3. Only `tv/<id>?append_to_response=credits` gets the 7d credits TTL; other append values stay on SHORT_TTL_SECONDS.
+    const creditsKv = fakeKv();
+    await handleTmdbProxy({
+      request: new Request("https://w.example/tv/1396?append_to_response=credits&language=zh-CN"),
+      kv: creditsKv,
+      token: "k",
+      originFetch: async () => new Response('{"id":1396}', { status: 200 }),
+    });
+    expect(creditsKv.puts[0]?.ttl).toBe(7 * 24 * 60 * 60 + STALE_TAIL_SECONDS);
+
+    const videosKv = fakeKv();
+    await handleTmdbProxy({
+      request: new Request("https://w.example/tv/1396?append_to_response=videos&language=zh-CN"),
+      kv: videosKv,
+      token: "k",
+      originFetch: async () => new Response('{"id":1396}', { status: 200 }),
+    });
+    expect(videosKv.puts[0]?.ttl).toBe(SHORT_TTL_SECONDS + STALE_TAIL_SECONDS);
+
+    // 4. Full `img:` bucket table must never reject `json:` requests, and rejects extra `img:` IPs in O(1).
+    const smallLimiter = new IsolateRateLimiter(2);
+    expect(smallLimiter.check("img:1.1.1.1", 10, 60_000, 1000).allowed).toBe(true);
+    expect(smallLimiter.check("img:2.2.2.2", 10, 60_000, 1000).allowed).toBe(true);
+    expect(smallLimiter.check("img:3.3.3.3", 10, 60_000, 1000).allowed).toBe(false);
+    expect(smallLimiter.check("img:4.4.4.4", 10, 60_000, 1000).allowed).toBe(false);
+    expect(smallLimiter.check("json:9.9.9.9", 10, 60_000, 1000).allowed).toBe(true);
+  });
 });

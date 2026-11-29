@@ -43,8 +43,11 @@ export const SHORT_TTL_SECONDS = 2 * 60 * 60;                // 2h: patrol serie
  *  failure/timeout/5xx/429) — semantic answers like 404 pass through. */
 export const STALE_TAIL_SECONDS = 14 * 24 * 60 * 60;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 3500; // below the app client's 4.5s budget
-const EDGE_CACHE_ORIGIN = "https://tmdb-edge-cache.mediaryscout.internal";
 const MAX_JSON_EDGE_TTL_SECONDS = 24 * 60 * 60; // cap edge cache entry at 24h
+
+function edgeCacheOriginFor(request: Request): string {
+  return new URL(request.url).origin;
+}
 
 /** Lightweight per-IP fixed-window rate limiter inside the Worker isolate to stop
  *  runaway client loops or scrapers from burning Worker/KV quotas while remaining
@@ -66,10 +69,22 @@ interface RateBucket {
   count: number;
 }
 
-const MAX_RATE_BUCKETS = 5_000;
+interface RateDomain {
+  buckets: Map<string, RateBucket>;
+  /** When full of active buckets, remember the earliest expiry so subsequent unknown callers
+   *  reject in O(1) without rescanning all MAX_RATE_BUCKETS entries on every request. */
+  fullUntilMs: number;
+}
+
+const MAX_RATE_BUCKETS_PER_DOMAIN = 5_000;
 
 export class IsolateRateLimiter {
-  private readonly buckets = new Map<string, RateBucket>();
+  private readonly domains = new Map<string, RateDomain>();
+  private readonly maxBucketsPerDomain: number;
+
+  constructor(maxBucketsPerDomain: number = MAX_RATE_BUCKETS_PER_DOMAIN) {
+    this.maxBucketsPerDomain = maxBucketsPerDomain;
+  }
 
   check(
     key: string,
@@ -77,27 +92,43 @@ export class IsolateRateLimiter {
     windowMs: number,
     nowMs: number,
   ): { allowed: true } | { allowed: false; retryAfterSec: number } {
-    const existing = this.buckets.get(key);
+    const colonIdx = key.indexOf(":");
+    const domainName = colonIdx > 0 ? key.slice(0, colonIdx) : "default";
+    let domain = this.domains.get(domainName);
+    if (!domain) {
+      domain = { buckets: new Map<string, RateBucket>(), fullUntilMs: 0 };
+      this.domains.set(domainName, domain);
+    }
+
+    const existing = domain.buckets.get(key);
     if (!existing || nowMs >= existing.resetAtMs) {
-      if (this.buckets.size >= MAX_RATE_BUCKETS) {
+      if (!existing && domain.buckets.size >= this.maxBucketsPerDomain) {
+        if (nowMs < domain.fullUntilMs) {
+          return {
+            allowed: false,
+            retryAfterSec: Math.max(1, Math.ceil((domain.fullUntilMs - nowMs) / 1000)),
+          };
+        }
         // Evict ONLY expired buckets; never evict an active client's bucket (otherwise IP churn
         // could reset rate limits). If still full of active buckets, fail closed briefly.
         let earliestResetMs = nowMs + windowMs;
-        for (const [k, b] of this.buckets) {
+        for (const [k, b] of domain.buckets) {
           if (nowMs >= b.resetAtMs) {
-            this.buckets.delete(k);
+            domain.buckets.delete(k);
           } else if (b.resetAtMs < earliestResetMs) {
             earliestResetMs = b.resetAtMs;
           }
         }
-        if (this.buckets.size >= MAX_RATE_BUCKETS) {
+        if (domain.buckets.size >= this.maxBucketsPerDomain) {
+          domain.fullUntilMs = earliestResetMs;
           return {
             allowed: false,
             retryAfterSec: Math.max(1, Math.ceil((earliestResetMs - nowMs) / 1000)),
           };
         }
+        domain.fullUntilMs = 0;
       }
-      this.buckets.set(key, { resetAtMs: nowMs + windowMs, count: 1 });
+      domain.buckets.set(key, { resetAtMs: nowMs + windowMs, count: 1 });
       return { allowed: true };
     }
     if (existing.count >= limit) {
@@ -153,6 +184,7 @@ function envelopeFor(body: string, freshTtlSeconds: number, nowMs: number): stri
 }
 
 const TV_SEASON_PATH_RE = /^tv\/\d+\/season\/\d+(?:\/|$)/;
+const TV_DETAIL_PATH_RE = /^tv\/\d+$/;
 
 function ttlForRequest(path: string, key: string): number {
   if (path.startsWith("movie/")) return MOVIE_TTL_SECONDS;
@@ -160,8 +192,11 @@ function ttlForRequest(path: string, key: string): number {
     return TV_CREDITS_TTL_SECONDS;
   }
   if (TV_SEASON_PATH_RE.test(path)) return TV_SEASON_TTL_SECONDS;
-  if (path.startsWith("tv/") && key.includes("append_to_response=")) {
-    return TV_CREDITS_TTL_SECONDS;
+  if (TV_DETAIL_PATH_RE.test(path)) {
+    const queryIdx = key.indexOf("?");
+    if (queryIdx !== -1 && new URLSearchParams(key.slice(queryIdx + 1)).get("append_to_response") === "credits") {
+      return TV_CREDITS_TTL_SECONDS;
+    }
   }
   return SHORT_TTL_SECONDS;
 }
@@ -272,9 +307,30 @@ function scheduleBg(waitUntil: ((p: Promise<unknown>) => void) | undefined, p: P
   }
 }
 
+function putJsonEdgeCache(
+  edgeCache: EdgeCacheLike | undefined,
+  waitUntil: ((p: Promise<unknown>) => void) | undefined,
+  cacheKeyUrl: string,
+  body: string,
+  freshnessSeconds: number,
+): void {
+  if (!edgeCache) return;
+  const edgeTtl = Math.min(MAX_JSON_EDGE_TTL_SECONDS, Math.floor(freshnessSeconds));
+  if (edgeTtl < 1) return;
+  const edgeRes = new Response(body, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json;charset=utf-8",
+      "Cache-Control": `public, max-age=${edgeTtl}`,
+    },
+  });
+  scheduleBg(waitUntil, edgeCache.put(cacheKeyUrl, edgeRes));
+}
+
 /** Binary passthrough for poster images backed by the POP edge cache (`caches.default`)
  *  when available. Never caches non-200 responses or empty HEAD bodies. */
 async function handleImageProxy(
+  edgeOrigin: string,
   rest: string,
   method: "GET" | "HEAD",
   originFetch: typeof fetch,
@@ -289,10 +345,10 @@ async function handleImageProxy(
     });
   }
 
-  const cacheKeyUrl = `${EDGE_CACHE_ORIGIN}/img/${rest}`;
+  const cacheKeyUrl = `${edgeOrigin}/__edge-cache/img/${rest}`;
   if (edgeCache) {
     const edgeHit = await edgeCache.match(cacheKeyUrl).catch(() => undefined);
-    if (edgeHit && edgeHit.ok) {
+    if (edgeHit && edgeHit.status === 200) {
       const hitHeaders: Record<string, string> = {
         "Cache-Control": "public, max-age=31536000, immutable",
         "X-Cache": "EDGE-HIT",
@@ -321,14 +377,15 @@ async function handleImageProxy(
       headers: { "Cache-Control": "no-store" },
     });
   }
+  const contentLength = originResponse.headers.get("Content-Length");
+  const isCacheable200 = originResponse.status === 200 && contentLength !== "0";
   const headers: Record<string, string> = {
-    "Cache-Control": originResponse.ok ? "public, max-age=31536000, immutable" : "no-store",
+    "Cache-Control": isCacheable200 ? "public, max-age=31536000, immutable" : "no-store",
   };
   const contentType = originResponse.headers.get("Content-Type");
   if (contentType !== null) {
     headers["Content-Type"] = contentType;
   }
-  const contentLength = originResponse.headers.get("Content-Length");
   if (contentLength !== null) {
     headers["Content-Length"] = contentLength;
   }
@@ -337,7 +394,7 @@ async function handleImageProxy(
     return new Response(null, { status: originResponse.status, headers });
   }
   const response = new Response(originResponse.body, { status: originResponse.status, headers });
-  if (edgeCache && originResponse.ok) {
+  if (edgeCache && isCacheable200) {
     scheduleBg(waitUntil, edgeCache.put(cacheKeyUrl, response.clone()));
   }
   return response;
@@ -390,8 +447,10 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
     }
   }
 
+  const edgeOrigin = edgeCacheOriginFor(request);
   if (isImagePath) {
     return handleImageProxy(
+      edgeOrigin,
       path.slice("img/".length),
       request.method === "HEAD" ? "HEAD" : "GET",
       originFetch,
@@ -405,12 +464,12 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
   }
 
   const key = cacheKeyFor(request);
-  const jsonEdgeKey = `${EDGE_CACHE_ORIGIN}/api/${key}`;
+  const jsonEdgeKey = `${edgeOrigin}/__edge-cache/api/${key}`;
 
   // 1. Check POP edge cache BEFORE KV (0 KV read cost for hot titles & trending feeds).
   if (deps.edgeCache) {
     const edgeHit = await deps.edgeCache.match(jsonEdgeKey).catch(() => undefined);
-    if (edgeHit && edgeHit.ok) {
+    if (edgeHit && edgeHit.status === 200) {
       return new Response(edgeHit.body, {
         status: 200,
         headers: jsonHeaders("EDGE-HIT", request),
@@ -428,18 +487,8 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
       const body = cached === null ? cachedRaw : cached.body;
       // Only populate edge cache for v1 envelopes with a known `freshUntil`; legacy raw KV
       // entries lack an embedded expiry so caching them at edge could outlive KV expiration.
-      if (deps.edgeCache && cached !== null) {
-        const remainingSec = Math.min(MAX_JSON_EDGE_TTL_SECONDS, Math.floor((cached.freshUntil - currentNow) / 1000));
-        if (remainingSec >= 1) {
-          const edgeRes = new Response(body, {
-            status: 200,
-            headers: {
-              "Content-Type": "application/json;charset=utf-8",
-              "Cache-Control": `public, max-age=${remainingSec}`,
-            },
-          });
-          scheduleBg(deps.waitUntil, deps.edgeCache.put(jsonEdgeKey, edgeRes));
-        }
+      if (cached !== null) {
+        putJsonEdgeCache(deps.edgeCache, deps.waitUntil, jsonEdgeKey, body, (cached.freshUntil - currentNow) / 1000);
       }
       return new Response(body, {
         status: 200,
@@ -449,10 +498,12 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
     staleBody = cached.body;
   }
 
-  // 3. Fetch TMDB origin (with deterministic token pool rotation & single retry on 429).
+  // 3. Fetch TMDB origin (with deterministic token pool rotation & single retry on 429,
+  //    sharing one overall timeout budget across attempts).
   const originUrl = `${TMDB_ORIGIN}/${key}`;
   const tokens = buildTokenPool(token, deps.extraTokens);
   const startIdx = tokens.length > 1 ? hashString(key) % tokens.length : 0;
+  const upstreamDeadlineSignal = AbortSignal.timeout(timeoutMs);
   let originResponse: Response | null = null;
   let body = "";
   let lastError: unknown = null;
@@ -464,7 +515,7 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
       originResponse = await originFetch(originUrl, {
         method: "GET",
         headers: { Authorization: `Bearer ${activeToken}`, "Content-Type": "application/json;charset=utf-8" },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: upstreamDeadlineSignal,
       });
       body = await originResponse.text();
       if (originResponse.status === 429 && attempt + 1 < maxAttempts) {
@@ -500,17 +551,7 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
   }
   const ttl = isTrendingFeedRequest(key) ? TRENDING_TTL_SECONDS : ttlForRequest(path, key);
   await deps.kv.put(key, envelopeFor(body, ttl, now()), { expirationTtl: ttl + STALE_TAIL_SECONDS });
-  if (deps.edgeCache) {
-    const edgeTtl = Math.min(MAX_JSON_EDGE_TTL_SECONDS, ttl);
-    const edgeRes = new Response(body, {
-      status: 200,
-      headers: {
-        "Content-Type": "application/json;charset=utf-8",
-        "Cache-Control": `public, max-age=${edgeTtl}`,
-      },
-    });
-    scheduleBg(deps.waitUntil, deps.edgeCache.put(jsonEdgeKey, edgeRes));
-  }
+  putJsonEdgeCache(deps.edgeCache, deps.waitUntil, jsonEdgeKey, body, ttl);
   return new Response(body, { status: 200, headers: jsonHeaders("MISS", request) });
 }
 
