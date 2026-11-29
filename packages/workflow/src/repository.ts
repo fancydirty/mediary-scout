@@ -700,9 +700,9 @@ export interface DurableMuseToolCallUncertainResult {
 
 export type DurableMuseToolCallRecord =
   | { state: "in_progress"; token: string; expiresAt: number }
-  | { state: "done"; result: DurableMuseToolCallResult; expiresAt: number }
+  | { state: "done"; token: string; result: DurableMuseToolCallResult; expiresAt: number }
   | { state: "aborted_uncertain"; result: DurableMuseToolCallUncertainResult }
-  | { state: "released" };
+  | { state: "released"; token: string };
 
 function isValidHttpStatusCode(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 200 && value <= 599;
@@ -748,7 +748,8 @@ export function parseDurableMuseToolCallSetting(raw: string): DurableMuseToolCal
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const obj = parsed as Record<string, unknown>;
   if (obj.state === "released") {
-    return { state: "released" };
+    if (typeof obj.token !== "string" || obj.token.length === 0) return null;
+    return { state: "released", token: obj.token };
   }
   if (obj.state === "in_progress") {
     if (
@@ -762,10 +763,17 @@ export function parseDurableMuseToolCallSetting(raw: string): DurableMuseToolCal
     return { state: "in_progress", token: obj.token, expiresAt: obj.expiresAt };
   }
   if (obj.state === "done") {
-    if (typeof obj.expiresAt !== "number" || !Number.isFinite(obj.expiresAt)) return null;
+    if (
+      typeof obj.token !== "string" ||
+      obj.token.length === 0 ||
+      typeof obj.expiresAt !== "number" ||
+      !Number.isFinite(obj.expiresAt)
+    ) {
+      return null;
+    }
     const result = parseDurableMuseToolCallResult(obj.result);
     if (!result) return null;
-    return { state: "done", result, expiresAt: obj.expiresAt };
+    return { state: "done", token: obj.token, result, expiresAt: obj.expiresAt };
   }
   if (obj.state === "aborted_uncertain") {
     const result = parseDurableMuseToolCallResult(obj.result);

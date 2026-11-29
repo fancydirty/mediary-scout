@@ -382,27 +382,49 @@ function runMusePersistenceSuite(name: string, createRepo: () => MuseRepo) {
     it("pruneExpiredMuseToolCallSettings cleans released and expired rows while strictly preserving uncertain, active, and malformed locks", async () => {
       const repo = createRepo();
       const now = 1_750_000_000_000;
-      await repo.setAccountSetting("acct_prune", "muse:tool_call:released", JSON.stringify({ state: "released" }));
+      await repo.setAccountSetting(
+        "acct_prune",
+        "muse:tool_call:released",
+        JSON.stringify({ state: "released", token: "tok_rel_1" }),
+      );
       await repo.setAccountSetting(
         "acct_prune",
         "muse:tool_call:expired_done",
-        JSON.stringify({ state: "done", result: { ok: true, status: "ok", httpStatus: 200, message: "" }, expiresAt: now - 1 }),
+        JSON.stringify({
+          state: "done",
+          token: "tok_done_1",
+          result: { ok: true, status: "ok", httpStatus: 200, message: "" },
+          expiresAt: now - 1,
+        }),
       );
       await repo.setAccountSetting(
         "acct_prune",
         "muse:tool_call:active_done",
-        JSON.stringify({ state: "done", result: { ok: true, status: "ok", httpStatus: 200, message: "" }, expiresAt: now + 60_000 }),
+        JSON.stringify({
+          state: "done",
+          token: "tok_done_2",
+          result: { ok: true, status: "ok", httpStatus: 200, message: "" },
+          expiresAt: now + 60_000,
+        }),
       );
       await repo.setAccountSetting(
         "acct_prune",
         "muse:tool_call:uncertain",
-        JSON.stringify({ state: "aborted_uncertain", result: { ok: false, status: "aborted_in_flight", httpStatus: 503, message: "lock" } }),
+        JSON.stringify({
+          state: "aborted_uncertain",
+          result: { ok: false, status: "aborted_in_flight", httpStatus: 503, message: "lock" },
+        }),
       );
       await repo.setAccountSetting("acct_prune", "muse:tool_call:malformed", "");
       await repo.setAccountSetting(
         "acct_prune",
+        "muse:tool_call:malformed_released_no_token",
+        JSON.stringify({ state: "released" }),
+      );
+      await repo.setAccountSetting(
+        "acct_prune",
         "muse:tool_call:malformed_done_no_result",
-        JSON.stringify({ state: "done", expiresAt: now - 1 }),
+        JSON.stringify({ state: "done", token: "tok_bad_1", expiresAt: now - 1 }),
       );
       await repo.setAccountSetting(
         "acct_prune",
@@ -412,14 +434,23 @@ function runMusePersistenceSuite(name: string, createRepo: () => MuseRepo) {
       await repo.setAccountSetting(
         "acct_prune",
         "muse:tool_call:malformed_http_600",
-        JSON.stringify({ state: "done", result: { ok: true, status: "ok", httpStatus: 600, message: "" }, expiresAt: now - 1 }),
+        JSON.stringify({
+          state: "done",
+          token: "tok_bad_2",
+          result: { ok: true, status: "ok", httpStatus: 600, message: "" },
+          expiresAt: now - 1,
+        }),
       );
       await repo.setAccountSetting(
         "acct_prune",
         "muse:tool_call:expired_inprogress_valid",
         JSON.stringify({ state: "in_progress", token: "tok_1", expiresAt: now - 1 }),
       );
-      await repo.setAccountSetting("acct_prune", "muse:toolXcall:other", JSON.stringify({ state: "released" }));
+      await repo.setAccountSetting(
+        "acct_prune",
+        "muse:toolXcall:other",
+        JSON.stringify({ state: "released", token: "tok_other" }),
+      );
 
       const removed = await repo.pruneExpiredMuseToolCallSettings("acct_prune", now);
       expect(removed).toBe(3);
@@ -429,6 +460,7 @@ function runMusePersistenceSuite(name: string, createRepo: () => MuseRepo) {
       expect(await repo.getAccountSetting("acct_prune", "muse:tool_call:active_done")).not.toBeNull();
       expect(await repo.getAccountSetting("acct_prune", "muse:tool_call:uncertain")).not.toBeNull();
       expect(await repo.getAccountSetting("acct_prune", "muse:tool_call:malformed")).toBe("");
+      expect(await repo.getAccountSetting("acct_prune", "muse:tool_call:malformed_released_no_token")).not.toBeNull();
       expect(await repo.getAccountSetting("acct_prune", "muse:tool_call:malformed_done_no_result")).not.toBeNull();
       expect(await repo.getAccountSetting("acct_prune", "muse:tool_call:malformed_inprogress_no_token")).not.toBeNull();
       expect(await repo.getAccountSetting("acct_prune", "muse:tool_call:malformed_http_600")).not.toBeNull();

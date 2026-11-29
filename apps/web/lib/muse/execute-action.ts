@@ -186,10 +186,10 @@ async function settleDurableToolCall(
       if (!cur || cur.state !== "in_progress" || cur.token !== token) return;
       const next: DurableMuseToolCallRecord =
         outcome.kind === "done"
-          ? { state: "done", result: outcome.result, expiresAt: now + IDEMPOTENCY_TTL_MS }
+          ? { state: "done", token, result: outcome.result, expiresAt: now + IDEMPOTENCY_TTL_MS }
           : outcome.kind === "aborted_uncertain"
             ? { state: "aborted_uncertain", result: outcome.result }
-            : { state: "released" };
+            : { state: "released", token };
       const won = await repo.compareAndSetAccountSetting(accountId, key, raw, JSON.stringify(next));
       if (won) {
         if (outcome.kind === "release" || outcome.kind === "done") {

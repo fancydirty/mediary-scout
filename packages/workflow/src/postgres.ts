@@ -1527,12 +1527,15 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     const PAGE_SIZE = 100;
     const MAX_DELETES = 100;
     const escapedPrefix = MUSE_TOOL_CALL_SETTING_PREFIX.replace(/[\\%_]/g, "\\$&");
+    const ctids: string[] = [];
+    const xmins: string[] = [];
     const keys: string[] = [];
     const values: string[] = [];
     let cursor = "";
     while (keys.length < MAX_DELETES) {
-      const res = await this.pool.query<{ key: string; value: string }>(
-        "SELECT key, value FROM account_settings WHERE account_id = $1 AND key LIKE $2 ESCAPE '\\' AND key > $3 ORDER BY key ASC LIMIT $4",
+      const res = await this.pool.query<{ row_ctid: string; row_xmin: string; key: string; value: string }>(
+        "SELECT ctid::text AS row_ctid, xmin::text AS row_xmin, key, value FROM account_settings " +
+          "WHERE account_id = $1 AND key LIKE $2 ESCAPE '\\' AND key > $3 ORDER BY key ASC LIMIT $4",
         [accountId, `${escapedPrefix}%`, cursor, PAGE_SIZE],
       );
       if (res.rows.length === 0) break;
@@ -1542,6 +1545,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
           row.key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) &&
           isPrunableMuseToolCallSetting(row.value, nowMs)
         ) {
+          ctids.push(row.row_ctid);
+          xmins.push(row.row_xmin);
           keys.push(row.key);
           values.push(row.value);
           if (keys.length >= MAX_DELETES) break;
@@ -1551,11 +1556,14 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     }
     if (keys.length === 0) return 0;
 
-    // Single bounded value-guarded batch DELETE (eliminates N+1 round trips).
+    // Single bounded batch DELETE guarded by BOTH MVCC tuple version identity (ctid + xmin)
+    // and exact value (which itself carries a unique per-claim UUID token), preventing ABA deletion.
     const del = await this.pool.query(
-      "DELETE FROM account_settings AS a USING unnest($2::text[], $3::text[]) AS v(k, val) " +
-        "WHERE a.account_id = $1 AND a.key = v.k AND a.value = v.val",
-      [accountId, keys, values],
+      "DELETE FROM account_settings AS a " +
+        "USING unnest($2::tid[], $3::text[], $4::text[], $5::text[]) AS v(row_ctid, row_xmin, k, val) " +
+        "WHERE a.ctid = v.row_ctid AND a.xmin::text = v.row_xmin " +
+        "AND a.account_id = $1 AND a.key = v.k AND a.value = v.val",
+      [accountId, ctids, xmins, keys, values],
     );
     return Number(del.rowCount ?? 0);
   }
