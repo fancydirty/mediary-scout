@@ -52,9 +52,14 @@ interface CachedExecution {
   expiresAt: number;
 }
 
-type DurableExecutionEntry =
-  | { state: "in_progress"; token?: string; expiresAt: number }
-  | { state?: "done"; result: MuseActionExecutionResult; expiresAt: number };
+const StoredExecutionResultSchema = z.object({
+  ok: z.boolean(),
+  status: z.string().min(1),
+  httpStatus: z.number().int().min(100).max(599),
+  message: z.string(),
+  landedCount: z.number().int().nonnegative().optional(),
+  deduplicated: z.boolean().optional(),
+});
 
 const StoredUncertainResultSchema = z.object({
   ok: z.literal(false),
@@ -63,29 +68,37 @@ const StoredUncertainResultSchema = z.object({
   message: z.string().min(1),
 });
 
-function parseStoredUncertainResult(raw: string): MuseActionExecutionResult {
-  try {
-    const parsed = StoredUncertainResultSchema.safeParse(JSON.parse(raw));
-    if (parsed.success) {
-      return parsed.data;
-    }
-  } catch {
-    // fall through to canonical uncertain error result
-  }
-  return abortedInFlightResult();
-}
+const DurableToolCallEntrySchema = z.discriminatedUnion("state", [
+  z.object({
+    state: z.literal("in_progress"),
+    token: z.string().min(1),
+    expiresAt: z.number().finite(),
+  }),
+  z.object({
+    state: z.literal("done"),
+    result: StoredExecutionResultSchema,
+    expiresAt: z.number().finite(),
+  }),
+  z.object({
+    state: z.literal("aborted_uncertain"),
+    result: StoredUncertainResultSchema,
+  }),
+  z.object({
+    state: z.literal("released"),
+  }),
+]);
+
+type DurableToolCallEntry = z.infer<typeof DurableToolCallEntrySchema>;
 
 const IDEMPOTENCY_TTL_MS = 15 * 60 * 1000;
 const IN_PROGRESS_LEASE_MS = 3 * 60 * 1000;
 const IDEMPOTENCY_MAX_ENTRIES = 500;
-const DURABLE_IDEMPOTENCY_KEY = "muse:executed_tool_calls";
-const DURABLE_MAX_ENTRIES = 80;
-
-function durableUncertainKey(toolCallId: string): string {
-  return `muse:uncertain_tool_call:${toolCallId}`;
-}
 const completedByKey = new Map<string, CachedExecution>();
 const inFlightByKey = new Map<string, Promise<MuseActionExecutionResult>>();
+
+function durableToolCallKey(toolCallId: string): string {
+  return `muse:tool_call:${toolCallId}`;
+}
 
 export function clearMuseActionIdempotencyCacheForTests(): void {
   completedByKey.clear();
@@ -103,45 +116,21 @@ function pruneIdempotencyCache(now: number): void {
   }
 }
 
-function parseDurableDict(raw: string | null): Record<string, DurableExecutionEntry> {
-  if (!raw) return {};
+function parseDurableToolCallEntry(raw: string): DurableToolCallEntry | null {
   try {
-    const parsed = JSON.parse(raw) as Record<string, DurableExecutionEntry>;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed;
-    }
+    const parsed = DurableToolCallEntrySchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
   } catch {
-    // ignore malformed storage
+    return null;
   }
-  return {};
-}
-
-function pruneDurableDict(
-  dict: Record<string, DurableExecutionEntry>,
-  now: number,
-): Record<string, DurableExecutionEntry> {
-  const next: Record<string, DurableExecutionEntry> = {};
-  for (const [k, v] of Object.entries(dict)) {
-    if (v && typeof v.expiresAt === "number" && v.expiresAt > now) {
-      next[k] = v;
-    }
-  }
-  const keys = Object.keys(next);
-  if (keys.length > DURABLE_MAX_ENTRIES) {
-    keys
-      .sort((a, b) => (next[a]?.expiresAt ?? 0) - (next[b]?.expiresAt ?? 0))
-      .slice(0, keys.length - DURABLE_MAX_ENTRIES)
-      .forEach((k) => delete next[k]);
-  }
-  return next;
 }
 
 /**
- * Atomically claim `toolCallId` in shared repository storage BEFORE running any side effect.
- * Requires `compareAndSetAccountSettingsBatch` so uncertain locks can always be committed
- * atomically alongside dictionary removal, and rechecks the monotonic non-expiring uncertain
- * lock AFTER winning the CAS (releasing our token if observed) to guarantee linearizability
- * even when a retry pauses between pre-check and CAS.
+ * Atomically claim `toolCallId` on its dedicated single repository key (`muse:tool_call:<id>`)
+ * via single-key CAS BEFORE running any side effect.
+ * - Single-key linearizability: no dictionary capacity cap, no cross-key race, no post-CAS read.
+ * - Permanent `aborted_uncertain` records never expire and are never evicted.
+ * - Any non-null malformed value (including empty string `""`) fails closed as `aborted_uncertain`.
  */
 async function claimDurableToolCall(
   accountId: string,
@@ -155,45 +144,34 @@ async function claimDurableToolCall(
   | { kind: "conflict" }
 > {
   const token = randomUUID();
+  const key = durableToolCallKey(toolCallId);
   try {
     const repo = getWorkflowRepository();
-    if (!repo.compareAndSetAccountSettingsBatch) {
-      return { kind: "conflict" };
-    }
-    const uncertainKey = durableUncertainKey(toolCallId);
-    // Fast pre-check of the non-expiring per-toolCallId uncertain lock.
-    const uncertainRaw = await repo.getAccountSetting(accountId, uncertainKey);
-    if (uncertainRaw) {
-      return { kind: "aborted_uncertain", result: parseStoredUncertainResult(uncertainRaw) };
-    }
-
     for (let attempt = 0; attempt < 6; attempt++) {
-      const raw = await repo.getAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY);
-      const dict = parseDurableDict(raw);
-      const existing = dict[toolCallId];
-      if (existing && typeof existing.expiresAt === "number" && existing.expiresAt > now) {
-        if (existing.state === "in_progress") {
+      const raw = await repo.getAccountSetting(accountId, key);
+      if (raw !== null) {
+        const existing = parseDurableToolCallEntry(raw);
+        if (!existing) {
+          // Malformed or empty non-null lock record: fail closed rather than allowing re-execution!
+          return { kind: "aborted_uncertain", result: abortedInFlightResult() };
+        }
+        if (existing.state === "aborted_uncertain") {
+          return { kind: "aborted_uncertain", result: existing.result };
+        }
+        if (existing.state === "in_progress" && existing.expiresAt > now) {
           return { kind: "in_progress" };
         }
-        if ("result" in existing && existing.result) {
+        if (existing.state === "done" && existing.expiresAt > now) {
           return { kind: "done", result: existing.result };
         }
       }
-      const next = pruneDurableDict(dict, now);
-      next[toolCallId] = { state: "in_progress", token, expiresAt: now + IN_PROGRESS_LEASE_MS };
-      const serialized = JSON.stringify(next);
-      const won = await repo.compareAndSetAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY, raw, serialized);
-      if (won) {
-        // Post-CAS recheck closes the two-read window: if an owner atomically moved this
-        // toolCallId to `uncertainKey` and cleared the dict between our pre-check and CAS,
-        // this monotonic read is guaranteed to see it before we authorize any side effect!
-        const postClaimUncertain = await repo.getAccountSetting(accountId, uncertainKey);
-        if (postClaimUncertain) {
-          await settleDurableToolCall(accountId, toolCallId, token, { kind: "release" }, Date.now());
-          return { kind: "aborted_uncertain", result: parseStoredUncertainResult(postClaimUncertain) };
-        }
-        return { kind: "claimed", token };
-      }
+      const next: DurableToolCallEntry = {
+        state: "in_progress",
+        token,
+        expiresAt: now + IN_PROGRESS_LEASE_MS,
+      };
+      const won = await repo.compareAndSetAccountSetting(accountId, key, raw, JSON.stringify(next));
+      if (won) return { kind: "claimed", token };
     }
     return { kind: "conflict" };
   } catch {
@@ -206,21 +184,20 @@ async function renewDurableToolCallLease(
   toolCallId: string,
   token: string,
 ): Promise<boolean> {
+  const key = durableToolCallKey(toolCallId);
   try {
     const repo = getWorkflowRepository();
-    const now = Date.now();
     for (let attempt = 0; attempt < 4; attempt++) {
-      const raw = await repo.getAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY);
-      const next = pruneDurableDict(parseDurableDict(raw), now);
-      const cur = next[toolCallId];
+      const raw = await repo.getAccountSetting(accountId, key);
+      if (raw === null) return false;
+      const cur = parseDurableToolCallEntry(raw);
       if (!cur || cur.state !== "in_progress" || cur.token !== token) return false;
-      next[toolCallId] = { state: "in_progress", token, expiresAt: now + IN_PROGRESS_LEASE_MS };
-      const won = await repo.compareAndSetAccountSetting(
-        accountId,
-        DURABLE_IDEMPOTENCY_KEY,
-        raw,
-        JSON.stringify(next),
-      );
+      const next: DurableToolCallEntry = {
+        state: "in_progress",
+        token,
+        expiresAt: Math.max(cur.expiresAt + 1, Date.now() + IN_PROGRESS_LEASE_MS),
+      };
+      const won = await repo.compareAndSetAccountSetting(accountId, key, raw, JSON.stringify(next));
       if (won) return true;
     }
     return false;
@@ -235,50 +212,27 @@ async function settleDurableToolCall(
   token: string,
   outcome:
     | { kind: "done"; result: MuseActionExecutionResult }
-    | { kind: "aborted_uncertain"; result: MuseActionExecutionResult }
+    | { kind: "aborted_uncertain"; result: z.infer<typeof StoredUncertainResultSchema> }
     | { kind: "release" },
   now: number,
 ): Promise<void> {
+  const key = durableToolCallKey(toolCallId);
   try {
     const repo = getWorkflowRepository();
     for (let attempt = 0; attempt < 6; attempt++) {
-      const raw = await repo.getAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY);
-      const next = pruneDurableDict(parseDurableDict(raw), now);
-      const cur = next[toolCallId];
-      // Strictly require matching in_progress state & exact unique token for BOTH done & release
-      // so an evicted worker whose lease lapsed can NEVER overwrite a newer worker's result!
+      const raw = await repo.getAccountSetting(accountId, key);
+      if (raw === null) return;
+      const cur = parseDurableToolCallEntry(raw);
+      // Strictly require matching in_progress state & exact unique token for ALL transitions
+      // so an evicted worker whose lease lapsed can NEVER overwrite a newer worker's state!
       if (!cur || cur.state !== "in_progress" || cur.token !== token) return;
-      if (outcome.kind === "aborted_uncertain") {
-        // Persist non-expiring uncertain lock separately from the bounded TTL idempotency cache,
-        // strictly guarded on owning the current `in_progress` token inside one atomic batch!
-        if (!repo.compareAndSetAccountSettingsBatch) return;
-        const uncertainKey = durableUncertainKey(toolCallId);
-        const uncertainPayload = JSON.stringify(outcome.result);
-        delete next[toolCallId];
-        const won = await repo.compareAndSetAccountSettingsBatch(
-          accountId,
-          DURABLE_IDEMPOTENCY_KEY,
-          raw,
-          [
-            { key: DURABLE_IDEMPOTENCY_KEY, value: JSON.stringify(next) },
-            { key: uncertainKey, value: uncertainPayload },
-          ],
-        );
-        if (won) return;
-        continue;
-      }
-      if (outcome.kind === "done") {
-        next[toolCallId] = {
-          state: "done",
-          result: outcome.result,
-          expiresAt: now + IDEMPOTENCY_TTL_MS,
-        };
-      } else {
-        delete next[toolCallId];
-      }
-      const serialized = JSON.stringify(next);
-      if (serialized === raw) return;
-      const won = await repo.compareAndSetAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY, raw, serialized);
+      const next: DurableToolCallEntry =
+        outcome.kind === "done"
+          ? { state: "done", result: outcome.result, expiresAt: now + IDEMPOTENCY_TTL_MS }
+          : outcome.kind === "aborted_uncertain"
+            ? { state: "aborted_uncertain", result: outcome.result }
+            : { state: "released" };
+      const won = await repo.compareAndSetAccountSetting(accountId, key, raw, JSON.stringify(next));
       if (won) return;
     }
   } catch {
@@ -442,7 +396,7 @@ function leaseLostResult(): MuseActionExecutionResult {
   };
 }
 
-function abortedInFlightResult(): MuseActionExecutionResult {
+function abortedInFlightResult(): z.infer<typeof StoredUncertainResultSchema> {
   return {
     ok: false,
     status: "aborted_in_flight",

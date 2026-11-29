@@ -15,44 +15,25 @@ vi.mock("../workflow-runtime", async () => {
 
 import { clearMuseActionIdempotencyCacheForTests, executeMuseAction } from "./execute-action";
 
-describe("executeMuseAction durable uncertain lock linearizability", () => {
+const SAMPLE_INPUT = {
+  action: "acquire_movie" as const,
+  tmdbId: 693134,
+  mediaType: "movie" as const,
+  title: "沙丘2",
+};
+
+describe("executeMuseAction single-key durable CAS lock", () => {
   beforeEach(() => {
     clearMuseActionIdempotencyCacheForTests();
     queueCandidateTrackingMock.mockReset();
     state.repo = new InMemoryWorkflowRepository();
   });
 
-  it("blocks a racing retry that paused between pre-check and CAS when owner settles aborted_uncertain", async () => {
+  it("blocks a racing retry across worker settlement of aborted_uncertain via single-key CAS", async () => {
     const baseRepo = state.repo!;
     const accountId = "acct_race";
     const toolCallId = "tc_aborted_race";
-    const uncertainKey = `muse:uncertain_tool_call:${toolCallId}`;
-
-    // Pause Worker 2 right after its first read of `uncertainKey` (= null) and before it reads the dict.
-    let releaseWorker2!: () => void;
-    let worker2Paused!: () => void;
-    const worker2Gate = new Promise<void>((r) => {
-      releaseWorker2 = r;
-    });
-    const worker2AtPause = new Promise<void>((r) => {
-      worker2Paused = r;
-    });
-
-    let uncertainReadCount = 0;
-    const wrappedRepo = Object.create(baseRepo) as InMemoryWorkflowRepository;
-    wrappedRepo.getAccountSetting = async (acct: string, key: string) => {
-      const val = await baseRepo.getAccountSetting(acct, key);
-      if (key === uncertainKey) {
-        uncertainReadCount += 1;
-        // 1st read = Worker 1 pre-check; 2nd read = Worker 1 post-CAS recheck; 3rd read = Worker 2 pre-check!
-        if (uncertainReadCount === 3) {
-          worker2Paused();
-          await worker2Gate;
-        }
-      }
-      return val;
-    };
-    state.repo = wrappedRepo;
+    const key = `muse:tool_call:${toolCallId}`;
 
     const ac1 = new AbortController();
     let releaseSideEffect1!: () => void;
@@ -62,20 +43,12 @@ describe("executeMuseAction durable uncertain lock linearizability", () => {
         await new Promise<void>((r) => {
           releaseSideEffect1 = r;
         });
-        // Simulate non-ok return after abort fired while side effect was in flight
         return { status: "unsupported", message: "aborted" };
       });
     });
 
-    const input = {
-      action: "acquire_movie" as const,
-      tmdbId: 693134,
-      mediaType: "movie" as const,
-      title: "沙丘2",
-    };
-
     const worker1Promise = executeMuseAction({
-      input,
+      input: SAMPLE_INPUT,
       accountId,
       scope: { accountId, connectedStorageId: null },
       toolCallId,
@@ -84,20 +57,19 @@ describe("executeMuseAction durable uncertain lock linearizability", () => {
 
     await sideEffect1Started;
 
-    // Clear in-process inFlight map to simulate a SECOND worker process racing with Worker 1!
+    // Simulate a second worker racing while Worker 1 is still active -> 409 already_in_progress
     clearMuseActionIdempotencyCacheForTests();
-
-    const worker2Promise = executeMuseAction({
-      input,
+    const midFlight = await executeMuseAction({
+      input: SAMPLE_INPUT,
       accountId,
       scope: { accountId, connectedStorageId: null },
       toolCallId,
     });
+    expect(midFlight.ok).toBe(false);
+    expect(midFlight.status).toBe("already_in_progress");
+    expect(midFlight.httpStatus).toBe(409);
 
-    // Wait until Worker 2 has read `uncertainKey === null` and paused right before reading dict!
-    await worker2AtPause;
-
-    // Now Worker 1's lease aborts and completes its in-flight call -> atomically locks `uncertainKey` & removes dict entry!
+    // Worker 1 aborts in flight -> permanently locks the single key as `aborted_uncertain`
     ac1.abort(new Error("lease_lost"));
     releaseSideEffect1();
     const res1 = await worker1Promise;
@@ -105,39 +77,82 @@ describe("executeMuseAction durable uncertain lock linearizability", () => {
     expect(res1.status).toBe("aborted_in_flight");
     expect(res1.httpStatus).toBe(503);
 
-    // Resume Worker 2: it now reads the post-settlement dict (empty!) and wins CAS,
-    // then MUST observe `uncertainKey` in its post-CAS recheck, release its token, and NOT run the side effect!
-    releaseWorker2();
-    const res2 = await worker2Promise;
-    expect(res2.ok).toBe(false);
-    expect(res2.status).toBe("aborted_in_flight");
-    expect(res2.httpStatus).toBe(503);
-    expect(queueCandidateTrackingMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("falls back to canonical abortedInFlightResult when stored uncertain JSON is malformed", async () => {
-    const repo = state.repo!;
-    const accountId = "acct_malformed";
-    const toolCallId = "tc_bad_json";
-    await repo.setAccountSetting(
-      accountId,
-      `muse:uncertain_tool_call:${toolCallId}`,
-      JSON.stringify({ status: "wrong", message: "missing ok and httpStatus" }),
-    );
-    const res = await executeMuseAction({
-      input: {
-        action: "acquire_movie",
-        tmdbId: 693134,
-        mediaType: "movie",
-        title: "沙丘2",
-      },
+    // Subsequent retry on another worker permanently observes `aborted_uncertain` (never expires!)
+    clearMuseActionIdempotencyCacheForTests();
+    const res2 = await executeMuseAction({
+      input: SAMPLE_INPUT,
       accountId,
       scope: { accountId, connectedStorageId: null },
       toolCallId,
     });
-    expect(res.ok).toBe(false);
-    expect(res.status).toBe("aborted_in_flight");
-    expect(res.httpStatus).toBe(503);
+    expect(res2.ok).toBe(false);
+    expect(res2.status).toBe("aborted_in_flight");
+    expect(res2.httpStatus).toBe(503);
+    expect(queueCandidateTrackingMock).toHaveBeenCalledTimes(1);
+
+    const stored = await baseRepo.getAccountSetting(accountId, key);
+    expect(stored).toContain('"state":"aborted_uncertain"');
+  });
+
+  it("fails closed on empty string and malformed persisted lock records", async () => {
+    const repo = state.repo!;
+    const accountId = "acct_malformed";
+
+    // Empty string "" is a present malformed lock (not absent null!)
+    await repo.setAccountSetting(accountId, "muse:tool_call:tc_empty", "");
+    const resEmpty = await executeMuseAction({
+      input: SAMPLE_INPUT,
+      accountId,
+      scope: { accountId, connectedStorageId: null },
+      toolCallId: "tc_empty",
+    });
+    expect(resEmpty.ok).toBe(false);
+    expect(resEmpty.status).toBe("aborted_in_flight");
+    expect(resEmpty.httpStatus).toBe(503);
+
+    // Malformed JSON missing ok/httpStatus also fails closed
+    await repo.setAccountSetting(
+      accountId,
+      "muse:tool_call:tc_bad_json",
+      JSON.stringify({ state: "aborted_uncertain", result: { status: "wrong" } }),
+    );
+    const resBad = await executeMuseAction({
+      input: SAMPLE_INPUT,
+      accountId,
+      scope: { accountId, connectedStorageId: null },
+      toolCallId: "tc_bad_json",
+    });
+    expect(resBad.ok).toBe(false);
+    expect(resBad.status).toBe("aborted_in_flight");
+    expect(resBad.httpStatus).toBe(503);
     expect(queueCandidateTrackingMock).not.toHaveBeenCalled();
+  });
+
+  it("allows clean retry after pre-side-effect failure releases lock to `released` state", async () => {
+    const accountId = "acct_release";
+    const toolCallId = "tc_retry_ok";
+
+    // First attempt fails BEFORE any side effect (invalid storageId)
+    const first = await executeMuseAction({
+      input: { ...SAMPLE_INPUT, storageId: "nonexistent_drive" },
+      accountId,
+      scope: { accountId, connectedStorageId: null },
+      toolCallId,
+    });
+    expect(first.ok).toBe(false);
+    expect(first.status).toBe("invalid_storage");
+
+    // Second attempt succeeds cleanly because lock transitioned to `released`
+    clearMuseActionIdempotencyCacheForTests();
+    queueCandidateTrackingMock.mockResolvedValueOnce({ status: "queued" });
+    const second = await executeMuseAction({
+      input: SAMPLE_INPUT,
+      accountId,
+      scope: { accountId, connectedStorageId: null },
+      toolCallId,
+    });
+    expect(second.ok).toBe(true);
+    expect(second.status).toBe("queued");
+    expect(queueCandidateTrackingMock).toHaveBeenCalledTimes(1);
   });
 });
