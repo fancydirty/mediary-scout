@@ -1,0 +1,680 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { NextRequest } from "next/server";
+import { InMemoryWorkflowRepository } from "@media-track/workflow";
+
+class CountingMuseRepo extends InMemoryWorkflowRepository {
+  public appendCount = 0;
+  public memoryUpsertCount = 0;
+
+  override async appendMuseMessage(entry: Parameters<InMemoryWorkflowRepository["appendMuseMessage"]>[0]) {
+    this.appendCount += 1;
+    return super.appendMuseMessage(entry);
+  }
+
+  override async upsertUserMemory(entry: Parameters<InMemoryWorkflowRepository["upsertUserMemory"]>[0]) {
+    this.memoryUpsertCount += 1;
+    return super.upsertUserMemory(entry);
+  }
+}
+
+let repo: CountingMuseRepo;
+let currentAccountId = "acct_default";
+let demoMode = false;
+let queueTrackingCalls: Array<{ candidateId: string; storageId?: string | undefined }> = [];
+let queueSeriesCalls: Array<{ candidateId: string; storageId?: string | undefined }> = [];
+let mockLlmBaseUrl = "http://127.0.0.1:1/v1";
+
+vi.mock("next/server", async () => {
+  const actual = await vi.importActual<typeof import("next/server")>("next/server");
+  return {
+    ...actual,
+    connection: vi.fn(async () => undefined),
+  };
+});
+
+vi.mock("../../../../lib/demo-mode", () => ({
+  isDemoMode: () => demoMode,
+}));
+
+vi.mock("../../../../lib/cinema-library", () => ({
+  getCinemaLibraryData: async () => ({
+    libraryCount: 1,
+    hasSpaceAttention: false,
+    posterEntries: [
+      {
+        tmdbId: 157336,
+        title: "星际穿越",
+        year: 2014,
+        type: "movie",
+        posterPath: "/p.jpg",
+        backdropPath: "/b.jpg",
+        overview: "太空探索",
+        state: "complete",
+        airing: false,
+        seasonCount: 1,
+        obtainedEpisodes: 1,
+      },
+    ],
+    continueWatching: [],
+    rawProgressRows: [],
+  }),
+}));
+
+vi.mock("../../../../lib/search-page", () => ({
+  getSearchView: async () => ({ state: "ready", candidates: [] }),
+}));
+
+vi.mock("../../../../lib/workflow-runtime", () => ({
+  ensureDemoSeeded: async () => undefined,
+  getCurrentAccountId: async () => currentAccountId,
+  getWorkflowRepository: () => repo,
+  getAccountScopedSettings: () => repo,
+  getActiveWorkspaceScope: async () => ({ accountId: currentAccountId, connectedStorageId: null }),
+  notificationWindowSince: () => "2026-11-01T00:00:00.000Z",
+  resolveAgentModelConfig: async () => ({
+    baseURL: mockLlmBaseUrl,
+    modelId: "test-model",
+    apiKey: "test-key",
+    source: "db",
+  }),
+  queueCandidateTracking: async (candidateId: string, storageId?: string) => {
+    queueTrackingCalls.push({ candidateId, storageId });
+    return { status: "queued", message: "已入队" };
+  },
+  // Mirror real `parseTvCandidateId` contract (`/^tmdb_tv_(\d+)_s(\d+)$/`) so P0-1 can never regress!
+  queueCandidateSeries: async (candidateId: string, storageId?: string) => {
+    queueSeriesCalls.push({ candidateId, storageId });
+    if (!/^tmdb_tv_(\d+)_s(\d+)$/.test(candidateId)) {
+      return { status: "unsupported", message: "暂时只支持剧集的全剧获取。" };
+    }
+    return { status: "queued", message: "已入队" };
+  },
+  getAssrtToken: async () => null,
+  getSearchView: async () => ({ state: "ready", candidates: [] }),
+}));
+
+import { POST as chatPost } from "./route";
+import { DELETE as historyDelete, GET as historyGet } from "../history/route";
+import { DELETE as memoriesDelete, GET as memoriesGet, POST as memoriesPost } from "../memories/route";
+import { POST as confirmPost } from "../confirm/route";
+import {
+  clearMuseActionIdempotencyCacheForTests,
+  executeMuseAction,
+} from "../../../../lib/muse/execute-action";
+
+describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Overrides, Compaction Window, Memories, Confirm)", () => {
+  let closeServer: (() => Promise<void>) | null = null;
+  let capturedGatewayBodies: Array<{ messages: Array<Record<string, unknown>> }> = [];
+
+  beforeAll(async () => {
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      let raw = "";
+      req.on("data", (chunk) => {
+        raw += String(chunk);
+      });
+      req.on("end", () => {
+        const parsed = JSON.parse(raw) as { messages: Array<Record<string, unknown>> };
+        capturedGatewayBodies.push(parsed);
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+        });
+        const write = (obj: unknown) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
+        write({
+          id: "chatcmpl_route",
+          object: "chat.completion.chunk",
+          created: 1700000100,
+          model: "test-model",
+          choices: [{ index: 0, delta: { role: "assistant", content: "收到，已处理完毕。" }, finish_reason: null }],
+        });
+        write({
+          id: "chatcmpl_route",
+          object: "chat.completion.chunk",
+          created: 1700000100,
+          model: "test-model",
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        });
+        res.write("data: [DONE]\n\n");
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address();
+        if (addr && typeof addr === "object") {
+          mockLlmBaseUrl = `http://127.0.0.1:${addr.port}/v1`;
+        }
+        resolve();
+      });
+    });
+    closeServer = () => new Promise((resolve) => server.close(() => resolve()));
+  });
+
+  afterAll(async () => {
+    if (closeServer) await closeServer();
+  });
+
+  beforeEach(() => {
+    repo = new CountingMuseRepo();
+    currentAccountId = "acct_default";
+    demoMode = false;
+    queueTrackingCalls = [];
+    queueSeriesCalls = [];
+    capturedGatewayBodies = [];
+    clearMuseActionIdempotencyCacheForTests();
+  });
+
+  it("rejects unauthenticated requests with 401 before touching DB", async () => {
+    currentAccountId = "acct_unauthenticated";
+    const res = await chatPost(
+      new NextRequest("http://localhost:3300/api/muse/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: "message",
+          message: { id: "u1", role: "user", parts: [{ type: "text", text: "你好" }] },
+        }),
+      }),
+    );
+    expect(res.status).toBe(401);
+    expect(await repo.listMuseMessages("acct_default")).toHaveLength(0);
+  });
+
+  it("rejects empty request bodies and empty regenerate histories with 400", async () => {
+    const emptyBodyRes = await chatPost(
+      new NextRequest("http://localhost:3300/api/muse/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+    );
+    expect(emptyBodyRes.status).toBe(400);
+
+    const emptyPartsRes = await chatPost(
+      new NextRequest("http://localhost:3300/api/muse/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: "message",
+          message: { id: "u_empty", role: "user", parts: [{ type: "text", text: "   " }] },
+        }),
+      }),
+    );
+    expect(emptyPartsRes.status).toBe(400);
+
+    await repo.appendMuseMessage({
+      id: "muse_a_only",
+      accountId: "acct_default",
+      role: "assistant",
+      partsJson: JSON.stringify([{ type: "text", text: "孤立回复" }]),
+      channel: "web",
+      createdAt: "2026-11-30T01:00:00.000Z",
+    });
+    const emptyRegenRes = await chatPost(
+      new NextRequest("http://localhost:3300/api/muse/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "regenerate" }),
+      }),
+    );
+    expect(emptyRegenRes.status).toBe(400);
+  });
+
+  it("prevents client-supplied user IDs from clobbering existing assistant rows", async () => {
+    await repo.appendMuseMessage({
+      id: "muse_a_secret",
+      accountId: "acct_default",
+      role: "assistant",
+      partsJson: JSON.stringify([{ type: "text", text: "原始助手历史回复" }]),
+      channel: "web",
+      createdAt: "2026-11-30T01:00:00.000Z",
+    });
+
+    const res = await chatPost(
+      new NextRequest("http://localhost:3300/api/muse/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: "message",
+          message: { id: "muse_a_secret", role: "user", parts: [{ type: "text", text: "试图覆写助手ID" }] },
+        }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    await res.text();
+
+    const rows = await repo.listMuseMessages("acct_default", { limit: 20 });
+    const origAsst = rows.find((m) => m.id === "muse_a_secret");
+    expect(origAsst?.role).toBe("assistant");
+    expect(origAsst?.partsJson).toContain("原始助手历史回复");
+    expect(rows.some((m) => m.role === "user" && m.partsJson.includes("试图覆写助手ID"))).toBe(true);
+    expect(repo.appendCount).toBeGreaterThanOrEqual(2);
+
+    // Client-generated `muse_u_*` user message ID must be preserved verbatim so immediate
+    // single-message deletion in the same session deletes the exact persisted row (no refresh resurrection!)
+    const clientMsgId = "muse_u_session123456";
+    const sendRes = await chatPost(
+      new NextRequest("http://localhost:3300/api/muse/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: "message",
+          message: { id: clientMsgId, role: "user", parts: [{ type: "text", text: "准备马上删掉这条消息" }] },
+        }),
+      }),
+    );
+    expect(sendRes.status).toBe(200);
+    await sendRes.text();
+    const afterSend = await repo.listMuseMessages("acct_default", { limit: 30 });
+    expect(afterSend.some((m) => m.id === clientMsgId)).toBe(true);
+
+    const delRes = await historyDelete(
+      new NextRequest(`http://localhost:3300/api/muse/history?messageId=${encodeURIComponent(clientMsgId)}`, {
+        method: "DELETE",
+      }),
+    );
+    expect(delRes.status).toBe(200);
+    const afterDelete = await repo.listMuseMessages("acct_default", { limit: 30 });
+    expect(afterDelete.some((m) => m.id === clientMsgId)).toBe(false);
+  });
+
+  it("slices working context strictly AFTER compactedThroughCreatedAt/Id and aligns to a user boundary", async () => {
+    for (let i = 0; i < 12; i += 1) {
+      await repo.appendMuseMessage({
+        id: `hist_${String(i).padStart(2, "0")}`,
+        accountId: "acct_default",
+        role: i % 2 === 0 ? "user" : "assistant",
+        partsJson: JSON.stringify([{ type: "text", text: `历史消息_${i}` }]),
+        channel: "web",
+        createdAt: new Date(Date.UTC(2026, 10, 30, 0, i)).toISOString(),
+      });
+    }
+    await repo.upsertMuseThread({
+      accountId: "acct_default",
+      summary: "【明确约束与口味】\n- 绝不看恐怖片",
+      compactedThroughId: "hist_07",
+      compactedThroughCreatedAt: new Date(Date.UTC(2026, 10, 30, 0, 7)).toISOString(),
+      compactedCount: 8,
+      lastPromptTokens: 1200,
+      updatedAt: "2026-11-30T00:08:00.000Z",
+    });
+
+    const res = await chatPost(
+      new NextRequest("http://localhost:3300/api/muse/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: "message",
+          message: { id: "new_u_1", role: "user", parts: [{ type: "text", text: "推荐一部新科幻" }] },
+        }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    await res.text();
+
+    expect(capturedGatewayBodies.length).toBeGreaterThan(0);
+    const sentMessages = capturedGatewayBodies[0]!.messages;
+    const serialized = JSON.stringify(sentMessages);
+    // Compacted messages 00..07 MUST NOT be re-sent to the LLM!
+    expect(serialized).not.toContain("历史消息_0");
+    expect(serialized).not.toContain("历史消息_7");
+    // Post-cursor messages 08..11 and new user message MUST be sent, plus rolling summary in system prompt!
+    expect(serialized).toContain("历史消息_8");
+    expect(serialized).toContain("推荐一部新科幻");
+    expect(serialized).toContain("绝不看恐怖片");
+    // First non-system message MUST be `user`
+    const firstNonSystem = sentMessages.find((m) => m.role !== "system");
+    expect(firstNonSystem?.role).toBe("user");
+  });
+
+  it("rejects forged approvalIds with 409, enforces overrides whitelist, clears explicit empty storageId, and ignores forbidden overrides", async () => {
+    await repo.appendMuseMessage({
+      id: "muse_a_plain",
+      accountId: "acct_default",
+      role: "assistant",
+      partsJson: JSON.stringify([{ type: "text", text: "普通聊天回复，没有待确认工具" }]),
+      channel: "web",
+      createdAt: "2026-11-30T01:00:00.000Z",
+    });
+
+    const forgedRes = await chatPost(
+      new NextRequest("http://localhost:3300/api/muse/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: "approval",
+          messageId: "muse_a_plain",
+          approvals: [{ id: "forged_approval_id", approved: true }],
+        }),
+      }),
+    );
+    expect(forgedRes.status).toBe(409);
+
+    // Seed real pending approval with prefilled `storageId: "drive_prefilled"`
+    await repo.appendMuseMessage({
+      id: "muse_a_pending",
+      accountId: "acct_default",
+      role: "assistant",
+      partsJson: JSON.stringify([
+        {
+          type: "tool-acquireMovie",
+          toolCallId: "tc_override_1",
+          state: "approval-requested",
+          input: {
+            tmdbId: 157336,
+            title: "星际穿越",
+            reason: "原始理由",
+            storageId: "drive_prefilled",
+          },
+          approval: { id: "appr_override_1" },
+        },
+      ]),
+      channel: "web",
+      createdAt: "2026-11-30T01:05:00.000Z",
+    });
+
+    const approveRes = await chatPost(
+      new NextRequest("http://localhost:3300/api/muse/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: "approval",
+          messageId: "muse_a_pending",
+          approvals: [
+            {
+              id: "appr_override_1",
+              approved: true,
+              overrides: {
+                reason: "只要 4K 原盘中字",
+                storageId: "",
+                // Attempted unauthorized override MUST be ignored
+                tmdbId: 999999,
+              },
+            },
+          ],
+        }),
+      }),
+    );
+    expect(approveRes.status).toBe(200);
+    await approveRes.text();
+
+    // Must have executed for original tmdbId 157336 (NOT 999999) and cleared storageId to default (undefined)
+    expect(queueTrackingCalls).toEqual([{ candidateId: "tmdb_movie_157336", storageId: undefined }]);
+  });
+
+  it("streams native tool-approval-request in Demo mode and handles Demo Turn 2 approve & deny cleanly", async () => {
+    demoMode = true;
+    const turn1Res = await chatPost(
+      new NextRequest("http://localhost:3300/api/muse/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          messages: [{ id: "u_demo", role: "user", parts: [{ type: "text", text: "帮我获取星际穿越" }] }],
+        }),
+      }),
+    );
+    expect(turn1Res.status).toBe(200);
+    const bodyText = await turn1Res.text();
+    expect(bodyText).toContain("tool-approval-request");
+    expect(bodyText).toContain("acquireMovie");
+
+    // Demo Turn 2 approval continuation
+    const turn2Approve = await chatPost(
+      new NextRequest("http://localhost:3300/api/muse/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          messages: [
+            {
+              id: "demo_a_1",
+              role: "assistant",
+              parts: [
+                {
+                  type: "tool-acquireMovie",
+                  toolCallId: "demo_call_1",
+                  state: "approval-responded",
+                  input: { tmdbId: 157336, title: "星际穿越" },
+                  approval: { id: "demo_appr_1", approved: true },
+                },
+              ],
+            },
+          ],
+        }),
+      }),
+    );
+    expect(turn2Approve.status).toBe(200);
+    const approveText = await turn2Approve.text();
+    expect(approveText).toContain("tool-output-available");
+    expect(approveText).toContain("收到你的确认");
+
+    const turn2Deny = await chatPost(
+      new NextRequest("http://localhost:3300/api/muse/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          messages: [
+            {
+              id: "demo_a_1",
+              role: "assistant",
+              parts: [
+                {
+                  type: "tool-acquireMovie",
+                  toolCallId: "demo_call_1",
+                  state: "approval-responded",
+                  input: { tmdbId: 157336, title: "星际穿越" },
+                  approval: { id: "demo_appr_1", approved: false, reason: "暂不执行" },
+                },
+              ],
+            },
+          ],
+        }),
+      }),
+    );
+    expect(turn2Deny.status).toBe(200);
+    const denyText = await turn2Deny.text();
+    expect(denyText).toContain("tool-output-denied");
+    expect(denyText).toContain("取消本次操作");
+  });
+
+  it("supports upward history pagination, single-message delete, and keepMemories=true on full clear", async () => {
+    for (let i = 0; i < 15; i += 1) {
+      await repo.appendMuseMessage({
+        id: `m_${String(i).padStart(2, "0")}`,
+        accountId: "acct_default",
+        role: i % 2 === 0 ? "user" : "assistant",
+        partsJson: JSON.stringify([{ type: "text", text: `消息 ${i}` }]),
+        channel: "web",
+        createdAt: new Date(Date.UTC(2026, 10, 30, 0, i)).toISOString(),
+      });
+    }
+    await repo.upsertUserMemory({
+      id: "umem_1",
+      accountId: "acct_default",
+      key: "avoid:horror",
+      content: "不看恐怖片",
+      updatedAt: "2026-11-30T00:00:00.000Z",
+    });
+
+    const page1Res = await historyGet(new NextRequest("http://localhost:3300/api/muse/history?limit=10"));
+    expect(page1Res.status).toBe(200);
+    const page1 = (await page1Res.json()) as {
+      messages: Array<{ id: string }>;
+      hasMore: boolean;
+      nextBeforeCursor: { createdAt: string; id: string } | null;
+      memories: Array<{ key: string }>;
+    };
+    expect(page1.messages).toHaveLength(10);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextBeforeCursor).not.toBeNull();
+    expect(page1.memories).toHaveLength(1);
+
+    const page2Res = await historyGet(
+      new NextRequest(
+        `http://localhost:3300/api/muse/history?limit=10&beforeCreatedAt=${encodeURIComponent(page1.nextBeforeCursor!.createdAt)}&beforeId=${encodeURIComponent(page1.nextBeforeCursor!.id)}`,
+      ),
+    );
+    const page2 = (await page2Res.json()) as { messages: Array<{ id: string }>; hasMore: boolean };
+    expect(page2.messages).toHaveLength(5);
+    expect(page2.hasMore).toBe(false);
+
+    // Surgical single-message delete
+    const delSingle = await historyDelete(
+      new NextRequest("http://localhost:3300/api/muse/history?messageId=m_14", { method: "DELETE" }),
+    );
+    expect(delSingle.status).toBe(200);
+    const delJson = (await delSingle.json()) as { ok: boolean; deletedId: string };
+    expect(delJson.deletedId).toBe("m_14");
+    expect(await repo.listMuseMessages("acct_default", { limit: 50 })).toHaveLength(14);
+
+    // Clear with default keepMemories=true keeps user_memories intact!
+    const clearKeep = await historyDelete(
+      new NextRequest("http://localhost:3300/api/muse/history?keepMemories=true", { method: "DELETE" }),
+    );
+    expect(clearKeep.status).toBe(200);
+    expect(await repo.listMuseMessages("acct_default", { limit: 50 })).toHaveLength(0);
+    expect(await repo.listUserMemories("acct_default")).toHaveLength(1);
+  });
+
+  it("normalizes acquire_series candidateId with _sN suffix (closing P0-1) and enforces toolCallId idempotency", async () => {
+    const seriesDefault = await executeMuseAction({
+      input: {
+        action: "acquire_series",
+        tmdbId: 1396,
+        mediaType: "tv",
+        title: "绝命毒师",
+      },
+      accountId: "acct_default",
+      scope: { accountId: "acct_default", connectedStorageId: null },
+      toolCallId: "tc_series_1",
+    });
+    expect(seriesDefault.ok).toBe(true);
+    expect(queueSeriesCalls[0]?.candidateId).toBe("tmdb_tv_1396_s1");
+
+    // Bare `tmdb_tv_1396` passed by model MUST also be normalized to `_s2` when seasonNumber is 2
+    const seriesBare = await executeMuseAction({
+      input: {
+        action: "acquire_series",
+        tmdbId: 1396,
+        mediaType: "tv",
+        title: "绝命毒师",
+        candidateId: "tmdb_tv_1396",
+        seasonNumber: 2,
+      },
+      accountId: "acct_default",
+      scope: { accountId: "acct_default", connectedStorageId: null },
+      toolCallId: "tc_series_2",
+    });
+    expect(seriesBare.ok).toBe(true);
+    expect(queueSeriesCalls[1]?.candidateId).toBe("tmdb_tv_1396_s2");
+
+    // Movie toolCallId idempotency
+    const first = await executeMuseAction({
+      input: {
+        action: "acquire_movie",
+        tmdbId: 157336,
+        mediaType: "movie",
+        title: "星际穿越",
+      },
+      accountId: "acct_default",
+      scope: { accountId: "acct_default", connectedStorageId: null },
+      toolCallId: "tc_idempotent_1",
+    });
+    const second = await executeMuseAction({
+      input: {
+        action: "acquire_movie",
+        tmdbId: 157336,
+        mediaType: "movie",
+        title: "星际穿越",
+      },
+      accountId: "acct_default",
+      scope: { accountId: "acct_default", connectedStorageId: null },
+      toolCallId: "tc_idempotent_1",
+    });
+
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(second.deduplicated).toBe(true);
+    expect(queueTrackingCalls).toHaveLength(1);
+  });
+
+  it("covers /api/muse/memories CRUD (create, inline edit, delete single, reset all, auth/demo guards) and /api/muse/confirm", async () => {
+    const createRes = await memoriesPost(
+      new NextRequest("http://localhost:3300/api/muse/memories", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ key: "avoid:horror", content: "绝不看恐怖片" }),
+      }),
+    );
+    expect(createRes.status).toBe(200);
+    expect(repo.memoryUpsertCount).toBe(1);
+
+    // Inline edit overwrites same key cleanly
+    const editRes = await memoriesPost(
+      new NextRequest("http://localhost:3300/api/muse/memories", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ key: "avoid:horror", content: "绝不看恐怖片和跳吓惊悚片" }),
+      }),
+    );
+    expect(editRes.status).toBe(200);
+
+    const listRes = await memoriesGet();
+    const listJson = (await listRes.json()) as { memories: Array<{ key: string; content: string }> };
+    expect(listJson.memories).toHaveLength(1);
+    expect(listJson.memories[0]?.content).toBe("绝不看恐怖片和跳吓惊悚片");
+
+    const delAllRes = await memoriesDelete(
+      new NextRequest("http://localhost:3300/api/muse/memories?all=true", { method: "DELETE" }),
+    );
+    expect(delAllRes.status).toBe(200);
+    expect(await repo.listUserMemories("acct_default")).toHaveLength(0);
+
+    // /api/muse/confirm valid + invalid + demo
+    const badConfirm = await confirmPost(
+      new NextRequest("http://localhost:3300/api/muse/confirm", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "acquire_movie", tmdbId: -1 }),
+      }),
+    );
+    expect(badConfirm.status).toBe(400);
+
+    const okConfirm = await confirmPost(
+      new NextRequest("http://localhost:3300/api/muse/confirm", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "acquire_series",
+          tmdbId: 66732,
+          mediaType: "tv",
+          title: "怪奇物语",
+          toolCallId: "confirm_tc_1",
+        }),
+      }),
+    );
+    expect(okConfirm.status).toBe(200);
+    expect(queueSeriesCalls[0]?.candidateId).toBe("tmdb_tv_66732_s1");
+
+    // Demo guards
+    demoMode = true;
+    const demoMemWrite = await memoriesPost(
+      new NextRequest("http://localhost:3300/api/muse/memories", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ key: "taste:a", content: "测试" }),
+      }),
+    );
+    expect(demoMemWrite.status).toBe(403);
+    const demoConfirm = await confirmPost(
+      new NextRequest("http://localhost:3300/api/muse/confirm", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "acquire_movie", tmdbId: 157336, mediaType: "movie", title: "星际穿越" }),
+      }),
+    );
+    expect(demoConfirm.status).toBe(200);
+    expect(((await demoConfirm.json()) as { demo?: boolean }).demo).toBe(true);
+  });
+});

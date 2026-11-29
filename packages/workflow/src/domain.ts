@@ -617,6 +617,22 @@ export interface LocalSubtitle {
 
 export type MuseChannel = "web" | "telegram" | "wechat";
 
+/** Persistent rolling summary & compaction cursor for an account's single continuous Muse thread. */
+export interface MuseThreadRecord {
+  accountId: string;
+  /** Structured Chinese rolling summary of older compacted turns (goals, constraints, decisions, titles). */
+  summary: string;
+  /** ID of the newest `muse_messages` row folded into `summary` (empty string when none compacted yet). */
+  compactedThroughId: string;
+  /** Timestamp of `compactedThroughId` for monotonic `(createdAt, id)` cursor pagination past 200+ messages. */
+  compactedThroughCreatedAt?: string;
+  /** Last reported real prompt input token count from LLM usage for hybrid token budgeting. */
+  lastPromptTokens?: number;
+  /** Total count of historical turns condensed into `summary`. */
+  compactedCount: number;
+  updatedAt: string;
+}
+
 /** One persisted turn in an account's single continuous Muse main timeline. */
 export interface MuseMessageRecord {
   id: string;

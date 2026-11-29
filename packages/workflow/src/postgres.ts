@@ -27,6 +27,7 @@ import {
   type MuseMessageRecord,
   type MuseSpaceKind,
   type MuseSpaceRecord,
+  type MuseThreadRecord,
   type NotificationEvent,
   type PlaybackProgress,
   type ResourceSnapshot,
@@ -362,6 +363,17 @@ const SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS muse_messages_account_time
     ON muse_messages (account_id, created_at ASC, id ASC);
+  CREATE TABLE IF NOT EXISTS muse_threads (
+    account_id text PRIMARY KEY,
+    summary text NOT NULL DEFAULT '',
+    compacted_through_id text NOT NULL DEFAULT '',
+    compacted_through_created_at text NOT NULL DEFAULT '',
+    last_prompt_tokens integer NOT NULL DEFAULT 0,
+    compacted_count integer NOT NULL DEFAULT 0,
+    updated_at text NOT NULL
+  );
+  ALTER TABLE muse_threads ADD COLUMN IF NOT EXISTS compacted_through_created_at text NOT NULL DEFAULT '';
+  ALTER TABLE muse_threads ADD COLUMN IF NOT EXISTS last_prompt_tokens integer NOT NULL DEFAULT 0;
   CREATE TABLE IF NOT EXISTS muse_spaces (
     id text PRIMARY KEY,
     account_id text NOT NULL,
@@ -2250,28 +2262,53 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     await this.pool.query(
       "INSERT INTO muse_messages (id, account_id, role, parts_json, channel, created_at) " +
         "VALUES ($1, $2, $3, $4, $5, $6) " +
-        "ON CONFLICT (id) DO UPDATE SET parts_json = EXCLUDED.parts_json, channel = EXCLUDED.channel, created_at = EXCLUDED.created_at",
+        "ON CONFLICT (id) DO UPDATE SET parts_json = EXCLUDED.parts_json, channel = EXCLUDED.channel " +
+        "WHERE muse_messages.account_id = EXCLUDED.account_id AND muse_messages.role = EXCLUDED.role",
       [entry.id, entry.accountId, entry.role, entry.partsJson, entry.channel, entry.createdAt],
     );
   }
 
-  async listMuseMessages(accountId: string, options?: { limit?: number }): Promise<MuseMessageRecord[]> {
+  async listMuseMessages(
+    accountId: string,
+    options?: {
+      limit?: number;
+      after?: { createdAt: string; id: string };
+      before?: { createdAt: string; id: string };
+    },
+  ): Promise<MuseMessageRecord[]> {
     await this.ensureSchema();
-    const limit = Math.max(1, Math.min(200, Math.trunc(options?.limit ?? 60)));
-    const result = await this.pool.query<{
+    const limit = Math.max(1, Math.min(500, Math.trunc(options?.limit ?? 60)));
+    type Row = {
       id: string;
       account_id: string;
       role: string;
       parts_json: string;
       channel: string;
       created_at: string;
-    }>(
-      "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
-        "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
-        "WHERE account_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2" +
-        ") sub ORDER BY created_at ASC, id ASC",
-      [accountId, limit],
-    );
+    };
+    const result = options?.after
+      ? await this.pool.query<Row>(
+          "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
+            "WHERE account_id = $1 AND (created_at > $2 OR (created_at = $2 AND id > $3)) " +
+            "ORDER BY created_at ASC, id ASC LIMIT $4",
+          [accountId, options.after.createdAt, options.after.id, limit],
+        )
+      : options?.before
+        ? await this.pool.query<Row>(
+            "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
+              "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
+              "WHERE account_id = $1 AND (created_at < $2 OR (created_at = $2 AND id < $3)) " +
+              "ORDER BY created_at DESC, id DESC LIMIT $4" +
+              ") sub ORDER BY created_at ASC, id ASC",
+            [accountId, options.before.createdAt, options.before.id, limit],
+          )
+        : await this.pool.query<Row>(
+            "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
+              "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
+              "WHERE account_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2" +
+              ") sub ORDER BY created_at ASC, id ASC",
+            [accountId, limit],
+          );
     return result.rows.map((row) => ({
       id: String(row.id),
       accountId: String(row.account_id),
@@ -2282,9 +2319,67 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     }));
   }
 
+  async deleteMuseMessage(accountId: string, messageId: string): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query("DELETE FROM muse_messages WHERE account_id = $1 AND id = $2", [
+      accountId,
+      messageId,
+    ]);
+  }
+
   async clearMuseMessages(accountId: string): Promise<void> {
     await this.ensureSchema();
     await this.pool.query("DELETE FROM muse_messages WHERE account_id = $1", [accountId]);
+    await this.pool.query("DELETE FROM muse_threads WHERE account_id = $1", [accountId]);
+  }
+
+  async getMuseThread(accountId: string): Promise<MuseThreadRecord | null> {
+    await this.ensureSchema();
+    const result = await this.pool.query<{
+      account_id: string;
+      summary: string;
+      compacted_through_id: string;
+      compacted_through_created_at: string;
+      last_prompt_tokens: number;
+      compacted_count: number;
+      updated_at: string;
+    }>(
+      "SELECT account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at FROM muse_threads WHERE account_id = $1",
+      [accountId],
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    return {
+      accountId: String(row.account_id),
+      summary: String(row.summary),
+      compactedThroughId: String(row.compacted_through_id),
+      ...(row.compacted_through_created_at
+        ? { compactedThroughCreatedAt: String(row.compacted_through_created_at) }
+        : {}),
+      ...(Number(row.last_prompt_tokens) > 0
+        ? { lastPromptTokens: Number(row.last_prompt_tokens) }
+        : {}),
+      compactedCount: Number(row.compacted_count) || 0,
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  async upsertMuseThread(entry: MuseThreadRecord): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query(
+      "INSERT INTO muse_threads (account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at) " +
+        "VALUES ($1, $2, $3, $4, $5, $6, $7) " +
+        "ON CONFLICT (account_id) DO UPDATE SET summary = EXCLUDED.summary, compacted_through_id = EXCLUDED.compacted_through_id, compacted_through_created_at = EXCLUDED.compacted_through_created_at, last_prompt_tokens = EXCLUDED.last_prompt_tokens, compacted_count = EXCLUDED.compacted_count, updated_at = EXCLUDED.updated_at",
+      [
+        entry.accountId,
+        entry.summary,
+        entry.compactedThroughId,
+        entry.compactedThroughCreatedAt ?? "",
+        entry.lastPromptTokens ?? 0,
+        entry.compactedCount,
+        entry.updatedAt,
+      ],
+    );
   }
 
   async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {

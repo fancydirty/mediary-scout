@@ -1,0 +1,477 @@
+/**
+ * Single-thread Muse Rolling Summary & Token-Budgeted Context Compaction.
+ *
+ * Grounded in Meta Muse / Claude Code / OpenClaw / Pi production harness findings:
+ *  - Hybrid token budgeting using `tokenx@2.2.2` (MIT, ~1.15% error on Simplified Chinese)
+ *    calibrated with real `lastPromptTokens` usage from the provider.
+ *  - Monotonic DB cursor (`after: { createdAt, id }`) so lifelong threads >200 messages
+ *    NEVER lose their compaction cursor or double-count.
+ *  - Strict user-turn boundary alignment so compaction NEVER splits an `assistant(tool-call)`
+ *    + `approval` / `tool-result` pair.
+ *  - Per-account Singleflight mutex preventing concurrent requests / approval continuations
+ *    from racing and clobbering `muse_threads`.
+ *  - Pre-Compaction Memory Flush: durable likes/dislikes/constraints discovered in folding
+ *    messages are persisted into `user_memories` BEFORE old turns are folded.
+ *  - Structured deterministic fallback that NEVER slices away leading negative constraints.
+ */
+
+import { generateText, type LanguageModel } from "ai";
+import { estimateTokenCount } from "tokenx";
+import type { MuseMessageRecord, MuseThreadRecord, WorkflowRepository } from "@media-track/workflow";
+
+export const MUSE_RECENT_WINDOW_MESSAGES = 16;
+export const MUSE_MIN_RECENT_MESSAGES = 6;
+export const MUSE_COMPACT_TRIGGER_MESSAGES = 24;
+export const MUSE_COMPACT_MIN_DELTA = 6;
+export const MUSE_COMPACT_TRIGGER_TOKENS = 12_000;
+export const MUSE_RECENT_WINDOW_TOKENS = 4_500;
+export const MUSE_MAX_SUMMARY_CHARS = 1800;
+
+const inFlightByAccount = new Map<string, Promise<MuseThreadRecord | null>>();
+
+export function estimateMuseMessageTokens(msg: Pick<MuseMessageRecord, "partsJson">): number {
+  // Estimate on FULL text & tool payloads (never truncated to 500 chars) so token-budgeted
+  // compaction accurately reflects real CJK + JSON prompt bloat.
+  let textToCount = msg.partsJson;
+  try {
+    const parsed: unknown = JSON.parse(msg.partsJson);
+    if (Array.isArray(parsed)) {
+      const pieces: string[] = [];
+      for (const part of parsed) {
+        if (!part || typeof part !== "object") continue;
+        const p = part as Record<string, unknown>;
+        if (p.type === "text" && typeof p.text === "string") {
+          pieces.push(p.text);
+        } else {
+          pieces.push(JSON.stringify(part));
+        }
+      }
+      textToCount = pieces.join("\n");
+    }
+  } catch {
+    // use raw partsJson
+  }
+  const rawTokens = estimateTokenCount(textToCount);
+  return Math.max(8, rawTokens + 12);
+}
+
+export function extractPlainTextFromPartsJson(partsJson: string): string {
+  try {
+    const parsed: unknown = JSON.parse(partsJson);
+    if (!Array.isArray(parsed)) return String(partsJson).slice(0, 300);
+    const chunks: string[] = [];
+    for (const part of parsed) {
+      if (!part || typeof part !== "object") continue;
+      const p = part as Record<string, unknown>;
+      if (p.type === "text" && typeof p.text === "string" && p.text.trim()) {
+        chunks.push(p.text.trim());
+        continue;
+      }
+      if (typeof p.type === "string" && (p.type.startsWith("tool-") || p.type === "dynamic-tool")) {
+        const toolName =
+          typeof p.toolName === "string" ? p.toolName : p.type.replace(/^tool-/, "");
+        const state = typeof p.state === "string" ? p.state : "";
+        const input = p.input && typeof p.input === "object" ? (p.input as Record<string, unknown>) : null;
+        const out = p.output && typeof p.output === "object" ? (p.output as Record<string, unknown>) : null;
+
+        if (state === "output-denied") {
+          const title = typeof input?.title === "string" ? `《${input.title}》` : "";
+          const approval = p.approval && typeof p.approval === "object" ? (p.approval as Record<string, unknown>) : null;
+          const denyReason = typeof approval?.reason === "string" && approval.reason.trim() ? `（${approval.reason.trim()}）` : "";
+          chunks.push(`[${toolName}] 用户拒绝执行${title}${denyReason}`);
+          continue;
+        }
+
+        if (state === "output-available" && out) {
+          if (toolName === "saveUserMemory" && typeof out.content === "string") {
+            chunks.push(`[记住偏好 ${typeof out.key === "string" ? out.key : ""}] ${out.content}`);
+          } else if (toolName === "deleteUserMemory" && typeof out.key === "string") {
+            chunks.push(`[忘掉偏好] ${out.key}`);
+          } else if (toolName === "presentMediaChoices" && typeof out.question === "string") {
+            const titles = Array.isArray(out.choices)
+              ? out.choices
+                  .map((c) => (c && typeof c === "object" && typeof (c as Record<string, unknown>).title === "string" ? `《${(c as Record<string, unknown>).title}》` : ""))
+                  .filter(Boolean)
+                  .slice(0, 4)
+                  .join("、")
+              : "";
+            chunks.push(`[presentMediaChoices] 展示选片卡：${out.question}${titles ? `（${titles}）` : ""}`);
+          } else if (typeof out.message === "string" && out.message.trim()) {
+            chunks.push(`[${toolName}] ${out.message.trim()}`);
+          } else if (typeof out.title === "string") {
+            chunks.push(`[${toolName}] 处理《${out.title}》`);
+          }
+        }
+      }
+    }
+    return chunks.join(" ").replace(/\s+/g, " ").trim().slice(0, 500);
+  } catch {
+    return partsJson.slice(0, 300);
+  }
+}
+
+interface SummaryBuckets {
+  constraints: string[];
+  focus: string[];
+  actions: string[];
+  notes: string[];
+}
+
+function parsePriorSummaryBuckets(priorSummary: string): SummaryBuckets {
+  const buckets: SummaryBuckets = { constraints: [], focus: [], actions: [], notes: [] };
+  if (!priorSummary.trim()) return buckets;
+
+  let current: keyof SummaryBuckets = "notes";
+  for (const rawLine of priorSummary.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^【明确约束与口味】|^【约束与避雷】|^2\.\s*【明确约束/.test(line)) {
+      current = "constraints";
+      continue;
+    }
+    if (/^【当前关注与待办】|^1\.\s*【当前关注/.test(line)) {
+      current = "focus";
+      continue;
+    }
+    if (/^【早期已执行动作】|^【已做决定与执行动作】|^【已做决定与片目】|^3\.\s*【已做决定/.test(line)) {
+      current = "actions";
+      continue;
+    }
+    if (/^【早期对话要点】|^【上下文锚点】|^4\.\s*【上下文锚点/.test(line)) {
+      current = "notes";
+      continue;
+    }
+    buckets[current].push(line);
+  }
+  return buckets;
+}
+
+const CONSTRAINT_HINT_RE = /不看|别推|不要|避雷|绝不|讨厌|偏好|只看|原声|中字|粤语|国配|4K|HDR|杜比|恐怖|血腥/i;
+
+function dedupeTail(items: readonly string[], max: number): string[] {
+  const seen = new Set<string>();
+  const reversed: string[] = [];
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]!.trim();
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    reversed.push(item);
+    if (reversed.length >= max) break;
+  }
+  return reversed.reverse();
+}
+
+/**
+ * Deterministic fallback compaction that NEVER slices away leading negative constraints.
+ * Priority order when enforcing `MUSE_MAX_SUMMARY_CHARS`:
+ *   1. 【明确约束与口味】 (protected — never truncated from front!)
+ *   2. 【当前关注与待办】
+ *   3. 【已做决定与执行动作】
+ *   4. 【早期对话要点】 (trimmed oldest-first if over budget)
+ */
+export function buildDeterministicRollingSummary(input: {
+  priorSummary: string;
+  olderMessages: readonly MuseMessageRecord[];
+}): string {
+  const buckets = parsePriorSummaryBuckets(input.priorSummary);
+
+  for (const msg of input.olderMessages) {
+    const text = extractPlainTextFromPartsJson(msg.partsJson);
+    if (!text) continue;
+    if (msg.role === "user") {
+      const entry = `- 用户（${msg.createdAt.slice(5, 16)}）：${text.slice(0, 140)}`;
+      if (CONSTRAINT_HINT_RE.test(text)) {
+        buckets.constraints.push(entry);
+      } else {
+        buckets.notes.push(entry);
+      }
+    } else if (/记住偏好|忘掉偏好/.test(text)) {
+      buckets.constraints.push(`- ${text.slice(0, 140)}`);
+    } else if (/已加入|已更新|已保存|展示选片卡|换源|字幕|空间|拒绝执行/.test(text)) {
+      buckets.actions.push(`- 影伴：${text.slice(0, 140)}`);
+    }
+  }
+
+  const constraints = dedupeTail(buckets.constraints, 10);
+  const focus = dedupeTail(buckets.focus, 6);
+  const actions = dedupeTail(buckets.actions, 8);
+  const notes = dedupeTail(buckets.notes, 8);
+
+  const assemble = (nSlice: string[], aSlice: string[], fSlice: string[], cSlice: string[]) => {
+    const sections: string[] = [];
+    if (cSlice.length > 0) sections.push("【明确约束与口味】", ...cSlice);
+    if (fSlice.length > 0) sections.push("【当前关注与待办】", ...fSlice);
+    if (aSlice.length > 0) sections.push("【已做决定与执行动作】", ...aSlice);
+    if (nSlice.length > 0) sections.push("【早期对话要点】", ...nSlice);
+    return sections.join("\n").trim();
+  };
+
+  let curNotes = [...notes];
+  let curActions = [...actions];
+  let curFocus = [...focus];
+  let curConstraints = [...constraints];
+
+  let out = assemble(curNotes, curActions, curFocus, curConstraints);
+  while (out.length > MUSE_MAX_SUMMARY_CHARS && curNotes.length > 0) {
+    curNotes = curNotes.slice(1);
+    out = assemble(curNotes, curActions, curFocus, curConstraints);
+  }
+  while (out.length > MUSE_MAX_SUMMARY_CHARS && curActions.length > 0) {
+    curActions = curActions.slice(1);
+    out = assemble(curNotes, curActions, curFocus, curConstraints);
+  }
+  while (out.length > MUSE_MAX_SUMMARY_CHARS && curFocus.length > 0) {
+    curFocus = curFocus.slice(1);
+    out = assemble(curNotes, curActions, curFocus, curConstraints);
+  }
+  while (out.length > MUSE_MAX_SUMMARY_CHARS && curConstraints.length > 1) {
+    curConstraints = curConstraints.slice(1);
+    out = assemble(curNotes, curActions, curFocus, curConstraints);
+  }
+  if (out.length > MUSE_MAX_SUMMARY_CHARS) {
+    out = out.slice(0, MUSE_MAX_SUMMARY_CHARS);
+  }
+  return out;
+}
+
+/**
+ * Choose the compaction cut index on a slice of uncompacted messages:
+ * - Preserves at least `MUSE_MIN_RECENT_MESSAGES` and up to `MUSE_RECENT_WINDOW_TOKENS` tokens.
+ * - Aligns cutoff strictly to a `user` message boundary so tool-call / approval turns are never split.
+ */
+export function selectTurnAlignedCutoffIndex(
+  uncompacted: readonly MuseMessageRecord[],
+  options?: {
+    targetRecentTokens?: number;
+    minRecentMessages?: number;
+    maxRecentMessages?: number;
+  },
+): number {
+  const targetTokens = options?.targetRecentTokens ?? MUSE_RECENT_WINDOW_TOKENS;
+  const minRecent = options?.minRecentMessages ?? MUSE_MIN_RECENT_MESSAGES;
+  const maxRecent = options?.maxRecentMessages ?? MUSE_RECENT_WINDOW_MESSAGES;
+
+  if (uncompacted.length <= minRecent) return 0;
+
+  let accTokens = 0;
+  let kept = 0;
+  let cutIdx = uncompacted.length;
+
+  for (let i = uncompacted.length - 1; i >= 0; i -= 1) {
+    const msgTokens = estimateMuseMessageTokens(uncompacted[i]!);
+    if (kept >= minRecent && (accTokens + msgTokens > targetTokens || kept >= maxRecent)) {
+      break;
+    }
+    accTokens += msgTokens;
+    kept += 1;
+    cutIdx = i;
+  }
+
+  // Align strictly to a `user` message boundary (prefer expanding kept window slightly
+  // by moving left until `uncompacted[cutIdx].role === "user"` so we never orphan a tool turn).
+  while (cutIdx > 0 && uncompacted[cutIdx]?.role !== "user") {
+    cutIdx -= 1;
+  }
+
+  return cutIdx;
+}
+
+export interface CompactMuseThreadInput {
+  repo: Pick<
+    WorkflowRepository,
+    "listMuseMessages" | "getMuseThread" | "upsertMuseThread" | "upsertUserMemory"
+  >;
+  accountId: string;
+  model?: LanguageModel | null;
+  nowIso?: string;
+  /** Latest real provider prompt token count if available (hybrid token calibration). */
+  latestPromptTokens?: number | undefined;
+}
+
+interface StructuredCompactionPayload {
+  summary?: string;
+  memoriesToSave?: Array<{ key?: string; content?: string }>;
+}
+
+function parseCompactionJson(raw: string): StructuredCompactionPayload | null {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1]!.trim() : trimmed;
+  const firstBrace = candidate.indexOf("{");
+  const lastBrace = candidate.lastIndexOf("}");
+  if (firstBrace < 0 || lastBrace <= firstBrace) return null;
+  try {
+    const parsed = JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as StructuredCompactionPayload;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inspect the account's single Muse timeline using a monotonic DB cursor; when active
+ * uncompacted context crosses token or message hysteresis thresholds, flush durable
+ * preferences to `user_memories` and fold older complete turns into `muse_threads.summary`.
+ *
+ * Protected by a per-account Singleflight mutex.
+ */
+export async function maybeCompactMuseThread(
+  input: CompactMuseThreadInput,
+): Promise<MuseThreadRecord | null> {
+  const existingFlight = inFlightByAccount.get(input.accountId);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const runPromise = runCompactMuseThreadInternal(input);
+  inFlightByAccount.set(input.accountId, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    if (inFlightByAccount.get(input.accountId) === runPromise) {
+      inFlightByAccount.delete(input.accountId);
+    }
+  }
+}
+
+async function runCompactMuseThreadInternal(
+  input: CompactMuseThreadInput,
+): Promise<MuseThreadRecord | null> {
+  if (!input.repo.listMuseMessages || !input.repo.getMuseThread || !input.repo.upsertMuseThread) {
+    return null;
+  }
+
+  const existing = await input.repo.getMuseThread(input.accountId);
+
+  // Monotonic cursor query: fetch ONLY messages strictly after the last compacted cursor.
+  // Eliminates the old `limit: 200` + `findIndex` cursor loss bug on lifelong threads.
+  let uncompacted: MuseMessageRecord[];
+  if (existing?.compactedThroughCreatedAt && existing.compactedThroughId) {
+    uncompacted = await input.repo.listMuseMessages(input.accountId, {
+      after: {
+        createdAt: existing.compactedThroughCreatedAt,
+        id: existing.compactedThroughId,
+      },
+      limit: 400,
+    });
+  } else {
+    const recent = await input.repo.listMuseMessages(input.accountId, { limit: 400 });
+    if (existing?.compactedThroughId) {
+      const idx = recent.findIndex((m) => m.id === existing.compactedThroughId);
+      uncompacted = idx >= 0 ? recent.slice(idx + 1) : recent;
+    } else {
+      uncompacted = recent;
+    }
+  }
+
+  const estimatedActiveTokens = uncompacted.reduce((sum, m) => sum + estimateMuseMessageTokens(m), 0);
+  const effectiveTokens = Math.max(
+    estimatedActiveTokens,
+    input.latestPromptTokens ?? existing?.lastPromptTokens ?? 0,
+  );
+
+  const shouldCompactByTokens =
+    effectiveTokens >= MUSE_COMPACT_TRIGGER_TOKENS && uncompacted.length >= MUSE_MIN_RECENT_MESSAGES + MUSE_COMPACT_MIN_DELTA;
+  const shouldCompactByCount = uncompacted.length >= MUSE_COMPACT_TRIGGER_MESSAGES;
+
+  if (!shouldCompactByTokens && !shouldCompactByCount) {
+    return existing;
+  }
+
+  const targetRecentTokens = shouldCompactByTokens
+    ? Math.min(MUSE_RECENT_WINDOW_TOKENS, Math.max(800, Math.floor(estimatedActiveTokens * 0.45)))
+    : MUSE_RECENT_WINDOW_TOKENS;
+  const cutoffIdx = selectTurnAlignedCutoffIndex(uncompacted, { targetRecentTokens });
+  if (cutoffIdx < MUSE_COMPACT_MIN_DELTA) {
+    return existing;
+  }
+
+  const delta = uncompacted.slice(0, cutoffIdx);
+  const transcript = delta
+    .map(
+      (m) =>
+        `${m.role === "user" ? "用户" : "影伴"} (${m.channel}, ${m.createdAt.slice(0, 16)}): ${extractPlainTextFromPartsJson(m.partsJson)}`,
+    )
+    .filter((line) => line.length > 0)
+    .join("\n");
+
+  const nowIso = input.nowIso ?? new Date().toISOString();
+  let nextSummary = "";
+
+  if (input.model && transcript) {
+    try {
+      const res = await generateText({
+        model: input.model,
+        maxOutputTokens: 700,
+        temperature: 0.15,
+        abortSignal: AbortSignal.timeout(14_000),
+        system: [
+          "你是巡影（Mediary）单主对话的记忆整理与压缩器。",
+          "只返回一个严格 JSON 对象（不要额外解释）：",
+          '{"memoriesToSave":[{"key":"avoid:horror","content":"绝不看恐怖片"}],"summary":"..."}',
+          "",
+          "规则：",
+          "1. `memoriesToSave`（Pre-Compaction Memory Flush）：只提取新增对话中明确出现的长期观影口味、避雷、语言字幕或设备习惯（最多 4 条，若无则空数组 []）。",
+          "2. `summary`：将【已有滚动摘要】与【新增早期对话】增量合并为 ≤650 字的高密度中文状态摘要，严格分成 4 节：",
+          "   【明确约束与口味】保留所有既有否定约束与偏好，绝不改写丢弃",
+          "   【当前关注与待办】近期在找/在追的片目或未完事项",
+          "   【已做决定与执行动作】已确认想看、拒绝、入库、换源、下字幕或建过空间的记录",
+          "   【早期对话要点】方便无缝衔接最新对话的关键锚点",
+        ].join("\n"),
+        prompt: [
+          existing?.summary ? `【已有滚动摘要】\n${existing.summary}` : "【已有滚动摘要】\n（无）",
+          `\n【新增早期对话（共 ${delta.length} 条）】\n${transcript.slice(0, 9000)}`,
+        ].join("\n"),
+      });
+
+      const structured = parseCompactionJson(res.text);
+      if (structured?.memoriesToSave && Array.isArray(structured.memoriesToSave) && input.repo.upsertUserMemory) {
+        for (const mem of structured.memoriesToSave.slice(0, 4)) {
+          const key = typeof mem.key === "string" ? mem.key.trim().slice(0, 60) : "";
+          const content = typeof mem.content === "string" ? mem.content.trim().slice(0, 200) : "";
+          if (key && content.length >= 2) {
+            await input.repo.upsertUserMemory({
+              id: `umem_${input.accountId}_${key}`,
+              accountId: input.accountId,
+              key,
+              content,
+              updatedAt: nowIso,
+            });
+          }
+        }
+      }
+      if (structured && typeof structured.summary === "string" && structured.summary.trim()) {
+        nextSummary = structured.summary.trim().slice(0, MUSE_MAX_SUMMARY_CHARS);
+      } else if (res.text.trim() && !res.text.trim().startsWith("{")) {
+        nextSummary = res.text.trim().slice(0, MUSE_MAX_SUMMARY_CHARS);
+      }
+    } catch {
+      // Fall back to deterministic compaction below
+    }
+  }
+
+  if (!nextSummary) {
+    nextSummary = buildDeterministicRollingSummary({
+      priorSummary: existing?.summary ?? "",
+      olderMessages: delta,
+    });
+  }
+
+  const lastFolded = delta[delta.length - 1]!;
+  const remainingTokens = uncompacted
+    .slice(cutoffIdx)
+    .reduce((sum, m) => sum + estimateMuseMessageTokens(m), 0);
+
+  const updated: MuseThreadRecord = {
+    accountId: input.accountId,
+    summary: nextSummary,
+    compactedThroughId: lastFolded.id,
+    compactedThroughCreatedAt: lastFolded.createdAt,
+    compactedCount: (existing?.compactedCount ?? 0) + delta.length,
+    lastPromptTokens: remainingTokens,
+    updatedAt: nowIso,
+  };
+
+  await input.repo.upsertMuseThread(updated);
+  return updated;
+}

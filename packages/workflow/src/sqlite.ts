@@ -30,6 +30,7 @@ import type {
   MuseMessageRecord,
   MuseSpaceKind,
   MuseSpaceRecord,
+  MuseThreadRecord,
   NotificationEvent,
   PlaybackProgress,
   ResourceSnapshot,
@@ -383,6 +384,15 @@ export const SQLITE_SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS muse_messages_account_time
     ON muse_messages (account_id, created_at ASC, id ASC);
+  CREATE TABLE IF NOT EXISTS muse_threads (
+    account_id text PRIMARY KEY,
+    summary text NOT NULL DEFAULT '',
+    compacted_through_id text NOT NULL DEFAULT '',
+    compacted_through_created_at text NOT NULL DEFAULT '',
+    last_prompt_tokens integer NOT NULL DEFAULT 0,
+    compacted_count integer NOT NULL DEFAULT 0,
+    updated_at text NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS muse_spaces (
     id text PRIMARY KEY,
     account_id text NOT NULL,
@@ -451,6 +461,19 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     }
     if (!copyCols.has("verified_at")) {
       this.db.exec("ALTER TABLE episode_copies ADD COLUMN verified_at text");
+    }
+    const museThreadCols = new Set(
+      (this.db.prepare("PRAGMA table_info(muse_threads)").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!museThreadCols.has("compacted_through_created_at")) {
+      this.db.exec(
+        "ALTER TABLE muse_threads ADD COLUMN compacted_through_created_at text NOT NULL DEFAULT ''",
+      );
+    }
+    if (!museThreadCols.has("last_prompt_tokens")) {
+      this.db.exec("ALTER TABLE muse_threads ADD COLUMN last_prompt_tokens integer NOT NULL DEFAULT 0");
     }
   }
 
@@ -2480,28 +2503,58 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       .prepare(
         "INSERT INTO muse_messages (id, account_id, role, parts_json, channel, created_at) " +
           "VALUES (?, ?, ?, ?, ?, ?) " +
-          "ON CONFLICT (id) DO UPDATE SET parts_json = excluded.parts_json, channel = excluded.channel, created_at = excluded.created_at",
+          "ON CONFLICT (id) DO UPDATE SET parts_json = excluded.parts_json, channel = excluded.channel " +
+          "WHERE muse_messages.account_id = excluded.account_id AND muse_messages.role = excluded.role",
       )
       .run(entry.id, entry.accountId, entry.role, entry.partsJson, entry.channel, entry.createdAt);
   }
 
-  async listMuseMessages(accountId: string, options?: { limit?: number }): Promise<MuseMessageRecord[]> {
-    const limit = Math.max(1, Math.min(200, Math.trunc(options?.limit ?? 60)));
-    const rows = this.db
-      .prepare(
-        "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
-          "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
-          "WHERE account_id = ? ORDER BY created_at DESC, id DESC LIMIT ?" +
-          ") ORDER BY created_at ASC, id ASC",
-      )
-      .all(accountId, limit) as Array<{
+  async listMuseMessages(
+    accountId: string,
+    options?: {
+      limit?: number;
+      after?: { createdAt: string; id: string };
+      before?: { createdAt: string; id: string };
+    },
+  ): Promise<MuseMessageRecord[]> {
+    const limit = Math.max(1, Math.min(500, Math.trunc(options?.limit ?? 60)));
+    type Row = {
       id: string;
       account_id: string;
       role: string;
       parts_json: string;
       channel: string;
       created_at: string;
-    }>;
+    };
+    let rows: Row[];
+    if (options?.after) {
+      rows = this.db
+        .prepare(
+          "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
+            "WHERE account_id = ? AND (created_at > ? OR (created_at = ? AND id > ?)) " +
+            "ORDER BY created_at ASC, id ASC LIMIT ?",
+        )
+        .all(accountId, options.after.createdAt, options.after.createdAt, options.after.id, limit) as Row[];
+    } else if (options?.before) {
+      rows = this.db
+        .prepare(
+          "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
+            "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
+            "WHERE account_id = ? AND (created_at < ? OR (created_at = ? AND id < ?)) " +
+            "ORDER BY created_at DESC, id DESC LIMIT ?" +
+            ") ORDER BY created_at ASC, id ASC",
+        )
+        .all(accountId, options.before.createdAt, options.before.createdAt, options.before.id, limit) as Row[];
+    } else {
+      rows = this.db
+        .prepare(
+          "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
+            "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
+            "WHERE account_id = ? ORDER BY created_at DESC, id DESC LIMIT ?" +
+            ") ORDER BY created_at ASC, id ASC",
+        )
+        .all(accountId, limit) as Row[];
+    }
     return rows.map((row) => ({
       id: String(row.id),
       accountId: String(row.account_id),
@@ -2512,8 +2565,65 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     }));
   }
 
+  async deleteMuseMessage(accountId: string, messageId: string): Promise<void> {
+    this.db
+      .prepare("DELETE FROM muse_messages WHERE account_id = ? AND id = ?")
+      .run(accountId, messageId);
+  }
+
   async clearMuseMessages(accountId: string): Promise<void> {
     this.db.prepare("DELETE FROM muse_messages WHERE account_id = ?").run(accountId);
+    this.db.prepare("DELETE FROM muse_threads WHERE account_id = ?").run(accountId);
+  }
+
+  async getMuseThread(accountId: string): Promise<MuseThreadRecord | null> {
+    const row = this.db
+      .prepare(
+        "SELECT account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at FROM muse_threads WHERE account_id = ?",
+      )
+      .get(accountId) as
+      | {
+          account_id: string;
+          summary: string;
+          compacted_through_id: string;
+          compacted_through_created_at: string;
+          last_prompt_tokens: number;
+          compacted_count: number;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      accountId: String(row.account_id),
+      summary: String(row.summary),
+      compactedThroughId: String(row.compacted_through_id),
+      ...(row.compacted_through_created_at
+        ? { compactedThroughCreatedAt: String(row.compacted_through_created_at) }
+        : {}),
+      ...(Number(row.last_prompt_tokens) > 0
+        ? { lastPromptTokens: Number(row.last_prompt_tokens) }
+        : {}),
+      compactedCount: Number(row.compacted_count) || 0,
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  async upsertMuseThread(entry: MuseThreadRecord): Promise<void> {
+    this.db
+      .prepare(
+        "INSERT INTO muse_threads (account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT (account_id) DO UPDATE SET summary = excluded.summary, compacted_through_id = excluded.compacted_through_id, compacted_through_created_at = excluded.compacted_through_created_at, last_prompt_tokens = excluded.last_prompt_tokens, compacted_count = excluded.compacted_count, updated_at = excluded.updated_at",
+      )
+      .run(
+        entry.accountId,
+        entry.summary,
+        entry.compactedThroughId,
+        entry.compactedThroughCreatedAt ?? "",
+        entry.lastPromptTokens ?? 0,
+        entry.compactedCount,
+        entry.updatedAt,
+      );
   }
 
   async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {

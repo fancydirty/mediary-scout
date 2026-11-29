@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { InMemoryWorkflowRepository } from "./repository.js";
 import { createSqliteWorkflowRepository, type SqliteWorkflowRepository } from "./sqlite.js";
@@ -43,6 +47,128 @@ function runMusePersistenceSuite(name: string, createRepo: () => MuseRepo) {
       await repo.clearMuseMessages("acct_default");
       expect(await repo.listMuseMessages("acct_default")).toEqual([]);
       expect((await repo.listMuseMessages("acct_other")).map((m) => m.id)).toEqual(["m_other"]);
+    });
+
+    it("persists rolling muse thread summary and resets it when clearing timeline", async () => {
+      const repo = createRepo();
+      expect(await repo.getMuseThread("acct_default")).toBeNull();
+      await repo.upsertMuseThread({
+        accountId: "acct_default",
+        summary: "【长期约束】晚上不看恐怖片\n【已讨论影片】星际穿越、沙丘",
+        compactedThroughId: "m12",
+        compactedThroughCreatedAt: "2026-11-30T10:12:00.000Z",
+        compactedCount: 12,
+        lastPromptTokens: 4280,
+        updatedAt: "2026-11-30T10:15:00.000Z",
+      });
+      const loaded = await repo.getMuseThread("acct_default");
+      expect(loaded).toMatchObject({
+        compactedThroughId: "m12",
+        compactedThroughCreatedAt: "2026-11-30T10:12:00.000Z",
+        compactedCount: 12,
+        lastPromptTokens: 4280,
+      });
+      expect(loaded?.summary).toContain("星际穿越");
+
+      // Idempotent retry on appendMuseMessage must keep original createdAt and NEVER clobber a different role
+      await repo.appendMuseMessage({
+        id: "m_retry",
+        accountId: "acct_default",
+        role: "user",
+        partsJson: JSON.stringify([{ type: "text", text: "第一版" }]),
+        channel: "web",
+        createdAt: "2026-11-30T09:00:00.000Z",
+      });
+      await repo.appendMuseMessage({
+        id: "m_retry",
+        accountId: "acct_default",
+        role: "user",
+        partsJson: JSON.stringify([{ type: "text", text: "重试版" }]),
+        channel: "web",
+        createdAt: "2026-11-30T12:00:00.000Z",
+      });
+      await repo.appendMuseMessage({
+        id: "m_asst_guard",
+        accountId: "acct_default",
+        role: "assistant",
+        partsJson: JSON.stringify([{ type: "text", text: "原始助手消息" }]),
+        channel: "web",
+        createdAt: "2026-11-30T09:01:00.000Z",
+      });
+      // Attempt to overwrite assistant row with a user message sharing the same ID -> MUST be ignored!
+      await repo.appendMuseMessage({
+        id: "m_asst_guard",
+        accountId: "acct_default",
+        role: "user",
+        partsJson: JSON.stringify([{ type: "text", text: "篡改内容" }]),
+        channel: "web",
+        createdAt: "2026-11-30T12:05:00.000Z",
+      });
+      const msgs = await repo.listMuseMessages("acct_default");
+      expect(msgs[0]?.createdAt).toBe("2026-11-30T09:00:00.000Z");
+      const guarded = msgs.find((m) => m.id === "m_asst_guard");
+      expect(guarded?.role).toBe("assistant");
+      expect(guarded?.partsJson).toContain("原始助手消息");
+
+      await repo.clearMuseMessages("acct_default");
+      expect(await repo.getMuseThread("acct_default")).toBeNull();
+    });
+
+    it("supports bidirectional after/before cursors with same-millisecond codepoint id tie-breaking and cross-account delete isolation", async () => {
+      const repo = createRepo();
+      const sameTs = "2026-11-30T10:00:00.000Z";
+      // Uppercase ASCII 'A' (65) < 'B' (66) < lowercase 'a' (97) in SQLite/Postgres byte order AND code-point order
+      const seed = [
+        { id: "B_same", ts: sameTs },
+        { id: "a_same", ts: sameTs },
+        { id: "A_same", ts: sameTs },
+        { id: "m_early", ts: "2026-11-30T09:59:00.000Z" },
+        { id: "m_late", ts: "2026-11-30T10:01:00.000Z" },
+      ];
+      for (const item of seed) {
+        await repo.appendMuseMessage({
+          id: item.id,
+          accountId: "acct_cursor",
+          role: "user",
+          partsJson: JSON.stringify([{ type: "text", text: item.id }]),
+          channel: "web",
+          createdAt: item.ts,
+        });
+      }
+      await repo.appendMuseMessage({
+        id: "other_msg",
+        accountId: "acct_other_cursor",
+        role: "user",
+        partsJson: JSON.stringify([{ type: "text", text: "other" }]),
+        channel: "web",
+        createdAt: sameTs,
+      });
+
+      const all = await repo.listMuseMessages("acct_cursor");
+      expect(all.map((m) => m.id)).toEqual(["m_early", "A_same", "B_same", "a_same", "m_late"]);
+
+      const afterA = await repo.listMuseMessages("acct_cursor", {
+        after: { createdAt: sameTs, id: "A_same" },
+        limit: 2,
+      });
+      expect(afterA.map((m) => m.id)).toEqual(["B_same", "a_same"]);
+
+      const beforeSmallA = await repo.listMuseMessages("acct_cursor", {
+        before: { createdAt: sameTs, id: "a_same" },
+        limit: 2,
+      });
+      expect(beforeSmallA.map((m) => m.id)).toEqual(["A_same", "B_same"]);
+
+      // Cross-account delete must be a no-op; own-account delete removes only that row
+      await repo.deleteMuseMessage("acct_cursor", "other_msg");
+      expect((await repo.listMuseMessages("acct_other_cursor")).map((m) => m.id)).toEqual(["other_msg"]);
+      await repo.deleteMuseMessage("acct_cursor", "B_same");
+      expect((await repo.listMuseMessages("acct_cursor")).map((m) => m.id)).toEqual([
+        "m_early",
+        "A_same",
+        "a_same",
+        "m_late",
+      ]);
     });
 
     it("upserts, sorts pinned spaces first, updates by slug, and deletes muse spaces per account", async () => {
@@ -131,3 +257,51 @@ function runMusePersistenceSuite(name: string, createRepo: () => MuseRepo) {
 
 runMusePersistenceSuite("InMemoryWorkflowRepository", () => new InMemoryWorkflowRepository());
 runMusePersistenceSuite("SqliteWorkflowRepository", () => createSqliteWorkflowRepository({ path: ":memory:" }));
+
+describe("SqliteWorkflowRepository muse_threads incremental migration", () => {
+  it("adds compacted_through_created_at and last_prompt_tokens columns to pre-existing legacy muse_threads tables", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mediary-muse-mig-"));
+    const dbPath = join(dir, "legacy.db");
+    try {
+      const legacy = new Database(dbPath);
+      legacy.exec(`
+        CREATE TABLE muse_threads (
+          account_id TEXT PRIMARY KEY,
+          summary TEXT NOT NULL DEFAULT '',
+          compacted_through_id TEXT,
+          compacted_count INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO muse_threads (account_id, summary, compacted_through_id, compacted_count, updated_at)
+        VALUES ('acct_legacy', '旧摘要', 'm_old_5', 5, '2026-11-01T00:00:00.000Z');
+      `);
+      legacy.close();
+
+      const repo = createSqliteWorkflowRepository({ path: dbPath });
+      const before = await repo.getMuseThread("acct_legacy");
+      expect(before?.summary).toBe("旧摘要");
+      expect(before?.compactedThroughCreatedAt ?? null).toBeNull();
+      expect(before?.lastPromptTokens ?? 0).toBe(0);
+
+      await repo.upsertMuseThread({
+        accountId: "acct_legacy",
+        summary: "升级后摘要",
+        compactedThroughId: "m_new_12",
+        compactedThroughCreatedAt: "2026-11-30T05:00:00.000Z",
+        compactedCount: 12,
+        lastPromptTokens: 3150,
+        updatedAt: "2026-11-30T05:01:00.000Z",
+      });
+      const after = await repo.getMuseThread("acct_legacy");
+      expect(after).toMatchObject({
+        summary: "升级后摘要",
+        compactedThroughId: "m_new_12",
+        compactedThroughCreatedAt: "2026-11-30T05:00:00.000Z",
+        compactedCount: 12,
+        lastPromptTokens: 3150,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

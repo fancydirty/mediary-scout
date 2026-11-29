@@ -18,6 +18,7 @@ import {
   type MediaType,
   type MuseMessageRecord,
   type MuseSpaceRecord,
+  type MuseThreadRecord,
   type NotificationEvent,
   type PlaybackProgress,
   type ResourceSnapshot,
@@ -576,10 +577,23 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   upsertTmdbEnrichment?(record: TmdbEnrichmentRecord): Promise<void>;
   /** Append or replace one message in an account's single continuous Muse timeline. */
   appendMuseMessage?(entry: MuseMessageRecord): Promise<void>;
-  /** List messages in chronological order (oldest → newest), capped to the most recent `limit`. */
-  listMuseMessages?(accountId: string, options?: { limit?: number }): Promise<MuseMessageRecord[]>;
-  /** Clear an account's Muse message timeline. */
+  /** List messages in chronological order (oldest → newest), supporting bidirectional cursor pagination. */
+  listMuseMessages?(
+    accountId: string,
+    options?: {
+      limit?: number;
+      after?: { createdAt: string; id: string };
+      before?: { createdAt: string; id: string };
+    },
+  ): Promise<MuseMessageRecord[]>;
+  /** Delete a single message from an account's Muse timeline. */
+  deleteMuseMessage?(accountId: string, messageId: string): Promise<void>;
+  /** Clear an account's Muse message timeline and rolling thread summary. */
   clearMuseMessages?(accountId: string): Promise<void>;
+  /** Read an account's rolling Muse thread summary & compaction cursor. */
+  getMuseThread?(accountId: string): Promise<MuseThreadRecord | null>;
+  /** Upsert an account's rolling Muse thread summary & compaction cursor. */
+  upsertMuseThread?(entry: MuseThreadRecord): Promise<void>;
   /** Upsert a declarative living Space keyed by `(accountId, slug)`. */
   upsertMuseSpace?(entry: MuseSpaceRecord): Promise<void>;
   /** List all active/archived Spaces for an account. */
@@ -624,6 +638,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   private readonly localSubtitles = new Map<string, LocalSubtitle>();
   private readonly tmdbEnrichments = new Map<string, TmdbEnrichmentRecord>();
   private readonly museMessages = new Map<string, MuseMessageRecord>();
+  private readonly museThreads = new Map<string, MuseThreadRecord>();
   private readonly museSpaces = new Map<string, MuseSpaceRecord>();
   private readonly userMemories = new Map<string, UserMemoryRecord>();
 
@@ -1281,21 +1296,76 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   }
 
   async appendMuseMessage(entry: MuseMessageRecord): Promise<void> {
+    const existing = this.museMessages.get(entry.id);
+    if (existing) {
+      // Idempotent retry: preserve original timestamp, owner, and role so retries never overwrite another role.
+      if (existing.accountId !== entry.accountId || existing.role !== entry.role) return;
+      this.museMessages.set(entry.id, {
+        ...existing,
+        partsJson: entry.partsJson,
+        channel: entry.channel,
+      });
+      return;
+    }
     this.museMessages.set(entry.id, { ...entry });
   }
 
-  async listMuseMessages(accountId: string, options?: { limit?: number }): Promise<MuseMessageRecord[]> {
-    const limit = Math.max(1, Math.min(200, Math.trunc(options?.limit ?? 60)));
-    const all = [...this.museMessages.values()]
+  async listMuseMessages(
+    accountId: string,
+    options?: {
+      limit?: number;
+      after?: { createdAt: string; id: string };
+      before?: { createdAt: string; id: string };
+    },
+  ): Promise<MuseMessageRecord[]> {
+    const limit = Math.max(1, Math.min(500, Math.trunc(options?.limit ?? 60)));
+    let rows = [...this.museMessages.values()]
       .filter((m) => m.accountId === accountId)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-    return all.slice(-limit).map((m) => ({ ...m }));
+      .sort((a, b) =>
+        a.createdAt < b.createdAt
+          ? -1
+          : a.createdAt > b.createdAt
+            ? 1
+            : a.id < b.id
+              ? -1
+              : a.id > b.id
+                ? 1
+                : 0,
+      );
+    if (options?.after) {
+      const { createdAt, id } = options.after;
+      rows = rows.filter((m) => m.createdAt > createdAt || (m.createdAt === createdAt && m.id > id));
+      return rows.slice(0, limit).map((m) => ({ ...m }));
+    }
+    if (options?.before) {
+      const { createdAt, id } = options.before;
+      rows = rows.filter((m) => m.createdAt < createdAt || (m.createdAt === createdAt && m.id < id));
+      return rows.slice(-limit).map((m) => ({ ...m }));
+    }
+    return rows.slice(-limit).map((m) => ({ ...m }));
+  }
+
+  async deleteMuseMessage(accountId: string, messageId: string): Promise<void> {
+    const existing = this.museMessages.get(messageId);
+    if (existing && existing.accountId === accountId) {
+      this.museMessages.delete(messageId);
+    }
   }
 
   async clearMuseMessages(accountId: string): Promise<void> {
     for (const [id, msg] of this.museMessages.entries()) {
       if (msg.accountId === accountId) this.museMessages.delete(id);
     }
+    this.museThreads.delete(accountId);
+  }
+
+  async getMuseThread(accountId: string): Promise<MuseThreadRecord | null> {
+    const found = this.museThreads.get(accountId);
+    return found ? { ...found } : null;
+  }
+
+  async upsertMuseThread(entry: MuseThreadRecord): Promise<void> {
+    this.museThreads.set(entry.accountId, { ...entry });
   }
 
   async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {

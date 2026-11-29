@@ -1,37 +1,77 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useChat } from "@ai-sdk/react";
-import { DefaultChatTransport, type UIMessage } from "ai";
 import {
+  DefaultChatTransport,
+  createIdGenerator,
+  lastAssistantMessageIsCompleteWithApprovalResponses,
+  type UIMessage,
+} from "ai";
+import { Streamdown } from "streamdown";
+import { useStickToBottom } from "use-stick-to-bottom";
+import {
+  AlertTriangle,
+  ArrowDown,
   ArrowUp,
+  Brain,
   Check,
   ChevronDown,
   ChevronUp,
   Film,
+  History,
+  LayoutGrid,
   Loader2,
+  RefreshCw,
   RotateCcw,
   Sparkles,
+  Square,
+  Trash2,
+  Undo2,
+  XCircle,
 } from "lucide-react";
-import type { MuseChoiceCardItem, MuseChoiceCardPayload } from "../../app/api/muse/chat/route";
-import type { MuseHistoryResponse, MuseRecapItem } from "../../app/api/muse/history/route";
-import { requestSeriesAction, requestTrackingAction } from "../../app/actions";
+import type { UserMemoryRecord } from "@media-track/workflow";
+import type {
+  MuseAttentionItem,
+  MuseHistoryResponse,
+  MuseRecapItem,
+} from "../../app/api/muse/history/route";
+import {
+  MUSE_APPROVAL_TOOL_NAMES,
+  type MuseApprovalToolName,
+  type MuseChoiceCardItem,
+  type MuseChoiceCardPayload,
+  type MuseConfirmCardInput,
+  type MuseUIMessage,
+} from "../../lib/muse/shared";
 import { isDemoModeClient } from "../../lib/demo-mode";
-import { recordDemoAcquisition } from "../../lib/demo-session";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { Button } from "../ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
 import { useCinemaOverlay } from "../cinema-overlay-context";
+import {
+  LegacyConfirmationBadge,
+  MuseApprovalDeck,
+  type ApprovalDecisionOverrides,
+  type PendingApprovalCardItem,
+} from "./muse-approval-deck";
+import { MuseMemoryDrawer } from "./muse-memory-drawer";
 
-const TOOL_HUMAN_LABELS: Record<string, string> = {
-  queryLibrary: "已查看你的片库与观看记录",
-  searchTmdb: "已核对全网影视资料",
-  inspectDrivesAndQueue: "已巡检网盘与后台队列",
-  queueAcquireTitle: "已将影片加入后台获取队列",
-  upsertSpace: "已为你更新专属空间",
-  saveUserMemory: "已记住你的观影偏好",
-  presentMediaChoices: "已整理好候选片单",
+const TOOL_LABELS: Record<string, { running: string; done: string }> = {
+  queryLibrary: { running: "正在查看你的片库与观看记录…", done: "查看片库与观看记录" },
+  searchTmdb: { running: "正在核对全网影视资料…", done: "核对全网影视资料" },
+  webSearchMedia: { running: "正在联网核实片名与线索…", done: "联网核实片名与线索" },
+  inspectDrivesAndQueue: { running: "正在巡检网盘与后台队列…", done: "巡检网盘与后台队列" },
+  upsertSpace: { running: "正在为你更新专属空间…", done: "更新专属空间" },
+  saveUserMemory: { running: "正在记住你的观影偏好…", done: "记住观影偏好" },
+  deleteUserMemory: { running: "正在更新你的观影偏好…", done: "更新观影偏好" },
+  presentMediaChoices: { running: "正在整理候选片单…", done: "整理候选片单" },
+  acquireMovie: { running: "正在准备获取电影确认…", done: "处理获取电影" },
+  acquireSeries: { running: "正在准备全剧追更确认…", done: "处理全剧追更" },
+  replaceSource: { running: "正在准备换源确认…", done: "处理换源请求" },
+  fetchSubtitles: { running: "正在准备配字幕确认…", done: "处理字幕导入" },
 };
 
 const QUICK_PROMPTS = [
@@ -40,242 +80,869 @@ const QUICK_PROMPTS = [
   "帮我新建一个「周末陪家人看」空间，只看轻松高分电影",
 ];
 
-export function MuseChatClient() {
+function formatCalendarDayLabel(iso?: string): string {
+  if (!iso) return "今天";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "今天";
+  const now = new Date();
+  const startOfDay = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((startOfDay(now) - startOfDay(date)) / 86_400_000);
+  if (diffDays <= 0) return "今天";
+  if (diffDays === 1) return "昨天";
+  if (date.getFullYear() === now.getFullYear()) {
+    return `${date.getMonth() + 1}月${date.getDate()}日`;
+  }
+  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+}
+
+function summarizeToolResult(name: string, output: unknown): string | null {
+  if (!output || typeof output !== "object") return null;
+  const out = output as Record<string, unknown>;
+  if (name === "queryLibrary" && Array.isArray(out.matches)) {
+    return `命中 ${out.matches.length} 部`;
+  }
+  if (name === "searchTmdb" && Array.isArray(out.results)) {
+    return `找到 ${out.results.length} 部候选`;
+  }
+  if (name === "webSearchMedia" && Array.isArray(out.hits)) {
+    return `检索到 ${out.hits.length} 条线索`;
+  }
+  if (name === "inspectDrivesAndQueue" && Array.isArray(out.drives)) {
+    const active = typeof out.activeQueueCount === "number" ? out.activeQueueCount : 0;
+    return `${out.drives.length} 个网盘 · ${active} 个进行中任务`;
+  }
+  return null;
+}
+
+const generateClientUserMessageId = createIdGenerator({
+  prefix: "muse_u",
+  separator: "_",
+  size: 16,
+});
+
+function formatMuseErrorMessage(err: Error): string {
+  const raw = (err?.message ?? "").trim();
+  if (!raw) return "服务暂时波动，请稍后重试。";
+  if (raw.startsWith("{") && raw.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: unknown; message?: unknown };
+      if (typeof parsed.error === "string" && parsed.error.trim()) return parsed.error.trim();
+      if (typeof parsed.message === "string" && parsed.message.trim()) return parsed.message.trim();
+    } catch {
+      // fall through
+    }
+  }
+  if (/^<!doctype|<html/i.test(raw) || raw.length > 220) {
+    return "与模型服务的连接暂时中断，请点击重试。";
+  }
+  return raw;
+}
+
+export function MuseChatClient({
+  storageId,
+  initialHistory,
+}: {
+  storageId?: string | undefined;
+  initialHistory: MuseHistoryResponse;
+}) {
   const searchParams = useSearchParams();
   const { openMediaSheet, refreshActivity, showToast } = useCinemaOverlay();
+  const isDemo = initialHistory.isDemo || isDemoModeClient();
   const [input, setInput] = useState("");
-  const [recaps, setRecaps] = useState<MuseRecapItem[]>([]);
-  const [modelLabel, setModelLabel] = useState("加载中…");
-  const [historyReady, setHistoryReady] = useState(false);
+  const [recaps, setRecaps] = useState<MuseRecapItem[]>(initialHistory.recaps);
+  const [memories, setMemories] = useState<UserMemoryRecord[]>(initialHistory.memories);
+  const [drives, setDrives] = useState<MuseHistoryResponse["drives"]>(initialHistory.drives);
+  const [activeQueueCount, setActiveQueueCount] = useState<number>(initialHistory.activeQueueCount);
+  const [attentionItems, setAttentionItems] = useState<MuseAttentionItem[]>(initialHistory.attentionItems);
+  const [undoneMemoryKeys, setUndoneMemoryKeys] = useState<Record<string, boolean>>({});
+  const [attentionOpen, setAttentionOpen] = useState(false);
+  const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
+  const [clearDialogOpen, setClearDialogOpen] = useState(false);
+  const [keepMemoriesOnClear, setKeepMemoriesOnClear] = useState(true);
+  const [summaryOpen, setSummaryOpen] = useState(false);
+  const [compactedCount, setCompactedCount] = useState(initialHistory.compactedCount);
+  const [rollingSummary, setRollingSummary] = useState<string | null>(initialHistory.rollingSummary);
+  const [hasMore, setHasMore] = useState(initialHistory.hasMore);
+  const [nextBeforeCursor, setNextBeforeCursor] = useState(initialHistory.nextBeforeCursor);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+
   const autoAskedRef = useRef(false);
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const pendingApprovalOverridesRef = useRef<Map<string, ApprovalDecisionOverrides>>(new Map());
+  // Refs read inside `DefaultChatTransport` so switching `?w=` workspace always uses the
+  // latest `storageId` even though `@ai-sdk/react` `useChat` preserves its initial transport.
+  const storageIdRef = useRef<string | undefined>(storageId);
+  storageIdRef.current = storageId;
+  const isDemoRef = useRef<boolean>(isDemo);
+  isDemoRef.current = isDemo;
+  const compactionRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const transport = useMemo(() => new DefaultChatTransport({ api: "/api/muse/chat" }), []);
+  useEffect(() => {
+    return () => {
+      if (compactionRefreshTimerRef.current) {
+        clearTimeout(compactionRefreshTimerRef.current);
+      }
+    };
+  }, []);
 
-  const { messages, setMessages, sendMessage, status, error } = useChat({
+  const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom({
+    resize: "smooth",
+    initial: "instant",
+  });
+
+  // Server-Owned Single-Thread Transport: sends lean incremental payloads in production,
+  // while sending full context in stateless Demo mode.
+  const transport = useMemo(
+    () =>
+      new DefaultChatTransport({
+        api: "/api/muse/chat",
+        prepareSendMessagesRequest: ({ messages: outgoing, trigger }) => {
+          const currentStorageId = storageIdRef.current;
+          const base = currentStorageId ? { storageId: currentStorageId } : {};
+          if (isDemoRef.current) {
+            return { body: { ...base, messages: outgoing } };
+          }
+          if (trigger === "regenerate-message") {
+            return { body: { ...base, mode: "regenerate" } };
+          }
+          const last = outgoing[outgoing.length - 1];
+          if (last?.role === "assistant") {
+            const approvals: Array<{
+              id: string;
+              approved: boolean;
+              reason?: string;
+              overrides?: ApprovalDecisionOverrides;
+            }> = [];
+            for (const part of last.parts) {
+              const p = part as {
+                type?: string;
+                state?: string;
+                approval?: { id?: string; approved?: boolean; reason?: string };
+              };
+              if (
+                typeof p.type === "string" &&
+                p.type.startsWith("tool-") &&
+                p.state === "approval-responded" &&
+                p.approval?.id &&
+                typeof p.approval.approved === "boolean"
+              ) {
+                // Keep overrides until `onFinish` succeeds so retrying a failed Turn 2 retains them.
+                const overrides = pendingApprovalOverridesRef.current.get(p.approval.id);
+                approvals.push({
+                  id: p.approval.id,
+                  approved: p.approval.approved,
+                  ...(p.approval.reason ? { reason: p.approval.reason } : {}),
+                  ...(overrides ? { overrides } : {}),
+                });
+              }
+            }
+            if (approvals.length > 0) {
+              return {
+                body: {
+                  ...base,
+                  mode: "approval",
+                  messageId: last.id,
+                  approvals,
+                },
+              };
+            }
+          }
+          if (last?.role === "user") {
+            return {
+              body: {
+                ...base,
+                mode: "message",
+                message: last,
+              },
+            };
+          }
+          return { body: { ...base, messages: outgoing } };
+        },
+      }),
+    [],
+  );
+
+  const refreshThreadSnapshotSilently = useCallback(() => {
+    if (isDemoRef.current) return;
+    const qs = new URLSearchParams({ limit: "10" });
+    if (storageIdRef.current) qs.set("w", storageIdRef.current);
+    void fetch(`/api/muse/history?${qs.toString()}`, { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: MuseHistoryResponse | null) => {
+        if (!data) return;
+        if (Array.isArray(data.memories)) setMemories(data.memories);
+        if (Array.isArray(data.recaps)) setRecaps(data.recaps);
+        if (Array.isArray(data.attentionItems)) setAttentionItems(data.attentionItems);
+        if (Array.isArray(data.drives)) setDrives(data.drives);
+        if (typeof data.activeQueueCount === "number") setActiveQueueCount(data.activeQueueCount);
+        if (typeof data.compactedCount === "number") setCompactedCount(data.compactedCount);
+        if (data.rollingSummary !== undefined) setRollingSummary(data.rollingSummary);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  const {
+    messages,
+    setMessages,
+    sendMessage,
+    addToolApprovalResponse,
+    stop,
+    regenerate,
+    clearError,
+    status,
+    error,
+  } = useChat<MuseUIMessage>({
+    id: `muse:${initialHistory.accountId}`,
+    generateId: generateClientUserMessageId,
+    messages: initialHistory.messages,
     transport,
+    experimental_throttle: 48,
+    sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
     onFinish: () => {
+      pendingApprovalOverridesRef.current.clear();
       refreshActivity();
+      refreshThreadSnapshotSilently();
+      if (compactionRefreshTimerRef.current) {
+        clearTimeout(compactionRefreshTimerRef.current);
+      }
+      // Background compaction runs asynchronously after `onFinish`; one delayed snapshot
+      // refresh picks up newly updated `compactedCount` & `rollingSummary` without polling.
+      compactionRefreshTimerRef.current = setTimeout(() => {
+        compactionRefreshTimerRef.current = null;
+        refreshThreadSnapshotSilently();
+      }, 3000);
     },
   });
 
   const isBusy = status === "submitted" || status === "streaming";
 
-  useEffect(() => {
-    let alive = true;
-    void fetch("/api/muse/history", { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: MuseHistoryResponse | null) => {
-        if (!alive || !data) return;
-        if (data.messages.length > 0) {
-          setMessages(data.messages);
-        }
-        setRecaps(data.recaps);
-        setModelLabel(data.modelLabel);
-      })
-      .catch(() => {
-        // ignore transient network error
-      })
-      .finally(() => {
-        if (alive) setHistoryReady(true);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [setMessages]);
-
   // Handle `?ask=...` deep handoff from Hero / Detail Sheet / ⌘K / Spaces
   useEffect(() => {
-    if (!historyReady || autoAskedRef.current) return;
+    if (autoAskedRef.current) return;
     const ask = (searchParams.get("ask") ?? "").trim();
     if (!ask) return;
     autoAskedRef.current = true;
-    window.history.replaceState(null, "", "/muse");
+    const cleanUrl = storageId ? `/muse?w=${encodeURIComponent(storageId)}` : "/muse";
+    window.history.replaceState(null, "", cleanUrl);
     void sendMessage({ text: ask });
-  }, [historyReady, searchParams, sendMessage]);
+  }, [searchParams, sendMessage, storageId]);
 
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, isBusy]);
+  const submitText = useCallback(
+    (text: string) => {
+      const clean = text.trim();
+      if (!clean || isBusy) return;
+      clearError();
+      setInput("");
+      void sendMessage({ text: clean });
+      void scrollToBottom();
+    },
+    [clearError, isBusy, scrollToBottom, sendMessage],
+  );
 
-  const submitText = (text: string) => {
-    const clean = text.trim();
-    if (!clean || isBusy) return;
-    setInput("");
-    void sendMessage({ text: clean });
-  };
+  const loadOlderMessages = useCallback(async () => {
+    if (!hasMore || !nextBeforeCursor || loadingOlder) return;
+    setLoadingOlder(true);
+    try {
+      const qs = new URLSearchParams({
+        beforeCreatedAt: nextBeforeCursor.createdAt,
+        beforeId: nextBeforeCursor.id,
+        limit: "40",
+      });
+      if (storageId) qs.set("w", storageId);
+      const res = await fetch(`/api/muse/history?${qs.toString()}`, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as MuseHistoryResponse;
+      if (data.messages.length > 0) {
+        setMessages((prev) => {
+          const existingIds = new Set(prev.map((m) => m.id));
+          const olderUnique = data.messages.filter((m) => !existingIds.has(m.id));
+          return olderUnique.length > 0 ? [...olderUnique, ...prev] : prev;
+        });
+      }
+      setHasMore(data.hasMore);
+      setNextBeforeCursor(data.nextBeforeCursor);
+    } catch {
+      showToast("加载更早对话失败，请稍后重试");
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [hasMore, loadingOlder, nextBeforeCursor, setMessages, showToast, storageId]);
 
-  const clearHistory = async () => {
-    if (isDemoModeClient()) {
+  const handleClearConfirmed = useCallback(async () => {
+    setClearDialogOpen(false);
+    if (isDemo) {
       setMessages([]);
+      setCompactedCount(0);
+      setRollingSummary(null);
+      if (!keepMemoriesOnClear) setMemories([]);
       return;
     }
-    const res = await fetch("/api/muse/history", { method: "DELETE" });
-    if (res.ok) {
+    try {
+      const res = await fetch(`/api/muse/history?keepMemories=${keepMemoriesOnClear ? "true" : "false"}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        showToast("清空失败，请稍后重试");
+        return;
+      }
       setMessages([]);
-      showToast("已开启一段新的空白对话");
+      setCompactedCount(0);
+      setRollingSummary(null);
+      setHasMore(false);
+      setNextBeforeCursor(null);
+      if (!keepMemoriesOnClear) setMemories([]);
+      showToast(keepMemoriesOnClear ? "已清空对话记录（已保留观影偏好记忆）" : "已清空对话与观影偏好");
+    } catch {
+      showToast("清空失败，请检查网络连接");
     }
-  };
+  }, [isDemo, keepMemoriesOnClear, setMessages, showToast]);
+
+  const handleDeleteMessage = useCallback(
+    async (messageId: string) => {
+      if (isDemo) {
+        setMessages((prev) => prev.filter((m) => m.id !== messageId));
+        return;
+      }
+      try {
+        const res = await fetch(`/api/muse/history?messageId=${encodeURIComponent(messageId)}`, {
+          method: "DELETE",
+        });
+        if (!res.ok) {
+          showToast("删除消息失败");
+          return;
+        }
+        setMessages((prev) => prev.filter((m) => m.id !== messageId));
+      } catch {
+        showToast("删除消息失败，请检查网络连接");
+      }
+    },
+    [isDemo, setMessages, showToast],
+  );
+
+  const handleUndoMemory = useCallback(
+    async (key: string) => {
+      if (isDemo) {
+        setMemories((prev) => prev.filter((m) => m.key !== key));
+        setUndoneMemoryKeys((prev) => ({ ...prev, [key]: true }));
+        showToast("演示模式已撤销该条记忆");
+        return;
+      }
+      try {
+        const res = await fetch(`/api/muse/memories?key=${encodeURIComponent(key)}`, { method: "DELETE" });
+        if (res.ok) {
+          setMemories((prev) => prev.filter((m) => m.key !== key));
+          setUndoneMemoryKeys((prev) => ({ ...prev, [key]: true }));
+          showToast("已撤销该条记忆");
+        }
+      } catch {
+        showToast("撤销失败");
+      }
+    },
+    [isDemo, showToast],
+  );
+
+  // Derive Meta Muse-style fine-grained presence state from live streaming & background queue
+  const livePresence = useMemo(() => {
+    const lastMsg = messages[messages.length - 1];
+    if (isBusy && lastMsg?.role === "assistant") {
+      for (let i = lastMsg.parts.length - 1; i >= 0; i -= 1) {
+        const p = lastMsg.parts[i] as { type?: string; toolName?: string; state?: string };
+        if (p.type?.startsWith("tool-") && (p.state === "input-streaming" || p.state === "input-available")) {
+          const name = p.toolName ?? p.type.replace(/^tool-/, "");
+          if (name === "upsertSpace") return { tone: "accent" as const, label: "正在为你构建专属空间…" };
+          return { tone: "accent" as const, label: TOOL_LABELS[name]?.running ?? "正在核对片库信息…" };
+        }
+      }
+      return { tone: "accent" as const, label: "影伴正在组织回复…" };
+    }
+    if (isBusy) {
+      return { tone: "accent" as const, label: "影伴正在思考…" };
+    }
+    if (lastMsg?.role === "assistant") {
+      const pendingCount = lastMsg.parts.filter((part) => {
+        const p = part as { type?: string; state?: string };
+        return p.type?.startsWith("tool-") && p.state === "approval-requested";
+      }).length;
+      if (pendingCount > 0) {
+        return { tone: "warn" as const, label: `等待你确认 ${pendingCount} 项操作` };
+      }
+    }
+    if (activeQueueCount > 0) {
+      return {
+        tone: "ok" as const,
+        label: `后台正在寻找 ${activeQueueCount} 部影片`,
+      };
+    }
+    return {
+      tone: "ok" as const,
+      label:
+        compactedCount > 0
+          ? `单主对话 · 已整理更早 ${compactedCount} 条记忆`
+          : "单主对话 · 自动记忆偏好",
+    };
+  }, [activeQueueCount, compactedCount, isBusy, messages]);
+
+  const hasUnfinishedApprovalOnLastAssistant = useMemo(() => {
+    const last = messages[messages.length - 1];
+    if (last?.role !== "assistant") return false;
+    return last.parts.some((part) => {
+      const p = part as { type?: string; state?: string };
+      return typeof p.type === "string" && p.type.startsWith("tool-") && p.state === "approval-responded";
+    });
+  }, [messages]);
+
+  const spacesHref = storageId ? `/spaces?w=${encodeURIComponent(storageId)}` : "/spaces";
+
+  // Pre-compute calendar day dividers across messages
+  const timelineRows = useMemo(() => {
+    let lastDay = "";
+    return messages.map((msg, idx) => {
+      const dayLabel = formatCalendarDayLabel(msg.metadata?.createdAt);
+      const showDayDivider = dayLabel !== lastDay;
+      lastDay = dayLabel;
+      const isHistoricalAssistant =
+        msg.role === "assistant" && messages.slice(idx + 1).some((later) => later.role === "user");
+      return { msg, idx, dayLabel, showDayDivider, isHistoricalAssistant };
+    });
+  }, [messages]);
 
   return (
-    <div className="mx-auto max-w-[820px] px-[var(--m2-page-gutter)] pt-6 pb-12">
-      {/* Calm Single-Thread Header */}
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] pb-5">
-        <div className="flex items-center gap-3">
+    <div
+      className={`mx-auto flex max-w-[840px] flex-col px-[var(--m2-page-gutter)] pt-5 pb-[calc(16px+env(safe-area-inset-bottom))] ${
+        isDemo
+          ? "h-[calc(100dvh-100px)] max-md:h-[calc(100dvh-154px)]"
+          : "h-[calc(100dvh-64px)] max-md:h-[calc(100dvh-118px)]"
+      }`}
+    >
+      {/* Calm Single-Thread Header with Live Presence + Memory Drawer + Safe Clear */}
+      <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] pb-4">
+        <div className="flex flex-wrap items-center gap-3">
           <h1 className="m-0 text-xl font-semibold text-[var(--m2-ink)]">影伴</h1>
-          <span className="inline-flex items-center gap-1.5 text-xs text-[var(--m2-ink-3)]">
-            <span className="h-[7px] w-[7px] rounded-full bg-[var(--m2-ok)]" aria-hidden="true" />
-            单主对话 · 自动记忆偏好
+          <span className="inline-flex items-center gap-1.5 text-xs text-[var(--m2-ink-2)]">
+            <span
+              className={`h-[7px] w-[7px] rounded-full ${
+                livePresence.tone === "warn"
+                  ? "bg-[var(--m2-warn)]"
+                  : livePresence.tone === "accent"
+                    ? "animate-pulse bg-[var(--m2-accent)]"
+                    : "bg-[var(--m2-ok)]"
+              }`}
+              aria-hidden="true"
+            />
+            {livePresence.label}
           </span>
         </div>
-        {messages.length > 0 ? (
-          <Button variant="ghost" size="sm" onClick={() => void clearHistory()}>
-            <RotateCcw size={13} aria-hidden="true" />
-            清空记录
+
+        <div className="flex items-center gap-1.5">
+          <Button variant="ghost" size="sm" onClick={() => setMemoryDrawerOpen(true)}>
+            <Brain size={13} aria-hidden="true" />
+            偏好记忆
+            {memories.length > 0 ? (
+              <span className="m2-tabular ml-0.5 rounded-full bg-[var(--m2-paper-2)] px-1.5 py-0.2 text-[10px] text-[var(--m2-ink-2)]">
+                {memories.length}
+              </span>
+            ) : null}
           </Button>
-        ) : null}
+          {messages.length > 0 ? (
+            <Button variant="ghost" size="sm" onClick={() => setClearDialogOpen(true)}>
+              <RotateCcw size={13} aria-hidden="true" />
+              清空记录
+            </Button>
+          ) : null}
+        </div>
       </div>
 
-      {/* Single Continuous Timeline */}
-      <div className="mb-8 flex flex-col gap-5">
-        {recaps.length > 0 ? (
-          <>
-            <TimelineDivider label="近期动态" />
-            <div className="flex flex-col gap-2">
-              {recaps.map((recap) => {
-                const thumb = tmdbImageUrl(recap.posterPath, "w342");
-                return (
-                  <div
-                    key={recap.id}
-                    className="flex items-center justify-between gap-4 rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-4 py-3 text-xs text-[var(--m2-ink-2)]"
-                  >
-                    <div className="flex min-w-0 items-center gap-3">
-                      {thumb ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          src={thumb}
-                          alt={recap.title}
-                          className="h-10 w-7 shrink-0 rounded-[4px] bg-[var(--m2-paper-2)] object-cover"
-                        />
-                      ) : (
-                        <div className="flex h-10 w-7 shrink-0 items-center justify-center rounded-[4px] bg-[var(--m2-paper-2)] text-[var(--m2-ink-3)]">
-                          <Film size={13} aria-hidden="true" />
+      {/* Scrollable Single Lifelong Timeline powered by `use-stick-to-bottom` */}
+      <div ref={scrollRef} className="relative min-h-0 flex-1 overflow-y-auto pr-1">
+        <div ref={contentRef} className="flex flex-col gap-5 pb-6">
+          {/* Upward History Pagination */}
+          {hasMore ? (
+            <div className="flex justify-center pt-1">
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={loadingOlder}
+                onClick={() => void loadOlderMessages()}
+              >
+                {loadingOlder ? (
+                  <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <History size={13} aria-hidden="true" />
+                )}
+                加载更早对话
+              </Button>
+            </div>
+          ) : null}
+
+          {/* Compaction Boundary Marker (Expandable rolling summary preview) */}
+          {compactedCount > 0 ? (
+            <div className="rounded-[14px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]/70 px-4 py-2.5 text-xs text-[var(--m2-ink-3)]">
+              <button
+                type="button"
+                onClick={() => setSummaryOpen((v) => !v)}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-[var(--m2-ink-2)]"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Sparkles size={12} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
+                  更早 {compactedCount} 条对话已浓缩进长期摘要
+                </span>
+                {rollingSummary ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-[var(--m2-ink-3)]">
+                    {summaryOpen ? "收起摘要" : "查看摘要"}
+                    {summaryOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                  </span>
+                ) : null}
+              </button>
+              {summaryOpen && rollingSummary ? (
+                <div className="mt-2.5 whitespace-pre-wrap border-t border-[var(--m2-rule-subtle)] pt-2.5 leading-relaxed text-[var(--m2-ink-2)]">
+                  {rollingSummary}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* Actionable Proactive Recaps */}
+          {recaps.length > 0 ? (
+            <>
+              <TimelineDivider label="近期动态" />
+              <div className="flex flex-col gap-2">
+                {recaps.map((recap) => {
+                  const thumb = tmdbImageUrl(recap.posterPath, "w342");
+                  const isIssue = recap.kind === "transfer_failed" || recap.kind === "no_coverage";
+                  return (
+                    <div
+                      key={recap.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-4 py-3 text-xs text-[var(--m2-ink-2)]"
+                    >
+                      <div className="flex min-w-0 items-center gap-3">
+                        {thumb ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={thumb}
+                            alt={recap.title}
+                            className="h-10 w-7 shrink-0 rounded-[4px] bg-[var(--m2-paper-2)] object-cover"
+                          />
+                        ) : (
+                          <div className="flex h-10 w-7 shrink-0 items-center justify-center rounded-[4px] bg-[var(--m2-paper-2)] text-[var(--m2-ink-3)]">
+                            <Film size={13} aria-hidden="true" />
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-[var(--m2-ink)]">{recap.title}</div>
+                          <div className="truncate text-[var(--m2-ink-3)]">{recap.subtitle}</div>
                         </div>
-                      )}
-                      <div className="min-w-0">
-                        <div className="truncate font-medium text-[var(--m2-ink)]">{recap.title}</div>
-                        <div className="truncate text-[var(--m2-ink-3)]">{recap.subtitle}</div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {isIssue ? (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={isBusy}
+                            onClick={() =>
+                              submitText(`《${recap.title}》上次没有收齐，帮我看看原因并换一个更稳的片源`)
+                            }
+                          >
+                            让影伴换源
+                          </Button>
+                        ) : null}
+                        {recap.tmdbId ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() =>
+                              openMediaSheet({
+                                tmdbId: recap.tmdbId!,
+                                ...(recap.mediaType ? { mediaType: recap.mediaType } : {}),
+                              })
+                            }
+                          >
+                            查看影片
+                          </Button>
+                        ) : null}
                       </div>
                     </div>
-                    {recap.tmdbId ? (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => openMediaSheet({ tmdbId: recap.tmdbId! })}
-                      >
-                        查看影片
-                      </Button>
-                    ) : null}
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
+            </>
+          ) : null}
+
+          {messages.length === 0 ? (
+            <>
+              <TimelineDivider label="今天" />
+              <div className="rounded-[20px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-6 py-8">
+                <div className="mb-2 inline-flex items-center gap-2 text-xs font-medium text-[var(--m2-accent-text)]">
+                  <Sparkles size={14} aria-hidden="true" />
+                  随时像跟朋友聊天一样开口
+                </div>
+                <p className="m-0 max-w-[60ch] text-[15px] leading-relaxed text-[var(--m2-ink-2)]">
+                  告诉我今晚想看什么心情的电影、记得模糊剧情的剧集，或者让我替你检查网盘状态、建一个新的专属「空间」。确定片名想直接下也可以随时按{" "}
+                  <span className="m2-kbd">⌘K</span>。
+                </p>
+              </div>
+            </>
+          ) : null}
+
+          {timelineRows.map(({ msg, idx, dayLabel, showDayDivider, isHistoricalAssistant }) => {
+            const isLatestAssistant = idx === messages.length - 1 && msg.role === "assistant";
+            return (
+              <div key={msg.id} className="flex flex-col gap-3">
+                {showDayDivider ? <TimelineDivider label={dayLabel} /> : null}
+                <MuseMessageBubble
+                  message={msg}
+                  storageId={storageId}
+                  drives={drives}
+                  undoneMemoryKeys={undoneMemoryKeys}
+                  isHistoricalAssistant={isHistoricalAssistant}
+                  isStreamingThis={isBusy && isLatestAssistant}
+                  isLatestAssistant={isLatestAssistant && !isBusy}
+                  busy={isBusy}
+                  onApprove={(item, overrides) => {
+                    if (overrides) {
+                      pendingApprovalOverridesRef.current.set(item.approvalId, overrides);
+                    }
+                    void addToolApprovalResponse({
+                      id: item.approvalId,
+                      approved: true,
+                    });
+                  }}
+                  onReject={(item, reason) => {
+                    void addToolApprovalResponse({
+                      id: item.approvalId,
+                      approved: false,
+                      reason: reason ?? "用户选择暂不执行该操作",
+                    });
+                  }}
+                  onRetryInterrupted={() => {
+                    clearError();
+                    void sendMessage();
+                  }}
+                  onRequestFromChoice={(choice) => {
+                    submitText(
+                      `帮我把《${choice.title}》（${choice.year}，${
+                        choice.mediaType === "movie" ? "电影" : "剧集"
+                      }）加入获取队列，先给我发确认卡`,
+                    );
+                  }}
+                  onUndoMemory={handleUndoMemory}
+                  onRegenerate={() => {
+                    clearError();
+                    void regenerate();
+                  }}
+                  onDelete={() => void handleDeleteMessage(msg.id)}
+                />
+              </div>
+            );
+          })}
+
+          {isBusy ? (
+            <div className="inline-flex items-center gap-2 text-xs text-[var(--m2-ink-3)]">
+              <Loader2 size={14} className="animate-spin text-[var(--m2-accent-text)]" aria-hidden="true" />
+              {livePresence.label}
             </div>
-          </>
-        ) : null}
+          ) : null}
 
-        <TimelineDivider label="今天" />
-
-        {messages.length === 0 ? (
-          <div className="rounded-[20px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-6 py-8">
-            <div className="mb-2 inline-flex items-center gap-2 text-xs font-medium text-[var(--m2-accent-text)]">
-              <Sparkles size={14} aria-hidden="true" />
-              随时像跟朋友聊天一样开口
+          {error ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-[var(--m2-danger)]/50 bg-[var(--m2-danger-soft)] px-4 py-3 text-xs text-[var(--m2-danger)]">
+              <span>对话暂时中断：{formatMuseErrorMessage(error)}</span>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  clearError();
+                  if (hasUnfinishedApprovalOnLastAssistant) {
+                    // Retry Turn-2 approval execution WITHOUT deleting the assistant approval card!
+                    void sendMessage();
+                  } else {
+                    void regenerate();
+                  }
+                }}
+              >
+                <RefreshCw size={12} aria-hidden="true" />
+                {hasUnfinishedApprovalOnLastAssistant ? "重试执行" : "重试"}
+              </Button>
             </div>
-            <p className="m-0 max-w-[60ch] text-[15px] leading-relaxed text-[var(--m2-ink-2)]">
-              告诉我今晚想看什么心情的电影、记得模糊剧情的剧集，或者让我替你检查网盘状态、建一个新的专属「空间」。确定片名想直接下也可以随时按{" "}
-              <span className="m2-kbd">⌘K</span>。
-            </p>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
 
-        {messages.map((msg) => (
-          <MuseMessageBubble key={msg.id} message={msg} />
-        ))}
-
-        {isBusy ? (
-          <div className="inline-flex items-center gap-2 text-xs text-[var(--m2-ink-3)]">
-            <Loader2 size={14} className="animate-spin text-[var(--m2-accent-text)]" aria-hidden="true" />
-            影伴正在查看片库并思考…
-          </div>
-        ) : null}
-
-        {error ? (
-          <div className="rounded-[14px] border border-[var(--m2-danger)] bg-[var(--m2-danger-soft)] px-4 py-3 text-xs text-[var(--m2-danger)]">
-            对话暂时中断：{error.message}
-          </div>
-        ) : null}
-
-        <div ref={endRef} />
-      </div>
-
-      {/* Quick Prompt Chips */}
-      <div className="mb-3 flex flex-wrap gap-2" aria-label="快捷提问">
-        {QUICK_PROMPTS.map((prompt) => (
-          <button
-            key={prompt}
-            type="button"
-            disabled={isBusy}
-            onClick={() => submitText(prompt)}
-            className="h-8 cursor-pointer whitespace-nowrap rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-3.5 text-xs text-[var(--m2-ink-2)] transition-[background-color,border-color,color] duration-150 hover:border-[var(--m2-rule)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)] disabled:opacity-50"
-          >
-            {prompt}
-          </button>
-        ))}
-      </div>
-
-      {/* HeroUI PromptInput-Inspired Composer */}
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          submitText(input);
-        }}
-        className="rounded-[20px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-4 pt-4 pb-3 transition-[border-color] duration-150 focus-within:border-[var(--m2-rule-strong)]"
-      >
-        <textarea
-          rows={2}
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              submitText(input);
-            }
-          }}
-          placeholder="像给朋友发消息一样说说想看什么，或让影伴帮你改写空间…"
-          className="m2-no-outline min-h-[44px] w-full resize-none border-0 bg-transparent text-[15px] leading-[1.5] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
-        />
-        <div className="mt-2 flex items-center justify-between gap-3">
-          <Link
-            href="/spaces"
-            className="text-xs font-medium text-[var(--m2-ink-3)] hover:text-[var(--m2-ink-2)]"
-          >
-            查看我的空间 →
-          </Link>
-          <div className="inline-flex items-center gap-2">
-            <span className="inline-flex h-[30px] items-center rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3 text-xs font-medium text-[var(--m2-ink-2)]">
-              {modelLabel}
-            </span>
+        {/* Floating Stick-To-Bottom Pill */}
+        {!isAtBottom && messages.length > 2 ? (
+          <div className="sticky bottom-3 flex justify-center pointer-events-none">
             <button
-              type="submit"
-              disabled={isBusy || !input.trim()}
-              aria-label="发送消息"
-              className="inline-flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] transition-colors duration-150 hover:bg-[var(--m2-cta-hover)] active:bg-[var(--m2-cta-active)] disabled:cursor-not-allowed disabled:opacity-45"
+              type="button"
+              onClick={() => void scrollToBottom()}
+              className="pointer-events-auto inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)]/95 px-3 py-1.5 text-xs font-medium text-[var(--m2-ink)] shadow-lg backdrop-blur-md hover:bg-[var(--m2-paper-3)]"
             >
-              <ArrowUp size={15} strokeWidth={2.2} aria-hidden="true" />
+              <ArrowDown size={13} aria-hidden="true" />
+              回到底部
             </button>
           </div>
+        ) : null}
+      </div>
+
+      {/* Bottom Docked Area: Quick Chips + Meta Muse Background Approval Cap + Composer */}
+      <div className="shrink-0 pt-2">
+        {/* Horizontal-scrollable Quick Prompt Chips on mobile */}
+        <div
+          className="mb-2.5 flex gap-2 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          aria-label="快捷提问"
+        >
+          {QUICK_PROMPTS.map((prompt) => (
+            <button
+              key={prompt}
+              type="button"
+              disabled={isBusy}
+              onClick={() => submitText(prompt)}
+              className="h-8 shrink-0 cursor-pointer whitespace-nowrap rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-3.5 text-xs text-[var(--m2-ink-2)] transition-[background-color,border-color,color] duration-150 hover:border-[var(--m2-rule)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)] disabled:opacity-50"
+            >
+              {prompt}
+            </button>
+          ))}
         </div>
-      </form>
+
+        {/* Meta Muse Composer-Docked Background Approval Surface (`HatchBackgroundApprovalSurface`) */}
+        {attentionItems.length > 0 ? (
+          <div className="mx-3 -mb-3 rounded-t-[18px] border border-b-0 border-[var(--m2-rule)] bg-[var(--m2-paper-2)]/90 px-4 pt-2.5 pb-4 text-xs">
+            <button
+              type="button"
+              onClick={() => setAttentionOpen((v) => !v)}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-[var(--m2-ink-2)]"
+            >
+              <span className="inline-flex items-center gap-2 font-medium text-[var(--m2-ink)]">
+                <AlertTriangle size={13} className="text-[var(--m2-warn)]" aria-hidden="true" />
+                有 {attentionItems.length} 条后台片源/网盘事项待查看
+              </span>
+              <span className="inline-flex items-center gap-1 text-[11px] text-[var(--m2-ink-3)]">
+                {attentionOpen ? "收起" : "展开处理"}
+                {attentionOpen ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+              </span>
+            </button>
+            {attentionOpen ? (
+              <div className="mt-2.5 flex max-h-44 flex-col gap-2 overflow-y-auto border-t border-[var(--m2-rule-subtle)] pt-2.5">
+                {attentionItems.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] bg-[var(--m2-paper-1)] px-3 py-2"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium text-[var(--m2-ink)]">{item.title}</div>
+                      <div className="truncate text-[11px] text-[var(--m2-ink-3)]">{item.detail}</div>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => {
+                        setAttentionOpen(false);
+                        submitText(item.suggestedPrompt);
+                      }}
+                    >
+                      交给影伴处理
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* Composer */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            submitText(input);
+          }}
+          className="relative z-10 rounded-[20px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-4 pt-3.5 pb-3 transition-[border-color] duration-150 focus-within:border-[var(--m2-rule-strong)]"
+        >
+          <textarea
+            rows={2}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              // Critical Chinese/CJK IME composition guard: Enter while selecting Hanzi must NOT submit!
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                submitText(input);
+              }
+            }}
+            placeholder="像给朋友发消息一样说说想看什么，或让影伴帮你改写空间…"
+            className="m2-no-outline min-h-[44px] w-full resize-none border-0 bg-transparent text-[15px] leading-[1.5] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
+          />
+          <div className="mt-2 flex items-center justify-between gap-3">
+            <Link
+              href={spacesHref}
+              className="text-xs font-medium text-[var(--m2-ink-3)] hover:text-[var(--m2-ink-2)]"
+            >
+              查看我的空间 →
+            </Link>
+            <div className="inline-flex items-center gap-2">
+              <span className="inline-flex h-[30px] max-w-[200px] items-center truncate rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3 text-xs font-medium text-[var(--m2-ink-2)]">
+                {initialHistory.modelLabel}
+              </span>
+              {isBusy ? (
+                <button
+                  type="button"
+                  onClick={() => void stop()}
+                  aria-label="停止生成"
+                  className="inline-flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-full border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)] text-[var(--m2-ink)] transition-colors hover:bg-[var(--m2-paper-3)]"
+                >
+                  <Square size={12} fill="currentColor" aria-hidden="true" />
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!input.trim()}
+                  aria-label="发送消息"
+                  className="inline-flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] transition-colors duration-150 hover:bg-[var(--m2-cta-hover)] active:bg-[var(--m2-cta-active)] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <ArrowUp size={15} strokeWidth={2.2} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
+        </form>
+      </div>
+
+      {/* Transparent Memory Drawer */}
+      <MuseMemoryDrawer
+        open={memoryDrawerOpen}
+        onOpenChange={setMemoryDrawerOpen}
+        memories={memories}
+        isDemo={isDemo}
+        onMemoriesChange={setMemories}
+        onToast={showToast}
+      />
+
+      {/* Safe Radix Confirm Dialog before clearing the lifelong thread */}
+      <Dialog open={clearDialogOpen} onOpenChange={setClearDialogOpen}>
+        <DialogContent className="w-[min(440px,calc(100vw-24px))] p-6">
+          <DialogTitle className="text-base font-semibold text-[var(--m2-ink)]">
+            确认清空这段主对话？
+          </DialogTitle>
+          <DialogDescription className="mt-2 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+            清空后当前聊天记录与折叠摘要将被移除，无法撤销。你的片库影片、下载队列和自定义「空间」不会受任何影响。
+          </DialogDescription>
+
+          <label className="mt-4 flex cursor-pointer items-center gap-2.5 rounded-[12px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-3.5 py-2.5 text-xs text-[var(--m2-ink)]">
+            <input
+              type="checkbox"
+              checked={keepMemoriesOnClear}
+              onChange={(e) => setKeepMemoriesOnClear(e.target.checked)}
+              className="h-4 w-4 accent-[var(--m2-accent)]"
+            />
+            <span>保留已记住的观影偏好（推荐）</span>
+          </label>
+
+          <div className="mt-5 flex items-center justify-end gap-2">
+            <Button variant="ghost" size="sm" onClick={() => setClearDialogOpen(false)}>
+              取消
+            </Button>
+            <Button variant="primary" size="sm" onClick={() => void handleClearConfirmed()}>
+              确认清空
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -290,21 +957,96 @@ function TimelineDivider({ label }: { label: string }) {
   );
 }
 
-function MuseMessageBubble({ message }: { message: UIMessage }) {
+function MuseMessageBubble({
+  message,
+  storageId,
+  drives,
+  undoneMemoryKeys,
+  isHistoricalAssistant,
+  isStreamingThis,
+  isLatestAssistant,
+  busy,
+  onApprove,
+  onReject,
+  onRetryInterrupted,
+  onRequestFromChoice,
+  onUndoMemory,
+  onRegenerate,
+  onDelete,
+}: {
+  message: MuseUIMessage;
+  storageId?: string | undefined;
+  drives: MuseHistoryResponse["drives"];
+  undoneMemoryKeys: Record<string, boolean>;
+  isHistoricalAssistant: boolean;
+  isStreamingThis: boolean;
+  isLatestAssistant: boolean;
+  busy: boolean;
+  onApprove: (item: PendingApprovalCardItem, overrides?: ApprovalDecisionOverrides) => void;
+  onReject: (item: PendingApprovalCardItem, reason?: string) => void;
+  onRetryInterrupted: () => void;
+  onRequestFromChoice: (choice: MuseChoiceCardItem) => void;
+  onUndoMemory: (key: string) => void;
+  onRegenerate: () => void;
+  onDelete: () => void;
+}) {
+  const channel = message.metadata?.channel;
+  const channelBadge =
+    channel === "wechat" ? "来自微信" : channel === "telegram" ? "来自 Telegram" : null;
+
   if (message.role === "user") {
     const text = message.parts
       .filter((p): p is Extract<UIMessage["parts"][number], { type: "text" }> => p.type === "text")
       .map((p) => p.text)
       .join("\n");
     return (
-      <div className="max-w-[78%] self-end rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-4 py-3 text-[15px] leading-[1.55] text-[var(--m2-ink)] whitespace-pre-wrap">
-        {text}
+      <div className="group/msg flex max-w-[80%] flex-col items-end gap-1 self-end">
+        {channelBadge ? (
+          <span className="text-[11px] text-[var(--m2-ink-3)]">{channelBadge}</span>
+        ) : null}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            aria-label="删除此条消息"
+            onClick={onDelete}
+            className="cursor-pointer rounded-full p-1 text-[var(--m2-ink-3)] opacity-0 transition-opacity hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-danger)] group-hover/msg:opacity-100 focus:opacity-100"
+          >
+            <Trash2 size={12} />
+          </button>
+          <div className="rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-4 py-3 text-[15px] leading-[1.55] text-[var(--m2-ink)] whitespace-pre-wrap">
+            {text}
+          </div>
+        </div>
       </div>
     );
   }
 
-  const toolSteps: Array<{ id: string; label: string; done: boolean }> = [];
+  const toolSteps: Array<{
+    id: string;
+    label: string;
+    detail: string | null;
+    status: "running" | "done" | "error";
+  }> = [];
   const choiceCards: Array<{ id: string; payload: MuseChoiceCardPayload }> = [];
+  const approvalCards: PendingApprovalCardItem[] = [];
+  const legacyConfirms: Array<{
+    id: string;
+    input: MuseConfirmCardInput;
+    output?: { confirmed?: boolean; ok?: boolean; message?: string } | undefined;
+  }> = [];
+  const memoryEvents: Array<{
+    id: string;
+    kind: "saved" | "deleted";
+    key: string;
+    content?: string;
+  }> = [];
+  const spaceCards: Array<{
+    id: string;
+    slug: string;
+    title: string;
+    note?: string | undefined;
+    ruleSummary?: string | undefined;
+  }> = [];
   const textBlocks: string[] = [];
 
   for (const part of message.parts) {
@@ -320,52 +1062,303 @@ function MuseMessageBubble({ message }: { message: UIMessage }) {
         state?: string;
         output?: unknown;
         input?: unknown;
+        approval?: { id: string; approved?: boolean; reason?: string };
+        errorText?: string;
       };
       const name = p.toolName ?? p.type.replace(/^tool-/, "");
-      const done = p.state === "output-available";
+      const callId = p.toolCallId ?? `${name}-${toolSteps.length}`;
+
+      if (MUSE_APPROVAL_TOOL_NAMES.has(name)) {
+        const inp = p.input as PendingApprovalCardItem["input"] | undefined;
+        const isReadyApprovalState =
+          (p.state === "approval-requested" && Boolean(p.approval?.id)) ||
+          p.state === "approval-responded" ||
+          p.state === "output-available" ||
+          p.state === "output-denied" ||
+          p.state === "output-error";
+        if (inp && inp.title && inp.tmdbId && isReadyApprovalState) {
+          approvalCards.push({
+            toolCallId: callId,
+            approvalId: p.approval?.id ?? callId,
+            toolName: name as MuseApprovalToolName,
+            state: p.state as PendingApprovalCardItem["state"],
+            input: {
+              ...inp,
+              reason: inp.reason ?? "确认后将立即执行此操作",
+            },
+            output: p.output as { ok?: boolean; message?: string } | undefined,
+            approval: p.approval,
+            errorText: p.errorText,
+          });
+          continue;
+        }
+        // Still streaming tool args (`input-streaming` / `input-available`): fall through to
+        // `toolSteps` so we never render a fake approval card before real `approval.id` arrives.
+      }
+
       if (name === "presentMediaChoices") {
         const candidate = (p.output ?? p.input) as Partial<MuseChoiceCardPayload> | undefined;
         if (candidate && Array.isArray(candidate.choices) && candidate.choices.length > 0) {
           choiceCards.push({
-            id: p.toolCallId ?? `choice-${choiceCards.length}`,
+            id: callId,
             payload: {
               question: candidate.question ?? "选一部看看？",
-              note: candidate.note ?? "选定后可直接播放或加入获取队列",
+              note: candidate.note ?? "选定后可直接播放或发起确认",
               choices: candidate.choices,
             },
           });
         }
-      } else {
-        toolSteps.push({
-          id: p.toolCallId ?? `${name}-${toolSteps.length}`,
-          label: TOOL_HUMAN_LABELS[name] ?? "已完成一步检查",
-          done,
-        });
+        continue;
       }
+
+      if (name === "saveUserMemory" && p.state === "output-available") {
+        const out = p.output as { key?: string; content?: string } | undefined;
+        if (out?.key && out.content) {
+          memoryEvents.push({ id: callId, kind: "saved", key: out.key, content: out.content });
+        }
+        continue;
+      }
+
+      if (name === "deleteUserMemory" && p.state === "output-available") {
+        const out = p.output as { key?: string; content?: string | null } | undefined;
+        if (out?.key) {
+          memoryEvents.push({
+            id: callId,
+            kind: "deleted",
+            key: out.key,
+            ...(typeof out.content === "string" && out.content.trim() ? { content: out.content.trim() } : {}),
+          });
+        }
+        continue;
+      }
+
+      if (name === "upsertSpace" && p.state === "output-available") {
+        const out = p.output as {
+          slug?: string;
+          title?: string;
+          note?: string;
+          ruleSummary?: string | string[];
+        } | undefined;
+        if (out?.slug && out.title) {
+          const normalizedSummary = Array.isArray(out.ruleSummary)
+            ? out.ruleSummary.filter((s): s is string => typeof s === "string" && s.trim().length > 0).join(" · ")
+            : typeof out.ruleSummary === "string"
+              ? out.ruleSummary
+              : undefined;
+          spaceCards.push({
+            id: callId,
+            slug: out.slug,
+            title: out.title,
+            note: out.note,
+            ruleSummary: normalizedSummary,
+          });
+        }
+        continue;
+      }
+
+      if (name === "requestUserConfirmation") {
+        const req = p.input as Partial<MuseConfirmCardInput> | undefined;
+        if (req && req.title && req.action && req.tmdbId) {
+          legacyConfirms.push({
+            id: callId,
+            input: {
+              action: req.action,
+              tmdbId: req.tmdbId,
+              mediaType: req.mediaType ?? "movie",
+              title: req.title,
+              year: req.year,
+              posterPath: req.posterPath ?? null,
+              reason: req.reason ?? "确认后执行",
+            },
+            output:
+              p.state === "output-available"
+                ? (p.output as { confirmed?: boolean; ok?: boolean; message?: string } | undefined)
+                : undefined,
+          });
+        }
+        continue;
+      }
+
+      const stepStatus: "running" | "done" | "error" =
+        p.state === "output-error"
+          ? "error"
+          : p.state === "output-available"
+            ? "done"
+            : "running";
+      const labels = TOOL_LABELS[name] ?? { running: "正在核对信息…", done: "完成一步核对" };
+      toolSteps.push({
+        id: callId,
+        label: stepStatus === "running" ? labels.running : labels.done,
+        detail:
+          stepStatus === "error"
+            ? p.errorText ?? "调用失败"
+            : stepStatus === "done"
+              ? summarizeToolResult(name, p.output)
+              : null,
+        status: stepStatus,
+      });
     }
   }
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="group/msg flex flex-col gap-3.5">
+      {channelBadge ? (
+        <span className="text-[11px] text-[var(--m2-ink-3)]">{channelBadge} · 影伴回复</span>
+      ) : null}
+
       {toolSteps.length > 0 ? <AgentStepsDisclosure steps={toolSteps} /> : null}
+
       {textBlocks.map((block, idx) => (
-        <p key={idx} className="m-0 max-w-[65ch] whitespace-pre-wrap text-[15px] leading-[1.65] text-[var(--m2-ink)]">
-          {block}
-        </p>
+        <div
+          key={idx}
+          className="max-w-[66ch] text-[15px] leading-[1.68] text-[var(--m2-ink)] [&_a]:text-[var(--m2-accent-text)] [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--m2-rule)] [&_blockquote]:pl-3 [&_blockquote]:text-[var(--m2-ink-2)] [&_li]:my-1 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_strong]:font-semibold [&_strong]:text-[var(--m2-ink)] [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
+        >
+          <Streamdown mode={isStreamingThis ? "streaming" : "static"} isAnimating={isStreamingThis}>
+            {block}
+          </Streamdown>
+        </div>
       ))}
+
+      {/* Inline Memory Capsules (Dot / Meta Muse Heroic Moments pattern) */}
+      {memoryEvents.length > 0 ? (
+        <div className="flex flex-wrap gap-2">
+          {memoryEvents.map((ev) => (
+            <span
+              key={ev.id}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-3 py-1 text-xs text-[var(--m2-ink-2)]"
+            >
+              <Sparkles size={11} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
+              {ev.kind === "saved" ? (
+                <>
+                  <span>已记住：{ev.content}</span>
+                  {undoneMemoryKeys[ev.key] ? (
+                    <span className="ml-1 text-[11px] text-[var(--m2-ink-3)]">已撤销</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onUndoMemory(ev.key)}
+                      className="ml-1 inline-flex cursor-pointer items-center gap-0.5 text-[11px] text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
+                    >
+                      <Undo2 size={10} aria-hidden="true" />
+                      撤销
+                    </button>
+                  )}
+                </>
+              ) : (
+                <span>{ev.content ? `已忘掉旧偏好：${ev.content}` : "已忘掉一条旧偏好"}</span>
+              )}
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      {/* Inline Space Cards (`upsertSpace`) */}
+      {spaceCards.map((sp) => {
+        const href = storageId
+          ? `/spaces?space=${encodeURIComponent(sp.slug)}&w=${encodeURIComponent(storageId)}`
+          : `/spaces?space=${encodeURIComponent(sp.slug)}`;
+        return (
+          <div
+            key={sp.id}
+            className="flex max-w-[560px] flex-wrap items-center justify-between gap-3 rounded-[18px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-5 py-4"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--m2-accent-text)]">
+                <LayoutGrid size={12} aria-hidden="true" />
+                已生成专属空间
+              </div>
+              <div className="mt-1 truncate text-[15px] font-semibold text-[var(--m2-ink)]">{sp.title}</div>
+              {sp.note || sp.ruleSummary ? (
+                <div className="mt-0.5 truncate text-xs text-[var(--m2-ink-3)]">
+                  {sp.ruleSummary || sp.note}
+                </div>
+              ) : null}
+            </div>
+            <Link
+              href={href}
+              className="inline-flex h-8 shrink-0 items-center rounded-full bg-[var(--m2-cta-bg)] px-3.5 text-xs font-medium text-[var(--m2-cta-ink)] hover:bg-[var(--m2-cta-hover)]"
+            >
+              打开空间 →
+            </Link>
+          </div>
+        );
+      })}
+
+      {/* Choice Cards */}
       {choiceCards.map((card) => (
-        <MuseChoiceApprovalCard key={card.id} payload={card.payload} />
+        <MuseChoiceCard
+          key={card.id}
+          payload={card.payload}
+          busy={busy}
+          onRequestFromChoice={onRequestFromChoice}
+        />
       ))}
+
+      {/* Sentinel-grade Native AI SDK v6 Approval Deck */}
+      {approvalCards.length > 0 ? (
+        <MuseApprovalDeck
+          items={approvalCards}
+          isHistoricalMessage={isHistoricalAssistant}
+          isActiveStream={isStreamingThis}
+          drives={drives}
+          defaultStorageId={storageId}
+          disabled={busy}
+          onApprove={onApprove}
+          onReject={onReject}
+          onRetryInterrupted={onRetryInterrupted}
+        />
+      ) : null}
+
+      {/* Legacy pre-v6 confirmation history rows */}
+      {legacyConfirms.map((c) => (
+        <LegacyConfirmationBadge key={c.id} input={c.input} output={c.output} />
+      ))}
+
+      {/* Subtle message footer actions (regenerate on latest, delete on hover) */}
+      {!isStreamingThis ? (
+        <div className="flex items-center gap-2 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
+          {isLatestAssistant ? (
+            <button
+              type="button"
+              onClick={onRegenerate}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+            >
+              <RefreshCw size={11} aria-hidden="true" />
+              重新生成
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={onDelete}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-danger)]"
+          >
+            <Trash2 size={11} aria-hidden="true" />
+            删除
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }
 
-function AgentStepsDisclosure({ steps }: { steps: Array<{ id: string; label: string; done: boolean }> }) {
+function AgentStepsDisclosure({
+  steps,
+}: {
+  steps: Array<{ id: string; label: string; detail: string | null; status: "running" | "done" | "error" }>;
+}) {
   const [open, setOpen] = useState(false);
-  const allDone = steps.every((s) => s.done);
+  const runningStep = steps.find((s) => s.status === "running");
+  const hasError = steps.some((s) => s.status === "error");
+  const doneCount = steps.filter((s) => s.status === "done").length;
+
+  const summaryLabel = runningStep
+    ? runningStep.label
+    : hasError
+      ? `已核对 ${doneCount}/${steps.length} 步（部分步骤未完成）`
+      : `已完成 ${steps.length} 步核对`;
 
   return (
-    <div className="max-w-[440px] rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-4 py-3">
+    <div className="max-w-[460px] rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-4 py-2.5">
       <button
         type="button"
         aria-expanded={open}
@@ -373,21 +1366,34 @@ function AgentStepsDisclosure({ steps }: { steps: Array<{ id: string; label: str
         className="flex w-full cursor-pointer items-center justify-between gap-3 text-xs font-medium text-[var(--m2-ink-2)]"
       >
         <span className="inline-flex items-center gap-2">
-          {allDone ? (
-            <Check size={14} className="text-[var(--m2-ok)]" aria-hidden="true" />
+          {runningStep ? (
+            <Loader2 size={13} className="animate-spin text-[var(--m2-accent-text)]" aria-hidden="true" />
+          ) : hasError ? (
+            <XCircle size={13} className="text-[var(--m2-danger)]" aria-hidden="true" />
           ) : (
-            <Loader2 size={14} className="animate-spin text-[var(--m2-accent-text)]" aria-hidden="true" />
+            <Check size={13} className="text-[var(--m2-ok)]" aria-hidden="true" />
           )}
-          已完成 {steps.length} 步核对
+          {summaryLabel}
         </span>
-        {open ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
+        {open ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
       </button>
       {open ? (
-        <ul className="mt-3 flex list-none flex-col gap-2 border-t border-[var(--m2-rule-subtle)] p-0 pt-3">
+        <ul className="mt-2.5 flex list-none flex-col gap-2 border-t border-[var(--m2-rule-subtle)] p-0 pt-2.5">
           {steps.map((step) => (
-            <li key={step.id} className="flex items-center gap-2 text-xs text-[var(--m2-ink-2)]">
-              <Check size={13} className="shrink-0 text-[var(--m2-ok)]" aria-hidden="true" />
-              <span>{step.label}</span>
+            <li key={step.id} className="flex items-center justify-between gap-2 text-xs text-[var(--m2-ink-2)]">
+              <span className="inline-flex items-center gap-2">
+                {step.status === "running" ? (
+                  <Loader2 size={12} className="shrink-0 animate-spin text-[var(--m2-accent-text)]" aria-hidden="true" />
+                ) : step.status === "error" ? (
+                  <XCircle size={12} className="shrink-0 text-[var(--m2-danger)]" aria-hidden="true" />
+                ) : (
+                  <Check size={12} className="shrink-0 text-[var(--m2-ok)]" aria-hidden="true" />
+                )}
+                <span>{step.label}</span>
+              </span>
+              {step.detail ? (
+                <span className="shrink-0 text-[11px] text-[var(--m2-ink-3)]">{step.detail}</span>
+              ) : null}
             </li>
           ))}
         </ul>
@@ -396,47 +1402,28 @@ function AgentStepsDisclosure({ steps }: { steps: Array<{ id: string; label: str
   );
 }
 
-function MuseChoiceApprovalCard({ payload }: { payload: MuseChoiceCardPayload }) {
-  const { openMediaSheet, refreshActivity, showToast } = useCinemaOverlay();
+function MuseChoiceCard({
+  payload,
+  busy,
+  onRequestFromChoice,
+}: {
+  payload: MuseChoiceCardPayload;
+  busy: boolean;
+  onRequestFromChoice: (choice: MuseChoiceCardItem) => void;
+}) {
+  const { openMediaSheet } = useCinemaOverlay();
   const [selectedIdx, setSelectedIdx] = useState(0);
-  const [busy, setBusy] = useState(false);
 
   const selected: MuseChoiceCardItem | undefined = payload.choices[selectedIdx] ?? payload.choices[0];
 
-  const handleConfirm = async () => {
+  const handlePrimaryAction = () => {
     if (!selected) return;
     if (selected.inLibrary) {
       openMediaSheet({ tmdbId: selected.tmdbId, mediaType: selected.mediaType });
       return;
     }
-    if (isDemoModeClient()) {
-      recordDemoAcquisition({
-        tmdbId: selected.tmdbId,
-        title: selected.title,
-        year: selected.year,
-        type: selected.mediaType,
-        posterPath: selected.posterPath,
-      });
-      refreshActivity();
-      showToast(`已将《${selected.title}》加入演示获取队列`);
-      return;
-    }
-    setBusy(true);
-    try {
-      const candidateId =
-        selected.candidateId ||
-        (selected.mediaType === "tv" ? `tmdb_tv_${selected.tmdbId}` : `tmdb_movie_${selected.tmdbId}`);
-      const res =
-        selected.mediaType === "tv"
-          ? await requestSeriesAction({ candidateId, storageId: undefined })
-          : await requestTrackingAction({ candidateId, currentState: "can_request" });
-      refreshActivity();
-      showToast(res.message);
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "发起获取失败");
-    } finally {
-      setBusy(false);
-    }
+    // Route non-library selections cleanly through Muse's approval loop (no silent black-box mutation!)
+    onRequestFromChoice(selected);
   };
 
   return (
@@ -508,7 +1495,7 @@ function MuseChoiceApprovalCard({ payload }: { payload: MuseChoiceCardPayload })
 
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] pt-4">
         <span className="text-xs text-[var(--m2-ink-3)]">
-          {selected?.inLibrary ? "已在你的片库里，确认后直接打开" : payload.note}
+          {selected?.inLibrary ? "已在你的片库里，确认后直接打开" : "选中后影伴会为你生成确认卡再入队"}
         </span>
         <div className="flex items-center gap-2">
           {selected ? (
@@ -520,8 +1507,13 @@ function MuseChoiceApprovalCard({ payload }: { payload: MuseChoiceCardPayload })
               看详情
             </Button>
           ) : null}
-          <Button variant="primary" size="sm" disabled={busy} onClick={() => void handleConfirm()}>
-            {busy ? "提交中…" : selected?.inLibrary ? "立即播放" : "加入获取队列"}
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={!selected?.inLibrary && busy}
+            onClick={handlePrimaryAction}
+          >
+            {selected?.inLibrary ? "立即播放" : "让影伴发起获取"}
           </Button>
         </div>
       </div>
