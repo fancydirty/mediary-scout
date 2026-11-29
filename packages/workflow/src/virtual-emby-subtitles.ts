@@ -9,9 +9,10 @@
  * for Emby `MediaSources[].MediaStreams` delivery.
  */
 
-import type { PackageTreeFile } from "./domain.js";
+import type { LocalSubtitle, PackageTreeFile } from "./domain.js";
 import { inferSeasonFileEpisodeCode } from "./runner-v2.js";
 
+export const LOCAL_SUBTITLE_FILE_ID_PREFIX = "local:";
 export const MAX_VIRTUAL_EMBY_SUBTITLE_BYTES = 20 * 1024 * 1024; // 20 MiB
 const MAX_SUBTITLES_PER_MEDIA_SOURCE = 24;
 const DEFAULT_TREE_POSITIVE_TTL_MS = 10 * 60 * 1000; // 10 min
@@ -76,6 +77,10 @@ export interface DiscoveredExternalSubtitle {
   isDefault: boolean;
   isForced: boolean;
   isHearingImpaired: boolean;
+  /** Whether this track is served from local persistent storage ("local") or cloud drive ("drive"). */
+  source?: "local" | "drive";
+  /** Present when `source === "local"`: points to `local_subtitles.id`. */
+  localSubtitleId?: string;
 }
 
 export interface CopyDirectoryMetadata {
@@ -121,7 +126,7 @@ export function getSubtitleFormatSpec(fileNameOrExt: string): SubtitleFormatSpec
   return SUBTITLE_FORMAT_BY_EXT.get(normalized) ?? null;
 }
 
-function isExtraOrTrailerPath(filePath: string): boolean {
+export function isExtraOrTrailerPath(filePath: string): boolean {
   const segments = filePath.replace(/\\/g, "/").split("/").filter(Boolean);
   for (let i = 0; i < segments.length; i += 1) {
     const raw = i === segments.length - 1 ? stripExtension(segments[i]!) : segments[i]!;
@@ -359,7 +364,7 @@ function videoStemMatchSuffix(subFileName: string, videoFileName: string): strin
 const TRAILING_LANG_SUFFIX_RE =
   /(?:[._-](?:zh[-_]?hans|zh[-_]?hant|zh[-_]?cn|zh[-_]?tw|zh[-_]?hk|chs|cht|chi|zho|zh|sc|tc|gb|big5|eng|en(?:[-_](?:us|gb|uk))?|jpn|ja|jp|kor|ko|forced|default|sdh|hi|cc|track\d*))+$/i;
 
-function inferSubtitleEpisodeCode(fileName: string, seasonNumber: number): string | null {
+export function inferSubtitleEpisodeCode(fileName: string, seasonNumber: number): string | null {
   const direct = inferSeasonFileEpisodeCode(fileName, seasonNumber, null);
   if (direct) return direct;
   const ext = extensionOf(fileName);
@@ -554,10 +559,164 @@ export function discoverCopyDirectoryMetadata(input: {
       isDefault,
       isForced: c.lang.isForced,
       isHearingImpaired: c.lang.isHearingImpaired,
+      source: "drive",
     };
   });
 
   return { container, videoFileName, subtitles };
+}
+
+function rankForSubtitleLabel(language: string, title: string, fileName: string): number {
+  const parsed = parseSubtitleMetadata(fileName);
+  if (parsed.language === language && parsed.title === title) {
+    return parsed.rank;
+  }
+  if (language === "chi") {
+    if (title.includes("简英")) return 0;
+    if (title.includes("简日")) return 1;
+    if (title.includes("双语") || title.includes("雙語")) return 2;
+    if (title.includes("简体")) return 3;
+    if (title.includes("繁英")) return 4;
+    if (title.includes("繁日")) return 5;
+    if (title.includes("繁体")) return 6;
+    return 7;
+  }
+  if (language === "eng") return 10;
+  if (language === "jpn") return 11;
+  if (language === "kor") return 12;
+  return parsed.rank;
+}
+
+/**
+ * Merge locally-stored persistent-volume subtitles with cloud-drive sibling
+ * subtitles into one deterministically indexed Emby `MediaStreams` subtitle list.
+ *
+ * When `localSubtitles` is empty, returns `driveSubtitles` unchanged so drive-only
+ * ordering and indices stay 100% deterministic. When both exist, ranks Chinese/text
+ * tracks first (breaking ties in favor of 0ms local disk tracks over drive proxies),
+ * deduplicates duplicate display titles (`#1`, `#2`), and assigns contiguous 1-based
+ * Emby stream indices.
+ */
+export function mergeExternalSubtitles(input: {
+  localSubtitles: readonly LocalSubtitle[];
+  driveSubtitles: readonly DiscoveredExternalSubtitle[];
+}): DiscoveredExternalSubtitle[] {
+  if (input.localSubtitles.length === 0) {
+    return [...input.driveSubtitles];
+  }
+
+  interface MergeItem {
+    rank: number;
+    isText: boolean;
+    isLocal: boolean;
+    fileName: string;
+    fileId: string;
+    path: string;
+    sizeBytes: number;
+    codec: VirtualEmbySubtitleCodec;
+    ext: SubtitleFormatSpec["ext"];
+    contentType: string;
+    language: string;
+    title: string;
+    isForced: boolean;
+    isHearingImpaired: boolean;
+    localSubtitleId?: string;
+  }
+
+  const items: MergeItem[] = [];
+  for (const sub of input.localSubtitles) {
+    const spec = getSubtitleFormatSpec(sub.ext);
+    if (!spec) continue;
+    items.push({
+      rank: rankForSubtitleLabel(sub.language, sub.title, sub.fileName),
+      isText: spec.isText,
+      isLocal: true,
+      fileName: sub.fileName,
+      fileId: `${LOCAL_SUBTITLE_FILE_ID_PREFIX}${sub.id}`,
+      path: sub.fileName,
+      sizeBytes: Number.isFinite(sub.sizeBytes) && sub.sizeBytes > 0 ? sub.sizeBytes : 0,
+      codec: spec.codec,
+      ext: spec.ext,
+      contentType: spec.contentType,
+      language: sub.language,
+      title: sub.title,
+      isForced: sub.isForced,
+      isHearingImpaired: sub.isHearingImpaired,
+      localSubtitleId: sub.id,
+    });
+  }
+  for (const sub of input.driveSubtitles) {
+    items.push({
+      rank: rankForSubtitleLabel(sub.language, sub.title, sub.fileName),
+      isText: sub.isText,
+      isLocal: false,
+      fileName: sub.fileName,
+      fileId: sub.fileId,
+      path: sub.path,
+      sizeBytes: sub.sizeBytes,
+      codec: sub.codec,
+      ext: sub.ext,
+      contentType: sub.contentType,
+      language: sub.language,
+      title: sub.title,
+      isForced: sub.isForced,
+      isHearingImpaired: sub.isHearingImpaired,
+    });
+  }
+
+  items.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    const textA = a.isText ? 0 : 1;
+    const textB = b.isText ? 0 : 1;
+    if (textA !== textB) return textA - textB;
+    const localA = a.isLocal ? 0 : 1;
+    const localB = b.isLocal ? 0 : 1;
+    if (localA !== localB) return localA - localB;
+    const nameCmp = a.fileName.localeCompare(b.fileName);
+    if (nameCmp !== 0) return nameCmp;
+    return a.fileId.localeCompare(b.fileId);
+  });
+
+  const capped = items.slice(0, MAX_SUBTITLES_PER_MEDIA_SOURCE);
+  const baseLabels = capped.map((c) => {
+    const extUpper = c.ext.toUpperCase();
+    const forcedSuffix = c.isForced ? " · 强制" : "";
+    return `${c.title}${forcedSuffix} (${extUpper})`;
+  });
+  const labelTotals = new Map<string, number>();
+  for (const label of baseLabels) {
+    labelTotals.set(label, (labelTotals.get(label) ?? 0) + 1);
+  }
+  const labelSeen = new Map<string, number>();
+
+  return capped.map((c, idx) => {
+    const baseLabel = baseLabels[idx]!;
+    const count = (labelSeen.get(baseLabel) ?? 0) + 1;
+    labelSeen.set(baseLabel, count);
+    const displayTitle =
+      (labelTotals.get(baseLabel) ?? 0) > 1 ? `${baseLabel} #${count}` : baseLabel;
+    const isDefault =
+      idx === 0 && (c.language === "chi" || (capped.length === 1 && c.isText));
+    return {
+      index: idx + 1,
+      fileId: c.fileId,
+      fileName: c.fileName,
+      path: c.path,
+      sizeBytes: c.sizeBytes,
+      codec: c.codec,
+      ext: c.ext,
+      isText: c.isText,
+      contentType: c.contentType,
+      language: c.language,
+      title: c.title,
+      displayTitle,
+      isDefault,
+      isForced: c.isForced,
+      isHearingImpaired: c.isHearingImpaired,
+      source: c.isLocal ? "local" : "drive",
+      ...(c.localSubtitleId ? { localSubtitleId: c.localSubtitleId } : {}),
+    };
+  });
 }
 
 // ── Singleflight Bounded Directory Tree Cache ────────────────────────────────

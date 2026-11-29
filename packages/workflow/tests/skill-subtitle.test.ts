@@ -6,11 +6,11 @@ describe("subtitle skill section", () => {
     expect(SKILL_SECTION_NAMES).toContain("subtitle");
   });
 
-  it("readSkillSection('subtitle') returns the subtitle playbook body", () => {
+  it("readSkillSection('subtitle') returns the local-volume subtitle playbook body", () => {
     const body = readSkillSection("subtitle");
     expect(body).toContain("viewSubtitleSnapshot");
     expect(body).toContain("transferSubtitle");
-    expect(body).toMatch(/rename|重命名/); // the rename exception
+    expect(body).toMatch(/local|本地/i);
     expect(body).toMatch(/soft|不阻塞|does not block/i); // soft-fail philosophy
   });
 

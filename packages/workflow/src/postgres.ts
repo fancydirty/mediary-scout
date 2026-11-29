@@ -14,6 +14,10 @@ import {
   type EpisodeCopy,
   type EpisodeCopyFileStatus,
   type EpisodeState,
+  type LocalSubtitle,
+  type LocalSubtitleCodec,
+  type LocalSubtitleExt,
+  type LocalSubtitleSource,
   type MediaTitle,
   type MediaType,
   type NotificationEvent,
@@ -305,6 +309,30 @@ const SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS playback_progress_account ON playback_progress (account_id, last_played_at DESC);
   CREATE INDEX IF NOT EXISTS playback_progress_account_title ON playback_progress (account_id, media_type, tmdb_id);
+  CREATE TABLE IF NOT EXISTS local_subtitles (
+    id text PRIMARY KEY,
+    account_id text NOT NULL,
+    tmdb_id int NOT NULL,
+    media_type text NOT NULL,
+    season_number int NOT NULL,
+    episode_code text NOT NULL,
+    file_name text NOT NULL,
+    storage_key text NOT NULL,
+    ext text NOT NULL,
+    codec text NOT NULL,
+    language text NOT NULL,
+    title text NOT NULL,
+    is_forced boolean NOT NULL DEFAULT false,
+    is_hearing_impaired boolean NOT NULL DEFAULT false,
+    size_bytes bigint NOT NULL DEFAULT 0,
+    sha256 text NOT NULL,
+    source text NOT NULL,
+    source_ref text,
+    created_at text NOT NULL,
+    UNIQUE (account_id, tmdb_id, media_type, season_number, episode_code, sha256)
+  );
+  CREATE INDEX IF NOT EXISTS local_subtitles_account_item
+    ON local_subtitles (account_id, media_type, tmdb_id, season_number, episode_code);
   ALTER TABLE tracked_seasons ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'acct_default';
   ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'acct_default';
   CREATE INDEX IF NOT EXISTS workflow_runs_season_account ON workflow_runs (tracked_season_id, account_id);
@@ -1938,6 +1966,102 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return result.rows.map((row) => mapPgPlaybackProgressRow(row));
   }
 
+  async upsertLocalSubtitle(entry: LocalSubtitle): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }> {
+    await this.ensureSchema();
+    const tmdbId = Math.trunc(entry.tmdbId);
+    const seasonNumber = Math.trunc(entry.seasonNumber);
+    const sizeBytes = Math.max(0, Math.trunc(entry.sizeBytes));
+    const cols =
+      "id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at";
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const inserted = await this.pool.query<PgLocalSubtitleRow>(
+        `INSERT INTO local_subtitles (${cols}) ` +
+          "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) " +
+          "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_code, sha256) DO NOTHING " +
+          `RETURNING ${cols}`,
+        [
+          entry.id,
+          entry.accountId,
+          tmdbId,
+          entry.mediaType,
+          seasonNumber,
+          entry.episodeCode,
+          entry.fileName,
+          entry.storageKey,
+          entry.ext,
+          entry.codec,
+          entry.language,
+          entry.title,
+          Boolean(entry.isForced),
+          Boolean(entry.isHearingImpaired),
+          sizeBytes,
+          entry.sha256,
+          entry.source,
+          entry.sourceRef ?? null,
+          entry.createdAt,
+        ],
+      );
+      if (inserted.rows[0]) {
+        return { subtitle: mapPgLocalSubtitleRow(inserted.rows[0]), deduplicated: false };
+      }
+      const existing = await this.pool.query<PgLocalSubtitleRow>(
+        `SELECT ${cols} FROM local_subtitles ` +
+          "WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $3 AND season_number = $4 AND episode_code = $5 AND sha256 = $6",
+        [entry.accountId, tmdbId, entry.mediaType, seasonNumber, entry.episodeCode, entry.sha256],
+      );
+      if (existing.rows[0]) {
+        return { subtitle: mapPgLocalSubtitleRow(existing.rows[0]), deduplicated: true };
+      }
+    }
+    throw new Error("LOCAL_SUBTITLE_UPSERT_RACE: failed to insert or read deduplicated local subtitle");
+  }
+
+  async listLocalSubtitles(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber?: number;
+    episodeCode?: string;
+  }): Promise<LocalSubtitle[]> {
+    await this.ensureSchema();
+    const clauses = ["account_id = $1", "media_type = $2", "tmdb_id = $3"];
+    const params: Array<string | number> = [input.accountId, input.mediaType, Math.trunc(input.tmdbId)];
+    if (input.seasonNumber !== undefined) {
+      params.push(Math.trunc(input.seasonNumber));
+      clauses.push(`season_number = $${params.length}`);
+    }
+    if (input.episodeCode !== undefined) {
+      params.push(input.episodeCode);
+      clauses.push(`episode_code = $${params.length}`);
+    }
+    const result = await this.pool.query<PgLocalSubtitleRow>(
+      "SELECT id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at " +
+        `FROM local_subtitles WHERE ${clauses.join(" AND ")} ORDER BY season_number ASC, episode_code ASC, created_at ASC, id ASC`,
+      params,
+    );
+    return result.rows.map((row) => mapPgLocalSubtitleRow(row));
+  }
+
+  async getLocalSubtitleById(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
+    await this.ensureSchema();
+    const result = await this.pool.query<PgLocalSubtitleRow>(
+      "SELECT id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at " +
+        "FROM local_subtitles WHERE account_id = $1 AND id = $2",
+      [input.accountId, input.id],
+    );
+    return result.rows[0] ? mapPgLocalSubtitleRow(result.rows[0]) : null;
+  }
+
+  async deleteLocalSubtitle(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
+    await this.ensureSchema();
+    const result = await this.pool.query<PgLocalSubtitleRow>(
+      "DELETE FROM local_subtitles WHERE account_id = $1 AND id = $2 " +
+        "RETURNING id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at",
+      [input.accountId, input.id],
+    );
+    return result.rows[0] ? mapPgLocalSubtitleRow(result.rows[0]) : null;
+  }
+
   async obtainedEpisodesForSeason(
     trackedSeasonId: string,
     accountId: string = DEFAULT_ACCOUNT_ID,
@@ -2787,6 +2911,52 @@ function mapPgPlaybackProgressRow(row: PgPlaybackProgressRow): PlaybackProgress 
     played: Boolean(row.played),
     playCount: Number(row.play_count),
     lastPlayedAt: String(row.last_played_at),
+  };
+}
+
+interface PgLocalSubtitleRow {
+  id: string;
+  account_id: string;
+  tmdb_id: number | string;
+  media_type: string;
+  season_number: number | string;
+  episode_code: string;
+  file_name: string;
+  storage_key: string;
+  ext: string;
+  codec: string;
+  language: string;
+  title: string;
+  is_forced: boolean;
+  is_hearing_impaired: boolean;
+  size_bytes: number | string;
+  sha256: string;
+  source: string;
+  source_ref: string | null;
+  created_at: string;
+}
+
+function mapPgLocalSubtitleRow(row: PgLocalSubtitleRow): LocalSubtitle {
+  return {
+    id: String(row.id),
+    accountId: String(row.account_id),
+    tmdbId: Number(row.tmdb_id),
+    mediaType: row.media_type as MediaType,
+    seasonNumber: Number(row.season_number),
+    episodeCode: String(row.episode_code),
+    fileName: String(row.file_name),
+    storageKey: String(row.storage_key),
+    ext: row.ext as LocalSubtitleExt,
+    codec: row.codec as LocalSubtitleCodec,
+    language: String(row.language),
+    title: String(row.title),
+    isForced: Boolean(row.is_forced),
+    isHearingImpaired: Boolean(row.is_hearing_impaired),
+    sizeBytes: Number(row.size_bytes),
+    sha256: String(row.sha256),
+    source: row.source as LocalSubtitleSource,
+    ...(row.source_ref ? { sourceRef: String(row.source_ref) } : {}),
+    createdAt: String(row.created_at),
   };
 }
 

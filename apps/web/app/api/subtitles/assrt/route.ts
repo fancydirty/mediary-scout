@@ -1,0 +1,125 @@
+import { connection, NextResponse, type NextRequest } from "next/server";
+import {
+  AssrtSubtitleProvider,
+  ingestAssrtSubtitlePackage,
+} from "@media-track/workflow";
+import {
+  SUBTITLE_NO_STORE,
+  parseAllowedSeasons,
+  parsePositiveInt,
+  parseSubtitleMediaType,
+  requireSubtitleApiAuth,
+  serializeLocalSubtitle,
+} from "../../../../lib/subtitle-api-auth";
+import {
+  getAccountScopedSettings,
+  getAssrtToken,
+  getWorkflowRepository,
+} from "../../../../lib/workflow-runtime";
+
+export async function GET(request: NextRequest) {
+  await connection();
+  const auth = await requireSubtitleApiAuth(request);
+  if (!auth.ok) return auth.response;
+
+  const keyword = (request.nextUrl.searchParams.get("q") ?? "").trim();
+  if (!keyword) {
+    return NextResponse.json(
+      { error: "请输入搜索关键词" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  const token = await getAssrtToken(getAccountScopedSettings(auth.accountId));
+  if (!token) {
+    return NextResponse.json(
+      { error: "请先在设置页配置 assrt.net Token" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  const provider = new AssrtSubtitleProvider({ token });
+  const candidates = await provider.search(keyword);
+  return NextResponse.json({ candidates }, { headers: SUBTITLE_NO_STORE });
+}
+
+export async function POST(request: NextRequest) {
+  await connection();
+  const auth = await requireSubtitleApiAuth(request, { mutating: true });
+  if (!auth.ok) return auth.response;
+
+  let body: Record<string, unknown>;
+  try {
+    const parsed: unknown = await request.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("invalid body");
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return NextResponse.json(
+      { error: "无效的 JSON 请求体" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  const candidateId = parsePositiveInt(body["candidateId"]);
+  const tmdbId = parsePositiveInt(body["tmdbId"]);
+  const mediaType = parseSubtitleMediaType(body["mediaType"]);
+  if (!candidateId || !tmdbId || !mediaType) {
+    return NextResponse.json(
+      { error: "缺少有效的 candidateId、tmdbId 或 mediaType" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  const token = await getAssrtToken(getAccountScopedSettings(auth.accountId));
+  if (!token) {
+    return NextResponse.json(
+      { error: "请先在设置页配置 assrt.net Token" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  const seasonNumber = parsePositiveInt(body["seasonNumber"]);
+  const allowedSeasons = parseAllowedSeasons(body["allowedSeasons"]);
+  const rawEpisodeCode = typeof body["episodeCode"] === "string" ? body["episodeCode"].trim() : "";
+  const targetEpisodeCode = rawEpisodeCode && rawEpisodeCode !== "auto" ? rawEpisodeCode : undefined;
+
+  const provider = new AssrtSubtitleProvider({ token });
+  const files = await provider.detail(candidateId);
+  if (files.length === 0) {
+    return NextResponse.json(
+      { ok: false, error: "该字幕包详情为空或暂时不可用，请换一个候选。" },
+      { status: 422, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  const repository = getWorkflowRepository();
+  const result = await ingestAssrtSubtitlePackage({
+    repository,
+    accountId: auth.accountId,
+    tmdbId,
+    mediaType,
+    candidateId,
+    files,
+    ...(allowedSeasons ? { allowedSeasons } : {}),
+    ...(seasonNumber !== null ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),
+    ...(targetEpisodeCode ? { targetEpisodeCode } : {}),
+  });
+
+  const allRows = repository.listLocalSubtitles
+    ? await repository.listLocalSubtitles({ accountId: auth.accountId, tmdbId, mediaType })
+    : [];
+  return NextResponse.json(
+    {
+      ok: result.status === "succeeded",
+      landedCount: result.landedCount,
+      deduplicatedCount: result.deduplicatedCount,
+      skippedCount: result.skippedCount,
+      episodes: result.episodes,
+      ...(result.error ? { error: result.error } : {}),
+      subtitles: allRows.map(serializeLocalSubtitle),
+    },
+    { status: result.status === "succeeded" ? 200 : 422, headers: SUBTITLE_NO_STORE },
+  );
+}

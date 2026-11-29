@@ -1,0 +1,1003 @@
+/**
+ * Local persistent-volume external subtitle store ("本地持久化卷六盘统一字幕").
+ *
+ * Replaces cloud-drive offline subtitle tasks across all 6 drives (115 / 夸克 /
+ * UC / 光鸭 / 123 / 天翼):
+ *  - Zero drive API calls & zero cloud offline quota consumption
+ *  - ~1s direct server-side download with connection-time SSRF protection
+ *  - Built-in zip-bomb-guarded `.zip` extraction (assrt packages frequently ship as zip)
+ *  - Automatic UTF-16 / GB18030 → UTF-8 normalization (no Mojibake in native players)
+ *  - Atomic disk writes + SHA-256 deduplication in `local_subtitles`
+ *  - 0ms local disk delivery through Virtual Emby across LAN and remote Connect
+ */
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
+import path from "node:path";
+import zlib from "node:zlib";
+import type { LocalSubtitle, LocalSubtitleSource, MediaType } from "./domain.js";
+import { assertSafeExternalHttpUrl, createGuardedDnsLookup } from "./safe-external-url.js";
+import type { AssrtSubtitleFile } from "./subtitle-provider.js";
+import type { WorkflowRepository } from "./repository.js";
+import {
+  MAX_VIRTUAL_EMBY_SUBTITLE_BYTES,
+  getSubtitleFormatSpec,
+  inferSubtitleEpisodeCode,
+  isExtraOrTrailerPath,
+  parseSubtitleMetadata,
+  type SubtitleFormatSpec,
+} from "./virtual-emby-subtitles.js";
+
+export const MAX_SUBTITLE_ARCHIVE_BYTES = 25 * 1024 * 1024; // 25 MiB compressed zip
+export const MAX_ZIP_TOTAL_EXTRACTED_BYTES = 64 * 1024 * 1024; // 64 MiB cumulative uncompressed
+export const MAX_ZIP_CENTRAL_ENTRIES = 256;
+export const MAX_ZIP_SUBTITLE_FILES = 120;
+export const MAX_LOCAL_SUBTITLES_PER_EPISODE = 16;
+const SUBTITLE_DOWNLOAD_TIMEOUT_MS = 20_000;
+const MAX_DOWNLOAD_REDIRECT_HOPS = 5;
+const DOWNLOAD_CONCURRENCY = 4;
+
+export type LocalSubtitleStorePort = Pick<
+  WorkflowRepository,
+  "upsertLocalSubtitle" | "listLocalSubtitles" | "getLocalSubtitleById" | "deleteLocalSubtitle"
+>;
+
+export type SubtitleBinaryFetcher = (
+  url: string,
+  options: { maxBytes: number; timeoutMs: number },
+) => Promise<Buffer>;
+
+export interface LocalSubtitleLandResult {
+  status: "succeeded" | "failed";
+  landedCount: number;
+  deduplicatedCount: number;
+  skippedCount: number;
+  landedFilenames: string[];
+  episodes: string[];
+  savedSubtitles: LocalSubtitle[];
+  error?: string;
+}
+
+export interface LocalSubtitleLandingPort {
+  landAssrtFiles(input: {
+    candidateId: number;
+    files: AssrtSubtitleFile[];
+  }): Promise<LocalSubtitleLandResult>;
+}
+
+// ── Path Resolution & Safety ─────────────────────────────────────────────────
+
+export function resolveLocalSubtitlesRootDir(env: NodeJS.ProcessEnv = process.env): string {
+  const explicitDataDir = env.MEDIA_TRACK_DATA_DIR?.trim();
+  if (explicitDataDir) {
+    return path.resolve(explicitDataDir, "subtitles");
+  }
+  const sqlitePath = env.MEDIA_TRACK_SQLITE_PATH?.trim();
+  if (sqlitePath) {
+    return path.resolve(path.dirname(path.resolve(sqlitePath)), "subtitles");
+  }
+  return path.resolve(process.cwd(), ".mediary-data", "subtitles");
+}
+
+export function resolveLocalSubtitleFilePath(rootDir: string, storageKey: string): string {
+  if (!storageKey || storageKey.includes("\u0000") || storageKey.includes("\\") || storageKey.startsWith("/")) {
+    throw new Error("LOCAL_SUBTITLE_INVALID_KEY: invalid storage key");
+  }
+  const segments = storageKey.split("/");
+  if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
+    throw new Error("LOCAL_SUBTITLE_INVALID_KEY: path traversal segment rejected");
+  }
+  const rootAbs = path.resolve(rootDir);
+  const resolved = path.resolve(rootAbs, ...segments);
+  const prefix = rootAbs.endsWith(path.sep) ? rootAbs : `${rootAbs}${path.sep}`;
+  if (!resolved.startsWith(prefix)) {
+    throw new Error("LOCAL_SUBTITLE_INVALID_KEY: resolved path escaped subtitles root");
+  }
+  return resolved;
+}
+
+export function sanitizeSubtitleFileName(raw: string): string | null {
+  const normalized = raw.replace(/\\/g, "/");
+  const base = normalized.slice(normalized.lastIndexOf("/") + 1);
+  const cleaned = base.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  if (!cleaned || cleaned === "." || cleaned === ".." || cleaned.startsWith("._")) {
+    return null;
+  }
+  if (cleaned.length <= 200) return cleaned;
+  const dot = cleaned.lastIndexOf(".");
+  if (dot > 0 && dot < cleaned.length - 1) {
+    const ext = cleaned.slice(dot);
+    return `${cleaned.slice(0, Math.max(1, 200 - ext.length))}${ext}`;
+  }
+  return cleaned.slice(0, 200);
+}
+
+// ── Encoding Normalization & HTML Sniffing ───────────────────────────────────
+
+const HTML_ERROR_SNIFF_RE = /^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b|<title\b)/i;
+
+function looksLikeHtmlError(bytes: Uint8Array): boolean {
+  const head = Buffer.from(bytes.subarray(0, Math.min(bytes.byteLength, 512)))
+    .toString("latin1")
+    .replace(/^\uFEFF/, "");
+  return HTML_ERROR_SNIFF_RE.test(head);
+}
+
+/**
+ * Validate and normalize a subtitle payload:
+ *  - Rejects empty files, oversized files, and upstream HTML error pages.
+ *  - Binary formats (`.sup`) pass through untouched.
+ *  - Text formats (`.srt`, `.ass`, `.ssa`, `.vtt`) transcode UTF-16LE/BE BOM and
+ *    legacy GB18030/GBK Chinese encodings into clean BOM-less UTF-8 so native Emby
+ *    players (Infuse / Yamby / VidHub / 爆米花) render without mojibake.
+ */
+export function normalizeSubtitlePayload(rawBytes: Uint8Array, spec: SubtitleFormatSpec): Buffer {
+  if (rawBytes.byteLength === 0) {
+    throw new Error("LOCAL_SUBTITLE_EMPTY: subtitle payload is empty");
+  }
+  if (rawBytes.byteLength > MAX_VIRTUAL_EMBY_SUBTITLE_BYTES) {
+    throw new Error(
+      `LOCAL_SUBTITLE_TOO_LARGE: subtitle exceeds ${MAX_VIRTUAL_EMBY_SUBTITLE_BYTES} bytes limit`,
+    );
+  }
+  if (!spec.isText) {
+    if (looksLikeHtmlError(rawBytes)) {
+      throw new Error("LOCAL_SUBTITLE_INVALID_CONTENT: upstream returned an HTML page instead of subtitle");
+    }
+    return Buffer.from(rawBytes);
+  }
+
+  let text: string;
+  if (rawBytes.byteLength >= 2 && rawBytes[0] === 0xff && rawBytes[1] === 0xfe) {
+    text = new TextDecoder("utf-16le").decode(rawBytes.subarray(2));
+  } else if (rawBytes.byteLength >= 2 && rawBytes[0] === 0xfe && rawBytes[1] === 0xff) {
+    text = new TextDecoder("utf-16be").decode(rawBytes.subarray(2));
+  } else {
+    const start =
+      rawBytes.byteLength >= 3 && rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf
+        ? 3
+        : 0;
+    const body = rawBytes.subarray(start);
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(body);
+    } catch {
+      text = new TextDecoder("gb18030").decode(body);
+    }
+  }
+
+  const trimmedStart = text.replace(/^\uFEFF/, "");
+  if (trimmedStart.trim().length === 0) {
+    throw new Error("LOCAL_SUBTITLE_EMPTY: subtitle text content is blank");
+  }
+  if (HTML_ERROR_SNIFF_RE.test(trimmedStart.slice(0, 512))) {
+    throw new Error("LOCAL_SUBTITLE_INVALID_CONTENT: upstream returned an HTML page instead of subtitle");
+  }
+  const encoded = Buffer.from(trimmedStart, "utf8");
+  if (encoded.byteLength > MAX_VIRTUAL_EMBY_SUBTITLE_BYTES) {
+    throw new Error(
+      `LOCAL_SUBTITLE_TOO_LARGE: normalized subtitle exceeds ${MAX_VIRTUAL_EMBY_SUBTITLE_BYTES} bytes limit`,
+    );
+  }
+  return encoded;
+}
+
+// ── Zero-Dependency Safe ZIP Extractor ───────────────────────────────────────
+
+export interface ExtractedSubtitleEntry {
+  fileName: string;
+  archivePath: string;
+  data: Buffer;
+}
+
+function decodeZipEntryName(rawName: Buffer, utf8Flag: boolean): string {
+  if (utf8Flag) {
+    return new TextDecoder("utf-8").decode(rawName);
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(rawName);
+  } catch {
+    return new TextDecoder("gb18030").decode(rawName);
+  }
+}
+
+/**
+ * Extract supported subtitle files from a standard ZIP archive using Node's
+ * built-in `zlib.inflateRawSync` with strict zip-bomb bounds (`maxOutputLength`,
+ * entry count cap, and cumulative extracted-bytes cap).
+ */
+export function extractSubtitlesFromZip(zipBytes: Buffer): ExtractedSubtitleEntry[] {
+  if (zipBytes.byteLength < 22) {
+    throw new Error("LOCAL_SUBTITLE_INVALID_ZIP: archive is too small");
+  }
+  if (zipBytes.byteLength > MAX_SUBTITLE_ARCHIVE_BYTES) {
+    throw new Error(`LOCAL_SUBTITLE_ZIP_TOO_LARGE: archive exceeds ${MAX_SUBTITLE_ARCHIVE_BYTES} bytes`);
+  }
+
+  // Locate End of Central Directory (PK\x05\x06), allowing comments up to 64 KiB.
+  const minEocdOffset = Math.max(0, zipBytes.byteLength - 22 - 65535);
+  let eocdOffset = -1;
+  for (let pos = zipBytes.byteLength - 22; pos >= minEocdOffset; pos -= 1) {
+    if (
+      zipBytes[pos] === 0x50 &&
+      zipBytes[pos + 1] === 0x4b &&
+      zipBytes[pos + 2] === 0x05 &&
+      zipBytes[pos + 3] === 0x06
+    ) {
+      const commentLen = zipBytes.readUInt16LE(pos + 20);
+      if (pos + 22 + commentLen === zipBytes.byteLength) {
+        eocdOffset = pos;
+        break;
+      }
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error("LOCAL_SUBTITLE_INVALID_ZIP: missing ZIP end-of-central-directory record");
+  }
+
+  const totalEntries = zipBytes.readUInt16LE(eocdOffset + 10);
+  const cdSize = zipBytes.readUInt32LE(eocdOffset + 12);
+  const cdOffset = zipBytes.readUInt32LE(eocdOffset + 16);
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error("LOCAL_SUBTITLE_INVALID_ZIP: ZIP64 archives are not supported");
+  }
+  if (cdOffset + cdSize > eocdOffset) {
+    throw new Error("LOCAL_SUBTITLE_INVALID_ZIP: central directory out of bounds");
+  }
+
+  const out: ExtractedSubtitleEntry[] = [];
+  let cursor = cdOffset;
+  let totalExtractedBytes = 0;
+  const maxScan = Math.min(totalEntries, MAX_ZIP_CENTRAL_ENTRIES);
+
+  for (let i = 0; i < maxScan && cursor + 46 <= cdOffset + cdSize; i += 1) {
+    if (zipBytes.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new Error("LOCAL_SUBTITLE_INVALID_ZIP: corrupt central directory header");
+    }
+    const flags = zipBytes.readUInt16LE(cursor + 8);
+    const method = zipBytes.readUInt16LE(cursor + 10);
+    const compressedSize = zipBytes.readUInt32LE(cursor + 20);
+    const uncompressedSize = zipBytes.readUInt32LE(cursor + 24);
+    const nameLen = zipBytes.readUInt16LE(cursor + 28);
+    const extraLen = zipBytes.readUInt16LE(cursor + 30);
+    const commentLen = zipBytes.readUInt16LE(cursor + 32);
+    const localHeaderOffset = zipBytes.readUInt32LE(cursor + 42);
+
+    const headerEnd = cursor + 46 + nameLen + extraLen + commentLen;
+    if (headerEnd > cdOffset + cdSize) {
+      throw new Error("LOCAL_SUBTITLE_INVALID_ZIP: central directory entry truncated");
+    }
+    const rawName = zipBytes.subarray(cursor + 46, cursor + 46 + nameLen);
+    cursor = headerEnd;
+
+    // Encrypted entry or unsupported compression method → skip cleanly.
+    if ((flags & 0x0001) !== 0 || (method !== 0 && method !== 8)) continue;
+
+    const entryPath = decodeZipEntryName(rawName, (flags & 0x0800) !== 0).replace(/\\/g, "/");
+    if (!entryPath || entryPath.endsWith("/")) continue;
+    if (entryPath.split("/").some((seg) => seg === "__MACOSX" || seg === "..")) continue;
+    if (isExtraOrTrailerPath(entryPath)) continue;
+
+    const fileName = sanitizeSubtitleFileName(entryPath);
+    if (!fileName) continue;
+    const spec = getSubtitleFormatSpec(fileName);
+    if (!spec) continue;
+    if (uncompressedSize > MAX_VIRTUAL_EMBY_SUBTITLE_BYTES) continue;
+    if (out.length >= MAX_ZIP_SUBTITLE_FILES) break;
+
+    if (localHeaderOffset + 30 > zipBytes.byteLength) continue;
+    if (zipBytes.readUInt32LE(localHeaderOffset) !== 0x04034b50) continue;
+    const localNameLen = zipBytes.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = zipBytes.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > zipBytes.byteLength || dataEnd < dataStart) continue;
+
+    const remainingTotal = MAX_ZIP_TOTAL_EXTRACTED_BYTES - totalExtractedBytes;
+    if (remainingTotal <= 0) break;
+    const maxEntryOut = Math.min(MAX_VIRTUAL_EMBY_SUBTITLE_BYTES, remainingTotal);
+
+    const compressedSlice = zipBytes.subarray(dataStart, dataEnd);
+    let data: Buffer;
+    try {
+      if (method === 0) {
+        if (compressedSlice.byteLength > maxEntryOut) continue;
+        data = Buffer.from(compressedSlice);
+      } else {
+        data = zlib.inflateRawSync(compressedSlice, { maxOutputLength: maxEntryOut });
+      }
+    } catch {
+      continue;
+    }
+
+    totalExtractedBytes += data.byteLength;
+    out.push({ fileName, archivePath: entryPath, data });
+  }
+
+  return out;
+}
+
+// ── SSRF-Guarded External Binary Downloader ──────────────────────────────────
+
+function decodeContentEncodingBounded(
+  body: Buffer,
+  contentEncoding: string | undefined,
+  maxBytes: number,
+): Buffer {
+  const enc = (contentEncoding ?? "").split(",")[0]?.trim().toLowerCase() ?? "";
+  if (!enc || enc === "identity") return body;
+  if (enc === "gzip" || enc === "x-gzip") {
+    return zlib.gunzipSync(body, { maxOutputLength: maxBytes });
+  }
+  if (enc === "deflate") {
+    return zlib.inflateSync(body, { maxOutputLength: maxBytes });
+  }
+  if (enc === "br") {
+    return zlib.brotliDecompressSync(body, { maxOutputLength: maxBytes });
+  }
+  throw new Error(`LOCAL_SUBTITLE_DOWNLOAD_FAILED: unsupported content-encoding ${enc}`);
+}
+
+export async function downloadExternalSubtitleBytes(
+  rawUrl: string,
+  options: { maxBytes: number; timeoutMs?: number },
+): Promise<Buffer> {
+  const errorPrefix = "LOCAL_SUBTITLE_DOWNLOAD_FAILED";
+  const maxBytes = options.maxBytes;
+  const deadlineMs = Date.now() + (options.timeoutMs ?? SUBTITLE_DOWNLOAD_TIMEOUT_MS);
+  const guardedLookup = createGuardedDnsLookup(errorPrefix);
+
+  let currentUrl = assertSafeExternalHttpUrl(rawUrl, errorPrefix);
+
+  for (let hop = 0; hop <= MAX_DOWNLOAD_REDIRECT_HOPS; hop += 1) {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error(`${errorPrefix}: download timed out`);
+    }
+    const parsed = new URL(currentUrl);
+    const transport = parsed.protocol === "https:" ? https : http;
+
+    const response = await new Promise<{
+      status: number;
+      location: string | null;
+      contentEncoding: string | undefined;
+      body: Buffer;
+    }>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        fn();
+      };
+
+      const req = transport.request(
+        parsed,
+        {
+          method: "GET",
+          headers: {
+            "User-Agent": "MediaryScout/1.0",
+            Accept: "*/*",
+            "Accept-Encoding": "gzip, deflate, br",
+          },
+          agent: false,
+          lookup: guardedLookup,
+          timeout: remainingMs,
+        },
+        (res) => {
+          const status = res.statusCode ?? 0;
+          const rawLoc = res.headers["location"];
+          const location = Array.isArray(rawLoc) ? (rawLoc[0] ?? null) : (rawLoc ?? null);
+          const rawEnc = res.headers["content-encoding"];
+          const contentEncoding = Array.isArray(rawEnc) ? rawEnc[0] : rawEnc;
+
+          if (status >= 300 && status < 400 && location) {
+            res.destroy();
+            finish(() => resolve({ status, location, contentEncoding: undefined, body: Buffer.alloc(0) }));
+            return;
+          }
+          if (status !== 200) {
+            res.destroy();
+            finish(() => reject(new Error(`${errorPrefix}: upstream returned HTTP ${status}`)));
+            return;
+          }
+          const declaredLen = Number(res.headers["content-length"] ?? "");
+          if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+            res.destroy();
+            finish(() => reject(new Error(`${errorPrefix}: payload exceeds ${maxBytes} bytes`)));
+            return;
+          }
+
+          const chunks: Buffer[] = [];
+          let total = 0;
+          res.on("data", (chunk: Buffer) => {
+            total += chunk.byteLength;
+            if (total > maxBytes) {
+              res.destroy();
+              finish(() => reject(new Error(`${errorPrefix}: payload exceeds ${maxBytes} bytes`)));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on("end", () => {
+            finish(() =>
+              resolve({
+                status,
+                location: null,
+                contentEncoding,
+                body: Buffer.concat(chunks, total),
+              }),
+            );
+          });
+          res.on("error", (err) => finish(() => reject(err)));
+        },
+      );
+
+      timer = setTimeout(() => {
+        req.destroy(new Error(`${errorPrefix}: download timed out`));
+      }, remainingMs);
+
+      req.on("timeout", () => {
+        req.destroy(new Error(`${errorPrefix}: download timed out`));
+      });
+      req.on("error", (err) => finish(() => reject(err)));
+      req.end();
+    });
+
+    if (response.status >= 300 && response.status < 400 && response.location) {
+      if (hop === MAX_DOWNLOAD_REDIRECT_HOPS) {
+        throw new Error(`${errorPrefix}: too many redirects`);
+      }
+      currentUrl = assertSafeExternalHttpUrl(new URL(response.location, currentUrl).toString(), errorPrefix);
+      continue;
+    }
+
+    return decodeContentEncodingBounded(response.body, response.contentEncoding, maxBytes);
+  }
+
+  throw new Error(`${errorPrefix}: redirect loop exhausted`);
+}
+
+// ── Episode Target Matching ──────────────────────────────────────────────────
+
+const EXPLICIT_SEASON_EPISODE_RE = /(?:^|[\s._\-[\]()【（])S0*(\d{1,2})E0*(\d{1,3})(?=$|[\s._\-[\]()】）vV])/i;
+
+export function resolveSubtitleTargetForFile(input: {
+  fileName: string;
+  mediaType: MediaType;
+  /** Explicit season+episode override (e.g. user picked a specific episode in UI). */
+  targetSeasonNumber?: number;
+  targetEpisodeCode?: string;
+  /** Seasons in scope for automatic package matching (TV/anime). */
+  allowedSeasons?: readonly number[];
+  /** Fallback season when filename carries only an episode number (e.g. `EP03.ass` / `[03].ass`). */
+  defaultSeasonNumber?: number;
+}): { seasonNumber: number; episodeCode: string } | null {
+  if (input.mediaType === "movie") {
+    if (isExtraOrTrailerPath(input.fileName)) return null;
+    return { seasonNumber: 0, episodeCode: "MOVIE" };
+  }
+
+  if (input.targetEpisodeCode && input.targetEpisodeCode !== "auto") {
+    const m = /^S(\d{2,})E(\d{2,})$/i.exec(input.targetEpisodeCode.trim());
+    if (!m) return null;
+    const season = input.targetSeasonNumber ?? Number(m[1]);
+    if (!Number.isInteger(season) || season <= 0) return null;
+    const normalizedCode = `S${String(season).padStart(2, "0")}E${String(Number(m[2])).padStart(2, "0")}`;
+    return { seasonNumber: season, episodeCode: normalizedCode };
+  }
+
+  if (isExtraOrTrailerPath(input.fileName)) return null;
+
+  const allowedSet =
+    input.allowedSeasons && input.allowedSeasons.length > 0 ? new Set(input.allowedSeasons) : null;
+
+  // 1. Explicit SxxEyy in filename works across multi-season packages.
+  const explicit = EXPLICIT_SEASON_EPISODE_RE.exec(input.fileName);
+  if (explicit) {
+    const season = Number(explicit[1]);
+    const episode = Number(explicit[2]);
+    if (season > 0 && episode > 0 && (!allowedSet || allowedSet.has(season))) {
+      return {
+        seasonNumber: season,
+        episodeCode: `S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`,
+      };
+    }
+    return null;
+  }
+
+  // 2. Fallback to single-season episode patterns (`EP01`, `[01]`, `第01集`, `- 01`).
+  const fallbackSeason =
+    input.defaultSeasonNumber ??
+    (input.allowedSeasons && input.allowedSeasons.length === 1 ? input.allowedSeasons[0] : undefined);
+  if (fallbackSeason !== undefined && fallbackSeason > 0) {
+    const code = inferSubtitleEpisodeCode(input.fileName, fallbackSeason);
+    if (code) {
+      return { seasonNumber: fallbackSeason, episodeCode: code };
+    }
+  }
+
+  return null;
+}
+
+// ── Atomic Disk Storage + DB Persistence ─────────────────────────────────────
+
+function accountDirHash(accountId: string): string {
+  return createHash("sha256").update(accountId).digest("hex").slice(0, 12);
+}
+
+export async function saveLocalSubtitleFile(input: {
+  repository: LocalSubtitleStorePort;
+  rootDir?: string;
+  accountId: string;
+  tmdbId: number;
+  mediaType: MediaType;
+  seasonNumber: number;
+  episodeCode: string;
+  fileName: string;
+  rawBytes: Uint8Array;
+  source: LocalSubtitleSource;
+  sourceRef?: string;
+  nowIso?: string;
+}): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }> {
+  if (!input.repository.upsertLocalSubtitle || !input.repository.listLocalSubtitles) {
+    throw new Error("LOCAL_SUBTITLE_UNSUPPORTED_REPO: repository does not implement local_subtitles");
+  }
+  const cleanName = sanitizeSubtitleFileName(input.fileName);
+  if (!cleanName) {
+    throw new Error(`LOCAL_SUBTITLE_INVALID_NAME: unsupported filename ${input.fileName}`);
+  }
+  const spec = getSubtitleFormatSpec(cleanName);
+  if (!spec) {
+    throw new Error(
+      `LOCAL_SUBTITLE_UNSUPPORTED_FORMAT: only .srt/.ass/.ssa/.vtt/.sup subtitles are supported (${cleanName})`,
+    );
+  }
+  const normalized = normalizeSubtitlePayload(input.rawBytes, spec);
+  const sha256 = createHash("sha256").update(normalized).digest("hex");
+
+  const existingForEp = await input.repository.listLocalSubtitles({
+    accountId: input.accountId,
+    tmdbId: input.tmdbId,
+    mediaType: input.mediaType,
+    seasonNumber: input.seasonNumber,
+    episodeCode: input.episodeCode,
+  });
+  const duplicate = existingForEp.find((row) => row.sha256 === sha256);
+  if (duplicate) {
+    return { subtitle: duplicate, deduplicated: true };
+  }
+  if (existingForEp.length >= MAX_LOCAL_SUBTITLES_PER_EPISODE) {
+    throw new Error(
+      `LOCAL_SUBTITLE_LIMIT_REACHED: ${input.episodeCode} already has ${MAX_LOCAL_SUBTITLES_PER_EPISODE} local subtitles`,
+    );
+  }
+
+  const rootDir = input.rootDir ?? resolveLocalSubtitlesRootDir();
+  const id = `lsub_${randomBytes(12).toString("hex")}`;
+  const seasonSeg = input.mediaType === "movie" ? "movie" : `s${String(input.seasonNumber).padStart(2, "0")}`;
+  const storageKey = `${accountDirHash(input.accountId)}/${input.mediaType}_${Math.trunc(input.tmdbId)}/${seasonSeg}/${id}.${spec.ext}`;
+  const destPath = resolveLocalSubtitleFilePath(rootDir, storageKey);
+  const tmpPath = `${destPath}.${randomBytes(4).toString("hex")}.tmp`;
+
+  await mkdir(path.dirname(destPath), { recursive: true });
+  await writeFile(tmpPath, normalized);
+  try {
+    await rename(tmpPath, destPath);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw err;
+  }
+
+  const parsedMeta = parseSubtitleMetadata(cleanName);
+  const record: LocalSubtitle = {
+    id,
+    accountId: input.accountId,
+    tmdbId: Math.trunc(input.tmdbId),
+    mediaType: input.mediaType,
+    seasonNumber: Math.trunc(input.seasonNumber),
+    episodeCode: input.episodeCode,
+    fileName: cleanName,
+    storageKey,
+    ext: spec.ext,
+    codec: spec.codec,
+    language: parsedMeta.language,
+    title: parsedMeta.title,
+    isForced: parsedMeta.isForced,
+    isHearingImpaired: parsedMeta.isHearingImpaired,
+    sizeBytes: normalized.byteLength,
+    sha256,
+    source: input.source,
+    ...(input.sourceRef ? { sourceRef: input.sourceRef } : {}),
+    createdAt: input.nowIso ?? new Date().toISOString(),
+  };
+
+  try {
+    const result = await input.repository.upsertLocalSubtitle(record);
+    if (result.deduplicated) {
+      await unlink(destPath).catch(() => undefined);
+    }
+    return result;
+  } catch (err) {
+    await unlink(destPath).catch(() => undefined);
+    throw err;
+  }
+}
+
+export async function readLocalSubtitleFile(input: {
+  rootDir?: string;
+  storageKey: string;
+}): Promise<Buffer | null> {
+  const rootDir = input.rootDir ?? resolveLocalSubtitlesRootDir();
+  const fullPath = resolveLocalSubtitleFilePath(rootDir, input.storageKey);
+  try {
+    const info = await stat(fullPath);
+    if (!info.isFile() || info.size > MAX_VIRTUAL_EMBY_SUBTITLE_BYTES) {
+      return null;
+    }
+    return await readFile(fullPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function deleteLocalSubtitleFileAndRecord(input: {
+  repository: LocalSubtitleStorePort;
+  accountId: string;
+  id: string;
+  rootDir?: string;
+}): Promise<LocalSubtitle | null> {
+  if (!input.repository.deleteLocalSubtitle) {
+    throw new Error("LOCAL_SUBTITLE_UNSUPPORTED_REPO: repository does not implement deleteLocalSubtitle");
+  }
+  const deleted = await input.repository.deleteLocalSubtitle({
+    accountId: input.accountId,
+    id: input.id,
+  });
+  if (!deleted) return null;
+  const rootDir = input.rootDir ?? resolveLocalSubtitlesRootDir();
+  try {
+    const fullPath = resolveLocalSubtitleFilePath(rootDir, deleted.storageKey);
+    await unlink(fullPath).catch(() => undefined);
+  } catch {
+    // Ignore invalid legacy key on delete; DB row is already gone.
+  }
+  return deleted;
+}
+
+// ── High-Level Ingestion (assrt packages + manual uploads) ───────────────────
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const runners = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      results[idx] = await worker(items[idx]!);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+function isZipFilename(name: string): boolean {
+  return /\.zip$/i.test(name.trim());
+}
+
+/**
+ * Download an assrt.net subtitle package (direct subtitle files OR whole-package `.zip`),
+ * normalize encodings to UTF-8, match episodes, and persist to local volume + DB.
+ */
+export async function ingestAssrtSubtitlePackage(input: {
+  repository: LocalSubtitleStorePort;
+  accountId: string;
+  tmdbId: number;
+  mediaType: MediaType;
+  candidateId: number;
+  files: readonly AssrtSubtitleFile[];
+  allowedSeasons?: readonly number[];
+  defaultSeasonNumber?: number;
+  targetSeasonNumber?: number;
+  targetEpisodeCode?: string;
+  rootDir?: string;
+  fetchBinary?: SubtitleBinaryFetcher;
+}): Promise<LocalSubtitleLandResult> {
+  const fetcher: SubtitleBinaryFetcher =
+    input.fetchBinary ?? ((url, opts) => downloadExternalSubtitleBytes(url, opts));
+
+  const directEntries = input.files.filter((file) => {
+    const clean = sanitizeSubtitleFileName(file.filename);
+    return clean !== null && getSubtitleFormatSpec(clean) !== null;
+  });
+  const zipEntries = input.files.filter((file) => isZipFilename(file.filename));
+
+  const payloads: Array<{ fileName: string; data: Buffer }> = [];
+  let downloadErrors = 0;
+  let lastError: string | undefined;
+
+  if (directEntries.length > 0) {
+    // Filter BEFORE downloading when TV/anime episode matching already excludes irrelevant files
+    // (saves bandwidth & assrt rate limits on multi-season or mixed archives).
+    const targeted = directEntries.filter((file) => {
+      const clean = sanitizeSubtitleFileName(file.filename);
+      if (!clean) return false;
+      return (
+        resolveSubtitleTargetForFile({
+          fileName: clean,
+          mediaType: input.mediaType,
+          ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
+          ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
+          ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
+          ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
+        }) !== null
+      );
+    });
+
+    if (targeted.length === 0) {
+      return {
+        status: "failed",
+        landedCount: 0,
+        deduplicatedCount: 0,
+        skippedCount: directEntries.length,
+        landedFilenames: [],
+        episodes: [],
+        savedSubtitles: [],
+        error: "该字幕包内没有匹配当前作品/剧集的字幕文件，请换一个候选或手动指定集数导入。",
+      };
+    }
+
+    const capped = targeted.slice(0, MAX_ZIP_SUBTITLE_FILES);
+    const downloaded = await mapWithConcurrency(capped, DOWNLOAD_CONCURRENCY, async (file) => {
+      try {
+        const data = await fetcher(file.url, {
+          maxBytes: MAX_VIRTUAL_EMBY_SUBTITLE_BYTES,
+          timeoutMs: SUBTITLE_DOWNLOAD_TIMEOUT_MS,
+        });
+        return { ok: true as const, fileName: file.filename, data };
+      } catch (err) {
+        return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+    for (const item of downloaded) {
+      if (item.ok) {
+        payloads.push({ fileName: item.fileName, data: item.data });
+      } else {
+        downloadErrors += 1;
+        lastError = item.error;
+      }
+    }
+  } else if (zipEntries.length > 0) {
+    try {
+      const zipBytes = await fetcher(zipEntries[0]!.url, {
+        maxBytes: MAX_SUBTITLE_ARCHIVE_BYTES,
+        timeoutMs: SUBTITLE_DOWNLOAD_TIMEOUT_MS,
+      });
+      const extracted = extractSubtitlesFromZip(zipBytes);
+      for (const entry of extracted) {
+        payloads.push({ fileName: entry.fileName, data: entry.data });
+      }
+    } catch (err) {
+      return {
+        status: "failed",
+        landedCount: 0,
+        deduplicatedCount: 0,
+        skippedCount: 0,
+        landedFilenames: [],
+        episodes: [],
+        savedSubtitles: [],
+        error: `字幕压缩包下载或解压失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  } else {
+    return {
+      status: "failed",
+      landedCount: 0,
+      deduplicatedCount: 0,
+      skippedCount: input.files.length,
+      landedFilenames: [],
+      episodes: [],
+      savedSubtitles: [],
+      error: "该字幕包没有可用的字幕文件（仅支持 .srt/.ass/.ssa/.vtt/.sup 及 .zip 压缩包；rar/7z 暂不支持自动解压）。",
+    };
+  }
+
+  return persistSubtitlePayloads({
+    repository: input.repository,
+    accountId: input.accountId,
+    tmdbId: input.tmdbId,
+    mediaType: input.mediaType,
+    payloads,
+    source: "assrt",
+    sourceRef: `assrt:${input.candidateId}`,
+    ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
+    ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
+    ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
+    ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
+    ...(input.rootDir !== undefined ? { rootDir: input.rootDir } : {}),
+    ...(downloadErrors > 0 && lastError ? { fallbackError: lastError } : {}),
+  });
+}
+
+/**
+ * Ingest a user-uploaded subtitle file (`.srt`/`.ass`/`.ssa`/`.vtt`/`.sup`) OR a
+ * `.zip` bundle of subtitles directly into local persistent storage.
+ */
+export async function ingestUploadedSubtitlePayload(input: {
+  repository: LocalSubtitleStorePort;
+  accountId: string;
+  tmdbId: number;
+  mediaType: MediaType;
+  fileName: string;
+  data: Buffer;
+  allowedSeasons?: readonly number[];
+  defaultSeasonNumber?: number;
+  targetSeasonNumber?: number;
+  targetEpisodeCode?: string;
+  rootDir?: string;
+}): Promise<LocalSubtitleLandResult> {
+  const payloads: Array<{ fileName: string; data: Buffer }> = [];
+  if (isZipFilename(input.fileName)) {
+    const extracted = extractSubtitlesFromZip(input.data);
+    for (const entry of extracted) {
+      payloads.push({ fileName: entry.fileName, data: entry.data });
+    }
+    if (payloads.length === 0) {
+      return {
+        status: "failed",
+        landedCount: 0,
+        deduplicatedCount: 0,
+        skippedCount: 0,
+        landedFilenames: [],
+        episodes: [],
+        savedSubtitles: [],
+        error: "ZIP 压缩包内未找到有效的字幕文件（支持 .srt/.ass/.ssa/.vtt/.sup）。",
+      };
+    }
+  } else {
+    const clean = sanitizeSubtitleFileName(input.fileName);
+    if (!clean || !getSubtitleFormatSpec(clean)) {
+      return {
+        status: "failed",
+        landedCount: 0,
+        deduplicatedCount: 0,
+        skippedCount: 1,
+        landedFilenames: [],
+        episodes: [],
+        savedSubtitles: [],
+        error: "不支持的字幕格式（支持 .srt / .ass / .ssa / .vtt / .sup 或 .zip 字幕包）。",
+      };
+    }
+    payloads.push({ fileName: clean, data: input.data });
+  }
+
+  return persistSubtitlePayloads({
+    repository: input.repository,
+    accountId: input.accountId,
+    tmdbId: input.tmdbId,
+    mediaType: input.mediaType,
+    payloads,
+    source: "upload",
+    ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
+    ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
+    ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
+    ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
+    ...(input.rootDir !== undefined ? { rootDir: input.rootDir } : {}),
+  });
+}
+
+async function persistSubtitlePayloads(input: {
+  repository: LocalSubtitleStorePort;
+  accountId: string;
+  tmdbId: number;
+  mediaType: MediaType;
+  payloads: ReadonlyArray<{ fileName: string; data: Buffer }>;
+  source: LocalSubtitleSource;
+  sourceRef?: string;
+  allowedSeasons?: readonly number[];
+  defaultSeasonNumber?: number;
+  targetSeasonNumber?: number;
+  targetEpisodeCode?: string;
+  rootDir?: string;
+  fallbackError?: string;
+}): Promise<LocalSubtitleLandResult> {
+  const savedSubtitles: LocalSubtitle[] = [];
+  const landedFilenames: string[] = [];
+  const episodeSet = new Set<string>();
+  let deduplicatedCount = 0;
+  let skippedCount = 0;
+  let lastError = input.fallbackError;
+
+  for (const item of input.payloads) {
+    const clean = sanitizeSubtitleFileName(item.fileName);
+    if (!clean) {
+      skippedCount += 1;
+      continue;
+    }
+    const target = resolveSubtitleTargetForFile({
+      fileName: clean,
+      mediaType: input.mediaType,
+      ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
+      ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
+      ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
+      ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
+    });
+    if (!target) {
+      skippedCount += 1;
+      continue;
+    }
+    try {
+      const saved = await saveLocalSubtitleFile({
+        repository: input.repository,
+        ...(input.rootDir !== undefined ? { rootDir: input.rootDir } : {}),
+        accountId: input.accountId,
+        tmdbId: input.tmdbId,
+        mediaType: input.mediaType,
+        seasonNumber: target.seasonNumber,
+        episodeCode: target.episodeCode,
+        fileName: clean,
+        rawBytes: item.data,
+        source: input.source,
+        ...(input.sourceRef ? { sourceRef: input.sourceRef } : {}),
+      });
+      savedSubtitles.push(saved.subtitle);
+      landedFilenames.push(saved.subtitle.fileName);
+      episodeSet.add(saved.subtitle.episodeCode);
+      if (saved.deduplicated) deduplicatedCount += 1;
+    } catch (err) {
+      skippedCount += 1;
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  const succeeded = savedSubtitles.length > 0;
+  return {
+    status: succeeded ? "succeeded" : "failed",
+    landedCount: savedSubtitles.length,
+    deduplicatedCount,
+    skippedCount,
+    landedFilenames,
+    episodes: [...episodeSet].sort(),
+    savedSubtitles,
+    ...(!succeeded ? { error: lastError ?? "未能保存任何匹配的字幕文件。" } : {}),
+  };
+}
+
+/** Build the acquisition-agent subtitle landing port backed by local persistent volume + DB. */
+export function createLocalSubtitleLandingPort(input: {
+  repository: LocalSubtitleStorePort;
+  accountId: string;
+  tmdbId: number;
+  mediaType: MediaType;
+  allowedSeasons?: readonly number[];
+  defaultSeasonNumber?: number;
+  rootDir?: string;
+  fetchBinary?: SubtitleBinaryFetcher;
+}): LocalSubtitleLandingPort {
+  return {
+    landAssrtFiles: ({ candidateId, files }) =>
+      ingestAssrtSubtitlePackage({
+        repository: input.repository,
+        accountId: input.accountId,
+        tmdbId: input.tmdbId,
+        mediaType: input.mediaType,
+        candidateId,
+        files,
+        ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
+        ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
+        ...(input.rootDir !== undefined ? { rootDir: input.rootDir } : {}),
+        ...(input.fetchBinary !== undefined ? { fetchBinary: input.fetchBinary } : {}),
+      }),
+  };
+}

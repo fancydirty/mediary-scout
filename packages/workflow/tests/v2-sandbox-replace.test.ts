@@ -1368,15 +1368,11 @@ describe("TaskSandbox — replace (movie: the movie dir is also staging)", () =>
     return { sandbox, storage, movieDir, old, results };
   }
 
-  it("the old film cannot be moved, renamed or deleted even though it sits in staging", async () => {
+  it("the old film cannot be moved or deleted even though it sits in staging", async () => {
     const { sandbox, old } = await movieSetup();
     const video = old.find((f) => f.isVideo)!;
-    const sub = old.find((f) => f.isSubtitle)!;
     await expect(sandbox.moveToSeason({ moves: [{ fileIds: [video.id] }] })).rejects.toThrow(/PROTECTED/);
     await expect(sandbox.deleteFiles({ directory: "staging", fileIds: [video.id] })).rejects.toThrow(/PROTECTED/);
-    const renamed = await sandbox.renameSubtitle({ renames: [{ fileId: sub.id, newName: "Other.srt" }] });
-    expect(renamed.renamed).toEqual([]);
-    expect(renamed.errors?.[0]?.error).toMatch(/PROTECTED/);
   });
 
   it("flattenMovie lifts the new film out of its wrapper but leaves every old file where it was", async () => {

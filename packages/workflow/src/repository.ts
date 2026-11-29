@@ -12,6 +12,7 @@ import {
   type EpisodeCopy,
   type EpisodeCopyFileStatus,
   type EpisodeState,
+  type LocalSubtitle,
   type MediaTitle,
   type MediaType,
   type NotificationEvent,
@@ -532,6 +533,20 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     accountId: string,
     filter?: { tmdbId?: number; mediaType?: MediaType },
   ): Promise<PlaybackProgress[]>;
+  /** Persist a local-volume external subtitle row, deduplicated by `(accountId, tmdbId, mediaType, seasonNumber, episodeCode, sha256)`. */
+  upsertLocalSubtitle?(entry: LocalSubtitle): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }>;
+  /** List local-volume subtitles for an account + title, optionally narrowed to season and/or episode. */
+  listLocalSubtitles?(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber?: number;
+    episodeCode?: string;
+  }): Promise<LocalSubtitle[]>;
+  /** Fetch one local subtitle row owned by `accountId`. */
+  getLocalSubtitleById?(input: { accountId: string; id: string }): Promise<LocalSubtitle | null>;
+  /** Delete one local subtitle row owned by `accountId` and return the deleted row (for disk unlink), or null if absent. */
+  deleteLocalSubtitle?(input: { accountId: string; id: string }): Promise<LocalSubtitle | null>;
   // recordDeadLink + listDeadLinkKeys come from DeadLinkStore.
 }
 
@@ -561,6 +576,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   private readonly driveSpaceCache = new Map<string, DriveSpaceCacheEntry>();
   private readonly episodeCopies = new Map<string, EpisodeCopy>();
   private readonly playbackProgress = new Map<string, PlaybackProgress>();
+  private readonly localSubtitles = new Map<string, LocalSubtitle>();
 
   async getSetting(key: string): Promise<string | null> {
     return this.settings.get(key) ?? null;
@@ -1068,6 +1084,72 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       })
       .sort((a, b) => b.lastPlayedAt.localeCompare(a.lastPlayedAt))
       .map((entry) => ({ ...entry }));
+  }
+
+  async upsertLocalSubtitle(entry: LocalSubtitle): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }> {
+    const tmdbId = Math.trunc(entry.tmdbId);
+    const seasonNumber = Math.trunc(entry.seasonNumber);
+    for (const existing of this.localSubtitles.values()) {
+      if (
+        existing.accountId === entry.accountId &&
+        existing.tmdbId === tmdbId &&
+        existing.mediaType === entry.mediaType &&
+        existing.seasonNumber === seasonNumber &&
+        existing.episodeCode === entry.episodeCode &&
+        existing.sha256 === entry.sha256
+      ) {
+        return { subtitle: { ...existing }, deduplicated: true };
+      }
+    }
+    const stored: LocalSubtitle = {
+      ...entry,
+      tmdbId,
+      seasonNumber,
+      sizeBytes: Math.max(0, Math.trunc(entry.sizeBytes)),
+    };
+    this.localSubtitles.set(stored.id, stored);
+    return { subtitle: { ...stored }, deduplicated: false };
+  }
+
+  async listLocalSubtitles(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber?: number;
+    episodeCode?: string;
+  }): Promise<LocalSubtitle[]> {
+    const tmdbId = Math.trunc(input.tmdbId);
+    const seasonFilter = input.seasonNumber === undefined ? undefined : Math.trunc(input.seasonNumber);
+    return [...this.localSubtitles.values()]
+      .filter((row) => {
+        if (row.accountId !== input.accountId) return false;
+        if (row.tmdbId !== tmdbId) return false;
+        if (row.mediaType !== input.mediaType) return false;
+        if (seasonFilter !== undefined && row.seasonNumber !== seasonFilter) return false;
+        if (input.episodeCode !== undefined && row.episodeCode !== input.episodeCode) return false;
+        return true;
+      })
+      .sort(
+        (a, b) =>
+          a.seasonNumber - b.seasonNumber ||
+          compareEpisodeCodes(a.episodeCode, b.episodeCode) ||
+          a.createdAt.localeCompare(b.createdAt) ||
+          a.id.localeCompare(b.id),
+      )
+      .map((row) => ({ ...row }));
+  }
+
+  async getLocalSubtitleById(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
+    const found = this.localSubtitles.get(input.id);
+    if (!found || found.accountId !== input.accountId) return null;
+    return { ...found };
+  }
+
+  async deleteLocalSubtitle(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
+    const found = this.localSubtitles.get(input.id);
+    if (!found || found.accountId !== input.accountId) return null;
+    this.localSubtitles.delete(input.id);
+    return { ...found };
   }
 
   async obtainedEpisodesForSeason(

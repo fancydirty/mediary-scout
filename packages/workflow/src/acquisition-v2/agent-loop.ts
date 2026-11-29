@@ -324,24 +324,10 @@ export function buildSandboxToolSet(
     };
     tools["transferSubtitle"] = {
       description:
-        "Land a chosen assrt subtitle package's files into staging. Pass the candidateId from viewSubtitleSnapshot. The system resolves the package's filelist (per-episode .ass/.srt with SxxExx filenames) and lands them ALL in ONE batch via the drive's offline-task path (one call regardless of package size — do not split a package into multiple transferSubtitle calls). Returns the filenames that landed. Then RENAME each landed subtitle to match its video (same prefix, different extension) — subtitles are the ONLY files you may rename (a documented exception to the keep-original-name rule) so the scraper auto-loads them. Subtitle miss/empty filelist is a SOFT fail — it does NOT block video coverage; just proceed without subtitles.",
+        "Download a chosen assrt subtitle package (single files OR whole-package .zip) directly into the server's local persistent subtitle volume, auto-normalized to UTF-8 and auto-matched to this title/episodes for Virtual Emby playback. Works identically across all 6 cloud drives with ZERO cloud API calls and ZERO staging files — no renaming or moving needed. Pass candidateId from viewSubtitleSnapshot. Returns { status, landedCount, episodes, landedFilenames }. Subtitle miss/empty/unsupported rar is a SOFT fail — never blocks video coverage.",
       inputSchema: z.object({ candidateId: z.number().int().positive() }),
       execute: (args: { candidateId: number }) =>
         asEvidence(() => sandbox.transferSubtitle({ candidateId: args.candidateId })),
-    };
-  }
-  // Recovery has no assrt token, so `options.subtitle` is unset, but a leftover
-  // subtitle often does not share its video's name. Rename needs only the staging
-  // listing — no subtitle snapshot.
-  if (recover || options.subtitle) {
-    tools["renameSubtitle"] = {
-      description:
-        "Rename landed subtitle files to match their videos, in ONE BATCH: decide EVERY subtitle↔episode pairing first (fileIds from inspectStaging), then submit them all as renames:[{fileId,newName},…] — same filename prefix as each episode's video, keep the subtitle extension (video Show.S02E01.mkv → subtitle Show.S02E01.ass; 简/繁 variants keep their .sc/.tc infix). NEVER rename one file per call — at 77 episodes that collapses; the batch is one call regardless of count. Subtitles are the ONLY files you may rename (the documented exception) so the scraper auto-loads them. Per-item guard violations come back in `errors` without aborting the rest. Then move each subtitle into its season with its video via moveToSeason.",
-      inputSchema: z.object({
-        renames: z.array(z.object({ fileId: z.string(), newName: z.string() })).min(1),
-      }),
-      execute: (args: { renames: Array<{ fileId: string; newName: string }> }) =>
-        asEvidence(() => sandbox.renameSubtitle(args)),
     };
   }
   const toolSet = tools as ToolSet;
@@ -482,7 +468,6 @@ export async function runAcquisitionAgent(
         "moveToSeason",
         "deleteFiles",
         "flattenMovie",
-        "renameSubtitle",
         "markObtained",
         "finish",
         "reportNoCoverage",

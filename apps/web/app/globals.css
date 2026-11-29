@@ -5998,3 +5998,217 @@ select.setting-control {
 .episode-cell.missing-on-drive span {
   color: var(--warning);
 }
+
+/* Local persistent-volume external subtitles panel (show detail page) */
+.hub-subtitles {
+  position: relative;
+  z-index: 1;
+  margin: 12px 32px 8px;
+  padding: 12px 16px;
+  border-radius: var(--radius-card);
+  background: var(--bg-surface);
+}
+@media (max-width: 860px) {
+  .hub-subtitles {
+    margin: 12px 16px 8px;
+  }
+}
+.local-subtitles-panel > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.local-subtitles-panel > summary::-webkit-details-marker {
+  display: none;
+}
+.local-subtitles-panel > summary::after {
+  content: "▸";
+  margin-left: auto;
+  color: var(--text-faint);
+}
+.local-subtitles-panel[open] > summary::after {
+  content: "▾";
+}
+.local-subtitles-icon {
+  color: var(--accent);
+  flex: none;
+}
+.local-subtitles-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+.local-subtitles-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.local-subtitles-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.local-subtitles-target select {
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: 12px;
+}
+.local-subtitles-upload-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.local-subtitles-search {
+  display: flex;
+  gap: 8px;
+}
+.local-subtitles-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: 12.5px;
+}
+.local-subtitles-search button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  font-size: 12px;
+}
+.local-subtitles-hint,
+.local-subtitles-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.local-subtitles-hint a {
+  color: var(--accent);
+}
+.local-subtitles-notice {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+.local-subtitles-notice.is-ok {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--text);
+}
+.local-subtitles-notice.is-error {
+  background: color-mix(in srgb, var(--danger, #e5534b) 14%, transparent);
+  color: var(--danger, #ff8078);
+}
+.local-subtitles-candidate-list,
+.local-subtitles-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.local-subtitles-candidate,
+.local-subtitle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 8px;
+  border-radius: 6px;
+}
+.local-subtitles-candidate + .local-subtitles-candidate,
+.local-subtitle-row + .local-subtitle-row {
+  border-top: 1px solid var(--divider);
+}
+.local-subtitles-candidate:hover,
+.local-subtitle-row:hover {
+  background: var(--bg-raised);
+}
+.local-subtitles-candidate-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.local-subtitles-candidate-title {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.local-subtitles-candidate-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.local-subtitles-import-btn {
+  flex: none;
+  font-size: 12px;
+}
+.local-subtitle-row-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.local-subtitles-ep {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-raised);
+  color: var(--text);
+}
+.local-subtitles-pill {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text);
+}
+.local-subtitles-ext {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.local-subtitle-filename {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 380px;
+}
+.local-subtitle-meta {
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.local-subtitle-delete {
+  border: none;
+  background: transparent;
+  color: var(--text-faint);
+  padding: 4px;
+  border-radius: 5px;
+  cursor: pointer;
+  flex: none;
+}
+.local-subtitle-delete:hover {
+  color: var(--danger, #ff8078);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}

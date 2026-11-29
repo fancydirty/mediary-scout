@@ -171,7 +171,8 @@ describe("budgetReflectionNudge (115 call-budget soft warning)", () => {
 
   it("reminder tells the agent transfers get refused mechanically inside the reserve (so a refusal reads as 'wrap up', not 'retry')", () => {
     expect(BUDGET_REMINDER).toMatch(/保留额/);
-    expect(BUDGET_REMINDER).toContain("transferSubtitle");
+    expect(BUDGET_REMINDER).toContain("transferCandidate");
+    expect(BUDGET_REMINDER).toContain("transferUntilLanded");
   });
 });
 

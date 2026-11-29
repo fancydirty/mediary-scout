@@ -279,9 +279,6 @@ async function aliasedSandbox(options: {
     async removeDirectory() {
       return { removed: [] };
     },
-    async transferSubtitleUrls() {
-      return [];
-    },
   };
   const sandbox = new TaskSandbox({
     provider: new FakeResourceProviderV2({
@@ -325,9 +322,6 @@ async function emptySuccessSandbox(kind: "tv" | "movie"): Promise<{ sandbox: Tas
     },
     async removeDirectory() {
       return { removed: [] };
-    },
-    async transferSubtitleUrls() {
-      return [];
     },
   };
   const provider = new FakeResourceProviderV2({

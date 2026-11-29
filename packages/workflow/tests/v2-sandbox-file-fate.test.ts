@@ -230,9 +230,6 @@ async function flattenFateSandbox(removed: string[]): Promise<TaskSandbox> {
     async removeDirectory() {
       return { removed: [...removed] };
     },
-    async transferSubtitleUrls() {
-      return [];
-    },
   };
   const sandbox = new TaskSandbox({
     provider: new FakeResourceProviderV2({ results: { film: [{ id: "film", title: "Film" }] } }),
@@ -277,9 +274,6 @@ async function flattenMoveSandbox(options: {
       options.onRemove(input.directoryId);
       return { removed: [input.directoryId] };
     },
-    async transferSubtitleUrls() {
-      return [];
-    },
   };
   const sandbox = new TaskSandbox({
     provider: new FakeResourceProviderV2({ results: { film: [{ id: "film", title: "Film" }] } }),
@@ -322,9 +316,6 @@ async function moveFateSandbox(moved: string[]): Promise<TaskSandbox> {
     },
     async removeDirectory() {
       return { removed: [] };
-    },
-    async transferSubtitleUrls() {
-      return [];
     },
   };
   const sandbox = new TaskSandbox({

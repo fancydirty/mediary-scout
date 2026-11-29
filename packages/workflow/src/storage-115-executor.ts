@@ -17,22 +17,6 @@ import type { DriveDownloadLink, StorageExecutor, UnparsedVideoFile } from "./po
  */
 const MAX_RECURSIVE_COLLECT_DEPTH = 6;
 
-/**
- * Depth of the subtitle landing poll. A 115 http offline task saves a single
- * file DIRECTLY under the target directory — no wrapper dir (wrappers are a
- * torrent thing). Read-dir evidence 2026-09-20 (LIAR GAME staging
- * 3522136304546481686): every landed `Liar_Game_epNN.*.srt` had the staging dir
- * itself as parent, the video packs were the only subdirectories. Depth 1 makes
- * each poll exactly ONE listItems call no matter how many packs sit in staging
- * (depth 2 cost 1 + #packs per poll — 4 calls/poll in that run).
- */
-const SUBTITLE_LANDING_DEPTH = 1;
-
-/** Consecutive addOfflineTask rejections after which the rest of a subtitle
- *  package is not submitted: a dead assrt mirror or a 115 quota refusal rejects
- *  every file the same way — no point paying a call per file to learn it. */
-const SUBTITLE_MAX_CONSECUTIVE_REJECTIONS = 3;
-
 const DEFAULT_VIDEO_EXTENSIONS = [
   ".mp4",
   ".mkv",
@@ -161,20 +145,6 @@ export interface Storage115ExecutorOptions {
   offlineMaterializeAttempts?: number;
   /** Delay between offline-task materialization checks (ms). */
   offlineMaterializePollMs?: number;
-  /** Subtitle-landing window (transferSubtitleUrls). Separate from the video
-   *  window: that one only confirms a 秒传 cache hit (~8s), while a subtitle is
-   *  a REAL server-side HTTP fetch whose queue latency varies — live e2e
-   *  (2026-07-02, The Matrix) measured landings at ~20s and ~60s.
-   *  Timing semantics: the first poll is immediate; sleeps happen only BETWEEN
-   *  polls, so the effective wait ≈ (attempts - 1) × pollMs plus listTree time
-   *  (defaults 8 & 6000ms → ~42s of sleeps). It is the batch's IDLE patience:
-   *  polling stops after this many consecutive rounds that land nothing, and the
-   *  poll loop is capped at attempts + N rounds for the WHOLE package (N = files),
-   *  not per file. Total 115 calls for a package ≤ 2N + attempts + 4 (scope check
-   *  1 + before-snapshot 1 + N submissions + at most attempts + N poll listings +
-   *  cancel 2) — see transferSubtitleUrls. */
-  subtitleMaterializeAttempts?: number;
-  subtitleMaterializePollMs?: number;
   /** Injectable sleep (tests pass a fast/no-op). */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -188,8 +158,6 @@ export interface ProtectedStorage115ExecutorOptions {
   videoExtensions?: string[];
   offlineMaterializeAttempts?: number;
   offlineMaterializePollMs?: number;
-  subtitleMaterializeAttempts?: number;
-  subtitleMaterializePollMs?: number;
   sleep?: (ms: number) => Promise<void>;
 }
 
@@ -473,8 +441,6 @@ export class Storage115Executor implements StorageExecutor {
   private readonly apiGuard: Pan115ApiGuard;
   private readonly offlineMaterializeAttempts: number;
   private readonly offlineMaterializePollMs: number;
-  private readonly subtitleMaterializeAttempts: number;
-  private readonly subtitleMaterializePollMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
   private nextTransferNumber = 1;
 
@@ -496,16 +462,6 @@ export class Storage115Executor implements StorageExecutor {
     // span, 115 has no cached copy and the caller switches candidates.
     this.offlineMaterializeAttempts = options.offlineMaterializeAttempts ?? 4;
     this.offlineMaterializePollMs = options.offlineMaterializePollMs ?? 2000;
-    // Subtitles are NOT 秒传 confirmations — they are real server-side HTTP
-    // fetches with queue latency. Live e2e (The Matrix, 2026-07-02) measured
-    // one landing at ~20s and one at ~60s (the 8s video window mis-judged it
-    // no_target_change and the file dropped in late). 8 attempts sleep only
-    // BETWEEN polls (7 gaps × 6s ≈ 42s + listing time). This is IDLE patience,
-    // not a per-file count: the batch stops after this many consecutive poll
-    // rounds that land nothing new, and each round is ONE depth-1 listTree
-    // (see SUBTITLE_LANDING_DEPTH) shared by the whole package.
-    this.subtitleMaterializeAttempts = options.subtitleMaterializeAttempts ?? 8;
-    this.subtitleMaterializePollMs = options.subtitleMaterializePollMs ?? 6000;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
@@ -694,288 +650,6 @@ export class Storage115Executor implements StorageExecutor {
     };
     this.nextTransferNumber += 1;
     return attempt;
-  }
-
-  /** Subtitle direct-link landing, single file — delegates to the batch so there
-   *  is exactly one landing algorithm (the capability gate probes THIS method). */
-  async transferSubtitleUrl(input: {
-    url: string;
-    filename: string;
-    directoryId: string;
-    workflowRunId: string;
-  }): Promise<TransferAttempt> {
-    const [attempt] = await this.transferSubtitleUrls({
-      files: [{ url: input.url, filename: input.filename }],
-      directoryId: input.directoryId,
-      workflowRunId: input.workflowRunId,
-    });
-    return attempt!;
-  }
-
-  /** Subtitle direct-link landing for a WHOLE package: submit every http url as a
-   *  115 offline task (lixianssp add_task_url accepts http/https/ftp/magnet/ed2k),
-   *  then confirm landings by FILE NAME with one depth-1 listing per poll round for
-   *  all of them (NOT listVideoFiles — subtitle extensions are invisible there).
-   *  Cost for N files and p poll rounds: ≤ 1 (write-scope) + 1 (before) + N + p + 2
-   *  (cancel), p ≤ subtitleMaterializeAttempts + N. The per-file predecessor paid
-   *  the scope check, the snapshot and the whole poll window PER FILE — 20–31
-   *  calls each, 260 for the 22-file LIAR GAME package (run d98dc4ca, 2026-09-20). */
-  async transferSubtitleUrls(input: {
-    files: Array<{ url: string; filename: string }>;
-    directoryId: string;
-    workflowRunId: string;
-  }): Promise<TransferAttempt[]> {
-    // One attempt number per input file, allocated up front in input order from the
-    // SHARED transfer counter (video transfers advance it too) — the same "one
-    // number per file, consumed unconditionally" invariant as transfer(), so a
-    // guard-rejected or failed file burns a slot and ids never collide.
-    const firstNumber = this.nextTransferNumber;
-    this.nextTransferNumber += input.files.length;
-    const attempts: TransferAttempt[] = input.files.map((file, index) => ({
-      id: `${input.workflowRunId}_subtitle_${firstNumber + index}`,
-      workflowRunId: input.workflowRunId,
-      candidateId: `subtitle:${file.filename}`,
-      status: "failed",
-      providerMessage: "",
-      materializedFileIds: [],
-    }));
-
-    // Boundary validation (zero API calls): filenames come from an EXTERNAL provider
-    // (assrt). A path-y name would pollute the candidateId and make the basename
-    // match ambiguous; a duplicate basename could never be told apart from its twin
-    // once both land. Soft failures — the sandbox counts them like any other landing
-    // failure. The raw filename stays OUT of an invalid id.
-    const packageNames = new Set<string>();
-    const pending = new Map<number, { url: string; filename: string }>();
-    input.files.forEach((file, index) => {
-      const attempt = attempts[index]!;
-      if (/[\\/]/.test(file.filename)) {
-        attempt.candidateId = `subtitle:invalid_name_${firstNumber + index}`;
-        attempt.providerMessage =
-          "SUBTITLE_INVALID_FILENAME: filename must be a bare name without path separators (路径分隔符)";
-        return;
-      }
-      if (packageNames.has(file.filename)) {
-        attempt.providerMessage = "SUBTITLE_DUPLICATE_FILENAME: a same-named file is already in this package";
-        return;
-      }
-      packageNames.add(file.filename);
-      pending.set(index, file);
-    });
-    if (pending.size === 0) {
-      return attempts;
-    }
-
-    // Pre-flight: a package we cannot land BEFORE the transfer line must not be
-    // started at all — half-submitting it would leave tasks we can't wait for, and a
-    // reserve-triggered stop mid-submission would leave callsSpent exactly AT the
-    // line, starving the landing poll of even one listing (the files would then be
-    // reported as misses and their tasks cancelled). Cost estimate = write-scope
-    // check (≤1) + before snapshot (1) + one submission per file + the minimum poll
-    // patience (subtitleMaterializeAttempts rounds), all counted against the
-    // TRANSFER budget so landing polls never eat the wrap-up reserve. Zero calls
-    // spent on a refusal; the agent reads the reason as tool output and moves on
-    // without subtitles (a soft goal).
-    const needed = 1 + 1 + pending.size + this.subtitleMaterializeAttempts;
-    const room = Math.max(0, this.apiGuard.transferCallBudget() - this.apiGuard.callsSpent());
-    if (needed > room) {
-      const reason =
-        `SUBTITLE_BUDGET_INSUFFICIENT: a ${pending.size}-file subtitle package needs ~${needed} 115 calls ` +
-        `(scope check + snapshot + ${pending.size} submissions + ${this.subtitleMaterializeAttempts} landing polls) ` +
-        `but only ${room} remain before the wrap-up reserve ` +
-        `(${this.apiGuard.callsSpent()} of ${this.apiGuard.transferCallBudget()} transfer-budget calls spent) — ` +
-        `skip subtitles and wrap up`;
-      for (const index of pending.keys()) {
-        attempts[index]!.providerMessage = reason;
-      }
-      return attempts;
-    }
-
-    const safeDirectoryId = await this.assertWithinWriteScope(input.directoryId, "transfer subtitle");
-    const basenameOf = (path: string): string => path.split("/").pop() ?? path;
-    // BEFORE snapshot — one listing for the whole package. Only a same-named file
-    // that APPEARS after submission counts: claiming a pre-existing leftover (an
-    // earlier attempt's file with the same name) would report success for a
-    // transfer that landed nothing.
-    // HAZARD (pre-existing, inherited from the per-file path): 115 never overwrites.
-    // If such a leftover IS there, the new copy lands as "name (1).srt", which no
-    // longer matches by basename — the file is reported as a miss and its finished
-    // task is cancelled, leaving a stray copy in staging for discardStaging to sweep.
-    const beforeTree = await this.listTree({ directoryId: safeDirectoryId, maxDepth: SUBTITLE_LANDING_DEPTH });
-    const beforeNames = new Set(beforeTree.map((file) => basenameOf(file.path)));
-    const beforeIds = new Set(
-      beforeTree.filter((file) => packageNames.has(basenameOf(file.path))).map((file) => file.providerFileId),
-    );
-    // A later renewal chunk may contain the same basename as an earlier chunk.
-    // 115 never overwrites and would create an unclaimable `name (1).ext`; reject
-    // it before submitting a second task. Pan123 handles its own numbered landing
-    // names, so this guard stays in the 115 adapter where the invariant applies.
-    for (const [index, file] of pending) {
-      if (beforeNames.has(file.filename)) {
-        attempts[index]!.providerMessage =
-          "SUBTITLE_DUPLICATE_FILENAME: a same-named file is already in the target directory";
-        pending.delete(index);
-      }
-    }
-    if (pending.size === 0) {
-      return attempts;
-    }
-
-    // Submit everything up front. A rejection (ok:false or a thrown provider error)
-    // is per-file; after SUBTITLE_MAX_CONSECUTIVE_REJECTIONS in a row the rest is
-    // not submitted. A guard refusal (budget / circuit) stops submission AT ONCE:
-    // every later call would be refused the same way and would still pay the pacing
-    // delay — the files already submitted are still polled below (listing is
-    // allowed up to the hard limit).
-    const submitted = new Map<number, { url: string; filename: string }>();
-    let consecutiveRejections = 0;
-    let abortReason: string | null = null;
-    for (const [index, file] of pending) {
-      const attempt = attempts[index]!;
-      if (abortReason !== null) {
-        attempt.providerMessage = `SUBTITLE_NOT_SUBMITTED: ${abortReason}`;
-        continue;
-      }
-      let action: Pan115ActionResult;
-      try {
-        action = await this.callApi("addOfflineTask", () =>
-          this.api.addOfflineTask({ url: file.url, directoryId: safeDirectoryId }),
-        );
-      } catch (error) {
-        // A dead cookie is NOT a per-file landing failure: let it out the way
-        // transfer() does, so the worker can freeze the drive instead of the agent
-        // reading N fake "did not materialize" lines and hunting another source.
-        if (isPan115AuthError(error)) {
-          throw error;
-        }
-        const message = errorMessage(error);
-        if (error instanceof Pan115RiskControlError) {
-          // The refusal lands on THIS file too — every unsubmitted file in the
-          // package carries the same prefix so the agent can read them uniformly.
-          attempt.providerMessage = `SUBTITLE_NOT_SUBMITTED: ${message}`;
-          abortReason = `submission stopped by the 115 guard (${message})`;
-          continue;
-        }
-        action = { ok: false, message }; // reported below, same as a returned ok:false
-      }
-      if (!action.ok) {
-        attempt.providerMessage = action.message;
-        consecutiveRejections += 1;
-        if (consecutiveRejections >= SUBTITLE_MAX_CONSECUTIVE_REJECTIONS) {
-          abortReason = `aborted after ${SUBTITLE_MAX_CONSECUTIVE_REJECTIONS} consecutive rejections (last: ${action.message})`;
-        }
-        continue;
-      }
-      consecutiveRejections = 0;
-      submitted.set(index, file);
-    }
-
-    // Unified poll: one depth-1 listing per round claims every file that appeared.
-    // The first poll is immediate; sleeps happen only BETWEEN polls. Stop when all
-    // landed, after subtitleMaterializeAttempts consecutive rounds with nothing new
-    // (the single-file window's own patience — a file quiet that long is a miss),
-    // or once every file has had one extra round of grace (the hard cap on cost).
-    // Never poll past the transfer budget line: the calls beyond it are the
-    // wrap-up reserve (with no reserve configured the poll stops once the count
-    // reaches the hard limit, i.e. instead of making the call the guard would
-    // throw on — a graceful miss instead of a throw).
-    const maxPolls = this.subtitleMaterializeAttempts + submitted.size;
-    const budgetStopMessage =
-      "subtitle landing poll stopped: 115 call budget reached the wrap-up reserve";
-    const budgetReached = (): boolean =>
-      this.apiGuard.callsSpent() >= this.apiGuard.transferCallBudget();
-    let polls = 0;
-    let idlePolls = 0;
-    let pollStop: string | null = null;
-    while (submitted.size > 0) {
-      if (budgetReached()) {
-        pollStop = budgetStopMessage;
-        break;
-      }
-      let tree: PackageTreeFile[];
-      try {
-        tree = await this.listTree({ directoryId: safeDirectoryId, maxDepth: SUBTITLE_LANDING_DEPTH });
-      } catch (error) {
-        if (isPan115AuthError(error)) {
-          throw error; // dead cookie ≠ a landing miss (see the submission catch)
-        }
-        pollStop = `subtitle landing poll failed: ${errorMessage(error)}`;
-        break;
-      }
-      polls += 1;
-      let landedThisPoll = 0;
-      for (const [index, file] of submitted) {
-        const hit = tree.find(
-          (entry) => basenameOf(entry.path) === file.filename && !beforeIds.has(entry.providerFileId),
-        );
-        if (hit) {
-          const attempt = attempts[index]!;
-          attempt.status = "succeeded";
-          attempt.materializedFileIds = [hit.providerFileId];
-          submitted.delete(index);
-          landedThisPoll += 1;
-        }
-      }
-      if (submitted.size === 0) {
-        break;
-      }
-      idlePolls = landedThisPoll > 0 ? 0 : idlePolls + 1;
-      // Stop BEFORE sleeping when the budget line is already reached: the loop-entry
-      // check would stop anyway on re-entry, and sleeping first would burn the poll
-      // interval (6s by default) for nothing. Only the budget stop carries a reason —
-      // an idle/cap stop is an ordinary miss and keeps the plain window message.
-      if (idlePolls >= this.subtitleMaterializeAttempts || polls >= maxPolls || budgetReached()) {
-        if (budgetReached()) {
-          pollStop = budgetStopMessage;
-        }
-        break;
-      }
-      await this.sleep(this.subtitleMaterializePollMs);
-    }
-
-    // Not everything materialized in the window: 115 queued real background
-    // downloads we will not wait for. Best-effort cancel them (task_del) so they
-    // can't drop files into staging AFTER the workflow moves on and don't tie up
-    // offline-task quota. An http url has no infoHash up front, so resolve each
-    // queued task by matching its url in the task list — only on an UNAMBIGUOUS
-    // single match (a stale task from a prior run for the same url makes it
-    // ambiguous: skip rather than cancel the wrong task). ONE task_lists read and
-    // ONE task_del for the whole package. Never fail the attempts over cleanup.
-    // The match is exact on the url string, and 115 may store a NORMALIZED form of
-    // it (a 2026-07 live run saw the exact match miss): the task is then left alone
-    // and its file may still land after the workflow moves on — best-effort by design.
-    if (submitted.size > 0) {
-      try {
-        const tasks = await this.callApi("listOfflineTasks", () => this.api.listOfflineTasks());
-        const infoHashes: string[] = [];
-        for (const file of submitted.values()) {
-          const matches = tasks.filter((task) => task.url === file.url && task.infoHash);
-          if (matches.length === 1) {
-            infoHashes.push(matches[0]!.infoHash);
-          }
-        }
-        if (infoHashes.length > 0) {
-          // Dedupe: several files of one package may share a url (the same task),
-          // and 115 must not be asked to delete the same hash twice.
-          const uniqueInfoHashes = [...new Set(infoHashes)];
-          await this.callApi("removeOfflineTask", () =>
-            this.api.removeOfflineTask({ infoHashes: uniqueInfoHashes }),
-          );
-        }
-      } catch (error) {
-        if (isPan115AuthError(error)) {
-          throw error; // dead cookie ≠ a landing miss (see the submission catch)
-        }
-        // best-effort cleanup — a failed cancel must never fail the subtitle attempts
-      }
-      for (const index of submitted.keys()) {
-        const attempt = attempts[index]!;
-        attempt.status = "no_target_change";
-        attempt.providerMessage =
-          pollStop ?? "subtitle offline task accepted but file did not materialize in window";
-      }
-    }
-    return attempts;
   }
 
   async flattenDirectory(directoryId: string): Promise<{ moved: string[]; removed: string[] }> {
@@ -1461,12 +1135,6 @@ function optionalExecutorOptions(
   }
   if (options.offlineMaterializePollMs !== undefined) {
     executorOptions.offlineMaterializePollMs = options.offlineMaterializePollMs;
-  }
-  if (options.subtitleMaterializeAttempts !== undefined) {
-    executorOptions.subtitleMaterializeAttempts = options.subtitleMaterializeAttempts;
-  }
-  if (options.subtitleMaterializePollMs !== undefined) {
-    executorOptions.subtitleMaterializePollMs = options.subtitleMaterializePollMs;
   }
   if (options.sleep !== undefined) {
     executorOptions.sleep = options.sleep;
