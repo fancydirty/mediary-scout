@@ -511,6 +511,9 @@ const MAX_DIR_LISTS_PER_REQUEST = 4;
 const MAX_CONCURRENT_DIR_LISTS = 2;
 const METADATA_REQUEST_BUDGET_MS = 3_500;
 
+/** Resolve the cloud drive directory ID for a copy from `seasonStates`, which callers
+ *  pre-scope to a single `(tmdbId, mediaType, seasonNumber)` group. Always matches the
+ *  exact `storageId` so another drive's directory ID is never queried. */
 function resolveDirectoryIdForCopy(
   seasonStates: readonly TrackedSeasonState[],
   trackedSeasonId: string,

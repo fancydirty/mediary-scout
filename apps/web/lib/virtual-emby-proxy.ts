@@ -1005,6 +1005,14 @@ export async function streamProxiedSubtitle(input: {
     await upstream.body?.cancel().catch(() => undefined);
     controller.abort();
     cleanup();
+    if (!isHead && declaredLen !== null && declaredLen > 0) {
+      outHeaders.set("Cache-Control", "no-store");
+      outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+      return new Response("Upstream subtitle server returned an empty response body", {
+        status: 502,
+        headers: outHeaders,
+      });
+    }
     // Omit Content-Length on HEAD for text subtitles because UTF-16 BOM files transcode
     // to shorter UTF-8 on GET; binary subtitles (.sup) keep their exact byte length.
     if (declaredLen !== null && !input.isText) {
