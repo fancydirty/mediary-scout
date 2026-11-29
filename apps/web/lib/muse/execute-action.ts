@@ -62,6 +62,10 @@ const IN_PROGRESS_LEASE_MS = 3 * 60 * 1000;
 const IDEMPOTENCY_MAX_ENTRIES = 500;
 const DURABLE_IDEMPOTENCY_KEY = "muse:executed_tool_calls";
 const DURABLE_MAX_ENTRIES = 80;
+
+function durableUncertainKey(toolCallId: string): string {
+  return `muse:uncertain_tool_call:${toolCallId}`;
+}
 const completedByKey = new Map<string, CachedExecution>();
 const inFlightByKey = new Map<string, Promise<MuseActionExecutionResult>>();
 
@@ -99,16 +103,23 @@ function pruneDurableDict(
   now: number,
 ): Record<string, DurableExecutionEntry> {
   const next: Record<string, DurableExecutionEntry> = {};
+  const uncertainKeys: string[] = [];
+  const evictableKeys: string[] = [];
   for (const [k, v] of Object.entries(dict)) {
-    if (v && typeof v.expiresAt === "number" && v.expiresAt > now) {
+    if (!v) continue;
+    if (v.state === "aborted_uncertain") {
       next[k] = v;
+      uncertainKeys.push(k);
+    } else if (typeof v.expiresAt === "number" && v.expiresAt > now) {
+      next[k] = v;
+      evictableKeys.push(k);
     }
   }
-  const keys = Object.keys(next);
-  if (keys.length > DURABLE_MAX_ENTRIES) {
-    keys
+  const evictableCap = Math.max(0, DURABLE_MAX_ENTRIES - uncertainKeys.length);
+  if (evictableKeys.length > evictableCap) {
+    evictableKeys
       .sort((a, b) => (next[a]?.expiresAt ?? 0) - (next[b]?.expiresAt ?? 0))
-      .slice(0, keys.length - DURABLE_MAX_ENTRIES)
+      .slice(0, evictableKeys.length - evictableCap)
       .forEach((k) => delete next[k]);
   }
   return next;
@@ -116,9 +127,9 @@ function pruneDurableDict(
 
 /**
  * Atomically claim `toolCallId` in shared repository storage BEFORE running any side effect.
- * Fails closed (`conflict`) if CAS contention or repository outage prevents proving ownership,
- * and binds the in-progress lease to a unique `token` so an expired worker can never delete
- * a replacement worker's reservation.
+ * Checks the non-expiring per-toolCallId uncertain lock first, fails closed (`conflict`) if
+ * CAS contention or repository outage prevents proving ownership, and binds the in-progress
+ * lease to a unique `token` so an expired worker can never overwrite a replacement worker.
  */
 async function claimDurableToolCall(
   accountId: string,
@@ -134,16 +145,30 @@ async function claimDurableToolCall(
   const token = randomUUID();
   try {
     const repo = getWorkflowRepository();
+    // Non-expiring uncertain-outcome lock stored separately from the bounded TTL idempotency cache.
+    const uncertainRaw = await repo.getAccountSetting(accountId, durableUncertainKey(toolCallId));
+    if (uncertainRaw) {
+      try {
+        const parsed = JSON.parse(uncertainRaw) as MuseActionExecutionResult;
+        if (parsed && typeof parsed.status === "string" && typeof parsed.message === "string") {
+          return { kind: "aborted_uncertain", result: parsed };
+        }
+      } catch {
+        // fall through to canonical uncertain error result
+      }
+      return { kind: "aborted_uncertain", result: abortedInFlightResult() };
+    }
+
     for (let attempt = 0; attempt < 6; attempt++) {
       const raw = await repo.getAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY);
       const dict = parseDurableDict(raw);
       const existing = dict[toolCallId];
+      if (existing?.state === "aborted_uncertain") {
+        return { kind: "aborted_uncertain", result: existing.result ?? abortedInFlightResult() };
+      }
       if (existing && typeof existing.expiresAt === "number" && existing.expiresAt > now) {
         if (existing.state === "in_progress") {
           return { kind: "in_progress" };
-        }
-        if (existing.state === "aborted_uncertain" && existing.result) {
-          return { kind: "aborted_uncertain", result: existing.result };
         }
         if ("result" in existing && existing.result) {
           return { kind: "done", result: existing.result };
@@ -208,15 +233,45 @@ async function settleDurableToolCall(
       // Strictly require matching in_progress state & exact unique token for BOTH done & release
       // so an evicted worker whose lease lapsed can NEVER overwrite a newer worker's result!
       if (!cur || cur.state !== "in_progress" || cur.token !== token) return;
+      if (outcome.kind === "aborted_uncertain") {
+        // Persist non-expiring uncertain lock separately from the bounded TTL idempotency cache,
+        // strictly guarded on owning the current `in_progress` token!
+        const uncertainKey = durableUncertainKey(toolCallId);
+        const uncertainPayload = JSON.stringify(outcome.result);
+        if (repo.compareAndSetAccountSettingsBatch) {
+          delete next[toolCallId];
+          const won = await repo.compareAndSetAccountSettingsBatch(
+            accountId,
+            DURABLE_IDEMPOTENCY_KEY,
+            raw,
+            [
+              { key: DURABLE_IDEMPOTENCY_KEY, value: JSON.stringify(next) },
+              { key: uncertainKey, value: uncertainPayload },
+            ],
+          );
+          if (won) return;
+          continue;
+        }
+        next[toolCallId] = {
+          state: "aborted_uncertain",
+          result: outcome.result,
+          expiresAt: Number.MAX_SAFE_INTEGER,
+        };
+        const won = await repo.compareAndSetAccountSetting(
+          accountId,
+          DURABLE_IDEMPOTENCY_KEY,
+          raw,
+          JSON.stringify(next),
+        );
+        if (won) {
+          await repo.setAccountSetting(accountId, uncertainKey, uncertainPayload).catch(() => undefined);
+          return;
+        }
+        continue;
+      }
       if (outcome.kind === "done") {
         next[toolCallId] = {
           state: "done",
-          result: outcome.result,
-          expiresAt: now + IDEMPOTENCY_TTL_MS,
-        };
-      } else if (outcome.kind === "aborted_uncertain") {
-        next[toolCallId] = {
-          state: "aborted_uncertain",
           result: outcome.result,
           expiresAt: now + IDEMPOTENCY_TTL_MS,
         };
