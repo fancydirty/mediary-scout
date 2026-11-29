@@ -47,9 +47,13 @@ export const DEFAULT_PROXY_CHUNK_BYTES = 16 * 1024 * 1024;
 const UNSAFE_INLINE_CONTENT_TYPE_RE =
   /^(?:text\/html|application\/xhtml\+xml|image\/svg\+xml|text\/javascript|application\/javascript|application\/ecmascript|text\/xml|application\/xml)\b/i;
 
+const VIRTUAL_EMBY_SUBTITLE_TREE_DEPTH = 3;
+const MAX_CONCURRENT_LISTS_PER_STORAGE = 2;
+
 const globalForVirtualEmby = globalThis as typeof globalThis & {
   __mediaryDownloadLinkCache?: DriveDownloadLinkCache;
   __mediaryDirectoryTreeCache?: DriveDirectoryTreeCache;
+  __mediaryActiveTreeListsByStorage?: Map<string, number>;
   __mediaryGuardedProxyAgent?: Agent;
 };
 
@@ -67,25 +71,48 @@ export function getDirectoryTreeCache(): DriveDirectoryTreeCache {
   return globalForVirtualEmby.__mediaryDirectoryTreeCache;
 }
 
-/** List a cloud drive directory through the shared singleflight TTL cache (best-effort;
- *  returns null on errors or timeouts so playback metadata never fails). */
+function getActiveTreeListsByStorage(): Map<string, number> {
+  if (!globalForVirtualEmby.__mediaryActiveTreeListsByStorage) {
+    globalForVirtualEmby.__mediaryActiveTreeListsByStorage = new Map();
+  }
+  return globalForVirtualEmby.__mediaryActiveTreeListsByStorage;
+}
+
+/** List a cloud drive directory at fixed depth (`VIRTUAL_EMBY_SUBTITLE_TREE_DEPTH = 3`)
+ *  through the shared singleflight TTL cache with explicit per-storage concurrency
+ *  bounding (since `StorageExecutor.listTree` is non-abortable). Always best-effort:
+ *  returns null on errors, saturation, or timeouts so playback metadata never fails. */
 export async function listCachedDriveDirectoryTree(input: {
   storage: ConnectedStorage;
   directoryId: string;
-  maxDepth?: number;
   cache?: DriveDirectoryTreeCache;
   signal?: AbortSignal;
 }): Promise<PackageTreeFile[] | null> {
   const cache = input.cache ?? getDirectoryTreeCache();
+  const activeByStorage = getActiveTreeListsByStorage();
   return cache.getOrList(
     input.storage.id,
     input.directoryId,
     async () => {
-      const executor = createPlaybackExecutorForStorage(input.storage);
-      return executor.listTree({
-        directoryId: input.directoryId,
-        maxDepth: input.maxDepth ?? 3,
-      });
+      const active = activeByStorage.get(input.storage.id) ?? 0;
+      if (active >= MAX_CONCURRENT_LISTS_PER_STORAGE) {
+        throw new Error(`Directory listing concurrency saturated for storage ${input.storage.id}`);
+      }
+      activeByStorage.set(input.storage.id, active + 1);
+      try {
+        const executor = createPlaybackExecutorForStorage(input.storage);
+        return await executor.listTree({
+          directoryId: input.directoryId,
+          maxDepth: VIRTUAL_EMBY_SUBTITLE_TREE_DEPTH,
+        });
+      } finally {
+        const next = (activeByStorage.get(input.storage.id) ?? 1) - 1;
+        if (next <= 0) {
+          activeByStorage.delete(input.storage.id);
+        } else {
+          activeByStorage.set(input.storage.id, next);
+        }
+      }
     },
     input.signal,
   );
@@ -209,6 +236,151 @@ function stripCredentialsOnCrossOrigin(headers: Record<string, string>): Record<
   return out;
 }
 
+/**
+ * Shared SSRF-guarded upstream GET with manual redirect validation, cross-origin
+ * credential stripping, deadline timeout, and parent AbortSignal propagation.
+ * Used by both video Range proxy and external subtitle proxy so security invariants
+ * never drift between them.
+ */
+async function guardedUpstreamGet(input: {
+  targetLink: DriveDownloadLink;
+  upstreamRange: string | null;
+  deadlineMs: number;
+  errorPrefix: string;
+  timeoutMessage: string;
+  fetchImpl: ProxyFetchFn;
+  parentSignal?: AbortSignal;
+}): Promise<{ upstream: Response; controller: AbortController; cleanup: () => void }> {
+  const remainingMs = input.deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    throw new Error(input.timeoutMessage);
+  }
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort(input.parentSignal?.reason);
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (input.parentSignal) {
+      input.parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  };
+  if (input.parentSignal) {
+    if (input.parentSignal.aborted) {
+      controller.abort(input.parentSignal.reason);
+    } else {
+      input.parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+  const connectTimer = setTimeout(() => {
+    controller.abort(new Error(input.timeoutMessage));
+  }, remainingMs);
+
+  try {
+    let headers: Record<string, string> = { ...input.targetLink.headers };
+    if (input.upstreamRange) {
+      headers["Range"] = input.upstreamRange;
+    }
+    let currentUrl = assertSafeExternalHttpUrl(input.targetLink.url, input.errorPrefix);
+    let currentOrigin = new URL(currentUrl).origin;
+    let upstream: Response | null = null;
+    for (let hop = 0; hop <= MAX_PROXY_REDIRECT_HOPS; hop += 1) {
+      const res = await input.fetchImpl(currentUrl, {
+        method: "GET",
+        headers,
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      const isRedirect =
+        res.status === 301 ||
+        res.status === 302 ||
+        res.status === 303 ||
+        res.status === 307 ||
+        res.status === 308;
+      if (isRedirect) {
+        const location = res.headers.get("location")?.trim();
+        await res.body?.cancel().catch(() => undefined);
+        if (!location || hop === MAX_PROXY_REDIRECT_HOPS) {
+          throw new Error(`${input.errorPrefix}: invalid or excessive redirects from upstream CDN`);
+        }
+        const nextUrl = assertSafeExternalHttpUrl(
+          new URL(location, currentUrl).toString(),
+          input.errorPrefix,
+        );
+        const nextOrigin = new URL(nextUrl).origin;
+        if (nextOrigin !== currentOrigin) {
+          headers = stripCredentialsOnCrossOrigin(headers);
+          currentOrigin = nextOrigin;
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+      upstream = res;
+      break;
+    }
+    clearTimeout(connectTimer);
+    if (!upstream) {
+      throw new Error(`${input.errorPrefix}: upstream CDN did not return a terminal response`);
+    }
+    return { upstream, controller, cleanup };
+  } catch (error) {
+    clearTimeout(connectTimer);
+    cleanup();
+    throw error;
+  }
+}
+
+async function refreshLinkWithBudget(input: {
+  cache: DriveDownloadLinkCache;
+  storageId: string;
+  fileId: string;
+  deadlineMs: number;
+  timeoutMessage: string;
+  abortMessage: string;
+  resolveFreshLink: (signal: AbortSignal) => Promise<DriveDownloadLink>;
+  parentSignal?: AbortSignal;
+}): Promise<DriveDownloadLink> {
+  input.cache.invalidateFile(input.storageId, input.fileId);
+  const refreshBudgetMs = input.deadlineMs - Date.now();
+  if (refreshBudgetMs <= 0) {
+    throw new Error(input.timeoutMessage);
+  }
+  const refreshController = new AbortController();
+  const onRefreshParentAbort = () => refreshController.abort(input.parentSignal?.reason);
+  if (input.parentSignal) {
+    if (input.parentSignal.aborted) {
+      refreshController.abort(input.parentSignal.reason);
+    } else {
+      input.parentSignal.addEventListener("abort", onRefreshParentAbort, { once: true });
+    }
+  }
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const refreshPromise = input.resolveFreshLink(refreshController.signal);
+    // Prevent unhandled rejections if timeout/abort wins the race while the resolver finishes later.
+    refreshPromise.catch(() => undefined);
+    return await Promise.race([
+      refreshPromise,
+      new Promise<never>((_resolve, reject) => {
+        const onAbort = () => reject(refreshController.signal.reason ?? new Error(input.abortMessage));
+        if (refreshController.signal.aborted) {
+          onAbort();
+          return;
+        }
+        refreshController.signal.addEventListener("abort", onAbort, { once: true });
+        refreshTimer = setTimeout(() => {
+          refreshController.abort(new Error(input.timeoutMessage));
+        }, refreshBudgetMs);
+      }),
+    ]);
+  } finally {
+    if (refreshTimer !== null) clearTimeout(refreshTimer);
+    if (input.parentSignal) {
+      input.parentSignal.removeEventListener("abort", onRefreshParentAbort);
+    }
+  }
+}
+
 /** Stream a non-redirectable cloud CDN file (Quark / UC) with bounded sub-range chunking,
  *  mid-stream signed-link refresh, HEAD support, and full Abort/cancel propagation. */
 export async function streamProxiedDownload(input: {
@@ -230,140 +402,33 @@ export async function streamProxiedDownload(input: {
   const isHead = input.method.toUpperCase() === "HEAD";
   const chunkSizeBytes = input.chunkSizeBytes ?? DEFAULT_PROXY_CHUNK_BYTES;
 
-  const attemptFetch = async (
+  const attemptFetch = (
     targetLink: DriveDownloadLink,
     upstreamRange: string | null,
     deadlineMs: number,
     parentSignal?: AbortSignal,
-  ): Promise<{ upstream: Response; controller: AbortController; cleanup: () => void }> => {
-    const remainingMs = deadlineMs - Date.now();
-    if (remainingMs <= 0) {
-      throw new Error("Upstream CDN response headers timed out");
-    }
-    const controller = new AbortController();
-    const onParentAbort = () => controller.abort(parentSignal?.reason);
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      if (parentSignal) {
-        parentSignal.removeEventListener("abort", onParentAbort);
-      }
-    };
-    if (parentSignal) {
-      if (parentSignal.aborted) {
-        controller.abort(parentSignal.reason);
-      } else {
-        parentSignal.addEventListener("abort", onParentAbort, { once: true });
-      }
-    }
-    const connectTimer = setTimeout(() => {
-      controller.abort(new Error("Upstream CDN response headers timed out"));
-    }, remainingMs);
+  ) =>
+    guardedUpstreamGet({
+      targetLink,
+      upstreamRange,
+      deadlineMs,
+      errorPrefix: "VIRTUAL_EMBY_PROXY",
+      timeoutMessage: "Upstream CDN response headers timed out",
+      fetchImpl,
+      ...(parentSignal ? { parentSignal } : {}),
+    });
 
-    try {
-      let headers: Record<string, string> = { ...targetLink.headers };
-      if (upstreamRange) {
-        headers["Range"] = upstreamRange;
-      }
-      // Follow redirects manually so every intermediate Location is validated by SSRF rules,
-      // and strip Cookie/Authorization headers on cross-origin redirects.
-      // Always GET upstream (some Chinese cloud CDNs reject HEAD with 403/405);
-      // for client HEAD requests we read headers and immediately cancel the body.
-      let currentUrl = assertSafeExternalHttpUrl(targetLink.url, "VIRTUAL_EMBY_PROXY");
-      let currentOrigin = new URL(currentUrl).origin;
-      let upstream: Response | null = null;
-      for (let hop = 0; hop <= MAX_PROXY_REDIRECT_HOPS; hop += 1) {
-        const res = await fetchImpl(currentUrl, {
-          method: "GET",
-          headers,
-          redirect: "manual",
-          signal: controller.signal,
-        });
-        const isRedirect =
-          res.status === 301 ||
-          res.status === 302 ||
-          res.status === 303 ||
-          res.status === 307 ||
-          res.status === 308;
-        if (isRedirect) {
-          const location = res.headers.get("location")?.trim();
-          await res.body?.cancel().catch(() => undefined);
-          if (!location || hop === MAX_PROXY_REDIRECT_HOPS) {
-            throw new Error("VIRTUAL_EMBY_PROXY: invalid or excessive redirects from upstream CDN");
-          }
-          const nextUrl = assertSafeExternalHttpUrl(
-            new URL(location, currentUrl).toString(),
-            "VIRTUAL_EMBY_PROXY",
-          );
-          const nextOrigin = new URL(nextUrl).origin;
-          if (nextOrigin !== currentOrigin) {
-            headers = stripCredentialsOnCrossOrigin(headers);
-            currentOrigin = nextOrigin;
-          }
-          currentUrl = nextUrl;
-          continue;
-        }
-        upstream = res;
-        break;
-      }
-      clearTimeout(connectTimer);
-      if (!upstream) {
-        throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN did not return a terminal response");
-      }
-      return { upstream, controller, cleanup };
-    } catch (error) {
-      clearTimeout(connectTimer);
-      cleanup();
-      throw error;
-    }
-  };
-
-  const refreshDownloadLink = async (
-    deadlineMs: number,
-    parentSignal?: AbortSignal,
-  ): Promise<DriveDownloadLink> => {
-    cache.invalidateFile(input.storageId, input.fileId);
-    const refreshBudgetMs = deadlineMs - Date.now();
-    if (refreshBudgetMs <= 0) {
-      throw new Error("Upstream CDN response headers timed out");
-    }
-    const refreshController = new AbortController();
-    const onRefreshParentAbort = () => refreshController.abort(parentSignal?.reason);
-    if (parentSignal) {
-      if (parentSignal.aborted) {
-        refreshController.abort(parentSignal.reason);
-      } else {
-        parentSignal.addEventListener("abort", onRefreshParentAbort, { once: true });
-      }
-    }
-    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      const refreshPromise = input.resolveFreshLink(refreshController.signal);
-      // Prevent unhandled rejections if timeout/abort wins the race while the resolver finishes later.
-      refreshPromise.catch(() => undefined);
-      return await Promise.race([
-        refreshPromise,
-        new Promise<never>((_resolve, reject) => {
-          const onAbort = () =>
-            reject(refreshController.signal.reason ?? new Error("Upstream CDN link refresh aborted"));
-          if (refreshController.signal.aborted) {
-            onAbort();
-            return;
-          }
-          refreshController.signal.addEventListener("abort", onAbort, { once: true });
-          refreshTimer = setTimeout(() => {
-            refreshController.abort(new Error("Upstream CDN link refresh timed out"));
-          }, refreshBudgetMs);
-        }),
-      ]);
-    } finally {
-      if (refreshTimer !== null) clearTimeout(refreshTimer);
-      if (parentSignal) {
-        parentSignal.removeEventListener("abort", onRefreshParentAbort);
-      }
-    }
-  };
+  const refreshDownloadLink = (deadlineMs: number, parentSignal?: AbortSignal) =>
+    refreshLinkWithBudget({
+      cache,
+      storageId: input.storageId,
+      fileId: input.fileId,
+      deadlineMs,
+      timeoutMessage: "Upstream CDN link refresh timed out",
+      abortMessage: "Upstream CDN link refresh aborted",
+      resolveFreshLink: input.resolveFreshLink,
+      ...(parentSignal ? { parentSignal } : {}),
+    });
 
   const fetchWithSelfHeal = async (
     currentLink: DriveDownloadLink,
@@ -842,131 +907,32 @@ export async function streamProxiedSubtitle(input: {
   const maxBytes = input.maxBytes ?? MAX_VIRTUAL_EMBY_SUBTITLE_BYTES;
   const deadlineMs = Date.now() + SUBTITLE_FETCH_TIMEOUT_MS;
 
-  const attemptFetch = async (
-    targetLink: DriveDownloadLink,
-  ): Promise<{ upstream: Response; controller: AbortController; cleanup: () => void }> => {
-    const remainingMs = deadlineMs - Date.now();
-    if (remainingMs <= 0) {
-      throw new Error("Upstream subtitle download timed out");
-    }
-    const controller = new AbortController();
-    const onParentAbort = () => controller.abort(input.signal?.reason);
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      if (input.signal) {
-        input.signal.removeEventListener("abort", onParentAbort);
-      }
-    };
-    if (input.signal) {
-      if (input.signal.aborted) {
-        controller.abort(input.signal.reason);
-      } else {
-        input.signal.addEventListener("abort", onParentAbort, { once: true });
-      }
-    }
-    const timer = setTimeout(() => {
-      controller.abort(new Error("Upstream subtitle download timed out"));
-    }, remainingMs);
-
-    try {
-      let headers: Record<string, string> = { ...targetLink.headers };
-      let currentUrl = assertSafeExternalHttpUrl(targetLink.url, "VIRTUAL_EMBY_SUBTITLE");
-      let currentOrigin = new URL(currentUrl).origin;
-      let upstream: Response | null = null;
-      for (let hop = 0; hop <= MAX_PROXY_REDIRECT_HOPS; hop += 1) {
-        const res = await fetchImpl(currentUrl, {
-          method: "GET",
-          headers,
-          redirect: "manual",
-          signal: controller.signal,
-        });
-        const isRedirect =
-          res.status === 301 ||
-          res.status === 302 ||
-          res.status === 303 ||
-          res.status === 307 ||
-          res.status === 308;
-        if (isRedirect) {
-          const location = res.headers.get("location")?.trim();
-          await res.body?.cancel().catch(() => undefined);
-          if (!location || hop === MAX_PROXY_REDIRECT_HOPS) {
-            throw new Error("VIRTUAL_EMBY_SUBTITLE: invalid or excessive redirects from upstream CDN");
-          }
-          const nextUrl = assertSafeExternalHttpUrl(
-            new URL(location, currentUrl).toString(),
-            "VIRTUAL_EMBY_SUBTITLE",
-          );
-          const nextOrigin = new URL(nextUrl).origin;
-          if (nextOrigin !== currentOrigin) {
-            headers = stripCredentialsOnCrossOrigin(headers);
-            currentOrigin = nextOrigin;
-          }
-          currentUrl = nextUrl;
-          continue;
-        }
-        upstream = res;
-        break;
-      }
-      clearTimeout(timer);
-      if (!upstream) {
-        throw new Error("VIRTUAL_EMBY_SUBTITLE: upstream CDN did not return a terminal response");
-      }
-      return { upstream, controller, cleanup };
-    } catch (error) {
-      clearTimeout(timer);
-      cleanup();
-      throw error;
-    }
-  };
+  const attemptFetch = (targetLink: DriveDownloadLink) =>
+    guardedUpstreamGet({
+      targetLink,
+      upstreamRange: null,
+      deadlineMs,
+      errorPrefix: "VIRTUAL_EMBY_SUBTITLE",
+      timeoutMessage: "Upstream subtitle download timed out",
+      fetchImpl,
+      ...(input.signal ? { parentSignal: input.signal } : {}),
+    });
 
   let attempt = await attemptFetch(input.link);
   if (attempt.upstream.status === 403 || attempt.upstream.status === 412 || attempt.upstream.status === 404) {
     await attempt.upstream.body?.cancel().catch(() => undefined);
     attempt.controller.abort();
     attempt.cleanup();
-    cache.invalidateFile(input.storageId, input.fileId);
-
-    const refreshBudgetMs = deadlineMs - Date.now();
-    if (refreshBudgetMs <= 0) {
-      throw new Error("Upstream subtitle link refresh timed out");
-    }
-    const refreshController = new AbortController();
-    const onParentAbort = () => refreshController.abort(input.signal?.reason);
-    if (input.signal) {
-      if (input.signal.aborted) {
-        refreshController.abort(input.signal.reason);
-      } else {
-        input.signal.addEventListener("abort", onParentAbort, { once: true });
-      }
-    }
-    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
-    let refreshed: DriveDownloadLink;
-    try {
-      const refreshPromise = input.resolveFreshLink(refreshController.signal);
-      refreshPromise.catch(() => undefined);
-      refreshed = await Promise.race([
-        refreshPromise,
-        new Promise<never>((_resolve, reject) => {
-          const onAbort = () =>
-            reject(refreshController.signal.reason ?? new Error("Upstream subtitle link refresh aborted"));
-          if (refreshController.signal.aborted) {
-            onAbort();
-            return;
-          }
-          refreshController.signal.addEventListener("abort", onAbort, { once: true });
-          refreshTimer = setTimeout(() => {
-            refreshController.abort(new Error("Upstream subtitle link refresh timed out"));
-          }, refreshBudgetMs);
-        }),
-      ]);
-    } finally {
-      if (refreshTimer !== null) clearTimeout(refreshTimer);
-      if (input.signal) {
-        input.signal.removeEventListener("abort", onParentAbort);
-      }
-    }
+    const refreshed = await refreshLinkWithBudget({
+      cache,
+      storageId: input.storageId,
+      fileId: input.fileId,
+      deadlineMs,
+      timeoutMessage: "Upstream subtitle link refresh timed out",
+      abortMessage: "Upstream subtitle link refresh aborted",
+      resolveFreshLink: input.resolveFreshLink,
+      ...(input.signal ? { parentSignal: input.signal } : {}),
+    });
     attempt = await attemptFetch(refreshed);
   }
 
@@ -976,14 +942,15 @@ export async function streamProxiedSubtitle(input: {
   outHeaders.set("X-Content-Type-Options", "nosniff");
   outHeaders.set("Content-Security-Policy", "sandbox");
 
-  if (upstream.status >= 400) {
+  if (upstream.status !== 200) {
     await upstream.body?.cancel().catch(() => undefined);
     controller.abort();
     cleanup();
     outHeaders.set("Cache-Control", "no-store");
     outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+    const responseStatus = upstream.status >= 400 ? upstream.status : 502;
     return new Response(isHead ? null : `Upstream subtitle server returned HTTP ${upstream.status}`, {
-      status: upstream.status,
+      status: responseStatus,
       headers: outHeaders,
     });
   }
@@ -1001,8 +968,13 @@ export async function streamProxiedSubtitle(input: {
     });
   }
 
+  // Undici transparently decompresses gzip/br responses while preserving the compressed
+  // Content-Length header; treat encoded responses as unknown-length so decoded bytes are
+  // bounded and reported accurately.
+  const contentEncoding = upstream.headers.get("content-encoding")?.trim().toLowerCase() ?? "";
   const rawCl = upstream.headers.get("content-length")?.trim() ?? "";
-  const declaredLen = /^\d+$/.test(rawCl) ? Number(rawCl) : null;
+  const declaredLen =
+    (!contentEncoding || contentEncoding === "identity") && /^\d+$/.test(rawCl) ? Number(rawCl) : null;
   if (declaredLen !== null && declaredLen > maxBytes) {
     await upstream.body?.cancel().catch(() => undefined);
     controller.abort();
@@ -1022,19 +994,20 @@ export async function streamProxiedSubtitle(input: {
     await upstream.body?.cancel().catch(() => undefined);
     controller.abort();
     cleanup();
-    if (declaredLen !== null) {
+    // Omit Content-Length on HEAD for text subtitles because UTF-16 BOM files transcode
+    // to shorter UTF-8 on GET; binary subtitles (.sup) keep their exact byte length.
+    if (declaredLen !== null && !input.isText) {
       outHeaders.set("Content-Length", String(declaredLen));
     }
     return new Response(null, { status: 200, headers: outHeaders });
   }
 
   // Delivery strategy combining bounded memory AND clean pre-header size enforcement:
-  //  1. When upstream provides a valid `Content-Length` (<= maxBytes, standard for all
-  //     cloud CDNs including large `.sup` PGS subtitles), stream zero-buffering with O(1)
-  //     memory while rejecting any response that overflows its declared length.
-  //  2. When upstream omits `Content-Length` (chunked transfer), read into a single
-  //     bounded buffer (<= maxBytes) BEFORE sending HTTP 200 so an oversized stream
-  //     always returns a clean HTTP 502 instead of a truncated HTTP 200.
+  //  1. When upstream provides an unencoded `Content-Length` (<= maxBytes), stream
+  //     zero-buffering with O(1) memory while rejecting overflow or early truncation.
+  //  2. When upstream omits `Content-Length` (chunked or compressed transfer), incrementally
+  //     convert UTF-16 chunks to UTF-8 on the fly while enforcing `maxBytes` on both raw
+  //     and output bytes BEFORE sending HTTP 200.
   const reader = upstream.body.getReader();
   let readTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
     controller.abort(new Error("Upstream subtitle body read timed out"));
@@ -1048,26 +1021,88 @@ export async function streamProxiedSubtitle(input: {
   };
 
   if (declaredLen === null) {
-    const chunks: Uint8Array[] = [];
-    let total = 0;
+    const outChunks: Uint8Array[] = [];
+    let rawTotal = 0;
+    let outTotal = 0;
+    const bomProbe: Uint8Array[] = [];
+    let bomProbeBytes = 0;
+    let bomChecked = !input.isText;
+    let decoder: TextDecoder | null = null;
+    let encoder: TextEncoder | null = null;
+    let strippedBom = false;
+
+    const pushOut = (chunk: Uint8Array): boolean => {
+      if (chunk.byteLength === 0) return true;
+      outTotal += chunk.byteLength;
+      if (outTotal > maxBytes) return false;
+      outChunks.push(chunk);
+      return true;
+    };
+
+    const convertAndPush = (chunk: Uint8Array, flush: boolean): boolean => {
+      if (!decoder || !encoder) return pushOut(chunk);
+      let text = decoder.decode(chunk, { stream: !flush });
+      if (!strippedBom) {
+        strippedBom = true;
+        text = text.replace(/^\uFEFF/, "");
+      }
+      return text.length > 0 ? pushOut(encoder.encode(text)) : true;
+    };
+
+    const rejectOversized = async (): Promise<Response> => {
+      stopReadTimer();
+      await reader.cancel().catch(() => undefined);
+      controller.abort();
+      outHeaders.set("Cache-Control", "no-store");
+      outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+      return new Response("External subtitle exceeds maximum allowed size", {
+        status: 502,
+        headers: outHeaders,
+      });
+    };
+
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
-        total += value.byteLength;
-        if (total > maxBytes) {
-          stopReadTimer();
-          await reader.cancel().catch(() => undefined);
-          controller.abort();
-          outHeaders.set("Cache-Control", "no-store");
-          outHeaders.set("Content-Type", "text/plain; charset=utf-8");
-          return new Response("External subtitle exceeds maximum allowed size", {
-            status: 502,
-            headers: outHeaders,
-          });
+        rawTotal += value.byteLength;
+        if (rawTotal > maxBytes) {
+          return await rejectOversized();
         }
-        chunks.push(value);
+        if (!bomChecked) {
+          bomProbe.push(value);
+          bomProbeBytes += value.byteLength;
+          if (bomProbeBytes >= 2) {
+            bomChecked = true;
+            const utf16Encoding = detectUtf16Encoding(bomProbe);
+            if (utf16Encoding) {
+              decoder = new TextDecoder(utf16Encoding);
+              encoder = new TextEncoder();
+            }
+            for (const probed of bomProbe) {
+              if (!convertAndPush(probed, false)) {
+                return await rejectOversized();
+              }
+            }
+            bomProbe.length = 0;
+          }
+          continue;
+        }
+        if (!convertAndPush(value, false)) {
+          return await rejectOversized();
+        }
+      }
+      if (!bomChecked && bomProbe.length > 0) {
+        for (const probed of bomProbe) {
+          if (!pushOut(probed)) {
+            return await rejectOversized();
+          }
+        }
+      } else if (decoder && encoder) {
+        if (!convertAndPush(new Uint8Array(0), true)) {
+          return await rejectOversized();
+        }
       }
     } finally {
       stopReadTimer();
@@ -1079,24 +1114,18 @@ export async function streamProxiedSubtitle(input: {
       cleanup();
     }
 
-    const utf16Encoding = input.isText ? detectUtf16Encoding(chunks) : null;
     let bodyBytes: Uint8Array<ArrayBuffer>;
-    if (utf16Encoding) {
-      const decoder = new TextDecoder(utf16Encoding);
-      let text = "";
-      for (const chunk of chunks) {
-        text += decoder.decode(chunk, { stream: true });
-      }
-      text += decoder.decode();
-      const encoded = new TextEncoder().encode(text.replace(/^\uFEFF/, ""));
-      bodyBytes = new Uint8Array(new ArrayBuffer(encoded.byteLength));
-      bodyBytes.set(encoded);
-    } else if (chunks.length === 1 && chunks[0]!.buffer instanceof ArrayBuffer && chunks[0]!.byteOffset === 0 && chunks[0]!.byteLength === chunks[0]!.buffer.byteLength) {
-      bodyBytes = chunks[0] as Uint8Array<ArrayBuffer>;
+    if (
+      outChunks.length === 1 &&
+      outChunks[0]!.buffer instanceof ArrayBuffer &&
+      outChunks[0]!.byteOffset === 0 &&
+      outChunks[0]!.byteLength === outChunks[0]!.buffer.byteLength
+    ) {
+      bodyBytes = outChunks[0] as Uint8Array<ArrayBuffer>;
     } else {
-      bodyBytes = new Uint8Array(new ArrayBuffer(total));
+      bodyBytes = new Uint8Array(new ArrayBuffer(outTotal));
       let offset = 0;
-      for (const chunk of chunks) {
+      for (const chunk of outChunks) {
         bodyBytes.set(chunk, offset);
         offset += chunk.byteLength;
       }

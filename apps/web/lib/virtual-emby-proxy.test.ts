@@ -659,5 +659,57 @@ describe("streamProxiedSubtitle", () => {
       fetchImpl: vi.fn(async () => new Response(truncatedStream, { status: 200, headers: { "Content-Length": "100" } })),
     });
     await expect(truncatedRes.text()).rejects.toThrow(/truncated/);
+
+    // 7. Treats gzip Content-Encoding as unknown-length so compressed Content-Length never breaks valid subs
+    const gzipRes = await streamProxiedSubtitle({
+      method: "GET",
+      link: { url: "https://cdn.example/gz.srt", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f7",
+      fileName: "gz.srt",
+      isText: true,
+      contentType: "text/plain; charset=utf-8",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(
+        async () =>
+          new Response("1\n00:00:01,000 --> 00:00:02,000\nDecompressed longer than compressed CL\n", {
+            status: 200,
+            headers: { "Content-Encoding": "gzip", "Content-Length": "12" },
+          }),
+      ),
+    });
+    expect(gzipRes.status).toBe(200);
+    expect(await gzipRes.text()).toContain("Decompressed longer");
+
+    // 8. Rejects unexpected non-200 statuses (e.g. 206 / 304) and omits HEAD Content-Length for text subtitles
+    const partialRes = await streamProxiedSubtitle({
+      method: "GET",
+      link: { url: "https://cdn.example/partial.srt", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f8",
+      fileName: "partial.srt",
+      isText: true,
+      contentType: "text/plain; charset=utf-8",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async () => new Response("partial", { status: 206 })),
+    });
+    expect(partialRes.status).toBe(502);
+
+    const headTextRes = await streamProxiedSubtitle({
+      method: "HEAD",
+      link: { url: "https://cdn.example/sub.ass", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f9",
+      fileName: "sub.ass",
+      isText: true,
+      contentType: "text/x-ssa; charset=utf-8",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async () => new Response("body", { status: 200, headers: { "Content-Length": "100" } })),
+    });
+    expect(headTextRes.status).toBe(200);
+    expect(headTextRes.headers.get("content-length")).toBeNull();
   });
 });

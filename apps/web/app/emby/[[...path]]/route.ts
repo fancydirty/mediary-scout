@@ -198,7 +198,11 @@ async function dispatch(
         resolveDownloadLink: (input) =>
           resolveCachedDriveDownloadLink({ ...input, cache, signal: request.signal }),
         listDirectoryTree: (input) =>
-          listCachedDriveDirectoryTree({ ...input, signal: request.signal }),
+          listCachedDriveDirectoryTree({
+            storage: input.storage,
+            directoryId: input.directoryId,
+            signal: request.signal,
+          }),
         loginThrottle: embyLoginThrottle,
         tmdbImageBaseUrl,
         allowProxyStreams,
