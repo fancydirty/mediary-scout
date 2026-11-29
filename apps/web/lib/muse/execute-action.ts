@@ -54,8 +54,26 @@ interface CachedExecution {
 
 type DurableExecutionEntry =
   | { state: "in_progress"; token?: string; expiresAt: number }
-  | { state?: "done"; result: MuseActionExecutionResult; expiresAt: number }
-  | { state: "aborted_uncertain"; result: MuseActionExecutionResult; expiresAt: number };
+  | { state?: "done"; result: MuseActionExecutionResult; expiresAt: number };
+
+const StoredUncertainResultSchema = z.object({
+  ok: z.literal(false),
+  status: z.literal("aborted_in_flight"),
+  httpStatus: z.literal(503),
+  message: z.string().min(1),
+});
+
+function parseStoredUncertainResult(raw: string): MuseActionExecutionResult {
+  try {
+    const parsed = StoredUncertainResultSchema.safeParse(JSON.parse(raw));
+    if (parsed.success) {
+      return parsed.data;
+    }
+  } catch {
+    // fall through to canonical uncertain error result
+  }
+  return abortedInFlightResult();
+}
 
 const IDEMPOTENCY_TTL_MS = 15 * 60 * 1000;
 const IN_PROGRESS_LEASE_MS = 3 * 60 * 1000;
@@ -103,23 +121,16 @@ function pruneDurableDict(
   now: number,
 ): Record<string, DurableExecutionEntry> {
   const next: Record<string, DurableExecutionEntry> = {};
-  const uncertainKeys: string[] = [];
-  const evictableKeys: string[] = [];
   for (const [k, v] of Object.entries(dict)) {
-    if (!v) continue;
-    if (v.state === "aborted_uncertain") {
+    if (v && typeof v.expiresAt === "number" && v.expiresAt > now) {
       next[k] = v;
-      uncertainKeys.push(k);
-    } else if (typeof v.expiresAt === "number" && v.expiresAt > now) {
-      next[k] = v;
-      evictableKeys.push(k);
     }
   }
-  const evictableCap = Math.max(0, DURABLE_MAX_ENTRIES - uncertainKeys.length);
-  if (evictableKeys.length > evictableCap) {
-    evictableKeys
+  const keys = Object.keys(next);
+  if (keys.length > DURABLE_MAX_ENTRIES) {
+    keys
       .sort((a, b) => (next[a]?.expiresAt ?? 0) - (next[b]?.expiresAt ?? 0))
-      .slice(0, evictableKeys.length - evictableCap)
+      .slice(0, keys.length - DURABLE_MAX_ENTRIES)
       .forEach((k) => delete next[k]);
   }
   return next;
@@ -127,9 +138,10 @@ function pruneDurableDict(
 
 /**
  * Atomically claim `toolCallId` in shared repository storage BEFORE running any side effect.
- * Checks the non-expiring per-toolCallId uncertain lock first, fails closed (`conflict`) if
- * CAS contention or repository outage prevents proving ownership, and binds the in-progress
- * lease to a unique `token` so an expired worker can never overwrite a replacement worker.
+ * Requires `compareAndSetAccountSettingsBatch` so uncertain locks can always be committed
+ * atomically alongside dictionary removal, and rechecks the monotonic non-expiring uncertain
+ * lock AFTER winning the CAS (releasing our token if observed) to guarantee linearizability
+ * even when a retry pauses between pre-check and CAS.
  */
 async function claimDurableToolCall(
   accountId: string,
@@ -145,27 +157,20 @@ async function claimDurableToolCall(
   const token = randomUUID();
   try {
     const repo = getWorkflowRepository();
-    // Non-expiring uncertain-outcome lock stored separately from the bounded TTL idempotency cache.
-    const uncertainRaw = await repo.getAccountSetting(accountId, durableUncertainKey(toolCallId));
+    if (!repo.compareAndSetAccountSettingsBatch) {
+      return { kind: "conflict" };
+    }
+    const uncertainKey = durableUncertainKey(toolCallId);
+    // Fast pre-check of the non-expiring per-toolCallId uncertain lock.
+    const uncertainRaw = await repo.getAccountSetting(accountId, uncertainKey);
     if (uncertainRaw) {
-      try {
-        const parsed = JSON.parse(uncertainRaw) as MuseActionExecutionResult;
-        if (parsed && typeof parsed.status === "string" && typeof parsed.message === "string") {
-          return { kind: "aborted_uncertain", result: parsed };
-        }
-      } catch {
-        // fall through to canonical uncertain error result
-      }
-      return { kind: "aborted_uncertain", result: abortedInFlightResult() };
+      return { kind: "aborted_uncertain", result: parseStoredUncertainResult(uncertainRaw) };
     }
 
     for (let attempt = 0; attempt < 6; attempt++) {
       const raw = await repo.getAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY);
       const dict = parseDurableDict(raw);
       const existing = dict[toolCallId];
-      if (existing?.state === "aborted_uncertain") {
-        return { kind: "aborted_uncertain", result: existing.result ?? abortedInFlightResult() };
-      }
       if (existing && typeof existing.expiresAt === "number" && existing.expiresAt > now) {
         if (existing.state === "in_progress") {
           return { kind: "in_progress" };
@@ -178,7 +183,17 @@ async function claimDurableToolCall(
       next[toolCallId] = { state: "in_progress", token, expiresAt: now + IN_PROGRESS_LEASE_MS };
       const serialized = JSON.stringify(next);
       const won = await repo.compareAndSetAccountSetting(accountId, DURABLE_IDEMPOTENCY_KEY, raw, serialized);
-      if (won) return { kind: "claimed", token };
+      if (won) {
+        // Post-CAS recheck closes the two-read window: if an owner atomically moved this
+        // toolCallId to `uncertainKey` and cleared the dict between our pre-check and CAS,
+        // this monotonic read is guaranteed to see it before we authorize any side effect!
+        const postClaimUncertain = await repo.getAccountSetting(accountId, uncertainKey);
+        if (postClaimUncertain) {
+          await settleDurableToolCall(accountId, toolCallId, token, { kind: "release" }, Date.now());
+          return { kind: "aborted_uncertain", result: parseStoredUncertainResult(postClaimUncertain) };
+        }
+        return { kind: "claimed", token };
+      }
     }
     return { kind: "conflict" };
   } catch {
@@ -235,38 +250,21 @@ async function settleDurableToolCall(
       if (!cur || cur.state !== "in_progress" || cur.token !== token) return;
       if (outcome.kind === "aborted_uncertain") {
         // Persist non-expiring uncertain lock separately from the bounded TTL idempotency cache,
-        // strictly guarded on owning the current `in_progress` token!
+        // strictly guarded on owning the current `in_progress` token inside one atomic batch!
+        if (!repo.compareAndSetAccountSettingsBatch) return;
         const uncertainKey = durableUncertainKey(toolCallId);
         const uncertainPayload = JSON.stringify(outcome.result);
-        if (repo.compareAndSetAccountSettingsBatch) {
-          delete next[toolCallId];
-          const won = await repo.compareAndSetAccountSettingsBatch(
-            accountId,
-            DURABLE_IDEMPOTENCY_KEY,
-            raw,
-            [
-              { key: DURABLE_IDEMPOTENCY_KEY, value: JSON.stringify(next) },
-              { key: uncertainKey, value: uncertainPayload },
-            ],
-          );
-          if (won) return;
-          continue;
-        }
-        next[toolCallId] = {
-          state: "aborted_uncertain",
-          result: outcome.result,
-          expiresAt: Number.MAX_SAFE_INTEGER,
-        };
-        const won = await repo.compareAndSetAccountSetting(
+        delete next[toolCallId];
+        const won = await repo.compareAndSetAccountSettingsBatch(
           accountId,
           DURABLE_IDEMPOTENCY_KEY,
           raw,
-          JSON.stringify(next),
+          [
+            { key: DURABLE_IDEMPOTENCY_KEY, value: JSON.stringify(next) },
+            { key: uncertainKey, value: uncertainPayload },
+          ],
         );
-        if (won) {
-          await repo.setAccountSetting(accountId, uncertainKey, uncertainPayload).catch(() => undefined);
-          return;
-        }
+        if (won) return;
         continue;
       }
       if (outcome.kind === "done") {
