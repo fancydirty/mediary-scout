@@ -28,9 +28,22 @@
     "./media-server-refresh": {
       "types": "./dist/media-server-refresh.d.ts",
       "default": "./dist/media-server-refresh.js"
+    },
+    "./playback-thresholds": {
+      "types": "./dist/playback-thresholds.d.ts",
+      "default": "./dist/playback-thresholds.js"
+    },
+    "./model-gate": {
+      "types": "./dist/model-gate-shared.d.ts",
+      "default": "./dist/model-gate-shared.js"
     }
   },
   "dependencies": {
+    "@ai-sdk/anthropic": "^3.0.146",
+    "@grammyjs/auto-retry": "^2.0.2",
+    "ass-compiler": "^0.1.16",
+    "chardet": "^2.2.0",
+    "grammy": "^1.48.0",
     "pg": "^8.21.0"
   },
   "optionalDependencies": {
