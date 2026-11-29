@@ -1681,6 +1681,7 @@ export async function handleVirtualEmbyRequest(
     Boolean(segments[2]) &&
     lower[3] === "subtitles" &&
     Boolean(segments[4]) &&
+    /^\d+$/.test(segments[4]!) &&
     ((lower.length === 6 && (lower[5] === "stream" || lower[5]!.startsWith("stream."))) ||
       (lower.length === 7 &&
         /^\d+$/.test(lower[5]!) &&

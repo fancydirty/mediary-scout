@@ -599,7 +599,14 @@ describe("streamProxiedSubtitle", () => {
     });
     expect(htmlRes.status).toBe(502);
 
-    // 4. Rejects oversized subtitle stream exceeding maxBytes
+    // 4. Rejects oversized multi-chunk subtitle stream (no Content-Length) BEFORE returning 200
+    const chunkedBig = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("0123456789"));
+        c.enqueue(new TextEncoder().encode("abcdefghij"));
+        c.close();
+      },
+    });
     const bigRes = await streamProxiedSubtitle({
       method: "GET",
       link: { url: "https://cdn.example/big.srt", headers: {}, supportsRedirect: true },
@@ -611,7 +618,7 @@ describe("streamProxiedSubtitle", () => {
       maxBytes: 16,
       resolveFreshLink: vi.fn(),
       cache: new DriveDownloadLinkCache(),
-      fetchImpl: vi.fn(async () => new Response("0123456789abcdefghijklmnopqrstuvwxyz", { status: 200 })),
+      fetchImpl: vi.fn(async () => new Response(chunkedBig, { status: 200 })),
     });
     expect(bigRes.status).toBe(502);
 

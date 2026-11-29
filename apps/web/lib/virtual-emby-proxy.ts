@@ -1028,13 +1028,14 @@ export async function streamProxiedSubtitle(input: {
     return new Response(null, { status: 200, headers: outHeaders });
   }
 
-  // Zero-buffering bounded subtitle streaming: peek only enough leading bytes (<= 2)
-  // to detect UTF-16LE/BE BOM on text subtitles, then stream straight to the client
-  // with O(1) memory and zero redundant buffer copies.
+  // Delivery strategy combining bounded memory AND clean pre-header size enforcement:
+  //  1. When upstream provides a valid `Content-Length` (<= maxBytes, standard for all
+  //     cloud CDNs including large `.sup` PGS subtitles), stream zero-buffering with O(1)
+  //     memory while rejecting any response that overflows its declared length.
+  //  2. When upstream omits `Content-Length` (chunked transfer), read into a single
+  //     tightly bounded buffer (<= min(maxBytes, 4 MiB)) BEFORE sending HTTP 200 so an
+  //     oversized stream always returns a clean HTTP 502 instead of a truncated HTTP 200.
   const reader = upstream.body.getReader();
-  const initialChunks: Uint8Array[] = [];
-  let totalRead = 0;
-  let initialDone = false;
   let readTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
     controller.abort(new Error("Upstream subtitle body read timed out"));
   }, Math.max(1_000, deadlineMs - Date.now()));
@@ -1046,6 +1047,71 @@ export async function streamProxiedSubtitle(input: {
     }
   };
 
+  if (declaredLen === null) {
+    const unknownLenCap = Math.min(maxBytes, 4 * 1024 * 1024);
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > unknownLenCap) {
+          stopReadTimer();
+          await reader.cancel().catch(() => undefined);
+          controller.abort();
+          outHeaders.set("Cache-Control", "no-store");
+          outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+          return new Response("External subtitle exceeds maximum allowed size", {
+            status: 502,
+            headers: outHeaders,
+          });
+        }
+        chunks.push(value);
+      }
+    } finally {
+      stopReadTimer();
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore if already released
+      }
+      cleanup();
+    }
+
+    const utf16Encoding = input.isText ? detectUtf16Encoding(chunks) : null;
+    let bodyBytes: Uint8Array<ArrayBuffer>;
+    if (utf16Encoding) {
+      const decoder = new TextDecoder(utf16Encoding);
+      let text = "";
+      for (const chunk of chunks) {
+        text += decoder.decode(chunk, { stream: true });
+      }
+      text += decoder.decode();
+      const encoded = new TextEncoder().encode(text.replace(/^\uFEFF/, ""));
+      bodyBytes = new Uint8Array(new ArrayBuffer(encoded.byteLength));
+      bodyBytes.set(encoded);
+    } else if (chunks.length === 1 && chunks[0]!.buffer instanceof ArrayBuffer && chunks[0]!.byteOffset === 0 && chunks[0]!.byteLength === chunks[0]!.buffer.byteLength) {
+      bodyBytes = chunks[0] as Uint8Array<ArrayBuffer>;
+    } else {
+      bodyBytes = new Uint8Array(new ArrayBuffer(total));
+      let offset = 0;
+      for (const chunk of chunks) {
+        bodyBytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    }
+    outHeaders.set("Content-Length", String(bodyBytes.byteLength));
+    return new Response(bodyBytes, { status: 200, headers: outHeaders });
+  }
+
+  // Known Content-Length (<= maxBytes): peek <= 2 leading bytes for UTF-16 BOM, then stream O(1).
+  const initialChunks: Uint8Array[] = [];
+  let totalRead = 0;
+  let initialDone = false;
+  const effectiveByteLimit = Math.min(maxBytes, declaredLen);
+
   try {
     const minPeekBytes = input.isText ? 2 : 1;
     while (totalRead < minPeekBytes) {
@@ -1056,7 +1122,7 @@ export async function streamProxiedSubtitle(input: {
       }
       if (!value || value.byteLength === 0) continue;
       totalRead += value.byteLength;
-      if (totalRead > maxBytes) {
+      if (totalRead > effectiveByteLimit) {
         stopReadTimer();
         await reader.cancel().catch(() => undefined);
         reader.releaseLock();
@@ -1064,7 +1130,7 @@ export async function streamProxiedSubtitle(input: {
         cleanup();
         outHeaders.set("Cache-Control", "no-store");
         outHeaders.set("Content-Type", "text/plain; charset=utf-8");
-        return new Response("External subtitle exceeds maximum allowed size", {
+        return new Response("External subtitle exceeds declared size limit", {
           status: 502,
           headers: outHeaders,
         });
@@ -1081,7 +1147,7 @@ export async function streamProxiedSubtitle(input: {
   }
 
   const utf16Encoding = input.isText ? detectUtf16Encoding(initialChunks) : null;
-  if (!utf16Encoding && declaredLen !== null) {
+  if (!utf16Encoding) {
     outHeaders.set("Content-Length", String(declaredLen));
   }
 
@@ -1152,8 +1218,8 @@ export async function streamProxiedSubtitle(input: {
           }
           if (!value || value.byteLength === 0) continue;
           totalRead += value.byteLength;
-          if (totalRead > maxBytes) {
-            const err = new Error("External subtitle exceeds maximum allowed size");
+          if (totalRead > effectiveByteLimit) {
+            const err = new Error("External subtitle exceeds declared size limit");
             controller.abort(err);
             await reader.cancel(err).catch(() => undefined);
             finishStream();

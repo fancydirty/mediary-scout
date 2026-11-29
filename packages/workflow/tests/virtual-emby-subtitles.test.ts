@@ -289,24 +289,43 @@ describe("DriveDirectoryTreeCache", () => {
     ]);
     expect(slowLoader).toHaveBeenCalledTimes(1);
 
-    // Hard inFlight ceiling + maxInFlight cap prevent permanently pending loaders from leaking
+    // Hard inFlight ceiling + abort propagation + maxInFlight cap
     const boundedCache = new DriveDirectoryTreeCache({
       timeoutMs: 10,
       inFlightTimeoutMs: 25,
       negativeTtlMs: 10,
       maxInFlight: 1,
     });
-    const stuckLoader = vi.fn(() => new Promise<PackageTreeFile[]>(() => undefined));
+    const abortableHang = vi.fn(
+      (sig: AbortSignal) =>
+        new Promise<PackageTreeFile[]>((_resolve, reject) => {
+          sig.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        }),
+    );
     const overflowLoader = vi.fn(async () => [{ path: "x.mkv", providerFileId: "fx", sizeBytes: 1 }]);
-    const p1 = boundedCache.getOrList("s1", "d_stuck", stuckLoader);
+    const p1 = boundedCache.getOrList("s1", "d_stuck", abortableHang);
     // While d_stuck occupies the 1 in-flight slot, a distinct cold directory sheds load cleanly
     expect(await boundedCache.getOrList("s1", "d_overflow", overflowLoader)).toBeNull();
     expect(overflowLoader).toHaveBeenCalledTimes(0);
     expect(await p1).toBeNull();
-    // After inFlightTimeoutMs elapses, the stuck slot is reclaimed and d_overflow runs normally
+    // After inFlightTimeoutMs fires, abortableHang is aborted & settled, reclaiming the slot
     await new Promise((r) => setTimeout(r, 35));
     expect(await boundedCache.getOrList("s1", "d_overflow", overflowLoader)).toHaveLength(1);
     expect(overflowLoader).toHaveBeenCalledTimes(1);
+
+    // Non-abortable hung loader still counts against maxInFlight so hangs cannot pile up unboundedly
+    const nonAbortableCache = new DriveDirectoryTreeCache({
+      timeoutMs: 10,
+      inFlightTimeoutMs: 20,
+      negativeTtlMs: 10,
+      maxInFlight: 1,
+    });
+    const trulyStuck = vi.fn(() => new Promise<PackageTreeFile[]>(() => undefined));
+    const blockedLoader = vi.fn(async () => [{ path: "y.mkv", providerFileId: "fy", sizeBytes: 1 }]);
+    expect(await nonAbortableCache.getOrList("s1", "d_hang", trulyStuck)).toBeNull();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await nonAbortableCache.getOrList("s1", "d_other", blockedLoader)).toBeNull();
+    expect(blockedLoader).toHaveBeenCalledTimes(0);
   });
 });
 
@@ -618,7 +637,7 @@ describe("Virtual Emby external subtitle endpoints", () => {
     );
     expect(shortSubRes.kind).toBe("subtitle-proxy");
 
-    // 4. Scoped token minted for ep_an_154494_1_1 CANNOT access mov_888's subtitle
+    // 4. Scoped token minted for ep_an_154494_1_1 CANNOT access mov_888's subtitle or malformed non-numeric index
     const msIdQuark = encodeEmbyMediaSourceId(driveQuark.id, "vid_sidu_qk");
     const crossItem = await handleVirtualEmbyRequest(
       makeReq("GET", `/Videos/mov_888/${msIdQuark}/Subtitles/1/0/Stream.srt`, {
@@ -627,6 +646,14 @@ describe("Virtual Emby external subtitle endpoints", () => {
       ctx,
     );
     expect(crossItem.kind === "json" && crossItem.status).toBe(401);
+
+    const nonNumericIndex = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/ep_an_154494_1_1/${msId115}/Subtitles/abc/0/Stream.ass`, {
+        query: { api_key: parsed.searchParams.get("api_key")! },
+      }),
+      ctx,
+    );
+    expect(nonNumericIndex.kind === "json" && nonNumericIndex.status).toBe(401);
 
     // 5. Remote mode (allowProxyStreams=false) refuses Quark subtitle requests with 403
     //    while still allowing 115 external subtitle delivery!

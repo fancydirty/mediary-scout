@@ -523,10 +523,12 @@ interface CachedTreeEntry {
 
 export class DriveDirectoryTreeCache {
   private readonly entries = new Map<string, CachedTreeEntry>();
-  /** Underlying in-flight loader promises stay deduplicated until they settle OR hit
-   *  the hard `inFlightTimeoutMs` ceiling (and capped by `maxInFlight`), preventing
-   *  both duplicate bursts after caller timeouts and unbounded pending-promise leaks. */
-  private readonly inFlight = new Map<string, Promise<PackageTreeFile[] | null>>();
+  /** Active in-flight loader promises stay deduplicated until they settle or hit
+   *  `inFlightTimeoutMs` (which aborts the loader signal and writes a negative cache
+   *  entry), while `activeLoaders` tracks truly unsettled promises against `maxInFlight`
+   *  so non-abortable hangs can never exceed the global concurrency ceiling. */
+  private readonly inFlight = new Map<string, { promise: Promise<PackageTreeFile[] | null>; abort: AbortController }>();
+  private activeLoaderCount = 0;
   private readonly generation = new Map<string, number>();
   private readonly positiveTtlMs: number;
   private readonly negativeTtlMs: number;
@@ -589,11 +591,19 @@ export class DriveDirectoryTreeCache {
     const key = this.cacheKey(storageId, directoryId);
     this.bumpGeneration(key);
     this.entries.delete(key);
-    this.inFlight.delete(key);
+    const active = this.inFlight.get(key);
+    if (active) {
+      active.abort.abort(new Error("Directory cache entry invalidated"));
+      this.inFlight.delete(key);
+    }
   }
 
   clear(): void {
-    for (const key of new Set([...this.entries.keys(), ...this.inFlight.keys()])) {
+    for (const [key, active] of this.inFlight) {
+      this.bumpGeneration(key);
+      active.abort.abort(new Error("Directory cache cleared"));
+    }
+    for (const key of this.entries.keys()) {
       this.bumpGeneration(key);
     }
     this.entries.clear();
@@ -608,7 +618,7 @@ export class DriveDirectoryTreeCache {
   async getOrList(
     storageId: string,
     directoryId: string,
-    loader: () => Promise<PackageTreeFile[]>,
+    loader: (signal: AbortSignal) => Promise<PackageTreeFile[]>,
     signal?: AbortSignal,
   ): Promise<PackageTreeFile[] | null> {
     if (!directoryId.trim()) return null;
@@ -627,22 +637,35 @@ export class DriveDirectoryTreeCache {
       this.entries.delete(key);
     }
 
-    let shared = this.inFlight.get(key);
+    let shared = this.inFlight.get(key)?.promise;
     if (!shared) {
-      if (this.inFlight.size >= this.maxInFlight) {
+      if (this.inFlight.size >= this.maxInFlight || this.activeLoaderCount >= this.maxInFlight) {
         return null;
       }
       const startedGen = this.generation.get(key) ?? 0;
-      let promise: Promise<PackageTreeFile[] | null> | null = null;
-      promise = (async (): Promise<PackageTreeFile[] | null> => {
+      const loaderAbort = new AbortController();
+      const entry: { promise: Promise<PackageTreeFile[] | null>; abort: AbortController } = {
+        promise: Promise.resolve(null),
+        abort: loaderAbort,
+      };
+      this.activeLoaderCount += 1;
+      const loadPromise = Promise.resolve()
+        .then(() => loader(loaderAbort.signal))
+        .finally(() => {
+          this.activeLoaderCount = Math.max(0, this.activeLoaderCount - 1);
+        });
+      loadPromise.catch(() => undefined);
+
+      entry.promise = (async (): Promise<PackageTreeFile[] | null> => {
         let hardTimer: ReturnType<typeof setTimeout> | null = null;
         try {
-          const loadPromise = Promise.resolve().then(loader);
-          loadPromise.catch(() => undefined);
           const files = await Promise.race([
             loadPromise,
             new Promise<null>((resolve) => {
-              hardTimer = setTimeout(() => resolve(null), this.inFlightTimeoutMs);
+              hardTimer = setTimeout(() => {
+                loaderAbort.abort(new Error("Directory listing timed out"));
+                resolve(null);
+              }, this.inFlightTimeoutMs);
             }),
           ]);
           this.store(key, startedGen, files);
@@ -652,13 +675,13 @@ export class DriveDirectoryTreeCache {
           return null;
         } finally {
           if (hardTimer !== null) clearTimeout(hardTimer);
-          if (this.inFlight.get(key) === promise) {
+          if (this.inFlight.get(key) === entry) {
             this.inFlight.delete(key);
           }
         }
       })();
-      this.inFlight.set(key, promise);
-      shared = promise;
+      this.inFlight.set(key, entry);
+      shared = entry.promise;
     }
 
     return new Promise<PackageTreeFile[] | null>((resolve) => {
