@@ -5,7 +5,8 @@ import { connection } from "next/server";
 import { headers } from "next/headers";
 import { Suspense } from "react";
 import { Bell, Bot, Cable, CalendarClock, Clapperboard, ExternalLink, Gauge, KeyRound, Languages, Radio, RefreshCw, ShieldCheck, Subtitles, TriangleAlert, Tv, Users } from "lucide-react";
-import { AppSidebar } from "../../components/app-sidebar";
+import { CinemaShell } from "../../components/cinema-shell";
+import { MuseMemoriesPanel } from "../../components/settings/muse-memories-panel";
 import { AddDriveBrandTabs } from "../../components/add-drive-brand-tabs";
 import { TestConnectionButton } from "../../components/test-connection-button";
 import { UnbindStorageButton } from "../../components/unbind-storage-button";
@@ -87,7 +88,6 @@ import {
   JEV_MODEL_SETTING_KEY,
   PANSOU_BASE_URL_SETTING_KEY,
   PANSOU_HEALTH_SETTING_KEY,
-  resolveGlobalWorkspace,
   resolveIsDesktop,
 } from "../../lib/workflow-runtime";
 import {
@@ -113,26 +113,29 @@ export default function SettingsPage({
   searchParams: Promise<{ w?: string }>;
 }) {
   return (
-    <div className="app-shell">
-      {/* Only the sidebar depends on the active drive (`?w`); wrap just it in
-          Suspense so the static shell + per-section streaming stay intact and the
-          route still prerenders (cacheComponents). Fallback = primary sidebar. */}
-      <Suspense fallback={<AppSidebar active="settings" />}>
-        <SettingsSidebar searchParams={searchParams} />
-      </Suspense>
-      <main className="main product-main">
-        <div className="section-heading library-heading">
+    <CinemaShell active="settings">
+      <div className="m2-container pt-10 pb-16">
+        <header className="mb-8 flex flex-wrap items-end justify-between gap-4 border-b border-[var(--m2-rule-subtle)] pb-6">
           <div>
-            <h1>设置</h1>
-            <p>网盘连接与系统配置</p>
+            <h1 className="m2-display text-[clamp(26px,3vw,34px)] text-[var(--m2-ink)]">设置</h1>
+            <p className="mt-1.5 text-sm text-[var(--m2-ink-2)]">
+              网盘连接、影伴大模型、选源偏好与系统配置
+            </p>
           </div>
-        </div>
+          <GitHubNameplate />
+        </header>
+
         {isDemoMode() ? (
-          <div className="settings-card">
-            <p>
-              🔭 这是只读演示站,不提供网盘连接、登录与任何写入设置。
-              想真正使用(连 夸克/UC/115/光鸭/123/天翼、配 LLM key、自定义画质/通知)请{" "}
-              <a href="https://github.com/fancydirty/mediary-scout" target="_blank" rel="noreferrer">
+          <div className="settings-card p-6">
+            <p className="text-sm leading-relaxed text-[var(--m2-ink-2)]">
+              这是只读演示站，不提供网盘连接、登录与任何写入设置。想真正使用（连 夸克/UC/115/光鸭/123/天翼、配大模型
+              Key、自定义画质与通知）请{" "}
+              <a
+                href="https://github.com/fancydirty/mediary-scout"
+                target="_blank"
+                rel="noreferrer"
+                className="text-[var(--m2-accent-text)] underline underline-offset-4"
+              >
                 自部署
               </a>
               。
@@ -144,95 +147,89 @@ export default function SettingsPage({
               <SettingsAttentionSection searchParams={searchParams} />
             </Suspense>
             <Suspense fallback={<div className="skeleton skeleton-heading" />}>
-            <SettingsTabs
-              drives={
-                <Suspense fallback={<div className="skeleton skeleton-heading" />}>
-                  <Pan115Section />
-                </Suspense>
-              }
-              services={
-                <>
+              <SettingsTabs
+                drives={
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
-                    <LlmConfigSection />
+                    <Pan115Section />
                   </Suspense>
-                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
-                    <TmdbApiKeySection />
-                  </Suspense>
-                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
-                    <ResourceProviderSection />
-                  </Suspense>
-                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
-                    <SubtitleSourceSection />
-                  </Suspense>
-                </>
-              }
-              preferences={
-                <>
-                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
-                    <PreferredLanguageSection />
-                  </Suspense>
-                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
-                    <QualityPreferenceSection />
-                  </Suspense>
-                </>
-              }
-              patrol={
-                <>
-                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
-                    <VirtualEmbySection />
-                  </Suspense>
-                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
-                    <DailySweepSection />
-                  </Suspense>
-                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
-                    <MediaServerRefreshSection />
-                  </Suspense>
-                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
-                    <PushNotificationSection />
-                  </Suspense>
-                </>
-              }
-              update={
-                <Suspense fallback={null}>
-                  <UpdateSection />
-                </Suspense>
-              }
-              account={
-                <>
+                }
+                services={
+                  <>
+                    <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                      <LlmConfigSection />
+                    </Suspense>
+                    <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                      <TmdbApiKeySection />
+                    </Suspense>
+                    <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                      <ResourceProviderSection />
+                    </Suspense>
+                    <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                      <SubtitleSourceSection />
+                    </Suspense>
+                  </>
+                }
+                preferences={
+                  <>
+                    <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                      <PreferredLanguageSection />
+                    </Suspense>
+                    <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                      <QualityPreferenceSection />
+                    </Suspense>
+                    <MuseMemoriesPanel />
+                  </>
+                }
+                patrol={
+                  <>
+                    <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                      <VirtualEmbySection />
+                    </Suspense>
+                    <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                      <DailySweepSection />
+                    </Suspense>
+                    <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                      <MediaServerRefreshSection />
+                    </Suspense>
+                    <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                      <PushNotificationSection />
+                    </Suspense>
+                  </>
+                }
+                update={
                   <Suspense fallback={null}>
-                    <PasswordChangeSection />
+                    <UpdateSection />
                   </Suspense>
-                  <Suspense fallback={null}>
-                    <AccountManagementSection />
-                  </Suspense>
-                </>
-              }
-              // Fallback is null, not a skeleton: a skeleton element would stream
-              // into the slot and the empty-slot observer would read the tab as
-              // visible before we know whether the viewer is the 站主.
-              remote={
-                // 桌面版没有远程访问功能(自托管才有):slot 置空 →
-                // SettingsTabs 观察不到内容 → 「远程访问」tab 不出现。
-                resolveIsDesktop() ? null : (
-                  <Suspense fallback={null}>
-                    <RemoteAccessSection searchParams={searchParams} />
-                  </Suspense>
-                )
-              }
-            />
+                }
+                account={
+                  <>
+                    <Suspense fallback={null}>
+                      <PasswordChangeSection />
+                    </Suspense>
+                    <Suspense fallback={null}>
+                      <AccountManagementSection />
+                    </Suspense>
+                  </>
+                }
+                // Fallback is null, not a skeleton: a skeleton element would stream
+                // into the slot and the empty-slot observer would read the tab as
+                // visible before we know whether the viewer is the 站主.
+                remote={
+                  // 桌面版没有远程访问功能(自托管才有):slot 置空 →
+                  // SettingsTabs 观察不到内容 → 「远程访问」tab 不出现。
+                  resolveIsDesktop() ? null : (
+                    <Suspense fallback={null}>
+                      <RemoteAccessSection searchParams={searchParams} />
+                    </Suspense>
+                  )
+                }
+              />
             </Suspense>
           </>
         )}
-        <GitHubNameplate />
-      </main>
-    </div>
+      </div>
+    </CinemaShell>
   );
-}
-
-async function SettingsSidebar({ searchParams }: { searchParams: Promise<{ w?: string }> }) {
-  const { w } = await searchParams;
-  const workspace = await resolveGlobalWorkspace(w);
-  return <AppSidebar active="settings" basePath={workspace.basePath} activeStorageId={workspace.activeStorageId} />;
 }
 
 async function SettingsAttentionSection({

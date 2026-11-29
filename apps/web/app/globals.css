@@ -1,4 +1,5 @@
-/* Media Track — Spotify design language (see apps/web/DESIGN.md) */
+/* Media Track — Legacy styles harmonized with Mediary 2.0 Tailwind v4 cascade layers */
+@layer theme, base, components, utilities;
 
 :root {
   color-scheme: dark;
@@ -31,38 +32,40 @@
     -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
 }
 
-* {
-  box-sizing: border-box;
-}
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
 
-html,
-body {
-  margin: 0;
-  padding: 0;
-  background: var(--bg-base);
-  color: var(--text);
-  font-family: var(--font-stack);
-  font-size: 14px;
-  line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
-}
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg-base);
+    color: var(--text);
+    font-family: var(--font-stack);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
 
-a {
-  color: inherit;
-  text-decoration: none;
-}
+  a {
+    color: inherit;
+    text-decoration: none;
+  }
 
-h1,
-h2,
-h3 {
-  margin: 0;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-}
+  h1,
+  h2,
+  h3 {
+    margin: 0;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
 
-p {
-  margin: 0;
-  color: var(--text-muted);
+  p {
+    margin: 0;
+    color: var(--text-muted);
+  }
 }
 
 /* ---------- shell ---------- */

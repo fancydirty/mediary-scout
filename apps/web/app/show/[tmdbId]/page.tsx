@@ -13,7 +13,7 @@ import {
 } from "@media-track/workflow";
 import { AcquiringPoller } from "../../../components/acquiring-poller";
 import { AcquisitionLockProvider } from "../../../components/acquisition-lock";
-import { AppSidebar } from "../../../components/app-sidebar";
+import { CinemaShell } from "../../../components/cinema-shell";
 import { DirectPlayButton } from "../../../components/direct-play-button";
 import { GitHubNameplate } from "../../../components/github-nameplate";
 import { BackLink } from "../../../components/back-link";
@@ -76,23 +76,20 @@ export default function ShowPage({
   // streams inside one Suspense — cacheComponents forbids reading uncached data
   // outside a boundary. The fallback mirrors the shell (sidebar + hub skeleton).
   return (
-    <div className="app-shell">
-      <Suspense
-        fallback={
-          <ShowShell active="none">
-            <HubSkeleton backLabel="返回" backHref="/?tab=search" />
-          </ShowShell>
-        }
-      >
-        <ShowContent params={params} searchParams={searchParams} />
-      </Suspense>
-    </div>
+    <Suspense
+      fallback={
+        <ShowShell active="none">
+          <HubSkeleton backLabel="返回" backHref="/" />
+        </ShowShell>
+      }
+    >
+      <ShowContent params={params} searchParams={searchParams} />
+    </Suspense>
   );
 }
 
 function ShowShell({
   active,
-  basePath = "/",
   activeStorageId,
   children,
 }: {
@@ -102,10 +99,13 @@ function ShowShell({
   children: ReactNode;
 }) {
   return (
-    <>
-      <AppSidebar active={active} basePath={basePath} activeStorageId={activeStorageId} />
-      <main className="main product-main product-main-hub">{children}</main>
-    </>
+    <CinemaShell active={active === "library" ? "library" : "none"} storageId={activeStorageId}>
+      <div className="m2-container">
+        <div className="main product-main product-main-hub" style={{ padding: 0, background: "transparent" }}>
+          {children}
+        </div>
+      </div>
+    </CinemaShell>
   );
 }
 

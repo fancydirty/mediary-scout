@@ -102,56 +102,65 @@ export function SettingsTabs(props: {
     (tab) => !isObserved(tab.id) || observedVisible[tab.id] === true,
   );
   const onTablistKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+    if (
+      event.key !== "ArrowRight" &&
+      event.key !== "ArrowLeft" &&
+      event.key !== "ArrowDown" &&
+      event.key !== "ArrowUp"
+    ) {
+      return;
+    }
     event.preventDefault();
     // Roving tabindex：方向键以「焦点所在 tab」为基准，不是 active——back/forward
     // 或账号 tab 迟到显现时两者会分离，按 active 起跳会从错误位置移动。
     const focusedId = (event.target as HTMLElement).id?.replace("settings-tab-", "");
     const focusedIndex = visibleTabs.findIndex((tab) => tab.id === focusedId);
     const index = focusedIndex >= 0 ? focusedIndex : visibleTabs.findIndex((tab) => tab.id === active);
-    const step = event.key === "ArrowRight" ? 1 : -1;
+    const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
     const next = visibleTabs[(index + step + visibleTabs.length) % visibleTabs.length]!;
     select(next.id);
     document.getElementById(`settings-tab-${next.id}`)?.focus();
   };
 
   return (
-    <>
-      <div className="settings-tabs" role="tablist" aria-label="设置分区" onKeyDown={onTablistKeyDown}>
+    <div className="m2-settings-grid">
+      <div className="m2-settings-rail" role="tablist" aria-label="设置分区" onKeyDown={onTablistKeyDown}>
         {visibleTabs.map((tab) => (
           <button
             key={tab.id}
             id={`settings-tab-${tab.id}`}
             type="button"
             role="tab"
-            className={`settings-tab${active === tab.id ? " is-active" : ""}`}
+            className={`m2-settings-rail-tab${active === tab.id ? " is-active" : ""}`}
             aria-selected={active === tab.id}
             aria-controls={`settings-panel-${tab.id}`}
             tabIndex={active === tab.id ? 0 : -1}
             onClick={() => select(tab.id)}
           >
-            {tab.label}
+            <span>{tab.label}</span>
           </button>
         ))}
       </div>
-      {panels.map((panel) => (
-        <div
-          key={panel.id}
-          id={`settings-panel-${panel.id}`}
-          role="tabpanel"
-          aria-labelledby={`settings-tab-${panel.id}`}
-          ref={
-            isObserved(panel.id)
-              ? (node) => {
-                  observedRefs.current.set(panel.id as ObservedSettingsTabId, node);
-                }
-              : undefined
-          }
-          hidden={active !== panel.id}
-        >
-          {panel.content}
-        </div>
-      ))}
-    </>
+      <div className="m2-settings-content min-w-0">
+        {panels.map((panel) => (
+          <div
+            key={panel.id}
+            id={`settings-panel-${panel.id}`}
+            role="tabpanel"
+            aria-labelledby={`settings-tab-${panel.id}`}
+            ref={
+              isObserved(panel.id)
+                ? (node) => {
+                    observedRefs.current.set(panel.id as ObservedSettingsTabId, node);
+                  }
+                : undefined
+            }
+            hidden={active !== panel.id}
+          >
+            {panel.content}
+          </div>
+        ))}
+      </div>
+    </div>
   );
 }

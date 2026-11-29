@@ -2,8 +2,7 @@ import Link from "next/link";
 import { connection } from "next/server";
 import { Suspense } from "react";
 import { ArrowLeft, Film, TriangleAlert } from "lucide-react";
-import { AppSidebar } from "../../../components/app-sidebar";
-import { GitHubNameplate } from "../../../components/github-nameplate";
+import { CinemaShell } from "../../../components/cinema-shell";
 import { ForeignWorkImportForm } from "../../../components/foreign-work-import-form";
 import { getForeignWorkReview } from "../../../lib/workflow-runtime";
 
@@ -13,23 +12,20 @@ export default function ForeignWorkPage({
   params: Promise<{ workflowRunId: string }>;
 }) {
   return (
-    <div className="app-shell">
-      <AppSidebar active="notifications" />
-      <main className="main product-main">
+    <CinemaShell active="spaces">
+      <div className="m2-container pt-8 pb-16">
         <Link
-          className="nav-item"
-          href="/notifications"
-          style={{ display: "inline-flex", marginBottom: 16 }}
+          className="mb-6 inline-flex items-center gap-2 rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-4 py-2 text-xs font-medium text-[var(--m2-ink-2)] transition hover:border-[var(--m2-rule-strong)] hover:text-[var(--m2-ink)]"
+          href="/spaces"
         >
-          <ArrowLeft size={16} aria-hidden />
-          返回通知
+          <ArrowLeft size={14} aria-hidden />
+          返回空间
         </Link>
         <Suspense fallback={<div className="skeleton skeleton-heading" />}>
           <ForeignWorkReview params={params} />
         </Suspense>
-        <GitHubNameplate />
-      </main>
-    </div>
+      </div>
+    </CinemaShell>
   );
 }
 

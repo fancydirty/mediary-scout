@@ -1,11 +1,16 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useRef, useState, useTransition } from "react";
 import { useRouter } from "../lib/use-router";
-import { Check, LoaderCircle } from "lucide-react";
+import { Check, LoaderCircle, Sparkles } from "lucide-react";
 import { saveLlmConfigAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
 import { LlmTestConnectionButton } from "./llm-test-connection-button";
+
+const DEEPSEEK_FLASH_PRESET = {
+  baseURL: "https://api.deepseek.com/v1",
+  modelId: "deepseek-flash",
+} as const;
 
 export function LlmConfigForm({
   baseURL: initialBaseURL,
@@ -17,6 +22,7 @@ export function LlmConfigForm({
   apiKeySet: boolean;
 }) {
   const router = useRouter();
+  const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const [isPending, startTransition] = useTransition();
   const [baseURL, setBaseURL] = useState(initialBaseURL);
   const [modelId, setModelId] = useState(initialModelId);
@@ -24,6 +30,13 @@ export function LlmConfigForm({
   // set/replace it. Blank submit keeps the stored key.
   const [apiKey, setApiKey] = useState("");
   const [result, setResult] = useState<string | null>(null);
+
+  const applyDeepSeekPreset = () => {
+    setBaseURL(DEEPSEEK_FLASH_PRESET.baseURL);
+    setModelId(DEEPSEEK_FLASH_PRESET.modelId);
+    setResult("已填入 DeepSeek 官方预设（deepseek-flash），粘贴 API Key 后点保存即可");
+    apiKeyInputRef.current?.focus();
+  };
 
   const handleSave = () => {
     startTransition(async () => {
@@ -76,6 +89,7 @@ export function LlmConfigForm({
       <div className="push-field">
         <label className="push-label">API Key</label>
         <input
+          ref={apiKeyInputRef}
           type="password"
           className="setting-control"
           value={apiKey}
@@ -91,6 +105,16 @@ export function LlmConfigForm({
           保存
         </button>
         <LlmTestConnectionButton />
+        <button
+          type="button"
+          className="ghost-button"
+          onClick={applyDeepSeekPreset}
+          disabled={isPending}
+          title="填入 DeepSeek 官方接口与 deepseek-flash 模型"
+        >
+          <Sparkles size={13} aria-hidden />
+          DeepSeek 一键预设
+        </button>
         {result ? <span className="panel-note">{result}</span> : null}
       </div>
     </div>

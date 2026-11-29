@@ -1,21 +1,29 @@
 import type { Metadata } from "next";
 import { Analytics } from "@vercel/analytics/next";
+import "@fontsource-variable/geist";
+import "@fontsource-variable/fraunces";
 import "./globals.css";
+import "./mediary-2.css";
 import { isDemoMode } from "../lib/demo-mode";
 
 export const metadata: Metadata = {
-  title: "巡影 · Mediary Scout",
-  description: "自建网盘的媒体获取 agent —— 搜索、转存、验证、追踪补缺。",
+  title: "巡影 · Mediary",
+  description: "你的私人影院与影伴——找片、追更、配字幕、直接播放。",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    // suppressHydrationWarning: browser extensions (e.g. 沉浸式翻译) inject
-    // attributes like data-immersive-translate-page-theme onto <html> before
-    // React hydrates, which would otherwise flag a false hydration mismatch.
-    // This suppresses ONLY this element's own attribute diff (one level) — real
-    // mismatches in the tree below still surface.
-    <html lang="zh-CN" suppressHydrationWarning>
+    // suppressHydrationWarning: browser extensions (e.g. 沉浸式翻译) and our
+    // saved theme script set attributes on <html> before React hydrates.
+    <html lang="zh-CN" data-theme="spotify" suppressHydrationWarning>
+      <head>
+        <script
+          dangerouslySetInnerHTML={{
+            __html:
+              "try{var t=localStorage.getItem('mediary-theme');if(t==='obsidian'||t==='spotify'){document.documentElement.setAttribute('data-theme',t);}}catch(e){}",
+          }}
+        />
+      </head>
       <body suppressHydrationWarning>
         {isDemoMode() ? (
           <div className="demo-banner">

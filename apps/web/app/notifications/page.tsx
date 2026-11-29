@@ -21,8 +21,7 @@ import type { NotificationEvent, NotificationReportStatus } from "@media-track/w
 import { getStorageBrand, isRegisteredStorageProvider, landedSize } from "@media-track/workflow";
 import { NotificationsSeenMarker } from "../../components/notifications-seen-marker";
 import { DemoSessionNotifications } from "../../components/demo-session-notifications";
-import { AppSidebar } from "../../components/app-sidebar";
-import { GitHubNameplate } from "../../components/github-nameplate";
+import { CinemaShell } from "../../components/cinema-shell";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import {
   ensureDemoSeeded,
@@ -77,10 +76,9 @@ export default function NotificationsPage({
 
 function NotificationsShell() {
   return (
-    <div className="app-shell">
-      <AppSidebar active="notifications" />
-      <main className="main product-main" aria-busy="true" />
-    </div>
+    <CinemaShell active="spaces">
+      <div className="m2-container" aria-busy="true" />
+    </CinemaShell>
   );
 }
 
@@ -88,23 +86,27 @@ async function NotificationsSurface({ searchParams }: { searchParams: Promise<{ 
   const { w } = await searchParams;
   const workspace = await resolveGlobalWorkspace(w);
   return (
-    <div className="app-shell">
-      <AppSidebar active="notifications" basePath={workspace.basePath} activeStorageId={workspace.activeStorageId} />
-      <main className="main product-main">
+    <CinemaShell active="spaces" storageId={workspace.activeStorageId}>
+      <div className="m2-container">
         <NotificationsSeenMarker />
-        <div className="section-heading library-heading">
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1>通知</h1>
-            <p>每天的资源获取与追踪日报</p>
+            <h1 className="m2-display m-0 mb-1 text-2xl font-semibold text-[var(--m2-ink)]">片源动态记录</h1>
+            <p className="m-0 text-sm text-[var(--m2-ink-2)]">近 7 天的入库、追更与异常记录（平时已在「空间 → 片源巡检」中自动收束）。</p>
           </div>
+          <Link
+            href="/spaces?space=health"
+            className="inline-flex h-9 items-center rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] px-4 text-xs font-medium text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
+          >
+            前往片源巡检 →
+          </Link>
         </div>
         <DemoSessionNotifications />
         <Suspense fallback={<FeedSkeleton />}>
           <NotificationFeed connectedStorageId={workspace.connectedStorageId} />
         </Suspense>
-        <GitHubNameplate />
-      </main>
-    </div>
+      </div>
+    </CinemaShell>
   );
 }
 

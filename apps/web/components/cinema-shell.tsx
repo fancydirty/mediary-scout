@@ -1,0 +1,159 @@
+"use client";
+
+import { useEffect, useState, type ReactNode } from "react";
+import Link from "next/link";
+import { Film, LayoutGrid, MessageCircle, Play, Search, Settings } from "lucide-react";
+import { CinemaOverlayProvider, useCinemaOverlay } from "./cinema-overlay-context";
+import { ActivityIsland } from "./activity-island";
+import { DualSearchModal } from "./dual-search-modal";
+import { MediaDetailSheet } from "./media-detail-sheet";
+import { ThemeSwitcher } from "./theme-switcher";
+
+export type CinemaNavTab = "library" | "muse" | "spaces" | "settings" | "none";
+
+export function CinemaShell({
+  active,
+  storageId,
+  libraryCount,
+  hasSpaceAttention = false,
+  accountSlot,
+  children,
+}: {
+  active: CinemaNavTab;
+  storageId?: string | undefined;
+  libraryCount?: number | undefined;
+  hasSpaceAttention?: boolean;
+  accountSlot?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <CinemaOverlayProvider>
+      <CinemaShellInner
+        active={active}
+        storageId={storageId}
+        libraryCount={libraryCount}
+        hasSpaceAttention={hasSpaceAttention}
+        accountSlot={accountSlot}
+      >
+        {children}
+      </CinemaShellInner>
+      <DualSearchModal storageId={storageId} />
+      <MediaDetailSheet storageId={storageId} />
+    </CinemaOverlayProvider>
+  );
+}
+
+function CinemaShellInner({
+  active,
+  storageId,
+  libraryCount,
+  hasSpaceAttention,
+  accountSlot,
+  children,
+}: {
+  active: CinemaNavTab;
+  storageId?: string | undefined;
+  libraryCount?: number | undefined;
+  hasSpaceAttention: boolean;
+  accountSlot?: ReactNode;
+  children: ReactNode;
+}) {
+  const [scrolled, setScrolled] = useState(false);
+  const { openSearch } = useCinemaOverlay();
+
+  useEffect(() => {
+    const onScroll = () => setScrolled(window.scrollY > 18);
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  const navItems: Array<{ id: CinemaNavTab; label: string; href: string; dot?: boolean }> = [
+    { id: "library", label: "片库", href: "/" },
+    { id: "muse", label: "影伴", href: "/muse" },
+    { id: "spaces", label: "空间", href: "/spaces", dot: hasSpaceAttention },
+    { id: "settings", label: "设置", href: "/settings" },
+  ];
+
+  return (
+    <div className="m2-shell">
+      <header className={`m2-topbar${scrolled ? " is-scrolled" : ""}`}>
+        <div className="m2-topbar-inner">
+          <Link href="/" className="m2-brand" aria-label="巡影首页">
+            <span className="m2-brand-mark" aria-hidden="true">
+              <Play size={12} fill="currentColor" strokeWidth={0} />
+            </span>
+            <span className="m2-brand-word">巡影</span>
+            <span className="m2-brand-sub">Mediary</span>
+          </Link>
+
+          <nav className="m2-nav-center" aria-label="主导航">
+            {navItems.map((item) => (
+              <Link
+                key={item.id}
+                href={item.href}
+                aria-current={active === item.id ? "page" : undefined}
+                className={`m2-nav-tab${active === item.id ? " is-active" : ""}`}
+              >
+                {item.label}
+                {item.dot ? <span className="m2-nav-dot" aria-hidden="true" /> : null}
+              </Link>
+            ))}
+          </nav>
+
+          <div className="m2-topbar-right">
+            <button
+              type="button"
+              onClick={() => openSearch("")}
+              className="m2-search-pill"
+              aria-label="搜片库或全网直接获取"
+            >
+              <Search size={15} aria-hidden="true" />
+              <span className="m2-search-text">搜片直接获取…</span>
+              <span className="m2-kbd m2-search-kbd" aria-hidden="true">
+                ⌘K
+              </span>
+            </button>
+
+            <ActivityIsland storageId={storageId} />
+            {accountSlot ? <div className="hidden md:flex">{accountSlot}</div> : null}
+          </div>
+        </div>
+      </header>
+
+      <main className="m2-main">{children}</main>
+
+      <footer className="m2-footer">
+        <span>巡影 Mediary · 私人影院</span>
+        <div className="m2-tabular flex flex-wrap items-center gap-3">
+          {typeof libraryCount === "number" ? (
+            <>
+              <span>共 {libraryCount} 部影视</span>
+              <span aria-hidden="true">·</span>
+            </>
+          ) : null}
+          <ThemeSwitcher />
+        </div>
+      </footer>
+
+      <nav className="m2-mobile-bar" aria-label="底部导航">
+        <Link href="/" className={`m2-mobile-tab${active === "library" ? " is-active" : ""}`}>
+          <Film size={18} aria-hidden="true" />
+          片库
+        </Link>
+        <Link href="/muse" className={`m2-mobile-tab${active === "muse" ? " is-active" : ""}`}>
+          <MessageCircle size={18} aria-hidden="true" />
+          影伴
+        </Link>
+        <Link href="/spaces" className={`m2-mobile-tab${active === "spaces" ? " is-active" : ""}`}>
+          <LayoutGrid size={18} aria-hidden="true" />
+          空间
+        </Link>
+        <Link href="/settings" className={`m2-mobile-tab${active === "settings" ? " is-active" : ""}`}>
+          <Settings size={18} aria-hidden="true" />
+          设置
+        </Link>
+      </nav>
+    </div>
+  );
+}
