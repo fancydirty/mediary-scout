@@ -32,12 +32,15 @@ afterAll(() => {
 const makeRequest = (opts: {
   path?: string;
   rawUrlPath?: string;
+  method?: string;
+  authorization?: string;
   cf?: boolean;
   staleAuthCookie?: boolean;
   session?: boolean;
 }): NextRequest => {
   const headers = new Headers();
   if (opts.cf) headers.set("cf-ray", "8f3abc-LAX");
+  if (opts.authorization) headers.set("authorization", opts.authorization);
   const cookies = new Map<string, { name: string; value: string }>();
   // `mt_auth_required` is no longer written by anything and no longer read by
   // proxy — the gate is (multi-user || remote) + session, full stop. It is kept
@@ -51,6 +54,7 @@ const makeRequest = (opts: {
   // Preserve raw pathname (before WHATWG URL dot-segment normalization) when testing traversal paths.
   const rawPath = (opts.path ?? "/").split("?")[0] ?? "/";
   return {
+    method: opts.method ?? "GET",
     url: `http://localhost:3000${opts.rawUrlPath ?? opts.path ?? "/"}`,
     headers,
     cookies: { get: (name: string) => cookies.get(name) },
@@ -227,6 +231,44 @@ describe("proxy gate — multi-user mode", () => {
       expect(redirectsToLogin(makeRequest({ path: "/api/update/busy" }))).toBe(false);
       expect(redirectsToLogin(makeRequest({ path: "/api/update/hold" }))).toBe(false);
       expect(redirectsToLogin(makeRequest({ path: "/api/update/status" }))).toBe(true);
+    } finally {
+      delete process.env.MEDIA_TRACK_MULTI_USER;
+    }
+  });
+
+  it("多用户、无 session：桌面 mpv 的 POST /api/playback/progress 与带 Bearer 头的 GET /api/subtitles/[id] 放行，DELETE 仍拦回登录", () => {
+    process.env.MEDIA_TRACK_MULTI_USER = "1";
+    try {
+      expect(redirectsToLogin(makeRequest({ method: "POST", path: "/api/playback/progress" }))).toBe(false);
+      expect(
+        redirectsToLogin(
+          makeRequest({
+            method: "GET",
+            path: "/api/subtitles/lsub_0123456789abcdef01234567",
+            authorization: "Bearer agent_tok",
+          }),
+        ),
+      ).toBe(false);
+      // Without Authorization header, on non-ID routes like /api/subtitles/assrt, or on mutating DELETE, must still redirect to /login!
+      expect(redirectsToLogin(makeRequest({ method: "GET", path: "/api/subtitles/lsub_0123456789abcdef01234567" }))).toBe(true);
+      expect(
+        redirectsToLogin(
+          makeRequest({
+            method: "GET",
+            path: "/api/subtitles/assrt",
+            authorization: "Bearer agent_tok",
+          }),
+        ),
+      ).toBe(true);
+      expect(
+        redirectsToLogin(
+          makeRequest({
+            method: "DELETE",
+            path: "/api/subtitles/lsub_0123456789abcdef01234567",
+            authorization: "Bearer agent_tok",
+          }),
+        ),
+      ).toBe(true);
     } finally {
       delete process.env.MEDIA_TRACK_MULTI_USER;
     }

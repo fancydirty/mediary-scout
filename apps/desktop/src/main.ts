@@ -5,6 +5,7 @@ import {
   Menu,
   Notification,
   dialog,
+  ipcMain,
   nativeImage,
   net,
   shell,
@@ -12,7 +13,7 @@ import {
 } from "electron";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -38,12 +39,25 @@ import {
   shouldCheckForUpdate,
   type LatestRelease,
 } from "./update-check.js";
+import {
+  MpvPlayerManager,
+  getMpvInstallHint,
+  isAllowedMpvMediaUrl,
+  resolveMpvBinary,
+  type MpvLaunchRequest,
+  type MpvLocalSubtitleFile,
+  type MpvStructuredSubtitleRef,
+  type MpvUiEvent,
+} from "./mpv-player.js";
 
 let serverProc: ChildProcess | null = null;
+let serverBaseUrl: string | null = null;
+let serverAgentToken: string | null = null;
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
 let serverBooted = false;
+const mpvManager = new MpvPlayerManager();
 // A newer published release, once a check has found one (tray item + notification).
 let offeredUpdate: LatestRelease | null = null;
 let lastUpdateCheckAt: number | null = null;
@@ -80,13 +94,39 @@ if (!gotLock) {
     }
   });
 
-  app.on("before-quit", () => {
+  let quitCleanupStarted = false;
+  let quitCleanupDone = false;
+  app.on("before-quit", (event) => {
     isQuitting = true;
-  });
-  app.on("will-quit", () => {
-    // SIGTERM the server child so it exits cleanly; WAL keeps SQLite durable.
-    serverProc?.kill("SIGTERM");
-    serverProc = null;
+    if (quitCleanupDone) return;
+    event.preventDefault();
+    // Re-entrancy guard: double-pressing Cmd+Q MUST wait for the in-flight cleanup instead of
+    // synchronously killing `serverProc` while final playback progress is still writing to SQLite!
+    if (quitCleanupStarted) return;
+    quitCleanupStarted = true;
+
+    // Failsafe cap so quit can never hang indefinitely even if a child process stalls
+    const failsafe = setTimeout(() => {
+      quitCleanupDone = true;
+      serverProc?.kill("SIGTERM");
+      serverProc = null;
+      app.exit(0);
+    }, 5_000);
+    failsafe.unref();
+
+    void (async () => {
+      try {
+        // 1. Flush final mpv playback progress & gracefully exit mpv WHILE serverProc is still alive!
+        await mpvManager.stop({ flushTimeoutMs: 2_500 });
+      } finally {
+        clearTimeout(failsafe);
+        // 2. Now SIGTERM the local Next.js server cleanly; WAL keeps SQLite durable.
+        serverProc?.kill("SIGTERM");
+        serverProc = null;
+        quitCleanupDone = true;
+        app.exit(0);
+      }
+    })();
   });
 
   app.whenReady().then(bootstrap).catch((error: unknown) => {
@@ -99,10 +139,230 @@ if (!gotLock) {
 }
 
 async function bootstrap(): Promise<void> {
+  registerMpvIpcHandlers();
   const url = await startServer();
   createWindow(url);
   createTray();
   startUpdateChecks();
+}
+
+const ALLOWED_SUBTITLE_EXTS = new Set(["srt", "ass", "ssa", "vtt", "sup"]);
+const VALID_SUBTITLE_ID_RE = /^lsub_[a-f0-9]{16,64}$/i;
+const MAX_SUBTITLE_BYTES = 20 * 1024 * 1024;
+let playRequestSeq = 0;
+
+function isLoopbackBaseUrl(rawUrl: string | null): rawUrl is string {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pre-fetch matched subtitles from the local loopback server using `serverAgentToken`
+ * into a per-session `0o700` temp directory with real file extensions (`.ass`/`.srt`/`.sup`).
+ * NEVER passes `serverAgentToken` to `mpv` HTTP headers (prevents 302 CDN credential leak!).
+ */
+async function prefetchSubtitlesForMpv(
+  subs: readonly MpvStructuredSubtitleRef[] | undefined,
+): Promise<{ tempDir: string | null; files: MpvLocalSubtitleFile[] }> {
+  if (!subs || subs.length === 0 || !isLoopbackBaseUrl(serverBaseUrl)) {
+    return { tempDir: null, files: [] };
+  }
+
+  let tempDir: string;
+  try {
+    const parent = path.join(os.tmpdir(), "mediary-mpv-subs-");
+    tempDir = mkdtempSync(parent);
+    if (process.platform !== "win32") {
+      try {
+        mkdirSync(tempDir, { recursive: true, mode: 0o700 });
+      } catch {
+        // mkdtempSync already creates with 0o700 on POSIX
+      }
+    }
+  } catch {
+    return { tempDir: null, files: [] };
+  }
+
+  const files: MpvLocalSubtitleFile[] = [];
+  const headers: Record<string, string> = {};
+  if (serverAgentToken) {
+    headers.Authorization = `Bearer ${serverAgentToken}`;
+  }
+
+  for (let i = 0; i < Math.min(subs.length, 12); i++) {
+    const sub = subs[i]!;
+    if (!sub.id || typeof sub.id !== "string" || !VALID_SUBTITLE_ID_RE.test(sub.id)) continue;
+    const rawExt = (sub.ext ?? "").replace(/^\./, "").toLowerCase().trim();
+    const safeExt = ALLOWED_SUBTITLE_EXTS.has(rawExt) ? rawExt : "srt";
+
+    try {
+      const subUrl = `${serverBaseUrl}api/subtitles/${encodeURIComponent(sub.id)}`;
+      const res = await net.fetch(subUrl, {
+        method: "GET",
+        headers,
+        // Never follow redirects when sending the local Agent API Bearer token!
+        redirect: "manual",
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (res.status !== 200) continue;
+      const declaredLen = Number(res.headers.get("content-length") ?? "0");
+      if (Number.isFinite(declaredLen) && declaredLen > MAX_SUBTITLE_BYTES) continue;
+
+      const arr = await res.arrayBuffer();
+      if (arr.byteLength === 0 || arr.byteLength > MAX_SUBTITLE_BYTES) continue;
+
+      const localPath = path.join(tempDir, `${String(i).padStart(2, "0")}.${safeExt}`);
+      writeFileSync(localPath, Buffer.from(arr), { mode: 0o600 });
+      files.push({
+        localPath,
+        displayTitle: sub.displayTitle || `字幕 ${i + 1}`,
+        language: sub.language || "chi",
+        ...(sub.isDefault ? { isDefault: true } : {}),
+      });
+    } catch {
+      // Skip individual failing subtitle without blocking video playback
+    }
+  }
+
+  if (files.length === 0) {
+    try {
+      rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+    return { tempDir: null, files: [] };
+  }
+
+  return { tempDir, files };
+}
+
+function sendMpvEventToRenderer(ev: MpvUiEvent): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("mediary:mpv-event", ev);
+  }
+}
+
+function registerMpvIpcHandlers(): void {
+  ipcMain.handle("mediary:mpv-status", () => {
+    const binary = resolveMpvBinary({ resourcesPath: process.resourcesPath });
+    return {
+      available: binary !== null,
+      binary,
+      installHint: getMpvInstallHint(process.platform),
+    };
+  });
+
+  ipcMain.handle("mediary:mpv-stop", async () => {
+    playRequestSeq += 1;
+    await mpvManager.stop();
+    return { ok: true };
+  });
+
+  ipcMain.handle("mediary:mpv-play", async (_event, input: MpvLaunchRequest) => {
+    if (isQuitting) {
+      return { ok: false, error: "应用正在退出" };
+    }
+    if (!input || typeof input.url !== "string" || !isAllowedMpvMediaUrl(input.url)) {
+      return { ok: false, error: "播放地址无效，仅支持 http/https 媒体流。" };
+    }
+    const binary = resolveMpvBinary({ resourcesPath: process.resourcesPath });
+    if (!binary) {
+      return {
+        ok: false,
+        error: `未检测到本机 mpv 播放器。${getMpvInstallHint(process.platform)}`,
+      };
+    }
+
+    const reqSeq = ++playRequestSeq;
+    const prefetched = await prefetchSubtitlesForMpv(input.subtitles);
+    const cleanupSubs = () => {
+      if (prefetched.tempDir) {
+        try {
+          rmSync(prefetched.tempDir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    };
+
+    // Fence against superseded rapid clicks or app quit during subtitle prefetch!
+    if (reqSeq !== playRequestSeq || isQuitting) {
+      cleanupSubs();
+      return { ok: false, error: isQuitting ? "应用正在退出" : "已切换至新的播放任务" };
+    }
+
+    // Strict whitelist: NEVER trust renderer-supplied `localSubtitles` or unauthenticated `subtitleUrls`!
+    const launchRequest: MpvLaunchRequest = {
+      url: input.url,
+      title: typeof input.title === "string" ? input.title : "巡影播放",
+      ...(typeof input.startSeconds === "number" ? { startSeconds: input.startSeconds } : {}),
+      ...(typeof input.knownDurationSeconds === "number"
+        ? { knownDurationSeconds: input.knownDurationSeconds }
+        : {}),
+      ...(input.headers && typeof input.headers === "object" ? { headers: input.headers } : {}),
+      ...(prefetched.files.length > 0 ? { localSubtitles: prefetched.files } : {}),
+      ...(typeof input.embyItemId === "string" ? { embyItemId: input.embyItemId } : {}),
+      ...(typeof input.tmdbId === "number" ? { tmdbId: input.tmdbId } : {}),
+      ...(input.mediaType ? { mediaType: input.mediaType } : {}),
+      ...(typeof input.seasonNumber === "number" ? { seasonNumber: input.seasonNumber } : {}),
+      ...(typeof input.episodeNumber === "number" ? { episodeNumber: input.episodeNumber } : {}),
+    };
+
+    return mpvManager.launch(launchRequest, {
+      binaryPath: binary,
+      resourcesPath: process.resourcesPath,
+      userAgent: `MediaryDesktop/${app.getVersion()}`,
+      onCleanup: cleanupSubs,
+      onEvent: (ev) => {
+        sendMpvEventToRenderer(ev);
+      },
+      onProgress: async (ev) => {
+        if (!isLoopbackBaseUrl(serverBaseUrl) || !launchRequest.tmdbId || !launchRequest.mediaType) {
+          return;
+        }
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (serverAgentToken) {
+          headers["Authorization"] = `Bearer ${serverAgentToken}`;
+        }
+        // CRITICAL:
+        //  1. Omit `played` unless `ev.played === true` (protects sticky `played: true`).
+        //  2. Send `event: "ended"` ONLY when `ev.played === true`, else `"close"` on non-EOF exit
+        //     (so server never misinterprets an early close as finished!) + `clientTimestampMs` for reorder guard.
+        const payload: Record<string, unknown> = {
+          tmdbId: launchRequest.tmdbId,
+          mediaType: launchRequest.mediaType,
+          seasonNumber: launchRequest.seasonNumber ?? 1,
+          episodeNumber: launchRequest.episodeNumber ?? 1,
+          positionSeconds: ev.positionSeconds,
+          durationSeconds: ev.durationSeconds,
+          event: ev.ended ? (ev.played ? "ended" : "close") : "timeupdate",
+          clientTimestampMs: Date.now(),
+        };
+        if (ev.played) {
+          payload.played = true;
+        }
+        try {
+          await net.fetch(`${serverBaseUrl}api/playback/progress`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(payload),
+            redirect: "manual",
+            signal: AbortSignal.timeout(4_000),
+          });
+        } catch {
+          // Best-effort sync
+        }
+      },
+    });
+  });
 }
 
 async function startServer(): Promise<string> {
@@ -172,6 +432,8 @@ async function startServer(): Promise<string> {
     );
   });
   serverBooted = true;
+  serverBaseUrl = url;
+  serverAgentToken = agentToken;
   writeAgentManifest({
     manifestPath: agentManifestPath(os.homedir()),
     content: buildAgentManifest({ port, token: agentToken, version: app.getVersion() }),
@@ -183,12 +445,18 @@ async function startServer(): Promise<string> {
 
 function createWindow(url: string): void {
   mainWindow = new BrowserWindow({
-    width: 1200,
-    height: 800,
+    width: 1280,
+    height: 840,
     // 显示用中文主名;技术标识(appId / productName)保持英文不变 —— 改那些会让
     // 系统认成另一个应用,老用户升级时装出两份、数据还不通。
     title: "巡影 · Mediary Scout",
     show: true,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
   });
   const serverOrigin = new URL(url).origin;
   // Links out of the app (GitHub, 请作者喝杯咖啡, installer downloads) open in the system

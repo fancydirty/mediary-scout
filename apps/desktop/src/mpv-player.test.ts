@@ -1,0 +1,586 @@
+import { EventEmitter } from "node:events";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import type { ChildProcess } from "node:child_process";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  MpvIpcClient,
+  MpvPlayerManager,
+  applyMpvIpcLine,
+  buildHeaderAppendArgs,
+  buildMpvArgs,
+  buildMpvIpcPath,
+  computePlayedFlag,
+  createInitialSessionState,
+  formatIpcHttpHeaderFields,
+  getMpvInstallHint,
+  redactSensitiveText,
+  resolveMpvBinary,
+  shouldResetResumeOnStartup,
+  type MpvProgressEvent,
+  type MpvUiEvent,
+} from "./mpv-player.js";
+
+/** Fake ChildProcess backed by a real local Unix socket server emulating mpv JSON IPC! */
+class FakeMpvChild extends EventEmitter {
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  stderr = new PassThrough();
+  killedWith: Array<NodeJS.Signals | number | undefined> = [];
+  ignoreTerm = false;
+
+  kill(signal?: NodeJS.Signals | number): boolean {
+    this.killedWith.push(signal);
+    if (signal === "SIGKILL") {
+      this.simulateExit(0, "SIGKILL");
+    } else if (signal === "SIGTERM" && !this.ignoreTerm) {
+      this.simulateExit(0, "SIGTERM");
+    }
+    return true;
+  }
+
+  simulateExit(code: number | null, signal: NodeJS.Signals | null = null): void {
+    if (this.exitCode !== null || this.signalCode !== null) return;
+    this.exitCode = code;
+    this.signalCode = signal;
+    this.emit("exit", code, signal);
+  }
+}
+
+describe("resolveMpvBinary & install guidance", () => {
+  it("NEVER returns iina-cli on macOS and resolves real macOS/Windows/Linux candidates", () => {
+    const macOnlyIina = resolveMpvBinary({
+      platform: "darwin",
+      env: { HOME: "/Users/tester", PATH: "" },
+      isExecutable: (p) => p.includes("iina-cli"),
+    });
+    expect(macOnlyIina).toBeNull();
+
+    const macPorts = resolveMpvBinary({
+      platform: "darwin",
+      env: { HOME: "/Users/tester", PATH: "" },
+      isExecutable: (p) => p === "/opt/local/bin/mpv",
+    });
+    expect(macPorts).toBe("/opt/local/bin/mpv");
+
+    const winWinget = resolveMpvBinary({
+      platform: "win32",
+      env: { LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local", PATH: "" },
+      isExecutable: (p) => p.includes("WinGet") && p.endsWith("mpv.exe"),
+    });
+    expect(winWinget).toContain("WinGet");
+
+    const winScoop = resolveMpvBinary({
+      platform: "win32",
+      env: { USERPROFILE: "C:\\Users\\Alice", PATH: "" },
+      isExecutable: (p) => p.includes("scoop") && p.endsWith("mpv.exe"),
+    });
+    expect(winScoop).toContain("scoop");
+
+    expect(getMpvInstallHint("darwin")).toContain("brew install mpv");
+    expect(getMpvInstallHint("win32")).toContain("winget install shinchiro.mpv");
+  });
+
+  it("rejects directories as non-executable using real filesystem statSync.isFile()", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mpv-dir-check-"));
+    try {
+      const dirNamedMpv = path.join(tmpDir, "mpv");
+      mkdirSync(dirNamedMpv);
+      const found = resolveMpvBinary({
+        platform: process.platform,
+        env: { MEDIA_TRACK_MPV_PATH: dirNamedMpv, PATH: "" },
+      });
+      expect(found).not.toBe(dirNamedMpv);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Security invariants: IPC dir 0o700, symlink rejection, header stripping & redaction", () => {
+  it("guards macOS 104-byte sun_path cap, tightens loose 0o755 dirs to 0o700, and refuses symlinks", () => {
+    const longTmp = "/var/folders/xx/0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789/T";
+    const macSock = buildMpvIpcPath("darwin", "abc123", { tmpDir: longTmp, createDir: false });
+    expect(Buffer.byteLength(macSock, "utf8")).toBeLessThanOrEqual(96);
+    expect(macSock.startsWith("/tmp/mt-")).toBe(true);
+
+    const winPipe = buildMpvIpcPath("win32", "abc123", { createDir: false });
+    expect(winPipe.startsWith("\\\\.\\pipe\\mediary-mpv-")).toBe(true);
+
+    if (process.platform !== "win32") {
+      const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+      const sandbox = mkdtempSync(path.join("/tmp", "mpv-sec-"));
+      try {
+        // 1. Existing loose 0o755 directory MUST be tightened to 0o700!
+        const looseDir = path.join(sandbox, `mt-${uid}`);
+        mkdirSync(looseDir, { mode: 0o755 });
+        chmodSync(looseDir, 0o755);
+        const sockPath = buildMpvIpcPath(process.platform, "perm1", { tmpDir: sandbox, createDir: true });
+        expect(path.dirname(sockPath)).toBe(looseDir);
+        expect(lstatSync(looseDir).mode & 0o077).toBe(0);
+
+        // 2. Symlink at primaryDir MUST NOT be trusted (falls back to a real 0o700 dir)!
+        const symSandbox = mkdtempSync(path.join("/tmp", "mpv-sym-"));
+        const targetDir = path.join(symSandbox, "target");
+        mkdirSync(targetDir, { mode: 0o700 });
+        symlinkSync(targetDir, path.join(symSandbox, `mt-${uid}`));
+        const safeFallback = buildMpvIpcPath(process.platform, "sym1", { tmpDir: symSandbox, createDir: true });
+        expect(path.dirname(safeFallback)).not.toBe(path.join(symSandbox, `mt-${uid}`));
+        expect(lstatSync(path.dirname(safeFallback)).isSymbolicLink()).toBe(false);
+        expect(lstatSync(path.dirname(safeFallback)).mode & 0o077).toBe(0);
+        rmSync(path.dirname(safeFallback), { recursive: true, force: true });
+        rmSync(symSandbox, { recursive: true, force: true });
+      } finally {
+        rmSync(sandbox, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("strips Authorization/Cookie/Host from IPC headers and redacts Basic/MediaBrowser/X-Emby-Token/query secrets", () => {
+    const filtered = formatIpcHttpHeaderFields({
+      Authorization: "Bearer super_secret_agent_token",
+      Cookie: "mt_session=abc",
+      Host: "evil.example",
+      Referer: "https://cdn.example,with,comma/",
+      "X-Custom": "ok",
+    });
+    expect(filtered).toEqual(["Referer: https://cdn.example,with,comma/", "X-Custom: ok"]);
+
+    const hdrArgs = buildHeaderAppendArgs({
+      Authorization: "Bearer leak",
+      Accept: "video/mp4, video/x-matroska",
+    });
+    expect(hdrArgs).toEqual(["--http-header-fields-append=Accept: video/mp4, video/x-matroska"]);
+
+    const redacted = redactSensitiveText(
+      [
+        "Authorization: Basic dXNlcjpwYXNz",
+        'Authorization: MediaBrowser Client="Mediary", Token="emby_secret_99"',
+        "X-Emby-Token: emby_hdr_secret",
+        "http://127.0.0.1:3000/stream?api_key=k1&auth_key=k2&sig=k3",
+      ].join("\n"),
+    );
+    expect(redacted).not.toContain("dXNlcjpwYXNz");
+    expect(redacted).not.toContain("emby_secret_99");
+    expect(redacted).not.toContain("emby_hdr_secret");
+    expect(redacted).not.toContain("k1");
+    expect(redacted).not.toContain("k2");
+    expect(redacted).not.toContain("k3");
+  });
+
+  it("puts ZERO media URLs/tokens in argv, resets <=5s tail resume, and parses EOF", () => {
+    const args = buildMpvArgs({ ipcPath: "/tmp/mt-501/m-1234.sock", userAgent: "MediaryDesktop/2.0" });
+    const joined = args.join(" ");
+    expect(joined).toContain("--idle=once");
+    expect(joined).toContain("--force-window=immediate");
+    expect(joined).toContain("--hwdec=auto-safe");
+    expect(joined).toContain("--cache=yes");
+    expect(joined).toContain("--tls-verify=yes");
+    expect(joined).not.toContain("http://");
+    expect(joined).not.toContain("api_key=");
+
+    expect(shouldResetResumeOnStartup(0, 3600)).toBe(true);
+    expect(shouldResetResumeOnStartup(120, 3600)).toBe(false);
+    expect(shouldResetResumeOnStartup(3597, 3600)).toBe(true);
+
+    const st = createInitialSessionState(0);
+    expect(applyMpvIpcLine(st, '{"event":"file-loaded"}')).toBe(true);
+    expect(applyMpvIpcLine(st, '{"event":"property-change","name":"duration","data":45}')).toBe(true);
+    expect(applyMpvIpcLine(st, '{"event":"end-file","reason":"eof"}')).toBe(true);
+    expect(computePlayedFlag(st)).toBe(true);
+  });
+});
+
+describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", () => {
+  const serversToClose: net.Server[] = [];
+  const pathsToClean: string[] = [];
+
+  afterEach(async () => {
+    for (const s of serversToClose.splice(0)) {
+      await new Promise<void>((r) => s.close(() => r()));
+    }
+    for (const p of pathsToClean.splice(0)) {
+      try {
+        rmSync(p, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+  });
+
+  it("reassembles 3-chunk JSON frames, survives malformed UTF-8/JSON, clears pending on disconnect, and fires onClose ONCE", async () => {
+    const sockPath = buildMpvIpcPath(process.platform, `ipc_${Date.now().toString(36)}`);
+    pathsToClean.push(sockPath);
+
+    const connRef: { sock: net.Socket | null } = { sock: null };
+    const server = net.createServer((conn) => {
+      connRef.sock = conn;
+      let buf = "";
+      conn.on("data", (d) => {
+        buf += d.toString("utf8");
+        let nl = buf.indexOf("\n");
+        while (nl >= 0) {
+          const raw = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          const req = JSON.parse(raw) as { command: unknown[]; request_id: number };
+          if (req.command[0] === "hang") {
+            // Leave pending and drop socket to verify pending rejection!
+            conn.destroy();
+          } else {
+            conn.write("NOT VALID JSON {broken\n");
+            conn.write('{"event":"property-change","name":"time-pos","data":42.5}\n');
+            const reply = JSON.stringify({ error: "success", data: req.command[0], request_id: req.request_id }) + "\n";
+            conn.write(reply.slice(0, 10));
+            setTimeout(() => conn.write(reply.slice(10, 25)), 10);
+            setTimeout(() => conn.write(reply.slice(25)), 20);
+          }
+          nl = buf.indexOf("\n");
+        }
+      });
+    });
+    serversToClose.push(server);
+    setTimeout(() => server.listen(sockPath), 100);
+
+    const client = new MpvIpcClient();
+    let closeCalls = 0;
+    client.onClose(() => {
+      closeCalls += 1;
+    });
+
+    await client.connect(sockPath, { timeoutMs: 3_000 });
+    expect(await client.sendCommand(["get_property", "time-pos"])).toBe("get_property");
+
+    await expect(client.sendCommand(["hang"])).rejects.toThrow(/disconnected/);
+    client.close();
+    connRef.sock?.destroy();
+    expect(closeCalls).toBe(1);
+  });
+
+  it("switches idle=yes on file-loaded, picks ONLY explicit default subtitle, awaits slow onProgress BEFORE ended, and quits cleanly", async () => {
+    const commandsSeen: unknown[][] = [];
+    const timeline: string[] = [];
+    let activeConn: net.Socket | null = null;
+    let fakeChild: FakeMpvChild | null = null;
+    const uiEvents: MpvUiEvent[] = [];
+    let finalProgressCalls = 0;
+
+    const tempSubDir = mkdtempSync(path.join(os.tmpdir(), "mpv-sub-test-"));
+    const sub0 = path.join(tempSubDir, "00.srt");
+    const sub1 = path.join(tempSubDir, "01.ass");
+    writeFileSync(sub0, "1\n00:00:01,000 --> 00:00:02,000\nEN\n");
+    writeFileSync(sub1, "[Script Info]\nTitle: CHS\n");
+    pathsToClean.push(tempSubDir);
+
+    const manager = new MpvPlayerManager();
+    const res = await manager.launch(
+      {
+        url: "http://127.0.0.1:3000/emby/Videos/m1/stream?Static=true&api_key=TOP_SECRET_KEY",
+        title: "银翼杀手 2049",
+        startSeconds: 120,
+        knownDurationSeconds: 7200,
+        localSubtitles: [
+          { localPath: sub0, displayTitle: "English", language: "eng", isDefault: false },
+          { localPath: sub1, displayTitle: "简中特效", language: "chi", isDefault: true },
+        ],
+        embyItemId: "m1",
+      },
+      {
+        binaryPath: "/usr/local/bin/mpv",
+        connectTimeoutMs: 3_000,
+        onProgress: async (ev) => {
+          if (ev.ended) {
+            finalProgressCalls += 1;
+            timeline.push("progress_start");
+            await new Promise((r) => setTimeout(r, 50));
+            timeline.push("progress_done");
+          }
+        },
+        onEvent: (ev) => {
+          uiEvents.push(ev);
+          if (ev.type === "ended") timeline.push("ui_ended");
+        },
+        onCleanup: () => {
+          rmSync(tempSubDir, { recursive: true, force: true });
+        },
+        spawnImpl: ((_bin: string, args: readonly string[]) => {
+          const ipcArg = args.find((a) => a.startsWith("--input-ipc-server="))!;
+          const sockPath = ipcArg.replace("--input-ipc-server=", "");
+          pathsToClean.push(sockPath);
+          fakeChild = new FakeMpvChild();
+          const server = net.createServer((conn) => {
+            activeConn = conn;
+            let buf = "";
+            conn.on("data", (d) => {
+              buf += d.toString("utf8");
+              let nl = buf.indexOf("\n");
+              while (nl >= 0) {
+                const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
+                buf = buf.slice(nl + 1);
+                commandsSeen.push(msg.command);
+                conn.write(`${JSON.stringify({ error: "success", request_id: msg.request_id })}\n`);
+                if (msg.command[0] === "quit") fakeChild?.simulateExit(0);
+                nl = buf.indexOf("\n");
+              }
+            });
+          });
+          serversToClose.push(server);
+          server.listen(sockPath);
+          return fakeChild as unknown as ChildProcess;
+        }) as unknown as typeof import("node:child_process").spawn,
+      },
+    );
+
+    expect(res.ok).toBe(true);
+    activeConn!.write('{"event":"file-loaded"}\n');
+    await vi.waitFor(() => {
+      expect(commandsSeen.some((c) => c[0] === "sub-add" && c[1] === sub1)).toBe(true);
+    });
+
+    // Must switch idle=yes so real mpv survives transient stream errors!
+    expect(commandsSeen).toContainEqual(["set_property", "idle", "yes"]);
+    // Index 0 must be "auto" because index 1 has explicit isDefault: true!
+    expect(commandsSeen).toContainEqual(["sub-add", sub0, "auto", "English", "eng"]);
+    expect(commandsSeen).toContainEqual(["sub-add", sub1, "select", "简中特效", "chi"]);
+
+    activeConn!.write('{"event":"property-change","name":"duration","data":7200}\n');
+    activeConn!.write('{"event":"property-change","name":"time-pos","data":7195}\n');
+    // Emit BOTH eof-reached AND end-file eof simultaneously, wait until async onProgress begins,
+    // then invoke concurrent manager.stop() while onProgress (50ms) is STILL in-flight!
+    activeConn!.write('{"event":"property-change","name":"eof-reached","data":true}\n');
+    activeConn!.write('{"event":"end-file","reason":"eof"}\n');
+
+    await vi.waitFor(() => expect(timeline).toContain("progress_start"));
+    const stopFinished = manager.stop({ flushTimeoutMs: 2_000 }).then(() => {
+      timeline.push("stop_resolved");
+    });
+    await Promise.all([stopFinished, vi.waitFor(() => expect(timeline).toContain("ui_ended"))]);
+
+    // Final progress MUST resolve BEFORE BOTH `ended` UI event AND `stop()` completion, and fire ONLY ONCE!
+    expect(finalProgressCalls).toBe(1);
+    expect(uiEvents.filter((e) => e.type === "ended")).toHaveLength(1);
+    expect(timeline.indexOf("progress_done")).toBeLessThan(timeline.indexOf("ui_ended"));
+    expect(timeline.indexOf("progress_done")).toBeLessThan(timeline.indexOf("stop_resolved"));
+    expect(commandsSeen.some((c) => c[0] === "quit")).toBe(true);
+    expect(existsSync(tempSubDir)).toBe(false);
+  });
+
+  it("handles 3x end-file(error) retries (resetting start=none when pos<=5), emits error + quit on exhaustion, and escalates quit->SIGTERM->SIGKILL", async () => {
+    const commandsSeen: unknown[][] = [];
+    let activeConn: net.Socket | null = null;
+    let fakeChild: FakeMpvChild | null = null;
+    const uiEvents: MpvUiEvent[] = [];
+
+    const manager = new MpvPlayerManager();
+    const res = await manager.launch(
+      {
+        url: "http://127.0.0.1:3000/emby/Videos/m3/stream",
+        title: "重试测试片",
+        startSeconds: 120,
+      },
+      {
+        binaryPath: "/usr/local/bin/mpv",
+        maxUrlRefreshRetries: 2,
+        quitWaitMs: 60,
+        termWaitMs: 60,
+        onEvent: (ev) => uiEvents.push(ev),
+        spawnImpl: ((_bin: string, args: readonly string[]) => {
+          const sockPath = args.find((a) => a.startsWith("--input-ipc-server="))!.replace("--input-ipc-server=", "");
+          pathsToClean.push(sockPath);
+          fakeChild = new FakeMpvChild();
+          fakeChild.ignoreTerm = true; // Force SIGTERM -> SIGKILL escalation!
+          const server = net.createServer((conn) => {
+            activeConn = conn;
+            let buf = "";
+            conn.on("data", (d) => {
+              buf += d.toString("utf8");
+              let nl = buf.indexOf("\n");
+              while (nl >= 0) {
+                const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
+                buf = buf.slice(nl + 1);
+                commandsSeen.push(msg.command);
+                // Ignore quit command so stop() must escalate!
+                conn.write(`${JSON.stringify({ error: "success", request_id: msg.request_id })}\n`);
+                nl = buf.indexOf("\n");
+              }
+            });
+          });
+          serversToClose.push(server);
+          server.listen(sockPath);
+          return fakeChild as unknown as ChildProcess;
+        }) as unknown as typeof import("node:child_process").spawn,
+      },
+    );
+    expect(res.ok).toBe(true);
+
+    // Load file then scrub back to 3s -> error retry MUST reset start="none"!
+    activeConn!.write('{"event":"file-loaded"}\n');
+    activeConn!.write('{"event":"property-change","name":"time-pos","data":3}\n');
+    await vi.waitFor(() => expect(commandsSeen).toContainEqual(["set_property", "idle", "yes"]));
+
+    // Trigger 3 consecutive errors (2 retries + 3rd exhausts!)
+    activeConn!.write('{"event":"end-file","reason":"error"}\n');
+    await vi.waitFor(() => expect(commandsSeen.filter((c) => c[0] === "loadfile").length).toBe(2));
+    expect(commandsSeen).toContainEqual(["set_property", "start", "none"]);
+
+    activeConn!.write('{"event":"end-file","reason":"error"}\n');
+    await vi.waitFor(() => expect(commandsSeen.filter((c) => c[0] === "loadfile").length).toBe(3));
+
+    activeConn!.write('{"event":"end-file","reason":"error"}\n');
+    await vi.waitFor(() => expect(uiEvents.some((e) => e.type === "error")).toBe(true));
+    expect(commandsSeen.some((c) => c[0] === "quit")).toBe(true);
+
+    // Escalation test: quit ignored, SIGTERM ignored -> SIGKILL delivered!
+    await manager.stop();
+    expect(fakeChild!.killedWith).toEqual(["SIGTERM", "SIGKILL"]);
+  });
+
+  it("serializes concurrent double launch() with ZERO orphan processes and cleans up on !binary or ENOENT", async () => {
+    // 1. !binary MUST still call onCleanup!
+    let missingCleaned = false;
+    const manager = new MpvPlayerManager();
+    const noBin = await manager.launch(
+      { url: "http://127.0.0.1:3000/emby/stream", title: "测试" },
+      {
+        binaryPath: "",
+        resourcesPath: "/nonexistent-dir-xyz",
+        onCleanup: () => {
+          missingCleaned = true;
+        },
+      },
+    );
+    // When binaryPath is explicit "" -> empty check? Wait: resolveMpvBinary only runs if binaryPath undefined!
+    expect(noBin.ok).toBe(false);
+    expect(missingCleaned).toBe(true);
+
+    // 2. Concurrent double launch(): second launch supersedes first, leaving AT MOST 1 live child!
+    const spawnedChildren: FakeMpvChild[] = [];
+    const spawnSlow = ((_bin: string, args: readonly string[]) => {
+      const sockPath = args.find((a) => a.startsWith("--input-ipc-server="))!.replace("--input-ipc-server=", "");
+      pathsToClean.push(sockPath);
+      const child = new FakeMpvChild();
+      spawnedChildren.push(child);
+      const server = net.createServer((conn) => {
+        let buf = "";
+        conn.on("data", (d) => {
+          buf += d.toString("utf8");
+          let nl = buf.indexOf("\n");
+          while (nl >= 0) {
+            const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
+            buf = buf.slice(nl + 1);
+            conn.write(`${JSON.stringify({ error: "success", request_id: msg.request_id })}\n`);
+            if (msg.command[0] === "quit") child.simulateExit(0);
+            nl = buf.indexOf("\n");
+          }
+        });
+      });
+      serversToClose.push(server);
+      setTimeout(() => server.listen(sockPath), 40);
+      return child as unknown as ChildProcess;
+    }) as unknown as typeof import("node:child_process").spawn;
+
+    const tSwitchStart = Date.now();
+    const [rA, rB] = await Promise.all([
+      manager.launch(
+        { url: "http://127.0.0.1:3000/emby/Videos/a/stream", title: "片 A" },
+        { binaryPath: "/usr/local/bin/mpv", spawnImpl: spawnSlow },
+      ),
+      manager.launch(
+        { url: "http://127.0.0.1:3000/emby/Videos/b/stream", title: "片 B" },
+        { binaryPath: "/usr/local/bin/mpv", spawnImpl: spawnSlow },
+      ),
+    ]);
+
+    expect(rB.ok).toBe(true);
+    expect(rA.ok).toBe(false);
+    // Skipping `quitWaitMs` when IPC was not yet connected eliminates the 1.5s dead stall!
+    expect(Date.now() - tSwitchStart).toBeLessThan(1_000);
+    const aliveChildren = spawnedChildren.filter((c) => c.exitCode === null && c.signalCode === null);
+    expect(aliveChildren).toHaveLength(1);
+    await manager.stop();
+    expect(spawnedChildren.every((c) => c.exitCode !== null || c.signalCode !== null)).toBe(true);
+
+    // 2b. Superseded launch(A) whose IPC connects right as launch(B) arrives MUST NOT cancel or kill launch(B)!
+    let launchCount = 0;
+    const spawned2: FakeMpvChild[] = [];
+    let releaseFirstCommandReply: (() => void) | null = null;
+    const spawnRace = ((_bin: string, args: readonly string[]) => {
+      const idx = ++launchCount;
+      const sockPath = args.find((a) => a.startsWith("--input-ipc-server="))!.replace("--input-ipc-server=", "");
+      pathsToClean.push(sockPath);
+      const child = new FakeMpvChild();
+      spawned2.push(child);
+      const server = net.createServer((conn) => {
+        let buf = "";
+        conn.on("data", (d) => {
+          buf += d.toString("utf8");
+          let nl = buf.indexOf("\n");
+          while (nl >= 0) {
+            const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
+            buf = buf.slice(nl + 1);
+            const reply = () => {
+              if (!conn.destroyed) {
+                conn.write(`${JSON.stringify({ error: "success", request_id: msg.request_id })}\n`);
+              }
+              if (msg.command[0] === "quit") child.simulateExit(0);
+            };
+            if (idx === 1 && msg.command[0] === "observe_property" && !releaseFirstCommandReply) {
+              releaseFirstCommandReply = reply;
+            } else {
+              reply();
+            }
+            nl = buf.indexOf("\n");
+          }
+        });
+      });
+      serversToClose.push(server);
+      server.listen(sockPath);
+      return child as unknown as ChildProcess;
+    }) as unknown as typeof import("node:child_process").spawn;
+
+    const p1 = manager.launch(
+      { url: "http://127.0.0.1:3000/emby/Videos/race1/stream", title: "旧片" },
+      { binaryPath: "/usr/local/bin/mpv", spawnImpl: spawnRace },
+    );
+    await vi.waitFor(() => expect(releaseFirstCommandReply).not.toBeNull());
+    // Launch B supersedes A mid-IPC setup!
+    const p2 = manager.launch(
+      { url: "http://127.0.0.1:3000/emby/Videos/race2/stream", title: "新片" },
+      { binaryPath: "/usr/local/bin/mpv", spawnImpl: spawnRace },
+    );
+    releaseFirstCommandReply!();
+    const [raceRes1, raceRes2] = await Promise.all([p1, p2]);
+    expect(raceRes1.ok).toBe(false);
+    expect(raceRes2.ok).toBe(true);
+    expect(spawned2[0]!.exitCode !== null || spawned2[0]!.signalCode !== null).toBe(true);
+    expect(spawned2[1]!.exitCode).toBeNull();
+    await manager.stop();
+
+    // 3. ENOENT spawn error never emits progress (prevents durationTicks->0)
+    const progressEvents: MpvProgressEvent[] = [];
+    const uiEvents: MpvUiEvent[] = [];
+    const failRes = await manager.launch(
+      { url: "http://127.0.0.1:3000/emby/Videos/m2/stream?api_key=secret123", title: "测试" },
+      {
+        binaryPath: "/nonexistent/mpv",
+        connectTimeoutMs: 1_000,
+        onProgress: (ev) => {
+          progressEvents.push(ev);
+        },
+        onEvent: (ev) => uiEvents.push(ev),
+        spawnImpl: (() => {
+          const child = new FakeMpvChild();
+          setTimeout(() => {
+            child.emit("error", Object.assign(new Error("spawn /nonexistent/mpv ENOENT"), { code: "ENOENT" }));
+          }, 15);
+          return child as unknown as ChildProcess;
+        }) as unknown as typeof import("node:child_process").spawn,
+      },
+    );
+    expect(failRes.ok).toBe(false);
+    expect(progressEvents).toHaveLength(0);
+    expect(uiEvents.some((e) => e.type === "error")).toBe(true);
+  });
+});

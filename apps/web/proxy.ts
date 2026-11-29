@@ -28,6 +28,7 @@ const HANDLER_GUARDED_API_PREFIXES = [
   "/api/health",
   "/api/workflows/",
   "/api/agent/",
+  "/api/playback/progress",
   "/api/update/busy",
   "/api/update/hold",
 ];
@@ -172,6 +173,16 @@ export function proxy(request: NextRequest): NextResponse {
     return NextResponse.next();
   }
   if (HANDLER_GUARDED_API_PREFIXES.some((prefix) => request.nextUrl.pathname.startsWith(prefix))) {
+    return NextResponse.next();
+  }
+  // Allow read-only Desktop mpv subtitle fetches authenticated by Bearer Agent API token
+  // (tightly scoped to `/api/subtitles/lsub_<hex>` IDs; handler fail-closed verifies `verifyAgentApiToken`;
+  // search routes like `/api/subtitles/assrt` and mutating POST/DELETE stay strictly session-gated).
+  if (
+    request.method === "GET" &&
+    /^\/api\/subtitles\/lsub_[a-f0-9]{16,64}$/i.test(request.nextUrl.pathname) &&
+    request.headers.has("authorization")
+  ) {
     return NextResponse.next();
   }
   const hasSession = Boolean(request.cookies.get(SESSION_COOKIE_NAME)?.value);

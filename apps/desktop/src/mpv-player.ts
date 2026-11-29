@@ -1,0 +1,1326 @@
+/**
+ * Hardened out-of-process `mpv` JSON IPC hardware player controller for Mediary Desktop (Electron).
+ *
+ * Design grounded in official `mpv` v0.42 IPC spec (`DOCS/man/ipc.rst`), Jellyfin MPV Shim,
+ * SPlayer, Feishin, and 网易爆米花 (Filmly) live teardown findings:
+ *  - ZERO secrets/URLs/tokens on process `argv`: launches `--idle=once`, connects over
+ *    a verified `0o700`-only Unix socket (with macOS 104-byte `sun_path` guard) or Windows
+ *    named pipe, sets properties over IPC, and calls `["loadfile", url, "replace"]`.
+ *  - After `file-loaded`, switches `idle=yes` over IPC so real `mpv` stays alive through
+ *    transient `end-file (reason: "error")` to execute up to 3x in-window URL-refresh reloads,
+ *    and explicitly sends IPC `quit` on EOF or unrecoverable error so windows never hang!
+ *  - Dedicated zero-dep `MpvIpcClient` with sequential exponential-backoff connect (1 socket
+ *    at a time, zero microtask error-handler window), UTF-8 resilient partial-chunk `\n` framing,
+ *    `request_id` correlation, and single-fire `onClose`.
+ *  - Serialized `launch()`/`stop()` via `stoppingPromise` + `launchGeneration` preventing
+ *    orphan processes on rapid double-clicks; cached `finalFlushPromise` + `endedEventEmitted`
+ *    guaranteeing final progress lands in SQLite BEFORE `ended` reaches renderer.
+ */
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  lstatSync,
+  mkdirSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+export interface MpvLocalSubtitleFile {
+  localPath: string;
+  displayTitle: string;
+  language: string;
+  isDefault?: boolean;
+}
+
+export interface MpvStructuredSubtitleRef {
+  id: string;
+  ext: string;
+  displayTitle: string;
+  language: string;
+  isDefault?: boolean;
+}
+
+export interface MpvLaunchRequest {
+  url: string;
+  title: string;
+  startSeconds?: number;
+  knownDurationSeconds?: number;
+  headers?: Record<string, string>;
+  /** Legacy fallback HTTP subtitle URLs (stripped by main.ts when using pre-fetched local files). */
+  subtitleUrls?: string[];
+  /** Structured subtitle descriptors pre-fetched by Electron main into a 0o700 temp dir. */
+  subtitles?: MpvStructuredSubtitleRef[];
+  /** Pre-fetched local subtitle files attached via IPC `sub-add` after `file-loaded`. */
+  localSubtitles?: MpvLocalSubtitleFile[];
+  embyItemId?: string;
+  tmdbId?: number;
+  mediaType?: "movie" | "tv" | "anime";
+  seasonNumber?: number;
+  episodeNumber?: number;
+}
+
+export interface MpvProgressEvent {
+  positionSeconds: number;
+  durationSeconds: number;
+  played: boolean;
+  ended: boolean;
+}
+
+export interface MpvUiEvent {
+  type: "started" | "progress" | "ended" | "error";
+  title?: string;
+  embyItemId?: string;
+  positionSeconds?: number;
+  durationSeconds?: number;
+  played?: boolean;
+  paused?: boolean;
+  reason?: string;
+  message?: string;
+}
+
+export interface MpvResolutionDeps {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  resourcesPath?: string;
+  customBinaryPath?: string;
+  isExecutable?: (candidate: string) => boolean;
+}
+
+export interface MpvIpcMessage {
+  event?: string;
+  name?: string;
+  id?: number;
+  data?: unknown;
+  reason?: string;
+  file_error?: string;
+  request_id?: number;
+  error?: string;
+}
+
+export interface MpvSessionState {
+  fileLoaded: boolean;
+  positionSeconds: number;
+  durationSeconds: number;
+  paused: boolean;
+  seeking: boolean;
+  eofReached: boolean;
+  endFileReason: string | null;
+}
+
+const MACOS_SUN_PATH_SAFE_BYTES = 96; // macOS struct sockaddr_un.sun_path max is 104 bytes incl. NUL
+const MAX_IPC_BUFFER_BYTES = 1024 * 1024;
+const STDERR_RING_MAX_CHARS = 4096;
+const DEFAULT_MAX_URL_REFRESH_RETRIES = 3;
+// Headers that MUST NEVER be forwarded to mpv (FFmpeg persists custom headers across 302 CDN redirects!)
+const BLOCKED_IPC_HEADERS = new Set(["authorization", "cookie", "host"]);
+
+function defaultIsExecutable(candidate: string): boolean {
+  try {
+    // Check isFile() BEFORE accessSync: on Windows, X_OK falls back to F_OK and matches directories!
+    const st = statSync(candidate);
+    if (!st.isFile()) return false;
+    accessSync(candidate, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getMpvInstallHint(platform: NodeJS.Platform = process.platform): string {
+  if (platform === "darwin") {
+    return "macOS：在终端运行 brew install mpv，安装后点击「重新检测」即可启用桌面 4K 硬解。";
+  }
+  if (platform === "win32") {
+    return "Windows：在终端运行 winget install shinchiro.mpv（或 scoop install mpv），安装后点击「重新检测」。";
+  }
+  return "Linux：使用系统包管理器安装 mpv（如 sudo apt install mpv），安装后点击「重新检测」。";
+}
+
+/**
+ * Locate bundled or system `mpv` binary deterministically across macOS / Windows / Linux.
+ * NEVER returns `iina-cli` (IINA uses its own URL scheme and rejects raw mpv IPC flags).
+ */
+export function resolveMpvBinary(deps: MpvResolutionDeps = {}): string | null {
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  const check = deps.isExecutable ?? defaultIsExecutable;
+  const exeName = platform === "win32" ? "mpv.exe" : "mpv";
+
+  const candidates: string[] = [];
+  const envOverride = env.MEDIA_TRACK_MPV_PATH?.trim();
+  if (envOverride) candidates.push(envOverride);
+
+  const customPath = deps.customBinaryPath?.trim();
+  if (customPath) candidates.push(customPath);
+
+  if (deps.resourcesPath) {
+    candidates.push(path.join(deps.resourcesPath, "bin", exeName));
+  }
+
+  if (platform === "darwin") {
+    const home = env.HOME?.trim() || os.homedir();
+    candidates.push(
+      "/opt/homebrew/bin/mpv",
+      "/usr/local/bin/mpv",
+      "/opt/local/bin/mpv",
+      "/Applications/mpv.app/Contents/MacOS/mpv",
+      ...(home ? [path.join(home, "Applications", "mpv.app", "Contents", "MacOS", "mpv")] : []),
+    );
+  } else if (platform === "win32") {
+    const programFiles = env.ProgramFiles ?? "C:\\Program Files";
+    const programFilesX86 = env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)";
+    const localAppData = env.LOCALAPPDATA ?? "";
+    const userProfile = env.USERPROFILE ?? "";
+    const programData = env.ProgramData ?? "C:\\ProgramData";
+    if (localAppData) {
+      candidates.push(
+        path.join(localAppData, "Microsoft", "WinGet", "Links", "mpv.exe"),
+        path.join(localAppData, "Programs", "mpv", "mpv.exe"),
+      );
+    }
+    if (userProfile) {
+      candidates.push(
+        path.join(userProfile, "scoop", "shims", "mpv.exe"),
+        path.join(userProfile, "scoop", "apps", "mpv", "current", "mpv.exe"),
+        path.join(userProfile, "scoop", "apps", "mpv-git", "current", "mpv.exe"),
+      );
+    }
+    candidates.push(
+      path.join(programFiles, "mpv", "mpv.exe"),
+      path.join(programFiles, "MPV Player", "mpv.exe"),
+      path.join(programFilesX86, "mpv", "mpv.exe"),
+      path.join(programData, "chocolatey", "bin", "mpv.exe"),
+    );
+  } else {
+    candidates.push("/usr/bin/mpv", "/usr/local/bin/mpv", "/snap/bin/mpv");
+  }
+
+  for (const candidate of candidates) {
+    if (candidate && check(candidate)) {
+      return candidate;
+    }
+  }
+
+  const pathEnv = env.PATH ?? "";
+  const sep = platform === "win32" ? ";" : ":";
+  for (const dir of pathEnv.split(sep)) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    const full = path.join(trimmed, exeName);
+    if (check(full)) return full;
+  }
+
+  return null;
+}
+
+export function sanitizeMpvHeaderValue(raw: string): string {
+  return raw.replace(/[\r\n\u0000]/g, "").trim();
+}
+
+export function redactSensitiveText(raw: string): string {
+  return raw
+    .replace(
+      /([?&](?:api_key|token|access_token|auth|auth_key|sign|signature|sig|secret|password)=)[^&\s"'<>]+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(/(Authorization\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]")
+    .replace(/(X-Emby-Token\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]")
+    .replace(/(X-MediaBrowser-Token\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]")
+    .replace(/(Cookie\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]")
+    .replace(/(Token\s*=\s*"?)[^",\s\r\n]+("?)/gi, "$1[REDACTED]$2");
+}
+
+/**
+ * Filmly-aligned resume guard: do not seek if <= 5s from start OR <= 5s from end
+ * (otherwise starting right at credits triggers immediate EOF exit).
+ */
+export function shouldResetResumeOnStartup(startSeconds?: number, durationSeconds?: number): boolean {
+  if (typeof startSeconds !== "number" || !Number.isFinite(startSeconds) || startSeconds <= 5) {
+    return true;
+  }
+  if (
+    typeof durationSeconds === "number" &&
+    Number.isFinite(durationSeconds) &&
+    durationSeconds > 10 &&
+    durationSeconds - startSeconds <= 5
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Verify or create a non-symlink directory strictly owned by current UID with `0o700` permissions.
+ * If an existing directory has loose permissions (e.g. `0o755`), explicitly tightens it via `chmodSync(0o700)`
+ * and re-verifies with `lstatSync`!
+ */
+function ensureOwnerOnlyDir(dirPath: string): boolean {
+  try {
+    mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    let st = lstatSync(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
+    if ((st.mode & 0o077) !== 0) {
+      chmodSync(dirPath, 0o700);
+      st = lstatSync(dirPath);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+      if ((st.mode & 0o077) !== 0) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Build a secure, length-bounded IPC endpoint path:
+ *  - Windows: `\\.\pipe\mediary-mpv-<pid>-<suffix>`
+ *  - POSIX: verified `0o700` owner-only non-symlink directory + strict `<= 96` byte check
+ *    (macOS 104-byte `sun_path` cap), failing closed if no secure directory can be guaranteed.
+ */
+export function buildMpvIpcPath(
+  platform: NodeJS.Platform = process.platform,
+  id?: string,
+  options?: { tmpDir?: string; createDir?: boolean },
+): string {
+  const cleanedId = (id ?? "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16);
+  const suffix = cleanedId || randomBytes(6).toString("hex");
+  if (platform === "win32") {
+    return `\\\\.\\pipe\\mediary-mpv-${process.pid}-${suffix}`;
+  }
+
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  const baseTmp = options?.tmpDir ?? os.tmpdir();
+  const primaryDir = path.join(baseTmp, `mt-${uid}`);
+  const primaryPath = path.join(primaryDir, `m-${suffix}.sock`);
+
+  let chosenDir = primaryDir;
+  let chosenPath = primaryPath;
+  if (Buffer.byteLength(primaryPath, "utf8") > MACOS_SUN_PATH_SAFE_BYTES) {
+    chosenDir = path.join("/tmp", `mt-${uid}`);
+    chosenPath = path.join(chosenDir, `m-${suffix}.sock`);
+  }
+
+  if (options?.createDir !== false) {
+    if (!ensureOwnerOnlyDir(chosenDir)) {
+      const fallbackDir = path.join("/tmp", `mt-${uid}-${process.pid}-${randomBytes(3).toString("hex")}`);
+      if (!ensureOwnerOnlyDir(fallbackDir)) {
+        throw new Error("MPV_IPC_DIR_INSECURE: unable to create private 0700 directory for mpv IPC socket");
+      }
+      chosenPath = path.join(fallbackDir, `m-${suffix}.sock`);
+      if (Buffer.byteLength(chosenPath, "utf8") > MACOS_SUN_PATH_SAFE_BYTES) {
+        throw new Error("MPV_IPC_PATH_TOO_LONG: IPC socket path exceeds macOS sun_path limit");
+      }
+    }
+  }
+
+  return chosenPath;
+}
+
+export function isAllowedMpvMediaUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Build comma-safe `--http-header-fields-append` CLI arguments when CLI header injection is needed,
+ * stripping sensitive headers (`Authorization` / `Cookie` / `Host`) that FFmpeg forwards across 302s.
+ */
+export function buildHeaderAppendArgs(headers?: Record<string, string>): string[] {
+  return formatIpcHttpHeaderFields(headers).map((entry) => `--http-header-fields-append=${entry}`);
+}
+
+export function formatIpcHttpHeaderFields(headers?: Record<string, string>): string[] {
+  if (!headers) return [];
+  const list: string[] = [];
+  for (const [k, v] of Object.entries(headers)) {
+    const cleanKey = sanitizeMpvHeaderValue(k);
+    const cleanVal = sanitizeMpvHeaderValue(v);
+    if (!cleanKey || !cleanVal) continue;
+    if (BLOCKED_IPC_HEADERS.has(cleanKey.toLowerCase())) continue;
+    list.push(`${cleanKey}: ${cleanVal}`);
+  }
+  return list;
+}
+
+/**
+ * Build static, secret-free `mpv` spawn arguments.
+ * Media URLs, `?api_key=...`, and custom HTTP headers are NEVER placed in `argv` — they are
+ * delivered over the private JSON IPC socket after connect (`--idle=once` + IPC `loadfile`).
+ */
+export function buildMpvArgs(input: {
+  ipcPath: string;
+  userAgent?: string;
+}): string[] {
+  const ua = sanitizeMpvHeaderValue(input.userAgent || "MediaryDesktop/2.0");
+  return [
+    "--idle=once",
+    "--force-window=immediate",
+    "--no-terminal",
+    "--hwdec=auto-safe",
+    "--keep-open=no",
+    "--loop-file=no",
+    "--loop-playlist=no",
+    "--save-position-on-quit=no",
+    "--cache=yes",
+    "--cache-secs=30",
+    "--demuxer-max-bytes=150MiB",
+    "--demuxer-max-back-bytes=50MiB",
+    "--demuxer-readahead-secs=60",
+    "--demuxer-lavf-probesize=8388608",
+    "--demuxer-lavf-analyzeduration=8",
+    "--network-timeout=30",
+    "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,rw_timeout=10000000,multiple_requests=1",
+    "--tls-verify=yes",
+    "--sub-codepage=auto",
+    "--sub-ass-force-margins=yes",
+    `--user-agent=${ua}`,
+    `--input-ipc-server=${input.ipcPath}`,
+  ];
+}
+
+export function createInitialSessionState(startSeconds = 0): MpvSessionState {
+  return {
+    fileLoaded: false,
+    positionSeconds: Math.max(0, Number.isFinite(startSeconds) ? startSeconds : 0),
+    durationSeconds: 0,
+    paused: false,
+    seeking: false,
+    eofReached: false,
+    endFileReason: null,
+  };
+}
+
+export type MpvLineMutationKind =
+  | "none"
+  | "file_loaded"
+  | "position"
+  | "pause_flush"
+  | "seek_finished"
+  | "eof"
+  | "end_quit"
+  | "end_error";
+
+/**
+ * Parse one newline-delimited mpv JSON IPC message and update session state.
+ */
+export function applyMpvIpcMessage(state: MpvSessionState, msg: MpvIpcMessage): MpvLineMutationKind {
+  if (msg.event === "file-loaded") {
+    state.fileLoaded = true;
+    state.endFileReason = null;
+    return "file_loaded";
+  }
+
+  if (msg.event === "end-file") {
+    const reason = typeof msg.reason === "string" ? msg.reason : "unknown";
+    state.endFileReason = reason;
+    if (reason === "eof") {
+      state.eofReached = true;
+      return "eof";
+    }
+    if (reason === "error") {
+      return "end_error";
+    }
+    if (reason === "quit" || reason === "stop") {
+      return "end_quit";
+    }
+    return "none";
+  }
+
+  if (msg.event === "property-change") {
+    if (msg.name === "time-pos" && typeof msg.data === "number" && Number.isFinite(msg.data)) {
+      state.positionSeconds = Math.max(0, msg.data);
+      return "position";
+    }
+    if (msg.name === "duration" && typeof msg.data === "number" && Number.isFinite(msg.data)) {
+      state.durationSeconds = Math.max(0, msg.data);
+      return "position";
+    }
+    if (msg.name === "eof-reached" && typeof msg.data === "boolean") {
+      state.eofReached = msg.data;
+      return msg.data ? "eof" : "none";
+    }
+    if (msg.name === "pause" && typeof msg.data === "boolean") {
+      const wasPaused = state.paused;
+      state.paused = msg.data;
+      return !wasPaused && msg.data ? "pause_flush" : "none";
+    }
+    if (msg.name === "seeking" && typeof msg.data === "boolean") {
+      const wasSeeking = state.seeking;
+      state.seeking = msg.data;
+      return wasSeeking && !msg.data ? "seek_finished" : "none";
+    }
+  }
+  return "none";
+}
+
+export function applyMpvIpcLine(state: MpvSessionState, line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = JSON.parse(trimmed) as MpvIpcMessage;
+    return applyMpvIpcMessage(state, parsed) !== "none";
+  } catch {
+    return false;
+  }
+}
+
+export function computePlayedFlag(state: MpvSessionState): boolean {
+  if (state.eofReached) return true;
+  if (state.durationSeconds > 60 && state.positionSeconds / state.durationSeconds >= 0.9) {
+    return true;
+  }
+  return false;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Disciplined, zero-dep typed `mpv` JSON IPC client over `node:net` (Unix socket & Windows pipe).
+ * - Strictly ONE connect attempt in-flight at a time with exponential backoff
+ * - Synchronous socket listener attachment on `connect` (zero unprotected microtask window)
+ * - Resilient partial-chunk `\n` framing with 1 MiB cap and UTF-8/JSON fault tolerance
+ * - Integer `request_id` correlation with bounded timeout & single-fire `onClose`
+ */
+export class MpvIpcClient {
+  private socket: net.Socket | null = null;
+  private buffer = "";
+  private nextRequestId = 1;
+  private readonly pending = new Map<
+    number,
+    {
+      resolve: (value: unknown) => void;
+      reject: (reason: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  private readonly eventListeners = new Set<(msg: MpvIpcMessage) => void>();
+  private readonly closeListeners = new Set<() => void>();
+  private closed = false;
+  private closeNotified = false;
+
+  get connected(): boolean {
+    return this.socket !== null && !this.socket.destroyed && !this.closed;
+  }
+
+  onEvent(listener: (msg: MpvIpcMessage) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => this.eventListeners.delete(listener);
+  }
+
+  onClose(listener: () => void): () => void {
+    this.closeListeners.add(listener);
+    return () => this.closeListeners.delete(listener);
+  }
+
+  async connect(
+    ipcPath: string,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<void> {
+    const totalTimeoutMs = options.timeoutMs ?? 8_000;
+    const deadline = Date.now() + totalTimeoutMs;
+    const delays = [50, 100, 200, 400, 500];
+    let attempt = 0;
+
+    while (!this.closed && !options.signal?.aborted) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error("MPV_IPC_TIMEOUT: timed out waiting for mpv IPC socket");
+      }
+
+      try {
+        await this.connectAndAttachOnce(ipcPath, Math.min(remaining, 1_500), options.signal);
+        return;
+      } catch (err) {
+        if (this.closed || options.signal?.aborted) {
+          throw err instanceof Error ? err : new Error(String(err));
+        }
+        const waitMs = Math.min(
+          delays[Math.min(attempt, delays.length - 1)]!,
+          Math.max(10, deadline - Date.now()),
+        );
+        attempt += 1;
+        await sleepAbortable(waitMs, options.signal);
+      }
+    }
+
+    throw new Error("MPV_IPC_ABORTED");
+  }
+
+  private connectAndAttachOnce(
+    ipcPath: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted || this.closed) {
+        reject(new Error("MPV_IPC_ABORTED"));
+        return;
+      }
+      const sock = net.createConnection(ipcPath);
+      let settled = false;
+
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        sock.removeListener("connect", onConnect);
+        sock.removeListener("error", onError);
+        fn();
+      };
+
+      const onConnect = () =>
+        finish(() => {
+          if (this.closed || signal?.aborted) {
+            sock.destroy();
+            reject(new Error("MPV_IPC_ABORTED"));
+            return;
+          }
+          // Attach permanent listeners SYNCHRONOUSLY before resolving — zero unprotected window!
+          this.attachSocket(sock);
+          resolve();
+        });
+      const onError = (err: Error) =>
+        finish(() => {
+          sock.destroy();
+          reject(err);
+        });
+      const onAbort = () =>
+        finish(() => {
+          sock.destroy();
+          reject(new Error("MPV_IPC_ABORTED"));
+        });
+
+      const timer = setTimeout(() => {
+        finish(() => {
+          sock.destroy();
+          reject(new Error("MPV_IPC_ATTEMPT_TIMEOUT"));
+        });
+      }, timeoutMs);
+
+      signal?.addEventListener("abort", onAbort, { once: true });
+      sock.once("connect", onConnect);
+      sock.once("error", onError);
+    });
+  }
+
+  private attachSocket(sock: net.Socket): void {
+    this.socket = sock;
+    this.closeNotified = false;
+    sock.setEncoding("utf8");
+    sock.on("data", (chunk: string) => {
+      if (this.buffer.length + chunk.length > MAX_IPC_BUFFER_BYTES) {
+        this.buffer = "";
+        return;
+      }
+      this.buffer += chunk;
+      let nl = this.buffer.indexOf("\n");
+      while (nl >= 0) {
+        const line = this.buffer.slice(0, nl).trim();
+        this.buffer = this.buffer.slice(nl + 1);
+        if (line) {
+          this.handleLine(line);
+        }
+        nl = this.buffer.indexOf("\n");
+      }
+    });
+    sock.on("error", () => {
+      this.handleDisconnect();
+    });
+    sock.on("close", () => {
+      this.handleDisconnect();
+    });
+  }
+
+  private handleLine(line: string): void {
+    let msg: MpvIpcMessage;
+    try {
+      msg = JSON.parse(line) as MpvIpcMessage;
+    } catch {
+      return;
+    }
+
+    if (typeof msg.request_id === "number" && this.pending.has(msg.request_id)) {
+      const entry = this.pending.get(msg.request_id)!;
+      this.pending.delete(msg.request_id);
+      clearTimeout(entry.timer);
+      if (msg.error && msg.error !== "success") {
+        entry.reject(new Error(`mpv command failed: ${redactSensitiveText(msg.error)}`));
+      } else {
+        entry.resolve(msg.data);
+      }
+      return;
+    }
+
+    for (const listener of this.eventListeners) {
+      try {
+        listener(msg);
+      } catch {
+        // Never allow listener errors to disrupt IPC frame loop
+      }
+    }
+  }
+
+  private handleDisconnect(): void {
+    for (const [reqId, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error("mpv IPC disconnected"));
+      this.pending.delete(reqId);
+    }
+    this.socket = null;
+    if (this.closeNotified) return;
+    this.closeNotified = true;
+    for (const listener of this.closeListeners) {
+      try {
+        listener();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  sendCommand(command: unknown[], timeoutMs = 5_000): Promise<unknown> {
+    if (!this.connected || !this.socket) {
+      return Promise.reject(new Error("mpv IPC socket is not connected"));
+    }
+    const reqId = this.nextRequestId++;
+    const payload = `${JSON.stringify({ command, request_id: reqId })}\n`;
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(reqId);
+        reject(new Error("mpv IPC command timed out"));
+      }, timeoutMs);
+
+      this.pending.set(reqId, { resolve, reject, timer });
+      this.socket!.write(payload, (err) => {
+        if (err && this.pending.has(reqId)) {
+          this.pending.delete(reqId);
+          clearTimeout(timer);
+          reject(new Error(`mpv IPC write error: ${redactSensitiveText(err.message)}`));
+        }
+      });
+    });
+  }
+
+  close(): void {
+    this.closed = true;
+    if (this.socket) {
+      this.socket.destroy();
+      this.socket = null;
+    }
+    this.handleDisconnect();
+  }
+}
+
+export interface MpvLaunchOptions {
+  binaryPath?: string;
+  resourcesPath?: string;
+  customBinaryPath?: string;
+  userAgent?: string;
+  connectTimeoutMs?: number;
+  maxUrlRefreshRetries?: number;
+  /** Override escalation timeouts for fast deterministic tests. */
+  quitWaitMs?: number;
+  termWaitMs?: number;
+  onProgress?: (event: MpvProgressEvent) => Promise<void> | void;
+  onEvent?: (event: MpvUiEvent) => void;
+  onExit?: (code: number | null) => void;
+  onCleanup?: () => void;
+  /** Optional custom spawner for deterministic real-socket integration tests. */
+  spawnImpl?: typeof spawn;
+  /** Optional hook to resolve a fresh URL on transient `end-file` error retries. */
+  resolveFreshUrl?: (currentUrl: string, attempt: number) => Promise<string> | string;
+}
+
+interface ActiveSession {
+  id: number;
+  proc: ChildProcess;
+  ipc: MpvIpcClient;
+  ipcPath: string;
+  abortController: AbortController;
+  state: MpvSessionState;
+  finalFlushPromise: Promise<void> | null;
+  endedEventEmitted: boolean;
+  quitWaitMs: number;
+  termWaitMs: number;
+  onProgress?: ((event: MpvProgressEvent) => Promise<void> | void) | undefined;
+  onCleanup?: (() => void) | undefined;
+  emitEndedOnStop?: (() => void) | undefined;
+  cleanedUp: boolean;
+}
+
+function appendCacheBustAttempt(rawUrl: string, attempt: number): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.searchParams.set("_r", String(attempt));
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+export class MpvPlayerManager {
+  private session: ActiveSession | null = null;
+  private stoppingPromise: Promise<void> | null = null;
+  private nextSessionId = 1;
+  private launchGeneration = 0;
+
+  private cleanupSessionFiles(session: ActiveSession): void {
+    if (session.cleanedUp) return;
+    session.cleanedUp = true;
+    if (session.ipcPath && process.platform !== "win32") {
+      try {
+        unlinkSync(session.ipcPath);
+      } catch {
+        // ignore missing socket
+      }
+    }
+    try {
+      session.onCleanup?.();
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+
+  /**
+   * Flush final playback progress EXACTLY ONCE per session, caching the in-flight Promise so
+   * concurrent `end-file`, `exit`, and `stop()` callers ALL await the actual DB write before
+   * emitting `ended` or killing the local server!
+   */
+  private flushFinalProgress(session: ActiveSession, timeoutMs: number): Promise<void> {
+    if (!session.finalFlushPromise) {
+      if (!session.onProgress || !session.state.fileLoaded || session.state.durationSeconds <= 0) {
+        // CRITICAL DATA-CORRUPTION GUARD: NEVER overwrite DB progress when file never loaded or duration <= 0!
+        session.finalFlushPromise = Promise.resolve();
+      } else {
+        const payload: MpvProgressEvent = {
+          positionSeconds: session.state.positionSeconds,
+          durationSeconds: session.state.durationSeconds,
+          played: computePlayedFlag(session.state),
+          ended: true,
+        };
+        session.finalFlushPromise = Promise.resolve()
+          .then(() => session.onProgress!(payload))
+          .catch(() => undefined);
+      }
+    }
+
+    return Promise.race([
+      session.finalFlushPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+  }
+
+  private waitForProcessExit(proc: ChildProcess, timeoutMs: number): Promise<boolean> {
+    if (proc.exitCode !== null || proc.signalCode !== null) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const onExit = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        proc.removeListener("exit", onExit);
+        resolve(false);
+      }, timeoutMs);
+      proc.once("exit", onExit);
+    });
+  }
+
+  /**
+   * Internal teardown of a SPECIFIC `ActiveSession` without mutating `launchGeneration`
+   * or ever touching a newer superseded session!
+   * Skips `quitWaitMs` when IPC was never connected (no 1.5s dead wait on rapid switch).
+   */
+  private async stopSessionInternal(active: ActiveSession, flushTimeoutMs: number): Promise<void> {
+    if (this.session?.id === active.id) {
+      this.session = null;
+    }
+
+    const run = async () => {
+      active.abortController.abort();
+      await this.flushFinalProgress(active, flushTimeoutMs);
+
+      const { proc, ipc } = active;
+      if (proc.exitCode === null && proc.signalCode === null) {
+        let exitedAfterQuit = false;
+        if (ipc.connected) {
+          await ipc.sendCommand(["quit"], Math.min(1_000, active.quitWaitMs)).catch(() => undefined);
+          exitedAfterQuit = await this.waitForProcessExit(proc, active.quitWaitMs);
+        }
+        if (!exitedAfterQuit && proc.exitCode === null && proc.signalCode === null) {
+          try {
+            proc.kill("SIGTERM");
+          } catch {
+            // ignore
+          }
+          const exitedAfterTerm = await this.waitForProcessExit(proc, active.termWaitMs);
+          if (!exitedAfterTerm && proc.exitCode === null && proc.signalCode === null) {
+            try {
+              proc.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+
+      ipc.close();
+      this.cleanupSessionFiles(active);
+      if (active.state.fileLoaded && !active.endedEventEmitted) {
+        active.endedEventEmitted = true;
+        active.emitEndedOnStop?.();
+      }
+    };
+
+    const stopJob = run();
+    // Only register on `stoppingPromise` if nothing else is already registered
+    if (!this.stoppingPromise) {
+      this.stoppingPromise = stopJob;
+      try {
+        await stopJob;
+      } finally {
+        if (this.stoppingPromise === stopJob) {
+          this.stoppingPromise = null;
+        }
+      }
+    } else {
+      await stopJob;
+    }
+  }
+
+  /**
+   * Gracefully stop the active mpv session (serialized via `stoppingPromise` so concurrent
+   * `stop()` / `before-quit` calls share and await the exact same shutdown & final flush!):
+   *  1. Flush final playback progress (capped at `flushTimeoutMs`)
+   *  2. Send IPC `quit` (if connected) -> `SIGTERM` -> `SIGKILL`
+   *  3. Close socket, unlink POSIX socket, and clean up temp subtitle files
+   */
+  async stop(opts?: { flushTimeoutMs?: number }): Promise<void> {
+    // Public stop invalidates any in-flight launch waiting to spawn
+    this.launchGeneration += 1;
+
+    if (this.stoppingPromise) {
+      await this.stoppingPromise;
+    }
+
+    const active = this.session;
+    if (!active) return;
+    await this.stopSessionInternal(active, opts?.flushTimeoutMs ?? 2_500);
+  }
+
+  async launch(
+    request: MpvLaunchRequest,
+    options: MpvLaunchOptions = {},
+  ): Promise<{ ok: true; binary: string } | { ok: false; error: string }> {
+    const binary =
+      options.binaryPath ??
+      resolveMpvBinary({
+        ...(options.resourcesPath ? { resourcesPath: options.resourcesPath } : {}),
+        ...(options.customBinaryPath ? { customBinaryPath: options.customBinaryPath } : {}),
+      });
+    if (!binary) {
+      options.onCleanup?.();
+      return {
+        ok: false,
+        error: `未检测到本机 mpv 播放器。${getMpvInstallHint()}`,
+      };
+    }
+
+    if (!isAllowedMpvMediaUrl(request.url)) {
+      options.onCleanup?.();
+      return { ok: false, error: "播放地址无效，仅支持 http/https 媒体流。" };
+    }
+
+    // Reserve a monotonic launch generation BEFORE stopping any prior session
+    const myGen = ++this.launchGeneration;
+
+    // Wait for any previous mpv session (and any concurrent stop) to flush & tear down cleanly!
+    while (this.stoppingPromise || this.session) {
+      if (this.stoppingPromise) {
+        await this.stoppingPromise;
+      }
+      if (myGen !== this.launchGeneration) {
+        options.onCleanup?.();
+        return { ok: false, error: "已切换至新的播放任务" };
+      }
+      if (this.session) {
+        await this.stopSessionInternal(this.session, 2_500);
+      }
+      if (myGen !== this.launchGeneration) {
+        options.onCleanup?.();
+        return { ok: false, error: "已切换至新的播放任务" };
+      }
+    }
+
+    if (myGen !== this.launchGeneration) {
+      options.onCleanup?.();
+      return { ok: false, error: "已切换至新的播放任务" };
+    }
+
+    const sessionId = this.nextSessionId++;
+    let ipcPath: string;
+    try {
+      ipcPath = buildMpvIpcPath();
+    } catch (err) {
+      options.onCleanup?.();
+      return {
+        ok: false,
+        error: `准备播放器通信路径失败：${redactSensitiveText(err instanceof Error ? err.message : String(err))}`,
+      };
+    }
+    const args = buildMpvArgs({
+      ipcPath,
+      ...(options.userAgent ? { userAgent: options.userAgent } : {}),
+    });
+
+    const spawnFn = options.spawnImpl ?? spawn;
+    const abortController = new AbortController();
+    const ipc = new MpvIpcClient();
+    const state = createInitialSessionState(request.startSeconds ?? 0);
+
+    let stderrRing = "";
+    const proc = spawnFn(binary, args, {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+
+    const session: ActiveSession = {
+      id: sessionId,
+      proc,
+      ipc,
+      ipcPath,
+      abortController,
+      state,
+      finalFlushPromise: null,
+      endedEventEmitted: false,
+      quitWaitMs: options.quitWaitMs ?? 1_500,
+      termWaitMs: options.termWaitMs ?? 1_000,
+      onProgress: options.onProgress,
+      onCleanup: options.onCleanup,
+      emitEndedOnStop: () => {
+        options.onEvent?.({
+          type: "ended",
+          title: request.title,
+          ...(request.embyItemId ? { embyItemId: request.embyItemId } : {}),
+          reason: state.endFileReason ?? "stop",
+          played: computePlayedFlag(state),
+        });
+      },
+      cleanedUp: false,
+    };
+    this.session = session;
+
+    const emitEndedOnce = (reason: string, played: boolean) => {
+      if (session.endedEventEmitted) return;
+      session.endedEventEmitted = true;
+      options.onEvent?.({
+        type: "ended",
+        title: request.title,
+        ...(request.embyItemId ? { embyItemId: request.embyItemId } : {}),
+        reason,
+        played,
+      });
+    };
+
+    // Drain stderr continuously into bounded redacted ring buffer (never blocks mpv pipe!)
+    proc.stderr?.on("data", (chunk: Buffer | string) => {
+      const text = redactSensitiveText(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+      stderrRing = (stderrRing + text).slice(-STDERR_RING_MAX_CHARS);
+    });
+
+    const procLifecycle: {
+      spawnError: Error | null;
+      exitedEarly: boolean;
+      earlyExitCode: number | null;
+    } = {
+      spawnError: null,
+      exitedEarly: false,
+      earlyExitCode: null,
+    };
+
+    // ALWAYS attach `error` handler so ENOENT / EACCES / Gatekeeper never crash Electron main!
+    proc.once("error", (err) => {
+      procLifecycle.spawnError = err;
+      abortController.abort();
+      if (this.session?.id === sessionId) {
+        this.session = null;
+      }
+      ipc.close();
+      this.cleanupSessionFiles(session);
+      options.onEvent?.({
+        type: "error",
+        message: `无法启动桌面播放器：${redactSensitiveText(err.message)}`,
+      });
+    });
+
+    let lastEmitAt = 0;
+    let subtitlesAttached = false;
+    let urlRefreshRetries = 0;
+    const maxRetries = options.maxUrlRefreshRetries ?? DEFAULT_MAX_URL_REFRESH_RETRIES;
+
+    const emitPeriodic = (force: boolean) => {
+      if (!options.onProgress) return;
+      if (!state.fileLoaded || state.durationSeconds <= 0) return;
+      const now = Date.now();
+      if (!force && now - lastEmitAt < 5_000) return;
+      lastEmitAt = now;
+      const played = computePlayedFlag(state);
+      void Promise.resolve(
+        options.onProgress({
+          positionSeconds: state.positionSeconds,
+          durationSeconds: state.durationSeconds,
+          played,
+          ended: false,
+        }),
+      ).catch(() => undefined);
+      options.onEvent?.({
+        type: "progress",
+        title: request.title,
+        ...(request.embyItemId ? { embyItemId: request.embyItemId } : {}),
+        positionSeconds: state.positionSeconds,
+        durationSeconds: state.durationSeconds,
+        played,
+        paused: state.paused,
+      });
+    };
+
+    const attachSubtitlesViaIpc = async () => {
+      if (subtitlesAttached || !ipc.connected || abortController.signal.aborted) return;
+      subtitlesAttached = true;
+
+      const locals = request.localSubtitles ?? [];
+      if (locals.length > 0) {
+        const hasExplicitDefault = locals.some((s) => Boolean(s.isDefault));
+        for (let i = 0; i < locals.length; i++) {
+          if (abortController.signal.aborted || !ipc.connected) return;
+          const sub = locals[i]!;
+          const flag = hasExplicitDefault ? (sub.isDefault ? "select" : "auto") : i === 0 ? "select" : "auto";
+          const safeTitle = sanitizeMpvHeaderValue(sub.displayTitle || `字幕 ${i + 1}`);
+          const safeLang = sanitizeMpvHeaderValue(sub.language || "chi");
+          await ipc
+            .sendCommand(["sub-add", sub.localPath, flag, safeTitle, safeLang], 3_000)
+            .catch(() => undefined);
+        }
+        return;
+      }
+
+      for (const subUrl of request.subtitleUrls ?? []) {
+        if (abortController.signal.aborted || !ipc.connected) return;
+        if (isAllowedMpvMediaUrl(subUrl)) {
+          await ipc.sendCommand(["sub-add", subUrl, "auto"], 3_000).catch(() => undefined);
+        }
+      }
+    };
+
+    const failStreamAndQuit = (fallbackMsg: string) => {
+      const tail = stderrRing.trim().split("\n").slice(-2).join(" · ");
+      options.onEvent?.({
+        type: "error",
+        message: tail ? `桌面播放器加载视频失败：${tail.slice(0, 140)}` : fallbackMsg,
+      });
+      if (ipc.connected) {
+        void ipc.sendCommand(["quit"], 1_000).catch(() => undefined);
+      }
+    };
+
+    const attemptStreamRecovery = async () => {
+      if (abortController.signal.aborted) return;
+      if (urlRefreshRetries >= maxRetries || !ipc.connected) {
+        failStreamAndQuit("桌面播放器加载视频失败，可尝试切换 IINA 或网页播放。");
+        return;
+      }
+      urlRefreshRetries += 1;
+      const resumePos = Math.floor(state.positionSeconds);
+      let freshUrl: string;
+      try {
+        freshUrl = options.resolveFreshUrl
+          ? await Promise.resolve(options.resolveFreshUrl(request.url, urlRefreshRetries))
+          : appendCacheBustAttempt(request.url, urlRefreshRetries);
+      } catch {
+        failStreamAndQuit("刷新视频直链失败，可尝试重新点击播放或切换 IINA。");
+        return;
+      }
+      if (!isAllowedMpvMediaUrl(freshUrl) || !ipc.connected) {
+        failStreamAndQuit("桌面播放器连接已断开，可尝试切换 IINA 或网页播放。");
+        return;
+      }
+
+      subtitlesAttached = false;
+      const shouldReset = shouldResetResumeOnStartup(resumePos, state.durationSeconds);
+      try {
+        await ipc.sendCommand(
+          ["set_property", "start", shouldReset ? "none" : String(resumePos)],
+          3_000,
+        );
+        await ipc.sendCommand(["loadfile", freshUrl, "replace"], 5_000);
+      } catch {
+        failStreamAndQuit("桌面播放器重试加载片源失败，可尝试切换 IINA 或网页播放。");
+      }
+    };
+
+    ipc.onEvent((msg) => {
+      if (this.session?.id !== sessionId) return;
+      const kind = applyMpvIpcMessage(state, msg);
+      if (kind === "file_loaded") {
+        urlRefreshRetries = 0;
+        // Switch to `idle=yes` after first load so real mpv stays open on transient `end-file (error)`
+        // long enough for our 3x URL-refresh hot-reload! We explicitly send `quit` on EOF/unrecoverable error.
+        void ipc.sendCommand(["set_property", "idle", "yes"], 2_000).catch(() => undefined);
+        options.onEvent?.({
+          type: "started",
+          title: request.title,
+          ...(request.embyItemId ? { embyItemId: request.embyItemId } : {}),
+        });
+        void attachSubtitlesViaIpc();
+        return;
+      }
+      if (kind === "position") {
+        emitPeriodic(false);
+        return;
+      }
+      if (kind === "pause_flush" || kind === "seek_finished") {
+        emitPeriodic(true);
+        return;
+      }
+      if (kind === "eof") {
+        void this.flushFinalProgress(session, 2_500).finally(() => {
+          emitEndedOnce("eof", true);
+          if (ipc.connected) {
+            void ipc.sendCommand(["quit"], 1_000).catch(() => undefined);
+          }
+        });
+        return;
+      }
+      if (kind === "end_quit") {
+        const played = computePlayedFlag(state);
+        const reason = state.endFileReason ?? "quit";
+        void this.flushFinalProgress(session, 2_500).finally(() => {
+          emitEndedOnce(reason, played);
+        });
+        return;
+      }
+      if (kind === "end_error") {
+        if (state.fileLoaded) {
+          void attemptStreamRecovery();
+        } else {
+          // Never loaded — surface actionable error, close idle window, and DO NOT overwrite DB progress
+          failStreamAndQuit("桌面播放器无法打开该片源，可尝试切换 IINA 或网页播放。");
+        }
+      }
+    });
+
+    proc.once("exit", (code) => {
+      procLifecycle.exitedEarly = true;
+      procLifecycle.earlyExitCode = code;
+      abortController.abort();
+      void (async () => {
+        await this.flushFinalProgress(session, 2_500);
+        if (this.session?.id === sessionId) {
+          this.session = null;
+          if (state.fileLoaded && state.endFileReason !== "error") {
+            emitEndedOnce(state.endFileReason ?? "quit", computePlayedFlag(state));
+          }
+        }
+        ipc.close();
+        this.cleanupSessionFiles(session);
+        options.onExit?.(code);
+      })();
+    });
+
+    // Connect IPC socket and issue safe IPC `set_property` + `loadfile`
+    try {
+      await ipc.connect(ipcPath, {
+        timeoutMs: options.connectTimeoutMs ?? 8_000,
+        signal: abortController.signal,
+      });
+
+      if (myGen !== this.launchGeneration || this.session?.id !== sessionId) {
+        // Only tear down THIS superseded session — NEVER call public `stop()` or touch a newer session!
+        await this.stopSessionInternal(session, 500);
+        return { ok: false, error: "已切换至新的播放任务" };
+      }
+
+      // Observe key playback properties
+      await ipc.sendCommand(["observe_property", 1, "time-pos"]);
+      await ipc.sendCommand(["observe_property", 2, "duration"]);
+      await ipc.sendCommand(["observe_property", 3, "pause"]);
+      await ipc.sendCommand(["observe_property", 4, "seeking"]);
+      await ipc.sendCommand(["observe_property", 5, "eof-reached"]);
+      await ipc.sendCommand(["observe_property", 6, "track-list"]);
+
+      // Set title, resume point (with 5s tail guard), and safe headers over IPC (ZERO argv leakage!)
+      await ipc.sendCommand([
+        "set_property",
+        "force-media-title",
+        sanitizeMpvHeaderValue(request.title || "巡影播放"),
+      ]);
+
+      const shouldReset = shouldResetResumeOnStartup(request.startSeconds, request.knownDurationSeconds);
+      if (!shouldReset && typeof request.startSeconds === "number") {
+        await ipc.sendCommand(["set_property", "start", String(Math.floor(request.startSeconds))]);
+      } else {
+        await ipc.sendCommand(["set_property", "start", "none"]);
+      }
+
+      const headerList = formatIpcHttpHeaderFields(request.headers);
+      if (headerList.length > 0) {
+        await ipc.sendCommand(["set_property", "http-header-fields", headerList]);
+      }
+
+      // 2-argument `loadfile <url> replace` works across ALL mpv versions (0.35 through 0.42+)!
+      await ipc.sendCommand(["loadfile", request.url, "replace"]);
+
+      if (myGen !== this.launchGeneration || this.session?.id !== sessionId) {
+        await this.stopSessionInternal(session, 500);
+        return { ok: false, error: "已切换至新的播放任务" };
+      }
+
+      return { ok: true, binary };
+    } catch (err) {
+      await this.stopSessionInternal(session, 500);
+
+      const detail = procLifecycle.spawnError
+        ? redactSensitiveText(procLifecycle.spawnError.message)
+        : procLifecycle.exitedEarly
+          ? `播放器提前退出（code ${procLifecycle.earlyExitCode ?? "null"}）${stderrRing.trim() ? `：${stderrRing.trim().slice(-140)}` : ""}`
+          : redactSensitiveText(err instanceof Error ? err.message : String(err));
+
+      return {
+        ok: false,
+        error: `启动桌面播放器失败：${detail}`,
+      };
+    }
+  }
+}
