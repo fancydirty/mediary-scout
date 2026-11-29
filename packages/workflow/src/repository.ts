@@ -18,6 +18,8 @@ import {
   type NotificationEvent,
   type PlaybackProgress,
   type ResourceSnapshot,
+  type TmdbEnrichmentKind,
+  type TmdbEnrichmentRecord,
   type TrackedSeason,
   type TransferAttempt,
   type WorkflowKind,
@@ -551,6 +553,18 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   getLocalSubtitleById?(input: { accountId: string; id: string }): Promise<LocalSubtitle | null>;
   /** Delete one local subtitle row owned by `accountId` and return the deleted row (for disk unlink), or null if absent. */
   deleteLocalSubtitle?(input: { accountId: string; id: string }): Promise<LocalSubtitle | null>;
+  /** Fetch one persisted TMDB enrichment cache row (`seasonNumber === 0` for title, `>= 1` for season). */
+  getTmdbEnrichment?(input: {
+    tmdbKind: TmdbEnrichmentKind;
+    tmdbId: number;
+    seasonNumber: number;
+  }): Promise<TmdbEnrichmentRecord | null>;
+  /** Batch-load persisted TMDB enrichment rows (title + all cached seasons) for a set of titles in one pass. */
+  listTmdbEnrichments?(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentRecord[]>;
+  /** Upsert one persisted TMDB enrichment cache row keyed by `(tmdbKind, tmdbId, seasonNumber)`. */
+  upsertTmdbEnrichment?(record: TmdbEnrichmentRecord): Promise<void>;
   // recordDeadLink + listDeadLinkKeys come from DeadLinkStore.
 }
 
@@ -581,6 +595,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   private readonly episodeCopies = new Map<string, EpisodeCopy>();
   private readonly playbackProgress = new Map<string, PlaybackProgress>();
   private readonly localSubtitles = new Map<string, LocalSubtitle>();
+  private readonly tmdbEnrichments = new Map<string, TmdbEnrichmentRecord>();
 
   async getSetting(key: string): Promise<string | null> {
     return this.settings.get(key) ?? null;
@@ -1168,6 +1183,39 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     if (!found || found.accountId !== input.accountId) return null;
     this.localSubtitles.delete(input.id);
     return { ...found };
+  }
+
+  async getTmdbEnrichment(input: {
+    tmdbKind: TmdbEnrichmentKind;
+    tmdbId: number;
+    seasonNumber: number;
+  }): Promise<TmdbEnrichmentRecord | null> {
+    const key = tmdbEnrichmentKey(input);
+    const found = this.tmdbEnrichments.get(key);
+    return found ? structuredClone(found) : null;
+  }
+
+  async listTmdbEnrichments(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentRecord[]> {
+    if (keys.length === 0) return [];
+    const allowed = new Set(keys.map((k) => `${k.tmdbKind}:${Math.trunc(k.tmdbId)}`));
+    const out: TmdbEnrichmentRecord[] = [];
+    for (const record of this.tmdbEnrichments.values()) {
+      if (allowed.has(`${record.tmdbKind}:${record.tmdbId}`)) {
+        out.push(structuredClone(record));
+      }
+    }
+    return out;
+  }
+
+  async upsertTmdbEnrichment(record: TmdbEnrichmentRecord): Promise<void> {
+    const normalized: TmdbEnrichmentRecord = structuredClone({
+      ...record,
+      tmdbId: Math.trunc(record.tmdbId),
+      seasonNumber: Math.trunc(record.seasonNumber),
+    });
+    this.tmdbEnrichments.set(tmdbEnrichmentKey(normalized), normalized);
   }
 
   async obtainedEpisodesForSeason(
@@ -2716,4 +2764,12 @@ function playbackProgressKey(input: {
   episodeNumber: number;
 }): string {
   return `${input.accountId}\u0000${Math.trunc(input.tmdbId)}\u0000${input.mediaType}\u0000${Math.trunc(input.seasonNumber)}\u0000${Math.trunc(input.episodeNumber)}`;
+}
+
+function tmdbEnrichmentKey(input: {
+  tmdbKind: TmdbEnrichmentKind;
+  tmdbId: number;
+  seasonNumber: number;
+}): string {
+  return `${input.tmdbKind}\u0000${Math.trunc(input.tmdbId)}\u0000${Math.trunc(input.seasonNumber)}`;
 }

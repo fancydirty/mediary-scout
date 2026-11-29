@@ -294,6 +294,7 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
       runNextQueuedWorkflow: vi.fn(async () => ({ status: "idle" })),
       runScheduledType3: spy,
       runAutoUpdateIfDue: vi.fn(async () => undefined),
+      runTmdbEnrichmentWarmIfDue: vi.fn(async () => undefined),
       recoverOrphanedRuns: vi.fn(async () => 0),
       workerHasConfiguredDrive: vi.fn(async () => true),
       getWorkerConcurrency: vi.fn(async () => 1),
@@ -304,12 +305,16 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
     return spy;
   }
 
-  async function loadDefaultRuntime(runAutoUpdateIfDue: ReturnType<typeof vi.fn>) {
+  async function loadDefaultRuntime(
+    runAutoUpdateIfDue: ReturnType<typeof vi.fn>,
+    runTmdbEnrichmentWarmIfDue: ReturnType<typeof vi.fn> = vi.fn(async () => undefined),
+  ) {
     vi.resetModules();
     vi.doMock("./workflow-runtime", () => ({
       runNextQueuedWorkflow: vi.fn(async () => ({ status: "idle" })),
       runScheduledType3: vi.fn(async () => ({ outcomes: [] })),
       runAutoUpdateIfDue,
+      runTmdbEnrichmentWarmIfDue,
       recoverOrphanedRuns: vi.fn(async () => 0),
       workerHasConfiguredDrive: vi.fn(async () => true),
       getWorkerConcurrency: vi.fn(async () => 1),
@@ -327,6 +332,7 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
       getWorkerConcurrency,
       runScheduledType3: vi.fn(async () => ({ outcomes: [] })),
       runAutoUpdateIfDue: vi.fn(async () => undefined),
+      runTmdbEnrichmentWarmIfDue: vi.fn(async () => undefined),
       recoverOrphanedRuns: vi.fn(async () => 0),
       workerHasConfiguredDrive: vi.fn(async () => true),
     }));
@@ -338,11 +344,14 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
     expect(await runtime.concurrency?.()).toBe(4);
   });
 
-  it("autoUpdate → runAutoUpdateIfDue", async () => {
-    const spy = vi.fn(async () => undefined);
-    const runtime = await loadDefaultRuntime(spy);
+  it("autoUpdate → runAutoUpdateIfDue and warmEnrichment → runTmdbEnrichmentWarmIfDue", async () => {
+    const updateSpy = vi.fn(async () => undefined);
+    const warmSpy = vi.fn(async () => undefined);
+    const runtime = await loadDefaultRuntime(updateSpy, warmSpy);
     await runtime.autoUpdate?.();
-    expect(spy).toHaveBeenCalledTimes(1);
+    await runtime.warmEnrichment?.();
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(warmSpy).toHaveBeenCalledTimes(1);
   });
 
   it("runScheduled → runScheduledType3 无参调用（无 ignoreTimeGate，即使 env 残留 flag）", async () => {

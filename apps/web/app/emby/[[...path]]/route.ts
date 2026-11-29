@@ -14,6 +14,7 @@ import {
 } from "../../../lib/login-throttle";
 import { resolveRequestOrigin } from "../../../lib/request-origin";
 import {
+  ensureVirtualEmbyTmdbEnrichment,
   getVirtualEmbyTmdbImageBaseUrl,
   getWorkflowRepository,
   isRemoteRequest,
@@ -207,6 +208,7 @@ async function dispatch(
         loginThrottle: embyLoginThrottle,
         tmdbImageBaseUrl,
         allowProxyStreams,
+        ensureTmdbEnrichment: ensureVirtualEmbyTmdbEnrichment,
       },
     );
 

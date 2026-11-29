@@ -615,6 +615,60 @@ export interface LocalSubtitle {
   createdAt: string;
 }
 
+export type TmdbEnrichmentKind = "movie" | "tv";
+
+export interface TmdbEnrichedPerson {
+  id: number;
+  name: string;
+  role: string;
+  type: "Actor" | "Director" | "Writer";
+  profilePath: string | null;
+}
+
+export interface TmdbTitleEnrichment {
+  overview?: string;
+  tagline?: string;
+  voteAverage?: number;
+  runtimeMinutes?: number;
+  releaseDate?: string;
+  /** Raw TMDB status (e.g. "Returning Series", "Ended", "Canceled", "Released"). */
+  status?: string;
+  genres: string[];
+  studios: string[];
+  people: TmdbEnrichedPerson[];
+}
+
+export interface TmdbEpisodeEnrichment {
+  episodeNumber: number;
+  name: string;
+  overview: string;
+  airDate: string | null;
+  runtimeMinutes: number | null;
+  stillPath: string | null;
+  voteAverage: number | null;
+}
+
+export interface TmdbSeasonEnrichment {
+  seasonNumber: number;
+  name: string;
+  overview: string;
+  airDate: string | null;
+  posterPath: string | null;
+  episodes: TmdbEpisodeEnrichment[];
+}
+
+/** Cached TMDB cinema metadata persisted in Postgres/SQLite for Virtual Emby DTOs & artwork.
+ *  `seasonNumber === 0` stores title-level details + credits (`titleData`);
+ *  `seasonNumber >= 1` stores season poster/overview + per-episode metadata (`seasonData`). */
+export interface TmdbEnrichmentRecord {
+  tmdbKind: TmdbEnrichmentKind;
+  tmdbId: number;
+  seasonNumber: number;
+  titleData?: TmdbTitleEnrichment;
+  seasonData?: TmdbSeasonEnrichment;
+  fetchedAt: string;
+}
+
 /** Cross-drive union summary for one episode of a tracked season (C9). */
 export interface CrossDriveEpisodeOwnership {
   episodeCode: string;
