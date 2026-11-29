@@ -79,26 +79,35 @@ function getActiveTreeListsByStorage(): Map<string, number> {
 }
 
 /** List a cloud drive directory at fixed depth (`VIRTUAL_EMBY_SUBTITLE_TREE_DEPTH = 3`)
- *  through the shared singleflight TTL cache with explicit per-storage concurrency
- *  bounding (since `StorageExecutor.listTree` is non-abortable). Always best-effort:
- *  returns null on errors, saturation, or timeouts so playback metadata never fails. */
+ *  through the shared singleflight TTL cache.
+ *
+ *  `StorageExecutor.listTree` is non-abortable (bounded by each drive client's own HTTP
+ *  timeout), so we intentionally hold a per-storage slot (`MAX_CONCURRENT_LISTS_PER_STORAGE = 2`)
+ *  until the call settles and shed excess cold misses WITHOUT writing a negative cache entry. */
 export async function listCachedDriveDirectoryTree(input: {
   storage: ConnectedStorage;
   directoryId: string;
   cache?: DriveDirectoryTreeCache;
   signal?: AbortSignal;
 }): Promise<PackageTreeFile[] | null> {
+  if (!input.directoryId.trim()) return null;
   const cache = input.cache ?? getDirectoryTreeCache();
+  const cached = cache.peek(input.storage.id, input.directoryId);
+  if (cached.hit) {
+    return cached.files;
+  }
   const activeByStorage = getActiveTreeListsByStorage();
+  if (
+    !cache.hasInFlight(input.storage.id, input.directoryId) &&
+    (activeByStorage.get(input.storage.id) ?? 0) >= MAX_CONCURRENT_LISTS_PER_STORAGE
+  ) {
+    return null;
+  }
   return cache.getOrList(
     input.storage.id,
     input.directoryId,
     async () => {
-      const active = activeByStorage.get(input.storage.id) ?? 0;
-      if (active >= MAX_CONCURRENT_LISTS_PER_STORAGE) {
-        throw new Error(`Directory listing concurrency saturated for storage ${input.storage.id}`);
-      }
-      activeByStorage.set(input.storage.id, active + 1);
+      activeByStorage.set(input.storage.id, (activeByStorage.get(input.storage.id) ?? 0) + 1);
       try {
         const executor = createPlaybackExecutorForStorage(input.storage);
         return await executor.listTree({
@@ -1104,6 +1113,10 @@ export async function streamProxiedSubtitle(input: {
           return await rejectOversized();
         }
       }
+    } catch (error) {
+      controller.abort(error);
+      await reader.cancel(error).catch(() => undefined);
+      throw error;
     } finally {
       stopReadTimer();
       try {
@@ -1207,6 +1220,7 @@ export async function streamProxiedSubtitle(input: {
   };
 
   let pendingIndex = 0;
+  let transformedTotal = 0;
   let released = false;
   const finishStream = () => {
     if (released) return;
@@ -1220,6 +1234,27 @@ export async function streamProxiedSubtitle(input: {
     cleanup();
   };
 
+  const enqueueBounded = (
+    streamController: ReadableStreamDefaultController<Uint8Array>,
+    out: Uint8Array,
+  ): "enqueued" | "empty" | "overflow" => {
+    if (out.byteLength === 0) return "empty";
+    transformedTotal += out.byteLength;
+    if (transformedTotal > maxBytes) {
+      return "overflow";
+    }
+    streamController.enqueue(out);
+    return "enqueued";
+  };
+
+  const failOverflow = async (streamController: ReadableStreamDefaultController<Uint8Array>) => {
+    const err = new Error("External subtitle exceeds maximum allowed size");
+    controller.abort(err);
+    await reader.cancel(err).catch(() => undefined);
+    finishStream();
+    streamController.error(err);
+  };
+
   const bodyStream = new ReadableStream<Uint8Array>({
     async pull(streamController) {
       try {
@@ -1227,16 +1262,19 @@ export async function streamProxiedSubtitle(input: {
           const chunk = initialChunks[pendingIndex]!;
           pendingIndex += 1;
           const out = transformChunk(chunk, false);
-          if (out.byteLength > 0) {
-            streamController.enqueue(out);
+          const verdict = enqueueBounded(streamController, out);
+          if (verdict === "overflow") {
+            await failOverflow(streamController);
             return;
           }
+          if (verdict === "enqueued") return;
         }
         if (initialDone) {
           if (decoder && encoder) {
             const tail = transformChunk(new Uint8Array(0), true);
-            if (tail.byteLength > 0) {
-              streamController.enqueue(tail);
+            if (enqueueBounded(streamController, tail) === "overflow") {
+              await failOverflow(streamController);
+              return;
             }
           }
           finishStream();
@@ -1256,8 +1294,9 @@ export async function streamProxiedSubtitle(input: {
             }
             if (decoder && encoder) {
               const tail = transformChunk(new Uint8Array(0), true);
-              if (tail.byteLength > 0) {
-                streamController.enqueue(tail);
+              if (enqueueBounded(streamController, tail) === "overflow") {
+                await failOverflow(streamController);
+                return;
               }
             }
             finishStream();
@@ -1267,18 +1306,16 @@ export async function streamProxiedSubtitle(input: {
           if (!value || value.byteLength === 0) continue;
           totalRead += value.byteLength;
           if (totalRead > effectiveByteLimit) {
-            const err = new Error("External subtitle exceeds declared size limit");
-            controller.abort(err);
-            await reader.cancel(err).catch(() => undefined);
-            finishStream();
-            streamController.error(err);
+            await failOverflow(streamController);
             return;
           }
           const out = transformChunk(value, false);
-          if (out.byteLength > 0) {
-            streamController.enqueue(out);
+          const verdict = enqueueBounded(streamController, out);
+          if (verdict === "overflow") {
+            await failOverflow(streamController);
             return;
           }
+          if (verdict === "enqueued") return;
         }
       } catch (error) {
         controller.abort(error);

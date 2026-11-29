@@ -637,9 +637,9 @@ describe("Virtual Emby external subtitle endpoints", () => {
       expect(subRes.contentType).toBe("text/x-ssa; charset=utf-8");
     }
 
-    // Track-identity pinning: even if a higher-ranked bilingual subtitle is later added
-    // (shifting sub_ep1_chs from Index 1 to Index 2), the old DeliveryUrl still resolves
-    // sub_ep1_chs via subFileId instead of silently returning the new track!
+    // Track-identity + index binding: if a higher-ranked bilingual subtitle is later added
+    // (shifting sub_ep1_chs from Index 1 to Index 2), the stale DeliveryUrl (index 1 + sub_ep1_chs)
+    // rejects cleanly with 404 instead of silently serving the wrong track or violating index binding.
     trees.set(`${drive115.id}::dir_lycoris_115`, [
       { path: "[Nekomoe][Lycoris][01].mkv", providerFileId: "vid_ep1_115", sizeBytes: 900_000_000 },
       {
@@ -653,7 +653,7 @@ describe("Virtual Emby external subtitle endpoints", () => {
         sizeBytes: 92_000,
       },
     ]);
-    const pinnedRes = await handleVirtualEmbyRequest(
+    const shiftedRes = await handleVirtualEmbyRequest(
       {
         method: "GET",
         pathSegments: parsed.pathname.split("/").filter(Boolean),
@@ -662,10 +662,7 @@ describe("Virtual Emby external subtitle endpoints", () => {
       },
       ctx,
     );
-    expect(pinnedRes.kind).toBe("subtitle-proxy");
-    if (pinnedRes.kind === "subtitle-proxy") {
-      expect(pinnedRes.fileId).toBe("sub_ep1_chs");
-    }
+    expect(shiftedRes.kind === "json" && shiftedRes.status).toBe(404);
 
     // Also works on the shorter /Subtitles/{index}/Stream.ass form (without /0/ or subFileId)
     const msId115 = encodeEmbyMediaSourceId(drive115.id, "vid_ep1_115");

@@ -2369,7 +2369,7 @@ async function handleSubtitleStream(input: {
       : {}),
   });
   const sub = input.subFileId
-    ? meta.subtitles.find((s) => s.fileId === input.subFileId)
+    ? meta.subtitles.find((s) => s.fileId === input.subFileId && s.index === subtitleIndex)
     : meta.subtitles.find((s) => s.index === subtitleIndex);
   if (!sub) {
     return { kind: "json", status: 404, body: { error: `Subtitle track #${subtitleIndex} not found` } };

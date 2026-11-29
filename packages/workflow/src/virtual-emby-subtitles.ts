@@ -612,6 +612,22 @@ export class DriveDirectoryTreeCache {
     return `${storageId}::${directoryId}`;
   }
 
+  /** Non-mutating lookup for an unexpired cached entry (positive or negative). */
+  peek(storageId: string, directoryId: string): { hit: true; files: PackageTreeFile[] | null } | { hit: false } {
+    const key = this.cacheKey(storageId, directoryId);
+    const cached = this.entries.get(key);
+    if (!cached) return { hit: false };
+    if (cached.expiresAtMs <= this.now()) {
+      this.entries.delete(key);
+      return { hit: false };
+    }
+    return { hit: true, files: cached.files };
+  }
+
+  hasInFlight(storageId: string, directoryId: string): boolean {
+    return this.inFlight.has(this.cacheKey(storageId, directoryId));
+  }
+
   private store(key: string, files: PackageTreeFile[] | null): void {
     if (this.entries.has(key)) {
       this.entries.delete(key);
