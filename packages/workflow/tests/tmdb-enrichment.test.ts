@@ -1,0 +1,555 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  DEFAULT_ACCOUNT_ID,
+  InMemoryWorkflowRepository,
+  TmdbEnrichmentCoordinator,
+  TmdbMetadataProvider,
+  TmdbNotFoundError,
+  createSqliteWorkflowRepository,
+  decodeTmdbEnrichmentRow,
+  isTmdbEnrichmentFresh,
+  mapTmdbSeriesStatusToEmby,
+  warmLibraryTmdbEnrichment,
+  type TmdbEnrichmentProviderLike,
+} from "../src/index.js";
+
+const tmpDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mediary-tmdb-enrich-"));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tmpDirs.length > 0) {
+    const dir = tmpDirs.pop()!;
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+describe("TmdbMetadataProvider cinema enrichment parsers", () => {
+  it("parses movie details+credits, TV details+credits, and season episodes with safe image paths", async () => {
+    const calls: string[] = [];
+    const provider = new TmdbMetadataProvider({
+      readToken: "test-token",
+      fetchJson: async (url) => {
+        calls.push(url);
+        if (url.includes("/movie/550?")) {
+          return {
+            id: 550,
+            overview: "一位失眠的上班族遇到肥皂商。",
+            tagline: "第一条规则是你不要谈论搏击俱乐部",
+            vote_average: 8.436,
+            runtime: 139,
+            release_date: "1999-10-15",
+            status: "Released",
+            genres: [
+              { id: 18, name: "剧情" },
+              { id: 53, name: "惊悚" },
+              { id: 18, name: "剧情" },
+            ],
+            production_companies: [{ id: 1, name: "Fox 2000 Pictures" }],
+            credits: {
+              crew: [
+                { id: 7467, name: "大卫·芬奇", job: "Director", profile_path: "/tpEczFclQZeKAiCeKZZ0adRvtfz.jpg" },
+                { id: 7468, name: "吉姆·乌尔斯", job: "Screenplay", profile_path: "https://evil.test/xss.jpg" },
+              ],
+              cast: [
+                { id: 287, name: "布拉德·皮特", character: "Tyler Durden", order: 1, profile_path: "/pitt.jpg" },
+                { id: 819, name: "爱德华·诺顿", character: "Narrator", order: 0, profile_path: "/norton.jpg" },
+              ],
+            },
+          };
+        }
+        if (url.includes("/tv/1396?")) {
+          return {
+            id: 1396,
+            overview: "高中化学老师制毒的故事。",
+            tagline: "All Hail the King",
+            vote_average: 8.91,
+            episode_run_time: [47],
+            first_air_date: "2008-01-20",
+            status: "Ended",
+            genres: [{ id: 18, name: "剧情" }, { id: 80, name: "犯罪" }],
+            networks: [{ id: 174, name: "AMC" }],
+            production_companies: [{ id: 2, name: "Sony Pictures" }],
+            created_by: [{ id: 66633, name: "文斯·吉里根", profile_path: "/vince.jpg" }],
+            credits: {
+              cast: [{ id: 17419, name: "布莱恩·科兰斯顿", character: "Walter White", order: 0, profile_path: "/ww.jpg" }],
+              crew: [],
+            },
+          };
+        }
+        if (url.includes("/tv/1396/season/1?")) {
+          return {
+            season_number: 1,
+            name: "第 1 季",
+            overview: "沃尔特得知自己罹患绝症。",
+            air_date: "2008-01-20",
+            poster_path: "/s1poster.jpg",
+            episodes: [
+              {
+                episode_number: 2,
+                name: "木已成舟",
+                overview: "清理残局。",
+                air_date: "2008-01-27",
+                runtime: 48,
+                still_path: "/ep2still.jpg",
+                vote_average: 8.21,
+              },
+              {
+                episode_number: 1,
+                name: "向导",
+                overview: "一切的开始。",
+                air_date: "2008-01-20",
+                runtime: 59,
+                still_path: "/ep1still.jpg",
+                vote_average: 8.34,
+              },
+            ],
+          };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const movie = await provider.getMovieEnrichment(550);
+    expect(movie.voteAverage).toBe(8.4);
+    expect(movie.runtimeMinutes).toBe(139);
+    expect(movie.tagline).toContain("第一条规则");
+    expect(movie.genres).toEqual(["剧情", "惊悚"]);
+    expect(movie.studios).toEqual(["Fox 2000 Pictures"]);
+    expect(movie.people.map((p) => `${p.type}:${p.name}:${p.profilePath}`)).toEqual([
+      "Director:大卫·芬奇:/tpEczFclQZeKAiCeKZZ0adRvtfz.jpg",
+      "Writer:吉姆·乌尔斯:null", // rejected non-TMDB URL
+      "Actor:爱德华·诺顿:/norton.jpg", // sorted by order=0 before order=1
+      "Actor:布拉德·皮特:/pitt.jpg",
+    ]);
+
+    const tv = await provider.getTvEnrichment(1396);
+    expect(tv.studios).toEqual(["AMC"]); // networks preferred over production_companies for TV
+    expect(tv.status).toBe("Ended");
+    expect(mapTmdbSeriesStatusToEmby(tv.status)).toBe("Ended");
+    expect(mapTmdbSeriesStatusToEmby("Returning Series")).toBe("Continuing");
+
+    const season = await provider.getTvSeasonEnrichment(1396, 1);
+    expect(season.posterPath).toBe("/s1poster.jpg");
+    expect(season.episodes.map((e) => `${e.episodeNumber}:${e.name}:${e.stillPath}:${e.runtimeMinutes}`)).toEqual([
+      "1:向导:/ep1still.jpg:59",
+      "2:木已成舟:/ep2still.jpg:48",
+    ]);
+    expect(calls).toHaveLength(3);
+  });
+});
+
+describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progressive library warming", () => {
+  it("persists and batch-queries enrichment records cleanly in both InMemory and SQLite repositories", async () => {
+    const tmpDir = await makeTempDir();
+    const sqliteRepo = createSqliteWorkflowRepository({ path: path.join(tmpDir, "enrich.db") });
+    for (const repo of [new InMemoryWorkflowRepository(), sqliteRepo]) {
+      await repo.upsertTmdbEnrichment!({
+        tmdbKind: "movie",
+        tmdbId: 550,
+        seasonNumber: 0,
+        titleData: {
+          voteAverage: 8.4,
+          runtimeMinutes: 139,
+          genres: ["剧情"],
+          studios: ["Fox"],
+          people: [{ id: 819, name: "爱德华·诺顿", role: "Narrator", type: "Actor", profilePath: "/n.jpg" }],
+        },
+        fetchedAt: "2026-11-29T00:00:00.000Z",
+      });
+      await repo.upsertTmdbEnrichment!({
+        tmdbKind: "tv",
+        tmdbId: 1396,
+        seasonNumber: 1,
+        seasonData: {
+          seasonNumber: 1,
+          name: "第 1 季",
+          overview: "简介",
+          airDate: "2008-01-20",
+          posterPath: "/s1.jpg",
+          episodes: [
+            { episodeNumber: 1, name: "向导", overview: "首集", airDate: "2008-01-20", runtimeMinutes: 59, stillPath: "/e1.jpg", voteAverage: 8.3 },
+          ],
+        },
+        fetchedAt: "2026-11-29T00:00:00.000Z",
+      });
+
+      const one = await repo.getTmdbEnrichment!({ tmdbKind: "movie", tmdbId: 550, seasonNumber: 0 });
+      expect(one?.titleData?.runtimeMinutes).toBe(139);
+      const batch = await repo.listTmdbEnrichments!([
+        { tmdbKind: "movie", tmdbId: 550 },
+        { tmdbKind: "tv", tmdbId: 1396 },
+      ]);
+      expect(batch).toHaveLength(2);
+      expect(batch.find((r) => r.tmdbKind === "tv")?.seasonData?.episodes[0]?.stillPath).toBe("/e1.jpg");
+
+      const metas = await repo.listTmdbEnrichmentMeta!([
+        { tmdbKind: "movie", tmdbId: 550 },
+        { tmdbKind: "tv", tmdbId: 1396 },
+      ]);
+      expect(metas).toHaveLength(2);
+      expect(metas.every((m) => typeof m.fetchedAt === "string")).toBe(true);
+    }
+
+    // Strict decoder rejects corrupt DB rows cleanly without throwing downstream.
+    expect(
+      decodeTmdbEnrichmentRow({
+        tmdbKind: "tv",
+        tmdbId: 1396,
+        seasonNumber: 1,
+        payload: { seasonNumber: 1, name: "S1", overview: "", airDate: null, posterPath: null, episodes: null },
+        fetchedAt: "2026-11-29T00:00:00.000Z",
+      }),
+    ).toBeNull();
+    expect(
+      decodeTmdbEnrichmentRow({
+        tmdbKind: "movie",
+        tmdbId: 550,
+        seasonNumber: 0,
+        payload: { genres: "not-an-array" },
+        fetchedAt: "2026-11-29T00:00:00.000Z",
+      }),
+    ).toBeNull();
+    expect(
+      decodeTmdbEnrichmentRow({
+        tmdbKind: "movie",
+        tmdbId: 550,
+        seasonNumber: 0,
+        payload: { genres: [], studios: [], people: [], status: 123 },
+        fetchedAt: "2026-11-29T00:00:00.000Z",
+      }),
+    ).toBeNull();
+    expect(
+      decodeTmdbEnrichmentRow({
+        tmdbKind: "tv",
+        tmdbId: 1396,
+        seasonNumber: 2,
+        payload: { seasonNumber: 1, name: "Wrong season", overview: "", airDate: null, posterPath: null, episodes: [] },
+        fetchedAt: "2026-11-29T00:00:00.000Z",
+      }),
+    ).toBeNull();
+
+    // Write validation rejects fractional keys and mismatched season keys.
+    const memRepo = new InMemoryWorkflowRepository();
+    await expect(
+      memRepo.upsertTmdbEnrichment({
+        tmdbKind: "movie",
+        tmdbId: 550.5,
+        seasonNumber: 0,
+        titleData: { genres: [], studios: [], people: [] },
+        fetchedAt: "2026-11-29T00:00:00.000Z",
+      }),
+    ).rejects.toThrow(/INVALID_TMDB_ENRICHMENT_KEY/);
+    await expect(
+      memRepo.upsertTmdbEnrichment({
+        tmdbKind: "tv",
+        tmdbId: 1396,
+        seasonNumber: 2,
+        seasonData: { seasonNumber: 1, name: "Mismatch", overview: "", airDate: null, posterPath: null, episodes: [] },
+        fetchedAt: "2026-11-29T00:00:00.000Z",
+      }),
+    ).rejects.toThrow(/INVALID_TMDB_ENRICHMENT_PAYLOAD/);
+
+    // SQLite metadata projection tolerates malformed JSON AND excludes corrupt `{}` / non-string status rows so the warmer repairs them.
+    const rawDb = (sqliteRepo as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db;
+    rawDb
+      .prepare(
+        "INSERT OR REPLACE INTO tmdb_enrichment_cache (tmdb_kind, tmdb_id, season_number, payload, fetched_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run("movie", 777, 0, "{}", "2026-11-29T00:00:00.000Z");
+    rawDb
+      .prepare(
+        "INSERT OR REPLACE INTO tmdb_enrichment_cache (tmdb_kind, tmdb_id, season_number, payload, fetched_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run("movie", 778, 0, "{not-valid-json", "2026-11-29T00:00:00.000Z");
+    rawDb
+      .prepare(
+        "INSERT OR REPLACE INTO tmdb_enrichment_cache (tmdb_kind, tmdb_id, season_number, payload, fetched_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run("movie", 779, 0, JSON.stringify({ genres: [], studios: [], people: [], status: 123 }), "2026-11-29T00:00:00.000Z");
+    const metasWithCorrupt = await sqliteRepo.listTmdbEnrichmentMeta([
+      { tmdbKind: "movie", tmdbId: 777 },
+      { tmdbKind: "movie", tmdbId: 778 },
+      { tmdbKind: "movie", tmdbId: 779 },
+    ]);
+    expect(metasWithCorrupt).toEqual([]);
+
+    // Non-ISO locale date strings are rejected consistently on both decode and write.
+    expect(
+      decodeTmdbEnrichmentRow({
+        tmdbKind: "movie",
+        tmdbId: 550,
+        seasonNumber: 0,
+        payload: { genres: [], studios: [], people: [] },
+        fetchedAt: "12/01/2026",
+      }),
+    ).toBeNull();
+    await expect(
+      memRepo.upsertTmdbEnrichment({
+        tmdbKind: "movie",
+        tmdbId: 550,
+        seasonNumber: 0,
+        titleData: { genres: [], studios: [], people: [] },
+        fetchedAt: "12/01/2026",
+      }),
+    ).rejects.toThrow(/INVALID_TMDB_ENRICHMENT_PAYLOAD/);
+  });
+
+  it("coalesces concurrent single-flight requests, enforces negative cooldown on 404, and warms library within maxFetches", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const coordinator = new TmdbEnrichmentCoordinator();
+    let movieCalls = 0;
+    let notFoundCalls = 0;
+
+    const fakeProvider: TmdbEnrichmentProviderLike = {
+      getMovieEnrichment: async (id) => {
+        if (id === 999999) {
+          notFoundCalls += 1;
+          throw new TmdbNotFoundError("not found");
+        }
+        movieCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return { voteAverage: 8.5, runtimeMinutes: 120, genres: ["科幻"], studios: ["Warner"], people: [] };
+      },
+      getTvEnrichment: async () => ({
+        voteAverage: 8.8,
+        runtimeMinutes: 45,
+        status: "Returning Series",
+        genres: ["剧情"],
+        studios: ["HBO"],
+        people: [],
+      }),
+      getTvSeasonEnrichment: async (_id, seasonNumber) => ({
+        seasonNumber,
+        name: `第 ${seasonNumber} 季`,
+        overview: "季简介",
+        airDate: "2026-01-01",
+        posterPath: `/s${seasonNumber}.jpg`,
+        episodes: [],
+      }),
+    };
+
+    const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
+    // 1. Concurrent ensureOne calls coalesce to ONE single TMDB request.
+    const [r1, r2, r3] = await Promise.all([
+      coordinator.ensureOne({
+        repository: repo,
+        getProvider: async () => fakeProvider,
+        target: { tmdbKind: "movie", tmdbId: 550, seasonNumber: 0 },
+        nowMs,
+      }),
+      coordinator.ensureOne({
+        repository: repo,
+        getProvider: async () => fakeProvider,
+        target: { tmdbKind: "movie", tmdbId: 550, seasonNumber: 0 },
+        nowMs,
+      }),
+      coordinator.ensureOne({
+        repository: repo,
+        getProvider: async () => fakeProvider,
+        target: { tmdbKind: "movie", tmdbId: 550, seasonNumber: 0 },
+        nowMs,
+      }),
+    ]);
+    expect(movieCalls).toBe(1);
+    expect(r1?.titleData?.runtimeMinutes).toBe(120);
+    expect(r2?.titleData?.runtimeMinutes).toBe(120);
+    expect(r3?.titleData?.runtimeMinutes).toBe(120);
+    expect(isTmdbEnrichmentFresh(r1!, nowMs + 1000)).toBe(true);
+
+    // 2. 404 enters negative cooldown so repeated requests don't hammer TMDB.
+    await coordinator.ensureOne({
+      repository: repo,
+      getProvider: async () => fakeProvider,
+      target: { tmdbKind: "movie", tmdbId: 999999, seasonNumber: 0 },
+      nowMs,
+    });
+    await coordinator.ensureOne({
+      repository: repo,
+      getProvider: async () => fakeProvider,
+      target: { tmdbKind: "movie", tmdbId: 999999, seasonNumber: 0 },
+      nowMs: nowMs + 60_000,
+    });
+    expect(notFoundCalls).toBe(1);
+
+    // 3. warmLibraryTmdbEnrichment respects maxFetches and skips already-fresh targets.
+    await repo.saveWorkflowRunSnapshot({
+      accountId: DEFAULT_ACCOUNT_ID,
+      connectedStorageId: "cs_1",
+      title: {
+        id: "tmdb_movie_550",
+        tmdbId: 550,
+        type: "movie",
+        title: "Fight Club",
+        originalTitle: "Fight Club",
+        year: 1999,
+        aliases: [],
+      },
+      season: {
+        id: "tmdb_movie_550_movie",
+        mediaTitleId: "tmdb_movie_550",
+        seasonNumber: 1,
+        status: "completed",
+        qualityPreference: "4K",
+        storageDirectoryId: "d1",
+        totalEpisodes: 1,
+        latestAiredEpisode: 1,
+        latestAiredSource: "manual",
+      },
+      workflowRun: {
+        id: "r1",
+        kind: "movie_init",
+        status: "succeeded",
+        trackedSeasonId: "tmdb_movie_550_movie",
+        startedAt: "2026-11-29T00:00:00.000Z",
+        finishedAt: "2026-11-29T00:01:00.000Z",
+        auditEvents: [],
+      },
+      episodes: [],
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+    await repo.saveWorkflowRunSnapshot({
+      accountId: DEFAULT_ACCOUNT_ID,
+      connectedStorageId: "cs_1",
+      title: {
+        id: "tmdb_tv_1396",
+        tmdbId: 1396,
+        type: "tv",
+        title: "绝命毒师",
+        originalTitle: "Breaking Bad",
+        year: 2008,
+        aliases: [],
+      },
+      season: {
+        id: "tmdb_tv_1396_s1",
+        mediaTitleId: "tmdb_tv_1396",
+        seasonNumber: 1,
+        status: "completed",
+        qualityPreference: "4K",
+        storageDirectoryId: "d2",
+        totalEpisodes: 7,
+        latestAiredEpisode: 7,
+        latestAiredSource: "metadata",
+      },
+      workflowRun: {
+        id: "r2",
+        kind: "type2_init",
+        status: "succeeded",
+        trackedSeasonId: "tmdb_tv_1396_s1",
+        startedAt: "2026-11-29T00:00:00.000Z",
+        finishedAt: "2026-11-29T00:01:00.000Z",
+        auditEvents: [],
+      },
+      episodes: [],
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+
+    const warm1 = await warmLibraryTmdbEnrichment({
+      repository: repo,
+      getProvider: async () => fakeProvider,
+      coordinator,
+      maxFetches: 1,
+      nowMs,
+    });
+    expect(warm1.checkedTargets).toBe(3); // movie:550:0 (fresh), tv:1396:0 (missing), tv:1396:1 (missing)
+    expect(warm1.fetched).toBe(1);
+    expect(warm1.hasMore).toBe(true);
+
+    const warm2 = await warmLibraryTmdbEnrichment({
+      repository: repo,
+      getProvider: async () => fakeProvider,
+      coordinator,
+      maxFetches: 5,
+      nowMs,
+    });
+    expect(warm2.fetched).toBe(1); // remaining tv:1396:1 fetched; all 3 now fresh
+    expect(warm2.hasMore).toBe(false);
+    expect(await repo.getTmdbEnrichment({ tmdbKind: "tv", tmdbId: 1396, seasonNumber: 1 })).not.toBeNull();
+
+    // 4. Hung TMDB target is deferred after timeout so the next pass warms healthy targets behind it.
+    const stalledRepo = new InMemoryWorkflowRepository();
+    const stalledCoord = new TmdbEnrichmentCoordinator();
+    for (const [id, title] of [[999, "A_Stalled"], [1000, "Z_Healthy"]] as const) {
+      await stalledRepo.saveWorkflowRunSnapshot({
+        accountId: DEFAULT_ACCOUNT_ID,
+        connectedStorageId: "cs_1",
+        title: {
+          id: `tmdb_movie_${id}`,
+          tmdbId: id,
+          type: "movie",
+          title,
+          originalTitle: title,
+          year: 2026,
+          aliases: [],
+        },
+        season: {
+          id: `tmdb_movie_${id}_movie`,
+          mediaTitleId: `tmdb_movie_${id}`,
+          seasonNumber: 1,
+          status: "completed",
+          qualityPreference: "4K",
+          storageDirectoryId: `d_${id}`,
+          totalEpisodes: 1,
+          latestAiredEpisode: 1,
+          latestAiredSource: "manual",
+        },
+        workflowRun: {
+          id: `r_${id}`,
+          kind: "movie_init",
+          status: "succeeded",
+          trackedSeasonId: `tmdb_movie_${id}_movie`,
+          startedAt: "2026-11-29T00:00:00.000Z",
+          finishedAt: "2026-11-29T00:01:00.000Z",
+          auditEvents: [],
+        },
+        episodes: [],
+        resourceSnapshots: [],
+        decisions: [],
+        transferAttempts: [],
+        notifications: [],
+      });
+    }
+    const mixedProvider: TmdbEnrichmentProviderLike = {
+      getMovieEnrichment: (id) =>
+        id === 999
+          ? new Promise(() => undefined)
+          : Promise.resolve({ voteAverage: 7.9, runtimeMinutes: 105, genres: ["动作"], studios: ["A24"], people: [] }),
+      getTvEnrichment: () => new Promise(() => undefined),
+      getTvSeasonEnrichment: () => new Promise(() => undefined),
+    };
+    const t0 = Date.now();
+    const pass1 = await warmLibraryTmdbEnrichment({
+      repository: stalledRepo,
+      coordinator: stalledCoord,
+      getProvider: async () => mixedProvider,
+      budgetMs: 50,
+    });
+    expect(Date.now() - t0).toBeLessThan(500);
+    expect(pass1.fetched).toBe(0);
+    expect(pass1.failed).toBe(1);
+    expect(pass1.hasMore).toBe(true);
+
+    // Pass 2 skips the deferred hung target (999) and immediately warms healthy target (1000)!
+    const pass2 = await warmLibraryTmdbEnrichment({
+      repository: stalledRepo,
+      coordinator: stalledCoord,
+      getProvider: async () => mixedProvider,
+      budgetMs: 500,
+    });
+    expect(pass2.fetched).toBe(1);
+    expect((await stalledRepo.getTmdbEnrichment({ tmdbKind: "movie", tmdbId: 1000, seasonNumber: 0 }))?.titleData?.runtimeMinutes).toBe(105);
+  });
+});

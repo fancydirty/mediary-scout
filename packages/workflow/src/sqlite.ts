@@ -2,8 +2,10 @@ import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
 import {
   DEFAULT_ACCOUNT_ID,
+  assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
   compareEpisodeCodes,
+  decodeTmdbEnrichmentRow,
   episodeNumberFromCode,
   HIDDEN_NOTIFICATION_KINDS,
   isStagingJanitorId,
@@ -27,6 +29,9 @@ import type {
   NotificationEvent,
   PlaybackProgress,
   ResourceSnapshot,
+  TmdbEnrichmentKind,
+  TmdbEnrichmentMeta,
+  TmdbEnrichmentRecord,
   TrackedSeason,
   TransferAttempt,
   WorkflowKind,
@@ -355,6 +360,14 @@ export const SQLITE_SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS local_subtitles_account_item
     ON local_subtitles (account_id, media_type, tmdb_id, season_number, episode_code);
+  CREATE TABLE IF NOT EXISTS tmdb_enrichment_cache (
+    tmdb_kind text NOT NULL,
+    tmdb_id integer NOT NULL,
+    season_number integer NOT NULL,
+    payload text NOT NULL,
+    fetched_at text NOT NULL,
+    PRIMARY KEY (tmdb_kind, tmdb_id, season_number)
+  );
   INSERT INTO accounts (id, username, password_hash, is_owner, created_at)
     VALUES ('acct_default', 'default', '', 1, '1970-01-01T00:00:00.000Z')
     ON CONFLICT (id) DO NOTHING;
@@ -2320,6 +2333,113 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return mapSqliteLocalSubtitleRow(row);
   }
 
+  async getTmdbEnrichment(input: {
+    tmdbKind: TmdbEnrichmentKind;
+    tmdbId: number;
+    seasonNumber: number;
+  }): Promise<TmdbEnrichmentRecord | null> {
+    const row = this.db
+      .prepare(
+        "SELECT tmdb_kind, tmdb_id, season_number, payload, fetched_at " +
+          "FROM tmdb_enrichment_cache WHERE tmdb_kind = ? AND tmdb_id = ? AND season_number = ?",
+      )
+      .get(input.tmdbKind, Math.trunc(input.tmdbId), Math.trunc(input.seasonNumber)) as
+      | SqliteTmdbEnrichmentRow
+      | undefined;
+    return row ? mapSqliteTmdbEnrichmentRow(row) : null;
+  }
+
+  async listTmdbEnrichments(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentRecord[]> {
+    if (keys.length === 0) return [];
+    const byKind: Array<{ kind: TmdbEnrichmentKind; ids: number[] }> = [
+      { kind: "movie", ids: [...new Set(keys.filter((k) => k.tmdbKind === "movie").map((k) => Math.trunc(k.tmdbId)))] },
+      { kind: "tv", ids: [...new Set(keys.filter((k) => k.tmdbKind === "tv").map((k) => Math.trunc(k.tmdbId)))] },
+    ];
+    const out: TmdbEnrichmentRecord[] = [];
+    const CHUNK = 400;
+    for (const group of byKind) {
+      for (let i = 0; i < group.ids.length; i += CHUNK) {
+        const slice = group.ids.slice(i, i + CHUNK);
+        const placeholders = slice.map(() => "?").join(",");
+        const rows = this.db
+          .prepare(
+            `SELECT tmdb_kind, tmdb_id, season_number, payload, fetched_at FROM tmdb_enrichment_cache WHERE tmdb_kind = ? AND tmdb_id IN (${placeholders})`,
+          )
+          .all(group.kind, ...slice) as SqliteTmdbEnrichmentRow[];
+        for (const row of rows) {
+          const mapped = mapSqliteTmdbEnrichmentRow(row);
+          if (mapped) out.push(mapped);
+        }
+      }
+    }
+    return out;
+  }
+
+  async listTmdbEnrichmentMeta(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentMeta[]> {
+    if (keys.length === 0) return [];
+    const byKind: Array<{ kind: TmdbEnrichmentKind; ids: number[] }> = [
+      { kind: "movie", ids: [...new Set(keys.filter((k) => k.tmdbKind === "movie").map((k) => Math.trunc(k.tmdbId)))] },
+      { kind: "tv", ids: [...new Set(keys.filter((k) => k.tmdbKind === "tv").map((k) => Math.trunc(k.tmdbId)))] },
+    ];
+    const out: TmdbEnrichmentMeta[] = [];
+    const CHUNK = 400;
+    for (const group of byKind) {
+      for (let i = 0; i < group.ids.length; i += CHUNK) {
+        const slice = group.ids.slice(i, i + CHUNK);
+        const placeholders = slice.map(() => "?").join(",");
+        const rows = this.db
+          .prepare(
+            `SELECT tmdb_kind, tmdb_id, season_number, ` +
+              `CASE WHEN json_valid(payload) = 1 AND json_type(payload, '$.status') = 'text' THEN json_extract(payload, '$.status') ELSE NULL END AS status, fetched_at ` +
+              `FROM tmdb_enrichment_cache WHERE tmdb_kind = ? AND tmdb_id IN (${placeholders}) AND ` +
+              `CASE WHEN json_valid(payload) = 1 THEN (` +
+              `(season_number = 0 AND json_type(payload, '$.genres') = 'array' AND json_type(payload, '$.studios') = 'array' AND json_type(payload, '$.people') = 'array' AND (json_type(payload, '$.status') IS NULL OR json_type(payload, '$.status') = 'text')) ` +
+              `OR (season_number > 0 AND tmdb_kind = 'tv' AND json_type(payload, '$.episodes') = 'array' AND json_type(payload, '$.seasonNumber') IN ('integer', 'real') AND json_extract(payload, '$.seasonNumber') = season_number)` +
+              `) ELSE 0 END = 1`,
+          )
+          .all(group.kind, ...slice) as Array<{
+          tmdb_kind: string;
+          tmdb_id: number;
+          season_number: number;
+          status: string | null;
+          fetched_at: string;
+        }>;
+        for (const row of rows) {
+          if (row.tmdb_kind !== "movie" && row.tmdb_kind !== "tv") continue;
+          const tmdbId = Number(row.tmdb_id);
+          const seasonNumber = Number(row.season_number);
+          if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) continue;
+          out.push({
+            tmdbKind: row.tmdb_kind,
+            tmdbId,
+            seasonNumber,
+            ...(typeof row.status === "string" && row.status ? { status: row.status } : {}),
+            fetchedAt: String(row.fetched_at),
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  async upsertTmdbEnrichment(record: TmdbEnrichmentRecord): Promise<void> {
+    assertValidTmdbEnrichmentRecord(record);
+    const seasonNumber = Math.trunc(record.seasonNumber);
+    const payload = seasonNumber === 0 ? record.titleData : record.seasonData;
+    this.db
+      .prepare(
+        "INSERT INTO tmdb_enrichment_cache (tmdb_kind, tmdb_id, season_number, payload, fetched_at) " +
+          "VALUES (?, ?, ?, ?, ?) " +
+          "ON CONFLICT (tmdb_kind, tmdb_id, season_number) DO UPDATE SET " +
+          "payload = excluded.payload, fetched_at = excluded.fetched_at",
+      )
+      .run(record.tmdbKind, Math.trunc(record.tmdbId), seasonNumber, JSON.stringify(payload), record.fetchedAt);
+  }
+
   async obtainedEpisodesForSeason(
     trackedSeasonId: string,
     accountId: string = DEFAULT_ACCOUNT_ID,
@@ -2883,4 +3003,22 @@ function mapSqliteLocalSubtitleRow(row: SqliteLocalSubtitleRow): LocalSubtitle {
     ...(row.source_ref ? { sourceRef: String(row.source_ref) } : {}),
     createdAt: String(row.created_at),
   };
+}
+
+interface SqliteTmdbEnrichmentRow {
+  tmdb_kind: string;
+  tmdb_id: number;
+  season_number: number;
+  payload: string;
+  fetched_at: string;
+}
+
+function mapSqliteTmdbEnrichmentRow(row: SqliteTmdbEnrichmentRow): TmdbEnrichmentRecord | null {
+  return decodeTmdbEnrichmentRow({
+    tmdbKind: row.tmdb_kind,
+    tmdbId: row.tmdb_id,
+    seasonNumber: row.season_number,
+    payload: row.payload,
+    fetchedAt: row.fetched_at,
+  });
 }

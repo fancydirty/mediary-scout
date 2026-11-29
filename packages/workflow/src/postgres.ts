@@ -2,8 +2,10 @@ import pg from "pg";
 import type { Pool, PoolClient } from "pg";
 import {
   DEFAULT_ACCOUNT_ID,
+  assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
   compareEpisodeCodes,
+  decodeTmdbEnrichmentRow,
   episodeNumberFromCode,
   HIDDEN_NOTIFICATION_KINDS,
   isStagingJanitorId,
@@ -24,6 +26,9 @@ import {
   type NotificationEvent,
   type PlaybackProgress,
   type ResourceSnapshot,
+  type TmdbEnrichmentKind,
+  type TmdbEnrichmentMeta,
+  type TmdbEnrichmentRecord,
   type TrackedSeason,
   type TransferAttempt,
   type WorkflowKind,
@@ -334,6 +339,14 @@ const SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS local_subtitles_account_item
     ON local_subtitles (account_id, media_type, tmdb_id, season_number, episode_code);
+  CREATE TABLE IF NOT EXISTS tmdb_enrichment_cache (
+    tmdb_kind text NOT NULL,
+    tmdb_id int NOT NULL,
+    season_number int NOT NULL,
+    payload jsonb NOT NULL,
+    fetched_at text NOT NULL,
+    PRIMARY KEY (tmdb_kind, tmdb_id, season_number)
+  );
   ALTER TABLE tracked_seasons ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'acct_default';
   ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'acct_default';
   CREATE INDEX IF NOT EXISTS workflow_runs_season_account ON workflow_runs (tracked_season_id, account_id);
@@ -2095,6 +2108,108 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return result.rows[0] ? mapPgLocalSubtitleRow(result.rows[0]) : null;
   }
 
+  async getTmdbEnrichment(input: {
+    tmdbKind: TmdbEnrichmentKind;
+    tmdbId: number;
+    seasonNumber: number;
+  }): Promise<TmdbEnrichmentRecord | null> {
+    await this.ensureSchema();
+    const result = await this.pool.query<PgTmdbEnrichmentRow>(
+      "SELECT tmdb_kind, tmdb_id, season_number, payload, fetched_at " +
+        "FROM tmdb_enrichment_cache WHERE tmdb_kind = $1 AND tmdb_id = $2 AND season_number = $3",
+      [input.tmdbKind, Math.trunc(input.tmdbId), Math.trunc(input.seasonNumber)],
+    );
+    return result.rows[0] ? mapPgTmdbEnrichmentRow(result.rows[0]) : null;
+  }
+
+  async listTmdbEnrichments(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentRecord[]> {
+    if (keys.length === 0) return [];
+    await this.ensureSchema();
+    const movieIds = [...new Set(keys.filter((k) => k.tmdbKind === "movie").map((k) => Math.trunc(k.tmdbId)))];
+    const tvIds = [...new Set(keys.filter((k) => k.tmdbKind === "tv").map((k) => Math.trunc(k.tmdbId)))];
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (movieIds.length > 0) {
+      params.push(movieIds);
+      clauses.push(`(tmdb_kind = 'movie' AND tmdb_id = ANY($${params.length}::int[]))`);
+    }
+    if (tvIds.length > 0) {
+      params.push(tvIds);
+      clauses.push(`(tmdb_kind = 'tv' AND tmdb_id = ANY($${params.length}::int[]))`);
+    }
+    if (clauses.length === 0) return [];
+    const result = await this.pool.query<PgTmdbEnrichmentRow>(
+      `SELECT tmdb_kind, tmdb_id, season_number, payload, fetched_at FROM tmdb_enrichment_cache WHERE ${clauses.join(" OR ")}`,
+      params,
+    );
+    return result.rows.map(mapPgTmdbEnrichmentRow).filter((r): r is TmdbEnrichmentRecord => r !== null);
+  }
+
+  async listTmdbEnrichmentMeta(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentMeta[]> {
+    if (keys.length === 0) return [];
+    await this.ensureSchema();
+    const movieIds = [...new Set(keys.filter((k) => k.tmdbKind === "movie").map((k) => Math.trunc(k.tmdbId)))];
+    const tvIds = [...new Set(keys.filter((k) => k.tmdbKind === "tv").map((k) => Math.trunc(k.tmdbId)))];
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (movieIds.length > 0) {
+      params.push(movieIds);
+      clauses.push(`(tmdb_kind = 'movie' AND tmdb_id = ANY($${params.length}::int[]))`);
+    }
+    if (tvIds.length > 0) {
+      params.push(tvIds);
+      clauses.push(`(tmdb_kind = 'tv' AND tmdb_id = ANY($${params.length}::int[]))`);
+    }
+    if (clauses.length === 0) return [];
+    const result = await this.pool.query<{
+      tmdb_kind: string;
+      tmdb_id: number | string;
+      season_number: number | string;
+      status: string | null;
+      fetched_at: string;
+    }>(
+      `SELECT tmdb_kind, tmdb_id, season_number, CASE WHEN jsonb_typeof(payload->'status') = 'string' THEN payload->>'status' ELSE NULL END AS status, fetched_at ` +
+        `FROM tmdb_enrichment_cache WHERE (${clauses.join(" OR ")}) AND (` +
+        `(season_number = 0 AND jsonb_typeof(payload->'genres') = 'array' AND jsonb_typeof(payload->'studios') = 'array' AND jsonb_typeof(payload->'people') = 'array' AND (payload->'status' IS NULL OR jsonb_typeof(payload->'status') = 'string')) ` +
+        `OR (season_number > 0 AND tmdb_kind = 'tv' AND jsonb_typeof(payload->'episodes') = 'array' AND jsonb_typeof(payload->'seasonNumber') = 'number' AND payload->'seasonNumber' = to_jsonb(season_number))` +
+        `)`,
+      params,
+    );
+    const out: TmdbEnrichmentMeta[] = [];
+    for (const row of result.rows) {
+      if (row.tmdb_kind !== "movie" && row.tmdb_kind !== "tv") continue;
+      const tmdbId = Number(row.tmdb_id);
+      const seasonNumber = Number(row.season_number);
+      if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) continue;
+      out.push({
+        tmdbKind: row.tmdb_kind,
+        tmdbId,
+        seasonNumber,
+        ...(row.status ? { status: String(row.status) } : {}),
+        fetchedAt: String(row.fetched_at),
+      });
+    }
+    return out;
+  }
+
+  async upsertTmdbEnrichment(record: TmdbEnrichmentRecord): Promise<void> {
+    assertValidTmdbEnrichmentRecord(record);
+    await this.ensureSchema();
+    const seasonNumber = Math.trunc(record.seasonNumber);
+    const payload = seasonNumber === 0 ? record.titleData : record.seasonData;
+    await this.pool.query(
+      "INSERT INTO tmdb_enrichment_cache (tmdb_kind, tmdb_id, season_number, payload, fetched_at) " +
+        "VALUES ($1, $2, $3, $4::jsonb, $5) " +
+        "ON CONFLICT (tmdb_kind, tmdb_id, season_number) DO UPDATE SET " +
+        "payload = EXCLUDED.payload, fetched_at = EXCLUDED.fetched_at",
+      [record.tmdbKind, Math.trunc(record.tmdbId), seasonNumber, json(payload), record.fetchedAt],
+    );
+  }
+
   async obtainedEpisodesForSeason(
     trackedSeasonId: string,
     accountId: string = DEFAULT_ACCOUNT_ID,
@@ -3073,4 +3188,22 @@ async function workOfRunWith(db: Pick<PoolClient, "query">, runId: string): Prom
   if (!row) return null;
   const storage = row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id;
   return { accountId: row.account_id ?? DEFAULT_ACCOUNT_ID, drive: userMessageDrive(storage), titleKey: row.media_title_id };
+}
+
+interface PgTmdbEnrichmentRow {
+  tmdb_kind: string;
+  tmdb_id: number | string;
+  season_number: number | string;
+  payload: unknown;
+  fetched_at: string;
+}
+
+function mapPgTmdbEnrichmentRow(row: PgTmdbEnrichmentRow): TmdbEnrichmentRecord | null {
+  return decodeTmdbEnrichmentRow({
+    tmdbKind: row.tmdb_kind,
+    tmdbId: row.tmdb_id,
+    seasonNumber: row.season_number,
+    payload: row.payload,
+    fetchedAt: row.fetched_at,
+  });
 }

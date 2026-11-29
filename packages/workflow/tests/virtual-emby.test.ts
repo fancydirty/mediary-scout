@@ -1038,4 +1038,203 @@ describe("Virtual Emby Server", () => {
     );
     expect(statusOf(pbWhileDbDown)).toBe(200);
   });
+
+  it("exposes cinema-grade TMDB metadata, pre-play duration/bitrate, per-episode stills, season posters, and HMAC-signed person portraits with zero live TMDB calls on library browse", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+
+    const warmCalls: Array<{ tmdbKind: string; tmdbId: number; seasonNumber: number }> = [];
+    const ctx: VirtualEmbyContext = {
+      repository: repo,
+      tmdbImageBaseUrl: "https://tmdb-proxy.mediaryscout.app/img/t/p",
+      resolveDownloadLink: async () => ({
+        url: "https://cdn.example/video.mkv",
+        headers: {},
+        supportsRedirect: true,
+        expiresAtMs: Date.now() + 60_000,
+      }),
+      ensureTmdbEnrichment: async (targets) => {
+        for (const t of targets) {
+          warmCalls.push(t);
+          if (t.tmdbKind === "movie" && t.tmdbId === 550 && t.seasonNumber === 0) {
+            await repo.upsertTmdbEnrichment({
+              tmdbKind: "movie",
+              tmdbId: 550,
+              seasonNumber: 0,
+              titleData: {
+                tagline: "搏击俱乐部的第一条规则",
+                voteAverage: 8.4,
+                runtimeMinutes: 139,
+                genres: ["剧情", "惊悚"],
+                studios: ["Fox 2000 Pictures"],
+                people: [
+                  { id: 7467, name: "大卫·芬奇", role: "导演", type: "Director", profilePath: "/fincher.jpg" },
+                  { id: 819, name: "爱德华·诺顿", role: "Narrator", type: "Actor", profilePath: "/norton.jpg" },
+                ],
+              },
+              fetchedAt: new Date().toISOString(),
+            });
+          } else if (t.tmdbKind === "tv" && t.tmdbId === 1399 && t.seasonNumber === 0) {
+            await repo.upsertTmdbEnrichment({
+              tmdbKind: "tv",
+              tmdbId: 1399,
+              seasonNumber: 0,
+              titleData: {
+                voteAverage: 8.5,
+                runtimeMinutes: 55,
+                status: "Ended",
+                releaseDate: "2011-04-17",
+                genres: ["奇幻", "剧情"],
+                studios: ["HBO"],
+                people: [
+                  { id: 22970, name: "彼得·丁拉基", role: "Tyrion Lannister", type: "Actor", profilePath: "/tyrion.jpg" },
+                ],
+              },
+              fetchedAt: new Date().toISOString(),
+            });
+          } else if (t.tmdbKind === "tv" && t.tmdbId === 1399 && t.seasonNumber === 1) {
+            await repo.upsertTmdbEnrichment({
+              tmdbKind: "tv",
+              tmdbId: 1399,
+              seasonNumber: 1,
+              seasonData: {
+                seasonNumber: 1,
+                name: "权力的游戏 第一季",
+                overview: "凛冬将至。",
+                airDate: "2011-04-17",
+                posterPath: "/got-s1-poster.jpg",
+                episodes: [
+                  {
+                    episodeNumber: 1,
+                    name: "凛冬将至",
+                    overview: "北境之王迎接国王到访。",
+                    airDate: "2011-04-17",
+                    runtimeMinutes: 62,
+                    stillPath: "/got-s1e1-still.jpg",
+                    voteAverage: 8.1,
+                  },
+                ],
+              },
+              fetchedAt: new Date().toISOString(),
+            });
+          }
+        }
+      },
+    };
+
+    // 1. Library browse, series folder listing, and unknown season ParentId NEVER trigger live TMDB calls!
+    const browseRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", { token: ownerToken, query: { ParentId: "lib_movies" } }),
+      ctx,
+    );
+    expect(statusOf(browseRes)).toBe(200);
+    const seriesFolderRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", { token: ownerToken, query: { ParentId: "tv_1399" } }),
+      ctx,
+    );
+    expect(statusOf(seriesFolderRes)).toBe(200);
+    const unknownSeasonRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", { token: ownerToken, query: { ParentId: "sea_tv_999999_1" } }),
+      ctx,
+    );
+    expect(statusOf(unknownSeasonRes)).toBe(200);
+    expect(warmCalls).toHaveLength(0);
+
+    // 2. Opening a single Movie warms once and immediately returns rich cinema metadata + pre-play duration/bitrate!
+    const movRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/mov_550", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(movRes)).toBe(200);
+    expect(warmCalls).toHaveLength(1);
+    let personImageTag = "";
+    if (movRes.kind === "json") {
+      const m = movRes.body as Record<string, unknown>;
+      expect(m["CommunityRating"]).toBe(8.4);
+      expect(m["Genres"]).toEqual(["剧情", "惊悚"]);
+      expect(m["Taglines"]).toEqual(["搏击俱乐部的第一条规则"]);
+      expect((m["Studios"] as Array<{ Name: string }>).map((s) => s.Name)).toEqual(["Fox 2000 Pictures"]);
+      expect(m["RunTimeTicks"]).toBe(139 * 60 * 10_000_000);
+      const sources = m["MediaSources"] as Array<Record<string, unknown>>;
+      expect(sources[0]?.["RunTimeTicks"]).toBe(139 * 60 * 10_000_000);
+      expect(sources[0]?.["Bitrate"]).toBe(Math.round((12_000_000_000 * 8) / (139 * 60)));
+      const people = m["People"] as Array<{ Id: string; Name: string; Type: string; PrimaryImageTag?: string }>;
+      expect(people[0]?.Id).toBe("person_7467");
+      expect(people[1]?.Name).toBe("爱德华·诺顿");
+      personImageTag = people[1]?.PrimaryImageTag ?? "";
+      expect(personImageTag).toMatch(/^[A-Za-z0-9_-]+\.[0-9a-f]{16}$/);
+    }
+
+    // 3. Person portrait redirect works ONLY with a valid HMAC tag bound to that personId.
+    const personImg = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/person_819/Images/Primary", { query: { tag: personImageTag } }),
+      ctx,
+    );
+    expect(personImg.kind).toBe("redirect");
+    if (personImg.kind === "redirect") {
+      expect(personImg.location).toBe("https://tmdb-proxy.mediaryscout.app/img/t/p/w342/norton.jpg");
+    }
+    const wrongPersonImg = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/person_7467/Images/Primary", { query: { tag: personImageTag } }),
+      ctx,
+    );
+    expect(statusOf(wrongPersonImg)).toBe(404);
+    const untaggedPersonImg = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/person_819/Images/Primary"),
+      ctx,
+    );
+    expect(statusOf(untaggedPersonImg)).toBe(404);
+
+    // 4. Opening Series + Seasons + Episodes returns Status, Season poster/overview, and Episode title/overview/still!
+    const seriesRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/tv_1399", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(seriesRes)).toBe(200);
+    if (seriesRes.kind === "json") {
+      const s = seriesRes.body as Record<string, unknown>;
+      expect(s["Status"]).toBe("Ended");
+      expect(s["CommunityRating"]).toBe(8.5);
+      expect((s["Studios"] as Array<{ Name: string }>).map((st) => st.Name)).toEqual(["HBO"]);
+    }
+
+    const epsRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Shows/tv_1399/Episodes", { token: ownerToken, query: { Season: "1" } }),
+      ctx,
+    );
+    expect(statusOf(epsRes)).toBe(200);
+    if (epsRes.kind === "json") {
+      const items = (epsRes.body as { Items: Array<Record<string, unknown>> }).Items;
+      expect(items[0]?.["Name"]).toBe("凛冬将至");
+      expect(items[0]?.["Overview"]).toBe("北境之王迎接国王到访。");
+      expect(items[0]?.["CommunityRating"]).toBe(8.1);
+      expect(items[0]?.["RunTimeTicks"]).toBe(62 * 60 * 10_000_000);
+    }
+
+    // 5. Season poster redirects to w500 and episode Primary redirects to w1280 still_path!
+    const seasonPoster = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/sea_tv_1399_1/Images/Primary"),
+      ctx,
+    );
+    expect(seasonPoster.kind).toBe("redirect");
+    if (seasonPoster.kind === "redirect") {
+      expect(seasonPoster.location).toBe("https://tmdb-proxy.mediaryscout.app/img/t/p/w500/got-s1-poster.jpg");
+    }
+
+    const epStill = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/ep_tv_1399_1_1/Images/Primary"),
+      ctx,
+    );
+    expect(epStill.kind).toBe("redirect");
+    if (epStill.kind === "redirect") {
+      expect(epStill.location).toBe("https://tmdb-proxy.mediaryscout.app/img/t/p/w1280/got-s1e1-still.jpg");
+    }
+
+    // 6. Untracked TMDB ID cannot leak cached images (returns 404).
+    const untrackedStill = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/ep_tv_888888_1_1/Images/Primary"),
+      ctx,
+    );
+    expect(statusOf(untrackedStill)).toBe(404);
+  });
 });

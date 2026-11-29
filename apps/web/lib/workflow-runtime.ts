@@ -20,7 +20,11 @@ import {
   type JevJudge,
   createTmdbMetadataProvider,
   TMDB_DIRECT_BASE_URL,
+  TmdbEnrichmentCoordinator,
+  warmLibraryTmdbEnrichment,
+  isVirtualEmbyEnabled,
   type TmdbAccess,
+  type TmdbEnrichmentTarget,
   type ConnectedStorage,
   episodeCode,
   FakeResourceProvider,
@@ -2189,6 +2193,72 @@ export async function runAutoUpdateIfDue(): Promise<void> {
   const result = await requestUpdate(tag);
   if (result.ok) console.log(`[auto-update] started ${tag}`);
   else console.warn(`[auto-update] ${tag} not started: ${result.reason}`);
+}
+
+const tmdbEnrichmentCoordinator = new TmdbEnrichmentCoordinator();
+const TMDB_WARM_IDLE_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes when library is caught up
+const TMDB_WARM_BACKFILL_INTERVAL_MS = 2 * 60 * 1000; // 2 minutes while progressive backfill has more items
+const TMDB_WARM_BATCH_SIZE = 6;
+let nextTmdbWarmAtMs = 0;
+let tmdbWarmInFlight = false;
+
+/** Lazily warm TMDB cinema metadata (ratings, genres, cast, studios, runtimes, season posters,
+ *  episode titles/overviews/stills) for a small set of focused Virtual Emby targets within a
+ *  tight latency budget. No-op in demo mode. */
+export async function ensureVirtualEmbyTmdbEnrichment(
+  targets: readonly TmdbEnrichmentTarget[],
+): Promise<void> {
+  if (isDemoMode() || targets.length === 0) return;
+  const repository = getWorkflowRepository();
+  await tmdbEnrichmentCoordinator.ensureTargetsWithinBudget({
+    repository,
+    getProvider: async () => {
+      const accesses = await getTmdbAccesses(repository);
+      return accesses.length > 0 ? createTmdbMetadataProvider(accesses) : null;
+    },
+    targets,
+  });
+}
+
+/** Background progressive warmer for Virtual Emby TMDB enrichment cache.
+ *  Self-throttled (2 min while unattempted eligible backlog remains, 30 min once caught up);
+ *  guarded against overlap and returns immediately when Virtual Emby is disabled, during an
+ *  update hold, or in demo mode. */
+export async function runTmdbEnrichmentWarmIfDue(): Promise<void> {
+  if (isDemoMode() || tmdbWarmInFlight) return;
+  const nowMs = Date.now();
+  if (nowMs < nextTmdbWarmAtMs || isUpdateHoldActive(nowMs)) return;
+  tmdbWarmInFlight = true;
+  try {
+    const repository = getWorkflowRepository();
+    if (!(await isVirtualEmbyEnabled(repository))) {
+      nextTmdbWarmAtMs = nowMs + TMDB_WARM_BACKFILL_INTERVAL_MS;
+      return;
+    }
+    // Reserve next window before running so concurrent checks never pile up.
+    nextTmdbWarmAtMs = nowMs + TMDB_WARM_IDLE_INTERVAL_MS;
+    const res = await warmLibraryTmdbEnrichment({
+      repository,
+      coordinator: tmdbEnrichmentCoordinator,
+      maxFetches: TMDB_WARM_BATCH_SIZE,
+      nowMs,
+      getProvider: async () => {
+        const accesses = await getTmdbAccesses(repository);
+        return accesses.length > 0 ? createTmdbMetadataProvider(accesses) : null;
+      },
+    });
+    if (res.hasMore) {
+      // Unattempted eligible backlog remains — schedule next polite batch in 2 minutes.
+      nextTmdbWarmAtMs = Date.now() + TMDB_WARM_BACKFILL_INTERVAL_MS;
+    }
+    if (res.fetched > 0) {
+      console.log(
+        `[virtual-emby] warmed TMDB cinema metadata for ${res.fetched} item(s) (checked=${res.checkedTargets}, failed=${res.failed}, hasMore=${res.hasMore})`,
+      );
+    }
+  } finally {
+    tmdbWarmInFlight = false;
+  }
 }
 
 /**

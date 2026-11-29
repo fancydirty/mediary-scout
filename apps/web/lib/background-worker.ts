@@ -31,6 +31,8 @@ export interface DrainDeps {
   /** The daily auto-update check — self-gated, reads a few settings and returns. Runs
    *  after the sweep, and also when no drive is connected: it touches no drive. */
   autoUpdate?: (() => Promise<void>) | undefined;
+  /** Progressive Virtual Emby TMDB enrichment cache warmer — self-throttled, non-blocking. */
+  warmEnrichment?: (() => Promise<void>) | undefined;
   /** How many queued runs may go at once (the 同时处理 setting, shared with the patrol).
    *  Absent ⇒ 1: one after another. */
   concurrency?: (() => Promise<number>) | undefined;
@@ -47,6 +49,17 @@ async function checkAutoUpdate(deps: DrainDeps): Promise<void> {
   } catch (error) {
     console.error(
       `[background-worker] auto-update check failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+async function runWarmEnrichment(deps: DrainDeps): Promise<void> {
+  if (!deps.warmEnrichment) return;
+  try {
+    await deps.warmEnrichment();
+  } catch (error) {
+    console.error(
+      `[background-worker] TMDB enrichment warm failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }
@@ -76,6 +89,9 @@ export async function drainQueueOnce(deps: DrainDeps): Promise<number> {
     );
   }
   await checkAutoUpdate(deps);
+  // Fire-and-forget: TMDB enrichment warming is self-throttled and guarded against overlap,
+  // and must never delay queued acquisitions or daily patrols if TMDB is slow.
+  void runWarmEnrichment(deps);
   return drained;
 }
 
@@ -190,6 +206,8 @@ export interface WorkerRuntime {
   isDriveConfigured?: () => Promise<boolean>;
   /** Daily auto-update check (see DrainDeps). Optional so test runtimes can omit it. */
   autoUpdate?: () => Promise<void>;
+  /** Progressive Virtual Emby TMDB enrichment cache warmer (see DrainDeps). */
+  warmEnrichment?: () => Promise<void>;
   /** How many queued runs may go at once (see DrainDeps). Optional so test runtimes can omit it. */
   concurrency?: () => Promise<number>;
 }
@@ -205,6 +223,7 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
     runNextQueuedWorkflow,
     runScheduledType3,
     runAutoUpdateIfDue,
+    runTmdbEnrichmentWarmIfDue,
     recoverOrphanedRuns,
     workerHasConfiguredDrive,
     getWorkerConcurrency,
@@ -214,6 +233,7 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
     concurrency: () => getWorkerConcurrency(),
     runScheduled: () => runScheduledType3(),
     autoUpdate: () => runAutoUpdateIfDue(),
+    warmEnrichment: () => runTmdbEnrichmentWarmIfDue(),
     recover: () => recoverOrphanedRuns(),
     isDriveConfigured: () => workerHasConfiguredDrive(),
   };
@@ -263,6 +283,7 @@ export function startBackgroundWorker(options?: { pollMs?: number; runtime?: Wor
           runScheduled: runtime.runScheduled,
           isDriveConfigured: runtime.isDriveConfigured,
           autoUpdate: runtime.autoUpdate,
+          warmEnrichment: runtime.warmEnrichment,
           concurrency: runtime.concurrency,
           pollMs,
         });
