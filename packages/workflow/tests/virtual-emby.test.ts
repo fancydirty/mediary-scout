@@ -1361,6 +1361,24 @@ describe("Virtual Emby Server", () => {
       expect(b.Genres).toEqual(["惊悚", "剧情"]);
       expect(b.Years).toEqual([1999]);
     }
+    // Item-scoped ParentId resolves to that item's facets; unknown ParentId returns empty facets.
+    const filtersMovie = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/Filters", { token: ownerToken, query: { ParentId: "mov_550" } }),
+      ctx,
+    );
+    expect(statusOf(filtersMovie)).toBe(200);
+    if (filtersMovie.kind === "json") {
+      expect((filtersMovie.body as { Genres: string[] }).Genres).toEqual(["惊悚", "剧情"]);
+    }
+    const filtersUnknown = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/Filters", { token: ownerToken, query: { ParentId: "unknown_parent" } }),
+      ctx,
+    );
+    expect(statusOf(filtersUnknown)).toBe(200);
+    if (filtersUnknown.kind === "json") {
+      expect((filtersUnknown.body as { Genres: string[]; Years: number[] }).Genres).toEqual([]);
+      expect((filtersUnknown.body as { Genres: string[]; Years: number[] }).Years).toEqual([]);
+    }
     const filters2 = await handleVirtualEmbyRequest(
       makeReq("GET", "/Items/Filters2", { token: ownerToken, query: { ParentId: "lib_movies" } }),
       ctx,

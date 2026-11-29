@@ -31,6 +31,7 @@ afterAll(() => {
 
 const makeRequest = (opts: {
   path?: string;
+  rawUrlPath?: string;
   cf?: boolean;
   staleAuthCookie?: boolean;
   session?: boolean;
@@ -50,6 +51,7 @@ const makeRequest = (opts: {
   // Preserve raw pathname (before WHATWG URL dot-segment normalization) when testing traversal paths.
   const rawPath = (opts.path ?? "/").split("?")[0] ?? "/";
   return {
+    url: `http://localhost:3000${opts.rawUrlPath ?? opts.path ?? "/"}`,
     headers,
     cookies: { get: (name: string) => cookies.get(name) },
     nextUrl: {
@@ -172,10 +174,11 @@ describe("proxy gate — single-user mode (multi-user off)", () => {
       expect(redirectsToLogin(makeRequest({ cf: true, path: nonEmbyPath }))).toBe(true);
     }
 
-    // Security: path-traversal / encoded dot-segment attempts NEVER escape the /emby prefix or bypass auth.
+    // Security: path-traversal / single- or double-encoded dot-segment attempts NEVER escape /emby or bypass auth.
     for (const traversal of [
       "/Users/../../settings",
       "/Users/%2e%2e/%2e%2e/settings",
+      "/Users/%252e%252e/%252e%252e/settings",
       "/emby/../settings",
       "/emby/%2e%2e/settings",
       "/System/..%2f..%2fsettings",
@@ -184,6 +187,20 @@ describe("proxy gate — single-user mode (multi-user off)", () => {
       expect(rewriteTarget(makeRequest({ cf: true, path: traversal }))).toBeNull();
       expect(redirectsToLogin(makeRequest({ cf: true, path: traversal }))).toBe(true);
     }
+    // Even if Next.js already normalized nextUrl.pathname while raw request.url kept dot-segments,
+    // remote unauthenticated requests still hit the normal /login gate (never rewritten).
+    expect(
+      rewriteTarget(makeRequest({ cf: true, path: "/settings", rawUrlPath: "/Users/../../settings" })),
+    ).toBeNull();
+    expect(
+      redirectsToLogin(makeRequest({ cf: true, path: "/settings", rawUrlPath: "/Users/../../settings" })),
+    ).toBe(true);
+    expect(
+      rewriteTarget(makeRequest({ cf: true, path: "/emby/settings", rawUrlPath: "/emby/Users/../../settings" })),
+    ).toBeNull();
+    expect(
+      redirectsToLogin(makeRequest({ cf: true, path: "/emby/settings", rawUrlPath: "/emby/Users/../../settings" })),
+    ).toBe(true);
   });
 });
 

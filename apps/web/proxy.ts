@@ -52,25 +52,37 @@ const EMBY_SUBPATH_ONLY_SEGMENTS = new Set([
   "movies",
 ]);
 
-/** Fail-closed guard against dot-segment or encoded separator traversal attempts
- *  (e.g. `/Users/../../settings` or `/Users/%2e%2e/%2e%2e/settings`) that could
- *  otherwise escape the `/emby` prefix after URL normalization. */
+/** Fail-closed guard against dot-segment or single/double-encoded separator traversal
+ *  attempts (e.g. `/Users/../../settings`, `/Users/%2e%2e/%2e%2e/settings`, or
+ *  `/Users/%252e%252e/settings`) that could escape the `/emby` prefix after URL normalization. */
 function hasUnsafeEmbyPathSegment(pathname: string): boolean {
   if (pathname.includes("\\")) return true;
   for (const seg of pathname.split("/")) {
     if (!seg) continue;
-    if (seg === "." || seg === "..") return true;
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(seg);
-    } catch {
-      return true;
+    let current = seg;
+    for (let round = 0; round < 3; round += 1) {
+      if (
+        current === "." ||
+        current === ".." ||
+        current.includes("/") ||
+        current.includes("\\")
+      ) {
+        return true;
+      }
+      let next: string;
+      try {
+        next = decodeURIComponent(current);
+      } catch {
+        return true;
+      }
+      if (next === current) break;
+      current = next;
     }
     if (
-      decoded === "." ||
-      decoded === ".." ||
-      decoded.includes("/") ||
-      decoded.includes("\\")
+      current === "." ||
+      current === ".." ||
+      current.includes("/") ||
+      current.includes("\\")
     ) {
       return true;
     }
@@ -78,12 +90,29 @@ function hasUnsafeEmbyPathSegment(pathname: string): boolean {
   return false;
 }
 
+/** Extract the raw pathname portion of `request.url` (before WHATWG URL dot-segment collapsing)
+ *  when available, so traversal sequences in the raw request target are caught alongside
+ *  `request.nextUrl.pathname`. */
+function extractRawRequestPathname(rawUrl: string | undefined): string | null {
+  if (!rawUrl) return null;
+  const schemeEnd = rawUrl.indexOf("://");
+  const pathStart = schemeEnd >= 0 ? rawUrl.indexOf("/", schemeEnd + 3) : rawUrl.indexOf("/");
+  if (pathStart < 0) return "/";
+  const queryStart = rawUrl.indexOf("?", pathStart);
+  const hashStart = rawUrl.indexOf("#", pathStart);
+  let end = rawUrl.length;
+  if (queryStart >= 0 && queryStart < end) end = queryStart;
+  if (hashStart >= 0 && hashStart < end) end = hashStart;
+  return rawUrl.slice(pathStart, end);
+}
+
 /** Determine whether `pathname` targets the built-in Virtual Emby server:
  *  - `"pass"`: already on canonical lowercase `/emby` or `/emby/...` (let route handler run directly)
  *  - `string`: canonical `/emby...` pathname to internally rewrite to
  *  - `null`: not a Virtual Emby route (proceed to normal web auth gate) */
-function resolveVirtualEmbyRoute(pathname: string): "pass" | string | null {
-  if (hasUnsafeEmbyPathSegment(pathname)) {
+function resolveVirtualEmbyRoute(pathname: string, rawUrl?: string): "pass" | string | null {
+  const rawPathname = extractRawRequestPathname(rawUrl);
+  if (hasUnsafeEmbyPathSegment(pathname) || (rawPathname !== null && hasUnsafeEmbyPathSegment(rawPathname))) {
     return null;
   }
   const rawSegments = pathname.split("/").filter(Boolean);
@@ -125,7 +154,7 @@ export function proxy(request: NextRequest): NextResponse {
   // Dispatch Virtual Emby routes BEFORE the web session gate so both LAN and remote
   // Emby clients work with or without a `/emby` path prefix. `/emby/[[...path]]/route.ts`
   // enforces `isVirtualEmbyEnabled` (404 when off) and Emby token auth (401 when missing).
-  const embyTarget = resolveVirtualEmbyRoute(request.nextUrl.pathname);
+  const embyTarget = resolveVirtualEmbyRoute(request.nextUrl.pathname, request.url);
   if (embyTarget === "pass") {
     return NextResponse.next();
   }

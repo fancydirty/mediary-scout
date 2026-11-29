@@ -3514,14 +3514,6 @@ function collectCatalogFilters(
   const genreSet = new Set<string>();
   const studioSet = new Set<string>();
   const yearSet = new Set<number>();
-  const parent = parentId ? parseEmbyItemId(parentId) : null;
-  if (parentId && !parent) {
-    return { genres: [], studios: [], years: [] };
-  }
-  const includeMovies = !parent || (parent.kind === "library" && parent.library === "movies");
-  const includeTv = !parent || (parent.kind === "library" && parent.library === "tv");
-  const includeAnime = !parent || (parent.kind === "library" && parent.library === "anime");
-
   const absorb = (year: number | undefined, enrichment: TmdbTitleEnrichment | null) => {
     if (year && Number.isInteger(year) && year > 1800) yearSet.add(year);
     if (!enrichment) return;
@@ -3529,14 +3521,35 @@ function collectCatalogFilters(
     for (const s of enrichment.studios) studioSet.add(s);
   };
 
-  if (includeMovies) {
+  if (!parentId) {
     for (const m of catalog.movies) absorb(m.title.year, m.enrichment);
-  }
-  if (includeTv) {
     for (const s of catalog.tvSeries) absorb(s.title.year, s.enrichment);
-  }
-  if (includeAnime) {
     for (const s of catalog.animeSeries) absorb(s.title.year, s.enrichment);
+  } else {
+    const parent = parseEmbyItemId(parentId);
+    if (parent?.kind === "library") {
+      if (parent.library === "movies") {
+        for (const m of catalog.movies) absorb(m.title.year, m.enrichment);
+      } else if (parent.library === "tv") {
+        for (const s of catalog.tvSeries) absorb(s.title.year, s.enrichment);
+      } else if (parent.library === "anime") {
+        for (const s of catalog.animeSeries) absorb(s.title.year, s.enrichment);
+      }
+    } else if (parent?.kind === "movie") {
+      const m = catalog.movieById.get(parentId);
+      if (m) absorb(m.title.year, m.enrichment);
+    } else if (parent?.kind === "series") {
+      const s = catalog.seriesById.get(parentId);
+      if (s) absorb(s.title.year, s.enrichment);
+    } else if (parent?.kind === "season") {
+      const sea = catalog.seasonById.get(parentId);
+      const s = sea ? catalog.seriesById.get(sea.seriesId) : undefined;
+      if (s) absorb(s.title.year, s.enrichment);
+    } else if (parent?.kind === "episode") {
+      const ep = catalog.episodeById.get(parentId);
+      const s = ep ? catalog.seriesById.get(ep.seriesId) : undefined;
+      if (s) absorb(s.title.year, s.enrichment);
+    }
   }
 
   return {
