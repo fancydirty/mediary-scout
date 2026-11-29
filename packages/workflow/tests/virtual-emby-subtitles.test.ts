@@ -60,6 +60,11 @@ describe("parseSubtitleMetadata", () => {
       language: "und",
       title: "外挂字幕",
     });
+    // Region-qualified BCP-47 tag `en-GB` must NOT trigger `gb` (Simplified Chinese)
+    expect(parseSubtitleMetadata("Movie.en-GB.srt")).toMatchObject({
+      language: "eng",
+      title: "English",
+    });
   });
 });
 
@@ -163,6 +168,23 @@ describe("discoverCopyDirectoryMetadata", () => {
     expect(meta.subtitles.map((s) => s.fileId)).toEqual(["sub_stem", "sub_eng"]);
     expect(meta.subtitles[0]?.codec).toBe("subrip");
     expect(meta.subtitles[0]?.isDefault).toBe(true);
+
+    // Prototype property names (`constructor`), stem-prefixed trailers, and multi-movie folders
+    const edgeMeta = discoverCopyDirectoryMetadata({
+      tree: [
+        { path: "The Special.mkv", providerFileId: "vid_sp", sizeBytes: 4_000_000_000 },
+        { path: "The Special.zh-Hans.srt", providerFileId: "sub_sp_ok", sizeBytes: 40_000 },
+        { path: "The Special.trailer.en.srt", providerFileId: "sub_sp_trailer", sizeBytes: 3_000 },
+        { path: "The Special.constructor", providerFileId: "file_proto", sizeBytes: 100 },
+        { path: "OtherMovie.mkv", providerFileId: "vid_other", sizeBytes: 5_000_000_000 },
+        { path: "OtherMovie.zh-Hans.srt", providerFileId: "sub_other", sizeBytes: 40_000 },
+        { path: "unrelated.srt", providerFileId: "sub_unrelated", sizeBytes: 40_000 },
+      ],
+      videoFileId: "vid_sp",
+      kind: "movie",
+    });
+    expect(edgeMeta.container).toBe("mkv");
+    expect(edgeMeta.subtitles.map((s) => s.fileId)).toEqual(["sub_sp_ok"]);
   });
 });
 
@@ -225,6 +247,25 @@ describe("DriveDirectoryTreeCache", () => {
     expect(await clamped.getOrList("s1", "d_clamp", clampedLoader)).toHaveLength(1);
     expect(await clamped.getOrList("s1", "d_clamp", clampedLoader)).toHaveLength(1);
     expect(clampedLoader).toHaveBeenCalledTimes(1);
+
+    // Timeout deduplication: timed-out caller returns null while underlying loader stays deduplicated
+    let releaseSlow!: (files: PackageTreeFile[]) => void;
+    const slowLoader = vi.fn(
+      () =>
+        new Promise<PackageTreeFile[]>((resolve) => {
+          releaseSlow = resolve;
+        }),
+    );
+    const shortCache = new DriveDirectoryTreeCache({ timeoutMs: 15, positiveTtlMs: 60_000 });
+    expect(await shortCache.getOrList("s1", "d_slow", slowLoader)).toBeNull();
+    expect(await shortCache.getOrList("s1", "d_slow", slowLoader)).toBeNull();
+    expect(slowLoader).toHaveBeenCalledTimes(1);
+    releaseSlow([{ path: "late.mkv", providerFileId: "f_late", sizeBytes: 1 }]);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(await shortCache.getOrList("s1", "d_slow", slowLoader)).toEqual([
+      { path: "late.mkv", providerFileId: "f_late", sizeBytes: 1 },
+    ]);
+    expect(slowLoader).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -495,7 +536,38 @@ describe("Virtual Emby external subtitle endpoints", () => {
       expect(subRes.ext).toBe("ass");
       expect(subRes.contentType).toBe("text/x-ssa; charset=utf-8");
     }
-    // Also works on the shorter /Subtitles/{index}/Stream.ass form (without /0/)
+
+    // Track-identity pinning: even if a higher-ranked bilingual subtitle is later added
+    // (shifting sub_ep1_chs from Index 1 to Index 2), the old DeliveryUrl still resolves
+    // sub_ep1_chs via subFileId instead of silently returning the new track!
+    trees.set(`${drive115.id}::dir_lycoris_115`, [
+      { path: "[Nekomoe][Lycoris][01].mkv", providerFileId: "vid_ep1_115", sizeBytes: 900_000_000 },
+      {
+        path: "[Nekomoe][Lycoris][01][1080p][JPSC].ass",
+        providerFileId: "sub_ep1_bilingual_new",
+        sizeBytes: 95_000,
+      },
+      {
+        path: "[Nekomoe][Lycoris][01][1080p][CHS].zh-Hans.ass",
+        providerFileId: "sub_ep1_chs",
+        sizeBytes: 92_000,
+      },
+    ]);
+    const pinnedRes = await handleVirtualEmbyRequest(
+      {
+        method: "GET",
+        pathSegments: parsed.pathname.split("/").filter(Boolean),
+        query: parsed.searchParams,
+        headers: new Headers(),
+      },
+      ctx,
+    );
+    expect(pinnedRes.kind).toBe("subtitle-proxy");
+    if (pinnedRes.kind === "subtitle-proxy") {
+      expect(pinnedRes.fileId).toBe("sub_ep1_chs");
+    }
+
+    // Also works on the shorter /Subtitles/{index}/Stream.ass form (without /0/ or subFileId)
     const msId115 = encodeEmbyMediaSourceId(drive115.id, "vid_ep1_115");
     const shortSubRes = await handleVirtualEmbyRequest(
       makeReq("GET", `/Videos/ep_an_154494_1_1/${msId115}/Subtitles/1/Stream.ass`, {

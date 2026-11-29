@@ -507,6 +507,10 @@ function parseClientHeader(headers: Headers): { client: string; device: string; 
   };
 }
 
+const MAX_DIR_LISTS_PER_REQUEST = 4;
+const MAX_CONCURRENT_DIR_LISTS = 2;
+const METADATA_REQUEST_BUDGET_MS = 3_500;
+
 function resolveDirectoryIdForCopy(
   seasonStates: readonly TrackedSeasonState[],
   trackedSeasonId: string,
@@ -522,11 +526,7 @@ function resolveDirectoryIdForCopy(
   const sameDrive = seasonStates.find(
     (st) => st.connectedStorageId === storageId && st.season.storageDirectoryId.trim().length > 0,
   );
-  if (sameDrive) return sameDrive.season.storageDirectoryId.trim();
-  const sameSeason = seasonStates.find(
-    (st) => st.season.id === trackedSeasonId && st.season.storageDirectoryId.trim().length > 0,
-  );
-  return sameSeason ? sameSeason.season.storageDirectoryId.trim() : null;
+  return sameDrive ? sameDrive.season.storageDirectoryId.trim() : null;
 }
 
 async function resolveMetadataForCopies(
@@ -537,33 +537,59 @@ async function resolveMetadataForCopies(
   const out = new Map<string, CopyDirectoryMetadata>();
   if (!listDirectoryTree || copies.length === 0) return out;
 
-  const uniqueDirs = new Map<string, { storage: ConnectedStorage; directoryId: string }>();
+  const uniqueDirs: Array<{ dirKey: string; storage: ConnectedStorage; directoryId: string }> = [];
+  const seenDirKeys = new Set<string>();
   for (const copy of copies) {
     if (copy.storage.status !== "active" || !copy.directoryId) continue;
     const dirKey = `${copy.storage.id}::${copy.directoryId}`;
-    if (!uniqueDirs.has(dirKey)) {
-      uniqueDirs.set(dirKey, { storage: copy.storage, directoryId: copy.directoryId });
-    }
+    if (seenDirKeys.has(dirKey)) continue;
+    seenDirKeys.add(dirKey);
+    uniqueDirs.push({ dirKey, storage: copy.storage, directoryId: copy.directoryId });
+    if (uniqueDirs.length >= MAX_DIR_LISTS_PER_REQUEST) break;
   }
-  if (uniqueDirs.size === 0) return out;
+  if (uniqueDirs.length === 0) return out;
 
   const trees = new Map<string, PackageTreeFile[]>();
-  await Promise.all(
-    [...uniqueDirs.entries()].map(async ([dirKey, target]) => {
+  const deadlineMs = Date.now() + METADATA_REQUEST_BUDGET_MS;
+  let nextIdx = 0;
+
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) return;
+      const idx = nextIdx;
+      if (idx >= uniqueDirs.length) return;
+      nextIdx += 1;
+      const target = uniqueDirs[idx]!;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       try {
-        const files = await listDirectoryTree({
-          storage: target.storage,
-          directoryId: target.directoryId,
-          maxDepth: 3,
-        });
+        const listPromise = Promise.resolve().then(() =>
+          listDirectoryTree({
+            storage: target.storage,
+            directoryId: target.directoryId,
+            maxDepth: 3,
+          }),
+        );
+        listPromise.catch(() => undefined);
+        const files = await Promise.race([
+          listPromise,
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), remainingMs);
+          }),
+        ]);
         if (files && files.length > 0) {
-          trees.set(dirKey, files);
+          trees.set(target.dirKey, files);
         }
       } catch {
         // Best-effort: never block or fail playback metadata if a drive directory listing fails.
+      } finally {
+        if (timer !== null) clearTimeout(timer);
       }
-    }),
-  );
+    }
+  };
+
+  const workerCount = Math.min(MAX_CONCURRENT_DIR_LISTS, uniqueDirs.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
   for (const copy of copies) {
     if (!copy.directoryId) continue;
@@ -1195,7 +1221,7 @@ function buildMediaSourceDto(
     IsTextSubtitleStream: sub.isText,
     SupportsExternalStream: true,
     DeliveryMethod: "External",
-    DeliveryUrl: `/emby/Videos/${itemId}/${encodeURIComponent(msId)}/Subtitles/${sub.index}/0/Stream.${sub.ext}?api_key=${encodeURIComponent(playbackToken)}`,
+    DeliveryUrl: `/emby/Videos/${itemId}/${encodeURIComponent(msId)}/Subtitles/${sub.index}/0/Stream.${sub.ext}?api_key=${encodeURIComponent(playbackToken)}&subFileId=${encodeURIComponent(sub.fileId)}`,
     IsExternalUrl: false,
     Path: sub.fileName,
   }));
@@ -1719,11 +1745,13 @@ export async function handleVirtualEmbyRequest(
   // Fast path for external subtitle delivery: authorized against the exact item + MediaSourceId
   // and bounded to real subtitle files verified inside that copy's cloud drive directory.
   if (isSubtitleRoute && segments[1] && segments[2] && segments[4]) {
+    const subFileId = req.query.get("subFileId") ?? undefined;
     return handleSubtitleStream({
       accountId: account.id,
       itemId: segments[1],
       mediaSourceId: segments[2],
       rawIndex: segments[4],
+      ...(subFileId ? { subFileId } : {}),
       ctx,
       allowProxyStreams,
     });
@@ -2268,6 +2296,7 @@ async function handleSubtitleStream(input: {
   itemId: string;
   mediaSourceId: string;
   rawIndex: string;
+  subFileId?: string;
   ctx: VirtualEmbyContext;
   allowProxyStreams: boolean;
 }): Promise<VirtualEmbyResult> {
@@ -2325,7 +2354,9 @@ async function handleSubtitleStream(input: {
       ? { seasonNumber: ref.seasonNumber, episodeCode: copy.episodeCode }
       : {}),
   });
-  const sub = meta.subtitles.find((s) => s.index === subtitleIndex);
+  const sub = input.subFileId
+    ? meta.subtitles.find((s) => s.fileId === input.subFileId)
+    : meta.subtitles.find((s) => s.index === subtitleIndex);
   if (!sub) {
     return { kind: "json", status: 404, body: { error: `Subtitle track #${subtitleIndex} not found` } };
   }
