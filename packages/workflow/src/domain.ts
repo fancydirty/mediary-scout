@@ -687,6 +687,12 @@ export interface TmdbEnrichmentMeta {
   fetchedAt: string;
 }
 
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function isValidIsoTimestamp(value: unknown): value is string {
+  return typeof value === "string" && ISO_TIMESTAMP_RE.test(value) && Number.isFinite(Date.parse(value));
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -768,7 +774,7 @@ export function decodeTmdbEnrichmentRow(input: {
   if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) {
     return null;
   }
-  if (typeof input.fetchedAt !== "string" || !input.fetchedAt || !Number.isFinite(Date.parse(input.fetchedAt))) {
+  if (!isValidIsoTimestamp(input.fetchedAt)) {
     return null;
   }
   let parsed: unknown = input.payload;
@@ -811,7 +817,7 @@ export function assertValidTmdbEnrichmentRecord(record: TmdbEnrichmentRecord): v
   if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) {
     throw new Error("INVALID_TMDB_ENRICHMENT_KEY: tmdbId must be a positive integer and seasonNumber >= 0");
   }
-  if (typeof record.fetchedAt !== "string" || !Number.isFinite(Date.parse(record.fetchedAt))) {
+  if (!isValidIsoTimestamp(record.fetchedAt)) {
     throw new Error("INVALID_TMDB_ENRICHMENT_PAYLOAD: fetchedAt must be a valid ISO timestamp");
   }
   if (seasonNumber === 0) {

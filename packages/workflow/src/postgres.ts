@@ -2174,8 +2174,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     }>(
       `SELECT tmdb_kind, tmdb_id, season_number, CASE WHEN jsonb_typeof(payload->'status') = 'string' THEN payload->>'status' ELSE NULL END AS status, fetched_at ` +
         `FROM tmdb_enrichment_cache WHERE (${clauses.join(" OR ")}) AND (` +
-        `(season_number = 0 AND jsonb_typeof(payload->'genres') = 'array' AND jsonb_typeof(payload->'studios') = 'array' AND jsonb_typeof(payload->'people') = 'array') ` +
-        `OR (season_number > 0 AND tmdb_kind = 'tv' AND jsonb_typeof(payload->'episodes') = 'array' AND (payload->>'seasonNumber') = season_number::text)` +
+        `(season_number = 0 AND jsonb_typeof(payload->'genres') = 'array' AND jsonb_typeof(payload->'studios') = 'array' AND jsonb_typeof(payload->'people') = 'array' AND (payload->'status' IS NULL OR jsonb_typeof(payload->'status') = 'string')) ` +
+        `OR (season_number > 0 AND tmdb_kind = 'tv' AND jsonb_typeof(payload->'episodes') = 'array' AND jsonb_typeof(payload->'seasonNumber') = 'number' AND payload->'seasonNumber' = to_jsonb(season_number))` +
         `)`,
       params,
     );

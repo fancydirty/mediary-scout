@@ -98,6 +98,12 @@ export class TmdbEnrichmentCoordinator {
     return false;
   }
 
+  /** Defer a target for background warming (e.g. after a warm-pass timeout) without cancelling
+   *  any shared in-flight request; if that request eventually succeeds it clears cooldown. */
+  deferTarget(target: TmdbEnrichmentTarget, untilMs: number): void {
+    this.setCooldown(tmdbEnrichmentCacheKey(target), untilMs);
+  }
+
   private setCooldown(key: string, untilMs: number): void {
     if (this.cooldownUntil.size >= MAX_COOLDOWN_ENTRIES && !this.cooldownUntil.has(key)) {
       const oldest = this.cooldownUntil.keys().next().value;
@@ -373,6 +379,9 @@ export async function warmLibraryTmdbEnrichment(input: {
       after = await singleJob;
     }
     if (timedOut) {
+      // Defer the hung target so the next warm pass moves past it to healthy titles instead of
+      // re-joining the same stalled promise indefinitely.
+      coordinator.deferTarget(target, Math.max(nowMs, Date.now()) + TMDB_ENRICHMENT_ERROR_COOLDOWN_MS);
       failed += 1;
       break;
     }
