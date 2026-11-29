@@ -220,6 +220,8 @@ function TvHub({
   const libraryEpisodes = view.seasons
     .filter((season) => season.tracked)
     .flatMap((season) => season.episodes.filter((episode) => episode.obtained).map((episode) => episode.episodeCode));
+  const tvBackdropSrc = tmdbImageUrl(view.backdropPath, "w1280");
+  const tvPosterSrc = tmdbImageUrl(view.posterPath, "w342");
   return (
     <AcquisitionLockProvider>
     <SwapKeepProvider key={`tv:${view.tmdbId}:${storageId ?? ""}`}>
@@ -227,20 +229,20 @@ function TvHub({
     <section className="title-hub title-hub-immersive">
       {/* Backdrop clipped to hub-hero only — seasons stay on plain page bg. */}
       <div className="hub-hero">
-        {tmdbImageUrl(view.backdropPath, "w1280") ? (
+        {tvBackdropSrc ? (
           <div
             className="hub-backdrop"
-            style={{ backgroundImage: `url(${tmdbImageUrl(view.backdropPath, "w1280")})` }}
+            style={{ backgroundImage: `url(${tvBackdropSrc})` }}
             aria-hidden
           />
         ) : null}
         <BackLink label={backLabel} fallbackHref={backHref} />
       <header className="hub-header">
         <div className="hub-poster">
-          {tmdbImageUrl(view.posterPath, "w342") ? (
+          {tvPosterSrc ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img
-              src={tmdbImageUrl(view.posterPath, "w342")!}
+              src={tvPosterSrc}
               alt={`${view.title} 海报`}
             />
           ) : (
@@ -392,6 +394,8 @@ function MovieHub({
   }
   chips.push({ label: "类型", value: "电影" });
 
+  const movieBackdropSrc = tmdbImageUrl(view.backdropPath, "w1280");
+  const moviePosterSrc = tmdbImageUrl(view.posterPath, "w342");
   return (
     <AcquisitionLockProvider>
     <SwapKeepProvider key={`movie:${view.tmdbId}:${storageId ?? ""}`}>
@@ -399,19 +403,19 @@ function MovieHub({
       <section className="title-hub title-hub-immersive">
         {/* Backdrop lives inside hub-hero only — must NOT cover synopsis body. */}
         <div className="hub-hero">
-          {tmdbImageUrl(view.backdropPath, "w1280") ? (
+          {movieBackdropSrc ? (
             <div
               className="hub-backdrop"
-              style={{ backgroundImage: `url(${tmdbImageUrl(view.backdropPath, "w1280")})` }}
+              style={{ backgroundImage: `url(${movieBackdropSrc})` }}
               aria-hidden
             />
           ) : null}
           <BackLink label={backLabel} fallbackHref={backHref} />
           <header className="hub-header">
             <div className="hub-poster">
-              {tmdbImageUrl(view.posterPath, "w342") ? (
+              {moviePosterSrc ? (
                 // eslint-disable-next-line @next/next/no-img-element
-                <img src={tmdbImageUrl(view.posterPath, "w342")!} alt={`${view.title} 海报`} />
+                <img src={moviePosterSrc} alt={`${view.title} 海报`} />
               ) : (
                 <span className="poster-fallback">{view.title.slice(0, 4)}</span>
               )}

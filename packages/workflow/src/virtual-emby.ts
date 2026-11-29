@@ -505,12 +505,13 @@ const MAX_CATALOG_CACHE_ENTRIES = 64;
 
 /** Short-TTL single-flight in-memory cache for Virtual Emby account catalogs.
  *  Coalesces bursts of concurrent player sync calls (Views, Items, Latest, Resume,
- *  NextUp, Filters) into a single DB pass, and invalidates immediately on writes. */
+ *  NextUp, Filters) into a single DB pass, with strictly account-isolated invalidation. */
 export class VirtualEmbyCatalogCache {
   private readonly ttlMs: number;
-  private readonly entries = new Map<string, { catalog: AccountCatalog; expiresAtMs: number; generation: number }>();
-  private readonly inFlight = new Map<string, { promise: Promise<AccountCatalog>; generation: number }>();
-  private generation = 0;
+  private readonly entries = new Map<string, { catalog: AccountCatalog; expiresAtMs: number; version: number }>();
+  private readonly inFlight = new Map<string, { promise: Promise<AccountCatalog>; version: number }>();
+  private readonly accountVersion = new Map<string, number>();
+  private globalVersion = 0;
 
   constructor(options?: { ttlMs?: number }) {
     this.ttlMs = Math.max(500, options?.ttlMs ?? DEFAULT_CATALOG_CACHE_TTL_MS);
@@ -520,13 +521,18 @@ export class VirtualEmbyCatalogCache {
     return `${accountId}::${allowProxyStreams ? "lan" : "remote"}`;
   }
 
+  private currentVersion(accountId: string): number {
+    return this.globalVersion + (this.accountVersion.get(accountId) ?? 0);
+  }
+
   invalidate(accountId?: string): void {
-    this.generation += 1;
     if (!accountId) {
+      this.globalVersion += 1;
       this.entries.clear();
       this.inFlight.clear();
       return;
     }
+    this.accountVersion.set(accountId, (this.accountVersion.get(accountId) ?? 0) + 1);
     for (const key of this.entries.keys()) {
       if (key.startsWith(`${accountId}::`)) this.entries.delete(key);
     }
@@ -540,26 +546,33 @@ export class VirtualEmbyCatalogCache {
     allowProxyStreams: boolean,
     loader: () => Promise<AccountCatalog>,
     nowMs: number = Date.now(),
+    retryAttempt = 0,
   ): Promise<AccountCatalog> {
     const key = this.keyFor(accountId, allowProxyStreams);
     const cached = this.entries.get(key);
-    if (cached && nowMs < cached.expiresAtMs) {
+    if (cached && nowMs < cached.expiresAtMs && cached.version === this.currentVersion(accountId)) {
       return cached.catalog;
     }
     const running = this.inFlight.get(key);
     if (running) {
-      return running.promise;
+      const catalog = await running.promise;
+      if (this.currentVersion(accountId) !== running.version && retryAttempt < 1) {
+        // An account write invalidated this in-flight load while we were waiting; reload once
+        // so callers never observe a stale pre-write catalog after an intervening mutation.
+        return this.getOrLoad(accountId, allowProxyStreams, loader, nowMs, retryAttempt + 1);
+      }
+      return catalog;
     }
-    const gen = this.generation;
+    const ver = this.currentVersion(accountId);
     const promise = loader()
       .then((catalog) => {
-        // Only commit to cache if no write invalidated this generation while loading.
-        if (this.generation === gen) {
+        // Only commit to cache if no write invalidated this account while loading.
+        if (this.currentVersion(accountId) === ver) {
           if (this.entries.size >= MAX_CATALOG_CACHE_ENTRIES && !this.entries.has(key)) {
             const oldest = this.entries.keys().next().value;
             if (oldest !== undefined) this.entries.delete(oldest);
           }
-          this.entries.set(key, { catalog, expiresAtMs: nowMs + this.ttlMs, generation: gen });
+          this.entries.set(key, { catalog, expiresAtMs: nowMs + this.ttlMs, version: ver });
         }
         return catalog;
       })
@@ -569,8 +582,12 @@ export class VirtualEmbyCatalogCache {
           this.inFlight.delete(key);
         }
       });
-    this.inFlight.set(key, { promise, generation: gen });
-    return promise;
+    this.inFlight.set(key, { promise, version: ver });
+    const catalog = await promise;
+    if (this.currentVersion(accountId) !== ver && retryAttempt < 1) {
+      return this.getOrLoad(accountId, allowProxyStreams, loader, nowMs, retryAttempt + 1);
+    }
+    return catalog;
   }
 }
 

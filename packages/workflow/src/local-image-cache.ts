@@ -260,22 +260,26 @@ export class LocalTmdbImageCache {
 
   private async readFromDisk(filePath: string, nowMs: number): Promise<LocalTmdbImageResult | null> {
     try {
+      const fileStat = await stat(/*turbopackIgnore: true*/ filePath);
+      if (!fileStat.isFile() || fileStat.size === 0 || fileStat.size > MAX_CACHED_IMAGE_BYTES) {
+        await unlink(/*turbopackIgnore: true*/ filePath).catch(() => undefined);
+        return null;
+      }
       const data = await readFile(/*turbopackIgnore: true*/ filePath);
+      if (data.byteLength === 0 || data.byteLength > MAX_CACHED_IMAGE_BYTES) {
+        await unlink(/*turbopackIgnore: true*/ filePath).catch(() => undefined);
+        return null;
+      }
       const contentType = detectImageContentType(data);
       if (!contentType) {
         await unlink(/*turbopackIgnore: true*/ filePath).catch(() => undefined);
         return null;
       }
       // Refresh mtime lazily (at most once per hour) so LRU eviction favors actively viewed artwork.
-      stat(/*turbopackIgnore: true*/ filePath)
-        .then((st) => {
-          if (nowMs - st.mtimeMs >= MTIME_TOUCH_INTERVAL_MS) {
-            const t = new Date(nowMs);
-            return utimes(/*turbopackIgnore: true*/ filePath, t, t);
-          }
-          return undefined;
-        })
-        .catch(() => undefined);
+      if (nowMs - fileStat.mtimeMs >= MTIME_TOUCH_INTERVAL_MS) {
+        const t = new Date(nowMs);
+        void utimes(/*turbopackIgnore: true*/ filePath, t, t).catch(() => undefined);
+      }
       return { kind: "ok", data, contentType, source: "disk" };
     } catch {
       return null;
@@ -399,7 +403,10 @@ export class LocalTmdbImageCache {
         // Direct-first: users with overseas network or local proxy hit TMDB CDN directly
         // with 0 hits on the author-hosted Worker.
         const currentNow = this.now();
+        let directConfirmedNotFound = false;
+        let directAttempted = false;
         if (currentNow >= this.directCooldownUntilMs) {
+          directAttempted = true;
           const directUrl = `${TMDB_DIRECT_IMAGE_BASE_URL}/${size}/${fileName}`;
           const directRes = await this.fetchFromUrl(directUrl, this.directTimeoutMs);
           if (directRes.kind === "ok") {
@@ -407,7 +414,9 @@ export class LocalTmdbImageCache {
             await this.persistToDisk(filePath, directRes.data);
             return { kind: "ok", data: directRes.data, contentType: directRes.contentType, source: "direct" };
           }
-          if (directRes.kind !== "not_found") {
+          if (directRes.kind === "not_found") {
+            directConfirmedNotFound = true;
+          } else {
             // Timeout, reset, or ISP hijack page → enter cooldown so mainland users skip
             // waiting 1.8s on every subsequent cold poster.
             this.directCooldownUntilMs = this.now() + this.directCooldownMs;
@@ -423,7 +432,11 @@ export class LocalTmdbImageCache {
           return { kind: "ok", data: proxyRes.data, contentType: proxyRes.contentType, source: "proxy" };
         }
         if (proxyRes.kind === "not_found") {
-          this.recordNotFound(key, this.now());
+          // Only negative-cache 404 when confirmed by both channels (or when direct was skipped
+          // due to active GFW cooldown); if direct failed transiently, avoid pinning an uncorroborated 404.
+          if (directConfirmedNotFound || !directAttempted) {
+            this.recordNotFound(key, this.now());
+          }
           return { kind: "not_found" };
         }
         return { kind: "upstream_error" };

@@ -353,6 +353,7 @@ function CandidateCard({
   storageId?: string | undefined;
 }) {
   const isTv = candidate.mediaType === "tv";
+  const posterSrc = tmdbImageUrl(candidate.posterPath, "w342");
   const trackedSet = new Set(trackedSeasonNumbers);
   // Only seasons NOT yet tracked are offered as acquisition scopes.
   const untrackedSeasons = candidate.seasonNumbers.filter(
@@ -361,9 +362,9 @@ function CandidateCard({
   return (
     <article className="candidate-card">
       <Link className="candidate-poster" href={showHref(candidate.tmdbId, "search", storageId, candidate.mediaType)} aria-hidden tabIndex={-1}>
-        {tmdbImageUrl(candidate.posterPath, "w342") ? (
+        {posterSrc ? (
           // eslint-disable-next-line @next/next/no-img-element
-          <img src={tmdbImageUrl(candidate.posterPath, "w342")!} alt="" loading="lazy" />
+          <img src={posterSrc} alt="" loading="lazy" />
         ) : (
           <span>{candidate.title.slice(0, 4)}</span>
         )}

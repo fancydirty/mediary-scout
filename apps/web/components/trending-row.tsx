@@ -46,16 +46,18 @@ export async function TrendingRow({
         </span>
       </div>
       <div className="trending-grid">
-        {cards.map((card, index) => (
+        {cards.map((card, index) => {
+          const posterSrc = tmdbImageUrl(card.posterPath, "w342");
+          return (
           <Link
             key={`${card.mediaType}_${card.tmdbId}`}
             className="trending-card"
             href={`${basePath}?q=${encodeURIComponent(card.title)}`}
           >
             <div className="trending-poster">
-              {tmdbImageUrl(card.posterPath, "w342") ? (
+              {posterSrc ? (
                 // eslint-disable-next-line @next/next/no-img-element
-                <img src={tmdbImageUrl(card.posterPath, "w342")!} alt="" loading="lazy" />
+                <img src={posterSrc} alt="" loading="lazy" />
               ) : (
                 <Film size={24} aria-hidden />
               )}
@@ -66,7 +68,8 @@ export async function TrendingRow({
               {card.year ?? "—"} · {activeKind === "anime" ? "动漫" : card.mediaType === "movie" ? "电影" : "剧集"}
             </span>
           </Link>
-        ))}
+          );
+        })}
       </div>
     </section>
   );

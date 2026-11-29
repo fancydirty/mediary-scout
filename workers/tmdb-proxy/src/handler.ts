@@ -80,13 +80,21 @@ export class IsolateRateLimiter {
     const existing = this.buckets.get(key);
     if (!existing || nowMs >= existing.resetAtMs) {
       if (this.buckets.size >= MAX_RATE_BUCKETS) {
-        // Evict expired entries first, then oldest entry if still full.
+        // Evict ONLY expired buckets; never evict an active client's bucket (otherwise IP churn
+        // could reset rate limits). If still full of active buckets, fail closed briefly.
+        let earliestResetMs = nowMs + windowMs;
         for (const [k, b] of this.buckets) {
-          if (nowMs >= b.resetAtMs) this.buckets.delete(k);
+          if (nowMs >= b.resetAtMs) {
+            this.buckets.delete(k);
+          } else if (b.resetAtMs < earliestResetMs) {
+            earliestResetMs = b.resetAtMs;
+          }
         }
         if (this.buckets.size >= MAX_RATE_BUCKETS) {
-          const oldest = this.buckets.keys().next().value;
-          if (oldest !== undefined) this.buckets.delete(oldest);
+          return {
+            allowed: false,
+            retryAfterSec: Math.max(1, Math.ceil((earliestResetMs - nowMs) / 1000)),
+          };
         }
       }
       this.buckets.set(key, { resetAtMs: nowMs + windowMs, count: 1 });
