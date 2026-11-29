@@ -34,6 +34,7 @@ export * from "./tmdb-provider.js";
 export * from "./tmdb-enrichment.js";
 export * from "./subtitle-provider.js";
 export * from "./local-subtitles.js";
+export * from "./local-image-cache.js";
 export * from "./storage-115-executor.js";
 export * from "./pan115-cookie-client.js";
 export * from "./quark-cookie-client.js";

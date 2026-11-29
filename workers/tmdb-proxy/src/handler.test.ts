@@ -1,5 +1,33 @@
 import { describe, it, expect, vi } from "vitest";
-import { getTrendingFeeds, handleTmdbProxy, runScheduledRefresh, type KvLike } from "./handler";
+import {
+  IsolateRateLimiter,
+  MOVIE_TTL_SECONDS,
+  SHORT_TTL_SECONDS,
+  STALE_TAIL_SECONDS,
+  TV_CREDITS_TTL_SECONDS,
+  TV_SEASON_TTL_SECONDS,
+  getTrendingFeeds,
+  handleTmdbProxy,
+  runScheduledRefresh,
+  type EdgeCacheLike,
+  type KvLike,
+} from "./handler";
+
+function fakeEdgeCache(): EdgeCacheLike & { entries: Map<string, Response> } {
+  const entries = new Map<string, Response>();
+  return {
+    entries,
+    async match(req) {
+      const key = typeof req === "string" ? req : req.url;
+      const hit = entries.get(key);
+      return hit ? hit.clone() : undefined;
+    },
+    async put(req, res) {
+      const key = typeof req === "string" ? req : req.url;
+      entries.set(key, res.clone());
+    },
+  };
+}
 
 function fakeKv(initial: Record<string, string> = {}): KvLike & { puts: Array<{ key: string; ttl: number | undefined }> } {
   const store = new Map(Object.entries(initial));
@@ -93,7 +121,7 @@ describe("handleTmdbProxy — KV cache", () => {
     expect(originCalls).toBe(1);
   });
 
-  it("uses a long TTL for movie paths and a short TTL for tv paths", async () => {
+  it("uses tiered TTLs for movie (30d), tv credits (7d), tv season (6h), and short paths (2h)", async () => {
     const movieKv = fakeKv();
     await handleTmdbProxy({
       request: new Request("https://w.example/movie/278"),
@@ -101,16 +129,24 @@ describe("handleTmdbProxy — KV cache", () => {
       token: "k",
       originFetch: async () => new Response("{}", { status: 200 }),
     });
-    const tvKv = fakeKv();
+    const tvSeasonKv = fakeKv();
     await handleTmdbProxy({
       request: new Request("https://w.example/tv/1399/season/1"),
-      kv: tvKv,
+      kv: tvSeasonKv,
+      token: "k",
+      originFetch: async () => new Response("{}", { status: 200 }),
+    });
+    const tvCreditsKv = fakeKv();
+    await handleTmdbProxy({
+      request: new Request("https://w.example/tv/1399?append_to_response=credits&language=zh-CN"),
+      kv: tvCreditsKv,
       token: "k",
       originFetch: async () => new Response("{}", { status: 200 }),
     });
     // Physical TTL = freshness window + the 14d stale tail kept for outage fallback.
-    expect(movieKv.puts[0]?.ttl).toBe(7 * 24 * 60 * 60 + 14 * 24 * 60 * 60);
-    expect(tvKv.puts[0]?.ttl).toBe(60 * 60 + 14 * 24 * 60 * 60);
+    expect(movieKv.puts[0]?.ttl).toBe(MOVIE_TTL_SECONDS + STALE_TAIL_SECONDS);
+    expect(tvSeasonKv.puts[0]?.ttl).toBe(TV_SEASON_TTL_SECONDS + STALE_TAIL_SECONDS);
+    expect(tvCreditsKv.puts[0]?.ttl).toBe(TV_CREDITS_TTL_SECONDS + STALE_TAIL_SECONDS);
   });
 
   it("normalizes query order so the cache key is stable", async () => {
@@ -231,7 +267,7 @@ describe("handleTmdbProxy — upstream flap absorption (timeout + stale fallback
     expect(await res.json()).toEqual({ id: 2 });
     const stored = JSON.parse((await kv.get("movie/278"))!);
     expect(stored).toMatchObject({ v: 1, body: '{"id":2}' });
-    expect(stored.freshUntil).toBe(2_000 + 7 * 24 * 60 * 60 * 1000);
+    expect(stored.freshUntil).toBe(2_000 + MOVIE_TTL_SECONDS * 1000);
   });
 
   it("fresh envelope → HIT without touching origin", async () => {
@@ -274,7 +310,7 @@ describe("handleTmdbProxy — upstream flap absorption (timeout + stale fallback
       originFetch: async () => new Response('{"id":278}', { status: 200 }),
       now: () => 2_000,
     });
-    expect(kv.puts[0]?.ttl).toBe(7 * 24 * 60 * 60 + 14 * 24 * 60 * 60);
+    expect(kv.puts[0]?.ttl).toBe(MOVIE_TTL_SECONDS + STALE_TAIL_SECONDS);
     const stored = JSON.parse((await kv.get("movie/278"))!);
     expect(stored).toMatchObject({ v: 1, body: '{"id":278}' });
   });
@@ -377,7 +413,7 @@ describe("trending discovery", () => {
       token: "k",
       originFetch: async () => new Response("{}", { status: 200 }),
     });
-    expect(other.puts[0]?.ttl).toBe(60 * 60 + 14 * 24 * 60 * 60);
+    expect(other.puts[0]?.ttl).toBe(SHORT_TTL_SECONDS + STALE_TAIL_SECONDS);
   });
 
   it("runScheduledRefresh skips a feed whose origin fetch fails (never aborts the rest)", async () => {
@@ -637,5 +673,150 @@ describe("CORS for the landing site", () => {
     expect(res.status).toBe(404);
     expect(res.headers.get("Access-Control-Allow-Origin")).toBeNull();
     expect(res.headers.get("Vary")).toBeNull();
+  });
+});
+
+describe("edge cache, multi-token pool, and isolate rate limiting", () => {
+  it("serves hot JSON from edgeCache without touching KV and re-applies CORS per caller Origin", async () => {
+    const edgeCache = fakeEdgeCache();
+    let kvGets = 0;
+    const baseKv = fakeKv();
+    const kv: KvLike = {
+      async get(key) {
+        kvGets += 1;
+        return baseKv.get(key);
+      },
+      put: baseKv.put,
+    };
+    const pending: Promise<unknown>[] = [];
+
+    const r1 = await handleTmdbProxy({
+      request: new Request("https://w.example/movie/278?language=zh-CN", {
+        headers: { Origin: "https://evil.example" },
+      }),
+      kv,
+      edgeCache,
+      waitUntil: (p) => pending.push(p),
+      token: "k1",
+      originFetch: async () => new Response('{"id":278}', { status: 200 }),
+    });
+    await Promise.all(pending);
+    expect(r1.headers.get("X-Cache")).toBe("MISS");
+    expect(r1.headers.get("Access-Control-Allow-Origin")).toBeNull();
+    expect(kvGets).toBe(1);
+
+    // Second request from an allowlisted Origin hits edgeCache (0 KV reads!) and gets its own ACAO.
+    const r2 = await handleTmdbProxy({
+      request: new Request("https://w.example/movie/278?language=zh-CN", {
+        headers: { Origin: "https://mediaryscout.app" },
+      }),
+      kv,
+      edgeCache,
+      token: "k1",
+      originFetch: async () => new Response("SHOULD_NOT_CALL", { status: 500 }),
+    });
+    expect(r2.status).toBe(200);
+    expect(r2.headers.get("X-Cache")).toBe("EDGE-HIT");
+    expect(r2.headers.get("Access-Control-Allow-Origin")).toBe("https://mediaryscout.app");
+    expect(await r2.json()).toEqual({ id: 278 });
+    expect(kvGets).toBe(1);
+  });
+
+  it("serves cached images from edgeCache and never lets HEAD poison GET cache", async () => {
+    const edgeCache = fakeEdgeCache();
+    let originCalls = 0;
+    const pending: Promise<unknown>[] = [];
+    const originFetch: typeof fetch = async (_url, init) => {
+      originCalls += 1;
+      if (init?.method === "HEAD") {
+        return new Response(null, { status: 200, headers: { "Content-Type": "image/jpeg", "Content-Length": "4" } });
+      }
+      return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]), {
+        status: 200,
+        headers: { "Content-Type": "image/jpeg", "Content-Length": "4" },
+      });
+    };
+
+    // HEAD first must NOT populate an empty body into edgeCache
+    const head1 = await handleTmdbProxy({
+      request: new Request("https://w.example/img/t/p/w342/pic.jpg", { method: "HEAD" }),
+      kv: fakeKv(),
+      edgeCache,
+      waitUntil: (p) => pending.push(p),
+      token: "k",
+      originFetch,
+    });
+    await Promise.all(pending);
+    expect(head1.status).toBe(200);
+    expect(edgeCache.entries.size).toBe(0);
+
+    // GET populates edgeCache; next GET and HEAD both serve EDGE-HIT with 0 origin calls
+    const get1 = await handleTmdbProxy({
+      request: new Request("https://w.example/img/t/p/w342/pic.jpg"),
+      kv: fakeKv(),
+      edgeCache,
+      waitUntil: (p) => pending.push(p),
+      token: "k",
+      originFetch,
+    });
+    await Promise.all(pending);
+    expect(get1.status).toBe(200);
+    expect(originCalls).toBe(2);
+
+    const get2 = await handleTmdbProxy({
+      request: new Request("https://w.example/img/t/p/w342/pic.jpg"),
+      kv: fakeKv(),
+      edgeCache,
+      token: "k",
+      originFetch,
+    });
+    expect(get2.headers.get("X-Cache")).toBe("EDGE-HIT");
+    expect(new Uint8Array(await get2.arrayBuffer())).toEqual(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]));
+    expect(originCalls).toBe(2);
+  });
+
+  it("rotates to the next TMDB token when the first token receives HTTP 429", async () => {
+    const usedTokens: string[] = [];
+    const res = await handleTmdbProxy({
+      request: new Request("https://w.example/movie/550"),
+      kv: fakeKv(),
+      token: "tok_a",
+      extraTokens: ["tok_b"],
+      originFetch: async (_url, init) => {
+        const auth = (init?.headers as Record<string, string>)?.Authorization ?? "";
+        usedTokens.push(auth);
+        if (usedTokens.length === 1) {
+          return new Response('{"status_message":"rate limited"}', { status: 429 });
+        }
+        return new Response('{"id":550}', { status: 200 });
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(usedTokens).toHaveLength(2);
+    expect(new Set(usedTokens).size).toBe(2);
+    expect(await res.json()).toEqual({ id: 550 });
+  });
+
+  it("enforces gentle per-IP rate limiting with 429 + Retry-After + CORS when threshold exceeded", async () => {
+    const limiter = new IsolateRateLimiter();
+    const rateLimitConfig = { windowMs: 60_000, jsonMaxPerWindow: 2, imgMaxPerWindow: 2 };
+    const mk = () =>
+      handleTmdbProxy({
+        request: new Request("https://w.example/movie/278", {
+          headers: { "CF-Connecting-IP": "1.2.3.4", Origin: "https://mediaryscout.app" },
+        }),
+        kv: fakeKv({ "movie/278": '{"id":278}' }),
+        token: "k",
+        rateLimiter: limiter,
+        rateLimitConfig,
+        now: () => 10_000,
+      });
+
+    expect((await mk()).status).toBe(200);
+    expect((await mk()).status).toBe(200);
+    const blocked = await mk();
+    expect(blocked.status).toBe(429);
+    expect(Number(blocked.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(blocked.headers.get("Access-Control-Allow-Origin")).toBe("https://mediaryscout.app");
   });
 });

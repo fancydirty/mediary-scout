@@ -37,6 +37,27 @@ export function resolveUserPanSouBaseUrl(
  * 只有用户配了**自己的**源才需要 fallback：没配（或配的就是官方源）时无处可退，
  * 包一层只会让每次失败白跑两遍。
  */
+/** 判定是否为本地/内网自建 PanSou（Docker 内置 `http://pansou`、loopback、或局域网私网 IP）。
+ *  这些实例在墙内无代理环境下经常因为连不上 Telegram 频道而返回 HTTP 200 + 0 条结果；
+ *  仅对它们开启 `fallbackOnEmpty`，既不打扰境外正常自建源，又让墙内零配置用户搜得到片。 */
+export function isLocalPanSouBaseUrl(baseURL: string): boolean {
+  try {
+    const host = new URL(baseURL).hostname.toLowerCase();
+    if (host === "pansou" || host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+      return true;
+    }
+    if (host.startsWith("10.") || host.startsWith("192.168.")) return true;
+    const m172 = /^172\.(\d+)\./.exec(host);
+    if (m172) {
+      const oct = Number(m172[1]);
+      if (oct >= 16 && oct <= 31) return true;
+    }
+    return !host.includes("."); // single-label Docker service hostnames
+  } catch {
+    return false;
+  }
+}
+
 export function buildPanSouProviderChain(input: {
   userBaseURL: string;
   allowedTypes: ResourceType[];
@@ -73,6 +94,7 @@ export function buildPanSouProviderChain(input: {
         allowedTypes: input.allowedTypes,
       }),
     },
+    fallbackOnEmpty: isLocalPanSouBaseUrl(user),
   });
 }
 

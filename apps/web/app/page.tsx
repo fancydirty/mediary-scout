@@ -15,6 +15,7 @@ import { ConnectNoticeBanner } from "../components/connect-notice-banner";
 import { GitHubNameplate } from "../components/github-nameplate";
 import type { TrendingKind } from "../lib/trending";
 import { getSearchView } from "../lib/search-page";
+import { tmdbImageUrl } from "../lib/tmdb-image-url";
 import { getInProgressTitles, getLibraryWall } from "../lib/title-hub";
 import {
   ensureDemoSeeded,
@@ -360,9 +361,9 @@ function CandidateCard({
   return (
     <article className="candidate-card">
       <Link className="candidate-poster" href={showHref(candidate.tmdbId, "search", storageId, candidate.mediaType)} aria-hidden tabIndex={-1}>
-        {candidate.posterPath ? (
+        {tmdbImageUrl(candidate.posterPath, "w342") ? (
           // eslint-disable-next-line @next/next/no-img-element
-          <img src={`https://image.tmdb.org/t/p/w342${candidate.posterPath}`} alt="" loading="lazy" />
+          <img src={tmdbImageUrl(candidate.posterPath, "w342")!} alt="" loading="lazy" />
         ) : (
           <span>{candidate.title.slice(0, 4)}</span>
         )}

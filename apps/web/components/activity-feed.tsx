@@ -18,9 +18,9 @@ import { activeRunLabel } from "../lib/activity-season-label";
 import { isDemoModeClient } from "../lib/demo-mode";
 import { demoCompletedItems, demoInProgressActivityItems } from "../lib/demo-session";
 import { useDemoAcquisitions, useDemoInProgress } from "../lib/use-demo-session";
+import { tmdbImageUrl } from "../lib/tmdb-image-url";
 
 const POLL_MS = 2600;
-const POSTER = "https://image.tmdb.org/t/p/w185";
 
 export function ActivityFeed({ storageId }: { storageId?: string | undefined }) {
   // 已完成 is session-scoped by OBSERVATION: the runIds this browser saw active.
@@ -106,9 +106,10 @@ export function ActivityFeed({ storageId }: { storageId?: string | undefined }) 
 }
 
 function poster(posterPath: string | null, title: string, tone: string) {
-  return posterPath ? (
+  const src = tmdbImageUrl(posterPath, "w342");
+  return src ? (
     // eslint-disable-next-line @next/next/no-img-element
-    <img className="act-poster" src={`${POSTER}${posterPath}`} alt="" loading="lazy" />
+    <img className="act-poster" src={src} alt="" loading="lazy" />
   ) : (
     <span className={`act-poster act-poster-fallback tone-${tone}`}>{title.slice(0, 2)}</span>
   );

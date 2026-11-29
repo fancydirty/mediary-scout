@@ -31,6 +31,7 @@ import {
   DriveDirectoryTreeCache,
   DriveDownloadLinkCache,
   MAX_VIRTUAL_EMBY_SUBTITLE_BYTES,
+  VirtualEmbyCatalogCache,
   type ConnectedStorage,
   type DriveDownloadLink,
   type PackageTreeFile,
@@ -54,6 +55,7 @@ const MAX_CONCURRENT_BUFFERED_SUBTITLES = 4;
 const globalForVirtualEmby = globalThis as typeof globalThis & {
   __mediaryDownloadLinkCache?: DriveDownloadLinkCache;
   __mediaryDirectoryTreeCache?: DriveDirectoryTreeCache;
+  __mediaryCatalogCache?: VirtualEmbyCatalogCache;
   __mediaryActiveTreeListsByStorage?: Map<string, number>;
   __mediaryActiveBufferedSubtitles?: number;
   __mediaryGuardedProxyAgent?: Agent;
@@ -73,6 +75,13 @@ export function getDirectoryTreeCache(): DriveDirectoryTreeCache {
   return globalForVirtualEmby.__mediaryDirectoryTreeCache;
 }
 
+export function getVirtualEmbyCatalogCache(): VirtualEmbyCatalogCache {
+  if (!globalForVirtualEmby.__mediaryCatalogCache) {
+    globalForVirtualEmby.__mediaryCatalogCache = new VirtualEmbyCatalogCache();
+  }
+  return globalForVirtualEmby.__mediaryCatalogCache;
+}
+
 function getActiveTreeListsByStorage(): Map<string, number> {
   if (!globalForVirtualEmby.__mediaryActiveTreeListsByStorage) {
     globalForVirtualEmby.__mediaryActiveTreeListsByStorage = new Map();
@@ -90,6 +99,7 @@ export async function listCachedDriveDirectoryTree(input: {
   storage: ConnectedStorage;
   directoryId: string;
   cache?: DriveDirectoryTreeCache;
+  cacheOnly?: boolean;
   signal?: AbortSignal;
 }): Promise<PackageTreeFile[] | null> {
   if (!input.directoryId.trim()) return null;
@@ -97,6 +107,9 @@ export async function listCachedDriveDirectoryTree(input: {
   const cached = cache.peek(input.storage.id, input.directoryId);
   if (cached.hit) {
     return cached.files;
+  }
+  if (input.cacheOnly) {
+    return null;
   }
   const activeByStorage = getActiveTreeListsByStorage();
   if (

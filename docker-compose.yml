@@ -57,6 +57,15 @@ services:
     # the agent then never sees the good 网盘 4K/REMUX resources. See the file header.
     env_file:
       - deploy/pansou.channels.env
+    # Forward optional outbound proxy vars from `.env` so mainland self-hosters who
+    # configure HTTP_PROXY/HTTPS_PROXY give the bundled PanSou container Telegram access too.
+    environment:
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,pansou,postgres,web}
+      http_proxy: ${http_proxy:-${HTTP_PROXY:-}}
+      https_proxy: ${https_proxy:-${HTTPS_PROXY:-}}
+      no_proxy: ${no_proxy:-${NO_PROXY:-localhost,127.0.0.1,pansou,postgres,web}}
     logging: *default-logging
     restart: unless-stopped
 

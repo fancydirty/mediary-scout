@@ -21,6 +21,9 @@ import {
   createTmdbMetadataProvider,
   TMDB_DIRECT_BASE_URL,
   TmdbEnrichmentCoordinator,
+  LocalTmdbImageCache,
+  resolveLocalImageCacheMaxBytes,
+  resolveLocalImageCacheRootDir,
   warmLibraryTmdbEnrichment,
   isVirtualEmbyEnabled,
   type TmdbAccess,
@@ -1486,6 +1489,27 @@ export function getVirtualEmbyTmdbImageBaseUrl(
   }
   const proxyBase = (env.TMDB_PROXY_BASE_URL?.trim() || DEFAULT_TMDB_PROXY_BASE_URL).replace(/\/+$/, "");
   return `${proxyBase}/img/t/p`;
+}
+
+const globalForImageCache = globalThis as typeof globalThis & {
+  __mediaryLocalTmdbImageCache?: LocalTmdbImageCache;
+};
+
+/** Shared singleton persistent-volume TMDB image cache used by `/api/tmdb-image` and
+ *  Virtual Emby `/Items/{id}/Images/{type}` (direct-first with 10-min GFW cooldown,
+ *  falling back to `tmdb-proxy` once and storing permanently in `/app/data/image-cache/`). */
+export function getLocalTmdbImageCache(env: NodeJS.ProcessEnv = process.env): LocalTmdbImageCache {
+  if (!globalForImageCache.__mediaryLocalTmdbImageCache) {
+    const explicit = env.TMDB_IMAGE_BASE_URL?.trim();
+    const proxyBase = (env.TMDB_PROXY_BASE_URL?.trim() || DEFAULT_TMDB_PROXY_BASE_URL).replace(/\/+$/, "");
+    globalForImageCache.__mediaryLocalTmdbImageCache = new LocalTmdbImageCache({
+      rootDir: resolveLocalImageCacheRootDir(env),
+      maxBytes: resolveLocalImageCacheMaxBytes(env),
+      proxyBaseOrigin: proxyBase,
+      ...(explicit ? { explicitImageBaseUrl: explicit } : {}),
+    });
+  }
+  return globalForImageCache.__mediaryLocalTmdbImageCache;
 }
 
 /** Ordered TMDB access channels: user's own key (direct) → env token (direct) →

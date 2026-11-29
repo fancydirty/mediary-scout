@@ -8,6 +8,7 @@ import { CalendarClock, CheckCircle2, Clock3, LoaderCircle, Search, TriangleAler
 // drags pg/postgres into the client bundle (see request-state.tsx).
 import { showHref } from "@media-track/workflow/scope";
 import type { InProgressTitle, LibraryWallEntry } from "../lib/title-hub";
+import { tmdbImageUrl } from "../lib/tmdb-image-url";
 
 /** Mirror of page.tsx's workspaceBasePath: "/" is the account's primary drive,
  *  "/w/<id>" a specific drive. Library links must route within the workspace. */
@@ -270,12 +271,13 @@ function InProgressRow({ titles }: { titles: InProgressTitle[] }) {
 }
 
 function InProgressCard({ title }: { title: InProgressTitle }) {
+  const posterSrc = tmdbImageUrl(title.posterPath, "w342");
   return (
     <div className="wall-card is-loading" aria-disabled title="获取中，完成后可进入">
       <span className="wall-poster">
-        {title.posterPath ? (
+        {posterSrc ? (
           // eslint-disable-next-line @next/next/no-img-element
-          <img src={`https://image.tmdb.org/t/p/w342${title.posterPath}`} alt="" loading="lazy" />
+          <img src={posterSrc} alt="" loading="lazy" />
         ) : (
           <span className="poster-fallback">{title.title.slice(0, 4)}</span>
         )}
@@ -293,6 +295,7 @@ function InProgressCard({ title }: { title: InProgressTitle }) {
 }
 
 function PosterCard({ entry, activeStorageId }: { entry: LibraryWallEntry; activeStorageId?: string | undefined }) {
+  const posterSrc = tmdbImageUrl(entry.posterPath, "w342");
   // Completeness and "still airing" are orthogonal: a 缺集 title whose latest
   // season is still releasing shows BOTH ⚠️有缺集 and 追更中 (斗破苍穹), so the
   // blue/indigo "在更" signal isn't swallowed by the warning (parity with 达顿牧场).
@@ -311,9 +314,9 @@ function PosterCard({ entry, activeStorageId }: { entry: LibraryWallEntry; activ
   return (
     <Link className="wall-card" href={showHref(entry.tmdbId, "library", activeStorageId, entry.type)}>
       <span className="wall-poster">
-        {entry.posterPath ? (
+        {posterSrc ? (
           // eslint-disable-next-line @next/next/no-img-element
-          <img src={`https://image.tmdb.org/t/p/w342${entry.posterPath}`} alt="" loading="lazy" />
+          <img src={posterSrc} alt="" loading="lazy" />
         ) : (
           <span className="poster-fallback">{entry.title.slice(0, 4)}</span>
         )}

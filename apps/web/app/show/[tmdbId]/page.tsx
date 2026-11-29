@@ -30,6 +30,7 @@ import { AgentMemoryNotes } from "../../../components/agent-memory-panel";
 import { LocalSubtitlesPanel } from "../../../components/local-subtitles-panel";
 import { UserMessageThread } from "../../../components/user-message-thread";
 import { isDemoMode } from "../../../lib/demo-mode";
+import { tmdbImageUrl } from "../../../lib/tmdb-image-url";
 import type { DemoAcquisitionEntry } from "../../../lib/demo-session";
 import {
   getDetailView,
@@ -226,20 +227,20 @@ function TvHub({
     <section className="title-hub title-hub-immersive">
       {/* Backdrop clipped to hub-hero only — seasons stay on plain page bg. */}
       <div className="hub-hero">
-        {view.backdropPath ? (
+        {tmdbImageUrl(view.backdropPath, "w1280") ? (
           <div
             className="hub-backdrop"
-            style={{ backgroundImage: `url(https://image.tmdb.org/t/p/w1280${view.backdropPath})` }}
+            style={{ backgroundImage: `url(${tmdbImageUrl(view.backdropPath, "w1280")})` }}
             aria-hidden
           />
         ) : null}
         <BackLink label={backLabel} fallbackHref={backHref} />
       <header className="hub-header">
         <div className="hub-poster">
-          {view.posterPath ? (
+          {tmdbImageUrl(view.posterPath, "w342") ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img
-              src={`https://image.tmdb.org/t/p/w342${view.posterPath}`}
+              src={tmdbImageUrl(view.posterPath, "w342")!}
               alt={`${view.title} 海报`}
             />
           ) : (
@@ -398,19 +399,19 @@ function MovieHub({
       <section className="title-hub title-hub-immersive">
         {/* Backdrop lives inside hub-hero only — must NOT cover synopsis body. */}
         <div className="hub-hero">
-          {view.backdropPath ? (
+          {tmdbImageUrl(view.backdropPath, "w1280") ? (
             <div
               className="hub-backdrop"
-              style={{ backgroundImage: `url(https://image.tmdb.org/t/p/w1280${view.backdropPath})` }}
+              style={{ backgroundImage: `url(${tmdbImageUrl(view.backdropPath, "w1280")})` }}
               aria-hidden
             />
           ) : null}
           <BackLink label={backLabel} fallbackHref={backHref} />
           <header className="hub-header">
             <div className="hub-poster">
-              {view.posterPath ? (
+              {tmdbImageUrl(view.posterPath, "w342") ? (
                 // eslint-disable-next-line @next/next/no-img-element
-                <img src={`https://image.tmdb.org/t/p/w342${view.posterPath}`} alt={`${view.title} 海报`} />
+                <img src={tmdbImageUrl(view.posterPath, "w342")!} alt={`${view.title} 海报`} />
               ) : (
                 <span className="poster-fallback">{view.title.slice(0, 4)}</span>
               )}

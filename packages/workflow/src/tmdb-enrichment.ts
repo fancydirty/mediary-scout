@@ -17,9 +17,10 @@ import type {
 import type { WorkflowRepository } from "./repository.js";
 import { TmdbNotFoundError, type TmdbMetadataProvider } from "./tmdb-provider.js";
 
-export const TMDB_MOVIE_ENRICHMENT_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
-export const TMDB_ENDED_TV_ENRICHMENT_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
-export const TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+export const TMDB_MOVIE_ENRICHMENT_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days (movies are effectively static)
+export const TMDB_ENDED_TV_ENRICHMENT_TTL_MS = 60 * 24 * 60 * 60 * 1000; // 60 days (ended TV & completed seasons)
+export const TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS = 3 * 24 * 60 * 60 * 1000; // 72 hours (actively airing shows)
+export const TMDB_SEASON_SETTLED_AIR_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days after last aired episode
 export const TMDB_ENRICHMENT_ERROR_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
 export const TMDB_ENRICHMENT_NOT_FOUND_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const DEFAULT_ON_DEMAND_ENRICHMENT_TIMEOUT_MS = 2_500;
@@ -31,6 +32,8 @@ export interface TmdbEnrichmentTarget {
   tmdbId: number;
   /** 0 for title-level details + credits; >= 1 for season details + per-episode metadata. */
   seasonNumber: number;
+  /** Optional hint that a TV season is completed or its parent series has ended/canceled. */
+  seasonSettled?: boolean;
 }
 
 export function tmdbKindForMediaType(mediaType: MediaType): TmdbEnrichmentKind {
@@ -41,10 +44,44 @@ export function tmdbEnrichmentCacheKey(target: TmdbEnrichmentTarget): string {
   return `${target.tmdbKind}:${Math.trunc(target.tmdbId)}:${Math.trunc(target.seasonNumber)}`;
 }
 
+export function isTmdbSeriesStatusEnded(rawStatus: string | undefined): boolean {
+  const status = (rawStatus ?? "").trim().toLowerCase();
+  return status === "ended" || status === "canceled";
+}
+
+function isSeasonRecordSettled(record: TmdbEnrichmentRecord | TmdbEnrichmentMeta, nowMs: number): boolean {
+  if (record.tmdbKind !== "tv" || record.seasonNumber <= 0) return false;
+  if (!("seasonData" in record) || !record.seasonData) return false;
+  const { episodes, airDate } = record.seasonData;
+  if (episodes.length > 0) {
+    let latestAirMs = 0;
+    for (const ep of episodes) {
+      if (!ep.airDate) return false;
+      const ms = Date.parse(ep.airDate);
+      if (!Number.isFinite(ms) || ms > nowMs) return false;
+      if (ms > latestAirMs) latestAirMs = ms;
+    }
+    return latestAirMs > 0 && nowMs - latestAirMs >= TMDB_SEASON_SETTLED_AIR_AGE_MS;
+  }
+  if (airDate) {
+    const ms = Date.parse(airDate);
+    if (Number.isFinite(ms) && nowMs - ms >= 180 * 24 * 60 * 60 * 1000) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface TmdbEnrichmentFreshnessOptions {
+  /** True when the tracked season is completed or its parent series has ended/canceled. */
+  seasonSettled?: boolean;
+}
+
 /** True when a persisted enrichment record (or lightweight freshness projection) is still fresh under its TTL policy. */
 export function isTmdbEnrichmentFresh(
   record: TmdbEnrichmentRecord | TmdbEnrichmentMeta,
   nowMs: number = Date.now(),
+  options?: TmdbEnrichmentFreshnessOptions,
 ): boolean {
   const fetchedMs = Date.parse(record.fetchedAt);
   if (!Number.isFinite(fetchedMs)) return false;
@@ -56,12 +93,11 @@ export function isTmdbEnrichmentFresh(
   if (record.seasonNumber === 0) {
     const rawStatus =
       "titleData" in record && record.titleData ? record.titleData.status : "status" in record ? record.status : undefined;
-    const status = (rawStatus ?? "").toLowerCase();
-    const isEnded = status === "ended" || status === "canceled";
-    const ttl = isEnded ? TMDB_ENDED_TV_ENRICHMENT_TTL_MS : TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS;
+    const ttl = isTmdbSeriesStatusEnded(rawStatus) ? TMDB_ENDED_TV_ENRICHMENT_TTL_MS : TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS;
     return ageMs < ttl;
   }
-  return ageMs < TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS;
+  const settled = Boolean(options?.seasonSettled) || isSeasonRecordSettled(record, nowMs);
+  return ageMs < (settled ? TMDB_ENDED_TV_ENRICHMENT_TTL_MS : TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS);
 }
 
 /** Map TMDB TV series status string to Emby's canonical `Status` enum ("Continuing" | "Ended"). */
@@ -138,7 +174,14 @@ export class TmdbEnrichmentCoordinator {
     }
 
     const existing = await repository.getTmdbEnrichment(normalized).catch(() => null);
-    if (existing && isTmdbEnrichmentFresh(existing, nowMs)) {
+    if (
+      existing &&
+      isTmdbEnrichmentFresh(
+        existing,
+        nowMs,
+        target.seasonSettled !== undefined ? { seasonSettled: target.seasonSettled } : undefined,
+      )
+    ) {
       return existing;
     }
 
@@ -295,11 +338,25 @@ export async function warmLibraryTmdbEnrichment(input: {
     titleKeys.set(`${t.tmdbKind}:${t.tmdbId}`, { tmdbKind: t.tmdbKind, tmdbId: t.tmdbId });
   };
 
+  // Track whether every tracked copy of a TV season is already marked completed so
+  // finished seasons share the 60-day TTL instead of re-fetching every 72 hours.
+  const seasonHasActiveState = new Set<string>();
+  const seasonHasAnyState = new Set<string>();
   for (const st of states) {
     const tmdbKind = tmdbKindForMediaType(st.title.type);
     addTarget({ tmdbKind, tmdbId: st.title.tmdbId, seasonNumber: 0 });
     if (tmdbKind === "tv" && st.season.seasonNumber > 0) {
-      addTarget({ tmdbKind: "tv", tmdbId: st.title.tmdbId, seasonNumber: st.season.seasonNumber });
+      const seasonTarget: TmdbEnrichmentTarget = {
+        tmdbKind: "tv",
+        tmdbId: st.title.tmdbId,
+        seasonNumber: st.season.seasonNumber,
+      };
+      addTarget(seasonTarget);
+      const sKey = tmdbEnrichmentCacheKey(seasonTarget);
+      seasonHasAnyState.add(sKey);
+      if (st.season.status !== "completed") {
+        seasonHasActiveState.add(sKey);
+      }
     }
   }
 
@@ -332,11 +389,20 @@ export async function warmLibraryTmdbEnrichment(input: {
   const stale: TmdbEnrichmentTarget[] = [];
   for (const target of targets) {
     if (coordinator.isInCooldown(target, nowMs)) continue;
-    const existing = cachedByKey.get(tmdbEnrichmentCacheKey(target));
+    const key = tmdbEnrichmentCacheKey(target);
+    const existing = cachedByKey.get(key);
+    let seasonSettled = false;
+    if (target.tmdbKind === "tv" && target.seasonNumber > 0) {
+      const parentMeta = cachedByKey.get(`tv:${Math.trunc(target.tmdbId)}:0`);
+      const parentEnded = isTmdbSeriesStatusEnded(parentMeta?.status);
+      const allTrackedCompleted = seasonHasAnyState.has(key) && !seasonHasActiveState.has(key);
+      seasonSettled = parentEnded || allTrackedCompleted;
+    }
+    const targetWithHint: TmdbEnrichmentTarget = seasonSettled ? { ...target, seasonSettled: true } : target;
     if (!existing) {
-      missing.push(target);
-    } else if (!isTmdbEnrichmentFresh(existing, nowMs)) {
-      stale.push(target);
+      missing.push(targetWithHint);
+    } else if (!isTmdbEnrichmentFresh(existing, nowMs, seasonSettled ? { seasonSettled: true } : undefined)) {
+      stale.push(targetWithHint);
     }
   }
 
