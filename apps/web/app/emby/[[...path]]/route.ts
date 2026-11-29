@@ -247,30 +247,54 @@ async function dispatch(
         });
       case "redirect":
         if (result.tmdbImage && !isDemoMode()) {
-          const cachedImg = await getLocalTmdbImageCache().getOrFetch(
-            result.tmdbImage.size,
-            result.tmdbImage.fileName,
-          );
-          if (cachedImg.kind === "ok") {
-            const isHead = request.method.toUpperCase() === "HEAD";
-            return new Response(isHead ? null : new Uint8Array(cachedImg.data), {
-              status: 200,
-              headers: mergeHeaders(corsHeaders, {
-                "Content-Type": cachedImg.contentType,
-                "Content-Length": String(cachedImg.data.byteLength),
-                "Cache-Control": "public, max-age=31536000, immutable",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "sandbox",
-                "X-Image-Cache":
-                  cachedImg.source === "disk" ? "DISK-HIT" : `${cachedImg.source.toUpperCase()}-MISS`,
-              }),
-            });
-          }
-          if (cachedImg.kind === "not_found") {
-            return new Response(null, {
-              status: 404,
-              headers: mergeHeaders(corsHeaders, { "Cache-Control": "no-store" }),
-            });
+          const isHead = request.method.toUpperCase() === "HEAD";
+          const imgCache = getLocalTmdbImageCache();
+          if (isHead) {
+            const head = await imgCache.headMeta(result.tmdbImage.size, result.tmdbImage.fileName);
+            if (head.kind === "ok") {
+              return new Response(null, {
+                status: 200,
+                headers: mergeHeaders(corsHeaders, {
+                  "Content-Type": head.contentType,
+                  ...(head.contentLength !== null ? { "Content-Length": String(head.contentLength) } : {}),
+                  "Cache-Control": "public, max-age=31536000, immutable",
+                  "X-Content-Type-Options": "nosniff",
+                  "Content-Security-Policy": "sandbox",
+                  "X-Image-Cache": head.source === "disk" ? "DISK-HIT" : `${head.source.toUpperCase()}-HEAD`,
+                }),
+              });
+            }
+            if (head.kind === "not_found") {
+              return new Response(null, {
+                status: 404,
+                headers: mergeHeaders(corsHeaders, { "Cache-Control": "no-store" }),
+              });
+            }
+          } else {
+            const cachedImg = await imgCache.getOrFetch(
+              result.tmdbImage.size,
+              result.tmdbImage.fileName,
+            );
+            if (cachedImg.kind === "ok") {
+              return new Response(new Uint8Array(cachedImg.data), {
+                status: 200,
+                headers: mergeHeaders(corsHeaders, {
+                  "Content-Type": cachedImg.contentType,
+                  "Content-Length": String(cachedImg.data.byteLength),
+                  "Cache-Control": "public, max-age=31536000, immutable",
+                  "X-Content-Type-Options": "nosniff",
+                  "Content-Security-Policy": "sandbox",
+                  "X-Image-Cache":
+                    cachedImg.source === "disk" ? "DISK-HIT" : `${cachedImg.source.toUpperCase()}-MISS`,
+                }),
+              });
+            }
+            if (cachedImg.kind === "not_found") {
+              return new Response(null, {
+                status: 404,
+                headers: mergeHeaders(corsHeaders, { "Cache-Control": "no-store" }),
+              });
+            }
           }
           // Fall back gracefully to 302 redirect if local upstream fetch failed transiently.
         }

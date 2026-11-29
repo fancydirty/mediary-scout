@@ -546,48 +546,49 @@ export class VirtualEmbyCatalogCache {
     allowProxyStreams: boolean,
     loader: () => Promise<AccountCatalog>,
     nowMs: number = Date.now(),
-    retryAttempt = 0,
   ): Promise<AccountCatalog> {
     const key = this.keyFor(accountId, allowProxyStreams);
-    const cached = this.entries.get(key);
-    if (cached && nowMs < cached.expiresAtMs && cached.version === this.currentVersion(accountId)) {
-      return cached.catalog;
-    }
-    const running = this.inFlight.get(key);
-    if (running) {
-      const catalog = await running.promise;
-      if (this.currentVersion(accountId) !== running.version && retryAttempt < 1) {
-        // An account write invalidated this in-flight load while we were waiting; reload once
-        // so callers never observe a stale pre-write catalog after an intervening mutation.
-        return this.getOrLoad(accountId, allowProxyStreams, loader, nowMs, retryAttempt + 1);
+    const maxAttempts = 3;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const cached = this.entries.get(key);
+      if (cached && nowMs < cached.expiresAtMs && cached.version === this.currentVersion(accountId)) {
+        return cached.catalog;
       }
-      return catalog;
-    }
-    const ver = this.currentVersion(accountId);
-    const promise = loader()
-      .then((catalog) => {
-        // Only commit to cache if no write invalidated this account while loading.
-        if (this.currentVersion(accountId) === ver) {
-          if (this.entries.size >= MAX_CATALOG_CACHE_ENTRIES && !this.entries.has(key)) {
-            const oldest = this.entries.keys().next().value;
-            if (oldest !== undefined) this.entries.delete(oldest);
+      const running = this.inFlight.get(key);
+      if (running) {
+        const catalog = await running.promise;
+        if (this.currentVersion(accountId) === running.version) {
+          return catalog;
+        }
+        continue;
+      }
+      const ver = this.currentVersion(accountId);
+      const promise = loader()
+        .then((catalog) => {
+          // Only commit to cache if no write invalidated this account while loading.
+          if (this.currentVersion(accountId) === ver) {
+            if (this.entries.size >= MAX_CATALOG_CACHE_ENTRIES && !this.entries.has(key)) {
+              const oldest = this.entries.keys().next().value;
+              if (oldest !== undefined) this.entries.delete(oldest);
+            }
+            this.entries.set(key, { catalog, expiresAtMs: nowMs + this.ttlMs, version: ver });
           }
-          this.entries.set(key, { catalog, expiresAtMs: nowMs + this.ttlMs, version: ver });
-        }
+          return catalog;
+        })
+        .finally(() => {
+          const cur = this.inFlight.get(key);
+          if (cur && cur.promise === promise) {
+            this.inFlight.delete(key);
+          }
+        });
+      this.inFlight.set(key, { promise, version: ver });
+      const catalog = await promise;
+      if (this.currentVersion(accountId) === ver) {
         return catalog;
-      })
-      .finally(() => {
-        const cur = this.inFlight.get(key);
-        if (cur && cur.promise === promise) {
-          this.inFlight.delete(key);
-        }
-      });
-    this.inFlight.set(key, { promise, version: ver });
-    const catalog = await promise;
-    if (this.currentVersion(accountId) !== ver && retryAttempt < 1) {
-      return this.getOrLoad(accountId, allowProxyStreams, loader, nowMs, retryAttempt + 1);
+      }
     }
-    return catalog;
+    // Under continuous concurrent writes, bypass the cache with one final fresh read.
+    return loader();
   }
 }
 

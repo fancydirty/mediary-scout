@@ -198,5 +198,24 @@ describe("LocalTmdbImageCache", () => {
     expect((await cache2.getOrFetch("w342", "flaky_proxy.jpg")).kind).toBe("upstream_error");
     const recovered = await cache2.getOrFetch("w342", "flaky_proxy.jpg");
     expect(recovered.kind).toBe("ok");
+
+    // headMeta uses HTTP HEAD on cold misses without writing to disk, and serves disk metadata once cached.
+    const headMethods: string[] = [];
+    const headFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      headMethods.push(init?.method ?? "GET");
+      if (init?.method === "HEAD") {
+        return new Response(null, { status: 200, headers: { "Content-Type": "image/jpeg", "Content-Length": "13" } });
+      }
+      return new Response(new Uint8Array(JPEG_BYTES), { status: 200, headers: { "Content-Type": "image/jpeg" } });
+    }) as unknown as typeof fetch;
+    const headDir = await makeTempDir();
+    const headCache = new LocalTmdbImageCache({ rootDir: headDir, fetchFn: headFetch });
+    const coldHead = await headCache.headMeta("w342", "probe.jpg");
+    expect(coldHead).toEqual({ kind: "ok", contentType: "image/jpeg", contentLength: 13, source: "direct" });
+    expect(headMethods).toEqual(["HEAD"]);
+    await headCache.getOrFetch("w342", "probe.jpg");
+    const warmHead = await headCache.headMeta("w342", "probe.jpg");
+    expect(warmHead).toEqual({ kind: "ok", contentType: "image/jpeg", contentLength: JPEG_BYTES.byteLength, source: "disk" });
+    expect(headMethods).toEqual(["HEAD", "GET"]);
   });
 });

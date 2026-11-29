@@ -35,6 +35,28 @@ async function handle(
   }
 
   const cache = getLocalTmdbImageCache();
+  const isHead = request.method.toUpperCase() === "HEAD";
+  if (isHead) {
+    const head = await cache.headMeta(size, file);
+    if (head.kind === "invalid" || head.kind === "not_found") {
+      return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
+    }
+    if (head.kind === "upstream_error") {
+      return new Response(null, { status: 502, headers: { "Cache-Control": "no-store" } });
+    }
+    return new Response(null, {
+      status: 200,
+      headers: {
+        "Content-Type": head.contentType,
+        ...(head.contentLength !== null ? { "Content-Length": String(head.contentLength) } : {}),
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox",
+        "X-Image-Cache": head.source === "disk" ? "DISK-HIT" : `${head.source.toUpperCase()}-HEAD`,
+      },
+    });
+  }
+
   const result = await cache.getOrFetch(size, file);
   if (result.kind === "invalid" || result.kind === "not_found") {
     return new Response("Not Found", {
@@ -49,8 +71,7 @@ async function handle(
     });
   }
 
-  const isHead = request.method.toUpperCase() === "HEAD";
-  return new Response(isHead ? null : new Uint8Array(result.data), {
+  return new Response(new Uint8Array(result.data), {
     status: 200,
     headers: {
       "Content-Type": result.contentType,

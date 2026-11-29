@@ -14,7 +14,7 @@
  *  - Atomic temp-file writes, single-flight coalescing, and bounded LRU eviction.
  */
 import { randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, rename, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, rename, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export const ALLOWED_TMDB_IMAGE_SIZES = ["w154", "w185", "w342", "w500", "w1280"] as const;
@@ -43,6 +43,17 @@ export type LocalTmdbImageResult =
       kind: "ok";
       data: Buffer;
       contentType: "image/jpeg" | "image/png" | "image/webp";
+      source: "disk" | "direct" | "proxy" | "explicit";
+    }
+  | { kind: "invalid" }
+  | { kind: "not_found" }
+  | { kind: "upstream_error" };
+
+export type LocalTmdbImageHeadResult =
+  | {
+      kind: "ok";
+      contentType: string;
+      contentLength: number | null;
       source: "disk" | "direct" | "proxy" | "explicit";
     }
   | { kind: "invalid" }
@@ -259,17 +270,39 @@ export class LocalTmdbImageCache {
   }
 
   private async readFromDisk(filePath: string, nowMs: number): Promise<LocalTmdbImageResult | null> {
+    let fh: Awaited<ReturnType<typeof open>> | null = null;
     try {
-      const fileStat = await stat(/*turbopackIgnore: true*/ filePath);
+      fh = await open(/*turbopackIgnore: true*/ filePath, "r");
+      const fileStat = await fh.stat();
       if (!fileStat.isFile() || fileStat.size === 0 || fileStat.size > MAX_CACHED_IMAGE_BYTES) {
+        await fh.close().catch(() => undefined);
+        fh = null;
         await unlink(/*turbopackIgnore: true*/ filePath).catch(() => undefined);
         return null;
       }
-      const data = await readFile(/*turbopackIgnore: true*/ filePath);
-      if (data.byteLength === 0 || data.byteLength > MAX_CACHED_IMAGE_BYTES) {
-        await unlink(/*turbopackIgnore: true*/ filePath).catch(() => undefined);
-        return null;
+      // Bounded read against the already-open file descriptor (eliminates stat→readFile TOCTOU).
+      const buf = Buffer.allocUnsafe(fileStat.size);
+      let offset = 0;
+      while (offset < buf.length) {
+        const { bytesRead } = await fh.read(buf, offset, buf.length - offset, offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
       }
+      const data = offset === buf.length ? buf : buf.subarray(0, offset);
+      // Verify file did not grow past MAX_CACHED_IMAGE_BYTES while reading.
+      if (offset === MAX_CACHED_IMAGE_BYTES) {
+        const extra = Buffer.allocUnsafe(1);
+        const { bytesRead } = await fh.read(extra, 0, 1, offset);
+        if (bytesRead > 0) {
+          await fh.close().catch(() => undefined);
+          fh = null;
+          await unlink(/*turbopackIgnore: true*/ filePath).catch(() => undefined);
+          return null;
+        }
+      }
+      await fh.close().catch(() => undefined);
+      fh = null;
+
       const contentType = detectImageContentType(data);
       if (!contentType) {
         await unlink(/*turbopackIgnore: true*/ filePath).catch(() => undefined);
@@ -282,8 +315,102 @@ export class LocalTmdbImageCache {
       }
       return { kind: "ok", data, contentType, source: "disk" };
     } catch {
+      if (fh) await fh.close().catch(() => undefined);
       return null;
     }
+  }
+
+  private async headFromDisk(filePath: string): Promise<LocalTmdbImageHeadResult | null> {
+    let fh: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      fh = await open(/*turbopackIgnore: true*/ filePath, "r");
+      const fileStat = await fh.stat();
+      if (!fileStat.isFile() || fileStat.size === 0 || fileStat.size > MAX_CACHED_IMAGE_BYTES) {
+        await fh.close().catch(() => undefined);
+        fh = null;
+        return null;
+      }
+      const header = Buffer.allocUnsafe(Math.min(16, fileStat.size));
+      const { bytesRead } = await fh.read(header, 0, header.length, 0);
+      await fh.close().catch(() => undefined);
+      fh = null;
+      const contentType = detectImageContentType(header.subarray(0, bytesRead));
+      if (!contentType) return null;
+      return { kind: "ok", contentType, contentLength: fileStat.size, source: "disk" };
+    } catch {
+      if (fh) await fh.close().catch(() => undefined);
+      return null;
+    }
+  }
+
+  private async headFromUrl(
+    url: string,
+    timeoutMs: number,
+  ): Promise<{ kind: "ok"; contentType: string; contentLength: number | null } | { kind: "not_found" } | { kind: "failed" }> {
+    try {
+      const response = await this.fetchFn(url, {
+        method: "HEAD",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      await response.body?.cancel().catch(() => undefined);
+      if (response.status === 404) return { kind: "not_found" };
+      if (!response.ok) return { kind: "failed" };
+      const ct = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+      if (ct !== "image/jpeg" && ct !== "image/png" && ct !== "image/webp") {
+        return { kind: "failed" };
+      }
+      const rawLen = Number(response.headers.get("content-length") ?? "");
+      const contentLength =
+        Number.isFinite(rawLen) && rawLen > 0 && rawLen <= MAX_CACHED_IMAGE_BYTES ? Math.trunc(rawLen) : null;
+      return { kind: "ok", contentType: ct, contentLength };
+    } catch {
+      return { kind: "failed" };
+    }
+  }
+
+  /** Metadata-only probe for HTTP HEAD requests: serves from local disk metadata if cached,
+   *  or issues a lightweight upstream HEAD without downloading or caching full image bytes. */
+  async headMeta(size: string, fileName: string): Promise<LocalTmdbImageHeadResult> {
+    if (!isAllowedTmdbImageSize(size) || !isSafeTmdbImageFileName(fileName)) {
+      return { kind: "invalid" };
+    }
+    const nowMs = this.now();
+    const filePath = this.resolveSafePath(size, fileName);
+    const diskHit = await this.headFromDisk(filePath);
+    if (diskHit) return diskHit;
+
+    const key = `${size}/${fileName}`;
+    const nfUntil = this.notFoundUntil.get(key);
+    if (nfUntil !== undefined && nowMs < nfUntil) {
+      return { kind: "not_found" };
+    }
+
+    if (this.explicitImageBaseUrl) {
+      const res = await this.headFromUrl(`${this.explicitImageBaseUrl}/${size}/${fileName}`, this.proxyTimeoutMs);
+      if (res.kind === "ok") return { ...res, source: "explicit" };
+      return res.kind === "not_found" ? { kind: "not_found" } : { kind: "upstream_error" };
+    }
+
+    let directConfirmedNotFound = false;
+    let directAttempted = false;
+    if (nowMs >= this.directCooldownUntilMs) {
+      directAttempted = true;
+      const directRes = await this.headFromUrl(`${TMDB_DIRECT_IMAGE_BASE_URL}/${size}/${fileName}`, this.directTimeoutMs);
+      if (directRes.kind === "ok") return { ...directRes, source: "direct" };
+      if (directRes.kind === "not_found") {
+        directConfirmedNotFound = true;
+      } else {
+        this.directCooldownUntilMs = this.now() + this.directCooldownMs;
+      }
+    }
+
+    const proxySize = mapSizeForTmdbProxy(size);
+    const proxyRes = await this.headFromUrl(`${this.proxyBaseOrigin}/img/t/p/${proxySize}/${fileName}`, this.proxyTimeoutMs);
+    if (proxyRes.kind === "ok") return { ...proxyRes, source: "proxy" };
+    if (proxyRes.kind === "not_found" && (directConfirmedNotFound || !directAttempted)) {
+      return { kind: "not_found" };
+    }
+    return { kind: "upstream_error" };
   }
 
   private async persistToDisk(filePath: string, data: Buffer): Promise<void> {
@@ -432,12 +559,14 @@ export class LocalTmdbImageCache {
           return { kind: "ok", data: proxyRes.data, contentType: proxyRes.contentType, source: "proxy" };
         }
         if (proxyRes.kind === "not_found") {
-          // Only negative-cache 404 when confirmed by both channels (or when direct was skipped
-          // due to active GFW cooldown); if direct failed transiently, avoid pinning an uncorroborated 404.
+          // Only treat as authoritative 404 when corroborated by both channels (or when direct
+          // was skipped due to active GFW cooldown); a direct transient failure + proxy 404
+          // surfaces as upstream_error so transient reachability issues don't turn into false 404s.
           if (directConfirmedNotFound || !directAttempted) {
             this.recordNotFound(key, this.now());
+            return { kind: "not_found" };
           }
-          return { kind: "not_found" };
+          return { kind: "upstream_error" };
         }
         return { kind: "upstream_error" };
       } finally {

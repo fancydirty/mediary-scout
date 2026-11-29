@@ -430,15 +430,17 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
         const remainingSec =
           cached === null
             ? 3600
-            : Math.min(MAX_JSON_EDGE_TTL_SECONDS, Math.max(60, Math.floor((cached.freshUntil - currentNow) / 1000)));
-        const edgeRes = new Response(body, {
-          status: 200,
-          headers: {
-            "Content-Type": "application/json;charset=utf-8",
-            "Cache-Control": `public, max-age=${remainingSec}`,
-          },
-        });
-        scheduleBg(deps.waitUntil, deps.edgeCache.put(jsonEdgeKey, edgeRes));
+            : Math.min(MAX_JSON_EDGE_TTL_SECONDS, Math.floor((cached.freshUntil - currentNow) / 1000));
+        if (remainingSec >= 1) {
+          const edgeRes = new Response(body, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json;charset=utf-8",
+              "Cache-Control": `public, max-age=${remainingSec}`,
+            },
+          });
+          scheduleBg(deps.waitUntil, deps.edgeCache.put(jsonEdgeKey, edgeRes));
+        }
       }
       return new Response(body, {
         status: 200,
