@@ -240,7 +240,7 @@ function makeReq(
 }
 
 function statusOf(res: Awaited<ReturnType<typeof handleVirtualEmbyRequest>>): number {
-  return res.kind === "proxy" ? 200 : res.status;
+  return res.kind === "proxy" || res.kind === "subtitle-proxy" ? 200 : res.status;
 }
 
 describe("Virtual Emby Server", () => {

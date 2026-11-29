@@ -19,8 +19,10 @@ import {
 } from "../../../lib/workflow-runtime";
 import {
   getDownloadLinkCache,
+  listCachedDriveDirectoryTree,
   resolveCachedDriveDownloadLink,
   streamProxiedDownload,
+  streamProxiedSubtitle,
 } from "../../../lib/virtual-emby-proxy";
 
 const MAX_REQUEST_BODY_BYTES = 64 * 1024;
@@ -195,6 +197,8 @@ async function dispatch(
         repository,
         resolveDownloadLink: (input) =>
           resolveCachedDriveDownloadLink({ ...input, cache, signal: request.signal }),
+        listDirectoryTree: (input) =>
+          listCachedDriveDirectoryTree({ ...input, signal: request.signal }),
         loginThrottle: embyLoginThrottle,
         tmdbImageBaseUrl,
         allowProxyStreams,
@@ -278,6 +282,40 @@ async function dispatch(
             continue;
           }
           return new Response("Upstream media stream unavailable", {
+            status: 502,
+            headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
+          });
+        }
+      }
+      case "subtitle-proxy": {
+        try {
+          return await streamProxiedSubtitle({
+            method: request.method,
+            signal: request.signal,
+            link: result.link,
+            storageId: result.storage.id,
+            fileId: result.fileId,
+            fileName: result.fileName,
+            isText: result.isText,
+            contentType: result.contentType,
+            cache,
+            corsHeaders,
+            resolveFreshLink: (signal) =>
+              resolveCachedDriveDownloadLink({
+                storage: result.storage,
+                fileId: result.fileId,
+                cache,
+                signal,
+              }),
+          });
+        } catch (error) {
+          if (isDriveFileNotFoundError(error)) {
+            return new Response("External subtitle file no longer exists on drive", {
+              status: 404,
+              headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
+            });
+          }
+          return new Response("Upstream subtitle stream unavailable", {
             status: 502,
             headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
           });

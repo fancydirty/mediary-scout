@@ -1,0 +1,544 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_ACCOUNT_ID,
+  DriveDirectoryTreeCache,
+  DriveFileNotFoundError,
+  InMemoryWorkflowRepository,
+  discoverCopyDirectoryMetadata,
+  encodeEmbyMediaSourceId,
+  ensureVirtualEmbyToken,
+  handleVirtualEmbyRequest,
+  parseSubtitleMetadata,
+  setVirtualEmbyEnabled,
+  type PackageTreeFile,
+  type VirtualEmbyRequest,
+} from "../src/index.js";
+
+function makeReq(
+  method: string,
+  path: string,
+  opts?: { token?: string; query?: Record<string, string> },
+): VirtualEmbyRequest {
+  const query = new URLSearchParams(opts?.query ?? {});
+  const headers = new Headers();
+  if (opts?.token) {
+    headers.set("x-emby-token", opts.token);
+  }
+  return {
+    method,
+    pathSegments: path.split("/").filter(Boolean),
+    query,
+    headers,
+    origin: "http://192.168.100.1:3300",
+  };
+}
+
+describe("parseSubtitleMetadata", () => {
+  it("parses Chinese simplified, traditional, bilingual, and foreign tags without false-matching title words", () => {
+    expect(parseSubtitleMetadata("[Nekomoe kissaten][Lycoris Recoil][01][1080p][CHS].zh-Hans.ass")).toMatchObject({
+      language: "chi",
+      title: "简体中文",
+    });
+    expect(parseSubtitleMetadata("Movie.2024.chs&eng.srt")).toMatchObject({
+      language: "chi",
+      title: "简英双语",
+    });
+    expect(parseSubtitleMetadata("[VCB-S][Show][01][JPSC].ass")).toMatchObject({
+      language: "chi",
+      title: "简日双语",
+    });
+    expect(parseSubtitleMetadata("Movie.2024.zh-Hant.ass")).toMatchObject({
+      language: "chi",
+      title: "繁体中文",
+    });
+    expect(parseSubtitleMetadata("Movie.2024.en.forced.srt")).toMatchObject({
+      language: "eng",
+      title: "English",
+      isForced: true,
+    });
+    expect(parseSubtitleMetadata("EN.2024.1080p.srt")).toMatchObject({
+      language: "und",
+      title: "外挂字幕",
+    });
+  });
+});
+
+describe("discoverCopyDirectoryMetadata", () => {
+  it("matches anime episode subtitles by episode code (including numbered titles) and infers real container", () => {
+    const tree: PackageTreeFile[] = [
+      { path: "Lycoris.Recoil.S01E01.1080p.mkv", providerFileId: "vid_1", sizeBytes: 800_000_000 },
+      { path: "Lycoris.Recoil.S01E02.1080p.mkv", providerFileId: "vid_2", sizeBytes: 800_000_000 },
+      {
+        path: "[Nekomoe kissaten][Lycoris Recoil][01][1080p][CHS].zh-Hans.ass",
+        providerFileId: "sub_1_chs",
+        sizeBytes: 92_000,
+      },
+      {
+        path: "[Nekomoe kissaten][Lycoris Recoil][01][1080p][CHT].zh-Hant.ass",
+        providerFileId: "sub_1_cht",
+        sizeBytes: 94_000,
+      },
+      {
+        path: "[Nekomoe kissaten][Lycoris Recoil][02][1080p][CHS].zh-Hans.ass",
+        providerFileId: "sub_2_chs",
+        sizeBytes: 88_000,
+      },
+      {
+        path: "Extras/NCOP01.ass",
+        providerFileId: "sub_ncop",
+        sizeBytes: 20_000,
+      },
+    ];
+
+    const meta = discoverCopyDirectoryMetadata({
+      tree,
+      videoFileId: "vid_1",
+      kind: "episode",
+      seasonNumber: 1,
+      episodeCode: "S01E01",
+    });
+
+    expect(meta.container).toBe("mkv");
+    expect(meta.subtitles.map((s) => s.fileId)).toEqual(["sub_1_chs", "sub_1_cht"]);
+    expect(meta.subtitles[0]).toMatchObject({
+      index: 1,
+      codec: "ass",
+      ext: "ass",
+      language: "chi",
+      displayTitle: "简体中文 (ASS)",
+      isDefault: true,
+    });
+    expect(meta.subtitles[1]).toMatchObject({
+      index: 2,
+      codec: "ass",
+      ext: "ass",
+      language: "chi",
+      displayTitle: "繁体中文 (ASS)",
+      isDefault: false,
+    });
+
+    // Numbered title fallback (e.g. "86 - Eighty Six")
+    const numberedTree: PackageTreeFile[] = [
+      { path: "86.S01E03.mkv", providerFileId: "v86_3", sizeBytes: 700_000_000 },
+      { path: "[Nekomoe][86 - Eighty Six][03][1080p][CHS].ass", providerFileId: "s86_3", sizeBytes: 50_000 },
+      { path: "[Nekomoe][86 - Eighty Six][04][1080p][CHS].ass", providerFileId: "s86_4", sizeBytes: 50_000 },
+    ];
+    const meta86 = discoverCopyDirectoryMetadata({
+      tree: numberedTree,
+      videoFileId: "v86_3",
+      kind: "episode",
+      seasonNumber: 1,
+      episodeCode: "S01E03",
+    });
+    expect(meta86.subtitles.map((s) => s.fileId)).toEqual(["s86_3"]);
+  });
+
+  it("refuses to leak subtitles when videoFileId is not inside the listed directory tree", () => {
+    const meta = discoverCopyDirectoryMetadata({
+      tree: [
+        { path: "OtherMovie.mkv", providerFileId: "other_vid", sizeBytes: 5_000_000_000 },
+        { path: "OtherMovie.zh-Hans.srt", providerFileId: "other_sub", sizeBytes: 50_000 },
+      ],
+      videoFileId: "missing_vid",
+      kind: "movie",
+    });
+    expect(meta).toEqual({ container: null, videoFileName: null, subtitles: [] });
+  });
+
+  it("matches movie subtitles prioritizing exact stem match and skipping trailers/oversized files", () => {
+    const meta = discoverCopyDirectoryMetadata({
+      tree: [
+        { path: "Dune.2021.2160p.mp4", providerFileId: "vid_dune", sizeBytes: 25_000_000_000 },
+        { path: "Dune.2021.2160p.zh-Hans.srt", providerFileId: "sub_stem", sizeBytes: 60_000 },
+        { path: "Subs/Dune.eng.srt", providerFileId: "sub_eng", sizeBytes: 55_000 },
+        { path: "Dune.Trailer.zh-Hans.srt", providerFileId: "sub_trailer", sizeBytes: 5_000 },
+        { path: "huge.sup", providerFileId: "sub_huge", sizeBytes: 30 * 1024 * 1024 },
+      ],
+      videoFileId: "vid_dune",
+      kind: "movie",
+    });
+    expect(meta.container).toBe("mp4");
+    expect(meta.subtitles.map((s) => s.fileId)).toEqual(["sub_stem", "sub_eng"]);
+    expect(meta.subtitles[0]?.codec).toBe("subrip");
+    expect(meta.subtitles[0]?.isDefault).toBe(true);
+  });
+});
+
+describe("DriveDirectoryTreeCache", () => {
+  it("deduplicates concurrent calls, caches positive/negative results, and handles invalidation", async () => {
+    let nowMs = 1_000;
+    const cache = new DriveDirectoryTreeCache({
+      positiveTtlMs: 60_000,
+      negativeTtlMs: 10_000,
+      timeoutMs: 1_000,
+      now: () => nowMs,
+    });
+
+    let calls = 0;
+    const loader = vi.fn(async () => {
+      calls += 1;
+      return [{ path: "ep01.mkv", providerFileId: "f1", sizeBytes: 100 }];
+    });
+
+    const [a, b] = await Promise.all([
+      cache.getOrList("s1", "d1", loader),
+      cache.getOrList("s1", "d1", loader),
+    ]);
+    expect(calls).toBe(1);
+    expect(a).toEqual(b);
+
+    // Hit cache within TTL
+    const c = await cache.getOrList("s1", "d1", loader);
+    expect(calls).toBe(1);
+    expect(c).toEqual(a);
+
+    // Explicit invalidation forces reload
+    cache.invalidateDirectory("s1", "d1");
+    await cache.getOrList("s1", "d1", loader);
+    expect(calls).toBe(2);
+
+    // Errors return null (never throw) and negative-cache briefly
+    let errCalls = 0;
+    const failing = async () => {
+      errCalls += 1;
+      throw new Error("drive busy");
+    };
+    expect(await cache.getOrList("s1", "d_err", failing)).toBeNull();
+    expect(await cache.getOrList("s1", "d_err", failing)).toBeNull();
+    expect(errCalls).toBe(1);
+
+    nowMs += 15_000;
+    expect(await cache.getOrList("s1", "d_err", failing)).toBeNull();
+    expect(errCalls).toBe(2);
+  });
+});
+
+describe("Virtual Emby external subtitle endpoints", () => {
+  async function seedAnimeWithSubtitles() {
+    const repo = new InMemoryWorkflowRepository();
+    await repo.createAccount({
+      id: DEFAULT_ACCOUNT_ID,
+      username: "owner",
+      passwordHash: "",
+      groupId: null,
+      isOwner: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+    await setVirtualEmbyEnabled(repo, true);
+    const token = await ensureVirtualEmbyToken(repo, DEFAULT_ACCOUNT_ID);
+
+    const drive115 = { id: "cs_115" };
+    const driveQuark = { id: "cs_quark" };
+    await repo.upsertConnectedStorage({
+      id: drive115.id,
+      accountId: DEFAULT_ACCOUNT_ID,
+      provider: "pan115",
+      providerUid: "u115",
+      label: "115网盘",
+      payload: { cookie: "UID=1" },
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+    await repo.upsertConnectedStorage({
+      id: driveQuark.id,
+      accountId: DEFAULT_ACCOUNT_ID,
+      provider: "quark",
+      providerUid: "uqk",
+      label: "夸克网盘",
+      payload: { cookie: "__pus=1" },
+      createdAt: "2026-01-02T00:00:00.000Z",
+    });
+
+    await repo.saveWorkflowRunSnapshot({
+      accountId: DEFAULT_ACCOUNT_ID,
+      connectedStorageId: drive115.id,
+      title: {
+        id: "tmdb_tv_154494",
+        tmdbId: 154494,
+        type: "anime",
+        title: "莉可丽丝",
+        originalTitle: "リコリス・リコイル",
+        year: 2022,
+        aliases: [],
+        posterPath: "/lycoris.jpg",
+        backdropPath: "/lycoris-bg.jpg",
+      },
+      season: {
+        id: "tmdb_tv_154494_s1",
+        mediaTitleId: "tmdb_tv_154494",
+        seasonNumber: 1,
+        status: "completed",
+        storageDirectoryId: "dir_lycoris_115",
+        qualityPreference: "1080p",
+        totalEpisodes: 13,
+        latestAiredEpisode: 13,
+        latestAiredSource: "manual",
+      },
+      workflowRun: {
+        id: "r1",
+        kind: "type1_package_init",
+        status: "succeeded",
+        trackedSeasonId: "tmdb_tv_154494_s1",
+        startedAt: "2026-11-29T00:00:00.000Z",
+        finishedAt: "2026-11-29T00:01:00.000Z",
+        auditEvents: [],
+      },
+      episodes: [
+        {
+          trackedSeasonId: "tmdb_tv_154494_s1",
+          episodeCode: "S01E01",
+          title: "Easy does it",
+          airDate: "2022-07-02",
+          airStatus: "aired",
+          obtained: true,
+          metadataStatus: "confirmed",
+          verifiedFileIds: ["vid_ep1_115"],
+        },
+      ],
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+
+    await repo.upsertEpisodeCopies([
+      {
+        trackedSeasonId: "tmdb_tv_154494_s1",
+        episodeCode: "S01E01",
+        storageId: drive115.id,
+        fileIds: ["vid_ep1_115"],
+        sizeBytes: 900_000_000,
+        quality: "1080p",
+        runId: "r1",
+        recordedAt: "2026-11-29T00:00:00.000Z",
+        fileStatus: "present",
+        verifiedAt: "2026-11-29T00:00:00.000Z",
+      },
+    ]);
+
+    // Quark-only movie for remote 403 verification
+    await repo.saveWorkflowRunSnapshot({
+      accountId: DEFAULT_ACCOUNT_ID,
+      connectedStorageId: driveQuark.id,
+      title: {
+        id: "tmdb_movie_888",
+        tmdbId: 888,
+        type: "movie",
+        title: "四渡",
+        originalTitle: "四渡",
+        year: 2026,
+        aliases: [],
+        posterPath: "/sidu.jpg",
+      },
+      season: {
+        id: "tmdb_movie_888_movie",
+        mediaTitleId: "tmdb_movie_888",
+        seasonNumber: 1,
+        status: "completed",
+        storageDirectoryId: "dir_sidu_qk",
+        qualityPreference: "4K",
+        totalEpisodes: 1,
+        latestAiredEpisode: 1,
+        latestAiredSource: "manual",
+      },
+      workflowRun: {
+        id: "r2",
+        kind: "movie_init",
+        status: "succeeded",
+        trackedSeasonId: "tmdb_movie_888_movie",
+        startedAt: "2026-11-29T00:00:00.000Z",
+        finishedAt: "2026-11-29T00:01:00.000Z",
+        auditEvents: [],
+      },
+      episodes: [
+        {
+          trackedSeasonId: "tmdb_movie_888_movie",
+          episodeCode: "S01E01",
+          title: "四渡",
+          airDate: "2026-01-01",
+          airStatus: "aired",
+          obtained: true,
+          metadataStatus: "confirmed",
+          verifiedFileIds: ["vid_sidu_qk"],
+        },
+      ],
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+    await repo.upsertEpisodeCopies([
+      {
+        trackedSeasonId: "tmdb_movie_888_movie",
+        episodeCode: "S01E01",
+        storageId: driveQuark.id,
+        fileIds: ["vid_sidu_qk"],
+        sizeBytes: 20_000_000_000,
+        quality: "4K",
+        runId: "r2",
+        recordedAt: "2026-11-29T00:00:00.000Z",
+        fileStatus: "present",
+        verifiedAt: "2026-11-29T00:00:00.000Z",
+      },
+    ]);
+
+    const trees = new Map<string, PackageTreeFile[]>([
+      [
+        `${drive115.id}::dir_lycoris_115`,
+        [
+          { path: "[Nekomoe][Lycoris][01].mkv", providerFileId: "vid_ep1_115", sizeBytes: 900_000_000 },
+          {
+            path: "[Nekomoe][Lycoris][01][1080p][CHS].zh-Hans.ass",
+            providerFileId: "sub_ep1_chs",
+            sizeBytes: 92_000,
+          },
+        ],
+      ],
+      [
+        `${driveQuark.id}::dir_sidu_qk`,
+        [
+          { path: "SiDu.4K.mkv", providerFileId: "vid_sidu_qk", sizeBytes: 20_000_000_000 },
+          { path: "SiDu.4K.zh-Hans.srt", providerFileId: "sub_sidu_qk", sizeBytes: 50_000 },
+        ],
+      ],
+    ]);
+
+    return { repo, token, drive115, driveQuark, trees };
+  }
+
+  it("exposes external subtitles in PlaybackInfo & single-item DTO, delivers them with item-scoped playback tokens, and isolates errors", async () => {
+    const { repo, token, drive115, driveQuark, trees } = await seedAnimeWithSubtitles();
+    const resolveLink = vi.fn(async ({ fileId }: { fileId: string }) => ({
+      url: `https://cdn.115.example/${fileId}`,
+      headers: { "User-Agent": "115-desktop" },
+      supportsRedirect: true,
+    }));
+    const listDirectoryTree = vi.fn(async ({ storage, directoryId }: { storage: { id: string }; directoryId: string }) => {
+      return trees.get(`${storage.id}::${directoryId}`) ?? null;
+    });
+
+    const ctx = {
+      repository: repo,
+      resolveDownloadLink: resolveLink,
+      listDirectoryTree,
+    };
+
+    // 1. PlaybackInfo returns real Container + External Subtitle stream with scoped playback token
+    const pb = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/ep_an_154494_1_1/PlaybackInfo", { token }),
+      ctx,
+    );
+    expect(pb.kind).toBe("json");
+    expect(pb.kind === "json" && pb.status).toBe(200);
+    const ms =
+      pb.kind === "json"
+        ? (pb.body as { MediaSources: Array<Record<string, unknown>> }).MediaSources[0]!
+        : {};
+    expect(ms["Container"]).toBe("mkv");
+    expect(ms["DefaultSubtitleStreamIndex"]).toBe(1);
+    const streams = ms["MediaStreams"] as Array<Record<string, unknown>>;
+    expect(streams).toHaveLength(1);
+    expect(streams[0]).toMatchObject({
+      Type: "Subtitle",
+      Index: 1,
+      Codec: "ass",
+      Language: "chi",
+      DisplayTitle: "简体中文 (ASS)",
+      IsExternal: true,
+      IsTextSubtitleStream: true,
+      DeliveryMethod: "External",
+      IsDefault: true,
+    });
+    const deliveryUrl = String(streams[0]!["DeliveryUrl"]);
+    expect(deliveryUrl).toContain("/emby/Videos/ep_an_154494_1_1/");
+    expect(deliveryUrl).toContain("/Subtitles/1/0/Stream.ass?api_key=pt_");
+
+    // 2. Single-item GET also carries the external subtitle without breaking list endpoints
+    const single = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items/ep_an_154494_1_1", { token }),
+      ctx,
+    );
+    expect(single.kind).toBe("json");
+    if (single.kind === "json") {
+      expect((single.body as Record<string, unknown>)["HasSubtitles"]).toBe(true);
+      expect((single.body as Record<string, unknown>)["Container"]).toBe("mkv");
+    }
+
+    // 3. Fetching the returned DeliveryUrl with its item-scoped playback token resolves subtitle-proxy
+    const parsed = new URL(`http://local${deliveryUrl}`);
+    const subRes = await handleVirtualEmbyRequest(
+      {
+        method: "GET",
+        pathSegments: parsed.pathname.split("/").filter(Boolean),
+        query: parsed.searchParams,
+        headers: new Headers(),
+      },
+      ctx,
+    );
+    expect(subRes.kind).toBe("subtitle-proxy");
+    if (subRes.kind === "subtitle-proxy") {
+      expect(subRes.fileId).toBe("sub_ep1_chs");
+      expect(subRes.ext).toBe("ass");
+      expect(subRes.contentType).toBe("text/x-ssa; charset=utf-8");
+    }
+    // Also works on the shorter /Subtitles/{index}/Stream.ass form (without /0/)
+    const msId115 = encodeEmbyMediaSourceId(drive115.id, "vid_ep1_115");
+    const shortSubRes = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/ep_an_154494_1_1/${msId115}/Subtitles/1/Stream.ass`, {
+        query: { api_key: parsed.searchParams.get("api_key")! },
+      }),
+      ctx,
+    );
+    expect(shortSubRes.kind).toBe("subtitle-proxy");
+
+    // 4. Scoped token minted for ep_an_154494_1_1 CANNOT access mov_888's subtitle
+    const msIdQuark = encodeEmbyMediaSourceId(driveQuark.id, "vid_sidu_qk");
+    const crossItem = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_888/${msIdQuark}/Subtitles/1/0/Stream.srt`, {
+        query: { api_key: parsed.searchParams.get("api_key")! },
+      }),
+      ctx,
+    );
+    expect(crossItem.kind === "json" && crossItem.status).toBe(401);
+
+    // 5. Remote mode (allowProxyStreams=false) refuses Quark subtitle requests with 403
+    //    while still allowing 115 external subtitle delivery!
+    const remoteQuarkSub = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_888/${msIdQuark}/Subtitles/1/0/Stream.srt`, { token }),
+      { ...ctx, allowProxyStreams: false },
+    );
+    expect(remoteQuarkSub.kind === "json" && remoteQuarkSub.status).toBe(403);
+
+    const remote115Sub = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/ep_an_154494_1_1/${msId115}/Subtitles/1/0/Stream.ass`, { token }),
+      { ...ctx, allowProxyStreams: false },
+    );
+    expect(remote115Sub.kind).toBe("subtitle-proxy");
+
+    // 6. Missing subtitle on drive returns 404; failing listDirectoryTree never breaks PlaybackInfo
+    const deletedSub = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/ep_an_154494_1_1/${msId115}/Subtitles/1/0/Stream.ass`, { token }),
+      {
+        ...ctx,
+        resolveDownloadLink: async () => {
+          throw new DriveFileNotFoundError("pan115", "sub_ep1_chs", "gone");
+        },
+      },
+    );
+    expect(deletedSub.kind === "json" && deletedSub.status).toBe(404);
+
+    const brokenTreePb = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/ep_an_154494_1_1/PlaybackInfo", { token }),
+      {
+        ...ctx,
+        listDirectoryTree: async () => {
+          throw new Error("115 rate limited");
+        },
+      },
+    );
+    expect(brokenTreePb.kind === "json" && brokenTreePb.status).toBe(200);
+    if (brokenTreePb.kind === "json") {
+      const brokenMs = (brokenTreePb.body as { MediaSources: Array<Record<string, unknown>> }).MediaSources[0]!;
+      expect(brokenMs["MediaStreams"]).toEqual([]);
+    }
+  });
+});

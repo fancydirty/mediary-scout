@@ -30,12 +30,18 @@ import {
   type EpisodeCopy,
   type MediaTitle,
   type MediaType,
+  type PackageTreeFile,
   type PlaybackProgress,
 } from "./domain.js";
 import { isDriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
 import { countUnindexedSeasonsFromLoadedData } from "./virtual-emby-backfill.js";
+import {
+  discoverCopyDirectoryMetadata,
+  type CopyDirectoryMetadata,
+  type VirtualEmbySubtitleCodec,
+} from "./virtual-emby-subtitles.js";
 
 export const VIRTUAL_EMBY_SETTING_KEYS = {
   /** Instance-level toggle ("1" = enabled). */
@@ -311,6 +317,14 @@ export interface VirtualEmbyLoginThrottle {
 export interface VirtualEmbyContext {
   repository: WorkflowRepository;
   resolveDownloadLink: (input: VirtualEmbyDownloadResolverInput) => Promise<DriveDownloadLink>;
+  /** Optional cached read-only directory lister for external subtitle and real video container
+   *  discovery on single-item/PlaybackInfo/subtitle-stream routes. Best-effort: null or errors
+   *  leave MediaStreams empty without affecting video playback. */
+  listDirectoryTree?: (input: {
+    storage: ConnectedStorage;
+    directoryId: string;
+    maxDepth?: number;
+  }) => Promise<PackageTreeFile[] | null>;
   tmdbImageBaseUrl?: string;
   now?: () => string;
   loginThrottle?: VirtualEmbyLoginThrottle;
@@ -332,6 +346,17 @@ export type VirtualEmbyResult =
       fileId: string;
       trackedSeasonId: string;
       episodeCode: string;
+    }
+  | {
+      kind: "subtitle-proxy";
+      link: DriveDownloadLink;
+      storage: ConnectedStorage;
+      fileId: string;
+      fileName: string;
+      codec: VirtualEmbySubtitleCodec;
+      ext: string;
+      isText: boolean;
+      contentType: string;
     };
 
 // ── Internal Catalog Model ───────────────────────────────────────────────────
@@ -341,6 +366,7 @@ interface PlayableCopy {
   trackedSeasonId: string;
   episodeCode: string;
   fileId: string;
+  directoryId: string | null;
   sizeBytes: number | null;
   quality: string | null;
   recordedAt: string;
@@ -481,6 +507,83 @@ function parseClientHeader(headers: Headers): { client: string; device: string; 
   };
 }
 
+function resolveDirectoryIdForCopy(
+  seasonStates: readonly TrackedSeasonState[],
+  trackedSeasonId: string,
+  storageId: string,
+): string | null {
+  const exact = seasonStates.find(
+    (st) =>
+      st.season.id === trackedSeasonId &&
+      st.connectedStorageId === storageId &&
+      st.season.storageDirectoryId.trim().length > 0,
+  );
+  if (exact) return exact.season.storageDirectoryId.trim();
+  const sameDrive = seasonStates.find(
+    (st) => st.connectedStorageId === storageId && st.season.storageDirectoryId.trim().length > 0,
+  );
+  if (sameDrive) return sameDrive.season.storageDirectoryId.trim();
+  const sameSeason = seasonStates.find(
+    (st) => st.season.id === trackedSeasonId && st.season.storageDirectoryId.trim().length > 0,
+  );
+  return sameSeason ? sameSeason.season.storageDirectoryId.trim() : null;
+}
+
+async function resolveMetadataForCopies(
+  copies: readonly PlayableCopy[],
+  item: { kind: "movie" } | { kind: "episode"; seasonNumber: number; episodeCode: string },
+  listDirectoryTree?: VirtualEmbyContext["listDirectoryTree"],
+): Promise<Map<string, CopyDirectoryMetadata>> {
+  const out = new Map<string, CopyDirectoryMetadata>();
+  if (!listDirectoryTree || copies.length === 0) return out;
+
+  const uniqueDirs = new Map<string, { storage: ConnectedStorage; directoryId: string }>();
+  for (const copy of copies) {
+    if (copy.storage.status !== "active" || !copy.directoryId) continue;
+    const dirKey = `${copy.storage.id}::${copy.directoryId}`;
+    if (!uniqueDirs.has(dirKey)) {
+      uniqueDirs.set(dirKey, { storage: copy.storage, directoryId: copy.directoryId });
+    }
+  }
+  if (uniqueDirs.size === 0) return out;
+
+  const trees = new Map<string, PackageTreeFile[]>();
+  await Promise.all(
+    [...uniqueDirs.entries()].map(async ([dirKey, target]) => {
+      try {
+        const files = await listDirectoryTree({
+          storage: target.storage,
+          directoryId: target.directoryId,
+          maxDepth: 3,
+        });
+        if (files && files.length > 0) {
+          trees.set(dirKey, files);
+        }
+      } catch {
+        // Best-effort: never block or fail playback metadata if a drive directory listing fails.
+      }
+    }),
+  );
+
+  for (const copy of copies) {
+    if (!copy.directoryId) continue;
+    const tree = trees.get(`${copy.storage.id}::${copy.directoryId}`);
+    if (!tree) continue;
+    const meta = discoverCopyDirectoryMetadata({
+      tree,
+      videoFileId: copy.fileId,
+      kind: item.kind,
+      ...(item.kind === "episode"
+        ? { seasonNumber: item.seasonNumber, episodeCode: item.episodeCode }
+        : {}),
+    });
+    if (meta.container || meta.subtitles.length > 0) {
+      out.set(`${copy.storage.id}::${copy.fileId}`, meta);
+    }
+  }
+  return out;
+}
+
 // ── Catalog Builder ──────────────────────────────────────────────────────────
 
 async function loadAccountCatalog(
@@ -595,6 +698,7 @@ async function loadAccountCatalog(
             trackedSeasonId: seasonIdKey,
             episodeCode,
             fileId,
+            directoryId: resolveDirectoryIdForCopy(seasonStates, seasonIdKey, storage.id),
             sizeBytes: c.sizeBytes,
             quality: c.quality,
             recordedAt: c.recordedAt,
@@ -626,6 +730,7 @@ async function loadAccountCatalog(
           trackedSeasonId: st.season.id,
           episodeCode,
           fileId,
+          directoryId: resolveDirectoryIdForCopy(seasonStates, st.season.id, storage.id),
           sizeBytes: null,
           quality: st.season.qualityPreference || null,
           recordedAt: storage.createdAt,
@@ -968,6 +1073,7 @@ async function loadPlayableCopiesForItem(
         trackedSeasonId: c.trackedSeasonId,
         episodeCode: c.episodeCode,
         fileId,
+        directoryId: resolveDirectoryIdForCopy(matchingStates, c.trackedSeasonId, storage.id),
         sizeBytes: c.sizeBytes,
         quality: c.quality,
         recordedAt: c.recordedAt,
@@ -996,6 +1102,7 @@ async function loadPlayableCopiesForItem(
           trackedSeasonId: st.season.id,
           episodeCode: ep.episodeCode,
           fileId,
+          directoryId: resolveDirectoryIdForCopy(matchingStates, st.season.id, storage.id),
           sizeBytes: null,
           quality: st.season.qualityPreference || null,
           recordedAt: storage.createdAt,
@@ -1052,6 +1159,7 @@ function buildMediaSourceDto(
   masterToken: string,
   durationTicks: number,
   nowMs?: number,
+  directoryMeta?: CopyDirectoryMetadata,
 ): Record<string, unknown> {
   const msId = encodeEmbyMediaSourceId(copy.storage.id, copy.fileId);
   const labelParts = [`[${shortBrandLabel(copy.storage)}]`];
@@ -1060,7 +1168,7 @@ function buildMediaSourceDto(
   const deliveryHint = REDIRECT_PRIORITY_PROVIDERS.has(copy.storage.provider) ? "直链" : "代理";
   labelParts.push(deliveryHint);
   const name = labelParts.join(" · ");
-  // Issue a short-lived, item-scoped playback token so stream URLs in DTOs or player history
+  // Issue a short-lived, item-scoped playback token so stream/subtitle URLs in DTOs or player history
   // cannot be reused to access other items or browse the account's full library.
   const playbackToken = createVirtualEmbyPlaybackToken({
     accountId,
@@ -1069,15 +1177,36 @@ function buildMediaSourceDto(
     ...(nowMs !== undefined ? { nowMs } : {}),
   });
   const streamPath = `/emby/Videos/${itemId}/stream?Static=true&MediaSourceId=${encodeURIComponent(msId)}&api_key=${encodeURIComponent(playbackToken)}`;
-  // Only report Bitrate when real durationTicks is known; omit Container and MediaStreams
-  // rather than fabricating format/codec/dimension metadata so players probe real tracks.
+  // Only report Bitrate when real durationTicks is known and Container when the real filename
+  // was observed in the drive directory; never fabricate codec/resolution tracks.
   const bitrate = computeExactBitrate(copy.sizeBytes, durationTicks);
+  const subtitles = directoryMeta?.subtitles ?? [];
+  const mediaStreams = subtitles.map((sub) => ({
+    Type: "Subtitle",
+    Index: sub.index,
+    Codec: sub.codec,
+    Language: sub.language,
+    Title: sub.title,
+    DisplayTitle: sub.displayTitle,
+    IsDefault: sub.isDefault,
+    IsForced: sub.isForced,
+    IsHearingImpaired: false,
+    IsExternal: true,
+    IsTextSubtitleStream: sub.isText,
+    SupportsExternalStream: true,
+    DeliveryMethod: "External",
+    DeliveryUrl: `/emby/Videos/${itemId}/${encodeURIComponent(msId)}/Subtitles/${sub.index}/0/Stream.${sub.ext}?api_key=${encodeURIComponent(playbackToken)}`,
+    IsExternalUrl: false,
+    Path: sub.fileName,
+  }));
+  const defaultSub = subtitles.find((s) => s.isDefault);
 
   return {
     Protocol: "Http",
     Id: msId,
     Path: streamPath,
     Type: "Default",
+    ...(directoryMeta?.container ? { Container: directoryMeta.container } : {}),
     Size: copy.sizeBytes ?? undefined,
     ...(bitrate !== undefined ? { Bitrate: bitrate } : {}),
     Name: name,
@@ -1091,7 +1220,8 @@ function buildMediaSourceDto(
     RequiresClosing: false,
     SupportsProbing: true,
     DirectStreamUrl: streamPath,
-    MediaStreams: [],
+    ...(defaultSub ? { DefaultSubtitleStreamIndex: defaultSub.index } : {}),
+    MediaStreams: mediaStreams,
     Formats: [],
     RequiredHttpHeaders: {},
     ReadAtNativeFramerate: false,
@@ -1226,9 +1356,27 @@ interface DtoContext {
   nowMs: number;
 }
 
-function buildMovieDto(movie: CatalogMovie, dtoCtx: DtoContext): Record<string, unknown> {
+function buildMovieDto(
+  movie: CatalogMovie,
+  dtoCtx: DtoContext,
+  metadataByCopyKey?: ReadonlyMap<string, CopyDirectoryMetadata>,
+): Record<string, unknown> {
   const durationTicks = movie.progress?.durationTicks ?? 0;
   const images = imageTagsFor(movie.title.posterPath, movie.title.backdropPath);
+  const mediaSources = movie.copies.map((c) =>
+    buildMediaSourceDto(
+      movie.id,
+      c,
+      dtoCtx.accountId,
+      dtoCtx.token,
+      durationTicks,
+      dtoCtx.nowMs,
+      metadataByCopyKey?.get(`${c.storage.id}::${c.fileId}`),
+    ),
+  );
+  const firstMeta = movie.copies[0]
+    ? metadataByCopyKey?.get(`${movie.copies[0].storage.id}::${movie.copies[0].fileId}`)
+    : undefined;
   return {
     Name: movie.title.title,
     OriginalTitle: movie.title.originalTitle || movie.title.title,
@@ -1245,11 +1393,15 @@ function buildMovieDto(movie: CatalogMovie, dtoCtx: DtoContext): Record<string, 
     Overview: movie.title.overview || undefined,
     ProviderIds: { Tmdb: String(movie.tmdbId) },
     RunTimeTicks: durationTicks > 0 ? durationTicks : undefined,
+    ...(firstMeta?.container ? { Container: firstMeta.container } : {}),
+    HasSubtitles: movie.copies.some(
+      (c) => (metadataByCopyKey?.get(`${c.storage.id}::${c.fileId}`)?.subtitles.length ?? 0) > 0,
+    )
+      ? true
+      : undefined,
     CanDownload: true,
     ...images,
-    MediaSources: movie.copies.map((c) =>
-      buildMediaSourceDto(movie.id, c, dtoCtx.accountId, dtoCtx.token, durationTicks, dtoCtx.nowMs),
-    ),
+    MediaSources: mediaSources,
     UserData: buildUserDataDto(movie.progress),
   };
 }
@@ -1310,9 +1462,27 @@ function buildSeasonDto(season: CatalogSeason, serverId: string): Record<string,
   };
 }
 
-function buildEpisodeDto(episode: CatalogEpisode, dtoCtx: DtoContext): Record<string, unknown> {
+function buildEpisodeDto(
+  episode: CatalogEpisode,
+  dtoCtx: DtoContext,
+  metadataByCopyKey?: ReadonlyMap<string, CopyDirectoryMetadata>,
+): Record<string, unknown> {
   const durationTicks = episode.progress?.durationTicks ?? 0;
   const images = imageTagsFor(episode.posterPath, episode.backdropPath);
+  const mediaSources = episode.copies.map((c) =>
+    buildMediaSourceDto(
+      episode.id,
+      c,
+      dtoCtx.accountId,
+      dtoCtx.token,
+      durationTicks,
+      dtoCtx.nowMs,
+      metadataByCopyKey?.get(`${c.storage.id}::${c.fileId}`),
+    ),
+  );
+  const firstMeta = episode.copies[0]
+    ? metadataByCopyKey?.get(`${episode.copies[0].storage.id}::${episode.copies[0].fileId}`)
+    : undefined;
   return {
     Name: episode.name,
     ServerId: dtoCtx.serverId,
@@ -1330,11 +1500,15 @@ function buildEpisodeDto(episode: CatalogEpisode, dtoCtx: DtoContext): Record<st
     PremiereDate: episode.airDate ? `${episode.airDate.slice(0, 10)}T00:00:00.000Z` : undefined,
     DateCreated: episode.recordedAt || undefined,
     RunTimeTicks: durationTicks > 0 ? durationTicks : undefined,
+    ...(firstMeta?.container ? { Container: firstMeta.container } : {}),
+    HasSubtitles: episode.copies.some(
+      (c) => (metadataByCopyKey?.get(`${c.storage.id}::${c.fileId}`)?.subtitles.length ?? 0) > 0,
+    )
+      ? true
+      : undefined,
     CanDownload: true,
     ...images,
-    MediaSources: episode.copies.map((c) =>
-      buildMediaSourceDto(episode.id, c, dtoCtx.accountId, dtoCtx.token, durationTicks, dtoCtx.nowMs),
-    ),
+    MediaSources: mediaSources,
     UserData: buildUserDataDto(episode.progress),
   };
 }
@@ -1474,6 +1648,18 @@ export async function handleVirtualEmbyRequest(
         lower[2]!.startsWith("original."))) ||
       (lower[0] === "items" && lower[2] === "download"));
 
+  const isSubtitleRoute =
+    (method === "GET" || method === "HEAD") &&
+    lower[0] === "videos" &&
+    Boolean(segments[1]) &&
+    Boolean(segments[2]) &&
+    lower[3] === "subtitles" &&
+    Boolean(segments[4]) &&
+    ((lower.length === 6 && (lower[5] === "stream" || lower[5]!.startsWith("stream."))) ||
+      (lower.length === 7 &&
+        /^\d+$/.test(lower[5]!) &&
+        (lower[6] === "stream" || lower[6]!.startsWith("stream."))));
+
   const token = extractEmbyToken(req.headers, req.query);
   if (!token) {
     return {
@@ -1485,10 +1671,10 @@ export async function handleVirtualEmbyRequest(
   }
 
   // Short-lived, item-scoped playback tokens (`pt_...`) are ONLY accepted on the matching
-  // stream/download route; all other endpoints require the account's master Emby token.
+  // stream/download/subtitle route; all other endpoints require the account's master Emby token.
   let account: Account | null = null;
   if (token.startsWith(SCOPED_PLAYBACK_TOKEN_PREFIX)) {
-    if (isStreamRoute && segments[1]) {
+    if ((isStreamRoute || isSubtitleRoute) && segments[1]) {
       account = await verifyVirtualEmbyPlaybackToken({
         repo: ctx.repository,
         token,
@@ -1528,6 +1714,19 @@ export async function handleVirtualEmbyRequest(
       req.excludeCopyKeys,
       allowProxyStreams,
     );
+  }
+
+  // Fast path for external subtitle delivery: authorized against the exact item + MediaSourceId
+  // and bounded to real subtitle files verified inside that copy's cloud drive directory.
+  if (isSubtitleRoute && segments[1] && segments[2] && segments[4]) {
+    return handleSubtitleStream({
+      accountId: account.id,
+      itemId: segments[1],
+      mediaSourceId: segments[2],
+      rawIndex: segments[4],
+      ctx,
+      allowProxyStreams,
+    });
   }
 
   // ── 3. Authenticated System / User / Session endpoints ───────────────────
@@ -1713,6 +1912,20 @@ export async function handleVirtualEmbyRequest(
       (lower[0] === "items" && lower.length === 2 && lower[1] !== "counts"))
   ) {
     const itemId = lower[0] === "users" ? segments[3]! : segments[1]!;
+    const movie = catalog.movieById.get(itemId);
+    if (movie) {
+      const metadata = await resolveMetadataForCopies(movie.copies, { kind: "movie" }, ctx.listDirectoryTree);
+      return { kind: "json", status: 200, body: buildMovieDto(movie, dtoCtx, metadata) };
+    }
+    const episode = catalog.episodeById.get(itemId);
+    if (episode) {
+      const metadata = await resolveMetadataForCopies(
+        episode.copies,
+        { kind: "episode", seasonNumber: episode.seasonNumber, episodeCode: episode.episodeCode },
+        ctx.listDirectoryTree,
+      );
+      return { kind: "json", status: 200, body: buildEpisodeDto(episode, dtoCtx, metadata) };
+    }
     const dto = findSingleItemDto(catalog, itemId, dtoCtx);
     if (!dto) {
       return { kind: "json", status: 404, body: { error: `Item not found: ${itemId}` } };
@@ -1727,7 +1940,7 @@ export async function handleVirtualEmbyRequest(
 
   // PlaybackInfo: GET|POST /Items/{itemId}/PlaybackInfo
   if ((method === "GET" || method === "POST") && lower[0] === "items" && segments[1] && lower[2] === "playbackinfo") {
-    return handlePlaybackInfo(catalog, segments[1], dtoCtx);
+    return handlePlaybackInfo(catalog, segments[1], dtoCtx, ctx.listDirectoryTree);
   }
 
   // Items query: GET /Users/{uid}/Items OR GET /Items
@@ -2010,11 +2223,12 @@ async function handleItemImageRequest(
   };
 }
 
-function handlePlaybackInfo(
+async function handlePlaybackInfo(
   catalog: AccountCatalog,
   itemId: string,
   dtoCtx: DtoContext,
-): VirtualEmbyResult {
+  listDirectoryTree?: VirtualEmbyContext["listDirectoryTree"],
+): Promise<VirtualEmbyResult> {
   const movie = catalog.movieById.get(itemId);
   const episode = catalog.episodeById.get(itemId);
   const copies = movie?.copies ?? episode?.copies;
@@ -2022,16 +2236,125 @@ function handlePlaybackInfo(
     return { kind: "json", status: 404, body: { error: `Playable item not found: ${itemId}` } };
   }
   const durationTicks = movie?.progress?.durationTicks ?? episode?.progress?.durationTicks ?? 0;
+  const metadataByCopyKey = await resolveMetadataForCopies(
+    copies,
+    movie
+      ? { kind: "movie" }
+      : { kind: "episode", seasonNumber: episode!.seasonNumber, episodeCode: episode!.episodeCode },
+    listDirectoryTree,
+  );
   return {
     kind: "json",
     status: 200,
     body: {
       MediaSources: copies.map((c) =>
-        buildMediaSourceDto(itemId, c, dtoCtx.accountId, dtoCtx.token, durationTicks, dtoCtx.nowMs),
+        buildMediaSourceDto(
+          itemId,
+          c,
+          dtoCtx.accountId,
+          dtoCtx.token,
+          durationTicks,
+          dtoCtx.nowMs,
+          metadataByCopyKey.get(`${c.storage.id}::${c.fileId}`),
+        ),
       ),
       PlaySessionId: randomUUID().replace(/-/g, ""),
     },
   };
+}
+
+async function handleSubtitleStream(input: {
+  accountId: string;
+  itemId: string;
+  mediaSourceId: string;
+  rawIndex: string;
+  ctx: VirtualEmbyContext;
+  allowProxyStreams: boolean;
+}): Promise<VirtualEmbyResult> {
+  if (!/^\d+$/.test(input.rawIndex)) {
+    return { kind: "json", status: 404, body: { error: "Invalid subtitle stream index" } };
+  }
+  const subtitleIndex = Number(input.rawIndex);
+  if (!Number.isSafeInteger(subtitleIndex) || subtitleIndex < 1) {
+    return { kind: "json", status: 404, body: { error: "Invalid subtitle stream index" } };
+  }
+  const ref = parseEmbyItemId(input.itemId);
+  if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
+    return { kind: "json", status: 404, body: { error: `Playable item not found: ${input.itemId}` } };
+  }
+  const decoded = decodeEmbyMediaSourceId(input.mediaSourceId);
+  if (!decoded) {
+    return { kind: "json", status: 404, body: { error: "Invalid MediaSourceId" } };
+  }
+
+  const copies = await loadPlayableCopiesForItem(input.ctx.repository, input.accountId, input.itemId);
+  const copy = copies.find((c) => c.storage.id === decoded.storageId && c.fileId === decoded.fileId);
+  if (!copy) {
+    return { kind: "json", status: 404, body: { error: `Media source not found: ${input.mediaSourceId}` } };
+  }
+  if (!input.allowProxyStreams && !isDirectRedirectProvider(copy.storage.provider)) {
+    return {
+      kind: "json",
+      status: 403,
+      body: { error: "Proxy-only cloud drives are only available on local network" },
+    };
+  }
+  if (!input.ctx.listDirectoryTree || !copy.directoryId || copy.storage.status !== "active") {
+    return { kind: "json", status: 404, body: { error: "External subtitle unavailable" } };
+  }
+
+  let tree: PackageTreeFile[] | null = null;
+  try {
+    tree = await input.ctx.listDirectoryTree({
+      storage: copy.storage,
+      directoryId: copy.directoryId,
+      maxDepth: 3,
+    });
+  } catch {
+    return { kind: "json", status: 502, body: { error: "Failed to list cloud drive directory for subtitles" } };
+  }
+  if (!tree || tree.length === 0) {
+    return { kind: "json", status: 404, body: { error: "External subtitle not found" } };
+  }
+
+  const meta = discoverCopyDirectoryMetadata({
+    tree,
+    videoFileId: copy.fileId,
+    kind: ref.kind,
+    ...(ref.kind === "episode"
+      ? { seasonNumber: ref.seasonNumber, episodeCode: copy.episodeCode }
+      : {}),
+  });
+  const sub = meta.subtitles.find((s) => s.index === subtitleIndex);
+  if (!sub) {
+    return { kind: "json", status: 404, body: { error: `Subtitle track #${subtitleIndex} not found` } };
+  }
+
+  try {
+    // Omit caller User-Agent so 115 signs the download URL with its own desktop UA
+    // (which is placed into `link.headers`) and our server proxy fetches cleanly.
+    const link = await input.ctx.resolveDownloadLink({
+      storage: copy.storage,
+      fileId: sub.fileId,
+    });
+    return {
+      kind: "subtitle-proxy",
+      link,
+      storage: copy.storage,
+      fileId: sub.fileId,
+      fileName: sub.fileName,
+      codec: sub.codec,
+      ext: sub.ext,
+      isText: sub.isText,
+      contentType: sub.contentType,
+    };
+  } catch (error) {
+    if (isDriveFileNotFoundError(error)) {
+      return { kind: "json", status: 404, body: { error: "External subtitle file no longer exists on drive" } };
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return { kind: "json", status: 502, body: { error: `Failed to resolve external subtitle: ${message}` } };
+  }
 }
 
 async function handleVideoStream(

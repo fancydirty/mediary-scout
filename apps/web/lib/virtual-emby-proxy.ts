@@ -28,13 +28,17 @@ import {
   assertSafeExternalHttpUrl,
   buildDriveDownloadCacheKey,
   createGuardedDnsLookup,
+  DriveDirectoryTreeCache,
   DriveDownloadLinkCache,
+  MAX_VIRTUAL_EMBY_SUBTITLE_BYTES,
   type ConnectedStorage,
   type DriveDownloadLink,
+  type PackageTreeFile,
 } from "@media-track/workflow";
 import { createPlaybackExecutorForStorage } from "./workflow-runtime";
 
 const PROXY_CONNECT_TIMEOUT_MS = 25_000;
+const SUBTITLE_FETCH_TIMEOUT_MS = 15_000;
 const MAX_PROXY_REDIRECT_HOPS = 5;
 /** Upper bound per upstream sub-range request (16 MiB). Keeps Quark & UC CDNs in
  *  their unthrottled fast lane (~7–10 MB/s vs ~100 KB/s on open-ended ranges). */
@@ -45,6 +49,7 @@ const UNSAFE_INLINE_CONTENT_TYPE_RE =
 
 const globalForVirtualEmby = globalThis as typeof globalThis & {
   __mediaryDownloadLinkCache?: DriveDownloadLinkCache;
+  __mediaryDirectoryTreeCache?: DriveDirectoryTreeCache;
   __mediaryGuardedProxyAgent?: Agent;
 };
 
@@ -53,6 +58,37 @@ export function getDownloadLinkCache(): DriveDownloadLinkCache {
     globalForVirtualEmby.__mediaryDownloadLinkCache = new DriveDownloadLinkCache();
   }
   return globalForVirtualEmby.__mediaryDownloadLinkCache;
+}
+
+export function getDirectoryTreeCache(): DriveDirectoryTreeCache {
+  if (!globalForVirtualEmby.__mediaryDirectoryTreeCache) {
+    globalForVirtualEmby.__mediaryDirectoryTreeCache = new DriveDirectoryTreeCache();
+  }
+  return globalForVirtualEmby.__mediaryDirectoryTreeCache;
+}
+
+/** List a cloud drive directory through the shared singleflight TTL cache (best-effort;
+ *  returns null on errors or timeouts so playback metadata never fails). */
+export async function listCachedDriveDirectoryTree(input: {
+  storage: ConnectedStorage;
+  directoryId: string;
+  maxDepth?: number;
+  cache?: DriveDirectoryTreeCache;
+  signal?: AbortSignal;
+}): Promise<PackageTreeFile[] | null> {
+  const cache = input.cache ?? getDirectoryTreeCache();
+  return cache.getOrList(
+    input.storage.id,
+    input.directoryId,
+    async () => {
+      const executor = createPlaybackExecutorForStorage(input.storage);
+      return executor.listTree({
+        directoryId: input.directoryId,
+        maxDepth: input.maxDepth ?? 3,
+      });
+    },
+    input.signal,
+  );
 }
 
 function getGuardedProxyAgent(): Agent {
@@ -747,4 +783,281 @@ function inferMimeType(fileName?: string): string {
   if (lower.endsWith(".ts") || lower.endsWith(".m2ts")) return "video/mp2t";
   if (lower.endsWith(".avi")) return "video/x-msvideo";
   return "video/x-matroska";
+}
+
+function normalizeSubtitleTextBytes(bytes: Uint8Array, isText: boolean): Uint8Array {
+  if (!isText || bytes.byteLength < 2) {
+    return bytes;
+  }
+  // Convert UTF-16LE / UTF-16BE (common in Windows subtitle packs) to clean UTF-8
+  // so every native Emby player parses the subtitle reliably.
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+    const decoded = new TextDecoder("utf-16le").decode(bytes);
+    return new TextEncoder().encode(decoded.replace(/^\uFEFF/, ""));
+  }
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+    const decoded = new TextDecoder("utf-16be").decode(bytes);
+    return new TextEncoder().encode(decoded.replace(/^\uFEFF/, ""));
+  }
+  return bytes;
+}
+
+/**
+ * Fetch and return an external subtitle file from any cloud drive CDN with full
+ * connection-time SSRF protection, manual redirect checking, single self-heal on
+ * expired signed URLs (`403`/`412`/`404`), and a strict 20 MiB upper size bound.
+ */
+export async function streamProxiedSubtitle(input: {
+  method: string;
+  signal?: AbortSignal;
+  link: DriveDownloadLink;
+  storageId: string;
+  fileId: string;
+  fileName: string;
+  isText: boolean;
+  contentType: string;
+  resolveFreshLink: (signal: AbortSignal) => Promise<DriveDownloadLink>;
+  cache?: DriveDownloadLinkCache;
+  fetchImpl?: ProxyFetchFn;
+  corsHeaders?: Record<string, string>;
+  maxBytes?: number;
+}): Promise<Response> {
+  const fetchImpl = input.fetchImpl ?? defaultGuardedProxyFetch;
+  const cache = input.cache ?? getDownloadLinkCache();
+  const isHead = input.method.toUpperCase() === "HEAD";
+  const maxBytes = input.maxBytes ?? MAX_VIRTUAL_EMBY_SUBTITLE_BYTES;
+  const deadlineMs = Date.now() + SUBTITLE_FETCH_TIMEOUT_MS;
+
+  const attemptFetch = async (
+    targetLink: DriveDownloadLink,
+  ): Promise<{ upstream: Response; controller: AbortController; cleanup: () => void }> => {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error("Upstream subtitle download timed out");
+    }
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort(input.signal?.reason);
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      if (input.signal) {
+        input.signal.removeEventListener("abort", onParentAbort);
+      }
+    };
+    if (input.signal) {
+      if (input.signal.aborted) {
+        controller.abort(input.signal.reason);
+      } else {
+        input.signal.addEventListener("abort", onParentAbort, { once: true });
+      }
+    }
+    const timer = setTimeout(() => {
+      controller.abort(new Error("Upstream subtitle download timed out"));
+    }, remainingMs);
+
+    try {
+      let headers: Record<string, string> = { ...targetLink.headers };
+      let currentUrl = assertSafeExternalHttpUrl(targetLink.url, "VIRTUAL_EMBY_SUBTITLE");
+      let currentOrigin = new URL(currentUrl).origin;
+      let upstream: Response | null = null;
+      for (let hop = 0; hop <= MAX_PROXY_REDIRECT_HOPS; hop += 1) {
+        const res = await fetchImpl(currentUrl, {
+          method: "GET",
+          headers,
+          redirect: "manual",
+          signal: controller.signal,
+        });
+        const isRedirect =
+          res.status === 301 ||
+          res.status === 302 ||
+          res.status === 303 ||
+          res.status === 307 ||
+          res.status === 308;
+        if (isRedirect) {
+          const location = res.headers.get("location")?.trim();
+          await res.body?.cancel().catch(() => undefined);
+          if (!location || hop === MAX_PROXY_REDIRECT_HOPS) {
+            throw new Error("VIRTUAL_EMBY_SUBTITLE: invalid or excessive redirects from upstream CDN");
+          }
+          const nextUrl = assertSafeExternalHttpUrl(
+            new URL(location, currentUrl).toString(),
+            "VIRTUAL_EMBY_SUBTITLE",
+          );
+          const nextOrigin = new URL(nextUrl).origin;
+          if (nextOrigin !== currentOrigin) {
+            headers = stripCredentialsOnCrossOrigin(headers);
+            currentOrigin = nextOrigin;
+          }
+          currentUrl = nextUrl;
+          continue;
+        }
+        upstream = res;
+        break;
+      }
+      clearTimeout(timer);
+      if (!upstream) {
+        throw new Error("VIRTUAL_EMBY_SUBTITLE: upstream CDN did not return a terminal response");
+      }
+      return { upstream, controller, cleanup };
+    } catch (error) {
+      clearTimeout(timer);
+      cleanup();
+      throw error;
+    }
+  };
+
+  let attempt = await attemptFetch(input.link);
+  if (attempt.upstream.status === 403 || attempt.upstream.status === 412 || attempt.upstream.status === 404) {
+    await attempt.upstream.body?.cancel().catch(() => undefined);
+    attempt.controller.abort();
+    attempt.cleanup();
+    cache.invalidateFile(input.storageId, input.fileId);
+
+    const refreshBudgetMs = deadlineMs - Date.now();
+    if (refreshBudgetMs <= 0) {
+      throw new Error("Upstream subtitle link refresh timed out");
+    }
+    const refreshController = new AbortController();
+    const onParentAbort = () => refreshController.abort(input.signal?.reason);
+    if (input.signal) {
+      if (input.signal.aborted) {
+        refreshController.abort(input.signal.reason);
+      } else {
+        input.signal.addEventListener("abort", onParentAbort, { once: true });
+      }
+    }
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let refreshed: DriveDownloadLink;
+    try {
+      const refreshPromise = input.resolveFreshLink(refreshController.signal);
+      refreshPromise.catch(() => undefined);
+      refreshed = await Promise.race([
+        refreshPromise,
+        new Promise<never>((_resolve, reject) => {
+          const onAbort = () =>
+            reject(refreshController.signal.reason ?? new Error("Upstream subtitle link refresh aborted"));
+          if (refreshController.signal.aborted) {
+            onAbort();
+            return;
+          }
+          refreshController.signal.addEventListener("abort", onAbort, { once: true });
+          refreshTimer = setTimeout(() => {
+            refreshController.abort(new Error("Upstream subtitle link refresh timed out"));
+          }, refreshBudgetMs);
+        }),
+      ]);
+    } finally {
+      if (refreshTimer !== null) clearTimeout(refreshTimer);
+      if (input.signal) {
+        input.signal.removeEventListener("abort", onParentAbort);
+      }
+    }
+    attempt = await attemptFetch(refreshed);
+  }
+
+  const { upstream, controller, cleanup } = attempt;
+  const outHeaders = new Headers(input.corsHeaders);
+  outHeaders.set("Cache-Control", "private, max-age=300");
+  outHeaders.set("X-Content-Type-Options", "nosniff");
+  outHeaders.set("Content-Security-Policy", "sandbox");
+
+  if (upstream.status >= 400) {
+    await upstream.body?.cancel().catch(() => undefined);
+    controller.abort();
+    cleanup();
+    outHeaders.set("Cache-Control", "no-store");
+    outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+    return new Response(isHead ? null : `Upstream subtitle server returned HTTP ${upstream.status}`, {
+      status: upstream.status,
+      headers: outHeaders,
+    });
+  }
+
+  const upstreamCt = upstream.headers.get("content-type")?.trim() ?? "";
+  if (upstreamCt && UNSAFE_INLINE_CONTENT_TYPE_RE.test(upstreamCt)) {
+    await upstream.body?.cancel().catch(() => undefined);
+    controller.abort();
+    cleanup();
+    outHeaders.set("Cache-Control", "no-store");
+    outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+    return new Response(isHead ? null : "Upstream subtitle server returned unexpected content type", {
+      status: 502,
+      headers: outHeaders,
+    });
+  }
+
+  const rawCl = upstream.headers.get("content-length")?.trim() ?? "";
+  const declaredLen = /^\d+$/.test(rawCl) ? Number(rawCl) : null;
+  if (declaredLen !== null && declaredLen > maxBytes) {
+    await upstream.body?.cancel().catch(() => undefined);
+    controller.abort();
+    cleanup();
+    outHeaders.set("Cache-Control", "no-store");
+    outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+    return new Response(isHead ? null : "External subtitle exceeds maximum allowed size", {
+      status: 502,
+      headers: outHeaders,
+    });
+  }
+
+  outHeaders.set("Content-Type", input.contentType);
+  outHeaders.set("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(input.fileName)}`);
+
+  if (isHead || !upstream.body) {
+    await upstream.body?.cancel().catch(() => undefined);
+    controller.abort();
+    cleanup();
+    if (declaredLen !== null) {
+      outHeaders.set("Content-Length", String(declaredLen));
+    }
+    return new Response(null, { status: 200, headers: outHeaders });
+  }
+
+  const reader = upstream.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let readTimer: ReturnType<typeof setTimeout> | null = null;
+  const remainingReadMs = Math.max(1_000, deadlineMs - Date.now());
+  try {
+    readTimer = setTimeout(() => {
+      controller.abort(new Error("Upstream subtitle body read timed out"));
+    }, remainingReadMs);
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        controller.abort();
+        outHeaders.set("Cache-Control", "no-store");
+        outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+        return new Response("External subtitle exceeds maximum allowed size", {
+          status: 502,
+          headers: outHeaders,
+        });
+      }
+      chunks.push(value);
+    }
+  } finally {
+    if (readTimer !== null) clearTimeout(readTimer);
+    reader.releaseLock();
+    cleanup();
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const finalBytes = normalizeSubtitleTextBytes(merged, input.isText);
+  outHeaders.set("Content-Length", String(finalBytes.byteLength));
+  const responseBody = new Uint8Array(finalBytes.byteLength);
+  responseBody.set(finalBytes);
+  return new Response(responseBody, {
+    status: 200,
+    headers: outHeaders,
+  });
 }
