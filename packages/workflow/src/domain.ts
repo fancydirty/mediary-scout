@@ -659,14 +659,142 @@ export interface TmdbSeasonEnrichment {
 
 /** Cached TMDB cinema metadata persisted in Postgres/SQLite for Virtual Emby DTOs & artwork.
  *  `seasonNumber === 0` stores title-level details + credits (`titleData`);
- *  `seasonNumber >= 1` stores season poster/overview + per-episode metadata (`seasonData`). */
-export interface TmdbEnrichmentRecord {
+ *  `seasonNumber >= 1` stores TV/anime season poster/overview + per-episode metadata (`seasonData`). */
+export type TmdbEnrichmentRecord =
+  | {
+      tmdbKind: TmdbEnrichmentKind;
+      tmdbId: number;
+      seasonNumber: 0;
+      titleData: TmdbTitleEnrichment;
+      seasonData?: undefined;
+      fetchedAt: string;
+    }
+  | {
+      tmdbKind: "tv";
+      tmdbId: number;
+      seasonNumber: number;
+      seasonData: TmdbSeasonEnrichment;
+      titleData?: undefined;
+      fetchedAt: string;
+    };
+
+/** Lightweight freshness projection for progressive background warming (avoids deserializing full payloads). */
+export interface TmdbEnrichmentMeta {
   tmdbKind: TmdbEnrichmentKind;
   tmdbId: number;
   seasonNumber: number;
-  titleData?: TmdbTitleEnrichment;
-  seasonData?: TmdbSeasonEnrichment;
+  status?: string;
   fetchedAt: string;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidTitleEnrichmentPayload(value: unknown): value is TmdbTitleEnrichment {
+  if (!isPlainObject(value)) return false;
+  if (!Array.isArray(value["genres"]) || !value["genres"].every((g) => typeof g === "string")) return false;
+  if (!Array.isArray(value["studios"]) || !value["studios"].every((s) => typeof s === "string")) return false;
+  if (!Array.isArray(value["people"])) return false;
+  for (const p of value["people"]) {
+    if (
+      !isPlainObject(p) ||
+      typeof p["id"] !== "number" ||
+      typeof p["name"] !== "string" ||
+      typeof p["role"] !== "string" ||
+      (p["type"] !== "Actor" && p["type"] !== "Director" && p["type"] !== "Writer") ||
+      (p["profilePath"] !== null && typeof p["profilePath"] !== "string")
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidSeasonEnrichmentPayload(value: unknown): value is TmdbSeasonEnrichment {
+  if (!isPlainObject(value)) return false;
+  if (typeof value["seasonNumber"] !== "number" || typeof value["name"] !== "string" || typeof value["overview"] !== "string") {
+    return false;
+  }
+  if (value["airDate"] !== null && typeof value["airDate"] !== "string") return false;
+  if (value["posterPath"] !== null && typeof value["posterPath"] !== "string") return false;
+  if (!Array.isArray(value["episodes"])) return false;
+  for (const ep of value["episodes"]) {
+    if (
+      !isPlainObject(ep) ||
+      typeof ep["episodeNumber"] !== "number" ||
+      typeof ep["name"] !== "string" ||
+      typeof ep["overview"] !== "string" ||
+      (ep["airDate"] !== null && typeof ep["airDate"] !== "string") ||
+      (ep["runtimeMinutes"] !== null && typeof ep["runtimeMinutes"] !== "number") ||
+      (ep["stillPath"] !== null && typeof ep["stillPath"] !== "string") ||
+      (ep["voteAverage"] !== null && typeof ep["voteAverage"] !== "number")
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Validate and normalize a persisted `tmdb_enrichment_cache` row payload; returns null on corrupt shapes. */
+export function decodeTmdbEnrichmentRow(input: {
+  tmdbKind: unknown;
+  tmdbId: unknown;
+  seasonNumber: unknown;
+  payload: unknown;
+  fetchedAt: unknown;
+}): TmdbEnrichmentRecord | null {
+  if (input.tmdbKind !== "movie" && input.tmdbKind !== "tv") return null;
+  const tmdbId = Number(input.tmdbId);
+  const seasonNumber = Number(input.seasonNumber);
+  if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) {
+    return null;
+  }
+  if (typeof input.fetchedAt !== "string" || !input.fetchedAt) return null;
+  let parsed: unknown = input.payload;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return null;
+    }
+  }
+  if (seasonNumber === 0) {
+    if (!isValidTitleEnrichmentPayload(parsed)) return null;
+    return {
+      tmdbKind: input.tmdbKind,
+      tmdbId,
+      seasonNumber: 0,
+      titleData: parsed,
+      fetchedAt: input.fetchedAt,
+    };
+  }
+  if (input.tmdbKind !== "tv" || !isValidSeasonEnrichmentPayload(parsed)) return null;
+  return {
+    tmdbKind: "tv",
+    tmdbId,
+    seasonNumber,
+    seasonData: parsed,
+    fetchedAt: input.fetchedAt,
+  };
+}
+
+/** Reject malformed or mismatched `TmdbEnrichmentRecord` writes across all repository backends. */
+export function assertValidTmdbEnrichmentRecord(record: TmdbEnrichmentRecord): void {
+  const tmdbId = Math.trunc(record.tmdbId);
+  const seasonNumber = Math.trunc(record.seasonNumber);
+  if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) {
+    throw new Error("INVALID_TMDB_ENRICHMENT_KEY: invalid tmdbId or seasonNumber");
+  }
+  if (seasonNumber === 0) {
+    if (!record.titleData || !isValidTitleEnrichmentPayload(record.titleData)) {
+      throw new Error("INVALID_TMDB_ENRICHMENT_PAYLOAD: seasonNumber=0 requires valid titleData");
+    }
+  } else {
+    if (record.tmdbKind !== "tv" || !record.seasonData || !isValidSeasonEnrichmentPayload(record.seasonData)) {
+      throw new Error("INVALID_TMDB_ENRICHMENT_PAYLOAD: seasonNumber>=1 requires tmdbKind='tv' and valid seasonData");
+    }
+  }
 }
 
 /** Cross-drive union summary for one episode of a tracked season (C9). */

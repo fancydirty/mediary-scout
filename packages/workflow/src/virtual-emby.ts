@@ -1481,29 +1481,28 @@ function buildUserDataDto(progress: PlaybackProgress | null, unplayedItemCount?:
 
 const SAFE_TMDB_IMAGE_PATH_RE = /^\/[A-Za-z0-9._-]+\.(?:jpg|jpeg|png|webp)$/i;
 
-/** Mint a stateless, self-contained, HMAC-authenticated TMDB image tag bound to a domain scope
- *  (e.g. `libcover:${library}` or `person:${personId}`) so any web worker (including after restarts)
- *  can verify and redirect in O(1) without process-local state or cross-account database scans. */
+/** Mint a stateless, self-contained, HMAC-authenticated TMDB image tag bound to an explicit
+ *  domain prefix (e.g. `libcover:${serverId}:${library}` or `person:${serverId}:${personId}`)
+ *  so any web worker (including after restarts) can verify and redirect in O(1) without
+ *  process-local state or cross-account database scans. */
 function issueSignedTmdbImageTag(
-  serverId: string,
   imageSecret: string,
-  scope: string,
+  domainPrefix: string,
   imagePath: string,
 ): string | undefined {
   const normalized = imagePath.startsWith("/") ? imagePath : `/${imagePath}`;
   if (!SAFE_TMDB_IMAGE_PATH_RE.test(normalized)) return undefined;
   const encodedPath = Buffer.from(normalized, "utf8").toString("base64url");
   const sig = createHmac("sha256", imageSecret)
-    .update(`${scope}:${serverId}:${normalized}`)
+    .update(`${domainPrefix}:${normalized}`)
     .digest("hex")
     .slice(0, 16);
   return `${encodedPath}.${sig}`;
 }
 
 function verifySignedTmdbImageTag(
-  serverId: string,
   imageSecret: string,
-  scope: string,
+  domainPrefix: string,
   tag: string,
 ): string | null {
   const dot = tag.indexOf(".");
@@ -1524,7 +1523,7 @@ function verifySignedTmdbImageTag(
     return null;
   }
   const expectedSig = createHmac("sha256", imageSecret)
-    .update(`${scope}:${serverId}:${decodedPath}`)
+    .update(`${domainPrefix}:${decodedPath}`)
     .digest("hex")
     .slice(0, 16);
   if (!safeTokenEquals(sig.toLowerCase(), expectedSig)) return null;
@@ -1537,7 +1536,8 @@ function issueLibraryCoverTag(
   library: "movies" | "tv" | "anime",
   coverImagePath: string,
 ): string | undefined {
-  return issueSignedTmdbImageTag(serverId, imageSecret, `libcover:${library}`, coverImagePath);
+  // Preserves exact original MAC input `libcover:${serverId}:${library}:${normalized}` for seamless rolling deploys.
+  return issueSignedTmdbImageTag(imageSecret, `libcover:${serverId}:${library}`, coverImagePath);
 }
 
 function verifyLibraryCoverTag(
@@ -1546,7 +1546,7 @@ function verifyLibraryCoverTag(
   library: "movies" | "tv" | "anime",
   tag: string,
 ): string | null {
-  return verifySignedTmdbImageTag(serverId, imageSecret, `libcover:${library}`, tag);
+  return verifySignedTmdbImageTag(imageSecret, `libcover:${serverId}:${library}`, tag);
 }
 
 function issuePersonImageTag(
@@ -1555,7 +1555,7 @@ function issuePersonImageTag(
   personId: number,
   profilePath: string,
 ): string | undefined {
-  return issueSignedTmdbImageTag(serverId, imageSecret, `person:${personId}`, profilePath);
+  return issueSignedTmdbImageTag(imageSecret, `person:${serverId}:${personId}`, profilePath);
 }
 
 function verifyPersonImageTag(
@@ -1564,7 +1564,7 @@ function verifyPersonImageTag(
   personId: number,
   tag: string,
 ): string | null {
-  return verifySignedTmdbImageTag(serverId, imageSecret, `person:${personId}`, tag);
+  return verifySignedTmdbImageTag(imageSecret, `person:${serverId}:${personId}`, tag);
 }
 
 function deterministicNamedId(prefix: string, name: string): string {
@@ -1824,9 +1824,7 @@ function buildEpisodeDto(
           Primary: imageTagHash(episode.stillPath),
           Thumb: imageTagHash(episode.stillPath),
         },
-        BackdropImageTags: episode.backdropPath
-          ? [imageTagHash(episode.backdropPath)]
-          : [imageTagHash(episode.stillPath)],
+        BackdropImageTags: episode.backdropPath ? [imageTagHash(episode.backdropPath)] : [],
       }
     : imageTagsFor(episode.posterPath, episode.backdropPath);
   const mediaSources = episode.copies.map((c) =>
@@ -2415,36 +2413,20 @@ export async function handleVirtualEmbyRequest(
     const limitParam = req.query.get("Limit") ?? req.query.get("limit");
     const limit = limitParam ? clampLimit(limitParam, 200) : undefined;
 
-    // Lazily warm ONLY when drilling into one specific series/season folder (never on library browse!).
+    // Keep library & series folder browsing strictly cache-only (0 live TMDB calls).
+    // Only warm a catalog-verified single season when a client drills directly into its episode list.
     if (parentId && ids.size === 0) {
-      const parentRef = parseEmbyItemId(parentId);
-      if (parentRef?.kind === "season") {
+      const season = catalog.seasonById.get(parentId);
+      if (season) {
         await maybeWarmAndHydrateCatalog({
           catalog,
           ctx,
           targets: [
-            { tmdbKind: "tv", tmdbId: parentRef.tmdbId, seasonNumber: 0 },
-            { tmdbKind: "tv", tmdbId: parentRef.tmdbId, seasonNumber: parentRef.seasonNumber },
+            { tmdbKind: "tv", tmdbId: season.tmdbId, seasonNumber: 0 },
+            { tmdbKind: "tv", tmdbId: season.tmdbId, seasonNumber: season.seasonNumber },
           ],
           nowMs,
         });
-      } else if (parentRef?.kind === "series") {
-        const s = catalog.seriesById.get(parentId);
-        if (s) {
-          await maybeWarmAndHydrateCatalog({
-            catalog,
-            ctx,
-            targets: [
-              { tmdbKind: "tv", tmdbId: s.tmdbId, seasonNumber: 0 },
-              ...s.seasons.slice(0, 6).map((sea) => ({
-                tmdbKind: "tv" as const,
-                tmdbId: s.tmdbId,
-                seasonNumber: sea.seasonNumber,
-              })),
-            ],
-            nowMs,
-          });
-        }
       }
     }
 
@@ -2750,24 +2732,28 @@ async function handleItemImageRequest(
     if (ref.kind === "season" && lowerType === "primary" && seasonRecord?.seasonData?.posterPath) {
       const p = seasonRecord.seasonData.posterPath;
       const normalizedPath = p.startsWith("/") ? p : `/${p}`;
-      return {
-        kind: "redirect",
-        status: 302,
-        location: `${base}/w500${normalizedPath}`,
-        headers: { "Cache-Control": "public, max-age=86400" },
-      };
+      if (SAFE_TMDB_IMAGE_PATH_RE.test(normalizedPath)) {
+        return {
+          kind: "redirect",
+          status: 302,
+          location: `${base}/w500${normalizedPath}`,
+          headers: { "Cache-Control": "public, max-age=86400" },
+        };
+      }
     }
     if (ref.kind === "episode" && seasonRecord?.seasonData) {
       const epInfo = seasonRecord.seasonData.episodes.find((e) => e.episodeNumber === ref.episodeNumber);
       if (epInfo?.stillPath) {
         const p = epInfo.stillPath;
         const normalizedPath = p.startsWith("/") ? p : `/${p}`;
-        return {
-          kind: "redirect",
-          status: 302,
-          location: `${base}/w1280${normalizedPath}`,
-          headers: { "Cache-Control": "public, max-age=86400" },
-        };
+        if (SAFE_TMDB_IMAGE_PATH_RE.test(normalizedPath)) {
+          return {
+            kind: "redirect",
+            status: 302,
+            location: `${base}/w1280${normalizedPath}`,
+            headers: { "Cache-Control": "public, max-age=86400" },
+          };
+        }
       }
     }
   }

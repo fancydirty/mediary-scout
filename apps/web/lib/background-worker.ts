@@ -89,7 +89,9 @@ export async function drainQueueOnce(deps: DrainDeps): Promise<number> {
     );
   }
   await checkAutoUpdate(deps);
-  await runWarmEnrichment(deps);
+  // Fire-and-forget: TMDB enrichment warming is self-throttled and guarded against overlap,
+  // and must never delay queued acquisitions or daily patrols if TMDB is slow.
+  void runWarmEnrichment(deps);
   return drained;
 }
 

@@ -11,6 +11,7 @@
 import type {
   MediaType,
   TmdbEnrichmentKind,
+  TmdbEnrichmentMeta,
   TmdbEnrichmentRecord,
 } from "./domain.js";
 import type { WorkflowRepository } from "./repository.js";
@@ -22,6 +23,7 @@ export const TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const TMDB_ENRICHMENT_ERROR_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
 export const TMDB_ENRICHMENT_NOT_FOUND_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const DEFAULT_ON_DEMAND_ENRICHMENT_TIMEOUT_MS = 2_500;
+export const DEFAULT_WARM_PASS_BUDGET_MS = 15_000;
 const MAX_COOLDOWN_ENTRIES = 2_000;
 
 export interface TmdbEnrichmentTarget {
@@ -39,8 +41,11 @@ export function tmdbEnrichmentCacheKey(target: TmdbEnrichmentTarget): string {
   return `${target.tmdbKind}:${Math.trunc(target.tmdbId)}:${Math.trunc(target.seasonNumber)}`;
 }
 
-/** True when a persisted enrichment record is still fresh under its TTL policy. */
-export function isTmdbEnrichmentFresh(record: TmdbEnrichmentRecord, nowMs: number = Date.now()): boolean {
+/** True when a persisted enrichment record (or lightweight freshness projection) is still fresh under its TTL policy. */
+export function isTmdbEnrichmentFresh(
+  record: TmdbEnrichmentRecord | TmdbEnrichmentMeta,
+  nowMs: number = Date.now(),
+): boolean {
   const fetchedMs = Date.parse(record.fetchedAt);
   if (!Number.isFinite(fetchedMs)) return false;
   const ageMs = nowMs - fetchedMs;
@@ -49,7 +54,9 @@ export function isTmdbEnrichmentFresh(record: TmdbEnrichmentRecord, nowMs: numbe
     return ageMs < TMDB_MOVIE_ENRICHMENT_TTL_MS;
   }
   if (record.seasonNumber === 0) {
-    const status = (record.titleData?.status ?? "").toLowerCase();
+    const rawStatus =
+      "titleData" in record && record.titleData ? record.titleData.status : "status" in record ? record.status : undefined;
+    const status = (rawStatus ?? "").toLowerCase();
     const isEnded = status === "ended" || status === "canceled";
     const ttl = isEnded ? TMDB_ENDED_TV_ENRICHMENT_TTL_MS : TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS;
     return ageMs < ttl;
@@ -81,6 +88,15 @@ export type TmdbEnrichmentProviderLike = Pick<
 export class TmdbEnrichmentCoordinator {
   private readonly inFlight = new Map<string, Promise<TmdbEnrichmentRecord | null>>();
   private readonly cooldownUntil = new Map<string, number>();
+
+  isInCooldown(target: TmdbEnrichmentTarget, nowMs: number = Date.now()): boolean {
+    const key = tmdbEnrichmentCacheKey(target);
+    const coolUntil = this.cooldownUntil.get(key);
+    if (coolUntil === undefined) return false;
+    if (nowMs < coolUntil) return true;
+    this.cooldownUntil.delete(key);
+    return false;
+  }
 
   private setCooldown(key: string, untilMs: number): void {
     if (this.cooldownUntil.size >= MAX_COOLDOWN_ENTRIES && !this.cooldownUntil.has(key)) {
@@ -234,22 +250,29 @@ export class TmdbEnrichmentCoordinator {
   }
 }
 
-/** Progressive background warmer: scans tracked seasons across accounts, checks cached
- *  enrichment rows in ONE batch DB query, and warms up to `maxFetches` missing/stale
- *  title or season records per pass. */
+/** Progressive background warmer: scans tracked seasons across accounts, checks freshness
+ *  via the lightweight metadata projection (zero full JSON deserialization), skips targets in
+ *  negative cooldown, and warms up to `maxFetches` targets within an overall wall-clock budget. */
 export async function warmLibraryTmdbEnrichment(input: {
   repository: WorkflowRepository;
   getProvider: () => Promise<TmdbEnrichmentProviderLike | null>;
   coordinator?: TmdbEnrichmentCoordinator;
   maxFetches?: number;
+  budgetMs?: number;
   nowMs?: number;
-}): Promise<{ checkedTargets: number; fetched: number; failed: number }> {
+}): Promise<{ checkedTargets: number; fetched: number; failed: number; hasMore: boolean }> {
   const { repository } = input;
-  if (!repository.listTmdbEnrichments || !repository.getTmdbEnrichment || !repository.upsertTmdbEnrichment) {
-    return { checkedTargets: 0, fetched: 0, failed: 0 };
+  if (
+    (!repository.listTmdbEnrichmentMeta && !repository.listTmdbEnrichments) ||
+    !repository.getTmdbEnrichment ||
+    !repository.upsertTmdbEnrichment
+  ) {
+    return { checkedTargets: 0, fetched: 0, failed: 0, hasMore: false };
   }
-  const maxFetches = Math.max(1, input.maxFetches ?? 12);
+  const maxFetches = Math.max(1, input.maxFetches ?? 6);
   const nowMs = input.nowMs ?? Date.now();
+  const budgetMs = input.budgetMs ?? DEFAULT_WARM_PASS_BUDGET_MS;
+  const deadlineMs = Date.now() + budgetMs;
   const coordinator = input.coordinator ?? new TmdbEnrichmentCoordinator();
 
   const states = await repository.listAllTrackedSeasonStates();
@@ -268,28 +291,41 @@ export async function warmLibraryTmdbEnrichment(input: {
 
   for (const st of states) {
     const tmdbKind = tmdbKindForMediaType(st.title.type);
-    // Title-level enrichment first (movies + series)
     addTarget({ tmdbKind, tmdbId: st.title.tmdbId, seasonNumber: 0 });
-    // Season-level enrichment for TV/anime seasons (episode names, stills, runtimes, season posters)
     if (tmdbKind === "tv" && st.season.seasonNumber > 0) {
       addTarget({ tmdbKind: "tv", tmdbId: st.title.tmdbId, seasonNumber: st.season.seasonNumber });
     }
   }
 
   if (targets.length === 0) {
-    return { checkedTargets: 0, fetched: 0, failed: 0 };
+    return { checkedTargets: 0, fetched: 0, failed: 0, hasMore: false };
   }
 
-  const cachedRows = await repository.listTmdbEnrichments([...titleKeys.values()]);
-  const cachedByKey = new Map<string, TmdbEnrichmentRecord>();
-  for (const row of cachedRows) {
-    cachedByKey.set(tmdbEnrichmentCacheKey(row), row);
+  // Use lightweight freshness-only projection when available so warm ticks never deserialize full credits/overviews.
+  const cachedByKey = new Map<string, TmdbEnrichmentMeta>();
+  if (repository.listTmdbEnrichmentMeta) {
+    const metas = await repository.listTmdbEnrichmentMeta([...titleKeys.values()]);
+    for (const meta of metas) {
+      cachedByKey.set(tmdbEnrichmentCacheKey(meta), meta);
+    }
+  } else if (repository.listTmdbEnrichments) {
+    const rows = await repository.listTmdbEnrichments([...titleKeys.values()]);
+    for (const row of rows) {
+      cachedByKey.set(tmdbEnrichmentCacheKey(row), {
+        tmdbKind: row.tmdbKind,
+        tmdbId: row.tmdbId,
+        seasonNumber: row.seasonNumber,
+        ...(row.titleData?.status ? { status: row.titleData.status } : {}),
+        fetchedAt: row.fetchedAt,
+      });
+    }
   }
 
-  // Prioritize completely missing records before refreshing stale ones.
+  // Prioritize completely missing records before refreshing stale ones; skip entries in negative cooldown.
   const missing: TmdbEnrichmentTarget[] = [];
   const stale: TmdbEnrichmentTarget[] = [];
   for (const target of targets) {
+    if (coordinator.isInCooldown(target, nowMs)) continue;
     const existing = cachedByKey.get(tmdbEnrichmentCacheKey(target));
     if (!existing) {
       missing.push(target);
@@ -298,11 +334,17 @@ export async function warmLibraryTmdbEnrichment(input: {
     }
   }
 
-  const toWarm = [...missing, ...stale].slice(0, maxFetches);
+  const eligible = [...missing, ...stale];
+  const toWarm = eligible.slice(0, maxFetches);
   let fetched = 0;
   let failed = 0;
+  let attempted = 0;
 
   for (const target of toWarm) {
+    if (attempted > 0 && budgetMs > 0 && Date.now() >= deadlineMs) {
+      break;
+    }
+    attempted += 1;
     const before = cachedByKey.get(tmdbEnrichmentCacheKey(target));
     const after = await coordinator.ensureOne({
       repository,
@@ -317,5 +359,6 @@ export async function warmLibraryTmdbEnrichment(input: {
     }
   }
 
-  return { checkedTargets: targets.length, fetched, failed };
+  const hasMore = eligible.length > attempted;
+  return { checkedTargets: targets.length, fetched, failed, hasMore };
 }

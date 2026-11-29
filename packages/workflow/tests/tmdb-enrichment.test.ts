@@ -9,6 +9,7 @@ import {
   TmdbMetadataProvider,
   TmdbNotFoundError,
   createSqliteWorkflowRepository,
+  decodeTmdbEnrichmentRow,
   isTmdbEnrichmentFresh,
   mapTmdbSeriesStatusToEmby,
   warmLibraryTmdbEnrichment,
@@ -188,7 +189,34 @@ describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progres
       ]);
       expect(batch).toHaveLength(2);
       expect(batch.find((r) => r.tmdbKind === "tv")?.seasonData?.episodes[0]?.stillPath).toBe("/e1.jpg");
+
+      const metas = await repo.listTmdbEnrichmentMeta!([
+        { tmdbKind: "movie", tmdbId: 550 },
+        { tmdbKind: "tv", tmdbId: 1396 },
+      ]);
+      expect(metas).toHaveLength(2);
+      expect(metas.every((m) => typeof m.fetchedAt === "string")).toBe(true);
     }
+
+    // Strict decoder rejects corrupt DB rows cleanly without throwing downstream.
+    expect(
+      decodeTmdbEnrichmentRow({
+        tmdbKind: "tv",
+        tmdbId: 1396,
+        seasonNumber: 1,
+        payload: { seasonNumber: 1, name: "S1", overview: "", airDate: null, posterPath: null, episodes: null },
+        fetchedAt: "2026-11-29T00:00:00.000Z",
+      }),
+    ).toBeNull();
+    expect(
+      decodeTmdbEnrichmentRow({
+        tmdbKind: "movie",
+        tmdbId: 550,
+        seasonNumber: 0,
+        payload: { genres: "not-an-array" },
+        fetchedAt: "2026-11-29T00:00:00.000Z",
+      }),
+    ).toBeNull();
   });
 
   it("coalesces concurrent single-flight requests, enforces negative cooldown on 404, and warms library within maxFetches", async () => {
@@ -355,6 +383,7 @@ describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progres
     });
     expect(warm1.checkedTargets).toBe(3); // movie:550:0 (fresh), tv:1396:0 (missing), tv:1396:1 (missing)
     expect(warm1.fetched).toBe(1);
+    expect(warm1.hasMore).toBe(true);
 
     const warm2 = await warmLibraryTmdbEnrichment({
       repository: repo,
@@ -364,6 +393,7 @@ describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progres
       nowMs,
     });
     expect(warm2.fetched).toBe(1); // remaining tv:1396:1 fetched; all 3 now fresh
+    expect(warm2.hasMore).toBe(false);
     expect(await repo.getTmdbEnrichment({ tmdbKind: "tv", tmdbId: 1396, seasonNumber: 1 })).not.toBeNull();
   });
 });

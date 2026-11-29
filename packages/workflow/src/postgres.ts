@@ -2,8 +2,10 @@ import pg from "pg";
 import type { Pool, PoolClient } from "pg";
 import {
   DEFAULT_ACCOUNT_ID,
+  assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
   compareEpisodeCodes,
+  decodeTmdbEnrichmentRow,
   episodeNumberFromCode,
   HIDDEN_NOTIFICATION_KINDS,
   isStagingJanitorId,
@@ -25,9 +27,8 @@ import {
   type PlaybackProgress,
   type ResourceSnapshot,
   type TmdbEnrichmentKind,
+  type TmdbEnrichmentMeta,
   type TmdbEnrichmentRecord,
-  type TmdbSeasonEnrichment,
-  type TmdbTitleEnrichment,
   type TrackedSeason,
   type TransferAttempt,
   type WorkflowKind,
@@ -2146,10 +2147,56 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return result.rows.map(mapPgTmdbEnrichmentRow).filter((r): r is TmdbEnrichmentRecord => r !== null);
   }
 
+  async listTmdbEnrichmentMeta(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentMeta[]> {
+    if (keys.length === 0) return [];
+    await this.ensureSchema();
+    const movieIds = [...new Set(keys.filter((k) => k.tmdbKind === "movie").map((k) => Math.trunc(k.tmdbId)))];
+    const tvIds = [...new Set(keys.filter((k) => k.tmdbKind === "tv").map((k) => Math.trunc(k.tmdbId)))];
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (movieIds.length > 0) {
+      params.push(movieIds);
+      clauses.push(`(tmdb_kind = 'movie' AND tmdb_id = ANY($${params.length}::int[]))`);
+    }
+    if (tvIds.length > 0) {
+      params.push(tvIds);
+      clauses.push(`(tmdb_kind = 'tv' AND tmdb_id = ANY($${params.length}::int[]))`);
+    }
+    if (clauses.length === 0) return [];
+    const result = await this.pool.query<{
+      tmdb_kind: string;
+      tmdb_id: number | string;
+      season_number: number | string;
+      status: string | null;
+      fetched_at: string;
+    }>(
+      `SELECT tmdb_kind, tmdb_id, season_number, payload->>'status' AS status, fetched_at FROM tmdb_enrichment_cache WHERE ${clauses.join(" OR ")}`,
+      params,
+    );
+    const out: TmdbEnrichmentMeta[] = [];
+    for (const row of result.rows) {
+      if (row.tmdb_kind !== "movie" && row.tmdb_kind !== "tv") continue;
+      const tmdbId = Number(row.tmdb_id);
+      const seasonNumber = Number(row.season_number);
+      if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) continue;
+      out.push({
+        tmdbKind: row.tmdb_kind,
+        tmdbId,
+        seasonNumber,
+        ...(row.status ? { status: String(row.status) } : {}),
+        fetchedAt: String(row.fetched_at),
+      });
+    }
+    return out;
+  }
+
   async upsertTmdbEnrichment(record: TmdbEnrichmentRecord): Promise<void> {
+    assertValidTmdbEnrichmentRecord(record);
     await this.ensureSchema();
     const seasonNumber = Math.trunc(record.seasonNumber);
-    const payload = seasonNumber === 0 ? (record.titleData ?? {}) : (record.seasonData ?? {});
+    const payload = seasonNumber === 0 ? record.titleData : record.seasonData;
     await this.pool.query(
       "INSERT INTO tmdb_enrichment_cache (tmdb_kind, tmdb_id, season_number, payload, fetched_at) " +
         "VALUES ($1, $2, $3, $4::jsonb, $5) " +
@@ -3148,26 +3195,11 @@ interface PgTmdbEnrichmentRow {
 }
 
 function mapPgTmdbEnrichmentRow(row: PgTmdbEnrichmentRow): TmdbEnrichmentRecord | null {
-  if (row.tmdb_kind !== "movie" && row.tmdb_kind !== "tv") return null;
-  const tmdbId = Number(row.tmdb_id);
-  const seasonNumber = Number(row.season_number);
-  if (!Number.isInteger(tmdbId) || !Number.isInteger(seasonNumber) || seasonNumber < 0) return null;
-  let parsed: unknown = row.payload;
-  if (typeof parsed === "string") {
-    try {
-      parsed = JSON.parse(parsed);
-    } catch {
-      return null;
-    }
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  return {
+  return decodeTmdbEnrichmentRow({
     tmdbKind: row.tmdb_kind,
-    tmdbId,
-    seasonNumber,
-    ...(seasonNumber === 0
-      ? { titleData: parsed as TmdbTitleEnrichment }
-      : { seasonData: parsed as TmdbSeasonEnrichment }),
-    fetchedAt: String(row.fetched_at),
-  };
+    tmdbId: row.tmdb_id,
+    seasonNumber: row.season_number,
+    payload: row.payload,
+    fetchedAt: row.fetched_at,
+  });
 }

@@ -1,5 +1,6 @@
 import {
   DEFAULT_ACCOUNT_ID,
+  assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
   compareEpisodeCodes,
   isStagingJanitorId,
@@ -19,6 +20,7 @@ import {
   type PlaybackProgress,
   type ResourceSnapshot,
   type TmdbEnrichmentKind,
+  type TmdbEnrichmentMeta,
   type TmdbEnrichmentRecord,
   type TrackedSeason,
   type TransferAttempt,
@@ -563,6 +565,10 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   listTmdbEnrichments?(
     keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
   ): Promise<TmdbEnrichmentRecord[]>;
+  /** Lightweight freshness-only projection for the progressive background warmer (omits heavy payloads). */
+  listTmdbEnrichmentMeta?(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentMeta[]>;
   /** Upsert one persisted TMDB enrichment cache row keyed by `(tmdbKind, tmdbId, seasonNumber)`. */
   upsertTmdbEnrichment?(record: TmdbEnrichmentRecord): Promise<void>;
   // recordDeadLink + listDeadLinkKeys come from DeadLinkStore.
@@ -1209,12 +1215,43 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return out;
   }
 
+  async listTmdbEnrichmentMeta(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentMeta[]> {
+    if (keys.length === 0) return [];
+    const allowed = new Set(keys.map((k) => `${k.tmdbKind}:${Math.trunc(k.tmdbId)}`));
+    const out: TmdbEnrichmentMeta[] = [];
+    for (const record of this.tmdbEnrichments.values()) {
+      if (allowed.has(`${record.tmdbKind}:${record.tmdbId}`)) {
+        out.push({
+          tmdbKind: record.tmdbKind,
+          tmdbId: record.tmdbId,
+          seasonNumber: record.seasonNumber,
+          ...(record.titleData?.status ? { status: record.titleData.status } : {}),
+          fetchedAt: record.fetchedAt,
+        });
+      }
+    }
+    return out;
+  }
+
   async upsertTmdbEnrichment(record: TmdbEnrichmentRecord): Promise<void> {
-    const normalized: TmdbEnrichmentRecord = structuredClone({
-      ...record,
-      tmdbId: Math.trunc(record.tmdbId),
-      seasonNumber: Math.trunc(record.seasonNumber),
-    });
+    assertValidTmdbEnrichmentRecord(record);
+    const normalized: TmdbEnrichmentRecord = record.titleData
+      ? structuredClone({
+          tmdbKind: record.tmdbKind,
+          tmdbId: Math.trunc(record.tmdbId),
+          seasonNumber: 0 as const,
+          titleData: record.titleData,
+          fetchedAt: record.fetchedAt,
+        })
+      : structuredClone({
+          tmdbKind: "tv" as const,
+          tmdbId: Math.trunc(record.tmdbId),
+          seasonNumber: Math.trunc(record.seasonNumber),
+          seasonData: record.seasonData,
+          fetchedAt: record.fetchedAt,
+        });
     this.tmdbEnrichments.set(tmdbEnrichmentKey(normalized), normalized);
   }
 

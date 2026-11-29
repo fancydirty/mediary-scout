@@ -2,8 +2,10 @@ import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
 import {
   DEFAULT_ACCOUNT_ID,
+  assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
   compareEpisodeCodes,
+  decodeTmdbEnrichmentRow,
   episodeNumberFromCode,
   HIDDEN_NOTIFICATION_KINDS,
   isStagingJanitorId,
@@ -28,9 +30,8 @@ import type {
   PlaybackProgress,
   ResourceSnapshot,
   TmdbEnrichmentKind,
+  TmdbEnrichmentMeta,
   TmdbEnrichmentRecord,
-  TmdbSeasonEnrichment,
-  TmdbTitleEnrichment,
   TrackedSeason,
   TransferAttempt,
   WorkflowKind,
@@ -2376,9 +2377,53 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return out;
   }
 
+  async listTmdbEnrichmentMeta(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentMeta[]> {
+    if (keys.length === 0) return [];
+    const byKind: Array<{ kind: TmdbEnrichmentKind; ids: number[] }> = [
+      { kind: "movie", ids: [...new Set(keys.filter((k) => k.tmdbKind === "movie").map((k) => Math.trunc(k.tmdbId)))] },
+      { kind: "tv", ids: [...new Set(keys.filter((k) => k.tmdbKind === "tv").map((k) => Math.trunc(k.tmdbId)))] },
+    ];
+    const out: TmdbEnrichmentMeta[] = [];
+    const CHUNK = 400;
+    for (const group of byKind) {
+      for (let i = 0; i < group.ids.length; i += CHUNK) {
+        const slice = group.ids.slice(i, i + CHUNK);
+        const placeholders = slice.map(() => "?").join(",");
+        const rows = this.db
+          .prepare(
+            `SELECT tmdb_kind, tmdb_id, season_number, CASE WHEN json_valid(payload) THEN json_extract(payload, '$.status') ELSE NULL END AS status, fetched_at FROM tmdb_enrichment_cache WHERE tmdb_kind = ? AND tmdb_id IN (${placeholders})`,
+          )
+          .all(group.kind, ...slice) as Array<{
+          tmdb_kind: string;
+          tmdb_id: number;
+          season_number: number;
+          status: string | null;
+          fetched_at: string;
+        }>;
+        for (const row of rows) {
+          if (row.tmdb_kind !== "movie" && row.tmdb_kind !== "tv") continue;
+          const tmdbId = Number(row.tmdb_id);
+          const seasonNumber = Number(row.season_number);
+          if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) continue;
+          out.push({
+            tmdbKind: row.tmdb_kind,
+            tmdbId,
+            seasonNumber,
+            ...(typeof row.status === "string" && row.status ? { status: row.status } : {}),
+            fetchedAt: String(row.fetched_at),
+          });
+        }
+      }
+    }
+    return out;
+  }
+
   async upsertTmdbEnrichment(record: TmdbEnrichmentRecord): Promise<void> {
+    assertValidTmdbEnrichmentRecord(record);
     const seasonNumber = Math.trunc(record.seasonNumber);
-    const payload = seasonNumber === 0 ? (record.titleData ?? {}) : (record.seasonData ?? {});
+    const payload = seasonNumber === 0 ? record.titleData : record.seasonData;
     this.db
       .prepare(
         "INSERT INTO tmdb_enrichment_cache (tmdb_kind, tmdb_id, season_number, payload, fetched_at) " +
@@ -2963,24 +3008,11 @@ interface SqliteTmdbEnrichmentRow {
 }
 
 function mapSqliteTmdbEnrichmentRow(row: SqliteTmdbEnrichmentRow): TmdbEnrichmentRecord | null {
-  if (row.tmdb_kind !== "movie" && row.tmdb_kind !== "tv") return null;
-  const tmdbId = Number(row.tmdb_id);
-  const seasonNumber = Number(row.season_number);
-  if (!Number.isInteger(tmdbId) || !Number.isInteger(seasonNumber) || seasonNumber < 0) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(row.payload);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  return {
+  return decodeTmdbEnrichmentRow({
     tmdbKind: row.tmdb_kind,
-    tmdbId,
-    seasonNumber,
-    ...(seasonNumber === 0
-      ? { titleData: parsed as TmdbTitleEnrichment }
-      : { seasonData: parsed as TmdbSeasonEnrichment }),
-    fetchedAt: String(row.fetched_at),
-  };
+    tmdbId: row.tmdb_id,
+    seasonNumber: row.season_number,
+    payload: row.payload,
+    fetchedAt: row.fetched_at,
+  });
 }

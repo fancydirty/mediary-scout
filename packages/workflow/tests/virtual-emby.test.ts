@@ -1122,12 +1122,22 @@ describe("Virtual Emby Server", () => {
       },
     };
 
-    // 1. Library browse NEVER triggers live TMDB calls (strict O(1) instant browse!).
+    // 1. Library browse, series folder listing, and unknown season ParentId NEVER trigger live TMDB calls!
     const browseRes = await handleVirtualEmbyRequest(
       makeReq("GET", "/Items", { token: ownerToken, query: { ParentId: "lib_movies" } }),
       ctx,
     );
     expect(statusOf(browseRes)).toBe(200);
+    const seriesFolderRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", { token: ownerToken, query: { ParentId: "tv_1399" } }),
+      ctx,
+    );
+    expect(statusOf(seriesFolderRes)).toBe(200);
+    const unknownSeasonRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", { token: ownerToken, query: { ParentId: "sea_tv_999999_1" } }),
+      ctx,
+    );
+    expect(statusOf(unknownSeasonRes)).toBe(200);
     expect(warmCalls).toHaveLength(0);
 
     // 2. Opening a single Movie warms once and immediately returns rich cinema metadata + pre-play duration/bitrate!
