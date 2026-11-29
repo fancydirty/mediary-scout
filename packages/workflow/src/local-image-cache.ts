@@ -188,7 +188,16 @@ async function readBoundedResponseBytes(response: Response, maxBytes: number): P
 type UpstreamFetchAttempt =
   | { kind: "ok"; data: Buffer; contentType: "image/jpeg" | "image/png" | "image/webp" }
   | { kind: "not_found" }
+  | { kind: "rejected" }
   | { kind: "failed" };
+
+type UpstreamHeadAttempt =
+  | { kind: "ok"; contentType: string; contentLength: number | null }
+  | { kind: "not_found" }
+  | { kind: "rejected" }
+  | { kind: "failed" };
+
+const ABANDONED_TMP_MAX_AGE_MS = 5 * 60 * 1000; // 5 minutes
 
 export class LocalTmdbImageCache {
   private readonly rootAbs: string;
@@ -204,6 +213,7 @@ export class LocalTmdbImageCache {
   private readonly now: () => number;
 
   private readonly inFlight = new Map<string, Promise<LocalTmdbImageResult>>();
+  private readonly headInFlight = new Map<string, Promise<LocalTmdbImageHeadResult>>();
   private readonly notFoundUntil = new Map<string, number>();
   private directCooldownUntilMs = 0;
   private writesSinceEvict = 0;
@@ -254,13 +264,24 @@ export class LocalTmdbImageCache {
         await response.body?.cancel().catch(() => undefined);
         return { kind: "failed" };
       }
+      const declaredLen = response.headers.get("content-length");
+      if (declaredLen !== null) {
+        const parsedLen = Number(declaredLen);
+        if (Number.isFinite(parsedLen) && (parsedLen === 0 || parsedLen > MAX_CACHED_IMAGE_BYTES)) {
+          await response.body?.cancel().catch(() => undefined);
+          return { kind: "rejected" };
+        }
+      }
       const bytes = await readBoundedResponseBytes(response, MAX_CACHED_IMAGE_BYTES);
       if (!bytes) {
-        return { kind: "failed" };
+        // Distinguish oversized valid image vs unreachable host so one huge backdrop never
+        // disables direct fetches for all other artwork.
+        const ct = (response.headers.get("content-type") ?? "").toLowerCase();
+        return ct.startsWith("image/") ? { kind: "rejected" } : { kind: "failed" };
       }
       const contentType = detectImageContentType(bytes);
       if (!contentType) {
-        // Reject HTML hijack pages / non-image payloads so we fall back cleanly.
+        // Reject HTML hijack pages / non-image payloads so we enter direct cooldown and fall back.
         return { kind: "failed" };
       }
       return { kind: "ok", data: bytes, contentType };
@@ -336,6 +357,11 @@ export class LocalTmdbImageCache {
       fh = null;
       const contentType = detectImageContentType(header.subarray(0, bytesRead));
       if (!contentType) return null;
+      const nowMs = this.now();
+      if (nowMs - fileStat.mtimeMs >= MTIME_TOUCH_INTERVAL_MS) {
+        const t = new Date(nowMs);
+        void utimes(/*turbopackIgnore: true*/ filePath, t, t).catch(() => undefined);
+      }
       return { kind: "ok", contentType, contentLength: fileStat.size, source: "disk" };
     } catch {
       if (fh) await fh.close().catch(() => undefined);
@@ -343,10 +369,7 @@ export class LocalTmdbImageCache {
     }
   }
 
-  private async headFromUrl(
-    url: string,
-    timeoutMs: number,
-  ): Promise<{ kind: "ok"; contentType: string; contentLength: number | null } | { kind: "not_found" } | { kind: "failed" }> {
+  private async headFromUrl(url: string, timeoutMs: number): Promise<UpstreamHeadAttempt> {
     try {
       const response = await this.fetchFn(url, {
         method: "HEAD",
@@ -359,9 +382,15 @@ export class LocalTmdbImageCache {
       if (ct !== "image/jpeg" && ct !== "image/png" && ct !== "image/webp") {
         return { kind: "failed" };
       }
-      const rawLen = Number(response.headers.get("content-length") ?? "");
-      const contentLength =
-        Number.isFinite(rawLen) && rawLen > 0 && rawLen <= MAX_CACHED_IMAGE_BYTES ? Math.trunc(rawLen) : null;
+      const lengthHeader = response.headers.get("content-length");
+      let contentLength: number | null = null;
+      if (lengthHeader !== null && lengthHeader.trim() !== "") {
+        const rawLen = Number(lengthHeader);
+        if (!Number.isFinite(rawLen) || rawLen <= 0 || rawLen > MAX_CACHED_IMAGE_BYTES) {
+          return { kind: "rejected" };
+        }
+        contentLength = Math.trunc(rawLen);
+      }
       return { kind: "ok", contentType: ct, contentLength };
     } catch {
       return { kind: "failed" };
@@ -369,7 +398,7 @@ export class LocalTmdbImageCache {
   }
 
   /** Metadata-only probe for HTTP HEAD requests: serves from local disk metadata if cached,
-   *  or issues a lightweight upstream HEAD without downloading or caching full image bytes. */
+   *  or coalesces a lightweight upstream HEAD without downloading or caching full image bytes. */
   async headMeta(size: string, fileName: string): Promise<LocalTmdbImageHeadResult> {
     if (!isAllowedTmdbImageSize(size) || !isSafeTmdbImageFileName(fileName)) {
       return { kind: "invalid" };
@@ -381,64 +410,125 @@ export class LocalTmdbImageCache {
 
     const key = `${size}/${fileName}`;
     const nfUntil = this.notFoundUntil.get(key);
-    if (nfUntil !== undefined && nowMs < nfUntil) {
-      return { kind: "not_found" };
-    }
-
-    if (this.explicitImageBaseUrl) {
-      const res = await this.headFromUrl(`${this.explicitImageBaseUrl}/${size}/${fileName}`, this.proxyTimeoutMs);
-      if (res.kind === "ok") return { ...res, source: "explicit" };
-      return res.kind === "not_found" ? { kind: "not_found" } : { kind: "upstream_error" };
-    }
-
-    let directConfirmedNotFound = false;
-    let directAttempted = false;
-    if (nowMs >= this.directCooldownUntilMs) {
-      directAttempted = true;
-      const directRes = await this.headFromUrl(`${TMDB_DIRECT_IMAGE_BASE_URL}/${size}/${fileName}`, this.directTimeoutMs);
-      if (directRes.kind === "ok") return { ...directRes, source: "direct" };
-      if (directRes.kind === "not_found") {
-        directConfirmedNotFound = true;
-      } else {
-        this.directCooldownUntilMs = this.now() + this.directCooldownMs;
+    if (nfUntil !== undefined) {
+      if (nowMs < nfUntil) {
+        return { kind: "not_found" };
       }
+      this.notFoundUntil.delete(key);
     }
 
-    const proxySize = mapSizeForTmdbProxy(size);
-    const proxyRes = await this.headFromUrl(`${this.proxyBaseOrigin}/img/t/p/${proxySize}/${fileName}`, this.proxyTimeoutMs);
-    if (proxyRes.kind === "ok") return { ...proxyRes, source: "proxy" };
-    if (proxyRes.kind === "not_found" && (directConfirmedNotFound || !directAttempted)) {
-      return { kind: "not_found" };
+    const existingHead = this.headInFlight.get(key);
+    if (existingHead) {
+      return existingHead;
     }
-    return { kind: "upstream_error" };
+
+    const job = (async (): Promise<LocalTmdbImageHeadResult> => {
+      try {
+        if (this.explicitImageBaseUrl) {
+          const res = await this.headFromUrl(`${this.explicitImageBaseUrl}/${size}/${fileName}`, this.proxyTimeoutMs);
+          if (res.kind === "ok") return { ...res, source: "explicit" };
+          if (res.kind === "not_found") {
+            this.recordNotFound(key, this.now());
+            return { kind: "not_found" };
+          }
+          return { kind: "upstream_error" };
+        }
+
+        let directConfirmedNotFound = false;
+        let directAttempted = false;
+        if (this.now() >= this.directCooldownUntilMs) {
+          directAttempted = true;
+          const directRes = await this.headFromUrl(
+            `${TMDB_DIRECT_IMAGE_BASE_URL}/${size}/${fileName}`,
+            this.directTimeoutMs,
+          );
+          if (directRes.kind === "ok") {
+            this.directCooldownUntilMs = 0;
+            return { ...directRes, source: "direct" };
+          }
+          if (directRes.kind === "not_found") {
+            directConfirmedNotFound = true;
+          } else if (directRes.kind === "rejected") {
+            // Direct upstream responded cleanly with an oversized/empty image; do not enter
+            // cooldown and do not waste a proxy request on the same unacceptable image.
+            return { kind: "upstream_error" };
+          } else if (directRes.kind === "failed") {
+            this.directCooldownUntilMs = this.now() + this.directCooldownMs;
+          }
+        }
+
+        const proxySize = mapSizeForTmdbProxy(size);
+        const proxyRes = await this.headFromUrl(
+          `${this.proxyBaseOrigin}/img/t/p/${proxySize}/${fileName}`,
+          this.proxyTimeoutMs,
+        );
+        if (proxyRes.kind === "ok") return { ...proxyRes, source: "proxy" };
+        if (proxyRes.kind === "not_found" && (directConfirmedNotFound || !directAttempted)) {
+          this.recordNotFound(key, this.now());
+          return { kind: "not_found" };
+        }
+        return { kind: "upstream_error" };
+      } finally {
+        this.headInFlight.delete(key);
+      }
+    })();
+
+    this.headInFlight.set(key, job);
+    return job;
   }
 
   private async persistToDisk(filePath: string, data: Buffer): Promise<void> {
     const dir = path.dirname(filePath);
-    const tmpPath = `${filePath}.tmp-${randomBytes(6).toString("hex")}`;
+    const attemptWrite = async (): Promise<void> => {
+      const tmpPath = `${filePath}.tmp-${randomBytes(6).toString("hex")}`;
+      try {
+        await mkdir(dir, { recursive: true });
+        await writeFile(tmpPath, data);
+        await rename(tmpPath, filePath);
+      } catch (err) {
+        await unlink(/*turbopackIgnore: true*/ tmpPath).catch(() => undefined);
+        throw err;
+      }
+    };
+
     try {
-      await mkdir(dir, { recursive: true });
-      await writeFile(tmpPath, data);
-      await rename(tmpPath, filePath);
+      await attemptWrite();
       this.writesSinceEvict += 1;
       if (this.writesSinceEvict >= this.evictEveryWrites) {
         this.writesSinceEvict = 0;
         void this.evictIfNeeded();
       }
-    } catch {
-      await unlink(tmpPath).catch(() => undefined);
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code === "ENOSPC") {
+        const freed = await this.evictIfNeeded({
+          freeAtLeastBytes: Math.max(data.byteLength * 2, 4 * 1024 * 1024),
+        });
+        if (freed.removedFiles > 0) {
+          try {
+            await attemptWrite();
+          } catch {
+            // Give up cleanly after a single post-eviction retry.
+          }
+        }
+      }
     }
   }
 
-  /** Enforce the disk cap by removing oldest-mtime cached images down to 85% high-water mark. */
-  async evictIfNeeded(): Promise<{ removedFiles: number; remainingBytes: number }> {
+  /** Enforce the disk cap by removing oldest-mtime cached images down to 85% high-water mark,
+   *  and sweep abandoned `.tmp-*` files left behind by interrupted writes. */
+  async evictIfNeeded(options?: {
+    freeAtLeastBytes?: number;
+  }): Promise<{ removedFiles: number; remainingBytes: number }> {
     if (this.evictionRunning) {
       return { removedFiles: 0, remainingBytes: 0 };
     }
     this.evictionRunning = true;
     try {
+      const nowMs = this.now();
       const entries: Array<{ filePath: string; size: number; mtimeMs: number }> = [];
       let totalBytes = 0;
+      let removedFiles = 0;
       for (const size of ALLOWED_TMDB_IMAGE_SIZES) {
         const dir = path.join(/*turbopackIgnore: true*/ this.rootAbs, size);
         let names: string[];
@@ -448,11 +538,21 @@ export class LocalTmdbImageCache {
           continue;
         }
         for (const name of names) {
-          if (name.includes(".tmp-")) continue;
           const filePath = path.join(/*turbopackIgnore: true*/ dir, name);
           try {
             const st = await stat(/*turbopackIgnore: true*/ filePath);
             if (!st.isFile()) continue;
+            if (name.includes(".tmp-")) {
+              if (nowMs - st.mtimeMs >= ABANDONED_TMP_MAX_AGE_MS) {
+                try {
+                  await unlink(/*turbopackIgnore: true*/ filePath);
+                  removedFiles += 1;
+                } catch {
+                  // ignore concurrent unlink
+                }
+              }
+              continue;
+            }
             entries.push({ filePath, size: st.size, mtimeMs: st.mtimeMs });
             totalBytes += st.size;
           } catch {
@@ -460,16 +560,19 @@ export class LocalTmdbImageCache {
           }
         }
       }
-      if (totalBytes <= this.maxBytes) {
-        return { removedFiles: 0, remainingBytes: totalBytes };
+      const hasForcedFree = options?.freeAtLeastBytes !== undefined && options.freeAtLeastBytes > 0;
+      const targetBytes = hasForcedFree
+        ? Math.max(0, totalBytes - options.freeAtLeastBytes!)
+        : Math.floor(this.maxBytes * EVICT_HIGH_WATER_RATIO);
+      const shouldEvict = hasForcedFree ? totalBytes > targetBytes : totalBytes > this.maxBytes;
+      if (!shouldEvict) {
+        return { removedFiles, remainingBytes: totalBytes };
       }
-      const targetBytes = Math.floor(this.maxBytes * EVICT_HIGH_WATER_RATIO);
       entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
-      let removedFiles = 0;
       for (const entry of entries) {
         if (totalBytes <= targetBytes) break;
         try {
-          await unlink(entry.filePath);
+          await unlink(/*turbopackIgnore: true*/ entry.filePath);
           totalBytes -= entry.size;
           removedFiles += 1;
         } catch {
@@ -543,7 +646,10 @@ export class LocalTmdbImageCache {
           }
           if (directRes.kind === "not_found") {
             directConfirmedNotFound = true;
-          } else {
+          } else if (directRes.kind === "rejected") {
+            // Per-image rejection (oversized / empty) leaves direct enabled and skips proxy.
+            return { kind: "upstream_error" };
+          } else if (directRes.kind === "failed") {
             // Timeout, reset, or ISP hijack page → enter cooldown so mainland users skip
             // waiting 1.8s on every subsequent cold poster.
             this.directCooldownUntilMs = this.now() + this.directCooldownMs;

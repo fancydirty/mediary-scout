@@ -288,17 +288,23 @@ describe("handleTmdbProxy — upstream flap absorption (timeout + stale fallback
     expect(originCalls).toBe(0);
   });
 
-  it("legacy raw KV value (pre-envelope) still serves as HIT", async () => {
+  it("legacy raw KV value (pre-envelope) still serves as HIT without populating edgeCache", async () => {
     const kv = fakeKv({ "movie/278": '{"id":278}' });
+    const edgeCache = fakeEdgeCache();
+    const pending: Promise<unknown>[] = [];
     const res = await handleTmdbProxy({
       request: new Request("https://w.example/movie/278"),
       kv,
+      edgeCache,
+      waitUntil: (p) => pending.push(p),
       token: "k",
       originFetch: async () => new Response("SHOULD_NOT_FETCH", { status: 500 }),
     });
+    await Promise.all(pending);
     expect(res.status).toBe(200);
     expect(res.headers.get("X-Cache")).toBe("HIT");
     expect(await res.json()).toEqual({ id: 278 });
+    expect(edgeCache.entries.size).toBe(0);
   });
 
   it("a successful MISS writes an envelope whose physical TTL = fresh TTL + 14d stale tail", async () => {

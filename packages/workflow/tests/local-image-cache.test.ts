@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rm, utimes } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -217,5 +217,83 @@ describe("LocalTmdbImageCache", () => {
     const warmHead = await headCache.headMeta("w342", "probe.jpg");
     expect(warmHead).toEqual({ kind: "ok", contentType: "image/jpeg", contentLength: JPEG_BYTES.byteLength, source: "disk" });
     expect(headMethods).toEqual(["HEAD", "GET"]);
+  });
+
+  it("does not trip direct cooldown on per-image oversized rejection, coalesces/neg-caches headMeta, and sweeps old .tmp files", async () => {
+    const rootDir = await makeTempDir();
+    let nowMs = 10_000_000;
+    const seen: string[] = [];
+    const fetchFn = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      seen.push(`${init?.method ?? "GET"} ${u}`);
+      if (u.endsWith("/huge.jpg")) {
+        return new Response(null, {
+          status: 200,
+          headers: { "Content-Type": "image/jpeg", "Content-Length": String(10 * 1024 * 1024) },
+        });
+      }
+      if (u.endsWith("/gone.jpg")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      if (u.endsWith("/slow.jpg")) {
+        await new Promise((r) => setTimeout(r, 15));
+        return new Response(null, {
+          status: 200,
+          headers: { "Content-Type": "image/jpeg", "Content-Length": "13" },
+        });
+      }
+      return new Response(new Uint8Array(JPEG_BYTES), { status: 200, headers: { "Content-Type": "image/jpeg" } });
+    }) as unknown as typeof fetch;
+
+    const cache = new LocalTmdbImageCache({
+      rootDir,
+      fetchFn,
+      now: () => nowMs,
+      maxBytes: 100_000,
+    });
+
+    // 1. Oversized direct GET & HEAD return upstream_error without touching proxy or tripping direct cooldown.
+    expect((await cache.getOrFetch("w342", "huge.jpg")).kind).toBe("upstream_error");
+    expect((await cache.headMeta("w342", "huge.jpg")).kind).toBe("upstream_error");
+    const nextDirect = await cache.getOrFetch("w342", "normal.jpg");
+    expect(nextDirect.kind === "ok" && nextDirect.source).toBe("direct");
+    expect(seen.some((s) => s.includes("tmdb-proxy"))).toBe(false);
+
+    // 2. Concurrent cold headMeta requests coalesce into one upstream HEAD.
+    seen.length = 0;
+    const [h1, h2] = await Promise.all([
+      cache.headMeta("w342", "slow.jpg"),
+      cache.headMeta("w342", "slow.jpg"),
+    ]);
+    expect(h1.kind === "ok" && h2.kind === "ok").toBe(true);
+    expect(seen).toEqual(["HEAD https://image.tmdb.org/t/p/w342/slow.jpg"]);
+
+    // 3. Confirmed 404 on headMeta populates the negative cache so repeat probes do 0 fetches.
+    seen.length = 0;
+    expect((await cache.headMeta("w342", "gone.jpg")).kind).toBe("not_found");
+    const afterFirst404 = seen.length;
+    expect((await cache.headMeta("w342", "gone.jpg")).kind).toBe("not_found");
+    expect(seen.length).toBe(afterFirst404);
+
+    // 4. evictIfNeeded sweeps abandoned .tmp-* files (>5m old) while keeping fresh .tmp-* files,
+    //    and freeAtLeastBytes evicts cached files even when totalBytes < maxBytes.
+    const sizeDir = path.join(rootDir, "w342");
+    await mkdir(sizeDir, { recursive: true });
+    const oldTmp = path.join(sizeDir, "stale.jpg.tmp-111111");
+    const freshTmp = path.join(sizeDir, "active.jpg.tmp-222222");
+    await writeFile(oldTmp, JPEG_BYTES);
+    await writeFile(freshTmp, JPEG_BYTES);
+    const oldTime = new Date(nowMs - 10 * 60 * 1000);
+    const freshTime = new Date(nowMs - 5 * 1000);
+    await utimes(oldTmp, oldTime, oldTime);
+    await utimes(freshTmp, freshTime, freshTime);
+
+    const swept = await cache.evictIfNeeded();
+    expect(swept.removedFiles).toBe(1);
+    expect((await readdir(sizeDir)).sort()).toEqual(["active.jpg.tmp-222222", "normal.jpg"]);
+
+    const forced = await cache.evictIfNeeded({ freeAtLeastBytes: JPEG_BYTES.byteLength });
+    expect(forced.removedFiles).toBe(1);
+    expect(await readdir(sizeDir)).toEqual(["active.jpg.tmp-222222"]);
   });
 });

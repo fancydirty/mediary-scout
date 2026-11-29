@@ -107,8 +107,11 @@ export function isTmdbEnrichmentFresh(
     const ttl = isTmdbSeriesStatusEnded(rawStatus) ? TMDB_ENDED_TV_ENRICHMENT_TTL_MS : TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS;
     return ageMs < ttl;
   }
-  const activelyAiring = isSeasonRecordActivelyAiring(record, nowMs);
-  const settled = !activelyAiring && (Boolean(options?.seasonSettled) || isSeasonRecordSettled(record, nowMs));
+  // Evaluate episode-air-date evidence relative to `fetchedMs` (NOT `nowMs`) so a snapshot
+  // fetched while a season was actively airing cannot quietly self-promote to a 60-day TTL
+  // without being refreshed first.
+  const activelyAiring = isSeasonRecordActivelyAiring(record, fetchedMs);
+  const settled = !activelyAiring && (Boolean(options?.seasonSettled) || isSeasonRecordSettled(record, fetchedMs));
   return ageMs < (settled ? TMDB_ENDED_TV_ENRICHMENT_TTL_MS : TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS);
 }
 
@@ -413,7 +416,24 @@ export async function warmLibraryTmdbEnrichment(input: {
     const targetWithHint: TmdbEnrichmentTarget = seasonSettled ? { ...target, seasonSettled: true } : target;
     if (!existing) {
       missing.push(targetWithHint);
-    } else if (!isTmdbEnrichmentFresh(existing, nowMs, seasonSettled ? { seasonSettled: true } : undefined)) {
+    } else if (target.tmdbKind === "tv" && target.seasonNumber > 0) {
+      const ageMs = nowMs - Date.parse(existing.fetchedAt);
+      const inSeasonTtlBand =
+        Number.isFinite(ageMs) &&
+        ageMs >= TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS &&
+        ageMs < TMDB_ENDED_TV_ENRICHMENT_TTL_MS;
+      if (inSeasonTtlBand) {
+        // Reconcile against full seasonData episode dates before queuing so the warm pass
+        // and ensureOne always agree (neither skipping an actively airing season nor burning
+        // a maxFetches slot on an already-settled season).
+        const fullRecord = await repository.getTmdbEnrichment(target).catch(() => null);
+        if (!fullRecord || !isTmdbEnrichmentFresh(fullRecord, nowMs, seasonSettled ? { seasonSettled: true } : undefined)) {
+          stale.push(targetWithHint);
+        }
+      } else if (!isTmdbEnrichmentFresh(existing, nowMs, seasonSettled ? { seasonSettled: true } : undefined)) {
+        stale.push(targetWithHint);
+      }
+    } else if (!isTmdbEnrichmentFresh(existing, nowMs)) {
       stale.push(targetWithHint);
     }
   }

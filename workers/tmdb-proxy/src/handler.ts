@@ -426,11 +426,10 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
     const currentNow = now();
     if (cached === null || currentNow < cached.freshUntil) {
       const body = cached === null ? cachedRaw : cached.body;
-      if (deps.edgeCache) {
-        const remainingSec =
-          cached === null
-            ? 3600
-            : Math.min(MAX_JSON_EDGE_TTL_SECONDS, Math.floor((cached.freshUntil - currentNow) / 1000));
+      // Only populate edge cache for v1 envelopes with a known `freshUntil`; legacy raw KV
+      // entries lack an embedded expiry so caching them at edge could outlive KV expiration.
+      if (deps.edgeCache && cached !== null) {
+        const remainingSec = Math.min(MAX_JSON_EDGE_TTL_SECONDS, Math.floor((cached.freshUntil - currentNow) / 1000));
         if (remainingSec >= 1) {
           const edgeRes = new Response(body, {
             status: 200,

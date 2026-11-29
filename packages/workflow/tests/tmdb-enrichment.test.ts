@@ -680,5 +680,65 @@ describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progres
     expect(calls).toBe(0);
     expect(res.fetched).toBe(0);
     expect(res.hasMore).toBe(false);
+
+    // 4. Snapshot fetched while actively airing MUST NOT self-promote to 60-day TTL after 35 offline days!
+    const fetchedWhileAiring = "2026-10-20T12:00:00.000Z";
+    const thirtyFiveDaysLater = Date.parse("2026-11-24T12:00:00.000Z");
+    expect(
+      isTmdbEnrichmentFresh(
+        {
+          tmdbKind: "tv",
+          tmdbId: 5555,
+          seasonNumber: 1,
+          seasonData: {
+            seasonNumber: 1,
+            name: "Season 1",
+            overview: "",
+            airDate: "2026-10-01",
+            posterPath: null,
+            episodes: [
+              // Last known episode aired only 2 days before fetchedAt -> season was still airing when snapshotted.
+              { episodeNumber: 3, name: "Ep 3", overview: "", airDate: "2026-10-18", runtimeMinutes: 45, stillPath: null, voteAverage: null },
+            ],
+          },
+          fetchedAt: fetchedWhileAiring,
+        },
+        thirtyFiveDaysLater,
+      ),
+    ).toBe(false);
+
+    // 5. warmLibraryTmdbEnrichment reconciles full seasonData in the 72h-60d band:
+    //    a completed-tracked season whose cached episodes are STILL actively airing IS refreshed!
+    await repo.upsertTmdbEnrichment({
+      tmdbKind: "tv",
+      tmdbId: 1396,
+      seasonNumber: 1,
+      seasonData: {
+        seasonNumber: 1,
+        name: "第 1 季",
+        overview: "",
+        airDate: "2026-11-01",
+        posterPath: null,
+        episodes: [
+          { episodeNumber: 1, name: "Ep 1", overview: "", airDate: "2026-12-05", runtimeMinutes: 45, stillPath: null, voteAverage: null },
+        ],
+      },
+      fetchedAt: tenDaysAgo,
+    });
+    let seasonRefreshCalls = 0;
+    const res2 = await warmLibraryTmdbEnrichment({
+      repository: repo,
+      nowMs,
+      getProvider: async () => ({
+        getMovieEnrichment: async () => ({ genres: [], studios: [], people: [] }),
+        getTvEnrichment: async () => ({ genres: [], studios: [], people: [] }),
+        getTvSeasonEnrichment: async () => {
+          seasonRefreshCalls += 1;
+          return { seasonNumber: 1, name: "第 1 季", overview: "", airDate: "2026-11-01", posterPath: null, episodes: [] };
+        },
+      }),
+    });
+    expect(seasonRefreshCalls).toBe(1);
+    expect(res2.fetched).toBe(1);
   });
 });
