@@ -4,57 +4,19 @@ import {
   ingestUploadedSubtitlePayload,
 } from "@media-track/workflow";
 import {
+  BodyTooLargeError,
   SUBTITLE_NO_STORE,
   parseAllowedSeasons,
   parsePositiveInt,
   parseSeasonNumber,
   parseSubtitleMediaType,
+  readBoundedBodyBytes,
   requireSubtitleApiAuth,
   serializeLocalSubtitle,
 } from "../../../lib/subtitle-api-auth";
 import { getWorkflowRepository } from "../../../lib/workflow-runtime";
 
 const MAX_UPLOAD_REQUEST_BYTES = MAX_SUBTITLE_ARCHIVE_BYTES + 1024 * 1024; // 26 MiB incl. multipart overhead
-
-class UploadBodyTooLargeError extends Error {
-  constructor() {
-    super("Upload body exceeded limit");
-    this.name = "UploadBodyTooLargeError";
-  }
-}
-
-async function readBoundedBodyBytes(request: NextRequest, maxBytes: number): Promise<Uint8Array> {
-  const declaredLen = Number(request.headers.get("content-length") ?? "");
-  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-    throw new UploadBodyTooLargeError();
-  }
-  if (!request.body) return new Uint8Array(0);
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new UploadBodyTooLargeError();
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged;
-}
 
 export async function GET(request: NextRequest) {
   await connection();
@@ -107,7 +69,7 @@ export async function POST(request: NextRequest) {
       headers: { "content-type": contentType },
     }).formData();
   } catch (err) {
-    if (err instanceof UploadBodyTooLargeError) {
+    if (err instanceof BodyTooLargeError) {
       return NextResponse.json(
         { error: "上传文件超过 25 MB 限制" },
         { status: 413, headers: SUBTITLE_NO_STORE },
@@ -164,8 +126,9 @@ export async function POST(request: NextRequest) {
   const data = Buffer.from(await file.arrayBuffer());
   const repository = getWorkflowRepository();
 
+  let result: Awaited<ReturnType<typeof ingestUploadedSubtitlePayload>>;
   try {
-    const result = await ingestUploadedSubtitlePayload({
+    result = await ingestUploadedSubtitlePayload({
       repository,
       accountId: auth.accountId,
       tmdbId,
@@ -176,26 +139,34 @@ export async function POST(request: NextRequest) {
       ...(seasonNumber !== null ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),
       ...(targetEpisodeCode ? { targetEpisodeCode } : {}),
     });
-
-    const allRows = repository.listLocalSubtitles
-      ? await repository.listLocalSubtitles({ accountId: auth.accountId, tmdbId, mediaType })
-      : [];
-    return NextResponse.json(
-      {
-        ok: result.status === "succeeded",
-        landedCount: result.landedCount,
-        deduplicatedCount: result.deduplicatedCount,
-        skippedCount: result.skippedCount,
-        episodes: result.episodes,
-        ...(result.error ? { error: result.error } : {}),
-        subtitles: allRows.map(serializeLocalSubtitle),
-      },
-      { status: result.status === "succeeded" ? 200 : 422, headers: SUBTITLE_NO_STORE },
-    );
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "上传字幕失败" },
       { status: 422, headers: SUBTITLE_NO_STORE },
     );
   }
+
+  let subtitlesPayload: ReturnType<typeof serializeLocalSubtitle>[] | undefined;
+  try {
+    const allRows = repository.listLocalSubtitles
+      ? await repository.listLocalSubtitles({ accountId: auth.accountId, tmdbId, mediaType })
+      : [];
+    subtitlesPayload = allRows.map(serializeLocalSubtitle);
+  } catch {
+    // Keep the mutation result intact; omit subtitles so the UI doesn't overwrite existing rows with [].
+    subtitlesPayload = undefined;
+  }
+  return NextResponse.json(
+    {
+      ok: result.status === "succeeded",
+      landedCount: result.landedCount,
+      deduplicatedCount: result.deduplicatedCount,
+      skippedCount: result.skippedCount,
+      episodes: result.episodes,
+      ...(result.warning ? { warning: result.warning } : {}),
+      ...(result.error ? { error: result.error } : {}),
+      ...(subtitlesPayload !== undefined ? { subtitles: subtitlesPayload } : {}),
+    },
+    { status: result.status === "succeeded" ? 200 : 422, headers: SUBTITLE_NO_STORE },
+  );
 }

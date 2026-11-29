@@ -442,4 +442,82 @@ describe("local-subtitles — persistence, SHA-256 deduplication, assrt & upload
     const oversizedZip = buildTestZip(manyEntries);
     expect(() => extractSubtitlesFromZip(oversizedZip)).toThrow(/LOCAL_SUBTITLE_ZIP_TOO_MANY_ENTRIES/);
   });
+
+  it("matches folder-level episode paths in ZIP, rejects mismatched explicit episode targets, refreshes expired assrt URLs, and reports partial failures", async () => {
+    const tmpDir = await makeTempDir();
+    const repository = new InMemoryWorkflowRepository();
+    const subsRoot = path.join(tmpDir, "subs_r2");
+
+    // 1. Folder-level episode matching inside ZIP (S01E01/en.srt & S01E02/en.srt).
+    const folderZip = buildTestZip([
+      { name: "Show/S01E01/chs.srt", data: Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nFolder E01\n"), compress: true },
+      { name: "Show/S01E02/chs.srt", data: Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nFolder E02\n"), compress: true },
+    ]);
+    const zipRes = await ingestUploadedSubtitlePayload({
+      repository,
+      accountId: "acct_default",
+      tmdbId: 2020,
+      mediaType: "tv",
+      fileName: "folders.zip",
+      data: folderZip,
+      allowedSeasons: [1],
+      rootDir: subsRoot,
+    });
+    expect(zipRes.status).toBe("succeeded");
+    expect(zipRes.episodes).toEqual(["S01E01", "S01E02"]);
+
+    // 2. Explicit targetEpisodeCode allows season 0 (S00E01) and rejects mismatched explicit episodes.
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "special_unlabeled.srt",
+        mediaType: "tv",
+        targetSeasonNumber: 0,
+        targetEpisodeCode: "S00E01",
+      }),
+    ).toEqual({ seasonNumber: 0, episodeCode: "S00E01" });
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "Show.S01E02.chs.srt",
+        mediaType: "tv",
+        targetSeasonNumber: 1,
+        targetEpisodeCode: "S01E01",
+      }),
+    ).toBeNull();
+
+    // 3. Direct assrt package: coalesced refreshFiles on HTTP 403 expiry + honest partial failure counts & warning.
+    let refreshCalls = 0;
+    const partialRes = await ingestAssrtSubtitlePackage({
+      repository,
+      accountId: "acct_default",
+      tmdbId: 2021,
+      mediaType: "tv",
+      candidateId: 999,
+      allowedSeasons: [1],
+      files: [
+        { filename: "Show.S01E01.chs.srt", url: "https://assrt.test/expired-e01.srt" },
+        { filename: "Show.S01E02.chs.srt", url: "https://assrt.test/broken-e02.srt" },
+        { filename: "Show.S02E01.chs.srt", url: "https://assrt.test/wrong-season.srt" },
+      ],
+      refreshFiles: async () => {
+        refreshCalls += 1;
+        return [
+          { filename: "Show.S01E01.chs.srt", url: "https://assrt.test/fresh-e01.srt" },
+          { filename: "Show.S01E02.chs.srt", url: "https://assrt.test/still-broken-e02.srt" },
+        ];
+      },
+      fetchBinary: async (url) => {
+        if (url.includes("expired-e01")) throw new Error("LOCAL_SUBTITLE_DOWNLOAD_FAILED: upstream returned HTTP 403");
+        if (url.includes("fresh-e01")) return Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nRefreshed E01\n");
+        throw new Error("LOCAL_SUBTITLE_DOWNLOAD_FAILED: upstream returned HTTP 500");
+      },
+      rootDir: subsRoot,
+    });
+    expect(refreshCalls).toBe(1);
+    expect(partialRes.status).toBe("succeeded");
+    expect(partialRes.landedCount).toBe(1);
+    expect(partialRes.episodes).toEqual(["S01E01"]);
+    // 1 prefiltered (S02E01) + 1 failed download (S01E02) = 2 skipped!
+    expect(partialRes.skippedCount).toBe(2);
+    expect(partialRes.warning).toBeTruthy();
+  });
 });

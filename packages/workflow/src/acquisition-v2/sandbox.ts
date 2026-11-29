@@ -2371,6 +2371,7 @@ export class TaskSandbox {
     skippedCount: number;
     landedFilenames: string[];
     episodes: string[];
+    warning?: string;
     error?: string;
   }> {
     if (!this.localSubtitlePort) {
@@ -2410,9 +2411,11 @@ export class TaskSandbox {
       };
     }
     try {
+      const provider = this.subtitleProvider;
       const res = await this.localSubtitlePort.landAssrtFiles({
         candidateId: input.candidateId,
         files,
+        refreshFiles: () => provider.detail(input.candidateId),
       });
       return {
         status: res.status,
@@ -2421,6 +2424,7 @@ export class TaskSandbox {
         skippedCount: res.skippedCount,
         landedFilenames: res.landedFilenames,
         episodes: res.episodes,
+        ...(res.warning ? { warning: res.warning } : {}),
         ...(res.error ? { error: res.error } : {}),
       };
     } catch (error) {

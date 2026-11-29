@@ -179,6 +179,7 @@ function LocalSubtitlesPanelInner({
         skippedCount?: number;
         episodes?: string[];
         subtitles?: LocalSubtitleClientItem[];
+        warning?: string;
         error?: string;
       };
       if (Array.isArray(data.subtitles)) {
@@ -189,10 +190,11 @@ function LocalSubtitlesPanelInner({
       } else {
         const epCount = data.episodes?.length ?? 0;
         const epNote = !isMovie && epCount > 0 ? `，覆盖 ${epCount} 集` : "";
-        const skipNote = data.skippedCount ? `，跳过 ${data.skippedCount} 个未匹配文件` : "";
+        const skipNote = data.skippedCount ? `，跳过/失败 ${data.skippedCount} 个文件` : "";
+        const warnNote = data.warning ? `（${data.warning}）` : "";
         setNotice({
           kind: "ok",
-          text: `已导入 ${data.landedCount ?? 0} 条字幕到本地卷${epNote}${skipNote}，虚拟 Emby 立即生效。`,
+          text: `已导入 ${data.landedCount ?? 0} 条字幕到本地卷${epNote}${skipNote}，虚拟 Emby 立即生效。${warnNote}`,
         });
       }
     } catch {

@@ -4,11 +4,13 @@ import {
   ingestAssrtSubtitlePackage,
 } from "@media-track/workflow";
 import {
+  BodyTooLargeError,
   SUBTITLE_NO_STORE,
   parseAllowedSeasons,
   parsePositiveInt,
   parseSeasonNumber,
   parseSubtitleMediaType,
+  readBoundedBodyBytes,
   requireSubtitleApiAuth,
   serializeLocalSubtitle,
 } from "../../../../lib/subtitle-api-auth";
@@ -17,6 +19,8 @@ import {
   getAssrtToken,
   getWorkflowRepository,
 } from "../../../../lib/workflow-runtime";
+
+const MAX_ASSRT_JSON_BODY_BYTES = 64 * 1024;
 
 export async function GET(request: NextRequest) {
   await connection();
@@ -51,12 +55,19 @@ export async function POST(request: NextRequest) {
 
   let body: Record<string, unknown>;
   try {
-    const parsed: unknown = await request.json();
+    const rawBody = await readBoundedBodyBytes(request, MAX_ASSRT_JSON_BODY_BYTES);
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(rawBody));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error("invalid body");
     }
     body = parsed as Record<string, unknown>;
-  } catch {
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return NextResponse.json(
+        { error: "请求体过大" },
+        { status: 413, headers: SUBTITLE_NO_STORE },
+      );
+    }
     return NextResponse.json(
       { error: "无效的 JSON 请求体" },
       { status: 400, headers: SUBTITLE_NO_STORE },
@@ -102,6 +113,7 @@ export async function POST(request: NextRequest) {
   const targetEpisodeCode = rawEpisodeCode && rawEpisodeCode !== "auto" ? rawEpisodeCode : undefined;
 
   const repository = getWorkflowRepository();
+  let result: Awaited<ReturnType<typeof ingestAssrtSubtitlePackage>>;
   try {
     const provider = new AssrtSubtitleProvider({ token });
     const files = await provider.detail(candidateId);
@@ -112,37 +124,45 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const result = await ingestAssrtSubtitlePackage({
+    result = await ingestAssrtSubtitlePackage({
       repository,
       accountId: auth.accountId,
       tmdbId,
       mediaType,
       candidateId,
       files,
+      refreshFiles: () => provider.detail(candidateId),
       ...(allowedSeasons ? { allowedSeasons } : {}),
       ...(seasonNumber !== null ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),
       ...(targetEpisodeCode ? { targetEpisodeCode } : {}),
     });
-
-    const allRows = repository.listLocalSubtitles
-      ? await repository.listLocalSubtitles({ accountId: auth.accountId, tmdbId, mediaType })
-      : [];
-    return NextResponse.json(
-      {
-        ok: result.status === "succeeded",
-        landedCount: result.landedCount,
-        deduplicatedCount: result.deduplicatedCount,
-        skippedCount: result.skippedCount,
-        episodes: result.episodes,
-        ...(result.error ? { error: result.error } : {}),
-        subtitles: allRows.map(serializeLocalSubtitle),
-      },
-      { status: result.status === "succeeded" ? 200 : 422, headers: SUBTITLE_NO_STORE },
-    );
   } catch (err) {
     return NextResponse.json(
       { ok: false, error: err instanceof Error ? err.message : "导入字幕失败，请稍后重试" },
       { status: 422, headers: SUBTITLE_NO_STORE },
     );
   }
+
+  let subtitlesPayload: ReturnType<typeof serializeLocalSubtitle>[] | undefined;
+  try {
+    const allRows = repository.listLocalSubtitles
+      ? await repository.listLocalSubtitles({ accountId: auth.accountId, tmdbId, mediaType })
+      : [];
+    subtitlesPayload = allRows.map(serializeLocalSubtitle);
+  } catch {
+    subtitlesPayload = undefined;
+  }
+  return NextResponse.json(
+    {
+      ok: result.status === "succeeded",
+      landedCount: result.landedCount,
+      deduplicatedCount: result.deduplicatedCount,
+      skippedCount: result.skippedCount,
+      episodes: result.episodes,
+      ...(result.warning ? { warning: result.warning } : {}),
+      ...(result.error ? { error: result.error } : {}),
+      ...(subtitlesPayload !== undefined ? { subtitles: subtitlesPayload } : {}),
+    },
+    { status: result.status === "succeeded" ? 200 : 422, headers: SUBTITLE_NO_STORE },
+  );
 }
