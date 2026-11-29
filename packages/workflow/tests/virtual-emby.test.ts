@@ -1237,4 +1237,161 @@ describe("Virtual Emby Server", () => {
     );
     expect(statusOf(untrackedStill)).toBe(404);
   });
+
+  it("supports root-level Emby/网易爆米花 compatibility endpoints, dual auth headers, Filters/Filters2, and facet filtering", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    await repo.upsertTmdbEnrichment({
+      tmdbKind: "movie",
+      tmdbId: 550,
+      seasonNumber: 0,
+      titleData: {
+        tagline: "Rule #1",
+        voteAverage: 8.4,
+        runtimeMinutes: 139,
+        genres: ["剧情", "惊悚"],
+        studios: ["Fox 2000 Pictures"],
+        people: [{ id: 819, name: "爱德华·诺顿", role: "Narrator", type: "Actor", profilePath: "/n.jpg" }],
+      },
+      fetchedAt: new Date().toISOString(),
+    });
+    const ctx: VirtualEmbyContext = {
+      repository: repo,
+      resolveDownloadLink: vi.fn(),
+      allowProxyStreams: false,
+    };
+
+    // 1. System/Info/Public reports root origin (no /emby suffix) and mediabrowser prefix normalizes cleanly
+    const pub = await handleVirtualEmbyRequest(makeReq("GET", "/mediabrowser/System/Info/Public"), ctx);
+    expect(statusOf(pub)).toBe(200);
+    if (pub.kind === "json") {
+      const body = pub.body as Record<string, unknown>;
+      expect(body["LocalAddress"]).toBe("http://192.168.1.10:3000");
+      expect(body["WanAddress"]).toBe("http://192.168.1.10:3000");
+      expect(body["LocalAddresses"]).toEqual(["http://192.168.1.10:3000"]);
+    }
+
+    // 2. Branding/Configuration is public; AuthenticateByName accepts trimmed token and populates SessionInfo
+    const branding = await handleVirtualEmbyRequest(makeReq("GET", "/Branding/Configuration"), ctx);
+    expect(statusOf(branding)).toBe(200);
+    const authRes = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Users/AuthenticateByName", {
+        authHeader: 'MediaBrowser Client="Filmly", Device="Android", DeviceId="dev1", Version="2.3.0"',
+        body: { Username: "owner", Pw: `  ${ownerToken}  ` },
+      }),
+      ctx,
+    );
+    expect(statusOf(authRes)).toBe(200);
+    if (authRes.kind === "json") {
+      const session = (authRes.body as { SessionInfo: Record<string, unknown> }).SessionInfo;
+      expect(session["Client"]).toBe("Filmly");
+      expect(session["ApplicationVersion"]).toBe("2.3.0");
+      expect(session["PlayState"]).toBeTruthy();
+    }
+
+    // 3. When X-Emby-Authorization omits Token, extractEmbyToken falls through to Authorization header
+    const dualHeaders = new Headers({
+      "X-Emby-Authorization": 'MediaBrowser Client="Filmly", Device="Android", DeviceId="dev1"',
+      Authorization: `Emby Token="${ownerToken}"`,
+    });
+    const endpointRes = await handleVirtualEmbyRequest(
+      {
+        method: "GET",
+        pathSegments: ["System", "Endpoint"],
+        query: new URLSearchParams(),
+        headers: dualHeaders,
+        origin: "https://dirtyfancy.mediaryconnect.app",
+      },
+      ctx,
+    );
+    expect(statusOf(endpointRes)).toBe(200);
+    if (endpointRes.kind === "json") {
+      expect(endpointRes.body).toEqual({ IsLocal: false, IsInNetwork: false });
+    }
+
+    // 4. Users list returns ONLY the authenticated user; DisplayPreferences POST & Playing/Ping return 204
+    const usersRes = await handleVirtualEmbyRequest(makeReq("GET", "/Users", { token: ownerToken }), ctx);
+    expect(statusOf(usersRes)).toBe(200);
+    if (usersRes.kind === "json") {
+      const users = usersRes.body as Array<{ Name: string }>;
+      expect(users).toHaveLength(1);
+      expect(users[0]?.Name).toBe("owner");
+    }
+    expect(
+      statusOf(
+        await handleVirtualEmbyRequest(makeReq("POST", "/DisplayPreferences/usersettings", { token: ownerToken }), ctx),
+      ),
+    ).toBe(204);
+    expect(
+      statusOf(
+        await handleVirtualEmbyRequest(makeReq("POST", "/Sessions/Playing/Ping", { token: ownerToken }), ctx),
+      ),
+    ).toBe(204);
+
+    // 5. User-scoped PlaybackInfo + detail-screen probe routes all return valid 200 payloads
+    const userPb = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Users/u1/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(userPb)).toBe(200);
+    for (const probePath of [
+      "/Items/mov_550/ThemeMedia",
+      "/Users/u1/Items/mov_550/ThemeMedia",
+      "/Users/u1/Items/mov_550/Similar",
+      "/Items/mov_550/Intros",
+      "/Users/u1/Items/mov_550/LocalTrailers",
+      "/Items/mov_550/SpecialFeatures",
+      "/Items/mov_550/Ancestors",
+      "/Movies/mov_550/Similar",
+      "/Movies/Recommendations",
+      "/Shows/Upcoming",
+    ]) {
+      const r = await handleVirtualEmbyRequest(makeReq("GET", probePath, { token: ownerToken }), ctx);
+      expect(statusOf(r), probePath).toBe(200);
+    }
+
+    // 6. Items/Filters & Items/Filters2 return catalog facets; Items honors Genres/Years/PersonIds
+    const filters1 = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/Filters", { token: ownerToken, query: { ParentId: "lib_movies" } }),
+      ctx,
+    );
+    expect(statusOf(filters1)).toBe(200);
+    if (filters1.kind === "json") {
+      const b = filters1.body as { Genres: string[]; Years: number[] };
+      expect(b.Genres).toEqual(["惊悚", "剧情"]);
+      expect(b.Years).toEqual([1999]);
+    }
+    const filters2 = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/Filters2", { token: ownerToken, query: { ParentId: "lib_movies" } }),
+      ctx,
+    );
+    expect(statusOf(filters2)).toBe(200);
+    let genreId = "";
+    if (filters2.kind === "json") {
+      const b = filters2.body as { Genres: Array<{ Name: string; Id: string }> };
+      genreId = b.Genres.find((g) => g.Name === "剧情")?.Id ?? "";
+      expect(genreId).toMatch(/^genre_/);
+    }
+    const byGenre = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items", {
+        token: ownerToken,
+        query: { ParentId: "lib_movies", GenreIds: genreId, Years: "1999", PersonIds: "person_819" },
+      }),
+      ctx,
+    );
+    expect(statusOf(byGenre)).toBe(200);
+    if (byGenre.kind === "json") {
+      expect((byGenre.body as { Items: Array<{ Id: string }> }).Items.map((i) => i.Id)).toEqual(["mov_550"]);
+    }
+    const missYear = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items", {
+        token: ownerToken,
+        query: { ParentId: "lib_movies", Years: "2025" },
+      }),
+      ctx,
+    );
+    if (missYear.kind === "json") {
+      expect((missYear.body as { Items: unknown[] }).Items).toHaveLength(0);
+    }
+  });
 });

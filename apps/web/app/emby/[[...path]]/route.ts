@@ -214,6 +214,17 @@ async function dispatch(
 
     switch (result.kind) {
       case "json":
+        if (
+          result.status === 404 &&
+          typeof result.body === "object" &&
+          result.body !== null &&
+          "error" in result.body &&
+          typeof (result.body as Record<string, unknown>).error === "string" &&
+          ((result.body as Record<string, unknown>).error as string).startsWith("Unsupported Virtual Emby route:")
+        ) {
+          const safeRoute = `/${path.join("/")}`.replace(/[\r\n\t\x00-\x1f\x7f]/g, "_").slice(0, 160);
+          console.warn(`[virtual-emby] 404 unsupported route: ${request.method.toUpperCase()} ${safeRoute}`);
+        }
         return NextResponse.json(result.body, {
           status: result.status,
           headers: mergeHeaders(corsHeaders, result.headers),

@@ -24,16 +24,92 @@ const SESSION_COOKIE_NAME = "mt_session";
 // /api/update/busy and /api/update/hold are called by the updater. It has no session
 // cookie; those routes check the updater token themselves. Redirecting them to /login
 // would break the busy wait and the hold before a swap.
-// /emby is the built-in Virtual Emby server — native players (网易爆米花/Infuse/VidHub)
-// authenticate with Emby tokens or AuthenticateByName inside the route handler itself.
 const HANDLER_GUARDED_API_PREFIXES = [
   "/api/health",
   "/api/workflows/",
   "/api/agent/",
   "/api/update/busy",
   "/api/update/hold",
-  "/emby/",
 ];
+
+// Built-in Virtual Emby server paths: native players authenticate via Emby tokens or
+// AuthenticateByName inside `/emby/[[...path]]/route.ts` itself. Players without a path
+// input (e.g. 网易爆米花 / Jellyfin / Infuse root mode) call standard Emby/Jellyfin root
+// API segments directly without a `/emby` prefix; we rewrite those internally to `/emby/...`
+// for BOTH LAN and remote requests so every client connects with just host + port.
+// None of these top-level segments collide with Next.js app routes (`/`, `/activity`,
+// `/api`, `/emby`, `/foreign-work`, `/login`, `/notifications`, `/settings`, `/show`, `/w`).
+const EMBY_PREFIX_ALIASES = new Set(["emby", "mediabrowser", "jellyfin"]);
+const EMBY_EXACT_OR_SUBPATH_SEGMENTS = new Set(["items", "sessions", "users", "genres", "studios", "persons"]);
+const EMBY_SUBPATH_ONLY_SEGMENTS = new Set([
+  "system",
+  "shows",
+  "videos",
+  "library",
+  "displaypreferences",
+  "search",
+  "branding",
+  "movies",
+]);
+
+/** Fail-closed guard against dot-segment or encoded separator traversal attempts
+ *  (e.g. `/Users/../../settings` or `/Users/%2e%2e/%2e%2e/settings`) that could
+ *  otherwise escape the `/emby` prefix after URL normalization. */
+function hasUnsafeEmbyPathSegment(pathname: string): boolean {
+  if (pathname.includes("\\")) return true;
+  for (const seg of pathname.split("/")) {
+    if (!seg) continue;
+    if (seg === "." || seg === "..") return true;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return true;
+    }
+    if (
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Determine whether `pathname` targets the built-in Virtual Emby server:
+ *  - `"pass"`: already on canonical lowercase `/emby` or `/emby/...` (let route handler run directly)
+ *  - `string`: canonical `/emby...` pathname to internally rewrite to
+ *  - `null`: not a Virtual Emby route (proceed to normal web auth gate) */
+function resolveVirtualEmbyRoute(pathname: string): "pass" | string | null {
+  if (hasUnsafeEmbyPathSegment(pathname)) {
+    return null;
+  }
+  const rawSegments = pathname.split("/").filter(Boolean);
+  if (rawSegments.length === 0) {
+    return null;
+  }
+  const firstRaw = rawSegments[0]!;
+  const firstLower = firstRaw.toLowerCase();
+
+  if (EMBY_PREFIX_ALIASES.has(firstLower)) {
+    if (firstRaw === "emby" && !pathname.includes("//")) {
+      return "pass";
+    }
+    const rest = rawSegments.slice(1).join("/");
+    return rest ? `/emby/${rest}` : "/emby";
+  }
+
+  if (
+    EMBY_EXACT_OR_SUBPATH_SEGMENTS.has(firstLower) ||
+    (EMBY_SUBPATH_ONLY_SEGMENTS.has(firstLower) && rawSegments.length >= 2)
+  ) {
+    return `/emby/${rawSegments.join("/")}`;
+  }
+
+  return null;
+}
 
 /** 经隧道的远程请求判定。与 workflow-runtime.isRemoteRequest() 保持一致：
  *  用 cf-ray/cdn-loop 而非仅 cf-connecting-ip（后者可被 zone 规则删除 → fail-open）。 */
@@ -46,15 +122,27 @@ function isRemoteRequest(request: NextRequest): boolean {
 }
 
 export function proxy(request: NextRequest): NextResponse {
+  // Dispatch Virtual Emby routes BEFORE the web session gate so both LAN and remote
+  // Emby clients work with or without a `/emby` path prefix. `/emby/[[...path]]/route.ts`
+  // enforces `isVirtualEmbyEnabled` (404 when off) and Emby token auth (401 when missing).
+  const embyTarget = resolveVirtualEmbyRoute(request.nextUrl.pathname);
+  if (embyTarget === "pass") {
+    return NextResponse.next();
+  }
+  if (embyTarget !== null) {
+    const url = request.nextUrl.clone();
+    url.pathname = embyTarget;
+    if (url.pathname === "/emby" || url.pathname.startsWith("/emby/")) {
+      return NextResponse.rewrite(url);
+    }
+  }
+
   const multiUser = process.env.MEDIA_TRACK_MULTI_USER === "1";
   const gated = multiUser || isRemoteRequest(request);
   if (!gated) {
     return NextResponse.next();
   }
-  if (
-    request.nextUrl.pathname === "/emby" ||
-    HANDLER_GUARDED_API_PREFIXES.some((prefix) => request.nextUrl.pathname.startsWith(prefix))
-  ) {
+  if (HANDLER_GUARDED_API_PREFIXES.some((prefix) => request.nextUrl.pathname.startsWith(prefix))) {
     return NextResponse.next();
   }
   const hasSession = Boolean(request.cookies.get(SESSION_COOKIE_NAME)?.value);

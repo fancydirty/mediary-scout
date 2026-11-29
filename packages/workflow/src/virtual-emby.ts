@@ -482,21 +482,25 @@ interface AccountCatalog {
 
 // ── Auth Helpers ─────────────────────────────────────────────────────────────
 
+const QUERY_TOKEN_KEYS = new Set(["api_key", "apikey", "x-emby-token", "x-mediabrowser-token", "token"]);
+
 export function extractEmbyToken(headers: Headers, query: URLSearchParams): string | null {
-  const direct =
-    headers.get("x-emby-token") ??
-    headers.get("x-mediabrowser-token") ??
-    query.get("api_key") ??
-    query.get("ApiKey") ??
-    query.get("X-Emby-Token") ??
-    query.get("token");
-  if (direct && direct.trim()) {
-    return direct.trim();
+  const directHeader = headers.get("x-emby-token") ?? headers.get("x-mediabrowser-token");
+  if (directHeader && directHeader.trim()) {
+    return directHeader.trim();
   }
-  const authHeader = headers.get("x-emby-authorization") ?? headers.get("authorization") ?? "";
-  const match = /\bToken\s*=\s*"([^"]+)"/i.exec(authHeader) ?? /\bToken\s*=\s*([^\s,]+)/i.exec(authHeader);
-  if (match?.[1]?.trim()) {
-    return match[1].trim();
+  for (const [key, value] of query.entries()) {
+    if (QUERY_TOKEN_KEYS.has(key.toLowerCase()) && value.trim()) {
+      return value.trim();
+    }
+  }
+  for (const headerName of ["x-emby-authorization", "authorization"] as const) {
+    const authHeader = headers.get(headerName);
+    if (!authHeader) continue;
+    const match = /\bToken\s*=\s*"([^"]+)"/i.exec(authHeader) ?? /\bToken\s*=\s*([^\s,]+)/i.exec(authHeader);
+    if (match?.[1]?.trim()) {
+      return match[1].trim();
+    }
   }
   return null;
 }
@@ -532,23 +536,40 @@ async function authenticateByToken(repo: WorkflowRepository, token: string): Pro
 
 function normalizeEmbySegments(segments: string[]): string[] {
   let start = 0;
-  while (
-    start < segments.length &&
-    (segments[start]!.toLowerCase() === "emby" || segments[start]!.toLowerCase() === "jellyfin")
-  ) {
-    start += 1;
+  while (start < segments.length) {
+    const seg = segments[start]!.toLowerCase();
+    if (seg === "emby" || seg === "jellyfin" || seg === "mediabrowser") {
+      start += 1;
+    } else {
+      break;
+    }
   }
   return segments.slice(start).filter((s) => s.length > 0);
 }
 
-function parseClientHeader(headers: Headers): { client: string; device: string; deviceId: string } {
-  const raw = headers.get("x-emby-authorization") ?? headers.get("authorization") ?? "";
-  const grab = (key: string, fallback: string) =>
-    new RegExp(`\\b${key}\\s*=\\s*"([^"]+)"`, "i").exec(raw)?.[1] ?? fallback;
+function parseClientHeader(headers: Headers): {
+  client: string;
+  device: string;
+  deviceId: string;
+  version: string;
+} {
+  const candidates = [headers.get("x-emby-authorization"), headers.get("authorization")].filter(
+    (v): v is string => Boolean(v),
+  );
+  const grab = (key: string, fallback: string) => {
+    const quoted = new RegExp(`\\b${key}\\s*=\\s*"([^"]+)"`, "i");
+    const bare = new RegExp(`\\b${key}\\s*=\\s*([^\\s,]+)`, "i");
+    for (const raw of candidates) {
+      const hit = quoted.exec(raw)?.[1] ?? bare.exec(raw)?.[1];
+      if (hit?.trim()) return hit.trim();
+    }
+    return fallback;
+  };
   return {
     client: grab("Client", headers.get("user-agent")?.slice(0, 48) || "Emby Client"),
     device: grab("Device", "Media Player"),
     deviceId: grab("DeviceId", "mediary-client"),
+    version: grab("Version", "1.0.0"),
   };
 }
 
@@ -1954,7 +1975,10 @@ export async function handleVirtualEmbyRequest(
       kind: "json",
       status: 200,
       body: {
-        LocalAddress: `${origin}/emby`,
+        LocalAddress: origin,
+        WanAddress: origin,
+        LocalAddresses: [origin],
+        RemoteAddresses: [origin],
         ServerName: VIRTUAL_EMBY_SERVER_NAME,
         Version: VIRTUAL_EMBY_VERSION,
         ProductName: "Emby Server",
@@ -1963,6 +1987,15 @@ export async function handleVirtualEmbyRequest(
         StartupWizardCompleted: true,
       },
     };
+  }
+
+  if (method === "GET" && lower[0] === "branding") {
+    if (lower[1] === "configuration") {
+      return { kind: "json", status: 200, body: { LoginDisclaimer: "", CustomCss: "" } };
+    }
+    if (lower[1] === "css" || lower[1] === "css.css") {
+      return { kind: "text", status: 200, body: "" };
+    }
   }
 
   if (method === "GET" && lower[0] === "users" && lower[1] === "public") {
@@ -2106,7 +2139,10 @@ export async function handleVirtualEmbyRequest(
       kind: "json",
       status: 200,
       body: {
-        LocalAddress: `${origin}/emby`,
+        LocalAddress: origin,
+        WanAddress: origin,
+        LocalAddresses: [origin],
+        RemoteAddresses: [origin],
         ServerName: VIRTUAL_EMBY_SERVER_NAME,
         Version: VIRTUAL_EMBY_VERSION,
         ProductName: "Emby Server",
@@ -2125,6 +2161,17 @@ export async function handleVirtualEmbyRequest(
     };
   }
 
+  if (method === "GET" && lower[0] === "system" && lower[1] === "endpoint") {
+    return {
+      kind: "json",
+      status: 200,
+      body: {
+        IsLocal: allowProxyStreams,
+        IsInNetwork: allowProxyStreams,
+      },
+    };
+  }
+
   if (method === "GET" && lower[0] === "system" && lower[1] === "configuration") {
     return {
       kind: "json",
@@ -2137,18 +2184,23 @@ export async function handleVirtualEmbyRequest(
     };
   }
 
-  if (method === "GET" && lower[0] === "displaypreferences") {
-    return {
-      kind: "json",
-      status: 200,
-      body: {
-        Id: segments[1] ?? "usersettings",
-        SortBy: "SortName",
-        SortOrder: "Ascending",
-        Client: "emby",
-        CustomPrefs: {},
-      },
-    };
+  if (lower[0] === "displaypreferences") {
+    if (method === "POST") {
+      return { kind: "empty", status: 204 };
+    }
+    if (method === "GET") {
+      return {
+        kind: "json",
+        status: 200,
+        body: {
+          Id: segments[1] ?? "usersettings",
+          SortBy: "SortName",
+          SortOrder: "Ascending",
+          Client: "emby",
+          CustomPrefs: {},
+        },
+      };
+    }
   }
 
   if (lower[0] === "sessions") {
@@ -2162,6 +2214,9 @@ export async function handleVirtualEmbyRequest(
       return { kind: "empty", status: 204 };
     }
     if (method === "POST" && lower[1] === "playing") {
+      if (lower[2] === "ping") {
+        return { kind: "empty", status: 204 };
+      }
       return handlePlaybackReport(lower[2] ?? "start", req.body, account.id, ctx.repository, nowIso);
     }
   }
@@ -2185,8 +2240,63 @@ export async function handleVirtualEmbyRequest(
     }
   }
 
+  if (method === "GET" && lower[0] === "users" && lower.length === 1) {
+    // Only ever expose the authenticated user's own profile (preserves multi-user isolation).
+    return { kind: "json", status: 200, body: [buildUserDto(account, serverId)] };
+  }
+
   if (method === "GET" && lower[0] === "users" && lower.length === 2) {
     return { kind: "json", status: 200, body: buildUserDto(account, serverId) };
+  }
+
+  // Lightweight empty-collection probe endpoints commonly requested by native players
+  // (网易爆米花 / VidHub / Infuse / Yamby / Emby / Jellyfin) on detail screens.
+  if (method === "GET") {
+    const itemSubResource =
+      lower[0] === "items" && segments[1] && lower.length === 3
+        ? lower[2]
+        : lower[0] === "users" && lower[2] === "items" && segments[3] && lower.length === 5
+          ? lower[4]
+          : null;
+    if (itemSubResource === "thememedia") {
+      return {
+        kind: "json",
+        status: 200,
+        body: {
+          ThemeVideosResult: { Items: [], TotalRecordCount: 0 },
+          ThemeSongsResult: { Items: [], TotalRecordCount: 0 },
+          SoundtrackSongsResult: { Items: [], TotalRecordCount: 0 },
+        },
+      };
+    }
+    if (
+      itemSubResource === "similar" ||
+      itemSubResource === "themesongs" ||
+      itemSubResource === "themevideos" ||
+      itemSubResource === "intros"
+    ) {
+      return { kind: "json", status: 200, body: { Items: [], TotalRecordCount: 0, StartIndex: 0 } };
+    }
+    if (
+      itemSubResource === "localtrailers" ||
+      itemSubResource === "specialfeatures" ||
+      itemSubResource === "ancestors" ||
+      itemSubResource === "externalidinfos"
+    ) {
+      return { kind: "json", status: 200, body: [] };
+    }
+    if ((lower[0] === "movies" || lower[0] === "shows") && segments[1] && lower[2] === "similar") {
+      return { kind: "json", status: 200, body: { Items: [], TotalRecordCount: 0, StartIndex: 0 } };
+    }
+    if (lower[0] === "shows" && lower[1] === "upcoming") {
+      return { kind: "json", status: 200, body: { Items: [], TotalRecordCount: 0, StartIndex: 0 } };
+    }
+    if (lower[0] === "movies" && lower[1] === "recommendations") {
+      return { kind: "json", status: 200, body: [] };
+    }
+    if (lower[0] === "videos" && segments[1] && lower[2] === "additionalparts") {
+      return { kind: "json", status: 200, body: { Items: [], TotalRecordCount: 0 } };
+    }
   }
 
   // ── 4. Catalog-backed endpoints ──────────────────────────────────────────
@@ -2248,6 +2358,34 @@ export async function handleVirtualEmbyRequest(
     };
   }
 
+  // Filters: GET /Items/Filters & GET /Items/Filters2 (genre / year / studio filter bar)
+  if (method === "GET" && lower[0] === "items" && (lower[1] === "filters" || lower[1] === "filters2")) {
+    const parentId = req.query.get("ParentId") ?? req.query.get("parentId") ?? undefined;
+    const { genres, studios, years } = collectCatalogFilters(catalog, parentId);
+    if (lower[1] === "filters2") {
+      return {
+        kind: "json",
+        status: 200,
+        body: {
+          Genres: genres.map((name) => ({ Name: name, Id: deterministicNamedId("genre", name) })),
+          Studios: studios.map((name) => ({ Name: name, Id: deterministicNamedId("studio", name) })),
+          Tags: [],
+          OfficialRatings: [],
+        },
+      };
+    }
+    return {
+      kind: "json",
+      status: 200,
+      body: {
+        Genres: genres,
+        Tags: [],
+        OfficialRatings: [],
+        Years: years,
+      },
+    };
+  }
+
   // Latest: GET /Users/{uid}/Items/Latest (returns BARE array!)
   if (method === "GET" && lower[0] === "users" && lower[2] === "items" && lower[3] === "latest") {
     const parentId = req.query.get("ParentId") ?? req.query.get("parentId") ?? "";
@@ -2279,7 +2417,11 @@ export async function handleVirtualEmbyRequest(
   if (
     method === "GET" &&
     ((lower[0] === "users" && lower[2] === "items" && lower.length === 4 && lower[3] !== "latest" && lower[3] !== "resume") ||
-      (lower[0] === "items" && lower.length === 2 && lower[1] !== "counts"))
+      (lower[0] === "items" &&
+        lower.length === 2 &&
+        lower[1] !== "counts" &&
+        lower[1] !== "filters" &&
+        lower[1] !== "filters2"))
   ) {
     const itemId = lower[0] === "users" ? segments[3]! : segments[1]!;
     const movie = catalog.movieById.get(itemId);
@@ -2364,15 +2506,20 @@ export async function handleVirtualEmbyRequest(
     return { kind: "json", status: 200, body: dto };
   }
 
-  // Similar: GET /Items/{itemId}/Similar
-  if (method === "GET" && lower[0] === "items" && lower[2] === "similar") {
-    return { kind: "json", status: 200, body: { Items: [], TotalRecordCount: 0 } };
-  }
-
-  // PlaybackInfo: GET|POST /Items/{itemId}/PlaybackInfo
-  if ((method === "GET" || method === "POST") && lower[0] === "items" && segments[1] && lower[2] === "playbackinfo") {
-    const pbMovie = catalog.movieById.get(segments[1]);
-    const pbEpisode = catalog.episodeById.get(segments[1]);
+  // PlaybackInfo: GET|POST /Items/{itemId}/PlaybackInfo OR /Users/{uid}/Items/{itemId}/PlaybackInfo
+  const playbackInfoItemId =
+    (method === "GET" || method === "POST") && lower[0] === "items" && segments[1] && lower[2] === "playbackinfo"
+      ? segments[1]
+      : (method === "GET" || method === "POST") &&
+          lower[0] === "users" &&
+          lower[2] === "items" &&
+          segments[3] &&
+          lower[4] === "playbackinfo"
+        ? segments[3]
+        : null;
+  if (playbackInfoItemId) {
+    const pbMovie = catalog.movieById.get(playbackInfoItemId);
+    const pbEpisode = catalog.episodeById.get(playbackInfoItemId);
     if (pbMovie) {
       await maybeWarmAndHydrateCatalog({
         catalog,
@@ -2391,7 +2538,7 @@ export async function handleVirtualEmbyRequest(
         nowMs,
       });
     }
-    return handlePlaybackInfo(catalog, segments[1], dtoCtx, ctx.repository, ctx.listDirectoryTree);
+    return handlePlaybackInfo(catalog, playbackInfoItemId, dtoCtx, ctx.repository, ctx.listDirectoryTree);
   }
 
   // Items query: GET /Users/{uid}/Items OR GET /Items
@@ -2405,6 +2552,12 @@ export async function handleVirtualEmbyRequest(
     const includeItemTypes = parseCsvSet(req.query.get("IncludeItemTypes") ?? req.query.get("includeItemTypes"));
     const excludeItemTypes = parseCsvSet(req.query.get("ExcludeItemTypes") ?? req.query.get("excludeItemTypes"));
     const filters = parseCsvSet(req.query.get("Filters") ?? req.query.get("filters"));
+    const genres = parseDelimitedSet(req.query.get("Genres") ?? req.query.get("genres"));
+    const genreIds = parseDelimitedSet(req.query.get("GenreIds") ?? req.query.get("genreIds"));
+    const studios = parseDelimitedSet(req.query.get("Studios") ?? req.query.get("studios"));
+    const studioIds = parseDelimitedSet(req.query.get("StudioIds") ?? req.query.get("studioIds"));
+    const personIds = parseDelimitedSet(req.query.get("PersonIds") ?? req.query.get("personIds"));
+    const years = parseYearSet(req.query.get("Years") ?? req.query.get("years"));
     const recursive = (req.query.get("Recursive") ?? req.query.get("recursive") ?? "").toLowerCase() === "true";
     const searchTerm = (req.query.get("SearchTerm") ?? req.query.get("searchTerm") ?? "").trim() || undefined;
     const sortBy = req.query.get("SortBy") ?? req.query.get("sortBy") ?? "SortName";
@@ -2436,6 +2589,12 @@ export async function handleVirtualEmbyRequest(
       ...(includeItemTypes.size > 0 ? { includeItemTypes } : {}),
       ...(excludeItemTypes.size > 0 ? { excludeItemTypes } : {}),
       ...(filters.size > 0 ? { filters } : {}),
+      ...(genres.size > 0 ? { genres } : {}),
+      ...(genreIds.size > 0 ? { genreIds } : {}),
+      ...(studios.size > 0 ? { studios } : {}),
+      ...(studioIds.size > 0 ? { studioIds } : {}),
+      ...(personIds.size > 0 ? { personIds } : {}),
+      ...(years.size > 0 ? { years } : {}),
       recursive,
       ...(searchTerm ? { searchTerm } : {}),
       sortBy,
@@ -2569,11 +2728,6 @@ export async function handleVirtualEmbyRequest(
     return { kind: "json", status: 200, body: { Items: [], TotalRecordCount: 0, StartIndex: 0 } };
   }
 
-  // AdditionalParts: GET /Videos/{itemId}/AdditionalParts
-  if (method === "GET" && lower[0] === "videos" && segments[1] && lower[2] === "additionalparts") {
-    return { kind: "json", status: 200, body: { Items: [], TotalRecordCount: 0 } };
-  }
-
   return {
     kind: "json",
     status: 404,
@@ -2625,7 +2779,7 @@ async function handleAuthenticateByName(
   }
 
   const storedToken = (await repo.getAccountSetting(account.id, VIRTUAL_EMBY_SETTING_KEYS.token))?.trim() ?? "";
-  let authenticated = Boolean(storedToken && safeTokenEquals(pw, storedToken));
+  let authenticated = Boolean(storedToken && safeTokenEquals(pw.trim(), storedToken));
   if (!authenticated && account.passwordHash) {
     authenticated = await verifyPassword(pw, account.passwordHash);
   }
@@ -2644,12 +2798,26 @@ async function handleAuthenticateByName(
     body: {
       User: userDto,
       SessionInfo: {
+        PlayState: {
+          CanSeek: false,
+          IsPaused: false,
+          IsMuted: false,
+          RepeatMode: "RepeatNone",
+        },
+        AdditionalUsers: [],
+        Capabilities: {
+          PlayableMediaTypes: ["Video"],
+          SupportedCommands: [],
+          SupportsMediaControl: false,
+          SupportsPersistentIdentifier: true,
+        },
         Id: randomUUID().replace(/-/g, ""),
         UserId: userDto["Id"],
         UserName: account.username,
         Client: clientInfo.client,
         DeviceName: clientInfo.device,
         DeviceId: clientInfo.deviceId,
+        ApplicationVersion: clientInfo.version,
         ServerId: serverId,
         SupportsRemoteControl: false,
       },
@@ -3339,12 +3507,57 @@ function findSingleItemDto(
   return null;
 }
 
+function collectCatalogFilters(
+  catalog: AccountCatalog,
+  parentId?: string,
+): { genres: string[]; studios: string[]; years: number[] } {
+  const genreSet = new Set<string>();
+  const studioSet = new Set<string>();
+  const yearSet = new Set<number>();
+  const parent = parentId ? parseEmbyItemId(parentId) : null;
+  if (parentId && !parent) {
+    return { genres: [], studios: [], years: [] };
+  }
+  const includeMovies = !parent || (parent.kind === "library" && parent.library === "movies");
+  const includeTv = !parent || (parent.kind === "library" && parent.library === "tv");
+  const includeAnime = !parent || (parent.kind === "library" && parent.library === "anime");
+
+  const absorb = (year: number | undefined, enrichment: TmdbTitleEnrichment | null) => {
+    if (year && Number.isInteger(year) && year > 1800) yearSet.add(year);
+    if (!enrichment) return;
+    for (const g of enrichment.genres) genreSet.add(g);
+    for (const s of enrichment.studios) studioSet.add(s);
+  };
+
+  if (includeMovies) {
+    for (const m of catalog.movies) absorb(m.title.year, m.enrichment);
+  }
+  if (includeTv) {
+    for (const s of catalog.tvSeries) absorb(s.title.year, s.enrichment);
+  }
+  if (includeAnime) {
+    for (const s of catalog.animeSeries) absorb(s.title.year, s.enrichment);
+  }
+
+  return {
+    genres: [...genreSet].sort((a, b) => a.localeCompare(b, "zh-Hans-CN")),
+    studios: [...studioSet].sort((a, b) => a.localeCompare(b, "zh-Hans-CN")),
+    years: [...yearSet].sort((a, b) => b - a),
+  };
+}
+
 interface ItemQueryOptions {
   parentId?: string;
   ids?: Set<string>;
   includeItemTypes?: Set<string>;
   excludeItemTypes?: Set<string>;
   filters?: Set<string>;
+  genres?: Set<string>;
+  genreIds?: Set<string>;
+  studios?: Set<string>;
+  studioIds?: Set<string>;
+  personIds?: Set<string>;
+  years?: Set<number>;
   recursive: boolean;
   searchTerm?: string;
   sortBy: string;
@@ -3447,6 +3660,44 @@ function queryItems(
     }
   }
 
+  // Apply metadata facet filters (Genres / GenreIds / Studios / StudioIds / PersonIds / Years)
+  if (opts.genres && opts.genres.size > 0) {
+    dtos = dtos.filter((d) => {
+      const list = Array.isArray(d["Genres"]) ? d["Genres"] : [];
+      return list.some((g) => typeof g === "string" && opts.genres!.has(g.toLowerCase()));
+    });
+  }
+  if (opts.genreIds && opts.genreIds.size > 0) {
+    dtos = dtos.filter((d) => {
+      const list = Array.isArray(d["GenreItems"]) ? d["GenreItems"] : [];
+      return list.some((g) => isRecord(g) && typeof g["Id"] === "string" && opts.genreIds!.has(g["Id"].toLowerCase()));
+    });
+  }
+  if (opts.studios && opts.studios.size > 0) {
+    dtos = dtos.filter((d) => {
+      const list = Array.isArray(d["Studios"]) ? d["Studios"] : [];
+      return list.some((s) => isRecord(s) && typeof s["Name"] === "string" && opts.studios!.has(s["Name"].toLowerCase()));
+    });
+  }
+  if (opts.studioIds && opts.studioIds.size > 0) {
+    dtos = dtos.filter((d) => {
+      const list = Array.isArray(d["Studios"]) ? d["Studios"] : [];
+      return list.some((s) => isRecord(s) && typeof s["Id"] === "string" && opts.studioIds!.has(s["Id"].toLowerCase()));
+    });
+  }
+  if (opts.personIds && opts.personIds.size > 0) {
+    dtos = dtos.filter((d) => {
+      const list = Array.isArray(d["People"]) ? d["People"] : [];
+      return list.some((p) => isRecord(p) && typeof p["Id"] === "string" && opts.personIds!.has(p["Id"].toLowerCase()));
+    });
+  }
+  if (opts.years && opts.years.size > 0) {
+    dtos = dtos.filter((d) => {
+      const y = Number(d["ProductionYear"] ?? 0);
+      return Number.isInteger(y) && opts.years!.has(y);
+    });
+  }
+
   // Apply SearchTerm
   if (opts.searchTerm) {
     const q = opts.searchTerm.toLowerCase();
@@ -3465,6 +3716,11 @@ function queryItems(
   dtos.sort((a, b) => {
     if (primarySort === "datecreated") {
       return dir * String(a["DateCreated"] ?? "").localeCompare(String(b["DateCreated"] ?? ""));
+    }
+    if (primarySort === "communityrating") {
+      const ra = Number(a["CommunityRating"] ?? 0);
+      const rb = Number(b["CommunityRating"] ?? 0);
+      if (ra !== rb) return dir * (ra - rb);
     }
     if (primarySort === "premieredate" || primarySort === "productionyear") {
       const ya = Number(a["ProductionYear"] ?? 0);
@@ -3572,6 +3828,26 @@ function parseCsvSet(raw: string | null): Set<string> {
       .map((s) => s.trim().toLowerCase())
       .filter((s) => s.length > 0),
   );
+}
+
+function parseDelimitedSet(raw: string | null): Set<string> {
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(/[,|]/)
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => s.length > 0),
+  );
+}
+
+function parseYearSet(raw: string | null): Set<number> {
+  if (!raw) return new Set();
+  const out = new Set<number>();
+  for (const part of raw.split(/[,|]/)) {
+    const n = Number(part.trim());
+    if (Number.isInteger(n) && n > 1800) out.add(n);
+  }
+  return out;
 }
 
 function parseNonNegInt(raw: string | null, fallback: number): number {
