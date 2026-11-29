@@ -36,7 +36,7 @@ export const MAX_ZIP_SUBTITLE_FILES = 120;
 export const MAX_LOCAL_SUBTITLES_PER_EPISODE = 16;
 const SUBTITLE_DOWNLOAD_TIMEOUT_MS = 20_000;
 const MAX_DOWNLOAD_REDIRECT_HOPS = 5;
-const DOWNLOAD_CONCURRENCY = 4;
+const DOWNLOAD_CONCURRENCY = 3; // 3 × 20 MiB max per-file cap = 60 MiB <= 64 MiB cumulative cap
 
 export type LocalSubtitleStorePort = Pick<
   WorkflowRepository,
@@ -338,8 +338,8 @@ export function extractSubtitlesFromZip(zipBytes: Buffer): ExtractedSubtitleEntr
         data = zlib.inflateRawSync(compressedSlice, { maxOutputLength: maxEntryOut });
       }
     } catch {
-      // Charge failed/oversized inflation attempts against cumulative budget to prevent CPU spin bombs.
-      totalAttemptedBytes += Math.max(uncompressedSize, Math.min(maxEntryOut, compressedSlice.byteLength * 4));
+      // A bounded inflate may have produced up to maxEntryOut before throwing; charge that full allowance.
+      totalAttemptedBytes += maxEntryOut;
       continue;
     }
 
@@ -505,7 +505,12 @@ export async function downloadExternalSubtitleBytes(
 
 // ── Episode Target Matching ──────────────────────────────────────────────────
 
-const EXPLICIT_SEASON_EPISODE_RE = /(?:^|[/\\\s._\-[\]()【（])S0*(\d{1,2})E0*(\d{1,3})(?=$|[/\\\s._\-[\]()】）vV])/i;
+const EXPLICIT_SEASON_EPISODE_RE = /(?:^|[/\\\s._\-[\]()【（])S0*(\d{1,2})E0*(\d{1,4})(?=$|[/\\\s._\-[\]()】）vV])/i;
+
+function extractExplicitSeasonEpisode(filePathOrName: string): RegExpExecArray | null {
+  const basename = path.win32.basename(filePathOrName);
+  return EXPLICIT_SEASON_EPISODE_RE.exec(basename) ?? EXPLICIT_SEASON_EPISODE_RE.exec(filePathOrName);
+}
 
 export function resolveSubtitleTargetForFile(input: {
   fileName: string;
@@ -531,7 +536,7 @@ export function resolveSubtitleTargetForFile(input: {
     if (!Number.isInteger(season) || season < 0 || !Number.isInteger(episode) || episode <= 0) return null;
     // Reject files that explicitly belong to a DIFFERENT episode so multi-episode packs do not
     // pollute or consume the chosen episode's quota with unrelated files.
-    const explicit = EXPLICIT_SEASON_EPISODE_RE.exec(input.fileName);
+    const explicit = extractExplicitSeasonEpisode(input.fileName);
     if (explicit && (Number(explicit[1]) !== season || Number(explicit[2]) !== episode)) {
       return null;
     }
@@ -544,8 +549,8 @@ export function resolveSubtitleTargetForFile(input: {
   const allowedSet =
     input.allowedSeasons && input.allowedSeasons.length > 0 ? new Set(input.allowedSeasons) : null;
 
-  // 1. Explicit SxxEyy in filename or archive folder path works across multi-season packages.
-  const explicit = EXPLICIT_SEASON_EPISODE_RE.exec(input.fileName);
+  // 1. Explicit SxxEyy in basename (preferred) or archive folder path works across multi-season packages.
+  const explicit = extractExplicitSeasonEpisode(input.fileName);
   if (explicit) {
     const season = Number(explicit[1]);
     const episode = Number(explicit[2]);
@@ -558,12 +563,12 @@ export function resolveSubtitleTargetForFile(input: {
     return null;
   }
 
-  // 2. Fallback to single-season episode patterns (`EP01`, `[01]`, `第01集`, `- 01`).
+  // 2. Fallback to single-season episode patterns on basename ONLY (never folder names like "Volume 2/").
   const fallbackSeason =
     input.defaultSeasonNumber ??
     (input.allowedSeasons && input.allowedSeasons.length === 1 ? input.allowedSeasons[0] : undefined);
   if (fallbackSeason !== undefined && fallbackSeason >= 0) {
-    const code = inferSubtitleEpisodeCode(input.fileName, fallbackSeason);
+    const code = inferSubtitleEpisodeCode(path.win32.basename(input.fileName), fallbackSeason);
     if (code) {
       return { seasonNumber: fallbackSeason, episodeCode: code };
     }
@@ -739,19 +744,25 @@ export async function deleteLocalSubtitleFileAndRecord(input: {
   }
 
   const rootDir = input.rootDir ?? resolveLocalSubtitlesRootDir();
+  // Two-phase deletion on the same filesystem:
+  // 1. Stage file aside via atomic rename (verifies disk permissions before DB delete, without destroying bytes).
+  // 2. Delete DB row — if DB delete fails, rename restores the file so the row remains readable.
+  // 3. Unlink the staged file once DB deletion commits.
+  let stagedOriginalPath: string | null = null;
+  let stagedTrashPath: string | null = null;
   if (existing) {
-    // Unlink file BEFORE removing DB row so transient permission/I/O failures keep the DB
-    // record intact for retry instead of leaking an unreferenced orphan file on disk.
     let fullPath: string | null = null;
     try {
       fullPath = resolveLocalSubtitleFilePath(rootDir, existing.storageKey);
     } catch {
-      // Malformed legacy key: skip disk unlink and still allow DB row cleanup.
       fullPath = null;
     }
     if (fullPath) {
+      const candidateTrash = `${fullPath}.${randomBytes(4).toString("hex")}.del`;
       try {
-        await unlink(fullPath);
+        await rename(fullPath, candidateTrash);
+        stagedOriginalPath = fullPath;
+        stagedTrashPath = candidateTrash;
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
           throw err;
@@ -760,20 +771,32 @@ export async function deleteLocalSubtitleFileAndRecord(input: {
     }
   }
 
-  const deleted = await input.repository.deleteLocalSubtitle({
-    accountId: input.accountId,
-    id: input.id,
-  });
+  let deleted: LocalSubtitle | null;
+  try {
+    deleted = await input.repository.deleteLocalSubtitle({
+      accountId: input.accountId,
+      id: input.id,
+    });
+  } catch (err) {
+    if (stagedOriginalPath && stagedTrashPath) {
+      await rename(stagedTrashPath, stagedOriginalPath).catch(() => undefined);
+    }
+    throw err;
+  }
+
+  if (stagedTrashPath) {
+    await unlink(stagedTrashPath).catch(() => undefined);
+  }
   if (!deleted) return null;
 
-  if (!existing) {
+  if (!existing || deleted.storageKey !== existing.storageKey) {
     try {
       const fullPath = resolveLocalSubtitleFilePath(rootDir, deleted.storageKey);
       await unlink(fullPath).catch((err) => {
         if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
       });
     } catch {
-      // Legacy fallback path when repo did not implement getLocalSubtitleById.
+      // Fallback cleanup when repo did not implement getLocalSubtitleById or key rotated.
     }
   }
   return deleted;
@@ -877,6 +900,7 @@ export async function ingestAssrtSubtitlePackage(input: {
     const preOmittedCount = input.files.length - capped.length;
 
     // Coalesced single-shot URL refresh if signed assrt URLs expire mid-package.
+    // Ambiguous duplicate filenames map to "" so retry never substitutes another file's URL.
     let refreshPromise: Promise<Map<string, string>> | null = null;
     const refreshUrlMap = (): Promise<Map<string, string>> => {
       if (!refreshPromise) {
@@ -886,7 +910,9 @@ export async function ingestAssrtSubtitlePackage(input: {
           try {
             const fresh = await input.refreshFiles();
             for (const f of fresh) {
-              if (f.filename && f.url) map.set(f.filename, f.url);
+              if (f.filename && f.url) {
+                map.set(f.filename, map.has(f.filename) ? "" : f.url);
+              }
             }
           } catch {
             // Best-effort refresh only.
@@ -897,36 +923,48 @@ export async function ingestAssrtSubtitlePackage(input: {
       return refreshPromise;
     };
 
-    // Stream each direct file straight to disk+DB inside the bounded worker pool so we never
-    // accumulate 120 × 20 MiB buffers in memory, and enforce a cumulative package byte budget.
-    let cumulativeBytes = 0;
+    // Stream each direct file straight to disk+DB inside the bounded worker pool and reserve
+    // budget upfront so concurrent downloads can never exceed the 64 MiB cumulative package cap.
+    let committedBytes = 0;
+    let reservedBytes = 0;
     const outcomes = await mapWithConcurrency(capped, DOWNLOAD_CONCURRENCY, async ({ file, cleanName, target }) => {
-      if (cumulativeBytes >= MAX_ZIP_TOTAL_EXTRACTED_BYTES) {
+      const availableBudget = MAX_ZIP_TOTAL_EXTRACTED_BYTES - committedBytes - reservedBytes;
+      if (availableBudget <= 0) {
         return { kind: "budget" as const, error: "字幕包累计体积超过 64 MB 限制" };
       }
-      const remainingBudget = Math.max(1, MAX_ZIP_TOTAL_EXTRACTED_BYTES - cumulativeBytes);
-      const perFileCap = Math.min(MAX_VIRTUAL_EMBY_SUBTITLE_BYTES, remainingBudget);
+      const perFileCap = Math.min(MAX_VIRTUAL_EMBY_SUBTITLE_BYTES, availableBudget);
+      reservedBytes += perFileCap;
 
       let data: Buffer;
       try {
-        data = await fetcher(file.url, {
-          maxBytes: perFileCap,
-          timeoutMs: SUBTITLE_DOWNLOAD_TIMEOUT_MS,
-        });
-      } catch (firstErr) {
-        if (input.refreshFiles && isLikelyExpiredDownloadError(firstErr)) {
-          const refreshed = await refreshUrlMap();
-          const freshUrl = refreshed.get(file.filename);
-          if (freshUrl && freshUrl !== file.url) {
-            try {
-              data = await fetcher(freshUrl, {
-                maxBytes: perFileCap,
-                timeoutMs: SUBTITLE_DOWNLOAD_TIMEOUT_MS,
-              });
-            } catch (retryErr) {
+        // Reuse refreshed URLs immediately for queued files once a refresh has been triggered.
+        const initialRefreshedUrl = refreshPromise ? (await refreshPromise).get(file.filename) : undefined;
+        const attemptUrl = initialRefreshedUrl || file.url;
+        try {
+          data = await fetcher(attemptUrl, {
+            maxBytes: perFileCap,
+            timeoutMs: SUBTITLE_DOWNLOAD_TIMEOUT_MS,
+          });
+        } catch (firstErr) {
+          if (!initialRefreshedUrl && input.refreshFiles && isLikelyExpiredDownloadError(firstErr)) {
+            const refreshed = await refreshUrlMap();
+            const freshUrl = refreshed.get(file.filename);
+            if (freshUrl && freshUrl !== attemptUrl) {
+              try {
+                data = await fetcher(freshUrl, {
+                  maxBytes: perFileCap,
+                  timeoutMs: SUBTITLE_DOWNLOAD_TIMEOUT_MS,
+                });
+              } catch (retryErr) {
+                return {
+                  kind: "download_error" as const,
+                  error: retryErr instanceof Error ? retryErr.message : String(retryErr),
+                };
+              }
+            } else {
               return {
                 kind: "download_error" as const,
-                error: retryErr instanceof Error ? retryErr.message : String(retryErr),
+                error: firstErr instanceof Error ? firstErr.message : String(firstErr),
               };
             }
           } else {
@@ -935,18 +973,15 @@ export async function ingestAssrtSubtitlePackage(input: {
               error: firstErr instanceof Error ? firstErr.message : String(firstErr),
             };
           }
-        } else {
-          return {
-            kind: "download_error" as const,
-            error: firstErr instanceof Error ? firstErr.message : String(firstErr),
-          };
         }
+      } finally {
+        reservedBytes -= perFileCap;
       }
 
-      if (cumulativeBytes + data.byteLength > MAX_ZIP_TOTAL_EXTRACTED_BYTES) {
+      if (committedBytes + data.byteLength > MAX_ZIP_TOTAL_EXTRACTED_BYTES) {
         return { kind: "budget" as const, error: "字幕包累计体积超过 64 MB 限制" };
       }
-      cumulativeBytes += data.byteLength;
+      committedBytes += data.byteLength;
 
       try {
         const saved = await saveLocalSubtitleFile({

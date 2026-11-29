@@ -519,5 +519,60 @@ describe("local-subtitles — persistence, SHA-256 deduplication, assrt & upload
     // 1 prefiltered (S02E01) + 1 failed download (S01E02) = 2 skipped!
     expect(partialRes.skippedCount).toBe(2);
     expect(partialRes.warning).toBeTruthy();
+
+    // 4. Basename explicit token beats folder token; 4-digit episode guard; folder number doesn't leak into fallback.
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "Show.S01E01/Show.S01E02.chs.srt",
+        mediaType: "tv",
+        allowedSeasons: [1],
+      }),
+    ).toEqual({ seasonNumber: 1, episodeCode: "S01E02" });
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "OnePiece.S01E1001.chs.srt",
+        mediaType: "anime",
+        targetSeasonNumber: 1,
+        targetEpisodeCode: "S01E1000",
+      }),
+    ).toBeNull();
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "Volume 2/English.srt",
+        mediaType: "tv",
+        defaultSeasonNumber: 1,
+      }),
+    ).toBeNull();
+
+    // 5. Two-phase delete restores the disk file if the repository delete throws.
+    const savedForDelete = await saveLocalSubtitleFile({
+      repository,
+      rootDir: subsRoot,
+      accountId: "acct_default",
+      tmdbId: 2022,
+      mediaType: "movie",
+      seasonNumber: 0,
+      episodeCode: "MOVIE",
+      fileName: "KeepMe.srt",
+      rawBytes: Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nMust survive DB failure\n"),
+      source: "upload",
+    });
+    const failingDeleteRepo = Object.create(repository) as InMemoryWorkflowRepository;
+    failingDeleteRepo.deleteLocalSubtitle = async () => {
+      throw new Error("simulated DB outage");
+    };
+    await expect(
+      deleteLocalSubtitleFileAndRecord({
+        repository: failingDeleteRepo,
+        accountId: "acct_default",
+        id: savedForDelete.subtitle.id,
+        rootDir: subsRoot,
+      }),
+    ).rejects.toThrow(/simulated DB outage/);
+    const stillThere = await readLocalSubtitleFile({
+      rootDir: subsRoot,
+      storageKey: savedForDelete.subtitle.storageKey,
+    });
+    expect(stillThere?.toString("utf8")).toContain("Must survive DB failure");
   });
 });
