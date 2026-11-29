@@ -330,7 +330,6 @@ describe("MultiDriveStorageV2 — lazy per-drive staging, brand/storageId routin
         return {
           createDirectory: (i) => base.createDirectory(i),
           transferCandidate: (i) => base.transferCandidate(i),
-          transferSubtitleUrls: (i) => base.transferSubtitleUrls(i),
           listTree: (i) => base.listTree(i),
           listSubdirectories: (i) => base.listSubdirectories(i),
           moveFiles: (i) => base.moveFiles(i),

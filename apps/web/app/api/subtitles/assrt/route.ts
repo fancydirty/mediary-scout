@@ -1,0 +1,168 @@
+import { connection, NextResponse, type NextRequest } from "next/server";
+import {
+  AssrtSubtitleProvider,
+  ingestAssrtSubtitlePackage,
+} from "@media-track/workflow";
+import {
+  BodyTooLargeError,
+  SUBTITLE_NO_STORE,
+  parseAllowedSeasons,
+  parsePositiveInt,
+  parseSeasonNumber,
+  parseSubtitleMediaType,
+  readBoundedBodyBytes,
+  requireSubtitleApiAuth,
+  serializeLocalSubtitle,
+} from "../../../../lib/subtitle-api-auth";
+import {
+  getAccountScopedSettings,
+  getAssrtToken,
+  getWorkflowRepository,
+} from "../../../../lib/workflow-runtime";
+
+const MAX_ASSRT_JSON_BODY_BYTES = 64 * 1024;
+
+export async function GET(request: NextRequest) {
+  await connection();
+  const auth = await requireSubtitleApiAuth(request);
+  if (!auth.ok) return auth.response;
+
+  const keyword = (request.nextUrl.searchParams.get("q") ?? "").trim();
+  if (!keyword) {
+    return NextResponse.json(
+      { error: "请输入搜索关键词" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  const token = await getAssrtToken(getAccountScopedSettings(auth.accountId));
+  if (!token) {
+    return NextResponse.json(
+      { error: "请先在设置页配置 assrt.net Token" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  const provider = new AssrtSubtitleProvider({ token });
+  const candidates = await provider.search(keyword);
+  return NextResponse.json({ candidates }, { headers: SUBTITLE_NO_STORE });
+}
+
+export async function POST(request: NextRequest) {
+  await connection();
+  const auth = await requireSubtitleApiAuth(request, { mutating: true });
+  if (!auth.ok) return auth.response;
+
+  let body: Record<string, unknown>;
+  try {
+    const rawBody = await readBoundedBodyBytes(request, MAX_ASSRT_JSON_BODY_BYTES);
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(rawBody));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("invalid body");
+    }
+    body = parsed as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return NextResponse.json(
+        { error: "请求体过大" },
+        { status: 413, headers: SUBTITLE_NO_STORE },
+      );
+    }
+    return NextResponse.json(
+      { error: "无效的 JSON 请求体" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  const candidateId = parsePositiveInt(body["candidateId"]);
+  const tmdbId = parsePositiveInt(body["tmdbId"]);
+  const mediaType = parseSubtitleMediaType(body["mediaType"]);
+  if (!candidateId || !tmdbId || !mediaType) {
+    return NextResponse.json(
+      { error: "缺少有效的 candidateId、tmdbId 或 mediaType" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  const token = await getAssrtToken(getAccountScopedSettings(auth.accountId));
+  if (!token) {
+    return NextResponse.json(
+      { error: "请先在设置页配置 assrt.net Token" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  const rawSeason = body["seasonNumber"];
+  const hasSeason = rawSeason !== undefined && rawSeason !== null && String(rawSeason).trim() !== "";
+  const seasonNumber = hasSeason ? parseSeasonNumber(rawSeason) : null;
+  if (hasSeason && seasonNumber === null) {
+    return NextResponse.json(
+      { error: "无效的 seasonNumber 参数" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+  const allowedSeasonsParsed = parseAllowedSeasons(body["allowedSeasons"]);
+  if (!allowedSeasonsParsed.ok) {
+    return NextResponse.json(
+      { error: "无效的 allowedSeasons 参数" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+  const allowedSeasons = allowedSeasonsParsed.value;
+  const rawEpisodeCode = typeof body["episodeCode"] === "string" ? body["episodeCode"].trim() : "";
+  const targetEpisodeCode = rawEpisodeCode && rawEpisodeCode !== "auto" ? rawEpisodeCode : undefined;
+
+  const repository = getWorkflowRepository();
+  let result: Awaited<ReturnType<typeof ingestAssrtSubtitlePackage>>;
+  try {
+    const provider = new AssrtSubtitleProvider({ token });
+    const files = await provider.detail(candidateId);
+    if (files.length === 0) {
+      return NextResponse.json(
+        { ok: false, error: "该字幕包详情为空或暂时不可用，请换一个候选。" },
+        { status: 422, headers: SUBTITLE_NO_STORE },
+      );
+    }
+
+    result = await ingestAssrtSubtitlePackage({
+      repository,
+      accountId: auth.accountId,
+      tmdbId,
+      mediaType,
+      candidateId,
+      files,
+      refreshFiles: () => provider.detail(candidateId),
+      ...(allowedSeasons ? { allowedSeasons } : {}),
+      ...(seasonNumber !== null ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),
+      ...(targetEpisodeCode ? { targetEpisodeCode } : {}),
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { ok: false, error: err instanceof Error ? err.message : "导入字幕失败，请稍后重试" },
+      { status: 422, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  let subtitlesPayload: ReturnType<typeof serializeLocalSubtitle>[] | undefined;
+  try {
+    const allRows = repository.listLocalSubtitles
+      ? await repository.listLocalSubtitles({ accountId: auth.accountId, tmdbId, mediaType })
+      : [];
+    subtitlesPayload = allRows.map(serializeLocalSubtitle);
+  } catch {
+    subtitlesPayload = undefined;
+  }
+  return NextResponse.json(
+    {
+      ok: result.status === "succeeded",
+      landedCount: result.landedCount,
+      deduplicatedCount: result.deduplicatedCount,
+      skippedCount: result.skippedCount,
+      episodes: result.episodes,
+      ...(result.warning ? { warning: result.warning } : {}),
+      ...(result.error ? { error: result.error } : {}),
+      ...(subtitlesPayload !== undefined ? { subtitles: subtitlesPayload } : {}),
+    },
+    { status: result.status === "succeeded" ? 200 : 422, headers: SUBTITLE_NO_STORE },
+  );
+}

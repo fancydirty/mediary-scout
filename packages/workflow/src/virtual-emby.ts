@@ -28,6 +28,7 @@ import {
   formatByteSize,
   sortDrivesByOrder,
   type EpisodeCopy,
+  type LocalSubtitle,
   type MediaTitle,
   type MediaType,
   type PackageTreeFile,
@@ -38,8 +39,12 @@ import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
 import { countUnindexedSeasonsFromLoadedData } from "./virtual-emby-backfill.js";
 import {
+  LOCAL_SUBTITLE_FILE_ID_PREFIX,
   discoverCopyDirectoryMetadata,
+  getSubtitleFormatSpec,
+  mergeExternalSubtitles,
   type CopyDirectoryMetadata,
+  type DiscoveredExternalSubtitle,
   type VirtualEmbySubtitleCodec,
 } from "./virtual-emby-subtitles.js";
 
@@ -357,6 +362,11 @@ export type VirtualEmbyResult =
       ext: string;
       isText: boolean;
       contentType: string;
+    }
+  | {
+      kind: "local-subtitle";
+      subtitle: LocalSubtitle;
+      contentType: string;
     };
 
 // ── Internal Catalog Model ───────────────────────────────────────────────────
@@ -532,82 +542,114 @@ function resolveDirectoryIdForCopy(
   return sameDrive ? sameDrive.season.storageDirectoryId.trim() : null;
 }
 
+async function loadLocalSubtitlesForItem(
+  repo: WorkflowRepository,
+  input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber: number;
+    episodeCode: string;
+  },
+): Promise<{ ok: true; subtitles: LocalSubtitle[] } | { ok: false }> {
+  if (!repo.listLocalSubtitles) return { ok: true, subtitles: [] };
+  try {
+    const subtitles = await repo.listLocalSubtitles(input);
+    return { ok: true, subtitles };
+  } catch {
+    return { ok: false };
+  }
+}
+
 async function resolveMetadataForCopies(
   copies: readonly PlayableCopy[],
   item: { kind: "movie" } | { kind: "episode"; seasonNumber: number; episodeCode: string },
   listDirectoryTree?: VirtualEmbyContext["listDirectoryTree"],
+  localSubtitles: readonly LocalSubtitle[] = [],
 ): Promise<Map<string, CopyDirectoryMetadata>> {
   const out = new Map<string, CopyDirectoryMetadata>();
-  if (!listDirectoryTree || copies.length === 0) return out;
-
-  const uniqueDirs: Array<{ dirKey: string; storage: ConnectedStorage; directoryId: string }> = [];
-  const seenDirKeys = new Set<string>();
-  for (const copy of copies) {
-    if (copy.storage.status !== "active" || !copy.directoryId) continue;
-    const dirKey = `${copy.storage.id}::${copy.directoryId}`;
-    if (seenDirKeys.has(dirKey)) continue;
-    seenDirKeys.add(dirKey);
-    uniqueDirs.push({ dirKey, storage: copy.storage, directoryId: copy.directoryId });
-    if (uniqueDirs.length >= MAX_DIR_LISTS_PER_REQUEST) break;
-  }
-  if (uniqueDirs.length === 0) return out;
+  if (copies.length === 0) return out;
 
   const trees = new Map<string, PackageTreeFile[]>();
-  const deadlineMs = Date.now() + METADATA_REQUEST_BUDGET_MS;
-  let nextIdx = 0;
-
-  const worker = async (): Promise<void> => {
-    while (true) {
-      const remainingMs = deadlineMs - Date.now();
-      if (remainingMs <= 0) return;
-      const idx = nextIdx;
-      if (idx >= uniqueDirs.length) return;
-      nextIdx += 1;
-      const target = uniqueDirs[idx]!;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      try {
-        const listPromise = Promise.resolve().then(() =>
-          listDirectoryTree({
-            storage: target.storage,
-            directoryId: target.directoryId,
-            maxDepth: 3,
-          }),
-        );
-        listPromise.catch(() => undefined);
-        const files = await Promise.race([
-          listPromise,
-          new Promise<null>((resolve) => {
-            timer = setTimeout(() => resolve(null), remainingMs);
-          }),
-        ]);
-        if (files && files.length > 0) {
-          trees.set(target.dirKey, files);
-        }
-      } catch {
-        // Best-effort: never block or fail playback metadata if a drive directory listing fails.
-      } finally {
-        if (timer !== null) clearTimeout(timer);
-      }
+  if (listDirectoryTree) {
+    const uniqueDirs: Array<{ dirKey: string; storage: ConnectedStorage; directoryId: string }> = [];
+    const seenDirKeys = new Set<string>();
+    for (const copy of copies) {
+      if (copy.storage.status !== "active" || !copy.directoryId) continue;
+      const dirKey = `${copy.storage.id}::${copy.directoryId}`;
+      if (seenDirKeys.has(dirKey)) continue;
+      seenDirKeys.add(dirKey);
+      uniqueDirs.push({ dirKey, storage: copy.storage, directoryId: copy.directoryId });
+      if (uniqueDirs.length >= MAX_DIR_LISTS_PER_REQUEST) break;
     }
-  };
 
-  const workerCount = Math.min(MAX_CONCURRENT_DIR_LISTS, uniqueDirs.length);
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    if (uniqueDirs.length > 0) {
+      const deadlineMs = Date.now() + METADATA_REQUEST_BUDGET_MS;
+      let nextIdx = 0;
+
+      const worker = async (): Promise<void> => {
+        while (true) {
+          const remainingMs = deadlineMs - Date.now();
+          if (remainingMs <= 0) return;
+          const idx = nextIdx;
+          if (idx >= uniqueDirs.length) return;
+          nextIdx += 1;
+          const target = uniqueDirs[idx]!;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            const listPromise = Promise.resolve().then(() =>
+              listDirectoryTree({
+                storage: target.storage,
+                directoryId: target.directoryId,
+                maxDepth: 3,
+              }),
+            );
+            listPromise.catch(() => undefined);
+            const files = await Promise.race([
+              listPromise,
+              new Promise<null>((resolve) => {
+                timer = setTimeout(() => resolve(null), remainingMs);
+              }),
+            ]);
+            if (files && files.length > 0) {
+              trees.set(target.dirKey, files);
+            }
+          } catch {
+            // Best-effort: never block or fail playback metadata if a drive directory listing fails.
+          } finally {
+            if (timer !== null) clearTimeout(timer);
+          }
+        }
+      };
+
+      const workerCount = Math.min(MAX_CONCURRENT_DIR_LISTS, uniqueDirs.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    }
+  }
 
   for (const copy of copies) {
-    if (!copy.directoryId) continue;
-    const tree = trees.get(`${copy.storage.id}::${copy.directoryId}`);
-    if (!tree) continue;
-    const meta = discoverCopyDirectoryMetadata({
-      tree,
-      videoFileId: copy.fileId,
-      kind: item.kind,
-      ...(item.kind === "episode"
-        ? { seasonNumber: item.seasonNumber, episodeCode: item.episodeCode }
-        : {}),
+    const tree = copy.directoryId ? trees.get(`${copy.storage.id}::${copy.directoryId}`) : undefined;
+    const driveMeta = tree
+      ? discoverCopyDirectoryMetadata({
+          tree,
+          videoFileId: copy.fileId,
+          kind: item.kind,
+          ...(item.kind === "episode"
+            ? { seasonNumber: item.seasonNumber, episodeCode: item.episodeCode }
+            : {}),
+        })
+      : { container: null, videoFileName: null, subtitles: [] as DiscoveredExternalSubtitle[] };
+
+    const subtitles = mergeExternalSubtitles({
+      localSubtitles,
+      driveSubtitles: driveMeta.subtitles,
     });
-    if (meta.container || meta.subtitles.length > 0) {
-      out.set(`${copy.storage.id}::${copy.fileId}`, meta);
+    if (driveMeta.container || subtitles.length > 0) {
+      out.set(`${copy.storage.id}::${copy.fileId}`, {
+        container: driveMeta.container,
+        videoFileName: driveMeta.videoFileName,
+        subtitles,
+      });
     }
   }
   return out;
@@ -1951,15 +1993,35 @@ export async function handleVirtualEmbyRequest(
     const itemId = lower[0] === "users" ? segments[3]! : segments[1]!;
     const movie = catalog.movieById.get(itemId);
     if (movie) {
-      const metadata = await resolveMetadataForCopies(movie.copies, { kind: "movie" }, ctx.listDirectoryTree);
+      const localResult = await loadLocalSubtitlesForItem(ctx.repository, {
+        accountId: dtoCtx.accountId,
+        tmdbId: movie.tmdbId,
+        mediaType: "movie",
+        seasonNumber: 0,
+        episodeCode: "MOVIE",
+      });
+      const metadata = await resolveMetadataForCopies(
+        movie.copies,
+        { kind: "movie" },
+        ctx.listDirectoryTree,
+        localResult.ok ? localResult.subtitles : [],
+      );
       return { kind: "json", status: 200, body: buildMovieDto(movie, dtoCtx, metadata) };
     }
     const episode = catalog.episodeById.get(itemId);
     if (episode) {
+      const localResult = await loadLocalSubtitlesForItem(ctx.repository, {
+        accountId: dtoCtx.accountId,
+        tmdbId: episode.tmdbId,
+        mediaType: episode.mediaType,
+        seasonNumber: episode.seasonNumber,
+        episodeCode: episode.episodeCode,
+      });
       const metadata = await resolveMetadataForCopies(
         episode.copies,
         { kind: "episode", seasonNumber: episode.seasonNumber, episodeCode: episode.episodeCode },
         ctx.listDirectoryTree,
+        localResult.ok ? localResult.subtitles : [],
       );
       return { kind: "json", status: 200, body: buildEpisodeDto(episode, dtoCtx, metadata) };
     }
@@ -1977,7 +2039,7 @@ export async function handleVirtualEmbyRequest(
 
   // PlaybackInfo: GET|POST /Items/{itemId}/PlaybackInfo
   if ((method === "GET" || method === "POST") && lower[0] === "items" && segments[1] && lower[2] === "playbackinfo") {
-    return handlePlaybackInfo(catalog, segments[1], dtoCtx, ctx.listDirectoryTree);
+    return handlePlaybackInfo(catalog, segments[1], dtoCtx, ctx.repository, ctx.listDirectoryTree);
   }
 
   // Items query: GET /Users/{uid}/Items OR GET /Items
@@ -2264,6 +2326,7 @@ async function handlePlaybackInfo(
   catalog: AccountCatalog,
   itemId: string,
   dtoCtx: DtoContext,
+  repository: WorkflowRepository,
   listDirectoryTree?: VirtualEmbyContext["listDirectoryTree"],
 ): Promise<VirtualEmbyResult> {
   const movie = catalog.movieById.get(itemId);
@@ -2273,12 +2336,31 @@ async function handlePlaybackInfo(
     return { kind: "json", status: 404, body: { error: `Playable item not found: ${itemId}` } };
   }
   const durationTicks = movie?.progress?.durationTicks ?? episode?.progress?.durationTicks ?? 0;
+  const localResult = await loadLocalSubtitlesForItem(
+    repository,
+    movie
+      ? {
+          accountId: dtoCtx.accountId,
+          tmdbId: movie.tmdbId,
+          mediaType: "movie",
+          seasonNumber: 0,
+          episodeCode: "MOVIE",
+        }
+      : {
+          accountId: dtoCtx.accountId,
+          tmdbId: episode!.tmdbId,
+          mediaType: episode!.mediaType,
+          seasonNumber: episode!.seasonNumber,
+          episodeCode: episode!.episodeCode,
+        },
+  );
   const metadataByCopyKey = await resolveMetadataForCopies(
     copies,
     movie
       ? { kind: "movie" }
       : { kind: "episode", seasonNumber: episode!.seasonNumber, episodeCode: episode!.episodeCode },
     listDirectoryTree,
+    localResult.ok ? localResult.subtitles : [],
   );
   return {
     kind: "json",
@@ -2342,38 +2424,118 @@ async function handleSubtitleStream(input: {
       body: { error: "Proxy-only cloud drives are only available on local network" },
     };
   }
-  if (!input.ctx.listDirectoryTree || !copy.directoryId || copy.storage.status !== "active") {
+
+  const localResult = await loadLocalSubtitlesForItem(
+    input.ctx.repository,
+    ref.kind === "movie"
+      ? {
+          accountId: input.accountId,
+          tmdbId: ref.tmdbId,
+          mediaType: "movie",
+          seasonNumber: 0,
+          episodeCode: "MOVIE",
+        }
+      : {
+          accountId: input.accountId,
+          tmdbId: ref.tmdbId,
+          mediaType: ref.mediaType,
+          seasonNumber: ref.seasonNumber,
+          episodeCode: copy.episodeCode,
+        },
+  );
+  if (!localResult.ok) {
+    return {
+      kind: "json",
+      status: 503,
+      body: { error: "External subtitle temporarily unavailable" },
+    };
+  }
+  const localSubtitles = localResult.subtitles;
+
+  // Fast-path: direct local persistent-volume subtitle lookup (0 cloud drive API calls).
+  if (input.subFileId && input.subFileId.startsWith(LOCAL_SUBTITLE_FILE_ID_PREFIX)) {
+    const localMerged = mergeExternalSubtitles({ localSubtitles, driveSubtitles: [] });
+    const localOnlyTrack = localMerged.find((s) => s.fileId === input.subFileId);
+    if (!localOnlyTrack || !localOnlyTrack.localSubtitleId) {
+      return { kind: "json", status: 404, body: { error: `Subtitle track #${subtitleIndex} not found` } };
+    }
+    if (
+      subtitleIndex < localOnlyTrack.index ||
+      subtitleIndex > 24 ||
+      (!input.ctx.listDirectoryTree && subtitleIndex !== localOnlyTrack.index)
+    ) {
+      return { kind: "json", status: 404, body: { error: `Subtitle track #${subtitleIndex} not found` } };
+    }
+    const matchedLocal = localSubtitles.find((s) => s.id === localOnlyTrack.localSubtitleId);
+    if (!matchedLocal) {
+      return { kind: "json", status: 404, body: { error: `Subtitle track #${subtitleIndex} not found` } };
+    }
+    if (input.requestedFormat) {
+      const fmt = input.requestedFormat.toLowerCase();
+      if (fmt !== matchedLocal.ext && fmt !== matchedLocal.codec) {
+        return { kind: "json", status: 406, body: { error: "Subtitle format conversion is not supported" } };
+      }
+    }
+    const spec = getSubtitleFormatSpec(matchedLocal.ext);
+    return {
+      kind: "local-subtitle",
+      subtitle: matchedLocal,
+      contentType: spec?.contentType ?? "text/plain; charset=utf-8",
+    };
+  }
+
+  // Resolve cloud drive sibling subtitles. If the drive directory listing fails or
+  // returns null, fail explicitly (502/503) rather than resolving an index against a
+  // partial local-only list that could silently shift tracks.
+  let driveSubtitles: DiscoveredExternalSubtitle[] = [];
+  let driveListUnavailable: 502 | 503 | null = null;
+  if (input.ctx.listDirectoryTree && copy.directoryId && copy.storage.status === "active") {
+    let tree: PackageTreeFile[] | null = null;
+    try {
+      tree = await input.ctx.listDirectoryTree({
+        storage: copy.storage,
+        directoryId: copy.directoryId,
+        maxDepth: 3,
+      });
+    } catch {
+      driveListUnavailable = 502;
+    }
+    if (driveListUnavailable === null) {
+      if (tree === null) {
+        driveListUnavailable = 503;
+      } else if (tree.length > 0) {
+        const meta = discoverCopyDirectoryMetadata({
+          tree,
+          videoFileId: copy.fileId,
+          kind: ref.kind,
+          ...(ref.kind === "episode"
+            ? { seasonNumber: ref.seasonNumber, episodeCode: copy.episodeCode }
+            : {}),
+        });
+        driveSubtitles = meta.subtitles;
+      }
+    }
+  } else if (localSubtitles.length === 0) {
     return { kind: "json", status: 404, body: { error: "External subtitle unavailable" } };
   }
 
-  let tree: PackageTreeFile[] | null = null;
-  try {
-    tree = await input.ctx.listDirectoryTree({
-      storage: copy.storage,
-      directoryId: copy.directoryId,
-      maxDepth: 3,
-    });
-  } catch {
-    return { kind: "json", status: 502, body: { error: "Failed to list cloud drive directory for subtitles" } };
-  }
-  if (tree === null) {
-    return { kind: "json", status: 503, body: { error: "External subtitle temporarily unavailable" } };
-  }
-  if (tree.length === 0) {
-    return { kind: "json", status: 404, body: { error: "External subtitle not found" } };
+  if (driveListUnavailable !== null) {
+    return {
+      kind: "json",
+      status: driveListUnavailable,
+      body: {
+        error:
+          driveListUnavailable === 502
+            ? "Failed to list cloud drive directory for subtitles"
+            : "External subtitle temporarily unavailable",
+      },
+    };
   }
 
-  const meta = discoverCopyDirectoryMetadata({
-    tree,
-    videoFileId: copy.fileId,
-    kind: ref.kind,
-    ...(ref.kind === "episode"
-      ? { seasonNumber: ref.seasonNumber, episodeCode: copy.episodeCode }
-      : {}),
-  });
+  const merged = mergeExternalSubtitles({ localSubtitles, driveSubtitles });
   const sub = input.subFileId
-    ? meta.subtitles.find((s) => s.fileId === input.subFileId && s.index === subtitleIndex)
-    : meta.subtitles.find((s) => s.index === subtitleIndex);
+    ? merged.find((s) => s.fileId === input.subFileId && s.index === subtitleIndex)
+    : merged.find((s) => s.index === subtitleIndex);
   if (!sub) {
     return { kind: "json", status: 404, body: { error: `Subtitle track #${subtitleIndex} not found` } };
   }
@@ -2382,6 +2544,18 @@ async function handleSubtitleStream(input: {
     if (fmt !== sub.ext && fmt !== sub.codec) {
       return { kind: "json", status: 406, body: { error: "Subtitle format conversion is not supported" } };
     }
+  }
+
+  if (sub.source === "local" && sub.localSubtitleId) {
+    const matchedLocal = localSubtitles.find((s) => s.id === sub.localSubtitleId);
+    if (!matchedLocal) {
+      return { kind: "json", status: 404, body: { error: `Subtitle track #${subtitleIndex} not found` } };
+    }
+    return {
+      kind: "local-subtitle",
+      subtitle: matchedLocal,
+      contentType: sub.contentType,
+    };
   }
 
   try {

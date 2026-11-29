@@ -16,6 +16,7 @@ import {
   setVirtualEmbyEnabled,
   type MediaTitle,
   type TrackedSeason,
+  type VirtualEmbyContext,
 } from "../src/index.js";
 
 async function seedCatalog(repo: InMemoryWorkflowRepository) {
@@ -240,7 +241,7 @@ function makeReq(
 }
 
 function statusOf(res: Awaited<ReturnType<typeof handleVirtualEmbyRequest>>): number {
-  return res.kind === "proxy" || res.kind === "subtitle-proxy" ? 200 : res.status;
+  return res.kind === "proxy" || res.kind === "subtitle-proxy" || res.kind === "local-subtitle" ? 200 : res.status;
 }
 
 describe("Virtual Emby Server", () => {
@@ -879,5 +880,162 @@ describe("Virtual Emby Server", () => {
       ctx,
     );
     expect(statusOf(tamperedTag)).toBe(404);
+  });
+
+  it("merges local persistent-volume subtitles across all drives and serves local tracks with 0 cloud drive API calls", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    await repo.upsertLocalSubtitle({
+      id: "lsub_111122223333444455556666",
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 0,
+      episodeCode: "MOVIE",
+      fileName: "Fight.Club.1999.chs&eng.ass",
+      storageKey: "acct/movie_550/movie/lsub_111122223333444455556666.ass",
+      ext: "ass",
+      codec: "ass",
+      language: "chi",
+      title: "简英双语",
+      isForced: false,
+      isHearingImpaired: false,
+      sizeBytes: 42000,
+      sha256: "deadbeef",
+      source: "assrt",
+      sourceRef: "assrt:123",
+      createdAt: "2026-11-29T00:00:00.000Z",
+    });
+
+    let treeCalls = 0;
+    const ctx: VirtualEmbyContext = {
+      repository: repo,
+      resolveDownloadLink: async () => ({
+        url: "https://cdn.example/video.mkv",
+        headers: {},
+        supportsRedirect: true,
+        expiresAtMs: Date.now() + 60_000,
+      }),
+      listDirectoryTree: async () => {
+        treeCalls += 1;
+        return [];
+      },
+    };
+
+    // 1. PlaybackInfo exposes the local subtitle on BOTH 115 AND Quark media sources even with empty drive tree.
+    const pb = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(pb)).toBe(200);
+    let deliveryUrl = "";
+    const quarkMsId = encodeEmbyMediaSourceId("cs_quark", "f_qk_fc");
+    if (pb.kind === "json") {
+      const sources = (pb.body as { MediaSources: Array<{ Id: string; MediaStreams: Array<{ Index: number; DeliveryUrl: string; DisplayTitle: string; IsDefault: boolean }> }> }).MediaSources;
+      expect(sources.length).toBeGreaterThanOrEqual(2);
+      for (const ms of sources) {
+        expect(ms.MediaStreams).toHaveLength(1);
+        expect(ms.MediaStreams[0]!.DisplayTitle).toBe("简英双语 (ASS)");
+        expect(ms.MediaStreams[0]!.IsDefault).toBe(true);
+        expect(ms.MediaStreams[0]!.DeliveryUrl).toContain("subFileId=local%3Alsub_111122223333444455556666");
+      }
+      deliveryUrl = sources[0]!.MediaStreams[0]!.DeliveryUrl;
+      expect(sources.some((s) => s.Id === encodeEmbyMediaSourceId("cs_115", "f_115_fc"))).toBe(true);
+      expect(sources.some((s) => s.Id === quarkMsId)).toBe(true);
+    }
+
+    // 2. Fast-path local subtitle delivery makes ZERO drive listTree calls!
+    treeCalls = 0;
+    const parsedUrl = new URL(deliveryUrl, "http://localhost");
+    const subRes = await handleVirtualEmbyRequest(
+      makeReq("GET", parsedUrl.pathname.replace(/^\/emby/, ""), {
+        query: Object.fromEntries(parsedUrl.searchParams.entries()),
+      }),
+      ctx,
+    );
+    expect(subRes.kind).toBe("local-subtitle");
+    expect(treeCalls).toBe(0);
+    if (subRes.kind === "local-subtitle") {
+      expect(subRes.subtitle.id).toBe("lsub_111122223333444455556666");
+      expect(subRes.contentType).toContain("text/x-ssa");
+    }
+
+    // 3. Mismatched format returns 406; cross-item subFileId returns 404.
+    const badFmt = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_550/${encodeURIComponent(quarkMsId)}/Subtitles/1/0/Stream.srt`, {
+        token: ownerToken,
+        query: { subFileId: "local:lsub_111122223333444455556666" },
+      }),
+      ctx,
+    );
+    expect(statusOf(badFmt)).toBe(406);
+
+    const crossItem = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/ep_tv_1399_1_1/${encodeURIComponent(encodeEmbyMediaSourceId("cs_115", "f_S01E01"))}/Subtitles/1/0/Stream.ass`, {
+        token: ownerToken,
+        query: { subFileId: "local:lsub_111122223333444455556666" },
+      }),
+      ctx,
+    );
+    expect(statusOf(crossItem)).toBe(404);
+
+    // 4. Index-only request (without subFileId) still resolves the local subtitle cleanly.
+    const indexOnly = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_550/${encodeURIComponent(quarkMsId)}/Subtitles/1/0/Stream.ass`, {
+        token: ownerToken,
+      }),
+      ctx,
+    );
+    expect(indexOnly.kind).toBe("local-subtitle");
+
+    // 5. Out-of-range subtitleIndex on local subFileId fast-path returns 404.
+    const outOfRange = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_550/${encodeURIComponent(quarkMsId)}/Subtitles/25/0/Stream.ass`, {
+        token: ownerToken,
+        query: { subFileId: "local:lsub_111122223333444455556666" },
+      }),
+      ctx,
+    );
+    expect(statusOf(outOfRange)).toBe(404);
+
+    // 6. Drive listing failure on index-only request returns 502 (never silently shifts indexes).
+    const pan115MsId = encodeEmbyMediaSourceId("cs_115", "f_115_fc");
+    const brokenDriveCtx: VirtualEmbyContext = {
+      ...ctx,
+      listDirectoryTree: async () => {
+        throw new Error("drive temporary error");
+      },
+    };
+    const indexWhileDriveDown = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_550/${encodeURIComponent(pan115MsId)}/Subtitles/1/0/Stream.ass`, {
+        token: ownerToken,
+      }),
+      brokenDriveCtx,
+    );
+    expect(statusOf(indexWhileDriveDown)).toBe(502);
+
+    // 7. DB failure on listLocalSubtitles returns 503 on subtitle stream (never shifts indexes),
+    // while PlaybackInfo gracefully falls back to drive tracks.
+    const failingRepo = Object.create(repo) as InMemoryWorkflowRepository;
+    failingRepo.listLocalSubtitles = async () => {
+      throw new Error("db unreachable");
+    };
+    const brokenDbCtx: VirtualEmbyContext = {
+      ...ctx,
+      repository: failingRepo,
+    };
+    const streamWhileDbDown = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_550/${encodeURIComponent(quarkMsId)}/Subtitles/1/0/Stream.ass`, {
+        token: ownerToken,
+        query: { subFileId: "local:lsub_111122223333444455556666" },
+      }),
+      brokenDbCtx,
+    );
+    expect(statusOf(streamWhileDbDown)).toBe(503);
+    const pbWhileDbDown = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      brokenDbCtx,
+    );
+    expect(statusOf(pbWhileDbDown)).toBe(200);
   });
 });

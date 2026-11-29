@@ -1,0 +1,578 @@
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  InMemoryWorkflowRepository,
+  createLocalSubtitleLandingPort,
+  createSqliteWorkflowRepository,
+  deleteLocalSubtitleFileAndRecord,
+  extractSubtitlesFromZip,
+  getSubtitleFormatSpec,
+  ingestAssrtSubtitlePackage,
+  ingestUploadedSubtitlePayload,
+  normalizeSubtitlePayload,
+  readLocalSubtitleFile,
+  resolveLocalSubtitleFilePath,
+  resolveSubtitleTargetForFile,
+  saveLocalSubtitleFile,
+} from "../src/index.js";
+
+const tmpDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mediary-local-subs-"));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tmpDirs.length > 0) {
+    const dir = tmpDirs.pop()!;
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+/** Build a valid standard ZIP buffer (Stored or Deflate) for testing without external deps. */
+function buildTestZip(entries: Array<{ name: string; data: Buffer; compress?: boolean }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  const crcTable = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    crcTable[i] = c >>> 0;
+  }
+  const crc32 = (buf: Buffer): number => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i += 1) {
+      c = crcTable[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  };
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf8");
+    const method = entry.compress ? 8 : 0;
+    const payload = entry.compress ? zlib.deflateRawSync(entry.data) : entry.data;
+    const crc = crc32(entry.data);
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(payload.byteLength, 18);
+    localHeader.writeUInt32LE(entry.data.byteLength, 22);
+    localHeader.writeUInt16LE(nameBuf.byteLength, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    localParts.push(localHeader, nameBuf, payload);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(method, 10);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(payload.byteLength, 20);
+    centralHeader.writeUInt32LE(entry.data.byteLength, 24);
+    centralHeader.writeUInt16LE(nameBuf.byteLength, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.byteLength + nameBuf.byteLength + payload.byteLength;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.byteLength, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralBuf, eocd]);
+}
+
+describe("local-subtitles — path safety, encoding normalization, and ZIP extraction", () => {
+  it("rejects path traversal storage keys", () => {
+    expect(() => resolveLocalSubtitleFilePath("/tmp/subs", "../etc/passwd")).toThrow(/LOCAL_SUBTITLE_INVALID_KEY/);
+    expect(() => resolveLocalSubtitleFilePath("/tmp/subs", "/etc/passwd")).toThrow(/LOCAL_SUBTITLE_INVALID_KEY/);
+    expect(() => resolveLocalSubtitleFilePath("/tmp/subs", "a\\b.srt")).toThrow(/LOCAL_SUBTITLE_INVALID_KEY/);
+    expect(resolveLocalSubtitleFilePath("/tmp/subs", "abc/movie_1/movie/lsub_1.srt")).toBe(
+      path.resolve("/tmp/subs", "abc", "movie_1", "movie", "lsub_1.srt"),
+    );
+  });
+
+  it("normalizes UTF-16LE, UTF-16BE, and GB18030 text subtitles to BOM-less UTF-8 and rejects HTML error pages", () => {
+    const srtSpec = getSubtitleFormatSpec("srt")!;
+    const utf16le = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("1\n00:00:01,000 --> 00:00:02,000\n你好世界\n", "utf16le")]);
+    expect(normalizeSubtitlePayload(utf16le, srtSpec).toString("utf8")).toContain("你好世界");
+
+    const utf16beChars = Buffer.from("1\n00:00:01,000 --> 00:00:02,000\n测试\n", "utf16le");
+    for (let i = 0; i < utf16beChars.length; i += 2) {
+      const tmp = utf16beChars[i]!;
+      utf16beChars[i] = utf16beChars[i + 1]!;
+      utf16beChars[i + 1] = tmp;
+    }
+    const utf16be = Buffer.concat([Buffer.from([0xfe, 0xff]), utf16beChars]);
+    expect(normalizeSubtitlePayload(utf16be, srtSpec).toString("utf8")).toContain("测试");
+
+    // Raw GB18030 bytes for "中文" = 0xD6 0xD0 0xCE 0xC4
+    const gbBytes = Buffer.from([0x31, 0x0a, 0xd6, 0xd0, 0xce, 0xc4, 0x0a]);
+    expect(normalizeSubtitlePayload(gbBytes, srtSpec).toString("utf8")).toBe("1\n中文\n");
+
+    expect(() =>
+      normalizeSubtitlePayload(Buffer.from("<!DOCTYPE html><html><body>502</body></html>"), srtSpec),
+    ).toThrow(/HTML/);
+    expect(() => normalizeSubtitlePayload(Buffer.alloc(0), srtSpec)).toThrow(/empty/i);
+  });
+
+  it("extracts valid subtitles from compressed ZIP while skipping __MACOSX, AppleDouble, readme, and trailers", () => {
+    const zip = buildTestZip([
+      { name: "Show.S01/Show.S01E01.chs.ass", data: Buffer.from("[Script Info]\nTitle: E01\n"), compress: true },
+      { name: "Show.S01/Show.S01E02.chs.srt", data: Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nE02\n"), compress: false },
+      { name: "__MACOSX/Show.S01/._Show.S01E01.chs.ass", data: Buffer.from("junk"), compress: false },
+      { name: "Show.S01/._Show.S01E02.chs.srt", data: Buffer.from("junk"), compress: false },
+      { name: "Show.S01/README.txt", data: Buffer.from("notes"), compress: false },
+      { name: "Show.S01/Show.Trailer.chs.srt", data: Buffer.from("trailer"), compress: false },
+    ]);
+
+    const extracted = extractSubtitlesFromZip(zip);
+    expect(extracted.map((e) => e.fileName)).toEqual(["Show.S01E01.chs.ass", "Show.S01E02.chs.srt"]);
+    expect(extracted[0]!.data.toString("utf8")).toContain("Title: E01");
+  });
+
+  it("resolves movie, explicit SxxEyy, single-season fansub, and manual target overrides cleanly", () => {
+    expect(resolveSubtitleTargetForFile({ fileName: "The.Matrix.1999.chs.srt", mediaType: "movie" })).toEqual({
+      seasonNumber: 0,
+      episodeCode: "MOVIE",
+    });
+    expect(resolveSubtitleTargetForFile({ fileName: "The.Matrix.Trailer.chs.srt", mediaType: "movie" })).toBeNull();
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "Breaking.Bad.S02E05.chs&eng.ass",
+        mediaType: "tv",
+        allowedSeasons: [1, 2],
+      }),
+    ).toEqual({ seasonNumber: 2, episodeCode: "S02E05" });
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "[Nekomoe][Lycoris Recoil][03][CHS].ass",
+        mediaType: "anime",
+        defaultSeasonNumber: 1,
+      }),
+    ).toEqual({ seasonNumber: 1, episodeCode: "S01E03" });
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "custom_manual_sub.srt",
+        mediaType: "tv",
+        targetSeasonNumber: 3,
+        targetEpisodeCode: "S03E07",
+      }),
+    ).toEqual({ seasonNumber: 3, episodeCode: "S03E07" });
+  });
+});
+
+describe("local-subtitles — persistence, SHA-256 deduplication, assrt & upload ingestion", () => {
+  it("deduplicates identical subtitle content, reads back bytes, and removes both DB row and file on delete (InMemory + SQLite)", async () => {
+    const tmpDir = await makeTempDir();
+    const sqliteRepo = createSqliteWorkflowRepository({ path: path.join(tmpDir, "test.db") });
+    const repos = [new InMemoryWorkflowRepository(), sqliteRepo];
+
+    for (const [idx, repository] of repos.entries()) {
+      const subsRoot = path.join(tmpDir, `subs_${idx}`);
+      const content = Buffer.from("1\n00:00:01,000 --> 00:00:03,000\n你好，虚拟 Emby\n", "utf8");
+
+      const first = await saveLocalSubtitleFile({
+        repository,
+        rootDir: subsRoot,
+        accountId: "acct_default",
+        tmdbId: 603,
+        mediaType: "movie",
+        seasonNumber: 0,
+        episodeCode: "MOVIE",
+        fileName: "The.Matrix.1999.chs&eng.srt",
+        rawBytes: content,
+        source: "upload",
+      });
+      expect(first.deduplicated).toBe(false);
+      expect(first.subtitle.language).toBe("chi");
+      expect(first.subtitle.title).toBe("简英双语");
+
+      const second = await saveLocalSubtitleFile({
+        repository,
+        rootDir: subsRoot,
+        accountId: "acct_default",
+        tmdbId: 603,
+        mediaType: "movie",
+        seasonNumber: 0,
+        episodeCode: "MOVIE",
+        fileName: "The.Matrix.duplicate.srt",
+        rawBytes: content,
+        source: "upload",
+      });
+      expect(second.deduplicated).toBe(true);
+      expect(second.subtitle.id).toBe(first.subtitle.id);
+
+      // Only one file should exist on disk in that directory (dedup cleaned up the second file).
+      const storedDir = path.dirname(resolveLocalSubtitleFilePath(subsRoot, first.subtitle.storageKey));
+      expect(await readdir(storedDir)).toHaveLength(1);
+
+      const diskBytes = await readLocalSubtitleFile({ rootDir: subsRoot, storageKey: first.subtitle.storageKey });
+      expect(diskBytes?.toString("utf8")).toContain("你好，虚拟 Emby");
+
+      const deleted = await deleteLocalSubtitleFileAndRecord({
+        repository,
+        accountId: "acct_default",
+        id: first.subtitle.id,
+        rootDir: subsRoot,
+      });
+      expect(deleted?.id).toBe(first.subtitle.id);
+      expect(await readLocalSubtitleFile({ rootDir: subsRoot, storageKey: first.subtitle.storageKey })).toBeNull();
+      expect(
+        await repository.listLocalSubtitles!({ accountId: "acct_default", tmdbId: 603, mediaType: "movie" }),
+      ).toEqual([]);
+    }
+  });
+
+  it("ingests assrt whole-package ZIP archives via createLocalSubtitleLandingPort and matches all episodes", async () => {
+    const tmpDir = await makeTempDir();
+    const repository = new InMemoryWorkflowRepository();
+    const zip = buildTestZip([
+      { name: "Show.S01E01.chs&eng.ass", data: Buffer.from("[Script Info]\nE01\n"), compress: true },
+      { name: "Show.S01E02.chs&eng.ass", data: Buffer.from("[Script Info]\nE02\n"), compress: true },
+      { name: "Show.S02E01.chs&eng.ass", data: Buffer.from("[Script Info]\nS02\n"), compress: true },
+    ]);
+
+    const port = createLocalSubtitleLandingPort({
+      repository,
+      accountId: "acct_default",
+      tmdbId: 1396,
+      mediaType: "tv",
+      allowedSeasons: [1],
+      defaultSeasonNumber: 1,
+      rootDir: path.join(tmpDir, "subs"),
+      fetchBinary: async () => zip,
+    });
+
+    const res = await port.landAssrtFiles({
+      candidateId: 888,
+      files: [{ filename: "Show.S01.zip", url: "https://assrt.test/888.zip" }],
+    });
+    expect(res.status).toBe("succeeded");
+    expect(res.landedCount).toBe(2);
+    expect(res.skippedCount).toBe(1); // S02E01 outside allowedSeasons=[1]
+    expect(res.episodes).toEqual(["S01E01", "S01E02"]);
+
+    const stored = await repository.listLocalSubtitles({
+      accountId: "acct_default",
+      tmdbId: 1396,
+      mediaType: "tv",
+    });
+    expect(stored.map((s) => s.episodeCode)).toEqual(["S01E01", "S01E02"]);
+    expect(stored[0]!.source).toBe("assrt");
+    expect(stored[0]!.sourceRef).toBe("assrt:888");
+  });
+
+  it("ingests assrt direct multi-file lists and user-uploaded ZIP bundles", async () => {
+    const tmpDir = await makeTempDir();
+    const repository = new InMemoryWorkflowRepository();
+    const subsRoot = path.join(tmpDir, "subs");
+
+    const assrtRes = await ingestAssrtSubtitlePackage({
+      repository,
+      accountId: "acct_default",
+      tmdbId: 603,
+      mediaType: "movie",
+      candidateId: 777,
+      files: [
+        { filename: "Matrix.chs.srt", url: "https://assrt.test/1.srt" },
+        { filename: "Matrix.eng.srt", url: "https://assrt.test/2.srt" },
+      ],
+      rootDir: subsRoot,
+      fetchBinary: async (url) => Buffer.from(`1\n00:00:01,000 --> 00:00:02,000\n${url}\n`),
+    });
+    expect(assrtRes.status).toBe("succeeded");
+    expect(assrtRes.landedCount).toBe(2);
+
+    const zipUpload = buildTestZip([
+      { name: "Show.S01E05.cht.ass", data: Buffer.from("[Script Info]\nE05\n"), compress: true },
+    ]);
+    const uploadRes = await ingestUploadedSubtitlePayload({
+      repository,
+      accountId: "acct_default",
+      tmdbId: 2000,
+      mediaType: "anime",
+      fileName: "bundle.zip",
+      data: zipUpload,
+      defaultSeasonNumber: 1,
+      rootDir: subsRoot,
+    });
+    expect(uploadRes.status).toBe("succeeded");
+    expect(uploadRes.episodes).toEqual(["S01E05"]);
+  });
+
+  it("self-heals a deduplicated subtitle whose disk file was deleted, enforces per-episode cap, and sorts S01E20 before S01E100 in SQLite", async () => {
+    const tmpDir = await makeTempDir();
+    const sqliteRepo = createSqliteWorkflowRepository({ path: path.join(tmpDir, "cap.db") });
+    const repos = [new InMemoryWorkflowRepository(), sqliteRepo];
+
+    for (const [idx, repository] of repos.entries()) {
+      const subsRoot = path.join(tmpDir, `heal_${idx}`);
+      const content = Buffer.from("1\n00:00:01,000 --> 00:00:02,000\n自愈字幕\n", "utf8");
+      const first = await saveLocalSubtitleFile({
+        repository,
+        rootDir: subsRoot,
+        accountId: "acct_default",
+        tmdbId: 900,
+        mediaType: "tv",
+        seasonNumber: 1,
+        episodeCode: "S01E20",
+        fileName: "Show.S01E20.chs.srt",
+        rawBytes: content,
+        source: "upload",
+      });
+      // Simulate volume file loss while DB row remains.
+      await rm(resolveLocalSubtitleFilePath(subsRoot, first.subtitle.storageKey), { force: true });
+      expect(await readLocalSubtitleFile({ rootDir: subsRoot, storageKey: first.subtitle.storageKey })).toBeNull();
+
+      // Re-saving identical content deduplicates AND restores the file on disk.
+      const healed = await saveLocalSubtitleFile({
+        repository,
+        rootDir: subsRoot,
+        accountId: "acct_default",
+        tmdbId: 900,
+        mediaType: "tv",
+        seasonNumber: 1,
+        episodeCode: "S01E20",
+        fileName: "Show.S01E20.reupload.srt",
+        rawBytes: content,
+        source: "upload",
+      });
+      expect(healed.deduplicated).toBe(true);
+      expect(healed.subtitle.id).toBe(first.subtitle.id);
+      expect(
+        (await readLocalSubtitleFile({ rootDir: subsRoot, storageKey: healed.subtitle.storageKey }))?.toString("utf8"),
+      ).toContain("自愈字幕");
+
+      // Numeric episode ordering: S01E20 must come before S01E100 (not lexicographical S01E100 < S01E20).
+      await saveLocalSubtitleFile({
+        repository,
+        rootDir: subsRoot,
+        accountId: "acct_default",
+        tmdbId: 900,
+        mediaType: "tv",
+        seasonNumber: 1,
+        episodeCode: "S01E100",
+        fileName: "Show.S01E100.chs.srt",
+        rawBytes: Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nE100\n"),
+        source: "upload",
+      });
+      const listed = await repository.listLocalSubtitles({
+        accountId: "acct_default",
+        tmdbId: 900,
+        mediaType: "tv",
+      });
+      expect(listed.map((s) => s.episodeCode)).toEqual(["S01E20", "S01E100"]);
+
+      // Atomic per-episode limit enforcement (max 16 distinct subtitles per episode).
+      for (let i = 1; i < 16; i += 1) {
+        await saveLocalSubtitleFile({
+          repository,
+          rootDir: subsRoot,
+          accountId: "acct_default",
+          tmdbId: 900,
+          mediaType: "tv",
+          seasonNumber: 1,
+          episodeCode: "S01E20",
+          fileName: `Show.S01E20.v${i}.srt`,
+          rawBytes: Buffer.from(`1\n00:00:01,000 --> 00:00:02,000\nvariant-${i}\n`),
+          source: "upload",
+        });
+      }
+      await expect(
+        saveLocalSubtitleFile({
+          repository,
+          rootDir: subsRoot,
+          accountId: "acct_default",
+          tmdbId: 900,
+          mediaType: "tv",
+          seasonNumber: 1,
+          episodeCode: "S01E20",
+          fileName: "Show.S01E20.v17.srt",
+          rawBytes: Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nvariant-17\n"),
+          source: "upload",
+        }),
+      ).rejects.toThrow(/LOCAL_SUBTITLE_LIMIT_REACHED/);
+    }
+  });
+
+  it("skips corrupted CRC32 entries and rejects ZIP archives with more than 256 central directory entries", () => {
+    const valid = buildTestZip([
+      { name: "Show.S01E01.chs.srt", data: Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nCRC check\n"), compress: false },
+      { name: "Show.S01E02.chs.srt", data: Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nIntact row\n"), compress: false },
+    ]);
+    // Flip a byte inside the first stored subtitle payload without updating CRC32.
+    const corrupted = Buffer.from(valid);
+    const payloadPos = corrupted.indexOf("CRC check");
+    expect(payloadPos).toBeGreaterThan(0);
+    corrupted[payloadPos] = corrupted[payloadPos]! ^ 0xff;
+    // Corrupted entry must be excluded by CRC verification while intact sibling survives.
+    const extracted = extractSubtitlesFromZip(corrupted);
+    expect(extracted.map((e) => e.fileName)).toEqual(["Show.S01E02.chs.srt"]);
+
+    // Exceed MAX_ZIP_CENTRAL_ENTRIES (256) — must fail explicitly instead of silently truncating.
+    const manyEntries = Array.from({ length: 257 }, (_, i) => ({
+      name: `Show.S01E${String(i + 1).padStart(3, "0")}.srt`,
+      data: Buffer.from(`1\n00:00:01,000 --> 00:00:02,000\n${i}\n`),
+      compress: false,
+    }));
+    const oversizedZip = buildTestZip(manyEntries);
+    expect(() => extractSubtitlesFromZip(oversizedZip)).toThrow(/LOCAL_SUBTITLE_ZIP_TOO_MANY_ENTRIES/);
+  });
+
+  it("matches folder-level episode paths in ZIP, rejects mismatched explicit episode targets, refreshes expired assrt URLs, and reports partial failures", async () => {
+    const tmpDir = await makeTempDir();
+    const repository = new InMemoryWorkflowRepository();
+    const subsRoot = path.join(tmpDir, "subs_r2");
+
+    // 1. Folder-level episode matching inside ZIP (S01E01/en.srt & S01E02/en.srt).
+    const folderZip = buildTestZip([
+      { name: "Show/S01E01/chs.srt", data: Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nFolder E01\n"), compress: true },
+      { name: "Show/S01E02/chs.srt", data: Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nFolder E02\n"), compress: true },
+    ]);
+    const zipRes = await ingestUploadedSubtitlePayload({
+      repository,
+      accountId: "acct_default",
+      tmdbId: 2020,
+      mediaType: "tv",
+      fileName: "folders.zip",
+      data: folderZip,
+      allowedSeasons: [1],
+      rootDir: subsRoot,
+    });
+    expect(zipRes.status).toBe("succeeded");
+    expect(zipRes.episodes).toEqual(["S01E01", "S01E02"]);
+
+    // 2. Explicit targetEpisodeCode allows season 0 (S00E01) and rejects mismatched explicit episodes.
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "special_unlabeled.srt",
+        mediaType: "tv",
+        targetSeasonNumber: 0,
+        targetEpisodeCode: "S00E01",
+      }),
+    ).toEqual({ seasonNumber: 0, episodeCode: "S00E01" });
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "Show.S01E02.chs.srt",
+        mediaType: "tv",
+        targetSeasonNumber: 1,
+        targetEpisodeCode: "S01E01",
+      }),
+    ).toBeNull();
+
+    // 3. Direct assrt package: coalesced refreshFiles on HTTP 403 expiry + honest partial failure counts & warning.
+    let refreshCalls = 0;
+    const partialRes = await ingestAssrtSubtitlePackage({
+      repository,
+      accountId: "acct_default",
+      tmdbId: 2021,
+      mediaType: "tv",
+      candidateId: 999,
+      allowedSeasons: [1],
+      files: [
+        { filename: "Show.S01E01.chs.srt", url: "https://assrt.test/expired-e01.srt" },
+        { filename: "Show.S01E02.chs.srt", url: "https://assrt.test/broken-e02.srt" },
+        { filename: "Show.S02E01.chs.srt", url: "https://assrt.test/wrong-season.srt" },
+      ],
+      refreshFiles: async () => {
+        refreshCalls += 1;
+        return [
+          { filename: "Show.S01E01.chs.srt", url: "https://assrt.test/fresh-e01.srt" },
+          { filename: "Show.S01E02.chs.srt", url: "https://assrt.test/still-broken-e02.srt" },
+        ];
+      },
+      fetchBinary: async (url) => {
+        if (url.includes("expired-e01")) throw new Error("LOCAL_SUBTITLE_DOWNLOAD_FAILED: upstream returned HTTP 403");
+        if (url.includes("fresh-e01")) return Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nRefreshed E01\n");
+        throw new Error("LOCAL_SUBTITLE_DOWNLOAD_FAILED: upstream returned HTTP 500");
+      },
+      rootDir: subsRoot,
+    });
+    expect(refreshCalls).toBe(1);
+    expect(partialRes.status).toBe("succeeded");
+    expect(partialRes.landedCount).toBe(1);
+    expect(partialRes.episodes).toEqual(["S01E01"]);
+    // 1 prefiltered (S02E01) + 1 failed download (S01E02) = 2 skipped!
+    expect(partialRes.skippedCount).toBe(2);
+    expect(partialRes.warning).toBeTruthy();
+
+    // 4. Basename explicit token beats folder token; 4-digit episode guard; folder number doesn't leak into fallback.
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "Show.S01E01/Show.S01E02.chs.srt",
+        mediaType: "tv",
+        allowedSeasons: [1],
+      }),
+    ).toEqual({ seasonNumber: 1, episodeCode: "S01E02" });
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "OnePiece.S01E1001.chs.srt",
+        mediaType: "anime",
+        targetSeasonNumber: 1,
+        targetEpisodeCode: "S01E1000",
+      }),
+    ).toBeNull();
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "Volume 2/English.srt",
+        mediaType: "tv",
+        defaultSeasonNumber: 1,
+      }),
+    ).toBeNull();
+
+    // 5. Two-phase delete restores the disk file if the repository delete throws.
+    const savedForDelete = await saveLocalSubtitleFile({
+      repository,
+      rootDir: subsRoot,
+      accountId: "acct_default",
+      tmdbId: 2022,
+      mediaType: "movie",
+      seasonNumber: 0,
+      episodeCode: "MOVIE",
+      fileName: "KeepMe.srt",
+      rawBytes: Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nMust survive DB failure\n"),
+      source: "upload",
+    });
+    const failingDeleteRepo = Object.create(repository) as InMemoryWorkflowRepository;
+    failingDeleteRepo.deleteLocalSubtitle = async () => {
+      throw new Error("simulated DB outage");
+    };
+    await expect(
+      deleteLocalSubtitleFileAndRecord({
+        repository: failingDeleteRepo,
+        accountId: "acct_default",
+        id: savedForDelete.subtitle.id,
+        rootDir: subsRoot,
+      }),
+    ).rejects.toThrow(/simulated DB outage/);
+    const stillThere = await readLocalSubtitleFile({
+      rootDir: subsRoot,
+      storageKey: savedForDelete.subtitle.storageKey,
+    });
+    expect(stillThere?.toString("utf8")).toContain("Must survive DB failure");
+  });
+});

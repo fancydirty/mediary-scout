@@ -57,9 +57,6 @@ function storage(): StorageV2 & { depths: Array<number | undefined> } {
     async removeDirectory() {
       return { removed: [] };
     },
-    async transferSubtitleUrls() {
-      return [];
-    },
   };
 }
 

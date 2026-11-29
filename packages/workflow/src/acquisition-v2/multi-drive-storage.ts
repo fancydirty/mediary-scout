@@ -6,7 +6,6 @@ import { brandOfUrl, candidateDriveLabel, storageProviderForResourceType } from 
 import type {
   SimTreeFile,
   StorageV2,
-  SubtitleLandingResult,
   TransferAttemptResult,
 } from "./storage-115-simulator.js";
 import {
@@ -535,31 +534,6 @@ export class MultiDriveStorageV2 implements StorageV2 {
       ...result,
       materializedFileIds: scopedIds,
     };
-  }
-
-  async transferSubtitleUrls(input: {
-    files: Array<{ url: string; filename: string }>;
-    intoDirectoryId: string;
-  }): Promise<SubtitleLandingResult[]> {
-    const candidates = [
-      ...(this.lastTouchedStorageId ? [this.states.get(this.lastTouchedStorageId)!] : []),
-      ...this.orderedDrives.map((d) => this.states.get(d.storageId)!),
-    ];
-    const chosen =
-      candidates.find((s) => typeof s.drive.storage.transferSubtitleUrl === "function") ?? candidates[0]!;
-    const { realDirId } = await this.resolveRealDir(input.intoDirectoryId, chosen);
-    const results = await chosen.adapter.transferSubtitleUrls({
-      files: input.files,
-      intoDirectoryId: realDirId,
-    });
-    return results.map((r) => ({
-      ...r,
-      materializedFileIds: r.materializedFileIds.map((fid) => {
-        const scoped = this.scopedId(chosen.drive.storageId, fid);
-        this.fileToDrive.set(scoped, chosen.drive.storageId);
-        return scoped;
-      }),
-    }));
   }
 
   async listTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]> {

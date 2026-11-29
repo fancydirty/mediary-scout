@@ -156,7 +156,7 @@ export interface TaskAgentPromptOptions {
 
 /** Shown to the agent for a leftover staging dir. Search and transfer tools are not registered. */
 export const STAGING_RECOVERY_PROMPT =
-  "This staging directory is left over from an earlier run. Nothing will be searched or transferred. Inspect this staging directory and each Season directory. For an episode whose Season directory has no video but this staging holds one, move that video and its subtitles into the season (flat) and markObtained it. If a subtitle's name does not match its video, renameSubtitle it to that video's name before moving it. If moveToSeason fails, those files did NOT move — do not markObtained their episodes this run. Everything else here is surplus. Then discardStaging and finish. Never delete anything outside staging.";
+  "This staging directory is left over from an earlier run. Nothing will be searched or transferred. Inspect this staging directory and each Season directory. For an episode whose Season directory has no video but this staging holds one, move that video and its subtitles into the season (flat) and markObtained it. If moveToSeason fails, those files did NOT move — do not markObtained their episodes this run. Everything else here is surplus. Then discardStaging and finish. Never delete anything outside staging.";
 
 /** The kept old + replacement copies, so keep-larger dedup does not undo a replacement. */
 function protectExistingLine(options: Pick<TaskAgentPromptOptions, "protectExisting">): string {
@@ -325,7 +325,7 @@ function subtitleSnapshotPointer(options: TaskAgentPromptOptions): string {
   if (!options.subtitle || !options.subtitleCandidateCount) {
     return "";
   }
-  return `\n📋 SUBTITLE SNAPSHOT (字幕活期文档): The system has already pre-searched assrt.net for this title and found ${options.subtitleCandidateCount} subtitle packages. After the video lands, call viewSubtitleSnapshot() (free, read-only) and follow the "subtitle" skill section — pick ONE package, transferSubtitle it, renameSubtitle to match the video. Subtitles are a SOFT goal: never let them block or delay the video.\n`;
+  return `\n📋 SUBTITLE SNAPSHOT (字幕活期文档): The system has already pre-searched assrt.net for this title and found ${options.subtitleCandidateCount} subtitle packages. After the video lands, call viewSubtitleSnapshot() (free, read-only) and follow the "subtitle" skill section — pick ONE package and call transferSubtitle(candidateId) to save it into the local subtitle volume (works for all 6 drives; no cloud upload or rename needed). Subtitles are a SOFT goal: never let them block or delay the video.\n`;
 }
 
 export function buildTvAnimeSystemPrompt(options: TaskAgentPromptOptions): string {

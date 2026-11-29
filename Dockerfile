@@ -96,5 +96,6 @@ COPY --from=builder /app/scripts/reset-password.mjs ./scripts/reset-password.mjs
 # `git rev-parse HEAD` does NOT (a stale image can outlive a pulled HEAD). scripts/deploy.sh
 # compares the two and fails loudly on mismatch, so a silent rollback can't slip through.
 COPY --from=builder /app/BUILD_COMMIT ./BUILD_COMMIT
+RUN mkdir -p /app/data
 EXPOSE 3000
 CMD ["node", "apps/web/server.js"]

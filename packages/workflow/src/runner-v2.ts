@@ -27,6 +27,10 @@ import { userMessageDrive } from "./user-requests.js";
 import { formatReportPushText, stampReplaceNotification } from "./notification-report.js";
 import { shortDriveLabel } from "./storage-brands.js";
 import { episodeCodeFromFileName } from "./episode-code.js";
+import {
+  createLocalSubtitleLandingPort,
+  type LocalSubtitleLandingPort,
+} from "./local-subtitles.js";
 
 /**
  * Phase 7d — production persist wrappers on the V2 engine. These mirror the old
@@ -87,7 +91,10 @@ function resolveNow(input: { now?: () => string }): () => string {
 }
 
 // ⚠ TS does not excess-property-check spread expressions: a field spread by worker.ts that is NOT listed here is silently dropped (this happened to jevJudge on 2026-09-20 and was only caught by the live A/B). Every optional worker→workflow field must appear in TvV2Common, here, and in run-tv-v2.ts.
-function passthrough(input: TvV2Common): {
+function passthrough(
+  input: TvV2Common,
+  seasons?: readonly number[],
+): {
   searchBudget?: number;
   maxSteps?: number;
   preferredLanguage?: string;
@@ -95,6 +102,7 @@ function passthrough(input: TvV2Common): {
   selectionPreference?: string;
   storageProvider?: string;
   assrtToken?: string;
+  localSubtitlePort?: LocalSubtitleLandingPort;
   jevJudge?: JevJudge;
   memory?: { store: AgentMemoryStore; accountId: string; drive?: string };
   titleResearch?: TitleResearchOptions;
@@ -102,6 +110,7 @@ function passthrough(input: TvV2Common): {
 } {
   return {
     ...memoryOption(input),
+    ...localSubtitlePortOption({ ...input, ...(seasons ? { seasons } : {}) }),
     ...(input.searchBudget === undefined ? {} : { searchBudget: input.searchBudget }),
     ...(input.maxSteps === undefined ? {} : { maxSteps: input.maxSteps }),
     ...(input.preferredLanguage === undefined ? {} : { preferredLanguage: input.preferredLanguage }),
@@ -112,6 +121,28 @@ function passthrough(input: TvV2Common): {
     ...(input.jevJudge === undefined ? {} : { jevJudge: input.jevJudge }),
     ...(input.titleResearch === undefined ? {} : { titleResearch: input.titleResearch }),
     ...(input.drives === undefined ? {} : { drives: input.drives }),
+  };
+}
+
+function localSubtitlePortOption(input: {
+  repository: WorkflowRepository;
+  accountId?: string;
+  title: MediaTitle;
+  seasons?: readonly number[];
+  assrtToken?: string;
+}): { localSubtitlePort?: LocalSubtitleLandingPort } {
+  if (!input.assrtToken || !input.assrtToken.trim()) return {};
+  if (!input.repository.upsertLocalSubtitle || !input.repository.listLocalSubtitles) return {};
+  const allowedSeasons = input.seasons?.filter((s) => Number.isInteger(s) && s > 0);
+  return {
+    localSubtitlePort: createLocalSubtitleLandingPort({
+      repository: input.repository,
+      accountId: input.accountId ?? DEFAULT_ACCOUNT_ID,
+      tmdbId: input.title.tmdbId,
+      mediaType: input.title.type,
+      ...(allowedSeasons && allowedSeasons.length > 0 ? { allowedSeasons } : {}),
+      ...(allowedSeasons && allowedSeasons.length === 1 ? { defaultSeasonNumber: allowedSeasons[0] } : {}),
+    }),
   };
 }
 
@@ -799,7 +830,7 @@ export async function runType2InitializationV2AndPersist(
       neededHint: Math.min(input.season.latestAiredEpisode, input.season.totalEpisodes),
       storage: input.storage,
     }),
-    ...passthrough(input),
+    ...passthrough(input, [input.season.seasonNumber]),
     ...(await protectExistingOption(input)),
     ...rejectedLookupOption(input),
     ...linkHistoryOption({ ...input, workflowRunId: input.workflowRun.id, now }),
@@ -864,7 +895,7 @@ export async function runType3MonitoringV2AndPersist(
       neededHint: input.episodes.filter((episode) => episode.airStatus === "aired" && !obtainedAnywhere.has(episode.episodeCode)).length,
       storage: input.storage,
     }),
-    ...passthrough(input),
+    ...passthrough(input, [input.season.seasonNumber]),
     ...(await protectExistingOption(input)),
     ...rejectedLookupOption(input),
     ...linkHistoryOption({ ...input, workflowRunId: input.workflowRun.id, now }),
@@ -950,7 +981,7 @@ export async function runSeriesInitializationV2AndPersist(
       ),
       storage: input.storage,
     }),
-    ...passthrough(input),
+    ...passthrough(input, input.seasons.map((season) => season.seasonNumber)),
     ...(await protectExistingOption(input)),
     ...rejectedLookupOption(input),
     ...linkHistoryOption({ ...input, workflowRunId: input.workflowRun.id, now }),
@@ -1098,7 +1129,7 @@ export async function runReplaceRequestV2AndPersist(
       neededHint: Math.max(1, missing + input.userRequest.requestedEpisodes.length),
       storage: input.storage,
     }),
-    ...passthrough(input),
+    ...passthrough(input, input.seasons.map(({ season }) => season.seasonNumber)),
     ...(await protectExistingOption(input)),
     ...rejectedLookupOption(input),
     ...linkHistoryOption({ ...input, workflowRunId: input.workflowRun.id, now }),
@@ -1510,6 +1541,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
     ...rejectedLookupOption(input),
     ...linkHistoryOption({ ...input, workflowRunId: input.workflowRun.id, now }),
     ...memoryOption(input),
+    ...localSubtitlePortOption(input),
     ...(input.titleResearch === undefined ? {} : { titleResearch: input.titleResearch }),
     ...(input.drives === undefined ? {} : { drives: input.drives }),
   });

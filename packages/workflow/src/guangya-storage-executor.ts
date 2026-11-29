@@ -101,14 +101,6 @@ export interface GuangYaStorageExecutorOptions {
   /** Poll caps for an offline task (overridable so tests don't sleep). */
   taskPollMaxPolls?: number;
   taskPollIntervalMs?: number;
-  /** Subtitle-landing poll caps (transferSubtitleUrl), SEPARATE from the video
-   *  task caps above — the #85 lesson, relearned live on 光鸭 2026-07-02: a
-   *  subtitle is ~100KB and lands in seconds or effectively never, so polling it
-   *  on the video window (60×3s=180s) lets a few stuck assrt fetches silently
-   *  burn ~9 minutes inside one transferSubtitle call (搏击俱乐部). Default
-   *  16×3s≈48s, mirroring the 115 subtitle window budget. */
-  subtitleTaskPollMaxPolls?: number;
-  subtitleTaskPollIntervalMs?: number;
 }
 
 interface VideoFact {
@@ -130,8 +122,6 @@ export class GuangYaStorageExecutor implements StorageExecutor {
   private readonly videoExtensions: Set<string>;
   private readonly taskPollMaxPolls: number;
   private readonly taskPollIntervalMs: number;
-  private readonly subtitleTaskPollMaxPolls: number;
-  private readonly subtitleTaskPollIntervalMs: number;
   private nextTransferNumber = 1;
 
   constructor(options: GuangYaStorageExecutorOptions) {
@@ -144,8 +134,6 @@ export class GuangYaStorageExecutor implements StorageExecutor {
     );
     this.taskPollMaxPolls = options.taskPollMaxPolls ?? 60;
     this.taskPollIntervalMs = options.taskPollIntervalMs ?? 3000;
-    this.subtitleTaskPollMaxPolls = options.subtitleTaskPollMaxPolls ?? 16;
-    this.subtitleTaskPollIntervalMs = options.subtitleTaskPollIntervalMs ?? 3000;
   }
 
   async getSpace(): Promise<{ totalBytes: number; usedBytes: number } | null> {
@@ -403,96 +391,6 @@ export class GuangYaStorageExecutor implements StorageExecutor {
     };
     this.nextTransferNumber += 1;
     return attempt;
-  }
-
-  /** Subtitle direct-link landing — the capability gate: this method existing is
-   *  what lights the whole subtitle flow up for 光鸭 (orchestrator probes
-   *  `typeof executor.transferSubtitleUrl === "function"`, zero other wiring).
-   *  Probe-verified live 2026-07-02 (assrt srt → real drive): create_task accepts
-   *  a plain http url directly (no resolve_res needed), RESPECTS newName for url
-   *  tasks (the file lands under exactly that name), and the status-2 task row
-   *  carries the landed fileId. So unlike 115 there is no before/after tree diff
-   *  or basename matching — the task's own fileId IS the materialized file. We
-   *  still confirm that fileId is really present in the target directory before
-   *  reporting success (never trust a task row over the directory itself).
-   *  光鸭 has no task-cancel endpoint in our client, so a timed-out task is
-   *  reported as a soft no_target_change (failed is reserved for hard provider
-   *  errors) and may still land late — the same soft late-landing semantics 115
-   *  accepts when its unambiguous-cancel guard skips. */
-  async transferSubtitleUrl(input: {
-    url: string;
-    filename: string;
-    directoryId: string;
-    workflowRunId: string;
-  }): Promise<TransferAttempt> {
-    // Boundary validation mirrors the 115 executor: the filename comes from an
-    // EXTERNAL provider (assrt) and doubles as 光鸭's newName — a path-y name
-    // would pollute the candidateId AND the landing name. Soft failure (attempt,
-    // not throw); consume a counter slot so ids stay unique.
-    if (/[\\/]/.test(input.filename)) {
-      const invalidAttemptNumber = this.nextTransferNumber;
-      this.nextTransferNumber += 1;
-      return {
-        id: `${input.workflowRunId}_subtitle_${invalidAttemptNumber}`,
-        workflowRunId: input.workflowRunId,
-        candidateId: `subtitle:invalid_name_${invalidAttemptNumber}`,
-        status: "failed",
-        providerMessage:
-          "SUBTITLE_INVALID_FILENAME: filename must be a bare name without path separators (路径分隔符)",
-        materializedFileIds: [],
-      };
-    }
-    const safe = this.assertWithinWriteScope(input.directoryId, "transfer subtitle");
-    const attemptNumber = this.nextTransferNumber;
-    this.nextTransferNumber += 1;
-    const candidateId = `subtitle:${input.filename}`;
-
-    // Status semantics mirror the 115 subtitle path: `failed` is reserved for a
-    // HARD provider error (create_task rejected, API error); a task that was
-    // accepted but produced nothing in the target within the window is the soft
-    // `no_target_change` — the same distinction transfer() draws.
-    let hardErrorMessage = "";
-    let softMissMessage = "";
-    let materializedFileIds: string[] = [];
-    try {
-      const taskId = await this.client.createTask({
-        url: input.url,
-        parentId: safe,
-        newName: input.filename,
-      });
-      const landedFileId = await this.pollTaskForFileId(
-        taskId,
-        this.subtitleTaskPollMaxPolls,
-        this.subtitleTaskPollIntervalMs,
-      );
-      if (!landedFileId) {
-        softMissMessage = "SUBTITLE_NOT_LANDED: 离线任务在轮询窗口内未落盘(任务可能迟到,不等)";
-      } else if ((await this.client.listFiles(safe)).some((item) => idOf(item) === landedFileId)) {
-        materializedFileIds = [landedFileId];
-      } else {
-        softMissMessage = "SUBTITLE_NOT_LANDED: 任务报告完成但 fileId 不在目标目录";
-      }
-    } catch (error) {
-      // Auth failures must surface so the worker freezes the drive — never absorbed.
-      if (isGuangYaAuthError(error)) {
-        throw error;
-      }
-      hardErrorMessage = error instanceof Error ? error.message : String(error);
-    }
-
-    const status: TransferStatus = hardErrorMessage
-      ? "failed"
-      : materializedFileIds.length > 0
-        ? "succeeded"
-        : "no_target_change";
-    return {
-      id: `${input.workflowRunId}_subtitle_${attemptNumber}`,
-      workflowRunId: input.workflowRunId,
-      candidateId,
-      status,
-      providerMessage: hardErrorMessage || softMissMessage,
-      materializedFileIds,
-    };
   }
 
   async flattenDirectory(directoryId: string): Promise<{ moved: string[]; removed: string[] }> {

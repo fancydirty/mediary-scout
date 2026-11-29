@@ -3,6 +3,7 @@ import {
   handleVirtualEmbyRequest,
   isDriveFileNotFoundError,
   isVirtualEmbyEnabled,
+  readLocalSubtitleFile,
   type VirtualEmbyLoginThrottle,
 } from "@media-track/workflow";
 import {
@@ -321,6 +322,38 @@ async function dispatch(
           }
           return new Response("Upstream subtitle stream unavailable", {
             status: 502,
+            headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
+          });
+        }
+      }
+      case "local-subtitle": {
+        try {
+          const data = await readLocalSubtitleFile({
+            storageKey: result.subtitle.storageKey,
+          });
+          if (!data) {
+            return new Response("External subtitle file not found on local storage", {
+              status: 404,
+              headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
+            });
+          }
+          const safeName = result.subtitle.fileName.replace(/[\r\n"\\]/g, "_");
+          const headers = mergeHeaders(corsHeaders, {
+            "Content-Type": result.contentType,
+            "Content-Length": String(data.byteLength),
+            "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
+            "Cache-Control": "private, max-age=300",
+          });
+          const isHead = request.method.toUpperCase() === "HEAD";
+          return new Response(isHead ? null : new Uint8Array(data), {
+            status: 200,
+            headers,
+          });
+        } catch {
+          return new Response("Local subtitle unavailable", {
+            status: 500,
             headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
           });
         }

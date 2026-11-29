@@ -4,6 +4,7 @@ import { runAcquisitionV2 } from "../src/acquisition-v2/orchestrator.js";
 import type { ResourceProvider } from "../src/ports.js";
 import type { ResourceSnapshot } from "../src/domain.js";
 import type { AssrtCandidate, AssrtSubtitleFile } from "../src/subtitle-provider.js";
+import type { LocalSubtitleLandingPort } from "../src/local-subtitles.js";
 import { FakeStorageExecutor } from "../src/fakes.js";
 
 const USAGE = {
@@ -11,8 +12,6 @@ const USAGE = {
   outputTokens: { total: undefined, text: undefined, reasoning: undefined },
 } as const;
 
-/** A model that stops immediately — the subtitle PRE-WARM side effect we assert
- *  happens BEFORE the loop runs, so the agent behavior itself doesn't matter. */
 function stopModel(): MockLanguageModelV3 {
   return new MockLanguageModelV3({
     doGenerate: async () => ({
@@ -36,8 +35,6 @@ function emptyProvider(): ResourceProvider {
   };
 }
 
-/** An assrt provider that records how many times search() was called, so we can
- *  assert the pre-warm gate: 1 call when all gates pass, 0 when any gate fails. */
 function spyingAssrtProvider(): {
   provider: { search(k: string): Promise<AssrtCandidate[]>; detail(id: number): Promise<AssrtSubtitleFile[]> };
   state: { searchCalls: number };
@@ -53,44 +50,30 @@ function spyingAssrtProvider(): {
   return { provider, state };
 }
 
-/** Run a movie acquisition with the given gate inputs; return how many times
- *  assrt.search was called (the pre-warm indicator). */
-/** A FakeStorageExecutor that CAN land subtitle urls — the capability the
- *  orchestrator gate probes for. Brand string is irrelevant; the optional
- *  method's presence is the single source of truth. */
-class SubtitleCapableExecutor extends FakeStorageExecutor {
-  async transferSubtitleUrl(input: {
-    url: string;
-    filename: string;
-    directoryId: string;
-    workflowRunId: string;
-  }) {
-    return {
-      id: `${input.workflowRunId}_subtitle_1`,
-      workflowRunId: input.workflowRunId,
-      candidateId: `subtitle:${input.filename}`,
-      status: "succeeded" as const,
-      providerMessage: "",
-      materializedFileIds: [],
-    };
-  }
+function noopLocalSubtitlePort(): LocalSubtitleLandingPort {
+  return {
+    landAssrtFiles: async () => ({
+      status: "succeeded",
+      landedCount: 0,
+      deduplicatedCount: 0,
+      skippedCount: 0,
+      landedFilenames: [],
+      episodes: [],
+      savedSubtitles: [],
+    }),
+  };
 }
 
 async function runWithGates(gates: {
   originCountries: string[];
   storageProvider: string;
   assrtToken?: string;
-  /** true → executor implements transferSubtitleUrl (e.g. 115); false → it
-   *  doesn't (e.g. quark today). */
-  subtitleCapable: boolean;
+  withLocalPort: boolean;
 }): Promise<number> {
   const { provider: assrtProvider, state } = spyingAssrtProvider();
-  const executorOptions = { directories: { staging: [], movie: [] } };
   await runAcquisitionV2({
     provider: emptyProvider(),
-    executor: gates.subtitleCapable
-      ? new SubtitleCapableExecutor(executorOptions)
-      : new FakeStorageExecutor(executorOptions),
+    executor: new FakeStorageExecutor({ directories: { staging: [], movie: [] } }),
     model: stopModel(),
     workflowRunId: "run-test",
     target: { kind: "movie", title: "Inception", aliases: [], year: 2010, qualityPreference: "4K" },
@@ -99,51 +82,53 @@ async function runWithGates(gates: {
     originCountries: gates.originCountries,
     storageProvider: gates.storageProvider,
     ...(gates.assrtToken === undefined ? {} : { assrtToken: gates.assrtToken }),
+    ...(gates.withLocalPort ? { localSubtitlePort: noopLocalSubtitlePort() } : {}),
     assrtProvider,
   });
   return state.searchCalls;
 }
 
-describe("runAcquisitionV2 subtitle pre-warming gates (capability-based, no brand hardcode)", () => {
-  it("pre-warms when assrtToken set + origin non-CN + executor can land subtitle urls", async () => {
-    expect(
-      await runWithGates({ originCountries: ["US"], storageProvider: "pan115", assrtToken: "fake-token", subtitleCapable: true }),
-    ).toBe(1);
+describe("runAcquisitionV2 subtitle pre-warming gates (local persistent volume — all 6 drives)", () => {
+  it("pre-warms on 115, Quark, UC, Tianyi, 123, and GuangYa when assrtToken + non-CN + localSubtitlePort are present", async () => {
+    for (const provider of ["pan115", "quark", "uc", "tianyi", "pan123", "guangya"]) {
+      expect(
+        await runWithGates({
+          originCountries: ["US"],
+          storageProvider: provider,
+          assrtToken: "fake-token",
+          withLocalPort: true,
+        }),
+      ).toBe(1);
+    }
   });
 
   it("does NOT pre-warm when origin includes CN", async () => {
     expect(
-      await runWithGates({ originCountries: ["CN"], storageProvider: "pan115", assrtToken: "fake-token", subtitleCapable: true }),
+      await runWithGates({ originCountries: ["CN"], storageProvider: "pan115", assrtToken: "fake-token", withLocalPort: true }),
     ).toBe(0);
   });
 
   it("does NOT pre-warm when assrtToken is undefined", async () => {
-    expect(await runWithGates({ originCountries: ["US"], storageProvider: "pan115", subtitleCapable: true })).toBe(0);
-  });
-
-  it("does NOT pre-warm when the executor lacks transferSubtitleUrl (quark today) — the gate can never disagree with the executor", async () => {
     expect(
-      await runWithGates({ originCountries: ["US"], storageProvider: "quark", assrtToken: "fake-token", subtitleCapable: false }),
+      await runWithGates({ originCountries: ["US"], storageProvider: "pan115", withLocalPort: true }),
     ).toBe(0);
   });
 
-  it("brand string is IRRELEVANT: a capable executor pre-warms even under another provider name (光鸭 lights up the day its executor implements the method)", async () => {
+  it("does NOT pre-warm when localSubtitlePort is absent", async () => {
     expect(
-      await runWithGates({ originCountries: ["US"], storageProvider: "guangya", assrtToken: "fake-token", subtitleCapable: true }),
-    ).toBe(1);
+      await runWithGates({ originCountries: ["US"], storageProvider: "quark", assrtToken: "fake-token", withLocalPort: false }),
+    ).toBe(0);
   });
 
   it("does NOT pre-warm when origins include CN alongside others (multi-origin)", async () => {
     expect(
-      await runWithGates({ originCountries: ["CN", "US"], storageProvider: "pan115", assrtToken: "fake-token", subtitleCapable: true }),
+      await runWithGates({ originCountries: ["CN", "US"], storageProvider: "pan115", assrtToken: "fake-token", withLocalPort: true }),
     ).toBe(0);
   });
-});
 
-describe("unknown-origin gate (known non-CN required)", () => {
-  it("does NOT pre-warm when origin metadata is missing/empty — niche CN titles lacking TMDB metadata must not burn assrt quota on every patrol", async () => {
+  it("does NOT pre-warm when origin metadata is missing/empty", async () => {
     expect(
-      await runWithGates({ originCountries: [], storageProvider: "pan115", assrtToken: "fake-token", subtitleCapable: true }),
+      await runWithGates({ originCountries: [], storageProvider: "pan115", assrtToken: "fake-token", withLocalPort: true }),
     ).toBe(0);
   });
 });

@@ -131,31 +131,6 @@ export interface StorageExecutor {
   /** Run `fn` on the harness cleanup reserve. Executors without a per-run budget
    *  omit it; withStagingCleanup uses it when present. */
   withCleanupBudget?<T>(fn: () => Promise<T>): Promise<T>;
-  /** Subtitle direct-link landing. Submits the http url as a drive offline task
-   *  and confirms the named file landed via listTree (NOT listVideoFiles —
-   *  subtitle extensions are invisible to that path). Optional AND the
-   *  capability gate: the orchestrator enables the whole subtitle flow iff this
-   *  method exists on the executor (today 115 / 光鸭 / 123 implement it; 夸克 and
-   *  天翼 have no offline-download API — implementing it lights subtitles up with
-   *  zero other wiring). */
-  transferSubtitleUrl?(input: {
-    url: string;
-    filename: string;
-    directoryId: string;
-    workflowRunId: string;
-  }): Promise<TransferAttempt>;
-  /** Batch subtitle landing — submits EVERY file up front and confirms landings
-   *  with ONE directory listing per poll round for all of them. Brands whose
-   *  per-file cost is dominated by the landing poll (115: the 2026-09-20 LIAR GAME
-   *  run spent 260 of 300 calls on one 22-file package) implement it; the V2
-   *  adapter uses it when present and otherwise loops transferSubtitleUrl. Returns
-   *  one attempt per input file, in input order. Optional: the capability gate stays
-   *  transferSubtitleUrl. */
-  transferSubtitleUrls?(input: {
-    files: Array<{ url: string; filename: string }>;
-    directoryId: string;
-    workflowRunId: string;
-  }): Promise<TransferAttempt[]>;
   /** Resolve a playable direct download URL for a single file id on this drive.
    *  Throws DriveFileNotFoundError if the file was deleted/trashed on the drive,
    *  and the brand's auth error if the credential expired. */

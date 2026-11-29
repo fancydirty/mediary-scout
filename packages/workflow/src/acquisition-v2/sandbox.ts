@@ -23,7 +23,7 @@ import {
   type AgentMemoryStore,
   type AgentMemoryWrite,
 } from "../agent-memory.js";
-import { indexSubtitleFiles, selectSubtitleChunk } from "./subtitle-renewal.js";
+import type { LocalSubtitleLandingPort } from "../local-subtitles.js";
 import { candidateDriveLabel } from "./resource-link.js";
 
 /** Quality / subtitle / source tokens that PanSou share titles almost never carry,
@@ -32,20 +32,6 @@ import { candidateDriveLabel } from "./resource-link.js";
  *  match anywhere. */
 const QUALITY_SUBTITLE_TOKEN =
   /\b(?:4k|2160p|1080p|720p|hdr|dv|remux|web-?dl|bluray|bdrip)\b|蓝光|中字|国语|双语|字幕/gi;
-
-const SUBTITLE_NAME_PATTERN = /\.(srt|ass|ssa|sub|idx|vtt|sup|smi)$/i;
-
-export const SUBTITLE_RENEWAL_CHUNK_SIZE = 24;
-const SUBTITLE_MAX_CONSECUTIVE_FAILURES = 3;
-
-export interface SubtitleChunkDiagnostic {
-  chunkNumber: number;
-  requestedCount: number;
-  detailRefreshed: boolean;
-  landedCount: number;
-  unlandedCount: number;
-  error?: string;
-}
 
 const STRIP_NOTICE =
   "已从关键词移除画质/字幕词(如 4K/1080p/蓝光/中字/字幕):PanSou 是通配符匹配,加这些只会把召回打成子集或归零,raw 裸标题召回最全。已改用裸标题搜索。";
@@ -286,10 +272,12 @@ export interface TaskSandboxOptions {
    *  coverage (flagged 可能无中字) rather than reportNoCoverage. TV/anime leave
    *  this false so the 中文 floor stays HARD (no 生肉 dumping). */
   subtitleFallback?: boolean;
-  /** assrt subtitle provider — when present AND the run is non-CN on a 115 drive,
-   *  the orchestrator pre-warms a subtitle snapshot and the agent gets
+  /** assrt subtitle provider — when present alongside localSubtitlePort on a
+   *  non-CN run, the orchestrator pre-warms a subtitle snapshot and the agent gets
    *  viewSubtitleSnapshot / transferSubtitle tools. Undefined = no subtitle flow. */
   subtitleProvider?: AssrtProviderPort;
+  /** Local persistent-volume subtitle landing port (shared across all 6 drives). */
+  localSubtitlePort?: LocalSubtitleLandingPort;
   /** The task's fine-grained search profile — enables the anime taboo-keyword
    *  validator (warnings only, never blocking). 病2b。 */
   searchProfile?: SearchProfile;
@@ -451,6 +439,8 @@ export class TaskSandbox {
    *  later call detail() without the agent re-passing it. Reassigned on prime, so
    *  NOT readonly — mirrors rawSnapshot. */
   private subtitleProvider: TaskSandboxOptions["subtitleProvider"];
+  /** Local persistent-volume subtitle landing port (all 6 drives, zero cloud quota). */
+  private readonly localSubtitlePort: TaskSandboxOptions["localSubtitlePort"];
   /** Pre-warmed assrt candidates (id + title + lang), like rawSnapshot for video.
    *  Reassigned by primeSubtitleSnapshot, so NOT readonly. */
   private subtitleSnapshot: AssrtCandidate[] | null = null;
@@ -539,6 +529,7 @@ export class TaskSandbox {
     this.need = [...(options.need ?? [])];
     this.titleTerms = options.titleTerms ?? [];
     this.subtitleProvider = options.subtitleProvider;
+    this.localSubtitlePort = options.localSubtitlePort;
     this.memory = options.memory;
     this.replace = options.replace;
     this.isRejected = options.isRejected;
@@ -2367,23 +2358,24 @@ export class TaskSandbox {
     return { document, candidateCount: candidates.length };
   }
 
-  /** Land a chosen subtitle package's files into staging via the 115 offline-task
-   *  path. Refreshes assrt detail() before each bounded chunk so short-lived URLs
-   *  are never reused after they age out. The agent then renames landed files
-   *  (moveToSeason/flattenMovie) to ride beside the video. */
+  /** Download a chosen assrt subtitle package (single files OR whole-package `.zip`)
+   *  directly into the server's local persistent subtitle volume + DB. Works identically
+   *  across all 6 drives with zero cloud drive API calls, zero offline quota, and no
+   *  staging pollution or file renaming. */
   async transferSubtitle(input: {
     candidateId: number;
   }): Promise<{
     status: "succeeded" | "failed";
+    landedCount: number;
+    deduplicatedCount: number;
+    skippedCount: number;
     landedFilenames: string[];
+    episodes: string[];
+    warning?: string;
     error?: string;
-    chunksProcessed: number;
-    chunksTotal: number;
-    unattemptedCount: number;
-    chunkDiagnostics: SubtitleChunkDiagnostic[];
   }> {
-    if (!this.storage || !this.stagingDirectoryId) {
-      throw new Error("SANDBOX: no storage/staging handle configured for subtitle transfer");
+    if (!this.localSubtitlePort) {
+      throw new Error("SANDBOX_NO_LOCAL_SUBTITLE_PORT: local subtitle store was not configured");
     }
     if (!this.subtitleProvider) {
       throw new Error("SANDBOX_NO_SUBTITLE_PROVIDER: subtitle flow was not primed");
@@ -2393,247 +2385,58 @@ export class TaskSandbox {
         `SANDBOX_SUBTITLE_NOT_IN_SNAPSHOT: candidate ${input.candidateId} was not in the pre-warmed subtitle snapshot`,
       );
     }
-    this.transferAttempted = true;
     let files: AssrtSubtitleFile[];
     try {
       files = await this.subtitleProvider.detail(input.candidateId);
     } catch {
       return {
         status: "failed",
+        landedCount: 0,
+        deduplicatedCount: 0,
+        skippedCount: 0,
         landedFilenames: [],
-        chunksProcessed: 0,
-        chunksTotal: 0,
-        unattemptedCount: 0,
-        chunkDiagnostics: [],
+        episodes: [],
+        error: "无法获取 assrt 字幕详情，请换一个候选或直接交付视频（字幕为软目标）。",
       };
     }
     if (files.length === 0) {
       return {
         status: "failed",
+        landedCount: 0,
+        deduplicatedCount: 0,
+        skippedCount: 0,
         landedFilenames: [],
-        chunksProcessed: 0,
-        chunksTotal: 0,
-        unattemptedCount: 0,
-        chunkDiagnostics: [],
+        episodes: [],
+        error: "该字幕包详情为空，请换一个候选或直接交付视频（字幕为软目标）。",
       };
     }
-    // Boundary guard (same class as the rename guard): only subtitle-extension
-    // files may ride the landing pipeline. assrt's detail() can return a
-    // whole-package .zip fallback or stray readme/fonts entries — those would
-    // land as unusable junk in staging (renameSubtitle rejects them, cleanup has
-    // to sweep them) while burning real 115 API budget, and a zip-only landing
-    // would report a misleading "succeeded".
-    // macOS AppleDouble twins (`._name.ass`, a few hundred bytes of resource-fork
-    // metadata) ride inside zip-sourced assrt packages and pass the extension filter;
-    // they land as junk (真机 2026-09-21). Drop them here too.
-    const subtitleFiles = files.filter(
-      (file) => SUBTITLE_NAME_PATTERN.test(file.filename) && !file.filename.startsWith("._"),
-    );
-    if (subtitleFiles.length === 0) {
+    try {
+      const provider = this.subtitleProvider;
+      const res = await this.localSubtitlePort.landAssrtFiles({
+        candidateId: input.candidateId,
+        files,
+        refreshFiles: () => provider.detail(input.candidateId),
+      });
+      return {
+        status: res.status,
+        landedCount: res.landedCount,
+        deduplicatedCount: res.deduplicatedCount,
+        skippedCount: res.skippedCount,
+        landedFilenames: res.landedFilenames,
+        episodes: res.episodes,
+        ...(res.warning ? { warning: res.warning } : {}),
+        ...(res.error ? { error: res.error } : {}),
+      };
+    } catch (error) {
       return {
         status: "failed",
+        landedCount: 0,
+        deduplicatedCount: 0,
+        skippedCount: 0,
         landedFilenames: [],
-        chunksProcessed: 0,
-        chunksTotal: 0,
-        unattemptedCount: 0,
-        chunkDiagnostics: [],
-        error:
-          "该字幕包没有可直接落盘的字幕文件(整包压缩包 zip/rar 落盘也无法使用)——换一个候选,或放弃字幕(软目标,不阻塞视频)。",
+        episodes: [],
+        error: error instanceof Error ? error.message : String(error),
       };
     }
-    const initial = indexSubtitleFiles(subtitleFiles);
-    const pending = new Set(initial.map((file) => file.key));
-    const chunksTotalPending = new Set(pending);
-    let chunksTotal = 0;
-    while (chunksTotalPending.size > 0) {
-      const chunk = selectSubtitleChunk(initial, initial, chunksTotalPending, SUBTITLE_RENEWAL_CHUNK_SIZE);
-      if (chunk.selected.length === 0) break;
-      chunksTotal += 1;
-      for (const file of chunk.selected) chunksTotalPending.delete(file.key);
-    }
-    let chunksProcessed = 0;
-    let unattemptedCount = 0;
-    let consecutiveFailures = 0;
-    let circuitTripped = false;
-    const landedFilenames: string[] = [];
-    const chunkDiagnostics: SubtitleChunkDiagnostic[] = [];
-    let lastError: string | undefined;
-
-    while (pending.size > 0 && !circuitTripped) {
-      const detailRefreshed = chunksProcessed > 0;
-      const chunkNumber = chunksProcessed + 1;
-      const chunkSize = consecutiveFailures > 0 ? 1 : SUBTITLE_RENEWAL_CHUNK_SIZE;
-      let selected: ReturnType<typeof selectSubtitleChunk>["selected"];
-      let missing: string[];
-      if (!detailRefreshed) {
-        ({ selected, missing } = selectSubtitleChunk(initial, initial, pending, SUBTITLE_RENEWAL_CHUNK_SIZE));
-      } else {
-        let refreshedFiles: AssrtSubtitleFile[];
-        const candidateChunk = selectSubtitleChunk(initial, initial, pending, chunkSize);
-        const candidateCount = candidateChunk.selected.length + candidateChunk.missing.length;
-        try {
-          refreshedFiles = await this.subtitleProvider.detail(input.candidateId);
-        } catch {
-          lastError = "字幕链接续签失败：无法刷新 assrt detail，已停止后续字幕块。";
-          chunkDiagnostics.push({
-            chunkNumber,
-            requestedCount: candidateCount,
-            detailRefreshed: false,
-            landedCount: 0,
-            unlandedCount: candidateCount,
-            error: lastError,
-          });
-          break;
-        }
-        const refreshed = indexSubtitleFiles(
-          refreshedFiles.filter(
-            (file) => SUBTITLE_NAME_PATTERN.test(file.filename) && !file.filename.startsWith("._"),
-          ),
-        );
-        ({ selected, missing } = selectSubtitleChunk(initial, refreshed, pending, chunkSize));
-        if (consecutiveFailures > 0 && selected.length > 1) {
-          selected = [selected[0]!];
-          missing = [];
-        }
-        if (selected.length === 0) {
-          lastError = "字幕链接续签后没有匹配的文件，已停止后续字幕块。";
-          const requestedCount = selected.length + missing.length;
-          chunkDiagnostics.push({
-            chunkNumber,
-            requestedCount,
-            detailRefreshed: true,
-            landedCount: 0,
-            unlandedCount: requestedCount,
-            error: lastError,
-          });
-          break;
-        }
-      }
-
-      if (missing.length > 0) {
-        unattemptedCount += missing.length;
-        lastError = `字幕链接续签后 ${missing.length} 个文件不再存在，未复用旧链接。`;
-      }
-      for (const key of [...missing, ...selected.map((file) => file.key)]) pending.delete(key);
-
-      // Storage owns brand-specific soft failure, budget, and auth semantics. A
-      // throw remains loud; the sandbox only renews links and aggregates results.
-      const results = await this.storage.transferSubtitleUrls({
-        files: selected.map((file) => ({ url: file.url, filename: file.filename })),
-        intoDirectoryId: this.stagingDirectoryId,
-      });
-      chunksProcessed += 1;
-      let landedInChunk = 0;
-      let chunkError: string | undefined = missing.length > 0 ? lastError : undefined;
-      for (const result of results) {
-        if (result.status === "succeeded") {
-          landedFilenames.push(result.landedFilename ?? result.filename);
-          landedInChunk += 1;
-          if (!circuitTripped) consecutiveFailures = 0;
-        } else {
-          consecutiveFailures += 1;
-          if (result.providerMessage) {
-            lastError = result.providerMessage;
-            chunkError = result.providerMessage;
-          }
-          if (consecutiveFailures >= SUBTITLE_MAX_CONSECUTIVE_FAILURES) {
-            circuitTripped = true;
-          }
-        }
-      }
-      chunkDiagnostics.push({
-        chunkNumber,
-        requestedCount: selected.length + missing.length,
-        detailRefreshed,
-        landedCount: landedInChunk,
-        unlandedCount: selected.length - landedInChunk + missing.length,
-        ...(chunkError ? { error: chunkError } : {}),
-      });
-      if (circuitTripped) {
-        if (lastError === undefined) {
-          lastError = `已连续 ${SUBTITLE_MAX_CONSECUTIVE_FAILURES} 个字幕文件落盘失败，已停止后续字幕块。`;
-        }
-      }
-    }
-
-    if (landedFilenames.length === 0 && lastError === undefined) {
-      lastError = "subtitle transfer failed (no files landed, no provider message)";
-    }
-    const remainingChunkSize = consecutiveFailures > 0 ? 1 : SUBTITLE_RENEWAL_CHUNK_SIZE;
-    const remainingForCount = new Set(pending);
-    let remainingChunks = 0;
-    while (remainingForCount.size > 0) {
-      const chunk = selectSubtitleChunk(initial, initial, remainingForCount, remainingChunkSize);
-      if (chunk.selected.length === 0) break;
-      remainingChunks += 1;
-      for (const file of chunk.selected) remainingForCount.delete(file.key);
-    }
-    return {
-      status: landedFilenames.length > 0 ? "succeeded" : "failed",
-      landedFilenames,
-      chunksProcessed,
-      chunksTotal: Math.max(chunksTotal, chunksProcessed + remainingChunks),
-      unattemptedCount: unattemptedCount + pending.size,
-      chunkDiagnostics,
-      ...(lastError ? { error: lastError } : {}),
-    };
-  }
-
-  /** Rename landed subtitle files in staging (the ONE rename exception — subtitles
-   *  are renamed to match their videos so scrapers auto-load them). BATCH shape:
-   *  the agent decides EVERY subtitle↔episode pairing, then submits them in ONE
-   *  call — live stress-testing (Re:Zero, 77 episodes, 2026-07-02) showed that a
-   *  one-file-per-call tool collapses at scale (the agent renamed 1 of 77 pairs
-   *  and gave up). One staging listing serves the whole batch; guards stay
-   *  per-item (source must be a subtitle in THIS staging; the new name must keep
-   *  a subtitle extension and contain no path separators) and violations are
-   *  collected per item instead of aborting the batch. */
-  async renameSubtitle(input: {
-    renames: Array<{ fileId: string; newName: string }>;
-  }): Promise<{ renamed: string[]; errors?: Array<{ fileId: string; error: string }> }> {
-    if (!this.storage || !this.stagingDirectoryId) {
-      throw new Error("SANDBOX: no storage/staging handle configured for subtitle rename");
-    }
-    if (input.renames.length === 0) {
-      throw new Error(
-        "SANDBOX_EMPTY_RENAMES: renames must not be empty — decide every subtitle↔episode pairing first (至少一项)",
-      );
-    }
-    const staging = await this.listTreeOf(this.stagingDirectoryId);
-    const renamed: string[] = [];
-    const errors: Array<{ fileId: string; error: string }> = [];
-    for (const { fileId, newName } of input.renames) {
-      try {
-        const target = staging.find((file) => file.id === fileId);
-        if (!target) {
-          throw new Error(`SANDBOX_FILE_NOT_IN_STAGING: ${fileId} is not in this task's staging`);
-        }
-        if (!target.isSubtitle) {
-          throw new Error(
-            `SANDBOX_NOT_A_SUBTITLE: ${fileId} is not a subtitle file; only subtitles may be renamed`,
-          );
-        }
-        this.assertNotProtected([fileId]);
-        if (/[\\/]/.test(newName)) {
-          throw new Error(
-            `SANDBOX_INVALID_SUBTITLE_NAME: newName must be a bare filename without path separators`,
-          );
-        }
-        if (!SUBTITLE_NAME_PATTERN.test(newName)) {
-          throw new Error(
-            `SANDBOX_INVALID_SUBTITLE_NAME: newName must keep a subtitle extension (.srt/.ass/.ssa/.sub/.idx/.vtt/.sup/.smi)`,
-          );
-        }
-        await this.storage.renameFile({
-          directoryId: this.stagingDirectoryId,
-          fileId,
-          newName,
-        });
-        renamed.push(newName);
-      } catch (error) {
-        errors.push({ fileId, error: error instanceof Error ? error.message : String(error) });
-      }
-    }
-    return { renamed, ...(errors.length > 0 ? { errors } : {}) };
   }
 }

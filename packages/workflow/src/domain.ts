@@ -582,6 +582,39 @@ export interface PlaybackProgress {
   lastPlayedAt: string;
 }
 
+export type LocalSubtitleSource = "assrt" | "upload";
+export type LocalSubtitleExt = "srt" | "ass" | "ssa" | "vtt" | "sup";
+export type LocalSubtitleCodec = "subrip" | "ass" | "ssa" | "vtt" | "pgssub";
+
+/** An external subtitle stored on the server's local persistent volume (shared across all 6 drives). */
+export interface LocalSubtitle {
+  id: string;
+  accountId: string;
+  tmdbId: number;
+  mediaType: MediaType;
+  /** 0 for movies, >=1 for tv/anime. */
+  seasonNumber: number;
+  /** "MOVIE" for movies, "S01E01" etc. for tv/anime. */
+  episodeCode: string;
+  /** Sanitized display basename (e.g. "Breaking.Bad.S01E01.chs.ass"). */
+  fileName: string;
+  /** Safe relative path under the local subtitles root directory. */
+  storageKey: string;
+  ext: LocalSubtitleExt;
+  codec: LocalSubtitleCodec;
+  /** ISO-639-2 language code (e.g. "chi", "eng", "jpn", "und"). */
+  language: string;
+  /** Human-readable track title (e.g. "简英双语", "简体中文", "外挂字幕"). */
+  title: string;
+  isForced: boolean;
+  isHearingImpaired: boolean;
+  sizeBytes: number;
+  sha256: string;
+  source: LocalSubtitleSource;
+  sourceRef?: string;
+  createdAt: string;
+}
+
 /** Cross-drive union summary for one episode of a tracked season (C9). */
 export interface CrossDriveEpisodeOwnership {
   episodeCode: string;

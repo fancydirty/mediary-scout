@@ -1,4 +1,5 @@
 import net from "node:net";
+import path from "node:path";
 
 export function pickFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -32,6 +33,7 @@ export function buildServerEnv(input: { port: number; sqlitePath: string; baseEn
     HOSTNAME: "127.0.0.1",
     PORT: String(input.port),
     MEDIA_TRACK_SQLITE_PATH: input.sqlitePath,
+    MEDIA_TRACK_DATA_DIR: path.dirname(input.sqlitePath),
     // Desktop shell identity — the settings UI reads this (resolveIsDesktop) to
     // show honest PanSou copy: unlike compose, desktop bundles NO PanSou container.
     MEDIA_TRACK_DESKTOP: "1",

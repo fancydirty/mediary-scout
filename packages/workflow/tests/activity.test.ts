@@ -120,12 +120,7 @@ describe("interpretTool — subtitle tools (mirror contract with buildSandboxToo
     expect(interpretTool("viewSubtitleSnapshot", {})).toEqual({ activity: "正在浏览字幕候选…", phase: "pick" });
   });
 
-  it("transferSubtitle → 下载字幕 (organize band — post-video side work)", () => {
-    expect(interpretTool("transferSubtitle", { candidateId: 713570 })).toEqual({ activity: "正在下载字幕…", phase: "organize" });
-  });
-
-  it("renameSubtitle → 重命名字幕 (organize)", () => {
-    expect(interpretTool("renameSubtitle", { renames: [{ fileId: "f", newName: "Show.S01E01.ass" }] })).toEqual({ activity: "正在重命名字幕…", phase: "organize" });
-    expect(interpretTool("renameSubtitle", { renames: [{ fileId: "a", newName: "A.ass" }, { fileId: "b", newName: "B.ass" }] })).toEqual({ activity: "正在重命名 2 个字幕…", phase: "organize" });
+  it("transferSubtitle → 下载字幕到本地 (organize band — post-video side work)", () => {
+    expect(interpretTool("transferSubtitle", { candidateId: 713570 })).toEqual({ activity: "正在下载字幕到本地…", phase: "organize" });
   });
 });

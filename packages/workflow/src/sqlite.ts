@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import {
   DEFAULT_ACCOUNT_ID,
   buildCrossDriveEpisodeOwnership,
+  compareEpisodeCodes,
   episodeNumberFromCode,
   HIDDEN_NOTIFICATION_KINDS,
   isStagingJanitorId,
@@ -17,6 +18,10 @@ import type {
   EpisodeCopy,
   EpisodeCopyFileStatus,
   EpisodeState,
+  LocalSubtitle,
+  LocalSubtitleCodec,
+  LocalSubtitleExt,
+  LocalSubtitleSource,
   MediaTitle,
   MediaType,
   NotificationEvent,
@@ -326,6 +331,30 @@ export const SQLITE_SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS playback_progress_account ON playback_progress (account_id, last_played_at DESC);
   CREATE INDEX IF NOT EXISTS playback_progress_account_title ON playback_progress (account_id, media_type, tmdb_id);
+  CREATE TABLE IF NOT EXISTS local_subtitles (
+    id text PRIMARY KEY,
+    account_id text NOT NULL,
+    tmdb_id integer NOT NULL,
+    media_type text NOT NULL,
+    season_number integer NOT NULL,
+    episode_code text NOT NULL,
+    file_name text NOT NULL,
+    storage_key text NOT NULL,
+    ext text NOT NULL,
+    codec text NOT NULL,
+    language text NOT NULL,
+    title text NOT NULL,
+    is_forced integer NOT NULL DEFAULT 0,
+    is_hearing_impaired integer NOT NULL DEFAULT 0,
+    size_bytes integer NOT NULL DEFAULT 0,
+    sha256 text NOT NULL,
+    source text NOT NULL,
+    source_ref text,
+    created_at text NOT NULL,
+    UNIQUE (account_id, tmdb_id, media_type, season_number, episode_code, sha256)
+  );
+  CREATE INDEX IF NOT EXISTS local_subtitles_account_item
+    ON local_subtitles (account_id, media_type, tmdb_id, season_number, episode_code);
   INSERT INTO accounts (id, username, password_hash, is_owner, created_at)
     VALUES ('acct_default', 'default', '', 1, '1970-01-01T00:00:00.000Z')
     ON CONFLICT (id) DO NOTHING;
@@ -2168,6 +2197,129 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return rows.map((row) => mapSqlitePlaybackProgressRow(row));
   }
 
+  async upsertLocalSubtitle(
+    entry: LocalSubtitle,
+    options?: { maxPerEpisode?: number },
+  ): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }> {
+    const tmdbId = Math.trunc(entry.tmdbId);
+    const seasonNumber = Math.trunc(entry.seasonNumber);
+    const sizeBytes = Math.max(0, Math.trunc(entry.sizeBytes));
+    const cols =
+      "id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at";
+    const tx = this.db.transaction((): { subtitle: LocalSubtitle; deduplicated: boolean } => {
+      const existing = this.db
+        .prepare(
+          `SELECT ${cols} FROM local_subtitles ` +
+            "WHERE account_id = ? AND tmdb_id = ? AND media_type = ? AND season_number = ? AND episode_code = ? AND sha256 = ?",
+        )
+        .get(entry.accountId, tmdbId, entry.mediaType, seasonNumber, entry.episodeCode, entry.sha256) as
+        | SqliteLocalSubtitleRow
+        | undefined;
+      if (existing) {
+        return { subtitle: mapSqliteLocalSubtitleRow(existing), deduplicated: true };
+      }
+      if (options?.maxPerEpisode !== undefined) {
+        const countRow = this.db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM local_subtitles " +
+              "WHERE account_id = ? AND tmdb_id = ? AND media_type = ? AND season_number = ? AND episode_code = ?",
+          )
+          .get(entry.accountId, tmdbId, entry.mediaType, seasonNumber, entry.episodeCode) as { cnt: number };
+        if (Number(countRow.cnt) >= options.maxPerEpisode) {
+          throw new Error(
+            `LOCAL_SUBTITLE_LIMIT_REACHED: ${entry.episodeCode} already has ${options.maxPerEpisode} local subtitles`,
+          );
+        }
+      }
+      this.db
+        .prepare(
+          `INSERT INTO local_subtitles (${cols}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          entry.id,
+          entry.accountId,
+          tmdbId,
+          entry.mediaType,
+          seasonNumber,
+          entry.episodeCode,
+          entry.fileName,
+          entry.storageKey,
+          entry.ext,
+          entry.codec,
+          entry.language,
+          entry.title,
+          entry.isForced ? 1 : 0,
+          entry.isHearingImpaired ? 1 : 0,
+          sizeBytes,
+          entry.sha256,
+          entry.source,
+          entry.sourceRef ?? null,
+          entry.createdAt,
+        );
+      return {
+        subtitle: { ...entry, tmdbId, seasonNumber, sizeBytes },
+        deduplicated: false,
+      };
+    });
+    return tx();
+  }
+
+  async listLocalSubtitles(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber?: number;
+    episodeCode?: string;
+  }): Promise<LocalSubtitle[]> {
+    const clauses = ["account_id = ?", "media_type = ?", "tmdb_id = ?"];
+    const params: Array<string | number> = [input.accountId, input.mediaType, Math.trunc(input.tmdbId)];
+    if (input.seasonNumber !== undefined) {
+      clauses.push("season_number = ?");
+      params.push(Math.trunc(input.seasonNumber));
+    }
+    if (input.episodeCode !== undefined) {
+      clauses.push("episode_code = ?");
+      params.push(input.episodeCode);
+    }
+    const rows = this.db
+      .prepare(
+        "SELECT id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at " +
+          `FROM local_subtitles WHERE ${clauses.join(" AND ")}`,
+      )
+      .all(...params) as SqliteLocalSubtitleRow[];
+    return rows
+      .map((row) => mapSqliteLocalSubtitleRow(row))
+      .sort(
+        (a, b) =>
+          a.seasonNumber - b.seasonNumber ||
+          compareEpisodeCodes(a.episodeCode, b.episodeCode) ||
+          a.createdAt.localeCompare(b.createdAt) ||
+          a.id.localeCompare(b.id),
+      );
+  }
+
+  async getLocalSubtitleById(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
+    const row = this.db
+      .prepare(
+        "SELECT id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at " +
+          "FROM local_subtitles WHERE account_id = ? AND id = ?",
+      )
+      .get(input.accountId, input.id) as SqliteLocalSubtitleRow | undefined;
+    return row ? mapSqliteLocalSubtitleRow(row) : null;
+  }
+
+  async deleteLocalSubtitle(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
+    const row = this.db
+      .prepare(
+        "SELECT id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at " +
+          "FROM local_subtitles WHERE account_id = ? AND id = ?",
+      )
+      .get(input.accountId, input.id) as SqliteLocalSubtitleRow | undefined;
+    if (!row) return null;
+    this.db.prepare("DELETE FROM local_subtitles WHERE account_id = ? AND id = ?").run(input.accountId, input.id);
+    return mapSqliteLocalSubtitleRow(row);
+  }
+
   async obtainedEpisodesForSeason(
     trackedSeasonId: string,
     accountId: string = DEFAULT_ACCOUNT_ID,
@@ -2684,5 +2836,51 @@ function mapSqlitePlaybackProgressRow(row: SqlitePlaybackProgressRow): PlaybackP
     played: Boolean(row.played),
     playCount: Number(row.play_count),
     lastPlayedAt: String(row.last_played_at),
+  };
+}
+
+interface SqliteLocalSubtitleRow {
+  id: string;
+  account_id: string;
+  tmdb_id: number;
+  media_type: string;
+  season_number: number;
+  episode_code: string;
+  file_name: string;
+  storage_key: string;
+  ext: string;
+  codec: string;
+  language: string;
+  title: string;
+  is_forced: number;
+  is_hearing_impaired: number;
+  size_bytes: number;
+  sha256: string;
+  source: string;
+  source_ref: string | null;
+  created_at: string;
+}
+
+function mapSqliteLocalSubtitleRow(row: SqliteLocalSubtitleRow): LocalSubtitle {
+  return {
+    id: String(row.id),
+    accountId: String(row.account_id),
+    tmdbId: Number(row.tmdb_id),
+    mediaType: row.media_type as MediaType,
+    seasonNumber: Number(row.season_number),
+    episodeCode: String(row.episode_code),
+    fileName: String(row.file_name),
+    storageKey: String(row.storage_key),
+    ext: row.ext as LocalSubtitleExt,
+    codec: row.codec as LocalSubtitleCodec,
+    language: String(row.language),
+    title: String(row.title),
+    isForced: Boolean(row.is_forced),
+    isHearingImpaired: Boolean(row.is_hearing_impaired),
+    sizeBytes: Number(row.size_bytes),
+    sha256: String(row.sha256),
+    source: row.source as LocalSubtitleSource,
+    ...(row.source_ref ? { sourceRef: String(row.source_ref) } : {}),
+    createdAt: String(row.created_at),
   };
 }
