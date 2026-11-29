@@ -145,12 +145,14 @@ describe("discoverCopyDirectoryMetadata", () => {
     expect(meta).toEqual({ container: null, videoFileName: null, subtitles: [] });
   });
 
-  it("matches movie subtitles prioritizing exact stem match and skipping trailers/oversized files", () => {
+  it("matches movie subtitles prioritizing exact stem match and skipping trailers, unrelated subfolders, and oversized files", () => {
     const meta = discoverCopyDirectoryMetadata({
       tree: [
         { path: "Dune.2021.2160p.mp4", providerFileId: "vid_dune", sizeBytes: 25_000_000_000 },
         { path: "Dune.2021.2160p.zh-Hans.srt", providerFileId: "sub_stem", sizeBytes: 60_000 },
         { path: "Subs/Dune.eng.srt", providerFileId: "sub_eng", sizeBytes: 55_000 },
+        { path: "OtherMovie/OtherMovie.zh-Hans.srt", providerFileId: "sub_other_dir", sizeBytes: 50_000 },
+        { path: "Subs/Nested/Deep.zh-Hans.srt", providerFileId: "sub_deep", sizeBytes: 50_000 },
         { path: "Dune.Trailer.zh-Hans.srt", providerFileId: "sub_trailer", sizeBytes: 5_000 },
         { path: "huge.sup", providerFileId: "sub_huge", sizeBytes: 30 * 1024 * 1024 },
       ],
@@ -210,6 +212,19 @@ describe("DriveDirectoryTreeCache", () => {
     nowMs += 15_000;
     expect(await cache.getOrList("s1", "d_err", failing)).toBeNull();
     expect(errCalls).toBe(2);
+
+    // Non-positive constructor bounds clamp safely to >= 1 instead of breaking eviction/TTLs
+    const clamped = new DriveDirectoryTreeCache({
+      positiveTtlMs: 0,
+      negativeTtlMs: -5,
+      timeoutMs: 0,
+      maxEntries: 0,
+      now: () => nowMs,
+    });
+    const clampedLoader = vi.fn(async () => [{ path: "a.mkv", providerFileId: "fa", sizeBytes: 1 }]);
+    expect(await clamped.getOrList("s1", "d_clamp", clampedLoader)).toHaveLength(1);
+    expect(await clamped.getOrList("s1", "d_clamp", clampedLoader)).toHaveLength(1);
+    expect(clampedLoader).toHaveBeenCalledTimes(1);
   });
 });
 

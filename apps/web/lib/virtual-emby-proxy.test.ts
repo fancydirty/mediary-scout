@@ -614,5 +614,21 @@ describe("streamProxiedSubtitle", () => {
       fetchImpl: vi.fn(async () => new Response("0123456789abcdefghijklmnopqrstuvwxyz", { status: 200 })),
     });
     expect(bigRes.status).toBe(502);
+
+    // 5. Enforces subtitle Content-Type allowlist even if caller passes an unsafe MIME
+    const unsafeMimeRes = await streamProxiedSubtitle({
+      method: "GET",
+      link: { url: "https://cdn.example/sub.srt", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f5",
+      fileName: "sub.srt",
+      isText: true,
+      contentType: "text/html; charset=utf-8",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async () => new Response("hello", { status: 200 })),
+    });
+    expect(unsafeMimeRes.status).toBe(200);
+    expect(unsafeMimeRes.headers.get("content-type")).toBe("application/octet-stream");
   });
 });

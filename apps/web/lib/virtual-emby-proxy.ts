@@ -785,6 +785,18 @@ function inferMimeType(fileName?: string): string {
   return "video/x-matroska";
 }
 
+const ALLOWED_SUBTITLE_CONTENT_TYPES = new Set([
+  "text/plain; charset=utf-8",
+  "text/x-ssa; charset=utf-8",
+  "text/vtt; charset=utf-8",
+  "application/octet-stream",
+]);
+
+function safeSubtitleContentType(contentType: string): string {
+  const normalized = contentType.trim().toLowerCase();
+  return ALLOWED_SUBTITLE_CONTENT_TYPES.has(normalized) ? normalized : "application/octet-stream";
+}
+
 function normalizeSubtitleTextBytes(bytes: Uint8Array, isText: boolean): Uint8Array {
   if (!isText || bytes.byteLength < 2) {
     return bytes;
@@ -1001,7 +1013,7 @@ export async function streamProxiedSubtitle(input: {
     });
   }
 
-  outHeaders.set("Content-Type", input.contentType);
+  outHeaders.set("Content-Type", safeSubtitleContentType(input.contentType));
   outHeaders.set("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(input.fileName)}`);
 
   if (isHead || !upstream.body) {

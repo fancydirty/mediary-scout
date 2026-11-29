@@ -274,6 +274,25 @@ function inferSubtitleEpisodeCode(fileName: string, seasonNumber: number): strin
   return null;
 }
 
+const SUBTITLE_SUBDIR_NAME_RE = /^(?:subs?|subtitles?|字幕)$/i;
+
+function parentDirOf(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const idx = normalized.lastIndexOf("/");
+  return idx >= 0 ? normalized.slice(0, idx) : "";
+}
+
+/** True when `entryParent` is either the video's exact directory OR an immediate
+ *  dedicated subtitle subfolder (`Subs` / `Subtitles` / `字幕`) beneath it. */
+function isSiblingOrSubtitleSubdir(entryParent: string, videoParent: string): boolean {
+  if (entryParent === videoParent) return true;
+  const prefix = videoParent ? `${videoParent}/` : "";
+  if (prefix && !entryParent.startsWith(prefix)) return false;
+  const remainder = entryParent.slice(prefix.length);
+  if (!remainder || remainder.includes("/")) return false;
+  return SUBTITLE_SUBDIR_NAME_RE.test(remainder);
+}
+
 /**
  * Discover real container + matching external subtitle tracks from a cloud drive
  * directory listing. Strictly requires `videoFileId` to exist inside `tree` so
@@ -292,6 +311,7 @@ export function discoverCopyDirectoryMetadata(input: {
   }
 
   const videoFileName = baseNameOf(videoFile.path);
+  const videoParent = parentDirOf(videoFile.path);
   const container = inferVideoContainerFromPath(videoFileName);
 
   interface RawCandidate {
@@ -308,6 +328,8 @@ export function discoverCopyDirectoryMetadata(input: {
   for (const entry of input.tree) {
     if (!entry.providerFileId || entry.providerFileId === input.videoFileId) continue;
     if (seenIds.has(entry.providerFileId)) continue;
+    const entryParent = parentDirOf(entry.path);
+    if (!isSiblingOrSubtitleSubdir(entryParent, videoParent)) continue;
     const fileName = baseNameOf(entry.path);
     const spec = getSubtitleFormatSpec(fileName);
     if (!spec) continue;
@@ -422,10 +444,14 @@ export class DriveDirectoryTreeCache {
     maxEntries?: number;
     now?: () => number;
   }) {
-    this.positiveTtlMs = options?.positiveTtlMs ?? DEFAULT_TREE_POSITIVE_TTL_MS;
-    this.negativeTtlMs = options?.negativeTtlMs ?? DEFAULT_TREE_NEGATIVE_TTL_MS;
-    this.timeoutMs = options?.timeoutMs ?? DEFAULT_TREE_TIMEOUT_MS;
-    this.maxEntries = options?.maxEntries ?? DEFAULT_TREE_MAX_ENTRIES;
+    const clampPositiveInt = (value: number | undefined, fallback: number): number => {
+      if (value === undefined || !Number.isFinite(value)) return fallback;
+      return Math.max(1, Math.floor(value));
+    };
+    this.positiveTtlMs = clampPositiveInt(options?.positiveTtlMs, DEFAULT_TREE_POSITIVE_TTL_MS);
+    this.negativeTtlMs = clampPositiveInt(options?.negativeTtlMs, DEFAULT_TREE_NEGATIVE_TTL_MS);
+    this.timeoutMs = clampPositiveInt(options?.timeoutMs, DEFAULT_TREE_TIMEOUT_MS);
+    this.maxEntries = clampPositiveInt(options?.maxEntries, DEFAULT_TREE_MAX_ENTRIES);
     this.now = options?.now ?? (() => Date.now());
   }
 
