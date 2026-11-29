@@ -99,7 +99,7 @@ function ShowShell({
   children: ReactNode;
 }) {
   return (
-    <CinemaShell active={active === "library" ? "library" : "none"} storageId={activeStorageId}>
+    <CinemaShell active={active === "library" || active === "search" ? "library" : "none"} storageId={activeStorageId}>
       <div className="m2-container">
         <div className="main product-main product-main-hub" style={{ padding: 0, background: "transparent" }}>
           {children}

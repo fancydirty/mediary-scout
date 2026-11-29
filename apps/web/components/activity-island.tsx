@@ -31,34 +31,82 @@ function progressPercent(run: ActivityActiveRun): number {
   return 36;
 }
 
+function resolveSummaryLabel(input: {
+  leadRun?: ActivityActiveRun | undefined;
+  leadDemo?: { title: string } | undefined;
+  firstQueued?: ActivityActiveRun | undefined;
+  completedCount: number;
+}): string {
+  if (input.leadRun) return `正在找《${input.leadRun.title}》`;
+  if (input.leadDemo) return `正在找《${input.leadDemo.title}》`;
+  if (input.firstQueued) return `排队中《${input.firstQueued.title}》`;
+  if (input.completedCount > 0) return `刚完成 ${input.completedCount} 部`;
+  return "最近已完成";
+}
+
 export function ActivityIsland({ storageId }: { storageId?: string | undefined }) {
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<ActivityView>({ active: [], recentCompleted: [] });
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [dismissedDoneIds, setDismissedDoneIds] = useState<Set<string>>(() => new Set());
   const seenActive = useRef<Set<string>>(new Set());
+  const notifiedCompleted = useRef<Set<string>>(new Set());
+  const pollAbort = useRef<AbortController | null>(null);
   const { openMediaSheet, showToast } = useCinemaOverlay();
+
+  // Reset per-drive observation state whenever the workspace drive changes.
+  useEffect(() => {
+    pollAbort.current?.abort();
+    seenActive.current = new Set();
+    notifiedCompleted.current = new Set();
+    setDismissedDoneIds(new Set());
+    setView({ active: [], recentCompleted: [] });
+  }, [storageId]);
 
   const poll = useCallback(async () => {
     if (typeof document !== "undefined" && document.hidden) return;
+    pollAbort.current?.abort();
+    const ctrl = new AbortController();
+    pollAbort.current = ctrl;
     try {
       const url = storageId ? `/api/activity?w=${encodeURIComponent(storageId)}` : "/api/activity";
-      const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) return;
+      const res = await fetch(url, { cache: "no-store", signal: ctrl.signal });
+      if (!res.ok || ctrl.signal.aborted) return;
       const data = (await res.json()) as ActivityView;
+      if (ctrl.signal.aborted) return;
       for (const run of data.active) {
         seenActive.current.add(run.runId);
       }
+      // When any previously observed active run lands in `recentCompleted`, notify listeners
+      // (such as `/spaces`) so live views auto-refresh without waiting for manual reload.
+      let newlyCompleted = false;
+      for (const item of data.recentCompleted) {
+        if (seenActive.current.has(item.workflowRunId) && !notifiedCompleted.current.has(item.workflowRunId)) {
+          notifiedCompleted.current.add(item.workflowRunId);
+          newlyCompleted = true;
+        }
+      }
       setView(data);
+      if (newlyCompleted && typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent(ACTIVITY_REFRESH_EVENT, { detail: { source: "completed" } }));
+      }
     } catch {
-      // keep previous snapshot on transient failure
+      // keep previous snapshot on transient failure or abort
     }
   }, [storageId]);
 
   useEffect(() => {
     void poll();
-    const onRefresh = () => void poll();
+    const onRefresh = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ source?: string }>).detail;
+      if (detail?.source === "completed") return;
+      void poll();
+    };
     window.addEventListener(ACTIVITY_REFRESH_EVENT, onRefresh);
-    return () => window.removeEventListener(ACTIVITY_REFRESH_EVENT, onRefresh);
+    return () => {
+      window.removeEventListener(ACTIVITY_REFRESH_EVENT, onRefresh);
+      pollAbort.current?.abort();
+    };
   }, [poll]);
 
   const activeCount = view.active.length;
@@ -81,9 +129,10 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
   const completed: ActivityCompletedItem[] = view.recentCompleted.filter((item) =>
     seenActive.current.has(item.workflowRunId),
   );
+  const unseenCompleted = completed.filter((item) => !dismissedDoneIds.has(item.workflowRunId));
 
   const totalActive = running.length + queued.length + demoActive.length;
-  if (totalActive === 0 && !open) {
+  if (totalActive === 0 && unseenCompleted.length === 0 && !open) {
     return null;
   }
 
@@ -91,13 +140,23 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
   const leadDemo = demoActive[0];
   const restCount = Math.max(0, totalActive - 1);
 
-  const summaryLabel = leadRun
-    ? `正在找《${leadRun.title}》`
-    : leadDemo
-      ? `正在找《${leadDemo.title}》`
-      : queued[0]
-        ? `排队中《${queued[0].title}》`
-        : "最近已完成";
+  const summaryLabel = resolveSummaryLabel({
+    leadRun,
+    leadDemo,
+    firstQueued: queued[0],
+    completedCount: unseenCompleted.length,
+  });
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    setOpen(nextOpen);
+    if (!nextOpen && completed.length > 0) {
+      setDismissedDoneIds((prev) => {
+        const next = new Set(prev);
+        for (const item of completed) next.add(item.workflowRunId);
+        return next;
+      });
+    }
+  };
 
   const cancelRun = async (runId: string) => {
     setCancellingId(runId);
@@ -107,18 +166,25 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ runId }),
       });
-      if (res.ok) {
-        const data = (await res.json()) as { status?: string };
-        showToast(data.status === "cancelled" ? "已移出获取队列" : "任务已在执行中，无法移出");
+      const data = (await res.json().catch(() => ({}))) as { status?: string; error?: string };
+      if (!res.ok) {
+        showToast(data.error ?? "取消失败，请稍后重试");
         await poll();
+        return;
       }
+      showToast(data.status === "cancelled" ? "已移出获取队列" : "任务已在执行中，无法移出");
+      await poll();
+    } catch {
+      showToast("取消请求失败，请检查网络连接");
     } finally {
       setCancellingId(null);
     }
   };
 
+  const activityHref = storageId ? `/activity?w=${encodeURIComponent(storageId)}` : "/activity";
+
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={open} onOpenChange={handleOpenChange}>
       <PopoverTrigger asChild>
         <button type="button" className="m2-activity-pill" aria-label="查看后台找片队列">
           {totalActive > 0 ? <span className="m2-pulse" aria-hidden="true" /> : <CheckCircle2 size={13} className="text-[var(--m2-ok)]" aria-hidden="true" />}
@@ -277,8 +343,8 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
         <div className="flex items-center justify-between border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-2.5 text-xs text-[var(--m2-ink-3)]">
           <span>有任务时自动出现，空闲自动隐藏</span>
           <Link
-            href="/activity"
-            onClick={() => setOpen(false)}
+            href={activityHref}
+            onClick={() => handleOpenChange(false)}
             className="font-medium text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)]"
           >
             完整队列

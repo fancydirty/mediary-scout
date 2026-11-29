@@ -40,6 +40,7 @@ import {
   type TmdbTitleEnrichment,
 } from "./domain.js";
 import { isDriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
+import { PLAYBACK_TICKS_PER_SECOND, hasReachedWatchedThreshold } from "./playback-thresholds.js";
 import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
 import {
@@ -75,8 +76,7 @@ export const VIRTUAL_EMBY_SETTING_KEYS = {
 export const VIRTUAL_EMBY_SERVER_NAME = "Mediary Scout (巡影)";
 export const VIRTUAL_EMBY_VERSION = "4.8.10.0";
 const DEFAULT_TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p";
-const EMBY_TICKS_PER_SECOND = 10_000_000;
-const COMPLETION_RATIO_THRESHOLD = 0.9;
+const EMBY_TICKS_PER_SECOND = PLAYBACK_TICKS_PER_SECOND;
 
 const REDIRECT_PRIORITY_PROVIDERS = new Set(["pan115", "pan123", "guangya", "tianyi"]);
 
@@ -3524,7 +3524,10 @@ async function handlePlaybackReport(
     body["Played"] === true || body["played"] === true || body["PlaybackCompleted"] === true;
   const reachedEnd =
     clientCompleted ||
-    (durationTicks > 0 && positionTicks / durationTicks >= COMPLETION_RATIO_THRESHOLD);
+    hasReachedWatchedThreshold(
+      positionTicks / EMBY_TICKS_PER_SECOND,
+      durationTicks / EMBY_TICKS_PER_SECOND,
+    );
   const played = Boolean(existing?.played || reachedEnd);
   const playCount = reachedEnd && !existing?.played
     ? (existing?.playCount ?? 0) + 1

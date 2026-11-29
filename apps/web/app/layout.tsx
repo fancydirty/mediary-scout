@@ -15,12 +15,12 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
   return (
     // suppressHydrationWarning: browser extensions (e.g. 沉浸式翻译) and our
     // saved theme script set attributes on <html> before React hydrates.
-    <html lang="zh-CN" data-theme="spotify" suppressHydrationWarning>
+    <html lang="zh-CN" suppressHydrationWarning>
       <head>
         <script
           dangerouslySetInnerHTML={{
             __html:
-              "try{var t=localStorage.getItem('mediary-theme');if(t==='obsidian'||t==='spotify'){document.documentElement.setAttribute('data-theme',t);}}catch(e){}",
+              "try{const t=localStorage.getItem('mediary-theme');if(t==='obsidian'||t==='spotify'){document.documentElement.setAttribute('data-theme',t);}}catch{}",
           }}
         />
       </head>

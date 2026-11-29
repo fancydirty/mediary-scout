@@ -1,0 +1,183 @@
+/**
+ * Multi-encoding subtitle byte decoder using `chardet@2.2.0` (MIT) + Node 22 native `TextDecoder`.
+ *
+ * Order of precedence (critical — prevents filename tags from corrupting real encodings):
+ *  1. Explicit BOM (UTF-16LE / UTF-16BE / UTF-8)
+ *  2. Strict fatal UTF-8
+ *  3. BOM-less UTF-16LE / UTF-16BE null-byte cadence
+ *  4. `chardet.analyse()` statistical probing FIRST (bounded to first 64 KB)
+ *     - Filename language hints (`cht/chs/jp/kr/简中/繁中...`) act strictly as a TIEBREAKER
+ *       when `chardet` candidates are close (within 15 confidence points) or low-confidence (<35),
+ *       or when the input is too short (<24 bytes) for statistical analysis.
+ *     - A clear `chardet` winner (e.g. GB18030: 100 vs Big5: 10 on `movie.cht.srt`) ALWAYS wins,
+ *       preventing silent mojibake on GBK-encoded Traditional Chinese Assrt files.
+ *  5. Safe `gb18030` fallback for Chinese subtitle archives.
+ */
+
+import chardet from "chardet";
+
+const CHARDET_TO_WHATWG: Record<string, string> = {
+  "utf-8": "utf-8",
+  "utf-16le": "utf-16le",
+  "utf-16be": "utf-16be",
+  "gb18030": "gb18030",
+  "gbk": "gb18030",
+  "gb2312": "gb18030",
+  "hz-gb-2312": "gb18030",
+  "big5": "big5",
+  "big5-hkscs": "big5",
+  "shift_jis": "shift_jis",
+  "shift-jis": "shift_jis",
+  "euc-jp": "euc-jp",
+  "iso-2022-jp": "iso-2022-jp",
+  "euc-kr": "euc-kr",
+  "windows-1252": "windows-1252",
+  "iso-8859-1": "windows-1252",
+  "windows-1250": "windows-1250",
+  "windows-1251": "windows-1251",
+  "koi8-r": "koi8-r",
+  "iso-8859-2": "iso-8859-2",
+  "iso-8859-5": "iso-8859-5",
+  "iso-8859-6": "iso-8859-6",
+  "iso-8859-7": "iso-8859-7",
+  "iso-8859-8": "iso-8859-8",
+  "iso-8859-9": "windows-1254",
+  "windows-1254": "windows-1254",
+  "windows-1255": "windows-1255",
+  "windows-1256": "windows-1256",
+  "windows-1258": "windows-1258",
+  "windows-874": "windows-874",
+  "tis-620": "windows-874",
+};
+
+const TRADITIONAL_HINT_RE =
+  /(?:^|[._\-\s[\](])(?:cht|tc|big5|zh[-_]?tw|zh[-_]?hk)(?:$|[._\-\s[\])])|(?:繁中|繁体中文|繁體中文|繁体|繁體|港台|港版|台版)/i;
+const SIMPLIFIED_HINT_RE =
+  /(?:^|[._\-\s[\](])(?:chs|sc|gb|gbk|gb18030|zh[-_]?cn)(?:$|[._\-\s[\])])|(?:简中|简体中文|簡體中文|简体|簡體)/i;
+const JAPANESE_HINT_RE =
+  /(?:^|[._\-\s[\](])(?:jp|jpn|ja|sjis|shift_jis)(?:$|[._\-\s[\])])|(?:日语|日語|日文)/i;
+const KOREAN_HINT_RE =
+  /(?:^|[._\-\s[\](])(?:kr|kor|ko|euc-kr)(?:$|[._\-\s[\])])|(?:韩语|韓語|韩文|韓文)/i;
+
+function resolveFilenameHintLabel(fileNameHint?: string): string | null {
+  if (!fileNameHint) return null;
+  const isTrad = TRADITIONAL_HINT_RE.test(fileNameHint);
+  const isSimp = SIMPLIFIED_HINT_RE.test(fileNameHint);
+  if (isSimp && !isTrad) return "gb18030";
+  if (isTrad && !isSimp) return "big5";
+  if (JAPANESE_HINT_RE.test(fileNameHint) && !isSimp && !isTrad) return "shift_jis";
+  if (KOREAN_HINT_RE.test(fileNameHint) && !isSimp && !isTrad) return "euc-kr";
+  return null;
+}
+
+function detectBomlessUtf16(bytes: Uint8Array): "utf-16le" | "utf-16be" | null {
+  const sampleLen = Math.min(bytes.byteLength, 2048);
+  if (sampleLen < 16) return null;
+  let evenNulls = 0;
+  let oddNulls = 0;
+  const pairs = Math.floor(sampleLen / 2);
+  for (let i = 0; i < pairs * 2; i += 2) {
+    if (bytes[i] === 0x00) evenNulls += 1;
+    if (bytes[i + 1] === 0x00) oddNulls += 1;
+  }
+  const evenRatio = evenNulls / pairs;
+  const oddRatio = oddNulls / pairs;
+  if (oddRatio >= 0.2 && evenRatio < 0.05) return "utf-16le";
+  if (evenRatio >= 0.2 && oddRatio < 0.05) return "utf-16be";
+  return null;
+}
+
+function mapCharsetLabel(rawName: string): string | null {
+  const key = rawName.trim().toLowerCase();
+  return CHARDET_TO_WHATWG[key] ?? null;
+}
+
+function tryFatalDecode(bytes: Uint8Array, label: string): string | null {
+  try {
+    return new TextDecoder(label, { fatal: true }).decode(bytes).replace(/^\uFEFF/, "");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Decode raw subtitle bytes into a clean BOM-less UTF-8 JavaScript string.
+ */
+export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string): string {
+  if (rawBytes.byteLength === 0) return "";
+
+  // 1. Explicit BOM
+  if (rawBytes.byteLength >= 2 && rawBytes[0] === 0xff && rawBytes[1] === 0xfe) {
+    return new TextDecoder("utf-16le").decode(rawBytes.subarray(2)).replace(/^\uFEFF/, "");
+  }
+  if (rawBytes.byteLength >= 2 && rawBytes[0] === 0xfe && rawBytes[1] === 0xff) {
+    return new TextDecoder("utf-16be").decode(rawBytes.subarray(2)).replace(/^\uFEFF/, "");
+  }
+  const utf8Start =
+    rawBytes.byteLength >= 3 &&
+    rawBytes[0] === 0xef &&
+    rawBytes[1] === 0xbb &&
+    rawBytes[2] === 0xbf
+      ? 3
+      : 0;
+  const body = utf8Start > 0 ? rawBytes.subarray(utf8Start) : rawBytes;
+
+  // 2. Strict fatal UTF-8
+  const asUtf8 = tryFatalDecode(body, "utf-8");
+  if (asUtf8 !== null) return asUtf8;
+
+  // 3. BOM-less UTF-16LE / UTF-16BE
+  const utf16 = detectBomlessUtf16(body);
+  if (utf16) {
+    const decoded = tryFatalDecode(body, utf16);
+    if (decoded !== null) return decoded;
+  }
+
+  const hintLabel = resolveFilenameHintLabel(fileNameHint);
+
+  // 4. `chardet` statistical analysis FIRST (bounded to first 64 KB)
+  if (body.byteLength >= 24) {
+    const sample = body.byteLength > 65_536 ? body.subarray(0, 65_536) : body;
+    const rawCandidates = chardet.analyse(sample);
+    const deduped = new Map<string, number>();
+    for (const c of rawCandidates) {
+      const label = mapCharsetLabel(c.name);
+      if (!label || label === "utf-8") continue;
+      const prev = deduped.get(label) ?? -1;
+      if (c.confidence > prev) deduped.set(label, c.confidence);
+    }
+
+    const ranked = Array.from(deduped.entries())
+      .map(([label, confidence]) => ({ label, confidence }))
+      .sort((a, b) => b.confidence - a.confidence);
+
+    const top = ranked[0];
+    if (top) {
+      // Only let `fileNameHint` break ties when the hinted charset is within 15 confidence
+      // points of the top candidate (or when top confidence itself is low < 35).
+      if (hintLabel && hintLabel !== top.label) {
+        const hintEntry = ranked.find((r) => r.label === hintLabel);
+        const closeTie = hintEntry !== undefined && top.confidence - hintEntry.confidence <= 15;
+        if (closeTie || top.confidence < 35) {
+          const hintDecoded = tryFatalDecode(body, hintLabel);
+          if (hintDecoded !== null) return hintDecoded;
+        }
+      }
+
+      for (const candidate of ranked) {
+        if (candidate.confidence < 35 && candidate.label !== "gb18030") continue;
+        const decoded = tryFatalDecode(body, candidate.label);
+        if (decoded !== null) return decoded;
+      }
+    }
+  }
+
+  // 5. Short snippet (< 24 bytes) or low-confidence fallback: honor explicit filename hint if fatal-valid
+  if (hintLabel) {
+    const hintDecoded = tryFatalDecode(body, hintLabel);
+    if (hintDecoded !== null) return hintDecoded;
+  }
+
+  // 6. Safe fallback for Chinese subtitle archives
+  return new TextDecoder("gb18030").decode(body).replace(/^\uFEFF/, "");
+}

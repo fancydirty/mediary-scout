@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@source "../../../node_modules/streamdown/dist/*.js";
 
 /* ==========================================================================
    Mediary 2.0 — Locked OKLCH Design System (Spotify Dark Emerald + Obsidian)
@@ -65,7 +66,10 @@
   --m2-scrim-still-bottom: linear-gradient(180deg, oklch(11.8% 0.005 152 / 0) 45%, oklch(11.8% 0.005 152 / 0.86) 100%);
   --m2-scrim-poster-play: linear-gradient(180deg, oklch(11.8% 0.005 152 / 0) 52%, oklch(11.8% 0.005 152 / 0.78) 100%);
   --m2-progress-track: oklch(95% 0.005 152 / 0.20);
-  --m2-shadow-overlay: 0 24px 64px -16px oklch(4% 0.004 152 / 0.80);
+  --m2-shadow-overlay:
+    inset 0 0 0 1px oklch(100% 0 0 / 0.14),
+    inset 0 1px 0 oklch(100% 0 0 / 0.08),
+    0 24px 64px -16px oklch(4% 0.004 152 / 0.80);
   --m2-shadow-subtle: 0 10px 28px -12px oklch(4% 0.004 152 / 0.62);
 
   --m2-nav-height: 60px;
@@ -73,6 +77,9 @@
   --m2-page-gutter: clamp(16px, 3vw, 40px);
   --m2-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --m2-ease-modal: cubic-bezier(0.32, 0.72, 0, 1);
+  --m2-motion-enter: 250ms cubic-bezier(0, 0, 0.2, 1);
+  --m2-motion-exit: 200ms cubic-bezier(0.8, 0, 1, 1);
+  --m2-spring-enter: 420ms linear(0, 0.1167, 0.3435, 0.5691, 0.7484, 0.8724, 0.9487, 0.9902, 1.0091, 1.0149, 1.0142, 1.0111, 1.0076, 1.0046, 1.0024, 1.0011, 1);
 
   /* Harmonize legacy settings & detail forms onto Mediary 2.0 tokens */
   --bg-base: var(--m2-paper);
@@ -93,6 +100,25 @@
   --divider: var(--m2-rule-subtle);
   --radius-card: 16px;
   --font-stack: var(--font-body);
+
+  /* Streamdown / shadcn semantic CSS variables (mapped to --m2-* so all themes inherit automatically) */
+  --background: var(--m2-paper);
+  --foreground: var(--m2-ink);
+  --card: var(--m2-paper-1);
+  --card-foreground: var(--m2-ink);
+  --popover: var(--m2-paper-2);
+  --popover-foreground: var(--m2-ink);
+  --primary: var(--m2-accent);
+  --primary-foreground: var(--m2-accent-ink);
+  --secondary: var(--m2-paper-2);
+  --secondary-foreground: var(--m2-ink);
+  --muted: var(--m2-paper-2);
+  --muted-foreground: var(--m2-ink-2);
+  --sidebar: var(--m2-paper-1);
+  --sidebar-foreground: var(--m2-ink);
+  --accent-surface: var(--m2-paper-2);
+  --accent-surface-foreground: var(--m2-ink);
+  --ring: var(--m2-focus);
 }
 
 [data-theme="obsidian"] {
@@ -145,6 +171,22 @@
   --color-ok: var(--m2-ok);
   --color-warn: var(--m2-warn);
   --color-danger: var(--m2-danger);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-border: var(--border);
+  --color-ring: var(--ring);
   --font-sans: var(--font-body);
   --font-serif: var(--font-display);
 }
@@ -155,6 +197,20 @@ body {
   background-color: var(--m2-paper);
   color: var(--m2-ink);
   font-family: var(--font-body);
+}
+
+/* Restore legacy heading defaults on non-Mediary-2.0 shells (/login, legacy fallback) after Tailwind Preflight */
+@layer base {
+  .app-shell h1,
+  .app-shell h2,
+  .app-shell h3,
+  .login-page h1,
+  .login-page h2,
+  .login-page h3 {
+    margin: 0;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
 }
 
 /* Instant keyboard focus ring (Hallmark Gate 15 & 26) */
@@ -670,6 +726,41 @@ body {
   .m2-footer {
     padding-bottom: 88px;
   }
+}
+
+/* Spotify-inspired @container adaptive PosterShelf columns (responds to Space container width, not viewport) */
+.m2-shelf-container {
+  container-type: inline-size;
+}
+
+.m2-shelf-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px 16px;
+}
+
+@container (min-width: 520px) {
+  .m2-shelf-grid-6 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .m2-shelf-grid-4 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@container (min-width: 760px) {
+  .m2-shelf-grid-6 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .m2-shelf-grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
+@container (min-width: 1020px) {
+  .m2-shelf-grid-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .m2-shelf-grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
+/* Meta Muse contextual elevation stepping inside dialogs/sheets/popovers */
+.m2-dialog,
+.dark-elevated {
+  --m2-paper: oklch(14.5% 0.005 152);
+  --m2-paper-1: oklch(18.5% 0.006 152);
+  --m2-paper-2: oklch(22.5% 0.007 152);
+  --m2-paper-3: oklch(26.5% 0.008 152);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -1,16 +1,71 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Check, Copy, ExternalLink, Film, Loader2, Play, Sparkles, X } from "lucide-react";
+import { Check, Copy, ExternalLink, Film, Loader2, MonitorPlay, Play, RefreshCw, Sparkles, X } from "lucide-react";
+import {
+  PLAYBACK_TICKS_PER_SECOND,
+  hasReachedWatchedThreshold,
+  isMeaningfulResumePosition,
+} from "@media-track/workflow/playback-thresholds";
 import { showHref } from "@media-track/workflow/scope";
-import type { MediaSheetResponse } from "../app/api/media/[tmdbId]/route";
+import type { MediaSheetResponse, MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
 import { requestSeasonAction, requestSeriesAction, requestTrackingAction } from "../app/actions";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { Button } from "./ui/button";
 import { useCinemaOverlay } from "./cinema-overlay-context";
+import type { CinemaWebPlayerSyncInfo } from "./cinema-web-player";
+
+const CinemaWebPlayer = dynamic(
+  () => import("./cinema-web-player").then((m) => m.CinemaWebPlayer),
+  { ssr: false },
+);
+
+interface DesktopMpvEvent {
+  type: "started" | "progress" | "ended" | "error";
+  title?: string;
+  embyItemId?: string;
+  positionSeconds?: number;
+  durationSeconds?: number;
+  played?: boolean;
+  paused?: boolean;
+  reason?: string;
+  message?: string;
+}
+
+interface DesktopMpvBridge {
+  isDesktop?: boolean;
+  isMpvAvailable?: () => Promise<{ available: boolean; binary: string | null; installHint?: string }>;
+  playWithMpv?: (input: {
+    url: string;
+    title: string;
+    startSeconds?: number;
+    knownDurationSeconds?: number;
+    subtitleUrls?: string[];
+    subtitles?: Array<{
+      id: string;
+      ext: string;
+      displayTitle: string;
+      language: string;
+      isDefault?: boolean;
+    }>;
+    embyItemId?: string;
+    tmdbId?: number;
+    mediaType?: "movie" | "tv" | "anime";
+    seasonNumber?: number;
+    episodeNumber?: number;
+  }) => Promise<{ ok: boolean; binary?: string; error?: string }>;
+  onMpvEvent?: (cb: (ev: DesktopMpvEvent) => void) => () => void;
+}
+
+function getDesktopBridge(): DesktopMpvBridge | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as { mediaryDesktop?: DesktopMpvBridge };
+  return w.mediaryDesktop ?? null;
+}
 
 function buildPlayUrl(embyItemId: string, token: string): string {
   const origin = typeof window !== "undefined" ? window.location.origin : "";
@@ -22,6 +77,33 @@ function episodeNumFromCode(code: string): number {
   return match ? Number(match[1]) : 1;
 }
 
+function matchSubtitlesForPlay(
+  all: MediaSheetSubtitle[] | undefined,
+  kind: "movie" | "tv",
+  seasonNumber: number,
+  episodeNumber: number,
+): MediaSheetSubtitle[] {
+  if (!all || all.length === 0) return [];
+  if (kind === "movie") return all;
+  const padded = `S${String(seasonNumber).padStart(2, "0")}E${String(episodeNumber).padStart(2, "0")}`;
+  return all.filter(
+    (s) =>
+      (s.seasonNumber === seasonNumber && s.episodeCode.toUpperCase() === padded) ||
+      (s.seasonNumber === seasonNumber && episodeNumFromCode(s.episodeCode) === episodeNumber),
+  );
+}
+
+interface ActivePlayTarget {
+  embyItemId: string;
+  token: string;
+  title: string;
+  url: string;
+  seasonNumber: number;
+  episodeNumber: number;
+  startSeconds: number;
+  subtitles: MediaSheetSubtitle[];
+}
+
 export function MediaDetailSheet({ storageId }: { storageId?: string | undefined }) {
   const router = useRouter();
   const { mediaTarget, closeMediaSheet, refreshActivity, showToast } = useCinemaOverlay();
@@ -30,9 +112,81 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
   const [errorText, setErrorText] = useState<string | null>(null);
   const [activeSeason, setActiveSeason] = useState<number>(1);
   const [playMenuOpen, setPlayMenuOpen] = useState(false);
-  const [webPlayItem, setWebPlayItem] = useState<{ title: string; url: string } | null>(null);
+  const [webPlayItem, setWebPlayItem] = useState<ActivePlayTarget | null>(null);
+  const [isDesktopEnv, setIsDesktopEnv] = useState(false);
+  const [desktopMpvReady, setDesktopMpvReady] = useState(false);
+  const [desktopMpvHint, setDesktopMpvHint] = useState<string>("macOS: brew install mpv · Windows: winget install shinchiro.mpv");
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const playedDuringSessionRef = useRef(false);
+  const reloadAbortRef = useRef<AbortController | null>(null);
+
+  const probeDesktopMpv = useCallback(async (): Promise<boolean> => {
+    const bridge = getDesktopBridge();
+    if (!bridge) return false;
+    setIsDesktopEnv(Boolean(bridge.isDesktop));
+    if (!bridge.isMpvAvailable) return false;
+    try {
+      const res = await bridge.isMpvAvailable();
+      const ready = Boolean(res.available);
+      setDesktopMpvReady(ready);
+      if (res.installHint) setDesktopMpvHint(res.installHint);
+      return ready;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    void probeDesktopMpv();
+  }, [probeDesktopMpv]);
+
+  const reloadMediaSheet = useCallback(() => {
+    if (!mediaTarget) return;
+    reloadAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    reloadAbortRef.current = ctrl;
+    const expectedTmdbId = mediaTarget.tmdbId;
+    const qs = new URLSearchParams();
+    if (mediaTarget.mediaType) qs.set("t", mediaTarget.mediaType);
+    if (storageId) qs.set("w", storageId);
+    void fetch(`/api/media/${expectedTmdbId}?${qs.toString()}`, {
+      cache: "no-store",
+      signal: ctrl.signal,
+    })
+      .then((res) => (res.ok ? (res.json() as Promise<MediaSheetResponse>) : null))
+      .then((json) => {
+        if (!ctrl.signal.aborted && json && json.view?.tmdbId === expectedTmdbId) {
+          setPayload(json);
+        }
+      })
+      .catch(() => undefined);
+  }, [mediaTarget, storageId]);
+
+  useEffect(() => {
+    return () => {
+      reloadAbortRef.current?.abort();
+    };
+  }, [mediaTarget]);
+
+  useEffect(() => {
+    const bridge = getDesktopBridge();
+    if (!bridge?.onMpvEvent) return;
+    return bridge.onMpvEvent((ev) => {
+      if (ev.type === "error" && ev.message) {
+        showToast(ev.message);
+      } else if (ev.type === "ended") {
+        playedDuringSessionRef.current = true;
+        if (mediaTarget) {
+          reloadMediaSheet();
+        } else {
+          // Sheet was already closed while mpv was playing — refresh main cinema library!
+          router.refresh();
+        }
+        refreshActivity();
+      }
+    });
+  }, [mediaTarget, refreshActivity, reloadMediaSheet, router, showToast]);
 
   useEffect(() => {
     if (!mediaTarget) {
@@ -85,7 +239,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
     ? tmdbImageUrl(view.backdropPath ?? view.posterPath, "w1280")
     : null;
 
-  // Resolve primary playable item (movie or current/latest obtained episode)
+  // Resolve primary playable item (movie or current/latest obtained episode; falls back to rewatch when all watched)
   const primaryPlay = (() => {
     if (!payload || !view) return null;
     if (view.kind === "movie") {
@@ -93,24 +247,41 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
       const token = id ? payload.playbackTokens[id] : undefined;
       if (!id || !token) return null;
       const prog = payload.progressByEpisode["1:1"];
+      const posSec = prog ? Math.floor(prog.positionTicks / PLAYBACK_TICKS_PER_SECOND) : 0;
+      const durSec = prog ? prog.durationTicks / PLAYBACK_TICKS_PER_SECOND : 0;
+      const canResume = Boolean(prog && !prog.played && isMeaningfulResumePosition(posSec, durSec));
       return {
         embyItemId: id,
         token,
-        label: prog && !prog.played && prog.progressPercent > 0 ? "继续观看" : "立即播放",
+        label: canResume ? "继续观看" : prog?.played ? "重新播放" : "立即播放",
         title: view.title,
+        seasonNumber: 1,
+        episodeNumber: 1,
+        startSeconds: canResume ? posSec : 0,
       };
     }
-    // For series: find first in-progress episode, else first unwatched obtained episode, else latest obtained
+    // For series: 1) in-progress episode, 2) first unwatched obtained episode, 3) fallback first obtained episode (rewatch)
     for (const s of [...view.seasons].reverse()) {
       for (const ep of s.episodes) {
         const epNum = episodeNumFromCode(ep.episodeCode);
         const prog = payload.progressByEpisode[`${s.seasonNumber}:${epNum}`];
-        if (prog && !prog.played && prog.progressPercent > 0 && ep.embyItemId && payload.playbackTokens[ep.embyItemId]) {
+        const posSec = prog ? Math.floor(prog.positionTicks / PLAYBACK_TICKS_PER_SECOND) : 0;
+        const durSec = prog ? prog.durationTicks / PLAYBACK_TICKS_PER_SECOND : 0;
+        if (
+          prog &&
+          !prog.played &&
+          isMeaningfulResumePosition(posSec, durSec) &&
+          ep.embyItemId &&
+          payload.playbackTokens[ep.embyItemId]
+        ) {
           return {
             embyItemId: ep.embyItemId,
             token: payload.playbackTokens[ep.embyItemId]!,
             label: `继续观看 · 第 ${s.seasonNumber} 季第 ${epNum} 集`,
             title: `${view.title} S${s.seasonNumber}E${epNum}`,
+            seasonNumber: s.seasonNumber,
+            episodeNumber: epNum,
+            startSeconds: posSec,
           };
         }
       }
@@ -125,6 +296,26 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
             token: payload.playbackTokens[ep.embyItemId]!,
             label: `播放 · 第 ${s.seasonNumber} 季第 ${epNum} 集`,
             title: `${view.title} S${s.seasonNumber}E${epNum}`,
+            seasonNumber: s.seasonNumber,
+            episodeNumber: epNum,
+            startSeconds: 0,
+          };
+        }
+      }
+    }
+    // All obtained episodes watched → fall back to S1E1 (first obtained playable episode) so primary Play button never vanishes!
+    for (const s of view.seasons) {
+      for (const ep of s.episodes) {
+        const epNum = episodeNumFromCode(ep.episodeCode);
+        if (ep.obtained && ep.embyItemId && payload.playbackTokens[ep.embyItemId]) {
+          return {
+            embyItemId: ep.embyItemId,
+            token: payload.playbackTokens[ep.embyItemId]!,
+            label: `重播 · 第 ${s.seasonNumber} 季第 ${epNum} 集`,
+            title: `${view.title} S${s.seasonNumber}E${epNum}`,
+            seasonNumber: s.seasonNumber,
+            episodeNumber: epNum,
+            startSeconds: 0,
           };
         }
       }
@@ -132,10 +323,123 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
     return null;
   })();
 
-  const launchPlayer = (embyItemId: string, token: string, title: string, mode: "iina" | "infuse" | "potplayer" | "web" | "copy") => {
+  const handleWebProgressSynced = useCallback((info: CinemaWebPlayerSyncInfo) => {
+    playedDuringSessionRef.current = true;
+    setPayload((prev) => {
+      if (!prev) return prev;
+      const key = `${info.seasonNumber}:${info.episodeNumber}`;
+      const existing = prev.progressByEpisode[key];
+      const durationTicks =
+        info.durationSeconds > 0
+          ? Math.round(info.durationSeconds * PLAYBACK_TICKS_PER_SECOND)
+          : (existing?.durationTicks ?? 0);
+      const durSec = durationTicks / PLAYBACK_TICKS_PER_SECOND;
+      // Preserve sticky `played: true` and >=90% watched completion identically to server `/api/playback/progress`
+      const effectivePlayed = Boolean(
+        info.played || existing?.played || hasReachedWatchedThreshold(info.positionSeconds, durSec),
+      );
+      const positionTicks = effectivePlayed ? 0 : Math.round(info.positionSeconds * PLAYBACK_TICKS_PER_SECOND);
+      const posSec = positionTicks / PLAYBACK_TICKS_PER_SECOND;
+      const hasResume = !effectivePlayed && isMeaningfulResumePosition(posSec, durSec);
+      const progressPercent =
+        info.progressPercent ??
+        (effectivePlayed
+          ? 100
+          : hasResume && durationTicks > 0
+            ? Math.min(99, Math.max(1, Math.round((positionTicks / durationTicks) * 100)))
+            : 0);
+      const remainingMinutes =
+        info.remainingMinutes ??
+        (effectivePlayed || !hasResume || durationTicks <= positionTicks
+          ? 0
+          : Math.max(1, Math.ceil((durationTicks - positionTicks) / PLAYBACK_TICKS_PER_SECOND / 60)));
+      return {
+        ...prev,
+        progressByEpisode: {
+          ...prev.progressByEpisode,
+          [key]: {
+            seasonNumber: info.seasonNumber,
+            episodeNumber: info.episodeNumber,
+            played: effectivePlayed,
+            positionTicks,
+            durationTicks,
+            progressPercent,
+            remainingMinutes,
+          },
+        },
+      };
+    });
+  }, []);
+
+  const launchPlayer = (
+    embyItemId: string,
+    token: string,
+    title: string,
+    mode: "mpv" | "iina" | "infuse" | "potplayer" | "web" | "copy",
+    meta?: { seasonNumber?: number; episodeNumber?: number; startSeconds?: number },
+  ) => {
     const url = buildPlayUrl(embyItemId, token);
+    const seasonNumber = meta?.seasonNumber ?? 1;
+    const episodeNumber = meta?.episodeNumber ?? 1;
+    const startSeconds = meta?.startSeconds ?? 0;
+    const matchedSubs = view
+      ? matchSubtitlesForPlay(payload?.subtitles, view.kind === "movie" ? "movie" : "tv", seasonNumber, episodeNumber)
+      : [];
+
+    if (mode === "mpv") {
+      const bridge = getDesktopBridge();
+      setPlayMenuOpen(false);
+      if (!bridge?.playWithMpv || !view) {
+        showToast("当前不在桌面端，请选用 IINA / Infuse / PotPlayer 或网页播放");
+        return;
+      }
+      const mediaType: "movie" | "tv" | "anime" = view.kind === "movie" ? "movie" : (view.mediaType ?? "tv");
+      const progEntry = payload?.progressByEpisode[`${seasonNumber}:${episodeNumber}`];
+      const knownDurationSeconds =
+        progEntry && progEntry.durationTicks > 0
+          ? Math.round(progEntry.durationTicks / PLAYBACK_TICKS_PER_SECOND)
+          : undefined;
+      void bridge
+        .playWithMpv({
+          url,
+          title,
+          startSeconds,
+          ...(knownDurationSeconds !== undefined ? { knownDurationSeconds } : {}),
+          subtitles: matchedSubs.map((s) => ({
+            id: s.id,
+            ext: s.ext,
+            displayTitle: s.displayTitle,
+            language: s.language,
+            isDefault: s.isDefault,
+          })),
+          embyItemId,
+          tmdbId: view.tmdbId,
+          mediaType,
+          seasonNumber,
+          episodeNumber,
+        })
+        .then((res) => {
+          if (!res.ok) {
+            showToast(res.error ?? "启动桌面硬解播放器失败");
+          } else {
+            showToast(`已启动巡影桌面播放器：${title}`);
+          }
+        })
+        .catch(() => showToast("启动桌面播放器失败"));
+      return;
+    }
+
     if (mode === "web") {
-      setWebPlayItem({ title, url });
+      setWebPlayItem({
+        embyItemId,
+        token,
+        title,
+        url,
+        seasonNumber,
+        episodeNumber,
+        startSeconds,
+        subtitles: matchedSubs,
+      });
       setPlayMenuOpen(false);
       return;
     }
@@ -184,7 +488,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
         view.kind === "movie"
           ? await requestTrackingAction({
               candidateId: `tmdb_movie_${view.tmdbId}`,
-              currentState: view.state === "untracked" ? "can_request" : "already_tracked",
+              currentState: view.state === "untracked" || view.state === "missing" ? "can_request" : "already_tracked",
               ...(storageId ? { storageId } : {}),
             })
           : await requestSeriesAction({
@@ -236,8 +540,18 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
       ? view.seasons.find((s) => s.seasonNumber === activeSeason) ?? view.seasons[0] ?? null
       : null;
 
+  const handleCloseSheet = useCallback(() => {
+    const shouldRefresh = playedDuringSessionRef.current;
+    playedDuringSessionRef.current = false;
+    setWebPlayItem(null);
+    closeMediaSheet();
+    if (shouldRefresh) {
+      router.refresh();
+    }
+  }, [closeMediaSheet, router]);
+
   return (
-    <Dialog open={mediaTarget !== null} onOpenChange={(open) => (!open ? closeMediaSheet() : undefined)}>
+    <Dialog open={mediaTarget !== null} onOpenChange={(open) => (!open ? handleCloseSheet() : undefined)}>
       <DialogContent className="flex flex-col p-0">
         <DialogTitle className="sr-only">{view?.title ?? "影片详情"}</DialogTitle>
 
@@ -250,7 +564,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
           <div className="flex min-h-[260px] flex-col items-center justify-center gap-3 p-8 text-center">
             <Film size={24} className="text-[var(--m2-ink-3)]" aria-hidden="true" />
             <p className="m-0 text-sm text-[var(--m2-ink-2)]">{errorText ?? "未找到该影片"}</p>
-            <Button variant="secondary" size="sm" onClick={closeMediaSheet}>
+            <Button variant="secondary" size="sm" onClick={handleCloseSheet}>
               关闭
             </Button>
           </div>
@@ -269,7 +583,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
               <div className="m2-hero-scrim-bottom" aria-hidden="true" />
               <button
                 type="button"
-                onClick={closeMediaSheet}
+                onClick={handleCloseSheet}
                 aria-label="关闭详情"
                 className="absolute top-4 right-4 inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-hero-btn-bg)] text-[var(--m2-ink)] backdrop-blur-md hover:bg-[var(--m2-hero-btn-hover)]"
               >
@@ -282,12 +596,26 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                 <span>{view.year}</span>
                 <span className="text-[var(--m2-ink-3)]" aria-hidden="true">·</span>
                 <span>{view.kind === "movie" ? "电影" : `共 ${view.seasons.length} 季`}</span>
-                {view.kind === "movie" && view.progressLabel ? (
-                  <>
-                    <span className="text-[var(--m2-ink-3)]" aria-hidden="true">·</span>
-                    <span className="text-[var(--m2-accent-text)]">{view.progressLabel}</span>
-                  </>
-                ) : null}
+                {(() => {
+                  if (view.kind !== "movie") return null;
+                  const movieProg = payload?.progressByEpisode["1:1"];
+                  const liveLabel = movieProg
+                    ? movieProg.played
+                      ? "已看完"
+                      : movieProg.progressPercent > 0
+                        ? movieProg.remainingMinutes > 0
+                          ? `已看 ${movieProg.progressPercent}% · 还剩 ${movieProg.remainingMinutes} 分钟`
+                          : `已看 ${movieProg.progressPercent}%`
+                        : view.progressLabel
+                    : view.progressLabel;
+                  if (!liveLabel) return null;
+                  return (
+                    <>
+                      <span className="text-[var(--m2-ink-3)]" aria-hidden="true">·</span>
+                      <span className="text-[var(--m2-accent-text)]">{liveLabel}</span>
+                    </>
+                  );
+                })()}
               </p>
 
               <h2 className="m2-display mb-2 text-2xl font-semibold tracking-[-0.02em] text-[var(--m2-ink)]">
@@ -318,31 +646,87 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                 </div>
               </div>
 
-              {/* Inline Web Video Player (when user explicitly picks 网页内播放) */}
-              {webPlayItem ? (
-                <div className="mb-5 overflow-hidden rounded-[16px] border border-[var(--m2-rule)] bg-[var(--m2-paper)]">
-                  <div className="flex items-center justify-between border-b border-[var(--m2-rule-subtle)] px-4 py-2.5 text-xs text-[var(--m2-ink-2)]">
-                    <span>{webPlayItem.title} · 网页预览播放</span>
-                    <button
-                      type="button"
-                      onClick={() => setWebPlayItem(null)}
-                      className="cursor-pointer text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
-                    >
-                      收起播放器
-                    </button>
-                  </div>
-                  <video
-                    src={webPlayItem.url}
-                    controls
-                    autoPlay
-                    playsInline
-                    className="aspect-video w-full bg-[var(--m2-paper)]"
+              {/* Inline Web Video Player powered by @videojs/react + assjs + WebVTT + real progress writeback */}
+              {webPlayItem && view ? (() => {
+                // Compute next obtained playable episode for Filmly-style 5s auto-advance on series
+                let nextEp: { label: string; title: string; onPlay: () => void } | null = null;
+                if (view.kind === "tv" && payload) {
+                  const flatObtained: Array<{
+                    seasonNumber: number;
+                    episodeNumber: number;
+                    embyItemId: string;
+                    token: string;
+                  }> = [];
+                  for (const s of view.seasons) {
+                    for (const ep of s.episodes) {
+                      const epNum = episodeNumFromCode(ep.episodeCode);
+                      const tok = ep.embyItemId ? payload.playbackTokens[ep.embyItemId] : undefined;
+                      if (ep.obtained && ep.embyItemId && tok) {
+                        flatObtained.push({
+                          seasonNumber: s.seasonNumber,
+                          episodeNumber: epNum,
+                          embyItemId: ep.embyItemId,
+                          token: tok,
+                        });
+                      }
+                    }
+                  }
+                  const curIdx = flatObtained.findIndex(
+                    (x) =>
+                      x.seasonNumber === webPlayItem.seasonNumber &&
+                      x.episodeNumber === webPlayItem.episodeNumber,
+                  );
+                  const nxt = curIdx >= 0 ? flatObtained[curIdx + 1] : undefined;
+                  if (nxt) {
+                    const nxtProg = payload.progressByEpisode[`${nxt.seasonNumber}:${nxt.episodeNumber}`];
+                    const nxtPos = nxtProg ? Math.floor(nxtProg.positionTicks / PLAYBACK_TICKS_PER_SECOND) : 0;
+                    const nxtDur = nxtProg ? nxtProg.durationTicks / PLAYBACK_TICKS_PER_SECOND : 0;
+                    const nxtStart =
+                      nxtProg && !nxtProg.played && isMeaningfulResumePosition(nxtPos, nxtDur) ? nxtPos : 0;
+                    nextEp = {
+                      label: `第 ${nxt.seasonNumber} 季第 ${nxt.episodeNumber} 集`,
+                      title: `${view.title} S${nxt.seasonNumber}E${nxt.episodeNumber}`,
+                      onPlay: () =>
+                        launchPlayer(
+                          nxt.embyItemId,
+                          nxt.token,
+                          `${view.title} S${nxt.seasonNumber}E${nxt.episodeNumber}`,
+                          "web",
+                          {
+                            seasonNumber: nxt.seasonNumber,
+                            episodeNumber: nxt.episodeNumber,
+                            startSeconds: nxtStart,
+                          },
+                        ),
+                    };
+                  }
+                }
+                return (
+                  <CinemaWebPlayer
+                    url={webPlayItem.url}
+                    title={webPlayItem.title}
+                    tmdbId={view.tmdbId}
+                    mediaType={view.kind === "movie" ? "movie" : (view.mediaType ?? "tv")}
+                    seasonNumber={webPlayItem.seasonNumber}
+                    episodeNumber={webPlayItem.episodeNumber}
+                    startSeconds={webPlayItem.startSeconds}
+                    subtitles={webPlayItem.subtitles}
+                    isDemo={Boolean(payload?.isDemo)}
+                    desktopMpvReady={desktopMpvReady}
+                    nextEpisode={nextEp}
+                    onClose={() => setWebPlayItem(null)}
+                    onHandoff={(mode, liveSeconds) => {
+                      launchPlayer(webPlayItem.embyItemId, webPlayItem.token, webPlayItem.title, mode, {
+                        seasonNumber: webPlayItem.seasonNumber,
+                        episodeNumber: webPlayItem.episodeNumber,
+                        startSeconds: liveSeconds,
+                      });
+                    }}
+                    onProgressSynced={handleWebProgressSynced}
+                    onToast={showToast}
                   />
-                  <div className="px-4 py-2 text-[11px] text-[var(--m2-ink-3)]">
-                    若浏览器不支持该片的杜比视界或无损音轨，可直接选用 IINA / Infuse / PotPlayer 播放。
-                  </div>
-                </div>
-              ) : null}
+                );
+              })() : null}
 
               {/* Primary Action Row */}
               <div className="flex flex-wrap items-center gap-3">
@@ -353,7 +737,44 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                       {primaryPlay.label}
                     </Button>
                     {playMenuOpen ? (
-                      <div className="absolute left-0 top-[calc(100%+8px)] z-30 w-52 overflow-hidden rounded-[14px] border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)] p-1.5 shadow-[var(--m2-shadow-overlay)]">
+                      <div className="absolute left-0 top-[calc(100%+8px)] z-30 w-64 overflow-hidden rounded-[14px] border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)] p-1.5 shadow-[var(--m2-shadow-overlay)]">
+                        {desktopMpvReady ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "mpv", {
+                                seasonNumber: primaryPlay.seasonNumber,
+                                episodeNumber: primaryPlay.episodeNumber,
+                                startSeconds: primaryPlay.startSeconds,
+                              })
+                            }
+                            className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] font-medium text-[var(--m2-accent-text)] hover:bg-[var(--m2-paper-3)]"
+                          >
+                            <MonitorPlay size={14} aria-hidden="true" />
+                            巡影桌面原生播放（硬解）
+                          </button>
+                        ) : isDesktopEnv ? (
+                          <div className="mb-1 rounded-[10px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-3 py-2 text-[11px] text-[var(--m2-ink-2)]">
+                            <div className="font-medium text-[var(--m2-ink)]">安装 mpv 启用桌面 4K 硬解</div>
+                            <div className="mt-0.5 text-[var(--m2-ink-3)]">{desktopMpvHint}</div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void probeDesktopMpv().then((ready) =>
+                                  showToast(
+                                    ready
+                                      ? "已检测到本机 mpv，可直接桌面 4K 硬解播放"
+                                      : "仍未检测到本机 mpv，请按提示安装后再试",
+                                  ),
+                                );
+                              }}
+                              className="mt-1.5 inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--m2-accent-text)] hover:underline"
+                            >
+                              <RefreshCw size={11} aria-hidden="true" />
+                              重新检测
+                            </button>
+                          </div>
+                        ) : null}
                         <button
                           type="button"
                           onClick={() => launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "iina")}
@@ -380,7 +801,13 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                         </button>
                         <button
                           type="button"
-                          onClick={() => launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "web")}
+                          onClick={() =>
+                            launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "web", {
+                              seasonNumber: primaryPlay.seasonNumber,
+                              episodeNumber: primaryPlay.episodeNumber,
+                              startSeconds: primaryPlay.startSeconds,
+                            })
+                          }
                           className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
                         >
                           <Play size={13} aria-hidden="true" />
@@ -422,7 +849,9 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                   onClick={() => {
                     const ask = `帮我处理《${view.title}》：检查画质版本、补齐中英字幕或找更好的清晰片源`;
                     closeMediaSheet();
-                    router.push(`/muse?ask=${encodeURIComponent(ask)}`);
+                    const qs = new URLSearchParams({ ask });
+                    if (storageId) qs.set("w", storageId);
+                    router.push(`/muse?${qs.toString()}`);
                   }}
                 >
                   <Sparkles size={14} aria-hidden="true" />
@@ -492,7 +921,12 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                       const prog = payload?.progressByEpisode[`${currentSeasonObj.seasonNumber}:${epNum}`];
                       const token = ep.embyItemId ? payload?.playbackTokens[ep.embyItemId] : undefined;
                       const isUnaired = ep.airStatus === "unaired";
-                      const isWatching = Boolean(ep.obtained && prog && !prog.played && prog.progressPercent > 0);
+                      const epPosSec = prog ? Math.floor(prog.positionTicks / PLAYBACK_TICKS_PER_SECOND) : 0;
+                      const epDurSec = prog ? prog.durationTicks / PLAYBACK_TICKS_PER_SECOND : 0;
+                      const epCanResume = Boolean(
+                        prog && !prog.played && isMeaningfulResumePosition(epPosSec, epDurSec),
+                      );
+                      const isWatching = Boolean(ep.obtained && epCanResume);
                       const isWatched = Boolean(ep.obtained && prog?.played);
                       const driveText = ep.driveBadges?.[0]?.label;
 
@@ -534,20 +968,27 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                           </div>
 
                           {ep.obtained && ep.embyItemId && token ? (
-                            <Button
-                              variant={isWatching ? "primary" : "ghost"}
-                              size="sm"
-                              onClick={() =>
-                                launchPlayer(
-                                  ep.embyItemId!,
-                                  token,
-                                  `${view.title} S${currentSeasonObj.seasonNumber}E${epNum}`,
-                                  "iina",
-                                )
-                              }
-                            >
-                              {isWatched ? "✓ 重播" : isWatching ? "继续播放" : "播放"}
-                            </Button>
+                            <div className="flex items-center gap-1.5">
+                              <Button
+                                variant={isWatching ? "primary" : "ghost"}
+                                size="sm"
+                                onClick={() =>
+                                  launchPlayer(
+                                    ep.embyItemId!,
+                                    token,
+                                    `${view.title} S${currentSeasonObj.seasonNumber}E${epNum}`,
+                                    desktopMpvReady ? "mpv" : "web",
+                                    {
+                                      seasonNumber: currentSeasonObj.seasonNumber,
+                                      episodeNumber: epNum,
+                                      startSeconds: epCanResume ? epPosSec : 0,
+                                    },
+                                  )
+                                }
+                              >
+                                {isWatched ? "✓ 重播" : isWatching ? "继续播放" : "播放"}
+                              </Button>
+                            </div>
                           ) : ep.obtained ? (
                             <span className="text-xs font-medium text-[var(--m2-ok)]">已入库</span>
                           ) : !isUnaired ? (

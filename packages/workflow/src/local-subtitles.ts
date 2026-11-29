@@ -19,6 +19,7 @@ import zlib from "node:zlib";
 import type { LocalSubtitle, LocalSubtitleSource, MediaType } from "./domain.js";
 import { assertSafeExternalHttpUrl, createGuardedDnsLookup } from "./safe-external-url.js";
 import type { AssrtSubtitleFile } from "./subtitle-provider.js";
+import { decodeSubtitleBytes } from "./subtitle-encoding.js";
 import type { WorkflowRepository } from "./repository.js";
 import {
   MAX_VIRTUAL_EMBY_SUBTITLE_BYTES,
@@ -134,7 +135,11 @@ function looksLikeHtmlError(bytes: Uint8Array): boolean {
  *    legacy GB18030/GBK Chinese encodings into clean BOM-less UTF-8 so native Emby
  *    players (Infuse / Yamby / VidHub / 爆米花) render without mojibake.
  */
-export function normalizeSubtitlePayload(rawBytes: Uint8Array, spec: SubtitleFormatSpec): Buffer {
+export function normalizeSubtitlePayload(
+  rawBytes: Uint8Array,
+  spec: SubtitleFormatSpec,
+  fileNameHint?: string,
+): Buffer {
   if (rawBytes.byteLength === 0) {
     throw new Error("LOCAL_SUBTITLE_EMPTY: subtitle payload is empty");
   }
@@ -150,23 +155,7 @@ export function normalizeSubtitlePayload(rawBytes: Uint8Array, spec: SubtitleFor
     return Buffer.from(rawBytes);
   }
 
-  let text: string;
-  if (rawBytes.byteLength >= 2 && rawBytes[0] === 0xff && rawBytes[1] === 0xfe) {
-    text = new TextDecoder("utf-16le").decode(rawBytes.subarray(2));
-  } else if (rawBytes.byteLength >= 2 && rawBytes[0] === 0xfe && rawBytes[1] === 0xff) {
-    text = new TextDecoder("utf-16be").decode(rawBytes.subarray(2));
-  } else {
-    const start =
-      rawBytes.byteLength >= 3 && rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf
-        ? 3
-        : 0;
-    const body = rawBytes.subarray(start);
-    try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(body);
-    } catch {
-      text = new TextDecoder("gb18030").decode(body);
-    }
-  }
+  const text = decodeSubtitleBytes(rawBytes, fileNameHint);
 
   const trimmedStart = text.replace(/^\uFEFF/, "");
   if (trimmedStart.trim().length === 0) {
@@ -610,7 +599,7 @@ export async function saveLocalSubtitleFile(input: {
       `LOCAL_SUBTITLE_UNSUPPORTED_FORMAT: only .srt/.ass/.ssa/.vtt/.sup subtitles are supported (${cleanName})`,
     );
   }
-  const normalized = normalizeSubtitlePayload(input.rawBytes, spec);
+  const normalized = normalizeSubtitlePayload(input.rawBytes, spec, cleanName);
   const sha256 = createHash("sha256").update(normalized).digest("hex");
   const rootDir = input.rootDir ?? resolveLocalSubtitlesRootDir();
 

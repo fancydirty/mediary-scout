@@ -1,9 +1,12 @@
 import { headers } from "next/headers";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
+  PLAYBACK_TICKS_PER_SECOND,
   createVirtualEmbyPlaybackToken,
   ensureVirtualEmbyToken,
+  isMeaningfulResumePosition,
   isVirtualEmbyEnabled,
+  type LocalSubtitle,
   type MediaType,
 } from "@media-track/workflow";
 import { isDemoMode } from "../../../../lib/demo-mode";
@@ -25,10 +28,21 @@ export interface EpisodePlaybackInfo {
   remainingMinutes: number;
 }
 
+export interface MediaSheetSubtitle {
+  id: string;
+  displayTitle: string;
+  language: string;
+  ext: string;
+  seasonNumber: number;
+  episodeCode: string;
+  isDefault: boolean;
+}
+
 export interface MediaSheetResponse {
   view: DetailView;
   playbackTokens: Record<string, string>;
   subtitleCount: number;
+  subtitles: MediaSheetSubtitle[];
   progressByEpisode: Record<string, EpisodePlaybackInfo>;
   isDemo: boolean;
 }
@@ -62,6 +76,9 @@ export async function GET(
   const repo = getWorkflowRepository();
   const demo = isDemoMode();
   const accountId = await getCurrentAccountId();
+  if (!demo && (!accountId || accountId === "acct_unauthenticated")) {
+    return NextResponse.json({ error: "请先登录" }, { status: 401 });
+  }
   const playbackTokens: Record<string, string> = {};
 
   if (!demo && accountId && accountId !== "acct_unauthenticated" && (await isVirtualEmbyEnabled(repo))) {
@@ -89,15 +106,18 @@ export async function GET(
 
   const progressByEpisode: Record<string, EpisodePlaybackInfo> = {};
   for (const row of progressRows) {
+    const posSec = row.positionTicks / PLAYBACK_TICKS_PER_SECOND;
+    const durSec = row.durationTicks / PLAYBACK_TICKS_PER_SECOND;
+    const hasResume = !row.played && isMeaningfulResumePosition(posSec, durSec);
     const percent =
       row.played
         ? 100
-        : row.durationTicks > 0
-          ? Math.min(99, Math.max(0, Math.round((row.positionTicks / row.durationTicks) * 100)))
+        : hasResume && row.durationTicks > 0
+          ? Math.min(99, Math.max(1, Math.round((row.positionTicks / row.durationTicks) * 100)))
           : 0;
     const remainingMinutes =
-      !row.played && row.durationTicks > row.positionTicks
-        ? Math.max(1, Math.round((row.durationTicks - row.positionTicks) / 600_000_000))
+      hasResume && row.durationTicks > row.positionTicks
+        ? Math.max(1, Math.round((row.durationTicks - row.positionTicks) / (PLAYBACK_TICKS_PER_SECOND * 60)))
         : 0;
     progressByEpisode[`${row.seasonNumber}:${row.episodeNumber}`] = {
       seasonNumber: row.seasonNumber,
@@ -115,11 +135,79 @@ export async function GET(
       ? await repo.listLocalSubtitles({ accountId, tmdbId, mediaType })
       : [];
 
-  return NextResponse.json<MediaSheetResponse>({
-    view,
-    playbackTokens,
-    subtitleCount: subtitles.length,
-    progressByEpisode,
-    isDemo: demo,
+  const formattedSubtitles = formatSheetSubtitles(subtitles);
+
+  return NextResponse.json<MediaSheetResponse>(
+    {
+      view,
+      playbackTokens,
+      subtitleCount: formattedSubtitles.length,
+      subtitles: formattedSubtitles,
+      progressByEpisode,
+      isDemo: demo,
+    },
+    { headers: { "Cache-Control": "no-store" } },
+  );
+}
+
+function formatSheetSubtitles(subtitles: readonly LocalSubtitle[]): MediaSheetSubtitle[] {
+  // Compute deduplicated `#1/#2` labels and `isDefault` strictly PER EPISODE scope
+  // (`seasonNumber:episodeCode`) so a 24-episode season never labels E18 as `#18` or strips defaults from E02..E24!
+  const totalsByScope = new Map<string, Map<string, number>>();
+  const defaultIdByScope = new Map<string, string>();
+  const textByScope = new Map<string, LocalSubtitle[]>();
+
+  const baseLabels = subtitles.map((sub) => {
+    const extUpper = sub.ext.toUpperCase();
+    const forcedSuffix = sub.isForced ? " · 强制" : "";
+    const title = sub.title?.trim() || sub.fileName || "外挂字幕";
+    return `${title}${forcedSuffix} (${extUpper})`;
+  });
+
+  subtitles.forEach((sub, idx) => {
+    const scopeKey = `${sub.seasonNumber}:${sub.episodeCode.toUpperCase()}`;
+    const baseLabel = baseLabels[idx]!;
+    let map = totalsByScope.get(scopeKey);
+    if (!map) {
+      map = new Map<string, number>();
+      totalsByScope.set(scopeKey, map);
+    }
+    map.set(baseLabel, (map.get(baseLabel) ?? 0) + 1);
+    if (sub.ext !== "sup") {
+      const list = textByScope.get(scopeKey) ?? [];
+      list.push(sub);
+      textByScope.set(scopeKey, list);
+    }
+  });
+
+  for (const [scopeKey, textList] of textByScope) {
+    const pick =
+      textList.find((s) => s.language === "chi" || s.language === "zho" || s.language === "zh") ??
+      (textList.length === 1 ? textList[0] : undefined);
+    if (pick) defaultIdByScope.set(scopeKey, pick.id);
+  }
+
+  const seenByScope = new Map<string, Map<string, number>>();
+  return subtitles.map((sub, idx) => {
+    const scopeKey = `${sub.seasonNumber}:${sub.episodeCode.toUpperCase()}`;
+    const baseLabel = baseLabels[idx]!;
+    let seen = seenByScope.get(scopeKey);
+    if (!seen) {
+      seen = new Map<string, number>();
+      seenByScope.set(scopeKey, seen);
+    }
+    const count = (seen.get(baseLabel) ?? 0) + 1;
+    seen.set(baseLabel, count);
+    const total = totalsByScope.get(scopeKey)?.get(baseLabel) ?? 1;
+    const displayTitle = total > 1 ? `${baseLabel} #${count}` : baseLabel;
+    return {
+      id: sub.id,
+      displayTitle,
+      language: sub.language,
+      ext: sub.ext,
+      seasonNumber: sub.seasonNumber,
+      episodeCode: sub.episodeCode,
+      isDefault: defaultIdByScope.get(scopeKey) === sub.id,
+    };
   });
 }

@@ -89,7 +89,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
   ];
 
   const handleDirectAcquire = async (item: DualSearchExternalItem) => {
-    if (acquiringIds.has(item.id) || queuedIds.has(item.id) || item.acquiring) return;
+    if (acquiringIds.has(item.id) || queuedIds.has(item.id) || item.acquiring || item.actionDisabled) return;
     if (isDemoModeClient()) {
       recordDemoAcquisition({
         tmdbId: item.tmdbId,

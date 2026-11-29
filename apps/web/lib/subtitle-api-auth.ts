@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
-import type { LocalSubtitle, MediaType } from "@media-track/workflow";
+import { DEFAULT_ACCOUNT_ID, type LocalSubtitle, type MediaType } from "@media-track/workflow";
+import { verifyAgentApiToken } from "./agent-api/auth";
 import { isDemoMode } from "./demo-mode";
 import { resolveRequestOriginOrNull } from "./request-origin";
 import { getCurrentAccountId } from "./workflow-runtime";
@@ -127,7 +128,7 @@ export function parseAllowedSeasons(
   return { ok: false };
 }
 
-function isSameOriginMutation(request: NextRequest): boolean {
+export function isSameOriginMutation(request: NextRequest): boolean {
   const fetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
   if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
     return false;
@@ -152,7 +153,7 @@ function isSameOriginMutation(request: NextRequest): boolean {
 
 export async function requireSubtitleApiAuth(
   request: NextRequest,
-  options?: { mutating?: boolean },
+  options?: { mutating?: boolean; allowBearerRead?: boolean },
 ): Promise<{ ok: true; accountId: string } | { ok: false; response: NextResponse }> {
   if (isDemoMode()) {
     return {
@@ -173,14 +174,20 @@ export async function requireSubtitleApiAuth(
     };
   }
   const accountId = await getCurrentAccountId();
-  if (!accountId || accountId === "acct_unauthenticated") {
-    return {
-      ok: false,
-      response: NextResponse.json(
-        { error: "未登录" },
-        { status: 401, headers: SUBTITLE_NO_STORE },
-      ),
-    };
+  if (accountId && accountId !== "acct_unauthenticated") {
+    return { ok: true, accountId };
   }
-  return { ok: true, accountId };
+  if (options?.allowBearerRead && !options.mutating) {
+    const agentOk = await verifyAgentApiToken(request.headers.get("authorization"));
+    if (agentOk) {
+      return { ok: true, accountId: DEFAULT_ACCOUNT_ID };
+    }
+  }
+  return {
+    ok: false,
+    response: NextResponse.json(
+      { error: "未登录" },
+      { status: 401, headers: SUBTITLE_NO_STORE },
+    ),
+  };
 }

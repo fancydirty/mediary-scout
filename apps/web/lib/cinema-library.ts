@@ -1,4 +1,8 @@
-import type { PlaybackProgress } from "@media-track/workflow";
+import {
+  PLAYBACK_TICKS_PER_SECOND,
+  isMeaningfulResumePosition,
+  type PlaybackProgress,
+} from "@media-track/workflow";
 import {
   ensureDemoSeeded,
   getActiveWorkspaceScope,
@@ -44,6 +48,11 @@ export interface CinemaLibraryData {
   inProgress: InProgressTitle[];
   libraryCount: number;
   hasSpaceAttention: boolean;
+  /** Shared raw account snapshots so `/spaces` reuses one DB query pass without duplicating reads. */
+  rawProgressRows: PlaybackProgress[];
+  rawStorages: Awaited<ReturnType<ReturnType<typeof getWorkflowRepository>["listConnectedStorages"]>>;
+  rawNotifications: Awaited<ReturnType<ReturnType<typeof getWorkflowRepository>["listNotifications"]>>;
+  rawTrackedStates: Awaited<ReturnType<ReturnType<typeof getWorkflowRepository>["listTrackedSeasonStates"]>>;
 }
 
 function formatRemainingLabel(row: PlaybackProgress): string {
@@ -70,6 +79,10 @@ function calcPercent(row: PlaybackProgress): number {
  * repository: tracked titles, backdrops/overviews, playback progress, active runs,
  * and whether `空间 → 片源巡检` has pending attention items.
  */
+function mediaKey(type: string, tmdbId: number): string {
+  return `${type === "movie" ? "movie" : "tv"}:${tmdbId}`;
+}
+
 export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLibraryData> {
   const repository = getWorkflowRepository();
   await ensureDemoSeeded(repository);
@@ -96,21 +109,22 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
       : Promise.resolve([]),
   ]);
 
-  const titleMetaById = new Map<number, { backdropPath: string | null; overview: string }>();
+  const titleMetaByKey = new Map<string, { backdropPath: string | null; overview: string }>();
   for (const state of states) {
-    if (!titleMetaById.has(state.title.tmdbId)) {
-      titleMetaById.set(state.title.tmdbId, {
+    const key = mediaKey(state.title.type, state.title.tmdbId);
+    if (!titleMetaByKey.has(key)) {
+      titleMetaByKey.set(key, {
         backdropPath: state.title.backdropPath ?? null,
         overview: state.title.overview ?? "",
       });
     }
   }
 
-  const inProgressIds = new Set(inProgress.map((t) => t.tmdbId));
+  const inProgressKeys = new Set(inProgress.map((t) => mediaKey(t.type, t.tmdbId)));
   const posterEntries: CinemaPosterEntry[] = rawWall
-    .filter((entry) => !inProgressIds.has(entry.tmdbId))
+    .filter((entry) => !inProgressKeys.has(mediaKey(entry.type, entry.tmdbId)))
     .map((entry) => {
-      const meta = titleMetaById.get(entry.tmdbId);
+      const meta = titleMetaByKey.get(mediaKey(entry.type, entry.tmdbId));
       return {
         ...entry,
         backdropPath: meta?.backdropPath ?? null,
@@ -118,24 +132,34 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
       };
     });
 
-  const entryByTmdb = new Map<number, CinemaPosterEntry>();
+  const entryByKey = new Map<string, CinemaPosterEntry>();
   for (const entry of posterEntries) {
-    entryByTmdb.set(entry.tmdbId, entry);
+    entryByKey.set(mediaKey(entry.type, entry.tmdbId), entry);
   }
 
-  // Real Continue Watching shelf from `playback_progress`
+  // Real Continue Watching shelf from `playback_progress`, keyed by (mediaType, tmdbId)
+  // because TMDB IDs are only unique within a media type.
   const continueWatching: CinemaContinueItem[] = [];
-  const seenContinue = new Set<number>();
-  const latestProgressByTmdb = new Map<number, PlaybackProgress>();
+  const seenContinue = new Set<string>();
+  const latestProgressByKey = new Map<string, PlaybackProgress>();
   for (const row of progressRows) {
-    if (!latestProgressByTmdb.has(row.tmdbId)) {
-      latestProgressByTmdb.set(row.tmdbId, row);
+    const key = mediaKey(row.mediaType, row.tmdbId);
+    if (!latestProgressByKey.has(key)) {
+      latestProgressByKey.set(key, row);
     }
     if (row.played || row.positionTicks <= 0) continue;
-    if (seenContinue.has(row.tmdbId)) continue;
-    const entry = entryByTmdb.get(row.tmdbId);
+    if (
+      !isMeaningfulResumePosition(
+        row.positionTicks / PLAYBACK_TICKS_PER_SECOND,
+        row.durationTicks / PLAYBACK_TICKS_PER_SECOND,
+      )
+    ) {
+      continue;
+    }
+    if (seenContinue.has(key)) continue;
+    const entry = entryByKey.get(key);
     if (!entry) continue;
-    seenContinue.add(row.tmdbId);
+    seenContinue.add(key);
     const pct = calcPercent(row);
     continueWatching.push({
       tmdbId: entry.tmdbId,
@@ -155,32 +179,43 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
 
   // Hero items: prioritize in-progress titles, then titles with real backdrops
   const heroPool: CinemaPosterEntry[] = [];
-  const usedHero = new Set<number>();
+  const usedHero = new Set<string>();
   for (const c of continueWatching) {
-    const entry = entryByTmdb.get(c.tmdbId);
-    if (entry && !usedHero.has(entry.tmdbId)) {
-      usedHero.add(entry.tmdbId);
+    const key = mediaKey(c.type, c.tmdbId);
+    const entry = entryByKey.get(key);
+    if (entry && !usedHero.has(key)) {
+      usedHero.add(key);
       heroPool.push(entry);
     }
   }
   for (const entry of posterEntries) {
     if (heroPool.length >= 4) break;
-    if (usedHero.has(entry.tmdbId)) continue;
+    const key = mediaKey(entry.type, entry.tmdbId);
+    if (usedHero.has(key)) continue;
     if (entry.backdropPath) {
-      usedHero.add(entry.tmdbId);
+      usedHero.add(key);
       heroPool.push(entry);
     }
   }
   for (const entry of posterEntries) {
     if (heroPool.length >= 4) break;
-    if (usedHero.has(entry.tmdbId)) continue;
-    usedHero.add(entry.tmdbId);
+    const key = mediaKey(entry.type, entry.tmdbId);
+    if (usedHero.has(key)) continue;
+    usedHero.add(key);
     heroPool.push(entry);
   }
 
   const heroItems: CinemaHeroItem[] = heroPool.map((entry) => {
-    const prog = latestProgressByTmdb.get(entry.tmdbId);
-    const activeProg = prog && !prog.played && prog.positionTicks > 0 ? prog : null;
+    const prog = latestProgressByKey.get(mediaKey(entry.type, entry.tmdbId));
+    const activeProg =
+      prog &&
+      !prog.played &&
+      isMeaningfulResumePosition(
+        prog.positionTicks / PLAYBACK_TICKS_PER_SECOND,
+        prog.durationTicks / PLAYBACK_TICKS_PER_SECOND,
+      )
+        ? prog
+        : null;
     const typeLabel =
       entry.type === "movie"
         ? "电影"
@@ -213,14 +248,18 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
   });
 
   const hasFrozenDrive = storages.some((s) => s.status === "frozen");
-  const hasActionableNotice = notifications.some(
-    (n) =>
-      n.kind === "transfer_failed" ||
-      n.kind === "no_coverage" ||
-      n.kind === "foreign_work_detected" ||
-      n.report?.status === "failed" ||
-      n.report?.status === "partial",
-  );
+  const hasActionableNotice = notifications
+    .filter((n) => n.kind !== "already_current")
+    .slice(0, 30)
+    .some(
+      (n) =>
+        n.kind === "transfer_failed" ||
+        n.kind === "no_coverage" ||
+        n.kind === "foreign_work_detected" ||
+        n.report?.status === "failed" ||
+        n.report?.status === "partial" ||
+        n.report?.status === "no_coverage",
+    );
 
   return {
     heroItems,
@@ -229,5 +268,9 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
     inProgress,
     libraryCount: rawWall.length,
     hasSpaceAttention: hasFrozenDrive || hasActionableNotice,
+    rawProgressRows: progressRows,
+    rawStorages: storages,
+    rawNotifications: notifications,
+    rawTrackedStates: states,
   };
 }

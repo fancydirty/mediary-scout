@@ -68,18 +68,24 @@ function CinemaShellInner({
     return () => window.removeEventListener("scroll", onScroll);
   }, []);
 
+  const wQuery = storageId ? `?w=${encodeURIComponent(storageId)}` : "";
+  const libraryHref = storageId ? `/w/${encodeURIComponent(storageId)}` : "/";
+  const museHref = `/muse${wQuery}`;
+  const spacesHref = `/spaces${wQuery}`;
+  const settingsHref = `/settings${wQuery}`;
+
   const navItems: Array<{ id: CinemaNavTab; label: string; href: string; dot?: boolean }> = [
-    { id: "library", label: "片库", href: "/" },
-    { id: "muse", label: "影伴", href: "/muse" },
-    { id: "spaces", label: "空间", href: "/spaces", dot: hasSpaceAttention },
-    { id: "settings", label: "设置", href: "/settings" },
+    { id: "library", label: "片库", href: libraryHref },
+    { id: "muse", label: "影伴", href: museHref },
+    { id: "spaces", label: "空间", href: spacesHref, dot: hasSpaceAttention },
+    { id: "settings", label: "设置", href: settingsHref },
   ];
 
   return (
     <div className="m2-shell">
       <header className={`m2-topbar${scrolled ? " is-scrolled" : ""}`}>
         <div className="m2-topbar-inner">
-          <Link href="/" className="m2-brand" aria-label="巡影首页">
+          <Link href={libraryHref} className="m2-brand" aria-label="巡影首页">
             <span className="m2-brand-mark" aria-hidden="true">
               <Play size={12} fill="currentColor" strokeWidth={0} />
             </span>
@@ -137,19 +143,19 @@ function CinemaShellInner({
       </footer>
 
       <nav className="m2-mobile-bar" aria-label="底部导航">
-        <Link href="/" className={`m2-mobile-tab${active === "library" ? " is-active" : ""}`}>
+        <Link href={libraryHref} className={`m2-mobile-tab${active === "library" ? " is-active" : ""}`}>
           <Film size={18} aria-hidden="true" />
           片库
         </Link>
-        <Link href="/muse" className={`m2-mobile-tab${active === "muse" ? " is-active" : ""}`}>
+        <Link href={museHref} className={`m2-mobile-tab${active === "muse" ? " is-active" : ""}`}>
           <MessageCircle size={18} aria-hidden="true" />
           影伴
         </Link>
-        <Link href="/spaces" className={`m2-mobile-tab${active === "spaces" ? " is-active" : ""}`}>
+        <Link href={spacesHref} className={`m2-mobile-tab${active === "spaces" ? " is-active" : ""}`}>
           <LayoutGrid size={18} aria-hidden="true" />
           空间
         </Link>
-        <Link href="/settings" className={`m2-mobile-tab${active === "settings" ? " is-active" : ""}`}>
+        <Link href={settingsHref} className={`m2-mobile-tab${active === "settings" ? " is-active" : ""}`}>
           <Settings size={18} aria-hidden="true" />
           设置
         </Link>
