@@ -1,4 +1,10 @@
-import { handleTmdbProxy, runScheduledRefresh, type EdgeCacheLike, type KvLike } from "./handler";
+import {
+  handleTmdbProxy,
+  runScheduledModelsRefresh,
+  runScheduledRefresh,
+  type EdgeCacheLike,
+  type KvLike,
+} from "./handler";
 
 export interface Env {
   TMDB_CACHE: KvLike;
@@ -48,6 +54,11 @@ export default {
     if (!env.TMDB_READ_TOKEN) {
       return;
     }
-    ctx.waitUntil(runScheduledRefresh({ kv: env.TMDB_CACHE, token: env.TMDB_READ_TOKEN }));
+    ctx.waitUntil(
+      Promise.all([
+        runScheduledRefresh({ kv: env.TMDB_CACHE, token: env.TMDB_READ_TOKEN }),
+        runScheduledModelsRefresh({ kv: env.TMDB_CACHE }),
+      ]),
+    );
   },
 };

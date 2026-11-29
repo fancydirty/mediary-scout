@@ -881,15 +881,20 @@ export async function getWorkflowStatusView(
 export async function queueCandidateTracking(
   candidateId: string,
   connectedStorageId?: string | null,
+  accountIdOverride?: string,
 ): Promise<CandidateTrackingRequestResult> {
   let accountId: string;
-  try {
-    accountId = await requireAuthenticatedAccountId();
-  } catch (error) {
-    return {
-      status: "unsupported",
-      message: error instanceof Error ? error.message : "未登录，无法获取。",
-    };
+  if (accountIdOverride && accountIdOverride !== "acct_unauthenticated") {
+    accountId = accountIdOverride;
+  } else {
+    try {
+      accountId = await requireAuthenticatedAccountId();
+    } catch (error) {
+      return {
+        status: "unsupported",
+        message: error instanceof Error ? error.message : "未登录，无法获取。",
+      };
+    }
   }
   const workspace = await resolveQueueStorage(accountId, connectedStorageId);
   if (workspace.unknown) {
@@ -900,7 +905,7 @@ export async function queueCandidateTracking(
   }
   const movieTmdbId = parseMovieCandidateId(candidateId);
   if (movieTmdbId !== null) {
-    const movie = await movieTargetFromTmdbId(movieTmdbId);
+    const movie = await movieTargetFromTmdbId(movieTmdbId, accountId);
     if (!movie) {
       return { status: "unsupported", message: "无法获取该电影的信息。" };
     }
@@ -918,7 +923,7 @@ export async function queueCandidateTracking(
     };
   }
 
-  const target = await trackingTargetFromCandidateId(candidateId);
+  const target = await trackingTargetFromCandidateId(candidateId, accountId);
   if (!target) {
     return {
       status: "unsupported",
@@ -1802,12 +1807,17 @@ function parseMovieCandidateId(candidateId: string): number | null {
 
 export async function movieTargetFromTmdbId(
   tmdbId: number,
+  accountIdOverride?: string,
 ): Promise<{ title: MediaTitle; keyword: string } | null> {
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb") {
+    const effectiveAccountId =
+      accountIdOverride && accountIdOverride !== "acct_unauthenticated"
+        ? accountIdOverride
+        : await getCurrentAccountId();
     return prepareMovieTarget({
       tmdbId,
       qualityPreference: defaultQuality(),
-      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(await getCurrentAccountId()))),
+      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(effectiveAccountId))),
     });
   }
   const candidate = findDemoCandidateByTmdbId(tmdbId);
@@ -1996,19 +2006,24 @@ async function pushNotificationsSince(
 export async function queueCandidateSeries(
   candidateId: string,
   connectedStorageId?: string | null,
+  accountIdOverride?: string,
 ): Promise<CandidateTrackingRequestResult> {
   const parsed = parseTvCandidateId(candidateId);
   if (!parsed) {
     return { status: "unsupported", message: "暂时只支持剧集的全剧获取。" };
   }
   let accountId: string;
-  try {
-    accountId = await requireAuthenticatedAccountId();
-  } catch (error) {
-    return {
-      status: "unsupported",
-      message: error instanceof Error ? error.message : "未登录，无法获取。",
-    };
+  if (accountIdOverride && accountIdOverride !== "acct_unauthenticated") {
+    accountId = accountIdOverride;
+  } else {
+    try {
+      accountId = await requireAuthenticatedAccountId();
+    } catch (error) {
+      return {
+        status: "unsupported",
+        message: error instanceof Error ? error.message : "未登录，无法获取。",
+      };
+    }
   }
   const workspace = await resolveQueueStorage(accountId, connectedStorageId);
   if (workspace.unknown) {
@@ -2517,7 +2532,10 @@ async function seedDemoIfEmpty(targetRepository: WorkflowRepository): Promise<vo
   await seedDemoWorkflowRepository(targetRepository);
 }
 
-async function trackingTargetFromCandidateId(candidateId: string): Promise<{
+async function trackingTargetFromCandidateId(
+  candidateId: string,
+  accountIdOverride?: string,
+): Promise<{
   title: MediaTitle;
   season: TrackedSeason;
   keyword: string;
@@ -2528,13 +2546,17 @@ async function trackingTargetFromCandidateId(candidateId: string): Promise<{
   }
 
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb") {
+    const effectiveAccountId =
+      accountIdOverride && accountIdOverride !== "acct_unauthenticated"
+        ? accountIdOverride
+        : await getCurrentAccountId();
     return prepareTrackingTarget({
       tmdbId: parsed.tmdbId,
       mediaType: "tv",
       seasonNumber: parsed.seasonNumber,
       qualityPreference: defaultQuality(),
       storageDirectoryId: storageDirectoryIdForCandidate(candidateId),
-      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(await getCurrentAccountId()))),
+      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(effectiveAccountId))),
     });
   }
 

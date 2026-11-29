@@ -30,6 +30,37 @@ let sqliteSearchCache: InMemoryMediaSearchCache | null = null;
 // re-renders every 5s while an acquisition runs, so this must outlive one render.
 let interpretationCache: SearchInterpretationCache | null = null;
 
+export async function getSearchViewForAccount(
+  query: string,
+  accountId: string,
+  storageId?: string,
+): Promise<SearchPageView> {
+  const repository = getWorkflowRepository();
+  await ensureDemoSeeded(repository);
+  const scope = { accountId, connectedStorageId: storageId ?? null };
+  const liveTmdb = process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb";
+  const settings = liveTmdb ? getAccountScopedSettings(accountId) : null;
+  const searchModel = settings ? await getAgentModelForSearch(settings) : null;
+  const provider: MediaSearchProvider = liveTmdb
+    ? createTmdbSearchProvider(await getTmdbAccesses(getAccountScopedSettings(accountId)))
+    : demoMediaSearchProvider;
+  return getSearchPageView({
+    query,
+    provider,
+    cache: getSearchCache(),
+    repository,
+    scope,
+    ...(liveTmdb
+      ? {
+          interpretations: getInterpretationCache(),
+          ...(searchModel && settings
+            ? { resolveTitles: (descriptive: string) => resolveSearchTitlesWithModel(descriptive, searchModel, settings) }
+            : {}),
+        }
+      : {}),
+  });
+}
+
 export async function getSearchView(query: string, storageId?: string): Promise<SearchPageView> {
   const repository = getWorkflowRepository();
   await ensureDemoSeeded(repository);

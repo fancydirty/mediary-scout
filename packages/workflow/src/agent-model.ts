@@ -1,5 +1,14 @@
+import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible, type OpenAICompatibleProviderSettings } from "@ai-sdk/openai-compatible";
 import type { LanguageModel } from "ai";
+import {
+  FREE_LLM_PRESET,
+  isAnthropicBaseUrl,
+  isFreeLlmPreset,
+  normalizeLlmBaseUrl,
+} from "./model-gate-shared.js";
+
+export { FREE_LLM_PRESET, isAnthropicBaseUrl, isFreeLlmPreset, normalizeLlmBaseUrl };
 
 /**
  * The live acquisition agent model factory — a bare OpenAI-compatible
@@ -28,17 +37,6 @@ import type { LanguageModel } from "ai";
  */
 
 const DEFAULT_PROVIDER_NAME = "agent-model";
-
-/**
- * 出厂免费模型预设（Kilo Code 公共免费模型池，无 key 直连）。值逐字固定 ——
- * 改动要走设计复核并随发版更新（Kilo 下架该模型时换默认值即可修）。baseURL
- * 保持 normalize 后形态（无尾斜杠、无 /chat/completions 后缀），isFreeLlmPreset
- * 按此逐字比较。后续 web 层（设置页预填 / 胶囊 / 失败文案）都从这里取值。
- */
-export const FREE_LLM_PRESET: { readonly baseURL: string; readonly modelId: string } = {
-  baseURL: "https://api.kilo.ai/api/gateway",
-  modelId: "nvidia/nemotron-3-ultra-550b-a55b:free",
-};
 
 export interface AgentModelOptions {
   apiKey?: string;
@@ -188,10 +186,19 @@ export function createAgentProviderConfig(options: AgentModelOptions = {}): {
 }
 
 /** Build the live LanguageModel from explicit options (DB settings). Honors the
- *  user's Settings → AI 模型 config (BYO self-host). Throws the agnostic config
- *  error when baseURL/modelId are missing. */
+ *  user's Settings → AI 模型 config (BYO self-host), automatically routing Anthropic
+ *  endpoints (`api.anthropic.com` / `.../anthropic/...`) to native `@ai-sdk/anthropic`
+ *  while keeping all OpenAI-compatible endpoints on `@ai-sdk/openai-compatible`. */
 export function createAgentModel(options: AgentModelOptions = {}): LanguageModel {
   const { providerSettings, modelId } = createAgentProviderConfig(options);
+  if (isAnthropicBaseUrl(providerSettings.baseURL)) {
+    const anthropic = createAnthropic({
+      baseURL: normalizeLlmBaseUrl(providerSettings.baseURL),
+      ...(providerSettings.apiKey ? { apiKey: providerSettings.apiKey } : {}),
+      ...(providerSettings.fetch ? { fetch: providerSettings.fetch } : {}),
+    });
+    return anthropic(modelId);
+  }
   return createOpenAICompatible(providerSettings)(modelId);
 }
 
@@ -244,39 +251,7 @@ export function createAgentModelFromEnv(env: NodeJS.ProcessEnv = process.env): L
   // 本工厂服务直接读 env 的调用方（worker 直连 / CLI / §6a 脚本），不能只靠
   // web 层防护。回落分支无需处理 —— FREE_LLM_PRESET 本身无 key。
   if (isFreeLlmPreset(options)) delete options.apiKey;
-  const { providerSettings, modelId: id } = createAgentProviderConfig(options);
-  return createOpenAICompatible(providerSettings)(id);
-}
-
-/**
- * Normalize a user-entered OpenAI-compatible base URL. The provider appends
- * `/chat/completions` itself, so a pasted full endpoint (or trailing slashes)
- * must be stripped — otherwise requests hit `…/chat/completions/chat/completions`
- * (404). Empty / whitespace-only → "".
- */
-export function normalizeLlmBaseUrl(raw: string): string {
-  let s = raw.trim();
-  if (!s) return "";
-  s = s.replace(/\/+$/, "");
-  s = s.replace(/\/chat\/completions$/i, "");
-  s = s.replace(/\/+$/, "");
-  return s;
-}
-
-/**
- * 判定一份 LLM 配置是否（等价于）出厂免费预设：baseURL 过 normalizeLlmBaseUrl、
- * modelId 过 trim 后与 FREE_LLM_PRESET 逐字比较 —— 不做模糊/近名匹配，判定
- * 「免费用了 Kilo」必须精确（它决定胶囊、失败文案、换回按钮的呈现）。任一
- * 输入 blank → false：blank 不是任何确定的配置。设置页与 worker 失败文案
- * （后续任务）都用它区分免费档与用户自带模型。
- */
-export function isFreeLlmPreset(cfg: { baseURL?: string; modelId?: string }): boolean {
-  const baseURL = normalizeLlmBaseUrl(cfg.baseURL ?? "");
-  const modelId = (cfg.modelId ?? "").trim();
-  if (baseURL === "" || modelId === "") {
-    return false;
-  }
-  return baseURL === FREE_LLM_PRESET.baseURL && modelId === FREE_LLM_PRESET.modelId;
+  return createAgentModel(options);
 }
 
 // Invisible codepoints not covered by the regex \s class: zero-width space,

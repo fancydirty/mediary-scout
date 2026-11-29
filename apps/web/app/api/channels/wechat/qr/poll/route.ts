@@ -1,0 +1,131 @@
+import { connection, NextResponse, type NextRequest } from "next/server";
+import { pollWeixinQrStatus } from "@media-track/workflow";
+import { reloadChannel } from "../../../../../../lib/channel-supervisor";
+import { isDemoMode } from "../../../../../../lib/demo-mode";
+import {
+  CHANNEL_WX_ALLOW_FROM_KEY,
+  CHANNEL_WX_CREDENTIALS_KEY,
+  CHANNEL_WX_ENABLED_KEY,
+  CHANNEL_WX_STATUS_KEY,
+  CHANNEL_WX_SYNC_BUF_KEY,
+  getWeixinConfig,
+  maskSecretToken,
+} from "../../../../../../lib/muse/channel-store";
+import {
+  deleteWeixinQrSession,
+  getWeixinQrSessionForAccount,
+  updateWeixinQrSessionBaseUrl,
+} from "../../../../../../lib/muse/wechat-qr-sessions";
+import { isSameOriginMutation } from "../../../../../../lib/subtitle-api-auth";
+import { getCurrentAccountId, getWorkflowRepository } from "../../../../../../lib/workflow-runtime";
+
+export async function POST(request: NextRequest) {
+  await connection();
+  if (!isSameOriginMutation(request)) {
+    return NextResponse.json({ error: "跨站请求已被拦截" }, { status: 403 });
+  }
+  if (isDemoMode()) {
+    return NextResponse.json({ error: "演示站不支持微信扫码绑定" }, { status: 403 });
+  }
+  const accountId = await getCurrentAccountId();
+  if (!accountId || accountId === "acct_unauthenticated") {
+    return NextResponse.json({ error: "请先登录" }, { status: 401 });
+  }
+
+  const body = (await request.json().catch(() => ({}))) as {
+    sessionId?: string;
+    verifyCode?: string;
+  };
+  const sessionId = (body.sessionId ?? "").trim();
+  if (!sessionId) {
+    return NextResponse.json({ error: "缺少扫码会话标识" }, { status: 400 });
+  }
+
+  const session = getWeixinQrSessionForAccount(sessionId, accountId);
+  if (!session) {
+    return NextResponse.json({ status: "expired", message: "二维码已过期，请点击重新生成" }, { status: 200 });
+  }
+
+  try {
+    const result = await pollWeixinQrStatus({
+      baseUrl: session.currentBaseUrl,
+      qrcode: session.qrcode,
+      verifyCode: body.verifyCode?.trim() || undefined,
+      timeoutMs: 12_000,
+    });
+
+    if (result.status === "scaned_but_redirect") {
+      updateWeixinQrSessionBaseUrl(sessionId, result.redirectBaseUrl);
+      return NextResponse.json({
+        status: "scaned",
+        message: "已扫码，请在手机微信上点击确认登录…",
+      });
+    }
+
+    if (result.status === "wait") {
+      return NextResponse.json({ status: "wait", message: "请使用手机微信扫描二维码" });
+    }
+
+    if (result.status === "scaned") {
+      return NextResponse.json({ status: "scaned", message: "已扫码，请在手机微信上点击确认登录…" });
+    }
+
+    if (result.status === "need_verifycode") {
+      return NextResponse.json({
+        status: "need_verifycode",
+        message: "微信需要安全配对确认：请输入手机微信屏幕上显示的配对数字。",
+      });
+    }
+
+    if (result.status === "verify_code_blocked") {
+      return NextResponse.json({
+        status: "verify_code_blocked",
+        message: "配对数字验证未通过或次数受限，请核对后重试或重新生成二维码。",
+      });
+    }
+
+    if (result.status === "expired") {
+      deleteWeixinQrSession(sessionId);
+      return NextResponse.json({ status: "expired", message: "二维码已过期，正在为你刷新…" });
+    }
+
+    if (result.status === "binded_redirect") {
+      deleteWeixinQrSession(sessionId);
+      return NextResponse.json({
+        status: "binded_redirect",
+        message: "该微信 Bot 已绑定当前实例。",
+      });
+    }
+
+    // Confirmed! Persist credentials, lock allowFrom = [ownerUserId], and hot-start poller.
+    deleteWeixinQrSession(sessionId);
+    const repo = getWorkflowRepository();
+    const prev = await getWeixinConfig(repo, accountId);
+    const sameBotAccount = prev.credentials?.accountId === result.credentials.accountId;
+
+    await Promise.all([
+      repo.setAccountSetting(accountId, CHANNEL_WX_CREDENTIALS_KEY, JSON.stringify(result.credentials)),
+      repo.setAccountSetting(accountId, CHANNEL_WX_ALLOW_FROM_KEY, JSON.stringify([result.credentials.ownerUserId])),
+      repo.setAccountSetting(accountId, CHANNEL_WX_ENABLED_KEY, "1"),
+      ...(sameBotAccount ? [] : [repo.setAccountSetting(accountId, CHANNEL_WX_SYNC_BUF_KEY, "")]),
+      repo.setAccountSetting(
+        accountId,
+        CHANNEL_WX_STATUS_KEY,
+        JSON.stringify({ state: "running", lastPollAt: new Date().toISOString() }),
+      ),
+    ]);
+
+    await reloadChannel(accountId, "wechat");
+
+    return NextResponse.json({
+      status: "confirmed",
+      ownerUserIdMask: maskSecretToken(result.credentials.ownerUserId),
+      message: "微信影伴绑定成功！现在打开微信给影伴发一句「你好」即可开始对话。",
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "查询微信扫码状态失败，请稍后重试" },
+      { status: 502 },
+    );
+  }
+}

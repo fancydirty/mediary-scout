@@ -33,6 +33,10 @@ export * from "./jev-prefilter-provider.js";
 export * from "./tmdb-provider.js";
 export * from "./tmdb-enrichment.js";
 export * from "./subtitle-provider.js";
+export * from "./subtitle-encoding.js";
+export * from "./subtitle-vtt.js";
+export * from "./playback-thresholds.js";
+export * from "./model-gate.js";
 export * from "./local-subtitles.js";
 export * from "./local-image-cache.js";
 export * from "./storage-115-executor.js";
@@ -101,3 +105,6 @@ export {
   createGuardedDnsLookup,
   isPrivateOrReservedIp,
 } from "./safe-external-url.js";
+export * from "./channels/types.js";
+export * from "./channels/telegram-bot.js";
+export * from "./channels/wechat-ilink.js";

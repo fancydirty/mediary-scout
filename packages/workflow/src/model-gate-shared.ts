@@ -1,0 +1,511 @@
+/**
+ * Browser-safe LLM Capability Gatekeeper & Free Preset helpers (ZERO Node / AI SDK imports).
+ *
+ * Shared verbatim between:
+ *  - Server-side `packages/workflow/src/model-gate.ts` & `agent-model.ts`
+ *  - Client-side `apps/web/components/llm-config-form.tsx` via `@media-track/workflow/model-gate`
+ */
+
+export const MODEL_GATE_MIN_RELEASE_DATE = "2026-06";
+export const MODEL_GATE_MIN_CONTEXT = 128_000;
+export const DEFAULT_MODELS_CATALOG_URL = "https://tmdb-proxy.mediaryscout.app/models";
+export const DEEPSEEK_OFFICIAL_BASE_URL = "https://api.deepseek.com/v1";
+export const DEEPSEEK_OFFICIAL_MODEL_ID = "deepseek-flash";
+
+export const FREE_LLM_PRESET: { readonly baseURL: string; readonly modelId: string } = {
+  baseURL: "https://api.kilo.ai/api/gateway",
+  modelId: "nvidia/nemotron-3-ultra-550b-a55b:free",
+};
+
+export interface ModelCatalogItem {
+  id: string;
+  name: string;
+  provider: string;
+  releaseDate: string | null;
+  toolCall: boolean;
+  structuredOutput: boolean;
+  context: number;
+  output: number;
+  cost?: { input: number; output: number } | null;
+  reasoning?: boolean;
+  vision?: boolean;
+  status?: string | null;
+}
+
+export interface ModelCatalogPayload {
+  v: 1 | 2;
+  updatedAt: string;
+  count: number;
+  models: Record<string, ModelCatalogItem>;
+  providerModels?: Record<string, ModelCatalogItem[]>;
+}
+
+export type ModelGateVerdict =
+  | {
+      status: "pass";
+      source: "catalog";
+      model: ModelCatalogItem;
+      summary: string;
+    }
+  | {
+      status: "free_fallback";
+      source: "preset";
+      summary: string;
+    }
+  | {
+      status: "warn_outdated" | "warn_no_tools" | "warn_small_context" | "warn_deprecated";
+      source: "catalog";
+      model: ModelCatalogItem;
+      summary: string;
+    }
+  | {
+      status: "unknown";
+      source: "catalog";
+      summary: string;
+    };
+
+/**
+ * Normalize a user-entered LLM base URL (strips trailing slashes, `/chat/completions`, and `/messages`).
+ */
+export function normalizeLlmBaseUrl(raw: string): string {
+  let s = raw.trim();
+  if (!s) return "";
+  s = s.replace(/\/+$/, "");
+  s = s.replace(/\/chat\/completions$/i, "");
+  s = s.replace(/\/messages$/i, "");
+  s = s.replace(/\/+$/, "");
+  return s;
+}
+
+/**
+ * Detect whether a base URL targets Anthropic's native Messages API
+ * (e.g. `https://api.anthropic.com/v1` or `https://api.minimax.cn/anthropic/v1`).
+ */
+export function isAnthropicBaseUrl(raw: string): boolean {
+  const norm = normalizeLlmBaseUrl(raw);
+  if (!norm) return false;
+  try {
+    const parsed = new URL(norm);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    return host === "api.anthropic.com" || path === "/anthropic" || path.includes("/anthropic/");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Exact predicate for the built-in free Kilo preset.
+ */
+export function isFreeLlmPreset(cfg: { baseURL?: string; modelId?: string }): boolean {
+  const baseURL = normalizeLlmBaseUrl(cfg.baseURL ?? "");
+  const modelId = (cfg.modelId ?? "").trim();
+  if (baseURL === "" || modelId === "") {
+    return false;
+  }
+  return baseURL === FREE_LLM_PRESET.baseURL && modelId === FREE_LLM_PRESET.modelId;
+}
+
+/**
+ * Real, verified 2026-06+ offline fallback snapshot from live `models.dev/api.json` (2026-11-30).
+ * ZERO fabricated dates; used when Worker `/models` is temporarily unreachable.
+ */
+export const BUILTIN_FALLBACK_CATALOG: Record<string, ModelCatalogItem> = {
+  "deepseek-flash": {
+    id: "deepseek-flash",
+    name: "DeepSeek V4.1 Flash",
+    provider: "deepseek",
+    releaseDate: "2026-10-17",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_048_576,
+    output: 393_216,
+    cost: { input: 0.15, output: 0.6 },
+  },
+  "deepseek-v4-pro": {
+    id: "deepseek-v4-pro",
+    name: "DeepSeek V4 Pro",
+    provider: "deepseek",
+    releaseDate: "2026-08-13",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_048_576,
+    output: 131_072,
+    cost: { input: 0.55, output: 2.2 },
+  },
+  "gpt-6.2-sol": {
+    id: "gpt-6.2-sol",
+    name: "GPT-6.2 Sol",
+    provider: "openai",
+    releaseDate: "2026-11-17",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_050_000,
+    output: 128_000,
+    vision: true,
+  },
+  "gpt-6.1-terra": {
+    id: "gpt-6.1-terra",
+    name: "GPT-6.1 Terra",
+    provider: "openai",
+    releaseDate: "2026-10-26",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_050_000,
+    output: 128_000,
+    vision: true,
+  },
+  "gpt-5.6": {
+    id: "gpt-5.6",
+    name: "GPT-5.6",
+    provider: "openai",
+    releaseDate: "2026-07-09",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_050_000,
+    output: 128_000,
+    vision: true,
+  },
+  "claude-sonnet-5-5": {
+    id: "claude-sonnet-5-5",
+    name: "Claude Sonnet 5.5",
+    provider: "anthropic",
+    releaseDate: "2026-09-28",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 64_000,
+    vision: true,
+  },
+  "claude-haiku-5-5": {
+    id: "claude-haiku-5-5",
+    name: "Claude Haiku 5.5",
+    provider: "anthropic",
+    releaseDate: "2026-10-07",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 64_000,
+    vision: true,
+  },
+  "claude-opus-5-5": {
+    id: "claude-opus-5-5",
+    name: "Claude Opus 5.5",
+    provider: "anthropic",
+    releaseDate: "2026-09-22",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 64_000,
+    vision: true,
+  },
+  "gemini-4-neon": {
+    id: "gemini-4-neon",
+    name: "Gemini 4 Neon",
+    provider: "google",
+    releaseDate: "2026-11-18",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_048_576,
+    output: 65_536,
+    vision: true,
+  },
+  "gemini-4-hydrogen": {
+    id: "gemini-4-hydrogen",
+    name: "Gemini 4 Hydrogen",
+    provider: "google",
+    releaseDate: "2026-11-18",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_048_576,
+    output: 65_536,
+    vision: true,
+  },
+  "gemini-3.8-flash": {
+    id: "gemini-3.8-flash",
+    name: "Gemini 3.8 Flash",
+    provider: "google",
+    releaseDate: "2026-09-02",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_048_576,
+    output: 65_536,
+    vision: true,
+  },
+  "kimi-k3.1-pro": {
+    id: "kimi-k3.1-pro",
+    name: "Kimi K3.1 Pro",
+    provider: "moonshotai-cn",
+    releaseDate: "2026-10-23",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 128_000,
+  },
+  "kimi-k3": {
+    id: "kimi-k3",
+    name: "Kimi K3",
+    provider: "moonshotai-cn",
+    releaseDate: "2026-07-16",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 128_000,
+  },
+  "qwen4-max": {
+    id: "qwen4-max",
+    name: "Qwen4 Max",
+    provider: "alibaba-cn",
+    releaseDate: "2026-11-16",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 65_536,
+  },
+  "qwen3.8-flash": {
+    id: "qwen3.8-flash",
+    name: "Qwen3.8 Flash",
+    provider: "alibaba-cn",
+    releaseDate: "2026-08-26",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 65_536,
+  },
+  "qwen3.8-omni-flash": {
+    id: "qwen3.8-omni-flash",
+    name: "Qwen3.8 Omni Flash",
+    provider: "alibaba-cn",
+    releaseDate: "2026-09-12",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 65_536,
+    vision: true,
+  },
+  "doubao-seed-2-1-lite-260915": {
+    id: "doubao-seed-2-1-lite-260915",
+    name: "Doubao Seed 2.1 Lite",
+    provider: "volcengine",
+    releaseDate: "2026-09-15",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 65_536,
+  },
+  "doubao-seed-2-1-pro-260915": {
+    id: "doubao-seed-2-1-pro-260915",
+    name: "Doubao Seed 2.1 Pro",
+    provider: "volcengine",
+    releaseDate: "2026-06-23",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 65_536,
+  },
+  "deepseek-v4.1-flash": {
+    id: "deepseek-v4.1-flash",
+    name: "DeepSeek V4.1 Flash",
+    provider: "siliconflow-cn",
+    releaseDate: "2026-10-17",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_048_576,
+    output: 131_072,
+  },
+  "glm-5.3-flash": {
+    id: "glm-5.3-flash",
+    name: "GLM-5.3 Flash",
+    provider: "zhipuai",
+    releaseDate: "2026-08-26",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 65_536,
+  },
+  "glm-5.3": {
+    id: "glm-5.3",
+    name: "GLM-5.3",
+    provider: "zhipuai",
+    releaseDate: "2026-08-14",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 65_536,
+  },
+  "mimo-v2.6-pro": {
+    id: "mimo-v2.6-pro",
+    name: "MiMo V2.6 Pro",
+    provider: "xiaomi",
+    releaseDate: "2026-09-22",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 65_536,
+  },
+  "mimo-v2.6-flash": {
+    id: "mimo-v2.6-flash",
+    name: "MiMo V2.6 Flash",
+    provider: "xiaomi",
+    releaseDate: "2026-09-22",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 65_536,
+  },
+  "minimax-m3.1-flash": {
+    id: "MiniMax-M3.1-Flash",
+    name: "MiniMax M3.1 Flash",
+    provider: "minimax-cn",
+    releaseDate: "2026-10-19",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 65_536,
+  },
+  "minimax-m3": {
+    id: "MiniMax-M3",
+    name: "MiniMax M3",
+    provider: "minimax-cn",
+    releaseDate: "2026-09-25",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 65_536,
+  },
+  "qwen3.8-27b": {
+    id: "Qwen/Qwen3.8-27B",
+    name: "Qwen 3.8 27B",
+    provider: "siliconflow-cn",
+    releaseDate: "2026-08-26",
+    toolCall: true,
+    structuredOutput: true,
+    context: 262_144,
+    output: 32_768,
+  },
+};
+
+function expandLookupCandidates(rawId: string): string[] {
+  const base = rawId.trim().toLowerCase();
+  if (!base) return [];
+
+  const candidates = new Set<string>();
+  const addVariants = (key: string) => {
+    if (!key) return;
+    candidates.add(key);
+    // Strip routing/tier tags (`:free`, `:exacto`, `:nitro`, `:floor`, `:online`, etc.)
+    const noTag = key.replace(/:(?:free|beta|thinking|latest|exacto|nitro|floor|online)$/i, "");
+    candidates.add(noTag);
+    // Strip trailing date suffixes (`-20260928`, `-261017`, `-2026-09-28`)
+    const noDate = noTag.replace(/-(?:20\d{6}|\d{6}|20\d{2}-\d{2}-\d{2})$/, "");
+    candidates.add(noDate);
+    // Swap digit dot <-> hyphen (`4.1` <-> `4-1`, `5.5` <-> `5-5`)
+    for (const v of [noTag, noDate]) {
+      const dotToHyphen = v.replace(/(\d)\.(\d)/g, "$1-$2");
+      const hyphenToDot = v.replace(/(\d)-(\d)/g, "$1.$2");
+      candidates.add(dotToHyphen);
+      candidates.add(hyphenToDot);
+    }
+  };
+
+  addVariants(base);
+  const slashIdx = base.lastIndexOf("/");
+  if (slashIdx >= 0) {
+    addVariants(base.slice(slashIdx + 1));
+  }
+  return [...candidates];
+}
+
+export function lookupModelInCatalog(
+  modelId: string,
+  catalog: Record<string, ModelCatalogItem>,
+): ModelCatalogItem | null {
+  const candidates = expandLookupCandidates(modelId);
+  for (const key of candidates) {
+    if (catalog[key]) return catalog[key]!;
+  }
+  // Case-insensitive fallback scan for keys with mixed case (e.g. `MiniMax-M3.1-Flash`)
+  const candidateSet = new Set(candidates);
+  for (const [k, v] of Object.entries(catalog)) {
+    if (candidateSet.has(k.toLowerCase())) {
+      return v;
+    }
+  }
+  return null;
+}
+
+export function evaluateModelCapability(input: {
+  baseURL?: string | null;
+  modelId: string;
+  catalog: Record<string, ModelCatalogItem>;
+}): ModelGateVerdict {
+  if (
+    isFreeLlmPreset({
+      ...(input.baseURL ? { baseURL: input.baseURL } : {}),
+      modelId: input.modelId,
+    })
+  ) {
+    return {
+      status: "free_fallback",
+      source: "preset",
+      summary: "当前为内置免费体验模型；如需更稳更快的找片与影伴体验，建议填写自带 API Key（如 DeepSeek）。",
+    };
+  }
+
+  const matched = lookupModelInCatalog(input.modelId, input.catalog);
+  if (!matched) {
+    return {
+      status: "unknown",
+      source: "catalog",
+      summary: "未在公开模型目录命中该别名，点下方「实测连通与工具能力」核验后再保存更稳妥。",
+    };
+  }
+
+  if (matched.status === "deprecated") {
+    return {
+      status: "warn_deprecated",
+      source: "catalog",
+      model: matched,
+      summary: `${matched.name} 已被厂商标记为下线/弃用，建议切换至同系列新一代模型（如 deepseek-flash）。`,
+    };
+  }
+
+  if (!matched.toolCall) {
+    return {
+      status: "warn_no_tools",
+      source: "catalog",
+      model: matched,
+      summary: `${matched.name} 不支持工具调用（tool_call），强行使用可能导致找片误判或假入库，请换用支持工具调用的现代模型。`,
+    };
+  }
+
+  if (matched.context > 0 && matched.context < MODEL_GATE_MIN_CONTEXT) {
+    return {
+      status: "warn_small_context",
+      source: "catalog",
+      model: matched,
+      summary: `${matched.name} 上下文仅 ${Math.round(matched.context / 1000)}K（建议 ≥ 128K），多轮找片与选源时容易截断候选并引发误判。`,
+    };
+  }
+
+  if (matched.releaseDate && matched.releaseDate < MODEL_GATE_MIN_RELEASE_DATE) {
+    return {
+      status: "warn_outdated",
+      source: "catalog",
+      model: matched,
+      summary: `${matched.name} 发布于 ${matched.releaseDate}（早于 ${MODEL_GATE_MIN_RELEASE_DATE}），旧代弱模型容易在复杂选片时出错，建议升级至新一代模型（如 deepseek-flash）。`,
+    };
+  }
+
+  const ctxText = matched.context
+    ? matched.context >= 1_000_000
+      ? `${(matched.context / 1_000_000).toFixed(matched.context % 1_000_000 === 0 ? 0 : 1)}M 上下文`
+      : `${Math.round(matched.context / 1000)}K 上下文`
+    : "大上下文";
+  return {
+    status: "pass",
+    source: "catalog",
+    model: matched,
+    summary: `${matched.name} 能力达标（支持工具调用 · ${ctxText}${matched.releaseDate ? ` · ${matched.releaseDate}` : ""}）。`,
+  };
+}

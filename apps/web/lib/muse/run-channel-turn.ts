@@ -1,0 +1,656 @@
+/**
+ * Headless Muse turn engine shared by Telegram Bot & WeChat iLink channels.
+ *
+ * Guarantees 100% parity with Web `/muse`:
+ *  - Same `buildMuseSystemPrompt`, `createMuseTools`, `executeMuseAction`, and `maybeCompactMuseThread`.
+ *  - Deterministic idempotent user message ID (`ch_${channel}_${externalMessageId}`) preventing
+ *    duplicate turns on network redeliveries.
+ *  - Writes every user & assistant turn into `muse_messages` with `channel: "telegram" | "wechat"`
+ *    so Web `/muse` immediately reflects external chat with source badges.
+ *  - NEVER calls Next.js `cookies()` — works safely inside background long-polling workers.
+ *  - Zero auto-execution of mutating tools: staged into 15-min `channel_pending_confirmations`
+ *    and only executed after explicit inline button click (Telegram) or "确认" reply (WeChat).
+ */
+
+import { generateText, stepCountIs, type LanguageModel, type ModelMessage } from "ai";
+import {
+  PLAYBACK_TICKS_PER_SECOND,
+  createAgentModel,
+  isMeaningfulResumePosition,
+  isMovieUnreleased,
+  type ChannelConfirmCallbackInput,
+  type ChannelConfirmCallbackResult,
+  type ChannelMediaChoice,
+  type ChannelPendingConfirmationPayload,
+  type ChannelTurnInput,
+  type ChannelTurnReply,
+  type ExternalChannelKind,
+  type MuseMessageRecord,
+  type WorkflowRepository,
+  type WorkflowScope,
+} from "@media-track/workflow";
+import type { CinemaContinueItem, CinemaLibraryData, CinemaPosterEntry } from "../cinema-library";
+import { getSearchViewForAccount } from "../search-page";
+import { libraryWallAiring, libraryWallState } from "../title-aggregate";
+import {
+  getAccountScopedSettings,
+  getWorkflowRepository,
+  notificationWindowSince,
+  resolveAgentModelConfig,
+} from "../workflow-runtime";
+import {
+  clearPendingConfirmationsForUser,
+  consumeLatestPendingConfirmationForUser,
+  consumePendingConfirmationById,
+  getRecentChoicesForUser,
+  saveRecentChoicesForUser,
+  stagePendingConfirmation,
+} from "./channel-store";
+import { extractPlainTextFromPartsJson, maybeCompactMuseThread } from "./compaction";
+import { executeMuseAction } from "./execute-action";
+import { buildMuseSystemPrompt, createMuseTools } from "./muse-tools";
+
+const APPROVE_RE = /^(?:确认|确定|好的|好|行|可以|执行|开始|ok|yes|y)$/i;
+const CANCEL_RE = /^(?:取消|算了|不要|不用|暂不|暂不执行|no|cancel|n)$/i;
+const CHOICE_NUM_RE = /^([1-4])$/;
+
+/**
+ * Cookie-free library snapshot loader for background channel workers (Telegram / WeChat).
+ */
+async function loadLibraryForAccount(
+  repo: WorkflowRepository,
+  accountId: string,
+  scope: WorkflowScope,
+): Promise<CinemaLibraryData> {
+  const [states, progressRows, storages, notifications] = await Promise.all([
+    repo.listTrackedSeasonStates(scope),
+    repo.listPlaybackProgress ? repo.listPlaybackProgress(accountId) : Promise.resolve([]),
+    repo.listConnectedStorages(accountId),
+    repo.listNotifications({
+      limit: 30,
+      accountId,
+      connectedStorageId: scope.connectedStorageId,
+      since: notificationWindowSince(),
+    }),
+  ]);
+
+  const now = new Date().toISOString();
+  const byTitle = new Map<number, typeof states>();
+  for (const state of states) {
+    const list = byTitle.get(state.title.tmdbId) ?? [];
+    list.push(state);
+    byTitle.set(state.title.tmdbId, list);
+  }
+
+  const posterEntries: CinemaPosterEntry[] = [];
+  for (const [tmdbId, titleStates] of byTitle) {
+    const title = titleStates[0]!.title;
+    let obtained = 0;
+    let aired = 0;
+    let total = 0;
+    let anyActive = false;
+    const bySeasonNum = new Map<number, typeof titleStates>();
+    for (const st of titleStates) {
+      const list = bySeasonNum.get(st.season.seasonNumber) ?? [];
+      list.push(st);
+      bySeasonNum.set(st.season.seasonNumber, list);
+    }
+    for (const seasonStates of bySeasonNum.values()) {
+      const primary = seasonStates.reduce((best, cur) =>
+        cur.season.latestAiredEpisode > best.season.latestAiredEpisode ? cur : best,
+      );
+      const seasonAired = Math.min(primary.season.latestAiredEpisode, primary.season.totalEpisodes);
+      aired += seasonAired;
+      total += primary.season.totalEpisodes;
+      const obtainedCodes = new Set<string>();
+      for (const s of seasonStates) {
+        for (const ep of s.episodes) {
+          if (ep.obtained) obtainedCodes.add(ep.episodeCode);
+        }
+      }
+      obtained += obtainedCodes.size;
+      const allAiredObtained =
+        primary.season.totalEpisodes > 0 &&
+        primary.season.latestAiredEpisode >= primary.season.totalEpisodes &&
+        obtainedCodes.size >= seasonAired;
+      if (!allAiredObtained && seasonStates.some((s) => s.season.status === "active")) {
+        anyActive = true;
+      }
+    }
+    const unreleased = title.type === "movie" && isMovieUnreleased(title.releaseDate, now);
+    posterEntries.push({
+      tmdbId,
+      title: title.title,
+      year: title.year,
+      type: title.type,
+      posterPath: title.posterPath ?? null,
+      backdropPath: title.backdropPath ?? null,
+      overview: title.overview ?? "",
+      seasonCount: bySeasonNum.size,
+      obtainedEpisodes: obtained,
+      totalAiredEpisodes: aired,
+      totalEpisodes: total,
+      releaseDate: title.releaseDate ?? null,
+      state: libraryWallState({ obtained, aired, anyActive, unreleased }),
+      airing: libraryWallAiring({ anyActive, unreleased }),
+    });
+  }
+
+  // Assemble real `continueWatching` so external channels can answer "我最近看到哪了" accurately!
+  const posterByKey = new Map<string, CinemaPosterEntry>();
+  for (const entry of posterEntries) {
+    posterByKey.set(`${entry.type === "movie" ? "movie" : "tv"}:${entry.tmdbId}`, entry);
+  }
+  const continueWatching: CinemaContinueItem[] = [];
+  const seenContinue = new Set<string>();
+  const sortedProgress = [...progressRows].sort((a, b) =>
+    (b.lastPlayedAt ?? "").localeCompare(a.lastPlayedAt ?? ""),
+  );
+  for (const row of sortedProgress) {
+    if (row.played) continue;
+    const posSec = row.positionTicks / PLAYBACK_TICKS_PER_SECOND;
+    const durSec = row.durationTicks / PLAYBACK_TICKS_PER_SECOND;
+    if (!isMeaningfulResumePosition(posSec, durSec)) continue;
+    const key = `${row.mediaType === "movie" ? "movie" : "tv"}:${row.tmdbId}`;
+    if (seenContinue.has(key)) continue;
+    const entry = posterByKey.get(key);
+    if (!entry) continue;
+    seenContinue.add(key);
+    const pct = durSec > 0 ? Math.min(99, Math.max(1, Math.round((posSec / durSec) * 100))) : 0;
+    const remMins =
+      row.durationTicks > row.positionTicks && row.durationTicks > 0
+        ? Math.max(1, Math.round((row.durationTicks - row.positionTicks) / 600_000_000))
+        : 0;
+    continueWatching.push({
+      tmdbId: entry.tmdbId,
+      title: entry.title,
+      subtitle:
+        entry.type === "movie"
+          ? `已看 ${pct}%`
+          : `第 ${row.seasonNumber} 季 第 ${row.episodeNumber} 集`,
+      type: entry.type,
+      backdropPath: entry.backdropPath,
+      posterPath: entry.posterPath,
+      progressPercent: pct,
+      remainingLabel: remMins > 0 ? `还剩 ${remMins} 分钟` : "继续观看",
+    });
+    if (continueWatching.length >= 6) break;
+  }
+
+  return {
+    heroItems: [],
+    continueWatching,
+    posterEntries,
+    inProgress: [],
+    libraryCount: posterEntries.length,
+    hasSpaceAttention: false,
+    rawProgressRows: progressRows,
+    rawStorages: storages,
+    rawNotifications: notifications,
+    rawTrackedStates: states,
+  };
+}
+
+const inFlightChannelMessages = new Set<string>();
+/** Short 60s memory of confirmIds consumed by this process to distinguish genuine rapid double-taps
+ *  from 15-minute-expired confirmations (expired buttons MUST still send a user-visible reply!). */
+const recentlyConsumedConfirmations = new Map<string, number>();
+
+function markConfirmConsumedRecently(key: string): void {
+  const now = Date.now();
+  for (const [k, exp] of recentlyConsumedConfirmations) {
+    if (exp <= now) recentlyConsumedConfirmations.delete(k);
+  }
+  recentlyConsumedConfirmations.set(key, now + 60_000);
+}
+
+function wasConfirmConsumedRecently(key: string): boolean {
+  const exp = recentlyConsumedConfirmations.get(key);
+  if (!exp) return false;
+  if (exp <= Date.now()) {
+    recentlyConsumedConfirmations.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function buildRecentConversationMessages(rows: readonly MuseMessageRecord[]): ModelMessage[] {
+  const out: ModelMessage[] = [];
+  for (const row of rows) {
+    const text = extractPlainTextFromPartsJson(row.partsJson).trim();
+    if (!text) continue;
+    if (row.role === "user") {
+      out.push({ role: "user", content: text });
+    } else if (row.role === "assistant") {
+      out.push({ role: "assistant", content: text });
+    }
+  }
+  return out;
+}
+
+export interface RunMuseChannelTurnOptions {
+  accountId: string;
+  input: ChannelTurnInput;
+  /** Optional overrides for deterministic unit tests. */
+  repo?: WorkflowRepository | undefined;
+  model?: LanguageModel | undefined;
+  storageId?: string | undefined;
+  loadLibrary?: (() => Promise<CinemaLibraryData>) | undefined;
+  searchCatalog?: ((query: string) => Promise<Awaited<ReturnType<typeof getSearchViewForAccount>>>) | undefined;
+}
+
+export async function runMuseChannelTurn(opts: RunMuseChannelTurnOptions): Promise<ChannelTurnReply> {
+  const repo = opts.repo ?? getWorkflowRepository();
+  const { accountId, input } = opts;
+  const cleanText = input.text.trim();
+  if (!cleanText) {
+    return { text: "请告诉我你想看什么，或者需要帮片库做什么。" };
+  }
+
+  const storages = await repo.listConnectedStorages(accountId);
+  const activeStorage =
+    (opts.storageId ? storages.find((s) => s.id === opts.storageId) : undefined) ??
+    storages.find((s) => s.status !== "frozen") ??
+    storages[0];
+  const scope: WorkflowScope = {
+    accountId,
+    connectedStorageId: activeStorage?.id ?? null,
+  };
+
+  // Deterministic idempotent user/reply IDs — deduplicate ONLY when this message is currently
+  // in-flight OR already has a persisted assistant reply (`${userMessageId}_reply`). That way,
+  // if a previous attempt crashed mid-way on a transient LLM 503/timeout, a gateway redelivery
+  // cleanly retries instead of being permanently swallowed!
+  const safeExtId = input.externalMessageId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) || String(Date.now());
+  const userMessageId = `ch_${input.channel}_${safeExtId}`;
+  const replyMessageId = `${userMessageId}_reply`;
+  const inFlightKey = `${accountId}:${userMessageId}`;
+
+  if (inFlightChannelMessages.has(inFlightKey)) {
+    return { text: "", deduplicated: true };
+  }
+
+  let alreadyHasUserMessage = false;
+  if (repo.listMuseMessages) {
+    const recentCheck = await repo.listMuseMessages(accountId, { limit: 80 });
+    if (recentCheck.some((m) => m.id === replyMessageId)) {
+      return { text: "", deduplicated: true };
+    }
+    alreadyHasUserMessage = recentCheck.some((m) => m.id === userMessageId);
+  }
+
+  inFlightChannelMessages.add(inFlightKey);
+  try {
+    return await executeMuseChannelTurnInner({
+      opts,
+      repo,
+      accountId,
+      input,
+      cleanText,
+      scope,
+      activeStorageId: activeStorage?.id,
+      userMessageId,
+      replyMessageId,
+      alreadyHasUserMessage,
+    });
+  } finally {
+    inFlightChannelMessages.delete(inFlightKey);
+  }
+}
+
+async function executeMuseChannelTurnInner(params: {
+  opts: RunMuseChannelTurnOptions;
+  repo: WorkflowRepository;
+  accountId: string;
+  input: ChannelTurnInput;
+  cleanText: string;
+  scope: WorkflowScope;
+  activeStorageId: string | undefined;
+  userMessageId: string;
+  replyMessageId: string;
+  alreadyHasUserMessage: boolean;
+}): Promise<ChannelTurnReply> {
+  const {
+    opts,
+    repo,
+    accountId,
+    input,
+    cleanText,
+    scope,
+    activeStorageId,
+    userMessageId,
+    replyMessageId,
+    alreadyHasUserMessage,
+  } = params;
+
+  const nowIso = new Date().toISOString();
+  if (repo.appendMuseMessage && !alreadyHasUserMessage) {
+    await repo.appendMuseMessage({
+      id: userMessageId,
+      accountId,
+      role: "user",
+      partsJson: JSON.stringify([{ type: "text", text: cleanText }]),
+      channel: input.channel,
+      createdAt: nowIso,
+    });
+  }
+
+  const persistAssistantText = async (replyText: string) => {
+    if (!repo.appendMuseMessage || !replyText.trim()) return;
+    await repo.appendMuseMessage({
+      id: replyMessageId,
+      accountId,
+      role: "assistant",
+      partsJson: JSON.stringify([{ type: "text", text: replyText.trim() }]),
+      channel: input.channel,
+      createdAt: new Date().toISOString(),
+    });
+  };
+
+  // Shortcut 1: Explicit approval or cancellation of a pending confirmation (critical for WeChat text UX)
+  if (APPROVE_RE.test(cleanText) || CANCEL_RE.test(cleanText)) {
+    const pending = await consumeLatestPendingConfirmationForUser({
+      repo,
+      accountId,
+      channel: input.channel,
+      externalUserId: input.externalUserId,
+    });
+    if (pending) {
+      markConfirmConsumedRecently(`${accountId}:${pending.confirmId}`);
+      if (CANCEL_RE.test(cleanText)) {
+        const msg = `好的，已取消对《${pending.input.title}》的操作。`;
+        await persistAssistantText(msg);
+        return { text: msg };
+      }
+      const res = await executeMuseAction({
+        input: {
+          action: pending.input.action,
+          tmdbId: pending.input.tmdbId,
+          mediaType: pending.input.mediaType,
+          title: pending.input.title,
+          candidateId: pending.input.candidateId,
+          reason: pending.input.reason,
+          storageId: pending.input.storageId,
+          seasonNumber: pending.input.seasonNumber,
+        },
+        accountId,
+        scope,
+        toolCallId: `confirm_${pending.confirmId}`,
+      });
+      await persistAssistantText(res.message);
+      return { text: res.message };
+    }
+  }
+
+  // Shortcut 2: Quick numeric selection ("1".."4") against recently presented choices (WeChat UX)
+  let effectiveUserPrompt = cleanText;
+  const numMatch = CHOICE_NUM_RE.exec(cleanText);
+  if (numMatch) {
+    const recentChoices = await getRecentChoicesForUser({
+      repo,
+      accountId,
+      channel: input.channel,
+      externalUserId: input.externalUserId,
+    });
+    const picked = recentChoices?.[Number(numMatch[1]) - 1];
+    if (picked) {
+      effectiveUserPrompt = `我选第 ${numMatch[1]} 部：《${picked.title}》(${picked.year}, ${
+        picked.mediaType === "movie" ? "电影" : "剧集"
+      }, 编号 ${picked.tmdbId}${picked.inLibrary ? "，已在片库" : "，尚未入库"}）。请根据状态告诉我怎么播放，或直接发起入库确认。`;
+    }
+  }
+
+  // Load Muse context: memories, spaces, rolling summary, and uncompacted working context
+  const [memories, existingSpaces, threadState] = await Promise.all([
+    repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
+    repo.listMuseSpaces ? repo.listMuseSpaces(accountId) : Promise.resolve([]),
+    repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
+  ]);
+
+  let recentRows: MuseMessageRecord[] = [];
+  if (repo.listMuseMessages) {
+    if (threadState?.compactedThroughCreatedAt && threadState?.compactedThroughId) {
+      const afterRows = await repo.listMuseMessages(accountId, {
+        after: {
+          createdAt: threadState.compactedThroughCreatedAt,
+          id: threadState.compactedThroughId,
+        },
+        limit: 40,
+      });
+      recentRows = afterRows.length >= 40 ? await repo.listMuseMessages(accountId, { limit: 24 }) : afterRows;
+    } else {
+      recentRows = await repo.listMuseMessages(accountId, { limit: 24 });
+    }
+  }
+
+  const historyMessages = buildRecentConversationMessages(
+    recentRows.filter((m) => m.id !== userMessageId).slice(-16),
+  );
+  historyMessages.push({ role: "user", content: effectiveUserPrompt });
+
+  const settings = getAccountScopedSettings(accountId);
+  const llmCfg = await resolveAgentModelConfig(settings);
+  const model =
+    opts.model ??
+    createAgentModel({
+      ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
+      ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
+      ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
+    });
+
+  let stagedConfirmation: ChannelPendingConfirmationPayload | undefined;
+  let presentedChoices: ChannelMediaChoice[] | undefined;
+
+  const tools = createMuseTools({
+    repo,
+    accountId,
+    scope,
+    storageId: activeStorageId,
+    llmCfg: { baseURL: llmCfg.baseURL, apiKey: llmCfg.apiKey },
+    onInterceptMutatingAction: async (actionInput) => {
+      const payload = await stagePendingConfirmation({
+        repo,
+        accountId,
+        channel: input.channel,
+        externalUserId: input.externalUserId,
+        payload: {
+          action: actionInput.action,
+          tmdbId: actionInput.tmdbId,
+          mediaType: actionInput.mediaType,
+          title: actionInput.title,
+          year: actionInput.year,
+          posterPath: actionInput.posterPath,
+          candidateId: actionInput.candidateId,
+          reason: actionInput.reason,
+          storageId: actionInput.storageId,
+          seasonNumber: actionInput.seasonNumber,
+        },
+      });
+      stagedConfirmation = payload;
+      return {
+        confirmId: payload.confirmId,
+        message: "已生成待确认审批项，等待用户在聊天中确认后执行。",
+      };
+    },
+    loadLibrary: opts.loadLibrary ?? (() => loadLibraryForAccount(repo, accountId, scope)),
+    searchCatalog:
+      opts.searchCatalog ?? ((q) => getSearchViewForAccount(q, accountId, activeStorageId)),
+  });
+
+  const channelAddendum =
+    input.channel === "wechat"
+      ? "\n\n【当前沟通渠道：微信文字对话】请保持回复简洁清晰，勿使用复杂 Markdown 表格；如果触发了入库/换源/补字幕待确认，告知用户直接回复「确认」即可开始。"
+      : "\n\n【当前沟通渠道：Telegram 对话】回复简洁清晰；如果触发了入库/换源/补字幕待确认，界面会自动附带确认按钮，提示用户点下方按钮确认即可。";
+
+  const systemPrompt = `${buildMuseSystemPrompt({ memories, existingSpaces, threadState })}${channelAddendum}`;
+
+  const result = await generateText({
+    model,
+    system: systemPrompt,
+    messages: historyMessages,
+    tools,
+    stopWhen: stepCountIs(6),
+  });
+
+  // Extract `presentMediaChoices` payload if emitted during tool steps
+  for (const step of result.steps ?? []) {
+    for (const toolRes of step.toolResults ?? []) {
+      if (toolRes.toolName === "presentMediaChoices" && toolRes.output && typeof toolRes.output === "object") {
+        const out = toolRes.output as { choices?: ChannelMediaChoice[] };
+        if (Array.isArray(out.choices) && out.choices.length > 0) {
+          presentedChoices = out.choices.slice(0, 4);
+        }
+      }
+    }
+  }
+
+  if (presentedChoices && presentedChoices.length > 0) {
+    await saveRecentChoicesForUser({
+      repo,
+      accountId,
+      channel: input.channel,
+      externalUserId: input.externalUserId,
+      choices: presentedChoices,
+    });
+  }
+
+  const replyText =
+    result.text.trim() ||
+    (stagedConfirmation
+      ? `我已为《${stagedConfirmation.title}》准备好操作方案，等你确认后就立刻执行。`
+      : presentedChoices
+        ? "我为你挑了几部候选影片，选一部告诉我吧："
+        : "处理好了，有需要随时叫我。");
+
+  await persistAssistantText(replyText);
+
+  // Trigger unified single-thread rolling compaction asynchronously (same as Web `/muse`)
+  const promptTokens =
+    typeof result.usage?.inputTokens === "number" && Number.isFinite(result.usage.inputTokens)
+      ? result.usage.inputTokens
+      : undefined;
+  void maybeCompactMuseThread({
+    repo,
+    accountId,
+    model,
+    ...(promptTokens !== undefined ? { latestPromptTokens: promptTokens } : {}),
+  }).catch((err) => {
+    console.warn("[muse-channel] compaction warning:", err instanceof Error ? err.message : String(err));
+  });
+
+  return {
+    text: replyText,
+    ...(presentedChoices ? { choices: presentedChoices } : {}),
+    ...(stagedConfirmation ? { pendingConfirmation: stagedConfirmation } : {}),
+  };
+}
+
+/**
+ * Handles Telegram InlineKeyboard `mc:<confirmId>:ok|no` callback atomically.
+ */
+export async function handleChannelConfirmCallback(params: {
+  accountId: string;
+  callback: ChannelConfirmCallbackInput;
+  repo?: WorkflowRepository | undefined;
+}): Promise<ChannelConfirmCallbackResult> {
+  const repo = params.repo ?? getWorkflowRepository();
+  const consumed = await consumePendingConfirmationById({
+    repo,
+    accountId: params.accountId,
+    confirmId: params.callback.confirmId,
+    externalUserId: params.callback.externalUserId,
+  });
+
+  const recentKey = `${params.accountId}:${params.callback.confirmId}`;
+  if (consumed.status !== "consumed") {
+    const isDoubleTap = wasConfirmConsumedRecently(recentKey);
+    return {
+      ok: false,
+      expired: !isDoubleTap,
+      alreadyConsumed: isDoubleTap,
+      message: isDoubleTap
+        ? "该确认已处理过，无需重复点击。"
+        : "这条确认请求已超过 15 分钟有效期，请重新告诉我。",
+    };
+  }
+  markConfirmConsumedRecently(recentKey);
+
+  const { record } = consumed;
+  if (params.callback.decision === "no") {
+    const msg = `好的，已取消对《${record.input.title}》的操作。`;
+    if (repo.appendMuseMessage) {
+      await repo.appendMuseMessage({
+        id: `cb_${record.confirmId}_no`,
+        accountId: params.accountId,
+        role: "assistant",
+        partsJson: JSON.stringify([{ type: "text", text: msg }]),
+        channel: record.channel,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    return { ok: true, message: msg };
+  }
+
+  const storages = await repo.listConnectedStorages(params.accountId);
+  const activeStorage = storages.find((s) => s.status !== "frozen") ?? storages[0];
+  const scope: WorkflowScope = {
+    accountId: params.accountId,
+    connectedStorageId: record.input.storageId ?? activeStorage?.id ?? null,
+  };
+
+  const res = await executeMuseAction({
+    input: {
+      action: record.input.action,
+      tmdbId: record.input.tmdbId,
+      mediaType: record.input.mediaType,
+      title: record.input.title,
+      candidateId: record.input.candidateId,
+      reason: record.input.reason,
+      storageId: record.input.storageId,
+      seasonNumber: record.input.seasonNumber,
+    },
+    accountId: params.accountId,
+    scope,
+    toolCallId: `confirm_${record.confirmId}`,
+  });
+
+  if (repo.appendMuseMessage) {
+    await repo.appendMuseMessage({
+      id: `cb_${record.confirmId}_ok`,
+      accountId: params.accountId,
+      role: "assistant",
+      partsJson: JSON.stringify([{ type: "text", text: res.message }]),
+      channel: record.channel,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  return { ok: res.ok, message: res.message };
+}
+
+/** Zero-token `/queue` command summary for Telegram / channels. */
+export async function formatChannelQueueSummary(
+  accountId: string,
+  repo: WorkflowRepository = getWorkflowRepository(),
+): Promise<string> {
+  const activeRuns = await repo.listActiveWorkflowRuns({ accountId, connectedStorageId: null });
+  if (activeRuns.length === 0) {
+    return "当前后台队列空闲，没有正在找片或转存的任务。";
+  }
+  const lines = activeRuns.slice(0, 8).map((r, i) => {
+    const step = r.workflowRun.progress?.activity?.trim() || r.workflowRun.status;
+    return `${i + 1}. 《${r.title.title}》 — ${step}`;
+  });
+  return `**当前后台队列（共 ${activeRuns.length} 项）**\n${lines.join("\n")}`;
+}
+
+/** Zero-token `/cancel` command handler for Telegram / channels. */
+export async function cancelChannelPendingForUser(
+  accountId: string,
+  channel: ExternalChannelKind,
+  externalUserId: string,
+  repo: WorkflowRepository = getWorkflowRepository(),
+): Promise<string> {
+  const count = await clearPendingConfirmationsForUser({ repo, accountId, channel, externalUserId });
+  return count > 0 ? `已取消 ${count} 条待确认操作。` : "当前没有待确认的操作。";
+}

@@ -29,4 +29,6 @@ export async function register(): Promise<void> {
   await runStartupMigrations();
   const { startBackgroundWorker } = await import("./lib/background-worker");
   startBackgroundWorker();
+  const { startChannelSupervisor } = await import("./lib/channel-supervisor");
+  startChannelSupervisor();
 }

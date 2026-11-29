@@ -607,42 +607,53 @@ export async function saveLlmConfigAction(input: {
   baseURL: string;
   modelId: string;
   apiKey: string;
+  clearApiKey?: boolean;
 }): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
     const { normalizeLlmBaseUrl, sanitizeLlmApiKey } = await import("@media-track/workflow");
+    const { sameLlmOrigin, validateLlmEndpointUrl } = await import("../lib/llm-endpoint-guard");
     const {
       getWorkflowRepository,
-      getCurrentAccountId,
+      requireAuthenticatedAccountId,
       LLM_BASE_URL_SETTING_KEY,
       LLM_MODEL_ID_SETTING_KEY,
       LLM_API_KEY_SETTING_KEY,
     } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
-    const accountId = await getCurrentAccountId();
-    // Normalize base URL (the provider appends /chat/completions itself) and
-    // strip all whitespace/invisible chars from the key — paste contamination
-    // would otherwise silently store a wrong value (大误会).
+    const accountId = await requireAuthenticatedAccountId();
     const baseURL = normalizeLlmBaseUrl(input.baseURL);
-    // 清空服务地址 = 放弃自定义配置：没有 baseURL 的 modelId 无意义，留着只会
-    // 制造半截行 —— resolveAgentModelConfig 对「url/model 双空」回落出厂免费预设
-    // （apiKey 不参与判定，见其注释），半截配置照原样返回、下游 llmConfigError
-    // fail-fast。所以 baseURL 为空时把 modelId 一并写空（整行清空 → 解析层回落
-    // Kilo 免费池，残留 key 也会被回落分支丢弃），让设置页「清空地址保存即恢复
-    // 默认」的文案为真（免费态表单预填预设值，用户通常只清地址）。baseURL 非空
-    // 时行为不变：modelId 照用户输入（trim）存。API Key 语义不动（blank-keep，
-    // 见下）。
+
+    if (baseURL) {
+      const checked = validateLlmEndpointUrl(baseURL);
+      if (!checked.ok) {
+        return { success: false, message: checked.error };
+      }
+    }
+
+    const previousBaseURL = normalizeLlmBaseUrl(
+      (await repository.getAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY)) ?? "",
+    );
+    // Treat empty `previousBaseURL` (e.g. after clearing URL back to free fallback while preserving
+    // an older BYO key) as an origin change too so a leftover key is NEVER silently sent to a new host!
+    const originChanged = Boolean(baseURL && (!previousBaseURL || !sameLlmOrigin(baseURL, previousBaseURL)));
+
     await repository.setAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY, baseURL);
     await repository.setAccountSetting(accountId, LLM_MODEL_ID_SETTING_KEY, baseURL ? input.modelId.trim() : "");
-    // Only overwrite the key when the user actually typed a new one — a blank
-    // submit keeps the stored key (the form never echoes it back).
+
     const apiKey = sanitizeLlmApiKey(input.apiKey);
-    if (apiKey) {
+    if (input.clearApiKey) {
+      await repository.setAccountSetting(accountId, LLM_API_KEY_SETTING_KEY, "");
+    } else if (apiKey) {
       await repository.setAccountSetting(accountId, LLM_API_KEY_SETTING_KEY, apiKey);
+    } else if (originChanged) {
+      // Switching to a DIFFERENT host/provider without entering a new key MUST clear the old
+      // provider's saved API key so it is NEVER forwarded to the new endpoint!
+      await repository.setAccountSetting(accountId, LLM_API_KEY_SETTING_KEY, "");
     }
     return { success: true };
   } catch (error) {
-    return { success: false, message: `保存失败：${String(error)}` };
+    return { success: false, message: `保存失败：${error instanceof Error ? error.message : String(error)}` };
   }
 }
 

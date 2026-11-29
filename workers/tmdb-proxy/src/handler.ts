@@ -1,3 +1,10 @@
+import {
+  MODELS_CATALOG_KV_KEY,
+  MODELS_CATALOG_TTL_SECONDS,
+  MODELS_DEV_URL,
+  distillModelsDevPayload,
+} from "./models-catalog";
+
 const TMDB_ORIGIN = "https://api.themoviedb.org/3";
 const TMDB_IMAGE_ORIGIN = "https://image.tmdb.org";
 
@@ -400,6 +407,72 @@ async function handleImageProxy(
   return response;
 }
 
+const MODELS_UPSTREAM_TIMEOUT_MS = 8_000;
+
+async function handleModelsCatalog(
+  request: Request,
+  edgeOrigin: string,
+  kv: KvLike,
+  originFetch: typeof fetch,
+  now: () => number,
+  edgeCache?: EdgeCacheLike,
+  waitUntil?: (p: Promise<unknown>) => void,
+): Promise<Response> {
+  const edgeKey = `${edgeOrigin}/__edge-cache/${MODELS_CATALOG_KV_KEY}`;
+  if (edgeCache) {
+    const edgeHit = await edgeCache.match(edgeKey).catch(() => undefined);
+    if (edgeHit && edgeHit.status === 200) {
+      return new Response(edgeHit.body, {
+        status: 200,
+        headers: jsonHeaders("EDGE-HIT", request),
+      });
+    }
+  }
+
+  const cachedRaw = await kv.get(MODELS_CATALOG_KV_KEY);
+  let staleBody: string | null = null;
+  if (cachedRaw !== null) {
+    const cached = parseEnvelope(cachedRaw);
+    const currentNow = now();
+    if (cached === null || currentNow < cached.freshUntil) {
+      const body = cached === null ? cachedRaw : cached.body;
+      if (cached !== null) {
+        putJsonEdgeCache(edgeCache, waitUntil, edgeKey, body, (cached.freshUntil - currentNow) / 1000);
+      }
+      return new Response(body, { status: 200, headers: jsonHeaders("HIT", request) });
+    }
+    staleBody = cached.body;
+  }
+
+  try {
+    const originResponse = await originFetch(MODELS_DEV_URL, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(MODELS_UPSTREAM_TIMEOUT_MS),
+    });
+    if (originResponse.ok) {
+      const rawJson: unknown = await originResponse.json();
+      const distilled = distillModelsDevPayload(rawJson, new Date(now()).toISOString());
+      const body = JSON.stringify(distilled);
+      await kv.put(MODELS_CATALOG_KV_KEY, envelopeFor(body, MODELS_CATALOG_TTL_SECONDS, now()), {
+        expirationTtl: MODELS_CATALOG_TTL_SECONDS + STALE_TAIL_SECONDS,
+      });
+      putJsonEdgeCache(edgeCache, waitUntil, edgeKey, body, MODELS_CATALOG_TTL_SECONDS);
+      return new Response(body, { status: 200, headers: jsonHeaders("MISS", request) });
+    }
+  } catch {
+    // Fall through to stale or 504 below
+  }
+
+  if (staleBody !== null) {
+    return new Response(staleBody, { status: 200, headers: jsonHeaders("STALE", request) });
+  }
+  return new Response(JSON.stringify({ error: "models_catalog_unreachable" }), {
+    status: 504,
+    headers: jsonHeaders("MISS", request),
+  });
+}
+
 function jsonHeaders(
   cache: "EDGE-HIT" | "HIT" | "MISS" | "STALE",
   request: Request,
@@ -448,6 +521,17 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
   }
 
   const edgeOrigin = edgeCacheOriginFor(request);
+  if (path === "models" || path === "models/") {
+    return handleModelsCatalog(
+      request,
+      edgeOrigin,
+      deps.kv,
+      originFetch,
+      now,
+      deps.edgeCache,
+      deps.waitUntil,
+    );
+  }
   if (isImagePath) {
     return handleImageProxy(
       edgeOrigin,
@@ -591,5 +675,34 @@ export async function runScheduledRefresh(deps: RunScheduledRefreshDeps): Promis
     } catch {
       // network hiccup on one feed must not abort the rest
     }
+  }
+}
+
+export interface RunScheduledModelsRefreshDeps {
+  kv: KvLike;
+  originFetch?: typeof fetch;
+  now?: () => number;
+}
+
+/** Daily Cron: pre-warm the distilled `models.dev` catalog into KV so Mainland China
+ *  instances get instant hits on `GET /models`. */
+export async function runScheduledModelsRefresh(deps: RunScheduledModelsRefreshDeps): Promise<void> {
+  const originFetch = deps.originFetch ?? fetch;
+  const now = deps.now ?? Date.now;
+  try {
+    const modelsRes = await originFetch(MODELS_DEV_URL, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(MODELS_UPSTREAM_TIMEOUT_MS),
+    });
+    if (modelsRes.ok) {
+      const rawJson: unknown = await modelsRes.json();
+      const body = JSON.stringify(distillModelsDevPayload(rawJson, new Date(now()).toISOString()));
+      await deps.kv.put(MODELS_CATALOG_KV_KEY, envelopeFor(body, MODELS_CATALOG_TTL_SECONDS, now()), {
+        expirationTtl: MODELS_CATALOG_TTL_SECONDS + STALE_TAIL_SECONDS,
+      });
+    }
+  } catch {
+    // Keep prior KV snapshot alive under its stale tail
   }
 }

@@ -166,4 +166,40 @@ describe("saveLlmConfigAction 清空地址保存即恢复默认", () => {
     expect(await repo.getAccountSetting(accountId, "llm_base_url")).toBe("https://api.deepseek.com/v1");
     expect(await repo.getAccountSetting(accountId, "llm_model_id")).toBe("deepseek-chat");
   });
+
+  it("跨厂商切换不同 host 且留空 Key 保存时，必须清空旧厂商 LLM_API_KEY 并拦截 SSRF 地址", async () => {
+    await repo.setAccountSetting(accountId, "llm_base_url", "https://api.deepseek.com/v1");
+    await repo.setAccountSetting(accountId, "llm_model_id", "deepseek-flash");
+    await repo.setAccountSetting(accountId, "llm_api_key", "sk-deepseek-private-key");
+
+    // SSRF metadata endpoint rejected cleanly
+    const ssrfRes = await actions.saveLlmConfigAction({
+      baseURL: "http://169.254.169.254/latest/meta-data",
+      modelId: "deepseek-flash",
+      apiKey: "",
+    });
+    expect(ssrfRes.success).toBe(false);
+    expect(await repo.getAccountSetting(accountId, "llm_base_url")).toBe("https://api.deepseek.com/v1");
+
+    // Switching to another host with blank apiKey MUST clear the old DeepSeek key!
+    const switchRes = await actions.saveLlmConfigAction({
+      baseURL: "http://127.0.0.1:11434/v1",
+      modelId: "qwen3.8-flash",
+      apiKey: "",
+    });
+    expect(switchRes.success).toBe(true);
+    expect(await repo.getAccountSetting(accountId, "llm_base_url")).toBe("http://127.0.0.1:11434/v1");
+    expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
+
+    // Also covers: DeepSeek key preserved after clearing baseURL back to free fallback -> switching to a new host with blank key MUST clear the leftover key!
+    await repo.setAccountSetting(accountId, "llm_base_url", "");
+    await repo.setAccountSetting(accountId, "llm_api_key", "sk-leftover-from-earlier-byo");
+    const afterEmptySwitch = await actions.saveLlmConfigAction({
+      baseURL: "https://relay.example.com/v1",
+      modelId: "deepseek-flash",
+      apiKey: "",
+    });
+    expect(afterEmptySwitch.success).toBe(true);
+    expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
+  });
 });
