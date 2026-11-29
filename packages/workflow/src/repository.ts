@@ -1237,21 +1237,22 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
   async upsertTmdbEnrichment(record: TmdbEnrichmentRecord): Promise<void> {
     assertValidTmdbEnrichmentRecord(record);
-    const normalized: TmdbEnrichmentRecord = record.titleData
-      ? structuredClone({
-          tmdbKind: record.tmdbKind,
-          tmdbId: Math.trunc(record.tmdbId),
-          seasonNumber: 0 as const,
-          titleData: record.titleData,
-          fetchedAt: record.fetchedAt,
-        })
-      : structuredClone({
-          tmdbKind: "tv" as const,
-          tmdbId: Math.trunc(record.tmdbId),
-          seasonNumber: Math.trunc(record.seasonNumber),
-          seasonData: record.seasonData,
-          fetchedAt: record.fetchedAt,
-        });
+    const normalized: TmdbEnrichmentRecord =
+      record.seasonNumber === 0 && record.titleData
+        ? structuredClone({
+            tmdbKind: record.tmdbKind,
+            tmdbId: record.tmdbId,
+            seasonNumber: 0 as const,
+            titleData: record.titleData,
+            fetchedAt: record.fetchedAt,
+          })
+        : structuredClone({
+            tmdbKind: "tv" as const,
+            tmdbId: record.tmdbId,
+            seasonNumber: record.seasonNumber,
+            seasonData: record.seasonData!,
+            fetchedAt: record.fetchedAt,
+          });
     this.tmdbEnrichments.set(tmdbEnrichmentKey(normalized), normalized);
   }
 

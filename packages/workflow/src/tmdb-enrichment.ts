@@ -341,17 +341,41 @@ export async function warmLibraryTmdbEnrichment(input: {
   let attempted = 0;
 
   for (const target of toWarm) {
-    if (attempted > 0 && budgetMs > 0 && Date.now() >= deadlineMs) {
+    const remainingMs = budgetMs > 0 ? deadlineMs - Date.now() : 0;
+    if (attempted > 0 && budgetMs > 0 && remainingMs <= 0) {
       break;
     }
     attempted += 1;
     const before = cachedByKey.get(tmdbEnrichmentCacheKey(target));
-    const after = await coordinator.ensureOne({
+    const singleJob = coordinator.ensureOne({
       repository,
       getProvider: input.getProvider,
       target,
       nowMs,
     });
+    let after: TmdbEnrichmentRecord | null = null;
+    let timedOut = false;
+    if (budgetMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const outcome = await Promise.race([
+          singleJob.then((record) => ({ timedOut: false as const, record })),
+          new Promise<{ timedOut: true; record: null }>((resolve) => {
+            timer = setTimeout(() => resolve({ timedOut: true, record: null }), Math.max(1, remainingMs));
+          }),
+        ]);
+        timedOut = outcome.timedOut;
+        after = outcome.record;
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    } else {
+      after = await singleJob;
+    }
+    if (timedOut) {
+      failed += 1;
+      break;
+    }
     if (after && after.fetchedAt !== before?.fetchedAt) {
       fetched += 1;
     } else {

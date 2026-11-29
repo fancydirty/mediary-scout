@@ -2393,7 +2393,11 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         const placeholders = slice.map(() => "?").join(",");
         const rows = this.db
           .prepare(
-            `SELECT tmdb_kind, tmdb_id, season_number, CASE WHEN json_valid(payload) THEN json_extract(payload, '$.status') ELSE NULL END AS status, fetched_at FROM tmdb_enrichment_cache WHERE tmdb_kind = ? AND tmdb_id IN (${placeholders})`,
+            `SELECT tmdb_kind, tmdb_id, season_number, CASE WHEN json_type(payload, '$.status') = 'text' THEN json_extract(payload, '$.status') ELSE NULL END AS status, fetched_at ` +
+              `FROM tmdb_enrichment_cache WHERE tmdb_kind = ? AND tmdb_id IN (${placeholders}) AND json_valid(payload) AND (` +
+              `(season_number = 0 AND json_type(payload, '$.genres') = 'array' AND json_type(payload, '$.studios') = 'array' AND json_type(payload, '$.people') = 'array') ` +
+              `OR (season_number > 0 AND tmdb_kind = 'tv' AND json_type(payload, '$.episodes') = 'array' AND json_extract(payload, '$.seasonNumber') = season_number)` +
+              `)`,
           )
           .all(group.kind, ...slice) as Array<{
           tmdb_kind: string;

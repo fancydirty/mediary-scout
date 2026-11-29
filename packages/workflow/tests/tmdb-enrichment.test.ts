@@ -217,6 +217,55 @@ describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progres
         fetchedAt: "2026-11-29T00:00:00.000Z",
       }),
     ).toBeNull();
+    expect(
+      decodeTmdbEnrichmentRow({
+        tmdbKind: "movie",
+        tmdbId: 550,
+        seasonNumber: 0,
+        payload: { genres: [], studios: [], people: [], status: 123 },
+        fetchedAt: "2026-11-29T00:00:00.000Z",
+      }),
+    ).toBeNull();
+    expect(
+      decodeTmdbEnrichmentRow({
+        tmdbKind: "tv",
+        tmdbId: 1396,
+        seasonNumber: 2,
+        payload: { seasonNumber: 1, name: "Wrong season", overview: "", airDate: null, posterPath: null, episodes: [] },
+        fetchedAt: "2026-11-29T00:00:00.000Z",
+      }),
+    ).toBeNull();
+
+    // Write validation rejects fractional keys and mismatched season keys.
+    const memRepo = new InMemoryWorkflowRepository();
+    await expect(
+      memRepo.upsertTmdbEnrichment({
+        tmdbKind: "movie",
+        tmdbId: 550.5,
+        seasonNumber: 0,
+        titleData: { genres: [], studios: [], people: [] },
+        fetchedAt: "2026-11-29T00:00:00.000Z",
+      }),
+    ).rejects.toThrow(/INVALID_TMDB_ENRICHMENT_KEY/);
+    await expect(
+      memRepo.upsertTmdbEnrichment({
+        tmdbKind: "tv",
+        tmdbId: 1396,
+        seasonNumber: 2,
+        seasonData: { seasonNumber: 1, name: "Mismatch", overview: "", airDate: null, posterPath: null, episodes: [] },
+        fetchedAt: "2026-11-29T00:00:00.000Z",
+      }),
+    ).rejects.toThrow(/INVALID_TMDB_ENRICHMENT_PAYLOAD/);
+
+    // SQLite metadata projection excludes corrupt `{}` rows so the background warmer repairs them.
+    const rawDb = (sqliteRepo as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db;
+    rawDb
+      .prepare(
+        "INSERT OR REPLACE INTO tmdb_enrichment_cache (tmdb_kind, tmdb_id, season_number, payload, fetched_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run("movie", 777, 0, "{}", "2026-11-29T00:00:00.000Z");
+    const metasWithCorrupt = await sqliteRepo.listTmdbEnrichmentMeta([{ tmdbKind: "movie", tmdbId: 777 }]);
+    expect(metasWithCorrupt).toEqual([]);
   });
 
   it("coalesces concurrent single-flight requests, enforces negative cooldown on 404, and warms library within maxFetches", async () => {
@@ -395,5 +444,59 @@ describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progres
     expect(warm2.fetched).toBe(1); // remaining tv:1396:1 fetched; all 3 now fresh
     expect(warm2.hasMore).toBe(false);
     expect(await repo.getTmdbEnrichment({ tmdbKind: "tv", tmdbId: 1396, seasonNumber: 1 })).not.toBeNull();
+
+    // 4. Hung TMDB provider inside warmLibraryTmdbEnrichment respects budgetMs and settles cleanly.
+    const stalledRepo = new InMemoryWorkflowRepository();
+    await stalledRepo.saveWorkflowRunSnapshot({
+      accountId: DEFAULT_ACCOUNT_ID,
+      connectedStorageId: "cs_1",
+      title: {
+        id: "tmdb_movie_999",
+        tmdbId: 999,
+        type: "movie",
+        title: "Stalled",
+        originalTitle: "Stalled",
+        year: 2026,
+        aliases: [],
+      },
+      season: {
+        id: "tmdb_movie_999_movie",
+        mediaTitleId: "tmdb_movie_999",
+        seasonNumber: 1,
+        status: "completed",
+        qualityPreference: "4K",
+        storageDirectoryId: "d9",
+        totalEpisodes: 1,
+        latestAiredEpisode: 1,
+        latestAiredSource: "manual",
+      },
+      workflowRun: {
+        id: "r9",
+        kind: "movie_init",
+        status: "succeeded",
+        trackedSeasonId: "tmdb_movie_999_movie",
+        startedAt: "2026-11-29T00:00:00.000Z",
+        finishedAt: "2026-11-29T00:01:00.000Z",
+        auditEvents: [],
+      },
+      episodes: [],
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+    const t0 = Date.now();
+    const stalledRes = await warmLibraryTmdbEnrichment({
+      repository: stalledRepo,
+      getProvider: async () => ({
+        getMovieEnrichment: () => new Promise(() => undefined),
+        getTvEnrichment: () => new Promise(() => undefined),
+        getTvSeasonEnrichment: () => new Promise(() => undefined),
+      }),
+      budgetMs: 50,
+    });
+    expect(Date.now() - t0).toBeLessThan(500);
+    expect(stalledRes.fetched).toBe(0);
+    expect(stalledRes.failed).toBe(1);
   });
 });

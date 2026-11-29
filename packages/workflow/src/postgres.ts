@@ -2172,7 +2172,11 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       status: string | null;
       fetched_at: string;
     }>(
-      `SELECT tmdb_kind, tmdb_id, season_number, payload->>'status' AS status, fetched_at FROM tmdb_enrichment_cache WHERE ${clauses.join(" OR ")}`,
+      `SELECT tmdb_kind, tmdb_id, season_number, CASE WHEN jsonb_typeof(payload->'status') = 'string' THEN payload->>'status' ELSE NULL END AS status, fetched_at ` +
+        `FROM tmdb_enrichment_cache WHERE (${clauses.join(" OR ")}) AND (` +
+        `(season_number = 0 AND jsonb_typeof(payload->'genres') = 'array' AND jsonb_typeof(payload->'studios') = 'array' AND jsonb_typeof(payload->'people') = 'array') ` +
+        `OR (season_number > 0 AND tmdb_kind = 'tv' AND jsonb_typeof(payload->'episodes') = 'array' AND (payload->>'seasonNumber') = season_number::text)` +
+        `)`,
       params,
     );
     const out: TmdbEnrichmentMeta[] = [];

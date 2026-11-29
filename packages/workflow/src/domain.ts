@@ -693,6 +693,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function isValidTitleEnrichmentPayload(value: unknown): value is TmdbTitleEnrichment {
   if (!isPlainObject(value)) return false;
+  for (const key of ["overview", "tagline", "releaseDate", "status"] as const) {
+    if (value[key] !== undefined && typeof value[key] !== "string") return false;
+  }
+  for (const key of ["voteAverage", "runtimeMinutes"] as const) {
+    if (value[key] !== undefined && (typeof value[key] !== "number" || !Number.isFinite(value[key]))) return false;
+  }
   if (!Array.isArray(value["genres"]) || !value["genres"].every((g) => typeof g === "string")) return false;
   if (!Array.isArray(value["studios"]) || !value["studios"].every((s) => typeof s === "string")) return false;
   if (!Array.isArray(value["people"])) return false;
@@ -700,6 +706,8 @@ function isValidTitleEnrichmentPayload(value: unknown): value is TmdbTitleEnrich
     if (
       !isPlainObject(p) ||
       typeof p["id"] !== "number" ||
+      !Number.isInteger(p["id"]) ||
+      p["id"] <= 0 ||
       typeof p["name"] !== "string" ||
       typeof p["role"] !== "string" ||
       (p["type"] !== "Actor" && p["type"] !== "Director" && p["type"] !== "Writer") ||
@@ -713,7 +721,13 @@ function isValidTitleEnrichmentPayload(value: unknown): value is TmdbTitleEnrich
 
 function isValidSeasonEnrichmentPayload(value: unknown): value is TmdbSeasonEnrichment {
   if (!isPlainObject(value)) return false;
-  if (typeof value["seasonNumber"] !== "number" || typeof value["name"] !== "string" || typeof value["overview"] !== "string") {
+  if (
+    typeof value["seasonNumber"] !== "number" ||
+    !Number.isInteger(value["seasonNumber"]) ||
+    value["seasonNumber"] < 1 ||
+    typeof value["name"] !== "string" ||
+    typeof value["overview"] !== "string"
+  ) {
     return false;
   }
   if (value["airDate"] !== null && typeof value["airDate"] !== "string") return false;
@@ -723,12 +737,16 @@ function isValidSeasonEnrichmentPayload(value: unknown): value is TmdbSeasonEnri
     if (
       !isPlainObject(ep) ||
       typeof ep["episodeNumber"] !== "number" ||
+      !Number.isInteger(ep["episodeNumber"]) ||
+      ep["episodeNumber"] < 1 ||
       typeof ep["name"] !== "string" ||
       typeof ep["overview"] !== "string" ||
       (ep["airDate"] !== null && typeof ep["airDate"] !== "string") ||
-      (ep["runtimeMinutes"] !== null && typeof ep["runtimeMinutes"] !== "number") ||
+      (ep["runtimeMinutes"] !== null &&
+        (typeof ep["runtimeMinutes"] !== "number" || !Number.isFinite(ep["runtimeMinutes"]))) ||
       (ep["stillPath"] !== null && typeof ep["stillPath"] !== "string") ||
-      (ep["voteAverage"] !== null && typeof ep["voteAverage"] !== "number")
+      (ep["voteAverage"] !== null &&
+        (typeof ep["voteAverage"] !== "number" || !Number.isFinite(ep["voteAverage"])))
     ) {
       return false;
     }
@@ -750,7 +768,9 @@ export function decodeTmdbEnrichmentRow(input: {
   if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) {
     return null;
   }
-  if (typeof input.fetchedAt !== "string" || !input.fetchedAt) return null;
+  if (typeof input.fetchedAt !== "string" || !input.fetchedAt || !Number.isFinite(Date.parse(input.fetchedAt))) {
+    return null;
+  }
   let parsed: unknown = input.payload;
   if (typeof parsed === "string") {
     try {
@@ -769,7 +789,13 @@ export function decodeTmdbEnrichmentRow(input: {
       fetchedAt: input.fetchedAt,
     };
   }
-  if (input.tmdbKind !== "tv" || !isValidSeasonEnrichmentPayload(parsed)) return null;
+  if (
+    input.tmdbKind !== "tv" ||
+    !isValidSeasonEnrichmentPayload(parsed) ||
+    parsed.seasonNumber !== seasonNumber
+  ) {
+    return null;
+  }
   return {
     tmdbKind: "tv",
     tmdbId,
@@ -781,18 +807,28 @@ export function decodeTmdbEnrichmentRow(input: {
 
 /** Reject malformed or mismatched `TmdbEnrichmentRecord` writes across all repository backends. */
 export function assertValidTmdbEnrichmentRecord(record: TmdbEnrichmentRecord): void {
-  const tmdbId = Math.trunc(record.tmdbId);
-  const seasonNumber = Math.trunc(record.seasonNumber);
+  const { tmdbId, seasonNumber } = record;
   if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) {
-    throw new Error("INVALID_TMDB_ENRICHMENT_KEY: invalid tmdbId or seasonNumber");
+    throw new Error("INVALID_TMDB_ENRICHMENT_KEY: tmdbId must be a positive integer and seasonNumber >= 0");
+  }
+  if (typeof record.fetchedAt !== "string" || !Number.isFinite(Date.parse(record.fetchedAt))) {
+    throw new Error("INVALID_TMDB_ENRICHMENT_PAYLOAD: fetchedAt must be a valid ISO timestamp");
   }
   if (seasonNumber === 0) {
-    if (!record.titleData || !isValidTitleEnrichmentPayload(record.titleData)) {
-      throw new Error("INVALID_TMDB_ENRICHMENT_PAYLOAD: seasonNumber=0 requires valid titleData");
+    if (record.seasonData !== undefined || !record.titleData || !isValidTitleEnrichmentPayload(record.titleData)) {
+      throw new Error("INVALID_TMDB_ENRICHMENT_PAYLOAD: seasonNumber=0 requires valid titleData and no seasonData");
     }
   } else {
-    if (record.tmdbKind !== "tv" || !record.seasonData || !isValidSeasonEnrichmentPayload(record.seasonData)) {
-      throw new Error("INVALID_TMDB_ENRICHMENT_PAYLOAD: seasonNumber>=1 requires tmdbKind='tv' and valid seasonData");
+    if (
+      record.tmdbKind !== "tv" ||
+      record.titleData !== undefined ||
+      !record.seasonData ||
+      !isValidSeasonEnrichmentPayload(record.seasonData) ||
+      record.seasonData.seasonNumber !== seasonNumber
+    ) {
+      throw new Error(
+        "INVALID_TMDB_ENRICHMENT_PAYLOAD: seasonNumber>=1 requires tmdbKind='tv', matching seasonData, and no titleData",
+      );
     }
   }
 }
