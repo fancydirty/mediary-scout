@@ -434,6 +434,12 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     expectedValue: string | null,
     entries: ReadonlyArray<{ key: string; value: string }>,
   ): Promise<boolean>;
+  /**
+   * Garbage-collect expired `done`/`in_progress` and `released` `muse:tool_call:*` records for an
+   * account using value-guarded deletion. Strictly preserves `aborted_uncertain`, active leases,
+   * active `done` entries, and any malformed non-JSON values (fail-closed).
+   */
+  pruneExpiredMuseToolCallSettings?(accountId: string, nowMs: number): Promise<number>;
   /** Atomically compare-and-set an account setting. When `expectedValue === null`, inserts
    *  ONLY if no row exists; otherwise updates ONLY if the stored value matches `expectedValue`
    *  and differs from `nextValue` (same-value CAS returns false). Returns true iff this caller
@@ -674,6 +680,32 @@ export class DuplicateUsernameError extends Error {
   }
 }
 
+export const MUSE_TOOL_CALL_SETTING_PREFIX = "muse:tool_call:";
+
+/**
+ * Pure predicate deciding whether a `muse:tool_call:*` account setting is safe to delete.
+ * Only `released` records and expired `done`/`in_progress` records are prunable;
+ * `aborted_uncertain`, active entries, and malformed values are strictly preserved.
+ */
+export function isPrunableMuseToolCallSetting(raw: string, nowMs: number): boolean {
+  try {
+    const parsed = JSON.parse(raw) as { state?: unknown; expiresAt?: unknown };
+    if (!parsed || typeof parsed !== "object") return false;
+    if (parsed.state === "released") return true;
+    if (
+      (parsed.state === "done" || parsed.state === "in_progress") &&
+      typeof parsed.expiresAt === "number" &&
+      Number.isFinite(parsed.expiresAt) &&
+      parsed.expiresAt <= nowMs
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export class InMemoryWorkflowRepository implements WorkflowRepository {
   private readonly workflowRuns = new Map<string, PersistWorkflowRunSnapshotInput>();
   private readonly episodesBySeason = new Map<string, EpisodeState[]>();
@@ -766,6 +798,19 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       bucket.set(entry.key, entry.value);
     }
     return true;
+  }
+
+  async pruneExpiredMuseToolCallSettings(accountId: string, nowMs: number): Promise<number> {
+    const bucket = this.accountSettings.get(accountId);
+    if (!bucket) return 0;
+    let removed = 0;
+    for (const [key, value] of [...bucket.entries()]) {
+      if (key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) && isPrunableMuseToolCallSetting(value, nowMs)) {
+        bucket.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   async compareAndSetAccountSetting(

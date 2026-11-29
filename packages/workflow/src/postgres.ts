@@ -53,7 +53,9 @@ import {
   isQueueClaimableKind,
   isStaleActiveWorkflowRun,
   MUSE_THREAD_EPOCH_SETTING_KEY,
+  MUSE_TOOL_CALL_SETTING_PREFIX,
   MUSE_VALID_SQL_PREDICATE,
+  isPrunableMuseToolCallSetting,
   reservationRequiresTrackedSeason,
   titleBlockFilter,
   type PersistedWorkflowRunSnapshot,
@@ -1518,6 +1520,30 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       }
       throw err;
     }
+  }
+
+  async pruneExpiredMuseToolCallSettings(accountId: string, nowMs: number): Promise<number> {
+    await this.ensureSchema();
+    const escapedPrefix = MUSE_TOOL_CALL_SETTING_PREFIX.replace(/[\\%_]/g, "\\$&");
+    const res = await this.pool.query<{ key: string; value: string }>(
+      "SELECT key, value FROM account_settings WHERE account_id = $1 AND key LIKE $2 ESCAPE '\\'",
+      [accountId, `${escapedPrefix}%`],
+    );
+    let removed = 0;
+    for (const row of res.rows) {
+      if (
+        !row.key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) ||
+        !isPrunableMuseToolCallSetting(row.value, nowMs)
+      ) {
+        continue;
+      }
+      const del = await this.pool.query(
+        "DELETE FROM account_settings WHERE account_id = $1 AND key = $2 AND value = $3",
+        [accountId, row.key, row.value],
+      );
+      removed += Number(del.rowCount ?? 0);
+    }
+    return removed;
   }
 
   async compareAndSetAccountSetting(

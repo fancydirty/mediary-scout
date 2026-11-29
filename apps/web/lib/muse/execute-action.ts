@@ -54,8 +54,8 @@ interface CachedExecution {
 
 const StoredExecutionResultSchema = z.object({
   ok: z.boolean(),
-  status: z.string().min(1),
-  httpStatus: z.number().int().min(100).max(599),
+  status: z.string(),
+  httpStatus: z.number().finite(),
   message: z.string(),
   landedCount: z.number().int().nonnegative().optional(),
   deduplicated: z.boolean().optional(),
@@ -233,7 +233,12 @@ async function settleDurableToolCall(
             ? { state: "aborted_uncertain", result: outcome.result }
             : { state: "released" };
       const won = await repo.compareAndSetAccountSetting(accountId, key, raw, JSON.stringify(next));
-      if (won) return;
+      if (won) {
+        if (outcome.kind === "release" || outcome.kind === "done") {
+          await repo.pruneExpiredMuseToolCallSettings?.(accountId, now).catch(() => undefined);
+        }
+        return;
+      }
     }
   } catch {
     // best-effort settle; lease expires automatically if worker crashes

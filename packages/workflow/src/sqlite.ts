@@ -98,7 +98,9 @@ import {
   isQueueClaimableKind,
   isStaleActiveWorkflowRun,
   MUSE_THREAD_EPOCH_SETTING_KEY,
+  MUSE_TOOL_CALL_SETTING_PREFIX,
   MUSE_VALID_SQL_PREDICATE,
+  isPrunableMuseToolCallSetting,
   passesQueuedRunDriveFilter,
   recoverOrphanRunningRun,
   reservationRequiresTrackedSeason,
@@ -1627,6 +1629,34 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         writeStmt.run(accountId, entry.key, entry.value);
       }
       return true;
+    });
+    return tx.immediate();
+  }
+
+  async pruneExpiredMuseToolCallSettings(accountId: string, nowMs: number): Promise<number> {
+    const escapedPrefix = MUSE_TOOL_CALL_SETTING_PREFIX.replace(/[\\%_]/g, "\\$&");
+    const selectStmt = this.db.prepare(
+      "SELECT key, value FROM account_settings WHERE account_id = ? AND key LIKE ? ESCAPE '\\'",
+    );
+    const deleteStmt = this.db.prepare(
+      "DELETE FROM account_settings WHERE account_id = ? AND key = ? AND value = ?",
+    );
+    const tx = this.db.transaction(() => {
+      const rows = selectStmt.all(accountId, `${escapedPrefix}%`) as Array<{
+        key: string;
+        value: string;
+      }>;
+      let removed = 0;
+      for (const row of rows) {
+        if (
+          row.key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) &&
+          isPrunableMuseToolCallSetting(row.value, nowMs)
+        ) {
+          const info = deleteStmt.run(accountId, row.key, row.value);
+          removed += Number(info.changes ?? 0);
+        }
+      }
+      return removed;
     });
     return tx.immediate();
   }
