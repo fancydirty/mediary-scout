@@ -797,21 +797,23 @@ function safeSubtitleContentType(contentType: string): string {
   return ALLOWED_SUBTITLE_CONTENT_TYPES.has(normalized) ? normalized : "application/octet-stream";
 }
 
-function normalizeSubtitleTextBytes(bytes: Uint8Array, isText: boolean): Uint8Array {
-  if (!isText || bytes.byteLength < 2) {
-    return bytes;
+function detectUtf16Encoding(chunks: readonly Uint8Array[]): "utf-16le" | "utf-16be" | null {
+  let b0: number | undefined;
+  let b1: number | undefined;
+  for (const chunk of chunks) {
+    for (let i = 0; i < chunk.byteLength; i += 1) {
+      if (b0 === undefined) {
+        b0 = chunk[i];
+      } else {
+        b1 = chunk[i];
+        break;
+      }
+    }
+    if (b1 !== undefined) break;
   }
-  // Convert UTF-16LE / UTF-16BE (common in Windows subtitle packs) to clean UTF-8
-  // so every native Emby player parses the subtitle reliably.
-  if (bytes[0] === 0xff && bytes[1] === 0xfe) {
-    const decoded = new TextDecoder("utf-16le").decode(bytes);
-    return new TextEncoder().encode(decoded.replace(/^\uFEFF/, ""));
-  }
-  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
-    const decoded = new TextDecoder("utf-16be").decode(bytes);
-    return new TextEncoder().encode(decoded.replace(/^\uFEFF/, ""));
-  }
-  return bytes;
+  if (b0 === 0xff && b1 === 0xfe) return "utf-16le";
+  if (b0 === 0xfe && b1 === 0xff) return "utf-16be";
+  return null;
 }
 
 /**
@@ -1026,23 +1028,40 @@ export async function streamProxiedSubtitle(input: {
     return new Response(null, { status: 200, headers: outHeaders });
   }
 
+  // Zero-buffering bounded subtitle streaming: peek only enough leading bytes (<= 2)
+  // to detect UTF-16LE/BE BOM on text subtitles, then stream straight to the client
+  // with O(1) memory and zero redundant buffer copies.
   const reader = upstream.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let readTimer: ReturnType<typeof setTimeout> | null = null;
-  const remainingReadMs = Math.max(1_000, deadlineMs - Date.now());
+  const initialChunks: Uint8Array[] = [];
+  let totalRead = 0;
+  let initialDone = false;
+  let readTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    controller.abort(new Error("Upstream subtitle body read timed out"));
+  }, Math.max(1_000, deadlineMs - Date.now()));
+
+  const stopReadTimer = () => {
+    if (readTimer !== null) {
+      clearTimeout(readTimer);
+      readTimer = null;
+    }
+  };
+
   try {
-    readTimer = setTimeout(() => {
-      controller.abort(new Error("Upstream subtitle body read timed out"));
-    }, remainingReadMs);
-    while (true) {
+    const minPeekBytes = input.isText ? 2 : 1;
+    while (totalRead < minPeekBytes) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        initialDone = true;
+        break;
+      }
       if (!value || value.byteLength === 0) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
+      totalRead += value.byteLength;
+      if (totalRead > maxBytes) {
+        stopReadTimer();
         await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
         controller.abort();
+        cleanup();
         outHeaders.set("Cache-Control", "no-store");
         outHeaders.set("Content-Type", "text/plain; charset=utf-8");
         return new Response("External subtitle exceeds maximum allowed size", {
@@ -1050,25 +1069,118 @@ export async function streamProxiedSubtitle(input: {
           headers: outHeaders,
         });
       }
-      chunks.push(value);
+      initialChunks.push(value);
     }
-  } finally {
-    if (readTimer !== null) clearTimeout(readTimer);
+  } catch (error) {
+    stopReadTimer();
+    await reader.cancel(error).catch(() => undefined);
     reader.releaseLock();
+    controller.abort(error);
     cleanup();
+    throw error;
   }
 
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
+  const utf16Encoding = input.isText ? detectUtf16Encoding(initialChunks) : null;
+  if (!utf16Encoding && declaredLen !== null) {
+    outHeaders.set("Content-Length", String(declaredLen));
   }
-  const finalBytes = normalizeSubtitleTextBytes(merged, input.isText);
-  outHeaders.set("Content-Length", String(finalBytes.byteLength));
-  const responseBody = new Uint8Array(finalBytes.byteLength);
-  responseBody.set(finalBytes);
-  return new Response(responseBody, {
+
+  const decoder = utf16Encoding ? new TextDecoder(utf16Encoding) : null;
+  const encoder = utf16Encoding ? new TextEncoder() : null;
+  let strippedBom = false;
+
+  const transformChunk = (chunk: Uint8Array, flush: boolean): Uint8Array => {
+    if (!decoder || !encoder) return chunk;
+    let text = decoder.decode(chunk, { stream: !flush });
+    if (!strippedBom) {
+      strippedBom = true;
+      text = text.replace(/^\uFEFF/, "");
+    }
+    return text.length > 0 ? encoder.encode(text) : new Uint8Array(0);
+  };
+
+  let pendingIndex = 0;
+  let released = false;
+  const finishStream = () => {
+    if (released) return;
+    released = true;
+    stopReadTimer();
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore if already released
+    }
+    cleanup();
+  };
+
+  const bodyStream = new ReadableStream<Uint8Array>({
+    async pull(streamController) {
+      try {
+        while (pendingIndex < initialChunks.length) {
+          const chunk = initialChunks[pendingIndex]!;
+          pendingIndex += 1;
+          const out = transformChunk(chunk, false);
+          if (out.byteLength > 0) {
+            streamController.enqueue(out);
+            return;
+          }
+        }
+        if (initialDone) {
+          if (decoder && encoder) {
+            const tail = transformChunk(new Uint8Array(0), true);
+            if (tail.byteLength > 0) {
+              streamController.enqueue(tail);
+            }
+          }
+          finishStream();
+          streamController.close();
+          return;
+        }
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            initialDone = true;
+            if (decoder && encoder) {
+              const tail = transformChunk(new Uint8Array(0), true);
+              if (tail.byteLength > 0) {
+                streamController.enqueue(tail);
+              }
+            }
+            finishStream();
+            streamController.close();
+            return;
+          }
+          if (!value || value.byteLength === 0) continue;
+          totalRead += value.byteLength;
+          if (totalRead > maxBytes) {
+            const err = new Error("External subtitle exceeds maximum allowed size");
+            controller.abort(err);
+            await reader.cancel(err).catch(() => undefined);
+            finishStream();
+            streamController.error(err);
+            return;
+          }
+          const out = transformChunk(value, false);
+          if (out.byteLength > 0) {
+            streamController.enqueue(out);
+            return;
+          }
+        }
+      } catch (error) {
+        controller.abort(error);
+        await reader.cancel(error).catch(() => undefined);
+        finishStream();
+        streamController.error(error);
+      }
+    },
+    async cancel(reason) {
+      controller.abort(reason);
+      await reader.cancel(reason).catch(() => undefined);
+      finishStream();
+    },
+  });
+
+  return new Response(bodyStream, {
     status: 200,
     headers: outHeaders,
   });

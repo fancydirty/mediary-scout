@@ -65,6 +65,11 @@ describe("parseSubtitleMetadata", () => {
       language: "eng",
       title: "English",
     });
+    // Explicit trailing tag `.fr` wins over English words in the movie title
+    expect(parseSubtitleMetadata("The English Patient.fr.srt")).toMatchObject({
+      language: "fre",
+      title: "Français",
+    });
   });
 });
 
@@ -185,6 +190,23 @@ describe("discoverCopyDirectoryMetadata", () => {
     });
     expect(edgeMeta.container).toBe("mkv");
     expect(edgeMeta.subtitles.map((s) => s.fileId)).toEqual(["sub_sp_ok"]);
+
+    // Competing prefix stems in a shared movie folder: `Alien Covenant.en.srt` belongs to
+    // `Alien Covenant.mkv`, NOT `Alien.mkv`.
+    const alienTree: PackageTreeFile[] = [
+      { path: "Alien.mkv", providerFileId: "vid_alien", sizeBytes: 10_000_000_000 },
+      { path: "Alien Covenant.mkv", providerFileId: "vid_covenant", sizeBytes: 12_000_000_000 },
+      { path: "Alien.zh-Hans.srt", providerFileId: "sub_alien", sizeBytes: 40_000 },
+      { path: "Alien Covenant.en.srt", providerFileId: "sub_covenant", sizeBytes: 42_000 },
+    ];
+    expect(
+      discoverCopyDirectoryMetadata({ tree: alienTree, videoFileId: "vid_alien", kind: "movie" })
+        .subtitles.map((s) => s.fileId),
+    ).toEqual(["sub_alien"]);
+    expect(
+      discoverCopyDirectoryMetadata({ tree: alienTree, videoFileId: "vid_covenant", kind: "movie" })
+        .subtitles.map((s) => s.fileId),
+    ).toEqual(["sub_covenant"]);
   });
 });
 
@@ -266,6 +288,25 @@ describe("DriveDirectoryTreeCache", () => {
       { path: "late.mkv", providerFileId: "f_late", sizeBytes: 1 },
     ]);
     expect(slowLoader).toHaveBeenCalledTimes(1);
+
+    // Hard inFlight ceiling + maxInFlight cap prevent permanently pending loaders from leaking
+    const boundedCache = new DriveDirectoryTreeCache({
+      timeoutMs: 10,
+      inFlightTimeoutMs: 25,
+      negativeTtlMs: 10,
+      maxInFlight: 1,
+    });
+    const stuckLoader = vi.fn(() => new Promise<PackageTreeFile[]>(() => undefined));
+    const overflowLoader = vi.fn(async () => [{ path: "x.mkv", providerFileId: "fx", sizeBytes: 1 }]);
+    const p1 = boundedCache.getOrList("s1", "d_stuck", stuckLoader);
+    // While d_stuck occupies the 1 in-flight slot, a distinct cold directory sheds load cleanly
+    expect(await boundedCache.getOrList("s1", "d_overflow", overflowLoader)).toBeNull();
+    expect(overflowLoader).toHaveBeenCalledTimes(0);
+    expect(await p1).toBeNull();
+    // After inFlightTimeoutMs elapses, the stuck slot is reclaimed and d_overflow runs normally
+    await new Promise((r) => setTimeout(r, 35));
+    expect(await boundedCache.getOrList("s1", "d_overflow", overflowLoader)).toHaveLength(1);
+    expect(overflowLoader).toHaveBeenCalledTimes(1);
   });
 });
 
