@@ -637,5 +637,27 @@ describe("streamProxiedSubtitle", () => {
     });
     expect(unsafeMimeRes.status).toBe(200);
     expect(unsafeMimeRes.headers.get("content-type")).toBe("application/octet-stream");
+
+    // 6. Rejects/errors when upstream truncates before declared Content-Length
+    const truncatedStream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("1\n"));
+        c.enqueue(new TextEncoder().encode("short"));
+        c.close();
+      },
+    });
+    const truncatedRes = await streamProxiedSubtitle({
+      method: "GET",
+      link: { url: "https://cdn.example/trunc.srt", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f6",
+      fileName: "trunc.srt",
+      isText: true,
+      contentType: "text/plain; charset=utf-8",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async () => new Response(truncatedStream, { status: 200, headers: { "Content-Length": "100" } })),
+    });
+    await expect(truncatedRes.text()).rejects.toThrow(/truncated/);
   });
 });

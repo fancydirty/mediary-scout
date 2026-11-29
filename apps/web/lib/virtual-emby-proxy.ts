@@ -1033,8 +1033,8 @@ export async function streamProxiedSubtitle(input: {
   //     cloud CDNs including large `.sup` PGS subtitles), stream zero-buffering with O(1)
   //     memory while rejecting any response that overflows its declared length.
   //  2. When upstream omits `Content-Length` (chunked transfer), read into a single
-  //     tightly bounded buffer (<= min(maxBytes, 4 MiB)) BEFORE sending HTTP 200 so an
-  //     oversized stream always returns a clean HTTP 502 instead of a truncated HTTP 200.
+  //     bounded buffer (<= maxBytes) BEFORE sending HTTP 200 so an oversized stream
+  //     always returns a clean HTTP 502 instead of a truncated HTTP 200.
   const reader = upstream.body.getReader();
   let readTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
     controller.abort(new Error("Upstream subtitle body read timed out"));
@@ -1048,7 +1048,6 @@ export async function streamProxiedSubtitle(input: {
   };
 
   if (declaredLen === null) {
-    const unknownLenCap = Math.min(maxBytes, 4 * 1024 * 1024);
     const chunks: Uint8Array[] = [];
     let total = 0;
     try {
@@ -1057,7 +1056,7 @@ export async function streamProxiedSubtitle(input: {
         if (done) break;
         if (!value || value.byteLength === 0) continue;
         total += value.byteLength;
-        if (total > unknownLenCap) {
+        if (total > maxBytes) {
           stopReadTimer();
           await reader.cancel().catch(() => undefined);
           controller.abort();
@@ -1146,6 +1145,19 @@ export async function streamProxiedSubtitle(input: {
     throw error;
   }
 
+  if (initialDone && totalRead < declaredLen) {
+    stopReadTimer();
+    reader.releaseLock();
+    controller.abort();
+    cleanup();
+    outHeaders.set("Cache-Control", "no-store");
+    outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+    return new Response("Upstream subtitle truncated before Content-Length end", {
+      status: 502,
+      headers: outHeaders,
+    });
+  }
+
   const utf16Encoding = input.isText ? detectUtf16Encoding(initialChunks) : null;
   if (!utf16Encoding) {
     outHeaders.set("Content-Length", String(declaredLen));
@@ -1206,6 +1218,13 @@ export async function streamProxiedSubtitle(input: {
           const { done, value } = await reader.read();
           if (done) {
             initialDone = true;
+            if (totalRead !== declaredLen) {
+              const err = new Error("Upstream subtitle truncated before Content-Length end");
+              controller.abort(err);
+              finishStream();
+              streamController.error(err);
+              return;
+            }
             if (decoder && encoder) {
               const tail = transformChunk(new Uint8Array(0), true);
               if (tail.byteLength > 0) {
