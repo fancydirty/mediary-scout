@@ -65,10 +65,24 @@ describe("parseSubtitleMetadata", () => {
       language: "eng",
       title: "English",
     });
-    // Explicit trailing tag `.fr` wins over English words in the movie title
+    // Explicit trailing tag `.fr` wins over English words in both space- and dot-separated titles
     expect(parseSubtitleMetadata("The English Patient.fr.srt")).toMatchObject({
       language: "fre",
       title: "Français",
+    });
+    expect(parseSubtitleMetadata("The.English.Patient.fr.srt")).toMatchObject({
+      language: "fre",
+      title: "Français",
+    });
+    // Standalone language-only filename and SDH accessibility tag
+    expect(parseSubtitleMetadata("en.srt")).toMatchObject({
+      language: "eng",
+      title: "English",
+    });
+    expect(parseSubtitleMetadata("Movie.en.SDH.srt")).toMatchObject({
+      language: "eng",
+      title: "English",
+      isHearingImpaired: true,
     });
   });
 });
@@ -191,13 +205,14 @@ describe("discoverCopyDirectoryMetadata", () => {
     expect(edgeMeta.container).toBe("mkv");
     expect(edgeMeta.subtitles.map((s) => s.fileId)).toEqual(["sub_sp_ok"]);
 
-    // Competing prefix stems in a shared movie folder: `Alien Covenant.en.srt` belongs to
-    // `Alien Covenant.mkv`, NOT `Alien.mkv`.
+    // Competing prefix stems, extensionless `ass` files, `.mpg` siblings, and episode cut ownership
     const alienTree: PackageTreeFile[] = [
       { path: "Alien.mkv", providerFileId: "vid_alien", sizeBytes: 10_000_000_000 },
       { path: "Alien Covenant.mkv", providerFileId: "vid_covenant", sizeBytes: 12_000_000_000 },
+      { path: "Other.mpg", providerFileId: "vid_mpg", sizeBytes: 5_000_000_000 },
       { path: "Alien.zh-Hans.srt", providerFileId: "sub_alien", sizeBytes: 40_000 },
       { path: "Alien Covenant.en.srt", providerFileId: "sub_covenant", sizeBytes: 42_000 },
+      { path: "ass", providerFileId: "file_no_ext_ass", sizeBytes: 100 },
     ];
     expect(
       discoverCopyDirectoryMetadata({ tree: alienTree, videoFileId: "vid_alien", kind: "movie" })
@@ -207,6 +222,31 @@ describe("discoverCopyDirectoryMetadata", () => {
       discoverCopyDirectoryMetadata({ tree: alienTree, videoFileId: "vid_covenant", kind: "movie" })
         .subtitles.map((s) => s.fileId),
     ).toEqual(["sub_covenant"]);
+
+    // Same-episode alternate cut: `Show.S01E01.DirectorsCut.en.srt` must NOT fall back to `Show.S01E01.mkv`
+    const cutTree: PackageTreeFile[] = [
+      { path: "Show.S01E01.mkv", providerFileId: "vid_ep_std", sizeBytes: 1_000_000_000 },
+      { path: "Show.S01E01.DirectorsCut.mkv", providerFileId: "vid_ep_dc", sizeBytes: 1_200_000_000 },
+      { path: "Show.S01E01.DirectorsCut.en.srt", providerFileId: "sub_ep_dc", sizeBytes: 40_000 },
+    ];
+    expect(
+      discoverCopyDirectoryMetadata({
+        tree: cutTree,
+        videoFileId: "vid_ep_std",
+        kind: "episode",
+        seasonNumber: 1,
+        episodeCode: "S01E01",
+      }).subtitles,
+    ).toEqual([]);
+    expect(
+      discoverCopyDirectoryMetadata({
+        tree: cutTree,
+        videoFileId: "vid_ep_dc",
+        kind: "episode",
+        seasonNumber: 1,
+        episodeCode: "S01E01",
+      }).subtitles.map((s) => s.fileId),
+    ).toEqual(["sub_ep_dc"]);
   });
 });
 
@@ -669,7 +709,9 @@ describe("Virtual Emby external subtitle endpoints", () => {
     );
     expect(remote115Sub.kind).toBe("subtitle-proxy");
 
-    // 6. Missing subtitle on drive returns 404; failing listDirectoryTree never breaks PlaybackInfo
+    // 6. Missing subtitle on drive returns 404; tree timeout/null returns 503;
+    //    unsupported format/offset returns 406/400; provider errors never leak internals;
+    //    failing listDirectoryTree never breaks PlaybackInfo.
     const deletedSub = await handleVirtualEmbyRequest(
       makeReq("GET", `/Videos/ep_an_154494_1_1/${msId115}/Subtitles/1/0/Stream.ass`, { token }),
       {
@@ -680,6 +722,38 @@ describe("Virtual Emby external subtitle endpoints", () => {
       },
     );
     expect(deletedSub.kind === "json" && deletedSub.status).toBe(404);
+
+    const nullTreeSub = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/ep_an_154494_1_1/${msId115}/Subtitles/1/0/Stream.ass`, { token }),
+      { ...ctx, listDirectoryTree: async () => null },
+    );
+    expect(nullTreeSub.kind === "json" && nullTreeSub.status).toBe(503);
+
+    const wrongFmtSub = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/ep_an_154494_1_1/${msId115}/Subtitles/1/0/Stream.vtt`, { token }),
+      ctx,
+    );
+    expect(wrongFmtSub.kind === "json" && wrongFmtSub.status).toBe(406);
+
+    const nonZeroOffsetSub = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/ep_an_154494_1_1/${msId115}/Subtitles/1/5000000/Stream.ass`, { token }),
+      ctx,
+    );
+    expect(nonZeroOffsetSub.kind === "json" && nonZeroOffsetSub.status).toBe(400);
+
+    const leakyErrSub = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/ep_an_154494_1_1/${msId115}/Subtitles/1/0/Stream.ass`, { token }),
+      {
+        ...ctx,
+        resolveDownloadLink: async () => {
+          throw new Error("https://secret-signed.cdn.example/token=xyz");
+        },
+      },
+    );
+    expect(leakyErrSub.kind === "json" && leakyErrSub.status).toBe(502);
+    if (leakyErrSub.kind === "json") {
+      expect(JSON.stringify(leakyErrSub.body)).not.toContain("secret-signed");
+    }
 
     const brokenTreePb = await handleVirtualEmbyRequest(
       makeReq("POST", "/Items/ep_an_154494_1_1/PlaybackInfo", { token }),

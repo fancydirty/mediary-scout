@@ -48,12 +48,16 @@ const VIDEO_CONTAINER_BY_EXT = new Map<string, string>([
   ["flv", "flv"],
   ["wmv", "wmv"],
   ["rmvb", "rmvb"],
+  ["mpg", "mpeg"],
+  ["mpeg", "mpeg"],
 ]);
 
 const EXTRA_OR_TRAILER_SEGMENT_RE =
   /(?:^|[\s._\-[\]()])(?:trailer|teaser|sample|featurette|behind[\s._-]*the[\s._-]*scenes|making[\s._-]*of|deleted[\s._-]*scenes?|bonus|extras?|specials?|preview|promo|ncop|nced|pv\d*|cm\d*|ova\d*|oad\d*)(?:$|[\s._\-[\]()])|(?:预告片?|花絮|片花|特辑|特典|幕后|删减片段|彩蛋)/i;
 
 const SUBTITLE_SUBDIR_NAME_RE = /^(?:subs?|subtitles?|字幕)$/i;
+
+const MODIFIER_TAG_RE = /^(?:forced|force|default|sdh|hi|cc|hearing[-_]?impaired|track\d*|v\d+|强制)$/i;
 
 export interface DiscoveredExternalSubtitle {
   /** Deterministic 1-based Emby MediaStream Index. */
@@ -71,6 +75,7 @@ export interface DiscoveredExternalSubtitle {
   displayTitle: string;
   isDefault: boolean;
   isForced: boolean;
+  isHearingImpaired: boolean;
 }
 
 export interface CopyDirectoryMetadata {
@@ -143,150 +148,188 @@ interface ParsedSubtitleLang {
   title: string;
   rank: number;
   isForced: boolean;
+  isHearingImpaired: boolean;
+}
+
+type LangMatch = { language: string; title: string; rank: number };
+
+function normalizeRegionTags(text: string): string {
+  return text
+    .replace(/(^|[\s._\-[\]()&+/])(?:en|eng)[-_](?:gb|uk|us|au|ca|nz|ie)(?=$|[\s._\-[\]()&+/])/gi, "$1eng")
+    .replace(/(^|[\s._\-[\]()&+/])(?:zh|chi|zho)[-_](?:hans|cn|sg)(?=$|[\s._\-[\]()&+/])/gi, "$1zh_hans")
+    .replace(/(^|[\s._\-[\]()&+/])(?:zh|chi|zho)[-_](?:hant|tw|hk|mo)(?=$|[\s._\-[\]()&+/])/gi, "$1zh_hant")
+    .replace(/(^|[\s._\-[\]()&+/])(?:ja|jpn)[-_]jp(?=$|[\s._\-[\]()&+/])/gi, "$1jpn")
+    .replace(/(^|[\s._\-[\]()&+/])(?:ko|kor)[-_]kr(?=$|[\s._\-[\]()&+/])/gi, "$1kor");
+}
+
+function matchTagZoneLanguage(zone: string): LangMatch | null {
+  const norm = normalizeRegionTags(zone).trim();
+  if (!norm) return null;
+  const token = (pattern: string) =>
+    new RegExp(`(?:^|[\\s._\\-[\\]()&+/])${pattern}(?:$|[\\s._\\-[\\]()&+/])`, "i");
+  const has = (re: RegExp) => re.test(norm);
+
+  if (
+    /简英|英简|chs[\s._&+-]*eng?|eng?[\s._&+-]*chs|sc[\s._&+-]*en|en[\s._&+-]*sc|zh_hans[\s._&+-]*eng?/i.test(
+      norm,
+    ) ||
+    (has(token("(?:chs|zh_hans|sc|gb)")) && has(token("(?:eng|en)")))
+  ) {
+    return { language: "chi", title: "简英双语", rank: 0 };
+  }
+  if (
+    /简日|日简|jpsc|scjp|chs[\s._&+-]*jpn?|jpn?[\s._&+-]*chs|sc[\s._&+-]*jp|jp[\s._&+-]*sc/i.test(norm) ||
+    (has(token("(?:chs|zh_hans|sc|gb)")) && has(token("(?:jpn|ja|jp)")))
+  ) {
+    return { language: "chi", title: "简日双语", rank: 1 };
+  }
+  if (/中英|英中|双语|雙語|bilingual/i.test(norm)) {
+    return { language: "chi", title: "中英双语", rank: 2 };
+  }
+  if (
+    /繁英|英繁|cht[\s._&+-]*eng?|eng?[\s._&+-]*cht|tc[\s._&+-]*en|en[\s._&+-]*tc|zh_hant[\s._&+-]*eng?/i.test(
+      norm,
+    ) ||
+    (has(token("(?:cht|zh_hant|tc|big5)")) && has(token("(?:eng|en)")))
+  ) {
+    return { language: "chi", title: "繁英双语", rank: 4 };
+  }
+  if (
+    /繁日|日繁|jptc|tcjp|cht[\s._&+-]*jpn?|jpn?[\s._&+-]*cht|tc[\s._&+-]*jp|jp[\s._&+-]*tc/i.test(norm) ||
+    (has(token("(?:cht|zh_hant|tc|big5)")) && has(token("(?:jpn|ja|jp)")))
+  ) {
+    return { language: "chi", title: "繁日双语", rank: 5 };
+  }
+  if (/简中|简体|中文简体|zh_hans/i.test(norm) || has(token("(?:chs|sc|gb)"))) {
+    return { language: "chi", title: "简体中文", rank: 3 };
+  }
+  if (/繁中|繁体|繁體|中文繁体|中文繁體|zh_hant|big5/i.test(norm) || has(token("(?:cht|tc|tw|hk)"))) {
+    return { language: "chi", title: "繁体中文", rank: 6 };
+  }
+  if (/中文|中字|国语|國語|汉语|漢語|chinese/i.test(norm) || has(token("(?:zh|chi|zho|cn)"))) {
+    return { language: "chi", title: "中文", rank: 7 };
+  }
+  if (/英文|英语|english/i.test(norm) || has(token("(?:eng|en)"))) {
+    return { language: "eng", title: "English", rank: 10 };
+  }
+  if (/日文|日语|日語|japanese/i.test(norm) || has(token("(?:jpn|ja|jp)"))) {
+    return { language: "jpn", title: "日本語", rank: 11 };
+  }
+  if (/韩文|韩语|韓語|korean/i.test(norm) || has(token("(?:kor|ko|kr)"))) {
+    return { language: "kor", title: "한국어", rank: 12 };
+  }
+  if (has(token("(?:fre|fra|fr|french)"))) {
+    return { language: "fre", title: "Français", rank: 13 };
+  }
+  if (has(token("(?:ger|deu|de|german)"))) {
+    return { language: "ger", title: "Deutsch", rank: 14 };
+  }
+  if (has(token("(?:spa|es|spanish)"))) {
+    return { language: "spa", title: "Español", rank: 15 };
+  }
+  if (has(token("(?:rus|ru|russian)"))) {
+    return { language: "rus", title: "Русский", rank: 16 };
+  }
+  return null;
 }
 
 /**
  * Extract trailing & bracketed language/script hints from a subtitle filename
- * without false-matching common words in movie/show titles or BCP-47 region subtags
- * (e.g. `en-GB` must parse as British English, NOT `en` + `gb` Simplified Chinese).
+ * right-to-left so explicit final tags (e.g. `The.English.Patient.fr.srt`, `Subs/en.srt`,
+ * `Movie.en-GB.srt`, `Movie.en.SDH.srt`) always win over title words.
  */
 export function parseSubtitleMetadata(fileName: string): ParsedSubtitleLang {
-  const stem = stripExtension(baseNameOf(fileName));
+  const stem = stripExtension(baseNameOf(fileName)).trim();
   const lower = stem.toLowerCase();
   const isForced = /(?:^|[\s._\-[\]()])(?:forced|force|强制)(?:$|[\s._\-[\]()])/i.test(lower);
+  const isHearingImpaired = /(?:^|[\s._\-[\]()])(?:sdh|cc|hearing[-_]?impaired)(?:$|[\s._\-[\]()])/i.test(lower);
 
-  // Collect trailing dot-separated tags AFTER the title stem (e.g. ".zh-Hans", ".chs.eng", ".en-GB"),
-  // trailing underscore/dash tag (e.g. "_chs", "-eng"), plus bracketed tags (e.g. "[CHS]", "[SC]").
-  // Restricting 2-letter codes (`sc`, `tc`, `en`, `ja`, `gb`) to these tag zones prevents
-  // false-matching short words in movie/show titles (like "EN.2024.srt" or "GB.srt").
-  const dotParts = lower.split(".");
-  const trailingDotTags = dotParts.length > 1 ? dotParts.slice(1).slice(-3).join(".") : "";
-  const trailingSepMatch = /(?:[_-])([a-z0-9&+-]{2,16})$/i.exec(dotParts[0] ?? "");
-  const trailingSepTag = trailingSepMatch?.[1] ?? "";
-  const bracketMatches = [...lower.matchAll(/[\[({（【]([^\]})）】]{1,24})[\]})）】]/g)]
-    .map((m) => m[1]!.trim())
-    .join(" ");
-  const rawTagZone = `${trailingDotTags} ${trailingSepTag} ${bracketMatches}`.trim();
+  const finish = (match: LangMatch | null): ParsedSubtitleLang =>
+    match
+      ? { ...match, isForced, isHearingImpaired }
+      : { language: "und", title: "外挂字幕", rank: 20, isForced, isHearingImpaired };
 
-  // Normalize region-qualified BCP-47 tags as atomic tokens BEFORE independent token matching
-  // so `en-gb` becomes `eng` (never triggering `gb` = GB2312 Simplified Chinese) and `zh-cn`/`zh-tw`
-  // stay intact as single units.
-  const normalizeRegionTags = (text: string): string =>
-    text
-      .replace(/(^|[\s._\-[\]()&+/])(?:en|eng)[-_](?:gb|uk|us|au|ca|nz|ie)(?=$|[\s._\-[\]()&+/])/gi, "$1eng")
-      .replace(/(^|[\s._\-[\]()&+/])(?:zh|chi|zho)[-_](?:hans|cn|sg)(?=$|[\s._\-[\]()&+/])/gi, "$1zh_hans")
-      .replace(/(^|[\s._\-[\]()&+/])(?:zh|chi|zho)[-_](?:hant|tw|hk|mo)(?=$|[\s._\-[\]()&+/])/gi, "$1zh_hant")
-      .replace(/(^|[\s._\-[\]()&+/])(?:ja|jpn)[-_]jp(?=$|[\s._\-[\]()&+/])/gi, "$1jpn")
-      .replace(/(^|[\s._\-[\]()&+/])(?:ko|kor)[-_]kr(?=$|[\s._\-[\]()&+/])/gi, "$1kor");
+  // 1. Standalone language-only stem (e.g. `Subs/en.srt`, `Subs/zh-Hans.ass`, `Subs/chs.srt`)
+  const dotParts = lower.split(".").filter((p) => p.length > 0);
+  if (dotParts.length === 1 && !/[\s[\]()]/.test(lower)) {
+    const whole = matchTagZoneLanguage(lower);
+    if (whole) return finish(whole);
+  }
 
+  // 2. Trailing dot-separated tags walked right-to-left (skipping modifier tags like `.forced`/`.sdh`).
+  //    We inspect ONLY the consecutive language/modifier suffix at the end of the filename so
+  //    title words like `The.English.Patient.fr.srt` never override `.fr`.
+  if (dotParts.length > 1) {
+    const trailingLangTokens: string[] = [];
+    for (let i = dotParts.length - 1; i >= 1; i -= 1) {
+      const seg = dotParts[i]!;
+      if (MODIFIER_TAG_RE.test(seg)) continue;
+      if (matchTagZoneLanguage(seg)) {
+        trailingLangTokens.unshift(seg);
+        if (trailingLangTokens.length >= 2) break;
+      } else {
+        break;
+      }
+    }
+    if (trailingLangTokens.length > 0) {
+      const joined = matchTagZoneLanguage(trailingLangTokens.join("."));
+      if (joined) return finish(joined);
+    }
+  }
+
+  // 3. Trailing `_tag` / `-tag` right before extension (e.g. `Movie_chs.srt`, `Movie-en-GB.srt`)
+  const lastDotSegment = dotParts[dotParts.length - 1] ?? lower;
+  const sepMatch = /(?:[_-])((?:[a-z]{2,4}[-_][a-z]{2,4})|[a-z0-9&+]{2,12})$/i.exec(lastDotSegment);
+  if (sepMatch?.[1] && !MODIFIER_TAG_RE.test(sepMatch[1])) {
+    const matched = matchTagZoneLanguage(sepMatch[1]);
+    if (matched) return finish(matched);
+  }
+
+  // 4. Bracketed tags walked right-to-left (e.g. `[Nekomoe][Show][01][CHS]`, `(简日)`)
+  const brackets = [...lower.matchAll(/[\[({（【]([^\]})）】]{1,24})[\]})）】]/g)].map((m) => m[1]!.trim());
+  for (let i = brackets.length - 1; i >= 0; i -= 1) {
+    const matched = matchTagZoneLanguage(brackets[i]!);
+    if (matched) return finish(matched);
+  }
+
+  // 5. Full-stem fallback for unambiguous CJK/fansub descriptors (never matching
+  //    bare English/foreign words like "English" or "French" that appear in film titles).
   const normLower = normalizeRegionTags(lower);
-  const tagZone = normalizeRegionTags(rawTagZone);
-
-  const has = (re: RegExp, target = tagZone) => re.test(target);
-  const token = (pattern: string) =>
-    new RegExp(`(?:^|[\\s._\\-[\\]()&+/])${pattern}(?:$|[\\s._\\-[\\]()&+/])`, "i");
-
-  // Phase 1: Explicit tag zone ONLY (trailing dot/sep tags & bracketed tags) so movie titles
-  // like "The English Patient.fr.srt" resolve their explicit `.fr` tag before title words.
-  if (
-    /简英|英简|chs[\s._&+-]*eng?|eng?[\s._&+-]*chs|sc[\s._&+-]*en|en[\s._&+-]*sc|zh_hans[\s._&+-]*eng?/i.test(
-      tagZone,
-    ) ||
-    (has(token("(?:chs|zh_hans|sc|gb)")) && has(token("(?:eng|en)")))
-  ) {
-    return { language: "chi", title: "简英双语", rank: 0, isForced };
-  }
-  if (
-    /简日|日简|jpsc|scjp|chs[\s._&+-]*jpn?|jpn?[\s._&+-]*chs|sc[\s._&+-]*jp|jp[\s._&+-]*sc/i.test(tagZone) ||
-    (has(token("(?:chs|zh_hans|sc|gb)")) && has(token("(?:jpn|ja|jp)")))
-  ) {
-    return { language: "chi", title: "简日双语", rank: 1, isForced };
-  }
-  if (/中英|英中|双语|雙語|bilingual/i.test(tagZone)) {
-    return { language: "chi", title: "中英双语", rank: 2, isForced };
-  }
-  if (
-    /繁英|英繁|cht[\s._&+-]*eng?|eng?[\s._&+-]*cht|tc[\s._&+-]*en|en[\s._&+-]*tc|zh_hant[\s._&+-]*eng?/i.test(
-      tagZone,
-    ) ||
-    (has(token("(?:cht|zh_hant|tc|big5)")) && has(token("(?:eng|en)")))
-  ) {
-    return { language: "chi", title: "繁英双语", rank: 4, isForced };
-  }
-  if (
-    /繁日|日繁|jptc|tcjp|cht[\s._&+-]*jpn?|jpn?[\s._&+-]*cht|tc[\s._&+-]*jp|jp[\s._&+-]*tc/i.test(tagZone) ||
-    (has(token("(?:cht|zh_hant|tc|big5)")) && has(token("(?:jpn|ja|jp)")))
-  ) {
-    return { language: "chi", title: "繁日双语", rank: 5, isForced };
-  }
-  if (/简中|简体|中文简体|zh_hans/i.test(tagZone) || has(token("(?:chs|sc|gb)"))) {
-    return { language: "chi", title: "简体中文", rank: 3, isForced };
-  }
-  if (/繁中|繁体|繁體|中文繁体|中文繁體|zh_hant|big5/i.test(tagZone) || has(token("(?:cht|tc|tw|hk)"))) {
-    return { language: "chi", title: "繁体中文", rank: 6, isForced };
-  }
-  if (/中文|中字|国语|國語|汉语|漢語|chinese/i.test(tagZone) || has(token("(?:zh|chi|zho|cn)"))) {
-    return { language: "chi", title: "中文", rank: 7, isForced };
-  }
-  if (/英文|英语|english/i.test(tagZone) || has(token("(?:eng|en)"))) {
-    return { language: "eng", title: "English", rank: 10, isForced };
-  }
-  if (/日文|日语|日語|japanese/i.test(tagZone) || has(token("(?:jpn|ja|jp)"))) {
-    return { language: "jpn", title: "日本語", rank: 11, isForced };
-  }
-  if (/韩文|韩语|韓語|korean/i.test(tagZone) || has(token("(?:kor|ko|kr)"))) {
-    return { language: "kor", title: "한국어", rank: 12, isForced };
-  }
-  if (has(token("(?:fre|fra|fr|french)"))) {
-    return { language: "fre", title: "Français", rank: 13, isForced };
-  }
-  if (has(token("(?:ger|deu|de|german)"))) {
-    return { language: "ger", title: "Deutsch", rank: 14, isForced };
-  }
-  if (has(token("(?:spa|es|spanish)"))) {
-    return { language: "spa", title: "Español", rank: 15, isForced };
-  }
-  if (has(token("(?:rus|ru|russian)"))) {
-    return { language: "rus", title: "Русский", rank: 16, isForced };
-  }
-
-  // Phase 2: Full-stem fallback for unambiguous CJK/fansub descriptors (never matching
-  // bare English/foreign words like "English" or "French" that appear in film titles).
   if (/简英|英简|chs[\s._&+-]*eng?|eng?[\s._&+-]*chs|zh_hans[\s._&+-]*eng?/i.test(normLower)) {
-    return { language: "chi", title: "简英双语", rank: 0, isForced };
+    return finish({ language: "chi", title: "简英双语", rank: 0 });
   }
   if (/简日|日简|jpsc|scjp|chs[\s._&+-]*jpn?|jpn?[\s._&+-]*chs/i.test(normLower)) {
-    return { language: "chi", title: "简日双语", rank: 1, isForced };
+    return finish({ language: "chi", title: "简日双语", rank: 1 });
   }
   if (/中英|英中|双语|雙語/i.test(normLower)) {
-    return { language: "chi", title: "中英双语", rank: 2, isForced };
+    return finish({ language: "chi", title: "中英双语", rank: 2 });
   }
   if (/繁英|英繁|cht[\s._&+-]*eng?|eng?[\s._&+-]*cht|zh_hant[\s._&+-]*eng?/i.test(normLower)) {
-    return { language: "chi", title: "繁英双语", rank: 4, isForced };
+    return finish({ language: "chi", title: "繁英双语", rank: 4 });
   }
   if (/繁日|日繁|jptc|tcjp|cht[\s._&+-]*jpn?|jpn?[\s._&+-]*cht/i.test(normLower)) {
-    return { language: "chi", title: "繁日双语", rank: 5, isForced };
+    return finish({ language: "chi", title: "繁日双语", rank: 5 });
   }
   if (/简中|简体|中文简体|zh_hans/i.test(normLower)) {
-    return { language: "chi", title: "简体中文", rank: 3, isForced };
+    return finish({ language: "chi", title: "简体中文", rank: 3 });
   }
   if (/繁中|繁体|繁體|中文繁体|中文繁體|zh_hant/i.test(normLower)) {
-    return { language: "chi", title: "繁体中文", rank: 6, isForced };
+    return finish({ language: "chi", title: "繁体中文", rank: 6 });
   }
   if (/中字|中文字幕|中文/i.test(normLower)) {
-    return { language: "chi", title: "中文", rank: 7, isForced };
+    return finish({ language: "chi", title: "中文", rank: 7 });
   }
   if (/英文字幕|英字/i.test(normLower)) {
-    return { language: "eng", title: "English", rank: 10, isForced };
+    return finish({ language: "eng", title: "English", rank: 10 });
   }
   if (/日文字幕|日字/i.test(normLower)) {
-    return { language: "jpn", title: "日本語", rank: 11, isForced };
+    return finish({ language: "jpn", title: "日本語", rank: 11 });
   }
   if (/韩文字幕|韩字/i.test(normLower)) {
-    return { language: "kor", title: "한국어", rank: 12, isForced };
+    return finish({ language: "kor", title: "한국어", rank: 12 });
   }
 
-  return { language: "und", title: "外挂字幕", rank: 20, isForced };
+  return finish(null);
 }
 
 /** Match `subFileName` against `videoFileName` stem and return the unmatched suffix
@@ -314,7 +357,7 @@ function videoStemMatchSuffix(subFileName: string, videoFileName: string): strin
 }
 
 const TRAILING_LANG_SUFFIX_RE =
-  /(?:[._-](?:zh[-_]?hans|zh[-_]?hant|zh[-_]?cn|zh[-_]?tw|zh[-_]?hk|chs|cht|chi|zho|zh|sc|tc|gb|big5|eng|en(?:[-_](?:us|gb|uk))?|jpn|ja|jp|kor|ko|forced|default|sdh|hi|track\d*))+$/i;
+  /(?:[._-](?:zh[-_]?hans|zh[-_]?hant|zh[-_]?cn|zh[-_]?tw|zh[-_]?hk|chs|cht|chi|zho|zh|sc|tc|gb|big5|eng|en(?:[-_](?:us|gb|uk))?|jpn|ja|jp|kor|ko|forced|default|sdh|hi|cc|track\d*))+$/i;
 
 function inferSubtitleEpisodeCode(fileName: string, seasonNumber: number): string | null {
   const direct = inferSeasonFileEpisodeCode(fileName, seasonNumber, null);
@@ -374,19 +417,19 @@ export function discoverCopyDirectoryMetadata(input: {
   const videoParent = parentDirOf(videoFile.path);
   const container = inferVideoContainerFromPath(videoFileName);
 
-  // Collect sibling main video filenames in `videoParent` so:
-  //  1. Shared multi-movie folders require an explicit stem match (never attaching unrelated subtitles).
-  //  2. Prefix collisions like `Alien.mkv` vs `Alien Covenant.mkv` resolve ownership to the
-  //     more specific (strictly longer) matching video stem (`Alien Covenant.en.srt` -> `Alien Covenant.mkv`).
+  // Collect ALL sibling video filenames in `videoParent` conservatively (including
+  // ambiguous titles such as `The Special.mkv`) so:
+  //  1. Multi-video movie folders require an explicit stem match (never attaching unrelated subtitles).
+  //  2. Prefix collisions (`Alien.mkv` vs `Alien Covenant.mkv`, or `Show.S01E01.mkv` vs
+  //     `Show.S01E01.DirectorsCut.mkv`) resolve strictly to the longer matching sibling stem.
   const siblingVideoNames: string[] = [];
   for (const entry of input.tree) {
     if (!entry.providerFileId || entry.providerFileId === input.videoFileId) continue;
     if (parentDirOf(entry.path) !== videoParent) continue;
     if (!inferVideoContainerFromPath(entry.path)) continue;
-    if (isExtraOrTrailerPath(entry.path)) continue;
     siblingVideoNames.push(baseNameOf(entry.path));
   }
-  const hasSiblingMainMovies = input.kind === "movie" && siblingVideoNames.length > 0;
+  const hasSiblingVideos = input.kind === "movie" && siblingVideoNames.length > 0;
 
   interface RawCandidate {
     file: PackageTreeFile;
@@ -405,25 +448,27 @@ export function discoverCopyDirectoryMetadata(input: {
     const entryParent = parentDirOf(entry.path);
     if (!isSiblingOrSubtitleSubdir(entryParent, videoParent)) continue;
     const fileName = baseNameOf(entry.path);
-    const spec = getSubtitleFormatSpec(fileName);
+    const ext = extensionOf(fileName);
+    const spec = ext ? getSubtitleFormatSpec(ext) : null;
     if (!spec) continue;
     if (Number.isFinite(entry.sizeBytes) && entry.sizeBytes > MAX_VIRTUAL_EMBY_SUBTITLE_BYTES) {
       continue;
     }
 
     const stemSuffix = videoStemMatchSuffix(fileName, videoFileName);
-    let stemMatched = stemSuffix !== null;
-    if (stemMatched) {
-      // If another sibling video in the same folder has a strictly longer stem match
-      // (e.g. `Alien Covenant.mkv` vs `Alien.mkv` for `Alien Covenant.en.srt`), defer to it.
-      const claimedByMoreSpecificSibling = siblingVideoNames.some((siblingName) => {
-        const siblingLen = stripExtension(siblingName).trim().length;
-        return siblingLen > videoStemLen && videoStemMatchSuffix(fileName, siblingName) !== null;
-      });
-      if (claimedByMoreSpecificSibling) {
-        stemMatched = false;
-      }
-    }
+    const stemMatched = stemSuffix !== null;
+
+    // If ANY sibling video in the same folder explicitly owns this subtitle by stem
+    // (either when this video doesn't stem-match, OR when a sibling has a strictly longer
+    // stem match like `Alien Covenant.mkv` / `Show.S01E01.DirectorsCut.mkv`), reject it
+    // outright rather than falling through to episode-code or single-movie fallback.
+    const claimedBySibling = siblingVideoNames.some((siblingName) => {
+      if (videoStemMatchSuffix(fileName, siblingName) === null) return false;
+      if (!stemMatched) return true;
+      return stripExtension(siblingName).trim().length > videoStemLen;
+    });
+    if (claimedBySibling) continue;
+
     if (stemMatched) {
       // Even when the video stem matches as a prefix, reject extra/trailer markers in the
       // trailing suffix (e.g. `Movie.trailer.en.srt` next to `Movie.mkv`).
@@ -438,7 +483,7 @@ export function discoverCopyDirectoryMetadata(input: {
     if (stemMatched) {
       matchRank = 0;
     } else if (input.kind === "movie") {
-      if (!hasSiblingMainMovies) {
+      if (!hasSiblingVideos) {
         matchRank = 1;
       }
     } else if (input.seasonNumber !== undefined && input.episodeCode) {
@@ -508,6 +553,7 @@ export function discoverCopyDirectoryMetadata(input: {
       displayTitle,
       isDefault,
       isForced: c.lang.isForced,
+      isHearingImpaired: c.lang.isHearingImpaired,
     };
   });
 
@@ -525,11 +571,10 @@ export class DriveDirectoryTreeCache {
   private readonly entries = new Map<string, CachedTreeEntry>();
   /** Active in-flight loader promises stay deduplicated until they settle or hit
    *  `inFlightTimeoutMs` (which aborts the loader signal and writes a negative cache
-   *  entry), while `activeLoaders` tracks truly unsettled promises against `maxInFlight`
-   *  so non-abortable hangs can never exceed the global concurrency ceiling. */
+   *  entry), while `activeLoaderCount` tracks truly unsettled promises against
+   *  `maxInFlight` so non-abortable hangs can never exceed the concurrency ceiling. */
   private readonly inFlight = new Map<string, { promise: Promise<PackageTreeFile[] | null>; abort: AbortController }>();
   private activeLoaderCount = 0;
-  private readonly generation = new Map<string, number>();
   private readonly positiveTtlMs: number;
   private readonly negativeTtlMs: number;
   private readonly timeoutMs: number;
@@ -567,14 +612,7 @@ export class DriveDirectoryTreeCache {
     return `${storageId}::${directoryId}`;
   }
 
-  private bumpGeneration(key: string): void {
-    this.generation.set(key, (this.generation.get(key) ?? 0) + 1);
-  }
-
-  private store(key: string, expectedGen: number, files: PackageTreeFile[] | null): void {
-    if ((this.generation.get(key) ?? 0) !== expectedGen) {
-      return;
-    }
+  private store(key: string, files: PackageTreeFile[] | null): void {
     if (this.entries.has(key)) {
       this.entries.delete(key);
     } else if (this.entries.size >= this.maxEntries) {
@@ -589,7 +627,6 @@ export class DriveDirectoryTreeCache {
 
   invalidateDirectory(storageId: string, directoryId: string): void {
     const key = this.cacheKey(storageId, directoryId);
-    this.bumpGeneration(key);
     this.entries.delete(key);
     const active = this.inFlight.get(key);
     if (active) {
@@ -599,12 +636,8 @@ export class DriveDirectoryTreeCache {
   }
 
   clear(): void {
-    for (const [key, active] of this.inFlight) {
-      this.bumpGeneration(key);
+    for (const active of this.inFlight.values()) {
       active.abort.abort(new Error("Directory cache cleared"));
-    }
-    for (const key of this.entries.keys()) {
-      this.bumpGeneration(key);
     }
     this.entries.clear();
     this.inFlight.clear();
@@ -642,7 +675,6 @@ export class DriveDirectoryTreeCache {
       if (this.inFlight.size >= this.maxInFlight || this.activeLoaderCount >= this.maxInFlight) {
         return null;
       }
-      const startedGen = this.generation.get(key) ?? 0;
       const loaderAbort = new AbortController();
       const entry: { promise: Promise<PackageTreeFile[] | null>; abort: AbortController } = {
         promise: Promise.resolve(null),
@@ -658,20 +690,28 @@ export class DriveDirectoryTreeCache {
 
       entry.promise = (async (): Promise<PackageTreeFile[] | null> => {
         let hardTimer: ReturnType<typeof setTimeout> | null = null;
+        let timedOut = false;
         try {
           const files = await Promise.race([
             loadPromise,
             new Promise<null>((resolve) => {
               hardTimer = setTimeout(() => {
+                timedOut = true;
                 loaderAbort.abort(new Error("Directory listing timed out"));
                 resolve(null);
               }, this.inFlightTimeoutMs);
             }),
           ]);
-          this.store(key, startedGen, files);
+          // If invalidated/cleared while in flight, neither store nor return stale results.
+          if (loaderAbort.signal.aborted && !timedOut) {
+            return null;
+          }
+          this.store(key, files);
           return files;
         } catch {
-          this.store(key, startedGen, null);
+          if (!loaderAbort.signal.aborted || timedOut) {
+            this.store(key, null);
+          }
           return null;
         } finally {
           if (hardTimer !== null) clearTimeout(hardTimer);

@@ -1216,7 +1216,7 @@ function buildMediaSourceDto(
     DisplayTitle: sub.displayTitle,
     IsDefault: sub.isDefault,
     IsForced: sub.isForced,
-    IsHearingImpaired: false,
+    ...(sub.isHearingImpaired ? { IsHearingImpaired: true } : {}),
     IsExternal: true,
     IsTextSubtitleStream: sub.isText,
     SupportsExternalStream: true,
@@ -1747,11 +1747,16 @@ export async function handleVirtualEmbyRequest(
   // and bounded to real subtitle files verified inside that copy's cloud drive directory.
   if (isSubtitleRoute && segments[1] && segments[2] && segments[4]) {
     const subFileId = req.query.get("subFileId") ?? undefined;
+    const rawStartTicks = lower.length === 7 ? lower[5] : undefined;
+    const streamSegment = (lower.length === 7 ? lower[6] : lower[5]) ?? "";
+    const requestedFormat = streamSegment.startsWith("stream.") ? streamSegment.slice("stream.".length) : undefined;
     return handleSubtitleStream({
       accountId: account.id,
       itemId: segments[1],
       mediaSourceId: segments[2],
       rawIndex: segments[4],
+      ...(rawStartTicks !== undefined ? { rawStartTicks } : {}),
+      ...(requestedFormat !== undefined ? { requestedFormat } : {}),
       ...(subFileId ? { subFileId } : {}),
       ctx,
       allowProxyStreams,
@@ -2297,6 +2302,8 @@ async function handleSubtitleStream(input: {
   itemId: string;
   mediaSourceId: string;
   rawIndex: string;
+  rawStartTicks?: string;
+  requestedFormat?: string;
   subFileId?: string;
   ctx: VirtualEmbyContext;
   allowProxyStreams: boolean;
@@ -2307,6 +2314,9 @@ async function handleSubtitleStream(input: {
   const subtitleIndex = Number(input.rawIndex);
   if (!Number.isSafeInteger(subtitleIndex) || subtitleIndex < 1) {
     return { kind: "json", status: 404, body: { error: "Invalid subtitle stream index" } };
+  }
+  if (input.rawStartTicks !== undefined && Number(input.rawStartTicks) !== 0) {
+    return { kind: "json", status: 400, body: { error: "Non-zero subtitle start offset is not supported" } };
   }
   const ref = parseEmbyItemId(input.itemId);
   if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
@@ -2343,7 +2353,10 @@ async function handleSubtitleStream(input: {
   } catch {
     return { kind: "json", status: 502, body: { error: "Failed to list cloud drive directory for subtitles" } };
   }
-  if (!tree || tree.length === 0) {
+  if (tree === null) {
+    return { kind: "json", status: 503, body: { error: "External subtitle temporarily unavailable" } };
+  }
+  if (tree.length === 0) {
     return { kind: "json", status: 404, body: { error: "External subtitle not found" } };
   }
 
@@ -2360,6 +2373,12 @@ async function handleSubtitleStream(input: {
     : meta.subtitles.find((s) => s.index === subtitleIndex);
   if (!sub) {
     return { kind: "json", status: 404, body: { error: `Subtitle track #${subtitleIndex} not found` } };
+  }
+  if (input.requestedFormat) {
+    const fmt = input.requestedFormat.toLowerCase();
+    if (fmt !== sub.ext && fmt !== sub.codec) {
+      return { kind: "json", status: 406, body: { error: "Subtitle format conversion is not supported" } };
+    }
   }
 
   try {
@@ -2384,8 +2403,11 @@ async function handleSubtitleStream(input: {
     if (isDriveFileNotFoundError(error)) {
       return { kind: "json", status: 404, body: { error: "External subtitle file no longer exists on drive" } };
     }
-    const message = error instanceof Error ? error.message : String(error);
-    return { kind: "json", status: 502, body: { error: `Failed to resolve external subtitle: ${message}` } };
+    return {
+      kind: "json",
+      status: 502,
+      body: { error: "Failed to resolve external subtitle" },
+    };
   }
 }
 
