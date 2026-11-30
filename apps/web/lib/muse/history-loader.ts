@@ -16,6 +16,7 @@ import {
   notificationWindowSince,
   resolveAgentModelConfig,
 } from "../workflow-runtime";
+import { loadMuseBrainDocs, type MuseBrainDocRecord } from "./brain-files";
 import type { MuseUIMessage } from "./muse-tools";
 
 export interface MuseRecapItem {
@@ -53,6 +54,7 @@ export interface MuseHistoryPayload {
   nextBeforeCursor: { createdAt: string; id: string } | null;
   recaps: MuseRecapItem[];
   memories: UserMemoryRecord[];
+  brainDocs: MuseBrainDocRecord[];
   drives: MuseDriveOption[];
   activeQueueCount: number;
   attentionItems: MuseAttentionItem[];
@@ -120,6 +122,7 @@ export async function loadMuseHistoryData(options?: {
       nextBeforeCursor,
       recaps: [],
       memories: [],
+      brainDocs: [],
       drives: [],
       activeQueueCount: 0,
       attentionItems: [],
@@ -132,7 +135,7 @@ export async function loadMuseHistoryData(options?: {
 
   const scope = authed ? await getActiveWorkspaceScope(options?.storageId) : { accountId, connectedStorageId: null };
 
-  const [notifications, memories, storages, activeRuns, thread] = await Promise.all([
+  const [notifications, memories, brainDocs, storages, activeRuns, thread] = await Promise.all([
     authed
       ? repo.listNotifications({
           limit: 16,
@@ -141,6 +144,7 @@ export async function loadMuseHistoryData(options?: {
         })
       : Promise.resolve([]),
     authed && repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
+    loadMuseBrainDocs(repo, accountId),
     authed ? repo.listConnectedStorages(accountId) : Promise.resolve([]),
     authed ? repo.listActiveWorkflowRuns(scope) : Promise.resolve([]),
     authed && repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
@@ -221,6 +225,7 @@ export async function loadMuseHistoryData(options?: {
     nextBeforeCursor,
     recaps,
     memories,
+    brainDocs,
     drives,
     activeQueueCount: activeRuns.length,
     attentionItems,

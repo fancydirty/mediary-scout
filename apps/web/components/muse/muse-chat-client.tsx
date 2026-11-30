@@ -20,10 +20,13 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  FileText,
   Film,
   History,
   LayoutGrid,
   Loader2,
+  PanelRight,
+  Plus,
   RefreshCw,
   RotateCcw,
   Sparkles,
@@ -38,12 +41,14 @@ import type {
   MuseHistoryResponse,
   MuseRecapItem,
 } from "../../app/api/muse/history/route";
+import type { MuseBrainDocRecord } from "../../lib/muse/brain-files";
 import {
   MUSE_APPROVAL_TOOL_NAMES,
   type MuseApprovalToolName,
   type MuseChoiceCardItem,
   type MuseChoiceCardPayload,
   type MuseConfirmCardInput,
+  type MuseSpaceProposalPayload,
   type MuseUIMessage,
 } from "../../lib/muse/shared";
 import { isDemoModeClient } from "../../lib/demo-mode";
@@ -57,7 +62,10 @@ import {
   type ApprovalDecisionOverrides,
   type PendingApprovalCardItem,
 } from "./muse-approval-deck";
-import { MuseMemoryDrawer } from "./muse-memory-drawer";
+import {
+  MuseCompanionInspector,
+  type CompanionInspectorTab,
+} from "./muse-companion-inspector";
 
 const TOOL_LABELS: Record<string, { running: string; done: string }> = {
   queryLibrary: { running: "正在查看你的片库与观看记录…", done: "查看片库与观看记录" },
@@ -65,8 +73,10 @@ const TOOL_LABELS: Record<string, { running: string; done: string }> = {
   webSearchMedia: { running: "正在联网核实片名与线索…", done: "联网核实片名与线索" },
   inspectDrivesAndQueue: { running: "正在巡检网盘与后台队列…", done: "巡检网盘与后台队列" },
   upsertSpace: { running: "正在为你更新专属空间…", done: "更新专属空间" },
+  proposeSpace: { running: "正在为你起草专属空间方案…", done: "起草专属空间方案" },
   saveUserMemory: { running: "正在记住你的观影偏好…", done: "记住观影偏好" },
   deleteUserMemory: { running: "正在更新你的观影偏好…", done: "更新观影偏好" },
+  updateMuseProfile: { running: "正在更新影伴档案…", done: "更新影伴档案" },
   presentMediaChoices: { running: "正在整理候选片单…", done: "整理候选片单" },
   acquireMovie: { running: "正在准备获取电影确认…", done: "处理获取电影" },
   acquireSeries: { running: "正在准备全剧追更确认…", done: "处理全剧追更" },
@@ -74,7 +84,8 @@ const TOOL_LABELS: Record<string, { running: string; done: string }> = {
   fetchSubtitles: { running: "正在准备配字幕确认…", done: "处理字幕导入" },
 };
 
-const QUICK_PROMPTS = [
+const ONBOARDING_PROMPTS = [
+  "花 30 秒记住我的观影口味、避雷和常用设备",
   "今晚只有两个小时，帮我从片库挑一部高分电影",
   "检查一下我所有网盘和后台队列有没有异常",
   "帮我新建一个「周末陪家人看」空间，只看轻松高分电影",
@@ -87,12 +98,21 @@ function formatCalendarDayLabel(iso?: string): string {
   const now = new Date();
   const startOfDay = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   const diffDays = Math.round((startOfDay(now) - startOfDay(date)) / 86_400_000);
-  if (diffDays <= 0) return "今天";
-  if (diffDays === 1) return "昨天";
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  if (diffDays <= 0) return `今天 ${hh}:${mm}`;
+  if (diffDays === 1) return `昨天 ${hh}:${mm}`;
   if (date.getFullYear() === now.getFullYear()) {
-    return `${date.getMonth() + 1}月${date.getDate()}日`;
+    return `${date.getMonth() + 1}月${date.getDate()}日 ${hh}:${mm}`;
   }
   return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+}
+
+function calendarDayBucket(iso?: string): string {
+  if (!iso) return "today";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "today";
+  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
 }
 
 function summarizeToolResult(name: string, output: unknown): string | null {
@@ -151,12 +171,13 @@ export function MuseChatClient({
   const [input, setInput] = useState("");
   const [recaps, setRecaps] = useState<MuseRecapItem[]>(initialHistory.recaps);
   const [memories, setMemories] = useState<UserMemoryRecord[]>(initialHistory.memories);
+  const [brainDocs, setBrainDocs] = useState<MuseBrainDocRecord[]>(initialHistory.brainDocs ?? []);
   const [drives, setDrives] = useState<MuseHistoryResponse["drives"]>(initialHistory.drives);
   const [activeQueueCount, setActiveQueueCount] = useState<number>(initialHistory.activeQueueCount);
   const [attentionItems, setAttentionItems] = useState<MuseAttentionItem[]>(initialHistory.attentionItems);
   const [undoneMemoryKeys, setUndoneMemoryKeys] = useState<Record<string, boolean>>({});
-  const [attentionOpen, setAttentionOpen] = useState(false);
-  const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<CompanionInspectorTab>("brain");
   const [clearDialogOpen, setClearDialogOpen] = useState(false);
   const [keepMemoriesOnClear, setKeepMemoriesOnClear] = useState(true);
   const [summaryOpen, setSummaryOpen] = useState(false);
@@ -165,16 +186,61 @@ export function MuseChatClient({
   const [hasMore, setHasMore] = useState(initialHistory.hasMore);
   const [nextBeforeCursor, setNextBeforeCursor] = useState(initialHistory.nextBeforeCursor);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [unseenCount, setUnseenCount] = useState(0);
 
   const autoAskedRef = useRef(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const seenAssistantIdsRef = useRef<Set<string>>(
+    new Set(initialHistory.messages.filter((m) => m.role === "assistant").map((m) => m.id)),
+  );
   const pendingApprovalOverridesRef = useRef<Map<string, ApprovalDecisionOverrides>>(new Map());
-  // Refs read inside `DefaultChatTransport` so switching `?w=` workspace always uses the
-  // latest `storageId` even though `@ai-sdk/react` `useChat` preserves its initial transport.
   const storageIdRef = useRef<string | undefined>(storageId);
   storageIdRef.current = storageId;
   const isDemoRef = useRef<boolean>(isDemo);
   isDemoRef.current = isDemo;
   const compactionRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Open desktop Inspector automatically on wide screens (`>= 1240px`) unless user previously collapsed it
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("m2_muse_inspector_open");
+      if (saved === "1" && window.innerWidth >= 1024) {
+        setInspectorOpen(true);
+      } else if (saved === null && window.innerWidth >= 1240) {
+        setInspectorOpen(true);
+      }
+    } catch {
+      // ignore
+    }
+    const panelParam = searchParams.get("panel");
+    if (panelParam === "brain" || panelParam === "activity" || panelParam === "attention") {
+      setInspectorTab(panelParam);
+      setInspectorOpen(true);
+      const nextParams = new URLSearchParams(searchParams.toString());
+      nextParams.delete("panel");
+      const nextQs = nextParams.toString();
+      window.history.replaceState(null, "", nextQs ? `/muse?${nextQs}` : "/muse");
+    }
+  }, [searchParams]);
+
+  const setInspectorVisible = useCallback((next: boolean) => {
+    setInspectorOpen(next);
+    try {
+      if (window.innerWidth >= 1024) {
+        window.localStorage.setItem("m2_muse_inspector_open", next ? "1" : "0");
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const openInspectorTo = useCallback(
+    (tab: CompanionInspectorTab) => {
+      setInspectorTab(tab);
+      setInspectorVisible(true);
+    },
+    [setInspectorVisible],
+  );
 
   useEffect(() => {
     return () => {
@@ -189,8 +255,14 @@ export function MuseChatClient({
     initial: "instant",
   });
 
-  // Server-Owned Single-Thread Transport: sends lean incremental payloads in production,
-  // while sending full context in stateless Demo mode.
+  // Auto-resize single-row composer textarea smoothly up to 168px
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(168, Math.max(34, el.scrollHeight))}px`;
+  }, [input]);
+
   const transport = useMemo(
     () =>
       new DefaultChatTransport({
@@ -232,7 +304,6 @@ export function MuseChatClient({
                 p.approval?.id &&
                 typeof p.approval.approved === "boolean"
               ) {
-                // Keep overrides until `onFinish` succeeds so retrying a failed Turn 2 retains them.
                 const overrides = pendingApprovalOverridesRef.current.get(p.approval.id);
                 approvals.push({
                   id: p.approval.id,
@@ -277,6 +348,7 @@ export function MuseChatClient({
       .then((data: MuseHistoryResponse | null) => {
         if (!data) return;
         if (Array.isArray(data.memories)) setMemories(data.memories);
+        if (Array.isArray(data.brainDocs)) setBrainDocs(data.brainDocs);
         if (Array.isArray(data.recaps)) setRecaps(data.recaps);
         if (Array.isArray(data.attentionItems)) setAttentionItems(data.attentionItems);
         if (Array.isArray(data.drives)) setDrives(data.drives);
@@ -311,8 +383,6 @@ export function MuseChatClient({
       if (compactionRefreshTimerRef.current) {
         clearTimeout(compactionRefreshTimerRef.current);
       }
-      // Background compaction runs asynchronously after `onFinish`; one delayed snapshot
-      // refresh picks up newly updated `compactedCount` & `rollingSummary` without polling.
       compactionRefreshTimerRef.current = setTimeout(() => {
         compactionRefreshTimerRef.current = null;
         refreshThreadSnapshotSilently();
@@ -322,7 +392,22 @@ export function MuseChatClient({
 
   const isBusy = status === "submitted" || status === "streaming";
 
-  // Handle `?ask=...` deep handoff from Hero / Detail Sheet / ⌘K / Spaces
+  // Track off-screen incoming assistant messages for the accent scroll-to-bottom pill
+  useEffect(() => {
+    let newlyArrived = 0;
+    for (const msg of messages) {
+      if (msg.role === "assistant" && !seenAssistantIdsRef.current.has(msg.id)) {
+        seenAssistantIdsRef.current.add(msg.id);
+        newlyArrived += 1;
+      }
+    }
+    if (isAtBottom) {
+      setUnseenCount(0);
+    } else if (newlyArrived > 0) {
+      setUnseenCount((c) => c + newlyArrived);
+    }
+  }, [isAtBottom, messages]);
+
   useEffect(() => {
     if (autoAskedRef.current) return;
     const ask = (searchParams.get("ask") ?? "").trim();
@@ -359,6 +444,11 @@ export function MuseChatClient({
       if (!res.ok) return;
       const data = (await res.json()) as MuseHistoryResponse;
       if (data.messages.length > 0) {
+        for (const older of data.messages) {
+          if (older.role === "assistant") {
+            seenAssistantIdsRef.current.add(older.id);
+          }
+        }
         setMessages((prev) => {
           const existingIds = new Set(prev.map((m) => m.id));
           const olderUnique = data.messages.filter((m) => !existingIds.has(m.id));
@@ -454,7 +544,6 @@ export function MuseChatClient({
     [isDemo, showToast],
   );
 
-  // Derive Meta Muse-style fine-grained presence state from live streaming & background queue
   const livePresence = useMemo(() => {
     const lastMsg = messages[messages.length - 1];
     if (isBusy && lastMsg?.role === "assistant") {
@@ -462,14 +551,16 @@ export function MuseChatClient({
         const p = lastMsg.parts[i] as { type?: string; toolName?: string; state?: string };
         if (p.type?.startsWith("tool-") && (p.state === "input-streaming" || p.state === "input-available")) {
           const name = p.toolName ?? p.type.replace(/^tool-/, "");
-          if (name === "upsertSpace") return { tone: "accent" as const, label: "正在为你构建专属空间…" };
-          return { tone: "accent" as const, label: TOOL_LABELS[name]?.running ?? "正在核对片库信息…" };
+          if (name === "upsertSpace" || name === "proposeSpace") {
+            return { tone: "accent" as const, label: "正在编排专属空间…" };
+          }
+          return { tone: "accent" as const, label: TOOL_LABELS[name]?.running ?? "正在核对片库…" };
         }
       }
-      return { tone: "accent" as const, label: "影伴正在组织回复…" };
+      return { tone: "accent" as const, label: "正在组织回复…" };
     }
     if (isBusy) {
-      return { tone: "accent" as const, label: "影伴正在思考…" };
+      return { tone: "accent" as const, label: "正在思考…" };
     }
     if (lastMsg?.role === "assistant") {
       const pendingCount = lastMsg.parts.filter((part) => {
@@ -477,21 +568,18 @@ export function MuseChatClient({
         return p.type?.startsWith("tool-") && p.state === "approval-requested";
       }).length;
       if (pendingCount > 0) {
-        return { tone: "warn" as const, label: `等待你确认 ${pendingCount} 项操作` };
+        return { tone: "warn" as const, label: `待你确认 ${pendingCount} 项` };
       }
     }
     if (activeQueueCount > 0) {
       return {
         tone: "ok" as const,
-        label: `后台正在寻找 ${activeQueueCount} 部影片`,
+        label: `后台寻找 ${activeQueueCount} 部影片`,
       };
     }
     return {
       tone: "ok" as const,
-      label:
-        compactedCount > 0
-          ? `单主对话 · 已整理更早 ${compactedCount} 条记忆`
-          : "单主对话 · 自动记忆偏好",
+      label: compactedCount > 0 ? `在线 · 已整理 ${compactedCount} 条更早对话` : "在线 · 随时可聊",
     };
   }, [activeQueueCount, compactedCount, isBusy, messages]);
 
@@ -504,36 +592,38 @@ export function MuseChatClient({
     });
   }, [messages]);
 
-  const spacesHref = storageId ? `/spaces?w=${encodeURIComponent(storageId)}` : "/spaces";
-
-  // Pre-compute calendar day dividers across messages
   const timelineRows = useMemo(() => {
-    let lastDay = "";
+    let lastBucket = "";
     return messages.map((msg, idx) => {
+      const bucket = calendarDayBucket(msg.metadata?.createdAt);
+      const showDayDivider = bucket !== lastBucket;
+      lastBucket = bucket;
       const dayLabel = formatCalendarDayLabel(msg.metadata?.createdAt);
-      const showDayDivider = dayLabel !== lastDay;
-      lastDay = dayLabel;
       const isHistoricalAssistant =
         msg.role === "assistant" && messages.slice(idx + 1).some((later) => later.role === "user");
       return { msg, idx, dayLabel, showDayDivider, isHistoricalAssistant };
     });
   }, [messages]);
 
+  const inspectorBadgeCount = attentionItems.length + activeQueueCount;
+
   return (
-    <div
-      className={`mx-auto flex max-w-[840px] flex-col px-[var(--m2-page-gutter)] pt-5 pb-[calc(16px+env(safe-area-inset-bottom))] ${
-        isDemo
-          ? "h-[calc(100dvh-100px)] max-md:h-[calc(100dvh-154px)]"
-          : "h-[calc(100dvh-64px)] max-md:h-[calc(100dvh-118px)]"
-      }`}
-    >
-      {/* Calm Single-Thread Header with Live Presence + Memory Drawer + Safe Clear */}
-      <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] pb-4">
-        <div className="flex flex-wrap items-center gap-3">
-          <h1 className="m-0 text-xl font-semibold text-[var(--m2-ink)]">影伴</h1>
-          <span className="inline-flex items-center gap-1.5 text-xs text-[var(--m2-ink-2)]">
+    <div className="flex min-h-0 w-full flex-1 overflow-hidden">
+      {/* Main Calm Companion Chat Stage */}
+      <div className="relative flex min-w-0 flex-1 flex-col">
+        {/* Floating Translucent Glass Controls (ZERO heavy inner border-b bar!) */}
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-[var(--m2-paper)] via-[var(--m2-paper)]/85 to-transparent px-[var(--m2-page-gutter)] pt-3 pb-5">
+          <button
+            type="button"
+            onClick={() => openInspectorTo(attentionItems.length > 0 ? "attention" : "brain")}
+            className="pointer-events-auto inline-flex h-9 max-w-[min(70vw,340px)] cursor-pointer items-center gap-2.5 rounded-full bg-[var(--m2-paper-2)]/85 pr-3.5 pl-1.5 text-xs shadow-[0_8px_28px_rgba(0,0,0,0.28)] backdrop-blur-2xl transition-colors hover:bg-[var(--m2-paper-3)]"
+          >
+            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[radial-gradient(circle_at_30%_25%,var(--m2-accent),var(--m2-paper-3)_80%)]">
+              <Sparkles size={11} className="text-[var(--m2-accent-ink)]" aria-hidden="true" />
+            </span>
+            <span className="shrink-0 font-semibold text-[var(--m2-ink)]">影伴</span>
             <span
-              className={`h-[7px] w-[7px] rounded-full ${
+              className={`h-[6px] w-[6px] shrink-0 rounded-full ${
                 livePresence.tone === "warn"
                   ? "bg-[var(--m2-warn)]"
                   : livePresence.tone === "accent"
@@ -542,388 +632,336 @@ export function MuseChatClient({
               }`}
               aria-hidden="true"
             />
-            {livePresence.label}
-          </span>
-        </div>
+            <span className="truncate text-[var(--m2-ink-2)]">{livePresence.label}</span>
+          </button>
 
-        <div className="flex items-center gap-1.5">
-          <Button variant="ghost" size="sm" onClick={() => setMemoryDrawerOpen(true)}>
-            <Brain size={13} aria-hidden="true" />
-            偏好记忆
-            {memories.length > 0 ? (
-              <span className="m2-tabular ml-0.5 rounded-full bg-[var(--m2-paper-2)] px-1.5 py-0.2 text-[10px] text-[var(--m2-ink-2)]">
-                {memories.length}
-              </span>
-            ) : null}
-          </Button>
-          {messages.length > 0 ? (
-            <Button variant="ghost" size="sm" onClick={() => setClearDialogOpen(true)}>
-              <RotateCcw size={13} aria-hidden="true" />
-              清空记录
-            </Button>
-          ) : null}
-        </div>
-      </div>
-
-      {/* Scrollable Single Lifelong Timeline powered by `use-stick-to-bottom` */}
-      <div ref={scrollRef} className="relative min-h-0 flex-1 overflow-y-auto pr-1">
-        <div ref={contentRef} className="flex flex-col gap-5 pb-6">
-          {/* Upward History Pagination */}
-          {hasMore ? (
-            <div className="flex justify-center pt-1">
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={loadingOlder}
-                onClick={() => void loadOlderMessages()}
-              >
-                {loadingOlder ? (
-                  <Loader2 size={13} className="animate-spin" aria-hidden="true" />
-                ) : (
-                  <History size={13} aria-hidden="true" />
-                )}
-                加载更早对话
-              </Button>
-            </div>
-          ) : null}
-
-          {/* Compaction Boundary Marker (Expandable rolling summary preview) */}
-          {compactedCount > 0 ? (
-            <div className="rounded-[14px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]/70 px-4 py-2.5 text-xs text-[var(--m2-ink-3)]">
+          <div className="pointer-events-auto flex items-center gap-1.5">
+            {messages.length > 0 ? (
               <button
                 type="button"
-                onClick={() => setSummaryOpen((v) => !v)}
-                className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-[var(--m2-ink-2)]"
+                aria-label="清空对话记录"
+                title="清空对话记录"
+                onClick={() => setClearDialogOpen(true)}
+                className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-2)]/85 text-[var(--m2-ink-2)] shadow-[0_8px_28px_rgba(0,0,0,0.24)] backdrop-blur-2xl transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
               >
-                <span className="inline-flex items-center gap-2">
-                  <Sparkles size={12} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
-                  更早 {compactedCount} 条对话已浓缩进长期摘要
-                </span>
-                {rollingSummary ? (
-                  <span className="inline-flex items-center gap-1 text-[11px] text-[var(--m2-ink-3)]">
-                    {summaryOpen ? "收起摘要" : "查看摘要"}
-                    {summaryOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                  </span>
-                ) : null}
+                <RotateCcw size={14} aria-hidden="true" />
               </button>
-              {summaryOpen && rollingSummary ? (
-                <div className="mt-2.5 whitespace-pre-wrap border-t border-[var(--m2-rule-subtle)] pt-2.5 leading-relaxed text-[var(--m2-ink-2)]">
-                  {rollingSummary}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
+            ) : null}
 
-          {/* Actionable Proactive Recaps */}
-          {recaps.length > 0 ? (
-            <>
-              <TimelineDivider label="近期动态" />
-              <div className="flex flex-col gap-2">
-                {recaps.map((recap) => {
-                  const thumb = tmdbImageUrl(recap.posterPath, "w342");
-                  const isIssue = recap.kind === "transfer_failed" || recap.kind === "no_coverage";
-                  return (
-                    <div
-                      key={recap.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-4 py-3 text-xs text-[var(--m2-ink-2)]"
-                    >
-                      <div className="flex min-w-0 items-center gap-3">
-                        {thumb ? (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img
-                            src={thumb}
-                            alt={recap.title}
-                            className="h-10 w-7 shrink-0 rounded-[4px] bg-[var(--m2-paper-2)] object-cover"
-                          />
-                        ) : (
-                          <div className="flex h-10 w-7 shrink-0 items-center justify-center rounded-[4px] bg-[var(--m2-paper-2)] text-[var(--m2-ink-3)]">
-                            <Film size={13} aria-hidden="true" />
-                          </div>
-                        )}
-                        <div className="min-w-0">
-                          <div className="truncate font-medium text-[var(--m2-ink)]">{recap.title}</div>
-                          <div className="truncate text-[var(--m2-ink-3)]">{recap.subtitle}</div>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        {isIssue ? (
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            disabled={isBusy}
-                            onClick={() =>
-                              submitText(`《${recap.title}》上次没有收齐，帮我看看原因并换一个更稳的片源`)
-                            }
-                          >
-                            让影伴换源
-                          </Button>
-                        ) : null}
-                        {recap.tmdbId ? (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() =>
-                              openMediaSheet({
-                                tmdbId: recap.tmdbId!,
-                                ...(recap.mediaType ? { mediaType: recap.mediaType } : {}),
-                              })
-                            }
-                          >
-                            查看影片
-                          </Button>
-                        ) : null}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </>
-          ) : null}
-
-          {messages.length === 0 ? (
-            <>
-              <TimelineDivider label="今天" />
-              <div className="rounded-[20px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-6 py-8">
-                <div className="mb-2 inline-flex items-center gap-2 text-xs font-medium text-[var(--m2-accent-text)]">
-                  <Sparkles size={14} aria-hidden="true" />
-                  随时像跟朋友聊天一样开口
-                </div>
-                <p className="m-0 max-w-[60ch] text-[15px] leading-relaxed text-[var(--m2-ink-2)]">
-                  告诉我今晚想看什么心情的电影、记得模糊剧情的剧集，或者让我替你检查网盘状态、建一个新的专属「空间」。确定片名想直接下也可以随时按{" "}
-                  <span className="m2-kbd">⌘K</span>。
-                </p>
-              </div>
-            </>
-          ) : null}
-
-          {timelineRows.map(({ msg, idx, dayLabel, showDayDivider, isHistoricalAssistant }) => {
-            const isLatestAssistant = idx === messages.length - 1 && msg.role === "assistant";
-            return (
-              <div key={msg.id} className="flex flex-col gap-3">
-                {showDayDivider ? <TimelineDivider label={dayLabel} /> : null}
-                <MuseMessageBubble
-                  message={msg}
-                  storageId={storageId}
-                  drives={drives}
-                  undoneMemoryKeys={undoneMemoryKeys}
-                  isHistoricalAssistant={isHistoricalAssistant}
-                  isStreamingThis={isBusy && isLatestAssistant}
-                  isLatestAssistant={isLatestAssistant && !isBusy}
-                  busy={isBusy}
-                  onApprove={(item, overrides) => {
-                    if (overrides) {
-                      pendingApprovalOverridesRef.current.set(item.approvalId, overrides);
-                    }
-                    void addToolApprovalResponse({
-                      id: item.approvalId,
-                      approved: true,
-                    });
-                  }}
-                  onReject={(item, reason) => {
-                    void addToolApprovalResponse({
-                      id: item.approvalId,
-                      approved: false,
-                      reason: reason ?? "用户选择暂不执行该操作",
-                    });
-                  }}
-                  onRetryInterrupted={() => {
-                    clearError();
-                    void sendMessage();
-                  }}
-                  onRequestFromChoice={(choice) => {
-                    submitText(
-                      `帮我把《${choice.title}》（${choice.year}，${
-                        choice.mediaType === "movie" ? "电影" : "剧集"
-                      }）加入获取队列，先给我发确认卡`,
-                    );
-                  }}
-                  onUndoMemory={handleUndoMemory}
-                  onRegenerate={() => {
-                    clearError();
-                    void regenerate();
-                  }}
-                  onDelete={() => void handleDeleteMessage(msg.id)}
-                />
-              </div>
-            );
-          })}
-
-          {isBusy ? (
-            <div className="inline-flex items-center gap-2 text-xs text-[var(--m2-ink-3)]">
-              <Loader2 size={14} className="animate-spin text-[var(--m2-accent-text)]" aria-hidden="true" />
-              {livePresence.label}
-            </div>
-          ) : null}
-
-          {error ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-[var(--m2-danger)]/50 bg-[var(--m2-danger-soft)] px-4 py-3 text-xs text-[var(--m2-danger)]">
-              <span>对话暂时中断：{formatMuseErrorMessage(error)}</span>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => {
-                  clearError();
-                  if (hasUnfinishedApprovalOnLastAssistant) {
-                    // Retry Turn-2 approval execution WITHOUT deleting the assistant approval card!
-                    void sendMessage();
-                  } else {
-                    void regenerate();
-                  }
-                }}
-              >
-                <RefreshCw size={12} aria-hidden="true" />
-                {hasUnfinishedApprovalOnLastAssistant ? "重试执行" : "重试"}
-              </Button>
-            </div>
-          ) : null}
-        </div>
-
-        {/* Floating Stick-To-Bottom Pill */}
-        {!isAtBottom && messages.length > 2 ? (
-          <div className="sticky bottom-3 flex justify-center pointer-events-none">
             <button
               type="button"
-              onClick={() => void scrollToBottom()}
-              className="pointer-events-auto inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)]/95 px-3 py-1.5 text-xs font-medium text-[var(--m2-ink)] shadow-lg backdrop-blur-md hover:bg-[var(--m2-paper-3)]"
+              aria-label={inspectorOpen ? "收起影伴档案面板" : "打开影伴档案面板"}
+              onClick={() => setInspectorVisible(!inspectorOpen)}
+              className={`relative inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium shadow-[0_8px_28px_rgba(0,0,0,0.24)] backdrop-blur-2xl transition-colors ${
+                inspectorOpen
+                  ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
+                  : "bg-[var(--m2-paper-2)]/85 text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+              }`}
             >
-              <ArrowDown size={13} aria-hidden="true" />
-              回到底部
+              <PanelRight size={14} aria-hidden="true" />
+              <span className="hidden sm:inline">档案</span>
+              {inspectorBadgeCount > 0 ? (
+                <span className="m2-tabular inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--m2-warn)] px-1 text-[10px] font-semibold text-black">
+                  {inspectorBadgeCount}
+                </span>
+              ) : memories.length > 0 ? (
+                <span className="m2-tabular text-[11px] text-[var(--m2-ink-3)]">{memories.length}</span>
+              ) : null}
             </button>
           </div>
-        ) : null}
-      </div>
-
-      {/* Bottom Docked Area: Quick Chips + Meta Muse Background Approval Cap + Composer */}
-      <div className="shrink-0 pt-2">
-        {/* Horizontal-scrollable Quick Prompt Chips on mobile, wrap cleanly on desktop */}
-        <div
-          className="mb-2.5 flex gap-2 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:flex-wrap sm:overflow-visible"
-          aria-label="快捷提问"
-        >
-          {QUICK_PROMPTS.map((prompt) => (
-            <button
-              key={prompt}
-              type="button"
-              disabled={isBusy}
-              onClick={() => submitText(prompt)}
-              className="h-8 shrink-0 cursor-pointer whitespace-nowrap rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-3.5 text-xs text-[var(--m2-ink-2)] transition-[background-color,border-color,color] duration-150 hover:border-[var(--m2-rule)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)] disabled:opacity-50"
-            >
-              {prompt}
-            </button>
-          ))}
         </div>
 
-        {/* Meta Muse Composer-Docked Background Approval Surface (`HatchBackgroundApprovalSurface`) */}
-        {attentionItems.length > 0 ? (
-          <div className="mx-3 -mb-3 rounded-t-[18px] border border-b-0 border-[var(--m2-rule)] bg-[var(--m2-paper-2)]/90 px-4 pt-2.5 pb-4 text-xs">
-            <button
-              type="button"
-              onClick={() => setAttentionOpen((v) => !v)}
-              className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-[var(--m2-ink-2)]"
-            >
-              <span className="inline-flex items-center gap-2 font-medium text-[var(--m2-ink)]">
-                <AlertTriangle size={13} className="text-[var(--m2-warn)]" aria-hidden="true" />
-                有 {attentionItems.length} 条后台片源/网盘事项待查看
-              </span>
-              <span className="inline-flex items-center gap-1 text-[11px] text-[var(--m2-ink-3)]">
-                {attentionOpen ? "收起" : "展开处理"}
-                {attentionOpen ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
-              </span>
-            </button>
-            {attentionOpen ? (
-              <div className="mt-2.5 flex max-h-44 flex-col gap-2 overflow-y-auto border-t border-[var(--m2-rule-subtle)] pt-2.5">
-                {attentionItems.map((item) => (
-                  <div
-                    key={item.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] bg-[var(--m2-paper-1)] px-3 py-2"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate font-medium text-[var(--m2-ink)]">{item.title}</div>
-                      <div className="truncate text-[11px] text-[var(--m2-ink-3)]">{item.detail}</div>
-                    </div>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={isBusy}
-                      onClick={() => {
-                        setAttentionOpen(false);
-                        submitText(item.suggestedPrompt);
-                      }}
-                    >
-                      交给影伴处理
-                    </Button>
+        {/* Scrollable Single Lifelong Timeline */}
+        <div ref={scrollRef} className="relative min-h-0 flex-1 overflow-y-auto">
+          <div
+            ref={contentRef}
+            className="mx-auto flex w-full max-w-[780px] flex-col gap-4 px-[var(--m2-page-gutter)] pt-16 pb-6"
+          >
+            {/* Upward History Pagination */}
+            {hasMore ? (
+              <div className="flex justify-center pt-1">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={loadingOlder}
+                  onClick={() => void loadOlderMessages()}
+                >
+                  {loadingOlder ? (
+                    <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <History size={13} aria-hidden="true" />
+                  )}
+                  加载更早对话
+                </Button>
+              </div>
+            ) : null}
+
+            {/* Compaction Boundary Marker */}
+            {compactedCount > 0 ? (
+              <div className="rounded-[18px] bg-[var(--m2-paper-1)]/80 px-4 py-2.5 text-xs text-[var(--m2-ink-3)]">
+                <button
+                  type="button"
+                  onClick={() => setSummaryOpen((v) => !v)}
+                  className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-[var(--m2-ink-2)]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Sparkles size={12} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
+                    更早 {compactedCount} 条对话已浓缩进长期摘要
+                  </span>
+                  {rollingSummary ? (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-[var(--m2-ink-3)]">
+                      {summaryOpen ? "收起摘要" : "查看摘要"}
+                      {summaryOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                    </span>
+                  ) : null}
+                </button>
+                {summaryOpen && rollingSummary ? (
+                  <div className="mt-2.5 whitespace-pre-wrap border-t border-[var(--m2-rule-subtle)] pt-2.5 leading-relaxed text-[var(--m2-ink-2)]">
+                    {rollingSummary}
                   </div>
-                ))}
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* Zero-Hallucination First-Run Onboarding (Shown ONLY when timeline is empty!) */}
+            {messages.length === 0 ? (
+              <div className="my-auto flex flex-col gap-5 py-6">
+                <TimelineDivider label="今天" />
+                <div className="rounded-[24px] bg-[var(--m2-paper-1)] px-6 py-6">
+                  <div className="mb-2 inline-flex items-center gap-2 text-xs font-medium text-[var(--m2-accent-text)]">
+                    <Sparkles size={14} aria-hidden="true" />
+                    你的私人影院搭子已就位
+                  </div>
+                  <p className="m-0 max-w-[58ch] text-[15px] leading-[1.68] text-[var(--m2-ink)]">
+                    告诉我今晚想看什么心情的电影、只记得零碎剧情的剧集，或者让我替你检查网盘状态、建一个新的专属「空间」。
+                  </p>
+                  <p className="m-0 mt-2 text-xs leading-relaxed text-[var(--m2-ink-3)]">
+                    <span className="hidden sm:inline">
+                      确定片名想直接下也可以随时按 <span className="m2-kbd">⌘K</span>；
+                    </span>
+                    <span className="sm:hidden">确定片名想直接下可点右上角搜索；</span>
+                    随时点左上角「影伴」可以查看或直接编辑我的性格、观影记忆与打扰边界。
+                  </p>
+
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    {ONBOARDING_PROMPTS.map((prompt) => (
+                      <button
+                        key={prompt}
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => submitText(prompt)}
+                        className="cursor-pointer rounded-full bg-[var(--m2-paper-2)] px-3.5 py-2 text-left text-xs text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)] disabled:opacity-50"
+                      >
+                        {prompt}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            {timelineRows.map(({ msg, idx, dayLabel, showDayDivider, isHistoricalAssistant }) => {
+              const isLatestAssistant = idx === messages.length - 1 && msg.role === "assistant";
+              return (
+                <div key={msg.id} className="flex flex-col gap-2.5">
+                  {showDayDivider ? <TimelineDivider label={dayLabel} /> : null}
+                  <MuseMessageBubble
+                    message={msg}
+                    storageId={storageId}
+                    drives={drives}
+                    undoneMemoryKeys={undoneMemoryKeys}
+                    isHistoricalAssistant={isHistoricalAssistant}
+                    isStreamingThis={isBusy && isLatestAssistant}
+                    isLatestAssistant={isLatestAssistant && !isBusy}
+                    busy={isBusy}
+                    isDemo={isDemo}
+                    onApprove={(item, overrides) => {
+                      if (overrides) {
+                        pendingApprovalOverridesRef.current.set(item.approvalId, overrides);
+                      }
+                      void addToolApprovalResponse({
+                        id: item.approvalId,
+                        approved: true,
+                      });
+                    }}
+                    onReject={(item, reason) => {
+                      void addToolApprovalResponse({
+                        id: item.approvalId,
+                        approved: false,
+                        reason: reason ?? "用户选择暂不执行该操作",
+                      });
+                    }}
+                    onRetryInterrupted={() => {
+                      clearError();
+                      void sendMessage();
+                    }}
+                    onRequestFromChoice={(choice) => {
+                      submitText(
+                        `帮我把《${choice.title}》（${choice.year}，${
+                          choice.mediaType === "movie" ? "电影" : "剧集"
+                        }）加入获取队列，先给我发确认卡`,
+                      );
+                    }}
+                    onUndoMemory={handleUndoMemory}
+                    onOpenBrain={() => openInspectorTo("brain")}
+                    onRegenerate={() => {
+                      clearError();
+                      void regenerate();
+                    }}
+                    onDelete={() => void handleDeleteMessage(msg.id)}
+                    onToast={showToast}
+                  />
+                </div>
+              );
+            })}
+
+            {isBusy ? (
+              <div className="inline-flex items-center gap-2 px-1 text-xs text-[var(--m2-ink-3)]">
+                <Loader2 size={13} className="animate-spin text-[var(--m2-accent-text)]" aria-hidden="true" />
+                {livePresence.label}
+              </div>
+            ) : null}
+
+            {error ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] bg-[var(--m2-danger-soft)] px-4 py-3 text-xs text-[var(--m2-danger)]">
+                <span>对话暂时中断：{formatMuseErrorMessage(error)}</span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    clearError();
+                    if (hasUnfinishedApprovalOnLastAssistant) {
+                      void sendMessage();
+                    } else {
+                      void regenerate();
+                    }
+                  }}
+                >
+                  <RefreshCw size={12} aria-hidden="true" />
+                  {hasUnfinishedApprovalOnLastAssistant ? "重试执行" : "重试"}
+                </Button>
               </div>
             ) : null}
           </div>
-        ) : null}
 
-        {/* Composer */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            submitText(input);
-          }}
-          className="relative z-10 rounded-[20px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-4 pt-3.5 pb-3 transition-[border-color] duration-150 focus-within:border-[var(--m2-rule-strong)]"
-        >
-          <textarea
-            rows={2}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              // Critical Chinese/CJK IME composition guard: Enter while selecting Hanzi must NOT submit!
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                submitText(input);
-              }
-            }}
-            placeholder="像给朋友发消息一样说说想看什么，或让影伴帮你改写空间…"
-            className="m2-no-outline min-h-[44px] w-full resize-none border-0 bg-transparent text-[15px] leading-[1.5] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
-          />
-          <div className="mt-2 flex items-center justify-between gap-3">
-            <Link
-              href={spacesHref}
-              className="text-xs font-medium text-[var(--m2-ink-3)] hover:text-[var(--m2-ink-2)]"
-            >
-              查看我的空间 →
-            </Link>
-            <div className="inline-flex items-center gap-2">
-              <span className="inline-flex h-[30px] max-w-[200px] items-center truncate rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3 text-xs font-medium text-[var(--m2-ink-2)]">
-                {initialHistory.modelLabel}
-              </span>
-              {isBusy ? (
-                <button
-                  type="button"
-                  onClick={() => void stop()}
-                  aria-label="停止生成"
-                  className="inline-flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-full border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)] text-[var(--m2-ink)] transition-colors hover:bg-[var(--m2-paper-3)]"
-                >
-                  <Square size={12} fill="currentColor" aria-hidden="true" />
-                </button>
-              ) : (
-                <button
-                  type="submit"
-                  disabled={!input.trim()}
-                  aria-label="发送消息"
-                  className="inline-flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] transition-colors duration-150 hover:bg-[var(--m2-cta-hover)] active:bg-[var(--m2-cta-active)] disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  <ArrowUp size={15} strokeWidth={2.2} aria-hidden="true" />
-                </button>
-              )}
+          {/* Floating Stick-To-Bottom Pill with Live Unread Count */}
+          {!isAtBottom && messages.length > 2 ? (
+            <div className="pointer-events-none sticky bottom-3 flex justify-center">
+              <button
+                type="button"
+                onClick={() => {
+                  setUnseenCount(0);
+                  void scrollToBottom();
+                }}
+                className={`pointer-events-auto inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-xs font-medium shadow-xl backdrop-blur-2xl transition-colors ${
+                  unseenCount > 0
+                    ? "bg-[var(--m2-accent)] text-[var(--m2-accent-ink)] hover:bg-[var(--m2-accent-hover)]"
+                    : "bg-[var(--m2-paper-2)]/90 text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
+                }`}
+              >
+                <span>{unseenCount > 0 ? `${unseenCount} 条新消息` : "回到底部"}</span>
+                <ArrowDown size={13} aria-hidden="true" />
+              </button>
             </div>
-          </div>
-        </form>
+          ) : null}
+        </div>
+
+        {/* Slim Single-Row Frosted Glass Composer + Tucked Background Approval Cap */}
+        <div className="mx-auto w-full max-w-[780px] shrink-0 px-[var(--m2-page-gutter)] pt-1.5 pb-2.5 md:pb-[calc(12px+env(safe-area-inset-bottom))]">
+          {/* Seamless Background Approval Cap tucked behind composer top curve */}
+          {attentionItems.length > 0 ? (
+            <div className="mx-3 -mb-6 flex items-center justify-between gap-3 rounded-t-[24px] border border-b-0 border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-4 pt-2.5 pb-8 text-xs">
+              <span className="inline-flex min-w-0 items-center gap-2 truncate text-[var(--m2-ink-2)]">
+                <AlertTriangle size={13} className="shrink-0 text-[var(--m2-warn)]" aria-hidden="true" />
+                <span className="truncate">有 {attentionItems.length} 项后台网盘/片源事项待审核</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => openInspectorTo("attention")}
+                className="shrink-0 cursor-pointer font-medium text-[var(--m2-accent-text)] hover:underline"
+              >
+                审核
+              </button>
+            </div>
+          ) : null}
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              submitText(input);
+            }}
+            className="relative z-10 flex items-end gap-2 rounded-[28px] bg-[var(--m2-paper-2)]/90 px-2.5 py-2 shadow-[0_10px_36px_rgba(0,0,0,0.34)] backdrop-blur-2xl transition-[box-shadow,background-color] duration-150 focus-within:bg-[var(--m2-paper-2)] focus-within:ring-1 focus-within:ring-[var(--m2-rule-strong)]"
+          >
+            <button
+              type="button"
+              aria-label="打开影伴档案与记忆"
+              title="影伴档案与观影记忆"
+              onClick={() => openInspectorTo("brain")}
+              className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+            >
+              <Plus size={17} aria-hidden="true" />
+            </button>
+
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                // Critical Chinese/CJK IME composition guard: Enter while selecting Hanzi must NOT submit!
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  submitText(input);
+                }
+              }}
+              placeholder="发消息给影伴…"
+              aria-label="发消息给影伴"
+              className="m2-no-outline max-h-[168px] min-h-[34px] flex-1 resize-none border-0 bg-transparent py-1.5 text-[15px] leading-[22px] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
+            />
+
+            {isBusy ? (
+              <button
+                type="button"
+                onClick={() => void stop()}
+                aria-label="停止生成"
+                className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-3)] text-[var(--m2-ink)] transition-colors hover:bg-[var(--m2-paper-active)]"
+              >
+                <Square size={12} fill="currentColor" aria-hidden="true" />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!input.trim()}
+                aria-label="发送消息"
+                className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] transition-colors duration-150 hover:bg-[var(--m2-cta-hover)] active:bg-[var(--m2-cta-active)] disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <ArrowUp size={16} strokeWidth={2.2} aria-hidden="true" />
+              </button>
+            )}
+          </form>
+        </div>
       </div>
 
-      {/* Transparent Memory Drawer */}
-      <MuseMemoryDrawer
-        open={memoryDrawerOpen}
-        onOpenChange={setMemoryDrawerOpen}
+      {/* Unified Collapsible Companion Inspector (Desktop 352px Drawer / Mobile Flush Bottom Sheet) */}
+      <MuseCompanionInspector
+        open={inspectorOpen}
+        onOpenChange={setInspectorVisible}
+        activeTab={inspectorTab}
+        onTabChange={setInspectorTab}
+        livePresence={livePresence}
+        modelLabel={initialHistory.modelLabel}
+        activeQueueCount={activeQueueCount}
+        recaps={recaps}
+        attentionItems={attentionItems}
         memories={memories}
+        brainDocs={brainDocs}
         isDemo={isDemo}
+        busy={isBusy}
         onMemoriesChange={setMemories}
+        onBrainDocsChange={setBrainDocs}
+        onSubmitPrompt={submitText}
+        onOpenMedia={openMediaSheet}
         onToast={showToast}
       />
 
@@ -934,7 +972,7 @@ export function MuseChatClient({
             确认清空这段主对话？
           </DialogTitle>
           <DialogDescription className="mt-2 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-            清空后当前聊天记录与折叠摘要将被移除，无法撤销。你的片库影片、下载队列和自定义「空间」不会受任何影响。
+            清空后当前聊天记录与折叠摘要将被移除，无法撤销。你的片库影片、下载队列、影伴档案和自定义「空间」不会受任何影响。
           </DialogDescription>
 
           <label className="mt-4 flex cursor-pointer items-center gap-2.5 rounded-[12px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-3.5 py-2.5 text-xs text-[var(--m2-ink)]">
@@ -961,12 +999,11 @@ export function MuseChatClient({
   );
 }
 
+/** Borderless centered timestamp caption */
 function TimelineDivider({ label }: { label: string }) {
   return (
-    <div className="my-1 flex items-center gap-4 text-[11px] font-semibold text-[var(--m2-ink-3)]">
-      <span className="h-px flex-1 bg-[var(--m2-rule-subtle)]" aria-hidden="true" />
-      <span>{label}</span>
-      <span className="h-px flex-1 bg-[var(--m2-rule-subtle)]" aria-hidden="true" />
+    <div className="py-2 text-center text-xs font-medium text-[var(--m2-ink-3)]">
+      {label}
     </div>
   );
 }
@@ -980,13 +1017,16 @@ function MuseMessageBubble({
   isStreamingThis,
   isLatestAssistant,
   busy,
+  isDemo,
   onApprove,
   onReject,
   onRetryInterrupted,
   onRequestFromChoice,
   onUndoMemory,
+  onOpenBrain,
   onRegenerate,
   onDelete,
+  onToast,
 }: {
   message: MuseUIMessage;
   storageId?: string | undefined;
@@ -996,13 +1036,16 @@ function MuseMessageBubble({
   isStreamingThis: boolean;
   isLatestAssistant: boolean;
   busy: boolean;
+  isDemo: boolean;
   onApprove: (item: PendingApprovalCardItem, overrides?: ApprovalDecisionOverrides) => void;
   onReject: (item: PendingApprovalCardItem, reason?: string) => void;
   onRetryInterrupted: () => void;
   onRequestFromChoice: (choice: MuseChoiceCardItem) => void;
   onUndoMemory: (key: string) => void;
+  onOpenBrain: () => void;
   onRegenerate: () => void;
   onDelete: () => void;
+  onToast: (msg: string) => void;
 }) {
   const channel = message.metadata?.channel;
   const channelBadge =
@@ -1014,22 +1057,23 @@ function MuseMessageBubble({
       .map((p) => p.text)
       .join("\n");
     return (
-      <div className="group/msg flex max-w-[80%] flex-col items-end gap-1 self-end">
+      <div className="group/msg flex max-w-[min(85%,520px)] flex-col items-end gap-1 self-end">
         {channelBadge ? (
-          <span className="text-[11px] text-[var(--m2-ink-3)]">{channelBadge}</span>
+          <span className="px-2 text-[11px] text-[var(--m2-ink-3)]">{channelBadge}</span>
         ) : null}
-        <div className="flex items-center gap-2">
+        <div className="rounded-[22px] rounded-br-[6px] bg-[var(--m2-accent)] px-[15px] py-[11px] text-[15px] leading-[1.52] font-medium whitespace-pre-wrap text-[var(--m2-accent-ink)] shadow-[0_6px_20px_-10px_rgba(0,0,0,0.45)]">
+          {text}
+        </div>
+        <div className="flex items-center gap-1 pr-1 opacity-75 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/msg:opacity-100 focus-within:opacity-100">
           <button
             type="button"
             aria-label="删除此条消息"
             onClick={onDelete}
-            className="cursor-pointer rounded-full p-1 text-[var(--m2-ink-3)] opacity-0 transition-opacity hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-danger)] group-hover/msg:opacity-100 focus:opacity-100"
+            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-danger)] sm:h-7 sm:px-2"
           >
-            <Trash2 size={12} />
+            <Trash2 size={11} aria-hidden="true" />
+            删除
           </button>
-          <div className="rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-4 py-3 text-[15px] leading-[1.55] text-[var(--m2-ink)] whitespace-pre-wrap">
-            {text}
-          </div>
         </div>
       </div>
     );
@@ -1054,12 +1098,23 @@ function MuseMessageBubble({
     key: string;
     content?: string;
   }> = [];
+  const profileEvents: Array<{
+    id: string;
+    filename: string;
+    title: string;
+    changeSummary: string;
+  }> = [];
   const spaceCards: Array<{
     id: string;
     slug: string;
     title: string;
     note?: string | undefined;
     ruleSummary?: string | undefined;
+  }> = [];
+  const spaceProposals: Array<{
+    id: string;
+    ready: boolean;
+    payload: MuseSpaceProposalPayload;
   }> = [];
   const textBlocks: string[] = [];
 
@@ -1106,8 +1161,6 @@ function MuseMessageBubble({
           });
           continue;
         }
-        // Still streaming tool args (`input-streaming` / `input-available`): fall through to
-        // `toolSteps` so we never render a fake approval card before real `approval.id` arrives.
       }
 
       if (name === "presentMediaChoices") {
@@ -1120,6 +1173,42 @@ function MuseMessageBubble({
               note: candidate.note ?? "选定后可直接播放或发起确认",
               choices: candidate.choices,
             },
+          });
+        }
+        continue;
+      }
+
+      if (name === "proposeSpace") {
+        const isReady = p.state === "output-available";
+        const cand = (p.output ?? p.input) as Partial<MuseSpaceProposalPayload> | undefined;
+        if (cand && cand.title && cand.instruction) {
+          spaceProposals.push({
+            id: callId,
+            ready: isReady,
+            payload: {
+              title: cand.title,
+              slug: cand.slug ?? "",
+              layout: cand.layout === "shelf" ? "shelf" : "screening",
+              note: cand.note ?? "",
+              ruleSummary: Array.isArray(cand.ruleSummary) ? cand.ruleSummary : [],
+              instruction: cand.instruction,
+              ...(cand.includeAiringRail ? { includeAiringRail: true } : {}),
+              ...(cand.includeHealthPanel ? { includeHealthPanel: true } : {}),
+              ...(cand.twoColumn ? { twoColumn: true } : {}),
+            },
+          });
+        }
+        continue;
+      }
+
+      if (name === "updateMuseProfile" && p.state === "output-available") {
+        const out = p.output as { filename?: string; title?: string; changeSummary?: string } | undefined;
+        if (out?.title) {
+          profileEvents.push({
+            id: callId,
+            filename: out.filename ?? "",
+            title: out.title,
+            changeSummary: out.changeSummary ?? "已保存更改",
           });
         }
         continue;
@@ -1215,17 +1304,18 @@ function MuseMessageBubble({
   }
 
   return (
-    <div className="group/msg flex flex-col gap-3.5">
+    <div className="group/msg flex flex-col items-start gap-2.5">
       {channelBadge ? (
-        <span className="text-[11px] text-[var(--m2-ink-3)]">{channelBadge} · 影伴回复</span>
+        <span className="px-2 text-[11px] text-[var(--m2-ink-3)]">{channelBadge} · 影伴回复</span>
       ) : null}
 
       {toolSteps.length > 0 ? <AgentStepsDisclosure steps={toolSteps} /> : null}
 
+      {/* Borderless Elevated Squircle Agent Bubbles */}
       {textBlocks.map((block, idx) => (
         <div
           key={idx}
-          className="max-w-[66ch] text-[15px] leading-[1.68] text-[var(--m2-ink)] [&_a]:text-[var(--m2-accent-text)] [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--m2-rule)] [&_blockquote]:pl-3 [&_blockquote]:text-[var(--m2-ink-2)] [&_li]:my-1 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_strong]:font-semibold [&_strong]:text-[var(--m2-ink)] [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
+          className="max-w-[min(92%,640px)] rounded-[22px] rounded-bl-[6px] bg-[var(--m2-paper-1)] px-[16px] py-[12px] text-[15px] leading-[1.64] text-[var(--m2-ink)] [&_a]:text-[var(--m2-accent-text)] [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--m2-rule)] [&_blockquote]:pl-3 [&_blockquote]:text-[var(--m2-ink-2)] [&_li]:my-1 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_strong]:font-semibold [&_strong]:text-[var(--m2-ink)] [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
         >
           <Streamdown mode={isStreamingThis ? "streaming" : "static"} isAnimating={isStreamingThis}>
             {block}
@@ -1233,15 +1323,34 @@ function MuseMessageBubble({
         </div>
       ))}
 
-      {/* Inline Memory Capsules (Dot / Meta Muse Heroic Moments pattern) */}
+      {/* Inline Cognitive Profile Update Capsules (`updateMuseProfile`) */}
+      {profileEvents.length > 0 ? (
+        <div className="flex flex-wrap gap-2">
+          {profileEvents.map((ev) => (
+            <button
+              key={ev.id}
+              type="button"
+              onClick={onOpenBrain}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[var(--m2-paper-2)] px-3 py-1.5 text-xs text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+            >
+              <FileText size={11} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
+              <span>
+                已更新「{ev.title}」{ev.filename ? `(${ev.filename})` : ""}：{ev.changeSummary}
+              </span>
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {/* Inline Memory Capsules */}
       {memoryEvents.length > 0 ? (
         <div className="flex flex-wrap gap-2">
           {memoryEvents.map((ev) => (
             <span
               key={ev.id}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-3 py-1 text-xs text-[var(--m2-ink-2)]"
+              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m2-paper-2)] px-3 py-1.5 text-xs text-[var(--m2-ink-2)]"
             >
-              <Sparkles size={11} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
+              <Brain size={11} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
               {ev.kind === "saved" ? (
                 <>
                   <span>已记住：{ev.content}</span>
@@ -1266,7 +1375,19 @@ function MuseMessageBubble({
         </div>
       ) : null}
 
-      {/* Inline Space Cards (`upsertSpace`) */}
+      {/* Space Proposal Gate Cards (`proposeSpace`) */}
+      {spaceProposals.map((sp) => (
+        <SpaceProposalCard
+          key={sp.id}
+          proposal={sp.payload}
+          ready={sp.ready}
+          storageId={storageId}
+          isDemo={isDemo}
+          onToast={onToast}
+        />
+      ))}
+
+      {/* Inline Created Space Cards (`upsertSpace`) */}
       {spaceCards.map((sp) => {
         const href = storageId
           ? `/spaces?space=${encodeURIComponent(sp.slug)}&w=${encodeURIComponent(storageId)}`
@@ -1274,7 +1395,7 @@ function MuseMessageBubble({
         return (
           <div
             key={sp.id}
-            className="flex max-w-[560px] flex-wrap items-center justify-between gap-3 rounded-[18px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-5 py-4"
+            className="flex w-full max-w-[560px] flex-wrap items-center justify-between gap-3 rounded-[20px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-5 py-4"
           >
             <div className="min-w-0 flex-1">
               <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--m2-accent-text)]">
@@ -1310,17 +1431,19 @@ function MuseMessageBubble({
 
       {/* Sentinel-grade Native AI SDK v6 Approval Deck */}
       {approvalCards.length > 0 ? (
-        <MuseApprovalDeck
-          items={approvalCards}
-          isHistoricalMessage={isHistoricalAssistant}
-          isActiveStream={isStreamingThis}
-          drives={drives}
-          defaultStorageId={storageId}
-          disabled={busy}
-          onApprove={onApprove}
-          onReject={onReject}
-          onRetryInterrupted={onRetryInterrupted}
-        />
+        <div className="w-full">
+          <MuseApprovalDeck
+            items={approvalCards}
+            isHistoricalMessage={isHistoricalAssistant}
+            isActiveStream={isStreamingThis}
+            drives={drives}
+            defaultStorageId={storageId}
+            disabled={busy}
+            onApprove={onApprove}
+            onReject={onReject}
+            onRetryInterrupted={onRetryInterrupted}
+          />
+        </div>
       ) : null}
 
       {/* Legacy pre-v6 confirmation history rows */}
@@ -1328,14 +1451,14 @@ function MuseMessageBubble({
         <LegacyConfirmationBadge key={c.id} input={c.input} output={c.output} />
       ))}
 
-      {/* Subtle message footer actions (regenerate on latest, delete on hover) */}
+      {/* Touch-friendly subtle message footer actions */}
       {!isStreamingThis ? (
-        <div className="flex items-center gap-2 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
+        <div className="flex items-center gap-1.5 pl-1 opacity-75 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/msg:opacity-100 focus-within:opacity-100">
           {isLatestAssistant ? (
             <button
               type="button"
               onClick={onRegenerate}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)] sm:h-7"
             >
               <RefreshCw size={11} aria-hidden="true" />
               重新生成
@@ -1344,13 +1467,162 @@ function MuseMessageBubble({
           <button
             type="button"
             onClick={onDelete}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-danger)]"
+            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-danger)] sm:h-7"
           >
             <Trash2 size={11} aria-hidden="true" />
             删除
           </button>
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/** Interactive `SpaceProposalCard`: draft proposal → 1-click build → live Space link */
+function SpaceProposalCard({
+  proposal,
+  ready,
+  storageId,
+  isDemo,
+  onToast,
+}: {
+  proposal: MuseSpaceProposalPayload;
+  ready: boolean;
+  storageId?: string | undefined;
+  isDemo: boolean;
+  onToast: (msg: string) => void;
+}) {
+  const [phase, setPhase] = useState<"proposed" | "building" | "ready">("proposed");
+  const [createdSlug, setCreatedSlug] = useState<string>(proposal.slug);
+
+  useEffect(() => {
+    if (proposal.slug && phase === "proposed") {
+      setCreatedSlug(proposal.slug);
+    }
+  }, [phase, proposal.slug]);
+
+  const handleBuild = async () => {
+    if (!ready || phase !== "proposed") return;
+    setPhase("building");
+    try {
+      // Preserve layout & optional module hints declared on the proposal card
+      const layoutHints: string[] = [];
+      if (proposal.layout === "shelf") layoutHints.push("使用海报墙展示");
+      if (proposal.includeAiringRail) layoutHints.push("加上追更栏");
+      if (proposal.includeHealthPanel) layoutHints.push("加上片源巡检异常栏");
+      if (proposal.twoColumn) layoutHints.push("双栏并排展示");
+      const fullInstruction =
+        layoutHints.length > 0
+          ? `${proposal.instruction}（排版要求：${layoutHints.join("、")}）`
+          : proposal.instruction;
+
+      const res = await fetch("/api/muse/spaces", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...(proposal.slug ? { slug: proposal.slug } : {}),
+          title: proposal.title,
+          instruction: fullInstruction,
+          ...(storageId ? { storageId } : {}),
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        slug?: string;
+        error?: string;
+      };
+      if (!res.ok || !json.ok) {
+        setPhase("proposed");
+        onToast(json.error ?? "生成空间失败，请稍后重试");
+        return;
+      }
+      setCreatedSlug(json.slug || proposal.slug || "tonight");
+      setPhase("ready");
+      onToast(
+        isDemo
+          ? `演示模式已预览「${proposal.title}」（演示站不持久化新建空间）`
+          : `已为你生成「${proposal.title}」空间`,
+      );
+    } catch {
+      setPhase("proposed");
+      onToast("生成空间失败，请检查网络连接");
+    }
+  };
+
+  const href = isDemo
+    ? storageId
+      ? `/spaces?w=${encodeURIComponent(storageId)}`
+      : "/spaces"
+    : storageId
+      ? `/spaces?space=${encodeURIComponent(createdSlug || "tonight")}&w=${encodeURIComponent(storageId)}`
+      : `/spaces?space=${encodeURIComponent(createdSlug || "tonight")}`;
+
+  return (
+    <div className="w-full max-w-[560px] rounded-[22px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] p-5 shadow-[var(--m2-shadow-subtle)]">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--m2-accent-text)]">
+            <LayoutGrid size={12} aria-hidden="true" />
+            {phase === "ready" ? "专属空间已就绪" : ready ? "专属空间提案" : "正在起草空间提案…"}
+          </div>
+          <div className="mt-1 text-[16px] font-semibold text-[var(--m2-ink)]">{proposal.title}</div>
+          {proposal.note ? (
+            <p className="m-0 mt-1 text-xs leading-relaxed text-[var(--m2-ink-2)]">{proposal.note}</p>
+          ) : null}
+        </div>
+        <span className="shrink-0 rounded-full bg-[var(--m2-paper-2)] px-2.5 py-1 text-[11px] text-[var(--m2-ink-3)]">
+          {proposal.layout === "shelf" ? "海报墙" : "精选放映"}
+        </span>
+      </div>
+
+      {proposal.ruleSummary.length > 0 ? (
+        <div className="mt-3 flex flex-wrap gap-1.5">
+          {proposal.ruleSummary.map((rule, idx) => (
+            <span
+              key={`${rule}-${idx}`}
+              className="rounded-full bg-[var(--m2-paper-2)] px-2.5 py-0.5 text-[11px] text-[var(--m2-ink-2)]"
+            >
+              {rule}
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="mt-4 flex items-center justify-end gap-2 border-t border-[var(--m2-rule-subtle)] pt-3.5">
+        {phase === "ready" ? (
+          <Link
+            href={href}
+            className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--m2-cta-bg)] px-4 text-xs font-semibold text-[var(--m2-cta-ink)] hover:bg-[var(--m2-cta-hover)]"
+          >
+            {isDemo ? "前往空间页 →" : "打开空间 →"}
+          </Link>
+        ) : (
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={!ready || phase === "building"}
+            onClick={() => void handleBuild()}
+            className="h-9 px-4"
+          >
+            {phase === "building" ? (
+              <>
+                <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                正在构建空间…
+              </>
+            ) : !ready ? (
+              <>
+                <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                影伴起草中…
+              </>
+            ) : (
+              <>
+                <Sparkles size={13} aria-hidden="true" />
+                不错，生成这个空间
+              </>
+            )}
+          </Button>
+        )}
+      </div>
     </div>
   );
 }
@@ -1372,7 +1644,7 @@ function AgentStepsDisclosure({
       : `已完成 ${steps.length} 步核对`;
 
   return (
-    <div className="max-w-[460px] rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-4 py-2.5">
+    <div className="max-w-[460px] rounded-[16px] bg-[var(--m2-paper-1)]/75 px-3.5 py-2">
       <button
         type="button"
         aria-expanded={open}
@@ -1436,13 +1708,12 @@ function MuseChoiceCard({
       openMediaSheet({ tmdbId: selected.tmdbId, mediaType: selected.mediaType });
       return;
     }
-    // Route non-library selections cleanly through Muse's approval loop (no silent black-box mutation!)
     onRequestFromChoice(selected);
   };
 
   return (
     <div
-      className="max-w-[580px] rounded-[20px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] p-5"
+      className="w-full max-w-[580px] rounded-[22px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] p-5"
       role="radiogroup"
       aria-label={payload.question}
     >
@@ -1462,7 +1733,7 @@ function MuseChoiceCard({
               role="radio"
               aria-checked={checked}
               onClick={() => setSelectedIdx(idx)}
-              className={`grid w-full cursor-pointer grid-cols-[auto_40px_minmax(0,1fr)_auto] items-center gap-3 rounded-[12px] border p-3 text-left transition-[background-color,border-color] duration-150 ${
+              className={`grid w-full cursor-pointer grid-cols-[auto_40px_minmax(0,1fr)_auto] items-center gap-3 rounded-[14px] border p-3 text-left transition-[background-color,border-color] duration-150 ${
                 checked
                   ? "border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)]"
                   : "border-transparent hover:bg-[var(--m2-paper-2)]"
@@ -1507,15 +1778,16 @@ function MuseChoiceCard({
         })}
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] pt-4">
+      <div className="flex flex-col gap-2.5 border-t border-[var(--m2-rule-subtle)] pt-4 sm:flex-row sm:items-center sm:justify-between">
         <span className="text-xs text-[var(--m2-ink-3)]">
           {selected?.inLibrary ? "已在你的片库里，确认后直接打开" : "选中后影伴会为你生成确认卡再入队"}
         </span>
-        <div className="flex items-center gap-2">
+        <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:items-center">
           {selected ? (
             <Button
-              variant="ghost"
+              variant="secondary"
               size="sm"
+              className="h-9 w-full justify-center sm:h-8 sm:w-auto"
               onClick={() => openMediaSheet({ tmdbId: selected.tmdbId, mediaType: selected.mediaType })}
             >
               看详情
@@ -1525,6 +1797,7 @@ function MuseChoiceCard({
             variant="primary"
             size="sm"
             disabled={!selected?.inLibrary && busy}
+            className="h-9 w-full justify-center sm:h-8 sm:w-auto"
             onClick={handlePrimaryAction}
           >
             {selected?.inLibrary ? "立即播放" : "让影伴发起获取"}

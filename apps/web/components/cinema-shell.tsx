@@ -82,7 +82,7 @@ function CinemaShellInner({
   ];
 
   return (
-    <div className="m2-shell">
+    <div className={`m2-shell${active === "muse" ? " m2-shell-muse" : ""}`}>
       <header className={`m2-topbar${scrolled ? " is-scrolled" : ""}`}>
         <div className="m2-topbar-inner">
           <Link href={libraryHref} className="m2-brand" aria-label="巡影首页">
@@ -129,18 +129,20 @@ function CinemaShellInner({
 
       <main className="m2-main">{children}</main>
 
-      <footer className="m2-footer">
-        <span>巡影 Mediary · 私人影院</span>
-        <div className="m2-tabular flex flex-wrap items-center gap-3">
-          {typeof libraryCount === "number" ? (
-            <>
-              <span>共 {libraryCount} 部影视</span>
-              <span aria-hidden="true">·</span>
-            </>
-          ) : null}
-          <ThemeSwitcher />
-        </div>
-      </footer>
+      {active !== "muse" ? (
+        <footer className="m2-footer">
+          <span>巡影 Mediary · 私人影院</span>
+          <div className="m2-tabular flex flex-wrap items-center gap-3">
+            {typeof libraryCount === "number" ? (
+              <>
+                <span>共 {libraryCount} 部影视</span>
+                <span aria-hidden="true">·</span>
+              </>
+            ) : null}
+            <ThemeSwitcher />
+          </div>
+        </footer>
+      ) : null}
 
       <nav className="m2-mobile-bar" aria-label="底部导航">
         <Link href={libraryHref} className={`m2-mobile-tab${active === "library" ? " is-active" : ""}`}>

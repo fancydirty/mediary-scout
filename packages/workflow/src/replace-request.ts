@@ -5,6 +5,7 @@ import type { AuditEvent, EpisodeState, TrackedSeason } from "./domain.js";
 import { syncSeasonAgainstMetadata } from "./season-sync.js";
 import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "./ports.js";
 import type { JevJudge } from "./jev-judge.js";
+import type { SubtitleProviderConfig } from "./multi-subtitle-provider.js";
 import type { RunAcquisitionV2Request, RunAcquisitionV2Result } from "./acquisition-v2/orchestrator.js";
 import type { TitleResearchOptions } from "./acquisition-v2/title-research.js";
 import { resourceLinkKey } from "./acquisition-v2/resource-link.js";
@@ -642,6 +643,7 @@ function optionalDeps(deps: Awaited<ReturnType<typeof resolveWorkerDeps>>): {
   selectionPreference?: string;
   storageProvider?: string;
   assrtToken?: string;
+  subtitleConfig?: SubtitleProviderConfig;
   jevJudge?: JevJudge;
   agentMemory?: boolean;
   titleResearch?: TitleResearchOptions;
@@ -653,6 +655,7 @@ function optionalDeps(deps: Awaited<ReturnType<typeof resolveWorkerDeps>>): {
     ...(deps.selectionPreference ? { selectionPreference: deps.selectionPreference } : {}),
     ...(deps.storageProvider === undefined ? {} : { storageProvider: deps.storageProvider }),
     ...(deps.assrtToken === undefined ? {} : { assrtToken: deps.assrtToken }),
+    ...(deps.subtitleConfig === undefined ? {} : { subtitleConfig: deps.subtitleConfig }),
     ...(deps.jevJudge === undefined ? {} : { jevJudge: deps.jevJudge }),
     ...(deps.agentMemory === undefined ? {} : { agentMemory: deps.agentMemory }),
     // A replacement run searches and transfers like any other — without this the

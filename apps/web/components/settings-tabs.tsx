@@ -11,6 +11,7 @@ import {
   type SettingsTabId,
   type SettingsTabVisibility,
 } from "../lib/settings-tabs-model";
+import { useIsDesktop } from "../lib/use-is-desktop";
 
 /** 「内容为空即隐藏」的受观察 tab？（narrowing 供 ref map / 可见性查表用） */
 function isObserved(tab: SettingsTabId): tab is ObservedSettingsTabId {
@@ -73,6 +74,23 @@ export function SettingsTabs(props: {
   }, []);
 
   const active = resolveSettingsTab(searchParams.get("tab"), observedVisible, hash);
+  const isDesktopRail = useIsDesktop(1025);
+
+  // Horizontally center the active tab in the mobile rail without hijacking vertical page scroll
+  useEffect(() => {
+    const tabEl = document.getElementById(`settings-tab-${active}`);
+    const rail = tabEl?.parentElement;
+    if (!tabEl || !rail || window.matchMedia("(min-width: 1025px)").matches) return;
+    if (rail.scrollWidth <= rail.clientWidth) return;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const railRect = rail.getBoundingClientRect();
+    const tabRect = tabEl.getBoundingClientRect();
+    const targetLeft = Math.max(
+      0,
+      rail.scrollLeft + tabRect.left - railRect.left - (rail.clientWidth - tabRect.width) / 2,
+    );
+    rail.scrollTo({ left: targetLeft, behavior: reduced ? "auto" : "smooth" });
+  }, [active]);
 
   const select = (tab: SettingsTabId) => {
     // 显式选 tab 即废弃 legacy hash 提示：replaceState 清 URL 片段但不触发
@@ -127,7 +145,7 @@ export function SettingsTabs(props: {
       <div
         className="m2-settings-rail"
         role="tablist"
-        aria-orientation="vertical"
+        aria-orientation={isDesktopRail === false ? "horizontal" : "vertical"}
         aria-label="设置分区"
         onKeyDown={onTablistKeyDown}
       >

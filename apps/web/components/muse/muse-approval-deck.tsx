@@ -82,7 +82,7 @@ export function MuseApprovalDeck({
   const [editingReasonById, setEditingReasonById] = useState<Record<string, string>>({});
   const [editingOpenById, setEditingOpenById] = useState<Record<string, boolean>>({});
   const [driveById, setDriveById] = useState<Record<string, string>>({});
-  // Meta Muse `decision_key_release` guard: require physical keyup of Enter/Space between
+  // Accidental double-approve guard: require physical keyup of Enter/Space between
   // consecutive deck decisions AND apply a 300ms click debounce so holding or double-tapping
   // can NEVER accidentally approve the next card in the deck.
   const decisionCooldownRef = useRef<number>(0);
@@ -357,7 +357,7 @@ export function MuseApprovalDeck({
                   ) : null}
                 </div>
 
-                {/* Inline editable reason for replaceSource (Meta Muse editable-message pattern) */}
+                {/* Inline editable reason for replaceSource */}
                 {meta.editableReason && isEditingReason ? (
                   <div className="mt-2">
                     <textarea
@@ -411,7 +411,7 @@ export function MuseApprovalDeck({
                           [currentPending.approvalId]: e.target.value,
                         }))
                       }
-                      className="h-7 rounded-[8px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] px-2 text-xs text-[var(--m2-ink)] focus:border-[var(--m2-rule-strong)] focus:outline-none"
+                      className="h-7 min-w-0 flex-1 rounded-[8px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] px-2 text-xs text-[var(--m2-ink)] focus:border-[var(--m2-rule-strong)] focus:outline-none sm:flex-initial"
                     >
                       <option value="">默认主网盘</option>
                       {activeDrives.map((d) => (
@@ -425,14 +425,15 @@ export function MuseApprovalDeck({
               </div>
             </div>
 
-            {/* Footer actions */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3">
+            {/* Footer actions — balanced thumb-friendly pills on 390px mobile */}
+            <div className="flex flex-col gap-2.5 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
               <span className="text-xs text-[var(--m2-ink-3)]">未经你确认不会改动网盘与队列</span>
-              <div className="flex items-center gap-2">
+              <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:items-center">
                 <Button
-                  variant="ghost"
+                  variant="secondary"
                   size="sm"
                   disabled={disabled}
+                  className="h-10 w-full justify-center sm:h-8 sm:w-auto"
                   onKeyDown={(e) => {
                     if (e.repeat && (e.key === "Enter" || e.key === " ")) e.preventDefault();
                   }}
@@ -444,6 +445,7 @@ export function MuseApprovalDeck({
                   variant="primary"
                   size="sm"
                   disabled={disabled}
+                  className="h-10 w-full justify-center sm:h-8 sm:w-auto"
                   onKeyDown={(e) => {
                     if (e.repeat && (e.key === "Enter" || e.key === " ")) e.preventDefault();
                   }}

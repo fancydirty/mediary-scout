@@ -20,6 +20,12 @@ interface LocalSubtitlesPanelProps {
 
 const INITIAL_VISIBLE = 12;
 
+function subtitleSourceLabel(source?: string): string {
+  if (source === "subdl") return "SubDL";
+  if (source === "assrt") return "伪射手";
+  return "上传";
+}
+
 function formatBytesCompact(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
@@ -131,7 +137,12 @@ function LocalSubtitlesPanelInner({
     setNotice(null);
     setSearching(true);
     try {
-      const res = await fetch(`/api/subtitles/assrt?q=${encodeURIComponent(q)}`);
+      const qs = new URLSearchParams({
+        q,
+        tmdbId: String(tmdbId),
+        mediaType,
+      });
+      const res = await fetch(`/api/subtitles/assrt?${qs.toString()}`);
       const data = (await res.json()) as { candidates?: AssrtCandidate[]; error?: string };
       if (!res.ok) {
         setNotice({ kind: "error", text: data.error ?? "搜索失败" });
@@ -140,20 +151,22 @@ function LocalSubtitlesPanelInner({
         setCandidates(data.candidates ?? []);
       }
     } catch {
-      setNotice({ kind: "error", text: "无法连接伪射手搜索接口" });
+      setNotice({ kind: "error", text: "无法连接在线字幕搜索接口" });
     } finally {
       setSearching(false);
     }
   }
 
-  async function handleAssrtImport(candidateId: number) {
+  async function handleAssrtImport(cand: AssrtCandidate) {
     if (mutationBusyRef.current) return;
     mutationBusyRef.current = true;
     setNotice(null);
-    setImportingId(candidateId);
+    setImportingId(cand.id);
     try {
       const payload: Record<string, unknown> = {
-        candidateId,
+        candidateId: cand.id,
+        ...(cand.source ? { source: cand.source } : {}),
+        ...(cand.externalId ? { externalId: cand.externalId } : {}),
         tmdbId,
         mediaType,
         ...(seasons.length > 0 ? { allowedSeasons: seasons } : {}),
@@ -237,7 +250,7 @@ function LocalSubtitlesPanelInner({
           <span>
             {subtitles.length > 0
               ? `外挂字幕 · 已保存 ${subtitles.length} 条（本地持久化 · 六盘通用）`
-              : "外挂字幕 · 搜索伪射手或上传本地字幕"}
+              : "外挂字幕 · 搜索在线字幕或上传本地字幕"}
           </span>
         </summary>
 
@@ -285,17 +298,17 @@ function LocalSubtitlesPanelInner({
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="输入片名搜索伪射手 (assrt.net) 字幕…"
-                aria-label="搜索伪射手字幕"
+                placeholder="输入片名搜索在线字幕（伪射手 / SubDL）…"
+                aria-label="搜索在线字幕"
               />
               <button type="submit" className="secondary-button" disabled={searching || !query.trim()}>
                 <Search size={13} aria-hidden />
-                {searching ? "搜索中…" : "搜伪射手"}
+                {searching ? "搜索中…" : "搜字幕"}
               </button>
             </form>
           ) : (
             <p className="local-subtitles-hint">
-              在 <Link href="/settings">设置页</Link> 填入免费 assrt.net Token 后可一键搜索导入字幕；上方本地上传随时可用。
+              在 <Link href="/settings?tab=services">设置页 → 字幕来源</Link> 填入免费 assrt.net 或 SubDL 密钥后可一键搜索导入；上方本地上传随时可用。
             </p>
           )}
 
@@ -316,6 +329,9 @@ function LocalSubtitlesPanelInner({
                       <div className="local-subtitles-candidate-meta">
                         <span className="local-subtitles-candidate-title">{cand.title}</span>
                         <span className="local-subtitles-candidate-tags">
+                          {cand.source ? (
+                            <span className="local-subtitles-pill">{subtitleSourceLabel(cand.source)}</span>
+                          ) : null}
                           {cand.lang ? <span className="local-subtitles-pill">{cand.lang}</span> : null}
                           {cand.voteScore !== undefined ? <span>★{cand.voteScore}</span> : null}
                           {cand.releaseSite ? <span>{cand.releaseSite}</span> : null}
@@ -326,7 +342,7 @@ function LocalSubtitlesPanelInner({
                         type="button"
                         className="secondary-button local-subtitles-import-btn"
                         disabled={mutating}
-                        onClick={() => handleAssrtImport(cand.id)}
+                        onClick={() => handleAssrtImport(cand)}
                       >
                         {importingId === cand.id ? "导入中…" : "导入本地"}
                       </button>
@@ -349,7 +365,7 @@ function LocalSubtitlesPanelInner({
                       {item.fileName}
                     </span>
                     <small className="local-subtitle-meta">
-                      {formatBytesCompact(item.sizeBytes)} · {item.source === "assrt" ? "伪射手" : "上传"}
+                      {formatBytesCompact(item.sizeBytes)} · {subtitleSourceLabel(item.source)}
                     </small>
                   </div>
                   <button

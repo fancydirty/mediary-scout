@@ -245,7 +245,8 @@ body {
    Cinema Shell & Top Navigation (N1b + N13 + Top-Right Dynamic Activity Capsule)
    ========================================================================== */
 .m2-shell {
-  min-height: 100dvh;
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   background-color: var(--m2-paper);
@@ -257,11 +258,29 @@ body {
   min-width: 0;
 }
 
-.m2-container {
-  width: 100%;
-  max-width: var(--m2-page-max);
-  margin: 0 auto;
-  padding: 32px var(--m2-page-gutter) 56px;
+body:has(.m2-shell-muse) {
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.m2-shell-muse {
+  overflow: hidden;
+}
+
+.m2-shell-muse .m2-main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+@layer components {
+  .m2-container {
+    width: 100%;
+    max-width: var(--m2-page-max);
+    margin: 0 auto;
+    padding: 32px var(--m2-page-gutter) 56px;
+  }
 }
 
 .m2-topbar {
@@ -403,16 +422,18 @@ body {
   color: var(--m2-ink-2);
 }
 
-.m2-kbd {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px 6px;
-  border-radius: 6px;
-  background-color: var(--m2-paper-2);
-  border: 1px solid var(--m2-rule-subtle);
-  font-size: 11px;
-  color: var(--m2-ink-2);
-  font-weight: 500;
+@layer components {
+  .m2-kbd {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 6px;
+    border-radius: 6px;
+    background-color: var(--m2-paper-2);
+    border: 1px solid var(--m2-rule-subtle);
+    font-size: 11px;
+    color: var(--m2-ink-2);
+    font-weight: 500;
+  }
 }
 
 /* Dynamic Top-Right Activity Capsule */
@@ -522,10 +543,10 @@ body {
   inset: auto 0 0 0;
   z-index: 300;
   background-color: var(--m2-nav-bg-solid);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  border-top: 1px solid var(--m2-rule);
-  padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px));
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  border-top: 1px solid var(--m2-rule-subtle);
+  padding: 6px 12px calc(6px + env(safe-area-inset-bottom, 0px));
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
 }
@@ -546,7 +567,7 @@ body {
 
 .m2-mobile-tab.is-active {
   color: var(--m2-ink);
-  background-color: var(--m2-paper-2);
+  background-color: var(--m2-ghost-bg);
 }
 
 /* Footer */
@@ -565,7 +586,7 @@ body {
   color: var(--m2-ink-3);
 }
 
-/* Harmonized Settings Layout (BoardUI / Linear left-rail on desktop) */
+/* Harmonized Settings Layout (left-rail on desktop, horizontal rail on mobile) */
 .m2-settings-grid {
   display: grid;
   grid-template-columns: 224px minmax(0, 1fr);
@@ -690,10 +711,21 @@ body {
     position: static;
     flex-direction: row;
     overflow-x: auto;
-    padding-bottom: 8px;
+    padding-bottom: 4px;
+    padding-right: 24px;
+    scroll-snap-type: x proximity;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
+  }
+  .m2-settings-rail::-webkit-scrollbar {
+    display: none;
   }
   .m2-settings-rail-tab {
     width: auto;
+    flex-shrink: 0;
+    scroll-snap-align: start;
   }
 }
 
@@ -723,8 +755,12 @@ body {
   .m2-mobile-bar {
     display: grid;
   }
+  .m2-shell-muse .m2-main {
+    padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px));
+  }
   .m2-footer {
-    padding-bottom: 88px;
+    padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px));
+    margin-bottom: 8px;
   }
 }
 
@@ -754,7 +790,7 @@ body {
   .m2-shelf-grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 
-/* Meta Muse contextual elevation stepping inside dialogs/sheets/popovers */
+/* Contextual elevation stepping inside dialogs/sheets/popovers */
 :root .m2-dialog,
 :root .dark-elevated,
 [data-theme="spotify"] .m2-dialog,

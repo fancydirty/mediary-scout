@@ -149,3 +149,10 @@ export function haisouPills(input: { apiKeySet: boolean; fromEnv: boolean }): Se
 export function assrtPills(input: { tokenSet: boolean }): ServicePill[] {
   return input.tokenSet ? [{ label: "已配置", tone: "on" }] : [{ label: "未配置", tone: "off" }];
 }
+
+/** SubDL：官方免费 REST API，支持按 TMDB ID 精准匹配中文字幕。 */
+export function subdlPills(input: { apiKeySet: boolean }): ServicePill[] {
+  return input.apiKeySet
+    ? [{ label: "已配置", tone: "on" }, { label: "TMDB 精准匹配", tone: "neutral" }]
+    : [{ label: "未配置", tone: "off" }];
+}

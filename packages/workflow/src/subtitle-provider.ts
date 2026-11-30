@@ -10,8 +10,14 @@ const ASSRT_FETCH_TIMEOUT_MS = 15000;
 
 export type AssrtFetchJson = (url: string) => Promise<unknown>;
 
+export type SubtitleCandidateSource = "assrt" | "subdl";
+
 export interface AssrtCandidate {
   id: number;
+  /** Subtitle source brand (absent on legacy assrt callers → defaults to "assrt"). */
+  source?: SubtitleCandidateSource;
+  /** Provider-specific external key (e.g. SubDL path) for stateless detail fetches. */
+  externalId?: string;
   /** native_name(中文名)· videoname(发布名),给 agent 语义判断用。 */
   title: string;
   /** 语言标签,如 "英 简 双语"。空串表示未知。 */
@@ -30,11 +36,12 @@ export interface AssrtSubtitleFile {
 }
 
 /** The subtitle-provider surface the orchestrator/sandbox depend on (search +
- *  detail). AssrtSubtitleProvider implements it; tests inject a spy of the same
- *  shape. Named so the shape isn't hand-duplicated across call sites. */
+ *  detail). AssrtSubtitleProvider & CompositeSubtitleProvider implement it;
+ *  tests inject a spy of the same shape. */
 export interface AssrtProviderPort {
   search(keyword: string): Promise<AssrtCandidate[]>;
   detail(id: number): Promise<AssrtSubtitleFile[]>;
+  resolveCandidateSource?(id: number): SubtitleCandidateSource | undefined;
 }
 
 export interface AssrtSubtitleProviderOptions {

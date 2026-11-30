@@ -3,6 +3,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { NextRequest } from "next/server";
 import { InMemoryWorkflowRepository } from "@media-track/workflow";
 
+vi.mock("server-only", () => ({}));
+
 class CountingMuseRepo extends InMemoryWorkflowRepository {
   public appendCount = 0;
   public memoryUpsertCount = 0;
@@ -91,6 +93,7 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
     return { status: "queued", message: "已入队" };
   },
   getAssrtToken: async () => null,
+  getAccountSubtitleConfig: async () => ({}),
   getSearchView: async () => ({ state: "ready", candidates: [] }),
 }));
 

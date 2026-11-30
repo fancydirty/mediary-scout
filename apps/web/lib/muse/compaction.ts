@@ -1,7 +1,7 @@
 /**
  * Single-thread Muse Rolling Summary & Token-Budgeted Context Compaction.
  *
- * Grounded in Meta Muse / Claude Code / OpenClaw / Pi production harness findings:
+ * Production single-thread compaction invariants:
  *  - Hybrid token budgeting using `tokenx@2.2.2` (MIT, ~1.15% error on Simplified Chinese)
  *    calibrated with real `lastPromptTokens` usage from the provider.
  *  - Monotonic DB cursor (`after: { createdAt, id }`) so lifelong threads >200 messages

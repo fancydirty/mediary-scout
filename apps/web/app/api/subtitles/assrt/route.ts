@@ -1,7 +1,9 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
-  AssrtSubtitleProvider,
+  createSubtitleProviderFromConfig,
+  hasAnySubtitleSource,
   ingestAssrtSubtitlePackage,
+  type SubtitleCandidateSource,
 } from "@media-track/workflow";
 import {
   BodyTooLargeError,
@@ -16,11 +18,17 @@ import {
 } from "../../../../lib/subtitle-api-auth";
 import {
   getAccountScopedSettings,
-  getAssrtToken,
+  getAccountSubtitleConfig,
   getWorkflowRepository,
 } from "../../../../lib/workflow-runtime";
 
 const MAX_ASSRT_JSON_BODY_BYTES = 64 * 1024;
+
+function parseCandidateSource(raw: unknown): SubtitleCandidateSource | null {
+  if (raw === undefined || raw === null || raw === "") return "assrt";
+  if (raw === "subdl" || raw === "assrt") return raw;
+  return null;
+}
 
 export async function GET(request: NextRequest) {
   await connection();
@@ -35,15 +43,25 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const token = await getAssrtToken(getAccountScopedSettings(auth.accountId));
-  if (!token) {
+  const subtitleCfg = await getAccountSubtitleConfig(getAccountScopedSettings(auth.accountId));
+  if (!hasAnySubtitleSource(subtitleCfg)) {
     return NextResponse.json(
-      { error: "请先在设置页配置 assrt.net Token" },
+      { error: "请先在设置页配置 assrt.net 或 SubDL 免费字幕密钥" },
       { status: 400, headers: SUBTITLE_NO_STORE },
     );
   }
 
-  const provider = new AssrtSubtitleProvider({ token });
+  const tmdbIdParam = parsePositiveInt(request.nextUrl.searchParams.get("tmdbId"));
+  const mediaTypeParam = parseSubtitleMediaType(request.nextUrl.searchParams.get("mediaType"));
+  const provider = createSubtitleProviderFromConfig({
+    ...subtitleCfg,
+    ...(tmdbIdParam ? { tmdbId: tmdbIdParam } : {}),
+    ...(mediaTypeParam ? { mediaType: mediaTypeParam } : {}),
+    signal: request.signal,
+  });
+  if (!provider) {
+    return NextResponse.json({ candidates: [] }, { headers: SUBTITLE_NO_STORE });
+  }
   const candidates = await provider.search(keyword);
   return NextResponse.json({ candidates }, { headers: SUBTITLE_NO_STORE });
 }
@@ -84,10 +102,34 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const token = await getAssrtToken(getAccountScopedSettings(auth.accountId));
-  if (!token) {
+  const source = parseCandidateSource(body["source"]);
+  if (!source) {
     return NextResponse.json(
-      { error: "请先在设置页配置 assrt.net Token" },
+      { error: "无效的字幕来源参数（仅支持 assrt / subdl）" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+  const externalId =
+    typeof body["externalId"] === "string" && body["externalId"].trim()
+      ? body["externalId"].trim().slice(0, 300)
+      : undefined;
+  if (source === "subdl" && !externalId) {
+    return NextResponse.json(
+      { error: "缺少有效的字幕候选 externalId" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  const subtitleCfg = await getAccountSubtitleConfig(getAccountScopedSettings(auth.accountId));
+  const provider = createSubtitleProviderFromConfig({
+    ...subtitleCfg,
+    tmdbId,
+    mediaType,
+    signal: request.signal,
+  });
+  if (!provider) {
+    return NextResponse.json(
+      { error: "请先在设置页配置 assrt.net 或 SubDL 免费字幕密钥" },
       { status: 400, headers: SUBTITLE_NO_STORE },
     );
   }
@@ -115,8 +157,13 @@ export async function POST(request: NextRequest) {
   const repository = getWorkflowRepository();
   let result: Awaited<ReturnType<typeof ingestAssrtSubtitlePackage>>;
   try {
-    const provider = new AssrtSubtitleProvider({ token });
-    const files = await provider.detail(candidateId);
+    const fetchFiles = () =>
+      provider.detailByCandidate({
+        id: candidateId,
+        source,
+        ...(externalId ? { externalId } : {}),
+      });
+    const files = await fetchFiles();
     if (files.length === 0) {
       return NextResponse.json(
         { ok: false, error: "该字幕包详情为空或暂时不可用，请换一个候选。" },
@@ -131,7 +178,9 @@ export async function POST(request: NextRequest) {
       mediaType,
       candidateId,
       files,
-      refreshFiles: () => provider.detail(candidateId),
+      source,
+      sourceRef: `${source}:${externalId ?? candidateId}`,
+      refreshFiles: fetchFiles,
       ...(allowedSeasons ? { allowedSeasons } : {}),
       ...(seasonNumber !== null ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),
       ...(targetEpisodeCode ? { targetEpisodeCode } : {}),

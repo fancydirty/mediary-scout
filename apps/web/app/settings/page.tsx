@@ -22,6 +22,7 @@ import { LlmConfigForm } from "../../components/llm-config-form";
 import { RestoreFreeLlmButton } from "../../components/restore-free-llm-button";
 import { TmdbApiKeyForm } from "../../components/tmdb-api-key-form";
 import { AssrtTokenForm } from "../../components/assrt-token-form";
+import { SubdlApiKeyForm } from "../../components/subtitle-sources-form";
 import { ProwlarrConfigForm } from "../../components/prowlarr-config-form";
 import { HaisouConfigForm } from "../../components/haisou-config-form";
 import { JevPrefilterForm } from "../../components/jev-prefilter-form";
@@ -34,7 +35,7 @@ import {
   memoryStatsForUi,
   toMemoryItem,
 } from "../../lib/agent-memory-server";
-import { assrtPills, haisouPills, isEnvBackedValue, jevPills, llmPills, pansouPills, prowlarrPills, tmdbPills } from "../../lib/service-status";
+import { assrtPills, haisouPills, isEnvBackedValue, jevPills, llmPills, pansouPills, prowlarrPills, subdlPills, tmdbPills } from "../../lib/service-status";
 import { PanSouConfigForm } from "../../components/pansou-config-form";
 import { DailySweepForm } from "../../components/daily-sweep-form";
 import { PatrolConcurrencyForm } from "../../components/patrol-concurrency-form";
@@ -54,6 +55,7 @@ import {
 import {
   getAccountConnectedStorages,
   getAccountScopedSettings,
+  getAccountSubtitleConfig,
   getCurrentAccountId,
   getCurrentAccountSummary,
   isMultiUserEnabled,
@@ -74,7 +76,6 @@ import {
   LLM_MODEL_ID_SETTING_KEY,
   LLM_API_KEY_SETTING_KEY,
   TMDB_API_KEY_SETTING_KEY,
-  ASSRT_TOKEN_SETTING_KEY,
   PROWLARR_BASE_URL_SETTING_KEY,
   PROWLARR_API_KEY_SETTING_KEY,
   getProwlarrConfig,
@@ -718,7 +719,9 @@ async function ResourceProviderSection() {
 async function SubtitleSourceSection() {
   await connection();
   const repository = getAccountScopedSettings(await getCurrentAccountId());
-  const tokenSet = Boolean((await repository.getSetting(ASSRT_TOKEN_SETTING_KEY))?.trim());
+  const subtitleCfg = await getAccountSubtitleConfig(repository);
+  const tokenSet = Boolean(subtitleCfg.assrtToken);
+  const subdlKeySet = Boolean(subtitleCfg.subdlApiKey);
 
   return (
     <section className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
@@ -728,17 +731,17 @@ async function SubtitleSourceSection() {
             <Subtitles size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
             字幕来源
           </h2>
-          <p className="panel-note">外挂中文字幕自动补全</p>
+          <p className="panel-note">外挂中文字幕自动补全（支持多源并行检索，本地持久化卷六盘通用）</p>
         </div>
       </div>
       <ServiceBlock
         name="assrt.net 字幕"
         pills={assrtPills({ tokenSet })}
-        summary="非国产内容自动补外挂中文字幕，保存至本地持久化卷，六大网盘通用、零网盘配额消耗。"
+        summary="伪射手官方免费 API：自动搜非国产内容中文字幕，支持自动解压 .zip 并将 GB18030/UTF-16 转码为 UTF-8。"
         details={
           <>
             <p>
-              外挂中文字幕来源：assrt.net（伪射手）有免费官方 API，agent 获取非国产剧集/电影时会自动搜字幕候选，直接下载（支持自动解压 .zip 字幕包并将 GB18030/UTF-16 转码为 UTF-8）保存到服务端本地持久化卷，六大网盘（115 / 夸克 / UC / 光鸭 / 123 / 天翼）全部通用、不消耗网盘 API 与离线配额，虚拟 Emby 播放时直接加载。你也可以在任意已追踪影视的详情页手动搜索导入或上传本地字幕。免费申请 Token，留空将关闭自动与手动伪射手搜索导入（详情页本地上传字幕始终可用）。国产内容原生中文对白，不需要此功能。
+              assrt.net（伪射手）提供免费官方 API，agent 获取非国产剧集/电影时会自动搜字幕候选，直接下载保存到服务端本地持久化卷，六大网盘（115 / 夸克 / UC / 光鸭 / 123 / 天翼）全部通用、不消耗网盘 API 与离线配额，虚拟 Emby 播放时直接加载。国产内容原生中文对白，不需要此功能。
             </p>
             <p>
               了解 assrt.net{" "}
@@ -754,6 +757,27 @@ async function SubtitleSourceSection() {
         }
       >
         <AssrtTokenForm tokenSet={tokenSet} />
+      </ServiceBlock>
+
+      <ServiceBlock
+        name="SubDL 官方免费字幕"
+        pills={subdlPills({ apiKeySet: subdlKeySet })}
+        summary="官方免费 REST API，支持按 TMDB ID 精准匹配海外电影/美剧中文字幕，与伪射手互补。"
+        details={
+          <>
+            <p>
+              SubDL 提供免费官方 API，支持直接用影片 TMDB ID 检索中文字幕包，海外新片与美剧覆盖率高。可与 assrt.net 同时启用，后台与详情页会自动汇总多个来源的候选。
+            </p>
+            <p>
+              前往{" "}
+              <a href="https://subdl.com/panel/api" target="_blank" rel="noopener noreferrer">
+                SubDL 控制台免费申请 API Key <ExternalLink size={12} style={{ verticalAlign: "-1px" }} />
+              </a>
+            </p>
+          </>
+        }
+      >
+        <SubdlApiKeyForm apiKeySet={subdlKeySet} />
       </ServiceBlock>
     </section>
   );

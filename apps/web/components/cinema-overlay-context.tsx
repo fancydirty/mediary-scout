@@ -104,7 +104,7 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
       <div
         role="status"
         aria-live="polite"
-        className={`fixed bottom-6 left-1/2 z-[600] -translate-x-1/2 rounded-full border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)] px-5 py-3 text-[13px] font-medium text-[var(--m2-ink)] shadow-[var(--m2-shadow-overlay)] transition-[opacity,transform,visibility] duration-200 ${
+        className={`fixed bottom-6 left-1/2 z-[650] -translate-x-1/2 rounded-full border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)] px-5 py-3 text-[13px] font-medium text-[var(--m2-ink)] shadow-[var(--m2-shadow-overlay)] transition-[opacity,transform,visibility] duration-200 ${
           toastMsg ? "visible translate-y-0 opacity-100" : "invisible translate-y-4 opacity-0 pointer-events-none"
         }`}
       >

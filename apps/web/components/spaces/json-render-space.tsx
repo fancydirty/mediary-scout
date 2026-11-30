@@ -72,6 +72,8 @@ export interface JsonRenderSpaceProps {
   actionableNotices: SpaceNoticeItem[];
   recentNotices: SpaceNoticeItem[];
   onPlayedKeyToggle?: (key: string, played: boolean) => void;
+  /** Optional handler to open Split-View Muse beside the current Space instead of navigating away. */
+  onAskMuse?: ((prompt: string) => void) | undefined;
 }
 
 interface ActionRuntimeDeps {
@@ -82,6 +84,7 @@ interface ActionRuntimeDeps {
   storageId?: string | undefined;
   isDemo: boolean;
   onPlayedKeyToggle?: ((key: string, played: boolean) => void) | undefined;
+  onAskMuse?: ((prompt: string) => void) | undefined;
 }
 
 interface RuntimeLiveData {
@@ -291,8 +294,14 @@ const { registry: SPACE_COMPONENT_REGISTRY } = defineRegistry(mediarySpaceCatalo
 
     MetricStrip: ({ props }) => {
       const items = Array.isArray(props.items) ? props.items : [];
+      let mobileCols = "grid-cols-2 gap-2.5";
+      if (items.length <= 1) {
+        mobileCols = "grid-cols-1 gap-2.5";
+      } else if (items.length === 3) {
+        mobileCols = "grid-cols-3 gap-2";
+      }
       return (
-      <div className="m2-tabular grid grid-cols-2 gap-3 sm:flex sm:flex-wrap">
+      <div className={`m2-tabular grid ${mobileCols} sm:flex sm:flex-wrap sm:gap-3`}>
         {items.map((item, idx) => {
           const valColor =
             item.tone === "accent"
@@ -305,10 +314,10 @@ const { registry: SPACE_COMPONENT_REGISTRY } = defineRegistry(mediarySpaceCatalo
           return (
             <div
               key={`${item.label}-${idx}`}
-              className="flex min-w-[132px] flex-col rounded-[14px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-4 py-3"
+              className="flex min-w-0 flex-col rounded-[14px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-3 py-2.5 sm:min-w-[132px] sm:px-4 sm:py-3"
             >
-              <span className="text-[11px] text-[var(--m2-ink-3)]">{item.label}</span>
-              <span className={`mt-1 text-lg font-semibold ${valColor}`}>{String(item.value)}</span>
+              <span className="truncate text-[11px] text-[var(--m2-ink-3)]">{item.label}</span>
+              <span className={`mt-1 text-base font-semibold sm:text-lg ${valColor}`}>{String(item.value)}</span>
             </div>
           );
         })}
@@ -363,12 +372,12 @@ const { registry: SPACE_COMPONENT_REGISTRY } = defineRegistry(mediarySpaceCatalo
       }
 
       return (
-        <div className="flex flex-col gap-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-col gap-2.5">
+          <div className="flex items-center gap-2 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:flex-wrap sm:justify-between sm:overflow-visible">
+            <div className="flex shrink-0 items-center gap-2">
               {props.showMediaType ? (
                 <div
-                  className="inline-flex items-center gap-[2px] rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] p-[3px]"
+                  className="inline-flex shrink-0 items-center gap-[2px] rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] p-[3px]"
                   role="group"
                   aria-label="筛选影片类型"
                 >
@@ -388,7 +397,7 @@ const { registry: SPACE_COMPONENT_REGISTRY } = defineRegistry(mediarySpaceCatalo
                         set("/filters/mediaType", opt.id);
                         set("/ui/leadIdx", 0);
                       }}
-                      className={`h-[28px] cursor-pointer rounded-full px-3 text-xs font-medium transition-[background-color,color] duration-150 ${
+                      className={`h-[28px] cursor-pointer whitespace-nowrap rounded-full px-3 text-xs font-medium transition-[background-color,color] duration-150 ${
                         mediaType === opt.id
                           ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
                           : "text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)]"
@@ -408,7 +417,7 @@ const { registry: SPACE_COMPONENT_REGISTRY } = defineRegistry(mediarySpaceCatalo
                     set("/filters/onlyUnwatched", !onlyUnwatched);
                     set("/ui/leadIdx", 0);
                   }}
-                  className={`inline-flex h-[34px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors ${
+                  className={`inline-flex h-[34px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border px-3 text-xs font-medium transition-colors ${
                     onlyUnwatched
                       ? "border-[var(--m2-accent)]/40 bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
                       : "border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)]"
@@ -421,7 +430,7 @@ const { registry: SPACE_COMPONENT_REGISTRY } = defineRegistry(mediarySpaceCatalo
             </div>
 
             {props.showSort ? (
-              <div className="flex items-center gap-2">
+              <div className="flex shrink-0 items-center gap-2">
                 <select
                   aria-label="排序方式"
                   value={sortBy}
@@ -429,7 +438,7 @@ const { registry: SPACE_COMPONENT_REGISTRY } = defineRegistry(mediarySpaceCatalo
                     set("/filters/sortBy", e.target.value);
                     set("/ui/leadIdx", 0);
                   }}
-                  className="h-[34px] cursor-pointer rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-3 text-xs text-[var(--m2-ink-2)] focus:border-[var(--m2-rule-strong)] focus:outline-none"
+                  className="h-[34px] shrink-0 cursor-pointer rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-3 text-xs text-[var(--m2-ink-2)] focus:border-[var(--m2-rule-strong)] focus:outline-none"
                 >
                   <option value="default">智能排序</option>
                   <option value="year_desc">最新年份优先</option>
@@ -450,29 +459,31 @@ const { registry: SPACE_COMPONENT_REGISTRY } = defineRegistry(mediarySpaceCatalo
             ) : null}
           </div>
 
-          {props.showRules ? (
-            <div className="flex flex-wrap items-center gap-2">
-              {removableChips.length > 0
-                ? removableChips.map((chip) => (
-                    <button
-                      key={chip.key}
-                      type="button"
-                      onClick={() => toggleClearKey(chip.key)}
-                      title="点击移除这条规则"
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] px-2.5 py-1 text-xs text-[var(--m2-ink-2)] hover:border-[var(--m2-rule-strong)] hover:text-[var(--m2-ink)]"
-                    >
-                      <span>{chip.label}</span>
-                      <X size={11} aria-hidden="true" />
-                    </button>
-                  ))
-                : rules.map((r) => (
-                    <span
-                      key={r}
-                      className="rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-2.5 py-1 text-xs text-[var(--m2-ink-3)]"
-                    >
-                      {r}
-                    </span>
-                  ))}
+          {props.showRules && removableChips.length > 0 ? (
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:flex-wrap sm:overflow-visible">
+              {removableChips.map((chip) => (
+                <button
+                  key={chip.key}
+                  type="button"
+                  onClick={() => toggleClearKey(chip.key)}
+                  title="点击移除这条规则"
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] px-2.5 py-1 text-xs text-[var(--m2-ink-2)] hover:border-[var(--m2-rule-strong)] hover:text-[var(--m2-ink)]"
+                >
+                  <span>{chip.label}</span>
+                  <X size={11} aria-hidden="true" />
+                </button>
+              ))}
+            </div>
+          ) : props.showRules && rules.length > 0 ? (
+            <div className="hidden flex-wrap items-center gap-2 sm:flex">
+              {rules.map((r) => (
+                <span
+                  key={r}
+                  className="rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-2.5 py-1 text-xs text-[var(--m2-ink-3)]"
+                >
+                  {r}
+                </span>
+              ))}
             </div>
           ) : null}
         </div>
@@ -823,7 +834,7 @@ const { registry: SPACE_COMPONENT_REGISTRY } = defineRegistry(mediarySpaceCatalo
                 </div>
                 {airingShows.length === 0 ? (
                   <p className="m-0 py-4 text-xs text-[var(--m2-ink-3)]">
-                    当前片库暂无连载中剧集，按 ⌘K 搜新番或新剧即可开启自动追更。
+                    当前片库暂无连载中剧集，点顶部搜索即可开启新剧或新番自动追更。
                   </p>
                 ) : (
                   <div className="flex flex-col divide-y divide-[var(--m2-rule-subtle)]">
@@ -1227,6 +1238,10 @@ export function createSpaceActionHandlers(refs: {
     askMuse: async (params: Record<string, unknown>) => {
       const prompt = typeof params.prompt === "string" ? params.prompt.trim() : "";
       if (!prompt) return;
+      if (depsRef.current.onAskMuse) {
+        depsRef.current.onAskMuse(prompt);
+        return;
+      }
       const qs = new URLSearchParams({ ask: prompt });
       if (depsRef.current.storageId) qs.set("w", depsRef.current.storageId);
       depsRef.current.router.push(`/muse?${qs.toString()}`);
@@ -1493,6 +1508,7 @@ export function JsonRenderSpace(props: JsonRenderSpaceProps) {
     storageId: props.storageId,
     isDemo: props.isDemo,
     onPlayedKeyToggle: props.onPlayedKeyToggle,
+    onAskMuse: props.onAskMuse,
   });
   depsRef.current = {
     openMediaSheet,
@@ -1502,6 +1518,7 @@ export function JsonRenderSpace(props: JsonRenderSpaceProps) {
     storageId: props.storageId,
     isDemo: props.isDemo,
     onPlayedKeyToggle: props.onPlayedKeyToggle,
+    onAskMuse: props.onAskMuse,
   };
 
   const querySignature = `${props.slug}:${JSON.stringify(props.doc.query.filters)}`;

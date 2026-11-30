@@ -61,7 +61,7 @@ export async function DELETE(request: NextRequest) {
   const sp = request.nextUrl.searchParams;
   const messageId = sp.get("messageId")?.trim();
 
-  // Surgical single-message delete (Meta Muse style); also resolve account-scoped client ID alias
+  // Surgical single-message delete; also resolve account-scoped client ID alias
   if (messageId) {
     if (!repo.deleteMuseMessage) {
       return NextResponse.json({ error: "当前存储不支持单条删除" }, { status: 501 });

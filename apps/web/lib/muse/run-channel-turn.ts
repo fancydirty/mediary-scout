@@ -48,6 +48,7 @@ import {
   saveRecentChoicesForUser,
   stagePendingConfirmation,
 } from "./channel-store";
+import { loadMuseBrainDocs } from "./brain-files";
 import { extractPlainTextFromPartsJson, maybeCompactMuseThread } from "./compaction";
 import { executeMuseAction } from "./execute-action";
 import { buildMuseSystemPrompt, createMuseTools } from "./muse-tools";
@@ -519,9 +520,10 @@ async function executeMuseChannelTurnInner(params: {
     }
   }
 
-  // Load Muse context: memories, spaces, rolling summary, and uncompacted working context
-  const [memories, existingSpaces, threadState] = await Promise.all([
+  // Load Muse context: memories, cognitive brain docs, spaces, rolling summary, and uncompacted working context
+  const [memories, brainDocs, existingSpaces, threadState] = await Promise.all([
     repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
+    loadMuseBrainDocs(repo, accountId),
     repo.listMuseSpaces ? repo.listMuseSpaces(accountId) : Promise.resolve([]),
     repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
   ]);
@@ -601,7 +603,7 @@ async function executeMuseChannelTurnInner(params: {
       ? "\n\n【当前沟通渠道：微信文字对话】请保持回复简洁清晰，勿使用复杂 Markdown 表格；如果触发了入库/换源/补字幕待确认，告知用户直接回复「确认」即可开始。"
       : "\n\n【当前沟通渠道：Telegram 对话】回复简洁清晰；如果触发了入库/换源/补字幕待确认，界面会自动附带确认按钮，提示用户点下方按钮确认即可。";
 
-  const systemPrompt = `${buildMuseSystemPrompt({ memories, existingSpaces, threadState })}${channelAddendum}`;
+  const systemPrompt = `${buildMuseSystemPrompt({ memories, brainDocs, existingSpaces, threadState })}${channelAddendum}`;
 
   const result = await generateText({
     model,

@@ -1014,6 +1014,7 @@ export function buildAccountContextResolver(): ResolveAccountWorkerContext {
     const driveProvider =
       (await getAccountStorageCredentials(accountId, connectedStorageId))?.provider ?? "pan115";
     const assrtToken = await getAssrtToken(scoped);
+    const subtitleConfig = await getAccountSubtitleConfig(scoped);
     // Web reference (alternate titles, fan-season ↔ episode mapping) follows THIS
     // account's LLM endpoint — DeepSeek's search when that is what they configured.
     const titleResearch = await resolveTitleResearchOptions(scoped);
@@ -1041,6 +1042,7 @@ export function buildAccountContextResolver(): ResolveAccountWorkerContext {
       // their own Kilo/BYO verdict.
       llmConfig,
       ...(assrtToken === undefined ? {} : { assrtToken }),
+      subtitleConfig,
       titleResearch,
       ...(jevJudge === undefined ? {} : { jevJudge }),
       agentMemory,
@@ -1462,15 +1464,37 @@ export async function resolveTitleResearchOptions(
 export const TMDB_API_KEY_SETTING_KEY = "tmdb_api_key";
 
 export const ASSRT_TOKEN_SETTING_KEY = "assrt_token";
+export const SUBDL_API_KEY_SETTING_KEY = "subdl_api_key";
 
 /** The user's assrt.net subtitle API token (Settings → 字幕来源). Undefined when
- *  unset/blank → the orchestrator skips the subtitle flow entirely (the agent
- *  never sees viewSubtitleSnapshot/transferSubtitle). Free registration, BYO-token. */
+ *  unset/blank → the orchestrator skips assrt unless another source is active. */
 export async function getAssrtToken(
   repository: { getSetting(key: string): Promise<string | null> },
 ): Promise<string | undefined> {
   const value = (await repository.getSetting(ASSRT_TOKEN_SETTING_KEY))?.trim();
   return value ? value : undefined;
+}
+
+/** Optional SubDL official free REST API key (Settings → 字幕来源). */
+export async function getSubdlApiKey(
+  repository: { getSetting(key: string): Promise<string | null> },
+): Promise<string | undefined> {
+  const value = (await repository.getSetting(SUBDL_API_KEY_SETTING_KEY))?.trim();
+  return value ? value : undefined;
+}
+
+/** Combined account-scoped subtitle configuration across official free APIs (assrt.net + SubDL). */
+export async function getAccountSubtitleConfig(
+  repository: { getSetting(key: string): Promise<string | null> },
+): Promise<{ assrtToken?: string; subdlApiKey?: string }> {
+  const [assrtToken, subdlApiKey] = await Promise.all([
+    getAssrtToken(repository),
+    getSubdlApiKey(repository),
+  ]);
+  return {
+    ...(assrtToken ? { assrtToken } : {}),
+    ...(subdlApiKey ? { subdlApiKey } : {}),
+  };
 }
 
 /** Author-deployed CF Worker that proxies TMDB with the author's key (KV-cached).

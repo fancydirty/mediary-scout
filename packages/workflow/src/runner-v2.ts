@@ -31,6 +31,7 @@ import {
   createLocalSubtitleLandingPort,
   type LocalSubtitleLandingPort,
 } from "./local-subtitles.js";
+import { hasAnySubtitleSource, type SubtitleProviderConfig } from "./multi-subtitle-provider.js";
 
 /**
  * Phase 7d — production persist wrappers on the V2 engine. These mirror the old
@@ -66,6 +67,8 @@ interface TvV2Common {
   storageProvider?: string;
   /** assrt token (Settings → 字幕来源). Undefined = 字幕流程不触发。 */
   assrtToken?: string;
+  /** Multi-source subtitle config (assrt.net + SubDL). */
+  subtitleConfig?: SubtitleProviderConfig;
   /** Optional Jev candidate prefilter (Settings); resolved per account by the worker. */
   jevJudge?: JevJudge;
   /** Agent memory on/off (Settings → AI 模型, default on). When on, the repository
@@ -102,6 +105,7 @@ function passthrough(
   selectionPreference?: string;
   storageProvider?: string;
   assrtToken?: string;
+  subtitleConfig?: SubtitleProviderConfig;
   localSubtitlePort?: LocalSubtitleLandingPort;
   jevJudge?: JevJudge;
   memory?: { store: AgentMemoryStore; accountId: string; drive?: string };
@@ -118,6 +122,7 @@ function passthrough(
     ...(input.selectionPreference === undefined ? {} : { selectionPreference: input.selectionPreference }),
     ...(input.storageProvider === undefined ? {} : { storageProvider: input.storageProvider }),
     ...(input.assrtToken === undefined ? {} : { assrtToken: input.assrtToken }),
+    ...(input.subtitleConfig === undefined ? {} : { subtitleConfig: input.subtitleConfig }),
     ...(input.jevJudge === undefined ? {} : { jevJudge: input.jevJudge }),
     ...(input.titleResearch === undefined ? {} : { titleResearch: input.titleResearch }),
     ...(input.drives === undefined ? {} : { drives: input.drives }),
@@ -130,8 +135,13 @@ function localSubtitlePortOption(input: {
   title: MediaTitle;
   seasons?: readonly number[];
   assrtToken?: string;
+  subtitleConfig?: SubtitleProviderConfig;
 }): { localSubtitlePort?: LocalSubtitleLandingPort } {
-  if (!input.assrtToken || !input.assrtToken.trim()) return {};
+  const effectiveCfg: SubtitleProviderConfig = {
+    ...(input.subtitleConfig ?? {}),
+    ...(input.assrtToken ? { assrtToken: input.assrtToken } : {}),
+  };
+  if (!hasAnySubtitleSource(effectiveCfg)) return {};
   if (!input.repository.upsertLocalSubtitle || !input.repository.listLocalSubtitles) return {};
   const allowedSeasons = input.seasons?.filter((s) => Number.isInteger(s) && s > 0);
   return {
@@ -1491,6 +1501,8 @@ export async function runMovieAcquisitionV2AndPersist(input: {
   storageProvider?: string;
   /** assrt token (Settings → 字幕来源). Undefined = 字幕流程不触发。 */
   assrtToken?: string;
+  /** Multi-source subtitle config (assrt.net + SubDL). */
+  subtitleConfig?: SubtitleProviderConfig;
   /** Optional Jev candidate prefilter (Settings); resolved per account by the worker. */
   jevJudge?: JevJudge;
   /** See TvV2Common.agentMemory. */
@@ -1534,6 +1546,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
     ...(input.selectionPreference === undefined ? {} : { selectionPreference: input.selectionPreference }),
     ...(input.storageProvider === undefined ? {} : { storageProvider: input.storageProvider }),
     ...(input.assrtToken === undefined ? {} : { assrtToken: input.assrtToken }),
+    ...(input.subtitleConfig === undefined ? {} : { subtitleConfig: input.subtitleConfig }),
     ...(input.jevJudge === undefined ? {} : { jevJudge: input.jevJudge }),
     ...(input.userRequest === undefined ? {} : { userRequest: input.userRequest }),
     ...(input.priorObtained === undefined ? {} : { priorObtained: input.priorObtained }),

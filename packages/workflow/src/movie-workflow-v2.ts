@@ -24,6 +24,7 @@ import type { AgentToolEvent } from "./acquisition-v2/activity.js";
 import { runAcquisitionV2, type RunAcquisitionV2Request, type RunAcquisitionV2Result } from "./acquisition-v2/orchestrator.js";
 import type { JevJudge } from "./jev-judge.js";
 import type { LocalSubtitleLandingPort } from "./local-subtitles.js";
+import type { SubtitleProviderConfig } from "./multi-subtitle-provider.js";
 import { getQualityGuidance, getSearchRecipe } from "./acquisition-v2/search-profile.js";
 import { cleanSelectionPreferenceForPrompt, appliedSelectionPreference } from "./selection-preference.js";
 import { ensureMediaLibraryDirectory } from "./media-library-folder.js";
@@ -57,6 +58,8 @@ export interface RunMovieAcquisitionV2Request {
   storageProvider?: string;
   /** assrt token (Settings → 字幕来源). Undefined = 字幕流程不触发。 */
   assrtToken?: string;
+  /** Multi-source subtitle config (assrt.net + SubDL). */
+  subtitleConfig?: SubtitleProviderConfig;
   /** Local persistent-volume subtitle landing port (shared across all 6 drives). */
   localSubtitlePort?: LocalSubtitleLandingPort;
   /** Optional Jev candidate prefilter (see orchestrator.jevJudge). */
@@ -141,6 +144,7 @@ export async function runMovieAcquisitionV2(
     ...(request.title.originCountries === undefined ? {} : { originCountries: request.title.originCountries }),
     ...(request.storageProvider === undefined ? {} : { storageProvider: request.storageProvider }),
     ...(request.assrtToken === undefined ? {} : { assrtToken: request.assrtToken }),
+    ...(request.subtitleConfig === undefined ? {} : { subtitleConfig: request.subtitleConfig }),
     ...(request.localSubtitlePort === undefined ? {} : { localSubtitlePort: request.localSubtitlePort }),
     ...(request.jevJudge === undefined ? {} : { jevJudge: request.jevJudge }),
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),

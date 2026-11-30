@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import * as Popover from "@radix-ui/react-popover";
 import { Check, Copy, ExternalLink, Film, Loader2, MonitorPlay, Play, RefreshCw, Sparkles, X } from "lucide-react";
 import {
   PLAYBACK_TICKS_PER_SECOND,
@@ -570,8 +571,12 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
           </div>
         ) : (
           <div className="flex-1 overflow-y-auto">
-            {/* Backdrop Banner */}
-            <div className="relative h-[230px] bg-[var(--m2-paper-2)]">
+            {/* Backdrop Banner — collapses cleanly when backdrop artwork is absent */}
+            <div
+              className={`relative bg-[var(--m2-paper-2)] ${
+                backdropUrl ? "h-[200px] sm:h-[230px]" : "h-[84px] bg-gradient-to-b from-[var(--m2-paper-2)] to-[var(--m2-paper-1)]"
+              }`}
+            >
               {backdropUrl ? (
                 // eslint-disable-next-line @next/next/no-img-element
                 <img
@@ -591,7 +596,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
               </button>
             </div>
 
-            <div className="p-6">
+            <div className="p-5 sm:p-6">
               <p className="m2-tabular mb-2 flex flex-wrap items-center gap-2 text-xs font-medium text-[var(--m2-ink-2)]">
                 <span>{view.year}</span>
                 <span className="text-[var(--m2-ink-3)]" aria-hidden="true">·</span>
@@ -628,21 +633,21 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                 </p>
               ) : null}
 
-              {/* Clean 3-column human specs */}
-              <div className="m2-tabular my-5 grid grid-cols-1 gap-4 border-y border-[var(--m2-rule-subtle)] py-4 sm:grid-cols-3">
-                <div>
-                  <div className="text-xs text-[var(--m2-ink-3)]">所在网盘与画质</div>
-                  <div className="mt-1 text-[13px] font-medium text-[var(--m2-ink)]">{driveSummary}</div>
+              {/* Compact 3-column human specs (single compact row on 390px mobile!) */}
+              <div className="m2-tabular my-4 grid grid-cols-3 gap-2.5 border-y border-[var(--m2-rule-subtle)] py-3.5 sm:my-5 sm:gap-4 sm:py-4">
+                <div className="min-w-0">
+                  <div className="truncate text-[11px] text-[var(--m2-ink-3)] sm:text-xs">网盘与画质</div>
+                  <div className="mt-1 truncate text-xs font-medium text-[var(--m2-ink)] sm:text-[13px]">{driveSummary}</div>
                 </div>
-                <div>
-                  <div className="text-xs text-[var(--m2-ink-3)]">字幕状态</div>
-                  <div className="mt-1 text-[13px] font-medium text-[var(--m2-ink)]">
-                    {payload && payload.subtitleCount > 0 ? `已配齐 ${payload.subtitleCount} 份外挂字幕` : "片源内嵌或播放时可选"}
+                <div className="min-w-0">
+                  <div className="truncate text-[11px] text-[var(--m2-ink-3)] sm:text-xs">字幕状态</div>
+                  <div className="mt-1 truncate text-xs font-medium text-[var(--m2-ink)] sm:text-[13px]">
+                    {payload && payload.subtitleCount > 0 ? `外挂 ${payload.subtitleCount} 份` : "内嵌 / 可选"}
                   </div>
                 </div>
-                <div>
-                  <div className="text-xs text-[var(--m2-ink-3)]">当前状态</div>
-                  <div className="mt-1 text-[13px] font-medium text-[var(--m2-ink)]">{statusSummary}</div>
+                <div className="min-w-0">
+                  <div className="truncate text-[11px] text-[var(--m2-ink-3)] sm:text-xs">当前状态</div>
+                  <div className="mt-1 truncate text-xs font-medium text-[var(--m2-ink)] sm:text-[13px]">{statusSummary}</div>
                 </div>
               </div>
 
@@ -728,135 +733,147 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                 );
               })() : null}
 
-              {/* Primary Action Row */}
-              <div className="flex flex-wrap items-center gap-3">
-                {primaryPlay ? (
-                  <div className="relative">
-                    <Button variant="primary" onClick={() => setPlayMenuOpen((v) => !v)}>
-                      <Play size={14} fill="currentColor" aria-hidden="true" />
-                      {primaryPlay.label}
-                    </Button>
-                    {playMenuOpen ? (
-                      <div className="absolute left-0 top-[calc(100%+8px)] z-30 w-64 overflow-hidden rounded-[14px] border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)] p-1.5 shadow-[var(--m2-shadow-overlay)]">
-                        {desktopMpvReady ? (
+              {/* Primary Action Row (collision-aware Radix Popover + balanced mobile buttons) */}
+              <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
+                <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center sm:gap-3">
+                  {primaryPlay ? (
+                    <Popover.Root open={playMenuOpen} onOpenChange={setPlayMenuOpen}>
+                      <Popover.Trigger asChild>
+                        <Button variant="primary" className="w-full justify-center sm:w-auto">
+                          <Play size={14} className="shrink-0" fill="currentColor" aria-hidden="true" />
+                          <span className="truncate">{primaryPlay.label}</span>
+                        </Button>
+                      </Popover.Trigger>
+                      <Popover.Portal>
+                        <Popover.Content
+                          side="bottom"
+                          align="start"
+                          sideOffset={8}
+                          collisionPadding={12}
+                          className="z-[580] w-[min(272px,calc(100vw-24px))] overflow-hidden rounded-[16px] border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)] p-1.5 shadow-[var(--m2-shadow-overlay)]"
+                        >
+                          {desktopMpvReady ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "mpv", {
+                                  seasonNumber: primaryPlay.seasonNumber,
+                                  episodeNumber: primaryPlay.episodeNumber,
+                                  startSeconds: primaryPlay.startSeconds,
+                                })
+                              }
+                              className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] font-medium text-[var(--m2-accent-text)] hover:bg-[var(--m2-paper-3)]"
+                            >
+                              <MonitorPlay size={14} aria-hidden="true" />
+                              巡影桌面原生播放（硬解）
+                            </button>
+                          ) : isDesktopEnv ? (
+                            <div className="mb-1 rounded-[10px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-3 py-2 text-[11px] text-[var(--m2-ink-2)]">
+                              <div className="font-medium text-[var(--m2-ink)]">安装 mpv 启用桌面 4K 硬解</div>
+                              <div className="mt-0.5 text-[var(--m2-ink-3)]">{desktopMpvHint}</div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void probeDesktopMpv().then((ready) =>
+                                    showToast(
+                                      ready
+                                        ? "已检测到本机 mpv，可直接桌面 4K 硬解播放"
+                                        : "仍未检测到本机 mpv，请按提示安装后再试",
+                                    ),
+                                  );
+                                }}
+                                className="mt-1.5 inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--m2-accent-text)] hover:underline"
+                              >
+                                <RefreshCw size={11} aria-hidden="true" />
+                                重新检测
+                              </button>
+                            </div>
+                          ) : null}
+                          <button
+                            type="button"
+                            onClick={() => launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "iina")}
+                            className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
+                          >
+                            <ExternalLink size={13} aria-hidden="true" />
+                            用 IINA 打开
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "infuse")}
+                            className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
+                          >
+                            <ExternalLink size={13} aria-hidden="true" />
+                            用 Infuse 打开
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "potplayer")}
+                            className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
+                          >
+                            <ExternalLink size={13} aria-hidden="true" />
+                            用 PotPlayer 打开
+                          </button>
                           <button
                             type="button"
                             onClick={() =>
-                              launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "mpv", {
+                              launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "web", {
                                 seasonNumber: primaryPlay.seasonNumber,
                                 episodeNumber: primaryPlay.episodeNumber,
                                 startSeconds: primaryPlay.startSeconds,
                               })
                             }
-                            className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] font-medium text-[var(--m2-accent-text)] hover:bg-[var(--m2-paper-3)]"
+                            className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
                           >
-                            <MonitorPlay size={14} aria-hidden="true" />
-                            巡影桌面原生播放（硬解）
+                            <Play size={13} aria-hidden="true" />
+                            在网页中播放
                           </button>
-                        ) : isDesktopEnv ? (
-                          <div className="mb-1 rounded-[10px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-3 py-2 text-[11px] text-[var(--m2-ink-2)]">
-                            <div className="font-medium text-[var(--m2-ink)]">安装 mpv 启用桌面 4K 硬解</div>
-                            <div className="mt-0.5 text-[var(--m2-ink-3)]">{desktopMpvHint}</div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                void probeDesktopMpv().then((ready) =>
-                                  showToast(
-                                    ready
-                                      ? "已检测到本机 mpv，可直接桌面 4K 硬解播放"
-                                      : "仍未检测到本机 mpv，请按提示安装后再试",
-                                  ),
-                                );
-                              }}
-                              className="mt-1.5 inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--m2-accent-text)] hover:underline"
-                            >
-                              <RefreshCw size={11} aria-hidden="true" />
-                              重新检测
-                            </button>
-                          </div>
-                        ) : null}
-                        <button
-                          type="button"
-                          onClick={() => launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "iina")}
-                          className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
-                        >
-                          <ExternalLink size={13} aria-hidden="true" />
-                          用 IINA 打开
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "infuse")}
-                          className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
-                        >
-                          <ExternalLink size={13} aria-hidden="true" />
-                          用 Infuse 打开
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "potplayer")}
-                          className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
-                        >
-                          <ExternalLink size={13} aria-hidden="true" />
-                          用 PotPlayer 打开
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "web", {
-                              seasonNumber: primaryPlay.seasonNumber,
-                              episodeNumber: primaryPlay.episodeNumber,
-                              startSeconds: primaryPlay.startSeconds,
-                            })
-                          }
-                          className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
-                        >
-                          <Play size={13} aria-hidden="true" />
-                          在网页中播放
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "copy")}
-                          className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
-                        >
-                          {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-                          {copied ? "已复制地址" : "复制播放地址"}
-                        </button>
-                      </div>
-                    ) : null}
-                  </div>
-                ) : (view.kind === "movie" && !view.obtained) || (view.kind === "tv" && view.aggregate === "untracked") ? (
-                  <Button variant="primary" disabled={busyAction === "title" || view.acquiring} onClick={() => void acquireTitle()}>
-                    {view.acquiring ? "正在获取中…" : "一键获取"}
-                  </Button>
-                ) : (
-                  <Button
-                    variant="primary"
-                    onClick={() =>
-                      showToast(
-                        payload?.isDemo
-                          ? "演示站不连接真实网盘，自部署后可一键呼起 IINA / Infuse / 网页播放"
-                          : "请先在设置中确认媒体直连已开启后即可播放",
-                      )
-                    }
-                  >
-                    <Play size={14} fill="currentColor" aria-hidden="true" />
-                    立即播放
-                  </Button>
-                )}
+                          <button
+                            type="button"
+                            onClick={() => launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, "copy")}
+                            className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+                          >
+                            {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                            {copied ? "已复制地址" : "复制播放地址"}
+                          </button>
+                        </Popover.Content>
+                      </Popover.Portal>
+                    </Popover.Root>
+                  ) : (view.kind === "movie" && !view.obtained) || (view.kind === "tv" && view.aggregate === "untracked") ? (
+                    <Button variant="primary" className="w-full justify-center sm:w-auto" disabled={busyAction === "title" || view.acquiring} onClick={() => void acquireTitle()}>
+                      {view.acquiring ? "正在获取中…" : "一键获取"}
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="primary"
+                      className="w-full justify-center sm:w-auto"
+                      onClick={() =>
+                        showToast(
+                          payload?.isDemo
+                            ? "演示站不连接真实网盘，自部署后可一键呼起 IINA / Infuse / 网页播放"
+                            : "请先在设置中确认媒体直连已开启后即可播放",
+                        )
+                      }
+                    >
+                      <Play size={14} fill="currentColor" aria-hidden="true" />
+                      立即播放
+                    </Button>
+                  )}
 
-                <Button
-                  variant="secondary"
-                  onClick={() => {
-                    const ask = `帮我处理《${view.title}》：检查画质版本、补齐中英字幕或找更好的清晰片源`;
-                    closeMediaSheet();
-                    const qs = new URLSearchParams({ ask });
-                    if (storageId) qs.set("w", storageId);
-                    router.push(`/muse?${qs.toString()}`);
-                  }}
-                >
-                  <Sparkles size={14} aria-hidden="true" />
-                  让影伴换个版本
-                </Button>
+                  <Button
+                    variant="secondary"
+                    className="w-full justify-center sm:w-auto"
+                    onClick={() => {
+                      const ask = `帮我处理《${view.title}》：检查画质版本、补齐中英字幕或找更好的清晰片源`;
+                      closeMediaSheet();
+                      const qs = new URLSearchParams({ ask });
+                      if (storageId) qs.set("w", storageId);
+                      router.push(`/muse?${qs.toString()}`);
+                    }}
+                  >
+                    <Sparkles size={14} className="shrink-0" aria-hidden="true" />
+                    <span className="truncate">换源 / 字幕</span>
+                  </Button>
+                </div>
 
                 <Link
                   href={showHref(
@@ -866,7 +883,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                     view.kind === "movie" ? "movie" : (view.mediaType ?? "tv"),
                   )}
                   onClick={closeMediaSheet}
-                  className="ml-auto text-xs font-medium text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
+                  className="self-end text-xs font-medium text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)] sm:ml-auto sm:self-auto"
                 >
                   完整管理页 →
                 </Link>
@@ -874,10 +891,10 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
 
               {/* Multi-Season & Multi-Episode Scrollable List */}
               {view.kind === "tv" && currentSeasonObj ? (
-                <div className="mt-6 border-t border-[var(--m2-rule-subtle)] pt-6">
-                  <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="mt-6 border-t border-[var(--m2-rule-subtle)] pt-5">
+                  <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
                     <div
-                      className="inline-flex flex-wrap items-center gap-1 rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] p-[3px]"
+                      className="flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] p-[3px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                       role="group"
                       aria-label="切换季数"
                     >
@@ -887,7 +904,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                           type="button"
                           aria-pressed={s.seasonNumber === currentSeasonObj.seasonNumber}
                           onClick={() => setActiveSeason(s.seasonNumber)}
-                          className={`m2-tabular h-[30px] cursor-pointer whitespace-nowrap rounded-full px-3 text-xs font-medium transition-[background-color,color] duration-150 ${
+                          className={`m2-tabular h-[30px] shrink-0 cursor-pointer whitespace-nowrap rounded-full px-3 text-xs font-medium transition-[background-color,color] duration-150 ${
                             s.seasonNumber === currentSeasonObj.seasonNumber
                               ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
                               : "text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)]"

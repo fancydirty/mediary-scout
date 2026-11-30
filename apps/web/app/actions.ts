@@ -808,11 +808,25 @@ export async function clearTmdbApiKeyAction(): Promise<PushSettingsActionResult>
 export async function saveAssrtTokenAction(token: string): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { getWorkflowRepository, getCurrentAccountId, ASSRT_TOKEN_SETTING_KEY } = await import("../lib/workflow-runtime");
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      UnauthenticatedAccountError,
+      ASSRT_TOKEN_SETTING_KEY,
+    } = await import("../lib/workflow-runtime");
+    let accountId: string;
+    try {
+      accountId = await requireAuthenticatedAccountId();
+    } catch (err) {
+      if (err instanceof UnauthenticatedAccountError) {
+        return { success: false, message: "请先登录" };
+      }
+      throw err;
+    }
     const repository = getWorkflowRepository();
     const trimmed = token.trim();
     if (trimmed) {
-      await repository.setAccountSetting(await getCurrentAccountId(), ASSRT_TOKEN_SETTING_KEY, trimmed);
+      await repository.setAccountSetting(accountId, ASSRT_TOKEN_SETTING_KEY, trimmed);
     }
     return { success: true };
   } catch (error) {
@@ -823,8 +837,75 @@ export async function saveAssrtTokenAction(token: string): Promise<PushSettingsA
 export async function clearAssrtTokenAction(): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { getWorkflowRepository, getCurrentAccountId, ASSRT_TOKEN_SETTING_KEY } = await import("../lib/workflow-runtime");
-    await getWorkflowRepository().setAccountSetting(await getCurrentAccountId(), ASSRT_TOKEN_SETTING_KEY, "");
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      UnauthenticatedAccountError,
+      ASSRT_TOKEN_SETTING_KEY,
+    } = await import("../lib/workflow-runtime");
+    let accountId: string;
+    try {
+      accountId = await requireAuthenticatedAccountId();
+    } catch (err) {
+      if (err instanceof UnauthenticatedAccountError) {
+        return { success: false, message: "请先登录" };
+      }
+      throw err;
+    }
+    await getWorkflowRepository().setAccountSetting(accountId, ASSRT_TOKEN_SETTING_KEY, "");
+    return { success: true };
+  } catch (error) {
+    return { success: false, message: `清除失败：${String(error)}` };
+  }
+}
+
+export async function saveSubdlApiKeyAction(apiKey: string): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      UnauthenticatedAccountError,
+      SUBDL_API_KEY_SETTING_KEY,
+    } = await import("../lib/workflow-runtime");
+    let accountId: string;
+    try {
+      accountId = await requireAuthenticatedAccountId();
+    } catch (err) {
+      if (err instanceof UnauthenticatedAccountError) {
+        return { success: false, message: "请先登录" };
+      }
+      throw err;
+    }
+    const trimmed = apiKey.trim();
+    if (trimmed) {
+      await getWorkflowRepository().setAccountSetting(accountId, SUBDL_API_KEY_SETTING_KEY, trimmed);
+    }
+    return { success: true };
+  } catch (error) {
+    return { success: false, message: `保存失败：${String(error)}` };
+  }
+}
+
+export async function clearSubdlApiKeyAction(): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      UnauthenticatedAccountError,
+      SUBDL_API_KEY_SETTING_KEY,
+    } = await import("../lib/workflow-runtime");
+    let accountId: string;
+    try {
+      accountId = await requireAuthenticatedAccountId();
+    } catch (err) {
+      if (err instanceof UnauthenticatedAccountError) {
+        return { success: false, message: "请先登录" };
+      }
+      throw err;
+    }
+    await getWorkflowRepository().setAccountSetting(accountId, SUBDL_API_KEY_SETTING_KEY, "");
     return { success: true };
   } catch (error) {
     return { success: false, message: `清除失败：${String(error)}` };

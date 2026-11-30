@@ -19,7 +19,7 @@
 - **Mobile (`≤768px`)**: Fixed 4-tab bottom navigation bar; zero horizontal overflow.
 - **Dual-Mode Search (`⌘K`)**: Instant local library matches + live TMDB direct `一键获取` / `获取全剧` bypassing LLM completely + handoff to `/muse` when exploring by mood or plot.
 - **Scrollable Multi-Episode Detail Sheet**: Clicking any movie or multi-season series opens a responsive dialog (desktop centered, mobile bottom sheet) with playback triggers, inline web player, season switcher, and 4-state episode list.
-- **Single Continuous Muse Thread (`/muse`)**: Meta Muse style lifelong timeline without a sidebar of fragmented chat threads; interactive poster choice cards and collapsible human-readable Agent steps.
+- **Single Continuous Muse Thread (`/muse`)**: Lifelong continuous timeline without a sidebar of fragmented chat threads; interactive poster choice cards, editable cognitive files, and collapsible human-readable Agent steps.
 - **Declarative Spaces (`/spaces`)**: Hand-crafted studio blocks + Zod-validated `@json-render` recipes (`今晚片单`, `追更日历`, `片源巡检`, plus custom Spaces with inline natural-language rule tuning).
 - **Unified Settings (`/settings`)**: Left-rail desktop tabs (`m2-settings-grid` / `m2-settings-rail`) harmonizing all legacy forms via semantic `--m2-*` CSS variables.
 

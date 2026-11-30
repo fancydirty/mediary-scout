@@ -3,27 +3,64 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
+import { useChat } from "@ai-sdk/react";
+import { DefaultChatTransport, createIdGenerator, type UIMessage } from "ai";
+import * as Popover from "@radix-ui/react-popover";
+import { Streamdown } from "streamdown";
 import {
   ArrowUp,
+  ArrowUpRight,
+  Calendar,
+  Check,
+  ChevronDown,
+  Clapperboard,
+  Film,
+  Grid2x2,
+  LayoutGrid,
   Loader2,
+  MessageSquare,
   Plus,
   RotateCcw,
+  ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
+  Square,
   Trash2,
+  X,
 } from "lucide-react";
 import type { SpaceDocumentV2 } from "../../lib/spaces/catalog";
+import { filterAndSortSpaceEntries } from "../../lib/spaces/recipe";
 import type { SpacesPageData, SpaceTabDocumentView } from "../../lib/spaces/server-data";
+import { MUSE_APPROVAL_TOOL_NAMES, type MuseChoiceCardPayload } from "../../lib/muse/shared";
+import { tmdbImageUrl } from "../../lib/tmdb-image-url";
+import { useIsDesktop } from "../../lib/use-is-desktop";
 import { ACTIVITY_REFRESH_EVENT, useCinemaOverlay } from "../cinema-overlay-context";
 import { Button } from "../ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
 import { JsonRenderSpace } from "./json-render-space";
 
 const BUILTIN_SLUGS = new Set(["tonight", "schedule", "health"]);
 
 const TUNE_PLACEHOLDERS: Record<string, string> = {
-  tonight: "一句话改写「今晚片单」，例如：只看 2015 年后的未看科幻电影，改成海报墙",
-  schedule: "一句话改写「追更日历」，例如：加一个片源巡检异常栏，或者只保留缺集待补",
-  health: "一句话改写「片源巡检」，例如：只看待处理的异常事项，并加上缺集待补栏",
+  tonight: "例如：只看 2015 年后的未看科幻或悬疑电影，改成 6 列海报墙，排除恐怖片",
+  schedule: "例如：同时展示片源巡检异常栏，优先高亮缺集待补剧集",
+  health: "例如：只看待处理的异常事项与掉线网盘，并加上缺集待补栏",
 };
+
+const QUICK_TUNE_CHIPS: Record<string, string[]> = {
+  tonight: ["只看未看电影", "改成海报墙", "只看近 5 年高分片", "把追更栏加进来"],
+  schedule: ["加上片源巡检异常栏", "双栏并排展示"],
+  health: ["加上缺集待补栏", "精简异常视图"],
+};
+
+const generateSplitUserMsgId = createIdGenerator({ prefix: "muse_sp", separator: "_", size: 12 });
+
+function spaceIconFor(slug: string) {
+  if (slug === "tonight") return Clapperboard;
+  if (slug === "schedule") return Calendar;
+  if (slug === "health") return ShieldCheck;
+  return LayoutGrid;
+}
 
 export function SpacesClient({
   data,
@@ -34,13 +71,18 @@ export function SpacesClient({
 }) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { showToast } = useCinemaOverlay();
+  const { showToast, refreshActivity } = useCinemaOverlay();
 
   const initialTab = searchParams.get("space")?.trim() || "tonight";
   const [activeSlug, setActiveSlug] = useState<string>(initialTab);
+  const [viewMode, setViewMode] = useState<"space" | "gallery">("space");
+  const [mobileSwitcherOpen, setMobileSwitcherOpen] = useState(false);
+  const [briefModalOpen, setBriefModalOpen] = useState(false);
+  const [splitMuseOpen, setSplitMuseOpen] = useState(false);
+  const [splitSeedPrompt, setSplitSeedPrompt] = useState<{ spaceSlug: string; text: string } | null>(null);
   const [playedKeys, setPlayedKeys] = useState<string[]>(data.playedKeys);
+  const isDesktop = useIsDesktop(1024);
 
-  // Sync URL `?space=` changes (e.g. clicking a Muse space card or browser Back/Forward)
   const urlSpaceParam = searchParams.get("space")?.trim() || "tonight";
   useEffect(() => {
     setActiveSlug(urlSpaceParam);
@@ -55,7 +97,6 @@ export function SpacesClient({
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
-  // Maintain live SpaceDocumentV2 map for built-in + custom spaces so NL tuning updates instantaneously
   const [builtinSpaces, setBuiltinSpaces] = useState<Record<string, SpaceTabDocumentView>>({
     tonight: data.tonightSpace,
     schedule: data.scheduleSpace,
@@ -67,7 +108,6 @@ export function SpacesClient({
   const [tuning, setTuning] = useState(false);
   const [resetting, setResetting] = useState(false);
 
-  // Keep synced with server refresh props
   useEffect(() => {
     setPlayedKeys(data.playedKeys);
     setBuiltinSpaces({
@@ -78,7 +118,6 @@ export function SpacesClient({
     setCustomSpaces(data.customSpaces);
   }, [data]);
 
-  // Subscribe to `ACTIVITY_REFRESH_EVENT` (debounced) so Spaces live-update when background acquisitions finish
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     const onActivityRefresh = () => {
@@ -105,6 +144,9 @@ export function SpacesClient({
     [builtinSpaces, customSpaces],
   );
 
+  const playedSet = useMemo(() => new Set(playedKeys), [playedKeys]);
+  const inProgressSet = useMemo(() => new Set(data.inProgressKeys), [data.inProgressKeys]);
+
   const tuneAbortRef = useRef<AbortController | null>(null);
   const resetAbortRef = useRef<AbortController | null>(null);
   useEffect(() => {
@@ -114,7 +156,6 @@ export function SpacesClient({
     };
   }, []);
 
-  // Sync URL `?space=<slug>` whenever user switches tabs (preserving `?w=${storageId}` & browser history)
   const selectTab = useCallback(
     (slug: string) => {
       if (tuneAbortRef.current) {
@@ -128,6 +169,10 @@ export function SpacesClient({
         setResetting(false);
       }
       setActiveSlug(slug);
+      setViewMode("space");
+      setMobileSwitcherOpen(false);
+      setSplitSeedPrompt(null);
+      setTuneInput("");
       const qs = new URLSearchParams();
       if (slug !== "tonight") qs.set("space", slug);
       if (storageId) qs.set("w", storageId);
@@ -138,16 +183,24 @@ export function SpacesClient({
     [storageId],
   );
 
-  // Keep activeSlug valid if a custom space was deleted
   const activeSpace = useMemo(
     () => allTabs.find((t) => t.slug === activeSlug) ?? builtinSpaces.tonight!,
     [activeSlug, allTabs, builtinSpaces.tonight],
   );
   const isCustomActive = !BUILTIN_SLUGS.has(activeSpace.slug);
 
-  const handleTune = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const instruction = tuneInput.trim();
+  const handleOpenSplitMuse = useCallback(
+    (prompt?: string) => {
+      if (prompt) {
+        setSplitSeedPrompt({ spaceSlug: activeSpace.slug, text: prompt });
+      }
+      setSplitMuseOpen(true);
+    },
+    [activeSpace.slug],
+  );
+
+  const handleTune = async (rawInstruction?: string) => {
+    const instruction = (rawInstruction ?? tuneInput).trim();
     if (!instruction || tuning) return;
     tuneAbortRef.current?.abort();
     const ctrl = new AbortController();
@@ -193,6 +246,7 @@ export function SpacesClient({
         );
       }
       setTuneInput("");
+      setBriefModalOpen(false);
       showToast(
         json.source === "llm"
           ? `已由影伴重新编排「${targetSpace.title}」`
@@ -255,6 +309,7 @@ export function SpacesClient({
           prev.map((s) => (s.slug === targetSpace.slug ? resetView : s)),
         );
       }
+      setBriefModalOpen(false);
       showToast(`「${targetSpace.title}」已恢复默认编排`);
     } catch {
       if (!ctrl.signal.aborted) {
@@ -297,19 +352,122 @@ export function SpacesClient({
 
   const placeholder =
     TUNE_PLACEHOLDERS[activeSpace.slug] ??
-    `一句话改写「${activeSpace.title}」，例如：只看 2015 年后的未看高分片，改成海报墙`;
+    `例如：只看 2015 年后的未看高分片，改成海报墙，排除血腥恐怖片`;
+  const quickChips = QUICK_TUNE_CHIPS[activeSpace.slug] ?? ["只看未看电影", "改成海报墙", "只看近 5 年高分片"];
+
+  const ActiveIcon = spaceIconFor(activeSpace.slug);
 
   return (
-    <div className="m2-container flex flex-col gap-7 pt-6 pb-16">
-      {/* Stable Space Chrome: Tab Strip + Contextual Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] pb-4">
+    <div className="m2-container flex flex-col gap-6 pt-5 pb-16">
+      {/* Calm Space Header Bar: Mobile `空间 ⌄` Dropdown / Desktop Tabs + Gallery + Brief + Split View */}
+      <div className="flex items-center justify-between gap-2.5 border-b border-[var(--m2-rule-subtle)] pb-3.5">
+        {/* Mobile Space Dropdown Switcher (single-row, zero wrapping) */}
+        <div className="flex min-w-0 items-center gap-2 sm:hidden">
+          <Popover.Root open={mobileSwitcherOpen} onOpenChange={setMobileSwitcherOpen}>
+            <Popover.Trigger asChild>
+              <button
+                type="button"
+                aria-label="切换空间"
+                className="inline-flex h-9 max-w-[200px] cursor-pointer items-center gap-1.5 rounded-full bg-[var(--m2-paper-2)] px-3.5 text-sm font-semibold text-[var(--m2-ink)]"
+              >
+                {viewMode === "gallery" ? (
+                  <Grid2x2 size={14} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
+                ) : (
+                  <ActiveIcon size={14} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
+                )}
+                <span className="truncate">{viewMode === "gallery" ? "全部空间" : activeSpace.title}</span>
+                <ChevronDown size={14} className="shrink-0 text-[var(--m2-ink-3)]" aria-hidden="true" />
+              </button>
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Content
+                side="bottom"
+                align="start"
+                sideOffset={8}
+                collisionPadding={12}
+                className="z-[520] w-[min(270px,calc(100vw-24px))] rounded-[18px] border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)] p-1.5 shadow-[var(--m2-shadow-overlay)]"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewMode("gallery");
+                    setMobileSwitcherOpen(false);
+                  }}
+                  className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[12px] px-3 py-2.5 text-left text-xs font-medium ${
+                    viewMode === "gallery"
+                      ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
+                      : "text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-1)]"
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Grid2x2 size={14} />
+                    全部空间总览 ({allTabs.length})
+                  </span>
+                  {viewMode === "gallery" ? <Check size={13} className="text-[var(--m2-accent-text)]" /> : null}
+                </button>
+                <div className="my-1 h-px bg-[var(--m2-rule-subtle)]" />
+                {allTabs.map((tab) => {
+                  const Icon = spaceIconFor(tab.slug);
+                  const selected = viewMode === "space" && tab.slug === activeSpace.slug;
+                  return (
+                    <button
+                      key={tab.slug}
+                      type="button"
+                      onClick={() => selectTab(tab.slug)}
+                      className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[12px] px-3 py-2.5 text-left text-xs font-medium ${
+                        selected
+                          ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
+                          : "text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-1)]"
+                      }`}
+                    >
+                      <span className="inline-flex min-w-0 items-center gap-2">
+                        <Icon size={14} className="shrink-0 text-[var(--m2-ink-3)]" />
+                        <span className="truncate">{tab.title}</span>
+                        {tab.slug === "health" && data.hasSpaceAttention ? (
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--m2-warn)]" />
+                        ) : null}
+                      </span>
+                      {selected ? <Check size={13} className="shrink-0 text-[var(--m2-accent-text)]" /> : null}
+                    </button>
+                  );
+                })}
+                <div className="my-1 h-px bg-[var(--m2-rule-subtle)]" />
+                <Link
+                  href={newSpaceHref}
+                  onClick={() => setMobileSwitcherOpen(false)}
+                  className="flex w-full items-center gap-2 rounded-[12px] px-3 py-2.5 text-xs font-medium text-[var(--m2-accent-text)] hover:bg-[var(--m2-paper-1)]"
+                >
+                  <Plus size={14} />
+                  让影伴新建专属空间
+                </Link>
+              </Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
+        </div>
+
+        {/* Desktop Tab Strip + Gallery Toggle */}
         <div
-          className="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          className="hidden min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:flex"
           role="tablist"
           aria-label="空间切换"
         >
+          <button
+            type="button"
+            onClick={() => setViewMode((v) => (v === "gallery" ? "space" : "gallery"))}
+            aria-pressed={viewMode === "gallery"}
+            title="全部空间画廊"
+            className={`inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
+              viewMode === "gallery"
+                ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
+                : "text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-1)] hover:text-[var(--m2-ink)]"
+            }`}
+          >
+            <Grid2x2 size={14} aria-hidden="true" />
+            <span>总览</span>
+          </button>
+
           {allTabs.map((tab) => {
-            const active = tab.slug === activeSpace.slug;
+            const active = viewMode === "space" && tab.slug === activeSpace.slug;
             const showAttentionDot = tab.slug === "health" && data.hasSpaceAttention;
             return (
               <button
@@ -318,7 +476,7 @@ export function SpacesClient({
                 role="tab"
                 aria-selected={active}
                 onClick={() => selectTab(tab.slug)}
-                className={`inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-4 text-xs font-medium transition-colors duration-150 ${
+                className={`inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-xs font-medium transition-colors duration-150 ${
                   active
                     ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
                     : "text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-1)] hover:text-[var(--m2-ink)]"
@@ -333,31 +491,53 @@ export function SpacesClient({
           })}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {!isCustomActive && activeSpace.customized ? (
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={resetting}
-              onClick={() => void handleReset()}
-            >
-              <RotateCcw size={12} aria-hidden="true" />
-              恢复默认
-            </Button>
+        {/* Right Action Cluster: Top-Level Brief Pill + Split View (`并排问影伴`) + New Space */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {viewMode === "space" ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setBriefModalOpen(true)}
+                aria-label="编辑空间选片指令"
+                title="编辑空间选片指令"
+                className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--m2-paper-1)] px-3 text-xs font-medium text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+              >
+                <SlidersHorizontal size={13} aria-hidden="true" />
+                <span className="hidden md:inline">编辑指令</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSplitMuseOpen((v) => !v)}
+                aria-pressed={splitMuseOpen}
+                aria-label="并排问影伴"
+                className={`inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
+                  splitMuseOpen
+                    ? "bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
+                    : "bg-[var(--m2-paper-1)] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+                }`}
+              >
+                <MessageSquare size={13} aria-hidden="true" />
+                <span>问影伴</span>
+              </button>
+            </>
           ) : null}
-          {isCustomActive ? (
-            <Button
-              variant="ghost"
-              size="sm"
+
+          {viewMode === "space" && isCustomActive ? (
+            <button
+              type="button"
+              aria-label="删除自定义空间"
+              title="删除自定义空间"
               onClick={() => void handleDeleteCustom(activeSpace.slug, activeSpace.title)}
+              className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-1)] text-[var(--m2-ink-3)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-danger)]"
             >
-              <Trash2 size={12} aria-hidden="true" />
-              删除空间
-            </Button>
+              <Trash2 size={13} aria-hidden="true" />
+            </button>
           ) : null}
+
           <Link
             href={newSpaceHref}
-            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-3 text-xs font-medium text-[var(--m2-ink-2)] transition-colors hover:border-[var(--m2-rule-strong)] hover:text-[var(--m2-ink)]"
+            className="hidden h-9 items-center gap-1.5 rounded-full bg-[var(--m2-cta-bg)] px-3.5 text-xs font-semibold text-[var(--m2-cta-ink)] transition-colors hover:bg-[var(--m2-cta-hover)] sm:inline-flex"
           >
             <Plus size={13} aria-hidden="true" />
             新建空间
@@ -365,57 +545,651 @@ export function SpacesClient({
         </div>
       </div>
 
-      {/* Unified `@json-render/react` Live Canvas (ALL built-in + custom Spaces!) */}
-      <JsonRenderSpace
-        slug={activeSpace.slug}
-        doc={activeSpace.doc}
-        storageId={storageId}
-        isDemo={data.isDemo}
-        libraryEntries={data.libraryEntries}
-        playedKeys={playedKeys}
-        inProgressKeys={data.inProgressKeys}
-        airingShows={data.airingShows}
-        partialTitles={data.partialTitles}
-        reservedMovies={data.reservedMovies}
-        scheduleDays={data.scheduleDays}
-        drives={data.drives}
-        actionableNotices={data.actionableNotices}
-        recentNotices={data.recentNotices}
-        onPlayedKeyToggle={(key, played) => {
-          setPlayedKeys((prev) =>
-            played
-              ? prev.includes(key)
-                ? prev
-                : [...prev, key]
-              : prev.filter((k) => k !== key),
-          );
-        }}
-      />
+      {/* Mode 1: Visual Space Gallery Grid */}
+      {viewMode === "gallery" ? (
+        <div className="flex flex-col gap-5">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <h1 className="m2-display m-0 text-[28px] font-semibold tracking-[-0.02em] text-[var(--m2-ink)]">
+                我的空间
+              </h1>
+              <p className="m-0 mt-1 text-xs text-[var(--m2-ink-2)]">
+                每个空间都会随你的片库、观影进度和追更排期实时刷新；随时可以改写选片指令或让影伴新建专题。
+              </p>
+            </div>
+            <Link
+              href={newSpaceHref}
+              className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--m2-cta-bg)] px-4 text-xs font-semibold text-[var(--m2-cta-ink)] hover:bg-[var(--m2-cta-hover)] sm:hidden"
+            >
+              <Plus size={13} aria-hidden="true" />
+              新建空间
+            </Link>
+          </div>
 
-      {/* In-Place Natural-Language Space Refinement Bar (Available for ALL Spaces!) */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {allTabs.map((tab) => {
+              const Icon = spaceIconFor(tab.slug);
+              const matched = filterAndSortSpaceEntries(
+                data.libraryEntries,
+                tab.doc.query.filters,
+                playedSet,
+                inProgressSet,
+              );
+              const previewEntries =
+                tab.slug === "schedule"
+                  ? data.airingShows.slice(0, 3)
+                  : matched.slice(0, 3);
+              const countLabel =
+                tab.slug === "schedule"
+                  ? `${data.airingShows.length} 部追更`
+                  : tab.slug === "health"
+                    ? `${data.drives.filter((d) => d.status === "active").length}/${data.drives.length} 网盘在线`
+                    : `${matched.length} 部匹配`;
+
+              return (
+                <button
+                  key={tab.slug}
+                  type="button"
+                  onClick={() => selectTab(tab.slug)}
+                  className="group flex cursor-pointer flex-col overflow-hidden rounded-[22px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] text-left transition-[border-color,transform] duration-150 hover:-translate-y-0.5 hover:border-[var(--m2-rule-strong)]"
+                >
+                  {/* Miniature Live Preview */}
+                  <div className="relative flex h-[156px] w-full items-center justify-center gap-2 overflow-hidden bg-[var(--m2-paper)] p-4">
+                    {tab.slug === "health" ? (
+                      <div className="flex w-full max-w-[240px] flex-col gap-2 text-xs">
+                        <div className="flex items-center justify-between rounded-[12px] bg-[var(--m2-paper-2)] px-3 py-2">
+                          <span className="inline-flex items-center gap-1.5 font-medium text-[var(--m2-ink)]">
+                            <ShieldCheck size={14} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
+                            网盘在线
+                          </span>
+                          <span className="m2-tabular font-semibold text-[var(--m2-ink)]">
+                            {data.drives.filter((d) => d.status === "active").length}/{data.drives.length}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between rounded-[12px] bg-[var(--m2-paper-2)] px-3 py-2">
+                          <span className="text-[var(--m2-ink-2)]">待处理事项</span>
+                          <span
+                            className={`m2-tabular font-semibold ${
+                              data.actionableNotices.length > 0 ? "text-[var(--m2-warn)]" : "text-[var(--m2-ok)]"
+                            }`}
+                          >
+                            {data.actionableNotices.length > 0 ? `${data.actionableNotices.length} 条` : "全部正常"}
+                          </span>
+                        </div>
+                      </div>
+                    ) : previewEntries.length > 0 ? (
+                      previewEntries.map((entry, idx) => {
+                        const poster = tmdbImageUrl(entry.posterPath, "w342");
+                        return (
+                          <div
+                            key={`${entry.type}-${entry.tmdbId}`}
+                            className={`h-[124px] w-[84px] overflow-hidden rounded-[8px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] shadow-md transition-transform duration-200 ${
+                              idx === 1 ? "z-10 scale-105 group-hover:scale-110" : "opacity-85 group-hover:opacity-100"
+                            }`}
+                          >
+                            {poster ? (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img src={poster} alt={entry.title} className="h-full w-full object-cover" />
+                            ) : (
+                              <div className="flex h-full w-full items-center justify-center text-[var(--m2-ink-3)]">
+                                <Film size={16} aria-hidden="true" />
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    ) : (
+                      <div className="flex flex-col items-center gap-2 text-xs text-[var(--m2-ink-3)]">
+                        <Icon size={24} className="text-[var(--m2-accent-text)] opacity-80" aria-hidden="true" />
+                        <span>{countLabel}</span>
+                      </div>
+                    )}
+                    {tab.customized ? (
+                      <span className="absolute top-3 right-3 rounded-full bg-[var(--m2-paper-2)]/90 px-2 py-0.5 text-[10px] font-medium text-[var(--m2-accent-text)] backdrop-blur-sm">
+                        已定制
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {/* Card Footer */}
+                  <div className="flex items-center justify-between gap-3 px-4 py-3.5">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[12px] bg-[var(--m2-paper-2)] text-[var(--m2-accent-text)]">
+                        <Icon size={16} aria-hidden="true" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="truncate text-[14px] font-semibold text-[var(--m2-ink)]">
+                          {tab.title}
+                        </div>
+                        <div className="m2-tabular mt-0.5 truncate text-xs text-[var(--m2-ink-3)]">
+                          {countLabel}
+                          {tab.doc.query.note ? ` · ${tab.doc.query.note}` : ""}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : (
+        /* Mode 2: Active Space Canvas + Optional Split-View `并排问影伴` Drawer */
+        <div className={`grid grid-cols-1 gap-6 ${splitMuseOpen ? "lg:grid-cols-[minmax(0,1fr)_370px]" : ""}`}>
+          <div className="min-w-0 flex flex-col gap-5">
+            {/* Compact Top-Mounted Brief Pill (visible at top of Space, NOT buried at page bottom!) */}
+            <button
+              type="button"
+              onClick={() => setBriefModalOpen(true)}
+              className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-full bg-[var(--m2-paper-1)] px-4 py-2.5 text-left text-xs text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+            >
+              <span className="inline-flex min-w-0 items-center gap-2 truncate">
+                <Sparkles size={13} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
+                <span className="truncate">
+                  {activeSpace.doc.query.note || `一句话改写「${activeSpace.title}」的选片规则或版式…`}
+                </span>
+              </span>
+              <span className="shrink-0 font-medium text-[var(--m2-accent-text)]">改写指令</span>
+            </button>
+
+            <JsonRenderSpace
+              slug={activeSpace.slug}
+              doc={activeSpace.doc}
+              storageId={storageId}
+              isDemo={data.isDemo}
+              libraryEntries={data.libraryEntries}
+              playedKeys={playedKeys}
+              inProgressKeys={data.inProgressKeys}
+              airingShows={data.airingShows}
+              partialTitles={data.partialTitles}
+              reservedMovies={data.reservedMovies}
+              scheduleDays={data.scheduleDays}
+              drives={data.drives}
+              actionableNotices={data.actionableNotices}
+              recentNotices={data.recentNotices}
+              onAskMuse={handleOpenSplitMuse}
+              onPlayedKeyToggle={(key, played) => {
+                setPlayedKeys((prev) =>
+                  played
+                    ? prev.includes(key)
+                      ? prev
+                      : [...prev, key]
+                    : prev.filter((k) => k !== key),
+                );
+              }}
+            />
+          </div>
+
+          {/* Desktop Split-View Side Companion — mounted ONLY on `>= 1024px` */}
+          {isDesktop === true && splitMuseOpen ? (
+            <aside
+              aria-label="并排影伴对话"
+              className="sticky top-[80px] flex h-[calc(100dvh-108px)] flex-col overflow-hidden rounded-[22px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]"
+            >
+              <SplitSpaceMusePanel
+                key={activeSpace.slug}
+                spaceSlug={activeSpace.slug}
+                spaceTitle={activeSpace.title}
+                storageId={storageId}
+                isDemo={data.isDemo}
+                seedPrompt={
+                  splitSeedPrompt?.spaceSlug === activeSpace.slug ? splitSeedPrompt.text : null
+                }
+                onConsumeSeed={() => setSplitSeedPrompt(null)}
+                onClose={() => setSplitMuseOpen(false)}
+                onRefresh={() => {
+                  refreshActivity();
+                  router.refresh();
+                }}
+              />
+            </aside>
+          ) : null}
+        </div>
+      )}
+
+      {/* Mobile Flush Bottom Sheet for Split-View — mounted ONLY on `< 1024px` so Portal never blocks desktop */}
+      {isDesktop === false ? (
+        <Dialog open={splitMuseOpen} onOpenChange={setSplitMuseOpen}>
+          <DialogContent className="flex h-[80dvh] max-h-[80dvh] flex-col p-0 max-md:w-full">
+            <DialogTitle className="sr-only">并排问影伴</DialogTitle>
+            <DialogDescription className="sr-only">
+              围绕当前空间和影片直接与影伴对话，无需离开空间页面
+            </DialogDescription>
+            <div className="flex shrink-0 justify-center pt-2.5 pb-0.5" aria-hidden="true">
+              <span className="h-1 w-10 rounded-full bg-[var(--m2-rule-strong)]" />
+            </div>
+            <div className="min-h-0 flex-1">
+              <SplitSpaceMusePanel
+                key={activeSpace.slug}
+                spaceSlug={activeSpace.slug}
+                spaceTitle={activeSpace.title}
+                storageId={storageId}
+                isDemo={data.isDemo}
+                seedPrompt={
+                  splitSeedPrompt?.spaceSlug === activeSpace.slug ? splitSeedPrompt.text : null
+                }
+                onConsumeSeed={() => setSplitSeedPrompt(null)}
+                onClose={() => setSplitMuseOpen(false)}
+                onRefresh={() => {
+                  refreshActivity();
+                  router.refresh();
+                }}
+              />
+            </div>
+          </DialogContent>
+        </Dialog>
+      ) : null}
+
+      {/* Top-Level "编辑空间选片指令" Modal */}
+      <Dialog open={briefModalOpen} onOpenChange={setBriefModalOpen}>
+        <DialogContent className="w-[min(520px,calc(100vw-24px))] rounded-[24px] p-6 max-md:w-full">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <DialogTitle className="text-base font-semibold text-[var(--m2-ink)]">
+                编辑「{activeSpace.title}」指令
+              </DialogTitle>
+              <DialogDescription className="mt-1 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+                用一句大白话告诉影伴这个空间该怎么选片、怎么排版，保存后会立刻重新编排当前空间。
+              </DialogDescription>
+            </div>
+            <button
+              type="button"
+              aria-label="关闭指令编辑框"
+              onClick={() => setBriefModalOpen(false)}
+              className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+            >
+              <X size={15} />
+            </button>
+          </div>
+
+          {activeSpace.doc.query.note ? (
+            <div className="mt-3 rounded-[14px] bg-[var(--m2-paper)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+              <span className="font-medium text-[var(--m2-ink)]">当前编排：</span>
+              {activeSpace.doc.query.note}
+            </div>
+          ) : null}
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleTune();
+            }}
+            className="mt-4 flex flex-col gap-3"
+          >
+            <textarea
+              rows={4}
+              value={tuneInput}
+              onChange={(e) => setTuneInput(e.target.value)}
+              disabled={tuning}
+              placeholder={placeholder}
+              aria-label="空间编排指令"
+              className="w-full resize-none rounded-[16px] border border-[var(--m2-rule)] bg-[var(--m2-paper)] p-3.5 text-sm leading-relaxed text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-rule-strong)] focus:outline-none"
+            />
+
+            <div className="flex flex-wrap gap-1.5">
+              {quickChips.map((chip) => (
+                <button
+                  key={chip}
+                  type="button"
+                  disabled={tuning}
+                  onClick={() => setTuneInput(chip)}
+                  className="cursor-pointer rounded-full bg-[var(--m2-paper-2)] px-3 py-1.5 text-xs text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+                >
+                  {chip}
+                </button>
+              ))}
+            </div>
+
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--m2-rule-subtle)] pt-4">
+              <div>
+                {!isCustomActive && activeSpace.customized ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={resetting || tuning}
+                    onClick={() => void handleReset()}
+                  >
+                    <RotateCcw size={12} aria-hidden="true" />
+                    恢复默认预设
+                  </Button>
+                ) : null}
+              </div>
+              <div className="flex items-center gap-2">
+                <Button type="button" variant="ghost" size="sm" onClick={() => setBriefModalOpen(false)}>
+                  取消
+                </Button>
+                <Button type="submit" variant="primary" size="sm" disabled={tuning || !tuneInput.trim()}>
+                  {tuning ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <Sparkles size={13} aria-hidden="true" />}
+                  保存并重排
+                </Button>
+              </div>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+const SPLIT_SPACE_CTX_PREFIX_RE = /^\[当前所在空间：[^\]]+\]\n/;
+
+/** In-place Split-View Muse companion panel beside the live Space */
+function SplitSpaceMusePanel({
+  spaceSlug,
+  spaceTitle,
+  storageId,
+  isDemo,
+  seedPrompt,
+  onConsumeSeed,
+  onClose,
+  onRefresh,
+}: {
+  spaceSlug: string;
+  spaceTitle: string;
+  storageId?: string | undefined;
+  isDemo: boolean;
+  seedPrompt: string | null;
+  onConsumeSeed: () => void;
+  onClose: () => void;
+  onRefresh: () => void;
+}) {
+  const { openMediaSheet } = useCinemaOverlay();
+  const [draft, setDraft] = useState("");
+  const scrollListRef = useRef<HTMLDivElement | null>(null);
+  const storageIdRef = useRef(storageId);
+  storageIdRef.current = storageId;
+  const isDemoRef = useRef(isDemo);
+  isDemoRef.current = isDemo;
+
+  const transport = useMemo(
+    () =>
+      new DefaultChatTransport({
+        api: "/api/muse/chat",
+        prepareSendMessagesRequest: ({ messages: outgoing }) => {
+          const base = storageIdRef.current ? { storageId: storageIdRef.current } : {};
+          if (isDemoRef.current) return { body: { ...base, messages: outgoing } };
+          const last = outgoing[outgoing.length - 1];
+          if (last?.role === "user") return { body: { ...base, mode: "message", message: last } };
+          return { body: { ...base, messages: outgoing } };
+        },
+      }),
+    [],
+  );
+
+  const { messages, sendMessage, stop, status, error } = useChat({
+    id: `space-split:${storageId ?? "default"}:${spaceSlug}`,
+    generateId: generateSplitUserMsgId,
+    transport,
+    onFinish: () => {
+      onRefresh();
+    },
+  });
+
+  const busy = status === "submitted" || status === "streaming";
+
+  const sendWithSpaceContext = useCallback(
+    (rawText: string) => {
+      const clean = rawText.trim();
+      if (!clean) return;
+      const alreadyMentions = clean.includes(spaceTitle) || clean.includes(spaceSlug);
+      const wireText = alreadyMentions
+        ? clean
+        : `[当前所在空间：${spaceTitle} (${spaceSlug})]\n${clean}`;
+      void sendMessage({ text: wireText });
+    },
+    [sendMessage, spaceSlug, spaceTitle],
+  );
+
+  useEffect(() => {
+    if (!seedPrompt || busy) return;
+    const text = seedPrompt;
+    onConsumeSeed();
+    sendWithSpaceContext(text);
+  }, [busy, onConsumeSeed, seedPrompt, sendWithSpaceContext]);
+
+  useEffect(() => {
+    const el = scrollListRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [messages, busy]);
+
+  const submit = (raw: string) => {
+    const clean = raw.trim();
+    if (!clean || busy) return;
+    setDraft("");
+    sendWithSpaceContext(clean);
+  };
+
+  const fullMuseHref = storageId ? `/muse?w=${encodeURIComponent(storageId)}` : "/muse";
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--m2-rule-subtle)] px-4 py-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[radial-gradient(circle_at_30%_25%,var(--m2-accent),var(--m2-paper-3)_80%)]">
+            <Sparkles size={12} className="text-[var(--m2-accent-ink)]" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <div className="truncate text-xs font-semibold text-[var(--m2-ink)]">并排问影伴</div>
+            <div className="truncate text-[11px] text-[var(--m2-ink-3)]">当前参考：{spaceTitle}</div>
+          </div>
+        </div>
+        <div className="flex items-center gap-1">
+          <Link
+            href={fullMuseHref}
+            title="打开完整影伴页"
+            className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11px] text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+          >
+            完整页
+            <ArrowUpRight size={11} aria-hidden="true" />
+          </Link>
+          <button
+            type="button"
+            aria-label="关闭并排对话"
+            onClick={onClose}
+            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      </div>
+
+      <div ref={scrollListRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+        {messages.length === 0 ? (
+          <div className="flex flex-col gap-2.5 text-xs text-[var(--m2-ink-2)]">
+            <p className="m-0 leading-relaxed">
+              一边看「{spaceTitle}」一边聊：让我帮你从这里挑一部今晚看的、解释哪部值得看，或直接帮你改写这个空间。
+            </p>
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {[
+                `结合「${spaceTitle}」帮我挑今晚最适合看的一部`,
+                `把「${spaceTitle}」调整得更精简一点`,
+                "帮我查查最近有哪些片源需要补齐",
+              ].map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  onClick={() => submit(q)}
+                  className="cursor-pointer rounded-full bg-[var(--m2-paper-2)] px-3 py-1.5 text-left text-[11px] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {messages.map((m, msgIdx) => {
+              const rawText = m.parts
+                .filter((p): p is Extract<UIMessage["parts"][number], { type: "text" }> => p.type === "text")
+                .map((p) => p.text)
+                .join("\n")
+                .trim();
+              const text = m.role === "user" ? rawText.replace(SPLIT_SPACE_CTX_PREFIX_RE, "") : rawText;
+
+              if (m.role === "user") {
+                if (!text) return null;
+                return (
+                  <div
+                    key={m.id}
+                    className="max-w-[85%] self-end rounded-[18px] rounded-br-[5px] bg-[var(--m2-accent)] px-3.5 py-2 text-xs leading-relaxed font-medium text-[var(--m2-accent-ink)]"
+                  >
+                    {text}
+                  </div>
+                );
+              }
+
+              const approvalItems: Array<{ id: string; title: string }> = [];
+              const choiceItems: MuseChoiceCardPayload["choices"] = [];
+              const spaceBadges: Array<{ id: string; title: string; kind: "proposed" | "updated" }> = [];
+              for (const part of m.parts) {
+                if (typeof part.type !== "string" || (!part.type.startsWith("tool-") && part.type !== "dynamic-tool")) {
+                  continue;
+                }
+                const tp = part as {
+                  type: string;
+                  toolCallId?: string;
+                  toolName?: string;
+                  state?: string;
+                  input?: Record<string, unknown>;
+                  output?: Record<string, unknown>;
+                };
+                const name = tp.toolName ?? tp.type.replace(/^tool-/, "");
+                const cid = tp.toolCallId ?? `${m.id}-${name}`;
+                if (MUSE_APPROVAL_TOOL_NAMES.has(name) && tp.input && typeof tp.input.title === "string") {
+                  approvalItems.push({ id: cid, title: tp.input.title });
+                } else if (name === "presentMediaChoices") {
+                  const cand = (tp.output ?? tp.input) as Partial<MuseChoiceCardPayload> | undefined;
+                  if (Array.isArray(cand?.choices)) {
+                    choiceItems.push(...cand.choices.slice(0, 4));
+                  }
+                } else if (name === "upsertSpace" && tp.state === "output-available") {
+                  const t = typeof tp.output?.title === "string" ? tp.output.title : spaceTitle;
+                  spaceBadges.push({ id: cid, title: t, kind: "updated" });
+                } else if (name === "proposeSpace" && tp.state === "output-available") {
+                  const t = typeof tp.output?.title === "string" ? tp.output.title : "专属空间";
+                  spaceBadges.push({ id: cid, title: t, kind: "proposed" });
+                }
+              }
+
+              if (!text && approvalItems.length === 0 && choiceItems.length === 0 && spaceBadges.length === 0) {
+                return null;
+              }
+              const isStreamingThis = busy && msgIdx === messages.length - 1;
+
+              return (
+                <div key={m.id} className="flex max-w-[95%] flex-col gap-2 self-start">
+                  {text ? (
+                    <div className="rounded-[18px] rounded-bl-[5px] bg-[var(--m2-paper-2)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--m2-ink)] [&_p]:my-1 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0">
+                      <Streamdown mode={isStreamingThis ? "streaming" : "static"}>{text}</Streamdown>
+                    </div>
+                  ) : null}
+
+                  {choiceItems.length > 0 ? (
+                    <div className="flex flex-col gap-1.5">
+                      {choiceItems.map((ch) => (
+                        <button
+                          key={`${ch.mediaType}-${ch.tmdbId}`}
+                          type="button"
+                          onClick={() => openMediaSheet({ tmdbId: ch.tmdbId, mediaType: ch.mediaType })}
+                          className="flex cursor-pointer items-center justify-between gap-2 rounded-[12px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-3 py-2 text-left text-xs hover:border-[var(--m2-rule-strong)]"
+                        >
+                          <span className="truncate font-medium text-[var(--m2-ink)]">
+                            {ch.title}
+                            {ch.year ? <span className="ml-1 text-[var(--m2-ink-3)]">({ch.year})</span> : null}
+                          </span>
+                          <span className="shrink-0 text-[11px] text-[var(--m2-accent-text)]">查看</span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  {spaceBadges.map((sb) => (
+                    <div
+                      key={sb.id}
+                      className="flex items-center justify-between gap-2 rounded-[12px] border border-[var(--m2-accent-ring)] bg-[var(--m2-accent-soft)]/50 px-3 py-2 text-xs text-[var(--m2-ink)]"
+                    >
+                      <span className="truncate">
+                        {sb.kind === "updated" ? `已更新空间「${sb.title}」` : `已提议空间「${sb.title}」`}
+                      </span>
+                      {sb.kind === "proposed" ? (
+                        <Link href={fullMuseHref} className="shrink-0 font-medium text-[var(--m2-accent-text)] hover:underline">
+                          去确认 →
+                        </Link>
+                      ) : null}
+                    </div>
+                  ))}
+
+                  {approvalItems.map((ap) => (
+                    <div
+                      key={ap.id}
+                      className="flex items-center justify-between gap-2 rounded-[12px] border border-[var(--m2-warn)]/40 bg-[var(--m2-warn-soft)] px-3 py-2 text-xs text-[var(--m2-ink)]"
+                    >
+                      <span className="truncate">待你确认：《{ap.title}》</span>
+                      <Link href={fullMuseHref} className="shrink-0 font-semibold text-[var(--m2-accent-text)] hover:underline">
+                        去影伴页确认 →
+                      </Link>
+                    </div>
+                  ))}
+                </div>
+              );
+            })}
+            {busy ? (
+              <div className="inline-flex items-center gap-1.5 text-[11px] text-[var(--m2-ink-3)]">
+                <Loader2 size={12} className="animate-spin text-[var(--m2-accent-text)]" />
+                影伴正在思考…
+              </div>
+            ) : null}
+            {error ? (
+              <div className="rounded-[12px] bg-[var(--m2-danger-soft)] px-3 py-2 text-[11px] text-[var(--m2-danger)]">
+                回复中断，请稍后重试或打开完整影伴页。
+              </div>
+            ) : null}
+          </div>
+        )}
+      </div>
+
       <form
-        onSubmit={(e) => void handleTune(e)}
-        className="mt-2 flex items-center gap-2.5 rounded-[18px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-4 py-2.5 transition-colors focus-within:border-[var(--m2-rule-strong)]"
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit(draft);
+        }}
+        className="flex shrink-0 items-center gap-2 border-t border-[var(--m2-rule-subtle)] p-3"
       >
-        <Sparkles size={15} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
         <input
           type="text"
-          value={tuneInput}
-          onChange={(e) => setTuneInput(e.target.value)}
-          disabled={tuning}
-          placeholder={placeholder}
-          aria-label="一句话改写当前空间"
-          className="m2-no-outline h-8 min-w-0 flex-1 border-0 bg-transparent text-xs text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) {
+              if (e.key === "Enter") e.preventDefault();
+            }
+          }}
+          disabled={busy}
+          placeholder={`围绕「${spaceTitle}」问影伴…`}
+          aria-label="并排问影伴输入"
+          className="m2-no-outline h-9 min-w-0 flex-1 rounded-full bg-[var(--m2-paper-2)] px-3.5 text-xs text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
         />
-        <button
-          type="submit"
-          disabled={tuning || !tuneInput.trim()}
-          aria-label="应用空间改写"
-          className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--m2-cta-bg)] px-3.5 text-xs font-medium text-[var(--m2-cta-ink)] transition-colors hover:bg-[var(--m2-cta-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-        >
-          {tuning ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <ArrowUp size={13} aria-hidden="true" />}
-          改写空间
-        </button>
+        {busy ? (
+          <button
+            type="button"
+            onClick={() => void stop()}
+            aria-label="停止生成"
+            className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
+          >
+            <Square size={11} fill="currentColor" />
+          </button>
+        ) : (
+          <button
+            type="submit"
+            disabled={!draft.trim()}
+            aria-label="发送给影伴"
+            className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] disabled:opacity-40"
+          >
+            <ArrowUp size={14} />
+          </button>
+        )}
       </form>
     </div>
   );

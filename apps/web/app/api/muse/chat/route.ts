@@ -26,6 +26,7 @@ import {
   MUSE_RECENT_WINDOW_MESSAGES,
   maybeCompactMuseThread,
 } from "../../../../lib/muse/compaction";
+import { loadMuseBrainDocs } from "../../../../lib/muse/brain-files";
 import { recordToMuseUIMessage } from "../../../../lib/muse/history-loader";
 import {
   MUSE_APPROVAL_TOOL_NAMES,
@@ -182,6 +183,7 @@ function buildDemoReplyStream(
   }));
 
   const wantsConfirm = /获取|下载|换源|字幕|补/.test(prompt) && libEntries[0];
+  const wantsSpace = !wantsConfirm && /新建.*空间|建一个.*空间|专属空间|片单空间/.test(prompt);
 
   const stream = createUIMessageStream({
     originalMessages: messages,
@@ -194,11 +196,34 @@ function buildDemoReplyStream(
         id: textId,
         delta: wantsConfirm
           ? `收到「${prompt}」。演示模式下我先为你生成一张标准审批卡——在真实自部署实例中，你点「确认执行」后我才会动网盘与获取队列：`
-          : `收到「${prompt || "推荐影片"}」。当前是演示模式，我从片库挑了几部最贴合的，你可以直接点选查看详情；自部署配置好模型后，我会实时连片库、全网影视资料、联网搜索与网盘队列帮你执行：`,
+          : wantsSpace
+            ? `好的，我按你的想法起草了这个专属空间的编排方案，确认后点下方按钮就能立刻生成并打开：`
+            : `收到「${prompt || "推荐影片"}」。当前是演示模式，我从片库挑了几部最贴合的，你可以直接点选查看详情；自部署配置好模型后，我会实时连片库、全网影视资料、联网搜索与网盘队列帮你执行：`,
       });
       writer.write({ type: "text-end", id: textId });
 
-      if (wantsConfirm && libEntries[0]) {
+      if (wantsSpace) {
+        const callId = `demo_space_${Date.now()}`;
+        const proposal = {
+          title: "周末陪家人看",
+          slug: "family-weekend",
+          layout: "screening" as const,
+          note: "高分轻松片单 · 优先未看现片，随时可开播",
+          ruleSummary: ["仅电影", "仅未看", "轻松口碑优先"],
+          instruction: prompt || "只看轻松高分电影，优先未看现片",
+        };
+        writer.write({
+          type: "tool-input-available",
+          toolCallId: callId,
+          toolName: "proposeSpace",
+          input: proposal,
+        });
+        writer.write({
+          type: "tool-output-available",
+          toolCallId: callId,
+          output: proposal,
+        });
+      } else if (wantsConfirm && libEntries[0]) {
         const target = libEntries[0];
         const callId = `demo_call_${Date.now()}`;
         const approvalId = `demo_appr_${Date.now()}`;
@@ -499,8 +524,9 @@ export async function POST(request: NextRequest) {
   }
 
   const scope = await getActiveWorkspaceScope(storageId);
-  const [memories, existingSpaces, threadState, threadEpochAtStart] = await Promise.all([
+  const [memories, brainDocs, existingSpaces, threadState, threadEpochAtStart] = await Promise.all([
     repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
+    loadMuseBrainDocs(repo, accountId),
     repo.listMuseSpaces ? repo.listMuseSpaces(accountId) : Promise.resolve([]),
     repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
     repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY),
@@ -663,6 +689,7 @@ export async function POST(request: NextRequest) {
   try {
     const systemPrompt = buildMuseSystemPrompt({
       memories,
+      brainDocs,
       existingSpaces,
       threadState,
     });

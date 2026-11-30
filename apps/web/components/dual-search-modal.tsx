@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Film, Loader2, Search, Sparkles } from "lucide-react";
+import { Brain, Clapperboard, Film, Loader2, MessageCircle, Search, Settings, ShieldCheck, Sparkles, X } from "lucide-react";
 import type {
   DualSearchExternalItem,
   DualSearchLocalItem,
@@ -18,6 +18,7 @@ import { useCinemaOverlay } from "./cinema-overlay-context";
 type FlatRow =
   | { kind: "local"; item: DualSearchLocalItem }
   | { kind: "external"; item: DualSearchExternalItem }
+  | { kind: "jump"; id: string; label: string; subtitle: string; href: string }
   | { kind: "muse"; query: string };
 
 export function DualSearchModal({ storageId }: { storageId?: string | undefined }) {
@@ -116,9 +117,22 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
     };
   }, [query, searchOpen, storageId]);
 
+  const wQuery = storageId ? `?w=${encodeURIComponent(storageId)}` : "";
+  const quickJumps: Array<{ id: string; label: string; subtitle: string; href: string }> =
+    query.trim().length === 0
+      ? [
+          { id: "muse", label: "打开影伴", subtitle: "和私人影院搭子聊片、查网盘、改空间", href: `/muse${wQuery}` },
+          { id: "brain", label: "影伴档案与观影记忆", subtitle: "查看或编辑性格、口味记忆与提醒边界", href: storageId ? `/muse?panel=brain&w=${encodeURIComponent(storageId)}` : "/muse?panel=brain" },
+          { id: "tonight", label: "今晚片单空间", subtitle: "随时开播的私人精选放映厅", href: `/spaces${wQuery}` },
+          { id: "health", label: "片源巡检", subtitle: "检查网盘健康度与待补齐片源", href: storageId ? `/spaces?space=health&w=${encodeURIComponent(storageId)}` : "/spaces?space=health" },
+          { id: "settings", label: "设置", subtitle: "管理网盘、模型、字幕源与远程通道", href: `/settings${wQuery}` },
+        ]
+      : [];
+
   const rows: FlatRow[] = [
     ...data.local.map((item): FlatRow => ({ kind: "local", item })),
     ...data.external.map((item): FlatRow => ({ kind: "external", item })),
+    ...quickJumps.map((j): FlatRow => ({ kind: "jump", ...j })),
     { kind: "muse", query: query.trim() },
   ];
 
@@ -174,12 +188,20 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
       void handleDirectAcquire(row.item);
       return;
     }
+    if (row.kind === "jump") {
+      closeSearch();
+      router.push(row.href);
+      return;
+    }
     closeSearch();
     const ask = row.query || "帮我挑一部今晚适合看的高分影片";
-    router.push(`/muse?ask=${encodeURIComponent(ask)}`);
+    const qs = new URLSearchParams({ ask });
+    if (storageId) qs.set("w", storageId);
+    router.push(`/muse?${qs.toString()}`);
   };
 
   const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       setSelectedIndex((prev) => (prev + 1) % Math.max(rows.length, 1));
@@ -196,9 +218,12 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
 
   return (
     <Dialog open={searchOpen} onOpenChange={(next) => (!next ? closeSearch() : undefined)}>
-      <DialogContent position="top" className="w-[min(640px,calc(100vw-24px))]">
+      <DialogContent
+        position="top"
+        className="flex max-h-[82dvh] w-[min(580px,calc(100vw-24px))] flex-col rounded-[24px] border-0 shadow-[0_12px_40px_rgba(0,0,0,0.55)]"
+      >
         <DialogTitle className="sr-only">搜索片库与全网影视</DialogTitle>
-        <div className="flex items-center gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-4">
+        <div className="flex shrink-0 items-center gap-3 border-b border-[var(--m2-rule-subtle)] px-4 py-3.5 sm:px-5 sm:py-4">
           {loading ? (
             <Loader2 size={16} className="shrink-0 animate-spin text-[var(--m2-accent-text)]" aria-hidden="true" />
           ) : (
@@ -209,13 +234,21 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={onInputKeyDown}
-            placeholder="搜片名直接播放或一键获取，也可以输入模糊描述问影伴…"
+            placeholder="搜片名，或描述想看的问影伴…"
             className="m2-no-outline min-w-0 flex-1 border-0 bg-transparent text-[15px] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
           />
-          <span className="m2-kbd">ESC</span>
+          <span className="m2-kbd hidden sm:inline-flex">ESC</span>
+          <button
+            type="button"
+            aria-label="关闭搜索"
+            onClick={closeSearch}
+            className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)] sm:hidden"
+          >
+            <X size={16} aria-hidden="true" />
+          </button>
         </div>
 
-        <div className="max-h-[500px] overflow-y-auto p-2">
+        <div className="min-h-0 flex-1 overflow-y-auto p-2">
           {data.local.length > 0 ? (
             <div className="mb-1">
               <div className="px-3 py-2 text-[11px] font-semibold text-[var(--m2-ink-3)]">
@@ -327,6 +360,43 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
                       {label}
                     </button>
                   </div>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {quickJumps.length > 0 ? (
+            <div className="mb-1">
+              <div className="px-3 py-2 text-[11px] font-semibold text-[var(--m2-ink-3)]">快捷跳转</div>
+              {quickJumps.map((item) => {
+                const idx = rowCursor++;
+                const active = idx === selectedIndex;
+                const jumpIcons = {
+                  muse: MessageCircle,
+                  brain: Brain,
+                  tonight: Clapperboard,
+                  health: ShieldCheck,
+                  settings: Settings,
+                } as const;
+                const Icon = jumpIcons[item.id as keyof typeof jumpIcons] ?? Settings;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onMouseEnter={() => setSelectedIndex(idx)}
+                    onClick={() => activateRow({ kind: "jump", ...item })}
+                    className={`flex w-full cursor-pointer items-center gap-3 rounded-[12px] px-3 py-2.5 text-left transition-colors duration-150 ${
+                      active ? "bg-[var(--m2-paper-2)] text-[var(--m2-ink)]" : "text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-2)]"
+                    }`}
+                  >
+                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)]">
+                      <Icon size={14} aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[13px] font-medium text-[var(--m2-ink)]">{item.label}</div>
+                      <div className="truncate text-[11px] text-[var(--m2-ink-3)]">{item.subtitle}</div>
+                    </div>
+                  </button>
                 );
               })}
             </div>

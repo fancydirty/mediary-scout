@@ -36,6 +36,11 @@ import { budgetSoftThreshold } from "./agent-loop-guards.js";
 import { TaskSandbox } from "./sandbox.js";
 import { JANITOR_LIST_DEPTH } from "../staging-depth.js";
 import { AssrtSubtitleProvider, type AssrtProviderPort } from "../subtitle-provider.js";
+import {
+  createSubtitleProviderFromConfig,
+  hasAnySubtitleSource,
+  type SubtitleProviderConfig,
+} from "../multi-subtitle-provider.js";
 import type { LocalSubtitleLandingPort } from "../local-subtitles.js";
 import { JevPrefilterProvider } from "../jev-prefilter-provider.js";
 import type { JevJudge, JevJudgeTarget } from "../jev-judge.js";
@@ -103,8 +108,10 @@ export interface RunAcquisitionV2Request {
    *  across ALL 6 drives (zero cloud drive API calls). Undefined/empty = no
    *  subtitle flow (the agent never sees those tools). */
   assrtToken?: string;
-  /** Injectable assrt provider (tests pass a spy). When absent, the orchestrator
-   *  builds a real AssrtSubtitleProvider from assrtToken. */
+  /** Multi-source subtitle config (assrt.net + SubDL). */
+  subtitleConfig?: SubtitleProviderConfig;
+  /** Injectable subtitle provider (tests pass a spy). When absent, the orchestrator
+   *  builds a provider from subtitleConfig / assrtToken. */
   assrtProvider?: AssrtProviderPort;
   /** Local persistent-volume subtitle landing port (shared across all 6 drives). */
   localSubtitlePort?: LocalSubtitleLandingPort;
@@ -623,23 +630,30 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   // because subtitles download straight into the server's local persistent volume
   // with zero cloud drive API calls or offline quota consumption.
   const origins = request.originCountries ?? [];
+  const effectiveSubtitleConfig: SubtitleProviderConfig = {
+    ...(request.subtitleConfig ?? {}),
+    ...(request.assrtToken?.trim() ? { assrtToken: request.assrtToken.trim() } : {}),
+    ...(request.target.tmdbId ? { tmdbId: request.target.tmdbId } : {}),
+    mediaType: request.target.kind === "movie" ? "movie" : "tv",
+  };
   const subtitleActive =
     !request.stagingRecovery &&
-    request.assrtToken !== undefined &&
-    request.assrtToken.trim() !== "" &&
+    hasAnySubtitleSource(effectiveSubtitleConfig) &&
     origins.length > 0 &&
     origins.every((c) => c !== "CN") &&
     Boolean(request.localSubtitlePort);
   let subtitleCandidateCount: number | undefined;
   if (subtitleActive) {
     const subtitleProvider: AssrtProviderPort =
-      request.assrtProvider ?? new AssrtSubtitleProvider({ token: request.assrtToken! });
+      request.assrtProvider ??
+      createSubtitleProviderFromConfig(effectiveSubtitleConfig) ??
+      new AssrtSubtitleProvider({ token: request.assrtToken ?? "" });
     try {
       await sandbox.primeSubtitleSnapshot(request.target.title, subtitleProvider);
       // Feed the prompt pointer line (the 活期文档 twin of prefetchedCandidateCount).
       subtitleCandidateCount = sandbox.viewSubtitleSnapshot().candidateCount;
     } catch {
-      // assrt unavailable → empty snapshot; the subtitle tools still register
+      // subtitle source unavailable → empty snapshot; the subtitle tools still register
       // (viewSubtitleSnapshot will show "no snapshot"), agent decides from there.
     }
   }

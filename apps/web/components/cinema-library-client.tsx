@@ -49,7 +49,7 @@ export function CinemaLibraryClient({
             开始收藏你的第一部影片
           </h1>
           <p className="mb-8 max-w-[52ch] text-[15px] leading-relaxed text-[var(--m2-ink-2)]">
-            按 ⌘K 输入确切片名即可直接搜索并一键入库；也可以打开影伴，说说你喜欢的导演或今晚的心情，让它帮你挑片、入库并配齐字幕。
+            点顶部搜索（桌面端可按 ⌘K）输入确切片名即可直接一键入库；也可以打开影伴，说说你喜欢的导演或今晚的心情，让它帮你挑片、入库并配齐字幕。
           </p>
           <div className="flex flex-wrap items-center gap-3">
             <Button variant="primary" onClick={() => openSearch("")}>
@@ -138,17 +138,21 @@ export function CinemaLibraryClient({
             </div>
 
             {data.heroItems.length > 1 ? (
-              <div className="flex flex-row flex-wrap items-center gap-2 md:flex-col md:items-end" role="group" aria-label="切换精选影片">
+              <div
+                className="flex flex-row flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden md:flex-col md:items-end md:overflow-visible"
+                role="group"
+                aria-label="切换精选影片"
+              >
                 {data.heroItems.map((item, idx) => (
                   <button
-                    key={item.tmdbId}
+                    key={`${item.type}-${item.tmdbId}`}
                     type="button"
                     aria-pressed={idx === heroIndex}
                     onClick={() => setHeroIndex(idx)}
-                    className={`inline-flex cursor-pointer items-center gap-3 whitespace-nowrap rounded-[12px] px-3 py-2 text-xs font-medium leading-none transition-[background-color,color] duration-150 ${
+                    className={`inline-flex shrink-0 cursor-pointer items-center gap-2.5 whitespace-nowrap rounded-full px-3.5 py-2 text-xs font-medium leading-none backdrop-blur-md transition-[background-color,color] duration-150 md:rounded-[12px] ${
                       idx === heroIndex
-                        ? "bg-[var(--m2-hero-btn-bg)] text-[var(--m2-ink)]"
-                        : "text-[var(--m2-ink-3)] hover:bg-[var(--m2-ghost-bg)] hover:text-[var(--m2-ink-2)]"
+                        ? "bg-[var(--m2-hero-btn-bg)] text-[var(--m2-ink)] ring-1 ring-white/15"
+                        : "bg-black/35 text-white/75 hover:bg-[var(--m2-ghost-bg)] hover:text-[var(--m2-ink)] md:bg-transparent md:text-[var(--m2-ink-3)]"
                     }`}
                   >
                     <span>{item.title}</span>
@@ -233,7 +237,7 @@ export function CinemaLibraryClient({
                 const still = tmdbImageUrl(item.backdropPath ?? item.posterPath, "w1280");
                 return (
                   <button
-                    key={item.tmdbId}
+                    key={`${item.type}-${item.tmdbId}`}
                     type="button"
                     onClick={() => openMediaSheet({ tmdbId: item.tmdbId, mediaType: item.type })}
                     className="m2-still-card flex min-w-0 cursor-pointer flex-col gap-3 text-left"
@@ -322,7 +326,7 @@ export function CinemaLibraryClient({
               知道片名直接搜，不知道片名问影伴
             </h2>
             <p className="m-0 text-[13px] text-[var(--m2-ink-2)]">
-              按 ⌘K 可直接搜索全网影视并一键入库，不走对话；拿不定主意或想定制片单再交给影伴。
+              点顶部搜索（桌面端按 ⌘K）可直接检索全网影视并一键入库，不走对话；拿不定主意或想定制片单再交给影伴。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">

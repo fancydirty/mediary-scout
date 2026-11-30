@@ -2338,15 +2338,17 @@ export class TaskSandbox {
   viewSubtitleSnapshot(): { document: string; candidateCount: number } {
     if (!this.subtitleSnapshot || this.subtitleSnapshot.length === 0) {
       return {
-        document: "No subtitle candidates were found for this title on assrt.net. Subtitles are optional — proceed with the video alone; do not block or retry on this.",
+        document: "No subtitle candidates were found for this title from configured subtitle sources. Subtitles are optional — proceed with the video alone; do not block or retry on this.",
         candidateCount: 0,
       };
     }
     const candidates = this.subtitleSnapshot;
-    let document = `📋 Subtitle snapshot (${candidates.length} candidates from assrt.net; ★=社区评分,组=字幕组 — 大家验证过的证据,语义权衡用):\n\n`;
+    let document = `📋 Subtitle snapshot (${candidates.length} candidates; ★=社区评分,组=字幕组 — 大家验证过的证据,语义权衡用):\n\n`;
     for (const candidate of candidates) {
       const lang = candidate.lang ? ` [${candidate.lang}]` : "";
+      const sourceTag = candidate.source && candidate.source !== "assrt" ? `源:${candidate.source}` : "";
       const evidence = [
+        sourceTag,
         candidate.voteScore === undefined ? "" : `★${candidate.voteScore}`,
         candidate.releaseSite ? `组:${candidate.releaseSite}` : "",
         candidate.uploadTime ?? "",
@@ -2396,7 +2398,7 @@ export class TaskSandbox {
         skippedCount: 0,
         landedFilenames: [],
         episodes: [],
-        error: "无法获取 assrt 字幕详情，请换一个候选或直接交付视频（字幕为软目标）。",
+        error: "无法获取字幕详情，请换一个候选或直接交付视频（字幕为软目标）。",
       };
     }
     if (files.length === 0) {
@@ -2412,10 +2414,18 @@ export class TaskSandbox {
     }
     try {
       const provider = this.subtitleProvider;
+      const matchedCandidate = this.subtitleSnapshot.find((c) => c.id === input.candidateId);
+      const source =
+        matchedCandidate?.source ?? provider.resolveCandidateSource?.(input.candidateId) ?? "assrt";
+      const sourceRef = matchedCandidate?.externalId
+        ? `${source}:${matchedCandidate.externalId}`
+        : `${source}:${input.candidateId}`;
       const res = await this.localSubtitlePort.landAssrtFiles({
         candidateId: input.candidateId,
         files,
         refreshFiles: () => provider.detail(input.candidateId),
+        source,
+        sourceRef,
       });
       return {
         status: res.status,

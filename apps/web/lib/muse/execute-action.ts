@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
-  AssrtSubtitleProvider,
   MUSE_TOOL_CALL_SETTING_PREFIX,
+  createSubtitleProviderFromConfig,
+  hasAnySubtitleSource,
   ingestAssrtSubtitlePackage,
   parseDurableMuseToolCallSetting,
   queueReplaceRequest,
@@ -14,6 +15,7 @@ import { z } from "zod";
 import { resolveMessageWork } from "../user-message-server";
 import {
   getAccountScopedSettings,
+  getAccountSubtitleConfig,
   getAssrtToken,
   getWorkflowRepository,
   queueCandidateSeries,
@@ -499,31 +501,26 @@ async function performMuseAction(
   }
 
   // action === "fetch_subtitles"
-  const token = await getAssrtToken(getAccountScopedSettings(accountId));
-  if (!token) {
+  const scopedSettings = getAccountScopedSettings(accountId);
+  const subtitleCfg: { assrtToken?: string; subdlApiKey?: string } =
+    typeof getAccountSubtitleConfig === "function"
+      ? await getAccountSubtitleConfig(scopedSettings)
+      : await getAssrtToken(scopedSettings).then((tok) => (tok ? { assrtToken: tok } : {}));
+  if (!hasAnySubtitleSource(subtitleCfg)) {
     return {
       ok: false,
       status: "missing_assrt_token",
       httpStatus: 400,
-      message: "尚未配置字幕库 Token，请先前往「设置 → 资源与服务 → 字幕来源」填入免费 Token。",
+      message: "尚未配置字幕来源，请前往「设置 → 资源与服务 → 字幕来源」填入免费 assrt.net 或 SubDL 密钥。",
     };
   }
   if (signal?.aborted) return leaseLostResult();
-  const provider = new AssrtSubtitleProvider({
-    token,
-    ...(signal
-      ? {
-          fetchJson: async (url: string) => {
-            const resp = await fetch(url, {
-              headers: { Accept: "application/json" },
-              signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-            });
-            if (!resp.ok) throw new Error(`assrt HTTP ${resp.status}`);
-            return resp.json();
-          },
-        }
-      : {}),
-  });
+  const provider = createSubtitleProviderFromConfig({
+    ...subtitleCfg,
+    tmdbId,
+    mediaType,
+    ...(signal ? { signal } : {}),
+  })!;
   const candidates = await provider.search(title);
   if (signal?.aborted) return leaseLostResult();
   if (candidates.length === 0) {
@@ -546,6 +543,7 @@ async function performMuseAction(
     };
   }
   const normalizedType: MediaType = mediaType;
+  const topSource = top.source ?? "assrt";
   markSideEffectStarted?.();
   const landed = await ingestAssrtSubtitlePackage({
     repository: repo,
@@ -554,6 +552,8 @@ async function performMuseAction(
     mediaType: normalizedType,
     candidateId: top.id,
     files,
+    source: topSource,
+    sourceRef: `${topSource}:${top.externalId ?? top.id}`,
     refreshFiles: () => provider.detail(top.id),
     ...(signal ? { signal } : {}),
     ...(seasonNumber ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),

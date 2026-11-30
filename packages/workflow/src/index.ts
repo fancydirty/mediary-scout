@@ -33,6 +33,8 @@ export * from "./jev-prefilter-provider.js";
 export * from "./tmdb-provider.js";
 export * from "./tmdb-enrichment.js";
 export * from "./subtitle-provider.js";
+export * from "./subdl-provider.js";
+export * from "./multi-subtitle-provider.js";
 export * from "./subtitle-encoding.js";
 export * from "./subtitle-vtt.js";
 export * from "./playback-thresholds.js";

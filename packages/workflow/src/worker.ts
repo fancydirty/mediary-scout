@@ -34,6 +34,7 @@ import {
 } from "./agent-error.js";
 import { isFreeLlmPreset } from "./agent-model.js";
 import type { TitleResearchOptions } from "./acquisition-v2/title-research.js";
+import type { SubtitleProviderConfig } from "./multi-subtitle-provider.js";
 import { formatReportPushText } from "./notification-report.js";
 import { isMovieUnreleased } from "./domain.js";
 import {
@@ -114,6 +115,7 @@ export async function resolveWorkerDeps(
   selectionPreference: string | undefined;
   storageProvider: string | undefined;
   assrtToken: string | undefined;
+  subtitleConfig: SubtitleProviderConfig | undefined;
   jevJudge: JevJudge | undefined;
   agentMemory: boolean | undefined;
   titleResearch: TitleResearchOptions | undefined;
@@ -138,7 +140,8 @@ export async function resolveWorkerDeps(
     // cleared its selection preference does not inherit acct_default's text.
     selectionPreference: resolve ? ctx.selectionPreference : base.selectionPreference,
     storageProvider: ctx.storageProvider ?? base.storageProvider,
-    assrtToken: ctx.assrtToken ?? base.assrtToken,
+    assrtToken: resolve ? ctx.assrtToken : base.assrtToken,
+    subtitleConfig: resolve ? ctx.subtitleConfig : base.subtitleConfig,
     // Jev is per-account opt-in: with a resolver, its answer is authoritative even
     // when it has no judge — an account that never configured (or switched off) the
     // prefilter must not inherit a judge that happens to ride in the base deps.
@@ -198,6 +201,8 @@ export interface AccountWorkerContext {
   storageProvider?: string;
   /** assrt token (Settings → 字幕来源). Undefined = 字幕流程不触发。 */
   assrtToken?: string;
+  /** Multi-source subtitle config (assrt / SubDL / opt-in SubHD). */
+  subtitleConfig?: SubtitleProviderConfig;
   /** Optional Jev candidate prefilter, resolved per account from Settings. */
   jevJudge?: JevJudge;
   /** Agent memory on/off, resolved per account from Settings (absent = on). */
@@ -533,6 +538,9 @@ export async function runQueuedType2Workflow(input: {
       ...(deps.assrtToken === undefined
         ? {}
         : { assrtToken: deps.assrtToken }),
+      ...(deps.subtitleConfig === undefined
+        ? {}
+        : { subtitleConfig: deps.subtitleConfig }),
       ...(deps.jevJudge === undefined
         ? {}
         : { jevJudge: deps.jevJudge }),
@@ -930,6 +938,9 @@ async function patrolTrackedState(args: {
         ...(deps.assrtToken === undefined
           ? {}
           : { assrtToken: deps.assrtToken }),
+        ...(deps.subtitleConfig === undefined
+          ? {}
+          : { subtitleConfig: deps.subtitleConfig }),
         ...(deps.jevJudge === undefined
           ? {}
           : { jevJudge: deps.jevJudge }),
@@ -1039,6 +1050,7 @@ async function patrolMovie(args: {
     selectionPreference: string | undefined;
     storageProvider: string | undefined;
     assrtToken: string | undefined;
+    subtitleConfig: SubtitleProviderConfig | undefined;
     jevJudge: JevJudge | undefined;
     agentMemory: boolean | undefined;
     titleResearch: TitleResearchOptions | undefined;
@@ -1150,6 +1162,9 @@ async function patrolMovie(args: {
       ...(deps.assrtToken === undefined
         ? {}
         : { assrtToken: deps.assrtToken }),
+      ...(deps.subtitleConfig === undefined
+        ? {}
+        : { subtitleConfig: deps.subtitleConfig }),
       ...(deps.jevJudge === undefined
         ? {}
         : { jevJudge: deps.jevJudge }),
@@ -1334,6 +1349,9 @@ export async function runQueuedMovieAcquisition(input: {
       ...(deps.assrtToken === undefined
         ? {}
         : { assrtToken: deps.assrtToken }),
+      ...(deps.subtitleConfig === undefined
+        ? {}
+        : { subtitleConfig: deps.subtitleConfig }),
       ...(deps.jevJudge === undefined
         ? {}
         : { jevJudge: deps.jevJudge }),
@@ -1460,6 +1478,9 @@ export async function runQueuedSeriesInitialization(input: {
       ...(deps.assrtToken === undefined
         ? {}
         : { assrtToken: deps.assrtToken }),
+      ...(deps.subtitleConfig === undefined
+        ? {}
+        : { subtitleConfig: deps.subtitleConfig }),
       ...(deps.jevJudge === undefined
         ? {}
         : { jevJudge: deps.jevJudge }),

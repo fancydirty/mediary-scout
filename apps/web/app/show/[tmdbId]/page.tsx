@@ -847,19 +847,20 @@ async function TitleSubtitlesSection({
   if (isDemoMode()) return null;
   const {
     getAccountScopedSettings,
-    getAssrtToken,
+    getAccountSubtitleConfig,
     getCurrentAccountId,
     getWorkflowRepository,
   } = await import("../../../lib/workflow-runtime");
+  const { hasAnySubtitleSource } = await import("@media-track/workflow");
   const { serializeLocalSubtitle } = await import("../../../lib/subtitle-api-auth");
   const accountId = await getCurrentAccountId();
   if (!accountId || accountId === "acct_unauthenticated") return null;
   const repository = getWorkflowRepository();
-  const [rows, assrtToken] = await Promise.all([
+  const [rows, subtitleCfg] = await Promise.all([
     repository.listLocalSubtitles
       ? repository.listLocalSubtitles({ accountId, tmdbId, mediaType }).catch(() => [])
       : Promise.resolve([]),
-    getAssrtToken(getAccountScopedSettings(accountId)).catch(() => undefined),
+    getAccountSubtitleConfig(getAccountScopedSettings(accountId)).catch(() => ({})),
   ]);
   return (
     <LocalSubtitlesPanel
@@ -867,7 +868,7 @@ async function TitleSubtitlesSection({
       mediaType={mediaType}
       titleName={titleName}
       initialSubtitles={rows.map(serializeLocalSubtitle)}
-      hasAssrtToken={Boolean(assrtToken)}
+      hasAssrtToken={hasAnySubtitleSource(subtitleCfg)}
       seasons={seasons}
       episodes={episodes}
     />

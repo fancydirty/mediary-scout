@@ -16,6 +16,53 @@ export interface MuseChoiceCardPayload {
   choices: MuseChoiceCardItem[];
 }
 
+export interface MuseSpaceProposalPayload {
+  title: string;
+  slug: string;
+  layout: "screening" | "shelf";
+  note: string;
+  ruleSummary: string[];
+  instruction: string;
+  includeAiringRail?: boolean | undefined;
+  includeHealthPanel?: boolean | undefined;
+  twoColumn?: boolean | undefined;
+}
+
+export const MUSE_BRAIN_DOC_IDS = ["soul", "user", "proactive", "tools"] as const;
+export type MuseBrainDocId = (typeof MUSE_BRAIN_DOC_IDS)[number];
+
+export const MAX_MUSE_BRAIN_DOC_CHARS = 4000;
+
+export interface MuseBrainDocSpec {
+  id: MuseBrainDocId;
+  filename: string;
+  title: string;
+  shortTitle: string;
+  subtitle: string;
+  aboutThisFile: string;
+  defaultContent: string;
+}
+
+export interface MuseBrainDocRecord {
+  id: MuseBrainDocId;
+  filename: string;
+  title: string;
+  shortTitle: string;
+  subtitle: string;
+  aboutThisFile: string;
+  content: string;
+  updatedAt: string | null;
+  isCustomized: boolean;
+}
+
+export const MUSE_MEMORY_IMPORT_PROMPT = `请把我平时聊过的影视观影偏好总结成一份简洁的中文清单，分成四类（没有的留空）：
+1. 口味偏好（喜欢的导演、题材、节奏、情绪氛围）
+2. 明确避雷（绝不看的题材、画风、雷点）
+3. 语言与字幕（原声/国配、双语字幕/特效字幕等）
+4. 观影设备与场景（客厅电视/Apple TV/Mac/独自夜看/陪家人看等）
+
+每条一句短句即可，不要写长段客套话。`;
+
 export type MuseApprovalToolName =
   | "acquireMovie"
   | "acquireSeries"

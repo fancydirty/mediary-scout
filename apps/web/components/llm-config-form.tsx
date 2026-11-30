@@ -185,17 +185,31 @@ export function LlmConfigForm({
     };
   }, []);
 
-  // Close searchable model combobox on outside click
+  // Close searchable model combobox on outside pointer down (works reliably on both desktop & touch)
   useEffect(() => {
     if (!comboOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (comboboxWrapRef.current && !comboboxWrapRef.current.contains(e.target as Node)) {
         setComboOpen(false);
       }
     };
-    document.addEventListener("mousedown", onPointerDown);
-    return () => document.removeEventListener("mousedown", onPointerDown);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [comboOpen]);
+
+  // Keep selected provider pill visible inside the horizontal strip on mobile without scrolling the page
+  useEffect(() => {
+    const activeBtn = document.getElementById(`llm-provider-pill-${selectedProviderId}`);
+    const strip = activeBtn?.parentElement;
+    if (!activeBtn || !strip || strip.scrollWidth <= strip.clientWidth) return;
+    const stripRect = strip.getBoundingClientRect();
+    const buttonRect = activeBtn.getBoundingClientRect();
+    const targetLeft = Math.max(
+      0,
+      strip.scrollLeft + buttonRect.left - stripRect.left - (strip.clientWidth - buttonRect.width) / 2,
+    );
+    strip.scrollTo({ left: targetLeft, behavior: "auto" });
+  }, [selectedProviderId]);
 
   const activePreset = useMemo(
     () => LLM_PROVIDER_PRESETS.find((p) => p.id === selectedProviderId) ?? LLM_PROVIDER_PRESETS[0]!,
@@ -446,16 +460,21 @@ export function LlmConfigForm({
             </a>
           ) : null}
         </div>
-        <div className="flex flex-wrap gap-1.5" role="group" aria-label="模型厂商预设">
+        <div
+          className="flex flex-nowrap gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:flex-wrap sm:overflow-visible sm:pb-0"
+          role="group"
+          aria-label="模型厂商预设"
+        >
           {LLM_PROVIDER_PRESETS.map((preset) => {
             const active = preset.id === selectedProviderId;
             return (
               <button
                 key={preset.id}
+                id={`llm-provider-pill-${preset.id}`}
                 type="button"
                 aria-pressed={active}
                 onClick={() => selectProvider(preset)}
-                className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition ${
+                className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border px-3 text-xs font-medium transition ${
                   active
                     ? "border-[var(--m2-accent-ring)] bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
                     : "border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)] hover:border-[var(--m2-rule)] hover:text-[var(--m2-ink)]"
@@ -562,7 +581,7 @@ export function LlmConfigForm({
           <input
             type="text"
             role="combobox"
-            aria-expanded={listboxVisible}
+            aria-expanded={comboOpen}
             aria-controls="llm-model-combobox-list"
             aria-activedescendant={activeOptionId}
             aria-autocomplete="list"
@@ -582,6 +601,11 @@ export function LlmConfigForm({
               setProbeFeedback(null);
             }}
             onKeyDown={(e) => {
+              if (e.key === "Escape" && comboOpen) {
+                e.preventDefault();
+                setComboOpen(false);
+                return;
+              }
               if (!comboOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
                 setModelFilter("");
                 setComboOpen(true);
@@ -601,8 +625,6 @@ export function LlmConfigForm({
                 setModelFilter("");
                 setComboOpen(false);
                 setProbeFeedback(null);
-              } else if (e.key === "Escape") {
-                setComboOpen(false);
               }
             }}
             placeholder={activePreset.defaultModel || "输入或搜索模型 ID（例如 deepseek-flash）"}
@@ -620,14 +642,26 @@ export function LlmConfigForm({
             <ChevronDown size={14} aria-hidden="true" />
           </button>
 
-          {listboxVisible ? (
+          {comboOpen ? (
             <ul
               id="llm-model-combobox-list"
               role="listbox"
               aria-label="推荐与在线模型列表"
               className="absolute right-0 left-0 z-30 mt-1.5 max-h-64 overflow-y-auto rounded-xl border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-1)] p-1.5 shadow-[var(--m2-shadow-overlay)]"
             >
-              {filteredOptions.map((opt, idx) => {
+              {filteredOptions.length === 0 ? (
+                <li
+                  role="option"
+                  aria-disabled="true"
+                  aria-selected={false}
+                  className="px-3 py-2.5 text-xs leading-relaxed text-[var(--m2-ink-3)]"
+                >
+                  {allModelOptions.length === 0
+                    ? "当前厂商暂无本地预设列表。请点击上方「拉取服务商模型列表」，或直接手动输入 Model ID。"
+                    : "没有找到匹配的预设模型，可修改关键词，或直接使用当前输入的自定义 Model ID。"}
+                </li>
+              ) : (
+              filteredOptions.map((opt, idx) => {
                 const ctxBadge = opt.meta ? formatContextCompact(opt.meta.context) : null;
                 const costBadge = opt.meta ? formatCostCompact(opt.meta.cost) : null;
                 const selected = modelId.trim() === opt.id;
@@ -681,7 +715,8 @@ export function LlmConfigForm({
                     </div>
                   </li>
                 );
-              })}
+              })
+              )}
             </ul>
           ) : null}
         </div>

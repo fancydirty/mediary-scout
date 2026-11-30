@@ -24,7 +24,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
           }}
         />
       </head>
-      <body suppressHydrationWarning>
+      <body className="flex min-h-[100dvh] flex-col" suppressHydrationWarning>
         {isDemoMode() ? (
           <div className="demo-banner">
             🔭 只读演示 · 数据为示例 · 不执行真实获取 ·{" "}

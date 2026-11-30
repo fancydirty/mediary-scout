@@ -66,6 +66,8 @@ export interface LocalSubtitleLandingPort {
     candidateId: number;
     files: AssrtSubtitleFile[];
     refreshFiles?: () => Promise<AssrtSubtitleFile[]>;
+    source?: LocalSubtitleSource;
+    sourceRef?: string;
   }): Promise<LocalSubtitleLandResult>;
 }
 
@@ -839,6 +841,8 @@ export async function ingestAssrtSubtitlePackage(input: {
   candidateId: number;
   files: readonly AssrtSubtitleFile[];
   refreshFiles?: () => Promise<AssrtSubtitleFile[]>;
+  source?: LocalSubtitleSource;
+  sourceRef?: string;
   allowedSeasons?: readonly number[];
   defaultSeasonNumber?: number;
   targetSeasonNumber?: number;
@@ -847,6 +851,8 @@ export async function ingestAssrtSubtitlePackage(input: {
   fetchBinary?: SubtitleBinaryFetcher;
   signal?: AbortSignal | undefined;
 }): Promise<LocalSubtitleLandResult> {
+  const effectiveSource: LocalSubtitleSource = input.source ?? "assrt";
+  const effectiveSourceRef = input.sourceRef ?? `${effectiveSource}:${input.candidateId}`;
   const fetcher: SubtitleBinaryFetcher =
     input.fetchBinary ??
     ((url, opts) =>
@@ -996,8 +1002,8 @@ export async function ingestAssrtSubtitlePackage(input: {
           episodeCode: target.episodeCode,
           fileName: cleanName,
           rawBytes: data,
-          source: "assrt",
-          sourceRef: `assrt:${input.candidateId}`,
+          source: effectiveSource,
+          sourceRef: effectiveSourceRef,
         });
         return { kind: "saved" as const, saved };
       } catch (err) {
@@ -1050,11 +1056,58 @@ export async function ingestAssrtSubtitlePackage(input: {
   if (zipEntries.length > 0) {
     let extracted: ExtractedSubtitleEntry[];
     try {
-      const zipBytes = await fetcher(zipEntries[0]!.url, {
-        maxBytes: MAX_SUBTITLE_ARCHIVE_BYTES,
-        timeoutMs: SUBTITLE_DOWNLOAD_TIMEOUT_MS,
-      });
-      extracted = extractSubtitlesFromZip(zipBytes);
+      let zipBytes: Buffer;
+      const primaryEntry = zipEntries[0]!;
+      try {
+        zipBytes = await fetcher(primaryEntry.url, {
+          maxBytes: MAX_SUBTITLE_ARCHIVE_BYTES,
+          timeoutMs: SUBTITLE_DOWNLOAD_TIMEOUT_MS,
+        });
+      } catch (firstErr) {
+        if (input.refreshFiles && isLikelyExpiredDownloadError(firstErr)) {
+          const refreshed = await input.refreshFiles().catch(() => []);
+          const freshZip = refreshed.find(
+            (f) => f.url && f.url !== primaryEntry.url && /\.zip$/i.test(f.filename || ""),
+          ) ?? refreshed.find((f) => f.url && f.url !== primaryEntry.url);
+          if (freshZip?.url) {
+            zipBytes = await fetcher(freshZip.url, {
+              maxBytes: MAX_SUBTITLE_ARCHIVE_BYTES,
+              timeoutMs: SUBTITLE_DOWNLOAD_TIMEOUT_MS,
+            });
+          } else {
+            throw firstErr;
+          }
+        } else {
+          throw firstErr;
+        }
+      }
+      // If a provider gave an extensionless signed URL that defaulted to `.zip`
+      // but actually served a single subtitle text file, sniff and ingest directly.
+      const isZipMagic =
+        zipBytes.length >= 4 &&
+        zipBytes[0] === 0x50 &&
+        zipBytes[1] === 0x4b &&
+        (zipBytes[2] === 0x03 || zipBytes[2] === 0x05 || zipBytes[2] === 0x07);
+      if (isZipMagic) {
+        extracted = extractSubtitlesFromZip(zipBytes);
+      } else {
+        const preview = zipBytes.subarray(0, Math.min(zipBytes.length, 4096)).toString("utf8");
+        let sniffedExt: string | null = null;
+        if (/^\uFEFF?\s*WEBVTT\b/i.test(preview)) {
+          sniffedExt = "vtt";
+        } else if (/\[Script Info\]|\[V4\+? Styles\]/i.test(preview)) {
+          sniffedExt = "ass";
+        } else if (/\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/.test(preview)) {
+          sniffedExt = "srt";
+        }
+        if (sniffedExt) {
+          const base = (primaryEntry.filename || `sub-${input.candidateId}`).replace(/\.zip$/i, "");
+          const fileName = `${base}.${sniffedExt}`;
+          extracted = [{ fileName, archivePath: fileName, data: zipBytes }];
+        } else {
+          extracted = extractSubtitlesFromZip(zipBytes);
+        }
+      }
     } catch (err) {
       return {
         status: "failed",
@@ -1077,8 +1130,8 @@ export async function ingestAssrtSubtitlePackage(input: {
         matchName: entry.archivePath,
         data: entry.data,
       })),
-      source: "assrt",
-      sourceRef: `assrt:${input.candidateId}`,
+      source: effectiveSource,
+      sourceRef: effectiveSourceRef,
       ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
       ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
       ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
@@ -1255,7 +1308,7 @@ export function createLocalSubtitleLandingPort(input: {
   fetchBinary?: SubtitleBinaryFetcher;
 }): LocalSubtitleLandingPort {
   return {
-    landAssrtFiles: ({ candidateId, files, refreshFiles }) =>
+    landAssrtFiles: ({ candidateId, files, refreshFiles, source, sourceRef }) =>
       ingestAssrtSubtitlePackage({
         repository: input.repository,
         accountId: input.accountId,
@@ -1264,6 +1317,8 @@ export function createLocalSubtitleLandingPort(input: {
         candidateId,
         files,
         ...(refreshFiles ? { refreshFiles } : {}),
+        ...(source ? { source } : {}),
+        ...(sourceRef ? { sourceRef } : {}),
         ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
         ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
         ...(input.rootDir !== undefined ? { rootDir: input.rootDir } : {}),

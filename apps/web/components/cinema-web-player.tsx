@@ -183,6 +183,23 @@ export function CinemaWebPlayer({
   const assOverlayRef = useRef<HTMLDivElement | null>(null);
   const fullscreenShellRef = useRef<HTMLDivElement | null>(null);
   const [portalContainer, setPortalContainer] = useState<HTMLDivElement | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      const fsEl = doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+      const shell = fullscreenShellRef.current;
+      setIsFullscreen(Boolean(fsEl && (!shell || fsEl === shell || shell.contains(fsEl) || fsEl.contains(shell))));
+    };
+    onFsChange();
+    document.addEventListener("fullscreenchange", onFsChange);
+    document.addEventListener("webkitfullscreenchange", onFsChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFsChange);
+      document.removeEventListener("webkitfullscreenchange", onFsChange);
+    };
+  }, []);
 
   const assInstanceRef = useRef<ASS | null>(null);
 
@@ -706,10 +723,23 @@ export function CinemaWebPlayer({
     // `<FullscreenButton>` stays 100% in sync and ultrawide screens never clip controls.
     const host = portalContainer?.parentElement ?? fullscreenShellRef.current ?? videoRef.current;
     if (!host) return;
-    if (document.fullscreenElement) {
-      void document.exitFullscreen().catch(() => undefined);
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const hostWithWebkit = host as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+    if (doc.fullscreenElement ?? doc.webkitFullscreenElement) {
+      if (doc.fullscreenElement) {
+        void document.exitFullscreen().catch(() => undefined);
+      } else {
+        void Promise.resolve(doc.webkitExitFullscreen?.()).catch(() => undefined);
+      }
     } else if (typeof host.requestFullscreen === "function") {
       void host.requestFullscreen().catch(() => undefined);
+    } else if (typeof hostWithWebkit.webkitRequestFullscreen === "function") {
+      void Promise.resolve(hostWithWebkit.webkitRequestFullscreen()).catch(() => undefined);
     }
   }, [portalContainer]);
 
@@ -989,12 +1019,15 @@ export function CinemaWebPlayer({
                     <ChevronDown size={11} aria-hidden="true" />
                   </Button>
                 </Popover.Trigger>
-                <Popover.Portal container={portalContainer ?? undefined}>
+                <Popover.Portal container={isFullscreen ? (portalContainer ?? fullscreenShellRef.current ?? undefined) : undefined}>
                   <Popover.Content
                     side="bottom"
                     align="end"
                     sideOffset={6}
-                    className="pointer-events-auto z-[120] w-44 rounded-[12px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-1.5 text-xs text-[var(--m2-ink)] shadow-2xl"
+                    collisionPadding={12}
+                    onWheel={(e) => e.stopPropagation()}
+                    onTouchMove={(e) => e.stopPropagation()}
+                    className="pointer-events-auto z-[600] w-44 rounded-[12px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-1.5 text-xs text-[var(--m2-ink)] shadow-2xl"
                   >
                     {desktopMpvReady ? (
                       <button
@@ -1196,12 +1229,15 @@ export function CinemaWebPlayer({
                       <span className="hidden sm:inline">{selectedSub ? "字幕" : "无字幕"}</span>
                     </button>
                   </Popover.Trigger>
-                  <Popover.Portal container={portalContainer ?? undefined}>
+                  <Popover.Portal container={isFullscreen ? (portalContainer ?? fullscreenShellRef.current ?? undefined) : undefined}>
                     <Popover.Content
                       side="top"
                       align="end"
                       sideOffset={10}
-                      className="pointer-events-auto z-[120] w-76 rounded-[14px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-3 text-xs text-[var(--m2-ink)] shadow-2xl"
+                      collisionPadding={12}
+                      onWheel={(e) => e.stopPropagation()}
+                      onTouchMove={(e) => e.stopPropagation()}
+                      className="pointer-events-auto z-[600] w-[min(304px,calc(100vw-24px))] rounded-[14px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-3 text-xs text-[var(--m2-ink)] shadow-2xl"
                     >
                       <div className="mb-2 flex items-center justify-between">
                         <span className="font-semibold text-[var(--m2-ink)]">外挂字幕</span>
