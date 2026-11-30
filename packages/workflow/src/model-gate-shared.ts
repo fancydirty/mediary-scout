@@ -144,6 +144,17 @@ export const BUILTIN_FALLBACK_CATALOG: Record<string, ModelCatalogItem> = {
     output: 128_000,
     vision: true,
   },
+  "gpt-6.1-sol": {
+    id: "gpt-6.1-sol",
+    name: "GPT-6.1 Sol",
+    provider: "openai",
+    releaseDate: "2026-09-29",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_050_000,
+    output: 128_000,
+    vision: true,
+  },
   "gpt-6.1-terra": {
     id: "gpt-6.1-terra",
     name: "GPT-6.1 Terra",
@@ -407,8 +418,8 @@ function expandLookupCandidates(rawId: string): string[] {
     // Strip routing/tier tags (`:free`, `:exacto`, `:nitro`, `:floor`, `:online`, etc.)
     const noTag = key.replace(/:(?:free|beta|thinking|latest|exacto|nitro|floor|online)$/i, "");
     candidates.add(noTag);
-    // Strip trailing date suffixes (`-20260928`, `-261017`, `-2026-09-28`)
-    const noDate = noTag.replace(/-(?:20\d{6}|\d{6}|20\d{2}-\d{2}-\d{2})$/, "");
+    // Strip trailing date suffixes (`-20260928`, `-261017`, `-1017`, `-2026-09-28`)
+    const noDate = noTag.replace(/-(?:20\d{6}|\d{6}|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|20\d{2}-\d{2}-\d{2})$/, "");
     candidates.add(noDate);
     // Swap digit dot <-> hyphen (`4.1` <-> `4-1`, `5.5` <-> `5-5`)
     for (const v of [noTag, noDate]) {

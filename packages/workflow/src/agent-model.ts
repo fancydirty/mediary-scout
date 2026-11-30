@@ -93,9 +93,98 @@ function extractEmbeddedErrorStatus(parsed: unknown): number | null {
   return 502;
 }
 
-function createErrorEnvelopeNormalizingFetch(baseFetch: typeof fetch = globalThis.fetch): typeof fetch {
+const GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator";
+
+/**
+ * Detect whether a base URL targets Google's Gemini API (AI Studio or Vertex AI).
+ */
+export function isGoogleGeminiBaseUrl(raw: string): boolean {
+  const norm = normalizeLlmBaseUrl(raw);
+  if (!norm) return false;
+  try {
+    const host = new URL(norm).hostname.toLowerCase();
+    return (
+      host === "generativelanguage.googleapis.com" ||
+      host === "aiplatform.googleapis.com" ||
+      host.endsWith("-aiplatform.googleapis.com")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Google Gemini 3+/4+ OpenAI-compatible `/chat/completions` rejects HTTP 400 when an
+ * assistant `tool_calls` message lacks `extra_content.google.thought_signature` (for example,
+ * when replaying historical tool calls produced earlier by another model such as Claude/DeepSeek,
+ * or persisted prior to native `google` provider naming).
+ *
+ * Real `thought_signature` values emitted by Gemini are ALWAYS preserved verbatim (via
+ * `name: "google"` in `createAgentProviderConfig`); this ONLY backfills Google's officially
+ * documented `"skip_thought_signature_validator"` sentinel on historical tool calls that have none.
+ */
+function backfillMissingGeminiThoughtSignatures(rawBody: string): string {
+  if (!rawBody.includes("tool_calls")) return rawBody;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(rawBody) as Record<string, unknown>;
+  } catch {
+    return rawBody;
+  }
+  const messages = parsed.messages;
+  if (!Array.isArray(messages)) return rawBody;
+  let mutated = false;
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") continue;
+    const rec = msg as Record<string, unknown>;
+    if (rec.role !== "assistant" || !Array.isArray(rec.tool_calls) || rec.tool_calls.length === 0) {
+      continue;
+    }
+    for (const tc of rec.tool_calls) {
+      if (!tc || typeof tc !== "object") continue;
+      const tcRec = tc as Record<string, unknown>;
+      const extra =
+        tcRec.extra_content && typeof tcRec.extra_content === "object"
+          ? (tcRec.extra_content as Record<string, unknown>)
+          : null;
+      const googleExtra =
+        extra?.google && typeof extra.google === "object"
+          ? (extra.google as Record<string, unknown>)
+          : null;
+      if (typeof googleExtra?.thought_signature === "string" && googleExtra.thought_signature.trim()) {
+        continue;
+      }
+      tcRec.extra_content = {
+        ...(extra ?? {}),
+        google: {
+          ...(googleExtra ?? {}),
+          thought_signature: GEMINI_SKIP_THOUGHT_SIGNATURE,
+        },
+      };
+      mutated = true;
+    }
+  }
+  return mutated ? JSON.stringify(parsed) : rawBody;
+}
+
+function createErrorEnvelopeNormalizingFetch(
+  baseFetch: typeof fetch = globalThis.fetch,
+  options: { backfillGeminiThoughtSignatures?: boolean } = {},
+): typeof fetch {
   return async (input, init) => {
-    const response = await baseFetch(input, init);
+    let effectiveInit = init;
+    if (
+      options.backfillGeminiThoughtSignatures &&
+      init &&
+      typeof init.body === "string" &&
+      init.body.includes("tool_calls")
+    ) {
+      const patchedBody = backfillMissingGeminiThoughtSignatures(init.body);
+      if (patchedBody !== init.body) {
+        effectiveInit = { ...init, body: patchedBody };
+      }
+    }
+    const response = await baseFetch(input, effectiveInit);
     if (!response.ok) {
       return response;
     }
@@ -176,10 +265,19 @@ export function createAgentProviderConfig(options: AgentModelOptions = {}): {
   // A blank/whitespace key (e.g. AGENT_MODEL_API_KEY= in .env) → send NEITHER
   // (keyless local LLM — ollama/LM Studio; sending an empty key would 401) (C1).
   const key = options.apiKey?.trim();
+  const trimmedBaseURL = options.baseURL!.trim();
+  const isGemini = isGoogleGeminiBaseUrl(trimmedBaseURL);
+  // CRITICAL: `@ai-sdk/openai-compatible@2.x` stores Gemini `thought_signature` under
+  // `providerMetadata[providerSettings.name]` when streaming/generating, yet reads it back
+  // strictly from `part.providerOptions?.google?.thoughtSignature` when serializing step 2+!
+  // Forcing `name: "google"` on Gemini endpoints ensures real thought signatures round-trip
+  // verbatim across multi-step tool loops (Muse chat, acquisition V2 agent, channels).
   const providerSettings: OpenAICompatibleProviderSettings = {
-    name: options.providerName ?? DEFAULT_PROVIDER_NAME,
-    baseURL: options.baseURL!.trim(),
-    fetch: createErrorEnvelopeNormalizingFetch(options.fetch),
+    name: isGemini ? "google" : (options.providerName ?? DEFAULT_PROVIDER_NAME),
+    baseURL: trimmedBaseURL,
+    fetch: createErrorEnvelopeNormalizingFetch(options.fetch, {
+      backfillGeminiThoughtSignatures: isGemini,
+    }),
     ...(key ? { apiKey: key, headers: { "api-key": key } } : {}),
   };
   return { providerSettings, modelId: options.modelId!.trim() };

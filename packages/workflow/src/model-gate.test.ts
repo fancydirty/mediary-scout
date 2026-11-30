@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildReasoningProviderOptions, createAgentModel } from "./agent-model.js";
+import { buildReasoningProviderOptions, createAgentModel, createAgentProviderConfig } from "./agent-model.js";
 import {
   BUILTIN_FALLBACK_CATALOG,
   FREE_LLM_PRESET,
@@ -47,6 +47,10 @@ describe("model-gate-shared & catalog normalization", () => {
     expect(lookupModelInCatalog("deepseek-ai/DeepSeek-V4.1-Flash", BUILTIN_FALLBACK_CATALOG)?.id).toBe(
       "deepseek-v4.1-flash",
     );
+    expect(lookupModelInCatalog("deepseek-v4.1-flash-1017", BUILTIN_FALLBACK_CATALOG)?.id).toBe(
+      "deepseek-v4.1-flash",
+    );
+    expect(lookupModelInCatalog("gpt-6.1-sol", BUILTIN_FALLBACK_CATALOG)?.id).toBe("gpt-6.1-sol");
   });
 
   it("returns accurate verdicts for free preset, deprecated, no-tools, small-context, outdated, and unknown models", () => {
@@ -317,6 +321,58 @@ describe("createAgentModel protocol routing", () => {
     expect((anthropicModel as { provider?: string }).provider).toContain("anthropic");
     expect((minimaxAnthropicModel as { provider?: string }).provider).toContain("anthropic");
     expect((deepseekModel as { provider?: string }).provider).not.toContain("anthropic");
+  });
+
+  it("forces providerSettings.name='google' and backfills missing historical thought_signature on Gemini endpoints", async () => {
+    let forwardedBody: Record<string, unknown> = {};
+    const mockFetch: typeof fetch = async (_input, init) => {
+      forwardedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const { providerSettings } = createAgentProviderConfig({
+      baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+      modelId: "gemini-4-neon",
+      apiKey: "AIza-test",
+      providerName: "mediary-muse",
+      fetch: mockFetch,
+    });
+    expect(providerSettings.name).toBe("google");
+
+    await providerSettings.fetch!("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        messages: [
+          {
+            role: "assistant",
+            tool_calls: [
+              {
+                id: "call_1",
+                type: "function",
+                function: { name: "searchTmdb", arguments: "{}" },
+                extra_content: { google: { thought_signature: "real_sig_abc" } },
+              },
+              {
+                id: "call_2",
+                type: "function",
+                function: { name: "saveUserMemory", arguments: "{}" },
+              },
+            ],
+          },
+        ],
+      }),
+    });
+
+    const sentToolCalls = (
+      (forwardedBody.messages as Array<{ tool_calls: Array<{ extra_content?: { google?: { thought_signature?: string } } }> }>)[0]!
+        .tool_calls
+    );
+    expect(sentToolCalls[0]?.extra_content?.google?.thought_signature).toBe("real_sig_abc");
+    expect(sentToolCalls[1]?.extra_content?.google?.thought_signature).toBe("skip_thought_signature_validator");
   });
 
   it("builds vendor-safe high reasoning providerOptions without breaking legacy models or third-party relays", () => {
