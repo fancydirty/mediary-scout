@@ -108,6 +108,7 @@ export {
   assertSafeExternalHttpUrl,
   createGuardedDnsLookup,
   isPrivateOrReservedIp,
+  isTransparentProxyFakeIp,
 } from "./safe-external-url.js";
 export * from "./channels/types.js";
 export * from "./channels/telegram-bot.js";

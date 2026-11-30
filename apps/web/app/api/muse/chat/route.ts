@@ -30,6 +30,7 @@ import {
 } from "../../../../lib/muse/compaction";
 import { loadMuseBrainDocs } from "../../../../lib/muse/brain-files";
 import { recordToMuseUIMessage } from "../../../../lib/muse/history-loader";
+import { VALID_SPACE_SLUG_RE } from "../../../../lib/spaces/recipe";
 import {
   MUSE_APPROVAL_TOOL_NAMES,
   MuseMessageMetadataSchema,
@@ -81,10 +82,7 @@ function stripControlChars(raw: string): string {
 }
 
 const SpaceContextSchema = z.object({
-  slug: z
-    .string()
-    .trim()
-    .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/, "invalid space slug"),
+  slug: z.string().trim().regex(VALID_SPACE_SLUG_RE, "invalid space slug"),
   title: z.string().transform(stripControlChars).pipe(z.string().min(1).max(120)),
   headline: z.string().transform(stripControlChars).pipe(z.string().max(120)).optional(),
 });

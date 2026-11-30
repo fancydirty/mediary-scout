@@ -180,6 +180,29 @@ function loadNodeBuiltin<T>(id: string, errorPrefix: string): T {
   return mod as T;
 }
 
+/**
+ * True when `rawIp` is in RFC 2544 `198.18.0.0/15` — universally used as the transparent-proxy
+ * Fake-IP pool by Surge, Clash/Mihomo, OpenClash, and sing-box on macOS / OpenWrt / NAS routers.
+ *
+ * Literal URLs like `http://198.18.0.1/...` remain strictly blocked by `assertSafeExternalHttpUrl`,
+ * while `createGuardedDnsLookup` permits `198.18.0.0/15` ONLY when resolving a real public FQDN
+ * (never an IP literal, never `localhost`/`.local`) so self-hosters behind Fake-IP gateways can
+ * still download subtitles and resolve 302 media redirects safely.
+ */
+export function isTransparentProxyFakeIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  const v4 = parseIpv4Octets(ip);
+  return Boolean(v4 && v4[0] === 198 && (v4[1] === 18 || v4[1] === 19));
+}
+
+function isPublicFqdnHostname(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/\.$/, "");
+  if (!host || !host.includes(".")) return false;
+  if (detectIpVersion(host) !== 0) return false;
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return false;
+  return true;
+}
+
 /** Build a Node `dns.lookup`-compatible callback that validates every resolved IP address
  *  against `isPrivateOrReservedIp` before allowing any TCP connection. */
 export function createGuardedDnsLookup(errorPrefix: string): typeof DnsModule.lookup {
@@ -205,8 +228,9 @@ export function createGuardedDnsLookup(errorPrefix: string): typeof DnsModule.lo
         cb(new Error(`${errorPrefix}: DNS lookup returned no addresses for ${hostname}`), "");
         return;
       }
+      const allowFakeIp = isPublicFqdnHostname(hostname);
       for (const entry of list) {
-        if (isPrivateOrReservedIp(entry.address)) {
+        if (isPrivateOrReservedIp(entry.address) && !(allowFakeIp && isTransparentProxyFakeIp(entry.address))) {
           cb(
             new Error(
               `${errorPrefix}: disallowed private/internal resolved address ${entry.address} for ${hostname}`,

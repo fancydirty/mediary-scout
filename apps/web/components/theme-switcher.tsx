@@ -58,7 +58,7 @@ export function ThemeSwitcher() {
             : "text-[var(--m2-ink-3)] hover:text-[var(--m2-ink-2)]"
         }`}
       >
-        Spotify 暗绿
+        翡翠暗绿
       </button>
       <button
         type="button"
