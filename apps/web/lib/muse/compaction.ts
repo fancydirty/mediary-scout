@@ -18,7 +18,12 @@
 import { generateText, type LanguageModel } from "ai";
 import { estimateTokenCount } from "tokenx";
 import type { MuseMessageRecord, MuseThreadRecord, WorkflowRepository } from "@media-track/workflow";
-import { applyConsolidatedMemories, consolidateUserMemories, sanitizeMemoryKey } from "./brain-files";
+import {
+  applyConsolidatedMemories,
+  consolidateUserMemories,
+  inferMemoryPrefix,
+  sanitizeMemoryKey,
+} from "./brain-files";
 
 export const MUSE_RECENT_WINDOW_MESSAGES = 16;
 export const MUSE_MIN_RECENT_MESSAGES = 6;
@@ -468,7 +473,7 @@ async function runCompactMuseThreadInternal(
           const rawKey = typeof mem.key === "string" ? mem.key.trim() : "";
           const content = typeof mem.content === "string" ? mem.content.trim().slice(0, 200) : "";
           if (rawKey && content.length >= 2) {
-            const key = sanitizeMemoryKey(rawKey, "taste", content);
+            const key = sanitizeMemoryKey(rawKey, inferMemoryPrefix(content), content);
             await input.repo.upsertUserMemory({
               id: `umem_${input.accountId}_${key}`,
               accountId: input.accountId,

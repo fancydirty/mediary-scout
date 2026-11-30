@@ -335,6 +335,33 @@ export function SpacesClient({
     }
   };
 
+  const handleSpaceCreated = useCallback(
+    (created: { slug: string; title: string; doc?: SpaceDocumentV2 }) => {
+      const slug = created.slug.trim();
+      if (!slug) return;
+      if (created.doc) {
+        const nextView: SpaceTabDocumentView = {
+          slug,
+          title: created.title,
+          doc: created.doc,
+          updatedAt: new Date().toISOString(),
+          customized: true,
+        };
+        if (BUILTIN_SLUGS.has(slug)) {
+          setBuiltinSpaces((prev) => ({ ...prev, [slug]: nextView }));
+        } else {
+          setCustomSpaces((prev) => [
+            ...prev.filter((s) => s.slug !== slug),
+            nextView,
+          ]);
+        }
+      }
+      selectTab(slug);
+      router.refresh();
+    },
+    [router, selectTab],
+  );
+
   const handleDeleteCustom = async (slug: string, title: string) => {
     if (data.isDemo) {
       showToast("演示站只读");
@@ -687,108 +714,94 @@ export function SpacesClient({
         </div>
       </TabsContent>
 
-      {/* Mode 2: Active Space Canvas + Optional Split-View `并排问影伴` Drawer */}
-      <TabsContent value={activeSpace.slug} className="m-0">
-        <div className={`grid grid-cols-1 gap-6 ${splitMuseOpen ? "lg:grid-cols-[minmax(0,1fr)_370px]" : ""}`}>
-          <div className="min-w-0 flex flex-col gap-5">
-            {/* Compact Top-Mounted Brief Pill (visible at top of Space, NOT buried at page bottom!) */}
-            <button
-              type="button"
-              onClick={() => setBriefModalOpen(true)}
-              className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-full bg-[var(--m2-paper-1)] px-4 py-2.5 text-left text-xs text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
-            >
-              <span className="inline-flex min-w-0 items-center gap-2 truncate">
-                <Sparkles size={13} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
-                <span className="truncate">
-                  {activeSpace.doc.query.note || `一句话改写「${activeSpace.title}」的选片规则或版式…`}
-                </span>
-              </span>
-              <span className="shrink-0 font-medium text-[var(--m2-accent-text)]">改写指令</span>
-            </button>
+      {/* Mode 2: Active Space Canvas + Optional Split-View `并排问影伴` Drawer.
+          Render matching TabsContent elements for every tab slug so no TabsTrigger has a
+          dangling `aria-controls` target; inactive TabsContent panels stay empty/unmounted by Radix. */}
+      {allTabs.map((tab) => (
+        <TabsContent key={tab.slug} value={tab.slug} className="m-0">
+          {tab.slug === activeSpace.slug ? (
+            <div className={`grid grid-cols-1 gap-6 ${splitMuseOpen ? "lg:grid-cols-[minmax(0,1fr)_370px]" : ""}`}>
+              <div className="min-w-0 flex flex-col gap-5">
+                {/* Compact Top-Mounted Brief Pill (visible at top of Space, NOT buried at page bottom!) */}
+                <button
+                  type="button"
+                  onClick={() => setBriefModalOpen(true)}
+                  className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-full bg-[var(--m2-paper-1)] px-4 py-2.5 text-left text-xs text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+                >
+                  <span className="inline-flex min-w-0 items-center gap-2 truncate">
+                    <Sparkles size={13} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
+                    <span className="truncate">
+                      {activeSpace.doc.query.note || `一句话改写「${activeSpace.title}」的选片规则或版式…`}
+                    </span>
+                  </span>
+                  <span className="shrink-0 font-medium text-[var(--m2-accent-text)]">改写指令</span>
+                </button>
 
-            <JsonRenderSpace
-              slug={activeSpace.slug}
-              doc={activeSpace.doc}
-              storageId={storageId}
-              isDemo={data.isDemo}
-              libraryEntries={data.libraryEntries}
-              playedKeys={playedKeys}
-              inProgressKeys={data.inProgressKeys}
-              airingShows={data.airingShows}
-              partialTitles={data.partialTitles}
-              reservedMovies={data.reservedMovies}
-              scheduleDays={data.scheduleDays}
-              drives={data.drives}
-              actionableNotices={data.actionableNotices}
-              recentNotices={data.recentNotices}
-              onAskMuse={handleOpenSplitMuse}
-              onPlayedKeyToggle={(key, played) => {
-                setPlayedKeys((prev) =>
-                  played
-                    ? prev.includes(key)
-                      ? prev
-                      : [...prev, key]
-                    : prev.filter((k) => k !== key),
-                );
-              }}
-            />
-          </div>
-
-          {/* Desktop Split-View Side Companion — mounted ONLY on `>= 1024px` with tactile spring */}
-          <AnimatePresence initial={false}>
-            {isDesktop === true && splitMuseOpen ? (
-              <motion.aside
-                key="spaces-desktop-split-muse"
-                initial={{ opacity: 0, x: 24 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: 24 }}
-                transition={{ type: "spring", stiffness: 360, damping: 32, mass: 0.8 }}
-                aria-label="并排影伴对话"
-                className="sticky top-[80px] flex h-[calc(100dvh-108px)] flex-col overflow-hidden rounded-[22px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]"
-              >
-                <SplitSpaceMusePanel
-                  spaceSlug={activeSpace.slug}
-                  spaceTitle={activeSpace.title}
-                  spaceHeadline={activeSpace.doc.query.headline}
+                <JsonRenderSpace
+                  slug={activeSpace.slug}
+                  doc={activeSpace.doc}
                   storageId={storageId}
                   isDemo={data.isDemo}
-                  isMobileDrawer={false}
-                  seedPrompt={
-                    splitSeedPrompt?.spaceSlug === activeSpace.slug ? splitSeedPrompt.text : null
-                  }
-                  onConsumeSeed={() => setSplitSeedPrompt(null)}
-                  onClose={() => setSplitMuseOpen(false)}
-                  onSpaceCreated={(created) => {
-                    if (created.doc) {
-                      const nextView: SpaceTabDocumentView = {
-                        slug: created.slug,
-                        title: created.title,
-                        doc: created.doc,
-                        updatedAt: new Date().toISOString(),
-                        customized: true,
-                      };
-                      if (BUILTIN_SLUGS.has(created.slug)) {
-                        setBuiltinSpaces((prev) => ({ ...prev, [created.slug]: nextView }));
-                      } else {
-                        setCustomSpaces((prev) => [
-                          ...prev.filter((s) => s.slug !== created.slug),
-                          nextView,
-                        ]);
-                      }
-                    }
-                    if (created.slug) selectTab(created.slug);
-                    router.refresh();
-                  }}
-                  onRefresh={() => {
-                    refreshActivity();
-                    router.refresh();
+                  libraryEntries={data.libraryEntries}
+                  playedKeys={playedKeys}
+                  inProgressKeys={data.inProgressKeys}
+                  airingShows={data.airingShows}
+                  partialTitles={data.partialTitles}
+                  reservedMovies={data.reservedMovies}
+                  scheduleDays={data.scheduleDays}
+                  drives={data.drives}
+                  actionableNotices={data.actionableNotices}
+                  recentNotices={data.recentNotices}
+                  onAskMuse={handleOpenSplitMuse}
+                  onPlayedKeyToggle={(key, played) => {
+                    setPlayedKeys((prev) =>
+                      played
+                        ? prev.includes(key)
+                          ? prev
+                          : [...prev, key]
+                        : prev.filter((k) => k !== key),
+                    );
                   }}
                 />
-              </motion.aside>
-            ) : null}
-          </AnimatePresence>
-        </div>
-      </TabsContent>
+              </div>
+
+              {/* Desktop Split-View Side Companion — mounted ONLY on `>= 1024px` with tactile spring */}
+              <AnimatePresence initial={false}>
+                {isDesktop === true && splitMuseOpen ? (
+                  <motion.aside
+                    key="spaces-desktop-split-muse"
+                    initial={{ opacity: 0, x: 24 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    exit={{ opacity: 0, x: 24 }}
+                    transition={{ type: "spring", stiffness: 360, damping: 32, mass: 0.8 }}
+                    aria-label="并排影伴对话"
+                    className="sticky top-[80px] flex h-[calc(100dvh-108px)] flex-col overflow-hidden rounded-[22px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]"
+                  >
+                    <SplitSpaceMusePanel
+                      spaceSlug={activeSpace.slug}
+                      spaceTitle={activeSpace.title}
+                      spaceHeadline={activeSpace.doc.query.headline}
+                      storageId={storageId}
+                      isDemo={data.isDemo}
+                      isMobileDrawer={false}
+                      seedPrompt={
+                        splitSeedPrompt?.spaceSlug === activeSpace.slug ? splitSeedPrompt.text : null
+                      }
+                      onConsumeSeed={() => setSplitSeedPrompt(null)}
+                      onClose={() => setSplitMuseOpen(false)}
+                      onSpaceCreated={handleSpaceCreated}
+                      onRefresh={() => {
+                        refreshActivity();
+                        router.refresh();
+                      }}
+                    />
+                  </motion.aside>
+                ) : null}
+              </AnimatePresence>
+            </div>
+          ) : null}
+        </TabsContent>
+      ))}
 
       {/* Mobile Real Swipe-To-Dismiss Drawer (`vaul`) for Split-View — mounted ONLY on `< 1024px` */}
       {isDesktop === false ? (
@@ -811,27 +824,7 @@ export function SpacesClient({
                 }
                 onConsumeSeed={() => setSplitSeedPrompt(null)}
                 onClose={() => setSplitMuseOpen(false)}
-                onSpaceCreated={(created) => {
-                  if (created.doc) {
-                    const nextView: SpaceTabDocumentView = {
-                      slug: created.slug,
-                      title: created.title,
-                      doc: created.doc,
-                      updatedAt: new Date().toISOString(),
-                      customized: true,
-                    };
-                    if (BUILTIN_SLUGS.has(created.slug)) {
-                      setBuiltinSpaces((prev) => ({ ...prev, [created.slug]: nextView }));
-                    } else {
-                      setCustomSpaces((prev) => [
-                        ...prev.filter((s) => s.slug !== created.slug),
-                        nextView,
-                      ]);
-                    }
-                  }
-                  if (created.slug) selectTab(created.slug);
-                  router.refresh();
-                }}
+                onSpaceCreated={handleSpaceCreated}
                 onRefresh={() => {
                   refreshActivity();
                   router.refresh();
@@ -1094,13 +1087,14 @@ function SplitSpaceMusePanel({
           doc?: SpaceDocumentV2;
           error?: string;
         };
-        if (!res.ok || !json.ok) {
+        const createdSlug = (json.slug || proposal.slug || "").trim();
+        if (!res.ok || !json.ok || !createdSlug || (!isDemo && !json.doc)) {
           setBuildingProposalIds((prev) => {
             const copy = { ...prev };
             delete copy[cardId];
             return copy;
           });
-          showToast(json.error ?? "生成空间失败，请稍后重试");
+          showToast(json.error ?? "生成空间失败，响应不完整，请稍后重试");
           return;
         }
         setBuildingProposalIds((prev) => ({ ...prev, [cardId]: "ready" }));
@@ -1110,7 +1104,7 @@ function SplitSpaceMusePanel({
             : `已为你生成「${proposal.title}」空间`,
         );
         onSpaceCreated({
-          slug: json.slug || proposal.slug || "",
+          slug: createdSlug,
           title: json.title || proposal.title,
           ...(json.doc ? { doc: json.doc } : {}),
         });

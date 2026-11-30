@@ -74,7 +74,7 @@ export const MUSE_BRAIN_DOC_SPECS: Record<MuseBrainDocId, MuseBrainDocSpec> = {
 - 已经被我拒绝过的同类片源或避雷题材
 
 ## 频率与安静时段
-- 安静时段：未启用（如需夜间免打扰，可改为例如「安静时段：00:00 – 05:30」，期间仅静默入库、网盘掉线等紧急提醒照常送达）
+- 安静时段：未启用（如需夜间免打扰，可改为「安静时段：00:00 – 05:30」，期间仅静默入库、网盘掉线等紧急提醒照常送达）
 - 汇报方式：先给一句结论，再附片名与动作入口`,
   },
   tools: {
@@ -362,17 +362,31 @@ export async function consolidateUserMemories(input: {
   return deterministicConsolidateMemories(input.memories);
 }
 
+const accountMemoryConsolidationQueue = new Map<string, Promise<unknown>>();
+
+function withAccountMemoryConsolidationLock<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = accountMemoryConsolidationQueue.get(accountId) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  const tracked = next.finally(() => {
+    if (accountMemoryConsolidationQueue.get(accountId) === tracked) {
+      accountMemoryConsolidationQueue.delete(accountId);
+    }
+  });
+  accountMemoryConsolidationQueue.set(accountId, tracked);
+  return next;
+}
+
 /**
  * Concurrency-safe writeback for memory consolidation (shared by both manual
  * `POST /api/muse/memories/consolidate` and automatic quiet-moment compaction).
  *
  * Guarantees:
- * 1. Existing keys are updated ONLY when untouched since `snapshotBefore` (never resurrecting
- *    user-deleted memories or overwriting concurrent edits).
- * 2. New canonical merged keys (e.g. `taste:directors`) are inserted ONLY when not concurrently
- *    created in the meantime; if a conflict occurs, source deletions are aborted to prevent data loss.
- * 3. Superseded source keys are deleted ONLY after kept/merged entries land safely AND only if
- *    untouched since `snapshotBefore`.
+ * 1. Serialized per-account so manual consolidation and background compaction never race.
+ * 2. Full pre-flight conflict validation BEFORE any DB mutation: if ANY kept key (existing or
+ *    newly synthesized) OR any `removedKey` was concurrently created/edited/deleted since
+ *    `snapshotBefore`, the entire consolidation aborts with ZERO partial writes and ZERO deletes.
+ * 3. Re-checks live state immediately before deleting superseded source keys so concurrent edits
+ *    during writes are never destroyed.
  */
 export async function applyConsolidatedMemories(input: {
   repo: Pick<WorkflowRepository, "listUserMemories" | "upsertUserMemory" | "deleteUserMemory">;
@@ -386,66 +400,87 @@ export async function applyConsolidatedMemories(input: {
     return { updatedCount: 0, insertedCount: 0, deletedCount: 0, conflictAborted: false };
   }
 
-  const snapshotByKey = new Map(snapshotBefore.map((m) => [m.key, m]));
-  const latestBeforeWrite = await repo.listUserMemories(accountId);
-  const latestByKey = new Map(latestBeforeWrite.map((m) => [m.key, m]));
+  return withAccountMemoryConsolidationLock(accountId, async () => {
+    const snapshotByKey = new Map(snapshotBefore.map((m) => [m.key, m]));
+    const latestBeforeWrite = await repo.listUserMemories!(accountId);
+    const latestByKey = new Map(latestBeforeWrite.map((m) => [m.key, m]));
 
-  let updatedCount = 0;
-  let insertedCount = 0;
-  let conflictAborted = false;
-
-  for (const item of result.kept) {
-    const orig = snapshotByKey.get(item.key);
-    const live = latestByKey.get(item.key);
-    if (orig) {
-      // Existing key: skip if concurrently deleted or modified during LLM latency
-      if (!live || live.updatedAt !== orig.updatedAt) {
-        continue;
+    // Phase 1: Full pre-flight conflict check BEFORE mutating a single row.
+    const updatesToApply: Array<{ key: string; content: string; isNew: boolean }> = [];
+    for (const item of result.kept) {
+      const orig = snapshotByKey.get(item.key);
+      const live = latestByKey.get(item.key);
+      if (orig) {
+        if (!live || live.updatedAt !== orig.updatedAt) {
+          // If this key was carried over UNCHANGED, simply skip it so we never resurrect
+          // a user-deleted unrelated memory. If LLM merged content INTO this key (`content`
+          // changed), abort the entire consolidation so `removedKeys` are NEVER destroyed!
+          if (item.content === orig.content) {
+            continue;
+          }
+          return { updatedCount: 0, insertedCount: 0, deletedCount: 0, conflictAborted: true };
+        }
+        if (live.content !== item.content) {
+          updatesToApply.push({ key: item.key, content: item.content, isNew: false });
+        }
+      } else {
+        // Newly synthesized canonical merged key collided with a concurrent user write: abort cleanly.
+        if (live) {
+          return { updatedCount: 0, insertedCount: 0, deletedCount: 0, conflictAborted: true };
+        }
+        updatesToApply.push({ key: item.key, content: item.content, isNew: true });
       }
-      if (live.content !== item.content) {
-        await repo.upsertUserMemory({
-          id: `umem_${accountId}_${item.key}`,
-          accountId,
-          key: item.key,
-          content: item.content,
-          updatedAt: nowIso,
-        });
-        updatedCount += 1;
-      }
-    } else {
-      // Newly synthesized canonical merged key: only insert if no concurrent key collided
-      if (live) {
-        conflictAborted = true;
-        continue;
-      }
-      await repo.upsertUserMemory({
-        id: `umem_${accountId}_${item.key}`,
-        accountId,
-        key: item.key,
-        content: item.content,
-        updatedAt: nowIso,
-      });
-      insertedCount += 1;
     }
-  }
 
-  let deletedCount = 0;
-  if (!conflictAborted) {
+    const keysToDelete: string[] = [];
     for (const key of result.removedKeys) {
       const orig = snapshotByKey.get(key);
+      if (!orig) continue;
       const live = latestByKey.get(key);
-      if (!orig || !live || live.updatedAt !== orig.updatedAt) {
-        continue;
+      if (!live) continue; // already deleted by user
+      if (live.updatedAt !== orig.updatedAt) {
+        // User concurrently edited a source memory that LLM wanted to remove — abort cleanly!
+        return { updatedCount: 0, insertedCount: 0, deletedCount: 0, conflictAborted: true };
       }
-      await repo.deleteUserMemory(accountId, key);
-      deletedCount += 1;
+      keysToDelete.push(key);
     }
-  }
 
-  return { updatedCount, insertedCount, deletedCount, conflictAborted };
+    // Phase 2: Commit validated inserts & updates.
+    let updatedCount = 0;
+    let insertedCount = 0;
+    for (const op of updatesToApply) {
+      await repo.upsertUserMemory!({
+        id: `umem_${accountId}_${op.key}`,
+        accountId,
+        key: op.key,
+        content: op.content,
+        updatedAt: nowIso,
+      });
+      if (op.isNew) insertedCount += 1;
+      else updatedCount += 1;
+    }
+
+    // Phase 3: Re-verify `removedKeys` after writes before deleting (guards against external writes).
+    let deletedCount = 0;
+    if (keysToDelete.length > 0) {
+      const latestBeforeDelete = await repo.listUserMemories!(accountId);
+      const liveDeleteMap = new Map(latestBeforeDelete.map((m) => [m.key, m]));
+      for (const key of keysToDelete) {
+        const orig = snapshotByKey.get(key);
+        const live = liveDeleteMap.get(key);
+        if (!orig || !live || live.updatedAt !== orig.updatedAt) {
+          continue;
+        }
+        await repo.deleteUserMemory!(accountId, key);
+        deletedCount += 1;
+      }
+    }
+
+    return { updatedCount, insertedCount, deletedCount, conflictAborted: false };
+  });
 }
 
-function inferMemoryPrefix(text: string): "taste" | "avoid" | "language" | "device" {
+export function inferMemoryPrefix(text: string): "taste" | "avoid" | "language" | "device" {
   if (/不看|别推|避雷|讨厌|绝不|不要|拒绝|血腥|恐怖/.test(text)) return "avoid";
   if (/字幕|原声|国配|粤语|日语|英语|双语|简繁|ASS|SRT/i.test(text)) return "language";
   if (/电视|TV|Apple TV|Infuse|IINA|PotPlayer|mpv|投影|客厅|Mac|iPad|手机|115|夸克|网盘|4K|HDR|杜比/i.test(text)) {

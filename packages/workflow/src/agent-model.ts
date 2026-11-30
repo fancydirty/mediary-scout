@@ -114,14 +114,28 @@ export function isGoogleGeminiBaseUrl(raw: string): boolean {
 }
 
 /**
+ * Detect whether a model ID refers to a Google Gemini model (including relay-prefixed IDs
+ * such as `google/gemini-4-neon`, `gemini-3-pro`, etc.).
+ */
+export function isGeminiModelId(modelId: string): boolean {
+  const norm = modelId.trim().toLowerCase();
+  if (!norm) return false;
+  return /(?:^|\/)gemini(?:[-.]|$)/.test(norm);
+}
+
+/**
  * Google Gemini 3+/4+ OpenAI-compatible `/chat/completions` rejects HTTP 400 when an
  * assistant `tool_calls` message lacks `extra_content.google.thought_signature` (for example,
  * when replaying historical tool calls produced earlier by another model such as Claude/DeepSeek,
  * or persisted prior to native `google` provider naming).
  *
- * Real `thought_signature` values emitted by Gemini are ALWAYS preserved verbatim (via
- * `name: "google"` in `createAgentProviderConfig`); this ONLY backfills Google's officially
- * documented `"skip_thought_signature_validator"` sentinel on historical tool calls that have none.
+ * Per Google Gemini 3/4 function-calling spec:
+ * - For parallel tool calls `[tc0, tc1, ...]` within ONE assistant message, ONLY `tc0` carries
+ *   `thought_signature`; subsequent `tc1..tcN` MUST NOT be mutated when `tc0` already has one!
+ * - Real `thought_signature` values emitted by Gemini are ALWAYS preserved verbatim (via
+ *   `name: "google"` in `createAgentProviderConfig`); this ONLY backfills Google's officially
+ *   documented `"skip_thought_signature_validator"` sentinel on `tool_calls[0]` when `tool_calls[0]`
+ *   has none (e.g., cross-model thread history).
  */
 function backfillMissingGeminiThoughtSignatures(rawBody: string): string {
   if (!rawBody.includes("tool_calls")) return rawBody;
@@ -135,36 +149,55 @@ function backfillMissingGeminiThoughtSignatures(rawBody: string): string {
   if (!Array.isArray(messages)) return rawBody;
   let mutated = false;
   for (const msg of messages) {
-    if (!msg || typeof msg !== "object") continue;
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) continue;
     const rec = msg as Record<string, unknown>;
     if (rec.role !== "assistant" || !Array.isArray(rec.tool_calls) || rec.tool_calls.length === 0) {
       continue;
     }
-    for (const tc of rec.tool_calls) {
-      if (!tc || typeof tc !== "object") continue;
-      const tcRec = tc as Record<string, unknown>;
-      const extra =
-        tcRec.extra_content && typeof tcRec.extra_content === "object"
-          ? (tcRec.extra_content as Record<string, unknown>)
-          : null;
-      const googleExtra =
-        extra?.google && typeof extra.google === "object"
-          ? (extra.google as Record<string, unknown>)
-          : null;
-      if (typeof googleExtra?.thought_signature === "string" && googleExtra.thought_signature.trim()) {
-        continue;
-      }
-      tcRec.extra_content = {
-        ...(extra ?? {}),
-        google: {
-          ...(googleExtra ?? {}),
-          thought_signature: GEMINI_SKIP_THOUGHT_SIGNATURE,
-        },
-      };
-      mutated = true;
+    const firstTc = rec.tool_calls[0];
+    if (!firstTc || typeof firstTc !== "object" || Array.isArray(firstTc)) continue;
+    const tcRec = firstTc as Record<string, unknown>;
+    const extra =
+      tcRec.extra_content && typeof tcRec.extra_content === "object" && !Array.isArray(tcRec.extra_content)
+        ? (tcRec.extra_content as Record<string, unknown>)
+        : null;
+    const googleExtra =
+      extra?.google && typeof extra.google === "object" && !Array.isArray(extra.google)
+        ? (extra.google as Record<string, unknown>)
+        : null;
+    if (typeof googleExtra?.thought_signature === "string" && googleExtra.thought_signature.trim()) {
+      // Genuine signature already present on first tool call — leave entire parallel batch untouched!
+      continue;
     }
+    tcRec.extra_content = {
+      ...(extra ?? {}),
+      google: {
+        ...(googleExtra ?? {}),
+        thought_signature: GEMINI_SKIP_THOUGHT_SIGNATURE,
+      },
+    };
+    mutated = true;
   }
   return mutated ? JSON.stringify(parsed) : rawBody;
+}
+
+function stripContentLengthHeader(headers: HeadersInit | undefined): HeadersInit | undefined {
+  if (!headers) return undefined;
+  if (headers instanceof Headers) {
+    const next = new Headers(headers);
+    next.delete("content-length");
+    return next;
+  }
+  if (Array.isArray(headers)) {
+    return headers.filter(([k]) => k.toLowerCase() !== "content-length");
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() !== "content-length") {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 function createErrorEnvelopeNormalizingFetch(
@@ -181,7 +214,12 @@ function createErrorEnvelopeNormalizingFetch(
     ) {
       const patchedBody = backfillMissingGeminiThoughtSignatures(init.body);
       if (patchedBody !== init.body) {
-        effectiveInit = { ...init, body: patchedBody };
+        const cleanedHeaders = stripContentLengthHeader(init.headers);
+        effectiveInit = {
+          ...init,
+          ...(cleanedHeaders !== undefined ? { headers: cleanedHeaders } : {}),
+          body: patchedBody,
+        };
       }
     }
     const response = await baseFetch(input, effectiveInit);
@@ -266,12 +304,13 @@ export function createAgentProviderConfig(options: AgentModelOptions = {}): {
   // (keyless local LLM — ollama/LM Studio; sending an empty key would 401) (C1).
   const key = options.apiKey?.trim();
   const trimmedBaseURL = options.baseURL!.trim();
-  const isGemini = isGoogleGeminiBaseUrl(trimmedBaseURL);
+  const trimmedModelId = options.modelId!.trim();
+  const isGemini = isGoogleGeminiBaseUrl(trimmedBaseURL) || isGeminiModelId(trimmedModelId);
   // CRITICAL: `@ai-sdk/openai-compatible@2.x` stores Gemini `thought_signature` under
   // `providerMetadata[providerSettings.name]` when streaming/generating, yet reads it back
   // strictly from `part.providerOptions?.google?.thoughtSignature` when serializing step 2+!
-  // Forcing `name: "google"` on Gemini endpoints ensures real thought signatures round-trip
-  // verbatim across multi-step tool loops (Muse chat, acquisition V2 agent, channels).
+  // Forcing `name: "google"` on Gemini endpoints AND relays routing Gemini models ensures real
+  // thought signatures round-trip verbatim across multi-step tool loops.
   const providerSettings: OpenAICompatibleProviderSettings = {
     name: isGemini ? "google" : (options.providerName ?? DEFAULT_PROVIDER_NAME),
     baseURL: trimmedBaseURL,
@@ -280,7 +319,7 @@ export function createAgentProviderConfig(options: AgentModelOptions = {}): {
     }),
     ...(key ? { apiKey: key, headers: { "api-key": key } } : {}),
   };
-  return { providerSettings, modelId: options.modelId!.trim() };
+  return { providerSettings, modelId: trimmedModelId };
 }
 
 /** Build the live LanguageModel from explicit options (DB settings). Honors the
@@ -356,13 +395,6 @@ export function createAgentModelFromEnv(env: NodeJS.ProcessEnv = process.env): L
 // zero-width non-joiner, zero-width joiner. (NBSP U+00A0 and BOM U+FEFF ARE in \s.)
 const INVISIBLE_CODEPOINTS = new Set([0x200b, 0x200c, 0x200d, 0xfeff]);
 
-/**
- * Strip ALL whitespace + invisible characters from a pasted API key (keys are
- * whitespace-free tokens). Defends against web-copy contamination — spaces,
- * tabs, newlines, NBSP, zero-width chars, BOM — that would otherwise silently
- * store a wrong value and make the user think their key is bad. Built from
- * codepoints (no invisible literals in source — those are exactly what we strip).
- */
 export type ReasoningProviderOptions = Record<
   string,
   Record<string, string | number | boolean | Record<string, string>>
@@ -374,7 +406,7 @@ export type ReasoningProviderOptions = Record<
  * HTTP 400 on legacy non-reasoning models or third-party relays that reject unknown vendor fields.
  *
  * - Official `api.anthropic.com` (Claude 4.6+ / 5+): `{ anthropic: { thinking: { type: "adaptive" }, effort } }`
- * - Official `generativelanguage.googleapis.com` (Gemini 2.5+ / 3+ / 4+):
+ * - Official Google AI Studio / Vertex AI (Gemini 2.5+ / 3+ / 4+):
  *   `{ openaiCompatible: { reasoningEffort: effort } }`
  * - Official `api.openai.com` (GPT-5+ / GPT-6+ / o1 / o3 / o4):
  *   `{ openaiCompatible: { reasoningEffort: effort } }`
@@ -406,7 +438,7 @@ export function buildReasoningProviderOptions(
       },
     };
   }
-  if (host === "generativelanguage.googleapis.com") {
+  if (isGoogleGeminiBaseUrl(norm)) {
     const supportsReasoningEffort =
       !modelId || /gemini-(?:2\.5|3|4|5)/.test(modelId);
     if (!supportsReasoningEffort) return undefined;
@@ -430,6 +462,13 @@ export function buildReasoningProviderOptions(
   return undefined;
 }
 
+/**
+ * Strip ALL whitespace + invisible characters from a pasted API key (keys are
+ * whitespace-free tokens). Defends against web-copy contamination — spaces,
+ * tabs, newlines, NBSP, zero-width chars, BOM — that would otherwise silently
+ * store a wrong value and make the user think their key is bad. Built from
+ * codepoints (no invisible literals in source — those are exactly what we strip).
+ */
 export function sanitizeLlmApiKey(raw: string): string {
   let out = "";
   for (const ch of raw) {

@@ -95,4 +95,24 @@ describe("proactive-policy (PROACTIVE.md runtime enforcement)", () => {
       }),
     ).toEqual({ allow: false, reason: "routine_suppressed" });
   });
+
+  it("never activates quiet hours from parenthetical example hints in the default PROACTIVE.md template", () => {
+    const defaultTemplate = `# 主动提醒与边界
+
+## 主动告诉我
+- 我正在追的剧集/新番更新入库，或预定的新片刚出高清片源
+
+## 绝不打扰我
+- 毫无变化的例行巡检结果
+- 屏蔽：烂片
+
+## 频率与安静时段
+- 安静时段：未启用（如需夜间免打扰，可改为「安静时段：00:00 – 05:30」，期间仅静默入库、网盘掉线等紧急提醒照常送达）
+- 汇报方式：先给一句结论，再附片名与动作入口`;
+    const parsed = parseProactivePolicy(defaultTemplate);
+    expect(parsed.quietHours).toBeNull();
+    expect(parsed.pauseAll).toBe(false);
+    expect(parsed.suppressRoutine).toBe(true);
+    expect(parsed.mutedKeywords).toEqual(["烂片"]);
+  });
 });

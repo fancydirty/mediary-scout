@@ -481,6 +481,39 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
       const after = await repo.listUserMemories("acct_cons");
       // `taste:directors` persisted, `taste:nolan` & `taste:villeneuve` deleted, `avoid:horror` NOT resurrected!
       expect(after.map((m) => m.key)).toEqual(["taste:directors"]);
+
+      // Regression (Blocker #3): when LLM merges `taste:b` INTO modified existing key `taste:a`
+      // and the user concurrently edits `taste:a`, consolidation MUST abort with ZERO writes
+      // and ZERO deletes so `taste:b` is NEVER permanently destroyed!
+      const repo2 = new InMemoryWorkflowRepository();
+      const snap2 = [
+        { id: "m_a", accountId: "acct_race", key: "taste:a", content: "喜欢诺兰", updatedAt: "2026-11-29T01:00:00.000Z" },
+        { id: "m_b", accountId: "acct_race", key: "taste:b", content: "喜欢维伦纽瓦", updatedAt: "2026-11-29T02:00:00.000Z" },
+      ];
+      for (const item of snap2) await repo2.upsertUserMemory(item);
+      // Concurrent user edit to `taste:a`
+      await repo2.upsertUserMemory({
+        id: "m_a",
+        accountId: "acct_race",
+        key: "taste:a",
+        content: "喜欢诺兰和库布里克",
+        updatedAt: "2026-11-30T04:59:00.000Z",
+      });
+      const aborted = await applyConsolidatedMemories({
+        repo: repo2,
+        accountId: "acct_race",
+        snapshotBefore: snap2,
+        result: {
+          kept: [{ key: "taste:a", content: "喜欢诺兰和维伦纽瓦" }],
+          removedKeys: ["taste:b"],
+          summary: "merge",
+          usedLlm: true,
+        },
+        nowIso: "2026-11-30T05:00:00.000Z",
+      });
+      expect(aborted).toEqual({ updatedCount: 0, insertedCount: 0, deletedCount: 0, conflictAborted: true });
+      const afterRace = await repo2.listUserMemories("acct_race");
+      expect(afterRace.map((m) => m.key).sort()).toEqual(["taste:a", "taste:b"]);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

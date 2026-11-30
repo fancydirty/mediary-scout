@@ -3,7 +3,7 @@
  *
  * Re-exports browser-safe gate predicates from `./model-gate-shared.js`, adds
  * cached Worker `/models` catalog fetching (`models` + `providerModels`), and
- * runs a real 10-second tool-call + JSON Schema probe supporting BOTH:
+ * runs a real 30-second tool-call + JSON Schema probe supporting BOTH:
  *  - OpenAI-Compatible endpoints (`tool_choice: "auto"`, `max_tokens: 8192` with
  *    automatic `max_completion_tokens` fallback, dual `Authorization` + `api-key`
  *    headers, HTTP 200 `{ error }` envelope unwrapping)

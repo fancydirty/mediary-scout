@@ -666,6 +666,14 @@ describe("OCR hardening regressions (cipher, SSRF, transport errors, Set-Cookie)
     expect(isPrivateOrReservedIp("::ffff:169.254.169.254")).toBe(true);
     expect(isPrivateOrReservedIp("198.18.0.1")).toBe(true);
     expect(() => assertSafeExternalHttpUrl("http://198.18.46.251/secret.srt", "TEST")).toThrow(/private\/internal/);
+    // Trailing-dot localhost/local, cloud metadata, internal domains, and wildcard DNS reflectors MUST be blocked!
+    expect(() => assertSafeExternalHttpUrl("http://localhost./secret", "TEST")).toThrow(/private\/internal/);
+    expect(() => assertSafeExternalHttpUrl("http://nas.local../secret", "TEST")).toThrow(/private\/internal/);
+    expect(() => assertSafeExternalHttpUrl("http://metadata.google.internal/computeMetadata/v1/", "TEST")).toThrow(/private\/internal/);
+    expect(() => assertSafeExternalHttpUrl("http://host.docker.internal:3000/", "TEST")).toThrow(/private\/internal/);
+    expect(() => assertSafeExternalHttpUrl("http://169.254.169.254.nip.io/latest/meta-data/", "TEST")).toThrow(/private\/internal/);
+    expect(() => assertSafeExternalHttpUrl("http://127.0.0.1.sslip.io/secret", "TEST")).toThrow(/private\/internal/);
+    expect(() => assertSafeExternalHttpUrl("http://router.lan/admin", "TEST")).toThrow(/private\/internal/);
     expect(isPrivateOrReservedIp("192.0.2.1")).toBe(true);
     expect(isPrivateOrReservedIp("198.51.100.1")).toBe(true);
     expect(isPrivateOrReservedIp("203.0.113.1")).toBe(true);

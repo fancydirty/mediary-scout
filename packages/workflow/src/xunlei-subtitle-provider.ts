@@ -85,8 +85,14 @@ function normalizeXunleiFilename(rawName: string, safeUrl: string, fallbackExt: 
     }
     return `${cleaned.slice(0, 174)}.${ext}`;
   }
-  const urlBase = safeUrl.slice(safeUrl.lastIndexOf("/") + 1).split("?")[0] ?? "";
-  return urlBase && /\.(?:srt|ass|ssa|vtt)$/i.test(urlBase) ? urlBase : `xunlei-subtitle.${ext}`;
+  const urlBase = (safeUrl.slice(safeUrl.lastIndexOf("/") + 1).split("?")[0] ?? "").trim();
+  const baseExtMatch = /\.((?:srt|ass|ssa|vtt))$/i.exec(urlBase);
+  if (baseExtMatch) {
+    const actualExt = baseExtMatch[1]!.toLowerCase();
+    const stem = urlBase.slice(0, urlBase.length - actualExt.length - 1).trim();
+    return `${(stem || "xunlei-subtitle").slice(0, 174)}.${actualExt}`;
+  }
+  return `xunlei-subtitle.${ext}`;
 }
 
 function normalizeXunleiLang(languages: unknown, simpleName: string, rawName: string): string {
@@ -215,33 +221,47 @@ export class XunleiSubtitleProvider implements AssrtProviderPort {
     const trimmed = keyword.trim();
     if (!trimmed) return [];
 
-    const queries: string[] = [];
     const hasEpisodeTag = /S\d{1,2}E\d{1,3}/i.test(trimmed);
-    if (!hasEpisodeTag && (this.mediaType === "tv" || this.mediaType === "anime") && this.seasonNumber) {
-      const s = String(this.seasonNumber).padStart(2, "0");
-      if (this.episodeNumber) {
-        const e = String(this.episodeNumber).padStart(2, "0");
-        queries.push(`${trimmed} S${s}E${e}`);
-      } else {
-        queries.push(`${trimmed} S${s}E01`);
-      }
-    }
-    queries.push(trimmed);
+    const isEpisodic = (this.mediaType === "tv" || this.mediaType === "anime") && Boolean(this.seasonNumber);
+    const explicitEpisode = isEpisodic && typeof this.episodeNumber === "number" && this.episodeNumber > 0;
+    const primaryQuery =
+      !hasEpisodeTag && isEpisodic
+        ? `${trimmed} S${String(this.seasonNumber).padStart(2, "0")}E${String(this.episodeNumber ?? 1).padStart(2, "0")}`
+        : trimmed;
+
+    const matchesTargetEpisode = (title: string): boolean => {
+      if (!explicitEpisode) return true;
+      const epTag = /S(\d{1,2})E(\d{1,3})/i.exec(title);
+      if (!epTag) return true;
+      return Number(epTag[1]) === this.seasonNumber && Number(epTag[2]) === this.episodeNumber;
+    };
 
     const seenUrls = new Set<string>();
     const combined: Array<{ candidate: AssrtCandidate; rank: number }> = [];
-    const perQueryCap = queries.length > 1 ? Math.ceil(MAX_RESULTS_PER_SEARCH / 2) : MAX_RESULTS_PER_SEARCH;
-    for (const q of queries) {
-      const rows = await this.queryOnce(q);
-      let addedFromQuery = 0;
-      for (const row of rows) {
+    const appendRows = (rows: Array<{ candidate: AssrtCandidate; rank: number }>, cap: number) => {
+      // Rank BEFORE capping so top-scoring bilingual Chinese subs are never dropped!
+      const sorted = [...rows].sort((a, b) => b.rank - a.rank);
+      let added = 0;
+      for (const row of sorted) {
+        if (!matchesTargetEpisode(row.candidate.title)) continue;
         const key = row.candidate.externalId ?? String(row.candidate.id);
         if (seenUrls.has(key)) continue;
         seenUrls.add(key);
         combined.push(row);
-        addedFromQuery += 1;
-        if (addedFromQuery >= perQueryCap) break;
+        added += 1;
+        if (added >= cap) break;
       }
+      return added;
+    };
+
+    const primaryRows = await this.queryOnce(primaryQuery);
+    const wantFallback = primaryQuery !== trimmed && (!explicitEpisode || primaryRows.length === 0);
+    const primaryCap = wantFallback ? Math.ceil(MAX_RESULTS_PER_SEARCH / 2) : MAX_RESULTS_PER_SEARCH;
+    appendRows(primaryRows, primaryCap);
+
+    if (wantFallback) {
+      const fallbackRows = await this.queryOnce(trimmed);
+      appendRows(fallbackRows, MAX_RESULTS_PER_SEARCH - combined.length);
     }
 
     combined.sort((a, b) => b.rank - a.rank);
@@ -264,6 +284,8 @@ export class XunleiSubtitleProvider implements AssrtProviderPort {
   }
 }
 
+const MAX_XUNLEI_JSON_BYTES = 512 * 1024;
+
 async function defaultXunleiFetchJson(url: string, signal?: AbortSignal): Promise<unknown> {
   const timeoutSignal = AbortSignal.timeout(XUNLEI_TIMEOUT_MS);
   const effectiveSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
@@ -276,5 +298,36 @@ async function defaultXunleiFetchJson(url: string, signal?: AbortSignal): Promis
   if (!response.ok) {
     throw new Error(`xunlei subtitle request failed with HTTP ${response.status}`);
   }
-  return response.json();
+  const declared = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > MAX_XUNLEI_JSON_BYTES) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(`xunlei subtitle response exceeded ${MAX_XUNLEI_JSON_BYTES} bytes`);
+  }
+  if (!response.body) {
+    const raw = await response.text();
+    if (Buffer.byteLength(raw, "utf8") > MAX_XUNLEI_JSON_BYTES) {
+      throw new Error(`xunlei subtitle response exceeded ${MAX_XUNLEI_JSON_BYTES} bytes`);
+    }
+    return JSON.parse(raw);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_XUNLEI_JSON_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error(`xunlei subtitle response exceeded ${MAX_XUNLEI_JSON_BYTES} bytes`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return JSON.parse(Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8"));
 }

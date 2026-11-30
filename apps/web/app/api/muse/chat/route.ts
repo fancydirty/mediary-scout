@@ -78,14 +78,23 @@ const IncomingMessageSchema = z
   .passthrough();
 
 function stripControlChars(raw: string): string {
-  return raw.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+  return raw
+    .replace(/[\u0000-\u001f\u007f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 const SpaceContextSchema = z.object({
   slug: z.string().trim().regex(VALID_SPACE_SLUG_RE, "invalid space slug"),
-  title: z.string().transform(stripControlChars).pipe(z.string().min(1).max(120)),
-  headline: z.string().transform(stripControlChars).pipe(z.string().max(120)).optional(),
+  title: z.string().max(200).transform(stripControlChars).pipe(z.string().min(1).max(120)).optional(),
+  headline: z.string().max(200).transform(stripControlChars).pipe(z.string().max(120)).optional(),
 });
+
+const BUILTIN_SPACE_CONTEXT_LABELS: Record<string, { title: string; headline: string }> = {
+  tonight: { title: "今晚片单", headline: "今晚片单" },
+  schedule: { title: "追更日历", headline: "追更日历" },
+  health: { title: "片源巡检", headline: "片源巡检" },
+};
 
 const MuseChatRequestBodySchema = z.object({
   mode: z.enum(["message", "approval", "regenerate"]).optional(),
@@ -709,13 +718,51 @@ export async function POST(request: NextRequest) {
   const startedAtIso = new Date().toISOString();
   let observedInputTokens: number | undefined;
   try {
+    // Resolve `spaceContext` authoritatively from DB (`existingSpaces`) or built-in registry
+    // by `slug` so untrusted client-supplied `title`/`headline` text can NEVER inject into System Prompt!
+    let resolvedSpaceContext: { slug: string; title: string; headline?: string } | undefined;
+    if (body.spaceContext?.slug) {
+      const slug = body.spaceContext.slug;
+      const dbSpace = existingSpaces.find((s) => s.slug === slug);
+      const builtin = BUILTIN_SPACE_CONTEXT_LABELS[slug];
+      if (dbSpace) {
+        let dbHeadline: string | undefined;
+        try {
+          const parsed = JSON.parse(dbSpace.specJson) as {
+            query?: { headline?: unknown };
+            headline?: unknown;
+          };
+          const rawHeadline =
+            typeof parsed?.query?.headline === "string"
+              ? parsed.query.headline
+              : typeof parsed?.headline === "string"
+                ? parsed.headline
+                : undefined;
+          if (rawHeadline) dbHeadline = stripControlChars(rawHeadline).slice(0, 120) || undefined;
+        } catch {
+          // ignore malformed specJson
+        }
+        resolvedSpaceContext = {
+          slug,
+          title: stripControlChars(dbSpace.title).slice(0, 120) || builtin?.title || slug,
+          ...(dbHeadline ? { headline: dbHeadline } : {}),
+        };
+      } else if (builtin) {
+        resolvedSpaceContext = {
+          slug,
+          title: builtin.title,
+          headline: builtin.headline,
+        };
+      }
+    }
+
     const systemPrompt = buildMuseSystemPrompt({
       memories,
       operationalLessons,
       brainDocs,
       existingSpaces,
       threadState,
-      ...(body.spaceContext ? { spaceContext: body.spaceContext } : {}),
+      ...(resolvedSpaceContext ? { spaceContext: resolvedSpaceContext } : {}),
     });
 
     const tools = createMuseTools({
@@ -781,10 +828,11 @@ export async function POST(request: NextRequest) {
     });
 
     // Layer-1 zero-cost context pruning:
-    // - Drop stale bulky read-tool JSON from >4 messages ago across the whole thread.
-    // - Drop `reasoning` ONLY strictly BEFORE the last `user` turn so active multi-step
-    //   tool/approval continuations (`assistant(tool_use)` + `tool(tool_result)`) retain
-    //   Anthropic signed thinking blocks & Gemini `thoughtSignature` verbatim (avoiding 400).
+    // - Prune stale reasoning & bulky read-tool JSON STRICTLY BEFORE the last `user` turn!
+    // - NEVER prune `reasoning` OR `toolCalls` inside the active turn (`lastUserModelIdx..end`,
+    //   already bounded by `stepCountIs(6)`): dropping an active-turn tool call while retaining
+    //   its sibling `reasoning` block leaves consecutive `assistant` messages and triggers
+    //   HTTP 400 on Anthropic / strict role-alternating endpoints during multi-step approval!
     const readToolsToPrune = [
       {
         type: "before-last-4-messages" as const,
@@ -814,19 +862,9 @@ export async function POST(request: NextRequest) {
               toolCalls: readToolsToPrune,
               emptyMessages: "remove",
             }),
-            ...pruneMessages({
-              messages: rawModelMessages.slice(lastUserModelIdx),
-              reasoning: "none",
-              toolCalls: readToolsToPrune,
-              emptyMessages: "remove",
-            }),
+            ...rawModelMessages.slice(lastUserModelIdx),
           ]
-        : pruneMessages({
-            messages: rawModelMessages,
-            reasoning: "none",
-            toolCalls: readToolsToPrune,
-            emptyMessages: "remove",
-          });
+        : rawModelMessages;
 
     const model = createAgentModel({
       ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),

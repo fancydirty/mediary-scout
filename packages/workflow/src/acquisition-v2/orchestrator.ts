@@ -634,6 +634,9 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ...(request.subtitleConfig ?? {}),
     ...(request.assrtToken?.trim() ? { assrtToken: request.assrtToken.trim() } : {}),
     ...(request.target.tmdbId ? { tmdbId: request.target.tmdbId } : {}),
+    ...(request.target.kind === "tv" && request.target.seasons.length === 1 && request.target.seasons[0]
+      ? { seasonNumber: request.target.seasons[0] }
+      : {}),
     mediaType: request.target.kind === "movie" ? "movie" : "tv",
   };
   const subtitleActive =

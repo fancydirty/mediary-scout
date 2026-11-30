@@ -2,6 +2,7 @@ import { tool } from "ai";
 import { z } from "zod";
 import {
   assertSafeExternalHttpUrl,
+  createGuardedDnsLookup,
   getStorageBrand,
   isRegisteredStorageProvider,
   webFetchPages,
@@ -311,6 +312,16 @@ export function createMuseTools(opts: CreateMuseToolsOptions) {
         let safeUrl: string;
         try {
           safeUrl = assertSafeExternalHttpUrl(url, "muse-readWebPage");
+          // Also verify DNS resolution against private/reserved IP ranges before forwarding
+          // to external web-fetch services (blocks DNS rebinding / internal hostnames).
+          const host = new URL(safeUrl).hostname;
+          const guardedLookup = createGuardedDnsLookup("muse-readWebPage");
+          await new Promise<void>((resolve, reject) => {
+            guardedLookup(host, { all: true }, (err) => {
+              if (err) reject(err);
+              else resolve();
+            });
+          });
         } catch {
           return { content: "", note: "仅支持公开 http/https 链接，已拒绝内网或无效地址。" };
         }

@@ -138,6 +138,39 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
   return false;
 }
 
+const BLOCKED_INTERNAL_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".localdomain",
+  ".internal",
+  ".lan",
+  ".home.arpa",
+  ".arpa",
+  ".nip.io",
+  ".sslip.io",
+  ".xip.io",
+  ".localtest.me",
+] as const;
+
+const BLOCKED_INTERNAL_EXACT_HOSTS = new Set([
+  "localhost",
+  "metadata.google.internal",
+  "metadata.goog",
+  "host.docker.internal",
+  "gateway.docker.internal",
+  "localtest.me",
+]);
+
+function normalizeHostname(rawHost: string): string {
+  return rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+}
+
+function isBlockedInternalHostname(host: string): boolean {
+  if (!host) return true;
+  if (BLOCKED_INTERNAL_EXACT_HOSTS.has(host)) return true;
+  return BLOCKED_INTERNAL_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
+
 /** Validate an external download/redirect URL syntactically (scheme, credentials, literal IPs, local names). */
 export function assertSafeExternalHttpUrl(rawUrl: string, errorPrefix: string): string {
   let parsed: URL;
@@ -152,8 +185,8 @@ export function assertSafeExternalHttpUrl(rawUrl: string, errorPrefix: string): 
   if (parsed.username || parsed.password) {
     throw new Error(`${errorPrefix}: download URL must not contain embedded credentials`);
   }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+  const host = normalizeHostname(parsed.hostname);
+  if (isBlockedInternalHostname(host)) {
     throw new Error(`${errorPrefix}: disallowed private/internal download host ${host}`);
   }
   if (detectIpVersion(host) !== 0 && isPrivateOrReservedIp(host)) {
@@ -181,13 +214,14 @@ function loadNodeBuiltin<T>(id: string, errorPrefix: string): T {
 }
 
 /**
- * True when `rawIp` is in RFC 2544 `198.18.0.0/15` — universally used as the transparent-proxy
+ * True when `rawIp` is in RFC 2544 `198.18.0.0/15` — commonly used as the transparent-proxy
  * Fake-IP pool by Surge, Clash/Mihomo, OpenClash, and sing-box on macOS / OpenWrt / NAS routers.
  *
- * Literal URLs like `http://198.18.0.1/...` remain strictly blocked by `assertSafeExternalHttpUrl`,
- * while `createGuardedDnsLookup` permits `198.18.0.0/15` ONLY when resolving a real public FQDN
- * (never an IP literal, never `localhost`/`.local`) so self-hosters behind Fake-IP gateways can
- * still download subtitles and resolve 302 media redirects safely.
+ * SECURITY: Never enabled globally by default (attacker-controlled DNS or DNS-rebinding hosts like
+ * `169.254.169.254.nip.io` could abuse an unconditional exception). Operators running behind a
+ * trusted Fake-IP gateway must explicitly opt in via `MEDIARY_ALLOW_PROXY_FAKE_IP=1`, and even
+ * then literal `198.18.x.x` URLs, `.internal`/`.lan`/`.arpa`, and wildcard DNS reflectors
+ * (`nip.io`, `sslip.io`, `xip.io`, `localtest.me`) remain strictly blocked.
  */
 export function isTransparentProxyFakeIp(rawIp: string): boolean {
   const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
@@ -195,11 +229,16 @@ export function isTransparentProxyFakeIp(rawIp: string): boolean {
   return Boolean(v4 && v4[0] === 198 && (v4[1] === 18 || v4[1] === 19));
 }
 
+function isProxyFakeIpEnvEnabled(): boolean {
+  const raw = (typeof process !== "undefined" ? process.env?.MEDIARY_ALLOW_PROXY_FAKE_IP : "")?.trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
+
 function isPublicFqdnHostname(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/\.$/, "");
+  const host = normalizeHostname(rawHost);
   if (!host || !host.includes(".")) return false;
   if (detectIpVersion(host) !== 0) return false;
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return false;
+  if (isBlockedInternalHostname(host)) return false;
   return true;
 }
 
@@ -217,7 +256,12 @@ export function createGuardedDnsLookup(errorPrefix: string): typeof DnsModule.lo
       address: string | DnsModule.LookupAddress[],
       family?: number,
     ) => void;
-    const opts = typeof options === "object" && options !== null ? (options as DnsModule.LookupOptions) : {};
+    const opts: DnsModule.LookupOptions =
+      typeof options === "number"
+        ? { family: options }
+        : typeof options === "object" && options !== null
+          ? (options as DnsModule.LookupOptions)
+          : {};
     dns.lookup(hostname, { ...opts, all: true }, (err, addresses) => {
       if (err) {
         cb(err, "");
@@ -228,7 +272,7 @@ export function createGuardedDnsLookup(errorPrefix: string): typeof DnsModule.lo
         cb(new Error(`${errorPrefix}: DNS lookup returned no addresses for ${hostname}`), "");
         return;
       }
-      const allowFakeIp = isPublicFqdnHostname(hostname);
+      const allowFakeIp = isProxyFakeIpEnvEnabled() && isPublicFqdnHostname(hostname);
       for (const entry of list) {
         if (isPrivateOrReservedIp(entry.address) && !(allowFakeIp && isTransparentProxyFakeIp(entry.address))) {
           cb(

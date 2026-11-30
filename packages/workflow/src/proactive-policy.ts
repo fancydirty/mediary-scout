@@ -68,15 +68,35 @@ export function parseProactivePolicy(rawSetting: string | null | undefined): Pro
   }
 
   let quietHours: QuietHoursWindow | null = null;
-  const quietMatch =
-    /(?:安静时段|免打扰时段|静音时段|quiet\s*hours?)\s*[:：]?\s*(\d{1,2})\s*[:：]\s*(\d{2})\s*(?:[-–—~～至到])\s*(\d{1,2})\s*[:：]\s*(\d{2})/i.exec(
-      markdown,
-    );
-  if (quietMatch) {
-    const startMinutes = parseClockToMinutes(quietMatch[1]!, quietMatch[2]!);
-    const endMinutes = parseClockToMinutes(quietMatch[3]!, quietMatch[4]!);
-    if (startMinutes !== null && endMinutes !== null && startMinutes !== endMinutes) {
-      quietHours = { startMinutes, endMinutes };
+  const quietRe =
+    /(?:安静时段|免打扰时段|静音时段|quiet\s*hours?)\s*[:：]?\s*(\d{1,2})\s*[:：]\s*(\d{2})\s*(?:[-–—~～至到])\s*(\d{1,2})\s*[:：]\s*(\d{2})/i;
+  for (const rawLine of markdown.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    // Strip parenthetical / quoted example hints so default template guidance
+    // ("安静时段：未启用（如需夜间免打扰，可改为例如「安静时段：00:00 – 05:30」）")
+    // NEVER silently activates quiet hours when the user edits another section!
+    const stripped = line
+      .replace(/（[^）]*）/g, " ")
+      .replace(/\([^)]*\)/g, " ")
+      .replace(/「[^」]*」/g, " ")
+      .replace(/“[^”]*”/g, " ")
+      .trim();
+    if (!stripped) continue;
+    if (/(?:安静时段|免打扰时段|静音时段|quiet\s*hours?)\s*[:：]?\s*(?:未启用|不启用|关闭|禁用|无|off|none|disabled)/i.test(stripped)) {
+      continue;
+    }
+    if (/(?:例如|示例|比如|e\.g\.|example)/i.test(stripped)) {
+      continue;
+    }
+    const quietMatch = quietRe.exec(stripped);
+    if (quietMatch) {
+      const startMinutes = parseClockToMinutes(quietMatch[1]!, quietMatch[2]!);
+      const endMinutes = parseClockToMinutes(quietMatch[3]!, quietMatch[4]!);
+      if (startMinutes !== null && endMinutes !== null && startMinutes !== endMinutes) {
+        quietHours = { startMinutes, endMinutes };
+        break;
+      }
     }
   }
 

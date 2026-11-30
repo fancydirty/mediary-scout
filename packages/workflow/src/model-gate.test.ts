@@ -342,11 +342,22 @@ describe("createAgentModel protocol routing", () => {
     });
     expect(providerSettings.name).toBe("google");
 
+    // Third-party relay routing a Gemini model MUST also force `name: "google"` + signature backfill!
+    const relayCfg = createAgentProviderConfig({
+      baseURL: "https://openrouter.ai/api/v1",
+      modelId: "google/gemini-4-neon",
+      apiKey: "or-test",
+      providerName: "mediary-muse",
+    });
+    expect(relayCfg.providerSettings.name).toBe("google");
+
     await providerSettings.fetch!("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", {
       method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": "999" },
       body: JSON.stringify({
         model: "gemini-4-neon",
         messages: [
+          // Turn 1: Real Gemini parallel tool calls — ONLY tc0 carries real signature, tc1 MUST NOT be mutated!
           {
             role: "assistant",
             tool_calls: [
@@ -363,16 +374,37 @@ describe("createAgentModel protocol routing", () => {
               },
             ],
           },
+          // Turn 2: Historical cross-model assistant parallel tool calls with NO signature — ONLY tc0 gets sentinel!
+          {
+            role: "assistant",
+            tool_calls: [
+              {
+                id: "call_3",
+                type: "function",
+                function: { name: "queryLibrary", arguments: "{}" },
+              },
+              {
+                id: "call_4",
+                type: "function",
+                function: { name: "inspectDrivesAndQueue", arguments: "{}" },
+              },
+            ],
+          },
         ],
       }),
     });
 
-    const sentToolCalls = (
-      (forwardedBody.messages as Array<{ tool_calls: Array<{ extra_content?: { google?: { thought_signature?: string } } }> }>)[0]!
-        .tool_calls
+    const sentMsgs = forwardedBody.messages as Array<{
+      tool_calls: Array<{ extra_content?: { google?: { thought_signature?: string } } }>;
+    }>;
+    // Turn 1 untouched: real signature preserved on tc0, parallel tc1 NOT polluted
+    expect(sentMsgs[0]?.tool_calls[0]?.extra_content?.google?.thought_signature).toBe("real_sig_abc");
+    expect(sentMsgs[0]?.tool_calls[1]?.extra_content).toBeUndefined();
+    // Turn 2 backfilled ONLY on tc0
+    expect(sentMsgs[1]?.tool_calls[0]?.extra_content?.google?.thought_signature).toBe(
+      "skip_thought_signature_validator",
     );
-    expect(sentToolCalls[0]?.extra_content?.google?.thought_signature).toBe("real_sig_abc");
-    expect(sentToolCalls[1]?.extra_content?.google?.thought_signature).toBe("skip_thought_signature_validator");
+    expect(sentMsgs[1]?.tool_calls[1]?.extra_content).toBeUndefined();
   });
 
   it("builds vendor-safe high reasoning providerOptions without breaking legacy models or third-party relays", () => {
@@ -386,6 +418,14 @@ describe("createAgentModel protocol routing", () => {
     expect(
       buildReasoningProviderOptions({
         baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+        modelId: "gemini-4-neon",
+      }),
+    ).toEqual({ openaiCompatible: { reasoningEffort: "high" } });
+
+    // Vertex AI endpoint must also receive Gemini reasoningEffort
+    expect(
+      buildReasoningProviderOptions({
+        baseURL: "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/p/locations/us-central1/endpoints/openapi",
         modelId: "gemini-4-neon",
       }),
     ).toEqual({ openaiCompatible: { reasoningEffort: "high" } });

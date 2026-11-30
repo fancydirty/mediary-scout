@@ -162,20 +162,27 @@ async function parseMcpResponseJson(response: Response): Promise<unknown> {
   if (!contentType.includes("text/event-stream")) {
     return JSON.parse(raw);
   }
-  const dataLines: string[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("data:")) {
-      const payload = trimmed.slice(5).trim();
-      if (payload && payload !== "[DONE]") {
-        dataLines.push(payload);
+  // Parse SSE according to spec: events are separated by blank lines, and multiple
+  // `data:` lines within one event block are joined with `\n` before JSON parsing.
+  const eventPayloads: string[] = [];
+  for (const block of raw.split(/\r?\n\r?\n/)) {
+    const blockDataLines: string[] = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith("data:")) {
+        const piece = line.slice(5).replace(/^ /, "");
+        if (piece && piece.trim() !== "[DONE]") {
+          blockDataLines.push(piece);
+        }
       }
     }
+    if (blockDataLines.length > 0) {
+      eventPayloads.push(blockDataLines.join("\n"));
+    }
   }
-  // Prefer the last JSON-RPC message carrying a `result` or `error` field.
-  for (let i = dataLines.length - 1; i >= 0; i -= 1) {
+  // Prefer the last JSON-RPC event carrying a `result` or `error` field.
+  for (let i = eventPayloads.length - 1; i >= 0; i -= 1) {
     try {
-      const parsed = JSON.parse(dataLines[i]!) as Record<string, unknown>;
+      const parsed = JSON.parse(eventPayloads[i]!) as Record<string, unknown>;
       if (parsed && typeof parsed === "object" && ("result" in parsed || "error" in parsed)) {
         return parsed;
       }
@@ -183,11 +190,14 @@ async function parseMcpResponseJson(response: Response): Promise<unknown> {
       // continue scanning earlier event frames
     }
   }
-  const joined = dataLines.join("\n").trim();
-  if (joined) {
-    return JSON.parse(joined);
+  for (let i = eventPayloads.length - 1; i >= 0; i -= 1) {
+    try {
+      return JSON.parse(eventPayloads[i]!);
+    } catch {
+      // continue
+    }
   }
-  throw new Error("Empty SSE stream from web search MCP");
+  throw new Error("Empty or invalid SSE stream from web search MCP");
 }
 
 async function parallelSearch(
