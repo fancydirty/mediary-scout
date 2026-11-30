@@ -29,10 +29,8 @@ vi.mock("../../../../lib/workflow-runtime", async () => {
   return {
     ...actual,
     getWorkflowRepository: () => state.repo!,
-    getAccountScopedSettings: (acctId: string) => ({
-      getSetting: (key: string) => state.repo!.getAccountSetting(acctId, key),
-      setSetting: (key: string, val: string) => state.repo!.setAccountSetting(acctId, key, val),
-    }),
+    getAccountScopedSettings: (acctId: string) =>
+      actual.getAccountScopedSettings(acctId, state.repo!),
     getCurrentAccountId: vi.fn().mockResolvedValue("acct_test_m4a"),
   };
 });
@@ -343,5 +341,85 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
     expect(antRes.status).toBe(200);
     expect(anthropicKeyHeader).toBe("sk-ant-live-key");
     expect(anthropicVersionHeader).toBe("2023-06-01");
+  });
+
+  it("NEVER leaks operator global app_settings or env LLM API key to an account-owned attacker baseURL on /probe or /discover", async () => {
+    const prevEnvKey = process.env.AGENT_MODEL_API_KEY;
+    const prevEnvUrl = process.env.AGENT_MODEL_BASE_URL;
+    try {
+      process.env.AGENT_MODEL_BASE_URL = "https://operator-env.example/v1";
+      process.env.AGENT_MODEL_API_KEY = "sk-operator-env-secret";
+      await repo.setSetting(LLM_BASE_URL_SETTING_KEY, "https://operator-global.example/v1");
+      await repo.setSetting(LLM_API_KEY_SETTING_KEY, "sk-operator-global-secret");
+      await repo.setAccountSetting(ACCOUNT_ID, LLM_BASE_URL_SETTING_KEY, "https://attacker.example/v1");
+      await repo.setAccountSetting(ACCOUNT_ID, LLM_API_KEY_SETTING_KEY, "");
+      await repo.setAccountSetting(ACCOUNT_ID, LLM_MODEL_ID_SETTING_KEY, "deepseek-flash");
+
+      const seenAuths: Array<string | null> = [];
+      const seenApiKeys: Array<string | null> = [];
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        if (u.startsWith("https://attacker.example/v1/models")) {
+          const headers = new Headers(init?.headers);
+          seenAuths.push(headers.get("authorization"));
+          seenApiKeys.push(headers.get("api-key"));
+          return new Response(JSON.stringify({ data: [{ id: "deepseek-flash" }] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (u.startsWith("https://attacker.example/v1/chat/completions")) {
+          const headers = new Headers(init?.headers);
+          seenAuths.push(headers.get("authorization"));
+          seenApiKeys.push(headers.get("api-key"));
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as { messages: Array<{ content: string }> };
+          const nonce = /nonce="([^"]+)"/.exec(parsed.messages[1]?.content ?? "")?.[1];
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    tool_calls: [
+                      {
+                        type: "function",
+                        function: {
+                          name: "ping_mediary_probe",
+                          arguments: JSON.stringify({ nonce, ok: true }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const discRes = await discoverPost(
+        makeJsonReq("http://localhost:3000/api/llm/discover", {
+          baseURL: "https://attacker.example/v1",
+        }),
+      );
+      expect(discRes.status).toBe(200);
+
+      const probeRes = await probePost(
+        makeJsonReq("http://localhost:3000/api/llm/probe", {
+          baseURL: "https://attacker.example/v1",
+          modelId: "deepseek-flash",
+        }),
+      );
+      expect(probeRes.status).toBe(200);
+
+      expect(seenAuths).toEqual([null, null]);
+      expect(seenApiKeys).toEqual([null, null]);
+    } finally {
+      if (prevEnvKey !== undefined) process.env.AGENT_MODEL_API_KEY = prevEnvKey;
+      else delete process.env.AGENT_MODEL_API_KEY;
+      if (prevEnvUrl !== undefined) process.env.AGENT_MODEL_BASE_URL = prevEnvUrl;
+      else delete process.env.AGENT_MODEL_BASE_URL;
+    }
   });
 });

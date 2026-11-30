@@ -36,9 +36,45 @@ export const MAX_ZIP_TOTAL_EXTRACTED_BYTES = 64 * 1024 * 1024; // 64 MiB cumulat
 export const MAX_ZIP_CENTRAL_ENTRIES = 256;
 export const MAX_ZIP_SUBTITLE_FILES = 120;
 export const MAX_LOCAL_SUBTITLES_PER_EPISODE = 16;
+export const SUBTITLE_DEFAULTS_SETTING_PREFIX = "subtitle_defaults:";
 const SUBTITLE_DOWNLOAD_TIMEOUT_MS = 20_000;
 const MAX_DOWNLOAD_REDIRECT_HOPS = 5;
 const DOWNLOAD_CONCURRENCY = 3; // 3 × 20 MiB max per-file cap = 60 MiB <= 64 MiB cumulative cap
+
+/** Per-title account setting key storing user-selected default subtitle IDs per scope. */
+export function subtitleDefaultsSettingKey(mediaType: MediaType, tmdbId: number): string {
+  return `${SUBTITLE_DEFAULTS_SETTING_PREFIX}${mediaType}:${Math.trunc(tmdbId)}`;
+}
+
+/**
+ * Canonicalize a `(seasonNumber, episodeCode)` pair so `S01E01` and `E01` share
+ * one scope (`"1:E01"`), while movies stay `"0:MOVIE"` (or `"1:"` for legacy rows).
+ */
+export function normalizeSubtitleScopeKey(seasonNumber: number, episodeCode: string): string {
+  const cleaned = episodeCode.trim().toUpperCase();
+  const epMatch = /^(?:S\d{1,3})?E(\d{1,4})$/i.exec(cleaned);
+  const normCode = epMatch ? `E${String(Number(epMatch[1])).padStart(2, "0")}` : cleaned;
+  return `${Math.trunc(seasonNumber)}:${normCode}`;
+}
+
+/** Safely parse a JSON-encoded `scopeKey -> localSubtitleId` default map from account_settings. */
+export function parseSubtitleDefaultsMap(raw: string | null | undefined): Record<string, string> {
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      const key = k.trim();
+      if (key && typeof v === "string" && v.trim()) {
+        out[key] = v.trim();
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
 
 export type LocalSubtitleStorePort = Pick<
   WorkflowRepository,

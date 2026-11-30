@@ -13,8 +13,10 @@ import {
   handleVirtualEmbyRequest,
   hashPassword,
   loadVirtualEmbyPlayableCounts,
+  normalizeSubtitleScopeKey,
   regenerateVirtualEmbyToken,
   setVirtualEmbyEnabled,
+  subtitleDefaultsSettingKey,
   type MediaTitle,
   type TrackedSeason,
   type VirtualEmbyContext,
@@ -1038,6 +1040,142 @@ describe("Virtual Emby Server", () => {
       brokenDbCtx,
     );
     expect(statusOf(pbWhileDbDown)).toBe(200);
+  });
+
+  it("honors persisted account_settings subtitle_defaults for IsDefault and DefaultSubtitleStreamIndex on PlaybackInfo and Item detail", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+
+    await repo.upsertLocalSubtitle({
+      id: "lsub_aaaa11112222333344445555",
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 0,
+      episodeCode: "MOVIE",
+      fileName: "Fight.Club.1999.chs.ass",
+      storageKey: "abc/movie_550/movie/lsub_aaaa11112222333344445555.ass",
+      ext: "ass",
+      codec: "ass",
+      language: "chi",
+      title: "简体中文",
+      isForced: false,
+      isHearingImpaired: false,
+      sizeBytes: 32000,
+      sha256: "sha_chi",
+      source: "assrt",
+      createdAt: "2026-11-29T00:00:00.000Z",
+    });
+    await repo.upsertLocalSubtitle({
+      id: "lsub_bbbb11112222333344445555",
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 0,
+      episodeCode: "MOVIE",
+      fileName: "Fight.Club.1999.en.sup",
+      storageKey: "abc/movie_550/movie/lsub_bbbb11112222333344445555.sup",
+      ext: "sup",
+      codec: "pgssub",
+      language: "eng",
+      title: "English",
+      isForced: false,
+      isHearingImpaired: false,
+      sizeBytes: 120000,
+      sha256: "sha_sup",
+      source: "upload",
+      createdAt: "2026-11-29T00:01:00.000Z",
+    });
+
+    // Persist explicit preference for the English .sup track (overrides auto Chinese heuristic!)
+    await repo.setAccountSetting(
+      DEFAULT_ACCOUNT_ID,
+      subtitleDefaultsSettingKey("movie", 550),
+      JSON.stringify({
+        [normalizeSubtitleScopeKey(0, "MOVIE")]: "lsub_bbbb11112222333344445555",
+      }),
+    );
+
+    const ctx: VirtualEmbyContext = {
+      repository: repo,
+      resolveDownloadLink: async () => ({
+        url: "https://cdn.example/video.mkv",
+        headers: {},
+        supportsRedirect: true,
+        expiresAtMs: Date.now() + 60_000,
+      }),
+    };
+
+    type StreamCheck = { Index: number; DeliveryUrl: string; IsDefault: boolean };
+    type SourceCheck = { DefaultSubtitleStreamIndex?: number; MediaStreams: StreamCheck[] };
+
+    const pb = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(pb)).toBe(200);
+    if (pb.kind === "json") {
+      const sources = (pb.body as { MediaSources: SourceCheck[] }).MediaSources;
+      expect(sources.length).toBeGreaterThanOrEqual(1);
+      for (const ms of sources) {
+        const supTrack = ms.MediaStreams.find((s) =>
+          s.DeliveryUrl.includes("lsub_bbbb11112222333344445555"),
+        );
+        const chiTrack = ms.MediaStreams.find((s) =>
+          s.DeliveryUrl.includes("lsub_aaaa11112222333344445555"),
+        );
+        expect(supTrack?.IsDefault).toBe(true);
+        expect(chiTrack?.IsDefault).toBe(false);
+        expect(ms.DefaultSubtitleStreamIndex).toBe(supTrack?.Index);
+      }
+    }
+
+    // Item detail endpoint also reflects the persisted default
+    const detail = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/mov_550", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(detail)).toBe(200);
+    if (detail.kind === "json") {
+      const sources = (detail.body as { MediaSources: SourceCheck[] }).MediaSources;
+      const ms = sources[0]!;
+      const supTrack = ms.MediaStreams.find((s) =>
+        s.DeliveryUrl.includes("lsub_bbbb11112222333344445555"),
+      );
+      const chiTrack = ms.MediaStreams.find((s) =>
+        s.DeliveryUrl.includes("lsub_aaaa11112222333344445555"),
+      );
+      expect(supTrack?.IsDefault).toBe(true);
+      expect(chiTrack?.IsDefault).toBe(false);
+      expect(ms.DefaultSubtitleStreamIndex).toBe(supTrack?.Index);
+    }
+
+    // If the saved default ID no longer exists, gracefully falls back to Chinese heuristic
+    await repo.setAccountSetting(
+      DEFAULT_ACCOUNT_ID,
+      subtitleDefaultsSettingKey("movie", 550),
+      JSON.stringify({
+        [normalizeSubtitleScopeKey(0, "MOVIE")]: "lsub_deleted_missing_00000000",
+      }),
+    );
+    const pbFallback = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(pbFallback)).toBe(200);
+    if (pbFallback.kind === "json") {
+      const sources = (pbFallback.body as { MediaSources: SourceCheck[] }).MediaSources;
+      const ms = sources[0]!;
+      const chiTrack = ms.MediaStreams.find((s) =>
+        s.DeliveryUrl.includes("lsub_aaaa11112222333344445555"),
+      );
+      const supTrack = ms.MediaStreams.find((s) =>
+        s.DeliveryUrl.includes("lsub_bbbb11112222333344445555"),
+      );
+      expect(chiTrack?.IsDefault).toBe(true);
+      expect(supTrack?.IsDefault).toBe(false);
+      expect(ms.DefaultSubtitleStreamIndex).toBe(chiTrack?.Index);
+    }
   });
 
   it("exposes cinema-grade TMDB metadata, pre-play duration/bitrate, per-episode stills, season posters, and HMAC-signed person portraits with zero live TMDB calls on library browse", async () => {

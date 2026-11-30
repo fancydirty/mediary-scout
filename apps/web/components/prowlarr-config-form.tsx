@@ -5,6 +5,7 @@ import { useRouter } from "../lib/use-router";
 import { Check, LoaderCircle, Trash2 } from "lucide-react";
 import { saveProwlarrConfigAction, clearProwlarrConfigAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { Button } from "./ui/button";
 
 export function ProwlarrConfigForm({ baseURL: initialBaseURL, apiKeySet }: { baseURL: string; apiKeySet: boolean }) {
   const router = useRouter();
@@ -63,23 +64,23 @@ export function ProwlarrConfigForm({ baseURL: initialBaseURL, apiKeySet }: { bas
   };
 
   return (
-    <div className="push-form">
-      <div className="push-field">
-        <label className="push-label">Base URL（Prowlarr 实例地址）</label>
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-1.5">
+        <label className="m2-field-label !mb-0">Base URL（Prowlarr 实例地址）</label>
         <input
           type="text"
-          className="setting-control"
+          className="m2-input"
           value={baseURL}
           onChange={(event) => setBaseURL(event.target.value)}
           placeholder="形如 http://192.168.x.x:9696"
           aria-label="Prowlarr Base URL"
         />
       </div>
-      <div className="push-field">
-        <label className="push-label">API Key（Prowlarr 设置 → General 里获取）</label>
+      <div className="flex flex-col gap-1.5">
+        <label className="m2-field-label !mb-0">API Key（Prowlarr 设置 → General 里获取）</label>
         <input
           type="password"
-          className="setting-control"
+          className="m2-input"
           value={apiKey}
           onChange={(event) => setApiKey(event.target.value)}
           placeholder={hasKey ? "已设置(留空不改)" : "粘贴 Prowlarr API Key"}
@@ -87,18 +88,18 @@ export function ProwlarrConfigForm({ baseURL: initialBaseURL, apiKeySet }: { bas
           autoComplete="off"
         />
       </div>
-      <div className="service-actions">
-        <button type="button" className="primary-button" onClick={handleSave} disabled={isPending}>
-          {isPending ? <LoaderCircle size={14} className="spin" aria-hidden /> : <Check size={14} aria-hidden />}
+      <div className="flex flex-wrap items-center gap-2.5 pt-1">
+        <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={isPending}>
+          {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Check size={14} aria-hidden />}
           保存
-        </button>
+        </Button>
         {hasKey ? (
-          <button type="button" className="secondary-button" onClick={handleClear} disabled={isPending}>
+          <Button type="button" variant="secondary" size="sm" onClick={handleClear} disabled={isPending}>
             <Trash2 size={14} aria-hidden />
             清除
-          </button>
+          </Button>
         ) : null}
-        {result ? <span className="panel-note">{result}</span> : null}
+        {result ? <span className="text-xs text-[var(--m2-ink-2)]">{result}</span> : null}
       </div>
     </div>
   );

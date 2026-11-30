@@ -2,13 +2,10 @@ import { Suspense } from "react";
 import { connection } from "next/server";
 import { AcquiringPoller } from "../components/acquiring-poller";
 import { AccountIdentityLoader } from "../components/account-identity-loader";
-import { CinemaLibraryClient } from "../components/cinema-library-client";
+import { CinemaLibraryClient, type InitialOpenMediaTarget } from "../components/cinema-library-client";
 import { CinemaShell } from "../components/cinema-shell";
-import { ConnectNoticeBanner } from "../components/connect-notice-banner";
 import { DemoSessionLibrary } from "../components/demo-session-library";
 import { getCinemaLibraryData } from "../lib/cinema-library";
-import { resolveConnectNoticeConditions } from "../lib/connect-notice-server";
-import { shouldShowConnectNotice } from "../lib/connect-notice";
 import { resolveGlobalWorkspace } from "../lib/workflow-runtime";
 
 export default function Page({
@@ -57,12 +54,20 @@ async function HomeSurface({
   const workspace = await resolveGlobalWorkspace(requestedW);
   const activeStorageId = workspace.activeStorageId ?? undefined;
 
-  const [data, connectConditions] = await Promise.all([
-    getCinemaLibraryData(activeStorageId),
-    resolveConnectNoticeConditions(),
-  ]);
+  const openRaw = stringParam(params.open).trim();
+  const parsedOpen = /^\d+$/.test(openRaw) ? Number(openRaw) : NaN;
+  const openTmdbId = Number.isSafeInteger(parsedOpen) && parsedOpen > 0 ? parsedOpen : null;
+  const typeRaw = stringParam(params.t).trim();
+  const openMediaType: "movie" | "tv" | "anime" | undefined =
+    typeRaw === "movie" || typeRaw === "tv" || typeRaw === "anime" ? typeRaw : undefined;
+  const initialOpen: InitialOpenMediaTarget | null =
+    openTmdbId !== null
+      ? openMediaType
+        ? { tmdbId: openTmdbId, mediaType: openMediaType }
+        : { tmdbId: openTmdbId }
+      : null;
 
-  const showConnectNotice = !activeStorageId && shouldShowConnectNotice(connectConditions);
+  const data = await getCinemaLibraryData(activeStorageId);
 
   return (
     <CinemaShell
@@ -77,15 +82,10 @@ async function HomeSurface({
       }
     >
       {data.inProgress.length > 0 ? <AcquiringPoller /> : null}
-      {showConnectNotice ? (
-        <div className="mx-auto max-w-[var(--m2-page-max)] px-[var(--m2-page-gutter)] pt-4">
-          <ConnectNoticeBanner hasTunnelToken={connectConditions.hasTunnelToken} />
-        </div>
-      ) : null}
       <div className="mx-auto max-w-[var(--m2-page-max)] px-[var(--m2-page-gutter)]">
         <DemoSessionLibrary />
       </div>
-      <CinemaLibraryClient data={data} initialQuery={query} />
+      <CinemaLibraryClient data={data} initialQuery={query} initialOpen={initialOpen} />
     </CinemaShell>
   );
 }

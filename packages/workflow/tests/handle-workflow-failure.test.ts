@@ -159,7 +159,7 @@ describe("handleWorkflowRunFailure", () => {
     expect(out.errorMessage).not.toBe("Unauthorized");
     const saved = save.mock.calls[0]![0];
     const body = saved.notifications[0]?.body ?? "";
-    expect(body).toContain("设置 → AI 模型");
+    expect(body).toContain("设置 → AI 与服务");
     expect(body).not.toContain("Unauthorized");
   });
 
@@ -537,10 +537,10 @@ describe("handleWorkflowRunFailure — 免费档失败文案（isFreeLlmPreset �
 
   it("the two free-tier copy lines are the approved verbatim texts (含全角标点)", () => {
     expect(FREE_LLM_POOL_FAILURE_LINE).toBe(
-      "AI 模型调用失败：Kilo 公共免费池暂时不可用（限速或服务波动）。可稍后重试，或在 设置 → AI 模型 换成自己的服务。",
+      "AI 模型调用失败：Kilo 公共免费池暂时不可用（限速或服务波动）。可稍后重试，或在 设置 → AI 与服务 换成自己的服务。",
     );
     expect(FREE_LLM_MODEL_GONE_LINE).toBe(
-      "内置免费模型已失效（Kilo 池变动）。请到 设置 → AI 模型 换一个模型或换成自己的服务。",
+      "内置免费模型已失效（Kilo 池变动）。请到 设置 → AI 与服务 换一个模型或换成自己的服务。",
     );
   });
 });

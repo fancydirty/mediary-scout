@@ -64,8 +64,21 @@ const IDEMPOTENCY_MAX_ENTRIES = 500;
 const completedByKey = new Map<string, CachedExecution>();
 const inFlightByKey = new Map<string, Promise<MuseActionExecutionResult>>();
 
-function durableToolCallKey(toolCallId: string): string {
-  return `${MUSE_TOOL_CALL_SETTING_PREFIX}${toolCallId}`;
+/**
+ * Bind idempotency strictly to `(toolCallId, action, tmdbId)` so an upstream LLM provider
+ * reusing a `toolCallId` across two different titles/actions can NEVER silently suppress
+ * the second movie's operation!
+ */
+export function buildMuseActionToolCallKey(
+  toolCallId: string,
+  action: MuseActionType,
+  tmdbId: number,
+): string {
+  return `${toolCallId}:${action}:${tmdbId}`;
+}
+
+function durableToolCallKey(compositeToolCallKey: string): string {
+  return `${MUSE_TOOL_CALL_SETTING_PREFIX}${compositeToolCallKey}`;
 }
 
 export function clearMuseActionIdempotencyCacheForTests(): void {
@@ -230,7 +243,10 @@ export async function executeMuseAction(params: {
       message: "审批租约已中断，操作未执行，请刷新页面后确认状态。",
     };
   }
-  const cleanToolCallId = toolCallId?.trim() || null;
+  const rawToolCallId = toolCallId?.trim() || null;
+  const cleanToolCallId = rawToolCallId
+    ? buildMuseActionToolCallKey(rawToolCallId, input.action, input.tmdbId)
+    : null;
   const dedupKey = cleanToolCallId ? `${accountId}:${cleanToolCallId}` : null;
 
   let claimToken: string | null = null;
@@ -511,7 +527,7 @@ async function performMuseAction(
       ok: false,
       status: "missing_assrt_token",
       httpStatus: 400,
-      message: "当前字幕来源已全部关闭，请前往「设置 → 资源与服务 → 字幕来源」开启迅雷免 Key 字幕或填入 assrt.net / SubDL 密钥。",
+      message: "当前字幕来源已全部关闭，请前往「设置 → AI 与服务 → 字幕来源」开启迅雷免 Key 字幕或填入 assrt.net / SubDL 密钥。",
     };
   }
   if (signal?.aborted) return leaseLostResult();

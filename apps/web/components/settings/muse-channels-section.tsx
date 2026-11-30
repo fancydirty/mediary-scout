@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Button } from "../ui/button";
 
 interface TelegramPairingEntry {
   code: string;
@@ -85,6 +86,8 @@ export function MuseChannelsSection() {
         const data = (await wxRes.json()) as WeixinChannelState;
         setWx(data);
       }
+    } catch {
+      // Offline / transient network errors should fail quietly instead of rejecting unhandled.
     } finally {
       setLoading(false);
     }
@@ -482,15 +485,15 @@ export function MuseChannelsSection() {
   })();
 
   return (
-    <section id="muse-channels" className="panel mt-6 max-w-[720px] scroll-mt-20">
+    <section id="muse-channels" className="m2-card m2-form-col scroll-mt-20">
       <div className="mb-5">
         <div className="flex flex-wrap items-center gap-2.5">
-          <h2 className="panel-title m-0">影伴远程通道</h2>
-          <span className="rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-2.5 py-0.5 text-[11px] text-[var(--m2-ink-2)]">
+          <h2 className="m2-card-title">影伴远程通道</h2>
+          <span className="m2-badge text-[11px]">
             双向对话 · 免公网端口
           </span>
         </div>
-        <p className="panel-note mt-1.5 leading-relaxed">
+        <p className="m2-card-note">
           在微信或 Telegram 里直接和影伴聊片、查追更进度、一键确认入库或补字幕；聊天记录与网页端「影伴」同一条主线实时同步，仅限主人本人使用。
         </p>
       </div>
@@ -560,14 +563,15 @@ export function MuseChannelsSection() {
                         aria-label="微信安全配对数字"
                         className="min-w-0 flex-1 rounded-lg border border-[var(--m2-rule)] bg-[var(--m2-paper)] px-3 py-1.5 text-xs text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-accent)] focus:outline-none"
                       />
-                      <button
-                        type="button"
+                      <Button
+                        variant="primary"
+                        size="sm"
                         disabled={wxBusy || !wxVerifyCode.trim()}
                         onClick={() => void submitWxVerifyCode()}
-                        className="shrink-0 cursor-pointer rounded-full bg-[var(--m2-accent)] px-3.5 py-1.5 text-xs font-semibold text-[var(--m2-accent-ink)] hover:bg-[var(--m2-accent-hover)] disabled:opacity-50"
+                        className="shrink-0"
                       >
                         提交
-                      </button>
+                      </Button>
                     </div>
                   ) : null}
 
@@ -604,14 +608,14 @@ export function MuseChannelsSection() {
 
             <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--m2-rule-subtle)] pt-3.5">
               {!wx?.bound ? (
-                <button
-                  type="button"
+                <Button
+                  variant="primary"
+                  size="sm"
                   disabled={wxBusy}
                   onClick={() => void startQrFlow(false)}
-                  className="cursor-pointer rounded-full bg-[var(--m2-accent)] px-4 py-1.5 text-xs font-semibold text-[var(--m2-accent-ink)] transition hover:bg-[var(--m2-accent-hover)] disabled:opacity-50"
                 >
                   {wxBusy ? "正在生成…" : "生成绑定二维码"}
-                </button>
+                </Button>
               ) : (
                 <>
                   <button
@@ -771,14 +775,14 @@ export function MuseChannelsSection() {
                               </span>
                             </div>
                             <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
+                              <Button
+                                variant="primary"
+                                size="sm"
                                 disabled={tgBusy}
                                 onClick={() => void handleTgAction({ action: "approve_pairing", code: p.code })}
-                                className="cursor-pointer rounded-full bg-[var(--m2-accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--m2-accent-ink)] hover:bg-[var(--m2-accent-hover)]"
                               >
                                 批准绑定
-                              </button>
+                              </Button>
                               <button
                                 type="button"
                                 disabled={tgBusy}
@@ -864,8 +868,9 @@ export function MuseChannelsSection() {
             </div>
 
             <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--m2-rule-subtle)] pt-3.5">
-              <button
-                type="button"
+              <Button
+                variant="primary"
+                size="sm"
                 disabled={tgBusy || (!tgToken.trim() && !tg?.configured)}
                 onClick={() =>
                   void handleTgAction(
@@ -878,10 +883,9 @@ export function MuseChannelsSection() {
                     true,
                   )
                 }
-                className="cursor-pointer rounded-full bg-[var(--m2-accent)] px-4 py-1.5 text-xs font-semibold text-[var(--m2-accent-ink)] transition hover:bg-[var(--m2-accent-hover)] disabled:opacity-50"
               >
                 {tgBusy ? "保存中…" : tg?.configured ? "更新配置" : "保存并启动"}
-              </button>
+              </Button>
 
               {tg?.configured ? (
                 <>

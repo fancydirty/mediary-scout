@@ -227,11 +227,57 @@ describe("distillModelsDevPayload (v2 3-tier priority)", () => {
     expect(Buffer.byteLength(JSON.stringify(distilled), "utf8")).toBeLessThanOrEqual(MODELS_CATALOG_MAX_BYTES);
   });
 
-  it("handles malformed upstream input gracefully", () => {
-    const catalog = distillModelsDevPayload(null, "2026-11-30T00:00:00.000Z");
-    expect(catalog.count).toBe(0);
-    expect(catalog.models).toEqual({});
-    expect(catalog.providerModels).toEqual({});
+  it("throws on malformed or empty 0-model upstream payloads so KV snapshots are never overwritten with empty data", async () => {
+    expect(() => distillModelsDevPayload(null, "2026-11-30T00:00:00.000Z")).toThrow(/invalid payload/i);
+    expect(() => distillModelsDevPayload({}, "2026-11-30T00:00:00.000Z")).toThrow(/0 eligible models/i);
+
+    const kv = fakeKv();
+    let nowMs = Date.parse("2026-11-30T00:00:00.000Z");
+    const validSample = {
+      deepseek: {
+        models: {
+          "deepseek-flash": {
+            id: "deepseek-flash",
+            name: "DeepSeek V4.1 Flash",
+            tool_call: true,
+            release_date: "2026-10-17",
+            limit: { context: 1048576, output: 393216 },
+          },
+        },
+      },
+    };
+
+    await runScheduledModelsRefresh({
+      kv,
+      now: () => nowMs,
+      originFetch: async () => new Response(JSON.stringify(validSample), { status: 200 }),
+    });
+    const healthySnapshot = kv.store.get(MODELS_CATALOG_KV_KEY);
+    expect(healthySnapshot).toBeTruthy();
+
+    // Cron receives HTTP 200 `{}` (0 models) -> MUST NOT overwrite KV snapshot!
+    nowMs += 25 * 60 * 60 * 1000;
+    await runScheduledModelsRefresh({
+      kv,
+      now: () => nowMs,
+      originFetch: async () => new Response(JSON.stringify({}), { status: 200 }),
+    });
+    expect(kv.store.get(MODELS_CATALOG_KV_KEY)).toBe(healthySnapshot);
+
+    // On-demand GET /models with stale KV + HTTP 200 `{}` upstream -> serves STALE healthy snapshot!
+    const staleRes = await handleTmdbProxy({
+      request: new Request("https://proxy.example/models"),
+      kv,
+      token: "unused",
+      now: () => nowMs,
+      originFetch: async () => new Response(JSON.stringify({}), { status: 200 }),
+    });
+    expect(staleRes.status).toBe(200);
+    expect(staleRes.headers.get("X-Cache")).toBe("STALE");
+    const staleJson = (await staleRes.json()) as { count: number; models: Record<string, unknown> };
+    expect(staleJson.count).toBe(1);
+    expect(staleJson.models["deepseek-flash"]).toBeDefined();
+    expect(kv.store.get(MODELS_CATALOG_KV_KEY)).toBe(healthySnapshot);
   });
 
   it("serves GET /models via KV cache, pre-warms via cron, and falls back to STALE on outage", async () => {

@@ -5,6 +5,7 @@ import { Check, ExternalLink, LoaderCircle } from "lucide-react";
 import { useRouter } from "../lib/use-router";
 import { connectQuarkAction, connectUcAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { Button } from "./ui/button";
 
 /** Per-brand copy and wiring for the 阿里云盘族 cookie fallback. The two brands
  *  speak one protocol and expose identical cookie key names, so the ONLY things
@@ -26,6 +27,9 @@ const BRANDS = {
   },
 } as const;
 
+const CODE_CHIP =
+  "rounded bg-[var(--m2-paper-3)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--m2-ink)]";
+
 /**
  * 手动 cookie 连接 —— 扫码登录的折叠回退。用户从网盘 web 请求头复制 Cookie
  * (需含 httpOnly 的 __pus,document.cookie 抓不全)粘贴进来。夸克与 UC 同族,
@@ -36,7 +40,7 @@ export function CloudFamilyCookieConnect({ brand }: { brand: keyof typeof BRANDS
   const router = useRouter();
   const [cookie, setCookie] = useState("");
   const [isPending, startTransition] = useTransition();
-  const [result, setResult] = useState<string | null>(null);
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   const handleConnect = () => {
     startTransition(async () => {
@@ -44,11 +48,11 @@ export function CloudFamilyCookieConnect({ brand }: { brand: keyof typeof BRANDS
       // 不 catch 就是未处理 rejection,界面上什么都不变(见 runAction 注释)。
       const r = await runAction(
         () => config.action(cookie),
-        (msg) => setResult(`❌ ${msg}`),
+        (msg) => setResult({ ok: false, text: `❌ ${msg}` }),
       );
       if (!r.ok) return;
       const res = r.value;
-      setResult(res.ok ? `✅ ${res.message}` : `❌ ${res.message}`);
+      setResult({ ok: res.ok, text: res.ok ? `✅ ${res.message}` : `❌ ${res.message}` });
       if (res.ok) {
         setCookie("");
         router.refresh();
@@ -57,36 +61,52 @@ export function CloudFamilyCookieConnect({ brand }: { brand: keyof typeof BRANDS
   };
 
   return (
-    <div className="push-form">
-      <p className="panel-note" style={{ marginBottom: 6 }}>
-        扫码登录失败时的手动回退：打开 <code>{config.site}</code> 登录后，在浏览器开发者工具的
-        Network 里点任意一个 <code>{config.apiHost}</code> 请求 → 复制其请求头里的完整 Cookie（需包含
-        <code> __pus</code> 与 <code>__uid</code>），粘贴到下面。
+    <div className="space-y-3">
+      <p className="text-xs leading-relaxed text-[var(--m2-ink-2)]">
+        扫码登录失败时的手动回退：打开 <code className={CODE_CHIP}>{config.site}</code>{" "}
+        登录后，在浏览器开发者工具的 Network 里点任意一个{" "}
+        <code className={CODE_CHIP}>{config.apiHost}</code> 请求 → 复制其请求头里的完整 Cookie（需包含{" "}
+        <code className={CODE_CHIP}>__pus</code> 与 <code className={CODE_CHIP}>__uid</code>），粘贴到下面。
       </p>
-      <p className="push-help" style={{ marginBottom: 12 }}>
+      <p className="text-xs text-[var(--m2-ink-3)]">
         {config.label}{" "}
-        <a href={config.homeUrl} target="_blank" rel="noopener noreferrer">
-          官网 <ExternalLink size={12} style={{ verticalAlign: "-1px" }} />
+        <a
+          href={config.homeUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-1 text-[var(--m2-accent-text)] underline underline-offset-4 hover:opacity-90"
+        >
+          官网 <ExternalLink size={12} aria-hidden />
         </a>
       </p>
       <textarea
-        className="setting-textarea"
+        className="m2-textarea font-mono text-xs"
         value={cookie}
         onChange={(event) => setCookie(event.target.value)}
         placeholder="把完整的 Cookie 粘到这里（形如 __pus=…; __uid=…; __kps=…）"
         aria-label={`${config.label} Cookie`}
         rows={4}
-        style={{ width: "100%", fontFamily: "monospace", fontSize: 12, resize: "vertical" }}
       />
-      <div className="setting-row" style={{ marginTop: 10 }}>
-        <button type="button" className="primary-button" onClick={handleConnect} disabled={isPending || !cookie.trim()}>
-          {isPending ? <LoaderCircle size={14} className="spin" aria-hidden /> : <Check size={14} aria-hidden />}
+      <div className="flex flex-wrap items-center gap-2.5">
+        <Button
+          type="button"
+          variant="primary"
+          size="sm"
+          className="h-9 px-4"
+          onClick={handleConnect}
+          disabled={isPending || !cookie.trim()}
+        >
+          {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Check size={14} aria-hidden />}
           连接{config.label}
-        </button>
+        </Button>
       </div>
       {result ? (
-        <p className="panel-note" style={{ marginTop: 10 }}>
-          {result}
+        <p
+          className={`text-xs leading-relaxed ${
+            result.ok ? "text-[var(--m2-accent-text)]" : "text-[var(--m2-danger)]"
+          }`}
+        >
+          {result.text}
         </p>
       ) : null}
     </div>

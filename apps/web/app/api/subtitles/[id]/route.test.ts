@@ -6,7 +6,11 @@ let currentAccountId = "acct_default";
 let demoMode = false;
 let agentTokenValid = false;
 let storedRecord: LocalSubtitle | null = null;
+const recordsById = new Map<string, LocalSubtitle>();
 let storedBytes: Buffer | null = null;
+let settingDelayMs = 0;
+let supportsAccountSettings = true;
+const accountSettings = new Map<string, string>();
 
 vi.mock("next/server", async () => {
   const actual = await vi.importActual<typeof import("next/server")>("next/server");
@@ -26,9 +30,30 @@ vi.mock("../../../../lib/agent-api/auth", () => ({
 
 vi.mock("../../../../lib/workflow-runtime", () => ({
   getCurrentAccountId: async () => currentAccountId,
-  getWorkflowRepository: () => ({
-    getLocalSubtitleById: async () => storedRecord,
-  }),
+  getWorkflowRepository: () => {
+    const base = {
+      getLocalSubtitleById: async ({ id }: { accountId: string; id: string }) =>
+        recordsById.has(id) ? (recordsById.get(id) ?? null) : storedRecord,
+    };
+    if (!supportsAccountSettings) {
+      return base;
+    }
+    return {
+      ...base,
+      getAccountSetting: async (acct: string, key: string) => {
+        if (settingDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, settingDelayMs));
+        }
+        return accountSettings.get(`${acct}::${key}`) ?? null;
+      },
+      setAccountSetting: async (acct: string, key: string, value: string) => {
+        if (settingDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, settingDelayMs));
+        }
+        accountSettings.set(`${acct}::${key}`, value);
+      },
+    };
+  },
 }));
 
 vi.mock("@media-track/workflow", async () => {
@@ -36,11 +61,22 @@ vi.mock("@media-track/workflow", async () => {
   return {
     ...actual,
     readLocalSubtitleFile: async () => storedBytes,
-    deleteLocalSubtitleFileAndRecord: async () => storedRecord,
+    deleteLocalSubtitleFileAndRecord: async ({ id }: { id: string }) => {
+      if (recordsById.has(id)) {
+        const deleted = recordsById.get(id) ?? null;
+        recordsById.delete(id);
+        return deleted;
+      }
+      const deleted = storedRecord;
+      if (storedRecord?.id === id) {
+        storedRecord = null;
+      }
+      return deleted;
+    },
   };
 });
 
-import { DELETE, GET } from "./route";
+import { DELETE, GET, PATCH } from "./route";
 
 const VALID_ID = "lsub_0123456789abcdef01234567";
 const LEGACY_GB18030_SRT = Buffer.from(
@@ -53,6 +89,10 @@ describe("GET / DELETE /api/subtitles/[id] (M1 + M5 hardened)", () => {
     currentAccountId = "acct_default";
     demoMode = false;
     agentTokenValid = false;
+    settingDelayMs = 0;
+    supportsAccountSettings = true;
+    recordsById.clear();
+    accountSettings.clear();
     storedRecord = {
       id: VALID_ID,
       accountId: "acct_default",
@@ -93,7 +133,13 @@ describe("GET / DELETE /api/subtitles/[id] (M1 + M5 hardened)", () => {
     expect(resAss.headers.get("content-type")).toBe("text/x-ssa; charset=utf-8");
     expect(resAss.headers.get("content-security-policy")).toBe("sandbox");
     const etag = resAss.headers.get("etag");
-    expect(etag).toBe('"deadbeef12345678-ass"');
+    expect(etag).toBe('"v2-deadbeef12345678-ass"');
+    // Legacy unversioned ETag must NOT get 304 (busts pre-fix cached responses)
+    const reqLegacy = new NextRequest(`http://localhost:3300/api/subtitles/${VALID_ID}?format=ass`, {
+      headers: { "if-none-match": '"deadbeef12345678-ass"' },
+    });
+    const resLegacy = await GET(reqLegacy, { params: Promise.resolve({ id: VALID_ID }) });
+    expect(resLegacy.status).toBe(200);
     const assText = await resAss.text();
     expect(assText).not.toContain("url(");
     expect(assText).toContain("星际穿越对白");
@@ -256,5 +302,297 @@ describe("GET / DELETE /api/subtitles/[id] (M1 + M5 hardened)", () => {
       { params: Promise.resolve({ id: VALID_ID }) },
     );
     expect(delRes.status).toBe(401);
+  });
+
+  it("PATCH persists cross-device default subtitle in account_settings, supports unsetting, enforces CSRF/demo/auth, and DELETE cleans up saved default", async () => {
+    storedRecord = {
+      ...storedRecord!,
+      mediaType: "tv",
+      tmdbId: 1399,
+      seasonNumber: 1,
+      episodeCode: "S01E02",
+    };
+    const settingKey = "acct_default::subtitle_defaults:tv:1399";
+    // Pre-seed another episode's default to prove surgical per-scope updates
+    accountSettings.set(settingKey, JSON.stringify({ "1:E01": "lsub_other0000000000000000" }));
+
+    const sameOriginHeaders = {
+      origin: "http://localhost:3300",
+      host: "localhost:3300",
+      "sec-fetch-site": "same-origin",
+      "content-type": "application/json",
+    };
+
+    // 1. CSRF rejected
+    const csrfRes = await PATCH(
+      new NextRequest(`http://localhost:3300/api/subtitles/${VALID_ID}`, {
+        method: "PATCH",
+        headers: {
+          origin: "https://evil.example",
+          host: "localhost:3300",
+          "sec-fetch-site": "cross-site",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ isDefault: true }),
+      }),
+      { params: Promise.resolve({ id: VALID_ID }) },
+    );
+    expect(csrfRes.status).toBe(403);
+
+    // 2. Demo mode rejected
+    demoMode = true;
+    const demoRes = await PATCH(
+      new NextRequest(`http://localhost:3300/api/subtitles/${VALID_ID}`, {
+        method: "PATCH",
+        headers: sameOriginHeaders,
+        body: JSON.stringify({ isDefault: true }),
+      }),
+      { params: Promise.resolve({ id: VALID_ID }) },
+    );
+    expect(demoRes.status).toBe(403);
+    demoMode = false;
+
+    // 3. Valid PATCH persists default for 1:E02 while preserving 1:E01
+    const patchRes = await PATCH(
+      new NextRequest(`http://localhost:3300/api/subtitles/${VALID_ID}`, {
+        method: "PATCH",
+        headers: sameOriginHeaders,
+        body: JSON.stringify({ isDefault: true }),
+      }),
+      { params: Promise.resolve({ id: VALID_ID }) },
+    );
+    expect(patchRes.status).toBe(200);
+    expect(await patchRes.json()).toEqual({ ok: true, id: VALID_ID, isDefault: true });
+    expect(JSON.parse(accountSettings.get(settingKey)!)).toEqual({
+      "1:E01": "lsub_other0000000000000000",
+      "1:E02": VALID_ID,
+    });
+
+    // 4. DELETE removes the deleted subtitle's default entry while keeping 1:E01 intact
+    const delRes = await DELETE(
+      new NextRequest(`http://localhost:3300/api/subtitles/${VALID_ID}`, {
+        method: "DELETE",
+        headers: sameOriginHeaders,
+      }),
+      { params: Promise.resolve({ id: VALID_ID }) },
+    );
+    expect(delRes.status).toBe(200);
+    expect(JSON.parse(accountSettings.get(settingKey)!)).toEqual({
+      "1:E01": "lsub_other0000000000000000",
+    });
+
+    // 5. PATCH { isDefault: false } unsets default cleanly (re-seed record after DELETE above)
+    storedRecord = {
+      id: VALID_ID,
+      accountId: "acct_default",
+      tmdbId: 1399,
+      mediaType: "tv",
+      seasonNumber: 1,
+      episodeCode: "S01E02",
+      fileName: "interstellar.chs.ass",
+      ext: "ass",
+      codec: "ass",
+      language: "chi",
+      title: "简中特效",
+      isForced: false,
+      isHearingImpaired: false,
+      sizeBytes: 120,
+      sha256: "deadbeef12345678",
+      storageKey: "acct_default/deadbeef.ass",
+      source: "assrt",
+      createdAt: "2026-11-30T00:00:00.000Z",
+    };
+    accountSettings.set(
+      settingKey,
+      JSON.stringify({ "1:E01": "lsub_other0000000000000000", "1:E02": VALID_ID }),
+    );
+    const unsetRes = await PATCH(
+      new NextRequest(`http://localhost:3300/api/subtitles/${VALID_ID}`, {
+        method: "PATCH",
+        headers: sameOriginHeaders,
+        body: JSON.stringify({ isDefault: false }),
+      }),
+      { params: Promise.resolve({ id: VALID_ID }) },
+    );
+    expect(unsetRes.status).toBe(200);
+    expect(await unsetRes.json()).toEqual({ ok: true, id: VALID_ID, isDefault: false });
+    expect(JSON.parse(accountSettings.get(settingKey)!)).toEqual({
+      "1:E01": "lsub_other0000000000000000",
+    });
+
+    // 6. Missing record returns 404
+    storedRecord = null;
+    const missingRes = await PATCH(
+      new NextRequest(`http://localhost:3300/api/subtitles/${VALID_ID}`, {
+        method: "PATCH",
+        headers: sameOriginHeaders,
+        body: JSON.stringify({ isDefault: true }),
+      }),
+      { params: Promise.resolve({ id: VALID_ID }) },
+    );
+    expect(missingRes.status).toBe(404);
+  });
+
+  it("serializes concurrent PATCH and DELETE writes to subtitle_defaults so sibling episodes never clobber each other", async () => {
+    const idEp1 = "lsub_111111111111111111111111";
+    const idEp2 = "lsub_222222222222222222222222";
+    const idEp3 = "lsub_333333333333333333333333";
+    const base = {
+      ...storedRecord!,
+      mediaType: "tv" as const,
+      tmdbId: 2468,
+      seasonNumber: 1,
+    };
+    recordsById.set(idEp1, { ...base, id: idEp1, episodeCode: "S01E01" });
+    recordsById.set(idEp2, { ...base, id: idEp2, episodeCode: "S01E02" });
+    recordsById.set(idEp3, { ...base, id: idEp3, episodeCode: "S01E03" });
+
+    const settingKey = "acct_default::subtitle_defaults:tv:2468";
+    accountSettings.set(settingKey, JSON.stringify({ "1:E03": idEp3 }));
+    settingDelayMs = 20;
+
+    const sameOriginHeaders = {
+      origin: "http://localhost:3300",
+      host: "localhost:3300",
+      "sec-fetch-site": "same-origin",
+      "content-type": "application/json",
+    };
+
+    // Fire two concurrent PATCHes (E01, E02) and one concurrent DELETE (E03) for the SAME show
+    const [res1, res2, res3] = await Promise.all([
+      PATCH(
+        new NextRequest(`http://localhost:3300/api/subtitles/${idEp1}`, {
+          method: "PATCH",
+          headers: sameOriginHeaders,
+          body: JSON.stringify({ isDefault: true }),
+        }),
+        { params: Promise.resolve({ id: idEp1 }) },
+      ),
+      PATCH(
+        new NextRequest(`http://localhost:3300/api/subtitles/${idEp2}`, {
+          method: "PATCH",
+          headers: sameOriginHeaders,
+          body: JSON.stringify({ isDefault: true }),
+        }),
+        { params: Promise.resolve({ id: idEp2 }) },
+      ),
+      DELETE(
+        new NextRequest(`http://localhost:3300/api/subtitles/${idEp3}`, {
+          method: "DELETE",
+          headers: sameOriginHeaders,
+        }),
+        { params: Promise.resolve({ id: idEp3 }) },
+      ),
+    ]);
+
+    expect(res1.status).toBe(200);
+    expect(res2.status).toBe(200);
+    expect(res3.status).toBe(200);
+    expect(JSON.parse(accountSettings.get(settingKey)!)).toEqual({
+      "1:E01": idEp1,
+      "1:E02": idEp2,
+    });
+  });
+
+  it("returns 501 when repository lacks account settings support, and rechecks existence inside lock so DELETE+PATCH never resurrects a deleted default", async () => {
+    const sameOriginHeaders = {
+      origin: "http://localhost:3300",
+      host: "localhost:3300",
+      "sec-fetch-site": "same-origin",
+      "content-type": "application/json",
+    };
+
+    supportsAccountSettings = false;
+    const unsupportedRes = await PATCH(
+      new NextRequest(`http://localhost:3300/api/subtitles/${VALID_ID}`, {
+        method: "PATCH",
+        headers: sameOriginHeaders,
+        body: JSON.stringify({ isDefault: true }),
+      }),
+      { params: Promise.resolve({ id: VALID_ID }) },
+    );
+    expect(unsupportedRes.status).toBe(501);
+    supportsAccountSettings = true;
+
+    const targetId = "lsub_999999999999999999999999";
+    const settingKey = "acct_default::subtitle_defaults:movie:157336";
+    recordsById.set(targetId, { ...storedRecord!, id: targetId });
+    storedRecord = null;
+    accountSettings.set(settingKey, JSON.stringify({ "1:": targetId }));
+    settingDelayMs = 25;
+
+    // Start PATCH first so it passes the outer existence check before DELETE removes the row,
+    // while DELETE acquires the lock first (PATCH waits for request.text()) or removes the row
+    // before PATCH's lock-internal recheck runs -> deleted default is NEVER resurrected.
+    const [patchRes, delRes] = await Promise.all([
+      PATCH(
+        new NextRequest(`http://localhost:3300/api/subtitles/${targetId}`, {
+          method: "PATCH",
+          headers: sameOriginHeaders,
+          body: JSON.stringify({ isDefault: true }),
+        }),
+        { params: Promise.resolve({ id: targetId }) },
+      ),
+      DELETE(
+        new NextRequest(`http://localhost:3300/api/subtitles/${targetId}`, {
+          method: "DELETE",
+          headers: sameOriginHeaders,
+        }),
+        { params: Promise.resolve({ id: targetId }) },
+      ),
+    ]);
+
+    expect(delRes.status).toBe(200);
+    expect([200, 404]).toContain(patchRes.status);
+    expect(JSON.parse(accountSettings.get(settingKey)!)).toEqual({});
+
+    // Also deterministically verify lock-internal recheck when row vanishes right after outer check:
+    const vanishId = "lsub_888888888888888888888888";
+    recordsById.set(vanishId, {
+      id: vanishId,
+      accountId: "acct_default",
+      tmdbId: 157336,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeCode: "",
+      fileName: "interstellar.chs.ass",
+      ext: "ass",
+      codec: "ass",
+      language: "chi",
+      title: "简中特效",
+      isForced: false,
+      isHearingImpaired: false,
+      sizeBytes: 120,
+      sha256: "deadbeef12345678",
+      storageKey: "acct_default/deadbeef.ass",
+      source: "assrt",
+      createdAt: "2026-11-30T00:00:00.000Z",
+    });
+    // Hold the lock with an overlapping DELETE on a sibling movie subtitle, delete vanishId mid-flight
+    const siblingId = "lsub_777777777777777777777777";
+    recordsById.set(siblingId, { ...recordsById.get(vanishId)!, id: siblingId });
+    accountSettings.set(settingKey, JSON.stringify({ "1:": siblingId }));
+    const holdDelete = DELETE(
+      new NextRequest(`http://localhost:3300/api/subtitles/${siblingId}`, {
+        method: "DELETE",
+        headers: sameOriginHeaders,
+      }),
+      { params: Promise.resolve({ id: siblingId }) },
+    );
+    const racingPatch = PATCH(
+      new NextRequest(`http://localhost:3300/api/subtitles/${vanishId}`, {
+        method: "PATCH",
+        headers: sameOriginHeaders,
+        body: JSON.stringify({ isDefault: true }),
+      }),
+      { params: Promise.resolve({ id: vanishId }) },
+    );
+    // Delete vanishId after PATCH enters the queue behind holdDelete
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    recordsById.delete(vanishId);
+    const [holdRes, raceRes] = await Promise.all([holdDelete, racingPatch]);
+    expect(holdRes.status).toBe(200);
+    expect(raceRes.status).toBe(404);
+    expect(JSON.parse(accountSettings.get(settingKey)!)).toEqual({});
   });
 });

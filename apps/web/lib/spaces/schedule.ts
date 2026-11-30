@@ -1,5 +1,24 @@
 import type { TrackedSeasonState } from "@media-track/workflow";
 
+export type SpaceQualityWatchMode = "any" | "high" | "medium";
+
+export interface SpaceScheduleSettings {
+  qualityPreference: SpaceQualityWatchMode;
+  dailySweepTimes: string[];
+  /** True when the account has a non-empty custom `selection_preference` (which overrides `quality_preference` in orchestrator). */
+  hasCustomSelectionPreference?: boolean;
+  /** Preview snippet of the active custom selection preference. */
+  customSelectionPreview?: string | null;
+  /** Persisted `tv:<tmdbId>` keys whose daily auto-chase patrol is paused without removing them from the library. */
+  pausedChaseKeys?: string[];
+}
+
+export function formatQualityWatchBadge(pref: SpaceQualityWatchMode): string {
+  if (pref === "high") return "4K 高清守候";
+  if (pref === "medium") return "1080p 守候";
+  return "不限画质（覆盖优先）";
+}
+
 export interface SpaceScheduleEvent {
   tmdbId: number;
   mediaType: "movie" | "tv" | "anime";

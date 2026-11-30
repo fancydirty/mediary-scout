@@ -5,6 +5,7 @@ import { useRouter } from "../lib/use-router";
 import { Check, LoaderCircle, Trash2 } from "lucide-react";
 import { saveTmdbApiKeyAction, clearTmdbApiKeyAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { Button } from "./ui/button";
 
 export function TmdbApiKeyForm({ apiKeySet }: { apiKeySet: boolean }) {
   const router = useRouter();
@@ -61,33 +62,31 @@ export function TmdbApiKeyForm({ apiKeySet }: { apiKeySet: boolean }) {
   };
 
   return (
-    <div className="push-form">
-      <div className="setting-row">
+    <div className="flex flex-col gap-2.5">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <input
           type="password"
-          className="setting-control"
+          className="m2-input flex-1"
           value={apiKey}
           onChange={(event) => setApiKey(event.target.value)}
           placeholder={hasKey ? "已设置(留空不改)" : "TMDB API Read Token（eyJhbGciOi…）"}
           aria-label="TMDB API Key"
           autoComplete="off"
         />
-        <button type="button" className="primary-button" onClick={handleSave} disabled={isPending}>
-          {isPending ? <LoaderCircle size={14} className="spin" aria-hidden /> : <Check size={14} aria-hidden />}
-          保存
-        </button>
-        {hasKey ? (
-          <button type="button" className="secondary-button" onClick={handleClear} disabled={isPending}>
-            <Trash2 size={14} aria-hidden />
-            清除
-          </button>
-        ) : null}
+        <div className="flex shrink-0 items-center gap-2">
+          <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={isPending}>
+            {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Check size={14} aria-hidden />}
+            保存
+          </Button>
+          {hasKey ? (
+            <Button type="button" variant="secondary" size="sm" onClick={handleClear} disabled={isPending}>
+              <Trash2 size={14} aria-hidden />
+              清除
+            </Button>
+          ) : null}
+        </div>
       </div>
-      {result ? (
-        <p className="panel-note" style={{ marginTop: 10 }}>
-          {result}
-        </p>
-      ) : null}
+      {result ? <p className="m-0 text-xs text-[var(--m2-ink-2)]">{result}</p> : null}
     </div>
   );
 }

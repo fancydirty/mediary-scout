@@ -46,3 +46,34 @@ export function parseReleaseNotes(markdown: string): ReleaseNote[] {
   }
   return notes;
 }
+
+/**
+ * Normalize legacy V1 engineering terminology and retired Settings paths inside historical
+ * GitHub release-note bullets before rendering in the Mediary 2.0 consumer Updates tab.
+ */
+export function humanizeReleaseNoteText(text: string): string {
+  return text
+    .replaceAll("设置 → 虚拟 Emby 服务端", "设置 → 播放与直连")
+    .replaceAll("设置 → 网盘连接", "设置 → 网盘")
+    .replaceAll("设置 → 获取偏好", "影伴 → 影伴档案")
+    .replaceAll(
+      "在「设置 → 巡检与通知」配置 Emby、Jellyfin、Plex 或自定义入库 Webhook",
+      "在「设置 → 播放与直连」配置外部媒体服务器自动刷新或自定义入库 Webhook",
+    )
+    .replaceAll("设置 → 巡检与通知", "设置 → 巡检与提醒")
+    .replaceAll("通过 CloudDrive2 / OpenList / rclone 挂载网盘时", "使用外部网盘挂载工具时")
+    .replaceAll("给 agent 留言后", "给影伴留言后")
+    .replaceAll("agent 的经验笔记", "找片经验笔记")
+    .replaceAll("导致 agent 误以为", "导致系统误以为")
+    .replace(/(?:内置)?零扫库虚拟\s*Emby\s*服务端/g, "内置零扫库私人影院直连服务")
+    .replace(/虚拟\s*Emby\s*设置卡片/g, "「播放与直连」设置卡片")
+    .replace(/虚拟\s*Emby\s*外挂字幕支持/g, "私人影院直连外挂字幕支持")
+    .replace(/虚拟\s*Emby(?:\s*服务端)?/g, "私人影院直连服务")
+    .replaceAll("无需另外部署 Emby、无需配置 STRM 或挂载网盘", "无需额外搭建媒体服务器或手动挂载网盘")
+    .replaceAll("无需配置 STRM", "无需手动配置挂载文件")
+    .replaceAll("走 302 直链播放", "支持高速直链播放")
+    .replaceAll("302 直链播放", "高速直链播放")
+    .replaceAll("302 直链", "高速直链")
+    .replaceAll("走 16 MiB 分片流式代理", "采用高速分片直连")
+    .replaceAll("16 MiB 分片流式代理", "高速分片直连");
+}

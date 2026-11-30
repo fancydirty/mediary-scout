@@ -2,6 +2,7 @@ import { connection, NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../../../lib/demo-mode";
 import { isAttentionItemId } from "../../../../../lib/settings-attention";
 import { dismissSettingsAttentionItem } from "../../../../../lib/settings-attention-server";
+import { isSameOriginMutation } from "../../../../../lib/subtitle-api-auth";
 import {
   requireAuthenticatedAccountId,
   UnauthenticatedAccountError,
@@ -13,6 +14,13 @@ const NO_STORE = { "Cache-Control": "no-store" } as const;
  *  can emit so this endpoint can't grow arbitrary account_settings keys. */
 export async function POST(request: NextRequest) {
   await connection();
+  if (!isSameOriginMutation(request)) {
+    return NextResponse.json({ error: "跨站写入请求已被拦截" }, { status: 403, headers: NO_STORE });
+  }
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("application/json")) {
+    return NextResponse.json({ error: "请求必须使用 JSON 格式" }, { status: 415, headers: NO_STORE });
+  }
   if (isDemoMode()) {
     return NextResponse.json({ error: "演示站只读" }, { status: 403, headers: NO_STORE });
   }

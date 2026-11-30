@@ -6,6 +6,14 @@
  * 只在**保存**时打这一次网络。设置页徽章每 8s 轮询一次，绝不能在那条路径上探活。
  */
 import { isPanSouSearchData } from "@media-track/workflow";
+import {
+  fetchPinnedLlmEndpoint,
+  getLlmPinnedFetchForTests,
+  hasOutboundHttpProxyEnv,
+  resolveAndValidateLlmEndpoint,
+  validateLlmEndpointUrl,
+  type LlmDnsLookup,
+} from "./llm-endpoint-guard";
 
 export type PanSouProbeFailure = "unreachable" | "not_pansou" | "http_error";
 
@@ -17,21 +25,74 @@ const PROBE_TIMEOUT_MS = 8000;
 
 export async function probePanSou(
   baseURL: string,
-  options: { fetchImpl?: typeof fetch } = {},
+  options: { fetchImpl?: typeof fetch; lookupImpl?: LlmDnsLookup } = {},
 ): Promise<PanSouProbeResult> {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  // trim 后再拼:首尾空白会拼出非法请求地址。
-  const url = `${baseURL.trim().replace(/\/+$/, "")}/api/search`;
-  try {
-    const response = await fetchImpl(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      // 探活用一个无意义关键词：命中与否不重要，响应形状才重要。
-      body: JSON.stringify({ kw: "__probe__", res: "all" }),
-      // 与仓库其余处一致(fetch-with-timeout.ts / remote-access-probe.ts):
-      // 用 AbortSignal.timeout 而不是手搓 controller + setTimeout。
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+  const trimmedBase = baseURL.trim();
+  const staticCheck = validateLlmEndpointUrl(trimmedBase);
+  if (!staticCheck.ok) {
+    return {
+      ok: false,
+      reason: "unreachable",
+      message: `${staticCheck.error}，未保存。`,
+    };
+  }
+  let pinned: { address: string; family: 4 | 6 } | null = null;
+  if (!options.fetchImpl || options.lookupImpl) {
+    const dnsCheck = await resolveAndValidateLlmEndpoint(trimmedBase, {
+      ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
     });
+    if (!dnsCheck.ok) {
+      return {
+        ok: false,
+        reason: "unreachable",
+        message: `${dnsCheck.error}，未保存。`,
+      };
+    }
+    pinned = dnsCheck.pinned;
+  }
+
+  // trim 后再拼:首尾空白会拼出非法请求地址。
+  const url = `${trimmedBase.replace(/\/+$/, "")}/api/search`;
+  const headers = { "Content-Type": "application/json" };
+  // 探活用一个无意义关键词：命中与否不重要，响应形状才重要。
+  const bodyStr = JSON.stringify({ kw: "__probe__", res: "all" });
+  // 与仓库其余处一致(fetch-with-timeout.ts / remote-access-probe.ts):
+  // 用 AbortSignal.timeout 而不是手搓 controller + setTimeout。
+  const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
+
+  try {
+    let response: Response;
+    if (options.fetchImpl) {
+      response = await options.fetchImpl(url, {
+        method: "POST",
+        headers,
+        body: bodyStr,
+        redirect: "error",
+        signal,
+      });
+    } else if (hasOutboundHttpProxyEnv() && !getLlmPinnedFetchForTests()) {
+      response = await fetch(url, {
+        method: "POST",
+        headers,
+        body: bodyStr,
+        redirect: "error",
+        signal,
+      });
+    } else {
+      response = await fetchPinnedLlmEndpoint(url, pinned!, {
+        method: "POST",
+        headers,
+        body: bodyStr,
+        signal,
+      });
+    }
+    if (response.status >= 300 && response.status < 400) {
+      return {
+        ok: false,
+        reason: "unreachable",
+        message: "禁止搜索源探活跟随重定向，未保存。",
+      };
+    }
     if (!response.ok) {
       return {
         ok: false,
@@ -83,7 +144,13 @@ function isPanSouShaped(payload: unknown): boolean {
  *  同一条规则并能被直接单测 —— 少了它,一个漏写 scheme 的地址会花 8s 探活然后
  *  拿到「连不上」这种含糊回复,而真正的问题是格式(Copilot 评审指出两侧不一致)。 */
 export function validatePanSouBaseUrlFormat(baseURL: string): { ok: true } | { ok: false; message: string } {
-  return /^https?:\/\//.test(baseURL.trim())
-    ? { ok: true }
-    : { ok: false, message: "地址需以 http:// 或 https:// 开头，未保存。" };
+  const trimmed = baseURL.trim();
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return { ok: false, message: "地址需以 http:// 或 https:// 开头，未保存。" };
+  }
+  const checked = validateLlmEndpointUrl(trimmed);
+  if (!checked.ok) {
+    return { ok: false, message: `${checked.error}，未保存。` };
+  }
+  return { ok: true };
 }

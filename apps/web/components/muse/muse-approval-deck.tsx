@@ -214,7 +214,7 @@ export function MuseApprovalDeck({
             key={item.toolCallId}
             className="overflow-hidden rounded-[18px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]/85"
           >
-            <div className="flex items-center justify-between gap-3 px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
               <div className="flex min-w-0 items-center gap-3">
                 {poster ? (
                   // eslint-disable-next-line @next/next/no-img-element
@@ -295,7 +295,7 @@ export function MuseApprovalDeck({
             aria-label="影伴操作确认卡片"
           >
             {/* Deck header */}
-            <div className="flex items-center justify-between gap-2 border-b border-[var(--m2-rule-subtle)] px-5 py-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--m2-rule-subtle)] px-4 py-3 sm:px-5 sm:py-3.5">
               <span className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--m2-ink)]">
                 <ShieldCheck size={14} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
                 请确认执行
@@ -333,7 +333,7 @@ export function MuseApprovalDeck({
             </div>
 
             {/* Body */}
-            <div className="grid grid-cols-[54px_minmax(0,1fr)] items-start gap-4 px-5 py-4">
+            <div className="grid grid-cols-[54px_minmax(0,1fr)] items-start gap-3.5 px-4 py-4 sm:gap-4 sm:px-5">
               {poster ? (
                 // eslint-disable-next-line @next/next/no-img-element
                 <img
@@ -397,8 +397,8 @@ export function MuseApprovalDeck({
 
                 {/* Inline target drive picker when user has multiple active cloud drives */}
                 {meta.canPickDrive && activeDrives.length > 1 ? (
-                  <div className="mt-2.5 flex items-center gap-2 text-xs">
-                    <span className="inline-flex items-center gap-1 text-[var(--m2-ink-3)]">
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
+                    <span className="inline-flex shrink-0 items-center gap-1 text-[var(--m2-ink-3)]">
                       <HardDrive size={12} aria-hidden="true" />
                       存入网盘
                     </span>
@@ -411,7 +411,7 @@ export function MuseApprovalDeck({
                           [currentPending.approvalId]: e.target.value,
                         }))
                       }
-                      className="h-7 min-w-0 flex-1 rounded-[8px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] px-2 text-xs text-[var(--m2-ink)] focus:border-[var(--m2-rule-strong)] focus:outline-none sm:flex-initial"
+                      className="h-7 min-w-0 max-w-full flex-1 rounded-[8px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] px-2 text-xs text-[var(--m2-ink)] focus:border-[var(--m2-rule-strong)] focus:outline-none sm:flex-initial"
                     >
                       <option value="">默认主网盘</option>
                       {activeDrives.map((d) => (
@@ -426,7 +426,7 @@ export function MuseApprovalDeck({
             </div>
 
             {/* Footer actions — balanced thumb-friendly pills on 390px mobile */}
-            <div className="flex flex-col gap-2.5 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-col gap-2.5 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5">
               <span className="text-xs text-[var(--m2-ink-3)]">未经你确认不会改动网盘与队列</span>
               <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:items-center">
                 <Button

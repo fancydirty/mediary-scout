@@ -15,7 +15,7 @@ import {
 import {
   SpaceRecipeSchema,
   deriveRuleSummary,
-  tuneSpaceRecipeFromInstruction,
+  tuneSpaceRecipeWithMatchInfo,
   type SpaceRecipe,
 } from "./recipe";
 
@@ -23,7 +23,14 @@ export interface TuneSpaceDocumentInput {
   slug: string;
   baseDoc: SpaceDocumentV2;
   instruction: string;
-  librarySamples: Array<{ title: string; year: number; type: "movie" | "tv" | "anime"; overview?: string }>;
+  librarySamples: Array<{
+    title: string;
+    year: number;
+    type: "movie" | "tv" | "anime";
+    overview?: string;
+    genres?: string[];
+    runtimeMinutes?: number | null;
+  }>;
   runtimeStats?: Record<string, number> | undefined;
   model?: LanguageModel | null | undefined;
 }
@@ -36,9 +43,12 @@ export interface TuneSpaceDocumentResult {
    * Honest provenance:
    * - `"llm"`: both query rules AND `@json-render` Spec were genuinely composed/patched by LLM
    * - `"partial"`: LLM updated query rules, while Spec layout fell back to deterministic builder
-   * - `"fallback"`: offline / Demo / deterministic rule engine
+   * - `"fallback"`: offline / Demo / deterministic rule engine matched concrete rule(s)
+   * - `"unchanged"`: LLM failed/unavailable AND zero deterministic rules matched — baseDoc preserved untouched!
    */
-  source: "llm" | "partial" | "fallback";
+  source: "llm" | "partial" | "fallback" | "unchanged";
+  unchanged?: boolean | undefined;
+  message?: string | undefined;
 }
 
 function buildSpaceComposerSystemPrompt(): string {
@@ -130,7 +140,15 @@ async function tuneQueryRulesWithLlm(
     librarySamples.length > 0
       ? librarySamples
           .slice(0, 14)
-          .map((e) => `- ${e.title} (${e.year}, ${e.type}): ${(e.overview ?? "").slice(0, 50)}`)
+          .map((e) => {
+            const extras = [
+              e.genres?.length ? `题材:${e.genres.slice(0, 3).join("/")}` : "",
+              e.runtimeMinutes ? `${e.runtimeMinutes}分钟` : "",
+            ]
+              .filter(Boolean)
+              .join(", ");
+            return `- ${e.title} (${e.year}, ${e.type}${extras ? `, ${extras}` : ""}): ${(e.overview ?? "").slice(0, 50)}`;
+          })
           .join("\n")
       : "（片库当前为空）";
 
@@ -141,7 +159,7 @@ async function tuneQueryRulesWithLlm(
       system: [
         "你是巡影（Mediary）动态空间的筛选规则解析器。",
         "根据用户的一句话指令，更新片单的实时查询规则，只输出一个严格 JSON 对象（不要 Markdown 围栏）：",
-        '{"layout":"screening"|"shelf","headline":"短标题","note":"一句自然中文策展说明","filters":{"mediaTypes":["movie"],"onlyUnwatched":true,"onlyComplete":false,"onlyAiring":false,"onlyPartial":false,"onlyReserved":false,"onlyInProgress":false,"minYear":2010,"maxYear":2026,"keywords":["科幻"],"excludeKeywords":["恐怖"],"sortBy":"default"|"year_desc"|"year_asc"|"unwatched_first"|"missing_desc"}}',
+        '{"layout":"screening"|"shelf","headline":"短标题","note":"一句自然中文策展说明","filters":{"mediaTypes":["movie"],"onlyUnwatched":true,"onlyComplete":false,"onlyAiring":false,"onlyPartial":false,"onlyReserved":false,"onlyInProgress":false,"minYear":2010,"maxYear":2026,"mood":"all"|"relax"|"thrill"|"scifi"|"warm","maxRuntimeMinutes":130,"keywords":["科幻"],"excludeKeywords":["恐怖"],"sortBy":"default"|"year_desc"|"year_asc"|"unwatched_first"|"missing_desc"}}',
         "只保留用户需要启用的筛选字段；若用户说「清除/不限某条件」，直接省略对应字段。严禁输出工程黑话。",
       ].join("\n"),
       prompt: [
@@ -258,7 +276,10 @@ async function composeSpecWithLlm(
 export async function tuneSpaceDocumentWithLlm(
   input: TuneSpaceDocumentInput,
 ): Promise<TuneSpaceDocumentResult> {
-  const deterministicQuery = tuneSpaceRecipeFromInstruction(input.baseDoc.query, input.instruction);
+  const deterministic = tuneSpaceRecipeWithMatchInfo(input.baseDoc.query, input.instruction);
+  const hasDeterministicLayoutHint = /追更栏|追更日历|播出排期|片源巡检|网盘状态|异常监控|双栏|并排|分栏/.test(
+    input.instruction,
+  );
 
   if (input.model) {
     const llmQuery = await tuneQueryRulesWithLlm(
@@ -267,7 +288,7 @@ export async function tuneSpaceDocumentWithLlm(
       input.librarySamples,
       input.model,
     );
-    const effectiveQuery = llmQuery ?? deterministicQuery;
+    const effectiveQuery = llmQuery ?? deterministic.recipe;
     const composedSpec = await composeSpecWithLlm(
       input.baseDoc.spec,
       input.instruction,
@@ -294,10 +315,26 @@ export async function tuneSpaceDocumentWithLlm(
     }
   }
 
-  const fallbackSpec = buildDeterministicSpecFromInstruction(deterministicQuery, input.instruction, input.slug);
+  // Honest fallback guard: when LLM failed/unavailable AND ZERO deterministic rules matched,
+  // NEVER clobber the user's existing custom Spec or claim "已按你的偏好调整"!
+  if (!deterministic.matched && !hasDeterministicLayoutHint) {
+    return {
+      doc: input.baseDoc,
+      recipe: input.baseDoc.query,
+      source: "unchanged",
+      unchanged: true,
+      message: "未能识别有效调整条件，已保留当前空间",
+    };
+  }
+
+  const fallbackSpec = buildDeterministicSpecFromInstruction(
+    deterministic.recipe,
+    input.instruction,
+    input.slug,
+  );
   return {
-    doc: { version: 2, query: deterministicQuery, spec: fallbackSpec },
-    recipe: deterministicQuery,
+    doc: { version: 2, query: deterministic.recipe, spec: fallbackSpec },
+    recipe: deterministic.recipe,
     source: "fallback",
   };
 }
@@ -360,7 +397,7 @@ export async function tuneSpaceRecipeWithLlm(input: {
   instruction: string;
   librarySamples: TuneSpaceDocumentInput["librarySamples"];
   model?: LanguageModel | null;
-}): Promise<{ recipe: SpaceRecipe; source: "llm" | "partial" | "fallback" }> {
+}): Promise<{ recipe: SpaceRecipe; source: "llm" | "partial" | "fallback" | "unchanged" }> {
   const res = await tuneSpaceDocumentWithLlm({
     slug: "tonight",
     baseDoc: {

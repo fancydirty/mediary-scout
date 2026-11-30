@@ -31,6 +31,7 @@ import {
   detectLlmProviderPreset,
   type LlmProviderPreset,
 } from "../lib/llm-providers";
+import { Button } from "./ui/button";
 
 interface ProbeResponse {
   verdict?: { status: string; summary: string };
@@ -196,20 +197,6 @@ export function LlmConfigForm({
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [comboOpen]);
-
-  // Keep selected provider pill visible inside the horizontal strip on mobile without scrolling the page
-  useEffect(() => {
-    const activeBtn = document.getElementById(`llm-provider-pill-${selectedProviderId}`);
-    const strip = activeBtn?.parentElement;
-    if (!activeBtn || !strip || strip.scrollWidth <= strip.clientWidth) return;
-    const stripRect = strip.getBoundingClientRect();
-    const buttonRect = activeBtn.getBoundingClientRect();
-    const targetLeft = Math.max(
-      0,
-      strip.scrollLeft + buttonRect.left - stripRect.left - (strip.clientWidth - buttonRect.width) / 2,
-    );
-    strip.scrollTo({ left: targetLeft, behavior: "auto" });
-  }, [selectedProviderId]);
 
   const activePreset = useMemo(
     () => LLM_PROVIDER_PRESETS.find((p) => p.id === selectedProviderId) ?? LLM_PROVIDER_PRESETS[0]!,
@@ -447,9 +434,9 @@ export function LlmConfigForm({
     listboxVisible && filteredOptions[highlightIdx] ? `llm-model-opt-${highlightIdx}` : undefined;
 
   return (
-    <div className="push-form">
+    <div className="flex min-w-0 flex-col gap-4">
       {/* Multi-Provider Selector Strip (14 presets covering CN + Global + Native Anthropic + Local Ollama + Custom) */}
-      <div className="mb-3">
+      <div className="min-w-0">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-medium text-[var(--m2-ink-2)]">
             选择模型厂商（自动匹配协议、接口地址与新一代推荐模型）
@@ -467,7 +454,7 @@ export function LlmConfigForm({
           ) : null}
         </div>
         <div
-          className="flex flex-nowrap gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:flex-wrap sm:overflow-visible sm:pb-0"
+          className="flex min-w-0 max-w-full flex-wrap gap-1.5"
           role="group"
           aria-label="模型厂商预设"
         >
@@ -500,10 +487,10 @@ export function LlmConfigForm({
       </div>
 
       {/* API Key Field with Visibility Toggle, Masked Fingerprint & Clear Action */}
-      <div className="push-field">
-        <div className="mb-1 flex items-center justify-between gap-2">
-          <label className="push-label !mb-0">API Key</label>
-          <div className="flex items-center gap-2 text-[11px]">
+      <div className="flex min-w-0 flex-col gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label className="m2-field-label !mb-0">API Key</label>
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
             {savedKeyReusable ? (
               <>
                 <span className="m2-tabular text-[var(--m2-ink-3)]">
@@ -541,7 +528,7 @@ export function LlmConfigForm({
           <input
             ref={apiKeyInputRef}
             type={showApiKey ? "text" : "password"}
-            className="setting-control w-full !pr-10"
+            className="m2-input pr-10"
             value={apiKey}
             onChange={(event) => {
               probeGenRef.current += 1;
@@ -565,9 +552,9 @@ export function LlmConfigForm({
       </div>
 
       {/* Searchable Model Combobox + Live `/models` Discovery Button */}
-      <div className="push-field" ref={comboboxWrapRef}>
-        <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
-          <label className="push-label !mb-0">模型名称（Model ID）</label>
+      <div className="flex min-w-0 flex-col gap-1.5" ref={comboboxWrapRef}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label className="m2-field-label !mb-0">模型名称（Model ID）</label>
           <button
             type="button"
             disabled={discovering || !baseURL.trim()}
@@ -592,7 +579,7 @@ export function LlmConfigForm({
             aria-activedescendant={activeOptionId}
             aria-autocomplete="list"
             aria-label="LLM Model ID"
-            className="setting-control w-full !pr-10"
+            className="m2-input pr-10"
             value={modelId}
             onFocus={() => {
               setModelFilter("");
@@ -660,92 +647,114 @@ export function LlmConfigForm({
                   role="option"
                   aria-disabled="true"
                   aria-selected={false}
-                  className="px-3 py-2.5 text-xs leading-relaxed text-[var(--m2-ink-3)]"
+                  className="flex flex-col gap-2 px-3 py-2.5 text-xs leading-relaxed text-[var(--m2-ink-3)]"
                 >
-                  {allModelOptions.length === 0
-                    ? "当前厂商暂无本地预设列表。请点击上方「拉取服务商模型列表」，或直接手动输入 Model ID。"
-                    : "没有找到匹配的预设模型，可修改关键词，或直接使用当前输入的自定义 Model ID。"}
+                  <span>
+                    {allModelOptions.length === 0
+                      ? "当前厂商暂无本地预设列表。填好下方接口地址后点击「拉取服务商模型列表」，或直接手动输入 Model ID。"
+                      : "没有找到匹配的预设模型，可修改关键词，或直接使用当前输入的自定义 Model ID。"}
+                  </span>
+                  {allModelOptions.length === 0 && baseURL.trim() ? (
+                    <div>
+                      <button
+                        type="button"
+                        disabled={discovering}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          void handleDiscoverModels();
+                        }}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--m2-accent-ring)] bg-[var(--m2-accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--m2-accent-text)] transition hover:border-[var(--m2-accent)] disabled:opacity-50"
+                      >
+                        {discovering ? (
+                          <LoaderCircle size={11} className="animate-spin" aria-hidden="true" />
+                        ) : (
+                          <RefreshCw size={11} aria-hidden="true" />
+                        )}
+                        立即拉取该服务商模型列表
+                      </button>
+                    </div>
+                  ) : null}
                 </li>
               ) : (
-              filteredOptions.map((opt, idx) => {
-                const ctxBadge = opt.meta ? formatContextCompact(opt.meta.context) : null;
-                const costBadge = opt.meta ? formatCostCompact(opt.meta.cost) : null;
-                const selected = modelId.trim() === opt.id;
-                const highlighted = idx === highlightIdx;
-                return (
-                  <li
-                    key={opt.id}
-                    id={`llm-model-opt-${idx}`}
-                    role="option"
-                    aria-selected={selected}
-                    onMouseEnter={() => setHighlightIdx(idx)}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      probeGenRef.current += 1;
-                      setModelId(opt.id);
-                      setModelFilter("");
-                      setComboOpen(false);
-                      setProbeFeedback(null);
-                    }}
-                    className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs transition ${
-                      highlighted
-                        ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
-                        : "text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-2)]"
-                    }`}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate font-medium text-[var(--m2-ink)]">{opt.id}</span>
-                        {opt.source === "discovered" ? (
-                          <span className="shrink-0 rounded-full bg-[var(--m2-accent-soft)] px-1.5 py-[1px] text-[10px] text-[var(--m2-accent-text)]">
-                            实时拉取
+                filteredOptions.map((opt, idx) => {
+                  const ctxBadge = opt.meta ? formatContextCompact(opt.meta.context) : null;
+                  const costBadge = opt.meta ? formatCostCompact(opt.meta.cost) : null;
+                  const selected = modelId.trim() === opt.id;
+                  const highlighted = idx === highlightIdx;
+                  return (
+                    <li
+                      key={opt.id}
+                      id={`llm-model-opt-${idx}`}
+                      role="option"
+                      aria-selected={selected}
+                      onMouseEnter={() => setHighlightIdx(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        probeGenRef.current += 1;
+                        setModelId(opt.id);
+                        setModelFilter("");
+                        setComboOpen(false);
+                        setProbeFeedback(null);
+                      }}
+                      className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs transition ${
+                        highlighted
+                          ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
+                          : "text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-2)]"
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate font-medium text-[var(--m2-ink)]">{opt.id}</span>
+                          {opt.source === "discovered" ? (
+                            <span className="shrink-0 rounded-full bg-[var(--m2-accent-soft)] px-1.5 py-[1px] text-[10px] text-[var(--m2-accent-text)]">
+                              实时拉取
+                            </span>
+                          ) : null}
+                        </div>
+                        {opt.name !== opt.id ? (
+                          <div className="truncate text-[11px] text-[var(--m2-ink-3)]">{opt.name}</div>
+                        ) : null}
+                      </div>
+                      <div className="m2-tabular flex shrink-0 items-center gap-1.5 text-[10px] text-[var(--m2-ink-3)]">
+                        {ctxBadge ? (
+                          <span className="rounded bg-[var(--m2-paper-2)] px-1.5 py-0.5">{ctxBadge}</span>
+                        ) : null}
+                        {costBadge ? (
+                          <span className="rounded bg-[var(--m2-paper-2)] px-1.5 py-0.5">{costBadge}</span>
+                        ) : null}
+                        {opt.meta?.toolCall ? (
+                          <span className="rounded bg-[var(--m2-ok-soft)] px-1.5 py-0.5 text-[var(--m2-ok)]">
+                            工具 ✓
                           </span>
                         ) : null}
                       </div>
-                      {opt.name !== opt.id ? (
-                        <div className="truncate text-[11px] text-[var(--m2-ink-3)]">{opt.name}</div>
-                      ) : null}
-                    </div>
-                    <div className="m2-tabular flex shrink-0 items-center gap-1.5 text-[10px] text-[var(--m2-ink-3)]">
-                      {ctxBadge ? (
-                        <span className="rounded bg-[var(--m2-paper-2)] px-1.5 py-0.5">{ctxBadge}</span>
-                      ) : null}
-                      {costBadge ? (
-                        <span className="rounded bg-[var(--m2-paper-2)] px-1.5 py-0.5">{costBadge}</span>
-                      ) : null}
-                      {opt.meta?.toolCall ? (
-                        <span className="rounded bg-[var(--m2-ok-soft)] px-1.5 py-0.5 text-[var(--m2-ok)]">
-                          工具 ✓
-                        </span>
-                      ) : null}
-                    </div>
-                  </li>
-                );
-              })
+                    </li>
+                  );
+                })
               )}
             </ul>
           ) : null}
         </div>
-        {discoverError ? <p className="mt-1.5 text-xs text-[var(--m2-warn)]">{discoverError}</p> : null}
+        {discoverError ? <p className="mt-1 text-xs text-[var(--m2-warn)]">{discoverError}</p> : null}
       </div>
 
       {/* Collapsible Base URL for known providers (expanded automatically for Ollama / Custom / custom relay) */}
-      <div className="push-field">
+      <div className="flex min-w-0 flex-col gap-1.5">
         {!showBaseUrlInput && activePreset.baseURL ? (
           <button
             type="button"
             onClick={() => setShowBaseUrlInput(true)}
-            className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--m2-ink-3)] hover:text-[var(--m2-ink-2)]"
+            className="inline-flex cursor-pointer items-center gap-1.5 text-left text-xs text-[var(--m2-ink-3)] hover:text-[var(--m2-ink-2)]"
           >
-            <ChevronRight size={13} aria-hidden="true" />
-            <span>接口地址：{baseURL || activePreset.baseURL}（默认官方 · 点此自定义中转）</span>
+            <ChevronRight size={13} className="shrink-0" aria-hidden="true" />
+            <span className="break-all">接口地址：{baseURL || activePreset.baseURL}（默认官方 · 点此自定义中转）</span>
           </button>
         ) : (
           <div className="flex w-full flex-col gap-1.5">
-            <label className="push-label">接口地址（Base URL）</label>
+            <label className="m2-field-label !mb-0">接口地址（Base URL）</label>
             <input
               type="text"
-              className="setting-control w-full"
+              className="m2-input"
               value={baseURL}
               onChange={(event) => {
                 const val = event.target.value;
@@ -803,25 +812,26 @@ export function LlmConfigForm({
       ) : null}
 
       {/* Single Merged Probe + Save Bar */}
-      <div className="service-actions">
-        <button type="button" className="primary-button" onClick={handleSave} disabled={isPending}>
-          {isPending ? <LoaderCircle size={14} className="spin" aria-hidden /> : <Check size={14} aria-hidden />}
+      <div className="flex flex-wrap items-center gap-2.5 pt-1">
+        <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={isPending}>
+          {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Check size={14} aria-hidden />}
           保存
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
-          className="ghost-button"
+          variant="ghost"
+          size="sm"
           onClick={() => void handleProbe()}
           disabled={probing || isPending || !canProbe}
           title="使用当前配置发送一次真实工具调用探针，验证连通性与函数调用能力"
         >
-          {probing ? <LoaderCircle size={13} className="spin" aria-hidden /> : <Zap size={13} aria-hidden />}
+          {probing ? <LoaderCircle size={13} className="animate-spin" aria-hidden /> : <Zap size={13} aria-hidden />}
           实测连通与工具能力
-        </button>
+        </Button>
         {isDirty && !result ? (
           <span className="text-[11px] text-[var(--m2-warn)]">有未保存更改</span>
         ) : null}
-        {result ? <span className="panel-note">{result}</span> : null}
+        {result ? <span className="text-xs text-[var(--m2-ink-2)]">{result}</span> : null}
       </div>
     </div>
   );

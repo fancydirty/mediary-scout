@@ -1,6 +1,7 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   DEFAULT_ACCOUNT_ID,
+  PLAYBACK_RESUME_MIN_SECONDS,
   PLAYBACK_TICKS_PER_SECOND,
   computeResumeFloorSeconds,
   hasReachedWatchedThreshold,
@@ -276,11 +277,22 @@ export async function POST(request: NextRequest) {
   const reachedEnd =
     event === "ended" || hasReachedWatchedThreshold(normalizedPositionSeconds, effectiveDurationSeconds);
 
-  // Sticky `played`: rewatching an already-finished item preserves `played: true` unless explicitly toggled false
+  const isRewatchActiveEvent = event === "timeupdate" || event === "pause" || event === "seek";
+  const isMeaningfulRewatch =
+    Boolean(existing?.played) &&
+    parsed.data.played === undefined &&
+    isRewatchActiveEvent &&
+    !reachedEnd &&
+    normalizedPositionSeconds >= PLAYBACK_RESUME_MIN_SECONDS;
+
+  // Sticky `played`: protect startup noise (< PLAYBACK_RESUME_MIN_SECONDS) and non-active
+  // close events, while letting an active rewatch at a meaningful position resume tracking.
   const played =
     parsed.data.played !== undefined
       ? parsed.data.played
-      : Boolean(existing?.played || reachedEnd);
+      : isMeaningfulRewatch
+        ? false
+        : Boolean(existing?.played || reachedEnd);
 
   const floorSeconds = computeResumeFloorSeconds(effectiveDurationSeconds);
   const existingPosTicks = existing?.positionTicks ?? 0;
@@ -288,6 +300,8 @@ export async function POST(request: NextRequest) {
 
   if (played) {
     storedPositionTicks = 0;
+  } else if (isMeaningfulRewatch) {
+    storedPositionTicks = incomingPositionTicks;
   } else if (
     parsed.data.played === undefined &&
     event !== "seek" &&

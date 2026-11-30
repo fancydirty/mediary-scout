@@ -2,9 +2,9 @@
 
 export const SETTINGS_TABS = [
   { id: "drives", label: "网盘" },
-  { id: "services", label: "资源与服务" },
-  { id: "preferences", label: "获取偏好" },
-  { id: "patrol", label: "巡检与通知" },
+  { id: "playback", label: "播放与直连" },
+  { id: "services", label: "AI 与服务" },
+  { id: "patrol", label: "巡检与提醒" },
   { id: "update", label: "更新" },
   { id: "account", label: "账号" },
   { id: "remote", label: "远程访问" },

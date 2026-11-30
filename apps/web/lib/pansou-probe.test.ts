@@ -157,3 +157,53 @@ describe("probePanSou zero-hit response shape", () => {
     }
   });
 });
+
+describe("probePanSou SSRF & redirect protection", () => {
+  it("blocks cloud metadata hosts in validatePanSouBaseUrlFormat and probePanSou without fetching", async () => {
+    for (const badUrl of [
+      "http://169.254.169.254",
+      "http://100.100.100.200",
+      "http://metadata.google.internal",
+      "http://[fe80::1]",
+      "http://[fd00:ec2::254]",
+      "http://169.254.169.254.nip.io",
+    ]) {
+      expect(validatePanSouBaseUrlFormat(badUrl), badUrl).toMatchObject({ ok: false });
+      let called = false;
+      const res = await probePanSou(badUrl, {
+        fetchImpl: (async () => {
+          called = true;
+          return new Response("{}", { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+      expect(res, badUrl).toMatchObject({ ok: false, reason: "unreachable" });
+      expect(called, badUrl).toBe(false);
+    }
+  });
+
+  it("enforces redirect: error, rejects 307 redirects, and rejects DNS rebinding to metadata", async () => {
+    let seenRedirect: RequestRedirect | undefined;
+    const redir = await probePanSou("https://pansou-redirect.example", {
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        seenRedirect = init?.redirect;
+        return new Response("", {
+          status: 307,
+          headers: { location: "http://169.254.169.254/latest/meta-data/" },
+        });
+      }) as unknown as typeof fetch,
+    });
+    expect(seenRedirect).toBe("error");
+    expect(redir).toMatchObject({ ok: false, reason: "unreachable" });
+
+    let called = false;
+    const rebind = await probePanSou("https://rebind.evil.test", {
+      lookupImpl: async () => [{ address: "100.100.100.200", family: 4 }],
+      fetchImpl: (async () => {
+        called = true;
+        return new Response("{}", { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    expect(rebind).toMatchObject({ ok: false, reason: "unreachable" });
+    expect(called).toBe(false);
+  });
+});

@@ -1,24 +1,36 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
+vi.mock("next/server", async () => {
+  const actual = await vi.importActual<typeof import("next/server")>("next/server");
+  return { ...actual, connection: vi.fn(async () => undefined) };
+});
+
 vi.mock("../../../../lib/demo-mode", () => ({ isDemoMode: vi.fn(() => false) }));
 
 const retryFailedWorkflowRun = vi.fn();
 const getWorkflowRunSnapshot = vi.fn();
+const getCurrentAccountId = vi.fn(async () => "acct_default");
 
 vi.mock("../../../../lib/workflow-runtime", () => ({
-  getCurrentAccountId: vi.fn(async () => "acct_default"),
+  getCurrentAccountId: () => getCurrentAccountId(),
   getWorkflowRepository: vi.fn(() => ({ retryFailedWorkflowRun, getWorkflowRunSnapshot })),
 }));
 
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { POST } from "./route";
 
-function post(body: unknown) {
+function post(body: unknown, headers?: Record<string, string>) {
   return POST(
     new NextRequest("http://localhost/api/activity/retry", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        host: "localhost",
+        origin: "http://localhost",
+        "sec-fetch-site": "same-origin",
+        "content-type": "application/json",
+        ...headers,
+      },
       body: JSON.stringify(body),
     }),
   );
@@ -28,6 +40,7 @@ describe("POST /api/activity/retry", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(isDemoMode).mockReturnValue(false);
+    getCurrentAccountId.mockResolvedValue("acct_default");
   });
 
   it("returns the retried result without a reason (and does not re-read the run)", async () => {
@@ -101,6 +114,23 @@ describe("POST /api/activity/retry", () => {
     const res = await post({ runId: "r1" });
 
     expect(res.status).toBe(403);
+    expect(retryFailedWorkflowRun).not.toHaveBeenCalled();
+  });
+
+  it("rejects cross-origin requests with 403, non-JSON content-type with 415, and unauthenticated callers with 401", async () => {
+    const csrfRes = await post(
+      { runId: "r1" },
+      { origin: "https://evil.example", "sec-fetch-site": "cross-site" },
+    );
+    expect(csrfRes.status).toBe(403);
+
+    const badTypeRes = await post({ runId: "r1" }, { "content-type": "text/plain" });
+    expect(badTypeRes.status).toBe(415);
+
+    getCurrentAccountId.mockResolvedValue("acct_unauthenticated");
+    const unauthRes = await post({ runId: "r1" });
+    expect(unauthRes.status).toBe(401);
+
     expect(retryFailedWorkflowRun).not.toHaveBeenCalled();
   });
 });

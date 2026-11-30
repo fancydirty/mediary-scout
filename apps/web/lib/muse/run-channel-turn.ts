@@ -52,11 +52,145 @@ import {
 import { loadMuseBrainDocs } from "./brain-files";
 import { extractPlainTextFromPartsJson, maybeCompactMuseThread } from "./compaction";
 import { executeMuseAction } from "./execute-action";
-import { buildMuseSystemPrompt, createMuseTools } from "./muse-tools";
+import { buildMuseSystemPrompt, createMuseTools, loadMuseAcquisitionPrefs } from "./muse-tools";
 
-const APPROVE_RE = /^(?:确认|确定|好的|好|行|可以|执行|开始|ok|yes|y)$/i;
+/** Default wall-clock cap for a single external channel turn (prevents stuck turns from blocking shutdown/unbind). */
+export const CHANNEL_TURN_TIMEOUT_MS = 90_000;
+
+/**
+ * Strict explicit confirmation commands ONLY — never let casual acknowledgments
+ * like "好" / "好的" / "行" / "嗯" / "可以" / "ok" accidentally trigger mutations!
+ */
+const APPROVE_RE =
+  /^(?:确认(?:执行|入库|换源|下载|追更|补字幕|导入)?(?:\s*[1-4])?|yes|y)[!！。.]?$/i;
 const CANCEL_RE = /^(?:取消|算了|不要|不用|暂不|暂不执行|no|cancel|n)$/i;
 const CHOICE_NUM_RE = /^([1-4])$/;
+
+export function isExplicitChannelApprovalText(raw: string): boolean {
+  return APPROVE_RE.test(raw.trim());
+}
+
+function redactChannelErrorForLog(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  return raw
+    .replace(/bot\d+:[A-Za-z0-9_-]+/g, "bot<redacted>")
+    .replace(/sk-[A-Za-z0-9_-]{8,}/g, "sk-<redacted>")
+    .slice(0, 300);
+}
+
+/**
+ * Convert raw LLM / DB / HTTP / Zod exceptions into safe user-facing errors so chat
+ * channels (WeChat / Telegram) NEVER echo raw stack traces, internal JSON envelopes, or secrets.
+ */
+export function sanitizeChannelTurnError(err: unknown): Error {
+  const name = err instanceof Error ? err.name : "";
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+
+  if (name === "TimeoutError" || /timeout|timed out|超时/i.test(raw)) {
+    const out = new Error("影伴响应超时，请稍后再试。");
+    out.name = "TimeoutError";
+    return out;
+  }
+  if (name === "AbortError" || /aborted|已中断/i.test(raw)) {
+    const out = new Error("当前对话已中断，请重新发送。");
+    out.name = "AbortError";
+    return out;
+  }
+  const status5xx = /\b(500|502|503|504)\b/.exec(raw);
+  if (status5xx) {
+    return new Error(`模型服务暂时不可用（${status5xx[1]}），请稍后再试。`);
+  }
+  if (/\b(?:401|403)\b|api[_\s-]?key|unauthorized|invalid.*key|鉴权|未配置/i.test(raw)) {
+    return new Error("模型服务鉴权失败或未配置，请先在巡影设置页检查 AI 模型配置。");
+  }
+  if (/\b429\b|rate[_\s-]?limit|quota|too many requests|限流|配额|余额不足/i.test(raw)) {
+    return new Error("当前模型请求较频繁或配额不足，请稍后再试。");
+  }
+  if (/overloaded|fetch failed|econnrefused|enotfound|etimedout|network/i.test(raw)) {
+    return new Error("模型服务或网络暂时波动，请稍后再试。");
+  }
+  return new Error("影伴暂时遇到内部异常，请稍后再试。");
+}
+
+function createTurnAbortScope(
+  callerSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): { signal: AbortSignal; cleanup: () => void; wasTimedOut: () => boolean } {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const abortWithCaller = () => {
+    const err = new Error("当前对话已中断，请重新发送。");
+    err.name = "AbortError";
+    controller.abort(err);
+  };
+
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      abortWithCaller();
+      return { signal: controller.signal, cleanup: () => undefined, wasTimedOut: () => false };
+    }
+    callerSignal.addEventListener("abort", abortWithCaller, { once: true });
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    const err = new Error("影伴响应超时，请稍后再试。");
+    err.name = "TimeoutError";
+    controller.abort(err);
+  }, timeoutMs);
+  timer.unref?.();
+
+  return {
+    signal: controller.signal,
+    wasTimedOut: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (callerSignal) {
+        callerSignal.removeEventListener("abort", abortWithCaller);
+      }
+    },
+  };
+}
+
+function throwIfAborted(signal: AbortSignal): void {
+  if (!signal.aborted) return;
+  throw signal.reason instanceof Error
+    ? signal.reason
+    : Object.assign(new Error("当前对话已中断，请重新发送。"), { name: "AbortError" });
+}
+
+function awaitWithAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    void work.catch(() => undefined);
+    return Promise.reject(
+      signal.reason instanceof Error
+        ? signal.reason
+        : Object.assign(new Error("当前对话已中断，请重新发送。"), { name: "AbortError" }),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      void work.catch(() => undefined);
+      reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : Object.assign(new Error("当前对话已中断，请重新发送。"), { name: "AbortError" }),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
 
 /**
  * Cookie-free library snapshot loader for background channel workers (Telegram / WeChat).
@@ -283,6 +417,10 @@ function buildRecentConversationMessages(rows: readonly MuseMessageRecord[]): Mo
 export interface RunMuseChannelTurnOptions {
   accountId: string;
   input: ChannelTurnInput;
+  /** Optional external AbortSignal (triggered by channel-supervisor on stop/unbind/update-hold). */
+  signal?: AbortSignal | undefined;
+  /** Per-turn timeout override in ms (defaults to `CHANNEL_TURN_TIMEOUT_MS` = 90s). */
+  timeoutMs?: number | undefined;
   /** Optional overrides for deterministic unit tests. */
   repo?: WorkflowRepository | undefined;
   model?: LanguageModel | undefined;
@@ -292,6 +430,9 @@ export interface RunMuseChannelTurnOptions {
 }
 
 export async function runMuseChannelTurn(opts: RunMuseChannelTurnOptions): Promise<ChannelTurnReply> {
+  if (opts.signal?.aborted) {
+    throw sanitizeChannelTurnError(Object.assign(new Error("aborted"), { name: "AbortError" }));
+  }
   const repo = opts.repo ?? getWorkflowRepository();
   const { accountId, input } = opts;
   const cleanText = input.text.trim();
@@ -309,16 +450,12 @@ export async function runMuseChannelTurn(opts: RunMuseChannelTurnOptions): Promi
     connectedStorageId: activeStorage?.id ?? null,
   };
 
-  // Deterministic idempotent user/reply IDs — deduplicate ONLY when this message is currently
-  // in-flight OR already has a persisted assistant reply (`${userMessageId}_reply`). That way,
-  // if a previous attempt crashed mid-way on a transient LLM 503/timeout, a gateway redelivery
-  // cleanly retries instead of being permanently swallowed!
-  // Collision-free deterministic user/reply IDs (SHA-256 of raw externalMessageId so e.g.
-  // "a.b" and "ab" never collide and non-ASCII/punctuation IDs remain stable across retries).
-  // Also preserve a collision-safe legacy lookup ONLY for exact `[a-zA-Z0-9_-]{1,48}` IDs
-  // (where the pre-hash sanitizer was an injective identity) so delayed webhook retries
-  // spanning the ID migration still deduplicate cleanly without any collision risk.
-  const safeExtId = createStableExternalId(input.externalMessageId);
+  // Deterministic idempotent user/reply IDs scoped by `(accountId, channel, externalUserId, externalMessageId)`
+  // so multi-account / multi-chat numeric Telegram message_ids NEVER collide in `muse_messages`.
+  // Also keep collision-safe legacy lookup for exact `[a-zA-Z0-9_-]{1,48}` pre-migration IDs.
+  const safeExtId = createStableExternalId(
+    `${accountId}:${input.channel}:${input.externalUserId}:${input.externalMessageId}`,
+  );
   const userMessageId = `ch_${input.channel}_${safeExtId}`;
   const replyMessageId = `${userMessageId}_reply`;
   const legacyUserMessageId = /^[a-zA-Z0-9_-]{1,48}$/.test(input.externalMessageId)
@@ -346,6 +483,12 @@ export async function runMuseChannelTurn(opts: RunMuseChannelTurnOptions): Promi
     );
   }
 
+  const timeoutMs =
+    typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : CHANNEL_TURN_TIMEOUT_MS;
+  const abortScope = createTurnAbortScope(opts.signal, timeoutMs);
+
   inFlightChannelMessages.add(inFlightKey);
   try {
     return await executeMuseChannelTurnInner({
@@ -359,8 +502,19 @@ export async function runMuseChannelTurn(opts: RunMuseChannelTurnOptions): Promi
       userMessageId,
       replyMessageId,
       alreadyHasUserMessage,
+      turnSignal: abortScope.signal,
     });
+  } catch (err) {
+    if (abortScope.wasTimedOut()) {
+      throw sanitizeChannelTurnError(Object.assign(new Error("timeout"), { name: "TimeoutError" }));
+    }
+    if (opts.signal?.aborted) {
+      throw sanitizeChannelTurnError(Object.assign(new Error("aborted"), { name: "AbortError" }));
+    }
+    console.warn("[muse-channel] turn failed:", redactChannelErrorForLog(err));
+    throw sanitizeChannelTurnError(err);
   } finally {
+    abortScope.cleanup();
     inFlightChannelMessages.delete(inFlightKey);
   }
 }
@@ -376,6 +530,7 @@ async function executeMuseChannelTurnInner(params: {
   userMessageId: string;
   replyMessageId: string;
   alreadyHasUserMessage: boolean;
+  turnSignal: AbortSignal;
 }): Promise<ChannelTurnReply> {
   const {
     opts,
@@ -388,7 +543,10 @@ async function executeMuseChannelTurnInner(params: {
     userMessageId,
     replyMessageId,
     alreadyHasUserMessage,
+    turnSignal,
   } = params;
+
+  throwIfAborted(turnSignal);
 
   const nowIso = new Date().toISOString();
   if (repo.appendMuseMessage && !alreadyHasUserMessage) {
@@ -521,8 +679,9 @@ async function executeMuseChannelTurnInner(params: {
     }
   }
 
-  // Load Muse context: memories, operational lessons, cognitive brain docs, spaces, rolling summary, and uncompacted working context
-  const [memories, operationalLessons, brainDocs, existingSpaces, threadState] = await Promise.all([
+  // Load Muse context: memories, operational lessons, cognitive brain docs, spaces, rolling summary, active prefs, and uncompacted working context
+  const settings = getAccountScopedSettings(accountId);
+  const [memories, operationalLessons, brainDocs, existingSpaces, threadState, acquisitionPrefs] = await Promise.all([
     repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
     repo.listAgentMemories
       ? repo.listAgentMemories({ accountId, scope: "global" }).catch(() => [])
@@ -530,6 +689,7 @@ async function executeMuseChannelTurnInner(params: {
     loadMuseBrainDocs(repo, accountId),
     repo.listMuseSpaces ? repo.listMuseSpaces(accountId) : Promise.resolve([]),
     repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
+    loadMuseAcquisitionPrefs(settings),
   ]);
 
   let recentRows: MuseMessageRecord[] = [];
@@ -554,7 +714,6 @@ async function executeMuseChannelTurnInner(params: {
   );
   historyMessages.push({ role: "user", content: effectiveUserPrompt });
 
-  const settings = getAccountScopedSettings(accountId);
   const llmCfg = await resolveAgentModelConfig(settings);
   const model =
     opts.model ??
@@ -611,16 +770,29 @@ async function executeMuseChannelTurnInner(params: {
       ? "\n\n【当前沟通渠道：微信文字对话】请保持回复简洁清晰，勿使用复杂 Markdown 表格；如果触发了入库/换源/补字幕待确认，告知用户直接回复「确认」即可开始。"
       : "\n\n【当前沟通渠道：Telegram 对话】回复简洁清晰；如果触发了入库/换源/补字幕待确认，界面会自动附带确认按钮，提示用户点下方按钮确认即可。";
 
-  const systemPrompt = `${buildMuseSystemPrompt({ memories, operationalLessons, brainDocs, existingSpaces, threadState })}${channelAddendum}`;
+  const systemPrompt = `${buildMuseSystemPrompt({
+    memories,
+    operationalLessons,
+    brainDocs,
+    existingSpaces,
+    threadState,
+    acquisitionPrefs,
+    supportsInteractiveChoice: false,
+  })}${channelAddendum}`;
 
-  const result = await generateText({
-    model,
-    system: systemPrompt,
-    messages: historyMessages,
-    tools,
-    stopWhen: stepCountIs(10),
-    ...(reasoningProviderOptions ? { providerOptions: reasoningProviderOptions } : {}),
-  });
+  const result = await awaitWithAbort(
+    generateText({
+      model,
+      system: systemPrompt,
+      messages: historyMessages,
+      tools,
+      abortSignal: turnSignal,
+      stopWhen: stepCountIs(10),
+      ...(reasoningProviderOptions ? { providerOptions: reasoningProviderOptions } : {}),
+    }),
+    turnSignal,
+  );
+  throwIfAborted(turnSignal);
 
   // Extract `presentMediaChoices` payload if emitted during tool steps
   for (const step of result.steps ?? []) {

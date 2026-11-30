@@ -199,21 +199,133 @@ export async function writeAgentConfig(
   }
 
   if (input.llm) {
+    const {
+      BUILTIN_FALLBACK_CATALOG,
+      FREE_LLM_PRESET,
+      evaluateModelCapability,
+      fetchDistilledModelCatalog,
+      isFreeLlmPreset,
+      isModelGateBlocked,
+      normalizeLlmBaseUrl,
+      sanitizeLlmApiKey,
+    } = await import("@media-track/workflow");
+    const { sameLlmOrigin, validateLlmEndpointUrl } = await import("../llm-endpoint-guard");
+
+    const [prevRawBaseUrl, prevRawModelId] = await Promise.all([
+      repository.getAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY),
+      repository.getAccountSetting(accountId, LLM_MODEL_ID_SETTING_KEY),
+    ]);
+    const previousBaseURL = normalizeLlmBaseUrl(prevRawBaseUrl ?? "");
+    const previousModelId = (prevRawModelId ?? "").trim();
+
+    let nextBaseURL: string | undefined;
     if (input.llm.baseURL !== undefined) {
-      const trimmed = input.llm.baseURL.trim();
-      if (trimmed && !/^https?:\/\//.test(trimmed)) {
-        return { ok: false, field: "llm.baseURL", message: "baseURL 需以 http(s):// 开头" };
+      const normalized = normalizeLlmBaseUrl(input.llm.baseURL);
+      if (normalized) {
+        const checked = validateLlmEndpointUrl(normalized);
+        if (!checked.ok) {
+          return { ok: false, field: "llm.baseURL", message: checked.error };
+        }
+        nextBaseURL = checked.url;
+      } else {
+        nextBaseURL = "";
       }
-      await setAccount(LLM_BASE_URL_SETTING_KEY, trimmed);
-      updated.push("llm.baseURL");
     }
-    if (input.llm.modelId !== undefined) {
-      await setAccount(LLM_MODEL_ID_SETTING_KEY, input.llm.modelId.trim());
-      updated.push("llm.modelId");
+
+    const nextModelId = input.llm.modelId !== undefined ? input.llm.modelId.trim() : undefined;
+    const effectiveBaseURL = nextBaseURL !== undefined ? nextBaseURL : previousBaseURL;
+    const effectiveModelId = nextModelId !== undefined ? nextModelId : previousModelId;
+
+    const shouldCheckModelGate = Boolean(
+      (nextModelId !== undefined && nextModelId) ||
+        (nextBaseURL !== undefined && nextBaseURL && effectiveModelId),
+    );
+    if (shouldCheckModelGate) {
+      const catalog = await fetchDistilledModelCatalog({ timeoutMs: 2_500 }).catch(
+        () => BUILTIN_FALLBACK_CATALOG,
+      );
+      const verdict = evaluateModelCapability({
+        baseURL: effectiveBaseURL,
+        modelId: effectiveModelId,
+        catalog,
+      });
+      if (verdict.status !== "free_fallback" && isModelGateBlocked(verdict)) {
+        return {
+          ok: false,
+          field: "llm.modelId",
+          message: `该模型未通过能力门禁，无法保存：${verdict.summary}`,
+        };
+      }
+    }
+
+    const previousWasFreeOrigin = Boolean(
+      previousBaseURL && sameLlmOrigin(previousBaseURL, FREE_LLM_PRESET.baseURL),
+    );
+    const targetIsFreeOrigin = Boolean(
+      effectiveBaseURL && sameLlmOrigin(effectiveBaseURL, FREE_LLM_PRESET.baseURL),
+    );
+    const clearedBaseUrl = Boolean(nextBaseURL !== undefined && !nextBaseURL && previousBaseURL);
+    const originChanged = Boolean(
+      clearedBaseUrl ||
+        (nextBaseURL !== undefined &&
+          nextBaseURL &&
+          (!previousBaseURL ||
+            previousWasFreeOrigin ||
+            targetIsFreeOrigin ||
+            !sameLlmOrigin(nextBaseURL, previousBaseURL))) ||
+        (nextModelId !== undefined &&
+          previousWasFreeOrigin &&
+          !isFreeLlmPreset({ baseURL: effectiveBaseURL, modelId: effectiveModelId })),
+    );
+
+    const llmUpdates: Array<{ key: string; value: string; field: string }> = [];
+    if (nextBaseURL !== undefined) {
+      llmUpdates.push({ key: LLM_BASE_URL_SETTING_KEY, value: nextBaseURL, field: "llm.baseURL" });
+    }
+    if (nextModelId !== undefined) {
+      llmUpdates.push({ key: LLM_MODEL_ID_SETTING_KEY, value: nextModelId, field: "llm.modelId" });
     }
     if (input.llm.apiKey !== undefined) {
-      await setAccount(LLM_API_KEY_SETTING_KEY, input.llm.apiKey.trim());
-      updated.push("llm.apiKey");
+      llmUpdates.push({
+        key: LLM_API_KEY_SETTING_KEY,
+        value: sanitizeLlmApiKey(input.llm.apiKey),
+        field: "llm.apiKey",
+      });
+    } else if (originChanged) {
+      // Switching to a DIFFERENT host/provider without supplying a new key MUST clear the old
+      // provider's saved API key atomically so it is NEVER leaked to the new endpoint origin!
+      llmUpdates.push({ key: LLM_API_KEY_SETTING_KEY, value: "", field: "llm.apiKey" });
+    }
+
+    if (llmUpdates.length > 0) {
+      if (repository.setAccountSettingsBatch) {
+        await repository.setAccountSettingsBatch(
+          accountId,
+          llmUpdates.map(({ key, value }) => ({ key, value })),
+        );
+      } else {
+        // Sequential fallback: clear any old API key BEFORE writing a new baseURL so a
+        // mid-write failure or concurrent read can NEVER pair a new endpoint origin with
+        // an old provider's key (even when writing a new non-empty apiKey).
+        const isApiKeyClear = (item: { key: string; value: string }) =>
+          item.key === LLM_API_KEY_SETTING_KEY && item.value === "";
+        const hasNewApiKey = llmUpdates.some(
+          (item) => item.key === LLM_API_KEY_SETTING_KEY && item.value !== "",
+        );
+        if (originChanged && hasNewApiKey) {
+          await setAccount(LLM_API_KEY_SETTING_KEY, "");
+        }
+        const sequentialOrder = [
+          ...llmUpdates.filter(isApiKeyClear),
+          ...llmUpdates.filter((item) => !isApiKeyClear(item)),
+        ];
+        for (const item of sequentialOrder) {
+          await setAccount(item.key, item.value);
+        }
+      }
+      for (const item of llmUpdates) {
+        updated.push(item.field);
+      }
     }
   }
 
@@ -241,16 +353,32 @@ export async function writeAgentConfig(
   }
 
   if (input.prowlarr) {
-    if (input.prowlarr.baseURL !== undefined) {
-      const trimmed = input.prowlarr.baseURL.trim();
-      if (trimmed && !/^https?:\/\//.test(trimmed)) {
-        return { ok: false, field: "prowlarr.baseURL", message: "baseURL 需以 http(s):// 开头" };
+    const { sameLlmOrigin, validateLlmEndpointUrl } = await import("../llm-endpoint-guard");
+    const prevBaseURL = ((await repository.getAccountSetting(accountId, PROWLARR_BASE_URL_SETTING_KEY)) ?? "").trim();
+    const nextBaseURL = input.prowlarr.baseURL !== undefined ? input.prowlarr.baseURL.trim() : undefined;
+    if (nextBaseURL !== undefined && nextBaseURL) {
+      const checked = validateLlmEndpointUrl(nextBaseURL);
+      if (!checked.ok) {
+        return { ok: false, field: "prowlarr.baseURL", message: checked.error };
       }
-      await setAccount(PROWLARR_BASE_URL_SETTING_KEY, trimmed);
+    }
+    const originChanged =
+      nextBaseURL !== undefined &&
+      Boolean(
+        (!nextBaseURL && prevBaseURL) ||
+          (nextBaseURL && (!prevBaseURL || !sameLlmOrigin(nextBaseURL, prevBaseURL))),
+      );
+    if (originChanged) {
+      await setAccount(PROWLARR_API_KEY_SETTING_KEY, "");
+    }
+    if (nextBaseURL !== undefined) {
+      await setAccount(PROWLARR_BASE_URL_SETTING_KEY, nextBaseURL);
       updated.push("prowlarr.baseURL");
     }
     if (input.prowlarr.apiKey !== undefined) {
       await setAccount(PROWLARR_API_KEY_SETTING_KEY, input.prowlarr.apiKey.trim());
+      updated.push("prowlarr.apiKey");
+    } else if (originChanged) {
       updated.push("prowlarr.apiKey");
     }
   }

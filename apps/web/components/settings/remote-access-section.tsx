@@ -32,7 +32,7 @@ import { getConnectAccountEmail, getConnectInstanceCredential, getConnectLinkPen
  */
 function LastSeenLine({ label }: { label: string }) {
   return (
-    <p className="panel-note" style={{ margin: "6px 0 0", opacity: 0.85 }}>
+    <p className="mt-1.5 mb-0 text-xs text-[var(--m2-ink-3)]">
       本机上次向控制面报到：{label}
     </p>
   );
@@ -99,19 +99,21 @@ export async function RemoteAccessSection({
     // 容器),转化路径最短,不该把他踢去外站读一遍宣传再回来。
     // 跳转仍然保留给「想先了解」的人。
     return (
-      <section className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
-        <div className="panel-header">
-          <div>
-            <h2 className="panel-title">
-              <Globe size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
+      <section className="m2-card m2-form-col">
+        <div className="mb-4 flex items-start justify-between gap-4">
+          <div className="min-w-0">
+            <h2 className="m2-card-title">
+              <Globe size={16} aria-hidden className="text-[var(--m2-accent-text)]" />
               远程访问服务已上线
             </h2>
-            <p className="panel-note">
+            <p className="m2-card-note">
               给这台实例一个专属域名，在外面也能打开 —— 不用给路由器开端口、不用 DDNS、不用公网 IP。
               媒体内容与网盘凭据始终留在这台机器上。
             </p>
           </div>
-          <span className="hub-badge tone-green">NEW</span>
+          <span className="m2-badge shrink-0 border-[var(--m2-accent-ring)] bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]">
+            NEW
+          </span>
         </div>
 
         {/* In this branch any local token was rejected by Connect (or there is none): it is not a
@@ -127,34 +129,24 @@ export async function RemoteAccessSection({
           pendingOrder={pendingOrder}
         />
 
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 10,
-            flexWrap: "wrap",
-            marginTop: 14,
-            paddingTop: 14,
-            borderTop: "1px solid var(--border)",
-          }}
-        >
-          <span className="panel-note" style={{ margin: 0 }}>
+        <div className="mt-4 flex flex-wrap items-center gap-3 border-t border-[var(--m2-rule-subtle)] pt-4">
+          <span className="text-xs text-[var(--m2-ink-2)]">
             想先了解？
           </span>
           <a
-            className="secondary-button"
+            className="inline-flex h-9 items-center justify-center gap-2 rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] px-4 text-xs font-semibold text-[var(--m2-ink)] no-underline transition hover:border-[var(--m2-rule-strong)] hover:bg-[var(--m2-paper-3)]"
             href={CONNECT_SITE_URL}
             target="_blank"
             rel="noopener noreferrer"
-            style={{ textDecoration: "none" }}
           >
             打开 mediaryconnect.app ↗
           </a>
         </div>
 
-        <p className="panel-note" style={{ marginTop: 14 }}>
-          <strong>它做什么：</strong>用一条 Cloudflare 加密隧道把这台实例发布到{" "}
-          <code>你选的名字.mediaryconnect.app</code>。<strong>它不做什么：</strong>
+        <p className="mt-4 mb-0 text-xs leading-relaxed text-[var(--m2-ink-3)]">
+          <strong className="font-semibold text-[var(--m2-ink-2)]">它做什么：</strong>用一条 Cloudflare 加密隧道把这台实例发布到{" "}
+          <code className="rounded bg-[var(--m2-paper-2)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--m2-ink)]">你选的名字.mediaryconnect.app</code>。
+          <strong className="font-semibold text-[var(--m2-ink-2)]">它不做什么：</strong>
           不托管实例、不代你搜索下载、不持有这台机器的访问密码。预付时长，不自动续费，14 天无理由退款。
         </p>
       </section>
@@ -168,16 +160,16 @@ export async function RemoteAccessSection({
   const showUnknownPasswordNote = passwordState === "unknown";
 
   return (
-    <section className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
-      <div className="panel-header">
-        <div>
-          <h2 className="panel-title">
-            <Globe size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
+    <section className="m2-card m2-form-col">
+      <div className="mb-4 flex items-start justify-between gap-4">
+        <div className="min-w-0">
+          <h2 className="m2-card-title">
+            <Globe size={16} aria-hidden className="text-[var(--m2-accent-text)]" />
             远程访问
           </h2>
-          <p className="panel-note">经 Cloudflare 隧道对外发布本实例；关掉隧道容器即可随时下线</p>
+          <p className="m2-card-note">经 Cloudflare 隧道对外发布本实例；关掉隧道容器即可随时下线</p>
         </div>
-        <span className={`hub-badge tone-${state.kind === "active" ? "green" : "amber"}`}>
+        <span className={`m2-badge shrink-0 ${state.kind === "active" ? "m2-badge-ok" : "m2-badge-warn"}`}>
           {state.kind === "active" ? "已开启" : "状态未知"}
         </span>
       </div>
@@ -185,23 +177,18 @@ export async function RemoteAccessSection({
       {showNoPasswordWarning ? (
         <div
           role="alert"
-          style={{
-            display: "flex",
-            gap: 10,
-            padding: "12px 14px",
-            marginBottom: 14,
-            borderRadius: 8,
-            border: "1px solid var(--danger, #e5484d)",
-            background: "color-mix(in srgb, var(--danger, #e5484d) 12%, transparent)",
-          }}
+          className="mb-4 flex gap-3 rounded-2xl border border-[var(--m2-danger)]/45 bg-[var(--m2-danger-soft)] p-4 text-[var(--m2-danger)]"
         >
-          <ShieldAlert size={18} aria-hidden style={{ flexShrink: 0, marginTop: 1 }} />
-          <div>
-            <strong>远程访问已开启，但还没有设置登录密码。</strong>
-            <p className="panel-note" style={{ margin: "4px 0 8px" }}>
-              任何知道你域名的人都能直接进入，读取整个媒体库、网盘凭据与 LLM Key。请立即设置密码。
+          <ShieldAlert size={18} aria-hidden className="mt-0.5 shrink-0" />
+          <div className="min-w-0">
+            <strong className="text-[13px] font-semibold">远程访问已开启，但还没有设置登录密码。</strong>
+            <p className="mt-1 mb-3 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+              任何知道你域名的人都能直接进入，读取整个媒体库、网盘凭据与模型密钥。请立即设置密码。
             </p>
-            <a className="primary-button" href={passwordHref}>
+            <a
+              className="inline-flex h-9 items-center justify-center rounded-full bg-[var(--m2-cta-bg)] px-4 text-xs font-semibold text-[var(--m2-cta-ink)] no-underline transition hover:bg-[var(--m2-cta-hover)]"
+              href={passwordHref}
+            >
               去设置密码
             </a>
           </div>
@@ -210,51 +197,53 @@ export async function RemoteAccessSection({
 
       {showUnknownPasswordNote ? (
         // 读不出密码状态 ≠ 没设密码。只提示「没能确认」，不冒充安全结论。
-        <p className="panel-note" role="status" style={{ marginBottom: 12 }}>
-          <TriangleAlert size={12} aria-hidden style={{ verticalAlign: "-2px", marginRight: 4 }} />
-          暂时无法确认登录密码是否已设置（数据库读取失败）。
-          若你尚未设置，请到{" "}
-          <a href={passwordHref}>账号</a> 补上——远程访问下这是唯一的门禁。
+        <p className="mb-3 flex items-start gap-1.5 text-xs leading-relaxed text-[var(--m2-warn)]" role="status">
+          <TriangleAlert size={14} aria-hidden className="mt-0.5 shrink-0" />
+          <span>
+            暂时无法确认登录密码是否已设置（数据库读取失败）。
+            若你尚未设置，请到{" "}
+            <a href={passwordHref} className="text-[var(--m2-accent-text)] underline">账号</a> 补上——远程访问下这是唯一的门禁。
+          </span>
         </p>
       ) : null}
 
       {state.kind === "active" && state.hostname ? (
         // 有本地 hostname(connect.sh 写进 .env)→ 直接给专属地址与链接。
-        <div style={{ marginBottom: 14 }}>
-          <p className="panel-note" style={{ margin: "0 0 6px" }}>你的专属地址</p>
+        <div className="m2-card-subtle mb-4">
+          <p className="m-0 mb-1.5 text-xs text-[var(--m2-ink-3)]">你的专属地址</p>
           <a
             href={`https://${state.hostname}`}
             target="_blank"
             rel="noopener noreferrer"
-            style={{ fontFamily: "var(--font-mono, ui-monospace)", fontSize: "0.95rem" }}
+            className="break-all font-mono text-[15px] font-semibold text-[var(--m2-accent-text)] hover:underline"
           >
             {state.hostname}
           </a>
-          <p className="panel-note" style={{ margin: "6px 0 0" }}>
+          <p className="mt-1.5 mb-0 text-xs text-[var(--m2-ink-2)]">
             在任何设备的浏览器打开这个地址即可（收藏它）。
           </p>
           {lastSeenLabel ? <LastSeenLine label={lastSeenLabel} /> : null}
-          <div style={{ marginTop: 8 }}>
+          <div className="mt-3">
             <RemoteAccessTestButton />
           </div>
         </div>
       ) : state.kind === "active" ? (
         // 早期接入的实例 .env 里没有 MEDIARY_CONNECT_HOSTNAME(connect.sh 后加的)
         // —— 回落到不给链接的旧文案,绝不臆造一个点了 404 的地址。
-        <div style={{ margin: "0 0 14px" }}>
-          <p className="panel-note" style={{ margin: 0 }}>
+        <div className="m2-card-subtle mb-4">
+          <p className="m-0 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
             远程访问已开启。请使用开通时收到的专属地址访问（浏览器里收藏即可）。
           </p>
           {lastSeenLabel ? <LastSeenLine label={lastSeenLabel} /> : null}
           {/* 无 hostname 也要给探测按钮:action 会返回 no_hostname 的明确
               说明,而不是让用户干猜(Copilot round 3)。 */}
-          <div style={{ marginTop: 8 }}>
+          <div className="mt-3">
             <RemoteAccessTestButton />
           </div>
         </div>
       ) : (
-        <>
-          <p className="panel-note" style={{ margin: "0 0 14px" }}>
+        <div className="m2-card-subtle mb-4">
+          <p className="m-0 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
             远程访问已开启，但暂时联系不上控制面，无法确认隧道状态。
             这通常是本机出站网络波动；不影响已建立的隧道，稍后刷新即可。
             {localHostname ? `（专属地址：${localHostname}）` : ""}
@@ -262,10 +251,10 @@ export async function RemoteAccessSection({
           {/* 降级态正是最需要用「入站探测」确认域名是否可达的场景
               (出站失败 ≠ 入站失败,两个方向独立)—— 按钮必须在这里
               也能用(Copilot round 3)。 */}
-          <div style={{ margin: "0 0 14px" }}>
+          <div className="mt-3">
             <RemoteAccessTestButton />
           </div>
-        </>
+        </div>
       )}
 
       {/* Always offered: after 断开, or on an instance connected with connect.sh, this is the
@@ -284,17 +273,16 @@ export async function RemoteAccessSection({
         pendingOrder={pendingOrder}
       />
 
-      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+      <div className="mt-4 flex flex-wrap items-center gap-3 border-t border-[var(--m2-rule-subtle)] pt-4">
         <a
-          className="primary-button"
+          className="inline-flex h-9 items-center justify-center rounded-full bg-[var(--m2-cta-bg)] px-4 text-xs font-semibold text-[var(--m2-cta-ink)] no-underline transition hover:bg-[var(--m2-cta-hover)]"
           href={consoleUrl()}
           target="_blank"
           rel="noopener noreferrer"
-          style={{ textDecoration: "none" }}
         >
           打开 Mediary Connect 控制台 →
         </a>
-        <span className="panel-note" style={{ margin: 0 }}>
+        <span className="text-xs leading-relaxed text-[var(--m2-ink-3)]">
           续期、换机器重新接入、查看到期时间都在控制台（用开通邮箱登录，无需密码）。
         </span>
       </div>
@@ -307,17 +295,11 @@ export async function RemoteAccessSection({
           passwordState === "unknown"(DB 读失败)同样不渲染:宁可少给一个
           表单,也不摆一个可能一提交就失败的东西。 */}
       {passwordState === true ? (
-        <div
-          style={{
-            marginTop: 18,
-            paddingTop: 16,
-            borderTop: "1px solid var(--border, #2c2c2c)",
-          }}
-        >
-          <p className="panel-note" style={{ margin: "0 0 4px", fontWeight: 600 }}>
+        <div className="mt-5 border-t border-[var(--m2-rule-subtle)] pt-4">
+          <p className="m-0 mb-1 text-[13px] font-semibold text-[var(--m2-ink)]">
             修改远程访问登录密码
           </p>
-          <p className="panel-note" style={{ margin: "0 0 12px" }}>
+          <p className="m-0 mb-3 text-xs leading-relaxed text-[var(--m2-ink-2)]">
             这就是打开专属地址时要输的密码（本实例的登录密码）。修改后所有设备需要重新登录。
           </p>
           <PasswordChangeForm />

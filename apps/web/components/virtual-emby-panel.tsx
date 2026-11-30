@@ -11,6 +11,7 @@ import {
 } from "../app/actions";
 import type { VirtualEmbyBackfillJobSnapshot } from "../lib/virtual-emby-backfill-runner";
 import { runAction } from "../lib/run-action";
+import { Button } from "./ui/button";
 
 export interface VirtualEmbyPanelProps {
   initialEnabled: boolean;
@@ -29,6 +30,9 @@ export interface VirtualEmbyPanelProps {
   initialBackfillStatus?: VirtualEmbyBackfillJobSnapshot | undefined;
 }
 
+const CODE_CHIP =
+  "rounded bg-[var(--m2-paper-3)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--m2-ink)]";
+
 function formatBackfillMessage(
   backfill: VirtualEmbyBackfillJobSnapshot | null,
   unindexedSeasons: number,
@@ -41,15 +45,15 @@ function formatBackfillMessage(
   if (backfill?.status === "completed") {
     const failNote = backfill.failedSeasons > 0 ? `（${backfill.failedSeasons} 季跳过/失败）` : "";
     const remainNote = unindexedSeasons > 0 ? ` · 仍有 ${unindexedSeasons} 季待索引` : "";
-    return `✅ 上次同步完成：新入库 ${backfill.indexedSeasons} 季 · ${backfill.indexedEpisodes} 集${failNote}${remainNote}`;
+    return `上次同步完成：新入库 ${backfill.indexedSeasons} 季 · ${backfill.indexedEpisodes} 集${failNote}${remainNote}`;
   }
   if (backfill?.status === "failed") {
-    return `❌ 历史片源索引失败：${backfill.fatalError ?? "未知错误"}`;
+    return `历史片源索引失败：${backfill.fatalError ?? "未知错误"}`;
   }
   if (unindexedCountError) {
     return "暂时无法统计待索引历史目录，仍可点击手动触发同步";
   }
-  return `检测到 ${unindexedSeasons} 个早期已获取目录尚未写入播放索引，同步后即可在 Emby 播放器直接观看`;
+  return `检测到 ${unindexedSeasons} 个早期已获取目录尚未写入播放索引，同步后即可在播放器直接观看`;
 }
 
 function parseServerEndpoint(rawUrl: string): { protocol: string; host: string; port: string } | null {
@@ -81,7 +85,7 @@ export function VirtualEmbyPanel({
   const [token, setToken] = useState(initialToken);
   const [showToken, setShowToken] = useState(false);
   const [copiedField, setCopiedField] = useState<"url" | "host" | "user" | "token" | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [clientOrigin, setClientOrigin] = useState<string | null>(null);
   const [backfill, setBackfill] = useState<VirtualEmbyBackfillJobSnapshot | null>(
     initialBackfillStatus ?? null,
@@ -102,9 +106,9 @@ export function VirtualEmbyPanel({
 
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const showStatus = useCallback((msg: string, ms = 3500) => {
+  const showStatus = useCallback((ok: boolean, msg: string, ms = 3500) => {
     if (timerRef.current) clearTimeout(timerRef.current);
-    setStatusMessage(msg);
+    setStatusMessage({ ok, text: msg });
     timerRef.current = setTimeout(() => {
       timerRef.current = null;
       setStatusMessage(null);
@@ -130,14 +134,15 @@ export function VirtualEmbyPanel({
           setBackfill(res.snapshot);
           if (res.snapshot.status === "completed") {
             showStatus(
-              `✅ 历史片源索引完成：新入库 ${res.snapshot.indexedSeasons} 季 · ${res.snapshot.indexedEpisodes} 集`,
+              true,
+              `历史片源索引完成：新入库 ${res.snapshot.indexedSeasons} 季 · ${res.snapshot.indexedEpisodes} 集`,
               6000,
             );
             router.refresh();
             return;
           }
           if (res.snapshot.status === "failed") {
-            showStatus(`❌ 历史片源索引失败：${res.snapshot.fatalError ?? "未知错误"}`, 6000);
+            showStatus(false, `历史片源索引失败：${res.snapshot.fatalError ?? "未知错误"}`, 6000);
             return;
           }
         }
@@ -165,14 +170,14 @@ export function VirtualEmbyPanel({
     try {
       const r = await runAction(
         () => startVirtualEmbyBackfillAction(),
-        (msg) => showStatus(`❌ ${msg}`),
+        (msg) => showStatus(false, msg),
       );
       if (!r.ok) return;
       if (r.value.ok && r.value.snapshot) {
         setBackfill(r.value.snapshot);
-        showStatus("⏳ 已在后台开始同步历史片源索引，可留在页面查看进度...", 4000);
+        showStatus(true, "已在后台开始同步历史片源索引，可留在页面查看进度…", 4000);
       } else {
-        showStatus(`❌ ${r.value.message ?? "启动同步失败"}`);
+        showStatus(false, r.value.message ?? "启动同步失败");
       }
     } finally {
       setIsStartingBackfill(false);
@@ -192,7 +197,7 @@ export function VirtualEmbyPanel({
         setCopiedField((prev) => (prev === field ? null : prev));
       }, 2000);
     } catch {
-      showStatus("❌ 无法访问剪贴板，请手动复制");
+      showStatus(false, "无法访问剪贴板，请手动复制");
     }
   };
 
@@ -201,16 +206,16 @@ export function VirtualEmbyPanel({
     startTransition(async () => {
       const r = await runAction(
         () => setVirtualEmbyEnabledAction(nextEnabled),
-        (msg) => showStatus(`❌ ${msg}`),
+        (msg) => showStatus(false, msg),
       );
       if (!r.ok) return;
       if (r.value.ok) {
         setEnabled(nextEnabled);
         if (r.value.token) setToken(r.value.token);
-        showStatus(nextEnabled ? "✅ 虚拟 Emby 服务已开启" : "✅ 虚拟 Emby 服务已关闭");
+        showStatus(true, nextEnabled ? "私人影院直连服务已开启" : "私人影院直连服务已关闭");
         router.refresh();
       } else {
-        showStatus(`❌ ${r.value.message ?? "操作失败"}`);
+        showStatus(false, r.value.message ?? "操作失败");
       }
     });
   };
@@ -219,191 +224,219 @@ export function VirtualEmbyPanel({
     startTransition(async () => {
       const r = await runAction(
         () => regenerateVirtualEmbyTokenAction(),
-        (msg) => showStatus(`❌ ${msg}`),
+        (msg) => showStatus(false, msg),
       );
       if (!r.ok) return;
       if (r.value.ok && r.value.token) {
         setToken(r.value.token);
         setShowToken(true);
-        showStatus("✅ 已重置访问令牌，旧客户端需重新填入新令牌", 5000);
+        showStatus(true, "已重置访问密钥，旧播放器客户端需重新填入新密钥", 5000);
         router.refresh();
       } else {
-        showStatus(`❌ ${r.value.message ?? "重置失败"}`);
+        showStatus(false, r.value.message ?? "重置失败");
       }
     });
   };
 
   const maskedToken = token ? `${token.slice(0, 6)}${"•".repeat(16)}${token.slice(-4)}` : "";
 
+  const showBackfillRow =
+    unindexedSeasons > 0 ||
+    unindexedCountError ||
+    backfill?.status === "running" ||
+    backfill?.status === "completed" ||
+    backfill?.status === "failed";
+
   return (
-    <div className="virtual-emby-panel">
-      <div className="virtual-emby-head">
-        <div className="virtual-emby-badges">
-          <span className={`hub-badge ${enabled ? "tone-green" : "tone-muted"}`}>
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-4 py-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+          <span className={enabled ? "m2-badge m2-badge-ok" : "m2-badge"}>
             {enabled ? "已开启" : "未开启"}
           </span>
-          <span className="panel-note">
+          <span className="m2-tabular text-xs leading-relaxed text-[var(--m2-ink-2)]">
             当前可播：{counts.movies} 部电影 · {counts.series} 部剧集（{counts.episodes} 集）
-            {isRemote ? " · 外网仅展示 302 直链网盘" : ""}
+            {isRemote ? " · 外网仅展示支持高速直连的网盘" : ""}
           </span>
         </div>
         {isOwner ? (
-          <button
+          <Button
             type="button"
-            className={enabled ? "secondary-button" : "primary-button"}
+            variant={enabled ? "secondary" : "primary"}
+            size="sm"
             onClick={handleToggle}
             disabled={isPending}
           >
             {isPending ? (
-              <LoaderCircle size={14} className="spin" aria-hidden />
+              <LoaderCircle size={14} className="animate-spin" aria-hidden />
             ) : (
               <Power size={14} aria-hidden />
             )}
-            {enabled ? "关闭服务" : "开启虚拟 Emby"}
-          </button>
+            {enabled ? "关闭服务" : "开启直连服务"}
+          </Button>
         ) : null}
       </div>
 
       {enabled ? (
-        <div className="virtual-emby-fields">
-          {(unindexedSeasons > 0 ||
-            unindexedCountError ||
-            backfill?.status === "running" ||
-            backfill?.status === "completed" ||
-            backfill?.status === "failed") ? (
-            <div className="virtual-emby-row">
-              <label className="push-label">历史片源索引</label>
-              <div className="virtual-emby-copy-line">
-                <span className="panel-note" style={{ flex: 1 }}>
+        <div className="space-y-4">
+          {showBackfillRow ? (
+            <div className="m2-card-subtle space-y-2">
+              <div className="m2-field-label mb-0">历史片源索引</div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p
+                  className={`m-0 min-w-0 flex-1 text-xs leading-relaxed ${
+                    backfill?.status === "failed"
+                      ? "text-[var(--m2-danger)]"
+                      : backfill?.status === "completed"
+                        ? "text-[var(--m2-accent-text)]"
+                        : "text-[var(--m2-ink-2)]"
+                  }`}
+                >
                   {formatBackfillMessage(backfill, unindexedSeasons, unindexedCountError)}
-                </span>
+                </p>
                 {isOwner &&
                 (unindexedSeasons > 0 ||
                   unindexedCountError ||
                   backfill?.status === "running" ||
                   backfill?.status === "failed") ? (
-                  <button
+                  <Button
                     type="button"
-                    className="secondary-button"
+                    variant="secondary"
+                    size="sm"
                     onClick={handleStartBackfill}
                     disabled={isStartingBackfill || backfill?.status === "running"}
                   >
                     {isStartingBackfill || backfill?.status === "running" ? (
-                      <LoaderCircle size={13} className="spin" aria-hidden />
+                      <LoaderCircle size={13} className="animate-spin" aria-hidden />
                     ) : (
                       <DatabaseBackup size={13} aria-hidden />
                     )}
                     {backfill?.status === "running" ? "索引中…" : "同步历史片源"}
-                  </button>
+                  </Button>
                 ) : null}
               </div>
             </div>
           ) : null}
 
-          <div className="virtual-emby-row">
-            <label className="push-label">服务器地址（Emby）</label>
-            <div className="virtual-emby-copy-line">
-              <code className="virtual-emby-code">{serverUrl}</code>
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={() => copyText("url", serverUrl)}
-              >
-                {copiedField === "url" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
-                {copiedField === "url" ? "已复制" : "复制"}
-              </button>
-              {endpoint ? (
-                <button
-                  type="button"
-                  className="secondary-button"
-                  onClick={() => copyText("host", endpoint.host)}
-                  title="仅复制域名或 IP（适合网易爆米花 / VidHub 等拆分填写协议、地址、端口的播放器）"
-                >
-                  {copiedField === "host" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
-                  {copiedField === "host" ? "已复制域名" : "复制域名"}
-                </button>
-              ) : null}
+          <div className="space-y-1.5">
+            <label className="m2-field-label mb-0">服务器地址</label>
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <code className="min-w-0 flex-1 break-all rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3 py-2 font-mono text-xs text-[var(--m2-ink)]">
+                {serverUrl}
+              </code>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <Button type="button" variant="secondary" size="sm" onClick={() => copyText("url", serverUrl)}>
+                  {copiedField === "url" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
+                  {copiedField === "url" ? "已复制" : "复制"}
+                </Button>
+                {endpoint ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => copyText("host", endpoint.host)}
+                    title="仅复制域名或 IP（适合网易爆米花、VidHub 等拆分填写协议、地址、端口的播放器）"
+                  >
+                    {copiedField === "host" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
+                    {copiedField === "host" ? "已复制域名" : "复制域名"}
+                  </Button>
+                ) : null}
+              </div>
             </div>
             {endpoint ? (
-              <span className="panel-note">
-                拆分填写（网易爆米花 / VidHub）：协议 <code>{endpoint.protocol}</code> · 地址{" "}
-                <code>{endpoint.host}</code> · 端口 <code>{endpoint.port}</code>（路径留空或填 <code>/emby</code> 均可）
-              </span>
+              <p className="text-xs leading-relaxed text-[var(--m2-ink-3)]">
+                拆分填写（网易爆米花 / VidHub）：协议 <code className={CODE_CHIP}>{endpoint.protocol}</code> ·
+                地址 <code className={CODE_CHIP}>{endpoint.host}</code> · 端口{" "}
+                <code className={CODE_CHIP}>{endpoint.port}</code>（路径留空即可）
+              </p>
             ) : null}
           </div>
 
-          <div className="virtual-emby-row">
-            <label className="push-label">用户名</label>
-            <div className="virtual-emby-copy-line">
-              <code className="virtual-emby-code">{username}</code>
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={() => copyText("user", username)}
-              >
+          <div className="space-y-1.5">
+            <label className="m2-field-label mb-0">用户名</label>
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="min-w-0 flex-1 break-all rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3 py-2 font-mono text-xs text-[var(--m2-ink)]">
+                {username}
+              </code>
+              <Button type="button" variant="secondary" size="sm" onClick={() => copyText("user", username)}>
                 {copiedField === "user" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
                 {copiedField === "user" ? "已复制" : "复制"}
-              </button>
+              </Button>
             </div>
           </div>
 
-          <div className="virtual-emby-row">
-            <label className="push-label">访问令牌（在播放器中作为密码填入）</label>
-            <div className="virtual-emby-copy-line">
-              <code className="virtual-emby-code">{showToken ? token : maskedToken}</code>
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={() => setShowToken((v) => !v)}
-                aria-label={showToken ? "隐藏令牌" : "显示令牌"}
-              >
-                {showToken ? <EyeOff size={13} aria-hidden /> : <Eye size={13} aria-hidden />}
-              </button>
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={() => copyText("token", token)}
-                disabled={!token}
-              >
-                {copiedField === "token" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
-                {copiedField === "token" ? "已复制" : "复制"}
-              </button>
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={handleRegenerateToken}
-                disabled={isPending}
-                title="重置访问令牌（旧令牌立即失效）"
-              >
-                <RefreshCw size={13} aria-hidden />
-                重置
-              </button>
+          <div className="space-y-1.5">
+            <label className="m2-field-label mb-0">访问密钥（在播放器中作为密码填入）</label>
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <code className="min-w-0 flex-1 break-all rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3 py-2 font-mono text-xs text-[var(--m2-ink)]">
+                {showToken ? token : maskedToken}
+              </code>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="icon"
+                  onClick={() => setShowToken((v) => !v)}
+                  aria-label={showToken ? "隐藏密钥" : "显示密钥"}
+                  title={showToken ? "隐藏密钥" : "显示密钥"}
+                >
+                  {showToken ? <EyeOff size={14} aria-hidden /> : <Eye size={14} aria-hidden />}
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => copyText("token", token)}
+                  disabled={!token}
+                >
+                  {copiedField === "token" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
+                  {copiedField === "token" ? "已复制" : "复制"}
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={handleRegenerateToken}
+                  disabled={isPending}
+                  title="重置访问密钥（旧密钥立即失效）"
+                >
+                  <RefreshCw size={13} aria-hidden />
+                  重置
+                </Button>
+              </div>
             </div>
           </div>
 
-          <div className="virtual-emby-tips">
-            <p>
-              <strong>播放器接入（网易爆米花 / VidHub / Infuse / Yamby / AfuseKt）：</strong>
-              添加媒体服务器 → 选择 <strong>Emby</strong> → 直接填上方地址（支持根地址直连，无需 <code>/emby</code>；网易爆米花等拆分表单按上方协议 / 地址 / 端口填写，注意将默认端口改为{" "}
-              <code>{endpoint?.port ?? "443"}</code>），用户名填 <code>{username}</code>，密码填上方
-              <strong>访问令牌</strong>（已设访问密码时也可直接用登录密码）。
+          <div className="m2-card-subtle space-y-2.5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+            <p className="m-0">
+              <strong className="font-semibold text-[var(--m2-ink)]">
+                连接指南（Infuse / VidHub / 网易爆米花 / Yamby / AfuseKt）：
+              </strong>
+              在播放器里添加媒体服务器，类型选择 Emby 兼容协议，填入上方服务器地址（拆分填写表单的播放器按上方协议、地址、端口分别填入，端口设为{" "}
+              <code className={CODE_CHIP}>{endpoint?.port ?? "443"}</code>），用户名填{" "}
+              <code className={CODE_CHIP}>{username}</code>，密码填上方
+              <strong className="font-medium text-[var(--m2-ink)]">访问密钥</strong>（已设访问密码时也可直接用登录密码）。
             </p>
-            <p>
-              <strong>网盘播放策略：</strong>
-              115 / 123 / 光鸭 / 天翼走 <strong>302 直链</strong>（局域网与外网 Mediary Connect 均支持，零服务器流量）；夸克 / UC 走{" "}
-              <strong>流式 Range 代理</strong>，仅在局域网内可用（外网隧道访问时自动隐藏）。同一影片多盘并存支持切换版本，某盘文件被删会自动故障转移，且巡检不会把你手动删掉的影片重新下回来。
+            <p className="m-0">
+              <strong className="font-semibold text-[var(--m2-ink)]">多盘直连策略：</strong>
+              115、123、光鸭、天翼支持局域网与外网直连秒播，不消耗服务器流量；夸克、UC 仅在局域网内可用（外网访问时自动隐藏）。同一影片在多个网盘共存时可自由切换版本，单盘文件缺失会自动切换备用片源，且巡检不会把你手动删掉的影片重新下回来。
             </p>
           </div>
         </div>
       ) : (
-        <p className="panel-note" style={{ marginTop: 10 }}>
-          开启后，无需安装 Emby、无需配置 STRM 或 CloudDrive2/rclone 挂载、无需扫库：直接用网易爆米花 / Infuse / VidHub 连接本机即可看你六个网盘里的全部影视。
+        <p className="text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
+          开启后，无需额外搭建媒体服务器或手动挂载扫库，直接用 Infuse、VidHub、网易爆米花、Yamby 等播放器连接即可畅看你已连接网盘里的全部影视。
         </p>
       )}
 
       {statusMessage ? (
-        <p className="panel-note" style={{ marginTop: 10 }}>
-          {statusMessage}
+        <p
+          className={`text-xs leading-relaxed ${
+            statusMessage.ok ? "text-[var(--m2-accent-text)]" : "text-[var(--m2-danger)]"
+          }`}
+          role="status"
+        >
+          {statusMessage.text}
         </p>
       ) : null}
     </div>

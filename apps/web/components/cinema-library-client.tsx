@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Film, Play, Search, Sparkles } from "lucide-react";
+import { ChevronRight, Film, Play, Search, Sparkles } from "lucide-react";
 import type { CinemaLibraryData, CinemaPosterEntry } from "../lib/cinema-library";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
 import { Button } from "./ui/button";
@@ -11,24 +11,50 @@ import { useCinemaOverlay } from "./cinema-overlay-context";
 
 type CategoryFilter = "all" | "series" | "movie" | "airing" | "complete";
 
+export interface InitialOpenMediaTarget {
+  tmdbId: number;
+  mediaType?: "movie" | "tv" | "anime";
+}
+
 export function CinemaLibraryClient({
   data,
   initialQuery = "",
+  initialOpen = null,
 }: {
   data: CinemaLibraryData;
   initialQuery?: string;
+  initialOpen?: InitialOpenMediaTarget | null;
 }) {
   const router = useRouter();
   const { openMediaSheet, openSearch } = useCinemaOverlay();
   const [heroIndex, setHeroIndex] = useState(0);
   const [category, setCategory] = useState<CategoryFilter>("all");
+  const openedInitialKeyRef = useRef<string | null>(null);
+  const openedQueryRef = useRef<string>("");
 
-  // Legacy `/?q=...` bookmarks open our Dual-Mode Search palette directly
+  const initialOpenKey = initialOpen
+    ? `${initialOpen.tmdbId}:${initialOpen.mediaType ?? ""}`
+    : null;
+
+  // Deep-link `/?open=<tmdbId>&t=<type>` opens the unified MediaDetailSheet once on mount
   useEffect(() => {
-    if (initialQuery.trim()) {
-      openSearch(initialQuery.trim());
-    }
-  }, [initialQuery, openSearch]);
+    if (!initialOpen || !initialOpenKey) return;
+    if (openedInitialKeyRef.current === initialOpenKey) return;
+    openedInitialKeyRef.current = initialOpenKey;
+    openMediaSheet({
+      tmdbId: initialOpen.tmdbId,
+      ...(initialOpen.mediaType ? { mediaType: initialOpen.mediaType } : {}),
+    });
+  }, [initialOpen, initialOpenKey, openMediaSheet]);
+
+  // Legacy `/?q=...` bookmarks open our Dual-Mode Search palette directly (skip when deep-linking a detail sheet)
+  useEffect(() => {
+    const trimmed = initialQuery.trim();
+    if (!trimmed || initialOpenKey) return;
+    if (openedQueryRef.current === trimmed) return;
+    openedQueryRef.current = trimmed;
+    openSearch(trimmed);
+  }, [initialOpenKey, initialQuery, openSearch]);
 
   const activeHero = data.heroItems[heroIndex] ?? data.heroItems[0] ?? null;
 
@@ -84,20 +110,20 @@ export function CinemaLibraryClient({
           <div className="m2-hero-scrim-bottom" aria-hidden="true" />
           <div className="m2-hero-scrim-left" aria-hidden="true" />
 
-          <div className="relative z-[2] mx-auto grid w-full max-w-[var(--m2-page-max)] grid-cols-1 items-end gap-8 px-[var(--m2-page-gutter)] pt-10 pb-12 md:grid-cols-[minmax(0,1fr)_auto]">
+          <div className="relative z-[2] mx-auto grid w-full max-w-[var(--m2-page-max)] grid-cols-1 items-end gap-6 px-[var(--m2-page-gutter)] pt-12 pb-8 sm:gap-8 sm:pt-10 sm:pb-12 md:grid-cols-[minmax(0,1fr)_auto]">
             <div className="min-w-0 max-w-[56ch]">
-              <p className="m2-tabular mb-3 text-xs font-medium text-[var(--m2-ink-2)]">
+              <p className="m2-tabular mb-2.5 text-xs font-medium text-[var(--m2-ink-2)] sm:mb-3">
                 {activeHero.metaLine}
               </p>
-              <h1 className="m2-display mb-3 text-[clamp(2.125rem,3.6vw,3.375rem)] font-semibold leading-[1.08] tracking-[-0.025em] text-[var(--m2-ink)]">
+              <h1 className="m2-display mb-2.5 text-[clamp(1.75rem,4.5vw,3.375rem)] font-semibold leading-[1.1] tracking-[-0.025em] text-[var(--m2-ink)] sm:mb-3">
                 {activeHero.title}
               </h1>
-              <p className="mb-6 line-clamp-2 max-w-[50ch] text-[15px] leading-[1.6] text-[var(--m2-ink-2)]">
+              <p className="mb-5 line-clamp-2 max-w-[50ch] text-[14px] leading-[1.6] text-[var(--m2-ink-2)] sm:mb-6 sm:text-[15px]">
                 {activeHero.overview}
               </p>
 
               {activeHero.progressPercent > 0 && activeHero.remainingLabel ? (
-                <div className="mb-6 flex max-w-[320px] items-center gap-3">
+                <div className="mb-5 flex max-w-[320px] items-center gap-3 sm:mb-6">
                   <div className="h-[3px] flex-1 overflow-hidden rounded-full bg-[var(--m2-progress-track)]">
                     <div
                       className="h-full rounded-full bg-[var(--m2-accent)]"
@@ -110,22 +136,55 @@ export function CinemaLibraryClient({
                 </div>
               ) : null}
 
-              <div className="flex flex-wrap items-center gap-3">
-                <Button
-                  variant="primary"
-                  onClick={() => openMediaSheet({ tmdbId: activeHero.tmdbId, mediaType: activeHero.type })}
-                >
-                  <Play size={14} fill="currentColor" aria-hidden="true" />
-                  {activeHero.progressPercent > 0 ? "继续观看" : "立即播放"}
-                </Button>
+              <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
+                {activeHero.playable ? (
+                  <>
+                    <Button
+                      variant="primary"
+                      data-testid="hero-play-btn"
+                      className="max-sm:h-10 max-sm:px-4"
+                      onClick={() =>
+                        openMediaSheet({
+                          tmdbId: activeHero.tmdbId,
+                          mediaType: activeHero.type,
+                          autoPlay: true,
+                        })
+                      }
+                    >
+                      <Play size={14} fill="currentColor" aria-hidden="true" />
+                      {activeHero.progressPercent > 0 ? "继续观看" : "立即播放"}
+                    </Button>
+                    <Button
+                      variant="heroGhost"
+                      className="max-sm:h-10 max-sm:px-4"
+                      onClick={() =>
+                        openMediaSheet({
+                          tmdbId: activeHero.tmdbId,
+                          mediaType: activeHero.type,
+                          autoPlay: false,
+                        })
+                      }
+                    >
+                      {activeHero.type === "movie" ? "影片详情" : "选集与详情"}
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    variant="primary"
+                    className="max-sm:h-10 max-sm:px-4"
+                    onClick={() =>
+                      openMediaSheet({
+                        tmdbId: activeHero.tmdbId,
+                        mediaType: activeHero.type,
+                      })
+                    }
+                  >
+                    查看详情与获取
+                  </Button>
+                )}
                 <Button
                   variant="heroGhost"
-                  onClick={() => openMediaSheet({ tmdbId: activeHero.tmdbId, mediaType: activeHero.type })}
-                >
-                  {activeHero.type === "movie" ? "影片详情" : "选集与详情"}
-                </Button>
-                <Button
-                  variant="heroGhost"
+                  className="max-sm:h-10 max-sm:px-4"
                   onClick={() =>
                     router.push(
                       `/muse?ask=${encodeURIComponent(`帮我找和《${activeHero.title}》风格相近的高分影视，先看看片库有没有`)}`,
@@ -139,7 +198,7 @@ export function CinemaLibraryClient({
 
             {data.heroItems.length > 1 ? (
               <div
-                className="flex flex-row flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden md:flex-col md:items-end md:overflow-visible"
+                className="flex min-w-0 max-w-full flex-row flex-nowrap items-center gap-1.5 overflow-x-auto pr-6 pb-0.5 [mask-image:linear-gradient(to_right,black_84%,transparent)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:pr-0 sm:[mask-image:none] md:flex-col md:items-end md:overflow-visible"
                 role="group"
                 aria-label="切换精选影片"
               >
@@ -155,9 +214,9 @@ export function CinemaLibraryClient({
                         : "bg-black/35 text-white/75 hover:bg-[var(--m2-ghost-bg)] hover:text-[var(--m2-ink)] md:bg-transparent md:text-[var(--m2-ink-3)]"
                     }`}
                   >
-                    <span>{item.title}</span>
+                    <span className="max-w-[160px] truncate md:max-w-[220px]">{item.title}</span>
                     <span
-                      className={`h-[2px] w-4 rounded-full ${
+                      className={`h-[2px] w-4 shrink-0 rounded-full ${
                         idx === heroIndex ? "bg-[var(--m2-accent)]" : "bg-[var(--m2-rule-strong)]"
                       }`}
                       aria-hidden="true"
@@ -185,15 +244,12 @@ export function CinemaLibraryClient({
                 </span>
               </div>
             </div>
-            <div className="m2-shelf-grid-6">
+            <div className="m2-shelf-container">
+              <div className="m2-shelf-grid m2-shelf-grid-6">
               {data.inProgress.map((item) => {
                 const poster = tmdbImageUrl(item.posterPath, "w342");
-                return (
-                  <div
-                    key={`${item.type}-${item.tmdbId}`}
-                    className="flex min-w-0 flex-col gap-2"
-                    aria-label={`${item.title} 正在获取中`}
-                  >
+                const cardInner = (
+                  <>
                     <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[12px] border border-[var(--m2-accent-ring)] bg-[var(--m2-paper-1)]">
                       {poster ? (
                         // eslint-disable-next-line @next/next/no-img-element
@@ -216,9 +272,32 @@ export function CinemaLibraryClient({
                       <p className="m-0 truncate text-sm font-medium text-[var(--m2-ink)]">{item.title}</p>
                       <p className="m2-tabular m-0 text-xs text-[var(--m2-ink-3)]">{item.year || "片源寻找中"}</p>
                     </div>
+                  </>
+                );
+                if (item.tmdbId) {
+                  return (
+                    <button
+                      key={`${item.type}-${item.tmdbId}`}
+                      type="button"
+                      onClick={() => openMediaSheet({ tmdbId: item.tmdbId, mediaType: item.type })}
+                      className="flex min-w-0 cursor-pointer flex-col gap-2 text-left"
+                      aria-label={`${item.title} 正在获取中，点击查看详情`}
+                    >
+                      {cardInner}
+                    </button>
+                  );
+                }
+                return (
+                  <div
+                    key={`${item.type}-${item.tmdbId}`}
+                    className="flex min-w-0 flex-col gap-2"
+                    aria-label={`${item.title} 正在获取中`}
+                  >
+                    {cardInner}
                   </div>
                 );
               })}
+              </div>
             </div>
           </section>
         ) : null}
@@ -346,9 +425,10 @@ export function CinemaLibraryClient({
 function PosterCard({ entry, onOpen }: { entry: CinemaPosterEntry; onOpen: () => void }) {
   const posterSrc = tmdbImageUrl(entry.posterPath, "w342");
   const isSeries = entry.type !== "movie";
+  const isPlayable = entry.obtainedEpisodes > 0;
   const subMeta = isSeries
     ? `${entry.year} · ${entry.seasonCount} 季 · ${entry.obtainedEpisodes}/${Math.max(entry.totalAiredEpisodes, entry.obtainedEpisodes)} 集`
-    : `${entry.year} · ${entry.state === "reserved" ? "上映预定" : "电影"}`;
+    : `${entry.year} · ${entry.state === "reserved" ? "上映预定" : isPlayable ? "电影" : "待获取"}`;
 
   return (
     <button
@@ -368,11 +448,17 @@ function PosterCard({ entry, onOpen }: { entry: CinemaPosterEntry; onOpen: () =>
         )}
         <div className="m2-poster-hover" aria-hidden="true">
           <span className="text-xs font-medium text-[var(--m2-ink)]">
-            {isSeries ? "选集播放" : "查看详情"}
+            {isPlayable && isSeries ? "选集播放" : "查看详情"}
           </span>
-          <span className="inline-flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] shadow-[var(--m2-shadow-subtle)]">
-            <Play size={13} fill="currentColor" />
-          </span>
+          {isPlayable ? (
+            <span className="inline-flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] shadow-[var(--m2-shadow-subtle)]">
+              <Play size={13} fill="currentColor" />
+            </span>
+          ) : (
+            <span className="inline-flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-2)]/90 text-[var(--m2-ink)] shadow-[var(--m2-shadow-subtle)] backdrop-blur-sm">
+              <ChevronRight size={15} />
+            </span>
+          )}
         </div>
       </div>
       <div className="truncate text-[13px] font-medium leading-[1.35] text-[var(--m2-ink)]">

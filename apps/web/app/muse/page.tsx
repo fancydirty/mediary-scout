@@ -36,6 +36,7 @@ async function MuseSurface({
     getCinemaLibraryData(storageId),
     loadMuseHistoryData({ storageId }),
   ]);
+  const initialNowIso = new Date().toISOString();
   return (
     <CinemaShell
       active="muse"
@@ -52,6 +53,7 @@ async function MuseSurface({
         key={storageId ?? "default"}
         storageId={storageId}
         initialHistory={initialHistory}
+        initialNowIso={initialNowIso}
       />
     </CinemaShell>
   );

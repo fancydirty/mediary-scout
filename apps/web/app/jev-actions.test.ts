@@ -12,6 +12,7 @@ vi.mock("next/cache", () => ({
  * search. The probe module is mocked — these tests touch no network.
  */
 const probeMock = vi.fn();
+const sendPushMock = vi.fn();
 
 const prevDemo = process.env.MEDIA_TRACK_DEMO_MODE;
 const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
@@ -29,13 +30,16 @@ describe("Jev settings actions", () => {
   // Imported AFTER vi.resetModules() so the class identity matches the one the
   // freshly-loaded actions module throws (a statically imported copy would not).
   let demo: typeof import("../lib/demo-mode");
+  let authenticated = true;
 
   beforeEach(async () => {
     delete process.env.MEDIA_TRACK_DEMO_MODE;
     delete process.env.MEDIA_TRACK_MULTI_USER;
     delete process.env.JEV_API_KEY;
     delete process.env.JEV_BASE_URL;
+    authenticated = true;
     probeMock.mockReset();
+    sendPushMock.mockReset();
     repo = new InMemoryWorkflowRepository();
     vi.resetModules();
     vi.doMock("../lib/workflow-runtime", async () => {
@@ -45,7 +49,11 @@ describe("Jev settings actions", () => {
       return {
         ...actual,
         getWorkflowRepository: () => repo,
-        getCurrentAccountId: async () => ACCOUNT_ID,
+        getCurrentAccountId: async () => (authenticated ? ACCOUNT_ID : actual.UNAUTHENTICATED_ACCOUNT_ID),
+        requireAuthenticatedAccountId: async () => {
+          if (!authenticated) throw new actual.UnauthenticatedAccountError();
+          return ACCOUNT_ID;
+        },
       };
     });
     // Only the network call is faked; validateJevBaseUrlFormat is a pure function
@@ -53,6 +61,10 @@ describe("Jev settings actions", () => {
     vi.doMock("../lib/jev-probe", async () => {
       const actual = await vi.importActual<typeof import("../lib/jev-probe")>("../lib/jev-probe");
       return { ...actual, probeJev: probeMock };
+    });
+    vi.doMock("@media-track/workflow", async () => {
+      const actual = await vi.importActual<typeof import("@media-track/workflow")>("@media-track/workflow");
+      return { ...actual, sendPushNotifications: sendPushMock };
     });
     rt = await import("../lib/workflow-runtime");
     demo = await import("../lib/demo-mode");
@@ -62,6 +74,7 @@ describe("Jev settings actions", () => {
   afterEach(() => {
     vi.doUnmock("../lib/workflow-runtime");
     vi.doUnmock("../lib/jev-probe");
+    vi.doUnmock("@media-track/workflow");
     vi.resetModules();
     if (prevDemo !== undefined) process.env.MEDIA_TRACK_DEMO_MODE = prevDemo;
     else delete process.env.MEDIA_TRACK_DEMO_MODE;
@@ -311,6 +324,28 @@ describe("Jev settings actions", () => {
         demo.DemoReadOnlyError,
       );
       expect(probeMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("authentication guard", () => {
+    it("rejects unauthenticated saveJevConfigAction before probing or writing", async () => {
+      authenticated = false;
+      const result = await actions.saveJevConfigAction({
+        apiKey: "sk-or-1",
+        baseUrl: "https://openrouter.ai/api/alpha/decisions",
+      });
+      expect(result.success).toBe(false);
+      expect(probeMock).not.toHaveBeenCalled();
+      expect(await repo.getAccountSetting(ACCOUNT_ID, rt.JEV_API_KEY_SETTING_KEY)).toBeNull();
+    });
+
+    it("rejects unauthenticated testPushNotificationAction before sending push notifications", async () => {
+      authenticated = false;
+      const result = await actions.testPushNotificationAction({
+        webhook: "https://example.com/hook",
+      });
+      expect(result.success).toBe(false);
+      expect(sendPushMock).not.toHaveBeenCalled();
     });
   });
 });

@@ -86,6 +86,21 @@ describe("channel-supervisor lifecycle & concurrency guarantees", () => {
     // Reload during active update hold must stay stopped!
     await reloadChannel("acct_1", "telegram");
     expect(getActiveChannelCountForTests()).toBe(0);
+
+    // When update hold expires (TTL passes) -> next pollUpdateHoldOnce automatically re-wakes paused channels!
+    const afterExpiry = await pollUpdateHoldOnce(now + 65_000);
+    expect(afterExpiry).toBe(false);
+    expect(getActiveChannelCountForTests()).toBe(2);
+
+    // Explicit clearUpdateHold() also wakes channels after a second hold cycle
+    const now2 = Date.now();
+    setUpdateHold(now2, 60_000);
+    expect(await pollUpdateHoldOnce(now2 + 50)).toBe(true);
+    expect(getActiveChannelCountForTests()).toBe(0);
+
+    clearUpdateHold();
+    expect(await pollUpdateHoldOnce(now2 + 100)).toBe(false);
+    expect(getActiveChannelCountForTests()).toBe(2);
   });
 
   it("withAccountChannelTransition runs afterReconcile after startup and unblocks recovery when a failed stop confirms inactive", async () => {

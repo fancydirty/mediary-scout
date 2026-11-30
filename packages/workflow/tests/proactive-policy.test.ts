@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { NotificationEvent } from "../src/domain.js";
+import { formatDailyDigestPushText } from "../src/notification-report.js";
 import {
   evaluateProactiveNotificationPolicy,
   isWithinQuietHours,
@@ -114,5 +115,76 @@ describe("proactive-policy (PROACTIVE.md runtime enforcement)", () => {
     expect(parsed.pauseAll).toBe(false);
     expect(parsed.suppressRoutine).toBe(true);
     expect(parsed.mutedKeywords).toEqual(["烂片"]);
+  });
+
+  it("suppresses real no-change daily_digest produced by formatDailyDigestPushText while allowing digests with updates", () => {
+    const defaultPolicy = parseProactivePolicy(`# 主动提醒与边界
+
+## 绝不打扰我
+- 毫无变化的例行巡检结果
+- 已经被我拒绝过的同类片源或避雷题材
+
+## 频率与安静时段
+- 安静时段：未启用（如需夜间免打扰，可改为「安静时段：00:00 – 05:30」）`);
+
+    const makeShowReport = (titleName: string, kind: "already_current" | "episodes_acquired"): NotificationEvent => ({
+      id: `n_${titleName}`,
+      workflowRunId: "run_sweep",
+      kind,
+      title: titleName,
+      body: "",
+      createdAt: "2026-11-30T04:00:00.000Z",
+      trigger: "scheduled",
+      report: {
+        titleName,
+        mediaType: "tv",
+        seasonLabel: "第 1 季",
+        status: "airing",
+        newlyObtained: kind === "already_current" ? [] : ["E05"],
+        realMissing: [],
+        lines: kind === "already_current" ? ["已是最新"] : ["新增 E05"],
+      },
+    });
+
+    // 1. All 3 shows unchanged -> formatDailyDigestPushText emits "本次巡检无更新，已检查 3 部追踪剧集。"
+    const noChangeBody = formatDailyDigestPushText([
+      makeShowReport("三体", "already_current"),
+      makeShowReport("繁花", "already_current"),
+      makeShowReport("漫长的季节", "already_current"),
+    ]);
+    expect(noChangeBody).toBe("本次巡检无更新，已检查 3 部追踪剧集。");
+
+    expect(
+      evaluateProactiveNotificationPolicy({
+        policy: defaultPolicy,
+        notification: makeNotice({
+          kind: "daily_digest",
+          title: "每日巡检",
+          body: noChangeBody,
+        }),
+        now: new Date("2026-11-30T04:00:00.000Z"),
+      }),
+    ).toEqual({ allow: false, reason: "routine_suppressed" });
+
+    // 2. Digest with at least one updated show MUST still be allowed (even when other shows are unchanged)
+    const updatedBody = formatDailyDigestPushText([
+      makeShowReport("无更新物语", "episodes_acquired"),
+      makeShowReport("三体", "already_current"),
+    ]);
+    expect(
+      evaluateProactiveNotificationPolicy({
+        policy: defaultPolicy,
+        notification: makeNotice({
+          kind: "daily_digest",
+          title: "每日巡检",
+          body: updatedBody,
+        }),
+        now: new Date("2026-11-30T04:00:00.000Z"),
+      }),
+    ).toEqual({ allow: true });
+
+    // 3. Explicit negation in PROACTIVE.md keeps routine digests enabled
+    const negatedRoutine = parseProactivePolicy("不要跳过无变化巡检，保留毫无变化的例行巡检结果");
+    expect(negatedRoutine.suppressRoutine).toBe(false);
   });
 });

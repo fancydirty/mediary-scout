@@ -4,6 +4,11 @@ import type { LocalSubtitle, PlaybackProgress } from "@media-track/workflow";
 
 let mockSubtitles: LocalSubtitle[] = [];
 let mockProgress: PlaybackProgress[] = [];
+let mockAccountId = "acct_default";
+let mockDemoMode = false;
+let mockDetailResult: Record<string, unknown> | null = null;
+const mockAccountSettings = new Map<string, string>();
+const getDetailViewMock = vi.fn(async (..._args: unknown[]) => mockDetailResult);
 
 vi.mock("next/headers", () => ({
   headers: async () => new Headers(),
@@ -18,29 +23,21 @@ vi.mock("next/server", async () => {
 });
 
 vi.mock("../../../../lib/demo-mode", () => ({
-  isDemoMode: () => false,
+  isDemoMode: () => mockDemoMode,
 }));
 
-vi.mock("../../../../lib/title-hub", () => ({
-  getDetailView: async () => ({
-    kind: "movie",
-    tmdbId: 157336,
-    title: "星际穿越",
-    year: 2014,
-    overview: "太空探索",
-    embyItemId: "mv_157336",
-    posterPath: "/p.jpg",
-    backdropPath: "/b.jpg",
-    progressLabel: null,
-  }),
+vi.mock("../../../../lib/library-catalog", () => ({
+  getDetailView: (...args: unknown[]) => getDetailViewMock(...args),
 }));
 
 vi.mock("../../../../lib/workflow-runtime", () => ({
-  getCurrentAccountId: async () => "acct_default",
+  getCurrentAccountId: async () => mockAccountId,
   isRemoteRequest: () => false,
   resolveGlobalWorkspace: async () => ({ storageId: undefined }),
   getWorkflowRepository: () => ({
     getSetting: async () => "0",
+    getAccountSetting: async (acct: string, key: string) =>
+      mockAccountSettings.get(`${acct}::${key}`) ?? null,
     listPlaybackProgress: async () => mockProgress,
     listLocalSubtitles: async () => mockSubtitles,
   }),
@@ -50,6 +47,21 @@ import { GET } from "./route";
 
 describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () => {
   beforeEach(() => {
+    mockAccountId = "acct_default";
+    mockDemoMode = false;
+    mockAccountSettings.clear();
+    mockDetailResult = {
+      kind: "movie",
+      tmdbId: 157336,
+      title: "星际穿越",
+      year: 2014,
+      overview: "太空探索",
+      embyItemId: "mv_157336",
+      posterPath: "/p.jpg",
+      backdropPath: "/b.jpg",
+      progressLabel: null,
+    };
+    getDetailViewMock.mockClear();
     mockSubtitles = [
       {
         id: "lsub_1111111111111111",
@@ -221,6 +233,74 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
       expect.objectContaining({ id: "lsub_e01_chi", displayTitle: "简体中文 (ASS)", isDefault: true }),
       expect.objectContaining({ id: "lsub_e02_eng", displayTitle: "English (SRT)", isDefault: false }),
       expect.objectContaining({ id: "lsub_e02_chi", displayTitle: "简体中文 (ASS)", isDefault: true }),
+    ]);
+  });
+
+  it("enforces 401 BEFORE calling getDetailView so unauthenticated callers cannot probe resource existence", async () => {
+    mockAccountId = "acct_unauthenticated";
+    mockDemoMode = false;
+    mockDetailResult = null; // would return 404 if getDetailView ran before auth!
+
+    const res = await GET(new NextRequest("http://localhost:3300/api/media/999999"), {
+      params: Promise.resolve({ tmdbId: "999999" }),
+    });
+    expect(res.status).toBe(401);
+    expect(getDetailViewMock).not.toHaveBeenCalled();
+
+    // Demo mode still allows public preview read
+    mockDemoMode = true;
+    mockDetailResult = {
+      kind: "movie",
+      tmdbId: 157336,
+      title: "星际穿越",
+      year: 2014,
+      overview: "太空探索",
+      embyItemId: "mv_157336",
+      posterPath: "/p.jpg",
+      backdropPath: "/b.jpg",
+      progressLabel: null,
+    };
+    const demoRes = await GET(new NextRequest("http://localhost:3300/api/media/157336"), {
+      params: Promise.resolve({ tmdbId: "157336" }),
+    });
+    expect(demoRes.status).toBe(200);
+    expect(getDetailViewMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("honors explicit DB subtitle default (including .sup track) over auto-heuristic and falls back cleanly if stale", async () => {
+    // Explicitly pick the .sup track as default for scope "1:"
+    mockAccountSettings.set(
+      "acct_default::subtitle_defaults:movie:157336",
+      JSON.stringify({ "1:": "lsub_3333333333333333" }),
+    );
+    const res = await GET(new NextRequest("http://localhost:3300/api/media/157336"), {
+      params: Promise.resolve({ tmdbId: "157336" }),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      subtitles: Array<{ id: string; isDefault: boolean }>;
+    };
+    expect(json.subtitles).toEqual([
+      expect.objectContaining({ id: "lsub_1111111111111111", isDefault: false }),
+      expect.objectContaining({ id: "lsub_2222222222222222", isDefault: false }),
+      expect.objectContaining({ id: "lsub_3333333333333333", isDefault: true }),
+    ]);
+
+    // Stale saved ID falls back to the Chinese text heuristic
+    mockAccountSettings.set(
+      "acct_default::subtitle_defaults:movie:157336",
+      JSON.stringify({ "1:": "lsub_deleted_9999999999" }),
+    );
+    const fallbackRes = await GET(new NextRequest("http://localhost:3300/api/media/157336"), {
+      params: Promise.resolve({ tmdbId: "157336" }),
+    });
+    const fallbackJson = (await fallbackRes.json()) as {
+      subtitles: Array<{ id: string; isDefault: boolean }>;
+    };
+    expect(fallbackJson.subtitles).toEqual([
+      expect.objectContaining({ id: "lsub_1111111111111111", isDefault: true }),
+      expect.objectContaining({ id: "lsub_2222222222222222", isDefault: false }),
+      expect.objectContaining({ id: "lsub_3333333333333333", isDefault: false }),
     ]);
   });
 });

@@ -1,8 +1,9 @@
 "use client";
 
-import { LoaderCircle, QrCode, RefreshCw } from "lucide-react";
+import { Check, LoaderCircle, QrCode, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "../lib/use-router";
+import { Button } from "./ui/button";
 
 /** 123 的 QR session 是无状态的:{ uniID, qrcodeContent } 就是全部——没有天翼那种
  *  cookie jar 滚动回传,轮询只带 uniID,confirm 只带轮询拿到的 90 天 token。 */
@@ -122,33 +123,41 @@ export function Pan123QrConnect() {
   }
 
   return (
-    <div className="qr-connect">
-      <div className="qr-connect-controls">
-        <button
-          className="primary-button"
+    <div className="space-y-3.5">
+      <div className="flex flex-wrap items-center gap-3">
+        <Button
           type="button"
+          variant="primary"
+          size="sm"
+          className="h-10 px-4"
           onClick={start}
           disabled={phase === "loading" || phase === "confirming"}
         >
           {phase === "loading" ? (
-            <LoaderCircle size={14} className="spin" aria-hidden />
+            <LoaderCircle size={14} className="animate-spin" aria-hidden />
           ) : phase === "waiting" || phase === "scanned" || phase === "expired" ? (
             <RefreshCw size={14} aria-hidden />
           ) : (
             <QrCode size={14} aria-hidden />
           )}
           {phase === "idle" || phase === "done" ? "生成二维码" : "重新生成"}
-        </button>
+        </Button>
       </div>
-      <p className="qr-hint">用 123网盘 App 扫码登录（约 90 天有效）；凭证持久化到数据库，自动用于后续转存。</p>
+      <p className="text-xs leading-relaxed text-[var(--m2-ink-2)]">
+        用 123网盘 App 扫码登录（约 90 天有效）；凭证持久化到本机数据库，自动用于后续转存。
+      </p>
       {session?.qrcodeContent && (phase === "waiting" || phase === "scanned" || phase === "confirming") ? (
-        <div className="qr-frame">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={`/api/pan123/qrcode/image?content=${encodeURIComponent(session.qrcodeContent)}`}
-            alt="123网盘登录二维码"
-          />
-          <span className={`qr-status ${phase}`}>
+        <div className="flex flex-col items-center gap-3 rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-5 py-6 text-center">
+          <div className="rounded-2xl bg-white p-3 shadow-sm">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={`/api/pan123/qrcode/image?content=${encodeURIComponent(session.qrcodeContent)}`}
+              alt="123网盘登录二维码"
+              className="block h-[184px] w-[184px] max-w-full object-contain"
+            />
+          </div>
+          <span className={phase === "waiting" ? "m2-badge" : "m2-badge m2-badge-ok"}>
+            {phase === "confirming" ? <LoaderCircle size={12} className="animate-spin" aria-hidden /> : null}
             {phase === "waiting"
               ? "请用 123网盘 App 扫码"
               : phase === "scanned"
@@ -158,8 +167,17 @@ export function Pan123QrConnect() {
         </div>
       ) : null}
       {message ? (
-        <p className="panel-note" style={{ marginTop: 10 }}>
-          {message}
+        <p
+          className={`flex items-center gap-1.5 text-xs leading-relaxed ${
+            phase === "done"
+              ? "font-medium text-[var(--m2-accent-text)]"
+              : phase === "expired"
+                ? "text-[var(--m2-warn)]"
+                : "text-[var(--m2-danger)]"
+          }`}
+        >
+          {phase === "done" ? <Check size={14} aria-hidden /> : null}
+          <span>{message}</span>
         </p>
       ) : null}
     </div>

@@ -4,13 +4,36 @@ import {
   decodeSubtitleBytes,
   deleteLocalSubtitleFileAndRecord,
   getSubtitleFormatSpec,
+  normalizeSubtitleScopeKey,
+  parseSubtitleDefaultsMap,
   readLocalSubtitleFile,
   sanitizeAssForBrowser,
+  subtitleDefaultsSettingKey,
 } from "@media-track/workflow";
 import { SUBTITLE_NO_STORE, requireSubtitleApiAuth } from "../../../../lib/subtitle-api-auth";
 import { getWorkflowRepository } from "../../../../lib/workflow-runtime";
 
 const ALLOWED_FORMATS = new Set(["", "vtt", "ass"]);
+const SUBTITLE_ID_RE = /^lsub_[a-f0-9]{16,64}$/i;
+const SUBTITLE_TRANSFORM_ETAG_VERSION = "v2";
+const subtitleDefaultsLocks = new Map<string, Promise<unknown>>();
+
+async function serializeSubtitleDefaultsWrite<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = subtitleDefaultsLocks.get(lockKey) ?? Promise.resolve();
+  const run = prev.catch(() => undefined).then(fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  subtitleDefaultsLocks.set(lockKey, tail);
+  try {
+    return await run;
+  } finally {
+    if (subtitleDefaultsLocks.get(lockKey) === tail) {
+      subtitleDefaultsLocks.delete(lockKey);
+    }
+  }
+}
 
 function matchesIfNoneMatch(headerValue: string | null, etag: string): boolean {
   if (!headerValue) return false;
@@ -75,7 +98,7 @@ export async function GET(
     );
   }
 
-  const etag = `"${record.sha256}-${format || record.ext}"`;
+  const etag = `"${SUBTITLE_TRANSFORM_ETAG_VERSION}-${record.sha256}-${format || record.ext}"`;
   const commonHeaders = {
     ETag: etag,
     "Cache-Control": "private, max-age=300",
@@ -158,6 +181,115 @@ export async function GET(
   });
 }
 
+export async function PATCH(
+  request: NextRequest,
+  context: { params: Promise<{ id: string }> },
+) {
+  await connection();
+  const auth = await requireSubtitleApiAuth(request, { mutating: true });
+  if (!auth.ok) return auth.response;
+
+  const contentType = request.headers.get("content-type") ?? "";
+  if (contentType && !contentType.toLowerCase().includes("application/json")) {
+    return NextResponse.json(
+      { error: "请求必须使用 JSON 格式" },
+      { status: 415, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  const { id } = await context.params;
+  const trimmed = id?.trim() ?? "";
+  if (!trimmed || !SUBTITLE_ID_RE.test(trimmed)) {
+    return NextResponse.json(
+      { error: "无效的字幕 ID" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  let isDefault = true;
+  const rawBody = await request.text();
+  if (rawBody.trim().length > 0) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      return NextResponse.json(
+        { error: "请求参数格式无效" },
+        { status: 400, headers: SUBTITLE_NO_STORE },
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return NextResponse.json(
+        { error: "请求参数格式无效" },
+        { status: 400, headers: SUBTITLE_NO_STORE },
+      );
+    }
+    const rawIsDefault = (parsed as { isDefault?: unknown }).isDefault;
+    if (rawIsDefault !== undefined) {
+      if (typeof rawIsDefault !== "boolean") {
+        return NextResponse.json(
+          { error: "isDefault 必须为布尔值" },
+          { status: 400, headers: SUBTITLE_NO_STORE },
+        );
+      }
+      isDefault = rawIsDefault;
+    }
+  }
+
+  const repository = getWorkflowRepository();
+  if (
+    typeof repository.getAccountSetting !== "function" ||
+    typeof repository.setAccountSetting !== "function"
+  ) {
+    return NextResponse.json(
+      { error: "当前存储不支持设置默认字幕" },
+      { status: 501, headers: SUBTITLE_NO_STORE },
+    );
+  }
+  const record = repository.getLocalSubtitleById
+    ? await repository.getLocalSubtitleById({ accountId: auth.accountId, id: trimmed })
+    : null;
+  if (!record) {
+    return NextResponse.json(
+      { error: "字幕不存在" },
+      { status: 404, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  const settingKey = subtitleDefaultsSettingKey(record.mediaType, record.tmdbId);
+  const lockKey = `${auth.accountId}::${settingKey}`;
+  const updated = await serializeSubtitleDefaultsWrite(lockKey, async () => {
+    const stillExists = repository.getLocalSubtitleById
+      ? await repository.getLocalSubtitleById({ accountId: auth.accountId, id: trimmed })
+      : null;
+    if (!stillExists) {
+      return false;
+    }
+    const currentRaw = await repository.getAccountSetting(auth.accountId, settingKey);
+    const nextMap = parseSubtitleDefaultsMap(currentRaw);
+    const scopeKey = normalizeSubtitleScopeKey(stillExists.seasonNumber, stillExists.episodeCode);
+    if (isDefault) {
+      nextMap[scopeKey] = stillExists.id;
+    } else if (nextMap[scopeKey] === stillExists.id) {
+      delete nextMap[scopeKey];
+    }
+    await repository.setAccountSetting(auth.accountId, settingKey, JSON.stringify(nextMap));
+    return true;
+  });
+
+  if (!updated) {
+    return NextResponse.json(
+      { error: "字幕不存在" },
+      { status: 404, headers: SUBTITLE_NO_STORE },
+    );
+  }
+
+  return NextResponse.json(
+    { ok: true, id: record.id, isDefault },
+    { status: 200, headers: SUBTITLE_NO_STORE },
+  );
+}
+
 export async function DELETE(
   request: NextRequest,
   context: { params: Promise<{ id: string }> },
@@ -168,7 +300,7 @@ export async function DELETE(
 
   const { id } = await context.params;
   const trimmed = id?.trim() ?? "";
-  if (!trimmed || !/^lsub_[a-f0-9]{16,64}$/i.test(trimmed)) {
+  if (!trimmed || !SUBTITLE_ID_RE.test(trimmed)) {
     return NextResponse.json(
       { error: "无效的字幕 ID" },
       { status: 400, headers: SUBTITLE_NO_STORE },
@@ -187,5 +319,24 @@ export async function DELETE(
       { status: 404, headers: SUBTITLE_NO_STORE },
     );
   }
+
+  if (
+    typeof repository.getAccountSetting === "function" &&
+    typeof repository.setAccountSetting === "function"
+  ) {
+    const settingKey = subtitleDefaultsSettingKey(deleted.mediaType, deleted.tmdbId);
+    const lockKey = `${auth.accountId}::${settingKey}`;
+    await serializeSubtitleDefaultsWrite(lockKey, async () => {
+      const nextMap = parseSubtitleDefaultsMap(
+        await repository.getAccountSetting(auth.accountId, settingKey),
+      );
+      const scopeKey = normalizeSubtitleScopeKey(deleted.seasonNumber, deleted.episodeCode);
+      if (nextMap[scopeKey] === deleted.id) {
+        delete nextMap[scopeKey];
+        await repository.setAccountSetting(auth.accountId, settingKey, JSON.stringify(nextMap));
+      }
+    });
+  }
+
   return NextResponse.json({ ok: true, id: deleted.id }, { headers: SUBTITLE_NO_STORE });
 }

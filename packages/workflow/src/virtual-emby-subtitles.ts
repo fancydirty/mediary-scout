@@ -565,6 +565,7 @@ interface UnfinalizedSubtitleTrack {
  *  one default track. */
 function finalizeSubtitleTracks(
   sortedTracks: readonly UnfinalizedSubtitleTrack[],
+  preferredLocalSubtitleId?: string,
 ): DiscoveredExternalSubtitle[] {
   const capped = sortedTracks.slice(0, MAX_SUBTITLES_PER_MEDIA_SOURCE);
   const baseLabels = capped.map((c) => {
@@ -577,6 +578,10 @@ function finalizeSubtitleTracks(
     labelTotals.set(label, (labelTotals.get(label) ?? 0) + 1);
   }
   const labelSeen = new Map<string, number>();
+  const hasExplicitDefault = Boolean(
+    preferredLocalSubtitleId &&
+      capped.some((c) => c.source === "local" && c.localSubtitleId === preferredLocalSubtitleId),
+  );
 
   return capped.map((c, idx) => {
     const baseLabel = baseLabels[idx]!;
@@ -584,8 +589,9 @@ function finalizeSubtitleTracks(
     labelSeen.set(baseLabel, count);
     const displayTitle =
       (labelTotals.get(baseLabel) ?? 0) > 1 ? `${baseLabel} #${count}` : baseLabel;
-    const isDefault =
-      idx === 0 && (c.language === "chi" || (capped.length === 1 && c.isText));
+    const isDefault = hasExplicitDefault
+      ? c.source === "local" && c.localSubtitleId === preferredLocalSubtitleId
+      : idx === 0 && (c.language === "chi" || (capped.length === 1 && c.isText));
     return {
       index: idx + 1,
       fileId: c.fileId,
@@ -642,6 +648,7 @@ function rankForSubtitleLabel(language: string, title: string, fileName: string)
 export function mergeExternalSubtitles(input: {
   localSubtitles: readonly LocalSubtitle[];
   driveSubtitles: readonly DiscoveredExternalSubtitle[];
+  preferredLocalSubtitleId?: string;
 }): DiscoveredExternalSubtitle[] {
   if (input.localSubtitles.length === 0) {
     return [...input.driveSubtitles];
@@ -736,6 +743,7 @@ export function mergeExternalSubtitles(input: {
       source: c.isLocal ? ("local" as const) : ("drive" as const),
       ...(c.localSubtitleId ? { localSubtitleId: c.localSubtitleId } : {}),
     })),
+    input.preferredLocalSubtitleId,
   );
 }
 

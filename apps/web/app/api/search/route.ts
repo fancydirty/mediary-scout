@@ -1,7 +1,7 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../lib/demo-mode";
 import { getSearchView } from "../../../lib/search-page";
-import { getInProgressTitles, getLibraryWall } from "../../../lib/title-hub";
+import { getInProgressTitles, getLibraryWall } from "../../../lib/library-catalog";
 import { getCurrentAccountId, resolveGlobalWorkspace } from "../../../lib/workflow-runtime";
 
 export interface DualSearchLocalItem {
@@ -96,7 +96,9 @@ export async function GET(request: NextRequest) {
   }
 
   const searchView = await getSearchView(q, storageId);
-  const inProgressIds = new Set(inProgress.map((t) => t.tmdbId));
+  const inProgressKeys = new Set(
+    inProgress.map((t) => `${t.type === "movie" ? "movie" : "tv"}:${t.tmdbId}`),
+  );
   const localKeys = new Set(
     wall.map((e) => `${e.type === "movie" ? "movie" : "tv"}:${e.tmdbId}`),
   );
@@ -115,7 +117,9 @@ export async function GET(request: NextRequest) {
             posterPath: c.posterPath,
             overview: c.overview,
             seasonNumbers: c.seasonNumbers,
-            acquiring: inProgressIds.has(c.tmdbId) || c.action.state === "active_workflow",
+            acquiring:
+              inProgressKeys.has(`${c.mediaType}:${c.tmdbId}`) ||
+              c.action.state === "active_workflow",
             actionState: c.action.state,
             actionLabel: c.action.label,
             actionDisabled: c.action.disabled,

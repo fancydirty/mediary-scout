@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useTransition } from "react";
+import { X } from "lucide-react";
 import { useRouter } from "../lib/use-router";
 
 /**
@@ -42,14 +43,14 @@ export function DismissAttentionButton({ id }: { id: string }) {
   return (
     <button
       type="button"
-      className="attention-item-dismiss"
+      className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--m2-ink-3)] transition hover:bg-[var(--m2-ghost-bg)] hover:text-[var(--m2-ink)] disabled:cursor-not-allowed disabled:opacity-40"
       data-dismiss-id={id}
       onClick={() => void dismiss()}
       disabled={pending}
       aria-label="删除此条提醒"
       title="删除此条"
     >
-      ✕
+      <X size={14} aria-hidden />
     </button>
   );
 }

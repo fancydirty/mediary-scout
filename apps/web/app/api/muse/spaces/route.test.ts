@@ -3,6 +3,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { NextRequest } from "next/server";
 import { InMemoryWorkflowRepository } from "@media-track/workflow";
 
+vi.mock("server-only", () => ({}));
+
 class TrackingSpacesRepo extends InMemoryWorkflowRepository {
   public upsertCalls = 0;
   public deleteCalls = 0;
@@ -38,32 +40,45 @@ vi.mock("../../../../lib/demo-mode", () => ({
   isDemoMode: () => demoMode,
 }));
 
-vi.mock("../../../../lib/cinema-library", () => ({
-  getCinemaLibraryData: async () => {
-    if (failLibrarySampling) {
-      throw new Error("Transient DB sample error");
-    }
-    return {
-      libraryCount: 2,
-      continueWatching: [],
-      posterEntries: [
-        {
-          tmdbId: 157336,
-          title: "星际穿越",
-          year: 2014,
-          type: "movie",
-          overview: "硬科幻",
-        },
-      ],
-    };
-  },
-}));
+vi.mock("../../../../lib/cinema-library", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../../lib/cinema-library")>();
+  return {
+    ...actual,
+    getCinemaLibraryData: async () => {
+      if (failLibrarySampling) {
+        throw new Error("Transient DB sample error");
+      }
+      return {
+        libraryCount: 2,
+        continueWatching: [],
+        posterEntries: [
+          {
+            tmdbId: 157336,
+            title: "星际穿越",
+            year: 2014,
+            type: "movie",
+            overview: "硬科幻",
+          },
+        ],
+      };
+    },
+  };
+});
 
 vi.mock("../../../../lib/workflow-runtime", () => ({
   ensureDemoSeeded: async () => undefined,
   getCurrentAccountId: async () => currentAccountId,
   getWorkflowRepository: () => repo,
   getAccountScopedSettings: () => repo,
+  getActiveWorkspaceScope: async (storageId?: string) => ({
+    accountId: currentAccountId,
+    connectedStorageId: storageId ?? null,
+  }),
+  getQualityPreference: async () => undefined,
+  getSelectionPreference: async () => undefined,
+  getPausedAutoChaseIds: async () => [],
+  getDailySweepTimes: async () => ["06:00"],
+  notificationWindowSince: () => "2026-11-01T00:00:00.000Z",
   resolveAgentModelConfig: async () => ({
     baseURL: mockLlmBaseUrl,
     modelId: "test-space-model",
@@ -274,5 +289,110 @@ describe("/api/muse/spaces route (CSRF, Auth, Validation, Built-in Kind/Reset, L
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("returns live stateFingerprint on GET (changing on Emby progress & drive freeze), skips DB write on source=unchanged, and enforces 64KB specJson cap", async () => {
+    // 1. Live stateFingerprint detects Emby watch progress & drive freeze
+    await repo.upsertConnectedStorage({
+      id: "cs_live",
+      accountId: "acct_default",
+      provider: "pan115",
+      providerUid: "uid_1",
+      label: "115主力盘",
+      payload: {},
+      createdAt: "2026-11-30T00:00:00.000Z",
+    });
+    const g1 = (await (await GET(new NextRequest("http://localhost:3300/api/muse/spaces"))).json()) as {
+      stateFingerprint: string;
+      hasSpaceAttention: boolean;
+    };
+    expect(g1.stateFingerprint).toMatch(/^[a-f0-9]{16}$/);
+    expect(g1.hasSpaceAttention).toBe(false);
+
+    await repo.upsertPlaybackProgress({
+      accountId: "acct_default",
+      tmdbId: 157336,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeNumber: 1,
+      positionTicks: 0,
+      durationTicks: 10000_0000000,
+      played: true,
+      playCount: 1,
+      lastPlayedAt: "2026-11-30T12:00:00.000Z",
+    });
+    const g2 = (await (await GET(new NextRequest("http://localhost:3300/api/muse/spaces"))).json()) as {
+      stateFingerprint: string;
+      hasSpaceAttention: boolean;
+    };
+    expect(g2.stateFingerprint).not.toBe(g1.stateFingerprint);
+
+    await repo.setConnectedStorageStatus("cs_live", "frozen", "登录失效", "2026-11-30T12:05:00.000Z");
+    const g3 = (await (await GET(new NextRequest("http://localhost:3300/api/muse/spaces"))).json()) as {
+      stateFingerprint: string;
+      hasSpaceAttention: boolean;
+    };
+    expect(g3.stateFingerprint).not.toBe(g2.stateFingerprint);
+    expect(g3.hasSpaceAttention).toBe(true);
+
+    // 2. When LLM fails AND zero deterministic rules match -> source="unchanged" & ZERO upsert calls
+    llmReplies = ["无解析文本", "无补丁", "依然无补丁"];
+    const unchangedRes = await POST(
+      new NextRequest("http://localhost:3300/api/muse/spaces", {
+        method: "POST",
+        headers: { host: "localhost:3300", origin: "http://localhost:3300", "content-type": "application/json" },
+        body: JSON.stringify({ slug: "tonight", instruction: "随便搞搞更有艺术感" }),
+      }),
+    );
+    expect(unchangedRes.status).toBe(200);
+    const unchangedJson = (await unchangedRes.json()) as {
+      ok: boolean;
+      unchanged?: boolean;
+      source: string;
+      message?: string;
+    };
+    expect(unchangedJson.unchanged).toBe(true);
+    expect(unchangedJson.source).toBe("unchanged");
+    expect(unchangedJson.message).toContain("未能识别有效调整条件");
+    expect(repo.upsertCalls).toBe(0);
+
+    // 2b. Creating a BRAND-NEW custom slug when source="unchanged" MUST fail with 422 (never fake ok:true!)
+    llmReplyIdx = 0;
+    llmReplies = ["无解析文本", "无补丁", "依然无补丁"];
+    const brandNewUnchanged = await POST(
+      new NextRequest("http://localhost:3300/api/muse/spaces", {
+        method: "POST",
+        headers: { host: "localhost:3300", origin: "http://localhost:3300", "content-type": "application/json" },
+        body: JSON.stringify({ slug: "ghost-space", title: "幽灵空间", instruction: "随便搞搞更有艺术感" }),
+      }),
+    );
+    expect(brandNewUnchanged.status).toBe(422);
+    const brandNewJson = (await brandNewUnchanged.json()) as { ok: boolean; unchanged?: boolean; error?: string };
+    expect(brandNewJson.ok).toBe(false);
+    expect(brandNewJson.unchanged).toBe(true);
+    expect(repo.upsertCalls).toBe(0);
+
+    // 3. 64KB specJson cap rejects oversized LLM-generated state bloat with HTTP 400 and ZERO DB writes
+    llmReplyIdx = 0;
+    const hugeBlob = "x".repeat(70_000);
+    llmReplies = [
+      JSON.stringify({ layout: "screening", headline: "超大空间", note: "测试上限", filters: {} }),
+      JSON.stringify({
+        op: "add",
+        path: "/state/bloat",
+        value: hugeBlob,
+      }),
+    ];
+    const oversizedRes = await POST(
+      new NextRequest("http://localhost:3300/api/muse/spaces", {
+        method: "POST",
+        headers: { host: "localhost:3300", origin: "http://localhost:3300", "content-type": "application/json" },
+        body: JSON.stringify({ slug: "bloat-test", instruction: "测试64KB限制" }),
+      }),
+    );
+    expect(oversizedRes.status).toBe(400);
+    const oversizedJson = (await oversizedRes.json()) as { error?: string };
+    expect(oversizedJson.error).toContain("64 KB");
+    expect(repo.upsertCalls).toBe(0);
   });
 });

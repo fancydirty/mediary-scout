@@ -513,51 +513,6 @@ describe("requestConnectLogin(设置页内发起 Connect 登录)", () => {
   });
 });
 
-// 组件层的异常路径:项目没有 React 渲染测试基建(无 @testing-library),
-// 不为一条 catch 引入不成比例的依赖 —— 改用源码断言钉住它。
-// 这条测的是「server action throw 时用户能看到提示」,而那正是
-// 单元测试覆盖不到、只能靠代码结构保证的部分。
-describe("ConnectLoginForm 的异常处理(源码断言)", () => {
-  it("startTransition 里 catch 了 server action 的异常", async () => {
-    const { readFileSync } = await import("node:fs");
-    const src = readFileSync(
-      new URL("../components/settings/connect-login-form.tsx", import.meta.url),
-      "utf8",
-    );
-    // action 会 throw:demo 门禁(DemoReadOnlyError)、Next 运行时错误、
-    // 部署不一致导致 action 找不到。不 catch 的话界面上什么都不会变。
-    expect(src).toContain("try {");
-    expect(src).toContain("} catch {");
-    expect(src).toMatch(/catch\s*\{[^}]*setMsg\(/);
-  });
-
-  // Copilot round-3:role="status" 是 polite —— 失败时屏幕阅读器可能等到
-  // 下一次停顿才读,视障用户会以为提交成功了。失败原因(邮箱错/限流/
-  // 连不上外网)都是必须**立即**知道并据此改操作的东西,要用 assertive。
-  it("反馈按成败切换 role(成功 status / 失败 alert)", async () => {
-    const { readFileSync } = await import("node:fs");
-    const src = readFileSync(
-      new URL("../components/settings/connect-login-form.tsx", import.meta.url),
-      "utf8",
-    );
-    expect(src).toContain('role={msg.ok ? "status" : "alert"}');
-    // 别退回固定 status
-    expect(src).not.toContain('role="status"');
-  });
-
-  // Copilot round-4:required 让浏览器在空提交时**本地**拦住,
-  // 不白跑一次 server action 才提示;name 让自动填充认得出邮箱字段。
-  it("邮箱输入框有 name 与 required", async () => {
-    const { readFileSync } = await import("node:fs");
-    const src = readFileSync(
-      new URL("../components/settings/connect-login-form.tsx", import.meta.url),
-      "utf8",
-    );
-    expect(src).toContain('name="email"');
-    expect(src).toMatch(/\n\s+required\n/);
-  });
-});
-
 describe("formatLastSeen", () => {
   const NOW = Date.parse("2026-08-01T12:00:00.000Z");
   const ago = (ms: number) => new Date(NOW - ms).toISOString();

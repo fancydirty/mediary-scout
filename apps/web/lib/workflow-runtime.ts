@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { LanguageModel } from "ai";
 import { isAgentMemoryEnabled } from "./agent-memory-server";
+import { sameLlmOrigin } from "./llm-endpoint-guard";
 import { cache } from "react";
 import {
   checkLoginAllowed,
@@ -38,6 +39,7 @@ import {
   createStubAcquisitionModel,
   FREE_LLM_PRESET,
   MUSE_PROACTIVE_SETTING_KEY,
+  cleanSelectionPreferenceForPrompt,
   evaluateProactiveNotificationPolicy,
   isFreeLlmPreset,
   isBlankEnvValue,
@@ -597,13 +599,23 @@ export async function resolveSessionAccountId(signedCookie: string): Promise<str
  * has no per-key account_settings, so it reads exactly the global values it
  * always did — single-user behavior is unchanged.
  */
+export interface ScopedSettingsReader {
+  getSetting(key: string): Promise<string | null>;
+  getOwnSetting?(key: string): Promise<string | null>;
+  getGlobalSetting?(key: string): Promise<string | null>;
+}
+
 export function getAccountScopedSettings(
   accountId: string,
   /** Injectable for callers that already hold the repository (a server action
    *  that also writes through it, a test with a swapped repo). Defaults to the
    *  process-wide one, so every existing call site is unchanged. */
   repo?: Pick<WorkflowRepository, "getAccountSetting" | "getSetting">,
-): { getSetting(key: string): Promise<string | null>; getOwnSetting(key: string): Promise<string | null> } {
+): {
+  getSetting(key: string): Promise<string | null>;
+  getOwnSetting(key: string): Promise<string | null>;
+  getGlobalSetting(key: string): Promise<string | null>;
+} {
   const repository = repo ?? getWorkflowRepository();
   return {
     async getSetting(key: string): Promise<string | null> {
@@ -613,11 +625,14 @@ export function getAccountScopedSettings(
       }
       return repository.getSetting(key);
     },
-    // The account's own row only, no fallback: for the few readers that must know
-    // WHERE a value came from (getJevConfig: a URL the account chose may not carry a
-    // key the account borrowed from the instance).
+    // The account's own row only, no fallback: for readers that must enforce ownership
+    // tier pairing (getLlmConfig, resolveAgentModelConfig, getProwlarrConfig, getJevConfig)
+    // so an account-owned URL can never borrow an operator/instance API key.
     async getOwnSetting(key: string): Promise<string | null> {
       return repository.getAccountSetting(accountId, key);
+    },
+    async getGlobalSetting(key: string): Promise<string | null> {
+      return repository.getSetting(key);
     },
   };
 }
@@ -1362,6 +1377,88 @@ export const QUALITY_PREFERENCE_SETTING_KEY = "quality_preference";
 
 export const SELECTION_PREFERENCE_SETTING_KEY = "selection_preference";
 
+export const MUSE_BRAIN_TOOLS_SETTING_KEY = "muse:brain:tools";
+
+/**
+ * Derive a fence-cleaned acquisition selection hint from the user's customized
+ * Muse `TOOLS.md` (`muse:brain:tools`) when no explicit `selection_preference` is set.
+ * Preserves any active `qualityPreference` ("high"/"medium") so Spaces HD Watch
+ * continues to steer acquisition alongside the user's device/drive notes.
+ */
+export function deriveSelectionHintFromToolsBrain(
+  raw: string | null | undefined,
+  qualityPreference?: "high" | "medium",
+): string | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  let content = raw;
+  try {
+    const parsed = JSON.parse(raw) as { content?: unknown };
+    if (parsed && typeof parsed === "object" && typeof parsed.content === "string") {
+      content = parsed.content;
+    }
+  } catch {
+    // Plain legacy string fallback
+  }
+  const trimmed = content.replace(/\n{3,}/g, "\n\n").trim();
+  if (!trimmed) return undefined;
+  const prefix =
+    qualityPreference === "high"
+      ? "画质守候：优先选 4K / 2160p。\n"
+      : qualityPreference === "medium"
+        ? "画质守候：优先选 1080p。\n"
+        : "";
+  const cleaned = cleanSelectionPreferenceForPrompt(`${prefix}${trimmed}`);
+  return cleaned || undefined;
+}
+
+export const PAUSED_AUTO_CHASE_SETTING_KEY = "patrol_paused_tv_ids";
+
+/** Parse an account's non-destructively paused TV/anime auto-chase TMDB IDs.
+ *  Shows in this list stay in the library & Emby untouched, while daily patrol skips them. */
+export async function getPausedAutoChaseIds(repository: {
+  getSetting(key: string): Promise<string | null>;
+  getOwnSetting?: (key: string) => Promise<string | null>;
+}): Promise<number[]> {
+  const raw = repository.getOwnSetting
+    ? await repository.getOwnSetting(PAUSED_AUTO_CHASE_SETTING_KEY)
+    : await repository.getSetting(PAUSED_AUTO_CHASE_SETTING_KEY);
+  if (!raw?.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return Array.from(
+      new Set(
+        parsed
+          .map((n) => Number(n))
+          .filter((n) => Number.isInteger(n) && n > 0),
+      ),
+    ).sort((a, b) => a - b);
+  } catch {
+    return [];
+  }
+}
+
+export async function setPausedAutoChase(
+  accountId: string,
+  tmdbId: number,
+  paused: boolean,
+): Promise<number[]> {
+  if (!Number.isInteger(tmdbId) || tmdbId <= 0) {
+    throw new Error("无效的剧集编号");
+  }
+  const repository = getWorkflowRepository();
+  const current = await getPausedAutoChaseIds(getAccountScopedSettings(accountId));
+  const nextSet = new Set(current);
+  if (paused) {
+    nextSet.add(tmdbId);
+  } else {
+    nextSet.delete(tmdbId);
+  }
+  const next = Array.from(nextSet).sort((a, b) => a - b);
+  await repository.setAccountSetting(accountId, PAUSED_AUTO_CHASE_SETTING_KEY, JSON.stringify(next));
+  return next;
+}
+
 /** Read this account's raw saved selection_preference (own row first so an explicit ""
  *  is preserved and does not fall through to global settings; global app_settings is
  *  only consulted when the account has never written `selection_preference`). */
@@ -1406,19 +1503,50 @@ export const LLM_BASE_URL_SETTING_KEY = "llm_base_url";
 export const LLM_API_KEY_SETTING_KEY = "llm_api_key";
 export const LLM_MODEL_ID_SETTING_KEY = "llm_model_id";
 
-/** The user's configured OpenAI-compatible LLM (Settings → AI 模型). Each field is
- *  undefined when unset/blank, so `getAgentModel` cleanly falls back to .env. */
-export async function getLlmConfig(repository: {
-  getSetting(key: string): Promise<string | null>;
-}): Promise<{ baseURL: string | undefined; apiKey: string | undefined; modelId: string | undefined }> {
-  const read = async (key: string): Promise<string | undefined> => {
-    const value = (await repository.getSetting(key))?.trim();
+/** The user's configured OpenAI-compatible LLM (Settings → AI 与服务). Each field is
+ *  undefined when unset/blank, so `getAgentModel` cleanly falls back to .env.
+ *
+ *  Security invariant (multi-user cross-origin isolation):
+ *  When an account sets its OWN `llm_base_url`, its `apiKey` MUST come strictly from
+ *  that same account's `llm_api_key` — NEVER borrowed from global `app_settings`. */
+export async function getLlmConfig(
+  repository: ScopedSettingsReader,
+): Promise<{ baseURL: string | undefined; apiKey: string | undefined; modelId: string | undefined }> {
+  const readFrom = async (
+    fn: (key: string) => Promise<string | null>,
+    key: string,
+  ): Promise<string | undefined> => {
+    const value = (await fn(key))?.trim();
     return value ? value : undefined;
   };
+  if (repository.getOwnSetting) {
+    const ownBaseURL = await readFrom((k) => repository.getOwnSetting!(k), LLM_BASE_URL_SETTING_KEY);
+    const ownApiKey = await readFrom((k) => repository.getOwnSetting!(k), LLM_API_KEY_SETTING_KEY);
+    const ownModelId = await readFrom((k) => repository.getOwnSetting!(k), LLM_MODEL_ID_SETTING_KEY);
+    const modelId = ownModelId ?? (await readFrom((k) => repository.getSetting(k), LLM_MODEL_ID_SETTING_KEY));
+    if (ownBaseURL) {
+      return {
+        baseURL: ownBaseURL,
+        apiKey: ownApiKey,
+        modelId,
+      };
+    }
+    const globalBaseURL = repository.getGlobalSetting
+      ? await readFrom((k) => repository.getGlobalSetting!(k), LLM_BASE_URL_SETTING_KEY)
+      : await readFrom((k) => repository.getSetting(k), LLM_BASE_URL_SETTING_KEY);
+    const globalApiKey = repository.getGlobalSetting
+      ? await readFrom((k) => repository.getGlobalSetting!(k), LLM_API_KEY_SETTING_KEY)
+      : await readFrom((k) => repository.getSetting(k), LLM_API_KEY_SETTING_KEY);
+    return {
+      baseURL: globalBaseURL,
+      apiKey: ownApiKey ?? globalApiKey,
+      modelId,
+    };
+  }
   return {
-    baseURL: await read(LLM_BASE_URL_SETTING_KEY),
-    apiKey: await read(LLM_API_KEY_SETTING_KEY),
-    modelId: await read(LLM_MODEL_ID_SETTING_KEY),
+    baseURL: await readFrom((k) => repository.getSetting(k), LLM_BASE_URL_SETTING_KEY),
+    apiKey: await readFrom((k) => repository.getSetting(k), LLM_API_KEY_SETTING_KEY),
+    modelId: await readFrom((k) => repository.getSetting(k), LLM_MODEL_ID_SETTING_KEY),
   };
 }
 
@@ -1622,20 +1750,61 @@ export const PROWLARR_BASE_URL_SETTING_KEY = "prowlarr_base_url";
 export const PROWLARR_API_KEY_SETTING_KEY = "prowlarr_api_key";
 
 /** The user's configured Prowlarr indexer aggregator (Settings → 资源提供商).
- *  Each field undefined when unset/blank → getWorkerResourceProvider skips it. */
+ *  Each field undefined when unset/blank → getWorkerResourceProvider skips it.
+ *
+ *  Security invariant: an account-owned `prowlarr_base_url` NEVER inherits a global
+ *  or `env.PROWLARR_API_KEY` (and a DB `baseURL` differing in origin from `env.PROWLARR_BASE_URL`
+ *  never borrows `env.PROWLARR_API_KEY`), preventing cross-origin credential exfiltration. */
 export async function getProwlarrConfig(
-  repository: { getSetting(key: string): Promise<string | null> },
+  repository: ScopedSettingsReader,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ baseURL: string | undefined; apiKey: string | undefined }> {
-  const read = async (key: string, envKey: string): Promise<string | undefined> => {
-    const dbValue = (await repository.getSetting(key))?.trim();
-    if (dbValue) return dbValue;
-    const envValue = env[envKey]?.trim();
-    return envValue ? envValue : undefined;
-  };
+  const envUrl = env.PROWLARR_BASE_URL?.trim() || undefined;
+  const envKey = env.PROWLARR_API_KEY?.trim() || undefined;
+
+  if (repository.getOwnSetting) {
+    const rawOwnUrl = await repository.getOwnSetting(PROWLARR_BASE_URL_SETTING_KEY);
+    const rawOwnKey = await repository.getOwnSetting(PROWLARR_API_KEY_SETTING_KEY);
+    const ownUrl = rawOwnUrl?.trim() || undefined;
+    const ownKey = rawOwnKey?.trim() || undefined;
+    if (ownUrl) {
+      return {
+        baseURL: ownUrl,
+        apiKey: ownKey,
+      };
+    }
+    const globalUrl = repository.getGlobalSetting
+      ? (await repository.getGlobalSetting(PROWLARR_BASE_URL_SETTING_KEY))?.trim() || undefined
+      : (await repository.getSetting(PROWLARR_BASE_URL_SETTING_KEY))?.trim() || undefined;
+    const globalKey = repository.getGlobalSetting
+      ? (await repository.getGlobalSetting(PROWLARR_API_KEY_SETTING_KEY))?.trim() || undefined
+      : (await repository.getSetting(PROWLARR_API_KEY_SETTING_KEY))?.trim() || undefined;
+    if (globalUrl) {
+      const canBorrowEnvKey =
+        rawOwnKey !== "" && Boolean(envUrl && sameLlmOrigin(globalUrl, envUrl));
+      return {
+        baseURL: globalUrl,
+        apiKey: ownKey ?? (rawOwnKey === "" ? undefined : globalKey) ?? (canBorrowEnvKey ? envKey : undefined),
+      };
+    }
+    return {
+      baseURL: envUrl,
+      apiKey: ownKey ?? (rawOwnKey === "" ? undefined : globalKey ?? envKey),
+    };
+  }
+
+  const dbUrl = (await repository.getSetting(PROWLARR_BASE_URL_SETTING_KEY))?.trim() || undefined;
+  const dbKey = (await repository.getSetting(PROWLARR_API_KEY_SETTING_KEY))?.trim() || undefined;
+  if (dbUrl) {
+    const canBorrowEnvKey = Boolean(envUrl && sameLlmOrigin(dbUrl, envUrl));
+    return {
+      baseURL: dbUrl,
+      apiKey: dbKey ?? (canBorrowEnvKey ? envKey : undefined),
+    };
+  }
   return {
-    baseURL: await read(PROWLARR_BASE_URL_SETTING_KEY, "PROWLARR_BASE_URL"),
-    apiKey: await read(PROWLARR_API_KEY_SETTING_KEY, "PROWLARR_API_KEY"),
+    baseURL: envUrl,
+    apiKey: dbKey ?? envKey,
   };
 }
 
@@ -2329,10 +2498,11 @@ export async function ensureVirtualEmbyTmdbEnrichment(
   });
 }
 
-/** Background progressive warmer for Virtual Emby TMDB enrichment cache.
- *  Self-throttled (2 min while unattempted eligible backlog remains, 30 min once caught up);
- *  guarded against overlap and returns immediately when Virtual Emby is disabled, during an
- *  update hold, or in demo mode. */
+/** Background progressive warmer for TMDB cinema metadata cache (`genres`, `runtimeMinutes`,
+ *  ratings, cast, season posters, episode titles/stills). Powers Spaces mood/runtime curation,
+ *  MediaDetailSheet, AND Virtual Emby — so it warms politely regardless of whether Virtual Emby
+ *  is enabled. Self-throttled (2 min while unattempted backlog remains, 30 min once caught up);
+ *  guarded against overlap and skipped during update hold or demo mode. */
 export async function runTmdbEnrichmentWarmIfDue(): Promise<void> {
   if (isDemoMode() || tmdbWarmInFlight) return;
   const nowMs = Date.now();
@@ -2340,10 +2510,6 @@ export async function runTmdbEnrichmentWarmIfDue(): Promise<void> {
   tmdbWarmInFlight = true;
   try {
     const repository = getWorkflowRepository();
-    if (!(await isVirtualEmbyEnabled(repository))) {
-      nextTmdbWarmAtMs = nowMs + TMDB_WARM_BACKFILL_INTERVAL_MS;
-      return;
-    }
     // Reserve next window before running so concurrent checks never pile up.
     nextTmdbWarmAtMs = nowMs + TMDB_WARM_IDLE_INTERVAL_MS;
     const res = await warmLibraryTmdbEnrichment({
@@ -2362,7 +2528,7 @@ export async function runTmdbEnrichmentWarmIfDue(): Promise<void> {
     }
     if (res.fetched > 0) {
       console.log(
-        `[virtual-emby] warmed TMDB cinema metadata for ${res.fetched} item(s) (checked=${res.checkedTargets}, failed=${res.failed}, hasMore=${res.hasMore})`,
+        `[tmdb-enrichment] warmed TMDB cinema metadata for ${res.fetched} item(s) (checked=${res.checkedTargets}, failed=${res.failed}, hasMore=${res.hasMore})`,
       );
     }
   } finally {
@@ -2449,6 +2615,23 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
     const accountId = await getCurrentAccountId();
     const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(getAccountScopedSettings(accountId));
     const parents = await getWorkerStorageParents(accountId);
+    const pausedByAccount = new Map<string, Promise<Set<number>>>();
+    const isPatrolPaused = async (target: {
+      accountId: string;
+      tmdbId: number;
+      mediaType: "movie" | "tv" | "anime";
+    }): Promise<boolean> => {
+      if (target.mediaType === "movie") return false;
+      let load = pausedByAccount.get(target.accountId);
+      if (!load) {
+        load = getPausedAutoChaseIds(getAccountScopedSettings(target.accountId))
+          .then((ids) => new Set(ids))
+          .catch(() => new Set<number>());
+        pausedByAccount.set(target.accountId, load);
+      }
+      const set = await load;
+      return set.has(target.tmdbId);
+    };
     result = await runScheduledType3Monitoring({
       repository,
       resourceProvider: await getWorkerResourceProvider(),
@@ -2466,6 +2649,7 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
       resolveDriveId: defaultDriveIdOf,
       resolveAccountContext: buildAccountContextResolver(),
       onAuthErrorFreeze: (id, reason) => freezeConnectedStorage(id, reason),
+      isPatrolPaused,
       mayStartRun: () => {
         const allowed = mayStartRun();
         if (!allowed) heldBack = true;
@@ -3294,7 +3478,7 @@ export async function workerHasConfiguredDrive(): Promise<boolean> {
 }
 
 const NO_CONNECTED_DRIVE_MESSAGE =
-  "尚未连接可用网盘，请先在「设置 → 网盘连接」中绑定网盘后再试。";
+  "尚未连接可用网盘，请先在「设置 → 网盘」中绑定网盘后再试。";
 
 function createUnconfiguredStorageExecutor(): StorageExecutor {
   const fail = async (): Promise<never> => {
@@ -3453,7 +3637,7 @@ async function getWorkerStorageParents(
  *  `source` 标记生效值来自哪一层（DB 层参与了任何一项就算 db）：设置页（Task 4）
  *  用它判定免费档（"free-preset"）与「来自环境变量」的呈现，不用再跑一次 predicate。 */
 export async function resolveAgentModelConfig(
-  repository: { getSetting(key: string): Promise<string | null> },
+  repository: ScopedSettingsReader,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ apiKey?: string; baseURL?: string; modelId?: string; source: "db" | "env" | "free-preset" }> {
   const llm = await getLlmConfig(repository);
@@ -3464,11 +3648,27 @@ export async function resolveAgentModelConfig(
   // 自 @media-track/workflow 导入，单一谓词，无跨包复制体）。DB→env 的 ??
   // 不动：DB 值 undefined 才看 env 是既有语义（DB 空串已在 getLlmConfig 归一为
   // undefined）。
-  const pickEnvValue = (modern: string | undefined, legacy: string | undefined): string | undefined =>
-    isBlankEnvValue(modern) ? legacy : modern;
-  const apiKey = llm.apiKey ?? pickEnvValue(env.AGENT_MODEL_API_KEY, env.XIAOMI_MIMO_API_KEY);
-  const baseURL = llm.baseURL ?? pickEnvValue(env.AGENT_MODEL_BASE_URL, env.XIAOMI_MIMO_BASE_URL);
-  const modelId = llm.modelId ?? pickEnvValue(env.AGENT_MODEL_ID, env.XIAOMI_MIMO_MODEL_ID);
+  const pickEnvValue = (modern: string | undefined, legacy: string | undefined): string | undefined => {
+    const picked = isBlankEnvValue(modern) ? legacy : modern;
+    return isBlankEnvValue(picked) ? undefined : picked;
+  };
+  const envApiKey = pickEnvValue(env.AGENT_MODEL_API_KEY, env.XIAOMI_MIMO_API_KEY);
+  const envBaseURL = pickEnvValue(env.AGENT_MODEL_BASE_URL, env.XIAOMI_MIMO_BASE_URL);
+  const envModelId = pickEnvValue(env.AGENT_MODEL_ID, env.XIAOMI_MIMO_MODEL_ID);
+
+  // Ownership-tier isolation: an account-owned `llm_base_url` NEVER borrows the operator's
+  // env key (`AGENT_MODEL_API_KEY` / `XIAOMI_MIMO_API_KEY`); even a global/unscoped DB
+  // `llm_base_url` only borrows env key when sharing the exact same origin as `envBaseURL`.
+  const ownBaseURL = repository.getOwnSetting
+    ? (await repository.getOwnSetting(LLM_BASE_URL_SETTING_KEY))?.trim() || undefined
+    : undefined;
+  const canBorrowEnvKey =
+    !ownBaseURL &&
+    (!llm.baseURL || Boolean(envBaseURL && sameLlmOrigin(llm.baseURL, envBaseURL)));
+
+  const apiKey = llm.apiKey ?? (canBorrowEnvKey ? envApiKey : undefined);
+  const baseURL = llm.baseURL ?? envBaseURL;
+  const modelId = llm.modelId ?? envModelId;
   // 出厂回落：只看 baseURL 与 modelId（都比 env 层的「三键全空」宽一档，理由见上）。
   if (isBlankEnvValue(baseURL) && isBlankEnvValue(modelId)) {
     // 不带 apiKey：FREE_LLM_PRESET 本就只有 baseURL/modelId，残留 key 就地丢弃（②）。
@@ -3538,7 +3738,13 @@ async function getAgentModel(repository: {
   const adapter = env.MEDIA_TRACK_AGENT_ADAPTER === "vercel-ai" ? "vercel-ai" : "fake";
   const preferredLanguage = await getPreferredLanguage(repository);
   const qualityPreference = await getQualityPreference(repository);
-  const selectionPreference = await getSelectionPreference(repository);
+  let selectionPreference = await getSelectionPreference(repository);
+  if (selectionPreference === undefined) {
+    const rawToolsBrain = repository.getOwnSetting
+      ? await repository.getOwnSetting(MUSE_BRAIN_TOOLS_SETTING_KEY)
+      : await repository.getSetting(MUSE_BRAIN_TOOLS_SETTING_KEY);
+    selectionPreference = deriveSelectionHintFromToolsBrain(rawToolsBrain, qualityPreference);
+  }
 
   // Resolve the live model config the SAME way the test action does (shared
   // resolver) — DB-first, then .env, then the shipped free preset
@@ -4369,6 +4575,7 @@ export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: st
   if (!accessToken || !refreshToken) {
     throw new Error("请填写光鸭 access_token 与 refresh_token。");
   }
+  await requireAuthenticatedAccountId();
   // Pin a stable device id ONCE at connect time. Persisting it (vs. letting the
   // client auto-generate a fresh one each worker run) keeps the `Did` header
   // constant across runs, so 光鸭's risk control sees one device, not many.
@@ -4466,6 +4673,7 @@ export async function connectTianyiSson(sson: string): Promise<{ providerUid: st
   if (!trimmed) {
     throw new Error("请粘贴天翼 SSON cookie。");
   }
+  await requireAuthenticatedAccountId();
   const { TianyiQrLoginClient } = await import("@media-track/workflow");
   // Wrap ONLY the SSON login so a raw transport/timeout error surfaces as an
   // actionable branded message. bind() stays OUTSIDE the try so its
@@ -4545,6 +4753,7 @@ export async function connectPan123Token(rawToken: string): Promise<{ providerUi
     throw new Error("请粘贴 123网盘登录 token。");
   }
   parsePan123UidOrThrow(trimmed);
+  await requireAuthenticatedAccountId();
   try {
     await probeStorageConnection("pan123", "", null, { token: trimmed });
   } catch (error) {

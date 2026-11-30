@@ -20,7 +20,7 @@ function isObserved(tab: SettingsTabId): tab is ObservedSettingsTabId {
 
 /**
  * 设置页 tab 壳：七个 slot 常挂载（Suspense 流式照旧），按当前 tab 显隐。
- * - tab 状态 = ?tab=（router.replace 软导航，保留 ?w）。
+ * - tab 状态 = ?tab=（原生 replaceState 软导航，保留 ?w）。
  * - 「账号」「远程访问」「更新」的可见性不读服务端 flag（cacheComponents 会把
  *   build 时的 env 值烤进静态壳，docker 镜像 build/run 环境不同——
  *   PasswordChangeSection 同款教训）：观察对应 slot 是否真的流出了内容
@@ -28,8 +28,8 @@ function isObserved(tab: SettingsTabId): tab is ObservedSettingsTabId {
  */
 export function SettingsTabs(props: {
   drives: ReactNode;
+  playback: ReactNode;
   services: ReactNode;
-  preferences: ReactNode;
   patrol: ReactNode;
   update: ReactNode;
   account: ReactNode;
@@ -76,21 +76,33 @@ export function SettingsTabs(props: {
   const active = resolveSettingsTab(searchParams.get("tab"), observedVisible, hash);
   const isDesktopRail = useIsDesktop(1025);
 
+  const visibleTabs = SETTINGS_TABS.filter(
+    (tab) => !isObserved(tab.id) || observedVisible[tab.id] === true,
+  );
+
   // Horizontally center the active tab in the mobile rail without hijacking vertical page scroll
   useEffect(() => {
-    const tabEl = document.getElementById(`settings-tab-${active}`);
-    const rail = tabEl?.parentElement;
-    if (!tabEl || !rail || window.matchMedia("(min-width: 1025px)").matches) return;
-    if (rail.scrollWidth <= rail.clientWidth) return;
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const railRect = rail.getBoundingClientRect();
-    const tabRect = tabEl.getBoundingClientRect();
-    const targetLeft = Math.max(
-      0,
-      rail.scrollLeft + tabRect.left - railRect.left - (rail.clientWidth - tabRect.width) / 2,
-    );
-    rail.scrollTo({ left: targetLeft, behavior: reduced ? "auto" : "smooth" });
-  }, [active]);
+    if (isDesktopRail !== false) return;
+    const rafId = window.requestAnimationFrame(() => {
+      const tabEl = document.getElementById(`settings-tab-${active}`);
+      const rail = tabEl?.parentElement;
+      if (!tabEl || !rail || window.matchMedia("(min-width: 1025px)").matches) return;
+      if (rail.scrollWidth <= rail.clientWidth) return;
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const railRect = rail.getBoundingClientRect();
+      const tabRect = tabEl.getBoundingClientRect();
+      const maxScroll = Math.max(0, rail.scrollWidth - rail.clientWidth);
+      const targetLeft = Math.min(
+        maxScroll,
+        Math.max(
+          0,
+          rail.scrollLeft + tabRect.left - railRect.left - (rail.clientWidth - tabRect.width) / 2,
+        ),
+      );
+      rail.scrollTo({ left: targetLeft, behavior: reduced ? "auto" : "smooth" });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [active, isDesktopRail, visibleTabs.length]);
 
   const select = (tab: SettingsTabId) => {
     // 显式选 tab 即废弃 legacy hash 提示：replaceState 清 URL 片段但不触发
@@ -106,8 +118,8 @@ export function SettingsTabs(props: {
 
   const panels: Array<{ id: SettingsTabId; content: ReactNode }> = [
     { id: "drives", content: props.drives },
+    { id: "playback", content: props.playback },
     { id: "services", content: props.services },
-    { id: "preferences", content: props.preferences },
     { id: "patrol", content: props.patrol },
     { id: "update", content: props.update },
     { id: "account", content: props.account },
@@ -116,9 +128,6 @@ export function SettingsTabs(props: {
 
   // WAI-ARIA tabs pattern: same-page state, not page navigation — so
   // tablist/tab/tabpanel + aria-selected (not aria-current), arrows move tabs.
-  const visibleTabs = SETTINGS_TABS.filter(
-    (tab) => !isObserved(tab.id) || observedVisible[tab.id] === true,
-  );
   const onTablistKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (
       event.key !== "ArrowRight" &&
@@ -162,6 +171,12 @@ export function SettingsTabs(props: {
             onClick={() => select(tab.id)}
           >
             <span>{tab.label}</span>
+            {active === tab.id ? (
+              <span
+                aria-hidden
+                className="hidden h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--m2-accent)] min-[1025px]:inline-block"
+              />
+            ) : null}
           </button>
         ))}
       </div>
@@ -172,6 +187,7 @@ export function SettingsTabs(props: {
             id={`settings-panel-${panel.id}`}
             role="tabpanel"
             aria-labelledby={`settings-tab-${panel.id}`}
+            className="[&:not([hidden])]:flex [&:not([hidden])]:flex-col [&:not([hidden])]:gap-6"
             ref={
               isObserved(panel.id)
                 ? (node) => {

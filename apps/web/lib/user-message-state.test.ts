@@ -305,8 +305,8 @@ describe("editorNotice — what the card says when an open editor closes on its 
   const typed = { body: "第 1 集发蓝，换个中字的", tags: ["S01E01"] };
 
   it("taken by a run: says so, and where the changed words went", () => {
-    expect(editorNotice({ kind: "taken", typed })).toBe("agent 已经开始处理这条留言了。改过的内容挪到了输入框里，可以再发一条");
-    expect(editorNotice({ kind: "taken", typed: null })).toBe("agent 已经开始处理这条留言了");
+    expect(editorNotice({ kind: "taken", typed })).toBe("系统已经开始处理这条留言了。改过的内容挪到了输入框里，可以再发一条");
+    expect(editorNotice({ kind: "taken", typed: null })).toBe("系统已经开始处理这条留言了");
   });
 
   it("withdrawn elsewhere: says so the same way — the words typed are not dropped silently", () => {
@@ -433,8 +433,8 @@ describe("copy", () => {
   });
 
   it("the composer's placeholder", () => {
-    expect(composerPlaceholder({ mediaType: "tv", active: false, open: false })).toBe("哪一集有问题？告诉 agent，下次巡检它会换一个");
-    expect(composerPlaceholder({ mediaType: "movie", active: false, open: false })).toBe("这部有问题？告诉 agent，下次巡检它会换一个");
+    expect(composerPlaceholder({ mediaType: "tv", active: false, open: false })).toBe("哪一集有问题？告诉影伴你想换什么样的版本");
+    expect(composerPlaceholder({ mediaType: "movie", active: false, open: false })).toBe("这部有问题？告诉影伴你想换什么样的版本");
     expect(composerPlaceholder({ mediaType: "tv", active: true, open: false })).toBe("还有别的？写在这里，排在上面这条后面");
     expect(composerPlaceholder({ mediaType: "tv", active: true, open: true })).toBe("说说哪里不对，想换成什么样");
   });

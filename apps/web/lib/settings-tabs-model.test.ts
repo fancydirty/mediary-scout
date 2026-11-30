@@ -9,8 +9,14 @@ import {
 
 describe("resolveSettingsTab", () => {
   it("已知 tab 原样返回", () => {
+    expect(resolveSettingsTab("playback", false)).toBe("playback");
     expect(resolveSettingsTab("patrol", false)).toBe("patrol");
     expect(resolveSettingsTab("services", false)).toBe("services");
+  });
+
+  it("已退休 preferences 书签安全回落到默认 drives", () => {
+    expect(resolveSettingsTab("preferences", false)).toBe("drives");
+    expect(resolveSettingsTab("preferences", { account: true, remote: true, update: true })).toBe("drives");
   });
 
   it("remote 仅在远程访问 tab 可见时可达，否则回落默认", () => {
@@ -62,7 +68,7 @@ describe("settingsTabQuery", () => {
 });
 
 describe("update tab", () => {
-  it("is listed after 巡检与通知", () => {
+  it("is listed after 巡检与提醒", () => {
     const ids = SETTINGS_TABS.map((tab) => tab.id);
     expect(ids.indexOf("update")).toBe(ids.indexOf("patrol") + 1);
   });
@@ -76,8 +82,8 @@ describe("SETTINGS_TABS", () => {
   it("七个 tab、顺序与标签固定", () => {
     expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual([
       "drives",
+      "playback",
       "services",
-      "preferences",
       "patrol",
       "update",
       "account",
@@ -85,9 +91,9 @@ describe("SETTINGS_TABS", () => {
     ]);
     expect(SETTINGS_TABS.map((tab) => tab.label)).toEqual([
       "网盘",
-      "资源与服务",
-      "获取偏好",
-      "巡检与通知",
+      "播放与直连",
+      "AI 与服务",
+      "巡检与提醒",
       "更新",
       "账号",
       "远程访问",

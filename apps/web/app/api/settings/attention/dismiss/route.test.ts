@@ -26,11 +26,17 @@ import {
 } from "../../../../../lib/workflow-runtime";
 import { POST } from "./route";
 
-function post(body: unknown) {
+function post(body: unknown, headers?: Record<string, string>) {
   return POST(
     new NextRequest("http://localhost/api/settings/attention/dismiss", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        host: "localhost",
+        origin: "http://localhost",
+        "sec-fetch-site": "same-origin",
+        "content-type": "application/json",
+        ...headers,
+      },
       body: JSON.stringify(body),
     }),
   );
@@ -71,6 +77,18 @@ describe("POST /api/settings/attention/dismiss", () => {
     (isDemoMode as ReturnType<typeof vi.fn>).mockReturnValue(true);
     const res = await post({ id: "missing_llm" });
     expect(res.status).toBe(403);
+    expect(dismissSettingsAttentionItem).not.toHaveBeenCalled();
+  });
+
+  it("403 on cross-origin CSRF and 415 on non-JSON content-type", async () => {
+    const csrfRes = await post(
+      { id: "frozen:cs1" },
+      { origin: "https://evil.example", "sec-fetch-site": "cross-site" },
+    );
+    expect(csrfRes.status).toBe(403);
+
+    const ctRes = await post({ id: "frozen:cs1" }, { "content-type": "text/plain" });
+    expect(ctRes.status).toBe(415);
     expect(dismissSettingsAttentionItem).not.toHaveBeenCalled();
   });
 });

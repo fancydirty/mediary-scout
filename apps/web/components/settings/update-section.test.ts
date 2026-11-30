@@ -120,7 +120,7 @@ describe("UpdateTab one-click update", () => {
       }),
     });
     expect(html).toContain("正在检查新版本是否正常。");
-    expect(html).toContain("update-bar");
+    expect(html).toContain('role="progressbar"');
     expect(html).not.toContain(UPDATE_BUTTON);
     expect(html).not.toContain("检查更新");
   });
@@ -205,7 +205,7 @@ describe("UpdateTab one-click update", () => {
           updater: updater({ phase, message: "失败说明", logTail: "line-from-log", finishedAt: FINISHED }),
         }),
       });
-      expect(html).toContain("update-warn");
+      expect(html).toContain('data-tone="warn"');
       expect(html).toContain("失败说明");
       expect(html).toContain("查看详情");
       expect(html).toContain("line-from-log");
@@ -236,6 +236,12 @@ describe("UpdateTab one-click update", () => {
     expect(html).toContain("检查更新");
     expect(html).not.toContain(UPDATE_BUTTON);
     expect(html).not.toContain("./scripts/deploy.sh");
+  });
+
+  it("renders unknown status as quiet muted text instead of a pill badge", () => {
+    const html = render({ desktop: false, view: view({ status: "unknown" }) });
+    expect(html).toContain("无法确认是否最新");
+    expect(html).not.toContain('<span class="m2-badge">无法确认是否最新</span>');
   });
 
   it("leaves the desktop branch without the Docker update controls", () => {
@@ -288,7 +294,7 @@ describe("UpdateTab auto-update switch", () => {
     const html = render({ desktop: false, view: withUpdater, autoUpdate: { enabled: true, time: "13:00" } });
     expect(html).toContain("每天自动更新");
     expect(html).toContain('role="switch"');
-    expect(html).toMatch(/role="switch"[^>]*checked=""|checked=""[^>]*role="switch"/);
+    expect(html).toMatch(/role="switch"[^>]*aria-checked="true"|aria-checked="true"[^>]*role="switch"/);
     expect(html).toContain('<option value="00:00">00:00</option>');
     expect(html).toContain('<option value="13:00" selected="">13:00</option>');
     expect(html).toContain('<option value="23:00">23:00</option>');
@@ -299,7 +305,7 @@ describe("UpdateTab auto-update switch", () => {
   it("shows it switched off, at the saved hour", () => {
     const html = render({ desktop: false, view: withUpdater, autoUpdate: { enabled: false, time: "04:00" } });
     expect(html).toContain('role="switch"');
-    expect(html).not.toMatch(/role="switch"[^>]*checked=""|checked=""[^>]*role="switch"/);
+    expect(html).toMatch(/role="switch"[^>]*aria-checked="false"|aria-checked="false"[^>]*role="switch"/);
     expect(html).toContain('<option value="04:00" selected="">04:00</option>');
   });
 

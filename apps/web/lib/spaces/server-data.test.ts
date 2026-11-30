@@ -2,23 +2,36 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InMemoryWorkflowRepository } from "@media-track/workflow";
 import type { CinemaLibraryData } from "../cinema-library";
 
+vi.mock("server-only", () => ({}));
+
 let repo: InMemoryWorkflowRepository;
 let mockLib: CinemaLibraryData;
+let mockQualityPreference: "high" | "medium" | undefined = "high";
+let mockDailySweepTimes: string[] = ["06:00", "20:00"];
 
 vi.mock("../demo-mode", () => ({
   isDemoMode: () => false,
 }));
 
-vi.mock("../cinema-library", () => ({
-  getCinemaLibraryData: async () => mockLib,
-}));
+vi.mock("../cinema-library", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../cinema-library")>();
+  return {
+    ...actual,
+    getCinemaLibraryData: async () => mockLib,
+  };
+});
 
 vi.mock("../workflow-runtime", () => ({
   getCurrentAccountId: async () => "acct_default",
   getWorkflowRepository: () => repo,
+  getAccountScopedSettings: () => repo,
+  getQualityPreference: async () => mockQualityPreference,
+  getSelectionPreference: async () => undefined,
+  getPausedAutoChaseIds: async () => [],
+  getDailySweepTimes: async () => mockDailySweepTimes,
 }));
 
-import { getSpacesPageData } from "./server-data";
+import { computeSpacesLiveFingerprint, getSpacesPageData } from "./server-data";
 
 describe("M3 Spaces server-data (run snapshots, attention parity, series watched semantics)", () => {
   beforeEach(() => {
@@ -167,5 +180,110 @@ describe("M3 Spaces server-data (run snapshots, attention parity, series watched
       isForeignWork: true,
       tone: "warn",
     });
+    expect(data.scheduleSettings).toEqual({
+      qualityPreference: "high",
+      dailySweepTimes: ["06:00", "20:00"],
+      hasCustomSelectionPreference: false,
+      customSelectionPreview: null,
+      pausedChaseKeys: [],
+    });
+    expect(data.stateFingerprint).toMatch(/^[a-f0-9]{16}$/);
+  });
+
+  it("keeps routine no_coverage/partial out of hasSpaceAttention & actionableNotices while computing live fingerprints sensitive to Emby progress and frozen drives", async () => {
+    const nowIso = new Date().toISOString();
+    mockQualityPreference = "medium";
+    mockDailySweepTimes = ["08:30"];
+    mockLib = {
+      heroItems: [],
+      continueWatching: [],
+      inProgress: [],
+      libraryCount: 1,
+      hasSpaceAttention: false,
+      posterEntries: [],
+      rawProgressRows: [],
+      rawStorages: [
+        {
+          id: "cs_1",
+          accountId: "acct_default",
+          provider: "pan115",
+          providerUid: "u1",
+          label: "115主力盘",
+          payload: {},
+          rootCid: null,
+          moviesCid: null,
+          tvCid: null,
+          animeCid: null,
+          status: "active",
+          frozenReason: null,
+          frozenAt: null,
+          createdAt: nowIso,
+        },
+      ],
+      rawTrackedStates: [],
+      rawNotifications: [
+        {
+          id: "nocov_1",
+          workflowRunId: "run_nc_1",
+          kind: "no_coverage",
+          title: "冷门老片",
+          body: "暂未找到可用片源",
+          createdAt: nowIso,
+        },
+      ],
+    };
+
+    const data1 = await getSpacesPageData();
+    expect(data1.hasSpaceAttention).toBe(false);
+    expect(data1.actionableNotices).toHaveLength(0);
+    expect(data1.recentNotices[0]?.tone).toBe("muted");
+    expect(data1.scheduleSettings).toEqual({
+      qualityPreference: "medium",
+      dailySweepTimes: ["08:30"],
+      hasCustomSelectionPreference: false,
+      customSelectionPreview: null,
+      pausedChaseKeys: [],
+    });
+
+    // Fingerprint changes immediately when Emby marks an episode played or a drive freezes
+    const fpBase = computeSpacesLiveFingerprint({
+      trackedStates: [],
+      progressRows: [],
+      storages: mockLib.rawStorages,
+      notifications: mockLib.rawNotifications,
+      spaces: [],
+      scheduleSettings: data1.scheduleSettings,
+    });
+    const fpAfterEmby = computeSpacesLiveFingerprint({
+      trackedStates: [],
+      progressRows: [
+        {
+          accountId: "acct_default",
+          tmdbId: 101,
+          mediaType: "tv",
+          seasonNumber: 1,
+          episodeNumber: 3,
+          positionTicks: 0,
+          durationTicks: 2400_0000000,
+          played: true,
+          playCount: 1,
+          lastPlayedAt: nowIso,
+        },
+      ],
+      storages: mockLib.rawStorages,
+      notifications: mockLib.rawNotifications,
+      spaces: [],
+      scheduleSettings: data1.scheduleSettings,
+    });
+    const fpAfterFreeze = computeSpacesLiveFingerprint({
+      trackedStates: [],
+      progressRows: [],
+      storages: [{ ...mockLib.rawStorages[0]!, status: "frozen", frozenReason: "登录失效" }],
+      notifications: mockLib.rawNotifications,
+      spaces: [],
+      scheduleSettings: data1.scheduleSettings,
+    });
+    expect(fpAfterEmby).not.toBe(fpBase);
+    expect(fpAfterFreeze).not.toBe(fpBase);
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compareReleaseTags, parseReleaseTag, parseReleaseNotes } from "./release-version";
+import { compareReleaseTags, humanizeReleaseNoteText, parseReleaseTag, parseReleaseNotes } from "./release-version";
 
 describe("parseReleaseTag", () => {
   it("accepts vYYYY.MM.DD and vYYYY.MM.DD.N", () => {
@@ -38,5 +38,51 @@ describe("parseReleaseNotes", () => {
   it("returns [] for empty or malformed input", () => {
     expect(parseReleaseNotes("")).toEqual([]);
     expect(parseReleaseNotes("no bullets here")).toEqual([]);
+  });
+});
+
+describe("humanizeReleaseNoteText", () => {
+  it("normalizes v2026.11.29 legacy V1 jargon and retired Settings paths", () => {
+    const legacy =
+      "内置零扫库虚拟 Emby 服务端：在「设置 → 虚拟 Emby 服务端」开启后，无需另外部署 Emby、无需配置 STRM 或挂载网盘，走 302 直链播放，走 16 MiB 分片流式代理，可在虚拟 Emby 设置卡片里补建索引。";
+    const out = humanizeReleaseNoteText(legacy);
+    expect(out).not.toContain("虚拟 Emby");
+    expect(out).not.toContain("302 直链");
+    expect(out).not.toContain("STRM");
+    expect(out).not.toContain("16 MiB 分片流式代理");
+    expect(out).toContain("设置 → 播放与直连");
+    expect(out).toContain("私人影院直连服务");
+  });
+
+  it("normalizes v2026.11.16 preference, media-server refresh, and mount-tool references", () => {
+    const pref = humanizeReleaseNoteText(
+      "通用选源要求：可在「设置 → 获取偏好」直接编写或套用模板",
+    );
+    expect(pref).toBe("通用选源要求：可在「影伴 → 影伴档案」直接编写或套用模板");
+
+    const mediaRefresh = humanizeReleaseNoteText(
+      "影视服务器入库自动刷新：可在「设置 → 巡检与通知」配置 Emby、Jellyfin、Plex 或自定义入库 Webhook，新视频落盘后自动触发媒体库扫描，通过 CloudDrive2 / OpenList / rclone 挂载网盘时无需再手动扫库",
+    );
+    expect(mediaRefresh).toContain(
+      "可在「设置 → 播放与直连」配置外部媒体服务器自动刷新或自定义入库 Webhook",
+    );
+    expect(mediaRefresh).toContain("使用外部网盘挂载工具时无需再手动扫库");
+    expect(mediaRefresh).not.toContain("CloudDrive2");
+    expect(mediaRefresh).not.toContain("设置 → 巡检与通知");
+
+    const genericPatrol = humanizeReleaseNoteText("请在「设置 → 巡检与通知」查看巡检时间");
+    expect(genericPatrol).toBe("请在「设置 → 巡检与提醒」查看巡检时间");
+  });
+
+  it("normalizes v2026.11.05 agent wording into consumer-facing copy", () => {
+    expect(humanizeReleaseNoteText("给 agent 留言后，回复卡片不会再消失")).toBe(
+      "给影伴留言后，回复卡片不会再消失",
+    );
+    expect(humanizeReleaseNoteText("agent 的经验笔记在跨网盘获取时误记到别的网盘名下")).toBe(
+      "找片经验笔记在跨网盘获取时误记到别的网盘名下",
+    );
+    expect(
+      humanizeReleaseNoteText("换源后夸克网盘落盘的文件未被正确计入媒体库，导致 agent 误以为缺集重复获取"),
+    ).toBe("换源后夸克网盘落盘的文件未被正确计入媒体库，导致系统误以为缺集重复获取");
   });
 });

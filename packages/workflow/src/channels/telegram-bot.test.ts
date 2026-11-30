@@ -8,6 +8,7 @@ import {
   generateTelegramPairingCode,
   markdownToTelegramHtml,
   normalizeTelegramApiRoot,
+  sanitizeTelegramUserError,
   upsertTelegramPairingPending,
   type TelegramChannelStatusSnapshot,
   type TelegramPairingPendingEntry,
@@ -305,5 +306,102 @@ describe("TelegramMuseBot runtime security & lifecycle", () => {
     const conflictSnap = statuses.find((s) => s.state === "conflict_409")!;
     expect(conflictSnap.lastError).toContain("另一台设备或进程");
     await bot.stop();
+  });
+
+  it("isolates externalMessageId by accountId + chatId and sanitizes raw stack/JSON errors before replying", async () => {
+    const sentMessages: Array<{ chat_id: number; text: string }> = [];
+    const seenExternalIds: string[] = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = url.slice(url.lastIndexOf("/") + 1);
+      const payload = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (method === "getMe") {
+        return telegramOk({ id: 999, is_bot: true, first_name: "Mediary", username: "iso_bot" });
+      }
+      if (method === "sendMessage") {
+        sentMessages.push(payload as { chat_id: number; text: string });
+        return telegramOk({ message_id: sentMessages.length, chat: { id: payload.chat_id, type: "private" }, date: 1 });
+      }
+      return telegramOk(true);
+    };
+
+    const makeBot = (accountId: string, onUserTurn: TelegramMuseBot["bot"] extends never ? never : (input: { externalMessageId: string }) => Promise<{ text: string }>) =>
+      new TelegramMuseBot({
+        token: "123456:ISO_TOKEN",
+        accountId,
+        fetchImpl: mockFetch,
+        getAllowFrom: async () => ["777001", "888002"],
+        getPendingPairings: async () => [],
+        savePendingPairings: async () => undefined,
+        onUserTurn: async (inp) => {
+          seenExternalIds.push(inp.externalMessageId);
+          return onUserTurn(inp);
+        },
+        onConfirmAction: async () => ({ ok: true, message: "ok" }),
+        onQueueCommand: async () => "ok",
+        onCancelPending: async () => "ok",
+      });
+
+    const botA = makeBot("acct_alpha", async () => ({ text: "ok" }));
+    const botB = makeBot("acct_beta", async () => {
+      throw new Error('{"error":{"code":"SQLITE_BUSY","secret":"sk-secret123456"}}\n    at Query.run (/app/internal/db.ts:99:5)');
+    });
+    await botA.bot.init();
+    await botB.bot.init();
+
+    // Same message_id=42 in two different chats under acct_alpha -> distinct externalMessageIds
+    await botA.bot.handleUpdate({
+      update_id: 10,
+      message: {
+        message_id: 42,
+        date: 1700000010,
+        chat: { id: 777001, type: "private", first_name: "U1" },
+        from: { id: 777001, is_bot: false, first_name: "U1" },
+        text: "查片库",
+      },
+    });
+    await botA.bot.handleUpdate({
+      update_id: 11,
+      message: {
+        message_id: 42,
+        date: 1700000011,
+        chat: { id: 888002, type: "private", first_name: "U2" },
+        from: { id: 888002, is_bot: false, first_name: "U2" },
+        text: "查片库",
+      },
+    });
+    // Same message_id=42 and same chat=777001 under acct_beta -> also distinct, and raw JSON/stack MUST NOT leak!
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    await botB.bot.handleUpdate({
+      update_id: 12,
+      message: {
+        message_id: 42,
+        date: 1700000012,
+        chat: { id: 777001, type: "private", first_name: "U1" },
+        from: { id: 777001, is_bot: false, first_name: "U1" },
+        text: "触发内部报错",
+      },
+    });
+    warnSpy.mockRestore();
+
+    expect(seenExternalIds).toEqual([
+      "acct_acct_alpha_chat_777001_msg_42",
+      "acct_acct_alpha_chat_888002_msg_42",
+      "acct_acct_beta_chat_777001_msg_42",
+    ]);
+    expect(new Set(seenExternalIds).size).toBe(3);
+
+    const errReply = sentMessages.at(-1)?.text ?? "";
+    expect(errReply).toContain("内部异常");
+    expect(errReply).not.toContain("SQLITE_BUSY");
+    expect(errReply).not.toContain("sk-secret");
+    expect(errReply).not.toContain("/app/internal");
+    expect(errReply).not.toContain("{");
+
+    // Verify helper covers timeout / auth / rate-limit cleanly
+    expect(sanitizeTelegramUserError(Object.assign(new Error("timed out"), { name: "TimeoutError" }))).toContain("超时");
+    expect(sanitizeTelegramUserError(new Error("HTTP 401 Unauthorized"))).toContain("鉴权");
+    expect(sanitizeTelegramUserError(new Error("HTTP 429 rate limit exceeded"))).toContain("频繁");
   });
 });

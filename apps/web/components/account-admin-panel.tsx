@@ -4,6 +4,7 @@ import { useState, useTransition } from "react";
 import { LoaderCircle } from "lucide-react";
 import { resetUserPasswordAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { Button } from "./ui/button";
 
 interface ManagedAccount {
   id: string;
@@ -18,7 +19,7 @@ interface ManagedAccount {
  *  gate. Resetting never touches the user's drives or library. */
 export function AccountAdminPanel({ accounts }: { accounts: ManagedAccount[] }) {
   return (
-    <div className="account-admin">
+    <div className="divide-y divide-[var(--m2-rule-subtle)] overflow-hidden rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)]">
       {accounts.map((account) => (
         <AccountAdminRow key={account.id} account={account} />
       ))}
@@ -37,7 +38,7 @@ function AccountAdminRow({ account }: { account: ManagedAccount }) {
     startTransition(async () => {
       const r = await runAction(
         () => resetUserPasswordAction(account.id, pw),
-        (msg) => setMsg({ ok: false, text: msg }),
+        (err) => setMsg({ ok: false, text: err }),
       );
       if (!r.ok) return;
       const res = r.value;
@@ -54,59 +55,64 @@ function AccountAdminRow({ account }: { account: ManagedAccount }) {
   const created = account.createdAt.slice(0, 10);
 
   return (
-    <div className="account-admin-row">
-      <div className="account-admin-info">
-        <span className="account-admin-name">{account.username}</span>
-        {account.isOwner ? <span className="account-identity-owner">站主</span> : null}
-        <span className="account-admin-meta">
-          {created} · {account.driveCount} 个网盘
-        </span>
-      </div>
-      <div className="account-admin-action">
-        {open ? (
-          <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
-            <input
-              type="text"
-              className="setting-control"
-              value={pw}
-              onChange={(e) => setPw(e.target.value)}
-              placeholder="新密码（至少 6 位）"
-              aria-label={`${account.username} 的新密码`}
-              style={{ width: 180 }}
-            />
-            <button type="button" className="primary-button" onClick={submit} disabled={isPending}>
-              {isPending ? <LoaderCircle size={14} className="spin" aria-hidden /> : "确认"}
-            </button>
-            <button
+    <div className="flex flex-col gap-3 px-4 py-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className="text-sm font-medium text-[var(--m2-ink)]">{account.username}</span>
+          {account.isOwner ? <span className="m2-badge m2-badge-ok">站主</span> : null}
+          <span className="m2-tabular text-xs text-[var(--m2-ink-3)]">
+            {created} · {account.driveCount} 个网盘
+          </span>
+        </div>
+
+        <div className="flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
+          {open ? (
+            <>
+              <input
+                type="text"
+                className="m2-input min-w-[160px] flex-1 sm:w-48 sm:flex-none"
+                value={pw}
+                onChange={(e) => setPw(e.target.value)}
+                placeholder="新密码（至少 6 位）"
+                aria-label={`${account.username} 的新密码`}
+              />
+              <Button type="button" variant="primary" size="sm" onClick={submit} disabled={isPending}>
+                {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : "确认"}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setOpen(false);
+                  setPw("");
+                }}
+              >
+                取消
+              </Button>
+            </>
+          ) : (
+            <Button
               type="button"
-              className="account-identity-item"
-              style={{ width: "auto", padding: "7px 10px" }}
+              variant="secondary"
+              size="sm"
               onClick={() => {
-                setOpen(false);
-                setPw("");
+                setOpen(true);
+                setMsg(null);
               }}
             >
-              取消
-            </button>
-          </span>
-        ) : (
-          <button
-            type="button"
-            className="account-identity-item"
-            style={{ width: "auto", padding: "7px 12px" }}
-            onClick={() => {
-              setOpen(true);
-              setMsg(null);
-            }}
-          >
-            重置密码
-          </button>
-        )}
+              重置密码
+            </Button>
+          )}
+        </div>
       </div>
+
       {msg ? (
         <p
-          className="panel-note"
-          style={{ width: "100%", margin: "6px 0 0", color: msg.ok ? "var(--accent)" : "var(--danger, #e5484d)" }}
+          className={`m-0 text-xs leading-relaxed ${
+            msg.ok ? "text-[var(--m2-accent-text)]" : "text-[var(--m2-danger)]"
+          }`}
+          role="status"
         >
           {msg.text}
         </p>

@@ -67,7 +67,7 @@ async function saveRun(repo: InMemoryWorkflowRepository, t: MediaTitle, s: Track
 /** The library's 获取中 placeholders: non-clickable cards for titles still being fetched. */
 describe("getInProgressTitles", () => {
   let repo: InMemoryWorkflowRepository;
-  let hub: typeof import("./title-hub");
+  let hub: typeof import("./library-catalog");
 
   beforeEach(async () => {
     repo = new InMemoryWorkflowRepository();
@@ -76,7 +76,7 @@ describe("getInProgressTitles", () => {
       const actual = await vi.importActual<typeof import("./workflow-runtime")>("./workflow-runtime");
       return { ...actual, getWorkflowRepository: () => repo, getActiveWorkspaceScope: async () => scope };
     });
-    hub = await import("./title-hub");
+    hub = await import("./library-catalog");
   }, 30_000);
 
   it("a title whose only active run is a replace request stays a normal, clickable library card", async () => {

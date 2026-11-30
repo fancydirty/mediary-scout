@@ -266,12 +266,12 @@ function failureReport(
  *  明确识别为 LLM 调用失败（限流/鉴权/5xx）」时替换 agnostic 的「获取失败」
  *  首行；自带模型的用户永远看到 agnostic 文案（不点名任何厂商）。 */
 export const FREE_LLM_POOL_FAILURE_LINE =
-  "AI 模型调用失败：Kilo 公共免费池暂时不可用（限速或服务波动）。可稍后重试，或在 设置 → AI 模型 换成自己的服务。";
+  "AI 模型调用失败：Kilo 公共免费池暂时不可用（限速或服务波动）。可稍后重试，或在 设置 → AI 与服务 换成自己的服务。";
 
 /** 免费档下「模型下架」（model not found 类）的首行文案。模型没了重试也不会
  *  好，所以它不是 transient（不退避重排）、直接终止并指引用户换模型。 */
 export const FREE_LLM_MODEL_GONE_LINE =
-  "内置免费模型已失效（Kilo 池变动）。请到 设置 → AI 模型 换一个模型或换成自己的服务。";
+  "内置免费模型已失效（Kilo 池变动）。请到 设置 → AI 与服务 换一个模型或换成自己的服务。";
 
 /**
  * 首行失败标题：免费档 + 可明确识别的 LLM 调用失败 → 点名 Kilo 的可操作文案；
@@ -651,6 +651,13 @@ export async function runScheduledType3Monitoring(input: {
   /** Checked before each show's run is reserved; a false stops the rest of the sweep
    *  from starting (those shows are reported skipped_active). */
   mayStartRun?: MayStartRun;
+  /** Optional per-title pause predicate (e.g. user paused auto-chase in Spaces).
+   *  Paused shows stay in the library & Emby untouched, and simply skip daily patrol. */
+  isPatrolPaused?: (input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+  }) => Promise<boolean> | boolean;
 }): Promise<ScheduledType3Outcome[]> {
   const now = input.now ?? (() => new Date().toISOString());
   // Cross-account: patrol EVERY user's tracked shows, each under its owner's creds.
@@ -719,10 +726,22 @@ export async function runScheduledType3Monitoring(input: {
     }
   }
   const patrolStatesBySeasonKey = new Map<string, (typeof trackedStates)[number]>();
+  let skippedPaused = 0;
   for (const s of trackedStates) {
     const key = workKey({ accountId: s.accountId, drive: userMessageDrive(s.connectedStorageId), titleKey: s.title.id });
     if (requestKeys.has(key) || busyKeys.has(key)) continue;
     if (await onFrozenDrive(s.accountId, s.connectedStorageId)) continue;
+    if (
+      input.isPatrolPaused &&
+      (await input.isPatrolPaused({
+        accountId: s.accountId,
+        tmdbId: s.title.tmdbId,
+        mediaType: s.title.type,
+      }))
+    ) {
+      skippedPaused += 1;
+      continue;
+    }
     // One patrol per season across the account's drives, on a row the patrol will act
     // on (patrolTrackedState skips a completed or empty TV row), then on the drive that
     // holds the most of it (ties: listAllTrackedSeasonStates' order, stable by drive) —
@@ -736,6 +755,9 @@ export async function runScheduledType3Monitoring(input: {
   const patrolStates = [...patrolStatesBySeasonKey.values()];
   for (const [drive, count] of skippedOnFrozen) {
     console.log(`[patrol] drive ${drive} is frozen (login expired): skipped ${count} item(s) until it is re-bound`);
+  }
+  if (skippedPaused > 0) {
+    console.log(`[patrol] skipped ${skippedPaused} tracked season(s) with paused auto-chase`);
   }
 
   // One drive at a time, several drives side by side (see runKeyedPool). The key

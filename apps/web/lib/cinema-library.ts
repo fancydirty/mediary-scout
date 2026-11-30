@@ -2,15 +2,17 @@ import {
   PLAYBACK_TICKS_PER_SECOND,
   isMeaningfulResumePosition,
   type PlaybackProgress,
+  type TmdbEnrichmentKind,
 } from "@media-track/workflow";
 import {
   ensureDemoSeeded,
+  ensureVirtualEmbyTmdbEnrichment,
   getActiveWorkspaceScope,
   getCurrentAccountId,
   getWorkflowRepository,
   notificationWindowSince,
 } from "./workflow-runtime";
-import { getInProgressTitles, getLibraryWall, type InProgressTitle, type LibraryWallEntry } from "./title-hub";
+import { getInProgressTitles, getLibraryWall, type InProgressTitle, type LibraryWallEntry } from "./library-catalog";
 
 export interface CinemaHeroItem {
   tmdbId: number;
@@ -21,6 +23,7 @@ export interface CinemaHeroItem {
   posterPath: string | null;
   backdropPath: string | null;
   metaLine: string;
+  playable: boolean;
   progressPercent: number;
   remainingLabel: string | null;
 }
@@ -39,6 +42,52 @@ export interface CinemaContinueItem {
 export interface CinemaPosterEntry extends LibraryWallEntry {
   backdropPath: string | null;
   overview: string;
+  genres?: string[] | undefined;
+  runtimeMinutes?: number | null | undefined;
+  originCountries?: string[] | undefined;
+}
+
+export const SPACE_ATTENTION_WINDOW_DAYS = 7;
+
+/**
+ * Restrained attention-dot rule for `空间 → 片源巡检`:
+ * ONLY flag genuine human-actionable incidents within the last 7 days
+ * (`transfer_failed` / `foreign_work_detected`). Routine `no_coverage` / `partial`
+ * patrol outcomes stay visible inside the panel without permanently lighting up top-nav dots.
+ */
+export function isSpaceAttentionNotice(
+  notice: { kind: string; createdAt?: string | undefined },
+  nowMs: number = Date.now(),
+): boolean {
+  if (notice.kind !== "transfer_failed" && notice.kind !== "foreign_work_detected") {
+    return false;
+  }
+  if (notice.createdAt) {
+    const ts = Date.parse(notice.createdAt);
+    if (Number.isFinite(ts) && nowMs - ts > SPACE_ATTENTION_WINDOW_DAYS * 86_400_000) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Single source of truth for top-nav & Spaces `片源巡检` attention dot across `/`, `/muse`, `/spaces`.
+ * Lights up ONLY when at least one connected drive is frozen/offline OR there is a 7-day
+ * `transfer_failed` / `foreign_work_detected` notice needing human attention.
+ */
+export function computeHasSpaceAttention(
+  storages: ReadonlyArray<{ status?: string | undefined }>,
+  notifications: ReadonlyArray<{ kind: string; createdAt?: string | undefined }>,
+  nowMs: number = Date.now(),
+): boolean {
+  if (storages.some((s) => s.status === "frozen")) {
+    return true;
+  }
+  return notifications
+    .filter((n) => n.kind !== "already_current")
+    .slice(0, 30)
+    .some((n) => isSpaceAttentionNotice(n, nowMs));
 }
 
 export interface CinemaLibraryData {
@@ -83,6 +132,86 @@ function mediaKey(type: string, tmdbId: number): string {
   return `${type === "movie" ? "movie" : "tv"}:${tmdbId}`;
 }
 
+export function isCinemaEntryPlayable(
+  entry: Pick<LibraryWallEntry, "type" | "state" | "obtainedEpisodes">,
+): boolean {
+  return entry.type === "movie"
+    ? entry.state === "complete" || entry.obtainedEpisodes > 0
+    : entry.obtainedEpisodes > 0;
+}
+
+export function formatCinemaHeroStateLabel(
+  entry: Pick<LibraryWallEntry, "type" | "state" | "airing" | "obtainedEpisodes">,
+): string {
+  if (entry.type === "movie") {
+    if (entry.state === "complete" || entry.obtainedEpisodes > 0) return "已入库";
+    if (entry.state === "reserved") return "上映前预定";
+    return "待入库";
+  }
+  if (entry.state === "complete") return "已全部入库";
+  if (entry.airing) return "自动追更中";
+  if (entry.state === "reserved") return "上映前预定";
+  return entry.obtainedEpisodes > 0 ? `已入库 ${entry.obtainedEpisodes} 集` : "待入库";
+}
+
+export function selectCinemaHeroEntries(
+  continueWatching: readonly Pick<CinemaContinueItem, "type" | "tmdbId">[],
+  posterEntries: readonly CinemaPosterEntry[],
+  limit = 4,
+): CinemaPosterEntry[] {
+  const entryByKey = new Map<string, CinemaPosterEntry>();
+  for (const entry of posterEntries) {
+    entryByKey.set(mediaKey(entry.type, entry.tmdbId), entry);
+  }
+
+  const heroPool: CinemaPosterEntry[] = [];
+  const usedHero = new Set<string>();
+  const tryPush = (entry: CinemaPosterEntry | undefined) => {
+    if (!entry || heroPool.length >= limit) return;
+    const key = mediaKey(entry.type, entry.tmdbId);
+    if (usedHero.has(key)) return;
+    usedHero.add(key);
+    heroPool.push(entry);
+  };
+
+  // 1) Playable titles currently in Continue Watching
+  for (const item of continueWatching) {
+    if (heroPool.length >= limit) break;
+    const entry = entryByKey.get(mediaKey(item.type, item.tmdbId));
+    if (entry && isCinemaEntryPlayable(entry)) {
+      tryPush(entry);
+    }
+  }
+  // 2) Playable titles with a real backdrop
+  for (const entry of posterEntries) {
+    if (heroPool.length >= limit) break;
+    if (isCinemaEntryPlayable(entry) && entry.backdropPath) {
+      tryPush(entry);
+    }
+  }
+  // 3) Remaining playable titles
+  for (const entry of posterEntries) {
+    if (heroPool.length >= limit) break;
+    if (isCinemaEntryPlayable(entry)) {
+      tryPush(entry);
+    }
+  }
+  // 4) Unplayable titles with a real backdrop
+  for (const entry of posterEntries) {
+    if (heroPool.length >= limit) break;
+    if (entry.backdropPath) {
+      tryPush(entry);
+    }
+  }
+  // 5) Remaining titles
+  for (const entry of posterEntries) {
+    if (heroPool.length >= limit) break;
+    tryPush(entry);
+  }
+
+  return heroPool;
+}
+
 export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLibraryData> {
   const repository = getWorkflowRepository();
   await ensureDemoSeeded(repository);
@@ -109,33 +238,140 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
       : Promise.resolve([]),
   ]);
 
-  const titleMetaByKey = new Map<string, { backdropPath: string | null; overview: string }>();
+  const titleMetaByKey = new Map<
+    string,
+    {
+      backdropPath: string | null;
+      overview: string;
+      genres: string[];
+      runtimeMinutes: number | null;
+      originCountries: string[];
+    }
+  >();
+  const enrichmentKeys: Array<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }> = [];
+  const seenEnrichmentKeys = new Set<string>();
+
   for (const state of states) {
     const key = mediaKey(state.title.type, state.title.tmdbId);
+    const tmdbKind: TmdbEnrichmentKind = state.title.type === "movie" ? "movie" : "tv";
+    if (!seenEnrichmentKeys.has(key)) {
+      seenEnrichmentKeys.add(key);
+      enrichmentKeys.push({ tmdbKind, tmdbId: state.title.tmdbId });
+    }
     if (!titleMetaByKey.has(key)) {
+      const extTitle = state.title as typeof state.title & {
+        genres?: unknown;
+        runtime?: unknown;
+        runtimeMinutes?: unknown;
+      };
+      const directGenres = Array.isArray(extTitle.genres)
+        ? extTitle.genres.filter((g): g is string => typeof g === "string" && g.trim().length > 0)
+        : [];
+      const rawRuntime =
+        typeof extTitle.runtimeMinutes === "number"
+          ? extTitle.runtimeMinutes
+          : typeof extTitle.runtime === "number"
+            ? extTitle.runtime
+            : null;
+      const runtimeMinutes =
+        rawRuntime !== null && Number.isFinite(rawRuntime) && rawRuntime > 0 ? Math.round(rawRuntime) : null;
+      const originCountries = Array.isArray(state.title.originCountries)
+        ? state.title.originCountries.filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+        : [];
       titleMetaByKey.set(key, {
         backdropPath: state.title.backdropPath ?? null,
         overview: state.title.overview ?? "",
+        genres: directGenres,
+        runtimeMinutes,
+        originCountries,
       });
     }
   }
 
+  // Batch-load cached TMDB title enrichments (`genres`, `runtimeMinutes`) in one DB pass.
+  const enrichmentRecords =
+    repository.listTmdbEnrichments && enrichmentKeys.length > 0
+      ? await repository.listTmdbEnrichments(enrichmentKeys).catch(() => [])
+      : [];
+  const enrichmentByKey = new Map<string, { genres: string[]; runtimeMinutes: number | null }>();
+  for (const rec of enrichmentRecords) {
+    if (rec.seasonNumber !== 0 || !rec.titleData) continue;
+    const key = `${rec.tmdbKind}:${rec.tmdbId}`;
+    const genres = Array.isArray(rec.titleData.genres)
+      ? rec.titleData.genres.filter((g): g is string => typeof g === "string" && g.trim().length > 0)
+      : [];
+    const runtimeMinutes =
+      typeof rec.titleData.runtimeMinutes === "number" &&
+      Number.isFinite(rec.titleData.runtimeMinutes) &&
+      rec.titleData.runtimeMinutes > 0
+        ? Math.round(rec.titleData.runtimeMinutes)
+        : null;
+    enrichmentByKey.set(key, { genres, runtimeMinutes });
+  }
+
+  // Trigger a polite non-blocking TMDB metadata warm for uncached library titles (genres &
+  // runtimeMinutes) whenever TMDB search is configured — never tied to Virtual Emby toggle.
+  if (
+    process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb" &&
+    typeof ensureVirtualEmbyTmdbEnrichment === "function" &&
+    enrichmentKeys.length > 0
+  ) {
+    const missingTargets = enrichmentKeys
+      .filter((k) => !enrichmentByKey.has(`${k.tmdbKind}:${k.tmdbId}`))
+      .slice(0, 6)
+      .map((k) => ({ tmdbKind: k.tmdbKind, tmdbId: k.tmdbId, seasonNumber: 0 }));
+    if (missingTargets.length > 0) {
+      void ensureVirtualEmbyTmdbEnrichment(missingTargets).catch(() => undefined);
+    }
+  }
+
+  // Fallback movie runtime from real playback durationTicks when TMDB enrichment hasn't warmed yet.
+  const runtimeFromProgressByKey = new Map<string, number>();
+  for (const row of progressRows) {
+    if (row.durationTicks > 0) {
+      const key = mediaKey(row.mediaType, row.tmdbId);
+      if (!runtimeFromProgressByKey.has(key)) {
+        const mins = Math.round(row.durationTicks / 600_000_000);
+        if (mins >= 10 && mins <= 600) {
+          runtimeFromProgressByKey.set(key, mins);
+        }
+      }
+    }
+  }
+
   const inProgressKeys = new Set(inProgress.map((t) => mediaKey(t.type, t.tmdbId)));
-  const posterEntries: CinemaPosterEntry[] = rawWall
-    .filter((entry) => !inProgressKeys.has(mediaKey(entry.type, entry.tmdbId)))
-    .map((entry) => {
-      const meta = titleMetaByKey.get(mediaKey(entry.type, entry.tmdbId));
-      return {
-        ...entry,
-        backdropPath: meta?.backdropPath ?? null,
-        overview: meta?.overview ?? "",
-      };
-    });
+  const allEntries: CinemaPosterEntry[] = rawWall.map((entry) => {
+    const key = mediaKey(entry.type, entry.tmdbId);
+    const meta = titleMetaByKey.get(key);
+    const enrichmentKey = `${entry.type === "movie" ? "movie" : "tv"}:${entry.tmdbId}`;
+    const enriched = enrichmentByKey.get(enrichmentKey);
+    const mergedGenres = Array.from(
+      new Set([
+        ...(enriched?.genres ?? []),
+        ...(meta?.genres ?? []),
+        ...(entry.type === "anime" ? ["动画"] : []),
+      ]),
+    );
+    const runtimeMinutes =
+      enriched?.runtimeMinutes ?? meta?.runtimeMinutes ?? runtimeFromProgressByKey.get(key) ?? null;
+    return {
+      ...entry,
+      backdropPath: meta?.backdropPath ?? null,
+      overview: meta?.overview ?? "",
+      genres: mergedGenres,
+      runtimeMinutes,
+      originCountries: meta?.originCountries ?? [],
+    };
+  });
 
   const entryByKey = new Map<string, CinemaPosterEntry>();
-  for (const entry of posterEntries) {
+  for (const entry of allEntries) {
     entryByKey.set(mediaKey(entry.type, entry.tmdbId), entry);
   }
+
+  const posterEntries = allEntries.filter(
+    (entry) => !inProgressKeys.has(mediaKey(entry.type, entry.tmdbId)) || isCinemaEntryPlayable(entry),
+  );
 
   // Real Continue Watching shelf from `playback_progress`, keyed by (mediaType, tmdbId)
   // because TMDB IDs are only unique within a media type.
@@ -195,80 +431,46 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
     if (continueWatching.length >= 3) break;
   }
 
-  // Hero items: prioritize in-progress titles, then titles with real backdrops
-  const heroPool: CinemaPosterEntry[] = [];
-  const usedHero = new Set<string>();
-  for (const c of continueWatching) {
-    const key = mediaKey(c.type, c.tmdbId);
-    const entry = entryByKey.get(key);
-    if (entry && !usedHero.has(key)) {
-      usedHero.add(key);
-      heroPool.push(entry);
-    }
-  }
-  for (const entry of posterEntries) {
-    if (heroPool.length >= 4) break;
-    const key = mediaKey(entry.type, entry.tmdbId);
-    if (usedHero.has(key)) continue;
-    if (entry.backdropPath) {
-      usedHero.add(key);
-      heroPool.push(entry);
-    }
-  }
-  for (const entry of posterEntries) {
-    if (heroPool.length >= 4) break;
-    const key = mediaKey(entry.type, entry.tmdbId);
-    if (usedHero.has(key)) continue;
-    usedHero.add(key);
-    heroPool.push(entry);
-  }
+  // Hero items: prioritize playable titles (in-progress → playable+backdrop → playable → backdrop → rest).
+  // Keep already-playable ongoing series / replacing films eligible for Hero even while an acquisition
+  // run is active, while excluding brand-new unplayable inProgress downloads from crowding Hero.
+  const heroCandidates = allEntries.filter(
+    (entry) => !inProgressKeys.has(mediaKey(entry.type, entry.tmdbId)) || isCinemaEntryPlayable(entry),
+  );
+  const heroPool = selectCinemaHeroEntries(continueWatching, heroCandidates, 4);
 
   const heroItems: CinemaHeroItem[] = heroPool.map((entry) => {
     const activeProg = bestResumableByKey.get(mediaKey(entry.type, entry.tmdbId)) ?? null;
+    const playable = isCinemaEntryPlayable(entry);
     const typeLabel =
       entry.type === "movie"
         ? "电影"
         : entry.type === "anime"
           ? `动画 · 共 ${entry.seasonCount} 季`
           : `剧集 · 共 ${entry.seasonCount} 季`;
-    const stateLabel =
-      entry.state === "complete"
-        ? "已全部入库"
-        : entry.airing
-          ? "自动追更中"
-          : entry.state === "reserved"
-            ? "上映前预定"
-            : `已入库 ${entry.obtainedEpisodes} 集`;
+    const stateLabel = formatCinemaHeroStateLabel(entry);
+    const defaultOverview = playable
+      ? entry.type === "movie"
+        ? `${entry.title} 已收进你的私人片库，点开即可直接播放。`
+        : `${entry.title} 已收进你的私人片库，点开即可直接播放或选择集数。`
+      : `${entry.title} 已加入追踪片单，点开可查看状态或发起获取。`;
 
     return {
       tmdbId: entry.tmdbId,
       title: entry.title,
       year: entry.year,
       type: entry.type,
-      overview:
-        entry.overview.trim() ||
-        `${entry.title} 已收进你的私人片库，点开即可直接播放或选择集数。`,
+      overview: entry.overview.trim() || defaultOverview,
       posterPath: entry.posterPath,
       backdropPath: entry.backdropPath,
       metaLine: `${entry.year} · ${typeLabel} · ${stateLabel}`,
+      playable,
       progressPercent: activeProg ? calcPercent(activeProg) : 0,
       remainingLabel: activeProg ? `已看 ${calcPercent(activeProg)}% · ${formatRemainingLabel(activeProg)}` : null,
     };
   });
 
-  const hasFrozenDrive = storages.some((s) => s.status === "frozen");
-  const hasActionableNotice = notifications
-    .filter((n) => n.kind !== "already_current")
-    .slice(0, 30)
-    .some(
-      (n) =>
-        n.kind === "transfer_failed" ||
-        n.kind === "no_coverage" ||
-        n.kind === "foreign_work_detected" ||
-        n.report?.status === "failed" ||
-        n.report?.status === "partial" ||
-        n.report?.status === "no_coverage",
-    );
+  const hasSpaceAttention = computeHasSpaceAttention(storages, notifications);
 
   return {
     heroItems,
@@ -276,10 +478,33 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
     posterEntries,
     inProgress,
     libraryCount: rawWall.length,
-    hasSpaceAttention: hasFrozenDrive || hasActionableNotice,
+    hasSpaceAttention,
     rawProgressRows: progressRows,
     rawStorages: storages,
     rawNotifications: notifications,
     rawTrackedStates: states,
   };
+}
+
+/**
+ * Lightweight attention probe shared by secondary pages (`/settings`, `/activity`,
+ * `/notifications`, `/foreign-work`) so the top-nav Space dot never disappears
+ * when navigating away from `/` or `/spaces`.
+ */
+export async function getHasSpaceAttention(storageId?: string): Promise<boolean> {
+  const accountId = await getCurrentAccountId();
+  if (!accountId || accountId === "acct_unauthenticated") return false;
+  const repository = getWorkflowRepository();
+  await ensureDemoSeeded(repository);
+  const scope = await getActiveWorkspaceScope(storageId);
+  const [storages, notifications] = await Promise.all([
+    repository.listConnectedStorages(accountId),
+    repository.listNotifications({
+      limit: 30,
+      accountId,
+      connectedStorageId: scope.connectedStorageId,
+      since: notificationWindowSince(),
+    }),
+  ]);
+  return computeHasSpaceAttention(storages, notifications);
 }

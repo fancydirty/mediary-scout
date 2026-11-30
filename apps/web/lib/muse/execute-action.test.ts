@@ -13,7 +13,11 @@ vi.mock("../workflow-runtime", async () => {
   };
 });
 
-import { clearMuseActionIdempotencyCacheForTests, executeMuseAction } from "./execute-action";
+import {
+  buildMuseActionToolCallKey,
+  clearMuseActionIdempotencyCacheForTests,
+  executeMuseAction,
+} from "./execute-action";
 
 const SAMPLE_INPUT = {
   action: "acquire_movie" as const,
@@ -33,7 +37,7 @@ describe("executeMuseAction single-key durable CAS lock", () => {
     const baseRepo = state.repo!;
     const accountId = "acct_race";
     const toolCallId = "tc_aborted_race";
-    const key = `muse:tool_call:${toolCallId}`;
+    const key = `muse:tool_call:${buildMuseActionToolCallKey(toolCallId, SAMPLE_INPUT.action, SAMPLE_INPUT.tmdbId)}`;
 
     const ac1 = new AbortController();
     let releaseSideEffect1!: () => void;
@@ -99,7 +103,11 @@ describe("executeMuseAction single-key durable CAS lock", () => {
     const accountId = "acct_malformed";
 
     // Empty string "" is a present malformed lock (not absent null!)
-    await repo.setAccountSetting(accountId, "muse:tool_call:tc_empty", "");
+    await repo.setAccountSetting(
+      accountId,
+      `muse:tool_call:${buildMuseActionToolCallKey("tc_empty", SAMPLE_INPUT.action, SAMPLE_INPUT.tmdbId)}`,
+      "",
+    );
     const resEmpty = await executeMuseAction({
       input: SAMPLE_INPUT,
       accountId,
@@ -113,7 +121,7 @@ describe("executeMuseAction single-key durable CAS lock", () => {
     // Malformed JSON missing ok/httpStatus also fails closed
     await repo.setAccountSetting(
       accountId,
-      "muse:tool_call:tc_bad_json",
+      `muse:tool_call:${buildMuseActionToolCallKey("tc_bad_json", SAMPLE_INPUT.action, SAMPLE_INPUT.tmdbId)}`,
       JSON.stringify({ state: "aborted_uncertain", result: { status: "wrong" } }),
     );
     const resBad = await executeMuseAction({
@@ -126,6 +134,45 @@ describe("executeMuseAction single-key durable CAS lock", () => {
     expect(resBad.status).toBe("aborted_in_flight");
     expect(resBad.httpStatus).toBe(503);
     expect(queueCandidateTrackingMock).not.toHaveBeenCalled();
+  });
+
+  it("binds idempotency to (toolCallId, action, tmdbId) so reused toolCallIds never suppress a different title", async () => {
+    const accountId = "acct_reused_id";
+    const reusedToolCallId = "call_reused_1";
+
+    queueCandidateTrackingMock.mockResolvedValue({ status: "queued" });
+
+    // 1. Movie A executes
+    const rA1 = await executeMuseAction({
+      input: { action: "acquire_movie", tmdbId: 693134, mediaType: "movie", title: "沙丘2" },
+      accountId,
+      scope: { accountId, connectedStorageId: null },
+      toolCallId: reusedToolCallId,
+    });
+    expect(rA1.ok).toBe(true);
+    expect(rA1.deduplicated).toBeUndefined();
+
+    // 2. Same (toolCallId, action, tmdbId) -> deduplicated
+    const rA2 = await executeMuseAction({
+      input: { action: "acquire_movie", tmdbId: 693134, mediaType: "movie", title: "沙丘2" },
+      accountId,
+      scope: { accountId, connectedStorageId: null },
+      toolCallId: reusedToolCallId,
+    });
+    expect(rA2.ok).toBe(true);
+    expect(rA2.deduplicated).toBe(true);
+    expect(queueCandidateTrackingMock).toHaveBeenCalledTimes(1);
+
+    // 3. Same toolCallId & action, DIFFERENT movie (tmdbId 157336) -> MUST NOT be suppressed!
+    const rB = await executeMuseAction({
+      input: { action: "acquire_movie", tmdbId: 157336, mediaType: "movie", title: "星际穿越" },
+      accountId,
+      scope: { accountId, connectedStorageId: null },
+      toolCallId: reusedToolCallId,
+    });
+    expect(rB.ok).toBe(true);
+    expect(rB.deduplicated).toBeUndefined();
+    expect(queueCandidateTrackingMock).toHaveBeenCalledTimes(2);
   });
 
   it("allows clean retry after pre-side-effect failure releases lock to `released` state", async () => {

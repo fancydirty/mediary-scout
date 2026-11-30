@@ -6,6 +6,7 @@ import {
   type MuseMessageRecord,
   type UserMemoryRecord,
 } from "@media-track/workflow";
+import { isSpaceAttentionNotice } from "../cinema-library";
 import { isDemoMode } from "../demo-mode";
 import {
   ensureDemoSeeded,
@@ -39,7 +40,7 @@ export interface MuseDriveOption {
 
 export interface MuseAttentionItem {
   id: string;
-  kind: "drive_frozen" | "transfer_failed" | "no_coverage";
+  kind: "drive_frozen" | "transfer_failed" | "foreign_work_detected";
   title: string;
   detail: string;
   tmdbId?: number | null | undefined;
@@ -189,16 +190,21 @@ export async function loadMuseHistoryData(options?: {
       });
     }
   }
+  const nowMs = Date.now();
   for (const n of notifications) {
-    if (n.kind === "transfer_failed" || n.kind === "no_coverage") {
+    if (isSpaceAttentionNotice(n, nowMs)) {
+      const kind = n.kind === "foreign_work_detected" ? "foreign_work_detected" : "transfer_failed";
       const titleName = n.report?.titleName ?? n.title;
       attentionItems.push({
         id: n.id,
-        kind: n.kind,
+        kind,
         title: titleName,
         detail: n.report?.lines[0] ?? n.body,
         tmdbId: n.report?.tmdbId ?? null,
-        suggestedPrompt: `《${titleName}》上次没有顺利收齐，帮我看看原因并换个更好的片源`,
+        suggestedPrompt:
+          kind === "foreign_work_detected"
+            ? `《${titleName}》检测到疑似误入的其它作品，帮我核查一下来源并决定如何处理`
+            : `《${titleName}》上次没有顺利收齐，帮我看看原因并换个更好的片源`,
         createdAt: n.createdAt,
       });
     }

@@ -153,7 +153,7 @@ describe("user message actions", () => {
     expect(await repo.listUserMessages(primaryWork)).toMatchObject([{ id: kept.id, body: "第 1 集发蓝，换一个", episodeTags: ["S01E01"] }]);
 
     await repo.claimUserMessages({ ...primaryWork, runId: "run_1", now: NOW });
-    const started = { success: false, message: "agent 已经开始处理这条留言了" };
+    const started = { success: false, message: "系统已经开始处理这条留言了" };
     expect(await actions.editUserMessageAction({ id: kept.id, body: "算了", episodeTags: [] })).toEqual(started);
     expect(await actions.withdrawUserMessageAction({ id: kept.id })).toEqual(started);
     expect((await repo.listUserMessages(primaryWork))[0]).toMatchObject({ body: "第 1 集发蓝，换一个", status: "processing" });

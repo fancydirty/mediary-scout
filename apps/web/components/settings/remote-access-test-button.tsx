@@ -3,6 +3,7 @@
 import { useState, useTransition } from "react";
 import { runAction } from "../../lib/run-action";
 import { testRemoteAccessConnectionAction } from "../../app/actions";
+import { Button } from "../ui/button";
 
 /**
  * 「测试连接」—— 回答用户真正的问题:"我的域名现在能不能打开"。
@@ -17,10 +18,11 @@ export function RemoteAccessTestButton() {
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
 
   return (
-    <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-      <button
+    <span className="inline-flex flex-wrap items-center gap-2.5">
+      <Button
         type="button"
-        className="ghost-button"
+        variant="secondary"
+        size="sm"
         disabled={pending}
         onClick={() =>
           startTransition(async () => {
@@ -45,9 +47,15 @@ export function RemoteAccessTestButton() {
         }
       >
         {pending ? "检测中…" : "测试连接"}
-      </button>
+      </Button>
       {result ? (
-        <span className={`push-help ${result.ok ? "" : "tone-amber"}`}>{result.message}</span>
+        <span
+          className={`text-xs ${
+            result.ok ? "text-[var(--m2-accent-text)]" : "text-[var(--m2-warn)]"
+          }`}
+        >
+          {result.message}
+        </span>
       ) : null}
     </span>
   );

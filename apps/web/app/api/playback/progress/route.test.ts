@@ -258,8 +258,31 @@ describe("POST /api/playback/progress (M1 hardened)", () => {
     );
     expect((await rEnd.json()).played).toBe(true);
 
-    // Rewatching preserves sticky played=true; explicit played=false clears it
-    await POST(
+    // Startup noise (< PLAYBACK_RESUME_MIN_SECONDS) and non-active `close` preserve sticky played=true
+    for (const ev of ["timeupdate", "pause", "seek", "close"] as const) {
+      await POST(
+        sameOriginReq({
+          tmdbId: 157336,
+          mediaType: "movie",
+          positionSeconds: 5,
+          durationSeconds: 0,
+          event: ev,
+        }),
+      );
+      const protectedRow = await repo.getPlaybackProgress({
+        accountId: "acct_default",
+        tmdbId: 157336,
+        mediaType: "movie",
+        seasonNumber: 1,
+        episodeNumber: 1,
+      });
+      expect(protectedRow?.played).toBe(true);
+      expect(protectedRow?.positionTicks).toBe(0);
+    }
+
+    // Active rewatch at a meaningful position (>= PLAYBACK_RESUME_MIN_SECONDS and < 90%) clears sticky played
+    // and persists the new resume positionTicks (instead of silently writing 0 forever)
+    const rRewatch = await POST(
       sameOriginReq({
         tmdbId: 157336,
         mediaType: "movie",
@@ -268,18 +291,43 @@ describe("POST /api/playback/progress (M1 hardened)", () => {
         event: "pause",
       }),
     );
-    expect(
-      (
-        await repo.getPlaybackProgress({
-          accountId: "acct_default",
-          tmdbId: 157336,
-          mediaType: "movie",
-          seasonNumber: 1,
-          episodeNumber: 1,
-        })
-      )?.played,
-    ).toBe(true);
+    const jRewatch = (await rRewatch.json()) as { played: boolean; positionTicks: number };
+    expect(jRewatch.played).toBe(false);
+    expect(jRewatch.positionTicks).toBe(120 * 10_000_000);
 
+    const savedRewatch = await repo.getPlaybackProgress({
+      accountId: "acct_default",
+      tmdbId: 157336,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeNumber: 1,
+    });
+    expect(savedRewatch?.played).toBe(false);
+    expect(savedRewatch?.positionTicks).toBe(120 * 10_000_000);
+    expect(savedRewatch?.playCount).toBe(1);
+
+    // Reaching >= 90% on rewatch marks played=true again and increments playCount
+    await POST(
+      sameOriginReq({
+        tmdbId: 157336,
+        mediaType: "movie",
+        positionSeconds: 9200,
+        durationSeconds: 10000,
+        event: "timeupdate",
+      }),
+    );
+    const afterRewatchDone = await repo.getPlaybackProgress({
+      accountId: "acct_default",
+      tmdbId: 157336,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeNumber: 1,
+    });
+    expect(afterRewatchDone?.played).toBe(true);
+    expect(afterRewatchDone?.positionTicks).toBe(0);
+    expect(afterRewatchDone?.playCount).toBe(2);
+
+    // Explicit played=false still clears watched state directly
     await POST(
       sameOriginReq({
         tmdbId: 157336,
@@ -300,6 +348,106 @@ describe("POST /api/playback/progress (M1 hardened)", () => {
         })
       )?.played,
     ).toBe(false);
+  });
+
+  it("allows active rewatch on timeupdate/seek to save progress while keeping close & >=90% watched", async () => {
+    await repo.upsertPlaybackProgress({
+      accountId: "acct_default",
+      tmdbId: 27205,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeNumber: 1,
+      positionTicks: 0,
+      durationTicks: 8880 * 10_000_000,
+      played: true,
+      playCount: 1,
+      lastPlayedAt: "2026-11-29T00:00:00.000Z",
+    });
+
+    // `close` event at 600s should NOT clear played=true
+    await POST(
+      sameOriginReq({
+        tmdbId: 27205,
+        mediaType: "movie",
+        positionSeconds: 600,
+        durationSeconds: 8880,
+        event: "close",
+      }),
+    );
+    expect(
+      (
+        await repo.getPlaybackProgress({
+          accountId: "acct_default",
+          tmdbId: 27205,
+          mediaType: "movie",
+          seasonNumber: 1,
+          episodeNumber: 1,
+        })
+      )?.played,
+    ).toBe(true);
+
+    // `timeupdate` at >= 90% stays played=true with positionTicks=0
+    await POST(
+      sameOriginReq({
+        tmdbId: 27205,
+        mediaType: "movie",
+        positionSeconds: 8500,
+        durationSeconds: 8880,
+        event: "timeupdate",
+      }),
+    );
+    expect(
+      (
+        await repo.getPlaybackProgress({
+          accountId: "acct_default",
+          tmdbId: 27205,
+          mediaType: "movie",
+          seasonNumber: 1,
+          episodeNumber: 1,
+        })
+      )?.played,
+    ).toBe(true);
+
+    // Active `seek` to 45s (>= PLAYBACK_RESUME_MIN_SECONDS) clears played=true and persists 45s
+    const rSeek = await POST(
+      sameOriginReq({
+        tmdbId: 27205,
+        mediaType: "movie",
+        positionSeconds: 45,
+        durationSeconds: 8880,
+        event: "seek",
+      }),
+    );
+    expect(await rSeek.json()).toMatchObject({
+      ok: true,
+      played: false,
+      positionTicks: 45 * 10_000_000,
+    });
+
+    // Re-marking played then active `timeupdate` at 20s (>= PLAYBACK_RESUME_MIN_SECONDS) also resumes tracking
+    await POST(
+      sameOriginReq({
+        tmdbId: 27205,
+        mediaType: "movie",
+        positionSeconds: 0,
+        durationSeconds: 8880,
+        played: true,
+      }),
+    );
+    const rTimeupdate = await POST(
+      sameOriginReq({
+        tmdbId: 27205,
+        mediaType: "movie",
+        positionSeconds: 20,
+        durationSeconds: 8880,
+        event: "timeupdate",
+      }),
+    );
+    expect(await rTimeupdate.json()).toMatchObject({
+      ok: true,
+      played: false,
+      positionTicks: 20 * 10_000_000,
+    });
   });
 
   it("supports Season 0 anime OVAs via Bearer auth", async () => {

@@ -15,7 +15,13 @@ import {
   getWeixinConfig,
   stagePendingConfirmation,
 } from "./channel-store";
-import { handleChannelConfirmCallback, runMuseChannelTurn } from "./run-channel-turn";
+import {
+  CHANNEL_TURN_TIMEOUT_MS,
+  handleChannelConfirmCallback,
+  isExplicitChannelApprovalText,
+  runMuseChannelTurn,
+  sanitizeChannelTurnError,
+} from "./run-channel-turn";
 
 vi.mock("server-only", () => ({}));
 
@@ -492,5 +498,252 @@ describe("Headless Muse channel turns (WeChat / Telegram parity & safety)", () =
     expect(wxCfg.credentials?.botToken).toBe("fresh_wx_token_888");
     expect(wxCfg.allowFrom).toEqual(["fresh_owner_id"]);
     expect(wxCfg.enabled).toBe(true);
+  });
+
+  it("tightens natural-language approval so casual '好/行/嗯/ok' NEVER execute pending actions, while explicit commands do", async () => {
+    // Pure predicate checks
+    for (const casual of ["好", "好的", "行", "嗯", "可以", "ok", "OK", "确定", "开始", "执行", "确认一下是4K吗"]) {
+      expect(isExplicitChannelApprovalText(casual)).toBe(false);
+    }
+    for (const explicit of ["确认", "确认执行", "确认入库", "确认换源", "确认下载", "确认 1", "确认1", "yes", "y"]) {
+      expect(isExplicitChannelApprovalText(explicit)).toBe(true);
+    }
+
+    // End-to-end: stage a pending confirmation, then send casual "好" / "行" / "嗯" -> MUST NOT call executeMuseAction!
+    await stagePendingConfirmation({
+      repo,
+      accountId: ACCOUNT_ID,
+      channel: "wechat",
+      externalUserId: "wx_owner_casual",
+      payload: {
+        action: "acquire_movie",
+        tmdbId: 693134,
+        mediaType: "movie",
+        title: "沙丘2",
+      },
+    });
+
+    const chatOnlyModel = new MockLanguageModelV3({
+      doGenerate: async () => ({
+        content: [{ type: "text", text: "好的，如需入库请直接回复「确认」。" }],
+        finishReason: { unified: "stop", raw: "stop" },
+        usage: {
+          inputTokens: { total: 20, noCache: 20, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 10, text: 10, reasoning: 0 },
+        },
+        warnings: [],
+      }),
+    });
+
+    for (const [idx, casual] of ["好", "行", "嗯"].entries()) {
+      await runMuseChannelTurn({
+        accountId: ACCOUNT_ID,
+        repo,
+        model: chatOnlyModel,
+        input: {
+          channel: "wechat",
+          externalUserId: "wx_owner_casual",
+          externalMessageId: `casual_${idx}`,
+          text: casual,
+        },
+      });
+    }
+    expect(executeMuseActionMock).not.toHaveBeenCalled();
+
+    // Explicit "确认入库" DOES consume and execute the pending confirmation!
+    const confirmed = await runMuseChannelTurn({
+      accountId: ACCOUNT_ID,
+      repo,
+      model: chatOnlyModel,
+      input: {
+        channel: "wechat",
+        externalUserId: "wx_owner_casual",
+        externalMessageId: "explicit_confirm_1",
+        text: "确认入库",
+      },
+    });
+    expect(executeMuseActionMock).toHaveBeenCalledTimes(1);
+    expect(confirmed.text).toContain("沙丘2");
+  });
+
+  it("supports AbortSignal cancellation, enforces turn timeout (default 90s), isolates multi-user dedup IDs, and sanitizes errors", async () => {
+    expect(CHANNEL_TURN_TIMEOUT_MS).toBe(90_000);
+
+    // 1. External AbortSignal interrupts a hung model call immediately
+    const hungModel = new MockLanguageModelV3({
+      doGenerate: () => new Promise(() => undefined),
+    });
+    const controller = new AbortController();
+    const abortedPromise = runMuseChannelTurn({
+      accountId: ACCOUNT_ID,
+      repo,
+      model: hungModel,
+      signal: controller.signal,
+      input: {
+        channel: "telegram",
+        externalUserId: "u_abort",
+        externalMessageId: "hung_1",
+        text: "找一部电影",
+      },
+    });
+    setTimeout(() => controller.abort(), 15);
+    await expect(abortedPromise).rejects.toThrow("已中断");
+
+    // 2. Per-turn timeout interrupts a hung model call cleanly
+    await expect(
+      runMuseChannelTurn({
+        accountId: ACCOUNT_ID,
+        repo,
+        model: hungModel,
+        timeoutMs: 25,
+        input: {
+          channel: "telegram",
+          externalUserId: "u_timeout",
+          externalMessageId: "hung_2",
+          text: "找一部电影",
+        },
+      }),
+    ).rejects.toThrow("超时");
+
+    // 3. Raw stack traces / internal JSON errors are sanitized before propagating to chat channels
+    const leakyModel = new MockLanguageModelV3({
+      doGenerate: async () => {
+        throw new Error('{"error":{"sql":"SELECT * FROM secrets","token":"sk-topsecret"}}\n    at run (/app/db.ts:1)');
+      },
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    let caughtErr: Error | null = null;
+    try {
+      await runMuseChannelTurn({
+        accountId: ACCOUNT_ID,
+        repo,
+        model: leakyModel,
+        input: {
+          channel: "wechat",
+          externalUserId: "wx_err",
+          externalMessageId: "err_1",
+          text: "测试报错清洗",
+        },
+      });
+    } catch (e) {
+      caughtErr = e as Error;
+    }
+    warnSpy.mockRestore();
+    expect(caughtErr).not.toBeNull();
+    expect(caughtErr!.message).toBe("影伴暂时遇到内部异常，请稍后再试。");
+    expect(caughtErr!.message).not.toContain("SELECT");
+    expect(caughtErr!.message).not.toContain("sk-topsecret");
+    expect(sanitizeChannelTurnError(new Error("HTTP 401 invalid api key")).message).toContain("鉴权");
+
+    // 4. Two distinct users/chats sending the SAME numeric externalMessageId="12" must NOT deduplicate each other
+    const echoModel = new MockLanguageModelV3({
+      doGenerate: async () => ({
+        content: [{ type: "text", text: "收到" }],
+        finishReason: { unified: "stop", raw: "stop" },
+        usage: {
+          inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 5, text: 5, reasoning: 0 },
+        },
+        warnings: [],
+      }),
+    });
+    const rUserA = await runMuseChannelTurn({
+      accountId: ACCOUNT_ID,
+      repo,
+      model: echoModel,
+      input: {
+        channel: "telegram",
+        externalUserId: "10001",
+        externalMessageId: "12",
+        text: "你好",
+      },
+    });
+    const rUserB = await runMuseChannelTurn({
+      accountId: ACCOUNT_ID,
+      repo,
+      model: echoModel,
+      input: {
+        channel: "telegram",
+        externalUserId: "20002",
+        externalMessageId: "12",
+        text: "你好",
+      },
+    });
+    expect(rUserA.deduplicated).toBeUndefined();
+    expect(rUserB.deduplicated).toBeUndefined();
+  });
+
+  it("blocks SSRF (DNS rebinding to metadata/loopback/private IP) and HTTP 307 redirects on Telegram custom apiRoot", async () => {
+    const { setLlmEndpointTestHooksForTests } = await import("../llm-endpoint-guard");
+    const fetchSpy = vi.fn(async () =>
+      new Response("", { status: 307, headers: { location: "http://169.254.169.254/latest/meta-data/" } }),
+    );
+    try {
+      setLlmEndpointTestHooksForTests({
+        lookupImpl: async (hostname: string) => {
+          if (hostname === "tg-rebind-imds.evil.test") return [{ address: "169.254.169.254", family: 4 }];
+          if (hostname === "tg-rebind-loopback.evil.test") return [{ address: "127.0.0.1", family: 4 }];
+          if (hostname === "tg-rebind-lan.evil.test") return [{ address: "192.168.1.50", family: 4 }];
+          if (hostname === "tg-rebind-aliyun.evil.test") return [{ address: "::ffff:100.100.100.200", family: 6 }];
+          return [{ address: "93.184.216.34", family: 4 }];
+        },
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+      });
+
+      const blockedRoots = [
+        "http://proxy.example.com",
+        "https://127.0.0.1:8443",
+        "https://localhost:8443",
+        "https://169.254.169.254",
+        "https://100.100.100.200",
+        "https://169.254.169.254.nip.io",
+        "https://tg-rebind-imds.evil.test",
+        "https://tg-rebind-loopback.evil.test",
+        "https://tg-rebind-lan.evil.test",
+        "https://tg-rebind-aliyun.evil.test",
+      ];
+      for (const badRoot of blockedRoots) {
+        const res = await tgPost(
+          new NextRequest("http://localhost:3000/api/channels/telegram", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              origin: "http://localhost:3000",
+              host: "localhost:3000",
+            },
+            body: JSON.stringify({
+              action: "save",
+              token: "123456:ABCDEF",
+              apiRoot: badRoot,
+            }),
+          }),
+        );
+        expect(res.status, `expected 400 for ${badRoot}`).toBe(400);
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Public HTTPS custom apiRoot that attempts a 307 redirect MUST be rejected (redirect: error)
+      const redirectRes = await tgPost(
+        new NextRequest("http://localhost:3000/api/channels/telegram", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            origin: "http://localhost:3000",
+            host: "localhost:3000",
+          },
+          body: JSON.stringify({
+            action: "save",
+            token: "123456:ABCDEF",
+            apiRoot: "https://tg-redirect.example.com",
+          }),
+        }),
+      );
+      expect(redirectRes.status).toBe(400);
+      expect(fetchSpy).toHaveBeenCalled();
+      const firstInit = (fetchSpy.mock.calls[0] as unknown as [string, RequestInit])[1];
+      expect(firstInit?.redirect).toBe("error");
+    } finally {
+      setLlmEndpointTestHooksForTests(null);
+    }
   });
 });

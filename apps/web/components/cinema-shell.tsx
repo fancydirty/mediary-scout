@@ -69,7 +69,7 @@ function CinemaShellInner({
   }, []);
 
   const wQuery = storageId ? `?w=${encodeURIComponent(storageId)}` : "";
-  const libraryHref = storageId ? `/w/${encodeURIComponent(storageId)}` : "/";
+  const libraryHref = "/";
   const museHref = `/muse${wQuery}`;
   const spacesHref = `/spaces${wQuery}`;
   const settingsHref = `/settings${wQuery}`;
@@ -154,7 +154,12 @@ function CinemaShellInner({
           影伴
         </Link>
         <Link href={spacesHref} className={`m2-mobile-tab${active === "spaces" ? " is-active" : ""}`}>
-          <LayoutGrid size={18} aria-hidden="true" />
+          <span className="relative inline-flex">
+            <LayoutGrid size={18} aria-hidden="true" />
+            {hasSpaceAttention ? (
+              <span className="m2-nav-dot absolute -top-0.5 -right-1.5" aria-hidden="true" />
+            ) : null}
+          </span>
           空间
         </Link>
         <Link href={settingsHref} className={`m2-mobile-tab${active === "settings" ? " is-active" : ""}`}>

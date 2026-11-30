@@ -43,6 +43,11 @@ import type {
   MuseRecapItem,
 } from "../../app/api/muse/history/route";
 import type { MuseBrainDocRecord } from "../../lib/muse/brain-files";
+import type {
+  AskUserChoiceInput,
+  AskUserChoiceOption,
+  AskUserChoiceOutput,
+} from "../../lib/muse/muse-tools";
 import {
   MUSE_APPROVAL_TOOL_NAMES,
   type MuseApprovalToolName,
@@ -80,6 +85,7 @@ const TOOL_LABELS: Record<string, { running: string; done: string }> = {
   deleteUserMemory: { running: "正在更新你的观影偏好…", done: "更新观影偏好" },
   updateMuseProfile: { running: "正在更新影伴档案…", done: "更新影伴档案" },
   presentMediaChoices: { running: "正在整理候选片单…", done: "整理候选片单" },
+  askUserChoice: { running: "正在准备互动选项…", done: "互动单选" },
   acquireMovie: { running: "正在准备获取电影确认…", done: "处理获取电影" },
   acquireSeries: { running: "正在准备全剧追更确认…", done: "处理全剧追更" },
   replaceSource: { running: "正在准备换源确认…", done: "处理换源请求" },
@@ -93,28 +99,46 @@ const ONBOARDING_PROMPTS = [
   "帮我新建一个「周末陪家人看」空间，只看轻松高分电影",
 ];
 
-function formatCalendarDayLabel(iso?: string): string {
+const SHANGHAI_OFFSET_MS = 8 * 3600 * 1000;
+
+function toShanghaiParts(ms: number) {
+  const shifted = new Date(ms + SHANGHAI_OFFSET_MS);
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    day: shifted.getUTCDate(),
+    hours: shifted.getUTCHours(),
+    minutes: shifted.getUTCMinutes(),
+    dayStartMs: Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()),
+  };
+}
+
+function formatCalendarDayLabel(iso: string | undefined, referenceNowMs: number): string {
   if (!iso) return "今天";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "今天";
-  const now = new Date();
-  const startOfDay = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-  const diffDays = Math.round((startOfDay(now) - startOfDay(date)) / 86_400_000);
-  const hh = String(date.getHours()).padStart(2, "0");
-  const mm = String(date.getMinutes()).padStart(2, "0");
+  const parsedMs = Date.parse(iso);
+  if (!Number.isFinite(parsedMs)) return "今天";
+  const msg = toShanghaiParts(parsedMs);
+  const ref = toShanghaiParts(referenceNowMs);
+  const diffDays = Math.round((ref.dayStartMs - msg.dayStartMs) / 86_400_000);
+  const hh = String(msg.hours).padStart(2, "0");
+  const mm = String(msg.minutes).padStart(2, "0");
   if (diffDays <= 0) return `今天 ${hh}:${mm}`;
-  if (diffDays === 1) return `昨天 ${hh}:${mm}`;
-  if (date.getFullYear() === now.getFullYear()) {
-    return `${date.getMonth() + 1}月${date.getDate()}日 ${hh}:${mm}`;
+  if (diffDays === 1) {
+    const isEvening = msg.hours >= 18 || msg.hours < 5;
+    return `${isEvening ? "昨晚" : "昨天"} ${hh}:${mm}`;
   }
-  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+  if (msg.year === ref.year) {
+    return `${msg.month}月${msg.day}日 ${hh}:${mm}`;
+  }
+  return `${msg.year}年${msg.month}月${msg.day}日`;
 }
 
 function calendarDayBucket(iso?: string): string {
   if (!iso) return "today";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "today";
-  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+  const parsedMs = Date.parse(iso);
+  if (!Number.isFinite(parsedMs)) return "today";
+  const msg = toShanghaiParts(parsedMs);
+  return `${msg.year}-${msg.month}-${msg.day}`;
 }
 
 function summarizeToolResult(name: string, output: unknown): string | null {
@@ -168,10 +192,16 @@ function formatMuseErrorMessage(err: Error): string {
 export function MuseChatClient({
   storageId,
   initialHistory,
+  initialNowIso,
 }: {
   storageId?: string | undefined;
   initialHistory: MuseHistoryResponse;
+  initialNowIso?: string | undefined;
 }) {
+  const referenceNowMs = useMemo(() => {
+    const parsed = initialNowIso ? Date.parse(initialNowIso) : Number.NaN;
+    return Number.isFinite(parsed) ? parsed : Date.now();
+  }, [initialNowIso]);
   const searchParams = useSearchParams();
   const { openMediaSheet, refreshActivity, showToast } = useCinemaOverlay();
   const isDemo = initialHistory.isDemo || isDemoModeClient();
@@ -201,6 +231,7 @@ export function MuseChatClient({
     new Set(initialHistory.messages.filter((m) => m.role === "assistant").map((m) => m.id)),
   );
   const pendingApprovalOverridesRef = useRef<Map<string, ApprovalDecisionOverrides>>(new Map());
+  const pendingClientToolOutputIdsRef = useRef<Set<string>>(new Set());
   const storageIdRef = useRef<string | undefined>(storageId);
   storageIdRef.current = storageId;
   const isDemoRef = useRef<boolean>(isDemo);
@@ -258,7 +289,7 @@ export function MuseChatClient({
   }, []);
 
   const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom({
-    resize: "smooth",
+    resize: "instant",
     initial: "instant",
   });
 
@@ -298,12 +329,21 @@ export function MuseChatClient({
               reason?: string;
               overrides?: ApprovalDecisionOverrides;
             }> = [];
+            const toolOutputs: Array<{
+              toolCallId: string;
+              toolName: "askUserChoice";
+              output: AskUserChoiceOutput;
+            }> = [];
             for (const part of last.parts) {
               const p = part as {
                 type?: string;
+                toolCallId?: string;
+                toolName?: string;
                 state?: string;
+                output?: AskUserChoiceOutput;
                 approval?: { id?: string; approved?: boolean; reason?: string };
               };
+              const name = p.toolName ?? (typeof p.type === "string" ? p.type.replace(/^tool-/, "") : "");
               if (
                 typeof p.type === "string" &&
                 p.type.startsWith("tool-") &&
@@ -318,15 +358,29 @@ export function MuseChatClient({
                   ...(p.approval.reason ? { reason: p.approval.reason } : {}),
                   ...(overrides ? { overrides } : {}),
                 });
+              } else if (
+                name === "askUserChoice" &&
+                p.state === "output-available" &&
+                typeof p.toolCallId === "string" &&
+                pendingClientToolOutputIdsRef.current.has(p.toolCallId) &&
+                p.output &&
+                typeof p.output === "object"
+              ) {
+                toolOutputs.push({
+                  toolCallId: p.toolCallId,
+                  toolName: "askUserChoice",
+                  output: p.output,
+                });
               }
             }
-            if (approvals.length > 0) {
+            if (approvals.length > 0 || toolOutputs.length > 0) {
               return {
                 body: {
                   ...base,
-                  mode: "approval",
+                  mode: approvals.length > 0 ? "approval" : "tool_output",
                   messageId: last.id,
-                  approvals,
+                  ...(approvals.length > 0 ? { approvals } : {}),
+                  ...(toolOutputs.length > 0 ? { toolOutputs } : {}),
                 },
               };
             }
@@ -371,6 +425,7 @@ export function MuseChatClient({
     setMessages,
     sendMessage,
     addToolApprovalResponse,
+    addToolOutput,
     stop,
     regenerate,
     clearError,
@@ -382,9 +437,49 @@ export function MuseChatClient({
     messages: initialHistory.messages,
     transport,
     experimental_throttle: 48,
-    sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
+    sendAutomaticallyWhen: ({ messages: currentMessages }) => {
+      const last = currentMessages[currentMessages.length - 1];
+      if (!last || last.role !== "assistant") return false;
+      const lastStepStartIndex = last.parts.reduce(
+        (lastIdx, part, idx) => (part.type === "step-start" ? idx : lastIdx),
+        -1,
+      );
+      const stepParts = last.parts.slice(lastStepStartIndex + 1);
+      const askParts = stepParts.filter((part) => {
+        const p = part as { type?: string; toolName?: string };
+        return p.type === "tool-askUserChoice" || (p.type === "dynamic-tool" && p.toolName === "askUserChoice");
+      });
+      const hasPendingAsk = askParts.some((part) => {
+        const p = part as { state?: string };
+        return p.state !== "output-available" && p.state !== "output-error";
+      });
+      const hasPendingApproval = stepParts.some((part) => {
+        const p = part as { type?: string; state?: string };
+        return (
+          typeof p.type === "string" &&
+          (p.type.startsWith("tool-") || p.type === "dynamic-tool") &&
+          p.state === "approval-requested"
+        );
+      });
+      // Never auto-send while ANY interactive prompt (approval OR askUserChoice) in this step is still pending!
+      if (hasPendingAsk || hasPendingApproval) return false;
+
+      if (lastAssistantMessageIsCompleteWithApprovalResponses({ messages: currentMessages })) {
+        return true;
+      }
+      if (pendingClientToolOutputIdsRef.current.size === 0 || askParts.length === 0) return false;
+      return askParts.some((part) => {
+        const p = part as { toolCallId?: string; state?: string };
+        return (
+          p.state === "output-available" &&
+          typeof p.toolCallId === "string" &&
+          pendingClientToolOutputIdsRef.current.has(p.toolCallId)
+        );
+      });
+    },
     onFinish: () => {
       pendingApprovalOverridesRef.current.clear();
+      pendingClientToolOutputIdsRef.current.clear();
       refreshActivity();
       refreshThreadSnapshotSilently();
       if (compactionRefreshTimerRef.current) {
@@ -577,6 +672,16 @@ export function MuseChatClient({
       if (pendingCount > 0) {
         return { tone: "warn" as const, label: `待你确认 ${pendingCount} 项` };
       }
+      const waitingChoice = lastMsg.parts.some((part) => {
+        const p = part as { type?: string; toolName?: string; state?: string };
+        return (
+          (p.type === "tool-askUserChoice" || (p.type === "dynamic-tool" && p.toolName === "askUserChoice")) &&
+          p.state === "input-available"
+        );
+      });
+      if (waitingChoice) {
+        return { tone: "accent" as const, label: "等你挑一个选项" };
+      }
     }
     if (activeQueueCount > 0) {
       return {
@@ -594,8 +699,19 @@ export function MuseChatClient({
     const last = messages[messages.length - 1];
     if (last?.role !== "assistant") return false;
     return last.parts.some((part) => {
-      const p = part as { type?: string; state?: string };
-      return typeof p.type === "string" && p.type.startsWith("tool-") && p.state === "approval-responded";
+      const p = part as { type?: string; toolName?: string; toolCallId?: string; state?: string };
+      if (typeof p.type === "string" && p.type.startsWith("tool-") && p.state === "approval-responded") {
+        return true;
+      }
+      if (
+        (p.type === "tool-askUserChoice" || (p.type === "dynamic-tool" && p.toolName === "askUserChoice")) &&
+        p.state === "output-available" &&
+        typeof p.toolCallId === "string" &&
+        pendingClientToolOutputIdsRef.current.has(p.toolCallId)
+      ) {
+        return true;
+      }
+      return false;
     });
   }, [messages]);
 
@@ -605,12 +721,12 @@ export function MuseChatClient({
       const bucket = calendarDayBucket(msg.metadata?.createdAt);
       const showDayDivider = bucket !== lastBucket;
       lastBucket = bucket;
-      const dayLabel = formatCalendarDayLabel(msg.metadata?.createdAt);
+      const dayLabel = formatCalendarDayLabel(msg.metadata?.createdAt, referenceNowMs);
       const isHistoricalAssistant =
         msg.role === "assistant" && messages.slice(idx + 1).some((later) => later.role === "user");
       return { msg, idx, dayLabel, showDayDivider, isHistoricalAssistant };
     });
-  }, [messages]);
+  }, [messages, referenceNowMs]);
 
   const inspectorBadgeCount = attentionItems.length + activeQueueCount;
 
@@ -619,71 +735,79 @@ export function MuseChatClient({
     <div className="flex min-h-0 w-full flex-1 overflow-hidden">
       {/* Main Calm Companion Chat Stage */}
       <div className="relative flex min-w-0 flex-1 flex-col">
-        {/* Floating Translucent Glass Controls (ZERO heavy inner border-b bar!) */}
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-[var(--m2-paper)] via-[var(--m2-paper)]/85 to-transparent px-[var(--m2-page-gutter)] pt-3 pb-5">
-          <button
-            type="button"
-            onClick={() => openInspectorTo(attentionItems.length > 0 ? "attention" : "brain")}
-            className="pointer-events-auto inline-flex h-9 max-w-[min(70vw,340px)] cursor-pointer items-center gap-2.5 rounded-full bg-[var(--m2-paper-2)]/85 pr-3.5 pl-1.5 text-xs shadow-[0_8px_28px_rgba(0,0,0,0.28)] backdrop-blur-2xl transition-colors hover:bg-[var(--m2-paper-3)]"
-          >
-            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[radial-gradient(circle_at_30%_25%,var(--m2-accent),var(--m2-paper-3)_80%)]">
-              <Sparkles size={11} className="text-[var(--m2-accent-ink)]" aria-hidden="true" />
-            </span>
-            <span className="shrink-0 font-semibold text-[var(--m2-ink)]">影伴</span>
-            <span
-              className={`h-[6px] w-[6px] shrink-0 rounded-full ${
-                livePresence.tone === "warn"
-                  ? "bg-[var(--m2-warn)]"
-                  : livePresence.tone === "accent"
-                    ? "animate-pulse bg-[var(--m2-accent)]"
-                    : "bg-[var(--m2-ok)]"
-              }`}
-              aria-hidden="true"
-            />
-            <span className="truncate text-[var(--m2-ink-2)]">{livePresence.label}</span>
-          </button>
-
-          <div className="pointer-events-auto flex items-center gap-1.5">
-            {messages.length > 0 ? (
+        {/* Compact Translucent Companion Control Bar (aligned to 780px message column above scroll viewport) */}
+        <div className="z-20 shrink-0 border-b border-[var(--m2-rule-subtle)]/70 bg-[var(--m2-paper)]/95 pt-2.5 pb-2 backdrop-blur-md">
+          <div className="mx-auto flex w-full max-w-[780px] items-center justify-between gap-2 px-[var(--m2-page-gutter)]">
+            <div className="flex min-w-0 flex-1 items-center">
               <button
                 type="button"
-                aria-label="清空对话记录"
-                title="清空对话记录"
-                onClick={() => setClearDialogOpen(true)}
-                className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-2)]/85 text-[var(--m2-ink-2)] shadow-[0_8px_28px_rgba(0,0,0,0.24)] backdrop-blur-2xl transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+                onClick={() => openInspectorTo(attentionItems.length > 0 ? "attention" : "brain")}
+                className="inline-flex h-9 min-w-0 max-w-[min(100%,340px)] cursor-pointer items-center gap-2 rounded-full bg-[var(--m2-paper-2)]/90 pr-3.5 pl-1.5 text-xs shadow-[0_6px_20px_rgba(0,0,0,0.24)] backdrop-blur-2xl transition-colors hover:bg-[var(--m2-paper-3)]"
               >
-                <RotateCcw size={14} aria-hidden="true" />
-              </button>
-            ) : null}
-
-            <button
-              type="button"
-              aria-label={inspectorOpen ? "收起影伴档案面板" : "打开影伴档案面板"}
-              onClick={() => setInspectorVisible(!inspectorOpen)}
-              className={`relative inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium shadow-[0_8px_28px_rgba(0,0,0,0.24)] backdrop-blur-2xl transition-colors ${
-                inspectorOpen
-                  ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
-                  : "bg-[var(--m2-paper-2)]/85 text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
-              }`}
-            >
-              <PanelRight size={14} aria-hidden="true" />
-              <span className="hidden sm:inline">档案</span>
-              {inspectorBadgeCount > 0 ? (
-                <span className="m2-tabular inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--m2-warn)] px-1 text-[10px] font-semibold text-black">
-                  {inspectorBadgeCount}
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[radial-gradient(circle_at_30%_25%,var(--m2-accent),var(--m2-paper-3)_80%)]">
+                  <Sparkles size={11} className="text-[var(--m2-accent-ink)]" aria-hidden="true" />
                 </span>
-              ) : memories.length > 0 ? (
-                <span className="m2-tabular text-[11px] text-[var(--m2-ink-3)]">{memories.length}</span>
+                <span className="shrink-0 font-semibold text-[var(--m2-ink)]">影伴</span>
+                <span
+                  className={`h-[6px] w-[6px] shrink-0 rounded-full ${
+                    livePresence.tone === "warn"
+                      ? "bg-[var(--m2-warn)]"
+                      : livePresence.tone === "accent"
+                        ? "animate-pulse bg-[var(--m2-accent)]"
+                        : "bg-[var(--m2-ok)]"
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="truncate text-[var(--m2-ink-2)]">{livePresence.label}</span>
+              </button>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              {messages.length > 0 ? (
+                <button
+                  type="button"
+                  aria-label="清空对话记录"
+                  title="清空对话记录"
+                  onClick={() => setClearDialogOpen(true)}
+                  className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-2)]/90 text-[var(--m2-ink-2)] shadow-[0_6px_20px_rgba(0,0,0,0.22)] backdrop-blur-2xl transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+                >
+                  <RotateCcw size={14} aria-hidden="true" />
+                </button>
               ) : null}
-            </button>
+
+              <button
+                type="button"
+                aria-label={inspectorOpen ? "收起影伴档案面板" : "打开影伴档案面板"}
+                onClick={() => setInspectorVisible(!inspectorOpen)}
+                className={`relative inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium shadow-[0_6px_20px_rgba(0,0,0,0.22)] backdrop-blur-2xl transition-colors ${
+                  inspectorOpen
+                    ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
+                    : "bg-[var(--m2-paper-2)]/90 text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+                }`}
+              >
+                <PanelRight size={14} aria-hidden="true" />
+                <span className="hidden sm:inline">档案</span>
+                {inspectorBadgeCount > 0 ? (
+                  <span className="m2-tabular inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--m2-warn)] px-1 text-[10px] font-semibold text-[var(--m2-accent-ink)]">
+                    {inspectorBadgeCount}
+                  </span>
+                ) : memories.length > 0 ? (
+                  <span className="m2-tabular text-[11px] text-[var(--m2-ink-3)]">{memories.length}</span>
+                ) : null}
+              </button>
+            </div>
           </div>
         </div>
 
         {/* Scrollable Single Lifelong Timeline */}
         <div ref={scrollRef} className="relative min-h-0 flex-1 overflow-y-auto">
           <div
+            aria-hidden="true"
+            className="pointer-events-none sticky top-0 z-10 -mb-5 h-5 w-full shrink-0 bg-gradient-to-b from-[var(--m2-paper)] to-transparent"
+          />
+          <div
             ref={contentRef}
-            className="mx-auto flex w-full max-w-[780px] flex-col gap-4 px-[var(--m2-page-gutter)] pt-16 pb-6"
+            className="mx-auto flex w-full max-w-[780px] flex-col gap-4 px-[var(--m2-page-gutter)] pt-4 pb-6"
           >
             {/* Upward History Pagination */}
             {hasMore ? (
@@ -801,6 +925,28 @@ export function MuseChatClient({
                     }}
                     onRetryInterrupted={() => {
                       clearError();
+                      void sendMessage();
+                    }}
+                    onSelectUserChoice={(toolCallId, option) => {
+                      if (isBusy) return;
+                      clearError();
+                      pendingClientToolOutputIdsRef.current.add(toolCallId);
+                      const output: AskUserChoiceOutput = {
+                        selectedId: option.id,
+                        selectedLabel: option.label,
+                        ...(option.tmdbId !== undefined ? { tmdbId: option.tmdbId } : {}),
+                        ...(option.mediaType !== undefined ? { mediaType: option.mediaType } : {}),
+                      };
+                      void addToolOutput({
+                        tool: "askUserChoice",
+                        toolCallId,
+                        output,
+                      });
+                    }}
+                    onRetryUserChoice={(toolCallId) => {
+                      if (isBusy) return;
+                      clearError();
+                      pendingClientToolOutputIdsRef.current.add(toolCallId);
                       void sendMessage();
                     }}
                     onRequestFromChoice={(choice) => {
@@ -951,7 +1097,7 @@ export function MuseChatClient({
                 type="submit"
                 disabled={!input.trim()}
                 aria-label="发送消息"
-                className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] transition-colors duration-150 hover:bg-[var(--m2-cta-hover)] active:bg-[var(--m2-cta-active)] disabled:cursor-not-allowed disabled:opacity-35"
+                className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] transition-colors duration-150 hover:bg-[var(--m2-cta-hover)] active:bg-[var(--m2-cta-active)] disabled:cursor-not-allowed disabled:border disabled:border-[var(--m2-rule)] disabled:bg-[var(--m2-paper-3)] disabled:text-[var(--m2-ink-2)] disabled:opacity-100"
               >
                 <ArrowUp size={16} strokeWidth={2.2} aria-hidden="true" />
               </button>
@@ -984,7 +1130,7 @@ export function MuseChatClient({
 
       {/* Safe Radix Confirm Dialog before clearing the lifelong thread */}
       <Dialog open={clearDialogOpen} onOpenChange={setClearDialogOpen}>
-        <DialogContent className="w-[min(440px,calc(100vw-24px))] p-6">
+        <DialogContent className="w-[min(440px,calc(100vw-24px))] p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] max-md:w-full">
           <DialogTitle className="text-base font-semibold text-[var(--m2-ink)]">
             确认清空这段主对话？
           </DialogTitle>
@@ -1039,6 +1185,8 @@ function MuseMessageBubble({
   onApprove,
   onReject,
   onRetryInterrupted,
+  onSelectUserChoice,
+  onRetryUserChoice,
   onRequestFromChoice,
   onUndoMemory,
   onOpenBrain,
@@ -1058,6 +1206,8 @@ function MuseMessageBubble({
   onApprove: (item: PendingApprovalCardItem, overrides?: ApprovalDecisionOverrides) => void;
   onReject: (item: PendingApprovalCardItem, reason?: string) => void;
   onRetryInterrupted: () => void;
+  onSelectUserChoice: (toolCallId: string, option: AskUserChoiceOption) => void;
+  onRetryUserChoice: (toolCallId: string) => void;
   onRequestFromChoice: (choice: MuseChoiceCardItem) => void;
   onUndoMemory: (key: string) => void;
   onOpenBrain: () => void;
@@ -1104,6 +1254,13 @@ function MuseMessageBubble({
     status: "running" | "done" | "error";
   }> = [];
   const choiceCards: Array<{ id: string; payload: MuseChoiceCardPayload }> = [];
+  const userChoiceCards: Array<{
+    toolCallId: string;
+    state: string;
+    input: AskUserChoiceInput;
+    output?: AskUserChoiceOutput | undefined;
+    needsContinuationRetry?: boolean;
+  }> = [];
   const approvalCards: PendingApprovalCardItem[] = [];
   const legacyConfirms: Array<{
     id: string;
@@ -1136,7 +1293,8 @@ function MuseMessageBubble({
   }> = [];
   const textBlocks: string[] = [];
 
-  for (const part of message.parts) {
+  for (let partIndex = 0; partIndex < message.parts.length; partIndex += 1) {
+    const part = message.parts[partIndex]!;
     if (part.type === "text" && part.text.trim()) {
       textBlocks.push(part.text);
       continue;
@@ -1181,6 +1339,40 @@ function MuseMessageBubble({
         }
       }
 
+      if (name === "askUserChoice") {
+        const inp = p.input as Partial<AskUserChoiceInput> | undefined;
+        const opts = Array.isArray(inp?.options)
+          ? inp.options.filter(
+              (o): o is AskUserChoiceOption =>
+                Boolean(o && typeof o.id === "string" && typeof o.label === "string"),
+            )
+          : [];
+        if (inp?.question && opts.length > 0 && p.toolCallId) {
+          const hasFollowupPart = message.parts.slice(partIndex + 1).some((later) => {
+            const lp = later as { type?: string; toolName?: string; text?: string };
+            if (lp.type === "step-start") return true;
+            if (lp.type === "text" && typeof lp.text === "string" && lp.text.trim().length > 0) return true;
+            if (typeof lp.type === "string" && lp.type.startsWith("tool-") && lp.type !== "tool-askUserChoice") {
+              return true;
+            }
+            if (lp.type === "dynamic-tool" && lp.toolName !== "askUserChoice") return true;
+            return false;
+          });
+          userChoiceCards.push({
+            toolCallId: p.toolCallId,
+            state: p.state ?? "input-available",
+            input: { question: inp.question, options: opts },
+            output:
+              p.state === "output-available"
+                ? (p.output as AskUserChoiceOutput | undefined)
+                : undefined,
+            needsContinuationRetry:
+              p.state === "output-available" && !hasFollowupPart && isLatestAssistant && !isHistoricalAssistant,
+          });
+        }
+        continue;
+      }
+
       if (name === "presentMediaChoices") {
         const candidate = (p.output ?? p.input) as Partial<MuseChoiceCardPayload> | undefined;
         if (candidate && Array.isArray(candidate.choices) && candidate.choices.length > 0) {
@@ -1220,34 +1412,62 @@ function MuseMessageBubble({
       }
 
       if (name === "updateMuseProfile" && p.state === "output-available") {
-        const out = p.output as { filename?: string; title?: string; changeSummary?: string } | undefined;
-        if (out?.title) {
+        const out = p.output as {
+          ok?: boolean;
+          blocked?: boolean;
+          reason?: string;
+          filename?: string;
+          title?: string;
+          changeSummary?: string;
+        } | undefined;
+        if (out?.ok !== false && !out?.blocked && out?.title) {
           profileEvents.push({
             id: callId,
             filename: out.filename ?? "",
             title: out.title,
             changeSummary: out.changeSummary ?? "已保存更改",
           });
+        } else {
+          toolSteps.push({
+            id: callId,
+            label: "更新影伴档案未生效",
+            detail: out?.reason ?? "被安全策略拦截",
+            status: "error",
+          });
         }
         continue;
       }
 
       if (name === "saveUserMemory" && p.state === "output-available") {
-        const out = p.output as { key?: string; content?: string } | undefined;
-        if (out?.key && out.content) {
+        const out = p.output as { ok?: boolean; blocked?: boolean; reason?: string; key?: string; content?: string } | undefined;
+        if (out?.ok !== false && !out?.blocked && out?.key && out.content) {
           memoryEvents.push({ id: callId, kind: "saved", key: out.key, content: out.content });
+        } else {
+          toolSteps.push({
+            id: callId,
+            label: "保存偏好记忆未生效",
+            detail: out?.reason ?? "被安全策略拦截",
+            status: "error",
+          });
         }
         continue;
       }
 
       if (name === "deleteUserMemory" && p.state === "output-available") {
-        const out = p.output as { key?: string; content?: string | null } | undefined;
-        if (out?.key) {
+        const out = p.output as { ok?: boolean; blocked?: boolean; reason?: string; key?: string; content?: string | null } | undefined;
+        if (out?.ok !== false && !out?.blocked && out?.key) {
           memoryEvents.push({
             id: callId,
             kind: "deleted",
             key: out.key,
             ...(typeof out.content === "string" && out.content.trim() ? { content: out.content.trim() } : {}),
+          });
+        } else {
+          toolSteps.push({
+            id: callId,
+            label: "删除偏好记忆未生效",
+            detail: out?.reason ?? "被安全策略拦截",
+            status: "error",
           });
         }
         continue;
@@ -1255,12 +1475,17 @@ function MuseMessageBubble({
 
       if (name === "upsertSpace" && p.state === "output-available") {
         const out = p.output as {
+          ok?: boolean;
+          blocked?: boolean;
+          conflict?: boolean;
+          reason?: string;
+          error?: string;
           slug?: string;
           title?: string;
           note?: string;
           ruleSummary?: string | string[];
         } | undefined;
-        if (out?.slug && out.title) {
+        if (out?.ok !== false && !out?.blocked && !out?.conflict && out?.slug && out.title) {
           const normalizedSummary = Array.isArray(out.ruleSummary)
             ? out.ruleSummary.filter((s): s is string => typeof s === "string" && s.trim().length > 0).join(" · ")
             : typeof out.ruleSummary === "string"
@@ -1272,6 +1497,13 @@ function MuseMessageBubble({
             title: out.title,
             note: out.note,
             ruleSummary: normalizedSummary,
+          });
+        } else {
+          toolSteps.push({
+            id: callId,
+            label: out?.conflict ? "空间重名保护已拦截" : "保存专属空间未生效",
+            detail: out?.reason ?? out?.error ?? out?.note ?? "未写入空间配置",
+            status: "error",
           });
         }
         continue;
@@ -1329,7 +1561,7 @@ function MuseMessageBubble({
 
       {toolSteps.length > 0 ? <AgentStepsDisclosure steps={toolSteps} /> : null}
 
-      {/* Borderless Elevated Squircle Agent Bubbles */}
+      {/* Borderless Elevated Squircle Companion Bubbles */}
       {textBlocks.map((block, idx) => (
         <div
           key={idx}
@@ -1436,6 +1668,22 @@ function MuseMessageBubble({
           </div>
         );
       })}
+
+      {/* Interactive Native `askUserChoice` Cards (`addToolOutput`) */}
+      {userChoiceCards.map((card) => (
+        <MuseUserChoiceCard
+          key={card.toolCallId}
+          toolCallId={card.toolCallId}
+          state={card.state}
+          input={card.input}
+          output={card.output}
+          isHistorical={isHistoricalAssistant}
+          busy={busy}
+          needsContinuationRetry={Boolean(card.needsContinuationRetry)}
+          onSelect={(option) => onSelectUserChoice(card.toolCallId, option)}
+          onRetryContinuation={() => onRetryUserChoice(card.toolCallId)}
+        />
+      ))}
 
       {/* Choice Cards */}
       {choiceCards.map((card) => (
@@ -1546,12 +1794,15 @@ function SpaceProposalCard({
       });
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        unchanged?: boolean;
+        source?: string;
         slug?: string;
+        message?: string;
         error?: string;
       };
-      if (!res.ok || !json.ok) {
+      if (!res.ok || !json.ok || json.unchanged || json.source === "unchanged") {
         setPhase("proposed");
-        onToast(json.error ?? "生成空间失败，请稍后重试");
+        onToast(json.error ?? json.message ?? "未能识别该空间规则，未创建新空间，请调整描述后重试");
         return;
       }
       setCreatedSlug(json.slug || proposal.slug || "tonight");
@@ -1706,6 +1957,110 @@ function AgentStepsDisclosure({
   );
 }
 
+function MuseUserChoiceCard({
+  state,
+  input,
+  output,
+  isHistorical,
+  busy,
+  needsContinuationRetry,
+  onSelect,
+  onRetryContinuation,
+}: {
+  toolCallId: string;
+  state: string;
+  input: AskUserChoiceInput;
+  output?: AskUserChoiceOutput | undefined;
+  isHistorical: boolean;
+  busy: boolean;
+  needsContinuationRetry?: boolean;
+  onSelect: (option: AskUserChoiceOption) => void;
+  onRetryContinuation?: () => void;
+}) {
+  const answered = state === "output-available" && Boolean(output?.selectedId);
+  const canInteract = state === "input-available" && !isHistorical && !busy;
+  const skipped = !answered && isHistorical;
+
+  return (
+    <div
+      className="w-full max-w-[580px] rounded-[22px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] p-5 shadow-[var(--m2-shadow-subtle)]"
+      role="group"
+      aria-label={input.question}
+    >
+      <div className="mb-3.5 flex items-center justify-between gap-3">
+        <h2 className="m-0 text-[15px] font-semibold text-[var(--m2-ink)]">{input.question}</h2>
+        <span className="m2-tabular shrink-0 text-xs text-[var(--m2-ink-3)]">
+          {answered ? "已选择" : skipped ? "已跳过" : `${input.options.length} 选 1`}
+        </span>
+      </div>
+
+      <div className="flex flex-col gap-1.5">
+        {input.options.map((opt) => {
+          const isPicked = answered && output?.selectedId === opt.id;
+          const poster = opt.posterPath ? tmdbImageUrl(opt.posterPath, "w342") : null;
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              disabled={!canInteract}
+              onClick={() => onSelect(opt)}
+              className={`flex w-full items-center gap-3 rounded-[14px] border p-3 text-left transition-[background-color,border-color,opacity] duration-150 ${
+                isPicked
+                  ? "border-[var(--m2-accent)]/50 bg-[var(--m2-accent-soft)]"
+                  : canInteract
+                    ? "cursor-pointer border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)]/60 hover:border-[var(--m2-rule-strong)] hover:bg-[var(--m2-paper-2)]"
+                    : "border-transparent bg-[var(--m2-paper)]/40 opacity-55"
+              }`}
+            >
+              {poster ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={poster}
+                  alt={opt.label}
+                  className="h-[52px] w-[36px] shrink-0 rounded-[6px] bg-[var(--m2-paper-2)] object-cover"
+                />
+              ) : null}
+
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[13px] font-semibold text-[var(--m2-ink)]">{opt.label}</div>
+                {opt.description ? (
+                  <div className="mt-0.5 line-clamp-2 text-xs text-[var(--m2-ink-2)]">{opt.description}</div>
+                ) : null}
+              </div>
+
+              {isPicked ? (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--m2-accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--m2-accent-ink)]">
+                  <Check size={11} aria-hidden="true" />
+                  已选
+                </span>
+              ) : canInteract ? (
+                <span className="shrink-0 text-xs font-medium text-[var(--m2-accent-text)]">选择</span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+
+      {!answered && !skipped ? (
+        <div className="mt-3 text-xs text-[var(--m2-ink-3)]">
+          直接点选上方一项，影伴会立刻接着往下推进。
+        </div>
+      ) : needsContinuationRetry && !busy && onRetryContinuation ? (
+        <div className="mt-3 flex items-center justify-between gap-2 border-t border-[var(--m2-rule-subtle)] pt-3 text-xs text-[var(--m2-ink-2)]">
+          <span>上次续流中断，你的选择已保留。</span>
+          <button
+            type="button"
+            onClick={onRetryContinuation}
+            className="cursor-pointer rounded-full bg-[var(--m2-paper-2)] px-3 py-1 font-medium text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
+          >
+            继续生成回复
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function MuseChoiceCard({
   payload,
   busy,
@@ -1723,7 +2078,7 @@ function MuseChoiceCard({
   const handlePrimaryAction = () => {
     if (!selected) return;
     if (selected.inLibrary) {
-      openMediaSheet({ tmdbId: selected.tmdbId, mediaType: selected.mediaType });
+      openMediaSheet({ tmdbId: selected.tmdbId, mediaType: selected.mediaType, autoPlay: true });
       return;
     }
     onRequestFromChoice(selected);
@@ -1751,7 +2106,7 @@ function MuseChoiceCard({
               role="radio"
               aria-checked={checked}
               onClick={() => setSelectedIdx(idx)}
-              className={`grid w-full cursor-pointer grid-cols-[auto_40px_minmax(0,1fr)_auto] items-center gap-3 rounded-[14px] border p-3 text-left transition-[background-color,border-color] duration-150 ${
+              className={`grid w-full cursor-pointer grid-cols-[auto_40px_minmax(0,1fr)] items-center gap-3 rounded-[14px] border p-3 text-left transition-[background-color,border-color] duration-150 sm:grid-cols-[auto_40px_minmax(0,1fr)_auto] ${
                 checked
                   ? "border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)]"
                   : "border-transparent hover:bg-[var(--m2-paper-2)]"
@@ -1784,7 +2139,14 @@ function MuseChoiceCard({
               )}
 
               <div className="min-w-0">
-                <div className="truncate text-[13px] font-semibold text-[var(--m2-ink)]">{item.title}</div>
+                <div className="flex items-baseline gap-1.5">
+                  <span className="truncate text-[13px] font-semibold text-[var(--m2-ink)]">{item.title}</span>
+                  {item.meta ? (
+                    <span className="m2-tabular shrink-0 text-[11px] text-[var(--m2-ink-3)] sm:hidden">
+                      {item.meta}
+                    </span>
+                  ) : null}
+                </div>
                 <div className="mt-0.5 line-clamp-2 text-xs text-[var(--m2-ink-2)]">{item.subtitle}</div>
               </div>
 
@@ -1798,7 +2160,7 @@ function MuseChoiceCard({
 
       <div className="flex flex-col gap-2.5 border-t border-[var(--m2-rule-subtle)] pt-4 sm:flex-row sm:items-center sm:justify-between">
         <span className="text-xs text-[var(--m2-ink-3)]">
-          {selected?.inLibrary ? "已在你的片库里，确认后直接打开" : "选中后影伴会为你生成确认卡再入队"}
+          {selected?.inLibrary ? "已在你的片库里，点「立即播放」直接开播" : "选中后影伴会为你生成确认卡再入队"}
         </span>
         <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:items-center">
           {selected ? (

@@ -354,7 +354,7 @@ export async function requestSeasonAction(input: {
   if (preflight) {
     return preflight;
   }
-  const { queueSeasonTracking } = await import("../lib/title-hub");
+  const { queueSeasonTracking } = await import("../lib/library-catalog");
   const request = await queueSeasonTracking(input.tmdbId, input.seasonNumber, input.storageId);
   if (request.status === "already_tracked") {
     return { status: "already_tracked", message: "本季已追踪。" };
@@ -378,11 +378,13 @@ export async function requestRemainingAction(input: {
   storageId: string | undefined;
 }): Promise<RequestTrackingActionResult> {
   assertNotDemo();
+  const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+  await requireAuthenticatedAccountId();
   const preflight = await acquireLlmNotConfigured();
   if (preflight) {
     return preflight;
   }
-  const { queueRemainingSeasons } = await import("../lib/title-hub");
+  const { queueRemainingSeasons } = await import("../lib/library-catalog");
   const request = await queueRemainingSeasons(input.tmdbId, input.storageId);
   if (request.status === "already_tracked") {
     return { status: "already_tracked", message: "所有季都已在追踪。" };
@@ -409,7 +411,8 @@ export async function untrackTitleAction(input: {
   seasonNumber?: number;
 }): Promise<{ status: "untracked" | "not_found" | "in_flight"; message: string }> {
   assertNotDemo();
-  const { untrackTrackedTitle } = await import("../lib/workflow-runtime");
+  const { requireAuthenticatedAccountId, untrackTrackedTitle } = await import("../lib/workflow-runtime");
+  await requireAuthenticatedAccountId();
   const result = await untrackTrackedTitle(
     input.tmdbId,
     input.storageId,
@@ -419,7 +422,7 @@ export async function untrackTitleAction(input: {
   revalidatePath("/");
   revalidatePath(`/show/${input.tmdbId}`);
   if (result.status === "in_flight") {
-    return { status: "in_flight", message: "获取进行中，完成或在活动页取消后再取消追踪。" };
+    return { status: "in_flight", message: "获取进行中，请等待完成或在「空间 → 片源巡检」取消后再取消追踪。" };
   }
   if (result.status === "not_found") {
     return { status: "not_found", message: "该剧未在当前网盘追踪。" };
@@ -433,16 +436,58 @@ export interface PushSettingsActionResult {
   sentTo?: string[];
 }
 
+async function validatePushChannelInput(
+  key: "bark" | "serverchan" | "wecom" | "webhook",
+  rawValue: string,
+  options: { isOwner: boolean; strictDns: boolean },
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const value = rawValue.trim();
+  if (!value) return { ok: true };
+
+  const { resolveAndValidateLlmEndpoint } = await import("../lib/llm-endpoint-guard");
+  if (key === "bark") {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+      const check = await resolveAndValidateLlmEndpoint(value, {
+        requireHttps: !options.isOwner,
+        blockPrivateAndLoopback: !options.isOwner,
+      });
+      if (!check.ok && (options.strictDns || check.reason !== "dns_failed")) {
+        return { ok: false, message: `Bark 地址无效：${check.error}` };
+      }
+      return { ok: true };
+    }
+    if (/\s|\.\.|@|[?#\\]/.test(value)) {
+      return { ok: false, message: "Bark Key 格式无效，请仅粘贴 Key 或完整的 https:// 地址。" };
+    }
+    return { ok: true };
+  }
+
+  if (key === "wecom" || key === "webhook") {
+    const label = key === "wecom" ? "企业微信 Webhook" : "通用 Webhook";
+    const check = await resolveAndValidateLlmEndpoint(value, {
+      requireHttps: !options.isOwner,
+      blockPrivateAndLoopback: !options.isOwner,
+    });
+    if (!check.ok && (options.strictDns || check.reason !== "dns_failed")) {
+      return { ok: false, message: `${label} 地址无效：${check.error}` };
+    }
+  }
+  return { ok: true };
+}
+
 export async function savePushSettingsAction(
   settings: Record<string, string>,
 ): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { getWorkflowRepository, getCurrentAccountId } = await import("../lib/workflow-runtime");
+    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     const repository = getWorkflowRepository();
-    const accountId = await getCurrentAccountId();
+    const accountId = await requireAuthenticatedAccountId();
+    const isOwner = await resolveCurrentIsOwner();
 
-    const keys = ["bark", "serverchan", "wecom", "webhook"];
+    const keys = ["bark", "serverchan", "wecom", "webhook"] as const;
+    const validated: Array<{ key: (typeof keys)[number]; value: string }> = [];
     for (const key of keys) {
       const value = settings[key]?.trim();
       // Only write channels the user actually typed into. An empty field means
@@ -450,10 +495,17 @@ export async function savePushSettingsAction(
       // Per-account (the worker reads each notification's account push config via
       // the scoped facade: account → global → env).
       if (value) {
-        await repository.setAccountSetting(accountId, `push_${key}`, value);
+        const check = await validatePushChannelInput(key, value, { isOwner, strictDns: false });
+        if (!check.ok) {
+          return { success: false, message: check.message };
+        }
+        validated.push({ key, value });
       }
     }
-    
+    for (const item of validated) {
+      await repository.setAccountSetting(accountId, `push_${item.key}`, item.value);
+    }
+
     return { success: true };
   } catch (error) {
     return { success: false, message: `保存失败：${String(error)}` };
@@ -473,8 +525,8 @@ export async function clearPushChannelAction(key: string): Promise<PushSettingsA
     return { success: false, message: "未知的推送渠道" };
   }
   try {
-    const { getWorkflowRepository, getCurrentAccountId } = await import("../lib/workflow-runtime");
-    await getWorkflowRepository().setAccountSetting(await getCurrentAccountId(), `push_${key}`, "");
+    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    await getWorkflowRepository().setAccountSetting(await requireAuthenticatedAccountId(), `push_${key}`, "");
     return { success: true };
   } catch (error) {
     return { success: false, message: `清除失败：${String(error)}` };
@@ -495,9 +547,17 @@ export async function saveDailySweepTimesAction(times: string[]): Promise<PushSe
   }
   const clean = [...new Set(trimmed)].sort();
   try {
-    const { getWorkflowRepository, DAILY_SWEEP_TIMES_SETTING_KEY, MAX_DAILY_SWEEP_TIMES } = await import(
-      "../lib/workflow-runtime"
-    );
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以修改定时巡检时间。" };
+    }
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      DAILY_SWEEP_TIMES_SETTING_KEY,
+      MAX_DAILY_SWEEP_TIMES,
+    } = await import("../lib/workflow-runtime");
+    await requireAuthenticatedAccountId();
     if (clean.length > MAX_DAILY_SWEEP_TIMES) {
       return { success: false, message: `最多 ${MAX_DAILY_SWEEP_TIMES} 个时间点` };
     }
@@ -511,9 +571,17 @@ export async function saveDailySweepTimesAction(times: string[]): Promise<PushSe
 export async function savePatrolConcurrencyAction(value: number): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { getWorkflowRepository, PATROL_CONCURRENCY_SETTING_KEY, MAX_PATROL_CONCURRENCY } = await import(
-      "../lib/workflow-runtime"
-    );
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以修改巡检并发上限。" };
+    }
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      PATROL_CONCURRENCY_SETTING_KEY,
+      MAX_PATROL_CONCURRENCY,
+    } = await import("../lib/workflow-runtime");
+    await requireAuthenticatedAccountId();
     if (!Number.isInteger(value) || value < 1 || value > MAX_PATROL_CONCURRENCY) {
       return { success: false, message: `只能是 1 到 ${MAX_PATROL_CONCURRENCY}` };
     }
@@ -528,9 +596,16 @@ export async function savePatrolConcurrencyAction(value: number): Promise<PushSe
 export async function runPatrolNowAction(): Promise<PushSettingsActionResult & { checked?: number }> {
   assertNotDemo();
   try {
-    const { runScheduledType3, workerHasConfiguredDrive } = await import("../lib/workflow-runtime");
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以手动触发全量巡检。" };
+    }
+    const { requireAuthenticatedAccountId, runScheduledType3, workerHasConfiguredDrive } = await import(
+      "../lib/workflow-runtime"
+    );
+    await requireAuthenticatedAccountId();
     if (typeof workerHasConfiguredDrive === "function" && !(await workerHasConfiguredDrive())) {
-      return { success: false, message: "尚未连接任何网盘，请先在「网盘连接」中绑定网盘后再巡检。" };
+      return { success: false, message: "尚未连接任何网盘，请先在「设置 → 网盘」中绑定网盘后再巡检。" };
     }
     const result = await runScheduledType3({ force: true });
     if (result.skipped === "update_in_progress") {
@@ -547,11 +622,15 @@ export async function savePreferredLanguageAction(
 ): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { getWorkflowRepository, getCurrentAccountId, PREFERRED_LANGUAGE_SETTING_KEY } = await import(
+    const { getWorkflowRepository, requireAuthenticatedAccountId, PREFERRED_LANGUAGE_SETTING_KEY } = await import(
       "../lib/workflow-runtime"
     );
     const repository = getWorkflowRepository();
-    await repository.setAccountSetting(await getCurrentAccountId(), PREFERRED_LANGUAGE_SETTING_KEY, language.trim());
+    await repository.setAccountSetting(
+      await requireAuthenticatedAccountId(),
+      PREFERRED_LANGUAGE_SETTING_KEY,
+      language.trim(),
+    );
     return { success: true };
   } catch (error) {
     return { success: false, message: `保存失败：${String(error)}` };
@@ -571,6 +650,40 @@ export async function saveQualityPreferenceAction(
     return { success: true };
   } catch (error) {
     return { success: false, message: `保存失败：${String(error)}` };
+  }
+}
+
+export interface ToggleAutoChaseResult {
+  ok: boolean;
+  paused: boolean;
+  message?: string;
+}
+
+/** Non-destructively pause or resume daily auto-chase patrol for a tracked TV/anime show.
+ *  NEVER deletes `tracked_seasons`, library entries, or cloud files. */
+export async function toggleAutoChaseAction(input: {
+  tmdbId: number;
+  enabled: boolean;
+}): Promise<ToggleAutoChaseResult> {
+  assertNotDemo();
+  const tmdbId = Number(input.tmdbId);
+  if (!Number.isInteger(tmdbId) || tmdbId <= 0) {
+    return { ok: false, paused: !input.enabled, message: "无效的剧集编号" };
+  }
+  try {
+    const { requireAuthenticatedAccountId, setPausedAutoChase } = await import(
+      "../lib/workflow-runtime"
+    );
+    const accountId = await requireAuthenticatedAccountId();
+    await setPausedAutoChase(accountId, tmdbId, !input.enabled);
+    revalidatePath("/spaces");
+    return { ok: true, paused: !input.enabled };
+  } catch (error) {
+    return {
+      ok: false,
+      paused: !input.enabled,
+      message: `保存追更状态失败：${error instanceof Error ? error.message : String(error)}`,
+    };
   }
 }
 
@@ -619,8 +732,10 @@ export async function saveLlmConfigAction(input: {
   try {
     const {
       BUILTIN_FALLBACK_CATALOG,
+      FREE_LLM_PRESET,
       evaluateModelCapability,
       fetchDistilledModelCatalog,
+      isModelGateBlocked,
       normalizeLlmBaseUrl,
       sanitizeLlmApiKey,
     } = await import("@media-track/workflow");
@@ -643,17 +758,52 @@ export async function saveLlmConfigAction(input: {
       }
     }
 
+    const cleanModelId = baseURL ? input.modelId.trim() : "";
+    let verdict: ReturnType<typeof evaluateModelCapability> | null = null;
+    if (baseURL && cleanModelId) {
+      const catalog = await fetchDistilledModelCatalog({ timeoutMs: 2_500 }).catch(
+        () => BUILTIN_FALLBACK_CATALOG,
+      );
+      verdict = evaluateModelCapability({
+        baseURL,
+        modelId: cleanModelId,
+        catalog,
+      });
+      // Evaluate BEFORE persisting: refuse to write explicitly incapable models (no tool_call / <128K context),
+      // while allowing the built-in free fallback preset and warning-only outdated/deprecated models.
+      if (verdict.status !== "free_fallback" && isModelGateBlocked(verdict)) {
+        return {
+          success: false,
+          message: `该模型未通过能力门禁，无法保存：${verdict.summary}`,
+        };
+      }
+    }
+
     const previousBaseURL = normalizeLlmBaseUrl(
       (await repository.getAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY)) ?? "",
     );
-    // Treat empty `previousBaseURL` (e.g. after clearing URL back to free fallback while preserving
-    // an older BYO key) as an origin change too so a leftover key is NEVER silently sent to a new host!
-    const originChanged = Boolean(baseURL && (!previousBaseURL || !sameLlmOrigin(baseURL, previousBaseURL)));
+    // Treat empty `previousBaseURL`, the shared free Kilo origin (whose DB row may still carry
+    // a leftover BYO key from before `restoreFreeLlmAction`), targeting the free origin, or
+    // clearing a BYO `baseURL` to `""` as an origin change so a leftover key is NEVER leaked to
+    // Kilo or a different host/env endpoint!
+    const previousWasFreeOrigin = Boolean(
+      previousBaseURL && sameLlmOrigin(previousBaseURL, FREE_LLM_PRESET.baseURL),
+    );
+    const targetIsFreeOrigin = Boolean(baseURL && sameLlmOrigin(baseURL, FREE_LLM_PRESET.baseURL));
+    const clearedBaseUrl = Boolean(!baseURL && previousBaseURL);
+    const originChanged = Boolean(
+      clearedBaseUrl ||
+        (baseURL &&
+          (!previousBaseURL ||
+            previousWasFreeOrigin ||
+            targetIsFreeOrigin ||
+            !sameLlmOrigin(baseURL, previousBaseURL))),
+    );
 
     const apiKey = sanitizeLlmApiKey(input.apiKey);
     const updates: Array<{ key: string; value: string }> = [
       { key: LLM_BASE_URL_SETTING_KEY, value: baseURL },
-      { key: LLM_MODEL_ID_SETTING_KEY, value: baseURL ? input.modelId.trim() : "" },
+      { key: LLM_MODEL_ID_SETTING_KEY, value: cleanModelId },
     ];
     if (input.clearApiKey) {
       updates.push({ key: LLM_API_KEY_SETTING_KEY, value: "" });
@@ -668,28 +818,27 @@ export async function saveLlmConfigAction(input: {
     if (repository.setAccountSettingsBatch) {
       await repository.setAccountSettingsBatch(accountId, updates);
     } else {
-      for (const item of updates) {
+      const isApiKeyClear = (item: { key: string; value: string }) =>
+        item.key === LLM_API_KEY_SETTING_KEY && item.value === "";
+      const hasNewApiKey = updates.some(
+        (item) => item.key === LLM_API_KEY_SETTING_KEY && item.value !== "",
+      );
+      if (originChanged && hasNewApiKey) {
+        // Clear old provider's key BEFORE writing the new baseURL so a concurrent read
+        // or mid-write failure can never expose the old key to the new domain.
+        await repository.setAccountSetting(accountId, LLM_API_KEY_SETTING_KEY, "");
+      }
+      const sequentialOrder = [
+        ...updates.filter(isApiKeyClear),
+        ...updates.filter((item) => !isApiKeyClear(item)),
+      ];
+      for (const item of sequentialOrder) {
         await repository.setAccountSetting(accountId, item.key, item.value);
       }
     }
-    const cleanModelId = baseURL ? input.modelId.trim() : "";
-    if (baseURL && cleanModelId) {
-      const catalog = await fetchDistilledModelCatalog({ timeoutMs: 2_500 }).catch(
-        () => BUILTIN_FALLBACK_CATALOG,
-      );
-      const verdict = evaluateModelCapability({
-        baseURL,
-        modelId: cleanModelId,
-        catalog,
-      });
-      if (
-        verdict.status === "warn_no_tools" ||
-        verdict.status === "warn_deprecated" ||
-        verdict.status === "warn_small_context" ||
-        verdict.status === "warn_outdated"
-      ) {
-        return { success: true, message: `已保存（能力提示：${verdict.summary}）` };
-      }
+
+    if (verdict && verdict.decision === "warn") {
+      return { success: true, message: `已保存（能力提示：${verdict.summary}）` };
     }
     return { success: true };
   } catch (error) {
@@ -735,12 +884,18 @@ export async function restoreFreeLlmAction(): Promise<PushSettingsActionResult> 
   // 极低，回滚已把后果从「持续混合配置」降为「无变化」。undefined = 连旧值都没
   // 读到（import/账号解析就失败，第一写从未发生）→ 没有可回滚的状态，别乱写库。
   let previousBaseUrl: string | null | undefined;
+  let resolvedAccountId: string | undefined;
   try {
     const { FREE_LLM_PRESET, normalizeLlmBaseUrl } = await import("@media-track/workflow");
-    const { getWorkflowRepository, getCurrentAccountId, LLM_BASE_URL_SETTING_KEY, LLM_MODEL_ID_SETTING_KEY } =
-      await import("../lib/workflow-runtime");
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      LLM_BASE_URL_SETTING_KEY,
+      LLM_MODEL_ID_SETTING_KEY,
+    } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
-    const accountId = await getCurrentAccountId();
+    const accountId = await requireAuthenticatedAccountId();
+    resolvedAccountId = accountId;
     previousBaseUrl = await repository.getAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY);
     // baseURL 走与 saveLlmConfigAction 相同的 normalize，保证写库值与
     // resolveAgentModelConfig 回落形态逐字一致（isFreeLlmPreset 按此比较）。
@@ -751,13 +906,13 @@ export async function restoreFreeLlmAction(): Promise<PushSettingsActionResult> 
     // 第一写之后失败 → best-effort 把 baseURL 写回旧值。旧值为 null（从未配置）
     // 时写空串：getLlmConfig 把空串归一为 undefined，与 null 等价（saveLlmConfigAction
     // 的「整行清空」同一语义）。回滚自身失败只进日志，绝不掩盖/替换原始错误。
-    if (previousBaseUrl !== undefined) {
+    if (previousBaseUrl !== undefined && resolvedAccountId) {
       try {
-        const { getWorkflowRepository, getCurrentAccountId, LLM_BASE_URL_SETTING_KEY } = await import(
+        const { getWorkflowRepository, LLM_BASE_URL_SETTING_KEY } = await import(
           "../lib/workflow-runtime"
         );
         await getWorkflowRepository().setAccountSetting(
-          await getCurrentAccountId(),
+          resolvedAccountId,
           LLM_BASE_URL_SETTING_KEY,
           previousBaseUrl ?? "",
         );
@@ -778,12 +933,15 @@ export async function restoreFreeLlmAction(): Promise<PushSettingsActionResult> 
 export async function saveTmdbApiKeyAction(apiKey: string): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { getWorkflowRepository, getCurrentAccountId, TMDB_API_KEY_SETTING_KEY } = await import("../lib/workflow-runtime");
+    const { getWorkflowRepository, requireAuthenticatedAccountId, TMDB_API_KEY_SETTING_KEY } = await import(
+      "../lib/workflow-runtime"
+    );
     const repository = getWorkflowRepository();
+    const accountId = await requireAuthenticatedAccountId();
     // Blank submit keeps the stored key (the form never echoes it back).
     const trimmed = apiKey.trim();
     if (trimmed) {
-      await repository.setAccountSetting(await getCurrentAccountId(), TMDB_API_KEY_SETTING_KEY, trimmed);
+      await repository.setAccountSetting(accountId, TMDB_API_KEY_SETTING_KEY, trimmed);
     }
     return { success: true };
   } catch (error) {
@@ -794,8 +952,14 @@ export async function saveTmdbApiKeyAction(apiKey: string): Promise<PushSettings
 export async function clearTmdbApiKeyAction(): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { getWorkflowRepository, getCurrentAccountId, TMDB_API_KEY_SETTING_KEY } = await import("../lib/workflow-runtime");
-    await getWorkflowRepository().setAccountSetting(await getCurrentAccountId(), TMDB_API_KEY_SETTING_KEY, "");
+    const { getWorkflowRepository, requireAuthenticatedAccountId, TMDB_API_KEY_SETTING_KEY } = await import(
+      "../lib/workflow-runtime"
+    );
+    await getWorkflowRepository().setAccountSetting(
+      await requireAuthenticatedAccountId(),
+      TMDB_API_KEY_SETTING_KEY,
+      "",
+    );
     return { success: true };
   } catch (error) {
     return { success: false, message: `清除失败：${String(error)}` };
@@ -988,13 +1152,50 @@ export async function saveProwlarrConfigAction(input: {
 }): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { getWorkflowRepository, getCurrentAccountId, PROWLARR_BASE_URL_SETTING_KEY, PROWLARR_API_KEY_SETTING_KEY } = await import(
-      "../lib/workflow-runtime"
-    );
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以修改 Prowlarr 搜索源配置。" };
+    }
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      PROWLARR_BASE_URL_SETTING_KEY,
+      PROWLARR_API_KEY_SETTING_KEY,
+    } = await import("../lib/workflow-runtime");
+    const {
+      resolveAndValidateLlmEndpoint,
+      sameLlmOrigin,
+      validateLlmEndpointUrl,
+    } = await import("../lib/llm-endpoint-guard");
     const repository = getWorkflowRepository();
-    const accountId = await getCurrentAccountId();
-    await repository.setAccountSetting(accountId, PROWLARR_BASE_URL_SETTING_KEY, input.baseURL.trim());
+    const accountId = await requireAuthenticatedAccountId();
+    const trimmedBaseURL = input.baseURL.trim();
     const apiKey = input.apiKey.trim();
+
+    if (trimmedBaseURL) {
+      const staticCheck = validateLlmEndpointUrl(trimmedBaseURL);
+      if (!staticCheck.ok) {
+        return { success: false, message: `Prowlarr 地址无效：${staticCheck.error}` };
+      }
+      const dnsCheck = await resolveAndValidateLlmEndpoint(trimmedBaseURL);
+      if (!dnsCheck.ok && dnsCheck.reason === "blocked_host") {
+        return { success: false, message: `Prowlarr 地址无效：${dnsCheck.error}` };
+      }
+    }
+
+    const previousBaseURL =
+      (await repository.getAccountSetting(accountId, PROWLARR_BASE_URL_SETTING_KEY))?.trim() ?? "";
+    const originChanged = Boolean(
+      (!trimmedBaseURL && previousBaseURL) ||
+        (trimmedBaseURL && (!previousBaseURL || !sameLlmOrigin(trimmedBaseURL, previousBaseURL))),
+    );
+
+    // Clear old API key BEFORE writing a different baseURL origin so a concurrent read
+    // or blank-key switch can never forward the previous host's API key to the new host.
+    if (originChanged) {
+      await repository.setAccountSetting(accountId, PROWLARR_API_KEY_SETTING_KEY, "");
+    }
+    await repository.setAccountSetting(accountId, PROWLARR_BASE_URL_SETTING_KEY, trimmedBaseURL);
     if (apiKey) {
       await repository.setAccountSetting(accountId, PROWLARR_API_KEY_SETTING_KEY, apiKey);
     }
@@ -1007,11 +1208,15 @@ export async function saveProwlarrConfigAction(input: {
 export async function clearProwlarrConfigAction(): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { getWorkflowRepository, getCurrentAccountId, PROWLARR_BASE_URL_SETTING_KEY, PROWLARR_API_KEY_SETTING_KEY } = await import(
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以修改 Prowlarr 搜索源配置。" };
+    }
+    const { getWorkflowRepository, requireAuthenticatedAccountId, PROWLARR_BASE_URL_SETTING_KEY, PROWLARR_API_KEY_SETTING_KEY } = await import(
       "../lib/workflow-runtime"
     );
     const repository = getWorkflowRepository();
-    const accountId = await getCurrentAccountId();
+    const accountId = await requireAuthenticatedAccountId();
     await repository.setAccountSetting(accountId, PROWLARR_BASE_URL_SETTING_KEY, "");
     await repository.setAccountSetting(accountId, PROWLARR_API_KEY_SETTING_KEY, "");
     return { success: true };
@@ -1027,21 +1232,22 @@ export async function saveHaisouConfigAction(input: {
   apiKey: string;
 }): Promise<PushSettingsActionResult> {
   assertNotDemo();
-  const apiKey = input.apiKey.trim();
-  if (!apiKey) {
-    return { success: false, message: "请填入 API Key" };
-  }
   try {
+    const { getWorkflowRepository, requireAuthenticatedAccountId, HAISOU_API_KEY_SETTING_KEY } = await import(
+      "../lib/workflow-runtime"
+    );
+    const accountId = await requireAuthenticatedAccountId();
+    const apiKey = input.apiKey.trim();
+    if (!apiKey) {
+      return { success: false, message: "请填入 API Key" };
+    }
     const { HaisouResourceProvider } = await import("@media-track/workflow");
     const probe = new HaisouResourceProvider({ apiKey });
     const snapshot = await probe.search({ keyword: "沙丘" });
     if (snapshot.sourceHealth && snapshot.sourceHealth.status !== "healthy") {
       return { success: false, message: "API Key 无效或额度不足（上游返回失败码）" };
     }
-    const { getWorkflowRepository, getCurrentAccountId, HAISOU_API_KEY_SETTING_KEY } = await import(
-      "../lib/workflow-runtime"
-    );
-    await getWorkflowRepository().setAccountSetting(await getCurrentAccountId(), HAISOU_API_KEY_SETTING_KEY, apiKey);
+    await getWorkflowRepository().setAccountSetting(accountId, HAISOU_API_KEY_SETTING_KEY, apiKey);
     return { success: true };
   } catch (error) {
     return { success: false, message: `保存失败：${String(error)}` };
@@ -1051,10 +1257,11 @@ export async function saveHaisouConfigAction(input: {
 export async function clearHaisouConfigAction(): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { getWorkflowRepository, getCurrentAccountId, HAISOU_API_KEY_SETTING_KEY } = await import(
+    const { getWorkflowRepository, requireAuthenticatedAccountId, HAISOU_API_KEY_SETTING_KEY } = await import(
       "../lib/workflow-runtime"
     );
-    await getWorkflowRepository().setAccountSetting(await getCurrentAccountId(), HAISOU_API_KEY_SETTING_KEY, "");
+    const accountId = await requireAuthenticatedAccountId();
+    await getWorkflowRepository().setAccountSetting(accountId, HAISOU_API_KEY_SETTING_KEY, "");
     return { success: true };
   } catch (error) {
     return { success: false, message: `清除失败：${String(error)}` };
@@ -1069,7 +1276,7 @@ export async function saveJevConfigAction(input: {
   try {
     const {
       getWorkflowRepository,
-      getCurrentAccountId,
+      requireAuthenticatedAccountId,
       getAccountScopedSettings,
       getJevConfig,
       getJevInheritedBaseUrl,
@@ -1083,7 +1290,7 @@ export async function saveJevConfigAction(input: {
     } = await import("../lib/workflow-runtime");
     const { probeJev, validateJevBaseUrlFormat } = await import("../lib/jev-probe");
     const repository = getWorkflowRepository();
-    const accountId = await getCurrentAccountId();
+    const accountId = await requireAuthenticatedAccountId();
     // 留空 = 沿用当前**生效**的配置(account → 全局 → env) —— 与表单上「已设置」
     // 占位符同一条规则。只读 account 行的话,一个存在于全局作用域或 env 的 key
     // 会在这里被判成「没有 key」;而 enabled/health 只有这个 action 会写,于是
@@ -1094,6 +1301,15 @@ export async function saveJevConfigAction(input: {
     const apiKey = typedKey || effective.apiKey || "";
     if (!apiKey) return { success: false, message: "需要 Jev API Key（OpenRouter 的 sk-or-… 或 TypeSafe 官方控制台的 Key 都可以）。" };
     const typedUrl = input.baseUrl.trim();
+    if (typedUrl) {
+      const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+      if (!(await resolveCurrentIsOwner())) {
+        return {
+          success: false,
+          message: "只有站主可以配置自定义 Jev Base URL，普通账号请留空使用官方默认地址。未保存。",
+        };
+      }
+    }
     // 自定义地址只配**本账号自己的** Key。key 可能继承自实例(全局行或 env):允许
     // 「只改地址」,等于让任一账号把共享 Key 发到它自己挑的服务器——探活发一次,之后
     // 每次搜索都发(多用户)。读取端(getJevConfig)对这种状态同样视为未测、零调用。
@@ -1142,7 +1358,7 @@ export async function clearJevConfigAction(): Promise<PushSettingsActionResult> 
   try {
     const {
       getWorkflowRepository,
-      getCurrentAccountId,
+      requireAuthenticatedAccountId,
       JEV_API_KEY_SETTING_KEY,
       JEV_BASE_URL_SETTING_KEY,
       JEV_HEALTH_SETTING_KEY,
@@ -1151,7 +1367,7 @@ export async function clearJevConfigAction(): Promise<PushSettingsActionResult> 
       JEV_MODEL_SETTING_KEY,
     } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
-    const accountId = await getCurrentAccountId();
+    const accountId = await requireAuthenticatedAccountId();
     for (const key of [JEV_API_KEY_SETTING_KEY, JEV_BASE_URL_SETTING_KEY, JEV_HEALTH_SETTING_KEY, JEV_PROBED_FOR_SETTING_KEY, JEV_MODEL_SETTING_KEY]) {
       await repository.setAccountSetting(accountId, key, "");
     }
@@ -1168,11 +1384,11 @@ export async function clearJevConfigAction(): Promise<PushSettingsActionResult> 
 export async function setJevPrefilterEnabledAction(enabled: boolean): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { getWorkflowRepository, getCurrentAccountId, JEV_PREFILTER_ENABLED_SETTING_KEY } = await import(
+    const { getWorkflowRepository, requireAuthenticatedAccountId, JEV_PREFILTER_ENABLED_SETTING_KEY } = await import(
       "../lib/workflow-runtime"
     );
     const repository = getWorkflowRepository();
-    const accountId = await getCurrentAccountId();
+    const accountId = await requireAuthenticatedAccountId();
     await repository.setAccountSetting(accountId, JEV_PREFILTER_ENABLED_SETTING_KEY, enabled ? "1" : "0");
     return { success: true };
   } catch (error) {
@@ -1185,18 +1401,46 @@ export async function testPushNotificationAction(
 ): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
+    const { getAccountScopedSettings, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    const { createPinnedEndpointFetch } = await import("../lib/llm-endpoint-guard");
+    const accountId = await requireAuthenticatedAccountId();
+    const isOwner = await resolveCurrentIsOwner();
     const { sendPushNotifications } = await import("@media-track/workflow");
-    const { getAccountScopedSettings, getCurrentAccountId } = await import("../lib/workflow-runtime");
 
     // Per-account: read THIS account's saved push config (account → global), and
     // send through the same scoped source so the test matches real delivery.
-    const repository = getAccountScopedSettings(await getCurrentAccountId());
+    const repository = getAccountScopedSettings(accountId);
     const configFromDb: Record<string, string> = {};
-    for (const key of ["bark", "serverchan", "wecom", "webhook"]) {
+    for (const key of ["bark", "serverchan", "wecom", "webhook"] as const) {
       const dbValue = await repository.getSetting(`push_${key}`);
       const formValue = settings[key]?.trim();
-      configFromDb[key] = formValue || dbValue || "";
+      const effective = (formValue || dbValue || "").trim();
+      if (effective) {
+        const check = await validatePushChannelInput(key, effective, { isOwner, strictDns: true });
+        if (!check.ok) {
+          return { success: false, message: check.message };
+        }
+      }
+      configFromDb[key] = effective;
     }
+
+    const pinnedFetch = createPinnedEndpointFetch({
+      requireHttps: !isOwner,
+      blockPrivateAndLoopback: !isOwner,
+    });
+    const fetchImpl = async (
+      url: string,
+      init: { method: string; headers?: Record<string, string>; body?: string },
+    ) => {
+      const response = await pinnedFetch(url, {
+        method: init.method,
+        ...(init.headers ? { headers: init.headers } : {}),
+        ...(init.body !== undefined ? { body: init.body } : {}),
+        signal: AbortSignal.timeout(20_000),
+      });
+      return { ok: response.ok, status: response.status };
+    };
 
     const sentTo = await sendPushNotifications({
       repository,
@@ -1204,13 +1448,14 @@ export async function testPushNotificationAction(
         id: "test_" + Date.now(),
         workflowRunId: "test",
         kind: "test",
-        title: "📢 Media Track 测试通知",
+        title: "📢 巡影 Mediary 测试通知",
         body: "如果你收到这条消息，说明推送渠道配置成功！",
         createdAt: new Date().toISOString(),
       },
       overrideConfig: configFromDb,
+      fetchImpl,
     });
-    
+
     return { success: true, sentTo };
   } catch (error) {
     return { success: false, message: `测试失败：${String(error)}` };
@@ -1254,6 +1499,16 @@ export interface ConnectLoginActionResult {
  */
 export async function requestConnectLoginAction(email: string): Promise<ConnectLoginActionResult> {
   assertNotDemo();
+  try {
+    const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    await requireAuthenticatedAccountId();
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : "未登录，请先登录后再操作。" };
+  }
+  const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+  if (!(await resolveCurrentIsOwner())) {
+    return { ok: false, message: "只有站主可以发起远程访问登录。" };
+  }
   const { requestConnectLogin } = await import("../lib/remote-access");
   return await requestConnectLogin(email);
 }
@@ -1317,6 +1572,12 @@ export async function testRemoteAccessConnectionAction(): Promise<TestRemoteAcce
   // demo gate:与其它 settings action 一致(Copilot round 1)。
   // demo 站没有真实隧道,探测只会做无意义的跨网请求。
   assertNotDemo();
+  const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+  await requireAuthenticatedAccountId();
+  const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+  if (!(await resolveCurrentIsOwner())) {
+    return { ok: false, detail: "unreachable" };
+  }
   const { resolveInstanceConnectHostname } = await import("../lib/remote-access");
   const hostname = await resolveInstanceConnectHostname();
   if (hostname === null) {
@@ -1363,7 +1624,7 @@ export async function deleteAgentMemoryAction(address: MemoryAddressInput, name:
 // the notes panel does. The work-level actions file under resolveMessageWork's work,
 // the key the engine looks up — never a key derived from the page's storageId alone.
 const MESSAGE_NOT_TRACKED = "这部作品没有在这块网盘上追踪";
-const MESSAGE_ALREADY_TAKEN = "agent 已经开始处理这条留言了";
+const MESSAGE_ALREADY_TAKEN = "系统已经开始处理这条留言了";
 
 interface MessageWorkInput {
   tmdbId: number;
@@ -1793,7 +2054,7 @@ export async function setVirtualEmbyEnabledAction(enabled: boolean): Promise<Vir
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {
-      return { ok: false, message: "只有站主可以开关虚拟 Emby 服务。" };
+      return { ok: false, message: "只有站主可以开关私人影院直连服务。" };
     }
     const {
       ensureVirtualEmbyServerId,

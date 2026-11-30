@@ -35,6 +35,7 @@ export async function GET() {
       catalog: full.models,
       providerModels: full.providerModels,
       updatedAt: full.updatedAt,
+      source: full.source,
       currentVerdict,
     },
     { headers: { "Cache-Control": "no-store" } },

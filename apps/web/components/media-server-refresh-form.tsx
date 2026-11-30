@@ -10,6 +10,7 @@ import {
   type MediaServerFormInput,
 } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { Button } from "./ui/button";
 
 export interface MediaServerFormState {
   embyUrl: string;
@@ -189,18 +190,18 @@ export function MediaServerRefreshForm({ initial }: { initial: MediaServerFormSt
   };
 
   return (
-    <div className="push-form media-server-form">
+    <div className="flex flex-col gap-3.5">
       {(["emby", "jellyfin", "plex"] as const).map((channel) => {
         const labels = SERVER_LABELS[channel];
         const configured = Boolean(urls[channel].trim() || keySet[channel]);
         return (
-          <div className="media-server-group" key={channel}>
-            <div className="media-server-group-head">
-              <strong>{labels.name}</strong>
+          <div className="m2-card-subtle flex flex-col gap-2.5" key={channel}>
+            <div className="flex items-center justify-between gap-2">
+              <strong className="text-[13px] font-semibold text-[var(--m2-ink)]">{labels.name}</strong>
               {configured ? (
                 <button
                   type="button"
-                  className="selection-pref-reset"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-xs text-[var(--m2-ink-3)] transition hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-danger)] disabled:opacity-50"
                   onClick={() => handleClear(channel)}
                   disabled={isPending}
                   aria-label={`清除 ${labels.name} 配置`}
@@ -210,10 +211,10 @@ export function MediaServerRefreshForm({ initial }: { initial: MediaServerFormSt
                 </button>
               ) : null}
             </div>
-            <div className="media-server-pair">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <input
                 type="text"
-                className="setting-control"
+                className="m2-input bg-[var(--m2-paper-1)]"
                 value={urls[channel]}
                 onChange={(event) =>
                   setUrls((prev) => ({ ...prev, [channel]: event.target.value }))
@@ -223,7 +224,7 @@ export function MediaServerRefreshForm({ initial }: { initial: MediaServerFormSt
               />
               <input
                 type="password"
-                className="setting-control"
+                className="m2-input bg-[var(--m2-paper-1)]"
                 value={secrets[channel]}
                 onChange={(event) =>
                   setSecrets((prev) => ({ ...prev, [channel]: event.target.value }))
@@ -237,13 +238,15 @@ export function MediaServerRefreshForm({ initial }: { initial: MediaServerFormSt
         );
       })}
 
-      <div className="media-server-group">
-        <div className="media-server-group-head">
-          <strong>自定义入库 Webhook（飞牛 fnOS / 脚本桥接）</strong>
+      <div className="m2-card-subtle flex flex-col gap-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <strong className="text-[13px] font-semibold text-[var(--m2-ink)]">
+            自定义入库 Webhook（飞牛 fnOS / 脚本桥接）
+          </strong>
           {webhookSet ? (
             <button
               type="button"
-              className="selection-pref-reset"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-xs text-[var(--m2-ink-3)] transition hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-danger)] disabled:opacity-50"
               onClick={() => handleClear("webhook")}
               disabled={isPending}
               aria-label="清除入库 Webhook"
@@ -255,7 +258,7 @@ export function MediaServerRefreshForm({ initial }: { initial: MediaServerFormSt
         </div>
         <input
           type="password"
-          className="setting-control"
+          className="m2-input bg-[var(--m2-paper-1)]"
           value={webhookUrl}
           onChange={(event) => setWebhookUrl(event.target.value)}
           placeholder={webhookSet ? "Webhook 已保存（留空不改）" : "https://你的接收端/library-landed（仅新文件落盘时 POST JSON）"}
@@ -264,13 +267,13 @@ export function MediaServerRefreshForm({ initial }: { initial: MediaServerFormSt
         />
       </div>
 
-      <div className="push-field">
-        <label className="push-label" htmlFor="media-server-delay">
+      <div className="flex flex-col gap-1.5">
+        <label className="m2-field-label !mb-0" htmlFor="media-server-delay">
           落盘后等待时间（给远程挂载目录留出刷新缓存的时间）
         </label>
         <select
           id="media-server-delay"
-          className="setting-control"
+          className="m2-select"
           value={delaySeconds}
           onChange={(event) => setDelaySeconds(Number(event.target.value))}
           aria-label="落盘后等待时间"
@@ -283,16 +286,16 @@ export function MediaServerRefreshForm({ initial }: { initial: MediaServerFormSt
         </select>
       </div>
 
-      <div className="service-actions">
-        <button type="button" className="primary-button" onClick={handleSave} disabled={isPending}>
-          {isPending ? <LoaderCircle size={14} className="spin" aria-hidden /> : <Check size={14} aria-hidden />}
+      <div className="flex flex-wrap items-center gap-2.5 pt-1">
+        <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={isPending}>
+          {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Check size={14} aria-hidden />}
           保存
-        </button>
-        <button type="button" className="secondary-button" onClick={handleTest} disabled={isPending}>
-          {isPending ? <LoaderCircle size={14} className="spin" aria-hidden /> : <RefreshCw size={14} aria-hidden />}
+        </Button>
+        <Button type="button" variant="secondary" size="sm" onClick={handleTest} disabled={isPending}>
+          {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <RefreshCw size={14} aria-hidden />}
           测试刷新
-        </button>
-        {statusMessage ? <span className="panel-note">{statusMessage}</span> : null}
+        </Button>
+        {statusMessage ? <span className="text-xs text-[var(--m2-ink-2)]">{statusMessage}</span> : null}
       </div>
     </div>
   );

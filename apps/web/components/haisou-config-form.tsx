@@ -5,6 +5,7 @@ import { useState, useTransition } from "react";
 import { useRouter } from "../lib/use-router";
 import { clearHaisouConfigAction, saveHaisouConfigAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { Button } from "./ui/button";
 
 /**
  * 海搜 API Key。和 Prowlarr 那个表单同构：密码输入框、留空不改、
@@ -65,12 +66,12 @@ export function HaisouConfigForm({ apiKeySet }: { apiKeySet: boolean }) {
   };
 
   return (
-    <div className="push-form">
-      <div className="push-field">
-        <label className="push-label">API Key（idatariver → 控制台 → API Keys）</label>
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-1.5">
+        <label className="m2-field-label !mb-0">API Key（idatariver → 控制台 → API Keys）</label>
         <input
           type="password"
-          className="setting-control"
+          className="m2-input"
           value={apiKey}
           onChange={(event) => setApiKey(event.target.value)}
           placeholder={hasKey ? "已设置（填入新 Key 可替换）" : "粘贴 idr_ 开头的 Key"}
@@ -78,23 +79,24 @@ export function HaisouConfigForm({ apiKeySet }: { apiKeySet: boolean }) {
           autoComplete="off"
         />
       </div>
-      <div className="service-actions">
-        <button
+      <div className="flex flex-wrap items-center gap-2.5">
+        <Button
           type="button"
-          className="primary-button"
+          variant="primary"
+          size="sm"
           onClick={handleSave}
           disabled={isPending || !apiKey.trim()}
         >
-          {isPending ? <LoaderCircle size={14} className="spin" aria-hidden /> : <Check size={14} aria-hidden />}
+          {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Check size={14} aria-hidden />}
           保存
-        </button>
+        </Button>
         {hasKey ? (
-          <button type="button" className="secondary-button" onClick={handleClear} disabled={isPending}>
+          <Button type="button" variant="secondary" size="sm" onClick={handleClear} disabled={isPending}>
             <Trash2 size={14} aria-hidden />
             清除
-          </button>
+          </Button>
         ) : null}
-        {result ? <span className="panel-note">{result}</span> : null}
+        {result ? <span className="text-xs text-[var(--m2-ink-2)]">{result}</span> : null}
       </div>
     </div>
   );

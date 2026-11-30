@@ -6,6 +6,14 @@
  * (the 自建搜索源 that "worked" for 6 days is the same story).
  */
 import { JEV_MODEL } from "@media-track/workflow";
+import {
+  fetchPinnedLlmEndpoint,
+  getLlmPinnedFetchForTests,
+  hasOutboundHttpProxyEnv,
+  resolveAndValidateLlmEndpoint,
+  validateLlmEndpointUrl,
+  type LlmDnsLookup,
+} from "./llm-endpoint-guard";
 
 export type JevProbeFailure = "unreachable" | "auth_failed" | "http_error" | "not_jev";
 
@@ -17,26 +25,83 @@ const PROBE_TIMEOUT_MS = 8000;
 
 export async function probeJev(
   config: { apiKey: string; baseUrl: string },
-  options: { fetchImpl?: typeof fetch } = {},
+  options: { fetchImpl?: typeof fetch; lookupImpl?: LlmDnsLookup } = {},
 ): Promise<JevProbeResult> {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  try {
-    const response = await fetchImpl(config.baseUrl.trim(), {
-      method: "POST",
-      // trim: a key pasted into a settings field carries a trailing newline and
-      // undici rejects a header value containing one (same rule as jev-client).
-      headers: { Authorization: `Bearer ${config.apiKey.trim()}`, "Content-Type": "application/json" },
-      // One fixed noul question — the answer's VALUE is irrelevant, its shape is
-      // the whole point: only a real decisions endpoint returns answers.probe.noul.
-      body: JSON.stringify({
-        // The same constant jev-client sends: probing a model the client never
-        // asks for would certify an endpoint the real搜索 doesn't exercise.
-        model: JEV_MODEL,
-        state: { candidate: "都挺好 2019 全46集 国语中字 1080P" },
-        questions: { probe: { type: "noul", instructions: "`candidate` 是一个中文电视剧资源标题" } },
-      }),
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+  const trimmedUrl = config.baseUrl.trim();
+  const staticCheck = validateLlmEndpointUrl(trimmedUrl);
+  if (!staticCheck.ok) {
+    return {
+      ok: false,
+      reason: "unreachable",
+      message: `${staticCheck.error}，未保存。`,
+    };
+  }
+
+  let pinned: { address: string; family: 4 | 6 } | null = null;
+  if (!options.fetchImpl || options.lookupImpl) {
+    const dnsCheck = await resolveAndValidateLlmEndpoint(trimmedUrl, {
+      ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
     });
+    if (!dnsCheck.ok) {
+      return {
+        ok: false,
+        reason: "unreachable",
+        message: `${dnsCheck.error}，未保存。`,
+      };
+    }
+    pinned = dnsCheck.pinned;
+  }
+
+  // trim: a key pasted into a settings field carries a trailing newline and
+  // undici rejects a header value containing one (same rule as jev-client).
+  const headers = {
+    Authorization: `Bearer ${config.apiKey.trim()}`,
+    "Content-Type": "application/json",
+  };
+  // One fixed noul question — the answer's VALUE is irrelevant, its shape is
+  // the whole point: only a real decisions endpoint returns answers.probe.noul.
+  const bodyStr = JSON.stringify({
+    // The same constant jev-client sends: probing a model the client never
+    // asks for would certify an endpoint the real搜索 doesn't exercise.
+    model: JEV_MODEL,
+    state: { candidate: "都挺好 2019 全46集 国语中字 1080P" },
+    questions: { probe: { type: "noul", instructions: "`candidate` 是一个中文电视剧资源标题" } },
+  });
+  const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
+
+  try {
+    let response: Response;
+    if (options.fetchImpl) {
+      response = await options.fetchImpl(trimmedUrl, {
+        method: "POST",
+        headers,
+        body: bodyStr,
+        redirect: "error",
+        signal,
+      });
+    } else if (hasOutboundHttpProxyEnv() && !getLlmPinnedFetchForTests()) {
+      response = await fetch(trimmedUrl, {
+        method: "POST",
+        headers,
+        body: bodyStr,
+        redirect: "error",
+        signal,
+      });
+    } else {
+      response = await fetchPinnedLlmEndpoint(trimmedUrl, pinned!, {
+        method: "POST",
+        headers,
+        body: bodyStr,
+        signal,
+      });
+    }
+    if (response.status >= 300 && response.status < 400) {
+      return {
+        ok: false,
+        reason: "unreachable",
+        message: "禁止 Jev 探活跟随重定向，未保存。",
+      };
+    }
     if (response.status === 401 || response.status === 403) {
       return {
         ok: false,
@@ -91,33 +156,39 @@ export async function probeJev(
  *  一个漏写 scheme 的地址要先花 8s 探活，再拿到含糊的「连不上」，而真正的问题是格式。
  *  Key 放在 Authorization 头里：http:// 会让它明文出去。主机名证明不了它解析到哪
  *  （搜索域、会劫持 NXDOMAIN 的解析器、mDNS 伪造），所以 http:// 只认 localhost 和
- *  字面的回环 / 私网 / 链路本地 IP；其余一律要 https://。 */
+ *  字面的回环 / 私网 IP；其余一律要 https://。同时一律拒绝云元数据与链路本地地址
+ *  （169.254.0.0/16、fe80::/10、fd00:ec2::254 及其 IPv4 映射形式）。 */
 export function validateJevBaseUrlFormat(url: string): { ok: true } | { ok: false; message: string } {
   const trimmed = url.trim();
-  if (/^https:\/\//i.test(trimmed)) return { ok: true };
-  if (/^http:\/\//i.test(trimmed) && isLocalHost(hostnameOf(trimmed))) return { ok: true };
+  const checked = validateLlmEndpointUrl(trimmed);
+  if (!checked.ok) {
+    return {
+      ok: false,
+      message: `${checked.error}，未保存。`,
+    };
+  }
+  const host = checked.parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (checked.parsed.protocol === "https:" && host) return { ok: true };
+  if (checked.parsed.protocol === "http:" && isLocalHost(host)) return { ok: true };
   return {
     ok: false,
     message: "Base URL 必须以 https:// 开头（http:// 只能用于 localhost 或局域网 IP 地址：Key 会随请求明文发出），未保存。",
   };
 }
 
-function hostnameOf(url: string): string {
-  try {
-    return new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  } catch {
-    return "";
-  }
+function parseDottedIpv4(host: string): [number, number, number, number] | null {
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!ipv4 || ipv4.slice(1).some((octet) => Number(octet) > 255)) return null;
+  return [Number(ipv4[1]), Number(ipv4[2]), Number(ipv4[3]), Number(ipv4[4])];
 }
 
-/** localhost, IPv6 loopback, and literal loopback / RFC 1918 / link-local IPv4 —
- *  addresses, not names: a name's resolution is not something this check can vouch for. */
+/** localhost, IPv6 loopback, and literal loopback / RFC 1918 private IPv4 —
+ *  addresses, not names: a name's resolution is not something this check can vouch for.
+ *  Link-local (`169.254.0.0/16`) and cloud metadata hosts are already blocked upstream. */
 function isLocalHost(host: string): boolean {
   if (host === "localhost" || host === "::1") return true;
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  // The WHATWG URL parser already refuses an out-of-range octet (ERR_INVALID_URL), but
-  // this check must not depend on its caller having parsed the host that way.
-  if (!ipv4 || ipv4.slice(1).some((octet) => Number(octet) > 255)) return false;
-  const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254);
+  const ipv4 = parseDottedIpv4(host);
+  if (!ipv4) return false;
+  const [a, b] = ipv4;
+  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
 }

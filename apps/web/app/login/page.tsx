@@ -1,8 +1,9 @@
 "use client";
 
 import { useEffect, useState, useTransition } from "react";
-import { HelpCircle, LoaderCircle } from "lucide-react";
+import { HelpCircle, LoaderCircle, Play, ShieldAlert } from "lucide-react";
 import { remoteFirstSetupNotice } from "../../lib/remote-access-copy";
+import { Button } from "../../components/ui/button";
 
 /**
  * §7 P1 login / register, with a context-aware CLAIM screen. Only reachable when
@@ -115,12 +116,12 @@ export default function LoginPage() {
       ? "这台实例已设置访问密码。局域网内无需登录，从外网访问需要输入密码。"
       : "给这台实例设一个访问密码。局域网内依旧免登录；以后从外网（远程访问）打开时，要输入这个密码才能进来。"
     : claiming
-    ? bootstrap?.hasExistingLibrary
-      ? "这台实例已有媒体库。设置站主用户名 + 密码来接管它——你的库和网盘都会原样归你。"
-      : "你是第一个用户。这个账号将成为站主，拥有管理权限。"
-    : mode === "login"
-      ? "登录以访问你的媒体库"
-      : "创建一个本地账号开始使用";
+      ? bootstrap?.hasExistingLibrary
+        ? "这台实例已有媒体库。设置站主用户名 + 密码来接管它——你的库和网盘都会原样归你。"
+        : "你是第一个用户。这个账号将成为站主，拥有管理权限。"
+      : mode === "login"
+        ? "登录以访问你的私人影院"
+        : "创建一个本地账号开始使用";
   const buttonText = settingPassword
     ? "设置密码并进入"
     : singleUser
@@ -131,11 +132,27 @@ export default function LoginPage() {
           ? "登录"
           : "创建并登录";
 
+  const brandHeader = (
+    <div className="mb-6 flex flex-col items-center gap-2">
+      <div className="inline-flex items-center gap-2.5">
+        <span className="m2-brand-mark" aria-hidden="true">
+          <Play size={12} fill="currentColor" strokeWidth={0} />
+        </span>
+        <span className="m2-brand-word text-lg">巡影</span>
+        <span className="text-xs font-medium tracking-wide text-[var(--m2-ink-3)]">Mediary</span>
+      </div>
+    </div>
+  );
+
   if (!bootstrapLoaded) {
     return (
-      <main style={{ maxWidth: 360, margin: "14vh auto", padding: "0 20px" }}>
-        <div className="panel" style={{ textAlign: "center" }} aria-busy="true">
-          <LoaderCircle size={16} className="spin" aria-label="加载中" />
+      <main className="flex min-h-[100dvh] items-center justify-center bg-[var(--m2-paper)] px-5 py-12">
+        <div
+          className="m2-card flex w-full max-w-[420px] flex-col items-center justify-center py-12 text-center shadow-[var(--m2-shadow-overlay)]"
+          aria-busy="true"
+        >
+          {brandHeader}
+          <LoaderCircle size={20} className="animate-spin text-[var(--m2-ink-2)]" aria-label="加载中" />
         </div>
       </main>
     );
@@ -144,28 +161,41 @@ export default function LoginPage() {
   const lanOnly = remoteFirstSetupNotice(bootstrap);
   if (lanOnly) {
     return (
-      <main style={{ maxWidth: 360, margin: "14vh auto", padding: "0 20px" }}>
-        <div className="panel" style={{ textAlign: "center" }}>
-          <h1 className="panel-title" style={{ margin: "0 0 6px" }}>
+      <main className="flex min-h-[100dvh] items-center justify-center bg-[var(--m2-paper)] px-5 py-12">
+        <div className="m2-card w-full max-w-[420px] text-center shadow-[var(--m2-shadow-overlay)]">
+          {brandHeader}
+          <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-full border border-[var(--m2-warn)]/40 bg-[var(--m2-warn-soft)] text-[var(--m2-warn)]">
+            <ShieldAlert size={20} aria-hidden />
+          </div>
+          <h1 className="m2-display m-0 mb-2 text-xl font-semibold text-[var(--m2-ink)]">
             {lanOnly.title}
           </h1>
-          <p className="panel-note">{lanOnly.note}</p>
+          <p className="m-0 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">{lanOnly.note}</p>
         </div>
       </main>
     );
   }
 
   return (
-    <main style={{ maxWidth: 360, margin: "14vh auto", padding: "0 20px" }}>
-      <div className="panel" style={{ textAlign: "center" }}>
-        <h1 className="panel-title" style={{ margin: "0 0 6px" }}>
-          {title}
-        </h1>
-        <p className="panel-note" style={{ marginBottom: 20 }}>
-          {note}
-        </p>
+    <main className="relative flex min-h-[100dvh] items-center justify-center overflow-hidden bg-[var(--m2-paper)] px-5 py-12">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -top-40 left-1/2 h-[360px] w-[540px] -translate-x-1/2 rounded-full opacity-40 blur-3xl"
+        style={{ background: "radial-gradient(circle, var(--m2-accent-soft) 0%, transparent 72%)" }}
+      />
+      <div className="m2-card relative z-10 w-full max-w-[420px] p-6 sm:p-8 shadow-[var(--m2-shadow-overlay)]">
+        {brandHeader}
+        <div className="mb-6 text-center">
+          <h1 className="m2-display m-0 mb-2 text-2xl font-semibold text-[var(--m2-ink)]">
+            {title}
+          </h1>
+          <p className="m-0 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
+            {note}
+          </p>
+        </div>
 
         <form
+          className="flex flex-col gap-3.5"
           onSubmit={(event) => {
             event.preventDefault();
             if (settingPassword) {
@@ -176,24 +206,32 @@ export default function LoginPage() {
           }}
         >
           {singleUser ? null : (
-            <div className="setting-row" style={{ marginBottom: 10 }}>
+            <div>
+              <label className="m2-field-label" htmlFor="login-username">
+                用户名
+              </label>
               <input
-                className="setting-control"
+                id="login-username"
+                className="m2-input"
                 value={username}
                 onChange={(event) => setUsername(event.target.value)}
-                placeholder="用户名"
+                placeholder="输入用户名"
                 aria-label="用户名"
                 autoComplete="username"
               />
             </div>
           )}
-          <div className="setting-row" style={{ marginBottom: 14 }}>
+          <div>
+            <label className="m2-field-label" htmlFor="login-password">
+              {settingPassword ? "访问密码" : "密码"}
+            </label>
             <input
+              id="login-password"
               type="password"
-              className="setting-control"
+              className="m2-input"
               value={password}
               onChange={(event) => setPassword(event.target.value)}
-              placeholder={settingPassword ? "设置密码（至少 6 位）" : "密码"}
+              placeholder={settingPassword ? "设置密码（至少 6 位）" : "输入密码"}
               aria-label={settingPassword ? "设置访问密码" : "密码"}
               autoComplete={
                 settingPassword || effectiveMode === "register" ? "new-password" : "current-password"
@@ -201,57 +239,38 @@ export default function LoginPage() {
             />
           </div>
           {error ? (
-            <p className="panel-note" style={{ color: "var(--danger, #e5484d)", marginBottom: 12 }}>
+            <div
+              role="alert"
+              className="rounded-xl border border-[var(--m2-danger)]/40 bg-[var(--m2-danger-soft)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--m2-danger)]"
+            >
               {error}
-            </p>
+            </div>
           ) : null}
-          <button
+          <Button
             type="submit"
-            className="primary-button"
+            variant="primary"
+            size="md"
             disabled={isPending}
-            style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}
+            className="mt-1 w-full"
           >
-            {isPending ? <LoaderCircle size={14} className="spin" aria-hidden /> : buttonText}
-          </button>
+            {isPending ? <LoaderCircle size={15} className="animate-spin" aria-hidden /> : buttonText}
+          </Button>
         </form>
 
         {!claiming && !singleUser && mode === "register" ? (
-          <div style={{ marginTop: 14 }}>
-            <span
-              role="note"
-              tabIndex={0}
-              onMouseEnter={() => setWhyOpen(true)}
-              onMouseLeave={() => setWhyOpen(false)}
-              onFocus={() => setWhyOpen(true)}
-              onBlur={() => setWhyOpen(false)}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-                fontSize: 12,
-                color: "var(--text-muted, #9a9a9a)",
-                cursor: "help",
-              }}
+          <div className="mt-4 text-center">
+            <button
+              type="button"
+              onClick={() => setWhyOpen((open) => !open)}
+              aria-expanded={whyOpen}
+              className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--m2-ink-3)] transition hover:text-[var(--m2-ink-2)]"
             >
               <HelpCircle size={13} aria-hidden />
               为什么我需要创建账号？
-            </span>
+            </button>
             {whyOpen ? (
-              <p
-                className="panel-note"
-                style={{
-                  marginTop: 8,
-                  textAlign: "left",
-                  lineHeight: 1.7,
-                  background: "rgba(255,255,255,0.04)",
-                  border: "1px solid var(--border, #2a2a2a)",
-                  borderRadius: 8,
-                  padding: "10px 12px",
-                }}
-              >
-                这个站点支持<strong>多人共用</strong>。注册账号后，你可以绑定<strong>自己的</strong> 115
-                网盘，拥有一份只属于你的媒体库——你的获取记录、收藏都与其他用户互不可见。和家人或朋友合用
-                同一个站点时，各自注册、各连各的 115 即可。
+              <p className="m2-card-subtle mt-2.5 text-left text-xs leading-relaxed text-[var(--m2-ink-2)]">
+                这个站点支持<strong className="text-[var(--m2-ink)]">多人共用</strong>。注册账号后，你可以绑定<strong className="text-[var(--m2-ink)]">自己的</strong>网盘，拥有一份只属于你的私人片库——你的获取记录、收藏都与其他用户互不可见。和家人或朋友合用同一个站点时，各自注册、各连各的网盘即可。
               </p>
             ) : null}
           </div>
@@ -260,7 +279,7 @@ export default function LoginPage() {
         {/* While unclaimed there is nobody to log in as, so hide the toggle.
             Single-user has exactly one account, so registration is meaningless. */}
         {!claiming && !singleUser ? (
-          <p className="panel-note" style={{ marginTop: 16 }}>
+          <p className="mt-5 mb-0 text-center text-xs text-[var(--m2-ink-2)]">
             {mode === "login" ? "还没有账号？" : "已有账号？"}{" "}
             <button
               type="button"
@@ -269,14 +288,7 @@ export default function LoginPage() {
                 setError(null);
                 setWhyOpen(false);
               }}
-              style={{
-                background: "none",
-                border: "none",
-                color: "var(--accent, #1db954)",
-                cursor: "pointer",
-                padding: 0,
-                font: "inherit",
-              }}
+              className="cursor-pointer border-0 bg-transparent p-0 font-medium text-[var(--m2-accent-text)] hover:underline"
             >
               {mode === "login" ? "创建账号" : "去登录"}
             </button>

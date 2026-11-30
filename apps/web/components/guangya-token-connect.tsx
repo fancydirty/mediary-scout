@@ -6,6 +6,10 @@ import { useRouter } from "../lib/use-router";
 import { connectGuangYaAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
 import { extractGuangYaTokens, parseTokenPaste, sanitizeToken } from "../lib/guangya-token-paste";
+import { Button } from "./ui/button";
+
+const CODE_CHIP =
+  "rounded bg-[var(--m2-paper-3)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--m2-ink)]";
 
 /**
  * 光鸭云盘 token 连接 —— 光鸭用 access_token + refresh_token 鉴权(非 cookie)。
@@ -17,8 +21,8 @@ export function GuangYaTokenConnect() {
   const [accessToken, setAccessToken] = useState("");
   const [refreshToken, setRefreshToken] = useState("");
   const [isPending, startTransition] = useTransition();
-  const [result, setResult] = useState<string | null>(null);
-  const [extractNote, setExtractNote] = useState<string | null>(null);
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [extractNote, setExtractNote] = useState<{ ok: boolean; text: string } | null>(null);
 
   // 智能粘贴:Console snippet 拷出的整块 JSON({"accessToken":…,"refreshToken":…})
   // 粘进任一框 → 自动拆填两个字段;裸 token → 仅清洗当前字段。
@@ -40,11 +44,12 @@ export function GuangYaTokenConnect() {
     if (r) {
       setAccessToken(r.accessToken);
       setRefreshToken(r.refreshToken);
-      setExtractNote("✅ 已识别 access + refresh");
+      setExtractNote({ ok: true, text: "✅ 已识别 access + refresh" });
     } else {
-      setExtractNote(
-        "没识别出两个 token —— 请确认粘贴内容里同时含 access_token 和 refresh_token(可直接粘 Console 打印的两段或复制的 JSON)。",
-      );
+      setExtractNote({
+        ok: false,
+        text: "没识别出两个 token —— 请确认粘贴内容里同时含 access_token 和 refresh_token(可直接粘 Console 打印的两段或复制的 JSON)。",
+      });
     }
   };
 
@@ -54,11 +59,11 @@ export function GuangYaTokenConnect() {
       // 不 catch 就是未处理 rejection,界面上什么都不变(见 runAction 注释)。
       const r = await runAction(
         () => connectGuangYaAction(accessToken, refreshToken),
-        (msg) => setResult(`❌ ${msg}`),
+        (msg) => setResult({ ok: false, text: `❌ ${msg}` }),
       );
       if (!r.ok) return;
       const res = r.value;
-      setResult(res.ok ? `✅ ${res.message}` : `❌ ${res.message}`);
+      setResult({ ok: res.ok, text: res.ok ? `✅ ${res.message}` : `❌ ${res.message}` });
       if (res.ok) {
         setAccessToken("");
         setRefreshToken("");
@@ -68,69 +73,78 @@ export function GuangYaTokenConnect() {
   };
 
   return (
-    <div className="push-form">
-      <p className="panel-note" style={{ marginBottom: 6 }}>
-        从光鸭云盘 app/网页端的登录态中复制 <code>access_token</code> 与 <code>refresh_token</code>，分别粘到下面两个框。
-        access_token 用于鉴权，refresh_token 在过期时自动续期（续期后新 token 会自动保存）。
-        最省事：把粘贴内容（Console 打印的两段、或复制的 JSON 都行）粘到第一个框，再点
-        <strong>「识别并拆分」</strong>，两个框会自动填好。
+    <div className="space-y-3">
+      <p className="text-xs leading-relaxed text-[var(--m2-ink-2)]">
+        从光鸭云盘 app/网页端的登录态中复制 <code className={CODE_CHIP}>access_token</code> 与{" "}
+        <code className={CODE_CHIP}>refresh_token</code>，分别粘到下面两个框。access_token
+        用于鉴权，refresh_token 在过期时自动续期（续期后新 token 会自动保存）。最省事：把粘贴内容（Console
+        打印的两段、或复制的 JSON 都行）粘到第一个框，再点
+        <strong className="font-medium text-[var(--m2-ink)]">「识别并拆分」</strong>，两个框会自动填好。
       </p>
-      <p className="push-help" style={{ marginBottom: 12 }}>
+      <p className="text-xs text-[var(--m2-ink-3)]">
         光鸭云盘{" "}
-        <a href="https://www.guangyapan.com" target="_blank" rel="noopener noreferrer">
-          官网 <ExternalLink size={12} style={{ verticalAlign: "-1px" }} />
+        <a
+          href="https://www.guangyapan.com"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-1 text-[var(--m2-accent-text)] underline underline-offset-4 hover:opacity-90"
+        >
+          官网 <ExternalLink size={12} aria-hidden />
         </a>
       </p>
       <textarea
-        className="setting-textarea"
+        className="m2-textarea font-mono text-xs"
         value={accessToken}
         onChange={(event) => handleTokenInput(event.target.value, setAccessToken)}
         placeholder="粘贴 access_token（形如 eyJ…），或整块 JSON"
         aria-label="光鸭 access_token"
         rows={3}
-        style={{ width: "100%", fontFamily: "monospace", fontSize: 12, resize: "vertical" }}
       />
       {accessToken.trim() ? (
-        <div style={{ marginTop: 6 }}>
-          <button
-            type="button"
-            className="secondary-button"
-            onClick={handleExtract}
-            style={{ fontSize: 12, padding: "4px 10px" }}
-          >
-            <Wand2 size={12} aria-hidden style={{ verticalAlign: "-2px", marginRight: 4 }} />
+        <div className="space-y-2">
+          <Button type="button" variant="secondary" size="sm" onClick={handleExtract}>
+            <Wand2 size={13} aria-hidden />
             识别并拆分 token
-          </button>
+          </Button>
           {extractNote ? (
-            <p className="panel-note" style={{ marginTop: 6, marginBottom: 0 }}>
-              {extractNote}
+            <p
+              className={`text-xs leading-relaxed ${
+                extractNote.ok ? "text-[var(--m2-accent-text)]" : "text-[var(--m2-warn)]"
+              }`}
+            >
+              {extractNote.text}
             </p>
           ) : null}
         </div>
       ) : null}
       <textarea
-        className="setting-textarea"
+        className="m2-textarea font-mono text-xs"
         value={refreshToken}
         onChange={(event) => handleTokenInput(event.target.value, setRefreshToken)}
         placeholder="粘贴 refresh_token"
         aria-label="光鸭 refresh_token"
         rows={3}
-        style={{ width: "100%", fontFamily: "monospace", fontSize: 12, resize: "vertical", marginTop: 8 }}
       />
-      <div className="setting-row" style={{ marginTop: 10 }}>
-        <button
+      <div className="flex flex-wrap items-center gap-2.5">
+        <Button
           type="button"
-          className="primary-button"
+          variant="primary"
+          size="sm"
+          className="h-9 px-4"
           onClick={handleConnect}
           disabled={isPending || !accessToken.trim() || !refreshToken.trim()}
         >
-          {isPending ? <LoaderCircle size={14} className="spin" aria-hidden /> : <Check size={14} aria-hidden />}
+          {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Check size={14} aria-hidden />}
           连接光鸭
-        </button>
+        </Button>
       </div>
       {result ? (
-        <p className="panel-note" style={{ marginTop: 10 }}>
-          {result}
+        <p
+          className={`text-xs leading-relaxed ${
+            result.ok ? "text-[var(--m2-accent-text)]" : "text-[var(--m2-danger)]"
+          }`}
+        >
+          {result.text}
         </p>
       ) : null}
     </div>

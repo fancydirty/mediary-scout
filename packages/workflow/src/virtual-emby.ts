@@ -39,6 +39,11 @@ import {
   type TmdbSeasonEnrichment,
   type TmdbTitleEnrichment,
 } from "./domain.js";
+import {
+  normalizeSubtitleScopeKey,
+  parseSubtitleDefaultsMap,
+  subtitleDefaultsSettingKey,
+} from "./local-subtitles.js";
 import { isDriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 import { PLAYBACK_TICKS_PER_SECOND, hasReachedWatchedThreshold } from "./playback-thresholds.js";
 import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
@@ -719,11 +724,29 @@ async function loadLocalSubtitlesForItem(
     seasonNumber: number;
     episodeCode: string;
   },
-): Promise<{ ok: true; subtitles: LocalSubtitle[] } | { ok: false }> {
+): Promise<{ ok: true; subtitles: LocalSubtitle[]; preferredSubtitleId?: string } | { ok: false }> {
   if (!repo.listLocalSubtitles) return { ok: true, subtitles: [] };
   try {
     const subtitles = await repo.listLocalSubtitles(input);
-    return { ok: true, subtitles };
+    if (subtitles.length === 0 || typeof repo.getAccountSetting !== "function") {
+      return { ok: true, subtitles };
+    }
+    let preferredSubtitleId: string | undefined;
+    try {
+      const rawDefaults = await repo.getAccountSetting(
+        input.accountId,
+        subtitleDefaultsSettingKey(input.mediaType, input.tmdbId),
+      );
+      const defaults = parseSubtitleDefaultsMap(rawDefaults);
+      preferredSubtitleId = defaults[normalizeSubtitleScopeKey(input.seasonNumber, input.episodeCode)];
+    } catch {
+      // Best-effort: fallback to heuristic default if reading account_settings fails.
+    }
+    return {
+      ok: true,
+      subtitles,
+      ...(preferredSubtitleId ? { preferredSubtitleId } : {}),
+    };
   } catch {
     return { ok: false };
   }
@@ -734,7 +757,7 @@ async function resolveMetadataForCopies(
   item: { kind: "movie" } | { kind: "episode"; seasonNumber: number; episodeCode: string },
   listDirectoryTree?: VirtualEmbyContext["listDirectoryTree"],
   localSubtitles: readonly LocalSubtitle[] = [],
-  options?: { cacheOnly?: boolean },
+  options?: { cacheOnly?: boolean; preferredLocalSubtitleId?: string },
 ): Promise<Map<string, CopyDirectoryMetadata>> {
   const out = new Map<string, CopyDirectoryMetadata>();
   if (copies.length === 0) return out;
@@ -814,6 +837,9 @@ async function resolveMetadataForCopies(
     const subtitles = mergeExternalSubtitles({
       localSubtitles,
       driveSubtitles: driveMeta.subtitles,
+      ...(options?.preferredLocalSubtitleId
+        ? { preferredLocalSubtitleId: options.preferredLocalSubtitleId }
+        : {}),
     });
     if (driveMeta.container || subtitles.length > 0) {
       out.set(`${copy.storage.id}::${copy.fileId}`, {
@@ -2581,7 +2607,12 @@ export async function handleVirtualEmbyRequest(
         { kind: "movie" },
         ctx.listDirectoryTree,
         localResult.ok ? localResult.subtitles : [],
-        { cacheOnly: true },
+        {
+          cacheOnly: true,
+          ...(localResult.ok && localResult.preferredSubtitleId
+            ? { preferredLocalSubtitleId: localResult.preferredSubtitleId }
+            : {}),
+        },
       );
       return { kind: "json", status: 200, body: buildMovieDto(movie, dtoCtx, metadata) };
     }
@@ -2610,7 +2641,12 @@ export async function handleVirtualEmbyRequest(
         { kind: "episode", seasonNumber: episode.seasonNumber, episodeCode: episode.episodeCode },
         ctx.listDirectoryTree,
         localResult.ok ? localResult.subtitles : [],
-        { cacheOnly: true },
+        {
+          cacheOnly: true,
+          ...(localResult.ok && localResult.preferredSubtitleId
+            ? { preferredLocalSubtitleId: localResult.preferredSubtitleId }
+            : {}),
+        },
       );
       return { kind: "json", status: 200, body: buildEpisodeDto(episode, dtoCtx, metadata) };
     }
@@ -3128,6 +3164,9 @@ async function handlePlaybackInfo(
       : { kind: "episode", seasonNumber: episode!.seasonNumber, episodeCode: episode!.episodeCode },
     listDirectoryTree,
     localResult.ok ? localResult.subtitles : [],
+    localResult.ok && localResult.preferredSubtitleId
+      ? { preferredLocalSubtitleId: localResult.preferredSubtitleId }
+      : undefined,
   );
   return {
     kind: "json",

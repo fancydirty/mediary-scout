@@ -3,7 +3,7 @@ import { redirect } from "next/navigation";
 
 /**
  * Legacy `/w/<storageId>` workspace URLs now redirect to the unified library (`/`),
- * preserving any query parameters (`?tab=library`, `?q=...`).
+ * preserving query parameters (`?open=...`, `?t=...`, `?q=...`, `?tab=library`).
  */
 export default function WorkspaceHomePage({
   searchParams,
@@ -12,7 +12,7 @@ export default function WorkspaceHomePage({
   searchParams?: Promise<Record<string, string | string[] | undefined>>;
 }) {
   return (
-    <Suspense fallback={<div className="app-shell" />}>
+    <Suspense fallback={<div className="min-h-dvh bg-[var(--m2-paper)]" />}>
       <RedirectToUnifiedHome searchParams={searchParams} />
     </Suspense>
   );

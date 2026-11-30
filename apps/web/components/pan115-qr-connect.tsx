@@ -3,6 +3,7 @@
 import { Check, LoaderCircle, QrCode, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "../lib/use-router";
+import { Button } from "./ui/button";
 
 type Session = { uid: string; time: number; sign: string; qrcodeContent: string };
 type Phase = "idle" | "loading" | "waiting" | "scanned" | "confirming" | "done" | "expired" | "error";
@@ -109,7 +110,7 @@ export function Pan115QrConnect() {
       setPhase("done");
       setMessage(data.userName ? `已连接为 ${data.userName}` : "已连接");
       router.refresh();
-    } catch (error) {
+    } catch {
       // Anything here is NOT a clean API error (those returned in `data` above):
       // a network failure (fetch threw) OR a JSON decode failure (response.json()
       // threw on a non-JSON body). Show a generic retry hint, no Error: prefix.
@@ -120,12 +121,12 @@ export function Pan115QrConnect() {
   }
 
   return (
-    <div className="qr-connect">
-      <div className="qr-connect-controls">
-        <label className="qr-app-select">
-          客户端类型
+    <div className="space-y-3.5">
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="flex min-w-0 flex-1 flex-col gap-1.5 sm:max-w-[260px]">
+          <span className="m2-field-label mb-0">客户端类型</span>
           <select
-            className="setting-control"
+            className="m2-select"
             value={app}
             onChange={(event) => setApp(event.target.value)}
             disabled={phase === "confirming"}
@@ -137,32 +138,41 @@ export function Pan115QrConnect() {
             ))}
           </select>
         </label>
-        <button
-          className="primary-button"
+        <Button
           type="button"
+          variant="primary"
+          size="sm"
+          className="h-10 px-4"
           onClick={start}
           disabled={phase === "loading" || phase === "confirming"}
         >
           {phase === "loading" ? (
-            <LoaderCircle size={14} className="spin" aria-hidden />
+            <LoaderCircle size={14} className="animate-spin" aria-hidden />
           ) : phase === "waiting" || phase === "scanned" || phase === "expired" ? (
             <RefreshCw size={14} aria-hidden />
           ) : (
             <QrCode size={14} aria-hidden />
           )}
           {phase === "idle" || phase === "done" ? "生成二维码" : "重新生成"}
-        </button>
+        </Button>
       </div>
 
-      <p className="qr-hint">
-        所选客户端类型若已有登录会话，该设备会被登出；小程序类型平时用不到、cookie 长效，推荐保持默认。
+      <p className="text-xs leading-relaxed text-[var(--m2-ink-2)]">
+        所选客户端类型若已有登录会话，该设备会被登出；小程序类型平时用不到、登录凭证长效，推荐保持默认。
       </p>
 
       {session && (phase === "waiting" || phase === "scanned" || phase === "confirming") ? (
-        <div className="qr-frame">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={`/api/115/qrcode/image?uid=${encodeURIComponent(session.uid)}`} alt="115 登录二维码" />
-          <span className={`qr-status ${phase}`}>
+        <div className="flex flex-col items-center gap-3 rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-5 py-6 text-center">
+          <div className="rounded-2xl bg-white p-3 shadow-sm">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={`/api/115/qrcode/image?uid=${encodeURIComponent(session.uid)}`}
+              alt="115 登录二维码"
+              className="block h-[184px] w-[184px] max-w-full object-contain"
+            />
+          </div>
+          <span className={phase === "waiting" ? "m2-badge" : "m2-badge m2-badge-ok"}>
+            {phase === "confirming" ? <LoaderCircle size={12} className="animate-spin" aria-hidden /> : null}
             {phase === "waiting"
               ? "用 115 App 扫码"
               : phase === "scanned"
@@ -173,12 +183,19 @@ export function Pan115QrConnect() {
       ) : null}
 
       {phase === "done" ? (
-        <p className="import-result success">
-          <Check size={14} aria-hidden style={{ verticalAlign: "-2px" }} /> {message}
+        <p className="flex items-center gap-1.5 text-xs font-medium text-[var(--m2-accent-text)]">
+          <Check size={14} aria-hidden />
+          <span>{message}</span>
         </p>
       ) : null}
       {(phase === "error" || phase === "expired") && message ? (
-        <p className="import-result failed">{message}</p>
+        <p
+          className={`text-xs leading-relaxed ${
+            phase === "expired" ? "text-[var(--m2-warn)]" : "text-[var(--m2-danger)]"
+          }`}
+        >
+          {message}
+        </p>
       ) : null}
     </div>
   );

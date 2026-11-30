@@ -5,6 +5,7 @@ import { useRouter } from "../lib/use-router";
 import { Check, LoaderCircle } from "lucide-react";
 import { savePanSouBaseUrlAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { Button } from "./ui/button";
 
 export function PanSouConfigForm({ baseURL: initialBaseURL }: { baseURL: string }) {
   const router = useRouter();
@@ -33,29 +34,25 @@ export function PanSouConfigForm({ baseURL: initialBaseURL }: { baseURL: string 
   };
 
   return (
-    <div className="push-form">
-      <div className="push-field">
-        <label className="push-label">服务地址（网盘搜索源）</label>
-        <div className="setting-row">
+    <div className="flex flex-col gap-2.5">
+      <div className="flex flex-col gap-1.5">
+        <label className="m2-field-label !mb-0">服务地址（网盘搜索源）</label>
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
           <input
             type="text"
-            className="setting-control"
+            className="m2-input flex-1"
             value={baseURL}
             onChange={(event) => setBaseURL(event.target.value)}
             placeholder="形如 http://host:port，留空用默认实例"
-            aria-label="PanSou Base URL"
+            aria-label="网盘搜索服务地址"
           />
-          <button type="button" className="primary-button" onClick={handleSave} disabled={isPending}>
-            {isPending ? <LoaderCircle size={14} className="spin" aria-hidden /> : <Check size={14} aria-hidden />}
+          <Button type="button" variant="primary" size="sm" className="shrink-0 self-start sm:self-auto" onClick={handleSave} disabled={isPending}>
+            {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Check size={14} aria-hidden />}
             保存
-          </button>
+          </Button>
         </div>
       </div>
-      {result ? (
-        <p className="panel-note" style={{ marginTop: 10 }}>
-          {result}
-        </p>
-      ) : null}
+      {result ? <p className="m-0 text-xs text-[var(--m2-ink-2)]">{result}</p> : null}
     </div>
   );
 }

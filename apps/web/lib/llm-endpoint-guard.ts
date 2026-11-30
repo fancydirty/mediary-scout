@@ -3,6 +3,7 @@ import {
   fetchWithPinnedAddress,
   isFreeLlmPreset,
   normalizeLlmBaseUrl,
+  normalizeTelegramApiRoot,
   resolveAndValidateEndpointUrl,
   sanitizeLlmApiKey,
   type LlmDnsLookup,
@@ -180,11 +181,12 @@ export function getLlmPinnedFetchForTests(): typeof fetch | null {
  */
 export async function resolveAndValidateLlmEndpoint(
   rawUrl: string,
-  options?: { requireHttps?: boolean; lookupImpl?: LlmDnsLookup },
+  options?: { requireHttps?: boolean; blockPrivateAndLoopback?: boolean; lookupImpl?: LlmDnsLookup },
 ) {
   const lookupImpl = options?.lookupImpl ?? testLookupOverride ?? undefined;
   return resolveAndValidateEndpointUrl(rawUrl, {
     ...(options?.requireHttps ? { requireHttps: true } : {}),
+    ...(options?.blockPrivateAndLoopback ? { blockPrivateAndLoopback: true } : {}),
     ...(lookupImpl ? { lookupImpl } : {}),
   });
 }
@@ -193,22 +195,211 @@ export async function fetchPinnedLlmEndpoint(
   targetUrl: string,
   pinned: PinnedEndpointAddress,
   init: {
-    method: "GET" | "POST";
+    method: string;
     headers?: Record<string, string>;
-    body?: string;
+    body?: string | Uint8Array;
     signal?: AbortSignal;
+    maxResponseBytes?: number;
   },
 ): Promise<Response> {
   if (testFetchOverride) {
-    return testFetchOverride(targetUrl, {
+    const testBody: BodyInit | undefined =
+      init.body === undefined
+        ? undefined
+        : typeof init.body === "string"
+          ? init.body
+          : Buffer.from(init.body);
+    const res = await testFetchOverride(targetUrl, {
       method: init.method,
       ...(init.headers ? { headers: init.headers } : {}),
-      ...(init.body !== undefined ? { body: init.body } : {}),
+      ...(testBody !== undefined ? { body: testBody } : {}),
       redirect: "error",
       ...(init.signal ? { signal: init.signal } : {}),
     });
+    if (res.status >= 300 && res.status < 400) {
+      throw new TypeError("Redirect disallowed (redirect: error)");
+    }
+    return res;
   }
   return fetchWithPinnedAddress(targetUrl, pinned, init);
+}
+
+export function hasOutboundHttpProxyEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(
+    env.HTTPS_PROXY?.trim() ||
+      env.https_proxy?.trim() ||
+      env.HTTP_PROXY?.trim() ||
+      env.http_proxy?.trim() ||
+      env.ALL_PROXY?.trim() ||
+      env.all_proxy?.trim(),
+  );
+}
+
+function normalizeRequestHeaders(headers: HeadersInit | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) return out;
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(headers)) {
+    for (const [k, v] of headers) {
+      out[k] = v;
+    }
+    return out;
+  }
+  for (const [k, v] of Object.entries(headers)) {
+    if (v !== undefined) out[k] = String(v);
+  }
+  return out;
+}
+
+async function serializeFetchBodyAndHeaders(
+  body: BodyInit | null | undefined,
+  headers: Record<string, string>,
+): Promise<{ body: string | Uint8Array | undefined; headers: Record<string, string> }> {
+  if (body === null || body === undefined) return { body: undefined, headers };
+  if (typeof body === "string") return { body, headers };
+  if (body instanceof Uint8Array) return { body, headers };
+  if (body instanceof ArrayBuffer) return { body: new Uint8Array(body), headers };
+  if (ArrayBuffer.isView(body)) {
+    return { body: new Uint8Array(body.buffer, body.byteOffset, body.byteLength), headers };
+  }
+  if (body instanceof URLSearchParams) return { body: body.toString(), headers };
+  if (typeof FormData !== "undefined" && body instanceof FormData) {
+    const req = new Request("http://localhost", { method: "POST", body });
+    const ct = req.headers.get("content-type");
+    const nextHeaders = { ...headers };
+    if (ct && !("content-type" in nextHeaders) && !("Content-Type" in nextHeaders)) {
+      nextHeaders["content-type"] = ct;
+    }
+    return { body: new Uint8Array(await req.arrayBuffer()), headers: nextHeaders };
+  }
+  if (typeof Blob !== "undefined" && body instanceof Blob) {
+    return { body: new Uint8Array(await body.arrayBuffer()), headers };
+  }
+  if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream) {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value instanceof Uint8Array ? value : new TextEncoder().encode(String(value));
+      chunks.push(chunk);
+      total += chunk.byteLength;
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return { body: merged, headers };
+  }
+  if (typeof body === "object" && Symbol.asyncIterator in body) {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for await (const part of body as AsyncIterable<unknown>) {
+      const chunk =
+        part instanceof Uint8Array
+          ? part
+          : typeof part === "string"
+            ? Buffer.from(part, "utf8")
+            : Buffer.from(String(part), "utf8");
+      chunks.push(chunk);
+      total += chunk.byteLength;
+    }
+    return { body: Buffer.concat(chunks, total), headers };
+  }
+  const req = new Request("http://localhost", { method: "POST", body });
+  return { body: new Uint8Array(await req.arrayBuffer()), headers };
+}
+
+/**
+ * Build a `fetch`-compatible transport that re-validates DNS (blocking metadata/private/loopback
+ * as requested), pins TCP/TLS directly to the validated IP (defeating DNS rebinding), and refuses
+ * all 3xx redirects (`redirect: "error"`). When an outbound HTTP proxy is configured in the host
+ * environment, routes through global `fetch` while still enforcing DNS validation + `redirect: "error"`.
+ */
+export function createPinnedEndpointFetch(options: {
+  allowedOriginUrl?: string;
+  requireHttps?: boolean;
+  blockPrivateAndLoopback?: boolean;
+  lookupImpl?: LlmDnsLookup;
+}): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const targetUrl =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (options.allowedOriginUrl && !sameLlmOrigin(targetUrl, options.allowedOriginUrl)) {
+      throw new TypeError("Target URL origin does not match allowed endpoint origin");
+    }
+    const check = await resolveAndValidateLlmEndpoint(targetUrl, {
+      ...(options.requireHttps ? { requireHttps: true } : {}),
+      ...(options.blockPrivateAndLoopback ? { blockPrivateAndLoopback: true } : {}),
+      ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+    });
+    if (!check.ok) {
+      throw new TypeError(check.error);
+    }
+
+    if (hasOutboundHttpProxyEnv() && !getLlmPinnedFetchForTests()) {
+      const res = await fetch(targetUrl, { ...(init ?? {}), redirect: "error" });
+      if (res.status >= 300 && res.status < 400) {
+        throw new TypeError("Redirect disallowed (redirect: error)");
+      }
+      return res;
+    }
+
+    const baseHeaders = normalizeRequestHeaders(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined),
+    );
+    const { body, headers } = await serializeFetchBodyAndHeaders(init?.body, baseHeaders);
+    const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+    const res = await fetchPinnedLlmEndpoint(targetUrl, check.pinned, {
+      method,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      ...(init?.signal ? { signal: init.signal } : {}),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      throw new TypeError("Redirect disallowed (redirect: error)");
+    }
+    return res;
+  }) as typeof fetch;
+}
+
+/**
+ * Validate a Telegram custom `apiRoot` with strict HTTPS + DNS resolution blocking
+ * loopback/private/metadata/link-local IPs, and return a DNS-pinned, redirect-free `fetchImpl`.
+ */
+export async function resolveSafeTelegramApiRoot(rawRoot: string | null | undefined): Promise<
+  | { ok: true; apiRoot: string | undefined; fetchImpl: typeof fetch | undefined }
+  | { ok: false; error: string }
+> {
+  const trimmed = (rawRoot ?? "").trim();
+  if (!trimmed) {
+    return { ok: true, apiRoot: undefined, fetchImpl: undefined };
+  }
+  const checked = await resolveAndValidateLlmEndpoint(trimmed, {
+    requireHttps: true,
+    blockPrivateAndLoopback: true,
+  });
+  if (!checked.ok) {
+    return { ok: false, error: `反代地址无效：${checked.error}` };
+  }
+  const normalizedApiRoot = normalizeTelegramApiRoot(checked.url);
+  if (!normalizedApiRoot) {
+    return { ok: false, error: "反代地址格式无效，请填写完整的 https:// 地址" };
+  }
+  const fetchImpl = createPinnedEndpointFetch({
+    allowedOriginUrl: normalizedApiRoot,
+    requireHttps: true,
+    blockPrivateAndLoopback: true,
+  });
+  return { ok: true, apiRoot: normalizedApiRoot, fetchImpl };
 }
 
 const FREE_PRESET_ORIGIN = normalizeHostKey(FREE_LLM_PRESET.baseURL);

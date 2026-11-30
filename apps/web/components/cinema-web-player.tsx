@@ -81,6 +81,7 @@ export interface CinemaWebPlayerProps {
   episodeNumber: number;
   startSeconds: number;
   subtitles: MediaSheetSubtitle[];
+  preferredSubSelection?: { id: string; seq: number } | null | undefined;
   isDemo: boolean;
   desktopMpvReady: boolean;
   nextEpisode?: CinemaWebPlayerNextEpisode | null | undefined;
@@ -170,6 +171,7 @@ export function CinemaWebPlayer({
   episodeNumber,
   startSeconds,
   subtitles,
+  preferredSubSelection,
   isDemo,
   desktopMpvReady,
   nextEpisode,
@@ -337,6 +339,17 @@ export function CinemaWebPlayer({
       setSubOffsetSec(loadSubOffsetForId(fallback));
     }
   }, [playableSubs, selectedSubId, defaultSubId]);
+
+  // Honor explicit subtitle switch requests initiated from the parent detail sheet
+  const lastAppliedSubSelectionSeqRef = useRef<number>(0);
+  useEffect(() => {
+    if (!preferredSubSelection || preferredSubSelection.seq <= lastAppliedSubSelectionSeqRef.current) return;
+    if (!playableSubs.some((s) => s.id === preferredSubSelection.id)) return;
+    lastAppliedSubSelectionSeqRef.current = preferredSubSelection.seq;
+    setSelectedSubId(preferredSubSelection.id);
+    setSubOffsetSec(loadSubOffsetForId(preferredSubSelection.id));
+    updatePrefs({ disabled: false });
+  }, [preferredSubSelection, playableSubs, updatePrefs]);
 
   const getLiveSeconds = useCallback(() => {
     const v = videoRef.current;
@@ -822,6 +835,7 @@ export function CinemaWebPlayer({
   return (
     <div
       ref={fullscreenShellRef}
+      data-testid="cinema-web-player"
       className={`mb-6 overflow-hidden rounded-[16px] border border-[var(--m2-rule)] bg-black ${cueSizeClass}`}
       onMouseMove={bumpControls}
       onKeyDown={handleKeyDown}
@@ -952,6 +966,29 @@ export function CinemaWebPlayer({
                   kind: "codec",
                   message: "当前浏览器不支持此视频封装或编码（如 MKV / 杜比视界 / 高码率无损音轨），请切换桌面硬解或外部播放器。",
                 });
+                // Probe stream status so 401 token expiry or 403 LAN-only proxy denial is reported honestly
+                // instead of being mislabeled as a codec incompatibility.
+                if (!isDemo && url) {
+                  void fetch(url, {
+                    method: "HEAD",
+                    cache: "no-store",
+                    redirect: "manual",
+                  })
+                    .then((res) => {
+                      if (res.status === 401) {
+                        setErrorBanner({
+                          kind: "network",
+                          message: "播放凭证已过期，请关闭后重新点击播放获取新链接。",
+                        });
+                      } else if (res.status === 403) {
+                        setErrorBanner({
+                          kind: "network",
+                          message: "当前网盘仅支持在家庭局域网内播放，外网环境暂不可代理串流。",
+                        });
+                      }
+                    })
+                    .catch(() => undefined);
+                }
               }
             }}
           >
@@ -1036,7 +1073,7 @@ export function CinemaWebPlayer({
                         className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] px-2.5 py-2 text-left hover:bg-[var(--m2-paper-1)]"
                       >
                         <MonitorPlay size={13} className="text-[var(--m2-accent-text)]" />
-                        巡影桌面硬解
+                        巡影桌面硬解（续播）
                       </button>
                     ) : null}
                     <button
@@ -1045,7 +1082,7 @@ export function CinemaWebPlayer({
                       className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] px-2.5 py-2 text-left hover:bg-[var(--m2-paper-1)]"
                     >
                       <ExternalLink size={13} />
-                      在 IINA 中续播
+                      用 IINA 打开
                     </button>
                     <button
                       type="button"
@@ -1053,7 +1090,7 @@ export function CinemaWebPlayer({
                       className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] px-2.5 py-2 text-left hover:bg-[var(--m2-paper-1)]"
                     >
                       <ExternalLink size={13} />
-                      在 Infuse 中续播
+                      用 Infuse 打开
                     </button>
                     <button
                       type="button"
@@ -1061,7 +1098,7 @@ export function CinemaWebPlayer({
                       className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] px-2.5 py-2 text-left hover:bg-[var(--m2-paper-1)]"
                     >
                       <ExternalLink size={13} />
-                      PotPlayer (Win)
+                      用 PotPlayer 打开 (Win)
                     </button>
                     <div className="my-1 h-px bg-[var(--m2-rule-subtle)]" />
                     <button

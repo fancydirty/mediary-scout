@@ -293,7 +293,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
 
           {data.external.length > 0 ? (
             <div className="mb-1">
-              <div className="flex items-center justify-between px-3 py-2 text-[11px] font-semibold text-[var(--m2-ink-3)]">
+              <div className="flex flex-wrap items-center justify-between gap-1 px-3 py-2 text-[11px] font-semibold text-[var(--m2-ink-3)]">
                 <span>全网影视 · 不经过对话直接获取</span>
                 {data.interpretedQuery ? (
                   <span className="font-normal text-[var(--m2-ink-2)]">已按「{data.interpretedQuery}」匹配</span>
@@ -429,7 +429,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
           </div>
         </div>
 
-        <div className="flex items-center justify-between border-t border-[var(--m2-rule-subtle)] px-5 py-3 text-xs text-[var(--m2-ink-3)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--m2-rule-subtle)] px-4 py-3 text-xs text-[var(--m2-ink-3)] sm:px-5">
           <span>确定片名可直接一键获取，不经过对话</span>
           <span className="hidden sm:inline">↑ ↓ 移动 · 回车确认</span>
         </div>

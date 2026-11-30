@@ -5,6 +5,8 @@ import { useRouter } from "../lib/use-router";
 import { Check, LoaderCircle, Trash2 } from "lucide-react";
 import { saveJevConfigAction, clearJevConfigAction, setJevPrefilterEnabledAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { Button } from "./ui/button";
+import { Switch } from "./ui/switch";
 
 /**
  * Settings → AI 模型 的 Jev 候选预筛表单（字段 + 动作行；块头的状态胶囊由
@@ -103,23 +105,23 @@ export function JevPrefilterForm({
   };
 
   return (
-    <div className="push-form">
-      <div className="push-field">
-        <label className="push-label">Base URL（留空 = 沿用实例配置，即框内灰字）</label>
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-1.5">
+        <label className="m2-field-label !mb-0">Base URL（留空 = 沿用实例配置，即框内灰字）</label>
         <input
           type="text"
-          className="setting-control"
+          className="m2-input"
           value={baseUrl}
           onChange={(event) => setBaseUrl(event.target.value)}
           placeholder={inheritedBaseUrl}
           aria-label="Jev Base URL"
         />
       </div>
-      <div className="push-field">
-        <label className="push-label">Jev API Key</label>
+      <div className="flex flex-col gap-1.5">
+        <label className="m2-field-label !mb-0">Jev API Key</label>
         <input
           type="password"
-          className="setting-control"
+          className="m2-input"
           value={apiKey}
           onChange={(event) => setApiKey(event.target.value)}
           placeholder={hasKey ? "已设置(留空不改)" : "粘贴 Jev API Key"}
@@ -127,30 +129,29 @@ export function JevPrefilterForm({
           autoComplete="off"
         />
       </div>
-      <div className="service-actions">
-        <button type="button" className="primary-button" onClick={handleSave} disabled={isPending}>
-          {isPending ? <LoaderCircle size={14} className="spin" aria-hidden /> : <Check size={14} aria-hidden />}
+      <div className="flex flex-wrap items-center gap-2.5 pt-1">
+        <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={isPending}>
+          {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Check size={14} aria-hidden />}
           保存并测试
-        </button>
+        </Button>
         {hasKey ? (
-          <button type="button" className="secondary-button" onClick={handleClear} disabled={isPending}>
+          <Button type="button" variant="secondary" size="sm" onClick={handleClear} disabled={isPending}>
             <Trash2 size={14} aria-hidden />
             清除
-          </button>
+          </Button>
         ) : null}
         {hasKey && isHealthy ? (
-          <label className="service-toggle">
-            <input
-              type="checkbox"
+          <div className="inline-flex items-center gap-2 rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3 py-1.5">
+            <Switch
               checked={enabled}
-              onChange={(event) => handleToggle(event.target.checked)}
+              onCheckedChange={(checked) => handleToggle(checked)}
               disabled={isPending}
               aria-label="启用 Jev 候选预筛"
             />
-            启用候选预筛
-          </label>
+            <span className="text-xs font-medium text-[var(--m2-ink)]">启用候选预筛</span>
+          </div>
         ) : null}
-        {result ? <span className="panel-note">{result}</span> : null}
+        {result ? <span className="text-xs text-[var(--m2-ink-2)]">{result}</span> : null}
       </div>
     </div>
   );

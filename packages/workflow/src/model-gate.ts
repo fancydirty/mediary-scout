@@ -15,6 +15,7 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import * as http from "node:http";
 import * as https from "node:https";
 import { isIP } from "node:net";
+import { isPrivateOrReservedIp, isTransparentProxyFakeIp } from "./safe-external-url.js";
 import {
   BUILTIN_FALLBACK_CATALOG,
   DEEPSEEK_OFFICIAL_BASE_URL,
@@ -24,10 +25,12 @@ import {
   MODEL_GATE_MIN_RELEASE_DATE,
   evaluateModelCapability,
   isAnthropicBaseUrl,
+  isModelGateBlocked,
   lookupModelInCatalog,
   normalizeLlmBaseUrl,
   type ModelCatalogItem,
   type ModelCatalogPayload,
+  type ModelGateDecision,
   type ModelGateVerdict,
 } from "./model-gate-shared.js";
 
@@ -40,9 +43,11 @@ export {
   MODEL_GATE_MIN_RELEASE_DATE,
   evaluateModelCapability,
   isAnthropicBaseUrl,
+  isModelGateBlocked,
   lookupModelInCatalog,
   type ModelCatalogItem,
   type ModelCatalogPayload,
+  type ModelGateDecision,
   type ModelGateVerdict,
 };
 
@@ -57,7 +62,7 @@ export interface FullDistilledModelCatalog {
   models: Record<string, ModelCatalogItem>;
   providerModels: Record<string, ModelCatalogItem[]>;
   updatedAt: string;
-  source?: "live" | "fallback";
+  source: "live" | "fallback";
 }
 
 export interface PinnedEndpointAddress {
@@ -159,6 +164,27 @@ export function isBlockedLlmEndpointIp(rawIp: string, options?: { allowProxyFake
   return false;
 }
 
+const BLOCKED_PRIVATE_HOST_EXACT = new Set([
+  "localhost",
+  "host.docker.internal",
+  "gateway.docker.internal",
+]);
+
+const BLOCKED_PRIVATE_HOST_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".localdomain",
+  ".internal",
+  ".lan",
+  ".home.arpa",
+  ".arpa",
+] as const;
+
+function isBlockedPrivateHostname(bareHost: string): boolean {
+  if (BLOCKED_PRIVATE_HOST_EXACT.has(bareHost)) return true;
+  return BLOCKED_PRIVATE_HOST_SUFFIXES.some((suffix) => bareHost.endsWith(suffix));
+}
+
 /**
  * Resolve and validate an LLM/channel endpoint hostname via DNS before any server-side request,
  * returning a pinned IP address so TCP/TLS connects strictly to the validated IP (defeating DNS rebinding).
@@ -167,6 +193,7 @@ export async function resolveAndValidateEndpointUrl(
   rawUrl: string,
   options?: {
     requireHttps?: boolean;
+    blockPrivateAndLoopback?: boolean;
     lookupImpl?: LlmDnsLookup;
   },
 ): Promise<
@@ -198,12 +225,18 @@ export async function resolveAndValidateEndpointUrl(
   if (isBlockedMetadataOrReflectorHost(bareHost)) {
     return { ok: false, error: "出于安全保护，禁止探测云元数据或保留网段地址", reason: "blocked_host" };
   }
+  if (options?.blockPrivateAndLoopback && isBlockedPrivateHostname(bareHost)) {
+    return { ok: false, error: "出于安全保护，禁止访问本地或内网私有地址", reason: "blocked_host" };
+  }
 
   const ipVer = isIP(bareHost);
   if (ipVer === 4 || ipVer === 6) {
     // Literal 198.18.x.x / metadata / link-local IPs are ALWAYS blocked (even under Fake-IP env).
     if (isBlockedLlmEndpointIp(bareHost, { allowProxyFakeIp: false })) {
       return { ok: false, error: "出于安全保护，禁止探测云元数据或保留网段地址", reason: "blocked_host" };
+    }
+    if (options?.blockPrivateAndLoopback && isPrivateOrReservedIp(bareHost)) {
+      return { ok: false, error: "出于安全保护，禁止访问本地或内网私有地址", reason: "blocked_host" };
     }
     return { ok: true, url: norm, parsed, pinned: { address: bareHost, family: ipVer } };
   }
@@ -226,7 +259,8 @@ export async function resolveAndValidateEndpointUrl(
     return { ok: false, error: `主机名 ${bareHost} 未解析到有效 IP`, reason: "dns_failed" };
   }
 
-  // Reject if ANY resolved IP points at a blocked metadata/link-local/unspecified address.
+  // Reject if ANY resolved IP points at a blocked metadata/link-local/unspecified address
+  // (and when `blockPrivateAndLoopback` is set, also reject loopback/RFC1918/ULA/CGNAT).
   // Permit 198.18.0.0/15 ONLY for non-blocked public FQDNs when MEDIARY_ALLOW_PROXY_FAKE_IP=1.
   const allowProxyFakeIp =
     isProxyFakeIpAllowedForLlm() &&
@@ -239,6 +273,13 @@ export async function resolveAndValidateEndpointUrl(
   for (const entry of addresses) {
     if (!entry?.address || isBlockedLlmEndpointIp(entry.address, { allowProxyFakeIp })) {
       return { ok: false, error: "出于安全保护，目标域名解析到了云元数据或保留网段地址", reason: "blocked_host" };
+    }
+    if (
+      options?.blockPrivateAndLoopback &&
+      isPrivateOrReservedIp(entry.address) &&
+      !(allowProxyFakeIp && isTransparentProxyFakeIp(entry.address))
+    ) {
+      return { ok: false, error: "出于安全保护，目标域名解析到了本地或内网私有地址", reason: "blocked_host" };
     }
   }
 
@@ -260,9 +301,9 @@ export async function fetchWithPinnedAddress(
   targetUrl: string,
   pinned: PinnedEndpointAddress,
   init: {
-    method: "GET" | "POST";
+    method: string;
     headers?: Record<string, string>;
-    body?: string;
+    body?: string | Uint8Array;
     signal?: AbortSignal;
     maxResponseBytes?: number;
   },
@@ -272,7 +313,9 @@ export async function fetchWithPinnedAddress(
   const maxBytes = init.maxResponseBytes ?? 4 * 1024 * 1024;
   const reqHeaders: Record<string, string> = { ...(init.headers ?? {}) };
   if (init.body !== undefined && !("Content-Length" in reqHeaders) && !("content-length" in reqHeaders)) {
-    reqHeaders["Content-Length"] = String(Buffer.byteLength(init.body, "utf8"));
+    const byteLength =
+      typeof init.body === "string" ? Buffer.byteLength(init.body, "utf8") : init.body.byteLength;
+    reqHeaders["Content-Length"] = String(byteLength);
   }
 
   return new Promise<Response>((resolve, reject) => {
@@ -303,6 +346,7 @@ export async function fetchWithPinnedAddress(
       path: `${url.pathname}${url.search}`,
       method: init.method,
       headers: reqHeaders,
+      agent: false,
       lookup: pinnedLookup as unknown as http.RequestOptions["lookup"],
       ...(isHttps ? { servername: url.hostname.replace(/^\[|\]$/g, "") } : {}),
     };
@@ -380,7 +424,11 @@ export async function fetchWithPinnedAddress(
     }
 
     if (init.body !== undefined) {
-      req.write(init.body, "utf8");
+      if (typeof init.body === "string") {
+        req.write(init.body, "utf8");
+      } else {
+        req.write(init.body);
+      }
     }
     req.end();
   });
@@ -389,6 +437,15 @@ export async function fetchWithPinnedAddress(
 function buildFallbackProviderModels(): Record<string, ModelCatalogItem[]> {
   const byProvider: Record<string, ModelCatalogItem[]> = {};
   for (const item of Object.values(BUILTIN_FALLBACK_CATALOG)) {
+    if (
+      item.status === "deprecated" ||
+      !item.toolCall ||
+      item.context < MODEL_GATE_MIN_CONTEXT ||
+      !item.releaseDate ||
+      item.releaseDate < MODEL_GATE_MIN_RELEASE_DATE
+    ) {
+      continue;
+    }
     const list = byProvider[item.provider] ?? (byProvider[item.provider] = []);
     list.push(item);
   }

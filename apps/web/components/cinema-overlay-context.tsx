@@ -5,6 +5,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 export interface MediaSheetTarget {
   tmdbId: number;
   mediaType?: "movie" | "tv" | "anime";
+  autoPlay?: boolean;
 }
 
 interface CinemaOverlayContextValue {
@@ -38,7 +39,7 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
 
   const openMediaSheet = useCallback((target: MediaSheetTarget) => {
     setSearchOpen(false);
-    setMediaTarget(target);
+    setMediaTarget({ ...target });
   }, []);
 
   const closeMediaSheet = useCallback(() => {

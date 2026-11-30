@@ -128,7 +128,18 @@ export function parseProactivePolicy(rawSetting: string | null | undefined): Pro
       break;
     }
   }
-  const suppressRoutine = /(?:毫无变化的例行巡检|无变化的例行巡检|没有变化的巡检|跳过无变化巡检)/i.test(markdown);
+  let suppressRoutine = false;
+  for (const rawLine of markdown.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/(?:毫无变化的例行巡检|无变化的例行巡检|没有变化的巡检|跳过无变化巡检|无更新的例行巡检)/i.test(line)) {
+      if (/(?:不要跳过|不跳过|不要屏蔽|保留|照常推送|仍需推送|don't\s+suppress|not\s+suppress)/i.test(line)) {
+        continue;
+      }
+      suppressRoutine = true;
+      break;
+    }
+  }
 
   // Extract explicit muted keywords from `## 绝不打扰我` section (skipping generic boilerplate lines)
   const mutedKeywords: string[] = [];
@@ -202,7 +213,10 @@ function isRoutineNoChangeDigest(notification: NotificationEvent): boolean {
   if (notification.kind !== "daily_digest") return false;
   const body = notification.body.trim();
   if (!body) return true;
-  return /无新增|暂无新增|均已是最新|没有新更新/.test(body) && !/本次新增|已入库|掉线|失败/.test(body);
+  return (
+    /(?:无更新|无新增|暂无新增|均已是最新|没有新更新)/.test(body) &&
+    !/(?:本次新增|—\s*新增|已入库|🎉\s*追完|掉线|失败)/.test(body)
+  );
 }
 
 /**

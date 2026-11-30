@@ -13,10 +13,14 @@ import {
   ingestAssrtSubtitlePackage,
   ingestUploadedSubtitlePayload,
   normalizeSubtitlePayload,
+  normalizeSubtitleScopeKey,
+  parseSubtitleDefaultsMap,
   readLocalSubtitleFile,
   resolveLocalSubtitleFilePath,
   resolveSubtitleTargetForFile,
   saveLocalSubtitleFile,
+  SUBTITLE_DEFAULTS_SETTING_PREFIX,
+  subtitleDefaultsSettingKey,
 } from "../src/index.js";
 
 const tmpDirs: string[] = [];
@@ -574,5 +578,24 @@ describe("local-subtitles — persistence, SHA-256 deduplication, assrt & upload
       storageKey: savedForDelete.subtitle.storageKey,
     });
     expect(stillThere?.toString("utf8")).toContain("Must survive DB failure");
+  });
+
+  it("canonicalizes subtitle default keys, scope keys, and persisted JSON maps safely", () => {
+    expect(SUBTITLE_DEFAULTS_SETTING_PREFIX).toBe("subtitle_defaults:");
+    expect(subtitleDefaultsSettingKey("movie", 157336)).toBe("subtitle_defaults:movie:157336");
+    expect(subtitleDefaultsSettingKey("tv", 1399)).toBe("subtitle_defaults:tv:1399");
+
+    expect(normalizeSubtitleScopeKey(1, "S01E01")).toBe("1:E01");
+    expect(normalizeSubtitleScopeKey(1, "e1")).toBe("1:E01");
+    expect(normalizeSubtitleScopeKey(0, "MOVIE")).toBe("0:MOVIE");
+
+    expect(parseSubtitleDefaultsMap(null)).toEqual({});
+    expect(parseSubtitleDefaultsMap("not json")).toEqual({});
+    expect(parseSubtitleDefaultsMap('["array"]')).toEqual({});
+    expect(
+      parseSubtitleDefaultsMap(
+        JSON.stringify({ "0:MOVIE": " lsub_abc ", "1:E01": 123, "": "lsub_bad", "2:E03": "" }),
+      ),
+    ).toEqual({ "0:MOVIE": "lsub_abc" });
   });
 });

@@ -28,7 +28,6 @@ import {
   Plus,
   RotateCcw,
   ShieldCheck,
-  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
@@ -119,6 +118,11 @@ export function SpacesClient({
   const [tuneInput, setTuneInput] = useState("");
   const [tuning, setTuning] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<{ slug: string; title: string } | null>(null);
+  const [deletingCustom, setDeletingCustom] = useState(false);
+  const lastFingerprintRef = useRef<string>(data.stateFingerprint);
+  const syncInFlightRef = useRef(false);
+  const lastSyncAtRef = useRef(0);
 
   useEffect(() => {
     setPlayedKeys(data.playedKeys);
@@ -128,6 +132,7 @@ export function SpacesClient({
       health: data.healthSpace,
     });
     setCustomSpaces(data.customSpaces);
+    lastFingerprintRef.current = data.stateFingerprint;
   }, [data]);
 
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -145,6 +150,64 @@ export function SpacesClient({
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
     };
   }, [router]);
+
+  // Lightweight live sync: check server state fingerprint on tab return (`visibilitychange` / `focus`)
+  // and every 20s while focused; refresh ONLY when Emby progress / drive health / notices / spaces changed!
+  useEffect(() => {
+    if (data.isDemo) return;
+    let disposed = false;
+
+    const checkLiveSync = async (force = false) => {
+      if (disposed || syncInFlightRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (!force && now - lastSyncAtRef.current < 3_000) return;
+      syncInFlightRef.current = true;
+      lastSyncAtRef.current = now;
+      try {
+        const qs = storageId ? `?w=${encodeURIComponent(storageId)}` : "";
+        const res = await fetch(`/api/muse/spaces${qs}`, { cache: "no-store" });
+        if (!res.ok || disposed) return;
+        const json = (await res.json().catch(() => null)) as {
+          stateFingerprint?: string;
+        } | null;
+        const nextFp = json?.stateFingerprint;
+        if (nextFp && nextFp !== lastFingerprintRef.current) {
+          lastFingerprintRef.current = nextFp;
+          router.refresh();
+          refreshActivity();
+        }
+      } catch {
+        // Ignore transient offline errors during background sync
+      } finally {
+        syncInFlightRef.current = false;
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void checkLiveSync(true);
+      }
+    };
+    const onFocus = () => {
+      void checkLiveSync(false);
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onFocus);
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible" && document.hasFocus()) {
+        void checkLiveSync(false);
+      }
+    }, 20_000);
+
+    return () => {
+      disposed = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onFocus);
+      clearInterval(interval);
+    };
+  }, [data.isDemo, refreshActivity, router, storageId]);
 
   const allTabs: SpaceTabDocumentView[] = useMemo(
     () => [
@@ -234,13 +297,20 @@ export function SpacesClient({
       if (ctrl.signal.aborted) return;
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        unchanged?: boolean;
         doc?: SpaceDocumentV2;
         source?: string;
+        message?: string;
         error?: string;
       };
       if (ctrl.signal.aborted) return;
       if (!res.ok || !json.doc) {
         showToast(json.error ?? "改写空间失败，请稍后重试");
+        return;
+      }
+
+      if (json.source === "unchanged" || json.unchanged) {
+        showToast(json.message ?? "未能识别有效调整条件，已保留当前空间");
         return;
       }
 
@@ -363,10 +433,13 @@ export function SpacesClient({
   );
 
   const handleDeleteCustom = async (slug: string, title: string) => {
+    if (deletingCustom) return;
     if (data.isDemo) {
+      setDeleteConfirmTarget(null);
       showToast("演示站只读");
       return;
     }
+    setDeletingCustom(true);
     try {
       const res = await fetch(`/api/muse/spaces?slug=${encodeURIComponent(slug)}`, {
         method: "DELETE",
@@ -375,11 +448,14 @@ export function SpacesClient({
         showToast("删除空间失败");
         return;
       }
+      setDeleteConfirmTarget(null);
       setCustomSpaces((prev) => prev.filter((s) => s.slug !== slug));
       selectTab("tonight");
       showToast(`已删除空间「${title}」`);
     } catch {
       showToast("删除空间失败，请检查网络");
+    } finally {
+      setDeletingCustom(false);
     }
   };
 
@@ -409,18 +485,18 @@ export function SpacesClient({
           selectTab(next);
         }
       }}
-      className="m2-container flex flex-col gap-6 pt-5 pb-16"
+      className="m2-container flex flex-col gap-4 pt-4 pb-16"
     >
-      {/* Calm Space Header Bar: Mobile `空间 ⌄` Dropdown / Desktop Tabs + Gallery + Brief + Split View */}
-      <div className="flex items-center justify-between gap-2.5 border-b border-[var(--m2-rule-subtle)] pb-3.5">
+      {/* Calm Space Header Bar: Mobile `空间 ⌄` Dropdown / Desktop Tabs + Quiet Right Actions */}
+      <div className="flex items-center justify-between gap-2.5 border-b border-[var(--m2-rule-subtle)] pb-3">
         {/* Mobile Space Dropdown Switcher (single-row, zero wrapping) */}
-        <div className="flex min-w-0 items-center gap-2 sm:hidden">
+        <div className="flex min-w-0 flex-1 items-center gap-2 sm:hidden">
           <Popover.Root open={mobileSwitcherOpen} onOpenChange={setMobileSwitcherOpen}>
             <Popover.Trigger asChild>
               <button
                 type="button"
                 aria-label="切换空间"
-                className="inline-flex h-9 max-w-[200px] cursor-pointer items-center gap-1.5 rounded-full bg-[var(--m2-paper-2)] px-3.5 text-sm font-semibold text-[var(--m2-ink)]"
+                className="inline-flex h-9 max-w-full cursor-pointer items-center gap-1.5 rounded-full bg-[var(--m2-paper-2)] px-3.5 text-sm font-semibold text-[var(--m2-ink)]"
               >
                 {viewMode === "gallery" ? (
                   <Grid2x2 size={14} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
@@ -530,27 +606,45 @@ export function SpacesClient({
           </TabsList>
         </div>
 
-        {/* Right Action Cluster: Top-Level Brief Pill + Split View (`并排问影伴`) + New Space */}
+        {/* Right Action Cluster: Quiet Rewrite + Optional Reset + Split Muse + New Space */}
         <div className="flex shrink-0 items-center gap-1.5">
           {viewMode === "space" ? (
             <>
               <button
                 type="button"
                 onClick={() => setBriefModalOpen(true)}
-                aria-label="编辑空间选片指令"
-                title="编辑空间选片指令"
-                className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--m2-paper-1)] px-3 text-xs font-medium text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+                aria-label="改写空间选片规则"
+                title="一句话改写当前空间的选片规则或版式"
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--m2-paper-1)] px-3 text-xs font-medium text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
               >
-                <SlidersHorizontal size={13} aria-hidden="true" />
-                <span className="hidden md:inline">编辑指令</span>
+                <Sparkles size={13} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
+                <span className="hidden md:inline">改写规则</span>
               </button>
+
+              {!isCustomActive && activeSpace.customized ? (
+                <button
+                  type="button"
+                  disabled={resetting || tuning}
+                  onClick={() => void handleReset()}
+                  aria-label="恢复默认预设"
+                  title="恢复该内置空间的出厂默认预设"
+                  className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full bg-[var(--m2-paper-1)] px-2.5 text-xs font-medium text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)] disabled:opacity-50"
+                >
+                  {resetting ? (
+                    <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RotateCcw size={12} aria-hidden="true" />
+                  )}
+                  <span className="hidden lg:inline">恢复默认</span>
+                </button>
+              ) : null}
 
               <button
                 type="button"
                 onClick={() => setSplitMuseOpen((v) => !v)}
                 aria-pressed={splitMuseOpen}
                 aria-label="并排问影伴"
-                className={`inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
+                className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
                   splitMuseOpen
                     ? "bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
                     : "bg-[var(--m2-paper-1)] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
@@ -567,8 +661,10 @@ export function SpacesClient({
               type="button"
               aria-label="删除自定义空间"
               title="删除自定义空间"
-              onClick={() => void handleDeleteCustom(activeSpace.slug, activeSpace.title)}
-              className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-1)] text-[var(--m2-ink-3)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-danger)]"
+              onClick={() =>
+                setDeleteConfirmTarget({ slug: activeSpace.slug, title: activeSpace.title })
+              }
+              className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-1)] text-[var(--m2-ink-3)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-danger)]"
             >
               <Trash2 size={13} aria-hidden="true" />
             </button>
@@ -576,10 +672,10 @@ export function SpacesClient({
 
           <Link
             href={newSpaceHref}
-            className="hidden h-9 items-center gap-1.5 rounded-full bg-[var(--m2-cta-bg)] px-3.5 text-xs font-semibold text-[var(--m2-cta-ink)] transition-colors hover:bg-[var(--m2-cta-hover)] sm:inline-flex"
+            className="hidden h-8 items-center gap-1 rounded-full bg-[var(--m2-cta-bg)] px-3 text-xs font-semibold text-[var(--m2-cta-ink)] transition-colors hover:bg-[var(--m2-cta-hover)] sm:inline-flex"
           >
             <Plus size={13} aria-hidden="true" />
-            新建空间
+            新建
           </Link>
         </div>
       </div>
@@ -721,22 +817,7 @@ export function SpacesClient({
         <TabsContent key={tab.slug} value={tab.slug} className="m-0">
           {tab.slug === activeSpace.slug ? (
             <div className={`grid grid-cols-1 gap-6 ${splitMuseOpen ? "lg:grid-cols-[minmax(0,1fr)_370px]" : ""}`}>
-              <div className="min-w-0 flex flex-col gap-5">
-                {/* Compact Top-Mounted Brief Pill (visible at top of Space, NOT buried at page bottom!) */}
-                <button
-                  type="button"
-                  onClick={() => setBriefModalOpen(true)}
-                  className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-full bg-[var(--m2-paper-1)] px-4 py-2.5 text-left text-xs text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
-                >
-                  <span className="inline-flex min-w-0 items-center gap-2 truncate">
-                    <Sparkles size={13} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
-                    <span className="truncate">
-                      {activeSpace.doc.query.note || `一句话改写「${activeSpace.title}」的选片规则或版式…`}
-                    </span>
-                  </span>
-                  <span className="shrink-0 font-medium text-[var(--m2-accent-text)]">改写指令</span>
-                </button>
-
+              <div className="min-w-0 flex flex-col gap-4">
                 <JsonRenderSpace
                   slug={activeSpace.slug}
                   doc={activeSpace.doc}
@@ -749,6 +830,7 @@ export function SpacesClient({
                   partialTitles={data.partialTitles}
                   reservedMovies={data.reservedMovies}
                   scheduleDays={data.scheduleDays}
+                  scheduleSettings={data.scheduleSettings}
                   drives={data.drives}
                   actionableNotices={data.actionableNotices}
                   recentNotices={data.recentNotices}
@@ -837,7 +919,7 @@ export function SpacesClient({
 
       {/* Top-Level "编辑空间选片指令" Modal */}
       <Dialog open={briefModalOpen} onOpenChange={setBriefModalOpen}>
-        <DialogContent className="w-[min(520px,calc(100vw-24px))] rounded-[24px] p-6 max-md:w-full">
+        <DialogContent className="w-[min(520px,calc(100vw-24px))] rounded-[24px] p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] max-md:w-full">
           <div className="flex items-start justify-between gap-3">
             <div>
               <DialogTitle className="text-base font-semibold text-[var(--m2-ink)]">
@@ -923,6 +1005,47 @@ export function SpacesClient({
           </form>
         </DialogContent>
       </Dialog>
+      {/* Double-Confirmation Dialog before deleting a custom Space */}
+      <Dialog
+        open={Boolean(deleteConfirmTarget)}
+        onOpenChange={(open) => {
+          if (!open && !deletingCustom) setDeleteConfirmTarget(null);
+        }}
+      >
+        <DialogContent className="w-[min(420px,calc(100vw-24px))] rounded-[24px] p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] max-md:w-full">
+          <DialogTitle className="text-base font-semibold text-[var(--m2-ink)]">
+            确认删除空间「{deleteConfirmTarget?.title ?? ""}」？
+          </DialogTitle>
+          <DialogDescription className="mt-2 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+            删除后仅移除这个自定义空间的筛选规则与版式配置，不会删除你片库里的任何影片、观看进度或网盘文件。
+          </DialogDescription>
+          <div className="mt-5 flex items-center justify-end gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={deletingCustom}
+              onClick={() => setDeleteConfirmTarget(null)}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              disabled={deletingCustom || !deleteConfirmTarget}
+              onClick={() => {
+                if (deleteConfirmTarget) {
+                  void handleDeleteCustom(deleteConfirmTarget.slug, deleteConfirmTarget.title);
+                }
+              }}
+            >
+              {deletingCustom ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : null}
+              确认删除
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </Tabs>
     </MotionConfig>
   );
@@ -973,6 +1096,7 @@ function SplitSpaceMusePanel({
   const [draft, setDraft] = useState("");
   const [buildingProposalIds, setBuildingProposalIds] = useState<Record<string, "building" | "ready">>({});
   const scrollListRef = useRef<HTMLDivElement | null>(null);
+  const pendingClientToolOutputIdsRef = useRef<Set<string>>(new Set());
   const storageIdRef = useRef(storageId);
   storageIdRef.current = storageId;
   const isDemoRef = useRef(isDemo);
@@ -1001,12 +1125,21 @@ function SplitSpaceMusePanel({
           const last = outgoing[outgoing.length - 1];
           if (last?.role === "assistant") {
             const approvals: Array<{ id: string; approved: boolean; reason?: string }> = [];
+            const toolOutputs: Array<{
+              toolCallId: string;
+              toolName: "askUserChoice";
+              output: Record<string, unknown>;
+            }> = [];
             for (const part of last.parts) {
               const p = part as {
                 type?: string;
+                toolCallId?: string;
+                toolName?: string;
                 state?: string;
+                output?: Record<string, unknown>;
                 approval?: { id?: string; approved?: boolean; reason?: string };
               };
+              const name = p.toolName ?? (typeof p.type === "string" ? p.type.replace(/^tool-/, "") : "");
               if (
                 typeof p.type === "string" &&
                 p.type.startsWith("tool-") &&
@@ -1019,10 +1152,31 @@ function SplitSpaceMusePanel({
                   approved: p.approval.approved,
                   ...(p.approval.reason ? { reason: p.approval.reason } : {}),
                 });
+              } else if (
+                name === "askUserChoice" &&
+                p.state === "output-available" &&
+                typeof p.toolCallId === "string" &&
+                pendingClientToolOutputIdsRef.current.has(p.toolCallId) &&
+                p.output &&
+                typeof p.output === "object"
+              ) {
+                toolOutputs.push({
+                  toolCallId: p.toolCallId,
+                  toolName: "askUserChoice",
+                  output: p.output,
+                });
               }
             }
-            if (approvals.length > 0) {
-              return { body: { ...base, mode: "approval", messageId: last.id, approvals } };
+            if (approvals.length > 0 || toolOutputs.length > 0) {
+              return {
+                body: {
+                  ...base,
+                  mode: approvals.length > 0 ? "approval" : "tool_output",
+                  messageId: last.id,
+                  ...(approvals.length > 0 ? { approvals } : {}),
+                  ...(toolOutputs.length > 0 ? { toolOutputs } : {}),
+                },
+              };
             }
           }
           if (last?.role === "user") return { body: { ...base, mode: "message", message: last } };
@@ -1032,12 +1186,50 @@ function SplitSpaceMusePanel({
     [],
   );
 
-  const { messages, sendMessage, addToolApprovalResponse, stop, status, error } = useChat({
+  const { messages, sendMessage, addToolApprovalResponse, addToolOutput, stop, status, error } = useChat({
     id: `space-split:${storageId ?? "default"}:${spaceSlug}`,
     generateId: generateSplitUserMsgId,
     transport,
-    sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
+    sendAutomaticallyWhen: ({ messages: currentMessages }) => {
+      const last = currentMessages[currentMessages.length - 1];
+      if (!last || last.role !== "assistant") return false;
+      const lastStepStartIndex = last.parts.reduce(
+        (lastIdx, part, idx) => (part.type === "step-start" ? idx : lastIdx),
+        -1,
+      );
+      const stepParts = last.parts.slice(lastStepStartIndex + 1);
+      const askParts = stepParts.filter((part) => {
+        const p = part as { type?: string; toolName?: string };
+        return p.type === "tool-askUserChoice" || (p.type === "dynamic-tool" && p.toolName === "askUserChoice");
+      });
+      const hasPendingAsk = askParts.some((part) => {
+        const p = part as { state?: string };
+        return p.state !== "output-available" && p.state !== "output-error";
+      });
+      const hasPendingApproval = stepParts.some((part) => {
+        const p = part as { type?: string; state?: string };
+        return (
+          typeof p.type === "string" &&
+          (p.type.startsWith("tool-") || p.type === "dynamic-tool") &&
+          p.state === "approval-requested"
+        );
+      });
+      if (hasPendingAsk || hasPendingApproval) return false;
+      if (lastAssistantMessageIsCompleteWithApprovalResponses({ messages: currentMessages })) {
+        return true;
+      }
+      if (pendingClientToolOutputIdsRef.current.size === 0 || askParts.length === 0) return false;
+      return askParts.some((part) => {
+        const p = part as { toolCallId?: string; state?: string };
+        return (
+          p.state === "output-available" &&
+          typeof p.toolCallId === "string" &&
+          pendingClientToolOutputIdsRef.current.has(p.toolCallId)
+        );
+      });
+    },
     onFinish: () => {
+      pendingClientToolOutputIdsRef.current.clear();
       onRefresh();
     },
   });
@@ -1082,19 +1274,29 @@ function SplitSpaceMusePanel({
         });
         const json = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
+          unchanged?: boolean;
+          source?: string;
           slug?: string;
           title?: string;
           doc?: SpaceDocumentV2;
+          message?: string;
           error?: string;
         };
         const createdSlug = (json.slug || proposal.slug || "").trim();
-        if (!res.ok || !json.ok || !createdSlug || (!isDemo && !json.doc)) {
+        if (
+          !res.ok ||
+          !json.ok ||
+          json.unchanged ||
+          json.source === "unchanged" ||
+          !createdSlug ||
+          (!isDemo && !json.doc)
+        ) {
           setBuildingProposalIds((prev) => {
             const copy = { ...prev };
             delete copy[cardId];
             return copy;
           });
-          showToast(json.error ?? "生成空间失败，响应不完整，请稍后重试");
+          showToast(json.error ?? json.message ?? "未能识别该空间规则，未创建新空间，请调整描述后重试");
           return;
         }
         setBuildingProposalIds((prev) => ({ ...prev, [cardId]: "ready" }));
@@ -1232,10 +1434,24 @@ function SplitSpaceMusePanel({
                 outputMessage?: string;
               }> = [];
               const choiceItems: MuseChoiceCardPayload["choices"] = [];
+              const userChoicePrompts: Array<{
+                toolCallId: string;
+                state: string;
+                question: string;
+                options: Array<{
+                  id: string;
+                  label: string;
+                  description?: string;
+                  tmdbId?: number;
+                  mediaType?: "movie" | "tv" | "anime";
+                }>;
+                selectedId?: string;
+              }> = [];
               const spaceBadges: Array<{
                 id: string;
                 title: string;
-                kind: "proposed" | "updated";
+                kind: "proposed" | "updated" | "blocked";
+                detail?: string;
                 proposal?: MuseSpaceProposalPayload;
               }> = [];
               for (const part of m.parts) {
@@ -1274,14 +1490,71 @@ function SplitSpaceMusePanel({
                     ...(outputOk !== undefined ? { outputOk } : {}),
                     ...(outputMessage ? { outputMessage } : {}),
                   });
+                } else if (name === "askUserChoice") {
+                  const q = typeof tp.input?.question === "string" ? tp.input.question : "";
+                  const opts = Array.isArray(tp.input?.options)
+                    ? (tp.input.options as Array<{
+                        id?: string;
+                        label?: string;
+                        description?: string;
+                        tmdbId?: number;
+                        mediaType?: "movie" | "tv" | "anime";
+                      }>).filter((o): o is { id: string; label: string; description?: string; tmdbId?: number; mediaType?: "movie" | "tv" | "anime" } => Boolean(o?.id && o?.label))
+                    : [];
+                  if (q && opts.length > 0 && tp.toolCallId) {
+                    const selectedId =
+                      tp.state === "output-available" && typeof tp.output?.selectedId === "string"
+                        ? tp.output.selectedId
+                        : undefined;
+                    userChoicePrompts.push({
+                      toolCallId: tp.toolCallId,
+                      state: tp.state ?? "",
+                      question: q,
+                      options: opts,
+                      ...(selectedId ? { selectedId } : {}),
+                    });
+                  }
                 } else if (name === "presentMediaChoices") {
                   const cand = (tp.output ?? tp.input) as Partial<MuseChoiceCardPayload> | undefined;
                   if (Array.isArray(cand?.choices)) {
                     choiceItems.push(...cand.choices.slice(0, 4));
                   }
                 } else if (name === "upsertSpace" && tp.state === "output-available") {
-                  const t = typeof tp.output?.title === "string" ? tp.output.title : spaceTitle;
-                  spaceBadges.push({ id: cid, title: t, kind: "updated" });
+                  if (
+                    tp.output?.ok !== false &&
+                    tp.output?.blocked !== true &&
+                    tp.output?.conflict !== true
+                  ) {
+                    const t = typeof tp.output?.title === "string" ? tp.output.title : spaceTitle;
+                    spaceBadges.push({ id: cid, title: t, kind: "updated" });
+                  } else {
+                    const reason =
+                      (typeof tp.output?.reason === "string" && tp.output.reason) ||
+                      (typeof tp.output?.error === "string" && tp.output.error) ||
+                      (typeof tp.output?.note === "string" && tp.output.note) ||
+                      "空间更新未生效";
+                    spaceBadges.push({
+                      id: cid,
+                      title: tp.output?.conflict === true ? "空间重名保护已拦截" : "空间更新被安全策略拦截",
+                      kind: "blocked",
+                      detail: reason,
+                    });
+                  }
+                } else if (
+                  (name === "updateMuseProfile" ||
+                    name === "saveUserMemory" ||
+                    name === "deleteUserMemory") &&
+                  tp.state === "output-available" &&
+                  (tp.output?.ok === false || tp.output?.blocked === true)
+                ) {
+                  const reason =
+                    (typeof tp.output?.reason === "string" && tp.output.reason) || "写操作被安全策略拦截";
+                  spaceBadges.push({
+                    id: cid,
+                    title: "档案/记忆写入未生效",
+                    kind: "blocked",
+                    detail: reason,
+                  });
                 } else if (name === "proposeSpace" && tp.state === "output-available") {
                   const rawProp = (tp.output ?? tp.input) as Partial<MuseSpaceProposalPayload> | undefined;
                   const t = typeof rawProp?.title === "string" ? rawProp.title : "专属空间";
@@ -1308,10 +1581,17 @@ function SplitSpaceMusePanel({
                 }
               }
 
-              if (!text && approvalItems.length === 0 && choiceItems.length === 0 && spaceBadges.length === 0) {
+              if (
+                !text &&
+                approvalItems.length === 0 &&
+                choiceItems.length === 0 &&
+                userChoicePrompts.length === 0 &&
+                spaceBadges.length === 0
+              ) {
                 return null;
               }
               const isStreamingThis = busy && msgIdx === messages.length - 1;
+              const isHistoricalMsg = messages.slice(msgIdx + 1).some((later) => later.role === "user");
 
               return (
                 <div key={m.id} className="flex max-w-[95%] flex-col gap-2 self-start">
@@ -1320,6 +1600,58 @@ function SplitSpaceMusePanel({
                       <Streamdown mode={isStreamingThis ? "streaming" : "static"}>{text}</Streamdown>
                     </div>
                   ) : null}
+
+                  {userChoicePrompts.map((uc) => {
+                    const canPick = uc.state === "input-available" && !isHistoricalMsg && !busy;
+                    return (
+                      <div
+                        key={uc.toolCallId}
+                        className="flex flex-col gap-1.5 rounded-[14px] border border-[var(--m2-rule)] bg-[var(--m2-paper)] p-3 text-xs"
+                      >
+                        <div className="font-semibold text-[var(--m2-ink)]">{uc.question}</div>
+                        <div className="flex flex-col gap-1">
+                          {uc.options.map((opt) => {
+                            const picked = uc.selectedId === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                disabled={!canPick}
+                                onClick={() => {
+                                  pendingClientToolOutputIdsRef.current.add(uc.toolCallId);
+                                  void addToolOutput({
+                                    tool: "askUserChoice",
+                                    toolCallId: uc.toolCallId,
+                                    output: {
+                                      selectedId: opt.id,
+                                      selectedLabel: opt.label,
+                                      ...(opt.tmdbId ? { tmdbId: opt.tmdbId } : {}),
+                                      ...(opt.mediaType ? { mediaType: opt.mediaType } : {}),
+                                    },
+                                  });
+                                }}
+                                className={`flex items-center justify-between gap-2 rounded-[10px] border px-2.5 py-2 text-left transition-colors ${
+                                  picked
+                                    ? "border-[var(--m2-accent)] bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
+                                    : canPick
+                                      ? "cursor-pointer border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] text-[var(--m2-ink)] hover:border-[var(--m2-rule-strong)]"
+                                      : "border-transparent bg-[var(--m2-paper-1)]/60 text-[var(--m2-ink-3)]"
+                                }`}
+                              >
+                                <span className="min-w-0 flex-1">
+                                  <span className="block truncate font-medium">{opt.label}</span>
+                                  {opt.description ? (
+                                    <span className="block truncate text-[11px] opacity-80">{opt.description}</span>
+                                  ) : null}
+                                </span>
+                                {picked ? <Check size={12} className="shrink-0" aria-hidden="true" /> : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
 
                   {choiceItems.length > 0 ? (
                     <div className="flex flex-col gap-1.5">
@@ -1344,6 +1676,21 @@ function SplitSpaceMusePanel({
                   ) : null}
 
                   {spaceBadges.map((sb) => {
+                    if (sb.kind === "blocked") {
+                      return (
+                        <div
+                          key={sb.id}
+                          className="flex flex-col gap-0.5 rounded-[12px] border border-[var(--m2-warn)]/40 bg-[var(--m2-warn-soft)] px-3 py-2 text-xs text-[var(--m2-ink)]"
+                        >
+                          <span className="font-medium text-[var(--m2-warn)]">{sb.title}</span>
+                          {sb.detail ? (
+                            <span className="text-[11px] leading-relaxed text-[var(--m2-ink-2)]">
+                              {sb.detail}
+                            </span>
+                          ) : null}
+                        </div>
+                      );
+                    }
                     const buildState = buildingProposalIds[sb.id];
                     const badgeLabel = formatSpaceBadgeText(sb.kind, sb.title, buildState);
                     return (
@@ -1506,7 +1853,7 @@ function SplitSpaceMusePanel({
             type="submit"
             disabled={!draft.trim()}
             aria-label="发送给影伴"
-            className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] disabled:opacity-40"
+            className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] disabled:cursor-not-allowed disabled:border disabled:border-[var(--m2-rule)] disabled:bg-[var(--m2-paper-3)] disabled:text-[var(--m2-ink-2)] disabled:opacity-100"
           >
             <ArrowUp size={14} />
           </button>

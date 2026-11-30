@@ -1,22 +1,103 @@
+import { createHash } from "node:crypto";
 import {
   formatDriveSpaceSummary,
   getStorageBrand,
   isQueueClaimableKind,
   isRegisteredStorageProvider,
+  type ConnectedStorage,
+  type MuseSpaceRecord,
+  type NotificationEvent,
+  type PlaybackProgress,
+  type TrackedSeasonState,
 } from "@media-track/workflow";
-import { getCinemaLibraryData, type CinemaPosterEntry } from "../cinema-library";
 import {
+  computeHasSpaceAttention,
+  getCinemaLibraryData,
+  isSpaceAttentionNotice,
+  type CinemaPosterEntry,
+} from "../cinema-library";
+import {
+  getAccountScopedSettings,
   getCurrentAccountId,
+  getDailySweepTimes,
+  getPausedAutoChaseIds,
+  getQualityPreference,
+  getSelectionPreference,
   getWorkflowRepository,
 } from "../workflow-runtime";
 import { parseSpaceDocument, type SpaceDocumentV2 } from "./catalog";
 import {
   buildRealScheduleDays,
+  type SpaceQualityWatchMode,
   type SpaceScheduleDay,
   type SpaceScheduleEvent,
+  type SpaceScheduleSettings,
 } from "./schedule";
 
-export { buildRealScheduleDays, type SpaceScheduleDay, type SpaceScheduleEvent };
+export {
+  buildRealScheduleDays,
+  type SpaceQualityWatchMode,
+  type SpaceScheduleDay,
+  type SpaceScheduleEvent,
+  type SpaceScheduleSettings,
+};
+
+/**
+ * Deterministic lightweight state fingerprint shared verbatim between SSR (`getSpacesPageData`)
+ * and `GET /api/muse/spaces`. Changes whenever Emby playback progress, drive health, tracked
+ * episodes, recent notices, custom spaces, or schedule settings change — zero flicker when idle.
+ */
+export function computeSpacesLiveFingerprint(input: {
+  trackedStates: readonly TrackedSeasonState[];
+  progressRows: readonly PlaybackProgress[];
+  storages: readonly ConnectedStorage[];
+  notifications: readonly NotificationEvent[];
+  spaces: readonly MuseSpaceRecord[];
+  scheduleSettings: SpaceScheduleSettings;
+}): string {
+  const trackedSig = input.trackedStates
+    .map((s) => {
+      let obtained = 0;
+      for (const ep of s.episodes) {
+        if (ep.obtained) obtained += 1;
+      }
+      return `${s.title.type}:${s.title.tmdbId}:s${s.season.seasonNumber}:${s.season.status}:${obtained}/${s.episodes.length}`;
+    })
+    .sort()
+    .join("|");
+
+  const progressSig = input.progressRows
+    .map(
+      (p) =>
+        `${p.mediaType}:${p.tmdbId}:s${p.seasonNumber}e${p.episodeNumber}:${p.played ? 1 : 0}:${Math.floor(p.positionTicks / 10_000_000)}:${p.lastPlayedAt ?? ""}`,
+    )
+    .sort()
+    .join("|");
+
+  const drivesSig = input.storages
+    .map((d) => `${d.id}:${d.status}:${d.frozenReason ?? ""}`)
+    .sort()
+    .join("|");
+
+  const noticesSig = input.notifications
+    .filter((n) => n.kind !== "already_current")
+    .slice(0, 30)
+    .map((n) => `${n.id}:${n.kind}:${n.createdAt}`)
+    .join("|");
+
+  const spacesSig = input.spaces
+    .map((s) => `${s.slug}:${s.title}:${s.status}:${s.updatedAt}`)
+    .sort()
+    .join("|");
+
+  const pausedSig = [...(input.scheduleSettings.pausedChaseKeys ?? [])].sort().join(",");
+  const schedSig = `${input.scheduleSettings.qualityPreference}:${input.scheduleSettings.hasCustomSelectionPreference ? 1 : 0}:${input.scheduleSettings.dailySweepTimes.join(",")}:${pausedSig}`;
+
+  return createHash("sha256")
+    .update([trackedSig, progressSig, drivesSig, noticesSig, spacesSig, schedSig].join("\n"), "utf8")
+    .digest("hex")
+    .slice(0, 16);
+}
 
 export interface SpaceDriveStatus {
   id: string;
@@ -64,11 +145,13 @@ export interface SpacesPageData {
   reservedMovies: CinemaPosterEntry[];
   partialTitles: CinemaPosterEntry[];
   scheduleDays: SpaceScheduleDay[];
+  scheduleSettings: SpaceScheduleSettings;
   drives: SpaceDriveStatus[];
   actionableNotices: SpaceNoticeItem[];
   recentNotices: SpaceNoticeItem[];
   libraryCount: number;
   hasSpaceAttention: boolean;
+  stateFingerprint: string;
   isDemo: boolean;
 }
 
@@ -77,13 +160,34 @@ export async function getSpacesPageData(storageId?: string): Promise<SpacesPageD
   const accountId = await getCurrentAccountId();
   const { isDemoMode } = await import("../demo-mode");
   const isDemo = isDemoMode();
+  const isAuthAccount = Boolean(accountId && accountId !== "acct_unauthenticated");
 
-  const [lib, storedSpaces] = await Promise.all([
+  const [lib, storedSpaces, rawQualityPref, rawSelectionPref, pausedTvIds, dailySweepTimes] = await Promise.all([
     getCinemaLibraryData(storageId),
-    accountId && accountId !== "acct_unauthenticated" && repo.listMuseSpaces
-      ? repo.listMuseSpaces(accountId)
+    isAuthAccount && repo.listMuseSpaces ? repo.listMuseSpaces(accountId) : Promise.resolve([]),
+    isAuthAccount && typeof getQualityPreference === "function" && typeof getAccountScopedSettings === "function"
+      ? getQualityPreference(getAccountScopedSettings(accountId)).catch(() => undefined)
+      : Promise.resolve(undefined),
+    isAuthAccount && typeof getSelectionPreference === "function" && typeof getAccountScopedSettings === "function"
+      ? getSelectionPreference(getAccountScopedSettings(accountId)).catch(() => undefined)
+      : Promise.resolve(undefined),
+    isAuthAccount && typeof getPausedAutoChaseIds === "function" && typeof getAccountScopedSettings === "function"
+      ? getPausedAutoChaseIds(getAccountScopedSettings(accountId)).catch(() => [])
       : Promise.resolve([]),
+    typeof getDailySweepTimes === "function"
+      ? getDailySweepTimes(repo).catch(() => ["06:00"])
+      : Promise.resolve(["06:00"]),
   ]);
+
+  const trimmedSelectionPref = rawSelectionPref?.trim() ?? "";
+  const scheduleSettings: SpaceScheduleSettings = {
+    qualityPreference:
+      rawQualityPref === "high" || rawQualityPref === "medium" ? rawQualityPref : "any",
+    dailySweepTimes: dailySweepTimes.length > 0 ? dailySweepTimes : ["06:00"],
+    hasCustomSelectionPreference: trimmedSelectionPref.length > 0,
+    customSelectionPreview: trimmedSelectionPref ? trimmedSelectionPref.slice(0, 48) : null,
+    pausedChaseKeys: pausedTvIds.map((id) => `tv:${id}`),
+  };
 
   const progressRows = lib.rawProgressRows;
   const storages = lib.rawStorages;
@@ -195,16 +299,11 @@ export async function getSpacesPageData(storageId?: string): Promise<SpacesPageD
     if (!typeByTmdb.has(e.tmdbId)) typeByTmdb.set(e.tmdbId, e.type);
   }
 
-  // Use the exact same 30-item non-`already_current` window as `cinema-library.ts` `hasSpaceAttention`
-  // so top-nav / tab attention dots NEVER contradict `actionableNotices`.
+  // Use the exact same narrowed 7-day attention rule as `cinema-library.ts` `hasSpaceAttention`
+  // (ONLY `transfer_failed` / `foreign_work_detected` within 7 days + frozen drives).
+  // Routine `no_coverage` / `partial` notices remain visible in `recentNotices` with muted tone.
   const nonCurrentNotifs = notifications.filter((n) => n.kind !== "already_current").slice(0, 30);
-  const isNoticeActionable = (n: (typeof nonCurrentNotifs)[number]) =>
-    n.kind === "transfer_failed" ||
-    n.kind === "no_coverage" ||
-    n.kind === "foreign_work_detected" ||
-    n.report?.status === "failed" ||
-    n.report?.status === "partial" ||
-    n.report?.status === "no_coverage";
+  const isNoticeActionable = (n: (typeof nonCurrentNotifs)[number]) => isSpaceAttentionNotice(n);
 
   // Include top 12 recent notices PLUS any actionable notices within the 30-item window
   const recentIds = new Set(nonCurrentNotifs.slice(0, 12).map((n) => n.id));
@@ -212,6 +311,11 @@ export async function getSpacesPageData(storageId?: string): Promise<SpacesPageD
   const mappedNotices: SpaceNoticeItem[] = await Promise.all(
     candidateNotifs.map(async (n) => {
       const isWarn = isNoticeActionable(n);
+      const isRoutineEmpty =
+        !isWarn &&
+        (n.kind === "no_coverage" ||
+          n.report?.status === "no_coverage" ||
+          n.report?.status === "partial");
       let canRetry = false;
       let resolvedMediaType: "movie" | "tv" | "anime" | null =
         n.report?.tmdbId ? (typeByTmdb.get(n.report.tmdbId) ?? null) : null;
@@ -234,7 +338,7 @@ export async function getSpacesPageData(storageId?: string): Promise<SpacesPageD
         title: n.report?.titleName ?? n.title,
         headline: n.report?.lines[0] ?? n.body,
         kind: n.kind,
-        tone: isWarn ? "warn" : "ok",
+        tone: isWarn ? "warn" : isRoutineEmpty ? "muted" : "ok",
         canRetry,
         isForeignWork: n.kind === "foreign_work_detected",
         posterPath: n.report?.posterPath ?? null,
@@ -242,6 +346,16 @@ export async function getSpacesPageData(storageId?: string): Promise<SpacesPageD
       };
     }),
   );
+
+  const hasSpaceAttention = computeHasSpaceAttention(storages, notifications);
+  const stateFingerprint = computeSpacesLiveFingerprint({
+    trackedStates: lib.rawTrackedStates,
+    progressRows,
+    storages,
+    notifications,
+    spaces: storedSpaces,
+    scheduleSettings,
+  });
 
   return {
     storageId,
@@ -256,11 +370,13 @@ export async function getSpacesPageData(storageId?: string): Promise<SpacesPageD
     reservedMovies,
     partialTitles,
     scheduleDays,
+    scheduleSettings,
     drives,
     actionableNotices: mappedNotices.filter((n) => n.tone === "warn").slice(0, 6),
     recentNotices: mappedNotices.slice(0, 8),
     libraryCount: lib.libraryCount,
-    hasSpaceAttention: lib.hasSpaceAttention,
+    hasSpaceAttention,
+    stateFingerprint,
     isDemo,
   };
 }

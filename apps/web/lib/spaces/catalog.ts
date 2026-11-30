@@ -24,6 +24,8 @@ import {
 const SAFE_NAVIGATE_PATHNAME_RE =
   /^\/(?:settings|notifications|muse|spaces|foreign-work\/[a-zA-Z0-9_-]+|show\/\d+)$/;
 
+export const MAX_SPACE_SPEC_BYTES = 64 * 1024;
+
 export const PROTECTED_SPACE_STATE_KEYS = new Set<string>([
   "datasets",
   "stats",
@@ -31,6 +33,8 @@ export const PROTECTED_SPACE_STATE_KEYS = new Set<string>([
   "derived",
   "playedKeys",
   "inProgressKeys",
+  "scheduleSettings",
+  "pausedChaseKeys",
 ]);
 
 export function stripProtectedSpaceState(
@@ -139,11 +143,13 @@ export const mediarySpaceCatalog = defineCatalog(schema, {
       props: z.object({
         showMediaType: z.boolean().default(true),
         showUnwatched: z.boolean().default(true),
+        showMood: z.boolean().default(true),
+        showRuntime: z.boolean().default(true),
         showSort: z.boolean().default(true),
         showRules: z.boolean().default(true),
       }),
-      description: "交互式实时筛选拨盘与可点击规则标签条，直接双向绑定 `/filters/*` 并提供一键清除。",
-      example: { showMediaType: true, showUnwatched: true, showSort: true, showRules: true },
+      description: "交互式实时筛选拨盘（类型/未看/气氛/时长/排序）与可点击规则标签条，直接双向绑定 `/filters/*` 并提供一键清除。",
+      example: { showMediaType: true, showUnwatched: true, showMood: true, showRuntime: true, showSort: true, showRules: true },
     },
     ScreeningSpotlight: {
       props: z.object({
@@ -208,8 +214,9 @@ export const mediarySpaceCatalog = defineCatalog(schema, {
       params: z.object({
         tmdbId: z.number().int().positive(),
         mediaType: z.enum(["movie", "tv", "anime"]),
+        autoPlay: z.boolean().optional(),
       }),
-      description: "打开影片详情与播放抽屉",
+      description: "打开影片详情与播放抽屉（可传 autoPlay: true 直接开播）",
     },
     askMuse: {
       params: z.object({
@@ -256,6 +263,21 @@ export const mediarySpaceCatalog = defineCatalog(schema, {
       }),
       description: "还原空间预设筛选（preset）或清空全部临时与预设条件（clear）并回到首位推荐",
     },
+    setQualityPreference: {
+      params: z.object({
+        quality: z.enum(["any", "high", "medium"]),
+      }),
+      description: "切换账号的高清守候画质偏好（high=4K优先 / medium=1080p优先 / any=不限覆盖优先）",
+    },
+    toggleAutoChase: {
+      params: z.object({
+        tmdbId: z.number().int().positive(),
+        mediaType: z.enum(["tv", "anime"]),
+        title: z.string().min(1).max(160),
+        enabled: z.boolean(),
+      }),
+      description: "开启或暂停单部剧集/动画的自动追更状态（暂停时保留网盘已有文件）",
+    },
     navigate: {
       params: z.object({
         path: z.string().min(1).max(200),
@@ -294,6 +316,8 @@ const STRICT_LITERAL_PROPS = new Set([
   "limit",
   "showMediaType",
   "showUnwatched",
+  "showMood",
+  "showRuntime",
   "showSort",
   "showRules",
   "showQueue",
@@ -661,7 +685,7 @@ export function validateAndRepairSpaceSpec(rawSpec: unknown): {
   };
 }
 
-/** Built-in preset: 今晚片单 (Screening room OR poster shelf, fully reactive + live FilterDial) */
+/** Built-in preset: 今晚片单 (Calm cinema screening room OR poster shelf — straight into the film, zero KPI bloat) */
 export function buildTonightSpaceSpec(recipe: SpaceRecipe): Spec {
   const isShelf = recipe.layout === "shelf";
   return {
@@ -672,31 +696,27 @@ export function buildTonightSpaceSpec(recipe: SpaceRecipe): Spec {
     elements: {
       root: {
         type: "SpaceStack",
-        props: { direction: "vertical", gap: "lg" },
-        children: ["header", "metrics", "dial", isShelf ? "shelf" : "spotlight", "emptyCallout"],
+        props: { direction: "vertical", gap: "md" },
+        children: ["header", "dial", isShelf ? "shelf" : "spotlight", "emptyCallout"],
       },
       header: {
         type: "SpaceHeader",
         props: {
-          eyebrow: "智能推荐空间",
           headline: recipe.headline || "今晚片单",
-          note: recipe.note || "基于你的片库现片与观看进度实时排序，一句话就能改写规则。",
+          note: recipe.note || "按你的片库现片与观看进度实时排片",
         },
         children: [],
       },
-      metrics: {
-        type: "MetricStrip",
-        props: {
-          items: [
-            { label: "符合当前条件", value: { $state: "/stats/matchedCount" }, tone: "accent" },
-            { label: "片库未看", value: { $state: "/stats/unwatchedCount" }, tone: "neutral" },
-            { label: "正在追看", value: { $state: "/stats/inProgressCount" }, tone: "ok" },
-          ],
-        },
-      },
       dial: {
         type: "FilterDial",
-        props: { showMediaType: true, showUnwatched: true, showSort: true, showRules: true },
+        props: {
+          showMediaType: true,
+          showUnwatched: true,
+          showMood: true,
+          showRuntime: true,
+          showSort: true,
+          showRules: true,
+        },
       },
       ...(isShelf
         ? {
@@ -758,13 +778,12 @@ export function buildScheduleSpaceSpec(recipe?: SpaceRecipe): Spec {
     elements: {
       root: {
         type: "SpaceStack",
-        props: { direction: "vertical", gap: "lg" },
-        children: ["header", "metrics", "airingRail"],
+        props: { direction: "vertical", gap: "md" },
+        children: ["header", "airingRail"],
       },
       header: {
         type: "SpaceHeader",
         props: {
-          eyebrow: "播出排期与追更",
           headline: recipe?.headline || "追更日历",
           note: recipe?.note || "按真实剧集播出日期与电影上映排期生成，有缺集可直接一键补齐。",
         },
@@ -775,16 +794,6 @@ export function buildScheduleSpaceSpec(recipe?: SpaceRecipe): Spec {
         type: "ActionButton",
         props: { label: "立即巡检追更", variant: "secondary", icon: "refresh" },
         on: { press: { action: "runPatrol", params: {} } },
-      },
-      metrics: {
-        type: "MetricStrip",
-        props: {
-          items: [
-            { label: "自动追更中", value: { $state: "/stats/airingCount" }, tone: "accent" },
-            { label: "缺集待补", value: { $state: "/stats/partialCount" }, tone: "warn" },
-            { label: "上映前守候", value: { $state: "/stats/reservedCount" }, tone: "neutral" },
-          ],
-        },
       },
       airingRail: {
         type: "AiringRail",
@@ -801,15 +810,14 @@ export function buildHealthSpaceSpec(recipe?: SpaceRecipe): Spec {
     elements: {
       root: {
         type: "SpaceStack",
-        props: { direction: "vertical", gap: "lg" },
+        props: { direction: "vertical", gap: "md" },
         children: ["header", "metrics", "healthPanel"],
       },
       header: {
         type: "SpaceHeader",
         props: {
-          eyebrow: "后台健康与自愈",
           headline: recipe?.headline || "片源巡检",
-          note: recipe?.note || "集中查看网盘连接、最近找片动态与需你拍板的片源事项，一步到位处理。",
+          note: recipe?.note || "集中查看网盘连接、最近找片动态与需你拍板的片源事项。",
         },
         children: [],
         slots: { actions: ["btnRunPatrol", "btnDriveSettings"] },

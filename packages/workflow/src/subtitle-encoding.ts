@@ -123,6 +123,73 @@ function alignSampleToNewline(body: Uint8Array, maxBytes: number): { sample: Uin
   return { sample: slice, truncated: true };
 }
 
+const CJK_LABELS = new Set(["gb18030", "big5", "shift_jis", "euc-kr"]);
+const SINGLE_BYTE_LATIN_LABELS = new Set(["windows-1252", "windows-1250", "windows-1254"]);
+
+/**
+ * Detect GB18030 bilingual Chinese SRTs misclassified by `chardet` as low-confidence (<65)
+ * single-byte Latin (e.g. `Chernobyl.S01E03.srt` without `.chs.` filename hints).
+ *
+ * GB18030 decoded as Latin-1 turns every common Hanzi into a pair of consecutive high bytes
+ * (`[\u0080-\u00ff]{2,}`, e.g. `ÄãºÃÊÀ½ç`), whereas genuine French/Spanish/German subtitles
+ * (`Café résumé mañana`) have isolated accented letters and fail fatal GB18030 or yield
+ * zero common GB2312 Level-1 Hanzi.
+ */
+function shouldPreferGb18030OverLatin(
+  sample: Uint8Array,
+  latinSample: string,
+  gbSample: string,
+): boolean {
+  if (/[\uFFFD\uE000-\uF8FF\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/.test(gbSample)) {
+    return false;
+  }
+
+  const cjkMatches = gbSample.match(/[\u4e00-\u9fff]/g);
+  const cjkCount = cjkMatches ? cjkMatches.length : 0;
+  if (cjkCount < 2) return false;
+
+  const allLatinHigh = latinSample.match(/[\u0080-\u00ff]/g);
+  const totalLatinHigh = allLatinHigh ? allLatinHigh.length : 0;
+  if (totalLatinHigh < 4) return false;
+
+  const pairedRuns = latinSample.match(/[\u0080-\u00ff]{2,}/g);
+  const pairedLatinHigh = pairedRuns ? pairedRuns.reduce((sum, run) => sum + run.length, 0) : 0;
+  if (pairedLatinHigh < 4 || pairedLatinHigh / totalLatinHigh < 0.7) {
+    return false;
+  }
+
+  let gbLevel1 = 0;
+  let gbLevel2 = 0;
+  let gbPunct = 0;
+  let gbExt = 0;
+  for (let i = 0; i < sample.byteLength; ) {
+    const b0 = sample[i]!;
+    if (b0 <= 0x7f) {
+      i += 1;
+      continue;
+    }
+    if (i + 1 >= sample.byteLength) break;
+    const b1 = sample[i + 1]!;
+    if (b1 >= 0x30 && b1 <= 0x39 && i + 3 < sample.byteLength) {
+      gbExt += 1;
+      i += 4;
+      continue;
+    }
+    if (b0 >= 0xb0 && b0 <= 0xd7 && b1 >= 0xa1 && b1 <= 0xfe) {
+      gbLevel1 += 1;
+    } else if (b0 >= 0xa1 && b0 <= 0xa9 && b1 >= 0xa1 && b1 <= 0xfe) {
+      gbPunct += 1;
+    } else if (b0 >= 0xd8 && b0 <= 0xf7 && b1 >= 0xa1 && b1 <= 0xfe) {
+      gbLevel2 += 1;
+    } else {
+      gbExt += 1;
+    }
+    i += 2;
+  }
+
+  return gbLevel1 >= 1 && gbLevel1 + gbLevel2 + gbPunct >= Math.max(2, gbExt);
+}
+
 /**
  * Decode raw subtitle bytes into a clean BOM-less UTF-8 JavaScript string.
  */
@@ -186,8 +253,6 @@ export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string)
 
     const top = ranked[0];
     if (top) {
-      const CJK_LABELS = new Set(["gb18030", "big5", "shift_jis", "euc-kr"]);
-      const SINGLE_BYTE_LATIN_LABELS = new Set(["windows-1252", "windows-1250", "windows-1254"]);
       // Let `fileNameHint` break ties when:
       //  - the hinted charset is within 15 confidence points of the top candidate, OR
       //  - top confidence itself is low (< 35), OR
@@ -212,11 +277,31 @@ export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string)
         }
       }
 
+      const tryCandidate = (candidate: { label: string; confidence: number }): string | null => {
+        // Validate on the bounded sample (`stream: true` when truncated tolerates a split trailing char)
+        const sampleDecoded = tryFatalDecode(sample, candidate.label, truncated);
+        if (sampleDecoded === null) return null;
+        if (SINGLE_BYTE_LATIN_LABELS.has(candidate.label) && candidate.confidence < 65) {
+          const gbSample = tryFatalDecode(sample, "gb18030", truncated);
+          if (gbSample !== null && shouldPreferGb18030OverLatin(sample, sampleDecoded, gbSample)) {
+            const gbDecoded = tryFatalDecode(body, "gb18030");
+            if (gbDecoded !== null) return gbDecoded;
+          }
+        }
+        return tryFatalDecode(body, candidate.label);
+      };
+
       for (const candidate of ranked) {
         if (candidate.confidence < 35 && candidate.label !== "gb18030") continue;
-        // Validate on the bounded sample (`stream: true` when truncated tolerates a split trailing char)
-        if (tryFatalDecode(sample, candidate.label, truncated) === null) continue;
-        const decoded = tryFatalDecode(body, candidate.label);
+        const decoded = tryCandidate(candidate);
+        if (decoded !== null) return decoded;
+      }
+
+      // If every chardet candidate scored < 35 (e.g. short timestamp-heavy Latin-1 SRT like
+      // "Café résumé mañana"), still prefer a fatal-valid candidate over a lossy non-fatal fallback.
+      for (const candidate of ranked) {
+        if (candidate.confidence >= 35 || candidate.label === "gb18030") continue;
+        const decoded = tryCandidate(candidate);
         if (decoded !== null) return decoded;
       }
     }

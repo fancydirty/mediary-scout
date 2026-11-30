@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-// tmdb-cache (imported by title-hub) marks itself server-only; plain Node has no such package.
+// tmdb-cache (imported by library-catalog) marks itself server-only; plain Node has no such package.
 // @ts-expect-error Vitest's runtime supports virtual mocks, but its v4 typings omit the option.
 vi.mock("server-only", () => ({}), { virtual: true });
 import type { PreparedSeriesTarget } from "@media-track/workflow";
 import type { DurableJsonCache } from "./tmdb-cache";
 import { createTtlMemo } from "./series-target-memo";
-import { loadSeriesTargetWithCache } from "./title-hub";
+import { loadSeriesTargetWithCache } from "./library-catalog";
 
 const target = { title: { title: "Ok" }, seasons: [], keyword: "Ok" } as unknown as PreparedSeriesTarget;
 

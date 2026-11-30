@@ -1,8 +1,8 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
-import { TelegramMuseBot, normalizeTelegramApiRoot } from "@media-track/workflow";
+import { TelegramMuseBot } from "@media-track/workflow";
 import { reloadChannel } from "../../../../lib/channel-supervisor";
 import { isDemoMode } from "../../../../lib/demo-mode";
-import { sameLlmOrigin, validateLlmEndpointUrl } from "../../../../lib/llm-endpoint-guard";
+import { resolveSafeTelegramApiRoot, sameLlmOrigin } from "../../../../lib/llm-endpoint-guard";
 import {
   CHANNEL_TG_ALLOW_FROM_KEY,
   CHANNEL_TG_API_ROOT_KEY,
@@ -84,21 +84,12 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "请先填写从 @BotFather 获取的 Bot Token" }, { status: 400 });
     }
 
-    let normalizedApiRoot = "";
     const rawRoot = (body.apiRoot ?? "").trim();
-    if (rawRoot) {
-      const checked = validateLlmEndpointUrl(rawRoot);
-      if (!checked.ok || checked.parsed.protocol !== "https:") {
-        return NextResponse.json(
-          { error: checked.ok ? "Telegram 自定义反代地址必须使用 https://" : `反代地址无效：${checked.error}` },
-          { status: 400 },
-        );
-      }
-      normalizedApiRoot = normalizeTelegramApiRoot(checked.url) ?? "";
-      if (!normalizedApiRoot) {
-        return NextResponse.json({ error: "反代地址格式无效，请填写完整的 https:// 地址" }, { status: 400 });
-      }
+    const safeRoot = await resolveSafeTelegramApiRoot(rawRoot);
+    if (!safeRoot.ok) {
+      return NextResponse.json({ error: safeRoot.error }, { status: 400 });
     }
+    const normalizedApiRoot = safeRoot.apiRoot ?? "";
 
     // Never forward a previously saved Bot Token to a brand-new custom apiRoot host without explicit re-entry!
     const prevRootForOrigin = current.apiRoot || "https://api.telegram.org";
@@ -113,7 +104,8 @@ export async function POST(request: NextRequest) {
     // Validate bot token connectivity via getMe() before activating
     const probeBot = new TelegramMuseBot({
       token: effectiveToken,
-      apiRoot: normalizedApiRoot || undefined,
+      apiRoot: safeRoot.apiRoot,
+      ...(safeRoot.fetchImpl ? { fetchImpl: safeRoot.fetchImpl } : {}),
       getAllowFrom: async () => [],
       getPendingPairings: async () => [],
       savePendingPairings: async () => undefined,
@@ -170,20 +162,24 @@ export async function POST(request: NextRequest) {
     }
     // Best-effort welcome push to the newly approved user
     if (current.token) {
-      const notifier = new TelegramMuseBot({
-        token: current.token,
-        apiRoot: current.apiRoot || undefined,
-        getAllowFrom: async () => [res.userId],
-        getPendingPairings: async () => [],
-        savePendingPairings: async () => undefined,
-        onUserTurn: async () => ({ text: "" }),
-        onConfirmAction: async () => ({ ok: false, message: "" }),
-        onQueueCommand: async () => "",
-        onCancelPending: async () => "",
-      });
-      await notifier
-        .sendTestMessage(res.userId, "✅ 主人配对已通过！你现在可以直接在这里找影伴荐片、追更、补字幕或一键审批入库。")
-        .catch(() => undefined);
+      const safeRoot = await resolveSafeTelegramApiRoot(current.apiRoot);
+      if (safeRoot.ok) {
+        const notifier = new TelegramMuseBot({
+          token: current.token,
+          apiRoot: safeRoot.apiRoot,
+          ...(safeRoot.fetchImpl ? { fetchImpl: safeRoot.fetchImpl } : {}),
+          getAllowFrom: async () => [res.userId],
+          getPendingPairings: async () => [],
+          savePendingPairings: async () => undefined,
+          onUserTurn: async () => ({ text: "" }),
+          onConfirmAction: async () => ({ ok: false, message: "" }),
+          onQueueCommand: async () => "",
+          onCancelPending: async () => "",
+        });
+        await notifier
+          .sendTestMessage(res.userId, "✅ 主人配对已通过！你现在可以直接在这里找影伴荐片、追更、补字幕或一键审批入库。")
+          .catch(() => undefined);
+      }
     }
     const updated = await getTelegramConfig(repo, accountId);
     return NextResponse.json({
@@ -223,10 +219,15 @@ export async function POST(request: NextRequest) {
     if (requestedUid && !current.allowFrom.includes(requestedUid)) {
       return NextResponse.json({ error: "只能向已授权的主人 Telegram 账号发送测试消息" }, { status: 400 });
     }
+    const safeRoot = await resolveSafeTelegramApiRoot(current.apiRoot);
+    if (!safeRoot.ok) {
+      return NextResponse.json({ error: safeRoot.error }, { status: 400 });
+    }
     const targetUserId = requestedUid || current.allowFrom[0] || "";
     const bot = new TelegramMuseBot({
       token: current.token,
-      apiRoot: current.apiRoot || undefined,
+      apiRoot: safeRoot.apiRoot,
+      ...(safeRoot.fetchImpl ? { fetchImpl: safeRoot.fetchImpl } : {}),
       getAllowFrom: async () => current.allowFrom,
       getPendingPairings: async () => [],
       savePendingPairings: async () => undefined,

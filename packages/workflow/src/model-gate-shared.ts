@@ -40,29 +40,47 @@ export interface ModelCatalogPayload {
   providerModels?: Record<string, ModelCatalogItem[]>;
 }
 
+export type ModelGateDecision = "allow" | "warn" | "block";
+
 export type ModelGateVerdict =
   | {
       status: "pass";
+      decision: "allow";
       source: "catalog";
       model: ModelCatalogItem;
       summary: string;
     }
   | {
       status: "free_fallback";
+      decision: "allow";
       source: "preset";
       summary: string;
     }
   | {
-      status: "warn_outdated" | "warn_no_tools" | "warn_small_context" | "warn_deprecated";
+      status: "warn_no_tools" | "warn_small_context";
+      decision: "block";
+      source: "catalog";
+      model: ModelCatalogItem;
+      summary: string;
+    }
+  | {
+      status: "warn_outdated" | "warn_deprecated";
+      decision: "warn";
       source: "catalog";
       model: ModelCatalogItem;
       summary: string;
     }
   | {
       status: "unknown";
+      decision: "allow" | "warn";
       source: "catalog";
+      model?: ModelCatalogItem;
       summary: string;
     };
+
+export function isModelGateBlocked(verdict: ModelGateVerdict): boolean {
+  return verdict.decision === "block";
+}
 
 /**
  * Normalize a user-entered LLM base URL (strips trailing slashes, `/chat/completions`, and `/messages`).
@@ -428,6 +446,119 @@ export const BUILTIN_FALLBACK_CATALOG: Record<string, ModelCatalogItem> = {
     context: 262_144,
     output: 32_768,
   },
+  // Representative legacy / deprecated / under-spec models so offline capability gating
+  // still detects outdated, small-context, or non-tool-calling models instead of degrading to "unknown".
+  "gpt-3.5-turbo": {
+    id: "gpt-3.5-turbo",
+    name: "GPT-3.5 Turbo",
+    provider: "openai",
+    releaseDate: "2023-03-01",
+    toolCall: true,
+    structuredOutput: false,
+    context: 16_385,
+    output: 4_096,
+    status: "deprecated",
+  },
+  "gpt-4o": {
+    id: "gpt-4o",
+    name: "GPT-4o",
+    provider: "openai",
+    releaseDate: "2024-05-13",
+    toolCall: true,
+    structuredOutput: true,
+    context: 128_000,
+    output: 16_384,
+    vision: true,
+  },
+  "gpt-4o-mini": {
+    id: "gpt-4o-mini",
+    name: "GPT-4o Mini",
+    provider: "openai",
+    releaseDate: "2024-07-18",
+    toolCall: true,
+    structuredOutput: true,
+    context: 128_000,
+    output: 16_384,
+    vision: true,
+  },
+  "o1-mini": {
+    id: "o1-mini",
+    name: "o1-mini",
+    provider: "openai",
+    releaseDate: "2024-09-12",
+    toolCall: false,
+    structuredOutput: false,
+    context: 128_000,
+    output: 65_536,
+    reasoning: true,
+    status: "deprecated",
+  },
+  "claude-3-5-sonnet": {
+    id: "claude-3-5-sonnet-20241022",
+    name: "Claude 3.5 Sonnet",
+    provider: "anthropic",
+    releaseDate: "2024-10-22",
+    toolCall: true,
+    structuredOutput: true,
+    context: 200_000,
+    output: 8_192,
+    vision: true,
+    status: "deprecated",
+  },
+  "deepseek-v2.5": {
+    id: "deepseek-v2.5",
+    name: "DeepSeek V2.5",
+    provider: "deepseek",
+    releaseDate: "2024-09-05",
+    toolCall: true,
+    structuredOutput: false,
+    context: 128_000,
+    output: 8_192,
+    status: "deprecated",
+  },
+  "deepseek-r1": {
+    id: "deepseek-r1",
+    name: "DeepSeek R1 (Legacy)",
+    provider: "deepseek",
+    releaseDate: "2025-01-20",
+    toolCall: false,
+    structuredOutput: false,
+    context: 65_536,
+    output: 8_192,
+    reasoning: true,
+  },
+  "qwen2.5-72b-instruct": {
+    id: "qwen2.5-72b-instruct",
+    name: "Qwen 2.5 72B Instruct",
+    provider: "alibaba-cn",
+    releaseDate: "2024-09-19",
+    toolCall: true,
+    structuredOutput: true,
+    context: 131_072,
+    output: 8_192,
+  },
+  "qwen2.5-7b-instruct": {
+    id: "qwen2.5-7b-instruct",
+    name: "Qwen 2.5 7B Instruct",
+    provider: "alibaba-cn",
+    releaseDate: "2024-09-19",
+    toolCall: true,
+    structuredOutput: false,
+    context: 32_768,
+    output: 8_192,
+  },
+  "gemini-1.5-flash": {
+    id: "gemini-1.5-flash",
+    name: "Gemini 1.5 Flash",
+    provider: "google",
+    releaseDate: "2024-05-14",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 8_192,
+    vision: true,
+    status: "deprecated",
+  },
 };
 
 function expandLookupCandidates(rawId: string): string[] {
@@ -494,6 +625,7 @@ export function evaluateModelCapability(input: {
     const dateNote = presetMeta?.releaseDate ? ` · 发布于 ${presetMeta.releaseDate}` : "";
     return {
       status: "free_fallback",
+      decision: "allow",
       source: "preset",
       summary: `当前为内置 Kilo 公共免费体验池（共享限流 200 次/小时${dateNote}）；如需更稳、更强推理的影伴与找片体验，建议接入自带旗舰或主流 API Key。`,
     };
@@ -503,23 +635,16 @@ export function evaluateModelCapability(input: {
   if (!matched) {
     return {
       status: "unknown",
+      decision: "allow",
       source: "catalog",
       summary: "未在公开模型目录命中该别名，点下方「实测连通与工具能力」核验后再保存更稳妥。",
-    };
-  }
-
-  if (matched.status === "deprecated") {
-    return {
-      status: "warn_deprecated",
-      source: "catalog",
-      model: matched,
-      summary: `${matched.name} 已被厂商标记为下线/弃用，建议切换至同系列新一代模型（如 deepseek-flash）。`,
     };
   }
 
   if (!matched.toolCall) {
     return {
       status: "warn_no_tools",
+      decision: "block",
       source: "catalog",
       model: matched,
       summary: `${matched.name} 不支持工具调用（tool_call），强行使用可能导致找片误判或假入库，请换用支持工具调用的现代模型。`,
@@ -529,34 +654,59 @@ export function evaluateModelCapability(input: {
   if (matched.context > 0 && matched.context < MODEL_GATE_MIN_CONTEXT) {
     return {
       status: "warn_small_context",
+      decision: "block",
       source: "catalog",
       model: matched,
-      summary: `${matched.name} 上下文仅 ${Math.round(matched.context / 1000)}K（建议 ≥ 128K），多轮找片与选源时容易截断候选并引发误判。`,
+      summary: `${matched.name} 上下文仅 ${Math.round(matched.context / 1000)}K（要求 ≥ 128K），多轮找片与选源时容易截断候选并引发误判。`,
+    };
+  }
+
+  if (matched.status === "deprecated") {
+    return {
+      status: "warn_deprecated",
+      decision: "warn",
+      source: "catalog",
+      model: matched,
+      summary: `${matched.name} 已被厂商标记为下线/弃用，建议切换至同系列新一代模型（如 deepseek-flash）。`,
     };
   }
 
   if (matched.releaseDate && matched.releaseDate < MODEL_GATE_MIN_RELEASE_DATE) {
     return {
       status: "warn_outdated",
+      decision: "warn",
       source: "catalog",
       model: matched,
       summary: `${matched.name} 发布于 ${matched.releaseDate}（早于 ${MODEL_GATE_MIN_RELEASE_DATE}），旧代弱模型容易在复杂选片时出错，建议升级至新一代模型（如 deepseek-flash）。`,
     };
   }
 
-  let ctxText = "大上下文";
-  if (matched.context) {
-    if (matched.context >= 1_000_000) {
-      const precision = matched.context % 1_000_000 === 0 ? 0 : 1;
-      ctxText = `${(matched.context / 1_000_000).toFixed(precision)}M 上下文`;
-    } else {
-      ctxText = `${Math.round(matched.context / 1000)}K 上下文`;
-    }
+  // Never silently pass catalog entries missing critical capability metadata (`context <= 0` or null `releaseDate`).
+  if (!(matched.context > 0) || !matched.releaseDate) {
+    const missing: string[] = [];
+    if (!(matched.context > 0)) missing.push("上下文窗口长度");
+    if (!matched.releaseDate) missing.push("发布日期");
+    return {
+      status: "unknown",
+      decision: "warn",
+      source: "catalog",
+      model: matched,
+      summary: `${matched.name} 在目录中缺少关键元数据（${missing.join("、")}），无法确认是否达标，请先点下方「实测连通与工具能力」核验后再使用。`,
+    };
+  }
+
+  let ctxText: string;
+  if (matched.context >= 1_000_000) {
+    const precision = matched.context % 1_000_000 === 0 ? 0 : 1;
+    ctxText = `${(matched.context / 1_000_000).toFixed(precision)}M 上下文`;
+  } else {
+    ctxText = `${Math.round(matched.context / 1000)}K 上下文`;
   }
   return {
     status: "pass",
+    decision: "allow",
     source: "catalog",
     model: matched,
-    summary: `${matched.name} 能力达标（支持工具调用 · ${ctxText}${matched.releaseDate ? ` · ${matched.releaseDate}` : ""}）。`,
+    summary: `${matched.name} 能力达标（支持工具调用 · ${ctxText} · ${matched.releaseDate}）。`,
   };
 }

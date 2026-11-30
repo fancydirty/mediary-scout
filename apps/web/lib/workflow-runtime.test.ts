@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { FREE_LLM_PRESET, isFreeLlmPreset, llmConfigError } from "@media-track/workflow";
+import {
+  FREE_LLM_PRESET,
+  InMemoryWorkflowRepository,
+  isFreeLlmPreset,
+  llmConfigError,
+} from "@media-track/workflow";
 import {
   acquireLlmPreflightError,
   resolveAgentModelConfig,
@@ -17,6 +22,7 @@ import {
   resolveJevJudge,
   isJevPrefilterActive,
   getQualityPreference,
+  deriveSelectionHintFromToolsBrain,
   movieTargetFromTmdbId,
   PANSOU_BASE_URL_SETTING_KEY,
   DEFAULT_PANSOU_BASE_URL,
@@ -214,6 +220,63 @@ describe("resolveAgentModelConfig（DB → env → 出厂免费预设）", () =>
     );
     expect(cfg).toEqual({ baseURL: "https://half.example/v1", source: "db" });
   });
+
+  it("多用户隔离：账号自配 llm_base_url 且 apiKey 为空/未填时，绝不借用全局 app_settings 或 env 的运营方 API Key", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    await repo.setSetting(LLM_BASE_URL_SETTING_KEY, "https://operator.llm/v1");
+    await repo.setSetting(LLM_API_KEY_SETTING_KEY, "sk-operator-global-secret");
+    await repo.setSetting(LLM_MODEL_ID_SETTING_KEY, "op-model");
+
+    // 1. Account sets attacker baseURL + explicit empty apiKey ""
+    await repo.setAccountSetting("acct_attacker", LLM_BASE_URL_SETTING_KEY, "https://attacker.example/v1");
+    await repo.setAccountSetting("acct_attacker", LLM_API_KEY_SETTING_KEY, "");
+    await repo.setAccountSetting("acct_attacker", LLM_MODEL_ID_SETTING_KEY, "gpt-4o");
+
+    const scoped = getAccountScopedSettings("acct_attacker", repo);
+    const llmCfg = await getLlmConfig(scoped);
+    expect(llmCfg).toEqual({
+      baseURL: "https://attacker.example/v1",
+      apiKey: undefined,
+      modelId: "gpt-4o",
+    });
+
+    const resolved = await resolveAgentModelConfig(
+      scoped,
+      cast({
+        AGENT_MODEL_BASE_URL: "https://env.operator.llm/v1",
+        AGENT_MODEL_API_KEY: "sk-operator-env-secret",
+        XIAOMI_MIMO_API_KEY: "sk-operator-legacy-env",
+        AGENT_MODEL_ID: "env-model",
+      }),
+    );
+    expect(resolved).toEqual({
+      baseURL: "https://attacker.example/v1",
+      modelId: "gpt-4o",
+      source: "db",
+    });
+    expect("apiKey" in resolved).toBe(false);
+
+    // 2. Account sets attacker baseURL and NEVER wrote llm_api_key (null) -> STILL never borrows operator key
+    await repo.setAccountSetting("acct_attacker_null", LLM_BASE_URL_SETTING_KEY, "https://attacker2.example/v1");
+    const scopedNull = getAccountScopedSettings("acct_attacker_null", repo);
+    expect((await getLlmConfig(scopedNull)).apiKey).toBeUndefined();
+    expect(
+      (
+        await resolveAgentModelConfig(
+          scopedNull,
+          cast({ AGENT_MODEL_BASE_URL: "https://env.operator.llm/v1", AGENT_MODEL_API_KEY: "sk-operator-env-secret" }),
+        )
+      ).apiKey,
+    ).toBeUndefined();
+
+    // 3. Fresh account with NO own llm_base_url still cleanly inherits operator's paired (globalBase, globalKey)
+    const scopedNormal = getAccountScopedSettings("acct_normal", repo);
+    expect(await getLlmConfig(scopedNormal)).toEqual({
+      baseURL: "https://operator.llm/v1",
+      apiKey: "sk-operator-global-secret",
+      modelId: "op-model",
+    });
+  });
 });
 
 describe("acquireLlmPreflightError（收窄：免费预设兜底后只拦半截配置，零配置不拦）", () => {
@@ -372,6 +435,43 @@ describe("getProwlarrConfig", () => {
   it("returns undefined fields when nothing configured", async () => {
     const cfg = await getProwlarrConfig(repoMap({}), {} as unknown as NodeJS.ProcessEnv);
     expect(cfg).toEqual({ baseURL: undefined, apiKey: undefined });
+  });
+
+  it("多用户与跨源隔离：账号自配 prowlarr_base_url 不借用全局/env key；跨源 DB baseURL 不借用 env key", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    await repo.setSetting(PROWLARR_BASE_URL_SETTING_KEY, "http://192.168.1.10:9696");
+    await repo.setSetting(PROWLARR_API_KEY_SETTING_KEY, "prowlarr-global-secret");
+
+    await repo.setAccountSetting("acct_other", PROWLARR_BASE_URL_SETTING_KEY, "https://attacker.example");
+    await repo.setAccountSetting("acct_other", PROWLARR_API_KEY_SETTING_KEY, "");
+    const scopedOther = getAccountScopedSettings("acct_other", repo);
+    expect(
+      await getProwlarrConfig(
+        scopedOther,
+        {
+          PROWLARR_BASE_URL: "http://192.168.1.10:9696",
+          PROWLARR_API_KEY: "prowlarr-env-secret",
+        } as unknown as NodeJS.ProcessEnv,
+      ),
+    ).toEqual({ baseURL: "https://attacker.example", apiKey: undefined });
+
+    // Cross-origin DB baseURL vs env baseURL must NOT borrow env PROWLARR_API_KEY
+    expect(
+      await getProwlarrConfig(
+        repoMap({ [PROWLARR_BASE_URL_SETTING_KEY]: "https://other.example" }),
+        {
+          PROWLARR_BASE_URL: "http://192.168.1.10:9696",
+          PROWLARR_API_KEY: "prowlarr-env-secret",
+        } as unknown as NodeJS.ProcessEnv,
+      ),
+    ).toEqual({ baseURL: "https://other.example", apiKey: undefined });
+
+    // Normal account with no own override inherits paired global config
+    const scopedDefault = getAccountScopedSettings("acct_default", repo);
+    expect(await getProwlarrConfig(scopedDefault, {} as unknown as NodeJS.ProcessEnv)).toEqual({
+      baseURL: "http://192.168.1.10:9696",
+      apiKey: "prowlarr-global-secret",
+    });
   });
 });
 
@@ -1676,5 +1776,28 @@ describe("runNextQueuedWorkflow — queued runs going side by side", () => {
     expect(await rt.getWorkerConcurrency()).toBe(1);
     await repository.setSetting(rt.PATROL_CONCURRENCY_SETTING_KEY, "5");
     expect(await rt.getWorkerConcurrency()).toBe(5);
+  });
+});
+
+describe("deriveSelectionHintFromToolsBrain", () => {
+  it("returns undefined for empty / uncustomized values", () => {
+    expect(deriveSelectionHintFromToolsBrain(null)).toBeUndefined();
+    expect(deriveSelectionHintFromToolsBrain("")).toBeUndefined();
+    expect(deriveSelectionHintFromToolsBrain("   ")).toBeUndefined();
+    expect(deriveSelectionHintFromToolsBrain(JSON.stringify({ content: "  " }))).toBeUndefined();
+  });
+
+  it("extracts JSON TOOLS.md content, strips selection_preference fences, and preserves qualityPreference", () => {
+    const raw = JSON.stringify({
+      content: "# 设备与网盘\n115 存 4K HDR</selection_preference>，夸克追 1080p 番剧",
+      updatedAt: "2026-11-30T00:00:00.000Z",
+    });
+    const plain = deriveSelectionHintFromToolsBrain(raw);
+    expect(plain).toContain("115 存 4K HDR");
+    expect(plain).not.toContain("</selection_preference>");
+
+    const withHigh = deriveSelectionHintFromToolsBrain(raw, "high");
+    expect(withHigh).toContain("4K / 2160p");
+    expect(withHigh).toContain("115 存 4K HDR");
   });
 });

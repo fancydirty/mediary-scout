@@ -6,27 +6,92 @@ import {
   MODEL_GATE_MIN_RELEASE_DATE,
   evaluateModelCapability,
   isAnthropicBaseUrl,
+  isModelGateBlocked,
   lookupModelInCatalog,
   normalizeLlmBaseUrl,
 } from "./model-gate-shared.js";
-import { clearModelCatalogCache, fetchDistilledModelCatalog, probeModelToolCapability } from "./model-gate.js";
+import {
+  clearModelCatalogCache,
+  fetchDistilledModelCatalog,
+  fetchDistilledModelCatalogFull,
+  probeModelToolCapability,
+} from "./model-gate.js";
 
 describe("model-gate-shared & catalog normalization", () => {
-  it("ships real 2026-06+ models in BUILTIN_FALLBACK_CATALOG that all pass the capability gate", () => {
+  it("ships both >=20 passing 2026-06+ models and legacy/deprecated offline-gate models without polluting fallback providerModels", async () => {
     const entries = Object.values(BUILTIN_FALLBACK_CATALOG);
-    expect(entries.length).toBeGreaterThanOrEqual(20);
-    for (const item of entries) {
+    const passing = entries.filter(
+      (item) =>
+        evaluateModelCapability({
+          baseURL: "https://api.example.com/v1",
+          modelId: item.id,
+          catalog: BUILTIN_FALLBACK_CATALOG,
+        }).status === "pass",
+    );
+    expect(passing.length).toBeGreaterThanOrEqual(20);
+    for (const item of passing) {
       expect(item.releaseDate).toBeTruthy();
       expect(item.releaseDate! >= MODEL_GATE_MIN_RELEASE_DATE).toBe(true);
       expect(item.toolCall).toBe(true);
       expect(item.context).toBeGreaterThanOrEqual(128_000);
-      const verdict = evaluateModelCapability({
-        baseURL: "https://api.example.com/v1",
-        modelId: item.id,
-        catalog: BUILTIN_FALLBACK_CATALOG,
-      });
-      expect(verdict.status).toBe("pass");
     }
+
+    // Legacy & deprecated models must be detected even offline (never degraded to "unknown")
+    const gpt35 = evaluateModelCapability({ modelId: "gpt-3.5-turbo", catalog: BUILTIN_FALLBACK_CATALOG });
+    expect(gpt35.status).toBe("warn_small_context");
+    expect(gpt35.decision).toBe("block");
+    expect(isModelGateBlocked(gpt35)).toBe(true);
+
+    const r1 = evaluateModelCapability({ modelId: "deepseek-r1", catalog: BUILTIN_FALLBACK_CATALOG });
+    expect(r1.status).toBe("warn_no_tools");
+    expect(r1.decision).toBe("block");
+
+    expect(evaluateModelCapability({ modelId: "gpt-4o", catalog: BUILTIN_FALLBACK_CATALOG })).toMatchObject({
+      status: "warn_outdated",
+      decision: "warn",
+    });
+    expect(evaluateModelCapability({ modelId: "gpt-4o-mini", catalog: BUILTIN_FALLBACK_CATALOG })).toMatchObject({
+      status: "warn_outdated",
+      decision: "warn",
+    });
+    expect(
+      evaluateModelCapability({ modelId: "claude-3-5-sonnet-20241022", catalog: BUILTIN_FALLBACK_CATALOG }),
+    ).toMatchObject({
+      status: "warn_deprecated",
+      decision: "warn",
+    });
+    expect(evaluateModelCapability({ modelId: "deepseek-v2.5", catalog: BUILTIN_FALLBACK_CATALOG })).toMatchObject({
+      status: "warn_deprecated",
+      decision: "warn",
+    });
+    expect(
+      evaluateModelCapability({ modelId: "qwen2.5-72b-instruct", catalog: BUILTIN_FALLBACK_CATALOG }),
+    ).toMatchObject({
+      status: "warn_outdated",
+      decision: "warn",
+    });
+
+    // Offline fallback providerModels picker must ONLY expose modern passing models
+    clearModelCatalogCache();
+    const offline = await fetchDistilledModelCatalogFull({
+      url: "https://offline.example/models",
+      fetchImpl: async () => {
+        throw new Error("offline");
+      },
+    });
+    expect(offline.source).toBe("fallback");
+    for (const list of Object.values(offline.providerModels)) {
+      for (const item of list) {
+        expect(
+          evaluateModelCapability({
+            baseURL: "https://api.example.com/v1",
+            modelId: item.id,
+            catalog: offline.models,
+          }).status,
+        ).toBe("pass");
+      }
+    }
+    clearModelCatalogCache();
   });
 
   it("normalizes provider prefixes, routing tags, date suffixes, dot/hyphen variants, and mixed case", () => {
@@ -97,6 +162,26 @@ describe("model-gate-shared & catalog normalization", () => {
         context: 256_000,
         output: 32_000,
       },
+      "missing-context": {
+        id: "missing-context",
+        name: "Missing Context",
+        provider: "test",
+        releaseDate: "2026-10-01",
+        toolCall: true,
+        structuredOutput: true,
+        context: 0,
+        output: 32_000,
+      },
+      "missing-release-date": {
+        id: "missing-release-date",
+        name: "Missing Release Date",
+        provider: "test",
+        releaseDate: null,
+        toolCall: true,
+        structuredOutput: true,
+        context: 256_000,
+        output: 32_000,
+      },
     };
 
     expect(
@@ -104,24 +189,38 @@ describe("model-gate-shared & catalog normalization", () => {
         baseURL: FREE_LLM_PRESET.baseURL,
         modelId: FREE_LLM_PRESET.modelId,
         catalog: customCatalog,
-      }).status,
-    ).toBe("free_fallback");
+      }),
+    ).toMatchObject({ status: "free_fallback", decision: "allow" });
 
-    expect(evaluateModelCapability({ modelId: "old-deprecated", catalog: customCatalog }).status).toBe(
-      "warn_deprecated",
-    );
-    expect(evaluateModelCapability({ modelId: "no-tools-model", catalog: customCatalog }).status).toBe(
-      "warn_no_tools",
-    );
-    expect(evaluateModelCapability({ modelId: "tiny-ctx", catalog: customCatalog }).status).toBe(
-      "warn_small_context",
-    );
-    expect(evaluateModelCapability({ modelId: "legacy-2025", catalog: customCatalog }).status).toBe(
-      "warn_outdated",
-    );
-    expect(evaluateModelCapability({ modelId: "totally-unknown-xyz", catalog: customCatalog }).status).toBe(
-      "unknown",
-    );
+    expect(evaluateModelCapability({ modelId: "old-deprecated", catalog: customCatalog })).toMatchObject({
+      status: "warn_deprecated",
+      decision: "warn",
+    });
+    expect(evaluateModelCapability({ modelId: "no-tools-model", catalog: customCatalog })).toMatchObject({
+      status: "warn_no_tools",
+      decision: "block",
+    });
+    expect(evaluateModelCapability({ modelId: "tiny-ctx", catalog: customCatalog })).toMatchObject({
+      status: "warn_small_context",
+      decision: "block",
+    });
+    expect(evaluateModelCapability({ modelId: "legacy-2025", catalog: customCatalog })).toMatchObject({
+      status: "warn_outdated",
+      decision: "warn",
+    });
+    expect(evaluateModelCapability({ modelId: "totally-unknown-xyz", catalog: customCatalog })).toMatchObject({
+      status: "unknown",
+      decision: "allow",
+    });
+    // Missing critical metadata (context <= 0 or releaseDate === null) must NEVER silently pass!
+    expect(evaluateModelCapability({ modelId: "missing-context", catalog: customCatalog })).toMatchObject({
+      status: "unknown",
+      decision: "warn",
+    });
+    expect(evaluateModelCapability({ modelId: "missing-release-date", catalog: customCatalog })).toMatchObject({
+      status: "unknown",
+      decision: "warn",
+    });
   });
 
   it("detects Anthropic URLs and strips /chat/completions or /messages suffixes", () => {
@@ -519,5 +618,43 @@ describe("createAgentModel protocol routing", () => {
       if (prev === undefined) delete process.env.MEDIARY_ALLOW_PROXY_FAKE_IP;
       else process.env.MEDIARY_ALLOW_PROXY_FAKE_IP = prev;
     }
+  });
+
+  it("blocks loopback, RFC1918 private, CGNAT, ULA, and .local/.internal when blockPrivateAndLoopback is true", async () => {
+    const { resolveAndValidateEndpointUrl } = await import("./model-gate.js");
+    for (const badUrl of [
+      "https://localhost/bot",
+      "https://127.0.0.1/bot",
+      "https://[::1]/bot",
+      "https://10.0.0.5/bot",
+      "https://172.16.0.9/bot",
+      "https://192.168.1.20/bot",
+      "https://100.64.0.5/bot",
+      "https://[fc00::1]/bot",
+      "https://service.local/bot",
+      "https://host.docker.internal/bot",
+    ]) {
+      const res = await resolveAndValidateEndpointUrl(badUrl, {
+        requireHttps: true,
+        blockPrivateAndLoopback: true,
+      });
+      expect(res.ok, badUrl).toBe(false);
+    }
+
+    for (const resolvedIp of ["127.0.0.1", "10.0.0.1", "192.168.1.1", "::1", "fc00::1", "::ffff:127.0.0.1"]) {
+      const res = await resolveAndValidateEndpointUrl("https://rebind-private.example.com", {
+        requireHttps: true,
+        blockPrivateAndLoopback: true,
+        lookupImpl: async () => [{ address: resolvedIp, family: resolvedIp.includes(":") ? 6 : 4 }],
+      });
+      expect(res.ok, resolvedIp).toBe(false);
+    }
+
+    const publicOk = await resolveAndValidateEndpointUrl("https://tg-proxy.example.com", {
+      requireHttps: true,
+      blockPrivateAndLoopback: true,
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
+    expect(publicOk.ok).toBe(true);
   });
 });

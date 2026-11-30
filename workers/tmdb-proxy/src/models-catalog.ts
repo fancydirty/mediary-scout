@@ -187,7 +187,7 @@ export function distillModelsDevPayload(
   const models: Record<string, DistilledModelEntry> = {};
   const providerModels: Record<string, DistilledModelEntry[]> = {};
   if (!rawJson || typeof rawJson !== "object" || Array.isArray(rawJson)) {
-    return { v: 2, updatedAt: nowIso, count: 0, models, providerModels };
+    throw new Error("models.dev upstream returned an invalid payload");
   }
 
   const providers = Object.entries(rawJson as Record<string, RawModelsDevProvider>);
@@ -424,6 +424,10 @@ export function distillModelsDevPayload(
     }
     syncPickerWithRetainedModels();
     catalog.count = Object.keys(models).length;
+  }
+
+  if (catalog.count === 0) {
+    throw new Error("models.dev upstream returned 0 eligible models");
   }
 
   return catalog;

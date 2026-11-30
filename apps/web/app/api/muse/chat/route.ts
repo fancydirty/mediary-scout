@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   consumeStream,
@@ -30,13 +29,21 @@ import {
 } from "../../../../lib/muse/compaction";
 import { loadMuseBrainDocs } from "../../../../lib/muse/brain-files";
 import { recordToMuseUIMessage } from "../../../../lib/muse/history-loader";
+import {
+  VALID_CLIENT_MUSE_MESSAGE_ID_RE,
+  canonicalizeClientMuseUserMessageId,
+  museUserMessagePrefix,
+} from "../../../../lib/muse/message-id";
 import { VALID_SPACE_SLUG_RE } from "../../../../lib/spaces/recipe";
 import {
+  AskUserChoiceOutputSchema,
   MUSE_APPROVAL_TOOL_NAMES,
   MuseMessageMetadataSchema,
   buildMuseSystemPrompt,
   createMuseTools,
+  loadMuseAcquisitionPrefs,
   sanitizePendingToolsForModel,
+  type AskUserChoiceOutput,
   type MuseChoiceCardItem,
   type MuseChoiceCardPayload,
   type MuseConfirmCardInput,
@@ -96,12 +103,19 @@ const BUILTIN_SPACE_CONTEXT_LABELS: Record<string, { title: string; headline: st
   health: { title: "片源巡检", headline: "片源巡检" },
 };
 
+const ClientToolOutputSchema = z.object({
+  toolCallId: z.string().trim().min(1).max(160),
+  toolName: z.literal("askUserChoice"),
+  output: AskUserChoiceOutputSchema,
+});
+
 const MuseChatRequestBodySchema = z.object({
-  mode: z.enum(["message", "approval", "regenerate"]).optional(),
+  mode: z.enum(["message", "approval", "tool_output", "regenerate"]).optional(),
   message: IncomingMessageSchema.optional(),
   messageId: z.string().max(120).optional(),
   approval: ApprovalDecisionSchema.optional(),
   approvals: z.array(ApprovalDecisionSchema).max(12).optional(),
+  toolOutputs: z.array(ClientToolOutputSchema).max(6).optional(),
   messages: z.array(IncomingMessageSchema).max(120).optional(),
   storageId: z.string().max(120).optional(),
   spaceContext: SpaceContextSchema.optional(),
@@ -120,12 +134,19 @@ interface ApprovalDecisionPayload {
   } | undefined;
 }
 
+interface ClientToolOutputPayload {
+  toolCallId: string;
+  toolName: "askUserChoice";
+  output: AskUserChoiceOutput;
+}
+
 interface MuseChatRequestBody {
-  mode?: "message" | "approval" | "regenerate" | undefined;
+  mode?: "message" | "approval" | "tool_output" | "regenerate" | undefined;
   message?: UIMessage | undefined;
   messageId?: string | undefined;
   approval?: ApprovalDecisionPayload | undefined;
   approvals?: ApprovalDecisionPayload[] | undefined;
+  toolOutputs?: ClientToolOutputPayload[] | undefined;
   messages?: UIMessage[] | undefined;
   storageId?: string | undefined;
   spaceContext?: { slug: string; title: string; headline?: string | undefined } | undefined;
@@ -135,7 +156,37 @@ function buildDemoReplyStream(
   messages: UIMessage[],
   libEntries: Awaited<ReturnType<typeof getCinemaLibraryData>>["posterEntries"],
   isApprovalContinuation: boolean,
+  isToolOutputContinuation = false,
 ) {
+  if (isToolOutputContinuation) {
+    const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
+    const answeredChoice = (lastAssistant?.parts ?? []).find((p) => {
+      const rec = p as { type?: string; toolName?: string; state?: string; output?: { selectedLabel?: string } };
+      return (
+        (rec.type === "tool-askUserChoice" || (rec.type === "dynamic-tool" && rec.toolName === "askUserChoice")) &&
+        rec.state === "output-available"
+      );
+    }) as { output?: { selectedLabel?: string } } | undefined;
+    const chosen = answeredChoice?.output?.selectedLabel ?? "你的选项";
+    const stream = createUIMessageStream({
+      originalMessages: messages,
+      generateId: generateAssistantMessageId,
+      execute: ({ writer }) => {
+        const textId = `demo_choice_${Date.now()}`;
+        writer.write({ type: "start-step" });
+        writer.write({ type: "text-start", id: textId });
+        writer.write({
+          type: "text-delta",
+          id: textId,
+          delta: `收到你选的「${chosen}」！演示模式下我先确认你的偏好；自部署配置好模型后会立刻结合你的片库和网盘为你精准推进下一步。`,
+        });
+        writer.write({ type: "text-end", id: textId });
+        writer.write({ type: "finish-step" });
+      },
+    });
+    return createUIMessageStreamResponse({ stream });
+  }
+
   // Handle Demo approval continuation cleanly so visitors can click Confirm / Reject
   if (isApprovalContinuation) {
     const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
@@ -424,6 +475,183 @@ function extractApprovalDecisionsFromClientMessage(msg: UIMessage | undefined): 
   return out;
 }
 
+/**
+ * Safely apply verified client-side interactive tool outputs (`askUserChoice`) ONLY onto
+ * genuine `input-available` tool parts already persisted on the trailing assistant message.
+ * Authoritatively resolves `selectedLabel`/`tmdbId`/`mediaType` from the server-persisted
+ * `input.options` so untrusted clients can NEVER spoof arbitrary labels or inject prompt text.
+ */
+const WEB_TAINT_TOOL_NAMES = new Set(["webSearchMedia", "readWebPage"]);
+
+/**
+ * Returns true if the active user turn (from the last `user` message through the trailing
+ * assistant steps) has already invoked `webSearchMedia` or `readWebPage`.
+ * Used to preserve the prompt-injection taint gate across `askUserChoice` / approval continuations.
+ */
+function hasExternalWebContentInActiveTurn(messages: readonly MuseUIMessage[]): boolean {
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === "user") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  const start = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
+  for (let i = start; i < messages.length; i += 1) {
+    const msg = messages[i];
+    if (!msg || msg.role !== "assistant" || !Array.isArray(msg.parts)) continue;
+    for (const part of msg.parts) {
+      const p = part as { type?: string; toolName?: string };
+      const name =
+        p.type === "dynamic-tool"
+          ? (p.toolName ?? "")
+          : typeof p.type === "string" && p.type.startsWith("tool-")
+            ? p.type.slice("tool-".length)
+            : "";
+      if (WEB_TAINT_TOOL_NAMES.has(name)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true when an `askUserChoice` tool part at `idx` already has a subsequent
+ * continuation step/text/tool call in the same assistant message, meaning that choice
+ * has been settled forever and MUST NOT be replayed to trigger duplicate LLM generations.
+ */
+function hasAskUserChoiceContinuation(parts: readonly unknown[], idx: number): boolean {
+  for (let j = idx + 1; j < parts.length; j += 1) {
+    const later = parts[j] as { type?: string; toolName?: string; text?: string } | undefined;
+    if (!later) continue;
+    if (later.type === "step-start") return true;
+    if (later.type === "text" && typeof later.text === "string" && later.text.trim().length > 0) {
+      return true;
+    }
+    if (typeof later.type === "string" && later.type.startsWith("tool-") && later.type !== "tool-askUserChoice") {
+      return true;
+    }
+    if (later.type === "dynamic-tool" && later.toolName !== "askUserChoice") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function applyVerifiedClientToolOutputs(
+  canonicalMessages: MuseUIMessage[],
+  outputs: readonly ClientToolOutputPayload[],
+  expectedMessageId?: string | undefined,
+): { updated: MuseUIMessage[]; matchedCount: number } {
+  if (outputs.length === 0 || canonicalMessages.length === 0) {
+    return { updated: canonicalMessages, matchedCount: 0 };
+  }
+  const outputByCallId = new Map(outputs.map((o) => [o.toolCallId, o]));
+  const lastIdx = canonicalMessages.length - 1;
+  const trailing = canonicalMessages[lastIdx]!;
+  if (trailing.role !== "assistant") {
+    return { updated: canonicalMessages, matchedCount: 0 };
+  }
+  if (expectedMessageId && trailing.id !== expectedMessageId) {
+    return { updated: canonicalMessages, matchedCount: 0 };
+  }
+
+  let matchedCount = 0;
+  const nextParts = trailing.parts.map((part, idx) => {
+    const p = part as {
+      type?: string;
+      toolName?: string;
+      toolCallId?: string;
+      state?: string;
+      input?: {
+        options?: Array<{
+          id?: string;
+          label?: string;
+          tmdbId?: number;
+          mediaType?: "movie" | "tv" | "anime";
+        }>;
+      };
+      output?: { selectedId?: string };
+    };
+    const name = p.toolName ?? (typeof p.type === "string" ? p.type.replace(/^tool-/, "") : "");
+    if (name !== "askUserChoice" || !p.toolCallId) return part;
+
+    const incoming = outputByCallId.get(p.toolCallId);
+    if (!incoming) return part;
+
+    // Idempotent retry of an interrupted continuation stream ONLY if:
+    //  1. `selectedId` matches verbatim, AND
+    //  2. NO subsequent continuation step/text/tool call has landed yet!
+    // Once a continuation has already completed, replay is strictly rejected (409).
+    if (p.state === "output-available") {
+      if (
+        p.output?.selectedId === incoming.output.selectedId &&
+        !hasAskUserChoiceContinuation(trailing.parts, idx)
+      ) {
+        matchedCount += 1;
+      }
+      return part;
+    }
+    if (p.state !== "input-available") {
+      return part;
+    }
+
+    const persistedOptions = Array.isArray(p.input?.options) ? p.input.options : [];
+    const matchedOpt = persistedOptions.find((opt) => opt?.id === incoming.output.selectedId);
+    if (!matchedOpt || !matchedOpt.id || !matchedOpt.label) {
+      return part;
+    }
+
+    matchedCount += 1;
+    const verifiedOutput: AskUserChoiceOutput = {
+      selectedId: matchedOpt.id,
+      selectedLabel: matchedOpt.label,
+      ...(typeof matchedOpt.tmdbId === "number" ? { tmdbId: matchedOpt.tmdbId } : {}),
+      ...(matchedOpt.mediaType ? { mediaType: matchedOpt.mediaType } : {}),
+    };
+
+    return {
+      ...part,
+      state: "output-available",
+      output: verifiedOutput,
+    };
+  }) as MuseUIMessage["parts"];
+
+  if (matchedCount === 0) {
+    return { updated: canonicalMessages, matchedCount: 0 };
+  }
+
+  const updated = [...canonicalMessages];
+  updated[lastIdx] = { ...trailing, parts: nextParts };
+  return { updated, matchedCount };
+}
+
+function extractClientToolOutputsFromClientMessage(msg: UIMessage | undefined): ClientToolOutputPayload[] {
+  if (!msg || msg.role !== "assistant") return [];
+  const out: ClientToolOutputPayload[] = [];
+  for (const part of msg.parts) {
+    const p = part as {
+      type?: string;
+      toolName?: string;
+      toolCallId?: string;
+      state?: string;
+      output?: unknown;
+    };
+    const name = p.toolName ?? (typeof p.type === "string" ? p.type.replace(/^tool-/, "") : "");
+    if (name !== "askUserChoice" || p.state !== "output-available" || !p.toolCallId) continue;
+    const parsed = AskUserChoiceOutputSchema.safeParse(p.output);
+    if (parsed.success) {
+      out.push({
+        toolCallId: p.toolCallId,
+        toolName: "askUserChoice",
+        output: parsed.data,
+      });
+    }
+  }
+  return out;
+}
+
 function sanitizeIncomingUserParts(rawParts: unknown): MuseUIMessage["parts"] {
   if (!Array.isArray(rawParts)) return [];
   const cleaned: MuseUIMessage["parts"] = [];
@@ -443,19 +671,14 @@ function sanitizeIncomingUserParts(rawParts: unknown): MuseUIMessage["parts"] {
   return cleaned;
 }
 
-function accountIdTag(accountId: string): string {
-  return createHash("sha256").update(accountId, "utf8").digest("hex").slice(0, 10);
-}
-
 function resolveSafeUserMessageId(
   rawId: unknown,
   accountId: string,
   canonicalMessages: readonly MuseUIMessage[],
 ): string {
-  const tag = accountIdTag(accountId);
-  const prefix = `muse_u_${tag}_`;
+  const prefix = museUserMessagePrefix(accountId);
   const cleaned = typeof rawId === "string" ? rawId.trim() : "";
-  if (!cleaned || !/^[A-Za-z0-9_-]{1,80}$/.test(cleaned)) {
+  if (!cleaned || !VALID_CLIENT_MUSE_MESSAGE_ID_RE.test(cleaned)) {
     return `${prefix}${generateUserMessageId().replace(/^muse_u_/, "")}`;
   }
   const existing = canonicalMessages.find((m) => m.id === cleaned);
@@ -465,14 +688,7 @@ function resolveSafeUserMessageId(
   // Always scope client-supplied IDs by account hash so two accounts can NEVER collide
   // on the global `muse_messages.id` primary key; append a deterministic hash suffix when
   // shortening long unprefixed IDs so distinct client IDs sharing a 64-char prefix never collide.
-  if (cleaned.startsWith(prefix)) {
-    return cleaned;
-  }
-  if (cleaned.length <= 64) {
-    return `${prefix}${cleaned}`;
-  }
-  const suffixHash = createHash("sha256").update(cleaned).digest("hex").slice(0, 12);
-  return `${prefix}${cleaned.slice(0, 51)}_${suffixHash}`;
+  return canonicalizeClientMuseUserMessageId(accountId, cleaned);
 }
 
 function hasMeaningfulAssistantParts(parts: readonly unknown[] | undefined): boolean {
@@ -536,8 +752,11 @@ export async function POST(request: NextRequest) {
     const isDemoApproval =
       body.mode === "approval" ||
       (last?.role === "assistant" && extractApprovalDecisionsFromClientMessage(last).length > 0);
+    const isDemoToolOutput =
+      body.mode === "tool_output" ||
+      (last?.role === "assistant" && extractClientToolOutputsFromClientMessage(last).length > 0);
     const lib = await getCinemaLibraryData(storageId);
-    return buildDemoReplyStream(clientMessages, lib.posterEntries, isDemoApproval);
+    return buildDemoReplyStream(clientMessages, lib.posterEntries, isDemoApproval, isDemoToolOutput);
   }
 
   const settings = getAccountScopedSettings(accountId);
@@ -548,7 +767,7 @@ export async function POST(request: NextRequest) {
   }
 
   const scope = await getActiveWorkspaceScope(storageId);
-  const [memories, operationalLessons, brainDocs, existingSpaces, threadState, threadEpochAtStart] =
+  const [memories, operationalLessons, brainDocs, existingSpaces, threadState, threadEpochAtStart, acquisitionPrefs] =
     await Promise.all([
       repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
       repo.listAgentMemories
@@ -558,6 +777,7 @@ export async function POST(request: NextRequest) {
       repo.listMuseSpaces ? repo.listMuseSpaces(accountId) : Promise.resolve([]),
       repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
       repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY),
+      loadMuseAcquisitionPrefs(settings),
     ]);
 
   // ---- Server-Owned Single-Thread History ----
@@ -601,8 +821,25 @@ export async function POST(request: NextRequest) {
   const explicitMode = body.mode;
 
   let isApprovalContinuation = false;
+  let isToolOutputContinuation = false;
   let regenerateTargetId: string | null = null;
   let claimedApprovalKeys: string[] = [];
+
+  const incomingDecisions: ApprovalDecisionPayload[] = body.approvals?.length
+    ? body.approvals
+    : body.approval
+      ? [body.approval]
+      : clientLast?.role === "assistant"
+        ? extractApprovalDecisionsFromClientMessage(clientLast)
+        : [];
+  const incomingOutputs: ClientToolOutputPayload[] = body.toolOutputs?.length
+    ? body.toolOutputs
+    : clientLast?.role === "assistant"
+      ? extractClientToolOutputsFromClientMessage(clientLast)
+      : [];
+
+  const wantsApprovalContinuation = explicitMode === "approval" || incomingDecisions.length > 0;
+  const wantsToolOutputContinuation = explicitMode === "tool_output" || incomingOutputs.length > 0;
 
   if (explicitMode === "regenerate") {
     // Validate optional target messageId against trailing assistant row so a stale tab
@@ -621,46 +858,64 @@ export async function POST(request: NextRequest) {
     if (canonicalMessages.length === 0) {
       return NextResponse.json({ error: "当前没有可重新生成的对话内容" }, { status: 400 });
     }
-  } else if (
-    explicitMode === "approval" ||
-    (body.approvals && body.approvals.length > 0) ||
-    body.approval ||
-    (clientLast?.role === "assistant" && extractApprovalDecisionsFromClientMessage(clientLast).length > 0)
-  ) {
-    const incomingDecisions: ApprovalDecisionPayload[] = body.approvals?.length
-      ? body.approvals
-      : body.approval
-        ? [body.approval]
-        : extractApprovalDecisionsFromClientMessage(clientLast);
-
-    const claimKeys = incomingDecisions.map((d) => `${accountId}:${d.id}`);
+  } else if (wantsApprovalContinuation || wantsToolOutputContinuation) {
+    const claimKeys = [
+      ...incomingDecisions.map((d) => `${accountId}:${d.id}`),
+      ...incomingOutputs.map((o) => `${accountId}:tool_output:${o.toolCallId}`),
+    ];
     if (claimKeys.some((k) => inFlightApprovalClaims.has(k))) {
       return NextResponse.json(
-        { error: "该确认请求正在处理中，请稍候。" },
+        { error: wantsApprovalContinuation ? "该确认请求正在处理中，请稍候。" : "正在处理你的选择，请稍候。" },
         { status: 409 },
       );
     }
     for (const k of claimKeys) inFlightApprovalClaims.add(k);
     claimedApprovalKeys = claimKeys;
 
-    const { updated, matchedCount } = applyVerifiedApprovalDecisions(
-      canonicalMessages,
-      incomingDecisions,
-      body.messageId ?? (clientLast?.role === "assistant" ? clientLast.id : undefined),
-    );
-    if (matchedCount === 0) {
+    const targetMessageId =
+      body.messageId ?? (clientLast?.role === "assistant" ? clientLast.id : undefined);
+    let totalMatched = 0;
+
+    if (incomingDecisions.length > 0) {
+      const approvalRes = applyVerifiedApprovalDecisions(
+        canonicalMessages,
+        incomingDecisions,
+        targetMessageId,
+      );
+      if (approvalRes.matchedCount > 0) {
+        canonicalMessages = approvalRes.updated;
+        isApprovalContinuation = true;
+        totalMatched += approvalRes.matchedCount;
+      }
+    }
+
+    if (incomingOutputs.length > 0) {
+      const outputRes = applyVerifiedClientToolOutputs(
+        canonicalMessages,
+        incomingOutputs,
+        targetMessageId,
+      );
+      if (outputRes.matchedCount > 0) {
+        canonicalMessages = outputRes.updated;
+        isToolOutputContinuation = true;
+        totalMatched += outputRes.matchedCount;
+      }
+    }
+
+    if (totalMatched === 0) {
       for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
       claimedApprovalKeys = [];
       return NextResponse.json(
-        { error: "未找到对应的待确认操作，可能已经处理完成，请刷新查看最新状态。" },
+        {
+          error: wantsApprovalContinuation
+            ? "未找到对应的待确认操作，可能已经处理完成，请刷新查看最新状态。"
+            : "未找到对应的互动选项，可能已经选择完成，请刷新查看最新状态。",
+        },
         { status: 409 },
       );
     }
-    canonicalMessages = updated;
-    isApprovalContinuation = true;
 
-    // Immediately persist the user's approval decision so even if the LLM stream fails mid-turn,
-    // the card never reverts to a stale clickable pending state. Release claims if persistence rejects!
+    // Immediately persist the user's approval/choice decisions so refreshing mid-stream never loses them!
     const settledAssistant = canonicalMessages[canonicalMessages.length - 1]!;
     if (repo.appendMuseMessage) {
       try {
@@ -762,9 +1017,11 @@ export async function POST(request: NextRequest) {
       brainDocs,
       existingSpaces,
       threadState,
+      acquisitionPrefs,
       ...(resolvedSpaceContext ? { spaceContext: resolvedSpaceContext } : {}),
     });
 
+    const activeTurnWebTainted = hasExternalWebContentInActiveTurn(canonicalMessages);
     const tools = createMuseTools({
       repo,
       accountId,
@@ -772,6 +1029,7 @@ export async function POST(request: NextRequest) {
       storageId,
       llmCfg,
       requireApproval: true,
+      initialWebContentTainted: activeTurnWebTainted,
     });
 
     // Working-context slice: strictly post-compaction window capped at `workingWindowCap`
@@ -819,7 +1077,7 @@ export async function POST(request: NextRequest) {
     // Close `ai@6.0.201` bug where `ignoreIncompleteToolCalls` forgets `approval-requested`
     // and orphaned historical `approval-responded` tool parts.
     const sanitizedForModel = sanitizePendingToolsForModel(validatedMessages, {
-      preserveLastAssistant: isApprovalContinuation,
+      preserveLastAssistant: isApprovalContinuation || isToolOutputContinuation,
     });
 
     const rawModelMessages = await convertToModelMessages(sanitizedForModel, {
@@ -829,18 +1087,22 @@ export async function POST(request: NextRequest) {
 
     // Layer-1 zero-cost context pruning:
     // - Prune stale reasoning & bulky read-tool JSON STRICTLY BEFORE the last `user` turn!
+    // - Prune ALL previous-turn external web results (`webSearchMedia` / `readWebPage`) so
+    //   untrusted webpage text can never persist across turns to trigger indirect injection.
     // - NEVER prune `reasoning` OR `toolCalls` inside the active turn (`lastUserModelIdx..end`,
     //   already bounded by `stepCountIs(10)`): dropping an active-turn tool call while retaining
     //   its sibling `reasoning` block leaves consecutive `assistant` messages and triggers
     //   HTTP 400 on Anthropic / strict role-alternating endpoints during multi-step approval!
     const readToolsToPrune = [
       {
+        type: "all" as const,
+        tools: ["webSearchMedia", "readWebPage"],
+      },
+      {
         type: "before-last-4-messages" as const,
         tools: [
           "queryLibrary",
           "searchTmdb",
-          "webSearchMedia",
-          "readWebPage",
           "inspectDrivesAndQueue",
           "presentMediaChoices",
         ],

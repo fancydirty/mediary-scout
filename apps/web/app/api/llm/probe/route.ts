@@ -12,8 +12,6 @@ import {
 } from "../../../../lib/llm-endpoint-guard";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
-  LLM_API_KEY_SETTING_KEY,
-  LLM_BASE_URL_SETTING_KEY,
   getAccountScopedSettings,
   getCurrentAccountId,
   resolveAgentModelConfig,
@@ -53,8 +51,10 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: urlCheck.error }, { status: 400 });
   }
 
-  const savedBaseURL = (await settings.getSetting(LLM_BASE_URL_SETTING_KEY))?.trim() || resolved.baseURL || "";
-  const savedKey = (await settings.getSetting(LLM_API_KEY_SETTING_KEY))?.trim() || resolved.apiKey || "";
+  // Always pair (savedBaseURL, savedKey) strictly from the ownership-isolated resolved config
+  // so an account-owned baseURL can NEVER borrow an operator's global/env API key!
+  const savedBaseURL = resolved.baseURL ?? "";
+  const savedKey = resolved.apiKey ?? "";
   const apiKey = body.clearApiKey
     ? ""
     : resolveSafeProbeApiKey({

@@ -4,9 +4,15 @@ vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 
 const runScheduledType3 = vi.fn();
 const workerHasConfiguredDrive = vi.fn(async () => true);
+const requireAuthenticatedAccountId = vi.fn(async () => "acct_default");
+const resolveCurrentIsOwner = vi.fn(async () => true);
 vi.mock("../lib/workflow-runtime", () => ({
+  requireAuthenticatedAccountId: () => requireAuthenticatedAccountId(),
   runScheduledType3: (...args: unknown[]) => runScheduledType3(...args),
   workerHasConfiguredDrive: () => workerHasConfiguredDrive(),
+}));
+vi.mock("../lib/settings-attention-server", () => ({
+  resolveCurrentIsOwner: () => resolveCurrentIsOwner(),
 }));
 
 import { runPatrolNowAction } from "./actions";
@@ -15,6 +21,8 @@ const prevDemo = process.env.MEDIA_TRACK_DEMO_MODE;
 afterEach(() => {
   vi.clearAllMocks();
   workerHasConfiguredDrive.mockResolvedValue(true);
+  requireAuthenticatedAccountId.mockResolvedValue("acct_default");
+  resolveCurrentIsOwner.mockResolvedValue(true);
   if (prevDemo === undefined) delete process.env.MEDIA_TRACK_DEMO_MODE;
   else process.env.MEDIA_TRACK_DEMO_MODE = prevDemo;
 });
@@ -25,8 +33,24 @@ describe("runPatrolNowAction", () => {
     workerHasConfiguredDrive.mockResolvedValue(false);
     expect(await runPatrolNowAction()).toEqual({
       success: false,
-      message: "尚未连接任何网盘，请先在「网盘连接」中绑定网盘后再巡检。",
+      message: "尚未连接任何网盘，请先在「设置 → 网盘」中绑定网盘后再巡检。",
     });
+    expect(runScheduledType3).not.toHaveBeenCalled();
+  });
+
+  it("refuses unauthenticated callers before running patrol", async () => {
+    delete process.env.MEDIA_TRACK_DEMO_MODE;
+    requireAuthenticatedAccountId.mockRejectedValueOnce(new Error("请先登录"));
+    const res = await runPatrolNowAction();
+    expect(res.success).toBe(false);
+    expect(runScheduledType3).not.toHaveBeenCalled();
+  });
+
+  it("refuses non-owner callers before running patrol", async () => {
+    delete process.env.MEDIA_TRACK_DEMO_MODE;
+    resolveCurrentIsOwner.mockResolvedValueOnce(false);
+    const res = await runPatrolNowAction();
+    expect(res.success).toBe(false);
     expect(runScheduledType3).not.toHaveBeenCalled();
   });
 

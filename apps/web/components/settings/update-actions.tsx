@@ -7,6 +7,8 @@ import { AUTO_UPDATE_HOURS } from "../../lib/auto-update-schedule";
 import { copyText } from "../../lib/copy-text";
 import { ACTIVE_UPDATER_PHASES as ACTIVE } from "../../lib/update-state";
 import type { UpdaterStatus } from "../../lib/updater-client";
+import { Button } from "../ui/button";
+import { Switch } from "../ui/switch";
 
 const PROGRESS: Record<string, number> = { waiting: 5, backing_up: 15, building: 50, switching: 80, verifying: 92 };
 
@@ -58,20 +60,30 @@ export function UpdateNowButton({ tag, initial }: { tag: string | null; initial:
 
   if (running && status) {
     return (
-      <div className="update-progress" role="status">
-        <div className="update-muted">{message || status.message}</div>
-        <div className="update-bar">
-          <i style={{ width: `${shown.current}%` }} />
+      <div className="mt-4 flex flex-col gap-2" role="status">
+        <div className="text-xs text-[var(--m2-ink-2)]">{message || status.message}</div>
+        <div
+          role="progressbar"
+          aria-valuenow={shown.current}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          className="h-2 w-full overflow-hidden rounded-full bg-[var(--m2-progress-track)]"
+        >
+          <div
+            className="h-full rounded-full bg-[var(--m2-accent)] transition-[width] duration-300"
+            style={{ width: `${shown.current}%` }}
+          />
         </div>
       </div>
     );
   }
   if (!tag) return null;
   return (
-    <div className="update-now">
-      <button
+    <div className="mt-4 flex flex-wrap items-center gap-3">
+      <Button
         type="button"
-        className="primary-button"
+        variant="primary"
+        size="sm"
         disabled={pending}
         onClick={() => {
           startTransition(() => {
@@ -98,8 +110,8 @@ export function UpdateNowButton({ tag, initial }: { tag: string | null; initial:
         }}
       >
         立即更新
-      </button>
-      {message ? <span className="update-muted">{message}</span> : null}
+      </Button>
+      {message ? <span className="text-xs text-[var(--m2-ink-2)]">{message}</span> : null}
     </div>
   );
 }
@@ -133,19 +145,18 @@ export function AutoUpdateSwitch({ initial }: { initial: { enabled: boolean; tim
   };
 
   return (
-    <div className="update-auto-row">
-      <label className="service-toggle">
-        <input
-          type="checkbox"
-          role="switch"
+    <div className="flex flex-wrap items-center gap-3">
+      <div className="inline-flex items-center gap-2.5">
+        <Switch
           checked={enabled}
           disabled={pending}
-          onChange={(event) => save({ enabled: event.target.checked, time })}
+          onCheckedChange={(checked) => save({ enabled: checked, time })}
+          aria-label="每天自动更新"
         />
-        每天自动更新
-      </label>
+        <span className="text-[13px] font-medium text-[var(--m2-ink)]">每天自动更新</span>
+      </div>
       <select
-        className="setting-control"
+        className="m2-select m2-tabular !w-[104px]"
         value={time}
         disabled={pending}
         aria-label="自动更新的时间（北京时间）"
@@ -157,8 +168,8 @@ export function AutoUpdateSwitch({ initial }: { initial: { enabled: boolean; tim
           </option>
         ))}
       </select>
-      <span className="update-faint">北京时间</span>
-      {note ? <span className="update-muted">{note}</span> : null}
+      <span className="text-xs text-[var(--m2-ink-3)]">北京时间</span>
+      {note ? <span className="text-xs text-[var(--m2-ink-2)]">{note}</span> : null}
     </div>
   );
 }
@@ -167,9 +178,10 @@ export function CheckUpdatesButton() {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   return (
-    <button
+    <Button
       type="button"
-      className="ghost-button"
+      variant="ghost"
+      size="sm"
       disabled={pending}
       onClick={() => {
         startTransition(() => {
@@ -181,16 +193,17 @@ export function CheckUpdatesButton() {
       }}
     >
       {pending ? "检查中…" : "检查更新"}
-    </button>
+    </Button>
   );
 }
 
 export function CopyCommandButton({ command }: { command: string }) {
   const [copied, setCopied] = useState(false);
   return (
-    <button
+    <Button
       type="button"
-      className="ghost-button"
+      variant="secondary"
+      size="sm"
       onClick={() => {
         void copyText(command).then((ok) => {
           setCopied(ok);
@@ -199,7 +212,7 @@ export function CopyCommandButton({ command }: { command: string }) {
       }}
     >
       {copied ? "已复制" : "复制"}
-    </button>
+    </Button>
   );
 }
 

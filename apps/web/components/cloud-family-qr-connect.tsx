@@ -1,8 +1,9 @@
 "use client";
 
-import { LoaderCircle, QrCode, RefreshCw } from "lucide-react";
+import { Check, LoaderCircle, QrCode, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "../lib/use-router";
+import { Button } from "./ui/button";
 
 type Session = { token: string; qrcodeContent: string };
 type Phase = "idle" | "loading" | "waiting" | "scanned" | "confirming" | "done" | "expired" | "error";
@@ -25,7 +26,7 @@ function statusLabel(phase: Phase, app: string): string {
 
 /** 按钮图标随之切换:生成中显示 spinner(可重入态显示刷新),其余显示二维码。 */
 function buttonIcon(phase: Phase) {
-  if (phase === "loading") return <LoaderCircle size={14} className="spin" aria-hidden />;
+  if (phase === "loading") return <LoaderCircle size={14} className="animate-spin" aria-hidden />;
   if (phase === "waiting" || phase === "scanned" || phase === "expired") {
     return <RefreshCw size={14} aria-hidden />;
   }
@@ -148,32 +149,51 @@ function FamilyQrConnectBody({ brand }: { brand: keyof typeof BRANDS }) {
   }
 
   return (
-    <div className="qr-connect">
-      <div className="qr-connect-controls">
-        <button
-          className="primary-button"
+    <div className="space-y-3.5">
+      <div className="flex flex-wrap items-center gap-3">
+        <Button
           type="button"
+          variant="primary"
+          size="sm"
+          className="h-10 px-4"
           onClick={start}
           disabled={phase === "loading" || phase === "confirming"}
         >
           {buttonIcon(phase)}
           {phase === "idle" || phase === "done" ? "生成二维码" : "重新生成"}
-        </button>
+        </Button>
       </div>
-      <p className="qr-hint">用手机{config.app}扫码登录；cookie 持久化到数据库，自动用于后续转存。</p>
+      <p className="text-xs leading-relaxed text-[var(--m2-ink-2)]">
+        用手机{config.app}扫码登录；凭证持久化到本机数据库，自动用于后续转存。
+      </p>
       {session && (phase === "waiting" || phase === "scanned" || phase === "confirming") ? (
-        <div className="qr-frame">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={`${config.api}/image?content=${encodeURIComponent(session.qrcodeContent)}`}
-            alt={`${config.label}登录二维码`}
-          />
-          <span className={`qr-status ${phase}`}>{statusLabel(phase, config.app)}</span>
+        <div className="flex flex-col items-center gap-3 rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-5 py-6 text-center">
+          <div className="rounded-2xl bg-white p-3 shadow-sm">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={`${config.api}/image?content=${encodeURIComponent(session.qrcodeContent)}`}
+              alt={`${config.label}登录二维码`}
+              className="block h-[184px] w-[184px] max-w-full object-contain"
+            />
+          </div>
+          <span className={phase === "waiting" ? "m2-badge" : "m2-badge m2-badge-ok"}>
+            {phase === "confirming" ? <LoaderCircle size={12} className="animate-spin" aria-hidden /> : null}
+            {statusLabel(phase, config.app)}
+          </span>
         </div>
       ) : null}
       {message ? (
-        <p className="panel-note" style={{ marginTop: 10 }}>
-          {message}
+        <p
+          className={`flex items-center gap-1.5 text-xs leading-relaxed ${
+            phase === "done"
+              ? "font-medium text-[var(--m2-accent-text)]"
+              : phase === "expired"
+                ? "text-[var(--m2-warn)]"
+                : "text-[var(--m2-danger)]"
+          }`}
+        >
+          {phase === "done" ? <Check size={14} aria-hidden /> : null}
+          <span>{message}</span>
         </p>
       ) : null}
     </div>

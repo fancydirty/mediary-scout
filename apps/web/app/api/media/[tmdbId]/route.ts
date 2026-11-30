@@ -6,11 +6,14 @@ import {
   ensureVirtualEmbyToken,
   isMeaningfulResumePosition,
   isVirtualEmbyEnabled,
+  normalizeSubtitleScopeKey,
+  parseSubtitleDefaultsMap,
+  subtitleDefaultsSettingKey,
   type LocalSubtitle,
   type MediaType,
 } from "@media-track/workflow";
 import { isDemoMode } from "../../../../lib/demo-mode";
-import { getDetailView, type DetailView } from "../../../../lib/title-hub";
+import { getDetailView, type DetailView } from "../../../../lib/library-catalog";
 import {
   getCurrentAccountId,
   getWorkflowRepository,
@@ -52,6 +55,12 @@ export async function GET(
   context: { params: Promise<{ tmdbId: string }> },
 ) {
   await connection();
+  const demo = isDemoMode();
+  const accountId = await getCurrentAccountId();
+  if (!demo && (!accountId || accountId === "acct_unauthenticated")) {
+    return NextResponse.json({ error: "请先登录" }, { status: 401, headers: { "Cache-Control": "no-store" } });
+  }
+
   const { tmdbId: rawId } = await context.params;
   const tmdbId = Number(rawId);
   if (!Number.isInteger(tmdbId) || tmdbId <= 0) {
@@ -74,11 +83,6 @@ export async function GET(
   }
 
   const repo = getWorkflowRepository();
-  const demo = isDemoMode();
-  const accountId = await getCurrentAccountId();
-  if (!demo && (!accountId || accountId === "acct_unauthenticated")) {
-    return NextResponse.json({ error: "请先登录" }, { status: 401 });
-  }
   const playbackTokens: Record<string, string> = {};
 
   if (!demo && accountId && accountId !== "acct_unauthenticated" && (await isVirtualEmbyEnabled(repo))) {
@@ -135,7 +139,14 @@ export async function GET(
       ? await repo.listLocalSubtitles({ accountId, tmdbId, mediaType })
       : [];
 
-  const formattedSubtitles = formatSheetSubtitles(subtitles);
+  const savedDefaults =
+    accountId && accountId !== "acct_unauthenticated" && typeof repo.getAccountSetting === "function"
+      ? parseSubtitleDefaultsMap(
+          await repo.getAccountSetting(accountId, subtitleDefaultsSettingKey(mediaType, tmdbId)),
+        )
+      : {};
+
+  const formattedSubtitles = formatSheetSubtitles(subtitles, savedDefaults);
 
   return NextResponse.json<MediaSheetResponse>(
     {
@@ -150,18 +161,15 @@ export async function GET(
   );
 }
 
-function normalizeSubtitleScopeKey(seasonNumber: number, episodeCode: string): string {
-  const cleaned = episodeCode.trim().toUpperCase();
-  const epMatch = /^(?:S\d{1,3})?E(\d{1,4})$/i.exec(cleaned);
-  const normCode = epMatch ? `E${String(Number(epMatch[1])).padStart(2, "0")}` : cleaned;
-  return `${seasonNumber}:${normCode}`;
-}
-
-function formatSheetSubtitles(subtitles: readonly LocalSubtitle[]): MediaSheetSubtitle[] {
+function formatSheetSubtitles(
+  subtitles: readonly LocalSubtitle[],
+  savedDefaults: Record<string, string> = {},
+): MediaSheetSubtitle[] {
   // Compute deduplicated `#1/#2` labels and `isDefault` strictly PER EPISODE scope
   // (`seasonNumber:normalizedEpisodeCode`) so E01 / S01E01 share one scope and never drift!
   const totalsByScope = new Map<string, Map<string, number>>();
   const defaultIdByScope = new Map<string, string>();
+  const idsByScope = new Map<string, Set<string>>();
   const textByScope = new Map<string, LocalSubtitle[]>();
 
   const baseLabels = subtitles.map((sub) => {
@@ -180,6 +188,12 @@ function formatSheetSubtitles(subtitles: readonly LocalSubtitle[]): MediaSheetSu
       totalsByScope.set(scopeKey, map);
     }
     map.set(baseLabel, (map.get(baseLabel) ?? 0) + 1);
+    let scopeIds = idsByScope.get(scopeKey);
+    if (!scopeIds) {
+      scopeIds = new Set<string>();
+      idsByScope.set(scopeKey, scopeIds);
+    }
+    scopeIds.add(sub.id);
     if (sub.ext !== "sup") {
       const list = textByScope.get(scopeKey) ?? [];
       list.push(sub);
@@ -187,7 +201,13 @@ function formatSheetSubtitles(subtitles: readonly LocalSubtitle[]): MediaSheetSu
     }
   });
 
-  for (const [scopeKey, textList] of textByScope) {
+  for (const [scopeKey, scopeIds] of idsByScope) {
+    const savedId = savedDefaults[scopeKey];
+    if (savedId && scopeIds.has(savedId)) {
+      defaultIdByScope.set(scopeKey, savedId);
+      continue;
+    }
+    const textList = textByScope.get(scopeKey) ?? [];
     const pick =
       textList.find((s) => s.language === "chi" || s.language === "zho" || s.language === "zh") ??
       (textList.length === 1 ? textList[0] : undefined);

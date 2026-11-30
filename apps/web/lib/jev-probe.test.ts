@@ -193,8 +193,8 @@ describe("validateJevBaseUrlFormat", () => {
   // The key rides in the Authorization header: over a remote http:// it would cross
   // the network in clear. A NAME proves nothing about where it resolves (search
   // domains, NXDOMAIN-hijacking resolvers, mDNS spoofing), so http:// is only for
-  // localhost and literal loopback / private / link-local IPs.
-  it("http:// only for localhost or a literal loopback / private IP — never for a name", () => {
+  // localhost and literal loopback / RFC 1918 private IPs (never cloud link-local).
+  it("http:// only for localhost or a literal loopback / private IP — never for a name or link-local metadata", () => {
     for (const url of [
       "http://evil.example.com/v1/systemone",
       "http://8.8.8.8/x",
@@ -209,6 +209,16 @@ describe("validateJevBaseUrlFormat", () => {
       "http://127.999.999.999/x",
       "http://10.999.999.999/x",
       "http://192.168.1.300/x",
+      // cloud metadata & link-local addresses must be rejected on both http:// and https://
+      "http://169.254.169.254/latest/meta-data/",
+      "https://169.254.169.254/latest/meta-data/",
+      "http://169.254.1.2/x",
+      "https://169.254.170.2/v2/credentials",
+      "http://[fe80::1]/x",
+      "https://[fe80::1]/x",
+      "http://[fd00:ec2::254]/latest/meta-data/",
+      "https://[fd00:ec2::254]/latest/meta-data/",
+      "https://[::ffff:169.254.169.254]/latest/meta-data/",
     ]) {
       expect(validateJevBaseUrlFormat(url), url).toMatchObject({ ok: false });
     }
@@ -219,11 +229,82 @@ describe("validateJevBaseUrlFormat", () => {
       "http://10.0.0.5/x",
       "http://172.20.0.3/x",
       "http://192.168.1.10:8080/v1/systemone",
-      "http://169.254.1.2/x",
     ]) {
       expect(validateJevBaseUrlFormat(url), url).toEqual({ ok: true });
     }
     expect(validateJevBaseUrlFormat("https://any.example.com/v1/systemone")).toEqual({ ok: true });
+  });
+
+  it("probeJev refuses cloud metadata URLs without invoking fetchImpl", async () => {
+    for (const badUrl of [
+      "http://169.254.169.254/latest/meta-data/",
+      "https://100.100.100.200/latest/meta-data/",
+      "https://metadata.google.internal/computeMetadata/v1",
+      "https://0.0.0.0/v1/systemone",
+      "https://[::]/v1/systemone",
+      "https://169.254.169.254.nip.io/v1/systemone",
+    ]) {
+      let called = false;
+      const r = await probeJev(
+        { apiKey: "k", baseUrl: badUrl },
+        {
+          fetchImpl: (async () => {
+            called = true;
+            return new Response("", { status: 200 });
+          }) as unknown as typeof fetch,
+        },
+      );
+      expect(r, badUrl).toMatchObject({ ok: false, reason: "unreachable" });
+      expect(called, badUrl).toBe(false);
+    }
+  });
+
+  it("probeJev enforces redirect: error and refuses 307/302 redirects and DNS rebinding to metadata", async () => {
+    let seenRedirect: RequestRedirect | undefined;
+    const redirectRes = await probeJev(
+      { apiKey: "k", baseUrl: "https://redirect.example.com/v1/systemone" },
+      {
+        fetchImpl: (async (_url: string, init?: RequestInit) => {
+          seenRedirect = init?.redirect;
+          return new Response("", {
+            status: 307,
+            headers: { location: "http://169.254.169.254/latest/meta-data/" },
+          });
+        }) as unknown as typeof fetch,
+      },
+    );
+    expect(seenRedirect).toBe("error");
+    expect(redirectRes).toMatchObject({ ok: false, reason: "unreachable" });
+
+    let calledOnRebind = false;
+    const rebindRes = await probeJev(
+      { apiKey: "k", baseUrl: "https://rebind.evil.test/v1/systemone" },
+      {
+        lookupImpl: async () => [{ address: "169.254.169.254", family: 4 }],
+        fetchImpl: (async () => {
+          calledOnRebind = true;
+          return new Response("", { status: 200 });
+        }) as unknown as typeof fetch,
+      },
+    );
+    expect(rebindRes).toMatchObject({ ok: false, reason: "unreachable" });
+    expect(calledOnRebind).toBe(false);
+  });
+
+  it("validateJevBaseUrlFormat rejects Alibaba IMDS, GCP metadata, unspecified 0.0.0.0/::, and DNS reflectors", () => {
+    for (const badUrl of [
+      "https://100.100.100.200/v1",
+      "https://metadata.google.internal/v1",
+      "https://metadata.google.internal./v1",
+      "https://0.0.0.0/v1",
+      "https://[::]/v1",
+      "https://169.254.169.254.nip.io/v1",
+      "https://127.0.0.1.sslip.io/v1",
+      "https://[::ffff:100.100.100.200]/v1",
+      "https://[::ffff:0.0.0.0]/v1",
+    ]) {
+      expect(validateJevBaseUrlFormat(badUrl), badUrl).toMatchObject({ ok: false });
+    }
   });
 
   it("accepts http/https (whitespace tolerated, same as the probe)", () => {

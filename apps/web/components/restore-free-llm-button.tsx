@@ -5,6 +5,7 @@ import { useRouter } from "../lib/use-router";
 import { LoaderCircle } from "lucide-react";
 import { restoreFreeLlmAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { Button } from "./ui/button";
 
 /**
  * 主模型块标题行右侧的「换回免费模型」（ServiceBlock.headerAction，只在非免费档
@@ -43,12 +44,19 @@ export function RestoreFreeLlmButton() {
   };
 
   return (
-    <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-      <button type="button" className="restore-free-llm-button" onClick={run} disabled={isPending}>
-        {isPending ? <LoaderCircle size={12} className="spin" aria-hidden /> : null}
+    <span className="inline-flex flex-wrap items-center gap-2">
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        className="h-8 px-3 text-xs"
+        onClick={run}
+        disabled={isPending}
+      >
+        {isPending ? <LoaderCircle size={12} className="animate-spin" aria-hidden /> : null}
         {isPending ? "换回中…" : "换回免费模型"}
-      </button>
-      {error ? <span className="panel-note">{error}</span> : null}
+      </Button>
+      {error ? <span className="text-xs text-[var(--m2-danger)]">{error}</span> : null}
     </span>
   );
 }

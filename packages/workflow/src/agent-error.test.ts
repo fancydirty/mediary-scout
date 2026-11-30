@@ -152,7 +152,7 @@ describe("describeAgentRunError", () => {
 
   it("uses the approved agnostic runtime-401 guidance text", () => {
     expect(LLM_AUTH_GUIDANCE).toBe(
-      "AI 模型鉴权失败(401):请到 设置 → AI 模型 检查 API Key 是否有效、模型是否有权限(任意 OpenAI 兼容服务,自带 key)。",
+      "AI 模型鉴权失败(401):请到 设置 → AI 与服务 检查 API Key 是否有效、模型是否有权限(任意 OpenAI 兼容服务,自带 key)。",
     );
   });
 });

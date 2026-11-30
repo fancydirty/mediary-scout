@@ -12,6 +12,7 @@ import {
 import {
   filterAndSortSpaceEntries,
   tuneSpaceRecipeFromInstruction,
+  tuneSpaceRecipeWithMatchInfo,
   type SpaceRecipe,
 } from "./recipe";
 import { buildRealScheduleDays } from "./schedule";
@@ -48,6 +49,8 @@ describe("M3 @json-render Universal Catalog, Strict Validator, Query Engine & Re
       "testDrive",
       "markWatched",
       "resetFilters",
+      "setQualityPreference",
+      "toggleAutoChase",
       "navigate",
     ]) {
       expect(prompt).toContain(act);
@@ -443,5 +446,115 @@ describe("M3 @json-render Universal Catalog, Strict Validator, Query Engine & Re
     ]);
     // Unpopulated days stay honestly empty — NEVER fabricated!
     expect(emptyDay?.events).toHaveLength(0);
+  });
+
+  it("matches genres, mood dials, and strict maxRuntimeMinutes (excluding unknown runtime) and reports unmatched instructions honestly", () => {
+    const entries: CinemaPosterEntry[] = [
+      {
+        tmdbId: 10,
+        title: "降临",
+        year: 2016,
+        type: "movie",
+        posterPath: null,
+        backdropPath: null,
+        overview: "语言学家与神秘访客沟通的故事", // NOTE: overview does NOT contain the word "科幻"
+        genres: ["科幻", "剧情"],
+        runtimeMinutes: 116,
+        state: "complete",
+        airing: false,
+        seasonCount: 1,
+        obtainedEpisodes: 1,
+        totalAiredEpisodes: 1,
+        totalEpisodes: 1,
+        releaseDate: "2016-11-11",
+      },
+      {
+        tmdbId: 11,
+        title: "布达佩斯大饭店",
+        year: 2014,
+        type: "movie",
+        posterPath: null,
+        backdropPath: null,
+        overview: "大堂经理与门童的奇遇",
+        genres: ["喜剧", "冒险"],
+        runtimeMinutes: 99,
+        state: "complete",
+        airing: false,
+        seasonCount: 1,
+        obtainedEpisodes: 1,
+        totalAiredEpisodes: 1,
+        totalEpisodes: 1,
+        releaseDate: "2014-03-07",
+      },
+      {
+        tmdbId: 12,
+        title: "星际史诗加长版",
+        year: 2024,
+        type: "movie",
+        posterPath: null,
+        backdropPath: null,
+        overview: "漫长星际旅程",
+        genres: ["科幻"],
+        runtimeMinutes: 169,
+        state: "complete",
+        airing: false,
+        seasonCount: 1,
+        obtainedEpisodes: 1,
+        totalAiredEpisodes: 1,
+        totalEpisodes: 1,
+        releaseDate: "2024-03-01",
+      },
+      {
+        tmdbId: 13,
+        title: "未知片长科幻片",
+        year: 2023,
+        type: "movie",
+        posterPath: null,
+        backdropPath: null,
+        overview: "未来都市探索",
+        genres: ["科幻"],
+        runtimeMinutes: null,
+        state: "complete",
+        airing: false,
+        seasonCount: 1,
+        obtainedEpisodes: 1,
+        totalAiredEpisodes: 1,
+        totalEpisodes: 1,
+        releaseDate: "2023-05-01",
+      },
+    ];
+
+    // Genre keyword matching works even when overview omits the word "科幻"
+    const scifiByGenre = filterAndSortSpaceEntries(entries, { keywords: ["科幻"] }, new Set(), new Set());
+    expect(scifiByGenre.map((e) => e.title)).toEqual(["星际史诗加长版", "未知片长科幻片", "降临"]);
+
+    // Mood + maxRuntimeMinutes (<= 130min): strictly filters out 169min AND unknown-runtime entry, keeping only verified 116min
+    const scifiUnder2h = filterAndSortSpaceEntries(
+      entries,
+      { mood: "scifi", maxRuntimeMinutes: 130 },
+      new Set(),
+      new Set(),
+    );
+    expect(scifiUnder2h.map((e) => e.title)).toEqual(["降临"]);
+
+    // Relax mood + <= 100min -> only 布达佩斯大饭店 (99min)
+    const relaxShort = filterAndSortSpaceEntries(
+      entries,
+      { mood: "relax", maxRuntimeMinutes: 100 },
+      new Set(),
+      new Set(),
+    );
+    expect(relaxShort.map((e) => e.title)).toEqual(["布达佩斯大饭店"]);
+
+    // Unrecognized instruction returns matched=false and preserves base recipe verbatim
+    const base: SpaceRecipe = { layout: "shelf", headline: "自定义空间", note: "保留我", filters: { minYear: 2020 } };
+    const unmatched = tuneSpaceRecipeWithMatchInfo(base, "随便给我弄一下吧");
+    expect(unmatched.matched).toBe(false);
+    expect(unmatched.recipe).toBe(base);
+
+    const matchedMood = tuneSpaceRecipeWithMatchInfo(base, "想要轻松解压，2小时内的");
+    expect(matchedMood.matched).toBe(true);
+    expect(matchedMood.recipe.filters.mood).toBe("relax");
+    expect(matchedMood.recipe.filters.maxRuntimeMinutes).toBe(130);
   });
 });

@@ -86,4 +86,41 @@ describe("decodeSubtitleBytes (chardet + Node 22 TextDecoder)", () => {
     expect(decoded).toContain("你好世界 切尔诺贝利");
     expect(decoded).not.toContain("Äã");
   });
+
+  it("decodes bilingual GB18030 SRT WITHOUT filename hints (Chernobyl.S01E03.srt) while keeping valid French/Spanish Latin-1 intact", () => {
+    const gbkBytes = Buffer.from("c4e3bac3cac0bde720c7d0b6fbc5b5b1b4c0fb", "hex");
+    const bilingualSrt = Buffer.concat([
+      Buffer.from("1\r\n00:00:01,000 --> 00:00:04,500\r\n", "ascii"),
+      gbkBytes,
+      Buffer.from("\r\n\r\n2\r\n00:00:05,000 --> 00:00:08,000\r\nSecond line English\r\n", "ascii"),
+    ]);
+
+    const decodedNoHint = decodeSubtitleBytes(bilingualSrt);
+    expect(decodedNoHint).toContain("你好世界 切尔诺贝利");
+    expect(decodedNoHint).not.toContain("Äã");
+
+    const decodedGenericName = decodeSubtitleBytes(bilingualSrt, "Chernobyl.S01E03.srt");
+    expect(decodedGenericName).toContain("你好世界 切尔诺贝利");
+    expect(decodedGenericName).not.toContain("Äã");
+
+    // Genuine French / Spanish Latin-1 subtitles must NOT be misclassified as GB18030
+    const latinSrt = Buffer.from(
+      "1\r\n00:00:01,000 --> 00:00:04,500\r\nCaf\xe9 r\xe9sum\xe9 ma\xf1ana\r\n\r\n2\r\n00:00:05,000 --> 00:00:08,000\r\nEspa\xf1ol et fran\xe7ais\r\n",
+      "latin1",
+    );
+    const decodedLatin = decodeSubtitleBytes(latinSrt, "Amelie.2001.srt");
+    expect(decodedLatin).toContain("Café résumé mañana");
+    expect(decodedLatin).toContain("Español et français");
+    expect(decodedLatin).not.toMatch(/[\u4e00-\u9fff]/);
+
+    // Even when every Latin-1 accent is followed by ASCII letters (valid GBK byte pairs like `ñ`+`a`),
+    // isolated single accents must remain Latin-1 rather than becoming rare GBK Hanzi.
+    const spanishOnlySrt = Buffer.from(
+      "1\r\n00:00:01,000 --> 00:00:04,500\r\nma\xf1ana espa\xf1ol ni\xf1o a\xf1os\r\n",
+      "latin1",
+    );
+    const decodedSpanish = decodeSubtitleBytes(spanishOnlySrt, "Roma.2018.srt");
+    expect(decodedSpanish).toContain("mañana español niño años");
+    expect(decodedSpanish).not.toMatch(/[\u4e00-\u9fff]/);
+  });
 });

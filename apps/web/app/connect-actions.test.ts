@@ -23,6 +23,7 @@ vi.mock("../lib/demo-mode", () => ({
 vi.mock("../lib/workflow-runtime", () => ({
   hasLoginPassword: vi.fn(async () => state.password),
   isMultiUserEnabled: vi.fn(() => false),
+  requireAuthenticatedAccountId: vi.fn(async () => "acct_default"),
   resolveIsDesktop: vi.fn(() => state.desktop),
 }));
 vi.mock("../lib/settings-attention-server", () => ({ resolveCurrentIsOwner: vi.fn(async () => state.owner) }));

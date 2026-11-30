@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
@@ -9,6 +8,7 @@ import {
   type MuseHistoryPayload,
   type MuseRecapItem,
 } from "../../../../lib/muse/history-loader";
+import { canonicalizeClientMuseUserMessageId } from "../../../../lib/muse/message-id";
 import {
   getCurrentAccountId,
   getWorkflowRepository,
@@ -67,8 +67,7 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: "当前存储不支持单条删除" }, { status: 501 });
     }
     await repo.deleteMuseMessage(accountId, messageId);
-    const tag = createHash("sha256").update(accountId, "utf8").digest("hex").slice(0, 10);
-    const scopedAlias = `muse_u_${tag}_${messageId.slice(0, 64)}`;
+    const scopedAlias = canonicalizeClientMuseUserMessageId(accountId, messageId);
     if (scopedAlias !== messageId) {
       await repo.deleteMuseMessage(accountId, scopedAlias);
     }

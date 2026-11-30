@@ -2,6 +2,81 @@ import { z } from "zod";
 import type { CinemaPosterEntry } from "../cinema-library";
 
 export const SpaceMediaTypeSchema = z.enum(["movie", "tv", "anime"]);
+export const SpaceMoodSchema = z.enum(["all", "relax", "thrill", "scifi", "warm"]);
+export type SpaceMood = z.infer<typeof SpaceMoodSchema>;
+
+export const SPACE_MOOD_LABELS: Record<Exclude<SpaceMood, "all">, string> = {
+  relax: "轻松解压",
+  thrill: "烧脑悬疑",
+  scifi: "硬核科幻",
+  warm: "治愈高分",
+};
+
+export const SPACE_MOOD_KEYWORDS: Record<Exclude<SpaceMood, "all">, readonly string[]> = {
+  relax: [
+    "喜剧",
+    "comedy",
+    "动画",
+    "animation",
+    "家庭",
+    "family",
+    "冒险",
+    "adventure",
+    "轻松",
+    "搞笑",
+    "日常",
+    "合家欢",
+    "音乐",
+    "music",
+  ],
+  thrill: [
+    "悬疑",
+    "mystery",
+    "惊悚",
+    "thriller",
+    "犯罪",
+    "crime",
+    "推理",
+    "侦探",
+    "烧脑",
+    "反转",
+    "谍战",
+    "心理",
+  ],
+  scifi: [
+    "科幻",
+    "science fiction",
+    "sci-fi",
+    "奇幻",
+    "fantasy",
+    "太空",
+    "星际",
+    "宇宙",
+    "未来",
+    "赛博",
+    "机甲",
+    "时空",
+    "外星",
+  ],
+  warm: [
+    "剧情",
+    "drama",
+    "爱情",
+    "romance",
+    "家庭",
+    "family",
+    "治愈",
+    "温暖",
+    "成长",
+    "青春",
+    "人生",
+    "友谊",
+    "历史",
+    "传记",
+    "纪录",
+  ],
+};
+
 export const SpaceSortBySchema = z.enum([
   "default",
   "year_desc",
@@ -22,6 +97,8 @@ export const SpaceFilterSpecSchema = z.object({
   onlyInProgress: z.boolean().optional(),
   minYear: z.number().int().min(1900).max(2100).optional(),
   maxYear: z.number().int().min(1900).max(2100).optional(),
+  mood: SpaceMoodSchema.optional(),
+  maxRuntimeMinutes: z.number().int().min(30).max(400).nullable().optional(),
   keywords: z.array(z.string().min(1).max(40)).max(8).optional(),
   excludeKeywords: z.array(z.string().min(1).max(40)).max(8).optional(),
   sortBy: SpaceSortBySchema.optional(),
@@ -55,6 +132,16 @@ export function deriveRuleSummary(filters: SpaceFilterSpec): string[] {
   if (filters.onlyReserved) out.push("上映前守候");
   if (filters.minYear) out.push(`${filters.minYear} 年及以后`);
   if (filters.maxYear) out.push(`${filters.maxYear} 年及以前`);
+  if (filters.mood && filters.mood !== "all") {
+    out.push(`气氛：${SPACE_MOOD_LABELS[filters.mood]}`);
+  }
+  if (typeof filters.maxRuntimeMinutes === "number" && filters.maxRuntimeMinutes > 0) {
+    out.push(
+      filters.maxRuntimeMinutes === 130
+        ? "2 小时内"
+        : `${filters.maxRuntimeMinutes} 分钟内`,
+    );
+  }
   if (filters.keywords && filters.keywords.length > 0) {
     out.push(`包含：${filters.keywords.slice(0, 3).join(" / ")}`);
   }
@@ -112,7 +199,35 @@ export function filterAndSortSpaceEntries(
     if (filters.minYear && entry.year > 0 && entry.year < filters.minYear) return false;
     if (filters.maxYear && entry.year > 0 && entry.year > filters.maxYear) return false;
 
-    const hay = `${entry.title} ${entry.overview}`.toLowerCase();
+    if (typeof filters.maxRuntimeMinutes === "number" && filters.maxRuntimeMinutes > 0) {
+      // Strictly require known runtime <= limit so 3-hour films with uncached runtime never
+      // masquerade as matching a <=90/120min dial.
+      if (
+        typeof entry.runtimeMinutes !== "number" ||
+        !Number.isFinite(entry.runtimeMinutes) ||
+        entry.runtimeMinutes <= 0 ||
+        entry.runtimeMinutes > filters.maxRuntimeMinutes
+      ) {
+        return false;
+      }
+    }
+
+    const hay = [
+      entry.title,
+      entry.overview,
+      ...(entry.genres ?? []),
+      ...(entry.originCountries ?? []),
+    ]
+      .join(" ")
+      .toLowerCase();
+
+    if (filters.mood && filters.mood !== "all") {
+      const moodKeywords = SPACE_MOOD_KEYWORDS[filters.mood];
+      if (!moodKeywords.some((kw) => hay.includes(kw.toLowerCase()))) {
+        return false;
+      }
+    }
+
     if (filters.keywords && filters.keywords.length > 0) {
       const hit = filters.keywords.some((kw) => hay.includes(kw.toLowerCase()));
       if (!hit) return false;
@@ -134,7 +249,10 @@ export function filterAndSortSpaceEntries(
       if (aMiss !== bMiss) return bMiss - aMiss;
       return (b.year || 0) - (a.year || 0);
     }
-    // default & unwatched_first: in-progress first -> unwatched -> complete -> newest
+    // default & unwatched_first: playable first -> in-progress -> unwatched -> newest
+    const aPlayable = a.obtainedEpisodes > 0 ? 1 : 0;
+    const bPlayable = b.obtainedEpisodes > 0 ? 1 : 0;
+    if (aPlayable !== bPlayable) return bPlayable - aPlayable;
     const aProg = inProgressKeys.has(entryKey(a)) ? 1 : 0;
     const bProg = inProgressKeys.has(entryKey(b)) ? 1 : 0;
     if (aProg !== bProg) return bProg - aProg;
@@ -147,9 +265,13 @@ export function filterAndSortSpaceEntries(
 
 /**
  * Instant deterministic natural-language rule updater supporting both ADDING and CLEARING
- * constraints so offline/demo tuning never gets stuck.
+ * constraints, plus returning whether ANY concrete rule matched so callers never pretend
+ * an unrecognized instruction succeeded or overwrite custom layouts.
  */
-export function tuneSpaceRecipeFromInstruction(base: SpaceRecipe, instruction: string): SpaceRecipe {
+export function tuneSpaceRecipeWithMatchInfo(
+  base: SpaceRecipe,
+  instruction: string,
+): { recipe: SpaceRecipe; matched: boolean } {
   const text = instruction.trim();
   const next: SpaceRecipe = {
     ...base,
@@ -159,74 +281,124 @@ export function tuneSpaceRecipeFromInstruction(base: SpaceRecipe, instruction: s
       ...(base.filters.excludeKeywords ? { excludeKeywords: [...base.filters.excludeKeywords] } : {}),
     },
   };
+  let matched = false;
 
   // Full filter clear
   if (/清除筛选|清空筛选|重置筛选|恢复全部|全部显示/.test(text)) {
     next.filters = {};
+    matched = true;
   }
 
   // Media type add / clear
   if (/全部类型|电影和剧|不限类型|都要看/.test(text)) {
     delete next.filters.mediaTypes;
+    matched = true;
   } else if (/只看电影|只要电影|只要影/.test(text)) {
     next.filters.mediaTypes = ["movie"];
+    matched = true;
   } else if (/只看剧|只要剧|美剧|剧集/.test(text)) {
     next.filters.mediaTypes = ["tv"];
+    matched = true;
   } else if (/动漫|动画|番剧/.test(text)) {
     next.filters.mediaTypes = ["anime"];
+    matched = true;
   }
 
   // Unwatched toggle / clear
   if (/取消避开已看|包含已看|已看也显示|看过的也要/.test(text)) {
     delete next.filters.onlyUnwatched;
+    matched = true;
   } else if (/没看过|未看|避开已看|跳过已看/.test(text)) {
     next.filters.onlyUnwatched = true;
+    matched = true;
   }
 
   // Status filters
   if (/在看|继续看|没看完/.test(text)) {
     next.filters.onlyInProgress = true;
+    matched = true;
   } else if (/取消在看/.test(text)) {
     delete next.filters.onlyInProgress;
+    matched = true;
   }
 
   if (/已收齐|完整|全集/.test(text)) {
     next.filters.onlyComplete = true;
+    matched = true;
   } else if (/不限收齐/.test(text)) {
     delete next.filters.onlyComplete;
+    matched = true;
   }
 
   if (/缺集|没收齐|待补/.test(text)) {
     next.filters.onlyPartial = true;
+    matched = true;
   } else if (/追更|连载|更新中/.test(text)) {
     next.filters.onlyAiring = true;
+    matched = true;
   } else if (/预定|待上映|未上映/.test(text)) {
     next.filters.onlyReserved = true;
+    matched = true;
   }
 
   // Year filters add / clear
   if (/不限年代|取消年代|不限年份|清除年代/.test(text)) {
     delete next.filters.minYear;
     delete next.filters.maxYear;
+    matched = true;
   } else {
     if (/经典|老片/.test(text)) {
       next.filters.maxYear = 2015;
       delete next.filters.minYear;
+      matched = true;
     }
     const afterYear = text.match(/(20\d{2}|19\d{2})\s*年?(?:(?:以|之)?后|以来|\+)/);
     if (afterYear) {
       next.filters.minYear = Number(afterYear[1]);
+      matched = true;
     }
     const beforeYear = text.match(/(20\d{2}|19\d{2})\s*年?(?:(?:以|之)?前|-)/);
     if (beforeYear) {
       next.filters.maxYear = Number(beforeYear[1]);
+      matched = true;
     }
+  }
+
+  // Mood add / clear
+  if (/不限气氛|全部气氛|取消气氛/.test(text)) {
+    delete next.filters.mood;
+    matched = true;
+  } else if (/轻松|解压|合家欢|下饭/.test(text)) {
+    next.filters.mood = "relax";
+    matched = true;
+  } else if (/烧脑|悬疑|推理/.test(text)) {
+    next.filters.mood = "thrill";
+    matched = true;
+  } else if (/硬核科幻|科幻|太空/.test(text)) {
+    next.filters.mood = "scifi";
+    matched = true;
+  } else if (/治愈|温暖|暖心/.test(text)) {
+    next.filters.mood = "warm";
+    matched = true;
+  }
+
+  // Runtime add / clear
+  if (/不限时|不限时长|不限片长|取消时长/.test(text)) {
+    delete next.filters.maxRuntimeMinutes;
+    matched = true;
+  } else if (/100\s*分钟|一个半小时|90\s*分钟|短一点/.test(text)) {
+    next.filters.maxRuntimeMinutes = 100;
+    matched = true;
+  } else if (/(?:2|两)\s*小时|120\s*分钟|130\s*分钟/.test(text)) {
+    next.filters.maxRuntimeMinutes = 130;
+    matched = true;
   }
 
   // Keywords clear / exclusions
   if (/清除关键词|清空关键词/.test(text)) {
     delete next.filters.keywords;
     delete next.filters.excludeKeywords;
+    matched = true;
   }
   const excludeMatch = text.match(/(?:不要|避开|不看|排除)(恐怖|血腥|惊悚|悬疑|爱情|喜剧|科幻|战争|纪录片)/g);
   if (excludeMatch) {
@@ -234,28 +406,44 @@ export function tuneSpaceRecipeFromInstruction(base: SpaceRecipe, instruction: s
       .map((m) => m.replace(/^(?:不要|避开|不看|排除)/, "").trim())
       .filter(Boolean);
     const merged = Array.from(new Set([...(next.filters.excludeKeywords ?? []), ...words]));
-    if (merged.length > 0) next.filters.excludeKeywords = merged.slice(0, 8);
+    if (merged.length > 0) {
+      next.filters.excludeKeywords = merged.slice(0, 8);
+      matched = true;
+    }
   }
 
   // Sorting
   if (/按年份降序|最新优先|新的在前/.test(text)) {
     next.filters.sortBy = "year_desc";
+    matched = true;
   } else if (/按年份升序|老片优先|经典在前/.test(text)) {
     next.filters.sortBy = "year_asc";
+    matched = true;
   } else if (/缺集优先/.test(text)) {
     next.filters.sortBy = "missing_desc";
+    matched = true;
   }
 
   // Layout
   if (/海报墙|网格|平铺/.test(text)) {
     next.layout = "shelf";
+    matched = true;
   } else if (/放映厅|大图|推荐/.test(text)) {
     next.layout = "screening";
+    matched = true;
+  }
+
+  if (!matched) {
+    return { recipe: base, matched: false };
   }
 
   next.filters.ruleSummary = deriveRuleSummary(next.filters);
   next.note = `已按你的偏好调整：${text}`;
-  return next;
+  return { recipe: next, matched: true };
+}
+
+export function tuneSpaceRecipeFromInstruction(base: SpaceRecipe, instruction: string): SpaceRecipe {
+  return tuneSpaceRecipeWithMatchInfo(base, instruction).recipe;
 }
 
 export const VALID_SPACE_SLUG_RE = /^[a-z0-9\u4e00-\u9fa5][a-z0-9\u4e00-\u9fa5_-]{0,47}$/;

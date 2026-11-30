@@ -280,7 +280,7 @@ const MOVED_TO_COMPOSER = "改过的内容挪到了输入框里，可以再发�
  *  words typed went when there were any. Null when it stays or was closed as asked. */
 export function editorNotice(verdict: EditorVerdict): string | null {
   if (verdict.kind === "keep" || verdict.kind === "close") return null;
-  const why = verdict.kind === "taken" ? "agent 已经开始处理这条留言了" : "这条留言已经撤回了";
+  const why = verdict.kind === "taken" ? "系统已经开始处理这条留言了" : "这条留言已经撤回了";
   return verdict.typed ? `${why}。${MOVED_TO_COMPOSER}` : why;
 }
 
@@ -362,7 +362,9 @@ export function keepToastText(
 export function composerPlaceholder(input: { mediaType: "movie" | "tv"; active: boolean; open: boolean }): string {
   if (input.open) return "说说哪里不对，想换成什么样";
   if (input.active) return "还有别的？写在这里，排在上面这条后面";
-  return input.mediaType === "movie" ? "这部有问题？告诉 agent，下次巡检它会换一个" : "哪一集有问题？告诉 agent，下次巡检它会换一个";
+  return input.mediaType === "movie"
+    ? "这部有问题？告诉影伴你想换什么样的版本"
+    : "哪一集有问题？告诉影伴你想换什么样的版本";
 }
 
 /** 「今天 14:31 处理完」 / 「昨天处理完」 beside the card's title. */

@@ -14,7 +14,7 @@ import {
   type ExternalChannelKind,
 } from "@media-track/workflow";
 import { isDemoMode } from "./demo-mode";
-import { validateLlmEndpointUrl } from "./llm-endpoint-guard";
+import { resolveSafeTelegramApiRoot } from "./llm-endpoint-guard";
 import {
   CHANNEL_TG_PAIRING_PENDING_KEY,
   CHANNEL_WX_SYNC_BUF_KEY,
@@ -63,6 +63,9 @@ interface SupervisorState {
   stopPromise: Promise<void> | null;
   handles: Map<string, ManagedHandleEntry>;
   serialLocks: Map<string, Promise<void>>;
+  pausedForUpdateHold: boolean;
+  pausedTargets: Set<string>;
+  holdPollPromise: Promise<boolean> | null;
   holdWatcher: ReturnType<typeof setInterval> | null;
   signalsRegistered: boolean;
   testFactories: ChannelRunnerFactories | null;
@@ -79,6 +82,9 @@ function getState(): SupervisorState {
     stopPromise: null,
     handles: new Map(),
     serialLocks: new Map(),
+    pausedForUpdateHold: false,
+    pausedTargets: new Set(),
+    holdPollPromise: null,
     holdWatcher: null,
     signalsRegistered: false,
     testFactories: null,
@@ -88,6 +94,15 @@ function getState(): SupervisorState {
 
 function handleKey(accountId: string, channel: ExternalChannelKind): string {
   return `${accountId}:${channel}`;
+}
+
+function parseHandleKey(key: string): { accountId: string; channel: ExternalChannelKind } | null {
+  const idx = key.lastIndexOf(":");
+  if (idx <= 0) return null;
+  const accountId = key.slice(0, idx);
+  const channel = key.slice(idx + 1);
+  if (channel !== "telegram" && channel !== "wechat") return null;
+  return { accountId, channel };
 }
 
 /**
@@ -152,19 +167,26 @@ async function startAccountChannelUnlocked(
   accountId: string,
   channel: ExternalChannelKind,
   expectedGeneration: number,
+  nowMs = Date.now(),
 ): Promise<ChannelReconcileOutcome> {
   const state = getState();
   if (state.stopping || state.generation !== expectedGeneration) {
     return "interrupted_shutdown";
   }
   const key = handleKey(accountId, channel);
+  const markPausedForHold = (): "paused_update_hold" => {
+    state.pausedForUpdateHold = true;
+    state.pausedTargets.add(key);
+    return "paused_update_hold";
+  };
+
   await stopAndRemoveHandleIfSafe(state, key);
 
   if (state.stopping || state.generation !== expectedGeneration) {
     return "interrupted_shutdown";
   }
-  if (isUpdateHoldActive(Date.now())) {
-    return "paused_update_hold";
+  if (isUpdateHoldActive(nowMs)) {
+    return markPausedForHold();
   }
   if (isDemoMode()) {
     return "stopped";
@@ -177,9 +199,9 @@ async function startAccountChannelUnlocked(
       await custom.stop().catch(() => undefined);
       return "interrupted_shutdown";
     }
-    if (isUpdateHoldActive(Date.now())) {
+    if (isUpdateHoldActive(nowMs)) {
       await custom.stop().catch(() => undefined);
-      return "paused_update_hold";
+      return markPausedForHold();
     }
     state.handles.set(key, { handle: custom, stopPromise: null });
     return "started";
@@ -191,9 +213,9 @@ async function startAccountChannelUnlocked(
       await custom.stop().catch(() => undefined);
       return "interrupted_shutdown";
     }
-    if (isUpdateHoldActive(Date.now())) {
+    if (isUpdateHoldActive(nowMs)) {
       await custom.stop().catch(() => undefined);
-      return "paused_update_hold";
+      return markPausedForHold();
     }
     state.handles.set(key, { handle: custom, stopPromise: null });
     return "started";
@@ -204,7 +226,7 @@ async function startAccountChannelUnlocked(
   if (channel === "telegram") {
     const cfg = await getTelegramConfig(repo, accountId);
     if (state.stopping || state.generation !== expectedGeneration) return "interrupted_shutdown";
-    if (isUpdateHoldActive(Date.now())) return "paused_update_hold";
+    if (isUpdateHoldActive(nowMs)) return markPausedForHold();
     if (!cfg.enabled || !cfg.token) {
       await setTelegramStatus(repo, accountId, {
         state: "stopped",
@@ -213,24 +235,25 @@ async function startAccountChannelUnlocked(
       return "stopped";
     }
 
-    // Revalidate persisted Telegram apiRoot before starting poller (strict HTTPS + SSRF guard)
-    let safeApiRoot: string | undefined;
-    if (cfg.apiRoot) {
-      const checked = validateLlmEndpointUrl(cfg.apiRoot);
-      if (!checked.ok || checked.parsed.protocol !== "https:") {
-        await setTelegramStatus(repo, accountId, {
-          state: "auth_error",
-          botUsername: cfg.status.botUsername,
-          lastError: "已保存的 Telegram 反代地址不符合 HTTPS 安全策略，请在设置中重新配置。",
-        }).catch(() => undefined);
-        return "stopped";
-      }
-      safeApiRoot = cfg.apiRoot;
+    // Revalidate persisted Telegram apiRoot before starting poller (strict HTTPS + DNS SSRF guard + pinned fetch)
+    const safeRoot = await resolveSafeTelegramApiRoot(cfg.apiRoot);
+    if (!safeRoot.ok) {
+      await setTelegramStatus(repo, accountId, {
+        state: "auth_error",
+        botUsername: cfg.status.botUsername,
+        lastError: "已保存的 Telegram 反代地址不符合 HTTPS 安全策略，请在设置中重新配置。",
+      }).catch(() => undefined);
+      return "stopped";
     }
+    if (state.stopping || state.generation !== expectedGeneration) return "interrupted_shutdown";
+    if (isUpdateHoldActive(nowMs)) return markPausedForHold();
 
+    const turnAbortController = new AbortController();
     const bot = new TelegramMuseBot({
       token: cfg.token,
-      apiRoot: safeApiRoot,
+      accountId,
+      apiRoot: safeRoot.apiRoot,
+      ...(safeRoot.fetchImpl ? { fetchImpl: safeRoot.fetchImpl } : {}),
       getAllowFrom: async () => (await getTelegramConfig(repo, accountId)).allowFrom,
       getPendingPairings: async () => (await getTelegramConfig(repo, accountId)).pendingPairings,
       savePendingPairings: async (entries) => {
@@ -238,7 +261,8 @@ async function startAccountChannelUnlocked(
       },
       // Atomic CAS pairing upsert prevents racing with Web UI pairing approvals!
       upsertPendingPairing: (params) => upsertTelegramPairingPendingCas(repo, accountId, params),
-      onUserTurn: (input) => runMuseChannelTurn({ accountId, input, repo }),
+      onUserTurn: (input) =>
+        runMuseChannelTurn({ accountId, input, repo, signal: turnAbortController.signal }),
       onConfirmAction: (callback) => handleChannelConfirmCallback({ accountId, callback, repo }),
       onQueueCommand: () => formatChannelQueueSummary(accountId, repo),
       onCancelPending: (externalUserId) =>
@@ -248,15 +272,23 @@ async function startAccountChannelUnlocked(
     });
 
     if (state.stopping || state.generation !== expectedGeneration) {
+      turnAbortController.abort(new Error("channel stopped"));
       await bot.stop().catch(() => undefined);
       return "interrupted_shutdown";
     }
-    if (isUpdateHoldActive(Date.now())) {
+    if (isUpdateHoldActive(nowMs)) {
+      turnAbortController.abort(new Error("channel paused for update hold"));
       await bot.stop().catch(() => undefined);
-      return "paused_update_hold";
+      return markPausedForHold();
     }
     state.handles.set(key, {
-      handle: { stop: () => bot.stop(), isActive: () => bot.isActive() },
+      handle: {
+        stop: async () => {
+          turnAbortController.abort(new Error("channel stopped"));
+          await bot.stop();
+        },
+        isActive: () => bot.isActive(),
+      },
       stopPromise: null,
     });
     bot.start();
@@ -266,12 +298,13 @@ async function startAccountChannelUnlocked(
   // channel === "wechat"
   const wxCfg = await getWeixinConfig(repo, accountId);
   if (state.stopping || state.generation !== expectedGeneration) return "interrupted_shutdown";
-  if (isUpdateHoldActive(Date.now())) return "paused_update_hold";
+  if (isUpdateHoldActive(nowMs)) return markPausedForHold();
   if (!wxCfg.enabled || !wxCfg.credentials) {
     await setWeixinStatus(repo, accountId, { state: "stopped" }).catch(() => undefined);
     return "stopped";
   }
 
+  const turnAbortController = new AbortController();
   const wxBot = new WeixinMuseBot({
     credentials: wxCfg.credentials,
     getSyncBuf: async () => (await getWeixinConfig(repo, accountId)).syncBuf,
@@ -282,21 +315,30 @@ async function startAccountChannelUnlocked(
     getContextToken: async (wechatUserId) =>
       (await getWeixinConfig(repo, accountId)).contextTokens[wechatUserId]?.token,
     saveContextToken: (wechatUserId, token) => saveWeixinContextToken(repo, accountId, wechatUserId, token),
-    onUserTurn: (input) => runMuseChannelTurn({ accountId, input, repo }),
+    onUserTurn: (input) =>
+      runMuseChannelTurn({ accountId, input, repo, signal: turnAbortController.signal }),
     onStatusChange: (snapshot) => setWeixinStatus(repo, accountId, snapshot),
     resolvePosterBuffer: resolvePosterImageBuffer,
   });
 
   if (state.stopping || state.generation !== expectedGeneration) {
+    turnAbortController.abort(new Error("channel stopped"));
     await wxBot.stop().catch(() => undefined);
     return "interrupted_shutdown";
   }
-  if (isUpdateHoldActive(Date.now())) {
+  if (isUpdateHoldActive(nowMs)) {
+    turnAbortController.abort(new Error("channel paused for update hold"));
     await wxBot.stop().catch(() => undefined);
-    return "paused_update_hold";
+    return markPausedForHold();
   }
   state.handles.set(key, {
-    handle: { stop: () => wxBot.stop(), isActive: () => wxBot.isActive() },
+    handle: {
+      stop: async () => {
+        turnAbortController.abort(new Error("channel stopped"));
+        await wxBot.stop();
+      },
+      isActive: () => wxBot.isActive(),
+    },
     stopPromise: null,
   });
   wxBot.start();
@@ -403,7 +445,11 @@ export async function withAccountChannelTransition<T>(
  * strictly awaits any in-flight `stopAllChannels()` shutdown barrier and the old instance's
  * `stop()` BEFORE capturing generation or spawning the new poller.
  */
-export async function reloadChannel(accountId: string, channel: ExternalChannelKind): Promise<void> {
+export async function reloadChannel(
+  accountId: string,
+  channel: ExternalChannelKind,
+  nowMs = Date.now(),
+): Promise<void> {
   const state = getState();
   // Reject reload attempts racing directly with an active shutdown drain!
   if (state.stopping || state.stopPromise) {
@@ -416,7 +462,7 @@ export async function reloadChannel(accountId: string, channel: ExternalChannelK
   const nextLock = prevLock
     .catch(() => undefined)
     .then(async () => {
-      await startAccountChannelUnlocked(accountId, channel, capturedGen);
+      await startAccountChannelUnlocked(accountId, channel, capturedGen, nowMs);
     });
   state.serialLocks.set(key, nextLock);
   try {
@@ -428,8 +474,12 @@ export async function reloadChannel(accountId: string, channel: ExternalChannelK
   }
 }
 
-export async function stopAllChannels(): Promise<void> {
+async function stopAllChannelsInternal(preserveHoldState: boolean): Promise<void> {
   const state = getState();
+  if (!preserveHoldState) {
+    state.pausedForUpdateHold = false;
+    state.pausedTargets.clear();
+  }
   if (state.stopPromise) {
     await state.stopPromise;
     return;
@@ -480,14 +530,81 @@ export async function stopAllChannels(): Promise<void> {
   await runStop;
 }
 
-/** Check update hold once and stop all active channel pollers if a swap is pending. */
+export async function stopAllChannels(): Promise<void> {
+  await stopAllChannelsInternal(false);
+}
+
+/**
+ * Check update hold once:
+ * - While hold is active, remember paused targets and stop all active channel pollers.
+ * - Once hold clears or expires, automatically wake all paused/enabled channels so they
+ *   never remain permanently dead after an aborted/timed-out update!
+ */
 export async function pollUpdateHoldOnce(nowMs = Date.now()): Promise<boolean> {
   const state = getState();
-  if (isUpdateHoldActive(nowMs) && state.handles.size > 0) {
-    await stopAllChannels();
-    return true;
+  if (state.holdPollPromise) {
+    return state.holdPollPromise;
   }
-  return false;
+
+  const run = (async (): Promise<boolean> => {
+    if (isUpdateHoldActive(nowMs)) {
+      for (const key of state.handles.keys()) {
+        state.pausedTargets.add(key);
+      }
+      state.pausedForUpdateHold = true;
+      if (state.handles.size > 0) {
+        await stopAllChannelsInternal(true);
+        return true;
+      }
+      return false;
+    }
+
+    if (!state.pausedForUpdateHold) {
+      return false;
+    }
+
+    state.pausedForUpdateHold = false;
+    const wakeKeys = new Set<string>(state.pausedTargets);
+    state.pausedTargets.clear();
+
+    if (!state.testFactories && !isDemoMode()) {
+      try {
+        const repo = getWorkflowRepository();
+        const accounts = await repo.listAccounts();
+        const ids = accounts.length > 0 ? accounts.map((a) => a.id) : ["acct_default"];
+        for (const id of ids) {
+          wakeKeys.add(handleKey(id, "telegram"));
+          wakeKeys.add(handleKey(id, "wechat"));
+        }
+      } catch (err) {
+        console.warn(
+          "[channel-supervisor] Update-hold resume account lookup warning:",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+
+    for (const key of wakeKeys) {
+      const parsed = parseHandleKey(key);
+      if (!parsed) continue;
+      try {
+        await reloadChannel(parsed.accountId, parsed.channel, nowMs);
+      } catch (err) {
+        console.warn(
+          `[channel-supervisor] Failed to resume ${key} after update hold:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+    return false;
+  })().finally(() => {
+    if (state.holdPollPromise === run) {
+      state.holdPollPromise = null;
+    }
+  });
+
+  state.holdPollPromise = run;
+  return run;
 }
 
 /** Test-only helpers for deterministic concurrency & lifecycle tests. */

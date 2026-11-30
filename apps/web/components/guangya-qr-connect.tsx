@@ -1,9 +1,10 @@
 "use client";
 
-import { LoaderCircle, QrCode, RefreshCw } from "lucide-react";
+import { Check, LoaderCircle, QrCode, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "../lib/use-router";
 import { buildGuangYaQrContent } from "../lib/guangya-qr-content";
+import { Button } from "./ui/button";
 
 type Session = { deviceCode: string; userCode: string; verificationUrl: string; expiresIn: number; interval: number };
 
@@ -15,7 +16,7 @@ type Phase = "idle" | "loading" | "waiting" | "done" | "expired" | "error";
 const API = "/api/guangya/qrcode";
 
 function buttonIcon(phase: Phase) {
-  if (phase === "loading") return <LoaderCircle size={14} className="spin" aria-hidden />;
+  if (phase === "loading") return <LoaderCircle size={14} className="animate-spin" aria-hidden />;
   if (phase === "waiting" || phase === "expired") return <RefreshCw size={14} aria-hidden />;
   return <QrCode size={14} aria-hidden />;
 }
@@ -132,34 +133,48 @@ export function GuangYaQrConnect() {
   }
 
   return (
-    <div className="qr-connect">
-      <div className="qr-connect-controls">
-        <button
-          className="primary-button"
+    <div className="space-y-3.5">
+      <div className="flex flex-wrap items-center gap-3">
+        <Button
           type="button"
+          variant="primary"
+          size="sm"
+          className="h-10 px-4"
           onClick={start}
           disabled={phase === "loading"}
         >
           {buttonIcon(phase)}
           {phase === "idle" || phase === "done" ? "生成二维码" : "重新生成"}
-        </button>
+        </Button>
       </div>
-      <p className="qr-hint">
-        用光鸭 App 扫码登录；token 持久化到数据库，过期时自动续期（续期后自动保存）。
+      <p className="text-xs leading-relaxed text-[var(--m2-ink-2)]">
+        用光鸭 App 扫码登录；凭证持久化到本机数据库，过期时自动续期并保存。
       </p>
       {session && phase === "waiting" ? (
-        <div className="qr-frame">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={`${API}/image?content=${encodeURIComponent(qrContent(session))}`}
-            alt="光鸭云盘登录二维码"
-          />
-          <span className={`qr-status ${phase}`}>用光鸭 App 扫码</span>
+        <div className="flex flex-col items-center gap-3 rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-5 py-6 text-center">
+          <div className="rounded-2xl bg-white p-3 shadow-sm">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={`${API}/image?content=${encodeURIComponent(qrContent(session))}`}
+              alt="光鸭云盘登录二维码"
+              className="block h-[184px] w-[184px] max-w-full object-contain"
+            />
+          </div>
+          <span className="m2-badge">用光鸭 App 扫码</span>
         </div>
       ) : null}
       {message ? (
-        <p className="panel-note" style={{ marginTop: 10 }}>
-          {message}
+        <p
+          className={`flex items-center gap-1.5 text-xs leading-relaxed ${
+            phase === "done"
+              ? "font-medium text-[var(--m2-accent-text)]"
+              : phase === "expired"
+                ? "text-[var(--m2-warn)]"
+                : "text-[var(--m2-danger)]"
+          }`}
+        >
+          {phase === "done" ? <Check size={14} aria-hidden /> : null}
+          <span>{message}</span>
         </p>
       ) : null}
     </div>

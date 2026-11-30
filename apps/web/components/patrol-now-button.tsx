@@ -5,6 +5,7 @@ import { useRouter } from "../lib/use-router";
 import { LoaderCircle, Radar } from "lucide-react";
 import { runPatrolNowAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { Button } from "./ui/button";
 
 /** 手动触发一次全量巡检（force：不占用定时计划）。 */
 export function PatrolNowButton() {
@@ -33,13 +34,13 @@ export function PatrolNowButton() {
   };
 
   return (
-    <span style={{ display: "inline-flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-      <button type="button" className="primary-button" onClick={run} disabled={isPending}>
-        {isPending ? <LoaderCircle size={14} className="spin" aria-hidden /> : <Radar size={14} aria-hidden />}
+    <div className="inline-flex flex-wrap items-center gap-3">
+      <Button type="button" variant="primary" size="sm" onClick={run} disabled={isPending}>
+        {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Radar size={14} aria-hidden />}
         {isPending ? "巡检中…" : "立即巡检"}
-      </button>
-      <span className="push-help">手动巡检不占用定时计划</span>
-      {note ? <span className="push-help">{note}</span> : null}
-    </span>
+      </Button>
+      <span className="text-xs text-[var(--m2-ink-3)]">手动巡检不占用定时计划</span>
+      {note ? <span className="text-xs text-[var(--m2-ink-2)]">{note}</span> : null}
+    </div>
   );
 }

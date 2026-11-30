@@ -170,4 +170,41 @@ describe("M3 Space LLM Composer (catalog.prompt + buildUserPrompt + compileSpecS
     expect(res.doc.spec.elements["shelf"]?.type).toBe("PosterShelf");
     expect(res.doc.spec.elements["spotlight"]).toBeUndefined();
   });
+
+  it("preserves user custom SpaceDocument untouched and reports source=unchanged when LLM fails AND zero rules match", async () => {
+    const customDoc: SpaceDocumentV2 = {
+      version: 2,
+      query: {
+        layout: "shelf",
+        headline: "我的定制空间",
+        note: "精心手工编排的规则",
+        filters: { mediaTypes: ["movie"], minYear: 2018 },
+      },
+      spec: {
+        root: "root",
+        elements: {
+          root: { type: "SpaceStack", props: { direction: "vertical", gap: "lg" }, children: ["header", "airingRail"] },
+          header: { type: "SpaceHeader", props: { headline: "我的定制空间", note: "精心手工编排的规则" }, children: [] },
+          airingRail: { type: "AiringRail", props: { showWeekStrip: true, showAiring: true, showPending: false }, children: [] },
+        },
+      },
+    };
+
+    const brokenModel = createMockTextModel(["不是JSON", "还是不是补丁", "依然失败"]);
+    const res = await tuneSpaceDocumentWithLlm({
+      slug: "my-custom",
+      baseDoc: customDoc,
+      instruction: "随便弄得更有电影感一点吧",
+      librarySamples: [],
+      model: brokenModel,
+    });
+
+    expect(res.source).toBe("unchanged");
+    expect(res.unchanged).toBe(true);
+    expect(res.message).toContain("未能识别有效调整条件");
+    // Exact original custom Spec & note preserved verbatim (ZERO silent clobber!)
+    expect(res.doc).toBe(customDoc);
+    expect(res.doc.query.note).toBe("精心手工编排的规则");
+    expect(res.doc.spec.elements["airingRail"]?.type).toBe("AiringRail");
+  });
 });

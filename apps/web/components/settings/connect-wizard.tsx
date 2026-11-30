@@ -19,6 +19,7 @@ import {
 } from "../../app/connect-actions";
 import type { TestRemoteAccessResult } from "../../app/actions";
 import { copyText } from "../../lib/copy-text";
+import { Button } from "../ui/button";
 
 export type ConnectWizardPending = { email: string; verifyCode: string; expiresAt: string; interval?: number };
 
@@ -699,122 +700,329 @@ export function ConnectWizard(props: ConnectWizardProps) {
 
   const stepTitle = ["未连接", "等你确认", "选时长", "选名字", "接入"][step - 1];
   const orderWaiting = order ? (
-    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 10 }}>
-      <p className="panel-note" role="status" style={{ margin: 0 }}>
+    <div className="mt-3 flex flex-wrap items-center gap-2.5 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3.5 py-2.5">
+      <p className="m-0 text-xs text-[var(--m2-ink-2)]" role="status">
         等待支付结果…{" "}
-        <a href={order.checkoutUrl} target="_blank" rel="noopener noreferrer">打开微信支付页面</a>
+        <a
+          href={order.checkoutUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="font-medium text-[var(--m2-accent-text)] hover:underline"
+        >
+          打开微信支付页面
+        </a>
       </p>
-      <button type="button" className="ghost-button" onClick={abandonOrder} disabled={busy}>不付了</button>
+      <Button type="button" variant="ghost" size="sm" onClick={abandonOrder} disabled={busy}>
+        不付了
+      </Button>
     </div>
   ) : null;
   return (
-    <div style={{ marginTop: 16 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-        <strong>{props.compact ? "Mediary Connect" : stepTitle}</strong>
-        {!props.compact ? <span className="panel-note">第 {step} 步，共 5 步</span> : null}
-        {linked ? <button type="button" className="ghost-button" onClick={unlink} disabled={busy || tunnelStarting}>断开</button> : null}
+    <div className="mt-4">
+      <div className="mb-3 flex flex-wrap items-center gap-2.5">
+        <strong className="text-sm font-semibold text-[var(--m2-ink)]">
+          {props.compact ? "Mediary Connect" : stepTitle}
+        </strong>
+        {!props.compact ? (
+          <span className="m2-badge m2-tabular text-[11px]">第 {step} 步，共 5 步</span>
+        ) : null}
+        {linked ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 px-2.5 text-xs"
+            onClick={unlink}
+            disabled={busy || tunnelStarting}
+          >
+            断开
+          </Button>
+        ) : null}
       </div>
 
       {step === 1 ? (
-        <form onSubmit={(event) => { event.preventDefault(); sendLink(); }} style={{ maxWidth: 420 }}>
-          <p className="panel-note">{props.compact
-            ? "用开通时的邮箱连上 Mediary Connect 账号，就能在这里续期、重新接入。我们会发一封确认邮件，点邮件里的「确认连接」即可。"
-            : "输入邮箱，我们会发一封确认邮件。点击邮件里的「确认连接」后，这台实例就会和你的 Mediary Connect 账号关联。"}</p>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <input className="setting-control" type="email" name="email" inputMode="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="你的邮箱" aria-label="邮箱" required />
-            <button className="primary-button" type="submit" disabled={busy || !email.trim()}>发送确认邮件</button>
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            sendLink();
+          }}
+          className="flex max-w-[460px] flex-col gap-3"
+        >
+          <p className="m-0 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
+            {props.compact
+              ? "用开通时的邮箱连上 Mediary Connect 账号，就能在这里续期、重新接入。我们会发一封确认邮件，点邮件里的「确认连接」即可。"
+              : "输入邮箱，我们会发一封确认邮件。点击邮件里的「确认连接」后，这台实例就会和你的 Mediary Connect 账号关联。"}
+          </p>
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <input
+              className="m2-input flex-1"
+              type="email"
+              name="email"
+              inputMode="email"
+              autoComplete="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              placeholder="你的邮箱"
+              aria-label="邮箱"
+              required
+            />
+            <Button variant="primary" size="sm" type="submit" disabled={busy || !email.trim()} className="shrink-0 self-start sm:self-auto">
+              发送确认邮件
+            </Button>
           </div>
         </form>
       ) : null}
 
       {step === 2 && pending ? (
-        <div>
-          <p className="panel-note">我们给 <strong>{pending.email}</strong> 发了一封邮件。在任何设备上打开它，看邮件里的核对码和下面这个一样，再点「确认连接」，这里会自动继续。</p>
-          <p style={{ margin: "8px 0", fontSize: "1.25rem", fontWeight: 700 }}>核对码：{pending.verifyCode}</p>
-          <p className="panel-note">30 分钟内有效。</p>
+        <div className="m2-card-subtle flex flex-col gap-2.5">
+          <p className="m-0 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
+            我们给 <strong className="text-[var(--m2-ink)]">{pending.email}</strong> 发了一封邮件。在任何设备上打开它，看邮件里的核对码和下面这个一样，再点「确认连接」，这里会自动继续。
+          </p>
+          <p className="m2-tabular m-0 font-mono text-xl font-bold tracking-wider text-[var(--m2-accent-text)]">
+            核对码：{pending.verifyCode}
+          </p>
+          <p className="m-0 text-xs text-[var(--m2-ink-3)]">30 分钟内有效。</p>
           {/* A mistyped address or a mail that never arrives must not lock the page for 30 minutes. */}
-          <button type="button" className="ghost-button" onClick={cancelLink} disabled={busy}>换个邮箱或重新发送</button>
+          <div>
+            <Button type="button" variant="ghost" size="sm" onClick={cancelLink} disabled={busy}>
+              换个邮箱或重新发送
+            </Button>
+          </div>
         </div>
       ) : null}
 
       {step === 3 ? (
-        <div>
+        <div className="flex flex-col gap-3">
           {accountUnavailable ? (
-            <div>
-              <p className="panel-note" role="status">暂时读不到 Mediary Connect 账号信息。</p>
-              <button type="button" className="secondary-button" onClick={retryAccount} disabled={busy}>重试</button>
+            <div className="flex flex-col items-start gap-2.5">
+              <p className="m-0 text-[13px] text-[var(--m2-ink-2)]" role="status">
+                暂时读不到 Mediary Connect 账号信息。
+              </p>
+              <Button type="button" variant="secondary" size="sm" onClick={retryAccount} disabled={busy}>
+                重试
+              </Button>
               {/* A payment page opened earlier must stay reachable while the account read fails. */}
               {order ? orderWaiting : null}
             </div>
-          ) : <>
-          <p className="panel-note">{account?.expiresAt ? `当前到期时间：${formatExpiry(account.expiresAt)}` : "选择一段使用时长，付款后继续。"}</p>
-          {account?.restorable ? <p className="panel-note">付款后可恢复原地址 {account.restorable.hostname}。</p> : null}
-          {!account?.checkoutOpen ? <p className="panel-note" role="status">现在暂时不能购买，请稍后再试。</p> : null}
-          <div style={{ display: "grid", gap: 8 }}>
-            {tiers.map((tier) => (
-              <div key={tier.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, border: "1px solid var(--border)", borderRadius: 8, padding: "10px 12px" }}>
-                <span><strong>{tier.label}</strong><span className="panel-note"> · {tier.months} 个月 · ¥{tier.price.replace(/\.00$/, "")}</span>{tier.featured ? <span className="hub-badge tone-green" style={{ marginLeft: 8 }}>推荐</span> : null}</span>
-                <button className="primary-button" type="button" onClick={() => buy(tier.id)} disabled={busy || !account?.checkoutOpen || order !== null}>微信支付</button>
+          ) : (
+            <>
+              <p className="m-0 text-[13px] text-[var(--m2-ink-2)]">
+                {account?.expiresAt
+                  ? `当前到期时间：${formatExpiry(account.expiresAt)}`
+                  : "选择一段使用时长，付款后继续。"}
+              </p>
+              {account?.restorable ? (
+                <p className="m-0 text-xs text-[var(--m2-accent-text)]">
+                  付款后可恢复原地址 {account.restorable.hostname}。
+                </p>
+              ) : null}
+              {!account?.checkoutOpen ? (
+                <p className="m-0 text-xs text-[var(--m2-warn)]" role="status">
+                  现在暂时不能购买，请稍后再试。
+                </p>
+              ) : null}
+              <div className="flex flex-col gap-2">
+                {tiers.map((tier) => (
+                  <div
+                    key={tier.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-4 py-3"
+                  >
+                    <span className="flex flex-wrap items-center gap-1.5 text-[13px]">
+                      <strong className="font-semibold text-[var(--m2-ink)]">{tier.label}</strong>
+                      <span className="m2-tabular text-[var(--m2-ink-2)]">
+                        {" "}· {tier.months} 个月 · ¥{tier.price.replace(/\.00$/, "")}
+                      </span>
+                      {tier.featured ? (
+                        <span className="m2-badge m2-badge-ok ml-1 text-[11px]">推荐</span>
+                      ) : null}
+                    </span>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      type="button"
+                      onClick={() => buy(tier.id)}
+                      disabled={busy || !account?.checkoutOpen || order !== null}
+                    >
+                      微信支付
+                    </Button>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-          {props.compact && account?.endpoint ? (
-            <button type="button" className="secondary-button" style={{ marginTop: 10 }} onClick={() => setStep(5)} disabled={busy}>
-              重新接入
-            </button>
-          ) : null}
-          {order ? orderWaiting : null}
-          </>}
+              {props.compact && account?.endpoint ? (
+                <div>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setStep(5)}
+                    disabled={busy}
+                  >
+                    重新接入
+                  </Button>
+                </div>
+              ) : null}
+              {order ? orderWaiting : null}
+            </>
+          )}
         </div>
       ) : null}
 
       {step === 4 ? (
         account?.restorable ? (
-          <div style={{ maxWidth: 500 }}>
-            <p className="panel-note">你的专属地址 <strong>{account.restorable.hostname}</strong> 还为你保留着。恢复后再接入一次即可。</p>
-            <button className="primary-button" type="button" onClick={restore} disabled={busy}>恢复原地址</button>
+          <div className="flex max-w-[500px] flex-col items-start gap-3">
+            <p className="m-0 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
+              你的专属地址 <strong className="text-[var(--m2-ink)]">{account.restorable.hostname}</strong> 还为你保留着。恢复后再接入一次即可。
+            </p>
+            <Button variant="primary" size="sm" type="button" onClick={restore} disabled={busy}>
+              恢复原地址
+            </Button>
           </div>
         ) : (
-        <div style={{ maxWidth: 500 }}>
-          <p className="panel-note">给这台实例选一个专属名字，最终地址是「名字.mediaryconnect.app」。</p>
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <input className="setting-control" value={slug} onChange={(event) => setSlug(event.target.value)} placeholder="例如 family" aria-label="专属名字" />
-            <span className="panel-note">.mediaryconnect.app</span>
+          <div className="flex max-w-[520px] flex-col items-start gap-2.5">
+            <p className="m-0 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
+              给这台实例选一个专属名字，最终地址是「名字.mediaryconnect.app」。
+            </p>
+            <div className="flex w-full flex-col gap-2 sm:flex-row sm:items-center">
+              <input
+                className="m2-input flex-1"
+                value={slug}
+                onChange={(event) => setSlug(event.target.value)}
+                placeholder="例如 family"
+                aria-label="专属名字"
+              />
+              <span className="shrink-0 font-mono text-xs text-[var(--m2-ink-3)]">.mediaryconnect.app</span>
+            </div>
+            <p className="m-0 text-xs text-[var(--m2-ink-3)]">
+              小写字母、数字、连字符；不以连字符开头或结尾；1 到 32 个字符
+            </p>
+            <p className="m-0 text-xs text-[var(--m2-ink-3)]">
+              选定后不可更改、永久保留（到期也不会被别人拿走）。
+            </p>
+            {slugCheck ? (
+              <p
+                className={`m-0 text-xs font-medium ${
+                  slugCheck.available ? "text-[var(--m2-accent-text)]" : "text-[var(--m2-danger)]"
+                }`}
+                role="status"
+              >
+                {slugCheck.available ? "这个名字可以用。" : connectSlugReasonText(slugCheck.reason)}
+              </p>
+            ) : null}
+            {slugCheck?.suggestions?.length ? (
+              <p className="m-0 text-xs text-[var(--m2-ink-2)]">
+                可以试试：{slugCheck.suggestions.join("、")}
+              </p>
+            ) : null}
+            <Button
+              variant="primary"
+              size="sm"
+              type="button"
+              onClick={provision}
+              disabled={busy || !slugCheck?.available || slugCheck.slug !== slug.trim().toLowerCase()}
+            >
+              确定
+            </Button>
           </div>
-          <p className="panel-note">小写字母、数字、连字符；不以连字符开头或结尾；1 到 32 个字符</p>
-          <p className="panel-note">选定后不可更改、永久保留（到期也不会被别人拿走）。</p>
-          {slugCheck ? <p className="panel-note" role="status" style={{ color: slugCheck.available ? "var(--accent)" : "var(--danger, #e5484d)" }}>{slugCheck.available ? "这个名字可以用。" : connectSlugReasonText(slugCheck.reason)}</p> : null}
-          {slugCheck?.suggestions?.length ? <p className="panel-note">可以试试：{slugCheck.suggestions.join("、")}</p> : null}
-          <button className="primary-button" type="button" onClick={provision} disabled={busy || !slugCheck?.available || slugCheck.slug !== slug.trim().toLowerCase()}>确定</button>
-        </div>
         )
       ) : null}
 
       {step === 5 ? (
-        <div style={{ maxWidth: 520 }}>
+        <div className="flex max-w-[540px] flex-col items-start gap-3">
           {!props.multiUser && passwordSet === "unknown" ? (
             // A failed read is not "no password": do not offer first-time setup, but keep 接入 off.
-            <p className="panel-note" role="status" style={{ marginBottom: 12 }}>
+            <p className="m-0 text-xs leading-relaxed text-[var(--m2-warn)]" role="status">
               暂时读不到访问密码的状态（数据库读取失败），请稍后刷新页面再接入。
             </p>
           ) : null}
           {!props.multiUser && passwordSet === false ? (
-            <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 12, marginBottom: 12 }}>
-              <strong>先设置访问密码</strong>
-              <p className="panel-note">远程访问的门禁就是这个密码。第一次设置请在局域网里完成。</p>
-              <form onSubmit={(event) => { event.preventDefault(); setAccessPassword(); }} style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <input className="setting-control" type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="至少 6 位" aria-label="访问密码" minLength={6} />
-                <button className="secondary-button" type="submit" disabled={busy || password.length < 6}>设置密码</button>
+            <div className="m2-card-subtle flex w-full flex-col gap-2.5">
+              <strong className="text-[13px] font-semibold text-[var(--m2-ink)]">先设置访问密码</strong>
+              <p className="m-0 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+                远程访问的门禁就是这个密码。第一次设置请在局域网里完成。
+              </p>
+              <form
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  setAccessPassword();
+                }}
+                className="flex flex-col gap-2 sm:flex-row sm:items-center"
+              >
+                <input
+                  className="m2-input flex-1 bg-[var(--m2-paper-1)]"
+                  type="password"
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  placeholder="至少 6 位"
+                  aria-label="访问密码"
+                  minLength={6}
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  type="submit"
+                  disabled={busy || password.length < 6}
+                  className="shrink-0 self-start sm:self-auto"
+                >
+                  设置密码
+                </Button>
               </form>
             </div>
           ) : null}
-          <button className="primary-button" type="button" onClick={bind} disabled={busy || tunnelStarting || (!props.multiUser && passwordSet !== true)}>{tunnelStarting ? "正在启动隧道…" : props.compact ? "重新接入" : "接入"}</button>
-          {fallbackCommand ? <div style={{ marginTop: 12 }}><p className="panel-note">这台机器的更新助手还不支持一键接入（或没有装）。在部署目录（有 docker-compose.yml 的那个文件夹）运行下面这条命令完成接入，15 分钟内有效：</p><pre className="update-cmd" style={{ whiteSpace: "pre-wrap", wordBreak: "break-all" }}>{fallbackCommand}</pre><button type="button" className="secondary-button" style={{ marginTop: 8 }} onClick={() => void copyText(fallbackCommand).then((ok) => setNotice(ok ? { text: "已复制。", tone: "success" } : { text: "复制没成功，请手动选中命令复制。", tone: "danger" }))}>复制命令</button></div> : null}
+          <Button
+            variant="primary"
+            size="sm"
+            type="button"
+            onClick={bind}
+            disabled={busy || tunnelStarting || (!props.multiUser && passwordSet !== true)}
+          >
+            {tunnelStarting ? "正在启动隧道…" : props.compact ? "重新接入" : "接入"}
+          </Button>
+          {fallbackCommand ? (
+            <div className="m2-card-subtle flex w-full flex-col gap-2.5">
+              <p className="m-0 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+                这台机器的更新助手还不支持一键接入（或没有装）。在部署目录（有 docker-compose.yml 的那个文件夹）运行下面这条命令完成接入，15 分钟内有效：
+              </p>
+              <pre className="m-0 overflow-x-auto whitespace-pre-wrap break-all rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] p-3 font-mono text-xs text-[var(--m2-ink)]">
+                {fallbackCommand}
+              </pre>
+              <div>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() =>
+                    void copyText(fallbackCommand).then((ok) =>
+                      setNotice(
+                        ok
+                          ? { text: "已复制。", tone: "success" }
+                          : { text: "复制没成功，请手动选中命令复制。", tone: "danger" },
+                      ),
+                    )
+                  }
+                >
+                  复制命令
+                </Button>
+              </div>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
       {/* Failures interrupt (alert); progress and success are announced politely (status). */}
-      {notice ? <p className="panel-note" role={notice.tone === "danger" ? "alert" : "status"} style={{ marginTop: 12, color: notice.tone === "danger" ? "var(--danger, #e5484d)" : notice.tone === "success" ? "var(--accent)" : undefined }}>{notice.text}</p> : null}
+      {notice ? (
+        <p
+          role={notice.tone === "danger" ? "alert" : "status"}
+          className={`mt-3 mb-0 text-xs leading-relaxed ${
+            notice.tone === "danger"
+              ? "text-[var(--m2-danger)]"
+              : notice.tone === "success"
+                ? "text-[var(--m2-accent-text)]"
+                : "text-[var(--m2-ink-2)]"
+          }`}
+        >
+          {notice.text}
+        </p>
+      ) : null}
     </div>
   );
 }

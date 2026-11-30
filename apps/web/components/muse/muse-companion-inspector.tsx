@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { AnimatePresence, motion } from "motion/react";
 import {
@@ -21,6 +21,7 @@ import {
   Plus,
   RotateCcw,
   ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
@@ -29,6 +30,10 @@ import {
   X,
 } from "lucide-react";
 import type { UserMemoryRecord } from "@media-track/workflow";
+import {
+  SELECTION_PREFERENCE_MAX_LENGTH,
+  SELECTION_PREFERENCE_PRESETS,
+} from "@media-track/workflow/selection-preference";
 import type { MuseAttentionItem, MuseRecapItem } from "../../app/api/muse/history/route";
 import {
   MUSE_MEMORY_IMPORT_PROMPT,
@@ -115,6 +120,7 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
 
   const [editingDoc, setEditingDoc] = useState<MuseBrainDocRecord | null>(null);
   const [memorySheetOpen, setMemorySheetOpen] = useState(false);
+  const [prefsModalOpen, setPrefsModalOpen] = useState(false);
   const isDesktop = useIsDesktop(1024);
 
   const soulDoc = brainDocs.find((d) => d.id === "soul") ?? null;
@@ -177,7 +183,7 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
                   <Icon size={13} aria-hidden="true" />
                   <span className="truncate">{tab.label}</span>
                   {tab.id === "attention" && tab.count > 0 ? (
-                    <span className="m2-tabular inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--m2-warn)] px-1 text-[10px] font-semibold text-black">
+                    <span className="m2-tabular inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--m2-warn)] px-1 text-[10px] font-semibold text-[var(--m2-accent-ink)]">
                       {tab.count}
                     </span>
                   ) : null}
@@ -191,24 +197,21 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
         <div data-vaul-no-drag className="min-h-0 flex-1 overflow-y-auto px-5 pb-6">
           <TabsContent value="brain" className="m-0">
             <div className="flex flex-col gap-4">
-            {/* Collectible Companion Passport Cards: SOUL.md & MEMORY.md */}
+            {/* Collectible Companion Passport Cards: Soul & Memory */}
             <div className="grid grid-cols-2 gap-3">
               <button
                 type="button"
                 onClick={() => soulDoc && setEditingDoc(soulDoc)}
-                className="group relative flex h-[138px] cursor-pointer flex-col justify-between overflow-hidden rounded-[22px] p-4 text-left shadow-[0_12px_28px_-14px_rgba(0,0,0,0.65)] transition-transform duration-150 hover:-translate-y-0.5"
-                style={{
-                  background:
-                    "radial-gradient(120% 100% at 15% 10%, oklch(36% 0.105 18) 0%, oklch(21% 0.062 15) 68%, oklch(15% 0.032 14) 100%)",
-                }}
+                className="group relative flex h-[138px] cursor-pointer flex-col justify-between overflow-hidden rounded-[22px] border border-[var(--m2-rule-subtle)] p-4 text-left shadow-[var(--m2-shadow-subtle)] transition-transform duration-150 hover:-translate-y-0.5"
+                style={{ background: "var(--m2-passport-soul-bg)" }}
               >
                 <div className="flex items-start justify-between gap-2">
-                  <span className="text-[15px] font-semibold text-white">影伴性格</span>
-                  <Heart size={14} className="text-white/60 transition-transform group-hover:scale-110" aria-hidden="true" />
+                  <span className="text-[15px] font-semibold text-[var(--m2-passport-ink)]">影伴性格</span>
+                  <Heart size={14} className="text-[var(--m2-passport-ink-2)] transition-transform group-hover:scale-110" aria-hidden="true" />
                 </div>
-                <div>
-                  <div className="text-[11px] text-white/65">SOUL.md · 审美与语气</div>
-                  <div className="m2-tabular mt-1 text-[10px] font-medium tracking-wider text-white/45 uppercase">
+                <div className="min-w-0">
+                  <div className="truncate text-[11px] text-[var(--m2-passport-ink-2)]">审美立场与说话风格</div>
+                  <div className="m2-tabular mt-1 truncate text-[10px] font-medium tracking-wider text-[var(--m2-passport-ink-3)] uppercase">
                     {formatStamp(soulDoc?.updatedAt ?? null)}
                   </div>
                 </div>
@@ -217,28 +220,25 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
               <button
                 type="button"
                 onClick={() => setMemorySheetOpen(true)}
-                className="group relative flex h-[138px] cursor-pointer flex-col justify-between overflow-hidden rounded-[22px] p-4 text-left shadow-[0_12px_28px_-14px_rgba(0,0,0,0.65)] transition-transform duration-150 hover:-translate-y-0.5"
-                style={{
-                  background:
-                    "radial-gradient(120% 100% at 85% 10%, oklch(36% 0.115 256) 0%, oklch(21% 0.068 258) 68%, oklch(15% 0.036 258) 100%)",
-                }}
+                className="group relative flex h-[138px] cursor-pointer flex-col justify-between overflow-hidden rounded-[22px] border border-[var(--m2-rule-subtle)] p-4 text-left shadow-[var(--m2-shadow-subtle)] transition-transform duration-150 hover:-translate-y-0.5"
+                style={{ background: "var(--m2-passport-memory-bg)" }}
               >
                 <div className="flex items-start justify-between gap-2">
-                  <span className="text-[15px] font-semibold text-white">观影记忆</span>
-                  <Brain size={14} className="text-white/60 transition-transform group-hover:scale-110" aria-hidden="true" />
+                  <span className="text-[15px] font-semibold text-[var(--m2-passport-ink)]">观影记忆</span>
+                  <Brain size={14} className="text-[var(--m2-passport-ink-2)] transition-transform group-hover:scale-110" aria-hidden="true" />
                 </div>
-                <div>
-                  <div className="text-[11px] text-white/65">
-                    MEMORY.md · {memories.length} 条偏好
+                <div className="min-w-0">
+                  <div className="truncate text-[11px] text-[var(--m2-passport-ink-2)]">
+                    已记住 {memories.length} 条偏好
                   </div>
-                  <div className="m2-tabular mt-1 text-[10px] font-medium tracking-wider text-white/45 uppercase">
+                  <div className="m2-tabular mt-1 truncate text-[10px] font-medium tracking-wider text-[var(--m2-passport-ink-3)] uppercase">
                     {memories[0]?.updatedAt ? formatStamp(memories[0].updatedAt) : "等待积累"}
                   </div>
                 </div>
               </button>
             </div>
 
-            {/* Structured Cognitive Files (`USER.md` / `PROACTIVE.md` / `TOOLS.md`) */}
+            {/* Secondary Companion Profile Rows */}
             <div className="flex flex-col gap-1.5">
               <div className="px-1 text-[11px] font-semibold text-[var(--m2-ink-3)]">系统档案</div>
               {secondaryDocs.map((doc) => {
@@ -265,7 +265,7 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
                           ) : null}
                         </div>
                         <div className="truncate text-[11px] text-[var(--m2-ink-3)]">
-                          {doc.filename} · {doc.subtitle}
+                          {doc.subtitle}
                         </div>
                       </div>
                     </div>
@@ -273,6 +273,28 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
                   </button>
                 );
               })}
+              <button
+                type="button"
+                onClick={() => setPrefsModalOpen(true)}
+                className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-[16px] bg-[var(--m2-paper-2)]/70 px-3.5 py-3 text-left transition-colors hover:bg-[var(--m2-paper-2)]"
+              >
+                <div className="flex min-w-0 items-center gap-3">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-[var(--m2-paper-3)] text-[var(--m2-ink-2)]">
+                    <SlidersHorizontal size={14} aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[13px] font-medium text-[var(--m2-ink)]">
+                        选源与语言规则
+                      </span>
+                    </div>
+                    <div className="truncate text-[11px] text-[var(--m2-ink-3)]">
+                      离线也可直接查看或调整画质与字幕倾向
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight size={14} className="shrink-0 text-[var(--m2-ink-3)]" aria-hidden="true" />
+              </button>
             </div>
 
             {/* Quick Memory Preview */}
@@ -308,7 +330,7 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
               <div className="mt-1 flex items-center justify-between gap-2 border-t border-[var(--m2-rule-subtle)] px-1 pt-3 text-[11px] text-[var(--m2-ink-3)]">
                 <span className="truncate">驱动模型：{modelLabel}</span>
                 <Link
-                  href="/settings#llm"
+                  href="/settings?tab=services#llm"
                   className="shrink-0 font-medium text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)] hover:underline"
                 >
                   切换
@@ -466,7 +488,10 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
 
       {/* Mobile & Tablet Real Swipe-To-Dismiss Drawer (`vaul`) — mounted ONLY on `< 1024px` */}
       {isDesktop === false ? (
-        <Drawer open={open && !editingDoc && !memorySheetOpen} onOpenChange={onOpenChange}>
+        <Drawer
+          open={open && !editingDoc && !memorySheetOpen && !prefsModalOpen}
+          onOpenChange={onOpenChange}
+        >
           <DrawerContent className="h-[82dvh] max-h-[82dvh] p-0">
             <DrawerTitle className="sr-only">影伴状态与档案</DrawerTitle>
             <DrawerDescription className="sr-only">
@@ -500,6 +525,14 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
         onMemoriesChange={onMemoriesChange}
         onToast={onToast}
       />
+
+      {/* Offline-Resilient Direct Standing Selection & Language Preferences Editor */}
+      <SelectionPreferencesModal
+        open={prefsModalOpen}
+        onOpenChange={setPrefsModalOpen}
+        isDemo={isDemo}
+        onToast={onToast}
+      />
     </>
   );
 }
@@ -530,7 +563,7 @@ function BrainDocEditorModal({
         isCustomized: true,
         updatedAt: new Date().toISOString(),
       });
-      onToast(`演示模式已临时保存 ${doc.filename}`);
+      onToast(`演示模式已临时保存「${doc.title}」`);
       return;
     }
     setSaving(true);
@@ -550,7 +583,7 @@ function BrainDocEditorModal({
         return;
       }
       onSaved(json.doc);
-      onToast(`已保存「${doc.title}」(${doc.filename})`);
+      onToast(`已保存「${doc.title}」`);
     } catch {
       onToast("保存失败，请检查网络连接");
     } finally {
@@ -573,7 +606,7 @@ function BrainDocEditorModal({
         return;
       }
       onSaved(json.doc);
-      onToast(`已将 ${doc.filename} 恢复默认模板`);
+      onToast(`已将「${doc.title}」恢复默认模板`);
     } catch {
       onToast("恢复默认失败，请检查网络");
     } finally {
@@ -590,7 +623,6 @@ function BrainDocEditorModal({
             <div className="min-w-0">
               <DialogTitle className="truncate text-base font-semibold text-[var(--m2-ink)]">
                 {doc.title}
-                <span className="ml-2 text-xs font-normal text-[var(--m2-ink-3)]">{doc.filename}</span>
               </DialogTitle>
               <DialogDescription className="truncate text-xs text-[var(--m2-ink-3)]">
                 {doc.subtitle}
@@ -608,13 +640,13 @@ function BrainDocEditorModal({
         </div>
 
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-4">
-          {/* Non-persisted editorial "About this file" callout */}
+          {/* Non-persisted editorial "About this profile" callout */}
           <div className="rounded-[14px] border-l-2 border-[var(--m2-accent)] bg-[var(--m2-paper)]/80 px-4 py-3 text-xs leading-relaxed text-[var(--m2-ink-2)]">
             <div className="mb-1 inline-flex items-center gap-1.5 font-semibold text-[var(--m2-ink)]">
               <BookOpen size={12} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
-              关于这份文件
+              关于这份档案
             </div>
-            <p className="m-0 italic text-[var(--m2-ink-2)]">{doc.aboutThisFile}</p>
+            <p className="m-0 text-[var(--m2-ink-2)]">{doc.aboutThisFile}</p>
           </div>
 
           <textarea
@@ -627,7 +659,7 @@ function BrainDocEditorModal({
           />
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] text-xs">
           <div className="flex items-center gap-2.5">
             {doc.isCustomized ? (
               <Button variant="ghost" size="sm" disabled={saving} onClick={() => void handleReset()}>
@@ -933,7 +965,7 @@ function MemoryDossierModal({
             <Brain size={16} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
             <div>
               <DialogTitle className="text-base font-semibold text-[var(--m2-ink)]">
-                观影记忆 <span className="ml-1 text-xs font-normal text-[var(--m2-ink-3)]">MEMORY.md</span>
+                观影记忆
               </DialogTitle>
               <DialogDescription className="text-xs text-[var(--m2-ink-3)]">
                 透明可见，支持编辑、导入与一键整理冲突偏好。
@@ -953,7 +985,7 @@ function MemoryDossierModal({
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
           {/* Editorial "About this file" callout */}
           <div className="mb-4 rounded-[14px] border-l-2 border-[var(--m2-accent)] bg-[var(--m2-paper)]/80 px-4 py-3 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-            <p className="m-0 italic">
+            <p className="m-0">
               影伴在每次对话开始时阅读这份记忆，并随着聊天自动更新。新偏好会覆盖过时的旧偏好——你随时可以直接修改、删除，或从其他 AI 助手导入偏好清单。
             </p>
           </div>
@@ -1062,14 +1094,14 @@ function MemoryDossierModal({
                 </button>
               ))}
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <input
                 type="text"
                 value={content}
                 onChange={(e) => setContent(e.target.value)}
                 maxLength={200}
                 placeholder="例如：绝不看恐怖片 / 偏好日语原声中字 / 客厅用 Apple TV 4K"
-                className="h-9 flex-1 rounded-[10px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-3 text-xs text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-rule-strong)] focus:outline-none"
+                className="h-9 min-w-0 flex-1 rounded-[10px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-3 text-xs text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-rule-strong)] focus:outline-none"
               />
               <Button type="submit" variant="primary" size="sm" disabled={busy || consolidating || content.trim().length < 2}>
                 <Plus size={13} aria-hidden="true" />
@@ -1113,7 +1145,7 @@ function MemoryDossierModal({
                           maxLength={200}
                           autoFocus
                           aria-label="编辑观影偏好内容"
-                          className="h-9 flex-1 rounded-[8px] border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-1)] px-2.5 text-xs text-[var(--m2-ink)] focus:outline-none sm:h-8"
+                          className="h-9 min-w-0 flex-1 rounded-[8px] border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-1)] px-2.5 text-xs text-[var(--m2-ink)] focus:outline-none sm:h-8"
                         />
                         <button
                           type="submit"
@@ -1175,7 +1207,7 @@ function MemoryDossierModal({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] text-xs">
           <span className="text-[var(--m2-ink-3)]">仅管理观影记忆，对话记录、片库与空间均保持不变。</span>
           {memories.length > 0 ? (
             confirmReset ? (
@@ -1193,6 +1225,315 @@ function MemoryDossierModal({
               </Button>
             )
           ) : null}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+const LANGUAGE_OPTIONS = [
+  { value: "中文", label: "中文" },
+  { value: "English", label: "English" },
+  { value: "日本語", label: "日本語" },
+  { value: "한국어", label: "한국어" },
+  { value: "any", label: "不限" },
+] as const;
+
+function SelectionPreferencesModal({
+  open,
+  onOpenChange,
+  isDemo,
+  onToast,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  isDemo: boolean;
+  onToast: (msg: string) => void;
+}) {
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [preferredLanguage, setPreferredLanguage] = useState<string>("中文");
+  const [selectionPreference, setSelectionPreference] = useState<string>("");
+  const [isCustomSelection, setIsCustomSelection] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!open) return;
+    if (isDemo) {
+      setLoadError(null);
+      setLoading(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    setLoading(true);
+    setLoadError(null);
+    void (async () => {
+      try {
+        const res = await fetch("/api/muse/preferences", {
+          cache: "no-store",
+          signal: ctrl.signal,
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          preferredLanguage?: string;
+          selectionPreference?: string;
+          isCustomSelection?: boolean;
+          error?: string;
+        };
+        if (ctrl.signal.aborted) return;
+        if (!res.ok) {
+          setLoadError(data.error ?? "读取选源与语言规则失败");
+          return;
+        }
+        setPreferredLanguage(data.preferredLanguage ?? "中文");
+        setSelectionPreference(data.selectionPreference ?? "");
+        setIsCustomSelection(Boolean(data.isCustomSelection));
+      } catch {
+        if (!ctrl.signal.aborted) {
+          setLoadError("读取选源与语言规则失败，请检查网络连接");
+        }
+      } finally {
+        if (!ctrl.signal.aborted) {
+          setLoading(false);
+        }
+      }
+    })();
+    return () => ctrl.abort();
+  }, [open, isDemo]);
+
+  const handleSave = async () => {
+    if (saving || loading) return;
+    const trimmed = selectionPreference.trim();
+    if (trimmed.length > SELECTION_PREFERENCE_MAX_LENGTH) {
+      onToast(`选源要求最多 ${SELECTION_PREFERENCE_MAX_LENGTH} 字`);
+      return;
+    }
+    if (isDemo) {
+      setSelectionPreference(trimmed);
+      setIsCustomSelection(trimmed.length > 0);
+      onToast("演示模式已临时保存选源与语言规则");
+      onOpenChange(false);
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await fetch("/api/muse/preferences", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          preferredLanguage,
+          selectionPreference: trimmed,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        preferredLanguage?: string;
+        selectionPreference?: string;
+        isCustomSelection?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !json.ok) {
+        onToast(json.error ?? "保存选源与语言规则失败");
+        return;
+      }
+      setPreferredLanguage(json.preferredLanguage ?? preferredLanguage);
+      setSelectionPreference(json.selectionPreference ?? trimmed);
+      setIsCustomSelection(Boolean(json.isCustomSelection));
+      onToast("已保存选源与语言规则");
+      onOpenChange(false);
+    } catch {
+      onToast("保存失败，请检查网络连接");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleReset = async () => {
+    if (saving || loading) return;
+    if (isDemo) {
+      setPreferredLanguage("中文");
+      setSelectionPreference("");
+      setIsCustomSelection(false);
+      onToast("演示模式已清空自定义规则，将按覆盖完整优先自动选源");
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await fetch("/api/muse/preferences", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          preferredLanguage: "中文",
+          selectionPreference: "",
+          qualityWatchMode: "any",
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        preferredLanguage?: string;
+        selectionPreference?: string;
+        isCustomSelection?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !json.ok) {
+        onToast(json.error ?? "清空自定义规则失败");
+        return;
+      }
+      setPreferredLanguage(json.preferredLanguage ?? "中文");
+      setSelectionPreference(json.selectionPreference ?? "");
+      setIsCustomSelection(Boolean(json.isCustomSelection));
+      onToast("已清空自定义规则，将按覆盖完整优先自动选源");
+    } catch {
+      onToast("清空自定义规则失败，请检查网络连接");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="flex max-h-[86dvh] w-[min(620px,calc(100vw-24px))] flex-col p-0 max-md:w-full">
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-4">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <SlidersHorizontal size={16} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
+            <div className="min-w-0">
+              <DialogTitle className="truncate text-base font-semibold text-[var(--m2-ink)]">
+                选源与语言规则
+              </DialogTitle>
+              <DialogDescription className="truncate text-xs text-[var(--m2-ink-3)]">
+                直接写入长期生效的字幕语言与选源策略，不依赖大模型在线
+              </DialogDescription>
+            </div>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭选源与语言规则"
+            onClick={() => onOpenChange(false)}
+            className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-5 py-4">
+          {loading ? (
+            <div className="flex items-center justify-center gap-2 py-10 text-xs text-[var(--m2-ink-3)]">
+              <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+              正在读取当前规则…
+            </div>
+          ) : (
+            <>
+              {loadError ? (
+                <div className="rounded-[14px] border border-[var(--m2-warn)]/40 bg-[var(--m2-warn-soft)] px-4 py-3 text-xs text-[var(--m2-warn)]">
+                  {loadError}
+                </div>
+              ) : null}
+
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[13px] font-medium text-[var(--m2-ink)]">偏好语言</span>
+                  <span className="text-[11px] text-[var(--m2-ink-3)]">找片与自动补字幕时的优先语言</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="偏好语言">
+                  {LANGUAGE_OPTIONS.map((opt) => {
+                    const active = preferredLanguage === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        disabled={saving}
+                        onClick={() => setPreferredLanguage(opt.value)}
+                        className={`cursor-pointer rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                          active
+                            ? "border-[var(--m2-accent-ring)] bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
+                            : "border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[13px] font-medium text-[var(--m2-ink)]">选源要求</span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                        isCustomSelection
+                          ? "bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
+                          : "bg-[var(--m2-paper-2)] text-[var(--m2-ink-3)]"
+                      }`}
+                    >
+                      {isCustomSelection ? "已生效" : "未设置额外规则"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {SELECTION_PREFERENCE_PRESETS.map((preset) => {
+                      const active = selectionPreference.trim() === preset.text;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          disabled={saving}
+                          onClick={() => setSelectionPreference(preset.text)}
+                          className={`cursor-pointer rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            active
+                              ? "bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
+                              : "bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <textarea
+                  value={selectionPreference}
+                  onChange={(e) => setSelectionPreference(e.target.value)}
+                  maxLength={SELECTION_PREFERENCE_MAX_LENGTH}
+                  rows={6}
+                  disabled={saving}
+                  aria-label="选源要求"
+                  placeholder="当前未设置额外选源限制，系统按「覆盖完整优先」自动选源；可点上方「默认推荐 / 4K 优先 / 省空间 1080p」一键填入，或自由编写后点击保存生效…"
+                  className="min-h-[140px] w-full resize-y rounded-[16px] border border-[var(--m2-rule)] bg-[var(--m2-paper)] p-3.5 text-[13px] leading-[1.65] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-rule-strong)] focus:outline-none"
+                />
+                <p className="m-0 text-[11px] leading-relaxed text-[var(--m2-ink-3)]">
+                  仅在召回多版本时作为软优先级参考（覆盖完整永远优先，找不到理想画质会自动退取可播版本）。
+                </p>
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] text-xs">
+          <div className="flex items-center gap-2.5">
+            <Button variant="ghost" size="sm" disabled={saving || loading} onClick={() => void handleReset()}>
+              <RotateCcw size={12} aria-hidden="true" />
+              清空自定义规则
+            </Button>
+            <span className="m2-tabular text-[var(--m2-ink-3)]">
+              {selectionPreference.length} / {SELECTION_PREFERENCE_MAX_LENGTH} 字
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+              取消
+            </Button>
+            <Button variant="primary" size="sm" disabled={saving || loading} onClick={() => void handleSave()}>
+              {saving ? (
+                <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+              ) : (
+                <Check size={13} aria-hidden="true" />
+              )}
+              保存
+            </Button>
+          </div>
         </div>
       </DialogContent>
     </Dialog>

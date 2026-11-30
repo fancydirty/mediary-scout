@@ -152,9 +152,7 @@ describe("agent-model — the live OpenAI-compatible (BYO) LanguageModel factory
   it("falls back to FREE_LLM_PRESET (Kilo 免费池) when env configures nothing", () => {
     const model = createAgentModelFromEnv({} as NodeJS.ProcessEnv);
     expect((model as { modelId?: string }).modelId).toBe(FREE_LLM_PRESET.modelId);
-    expect((model as { modelId?: string }).modelId).toBe(
-      "nvidia/nemotron-3-ultra-550b-a55b:free",
-    );
+    expect((model as { modelId?: string }).modelId).toBe("reflection/beam-free");
     const endpoint = (
       model as unknown as {
         config: { url: (o: { path: string }) => string };
@@ -261,7 +259,7 @@ describe("llmConfigError — agnostic, BYO required-config predicate", () => {
   // C2 (Copilot #51): clean, user-facing wording.
   it("uses the approved cleaned-up wording", () => {
     expect(llmConfigError({})).toBe(
-      "未配置 AI 模型。请到「设置 → AI 模型」填写 Base URL 和模型名(任意 OpenAI 兼容服务,自带);云端服务还需 API Key,本地模型可留空。",
+      "未配置 AI 模型。请到「设置 → AI 与服务」填写 Base URL 和模型名(任意 OpenAI 兼容服务,自带);云端服务还需 API Key,本地模型可留空。",
     );
   });
 });
@@ -271,7 +269,7 @@ describe("FREE_LLM_PRESET — 出厂免费预设（Kilo Code 公共免费池）"
   // 设计复核并随发版更新 —— 测试钉死防止手滑改错一个字符。
   it("pins the verbatim factory values", () => {
     expect(FREE_LLM_PRESET.baseURL).toBe("https://api.kilo.ai/api/gateway");
-    expect(FREE_LLM_PRESET.modelId).toBe("nvidia/nemotron-3-ultra-550b-a55b:free");
+    expect(FREE_LLM_PRESET.modelId).toBe("reflection/beam-free");
   });
 
   // 预设自身的 baseURL 必须已是 normalize 后形态，isFreeLlmPreset 的逐字比较才自反。
@@ -285,7 +283,7 @@ describe("isFreeLlmPreset — normalize 后逐字比较；blank 输入返回 fal
     expect(
       isFreeLlmPreset({
         baseURL: "https://api.kilo.ai/api/gateway",
-        modelId: "nvidia/nemotron-3-ultra-550b-a55b:free",
+        modelId: "reflection/beam-free",
       }),
     ).toBe(true);
   });
@@ -320,7 +318,13 @@ describe("isFreeLlmPreset — normalize 后逐字比较；blank 输入返回 fal
       isFreeLlmPreset({ baseURL: FREE_LLM_PRESET.baseURL, modelId: "kilo-auto/free" }),
     ).toBe(false);
     expect(
-      isFreeLlmPreset({ baseURL: FREE_LLM_PRESET.baseURL, modelId: "nvidia/nemotron-3-ultra-550b-a55b:free-2" }),
+      isFreeLlmPreset({
+        baseURL: FREE_LLM_PRESET.baseURL,
+        modelId: "nvidia/nemotron-3-ultra-550b-a55b:free",
+      }),
+    ).toBe(false);
+    expect(
+      isFreeLlmPreset({ baseURL: FREE_LLM_PRESET.baseURL, modelId: "reflection/beam-free-2" }),
     ).toBe(false);
   });
 

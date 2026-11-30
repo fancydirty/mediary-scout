@@ -4,6 +4,7 @@ import { useState, useTransition } from "react";
 import { LoaderCircle } from "lucide-react";
 import { changePasswordAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { Button } from "./ui/button";
 
 /** Self-service password change. On success all sessions are revoked server-side,
  *  so we send the user back to /login to sign in with the new password. */
@@ -35,7 +36,11 @@ export function PasswordChangeForm() {
   };
 
   if (done) {
-    return <p className="panel-note" style={{ color: "var(--accent)" }}>已修改，正在跳转到登录页，请用新密码登录…</p>;
+    return (
+      <p className="m-0 text-sm font-medium text-[var(--m2-accent-text)]">
+        已修改，正在跳转到登录页，请用新密码登录…
+      </p>
+    );
   }
 
   return (
@@ -44,23 +49,31 @@ export function PasswordChangeForm() {
         e.preventDefault();
         submit();
       }}
-      style={{ maxWidth: 320 }}
+      className="max-w-[360px] space-y-3.5"
     >
-      <div className="setting-row" style={{ marginBottom: 10 }}>
+      <div>
+        <label className="m2-field-label" htmlFor="settings-current-password">
+          当前密码
+        </label>
         <input
+          id="settings-current-password"
           type="password"
-          className="setting-control"
+          className="m2-input"
           value={current}
           onChange={(e) => setCurrent(e.target.value)}
-          placeholder="当前密码"
+          placeholder="输入当前密码"
           aria-label="当前密码"
           autoComplete="current-password"
         />
       </div>
-      <div className="setting-row" style={{ marginBottom: 12 }}>
+      <div>
+        <label className="m2-field-label" htmlFor="settings-new-password">
+          新密码
+        </label>
         <input
+          id="settings-new-password"
           type="password"
-          className="setting-control"
+          className="m2-input"
           value={next}
           onChange={(e) => setNext(e.target.value)}
           placeholder="新密码（至少 6 位）"
@@ -69,13 +82,14 @@ export function PasswordChangeForm() {
         />
       </div>
       {error ? (
-        <p className="panel-note" style={{ color: "var(--danger, #e5484d)", marginBottom: 10 }}>
+        <p className="m-0 text-xs leading-relaxed text-[var(--m2-danger)]" role="alert">
           {error}
         </p>
       ) : null}
-      <button type="submit" className="primary-button" disabled={isPending}>
-        {isPending ? <LoaderCircle size={14} className="spin" aria-hidden /> : "修改密码"}
-      </button>
+      <Button type="submit" variant="primary" size="sm" className="h-10 px-5" disabled={isPending}>
+        {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : null}
+        {isPending ? "保存中…" : "修改密码"}
+      </Button>
     </form>
   );
 }

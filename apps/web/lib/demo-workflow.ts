@@ -204,6 +204,29 @@ const NOTIFS: Record<
   120089: { kind: "no_coverage", status: "no_coverage", seasonLabel: "第 2 季", lines: ["本次巡检暂未找到合适资源，明日继续尝试"], hoursAgo: 52 },
 };
 
+const DEMO_ENRICHMENT_META: Record<number, { genres: string[]; runtimeMinutes: number }> = {
+  37165: { genres: ["喜剧", "剧情", "科幻"], runtimeMinutes: 103 },
+  27205: { genres: ["动作", "科幻", "悬疑", "惊悚"], runtimeMinutes: 148 },
+  157336: { genres: ["冒险", "剧情", "科幻"], runtimeMinutes: 169 },
+  842675: { genres: ["科幻", "动作", "冒险"], runtimeMinutes: 173 },
+  76600: { genres: ["科幻", "冒险", "动作"], runtimeMinutes: 192 },
+  1003596: { genres: ["动作", "科幻", "冒险"], runtimeMinutes: 150 },
+  87108: { genres: ["剧情", "历史", "悬疑"], runtimeMinutes: 65 },
+  66732: { genres: ["科幻", "悬疑", "奇幻"], runtimeMinutes: 55 },
+  204541: { genres: ["科幻", "悬疑", "剧情"], runtimeMinutes: 45 },
+  1429: { genres: ["动画", "动作", "悬疑", "奇幻"], runtimeMinutes: 24 },
+  120089: { genres: ["动画", "喜剧", "动作", "家庭"], runtimeMinutes: 24 },
+  85937: { genres: ["动画", "动作", "冒险", "奇幻"], runtimeMinutes: 24 },
+  278: { genres: ["剧情", "犯罪", "治愈"], runtimeMinutes: 142 },
+  13: { genres: ["喜剧", "剧情", "爱情", "治愈"], runtimeMinutes: 142 },
+  155: { genres: ["剧情", "动作", "犯罪", "惊悚"], runtimeMinutes: 152 },
+  1396: { genres: ["剧情", "犯罪", "惊悚"], runtimeMinutes: 48 },
+  1399: { genres: ["科幻", "剧情", "动作", "冒险"], runtimeMinutes: 58 },
+  100088: { genres: ["剧情", "动作", "科幻", "惊悚"], runtimeMinutes: 56 },
+  95479: { genres: ["动画", "动作", "奇幻"], runtimeMinutes: 24 },
+  209867: { genres: ["动画", "冒险", "剧情", "治愈"], runtimeMinutes: 24 },
+};
+
 export async function seedDemoWorkflowRepository(repository: WorkflowRepository): Promise<void> {
   // Two drives → the workspace switcher (≥2) + brand icons + per-drive scoping show.
   await repository.upsertConnectedStorage({
@@ -298,5 +321,21 @@ export async function seedDemoWorkflowRepository(repository: WorkflowRepository)
           ]
         : [],
     });
+    const meta = DEMO_ENRICHMENT_META[item.tmdbId];
+    if (meta && repository.upsertTmdbEnrichment) {
+      await repository.upsertTmdbEnrichment({
+        tmdbKind: item.kind === "movie" ? "movie" : "tv",
+        tmdbId: item.tmdbId,
+        seasonNumber: 0,
+        titleData: {
+          overview: "",
+          genres: meta.genres,
+          studios: [],
+          runtimeMinutes: meta.runtimeMinutes,
+          people: [],
+        },
+        fetchedAt: "2026-06-12T08:00:00.000Z",
+      });
+    }
   }
 }

@@ -1,17 +1,19 @@
 "use client";
 
 /* Hallmark · component: agent-memory (work notes + settings numbers) · genre: modern-minimal
- * theme: project (apps/web/DESIGN.md, Spotify) · states: collapsed · expanded (first 5) · show-more
+ * theme: project (Mediary 2.0 OKLCH) · states: collapsed · expanded (first 5) · show-more
  * · row hover · delete :focus-visible · pending · deleted + undo · error · empty (hidden) */
 
-import { useEffect, useRef, useState, useTransition } from "react";
+import { useEffect, useId, useRef, useState, useTransition } from "react";
 import { useRouter } from "../lib/use-router";
-import { X } from "lucide-react";
+import { ChevronRight, X } from "lucide-react";
 import { deleteAgentMemoryAction, setAgentMemoryEnabledAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
 import { relativeDayLabel } from "../lib/relative-day";
 import type { MemoryItem, MemoryStats } from "../lib/agent-memory-server";
 import { restoreNote, visibleAfterRefresh } from "../lib/memory-notes-state";
+import { Button } from "./ui/button";
+import { Switch } from "./ui/switch";
 
 type Address = { scope: "global" } | { scope: "title"; mediaType: "movie" | "tv"; tmdbId: number };
 
@@ -23,14 +25,14 @@ const VERDICT_LABEL = { works: "管用", avoid: "别再用" } as const;
 
 /**
  * One work's notes (detail page), or the shared general notes (settings page).
- * Delete is the only action: the agent writes the notes and the user never has to;
+ * Delete is the only action: the system writes the notes and the user never has to;
  * a wrong one is deleted in one click. The delete is DEFERRED: the row disappears at
  * once and the server call happens after UNDO_MS unless the user hits 撤销 (so undo
  * needs no restore path that would let the client write note content). Leaving the
  * page flushes a pending delete immediately.
  */
 export function AgentMemoryNotes(props: NotesProps) {
-  // One instance per work: the App Router reuses components across /show pages, and
+  // One instance per work: the App Router reuses components across pages, and
   // no list/pending-delete state may carry from one work to the next. The old
   // instance's unmount flushes its waiting delete against its own work.
   return <NotesForOneWork key={JSON.stringify(props.address)} {...props} />;
@@ -39,7 +41,7 @@ export function AgentMemoryNotes(props: NotesProps) {
 interface NotesProps {
   address: Address;
   items: MemoryItem[];
-  /** The collapsed line, e.g. 「agent 补缺集时记了 {n} 条笔记」. */
+  /** The collapsed line, e.g. 「查看通用经验（{n} 条）」. */
   summaryLabel: string;
   /** Server "now" so relative days match between server and client render. */
   now: string;
@@ -58,7 +60,7 @@ function NotesForOneWork({
   const [removed, setRemoved] = useState<{ item: MemoryItem; index: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   // The address is snapshotted per delete: the App Router can reuse this component
-  // across /show pages, and a waiting delete must never land on the next work.
+  // across pages, and a waiting delete must never land on the next work.
   const pending = useRef<{ name: string; address: Address; timer: ReturnType<typeof setTimeout> } | null>(null);
   // Every note the user deleted whose server delete has not resolved yet — waiting out
   // the undo window OR in flight. The page refreshes on its own (AcquiringPoller,
@@ -136,62 +138,95 @@ function NotesForOneWork({
   };
 
   return (
-    <details className="memory-notes">
-      <summary>
-        <span className="memory-notes-dot" aria-hidden />
-        <span>
+    <details className="group mt-3.5 overflow-hidden rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)]">
+      <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3 text-xs font-medium text-[var(--m2-ink-2)] transition-colors hover:text-[var(--m2-ink)] [&::-webkit-details-marker]:hidden">
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--m2-accent)]" aria-hidden />
+        <span className="min-w-0 flex-1">
           {summaryLabel.replace("{n}", String(items.length))} · 最近 {relativeDayLabel(latest, now)}
         </span>
+        <ChevronRight
+          size={14}
+          aria-hidden
+          className="shrink-0 text-[var(--m2-ink-3)] transition-transform duration-150 group-open:rotate-90"
+        />
       </summary>
-      <ul className="memory-notes-list">
-        {visible.map((item) => (
-          <li key={item.name} className="memory-note">
-            <p className="memory-note-text">
-              {item.verdict ? (
-                <span className={`memory-note-verdict is-${item.verdict}`}>{VERDICT_LABEL[item.verdict]}</span>
-              ) : null}
-              {item.text}
-              <small>
-                {item.driveLabel ? `${item.driveLabel} · ` : ""}
-                {relativeDayLabel(item.updatedAt, now)}
-              </small>
-            </p>
-            <button
-              type="button"
-              className="memory-note-delete"
-              onClick={() => handleDelete(item)}
-              disabled={isPending}
-              aria-label={`删除这条笔记：${item.text}`}
-              title="删除"
+      <div className="border-t border-[var(--m2-rule-subtle)]">
+        <ul className="m-0 divide-y divide-[var(--m2-rule-subtle)] list-none p-0">
+          {visible.map((item) => (
+            <li
+              key={item.name}
+              className="flex items-start justify-between gap-3 px-4 py-3 transition-colors hover:bg-[var(--m2-paper-3)]/40"
             >
-              <X size={15} aria-hidden />
-            </button>
-          </li>
-        ))}
-      </ul>
-      {hidden > 0 ? (
-        <button type="button" className="memory-notes-more" onClick={() => setShowAll(true)}>
-          再显示 {hidden} 条
-        </button>
-      ) : null}
-      {removed ? (
-        <div className="memory-notes-toast" role="status">
-          <span>已删除，agent 下次不会再读到这条</span>
-          <button type="button" onClick={handleUndo} disabled={isPending}>
-            撤销
-          </button>
-        </div>
-      ) : null}
-      {error ? (
-        <p className="memory-notes-error" role="alert">
-          {error}
-        </p>
-      ) : null}
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="m-0 flex flex-wrap items-center gap-2 text-xs leading-relaxed text-[var(--m2-ink)]">
+                  {item.verdict ? (
+                    <span
+                      className={
+                        item.verdict === "works"
+                          ? "m2-badge m2-badge-ok px-2 py-0.5 text-[11px]"
+                          : "m2-badge m2-badge-warn px-2 py-0.5 text-[11px]"
+                      }
+                    >
+                      {VERDICT_LABEL[item.verdict]}
+                    </span>
+                  ) : null}
+                  <span className="break-words">{item.text}</span>
+                </p>
+                <div className="text-[11px] text-[var(--m2-ink-3)]">
+                  {item.driveLabel ? `${item.driveLabel} · ` : ""}
+                  {relativeDayLabel(item.updatedAt, now)}
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="shrink-0 text-[var(--m2-ink-3)] hover:bg-[var(--m2-danger-soft)] hover:text-[var(--m2-danger)]"
+                onClick={() => handleDelete(item)}
+                disabled={isPending}
+                aria-label={`删除这条笔记：${item.text}`}
+                title="删除"
+              >
+                <X size={15} aria-hidden />
+              </Button>
+            </li>
+          ))}
+        </ul>
+        {hidden > 0 ? (
+          <div className="border-t border-[var(--m2-rule-subtle)] px-4 py-2.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-8 px-3 text-xs"
+              onClick={() => setShowAll(true)}
+            >
+              再显示 {hidden} 条
+            </Button>
+          </div>
+        ) : null}
+        {removed ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-4 py-2.5 text-xs text-[var(--m2-ink-2)]"
+            role="status"
+          >
+            <span>已删除，后续找片不会再参考这条</span>
+            <Button type="button" variant="secondary" size="sm" className="h-8 px-3 text-xs" onClick={handleUndo} disabled={isPending}>
+              撤销
+            </Button>
+          </div>
+        ) : null}
+        {error ? (
+          <p className="m-0 border-t border-[var(--m2-rule-subtle)] px-4 py-2.5 text-xs text-[var(--m2-danger)]" role="alert">
+            {error}
+          </p>
+        ) : null}
+      </div>
     </details>
   );
 }
 
-/** Settings → AI 模型: the numbers and the on/off switch. No note is listed here. */
+/** Settings → AI 模型配置: the numbers and the on/off switch. No note is listed here. */
 export function AgentMemoryStats({
   stats,
   enabled: initialEnabled,
@@ -202,6 +237,7 @@ export function AgentMemoryStats({
   now: string;
 }) {
   const router = useRouter();
+  const switchId = useId();
   const [isPending, startTransition] = useTransition();
   const [enabled, setEnabled] = useState(initialEnabled);
   useEffect(() => setEnabled(initialEnabled), [initialEnabled]);
@@ -222,38 +258,55 @@ export function AgentMemoryStats({
   };
 
   return (
-    <div className="memory-stats">
-      <div className="memory-stats-grid">
-        <div className="memory-stat">
-          <b>{stats.titleEntries}</b>
-          <span>
+    <div className="space-y-3">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-4 py-3">
+          <div className="m2-tabular text-2xl font-semibold tracking-tight text-[var(--m2-ink)]">
+            {stats.titleEntries}
+          </div>
+          <div className="mt-0.5 text-xs text-[var(--m2-ink-2)]">
             条作品笔记{stats.titleWorks > 0 ? ` · 覆盖 ${stats.titleWorks} 部` : ""}
-          </span>
+          </div>
         </div>
-        <div className="memory-stat">
-          <b>{stats.globalEntries}</b>
-          <span>条通用经验</span>
+        <div className="rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-4 py-3">
+          <div className="m2-tabular text-2xl font-semibold tracking-tight text-[var(--m2-ink)]">
+            {stats.globalEntries}
+          </div>
+          <div className="mt-0.5 text-xs text-[var(--m2-ink-2)]">条通用经验</div>
         </div>
       </div>
+
       {stats.latest ? (
-        <p className="memory-stats-recent">
-          近 7 天新增 <strong>+{stats.recentAdded}</strong> · 最近一次 {relativeDayLabel(stats.latest.updatedAt, now)}
-          {stats.latest.scope === "global" ? " · 通用经验" : stats.latest.workTitle ? `《${stats.latest.workTitle}》` : ""}
+        <p className="m-0 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+          近 7 天新增 <strong className="m2-tabular font-semibold text-[var(--m2-ink)]">+{stats.recentAdded}</strong> ·
+          最近一次 {relativeDayLabel(stats.latest.updatedAt, now)}
+          {stats.latest.scope === "global"
+            ? " · 通用经验"
+            : stats.latest.workTitle
+              ? ` · 《${stats.latest.workTitle}》`
+              : ""}
         </p>
       ) : (
-        <p className="memory-stats-recent">还没有笔记。agent 获取或补缺集后，觉得值得记的会自己写下来。</p>
+        <p className="m-0 text-xs leading-relaxed text-[var(--m2-ink-3)]">
+          还没有笔记。自动找片或补缺集后，值得参考的经验会记录在这里。
+        </p>
       )}
-      <label className="service-toggle">
-        <input
-          type="checkbox"
+
+      <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3.5 py-2.5">
+        <label htmlFor={switchId} className="cursor-pointer text-[13px] font-medium text-[var(--m2-ink)]">
+          启用找片经验记忆
+        </label>
+        <Switch
+          id={switchId}
           checked={enabled}
-          onChange={(event) => handleToggle(event.target.checked)}
+          onCheckedChange={handleToggle}
           disabled={isPending}
+          aria-label="启用找片经验记忆"
         />
-        启用 agent 记忆
-      </label>
+      </div>
+
       {error ? (
-        <p className="memory-notes-error" role="alert">
+        <p className="m-0 text-xs text-[var(--m2-danger)]" role="alert">
           {error}
         </p>
       ) : null}

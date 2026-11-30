@@ -209,7 +209,7 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
         </button>
       </PopoverTrigger>
 
-      <PopoverContent align="end" sideOffset={10}>
+      <PopoverContent align="end" sideOffset={10} collisionPadding={12}>
         <div className="flex items-center justify-between border-b border-[var(--m2-rule-subtle)] px-5 py-3.5">
           <h2 className="m-0 text-[13px] font-semibold text-[var(--m2-ink)]">后台获取队列</h2>
           <button

@@ -234,8 +234,40 @@ function formatActionLabel(action: string): string {
   }
 }
 
+export function sanitizeTelegramUserError(err: unknown): string {
+  const name = err instanceof Error ? err.name : "";
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+
+  if (name === "TimeoutError" || /timeout|timed out|超时/i.test(raw)) {
+    return "影伴响应超时，请稍后再试。";
+  }
+  if (name === "AbortError" || /aborted|已中断/i.test(raw)) {
+    return "当前对话已中断，请重新发送。";
+  }
+  if (/\b(?:401|403)\b|api[_\s-]?key|unauthorized|invalid.*key|鉴权|未配置/i.test(raw)) {
+    return "模型服务鉴权失败或未配置，请先在巡影设置页检查 AI 模型配置。";
+  }
+  if (/\b429\b|rate[_\s-]?limit|quota|too many requests|限流|配额|余额不足/i.test(raw)) {
+    return "当前模型请求较频繁或配额不足，请稍后再试。";
+  }
+  if (/\b(?:500|502|503|504)\b|overloaded|fetch failed|econnrefused|enotfound|etimedout|network|服务暂时/i.test(raw)) {
+    return "模型服务或网络暂时波动，请稍后再试。";
+  }
+  return "影伴暂时遇到内部异常，请稍后再试；如持续出现请查看巡影运行日志。";
+}
+
+function redactErrorForLog(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  return raw
+    .replace(/bot\d+:[A-Za-z0-9_-]+/g, "bot<redacted>")
+    .replace(/sk-[A-Za-z0-9_-]{8,}/g, "sk-<redacted>")
+    .slice(0, 300);
+}
+
 export interface TelegramMuseBotOptions {
   token: string;
+  /** Account ID owning this bot instance, used to isolate inbound message dedup keys across accounts. */
+  accountId?: string | undefined;
   apiRoot?: string | undefined;
   /** Defaults to `globalThis.fetch` so Node undici `EnvHttpProxyAgent` is honored. */
   fetchImpl?: typeof fetch | undefined;
@@ -290,19 +322,33 @@ export class TelegramMuseBot {
   constructor(opts: TelegramMuseBotOptions) {
     this.opts = opts;
     const normalizedRoot = normalizeTelegramApiRoot(opts.apiRoot);
-    const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+    const baseFetch = opts.fetchImpl ?? globalThis.fetch;
+    const fetchFn: typeof fetch = (input, init) =>
+      baseFetch(input, { ...(init ?? {}), redirect: "error" });
 
     this.bot = new Bot(opts.token.trim(), {
       client: {
         ...(normalizedRoot ? { apiRoot: normalizedRoot } : {}),
         fetch: fetchFn as unknown as typeof fetch,
-        baseFetchConfig: { duplex: "half" } as Record<string, unknown>,
+        baseFetchConfig: { duplex: "half", redirect: "error" } as Record<string, unknown>,
         sensitiveLogs: false,
       },
     });
 
-    this.bot.api.config.use(autoRetry({ maxRetryAttempts: 3, maxDelaySeconds: 15 }));
+    this.bot.api.config.use(
+      autoRetry({ maxRetryAttempts: 3, maxDelaySeconds: 15, rethrowHttpErrors: true }),
+    );
     this.wireHandlers();
+  }
+
+  private buildExternalMessageId(
+    kind: "msg" | "cb",
+    chatId: number | string | undefined,
+    rawId: number | string,
+  ): string {
+    const acctPart = this.opts.accountId?.trim() ? `acct_${this.opts.accountId.trim()}_` : "";
+    const chatPart = chatId !== undefined ? `chat_${String(chatId)}_` : "";
+    return `${acctPart}${chatPart}${kind}_${String(rawId)}`;
   }
 
   private async emitStatus(snapshot: TelegramChannelStatusSnapshot): Promise<void> {
@@ -463,7 +509,7 @@ export class TelegramMuseBot {
       if (result.status === "created") {
         const msg = [
           "此影伴已开启主人专属保护。",
-          `请打开巡影「设置 → 资源与服务 → 影伴远程通道 → Telegram」点击批准配对码：<code>${result.entry.code}</code>`,
+          `请打开巡影「设置 → AI 与服务 → 影伴远程通道 → Telegram」点击批准配对码：<code>${result.entry.code}</code>`,
           `你的数字 ID：<code>${escapeTelegramHtml(senderId)}</code>（1 小时内有效）。`,
         ].join("\n");
         await ctx.reply(msg, { parse_mode: "HTML" }).catch(() => undefined);
@@ -575,7 +621,7 @@ export class TelegramMuseBot {
         const reply = await this.opts.onUserTurn({
           channel: "telegram",
           externalUserId: senderId,
-          externalMessageId: `cb_${ctx.callbackQuery.id}`,
+          externalMessageId: this.buildExternalMessageId("cb", ctx.chat.id, ctx.callbackQuery.id),
           text: `我选定了刚推荐的这部${mediaType === "movie" ? "电影" : "剧集"}（编号 ${tmdbId}），请帮我确认当前片库状态或准备入库确认。`,
           selectedChoice: {
             ...(index !== undefined && Number.isInteger(index) ? { index } : {}),
@@ -584,6 +630,11 @@ export class TelegramMuseBot {
           },
         });
         await this.deliverReply(ctx.chat.id, reply);
+      } catch (err) {
+        console.warn("[telegram-bot] choice turn failed:", redactErrorForLog(err));
+        if (!this.stopping && !this.stopController.signal.aborted) {
+          await this.sendHtmlChunk(ctx.chat.id, `抱歉，${sanitizeTelegramUserError(err)}`).catch(() => undefined);
+        }
       } finally {
         stopTyping();
       }
@@ -604,13 +655,15 @@ export class TelegramMuseBot {
         const reply = await this.opts.onUserTurn({
           channel: "telegram",
           externalUserId: senderId,
-          externalMessageId: String(ctx.message.message_id),
+          externalMessageId: this.buildExternalMessageId("msg", ctx.chat.id, ctx.message.message_id),
           text,
         });
         await this.deliverReply(ctx.chat.id, reply);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "影伴暂时繁忙，请稍后再试。";
-        await ctx.reply(`抱歉，刚才处理失败了：${msg.slice(0, 200)}`).catch(() => undefined);
+        console.warn("[telegram-bot] message turn failed:", redactErrorForLog(err));
+        if (!this.stopping && !this.stopController.signal.aborted) {
+          await ctx.reply(`抱歉，${sanitizeTelegramUserError(err)}`).catch(() => undefined);
+        }
       } finally {
         stopTyping();
       }

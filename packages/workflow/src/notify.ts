@@ -153,7 +153,7 @@ export type NotifyFetch = (
 const DEFAULT_HTTP_TIMEOUT_MS = 20_000;
 
 const defaultFetch: NotifyFetch = async (url, init) => {
-  const response = await fetchWithTimeout(url, init, DEFAULT_HTTP_TIMEOUT_MS);
+  const response = await fetchWithTimeout(url, { ...init, redirect: "error" }, DEFAULT_HTTP_TIMEOUT_MS);
   return { ok: response.ok, status: response.status };
 };
 
