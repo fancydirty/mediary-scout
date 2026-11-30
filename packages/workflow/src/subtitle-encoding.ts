@@ -186,15 +186,28 @@ export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string)
 
     const top = ranked[0];
     if (top) {
-      // Only let `fileNameHint` break ties when the hinted charset is within 15 confidence
-      // points of the top candidate (or when top confidence itself is low < 35).
+      const CJK_LABELS = new Set(["gb18030", "big5", "shift_jis", "euc-kr"]);
+      const SINGLE_BYTE_LATIN_LABELS = new Set(["windows-1252", "windows-1250", "windows-1254"]);
+      // Let `fileNameHint` break ties when:
+      //  - the hinted charset is within 15 confidence points of the top candidate, OR
+      //  - top confidence itself is low (< 35), OR
+      //  - `chardet` picked a single-byte Latin fallback (`windows-1252`) on a short/timestamp-heavy
+      //    SRT whose filename explicitly declares a CJK charset (`chs/cht/jp/kr`) AND fatal CJK
+      //    decoding succeeds with real CJK glyphs (prevents `ÄãºÃÊÀ½ç` mojibake on short GBK SRTs!).
       if (hintLabel && hintLabel !== top.label) {
         const hintEntry = ranked.find((r) => r.label === hintLabel);
         const closeTie = hintEntry !== undefined && top.confidence - hintEntry.confidence <= 15;
-        if (closeTie || top.confidence < 35) {
+        const latinOverExplicitCjkHint =
+          SINGLE_BYTE_LATIN_LABELS.has(top.label) && CJK_LABELS.has(hintLabel);
+        if (closeTie || top.confidence < 35 || latinOverExplicitCjkHint) {
           if (tryFatalDecode(sample, hintLabel, truncated) !== null) {
             const hintDecoded = tryFatalDecode(body, hintLabel);
-            if (hintDecoded !== null) return hintDecoded;
+            if (
+              hintDecoded !== null &&
+              (!latinOverExplicitCjkHint || /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(hintDecoded))
+            ) {
+              return hintDecoded;
+            }
           }
         }
       }

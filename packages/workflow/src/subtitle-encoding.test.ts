@@ -74,4 +74,16 @@ describe("decodeSubtitleBytes (chardet + Node 22 TextDecoder)", () => {
     expect(decodedLongGb.startsWith("简体中文")).toBe(true);
     expect(decodedLongGb).not.toContain("\uFFFD");
   });
+
+  it("decodes short timestamp-heavy bilingual GB18030 .chs.srt cleanly instead of Latin-1 mojibake", () => {
+    const gbkBytes = Buffer.from("c4e3bac3cac0bde720c7d0b6fbc5b5b1b4c0fb", "hex");
+    const shortSrt = Buffer.concat([
+      Buffer.from("1\r\n00:00:01,000 --> 00:00:04,500\r\n", "ascii"),
+      gbkBytes,
+      Buffer.from("\r\n\r\n2\r\n00:00:05,000 --> 00:00:08,000\r\nSecond line English\r\n", "ascii"),
+    ]);
+    const decoded = decodeSubtitleBytes(shortSrt, "Chernobyl.S01E03.chs.srt");
+    expect(decoded).toContain("你好世界 切尔诺贝利");
+    expect(decoded).not.toContain("Äã");
+  });
 });

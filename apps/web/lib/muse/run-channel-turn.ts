@@ -618,7 +618,7 @@ async function executeMuseChannelTurnInner(params: {
     system: systemPrompt,
     messages: historyMessages,
     tools,
-    stopWhen: stepCountIs(6),
+    stopWhen: stepCountIs(10),
     ...(reasoningProviderOptions ? { providerOptions: reasoningProviderOptions } : {}),
   });
 

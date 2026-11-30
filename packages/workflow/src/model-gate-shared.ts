@@ -14,7 +14,7 @@ export const DEEPSEEK_OFFICIAL_MODEL_ID = "deepseek-flash";
 
 export const FREE_LLM_PRESET: { readonly baseURL: string; readonly modelId: string } = {
   baseURL: "https://api.kilo.ai/api/gateway",
-  modelId: "nvidia/nemotron-3-ultra-550b-a55b:free",
+  modelId: "reflection/beam-free",
 };
 
 export interface ModelCatalogItem {
@@ -383,6 +383,29 @@ export const BUILTIN_FALLBACK_CATALOG: Record<string, ModelCatalogItem> = {
     structuredOutput: true,
     context: 1_000_000,
     output: 65_536,
+  },
+  "beam-free": {
+    id: "reflection/beam-free",
+    name: "Reflection Beam 1.0 (Free Pool)",
+    provider: "kilo",
+    releaseDate: "2026-10-16",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_048_576,
+    output: 65_536,
+    reasoning: true,
+  },
+  "nemotron-3.5-super-vl": {
+    id: "nvidia/nemotron-3.5-super-vl:free",
+    name: "Nemotron 3.5 Super VL (Free Pool)",
+    provider: "kilo",
+    releaseDate: "2026-10-15",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_000_000,
+    output: 65_536,
+    reasoning: true,
+    vision: true,
   },
   "nemotron-3-ultra-550b-a55b": {
     id: "nvidia/nemotron-3-ultra-550b-a55b:free",

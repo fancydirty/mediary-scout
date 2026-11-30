@@ -830,7 +830,7 @@ export async function POST(request: NextRequest) {
     // Layer-1 zero-cost context pruning:
     // - Prune stale reasoning & bulky read-tool JSON STRICTLY BEFORE the last `user` turn!
     // - NEVER prune `reasoning` OR `toolCalls` inside the active turn (`lastUserModelIdx..end`,
-    //   already bounded by `stepCountIs(6)`): dropping an active-turn tool call while retaining
+    //   already bounded by `stepCountIs(10)`): dropping an active-turn tool call while retaining
     //   its sibling `reasoning` block leaves consecutive `assistant` messages and triggers
     //   HTTP 400 on Anthropic / strict role-alternating endpoints during multi-step approval!
     const readToolsToPrune = [
@@ -879,7 +879,7 @@ export async function POST(request: NextRequest) {
       system: systemPrompt,
       messages: prunedModelMessages,
       tools,
-      stopWhen: stepCountIs(6),
+      stopWhen: stepCountIs(10),
       ...(reasoningProviderOptions ? { providerOptions: reasoningProviderOptions } : {}),
       experimental_transform: smoothStream({
         delayInMs: 12,
