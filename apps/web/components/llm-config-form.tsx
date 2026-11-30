@@ -422,7 +422,13 @@ export function LlmConfigForm({
       );
       if (!r.ok) return;
       const res = r.value;
-      setResult(res.success ? "✅ 保存成功" : `❌ ${res.message ?? "保存失败"}`);
+      setResult(
+        res.success
+          ? res.message
+            ? `⚠️ ${res.message}`
+            : "✅ 保存成功"
+          : `❌ ${res.message ?? "保存失败"}`,
+      );
       if (res.success) {
         setApiKey("");
         setClearApiKey(false);

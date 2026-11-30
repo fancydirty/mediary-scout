@@ -4,6 +4,7 @@ import type { LanguageModel } from "ai";
 import { z } from "zod";
 import { isDemoMode } from "../../../../../lib/demo-mode";
 import {
+  applyConsolidatedMemories,
   consolidateUserMemories,
   extractImportedMemories,
 } from "../../../../../lib/muse/brain-files";
@@ -126,50 +127,25 @@ export async function POST(request: NextRequest) {
   }
 
   const current = await repo.listUserMemories(accountId);
-  const snapshotByKey = new Map(current.map((m) => [m.key, m]));
   const result = await consolidateUserMemories({ memories: current, model });
 
-  // Re-read after LLM latency so concurrent user edits are never overwritten or deleted.
-  const latestBeforeWrite = await repo.listUserMemories(accountId);
-  const latestByKey = new Map(latestBeforeWrite.map((m) => [m.key, m]));
-
-  // Upsert updated existing entries FIRST; skip if concurrently deleted or modified during LLM latency.
-  for (const item of result.kept) {
-    const orig = snapshotByKey.get(item.key);
-    const live = latestByKey.get(item.key);
-    if (!orig || !live || live.updatedAt !== orig.updatedAt) {
-      continue;
-    }
-    if (live.content !== item.content) {
-      await repo.upsertUserMemory({
-        id: `umem_${accountId}_${item.key}`,
-        accountId,
-        key: item.key,
-        content: item.content,
-        updatedAt: nowIso,
-      });
-    }
-  }
-
-  let deletedCount = 0;
-  for (const key of result.removedKeys) {
-    const orig = snapshotByKey.get(key);
-    const live = latestByKey.get(key);
-    if (!live) continue;
-    if (orig && live.updatedAt !== orig.updatedAt) {
-      continue;
-    }
-    await repo.deleteUserMemory(accountId, key);
-    deletedCount += 1;
-  }
+  const applied = await applyConsolidatedMemories({
+    repo,
+    accountId,
+    snapshotBefore: current,
+    result,
+    nowIso,
+  });
 
   const memories = await repo.listUserMemories(accountId);
   return NextResponse.json(
     {
       ok: true,
-      removedCount: deletedCount,
+      removedCount: applied.deletedCount,
       usedLlm: result.usedLlm,
-      summary: result.summary,
+      summary: applied.conflictAborted
+        ? "整理期间检测到你刚刚手动修改了记忆，已自动跳过冲突合并以防覆盖。"
+        : result.summary,
       memories,
     },
     { headers: NO_STORE },

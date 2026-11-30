@@ -10,7 +10,7 @@ const ASSRT_FETCH_TIMEOUT_MS = 15000;
 
 export type AssrtFetchJson = (url: string) => Promise<unknown>;
 
-export type SubtitleCandidateSource = "assrt" | "subdl";
+export type SubtitleCandidateSource = "assrt" | "subdl" | "xunlei";
 
 export interface AssrtCandidate {
   id: number;

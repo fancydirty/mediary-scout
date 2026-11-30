@@ -131,14 +131,47 @@ describe("distillModelsDevPayload (v2 3-tier priority)", () => {
       context: 1048576,
     });
     expect(catalog.models["kimi-k3.1-pro"]?.provider).toBe("moonshotai-cn");
-    // Deprecated & image-only & old aggregator & old reseller are dropped
-    expect(catalog.models["deepseek-deprecated"]).toBeUndefined();
+    // Tier 0 deprecated models stay indexed with `status: "deprecated"` (so `warn_deprecated` triggers)
+    // while NEVER appearing in `providerModels` recommended pickers!
+    expect(catalog.models["deepseek-deprecated"]).toMatchObject({
+      provider: "deepseek",
+      status: "deprecated",
+    });
+    expect(catalog.providerModels["deepseek"]?.some((m) => m.id === "deepseek-deprecated")).toBe(false);
+    // Image-only & old aggregator & old reseller are dropped
     expect(catalog.models["qwen-image-2.0-pro"]).toBeUndefined();
     expect(catalog.models["old-aggregator-2025"]).toBeUndefined();
     expect(catalog.models["legacy-2023"]).toBeUndefined();
     // Per-provider picker groups include mainland -cn clouds with vision tag
     expect(catalog.providerModels["alibaba-cn"]?.some((m) => m.id === "qwen3.8-flash" && m.vision === true)).toBe(true);
     expect(catalog.providerModels["moonshotai-cn"]?.[0]?.id).toBe("kimi-k3.1-pro");
+  });
+
+  it("retains Tier 0 deprecated models (including pre-2024) even when a provider has >18 active models", () => {
+    const openaiModels: Record<string, unknown> = {};
+    for (let i = 0; i < 24; i += 1) {
+      openaiModels[`gpt-6-active-${i}`] = {
+        id: `gpt-6-active-${i}`,
+        name: `GPT 6 Active ${i}`,
+        tool_call: true,
+        release_date: "2026-10-01",
+        limit: { context: 256_000, output: 32_000 },
+      };
+    }
+    openaiModels["gpt-3.5-turbo"] = {
+      id: "gpt-3.5-turbo",
+      name: "GPT-3.5 Turbo",
+      status: "deprecated",
+      tool_call: true,
+      release_date: "2023-03-01",
+      limit: { context: 16_385, output: 4_096 },
+    };
+    const distilled = distillModelsDevPayload({ openai: { id: "openai", models: openaiModels } });
+    expect(distilled.models["gpt-3.5-turbo"]).toMatchObject({
+      provider: "openai",
+      status: "deprecated",
+    });
+    expect(distilled.providerModels.openai?.some((m) => m.id === "gpt-3.5-turbo")).toBe(false);
   });
 
   it("caps distilled payload strictly within the 75 KB budget even with hundreds of upstream models", () => {

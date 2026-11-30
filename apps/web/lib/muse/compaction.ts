@@ -18,6 +18,7 @@
 import { generateText, type LanguageModel } from "ai";
 import { estimateTokenCount } from "tokenx";
 import type { MuseMessageRecord, MuseThreadRecord, WorkflowRepository } from "@media-track/workflow";
+import { applyConsolidatedMemories, consolidateUserMemories, sanitizeMemoryKey } from "./brain-files";
 
 export const MUSE_RECENT_WINDOW_MESSAGES = 16;
 export const MUSE_MIN_RECENT_MESSAGES = 6;
@@ -26,6 +27,10 @@ export const MUSE_COMPACT_MIN_DELTA = 6;
 export const MUSE_COMPACT_TRIGGER_TOKENS = 12_000;
 export const MUSE_RECENT_WINDOW_TOKENS = 4_500;
 export const MUSE_MAX_SUMMARY_CHARS = 1800;
+const STATIC_PROMPT_OVERHEAD_TOKENS = 3_500;
+const AUTO_CONSOLIDATE_MIN_MEMORIES = 10;
+const AUTO_CONSOLIDATE_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const LAST_AUTO_CONSOLIDATE_KEY = "muse:last_auto_consolidate_at";
 
 const inFlightByAccount = new Map<string, Promise<MuseThreadRecord | null>>();
 
@@ -290,7 +295,16 @@ export interface CompactMuseThreadInput {
     WorkflowRepository,
     "listMuseMessages" | "getMuseThread" | "upsertMuseThread" | "upsertUserMemory"
   > &
-    Partial<Pick<WorkflowRepository, "compareAndUpsertMuseThread" | "getAccountSetting">>;
+    Partial<
+      Pick<
+        WorkflowRepository,
+        | "compareAndUpsertMuseThread"
+        | "getAccountSetting"
+        | "setAccountSetting"
+        | "listUserMemories"
+        | "deleteUserMemory"
+      >
+    >;
   accountId: string;
   model?: LanguageModel | null;
   nowIso?: string;
@@ -382,9 +396,18 @@ async function runCompactMuseThreadInternal(
   }
 
   const estimatedActiveTokens = uncompacted.reduce((sum, m) => sum + estimateMuseMessageTokens(m), 0);
+  // Provider `latestPromptTokens` includes static system prompt + tool schemas (~3.5k tokens);
+  // subtract static overhead before calibrating against the conversation token budget so
+  // tool-heavy setups don't prematurely compact after only a few short turns.
+  const rawProviderTokens = input.latestPromptTokens ?? 0;
+  const calibratedConversationTokens =
+    rawProviderTokens > STATIC_PROMPT_OVERHEAD_TOKENS
+      ? rawProviderTokens - STATIC_PROMPT_OVERHEAD_TOKENS
+      : 0;
   const effectiveTokens = Math.max(
     estimatedActiveTokens,
-    input.latestPromptTokens ?? existing?.lastPromptTokens ?? 0,
+    calibratedConversationTokens,
+    existing?.lastPromptTokens ?? 0,
   );
 
   const shouldCompactByTokens =
@@ -419,16 +442,14 @@ async function runCompactMuseThreadInternal(
     try {
       const res = await generateText({
         model: input.model,
-        maxOutputTokens: 700,
-        temperature: 0.15,
-        abortSignal: AbortSignal.timeout(14_000),
+        abortSignal: AbortSignal.timeout(45_000),
         system: [
           "你是巡影（Mediary）单主对话的记忆整理与压缩器。",
           "只返回一个严格 JSON 对象（不要额外解释）：",
           '{"memoriesToSave":[{"key":"avoid:horror","content":"绝不看恐怖片"}],"summary":"..."}',
           "",
           "规则：",
-          "1. `memoriesToSave`（Pre-Compaction Memory Flush）：只提取新增对话中明确出现的长期观影口味、避雷、语言字幕或设备习惯（最多 4 条，若无则空数组 []）。",
+          "1. `memoriesToSave`（Pre-Compaction Memory Flush）：只提取新增对话中明确出现的长期观影口味、避雷、语言字幕或设备习惯（最多 4 条，key 前缀必须为 `taste:` / `avoid:` / `language:` / `device:`，若无则空数组 []）。",
           "2. `summary`：将【已有滚动摘要】与【新增早期对话】增量合并为 ≤650 字的高密度中文状态摘要，严格分成 4 节：",
           "   【明确约束与口味】保留所有既有否定约束与偏好，绝不改写丢弃",
           "   【当前关注与待办】近期在找/在追的片目或未完事项",
@@ -444,9 +465,10 @@ async function runCompactMuseThreadInternal(
       const structured = parseCompactionJson(res.text);
       if (structured?.memoriesToSave && Array.isArray(structured.memoriesToSave) && input.repo.upsertUserMemory) {
         for (const mem of structured.memoriesToSave.slice(0, 4)) {
-          const key = typeof mem.key === "string" ? mem.key.trim().slice(0, 60) : "";
+          const rawKey = typeof mem.key === "string" ? mem.key.trim() : "";
           const content = typeof mem.content === "string" ? mem.content.trim().slice(0, 200) : "";
-          if (key && content.length >= 2) {
+          if (rawKey && content.length >= 2) {
+            const key = sanitizeMemoryKey(rawKey, "taste", content);
             await input.repo.upsertUserMemory({
               id: `umem_${input.accountId}_${key}`,
               accountId: input.accountId,
@@ -513,5 +535,42 @@ async function runCompactMuseThreadInternal(
   if (!won) {
     return (await input.repo.getMuseThread(input.accountId)) ?? null;
   }
+
+  // Quiet-Moment Auto-Consolidation (bounded to at most once every 6 hours when >= 10 memories exist):
+  // keeps MEMORY.md tight and resolves superseded contradictions automatically without user button clicks.
+  if (
+    input.model &&
+    input.repo.listUserMemories &&
+    input.repo.upsertUserMemory &&
+    input.repo.deleteUserMemory &&
+    input.repo.getAccountSetting &&
+    input.repo.setAccountSetting
+  ) {
+    try {
+      const lastRaw = await input.repo.getAccountSetting(input.accountId, LAST_AUTO_CONSOLIDATE_KEY);
+      const lastMs = lastRaw ? Date.parse(lastRaw) : NaN;
+      const nowMs = Date.parse(nowIso);
+      const cooldownOk = !Number.isFinite(lastMs) || !Number.isFinite(nowMs) || nowMs - lastMs >= AUTO_CONSOLIDATE_COOLDOWN_MS;
+      if (cooldownOk) {
+        const memBefore = await input.repo.listUserMemories(input.accountId);
+        if (memBefore.length >= AUTO_CONSOLIDATE_MIN_MEMORIES) {
+          const consolidated = await consolidateUserMemories({ memories: memBefore, model: input.model });
+          if (consolidated.usedLlm && consolidated.removedKeys.length > 0 && consolidated.kept.length > 0) {
+            await applyConsolidatedMemories({
+              repo: input.repo,
+              accountId: input.accountId,
+              snapshotBefore: memBefore,
+              result: consolidated,
+              nowIso,
+            });
+          }
+          await input.repo.setAccountSetting(input.accountId, LAST_AUTO_CONSOLIDATE_KEY, nowIso);
+        }
+      }
+    } catch {
+      // Background auto-consolidation never blocks compaction completion
+    }
+  }
+
   return updated;
 }

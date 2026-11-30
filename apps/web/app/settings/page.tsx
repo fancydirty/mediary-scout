@@ -22,7 +22,7 @@ import { LlmConfigForm } from "../../components/llm-config-form";
 import { RestoreFreeLlmButton } from "../../components/restore-free-llm-button";
 import { TmdbApiKeyForm } from "../../components/tmdb-api-key-form";
 import { AssrtTokenForm } from "../../components/assrt-token-form";
-import { SubdlApiKeyForm } from "../../components/subtitle-sources-form";
+import { SubdlApiKeyForm, XunleiSubtitlesToggle } from "../../components/subtitle-sources-form";
 import { ProwlarrConfigForm } from "../../components/prowlarr-config-form";
 import { HaisouConfigForm } from "../../components/haisou-config-form";
 import { JevPrefilterForm } from "../../components/jev-prefilter-form";
@@ -35,7 +35,7 @@ import {
   memoryStatsForUi,
   toMemoryItem,
 } from "../../lib/agent-memory-server";
-import { assrtPills, haisouPills, isEnvBackedValue, jevPills, llmPills, pansouPills, prowlarrPills, subdlPills, tmdbPills } from "../../lib/service-status";
+import { assrtPills, haisouPills, isEnvBackedValue, jevPills, llmPills, pansouPills, prowlarrPills, subdlPills, tmdbPills, xunleiSubtitlePills } from "../../lib/service-status";
 import { PanSouConfigForm } from "../../components/pansou-config-form";
 import { DailySweepForm } from "../../components/daily-sweep-form";
 import { PatrolConcurrencyForm } from "../../components/patrol-concurrency-form";
@@ -720,6 +720,7 @@ async function SubtitleSourceSection() {
   await connection();
   const repository = getAccountScopedSettings(await getCurrentAccountId());
   const subtitleCfg = await getAccountSubtitleConfig(repository);
+  const xunleiEnabled = subtitleCfg.xunleiEnabled;
   const tokenSet = Boolean(subtitleCfg.assrtToken);
   const subdlKeySet = Boolean(subtitleCfg.subdlApiKey);
 
@@ -731,9 +732,22 @@ async function SubtitleSourceSection() {
             <Subtitles size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
             字幕来源
           </h2>
-          <p className="panel-note">外挂中文字幕自动补全（支持多源并行检索，本地持久化卷六盘通用）</p>
+          <p className="panel-note">外挂中文字幕自动补全（开箱即用免 Key 中文源 + 多源并行检索，本地持久化卷六盘通用）</p>
         </div>
       </div>
+      <ServiceBlock
+        name="迅雷公开中文字幕（默认）"
+        pills={xunleiSubtitlePills({ enabled: xunleiEnabled })}
+        summary="免 API Key、免注册、零验证码，开箱即可自动匹配中文简体/双语 .srt / .ass 外挂字幕。"
+        details={
+          <p>
+            调用迅雷公开字幕索引按片名与剧集号匹配直链字幕文件，直接下载保存到本地持久化卷并自动转码为 UTF-8 / WebVTT，网页播放器、桌面端与虚拟 Emby 客户端开箱立即可用。若同时配置了伪射手或 SubDL，会多源并行合并候选。
+          </p>
+        }
+      >
+        <XunleiSubtitlesToggle initialEnabled={xunleiEnabled} />
+      </ServiceBlock>
+
       <ServiceBlock
         name="assrt.net 字幕"
         pills={assrtPills({ tokenSet })}

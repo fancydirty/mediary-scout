@@ -1,0 +1,98 @@
+import { describe, expect, it } from "vitest";
+import type { NotificationEvent } from "../src/domain.js";
+import {
+  evaluateProactiveNotificationPolicy,
+  isWithinQuietHours,
+  matchesProactiveMutedKeyword,
+  parseProactivePolicy,
+} from "../src/proactive-policy.js";
+
+function makeNotice(overrides: Partial<NotificationEvent> = {}): NotificationEvent {
+  return {
+    id: "n_1",
+    workflowRunId: "run_1",
+    kind: "acquired",
+    title: "沙丘2 已入库",
+    body: "已自动保存 4K 版本",
+    createdAt: "2026-11-30T16:00:00.000Z",
+    trigger: "scheduled",
+    ...overrides,
+  };
+}
+
+describe("proactive-policy (PROACTIVE.md runtime enforcement)", () => {
+  it("parses overnight quiet hours from both raw markdown and JSON-wrapped setting payload", () => {
+    const raw = JSON.stringify({
+      content: `# 主动提醒与边界\n\n## 绝不打扰我\n- 毫无变化的例行巡检结果\n- 屏蔽：恐怖片\n\n## 频率与安静时段\n- 安静时段：23:30 – 08:30（仅静默入库，不发打扰提醒）`,
+      updatedAt: "2026-11-30T10:00:00.000Z",
+    });
+    const policy = parseProactivePolicy(raw);
+    expect(policy.quietHours).toEqual({ startMinutes: 23 * 60 + 30, endMinutes: 8 * 60 + 30 });
+    expect(policy.suppressRoutine).toBe(true);
+    expect(policy.mutedKeywords).toEqual(["恐怖片"]);
+    expect(policy.pauseAll).toBe(false);
+
+    // 2026-11-30 16:00 UTC = 2026-12-01 00:00 Asia/Shanghai (inside quiet hours)
+    expect(isWithinQuietHours(policy.quietHours!, new Date("2026-11-30T16:00:00.000Z"), "Asia/Shanghai")).toBe(true);
+    // 2026-11-30 04:00 UTC = 12:00 Asia/Shanghai (outside quiet hours)
+    expect(isWithinQuietHours(policy.quietHours!, new Date("2026-11-30T04:00:00.000Z"), "Asia/Shanghai")).toBe(false);
+  });
+
+  it("suppresses routine/acquired pushes during quiet hours but still lets urgent drive-offline alerts through", () => {
+    const policy = parseProactivePolicy("- 安静时段：23:30 – 08:30\n- 毫无变化的例行巡检结果");
+    const midnightBeijing = new Date("2026-11-30T16:00:00.000Z");
+
+    expect(
+      evaluateProactiveNotificationPolicy({
+        policy,
+        notification: makeNotice(),
+        now: midnightBeijing,
+      }),
+    ).toEqual({ allow: false, reason: "quiet_hours" });
+
+    expect(
+      evaluateProactiveNotificationPolicy({
+        policy,
+        notification: makeNotice({
+          kind: "transfer_failed",
+          title: "115 网盘掉线",
+          body: "请重新扫码绑定 115 网盘",
+        }),
+        now: midnightBeijing,
+      }),
+    ).toEqual({ allow: true });
+  });
+
+  it("honors explicit pauseAll and muted keywords", () => {
+    const paused = parseProactivePolicy("暂停所有推送，外出旅行一周");
+    expect(
+      evaluateProactiveNotificationPolicy({
+        policy: paused,
+        notification: makeNotice({ kind: "transfer_failed", body: "网盘掉线" }),
+      }),
+    ).toEqual({ allow: false, reason: "paused_all" });
+
+    const muted = parseProactivePolicy("## 绝不打扰我\n- 屏蔽：鬼玩人、惊悚片\n- 不要推：血腥");
+    expect(muted.mutedKeywords).toEqual(["鬼玩人", "惊悚片", "血腥"]);
+    expect(matchesProactiveMutedKeyword(muted, makeNotice({ title: "鬼玩人崛起 已入库" }))).toBe(true);
+    expect(matchesProactiveMutedKeyword(muted, makeNotice({ title: "沙丘2 已入库" }))).toBe(false);
+    expect(
+      evaluateProactiveNotificationPolicy({
+        policy: muted,
+        notification: makeNotice({ title: "鬼玩人崛起 已入库" }),
+        now: new Date("2026-11-30T04:00:00.000Z"),
+      }),
+    ).toEqual({ allow: false, reason: "muted_keyword" });
+
+    // Negated pause phrasing must NEVER trigger pauseAll
+    const negated = parseProactivePolicy("网盘掉线时不要暂停推送；取消暂停所有推送\n- 毫无变化的例行巡检结果");
+    expect(negated.pauseAll).toBe(false);
+    // Routine `already_current` individual patrol notices are suppressed when suppressRoutine=true
+    expect(
+      evaluateProactiveNotificationPolicy({
+        policy: negated,
+        notification: makeNotice({ kind: "already_current", trigger: "user" }),
+      }),
+    ).toEqual({ allow: false, reason: "routine_suppressed" });
+  });
+});

@@ -15,6 +15,7 @@ import {
 } from "ai";
 import {
   MUSE_THREAD_EPOCH_SETTING_KEY,
+  buildReasoningProviderOptions,
   createAgentModel,
   llmConfigError,
 } from "@media-track/workflow";
@@ -23,6 +24,7 @@ import { isDemoMode } from "../../../../lib/demo-mode";
 import { getCinemaLibraryData } from "../../../../lib/cinema-library";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
+  MUSE_COMPACT_TRIGGER_MESSAGES,
   MUSE_RECENT_WINDOW_MESSAGES,
   maybeCompactMuseThread,
 } from "../../../../lib/muse/compaction";
@@ -74,6 +76,19 @@ const IncomingMessageSchema = z
   })
   .passthrough();
 
+function stripControlChars(raw: string): string {
+  return raw.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+const SpaceContextSchema = z.object({
+  slug: z
+    .string()
+    .trim()
+    .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/, "invalid space slug"),
+  title: z.string().transform(stripControlChars).pipe(z.string().min(1).max(120)),
+  headline: z.string().transform(stripControlChars).pipe(z.string().max(120)).optional(),
+});
+
 const MuseChatRequestBodySchema = z.object({
   mode: z.enum(["message", "approval", "regenerate"]).optional(),
   message: IncomingMessageSchema.optional(),
@@ -82,6 +97,7 @@ const MuseChatRequestBodySchema = z.object({
   approvals: z.array(ApprovalDecisionSchema).max(12).optional(),
   messages: z.array(IncomingMessageSchema).max(120).optional(),
   storageId: z.string().max(120).optional(),
+  spaceContext: SpaceContextSchema.optional(),
 });
 
 const inFlightApprovalClaims = new Set<string>();
@@ -105,6 +121,7 @@ interface MuseChatRequestBody {
   approvals?: ApprovalDecisionPayload[] | undefined;
   messages?: UIMessage[] | undefined;
   storageId?: string | undefined;
+  spaceContext?: { slug: string; title: string; headline?: string | undefined } | undefined;
 }
 
 function buildDemoReplyStream(
@@ -524,17 +541,24 @@ export async function POST(request: NextRequest) {
   }
 
   const scope = await getActiveWorkspaceScope(storageId);
-  const [memories, brainDocs, existingSpaces, threadState, threadEpochAtStart] = await Promise.all([
-    repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
-    loadMuseBrainDocs(repo, accountId),
-    repo.listMuseSpaces ? repo.listMuseSpaces(accountId) : Promise.resolve([]),
-    repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
-    repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY),
-  ]);
+  const [memories, operationalLessons, brainDocs, existingSpaces, threadState, threadEpochAtStart] =
+    await Promise.all([
+      repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
+      repo.listAgentMemories
+        ? repo.listAgentMemories({ accountId, scope: "global" }).catch(() => [])
+        : Promise.resolve([]),
+      loadMuseBrainDocs(repo, accountId),
+      repo.listMuseSpaces ? repo.listMuseSpaces(accountId) : Promise.resolve([]),
+      repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
+      repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY),
+    ]);
 
   // ---- Server-Owned Single-Thread History ----
   // Load ONLY uncompacted messages strictly after the rolling summary cursor so token-budgeted
   // compaction actually shrinks the Working Context sent to the LLM.
+  // Working-context cap MUST exceed `MUSE_COMPACT_TRIGGER_MESSAGES` (24) so turns 17..23
+  // between the recent tail window and compaction trigger are NEVER silently dropped!
+  const workingWindowCap = Math.max(MUSE_RECENT_WINDOW_MESSAGES, MUSE_COMPACT_TRIGGER_MESSAGES + 8);
   let dbRecords: Awaited<ReturnType<NonNullable<typeof repo.listMuseMessages>>> = [];
   if (repo.listMuseMessages) {
     if (threadState?.compactedThroughCreatedAt && threadState.compactedThroughId) {
@@ -549,11 +573,11 @@ export async function POST(request: NextRequest) {
       // load the latest tail window so the newest user/assistant turns are never truncated off!
       dbRecords =
         afterRows.length >= 120
-          ? await repo.listMuseMessages(accountId, { limit: MUSE_RECENT_WINDOW_MESSAGES + 12 })
+          ? await repo.listMuseMessages(accountId, { limit: workingWindowCap + 8 })
           : afterRows;
     } else {
       const recent = await repo.listMuseMessages(accountId, {
-        limit: MUSE_RECENT_WINDOW_MESSAGES + 12,
+        limit: workingWindowCap + 8,
       });
       if (threadState?.compactedThroughId) {
         const idx = recent.findIndex((m) => m.id === threadState.compactedThroughId);
@@ -689,9 +713,11 @@ export async function POST(request: NextRequest) {
   try {
     const systemPrompt = buildMuseSystemPrompt({
       memories,
+      operationalLessons,
       brainDocs,
       existingSpaces,
       threadState,
+      ...(body.spaceContext ? { spaceContext: body.spaceContext } : {}),
     });
 
     const tools = createMuseTools({
@@ -703,11 +729,12 @@ export async function POST(request: NextRequest) {
       requireApproval: true,
     });
 
-    // Working-context slice: strictly post-compaction window capped at MUSE_RECENT_WINDOW_MESSAGES
+    // Working-context slice: strictly post-compaction window capped at `workingWindowCap`
+    // (exceeds compaction trigger so messages 17..23 are never lost before compaction fires)
     // and aligned to a `user` turn boundary so we never start mid-tool-turn.
     let workingSlice =
-      canonicalMessages.length > MUSE_RECENT_WINDOW_MESSAGES
-        ? canonicalMessages.slice(-MUSE_RECENT_WINDOW_MESSAGES)
+      canonicalMessages.length > workingWindowCap
+        ? canonicalMessages.slice(-workingWindowCap)
         : [...canonicalMessages];
     const firstUserIdx = workingSlice.findIndex((m) => m.role === "user");
     if (firstUserIdx > 0) {
@@ -755,24 +782,53 @@ export async function POST(request: NextRequest) {
       ignoreIncompleteToolCalls: true,
     });
 
-    // Layer-1 zero-cost context pruning: drop stale bulky read-tool JSON from >4 messages ago
-    const prunedModelMessages = pruneMessages({
-      messages: rawModelMessages,
-      reasoning: "all",
-      toolCalls: [
-        {
-          type: "before-last-4-messages",
-          tools: [
-            "queryLibrary",
-            "searchTmdb",
-            "webSearchMedia",
-            "inspectDrivesAndQueue",
-            "presentMediaChoices",
-          ],
-        },
-      ],
-      emptyMessages: "remove",
-    });
+    // Layer-1 zero-cost context pruning:
+    // - Drop stale bulky read-tool JSON from >4 messages ago across the whole thread.
+    // - Drop `reasoning` ONLY strictly BEFORE the last `user` turn so active multi-step
+    //   tool/approval continuations (`assistant(tool_use)` + `tool(tool_result)`) retain
+    //   Anthropic signed thinking blocks & Gemini `thoughtSignature` verbatim (avoiding 400).
+    const readToolsToPrune = [
+      {
+        type: "before-last-4-messages" as const,
+        tools: [
+          "queryLibrary",
+          "searchTmdb",
+          "webSearchMedia",
+          "readWebPage",
+          "inspectDrivesAndQueue",
+          "presentMediaChoices",
+        ],
+      },
+    ];
+    let lastUserModelIdx = -1;
+    for (let i = rawModelMessages.length - 1; i >= 0; i -= 1) {
+      if (rawModelMessages[i]?.role === "user") {
+        lastUserModelIdx = i;
+        break;
+      }
+    }
+    const prunedModelMessages =
+      lastUserModelIdx > 0
+        ? [
+            ...pruneMessages({
+              messages: rawModelMessages.slice(0, lastUserModelIdx),
+              reasoning: "all",
+              toolCalls: readToolsToPrune,
+              emptyMessages: "remove",
+            }),
+            ...pruneMessages({
+              messages: rawModelMessages.slice(lastUserModelIdx),
+              reasoning: "none",
+              toolCalls: readToolsToPrune,
+              emptyMessages: "remove",
+            }),
+          ]
+        : pruneMessages({
+            messages: rawModelMessages,
+            reasoning: "none",
+            toolCalls: readToolsToPrune,
+            emptyMessages: "remove",
+          });
 
     const model = createAgentModel({
       ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
@@ -780,6 +836,7 @@ export async function POST(request: NextRequest) {
       ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
       providerName: "mediary-muse",
     });
+    const reasoningProviderOptions = buildReasoningProviderOptions(llmCfg, "high");
 
     const result = streamText({
       model,
@@ -787,6 +844,7 @@ export async function POST(request: NextRequest) {
       messages: prunedModelMessages,
       tools,
       stopWhen: stepCountIs(6),
+      ...(reasoningProviderOptions ? { providerOptions: reasoningProviderOptions } : {}),
       experimental_transform: smoothStream({
         delayInMs: 12,
         chunking: new Intl.Segmenter("zh", { granularity: "word" }),

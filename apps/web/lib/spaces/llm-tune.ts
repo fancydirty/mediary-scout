@@ -137,9 +137,7 @@ async function tuneQueryRulesWithLlm(
   try {
     const res = await generateText({
       model,
-      maxOutputTokens: 450,
-      temperature: 0.2,
-      abortSignal: AbortSignal.timeout(12_000),
+      abortSignal: AbortSignal.timeout(45_000),
       system: [
         "你是巡影（Mediary）动态空间的筛选规则解析器。",
         "根据用户的一句话指令，更新片单的实时查询规则，只输出一个严格 JSON 对象（不要 Markdown 围栏）：",
@@ -194,9 +192,7 @@ async function composeSpecWithLlm(
   try {
     const res1 = await generateText({
       model,
-      maxOutputTokens: 1200,
-      temperature: 0.2,
-      abortSignal: AbortSignal.timeout(15_000),
+      abortSignal: AbortSignal.timeout(45_000),
       system: systemPrompt,
       prompt: userPrompt,
     });
@@ -211,9 +207,7 @@ async function composeSpecWithLlm(
       // Bounded 1-shot LLM repair round feeding exact `formattedIssues` back!
       const repairRes = await generateText({
         model,
-        maxOutputTokens: 1000,
-        temperature: 0.1,
-        abortSignal: AbortSignal.timeout(12_000),
+        abortSignal: AbortSignal.timeout(45_000),
         system: systemPrompt,
         prompt: [
           "刚才生成的 `@json-render` Spec 校验未通过，请针对下列问题输出修复用的 RFC 6902 JSONL Patch：",
@@ -234,9 +228,7 @@ async function composeSpecWithLlm(
       // Attempt 1 returned unparseable prose / no-op: give LLM 1 bounded retry demanding valid JSONL patches
       const retryRes = await generateText({
         model,
-        maxOutputTokens: 1000,
-        temperature: 0.1,
-        abortSignal: AbortSignal.timeout(12_000),
+        abortSignal: AbortSignal.timeout(45_000),
         system: systemPrompt,
         prompt: [
           "上一次输出未包含任何有效的 RFC 6902 JSONL Patch 或 JSON Merge Patch 对象。",

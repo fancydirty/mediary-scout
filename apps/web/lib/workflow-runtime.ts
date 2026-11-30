@@ -37,9 +37,13 @@ import {
   createAgentModelFromEnv,
   createStubAcquisitionModel,
   FREE_LLM_PRESET,
+  MUSE_PROACTIVE_SETTING_KEY,
+  evaluateProactiveNotificationPolicy,
   isFreeLlmPreset,
   isBlankEnvValue,
   llmConfigError,
+  matchesProactiveMutedKeyword,
+  parseProactivePolicy,
   resolveRuntimeSelectionPreference,
   formatDailyDigestPushText,
   scheduledDigestItems,
@@ -1465,6 +1469,7 @@ export const TMDB_API_KEY_SETTING_KEY = "tmdb_api_key";
 
 export const ASSRT_TOKEN_SETTING_KEY = "assrt_token";
 export const SUBDL_API_KEY_SETTING_KEY = "subdl_api_key";
+export const XUNLEI_SUBTITLES_ENABLED_SETTING_KEY = "xunlei_subtitles_enabled";
 
 /** The user's assrt.net subtitle API token (Settings → 字幕来源). Undefined when
  *  unset/blank → the orchestrator skips assrt unless another source is active. */
@@ -1483,17 +1488,28 @@ export async function getSubdlApiKey(
   return value ? value : undefined;
 }
 
-/** Combined account-scoped subtitle configuration across official free APIs (assrt.net + SubDL). */
+/** Zero-API-key Xunlei Chinese subtitle oracle — enabled by default unless explicitly set to "false". */
+export async function getXunleiSubtitlesEnabled(
+  repository: { getSetting(key: string): Promise<string | null> },
+): Promise<boolean> {
+  const raw = (await repository.getSetting(XUNLEI_SUBTITLES_ENABLED_SETTING_KEY))?.trim().toLowerCase();
+  if (raw === "false" || raw === "0" || raw === "off") return false;
+  return true;
+}
+
+/** Combined account-scoped subtitle configuration (Xunlei zero-key default + optional assrt.net & SubDL). */
 export async function getAccountSubtitleConfig(
   repository: { getSetting(key: string): Promise<string | null> },
-): Promise<{ assrtToken?: string; subdlApiKey?: string }> {
-  const [assrtToken, subdlApiKey] = await Promise.all([
+): Promise<{ assrtToken?: string; subdlApiKey?: string; xunleiEnabled: boolean }> {
+  const [assrtToken, subdlApiKey, xunleiEnabled] = await Promise.all([
     getAssrtToken(repository),
     getSubdlApiKey(repository),
+    getXunleiSubtitlesEnabled(repository),
   ]);
   return {
     ...(assrtToken ? { assrtToken } : {}),
     ...(subdlApiKey ? { subdlApiKey } : {}),
+    xunleiEnabled,
   };
 }
 
@@ -1956,6 +1972,10 @@ async function pushNotificationsSince(
 
     for (const [accountId, entries] of byAccount) {
       const settings = getAccountScopedSettings(accountId);
+      const proactivePolicy = parseProactivePolicy(
+        await settings.getSetting(MUSE_PROACTIVE_SETTING_KEY).catch(() => null),
+      );
+      const pushNow = new Date();
       // Source-drive tags: only when this account has ≥2 drives mounted (else the
       // map is empty and no message carries a source). Resolution is null/unknown
       // safe (legacy run or unbound drive → that entry is simply not tagged).
@@ -1965,10 +1985,25 @@ async function pushNotificationsSince(
       const notifications = entries.map((entry) => entry.notification);
       // A scheduled sweep touches many shows; collapse this account's into ONE
       // digest. User-triggered events stay per-resource — each its own message.
-      const scheduled = scheduledDigestItems(notifications, { skipIfOnlyRoutine: opts.sweep !== true });
+      // Filter muted keywords per scheduled item BEFORE building the digest so one muted
+      // show never suppresses unrelated shows in the same daily sweep.
+      const scheduled = scheduledDigestItems(notifications, { skipIfOnlyRoutine: opts.sweep !== true }).filter(
+        (item) => !matchesProactiveMutedKeyword(proactivePolicy, item),
+      );
       const individual = notifications.filter((notification) => notification.trigger !== "scheduled");
 
       for (const notification of individual) {
+        const policyDecision = evaluateProactiveNotificationPolicy({
+          policy: proactivePolicy,
+          notification,
+          now: pushNow,
+        });
+        if (!policyDecision.allow) {
+          console.log(
+            `[media-track] outbound push suppressed by PROACTIVE.md (${policyDecision.reason}) for ${notification.id}`,
+          );
+          continue;
+        }
         const sourceLabel = sourceLabels.get(notification.id);
         try {
           await sendPushNotifications({ repository: settings, notification, ...(sourceLabel ? { sourceLabel } : {}) });
@@ -1989,12 +2024,23 @@ async function pushNotificationsSince(
           createdAt: new Date().toISOString(),
           trigger: "scheduled",
         };
-        try {
-          await sendPushNotifications({ repository: settings, notification: digest });
-        } catch (error) {
-          console.error(
-            `[media-track] digest push failed: ${error instanceof Error ? error.message : String(error)}`,
+        const digestDecision = evaluateProactiveNotificationPolicy({
+          policy: proactivePolicy,
+          notification: digest,
+          now: pushNow,
+        });
+        if (!digestDecision.allow) {
+          console.log(
+            `[media-track] outbound digest push suppressed by PROACTIVE.md (${digestDecision.reason}) for ${accountId}`,
           );
+        } else {
+          try {
+            await sendPushNotifications({ repository: settings, notification: digest });
+          } catch (error) {
+            console.error(
+              `[media-track] digest push failed: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
         }
       }
 

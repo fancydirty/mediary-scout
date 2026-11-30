@@ -116,6 +116,80 @@ function parseParallelPayload(text: string): WebSearchHit[] {
   return plain ? [{ title: "web search", url: "", snippet: plain }] : [];
 }
 
+const MAX_MCP_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  const declared = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new Error(`Web search MCP response exceeds ${maxBytes} bytes`);
+  }
+  if (!response.body) {
+    const raw = await response.text();
+    if (Buffer.byteLength(raw, "utf8") > maxBytes) {
+      throw new Error(`Web search MCP response exceeds ${maxBytes} bytes`);
+    }
+    return raw;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error(`Web search MCP response exceeds ${maxBytes} bytes`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
+}
+
+/**
+ * Parse an MCP Streamable HTTP response which may arrive EITHER as plain JSON
+ * (`application/json`) OR as Server-Sent Events (`text/event-stream` with `data:` lines).
+ */
+async function parseMcpResponseJson(response: Response): Promise<unknown> {
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  const raw = await readBoundedText(response, MAX_MCP_RESPONSE_BYTES);
+  if (!contentType.includes("text/event-stream")) {
+    return JSON.parse(raw);
+  }
+  const dataLines: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("data:")) {
+      const payload = trimmed.slice(5).trim();
+      if (payload && payload !== "[DONE]") {
+        dataLines.push(payload);
+      }
+    }
+  }
+  // Prefer the last JSON-RPC message carrying a `result` or `error` field.
+  for (let i = dataLines.length - 1; i >= 0; i -= 1) {
+    try {
+      const parsed = JSON.parse(dataLines[i]!) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && ("result" in parsed || "error" in parsed)) {
+        return parsed;
+      }
+    } catch {
+      // continue scanning earlier event frames
+    }
+  }
+  const joined = dataLines.join("\n").trim();
+  if (joined) {
+    return JSON.parse(joined);
+  }
+  throw new Error("Empty SSE stream from web search MCP");
+}
+
 async function parallelSearch(
   query: string,
   options: Required<Pick<WebSearchOptions, "fetch" | "timeoutMs" | "limit">> & WebSearchOptions,
@@ -147,7 +221,7 @@ async function parallelSearch(
   if (!response.ok) {
     throw new Error(`Web search unavailable (${response.status})`);
   }
-  const payload = (await response.json()) as unknown;
+  const payload = (await parseMcpResponseJson(response)) as unknown;
   // MCP wraps the tool result: { result: { content: [{ type, text }], isError? } }
   const result = (payload as { result?: unknown }).result as
     | { content?: unknown; isError?: unknown }
@@ -296,7 +370,7 @@ async function parallelFetchPages(
           signal: AbortSignal.timeout(options.timeoutMs),
         });
         if (!response.ok) return null;
-        const payload = (await response.json()) as { result?: unknown };
+        const payload = (await parseMcpResponseJson(response)) as { result?: unknown };
         const result = payload.result as { content?: unknown; isError?: unknown } | undefined;
         if (result?.isError === true) return null;
         const text = (Array.isArray(result?.content) ? result!.content : [])

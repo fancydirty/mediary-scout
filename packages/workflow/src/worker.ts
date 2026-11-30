@@ -201,7 +201,7 @@ export interface AccountWorkerContext {
   storageProvider?: string;
   /** assrt token (Settings → 字幕来源). Undefined = 字幕流程不触发。 */
   assrtToken?: string;
-  /** Multi-source subtitle config (assrt / SubDL / opt-in SubHD). */
+  /** Multi-source subtitle config (Xunlei zero-key / assrt / SubDL). */
   subtitleConfig?: SubtitleProviderConfig;
   /** Optional Jev candidate prefilter, resolved per account from Settings. */
   jevJudge?: JevJudge;

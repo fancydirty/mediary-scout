@@ -26,7 +26,7 @@ const MAX_ASSRT_JSON_BODY_BYTES = 64 * 1024;
 
 function parseCandidateSource(raw: unknown): SubtitleCandidateSource | null {
   if (raw === undefined || raw === null || raw === "") return "assrt";
-  if (raw === "subdl" || raw === "assrt") return raw;
+  if (raw === "subdl" || raw === "assrt" || raw === "xunlei") return raw;
   return null;
 }
 
@@ -46,17 +46,21 @@ export async function GET(request: NextRequest) {
   const subtitleCfg = await getAccountSubtitleConfig(getAccountScopedSettings(auth.accountId));
   if (!hasAnySubtitleSource(subtitleCfg)) {
     return NextResponse.json(
-      { error: "请先在设置页配置 assrt.net 或 SubDL 免费字幕密钥" },
+      { error: "当前所有字幕来源均已关闭，请在设置页开启迅雷免 Key 字幕或填入 assrt.net / SubDL 密钥" },
       { status: 400, headers: SUBTITLE_NO_STORE },
     );
   }
 
   const tmdbIdParam = parsePositiveInt(request.nextUrl.searchParams.get("tmdbId"));
   const mediaTypeParam = parseSubtitleMediaType(request.nextUrl.searchParams.get("mediaType"));
+  const seasonParam = parsePositiveInt(request.nextUrl.searchParams.get("seasonNumber"));
+  const episodeParam = parsePositiveInt(request.nextUrl.searchParams.get("episodeNumber"));
   const provider = createSubtitleProviderFromConfig({
     ...subtitleCfg,
     ...(tmdbIdParam ? { tmdbId: tmdbIdParam } : {}),
     ...(mediaTypeParam ? { mediaType: mediaTypeParam } : {}),
+    ...(seasonParam ? { seasonNumber: seasonParam } : {}),
+    ...(episodeParam ? { episodeNumber: episodeParam } : {}),
     signal: request.signal,
   });
   if (!provider) {
@@ -105,15 +109,19 @@ export async function POST(request: NextRequest) {
   const source = parseCandidateSource(body["source"]);
   if (!source) {
     return NextResponse.json(
-      { error: "无效的字幕来源参数（仅支持 assrt / subdl）" },
+      { error: "无效的字幕来源参数（仅支持 xunlei / assrt / subdl）" },
       { status: 400, headers: SUBTITLE_NO_STORE },
     );
   }
   const externalId =
     typeof body["externalId"] === "string" && body["externalId"].trim()
-      ? body["externalId"].trim().slice(0, 300)
+      ? body["externalId"].trim().slice(0, 512)
       : undefined;
-  if (source === "subdl" && !externalId) {
+  const filenameHint =
+    typeof body["filenameHint"] === "string" && body["filenameHint"].trim()
+      ? body["filenameHint"].trim().slice(0, 200)
+      : undefined;
+  if ((source === "subdl" || source === "xunlei") && !externalId) {
     return NextResponse.json(
       { error: "缺少有效的字幕候选 externalId" },
       { status: 400, headers: SUBTITLE_NO_STORE },
@@ -129,7 +137,7 @@ export async function POST(request: NextRequest) {
   });
   if (!provider) {
     return NextResponse.json(
-      { error: "请先在设置页配置 assrt.net 或 SubDL 免费字幕密钥" },
+      { error: "当前所有字幕来源均已关闭，请在设置页开启迅雷免 Key 字幕或填入 assrt.net / SubDL 密钥" },
       { status: 400, headers: SUBTITLE_NO_STORE },
     );
   }
@@ -162,6 +170,7 @@ export async function POST(request: NextRequest) {
         id: candidateId,
         source,
         ...(externalId ? { externalId } : {}),
+        ...(filenameHint ? { filenameHint } : {}),
       });
     const files = await fetchFiles();
     if (files.length === 0) {

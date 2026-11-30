@@ -693,58 +693,94 @@ const { registry: SPACE_COMPONENT_REGISTRY } = defineRegistry(mediarySpaceCatalo
                 const watched = playedSet.has(k);
                 const watching = inProgSet.has(k);
                 return (
-                  <button
+                  <div
                     key={`${entry.type}-${entry.tmdbId}`}
-                    type="button"
-                    onClick={() =>
-                      void execute({
-                        action: "openMedia",
-                        params: { tmdbId: entry.tmdbId, mediaType: entry.type },
-                      })
-                    }
-                    className="m2-poster-card group flex min-w-0 cursor-pointer flex-col gap-2.5 text-left"
+                    role="group"
+                    aria-label={entry.title}
+                    className="m2-poster-card group relative flex min-w-0 flex-col gap-2.5 text-left"
                   >
                     <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[12px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] transition-[border-color] duration-150 group-hover:border-[var(--m2-rule-strong)]">
-                      {poster ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          src={poster}
-                          alt={entry.title}
-                          className="h-full w-full object-cover"
-                          loading="lazy"
-                        />
-                      ) : (
-                        <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-3 text-center text-[var(--m2-ink-3)]">
-                          <Film size={22} aria-hidden="true" />
-                          <span className="line-clamp-2 text-xs font-medium">{entry.title}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void execute({
+                            action: "openMedia",
+                            params: { tmdbId: entry.tmdbId, mediaType: entry.type },
+                          })
+                        }
+                        aria-label={`查看《${entry.title}》详情`}
+                        className="block h-full w-full cursor-pointer border-0 bg-transparent p-0 text-left"
+                      >
+                        {poster ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={poster}
+                            alt={entry.title}
+                            className="h-full w-full object-cover"
+                            loading="lazy"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-3 text-center text-[var(--m2-ink-3)]">
+                            <Film size={22} aria-hidden="true" />
+                            <span className="line-clamp-2 text-xs font-medium">{entry.title}</span>
+                          </div>
+                        )}
+                        {/* Hover Play CTA matching main cinema library */}
+                        <div className="m2-poster-hover" aria-hidden="true">
+                          <span className="text-xs font-medium text-[var(--m2-ink)]">
+                            {entry.type === "movie" ? "查看详情" : "选集播放"}
+                          </span>
+                          <span className="inline-flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] shadow-[var(--m2-shadow-subtle)]">
+                            <Play size={13} fill="currentColor" />
+                          </span>
                         </div>
-                      )}
-                      {/* Hover Play CTA matching Spotify / main cinema library */}
-                      <div className="m2-poster-hover" aria-hidden="true">
-                        <span className="text-xs font-medium text-[var(--m2-ink)]">
-                          {entry.type === "movie" ? "查看详情" : "选集播放"}
-                        </span>
-                        <span className="inline-flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] shadow-[var(--m2-shadow-subtle)]">
-                          <Play size={13} fill="currentColor" />
-                        </span>
-                      </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void execute({
+                            action: "askMuse",
+                            params: {
+                              prompt: `聊聊《${entry.title}》（${entry.year}），这部值得今晚看吗？`,
+                            },
+                          });
+                        }}
+                        title={`向影伴了解《${entry.title}》`}
+                        aria-label={`问影伴关于《${entry.title}》`}
+                        className="absolute top-2 left-2 z-10 inline-flex h-6 cursor-pointer items-center gap-1 rounded-full bg-black/75 px-2 text-[10px] font-medium text-white/90 opacity-0 backdrop-blur-sm transition-opacity duration-150 hover:bg-black/90 focus-visible:opacity-100 group-hover:opacity-100 max-md:opacity-90"
+                      >
+                        <Sparkles size={10} className="text-[var(--m2-accent)]" aria-hidden="true" />
+                        <span>问影伴</span>
+                      </button>
                       {watched ? (
-                        <span className="absolute top-2 right-2 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-[var(--m2-ok)] backdrop-blur-sm">
+                        <span className="pointer-events-none absolute top-2 right-2 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-[var(--m2-ok)] backdrop-blur-sm">
                           已看
                         </span>
                       ) : watching ? (
-                        <span className="absolute top-2 right-2 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-[var(--m2-accent)] backdrop-blur-sm">
+                        <span className="pointer-events-none absolute top-2 right-2 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-[var(--m2-accent)] backdrop-blur-sm">
                           在看
                         </span>
                       ) : null}
                     </div>
-                    <div className="truncate text-[13px] font-medium leading-[1.35] text-[var(--m2-ink)]">
-                      {entry.title}
-                    </div>
-                    <div className="m2-tabular -mt-1.5 truncate text-xs text-[var(--m2-ink-3)]">
-                      {entry.year} · {entry.type === "movie" ? "电影" : `${entry.seasonCount} 季`}
-                    </div>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void execute({
+                          action: "openMedia",
+                          params: { tmdbId: entry.tmdbId, mediaType: entry.type },
+                        })
+                      }
+                      className="min-w-0 cursor-pointer border-0 bg-transparent p-0 text-left"
+                    >
+                      <div className="truncate text-[13px] font-medium leading-[1.35] text-[var(--m2-ink)]">
+                        {entry.title}
+                      </div>
+                      <div className="m2-tabular mt-0.5 truncate text-xs text-[var(--m2-ink-3)]">
+                        {entry.year} · {entry.type === "movie" ? "电影" : `${entry.seasonCount} 季`}
+                      </div>
+                    </button>
+                  </div>
                 );
               })}
             </div>

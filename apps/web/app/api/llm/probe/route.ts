@@ -74,7 +74,7 @@ export async function POST(request: NextRequest) {
     apiKey,
     pinnedAddress: urlCheck.pinned,
     ...(testFetch ? { fetchImpl: testFetch } : {}),
-    timeoutMs: 10_000,
+    timeoutMs: 30_000,
   });
 
   return NextResponse.json({

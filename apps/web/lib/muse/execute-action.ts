@@ -502,16 +502,16 @@ async function performMuseAction(
 
   // action === "fetch_subtitles"
   const scopedSettings = getAccountScopedSettings(accountId);
-  const subtitleCfg: { assrtToken?: string; subdlApiKey?: string } =
+  const subtitleCfg: { assrtToken?: string; subdlApiKey?: string; xunleiEnabled?: boolean } =
     typeof getAccountSubtitleConfig === "function"
       ? await getAccountSubtitleConfig(scopedSettings)
-      : await getAssrtToken(scopedSettings).then((tok) => (tok ? { assrtToken: tok } : {}));
+      : await getAssrtToken(scopedSettings).then((tok) => (tok ? { assrtToken: tok } : { xunleiEnabled: true }));
   if (!hasAnySubtitleSource(subtitleCfg)) {
     return {
       ok: false,
       status: "missing_assrt_token",
       httpStatus: 400,
-      message: "尚未配置字幕来源，请前往「设置 → 资源与服务 → 字幕来源」填入免费 assrt.net 或 SubDL 密钥。",
+      message: "当前字幕来源已全部关闭，请前往「设置 → 资源与服务 → 字幕来源」开启迅雷免 Key 字幕或填入 assrt.net / SubDL 密钥。",
     };
   }
   if (signal?.aborted) return leaseLostResult();
@@ -519,6 +519,7 @@ async function performMuseAction(
     ...subtitleCfg,
     tmdbId,
     mediaType,
+    ...(seasonNumber ? { seasonNumber } : {}),
     ...(signal ? { signal } : {}),
   })!;
   const candidates = await provider.search(title);
@@ -531,47 +532,87 @@ async function performMuseAction(
       message: `暂时没有在字幕库搜到《${title}》的匹配字幕包，你可以稍后在详情页手动上传。`,
     };
   }
-  const top = candidates[0]!;
-  const files = await provider.detail(top.id);
-  if (signal?.aborted) return leaseLostResult();
-  if (files.length === 0) {
-    return {
-      ok: false,
-      status: "empty_subtitle_package",
-      httpStatus: 200,
-      message: `搜到了《${title}》的字幕条目，但暂未提取到可下载的字幕文件。`,
+
+  // Score candidates to prefer bilingual/simplified Chinese, direct text files (.srt/.ass),
+  // season matches, and higher community vote scores, then try top candidates with fallback.
+  const seasonTagRe = seasonNumber
+    ? new RegExp(`(?:s0?${seasonNumber}\\b|第\\s*0?${seasonNumber}\\s*季|season\\s*0?${seasonNumber}\\b)`, "i")
+    : null;
+  const rankedCandidates = [...candidates].sort((a, b) => {
+    const score = (c: (typeof candidates)[number]) => {
+      let s = typeof c.voteScore === "number" ? Math.min(30, c.voteScore) : 0;
+      const hay = `${c.lang} ${c.title}`;
+      if (/双语|中英|简英/.test(hay)) s += 35;
+      else if (/简体|简中|chs/i.test(hay)) s += 26;
+      else if (/繁体|繁中|中文|cht/i.test(hay)) s += 16;
+      if (mediaType === "movie") {
+        if (c.source === "xunlei") s += 12; // Direct single .srt/.ass without archive failures
+      } else {
+        // For TV/anime seasons, prefer multi-episode season archives (assrt/subdl) ahead of single-episode files
+        if (c.source === "assrt" || c.source === "subdl") s += 14;
+      }
+      if (seasonTagRe && seasonTagRe.test(hay)) s += 20;
+      if (/\.(?:rar|7z)\b/i.test(c.title)) s -= 25;
+      if (/\b(?:HDTS|CAM|TS)\b/i.test(c.title)) s -= 20;
+      return s;
     };
-  }
-  const normalizedType: MediaType = mediaType;
-  const topSource = top.source ?? "assrt";
-  markSideEffectStarted?.();
-  const landed = await ingestAssrtSubtitlePackage({
-    repository: repo,
-    accountId,
-    tmdbId,
-    mediaType: normalizedType,
-    candidateId: top.id,
-    files,
-    source: topSource,
-    sourceRef: `${topSource}:${top.externalId ?? top.id}`,
-    refreshFiles: () => provider.detail(top.id),
-    ...(signal ? { signal } : {}),
-    ...(seasonNumber ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),
+    return score(b) - score(a);
   });
-  if (signal?.aborted && landed.status !== "succeeded") {
-    return abortedInFlightResult();
+
+  const normalizedType: MediaType = mediaType;
+  const maxAttempts = Math.min(5, rankedCandidates.length);
+  let lastError: string | undefined;
+  let lastStatus: string = "empty_subtitle_package";
+
+  for (let i = 0; i < maxAttempts; i += 1) {
+    if (signal?.aborted) return leaseLostResult();
+    const cand = rankedCandidates[i]!;
+    const files = await provider.detail(cand.id);
+    if (signal?.aborted) return leaseLostResult();
+    if (files.length === 0) {
+      continue;
+    }
+    const candSource = cand.source ?? "assrt";
+    markSideEffectStarted?.();
+    const landed = await ingestAssrtSubtitlePackage({
+      repository: repo,
+      accountId,
+      tmdbId,
+      mediaType: normalizedType,
+      candidateId: cand.id,
+      files,
+      source: candSource,
+      sourceRef: `${candSource}:${cand.externalId ?? cand.id}`,
+      refreshFiles: () => provider.detail(cand.id),
+      ...(signal ? { signal } : {}),
+      ...(seasonNumber ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),
+    });
+    if (signal?.aborted && landed.status !== "succeeded") {
+      return abortedInFlightResult();
+    }
+    if (landed.status === "succeeded" && (landed.landedCount > 0 || landed.deduplicatedCount > 0)) {
+      return {
+        ok: true,
+        status: landed.status,
+        httpStatus: 200,
+        landedCount: landed.landedCount,
+        message:
+          landed.landedCount > 0
+            ? `已为《${title}》自动下载并保存 ${landed.landedCount} 份外挂中文字幕（全网盘通用，网页与桌面端均可加载）。`
+            : `《${title}》已存在相同字幕文件，无需重复下载。`,
+      };
+    }
+    lastStatus = landed.status;
+    if (landed.error) lastError = landed.error;
   }
-  const ok = landed.status === "succeeded";
+
   return {
-    ok,
-    status: landed.status,
+    ok: false,
+    status: lastStatus,
     httpStatus: 200,
-    landedCount: landed.landedCount,
+    landedCount: 0,
     message:
-      landed.landedCount > 0
-        ? `已为《${title}》自动下载并保存 ${landed.landedCount} 份外挂中文字幕（全网盘通用，网页与桌面端均可加载）。`
-        : landed.deduplicatedCount > 0
-          ? `《${title}》已存在相同字幕文件，无需重复下载。`
-          : landed.error || `《${title}》字幕导入未成功，建议在详情页手动挑包。`,
+      lastError ||
+      `尝试了前 ${maxAttempts} 个字幕候选均未提取到可用字幕文件，建议在详情页手动挑包或上传。`,
   };
 }

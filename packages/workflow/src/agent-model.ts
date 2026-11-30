@@ -265,6 +265,73 @@ const INVISIBLE_CODEPOINTS = new Set([0x200b, 0x200c, 0x200d, 0xfeff]);
  * store a wrong value and make the user think their key is bad. Built from
  * codepoints (no invisible literals in source — those are exactly what we strip).
  */
+export type ReasoningProviderOptions = Record<
+  string,
+  Record<string, string | number | boolean | Record<string, string>>
+>;
+
+/**
+ * Build safe, vendor-verified reasoning `providerOptions` so modern flagship reasoning models
+ * run at full thinking depth (never throttled to 512 tokens or `low`!) while avoiding
+ * HTTP 400 on legacy non-reasoning models or third-party relays that reject unknown vendor fields.
+ *
+ * - Official `api.anthropic.com` (Claude 4.6+ / 5+): `{ anthropic: { thinking: { type: "adaptive" }, effort } }`
+ * - Official `generativelanguage.googleapis.com` (Gemini 2.5+ / 3+ / 4+):
+ *   `{ openaiCompatible: { reasoningEffort: effort } }`
+ * - Official `api.openai.com` (GPT-5+ / GPT-6+ / o1 / o3 / o4):
+ *   `{ openaiCompatible: { reasoningEffort: effort } }`
+ * - Relays / MiniMax / Ollama / Kilo / legacy non-reasoning models: `undefined` (model runs at native default).
+ */
+export function buildReasoningProviderOptions(
+  cfg: { baseURL?: string | undefined; modelId?: string | undefined },
+  effort: "high" | "medium" = "high",
+): ReasoningProviderOptions | undefined {
+  const norm = normalizeLlmBaseUrl(cfg.baseURL ?? "");
+  if (!norm) return undefined;
+  let host = "";
+  try {
+    host = new URL(norm).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+  const modelId = (cfg.modelId ?? "").trim().toLowerCase();
+  if (host === "api.anthropic.com") {
+    // Adaptive thinking is supported on Claude Sonnet/Opus 4.6+ and Claude 5+ (Fable/Sonnet/Opus).
+    const supportsAdaptive =
+      /claude-(?:opus|sonnet|fable)-(?:[5-9]|4[.-][6-9])/.test(modelId) ||
+      /claude-(?:[5-9])/.test(modelId);
+    if (!supportsAdaptive) return undefined;
+    return {
+      anthropic: {
+        thinking: { type: "adaptive" },
+        effort,
+      },
+    };
+  }
+  if (host === "generativelanguage.googleapis.com") {
+    const supportsReasoningEffort =
+      !modelId || /gemini-(?:2\.5|3|4|5)/.test(modelId);
+    if (!supportsReasoningEffort) return undefined;
+    return {
+      openaiCompatible: {
+        reasoningEffort: effort,
+      },
+    };
+  }
+  if (host === "api.openai.com") {
+    const isExcludedLegacyOrChat = /(?:o1-(?:mini|preview)|-chat(?:$|-))/.test(modelId);
+    const supportsReasoningEffort =
+      !isExcludedLegacyOrChat && /(?:^|\/)(?:o[134](?:[-.]|$)|gpt-[5-9])/.test(modelId);
+    if (!supportsReasoningEffort) return undefined;
+    return {
+      openaiCompatible: {
+        reasoningEffort: effort,
+      },
+    };
+  }
+  return undefined;
+}
+
 export function sanitizeLlmApiKey(raw: string): string {
   let out = "";
   for (const ch of raw) {

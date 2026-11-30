@@ -1,13 +1,71 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useEffect, useState, useTransition } from "react";
 import { Check, LoaderCircle, Trash2 } from "lucide-react";
 import {
   clearSubdlApiKeyAction,
   saveSubdlApiKeyAction,
+  saveXunleiSubtitlesEnabledAction,
 } from "../app/actions";
 import { runAction } from "../lib/run-action";
 import { useRouter } from "../lib/use-router";
+import { Switch } from "./ui/switch";
+
+export function XunleiSubtitlesToggle({ initialEnabled }: { initialEnabled: boolean }) {
+  const router = useRouter();
+  const [isPending, startTransition] = useTransition();
+  const [enabled, setEnabled] = useState(initialEnabled);
+  const [result, setResult] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEnabled(initialEnabled);
+  }, [initialEnabled]);
+
+  const handleChange = (next: boolean) => {
+    setEnabled(next);
+    startTransition(async () => {
+      const r = await runAction(
+        () => saveXunleiSubtitlesEnabledAction(next),
+        (msg) => {
+          setEnabled(!next);
+          setResult(`❌ ${msg}`);
+          setTimeout(() => setResult(null), 3000);
+        },
+      );
+      if (!r.ok) return;
+      if (!r.value.success) {
+        setEnabled(!next);
+        setResult(`❌ ${r.value.message ?? "保存失败"}`);
+      } else {
+        setResult(next ? "✅ 已开启迅雷免 Key 字幕源" : "✅ 已关闭迅雷免 Key 字幕源");
+        router.refresh();
+      }
+      setTimeout(() => setResult(null), 3000);
+    });
+  };
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-3 rounded-[12px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-3.5 py-2.5">
+        <div className="min-w-0">
+          <div className="text-[13px] font-medium text-[var(--m2-ink)]">
+            自动从迅雷公开字幕库匹配中文外挂字幕
+          </div>
+          <div className="mt-0.5 text-xs text-[var(--m2-ink-3)]">
+            免注册、免 API Key、直接返回简体/双语 .srt / .ass 文件，默认开启
+          </div>
+        </div>
+        <Switch
+          checked={enabled}
+          disabled={isPending}
+          onCheckedChange={handleChange}
+          aria-label="开关迅雷免 Key 字幕源"
+        />
+      </div>
+      {result ? <p className="m-0 text-xs text-[var(--m2-ink-2)]">{result}</p> : null}
+    </div>
+  );
+}
 
 export function SubdlApiKeyForm({ apiKeySet }: { apiKeySet: boolean }) {
   const router = useRouter();

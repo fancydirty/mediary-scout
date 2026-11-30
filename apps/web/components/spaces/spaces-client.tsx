@@ -4,8 +4,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useChat } from "@ai-sdk/react";
-import { DefaultChatTransport, createIdGenerator, type UIMessage } from "ai";
+import {
+  DefaultChatTransport,
+  createIdGenerator,
+  lastAssistantMessageIsCompleteWithApprovalResponses,
+  type UIMessage,
+} from "ai";
 import * as Popover from "@radix-ui/react-popover";
+import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { Streamdown } from "streamdown";
 import {
   ArrowUp,
@@ -31,12 +37,18 @@ import {
 import type { SpaceDocumentV2 } from "../../lib/spaces/catalog";
 import { filterAndSortSpaceEntries } from "../../lib/spaces/recipe";
 import type { SpacesPageData, SpaceTabDocumentView } from "../../lib/spaces/server-data";
-import { MUSE_APPROVAL_TOOL_NAMES, type MuseChoiceCardPayload } from "../../lib/muse/shared";
+import {
+  MUSE_APPROVAL_TOOL_NAMES,
+  type MuseChoiceCardPayload,
+  type MuseSpaceProposalPayload,
+} from "../../lib/muse/shared";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { useIsDesktop } from "../../lib/use-is-desktop";
 import { ACTIVITY_REFRESH_EVENT, useCinemaOverlay } from "../cinema-overlay-context";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
+import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from "../ui/drawer";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
 import { JsonRenderSpace } from "./json-render-space";
 
 const BUILTIN_SLUGS = new Set(["tonight", "schedule", "health"]);
@@ -357,8 +369,21 @@ export function SpacesClient({
 
   const ActiveIcon = spaceIconFor(activeSpace.slug);
 
+  const tabsValue = viewMode === "gallery" ? "__gallery__" : activeSpace.slug;
+
   return (
-    <div className="m2-container flex flex-col gap-6 pt-5 pb-16">
+    <MotionConfig reducedMotion="user">
+    <Tabs
+      value={tabsValue}
+      onValueChange={(next) => {
+        if (next === "__gallery__") {
+          setViewMode("gallery");
+        } else if (next) {
+          selectTab(next);
+        }
+      }}
+      className="m2-container flex flex-col gap-6 pt-5 pb-16"
+    >
       {/* Calm Space Header Bar: Mobile `空间 ⌄` Dropdown / Desktop Tabs + Gallery + Brief + Split View */}
       <div className="flex items-center justify-between gap-2.5 border-b border-[var(--m2-rule-subtle)] pb-3.5">
         {/* Mobile Space Dropdown Switcher (single-row, zero wrapping) */}
@@ -445,50 +470,37 @@ export function SpacesClient({
           </Popover.Root>
         </div>
 
-        {/* Desktop Tab Strip + Gallery Toggle */}
-        <div
-          className="hidden min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:flex"
-          role="tablist"
-          aria-label="空间切换"
-        >
-          <button
-            type="button"
-            onClick={() => setViewMode((v) => (v === "gallery" ? "space" : "gallery"))}
-            aria-pressed={viewMode === "gallery"}
-            title="全部空间画廊"
-            className={`inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
-              viewMode === "gallery"
-                ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
-                : "text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-1)] hover:text-[var(--m2-ink)]"
-            }`}
+        {/* Desktop Tab Strip + Gallery Tab (Unified Radix Tabs with connected TabsContent panels) */}
+        <div className="hidden min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:flex">
+          <TabsList
+            aria-label="空间切换"
+            className="gap-1 border-0 bg-transparent p-0"
           >
-            <Grid2x2 size={14} aria-hidden="true" />
-            <span>总览</span>
-          </button>
+            <TabsTrigger
+              value="__gallery__"
+              title="全部空间画廊"
+              className="h-9 shrink-0 px-3 text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-1)] hover:text-[var(--m2-ink)] data-[state=active]:bg-[var(--m2-paper-3)] data-[state=active]:text-[var(--m2-ink)] data-[state=active]:shadow-none"
+            >
+              <Grid2x2 size={14} aria-hidden="true" />
+              <span>总览</span>
+            </TabsTrigger>
 
-          {allTabs.map((tab) => {
-            const active = viewMode === "space" && tab.slug === activeSpace.slug;
-            const showAttentionDot = tab.slug === "health" && data.hasSpaceAttention;
-            return (
-              <button
-                key={tab.slug}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => selectTab(tab.slug)}
-                className={`inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-xs font-medium transition-colors duration-150 ${
-                  active
-                    ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
-                    : "text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-1)] hover:text-[var(--m2-ink)]"
-                }`}
-              >
-                <span>{tab.title}</span>
-                {showAttentionDot ? (
-                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--m2-warn)]" aria-label="有待处理事项" />
-                ) : null}
-              </button>
-            );
-          })}
+            {allTabs.map((tab) => {
+              const showAttentionDot = tab.slug === "health" && data.hasSpaceAttention;
+              return (
+                <TabsTrigger
+                  key={tab.slug}
+                  value={tab.slug}
+                  className="h-9 shrink-0 px-3.5 text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-1)] hover:text-[var(--m2-ink)] data-[state=active]:bg-[var(--m2-paper-3)] data-[state=active]:text-[var(--m2-ink)] data-[state=active]:shadow-none"
+                >
+                  <span>{tab.title}</span>
+                  {showAttentionDot ? (
+                    <span className="h-1.5 w-1.5 rounded-full bg-[var(--m2-warn)]" aria-label="有待处理事项" />
+                  ) : null}
+                </TabsTrigger>
+              );
+            })}
+          </TabsList>
         </div>
 
         {/* Right Action Cluster: Top-Level Brief Pill + Split View (`并排问影伴`) + New Space */}
@@ -546,7 +558,7 @@ export function SpacesClient({
       </div>
 
       {/* Mode 1: Visual Space Gallery Grid */}
-      {viewMode === "gallery" ? (
+      <TabsContent value="__gallery__" className="m-0">
         <div className="flex flex-col gap-5">
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
@@ -673,8 +685,10 @@ export function SpacesClient({
             })}
           </div>
         </div>
-      ) : (
-        /* Mode 2: Active Space Canvas + Optional Split-View `并排问影伴` Drawer */
+      </TabsContent>
+
+      {/* Mode 2: Active Space Canvas + Optional Split-View `并排问影伴` Drawer */}
+      <TabsContent value={activeSpace.slug} className="m-0">
         <div className={`grid grid-cols-1 gap-6 ${splitMuseOpen ? "lg:grid-cols-[minmax(0,1fr)_370px]" : ""}`}>
           <div className="min-w-0 flex flex-col gap-5">
             {/* Compact Top-Mounted Brief Pill (visible at top of Space, NOT buried at page bottom!) */}
@@ -720,64 +734,112 @@ export function SpacesClient({
             />
           </div>
 
-          {/* Desktop Split-View Side Companion — mounted ONLY on `>= 1024px` */}
-          {isDesktop === true && splitMuseOpen ? (
-            <aside
-              aria-label="并排影伴对话"
-              className="sticky top-[80px] flex h-[calc(100dvh-108px)] flex-col overflow-hidden rounded-[22px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]"
-            >
-              <SplitSpaceMusePanel
-                key={activeSpace.slug}
-                spaceSlug={activeSpace.slug}
-                spaceTitle={activeSpace.title}
-                storageId={storageId}
-                isDemo={data.isDemo}
-                seedPrompt={
-                  splitSeedPrompt?.spaceSlug === activeSpace.slug ? splitSeedPrompt.text : null
-                }
-                onConsumeSeed={() => setSplitSeedPrompt(null)}
-                onClose={() => setSplitMuseOpen(false)}
-                onRefresh={() => {
-                  refreshActivity();
-                  router.refresh();
-                }}
-              />
-            </aside>
-          ) : null}
+          {/* Desktop Split-View Side Companion — mounted ONLY on `>= 1024px` with tactile spring */}
+          <AnimatePresence initial={false}>
+            {isDesktop === true && splitMuseOpen ? (
+              <motion.aside
+                key="spaces-desktop-split-muse"
+                initial={{ opacity: 0, x: 24 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 24 }}
+                transition={{ type: "spring", stiffness: 360, damping: 32, mass: 0.8 }}
+                aria-label="并排影伴对话"
+                className="sticky top-[80px] flex h-[calc(100dvh-108px)] flex-col overflow-hidden rounded-[22px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]"
+              >
+                <SplitSpaceMusePanel
+                  spaceSlug={activeSpace.slug}
+                  spaceTitle={activeSpace.title}
+                  spaceHeadline={activeSpace.doc.query.headline}
+                  storageId={storageId}
+                  isDemo={data.isDemo}
+                  isMobileDrawer={false}
+                  seedPrompt={
+                    splitSeedPrompt?.spaceSlug === activeSpace.slug ? splitSeedPrompt.text : null
+                  }
+                  onConsumeSeed={() => setSplitSeedPrompt(null)}
+                  onClose={() => setSplitMuseOpen(false)}
+                  onSpaceCreated={(created) => {
+                    if (created.doc) {
+                      const nextView: SpaceTabDocumentView = {
+                        slug: created.slug,
+                        title: created.title,
+                        doc: created.doc,
+                        updatedAt: new Date().toISOString(),
+                        customized: true,
+                      };
+                      if (BUILTIN_SLUGS.has(created.slug)) {
+                        setBuiltinSpaces((prev) => ({ ...prev, [created.slug]: nextView }));
+                      } else {
+                        setCustomSpaces((prev) => [
+                          ...prev.filter((s) => s.slug !== created.slug),
+                          nextView,
+                        ]);
+                      }
+                    }
+                    if (created.slug) selectTab(created.slug);
+                    router.refresh();
+                  }}
+                  onRefresh={() => {
+                    refreshActivity();
+                    router.refresh();
+                  }}
+                />
+              </motion.aside>
+            ) : null}
+          </AnimatePresence>
         </div>
-      )}
+      </TabsContent>
 
-      {/* Mobile Flush Bottom Sheet for Split-View — mounted ONLY on `< 1024px` so Portal never blocks desktop */}
+      {/* Mobile Real Swipe-To-Dismiss Drawer (`vaul`) for Split-View — mounted ONLY on `< 1024px` */}
       {isDesktop === false ? (
-        <Dialog open={splitMuseOpen} onOpenChange={setSplitMuseOpen}>
-          <DialogContent className="flex h-[80dvh] max-h-[80dvh] flex-col p-0 max-md:w-full">
-            <DialogTitle className="sr-only">并排问影伴</DialogTitle>
-            <DialogDescription className="sr-only">
+        <Drawer open={splitMuseOpen} onOpenChange={setSplitMuseOpen}>
+          <DrawerContent className="h-[80dvh] max-h-[80dvh] p-0">
+            <DrawerTitle className="sr-only">并排问影伴</DrawerTitle>
+            <DrawerDescription className="sr-only">
               围绕当前空间和影片直接与影伴对话，无需离开空间页面
-            </DialogDescription>
-            <div className="flex shrink-0 justify-center pt-2.5 pb-0.5" aria-hidden="true">
-              <span className="h-1 w-10 rounded-full bg-[var(--m2-rule-strong)]" />
-            </div>
-            <div className="min-h-0 flex-1">
+            </DrawerDescription>
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               <SplitSpaceMusePanel
-                key={activeSpace.slug}
                 spaceSlug={activeSpace.slug}
                 spaceTitle={activeSpace.title}
+                spaceHeadline={activeSpace.doc.query.headline}
                 storageId={storageId}
                 isDemo={data.isDemo}
+                isMobileDrawer
                 seedPrompt={
                   splitSeedPrompt?.spaceSlug === activeSpace.slug ? splitSeedPrompt.text : null
                 }
                 onConsumeSeed={() => setSplitSeedPrompt(null)}
                 onClose={() => setSplitMuseOpen(false)}
+                onSpaceCreated={(created) => {
+                  if (created.doc) {
+                    const nextView: SpaceTabDocumentView = {
+                      slug: created.slug,
+                      title: created.title,
+                      doc: created.doc,
+                      updatedAt: new Date().toISOString(),
+                      customized: true,
+                    };
+                    if (BUILTIN_SLUGS.has(created.slug)) {
+                      setBuiltinSpaces((prev) => ({ ...prev, [created.slug]: nextView }));
+                    } else {
+                      setCustomSpaces((prev) => [
+                        ...prev.filter((s) => s.slug !== created.slug),
+                        nextView,
+                      ]);
+                    }
+                  }
+                  if (created.slug) selectTab(created.slug);
+                  router.refresh();
+                }}
                 onRefresh={() => {
                   refreshActivity();
                   router.refresh();
                 }}
               />
             </div>
-          </DialogContent>
-        </Dialog>
+          </DrawerContent>
+        </Drawer>
       ) : null}
 
       {/* Top-Level "编辑空间选片指令" Modal */}
@@ -868,48 +930,108 @@ export function SpacesClient({
           </form>
         </DialogContent>
       </Dialog>
-    </div>
+    </Tabs>
+    </MotionConfig>
   );
 }
 
 const SPLIT_SPACE_CTX_PREFIX_RE = /^\[当前所在空间：[^\]]+\]\n/;
 
+const SPLIT_APPROVAL_ACTION_LABELS: Record<string, string> = {
+  acquireMovie: "获取电影",
+  acquireSeries: "全剧追更",
+  replaceSource: "换源重找",
+  fetchSubtitles: "匹配字幕",
+};
+
+function formatSpaceBadgeText(kind: "proposed" | "updated", title: string, buildState?: "building" | "ready"): string {
+  if (kind === "updated") return `已更新空间「${title}」`;
+  if (buildState === "ready") return `已生成空间「${title}」`;
+  return `提议空间「${title}」`;
+}
+
 /** In-place Split-View Muse companion panel beside the live Space */
 function SplitSpaceMusePanel({
   spaceSlug,
   spaceTitle,
+  spaceHeadline,
   storageId,
   isDemo,
+  isMobileDrawer,
   seedPrompt,
   onConsumeSeed,
   onClose,
+  onSpaceCreated,
   onRefresh,
 }: {
   spaceSlug: string;
   spaceTitle: string;
+  spaceHeadline?: string | undefined;
   storageId?: string | undefined;
   isDemo: boolean;
+  isMobileDrawer: boolean;
   seedPrompt: string | null;
   onConsumeSeed: () => void;
   onClose: () => void;
+  onSpaceCreated: (created: { slug: string; title: string; doc?: SpaceDocumentV2 }) => void;
   onRefresh: () => void;
 }) {
-  const { openMediaSheet } = useCinemaOverlay();
+  const { openMediaSheet, showToast } = useCinemaOverlay();
   const [draft, setDraft] = useState("");
+  const [buildingProposalIds, setBuildingProposalIds] = useState<Record<string, "building" | "ready">>({});
   const scrollListRef = useRef<HTMLDivElement | null>(null);
   const storageIdRef = useRef(storageId);
   storageIdRef.current = storageId;
   const isDemoRef = useRef(isDemo);
   isDemoRef.current = isDemo;
+  const spaceContextRef = useRef({
+    slug: spaceSlug,
+    title: spaceTitle,
+    ...(spaceHeadline ? { headline: spaceHeadline } : {}),
+  });
+  spaceContextRef.current = {
+    slug: spaceSlug,
+    title: spaceTitle,
+    ...(spaceHeadline ? { headline: spaceHeadline } : {}),
+  };
 
   const transport = useMemo(
     () =>
       new DefaultChatTransport({
         api: "/api/muse/chat",
         prepareSendMessagesRequest: ({ messages: outgoing }) => {
-          const base = storageIdRef.current ? { storageId: storageIdRef.current } : {};
+          const base = {
+            ...(storageIdRef.current ? { storageId: storageIdRef.current } : {}),
+            spaceContext: spaceContextRef.current,
+          };
           if (isDemoRef.current) return { body: { ...base, messages: outgoing } };
           const last = outgoing[outgoing.length - 1];
+          if (last?.role === "assistant") {
+            const approvals: Array<{ id: string; approved: boolean; reason?: string }> = [];
+            for (const part of last.parts) {
+              const p = part as {
+                type?: string;
+                state?: string;
+                approval?: { id?: string; approved?: boolean; reason?: string };
+              };
+              if (
+                typeof p.type === "string" &&
+                p.type.startsWith("tool-") &&
+                p.state === "approval-responded" &&
+                p.approval?.id &&
+                typeof p.approval.approved === "boolean"
+              ) {
+                approvals.push({
+                  id: p.approval.id,
+                  approved: p.approval.approved,
+                  ...(p.approval.reason ? { reason: p.approval.reason } : {}),
+                });
+              }
+            }
+            if (approvals.length > 0) {
+              return { body: { ...base, mode: "approval", messageId: last.id, approvals } };
+            }
+          }
           if (last?.role === "user") return { body: { ...base, mode: "message", message: last } };
           return { body: { ...base, messages: outgoing } };
         },
@@ -917,10 +1039,11 @@ function SplitSpaceMusePanel({
     [],
   );
 
-  const { messages, sendMessage, stop, status, error } = useChat({
+  const { messages, sendMessage, addToolApprovalResponse, stop, status, error } = useChat({
     id: `space-split:${storageId ?? "default"}:${spaceSlug}`,
     generateId: generateSplitUserMsgId,
     transport,
+    sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
     onFinish: () => {
       onRefresh();
     },
@@ -928,17 +1051,79 @@ function SplitSpaceMusePanel({
 
   const busy = status === "submitted" || status === "streaming";
 
+  // Send CLEAN user text — space context travels structurally via `spaceContext` in request body
+  // so `muse_messages` is never polluted with synthetic `[当前所在空间：...]` prefixes!
   const sendWithSpaceContext = useCallback(
     (rawText: string) => {
       const clean = rawText.trim();
       if (!clean) return;
-      const alreadyMentions = clean.includes(spaceTitle) || clean.includes(spaceSlug);
-      const wireText = alreadyMentions
-        ? clean
-        : `[当前所在空间：${spaceTitle} (${spaceSlug})]\n${clean}`;
-      void sendMessage({ text: wireText });
+      void sendMessage({ text: clean });
     },
-    [sendMessage, spaceSlug, spaceTitle],
+    [sendMessage],
+  );
+
+  const handleBuildProposedSpace = useCallback(
+    async (cardId: string, proposal: MuseSpaceProposalPayload) => {
+      if (buildingProposalIds[cardId]) return;
+      setBuildingProposalIds((prev) => ({ ...prev, [cardId]: "building" }));
+      try {
+        const layoutHints: string[] = [];
+        if (proposal.layout === "shelf") layoutHints.push("使用海报墙展示");
+        if (proposal.includeAiringRail) layoutHints.push("加上追更栏");
+        if (proposal.includeHealthPanel) layoutHints.push("加上片源巡检异常栏");
+        if (proposal.twoColumn) layoutHints.push("双栏并排展示");
+        const fullInstruction =
+          layoutHints.length > 0
+            ? `${proposal.instruction}（排版要求：${layoutHints.join("、")}）`
+            : proposal.instruction;
+
+        const res = await fetch("/api/muse/spaces", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ...(proposal.slug ? { slug: proposal.slug } : {}),
+            title: proposal.title,
+            instruction: fullInstruction,
+            ...(storageId ? { storageId } : {}),
+          }),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          slug?: string;
+          title?: string;
+          doc?: SpaceDocumentV2;
+          error?: string;
+        };
+        if (!res.ok || !json.ok) {
+          setBuildingProposalIds((prev) => {
+            const copy = { ...prev };
+            delete copy[cardId];
+            return copy;
+          });
+          showToast(json.error ?? "生成空间失败，请稍后重试");
+          return;
+        }
+        setBuildingProposalIds((prev) => ({ ...prev, [cardId]: "ready" }));
+        showToast(
+          isDemo
+            ? `演示模式已预览「${proposal.title}」`
+            : `已为你生成「${proposal.title}」空间`,
+        );
+        onSpaceCreated({
+          slug: json.slug || proposal.slug || "",
+          title: json.title || proposal.title,
+          ...(json.doc ? { doc: json.doc } : {}),
+        });
+      } catch {
+        setBuildingProposalIds((prev) => {
+          const copy = { ...prev };
+          delete copy[cardId];
+          return copy;
+        });
+        showToast("生成空间失败，请检查网络连接");
+      }
+    },
+    [buildingProposalIds, isDemo, onSpaceCreated, showToast, storageId],
   );
 
   useEffect(() => {
@@ -995,7 +1180,7 @@ function SplitSpaceMusePanel({
         </div>
       </div>
 
-      <div ref={scrollListRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+      <div ref={scrollListRef} data-vaul-no-drag className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
         {messages.length === 0 ? (
           <div className="flex flex-col gap-2.5 text-xs text-[var(--m2-ink-2)]">
             <p className="m-0 leading-relaxed">
@@ -1040,9 +1225,25 @@ function SplitSpaceMusePanel({
                 );
               }
 
-              const approvalItems: Array<{ id: string; title: string }> = [];
+              const approvalItems: Array<{
+                id: string;
+                approvalId?: string;
+                title: string;
+                actionLabel: string;
+                reason?: string;
+                seasonNumber?: number;
+                state: string;
+                approved?: boolean;
+                outputOk?: boolean;
+                outputMessage?: string;
+              }> = [];
               const choiceItems: MuseChoiceCardPayload["choices"] = [];
-              const spaceBadges: Array<{ id: string; title: string; kind: "proposed" | "updated" }> = [];
+              const spaceBadges: Array<{
+                id: string;
+                title: string;
+                kind: "proposed" | "updated";
+                proposal?: MuseSpaceProposalPayload;
+              }> = [];
               for (const part of m.parts) {
                 if (typeof part.type !== "string" || (!part.type.startsWith("tool-") && part.type !== "dynamic-tool")) {
                   continue;
@@ -1054,11 +1255,31 @@ function SplitSpaceMusePanel({
                   state?: string;
                   input?: Record<string, unknown>;
                   output?: Record<string, unknown>;
+                  approval?: { id?: string; approved?: boolean };
                 };
                 const name = tp.toolName ?? tp.type.replace(/^tool-/, "");
                 const cid = tp.toolCallId ?? `${m.id}-${name}`;
                 if (MUSE_APPROVAL_TOOL_NAMES.has(name) && tp.input && typeof tp.input.title === "string") {
-                  approvalItems.push({ id: cid, title: tp.input.title });
+                  const actionLabel = SPLIT_APPROVAL_ACTION_LABELS[name] ?? "匹配字幕";
+                  const reason = typeof tp.input.reason === "string" ? tp.input.reason.trim() : undefined;
+                  const seasonNumber =
+                    typeof tp.input.seasonNumber === "number" ? tp.input.seasonNumber : undefined;
+                  const outputOk =
+                    typeof tp.output?.ok === "boolean" ? tp.output.ok : undefined;
+                  const outputMessage =
+                    typeof tp.output?.message === "string" ? tp.output.message.trim() : undefined;
+                  approvalItems.push({
+                    id: cid,
+                    ...(tp.approval?.id ? { approvalId: tp.approval.id } : {}),
+                    title: tp.input.title,
+                    actionLabel,
+                    ...(reason ? { reason } : {}),
+                    ...(seasonNumber ? { seasonNumber } : {}),
+                    state: tp.state ?? "",
+                    ...(typeof tp.approval?.approved === "boolean" ? { approved: tp.approval.approved } : {}),
+                    ...(outputOk !== undefined ? { outputOk } : {}),
+                    ...(outputMessage ? { outputMessage } : {}),
+                  });
                 } else if (name === "presentMediaChoices") {
                   const cand = (tp.output ?? tp.input) as Partial<MuseChoiceCardPayload> | undefined;
                   if (Array.isArray(cand?.choices)) {
@@ -1068,8 +1289,28 @@ function SplitSpaceMusePanel({
                   const t = typeof tp.output?.title === "string" ? tp.output.title : spaceTitle;
                   spaceBadges.push({ id: cid, title: t, kind: "updated" });
                 } else if (name === "proposeSpace" && tp.state === "output-available") {
-                  const t = typeof tp.output?.title === "string" ? tp.output.title : "专属空间";
-                  spaceBadges.push({ id: cid, title: t, kind: "proposed" });
+                  const rawProp = (tp.output ?? tp.input) as Partial<MuseSpaceProposalPayload> | undefined;
+                  const t = typeof rawProp?.title === "string" ? rawProp.title : "专属空间";
+                  const proposal: MuseSpaceProposalPayload | undefined =
+                    rawProp?.title && rawProp?.instruction
+                      ? {
+                          title: rawProp.title,
+                          instruction: rawProp.instruction,
+                          slug: typeof rawProp.slug === "string" ? rawProp.slug : "",
+                          note: typeof rawProp.note === "string" ? rawProp.note : "",
+                          layout: rawProp.layout === "shelf" ? "shelf" : "screening",
+                          ruleSummary: Array.isArray(rawProp.ruleSummary) ? rawProp.ruleSummary : [],
+                          ...(rawProp.includeAiringRail ? { includeAiringRail: true } : {}),
+                          ...(rawProp.includeHealthPanel ? { includeHealthPanel: true } : {}),
+                          ...(rawProp.twoColumn ? { twoColumn: true } : {}),
+                        }
+                      : undefined;
+                  spaceBadges.push({
+                    id: cid,
+                    title: t,
+                    kind: "proposed",
+                    ...(proposal ? { proposal } : {}),
+                  });
                 }
               }
 
@@ -1092,7 +1333,10 @@ function SplitSpaceMusePanel({
                         <button
                           key={`${ch.mediaType}-${ch.tmdbId}`}
                           type="button"
-                          onClick={() => openMediaSheet({ tmdbId: ch.tmdbId, mediaType: ch.mediaType })}
+                          onClick={() => {
+                            if (isMobileDrawer) onClose();
+                            openMediaSheet({ tmdbId: ch.tmdbId, mediaType: ch.mediaType });
+                          }}
                           className="flex cursor-pointer items-center justify-between gap-2 rounded-[12px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-3 py-2 text-left text-xs hover:border-[var(--m2-rule-strong)]"
                         >
                           <span className="truncate font-medium text-[var(--m2-ink)]">
@@ -1105,33 +1349,116 @@ function SplitSpaceMusePanel({
                     </div>
                   ) : null}
 
-                  {spaceBadges.map((sb) => (
-                    <div
-                      key={sb.id}
-                      className="flex items-center justify-between gap-2 rounded-[12px] border border-[var(--m2-accent-ring)] bg-[var(--m2-accent-soft)]/50 px-3 py-2 text-xs text-[var(--m2-ink)]"
-                    >
-                      <span className="truncate">
-                        {sb.kind === "updated" ? `已更新空间「${sb.title}」` : `已提议空间「${sb.title}」`}
-                      </span>
-                      {sb.kind === "proposed" ? (
-                        <Link href={fullMuseHref} className="shrink-0 font-medium text-[var(--m2-accent-text)] hover:underline">
-                          去确认 →
-                        </Link>
-                      ) : null}
-                    </div>
-                  ))}
+                  {spaceBadges.map((sb) => {
+                    const buildState = buildingProposalIds[sb.id];
+                    const badgeLabel = formatSpaceBadgeText(sb.kind, sb.title, buildState);
+                    return (
+                      <div
+                        key={sb.id}
+                        className="flex items-center justify-between gap-2 rounded-[12px] border border-[var(--m2-accent-ring)] bg-[var(--m2-accent-soft)]/50 px-3 py-2 text-xs text-[var(--m2-ink)]"
+                      >
+                        <span className="truncate">{badgeLabel}</span>
+                        {sb.kind === "proposed" && sb.proposal && buildState !== "ready" ? (
+                          <Button
+                            type="button"
+                            variant="primary"
+                            size="sm"
+                            disabled={buildState === "building"}
+                            onClick={() => void handleBuildProposedSpace(sb.id, sb.proposal!)}
+                            className="h-7 shrink-0 px-2.5 text-[11px]"
+                          >
+                            {buildState === "building" ? (
+                              <Loader2 size={11} className="animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Sparkles size={11} aria-hidden="true" />
+                            )}
+                            一键生成
+                          </Button>
+                        ) : null}
+                      </div>
+                    );
+                  })}
 
-                  {approvalItems.map((ap) => (
-                    <div
-                      key={ap.id}
-                      className="flex items-center justify-between gap-2 rounded-[12px] border border-[var(--m2-warn)]/40 bg-[var(--m2-warn-soft)] px-3 py-2 text-xs text-[var(--m2-ink)]"
-                    >
-                      <span className="truncate">待你确认：《{ap.title}》</span>
-                      <Link href={fullMuseHref} className="shrink-0 font-semibold text-[var(--m2-accent-text)] hover:underline">
-                        去影伴页确认 →
-                      </Link>
-                    </div>
-                  ))}
+                  {approvalItems.map((ap) => {
+                    const canDecide = ap.state === "approval-requested" && Boolean(ap.approvalId) && !busy;
+                    const failed = ap.state === "output-available" && ap.outputOk === false;
+                    let decidedText: string | null = null;
+                    if (ap.state === "output-available") {
+                      decidedText = failed ? "未完成" : "已执行";
+                    } else if (ap.state === "output-denied" || ap.approved === false) {
+                      decidedText = "已取消";
+                    } else if (ap.state === "approval-responded") {
+                      decidedText = "处理中…";
+                    }
+                    return (
+                      <div
+                        key={ap.id}
+                        className={`flex flex-col gap-1.5 rounded-[12px] border px-3 py-2.5 text-xs text-[var(--m2-ink)] ${
+                          failed
+                            ? "border-[var(--m2-danger)]/40 bg-[var(--m2-danger-soft)]"
+                            : "border-[var(--m2-warn)]/40 bg-[var(--m2-warn-soft)]"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate font-medium">
+                            {ap.actionLabel}：《{ap.title}》
+                            {ap.seasonNumber ? ` 第 ${ap.seasonNumber} 季` : ""}
+                          </span>
+                          {decidedText ? (
+                            <span
+                              className={`shrink-0 text-[11px] font-medium ${
+                                failed ? "text-[var(--m2-danger)]" : "text-[var(--m2-ink-2)]"
+                              }`}
+                            >
+                              {decidedText}
+                            </span>
+                          ) : null}
+                        </div>
+                        {ap.reason ? (
+                          <p className="m-0 text-[11px] leading-relaxed text-[var(--m2-ink-2)]">{ap.reason}</p>
+                        ) : null}
+                        {failed && ap.outputMessage ? (
+                          <p className="m-0 text-[11px] leading-relaxed text-[var(--m2-danger)]">
+                            {ap.outputMessage}
+                          </p>
+                        ) : null}
+                        {canDecide ? (
+                          <div className="mt-0.5 flex items-center justify-end gap-1.5">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() =>
+                                void addToolApprovalResponse({
+                                  id: ap.approvalId!,
+                                  approved: false,
+                                  reason: "用户暂不执行",
+                                })
+                              }
+                              className="h-7 px-2.5 text-[11px]"
+                            >
+                              暂不
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="primary"
+                              size="sm"
+                              onClick={() =>
+                                void addToolApprovalResponse({
+                                  id: ap.approvalId!,
+                                  approved: true,
+                                })
+                              }
+                              className="h-7 px-2.5 text-[11px]"
+                            >
+                              <Check size={11} aria-hidden="true" />
+                              确认执行
+                            </Button>
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
                 </div>
               );
             })}

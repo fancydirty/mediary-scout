@@ -2,6 +2,10 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { describe, expect, it, vi } from "vitest";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { InMemoryWorkflowRepository } from "@media-track/workflow";
+
+vi.mock("server-only", () => ({}));
+
+import { applyConsolidatedMemories, consolidateUserMemories, sanitizeMemoryKey } from "./brain-files";
 import {
   MUSE_COMPACT_TRIGGER_MESSAGES,
   MUSE_COMPACT_TRIGGER_TOKENS,
@@ -352,6 +356,131 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
         model,
       });
       expect(fallbackRes?.summary).toContain("不要恐怖片");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("consolidates fragmented memories into canonical merged keys and sanitizes dirty keys", async () => {
+    expect(sanitizeMemoryKey("taste:Sci-Fi_Directors", "taste", "喜欢科幻导演")).toBe("taste:sci-fi_directors");
+    expect(sanitizeMemoryKey("invalid_prefix:foo", "taste", "喜欢诺兰")).toMatch(/^taste:m_[0-9a-f]{8}$/);
+
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "chatcmpl_cons",
+            object: "chat.completion",
+            created: 1732924800,
+            model: "fake-llm",
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: "assistant",
+                  content: JSON.stringify({
+                    memories: [
+                      { key: "taste:directors", content: "最爱诺兰与维伦纽瓦的硬科幻导演风格" },
+                      { key: "avoid:horror", content: "不看恐怖片" },
+                    ],
+                    summary: "合并两位导演偏好为一条 canonical 记忆",
+                  }),
+                },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 100, completion_tokens: 60, total_tokens: 160 },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const model = createOpenAICompatible({
+      name: "fake-cons",
+      baseURL: `http://127.0.0.1:${port}/v1`,
+      apiKey: "test",
+    })("fake-llm");
+
+    try {
+      const out = await consolidateUserMemories({
+        memories: [
+          {
+            id: "m1",
+            accountId: "acct_cons",
+            key: "taste:nolan",
+            content: "喜欢诺兰",
+            updatedAt: "2026-11-29T01:00:00.000Z",
+          },
+          {
+            id: "m2",
+            accountId: "acct_cons",
+            key: "taste:villeneuve",
+            content: "喜欢维伦纽瓦",
+            updatedAt: "2026-11-29T02:00:00.000Z",
+          },
+          {
+            id: "m3",
+            accountId: "acct_cons",
+            key: "avoid:horror",
+            content: "不看恐怖片",
+            updatedAt: "2026-11-29T03:00:00.000Z",
+          },
+        ],
+        model,
+      });
+      expect(out.usedLlm).toBe(true);
+      expect(out.kept.map((m) => m.key).sort()).toEqual(["avoid:horror", "taste:directors"]);
+      expect(out.removedKeys.sort()).toEqual(["taste:nolan", "taste:villeneuve"]);
+
+      // Verify concurrency-safe writeback actually inserts the new canonical key AND deletes old ones
+      // without resurrecting concurrently deleted entries or overwriting concurrent inserts.
+      const repo = new InMemoryWorkflowRepository();
+      const snapshot = [
+        {
+          id: "umem_acct_cons_taste:nolan",
+          accountId: "acct_cons",
+          key: "taste:nolan",
+          content: "喜欢诺兰",
+          updatedAt: "2026-11-29T01:00:00.000Z",
+        },
+        {
+          id: "umem_acct_cons_taste:villeneuve",
+          accountId: "acct_cons",
+          key: "taste:villeneuve",
+          content: "喜欢维伦纽瓦",
+          updatedAt: "2026-11-29T02:00:00.000Z",
+        },
+        {
+          id: "umem_acct_cons_avoid:horror",
+          accountId: "acct_cons",
+          key: "avoid:horror",
+          content: "不看恐怖片",
+          updatedAt: "2026-11-29T03:00:00.000Z",
+        },
+      ];
+      for (const item of snapshot) {
+        await repo.upsertUserMemory(item);
+      }
+      // Simulate user deleting `avoid:horror` while LLM consolidation was in flight
+      await repo.deleteUserMemory("acct_cons", "avoid:horror");
+
+      const applied = await applyConsolidatedMemories({
+        repo,
+        accountId: "acct_cons",
+        snapshotBefore: snapshot,
+        result: out,
+        nowIso: "2026-11-30T05:00:00.000Z",
+      });
+      expect(applied.insertedCount).toBe(1);
+      expect(applied.deletedCount).toBe(2);
+      expect(applied.conflictAborted).toBe(false);
+      const after = await repo.listUserMemories("acct_cons");
+      // `taste:directors` persisted, `taste:nolan` & `taste:villeneuve` deleted, `avoid:horror` NOT resurrected!
+      expect(after.map((m) => m.key)).toEqual(["taste:directors"]);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

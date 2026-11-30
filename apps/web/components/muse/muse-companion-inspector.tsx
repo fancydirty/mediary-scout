@@ -1,6 +1,8 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
+import { AnimatePresence, motion } from "motion/react";
 import {
   Activity,
   AlertTriangle,
@@ -37,6 +39,8 @@ import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { useIsDesktop } from "../../lib/use-is-desktop";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
+import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from "../ui/drawer";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
 
 export type CompanionInspectorTab = "activity" | "attention" | "brain";
 
@@ -137,9 +141,6 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <span className="text-sm font-semibold text-[var(--m2-ink)]">影伴状态</span>
-              <span className="truncate rounded-full bg-[var(--m2-paper-2)] px-2 py-0.5 text-[10px] font-medium text-[var(--m2-ink-3)]">
-                {modelLabel}
-              </span>
             </div>
             <p className="m-0 mt-0.5 truncate text-[11px] text-[var(--m2-ink-3)]">{livePresence.label}</p>
           </div>
@@ -155,52 +156,41 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
         </button>
       </div>
 
-      {/* 3-Tab Companion Pill Switcher */}
-      <div className="shrink-0 px-5 pb-3">
-        <div
-          className="grid grid-cols-3 gap-1 rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] p-1"
-          role="tablist"
-          aria-label="影伴面板切换"
-        >
-          {(
-            [
-              { id: "brain" as const, label: "影伴档案", icon: Brain, count: memories.length },
-              { id: "activity" as const, label: "动态队列", icon: Activity, count: activeQueueCount + recaps.length },
-              { id: "attention" as const, label: "待确认", icon: ShieldAlert, count: attentionItems.length },
-            ] as const
-          ).map((tab) => {
-            const Icon = tab.icon;
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => onTabChange(tab.id)}
-                className={`inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-full px-2 text-xs font-medium transition-colors ${
-                  active
-                    ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)] shadow-sm"
-                    : "text-[var(--m2-ink-3)] hover:text-[var(--m2-ink-2)]"
-                }`}
-              >
-                <Icon size={13} aria-hidden="true" />
-                <span className="truncate">{tab.label}</span>
-                {tab.id === "attention" && tab.count > 0 ? (
-                  <span className="m2-tabular inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--m2-warn)] px-1 text-[10px] font-semibold text-black">
-                    {tab.count}
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
+      {/* 3-Tab Companion Pill Switcher (Real Radix Tabs with WAI-ARIA arrow-key navigation) */}
+      <Tabs
+        value={activeTab}
+        onValueChange={(next) => onTabChange(next as CompanionInspectorTab)}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        <div className="shrink-0 px-5 pb-3">
+          <TabsList className="grid w-full grid-cols-3 gap-1" aria-label="影伴面板切换">
+            {(
+              [
+                { id: "brain" as const, label: "影伴档案", icon: Brain, count: memories.length },
+                { id: "activity" as const, label: "动态队列", icon: Activity, count: activeQueueCount + recaps.length },
+                { id: "attention" as const, label: "待确认", icon: ShieldAlert, count: attentionItems.length },
+              ] as const
+            ).map((tab) => {
+              const Icon = tab.icon;
+              return (
+                <TabsTrigger key={tab.id} value={tab.id} className="px-2">
+                  <Icon size={13} aria-hidden="true" />
+                  <span className="truncate">{tab.label}</span>
+                  {tab.id === "attention" && tab.count > 0 ? (
+                    <span className="m2-tabular inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--m2-warn)] px-1 text-[10px] font-semibold text-black">
+                      {tab.count}
+                    </span>
+                  ) : null}
+                </TabsTrigger>
+              );
+            })}
+          </TabsList>
         </div>
-      </div>
 
-      {/* Scrollable Inspector Body */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-6">
-        {activeTab === "brain" ? (
-          <div className="flex flex-col gap-4">
+        {/* Scrollable Inspector Body */}
+        <div data-vaul-no-drag className="min-h-0 flex-1 overflow-y-auto px-5 pb-6">
+          <TabsContent value="brain" className="m-0">
+            <div className="flex flex-col gap-4">
             {/* Collectible Companion Passport Cards: SOUL.md & MEMORY.md */}
             <div className="grid grid-cols-2 gap-3">
               <button
@@ -313,9 +303,22 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
                 </div>
               </div>
             ) : null}
-          </div>
-        ) : activeTab === "activity" ? (
-          <div className="flex flex-col gap-3">
+
+              {/* Quiet Model Settings Link (kept out of consumer header) */}
+              <div className="mt-1 flex items-center justify-between gap-2 border-t border-[var(--m2-rule-subtle)] px-1 pt-3 text-[11px] text-[var(--m2-ink-3)]">
+                <span className="truncate">驱动模型：{modelLabel}</span>
+                <Link
+                  href="/settings#llm"
+                  className="shrink-0 font-medium text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)] hover:underline"
+                >
+                  切换
+                </Link>
+              </div>
+            </div>
+          </TabsContent>
+
+          <TabsContent value="activity" className="m-0">
+            <div className="flex flex-col gap-3">
             <div className="rounded-[16px] bg-[var(--m2-paper-2)]/70 px-4 py-3 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-medium text-[var(--m2-ink)]">后台找片与转存队列</span>
@@ -381,12 +384,13 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
                           <Button
                             variant="ghost"
                             size="sm"
-                            onClick={() =>
+                            onClick={() => {
+                              if (isDesktop === false) onOpenChange(false);
                               onOpenMedia({
                                 tmdbId: recap.tmdbId!,
                                 ...(recap.mediaType ? { mediaType: recap.mediaType } : {}),
-                              })
-                            }
+                              });
+                            }}
                           >
                             查看影片
                           </Button>
@@ -397,9 +401,11 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
                 })}
               </div>
             )}
-          </div>
-        ) : (
-          <div className="flex flex-col gap-2.5">
+            </div>
+          </TabsContent>
+
+          <TabsContent value="attention" className="m-0">
+            <div className="flex flex-col gap-2.5">
             {attentionItems.length === 0 ? (
               <div className="rounded-[16px] bg-[var(--m2-paper-2)]/40 px-4 py-8 text-center text-xs text-[var(--m2-ink-3)]">
                 网盘和后台任务一切正常，当前没有待你拍板的异常事项。
@@ -432,38 +438,43 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
                 </div>
               ))
             )}
-          </div>
-        )}
-      </div>
+            </div>
+          </TabsContent>
+        </div>
+      </Tabs>
     </div>
   );
 
   return (
     <>
-      {/* Desktop Collapsible Right Inspector (`352px`) — mounted ONLY on `>= 1024px` */}
-      {isDesktop === true && open ? (
-        <aside
-          aria-label="影伴状态与档案面板"
-          className="flex h-full w-[352px] shrink-0 flex-col border-l border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]/60"
-        >
-          {inspectorBody}
-        </aside>
-      ) : null}
+      {/* Desktop Collapsible Right Inspector (`352px`) — mounted ONLY on `>= 1024px` with tactile spring */}
+      <AnimatePresence initial={false}>
+        {isDesktop === true && open ? (
+          <motion.aside
+            key="muse-desktop-inspector"
+            initial={{ opacity: 0, x: 24 }}
+            animate={{ opacity: 1, x: 0 }}
+            exit={{ opacity: 0, x: 24 }}
+            transition={{ type: "spring", stiffness: 360, damping: 32, mass: 0.8 }}
+            aria-label="影伴状态与档案面板"
+            className="flex h-full w-[352px] shrink-0 flex-col border-l border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]/60"
+          >
+            {inspectorBody}
+          </motion.aside>
+        ) : null}
+      </AnimatePresence>
 
-      {/* Mobile & Tablet Flush Bottom Sheet — mounted ONLY on `< 1024px` so Portal never blocks desktop */}
+      {/* Mobile & Tablet Real Swipe-To-Dismiss Drawer (`vaul`) — mounted ONLY on `< 1024px` */}
       {isDesktop === false ? (
-        <Dialog open={open && !editingDoc && !memorySheetOpen} onOpenChange={onOpenChange}>
-          <DialogContent className="flex h-[82dvh] max-h-[82dvh] flex-col p-0 max-md:w-full">
-            <DialogTitle className="sr-only">影伴状态与档案</DialogTitle>
-            <DialogDescription className="sr-only">
+        <Drawer open={open && !editingDoc && !memorySheetOpen} onOpenChange={onOpenChange}>
+          <DrawerContent className="h-[82dvh] max-h-[82dvh] p-0">
+            <DrawerTitle className="sr-only">影伴状态与档案</DrawerTitle>
+            <DrawerDescription className="sr-only">
               查看影伴动态队列、待确认事项以及可编辑的性格、画像、边界与记忆档案
-            </DialogDescription>
-            <div className="flex shrink-0 justify-center pt-2.5 pb-0.5" aria-hidden="true">
-              <span className="h-1 w-10 rounded-full bg-[var(--m2-rule-strong)]" />
-            </div>
-            <div className="min-h-0 flex-1">{inspectorBody}</div>
-          </DialogContent>
-        </Dialog>
+            </DrawerDescription>
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{inspectorBody}</div>
+          </DrawerContent>
+        </Drawer>
       ) : null}
 
       {/* Full-Canvas Markdown Editor for SOUL / USER / PROACTIVE / TOOLS */}

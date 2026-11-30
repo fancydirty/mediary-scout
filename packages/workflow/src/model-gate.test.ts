@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createAgentModel } from "./agent-model.js";
+import { buildReasoningProviderOptions, createAgentModel } from "./agent-model.js";
 import {
   BUILTIN_FALLBACK_CATALOG,
   FREE_LLM_PRESET,
@@ -9,7 +9,7 @@ import {
   lookupModelInCatalog,
   normalizeLlmBaseUrl,
 } from "./model-gate-shared.js";
-import { clearModelCatalogCache, probeModelToolCapability } from "./model-gate.js";
+import { clearModelCatalogCache, fetchDistilledModelCatalog, probeModelToolCapability } from "./model-gate.js";
 
 describe("model-gate-shared & catalog normalization", () => {
   it("ships real 2026-06+ models in BUILTIN_FALLBACK_CATALOG that all pass the capability gate", () => {
@@ -135,7 +135,7 @@ describe("probeModelToolCapability", () => {
     vi.restoreAllMocks();
   });
 
-  it("sends tool_choice='auto', max_tokens=512, and dual Authorization + api-key headers for OpenAI-compatible endpoints", async () => {
+  it("sends tool_choice='auto', max_tokens=8192, and dual Authorization + api-key headers for OpenAI-compatible endpoints", async () => {
     let capturedUrl = "";
     let capturedHeaders: Record<string, string> = {};
     let capturedBody: Record<string, unknown> = {};
@@ -180,7 +180,7 @@ describe("probeModelToolCapability", () => {
     expect(capturedHeaders.Authorization).toBe("Bearer sk-test-12345678");
     expect(capturedHeaders["api-key"]).toBe("sk-test-12345678");
     expect(capturedBody.tool_choice).toBe("auto");
-    expect(capturedBody.max_tokens).toBe(512);
+    expect(capturedBody.max_tokens).toBe(8192);
   });
 
   it("retries automatically with max_completion_tokens when a reasoning endpoint rejects max_tokens with HTTP 400", async () => {
@@ -229,8 +229,8 @@ describe("probeModelToolCapability", () => {
 
     expect(res.ok).toBe(true);
     expect(bodies).toHaveLength(2);
-    expect(bodies[0]).toHaveProperty("max_tokens", 512);
-    expect(bodies[1]).toHaveProperty("max_completion_tokens", 512);
+    expect(bodies[0]).toHaveProperty("max_tokens", 8192);
+    expect(bodies[1]).toHaveProperty("max_completion_tokens", 8192);
     expect(bodies[1]).not.toHaveProperty("max_tokens");
   });
 
@@ -317,5 +317,77 @@ describe("createAgentModel protocol routing", () => {
     expect((anthropicModel as { provider?: string }).provider).toContain("anthropic");
     expect((minimaxAnthropicModel as { provider?: string }).provider).toContain("anthropic");
     expect((deepseekModel as { provider?: string }).provider).not.toContain("anthropic");
+  });
+
+  it("builds vendor-safe high reasoning providerOptions without breaking legacy models or third-party relays", () => {
+    expect(
+      buildReasoningProviderOptions({
+        baseURL: "https://api.anthropic.com/v1",
+        modelId: "claude-opus-5-5",
+      }),
+    ).toEqual({ anthropic: { thinking: { type: "adaptive" }, effort: "high" } });
+
+    expect(
+      buildReasoningProviderOptions({
+        baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+        modelId: "gemini-4-neon",
+      }),
+    ).toEqual({ openaiCompatible: { reasoningEffort: "high" } });
+
+    expect(
+      buildReasoningProviderOptions({
+        baseURL: "https://api.openai.com/v1",
+        modelId: "gpt-6.2-sol",
+      }),
+    ).toEqual({ openaiCompatible: { reasoningEffort: "high" } });
+
+    // Legacy non-reasoning OpenAI models and custom relays must receive `undefined`
+    expect(
+      buildReasoningProviderOptions({
+        baseURL: "https://api.openai.com/v1",
+        modelId: "gpt-4o",
+      }),
+    ).toBeUndefined();
+    expect(
+      buildReasoningProviderOptions({
+        baseURL: "https://relay.example.com/v1",
+        modelId: "claude-opus-5-5",
+      }),
+    ).toBeUndefined();
+  });
+
+  it("preserves status='deprecated' through fetchDistilledModelCatalog so warn_deprecated actually triggers", async () => {
+    clearModelCatalogCache();
+    const mockFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          v: 2,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          count: 1,
+          models: {
+            "retired-flagship": {
+              id: "retired-flagship",
+              name: "Retired Flagship",
+              provider: "openai",
+              releaseDate: "2026-07-01",
+              toolCall: true,
+              structuredOutput: true,
+              context: 256_000,
+              output: 32_000,
+              status: "deprecated",
+            },
+          },
+          providerModels: {},
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    const catalog = await fetchDistilledModelCatalog({
+      url: "https://proxy.example/models",
+      fetchImpl: mockFetch,
+    });
+    const verdict = evaluateModelCapability({ modelId: "retired-flagship", catalog });
+    expect(verdict.status).toBe("warn_deprecated");
+    clearModelCatalogCache();
   });
 });

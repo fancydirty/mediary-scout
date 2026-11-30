@@ -4,7 +4,7 @@
  * Re-exports browser-safe gate predicates from `./model-gate-shared.js`, adds
  * cached Worker `/models` catalog fetching (`models` + `providerModels`), and
  * runs a real 10-second tool-call + JSON Schema probe supporting BOTH:
- *  - OpenAI-Compatible endpoints (`tool_choice: "auto"`, `max_tokens: 512` with
+ *  - OpenAI-Compatible endpoints (`tool_choice: "auto"`, `max_tokens: 8192` with
  *    automatic `max_completion_tokens` fallback, dual `Authorization` + `api-key`
  *    headers, HTTP 200 `{ error }` envelope unwrapping)
  *  - Native Anthropic Messages API (`x-api-key` + `anthropic-version: 2023-06-01`,
@@ -387,6 +387,8 @@ function sanitizeCatalogItem(raw: unknown): ModelCatalogItem | null {
       ? Math.trunc(obj.output)
       : 0;
   const reasoning = typeof obj.reasoning === "boolean" ? obj.reasoning : undefined;
+  const vision = typeof obj.vision === "boolean" ? obj.vision : undefined;
+  const status = typeof obj.status === "string" && obj.status.trim() ? obj.status.trim().slice(0, 40) : undefined;
   const structuredOutput =
     typeof obj.structuredOutput === "boolean" ? obj.structuredOutput : Boolean(obj.toolCall);
 
@@ -400,6 +402,8 @@ function sanitizeCatalogItem(raw: unknown): ModelCatalogItem | null {
     context,
     output,
     ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(vision !== undefined ? { vision } : {}),
+    ...(status !== undefined ? { status } : {}),
   };
 }
 
@@ -570,8 +574,7 @@ async function probeAnthropicMessages(params: {
     signal: AbortSignal.timeout(params.timeoutMs),
     body: JSON.stringify({
       model: params.modelId.trim(),
-      max_tokens: 512,
-      temperature: 0,
+      max_tokens: 8192,
       system: "You are running a connectivity self-test. Immediately invoke ping_mediary_probe with the exact nonce and ok=true.",
       messages: [
         {
@@ -650,8 +653,10 @@ async function probeAnthropicMessages(params: {
 }
 
 /**
- * 10-second live tool-call + JSON Schema probe.
- * Uses `tool_choice: "auto"` + `max_tokens: 512` (with automatic `max_completion_tokens`
+ * 30-second live tool-call + JSON Schema probe (generous for modern flagship reasoning
+ * models such as Gemini 3.8/4, Claude 5.5, and GPT-6.x that emit thinking tokens before
+ * returning a tool call).
+ * Uses `tool_choice: "auto"` + `max_tokens: 8192` (with automatic `max_completion_tokens`
  * retry on reasoning models), dual `Authorization` + `api-key` headers, HTTP 200 `{ error }`
  * envelope detection, and native Anthropic Messages support.
  */
@@ -670,7 +675,7 @@ export async function probeModelToolCapability(input: {
   if (!base) {
     return { ok: false, latencyMs: 0, summary: "缺少接口地址（Base URL）", reason: "missing_base_url" };
   }
-  const timeoutMs = input.timeoutMs ?? 10_000;
+  const timeoutMs = input.timeoutMs ?? 30_000;
   const nonce = `m2_${(startedAt % 100_000).toString(36)}`;
 
   let fetchImpl: typeof fetch;
@@ -736,7 +741,7 @@ export async function probeModelToolCapability(input: {
     const buildOpenAiBody = (useMaxCompletionTokens: boolean) =>
       JSON.stringify({
         model: input.modelId.trim(),
-        ...(useMaxCompletionTokens ? { max_completion_tokens: 512 } : { max_tokens: 512 }),
+        ...(useMaxCompletionTokens ? { max_completion_tokens: 8192 } : { max_tokens: 8192 }),
         messages: [
           {
             role: "system",

@@ -12,6 +12,7 @@ import {
 } from "ai";
 import { Streamdown } from "streamdown";
 import { useStickToBottom } from "use-stick-to-bottom";
+import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -71,6 +72,7 @@ const TOOL_LABELS: Record<string, { running: string; done: string }> = {
   queryLibrary: { running: "正在查看你的片库与观看记录…", done: "查看片库与观看记录" },
   searchTmdb: { running: "正在核对全网影视资料…", done: "核对全网影视资料" },
   webSearchMedia: { running: "正在联网核实片名与线索…", done: "联网核实片名与线索" },
+  readWebPage: { running: "正在读取网页正文细节…", done: "读取网页正文细节" },
   inspectDrivesAndQueue: { running: "正在巡检网盘与后台队列…", done: "巡检网盘与后台队列" },
   upsertSpace: { running: "正在为你更新专属空间…", done: "更新专属空间" },
   proposeSpace: { running: "正在为你起草专属空间方案…", done: "起草专属空间方案" },
@@ -126,6 +128,11 @@ function summarizeToolResult(name: string, output: unknown): string | null {
   }
   if (name === "webSearchMedia" && Array.isArray(out.hits)) {
     return `检索到 ${out.hits.length} 条线索`;
+  }
+  if (name === "readWebPage" && typeof out.content === "string" && out.content.length > 0) {
+    return typeof out.title === "string" && out.title.trim()
+      ? `已读取「${out.title.trim().slice(0, 20)}」`
+      : "已读取网页正文";
   }
   if (name === "inspectDrivesAndQueue" && Array.isArray(out.drives)) {
     const active = typeof out.activeQueueCount === "number" ? out.activeQueueCount : 0;
@@ -608,6 +615,7 @@ export function MuseChatClient({
   const inspectorBadgeCount = attentionItems.length + activeQueueCount;
 
   return (
+    <MotionConfig reducedMotion="user">
     <div className="flex min-h-0 w-full flex-1 overflow-hidden">
       {/* Main Calm Companion Chat Stage */}
       <div className="relative flex min-w-0 flex-1 flex-col">
@@ -844,26 +852,35 @@ export function MuseChatClient({
             ) : null}
           </div>
 
-          {/* Floating Stick-To-Bottom Pill with Live Unread Count */}
-          {!isAtBottom && messages.length > 2 ? (
-            <div className="pointer-events-none sticky bottom-3 flex justify-center">
-              <button
-                type="button"
-                onClick={() => {
-                  setUnseenCount(0);
-                  void scrollToBottom();
-                }}
-                className={`pointer-events-auto inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-xs font-medium shadow-xl backdrop-blur-2xl transition-colors ${
-                  unseenCount > 0
-                    ? "bg-[var(--m2-accent)] text-[var(--m2-accent-ink)] hover:bg-[var(--m2-accent-hover)]"
-                    : "bg-[var(--m2-paper-2)]/90 text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
-                }`}
+          {/* Floating Stick-To-Bottom Pill with Live Unread Count & Spring Motion */}
+          <AnimatePresence>
+            {!isAtBottom && messages.length > 2 ? (
+              <motion.div
+                key="muse-scroll-pill"
+                initial={{ opacity: 0, y: 10, scale: 0.94 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 8, scale: 0.94 }}
+                transition={{ type: "spring", stiffness: 420, damping: 30 }}
+                className="pointer-events-none sticky bottom-3 flex justify-center"
               >
-                <span>{unseenCount > 0 ? `${unseenCount} 条新消息` : "回到底部"}</span>
-                <ArrowDown size={13} aria-hidden="true" />
-              </button>
-            </div>
-          ) : null}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnseenCount(0);
+                    void scrollToBottom();
+                  }}
+                  className={`pointer-events-auto inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-xs font-medium shadow-xl backdrop-blur-2xl transition-colors ${
+                    unseenCount > 0
+                      ? "bg-[var(--m2-accent)] text-[var(--m2-accent-ink)] hover:bg-[var(--m2-accent-hover)]"
+                      : "bg-[var(--m2-paper-2)]/90 text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
+                  }`}
+                >
+                  <span>{unseenCount > 0 ? `${unseenCount} 条新消息` : "回到底部"}</span>
+                  <ArrowDown size={13} aria-hidden="true" />
+                </button>
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
         </div>
 
         {/* Slim Single-Row Frosted Glass Composer + Tucked Background Approval Cap */}
@@ -996,6 +1013,7 @@ export function MuseChatClient({
         </DialogContent>
       </Dialog>
     </div>
+    </MotionConfig>
   );
 }
 

@@ -617,7 +617,13 @@ export async function saveLlmConfigAction(input: {
 }): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { normalizeLlmBaseUrl, sanitizeLlmApiKey } = await import("@media-track/workflow");
+    const {
+      BUILTIN_FALLBACK_CATALOG,
+      evaluateModelCapability,
+      fetchDistilledModelCatalog,
+      normalizeLlmBaseUrl,
+      sanitizeLlmApiKey,
+    } = await import("@media-track/workflow");
     const { sameLlmOrigin, validateLlmEndpointUrl } = await import("../lib/llm-endpoint-guard");
     const {
       getWorkflowRepository,
@@ -664,6 +670,25 @@ export async function saveLlmConfigAction(input: {
     } else {
       for (const item of updates) {
         await repository.setAccountSetting(accountId, item.key, item.value);
+      }
+    }
+    const cleanModelId = baseURL ? input.modelId.trim() : "";
+    if (baseURL && cleanModelId) {
+      const catalog = await fetchDistilledModelCatalog({ timeoutMs: 2_500 }).catch(
+        () => BUILTIN_FALLBACK_CATALOG,
+      );
+      const verdict = evaluateModelCapability({
+        baseURL,
+        modelId: cleanModelId,
+        catalog,
+      });
+      if (
+        verdict.status === "warn_no_tools" ||
+        verdict.status === "warn_deprecated" ||
+        verdict.status === "warn_small_context" ||
+        verdict.status === "warn_outdated"
+      ) {
+        return { success: true, message: `已保存（能力提示：${verdict.summary}）` };
       }
     }
     return { success: true };
@@ -909,6 +934,35 @@ export async function clearSubdlApiKeyAction(): Promise<PushSettingsActionResult
     return { success: true };
   } catch (error) {
     return { success: false, message: `清除失败：${String(error)}` };
+  }
+}
+
+export async function saveXunleiSubtitlesEnabledAction(enabled: boolean): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      UnauthenticatedAccountError,
+      XUNLEI_SUBTITLES_ENABLED_SETTING_KEY,
+    } = await import("../lib/workflow-runtime");
+    let accountId: string;
+    try {
+      accountId = await requireAuthenticatedAccountId();
+    } catch (err) {
+      if (err instanceof UnauthenticatedAccountError) {
+        return { success: false, message: "请先登录" };
+      }
+      throw err;
+    }
+    await getWorkflowRepository().setAccountSetting(
+      accountId,
+      XUNLEI_SUBTITLES_ENABLED_SETTING_KEY,
+      enabled ? "true" : "false",
+    );
+    return { success: true };
+  } catch (error) {
+    return { success: false, message: `保存失败：${String(error)}` };
   }
 }
 

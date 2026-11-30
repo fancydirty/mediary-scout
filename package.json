@@ -66,6 +66,7 @@
     "tailwindcss": "^4.3.5",
     "tokenx": "^2.2.2",
     "use-stick-to-bottom": "^1.1.6",
+    "vaul": "^1.1.2",
     "zod": "^4.4.3"
   },
   "overrides": {

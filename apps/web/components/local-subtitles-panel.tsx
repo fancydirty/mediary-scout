@@ -21,6 +21,7 @@ interface LocalSubtitlesPanelProps {
 const INITIAL_VISIBLE = 12;
 
 function subtitleSourceLabel(source?: string): string {
+  if (source === "xunlei") return "迅雷";
   if (source === "subdl") return "SubDL";
   if (source === "assrt") return "伪射手";
   return "上传";
@@ -142,6 +143,17 @@ function LocalSubtitlesPanelInner({
         tmdbId: String(tmdbId),
         mediaType,
       });
+      if (!isMovie) {
+        if (targetEpisode !== "auto") {
+          const m = /^S(\d{1,})E(\d{1,})/i.exec(targetEpisode);
+          if (m) {
+            qs.set("seasonNumber", String(Number(m[1])));
+            qs.set("episodeNumber", String(Number(m[2])));
+          }
+        } else if (singleSeason !== undefined) {
+          qs.set("seasonNumber", String(singleSeason));
+        }
+      }
       const res = await fetch(`/api/subtitles/assrt?${qs.toString()}`);
       const data = (await res.json()) as { candidates?: AssrtCandidate[]; error?: string };
       if (!res.ok) {
@@ -167,6 +179,7 @@ function LocalSubtitlesPanelInner({
         candidateId: cand.id,
         ...(cand.source ? { source: cand.source } : {}),
         ...(cand.externalId ? { externalId: cand.externalId } : {}),
+        ...(cand.title ? { filenameHint: cand.title } : {}),
         tmdbId,
         mediaType,
         ...(seasons.length > 0 ? { allowedSeasons: seasons } : {}),
@@ -298,7 +311,7 @@ function LocalSubtitlesPanelInner({
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="输入片名搜索在线字幕（伪射手 / SubDL）…"
+                placeholder="输入片名搜索在线字幕（迅雷免 Key / 伪射手 / SubDL）…"
                 aria-label="搜索在线字幕"
               />
               <button type="submit" className="secondary-button" disabled={searching || !query.trim()}>
@@ -308,7 +321,7 @@ function LocalSubtitlesPanelInner({
             </form>
           ) : (
             <p className="local-subtitles-hint">
-              在 <Link href="/settings?tab=services">设置页 → 字幕来源</Link> 填入免费 assrt.net 或 SubDL 密钥后可一键搜索导入；上方本地上传随时可用。
+              在 <Link href="/settings?tab=services">设置页 → 字幕来源</Link> 开启迅雷免 Key 字幕源，或填入免费 assrt.net / SubDL 密钥后可一键搜索导入；上方本地上传随时可用。
             </p>
           )}
 

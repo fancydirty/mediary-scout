@@ -373,6 +373,17 @@ export const BUILTIN_FALLBACK_CATALOG: Record<string, ModelCatalogItem> = {
     context: 1_000_000,
     output: 65_536,
   },
+  "nemotron-3-ultra-550b-a55b": {
+    id: "nvidia/nemotron-3-ultra-550b-a55b:free",
+    name: "Nemotron 3 Ultra 550B (Free Pool)",
+    provider: "kilo",
+    releaseDate: "2026-06-04",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_048_576,
+    output: 65_536,
+    reasoning: true,
+  },
   "qwen3.8-27b": {
     id: "Qwen/Qwen3.8-27B",
     name: "Qwen 3.8 27B",
@@ -445,10 +456,12 @@ export function evaluateModelCapability(input: {
       modelId: input.modelId,
     })
   ) {
+    const presetMeta = lookupModelInCatalog(input.modelId, input.catalog);
+    const dateNote = presetMeta?.releaseDate ? ` · 发布于 ${presetMeta.releaseDate}` : "";
     return {
       status: "free_fallback",
       source: "preset",
-      summary: "当前为内置免费体验模型；如需更稳更快的找片与影伴体验，建议填写自带 API Key（如 DeepSeek）。",
+      summary: `当前为内置 Kilo 公共免费体验池（共享限流 200 次/小时${dateNote}）；如需更稳、更强推理的影伴与找片体验，建议接入自带旗舰或主流 API Key。`,
     };
   }
 

@@ -42,6 +42,7 @@ export interface DistilledModelEntry {
   cost?: DistilledModelCost | null;
   reasoning?: boolean;
   vision?: boolean;
+  status?: string | null;
 }
 
 export interface DistilledModelsCatalog {
@@ -97,6 +98,7 @@ const PICKER_PROVIDERS = new Set([
 ]);
 
 const TIER0_PER_PROVIDER_CAP = 18;
+const TIER0_DEPRECATED_PER_PROVIDER_CAP = 12;
 const TIER1_PER_PROVIDER_CAP = 16;
 const TIER2_PER_PROVIDER_CAP = 20;
 const PICKER_LIST_CAP = 10;
@@ -160,7 +162,10 @@ function isDatedSnapshotAlias(id: string): boolean {
 function shouldKeepModel(entry: DistilledModelEntry, tier: number): boolean {
   if (!entry.id) return false;
   if (tier === 0) {
-    // Keep non-deprecated first-party models from 2024+ (so gate can still warn "outdated" on gpt-4o / deepseek-chat / claude-3-5!)
+    // Always keep deprecated first-party models (even pre-2024 like gpt-3.5-turbo / claude-2.1)
+    // so the capability gate can accurately emit `warn_deprecated`.
+    if (entry.status === "deprecated") return true;
+    // Keep active first-party models from 2024+ (so gate can still warn "outdated" on gpt-4o / deepseek-chat / claude-3-5!)
     if (entry.releaseDate && entry.releaseDate < "2024-01") return false;
     return true;
   }
@@ -209,7 +214,10 @@ export function distillModelsDevPayload(
     const parsedList: DistilledModelEntry[] = [];
     for (const [modelKey, raw] of Object.entries(providerObj.models)) {
       if (!raw || typeof raw !== "object") continue;
-      if (raw.status === "deprecated") continue;
+      const isDeprecated = raw.status === "deprecated";
+      // Keep deprecated first-party models in the canonical index (so the capability gate
+      // can genuinely emit `warn_deprecated`), while dropping aggregator deprecated noise.
+      if (isDeprecated && tier > 0) continue;
       if (!isTextOutputModel(raw)) continue;
 
       const id = (typeof raw.id === "string" && raw.id.trim()) || modelKey.trim();
@@ -229,15 +237,19 @@ export function distillModelsDevPayload(
         ...(costIn !== null && costOut !== null ? { cost: { input: costIn, output: costOut } } : {}),
         ...(raw.reasoning === true ? { reasoning: true } : {}),
         ...(hasVisionInput(raw) ? { vision: true } : {}),
+        ...(isDeprecated ? { status: "deprecated" } : {}),
       };
 
       if (!shouldKeepModel(entry, tier)) continue;
       parsedList.push(entry);
     }
 
-    // Prefer canonical alias IDs over dated snapshots (`gpt-6.2-sol` before `gpt-6.2-sol-2026-11-17`),
-    // then newest releaseDate, then toolCall + larger context.
+    // Prefer active models before deprecated, canonical alias IDs over dated snapshots
+    // (`gpt-6.2-sol` before `gpt-6.2-sol-2026-11-17`), then newest releaseDate, then toolCall + larger context.
     parsedList.sort((a, b) => {
+      const aDep = a.status === "deprecated" ? 1 : 0;
+      const bDep = b.status === "deprecated" ? 1 : 0;
+      if (aDep !== bDep) return aDep - bDep;
       const aDated = isDatedSnapshotAlias(a.id) ? 1 : 0;
       const bDated = isDatedSnapshotAlias(b.id) ? 1 : 0;
       if (aDated !== bDated) return aDated - bDated;
@@ -268,11 +280,25 @@ export function distillModelsDevPayload(
           : tier === 2
             ? TIER2_PER_PROVIDER_CAP
             : MAX_LONGTAIL_ENTRIES;
-    const capped = deduped.slice(0, cap);
+    // Give Tier 0 deprecated models their own dedicated quota so providers with >=18 active
+    // models (OpenAI / Anthropic / Google) never crowd out deprecated entries from `models`.
+    const capped =
+      tier === 0
+        ? [
+            ...deduped.filter((e) => e.status !== "deprecated").slice(0, cap),
+            ...deduped.filter((e) => e.status === "deprecated").slice(0, TIER0_DEPRECATED_PER_PROVIDER_CAP),
+          ]
+        : deduped.slice(0, cap);
 
     if (PICKER_PROVIDERS.has(providerId)) {
       const pickerEntries = capped
-        .filter((e) => e.toolCall && e.context >= 128_000 && (!e.releaseDate || e.releaseDate >= "2026-06"))
+        .filter(
+          (e) =>
+            e.status !== "deprecated" &&
+            e.toolCall &&
+            e.context >= 128_000 &&
+            (!e.releaseDate || e.releaseDate >= "2026-06"),
+        )
         .slice(0, PICKER_LIST_CAP);
       if (pickerEntries.length > 0) {
         providerModels[providerId] = pickerEntries;

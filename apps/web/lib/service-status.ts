@@ -145,6 +145,13 @@ export function haisouPills(input: { apiKeySet: boolean; fromEnv: boolean }): Se
   return [first, ...source, { label: "每日 100 次免费", tone: "neutral" }];
 }
 
+/** 迅雷公开中文字幕：免 API Key，默认开启。 */
+export function xunleiSubtitlePills(input: { enabled: boolean }): ServicePill[] {
+  return input.enabled
+    ? [{ label: "已开启", tone: "on" }, { label: "免 Key 开箱即用", tone: "neutral" }]
+    : [{ label: "已关闭", tone: "off" }];
+}
+
 /** assrt：只有 DB 一层（getAssrtToken 不读 env），DB 里有没有 token 就是生效值。 */
 export function assrtPills(input: { tokenSet: boolean }): ServicePill[] {
   return input.tokenSet ? [{ label: "已配置", tone: "on" }] : [{ label: "未配置", tone: "off" }];

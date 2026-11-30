@@ -18,6 +18,8 @@ export interface SubdlSubtitleProviderOptions {
   apiKey: string;
   tmdbId?: number;
   mediaType?: "movie" | "tv" | "anime";
+  seasonNumber?: number;
+  episodeNumber?: number;
   signal?: AbortSignal | undefined;
   fetchJson?: AssrtFetchJson;
 }
@@ -87,6 +89,8 @@ export class SubdlSubtitleProvider implements AssrtProviderPort {
   private readonly apiKey: string;
   private readonly tmdbId: number | undefined;
   private readonly mediaType: "movie" | "tv" | "anime" | undefined;
+  private readonly seasonNumber: number | undefined;
+  private readonly episodeNumber: number | undefined;
   private readonly fetchJson: AssrtFetchJson;
   private readonly pathById = new Map<number, { path: string; filename: string }>();
 
@@ -94,6 +98,14 @@ export class SubdlSubtitleProvider implements AssrtProviderPort {
     this.apiKey = options.apiKey.trim();
     this.tmdbId = options.tmdbId;
     this.mediaType = options.mediaType;
+    this.seasonNumber =
+      typeof options.seasonNumber === "number" && Number.isInteger(options.seasonNumber) && options.seasonNumber > 0
+        ? options.seasonNumber
+        : undefined;
+    this.episodeNumber =
+      typeof options.episodeNumber === "number" && Number.isInteger(options.episodeNumber) && options.episodeNumber > 0
+        ? options.episodeNumber
+        : undefined;
     this.fetchJson =
       options.fetchJson ??
       ((url: string) => defaultSubdlFetchJson(url, options.signal));
@@ -163,20 +175,26 @@ export class SubdlSubtitleProvider implements AssrtProviderPort {
   async search(keyword: string): Promise<AssrtCandidate[]> {
     if (!this.apiKey) return [];
 
+    const applyMediaParams = (params: URLSearchParams) => {
+      if (this.mediaType === "movie") {
+        params.set("type", "movie");
+      } else if (this.mediaType === "tv" || this.mediaType === "anime") {
+        // SubDL API only distinguishes `movie` vs `tv`; anime series live under `tv`.
+        params.set("type", "tv");
+        if (this.seasonNumber) params.set("season_number", String(this.seasonNumber));
+        if (this.episodeNumber) params.set("episode_number", String(this.episodeNumber));
+      }
+    };
+
     // Prefer exact TMDB ID match first when known; fall back to keyword search if empty.
     if (this.tmdbId && Number.isInteger(this.tmdbId) && this.tmdbId > 0) {
       const tmdbParams = new URLSearchParams({
         api_key: this.apiKey,
         tmdb_id: String(this.tmdbId),
-        languages: "ZH",
+        languages: "ZH,ZH_BG",
         subs_per_page: "15",
       });
-      if (this.mediaType === "movie") {
-        tmdbParams.set("type", "movie");
-      } else if (this.mediaType === "tv" || this.mediaType === "anime") {
-        // SubDL API only distinguishes `movie` vs `tv`; anime series live under `tv`.
-        tmdbParams.set("type", "tv");
-      }
+      applyMediaParams(tmdbParams);
       const byTmdb = await this.queryApi(tmdbParams);
       if (byTmdb.length > 0) return byTmdb;
     }
@@ -186,14 +204,10 @@ export class SubdlSubtitleProvider implements AssrtProviderPort {
     const kwParams = new URLSearchParams({
       api_key: this.apiKey,
       film_name: trimmed,
-      languages: "ZH",
+      languages: "ZH,ZH_BG",
       subs_per_page: "15",
     });
-    if (this.mediaType === "movie") {
-      kwParams.set("type", "movie");
-    } else if (this.mediaType === "tv" || this.mediaType === "anime") {
-      kwParams.set("type", "tv");
-    }
+    applyMediaParams(kwParams);
     return this.queryApi(kwParams);
   }
 

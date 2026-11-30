@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import { generateText, stepCountIs, type LanguageModel, type ModelMessage } from "ai";
 import {
   PLAYBACK_TICKS_PER_SECOND,
+  buildReasoningProviderOptions,
   createAgentModel,
   isMeaningfulResumePosition,
   isMovieUnreleased,
@@ -520,9 +521,12 @@ async function executeMuseChannelTurnInner(params: {
     }
   }
 
-  // Load Muse context: memories, cognitive brain docs, spaces, rolling summary, and uncompacted working context
-  const [memories, brainDocs, existingSpaces, threadState] = await Promise.all([
+  // Load Muse context: memories, operational lessons, cognitive brain docs, spaces, rolling summary, and uncompacted working context
+  const [memories, operationalLessons, brainDocs, existingSpaces, threadState] = await Promise.all([
     repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
+    repo.listAgentMemories
+      ? repo.listAgentMemories({ accountId, scope: "global" }).catch(() => [])
+      : Promise.resolve([]),
     loadMuseBrainDocs(repo, accountId),
     repo.listMuseSpaces ? repo.listMuseSpaces(accountId) : Promise.resolve([]),
     repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
@@ -536,16 +540,17 @@ async function executeMuseChannelTurnInner(params: {
           createdAt: threadState.compactedThroughCreatedAt,
           id: threadState.compactedThroughId,
         },
-        limit: 40,
+        limit: 64,
       });
-      recentRows = afterRows.length >= 40 ? await repo.listMuseMessages(accountId, { limit: 24 }) : afterRows;
+      recentRows = afterRows.length >= 64 ? await repo.listMuseMessages(accountId, { limit: 40 }) : afterRows;
     } else {
-      recentRows = await repo.listMuseMessages(accountId, { limit: 24 });
+      recentRows = await repo.listMuseMessages(accountId, { limit: 40 });
     }
   }
 
+  // Keep up to 32 uncompacted messages (> 24 compaction trigger) so turns 17..23 are never lost before compaction fires.
   const historyMessages = buildRecentConversationMessages(
-    recentRows.filter((m) => m.id !== userMessageId).slice(-16),
+    recentRows.filter((m) => m.id !== userMessageId).slice(-32),
   );
   historyMessages.push({ role: "user", content: effectiveUserPrompt });
 
@@ -558,6 +563,9 @@ async function executeMuseChannelTurnInner(params: {
       ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
       ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
     });
+  const reasoningProviderOptions = opts.model
+    ? undefined
+    : buildReasoningProviderOptions(llmCfg, "high");
 
   let stagedConfirmation: ChannelPendingConfirmationPayload | undefined;
   let presentedChoices: ChannelMediaChoice[] | undefined;
@@ -603,7 +611,7 @@ async function executeMuseChannelTurnInner(params: {
       ? "\n\n【当前沟通渠道：微信文字对话】请保持回复简洁清晰，勿使用复杂 Markdown 表格；如果触发了入库/换源/补字幕待确认，告知用户直接回复「确认」即可开始。"
       : "\n\n【当前沟通渠道：Telegram 对话】回复简洁清晰；如果触发了入库/换源/补字幕待确认，界面会自动附带确认按钮，提示用户点下方按钮确认即可。";
 
-  const systemPrompt = `${buildMuseSystemPrompt({ memories, brainDocs, existingSpaces, threadState })}${channelAddendum}`;
+  const systemPrompt = `${buildMuseSystemPrompt({ memories, operationalLessons, brainDocs, existingSpaces, threadState })}${channelAddendum}`;
 
   const result = await generateText({
     model,
@@ -611,6 +619,7 @@ async function executeMuseChannelTurnInner(params: {
     messages: historyMessages,
     tools,
     stopWhen: stepCountIs(6),
+    ...(reasoningProviderOptions ? { providerOptions: reasoningProviderOptions } : {}),
   });
 
   // Extract `presentMediaChoices` payload if emitted during tool steps
