@@ -205,6 +205,12 @@ describe("proxy gate — single-user mode (multi-user off)", () => {
     expect(
       redirectsToLogin(makeRequest({ cf: true, path: "/emby/settings", rawUrlPath: "/emby/Users/../../settings" })),
     ).toBe(true);
+
+    // On LAN (ungated) or authenticated remote sessions, dot-segment traversal paths return 400 (never 200!).
+    for (const traversal of ["/Users/%2e%2e/settings", "/emby/../settings", "/System/%2e%2e/settings"]) {
+      expect(proxy(makeRequest({ path: traversal })).status).toBe(400);
+      expect(proxy(makeRequest({ cf: true, session: true, path: traversal })).status).toBe(400);
+    }
   });
 });
 

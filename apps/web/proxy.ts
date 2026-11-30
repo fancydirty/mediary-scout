@@ -169,7 +169,14 @@ export function proxy(request: NextRequest): NextResponse {
 
   const multiUser = process.env.MEDIA_TRACK_MULTI_USER === "1";
   const gated = multiUser || isRemoteRequest(request);
+  const rawPathname = extractRawRequestPathname(request.url);
+  const hasUnsafeDotSegment =
+    hasUnsafeEmbyPathSegment(request.nextUrl.pathname) ||
+    (rawPathname !== null && hasUnsafeEmbyPathSegment(rawPathname));
   if (!gated) {
+    if (hasUnsafeDotSegment) {
+      return new NextResponse("Bad Request", { status: 400 });
+    }
     return NextResponse.next();
   }
   if (HANDLER_GUARDED_API_PREFIXES.some((prefix) => request.nextUrl.pathname.startsWith(prefix))) {
@@ -187,6 +194,9 @@ export function proxy(request: NextRequest): NextResponse {
   }
   const hasSession = Boolean(request.cookies.get(SESSION_COOKIE_NAME)?.value);
   if (hasSession) {
+    if (hasUnsafeDotSegment) {
+      return new NextResponse("Bad Request", { status: 400 });
+    }
     return NextResponse.next();
   }
   const url = request.nextUrl.clone();

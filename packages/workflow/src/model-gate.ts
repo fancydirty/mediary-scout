@@ -80,13 +80,37 @@ const BLOCKED_METADATA_HOSTS = new Set([
   "0.0.0.0",
   "::",
   "fd00:ec2::254",
+  "localtest.me",
 ]);
 
-function isBlockedIpv4Octets(octets: [number, number, number, number]): boolean {
+const BLOCKED_DNS_REFLECTOR_SUFFIXES = [
+  ".metadata.google.internal",
+  ".nip.io",
+  ".sslip.io",
+  ".xip.io",
+  ".localtest.me",
+] as const;
+
+function isBlockedMetadataOrReflectorHost(bareHost: string): boolean {
+  if (BLOCKED_METADATA_HOSTS.has(bareHost)) return true;
+  return BLOCKED_DNS_REFLECTOR_SUFFIXES.some((suffix) => bareHost.endsWith(suffix));
+}
+
+function isProxyFakeIpAllowedForLlm(): boolean {
+  const raw = (typeof process !== "undefined" ? process.env?.MEDIARY_ALLOW_PROXY_FAKE_IP : "")?.trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
+
+function isFakeIpOctets(octets: [number, number, number, number]): boolean {
+  return octets[0] === 198 && (octets[1] === 18 || octets[1] === 19);
+}
+
+function isBlockedIpv4Octets(octets: [number, number, number, number], allowProxyFakeIp = false): boolean {
   const [a, b, c, d] = octets;
   if (a === 0) return true;
   if (a === 169 && b === 254) return true;
   if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  if (!allowProxyFakeIp && isFakeIpOctets(octets)) return true; // 198.18.0.0/15 (RFC 2544 / Fake-IP)
   return false;
 }
 
@@ -119,17 +143,18 @@ function extractMappedIpv4FromIpv6(ip6: string): [number, number, number, number
  * `fe80::/10`, `fd00:ec2::254`, and IPv4-mapped IPv6 variants).
  * Explicitly permits loopback (`127.0.0.1`, `::1`) and LAN IPs for self-hosted Ollama / LM Studio.
  */
-export function isBlockedLlmEndpointIp(rawIp: string): boolean {
+export function isBlockedLlmEndpointIp(rawIp: string, options?: { allowProxyFakeIp?: boolean }): boolean {
+  const allowProxyFakeIp = options?.allowProxyFakeIp === true;
   const stripped = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
   if (!stripped) return true;
   const v4 = parseDottedIpv4(stripped);
-  if (v4) return isBlockedIpv4Octets(v4);
+  if (v4) return isBlockedIpv4Octets(v4, allowProxyFakeIp);
   if (stripped.includes(":")) {
     if (/^[0:]+$/.test(stripped)) return true;
     if (stripped === "fd00:ec2::254" || /^fd00:0*ec2:(?:0*:)+0*254$/.test(stripped)) return true;
     if (/^fe[89ab][0-9a-f]:/.test(stripped)) return true;
     const mapped = extractMappedIpv4FromIpv6(stripped);
-    if (mapped && isBlockedIpv4Octets(mapped)) return true;
+    if (mapped && isBlockedIpv4Octets(mapped, allowProxyFakeIp)) return true;
   }
   return false;
 }
@@ -170,16 +195,14 @@ export async function resolveAndValidateEndpointUrl(
   if (!bareHost) {
     return { ok: false, error: "接口地址缺少有效主机名", reason: "invalid_url" };
   }
-  if (
-    BLOCKED_METADATA_HOSTS.has(bareHost) ||
-    bareHost.endsWith(".metadata.google.internal")
-  ) {
+  if (isBlockedMetadataOrReflectorHost(bareHost)) {
     return { ok: false, error: "出于安全保护，禁止探测云元数据或保留网段地址", reason: "blocked_host" };
   }
 
   const ipVer = isIP(bareHost);
   if (ipVer === 4 || ipVer === 6) {
-    if (isBlockedLlmEndpointIp(bareHost)) {
+    // Literal 198.18.x.x / metadata / link-local IPs are ALWAYS blocked (even under Fake-IP env).
+    if (isBlockedLlmEndpointIp(bareHost, { allowProxyFakeIp: false })) {
       return { ok: false, error: "出于安全保护，禁止探测云元数据或保留网段地址", reason: "blocked_host" };
     }
     return { ok: true, url: norm, parsed, pinned: { address: bareHost, family: ipVer } };
@@ -203,9 +226,18 @@ export async function resolveAndValidateEndpointUrl(
     return { ok: false, error: `主机名 ${bareHost} 未解析到有效 IP`, reason: "dns_failed" };
   }
 
-  // Reject if ANY resolved IP points at a blocked metadata/link-local/unspecified address
+  // Reject if ANY resolved IP points at a blocked metadata/link-local/unspecified address.
+  // Permit 198.18.0.0/15 ONLY for non-blocked public FQDNs when MEDIARY_ALLOW_PROXY_FAKE_IP=1.
+  const allowProxyFakeIp =
+    isProxyFakeIpAllowedForLlm() &&
+    bareHost.includes(".") &&
+    !bareHost.endsWith(".local") &&
+    !bareHost.endsWith(".localhost") &&
+    !bareHost.endsWith(".internal") &&
+    !bareHost.endsWith(".lan") &&
+    !bareHost.endsWith(".arpa");
   for (const entry of addresses) {
-    if (!entry?.address || isBlockedLlmEndpointIp(entry.address)) {
+    if (!entry?.address || isBlockedLlmEndpointIp(entry.address, { allowProxyFakeIp })) {
       return { ok: false, error: "出于安全保护，目标域名解析到了云元数据或保留网段地址", reason: "blocked_host" };
     }
   }

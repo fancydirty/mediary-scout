@@ -486,4 +486,38 @@ describe("createAgentModel protocol routing", () => {
     expect(verdict.status).toBe("warn_deprecated");
     clearModelCatalogCache();
   });
+
+  it("blocks literal 198.18.0.0/15 Fake-IP and wildcard DNS reflectors in resolveAndValidateEndpointUrl", async () => {
+    const { resolveAndValidateEndpointUrl } = await import("./model-gate.js");
+    const r1 = await resolveAndValidateEndpointUrl("http://198.18.0.1/v1");
+    expect(r1.ok).toBe(false);
+    if (!r1.ok) expect(r1.reason).toBe("blocked_host");
+
+    const r2 = await resolveAndValidateEndpointUrl("http://169.254.169.254.nip.io/v1");
+    expect(r2.ok).toBe(false);
+    if (!r2.ok) expect(r2.reason).toBe("blocked_host");
+
+    const r3 = await resolveAndValidateEndpointUrl("http://127.0.0.1.sslip.io/v1");
+    expect(r3.ok).toBe(false);
+    if (!r3.ok) expect(r3.reason).toBe("blocked_host");
+
+    // Public FQDN resolving to 198.18.x.x is blocked by default, and allowed ONLY when MEDIARY_ALLOW_PROXY_FAKE_IP=1
+    const prev = process.env.MEDIARY_ALLOW_PROXY_FAKE_IP;
+    try {
+      delete process.env.MEDIARY_ALLOW_PROXY_FAKE_IP;
+      const blockedByDefault = await resolveAndValidateEndpointUrl("https://api.example.com/v1", {
+        lookupImpl: async () => [{ address: "198.18.42.10", family: 4 }],
+      });
+      expect(blockedByDefault.ok).toBe(false);
+
+      process.env.MEDIARY_ALLOW_PROXY_FAKE_IP = "1";
+      const allowedWithOptIn = await resolveAndValidateEndpointUrl("https://api.example.com/v1", {
+        lookupImpl: async () => [{ address: "198.18.42.10", family: 4 }],
+      });
+      expect(allowedWithOptIn.ok).toBe(true);
+    } finally {
+      if (prev === undefined) delete process.env.MEDIARY_ALLOW_PROXY_FAKE_IP;
+      else process.env.MEDIARY_ALLOW_PROXY_FAKE_IP = prev;
+    }
+  });
 });

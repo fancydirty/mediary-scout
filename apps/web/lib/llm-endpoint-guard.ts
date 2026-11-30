@@ -27,7 +27,16 @@ const BLOCKED_METADATA_HOSTS = new Set([
   "0.0.0.0",
   "::",
   "fd00:ec2::254",
+  "localtest.me",
 ]);
+
+const BLOCKED_DNS_REFLECTOR_SUFFIXES = [
+  ".metadata.google.internal",
+  ".nip.io",
+  ".sslip.io",
+  ".xip.io",
+  ".localtest.me",
+] as const;
 
 function normalizeHostKey(rawUrl: string): string | null {
   const norm = normalizeLlmBaseUrl(rawUrl);
@@ -54,6 +63,8 @@ function isBlockedIpv4(octets: [number, number, number, number]): boolean {
   if (a === 169 && b === 254) return true;
   // 100.100.100.200 (Alibaba Cloud metadata)
   if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  // 198.18.0.0/15 (RFC 2544 benchmarking / Fake-IP literals must never be probed directly)
+  if (a === 198 && (b === 18 || b === 19)) return true;
   return false;
 }
 
@@ -132,7 +143,7 @@ export function validateLlmEndpointUrl(
   }
   if (
     BLOCKED_METADATA_HOSTS.has(bareHost) ||
-    bareHost.endsWith(".metadata.google.internal")
+    BLOCKED_DNS_REFLECTOR_SUFFIXES.some((suffix) => bareHost.endsWith(suffix))
   ) {
     return { ok: false, error: "出于安全保护，禁止探测云元数据或保留网段地址" };
   }
