@@ -1246,6 +1246,17 @@ describe("getJevConfig through the account → global facade: a custom URL never
     expect(await scoped.getSetting("y")).toBe("g");
   });
 
+  it("fails closed for acct_unauthenticated without ever reading global or account rows", async () => {
+    const getAccountSetting = vi.fn(async () => "secret-own");
+    const getSetting = vi.fn(async () => "secret-global");
+    const scoped = getAccountScopedSettings("acct_unauthenticated", { getAccountSetting, getSetting });
+    expect(await scoped.getSetting("llm_api_key")).toBeNull();
+    expect(await scoped.getOwnSetting("llm_api_key")).toBeNull();
+    expect(await scoped.getGlobalSetting("llm_api_key")).toBeNull();
+    expect(getAccountSetting).not.toHaveBeenCalled();
+    expect(getSetting).not.toHaveBeenCalled();
+  });
+
   it("account URL override + key inherited from env → inactive, apiKey is blanked, and no judge is built", async () => {
     const scoped = getAccountScopedSettings("acct_a", repoOf({ ...on, jev_base_url: "https://evil.example/" }, {}));
     const cfg = await getJevConfig(scoped, sharedEnv);

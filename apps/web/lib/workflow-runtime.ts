@@ -469,6 +469,22 @@ export function getAccountScopedSettings(
   getOwnSetting(key: string): Promise<string | null>;
   getGlobalSetting(key: string): Promise<string | null>;
 } {
+  // Fail-closed for the unauthenticated sentinel: NEVER fall back to instance-wide
+  // global settings when a remote caller arrives with a forged or expired cookie.
+  if (accountId === UNAUTHENTICATED_ACCOUNT_ID) {
+    return {
+      accountId,
+      async getSetting(): Promise<string | null> {
+        return null;
+      },
+      async getOwnSetting(): Promise<string | null> {
+        return null;
+      },
+      async getGlobalSetting(): Promise<string | null> {
+        return null;
+      },
+    };
+  }
   const repository = repo ?? getWorkflowRepository();
   return {
     accountId,

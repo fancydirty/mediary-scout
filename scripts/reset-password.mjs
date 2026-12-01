@@ -77,7 +77,7 @@ try {
       throw txError;
     }
     console.log(`已重置账号「${username}」的密码为: ${newPassword}`);
-    console.log("请用该密码登录后到「设置 → 修改密码」改成你自己的。");
+    console.log("请用该密码登录后到「设置 → 更新与安全 → 访问密码」改成你自己的。");
   }
 } catch (err) {
   // 42P01 = undefined_table: schema not initialized yet (web never started once).

@@ -159,19 +159,12 @@ services:
     logging: *default-logging
     restart: unless-stopped
 
-  # Optional public HTTPS via Cloudflare Tunnel (no public IP, no open ports).
-  # Off by default — only starts under `--profile tunnel`.
-  #   1. Create a tunnel in the Cloudflare Zero Trust dashboard, set its public
-  #      hostname's service URL to  http://web:3000  (the compose service name —
-  #      NOT localhost), and copy the connector token.
-  #   2. Put TUNNEL_TOKEN=<token> in .env  (compose reads .env for interpolation).
-  #   3. docker compose --profile tunnel up -d
-  #   4. ⚠️ Gate the hostname: open http://<host>:${WEB_PORT:-3000}/login on the LAN and set an access
-  #      password (the first one can only be set from the LAN; remote requests then require
-  #      login while the LAN stays open), or put Cloudflare Access in front.
-  #      See docs/deploy.md → 「必须有门禁」. Never expose the hostname unless at
-  #      least one of those two gates is in place.
-  # See docs/deploy.md → 「方式二:Cloudflare Tunnel」 for the full walkthrough.
+  # Optional advanced compatibility profile (`--profile tunnel`, off by default).
+  # Tailscale private mesh is the recommended way to access your instance remotely
+  # (see docs/deploy.md → 「从你的设备访问」). If you still opt into a self-managed
+  # Cloudflare Tunnel, NEVER expose the hostname without setting an access password
+  # on the LAN (`设置 → 更新与安全 → 访问密码`) or putting Cloudflare Access in front
+  # (see docs/deploy.md → 「安全」).
   cloudflared:
     image: ${DOCKER_MIRROR:+${DOCKER_MIRROR}/}cloudflare/cloudflared:latest
     command: tunnel --no-autoupdate run

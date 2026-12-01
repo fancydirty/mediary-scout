@@ -42,41 +42,49 @@ export default function LoginPage() {
   const submitNewPassword = () => {
     setError(null);
     startTransition(async () => {
-      const res = await fetch("/api/auth/password", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ password }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string };
-        setError(body.error ?? "设置失败，请重试。");
-        return;
+      try {
+        const res = await fetch("/api/auth/password", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ password }),
+        });
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { error?: string };
+          setError(body.error ?? "设置失败，请重试。");
+          return;
+        }
+        // 设完密码，远程这条路仍然需要 session：顺手登录，免得用户再输一次。
+        // 登录失败（例如限流）也不算致命——密码已经设好，跳回首页会被引导到登录屏。
+        await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ username: "", password }),
+        }).catch(() => undefined);
+        window.location.href = "/";
+      } catch {
+        setError("网络连接失败，请重试。");
       }
-      // 设完密码，远程这条路仍然需要 session：顺手登录，免得用户再输一次。
-      // 登录失败（例如限流）也不算致命——密码已经设好，跳回首页会被引导到登录屏。
-      await fetch("/api/auth/login", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ username: "", password }),
-      }).catch(() => undefined);
-      window.location.href = "/";
     });
   };
 
   const submit = () => {
     setError(null);
     startTransition(async () => {
-      const res = await fetch("/api/auth/login", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ username: "", password }),
-      });
-      if (res.ok) {
-        window.location.href = "/";
-        return;
+      try {
+        const res = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ username: "", password }),
+        });
+        if (res.ok) {
+          window.location.href = "/";
+          return;
+        }
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        setError(body.error ?? "操作失败，请重试。");
+      } catch {
+        setError("网络连接失败，请重试。");
       }
-      const body = (await res.json().catch(() => ({}))) as { error?: string };
-      setError(body.error ?? "操作失败，请重试。");
     });
   };
 

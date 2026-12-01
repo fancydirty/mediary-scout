@@ -4,6 +4,7 @@ import { maskLlmApiKey } from "../../lib/llm-endpoint-guard";
 import { maskProviderUid } from "../../lib/mask-provider-uid";
 import { resolveRequestOrigin } from "../../lib/request-origin";
 import Link from "next/link";
+import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { headers } from "next/headers";
 import { Suspense } from "react";
@@ -74,6 +75,7 @@ import { SupportAuthorLink } from "../../components/support-author-link";
 import {
   loadSettingsAttentionSummary,
   markSettingsAttentionSeen,
+  resolveCurrentIsOwner,
 } from "../../lib/settings-attention-server";
 import {
   getAccountConnectedStorages,
@@ -257,6 +259,12 @@ async function SettingsWorkspaceShell({
   children: React.ReactNode;
 }) {
   await connection();
+  // Fail-closed gate for the entire /settings page: proxy.ts only checks cookie presence,
+  // so a remote caller carrying a forged/expired mt_session cookie must be redirected here
+  // before any settings section renders or reads global/env configuration.
+  if (!isDemoMode() && !(await resolveCurrentIsOwner())) {
+    redirect("/login");
+  }
   const { w } = await searchParams;
   const workspace = await resolveGlobalWorkspace(w);
   const hasSpaceAttention = await getHasSpaceAttention(workspace.activeStorageId).catch(() => false);

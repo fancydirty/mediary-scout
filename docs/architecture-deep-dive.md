@@ -24,7 +24,7 @@
 | **ORM** | 无 — 原始 `pg` 连接 + SQL |
 | **测试** | Vitest (TS, `vitest.config.ts`) + Python unittest (`tests/`) |
 | **部署** | Docker Compose (web + PG + PanSou 三容器) |
-| **网络穿透** | 可选 Cloudflare Tunnel |
+| **远程访问** | Tailscale 私有组网（`docker-compose.yml` 仅保留默认关闭的 `--profile tunnel` 历史兼容项） |
 | **代理** | CF Worker 提供内置 TMDB 代理 (开箱即用) |
 | **包管理** | npm workspaces (monorepo) |
 

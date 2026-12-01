@@ -15,7 +15,7 @@ Mediary Scout 有两种部署方式:
 
 ---
 
-> **English summary.** Self-host with one command — `docker compose up -d` brings up web (Next.js + in-process worker) + Postgres + a bundled PanSou. Open `http://<host>:3000`, go to Settings, scan-login your drive (115 / Quark / 123 / Tianyi by QR; GuangYaPan by pasted token), add an OpenAI-compatible LLM endpoint, and you're running. To reach it from your phone / TV / on the go, use **Tailscale** (private mesh — safest). **Never expose `:3000` raw to the internet.** Full walkthrough below (Chinese).
+> **English summary.** Self-host with one command — `docker compose up -d` brings up web (Next.js + in-process worker) + Postgres + a bundled PanSou. Open `http://<host>:3000`, go to Settings, scan-login your drive (115 / Quark / UC / 123 / Tianyi / GuangYaPan by QR; Quark/UC also support cookie paste and GuangYaPan also supports token paste), add an OpenAI-compatible LLM endpoint, and you're running. To reach it from your phone / TV / on the go, use **Tailscale** (private mesh — safest). **Never expose `:3000` raw to the internet.** Full walkthrough below (Chinese).
 
 一行命令起整套:**web(Next + 进程内 worker)+ Postgres + 自带 PanSou**。本指南覆盖:选宿主 → compose 起服务 → 从自己的设备访问 → 安全/升级。
 
@@ -62,7 +62,7 @@ Mediary Scout 有两种部署方式:
 - `git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout`
 - 国内构建加速(首次 `up` **之前**):按本文「国内构建加速」一节配镜像加速——Linux(软路由 / NAS 上直接装的 Docker)改 `/etc/docker/daemon.json`,Docker Desktop(macOS / Windows)在它自己的设置里改;npm 镜像用 `docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com`
 - `docker compose up -d`(首次构建要几分钟)
-- 单用户单实例：局域网内免密访问；如经自有内网穿透/反代从外网访问，务必先在局域网进入「设置 → 更新与安全 → 访问密码」设置访问密码。
+- 单用户单实例：局域网内免密访问。远程访问优先推荐 Tailscale 私有组网；若经 Nginx / Caddy / Traefik / FRP 等非 Cloudflare 自建反代暴露，**必须在反代层启用前置鉴权（如 Basic Auth / Authelia / Authentik）**，切勿仅依赖内置访问密码（内置访问密码仅识别 Cloudflare 代理头）。
 - Tailscale：按本文「从你的设备访问」在宿主与终端设备加入同一 tailnet，通过私有 IP 访问，不要把 `:3000` 裸挂公网。
 - 打开 `http://<主机>:3000`,带用户走设置页(网盘 / AI 模型 / 可选项)
 - 确认跑起来,报出网址,并告诉用户:以后在「设置 → 更新与安全」里一键更新(也可以打开每天自动更新);命令行升级用 `./scripts/deploy.sh`
@@ -88,7 +88,7 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 > ### ⚠️ 墙内先看这个:Docker Hub 大概率拉不动
 >
-> 本项目有三个镜像来自 Docker Hub(`postgres`、构建 web 用的 `node`、`cloudflared`),
+> 本项目的核心容器镜像均来自 Docker Hub（`postgres`、构建 web 用的 `node`、更新助手用的 `docker:27-cli`，以及可选的 `cloudflared`），
 > 而 **Docker Hub 在中国大陆常年不稳定**。典型报错:
 >
 > ```
@@ -98,14 +98,14 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 > ```
 >
 > **这不是你配置错了,重试也没用**(作者实测重试十余次全失败)。在仓库根 `.env` 里
-> 加一行镜像源,三处会一起生效:
+> 加一行镜像源,上述 Docker Hub 镜像会一起生效:
 >
 > ```bash
 > echo 'DOCKER_MIRROR=docker.1ms.run' >> .env
 > docker compose up -d
 > ```
 >
-> 已实测可用(2026-08-01,大陆直连,四个都能拉到全部三个镜像):
+> 已实测可用(2026-08-01,大陆直连,以下四个镜像站均可拉取所需 Docker Hub 镜像):
 >
 > | 镜像源 | 备注 |
 > |---|---|
@@ -127,7 +127,7 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 > 效果一样。`DOCKER_MIRROR` 的好处是只影响本项目、不需要 root、不用重启 daemon。
 
 打开 `http://<你的主机>:3000`:
-1. **设置 → 网盘**:在品牌瓦片里选一个开始连接——115 / 夸克 / 天翼 / 123 扫码登录,夸克与 UC 也可粘贴 cookie,光鸭粘贴 token(见各品牌连接小节);凭证入库后自动用于转存。五个品牌可各绑一块盘,互为独立工作区。
+1. **设置 → 网盘**:在品牌瓦片里选一个开始连接——115 / 夸克 / UC / 天翼 / 123 / 光鸭均支持扫码登录，夸克与 UC 也可粘贴 cookie，光鸭也可粘贴 token（见各品牌连接小节）；凭证入库后自动用于转存。六大品牌可各绑一块盘，互为独立工作区。
 2. 就这样。**TMDB 元数据经作者 CF Worker 开箱即用**(想用自己额度可在设置填 TMDB key);**PanSou 网盘搜索源已自带**。
 
 ### 组成 / 端口
@@ -153,7 +153,7 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 >
 > 和所有获取一样,光鸭也需要先配好 **AI 模型(LLM)**,见下文「[想跑真实获取还需要](#想跑真实获取还需要)」。
 
-光鸭用 **`access_token` + `refresh_token`** 鉴权(不是 cookie、不是扫码)。`access_token` 约 2 小时过期,`refresh_token` 会在过期时自动续期,续期后的新 token 自动写回该盘,无需你手动重粘。
+光鸭现已支持在设置页直接扫码登录，也可以手动粘贴 **`access_token` + `refresh_token`**（不是 cookie）。`access_token` 约 2 小时过期，`refresh_token` 会在过期时自动续期，续期后的新 token 自动写回该盘，无需你手动重粘。
 
 ### 1. 在设置页粘 token
 
@@ -233,27 +233,27 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 家人也想用：把他们的设备加进你的 tailnet（或用 Tailscale 分享）即可，无需开放任何公网端口。
 
-### 进阶：自有域名 / 自建反代的外网访问密码保护
+### 进阶：自有反代 / 门禁边界说明
 
-> 说明：官方不再提供或推荐通过公网 CDN 隧道暴露 Web / 承载视频流（避免 CDN 条款限制与公网攻击面）。如果你有自有域名并在私有网关或自建反代后使用，**必须开启外网门禁**，切勿裸挂 `:3000`：
+> 说明：官方不再提供或推荐通过公网 CDN 隧道暴露 Web / 承载视频流（避免 CDN 条款限制与公网攻击面）。如果你自行通过反代或网关暴露实例，务必认清鉴权边界，切勿裸挂 `:3000`：
 
-1. 在**局域网**里打开 `http://<主机IP>:<端口>/login`（或进入「设置 → 更新与安全 → 访问密码」，端口默认 3000，改过 `WEB_PORT` 就用那个），设置访问密码。第一次设置只能在局域网完成，防止外网访客抢先设密。
-2. 设好之后，局域网直连 `:3000` 保持免登录零摩擦；经带代理头的外网入口访问时需要输入访问密码（登录状态保持 30 天）。
+1. **非 Cloudflare 自建反代（Nginx / Caddy / Traefik / FRP / NAS 反代等）**：**绝不可单独依赖应用内置的「访问密码」**——内置访问密码当前仅在请求携带 Cloudflare 代理头（`cf-ray` / `cdn-loop` / `cf-connecting-ip`）时触发，普通反代发来的请求不会被判作外网请求。此类部署**必须**在反代层配置前置鉴权（如 Basic Auth / Authelia / Authentik / 私有 VPN），或改用上方的 Tailscale。
+2. **仅当入站链路确实经过 Cloudflare 代理头时**：先在**局域网**里打开 `http://<主机IP>:<端口>/login`（或进入「设置 → 更新与安全 → 访问密码」，端口默认 3000，改过 `WEB_PORT` 就用那个）设置访问密码。第一次设置只能在局域网完成，防止外网访客抢先设密；设好后局域网直连 `:3000` 免登录，经 Cloudflare 代理头进入的外网请求需输入访问密码（会话保持 30 天）。
 3. 务必确认路由器未对 `:3000` 做端口映射 / DMZ，且关闭 UPnP 自动打洞；如部署在有公网 IP 的 VPS 上，请将 compose 端口改为仅监听本机（`127.0.0.1:3000:3000`）。
 
 ## 安全
 
 - 本项目只走**自部署**，作者不托管（见 [distribution-and-legal-positioning.md](distribution-and-legal-positioning.md)）。
-- 当前为单用户单实例设计：局域网内始终免密；在「设置 → 更新与安全 → 访问密码」设置访问密码后，外网访问需要输入密码登录。
-- **别在公网裸暴露 `:3000`**。要远程用优先走上面的 **Tailscale（私有组网）**；若自行接入反代域名，务必同时配置访问密码或前置鉴权。
+- 当前为单用户单实例设计：局域网内始终免密；「设置 → 更新与安全 → 访问密码」仅在经 Cloudflare 代理头（`cf-ray` / `cdn-loop` / `cf-connecting-ip`）进入的外网链路上生效。
+- **别在公网裸暴露 `:3000`**。远程访问优先走上方的 **Tailscale（私有组网）**；若自行接入非 Cloudflare 反代域名，必须在反代层配置前置鉴权（如 Basic Auth / Authelia / Authentik），不可仅依赖内置访问密码。
 
 ## 忘记访问密码怎么办
 
-本项目不发邮件，无需配 SMTP。如果在局域网内，直接打开「设置 → 更新与安全 → 访问密码」即可修改或清除密码；如果只能通过宿主机终端操作，可在部署目录里重设访问密码（请求从 `web` 容器内部发出，按局域网对待，重设后所有外网会话自动失效）：
+本项目不发邮件，无需配 SMTP。如果在局域网内，直接打开「设置 → 更新与安全 → 访问密码」即可修改或清除密码；如果只能通过宿主机终端操作，可在部署目录里重设访问密码（请求从 `web` 容器内部带同源 `Origin` 发出，按局域网对待，重设后所有外网会话自动失效）：
 
 ```bash
 printf '新密码: '; stty -echo; IFS= read -r PW; stty echo; echo
-printf '%s' "$PW" | docker compose exec -T web node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",async()=>{const r=await fetch("http://127.0.0.1:3000/api/auth/password",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({password:s})});console.log(r.status,await r.text());process.exit(r.ok?0:1)})'
+printf '%s' "$PW" | docker compose exec -T web node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",async()=>{const r=await fetch("http://127.0.0.1:3000/api/auth/password",{method:"POST",headers:{"content-type":"application/json","origin":"http://127.0.0.1:3000"},body:JSON.stringify({password:s})});console.log(r.status,await r.text());process.exit(r.ok?0:1)})'
 unset PW
 ```
 
