@@ -9,6 +9,7 @@ const queueCandidateTrackingMock = vi.fn();
 const queueCandidateSeriesMock = vi.fn();
 const createSubtitleProviderMock = vi.fn();
 const ingestSubtitleMock = vi.fn();
+const ingestUploadedSubtitleMock = vi.fn();
 const rankSubtitleCandidatesMock = vi.fn();
 const state = vi.hoisted(() => ({ repo: null as InMemoryWorkflowRepository | null }));
 
@@ -18,6 +19,8 @@ vi.mock("@media-track/workflow", async () => {
     ...actual,
     createSubtitleProviderFromConfig: (...args: unknown[]) => createSubtitleProviderMock(...args),
     ingestAssrtSubtitlePackage: (...args: unknown[]) => ingestSubtitleMock(...args),
+    ingestUploadedSubtitlePayload: (...args: Parameters<typeof actual.ingestUploadedSubtitlePayload>) =>
+      ingestUploadedSubtitleMock(...args),
   };
 });
 
@@ -41,6 +44,10 @@ vi.mock("../workflow-runtime", async () => {
   };
 });
 
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { saveMuseAttachment } from "./attachments-store";
 import {
   buildMuseActionToolCallKey,
   clearMuseActionIdempotencyCacheForTests,
@@ -61,6 +68,7 @@ describe("executeMuseAction single-key durable CAS lock", () => {
     queueCandidateSeriesMock.mockReset();
     createSubtitleProviderMock.mockReset();
     ingestSubtitleMock.mockReset();
+    ingestUploadedSubtitleMock.mockReset();
     rankSubtitleCandidatesMock.mockReset();
     state.repo = new InMemoryWorkflowRepository();
   });
@@ -693,6 +701,172 @@ describe("executeMuseAction single-key durable CAS lock", () => {
       else process.env.MEDIA_TRACK_AGENT_ADAPTER = prevAdapter;
       if (prevStorage === undefined) delete process.env.MEDIA_TRACK_STORAGE_ADAPTER;
       else process.env.MEDIA_TRACK_STORAGE_ADAPTER = prevStorage;
+    }
+  });
+
+  it("mount_subtitle checks library membership, attachment ownership/kind, passes season/episode params to ingestUploadedSubtitlePayload, and surfaces ambiguous/unmatched counts honestly", async () => {
+    const tmpDataDir = await mkdtemp(path.join(os.tmpdir(), "muse-mount-sub-"));
+    const prevDataDir = process.env.MEDIA_TRACK_DATA_DIR;
+    process.env.MEDIA_TRACK_DATA_DIR = tmpDataDir;
+
+    try {
+      const accountId = "acct_mount";
+      const scope = { accountId, connectedStorageId: null };
+
+      const savedSub = await saveMuseAttachment({
+        accountId,
+        fileName: "Gundam00.S01E01.chs.ass",
+        bytes: Buffer.from(
+          "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,目标驱逐\n",
+        ),
+      });
+      const savedSub2 = await saveMuseAttachment({
+        accountId,
+        fileName: "Gundam00.unknown.ass",
+        bytes: Buffer.from(
+          "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,未标集数\n",
+        ),
+      });
+      expect(savedSub.ok && savedSub2.ok).toBe(true);
+      if (!savedSub.ok || !savedSub2.ok) return;
+
+      // 1) Title NOT in library -> not_in_library
+      const notTracked = await executeMuseAction({
+        input: {
+          action: "mount_subtitle",
+          tmdbId: 1425,
+          mediaType: "anime",
+          title: "机动战士高达00",
+          seasonNumber: 1,
+          attachmentIds: [savedSub.descriptor.id],
+        },
+        accountId,
+        scope,
+        toolCallId: "tc_mount_not_in_lib",
+      });
+      expect(notTracked.ok).toBe(false);
+      expect(notTracked.status).toBe("not_in_library");
+      expect(notTracked.message).toContain("《机动战士高达00》还不在片库中");
+
+      // Seed tracked anime in library
+      await state.repo!.saveWorkflowRunSnapshot({
+        accountId,
+        connectedStorageId: "cs_1",
+        title: {
+          id: "tmdb_tv_1425",
+          tmdbId: 1425,
+          type: "anime",
+          title: "机动战士高达00",
+          originalTitle: "Mobile Suit Gundam 00",
+          year: 2007,
+          aliases: [],
+        },
+        season: {
+          id: "tmdb_tv_1425_s1",
+          mediaTitleId: "tmdb_tv_1425",
+          seasonNumber: 1,
+          status: "active",
+          qualityPreference: "1080p",
+          storageDirectoryId: "dir_g00_s1",
+          totalEpisodes: 25,
+          latestAiredEpisode: 25,
+          latestAiredSource: "metadata",
+        },
+        workflowRun: {
+          id: "run_g00_seed",
+          kind: "type2_init",
+          status: "succeeded",
+          trackedSeasonId: "tmdb_tv_1425_s1",
+          startedAt: "2026-12-02T00:00:00.000Z",
+          finishedAt: "2026-12-02T00:01:00.000Z",
+          auditEvents: [],
+        },
+        episodes: createEpisodeStates({
+          trackedSeasonId: "tmdb_tv_1425_s1",
+          seasonNumber: 1,
+          totalEpisodes: 25,
+          latestAiredEpisode: 25,
+        }),
+        resourceSnapshots: [],
+        decisions: [],
+        transferAttempts: [],
+        notifications: [],
+      });
+
+      // 2) Missing / another account's attachment ID -> invalid_attachment
+      const badAtt = await executeMuseAction({
+        input: {
+          action: "mount_subtitle",
+          tmdbId: 1425,
+          mediaType: "tv",
+          title: "机动战士高达00",
+          seasonNumber: 1,
+          attachmentIds: ["matt_ffffffffffffffffffffffff"],
+        },
+        accountId,
+        scope,
+        toolCallId: "tc_mount_bad_att",
+      });
+      expect(badAtt.ok).toBe(false);
+      expect(badAtt.status).toBe("invalid_attachment");
+
+      // 3) Success + ambiguous/unmatched files reported honestly without claiming guessed episodes
+      ingestUploadedSubtitleMock
+        .mockResolvedValueOnce({
+          status: "succeeded",
+          landedCount: 1,
+          deduplicatedCount: 0,
+          skippedCount: 0,
+          landedFilenames: ["Gundam00.S01E01.chs.ass"],
+          episodes: ["S01E01"],
+          savedSubtitles: [],
+        })
+        .mockResolvedValueOnce({
+          status: "failed",
+          landedCount: 0,
+          deduplicatedCount: 0,
+          skippedCount: 1,
+          landedFilenames: [],
+          episodes: [],
+          savedSubtitles: [],
+          unmatched: [{ fileName: "Gundam00.unknown.ass", reason: "无法从文件名确定所属集数" }],
+        });
+
+      const okRes = await executeMuseAction({
+        input: {
+          action: "mount_subtitle",
+          tmdbId: 1425,
+          mediaType: "tv",
+          title: "机动战士高达00",
+          seasonNumber: 1,
+          episodeCode: "S01E01",
+          attachmentIds: [savedSub.descriptor.id, savedSub2.descriptor.id],
+        },
+        accountId,
+        scope,
+        toolCallId: "tc_mount_ok",
+      });
+      expect(okRes.ok).toBe(true);
+      expect(okRes.landedCount).toBe(1);
+      expect(okRes.message).toContain("挂载 1 个字幕");
+      expect(okRes.message).toContain("1 个文件无法确定是哪一集，已跳过");
+      expect(ingestUploadedSubtitleMock).toHaveBeenCalledTimes(2);
+      expect(ingestUploadedSubtitleMock).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          accountId,
+          tmdbId: 1425,
+          mediaType: "anime",
+          fileName: "Gundam00.S01E01.chs.ass",
+          defaultSeasonNumber: 1,
+          targetSeasonNumber: 1,
+          targetEpisodeCode: "S01E01",
+        }),
+      );
+    } finally {
+      if (prevDataDir === undefined) delete process.env.MEDIA_TRACK_DATA_DIR;
+      else process.env.MEDIA_TRACK_DATA_DIR = prevDataDir;
+      await rm(tmpDataDir, { recursive: true, force: true });
     }
   });
 });

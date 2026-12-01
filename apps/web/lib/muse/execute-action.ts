@@ -7,6 +7,7 @@ import {
   createSubtitleProviderFromConfig,
   hasAnySubtitleSource,
   ingestAssrtSubtitlePackage,
+  ingestUploadedSubtitlePayload,
   llmConfigError,
   normalizeTitleIntentNote,
   parseDurableMuseToolCallSetting,
@@ -27,6 +28,8 @@ import {
   queueCandidateTracking,
   resolveAgentModelConfig,
 } from "../workflow-runtime";
+import { MUSE_ATTACHMENT_ID_RE } from "./attachments-shared";
+import { readMuseAttachment } from "./attachments-store";
 import { rankSubtitleCandidates } from "./subtitle-pick";
 
 export const MuseActionTypeSchema = z.enum([
@@ -34,6 +37,7 @@ export const MuseActionTypeSchema = z.enum([
   "acquire_series",
   "replace_source",
   "fetch_subtitles",
+  "mount_subtitle",
 ]);
 
 export type MuseActionType = z.infer<typeof MuseActionTypeSchema>;
@@ -46,7 +50,9 @@ export const MuseActionInputSchema = z.object({
   candidateId: z.string().max(120).optional(),
   reason: z.string().max(500).optional(),
   storageId: z.string().max(120).optional(),
-  seasonNumber: z.number().int().min(1).max(200).optional(),
+  seasonNumber: z.number().int().min(0).max(200).optional(),
+  attachmentIds: z.array(z.string().regex(MUSE_ATTACHMENT_ID_RE)).min(1).max(3).optional(),
+  episodeCode: z.string().regex(/^S\d{2}E\d{2,4}$/).optional(),
 });
 
 export type MuseActionInput = z.infer<typeof MuseActionInputSchema>;
@@ -554,6 +560,137 @@ async function performMuseAction(
       status: queued.status,
       httpStatus: 200,
       message: `已登记《${title}》的换源要求并唤醒后台换源任务（右上角可见进度）。`,
+    };
+  }
+
+  if (action === "mount_subtitle") {
+    const trackedStates = await repo.listTrackedSeasonStates({
+      accountId,
+      connectedStorageId: null,
+    });
+    const matchedStates = trackedStates.filter(
+      (st) =>
+        st.title.tmdbId === tmdbId &&
+        (mediaType === "movie" ? st.title.type === "movie" : st.title.type !== "movie"),
+    );
+    if (matchedStates.length === 0) {
+      return {
+        ok: false,
+        status: "not_in_library",
+        httpStatus: 404,
+        message: `《${title}》还不在片库中，先获取后再挂字幕`,
+      };
+    }
+
+    const authoritativeMediaType: MediaType = matchedStates[0]!.title.type;
+    const rawAttachmentIds = input.attachmentIds ?? [];
+    const uniqueAttachmentIds = [...new Set(rawAttachmentIds)];
+    if (uniqueAttachmentIds.length === 0) {
+      return {
+        ok: false,
+        status: "invalid_attachment",
+        httpStatus: 400,
+        message: "只能挂载你最近上传的字幕文件",
+      };
+    }
+
+    const loadedAttachments: Array<{
+      id: string;
+      filename: string;
+      bytes: Buffer;
+    }> = [];
+    for (const attId of uniqueAttachmentIds) {
+      const loaded = await readMuseAttachment({ accountId, id: attId });
+      if (!loaded || loaded.descriptor.kind !== "subtitle") {
+        return {
+          ok: false,
+          status: "invalid_attachment",
+          httpStatus: 400,
+          message: "只能挂载你最近上传的字幕文件",
+        };
+      }
+      loadedAttachments.push({
+        id: attId,
+        filename: loaded.descriptor.filename,
+        bytes: loaded.bytes,
+      });
+    }
+
+    if (signal?.aborted) return leaseLostResult();
+    markSideEffectStarted?.();
+
+    let totalLanded = 0;
+    let totalDeduplicated = 0;
+    let totalSkipped = 0;
+    let uncertainCount = 0;
+    let lastError: string | undefined;
+
+    const passSeasonBounds =
+      authoritativeMediaType !== "movie" && seasonNumber !== undefined;
+
+    for (const att of loadedAttachments) {
+      if (signal?.aborted) return abortedInFlightResult();
+      const res = await ingestUploadedSubtitlePayload({
+        repository: repo,
+        accountId,
+        tmdbId,
+        mediaType: authoritativeMediaType,
+        fileName: att.filename,
+        data: att.bytes,
+        ...(passSeasonBounds
+          ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber }
+          : {}),
+        ...(input.episodeCode ? { targetEpisodeCode: input.episodeCode } : {}),
+      });
+      totalLanded += res.landedCount;
+      totalDeduplicated += res.deduplicatedCount;
+      totalSkipped += res.skippedCount;
+      uncertainCount += (res.ambiguous?.length ?? 0) + (res.unmatched?.length ?? 0);
+      if (res.error) lastError = res.error;
+    }
+
+    const scopeLabel = input.episodeCode
+      ? `《${title}》${input.episodeCode}`
+      : passSeasonBounds
+        ? `《${title}》第 ${seasonNumber} 季`
+        : `《${title}》`;
+
+    if (totalLanded > 0) {
+      let message: string;
+      if (uncertainCount > 0) {
+        message = `已为${scopeLabel}挂载 ${totalLanded} 个字幕；${uncertainCount} 个文件无法确定是哪一集，已跳过（可在详情页指定集数后再导入）。`;
+      } else if (totalDeduplicated > 0 && totalLanded === totalDeduplicated) {
+        message = `${scopeLabel}已存在相同的字幕文件（共 ${totalLanded} 个），无需重复导入。`;
+      } else if (totalSkipped > 0) {
+        message = `已为${scopeLabel}挂载 ${totalLanded} 个字幕；${totalSkipped} 个文件未匹配或已跳过。`;
+      } else {
+        message = `已为${scopeLabel}挂载 ${totalLanded} 个字幕文件（全网盘通用，网页与桌面端均可加载）。`;
+      }
+      return {
+        ok: true,
+        status: "succeeded",
+        httpStatus: 200,
+        landedCount: totalLanded,
+        message,
+      };
+    }
+
+    if (uncertainCount > 0) {
+      return {
+        ok: false,
+        status: "unmatched_episode",
+        httpStatus: 200,
+        landedCount: 0,
+        message: `未能自动挂载：${uncertainCount} 个文件无法确定是哪一集，已跳过（可在详情页指定集数后再导入）。`,
+      };
+    }
+
+    return {
+      ok: false,
+      status: "failed",
+      httpStatus: 200,
+      landedCount: 0,
+      message: lastError || `未能将上传的字幕挂载到${scopeLabel}，请在详情页手动导入。`,
     };
   }
 

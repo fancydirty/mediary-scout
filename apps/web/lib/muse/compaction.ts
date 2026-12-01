@@ -39,6 +39,16 @@ const LAST_AUTO_CONSOLIDATE_KEY = "muse:last_auto_consolidate_at";
 
 const inFlightByAccount = new Map<string, Promise<MuseThreadRecord | null>>();
 
+function formatFilePartPlaceholder(part: Record<string, unknown>): string | null {
+  if (part.type !== "file") return null;
+  const mediaType = typeof part.mediaType === "string" ? part.mediaType.toLowerCase() : "";
+  const rawName = typeof part.filename === "string" && part.filename.trim() ? part.filename.trim() : "";
+  if (mediaType.startsWith("image/")) {
+    return `[图片：${rawName || "图片"}]`;
+  }
+  return `[字幕文件：${rawName || "字幕"}]`;
+}
+
 export function estimateMuseMessageTokens(msg: Pick<MuseMessageRecord, "partsJson">): number {
   // Estimate on FULL text & tool payloads (never truncated to 500 chars) so token-budgeted
   // compaction accurately reflects real CJK + JSON prompt bloat.
@@ -52,6 +62,9 @@ export function estimateMuseMessageTokens(msg: Pick<MuseMessageRecord, "partsJso
         const p = part as Record<string, unknown>;
         if (p.type === "text" && typeof p.text === "string") {
           pieces.push(p.text);
+        } else if (p.type === "file") {
+          const placeholder = formatFilePartPlaceholder(p);
+          if (placeholder) pieces.push(placeholder);
         } else {
           pieces.push(JSON.stringify(part));
         }
@@ -75,6 +88,11 @@ export function extractPlainTextFromPartsJson(partsJson: string): string {
       const p = part as Record<string, unknown>;
       if (p.type === "text" && typeof p.text === "string" && p.text.trim()) {
         chunks.push(p.text.trim());
+        continue;
+      }
+      if (p.type === "file") {
+        const placeholder = formatFilePartPlaceholder(p);
+        if (placeholder) chunks.push(placeholder);
         continue;
       }
       if (typeof p.type === "string" && (p.type.startsWith("tool-") || p.type === "dynamic-tool")) {

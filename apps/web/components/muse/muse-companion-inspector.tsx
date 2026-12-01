@@ -7,7 +7,6 @@ import {
   Activity,
   AlertTriangle,
   Bell,
-  BookOpen,
   Brain,
   Check,
   ChevronRight,
@@ -46,6 +45,7 @@ import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
 import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from "../ui/drawer";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
+import { MuseMarkdown } from "./muse-markdown";
 
 export type CompanionInspectorTab = "activity" | "attention" | "brain";
 
@@ -503,7 +503,7 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
         </Drawer>
       ) : null}
 
-      {/* Full-Canvas Markdown Editor for SOUL / USER / PROACTIVE / TOOLS */}
+      {/* Clean Read/Edit Markdown Dossier Modal for SOUL / USER / PROACTIVE / TOOLS */}
       {editingDoc ? (
         <BrainDocEditorModal
           doc={editingDoc}
@@ -511,7 +511,7 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
           onClose={() => setEditingDoc(null)}
           onSaved={(updated) => {
             onBrainDocsChange(brainDocs.map((d) => (d.id === updated.id ? updated : d)));
-            setEditingDoc(null);
+            setEditingDoc(updated);
           }}
           onToast={onToast}
         />
@@ -538,32 +538,64 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
   );
 }
 
-function BrainDocEditorModal({
+export function BrainDocEditorModal({
   doc,
   isDemo,
   onClose,
   onSaved,
   onToast,
+  initialMode = "read",
 }: {
   doc: MuseBrainDocRecord;
   isDemo: boolean;
   onClose: () => void;
   onSaved: (updated: MuseBrainDocRecord) => void;
   onToast: (msg: string) => void;
+  initialMode?: "read" | "edit";
 }) {
+  const [mode, setMode] = useState<"read" | "edit">(initialMode);
+  const [editTab, setEditTab] = useState<"write" | "preview">("write");
   const [draft, setDraft] = useState(doc.content);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setDraft(doc.content);
+    setMode(initialMode);
+    setEditTab("write");
+  }, [doc.id, initialMode]);
+
+  useEffect(() => {
+    if (mode === "read") {
+      setDraft(doc.content);
+    }
+  }, [doc.content, mode]);
+
+  const enterEditMode = () => {
+    setDraft(doc.content);
+    setEditTab("write");
+    setMode("edit");
+  };
+
+  const handleCancelEdit = () => {
+    setDraft(doc.content);
+    setEditTab("write");
+    setMode("read");
+  };
 
   const handleSave = async () => {
     if (saving) return;
     const trimmed = draft.trim();
     if (isDemo) {
-      onSaved({
+      const updated: MuseBrainDocRecord = {
         ...doc,
         content: trimmed || doc.content,
         isCustomized: true,
         updatedAt: new Date().toISOString(),
-      });
+      };
+      setDraft(updated.content);
+      setEditTab("write");
+      setMode("read");
+      onSaved(updated);
       onToast(`演示模式已临时保存「${doc.title}」`);
       return;
     }
@@ -583,6 +615,9 @@ function BrainDocEditorModal({
         onToast(json.error ?? "保存档案失败");
         return;
       }
+      setDraft(json.doc.content);
+      setEditTab("write");
+      setMode("read");
       onSaved(json.doc);
       onToast(`已保存「${doc.title}」`);
     } catch {
@@ -606,6 +641,9 @@ function BrainDocEditorModal({
         onToast(json.error ?? "恢复默认失败");
         return;
       }
+      setDraft(json.doc.content);
+      setEditTab("write");
+      setMode("read");
       onSaved(json.doc);
       onToast(`已将「${doc.title}」恢复默认模板`);
     } catch {
@@ -618,68 +656,135 @@ function BrainDocEditorModal({
   return (
     <Dialog open onOpenChange={(next) => (!next ? onClose() : undefined)}>
       <DialogContent className="flex max-h-[86dvh] w-[min(680px,calc(100vw-24px))] flex-col p-0 max-md:w-full">
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-4">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <FileText size={16} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
-            <div className="min-w-0">
-              <DialogTitle className="truncate text-base font-semibold text-[var(--m2-ink)]">
-                {doc.title}
-              </DialogTitle>
-              <DialogDescription className="truncate text-xs text-[var(--m2-ink-3)]">
-                {doc.subtitle}
-              </DialogDescription>
+        {mode === "read" ? (
+          <>
+            <div className="flex items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-4">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <FileText size={16} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
+                <div className="min-w-0">
+                  <DialogTitle className="truncate text-base font-semibold text-[var(--m2-ink)]">
+                    {doc.title}
+                  </DialogTitle>
+                  <DialogDescription className="truncate text-xs text-[var(--m2-ink-3)]">
+                    {doc.subtitle}
+                  </DialogDescription>
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button variant="ghost" size="sm" onClick={enterEditMode}>
+                  <Pencil size={13} aria-hidden="true" />
+                  编辑
+                </Button>
+                <button
+                  type="button"
+                  aria-label="关闭档案弹窗"
+                  onClick={onClose}
+                  className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+                >
+                  <X size={15} />
+                </button>
+              </div>
             </div>
-          </div>
-          <button
-            type="button"
-            aria-label="关闭档案编辑器"
-            onClick={onClose}
-            className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-5">
+              {doc.content.trim().length > 0 ? (
+                <MuseMarkdown>{doc.content}</MuseMarkdown>
+              ) : (
+                <p className="m-0 py-8 text-sm text-[var(--m2-ink-3)]">
+                  这份档案还是空的，点「编辑」开始写。
+                </p>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] text-xs">
+              <div className="flex items-center gap-2.5">
+                {doc.isCustomized ? (
+                  <Button variant="ghost" size="sm" disabled={saving} onClick={() => void handleReset()}>
+                    <RotateCcw size={12} aria-hidden="true" />
+                    恢复默认
+                  </Button>
+                ) : null}
+                <span className="m2-tabular text-[var(--m2-ink-3)]">
+                  {doc.updatedAt ? `上次修改 ${formatStamp(doc.updatedAt)}` : "默认模板"}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button variant="secondary" size="sm" onClick={onClose}>
+                  关闭
+                </Button>
+              </div>
+            </div>
+          </>
+        ) : (
+          <Tabs
+            value={editTab}
+            onValueChange={(next) => setEditTab(next as "write" | "preview")}
+            className="flex min-h-0 flex-1 flex-col"
           >
-            <X size={15} />
-          </button>
-        </div>
-
-        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-4">
-          {/* Non-persisted editorial "About this profile" callout */}
-          <div className="rounded-[14px] border-l-2 border-[var(--m2-accent)] bg-[var(--m2-paper)]/80 px-4 py-3 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-            <div className="mb-1 inline-flex items-center gap-1.5 font-semibold text-[var(--m2-ink)]">
-              <BookOpen size={12} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
-              关于这份档案
+            <div className="flex items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-3.5">
+              <div className="min-w-0">
+                <DialogTitle className="truncate text-base font-semibold text-[var(--m2-ink)]">
+                  {doc.title}
+                </DialogTitle>
+                <DialogDescription className="sr-only">{doc.subtitle}</DialogDescription>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <TabsList aria-label="档案编辑与预览切换">
+                  <TabsTrigger value="write">编辑</TabsTrigger>
+                  <TabsTrigger value="preview">预览</TabsTrigger>
+                </TabsList>
+                <button
+                  type="button"
+                  aria-label="关闭档案编辑器"
+                  onClick={onClose}
+                  className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+                >
+                  <X size={15} />
+                </button>
+              </div>
             </div>
-            <p className="m-0 text-[var(--m2-ink-2)]">{doc.aboutThisFile}</p>
-          </div>
 
-          <textarea
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            maxLength={4000}
-            rows={12}
-            aria-label={`${doc.title} 正文`}
-            className="min-h-[240px] w-full flex-1 resize-y rounded-[16px] border border-[var(--m2-rule)] bg-[var(--m2-paper)] p-4 font-mono text-[13px] leading-[1.68] text-[var(--m2-ink)] focus:border-[var(--m2-rule-strong)] focus:outline-none"
-          />
-        </div>
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-5 py-4">
+              <TabsContent value="write" className="m-0 flex min-h-0 flex-1 flex-col">
+                <textarea
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  maxLength={4000}
+                  rows={12}
+                  autoFocus
+                  aria-label={`${doc.title} 正文`}
+                  className="min-h-[260px] w-full flex-1 resize-y rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)]/70 p-4 text-[15px] leading-[1.7] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-rule)] focus:outline-none"
+                />
+              </TabsContent>
+              <TabsContent value="preview" className="m-0 flex-1 px-1 py-1">
+                {draft.trim().length > 0 ? (
+                  <MuseMarkdown>{draft}</MuseMarkdown>
+                ) : (
+                  <p className="m-0 py-8 text-sm text-[var(--m2-ink-3)]">
+                    这份档案还是空的，切回「编辑」输入内容即可预览。
+                  </p>
+                )}
+              </TabsContent>
+            </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] text-xs">
-          <div className="flex items-center gap-2.5">
-            {doc.isCustomized ? (
-              <Button variant="ghost" size="sm" disabled={saving} onClick={() => void handleReset()}>
-                <RotateCcw size={12} aria-hidden="true" />
-                恢复默认
-              </Button>
-            ) : null}
-            <span className="m2-tabular text-[var(--m2-ink-3)]">{draft.length} / 4000 字</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <Button variant="ghost" size="sm" onClick={onClose}>
-              取消
-            </Button>
-            <Button variant="primary" size="sm" disabled={saving} onClick={() => void handleSave()}>
-              {saving ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <Check size={13} aria-hidden="true" />}
-              保存更改
-            </Button>
-          </div>
-        </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] text-xs">
+              <span className="m2-tabular text-[var(--m2-ink-3)]">{draft.length} / 4000 字</span>
+              <div className="flex items-center gap-2">
+                <Button variant="ghost" size="sm" disabled={saving} onClick={handleCancelEdit}>
+                  取消
+                </Button>
+                <Button variant="primary" size="sm" disabled={saving} onClick={() => void handleSave()}>
+                  {saving ? (
+                    <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Check size={13} aria-hidden="true" />
+                  )}
+                  保存更改
+                </Button>
+              </div>
+            </div>
+          </Tabs>
+        )}
       </DialogContent>
     </Dialog>
   );

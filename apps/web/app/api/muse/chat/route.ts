@@ -23,6 +23,12 @@ import { isDemoMode } from "../../../../lib/demo-mode";
 import { getCinemaLibraryData } from "../../../../lib/cinema-library";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
+  collectRecentSubtitleAttachmentIds,
+  hasUntrustedMediaInActiveTurn,
+  prepareMuseAttachmentContext,
+  resolveIncomingAttachmentParts,
+} from "../../../../lib/muse/attachments-context";
+import {
   MUSE_COMPACT_TRIGGER_MESSAGES,
   MUSE_RECENT_WINDOW_MESSAGES,
   maybeCompactMuseThread,
@@ -34,6 +40,12 @@ import {
   canonicalizeClientMuseUserMessageId,
   museUserMessagePrefix,
 } from "../../../../lib/muse/message-id";
+import {
+  computeMuseVisionModelKey,
+  isMuseVisionMarkedUnsupported,
+  markMuseVisionUnsupported,
+  observeMuseImages,
+} from "../../../../lib/muse/vision-observe";
 import { VALID_SPACE_SLUG_RE } from "../../../../lib/spaces/recipe";
 import {
   AskUserChoiceOutputSchema,
@@ -939,7 +951,18 @@ export async function POST(request: NextRequest) {
     if (!incomingUser) {
       return NextResponse.json({ error: "请输入要发送的消息内容" }, { status: 400 });
     }
-    const cleanParts = sanitizeIncomingUserParts(incomingUser.parts);
+    const cleanTextParts = sanitizeIncomingUserParts(incomingUser.parts);
+    const attachmentRes = await resolveIncomingAttachmentParts({
+      accountId,
+      rawParts: incomingUser.parts,
+    });
+    if (!attachmentRes.ok) {
+      return NextResponse.json({ error: attachmentRes.error }, { status: 400 });
+    }
+    const cleanParts: MuseUIMessage["parts"] = [
+      ...cleanTextParts,
+      ...attachmentRes.parts,
+    ];
     if (cleanParts.length === 0) {
       return NextResponse.json({ error: "消息内容不能为空" }, { status: 400 });
     }
@@ -1011,7 +1034,8 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const systemPrompt = buildMuseSystemPrompt({
+    const availableSubtitleAttachmentIds = collectRecentSubtitleAttachmentIds(canonicalMessages);
+    const baseSystemPrompt = buildMuseSystemPrompt({
       memories,
       operationalLessons,
       brainDocs,
@@ -1020,8 +1044,13 @@ export async function POST(request: NextRequest) {
       acquisitionPrefs,
       ...(resolvedSpaceContext ? { spaceContext: resolvedSpaceContext } : {}),
     });
+    const systemPrompt =
+      availableSubtitleAttachmentIds.length > 0
+        ? `${baseSystemPrompt}\n\n【本轮附件】用户上传了字幕文件（见 \`<subtitle_attachment>\`）。若用户要把它挂到片库，先用 queryLibrary / searchTmdb 确认目标影片与季，再调用 \`mountUploadedSubtitle\`（会弹审批卡）。工具返回成功前不得声称已挂载。`
+        : baseSystemPrompt;
 
     const activeTurnWebTainted = hasExternalWebContentInActiveTurn(canonicalMessages);
+    const activeTurnHasUntrustedMedia = hasUntrustedMediaInActiveTurn(canonicalMessages);
     const tools = createMuseTools({
       repo,
       accountId,
@@ -1029,7 +1058,10 @@ export async function POST(request: NextRequest) {
       storageId,
       llmCfg,
       requireApproval: true,
-      initialWebContentTainted: activeTurnWebTainted,
+      initialWebContentTainted: activeTurnWebTainted || activeTurnHasUntrustedMedia,
+      ...(availableSubtitleAttachmentIds.length > 0
+        ? { availableSubtitleAttachmentIds }
+        : {}),
     });
 
     // Working-context slice: strictly post-compaction window capped at `workingWindowCap`
@@ -1074,9 +1106,43 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "当前没有有效的对话上下文" }, { status: 400 });
     }
 
+    const isOwner = true;
+
+    const model = createAgentModel({
+      ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
+      ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
+      ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
+      providerName: "mediary-muse",
+      ssrfPolicy: {
+        blockPrivateAndLoopback: !isOwner,
+        requireHttps: !isOwner,
+      },
+    });
+
+    const modelKey = computeMuseVisionModelKey(llmCfg);
+    const visionUnsupported = await isMuseVisionMarkedUnsupported(repo, accountId, modelKey);
+    const attachmentCtx = await prepareMuseAttachmentContext({
+      messages: validatedMessages,
+      accountId,
+      modelKey,
+      visionUnsupported,
+      observe: (images, userText) =>
+        observeMuseImages({
+          model,
+          modelKey,
+          llmCfg,
+          images,
+          userText,
+          signal: request.signal,
+        }),
+    });
+    if (attachmentCtx.newlyObservedUnsupported) {
+      await markMuseVisionUnsupported(repo, accountId, modelKey);
+    }
+
     // Close `ai@6.0.201` bug where `ignoreIncompleteToolCalls` forgets `approval-requested`
     // and orphaned historical `approval-responded` tool parts.
-    const sanitizedForModel = sanitizePendingToolsForModel(validatedMessages, {
+    const sanitizedForModel = sanitizePendingToolsForModel(attachmentCtx.messages, {
       preserveLastAssistant: isApprovalContinuation || isToolOutputContinuation,
     });
 
@@ -1128,18 +1194,6 @@ export async function POST(request: NextRequest) {
           ]
         : rawModelMessages;
 
-    const isOwner = true;
-
-    const model = createAgentModel({
-      ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
-      ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
-      ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
-      providerName: "mediary-muse",
-      ssrfPolicy: {
-        blockPrivateAndLoopback: !isOwner,
-        requireHttps: !isOwner,
-      },
-    });
     const reasoningProviderOptions = buildReasoningProviderOptions(llmCfg, "high");
 
     const result = streamText({

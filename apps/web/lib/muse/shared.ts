@@ -6,7 +6,8 @@ export type MuseActionType =
   | "acquire_movie"
   | "acquire_series"
   | "replace_source"
-  | "fetch_subtitles";
+  | "fetch_subtitles"
+  | "mount_subtitle";
 
 export type MuseChoiceCardItem = ChannelMediaChoice;
 
@@ -67,13 +68,15 @@ export type MuseApprovalToolName =
   | "acquireMovie"
   | "acquireSeries"
   | "replaceSource"
-  | "fetchSubtitles";
+  | "fetchSubtitles"
+  | "mountUploadedSubtitle";
 
 export const MUSE_APPROVAL_TOOL_NAMES = new Set<string>([
   "acquireMovie",
   "acquireSeries",
   "replaceSource",
   "fetchSubtitles",
+  "mountUploadedSubtitle",
 ]);
 
 export const TOOL_NAME_TO_ACTION: Record<MuseApprovalToolName, MuseActionType> = {
@@ -81,6 +84,7 @@ export const TOOL_NAME_TO_ACTION: Record<MuseApprovalToolName, MuseActionType> =
   acquireSeries: "acquire_series",
   replaceSource: "replace_source",
   fetchSubtitles: "fetch_subtitles",
+  mountUploadedSubtitle: "mount_subtitle",
 };
 
 export interface MuseApprovalInput {
@@ -93,6 +97,8 @@ export interface MuseApprovalInput {
   reason: string;
   seasonNumber?: number | undefined;
   storageId?: string | undefined;
+  attachmentIds?: string[] | undefined;
+  episodeCode?: string | undefined;
 }
 
 export interface MuseConfirmCardInput extends MuseApprovalInput {

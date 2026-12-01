@@ -590,4 +590,35 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("renders file parts as lightweight [图片：filename] and [字幕文件：filename] placeholders without disk reads", () => {
+    const partsJson = JSON.stringify([
+      {
+        type: "file",
+        mediaType: "image/webp",
+        filename: "gundam-poster.webp",
+        url: "/api/muse/attachments/matt_0123456789abcdef01234567",
+      },
+      {
+        type: "file",
+        mediaType: "text/x-ssa",
+        filename: "Gundam00.S01E01.chs.ass",
+        url: "/api/muse/attachments/matt_fedcba9876543210fedcba98",
+      },
+      {
+        type: "text",
+        text: "帮我看看这张海报对应的剧集",
+      },
+    ]);
+
+    const plain = extractPlainTextFromPartsJson(partsJson);
+    expect(plain).toContain("[图片：gundam-poster.webp]");
+    expect(plain).toContain("[字幕文件：Gundam00.S01E01.chs.ass]");
+    expect(plain).toContain("帮我看看这张海报对应的剧集");
+    expect(plain).not.toContain("/api/muse/attachments/");
+
+    const tokens = estimateMuseMessageTokens({ partsJson });
+    expect(tokens).toBeGreaterThan(15);
+    expect(tokens).toBeLessThan(80);
+  });
 });

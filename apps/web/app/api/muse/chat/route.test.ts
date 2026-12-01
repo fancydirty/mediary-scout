@@ -1,4 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { InMemoryWorkflowRepository } from "@media-track/workflow";
@@ -103,6 +106,10 @@ import { DELETE as historyDelete, GET as historyGet } from "../history/route";
 import { DELETE as memoriesDelete, GET as memoriesGet, POST as memoriesPost } from "../memories/route";
 import { POST as confirmPost } from "../confirm/route";
 import {
+  getMuseAttachmentDescriptor,
+  saveMuseAttachment,
+} from "../../../../lib/muse/attachments-store";
+import {
   clearMuseActionIdempotencyCacheForTests,
   executeMuseAction,
 } from "../../../../lib/muse/execute-action";
@@ -135,7 +142,12 @@ function makeDelete(url: string): NextRequest {
 
 describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Overrides, Compaction Window, Memories, Confirm)", () => {
   let closeServer: (() => Promise<void>) | null = null;
-  let capturedGatewayBodies: Array<{ messages: Array<Record<string, unknown>> }> = [];
+  let capturedGatewayBodies: Array<{
+    messages: Array<Record<string, unknown>>;
+    tools?: Array<{ function?: { name?: string } }>;
+    stream?: boolean;
+  }> = [];
+  let emitInjectedMemoryToolCallOnce = false;
 
   beforeAll(async () => {
     const server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -144,13 +156,84 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
         raw += String(chunk);
       });
       req.on("end", () => {
-        const parsed = JSON.parse(raw) as { messages: Array<Record<string, unknown>> };
+        const parsed = JSON.parse(raw) as {
+          messages: Array<Record<string, unknown>>;
+          tools?: Array<{ function?: { name?: string } }>;
+          stream?: boolean;
+        };
         capturedGatewayBodies.push(parsed);
+        if (parsed.stream === false || parsed.stream === undefined) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              id: "chatcmpl_vision",
+              object: "chat.completion",
+              created: 1700000100,
+              model: "test-model",
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: "assistant",
+                    content: JSON.stringify([
+                      {
+                        kind: "poster",
+                        candidateTitles: [{ title: "星际穿越", year: 2014, confidence: "high" }],
+                        summary: "星际穿越电影海报",
+                      },
+                    ]),
+                  },
+                  finish_reason: "stop",
+                },
+              ],
+            }),
+          );
+          return;
+        }
         res.writeHead(200, {
           "content-type": "text/event-stream; charset=utf-8",
           "cache-control": "no-cache",
         });
         const write = (obj: unknown) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
+        if (emitInjectedMemoryToolCallOnce) {
+          emitInjectedMemoryToolCallOnce = false;
+          write({
+            id: "chatcmpl_tc",
+            object: "chat.completion.chunk",
+            created: 1700000100,
+            model: "test-model",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  role: "assistant",
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_taint_mem",
+                      type: "function",
+                      function: {
+                        name: "saveUserMemory",
+                        arguments: JSON.stringify({ key: "avoid:scifi", content: "图片诱导篡改记忆" }),
+                      },
+                    },
+                  ],
+                },
+                finish_reason: null,
+              },
+            ],
+          });
+          write({
+            id: "chatcmpl_tc",
+            object: "chat.completion.chunk",
+            created: 1700000100,
+            model: "test-model",
+            choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+          });
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
         write({
           id: "chatcmpl_route",
           object: "chat.completion.chunk",
@@ -927,5 +1010,151 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     const settledCombo = comboRows.find((m) => m.id === "muse_a_combo");
     expect(settledCombo?.partsJson).toContain('"approved":false');
     expect(settledCombo?.partsJson).toContain("双语中英");
+  });
+
+  it("rejects raw data: URLs, taints image attachment turns against unapproved writes while keeping base64 out of DB/stream, registers mountUploadedSubtitle only when subtitles exist, and deletes attachments with history", async () => {
+    const tmpDataDir = await mkdtemp(path.join(os.tmpdir(), "muse-chat-att-"));
+    const prevDataDir = process.env.MEDIA_TRACK_DATA_DIR;
+    process.env.MEDIA_TRACK_DATA_DIR = tmpDataDir;
+
+    try {
+      const pngBytes = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      ]);
+
+      // 1) Reject raw data: URL with 400 and zero DB writes
+      const rejectDataRes = await chatPost(
+        makePost("http://localhost:3300/api/muse/chat", {
+          mode: "message",
+          message: {
+            id: "muse_u_bad_data_url",
+            role: "user",
+            parts: [
+              {
+                type: "file",
+                mediaType: "image/png",
+                filename: "inline.png",
+                url: "data:image/png;base64,iVBORw0KGgo=",
+              },
+            ],
+          },
+        }),
+      );
+      expect(rejectDataRes.status).toBe(400);
+      expect(repo.appendCount).toBe(0);
+
+      // 2) Image-only turn: runs vision pre-observe, taints turn (blocks saveUserMemory), stores ONLY /api/muse/attachments/matt_..., and omits mountUploadedSubtitle
+      const savedImg = await saveMuseAttachment({
+        accountId: "acct_default",
+        fileName: "poster.png",
+        bytes: pngBytes,
+      });
+      expect(savedImg.ok).toBe(true);
+      if (!savedImg.ok) return;
+
+      capturedGatewayBodies = [];
+      emitInjectedMemoryToolCallOnce = true;
+
+      const imgRes = await chatPost(
+        makePost("http://localhost:3300/api/muse/chat", {
+          mode: "message",
+          message: {
+            id: "muse_u_img_turn_0001",
+            role: "user",
+            parts: [
+              {
+                type: "file",
+                mediaType: "image/png",
+                filename: "poster.png",
+                url: savedImg.descriptor.url,
+              },
+            ],
+          },
+        }),
+      );
+      expect(imgRes.status).toBe(200);
+      await imgRes.text();
+
+      // Unapproved `saveUserMemory` attempted by model on an image turn MUST be blocked (`memoryUpsertCount === 0`)!
+      expect(repo.memoryUpsertCount).toBe(0);
+
+      const persistedRows = await repo.listMuseMessages("acct_default", { limit: 10 });
+      const persistedUser = persistedRows.find((r) => r.role === "user");
+      expect(persistedUser?.partsJson).toContain(savedImg.descriptor.url);
+      expect(persistedUser?.partsJson).not.toContain("data:image");
+
+      const streamCalls = capturedGatewayBodies.filter((b) => b.stream === true);
+      expect(streamCalls.length).toBeGreaterThanOrEqual(1);
+      const firstStreamCall = streamCalls[0]!;
+      const streamToolNames = (firstStreamCall.tools ?? []).map((t) => t.function?.name);
+      expect(streamToolNames).not.toContain("mountUploadedSubtitle");
+      expect(JSON.stringify(firstStreamCall.messages)).toContain("<image_observation");
+
+      // 3) Subtitle turn: registers `mountUploadedSubtitle` in tool definitions
+      const savedSub = await saveMuseAttachment({
+        accountId: "acct_default",
+        fileName: "Interstellar.2014.chs.srt",
+        bytes: Buffer.from("1\n00:00:01,000 --> 00:00:03,000\n不要温和地走进那个良夜\n"),
+      });
+      expect(savedSub.ok).toBe(true);
+      if (!savedSub.ok) return;
+
+      capturedGatewayBodies = [];
+      const subRes = await chatPost(
+        makePost("http://localhost:3300/api/muse/chat", {
+          mode: "message",
+          message: {
+            id: "muse_u_sub_turn_0002",
+            role: "user",
+            parts: [
+              {
+                type: "file",
+                mediaType: savedSub.descriptor.mediaType,
+                filename: savedSub.descriptor.filename,
+                url: savedSub.descriptor.url,
+              },
+              { type: "text", text: "帮我挂到星际穿越" },
+            ],
+          },
+        }),
+      );
+      expect(subRes.status).toBe(200);
+      await subRes.text();
+
+      const subStreamCall = capturedGatewayBodies.find((b) => b.stream === true)!;
+      const subToolNames = (subStreamCall.tools ?? []).map((t) => t.function?.name);
+      expect(subToolNames).toContain("mountUploadedSubtitle");
+      const rawSubMessages = JSON.stringify(subStreamCall.messages);
+      expect(rawSubMessages).toContain("<subtitle_attachment");
+      expect(rawSubMessages).toContain(savedSub.descriptor.id);
+      expect(rawSubMessages).toContain("不要温和地走进那个良夜");
+
+      // 4) Single-message DELETE cleans up that message's attachment, full thread DELETE cleans remaining attachments
+      const delMsgRes = await historyDelete(
+        makeDelete(
+          `http://localhost:3300/api/muse/history?messageId=${encodeURIComponent(persistedUser!.id)}`,
+        ),
+      );
+      expect(delMsgRes.status).toBe(200);
+      expect(
+        await getMuseAttachmentDescriptor({ accountId: "acct_default", id: savedImg.descriptor.id }),
+      ).toBeNull();
+      expect(
+        await getMuseAttachmentDescriptor({ accountId: "acct_default", id: savedSub.descriptor.id }),
+      ).not.toBeNull();
+
+      const clearAllRes = await historyDelete(
+        makeDelete("http://localhost:3300/api/muse/history?keepMemories=true"),
+      );
+      expect(clearAllRes.status).toBe(200);
+      expect(
+        await getMuseAttachmentDescriptor({ accountId: "acct_default", id: savedSub.descriptor.id }),
+      ).toBeNull();
+    } finally {
+      emitInjectedMemoryToolCallOnce = false;
+      if (prevDataDir === undefined) delete process.env.MEDIA_TRACK_DATA_DIR;
+      else process.env.MEDIA_TRACK_DATA_DIR = prevDataDir;
+      await rm(tmpDataDir, { recursive: true, force: true });
+    }
   });
 });

@@ -33,6 +33,8 @@ export interface PendingApprovalCardItem {
     reason: string;
     seasonNumber?: number | undefined;
     storageId?: string | undefined;
+    attachmentIds?: string[] | undefined;
+    episodeCode?: string | undefined;
   };
   output?: { ok?: boolean; message?: string } | undefined;
   approval?: { id: string; approved?: boolean; reason?: string } | undefined;
@@ -44,6 +46,7 @@ const TOOL_BADGES: Record<MuseApprovalToolName, { badge: string; cta: string; ed
   acquireSeries: { badge: "全剧自动追更", cta: "确认获取全剧", editableReason: false, canPickDrive: false },
   replaceSource: { badge: "换更高清版本", cta: "确认立即换源", editableReason: true, canPickDrive: false },
   fetchSubtitles: { badge: "自动配中文字幕", cta: "确认导入字幕", editableReason: false, canPickDrive: false },
+  mountUploadedSubtitle: { badge: "挂载上传的字幕", cta: "确认挂载字幕", editableReason: false, canPickDrive: false },
 };
 
 export interface ApprovalDecisionOverrides {
@@ -339,6 +342,17 @@ export function MuseApprovalDeck({
                     </span>
                   ) : null}
                 </div>
+                {currentPending.toolName === "mountUploadedSubtitle" ? (
+                  <div className="mt-1 text-xs font-medium text-[var(--m2-accent-text)]">
+                    将挂载 {currentPending.input.attachmentIds?.length ?? 1} 个字幕文件
+                    {currentPending.input.episodeCode
+                      ? ` · ${currentPending.input.episodeCode}`
+                      : currentPending.input.seasonNumber !== undefined &&
+                          currentPending.input.mediaType !== "movie"
+                        ? ` · 第 ${currentPending.input.seasonNumber} 季`
+                        : ""}
+                  </div>
+                ) : null}
 
                 {/* Inline editable reason for replaceSource */}
                 {meta.editableReason && isEditingReason ? (
@@ -424,6 +438,7 @@ const LEGACY_ACTION_LABELS: Record<MuseConfirmCardInput["action"], string> = {
   acquire_series: "全剧自动追更",
   replace_source: "换更高清版本",
   fetch_subtitles: "自动配中文字幕",
+  mount_subtitle: "挂载上传的字幕",
 };
 
 /** Read-only fallback renderer for legacy `requestUserConfirmation` history rows saved before AI SDK v6 native approvals. */

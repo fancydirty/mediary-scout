@@ -58,6 +58,7 @@ import {
   type MuseUIMessage,
 } from "../../lib/muse/shared";
 import { isDemoModeClient } from "../../lib/demo-mode";
+import { MUSE_ATTACHMENT_URL_RE } from "../../lib/muse/attachments-shared";
 import { mergeMuseHistoryMessages } from "../../lib/muse/live-history-merge";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { Button } from "../ui/button";
@@ -73,6 +74,12 @@ import {
   MuseCompanionInspector,
   type CompanionInspectorTab,
 } from "./muse-companion-inspector";
+import {
+  MuseAttachmentTray,
+  extractClipboardImageFiles,
+  useMuseComposerAttachments,
+} from "./muse-composer-attachments";
+import { MuseMessageAttachments } from "./muse-message-attachments";
 
 const TOOL_LABELS: Record<string, { running: string; done: string }> = {
   queryLibrary: { running: "正在查看你的片库与观看记录…", done: "查看片库与观看记录" },
@@ -91,6 +98,7 @@ const TOOL_LABELS: Record<string, { running: string; done: string }> = {
   acquireSeries: { running: "正在准备全剧追更确认…", done: "处理全剧追更" },
   replaceSource: { running: "正在准备换源确认…", done: "处理换源请求" },
   fetchSubtitles: { running: "正在准备配字幕确认…", done: "处理字幕导入" },
+  mountUploadedSubtitle: { running: "正在准备字幕挂载确认…", done: "处理字幕挂载" },
 };
 
 const ONBOARDING_PROMPTS = [
@@ -232,6 +240,17 @@ export function MuseChatClient({
 
   const autoAskedRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const composerAttachments = useMuseComposerAttachments({
+    isDemo,
+    onToast: showToast,
+  });
+  const readyAttachmentCount = useMemo(
+    () => composerAttachments.items.filter((it) => it.status === "ready").length,
+    [composerAttachments.items],
+  );
   const seenAssistantIdsRef = useRef<Set<string>>(
     new Set(initialHistory.messages.filter((m) => m.role === "assistant").map((m) => m.id)),
   );
@@ -568,10 +587,34 @@ export function MuseChatClient({
 
   const submitText = useCallback(
     (text: string) => {
+      if (isBusy) return;
+      if (composerAttachments.hasUploading) {
+        showToast("附件上传中…");
+        return;
+      }
       const clean = text.trim();
-      if (!clean || isBusy) return;
+      const files = composerAttachments.takeReadyParts();
+      if (!clean && files.length === 0) return;
       clearError();
       setInput("");
+      statusRef.current = "submitted";
+      if (clean && files.length > 0) {
+        void sendMessage({ text: clean, files });
+      } else if (files.length > 0) {
+        void sendMessage({ files });
+      } else {
+        void sendMessage({ text: clean });
+      }
+      void scrollToBottom();
+    },
+    [clearError, composerAttachments, isBusy, scrollToBottom, sendMessage, showToast],
+  );
+
+  const submitDirectPrompt = useCallback(
+    (prompt: string) => {
+      const clean = prompt.trim();
+      if (!clean || isBusy) return;
+      clearError();
       statusRef.current = "submitted";
       void sendMessage({ text: clean });
       void scrollToBottom();
@@ -709,6 +752,24 @@ export function MuseChatClient({
       return { tone: "accent" as const, label: "正在组织回复…" };
     }
     if (isBusy) {
+      if (status === "submitted") {
+        const lastUser = [...messages].reverse().find((m) => m.role === "user");
+        const hasImageInLastUser = Boolean(
+          lastUser?.parts.some((p) => {
+            const rec = p as { type?: unknown; mediaType?: unknown; url?: unknown };
+            return (
+              rec.type === "file" &&
+              typeof rec.url === "string" &&
+              MUSE_ATTACHMENT_URL_RE.test(rec.url) &&
+              typeof rec.mediaType === "string" &&
+              rec.mediaType.toLowerCase().startsWith("image/")
+            );
+          }),
+        );
+        if (hasImageInLastUser) {
+          return { tone: "accent" as const, label: "正在识别图片…" };
+        }
+      }
       return { tone: "accent" as const, label: "正在思考…" };
     }
     if (lastMsg?.role === "assistant") {
@@ -740,7 +801,7 @@ export function MuseChatClient({
       tone: "ok" as const,
       label: compactedCount > 0 ? `在线 · 已整理 ${compactedCount} 条更早对话` : "在线 · 随时可聊",
     };
-  }, [activeQueueCount, compactedCount, isBusy, messages]);
+  }, [activeQueueCount, compactedCount, isBusy, messages, status]);
 
   const hasUnfinishedApprovalOnLastAssistant = useMemo(() => {
     const last = messages[messages.length - 1];
@@ -928,7 +989,7 @@ export function MuseChatClient({
                         key={prompt}
                         type="button"
                         disabled={isBusy}
-                        onClick={() => submitText(prompt)}
+                        onClick={() => submitDirectPrompt(prompt)}
                         className="cursor-pointer rounded-full bg-[var(--m2-paper-2)] px-3.5 py-2 text-left text-xs text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)] disabled:opacity-50"
                       >
                         {prompt}
@@ -1002,7 +1063,7 @@ export function MuseChatClient({
                       void sendMessage();
                     }}
                     onRequestFromChoice={(choice) => {
-                      submitText(
+                      submitDirectPrompt(
                         `帮我把《${choice.title}》（${choice.year}，${
                           choice.mediaType === "movie" ? "电影" : "剧集"
                         }）加入获取队列，先给我发确认卡`,
@@ -1107,55 +1168,137 @@ export function MuseChatClient({
               e.preventDefault();
               submitText(input);
             }}
-            className="relative z-10 flex items-end gap-2 rounded-[28px] bg-[var(--m2-paper-2)]/90 px-2.5 py-2 shadow-[0_10px_36px_rgba(0,0,0,0.34)] backdrop-blur-2xl transition-[box-shadow,background-color] duration-150 focus-within:bg-[var(--m2-paper-2)] focus-within:ring-1 focus-within:ring-[var(--m2-rule-strong)]"
+            onDragEnter={(e) => {
+              const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
+              if (!hasFiles) return;
+              e.preventDefault();
+              dragDepthRef.current += 1;
+              setIsDraggingFiles(true);
+            }}
+            onDragOver={(e) => {
+              const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
+              if (!hasFiles) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "copy";
+            }}
+            onDragLeave={(e) => {
+              const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
+              if (!hasFiles) return;
+              e.preventDefault();
+              dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+              if (dragDepthRef.current === 0) {
+                setIsDraggingFiles(false);
+              }
+            }}
+            onDrop={(e) => {
+              const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
+              if (!hasFiles) return;
+              e.preventDefault();
+              dragDepthRef.current = 0;
+              setIsDraggingFiles(false);
+              const dropped = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+              if (dropped.length > 0) {
+                composerAttachments.addFiles(dropped);
+              }
+            }}
+            className={`relative z-10 flex flex-col gap-1.5 rounded-[28px] bg-[var(--m2-paper-2)]/90 px-2.5 py-2 shadow-[0_10px_36px_rgba(0,0,0,0.34)] backdrop-blur-2xl transition-[box-shadow,background-color] duration-150 ${
+              isDraggingFiles
+                ? "bg-[var(--m2-paper-2)] ring-2 ring-[var(--m2-accent)]"
+                : "focus-within:bg-[var(--m2-paper-2)] focus-within:ring-1 focus-within:ring-[var(--m2-rule-strong)]"
+            }`}
           >
-            <button
-              type="button"
-              aria-label="打开影伴档案与记忆"
-              title="影伴档案与观影记忆"
-              onClick={() => openInspectorTo("brain")}
-              className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
-            >
-              <Plus size={17} aria-hidden="true" />
-            </button>
+            {isDraggingFiles ? (
+              <div className="px-2 pt-0.5 text-xs font-medium text-[var(--m2-accent-text)]">
+                松开即可添加图片或字幕
+              </div>
+            ) : null}
 
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                // Critical Chinese/CJK IME composition guard: Enter while selecting Hanzi must NOT submit!
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  submitText(input);
-                }
-              }}
-              placeholder="发消息给影伴…"
-              aria-label="发消息给影伴"
-              className="m2-no-outline max-h-[168px] min-h-[34px] flex-1 resize-none border-0 bg-transparent py-1.5 text-[15px] leading-[22px] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
+            <MuseAttachmentTray
+              items={composerAttachments.items}
+              onRemove={composerAttachments.remove}
             />
 
-            {isBusy ? (
+            {composerAttachments.hasUploading ? (
+              <div className="px-2 text-[11px] text-[var(--m2-ink-3)]">附件上传中…</div>
+            ) : null}
+
+            <div className="flex w-full items-end gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept="image/jpeg,image/png,image/webp,.srt,.ass,.ssa,.vtt"
+                tabIndex={-1}
+                aria-hidden="true"
+                className="sr-only"
+                onChange={(e) => {
+                  const selected = e.target.files ? Array.from(e.target.files) : [];
+                  e.target.value = "";
+                  if (selected.length > 0) {
+                    composerAttachments.addFiles(selected);
+                  }
+                }}
+              />
+
               <button
                 type="button"
-                onClick={() => void stop()}
-                aria-label="停止生成"
-                className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-3)] text-[var(--m2-ink)] transition-colors hover:bg-[var(--m2-paper-active)]"
+                aria-label="添加图片或字幕文件"
+                title="添加图片或字幕文件"
+                onClick={() => fileInputRef.current?.click()}
+                className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
               >
-                <Square size={12} fill="currentColor" aria-hidden="true" />
+                <Plus size={17} aria-hidden="true" />
               </button>
-            ) : (
-              <button
-                type="submit"
-                disabled={!input.trim()}
-                aria-label="发送消息"
-                className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] transition-colors duration-150 hover:bg-[var(--m2-cta-hover)] active:bg-[var(--m2-cta-active)] disabled:cursor-not-allowed disabled:border disabled:border-[var(--m2-rule)] disabled:bg-[var(--m2-paper-3)] disabled:text-[var(--m2-ink-2)] disabled:opacity-100"
-              >
-                <ArrowUp size={16} strokeWidth={2.2} aria-hidden="true" />
-              </button>
-            )}
+
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onPaste={(e) => {
+                  const pastedImages = extractClipboardImageFiles(e.clipboardData);
+                  if (pastedImages.length > 0) {
+                    e.preventDefault();
+                    composerAttachments.addFiles(pastedImages);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  // Critical Chinese/CJK IME composition guard: Enter while selecting Hanzi must NOT submit!
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    submitText(input);
+                  }
+                }}
+                placeholder="发消息给影伴…"
+                aria-label="发消息给影伴"
+                className="m2-no-outline max-h-[168px] min-h-[34px] flex-1 resize-none border-0 bg-transparent py-1.5 text-[15px] leading-[22px] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
+              />
+
+              {isBusy ? (
+                <button
+                  type="button"
+                  onClick={() => void stop()}
+                  aria-label="停止生成"
+                  className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-3)] text-[var(--m2-ink)] transition-colors hover:bg-[var(--m2-paper-active)]"
+                >
+                  <Square size={12} fill="currentColor" aria-hidden="true" />
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={
+                    (!input.trim() && readyAttachmentCount === 0) ||
+                    composerAttachments.hasUploading
+                  }
+                  title={composerAttachments.hasUploading ? "附件上传中…" : "发送消息"}
+                  aria-label="发送消息"
+                  className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] transition-colors duration-150 hover:bg-[var(--m2-cta-hover)] active:bg-[var(--m2-cta-active)] disabled:cursor-not-allowed disabled:border disabled:border-[var(--m2-rule)] disabled:bg-[var(--m2-paper-3)] disabled:text-[var(--m2-ink-2)] disabled:opacity-100"
+                >
+                  <ArrowUp size={16} strokeWidth={2.2} aria-hidden="true" />
+                </button>
+              )}
+            </div>
           </form>
         </div>
       </div>
@@ -1177,7 +1320,7 @@ export function MuseChatClient({
         busy={isBusy}
         onMemoriesChange={setMemories}
         onBrainDocsChange={setBrainDocs}
-        onSubmitPrompt={submitText}
+        onSubmitPrompt={submitDirectPrompt}
         onOpenMedia={openMediaSheet}
         onToast={showToast}
       />
@@ -1279,13 +1422,16 @@ export function MuseMessageBubble({
       .map((p) => p.text)
       .join("\n");
     return (
-      <div className="group/msg flex max-w-[min(85%,520px)] flex-col items-end gap-1 self-end">
+      <div className="group/msg flex max-w-[min(85%,520px)] flex-col items-end gap-1.5 self-end">
         {channelBadge ? (
           <span className="px-2 text-[11px] text-[var(--m2-ink-3)]">{channelBadge}</span>
         ) : null}
-        <div className="rounded-[22px] rounded-br-[6px] bg-[var(--m2-accent)] px-[15px] py-[11px] text-[15px] leading-[1.52] font-medium whitespace-pre-wrap text-[var(--m2-accent-ink)] shadow-[0_6px_20px_-10px_rgba(0,0,0,0.45)]">
-          {text}
-        </div>
+        <MuseMessageAttachments parts={message.parts} />
+        {text.trim().length > 0 ? (
+          <div className="rounded-[22px] rounded-br-[6px] bg-[var(--m2-accent)] px-[15px] py-[11px] text-[15px] leading-[1.52] font-medium whitespace-pre-wrap text-[var(--m2-accent-ink)] shadow-[0_6px_20px_-10px_rgba(0,0,0,0.45)]">
+            {text}
+          </div>
+        ) : null}
         <div className="flex items-center gap-1 pr-1 opacity-75 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/msg:opacity-100 focus-within:opacity-100">
           <button
             type="button"

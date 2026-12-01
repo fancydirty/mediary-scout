@@ -1,6 +1,11 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
+import { extractMuseAttachmentIdsFromPartsJson } from "../../../../lib/muse/attachments-shared";
+import {
+  deleteAllMuseAttachments,
+  deleteMuseAttachment,
+} from "../../../../lib/muse/attachments-store";
 import {
   loadMuseHistoryData,
   type MuseAttentionItem,
@@ -66,10 +71,41 @@ export async function DELETE(request: NextRequest) {
     if (!repo.deleteMuseMessage) {
       return NextResponse.json({ error: "当前存储不支持单条删除" }, { status: 501 });
     }
-    await repo.deleteMuseMessage(accountId, messageId);
     const scopedAlias = canonicalizeClientMuseUserMessageId(accountId, messageId);
+    const attachmentIdsToClean = new Set<string>();
+    try {
+      const candidateIds = scopedAlias !== messageId ? [messageId, scopedAlias] : [messageId];
+      for (const targetId of candidateIds) {
+        const rec = repo.getMuseMessageById
+          ? await repo.getMuseMessageById(accountId, targetId)
+          : (await repo.listMuseMessages?.(accountId, { limit: 400 }))?.find((m) => m.id === targetId) ?? null;
+        if (rec?.partsJson) {
+          for (const attId of extractMuseAttachmentIdsFromPartsJson(rec.partsJson)) {
+            attachmentIdsToClean.add(attId);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn(
+        `[muse] failed to inspect attachments before message delete (${messageId}): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+
+    await repo.deleteMuseMessage(accountId, messageId);
     if (scopedAlias !== messageId) {
       await repo.deleteMuseMessage(accountId, scopedAlias);
+    }
+
+    for (const attId of attachmentIdsToClean) {
+      await deleteMuseAttachment({ accountId, id: attId }).catch((err) => {
+        console.warn(
+          `[muse] failed to delete attachment ${attId} for deleted message ${messageId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      });
     }
     return NextResponse.json({ ok: true, deletedId: messageId });
   }
@@ -83,6 +119,13 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: "当前存储不支持清空偏好记忆" }, { status: 501 });
   }
   await repo.clearMuseMessages(accountId);
+  await deleteAllMuseAttachments({ accountId }).catch((err) => {
+    console.warn(
+      `[muse] failed to delete attachments during full history clear for ${accountId}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  });
   if (!keepMemories && repo.listUserMemories && repo.deleteUserMemory) {
     const mems = await repo.listUserMemories(accountId);
     for (const mem of mems) {

@@ -911,4 +911,121 @@ describe("Muse Tools Security & Loop Closure (🔴 #3 askUserChoice, 🔴 #4 web
     // 7. fetchSubtitles tool description instructs writing subtitle/language requirements into reason
     expect(tools.fetchSubtitles.description).toContain("把用户的语言/字幕要求写进 reason，系统会据此挑选字幕包");
   });
+
+  it("webSearchMedia passes timeoutMs=30_000 and maps duck-typed WebSearchUnavailableError kinds to honest Chinese notes", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const accountId = "acct_search_note";
+    const scope = { accountId, connectedStorageId: null };
+    const capturedTimeouts: Array<number | undefined> = [];
+    let errorToThrow: unknown = null;
+
+    const tools = createMuseTools({
+      repo,
+      accountId,
+      scope,
+      llmCfg: { baseURL: "https://api.example.com/v1", apiKey: "sk-1" },
+      searchWeb: (async (_q, opts) => {
+        capturedTimeouts.push(opts?.timeoutMs);
+        if (errorToThrow) throw errorToThrow;
+        return [];
+      }) as typeof import("@media-track/workflow").webSearch,
+    });
+
+    expect(tools.webSearchMedia.description).toContain("不要告诉用户『系统没有接入搜索』");
+
+    // 1. timeout -> upstream_timeout
+    errorToThrow = Object.assign(new Error("timed out"), {
+      name: "WebSearchUnavailableError",
+      kind: "timeout",
+    });
+    const timeoutRes = (await tools.webSearchMedia.execute!(
+      { query: "机动战士高达00" },
+      dummyToolCallOpts,
+    )) as { hits: unknown[]; status?: string; note?: string };
+    expect(capturedTimeouts[0]).toBe(30_000);
+    expect(timeoutRes.status).toBe("upstream_timeout");
+    expect(timeoutRes.note).toContain("无需声称系统未接入搜索");
+
+    // 2. network / http_transient -> upstream_unreachable
+    errorToThrow = Object.assign(new Error("ECONNRESET"), {
+      name: "WebSearchUnavailableError",
+      kind: "network",
+    });
+    const netRes = (await tools.webSearchMedia.execute!(
+      { query: "机动战士高达00" },
+      dummyToolCallOpts,
+    )) as { hits: unknown[]; status?: string; note?: string };
+    expect(netRes.status).toBe("upstream_unreachable");
+    expect(netRes.note).toContain("不要对用户说系统没有接入搜索");
+
+    errorToThrow = Object.assign(new Error("502 Bad Gateway"), {
+      name: "WebSearchUnavailableError",
+      kind: "http_transient",
+    });
+    const httpTransientRes = (await tools.webSearchMedia.execute!(
+      { query: "机动战士高达00" },
+      dummyToolCallOpts,
+    )) as { hits: unknown[]; status?: string; note?: string };
+    expect(httpTransientRes.status).toBe("upstream_unreachable");
+
+    // 3. Plain Error / other kind -> upstream_error
+    errorToThrow = new Error("unexpected parse failure");
+    const genericRes = (await tools.webSearchMedia.execute!(
+      { query: "机动战士高达00" },
+      dummyToolCallOpts,
+    )) as { hits: unknown[]; status?: string; note?: string };
+    expect(genericRes.status).toBe("upstream_error");
+    expect(genericRes.note).toContain("不要对用户说系统没有接入搜索");
+  });
+
+  it("registers mountUploadedSubtitle ONLY when availableSubtitleAttachmentIds is non-empty on Web, never on channels, and blocks non-whitelisted IDs", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const accountId = "acct_mount_tool";
+    const scope = { accountId, connectedStorageId: null };
+    const allowedId = "matt_0123456789abcdef01234567";
+    const forgedId = "matt_fedcba9876543210fedcba98";
+
+    const toolsWithoutSub = createMuseTools({
+      repo,
+      accountId,
+      scope,
+      llmCfg: {},
+    });
+    expect("mountUploadedSubtitle" in toolsWithoutSub).toBe(false);
+
+    const channelTools = createMuseTools({
+      repo,
+      accountId,
+      scope,
+      llmCfg: {},
+      availableSubtitleAttachmentIds: [allowedId],
+      onInterceptMutatingAction: async () => ({ confirmId: "c1", message: "staged" }),
+    });
+    expect("mountUploadedSubtitle" in channelTools).toBe(false);
+
+    const webToolsWithSub = createMuseTools({
+      repo,
+      accountId,
+      scope,
+      llmCfg: {},
+      availableSubtitleAttachmentIds: [allowedId],
+    });
+    expect("mountUploadedSubtitle" in webToolsWithSub).toBe(true);
+    const mountTool = (webToolsWithSub as { mountUploadedSubtitle: { execute?: (inp: unknown, opts: unknown) => Promise<unknown> } }).mountUploadedSubtitle;
+    const blocked = (await mountTool.execute!(
+      {
+        tmdbId: 1425,
+        mediaType: "anime",
+        title: "机动战士高达00",
+        reason: "挂载字幕",
+        attachmentIds: [forgedId],
+      },
+      dummyToolCallOpts,
+    )) as { ok: boolean; status: string; message: string };
+    expect(blocked).toMatchObject({
+      ok: false,
+      status: "invalid_attachment",
+      message: "只能挂载你最近上传的字幕文件",
+    });
+  });
 });
