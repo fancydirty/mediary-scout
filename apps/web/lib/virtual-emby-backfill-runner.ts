@@ -14,10 +14,21 @@
 import { randomUUID } from "node:crypto";
 import {
   backfillVirtualEmbyCopies,
+  createAgentModel,
+  llmConfigError,
+  type PlaybackIndexDirectoryMapper,
+  type VirtualEmbyBackfillFailure,
   type VirtualEmbyBackfillProgress,
+  type VirtualEmbyBackfillScope,
   type WorkflowRepository,
 } from "@media-track/workflow";
-import { createScanExecutorForStorage, getWorkflowRepository } from "./workflow-runtime";
+import {
+  createScanExecutorForStorage,
+  getAccountScopedSettings,
+  getWorkflowRepository,
+  resolveAgentModelConfig,
+} from "./workflow-runtime";
+import { getVirtualEmbyCatalogCache } from "./virtual-emby-proxy";
 
 const BACKFILL_STATUS_SETTING_KEY = "virtual_emby_backfill_status";
 const STALE_RUNNING_MS = 2 * 60 * 1000;
@@ -51,6 +62,7 @@ const IDLE_SNAPSHOT: VirtualEmbyBackfillJobSnapshot = {
   skippedEmptySeasons: 0,
   failedSeasons: 0,
   errors: [],
+  failures: [],
   startedAt: null,
   updatedAt: null,
   finishedAt: null,
@@ -89,7 +101,7 @@ function getActiveAborts(): Set<AbortController> {
 }
 
 function cloneSnapshot(s: VirtualEmbyBackfillJobSnapshot): VirtualEmbyBackfillJobSnapshot {
-  return { ...s, errors: [...s.errors] };
+  return { ...s, errors: [...s.errors], failures: [...(s.failures ?? [])] };
 }
 
 function isNonNegSafeInt(v: unknown): v is number {
@@ -145,9 +157,14 @@ function parsePersistedSnapshot(raw: string | null): VirtualEmbyBackfillJobSnaps
     return null;
   }
   const rawErrors = obj["errors"];
-  if (!Array.isArray(rawErrors) || !rawErrors.every((e) => typeof e === "string")) {
-    return null;
-  }
+  if (!Array.isArray(rawErrors) || !rawErrors.every((e) => typeof e === "string")) return null;
+  const rawFailures = obj["failures"];
+  const failureCodes = new Set(["auth_expired", "directory_missing", "naming_needs_model", "mapper_limit", "mapper_failed", "list_failed", "cancelled"]);
+  const failures = Array.isArray(rawFailures) && rawFailures.every((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+    const item = entry as Record<string, unknown>;
+    return typeof item.title === "string" && (item.seasonNumber === null || isNonNegSafeInt(item.seasonNumber)) && typeof item.driveLabel === "string" && typeof item.reasonCode === "string" && failureCodes.has(item.reasonCode) && typeof item.reason === "string";
+  }) ? rawFailures.slice(0, 50) as VirtualEmbyBackfillFailure[] : [];
   return {
     status: status as VirtualEmbyBackfillJobSnapshot["status"],
     leaseId,
@@ -158,6 +175,7 @@ function parsePersistedSnapshot(raw: string | null): VirtualEmbyBackfillJobSnaps
     skippedEmptySeasons: obj["skippedEmptySeasons"],
     failedSeasons: obj["failedSeasons"],
     errors: [...rawErrors],
+    failures,
     startedAt: obj["startedAt"],
     updatedAt: obj["updatedAt"],
     finishedAt: obj["finishedAt"],
@@ -233,6 +251,7 @@ export async function getVirtualEmbyBackfillStatus(
 export async function startVirtualEmbyBackfill(
   accountId: string,
   options?: {
+    scope?: VirtualEmbyBackfillScope;
     /** Optional lifecycle hook (e.g. Next.js `after()`) to register the background task
      *  with the server runtime so request teardown does not recycle the worker mid-scan. */
     schedule?: (task: Promise<void>) => void;
@@ -381,7 +400,17 @@ export async function startVirtualEmbyBackfill(
   }
 
   let lastPersistedMs = nowMs;
+  let mapper: PlaybackIndexDirectoryMapper | null = null;
+  try {
+    const config = await resolveAgentModelConfig(getAccountScopedSettings(accountId));
+    if (llmConfigError(config) === null && process.env.MEDIA_TRACK_AGENT_ADAPTER === "vercel-ai") {
+      const { createLlmPlaybackIndexMapper } = await import("@media-track/workflow");
+      mapper = createLlmPlaybackIndexMapper(createAgentModel(config));
+    }
+  } catch { mapper = null; }
   const runTask: Promise<void> = backfillVirtualEmbyCopies({
+    ...(options?.scope ? { scope: options.scope } : {}),
+    mapper,
     repository,
     accountId,
     createExecutor: createScanExecutorForStorage,
@@ -396,6 +425,7 @@ export async function startVirtualEmbyBackfill(
         ...p,
         updatedAt: new Date(tickMs).toISOString(),
         errors: [...p.errors],
+        failures: [...(p.failures ?? [])],
       };
       jobs.set(accountId, updated);
       if (tickMs - lastPersistedMs >= PROGRESS_PERSIST_INTERVAL_MS) {
@@ -406,6 +436,9 @@ export async function startVirtualEmbyBackfill(
   })
     .then(async (result) => {
       stopHeartbeat();
+      if (result.indexedEpisodes > 0) {
+        getVirtualEmbyCatalogCache().invalidate(accountId);
+      }
       if (leaseLost) return;
       const finishedAt = new Date().toISOString();
       const finalSnapshot: VirtualEmbyBackfillJobSnapshot = {
@@ -418,6 +451,7 @@ export async function startVirtualEmbyBackfill(
         skippedEmptySeasons: result.skippedEmptySeasons,
         failedSeasons: result.failedSeasons,
         errors: [...result.errors],
+        failures: [...(result.failures ?? [])],
         startedAt,
         updatedAt: finishedAt,
         finishedAt,

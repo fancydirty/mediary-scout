@@ -345,7 +345,11 @@ describe("TaskSandbox — replace", () => {
     await rejectE24();
     const snap = (await sandbox.searchResources("Show")).snapshot!;
     await sandbox.transferCandidate({ snapshotId: snap.id, candidateId: "cand_new13" });
-    await expect(sandbox.markObtained({ codes: ["S01E13"] })).resolves.toEqual({ confirmed: ["S01E13"] });
+    await expect(sandbox.markObtained({ codes: ["S01E13"] })).resolves.toMatchObject({
+      confirmed: ["S01E13"],
+      bound: [],
+      unbound: ["S01E13"],
+    });
   });
 
   it("an episode marked before it was rejected does not meet coverage (nor block a transfer) until it is reported replaced", async () => {
@@ -415,7 +419,11 @@ describe("TaskSandbox — replace", () => {
 
   it("a normal (non-replace) run marks and meets coverage without any transfer", async () => {
     const sandbox = new TaskSandbox({ provider: new FakeResourceProviderV2(), need: ["S01E13"] });
-    await expect(sandbox.markObtained({ codes: ["S01E13"] })).resolves.toEqual({ confirmed: ["S01E13"] });
+    await expect(sandbox.markObtained({ codes: ["S01E13"] })).resolves.toMatchObject({
+      confirmed: ["S01E13"],
+      bound: [],
+      unbound: ["S01E13"],
+    });
     expect(sandbox.isCoverageMet()).toBe(true);
   });
 
@@ -870,7 +878,11 @@ describe("TaskSandbox — replace: a failed attempt that still landed files", ()
     expect(out.attempt.status).toBe("failed");
     expect(out.attempt.materializedFileIds.length).toBeGreaterThan(0);
     await sandbox.moveToSeason({ moves: [{ season: 1, fileIds: out.attempt.materializedFileIds }] });
-    await expect(sandbox.markObtained({ codes: ["S01E13"] })).resolves.toEqual({ confirmed: ["S01E13"] });
+    await expect(sandbox.markObtained({ codes: ["S01E13"] })).resolves.toMatchObject({
+      confirmed: ["S01E13"],
+      bound: [],
+      unbound: ["S01E13"],
+    });
     await sandbox.reportReplacement({
       results: [{ episode: "S01E13", outcome: "replaced", candidateId: "cand_new13", fileIds: out.attempt.materializedFileIds, note: "x" }],
     });

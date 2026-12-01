@@ -145,8 +145,9 @@ describe("raw snapshot pre-warming", () => {
     const snap = sandbox.viewResourceSnapshot();
 
     expect(snap.candidateCount).toBe(150);
-    // 文档应截断并提示
-    expect(snap.document).toMatch(/还有.*条|还有 30 条|截断|更多/);
+    // 文档应截断并提示分页参数，不再误导去搜繁体/英文
+    expect(snap.document).toContain("… 还有 30 条未显示（共 150 条）。按原始顺序分页通读：viewResourceSnapshot({ offset: 0 })，每页 120 条。");
+    expect(snap.document).not.toContain("繁体");
     // 实际文档中的候选数应 <= 120
     const lines = snap.document.split("\n").filter(line => line.match(/\[c\d+\]/));
     expect(lines.length).toBeLessThanOrEqual(120);

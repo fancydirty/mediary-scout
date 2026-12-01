@@ -1,14 +1,22 @@
 import { headers } from "next/headers";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
+  DRIVE_ORDER_SETTING_KEY,
   PLAYBACK_TICKS_PER_SECOND,
   createVirtualEmbyPlaybackToken,
+  buildEmbyItemId,
+  encodeDriveSubtitleId,
   ensureVirtualEmbyToken,
+  isDirectRedirectProvider,
   isMeaningfulResumePosition,
   isVirtualEmbyEnabled,
+  countUnindexedVirtualEmbySeasons,
+  parseSubtitleMetadata,
   normalizeSubtitleScopeKey,
   parseSubtitleDefaultsMap,
+  sortDrivesByOrder,
   subtitleDefaultsSettingKey,
+  type EpisodeCopy,
   type LocalSubtitle,
   type MediaType,
 } from "@media-track/workflow";
@@ -35,10 +43,12 @@ export interface MediaSheetSubtitle {
   id: string;
   displayTitle: string;
   language: string;
-  ext: string;
+  ext: LocalSubtitle["ext"];
   seasonNumber: number;
   episodeCode: string;
   isDefault: boolean;
+  source: "local" | "drive";
+  deletable: boolean;
 }
 
 export interface MediaSheetResponse {
@@ -48,6 +58,8 @@ export interface MediaSheetResponse {
   subtitles: MediaSheetSubtitle[];
   progressByEpisode: Record<string, EpisodePlaybackInfo>;
   isDemo: boolean;
+  virtualEmbyEnabled: boolean;
+  playbackIndex: { obtainedEpisodes: number; indexedEpisodes: number; unindexedEpisodes: number; repairable: boolean };
 }
 
 export async function GET(
@@ -84,8 +96,10 @@ export async function GET(
 
   const repo = getWorkflowRepository();
   const playbackTokens: Record<string, string> = {};
+  const hasAuthenticatedAccount = Boolean(accountId && accountId !== "acct_unauthenticated");
+  const virtualEmbyEnabled = !demo && hasAuthenticatedAccount && (await isVirtualEmbyEnabled(repo));
 
-  if (!demo && accountId && accountId !== "acct_unauthenticated" && (await isVirtualEmbyEnabled(repo))) {
+  if (virtualEmbyEnabled && accountId) {
     const masterToken = await ensureVirtualEmbyToken(repo, accountId);
     const mint = (itemId?: string) => {
       if (!itemId || playbackTokens[itemId]) return;
@@ -146,7 +160,212 @@ export async function GET(
         )
       : {};
 
-  const formattedSubtitles = formatSheetSubtitles(subtitles, savedDefaults);
+  let episodeCopies: EpisodeCopy[] = [];
+  const selectedCopyByCode = new Map<string, EpisodeCopy>();
+  if (hasAuthenticatedAccount && accountId && (repo.listEpisodeCopiesForSeasons || repo.listEpisodeCopies)) {
+    const [trackedStates, storages, driveOrderRaw] = await Promise.all([
+      typeof repo.listTrackedSeasonStates === "function"
+        ? repo.listTrackedSeasonStates({
+            accountId,
+            connectedStorageId: workspace.connectedStorageId ?? null,
+          })
+        : Promise.resolve([]),
+      typeof repo.listConnectedStorages === "function"
+        ? repo.listConnectedStorages(accountId)
+        : Promise.resolve([]),
+      typeof repo.getAccountSetting === "function"
+        ? repo.getAccountSetting(accountId, DRIVE_ORDER_SETTING_KEY)
+        : Promise.resolve(null),
+    ]);
+
+    const seasonIdSet = new Set<string>();
+    for (const st of trackedStates) {
+      if (st.title.tmdbId !== tmdbId) continue;
+      if (view.kind === "movie" ? st.title.type !== "movie" : st.title.type === "movie") continue;
+      seasonIdSet.add(st.season.id);
+    }
+    if (view.kind === "tv") {
+      for (const s of view.seasons) {
+        if (s.trackedSeasonId) seasonIdSet.add(s.trackedSeasonId);
+      }
+    }
+    const seasonIds = [...seasonIdSet];
+    if (seasonIds.length > 0) {
+      episodeCopies = repo.listEpisodeCopiesForSeasons
+        ? await repo.listEpisodeCopiesForSeasons(seasonIds)
+        : (await Promise.all(seasonIds.map((id) => repo.listEpisodeCopies!(id)))).flat();
+    }
+
+    let driveOrder: string[] = [];
+    if (driveOrderRaw) {
+      try {
+        const parsed: unknown = JSON.parse(driveOrderRaw);
+        if (Array.isArray(parsed)) {
+          driveOrder = parsed.filter((v): v is string => typeof v === "string");
+        }
+      } catch {
+        driveOrder = [];
+      }
+    }
+    const eligibleStorages = storages.filter(
+      (s) =>
+        (!workspace.connectedStorageId || s.id === workspace.connectedStorageId) &&
+        (allowProxyStreams || isDirectRedirectProvider(s.provider)),
+    );
+    const orderedStorages = sortDrivesByOrder(eligibleStorages, driveOrder);
+    const driveRank = new Map<string, number>();
+    orderedStorages.forEach((s, idx) => driveRank.set(s.id, idx));
+    const storagesById = new Map(orderedStorages.map((s) => [s.id, s]));
+    const hasCustomOrder = driveOrder.length > 0;
+
+    const isBetterCopy = (candidate: EpisodeCopy, incumbent: EpisodeCopy): boolean => {
+      const storageA = storagesById.get(candidate.storageId);
+      const storageB = storagesById.get(incumbent.storageId);
+      const activeA = storageA?.status === "active" ? 0 : 1;
+      const activeB = storageB?.status === "active" ? 0 : 1;
+      if (activeA !== activeB) return activeA < activeB;
+      if (hasCustomOrder) {
+        const rankA = driveRank.get(candidate.storageId) ?? 9999;
+        const rankB = driveRank.get(incumbent.storageId) ?? 9999;
+        if (rankA !== rankB) return rankA < rankB;
+      } else {
+        const redirA = storageA && isDirectRedirectProvider(storageA.provider) ? 0 : 1;
+        const redirB = storageB && isDirectRedirectProvider(storageB.provider) ? 0 : 1;
+        if (redirA !== redirB) return redirA < redirB;
+        const rankA = driveRank.get(candidate.storageId) ?? 9999;
+        const rankB = driveRank.get(incumbent.storageId) ?? 9999;
+        if (rankA !== rankB) return rankA < rankB;
+      }
+      const sizeA = candidate.sizeBytes ?? 0;
+      const sizeB = incumbent.sizeBytes ?? 0;
+      if (sizeA !== sizeB) return sizeA > sizeB;
+      return candidate.recordedAt.localeCompare(incumbent.recordedAt) > 0;
+    };
+
+    for (const copy of episodeCopies) {
+      if (copy.fileStatus === "missing_on_drive" || copy.fileIds.length === 0 || !copy.fileIds[0]) continue;
+      if (!storagesById.has(copy.storageId)) continue;
+      const key = view.kind === "movie" ? "MOVIE" : copy.episodeCode;
+      const previous = selectedCopyByCode.get(key);
+      if (!previous || isBetterCopy(copy, previous)) {
+        selectedCopyByCode.set(key, copy);
+      }
+    }
+  }
+
+  const driveSubtitles: Array<{
+    id: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber: number;
+    episodeCode: string;
+    fileName: string;
+    ext: LocalSubtitle["ext"];
+    language: string;
+    title: string;
+    isForced: boolean;
+    isHearingImpaired: boolean;
+  }> = [];
+  const itemIdForCode = new Map<string, string>();
+  if (view.kind === "movie") {
+    itemIdForCode.set("MOVIE", view.embyItemId ?? buildEmbyItemId({ kind: "movie", tmdbId }));
+  } else {
+    for (const season of view.seasons) {
+      for (const episode of season.episodes) {
+        if (!episode.obtained) continue;
+        const episodeNumber = Number(/E(\d+)$/.exec(episode.episodeCode)?.[1] ?? 0);
+        if (episodeNumber <= 0) continue;
+        itemIdForCode.set(
+          episode.episodeCode,
+          episode.embyItemId ??
+            buildEmbyItemId({
+              kind: "episode",
+              mediaType: view.mediaType ?? "tv",
+              tmdbId,
+              seasonNumber: season.seasonNumber,
+              episodeNumber,
+            }),
+        );
+      }
+    }
+  }
+  for (const [code, copy] of selectedCopyByCode) {
+    const itemId = itemIdForCode.get(code);
+    if (!itemId) continue;
+    const seasonNumber = view.kind === "movie" ? 0 : Number(/^S(\d+)E/.exec(code)?.[1] ?? 0);
+    const rankedCopySubs = (copy.subtitleFiles ?? [])
+      .map((subtitle, order) => ({
+        subtitle,
+        order,
+        meta: parseSubtitleMetadata(subtitle.name),
+        ext: subtitle.name.split(".").pop()?.toLowerCase(),
+      }))
+      .filter(
+        (
+          entry,
+        ): entry is typeof entry & { ext: LocalSubtitle["ext"] } =>
+          entry.ext === "srt" ||
+          entry.ext === "ass" ||
+          entry.ext === "ssa" ||
+          entry.ext === "vtt" ||
+          entry.ext === "sup",
+      )
+      .sort((a, b) => (a.meta.rank !== b.meta.rank ? a.meta.rank - b.meta.rank : a.order - b.order));
+
+    for (const { subtitle, meta, ext } of rankedCopySubs) {
+      const id = encodeDriveSubtitleId({
+        v: 1,
+        i: itemId,
+        s: copy.storageId,
+        m: copy.fileIds[0]!,
+        f: subtitle.fileId,
+      });
+      driveSubtitles.push({
+        id,
+        tmdbId,
+        mediaType,
+        seasonNumber,
+        episodeCode: view.kind === "movie" ? "MOVIE" : code,
+        fileName: subtitle.name,
+        ext,
+        language: meta.language,
+        title: meta.title,
+        isForced: meta.isForced,
+        isHearingImpaired: meta.isHearingImpaired,
+      });
+    }
+  }
+  const formattedSubtitles = formatSheetSubtitles(
+    [
+      ...subtitles.map((subtitle) => ({ ...subtitle, source: "local" as const, deletable: true })),
+      ...driveSubtitles.map((subtitle) => ({ ...subtitle, source: "drive" as const, deletable: false })),
+    ],
+    savedDefaults,
+  );
+  const obtainedEpisodes =
+    view.kind === "movie"
+      ? view.obtained
+        ? 1
+        : 0
+      : view.seasons.reduce((sum, season) => sum + season.episodes.filter((episode) => episode.obtained).length, 0);
+  const indexedEpisodes =
+    view.kind === "movie"
+      ? view.embyItemId
+        ? 1
+        : 0
+      : view.seasons.reduce(
+          (sum, season) => sum + season.episodes.filter((episode) => episode.obtained && episode.embyItemId).length,
+          0,
+        );
+  const unindexedEpisodes = Math.max(0, obtainedEpisodes - indexedEpisodes);
+  const backfillCounts =
+    virtualEmbyEnabled && accountId
+      ? await countUnindexedVirtualEmbySeasons(repo, accountId, { tmdbId, mediaType }).catch(() => ({
+          unindexedSeasons: 0,
+          unindexedMovies: 0,
+          unindexedSeriesSeasons: 0,
+        }))
+      : { unindexedSeasons: 0, unindexedMovies: 0, unindexedSeriesSeasons: 0 };
 
   return NextResponse.json<MediaSheetResponse>(
     {
@@ -156,13 +375,22 @@ export async function GET(
       subtitles: formattedSubtitles,
       progressByEpisode,
       isDemo: demo,
+      virtualEmbyEnabled,
+      playbackIndex: {
+        obtainedEpisodes,
+        indexedEpisodes,
+        unindexedEpisodes,
+        repairable: virtualEmbyEnabled && backfillCounts.unindexedSeasons > 0,
+      },
     },
     { headers: { "Cache-Control": "no-store" } },
   );
 }
 
+type SheetSubtitleInput = Pick<LocalSubtitle, "id" | "isForced" | "title" | "fileName" | "seasonNumber" | "episodeCode" | "language" | "isHearingImpaired"> & { ext: string; source: "local" | "drive"; deletable: boolean };
+
 function formatSheetSubtitles(
-  subtitles: readonly LocalSubtitle[],
+  subtitles: readonly SheetSubtitleInput[],
   savedDefaults: Record<string, string> = {},
 ): MediaSheetSubtitle[] {
   // Compute deduplicated `#1/#2` labels and `isDefault` strictly PER EPISODE scope
@@ -170,13 +398,14 @@ function formatSheetSubtitles(
   const totalsByScope = new Map<string, Map<string, number>>();
   const defaultIdByScope = new Map<string, string>();
   const idsByScope = new Map<string, Set<string>>();
-  const textByScope = new Map<string, LocalSubtitle[]>();
+  const textByScope = new Map<string, SheetSubtitleInput[]>();
 
   const baseLabels = subtitles.map((sub) => {
     const extUpper = sub.ext.toUpperCase();
     const forcedSuffix = sub.isForced ? " · 强制" : "";
+    const driveSuffix = sub.source === "drive" ? " · 网盘" : "";
     const title = sub.title?.trim() || sub.fileName || "外挂字幕";
-    return `${title}${forcedSuffix} (${extUpper})`;
+    return `${title}${forcedSuffix} (${extUpper})${driveSuffix}`;
   });
 
   subtitles.forEach((sub, idx) => {
@@ -231,10 +460,12 @@ function formatSheetSubtitles(
       id: sub.id,
       displayTitle,
       language: sub.language,
-      ext: sub.ext,
+      ext: sub.ext === "srt" || sub.ext === "ass" || sub.ext === "ssa" || sub.ext === "vtt" || sub.ext === "sup" ? sub.ext : "srt",
       seasonNumber: sub.seasonNumber,
       episodeCode: sub.episodeCode,
       isDefault: defaultIdByScope.get(scopeKey) === sub.id,
+      source: sub.source ?? "local",
+      deletable: sub.source !== "drive",
     };
   });
 }

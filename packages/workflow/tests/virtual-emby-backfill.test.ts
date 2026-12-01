@@ -40,14 +40,34 @@ function makeFile(
   return { id, providerFileId: id, name, sizeBytes, storageDirectoryId, episodeCode };
 }
 
-function makeFakeExecutor(filesByDir: Record<string, VerifiedFile[] | Error>): StorageExecutor {
-  return {
-    listVideoFiles: vi.fn(async (directoryId: string) => {
-      const hit = filesByDir[directoryId];
-      if (hit instanceof Error) throw hit;
-      return hit ?? [];
-    }),
-  } as unknown as StorageExecutor;
+class FakeBackfillExecutor {
+  private readonly filesByDir: Record<string, VerifiedFile[] | Error>;
+  readonly listTreeCalls: string[] = [];
+
+  constructor(filesByDir: Record<string, VerifiedFile[] | Error>) {
+    this.filesByDir = filesByDir;
+  }
+
+  async listTree(input: { directoryId: string; maxDepth?: number }) {
+    this.listTreeCalls.push(input.directoryId);
+    const hit = this.filesByDir[input.directoryId];
+    if (hit instanceof Error) throw hit;
+    return (hit ?? []).map((f) => ({
+      path: f.name,
+      providerFileId: f.providerFileId ?? f.id,
+      sizeBytes: f.sizeBytes,
+    }));
+  }
+
+  async listVideoFiles(directoryId: string) {
+    const hit = this.filesByDir[directoryId];
+    if (hit instanceof Error) throw hit;
+    return hit ?? [];
+  }
+}
+
+function makeFakeExecutor(filesByDir: Record<string, VerifiedFile[] | Error>): StorageExecutor & { listTreeCalls: string[] } {
+  return new FakeBackfillExecutor(filesByDir) as unknown as StorageExecutor & { listTreeCalls: string[] };
 }
 
 describe("Virtual Emby historical library backfill", () => {
@@ -292,7 +312,7 @@ describe("Virtual Emby historical library backfill", () => {
         makeFile("fid_lurk_e01_reappeared", "Lurk.S01E01.2160p.mkv", 6_000_000_000, "dir_lurk_s1", "S01E01"),
         makeFile("fid_lurk_e02", "Lurk.S01E02.2160p.mkv", 6_100_000_000, "dir_lurk_s1", "S01E02"),
         makeFile("fid_lurk_e02_sample", "Lurk.S01E02.sample.mkv", 5_000_000, "dir_lurk_s1", "S01E02"),
-        makeFile("fid_lurk_e03", "Lurk.EP03.4K.mkv", 6_200_000_000, "dir_lurk_s1", null),
+        makeFile("fid_lurk_e03", "Lurk.S01E03.4K.mkv", 6_200_000_000, "dir_lurk_s1", "S01E03"),
         // Stray unverified file for obtained=false episode S01E04 must NOT be indexed
         makeFile("fid_lurk_e04_stray", "Lurk.S01E04.2160p.mkv", 6_300_000_000, "dir_lurk_s1", "S01E04"),
       ],
@@ -448,8 +468,8 @@ describe("Virtual Emby historical library backfill", () => {
     expect(result.errors[0]).toMatch(/登录凭证已失效/);
     // Stopped 115 after first auth error instead of calling dir_2
     expect(result.cancelled).toBe(false);
-    expect(exec115.listVideoFiles).toHaveBeenCalledTimes(1);
-    expect(exec123.listVideoFiles).toHaveBeenCalledTimes(1);
+    expect(exec115.listTreeCalls).toHaveLength(1);
+    expect(exec123.listTreeCalls).toHaveLength(1);
   });
 
   it("accounts for remaining directories and reports cancelled=true when aborted mid-scan", async () => {
@@ -512,9 +532,9 @@ describe("Virtual Emby historical library backfill", () => {
 
     const abortController = new AbortController();
     const exec115 = {
-      listVideoFiles: vi.fn(async (dir: string) => {
+      listTree: vi.fn(async ({ directoryId }: { directoryId: string }) => {
         abortController.abort();
-        return [makeFile(`fid_${dir}`, `Movie.${dir}.mkv`, 5_000_000_000, dir, null)];
+        return [{ path: `Movie.${directoryId}.mkv`, providerFileId: `fid_${directoryId}`, sizeBytes: 5_000_000_000 }];
       }),
     } as unknown as StorageExecutor;
 

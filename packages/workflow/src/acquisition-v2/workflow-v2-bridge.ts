@@ -15,6 +15,7 @@ import {
   type WorkflowStatus,
 } from "../domain.js";
 import { buildReplacementReport, buildSeasonReport, buildSeriesReport, formatReportPushText } from "../notification-report.js";
+import type { VerifiedEpisodeBinding } from "../episode-binding.js";
 import { appliedSelectionPreference } from "../selection-preference.js";
 import { classifyTransferBlock } from "./transfer-block.js";
 import { classifySearchSourceFault } from "./search-source-fault.js";
@@ -72,6 +73,7 @@ export interface BridgedV2Result {
   notification: NotificationEvent;
   notifications: NotificationEvent[];
   auditEvents: AuditEvent[];
+  episodeBindings?: VerifiedEpisodeBinding[];
   /** Drives on which season target directories were materialized during this run. */
   touchedTargetDrives?: RunAcquisitionV2WorkflowResult["touchedTargetDrives"];
   /** Present only on a replace_request run (attached by runTvAcquisitionV2). */
@@ -161,6 +163,7 @@ export function bridgeV2WorkflowToResult(input: {
     // Leftover recovery and redundant per-drive graduations reconcile silently.
     notifications: input.mode === "staging_recovery" || redundantCompletion ? [] : [notification],
     auditEvents: v2.auditEvents,
+    episodeBindings: v2.episodeBindings ?? [],
     ...(v2.touchedTargetDrives ? { touchedTargetDrives: v2.touchedTargetDrives } : {}),
   };
 }

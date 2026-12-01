@@ -638,8 +638,27 @@ describe("user request prompts — one first step, and the order of the last cal
   it("the movie loop of a replace run marks, then reports, then finishes — markObtained is not the last step there", () => {
     const replace = buildMovieSystemPrompt({ userRequests: req });
     expect(replace).not.toContain("the LAST step");
-    expect(replace).toMatch(/\n7\. markObtained\(\["MOVIE"\]\)[^\n]*\n8\. reportReplacement for MOVIE[^\n]*\n9\. finish\(\)/);
-    expect(buildMovieSystemPrompt({})).toContain('7. markObtained(["MOVIE"]) — the LAST step, only once the film is in place.');
+    expect(replace).toMatch(
+      /\n7\. markObtained\(\{ episodes: \[\{ code: "MOVIE", videoFileIds: \["<new feature id>"\] \}\] \}\)[^\n]*\n8\. reportReplacement for MOVIE[^\n]*\n9\. finish\(\)/,
+    );
+    expect(buildMovieSystemPrompt({})).toContain(
+      '7. markObtained({ episodes: [{ code: "MOVIE", videoFileIds: ["<chosen feature id>"], subtitleFileIds: ["<chosen subtitle id>"] }] }) — the LAST step, only once the film is in place.',
+    );
+  });
+
+  it("B1-1 prompts mandate episodes/videoFileIds bindings and never claim there is no fileId map", () => {
+    for (const prompt of [buildTvAnimeSystemPrompt({}), buildMovieSystemPrompt({})]) {
+      expect(prompt).toContain("episodes");
+      expect(prompt).toContain("videoFileIds");
+      expect(prompt).not.toContain("there is no fileId");
+      expect(prompt).not.toContain("no fileId↔episode map");
+    }
+    const tools = buildSandboxToolSet(new TaskSandbox({ provider: new FakeResourceProviderV2() })) as Record<
+      string,
+      DescribedTool
+    >;
+    expect(tools.markObtained?.description).toContain("episodes");
+    expect(tools.markObtained?.description).toContain("videoFileIds");
   });
 
   it("the TV loop of a replace run puts reportReplacement between markObtained and the clean-up + finish", () => {

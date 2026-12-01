@@ -5,6 +5,7 @@ import {
   phaseProgress,
   type AgentPhase,
 } from "../src/acquisition-v2/activity.js";
+import { makeProgressSink } from "../src/acquisition-v2/progress-sink.js";
 
 describe("interpretTool — real agent tool names → cleaned 中文 + phase", () => {
   it("search echoes the keyword", () => {
@@ -51,12 +52,67 @@ describe("interpretTool — real agent tool names → cleaned 中文 + phase", (
     expect(interpretTool("discardStaging", {}).phase).toBe("finalize");
   });
 
-  it("markObtained counts codes (and special-cases a movie)", () => {
+  it("markObtained counts codes and episodes bindings (deduplicating overlap and special-casing MOVIE)", () => {
     expect(interpretTool("markObtained", { codes: ["S05E1", "S05E2"] })).toEqual({
       activity: "已确认 2 集入库",
       phase: "mark",
     });
+    expect(
+      interpretTool("markObtained", {
+        episodes: [
+          { code: "S01E01", videoFileIds: ["v1"], subtitleFileIds: ["s1"] },
+          { code: "S01E02", videoFileIds: ["v2"] },
+        ],
+      }),
+    ).toEqual({
+      activity: "已确认 2 集入库",
+      phase: "mark",
+    });
+    expect(
+      interpretTool("markObtained", {
+        codes: ["S01E01"],
+        episodes: [
+          { code: "S01E01", videoFileIds: ["v1"] },
+          { code: "S01E03", videoFileIds: ["v3"] },
+        ],
+      }),
+    ).toEqual({
+      activity: "已确认 2 集入库",
+      phase: "mark",
+    });
     expect(interpretTool("markObtained", { codes: ["MOVIE"] }).activity).toBe("影片已入库");
+    expect(
+      interpretTool("markObtained", {
+        episodes: [{ code: "MOVIE", videoFileIds: ["v_movie"] }],
+      }).activity,
+    ).toBe("影片已入库");
+
+    const updates: Array<{ activity: string; percent: number; obtained?: number }> = [];
+    const sink = makeProgressSink({
+      repository: {
+        updateWorkflowRunProgress: async (_id, progress) => {
+          updates.push({
+            activity: progress.activity,
+            percent: progress.percent,
+            ...(progress.obtained !== undefined ? { obtained: progress.obtained } : {}),
+          });
+        },
+      },
+      workflowRunId: "run_1",
+      neededHint: 4,
+    });
+    sink({
+      toolName: "markObtained",
+      args: {
+        episodes: [
+          { code: "S01E01", videoFileIds: ["v1"] },
+          { code: "S01E02", videoFileIds: ["v2"] },
+        ],
+      },
+      activity: "已确认 2 集入库",
+      phase: "mark",
+    });
+    expect(updates.at(-1)).toEqual({ activity: "已确认 2 集入库", percent: 90, obtained: 2 });
   });
 
   it("finish / reportNoCoverage → finalize; readSkill is benign meta", () => {

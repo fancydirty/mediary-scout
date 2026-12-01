@@ -38,7 +38,7 @@ const SANDBOX_BOUNDARY = `You act ONLY through the provided tools, inside a scop
 You never see raw 115 directory ids, raw share urls, or raw provider indices — only the handles and evidence the tools return.
 Every write tool force-rereads storage and returns the TRUE result; trust that returned evidence over your own prediction.
 The system enforces hard guards you cannot override: a capped search budget, scope checks, snapshot-bound transfers, and — once every needed item is obtained — it REFUSES further transfers. A refusal comes back as { error: ... }: read it and adapt, do not retry the same thing.
-Files keep their ORIGINAL names. Do not rename anything. Identity is YOUR judgment from the real files (you can read that "[NC-Raws] Lycoris Recoil - 01.mkv" is S01E01); there is no filename-encoded identity and no fileId↔episode map to maintain — you re-judge from the live files every time and mark from them.`;
+Files keep their ORIGINAL names. Do not rename anything. Identity is YOUR judgment from the real files (you can read that "[NC-Raws] Lycoris Recoil - 01.mkv" is S01E01); there is no filename-encoded identity — you judge each episode from the live files and submit its verified file IDs in markObtained.`;
 
 const LOOP_GUIDANCE = `Your loop (you drive it; the system only orchestrates the tool calls):
 1. searchResources(keyword) within budget — stop searching the moment your gathered candidates can cover the whole need. One fully-covering resource is enough; do not pile on overlapping packs.
@@ -47,7 +47,7 @@ const LOOP_GUIDANCE = `Your loop (you drive it; the system only orchestrates the
 4. Plan the FULL distribution FIRST (Evidence → Facts → Decision): for each still-missing episode decide its staging file id, that video's subtitle id(s), and its season — confirm the plan covers EXACTLY the missing episodes. THEN submit it as ONE call: moveToSeason({moves:[{season,fileIds}]}) — each move names its season, each video's subtitles ride in the SAME season's fileIds. A multi-season / complete-series pack is distributed in a single plan with one move per season; episodes a season ALREADY has are NOT recopied (check inspectTargetDir(season) first). THEN verify the returned {seasons,staging} and fix any misplacement with another call (moves are cheap, not transfer-budget).
 5. moveToSeason lands each file FLAT in its Season dir (extracted OUT of its resource wrapper) — media must NOT stay nested in its own wrapper directory, or scrapers read the nesting as different versions of the same episode. The wrappers and anything you didn't move stay in staging and get wiped wholesale in step 8 — you do NOT peel each wrapper.
 6. When overlapping ranges or a fuller pack create duplicate episodes, group by episode and keep ONE file — a USER SELECTION PREFERENCE below, when present, decides which of the duplicates to keep; otherwise keep the LARGER file (Life Tree: keep-big, judge by real size, never "newer wins" / "(1) suffix wins"). deleteFiles executes your grouping.
-7. markObtained(codes) — declare the episode codes you obtained (e.g. ["S01E13","S02E07"]). Do it ONLY after you have moved the files in, deduped, and your inspectTargetDir shows the real episodes in place. The system does NOT re-read to second-guess you and there is no fileId — mark from your own judgment, and never mark before the files are actually placed. If moveToSeason fails, those files did NOT move — do not markObtained their episodes this run. discardStaging is refused while files whose move failed are still in staging.
+7. markObtained({ episodes: [{ code: "S01E13", videoFileIds: ["<video id>"], subtitleFileIds: ["<subtitle id>"] }] }) — the LAST action before cleanup, ONLY after files are in place in their season directory: bind each episode to the exact IDs just returned by inspectTargetDir / moveToSeason. If moveToSeason fails, those files did NOT move — do not markObtained their episodes this run. discardStaging is refused while files whose move failed are still in staging. Legacy codes are accepted but can leave playback indexing missing.
 8. discardStaging wipes the WHOLE staging directory in one shot — leftover episodes / duplicate packs / a bundled different work / wrappers / covers are discarded wholesale; keep ONLY what you moved into the seasons (do NOT isolate or hand-classify residue). Then finish() when the need is covered. If a real search shows nothing can cover it, reportNoCoverage(reason) honestly — never report no-coverage without having actually searched.
 
 Hard-won rules:
@@ -80,13 +80,13 @@ function movieLoopEnds(options: Pick<TaskAgentPromptOptions, "userRequests">): {
   if (!hasUserRequests(options)) {
     return {
       first: "",
-      last: `7. markObtained(["MOVIE"]) — the LAST step, only once the film is in place.
+      last: `7. markObtained({ episodes: [{ code: "MOVIE", videoFileIds: ["<chosen feature id>"], subtitleFileIds: ["<chosen subtitle id>"] }] }) — the LAST step, only once the film is in place.
 8. finish() — done. A movie has no separate staging to wipe; flattenMovie already cleaned the wrapper. If a real search shows no resource is this film, reportNoCoverage(reason) honestly.`,
     };
   }
   return {
     first: "0. User request run — FIRST STEP: inspectTargetDir, then rejectCurrentSource for the current film (one group holding the film and its subtitles, episode omitted: rejectCurrentSource({ rejections: [{ fileIds: [...] }], reason }); see USER REQUESTS), before step 1.\n",
-    last: `7. markObtained(["MOVIE"]) — only once the NEW film is in place. Not the last call in this run: reportReplacement and finish follow.
+    last: `7. markObtained({ episodes: [{ code: "MOVIE", videoFileIds: ["<new feature id>"] }] }) — only once the NEW film is in place. Not the last call in this run: reportReplacement and finish follow.
 8. reportReplacement for MOVIE — "replaced" naming the new film's fileIds, or "not_found" with one 中文 sentence when no different copy of this film could be landed.
 9. finish() — done. A movie has no separate staging to wipe; flattenMovie already cleaned the wrapper.`,
   };
@@ -156,7 +156,7 @@ export interface TaskAgentPromptOptions {
 
 /** Shown to the agent for a leftover staging dir. Search and transfer tools are not registered. */
 export const STAGING_RECOVERY_PROMPT =
-  "This staging directory is left over from an earlier run. Nothing will be searched or transferred. Inspect this staging directory and each Season directory. For an episode whose Season directory has no video but this staging holds one, move that video and its subtitles into the season (flat) and markObtained it. If moveToSeason fails, those files did NOT move — do not markObtained their episodes this run. Everything else here is surplus. Then discardStaging and finish. Never delete anything outside staging.";
+  "This staging directory is left over from an earlier run. Nothing will be searched or transferred. Inspect this staging directory and each Season directory. For an episode whose Season directory has no video but this staging holds one, move that video and its subtitles into the season (flat) and markObtained({ episodes: [{ code, videoFileIds, subtitleFileIds }] }). If moveToSeason fails, those files did NOT move — do not markObtained their episodes this run. Everything else here is surplus. Then discardStaging and finish. Never delete anything outside staging.";
 
 /** The kept old + replacement copies, so keep-larger dedup does not undo a replacement. */
 function protectExistingLine(options: Pick<TaskAgentPromptOptions, "protectExisting">): string {

@@ -211,6 +211,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
   const [subSearching, setSubSearching] = useState(false);
   const [subCandidates, setSubCandidates] = useState<AssrtCandidate[] | null>(null);
   const [subImportingId, setSubImportingId] = useState<number | null>(null);
+  const [isIndexingPlayback, setIsIndexingPlayback] = useState(false);
   const [subNotice, setSubNotice] = useState<{ kind: "ok" | "error"; text: string; showSettingsLink?: boolean } | null>(
     null,
   );
@@ -392,7 +393,76 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
     };
   }, [fetchSubtitleDetails, mediaTarget, storageId]);
 
+  const playbackIndexPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (playbackIndexPollTimerRef.current) {
+        clearTimeout(playbackIndexPollTimerRef.current);
+        playbackIndexPollTimerRef.current = null;
+      }
+    };
+  }, [mediaTarget]);
+
   const view = payload?.view ?? null;
+  const startTargetedPlaybackIndex = useCallback(async () => {
+    if (!view || !payload || payload.isDemo || isIndexingPlayback) return;
+    if (playbackIndexPollTimerRef.current) {
+      clearTimeout(playbackIndexPollTimerRef.current);
+      playbackIndexPollTimerRef.current = null;
+    }
+    setIsIndexingPlayback(true);
+    try {
+      const res = await fetch(`/api/media/${view.tmdbId}/playback-index`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mediaType: view.kind === "movie" ? "movie" : view.mediaType ?? "tv" }),
+      });
+      const data = ((await res.json().catch(() => ({}))) ?? {}) as { error?: string };
+      if (!res.ok) {
+        setIsIndexingPlayback(false);
+        showToast(data.error ?? "无法启动播放索引补建");
+        return;
+      }
+      showToast("正在补建播放索引…");
+      const poll = async (): Promise<void> => {
+        const status = (await fetch(`/api/media/${view.tmdbId}/playback-index`, { cache: "no-store" })
+          .then((response) => (response.ok ? response.json() : null))
+          .catch(() => null)) as {
+          snapshot?: {
+            status?: string;
+            fatalError?: string | null;
+            failures?: Array<{ title: string; reason: string }>;
+          };
+        } | null;
+        if (status?.snapshot?.status === "completed" || status?.snapshot?.status === "failed") {
+          playbackIndexPollTimerRef.current = null;
+          setIsIndexingPlayback(false);
+          const failure =
+            status.snapshot.failures?.find((item) => item.title === view.title) ??
+            status.snapshot.failures?.[0];
+          if (failure) {
+            showToast(failure.reason);
+          } else if (status.snapshot.status === "failed" && status.snapshot.fatalError) {
+            showToast(status.snapshot.fatalError);
+          }
+          reloadMediaSheet();
+        } else if (status?.snapshot?.status === "running") {
+          playbackIndexPollTimerRef.current = setTimeout(() => {
+            void poll();
+          }, 1800);
+        } else {
+          playbackIndexPollTimerRef.current = null;
+          setIsIndexingPlayback(false);
+        }
+      };
+      playbackIndexPollTimerRef.current = setTimeout(() => {
+        void poll();
+      }, 1200);
+    } catch {
+      setIsIndexingPlayback(false);
+      showToast("网络异常，无法补建播放索引");
+    }
+  }, [isIndexingPlayback, payload, reloadMediaSheet, showToast, view]);
   const mediaType: "movie" | "tv" | "anime" = view
     ? view.kind === "movie"
       ? "movie"
@@ -763,20 +833,35 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
         landedCount?: number;
         deduplicatedCount?: number;
         skippedCount?: number;
+        ambiguous?: Array<{ fileName: string; candidates: string[]; reason: string }>;
+        unmatched?: Array<{ fileName: string; reason: string }>;
         subtitles?: LocalSubtitleClientItem[];
         error?: string;
       };
       applyReturnedSubtitles(data.subtitles);
+      const uncertainCount = (data.ambiguous?.length ?? 0) + (data.unmatched?.length ?? 0);
       if (!res.ok || !data.ok) {
-        const msg = sanitizeSubtitleNotice(data.error ?? "字幕上传失败");
+        const msg =
+          view.kind === "tv" && uncertainCount > 0
+            ? `${uncertainCount} 个文件无法确定是哪一集，已跳过；可在下拉中指定集数后重新导入。`
+            : sanitizeSubtitleNotice(data.error ?? "字幕上传失败");
         setSubNotice({ kind: "error", text: msg });
         showToast(msg);
       } else {
         const dupNote = data.deduplicatedCount ? `（其中 ${data.deduplicatedCount} 份已存在）` : "";
-        const skipNote = data.skippedCount ? `，跳过 ${data.skippedCount} 个未匹配文件` : "";
-        const msg = `已挂载 ${data.landedCount ?? 1} 份外挂字幕${dupNote}${skipNote}，播放器立即生效。`;
+        const otherSkipped = Math.max(0, (data.skippedCount ?? 0) - uncertainCount);
+        const skipNote = otherSkipped > 0 ? `，跳过 ${otherSkipped} 个非本季文件` : "";
+        const uncertainNote =
+          view.kind === "tv" && uncertainCount > 0
+            ? ` ${uncertainCount} 个文件无法确定是哪一集，已跳过；可在下拉中指定集数后重新导入。`
+            : "";
+        const msg = `已挂载 ${data.landedCount ?? 1} 份外挂字幕${dupNote}${skipNote}，播放器立即生效。${uncertainNote}`;
         setSubNotice({ kind: "ok", text: msg });
-        showToast(`已挂载 ${data.landedCount ?? 1} 份外挂字幕`);
+        showToast(
+          uncertainCount > 0 && view.kind === "tv"
+            ? `已挂载 ${data.landedCount ?? 1} 份字幕，${uncertainCount} 个文件需指定集数`
+            : `已挂载 ${data.landedCount ?? 1} 份外挂字幕`,
+        );
         reloadMediaSheet();
       }
     } catch {
@@ -879,21 +964,32 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
         landedCount?: number;
         skippedCount?: number;
         episodes?: string[];
+        ambiguous?: Array<{ fileName: string; candidates: string[]; reason: string }>;
+        unmatched?: Array<{ fileName: string; reason: string }>;
         subtitles?: LocalSubtitleClientItem[];
         warning?: string;
         error?: string;
       };
       applyReturnedSubtitles(data.subtitles);
+      const uncertainCount = (data.ambiguous?.length ?? 0) + (data.unmatched?.length ?? 0);
       if (!res.ok || !data.ok) {
-        const msg = sanitizeSubtitleNotice(data.error ?? "挂载字幕失败");
+        const msg =
+          view.kind === "tv" && uncertainCount > 0
+            ? `${uncertainCount} 个文件无法确定是哪一集，已跳过；可在下拉中指定集数后重新导入。`
+            : sanitizeSubtitleNotice(data.error ?? "挂载字幕失败");
         setSubNotice({ kind: "error", text: msg });
         showToast(msg);
       } else {
         const epCount = data.episodes?.length ?? 0;
         const epNote = view.kind === "tv" && epCount > 0 ? `，覆盖 ${epCount} 集` : "";
-        const skipNote = data.skippedCount ? `，跳过 ${data.skippedCount} 个未匹配文件` : "";
+        const otherSkipped = Math.max(0, (data.skippedCount ?? 0) - uncertainCount);
+        const skipNote = otherSkipped > 0 ? `，跳过 ${otherSkipped} 个未匹配文件` : "";
+        const uncertainNote =
+          view.kind === "tv" && uncertainCount > 0
+            ? ` ${uncertainCount} 个文件无法确定是哪一集，已跳过；可在下拉中指定集数后重新导入。`
+            : "";
         const warnNote = data.warning ? `（${sanitizeSubtitleNotice(data.warning)}）` : "";
-        const msg = `已挂载 ${data.landedCount ?? 0} 份字幕${epNote}${skipNote}，播放器立即生效。${warnNote}`;
+        const msg = `已挂载 ${data.landedCount ?? 0} 份字幕${epNote}${skipNote}，播放器立即生效。${uncertainNote}${warnNote}`;
         setSubNotice({ kind: "ok", text: msg });
         showToast(`已挂载 ${data.landedCount ?? 0} 份字幕`);
         reloadMediaSheet();
@@ -1465,6 +1561,24 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                     <Play size={14} fill="currentColor" aria-hidden="true" />
                     演示模式暂不可直播
                   </Button>
+                ) : payload?.virtualEmbyEnabled && payload.playbackIndex.repairable ? (
+                  <Button
+                    variant="primary"
+                    className="w-full justify-center sm:w-auto"
+                    disabled={isIndexingPlayback}
+                    onClick={() => void startTargetedPlaybackIndex()}
+                  >
+                    {isIndexingPlayback ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : null}
+                    <span>
+                      {isIndexingPlayback
+                        ? "正在补建…"
+                        : `补建播放索引${payload.playbackIndex.unindexedEpisodes > 0 ? `（${payload.playbackIndex.unindexedEpisodes} 集）` : ""}`}
+                    </span>
+                  </Button>
+                ) : payload?.virtualEmbyEnabled ? (
+                  <Button variant="secondary" className="w-full justify-center sm:w-auto" disabled>
+                    暂无可播放文件
+                  </Button>
                 ) : (
                   <Button
                     variant="primary"
@@ -1495,6 +1609,15 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                   <span className="truncate">换源 / 字幕</span>
                 </Button>
               </div>
+              {!primaryPlay &&
+              hasObtainedMedia &&
+              !payload?.isDemo &&
+              payload?.virtualEmbyEnabled &&
+              !payload.playbackIndex.repairable ? (
+                <p className="mt-2 mb-0 text-xs leading-relaxed text-[var(--m2-ink-3)]">
+                  文件可能已从网盘移除，可「立即补齐」重新获取
+                </p>
+              ) : null}
 
               {/* Multi-Season & Multi-Episode Scrollable List */}
               {view.kind === "tv" && currentSeasonObj ? (
@@ -1538,6 +1661,26 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                       ) : null}
                     </div>
                   </div>
+
+                  {primaryPlay &&
+                  payload?.virtualEmbyEnabled &&
+                  payload.playbackIndex.unindexedEpisodes > 0 &&
+                  payload.playbackIndex.repairable ? (
+                    <p className="m2-tabular mb-3 mt-0 flex flex-wrap items-center gap-1.5 text-xs text-[var(--m2-ink-2)]">
+                      <span>有 {payload.playbackIndex.unindexedEpisodes} 集缺少播放索引</span>
+                      <span className="text-[var(--m2-ink-3)]" aria-hidden="true">
+                        ·
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isIndexingPlayback}
+                        onClick={() => void startTargetedPlaybackIndex()}
+                        className="cursor-pointer border-0 bg-transparent p-0 font-medium text-[var(--m2-accent-text)] hover:underline disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {isIndexingPlayback ? "正在补建…" : "补建"}
+                      </button>
+                    </p>
+                  ) : null}
 
                   <div className="overflow-hidden rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)]">
                     {currentSeasonObj.episodes.map((ep) => {
@@ -1846,9 +1989,15 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                     <div className="mt-3 overflow-hidden rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)]">
                       {visibleSubtitles.map((sub) => {
                         const detail = subtitleDetailsById[sub.id];
-                        const fileName = detail?.fileName ?? `${sub.displayTitle}.${sub.ext}`;
+                        const fallbackStem = sub.displayTitle.replace(/\s*\([A-Z0-9]+\).*$/, "").trim() || "subtitle";
+                        const fileName = detail?.fileName ?? `${fallbackStem}.${sub.ext}`;
                         const sizeText = detail ? formatBytesCompact(detail.sizeBytes) : "";
-                        const sourceLabel = detail ? formatSubtitleSource(detail.source) : "外挂字幕";
+                        const sourceLabel =
+                          sub.source === "drive"
+                            ? "网盘随片"
+                            : detail
+                              ? formatSubtitleSource(detail.source)
+                              : "外挂字幕";
                         const langLabel = formatSubtitleLang(sub.language);
                         const isPlayingScope = Boolean(
                           webPlayItem &&
@@ -1940,7 +2089,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                                 </a>
                               )}
 
-                              <button
+                              {sub.deletable ? <button
                                 type="button"
                                 aria-label={`删除字幕 ${fileName}`}
                                 title="删除字幕"
@@ -1953,7 +2102,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                                 ) : (
                                   <Trash2 size={13} aria-hidden="true" />
                                 )}
-                              </button>
+                              </button> : <span className="rounded bg-[var(--m2-paper-2)] px-1.5 py-1 text-[10px] text-[var(--m2-ink-3)]">网盘</span>}
                             </div>
                           </div>
                         );

@@ -102,6 +102,7 @@ export interface RunAcquisitionV2WorkflowResult {
   /** The missing set computed before the agent ran. */
   missingBefore: string[];
   outcome: AcquisitionV2Outcome;
+  episodeBindings?: import("../episode-binding.js").VerifiedEpisodeBinding[];
   agentText: string;
   /** Re-synced from real storage after the agent: what is still missing / obtained. */
   stillMissing: string[];
@@ -279,7 +280,22 @@ export async function runAcquisitionV2Workflow(
 
   let landed: { fileCount: number; totalBytes: number } | undefined;
   if (!request.userRequest) {
-    if (!multiDrive) {
+    const boundCodeSet = new Set(v2.coverage.bindings.map((b) => b.code));
+    const allObtainedBound =
+      v2.coverage.obtained.length > 0 && v2.coverage.obtained.every((code) => boundCodeSet.has(code));
+    if (allObtainedBound) {
+      const uniqueVideos = new Map<string, number>();
+      for (const b of v2.coverage.bindings) {
+        for (const f of b.files) {
+          if (f.role === "video") uniqueVideos.set(f.fileId, f.sizeBytes);
+        }
+      }
+      if (uniqueVideos.size > 0) {
+        let totalBytes = 0;
+        for (const sz of uniqueVideos.values()) totalBytes += sz;
+        landed = { fileCount: uniqueVideos.size, totalBytes };
+      }
+    } else if (!multiDrive) {
       landed = await readLandedSize(request.executor, Object.values(directories.seasonDirectoryIds));
     } else if (v2.touchedTargetDrives && v2.touchedTargetDrives.length > 0) {
       const parts = await Promise.all(
@@ -303,6 +319,7 @@ export async function runAcquisitionV2Workflow(
     directories,
     missingBefore: before.missing,
     outcome: v2.outcome,
+    episodeBindings: v2.coverage.bindings,
     agentText: v2.text,
     stillMissing: after.missing,
     obtained: after.obtained,

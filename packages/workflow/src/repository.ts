@@ -515,6 +515,8 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   findAccountBySetting?(key: string, value: string): Promise<Account | null>;
   /** Record or update physical episode copies landed on a drive (`episode_copies`, C8). */
   upsertEpisodeCopies?(copies: readonly EpisodeCopy[]): Promise<void>;
+  /** Insert missing copies or heal only present rows whose file_ids are empty. */
+  upsertIndexedEpisodeCopies?(copies: readonly EpisodeCopy[]): Promise<number>;
   /** Atomically insert episode copies ONLY when `(tracked_season_id, episode_code, storage_id)`
    *  does not already exist — never overwrites existing rows or `missing_on_drive` tombstones.
    *  Returns the count of newly inserted rows. */
@@ -1225,6 +1227,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       runId: copy.runId,
       recordedAt: copy.recordedAt,
     };
+    if (copy.subtitleFiles && copy.subtitleFiles.length > 0) next.subtitleFiles = copy.subtitleFiles.map((file) => ({ ...file }));
+    if (copy.bindingSource) next.bindingSource = copy.bindingSource;
     if (resolvedStatus === "missing_on_drive") {
       next.fileStatus = "missing_on_drive";
     }
@@ -1258,13 +1262,50 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       } else if (copy.fileStatus === undefined && samePhysicalFiles) {
         resolvedVerifiedAt = existing?.verifiedAt;
       }
+      const filesChanged = Boolean(existing && copy.fileIds.length > 0 &&
+        (existing.fileIds.length !== copy.fileIds.length || existing.fileIds.some((id, index) => id !== copy.fileIds[index])));
       const next = this.normalizeEpisodeCopy(copy, resolvedStatus, resolvedVerifiedAt, {
         fileIds: mergedFileIds,
         sizeBytes: sizeBytes ?? existing?.sizeBytes ?? null,
         quality: copy.quality ?? existing?.quality ?? null,
       });
+      const nextSubtitleFiles = filesChanged || !existing
+        ? (copy.subtitleFiles ?? [])
+        : copy.subtitleFiles && copy.subtitleFiles.length > 0
+          ? copy.subtitleFiles
+          : (existing.subtitleFiles ?? []);
+      if (nextSubtitleFiles.length > 0) next.subtitleFiles = nextSubtitleFiles.map((file) => ({ ...file }));
+      const nextBindingSource = filesChanged || !existing ? copy.bindingSource : copy.bindingSource ?? existing.bindingSource;
+      if (nextBindingSource) next.bindingSource = nextBindingSource;
       this.episodeCopies.set(key, next);
     }
+  }
+
+  async upsertIndexedEpisodeCopies(copies: readonly EpisodeCopy[]): Promise<number> {
+    let changed = 0;
+    for (const copy of copies) {
+      const key = this.episodeCopyKey(copy.trackedSeasonId, copy.episodeCode, copy.storageId);
+      const existing = this.episodeCopies.get(key);
+      if (!existing) {
+        this.episodeCopies.set(key, this.normalizeEpisodeCopy(copy, copy.fileStatus, copy.verifiedAt));
+        changed += 1;
+      } else if (existing.fileStatus !== "missing_on_drive" && existing.fileIds.length === 0) {
+        const rawSize =
+          copy.sizeBytes !== null && copy.sizeBytes !== undefined && Number.isFinite(copy.sizeBytes)
+            ? Math.trunc(copy.sizeBytes)
+            : null;
+        this.episodeCopies.set(
+          key,
+          this.normalizeEpisodeCopy(copy, "present", copy.verifiedAt, {
+            fileIds: [...copy.fileIds],
+            sizeBytes: rawSize ?? existing.sizeBytes ?? null,
+            quality: copy.quality ?? existing.quality ?? null,
+          }),
+        );
+        changed += 1;
+      }
+    }
+    return changed;
   }
 
   async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {

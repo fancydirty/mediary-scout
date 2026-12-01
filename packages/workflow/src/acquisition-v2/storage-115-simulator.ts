@@ -84,6 +84,8 @@ export interface StorageV2 {
   /** Delete files scoped to a directory — real 115 deletion is directory-scoped,
    *  so the caller names the dir the files live in. */
   deleteFiles(input: { directoryId: string; fileIds: string[] }): Promise<{ deleted: string[] }>;
+  /** Optional drive lookup for multi-drive file ids; omitted means single-drive. */
+  driveOfFile?(fileId: string): string | undefined;
   /** Remove a directory and everything nested under it (the flatten peel-off). */
   removeDirectory(input: { directoryId: string }): Promise<{ removed: string[] }>;
 }

@@ -1,13 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
-import type { LocalSubtitle } from "@media-track/workflow";
+import {
+  encodeDriveSubtitleId,
+  type ConnectedStorage,
+  type EpisodeCopy,
+  type LocalSubtitle,
+  type TrackedSeasonState,
+} from "@media-track/workflow";
 
 let currentAccountId = "acct_default";
 let demoMode = false;
 let agentTokenValid = false;
+let remoteRequest = false;
 let storedRecord: LocalSubtitle | null = null;
 const recordsById = new Map<string, LocalSubtitle>();
 let storedBytes: Buffer | null = null;
+let driveSubtitleBytes: Buffer | null = null;
+let mockStorages: ConnectedStorage[] = [];
+let mockTrackedStates: TrackedSeasonState[] = [];
+let mockEpisodeCopies: EpisodeCopy[] = [];
 let settingDelayMs = 0;
 let supportsAccountSettings = true;
 const accountSettings = new Map<string, string>();
@@ -28,12 +39,33 @@ vi.mock("../../../../lib/agent-api/auth", () => ({
   verifyAgentApiToken: async () => agentTokenValid,
 }));
 
+vi.mock("../../../../lib/virtual-emby-proxy", () => ({
+  getDownloadLinkCache: () => ({}),
+  getVirtualEmbyCatalogCache: () => ({ invalidate: () => undefined }),
+  listCachedDriveDirectoryTree: async () => [],
+  resolveCachedDriveDownloadLink: async ({ storage, fileId }: { storage: ConnectedStorage; fileId: string }) => ({
+    url: `https://cdn.drive.example/${storage.id}/${fileId}`,
+    headers: {},
+    supportsRedirect: storage.provider !== "quark" && storage.provider !== "uc",
+  }),
+  streamProxiedSubtitle: async () =>
+    driveSubtitleBytes
+      ? new Response(new Uint8Array(driveSubtitleBytes), { status: 200 })
+      : new Response("not found", { status: 404 }),
+}));
+
 vi.mock("../../../../lib/workflow-runtime", () => ({
   getCurrentAccountId: async () => currentAccountId,
+  isRemoteRequest: () => remoteRequest,
   getWorkflowRepository: () => {
     const base = {
       getLocalSubtitleById: async ({ id }: { accountId: string; id: string }) =>
         recordsById.has(id) ? (recordsById.get(id) ?? null) : storedRecord,
+      listConnectedStorages: async (acct: string) => mockStorages.filter((s) => s.accountId === acct),
+      listTrackedSeasonStates: async ({ accountId }: { accountId: string }) =>
+        mockTrackedStates.filter((st) => st.accountId === accountId),
+      listEpisodeCopiesForSeasons: async (ids: readonly string[]) =>
+        mockEpisodeCopies.filter((c) => ids.includes(c.trackedSeasonId)),
     };
     if (!supportsAccountSettings) {
       return base;
@@ -89,6 +121,11 @@ describe("GET / DELETE /api/subtitles/[id] (M1 + M5 hardened)", () => {
     currentAccountId = "acct_default";
     demoMode = false;
     agentTokenValid = false;
+    remoteRequest = false;
+    driveSubtitleBytes = null;
+    mockStorages = [];
+    mockTrackedStates = [];
+    mockEpisodeCopies = [];
     settingDelayMs = 0;
     supportsAccountSettings = true;
     recordsById.clear();
@@ -594,5 +631,256 @@ describe("GET / DELETE /api/subtitles/[id] (M1 + M5 hardened)", () => {
     expect(holdRes.status).toBe(200);
     expect(raceRes.status).toBe(404);
     expect(JSON.parse(accountSettings.get(settingKey)!)).toEqual({});
+  });
+
+  it("handles dsub_ drive subtitles end-to-end: GET (ASS/VTT, 404 ownership, 403 remote proxy-only), PATCH default, and DELETE 409", async () => {
+    const sameOriginHeaders = {
+      origin: "http://localhost:3300",
+      host: "localhost:3300",
+      "sec-fetch-site": "same-origin",
+      "content-type": "application/json",
+    };
+
+    mockStorages = [
+      {
+        id: "cs_115",
+        accountId: "acct_default",
+        provider: "pan115",
+        providerUid: "u115",
+        label: "115网盘",
+        payload: { cookie: "UID=1" },
+        rootCid: "root",
+        moviesCid: "movies",
+        tvCid: "tv",
+        animeCid: "anime",
+        status: "active",
+        frozenReason: null,
+        frozenAt: null,
+        createdAt: "2026-12-01T00:00:00.000Z",
+      },
+      {
+        id: "cs_quark",
+        accountId: "acct_default",
+        provider: "quark",
+        providerUid: "uqk",
+        label: "夸克网盘",
+        payload: { cookie: "__pus=1" },
+        rootCid: "root",
+        moviesCid: "movies",
+        tvCid: "tv",
+        animeCid: "anime",
+        status: "active",
+        frozenReason: null,
+        frozenAt: null,
+        createdAt: "2026-12-01T00:00:00.000Z",
+      },
+    ];
+    mockTrackedStates = [
+      {
+        accountId: "acct_default",
+        connectedStorageId: "cs_115",
+        title: {
+          id: "tmdb_anime_14223",
+          tmdbId: 14223,
+          type: "anime",
+          title: "机动战士高达00",
+          originalTitle: "機動戦士ガンダム00",
+          year: 2007,
+          aliases: [],
+        },
+        season: {
+          id: "tmdb_anime_14223_s1",
+          mediaTitleId: "tmdb_anime_14223",
+          seasonNumber: 1,
+          status: "completed",
+          qualityPreference: "1080p",
+          storageDirectoryId: "dir_g00",
+          totalEpisodes: 25,
+          latestAiredEpisode: 25,
+          latestAiredSource: "metadata",
+        },
+        episodes: [
+          {
+            trackedSeasonId: "tmdb_anime_14223_s1",
+            episodeCode: "S01E01",
+            title: "天人",
+            airDate: "2007-10-06",
+            airStatus: "aired",
+            obtained: true,
+            metadataStatus: "confirmed",
+            verifiedFileIds: ["184467440737095501"],
+          },
+        ],
+      },
+      {
+        accountId: "acct_default",
+        connectedStorageId: "cs_quark",
+        title: {
+          id: "tmdb_movie_550",
+          tmdbId: 550,
+          type: "movie",
+          title: "搏击俱乐部",
+          originalTitle: "Fight Club",
+          year: 1999,
+          aliases: [],
+        },
+        season: {
+          id: "tmdb_movie_550_movie",
+          mediaTitleId: "tmdb_movie_550",
+          seasonNumber: 1,
+          status: "completed",
+          qualityPreference: "4K",
+          storageDirectoryId: "dir_fc_qk",
+          totalEpisodes: 1,
+          latestAiredEpisode: 1,
+          latestAiredSource: "metadata",
+        },
+        episodes: [
+          {
+            trackedSeasonId: "tmdb_movie_550_movie",
+            episodeCode: "S01E01",
+            title: "搏击俱乐部",
+            airDate: "1999-10-15",
+            airStatus: "aired",
+            obtained: true,
+            metadataStatus: "confirmed",
+            verifiedFileIds: ["184467440737095599"],
+          },
+        ],
+      },
+    ];
+    mockEpisodeCopies = [
+      {
+        trackedSeasonId: "tmdb_anime_14223_s1",
+        episodeCode: "S01E01",
+        storageId: "cs_115",
+        fileIds: ["184467440737095501"],
+        sizeBytes: 1_200_000_000,
+        quality: "1080p",
+        runId: "r1",
+        recordedAt: "2026-12-01T00:00:00.000Z",
+        fileStatus: "present",
+        verifiedAt: "2026-12-01T00:00:00.000Z",
+        bindingSource: "agent",
+        subtitleFiles: [
+          { fileId: "184467440737095502", name: "[DBD-Raws][高达00][01].sc.ass", sizeBytes: 85_000 },
+        ],
+      },
+      {
+        trackedSeasonId: "tmdb_movie_550_movie",
+        episodeCode: "S01E01",
+        storageId: "cs_quark",
+        fileIds: ["184467440737095599"],
+        sizeBytes: 15_000_000_000,
+        quality: "4K",
+        runId: "r2",
+        recordedAt: "2026-12-01T00:00:00.000Z",
+        fileStatus: "present",
+        verifiedAt: "2026-12-01T00:00:00.000Z",
+        bindingSource: "agent",
+        subtitleFiles: [
+          { fileId: "184467440737095600", name: "FightClub.chs.srt", sizeBytes: 50_000 },
+        ],
+      },
+    ];
+    driveSubtitleBytes = storedBytes;
+
+    const dsub115 = encodeDriveSubtitleId({
+      v: 1,
+      i: "ep_an_14223_1_1",
+      s: "cs_115",
+      m: "184467440737095501",
+      f: "184467440737095502",
+    });
+    const dsubQuark = encodeDriveSubtitleId({
+      v: 1,
+      i: "mov_550",
+      s: "cs_quark",
+      m: "184467440737095599",
+      f: "184467440737095600",
+    });
+    const dsubForeignSub = encodeDriveSubtitleId({
+      v: 1,
+      i: "ep_an_14223_1_1",
+      s: "cs_115",
+      m: "184467440737095501",
+      f: "184467440737099999",
+    });
+
+    // 1. GET ?format=ass sanitizes ASS & ?format=vtt converts to WebVTT
+    const getAss = await GET(
+      new NextRequest(`http://localhost:3300/api/subtitles/${dsub115}?format=ass`),
+      { params: Promise.resolve({ id: dsub115 }) },
+    );
+    expect(getAss.status).toBe(200);
+    const assOut = await getAss.text();
+    expect(assOut).not.toContain("url(");
+    expect(assOut).toContain("星际穿越对白");
+
+    const getVtt = await GET(
+      new NextRequest(`http://localhost:3300/api/subtitles/${dsub115}?format=vtt`),
+      { params: Promise.resolve({ id: dsub115 }) },
+    );
+    expect(getVtt.status).toBe(200);
+    expect(await getVtt.text()).toContain("WEBVTT");
+
+    // 2. Ownership check: subtitle ID not attached to copy -> 404; another account -> 404
+    const wrongSubRes = await GET(
+      new NextRequest(`http://localhost:3300/api/subtitles/${dsubForeignSub}?format=vtt`),
+      { params: Promise.resolve({ id: dsubForeignSub }) },
+    );
+    expect(wrongSubRes.status).toBe(404);
+
+    currentAccountId = "acct_other";
+    const otherAcctRes = await GET(
+      new NextRequest(`http://localhost:3300/api/subtitles/${dsub115}?format=vtt`),
+      { params: Promise.resolve({ id: dsub115 }) },
+    );
+    expect(otherAcctRes.status).toBe(404);
+    currentAccountId = "acct_default";
+
+    // 3. Remote request on proxy-only drive (Quark) -> 403
+    remoteRequest = true;
+    const remoteQuarkRes = await GET(
+      new NextRequest(`http://localhost:3300/api/subtitles/${dsubQuark}?format=vtt`),
+      { params: Promise.resolve({ id: dsubQuark }) },
+    );
+    expect(remoteQuarkRes.status).toBe(403);
+    remoteRequest = false;
+
+    // 4. PATCH sets default dsub_ in account_settings; non-owned dsub_ -> 404
+    const patchOk = await PATCH(
+      new NextRequest(`http://localhost:3300/api/subtitles/${dsub115}`, {
+        method: "PATCH",
+        headers: sameOriginHeaders,
+        body: JSON.stringify({ isDefault: true }),
+      }),
+      { params: Promise.resolve({ id: dsub115 }) },
+    );
+    expect(patchOk.status).toBe(200);
+    expect(JSON.parse(accountSettings.get("acct_default::subtitle_defaults:anime:14223")!)).toEqual({
+      "1:E01": dsub115,
+    });
+
+    const patchForeign = await PATCH(
+      new NextRequest(`http://localhost:3300/api/subtitles/${dsubForeignSub}`, {
+        method: "PATCH",
+        headers: sameOriginHeaders,
+        body: JSON.stringify({ isDefault: true }),
+      }),
+      { params: Promise.resolve({ id: dsubForeignSub }) },
+    );
+    expect(patchForeign.status).toBe(404);
+
+    // 5. DELETE on valid dsub_ -> 409
+    const delDsub = await DELETE(
+      new NextRequest(`http://localhost:3300/api/subtitles/${dsub115}`, {
+        method: "DELETE",
+        headers: sameOriginHeaders,
+      }),
+      { params: Promise.resolve({ id: dsub115 }) },
+    );
+    expect(delDsub.status).toBe(409);
+    expect(await delDsub.json()).toEqual({ error: "网盘随片字幕请在网盘中管理" });
   });
 });

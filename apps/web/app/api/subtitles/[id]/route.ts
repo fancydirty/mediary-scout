@@ -1,22 +1,46 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
+  MAX_VIRTUAL_EMBY_SUBTITLE_BYTES,
   convertSubtitleToWebVtt,
+  decodeDriveSubtitleId,
   decodeSubtitleBytes,
   deleteLocalSubtitleFileAndRecord,
+  discoverCopyDirectoryMetadata,
   getSubtitleFormatSpec,
   normalizeSubtitleScopeKey,
+  resolveDriveSubtitleForWebPlayer,
   parseSubtitleDefaultsMap,
   readLocalSubtitleFile,
   sanitizeAssForBrowser,
   subtitleDefaultsSettingKey,
+  type ConnectedStorage,
+  type EpisodeCopy,
+  type VirtualEmbyContext,
 } from "@media-track/workflow";
 import { SUBTITLE_NO_STORE, requireSubtitleApiAuth } from "../../../../lib/subtitle-api-auth";
-import { getWorkflowRepository } from "../../../../lib/workflow-runtime";
+import { getWorkflowRepository, isRemoteRequest } from "../../../../lib/workflow-runtime";
+import {
+  getDownloadLinkCache,
+  getVirtualEmbyCatalogCache,
+  listCachedDriveDirectoryTree,
+  resolveCachedDriveDownloadLink,
+  streamProxiedSubtitle,
+} from "../../../../lib/virtual-emby-proxy";
 
 const ALLOWED_FORMATS = new Set(["", "vtt", "ass"]);
 const SUBTITLE_ID_RE = /^lsub_[a-f0-9]{16,64}$/i;
+const DRIVE_SUBTITLE_ID_RE = /^dsub_[A-Za-z0-9_-]{16,512}$/;
 const SUBTITLE_TRANSFORM_ETAG_VERSION = "v2";
 const subtitleDefaultsLocks = new Map<string, Promise<unknown>>();
+
+function driveSubtitleScope(itemId: string): { mediaType: "movie" | "tv" | "anime"; tmdbId: number; seasonNumber: number; episodeCode: string } | null {
+  const movie = /^mov_(\d+)$/.exec(itemId);
+  if (movie) return { mediaType: "movie", tmdbId: Number(movie[1]), seasonNumber: 0, episodeCode: "MOVIE" };
+  const episode = /^ep_(tv|an)_(\d+)_(\d+)_(\d+)$/.exec(itemId);
+  if (!episode) return null;
+  const seasonNumber = Number(episode[3]); const episodeNumber = Number(episode[4]);
+  return { mediaType: episode[1] === "an" ? "anime" : "tv", tmdbId: Number(episode[2]), seasonNumber, episodeCode: `S${String(seasonNumber).padStart(2, "0")}E${String(episodeNumber).padStart(2, "0")}` };
+}
 
 async function serializeSubtitleDefaultsWrite<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
   const prev = subtitleDefaultsLocks.get(lockKey) ?? Promise.resolve();
@@ -62,7 +86,7 @@ export async function GET(
 
   const { id } = await context.params;
   const trimmed = id?.trim() ?? "";
-  if (!trimmed || !/^lsub_[a-f0-9]{16,64}$/i.test(trimmed)) {
+  if (!trimmed || (!SUBTITLE_ID_RE.test(trimmed) && !DRIVE_SUBTITLE_ID_RE.test(trimmed))) {
     return NextResponse.json(
       { error: "无效的字幕 ID" },
       { status: 400, headers: SUBTITLE_NO_STORE },
@@ -78,6 +102,131 @@ export async function GET(
   }
 
   const repository = getWorkflowRepository();
+  if (trimmed.startsWith("dsub_")) {
+    const token = decodeDriveSubtitleId(trimmed);
+    if (!token) {
+      return NextResponse.json({ error: "无效的字幕 ID" }, { status: 400, headers: SUBTITLE_NO_STORE });
+    }
+    const ctx: VirtualEmbyContext = {
+      repository,
+      resolveDownloadLink: (link: { storage: ConnectedStorage; fileId: string }) =>
+        resolveCachedDriveDownloadLink({ ...link, signal: request.signal, cache: getDownloadLinkCache() }),
+      listDirectoryTree: ({ storage, directoryId, cacheOnly }) =>
+        listCachedDriveDirectoryTree({
+          storage,
+          directoryId,
+          ...(cacheOnly !== undefined ? { cacheOnly } : {}),
+          signal: request.signal,
+        }),
+      catalogCache: getVirtualEmbyCatalogCache(),
+    };
+    const resolved = await resolveDriveSubtitleForWebPlayer({
+      accountId: auth.accountId,
+      itemId: token.i,
+      storageId: token.s,
+      videoFileId: token.m,
+      subFileId: token.f,
+      ctx,
+      allowProxyStreams: !isRemoteRequest(request.headers),
+    });
+    if (!resolved.ok) {
+      return NextResponse.json({ error: resolved.error }, { status: resolved.status, headers: SUBTITLE_NO_STORE });
+    }
+    const spec = getSubtitleFormatSpec(resolved.ext)!;
+    const upstream = await streamProxiedSubtitle({
+      method: "GET",
+      signal: request.signal,
+      link: resolved.link,
+      storageId: token.s,
+      fileId: token.f,
+      fileName: resolved.fileName,
+      isText: spec.isText,
+      contentType: spec.contentType,
+      resolveFreshLink: (signal) =>
+        resolveCachedDriveDownloadLink({
+          storage: resolved.storage,
+          fileId: token.f,
+          signal,
+          cache: getDownloadLinkCache(),
+        }),
+    });
+    if (!upstream.ok) {
+      return NextResponse.json(
+        { error: "无法读取网盘字幕" },
+        { status: upstream.status, headers: SUBTITLE_NO_STORE },
+      );
+    }
+    const bytes = Buffer.from(await upstream.arrayBuffer());
+    if (bytes.byteLength > MAX_VIRTUAL_EMBY_SUBTITLE_BYTES) {
+      return NextResponse.json(
+        { error: "字幕文件超过 20 MiB 限制" },
+        { status: 502, headers: SUBTITLE_NO_STORE },
+      );
+    }
+    const etag = `"drive-v1-${Buffer.from(`${token.s}:${token.m}:${token.f}`).toString("base64url")}-${format || resolved.ext}"`;
+    const commonDriveHeaders = {
+      ETag: etag,
+      "Cache-Control": "private, max-age=300",
+      "Content-Security-Policy": "sandbox",
+      "X-Content-Type-Options": "nosniff",
+    };
+    if (matchesIfNoneMatch(request.headers.get("if-none-match"), etag)) {
+      return new NextResponse(null, { status: 304, headers: commonDriveHeaders });
+    }
+    if (format === "vtt") {
+      if (!spec.isText) {
+        return NextResponse.json(
+          { error: "图像字幕（PGS/SUP）暂不支持网页渲染，请使用外部或桌面播放器" },
+          { status: 415, headers: SUBTITLE_NO_STORE },
+        );
+      }
+      const text = decodeSubtitleBytes(bytes, resolved.fileName);
+      let vtt: string;
+      try {
+        vtt = convertSubtitleToWebVtt(text, resolved.ext);
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("SUBTITLE_ASS_INVALID")) {
+          return NextResponse.json(
+            { error: "字幕文件损坏或格式不受支持，暂无法转换" },
+            { status: 422, headers: SUBTITLE_NO_STORE },
+          );
+        }
+        throw err;
+      }
+      return new NextResponse(vtt, {
+        status: 200,
+        headers: { ...commonDriveHeaders, "Content-Type": "text/vtt; charset=utf-8" },
+      });
+    }
+    if (format === "ass") {
+      if (resolved.ext !== "ass" && resolved.ext !== "ssa") {
+        return NextResponse.json(
+          { error: "该字幕不是 ASS/SSA 特效字幕格式" },
+          { status: 415, headers: SUBTITLE_NO_STORE },
+        );
+      }
+      return new NextResponse(sanitizeAssForBrowser(decodeSubtitleBytes(bytes, resolved.fileName)), {
+        status: 200,
+        headers: { ...commonDriveHeaders, "Content-Type": "text/x-ssa; charset=utf-8" },
+      });
+    }
+    let driveBody: BodyInit;
+    if (spec.isText && (resolved.ext === "ass" || resolved.ext === "ssa")) {
+      driveBody = Buffer.from(sanitizeAssForBrowser(decodeSubtitleBytes(bytes, resolved.fileName)), "utf8");
+    } else if (spec.isText) {
+      driveBody = Buffer.from(decodeSubtitleBytes(bytes, resolved.fileName), "utf8");
+    } else {
+      driveBody = new Uint8Array(bytes);
+    }
+    return new NextResponse(driveBody, {
+      status: 200,
+      headers: {
+        ...commonDriveHeaders,
+        "Content-Type": spec.contentType,
+        "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(safeAsciiFilename(resolved.fileName, resolved.ext))}`,
+      },
+    });
+  }
   const record = repository.getLocalSubtitleById
     ? await repository.getLocalSubtitleById({ accountId: auth.accountId, id: trimmed })
     : null;
@@ -199,11 +348,8 @@ export async function PATCH(
 
   const { id } = await context.params;
   const trimmed = id?.trim() ?? "";
-  if (!trimmed || !SUBTITLE_ID_RE.test(trimmed)) {
-    return NextResponse.json(
-      { error: "无效的字幕 ID" },
-      { status: 400, headers: SUBTITLE_NO_STORE },
-    );
+  if (!trimmed || (!SUBTITLE_ID_RE.test(trimmed) && !DRIVE_SUBTITLE_ID_RE.test(trimmed))) {
+    return NextResponse.json({ error: "无效的字幕 ID" }, { status: 400, headers: SUBTITLE_NO_STORE });
   }
 
   let isDefault = true;
@@ -237,6 +383,115 @@ export async function PATCH(
   }
 
   const repository = getWorkflowRepository();
+  if (trimmed.startsWith("dsub_")) {
+    const token = decodeDriveSubtitleId(trimmed);
+    if (!token) {
+      return NextResponse.json({ error: "无效的字幕 ID" }, { status: 400, headers: SUBTITLE_NO_STORE });
+    }
+    const scope = driveSubtitleScope(token.i);
+    if (!scope) {
+      return NextResponse.json({ error: "无效的播放项目" }, { status: 400, headers: SUBTITLE_NO_STORE });
+    }
+    if (
+      typeof repository.getAccountSetting !== "function" ||
+      typeof repository.setAccountSetting !== "function"
+    ) {
+      return NextResponse.json(
+        { error: "当前存储不支持设置默认字幕" },
+        { status: 501, headers: SUBTITLE_NO_STORE },
+      );
+    }
+
+    const verifyDriveSubtitleOwnership = async (): Promise<boolean> => {
+      const [storages, allStates] = await Promise.all([
+        typeof repository.listConnectedStorages === "function"
+          ? repository.listConnectedStorages(auth.accountId)
+          : Promise.resolve([]),
+        typeof repository.listTrackedSeasonStates === "function"
+          ? repository.listTrackedSeasonStates({ accountId: auth.accountId, connectedStorageId: null })
+          : Promise.resolve([]),
+      ]);
+      const storage = storages.find((s) => s.id === token.s);
+      if (!storage) return false;
+      const matchingStates = allStates.filter(
+        (st) =>
+          st.title.tmdbId === scope.tmdbId &&
+          st.title.type === scope.mediaType &&
+          (scope.mediaType === "movie" || st.season.seasonNumber === scope.seasonNumber),
+      );
+      if (matchingStates.length === 0) return false;
+
+      const seasonIds = [...new Set(matchingStates.map((st) => st.season.id))];
+      const copies: EpisodeCopy[] = repository.listEpisodeCopiesForSeasons
+        ? await repository.listEpisodeCopiesForSeasons(seasonIds)
+        : repository.listEpisodeCopies
+          ? (await Promise.all(seasonIds.map((sid) => repository.listEpisodeCopies!(sid)))).flat()
+          : [];
+      const matchingCopy = copies.find(
+        (entry) =>
+          entry.fileStatus !== "missing_on_drive" &&
+          entry.storageId === token.s &&
+          entry.fileIds.includes(token.m) &&
+          (scope.mediaType === "movie" || entry.episodeCode === scope.episodeCode),
+      );
+      if (!matchingCopy) return false;
+      if ((matchingCopy.subtitleFiles ?? []).some((subtitle) => subtitle.fileId === token.f)) {
+        return true;
+      }
+
+      const dirState =
+        matchingStates.find(
+          (st) =>
+            st.season.id === matchingCopy.trackedSeasonId &&
+            st.connectedStorageId === token.s &&
+            st.season.storageDirectoryId.trim().length > 0,
+        ) ??
+        matchingStates.find(
+          (st) => st.connectedStorageId === token.s && st.season.storageDirectoryId.trim().length > 0,
+        );
+      if (!dirState || storage.status !== "active") return false;
+      try {
+        const tree = await listCachedDriveDirectoryTree({
+          storage,
+          directoryId: dirState.season.storageDirectoryId.trim(),
+          signal: request.signal,
+        });
+        if (!tree || tree.length === 0) return false;
+        const discovered = discoverCopyDirectoryMetadata({
+          tree,
+          videoFileId: token.m,
+          kind: scope.mediaType === "movie" ? "movie" : "episode",
+          ...(scope.mediaType !== "movie"
+            ? { seasonNumber: scope.seasonNumber, episodeCode: matchingCopy.episodeCode }
+            : {}),
+          boundSubtitleFileIds: matchingCopy.subtitleFiles?.map((f) => f.fileId) ?? [],
+          bindingSource: matchingCopy.bindingSource ?? null,
+        });
+        return discovered.subtitles.some((s) => s.fileId === token.f);
+      } catch {
+        return false;
+      }
+    };
+
+    if (!(await verifyDriveSubtitleOwnership())) {
+      return NextResponse.json({ error: "字幕不存在" }, { status: 404, headers: SUBTITLE_NO_STORE });
+    }
+
+    const settingKey = subtitleDefaultsSettingKey(scope.mediaType, scope.tmdbId);
+    const lockKey = `${auth.accountId}::${settingKey}`;
+    const updated = await serializeSubtitleDefaultsWrite(lockKey, async () => {
+      if (!(await verifyDriveSubtitleOwnership())) return false;
+      const defaults = parseSubtitleDefaultsMap(await repository.getAccountSetting(auth.accountId, settingKey));
+      const scopeKey = normalizeSubtitleScopeKey(scope.seasonNumber, scope.episodeCode);
+      if (isDefault) defaults[scopeKey] = trimmed;
+      else if (defaults[scopeKey] === trimmed) delete defaults[scopeKey];
+      await repository.setAccountSetting(auth.accountId, settingKey, JSON.stringify(defaults));
+      return true;
+    });
+    return updated
+      ? NextResponse.json({ ok: true, id: trimmed, isDefault }, { status: 200, headers: SUBTITLE_NO_STORE })
+      : NextResponse.json({ error: "字幕不存在" }, { status: 404, headers: SUBTITLE_NO_STORE });
+  }
   if (
     typeof repository.getAccountSetting !== "function" ||
     typeof repository.setAccountSetting !== "function"
@@ -300,11 +555,12 @@ export async function DELETE(
 
   const { id } = await context.params;
   const trimmed = id?.trim() ?? "";
-  if (!trimmed || !SUBTITLE_ID_RE.test(trimmed)) {
-    return NextResponse.json(
-      { error: "无效的字幕 ID" },
-      { status: 400, headers: SUBTITLE_NO_STORE },
-    );
+  if (!trimmed || (!SUBTITLE_ID_RE.test(trimmed) && !DRIVE_SUBTITLE_ID_RE.test(trimmed))) {
+    return NextResponse.json({ error: "无效的字幕 ID" }, { status: 400, headers: SUBTITLE_NO_STORE });
+  }
+  if (trimmed.startsWith("dsub_")) {
+    if (!decodeDriveSubtitleId(trimmed)) return NextResponse.json({ error: "无效的字幕 ID" }, { status: 400, headers: SUBTITLE_NO_STORE });
+    return NextResponse.json({ error: "网盘随片字幕请在网盘中管理" }, { status: 409, headers: SUBTITLE_NO_STORE });
   }
 
   const repository = getWorkflowRepository();

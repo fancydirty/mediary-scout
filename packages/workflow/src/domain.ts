@@ -549,6 +549,12 @@ export interface DriveSpaceCacheEntry {
 export type EpisodeCopyFileStatus = "present" | "missing_on_drive";
 
 /** One physical copy of an episode on a specific connected drive (`episode_copies`). */
+export interface EpisodeCopySubtitleFile {
+  fileId: string;
+  name: string;
+  sizeBytes: number;
+}
+
 export interface EpisodeCopy {
   trackedSeasonId: string;
   episodeCode: string;
@@ -562,6 +568,10 @@ export interface EpisodeCopy {
   fileStatus?: EpisodeCopyFileStatus;
   /** ISO timestamp when physical availability was last verified/updated. */
   verifiedAt?: string | null;
+  /** Bound same-directory external subtitle files. Legacy rows default to []. */
+  subtitleFiles?: EpisodeCopySubtitleFile[];
+  /** Source of the file-to-episode association; absent legacy rows behave as null. */
+  bindingSource?: import("./episode-binding.js").EpisodeCopyBindingSource | null;
 }
 
 /** Per-account watch progress & played state, synced by Virtual Emby and shown in the UI. */

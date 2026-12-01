@@ -88,6 +88,8 @@ export type SubtitleBinaryFetcher = (
 
 export interface LocalSubtitleLandResult {
   status: "succeeded" | "failed";
+  ambiguous?: Array<{ fileName: string; candidates: string[]; reason: string }>;
+  unmatched?: Array<{ fileName: string; reason: string }>;
   landedCount: number;
   deduplicatedCount: number;
   skippedCount: number;
@@ -554,6 +556,8 @@ function extractExplicitSeasonEpisode(filePathOrName: string): RegExpExecArray |
   return EXPLICIT_SEASON_EPISODE_RE.exec(basename) ?? EXPLICIT_SEASON_EPISODE_RE.exec(filePathOrName);
 }
 
+export type SubtitleTargetConfidence = "explicit" | "pattern" | "user";
+
 export function resolveSubtitleTargetForFile(input: {
   fileName: string;
   mediaType: MediaType;
@@ -562,12 +566,14 @@ export function resolveSubtitleTargetForFile(input: {
   targetEpisodeCode?: string;
   /** Seasons in scope for automatic package matching (TV/anime). */
   allowedSeasons?: readonly number[];
-  /** Fallback season when filename carries only an episode number (e.g. `EP03.ass` / `[03].ass`). */
+  /** Fallback season when filename carries only an episode number (e.g. `[03].ass`). */
   defaultSeasonNumber?: number;
-}): { seasonNumber: number; episodeCode: string } | null {
+}): { seasonNumber: number; episodeCode: string; confidence: SubtitleTargetConfidence } | null {
   if (input.mediaType === "movie") {
     if (isExtraOrTrailerPath(input.fileName)) return null;
-    return { seasonNumber: 0, episodeCode: "MOVIE" };
+    const confidence: SubtitleTargetConfidence =
+      input.targetEpisodeCode && input.targetEpisodeCode !== "auto" ? "user" : "explicit";
+    return { seasonNumber: 0, episodeCode: "MOVIE", confidence };
   }
 
   if (input.targetEpisodeCode && input.targetEpisodeCode !== "auto") {
@@ -583,7 +589,7 @@ export function resolveSubtitleTargetForFile(input: {
       return null;
     }
     const normalizedCode = `S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`;
-    return { seasonNumber: season, episodeCode: normalizedCode };
+    return { seasonNumber: season, episodeCode: normalizedCode, confidence: "user" };
   }
 
   if (isExtraOrTrailerPath(input.fileName)) return null;
@@ -600,23 +606,123 @@ export function resolveSubtitleTargetForFile(input: {
       return {
         seasonNumber: season,
         episodeCode: `S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`,
+        confidence: "explicit",
       };
     }
     return null;
   }
 
-  // 2. Fallback to single-season episode patterns on basename ONLY (never folder names like "Volume 2/").
+  // 2. Fallback to single-season strong episode patterns on basename ONLY (never folder names like "Volume 2/").
   const fallbackSeason =
     input.defaultSeasonNumber ??
     (input.allowedSeasons && input.allowedSeasons.length === 1 ? input.allowedSeasons[0] : undefined);
   if (fallbackSeason !== undefined && fallbackSeason >= 0) {
     const code = inferSubtitleEpisodeCode(path.win32.basename(input.fileName), fallbackSeason);
     if (code) {
-      return { seasonNumber: fallbackSeason, episodeCode: code };
+      return { seasonNumber: fallbackSeason, episodeCode: code, confidence: "pattern" };
     }
   }
 
   return null;
+}
+
+function partitionAutoSubtitleTargets<T>(input: {
+  entries: ReadonlyArray<{ item: T; cleanName: string; matchName: string }>;
+  mediaType: MediaType;
+  allowedSeasons?: readonly number[];
+  defaultSeasonNumber?: number;
+  targetSeasonNumber?: number;
+  targetEpisodeCode?: string;
+}): {
+  accepted: Array<{
+    item: T;
+    cleanName: string;
+    target: { seasonNumber: number; episodeCode: string; confidence: SubtitleTargetConfidence };
+  }>;
+  ambiguous: Array<{ fileName: string; candidates: string[]; reason: string }>;
+  unmatched: Array<{ fileName: string; reason: string }>;
+  skippedCount: number;
+} {
+  const isAutoSeries =
+    input.mediaType !== "movie" && (!input.targetEpisodeCode || input.targetEpisodeCode === "auto");
+  const allowedSet =
+    input.allowedSeasons && input.allowedSeasons.length > 0 ? new Set(input.allowedSeasons) : null;
+
+  const prelim: Array<{
+    item: T;
+    cleanName: string;
+    target: { seasonNumber: number; episodeCode: string; confidence: SubtitleTargetConfidence };
+  }> = [];
+  const unmatched: Array<{ fileName: string; reason: string }> = [];
+  let skippedCount = 0;
+
+  for (const entry of input.entries) {
+    const target = resolveSubtitleTargetForFile({
+      fileName: entry.matchName,
+      mediaType: input.mediaType,
+      ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
+      ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
+      ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
+      ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
+    });
+    if (!target) {
+      skippedCount += 1;
+      if (isAutoSeries && !isExtraOrTrailerPath(entry.matchName)) {
+        const explicit = extractExplicitSeasonEpisode(entry.matchName);
+        const isOutOfScopeExplicit =
+          explicit !== null &&
+          Number(explicit[1]) >= 0 &&
+          Number(explicit[2]) > 0 &&
+          allowedSet !== null &&
+          !allowedSet.has(Number(explicit[1]));
+        if (!isOutOfScopeExplicit) {
+          unmatched.push({
+            fileName: entry.cleanName,
+            reason: "无法从文件名确定所属集数",
+          });
+        }
+      }
+      continue;
+    }
+    prelim.push({ item: entry.item, cleanName: entry.cleanName, target });
+  }
+
+  const ambiguous: Array<{ fileName: string; candidates: string[]; reason: string }> = [];
+  if (!isAutoSeries) {
+    return { accepted: prelim, ambiguous, unmatched, skippedCount };
+  }
+
+  const patternCounts = new Map<string, number>();
+  const keyFor = (entry: (typeof prelim)[number]): string | null => {
+    if (entry.target.confidence !== "pattern") return null;
+    const spec = getSubtitleFormatSpec(entry.cleanName);
+    const meta = parseSubtitleMetadata(entry.cleanName);
+    return `${entry.target.seasonNumber}:${entry.target.episodeCode}:${meta.language}:${meta.title}:${spec?.ext ?? ""}`;
+  };
+
+  for (const entry of prelim) {
+    const k = keyFor(entry);
+    if (k !== null) {
+      patternCounts.set(k, (patternCounts.get(k) ?? 0) + 1);
+    }
+  }
+
+  const accepted: typeof prelim = [];
+  for (const entry of prelim) {
+    const k = keyFor(entry);
+    if (k !== null && (patternCounts.get(k) ?? 0) >= 2) {
+      skippedCount += 1;
+      ambiguous.push({
+        fileName: entry.cleanName,
+        candidates: [entry.target.episodeCode],
+        reason: "同一集存在多个相同语言与格式的候选字幕，已跳过以免挂错",
+      });
+      continue;
+    }
+    accepted.push(entry);
+  }
+
+  return { accepted, ambiguous, unmatched, skippedCount };
 }
 
 // ── Atomic Disk Storage + DB Persistence ─────────────────────────────────────
@@ -923,30 +1029,31 @@ export async function ingestAssrtSubtitlePackage(input: {
   if (directEntries.length > 0) {
     // Filter BEFORE downloading when TV/anime episode matching already excludes irrelevant files
     // (saves bandwidth & assrt rate limits on multi-season or mixed archives).
-    const targeted: Array<{
-      file: AssrtSubtitleFile;
-      cleanName: string;
-      target: { seasonNumber: number; episodeCode: string };
-    }> = [];
+    const directCandidates: Array<{ item: AssrtSubtitleFile; cleanName: string; matchName: string }> = [];
     for (const file of directEntries) {
       const cleanName = sanitizeSubtitleFileName(file.filename);
       if (!cleanName) continue;
-      const target = resolveSubtitleTargetForFile({
-        fileName: file.filename,
-        mediaType: input.mediaType,
-        ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
-        ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
-        ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
-        ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
-      });
-      if (target) {
-        targeted.push({ file, cleanName, target });
-      }
+      directCandidates.push({ item: file, cleanName, matchName: file.filename });
     }
+    const partitioned = partitionAutoSubtitleTargets({
+      entries: directCandidates,
+      mediaType: input.mediaType,
+      ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
+      ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
+      ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
+      ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
+    });
+    const targeted = partitioned.accepted.map((entry) => ({
+      file: entry.item,
+      cleanName: entry.cleanName,
+      target: entry.target,
+    }));
 
     if (targeted.length === 0) {
       return {
         status: "failed",
+        ...(partitioned.ambiguous.length > 0 ? { ambiguous: partitioned.ambiguous } : {}),
+        ...(partitioned.unmatched.length > 0 ? { unmatched: partitioned.unmatched } : {}),
         landedCount: 0,
         deduplicatedCount: 0,
         skippedCount: input.files.length,
@@ -1095,6 +1202,8 @@ export async function ingestAssrtSubtitlePackage(input: {
         : undefined;
     return {
       status: succeeded ? "succeeded" : "failed",
+      ...(partitioned.ambiguous.length > 0 ? { ambiguous: partitioned.ambiguous } : {}),
+      ...(partitioned.unmatched.length > 0 ? { unmatched: partitioned.unmatched } : {}),
       landedCount: savedSubtitles.length,
       deduplicatedCount,
       skippedCount,
@@ -1294,24 +1403,31 @@ async function persistSubtitlePayloads(input: {
   let skippedCount = 0;
   let lastError = input.fallbackError;
 
+  const validPayloads: Array<{
+    item: { fileName: string; matchName?: string; data: Buffer };
+    cleanName: string;
+    matchName: string;
+  }> = [];
   for (const item of input.payloads) {
     const clean = sanitizeSubtitleFileName(item.fileName);
     if (!clean) {
       skippedCount += 1;
       continue;
     }
-    const target = resolveSubtitleTargetForFile({
-      fileName: item.matchName ?? clean,
-      mediaType: input.mediaType,
-      ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
-      ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
-      ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
-      ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
-    });
-    if (!target) {
-      skippedCount += 1;
-      continue;
-    }
+    validPayloads.push({ item, cleanName: clean, matchName: item.matchName ?? clean });
+  }
+
+  const partitioned = partitionAutoSubtitleTargets({
+    entries: validPayloads,
+    mediaType: input.mediaType,
+    ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
+    ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
+    ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
+    ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
+  });
+  skippedCount += partitioned.skippedCount;
+
+  for (const { item, cleanName, target } of partitioned.accepted) {
     try {
       const saved = await saveLocalSubtitleFile({
         repository: input.repository,
@@ -1321,7 +1437,7 @@ async function persistSubtitlePayloads(input: {
         mediaType: input.mediaType,
         seasonNumber: target.seasonNumber,
         episodeCode: target.episodeCode,
-        fileName: clean,
+        fileName: cleanName,
         rawBytes: item.data,
         source: input.source,
         ...(input.sourceRef ? { sourceRef: input.sourceRef } : {}),
@@ -1339,6 +1455,8 @@ async function persistSubtitlePayloads(input: {
   const succeeded = savedSubtitles.length > 0;
   return {
     status: succeeded ? "succeeded" : "failed",
+    ...(partitioned.ambiguous.length > 0 ? { ambiguous: partitioned.ambiguous } : {}),
+    ...(partitioned.unmatched.length > 0 ? { unmatched: partitioned.unmatched } : {}),
     landedCount: savedSubtitles.length,
     deduplicatedCount,
     skippedCount,

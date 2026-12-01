@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { MockLanguageModelV3 } from "ai/test";
-import { inferSeasonFileEpisodeCode, runReplaceRequestV2AndPersist, runType3MonitoringV2AndPersist } from "../src/runner-v2.js";
+import {
+  explicitSeasonEpisodeCode,
+  legacyInferSeasonFileEpisodeCode,
+  runReplaceRequestV2AndPersist,
+  runType3MonitoringV2AndPersist,
+} from "../src/runner-v2.js";
+import { backfillVirtualEmbyCopies } from "../src/virtual-emby-backfill.js";
 import { FakeStorageExecutor } from "../src/fakes.js";
 import { InMemoryWorkflowRepository } from "../src/repository.js";
 import { createEpisodeStates, type MediaTitle, type ResourceSnapshot, type TrackedSeason } from "../src/domain.js";
@@ -31,7 +37,7 @@ describe("inferSeasonFileEpisodeCode — attribution-only reading of a file name
     ["三体2.38.mkv", null],
     ["Show AAC2.0 12.mkv", "S01E12"],
   ])("%s → %s", (name, expected) => {
-    expect(inferSeasonFileEpisodeCode(name, 1, null)).toBe(expected);
+    expect(legacyInferSeasonFileEpisodeCode(name, 1, null)).toBe(expected);
   });
 
   it.each([
@@ -44,7 +50,17 @@ describe("inferSeasonFileEpisodeCode — attribution-only reading of a file name
     // No name to show the executor's code was season-less: nothing.
     [undefined, "S01E03", null],
   ] as const)("in Season 02: %s (executor read %s) → %s", (name, explicit, expected) => {
-    expect(inferSeasonFileEpisodeCode(name, 2, explicit)).toBe(expected);
+    expect(legacyInferSeasonFileEpisodeCode(name, 2, explicit)).toBe(expected);
+  });
+
+  it("explicitSeasonEpisodeCode accepts ONLY explicit SxxEyy matching the season", () => {
+    expect(explicitSeasonEpisodeCode("伟大的长征.S01E34.2160p.mkv", 1)).toBe("S01E34");
+    expect(explicitSeasonEpisodeCode("Show.s2e07.mkv", 2)).toBe("S02E07");
+    expect(explicitSeasonEpisodeCode("Show.S01E03.mkv", 2)).toBeNull();
+    expect(explicitSeasonEpisodeCode("Show.Part2.mkv", 1)).toBeNull();
+    expect(explicitSeasonEpisodeCode("EP03.mkv", 1)).toBeNull();
+    expect(explicitSeasonEpisodeCode("38~4K.mp4", 1)).toBeNull();
+    expect(explicitSeasonEpisodeCode("[DBD-Raws][机动战士高达00][01][1080P].mkv", 1)).toBeNull();
   });
 });
 
@@ -282,5 +298,63 @@ describe("a mark on an opaquely named file is kept on the drive that has it (伟
     expect(await obtainedOn(repository, "cs_uc") ?? []).toEqual([]);
     expect(await obtainedOn(repository, "cs_115")).toEqual(["S01E01", "S01E02", "S01E03"]);
     expect((await repository.listEpisodeCopies(season.id)).filter((c) => c.storageId === "cs_uc")).toEqual([]);
+  });
+
+  it("historical backfill never guesses Show.Part2.mkv as S01E02 when no directory mapper is configured", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    await repository.upsertConnectedStorage({
+      id: "cs_115",
+      accountId: "acct_default",
+      provider: "pan115",
+      providerUid: "u115",
+      label: "115网盘",
+      payload: { cookie: "UID=1" },
+      createdAt: "2026-11-01T00:00:00.000Z",
+    });
+    const episodes = createEpisodeStates({
+      trackedSeasonId: season.id,
+      seasonNumber: 1,
+      totalEpisodes: 2,
+      latestAiredEpisode: 2,
+    }).map((ep) => ({ ...ep, obtained: true, verifiedFileIds: [] }));
+    await repository.saveWorkflowRunSnapshot({
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      title: tvTitle,
+      season: { ...season, storageDirectoryId: "dir_s1", totalEpisodes: 2, latestAiredEpisode: 2 },
+      workflowRun: {
+        id: "run_part2",
+        kind: "type2_init",
+        status: "succeeded",
+        trackedSeasonId: season.id,
+        startedAt: "2026-11-01T00:00:00.000Z",
+        finishedAt: "2026-11-01T00:01:00.000Z",
+        auditEvents: [],
+      },
+      episodes,
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+
+    const exec = new FakeStorageExecutor();
+    exec.listTree = async () => [{ path: "Show.Part2.mkv", providerFileId: "fid_part2", sizeBytes: 2_000_000_000 }];
+
+    const res = await backfillVirtualEmbyCopies({
+      repository,
+      accountId: "acct_default",
+      perDriveDelayMs: 0,
+      mapper: null,
+      createExecutor: () => exec,
+    });
+
+    expect(await repository.listEpisodeCopies(season.id)).toEqual([]);
+    expect(res.indexedEpisodes).toBe(0);
+    expect(res.failures).toEqual([
+      expect.objectContaining({
+        reasonCode: "naming_needs_model",
+      }),
+    ]);
   });
 });

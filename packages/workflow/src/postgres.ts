@@ -306,10 +306,14 @@ const SCHEMA = `
     recorded_at text NOT NULL,
     file_status text NOT NULL DEFAULT 'present',
     verified_at text,
+    subtitle_files jsonb NOT NULL DEFAULT '[]'::jsonb,
+    binding_source text,
     PRIMARY KEY (tracked_season_id, episode_code, storage_id)
   );
   ALTER TABLE episode_copies ADD COLUMN IF NOT EXISTS file_status text NOT NULL DEFAULT 'present';
   ALTER TABLE episode_copies ADD COLUMN IF NOT EXISTS verified_at text;
+  ALTER TABLE episode_copies ADD COLUMN IF NOT EXISTS subtitle_files jsonb NOT NULL DEFAULT '[]'::jsonb;
+  ALTER TABLE episode_copies ADD COLUMN IF NOT EXISTS binding_source text;
   CREATE TABLE IF NOT EXISTS playback_progress (
     account_id text NOT NULL,
     tmdb_id int NOT NULL,
@@ -1937,11 +1941,13 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         const explicitStatus = copy.fileStatus ?? null;
         const explicitVerifiedAt = copy.verifiedAt ?? null;
         await client.query(
-          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text) " +
+          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text, $11::jsonb, $12::text) " +
             "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
             // Unknown facts (no file ids, no size, no quality) never erase known ones.
             "file_ids = CASE WHEN jsonb_array_length(EXCLUDED.file_ids) > 0 THEN EXCLUDED.file_ids ELSE episode_copies.file_ids END, " +
+            "subtitle_files = CASE WHEN jsonb_array_length(EXCLUDED.file_ids) > 0 AND episode_copies.file_ids <> EXCLUDED.file_ids THEN EXCLUDED.subtitle_files WHEN jsonb_array_length(EXCLUDED.subtitle_files) > 0 THEN EXCLUDED.subtitle_files ELSE episode_copies.subtitle_files END, " +
+            "binding_source = CASE WHEN jsonb_array_length(EXCLUDED.file_ids) > 0 AND episode_copies.file_ids <> EXCLUDED.file_ids THEN EXCLUDED.binding_source ELSE COALESCE(EXCLUDED.binding_source, episode_copies.binding_source) END, " +
             "size_bytes = COALESCE(EXCLUDED.size_bytes, episode_copies.size_bytes), " +
             "quality = COALESCE(EXCLUDED.quality, episode_copies.quality), " +
             "run_id = EXCLUDED.run_id, recorded_at = EXCLUDED.recorded_at, " +
@@ -1967,10 +1973,31 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
             copy.recordedAt,
             explicitStatus,
             explicitVerifiedAt,
+            JSON.stringify(copy.subtitleFiles ?? []),
+            copy.bindingSource ?? null,
           ],
         );
       }
     });
+  }
+
+  async upsertIndexedEpisodeCopies(copies: readonly EpisodeCopy[]): Promise<number> {
+    if (copies.length === 0) return 0;
+    await this.ensureSchema();
+    let changed = 0;
+    await this.withTransaction(async (client) => {
+      for (const copy of copies) {
+        const res = await client.query(
+          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text, $11::jsonb, $12::text) " +
+            "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET file_ids = EXCLUDED.file_ids, size_bytes = COALESCE(EXCLUDED.size_bytes, episode_copies.size_bytes), quality = COALESCE(EXCLUDED.quality, episode_copies.quality), subtitle_files = EXCLUDED.subtitle_files, binding_source = EXCLUDED.binding_source, run_id = EXCLUDED.run_id, recorded_at = EXCLUDED.recorded_at, verified_at = EXCLUDED.verified_at " +
+            "WHERE episode_copies.file_status = 'present' AND jsonb_array_length(episode_copies.file_ids) = 0",
+          [copy.trackedSeasonId, copy.episodeCode, copy.storageId, JSON.stringify(copy.fileIds), copy.sizeBytes, copy.quality, copy.runId, copy.recordedAt, copy.fileStatus ?? null, copy.verifiedAt ?? null, JSON.stringify(copy.subtitleFiles ?? []), copy.bindingSource ?? null],
+        );
+        changed += Number(res.rowCount ?? 0);
+      }
+    });
+    return changed;
   }
 
   async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {
@@ -1980,8 +2007,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     await this.withTransaction(async (client) => {
       for (const copy of copies) {
         const res = await client.query(
-          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text) " +
+          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text, $11::jsonb, $12::text) " +
             "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO NOTHING",
           [
             copy.trackedSeasonId,
@@ -1994,6 +2021,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
             copy.recordedAt,
             copy.fileStatus ?? null,
             copy.verifiedAt ?? null,
+            JSON.stringify(copy.subtitleFiles ?? []),
+            copy.bindingSource ?? null,
           ],
         );
         inserted += Number(res.rowCount ?? 0);
@@ -2070,7 +2099,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   async listEpisodeCopies(trackedSeasonId: string): Promise<EpisodeCopy[]> {
     await this.ensureSchema();
     const result = await this.pool.query<PgEpisodeCopyRow>(
-      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at " +
+      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source " +
         "FROM episode_copies WHERE tracked_season_id = $1 ORDER BY episode_code, storage_id",
       [trackedSeasonId],
     );
@@ -2081,7 +2110,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     if (trackedSeasonIds.length === 0) return [];
     await this.ensureSchema();
     const result = await this.pool.query<PgEpisodeCopyRow>(
-      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at " +
+      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source " +
         "FROM episode_copies WHERE tracked_season_id = ANY($1::text[]) ORDER BY tracked_season_id, episode_code, storage_id",
       [[...trackedSeasonIds]],
     );
@@ -3580,6 +3609,8 @@ interface PgEpisodeCopyRow {
   recorded_at: string;
   file_status: string | null;
   verified_at: string | null;
+  subtitle_files?: unknown;
+  binding_source?: string | null;
 }
 
 function mapPgEpisodeCopyRow(row: PgEpisodeCopyRow): EpisodeCopy {
@@ -3598,6 +3629,23 @@ function mapPgEpisodeCopyRow(row: PgEpisodeCopyRow): EpisodeCopy {
   }
   if (row.verified_at) {
     out.verifiedAt = String(row.verified_at);
+  }
+  const subtitleFiles = Array.isArray(row.subtitle_files)
+    ? row.subtitle_files.filter(
+        (f): f is { fileId: string; name: string; sizeBytes: number } =>
+          Boolean(f) && typeof f.fileId === "string" && typeof f.name === "string" && typeof f.sizeBytes === "number",
+      )
+    : [];
+  if (subtitleFiles.length > 0) {
+    out.subtitleFiles = subtitleFiles;
+  }
+  if (
+    row.binding_source === "agent" ||
+    row.binding_source === "explicit_name" ||
+    row.binding_source === "directory_mapper" ||
+    row.binding_source === "legacy"
+  ) {
+    out.bindingSource = row.binding_source;
   }
   return out;
 }

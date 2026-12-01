@@ -248,6 +248,69 @@ describe("discoverCopyDirectoryMetadata", () => {
       }).subtitles.map((s) => s.fileId),
     ).toEqual(["sub_ep_dc"]);
   });
+
+  it("prioritizes boundSubtitleFileIds first, disables episode-code fallback for agent/directory_mapper bindings, and rejects loose Show.Part2.ass", () => {
+    const tree: PackageTreeFile[] = [
+      { path: "[DBD-Raws][机动战士高达00][01][1080P].mkv", providerFileId: "vid_g01", sizeBytes: 1_200_000_000 },
+      { path: "Subs/custom_bound_track.ass", providerFileId: "sub_bound", sizeBytes: 80_000 },
+      { path: "[DBD-Raws][机动战士高达00][01][1080P].sc.ass", providerFileId: "sub_stem", sizeBytes: 85_000 },
+      { path: "[OtherGroup][Gundam 00][01][CHS].ass", providerFileId: "sub_ep_fallback", sizeBytes: 75_000 },
+      { path: "Show.Part2.ass", providerFileId: "sub_part2", sizeBytes: 60_000 },
+    ];
+
+    // 1. Bound subtitle has matchRank -1 -> included and ranked BEFORE stem match, while
+    //    bindingSource="agent" disables episode-code fallback (`sub_ep_fallback` excluded!).
+    const agentMeta = discoverCopyDirectoryMetadata({
+      tree,
+      videoFileId: "vid_g01",
+      kind: "episode",
+      seasonNumber: 1,
+      episodeCode: "S01E01",
+      boundSubtitleFileIds: ["sub_bound"],
+      bindingSource: "agent",
+    });
+    expect(agentMeta.subtitles.map((s) => s.fileId)).toEqual(["sub_bound", "sub_stem"]);
+
+    // 2. bindingSource="directory_mapper" also disables episode-code fallback.
+    const mapperMeta = discoverCopyDirectoryMetadata({
+      tree,
+      videoFileId: "vid_g01",
+      kind: "episode",
+      seasonNumber: 1,
+      episodeCode: "S01E01",
+      bindingSource: "directory_mapper",
+    });
+    expect(mapperMeta.subtitles.map((s) => s.fileId)).toEqual(["sub_stem"]);
+
+    // 3. Legacy / null bindingSource keeps strong bracket pattern `[01]`, while `Show.Part2.ass` is NEVER inferred as S01E02!
+    expect(
+      discoverCopyDirectoryMetadata({
+        tree: [
+          { path: "Show.S01E02.mkv", providerFileId: "vid_e02", sizeBytes: 800_000_000 },
+          { path: "Show.Part2.ass", providerFileId: "sub_part2", sizeBytes: 60_000 },
+        ],
+        videoFileId: "vid_e02",
+        kind: "episode",
+        seasonNumber: 1,
+        episodeCode: "S01E02",
+        bindingSource: "legacy",
+      }).subtitles,
+    ).toEqual([]);
+
+    expect(
+      discoverCopyDirectoryMetadata({
+        tree: [
+          { path: "86.S01E01.mkv", providerFileId: "vid_86_e01", sizeBytes: 800_000_000 },
+          { path: "[Sub][86 - Eighty Six][01][1080p].ass", providerFileId: "sub_86_e01", sizeBytes: 70_000 },
+        ],
+        videoFileId: "vid_86_e01",
+        kind: "episode",
+        seasonNumber: 1,
+        episodeCode: "S01E01",
+        bindingSource: null,
+      }).subtitles.map((s) => s.fileId),
+    ).toEqual(["sub_86_e01"]);
+  });
 });
 
 describe("DriveDirectoryTreeCache", () => {

@@ -20,10 +20,19 @@
  */
 
 import type { ConnectedStorage } from "./account-credentials.js";
-import type { EpisodeCopy } from "./domain.js";
+import type { EpisodeCopy, MediaType, PackageTreeFile } from "./domain.js";
 import type { StorageExecutor } from "./ports.js";
 import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
-import { inferSeasonFileEpisodeCode } from "./runner-v2.js";
+import {
+  explicitSeasonEpisodeCode,
+  getSubtitleFormatSpec,
+  inferVideoContainerFromPath,
+  isExtraOrTrailerPath,
+  isSiblingOrSubtitleSubdir,
+  MAX_VIRTUAL_EMBY_SUBTITLE_BYTES,
+  videoStemMatchSuffix,
+} from "./virtual-emby-subtitles.js";
+import { verifyPlaybackIndexMappings, type PlaybackIndexDirectoryMapper, type PlaybackIndexDirectoryFile, type PlaybackIndexMapperInput } from "./playback-index-mapper.js";
 import { isBrandStorageAuthError } from "./storage-auth-error.js";
 
 const DEFAULT_PER_DRIVE_DELAY_MS = 150;
@@ -53,7 +62,18 @@ export interface VirtualEmbyBackfillProgress {
   skippedEmptySeasons: number;
   failedSeasons: number;
   errors: string[];
+  failures: VirtualEmbyBackfillFailure[];
 }
+
+export interface VirtualEmbyBackfillFailure {
+  title: string;
+  seasonNumber: number | null;
+  driveLabel: string;
+  reasonCode: "auth_expired" | "directory_missing" | "naming_needs_model" | "mapper_limit" | "mapper_failed" | "list_failed" | "cancelled";
+  reason: string;
+}
+
+export interface VirtualEmbyBackfillScope { tmdbId: number; mediaType: MediaType }
 
 export interface VirtualEmbyBackfillResult extends VirtualEmbyBackfillProgress {
   cancelled: boolean;
@@ -66,6 +86,7 @@ interface CandidateSeason {
   /** Episode codes that already have ANY `episode_copies` row (present OR missing_on_drive)
    *  on `(state.season.id, storage.id)`. Never overwritten or resurrected. */
   existingCodes: Set<string>;
+  existingCopies: EpisodeCopy[];
 }
 
 function selectCandidateSeasons(
@@ -94,8 +115,7 @@ function selectCandidateSeasons(
   }
   if (eligible.length === 0) return [];
 
-  // Index existing copies by (trackedSeasonId, storageId) -> Set<episodeCode>
-  // Note: includes BOTH `present` and `missing_on_drive` rows so tombstones are never resurrected.
+  // Existing tombstones are excluded from candidates forever; present empty rows remain healable.
   const existingCodesBySeasonStorage = new Map<string, Set<string>>();
   for (const copy of existingCopies) {
     const key = `${copy.trackedSeasonId}::${copy.storageId}`;
@@ -104,7 +124,7 @@ function selectCandidateSeasons(
       set = new Set<string>();
       existingCodesBySeasonStorage.set(key, set);
     }
-    set.add(copy.episodeCode);
+    if (copy.fileStatus === "missing_on_drive" || copy.fileIds.length > 0) set.add(copy.episodeCode);
   }
 
   const candidates: CandidateSeason[] = [];
@@ -112,9 +132,10 @@ function selectCandidateSeasons(
     const existingCodes =
       existingCodesBySeasonStorage.get(`${state.season.id}::${storage.id}`) ?? new Set<string>();
     if (state.title.type === "movie") {
-      // Movie needs backfill only when this (season, storage) has NO episode_copies row at all.
-      if (existingCodes.size === 0) {
-        candidates.push({ state, storage, existingCodes });
+      // A present empty movie row is healable; non-empty or tombstone rows stay authoritative.
+      const movieCopies = existingCopies.filter((copy) => copy.trackedSeasonId === state.season.id && copy.storageId === storage.id);
+      if (!movieCopies.some((copy) => copy.episodeCode === "S01E01" && (copy.fileStatus === "missing_on_drive" || copy.fileIds.length > 0))) {
+        candidates.push({ state, storage, existingCodes, existingCopies: movieCopies });
       }
       continue;
     }
@@ -122,7 +143,7 @@ function selectCandidateSeasons(
       (ep) => ep.obtained && !existingCodes.has(ep.episodeCode),
     );
     if (hasUnindexedObtained) {
-      candidates.push({ state, storage, existingCodes });
+      candidates.push({ state, storage, existingCodes, existingCopies: existingCopies.filter((copy) => copy.trackedSeasonId === state.season.id && copy.storageId === storage.id) });
     }
   }
   return candidates;
@@ -155,6 +176,7 @@ export function countUnindexedSeasonsFromLoadedData(
 async function loadCandidateSeasons(
   repository: WorkflowRepository,
   accountId: string,
+  scope?: VirtualEmbyBackfillScope,
 ): Promise<CandidateSeason[]> {
   const [allStates, storages] = await Promise.all([
     repository.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
@@ -167,7 +189,8 @@ async function loadCandidateSeasons(
         .filter(
           (st) =>
             Boolean(st.connectedStorageId && activeStorageIds.has(st.connectedStorageId)) &&
-            st.season.storageDirectoryId.trim().length > 0,
+            st.season.storageDirectoryId.trim().length > 0 &&
+            (!scope || (st.title.tmdbId === scope.tmdbId && st.title.type === scope.mediaType)),
         )
         .map((st) => st.season.id),
     ),
@@ -180,7 +203,8 @@ async function loadCandidateSeasons(
       ? (await Promise.all(distinctSeasonIds.map((id) => repository.listEpisodeCopies!(id)))).flat()
       : [];
 
-  return selectCandidateSeasons(allStates, storages, existingCopies);
+  const selected = selectCandidateSeasons(allStates, storages, existingCopies);
+  return scope ? selected.filter((candidate) => candidate.state.title.tmdbId === scope.tmdbId && candidate.state.title.type === scope.mediaType) : selected;
 }
 
 /** Fast DB-only count of legacy tracked seasons with a known `storageDirectoryId` on an active
@@ -188,8 +212,9 @@ async function loadCandidateSeasons(
 export async function countUnindexedVirtualEmbySeasons(
   repository: WorkflowRepository,
   accountId: string,
+  scope?: VirtualEmbyBackfillScope,
 ): Promise<VirtualEmbyUnindexedCounts> {
-  const candidates = await loadCandidateSeasons(repository, accountId);
+  const candidates = await loadCandidateSeasons(repository, accountId, scope);
   let unindexedMovies = 0;
   let unindexedSeriesSeasons = 0;
   for (const c of candidates) {
@@ -224,10 +249,28 @@ function filterOutTinySamples<T extends { id: string; sizeBytes: number }>(sorte
   return kept.length > 0 ? kept : [sortedDesc[0]!];
 }
 
+function baseNameOfPath(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+function parentDirOfPath(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const idx = normalized.lastIndexOf("/");
+  return idx >= 0 ? normalized.slice(0, idx) : "";
+}
+
+function stripExt(fileName: string): string {
+  const dot = fileName.lastIndexOf(".");
+  return dot > 0 ? fileName.slice(0, dot) : fileName;
+}
+
 function buildCopiesFromDirectoryListing(
   candidate: CandidateSeason,
-  videoFiles: readonly { id: string; name?: string; sizeBytes: number; episodeCode: string | null }[],
+  videoFiles: readonly { id: string; name?: string; path?: string; sizeBytes: number; episodeCode: string | null }[],
   nowIso: string,
+  subtitleFiles: readonly PackageTreeFile[] = [],
 ): EpisodeCopy[] {
   if (videoFiles.length === 0) return [];
   const { state, storage, existingCodes } = candidate;
@@ -242,6 +285,25 @@ function buildCopiesFromDirectoryListing(
     const filtered = filterOutTinySamples(sortVideosDesc(featureCandidates));
     const primary = filtered[0];
     if (!primary?.id) return [];
+    const primaryParent = parentDirOfPath(primary.path ?? primary.name ?? "");
+    const boundSubtitles =
+      featureCandidates.length === 1
+        ? subtitleFiles
+            .filter((file) => {
+              const spec = getSubtitleFormatSpec(file.path);
+              return (
+                Boolean(spec && spec.isText) &&
+                file.sizeBytes <= MAX_VIRTUAL_EMBY_SUBTITLE_BYTES &&
+                !isExtraOrTrailerPath(file.path) &&
+                isSiblingOrSubtitleSubdir(parentDirOfPath(file.path), primaryParent)
+              );
+            })
+            .map((file) => ({
+              fileId: file.providerFileId,
+              name: baseNameOfPath(file.path),
+              sizeBytes: file.sizeBytes,
+            }))
+        : [];
     return [
       {
         trackedSeasonId: state.season.id,
@@ -254,19 +316,21 @@ function buildCopiesFromDirectoryListing(
         recordedAt: nowIso,
         fileStatus: "present",
         verifiedAt: nowIso,
+        ...(boundSubtitles.length > 0 ? { subtitleFiles: boundSubtitles } : {}),
+        bindingSource: "explicit_name",
       },
     ];
   }
 
-  // TV / Anime: map video files into episode codes using the canonical season-directory parser,
+  // TV / Anime: map only strongly explicit names before asking the optional semantic mapper,
   // restricted strictly to episodes marked `obtained` so stray/unverified files are never exposed.
   const obtainedCodes = new Set(
     state.episodes.filter((ep) => ep.obtained).map((ep) => ep.episodeCode),
   );
-  const filesByCode = new Map<string, Array<{ id: string; sizeBytes: number }>>();
+  const filesByCode = new Map<string, Array<{ id: string; name: string; path: string; sizeBytes: number }>>();
   for (const vf of videoFiles) {
     if (!vf.id || !vf.name?.trim() || isExtraOrTrailerFileName(vf.name)) continue;
-    const code = inferSeasonFileEpisodeCode(vf.name, state.season.seasonNumber, vf.episodeCode);
+    const code = explicitSeasonEpisodeCode(vf.name, state.season.seasonNumber);
     if (!code) continue;
     if (!obtainedCodes.has(code) || existingCodes.has(code)) continue;
     let bucket = filesByCode.get(code);
@@ -274,35 +338,73 @@ function buildCopiesFromDirectoryListing(
       bucket = [];
       filesByCode.set(code, bucket);
     }
-    bucket.push({ id: vf.id, sizeBytes: vf.sizeBytes });
+    bucket.push({ id: vf.id, name: vf.name, path: vf.path ?? vf.name, sizeBytes: vf.sizeBytes });
   }
+
+  const allVideoEntries = videoFiles
+    .filter((vf): vf is { id: string; name: string; path?: string; sizeBytes: number; episodeCode: string | null } => Boolean(vf.id && vf.name?.trim()))
+    .map((vf) => ({ id: vf.id, name: vf.name, parent: parentDirOfPath(vf.path ?? vf.name) }));
 
   const out: EpisodeCopy[] = [];
   for (const [episodeCode, rawFiles] of filesByCode.entries()) {
     const filtered = filterOutTinySamples(sortVideosDesc(rawFiles));
-    const dedupIds: string[] = [];
+    const dedupFiles: Array<{ id: string; name: string; path: string; sizeBytes: number }> = [];
     const seen = new Set<string>();
     let totalSize = 0;
     for (const f of filtered) {
       if (seen.has(f.id)) continue;
       seen.add(f.id);
-      dedupIds.push(f.id);
+      dedupFiles.push(f);
       if (Number.isFinite(f.sizeBytes) && f.sizeBytes > 0) {
         totalSize += f.sizeBytes;
       }
     }
-    if (dedupIds.length === 0) continue;
+    if (dedupFiles.length === 0) continue;
+
+    const matchedSubs: Array<{ fileId: string; name: string; sizeBytes: number }> = [];
+    const seenSubIds = new Set<string>();
+    for (const sub of subtitleFiles) {
+      if (!sub.providerFileId || seenSubIds.has(sub.providerFileId)) continue;
+      const spec = getSubtitleFormatSpec(sub.path);
+      if (!spec || !spec.isText) continue;
+      if (sub.sizeBytes > MAX_VIRTUAL_EMBY_SUBTITLE_BYTES || isExtraOrTrailerPath(sub.path)) continue;
+      const subName = baseNameOfPath(sub.path);
+      const subParent = parentDirOfPath(sub.path);
+      const owningVideo = dedupFiles.find((vid) => {
+        const vidParent = parentDirOfPath(vid.path);
+        if (!isSiblingOrSubtitleSubdir(subParent, vidParent)) return false;
+        const suffix = videoStemMatchSuffix(subName, vid.name);
+        if (suffix === null) return false;
+        if (suffix && isExtraOrTrailerFileName(suffix)) return false;
+        const vidStemLen = stripExt(vid.name).trim().length;
+        const claimedByLongerSibling = allVideoEntries.some(
+          (other) =>
+            other.id !== vid.id &&
+            other.parent === vidParent &&
+            videoStemMatchSuffix(subName, other.name) !== null &&
+            stripExt(other.name).trim().length > vidStemLen,
+        );
+        return !claimedByLongerSibling;
+      });
+      if (owningVideo) {
+        seenSubIds.add(sub.providerFileId);
+        matchedSubs.push({ fileId: sub.providerFileId, name: subName, sizeBytes: sub.sizeBytes });
+      }
+    }
+
     out.push({
       trackedSeasonId: state.season.id,
       episodeCode,
       storageId: storage.id,
-      fileIds: dedupIds,
+      fileIds: dedupFiles.map((f) => f.id),
       sizeBytes: totalSize > 0 ? totalSize : null,
       quality,
       runId: BACKFILL_RUN_ID,
       recordedAt: nowIso,
       fileStatus: "present",
       verifiedAt: nowIso,
+      ...(matchedSubs.length > 0 ? { subtitleFiles: matchedSubs } : {}),
+      bindingSource: "explicit_name",
     });
   }
   return out;
@@ -330,6 +432,8 @@ export async function backfillVirtualEmbyCopies(input: {
   repository: WorkflowRepository;
   accountId: string;
   createExecutor: (storage: ConnectedStorage) => StorageExecutor;
+  scope?: VirtualEmbyBackfillScope;
+  mapper?: PlaybackIndexDirectoryMapper | null;
   now?: () => Date;
   perDriveDelayMs?: number;
   onProgress?: (progress: VirtualEmbyBackfillProgress) => void;
@@ -338,7 +442,7 @@ export async function backfillVirtualEmbyCopies(input: {
   const startedMs = Date.now();
   const nowFn = input.now ?? (() => new Date());
   const perDriveDelayMs = input.perDriveDelayMs ?? DEFAULT_PER_DRIVE_DELAY_MS;
-  const candidates = await loadCandidateSeasons(input.repository, input.accountId);
+  const candidates = await loadCandidateSeasons(input.repository, input.accountId, input.scope);
 
   const progress: VirtualEmbyBackfillProgress = {
     totalSeasons: candidates.length,
@@ -348,9 +452,10 @@ export async function backfillVirtualEmbyCopies(input: {
     skippedEmptySeasons: 0,
     failedSeasons: 0,
     errors: [],
+    failures: [],
   };
   const emitProgress = () => {
-    input.onProgress?.({ ...progress, errors: [...progress.errors] });
+    input.onProgress?.({ ...progress, errors: [...progress.errors], failures: progress.failures.slice(0, 50) });
   };
   emitProgress();
 
@@ -359,6 +464,8 @@ export async function backfillVirtualEmbyCopies(input: {
   }
 
   let cancelled = false;
+  let mapperCalls = 0;
+  const addFailure = (failure: VirtualEmbyBackfillFailure) => { if (progress.failures.length < 50) progress.failures.push(failure); };
   // Group candidates by storageId so different drives scan in parallel while each
   // single drive lists directories strictly one by one.
   const byDrive = new Map<string, { storage: ConnectedStorage; items: CandidateSeason[] }>();
@@ -379,6 +486,16 @@ export async function backfillVirtualEmbyCopies(input: {
         if (remaining > 0) {
           progress.failedSeasons += remaining;
           progress.scannedSeasons += remaining;
+          for (let j = startIndex; j < items.length; j += 1) {
+            const rem = items[j]!;
+            addFailure({
+              title: rem.state.title.title,
+              seasonNumber: rem.state.title.type === "movie" ? null : rem.state.season.seasonNumber,
+              driveLabel: storage.label || storage.provider,
+              reasonCode: "cancelled",
+              reason: "索引任务已取消",
+            });
+          }
           progress.errors.push(
             `${storage.label || storage.provider}: 索引已取消，剩余 ${remaining} 个目录未处理`,
           );
@@ -417,17 +534,167 @@ export async function backfillVirtualEmbyCopies(input: {
           }
         }
         try {
-          const videoFiles = await executor.listVideoFiles(candidate.state.season.storageDirectoryId);
+          const tree = await executor.listTree({ directoryId: candidate.state.season.storageDirectoryId, maxDepth: 2 });
+          const videos = tree.filter((file) => inferVideoContainerFromPath(file.path) !== null && !isExtraOrTrailerFileName(file.path));
+          const subtitles = tree.filter((file) => {
+            const spec = getSubtitleFormatSpec(file.path);
+            return spec !== null && spec.isText && file.sizeBytes <= MAX_VIRTUAL_EMBY_SUBTITLE_BYTES;
+          });
+          const videoFiles = videos.map((file) => ({
+            id: file.providerFileId,
+            ...(baseNameOfPath(file.path) ? { name: baseNameOfPath(file.path) } : {}),
+            path: file.path,
+            sizeBytes: file.sizeBytes,
+            episodeCode: null,
+          }));
           const nowIso = nowFn().toISOString();
-          const newCopies = buildCopiesFromDirectoryListing(candidate, videoFiles, nowIso);
+          const newCopies = buildCopiesFromDirectoryListing(candidate, videoFiles, nowIso, subtitles);
+          const explicitCodes = new Set(newCopies.map((copy) => copy.episodeCode));
+          const targetCodes = candidate.state.episodes
+            .filter((episode) => episode.obtained && !candidate.existingCodes.has(episode.episodeCode) && !explicitCodes.has(episode.episodeCode))
+            .map((episode) => episode.episodeCode);
+          const nonExplicitVideos = videos.filter(
+            (file) => !explicitSeasonEpisodeCode(baseNameOfPath(file.path), candidate.state.season.seasonNumber),
+          );
+          let mappingFailed = false;
+          if (candidate.state.title.type !== "movie" && targetCodes.length > 0 && nonExplicitVideos.length > 0) {
+            if (!input.mapper) {
+              mappingFailed = true;
+              const failure: VirtualEmbyBackfillFailure = {
+                title: candidate.state.title.title,
+                seasonNumber: candidate.state.season.seasonNumber,
+                driveLabel: storage.label || storage.provider,
+                reasonCode: "naming_needs_model",
+                reason: "文件命名不规范，需要配置 AI 模型才能自动识别集数",
+              };
+              addFailure(failure);
+              if (progress.errors.length < 50) progress.errors.push(`${failure.title}: ${failure.reason}`);
+            } else if (mapperCalls >= 30) {
+              mappingFailed = true;
+              const failure: VirtualEmbyBackfillFailure = {
+                title: candidate.state.title.title,
+                seasonNumber: candidate.state.season.seasonNumber,
+                driveLabel: storage.label || storage.provider,
+                reasonCode: "mapper_limit",
+                reason: "本次已达自动识别上限，稍后再试",
+              };
+              addFailure(failure);
+              if (progress.errors.length < 50) progress.errors.push(`${failure.title}: ${failure.reason}`);
+            } else {
+              mapperCalls += 1;
+              const allFiles: PlaybackIndexDirectoryFile[] = [
+                ...videos.map((file) => ({
+                  id: file.providerFileId,
+                  name: baseNameOfPath(file.path).slice(0, 160),
+                  sizeBytes: file.sizeBytes,
+                  kind: "video" as const,
+                })),
+                ...subtitles.map((file) => ({
+                  id: file.providerFileId,
+                  name: baseNameOfPath(file.path).slice(0, 160),
+                  sizeBytes: file.sizeBytes,
+                  kind: "subtitle" as const,
+                })),
+              ].sort((a, b) => a.name.localeCompare(b.name));
+              const episodeCount =
+                candidate.state.episodes.length > 0
+                  ? candidate.state.episodes.length
+                  : candidate.state.season.totalEpisodes || null;
+              const mapperInput: PlaybackIndexMapperInput = {
+                title: candidate.state.title.title,
+                originalTitle: candidate.state.title.originalTitle,
+                mediaType: candidate.state.title.type === "anime" ? "anime" : "tv",
+                seasonNumber: candidate.state.season.seasonNumber,
+                episodeCount,
+                targetEpisodeCodes: targetCodes,
+                files: allFiles.slice(0, 400),
+              };
+              try {
+                const rawMappings = await input.mapper(mapperInput, input.signal);
+                const verified = verifyPlaybackIndexMappings(mapperInput, rawMappings);
+                if (verified.accepted.length === 0) {
+                  mappingFailed = true;
+                  const failure: VirtualEmbyBackfillFailure = {
+                    title: candidate.state.title.title,
+                    seasonNumber: candidate.state.season.seasonNumber,
+                    driveLabel: storage.label || storage.provider,
+                    reasonCode: "mapper_failed",
+                    reason:
+                      allFiles.length > 400
+                        ? "目录文件超过 400 项（已按名称截断）且 AI 未返回可核验的集数映射"
+                        : "AI 未返回可核验的集数映射",
+                  };
+                  addFailure(failure);
+                  if (progress.errors.length < 50) progress.errors.push(`${failure.title}: ${failure.reason}`);
+                } else {
+                  if (allFiles.length > 400 && verified.accepted.length < targetCodes.length) {
+                    const failure: VirtualEmbyBackfillFailure = {
+                      title: candidate.state.title.title,
+                      seasonNumber: candidate.state.season.seasonNumber,
+                      driveLabel: storage.label || storage.provider,
+                      reasonCode: "mapper_failed",
+                      reason: `目录文件共 ${allFiles.length} 项，已按名称排序截断至前 400 项，部分集数未能识别`,
+                    };
+                    addFailure(failure);
+                  }
+                  const videoById = new Map(videos.map((file) => [file.providerFileId, file]));
+                  const subById = new Map(subtitles.map((file) => [file.providerFileId, file]));
+                  for (const mapping of verified.accepted) {
+                    const boundVideos = mapping.videoFileIds
+                      .map((id) => videoById.get(id))
+                      .filter((file): file is PackageTreeFile => Boolean(file));
+                    if (boundVideos.length === 0) continue;
+                    const boundSubs = mapping.subtitleFileIds
+                      .map((id) => subById.get(id))
+                      .filter((file): file is PackageTreeFile => Boolean(file))
+                      .map((file) => ({
+                        fileId: file.providerFileId,
+                        name: baseNameOfPath(file.path),
+                        sizeBytes: file.sizeBytes,
+                      }));
+                    newCopies.push({
+                      trackedSeasonId: candidate.state.season.id,
+                      episodeCode: mapping.episodeCode,
+                      storageId: storage.id,
+                      fileIds: boundVideos.map((file) => file.providerFileId),
+                      sizeBytes: boundVideos.reduce((sum, file) => sum + file.sizeBytes, 0),
+                      quality: candidate.state.season.qualityPreference?.trim() || null,
+                      runId: BACKFILL_RUN_ID,
+                      recordedAt: nowIso,
+                      fileStatus: "present",
+                      verifiedAt: nowIso,
+                      ...(boundSubs.length > 0 ? { subtitleFiles: boundSubs } : {}),
+                      bindingSource: "directory_mapper",
+                    });
+                  }
+                }
+              } catch (error) {
+                mappingFailed = true;
+                const failure: VirtualEmbyBackfillFailure = {
+                  title: candidate.state.title.title,
+                  seasonNumber: candidate.state.season.seasonNumber,
+                  driveLabel: storage.label || storage.provider,
+                  reasonCode: "mapper_failed",
+                  reason: `AI 自动识别失败：${error instanceof Error ? error.message : String(error)}`,
+                };
+                addFailure(failure);
+                if (progress.errors.length < 50) progress.errors.push(`${failure.title}: ${failure.reason}`);
+              }
+            }
+          }
           if (newCopies.length > 0) {
-            const inserted = await input.repository.insertEpisodeCopiesIfAbsent(newCopies);
+            if (!input.repository.upsertIndexedEpisodeCopies) {
+              throw new Error("Repository does not implement upsertIndexedEpisodeCopies");
+            }
+            const inserted = await input.repository.upsertIndexedEpisodeCopies(newCopies);
             if (inserted > 0) {
               progress.indexedSeasons += 1;
               progress.indexedEpisodes += inserted;
             }
             // If inserted === 0 on a non-empty listing, another concurrent writer already
             // persisted those rows — do NOT misclassify as an empty directory.
+          } else if (mappingFailed) {
+            progress.failedSeasons += 1;
           } else {
             progress.skippedEmptySeasons += 1;
           }
@@ -436,9 +703,15 @@ export async function backfillVirtualEmbyCopies(input: {
         } catch (error) {
           if (isBrandStorageAuthError(error)) {
             const remaining = items.length - i;
-            progress.errors.push(
-              `${storage.label || storage.provider}: 登录凭证已失效，已跳过剩余 ${remaining} 个目录`,
-            );
+            const failure: VirtualEmbyBackfillFailure = {
+              title: candidate.state.title.title,
+              seasonNumber: candidate.state.title.type === "movie" ? null : candidate.state.season.seasonNumber,
+              driveLabel: storage.label || storage.provider,
+              reasonCode: "auth_expired",
+              reason: "登录凭证已失效，已跳过该盘剩余目录",
+            };
+            addFailure(failure);
+            progress.errors.push(`${storage.label || storage.provider}: 登录凭证已失效，已跳过剩余 ${remaining} 个目录`);
             progress.failedSeasons += remaining;
             progress.scannedSeasons += remaining;
             emitProgress();
@@ -446,10 +719,18 @@ export async function backfillVirtualEmbyCopies(input: {
           }
           progress.failedSeasons += 1;
           progress.scannedSeasons += 1;
+          const errMsg = error instanceof Error ? error.message : String(error);
+          const isMissingDir = /not[\s_-]*found|不存在|已删除|ENOENT|\b404\b/i.test(errMsg);
+          const failure: VirtualEmbyBackfillFailure = {
+            title: candidate.state.title.title,
+            seasonNumber: candidate.state.title.type === "movie" ? null : candidate.state.season.seasonNumber,
+            driveLabel: storage.label || storage.provider,
+            reasonCode: isMissingDir ? "directory_missing" : "list_failed",
+            reason: isMissingDir ? "网盘目录不存在或已被移除" : errMsg,
+          };
+          addFailure(failure);
           if (progress.errors.length < 10) {
-            progress.errors.push(
-              `${candidate.state.title.title} (${storage.provider}): ${error instanceof Error ? error.message : String(error)}`,
-            );
+            progress.errors.push(`${candidate.state.title.title} (${storage.provider}): ${errMsg}`);
           }
           emitProgress();
         }

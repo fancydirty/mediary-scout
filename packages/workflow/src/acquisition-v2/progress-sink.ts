@@ -33,7 +33,17 @@ export function makeProgressSink(input: {
   return (event: AgentToolEvent) => {
     if (event.toolName === "markObtained") {
       const codes = Array.isArray(event.args.codes) ? event.args.codes : [];
-      obtained += codes.filter((code) => code !== "MOVIE").length;
+      const episodeCodes = Array.isArray(event.args.episodes)
+        ? event.args.episodes.map((episode) =>
+            episode && typeof episode === "object" ? (episode as { code?: unknown }).code : undefined,
+          )
+        : [];
+      const uniqueEpisodes = new Set(
+        [...codes, ...episodeCodes].filter(
+          (code): code is string => typeof code === "string" && code.trim().length > 0 && code !== "MOVIE",
+        ),
+      );
+      obtained += uniqueEpisodes.size;
     }
     if (event.phase !== currentPhase) {
       currentPhase = event.phase;

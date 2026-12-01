@@ -10,7 +10,7 @@
  */
 
 import type { LocalSubtitle, PackageTreeFile } from "./domain.js";
-import { inferSeasonFileEpisodeCode } from "./runner-v2.js";
+import type { EpisodeCopyBindingSource } from "./episode-binding.js";
 
 export const LOCAL_SUBTITLE_FILE_ID_PREFIX = "local:";
 export const MAX_VIRTUAL_EMBY_SUBTITLE_BYTES = 20 * 1024 * 1024; // 20 MiB
@@ -139,7 +139,7 @@ export function isExtraOrTrailerPath(filePath: string): boolean {
 
 /** True when `entryParent` is either the video's exact directory OR an immediate
  *  dedicated subtitle subfolder (`Subs` / `Subtitles` / `字幕`) beneath it. */
-function isSiblingOrSubtitleSubdir(entryParent: string, videoParent: string): boolean {
+export function isSiblingOrSubtitleSubdir(entryParent: string, videoParent: string): boolean {
   if (entryParent === videoParent) return true;
   const prefix = videoParent ? `${videoParent}/` : "";
   if (prefix && !entryParent.startsWith(prefix)) return false;
@@ -341,7 +341,7 @@ export function parseSubtitleMetadata(fileName: string): ParsedSubtitleLang {
  *  (or null if the stem does not match). Checking the suffix lets us reject
  *  `Movie.trailer.en.srt` next to `Movie.mkv` while still allowing a film literally
  *  titled `The Special.mkv` + `The Special.zh-Hans.srt`. */
-function videoStemMatchSuffix(subFileName: string, videoFileName: string): string | null {
+export function videoStemMatchSuffix(subFileName: string, videoFileName: string): string | null {
   const videoStem = stripExtension(baseNameOf(videoFileName)).trim().toLowerCase();
   const subStem = stripExtension(baseNameOf(subFileName)).trim().toLowerCase();
   if (!videoStem || !subStem) return null;
@@ -364,16 +364,17 @@ function videoStemMatchSuffix(subFileName: string, videoFileName: string): strin
 const TRAILING_LANG_SUFFIX_RE =
   /(?:[._-](?:zh[-_]?hans|zh[-_]?hant|zh[-_]?cn|zh[-_]?tw|zh[-_]?hk|chs|cht|chi|zho|zh|sc|tc|gb|big5|eng|en(?:[-_](?:us|gb|uk))?|jpn|ja|jp|kor|ko|forced|default|sdh|hi|cc|track\d*))+$/i;
 
+export function explicitSeasonEpisodeCode(fileName: string | undefined, seasonNumber: number): string | null {
+  if (!fileName) return null;
+  const match = /(?:^|[^A-Za-z0-9])S(\d{1,2})E(\d{1,4})(?=$|[^A-Za-z0-9])/i.exec(baseNameOf(fileName));
+  if (!match || Number(match[1]) !== seasonNumber || Number(match[2]) <= 0) return null;
+  return `S${String(seasonNumber).padStart(2, "0")}E${String(Number(match[2])).padStart(2, "0")}`;
+}
+
 export function inferSubtitleEpisodeCode(fileName: string, seasonNumber: number): string | null {
-  const direct = inferSeasonFileEpisodeCode(fileName, seasonNumber, null);
+  const stem = stripExtension(baseNameOf(fileName));
+  const direct = explicitSeasonEpisodeCode(fileName, seasonNumber);
   if (direct) return direct;
-  const ext = extensionOf(fileName);
-  const stem = stripExtension(fileName);
-  const cleanedStem = stem.replace(TRAILING_LANG_SUFFIX_RE, "").trim();
-  if (cleanedStem && cleanedStem !== stem) {
-    const cleaned = inferSeasonFileEpisodeCode(ext ? `${cleanedStem}.${ext}` : cleanedStem, seasonNumber, null);
-    if (cleaned) return cleaned;
-  }
   const seasonPrefix = `S${String(seasonNumber).padStart(2, "0")}`;
   // Anime fansub fallback when the title itself contains a number (e.g. "[Sub][86 - Eighty Six][01][1080p].ass"):
   // match a standalone bracketed episode number `[01]` / `[01v2]` / `【01】` or ` - 01 `.
@@ -411,6 +412,8 @@ export function discoverCopyDirectoryMetadata(input: {
   kind: "movie" | "episode";
   seasonNumber?: number;
   episodeCode?: string;
+  boundSubtitleFileIds?: readonly string[];
+  bindingSource?: EpisodeCopyBindingSource | null;
 }): CopyDirectoryMetadata {
   const videoFile = input.tree.find((f) => f.providerFileId === input.videoFileId);
   if (!videoFile) {
@@ -459,6 +462,12 @@ export function discoverCopyDirectoryMetadata(input: {
     if (Number.isFinite(entry.sizeBytes) && entry.sizeBytes > MAX_VIRTUAL_EMBY_SUBTITLE_BYTES) {
       continue;
     }
+    const isBound = input.boundSubtitleFileIds?.includes(entry.providerFileId) === true;
+    if (isBound) {
+      seenIds.add(entry.providerFileId);
+      matched.push({ file: entry, fileName, spec, lang: parseSubtitleMetadata(fileName), matchRank: -1 });
+      continue;
+    }
 
     const stemSuffix = videoStemMatchSuffix(fileName, videoFileName);
     const stemMatched = stemSuffix !== null;
@@ -491,7 +500,7 @@ export function discoverCopyDirectoryMetadata(input: {
       if (!hasSiblingVideos) {
         matchRank = 1;
       }
-    } else if (input.seasonNumber !== undefined && input.episodeCode) {
+    } else if (input.seasonNumber !== undefined && input.episodeCode && input.bindingSource !== "agent" && input.bindingSource !== "directory_mapper") {
       const subEpCode = inferSubtitleEpisodeCode(fileName, input.seasonNumber);
       if (subEpCode === input.episodeCode) {
         matchRank = 1;

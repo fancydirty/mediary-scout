@@ -76,11 +76,18 @@ export function interpretTool(toolName: string, args: Record<string, unknown> = 
     case "discardStaging":
       return { activity: "正在清理暂存目录…", phase: "finalize" };
     case "markObtained": {
-      const codes = asArray(args.codes).map((code) => String(code));
+      const rawCodes = [
+        ...asArray(args.codes),
+        ...asArray(args.episodes).map((episode) =>
+          episode && typeof episode === "object" ? (episode as { code?: unknown }).code : undefined,
+        ),
+      ].filter((code): code is string => typeof code === "string" && code.trim().length > 0);
+      const codes = Array.from(new Set(rawCodes));
       if (codes.length === 1 && codes[0] === "MOVIE") {
         return { activity: "影片已入库", phase: "mark" };
       }
-      return { activity: `已确认 ${codes.length} 集入库`, phase: "mark" };
+      const episodeCount = codes.filter((code) => code !== "MOVIE").length;
+      return { activity: `已确认 ${episodeCount} 集入库`, phase: "mark" };
     }
     // Subtitle tools (assrt 活期文档 flow). They run AFTER the video landed, so
     // they weigh in the pick/organize bands — the monotonic clamp keeps the bar

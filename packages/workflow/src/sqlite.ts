@@ -329,6 +329,8 @@ export const SQLITE_SCHEMA = `
     recorded_at text NOT NULL,
     file_status text NOT NULL DEFAULT 'present',
     verified_at text,
+    subtitle_files text NOT NULL DEFAULT '[]',
+    binding_source text,
     PRIMARY KEY (tracked_season_id, episode_code, storage_id)
   );
   CREATE TABLE IF NOT EXISTS playback_progress (
@@ -465,6 +467,12 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     }
     if (!copyCols.has("verified_at")) {
       this.db.exec("ALTER TABLE episode_copies ADD COLUMN verified_at text");
+    }
+    if (!copyCols.has("subtitle_files")) {
+      this.db.exec("ALTER TABLE episode_copies ADD COLUMN subtitle_files text NOT NULL DEFAULT '[]'");
+    }
+    if (!copyCols.has("binding_source")) {
+      this.db.exec("ALTER TABLE episode_copies ADD COLUMN binding_source text");
     }
     const museThreadCols = new Set(
       (this.db.prepare("PRAGMA table_info(muse_threads)").all() as Array<{ name: string }>).map(
@@ -2091,11 +2099,13 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   async upsertEpisodeCopies(copies: readonly EpisodeCopy[]): Promise<void> {
     if (copies.length === 0) return;
     const stmt = this.db.prepare(
-      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?) " +
+      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?, ?, ?) " +
         "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
         // Unknown facts (no file ids, no size, no quality) never erase known ones.
         "file_ids = CASE WHEN json_array_length(excluded.file_ids) > 0 THEN excluded.file_ids ELSE episode_copies.file_ids END, " +
+        "subtitle_files = CASE WHEN json_array_length(excluded.file_ids) > 0 AND episode_copies.file_ids <> excluded.file_ids THEN excluded.subtitle_files WHEN json_array_length(excluded.subtitle_files) > 0 THEN excluded.subtitle_files ELSE episode_copies.subtitle_files END, " +
+        "binding_source = CASE WHEN json_array_length(excluded.file_ids) > 0 AND episode_copies.file_ids <> excluded.file_ids THEN excluded.binding_source ELSE COALESCE(excluded.binding_source, episode_copies.binding_source) END, " +
         "size_bytes = COALESCE(excluded.size_bytes, episode_copies.size_bytes), " +
         "quality = COALESCE(excluded.quality, episode_copies.quality), " +
         "run_id = excluded.run_id, recorded_at = excluded.recorded_at, " +
@@ -2126,6 +2136,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           copy.recordedAt,
           explicitStatus,
           explicitVerifiedAt,
+          JSON.stringify(copy.subtitleFiles ?? []),
+          copy.bindingSource ?? null,
           explicitStatus,
           explicitStatus,
           explicitVerifiedAt,
@@ -2140,8 +2152,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {
     if (copies.length === 0) return 0;
     const stmt = this.db.prepare(
-      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?) " +
+      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?, ?, ?) " +
         "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO NOTHING",
     );
     let inserted = 0;
@@ -2158,12 +2170,40 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           copy.recordedAt,
           copy.fileStatus ?? null,
           copy.verifiedAt ?? null,
+          JSON.stringify(copy.subtitleFiles ?? []),
+          copy.bindingSource ?? null,
         );
         inserted += Number(res.changes ?? 0);
       }
     });
     tx();
     return inserted;
+  }
+
+  async upsertIndexedEpisodeCopies(copies: readonly EpisodeCopy[]): Promise<number> {
+    if (copies.length === 0) return 0;
+    const stmt = this.db.prepare(
+      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?, ?, ?) " +
+        "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
+        "file_ids = excluded.file_ids, size_bytes = COALESCE(excluded.size_bytes, episode_copies.size_bytes), " +
+        "quality = COALESCE(excluded.quality, episode_copies.quality), " +
+        "subtitle_files = excluded.subtitle_files, binding_source = excluded.binding_source, " +
+        "run_id = excluded.run_id, recorded_at = excluded.recorded_at, verified_at = excluded.verified_at " +
+        "WHERE episode_copies.file_status = 'present' AND json_array_length(episode_copies.file_ids) = 0",
+    );
+    let changed = 0;
+    const tx = this.db.transaction(() => {
+      for (const copy of copies) {
+        const result = stmt.run(copy.trackedSeasonId, copy.episodeCode, copy.storageId, JSON.stringify(copy.fileIds),
+          copy.sizeBytes !== null && Number.isFinite(copy.sizeBytes) ? Math.trunc(copy.sizeBytes) : null,
+          copy.quality, copy.runId, copy.recordedAt, copy.fileStatus ?? null, copy.verifiedAt ?? null,
+          JSON.stringify(copy.subtitleFiles ?? []), copy.bindingSource ?? null);
+        changed += Number(result.changes ?? 0);
+      }
+    });
+    tx.immediate();
+    return changed;
   }
 
   async markEpisodeCopyFileMissing(input: {
@@ -2211,8 +2251,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       }
       this.db
         .prepare(
-          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-            "VALUES (?, ?, ?, '[]', NULL, NULL, '', ?, 'missing_on_drive', ?) " +
+          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+            "VALUES (?, ?, ?, '[]', NULL, NULL, '', ?, 'missing_on_drive', ?, '[]', NULL) " +
             "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
             "file_status = 'missing_on_drive', verified_at = excluded.verified_at",
         )
@@ -2235,8 +2275,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }): Promise<void> {
     this.db
       .prepare(
-        "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-          "VALUES (?, ?, ?, '[]', NULL, NULL, '', ?, ?, ?) " +
+        "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+          "VALUES (?, ?, ?, '[]', NULL, NULL, '', ?, ?, ?, '[]', NULL) " +
           "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
           "file_status = excluded.file_status, verified_at = excluded.verified_at",
       )
@@ -2253,7 +2293,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   async listEpisodeCopies(trackedSeasonId: string): Promise<EpisodeCopy[]> {
     const rows = this.db
       .prepare(
-        "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at " +
+        "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source " +
           "FROM episode_copies WHERE tracked_season_id = ? ORDER BY episode_code, storage_id",
       )
       .all(trackedSeasonId) as Array<{
@@ -2276,7 +2316,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     const placeholders = trackedSeasonIds.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
-        "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at " +
+        "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source " +
           `FROM episode_copies WHERE tracked_season_id IN (${placeholders}) ORDER BY tracked_season_id, episode_code, storage_id`,
       )
       .all(...trackedSeasonIds) as Array<{
@@ -3433,6 +3473,8 @@ interface SqliteEpisodeCopyRow {
   recorded_at: string;
   file_status: string | null;
   verified_at: string | null;
+  subtitle_files?: string | null;
+  binding_source?: string | null;
 }
 
 function mapSqliteEpisodeCopyRow(row: SqliteEpisodeCopyRow): EpisodeCopy {
@@ -3458,6 +3500,28 @@ function mapSqliteEpisodeCopyRow(row: SqliteEpisodeCopyRow): EpisodeCopy {
   }
   if (row.verified_at) {
     out.verifiedAt = String(row.verified_at);
+  }
+  try {
+    const parsed: unknown = JSON.parse(row.subtitle_files ?? "[]");
+    const subtitleFiles = Array.isArray(parsed)
+      ? parsed.filter(
+          (f): f is { fileId: string; name: string; sizeBytes: number } =>
+            Boolean(f) && typeof f.fileId === "string" && typeof f.name === "string" && typeof f.sizeBytes === "number",
+        )
+      : [];
+    if (subtitleFiles.length > 0) {
+      out.subtitleFiles = subtitleFiles;
+    }
+  } catch {
+    // ignore malformed json
+  }
+  if (
+    row.binding_source === "agent" ||
+    row.binding_source === "explicit_name" ||
+    row.binding_source === "directory_mapper" ||
+    row.binding_source === "legacy"
+  ) {
+    out.bindingSource = row.binding_source;
   }
   return out;
 }

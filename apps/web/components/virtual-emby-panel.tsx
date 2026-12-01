@@ -2,7 +2,17 @@
 
 import { useCallback, useEffect, useRef, useState, useTransition } from "react";
 import { useRouter } from "../lib/use-router";
-import { Check, Copy, DatabaseBackup, Eye, EyeOff, LoaderCircle, Power, RefreshCw } from "lucide-react";
+import {
+  Check,
+  ChevronRight,
+  Copy,
+  DatabaseBackup,
+  Eye,
+  EyeOff,
+  LoaderCircle,
+  Power,
+  RefreshCw,
+} from "lucide-react";
 import {
   getVirtualEmbyBackfillStatusAction,
   regenerateVirtualEmbyTokenAction,
@@ -40,20 +50,18 @@ function formatBackfillMessage(
 ): string {
   if (backfill?.status === "running") {
     const total = backfill.totalSeasons || unindexedSeasons;
-    return `正在索引：${backfill.scannedSeasons} / ${total} 季 · 已新增 ${backfill.indexedEpisodes} 集…`;
-  }
-  if (backfill?.status === "completed") {
-    const failNote = backfill.failedSeasons > 0 ? `（${backfill.failedSeasons} 季跳过/失败）` : "";
-    const remainNote = unindexedSeasons > 0 ? ` · 仍有 ${unindexedSeasons} 季待索引` : "";
-    return `上次同步完成：新入库 ${backfill.indexedSeasons} 季 · ${backfill.indexedEpisodes} 集${failNote}${remainNote}`;
+    return `正在补建：${backfill.scannedSeasons} / ${total} 季 · 已新增 ${backfill.indexedEpisodes} 集…`;
   }
   if (backfill?.status === "failed") {
     return `历史片源索引失败：${backfill.fatalError ?? "未知错误"}`;
   }
   if (unindexedCountError) {
-    return "暂时无法统计待索引历史目录，仍可点击手动触发同步";
+    return "为旧版入库影片补建直连播放索引，补建后可直接在播放器观看（暂时无法统计待补目录数，仍可点击手动补建）";
   }
-  return `检测到 ${unindexedSeasons} 个早期已获取目录尚未写入播放索引，同步后即可在播放器直接观看`;
+  if (unindexedSeasons > 0) {
+    return `为旧版入库影片补建直连播放索引，补建后可直接在播放器观看（待补 ${unindexedSeasons} 个目录）`;
+  }
+  return "为旧版入库影片补建直连播放索引，补建后可直接在播放器观看";
 }
 
 function parseServerEndpoint(rawUrl: string): { protocol: string; host: string; port: string } | null {
@@ -240,11 +248,13 @@ export function VirtualEmbyPanel({
 
   const maskedToken = token ? `${token.slice(0, 6)}${"•".repeat(16)}${token.slice(-4)}` : "";
 
+  const failures = backfill?.failures ?? [];
+  const running = isStartingBackfill || backfill?.status === "running";
   const showBackfillRow =
     unindexedSeasons > 0 ||
     unindexedCountError ||
-    backfill?.status === "running" ||
-    backfill?.status === "completed" ||
+    running ||
+    failures.length > 0 ||
     backfill?.status === "failed";
 
   return (
@@ -287,34 +297,49 @@ export function VirtualEmbyPanel({
                   className={`m-0 min-w-0 flex-1 text-xs leading-relaxed ${
                     backfill?.status === "failed"
                       ? "text-[var(--m2-danger)]"
-                      : backfill?.status === "completed"
-                        ? "text-[var(--m2-accent-text)]"
-                        : "text-[var(--m2-ink-2)]"
+                      : "text-[var(--m2-ink-2)]"
                   }`}
                 >
                   {formatBackfillMessage(backfill, unindexedSeasons, unindexedCountError)}
                 </p>
-                {isOwner &&
-                (unindexedSeasons > 0 ||
-                  unindexedCountError ||
-                  backfill?.status === "running" ||
-                  backfill?.status === "failed") ? (
+                {isOwner ? (
                   <Button
                     type="button"
                     variant="secondary"
                     size="sm"
                     onClick={handleStartBackfill}
-                    disabled={isStartingBackfill || backfill?.status === "running"}
+                    disabled={running}
                   >
-                    {isStartingBackfill || backfill?.status === "running" ? (
+                    {running ? (
                       <LoaderCircle size={13} className="animate-spin" aria-hidden />
                     ) : (
                       <DatabaseBackup size={13} aria-hidden />
                     )}
-                    {backfill?.status === "running" ? "索引中…" : "同步历史片源"}
+                    {running ? "正在补建…" : "补建播放索引"}
                   </Button>
                 ) : null}
               </div>
+              {failures.length > 0 ? (
+                <details className="group pt-1">
+                  <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 text-xs font-medium text-[var(--m2-warn)] transition-colors hover:opacity-90 [&::-webkit-details-marker]:hidden">
+                    <ChevronRight
+                      size={13}
+                      aria-hidden
+                      className="shrink-0 transition-transform duration-150 group-open:rotate-90"
+                    />
+                    <span>{failures.length} 部影片未能补建 · 查看原因</span>
+                  </summary>
+                  <ul className="mt-2 mb-0 list-none space-y-1.5 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+                    {failures.map((item, idx) => (
+                      <li key={`${item.title}:${item.seasonNumber ?? "m"}:${item.driveLabel}:${idx}`}>
+                        {item.title}
+                        {item.seasonNumber !== null ? ` · 第 ${item.seasonNumber} 季` : ""} · {item.driveLabel} ——{" "}
+                        {item.reason}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              ) : null}
             </div>
           ) : null}
 

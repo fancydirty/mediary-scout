@@ -163,6 +163,8 @@ export async function POST(request: NextRequest) {
       deduplicatedCount: result.deduplicatedCount,
       skippedCount: result.skippedCount,
       episodes: result.episodes,
+      ...(result.ambiguous ? { ambiguous: result.ambiguous } : {}),
+      ...(result.unmatched ? { unmatched: result.unmatched } : {}),
       ...(result.warning ? { warning: result.warning } : {}),
       ...(result.error ? { error: result.error } : {}),
       ...(subtitlesPayload !== undefined ? { subtitles: subtitlesPayload } : {}),

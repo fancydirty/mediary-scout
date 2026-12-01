@@ -158,10 +158,11 @@ describe("local-subtitles — path safety, encoding normalization, and ZIP extra
     expect(extracted[0]!.data.toString("utf8")).toContain("Title: E01");
   });
 
-  it("resolves movie, explicit SxxEyy, single-season fansub, and manual target overrides cleanly", () => {
+  it("resolves movie, explicit SxxEyy, single-season fansub, and manual target overrides cleanly with confidence tiers", () => {
     expect(resolveSubtitleTargetForFile({ fileName: "The.Matrix.1999.chs.srt", mediaType: "movie" })).toEqual({
       seasonNumber: 0,
       episodeCode: "MOVIE",
+      confidence: "explicit",
     });
     expect(resolveSubtitleTargetForFile({ fileName: "The.Matrix.Trailer.chs.srt", mediaType: "movie" })).toBeNull();
     expect(
@@ -170,14 +171,14 @@ describe("local-subtitles — path safety, encoding normalization, and ZIP extra
         mediaType: "tv",
         allowedSeasons: [1, 2],
       }),
-    ).toEqual({ seasonNumber: 2, episodeCode: "S02E05" });
+    ).toEqual({ seasonNumber: 2, episodeCode: "S02E05", confidence: "explicit" });
     expect(
       resolveSubtitleTargetForFile({
         fileName: "[Nekomoe][Lycoris Recoil][03][CHS].ass",
         mediaType: "anime",
         defaultSeasonNumber: 1,
       }),
-    ).toEqual({ seasonNumber: 1, episodeCode: "S01E03" });
+    ).toEqual({ seasonNumber: 1, episodeCode: "S01E03", confidence: "pattern" });
     expect(
       resolveSubtitleTargetForFile({
         fileName: "custom_manual_sub.srt",
@@ -185,7 +186,22 @@ describe("local-subtitles — path safety, encoding normalization, and ZIP extra
         targetSeasonNumber: 3,
         targetEpisodeCode: "S03E07",
       }),
-    ).toEqual({ seasonNumber: 3, episodeCode: "S03E07" });
+    ).toEqual({ seasonNumber: 3, episodeCode: "S03E07", confidence: "user" });
+    // Loose single numbers are rejected (never guessed as episode numbers)
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "03.ass",
+        mediaType: "anime",
+        defaultSeasonNumber: 1,
+      }),
+    ).toBeNull();
+    expect(
+      resolveSubtitleTargetForFile({
+        fileName: "Show.Part2.ass",
+        mediaType: "tv",
+        defaultSeasonNumber: 1,
+      }),
+    ).toBeNull();
   });
 });
 
@@ -478,7 +494,7 @@ describe("local-subtitles — persistence, SHA-256 deduplication, assrt & upload
         targetSeasonNumber: 0,
         targetEpisodeCode: "S00E01",
       }),
-    ).toEqual({ seasonNumber: 0, episodeCode: "S00E01" });
+    ).toEqual({ seasonNumber: 0, episodeCode: "S00E01", confidence: "user" });
     expect(
       resolveSubtitleTargetForFile({
         fileName: "Show.S01E02.chs.srt",
@@ -531,7 +547,7 @@ describe("local-subtitles — persistence, SHA-256 deduplication, assrt & upload
         mediaType: "tv",
         allowedSeasons: [1],
       }),
-    ).toEqual({ seasonNumber: 1, episodeCode: "S01E02" });
+    ).toEqual({ seasonNumber: 1, episodeCode: "S01E02", confidence: "explicit" });
     expect(
       resolveSubtitleTargetForFile({
         fileName: "OnePiece.S01E1001.chs.srt",
@@ -597,5 +613,80 @@ describe("local-subtitles — persistence, SHA-256 deduplication, assrt & upload
         JSON.stringify({ "0:MOVIE": " lsub_abc ", "1:E01": 123, "": "lsub_bad", "2:E03": "" }),
       ),
     ).toEqual({ "0:MOVIE": "lsub_abc" });
+  });
+
+  it("reports ambiguous same-episode/same-language pattern collisions and unmatched loose filenames without writing them to DB", async () => {
+    const tmpDir = await makeTempDir();
+    const repository = new InMemoryWorkflowRepository();
+    const subsRoot = path.join(tmpDir, "subs_ambig");
+
+    // 1. Two pattern-matched CHS ASS files for E01 -> ambiguous (neither saved!), loose `03.ass` -> unmatched,
+    //    while distinct `.sc.ass` + `.tc.ass` for E02 both land cleanly.
+    const zip = buildTestZip([
+      { name: "SeasonA/[Group][Show][01][CHS].ass", data: Buffer.from("[Script Info]\nA\n"), compress: false },
+      { name: "SeasonB/[Other][Show][01][CHS].ass", data: Buffer.from("[Script Info]\nB\n"), compress: false },
+      { name: "03.ass", data: Buffer.from("[Script Info]\nLoose\n"), compress: false },
+      { name: "[Group][Show][02].sc.ass", data: Buffer.from("[Script Info]\nE02 SC\n"), compress: false },
+      { name: "[Group][Show][02].tc.ass", data: Buffer.from("[Script Info]\nE02 TC\n"), compress: false },
+    ]);
+
+    const res = await ingestAssrtSubtitlePackage({
+      repository,
+      accountId: "acct_default",
+      tmdbId: 3030,
+      mediaType: "anime",
+      candidateId: 505,
+      defaultSeasonNumber: 1,
+      files: [{ filename: "pack.zip", url: "https://assrt.test/pack.zip" }],
+      fetchBinary: async () => zip,
+      rootDir: subsRoot,
+    });
+
+    expect(res.status).toBe("succeeded");
+    expect(res.landedCount).toBe(2);
+    expect(res.deduplicatedCount).toBe(0);
+    expect(res.skippedCount).toBe(3);
+    expect(res.episodes).toEqual(["S01E02"]);
+    expect(res.ambiguous?.map((a) => a.fileName)).toEqual([
+      "[Group][Show][01][CHS].ass",
+      "[Other][Show][01][CHS].ass",
+    ]);
+    expect(res.ambiguous?.[0]?.candidates).toEqual(["S01E01"]);
+    expect(res.unmatched).toEqual([
+      expect.objectContaining({ fileName: "03.ass" }),
+    ]);
+
+    const stored = await repository.listLocalSubtitles({
+      accountId: "acct_default",
+      tmdbId: 3030,
+      mediaType: "anime",
+    });
+    expect(stored.map((s) => s.episodeCode)).toEqual(["S01E02", "S01E02"]);
+
+    // 2. Direct package where ALL files are ambiguous or unmatched -> status="failed" with both arrays populated
+    const allSkipped = await ingestAssrtSubtitlePackage({
+      repository,
+      accountId: "acct_default",
+      tmdbId: 3031,
+      mediaType: "anime",
+      candidateId: 506,
+      defaultSeasonNumber: 1,
+      files: [
+        { filename: "[A][Show][01][CHS].srt", url: "https://assrt.test/a.srt" },
+        { filename: "[B][Show][01][CHS].srt", url: "https://assrt.test/b.srt" },
+        { filename: "Show.Part2.srt", url: "https://assrt.test/p2.srt" },
+      ],
+      fetchBinary: async () => {
+        throw new Error("should not download ambiguous/unmatched direct files");
+      },
+      rootDir: subsRoot,
+    });
+    expect(allSkipped.status).toBe("failed");
+    expect(allSkipped.landedCount).toBe(0);
+    expect(allSkipped.ambiguous).toHaveLength(2);
+    expect(allSkipped.unmatched).toEqual([expect.objectContaining({ fileName: "Show.Part2.srt" })]);
+    expect(
+      await repository.listLocalSubtitles({ accountId: "acct_default", tmdbId: 3031, mediaType: "anime" }),
+    ).toEqual([]);
   });
 });

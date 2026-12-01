@@ -164,10 +164,10 @@ export function buildSandboxToolSet(
       : {
     viewResourceSnapshot: {
       description:
-        "View the system's pre-warmed raw snapshot (活期文档). Read-only, free, repeatable — does NOT consume search budget. The system already searched the raw keyword (bare title) for you; this returns all those candidates (id + title, and · 发布 YYYY-MM-DD when the post date is known). Use this FIRST to see what's available. Do NOT use searchResources to re-search the raw keyword — searchResources is ONLY for 繁体/英文 upgrades when the raw snapshot is insufficient. " +
+        "View the system's pre-warmed raw snapshot (活期文档). Read-only, free, repeatable — does NOT consume search budget. The system already searched the raw keyword (bare title) for you; this returns candidates (id + title, and · 发布 YYYY-MM-DD when the post date is known). Use offset/limit to read additional pages (default page size 120). Use this FIRST to see what's available. Do NOT use searchResources to re-search the raw keyword — searchResources is ONLY for 繁体/英文 upgrades when the raw snapshot is insufficient. " +
         LINK_HISTORY_PROMPT,
-      inputSchema: z.object({}),
-      execute: () => Promise.resolve(sandbox.viewResourceSnapshot()),
+      inputSchema: z.object({ offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(200).optional() }),
+      execute: (args: { offset?: number; limit?: number }) => Promise.resolve(sandbox.viewResourceSnapshot(args)),
     },
     searchResources: {
       description:
@@ -225,7 +225,7 @@ export function buildSandboxToolSet(
     },
     flattenMovie: {
       description:
-        'Movie only — AUTOMATIC: pull every video AND subtitle file out of the resource wrapper(s) up into the movie directory and remove the wrappers, in one call (subtitles included). Then delete any extras (trailers/花絮) and any redundant quality/resolution copies of the same movie (keep ONLY the single version best matching the user\'s quality preference) with deleteFiles, and markObtained(["MOVIE"]).',
+        'Movie only — AUTOMATIC: pull every video AND subtitle file out of the resource wrapper(s) up into the movie directory and remove the wrappers, in one call (subtitles included). Then delete any extras (trailers/花絮) and any redundant quality/resolution copies of the same movie (keep ONLY the single version best matching the user\'s quality preference) with deleteFiles, and markObtained({ episodes: [{ code: "MOVIE", videoFileIds: ["<chosen video id>"], subtitleFileIds: ["<subtitle id>"] }] }).',
       inputSchema: z.object({}),
       execute: () => asEvidence(() => sandbox.flattenMovie()),
     },
@@ -237,13 +237,13 @@ export function buildSandboxToolSet(
     },
     markObtained: {
       description:
-        "Your FINAL action: declare the episode codes you have obtained (e.g. [\"S01E13\"], or [\"MOVIE\"] for a film). Do this LAST — only after you have moved the files into the target dir, flattened the wrapper, and confirmed from your inspect that the real films are in place. Pure agent judgment: no fileId, the system does not re-read to second-guess you. MOVIE last-resort fallback: if you landed a raw-name match of the correct film WITHOUT a confirmed 中文 sub track (中字 budget exhausted), pass subtitleFallback:true so the system flags 可能无中文字幕." +
+        "Your FINAL action: use episodes to submit each code with videoFileIds (and same-directory subtitleFileIds), using IDs from the inspectTargetDir / moveToSeason results you just read. The system only verifies that the named files are in that season directory, non-empty and not claimed by another episode; it does not decide episode semantics. The legacy codes field still works but may leave playback indexing missing. MOVIE last-resort fallback: pass subtitleFallback:true when applicable." +
         // `?.` like the replace tools below: partial test doubles typed as TaskSandbox.
         (sandbox.hasReplace?.()
           ? " User request run: not the last call — reportReplacement for the requested episodes, then finish, come after it."
           : ""),
-      inputSchema: z.object({ codes: z.array(z.string()), subtitleFallback: z.boolean().optional() }),
-      execute: (args: { codes: string[]; subtitleFallback?: boolean }) =>
+      inputSchema: z.object({ codes: z.array(z.string()).optional(), episodes: z.array(z.object({ code: z.string(), videoFileIds: z.array(z.string()).min(1), subtitleFileIds: z.array(z.string()).optional(), multiEpisodeFile: z.boolean().optional() })).optional(), subtitleFallback: z.boolean().optional() }),
+      execute: (args: { codes?: string[]; episodes?: Array<{ code: string; videoFileIds: string[]; subtitleFileIds?: string[]; multiEpisodeFile?: boolean }>; subtitleFallback?: boolean }) =>
         asEvidence(() => sandbox.markObtained(args)),
     },
     finish: {
@@ -381,7 +381,7 @@ export interface AcquisitionAgentResult {
   /** Number of loop steps the model took. */
   steps: number;
   /** Final honest coverage picture, read from the sandbox after the loop. */
-  coverage: { coverageMet: boolean; obtained: string[]; missing: string[]; subtitleFallback: boolean };
+  coverage: { coverageMet: boolean; obtained: string[]; missing: string[]; subtitleFallback: boolean; bindings: import("../episode-binding.js").VerifiedEpisodeBinding[] };
 }
 
 /** Run the strong agent's self-driven loop over the sandbox tools. */

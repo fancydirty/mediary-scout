@@ -1,11 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
-import type { LocalSubtitle, PlaybackProgress } from "@media-track/workflow";
+import type {
+  ConnectedStorage,
+  EpisodeCopy,
+  LocalSubtitle,
+  PlaybackProgress,
+  TrackedSeasonState,
+} from "@media-track/workflow";
 
 let mockSubtitles: LocalSubtitle[] = [];
 let mockProgress: PlaybackProgress[] = [];
 let mockAccountId = "acct_default";
 let mockDemoMode = false;
+let mockVirtualEmbyEnabled = false;
+let mockRemoteRequest = false;
+let mockTrackedStates: TrackedSeasonState[] = [];
+let mockStorages: ConnectedStorage[] = [];
+let mockEpisodeCopies: EpisodeCopy[] = [];
 let mockDetailResult: Record<string, unknown> | null = null;
 const mockAccountSettings = new Map<string, string>();
 const getDetailViewMock = vi.fn(async (..._args: unknown[]) => mockDetailResult);
@@ -32,14 +43,22 @@ vi.mock("../../../../lib/library-catalog", () => ({
 
 vi.mock("../../../../lib/workflow-runtime", () => ({
   getCurrentAccountId: async () => mockAccountId,
-  isRemoteRequest: () => false,
-  resolveGlobalWorkspace: async () => ({ storageId: undefined }),
+  isRemoteRequest: () => mockRemoteRequest,
+  resolveGlobalWorkspace: async () => ({ connectedStorageId: null }),
   getWorkflowRepository: () => ({
-    getSetting: async () => "0",
+    getSetting: async (key: string) =>
+      key === "virtual_emby_enabled" && mockVirtualEmbyEnabled ? "1" : "0",
     getAccountSetting: async (acct: string, key: string) =>
       mockAccountSettings.get(`${acct}::${key}`) ?? null,
+    setAccountSetting: async (acct: string, key: string, value: string) => {
+      mockAccountSettings.set(`${acct}::${key}`, value);
+    },
     listPlaybackProgress: async () => mockProgress,
     listLocalSubtitles: async () => mockSubtitles,
+    listTrackedSeasonStates: async () => mockTrackedStates,
+    listConnectedStorages: async () => mockStorages,
+    listEpisodeCopiesForSeasons: async (ids: readonly string[]) =>
+      mockEpisodeCopies.filter((c) => ids.includes(c.trackedSeasonId)),
   }),
 }));
 
@@ -49,6 +68,11 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
   beforeEach(() => {
     mockAccountId = "acct_default";
     mockDemoMode = false;
+    mockVirtualEmbyEnabled = false;
+    mockRemoteRequest = false;
+    mockTrackedStates = [];
+    mockStorages = [];
+    mockEpisodeCopies = [];
     mockAccountSettings.clear();
     mockDetailResult = {
       kind: "movie",
@@ -301,6 +325,241 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
       expect.objectContaining({ id: "lsub_1111111111111111", isDefault: true }),
       expect.objectContaining({ id: "lsub_2222222222222222", isDefault: false }),
       expect.objectContaining({ id: "lsub_3333333333333333", isDefault: false }),
+    ]);
+  });
+
+  it("includes bound drive subtitles in subtitleCount & subtitles, resolves real trackedSeasonIds, and computes playbackIndex.repairable", async () => {
+    mockVirtualEmbyEnabled = true;
+    mockAccountSettings.set("acct_default::virtual_emby_token", "a".repeat(48));
+    mockStorages = [
+      {
+        id: "cs_115",
+        accountId: "acct_default",
+        provider: "pan115",
+        providerUid: "u115",
+        label: "115网盘",
+        payload: { cookie: "UID=1" },
+        rootCid: "root",
+        moviesCid: "movies",
+        tvCid: "tv",
+        animeCid: "anime",
+        status: "active",
+        frozenReason: null,
+        frozenAt: null,
+        createdAt: "2026-12-01T00:00:00.000Z",
+      },
+    ];
+    mockTrackedStates = [
+      {
+        accountId: "acct_default",
+        connectedStorageId: "cs_115",
+        title: {
+          id: "tmdb_anime_14223",
+          tmdbId: 14223,
+          type: "anime",
+          title: "机动战士高达00",
+          originalTitle: "機動戦士ガンダム00",
+          year: 2007,
+          aliases: [],
+        },
+        season: {
+          id: "tmdb_anime_14223_s1",
+          mediaTitleId: "tmdb_anime_14223",
+          seasonNumber: 1,
+          status: "completed",
+          qualityPreference: "1080p",
+          storageDirectoryId: "dir_g00_s1",
+          totalEpisodes: 2,
+          latestAiredEpisode: 2,
+          latestAiredSource: "metadata",
+        },
+        episodes: [
+          {
+            trackedSeasonId: "tmdb_anime_14223_s1",
+            episodeCode: "S01E01",
+            title: "第1集",
+            airDate: "2007-10-06",
+            airStatus: "aired",
+            obtained: true,
+            metadataStatus: "confirmed",
+            verifiedFileIds: ["180000000000000001"],
+          },
+          {
+            trackedSeasonId: "tmdb_anime_14223_s1",
+            episodeCode: "S01E02",
+            title: "第2集",
+            airDate: "2007-10-13",
+            airStatus: "aired",
+            obtained: true,
+            metadataStatus: "confirmed",
+            verifiedFileIds: [],
+          },
+        ],
+      },
+    ];
+    mockEpisodeCopies = [
+      {
+        trackedSeasonId: "tmdb_anime_14223_s1",
+        episodeCode: "S01E01",
+        storageId: "cs_115",
+        fileIds: ["180000000000000001"],
+        sizeBytes: 1_200_000_000,
+        quality: "1080p",
+        runId: "r1",
+        recordedAt: "2026-12-01T00:00:00.000Z",
+        fileStatus: "present",
+        verifiedAt: "2026-12-01T00:00:00.000Z",
+        bindingSource: "agent",
+        subtitleFiles: [
+          { fileId: "180000000000000012", name: "[DBD-Raws][机动战士高达00][01][1080P].tc.ass", sizeBytes: 90_000 },
+          { fileId: "180000000000000011", name: "[DBD-Raws][机动战士高达00][01][1080P].sc.ass", sizeBytes: 88_000 },
+        ],
+      },
+      // Unindexed empty present row on S01E02 -> repairable must be true!
+      {
+        trackedSeasonId: "tmdb_anime_14223_s1",
+        episodeCode: "S01E02",
+        storageId: "cs_115",
+        fileIds: [],
+        sizeBytes: null,
+        quality: "1080p",
+        runId: "r1",
+        recordedAt: "2026-12-01T00:00:00.000Z",
+        fileStatus: "present",
+        verifiedAt: null,
+        bindingSource: "legacy",
+      },
+    ];
+    mockDetailResult = {
+      kind: "tv",
+      mediaType: "anime",
+      tmdbId: 14223,
+      title: "机动战士高达00",
+      originalTitle: "機動戦士ガンダム00",
+      year: 2007,
+      overview: "",
+      posterPath: null,
+      backdropPath: null,
+      aggregate: "complete",
+      airing: false,
+      untrackedSeasonNumbers: [],
+      acquiring: false,
+      seasons: [
+        {
+          seasonNumber: 1,
+          totalEpisodes: 2,
+          latestAiredEpisode: 2,
+          tracked: true,
+          status: "completed",
+          obtainedCount: 2,
+          missingAiredCount: 0,
+          trackedSeasonId: "tmdb_anime_14223_s1",
+          episodes: [
+            {
+              trackedSeasonId: "tmdb_anime_14223_s1",
+              episodeCode: "S01E01",
+              title: "第1集",
+              airDate: "2007-10-06",
+              airStatus: "aired",
+              obtained: true,
+              metadataStatus: "confirmed",
+              verifiedFileCount: 1,
+              embyItemId: "ep_an_14223_1_1",
+            },
+            {
+              trackedSeasonId: "tmdb_anime_14223_s1",
+              episodeCode: "S01E02",
+              title: "第2集",
+              airDate: "2007-10-13",
+              airStatus: "aired",
+              obtained: true,
+              metadataStatus: "confirmed",
+              verifiedFileCount: 0,
+            },
+          ],
+        },
+      ],
+    };
+    mockSubtitles = [];
+    mockProgress = [];
+
+    const res = await GET(new NextRequest("http://localhost:3300/api/media/14223?t=anime"), {
+      params: Promise.resolve({ tmdbId: "14223" }),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      virtualEmbyEnabled: boolean;
+      subtitleCount: number;
+      subtitles: Array<{
+        id: string;
+        displayTitle: string;
+        source: "local" | "drive";
+        deletable: boolean;
+        isDefault: boolean;
+      }>;
+      playbackIndex: {
+        obtainedEpisodes: number;
+        indexedEpisodes: number;
+        unindexedEpisodes: number;
+        repairable: boolean;
+      };
+    };
+
+    expect(json.virtualEmbyEnabled).toBe(true);
+    expect(json.playbackIndex).toEqual({
+      obtainedEpisodes: 2,
+      indexedEpisodes: 1,
+      unindexedEpisodes: 1,
+      repairable: true,
+    });
+    expect(json.subtitleCount).toBe(2);
+    expect(json.subtitles).toHaveLength(2);
+    expect(json.subtitles[0]).toMatchObject({
+      displayTitle: "简体中文 (ASS) · 网盘",
+      source: "drive",
+      deletable: false,
+      isDefault: true,
+    });
+    expect(json.subtitles[0]!.id.startsWith("dsub_")).toBe(true);
+    expect(json.subtitles[1]).toMatchObject({
+      displayTitle: "繁体中文 (ASS) · 网盘",
+      source: "drive",
+      deletable: false,
+      isDefault: false,
+    });
+
+    // When a local Chinese subtitle is also present on S01E01, local wins isDefault over drive!
+    mockSubtitles = [
+      {
+        id: "lsub_local_e01_chs0000000",
+        accountId: "acct_default",
+        tmdbId: 14223,
+        mediaType: "anime",
+        seasonNumber: 1,
+        episodeCode: "S01E01",
+        fileName: "g00.e01.chs.srt",
+        ext: "srt",
+        codec: "subrip",
+        language: "chi",
+        title: "简体中文",
+        isForced: false,
+        isHearingImpaired: false,
+        sizeBytes: 50,
+        sha256: "loc1",
+        storageKey: "k_loc1",
+        source: "upload",
+        createdAt: "2026-12-01T00:00:00.000Z",
+      },
+    ];
+    const resWithLocal = await GET(new NextRequest("http://localhost:3300/api/media/14223?t=anime"), {
+      params: Promise.resolve({ tmdbId: "14223" }),
+    });
+    const withLocalJson = (await resWithLocal.json()) as typeof json;
+    expect(withLocalJson.subtitleCount).toBe(3);
+    expect(withLocalJson.subtitles.map((s) => [s.source, s.isDefault])).toEqual([
+      ["local", true],
+      ["drive", false],
+      ["drive", false],
     ]);
   });
 });

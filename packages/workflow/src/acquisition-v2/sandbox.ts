@@ -11,6 +11,8 @@ import type { SimTreeFile, StorageV2, TransferAttemptResult } from "./storage-11
 import { isSystemicTransferBlockMessage } from "./transfer-block.js";
 import { animeSearchTabooWarnings, type SearchProfile } from "./search-profile.js";
 import type { AuditEvent } from "../domain.js";
+import type { EpisodeFileBindingInput, VerifiedEpisodeBinding } from "../episode-binding.js";
+import { MAX_VIRTUAL_EMBY_SUBTITLE_BYTES } from "../virtual-emby-subtitles.js";
 import { isMergedSourceEvidenceUsable, type MergedSourceHealth } from "../resource-source-health.js";
 import { JEV_UNCERTAIN_LEGEND, jevAllDroppedWarning, jevUncertaintyFlag } from "../jev-judge.js";
 import {
@@ -429,6 +431,8 @@ export class TaskSandbox {
   private readonly searchCountByKeyword = new Map<string, number>();
   private readonly observedSnapshots = new Map<string, ResourceSnapshotV2>();
   private readonly obtainedCodes = new Set<string>();
+  private readonly episodeBindings = new Map<string, VerifiedEpisodeBinding>();
+  private readonly boundFileOwners = new Map<string, Set<string>>();
   /** Set when the agent landed a movie via the 中文字幕 last-resort fallback (no
    *  confirmed 中字). Surfaced in finish() → notification 可能无中文字幕(兜底). */
   private subtitleFallbackUsed = false;
@@ -1316,6 +1320,16 @@ export class TaskSandbox {
     this.markThrown(deleted);
     for (const fileId of deleted) {
       this.unmovedFileIds.delete(fileId);
+      for (const [code, binding] of this.episodeBindings) {
+        if (!binding.files.some((file) => file.fileId === fileId)) continue;
+        const files = binding.files.filter((file) => file.fileId !== fileId);
+        const owners = this.boundFileOwners.get(fileId); owners?.delete(code); if (owners?.size === 0) this.boundFileOwners.delete(fileId);
+        if (!files.some((file) => file.role === "video")) {
+          this.episodeBindings.delete(code);
+          for (const file of files) { const otherOwners = this.boundFileOwners.get(file.fileId); otherOwners?.delete(code); if (otherOwners?.size === 0) this.boundFileOwners.delete(file.fileId); }
+          this.auditEvents.push({ type: "episode_binding_pruned", message: `Deleted video files pruned the binding for ${code}; obtained mark retained`, data: { code, deletedFileId: fileId } });
+        } else this.episodeBindings.set(code, { ...binding, files });
+      }
     }
     return { deleted, directory: await this.listTreeOf(directoryId) };
   }
@@ -1346,25 +1360,109 @@ export class TaskSandbox {
    *  the mark; which episodes that transfer carried stays the agent's judgment. The
    *  mark still neither counts toward coverage nor leaves the sandbox in finish()
    *  until reportReplacement records the episode replaced (see countsAsObtained). */
-  async markObtained(input: { codes: string[]; subtitleFallback?: boolean }): Promise<{ confirmed: string[] }> {
-    if (this.replace && this.succeededCandidates.size === 0) {
-      const guarded = this.replaceGuardedEpisodes();
-      const early = input.codes.filter((code) => guarded.has(code));
-      if (early.length > 0) {
-        throw new Error(
-          `SANDBOX_REPLACEMENT_NOT_LANDED: ${early.join(",")} — the user wants these replaced and nothing has landed this run; the OLD file does not count. Mark them only after the NEW file is in place`,
-        );
+  async markObtained(input: { codes?: string[]; episodes?: EpisodeFileBindingInput[]; subtitleFallback?: boolean }): Promise<{
+    confirmed: string[]; bound: string[]; unbound: string[];
+    droppedSubtitleIds?: Array<{ fileId: string; code: string; reason: string }>;
+    notice?: string;
+  }> {
+    const codes = input.codes ?? [];
+    const episodes = input.episodes ?? [];
+    if (codes.length === 0 && episodes.length === 0) throw new Error("SANDBOX_MARK_EMPTY: pass codes or episodes");
+    const episodeCodes = episodes.map((episode) => episode.code);
+    const movie = this.isMovieRun();
+    for (const code of episodeCodes) {
+      if (movie ? code !== "MOVIE" : this.seasonOfEpisode(code) === undefined) {
+        throw new Error(`SANDBOX_EPISODE_OUT_OF_SCOPE: ${code}`);
       }
     }
-    for (const code of input.codes) {
-      this.obtainedCodes.add(code);
+    if (new Set(episodeCodes).size !== episodeCodes.length) throw new Error("SANDBOX_BINDING_DUPLICATE_CODE: a code may appear only once per call");
+    const guarded = this.replaceGuardedEpisodes();
+    if (this.replace && this.succeededCandidates.size === 0) {
+      const early = [...codes, ...episodeCodes].filter((code) => guarded.has(code));
+      if (early.length > 0) throw new Error(`SANDBOX_REPLACEMENT_NOT_LANDED: ${early.join(",")} — the user wants these replaced and nothing has landed this run; the OLD file does not count. Mark them only after the NEW file is in place`);
     }
-    // Movie 中文字幕软兜底: the agent landed a raw-name match without a confirmed
-    // 中文 sub track (budget exhausted). Sticky so finish() can flag 可能无中字.
-    if (input.subtitleFallback) {
-      this.subtitleFallbackUsed = true;
+    const pending = new Map<string, VerifiedEpisodeBinding>();
+    const pendingOwners = new Map<string, Set<string>>();
+    const droppedSubtitleIds: Array<{ fileId: string; code: string; reason: string }> = [];
+    const trees = new Map<number | null, Map<string, SimTreeFile>>();
+    for (const episode of episodes) {
+      const season = movie ? null : this.seasonOfEpisode(episode.code) ?? null;
+      if (season !== null && !this.seasonDirs.get(season)) throw new Error(`SANDBOX_NO_SEASON_DIR: no scoped directory for season ${season}`);
+      if (!this.storage) throw new Error("SANDBOX: no storage configured");
+      if (!trees.has(season)) {
+        const directoryId = movie ? this.movieDir : this.seasonDirs.get(season!);
+        if (!directoryId) throw new Error(movie ? "SANDBOX_NO_MOVIE_DIR" : `SANDBOX_NO_SEASON_DIR: no scoped directory for season ${season}`);
+        trees.set(season, new Map((await this.listTreeOf(directoryId)).map((file) => [file.id, file])));
+      }
     }
-    return { confirmed: input.codes };
+    const reboundCodes = new Set(episodeCodes);
+    for (const episode of episodes) {
+      const season = movie ? null : this.seasonOfEpisode(episode.code)!;
+      const scene = trees.get(season)!;
+      const videoIds = [...new Set(episode.videoFileIds)];
+      const videos: SimTreeFile[] = [];
+      for (const id of videoIds) {
+        if (guarded.has(episode.code) && this.protectedFiles.has(id)) throw new Error(`SANDBOX_BINDING_OLD_FILE: ${id} cannot prove a replacement`);
+        const file = scene.get(id);
+        if (!file) throw new Error(`SANDBOX_BINDING_FILE_NOT_IN_TARGET: ${id}${this.unmovedFileIds.has(id) ? " (still in staging; moveToSeason first)" : " (still in staging? moveToSeason first)"}`);
+        if (!file.isVideo) throw new Error(`SANDBOX_BINDING_NOT_VIDEO: ${id}`);
+        if (!(file.sizeBytes > 0)) throw new Error(`SANDBOX_BINDING_EMPTY_FILE: ${id}`);
+        for (const owner of this.boundFileOwners.get(id) ?? []) {
+          if (reboundCodes.has(owner)) continue;
+          const ownerBinding = this.episodeBindings.get(owner);
+          if (!(episode.multiEpisodeFile === true && ownerBinding?.multiEpisodeFile === true && ownerBinding.season === season)) throw new Error(`SANDBOX_BINDING_FILE_REUSED: ${id} already backs ${owner}`);
+        }
+        for (const owner of pendingOwners.get(id) ?? []) {
+          const other = episodes.find((item) => item.code === owner);
+          if (!(episode.multiEpisodeFile === true && other?.multiEpisodeFile === true && season === (movie ? null : this.seasonOfEpisode(owner)))) throw new Error(`SANDBOX_BINDING_FILE_REUSED: ${id} already backs ${owner}`);
+        }
+        videos.push(file);
+      }
+      const subtitles: SimTreeFile[] = [];
+      for (const id of [...new Set(episode.subtitleFileIds ?? [])]) {
+        const file = scene.get(id);
+        let reason: string | null = null;
+        if (!file) reason = "not_in_target";
+        else if (!file.isSubtitle) reason = "not_subtitle";
+        else if (/\.sup$/i.test(file.path)) reason = "bitmap_subtitle";
+        else if (file.sizeBytes > MAX_VIRTUAL_EMBY_SUBTITLE_BYTES) reason = "too_large";
+        else if (this.storage?.driveOfFile && videos.length > 0 && !videos.some((video) => this.storage?.driveOfFile?.(video.id) === this.storage?.driveOfFile?.(id))) reason = "cross_drive";
+        else if (
+          [...(this.boundFileOwners.get(id) ?? [])].some((owner) => {
+            if (reboundCodes.has(owner)) return false;
+            const ownerBinding = this.episodeBindings.get(owner);
+            return !(episode.multiEpisodeFile === true && ownerBinding?.multiEpisodeFile === true && ownerBinding.season === season);
+          })
+        ) reason = "already_claimed";
+        else if (
+          [...(pendingOwners.get(id) ?? [])].some((owner) => {
+            const other = episodes.find((item) => item.code === owner);
+            return !(episode.multiEpisodeFile === true && other?.multiEpisodeFile === true && season === (movie ? null : this.seasonOfEpisode(owner)));
+          })
+        ) reason = "already_claimed";
+        if (reason) { droppedSubtitleIds.push({ fileId: id, code: episode.code, reason }); continue; }
+        subtitles.push(file!);
+      }
+      const binding: VerifiedEpisodeBinding = {
+        code: episode.code, season, multiEpisodeFile: episode.multiEpisodeFile === true,
+        files: [...videos.map((file) => ({ fileId: file.id, role: "video" as const, path: file.path, sizeBytes: file.sizeBytes })), ...subtitles.map((file) => ({ fileId: file.id, role: "subtitle" as const, path: file.path, sizeBytes: file.sizeBytes }))],
+      };
+      pending.set(episode.code, binding);
+      for (const file of [...videos, ...subtitles]) { const owners = pendingOwners.get(file.id) ?? new Set<string>(); owners.add(episode.code); pendingOwners.set(file.id, owners); }
+    }
+    // Nothing mutates until all hard video checks succeed.
+    for (const episode of episodes) for (const file of this.episodeBindings.get(episode.code)?.files ?? []) {
+      const owners = this.boundFileOwners.get(file.fileId); owners?.delete(episode.code); if (owners?.size === 0) this.boundFileOwners.delete(file.fileId);
+    }
+    for (const [code, binding] of pending) {
+      this.episodeBindings.set(code, binding); this.obtainedCodes.add(code);
+      for (const file of binding.files) { const owners = this.boundFileOwners.get(file.fileId) ?? new Set<string>(); owners.add(code); this.boundFileOwners.set(file.fileId, owners); }
+    }
+    for (const code of codes) this.obtainedCodes.add(code);
+    if (input.subtitleFallback) this.subtitleFallbackUsed = true;
+    const confirmed = [...new Set([...codes, ...episodeCodes])];
+    const notice = episodes.length === 0 && !movie && this.storage ? "已记录集数；未提供文件绑定时系统只能按文件名推断播放索引，番剧/非标准命名可能缺失。建议改用 episodes 提交 videoFileIds。" : undefined;
+    return { confirmed, bound: [...pending.keys()], unbound: codes.filter((code) => !pending.has(code)), ...(droppedSubtitleIds.length ? { droppedSubtitleIds } : {}), ...(notice ? { notice } : {}) };
   }
 
   /** TV/anime clean-up: wipe THIS task's staging dir wholesale after the agent has
@@ -1476,7 +1574,7 @@ export class TaskSandbox {
 
   /** The honest coverage picture from the obtained marks — the workflow decides what
    *  to persist. Also the loop's own end-of-run summary, so never gated. */
-  async finish(): Promise<{ coverageMet: boolean; obtained: string[]; missing: string[]; subtitleFallback: boolean }> {
+  async finish(): Promise<{ coverageMet: boolean; obtained: string[]; missing: string[]; subtitleFallback: boolean; bindings: VerifiedEpisodeBinding[] }> {
     // Report the agent's marks beyond just need∩marked — a coherent full pack
     // often delivers episodes BEYOND the aired cursor (the need), and those
     // provider-ahead marks must survive finish() so syncSeasonNeed records them as
@@ -1513,6 +1611,9 @@ export class TaskSandbox {
       obtained,
       missing: this.missingNeed(),
       subtitleFallback: this.subtitleFallbackUsed,
+      bindings: obtained
+        .map((code) => this.episodeBindings.get(code))
+        .filter((binding): binding is VerifiedEpisodeBinding => Boolean(binding)),
     };
   }
 
@@ -2265,11 +2366,11 @@ export class TaskSandbox {
    *  Free, repeatable, does NOT consume search budget. Each row is id + title,
    *  plus · 发布 YYYY-MM-DD when postedAt is known, then · 近 30 天转过… when
    *  linkHistory is set (truncated at 120 if excessive). */
-  viewResourceSnapshot(): { snapshotId?: string; document: string; candidateCount: number } {
+  viewResourceSnapshot(input?: { offset?: number; limit?: number }): { snapshotId?: string; document: string; candidateCount: number; totalCount: number; shownRange: { from: number; to: number } | null; hasMore: boolean; nextOffset?: number } {
     if (!this.rawSnapshot) {
       return {
         document: "No raw snapshot available. Call primeRawSnapshot first.",
-        candidateCount: 0,
+        candidateCount: 0, totalCount: 0, shownRange: null, hasMore: false,
       };
     }
 
@@ -2277,14 +2378,20 @@ export class TaskSandbox {
     // or a drop-band row the containment floor kept because its title contains the
     // target's name. Kept and flagged so the agent looks twice.
     // Same presenter as searchResources: one story, two read paths.
-    const visibleIndicesList = selectRawSnapshotVisibleIndices(this.rawSnapshot.candidates);
+    const paginated = input?.offset !== undefined;
+    const candidatesBeforePresentation = this.rawSnapshot.candidates;
+    const total = candidatesBeforePresentation.length;
+    const limit = Math.min(200, Math.max(1, input?.limit ?? 120));
+    const offset = Math.max(0, input?.offset ?? 0);
+    const visibleIndicesList = paginated
+      ? Array.from({ length: Math.max(0, Math.min(limit, total - offset)) }, (_, index) => offset + index)
+      : selectRawSnapshotVisibleIndices(candidatesBeforePresentation);
     const visibleIndicesSet = new Set(visibleIndicesList);
     const view = presentSnapshotForAgent(this.rawSnapshot, visibleIndicesSet);
     const snapshotId = view.snapshot.id;
     const candidates = view.snapshot.candidates;
-    const total = candidates.length;
-    const truncated = visibleIndicesList.map((idx) => candidates[idx]!);
-    const remaining = total - truncated.length;
+    const truncated = visibleIndicesList.map((idx) => candidates[idx]!).filter(Boolean);
+    const remaining = paginated ? Math.max(0, total - offset - truncated.length) : total - truncated.length;
 
     let document = `📋 Raw snapshot (snapshotId: ${snapshotId}, ${total} candidates):\n\n`;
 
@@ -2308,13 +2415,18 @@ export class TaskSandbox {
       document += `[${candidate.id}] ${candidate.title}${driveSuffix}${posted}${history}\n`;
     }
 
-    if (remaining > 0) {
-      document += `\n... 还有 ${remaining} 条。如需更多,可用 searchResources 搜繁体/英文关键词。\n`;
+    if (paginated && offset >= total && total > 0) {
+      document += `（当前偏移 offset=${offset} 已超过末尾，共 ${total} 条候选）\n`;
+    } else if (remaining > 0) {
+      document += paginated
+        ? `\n… 还有 ${remaining} 条未显示（共 ${total} 条）。\n`
+        : `\n… 还有 ${remaining} 条未显示（共 ${total} 条）。按原始顺序分页通读：viewResourceSnapshot({ offset: 0 })，每页 120 条。\n`;
     }
     if (view.legend) document += `\n${view.legend}\n`;
     if (view.allDroppedWarning) document += `\n${view.allDroppedWarning}\n`;
 
-    return { snapshotId, document, candidateCount: total };
+    const result = { snapshotId, document, candidateCount: total, totalCount: total, shownRange: paginated && truncated.length > 0 ? { from: offset + 1, to: offset + truncated.length } : null, hasMore: paginated ? offset + truncated.length < total : remaining > 0 };
+    return paginated && result.hasMore ? { ...result, nextOffset: offset + truncated.length } : result;
   }
 
   /** Pre-warm the assrt subtitle snapshot (system-initiated, like primeRawSnapshot).

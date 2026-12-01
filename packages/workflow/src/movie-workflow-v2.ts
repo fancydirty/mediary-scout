@@ -88,6 +88,7 @@ export interface RunMovieAcquisitionV2Request {
 
 /** The movie result plus the replace outcome of a replace_request run. */
 export type MovieAcquisitionV2Result = MovieWorkflowResult & {
+  episodeBindings?: import("./episode-binding.js").VerifiedEpisodeBinding[];
   replacement?: RunAcquisitionV2Result["replacement"];
   touchedTargetDrives?: RunAcquisitionV2Result["touchedTargetDrives"];
 };
@@ -174,7 +175,14 @@ export async function runMovieAcquisitionV2(
     firstTouchedMovieDrive?.directoryIds[0] ?? movieDirectoryId;
   let landed: { fileCount: number; totalBytes: number } | undefined;
   if (obtained && !request.userRequest) {
-    if (firstTouchedMovieDrive) {
+    const movieBinding = v2.coverage.bindings.find((b) => b.code === "MOVIE");
+    const boundVideos = movieBinding?.files.filter((f) => f.role === "video") ?? [];
+    if (boundVideos.length > 0) {
+      landed = {
+        fileCount: boundVideos.length,
+        totalBytes: boundVideos.reduce((sum, f) => sum + f.sizeBytes, 0),
+      };
+    } else if (firstTouchedMovieDrive) {
       landed = await readLandedSize(firstTouchedMovieDrive.executor, firstTouchedMovieDrive.directoryIds);
     } else if (!multiDrive) {
       landed = await readLandedSize(request.storage, [movieDirectoryId]);
@@ -199,6 +207,7 @@ export async function runMovieAcquisitionV2(
   });
   return {
     ...result,
+    episodeBindings: v2.coverage.bindings,
     ...(v2.replacement ? { replacement: v2.replacement } : {}),
     ...(v2.touchedTargetDrives ? { touchedTargetDrives: v2.touchedTargetDrives } : {}),
   };

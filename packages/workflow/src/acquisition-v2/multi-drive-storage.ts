@@ -8,6 +8,7 @@ import type {
   StorageV2,
   TransferAttemptResult,
 } from "./storage-115-simulator.js";
+import { splitSandboxFileId } from "../episode-binding.js";
 import {
   withStagingCleanup,
   type StagingCleanupUnverified,
@@ -120,14 +121,8 @@ export class MultiDriveStorageV2 implements StorageV2 {
   }
 
   private unscopedId(id: string): { storageId?: string; rawId: string } {
-    const sep = id.indexOf("::");
-    if (sep > 0) {
-      const prefix = id.slice(0, sep);
-      if (this.states.has(prefix)) {
-        return { storageId: prefix, rawId: id.slice(sep + 2) };
-      }
-    }
-    return { rawId: id };
+    const split = splitSandboxFileId(id, new Set(this.states.keys()), null);
+    return { ...(split.storageId ? { storageId: split.storageId } : {}), rawId: split.rawId };
   }
 
   /** Ordered drive contexts in this coordinator. */

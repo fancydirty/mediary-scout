@@ -28,6 +28,7 @@ import {
   formatByteSize,
   sortDrivesByOrder,
   type EpisodeCopy,
+  type EpisodeCopySubtitleFile,
   type LocalSubtitle,
   type MediaTitle,
   type MediaType,
@@ -39,6 +40,7 @@ import {
   type TmdbSeasonEnrichment,
   type TmdbTitleEnrichment,
 } from "./domain.js";
+import type { EpisodeCopyBindingSource } from "./episode-binding.js";
 import {
   normalizeSubtitleScopeKey,
   parseSubtitleDefaultsMap,
@@ -64,6 +66,7 @@ import {
   mergeExternalSubtitles,
   type CopyDirectoryMetadata,
   type DiscoveredExternalSubtitle,
+  type SubtitleFormatSpec,
   type VirtualEmbySubtitleCodec,
 } from "./virtual-emby-subtitles.js";
 
@@ -336,6 +339,13 @@ export interface VirtualEmbyRequest {
   excludeCopyKeys?: ReadonlySet<string>;
 }
 
+export interface DriveSubtitleWebId { v: 1; i: string; s: string; m: string; f: string }
+export function encodeDriveSubtitleId(input: DriveSubtitleWebId): string { return `dsub_${Buffer.from(JSON.stringify(input), "utf8").toString("base64url")}`; }
+export function decodeDriveSubtitleId(id: string): DriveSubtitleWebId | null {
+  if (!/^dsub_[A-Za-z0-9_-]{16,512}$/.test(id)) return null;
+  try { const value: unknown = JSON.parse(Buffer.from(id.slice(5), "base64url").toString("utf8")); if (!value || typeof value !== "object" || Array.isArray(value)) return null; const item = value as Record<string, unknown>; if (item.v !== 1 || [item.i, item.s, item.m, item.f].some((field) => typeof field !== "string" || field.length === 0)) return null; return { v: 1, i: item.i as string, s: item.s as string, m: item.m as string, f: item.f as string }; } catch { return null; }
+}
+
 export interface VirtualEmbyDownloadResolverInput {
   storage: ConnectedStorage;
   fileId: string;
@@ -431,6 +441,8 @@ interface PlayableCopy {
   sizeBytes: number | null;
   quality: string | null;
   recordedAt: string;
+  subtitleFiles?: EpisodeCopySubtitleFile[];
+  bindingSource?: EpisodeCopyBindingSource | null;
 }
 
 interface CatalogEpisode {
@@ -831,6 +843,8 @@ async function resolveMetadataForCopies(
           ...(item.kind === "episode"
             ? { seasonNumber: item.seasonNumber, episodeCode: item.episodeCode }
             : {}),
+          boundSubtitleFileIds: copy.subtitleFiles?.map((file) => file.fileId) ?? [],
+          bindingSource: copy.bindingSource ?? null,
         })
       : { container: null, videoFileName: null, subtitles: [] as DiscoveredExternalSubtitle[] };
 
@@ -970,6 +984,8 @@ async function loadAccountCatalog(
             sizeBytes: c.sizeBytes,
             quality: c.quality,
             recordedAt: c.recordedAt,
+            subtitleFiles: c.subtitleFiles ?? [],
+            bindingSource: c.bindingSource ?? null,
           });
         }
       }
@@ -1478,6 +1494,8 @@ async function loadPlayableCopiesForItem(
         sizeBytes: c.sizeBytes,
         quality: c.quality,
         recordedAt: c.recordedAt,
+        subtitleFiles: c.subtitleFiles ?? [],
+        bindingSource: c.bindingSource ?? null,
       });
     }
   }
@@ -2087,6 +2105,47 @@ function buildUserDto(account: Account, serverId: string): Record<string, unknow
 }
 
 // ── Main Virtual Emby HTTP Dispatcher ────────────────────────────────────────
+
+export async function resolveDriveSubtitleForWebPlayer(input: {
+  accountId: string;
+  itemId: string;
+  storageId: string;
+  videoFileId: string;
+  subFileId: string;
+  ctx: VirtualEmbyContext;
+  allowProxyStreams: boolean;
+}): Promise<{ ok: true; link: DriveDownloadLink; storage: ConnectedStorage; fileName: string; ext: SubtitleFormatSpec["ext"] } | { ok: false; status: 400 | 403 | 404 | 502 | 503; error: string }> {
+  const ref = parseEmbyItemId(input.itemId);
+  if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) return { ok: false, status: 400, error: "Invalid playback item" };
+  const copies = await loadPlayableCopiesForItem(input.ctx.repository, input.accountId, input.itemId);
+  const copy = copies.find((entry) => entry.storage.id === input.storageId && entry.fileId === input.videoFileId);
+  if (!copy) return { ok: false, status: 404, error: "Playback copy not found" };
+  if (!input.allowProxyStreams && !isDirectRedirectProvider(copy.storage.provider)) return { ok: false, status: 403, error: "Proxy-only drive subtitles are unavailable remotely" };
+  let fileName: string | undefined;
+  let ext: SubtitleFormatSpec["ext"] | undefined;
+  const bound = copy.subtitleFiles?.find((file) => file.fileId === input.subFileId);
+  if (bound) { fileName = bound.name; ext = getSubtitleFormatSpec(bound.name)?.ext; }
+  if (!fileName || !ext) {
+    if (!input.ctx.listDirectoryTree || !copy.directoryId || copy.storage.status !== "active") return { ok: false, status: 404, error: "Subtitle not found" };
+    try {
+      const tree = await input.ctx.listDirectoryTree({ storage: copy.storage, directoryId: copy.directoryId, maxDepth: 3 });
+      if (!tree) return { ok: false, status: 503, error: "Subtitle directory is temporarily unavailable" };
+      const discovered = discoverCopyDirectoryMetadata({ tree, videoFileId: copy.fileId, kind: ref.kind, ...(ref.kind === "episode" ? { seasonNumber: ref.seasonNumber, episodeCode: copy.episodeCode } : {}), boundSubtitleFileIds: copy.subtitleFiles?.map((file) => file.fileId) ?? [], bindingSource: copy.bindingSource ?? null });
+      const candidate = discovered.subtitles.find((subtitle) => subtitle.fileId === input.subFileId);
+      if (!candidate) return { ok: false, status: 404, error: "Subtitle is not attached to this playback copy" };
+      fileName = candidate.fileName; ext = candidate.ext;
+    } catch { return { ok: false, status: 502, error: "Unable to verify subtitle ownership" }; }
+  }
+  try {
+    const link = await input.ctx.resolveDownloadLink({ storage: copy.storage, fileId: input.subFileId });
+    return { ok: true, link, storage: copy.storage, fileName, ext };
+  } catch (error) {
+    if (isDriveFileNotFoundError(error)) {
+      return { ok: false, status: 404, error: "External subtitle file no longer exists on drive" };
+    }
+    return { ok: false, status: 502, error: "Unable to resolve subtitle download" };
+  }
+}
 
 export async function handleVirtualEmbyRequest(
   req: VirtualEmbyRequest,
@@ -3317,6 +3376,8 @@ async function handleSubtitleStream(input: {
           ...(ref.kind === "episode"
             ? { seasonNumber: ref.seasonNumber, episodeCode: copy.episodeCode }
             : {}),
+          boundSubtitleFileIds: copy.subtitleFiles?.map((file) => file.fileId) ?? [],
+          bindingSource: copy.bindingSource ?? null,
         });
         driveSubtitles = meta.subtitles;
       }
