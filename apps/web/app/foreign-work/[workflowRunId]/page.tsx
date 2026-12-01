@@ -139,7 +139,7 @@ async function ForeignWorkSurface({
                   <div className="min-w-0">
                     <h2 className="m2-card-title">
                       <Film size={16} aria-hidden className="text-[var(--m2-accent-text)]" />
-                      待确认目录 {finding.stagingDirectoryId}
+                      待确认影片目录
                     </h2>
                     <p className="m2-card-note">
                       共 {finding.files.length} 个文件，在你确认前不会被移动或删除

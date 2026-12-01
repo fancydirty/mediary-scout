@@ -1109,27 +1109,22 @@ describe("workerHasConfiguredDrive (C1: any account's drive counts)", () => {
   });
 });
 
-describe("requireAuthenticatedAccountId (C2: refuse acct_unauthenticated writes)", () => {
-  const prevMulti = process.env.MEDIA_TRACK_MULTI_USER;
-
+describe("requireAuthenticatedAccountId (single-user write gating)", () => {
   afterEach(() => {
-    if (prevMulti === undefined) delete process.env.MEDIA_TRACK_MULTI_USER;
-    else process.env.MEDIA_TRACK_MULTI_USER = prevMulti;
     vi.resetModules();
     vi.doUnmock("next/headers");
   });
 
   it("single-user → returns acct_default (unchanged)", async () => {
-    delete process.env.MEDIA_TRACK_MULTI_USER;
     vi.resetModules();
     const { requireAuthenticatedAccountId } = await import("./workflow-runtime");
     expect(await requireAuthenticatedAccountId()).toBe("acct_default");
   });
 
-  it("multi-user + no session cookie → throws UnauthenticatedAccountError", async () => {
-    process.env.MEDIA_TRACK_MULTI_USER = "1";
+  it("remote without an acct_default session fails closed, while preserving legacy account isolation", async () => {
     vi.resetModules();
     vi.doMock("next/headers", () => ({
+      headers: async () => new Headers({ "cf-ray": "test" }),
       cookies: async () => ({ get: () => undefined }),
     }));
     const { requireAuthenticatedAccountId, UnauthenticatedAccountError, UNAUTHENTICATED_ACCOUNT_ID, getCurrentAccountId } =
@@ -1139,10 +1134,10 @@ describe("requireAuthenticatedAccountId (C2: refuse acct_unauthenticated writes)
     await expect(requireAuthenticatedAccountId()).rejects.toThrow(/未登录/);
   });
 
-  it("queue/reserve write paths refuse multi-user unauthenticated as unsupported", async () => {
-    process.env.MEDIA_TRACK_MULTI_USER = "1";
+  it("queue/reserve write paths refuse remote unauthenticated requests", async () => {
     vi.resetModules();
     vi.doMock("next/headers", () => ({
+      headers: async () => new Headers({ "cf-ray": "test" }),
       cookies: async () => ({ get: () => undefined }),
     }));
     const {
@@ -1622,11 +1617,9 @@ describe("runAutoUpdateIfDue（每日自动更新）", () => {
 describe("queueing on a drive whose login died names that drive's brand", () => {
   // 在内存 SQLite 里绑一块已冻结的 123 网盘；这两个入口在碰网络之前就会查冻结。
   const prevPg = process.env.MEDIA_TRACK_POSTGRES_URL;
-  const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
   let rt: typeof import("./workflow-runtime");
 
   beforeEach(async () => {
-    delete process.env.MEDIA_TRACK_MULTI_USER;
     delete process.env.MEDIA_TRACK_POSTGRES_URL;
     process.env.MEDIA_TRACK_SQLITE_PATH = ":memory:";
     vi.resetModules();
@@ -1646,7 +1639,6 @@ describe("queueing on a drive whose login died names that drive's brand", () => 
   afterEach(() => {
     delete process.env.MEDIA_TRACK_SQLITE_PATH;
     if (prevPg !== undefined) process.env.MEDIA_TRACK_POSTGRES_URL = prevPg;
-    if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
     vi.resetModules();
   });
 
@@ -1807,19 +1799,15 @@ describe("deriveSelectionHintFromToolsBrain", () => {
 });
 
 describe("pushNotificationsSince — SSRF & DNS-pinning guard on single + digest paths", () => {
-  const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
   const origFetch = globalThis.fetch;
 
   afterEach(async () => {
     const { setLlmEndpointTestHooksForTests } = await import("./llm-endpoint-guard");
     setLlmEndpointTestHooksForTests(null);
     globalThis.fetch = origFetch;
-    if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
-    else delete process.env.MEDIA_TRACK_MULTI_USER;
   });
 
-  it("enforces owner/non-owner SSRF pinning and redirect='error' on BOTH single notifications and scheduled digests", async () => {
-    process.env.MEDIA_TRACK_MULTI_USER = "1";
+  it("enforces SSRF pinning and redirect='error' on notification and digest paths", async () => {
     const { pushNotificationsSince } = await import("./workflow-runtime");
     const { setLlmEndpointTestHooksForTests } = await import("./llm-endpoint-guard");
 
@@ -1896,15 +1884,7 @@ describe("pushNotificationsSince — SSRF & DNS-pinning guard on single + digest
       },
     ];
 
-    // 1. Non-owner with LAN / metadata webhooks: BOTH user + scheduled dispatch are blocked (0 outbound requests)
-    await repo.setAccountSetting("acct_member", "push_webhook", "http://127.0.0.1:8080/hook");
-    await repo.setAccountSetting("acct_member", "push_wecom", "https://rebind-lan.evil.test/hook");
-    await repo.setAccountSetting("acct_member", "push_bark", "https://rebind-imds.evil.test/key");
-    vi.spyOn(repo, "listRecentNotificationsWithAccount").mockResolvedValue(makeEvents("acct_member"));
-    await pushNotificationsSince(repo, "2026-11-30T11:00:00.000Z", { sweep: true });
-    expect(dispatched).toHaveLength(0);
-
-    // 2. Owner with metadata webhook is ALSO blocked, while valid public HTTPS delivers BOTH user + digest with redirect='error'
+    // Cloud metadata remains blocked even in the trusted single-user context.
     await repo.setAccountSetting("acct_owner", "push_webhook", "https://rebind-imds.evil.test/hook");
     vi.spyOn(repo, "listRecentNotificationsWithAccount").mockResolvedValue(makeEvents("acct_owner"));
     await pushNotificationsSince(repo, "2026-11-30T11:00:00.000Z", { sweep: true });
@@ -1918,24 +1898,19 @@ describe("pushNotificationsSince — SSRF & DNS-pinning guard on single + digest
 });
 
 describe("QR login completion pre-auth ordering (no unauthenticated upstream drive calls)", () => {
-  const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
   const origFetch = globalThis.fetch;
 
   afterEach(() => {
     globalThis.fetch = origFetch;
-    if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
-    else delete process.env.MEDIA_TRACK_MULTI_USER;
     vi.doUnmock("next/headers");
     vi.resetModules();
   });
 
-  it("rejects unauthenticated callers BEFORE hitting any upstream drive API for 115, Quark, Tianyi, and 123", async () => {
-    process.env.MEDIA_TRACK_MULTI_USER = "1";
+  it("rejects unauthenticated remote callers BEFORE hitting any upstream drive API", async () => {
     vi.resetModules();
     vi.doMock("next/headers", () => ({
-      cookies: async () => ({
-        get: () => undefined,
-      }),
+      headers: async () => new Headers({ "cf-ray": "test" }),
+      cookies: async () => ({ get: () => undefined }),
     }));
     const fetchSpy = vi.fn(async () => new Response("should not reach upstream", { status: 200 }));
     globalThis.fetch = fetchSpy as unknown as typeof fetch;

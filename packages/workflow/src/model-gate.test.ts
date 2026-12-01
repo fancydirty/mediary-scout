@@ -15,9 +15,35 @@ import {
   fetchDistilledModelCatalog,
   fetchDistilledModelCatalogFull,
   probeModelToolCapability,
+  fetchWithPinnedAddress,
+  hasOutboundHttpProxyEnv,
+  createGuardedEndpointFetch,
 } from "./model-gate.js";
 
 describe("model-gate-shared & catalog normalization", () => {
+  it("only treats proxy variables supported by the configured dispatcher as active", () => {
+    expect(hasOutboundHttpProxyEnv({ ALL_PROXY: "http://proxy.test:8080" } as NodeJS.ProcessEnv)).toBe(false);
+    expect(hasOutboundHttpProxyEnv({ HTTP_PROXY: "http://proxy.test:8080" } as NodeJS.ProcessEnv)).toBe(true);
+  });
+
+  it("decompresses buffered gzip response and removes stale encoding headers", async () => {
+    const http = await import("node:http");
+    const zlib = await import("node:zlib");
+    const server = http.createServer((_req, res) => {
+      const body = zlib.gzipSync(Buffer.from(JSON.stringify({ ok: true })));
+      res.writeHead(200, { "content-type": "application/json", "content-encoding": "gzip", "content-length": String(body.length) });
+      res.end(body);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("server did not bind");
+      const response = await fetchWithPinnedAddress(`http://127.0.0.1:${address.port}/`, { address: "127.0.0.1", family: 4 }, { method: "GET" });
+      expect(await response.json()).toEqual({ ok: true });
+      expect(response.headers.has("content-encoding")).toBe(false);
+      expect(response.headers.has("content-length")).toBe(false);
+    } finally { server.close(); }
+  });
   it("ships both >=20 passing 2026-06+ models and legacy/deprecated offline-gate models without polluting fallback providerModels", async () => {
     const entries = Object.values(BUILTIN_FALLBACK_CATALOG);
     const passing = entries.filter(

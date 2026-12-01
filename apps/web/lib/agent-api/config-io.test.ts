@@ -269,43 +269,13 @@ describe("writeAgentConfig LLM security guards", () => {
     expect(accountSettings.get(`${acct}::${LLM_API_KEY_SETTING_KEY}`)).toBe("");
   });
 
-  it("blocks LAN/loopback/plain-HTTP LLM baseURLs for multi-user non-owners while allowing owner Ollama", async () => {
-    const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
-    try {
-      process.env.MEDIA_TRACK_MULTI_USER = "1";
-      accounts.set("acct_member", { id: "acct_member", isOwner: false });
-      accounts.set("acct_owner", { id: "acct_owner", isOwner: true });
-
-      for (const badUrl of [
-        "http://127.0.0.1:11434/v1",
-        "http://192.168.1.5:8080/v1",
-        "https://192.168.1.5:8080/v1",
-        "https://rebind-lan.evil.test/v1",
-        "http://api.deepseek.com/v1",
-      ]) {
-        const res = await writeAgentConfig("acct_member", {
-          llm: { baseURL: badUrl, modelId: "deepseek-flash" },
-        });
-        expect(res.ok, badUrl).toBe(false);
-        if (!res.ok) expect(res.field).toBe("llm.baseURL");
-      }
-      expect(accountSettings.size).toBe(0);
-
-      // Owner can still configure local Ollama
-      const ownerOk = await writeAgentConfig("acct_owner", {
-        llm: { baseURL: "http://127.0.0.1:11434/v1", modelId: "qwen3.8-flash" },
-      });
-      expect(ownerOk.ok).toBe(true);
-    } finally {
-      if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
-      else delete process.env.MEDIA_TRACK_MULTI_USER;
-    }
+  it("allows local LLM endpoints in the trusted single-user context", async () => {
+    const result = await writeAgentConfig("acct_default", { llm: { baseURL: "http://127.0.0.1:11434/v1", modelId: "qwen3.8-flash" } });
+    expect(result.ok).toBe(true);
   });
 
   it("validates push_webhook, push_wecom, and URL-form push_bark against SSRF before writing any push key", async () => {
-    const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
     try {
-      process.env.MEDIA_TRACK_MULTI_USER = "1";
       accounts.set("acct_member", { id: "acct_member", isOwner: false });
       accounts.set("acct_owner", { id: "acct_owner", isOwner: true });
 
@@ -320,21 +290,9 @@ describe("writeAgentConfig LLM security guards", () => {
       }
       expect(accountSettings.size).toBe(0);
 
-      // Non-owner blocked from LAN/loopback/plain-HTTP webhook, wecom, and URL-form bark
-      for (const badMemberPush of [
-        { webhook: "http://127.0.0.1:8080/hook" },
-        { wecom: "https://192.168.1.5/hook" },
-        { bark: "http://192.168.1.5:8080/mykey" },
-        { webhook: "https://rebind-lan.evil.test/hook" },
-        { webhook: "http://public.example.com/hook" },
-      ]) {
-        const res = await writeAgentConfig("acct_member", { push: badMemberPush });
-        expect(res.ok).toBe(false);
-      }
-      expect(accountSettings.size).toBe(0);
-
-      // Valid non-owner HTTPS push URL + Bark device key succeeds
-      const okMember = await writeAgentConfig("acct_member", {
+      // LAN and HTTP URLs are permitted for the trusted single-user operator.
+      // Valid HTTPS push URL + Bark device key succeeds
+      const okMember = await writeAgentConfig("acct_default", {
         push: {
           bark: "my_bark_key",
           webhook: "https://hooks.example.com/notify",
@@ -342,11 +300,9 @@ describe("writeAgentConfig LLM security guards", () => {
         },
       });
       expect(okMember.ok).toBe(true);
-      expect(accountSettings.get("acct_member::push_bark")).toBe("my_bark_key");
-      expect(accountSettings.get("acct_member::push_webhook")).toBe("https://hooks.example.com/notify");
+      expect(accountSettings.get("acct_default::push_bark")).toBe("my_bark_key");
+      expect(accountSettings.get("acct_default::push_webhook")).toBe("https://hooks.example.com/notify");
     } finally {
-      if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
-      else delete process.env.MEDIA_TRACK_MULTI_USER;
     }
   });
 });

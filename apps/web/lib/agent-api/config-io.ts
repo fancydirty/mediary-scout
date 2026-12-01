@@ -5,8 +5,6 @@ import {
 import {
   getWorkflowRepository,
   getAccountScopedSettings,
-  isAccountOwner,
-  isMultiUserEnabled,
   getLlmConfig,
   getQualityPreference,
   getSelectionPreference,
@@ -212,7 +210,7 @@ export async function writeAgentConfig(
       sanitizeLlmApiKey,
     } = await import("@media-track/workflow");
     const { resolveAndValidateLlmEndpoint, sameLlmOrigin } = await import("../llm-endpoint-guard");
-    const isOwner = !isMultiUserEnabled() ? true : await isAccountOwner(accountId, repository);
+    const isOwner = true;
 
     const [prevRawBaseUrl, prevRawModelId] = await Promise.all([
       repository.getAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY),
@@ -396,7 +394,7 @@ export async function writeAgentConfig(
 
   if (input.push) {
     const { validatePushChannelInput } = await import("../llm-endpoint-guard");
-    const isOwner = !isMultiUserEnabled() ? true : await isAccountOwner(accountId, repository);
+    const isOwner = true;
     const validatedPush: Array<{ key: PushChannelKey; value: string }> = [];
     for (const key of PUSH_CHANNEL_KEYS) {
       const value = input.push[key];

@@ -12,12 +12,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
  */
 
 const prevPg = process.env.MEDIA_TRACK_POSTGRES_URL;
-const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
 
 const boot = async () => {
   process.env.MEDIA_TRACK_SQLITE_PATH = ":memory:";
   delete process.env.MEDIA_TRACK_POSTGRES_URL;
-  delete process.env.MEDIA_TRACK_MULTI_USER; // 单用户
   vi.resetModules();
   return import("./workflow-runtime");
 };
@@ -36,11 +34,6 @@ const mockRemoteRequest = (cookieValue?: string) => {
 afterEach(() => {
   delete process.env.MEDIA_TRACK_SQLITE_PATH;
   if (prevPg !== undefined) process.env.MEDIA_TRACK_POSTGRES_URL = prevPg;
-  if (prevMultiUser !== undefined) {
-    process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
-  } else {
-    delete process.env.MEDIA_TRACK_MULTI_USER;
-  }
   vi.doUnmock("next/headers");
   vi.resetModules();
 });
@@ -117,10 +110,9 @@ describe("single-user gate wiring (failure paths)", () => {
   );
 
   it(
-    "远程 + 属于别的账号的有效 session → 不得落进单用户路径",
+    "远程 + 属于旧版遗留账号的有效 session → 不得落进单用户路径",
     async () => {
-      // 同一个库可能有多用户时期遗留的账号（MEDIA_TRACK_MULTI_USER 是运行时开关，
-      // 可以再切回单用户）。那些账号的 session 不该在单用户模式下被认作站主。
+      // 同一个库可能有旧版遗留账号；这些账号的 session 不得被认作站主。
       const rt = await boot();
       // 纯函数层面就应该钉死：只有 acct_default 才算数
       expect(

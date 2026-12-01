@@ -17,7 +17,6 @@ describe("savePanSouBaseUrlAction — owner gate (issue #366)", () => {
 
   beforeEach(async () => {
     delete process.env.MEDIA_TRACK_DEMO_MODE;
-    delete process.env.MEDIA_TRACK_MULTI_USER;
     repo = new InMemoryWorkflowRepository();
     accountId = "acct_default";
     probeCalls = [];
@@ -60,13 +59,5 @@ describe("savePanSouBaseUrlAction — owner gate (issue #366)", () => {
     expect(await repo.getAccountSetting("acct_unauthenticated", "pansou_base_url")).toBeNull();
   });
 
-  it("多用户下非站主账号被拒绝，不探活、不写库", async () => {
-    process.env.MEDIA_TRACK_MULTI_USER = "1";
-    await repo.createAccount({ id: "acct_member", username: "member", passwordHash: "x", groupId: null, isOwner: false, createdAt: "2026-09-01T00:00:00.000Z" });
-    accountId = "acct_member";
-    const result = await actions.savePanSouBaseUrlAction("http://10.0.0.1:9999");
-    expect(result).toEqual({ success: false, message: "只有站主可以修改网盘搜索源。" });
-    expect(probeCalls).toEqual([]);
-    expect(await repo.getAccountSetting("acct_member", "pansou_base_url")).toBeNull();
-  });
+
 });

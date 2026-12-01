@@ -13,8 +13,6 @@ import {
   getAccountScopedSettings,
   getCurrentAccountId,
   getWorkflowRepository,
-  isAccountOwner,
-  isMultiUserEnabled,
   resolveAgentModelConfig,
 } from "../../../../../lib/workflow-runtime";
 
@@ -32,15 +30,7 @@ async function resolveOptionalModel(accountId: string): Promise<LanguageModel | 
     const settings = getAccountScopedSettings(accountId, repo);
     const llmCfg = await resolveAgentModelConfig(settings);
     if (llmConfigError(llmCfg)) return null;
-    const multiUser =
-      typeof isMultiUserEnabled === "function"
-        ? isMultiUserEnabled()
-        : process.env.MEDIA_TRACK_MULTI_USER === "1";
-    const isOwner = !multiUser
-      ? true
-      : typeof isAccountOwner === "function"
-        ? await isAccountOwner(accountId, repo)
-        : Boolean((await repo.getAccountById?.(accountId))?.isOwner);
+    const isOwner = true;
     return createAgentModel({
       ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
       ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),

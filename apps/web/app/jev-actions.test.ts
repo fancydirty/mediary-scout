@@ -15,7 +15,6 @@ const probeMock = vi.fn();
 const sendPushMock = vi.fn();
 
 const prevDemo = process.env.MEDIA_TRACK_DEMO_MODE;
-const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
 // The save action resolves the EFFECTIVE key (account → global → env), so these
 // two env vars are part of the fixture and must be isolated per test.
 const prevJevKey = process.env.JEV_API_KEY;
@@ -34,7 +33,6 @@ describe("Jev settings actions", () => {
 
   beforeEach(async () => {
     delete process.env.MEDIA_TRACK_DEMO_MODE;
-    delete process.env.MEDIA_TRACK_MULTI_USER;
     delete process.env.JEV_API_KEY;
     delete process.env.JEV_BASE_URL;
     authenticated = true;
@@ -78,8 +76,6 @@ describe("Jev settings actions", () => {
     vi.resetModules();
     if (prevDemo !== undefined) process.env.MEDIA_TRACK_DEMO_MODE = prevDemo;
     else delete process.env.MEDIA_TRACK_DEMO_MODE;
-    if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
-    else delete process.env.MEDIA_TRACK_MULTI_USER;
     if (prevJevKey !== undefined) process.env.JEV_API_KEY = prevJevKey;
     else delete process.env.JEV_API_KEY;
     if (prevJevBaseUrl !== undefined) process.env.JEV_BASE_URL = prevJevBaseUrl;

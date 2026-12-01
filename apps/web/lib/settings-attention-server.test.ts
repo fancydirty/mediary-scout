@@ -13,7 +13,6 @@ vi.mock("./workflow-runtime", () => ({
     source: "db",
   })),
   getWorkflowRepository: vi.fn(),
-  isMultiUserEnabled: vi.fn(() => false),
   resolveIsDesktop: vi.fn(() => false),
   PANSOU_BASE_URL_SETTING_KEY: "pansou_base_url",
   PANSOU_HEALTH_SETTING_KEY: "pansou_last_probe",
@@ -33,7 +32,6 @@ import {
   getCurrentAccountId,
   getLlmConfig,
   getWorkflowRepository,
-  isMultiUserEnabled,
   resolveAgentModelConfig,
   resolveIsDesktop,
 } from "./workflow-runtime";
@@ -86,7 +84,6 @@ beforeEach(() => {
   });
   (loadUpdateView as ReturnType<typeof vi.fn>).mockResolvedValue(VIEW_LATEST);
   (resolveIsDesktop as ReturnType<typeof vi.fn>).mockReturnValue(false);
-  (isMultiUserEnabled as ReturnType<typeof vi.fn>).mockReturnValue(false);
   // clearAllMocks 会连声明处的实现一起清掉,这里补回默认值:没配自建搜索源。
   (getAccountScopedSettings as ReturnType<typeof vi.fn>).mockReturnValue({
     getSetting: async () => null,
@@ -154,21 +151,10 @@ describe("loadSettingsAttentionSummary — per-account state", () => {
     expect(refrozen.count).toBe(1);
   });
 
-  it("update item is owner-only in multi-user, implicit owner in single-user", async () => {
+  it("single-user owner sees the update item", async () => {
     (loadUpdateView as ReturnType<typeof vi.fn>).mockResolvedValue(VIEW_UPDATE);
-
-    const single = await loadSettingsAttentionSummary({});
-    expect(single.items.some((i) => i.kind === "update_available")).toBe(true);
-
-    (isMultiUserEnabled as ReturnType<typeof vi.fn>).mockReturnValue(true);
-    (getCurrentAccountId as ReturnType<typeof vi.fn>).mockResolvedValue("acct_bob");
-    makeRepository([], { acct_bob: { isOwner: false } });
-    const member = await loadSettingsAttentionSummary({});
-    expect(member.items.some((i) => i.kind === "update_available")).toBe(false);
-
-    makeRepository([], { acct_bob: { isOwner: true } });
-    const owner = await loadSettingsAttentionSummary({});
-    expect(owner.items.some((i) => i.kind === "update_available")).toBe(true);
+    const summary = await loadSettingsAttentionSummary({});
+    expect(summary.items.some((i) => i.kind === "update_available")).toBe(true);
   });
 
   it("never writes for the unauthenticated sentinel (same invariant as markSettingsAttentionSeen)", async () => {
@@ -195,20 +181,7 @@ describe("loadSettingsAttentionSummary — per-account state", () => {
     });
   });
 
-  it("non-owners never trigger the update view (badge polls every 8s; loadUpdateView can hit the updater)", async () => {
-    (loadUpdateView as ReturnType<typeof vi.fn>).mockResolvedValue(VIEW_UPDATE);
-    (isMultiUserEnabled as ReturnType<typeof vi.fn>).mockReturnValue(true);
-    (getCurrentAccountId as ReturnType<typeof vi.fn>).mockResolvedValue("acct_bob");
 
-    makeRepository([], { acct_bob: { isOwner: false } });
-    await loadSettingsAttentionSummary({});
-    expect(loadUpdateView).not.toHaveBeenCalled();
-
-    // 站主仍照常读取发布视图。
-    makeRepository([], { acct_bob: { isOwner: true } });
-    await loadSettingsAttentionSummary({});
-    expect(loadUpdateView).toHaveBeenCalledWith({ updaterStatus: false });
-  });
 
   it("still offers the update badge on desktop when a newer release exists (links to the update tab)", async () => {
     (loadUpdateView as ReturnType<typeof vi.fn>).mockResolvedValue(VIEW_UPDATE);

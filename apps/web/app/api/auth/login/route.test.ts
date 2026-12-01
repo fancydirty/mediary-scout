@@ -4,7 +4,6 @@ import { NextRequest } from "next/server";
 vi.mock("../../../../lib/demo-mode", () => ({ isDemoMode: () => false }));
 vi.mock("../../../../lib/workflow-runtime", () => ({
   SESSION_COOKIE_NAME: "mt_session",
-  isMultiUserEnabled: vi.fn(() => true),
   isCookieSecure: vi.fn(() => false),
   hasLoginPassword: vi.fn(async () => true),
   loginAccount: vi.fn(async () => ({ ok: true, signedCookie: "signed-token" })),

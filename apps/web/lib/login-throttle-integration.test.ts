@@ -15,12 +15,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const CRYPTO_TIMEOUT_MS = 30_000;
 
 const prevPg = process.env.MEDIA_TRACK_POSTGRES_URL;
-const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
-
 const boot = async () => {
   process.env.MEDIA_TRACK_SQLITE_PATH = ":memory:";
   delete process.env.MEDIA_TRACK_POSTGRES_URL;
-  process.env.MEDIA_TRACK_MULTI_USER = "1"; // 登录路由/账号体系启用
   vi.resetModules();
   return import("./workflow-runtime");
 };
@@ -28,13 +25,6 @@ const boot = async () => {
 afterEach(() => {
   delete process.env.MEDIA_TRACK_SQLITE_PATH;
   if (prevPg !== undefined) process.env.MEDIA_TRACK_POSTGRES_URL = prevPg;
-  // 原值为 undefined 时必须删除而非跳过，否则 MEDIA_TRACK_MULTI_USER=1
-  // 会泄漏给后续测试文件，造成与执行顺序相关的失败
-  if (prevMultiUser !== undefined) {
-    process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
-  } else {
-    delete process.env.MEDIA_TRACK_MULTI_USER;
-  }
   vi.resetModules();
 });
 
@@ -48,12 +38,12 @@ describe("loginAccount throttling (integration)", () => {
     "locks after 5 wrong passwords and blocks the 6th (even the correct one)",
     async () => {
       const rt = await boot();
-      await rt.registerAccount("owner1", "password-123");
+      await rt.setSingleUserPassword("password-123");
 
       for (let i = 0; i < 5; i++) {
         const r = await rt.loginAccount("owner1", "wrong-password");
         expect(r.ok).toBe(false);
-        if (!r.ok) expect(r.error).toContain("用户名或密码不正确");
+        if (!r.ok) expect(r.error).toContain("密码不正确");
       }
 
       // 第 6 次：不再验密，直接限流
@@ -70,16 +60,16 @@ describe("loginAccount throttling (integration)", () => {
   );
 
   it(
-    "successful login after reset works and is independent per username",
+    "successful login after reset works and is uses one shared identity bucket",
     async () => {
       const rt = await boot();
-      await rt.registerAccount("owner1", "password-123");
+      await rt.setSingleUserPassword("password-123");
 
       for (let i = 0; i < 5; i++) await rt.loginAccount("owner1", "wrong-password");
-      // 另一个用户名不受影响
+      // 用户名被忽略，共用默认账号限流桶
       const other = await rt.loginAccount("someone-else", "wrong-password");
       expect(other.ok).toBe(false);
-      if (!other.ok) expect(other.error).toContain("用户名或密码不正确");
+      if (!other.ok) expect(other.error).toContain("尝试过于频繁");
 
       const { _resetLoginThrottleForTest } = await import("./login-throttle");
       _resetLoginThrottleForTest();
@@ -93,7 +83,7 @@ describe("loginAccount throttling (integration)", () => {
     "no timing oracle: missing account takes same time as existing (both hit scrypt)",
     async () => {
       const rt = await boot();
-      await rt.registerAccount("exists", "password-123");
+      await rt.setSingleUserPassword("password-123");
 
       // Warm both paths (JIT + scrypt buffers)
       await rt.loginAccount("exists", "wrong");
@@ -134,7 +124,7 @@ describe("loginAccount throttling (integration)", () => {
     "keeps the throttle bucket when session creation fails (no backoff reset on server error)",
     async () => {
       const rt = await boot();
-      await rt.registerAccount("owner1", "password-123");
+      await rt.setSingleUserPassword("password-123");
       const { checkLoginAllowed, normalizeThrottleKey } = await import("./login-throttle");
 
       // 先攒 4 次失败（还差 1 次就锁定）
@@ -152,7 +142,7 @@ describe("loginAccount throttling (integration)", () => {
       // 桶必须保留：再失败 1 次即达到 5 次门槛而锁定。
       // 若桶在 session 失败时被误清，这里只算第 1 次，不会锁。
       await rt.loginAccount("owner1", "wrong-password");
-      const key = normalizeThrottleKey("owner1");
+      const key = normalizeThrottleKey("acct_default");
       expect(checkLoginAllowed(key, Date.now()).allowed).toBe(false);
     },
     CRYPTO_TIMEOUT_MS,

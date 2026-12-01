@@ -8,7 +8,6 @@ vi.mock("../../../../lib/workflow-runtime", async () => {
   );
   return {
     isRemoteRequest: actual.isRemoteRequest,
-    isMultiUserEnabled: vi.fn(() => false),
     hasLoginPassword: vi.fn(),
     setSingleUserPassword: vi.fn(async () => ({ ok: true })),
     clearSingleUserPassword: vi.fn(async () => undefined),

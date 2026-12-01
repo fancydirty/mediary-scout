@@ -2,7 +2,6 @@ import { NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
-  isMultiUserEnabled,
   hasLoginPassword,
   setSingleUserPassword,
   clearSingleUserPassword,
@@ -37,11 +36,6 @@ export async function POST(request: NextRequest) {
   if (isDemoMode()) {
     return NextResponse.json({ error: "演示站只读" }, { status: 403 });
   }
-  if (isMultiUserEnabled()) {
-    // 多用户有自己的改密路径（changeOwnPassword / resetUserPassword）
-    return NextResponse.json({ error: "多用户模式请在账号设置中改密" }, { status: 400 });
-  }
-
   const body = (await request.json().catch(() => ({}))) as {
     password?: unknown;
     clear?: unknown;

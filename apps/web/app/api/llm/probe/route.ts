@@ -11,11 +11,9 @@ import {
   resolveSafeProbeApiKey,
 } from "../../../../lib/llm-endpoint-guard";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
-import { resolveCurrentIsOwner } from "../../../../lib/settings-attention-server";
 import {
   getAccountScopedSettings,
   getCurrentAccountId,
-  isMultiUserEnabled,
   resolveAgentModelConfig,
 } from "../../../../lib/workflow-runtime";
 
@@ -23,6 +21,10 @@ export async function POST(request: NextRequest) {
   await connection();
   if (!isSameOriginMutation(request)) {
     return NextResponse.json({ error: "跨站请求已被拦截" }, { status: 403 });
+  }
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("application/json")) {
+    return NextResponse.json({ error: "请求必须使用 JSON 格式" }, { status: 415 });
   }
   if (isDemoMode()) {
     return NextResponse.json({ error: "演示站只读" }, { status: 403 });
@@ -48,7 +50,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "请先填写接口地址与模型名称" }, { status: 400 });
   }
 
-  const isOwner = !isMultiUserEnabled() || (await resolveCurrentIsOwner());
+  const isOwner = true;
   const urlCheck = await resolveAndValidateLlmEndpoint(rawBaseURL, {
     blockPrivateAndLoopback: !isOwner,
     requireHttps: !isOwner,

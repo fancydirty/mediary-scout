@@ -257,6 +257,13 @@ export async function validatePushChannelInput(
   const value = rawValue.trim();
   if (!value) return { ok: true };
 
+  if (key === "serverchan") {
+    if (/\s|\.\.|[/?#]/.test(value)) {
+      return { ok: false, message: "Server酱 SendKey 格式无效。" };
+    }
+    return { ok: true };
+  }
+
   if (key === "bark") {
     if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
       const check = await resolveAndValidateLlmEndpoint(value, {
@@ -408,13 +415,13 @@ export function createPinnedEndpointFetch(options: {
     const baseHeaders = normalizeRequestHeaders(
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     );
-    const { body, headers } = await serializeFetchBodyAndHeaders(init?.body, baseHeaders);
+    const { body, headers } = await serializeFetchBodyAndHeaders(init?.body ?? (input instanceof Request ? input.body : undefined), baseHeaders);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     const res = await fetchPinnedLlmEndpoint(targetUrl, check.pinned, {
       method,
       headers,
       ...(body !== undefined ? { body } : {}),
-      ...(init?.signal ? { signal: init.signal } : {}),
+      ...((init?.signal ?? (input instanceof Request ? input.signal : undefined)) ? { signal: (init?.signal ?? (input instanceof Request ? input.signal : undefined))! } : {}),
     });
     if (res.status >= 300 && res.status < 400) {
       throw new TypeError("Redirect disallowed (redirect: error)");

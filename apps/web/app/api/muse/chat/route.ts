@@ -55,8 +55,6 @@ import {
   getActiveWorkspaceScope,
   getCurrentAccountId,
   getWorkflowRepository,
-  isAccountOwner,
-  isMultiUserEnabled,
   resolveAgentModelConfig,
 } from "../../../../lib/workflow-runtime";
 
@@ -1130,15 +1128,7 @@ export async function POST(request: NextRequest) {
           ]
         : rawModelMessages;
 
-    const multiUser =
-      typeof isMultiUserEnabled === "function"
-        ? isMultiUserEnabled()
-        : process.env.MEDIA_TRACK_MULTI_USER === "1";
-    const isOwner = !multiUser
-      ? true
-      : typeof isAccountOwner === "function"
-        ? await isAccountOwner(accountId, repo)
-        : Boolean((await repo.getAccountById?.(accountId))?.isOwner);
+    const isOwner = true;
 
     const model = createAgentModel({
       ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),

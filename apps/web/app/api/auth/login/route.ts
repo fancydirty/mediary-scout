@@ -4,7 +4,6 @@ import { buildThrottleKey } from "../../../../lib/login-throttle";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
   SESSION_COOKIE_NAME,
-  isMultiUserEnabled,
   isCookieSecure,
   hasLoginPassword,
   loginAccount,
@@ -22,10 +21,10 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "请求必须使用 JSON 格式" }, { status: 415 });
   }
   if (isDemoMode()) return Response.json({ error: "演示站只读" }, { status: 403 });
-  // 多用户一律可登录；单用户仅在已设密码后开放登录（未设密码时无密码可验）。
+  // 单用户仅在已设密码后开放登录（未设密码时无密码可验）。
   // hasLoginPassword() 读不出状态时返回 "unknown"，此时放行到 loginAccount——
   // 那里会因为拿不到有效 hash 而失败，不会误发 session。
-  if (!isMultiUserEnabled() && (await hasLoginPassword()) === false) {
+  if ((await hasLoginPassword()) === false) {
     return NextResponse.json({ error: "这台实例未设置访问密码，无需登录。" }, { status: 404 });
   }
   const body = (await request.json().catch(() => ({}))) as { username?: unknown; password?: unknown };
@@ -34,7 +33,7 @@ export async function POST(request: NextRequest) {
   // 限流身份必须与登录身份一致。单用户模式忽略用户名（永远登录 acct_default），
   // 所以限流也不能按用户名分桶——否则攻击者每次换个用户名就换一个桶，
   // 限流形同虚设而每次仍要付一次 scrypt 的代价。
-  const throttleIdentity = isMultiUserEnabled() ? username : "";
+  const throttleIdentity = "";
   const result = await loginAccount(
     username,
     password,

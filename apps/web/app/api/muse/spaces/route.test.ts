@@ -67,7 +67,6 @@ vi.mock("../../../../lib/cinema-library", async (importOriginal) => {
 
 vi.mock("../../../../lib/workflow-runtime", () => ({
   ensureDemoSeeded: async () => undefined,
-  isMultiUserEnabled: () => false,
   isAccountOwner: async () => true,
   getCurrentAccountId: async () => currentAccountId,
   getWorkflowRepository: () => repo,

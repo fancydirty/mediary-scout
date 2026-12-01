@@ -64,7 +64,7 @@ Mediary Scout 有两种部署方式:
 - `git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout`
 - 国内构建加速(首次 `up` **之前**):按本文「国内构建加速」一节配镜像加速——Linux(软路由 / NAS 上直接装的 Docker)改 `/etc/docker/daemon.json`,Docker Desktop(macOS / Windows)在它自己的设置里改;npm 镜像用 `docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com`
 - `docker compose up -d`(首次构建要几分钟)
-- 多账号:在 `.env` 加 `MEDIA_TRACK_MULTI_USER=1`,再 `docker compose up -d web`
+- 单用户单实例：局域网内免密访问；可选设置访问密码保护外网访问。
 - Cloudflare Tunnel:按本文「方式二」——在 Zero Trust 控制台建隧道,把 token 写进 `.env` 的 `TUNNEL_TOKEN=<你的-token>`,`docker compose --profile tunnel up -d`,并**务必加 Cloudflare Access**(别裸挂公网)
 - 打开 `http://<主机>:3000`,带用户走设置页(网盘 / AI 模型 / 可选项)
 - 确认跑起来,报出网址,并告诉用户:以后在「设置 → 更新」里一键更新(也可以打开每天自动更新);命令行升级用 `./scripts/deploy.sh`
@@ -388,13 +388,13 @@ d. 登录身份默认走 One-time PIN(邮箱一次性验证码);若登录页提�
 
 - 本项目只走**自部署**,作者不托管(见 [distribution-and-legal-positioning.md](distribution-and-legal-positioning.md))。默认单用户、无登录。
 - **别在公网裸暴露 `:3000`**。要远程用就走上面的 Tailscale(私有)或 Cloudflare Tunnel + Access(带鉴权)。
-- 想多人合用同一实例(各绑各的网盘、各看各的库):设环境变量 `MEDIA_TRACK_MULTI_USER=1` 开多用户模式(出注册 / 登录页)。即便开了多用户,也仍建议放在 Tailscale / Access 之后。
+- 当前为单用户单实例设计。局域网内始终免密；在设置页「更新与安全」中设置访问密码后，外网访问需要登录。远程访问建议使用 Tailscale 或自有域名/隧道。
 
 ## 多用户与忘记密码
 
 默认单用户、无登录。想让家人 / 朋友合用同一台实例(各绑各的网盘、各看各的库、互相看不见):
 
-1. 设环境变量 **`MEDIA_TRACK_MULTI_USER=1`** 并重启 web(`docker compose up -d web`)。
+1. 本项目按单用户单实例运行；局域网内免密，外网访问可设置访问密码。
 2. 第一个打开站点的人会看到**认领屏**:设个用户名 + 密码即成**站主**。
    - 如果这台实例**之前已经是单用户、有媒体库了**,认领会**原样接管**现有的库和网盘——不会丢。
 3. 之后每个人各自在登录页**注册**自己的账号、连各自的 115 / 夸克。

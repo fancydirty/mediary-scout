@@ -1664,7 +1664,7 @@ flowchart TD
 
 1. `cp .env.example .env`
 2. `docker compose up -d`
-3. 打开 `http://<host>:3000`（仅限本机/局域网；**默认单用户模式无登录鉴权**——auth gate 仅在 `MEDIA_TRACK_MULTI_USER=1` 时生效，见 `apps/web/proxy.ts:4-18`，故**切勿把 :3000 裸暴露公网**）→ 设置页扫码绑定网盘 → 配置 LLM → 开始使用
+3. 打开 `http://<host>:3000`（仅限本机/局域网；**局域网免密、远程请求需有效 session**；设置访问密码后外网可登录，见 `apps/web/proxy.ts`。不要把服务端口直接暴露公网）→ 设置页扫码绑定网盘 → 配置 LLM → 开始使用
 
 支持 Tailscale (内网穿透) 和 Cloudflare Tunnel (公网 HTTPS) 两种外网访问方式。
 

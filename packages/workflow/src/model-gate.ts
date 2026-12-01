@@ -190,9 +190,7 @@ export function hasOutboundHttpProxyEnv(env: NodeJS.ProcessEnv = process.env): b
     env.HTTPS_PROXY?.trim() ||
       env.https_proxy?.trim() ||
       env.HTTP_PROXY?.trim() ||
-      env.http_proxy?.trim() ||
-      env.ALL_PROXY?.trim() ||
-      env.all_proxy?.trim(),
+      env.http_proxy?.trim(),
   );
 }
 
@@ -344,6 +342,10 @@ export async function fetchWithPinnedAddress(
   const isHttps = url.protocol === "https:";
   const maxBytes = init.maxResponseBytes ?? 4 * 1024 * 1024;
   const reqHeaders: Record<string, string> = { ...(init.headers ?? {}) };
+  for (const key of Object.keys(reqHeaders)) {
+    if (key.toLowerCase() === "accept-encoding") delete reqHeaders[key];
+  }
+  reqHeaders["Accept-Encoding"] = "identity";
   if (init.body !== undefined && !("Content-Length" in reqHeaders) && !("content-length" in reqHeaders)) {
     const byteLength =
       typeof init.body === "string" ? Buffer.byteLength(init.body, "utf8") : init.body.byteLength;
@@ -423,6 +425,12 @@ export async function fetchWithPinnedAddress(
         }
       }
 
+      const contentEncoding = headers.get("content-encoding")?.trim().toLowerCase();
+      const decompress = contentEncoding === "gzip" || contentEncoding === "deflate" || contentEncoding === "br";
+      if (decompress) {
+        headers.delete("content-encoding");
+        headers.delete("content-length");
+      }
       const bodyless = effectiveStatus === 204 || effectiveStatus === 205 || effectiveStatus === 304;
       if (bodyless) {
         res.resume();
@@ -435,84 +443,78 @@ export async function fetchWithPinnedAddress(
       const contentType = headers.get("content-type")?.toLowerCase() ?? "";
       const shouldStream = init.stream === true || contentType.includes("text/event-stream");
       if (shouldStream) {
-        let totalBytes = 0;
-        let ended = false;
-        let cancelled = false;
-        const bodyStream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            res.on("data", (chunk: Buffer) => {
-              if (cancelled || ended) return;
-              totalBytes += chunk.byteLength;
-              if (totalBytes > maxBytes) {
-                const sizeErr = new Error("Response body exceeded size limit");
-                ended = true;
-                res.destroy(sizeErr);
-                try {
-                  controller.error(sizeErr);
-                } catch {
-                  // stream already closed/errored
-                }
-                return;
-              }
-              try {
-                controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-                if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-                  res.pause();
-                }
-              } catch {
-                // stream already closed/errored
-              }
-            });
-            res.on("end", () => {
-              init.signal?.removeEventListener("abort", onAbort);
-              if (cancelled || ended) return;
-              ended = true;
-              try {
-                controller.close();
-              } catch {
-                // stream already closed/errored
-              }
-            });
-            res.on("error", (err) => {
-              init.signal?.removeEventListener("abort", onAbort);
-              if (cancelled || ended) return;
-              ended = true;
-              try {
-                controller.error(err);
-              } catch {
-                // stream already closed/errored
-              }
-            });
-            res.on("close", () => {
-              init.signal?.removeEventListener("abort", onAbort);
-              if (cancelled || ended) return;
-              ended = true;
-              try {
-                controller.error(new Error("Response stream closed prematurely"));
-              } catch {
-                // stream already closed/errored
-              }
-            });
-          },
-          pull() {
-            if (!cancelled && !ended) {
-              res.resume();
+        void (async () => {
+          let source: NodeJS.ReadableStream = res;
+          try {
+            if (decompress) {
+              const zlib = await import("node:zlib");
+              const decoder = contentEncoding === "gzip" ? zlib.createGunzip() : contentEncoding === "deflate" ? zlib.createInflate() : zlib.createBrotliDecompress();
+              res.pipe(decoder);
+              source = decoder;
             }
-          },
-          cancel() {
-            cancelled = true;
-            init.signal?.removeEventListener("abort", onAbort);
-            res.destroy();
-          },
-        });
-        settled = true;
-        resolve(new Response(bodyStream, { status: effectiveStatus, headers }));
+          } catch (error) {
+            finishError(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
+          let totalBytes = 0;
+          let ended = false;
+          let cancelled = false;
+          const bodyStream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              source.on("data", (chunk: Buffer) => {
+                if (cancelled || ended) return;
+                totalBytes += chunk.byteLength;
+                if (totalBytes > maxBytes) {
+                  const sizeErr = new Error("Response body exceeded size limit");
+                  ended = true;
+                  res.destroy(sizeErr);
+                  try { controller.error(sizeErr); } catch { /* stream already closed */ }
+                  return;
+                }
+                try {
+                  controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+                  if (controller.desiredSize !== null && controller.desiredSize <= 0) source.pause();
+                } catch { /* stream already closed */ }
+              });
+              source.on("end", () => {
+                init.signal?.removeEventListener("abort", onAbort);
+                if (cancelled || ended) return;
+                ended = true;
+                try { controller.close(); } catch { /* stream already closed */ }
+              });
+              source.on("error", (err) => {
+                init.signal?.removeEventListener("abort", onAbort);
+                if (cancelled || ended) return;
+                ended = true;
+                try { controller.error(err); } catch { /* stream already closed */ }
+              });
+              source.on("close", () => {
+                init.signal?.removeEventListener("abort", onAbort);
+                if (cancelled || ended) return;
+                ended = true;
+                try { controller.error(new Error("Response stream closed prematurely")); } catch { /* stream already closed */ }
+              });
+            },
+            pull() { if (!cancelled && !ended) source.resume(); },
+            cancel() { cancelled = true; init.signal?.removeEventListener("abort", onAbort); res.destroy(); },
+          });
+          settled = true;
+          resolve(new Response(bodyStream, { status: effectiveStatus, headers }));
+        })().catch((error) => finishError(error instanceof Error ? error : new Error(String(error))));
         return;
       }
 
       const chunks: Buffer[] = [];
       let totalBytes = 0;
-      res.on("data", (chunk: Buffer) => {
+      const readBuffered = async () => {
+        if (!decompress) return res;
+        const zlib = await import("node:zlib");
+        const decoder = contentEncoding === "gzip" ? zlib.createGunzip() : contentEncoding === "deflate" ? zlib.createInflate() : zlib.createBrotliDecompress();
+        res.pipe(decoder);
+        return decoder;
+      };
+      void readBuffered().then((source) => {
+      source.on("data", (chunk: Buffer) => {
         totalBytes += chunk.byteLength;
         if (totalBytes > maxBytes) {
           res.destroy();
@@ -521,7 +523,7 @@ export async function fetchWithPinnedAddress(
         }
         chunks.push(chunk);
       });
-      res.on("end", () => {
+      source.on("end", () => {
         init.signal?.removeEventListener("abort", onAbort);
         if (settled) return;
         const buf = Buffer.concat(chunks);
@@ -535,10 +537,11 @@ export async function fetchWithPinnedAddress(
         settled = true;
         resolve(response);
       });
-      res.on("error", (err) => {
+      source.on("error", (err) => {
         init.signal?.removeEventListener("abort", onAbort);
         finishError(err);
       });
+      }).catch((error) => finishError(error instanceof Error ? error : new Error(String(error))));
     });
 
     req.on("error", (err) => {
@@ -694,13 +697,13 @@ export function createGuardedEndpointFetch(options?: GuardedEndpointFetchOptions
     const baseHeaders = normalizeEndpointHeaders(
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     );
-    const { body, headers } = await serializeEndpointBodyAndHeaders(init?.body, baseHeaders);
+    const { body, headers } = await serializeEndpointBodyAndHeaders(init?.body ?? (input instanceof Request ? input.body : undefined), baseHeaders);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     const res = await fetchWithPinnedAddress(targetUrl, check.pinned, {
       method,
       headers,
       ...(body !== undefined ? { body } : {}),
-      ...(init?.signal ? { signal: init.signal } : {}),
+      ...((init?.signal ?? (input instanceof Request ? input.signal : undefined)) ? { signal: (init?.signal ?? (input instanceof Request ? input.signal : undefined))! } : {}),
       maxResponseBytes: options?.maxResponseBytes ?? 16 * 1024 * 1024,
       stream: true,
     });

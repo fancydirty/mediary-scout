@@ -11,9 +11,7 @@ vi.mock("../../../../lib/workflow-runtime", async () => {
   );
   return {
     isRemoteRequest: actual.isRemoteRequest,
-    isMultiUserEnabled: vi.fn(() => false),
     hasLoginPassword: vi.fn(async () => false),
-    getBootstrapState: vi.fn(async () => ({ needsClaim: true, hasExistingLibrary: false })),
   };
 });
 
@@ -34,8 +32,4 @@ describe("GET /api/auth/bootstrap", () => {
     expect(await (await get()).json()).toMatchObject({ singleUser: true, passwordSet: false, remote: false });
   });
 
-  it("tells the login page whether the visitor came through the tunnel (multi user)", async () => {
-    vi.mocked(runtime.isMultiUserEnabled).mockReturnValue(true);
-    expect(await (await get(TUNNEL)).json()).toMatchObject({ singleUser: false, needsClaim: true, remote: true });
-  });
 });

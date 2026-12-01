@@ -37,8 +37,6 @@ import { libraryWallAiring, libraryWallState } from "../title-aggregate";
 import {
   getAccountScopedSettings,
   getWorkflowRepository,
-  isAccountOwner,
-  isMultiUserEnabled,
   notificationWindowSince,
   resolveAgentModelConfig,
 } from "../workflow-runtime";
@@ -717,15 +715,7 @@ async function executeMuseChannelTurnInner(params: {
   historyMessages.push({ role: "user", content: effectiveUserPrompt });
 
   const llmCfg = await resolveAgentModelConfig(settings);
-  const multiUser =
-    typeof isMultiUserEnabled === "function"
-      ? isMultiUserEnabled()
-      : process.env.MEDIA_TRACK_MULTI_USER === "1";
-  const isOwner = !multiUser
-    ? true
-    : typeof isAccountOwner === "function"
-      ? await isAccountOwner(accountId, repo)
-      : Boolean((await repo.getAccountById?.(accountId))?.isOwner);
+  const isOwner = true;
   const model =
     opts.model ??
     createAgentModel({

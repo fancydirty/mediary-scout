@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { proxy } from "./proxy";
 import type { NextRequest } from "next/server";
 
@@ -15,19 +15,6 @@ import type { NextRequest } from "next/server";
  * proxy 不再读 `mt_auth_required`，「有没有设过密码」不参与任何门禁判定。
  */
 
-// 本套件断言的是单用户行为。必须显式关掉多用户开关：若被 runner 设置或从
-// 别的测试文件泄漏进来，proxy 会走「处处门禁」分支，断言就在悄悄测另一件事。
-const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
-beforeAll(() => {
-  delete process.env.MEDIA_TRACK_MULTI_USER;
-});
-afterAll(() => {
-  if (prevMultiUser !== undefined) {
-    process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
-  } else {
-    delete process.env.MEDIA_TRACK_MULTI_USER;
-  }
-});
 
 const makeRequest = (opts: {
   path?: string;
@@ -210,73 +197,6 @@ describe("proxy gate — single-user mode (multi-user off)", () => {
     for (const traversal of ["/Users/%2e%2e/settings", "/emby/../settings", "/System/%2e%2e/settings"]) {
       expect(proxy(makeRequest({ path: traversal })).status).toBe(400);
       expect(proxy(makeRequest({ cf: true, session: true, path: traversal })).status).toBe(400);
-    }
-  });
-});
-
-describe("proxy gate — multi-user mode", () => {
-  it("多用户：无 session 一律重定向，与来源和任何残留 cookie 无关", () => {
-    process.env.MEDIA_TRACK_MULTI_USER = "1";
-    try {
-      expect(redirectsToLogin(makeRequest({}))).toBe(true); // LAN 也要登录
-      expect(redirectsToLogin(makeRequest({ cf: true }))).toBe(true);
-      expect(redirectsToLogin(makeRequest({ staleAuthCookie: true }))).toBe(true);
-      expect(redirectsToLogin(makeRequest({ session: true }))).toBe(false);
-      // Root Emby routes rewrite in multi-user mode too (route handler enforces Emby token auth).
-      expect(rewriteTarget(makeRequest({ path: "/System/Info/Public" }))).toBe(
-        "http://localhost:3000/emby/System/Info/Public",
-      );
-    } finally {
-      delete process.env.MEDIA_TRACK_MULTI_USER;
-    }
-  });
-
-  it("多用户、无 session：/api/update/busy 与 /api/update/hold 放行，/api/update/status 仍重定向", () => {
-    process.env.MEDIA_TRACK_MULTI_USER = "1";
-    try {
-      expect(redirectsToLogin(makeRequest({ path: "/api/update/busy" }))).toBe(false);
-      expect(redirectsToLogin(makeRequest({ path: "/api/update/hold" }))).toBe(false);
-      expect(redirectsToLogin(makeRequest({ path: "/api/update/status" }))).toBe(true);
-    } finally {
-      delete process.env.MEDIA_TRACK_MULTI_USER;
-    }
-  });
-
-  it("多用户、无 session：桌面 mpv 的 POST /api/playback/progress 与带 Bearer 头的 GET /api/subtitles/[id] 放行，DELETE 仍拦回登录", () => {
-    process.env.MEDIA_TRACK_MULTI_USER = "1";
-    try {
-      expect(redirectsToLogin(makeRequest({ method: "POST", path: "/api/playback/progress" }))).toBe(false);
-      expect(
-        redirectsToLogin(
-          makeRequest({
-            method: "GET",
-            path: "/api/subtitles/lsub_0123456789abcdef01234567",
-            authorization: "Bearer agent_tok",
-          }),
-        ),
-      ).toBe(false);
-      // Without Authorization header, on non-ID routes like /api/subtitles/assrt, or on mutating DELETE, must still redirect to /login!
-      expect(redirectsToLogin(makeRequest({ method: "GET", path: "/api/subtitles/lsub_0123456789abcdef01234567" }))).toBe(true);
-      expect(
-        redirectsToLogin(
-          makeRequest({
-            method: "GET",
-            path: "/api/subtitles/assrt",
-            authorization: "Bearer agent_tok",
-          }),
-        ),
-      ).toBe(true);
-      expect(
-        redirectsToLogin(
-          makeRequest({
-            method: "DELETE",
-            path: "/api/subtitles/lsub_0123456789abcdef01234567",
-            authorization: "Bearer agent_tok",
-          }),
-        ),
-      ).toBe(true);
-    } finally {
-      delete process.env.MEDIA_TRACK_MULTI_USER;
     }
   });
 });

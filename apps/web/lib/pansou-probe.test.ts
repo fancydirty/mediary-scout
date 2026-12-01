@@ -113,7 +113,7 @@ describe("validatePanSouBaseUrlFormat", () => {
 
 describe("probePanSou timeout classification", () => {
   it("把 TimeoutError 归成超时而非泛泛的连不上", async () => {
-    // AbortSignal.timeout 到期时 fetch 抛 TimeoutError(见 remote-access.test.ts)。
+    // AbortSignal.timeout 到期时 fetch 抛 TimeoutError（见本文件用例）。
     // 若只认 AbortError,用户会拿到「请检查地址端口」而非「超时了」。
     const r = await probePanSou("http://slow.test", {
       fetchImpl: async () => {

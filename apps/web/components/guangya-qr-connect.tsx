@@ -94,7 +94,11 @@ export function GuangYaQrConnect() {
       try {
         // This call also BINDS on approval — the device code is single-use, so
         // the exchange has to happen in the same request that observes it.
-        const res = await fetch(`${API}/status?deviceCode=${encodeURIComponent(s.deviceCode)}`);
+        const res = await fetch(`${API}/status`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ deviceCode: s.deviceCode }),
+        });
         const data = (await res.json()) as { ok: boolean; status?: string; error?: string };
         if (data.ok && data.status) {
           status = data.status;

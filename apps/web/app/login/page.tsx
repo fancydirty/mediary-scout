@@ -1,35 +1,22 @@
 "use client";
 
 import { useEffect, useState, useTransition } from "react";
-import { HelpCircle, LoaderCircle, Play, ShieldAlert } from "lucide-react";
-import { remoteFirstSetupNotice } from "../../lib/remote-access-copy";
+import { LoaderCircle, Play, ShieldAlert } from "lucide-react";
 import { Button } from "../../components/ui/button";
 
 /**
- * §7 P1 login / register, with a context-aware CLAIM screen. Only reachable when
- * MEDIA_TRACK_MULTI_USER=1. On an UNCLAIMED instance (`/api/auth/bootstrap` →
- * needsClaim) the page becomes a claim screen: it registers the first user, which
- * adopts the seeded acct_default (keeping any existing library), and the copy makes
- * that explicit (接管 if a library already exists, otherwise 创建站主). Once claimed,
- * it's the normal login + open self-registration.
+ * Single-user LAN password setup and password-only remote login.
  *
  * 单用户 + 尚未设密码（`singleUser && passwordSet === false`）是**设置密码**屏。
  * 表单打 `POST /api/auth/password`：该端点在「还没有密码」时不要求认证、但**只接受
  * 局域网请求**（见 app/api/auth/password/route.ts），设置成功后再登录换取 session。
- * 经隧道来的外网访客（bootstrap.remote）不能做第一次设置——设密码和认领站主都一样，
- * 谁先在外网打开地址谁就能把实例变成自己的——所以只给说明、不给表单
- * （remoteFirstSetupNotice）。
+ * 经隧道来的外网访客不能做第一次设置，所以只给说明、不给表单。
  */
 export default function LoginPage() {
-  const [mode, setMode] = useState<"login" | "register">("login");
-  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [whyOpen, setWhyOpen] = useState(false);
   const [isPending, startTransition] = useTransition();
   const [bootstrap, setBootstrap] = useState<{
-    needsClaim: boolean;
-    hasExistingLibrary: boolean;
     singleUser?: boolean;
     passwordSet?: boolean;
     remote?: boolean;
@@ -48,15 +35,8 @@ export default function LoginPage() {
       .finally(() => setBootstrapLoaded(true));
   }, []);
 
-  const claiming = bootstrap?.needsClaim === true;
-  // 单用户实例只有 acct_default 一个账号：用户名对最终用户不可见，
-  // 只渲染密码框，且没有「创建账号」这回事。
-  const singleUser = bootstrap?.singleUser === true;
   // 单用户且还没有密码 → 设置密码屏（而不是登录屏）。
-  const settingPassword = singleUser && bootstrap?.passwordSet === false;
-  // While unclaimed, only registration (→ adopt acct_default) is possible.
-  // 单用户永远是登录（只输密码），没有注册这条路。
-  const effectiveMode: "login" | "register" = singleUser ? "login" : claiming ? "register" : mode;
+  const settingPassword = bootstrap?.passwordSet === false;
 
   /** 首次设置访问密码，然后立刻用它登录换 session，最后回媒体库。 */
   const submitNewPassword = () => {
@@ -86,10 +66,10 @@ export default function LoginPage() {
   const submit = () => {
     setError(null);
     startTransition(async () => {
-      const res = await fetch(`/api/auth/${effectiveMode}`, {
+      const res = await fetch("/api/auth/login", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({ username: "", password }),
       });
       if (res.ok) {
         window.location.href = "/";
@@ -100,37 +80,11 @@ export default function LoginPage() {
     });
   };
 
-  const title = singleUser
-    ? bootstrap?.passwordSet
-      ? "输入密码"
-      : "设置访问密码"
-    : claiming
-      ? bootstrap?.hasExistingLibrary
-        ? "接管这台实例"
-        : "创建站主账号"
-      : mode === "login"
-        ? "登录"
-        : "创建账号";
-  const note = singleUser
-    ? bootstrap?.passwordSet
-      ? "这台实例已设置访问密码。局域网内无需登录，从外网访问需要输入密码。"
-      : "给这台实例设一个访问密码。局域网内依旧免登录；以后从外网（远程访问）打开时，要输入这个密码才能进来。"
-    : claiming
-      ? bootstrap?.hasExistingLibrary
-        ? "这台实例已有媒体库。设置站主用户名 + 密码来接管它——你的库和网盘都会原样归你。"
-        : "你是第一个用户。这个账号将成为站主，拥有管理权限。"
-      : mode === "login"
-        ? "登录以访问你的私人影院"
-        : "创建一个本地账号开始使用";
-  const buttonText = settingPassword
-    ? "设置密码并进入"
-    : singleUser
-      ? "进入"
-      : claiming
-        ? "接管并进入"
-        : mode === "login"
-          ? "登录"
-          : "创建并登录";
+  const title = bootstrap?.passwordSet ? "输入密码" : "设置访问密码";
+  const note = bootstrap?.passwordSet
+    ? "这台实例已设置访问密码。局域网内无需登录，从外网访问需要输入密码。"
+    : "给这台实例设一个访问密码。局域网内依旧免登录；设置后从外网访问需要输入它。";
+  const buttonText = settingPassword ? "设置密码并进入" : "进入";
 
   const brandHeader = (
     <div className="mb-6 flex flex-col items-center gap-2">
@@ -158,7 +112,9 @@ export default function LoginPage() {
     );
   }
 
-  const lanOnly = remoteFirstSetupNotice(bootstrap);
+  const lanOnly = bootstrap?.passwordSet === false && bootstrap.remote === true
+    ? { title: "请回到局域网设置访问密码", note: "第一次设置访问密码只能在局域网内完成。请在家里的网络打开这台机器的局域网地址；设置后即可从外网使用密码登录。" }
+    : null;
   if (lanOnly) {
     return (
       <main className="flex min-h-[100dvh] items-center justify-center bg-[var(--m2-paper)] px-5 py-12">
@@ -205,22 +161,6 @@ export default function LoginPage() {
             }
           }}
         >
-          {singleUser ? null : (
-            <div>
-              <label className="m2-field-label" htmlFor="login-username">
-                用户名
-              </label>
-              <input
-                id="login-username"
-                className="m2-input"
-                value={username}
-                onChange={(event) => setUsername(event.target.value)}
-                placeholder="输入用户名"
-                aria-label="用户名"
-                autoComplete="username"
-              />
-            </div>
-          )}
           <div>
             <label className="m2-field-label" htmlFor="login-password">
               {settingPassword ? "访问密码" : "密码"}
@@ -234,7 +174,7 @@ export default function LoginPage() {
               placeholder={settingPassword ? "设置密码（至少 6 位）" : "输入密码"}
               aria-label={settingPassword ? "设置访问密码" : "密码"}
               autoComplete={
-                settingPassword || effectiveMode === "register" ? "new-password" : "current-password"
+                settingPassword ? "new-password" : "current-password"
               }
             />
           </div>
@@ -257,43 +197,7 @@ export default function LoginPage() {
           </Button>
         </form>
 
-        {!claiming && !singleUser && mode === "register" ? (
-          <div className="mt-4 text-center">
-            <button
-              type="button"
-              onClick={() => setWhyOpen((open) => !open)}
-              aria-expanded={whyOpen}
-              className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--m2-ink-3)] transition hover:text-[var(--m2-ink-2)]"
-            >
-              <HelpCircle size={13} aria-hidden />
-              为什么我需要创建账号？
-            </button>
-            {whyOpen ? (
-              <p className="m2-card-subtle mt-2.5 text-left text-xs leading-relaxed text-[var(--m2-ink-2)]">
-                这个站点支持<strong className="text-[var(--m2-ink)]">多人共用</strong>。注册账号后，你可以绑定<strong className="text-[var(--m2-ink)]">自己的</strong>网盘，拥有一份只属于你的私人片库——你的获取记录、收藏都与其他用户互不可见。和家人或朋友合用同一个站点时，各自注册、各连各的网盘即可。
-              </p>
-            ) : null}
-          </div>
-        ) : null}
 
-        {/* While unclaimed there is nobody to log in as, so hide the toggle.
-            Single-user has exactly one account, so registration is meaningless. */}
-        {!claiming && !singleUser ? (
-          <p className="mt-5 mb-0 text-center text-xs text-[var(--m2-ink-2)]">
-            {mode === "login" ? "还没有账号？" : "已有账号？"}{" "}
-            <button
-              type="button"
-              onClick={() => {
-                setMode(mode === "login" ? "register" : "login");
-                setError(null);
-                setWhyOpen(false);
-              }}
-              className="cursor-pointer border-0 bg-transparent p-0 font-medium text-[var(--m2-accent-text)] hover:underline"
-            >
-              {mode === "login" ? "创建账号" : "去登录"}
-            </button>
-          </p>
-        ) : null}
       </div>
     </main>
   );

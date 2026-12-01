@@ -1,6 +1,8 @@
-import { NextResponse, type NextRequest } from "next/server";
+import { connection, NextResponse, type NextRequest } from "next/server";
 import { GuangYaDeviceLogin } from "@media-track/workflow";
 import { isDemoMode } from "../../../../../lib/demo-mode";
+import { isSameOriginMutation } from "../../../../../lib/subtitle-api-auth";
+import { requireAuthenticatedAccountId, UnauthenticatedAccountError } from "../../../../../lib/workflow-runtime";
 
 /**
  * One poll tick for the 光鸭 device-code login — and, on approval, the binding.
@@ -21,14 +23,28 @@ import { isDemoMode } from "../../../../../lib/demo-mode";
  *  - A bind failure is reported as an error (502/409), NOT as "keep waiting" —
  *    the code is already spent, so waiting would hang forever.
  */
-export async function GET(request: NextRequest): Promise<NextResponse> {
-  // Gate BEFORE polling: this call consumes the single-use device_code upstream,
-  // so a demo-mode visitor could otherwise burn a real visitor's code (and make
-  // us send outbound token requests on their behalf).
+export async function POST(request: NextRequest): Promise<NextResponse> {
+  await connection();
+  if (!isSameOriginMutation(request)) {
+    return NextResponse.json({ ok: false, error: "跨站写入请求已被拦截" }, { status: 403 });
+  }
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("application/json")) {
+    return NextResponse.json({ ok: false, error: "请求必须使用 JSON 格式" }, { status: 415 });
+  }
   if (isDemoMode()) {
     return NextResponse.json({ ok: false, error: "演示站只读" }, { status: 403 });
   }
-  const deviceCode = request.nextUrl.searchParams.get("deviceCode") ?? "";
+  try {
+    await requireAuthenticatedAccountId();
+  } catch (error) {
+    if (error instanceof UnauthenticatedAccountError) {
+      return NextResponse.json({ ok: false, error: error.message }, { status: 401 });
+    }
+    throw error;
+  }
+  const body = (await request.json().catch(() => ({}))) as { deviceCode?: unknown };
+  const deviceCode = typeof body.deviceCode === "string" ? body.deviceCode : "";
   if (!deviceCode.trim()) {
     return NextResponse.json({ ok: false, error: "missing deviceCode" }, { status: 400 });
   }

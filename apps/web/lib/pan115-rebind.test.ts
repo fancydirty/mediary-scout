@@ -13,7 +13,6 @@ class FakePan115QrLoginClient {
 }
 
 const prevPg = process.env.MEDIA_TRACK_POSTGRES_URL;
-const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
 const prevCookie = process.env.PAN115_COOKIE;
 
 // Cold import of ./workflow-runtime can take several seconds on a loaded machine: boot in
@@ -23,7 +22,6 @@ let rt: typeof import("./workflow-runtime");
 beforeEach(async () => {
   process.env.MEDIA_TRACK_SQLITE_PATH = ":memory:";
   delete process.env.MEDIA_TRACK_POSTGRES_URL;
-  delete process.env.MEDIA_TRACK_MULTI_USER;
   vi.resetModules();
   vi.doMock("@media-track/workflow", async () => {
     const actual = await vi.importActual<typeof import("@media-track/workflow")>("@media-track/workflow");
@@ -36,7 +34,6 @@ afterEach(() => {
   vi.doUnmock("@media-track/workflow");
   delete process.env.MEDIA_TRACK_SQLITE_PATH;
   if (prevPg !== undefined) process.env.MEDIA_TRACK_POSTGRES_URL = prevPg;
-  if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
   if (prevCookie === undefined) delete process.env.PAN115_COOKIE;
   else process.env.PAN115_COOKIE = prevCookie;
   vi.resetModules();

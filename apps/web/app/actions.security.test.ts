@@ -9,7 +9,6 @@ const probeJevMock = vi.fn();
 const sendPushMock = vi.fn();
 
 const prevDemo = process.env.MEDIA_TRACK_DEMO_MODE;
-const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
 
 describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untrack)", () => {
   let repo: InMemoryWorkflowRepository;
@@ -23,7 +22,6 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
 
   beforeEach(async () => {
     delete process.env.MEDIA_TRACK_DEMO_MODE;
-    process.env.MEDIA_TRACK_MULTI_USER = "1";
     authenticated = true;
     currentAccountId = "acct_owner";
     currentIsOwner = true;
@@ -101,8 +99,6 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
     vi.resetModules();
     if (prevDemo !== undefined) process.env.MEDIA_TRACK_DEMO_MODE = prevDemo;
     else delete process.env.MEDIA_TRACK_DEMO_MODE;
-    if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
-    else delete process.env.MEDIA_TRACK_MULTI_USER;
   });
 
   describe("Prowlarr owner guard, SSRF protection, and cross-origin key wipe", () => {
@@ -250,8 +246,8 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
     });
   });
 
-  describe("saveLlmConfigAction multi-user non-owner LAN/HTTP SSRF blocking", () => {
-    it("blocks localhost/LAN/plain-HTTP/DNS-rebind URLs for non-owners while allowing owner Ollama (metadata blocked for all)", async () => {
+  describe("saveLlmConfigAction single-user SSRF policy", () => {
+    it("allows trusted local endpoints while always blocking cloud metadata", async () => {
       // Owner cannot save cloud metadata URLs
       const ownerImds = await actions.saveLlmConfigAction({
         baseURL: "https://169.254.169.254/v1",
@@ -271,17 +267,11 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
         "http://127.0.0.1:11434/v1",
       );
 
-      // Non-owner CANNOT save loopback, RFC1918 LAN, DNS-rebound LAN, metadata, or plain HTTP endpoints
-      currentAccountId = "acct_member";
-      currentIsOwner = false;
-      for (const badUrl of [
-        "http://127.0.0.1:11434/v1",
-        "http://192.168.1.5:8080/v1",
-        "https://192.168.1.5:8080/v1",
-        "https://rebind-lan.evil.test/v1",
-        "https://169.254.169.254/v1",
-        "http://api.deepseek.com/v1",
-      ]) {
+      currentAccountId = "acct_default";
+      currentIsOwner = true;
+      const trustedLan = await actions.saveLlmConfigAction({ baseURL: "http://192.168.1.5:8080/v1", modelId: "local-model", apiKey: "" });
+      expect(trustedLan.success).toBe(true);
+      for (const badUrl of ["https://169.254.169.254/v1"]) {
         const res = await actions.saveLlmConfigAction({
           baseURL: badUrl,
           modelId: "deepseek-flash",
@@ -289,18 +279,7 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
         });
         expect(res.success, badUrl).toBe(false);
       }
-      expect(await repo.getAccountSetting("acct_member", rt.LLM_BASE_URL_SETTING_KEY)).toBeNull();
-
-      // Non-owner CAN save a valid public HTTPS endpoint
-      const memberOk = await actions.saveLlmConfigAction({
-        baseURL: "https://api.deepseek.com/v1",
-        modelId: "deepseek-flash",
-        apiKey: "sk-member-ok",
-      });
-      expect(memberOk.success).toBe(true);
-      expect(await repo.getAccountSetting("acct_member", rt.LLM_BASE_URL_SETTING_KEY)).toBe(
-        "https://api.deepseek.com/v1",
-      );
+      expect(await repo.getAccountSetting("acct_default", rt.LLM_BASE_URL_SETTING_KEY)).toBe("http://192.168.1.5:8080/v1");
     });
   });
 
