@@ -1666,7 +1666,7 @@ flowchart TD
 2. `docker compose up -d`
 3. 打开 `http://<host>:3000`（仅限本机/局域网；**局域网免密、远程请求需有效 session**；设置访问密码后外网可登录，见 `apps/web/proxy.ts`。不要把服务端口直接暴露公网）→ 设置页扫码绑定网盘 → 配置 LLM → 开始使用
 
-支持 Tailscale (内网穿透) 和 Cloudflare Tunnel (公网 HTTPS) 两种外网访问方式。
+推荐使用 Tailscale 私有网络进行远程访问（不推荐公网暴露 Web 或用公网 CDN 隧道承载视频流）。
 
 ---
 

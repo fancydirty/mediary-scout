@@ -15,7 +15,7 @@ Mediary Scout 有两种部署方式:
 
 ---
 
-> **English summary.** Self-host with one command — `docker compose up -d` brings up web (Next.js + in-process worker) + Postgres + a bundled PanSou. Open `http://<host>:3000`, go to Settings, scan-login your drive (115 / Quark / 123 / Tianyi by QR; GuangYaPan by pasted token), add an OpenAI-compatible LLM endpoint, and you're running. To reach it from your phone / TV / on the go, use **Tailscale** (private mesh — safest) or a **Cloudflare Tunnel** (public HTTPS, no public IP). **Never expose `:3000` raw to the internet.** Full walkthrough below (Chinese).
+> **English summary.** Self-host with one command — `docker compose up -d` brings up web (Next.js + in-process worker) + Postgres + a bundled PanSou. Open `http://<host>:3000`, go to Settings, scan-login your drive (115 / Quark / 123 / Tianyi by QR; GuangYaPan by pasted token), add an OpenAI-compatible LLM endpoint, and you're running. To reach it from your phone / TV / on the go, use **Tailscale** (private mesh — safest). **Never expose `:3000` raw to the internet.** Full walkthrough below (Chinese).
 
 一行命令起整套:**web(Next + 进程内 worker)+ Postgres + 自带 PanSou**。本指南覆盖:选宿主 → compose 起服务 → 从自己的设备访问 → 安全/升级。
 
@@ -30,7 +30,7 @@ Mediary Scout 有两种部署方式:
 - [可选增强](#可选增强)
 - [从你的设备访问](#从你的设备访问)
 - [安全](#安全)
-- [多用户与忘记密码](#多用户与忘记密码)
+- [忘记访问密码怎么办](#忘记访问密码怎么办)
 - [国内构建加速](#国内构建加速docker-hub-常年不稳定)
 - [升级](#升级)
 - [备份与恢复](#备份与恢复pgdata)
@@ -44,17 +44,15 @@ Mediary Scout 有两种部署方式:
 
 ## 必问(没答案别开始)
 1. **部署到哪台机器?** NAS / 软路由 / 闲置 PC / VPS,以及我怎么操作它——SSH 进去,还是在它本机终端跑命令?
-2. **单账号还是多账号?** 默认单账号(就你自己用)。多账号让家人/朋友各注册、各绑自己的网盘、各看各的库。
 
 ## 建议问(有默认,但确认偏好)
-3. **只在局域网用,还是出门也要用?**
+2. **只在局域网用,还是出门也要用?**
    - 只在局域网(默认——同一 WiFi 下的设备打开 `http://<主机IP>:3000`)
    - Tailscale(私有 mesh——家用推荐,无需公网 IP、自动加密)
-   - Cloudflare Tunnel(公网 HTTPS 如 `https://media.yourdomain.com`——需要托管在 Cloudflare 的域名 + Access 前置鉴权)
-4. **现在就配真实获取,还是先起来看看?** 真实获取需要一块支持的网盘(夸克 / UC / 115 / 光鸭 / 123 / 天翼)+ 一个 OpenAI 兼容的 AI 模型接口。先不配也能起来看界面,之后在设置页配。
+3. **现在就配真实获取,还是先起来看看?** 真实获取需要一块支持的网盘(夸克 / UC / 115 / 光鸭 / 123 / 天翼)+ 一个 OpenAI 兼容的 AI 模型接口。先不配也能起来看界面,之后在设置页配。
 
 ## 可选——一句话问,都不需要就跳过
-5. 这些可选项有想现在配的吗?都不需要就回「跳过」:
+4. 这些可选项有想现在配的吗?都不需要就回「跳过」:
    - 通知推送(Bark / Server酱 / 企业微信 / webhook)
    - 自己的 TMDB key(不配默认走作者代理,开箱即用)
    - Prowlarr 磁力聚合(115 / 光鸭 / 123 可用)
@@ -64,10 +62,10 @@ Mediary Scout 有两种部署方式:
 - `git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout`
 - 国内构建加速(首次 `up` **之前**):按本文「国内构建加速」一节配镜像加速——Linux(软路由 / NAS 上直接装的 Docker)改 `/etc/docker/daemon.json`,Docker Desktop(macOS / Windows)在它自己的设置里改;npm 镜像用 `docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com`
 - `docker compose up -d`(首次构建要几分钟)
-- 单用户单实例：局域网内免密访问；可选设置访问密码保护外网访问。
-- Cloudflare Tunnel:按本文「方式二」——在 Zero Trust 控制台建隧道,把 token 写进 `.env` 的 `TUNNEL_TOKEN=<你的-token>`,`docker compose --profile tunnel up -d`,并**务必加 Cloudflare Access**(别裸挂公网)
+- 单用户单实例：局域网内免密访问；如经自有内网穿透/反代从外网访问，务必先在局域网进入「设置 → 更新与安全 → 访问密码」设置访问密码。
+- Tailscale：按本文「从你的设备访问」在宿主与终端设备加入同一 tailnet，通过私有 IP 访问，不要把 `:3000` 裸挂公网。
 - 打开 `http://<主机>:3000`,带用户走设置页(网盘 / AI 模型 / 可选项)
-- 确认跑起来,报出网址,并告诉用户:以后在「设置 → 更新」里一键更新(也可以打开每天自动更新);命令行升级用 `./scripts/deploy.sh`
+- 确认跑起来,报出网址,并告诉用户:以后在「设置 → 更新与安全」里一键更新(也可以打开每天自动更新);命令行升级用 `./scripts/deploy.sh`
 ````
 
 ## 选择你的宿主
@@ -223,151 +221,31 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 ## 从你的设备访问
 
-默认 web 只监听宿主的 `:3000`(局域网内手机 / 电视浏览器直接开 `http://<宿主局域网IP>:3000` 即可)。想在外网(手机流量、出门在外)也能用,二选一——**都不需要公网 IP、都别把 `:3000` 裸暴露公网**:
+默认 web 只监听宿主的 `:3000`（局域网内手机 / 电视浏览器直接开 `http://<宿主局域网IP>:3000` 即可）。想在外网（手机流量、出门在外）也能安全访问，推荐使用私有组网工具——**不需要公网 IP，也绝不要把 `:3000` 裸暴露到公网**。
 
-### 方式一:Tailscale(私有 mesh,推荐家用)
+### 推荐方式：Tailscale（私有 mesh，家用首选）
 
-最简单也最安全。把宿主和你的手机 / 电脑 / 电视都加入同一个 Tailscale 网络(tailnet),它们之间用稳定私有 IP 互访,不经公网、自动加密。
+最简单也最安全。把宿主和你的手机 / 电脑 / 电视都加入同一个 Tailscale 网络（tailnet），设备之间用稳定私有 IP 互访，不经公网、自动端到端加密。
 
-1. 宿主装并登录:`curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up`(NAS 多有现成套件/插件)。
-2. 手机 / 电脑 / 电视装 Tailscale app,登同一账号。
-3. 任意设备开 `http://<宿主的-tailscale-IP>:3000`(或起个 MagicDNS 名字)。
+1. 宿主装并登录：`curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up`（NAS 多有现成套件/插件）。
+2. 手机 / 电脑 / 电视装 Tailscale app，登同一账号。
+3. 任意设备开 `http://<宿主的-tailscale-IP>:3000`（或起个 MagicDNS 名字）。
 
-家人也想用:把他们的设备加进你的 tailnet(或用 Tailscale 分享)即可,无需开放任何公网端口。
+家人也想用：把他们的设备加进你的 tailnet（或用 Tailscale 分享）即可，无需开放任何公网端口。
 
-### 方式二:Cloudflare Tunnel(需要公网 HTTPS 域名时)
+### 进阶：自有域名 / 自建反代的外网访问密码保护
 
-想要一个任意设备浏览器都能直接打开的 `https://media.yourdomain.com`,又没有公网 IP——用 Cloudflare Tunnel(`cloudflared`)把宿主**出站**反连到 Cloudflare,路由器不开任何端口、不暴露公网 IP。本仓库的 `docker-compose.yml` 已内置一个**可选** `cloudflared` 服务(`tunnel` profile,默认不启),随栈一条命令起。
+> 说明：官方不再提供或推荐通过公网 CDN 隧道暴露 Web / 承载视频流（避免 CDN 条款限制与公网攻击面）。如果你有自有域名并在私有网关或自建反代后使用，**必须开启外网门禁**，切勿裸挂 `:3000`：
 
-前提:一个托管在 Cloudflare 的域名(本指南以 `media.yourdomain.com` 为例)。
-
-**1. 在 Cloudflare 控制台建隧道、拿 token(推荐 dashboard 托管,配置集中、好接 Access)**
-
-- **Zero Trust → Networks → Tunnels → Create a tunnel → Cloudflared**,起个名(如 `mediary`)。
-- 连接方式选 **Docker**,**复制那串连接器 token**(`eyJ...` 一长串)。下一步用它,先不用管它给的 docker 命令。
-- 建好后进隧道的 **Public Hostname → Add a public hostname**:
-  - Subdomain `media`,Domain 选 `yourdomain.com`(→ `media.yourdomain.com`)。
-  - **Service:Type = HTTP,URL = `web:3000`**。⚠️ 这里必须填 compose 服务名 `web`,**不是 `localhost`**——`cloudflared` 跑在 compose 网络里,`localhost` 指的是它自己那个容器。
-  - 保存。DNS 的 CNAME 由 Cloudflare 自动建,无需手动加记录。
-
-**2. 在宿主放 token、随栈起隧道**
-
-```bash
-echo 'TUNNEL_TOKEN=粘贴你的连接器token' >> .env
-docker compose --profile tunnel up -d        # 多起一个 cloudflared 容器
-docker compose logs -f cloudflared           # 看到 "Registered tunnel connection" 即通
-```
-
-隧道通了之后,`https://media.yourdomain.com` 就能从任意设备打开。`.env` 里的 token 不会进 git(`.env` 已被忽略)。
-
-> 隧道连不上 / 老掉线? cloudflared 默认是 `auto`(优先 QUIC/UDP,理论上会回退 HTTP/2)。但有些网络(部分校园网、运营商、严格防火墙)封/限 UDP 时,auto 未必干净回退,隧道就注册不上或老掉线。这时在 `.env` 设 `TUNNEL_TRANSPORT_PROTOCOL=http2` 强制走 TCP 上的 HTTP/2,再 `docker compose --profile tunnel up -d` 重起即可。
-
-**3. ⚠️ 必须有门禁(否则等于把实例裸挂公网)**
-
-Mediary Scout 默认单用户、无登录。公网入口必须挡住,二选一:
-
-**方案 A(推荐):在应用里设访问密码**
-
-在**局域网**里打开 `http://<主机IP>:<端口>/login`（或进入「设置 → 更新与安全 → 访问密码」，端口默认 3000，改过 `WEB_PORT` 就用那个），设置访问密码。第一次设置只能在局域网里做：外网打开还没设密码的实例只会看到一段提示，没人能抢先替你设。之后要改密码或清除密码，直接在「设置 → 更新与安全 → 访问密码」操作；也可以在部署目录里跑下面三行——密码不回显，也不会出现在命令历史和进程参数里：
-
-```bash
-printf '新密码: '; stty -echo; IFS= read -r PW; stty echo; echo
-printf '%s' "$PW" | docker compose exec -T web node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",async()=>{const r=await fetch("http://127.0.0.1:3000/api/auth/password",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({password:s})});console.log(r.status,await r.text());process.exit(r.ok?0:1)})'
-unset PW
-```
-
-(请求从 web 容器内部发出,按局域网对待;成功会打印 `200`,所有登录会话随之失效,外网要用新密码重新登录。)设好之后:
-
-| 来源 | 行为 |
-|---|---|
-| 局域网(手机/电视/电脑直连 `:3000`) | **免登录,零摩擦** |
-| 经隧道从外网访问 | 需要输入密码,登录状态保持 30 天 |
-
-内外之别靠「请求是否带 Cloudflare 注入的头」判定(`CF-Ray` 等,访客摘不掉)。
-
-> ⚠️ **这条判定的前提:实例只能经「局域网 + 隧道」两条路到达,不能有第三条。**
-> 家庭 NAT 天然满足,但你必须确认:
-> - **别在路由器上给 web 端口做端口映射 / DMZ**;
-> - **关掉路由器的 UPnP 自动打洞**(Emby 曾因「局域网免密 + UPnP 自动打洞」导致数千台服务器被入侵,暴露面正是 UPnP);
-> - 若把实例放在有公网 IP 的 VPS 上,把 compose 的端口发布改成只监听本机(`127.0.0.1:3000:3000`),让隧道从容器网络内访问。
->
-> 一旦存在第三条不经 Cloudflare 的入站路径,那条路上的请求会被判成「局域网」而免登录。
-
-**方案 B:Cloudflare Access(前置鉴权,与方案 A 可叠加)**
-
-- **Zero Trust → Access → Applications → Add an application → Self-hosted**。
-- Application domain 填 `media.yourdomain.com`。
-- 加一条 **Allow** 策略,例如 Include = **Emails** = 你自己的邮箱(进站会先要求邮箱一次性验证码登录)。想给家人用就把他们的邮箱也加进白名单。
-- 保存后,任何访问 `media.yourdomain.com` 的人都要先过 Access 这关,才能到达应用。
-
-Access 免费版有 50 个席位上限,超出后按人月计费;只给自己/家人用时方案 A 更省事。
-
-> 想自启:`cloudflared` 容器已 `restart: unless-stopped`,宿主重启会自动拉起;隧道配置在 Cloudflare 侧托管,改公网主机名 / Access 策略都在控制台改,不用动宿主。
-
-**让 agent 帮你配(方式二提示词)** — 把下面这段整体复制给 Claude Code / Codex / opencode,它会带你走完上面整个流程:
-
-```text
-你是在帮用户把自托管的 Mediary Scout 暴露到公网,走 Cloudflare Tunnel(无需公网 IP、不开路由器端口)。
-
-前提(不满足就先停,或考虑 Tailscale 替代):
-- 用户有一个域名,且其 NS(域名服务器)已切到 Cloudflare——仅在别家注册商买了域名但没切 NS 是不行的。
-- 用户能登录 Cloudflare Zero Trust(免费档;注意开通流程可能要求绑一张卡或 PayPal,但不会扣费)。
-- 若用户没有域名/不想切 NS/不想绑卡:改建议 Tailscale(私有 mesh,无需域名,适合自己/家人),并停下。
-
-安全红线:
-- TUNNEL_TOKEN 是机密,不进 git、不写进文档/截图、不打印日志,只写入实例 .env。
-- 禁止在路由器/防火墙上把 3000 端口转发到公网;compose 默认映射到宿主局域网是允许的。
-
-第 0 步·环境门:
-1. `docker info` — 失败则提示用户,停止。
-2. `docker compose ls` — 找到 mediary-scout 部署目录的 project,`cd` 进去,确认有 web 服务。
-
-第 1 步·建隧道(在 Cloudflare Zero Trust dashboard):
-a. Networks → Tunnels → Create a tunnel → 选 Cloudflared → 起名(如 mediary)
-b. 连接器页面会给一段 docker run 命令,里面有 token(eyJ... 一长串)。只复制 token 那串,不要复制整条命令。
-c. 进这条隧道的 Public Hostname → Add a public hostname:
-   - Subdomain 填子域(如 media),Domain 选你的域名
-   - Service: Type=HTTP, URL=web:3000(必须是 compose 服务名 web,不是 localhost)
-   - DNS CNAME 由 Cloudflare 自动创建,不要手动加记录。
-
-第 2 步·写凭证:
-- 确保 .env 中有且仅有一行有效: TUNNEL_TOKEN=<上一步复制的 token>
-- 若已有旧 TUNNEL_TOKEN,先用 # 注释备份那行,再写新行;不要动其它配置。
-- 若 .env 不在 git 忽略里(git check-ignore .env 返回非 0),先把 .env 加进 .git/info/exclude。
-
-第 3 步·启动:
-- 在部署目录执行 `docker compose --profile tunnel up -d`
-- 首次会拉取 cloudflared 镜像(慢网络几分钟,正常)。
-  **墙内若报 `failed to fetch anonymous token` / `connection reset by peer`,重试没用** ——
-  那是 Docker Hub 常年不稳定,在 `.env` 里加 `DOCKER_MIRROR=docker.1ms.run` 再重跑
-  (见上方「Compose 快速开始」里的镜像源小节)。`connect.sh` 遇到这个错会直接把解法打出来。
-
-第 4 步·确认连通:
-1. 先 `docker compose ps cloudflared` 应显示 Up(若 Starting/空,等 30 秒再看,别判失败)。
-2. 再 `docker compose logs cloudflared --tail 30` 看到 "Registered tunnel connection" 即成功。
-3. 若 1 分钟后仍无 Registered:
-   a. token 是否完整一行; b. 目录/服务名 web/cloudflared 与 web 同网络; c. 出站 7844 没被拦;
-   d. .env 追加 TUNNEL_TRANSPORT_PROTOCOL=http2,重新 `docker compose --profile tunnel up -d`(不是 restart)。
-
-第 5 步·必须加 Cloudflare Access(否则等于裸挂公网):
-a. Zero Trust → Access → Applications → Add an application → Self-hosted
-b. Application domain 填你的完整子域(如 media.你的域名)
-c. 加一条 Policy: Action=Allow,Include 选择器选 **Emails**(注意不是 "Emails ending in"),填用户自己(及家人)邮箱。
-d. 登录身份默认走 One-time PIN(邮箱一次性验证码);若登录页提示无 IdP,去 Settings → Authentication 确认 One-time PIN 已启用。
-
-第 6 步·验证(由人来完成):
-- 浏览器打开子域 → 应先 Access 邮箱验证 → 通过后进 Mediary Scout。
-- 若直接进应用(没拦),立刻回第 5 步检查 policy 是否 Enable、domain 是否精确匹配子域。
-- agent 不要自行声称验证结果,让用户确认。
-
-完成后用简短中文汇报:隧道是否 Registered、Access 是否配置、面板是否(由用户确认)能进。
-```
+1. 在**局域网**里打开 `http://<主机IP>:<端口>/login`（或进入「设置 → 更新与安全 → 访问密码」，端口默认 3000，改过 `WEB_PORT` 就用那个），设置访问密码。第一次设置只能在局域网完成，防止外网访客抢先设密。
+2. 设好之后，局域网直连 `:3000` 保持免登录零摩擦；经带代理头的外网入口访问时需要输入访问密码（登录状态保持 30 天）。
+3. 务必确认路由器未对 `:3000` 做端口映射 / DMZ，且关闭 UPnP 自动打洞；如部署在有公网 IP 的 VPS 上，请将 compose 端口改为仅监听本机（`127.0.0.1:3000:3000`）。
 
 ## 安全
 
 - 本项目只走**自部署**，作者不托管（见 [distribution-and-legal-positioning.md](distribution-and-legal-positioning.md)）。
 - 当前为单用户单实例设计：局域网内始终免密；在「设置 → 更新与安全 → 访问密码」设置访问密码后，外网访问需要输入密码登录。
-- **别在公网裸暴露 `:3000`**。要远程用就走上面的 Tailscale（私有）或 Cloudflare Tunnel + 访问密码 / Access（带鉴权）。
+- **别在公网裸暴露 `:3000`**。要远程用优先走上面的 **Tailscale（私有组网）**；若自行接入反代域名，务必同时配置访问密码或前置鉴权。
 
 ## 忘记访问密码怎么办
 
@@ -442,7 +320,7 @@ docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com
 
 ### 在网页里一键更新
 
-设置 → 更新会列出新的发布版本，自托管实例上有「立即更新」。
+设置 → 更新与安全会列出新的发布版本，自托管实例上有「立即更新」。
 
 新装的实例直接就有。从还没有更新助手的旧版本升级上来的，要先手动升级一次，更新助手容器才会起来。在部署目录运行：
 
@@ -454,7 +332,7 @@ docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com
 
 它不会覆盖你改过的已跟踪文件。配置写在 `.env`。
 
-设置 → 更新里还有「每天自动更新」，默认关。打开后选一个整点（北京时间），到点若有新发布版本就自动更新一次；有获取任务在进行时会等它结束，和手动点「立即更新」一样。同一个发布版本连续两次没更新成功，就不再自动重试，直到你手动点一次「立即更新」。
+设置 → 更新与安全里还有「每天自动更新」，默认关。打开后选一个整点（北京时间），到点若有新发布版本就自动更新一次；有获取任务在进行时会等它结束，和手动点「立即更新」一样。同一个发布版本连续两次没更新成功，就不再自动重试，直到你手动点一次「立即更新」。
 
 从 GitHub 下载新版本时，设了 `.env` 里的 `HTTPS_PROXY` / `HTTP_PROXY` 就走它——和应用其余出站请求（TMDB / PanSou 等）同一个代理；没设就直连。改了 `.env` 要在部署目录运行 `docker compose up -d` 才会生效。
 

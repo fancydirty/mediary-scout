@@ -60,7 +60,7 @@ describe("loginAccount throttling (integration)", () => {
   );
 
   it(
-    "successful login after reset works and is uses one shared identity bucket",
+    "successful login after reset works and uses one shared identity bucket",
     async () => {
       const rt = await boot();
       await rt.setSingleUserPassword("password-123");

@@ -173,6 +173,8 @@ export default function LoginPage() {
               onChange={(event) => setPassword(event.target.value)}
               placeholder={settingPassword ? "设置密码（至少 6 位）" : "输入密码"}
               aria-label={settingPassword ? "设置访问密码" : "密码"}
+              minLength={settingPassword ? 6 : undefined}
+              required
               autoComplete={
                 settingPassword ? "new-password" : "current-password"
               }

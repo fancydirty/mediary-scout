@@ -24,14 +24,22 @@ const request = (headers: Record<string, string> = {}, payload: unknown = { devi
 
 describe("POST /api/guangya/qrcode/status", () => {
   beforeEach(() => { vi.clearAllMocks(); demo.enabled = false; auth.mockResolvedValue("acct_default"); poll.mockResolvedValue({ status: "pending" }); });
-  it("rejects cross-origin before consuming device code", async () => { expect((await POST(request({ origin: "https://evil.test" }))).status).toBe(403); expect(poll).not.toHaveBeenCalled(); });
-  it("requires JSON before consuming device code", async () => { expect((await POST(request({ "content-type": "text/plain" }))).status).toBe(415); expect(poll).not.toHaveBeenCalled(); });
+  it("rejects cross-origin before consuming device code", async () => { expect((await POST(request({ origin: "https://evil.test" }))).status).toBe(403); expect(poll).not.toHaveBeenCalled(); expect(connect).not.toHaveBeenCalled(); });
+  it("requires JSON before consuming device code", async () => { expect((await POST(request({ "content-type": "text/plain" }))).status).toBe(415); expect(poll).not.toHaveBeenCalled(); expect(connect).not.toHaveBeenCalled(); });
   it("rejects demo and unauthenticated requests before consuming device code", async () => {
-    demo.enabled = true; expect((await POST(request())).status).toBe(403); expect(poll).not.toHaveBeenCalled();
+    demo.enabled = true; expect((await POST(request())).status).toBe(403); expect(poll).not.toHaveBeenCalled(); expect(connect).not.toHaveBeenCalled();
     demo.enabled = false;
     const { UnauthenticatedAccountError } = await import("../../../../../lib/workflow-runtime");
     auth.mockRejectedValueOnce(new UnauthenticatedAccountError());
-    expect((await POST(request())).status).toBe(401); expect(poll).not.toHaveBeenCalled();
+    expect((await POST(request())).status).toBe(401); expect(poll).not.toHaveBeenCalled(); expect(connect).not.toHaveBeenCalled();
   });
-  it("polls the submitted code on a valid authenticated request", async () => { expect((await POST(request())).status).toBe(200); expect(poll).toHaveBeenCalledWith("device-once"); });
+  it("polls the submitted code on a valid authenticated request", async () => { expect((await POST(request())).status).toBe(200); expect(poll).toHaveBeenCalledWith("device-once"); expect(connect).not.toHaveBeenCalled(); });
+  it("binds GuangYa immediately when poll returns confirmed", async () => {
+    poll.mockResolvedValueOnce({ status: "confirmed", accessToken: "acc-1", refreshToken: "ref-1" });
+    connect.mockResolvedValueOnce({ providerUid: "gy_uid_42" });
+    const res = await POST(request());
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, status: "confirmed", providerUid: "gy_uid_42" });
+    expect(connect).toHaveBeenCalledWith("acc-1", "ref-1");
+  });
 });

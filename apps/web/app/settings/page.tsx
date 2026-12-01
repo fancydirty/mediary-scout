@@ -17,7 +17,6 @@ import {
   Clapperboard,
   ExternalLink,
   Radio,
-  RefreshCw,
   ShieldCheck,
   Sparkles,
   Subtitles,
@@ -31,7 +30,6 @@ import { AddDriveBrandTabs } from "../../components/add-drive-brand-tabs";
 import { TestConnectionButton } from "../../components/test-connection-button";
 import { UnbindStorageButton } from "../../components/unbind-storage-button";
 import { PushNotificationForm } from "../../components/push-notification-form";
-import { MediaServerRefreshForm } from "../../components/media-server-refresh-form";
 import { VirtualEmbyPanel } from "../../components/virtual-emby-panel";
 import { getVirtualEmbyBackfillStatus } from "../../lib/virtual-emby-backfill-runner";
 import { LlmConfigForm } from "../../components/llm-config-form";
@@ -69,6 +67,7 @@ import { PatrolConcurrencyForm } from "../../components/patrol-concurrency-form"
 import { PatrolNowButton } from "../../components/patrol-now-button";
 import { SettingsTabs } from "../../components/settings-tabs";
 import { AccessPasswordSection } from "../../components/settings/access-password-section";
+import { MediaServerRefreshSection } from "../../components/settings/media-server-refresh-section";
 import { UpdateSection } from "../../components/settings/update-section";
 import { SettingsActionInbox } from "../../components/settings-action-inbox";
 import { SupportAuthorLink } from "../../components/support-author-link";
@@ -119,9 +118,6 @@ import {
   isFreeLlmPreset,
   isRegisteredStorageProvider,
   isVirtualEmbyEnabled,
-  MEDIA_SERVER_SETTING_KEYS,
-  parseMediaServerDelaySeconds,
-  readMediaServerConfig,
 } from "@media-track/workflow";
 import { isDemoMode } from "../../lib/demo-mode";
 
@@ -1120,69 +1116,6 @@ async function VirtualEmbySection() {
         unindexedCountError={summaryState.error}
         initialBackfillStatus={initialBackfillStatus}
       />
-    </section>
-  );
-}
-
-async function MediaServerRefreshSection() {
-  await connection();
-  const repository = getAccountScopedSettings(await getCurrentAccountId());
-  const [embyUrl, embyKey, jellyfinUrl, jellyfinKey, plexUrl, plexToken, webhookUrl, delayRaw, effective] =
-    await Promise.all([
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.embyUrl),
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.embyApiKey),
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.jellyfinUrl),
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey),
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.plexUrl),
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.plexToken),
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.webhookUrl),
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.delaySeconds),
-      readMediaServerConfig(repository),
-    ]);
-
-  const hasAnyMediaServerConfigured = Boolean(
-    effective.emby || effective.jellyfin || effective.plex || effective.webhookUrl,
-  );
-
-  return (
-    <section className="m2-card m2-form-col">
-      <details open={hasAnyMediaServerConfigured} className="group">
-        <summary className="flex cursor-pointer list-none items-start justify-between gap-3 [&::-webkit-details-marker]:hidden">
-          <div className="min-w-0 flex-1">
-            <h2 className="m2-card-title">
-              <RefreshCw size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
-              <span>进阶：同步外部 Emby / Jellyfin / Plex / Webhook</span>
-            </h2>
-            <p className="m2-card-note">
-              新视频落盘后自动通知你已有的媒体服务器刷新入库，无需手动扫库
-            </p>
-          </div>
-          <div className="flex shrink-0 items-center gap-2 pt-0.5">
-            <span className={hasAnyMediaServerConfigured ? "m2-badge m2-badge-ok" : "m2-badge"}>
-              {hasAnyMediaServerConfigured ? "已配置" : "按需开启"}
-            </span>
-            <ChevronRight
-              size={15}
-              aria-hidden
-              className="shrink-0 text-[var(--m2-ink-3)] transition-transform duration-150 group-open:rotate-90"
-            />
-          </div>
-        </summary>
-        <div className="mt-5 border-t border-[var(--m2-rule-subtle)] pt-5">
-          <MediaServerRefreshForm
-            initial={{
-              embyUrl: embyUrl ?? "",
-              embyKeySet: Boolean(embyKey?.trim()),
-              jellyfinUrl: jellyfinUrl ?? "",
-              jellyfinKeySet: Boolean(jellyfinKey?.trim()),
-              plexUrl: plexUrl ?? "",
-              plexTokenSet: Boolean(plexToken?.trim()),
-              webhookSet: Boolean(webhookUrl?.trim()),
-              delaySeconds: parseMediaServerDelaySeconds(delayRaw),
-            }}
-          />
-        </div>
-      </details>
     </section>
   );
 }
