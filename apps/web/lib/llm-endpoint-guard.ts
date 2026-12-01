@@ -258,7 +258,7 @@ export async function validatePushChannelInput(
   if (!value) return { ok: true };
 
   if (key === "serverchan") {
-    if (/\s|\.\.|[/?#]/.test(value)) {
+    if (value !== rawValue || !/^[A-Za-z0-9_-]{1,128}$/.test(value)) {
       return { ok: false, message: "Server酱 SendKey 格式无效。" };
     }
     return { ok: true };
@@ -315,9 +315,55 @@ function normalizeRequestHeaders(headers: HeadersInit | undefined): Record<strin
   return out;
 }
 
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+async function readStreamBodyWithAbort(
+  body: ReadableStream,
+  signal: AbortSignal | undefined,
+): Promise<Uint8Array> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let onAbort: (() => void) | undefined;
+  try {
+    if (signal?.aborted) {
+      void reader.cancel(abortReason(signal)).catch(() => undefined);
+      throw abortReason(signal);
+    }
+    const abortPromise = signal
+      ? new Promise<never>((_, reject) => {
+          onAbort = () => {
+            void reader.cancel(abortReason(signal)).catch(() => undefined);
+            reject(abortReason(signal));
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        })
+      : null;
+    for (;;) {
+      const next = abortPromise ? await Promise.race([reader.read(), abortPromise]) : await reader.read();
+      if (next.done) break;
+      const chunk = next.value instanceof Uint8Array ? next.value : new TextEncoder().encode(String(next.value));
+      chunks.push(chunk);
+      total += chunk.byteLength;
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  } finally {
+    if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function serializeFetchBodyAndHeaders(
   body: BodyInit | null | undefined,
   headers: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<{ body: string | Uint8Array | undefined; headers: Record<string, string> }> {
   if (body === null || body === undefined) return { body: undefined, headers };
   if (typeof body === "string") return { body, headers };
@@ -340,23 +386,7 @@ async function serializeFetchBodyAndHeaders(
     return { body: new Uint8Array(await body.arrayBuffer()), headers };
   }
   if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream) {
-    const reader = body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const chunk = value instanceof Uint8Array ? value : new TextEncoder().encode(String(value));
-      chunks.push(chunk);
-      total += chunk.byteLength;
-    }
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (const c of chunks) {
-      merged.set(c, offset);
-      offset += c.byteLength;
-    }
-    return { body: merged, headers };
+    return { body: await readStreamBodyWithAbort(body, signal), headers };
   }
   if (typeof body === "object" && Symbol.asyncIterator in body) {
     const chunks: Uint8Array[] = [];
@@ -415,13 +445,18 @@ export function createPinnedEndpointFetch(options: {
     const baseHeaders = normalizeRequestHeaders(
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     );
-    const { body, headers } = await serializeFetchBodyAndHeaders(init?.body ?? (input instanceof Request ? input.body : undefined), baseHeaders);
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const { body, headers } = await serializeFetchBodyAndHeaders(
+      init?.body ?? (input instanceof Request ? input.body : undefined),
+      baseHeaders,
+      signal,
+    );
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     const res = await fetchPinnedLlmEndpoint(targetUrl, check.pinned, {
       method,
       headers,
       ...(body !== undefined ? { body } : {}),
-      ...((init?.signal ?? (input instanceof Request ? input.signal : undefined)) ? { signal: (init?.signal ?? (input instanceof Request ? input.signal : undefined))! } : {}),
+      ...(signal ? { signal } : {}),
     });
     if (res.status >= 300 && res.status < 400) {
       throw new TypeError("Redirect disallowed (redirect: error)");

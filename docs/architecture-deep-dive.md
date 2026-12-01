@@ -488,7 +488,7 @@ Agent 自主决策:
 4. **搜索预算**: TV 最多 8 次 hard cap，Movie 8+2 弹性
 5. **Episode 代码系统**: `S01E01` 格式，Agent 通过文件名语义判断映射，不持久化 file→episode 映射
 6. **Provider-ahead**: Agent 主动标记超过 TMDB 已播集的超前剧集
-7. **Multi-user**: 按 `account_id` 隔离，每个用户绑定自己的网盘凭据
+7. **Single-user**: 单实例使用 `acct_default`，播放器与后台工作流统一归属默认账号
 8. **Demo Mode**: 内置只读演示，Mock 数据流展示完整获取流程
 
 ---

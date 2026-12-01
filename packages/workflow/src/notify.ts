@@ -195,10 +195,16 @@ export function createBarkChannel(options: {
 }
 
 /** Server酱 Turbo — lands in personal WeChat, zero app install. */
+const SERVERCHAN_SEND_KEY_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
 export function createServerChanChannel(options: {
   sendKey: string;
   fetchImpl?: NotifyFetch;
 }): NotifyChannel {
+  const sendKey = options.sendKey;
+  if (!SERVERCHAN_SEND_KEY_RE.test(sendKey)) {
+    throw new TypeError("Invalid ServerChan SendKey");
+  }
   const fetchImpl = options.fetchImpl ?? defaultFetch;
   return {
     id: "serverchan",
@@ -207,7 +213,7 @@ export function createServerChanChannel(options: {
         title: message.title,
         desp: message.markdown ?? message.text,
       });
-      const result = await fetchImpl(`https://sctapi.ftqq.com/${options.sendKey}.send`, {
+      const result = await fetchImpl(`https://sctapi.ftqq.com/${sendKey}.send`, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
         body: body.toString(),

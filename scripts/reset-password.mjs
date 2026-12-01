@@ -1,6 +1,6 @@
-// Owner escape hatch: reset ANY account's password (incl. the owner) from the box
-// itself — for when someone (or the owner) forgets and no admin can reach the panel.
-//   docker compose exec web node scripts/reset-password.mjs <username> [newPassword]
+// Reset the single-user default account's password, or explicitly select an account.
+//   docker compose exec web node scripts/reset-password.mjs [newPassword]
+//   docker compose exec web node scripts/reset-password.mjs --username <username> [newPassword]
 // No password arg → a random one is generated and printed. Revokes the account's
 // sessions so the old (forgotten) cookie can't linger.
 //
@@ -39,12 +39,31 @@ function resolveConnectionString() {
   return null;
 }
 
-const username = process.argv[2];
-if (!username) {
-  console.error("用法: node scripts/reset-password.mjs <username> [newPassword]");
+const args = process.argv.slice(2);
+let username = "default";
+const positional = [];
+for (let index = 0; index < args.length; index += 1) {
+  const arg = args[index];
+  if (arg === "--username") {
+    const value = args[index + 1]?.trim();
+    if (!value) {
+      console.error("--username 后必须提供用户名");
+      process.exit(1);
+    }
+    username = value;
+    index += 1;
+  } else if (arg.startsWith("--")) {
+    console.error(`不支持的参数: ${arg}`);
+    process.exit(1);
+  } else {
+    positional.push(arg);
+  }
+}
+if (positional.length > 1) {
+  console.error("用法: node scripts/reset-password.mjs [newPassword] [--username <username>]");
   process.exit(1);
 }
-const newPassword = process.argv[3] ?? randomBytes(6).toString("base64url");
+const newPassword = positional[0] ?? randomBytes(6).toString("base64url");
 
 const connectionString = resolveConnectionString();
 if (!connectionString) {
@@ -58,7 +77,9 @@ await client.connect();
 // try block would skip finally and leak the pg connection.
 let exitCode = 0;
 try {
-  const found = await client.query("SELECT id FROM accounts WHERE username = $1", [username]);
+  const found = username === "default"
+    ? await client.query("SELECT id FROM accounts WHERE id = $1", ["acct_default"])
+    : await client.query("SELECT id FROM accounts WHERE username = $1", [username]);
   const account = found.rows[0];
   if (!account) {
     console.error(`找不到账号: ${username}`);

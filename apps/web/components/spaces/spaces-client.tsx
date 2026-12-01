@@ -887,7 +887,7 @@ export function SpacesClient({
 
       {/* Mobile Real Swipe-To-Dismiss Drawer (`vaul`) for Split-View — mounted ONLY on `< 1024px` */}
       {isDesktop === false ? (
-        <Drawer open={splitMuseOpen} onOpenChange={setSplitMuseOpen}>
+        <Drawer open={splitMuseOpen} onOpenChange={setSplitMuseOpen} noBodyStyles>
           <DrawerContent className="h-[80dvh] max-h-[80dvh] p-0">
             <DrawerTitle className="sr-only">并排问影伴</DrawerTitle>
             <DrawerDescription className="sr-only">

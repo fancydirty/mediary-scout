@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../ui/button";
+import { parseTelegramBotTokenInput } from "../../lib/telegram-token";
 
 interface TelegramPairingEntry {
   code: string;
@@ -48,6 +49,7 @@ export function MuseChannelsSection() {
 
   // Telegram form state
   const [tgToken, setTgToken] = useState("");
+  const [tgTokenError, setTgTokenError] = useState<string | null>(null);
   const [tgTokenVisible, setTgTokenVisible] = useState(false);
   const [tgApiRoot, setTgApiRoot] = useState("");
   const [showTgAdvanced, setShowTgAdvanced] = useState(false);
@@ -706,7 +708,21 @@ export function MuseChannelsSection() {
                       id="tg-bot-token"
                       type={tgTokenVisible ? "text" : "password"}
                       value={tgToken}
-                      onChange={(e) => setTgToken(e.target.value)}
+                      onChange={(e) => {
+                        const parsed = parseTelegramBotTokenInput(e.target.value);
+                        setTgToken(parsed.token ?? e.target.value);
+                        setTgTokenError(parsed.error);
+                      }}
+                      onPaste={(e) => {
+                        const pasted = e.clipboardData.getData("text");
+                        const parsed = parseTelegramBotTokenInput(pasted);
+                        if (parsed.token && parsed.token !== pasted.trim()) {
+                          e.preventDefault();
+                          setTgToken(parsed.token);
+                          setTgTokenError(null);
+                        }
+                      }}
+                      aria-invalid={Boolean(tgTokenError)}
                       placeholder={
                         tg?.tokenMask ? `已保存 ${tg.tokenMask}（留空则沿用已存密钥）` : "粘贴 123456:ABC-DEF..."
                       }
@@ -722,6 +738,11 @@ export function MuseChannelsSection() {
                       {tgTokenVisible ? "隐藏" : "显示"}
                     </button>
                   </div>
+                  {tgTokenError ? (
+                    <p role="alert" className="mt-1.5 text-xs leading-relaxed text-[var(--m2-danger)]">
+                      {tgTokenError}
+                    </p>
+                  ) : null}
                 </div>
 
                 <div>
@@ -871,12 +892,12 @@ export function MuseChannelsSection() {
               <Button
                 variant="primary"
                 size="sm"
-                disabled={tgBusy || (!tgToken.trim() && !tg?.configured)}
+                disabled={tgBusy || Boolean(tgTokenError) || (!tgToken.trim() && !tg?.configured)}
                 onClick={() =>
                   void handleTgAction(
                     {
                       action: "save",
-                      token: tgToken.trim() || undefined,
+                      token: parseTelegramBotTokenInput(tgToken).token ?? undefined,
                       apiRoot: tgApiRoot.trim(),
                       enabled: tg?.configured ? tg.enabled : true,
                     },

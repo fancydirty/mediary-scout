@@ -58,6 +58,7 @@ import {
   type MuseUIMessage,
 } from "../../lib/muse/shared";
 import { isDemoModeClient } from "../../lib/demo-mode";
+import { mergeMuseHistoryMessages } from "../../lib/muse/live-history-merge";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
@@ -165,6 +166,10 @@ function summarizeToolResult(name: string, output: unknown): string | null {
   return null;
 }
 
+function setIfStructurallyChanged<T>(setter: (next: T | ((previous: T) => T)) => void, next: T): void {
+  setter((previous) => (JSON.stringify(previous) === JSON.stringify(next) ? previous : next));
+}
+
 const generateClientUserMessageId = createIdGenerator({
   prefix: "muse_u",
   separator: "_",
@@ -237,6 +242,9 @@ export function MuseChatClient({
   const isDemoRef = useRef<boolean>(isDemo);
   isDemoRef.current = isDemo;
   const compactionRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statusRef = useRef<"submitted" | "streaming" | "ready" | "error">("ready");
+  const setMessagesRef = useRef<((updater: (previous: MuseUIMessage[]) => MuseUIMessage[]) => void) | null>(null);
+  const historyPollInFlightRef = useRef(false);
 
   // Open desktop Inspector automatically on wide screens (`>= 1240px`) unless user previously collapsed it
   useEffect(() => {
@@ -401,23 +409,37 @@ export function MuseChatClient({
   );
 
   const refreshThreadSnapshotSilently = useCallback(() => {
-    if (isDemoRef.current) return;
-    const qs = new URLSearchParams({ limit: "10" });
+    if (
+      isDemoRef.current ||
+      document.visibilityState !== "visible" ||
+      statusRef.current !== "ready" ||
+      historyPollInFlightRef.current
+    ) return;
+    historyPollInFlightRef.current = true;
+    const qs = new URLSearchParams({ limit: "40" });
     if (storageIdRef.current) qs.set("w", storageIdRef.current);
     void fetch(`/api/muse/history?${qs.toString()}`, { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: MuseHistoryResponse | null) => {
-        if (!data) return;
-        if (Array.isArray(data.memories)) setMemories(data.memories);
-        if (Array.isArray(data.brainDocs)) setBrainDocs(data.brainDocs);
-        if (Array.isArray(data.recaps)) setRecaps(data.recaps);
-        if (Array.isArray(data.attentionItems)) setAttentionItems(data.attentionItems);
-        if (Array.isArray(data.drives)) setDrives(data.drives);
-        if (typeof data.activeQueueCount === "number") setActiveQueueCount(data.activeQueueCount);
-        if (typeof data.compactedCount === "number") setCompactedCount(data.compactedCount);
-        if (data.rollingSummary !== undefined) setRollingSummary(data.rollingSummary);
+        if (!data || statusRef.current !== "ready") return;
+        if (Array.isArray(data.messages)) {
+          setMessagesRef.current?.((previous) =>
+            statusRef.current === "ready" ? mergeMuseHistoryMessages(previous, data.messages) : previous,
+          );
+        }
+        if (Array.isArray(data.memories)) setIfStructurallyChanged(setMemories, data.memories);
+        if (Array.isArray(data.brainDocs)) setIfStructurallyChanged(setBrainDocs, data.brainDocs);
+        if (Array.isArray(data.recaps)) setIfStructurallyChanged(setRecaps, data.recaps);
+        if (Array.isArray(data.attentionItems)) setIfStructurallyChanged(setAttentionItems, data.attentionItems);
+        if (Array.isArray(data.drives)) setIfStructurallyChanged(setDrives, data.drives);
+        if (typeof data.activeQueueCount === "number") setActiveQueueCount((prev) => prev === data.activeQueueCount ? prev : data.activeQueueCount!);
+        if (typeof data.compactedCount === "number") setCompactedCount((prev) => prev === data.compactedCount ? prev : data.compactedCount!);
+        if (data.rollingSummary !== undefined) setRollingSummary((prev) => prev === data.rollingSummary ? prev : data.rollingSummary);
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        historyPollInFlightRef.current = false;
+      });
   }, []);
 
   const {
@@ -492,7 +514,30 @@ export function MuseChatClient({
     },
   });
 
+  statusRef.current = status;
+  setMessagesRef.current = setMessages;
   const isBusy = status === "submitted" || status === "streaming";
+
+  useEffect(() => {
+    if (isDemo) return;
+    const pollIfReady = () => {
+      if (document.visibilityState === "visible" && statusRef.current === "ready") {
+        refreshThreadSnapshotSilently();
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") pollIfReady();
+    };
+    window.addEventListener("focus", pollIfReady);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    const timer = window.setInterval(pollIfReady, 3500);
+    pollIfReady();
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", pollIfReady);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [isDemo, refreshThreadSnapshotSilently]);
 
   // Track off-screen incoming assistant messages for the accent scroll-to-bottom pill
   useEffect(() => {
@@ -517,6 +562,7 @@ export function MuseChatClient({
     autoAskedRef.current = true;
     const cleanUrl = storageId ? `/muse?w=${encodeURIComponent(storageId)}` : "/muse";
     window.history.replaceState(null, "", cleanUrl);
+    statusRef.current = "submitted";
     void sendMessage({ text: ask });
   }, [searchParams, sendMessage, storageId]);
 
@@ -526,6 +572,7 @@ export function MuseChatClient({
       if (!clean || isBusy) return;
       clearError();
       setInput("");
+      statusRef.current = "submitted";
       void sendMessage({ text: clean });
       void scrollToBottom();
     },
@@ -800,14 +847,14 @@ export function MuseChatClient({
         </div>
 
         {/* Scrollable Single Lifelong Timeline */}
-        <div ref={scrollRef} className="relative min-h-0 flex-1 overflow-y-auto">
+        <div ref={scrollRef} className="relative min-h-0 min-w-0 max-w-full flex-1 overflow-x-hidden overflow-y-auto">
           <div
             aria-hidden="true"
             className="pointer-events-none sticky top-0 z-10 -mb-5 h-5 w-full shrink-0 bg-gradient-to-b from-[var(--m2-paper)] to-transparent"
           />
           <div
             ref={contentRef}
-            className="mx-auto flex w-full max-w-[780px] flex-col gap-4 px-[var(--m2-page-gutter)] pt-4 pb-6"
+            className="mx-auto flex min-w-0 w-full max-w-[780px] flex-col gap-4 px-[var(--m2-page-gutter)] pt-4 pb-6"
           >
             {/* Upward History Pagination */}
             {hasMore ? (
@@ -895,7 +942,7 @@ export function MuseChatClient({
             {timelineRows.map(({ msg, idx, dayLabel, showDayDivider, isHistoricalAssistant }) => {
               const isLatestAssistant = idx === messages.length - 1 && msg.role === "assistant";
               return (
-                <div key={msg.id} className="flex flex-col gap-2.5">
+                <div key={msg.id} className="flex min-w-0 max-w-full flex-col gap-2.5">
                   {showDayDivider ? <TimelineDivider label={dayLabel} /> : null}
                   <MuseMessageBubble
                     message={msg}
@@ -908,6 +955,7 @@ export function MuseChatClient({
                     busy={isBusy}
                     isDemo={isDemo}
                     onApprove={(item, overrides) => {
+                      statusRef.current = "submitted";
                       if (overrides) {
                         pendingApprovalOverridesRef.current.set(item.approvalId, overrides);
                       }
@@ -917,6 +965,7 @@ export function MuseChatClient({
                       });
                     }}
                     onReject={(item, reason) => {
+                      statusRef.current = "submitted";
                       void addToolApprovalResponse({
                         id: item.approvalId,
                         approved: false,
@@ -925,12 +974,14 @@ export function MuseChatClient({
                     }}
                     onRetryInterrupted={() => {
                       clearError();
+                      statusRef.current = "submitted";
                       void sendMessage();
                     }}
                     onSelectUserChoice={(toolCallId, option) => {
                       if (isBusy) return;
                       clearError();
                       pendingClientToolOutputIdsRef.current.add(toolCallId);
+                      statusRef.current = "submitted";
                       const output: AskUserChoiceOutput = {
                         selectedId: option.id,
                         selectedLabel: option.label,
@@ -946,6 +997,7 @@ export function MuseChatClient({
                     onRetryUserChoice={(toolCallId) => {
                       if (isBusy) return;
                       clearError();
+                      statusRef.current = "submitted";
                       pendingClientToolOutputIdsRef.current.add(toolCallId);
                       void sendMessage();
                     }}
@@ -960,6 +1012,7 @@ export function MuseChatClient({
                     onOpenBrain={() => openInspectorTo("brain")}
                     onRegenerate={() => {
                       clearError();
+                      statusRef.current = "submitted";
                       void regenerate();
                     }}
                     onDelete={() => void handleDeleteMessage(msg.id)}
@@ -984,6 +1037,7 @@ export function MuseChatClient({
                   size="sm"
                   onClick={() => {
                     clearError();
+                    statusRef.current = "submitted";
                     if (hasUnfinishedApprovalOnLastAssistant) {
                       void sendMessage();
                     } else {
@@ -1172,7 +1226,7 @@ function TimelineDivider({ label }: { label: string }) {
   );
 }
 
-function MuseMessageBubble({
+export function MuseMessageBubble({
   message,
   storageId,
   drives,
@@ -1292,11 +1346,41 @@ function MuseMessageBubble({
     payload: MuseSpaceProposalPayload;
   }> = [];
   const textBlocks: string[] = [];
+  type OrderedBlock =
+    | { kind: "text"; index: number }
+    | { kind: "toolSteps"; steps: typeof toolSteps }
+    | { kind: "userChoice"; index: number }
+    | { kind: "choice"; index: number }
+    | { kind: "approval"; items: PendingApprovalCardItem[] }
+    | { kind: "profileEvent"; index: number }
+    | { kind: "memoryEvent"; index: number }
+    | { kind: "spaceProposal"; index: number }
+    | { kind: "spaceCard"; index: number }
+    | { kind: "legacyConfirm"; index: number }
+    | { kind: "stepBoundary" };
+  const orderedBlocks: OrderedBlock[] = [];
+  const appendToolStep = (step: (typeof toolSteps)[number]) => {
+    toolSteps.push(step);
+    const previous = orderedBlocks[orderedBlocks.length - 1];
+    if (previous?.kind === "toolSteps") previous.steps.push(step);
+    else orderedBlocks.push({ kind: "toolSteps", steps: [step] });
+  };
+  const appendApprovalCard = (card: PendingApprovalCardItem) => {
+    approvalCards.push(card);
+    const previous = orderedBlocks[orderedBlocks.length - 1];
+    if (previous?.kind === "approval") previous.items.push(card);
+    else orderedBlocks.push({ kind: "approval", items: [card] });
+  };
 
   for (let partIndex = 0; partIndex < message.parts.length; partIndex += 1) {
     const part = message.parts[partIndex]!;
+    if (part.type === "step-start") {
+      orderedBlocks.push({ kind: "stepBoundary" });
+      continue;
+    }
     if (part.type === "text" && part.text.trim()) {
       textBlocks.push(part.text);
+      orderedBlocks.push({ kind: "text", index: textBlocks.length - 1 });
       continue;
     }
     if (part.type.startsWith("tool-") || part.type === "dynamic-tool") {
@@ -1322,7 +1406,7 @@ function MuseMessageBubble({
           p.state === "output-denied" ||
           p.state === "output-error";
         if (inp && inp.title && inp.tmdbId && isReadyApprovalState) {
-          approvalCards.push({
+          appendApprovalCard({
             toolCallId: callId,
             approvalId: p.approval?.id ?? callId,
             toolName: name as MuseApprovalToolName,
@@ -1369,6 +1453,7 @@ function MuseMessageBubble({
             needsContinuationRetry:
               p.state === "output-available" && !hasFollowupPart && isLatestAssistant && !isHistoricalAssistant,
           });
+          orderedBlocks.push({ kind: "userChoice", index: userChoiceCards.length - 1 });
         }
         continue;
       }
@@ -1384,6 +1469,7 @@ function MuseMessageBubble({
               choices: candidate.choices,
             },
           });
+          orderedBlocks.push({ kind: "choice", index: choiceCards.length - 1 });
         }
         continue;
       }
@@ -1407,6 +1493,7 @@ function MuseMessageBubble({
               ...(cand.twoColumn ? { twoColumn: true } : {}),
             },
           });
+          orderedBlocks.push({ kind: "spaceProposal", index: spaceProposals.length - 1 });
         }
         continue;
       }
@@ -1427,8 +1514,9 @@ function MuseMessageBubble({
             title: out.title,
             changeSummary: out.changeSummary ?? "已保存更改",
           });
+          orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
         } else {
-          toolSteps.push({
+          appendToolStep({
             id: callId,
             label: "更新影伴档案未生效",
             detail: out?.reason ?? "被安全策略拦截",
@@ -1442,8 +1530,9 @@ function MuseMessageBubble({
         const out = p.output as { ok?: boolean; blocked?: boolean; reason?: string; key?: string; content?: string } | undefined;
         if (out?.ok !== false && !out?.blocked && out?.key && out.content) {
           memoryEvents.push({ id: callId, kind: "saved", key: out.key, content: out.content });
+          orderedBlocks.push({ kind: "memoryEvent", index: memoryEvents.length - 1 });
         } else {
-          toolSteps.push({
+          appendToolStep({
             id: callId,
             label: "保存偏好记忆未生效",
             detail: out?.reason ?? "被安全策略拦截",
@@ -1462,8 +1551,9 @@ function MuseMessageBubble({
             key: out.key,
             ...(typeof out.content === "string" && out.content.trim() ? { content: out.content.trim() } : {}),
           });
+          orderedBlocks.push({ kind: "memoryEvent", index: memoryEvents.length - 1 });
         } else {
-          toolSteps.push({
+          appendToolStep({
             id: callId,
             label: "删除偏好记忆未生效",
             detail: out?.reason ?? "被安全策略拦截",
@@ -1498,8 +1588,9 @@ function MuseMessageBubble({
             note: out.note,
             ruleSummary: normalizedSummary,
           });
+          orderedBlocks.push({ kind: "spaceCard", index: spaceCards.length - 1 });
         } else {
-          toolSteps.push({
+          appendToolStep({
             id: callId,
             label: out?.conflict ? "空间重名保护已拦截" : "保存专属空间未生效",
             detail: out?.reason ?? out?.error ?? out?.note ?? "未写入空间配置",
@@ -1528,6 +1619,7 @@ function MuseMessageBubble({
                 ? (p.output as { confirmed?: boolean; ok?: boolean; message?: string } | undefined)
                 : undefined,
           });
+          orderedBlocks.push({ kind: "legacyConfirm", index: legacyConfirms.length - 1 });
         }
         continue;
       }
@@ -1539,7 +1631,7 @@ function MuseMessageBubble({
             ? "done"
             : "running";
       const labels = TOOL_LABELS[name] ?? { running: "正在核对信息…", done: "完成一步核对" };
-      toolSteps.push({
+      appendToolStep({
         id: callId,
         label: stepStatus === "running" ? labels.running : labels.done,
         detail:
@@ -1559,163 +1651,127 @@ function MuseMessageBubble({
         <span className="px-2 text-[11px] text-[var(--m2-ink-3)]">{channelBadge} · 影伴回复</span>
       ) : null}
 
-      {toolSteps.length > 0 ? <AgentStepsDisclosure steps={toolSteps} /> : null}
-
-      {/* Borderless Elevated Squircle Companion Bubbles */}
-      {textBlocks.map((block, idx) => (
-        <div
-          key={idx}
-          className="max-w-[min(92%,640px)] rounded-[22px] rounded-bl-[6px] bg-[var(--m2-paper-1)] px-[16px] py-[12px] text-[15px] leading-[1.64] text-[var(--m2-ink)] [&_a]:text-[var(--m2-accent-text)] [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--m2-rule)] [&_blockquote]:pl-3 [&_blockquote]:text-[var(--m2-ink-2)] [&_li]:my-1 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_strong]:font-semibold [&_strong]:text-[var(--m2-ink)] [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
-        >
-          <Streamdown mode={isStreamingThis ? "streaming" : "static"} isAnimating={isStreamingThis}>
-            {block}
-          </Streamdown>
-        </div>
-      ))}
-
-      {/* Inline Cognitive Profile Update Capsules (`updateMuseProfile`) */}
-      {profileEvents.length > 0 ? (
-        <div className="flex flex-wrap gap-2">
-          {profileEvents.map((ev) => (
-            <button
-              key={ev.id}
-              type="button"
-              onClick={onOpenBrain}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[var(--m2-paper-2)] px-3 py-1.5 text-xs text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
-            >
-              <FileText size={11} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
-              <span>
-                已更新「{ev.title}」{ev.filename ? `(${ev.filename})` : ""}：{ev.changeSummary}
-              </span>
-            </button>
-          ))}
-        </div>
-      ) : null}
-
-      {/* Inline Memory Capsules */}
-      {memoryEvents.length > 0 ? (
-        <div className="flex flex-wrap gap-2">
-          {memoryEvents.map((ev) => (
-            <span
-              key={ev.id}
-              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m2-paper-2)] px-3 py-1.5 text-xs text-[var(--m2-ink-2)]"
-            >
-              <Brain size={11} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
-              {ev.kind === "saved" ? (
-                <>
-                  <span>已记住：{ev.content}</span>
-                  {undoneMemoryKeys[ev.key] ? (
-                    <span className="ml-1 text-[11px] text-[var(--m2-ink-3)]">已撤销</span>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => onUndoMemory(ev.key)}
-                      className="ml-1 inline-flex cursor-pointer items-center gap-0.5 text-[11px] text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
-                    >
-                      <Undo2 size={10} aria-hidden="true" />
-                      撤销
-                    </button>
-                  )}
-                </>
-              ) : (
-                <span>{ev.content ? `已忘掉旧偏好：${ev.content}` : "已忘掉一条旧偏好"}</span>
-              )}
-            </span>
-          ))}
-        </div>
-      ) : null}
-
-      {/* Space Proposal Gate Cards (`proposeSpace`) */}
-      {spaceProposals.map((sp) => (
-        <SpaceProposalCard
-          key={sp.id}
-          proposal={sp.payload}
-          ready={sp.ready}
-          storageId={storageId}
-          isDemo={isDemo}
-          onToast={onToast}
-        />
-      ))}
-
-      {/* Inline Created Space Cards (`upsertSpace`) */}
-      {spaceCards.map((sp) => {
-        const href = storageId
-          ? `/spaces?space=${encodeURIComponent(sp.slug)}&w=${encodeURIComponent(storageId)}`
-          : `/spaces?space=${encodeURIComponent(sp.slug)}`;
-        return (
-          <div
-            key={sp.id}
-            className="flex w-full max-w-[560px] flex-wrap items-center justify-between gap-3 rounded-[20px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-5 py-4"
-          >
-            <div className="min-w-0 flex-1">
-              <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--m2-accent-text)]">
-                <LayoutGrid size={12} aria-hidden="true" />
-                已生成专属空间
+      {orderedBlocks.map((block, blockIndex) => {
+        switch (block.kind) {
+          case "text":
+            return (
+              <div
+                key={`text-${blockIndex}`}
+                className="max-w-[min(92%,640px)] rounded-[22px] rounded-bl-[6px] bg-[var(--m2-paper-1)] px-[16px] py-[12px] text-[15px] leading-[1.64] text-[var(--m2-ink)] [&_a]:text-[var(--m2-accent-text)] [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--m2-rule)] [&_blockquote]:pl-3 [&_blockquote]:text-[var(--m2-ink-2)] [&_li]:my-1 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_strong]:font-semibold [&_strong]:text-[var(--m2-ink)] [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
+              >
+                <Streamdown mode={isStreamingThis ? "streaming" : "static"} isAnimating={isStreamingThis}>
+                  {textBlocks[block.index]}
+                </Streamdown>
               </div>
-              <div className="mt-1 truncate text-[15px] font-semibold text-[var(--m2-ink)]">{sp.title}</div>
-              {sp.note || sp.ruleSummary ? (
-                <div className="mt-0.5 truncate text-xs text-[var(--m2-ink-3)]">
-                  {sp.ruleSummary || sp.note}
+            );
+          case "toolSteps":
+            return <AgentStepsDisclosure key={`steps-${blockIndex}`} steps={block.steps} />;
+          case "userChoice": {
+            const card = userChoiceCards[block.index]!;
+            return (
+              <MuseUserChoiceCard
+                key={card.toolCallId}
+                toolCallId={card.toolCallId}
+                state={card.state}
+                input={card.input}
+                output={card.output}
+                isHistorical={isHistoricalAssistant}
+                busy={busy}
+                needsContinuationRetry={Boolean(card.needsContinuationRetry)}
+                onSelect={(option) => onSelectUserChoice(card.toolCallId, option)}
+                onRetryContinuation={() => onRetryUserChoice(card.toolCallId)}
+              />
+            );
+          }
+          case "choice": {
+            const card = choiceCards[block.index]!;
+            return (
+              <MuseChoiceCard
+                key={card.id}
+                payload={card.payload}
+                busy={busy}
+                onRequestFromChoice={onRequestFromChoice}
+              />
+            );
+          }
+          case "profileEvent": {
+            const ev = profileEvents[block.index]!;
+            return (
+              <button
+                key={ev.id}
+                type="button"
+                onClick={onOpenBrain}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[var(--m2-paper-2)] px-3 py-1.5 text-xs text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+              >
+                <FileText size={11} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
+                <span>已更新「{ev.title}」{ev.filename ? `(${ev.filename})` : ""}：{ev.changeSummary}</span>
+              </button>
+            );
+          }
+          case "memoryEvent": {
+            const ev = memoryEvents[block.index]!;
+            return (
+              <span key={ev.id} className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m2-paper-2)] px-3 py-1.5 text-xs text-[var(--m2-ink-2)]">
+                <Brain size={11} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
+                {ev.kind === "saved" ? (
+                  <>
+                    <span>已记住：{ev.content}</span>
+                    {undoneMemoryKeys[ev.key] ? (
+                      <span className="ml-1 text-[11px] text-[var(--m2-ink-3)]">已撤销</span>
+                    ) : (
+                      <button type="button" onClick={() => onUndoMemory(ev.key)} className="ml-1 inline-flex cursor-pointer items-center gap-0.5 text-[11px] text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]">
+                        <Undo2 size={10} aria-hidden="true" />撤销
+                      </button>
+                    )}
+                  </>
+                ) : <span>{ev.content ? `已忘掉旧偏好：${ev.content}` : "已忘掉一条旧偏好"}</span>}
+              </span>
+            );
+          }
+          case "spaceProposal": {
+            const proposal = spaceProposals[block.index]!;
+            return <SpaceProposalCard key={proposal.id} proposal={proposal.payload} ready={proposal.ready} storageId={storageId} isDemo={isDemo} onToast={onToast} />;
+          }
+          case "spaceCard": {
+            const sp = spaceCards[block.index]!;
+            const href = storageId
+              ? `/spaces?space=${encodeURIComponent(sp.slug)}&w=${encodeURIComponent(storageId)}`
+              : `/spaces?space=${encodeURIComponent(sp.slug)}`;
+            return (
+              <div key={sp.id} className="flex min-w-0 w-full max-w-[560px] flex-wrap items-center justify-between gap-3 rounded-[20px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-5 py-4">
+                <div className="min-w-0 flex-1">
+                  <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--m2-accent-text)]"><LayoutGrid size={12} aria-hidden="true" />已生成专属空间</div>
+                  <div className="mt-1 truncate text-[15px] font-semibold text-[var(--m2-ink)]">{sp.title}</div>
+                  {sp.note || sp.ruleSummary ? <div className="mt-0.5 truncate text-xs text-[var(--m2-ink-3)]">{sp.ruleSummary || sp.note}</div> : null}
                 </div>
-              ) : null}
-            </div>
-            <Link
-              href={href}
-              className="inline-flex h-8 shrink-0 items-center rounded-full bg-[var(--m2-cta-bg)] px-3.5 text-xs font-medium text-[var(--m2-cta-ink)] hover:bg-[var(--m2-cta-hover)]"
-            >
-              打开空间 →
-            </Link>
-          </div>
-        );
+                <Link href={href} className="inline-flex h-8 shrink-0 items-center rounded-full bg-[var(--m2-cta-bg)] px-3.5 text-xs font-medium text-[var(--m2-cta-ink)] hover:bg-[var(--m2-cta-hover)]">打开空间 →</Link>
+              </div>
+            );
+          }
+          case "legacyConfirm": {
+            const confirm = legacyConfirms[block.index]!;
+            return <LegacyConfirmationBadge key={confirm.id} input={confirm.input} output={confirm.output} />;
+          }
+          case "stepBoundary":
+            return null;
+          case "approval":
+            return (
+              <div key={`approval-${blockIndex}`} className="w-full">
+                <MuseApprovalDeck
+                  items={block.items}
+                  isHistoricalMessage={isHistoricalAssistant}
+                  isActiveStream={isStreamingThis}
+                  drives={drives}
+                  defaultStorageId={storageId}
+                  disabled={busy}
+                  onApprove={onApprove}
+                  onReject={onReject}
+                  onRetryInterrupted={onRetryInterrupted}
+                />
+              </div>
+            );
+        }
       })}
-
-      {/* Interactive Native `askUserChoice` Cards (`addToolOutput`) */}
-      {userChoiceCards.map((card) => (
-        <MuseUserChoiceCard
-          key={card.toolCallId}
-          toolCallId={card.toolCallId}
-          state={card.state}
-          input={card.input}
-          output={card.output}
-          isHistorical={isHistoricalAssistant}
-          busy={busy}
-          needsContinuationRetry={Boolean(card.needsContinuationRetry)}
-          onSelect={(option) => onSelectUserChoice(card.toolCallId, option)}
-          onRetryContinuation={() => onRetryUserChoice(card.toolCallId)}
-        />
-      ))}
-
-      {/* Choice Cards */}
-      {choiceCards.map((card) => (
-        <MuseChoiceCard
-          key={card.id}
-          payload={card.payload}
-          busy={busy}
-          onRequestFromChoice={onRequestFromChoice}
-        />
-      ))}
-
-      {/* Sentinel-grade Native AI SDK v6 Approval Deck */}
-      {approvalCards.length > 0 ? (
-        <div className="w-full">
-          <MuseApprovalDeck
-            items={approvalCards}
-            isHistoricalMessage={isHistoricalAssistant}
-            isActiveStream={isStreamingThis}
-            drives={drives}
-            defaultStorageId={storageId}
-            disabled={busy}
-            onApprove={onApprove}
-            onReject={onReject}
-            onRetryInterrupted={onRetryInterrupted}
-          />
-        </div>
-      ) : null}
-
-      {/* Legacy pre-v6 confirmation history rows */}
-      {legacyConfirms.map((c) => (
-        <LegacyConfirmationBadge key={c.id} input={c.input} output={c.output} />
-      ))}
 
       {/* Touch-friendly subtle message footer actions */}
       {!isStreamingThis ? (

@@ -11,8 +11,13 @@ describe("serverchan SendKey validation", () => {
       expect(await validatePushChannelInput("serverchan", value, { isOwner: true, strictDns: true })).toMatchObject({ ok: false });
     }
   });
-  it("accepts a normal SendKey and allows an empty optional value", async () => {
-    expect(await validatePushChannelInput("serverchan", "SCT123456789", { isOwner: false, strictDns: true })).toEqual({ ok: true });
+  it("rejects traversal, encoding, slash, backslash, query and fragment injection", async () => {
+    for (const value of ["%2e%2e\\admin", "../admin", "a/b", "a\\b", "a%2fb", "a?b", "a#b"]) {
+      expect(await validatePushChannelInput("serverchan", value, { isOwner: true, strictDns: true })).toMatchObject({ ok: false });
+    }
+  });
+  it("accepts valid SCT keys and an empty optional value", async () => {
+    expect(await validatePushChannelInput("serverchan", "SCT_Abc-123", { isOwner: false, strictDns: true })).toEqual({ ok: true });
     expect(await validatePushChannelInput("serverchan", "", { isOwner: false, strictDns: true })).toEqual({ ok: true });
   });
 });
@@ -69,6 +74,42 @@ describe("createPinnedEndpointFetch Request preservation", () => {
     } finally {
       if (prevHttpsProxy === undefined) delete process.env.HTTPS_PROXY;
       else process.env.HTTPS_PROXY = prevHttpsProxy;
+    }
+  });
+
+  it("aborts promptly while materializing a stalled stream request body", async () => {
+    const prevHttp = process.env.HTTP_PROXY;
+    const prevHttps = process.env.HTTPS_PROXY;
+    const prevHttpLower = process.env.http_proxy;
+    const prevHttpsLower = process.env.https_proxy;
+    try {
+      delete process.env.HTTP_PROXY;
+      delete process.env.HTTPS_PROXY;
+      delete process.env.http_proxy;
+      delete process.env.https_proxy;
+      const guarded = createPinnedEndpointFetch({
+        allowedOriginUrl: "https://api.example.com",
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      });
+      const controller = new AbortController();
+      const body = new ReadableStream<Uint8Array>({ pull() { return new Promise<void>(() => undefined); } });
+      const started = Date.now();
+      const pending = guarded("https://api.example.com/v1/chat", {
+        method: "POST",
+        body,
+        signal: controller.signal,
+        // Node fetch requires duplex for streaming bodies; serialization should finish before dispatch.
+        duplex: "half",
+      } as RequestInit);
+      setTimeout(() => controller.abort(new Error("body-aborted")), 20);
+      await expect(pending).rejects.toThrow("body-aborted");
+      expect(Date.now() - started).toBeLessThan(100);
+    } finally {
+      setLlmEndpointTestHooksForTests(null);
+      if (prevHttp !== undefined) process.env.HTTP_PROXY = prevHttp;
+      if (prevHttps !== undefined) process.env.HTTPS_PROXY = prevHttps;
+      if (prevHttpLower !== undefined) process.env.http_proxy = prevHttpLower;
+      if (prevHttpsLower !== undefined) process.env.https_proxy = prevHttpsLower;
     }
   });
 

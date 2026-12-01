@@ -152,6 +152,13 @@ describe("notify channels", () => {
     expect(requests[1]?.url).toBe("http://192.168.1.5:8080/mykey");
   });
 
+  it("rejects ServerChan SendKeys before constructing an unsafe URL", () => {
+    for (const sendKey of ["%2e%2e\\admin", "../admin", "a/b", "a?b", "a#b"]) {
+      expect(() => createServerChanChannel({ sendKey, fetchImpl: recordingFetch([]) })).toThrow(/SendKey/i);
+    }
+    expect(() => createServerChanChannel({ sendKey: "SCT_Abc-123", fetchImpl: recordingFetch([]) })).not.toThrow();
+  });
+
   it("serverchan posts title/desp with markdown preferred", async () => {
     const requests: RecordedRequest[] = [];
     const channel = createServerChanChannel({

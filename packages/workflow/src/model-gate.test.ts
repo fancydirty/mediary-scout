@@ -178,6 +178,39 @@ describe("model-gate-shared & catalog normalization", () => {
     }
   });
 
+  it("createGuardedEndpointFetch aborts promptly while materializing a stalled stream request body", async () => {
+    const prevHttp = process.env.HTTP_PROXY;
+    const prevHttps = process.env.HTTPS_PROXY;
+    const prevHttpLower = process.env.http_proxy;
+    const prevHttpsLower = process.env.https_proxy;
+    try {
+      delete process.env.HTTP_PROXY;
+      delete process.env.HTTPS_PROXY;
+      delete process.env.http_proxy;
+      delete process.env.https_proxy;
+      const guarded = createGuardedEndpointFetch({
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      });
+      const controller = new AbortController();
+      const body = new ReadableStream<Uint8Array>({ pull() { return new Promise<void>(() => undefined); } });
+      const started = Date.now();
+      const pending = guarded("https://api.example.com/v1/chat", {
+        method: "POST",
+        body,
+        signal: controller.signal,
+        duplex: "half",
+      } as RequestInit);
+      setTimeout(() => controller.abort(new Error("stream-body-aborted")), 20);
+      await expect(pending).rejects.toThrow("stream-body-aborted");
+      expect(Date.now() - started).toBeLessThan(100);
+    } finally {
+      if (prevHttp !== undefined) process.env.HTTP_PROXY = prevHttp;
+      if (prevHttps !== undefined) process.env.HTTPS_PROXY = prevHttps;
+      if (prevHttpLower !== undefined) process.env.http_proxy = prevHttpLower;
+      if (prevHttpsLower !== undefined) process.env.https_proxy = prevHttpsLower;
+    }
+  });
+
   it("createGuardedEndpointFetch preserves Request method, headers, body, and signal on both pinned and delegated paths", async () => {
     const http = await import("node:http");
     let seenMethod = "";

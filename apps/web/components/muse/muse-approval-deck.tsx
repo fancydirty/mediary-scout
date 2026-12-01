@@ -8,7 +8,6 @@ import {
   ChevronRight,
   Clock,
   Film,
-  HardDrive,
   Loader2,
   Pencil,
   ShieldCheck,
@@ -41,8 +40,8 @@ export interface PendingApprovalCardItem {
 }
 
 const TOOL_BADGES: Record<MuseApprovalToolName, { badge: string; cta: string; editableReason: boolean; canPickDrive: boolean }> = {
-  acquireMovie: { badge: "加入获取队列", cta: "确认获取电影", editableReason: false, canPickDrive: true },
-  acquireSeries: { badge: "全剧自动追更", cta: "确认获取全剧", editableReason: false, canPickDrive: true },
+  acquireMovie: { badge: "加入获取队列", cta: "确认获取电影", editableReason: false, canPickDrive: false },
+  acquireSeries: { badge: "全剧自动追更", cta: "确认获取全剧", editableReason: false, canPickDrive: false },
   replaceSource: { badge: "换更高清版本", cta: "确认立即换源", editableReason: true, canPickDrive: false },
   fetchSubtitles: { badge: "自动配中文字幕", cta: "确认导入字幕", editableReason: false, canPickDrive: false },
 };
@@ -56,8 +55,6 @@ export function MuseApprovalDeck({
   items,
   isHistoricalMessage,
   isActiveStream = false,
-  drives,
-  defaultStorageId,
   disabled,
   onApprove,
   onReject,
@@ -81,7 +78,6 @@ export function MuseApprovalDeck({
   const [activeIndex, setActiveIndex] = useState(0);
   const [editingReasonById, setEditingReasonById] = useState<Record<string, string>>({});
   const [editingOpenById, setEditingOpenById] = useState<Record<string, boolean>>({});
-  const [driveById, setDriveById] = useState<Record<string, string>>({});
   // Accidental double-approve guard: require physical keyup of Enter/Space between
   // consecutive deck decisions AND apply a 300ms click debounce so holding or double-tapping
   // can NEVER accidentally approve the next card in the deck.
@@ -142,18 +138,9 @@ export function MuseApprovalDeck({
       if (editedReason && editedReason !== item.input.reason) {
         overrides.reason = editedReason;
       }
-      if (Object.prototype.hasOwnProperty.call(driveById, item.approvalId)) {
-        const chosenDrive = (driveById[item.approvalId] ?? "").trim();
-        if (chosenDrive) {
-          overrides.storageId = chosenDrive;
-        } else if (item.input.storageId) {
-          // User explicitly switched back to "默认主网盘": clear model-prefilled storageId
-          overrides.storageId = "";
-        }
-      }
       onApprove(item, Object.keys(overrides).length > 0 ? overrides : undefined);
     },
-    [disabled, driveById, editingReasonById, onApprove, onReject],
+    [disabled, editingReasonById, onApprove, onReject],
   );
 
   // Keyboard deck cycling (← / →) when multiple approvals are queued in the deck
@@ -173,8 +160,6 @@ export function MuseApprovalDeck({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [pendingItems.length]);
-
-  const activeDrives = drives.filter((d) => d.status === "active");
 
   return (
     <div className="flex max-w-[580px] flex-col gap-3">
@@ -214,8 +199,8 @@ export function MuseApprovalDeck({
             key={item.toolCallId}
             className="overflow-hidden rounded-[18px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]/85"
           >
-            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-              <div className="flex min-w-0 items-center gap-3">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 px-4 py-3">
+              <div className="flex min-w-0 flex-1 items-center gap-3">
                 {poster ? (
                   // eslint-disable-next-line @next/next/no-img-element
                   <img
@@ -238,7 +223,7 @@ export function MuseApprovalDeck({
                     </span>
                   </div>
                   <div
-                    className={`mt-1 inline-flex items-center gap-1.5 text-xs ${
+                    className={`mt-1 flex min-w-0 max-w-full items-center gap-1.5 text-xs ${
                       isOk
                         ? "text-[var(--m2-accent-text)]"
                         : isError
@@ -259,7 +244,7 @@ export function MuseApprovalDeck({
                     ) : (
                       <XCircle size={12} className="shrink-0" aria-hidden="true" />
                     )}
-                    <span className="truncate">{statusText}</span>
+                    <span className="min-w-0 flex-1 truncate">{statusText}</span>
                   </div>
                 </div>
               </div>
@@ -285,8 +270,6 @@ export function MuseApprovalDeck({
         const poster = tmdbImageUrl(currentPending.input.posterPath ?? null, "w342");
         const reasonValue = editingReasonById[currentPending.approvalId] ?? currentPending.input.reason;
         const isEditingReason = Boolean(editingOpenById[currentPending.approvalId]);
-        const selectedDriveId =
-          driveById[currentPending.approvalId] ?? currentPending.input.storageId ?? defaultStorageId ?? "";
 
         return (
           <div
@@ -395,33 +378,6 @@ export function MuseApprovalDeck({
                   </div>
                 )}
 
-                {/* Inline target drive picker when user has multiple active cloud drives */}
-                {meta.canPickDrive && activeDrives.length > 1 ? (
-                  <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
-                    <span className="inline-flex shrink-0 items-center gap-1 text-[var(--m2-ink-3)]">
-                      <HardDrive size={12} aria-hidden="true" />
-                      存入网盘
-                    </span>
-                    <select
-                      aria-label="选择目标网盘"
-                      value={selectedDriveId}
-                      onChange={(e) =>
-                        setDriveById((prev) => ({
-                          ...prev,
-                          [currentPending.approvalId]: e.target.value,
-                        }))
-                      }
-                      className="h-7 min-w-0 max-w-full flex-1 rounded-[8px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] px-2 text-xs text-[var(--m2-ink)] focus:border-[var(--m2-rule-strong)] focus:outline-none sm:flex-initial"
-                    >
-                      <option value="">默认主网盘</option>
-                      {activeDrives.map((d) => (
-                        <option key={d.id} value={d.id}>
-                          {d.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                ) : null}
               </div>
             </div>
 

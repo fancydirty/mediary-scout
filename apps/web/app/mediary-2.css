@@ -262,12 +262,9 @@ body {
   min-width: 0;
 }
 
-body:has(.m2-shell-muse) {
-  height: 100dvh;
-  overflow: hidden;
-}
-
 .m2-shell-muse {
+  height: 100dvh;
+  max-height: 100dvh;
   overflow: hidden;
 }
 

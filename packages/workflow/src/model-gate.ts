@@ -625,9 +625,55 @@ function normalizeEndpointHeaders(headers: HeadersInit | undefined): Record<stri
   return out;
 }
 
+function endpointAbortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+async function readEndpointStreamBodyWithAbort(
+  body: ReadableStream,
+  signal: AbortSignal | undefined,
+): Promise<Uint8Array> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let onAbort: (() => void) | undefined;
+  try {
+    if (signal?.aborted) {
+      void reader.cancel(endpointAbortReason(signal)).catch(() => undefined);
+      throw endpointAbortReason(signal);
+    }
+    const abortPromise = signal
+      ? new Promise<never>((_, reject) => {
+          onAbort = () => {
+            void reader.cancel(endpointAbortReason(signal)).catch(() => undefined);
+            reject(endpointAbortReason(signal));
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        })
+      : null;
+    for (;;) {
+      const next = abortPromise ? await Promise.race([reader.read(), abortPromise]) : await reader.read();
+      if (next.done) break;
+      const chunk = next.value instanceof Uint8Array ? next.value : new TextEncoder().encode(String(next.value));
+      chunks.push(chunk);
+      total += chunk.byteLength;
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  } finally {
+    if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function serializeEndpointBodyAndHeaders(
   body: BodyInit | null | undefined,
   headers: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<{ body: string | Uint8Array | undefined; headers: Record<string, string> }> {
   if (body === null || body === undefined) return { body: undefined, headers };
   if (typeof body === "string") return { body, headers };
@@ -650,23 +696,7 @@ async function serializeEndpointBodyAndHeaders(
     return { body: new Uint8Array(await body.arrayBuffer()), headers };
   }
   if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream) {
-    const reader = body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const chunk = value instanceof Uint8Array ? value : new TextEncoder().encode(String(value));
-      chunks.push(chunk);
-      total += chunk.byteLength;
-    }
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (const c of chunks) {
-      merged.set(c, offset);
-      offset += c.byteLength;
-    }
-    return { body: merged, headers };
+    return { body: await readEndpointStreamBodyWithAbort(body, signal), headers };
   }
   if (typeof body === "object" && Symbol.asyncIterator in body) {
     const chunks: Uint8Array[] = [];
@@ -728,13 +758,18 @@ export function createGuardedEndpointFetch(options?: GuardedEndpointFetchOptions
     const baseHeaders = normalizeEndpointHeaders(
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     );
-    const { body, headers } = await serializeEndpointBodyAndHeaders(init?.body ?? (input instanceof Request ? input.body : undefined), baseHeaders);
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const { body, headers } = await serializeEndpointBodyAndHeaders(
+      init?.body ?? (input instanceof Request ? input.body : undefined),
+      baseHeaders,
+      signal,
+    );
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     const res = await fetchWithPinnedAddress(targetUrl, check.pinned, {
       method,
       headers,
       ...(body !== undefined ? { body } : {}),
-      ...((init?.signal ?? (input instanceof Request ? input.signal : undefined)) ? { signal: (init?.signal ?? (input instanceof Request ? input.signal : undefined))! } : {}),
+      ...(signal ? { signal } : {}),
       maxResponseBytes: options?.maxResponseBytes ?? 16 * 1024 * 1024,
       stream: true,
     });

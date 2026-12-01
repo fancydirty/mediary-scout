@@ -491,6 +491,7 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
         <Drawer
           open={open && !editingDoc && !memorySheetOpen && !prefsModalOpen}
           onOpenChange={onOpenChange}
+          noBodyStyles
         >
           <DrawerContent className="h-[82dvh] max-h-[82dvh] p-0">
             <DrawerTitle className="sr-only">影伴状态与档案</DrawerTitle>

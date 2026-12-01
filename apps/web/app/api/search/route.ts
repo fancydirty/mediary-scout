@@ -30,6 +30,7 @@ export interface DualSearchExternalItem {
   actionState: "can_request" | "already_tracked" | "active_workflow" | "can_reserve" | "reserved";
   actionLabel: string;
   actionDisabled: boolean;
+  inLibrary: boolean;
 }
 
 export interface DualSearchResponse {
@@ -106,7 +107,6 @@ export async function GET(request: NextRequest) {
   const external: DualSearchExternalItem[] =
     searchView.state === "ready"
       ? searchView.candidates
-          .filter((c) => !localKeys.has(`${c.mediaType}:${c.tmdbId}`))
           .slice(0, 8)
           .map((c) => ({
             id: c.id,
@@ -123,6 +123,7 @@ export async function GET(request: NextRequest) {
             actionState: c.action.state,
             actionLabel: c.action.label,
             actionDisabled: c.action.disabled,
+            inLibrary: localKeys.has(`${c.mediaType}:${c.tmdbId}`),
           }))
       : [];
 

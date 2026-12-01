@@ -3,6 +3,7 @@ import { TelegramMuseBot } from "@media-track/workflow";
 import { reloadChannel } from "../../../../lib/channel-supervisor";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { resolveSafeTelegramApiRoot, sameLlmOrigin } from "../../../../lib/llm-endpoint-guard";
+import { parseTelegramBotTokenInput } from "../../../../lib/telegram-token";
 import {
   CHANNEL_TG_ALLOW_FROM_KEY,
   CHANNEL_TG_API_ROOT_KEY,
@@ -78,7 +79,12 @@ export async function POST(request: NextRequest) {
   const action = body.action ?? "save";
 
   if (action === "save") {
-    const submittedToken = (body.token ?? "").trim();
+    const rawSubmittedToken = typeof body.token === "string" ? body.token.trim() : "";
+    const parsedToken = parseTelegramBotTokenInput(rawSubmittedToken);
+    if (parsedToken.error) {
+      return NextResponse.json({ error: parsedToken.error }, { status: 400 });
+    }
+    const submittedToken = parsedToken.token ?? "";
     const effectiveToken = submittedToken || current.token;
     if (!effectiveToken) {
       return NextResponse.json({ error: "请先填写从 @BotFather 获取的 Bot Token" }, { status: 400 });

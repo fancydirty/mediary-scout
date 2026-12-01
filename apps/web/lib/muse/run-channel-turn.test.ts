@@ -713,7 +713,7 @@ describe("Headless Muse channel turns (WeChat / Telegram parity & safety)", () =
             },
             body: JSON.stringify({
               action: "save",
-              token: "123456:ABCDEF",
+              token: "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789",
               apiRoot: badRoot,
             }),
           }),
@@ -733,7 +733,7 @@ describe("Headless Muse channel turns (WeChat / Telegram parity & safety)", () =
           },
           body: JSON.stringify({
             action: "save",
-            token: "123456:ABCDEF",
+            token: "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789",
             apiRoot: "https://tg-redirect.example.com",
           }),
         }),
