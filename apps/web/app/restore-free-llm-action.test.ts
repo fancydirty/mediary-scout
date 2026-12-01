@@ -133,6 +133,7 @@ describe("saveLlmConfigAction 清空地址保存即恢复默认", () => {
   let repo: InMemoryWorkflowRepository;
   let actions: typeof import("./actions");
   let runtime: typeof import("../lib/workflow-runtime");
+  let endpointGuard: typeof import("../lib/llm-endpoint-guard");
   const accountId = "acct_default";
 
   beforeEach(async () => {
@@ -149,11 +150,16 @@ describe("saveLlmConfigAction 清空地址保存即恢复默认", () => {
         getCurrentAccountId: async () => accountId,
       };
     });
+    endpointGuard = await import("../lib/llm-endpoint-guard");
+    endpointGuard.setLlmEndpointTestHooksForTests({
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
     actions = await import("./actions");
     runtime = await import("../lib/workflow-runtime");
   });
 
   afterEach(() => {
+    endpointGuard?.setLlmEndpointTestHooksForTests(null);
     vi.restoreAllMocks();
     clearModelCatalogCache();
   });

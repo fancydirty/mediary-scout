@@ -135,6 +135,23 @@ describe("notify channels", () => {
     expect(body).toMatchObject({ title: message.title, body: message.text, group: "media-track" });
   });
 
+  it("bark posts directly to a full custom http(s) URL without double-prefixing api.day.app", async () => {
+    const requests: RecordedRequest[] = [];
+    const httpsChannel = createBarkChannel({
+      key: "https://bark.example.com/mykey/",
+      fetchImpl: recordingFetch(requests),
+    });
+    await httpsChannel.send(message);
+    expect(requests[0]?.url).toBe("https://bark.example.com/mykey");
+
+    const lanChannel = createBarkChannel({
+      key: "http://192.168.1.5:8080/mykey///",
+      fetchImpl: recordingFetch(requests),
+    });
+    await lanChannel.send(message);
+    expect(requests[1]?.url).toBe("http://192.168.1.5:8080/mykey");
+  });
+
   it("serverchan posts title/desp with markdown preferred", async () => {
     const requests: RecordedRequest[] = [];
     const channel = createServerChanChannel({

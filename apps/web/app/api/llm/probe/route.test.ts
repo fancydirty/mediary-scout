@@ -422,4 +422,119 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
       else delete process.env.AGENT_MODEL_BASE_URL;
     }
   });
+
+  it("blocks LAN/loopback/plain-HTTP on /probe and /discover for multi-user non-owners while allowing owner Ollama (metadata still blocked for all)", async () => {
+    const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
+    try {
+      process.env.MEDIA_TRACK_MULTI_USER = "1";
+      // Non-owner account
+      await repo.createAccount({
+        id: ACCOUNT_ID,
+        username: "member",
+        passwordHash: "hash",
+        groupId: null,
+        isOwner: false,
+        createdAt: "2026-11-30T00:00:00.000Z",
+      });
+
+      const fetchSpy = vi.fn(async () => new Response("should not reach", { status: 200 }));
+      globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+      for (const blockedUrl of [
+        "http://127.0.0.1:11434/v1",
+        "http://192.168.1.5:8080/v1",
+        "https://192.168.1.5:8080/v1",
+        "https://169.254.169.254/v1",
+        "http://api.deepseek.com/v1",
+      ]) {
+        const probeRes = await probePost(
+          makeJsonReq("http://localhost:3000/api/llm/probe", {
+            baseURL: blockedUrl,
+            modelId: "deepseek-flash",
+          }),
+        );
+        expect(probeRes.status, `probe ${blockedUrl}`).toBe(400);
+
+        const discRes = await discoverPost(
+          makeJsonReq("http://localhost:3000/api/llm/discover", {
+            baseURL: blockedUrl,
+          }),
+        );
+        expect(discRes.status, `discover ${blockedUrl}`).toBe(400);
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Upgrade same account to owner: Ollama 127.0.0.1 is now allowed, cloud metadata still blocked!
+      await repo.createAccount({
+        id: ACCOUNT_ID,
+        username: "owner",
+        passwordHash: "hash",
+        groupId: null,
+        isOwner: true,
+        createdAt: "2026-11-30T00:00:00.000Z",
+      });
+
+      const imdsOwnerRes = await probePost(
+        makeJsonReq("http://localhost:3000/api/llm/probe", {
+          baseURL: "https://169.254.169.254/v1",
+          modelId: "deepseek-flash",
+        }),
+      );
+      expect(imdsOwnerRes.status).toBe(400);
+
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).startsWith("http://127.0.0.1:11434/v1/models")) {
+          return new Response(JSON.stringify({ data: [{ id: "qwen3.8-flash" }] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const ownerOllama = await discoverPost(
+        makeJsonReq("http://localhost:3000/api/llm/discover", {
+          baseURL: "http://127.0.0.1:11434/v1",
+        }),
+      );
+      expect(ownerOllama.status).toBe(200);
+    } finally {
+      if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
+      else delete process.env.MEDIA_TRACK_MULTI_USER;
+    }
+  });
+
+  it("routes /api/llm/discover via globalThis.fetch with redirect='error' when HTTPS_PROXY is set (no raw node:https bypass)", async () => {
+    const prevProxy = process.env.HTTPS_PROXY;
+    try {
+      process.env.HTTPS_PROXY = "http://127.0.0.1:7890";
+      // Override ONLY lookupImpl (leave fetchImpl unset so proxy path is exercised!)
+      setLlmEndpointTestHooksForTests({
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      });
+
+      let seenRedirect: RequestRedirect | undefined;
+      let fetchCalls = 0;
+      globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        fetchCalls += 1;
+        seenRedirect = init?.redirect;
+        return new Response(JSON.stringify({ data: [{ id: "deepseek-flash" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+
+      const res = await discoverPost(
+        makeJsonReq("http://localhost:3000/api/llm/discover", {
+          baseURL: "https://api.deepseek.com/v1",
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(fetchCalls).toBe(1);
+      expect(seenRedirect).toBe("error");
+    } finally {
+      if (prevProxy !== undefined) process.env.HTTPS_PROXY = prevProxy;
+      else delete process.env.HTTPS_PROXY;
+    }
+  });
 });

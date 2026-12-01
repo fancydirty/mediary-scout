@@ -88,13 +88,33 @@ describe("media server settings actions (owner-gated)", () => {
     expect(state.settings.get("acct_default:media_server_emby_api_key")).toBe("secret_token_1");
     expect(state.settings.get("acct_default:media_server_refresh_delay_sec")).toBe("15");
 
-    // Updating URL without retyping key keeps stored key
+    // Same-origin path update without retyping key keeps stored key
     const updateUrl = await saveMediaServerSettingsAction({
-      embyUrl: "http://192.168.100.2:8096/",
+      embyUrl: "http://192.168.100.1:8096/emby/",
     });
     expect(updateUrl).toEqual({ success: true });
-    expect(state.settings.get("acct_default:media_server_emby_url")).toBe("http://192.168.100.2:8096");
+    expect(state.settings.get("acct_default:media_server_emby_url")).toBe("http://192.168.100.1:8096/emby");
     expect(state.settings.get("acct_default:media_server_emby_api_key")).toBe("secret_token_1");
+
+    // Cross-origin host change without retyping key MUST be refused (prevents leaking stored key to another host)
+    const crossOriginSave = await saveMediaServerSettingsAction({
+      embyUrl: "http://192.168.100.2:8096/",
+    });
+    expect(crossOriginSave.success).toBe(false);
+    expect(crossOriginSave.message).toContain("Emby");
+    expect(state.settings.get("acct_default:media_server_emby_url")).toBe("http://192.168.100.1:8096/emby");
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const crossOriginTest = await testMediaServerRefreshAction({
+        embyUrl: "http://192.168.100.2:8096/",
+      });
+      expect(crossOriginTest.success).toBe(false);
+      expect(crossOriginTest.message).toContain("Emby");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
 
     // Clearing Emby wipes both URL and key
     const cleared = await clearMediaServerChannelAction("emby");

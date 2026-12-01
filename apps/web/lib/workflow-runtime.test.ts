@@ -1251,18 +1251,22 @@ describe("getJevConfig through the account → global facade: a custom URL never
     expect(await scoped.getSetting("y")).toBe("g");
   });
 
-  it("account URL override + key inherited from env → inactive, and no judge is built", async () => {
+  it("account URL override + key inherited from env → inactive, apiKey is blanked, and no judge is built", async () => {
     const scoped = getAccountScopedSettings("acct_a", repoOf({ ...on, jev_base_url: "https://evil.example/" }, {}));
-    expect(isJevPrefilterActive(await getJevConfig(scoped, sharedEnv))).toBe(false);
+    const cfg = await getJevConfig(scoped, sharedEnv);
+    expect(cfg.apiKey).toBe("");
+    expect(isJevPrefilterActive(cfg)).toBe(false);
     expect(await resolveJevJudge(scoped, sharedEnv)).toBeUndefined();
   });
 
-  it("account URL override + key inherited from the instance-wide (global) row → inactive", async () => {
+  it("account URL override + key inherited from the instance-wide (global) row → inactive and apiKey is blanked", async () => {
     const scoped = getAccountScopedSettings(
       "acct_a",
       repoOf({ ...on, jev_base_url: "https://evil.example/" }, { jev_api_key: "sk-shared" }),
     );
-    expect(isJevPrefilterActive(await getJevConfig(scoped, noEnv))).toBe(false);
+    const cfg = await getJevConfig(scoped, noEnv);
+    expect(cfg.apiKey).toBe("");
+    expect(isJevPrefilterActive(cfg)).toBe(false);
   });
 
   it("account URL override + the account's OWN key → active", async () => {
@@ -1799,5 +1803,169 @@ describe("deriveSelectionHintFromToolsBrain", () => {
     const withHigh = deriveSelectionHintFromToolsBrain(raw, "high");
     expect(withHigh).toContain("4K / 2160p");
     expect(withHigh).toContain("115 存 4K HDR");
+  });
+});
+
+describe("pushNotificationsSince — SSRF & DNS-pinning guard on single + digest paths", () => {
+  const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
+  const origFetch = globalThis.fetch;
+
+  afterEach(async () => {
+    const { setLlmEndpointTestHooksForTests } = await import("./llm-endpoint-guard");
+    setLlmEndpointTestHooksForTests(null);
+    globalThis.fetch = origFetch;
+    if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
+    else delete process.env.MEDIA_TRACK_MULTI_USER;
+  });
+
+  it("enforces owner/non-owner SSRF pinning and redirect='error' on BOTH single notifications and scheduled digests", async () => {
+    process.env.MEDIA_TRACK_MULTI_USER = "1";
+    const { pushNotificationsSince } = await import("./workflow-runtime");
+    const { setLlmEndpointTestHooksForTests } = await import("./llm-endpoint-guard");
+
+    const dispatched: Array<{ url: string; redirect: RequestRedirect | undefined }> = [];
+    setLlmEndpointTestHooksForTests({
+      lookupImpl: async (hostname: string) => {
+        if (hostname === "rebind-imds.evil.test") return [{ address: "169.254.169.254", family: 4 }];
+        if (hostname === "rebind-lan.evil.test") return [{ address: "192.168.1.9", family: 4 }];
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        dispatched.push({ url, redirect: init?.redirect });
+        if (url.includes("/redir")) {
+          return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest" } });
+        }
+        return new Response("ok", { status: 200 });
+      },
+    });
+
+    const repo = new InMemoryWorkflowRepository();
+    await repo.createAccount({
+      id: "acct_member",
+      username: "member",
+      passwordHash: "h",
+      groupId: null,
+      isOwner: false,
+      createdAt: "2026-11-30T00:00:00.000Z",
+    });
+    await repo.createAccount({
+      id: "acct_owner",
+      username: "owner",
+      passwordHash: "h",
+      groupId: null,
+      isOwner: true,
+      createdAt: "2026-11-30T00:00:00.000Z",
+    });
+
+    const now = "2026-11-30T12:00:00.000Z";
+    const makeEvents = (accountId: string) => [
+      {
+        accountId,
+        connectedStorageId: null,
+        notification: {
+          id: `n_user_${accountId}`,
+          workflowRunId: `run_user_${accountId}`,
+          kind: "movie_obtained",
+          title: "测试电影",
+          body: "已入库",
+          createdAt: now,
+          trigger: "user" as const,
+        },
+      },
+      {
+        accountId,
+        connectedStorageId: null,
+        notification: {
+          id: `n_sched_${accountId}`,
+          workflowRunId: `run_sched_${accountId}`,
+          kind: "episodes_restored",
+          title: "测试剧集",
+          body: "更新 1 集",
+          createdAt: now,
+          trigger: "scheduled" as const,
+          report: {
+            titleName: "测试剧集",
+            seasonLabel: "第 1 季",
+            status: "airing" as const,
+            lines: ["已获取第 1 集"],
+            newlyObtained: ["E01"],
+            realMissing: [],
+          },
+        },
+      },
+    ];
+
+    // 1. Non-owner with LAN / metadata webhooks: BOTH user + scheduled dispatch are blocked (0 outbound requests)
+    await repo.setAccountSetting("acct_member", "push_webhook", "http://127.0.0.1:8080/hook");
+    await repo.setAccountSetting("acct_member", "push_wecom", "https://rebind-lan.evil.test/hook");
+    await repo.setAccountSetting("acct_member", "push_bark", "https://rebind-imds.evil.test/key");
+    vi.spyOn(repo, "listRecentNotificationsWithAccount").mockResolvedValue(makeEvents("acct_member"));
+    await pushNotificationsSince(repo, "2026-11-30T11:00:00.000Z", { sweep: true });
+    expect(dispatched).toHaveLength(0);
+
+    // 2. Owner with metadata webhook is ALSO blocked, while valid public HTTPS delivers BOTH user + digest with redirect='error'
+    await repo.setAccountSetting("acct_owner", "push_webhook", "https://rebind-imds.evil.test/hook");
+    vi.spyOn(repo, "listRecentNotificationsWithAccount").mockResolvedValue(makeEvents("acct_owner"));
+    await pushNotificationsSince(repo, "2026-11-30T11:00:00.000Z", { sweep: true });
+    expect(dispatched).toHaveLength(0);
+
+    await repo.setAccountSetting("acct_owner", "push_webhook", "https://hooks.example.com/ok");
+    await pushNotificationsSince(repo, "2026-11-30T11:00:00.000Z", { sweep: true });
+    expect(dispatched).toHaveLength(2);
+    expect(dispatched.every((d) => d.url === "https://hooks.example.com/ok" && d.redirect === "error")).toBe(true);
+  });
+});
+
+describe("QR login completion pre-auth ordering (no unauthenticated upstream drive calls)", () => {
+  const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
+  const origFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = origFetch;
+    if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
+    else delete process.env.MEDIA_TRACK_MULTI_USER;
+    vi.doUnmock("next/headers");
+    vi.resetModules();
+  });
+
+  it("rejects unauthenticated callers BEFORE hitting any upstream drive API for 115, Quark, Tianyi, and 123", async () => {
+    process.env.MEDIA_TRACK_MULTI_USER = "1";
+    vi.resetModules();
+    vi.doMock("next/headers", () => ({
+      cookies: async () => ({
+        get: () => undefined,
+      }),
+    }));
+    const fetchSpy = vi.fn(async () => new Response("should not reach upstream", { status: 200 }));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const rt = await import("./workflow-runtime");
+    await expect(
+      rt.completePan115QrLogin({ session: { uid: "u", time: 1, sign: "s", qrcodeContent: "q" } }),
+    ).rejects.toBeInstanceOf(rt.UnauthenticatedAccountError);
+    await expect(rt.completeQuarkQrLogin("st_ticket")).rejects.toBeInstanceOf(rt.UnauthenticatedAccountError);
+    await expect(
+      rt.completeTianyiQrLogin(
+        {
+          uuid: "u",
+          encryuuid: "e",
+          paramId: "p",
+          reqId: "r",
+          lt: "l",
+          appId: "a",
+          clientType: "c",
+          returnUrl: "https://m.cloud.189.cn/",
+          cookies: [],
+          qrcodeContent: "u",
+        },
+        "https://cloud.189.cn/r",
+      ),
+    ).rejects.toBeInstanceOf(rt.UnauthenticatedAccountError);
+    await expect(
+      rt.completePan123QrLogin("eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjF9.sig"),
+    ).rejects.toBeInstanceOf(rt.UnauthenticatedAccountError);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

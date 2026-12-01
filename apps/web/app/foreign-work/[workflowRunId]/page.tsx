@@ -98,7 +98,7 @@ async function ForeignWorkSurface({
               <TriangleAlert size={20} aria-hidden />
             </div>
             <h1 className="m2-display m-0 mb-2 text-lg font-semibold text-[var(--m2-ink)]">
-              没有待处理的异作品文件
+              没有待确认的影片文件
             </h1>
             <p className="m-0 mb-6 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
               这条记录已处理完成，或没有发现需要人工确认的非目标影视文件。

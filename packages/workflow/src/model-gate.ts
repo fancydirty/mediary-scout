@@ -185,21 +185,31 @@ function isBlockedPrivateHostname(bareHost: string): boolean {
   return BLOCKED_PRIVATE_HOST_SUFFIXES.some((suffix) => bareHost.endsWith(suffix));
 }
 
+export function hasOutboundHttpProxyEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(
+    env.HTTPS_PROXY?.trim() ||
+      env.https_proxy?.trim() ||
+      env.HTTP_PROXY?.trim() ||
+      env.http_proxy?.trim() ||
+      env.ALL_PROXY?.trim() ||
+      env.all_proxy?.trim(),
+  );
+}
+
 /**
- * Resolve and validate an LLM/channel endpoint hostname via DNS before any server-side request,
- * returning a pinned IP address so TCP/TLS connects strictly to the validated IP (defeating DNS rebinding).
+ * Pure synchronous static URL validation shared by `resolveAndValidateEndpointUrl` and
+ * guarded fetch wrappers: checks protocol (`http(s)` / `https`-only), blocked metadata/reflector
+ * hostnames, private hostnames (when `blockPrivateAndLoopback` is set), and literal IPs.
  */
-export async function resolveAndValidateEndpointUrl(
+export function validateEndpointUrlStatic(
   rawUrl: string,
   options?: {
     requireHttps?: boolean;
     blockPrivateAndLoopback?: boolean;
-    lookupImpl?: LlmDnsLookup;
   },
-): Promise<
-  | { ok: true; url: string; parsed: URL; pinned: PinnedEndpointAddress }
-  | { ok: false; error: string; reason: "invalid_url" | "blocked_host" | "dns_failed" }
-> {
+):
+  | { ok: true; url: string; parsed: URL; bareHost: string; literalIp: PinnedEndpointAddress | null }
+  | { ok: false; error: string; reason: "invalid_url" | "blocked_host" } {
   const norm = normalizeLlmBaseUrl(rawUrl);
   if (!norm) {
     return { ok: false, error: "请先填写有效的接口地址（Base URL）", reason: "invalid_url" };
@@ -238,7 +248,34 @@ export async function resolveAndValidateEndpointUrl(
     if (options?.blockPrivateAndLoopback && isPrivateOrReservedIp(bareHost)) {
       return { ok: false, error: "出于安全保护，禁止访问本地或内网私有地址", reason: "blocked_host" };
     }
-    return { ok: true, url: norm, parsed, pinned: { address: bareHost, family: ipVer } };
+    return { ok: true, url: norm, parsed, bareHost, literalIp: { address: bareHost, family: ipVer } };
+  }
+
+  return { ok: true, url: norm, parsed, bareHost, literalIp: null };
+}
+
+/**
+ * Resolve and validate an LLM/channel endpoint hostname via DNS before any server-side request,
+ * returning a pinned IP address so TCP/TLS connects strictly to the validated IP (defeating DNS rebinding).
+ */
+export async function resolveAndValidateEndpointUrl(
+  rawUrl: string,
+  options?: {
+    requireHttps?: boolean;
+    blockPrivateAndLoopback?: boolean;
+    lookupImpl?: LlmDnsLookup;
+  },
+): Promise<
+  | { ok: true; url: string; parsed: URL; pinned: PinnedEndpointAddress }
+  | { ok: false; error: string; reason: "invalid_url" | "blocked_host" | "dns_failed" }
+> {
+  const staticCheck = validateEndpointUrlStatic(rawUrl, options);
+  if (!staticCheck.ok) {
+    return staticCheck;
+  }
+  const { url: norm, parsed, bareHost, literalIp } = staticCheck;
+  if (literalIp) {
+    return { ok: true, url: norm, parsed, pinned: literalIp };
   }
 
   let addresses: Array<{ address: string; family: number }>;
@@ -263,13 +300,7 @@ export async function resolveAndValidateEndpointUrl(
   // (and when `blockPrivateAndLoopback` is set, also reject loopback/RFC1918/ULA/CGNAT).
   // Permit 198.18.0.0/15 ONLY for non-blocked public FQDNs when MEDIARY_ALLOW_PROXY_FAKE_IP=1.
   const allowProxyFakeIp =
-    isProxyFakeIpAllowedForLlm() &&
-    bareHost.includes(".") &&
-    !bareHost.endsWith(".local") &&
-    !bareHost.endsWith(".localhost") &&
-    !bareHost.endsWith(".internal") &&
-    !bareHost.endsWith(".lan") &&
-    !bareHost.endsWith(".arpa");
+    isProxyFakeIpAllowedForLlm() && bareHost.includes(".") && !isBlockedPrivateHostname(bareHost);
   for (const entry of addresses) {
     if (!entry?.address || isBlockedLlmEndpointIp(entry.address, { allowProxyFakeIp })) {
       return { ok: false, error: "出于安全保护，目标域名解析到了云元数据或保留网段地址", reason: "blocked_host" };
@@ -306,6 +337,7 @@ export async function fetchWithPinnedAddress(
     body?: string | Uint8Array;
     signal?: AbortSignal;
     maxResponseBytes?: number;
+    stream?: boolean;
   },
 ): Promise<Response> {
   const url = new URL(targetUrl);
@@ -320,6 +352,7 @@ export async function fetchWithPinnedAddress(
 
   return new Promise<Response>((resolve, reject) => {
     let settled = false;
+    let activeRes: http.IncomingMessage | null = null;
     const finishError = (err: Error) => {
       if (settled) return;
       settled = true;
@@ -339,24 +372,141 @@ export async function fetchWithPinnedAddress(
       }
     };
 
+    const bareHostname = url.hostname.replace(/^\[|\]$/g, "");
     const reqOptions: https.RequestOptions = {
       protocol: url.protocol,
-      hostname: url.hostname.replace(/^\[|\]$/g, ""),
+      hostname: bareHostname,
       port: url.port ? Number(url.port) : isHttps ? 443 : 80,
       path: `${url.pathname}${url.search}`,
       method: init.method,
       headers: reqHeaders,
       agent: false,
       lookup: pinnedLookup as unknown as http.RequestOptions["lookup"],
-      ...(isHttps ? { servername: url.hostname.replace(/^\[|\]$/g, "") } : {}),
+      ...(isHttps && isIP(bareHostname) === 0 ? { servername: bareHostname } : {}),
+    };
+
+    const onAbort = () => {
+      const reason = init.signal?.reason;
+      const err =
+        reason instanceof Error
+          ? reason
+          : Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+      req.destroy(err);
+      activeRes?.destroy(err);
+      finishError(err);
     };
 
     const transport = isHttps ? https : http;
     const req = transport.request(reqOptions, (res) => {
+      activeRes = res;
       const status = res.statusCode ?? 0;
       if (status >= 300 && status < 400 && res.headers.location) {
         res.destroy();
         finishError(new TypeError("Redirect disallowed (redirect: error)"));
+        return;
+      }
+
+      const effectiveStatus = status || 502;
+      if (effectiveStatus < 200 || effectiveStatus > 599) {
+        res.destroy();
+        finishError(new Error(`Unsupported HTTP response status: ${effectiveStatus}`));
+        return;
+      }
+
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (v === undefined) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) headers.append(k, item);
+        } else {
+          headers.set(k, v);
+        }
+      }
+
+      const bodyless = effectiveStatus === 204 || effectiveStatus === 205 || effectiveStatus === 304;
+      if (bodyless) {
+        res.resume();
+        res.on("close", () => init.signal?.removeEventListener("abort", onAbort));
+        settled = true;
+        resolve(new Response(null, { status: effectiveStatus, headers }));
+        return;
+      }
+
+      const contentType = headers.get("content-type")?.toLowerCase() ?? "";
+      const shouldStream = init.stream === true || contentType.includes("text/event-stream");
+      if (shouldStream) {
+        let totalBytes = 0;
+        let ended = false;
+        let cancelled = false;
+        const bodyStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            res.on("data", (chunk: Buffer) => {
+              if (cancelled || ended) return;
+              totalBytes += chunk.byteLength;
+              if (totalBytes > maxBytes) {
+                const sizeErr = new Error("Response body exceeded size limit");
+                ended = true;
+                res.destroy(sizeErr);
+                try {
+                  controller.error(sizeErr);
+                } catch {
+                  // stream already closed/errored
+                }
+                return;
+              }
+              try {
+                controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+                if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+                  res.pause();
+                }
+              } catch {
+                // stream already closed/errored
+              }
+            });
+            res.on("end", () => {
+              init.signal?.removeEventListener("abort", onAbort);
+              if (cancelled || ended) return;
+              ended = true;
+              try {
+                controller.close();
+              } catch {
+                // stream already closed/errored
+              }
+            });
+            res.on("error", (err) => {
+              init.signal?.removeEventListener("abort", onAbort);
+              if (cancelled || ended) return;
+              ended = true;
+              try {
+                controller.error(err);
+              } catch {
+                // stream already closed/errored
+              }
+            });
+            res.on("close", () => {
+              init.signal?.removeEventListener("abort", onAbort);
+              if (cancelled || ended) return;
+              ended = true;
+              try {
+                controller.error(new Error("Response stream closed prematurely"));
+              } catch {
+                // stream already closed/errored
+              }
+            });
+          },
+          pull() {
+            if (!cancelled && !ended) {
+              res.resume();
+            }
+          },
+          cancel() {
+            cancelled = true;
+            init.signal?.removeEventListener("abort", onAbort);
+            res.destroy();
+          },
+        });
+        settled = true;
+        resolve(new Response(bodyStream, { status: effectiveStatus, headers }));
         return;
       }
 
@@ -372,25 +522,11 @@ export async function fetchWithPinnedAddress(
         chunks.push(chunk);
       });
       res.on("end", () => {
+        init.signal?.removeEventListener("abort", onAbort);
         if (settled) return;
-        const effectiveStatus = status || 502;
-        if (effectiveStatus < 200 || effectiveStatus > 599) {
-          finishError(new Error(`Unsupported HTTP response status: ${effectiveStatus}`));
-          return;
-        }
-        const bodyless = effectiveStatus === 204 || effectiveStatus === 205 || effectiveStatus === 304;
-        const buf = bodyless ? null : Buffer.concat(chunks);
+        const buf = Buffer.concat(chunks);
         let response: Response;
         try {
-          const headers = new Headers();
-          for (const [k, v] of Object.entries(res.headers)) {
-            if (v === undefined) continue;
-            if (Array.isArray(v)) {
-              for (const item of v) headers.append(k, item);
-            } else {
-              headers.set(k, v);
-            }
-          }
           response = new Response(buf, { status: effectiveStatus, headers });
         } catch (err) {
           finishError(err instanceof Error ? err : new Error(String(err)));
@@ -399,20 +535,16 @@ export async function fetchWithPinnedAddress(
         settled = true;
         resolve(response);
       });
-      res.on("error", (err) => finishError(err));
+      res.on("error", (err) => {
+        init.signal?.removeEventListener("abort", onAbort);
+        finishError(err);
+      });
     });
 
-    req.on("error", (err) => finishError(err));
-
-    const onAbort = () => {
-      const reason = init.signal?.reason;
-      const err =
-        reason instanceof Error
-          ? reason
-          : Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
-      req.destroy(err);
+    req.on("error", (err) => {
+      if (!activeRes) init.signal?.removeEventListener("abort", onAbort);
       finishError(err);
-    };
+    });
 
     if (init.signal) {
       if (init.signal.aborted) {
@@ -420,7 +552,11 @@ export async function fetchWithPinnedAddress(
         return;
       }
       init.signal.addEventListener("abort", onAbort, { once: true });
-      req.on("close", () => init.signal?.removeEventListener("abort", onAbort));
+      req.on("close", () => {
+        if (!activeRes) {
+          init.signal?.removeEventListener("abort", onAbort);
+        }
+      });
     }
 
     if (init.body !== undefined) {
@@ -432,6 +568,147 @@ export async function fetchWithPinnedAddress(
     }
     req.end();
   });
+}
+
+function normalizeEndpointHeaders(headers: HeadersInit | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) return out;
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(headers)) {
+    for (const [k, v] of headers) {
+      out[k] = v;
+    }
+    return out;
+  }
+  for (const [k, v] of Object.entries(headers)) {
+    if (v !== undefined) out[k] = String(v);
+  }
+  return out;
+}
+
+async function serializeEndpointBodyAndHeaders(
+  body: BodyInit | null | undefined,
+  headers: Record<string, string>,
+): Promise<{ body: string | Uint8Array | undefined; headers: Record<string, string> }> {
+  if (body === null || body === undefined) return { body: undefined, headers };
+  if (typeof body === "string") return { body, headers };
+  if (body instanceof Uint8Array) return { body, headers };
+  if (body instanceof ArrayBuffer) return { body: new Uint8Array(body), headers };
+  if (ArrayBuffer.isView(body)) {
+    return { body: new Uint8Array(body.buffer, body.byteOffset, body.byteLength), headers };
+  }
+  if (body instanceof URLSearchParams) return { body: body.toString(), headers };
+  if (typeof FormData !== "undefined" && body instanceof FormData) {
+    const req = new Request("http://localhost", { method: "POST", body });
+    const ct = req.headers.get("content-type");
+    const nextHeaders = { ...headers };
+    if (ct && !("content-type" in nextHeaders) && !("Content-Type" in nextHeaders)) {
+      nextHeaders["content-type"] = ct;
+    }
+    return { body: new Uint8Array(await req.arrayBuffer()), headers: nextHeaders };
+  }
+  if (typeof Blob !== "undefined" && body instanceof Blob) {
+    return { body: new Uint8Array(await body.arrayBuffer()), headers };
+  }
+  if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream) {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value instanceof Uint8Array ? value : new TextEncoder().encode(String(value));
+      chunks.push(chunk);
+      total += chunk.byteLength;
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return { body: merged, headers };
+  }
+  if (typeof body === "object" && Symbol.asyncIterator in body) {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for await (const part of body as AsyncIterable<unknown>) {
+      const chunk =
+        part instanceof Uint8Array
+          ? part
+          : typeof part === "string"
+            ? Buffer.from(part, "utf8")
+            : Buffer.from(String(part), "utf8");
+      chunks.push(chunk);
+      total += chunk.byteLength;
+    }
+    return { body: Buffer.concat(chunks, total), headers };
+  }
+  const req = new Request("http://localhost", { method: "POST", body });
+  return { body: new Uint8Array(await req.arrayBuffer()), headers };
+}
+
+export interface GuardedEndpointFetchOptions {
+  requireHttps?: boolean;
+  blockPrivateAndLoopback?: boolean;
+  lookupImpl?: LlmDnsLookup;
+  fetchImpl?: typeof fetch;
+  maxResponseBytes?: number;
+}
+
+/**
+ * Create a `fetch`-compatible transport that validates every target URL via DNS
+ * (`resolveAndValidateEndpointUrl`), blocks cloud metadata / link-local / reserved IPs
+ * (plus private/loopback + non-HTTPS when configured), refuses all 3xx redirects
+ * (`redirect: "error"`), and pins TCP/TLS directly to the validated IP when no outbound
+ * HTTP proxy environment variable is configured.
+ */
+export function createGuardedEndpointFetch(options?: GuardedEndpointFetchOptions): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const targetUrl =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const check = await resolveAndValidateEndpointUrl(targetUrl, {
+      ...(options?.requireHttps ? { requireHttps: true } : {}),
+      ...(options?.blockPrivateAndLoopback ? { blockPrivateAndLoopback: true } : {}),
+      ...(options?.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+    });
+    if (!check.ok) {
+      throw new TypeError(check.error);
+    }
+
+    const delegateFetch =
+      options?.fetchImpl ?? (hasOutboundHttpProxyEnv() ? globalThis.fetch : null);
+    if (delegateFetch) {
+      const res = await delegateFetch(input, { ...(init ?? {}), redirect: "error" });
+      if (res.status >= 300 && res.status < 400) {
+        throw new TypeError("Redirect disallowed (redirect: error)");
+      }
+      return res;
+    }
+
+    const baseHeaders = normalizeEndpointHeaders(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined),
+    );
+    const { body, headers } = await serializeEndpointBodyAndHeaders(init?.body, baseHeaders);
+    const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+    const res = await fetchWithPinnedAddress(targetUrl, check.pinned, {
+      method,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      ...(init?.signal ? { signal: init.signal } : {}),
+      maxResponseBytes: options?.maxResponseBytes ?? 16 * 1024 * 1024,
+      stream: true,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      throw new TypeError("Redirect disallowed (redirect: error)");
+    }
+    return res;
+  }) as typeof fetch;
 }
 
 function buildFallbackProviderModels(): Record<string, ModelCatalogItem[]> {
@@ -758,6 +1035,8 @@ export async function probeModelToolCapability(input: {
   fetchImpl?: typeof fetch;
   pinnedAddress?: PinnedEndpointAddress;
   lookupImpl?: LlmDnsLookup;
+  requireHttps?: boolean;
+  blockPrivateAndLoopback?: boolean;
 }): Promise<LiveToolProbeResult> {
   const startedAt = Date.now();
   const base = normalizeLlmBaseUrl(input.baseURL);
@@ -774,6 +1053,8 @@ export async function probeModelToolCapability(input: {
     let pinned = input.pinnedAddress;
     if (!pinned) {
       const resolved = await resolveAndValidateEndpointUrl(base, {
+        ...(input.requireHttps ? { requireHttps: true } : {}),
+        ...(input.blockPrivateAndLoopback ? { blockPrivateAndLoopback: true } : {}),
         ...(input.lookupImpl ? { lookupImpl: input.lookupImpl } : {}),
       });
       if (!resolved.ok) {
@@ -786,21 +1067,31 @@ export async function probeModelToolCapability(input: {
       }
       pinned = resolved.pinned;
     }
-    const pinnedTarget = pinned;
-    fetchImpl = (target, init) => {
-      const hdrs: Record<string, string> = {};
-      if (init?.headers) {
-        new Headers(init.headers).forEach((val, key) => {
-          hdrs[key] = val;
+    if (hasOutboundHttpProxyEnv()) {
+      fetchImpl = (async (target, init) => {
+        const res = await globalThis.fetch(target, { ...(init ?? {}), redirect: "error" });
+        if (res.status >= 300 && res.status < 400) {
+          throw new TypeError("Redirect disallowed (redirect: error)");
+        }
+        return res;
+      }) as typeof fetch;
+    } else {
+      const pinnedTarget = pinned;
+      fetchImpl = (target, init) => {
+        const hdrs: Record<string, string> = {};
+        if (init?.headers) {
+          new Headers(init.headers).forEach((val, key) => {
+            hdrs[key] = val;
+          });
+        }
+        return fetchWithPinnedAddress(String(target), pinnedTarget, {
+          method: init?.method === "GET" ? "GET" : "POST",
+          headers: hdrs,
+          ...(typeof init?.body === "string" ? { body: init.body } : {}),
+          ...(init?.signal ? { signal: init.signal } : {}),
         });
-      }
-      return fetchWithPinnedAddress(String(target), pinnedTarget, {
-        method: init?.method === "GET" ? "GET" : "POST",
-        headers: hdrs,
-        ...(typeof init?.body === "string" ? { body: init.body } : {}),
-        ...(init?.signal ? { signal: init.signal } : {}),
-      });
-    };
+      };
+    }
   }
   const protocol = input.protocol ?? (isAnthropicBaseUrl(base) ? "anthropic" : "openai-compatible");
 

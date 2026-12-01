@@ -69,6 +69,8 @@ vi.mock("../../../../lib/search-page", () => ({
 
 vi.mock("../../../../lib/workflow-runtime", () => ({
   ensureDemoSeeded: async () => undefined,
+  isMultiUserEnabled: () => false,
+  isAccountOwner: async () => true,
   getCurrentAccountId: async () => currentAccountId,
   getWorkflowRepository: () => repo,
   getAccountScopedSettings: () => repo,

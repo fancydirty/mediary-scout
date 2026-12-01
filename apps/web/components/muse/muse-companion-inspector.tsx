@@ -289,7 +289,7 @@ export function MuseCompanionInspector(props: MuseCompanionInspectorProps) {
                       </span>
                     </div>
                     <div className="truncate text-[11px] text-[var(--m2-ink-3)]">
-                      离线也可直接查看或调整画质与字幕倾向
+                      离线也可直接查看或调整选源要求与偏好语言
                     </div>
                   </div>
                 </div>
@@ -1253,6 +1253,7 @@ function SelectionPreferencesModal({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const [preferredLanguage, setPreferredLanguage] = useState<string>("中文");
   const [selectionPreference, setSelectionPreference] = useState<string>("");
   const [isCustomSelection, setIsCustomSelection] = useState<boolean>(false);
@@ -1298,10 +1299,10 @@ function SelectionPreferencesModal({
       }
     })();
     return () => ctrl.abort();
-  }, [open, isDemo]);
+  }, [open, isDemo, reloadTick]);
 
   const handleSave = async () => {
-    if (saving || loading) return;
+    if (saving || loading || loadError) return;
     const trimmed = selectionPreference.trim();
     if (trimmed.length > SELECTION_PREFERENCE_MAX_LENGTH) {
       onToast(`选源要求最多 ${SELECTION_PREFERENCE_MAX_LENGTH} 字`);
@@ -1348,7 +1349,7 @@ function SelectionPreferencesModal({
   };
 
   const handleReset = async () => {
-    if (saving || loading) return;
+    if (saving || loading || loadError) return;
     if (isDemo) {
       setPreferredLanguage("中文");
       setSelectionPreference("");
@@ -1423,8 +1424,18 @@ function SelectionPreferencesModal({
           ) : (
             <>
               {loadError ? (
-                <div className="rounded-[14px] border border-[var(--m2-warn)]/40 bg-[var(--m2-warn-soft)] px-4 py-3 text-xs text-[var(--m2-warn)]">
-                  {loadError}
+                <div className="flex items-center justify-between gap-3 rounded-[14px] border border-[var(--m2-warn)]/40 bg-[var(--m2-warn-soft)] px-4 py-3 text-xs text-[var(--m2-warn)]">
+                  <span>{loadError}</span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={loading}
+                    onClick={() => setReloadTick((n) => n + 1)}
+                    className="h-7 shrink-0 px-2.5 text-[11px]"
+                  >
+                    重试读取
+                  </Button>
                 </div>
               ) : null}
 
@@ -1442,9 +1453,9 @@ function SelectionPreferencesModal({
                         type="button"
                         role="radio"
                         aria-checked={active}
-                        disabled={saving}
+                        disabled={saving || Boolean(loadError)}
                         onClick={() => setPreferredLanguage(opt.value)}
-                        className={`cursor-pointer rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                        className={`cursor-pointer rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                           active
                             ? "border-[var(--m2-accent-ring)] bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
                             : "border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)]"
@@ -1478,9 +1489,9 @@ function SelectionPreferencesModal({
                         <button
                           key={preset.id}
                           type="button"
-                          disabled={saving}
+                          disabled={saving || Boolean(loadError)}
                           onClick={() => setSelectionPreference(preset.text)}
-                          className={`cursor-pointer rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          className={`cursor-pointer rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                             active
                               ? "bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
                               : "bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
@@ -1498,10 +1509,10 @@ function SelectionPreferencesModal({
                   onChange={(e) => setSelectionPreference(e.target.value)}
                   maxLength={SELECTION_PREFERENCE_MAX_LENGTH}
                   rows={6}
-                  disabled={saving}
+                  disabled={saving || Boolean(loadError)}
                   aria-label="选源要求"
                   placeholder="当前未设置额外选源限制，系统按「覆盖完整优先」自动选源；可点上方「默认推荐 / 4K 优先 / 省空间 1080p」一键填入，或自由编写后点击保存生效…"
-                  className="min-h-[140px] w-full resize-y rounded-[16px] border border-[var(--m2-rule)] bg-[var(--m2-paper)] p-3.5 text-[13px] leading-[1.65] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-rule-strong)] focus:outline-none"
+                  className="min-h-[140px] w-full resize-y rounded-[16px] border border-[var(--m2-rule)] bg-[var(--m2-paper)] p-3.5 text-[13px] leading-[1.65] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-rule-strong)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
                 />
                 <p className="m-0 text-[11px] leading-relaxed text-[var(--m2-ink-3)]">
                   仅在召回多版本时作为软优先级参考（覆盖完整永远优先，找不到理想画质会自动退取可播版本）。
@@ -1513,7 +1524,12 @@ function SelectionPreferencesModal({
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] text-xs">
           <div className="flex items-center gap-2.5">
-            <Button variant="ghost" size="sm" disabled={saving || loading} onClick={() => void handleReset()}>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={saving || loading || Boolean(loadError)}
+              onClick={() => void handleReset()}
+            >
               <RotateCcw size={12} aria-hidden="true" />
               清空自定义规则
             </Button>
@@ -1525,7 +1541,12 @@ function SelectionPreferencesModal({
             <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
               取消
             </Button>
-            <Button variant="primary" size="sm" disabled={saving || loading} onClick={() => void handleSave()}>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={saving || loading || Boolean(loadError)}
+              onClick={() => void handleSave()}
+            >
               {saving ? (
                 <Loader2 size={13} className="animate-spin" aria-hidden="true" />
               ) : (

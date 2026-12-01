@@ -1,6 +1,7 @@
 import {
   FREE_LLM_PRESET,
   fetchWithPinnedAddress,
+  hasOutboundHttpProxyEnv,
   isFreeLlmPreset,
   normalizeLlmBaseUrl,
   normalizeTelegramApiRoot,
@@ -12,6 +13,7 @@ import {
 
 export {
   fetchWithPinnedAddress,
+  hasOutboundHttpProxyEnv,
   resolveAndValidateEndpointUrl,
   type LlmDnsLookup,
   type PinnedEndpointAddress,
@@ -221,18 +223,68 @@ export async function fetchPinnedLlmEndpoint(
     }
     return res;
   }
+  if (hasOutboundHttpProxyEnv()) {
+    const proxyBody: BodyInit | undefined =
+      init.body === undefined
+        ? undefined
+        : typeof init.body === "string"
+          ? init.body
+          : Buffer.from(init.body);
+    const res = await fetch(targetUrl, {
+      method: init.method,
+      ...(init.headers ? { headers: init.headers } : {}),
+      ...(proxyBody !== undefined ? { body: proxyBody } : {}),
+      redirect: "error",
+      ...(init.signal ? { signal: init.signal } : {}),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      throw new TypeError("Redirect disallowed (redirect: error)");
+    }
+    return res;
+  }
   return fetchWithPinnedAddress(targetUrl, pinned, init);
 }
 
-export function hasOutboundHttpProxyEnv(env: NodeJS.ProcessEnv = process.env): boolean {
-  return Boolean(
-    env.HTTPS_PROXY?.trim() ||
-      env.https_proxy?.trim() ||
-      env.HTTP_PROXY?.trim() ||
-      env.http_proxy?.trim() ||
-      env.ALL_PROXY?.trim() ||
-      env.all_proxy?.trim(),
-  );
+/**
+ * Validate push notification channel inputs (Bark key or URL, WeCom webhook, generic webhook)
+ * with identical SSRF rules across Settings UI actions and Agent API config writes.
+ */
+export async function validatePushChannelInput(
+  key: "bark" | "serverchan" | "wecom" | "webhook",
+  rawValue: string,
+  options: { isOwner: boolean; strictDns: boolean },
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const value = rawValue.trim();
+  if (!value) return { ok: true };
+
+  if (key === "bark") {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+      const check = await resolveAndValidateLlmEndpoint(value, {
+        requireHttps: !options.isOwner,
+        blockPrivateAndLoopback: !options.isOwner,
+      });
+      if (!check.ok && (options.strictDns || check.reason !== "dns_failed")) {
+        return { ok: false, message: `Bark 地址无效：${check.error}` };
+      }
+      return { ok: true };
+    }
+    if (/\s|\.\.|@|[?#\\]/.test(value)) {
+      return { ok: false, message: "Bark Key 格式无效，请仅粘贴 Key 或完整的 https:// 地址。" };
+    }
+    return { ok: true };
+  }
+
+  if (key === "wecom" || key === "webhook") {
+    const label = key === "wecom" ? "企业微信 Webhook" : "通用 Webhook";
+    const check = await resolveAndValidateLlmEndpoint(value, {
+      requireHttps: !options.isOwner,
+      blockPrivateAndLoopback: !options.isOwner,
+    });
+    if (!check.ok && (options.strictDns || check.reason !== "dns_failed")) {
+      return { ok: false, message: `${label} 地址无效：${check.error}` };
+    }
+  }
+  return { ok: true };
 }
 
 function normalizeRequestHeaders(headers: HeadersInit | undefined): Record<string, string> {

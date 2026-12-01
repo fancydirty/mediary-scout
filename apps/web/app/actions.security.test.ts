@@ -69,7 +69,11 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
       const actual = await vi.importActual<typeof import("@media-track/workflow")>(
         "@media-track/workflow",
       );
-      return { ...actual, sendPushNotifications: sendPushMock };
+      return {
+        ...actual,
+        sendPushNotifications: sendPushMock,
+        fetchDistilledModelCatalog: vi.fn(async () => actual.BUILTIN_FALLBACK_CATALOG),
+      };
     });
 
     rt = await import("../lib/workflow-runtime");
@@ -243,6 +247,77 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
         actions.untrackTitleAction({ tmdbId: 123, storageId: undefined, mediaKind: "movie" }),
       ).rejects.toBeInstanceOf(rt.UnauthenticatedAccountError);
       expect(untrackTrackedTitleSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("saveLlmConfigAction multi-user non-owner LAN/HTTP SSRF blocking", () => {
+    it("blocks localhost/LAN/plain-HTTP/DNS-rebind URLs for non-owners while allowing owner Ollama (metadata blocked for all)", async () => {
+      // Owner cannot save cloud metadata URLs
+      const ownerImds = await actions.saveLlmConfigAction({
+        baseURL: "https://169.254.169.254/v1",
+        modelId: "deepseek-flash",
+        apiKey: "",
+      });
+      expect(ownerImds.success).toBe(false);
+
+      // Owner CAN save local Ollama
+      const ownerOllama = await actions.saveLlmConfigAction({
+        baseURL: "http://127.0.0.1:11434/v1",
+        modelId: "qwen3.8-flash",
+        apiKey: "",
+      });
+      expect(ownerOllama.success).toBe(true);
+      expect(await repo.getAccountSetting("acct_owner", rt.LLM_BASE_URL_SETTING_KEY)).toBe(
+        "http://127.0.0.1:11434/v1",
+      );
+
+      // Non-owner CANNOT save loopback, RFC1918 LAN, DNS-rebound LAN, metadata, or plain HTTP endpoints
+      currentAccountId = "acct_member";
+      currentIsOwner = false;
+      for (const badUrl of [
+        "http://127.0.0.1:11434/v1",
+        "http://192.168.1.5:8080/v1",
+        "https://192.168.1.5:8080/v1",
+        "https://rebind-lan.evil.test/v1",
+        "https://169.254.169.254/v1",
+        "http://api.deepseek.com/v1",
+      ]) {
+        const res = await actions.saveLlmConfigAction({
+          baseURL: badUrl,
+          modelId: "deepseek-flash",
+          apiKey: "sk-member",
+        });
+        expect(res.success, badUrl).toBe(false);
+      }
+      expect(await repo.getAccountSetting("acct_member", rt.LLM_BASE_URL_SETTING_KEY)).toBeNull();
+
+      // Non-owner CAN save a valid public HTTPS endpoint
+      const memberOk = await actions.saveLlmConfigAction({
+        baseURL: "https://api.deepseek.com/v1",
+        modelId: "deepseek-flash",
+        apiKey: "sk-member-ok",
+      });
+      expect(memberOk.success).toBe(true);
+      expect(await repo.getAccountSetting("acct_member", rt.LLM_BASE_URL_SETTING_KEY)).toBe(
+        "https://api.deepseek.com/v1",
+      );
+    });
+  });
+
+  describe("saveQualityPreferenceAction clears stale selection_preference", () => {
+    it("clears selection_preference so switching quality mode in Spaces takes effect immediately", async () => {
+      await repo.setAccountSetting("acct_owner", rt.SELECTION_PREFERENCE_SETTING_KEY, "只收 1080p 轻量版");
+
+      const highRes = await actions.saveQualityPreferenceAction("high");
+      expect(highRes.success).toBe(true);
+      expect(await repo.getAccountSetting("acct_owner", rt.QUALITY_PREFERENCE_SETTING_KEY)).toBe("high");
+      expect(await repo.getAccountSetting("acct_owner", rt.SELECTION_PREFERENCE_SETTING_KEY)).toBe("");
+
+      await repo.setAccountSetting("acct_owner", rt.SELECTION_PREFERENCE_SETTING_KEY, "仅收杜比视界");
+      const anyRes = await actions.saveQualityPreferenceAction("any");
+      expect(anyRes.success).toBe(true);
+      expect(await repo.getAccountSetting("acct_owner", rt.QUALITY_PREFERENCE_SETTING_KEY)).toBe("");
+      expect(await repo.getAccountSetting("acct_owner", rt.SELECTION_PREFERENCE_SETTING_KEY)).toBe("");
     });
   });
 });

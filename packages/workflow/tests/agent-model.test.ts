@@ -490,3 +490,126 @@ describe("agent-model — HTTP 200 error-envelope normalization (Kilo/OpenRouter
   });
 });
 
+describe("agent-model — runtime SSRF & redirect protection (OpenAI-compatible + Anthropic)", () => {
+  it("rejects DNS resolution to 169.254.169.254 on BOTH OpenAI-compatible and Anthropic branches without hitting upstream", async () => {
+    const { generateText } = await import("ai");
+    let fetchCalls = 0;
+    const mockFetch: typeof fetch = async () => {
+      fetchCalls += 1;
+      return new Response("should not reach", { status: 200 });
+    };
+
+    const openaiModel = createAgentModel({
+      baseURL: "https://rebind-imds.example.com/v1",
+      modelId: "deepseek-flash",
+      apiKey: "sk-test",
+      fetchImpl: mockFetch,
+      ssrfPolicy: {
+        lookupImpl: async () => [{ address: "169.254.169.254", family: 4 }],
+      },
+    });
+    await expect(generateText({ model: openaiModel, maxRetries: 0, prompt: "hi" })).rejects.toThrow();
+
+    const anthropicModel = createAgentModel({
+      baseURL: "https://api.anthropic.com/v1",
+      modelId: "claude-sonnet-5-5",
+      apiKey: "sk-ant-test",
+      fetchImpl: mockFetch,
+      ssrfPolicy: {
+        lookupImpl: async () => [{ address: "169.254.169.254", family: 4 }],
+      },
+    });
+    await expect(generateText({ model: anthropicModel, maxRetries: 0, prompt: "hi" })).rejects.toThrow();
+    expect(fetchCalls).toBe(0);
+  });
+
+  it("enforces redirect: 'error' and rejects 302 responses on both OpenAI-compatible and Anthropic branches", async () => {
+    const { generateText } = await import("ai");
+    const seenRedirects: Array<RequestRedirect | undefined> = [];
+    const redirectingFetch: typeof fetch = async (_input, init) => {
+      seenRedirects.push(init?.redirect);
+      return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data" } });
+    };
+
+    const openaiModel = createAgentModel({
+      baseURL: "https://api.deepseek.com/v1",
+      modelId: "deepseek-flash",
+      apiKey: "sk-test",
+      fetchImpl: redirectingFetch,
+      ssrfPolicy: {
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      },
+    });
+    await expect(generateText({ model: openaiModel, maxRetries: 0, prompt: "hi" })).rejects.toThrow(
+      /Redirect disallowed/i,
+    );
+
+    const anthropicModel = createAgentModel({
+      baseURL: "https://api.anthropic.com/v1",
+      modelId: "claude-sonnet-5-5",
+      apiKey: "sk-ant-test",
+      fetchImpl: redirectingFetch,
+      ssrfPolicy: {
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      },
+    });
+    await expect(generateText({ model: anthropicModel, maxRetries: 0, prompt: "hi" })).rejects.toThrow(
+      /Redirect disallowed/i,
+    );
+    expect(seenRedirects).toEqual(["error", "error"]);
+  });
+
+  it("blocks loopback, RFC1918 LAN, and non-HTTPS targets when ssrfPolicy.blockPrivateAndLoopback + requireHttps are set", async () => {
+    const { generateText } = await import("ai");
+    let fetchCalls = 0;
+    const mockFetch: typeof fetch = async () => {
+      fetchCalls += 1;
+      return new Response(
+        JSON.stringify({
+          id: "chatcmpl-ok",
+          model: "deepseek-flash",
+          choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    for (const [baseURL, ip] of [
+      ["http://127.0.0.1:11434/v1", "127.0.0.1"],
+      ["https://192.168.1.5:8080/v1", "192.168.1.5"],
+      ["https://rebind-lan.example.com/v1", "192.168.1.5"],
+      ["http://api.deepseek.com/v1", "93.184.216.34"],
+    ] as const) {
+      const m = createAgentModel({
+        baseURL,
+        modelId: "deepseek-flash",
+        fetchImpl: mockFetch,
+        ssrfPolicy: {
+          requireHttps: true,
+          blockPrivateAndLoopback: true,
+          lookupImpl: async () => [{ address: ip, family: 4 }],
+        },
+      });
+      await expect(generateText({ model: m, maxRetries: 0, prompt: "hi" }), baseURL).rejects.toThrow();
+    }
+    expect(fetchCalls).toBe(0);
+
+    // Public HTTPS endpoint passes
+    const publicModel = createAgentModel({
+      baseURL: "https://api.deepseek.com/v1",
+      modelId: "deepseek-flash",
+      apiKey: "sk-test",
+      fetchImpl: mockFetch,
+      ssrfPolicy: {
+        requireHttps: true,
+        blockPrivateAndLoopback: true,
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      },
+    });
+    const ok = await generateText({ model: publicModel, maxRetries: 0, prompt: "hi" });
+    expect(ok.text).toBe("ok");
+    expect(fetchCalls).toBe(1);
+  });
+});
+

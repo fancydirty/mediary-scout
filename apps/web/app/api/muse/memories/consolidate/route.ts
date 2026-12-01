@@ -13,6 +13,8 @@ import {
   getAccountScopedSettings,
   getCurrentAccountId,
   getWorkflowRepository,
+  isAccountOwner,
+  isMultiUserEnabled,
   resolveAgentModelConfig,
 } from "../../../../../lib/workflow-runtime";
 
@@ -26,14 +28,28 @@ const BodySchema = z.discriminatedUnion("mode", [
 
 async function resolveOptionalModel(accountId: string): Promise<LanguageModel | null> {
   try {
-    const settings = getAccountScopedSettings(accountId);
+    const repo = getWorkflowRepository();
+    const settings = getAccountScopedSettings(accountId, repo);
     const llmCfg = await resolveAgentModelConfig(settings);
     if (llmConfigError(llmCfg)) return null;
+    const multiUser =
+      typeof isMultiUserEnabled === "function"
+        ? isMultiUserEnabled()
+        : process.env.MEDIA_TRACK_MULTI_USER === "1";
+    const isOwner = !multiUser
+      ? true
+      : typeof isAccountOwner === "function"
+        ? await isAccountOwner(accountId, repo)
+        : Boolean((await repo.getAccountById?.(accountId))?.isOwner);
     return createAgentModel({
       ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
       ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
       ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
       providerName: "mediary-muse-memory",
+      ssrfPolicy: {
+        blockPrivateAndLoopback: !isOwner,
+        requireHttps: !isOwner,
+      },
     });
   } catch {
     return null;

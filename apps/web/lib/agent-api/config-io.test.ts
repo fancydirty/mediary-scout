@@ -1,8 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BUILTIN_FALLBACK_CATALOG, FREE_LLM_PRESET } from "@media-track/workflow";
+import { setLlmEndpointTestHooksForTests } from "../llm-endpoint-guard";
 
 const accountSettings = new Map<string, string>();
 const globalSettings = new Map<string, string>();
+const accounts = new Map<string, { id: string; isOwner: boolean }>();
 let disableBatchWrites = false;
 let failOnSettingKey: string | null = null;
 const writeOrder: Array<{ key: string; value: string }> = [];
@@ -21,6 +23,7 @@ vi.mock("../workflow-runtime", async () => {
     ...actual,
     getWorkflowRepository: () => {
       const baseRepo = {
+        getAccountById: async (accountId: string) => accounts.get(accountId) ?? null,
         getAccountSetting: async (accountId: string, key: string) =>
           accountSettings.get(`${accountId}::${key}`) ?? null,
         setAccountSetting: async (accountId: string, key: string, value: string) => {
@@ -97,9 +100,21 @@ describe("writeAgentConfig LLM security guards", () => {
   beforeEach(() => {
     accountSettings.clear();
     globalSettings.clear();
+    accounts.clear();
     disableBatchWrites = false;
     failOnSettingKey = null;
     writeOrder.length = 0;
+    setLlmEndpointTestHooksForTests({
+      lookupImpl: async (host: string) => {
+        if (host === "rebind-imds.evil.test") return [{ address: "169.254.169.254", family: 4 }];
+        if (host === "rebind-lan.evil.test") return [{ address: "192.168.1.5", family: 4 }];
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+    });
+  });
+
+  afterEach(() => {
+    setLlmEndpointTestHooksForTests(null);
   });
 
   it("rejects cloud metadata / SSRF baseURLs before mutating any setting", async () => {
@@ -252,5 +267,86 @@ describe("writeAgentConfig LLM security guards", () => {
     expect(writeOrder[0]).toEqual({ key: LLM_API_KEY_SETTING_KEY, value: "" });
     expect(writeOrder[1]).toEqual({ key: LLM_BASE_URL_SETTING_KEY, value: "https://api.openai.com/v1" });
     expect(accountSettings.get(`${acct}::${LLM_API_KEY_SETTING_KEY}`)).toBe("");
+  });
+
+  it("blocks LAN/loopback/plain-HTTP LLM baseURLs for multi-user non-owners while allowing owner Ollama", async () => {
+    const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
+    try {
+      process.env.MEDIA_TRACK_MULTI_USER = "1";
+      accounts.set("acct_member", { id: "acct_member", isOwner: false });
+      accounts.set("acct_owner", { id: "acct_owner", isOwner: true });
+
+      for (const badUrl of [
+        "http://127.0.0.1:11434/v1",
+        "http://192.168.1.5:8080/v1",
+        "https://192.168.1.5:8080/v1",
+        "https://rebind-lan.evil.test/v1",
+        "http://api.deepseek.com/v1",
+      ]) {
+        const res = await writeAgentConfig("acct_member", {
+          llm: { baseURL: badUrl, modelId: "deepseek-flash" },
+        });
+        expect(res.ok, badUrl).toBe(false);
+        if (!res.ok) expect(res.field).toBe("llm.baseURL");
+      }
+      expect(accountSettings.size).toBe(0);
+
+      // Owner can still configure local Ollama
+      const ownerOk = await writeAgentConfig("acct_owner", {
+        llm: { baseURL: "http://127.0.0.1:11434/v1", modelId: "qwen3.8-flash" },
+      });
+      expect(ownerOk.ok).toBe(true);
+    } finally {
+      if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
+      else delete process.env.MEDIA_TRACK_MULTI_USER;
+    }
+  });
+
+  it("validates push_webhook, push_wecom, and URL-form push_bark against SSRF before writing any push key", async () => {
+    const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
+    try {
+      process.env.MEDIA_TRACK_MULTI_USER = "1";
+      accounts.set("acct_member", { id: "acct_member", isOwner: false });
+      accounts.set("acct_owner", { id: "acct_owner", isOwner: true });
+
+      // Cloud metadata blocked for everyone (even owner), with zero partial writes when paired with valid bark key
+      for (const badPush of [
+        { webhook: "http://169.254.169.254/hook", bark: "valid_device_key" },
+        { wecom: "https://rebind-imds.evil.test/hook", bark: "valid_device_key" },
+        { bark: "http://169.254.169.254/mykey" },
+      ]) {
+        const res = await writeAgentConfig("acct_owner", { push: badPush });
+        expect(res.ok).toBe(false);
+      }
+      expect(accountSettings.size).toBe(0);
+
+      // Non-owner blocked from LAN/loopback/plain-HTTP webhook, wecom, and URL-form bark
+      for (const badMemberPush of [
+        { webhook: "http://127.0.0.1:8080/hook" },
+        { wecom: "https://192.168.1.5/hook" },
+        { bark: "http://192.168.1.5:8080/mykey" },
+        { webhook: "https://rebind-lan.evil.test/hook" },
+        { webhook: "http://public.example.com/hook" },
+      ]) {
+        const res = await writeAgentConfig("acct_member", { push: badMemberPush });
+        expect(res.ok).toBe(false);
+      }
+      expect(accountSettings.size).toBe(0);
+
+      // Valid non-owner HTTPS push URL + Bark device key succeeds
+      const okMember = await writeAgentConfig("acct_member", {
+        push: {
+          bark: "my_bark_key",
+          webhook: "https://hooks.example.com/notify",
+          wecom: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+        },
+      });
+      expect(okMember.ok).toBe(true);
+      expect(accountSettings.get("acct_member::push_bark")).toBe("my_bark_key");
+      expect(accountSettings.get("acct_member::push_webhook")).toBe("https://hooks.example.com/notify");
+    } finally {
+      if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
+      else delete process.env.MEDIA_TRACK_MULTI_USER;
+    }
   });
 });

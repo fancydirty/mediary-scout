@@ -5,6 +5,8 @@ import {
 import {
   getWorkflowRepository,
   getAccountScopedSettings,
+  isAccountOwner,
+  isMultiUserEnabled,
   getLlmConfig,
   getQualityPreference,
   getSelectionPreference,
@@ -209,7 +211,8 @@ export async function writeAgentConfig(
       normalizeLlmBaseUrl,
       sanitizeLlmApiKey,
     } = await import("@media-track/workflow");
-    const { sameLlmOrigin, validateLlmEndpointUrl } = await import("../llm-endpoint-guard");
+    const { resolveAndValidateLlmEndpoint, sameLlmOrigin } = await import("../llm-endpoint-guard");
+    const isOwner = !isMultiUserEnabled() ? true : await isAccountOwner(accountId, repository);
 
     const [prevRawBaseUrl, prevRawModelId] = await Promise.all([
       repository.getAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY),
@@ -222,11 +225,14 @@ export async function writeAgentConfig(
     if (input.llm.baseURL !== undefined) {
       const normalized = normalizeLlmBaseUrl(input.llm.baseURL);
       if (normalized) {
-        const checked = validateLlmEndpointUrl(normalized);
-        if (!checked.ok) {
+        const checked = await resolveAndValidateLlmEndpoint(normalized, {
+          blockPrivateAndLoopback: !isOwner,
+          requireHttps: !isOwner,
+        });
+        if (!checked.ok && checked.reason !== "dns_failed") {
           return { ok: false, field: "llm.baseURL", message: checked.error };
         }
-        nextBaseURL = checked.url;
+        nextBaseURL = checked.ok ? checked.url : normalized;
       } else {
         nextBaseURL = "";
       }
@@ -389,12 +395,25 @@ export async function writeAgentConfig(
   }
 
   if (input.push) {
+    const { validatePushChannelInput } = await import("../llm-endpoint-guard");
+    const isOwner = !isMultiUserEnabled() ? true : await isAccountOwner(accountId, repository);
+    const validatedPush: Array<{ key: PushChannelKey; value: string }> = [];
     for (const key of PUSH_CHANNEL_KEYS) {
       const value = input.push[key];
       if (value !== undefined) {
-        await setAccount(`push_${key}`, value.trim());
-        updated.push(`push.${key}`);
+        const trimmed = value.trim();
+        if (trimmed) {
+          const check = await validatePushChannelInput(key, trimmed, { isOwner, strictDns: false });
+          if (!check.ok) {
+            return { ok: false, field: `push.${key}`, message: check.message };
+          }
+        }
+        validatedPush.push({ key, value: trimmed });
       }
+    }
+    for (const item of validatedPush) {
+      await setAccount(`push_${item.key}`, item.value);
+      updated.push(`push.${item.key}`);
     }
   }
 

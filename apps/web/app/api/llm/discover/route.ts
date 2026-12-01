@@ -12,9 +12,11 @@ import {
   resolveSafeProbeApiKey,
 } from "../../../../lib/llm-endpoint-guard";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
+import { resolveCurrentIsOwner } from "../../../../lib/settings-attention-server";
 import {
   getAccountScopedSettings,
   getCurrentAccountId,
+  isMultiUserEnabled,
   resolveAgentModelConfig,
 } from "../../../../lib/workflow-runtime";
 
@@ -51,7 +53,11 @@ export async function POST(request: NextRequest) {
   const settings = getAccountScopedSettings(accountId);
   const resolved = await resolveAgentModelConfig(settings);
   const rawBaseURL = body.baseURL?.trim() || resolved.baseURL || "";
-  const urlCheck = await resolveAndValidateLlmEndpoint(rawBaseURL);
+  const isOwner = !isMultiUserEnabled() || (await resolveCurrentIsOwner());
+  const urlCheck = await resolveAndValidateLlmEndpoint(rawBaseURL, {
+    blockPrivateAndLoopback: !isOwner,
+    requireHttps: !isOwner,
+  });
   if (!urlCheck.ok) {
     return NextResponse.json({ error: urlCheck.error }, { status: 400 });
   }

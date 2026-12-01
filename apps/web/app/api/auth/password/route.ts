@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../../lib/demo-mode";
+import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
   isMultiUserEnabled,
   hasLoginPassword,
@@ -26,6 +27,13 @@ import {
  * → `hasLoginPassword()`（login/page.tsx 用的就是它）。
  */
 export async function POST(request: NextRequest) {
+  if (!isSameOriginMutation(request)) {
+    return NextResponse.json({ error: "跨站写入请求已被拦截" }, { status: 403 });
+  }
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("application/json")) {
+    return NextResponse.json({ error: "请求必须使用 JSON 格式" }, { status: 415 });
+  }
   if (isDemoMode()) {
     return NextResponse.json({ error: "演示站只读" }, { status: 403 });
   }

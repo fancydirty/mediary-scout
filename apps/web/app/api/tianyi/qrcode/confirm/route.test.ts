@@ -1,5 +1,8 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { StorageOwnedByOtherAccountError } from "../../../../../lib/workflow-runtime";
+import {
+  StorageOwnedByOtherAccountError,
+  UnauthenticatedAccountError,
+} from "../../../../../lib/workflow-runtime";
 
 vi.mock("../../../../../lib/demo-mode", () => ({ isDemoMode: () => false }));
 vi.mock("../../../../../lib/workflow-runtime", async () => {
@@ -9,6 +12,7 @@ vi.mock("../../../../../lib/workflow-runtime", async () => {
   return {
     ...actual,
     StorageOwnedByOtherAccountError: actual.StorageOwnedByOtherAccountError,
+    UnauthenticatedAccountError: actual.UnauthenticatedAccountError,
     completeTianyiQrLogin: vi.fn(),
   };
 });
@@ -30,11 +34,16 @@ const fakeSession = {
   qrcodeContent: "uuid-1",
 };
 
-function req(body: unknown) {
+function req(body: unknown, headers: Record<string, string> = {}) {
   return new NextRequest("http://localhost/api/tianyi/qrcode/confirm", {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
+    headers: {
+      "content-type": "application/json",
+      origin: "http://localhost",
+      host: "localhost",
+      ...headers,
+    },
+    body: typeof body === "string" ? body : JSON.stringify(body),
   });
 }
 
@@ -97,14 +106,26 @@ describe("POST /api/tianyi/qrcode/confirm — error mapping", () => {
   });
 
   it("returns 400 (not 502) when the request body is invalid JSON", async () => {
-    const r = new NextRequest("http://localhost/api/tianyi/qrcode/confirm", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: "{not json",
-    });
-    const res = await POST(r);
+    const res = await POST(req("{not json"));
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body.ok).toBe(false);
+  });
+
+  it("blocks cross-origin CSRF (403), text/plain (415), and maps UnauthenticatedAccountError to 401", async () => {
+    const valid = { session: fakeSession, redirectUrl: "https://cloud.189.cn/r?x=1" };
+    const csrf = await POST(req(valid, { origin: "https://evil.example" }));
+    expect(csrf.status).toBe(403);
+    expect(completeTianyiQrLogin).not.toHaveBeenCalled();
+
+    const wrongCt = await POST(req(valid, { "content-type": "text/plain" }));
+    expect(wrongCt.status).toBe(415);
+    expect(completeTianyiQrLogin).not.toHaveBeenCalled();
+
+    (completeTianyiQrLogin as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new UnauthenticatedAccountError(),
+    );
+    const unauth = await POST(req(valid));
+    expect(unauth.status).toBe(401);
   });
 });

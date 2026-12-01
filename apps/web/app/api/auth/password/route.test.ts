@@ -27,8 +27,13 @@ const TUNNEL = { "cf-ray": "8f3-abc", "cf-connecting-ip": "203.0.113.7" };
 function post(headers: Record<string, string> = {}, body: unknown = { password: "correct horse" }): NextRequest {
   return new NextRequest("http://localhost:3000/api/auth/password", {
     method: "POST",
-    headers: { "content-type": "application/json", ...headers },
-    body: JSON.stringify(body),
+    headers: {
+      "content-type": "application/json",
+      origin: "http://localhost:3000",
+      host: "localhost:3000",
+      ...headers,
+    },
+    body: typeof body === "string" ? body : JSON.stringify(body),
   });
 }
 
@@ -79,6 +84,18 @@ describe("POST /api/auth/password", () => {
     vi.mocked(runtime.hasLoginPassword).mockResolvedValue(true);
     vi.mocked(runtime.requireAuthenticatedAccountId).mockRejectedValueOnce(new Error("db down"));
     await expect(POST(post(TUNNEL))).rejects.toThrow("db down");
+    expect(runtime.setSingleUserPassword).not.toHaveBeenCalled();
+  });
+
+  it("blocks cross-origin CSRF with 403 and text/plain simple requests with 415", async () => {
+    vi.mocked(runtime.hasLoginPassword).mockResolvedValue(false);
+
+    const crossOrigin = await POST(post({ origin: "https://evil.example" }));
+    expect(crossOrigin.status).toBe(403);
+    expect(runtime.setSingleUserPassword).not.toHaveBeenCalled();
+
+    const textPlain = await POST(post({ "content-type": "text/plain" }, JSON.stringify({ password: "pwned" })));
+    expect(textPlain.status).toBe(415);
     expect(runtime.setSingleUserPassword).not.toHaveBeenCalled();
   });
 });

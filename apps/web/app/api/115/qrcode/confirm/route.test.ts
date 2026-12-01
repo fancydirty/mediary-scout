@@ -1,5 +1,8 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { StorageOwnedByOtherAccountError } from "../../../../../lib/workflow-runtime";
+import {
+  StorageOwnedByOtherAccountError,
+  UnauthenticatedAccountError,
+} from "../../../../../lib/workflow-runtime";
 
 vi.mock("../../../../../lib/demo-mode", () => ({ isDemoMode: () => false }));
 // Mock completePan115QrLogin so we can throw controlled errors. Keep the class
@@ -11,6 +14,7 @@ vi.mock("../../../../../lib/workflow-runtime", async () => {
   return {
     ...actual,
     StorageOwnedByOtherAccountError: actual.StorageOwnedByOtherAccountError,
+    UnauthenticatedAccountError: actual.UnauthenticatedAccountError,
     completePan115QrLogin: vi.fn(),
   };
 });
@@ -19,11 +23,16 @@ import { POST } from "./route";
 import { completePan115QrLogin } from "../../../../../lib/workflow-runtime";
 import { NextRequest } from "next/server";
 
-function req(body: unknown) {
+function req(body: unknown, headers: Record<string, string> = {}) {
   return new NextRequest("http://localhost/api/115/qrcode/confirm", {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
+    headers: {
+      "content-type": "application/json",
+      origin: "http://localhost",
+      host: "localhost",
+      ...headers,
+    },
+    body: typeof body === "string" ? body : JSON.stringify(body),
   });
 }
 
@@ -60,14 +69,25 @@ describe("POST /api/115/qrcode/confirm — error mapping", () => {
   });
 
   it("returns 400 (not 502) when the request body is invalid JSON", async () => {
-    const r = new NextRequest("http://localhost/api/115/qrcode/confirm", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: "{not json",
-    });
-    const res = await POST(r);
+    const res = await POST(req("{not json"));
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body.ok).toBe(false);
+  });
+
+  it("blocks cross-origin CSRF (403), text/plain (415), and maps UnauthenticatedAccountError to 401", async () => {
+    const csrf = await POST(req(validBody, { origin: "https://evil.example" }));
+    expect(csrf.status).toBe(403);
+    expect(completePan115QrLogin).not.toHaveBeenCalled();
+
+    const wrongCt = await POST(req(validBody, { "content-type": "text/plain" }));
+    expect(wrongCt.status).toBe(415);
+    expect(completePan115QrLogin).not.toHaveBeenCalled();
+
+    (completePan115QrLogin as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new UnauthenticatedAccountError(),
+    );
+    const unauth = await POST(req(validBody));
+    expect(unauth.status).toBe(401);
   });
 });

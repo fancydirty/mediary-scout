@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { LanguageModel } from "ai";
 import { isAgentMemoryEnabled } from "./agent-memory-server";
-import { sameLlmOrigin } from "./llm-endpoint-guard";
+import { createPinnedEndpointFetch, sameLlmOrigin } from "./llm-endpoint-guard";
 import { cache } from "react";
 import {
   checkLoginAllowed,
@@ -112,6 +112,7 @@ import {
   type MediaSearchCandidate,
   type MediaTitle,
   type NotificationEvent,
+  type NotifyFetch,
   type ResourceProvider,
   type ResourceType,
   type SeasonMetadataSync,
@@ -458,6 +459,20 @@ export function isMultiUserEnabled(): boolean {
   return process.env.MEDIA_TRACK_MULTI_USER === "1";
 }
 
+/** Whether `accountId` holds owner privileges (implicit true in single-user mode,
+ *  DB `isOwner` check in multi-user mode; unauthenticated sentinel is always false). */
+export async function isAccountOwner(
+  accountId: string,
+  repo?: Pick<WorkflowRepository, "getAccountById">,
+): Promise<boolean> {
+  if (!accountId || accountId === UNAUTHENTICATED_ACCOUNT_ID) return false;
+  if (!isMultiUserEnabled()) return true;
+  const targetRepo = repo ?? getWorkflowRepository();
+  if (typeof targetRepo.getAccountById !== "function") return false;
+  const account = await targetRepo.getAccountById(accountId);
+  return Boolean(account?.isOwner);
+}
+
 export const SESSION_COOKIE_NAME = "mt_session";
 
 /** Whether the mt_session cookie should carry the Secure flag.
@@ -600,6 +615,7 @@ export async function resolveSessionAccountId(signedCookie: string): Promise<str
  * always did — single-user behavior is unchanged.
  */
 export interface ScopedSettingsReader {
+  accountId?: string;
   getSetting(key: string): Promise<string | null>;
   getOwnSetting?(key: string): Promise<string | null>;
   getGlobalSetting?(key: string): Promise<string | null>;
@@ -612,12 +628,14 @@ export function getAccountScopedSettings(
    *  process-wide one, so every existing call site is unchanged. */
   repo?: Pick<WorkflowRepository, "getAccountSetting" | "getSetting">,
 ): {
+  accountId: string;
   getSetting(key: string): Promise<string | null>;
   getOwnSetting(key: string): Promise<string | null>;
   getGlobalSetting(key: string): Promise<string | null>;
 } {
   const repository = repo ?? getWorkflowRepository();
   return {
+    accountId,
     async getSetting(key: string): Promise<string | null> {
       const own = await repository.getAccountSetting(accountId, key);
       if (own !== null && own !== "") {
@@ -1558,7 +1576,7 @@ export async function getLlmConfig(
  * account configured nothing of its own — the search then stays keyword-only.
  */
 export async function getAgentModelForSearch(
-  repository: { getSetting(key: string): Promise<string | null> },
+  repository: ScopedSettingsReader,
 ): Promise<LanguageModel | null> {
   const resolved = await resolveAgentModelConfig(repository);
   // "free-preset" = the account configured nothing of its own. The shipped free
@@ -1567,8 +1585,19 @@ export async function getAgentModelForSearch(
   // effective values ARE the preset even though the source reads "db").
   if (resolved.source === "free-preset" || isFreeLlmPreset(resolved)) return null;
   if (llmConfigError(resolved)) return null;
+  const isOwner = !isMultiUserEnabled()
+    ? true
+    : repository.accountId
+      ? await isAccountOwner(repository.accountId)
+      : false;
   try {
-    return createAgentModel(resolved);
+    return createAgentModel({
+      ...resolved,
+      ssrfPolicy: {
+        blockPrivateAndLoopback: !isOwner,
+        requireHttps: !isOwner,
+      },
+    });
   } catch {
     return null;
   }
@@ -1899,7 +1928,7 @@ export async function getJevConfig(
   const ownKey = (await repository.getOwnSetting?.(JEV_API_KEY_SETTING_KEY))?.trim();
   const borrowedKeyAtOwnUrl = Boolean(ownUrl) && !ownKey;
   return {
-    apiKey,
+    apiKey: borrowedKeyAtOwnUrl ? "" : apiKey,
     baseUrl,
     enabled: ((await repository.getSetting(JEV_PREFILTER_ENABLED_SETTING_KEY))?.trim() ?? "") === "1",
     health: stale || borrowedKeyAtOwnUrl ? undefined : health,
@@ -2101,7 +2130,7 @@ export async function reserveCandidate(
  * are delivered to every user-configured channel (DB config > env). Delivery
  * failures are logged, never thrown — the run already succeeded.
  */
-async function pushNotificationsSince(
+export async function pushNotificationsSince(
   targetRepository: WorkflowRepository,
   sinceIso: string,
   /** The sweep always sends its digest; a queue drain (a patrol-queued replace run)
@@ -2140,7 +2169,21 @@ async function pushNotificationsSince(
     }
 
     for (const [accountId, entries] of byAccount) {
-      const settings = getAccountScopedSettings(accountId);
+      const settings = getAccountScopedSettings(accountId, targetRepository);
+      const isOwner = await isAccountOwner(accountId, targetRepository);
+      const pinnedPushFetch = createPinnedEndpointFetch({
+        requireHttps: !isOwner,
+        blockPrivateAndLoopback: !isOwner,
+      });
+      const pushFetchImpl: NotifyFetch = async (url, init) => {
+        const response = await pinnedPushFetch(url, {
+          method: init.method,
+          ...(init.headers ? { headers: init.headers } : {}),
+          ...(init.body !== undefined ? { body: init.body } : {}),
+          signal: AbortSignal.timeout(20_000),
+        });
+        return { ok: response.ok, status: response.status };
+      };
       const proactivePolicy = parseProactivePolicy(
         await settings.getSetting(MUSE_PROACTIVE_SETTING_KEY).catch(() => null),
       );
@@ -2175,7 +2218,12 @@ async function pushNotificationsSince(
         }
         const sourceLabel = sourceLabels.get(notification.id);
         try {
-          await sendPushNotifications({ repository: settings, notification, ...(sourceLabel ? { sourceLabel } : {}) });
+          await sendPushNotifications({
+            repository: settings,
+            notification,
+            fetchImpl: pushFetchImpl,
+            ...(sourceLabel ? { sourceLabel } : {}),
+          });
         } catch (error) {
           console.error(
             `[media-track] push for ${notification.id} failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -2204,7 +2252,11 @@ async function pushNotificationsSince(
           );
         } else {
           try {
-            await sendPushNotifications({ repository: settings, notification: digest });
+            await sendPushNotifications({
+              repository: settings,
+              notification: digest,
+              fetchImpl: pushFetchImpl,
+            });
           } catch (error) {
             console.error(
               `[media-track] digest push failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -3720,10 +3772,7 @@ export async function acquireLlmPreflightError(
   return llmConfigError(resolved);
 }
 
-async function getAgentModel(repository: {
-  getSetting(key: string): Promise<string | null>;
-  getOwnSetting?: (key: string) => Promise<string | null>;
-}): Promise<{
+async function getAgentModel(repository: ScopedSettingsReader): Promise<{
   model: ReturnType<typeof createAgentModelFromEnv>;
   /** The config that built `model` (baseURL/modelId only — NEVER the apiKey: the
    *  worker only needs it to run isFreeLlmPreset for the free-tier failure copy).
@@ -3765,12 +3814,26 @@ async function getAgentModel(repository: {
       throw new Error(configError);
     }
   }
-  // Cache per resolved config signature (so a Settings edit takes effect without
-  // a restart AND different accounts' models coexist).
-  const signature = `${adapter}|${baseURL ?? ""}|${modelId ?? ""}|${apiKey ?? ""}`;
+  const isOwner = !isMultiUserEnabled()
+    ? true
+    : repository.accountId
+      ? await isAccountOwner(repository.accountId)
+      : false;
+  // Cache per resolved config + SSRF privilege signature (so a Settings edit takes effect
+  // without a restart AND owner vs non-owner policies never cross-contaminate).
+  const signature = `${adapter}|${isOwner ? "owner" : "member"}|${baseURL ?? ""}|${modelId ?? ""}|${apiKey ?? ""}`;
   let model = agentModelCache.get(signature);
   if (!model) {
-    model = adapter === "vercel-ai" ? createAgentModel(resolved) : createStubAcquisitionModel();
+    model =
+      adapter === "vercel-ai"
+        ? createAgentModel({
+            ...resolved,
+            ssrfPolicy: {
+              blockPrivateAndLoopback: !isOwner,
+              requireHttps: !isOwner,
+            },
+          })
+        : createStubAcquisitionModel();
     agentModelCache.set(signature, model);
   }
   // Deliberately WITHOUT apiKey (see return type): the worker's llmConfig is a
@@ -4386,13 +4449,13 @@ export async function completePan115QrLogin(input: {
   session: { uid: string; time: number; sign: string; qrcodeContent: string };
   app?: string;
 }): Promise<{ userName: string; app: string }> {
+  const accountId = await requireAuthenticatedAccountId();
   const { Pan115QrLoginClient, PAN115_QR_LOGIN_APPS } = await import("@media-track/workflow");
   const app = (PAN115_QR_LOGIN_APPS as readonly string[]).includes(input.app ?? "")
     ? (input.app as (typeof PAN115_QR_LOGIN_APPS)[number])
     : "alipaymini";
   const client = new Pan115QrLoginClient();
   const result = await client.exchangeCookie(input.session, app);
-  const accountId = await requireAuthenticatedAccountId();
   // Bind to the current account's connected_storage first — this throws on an
   // ownership conflict BEFORE we touch any global state.
   await bindPan115ConnectedStorage({
@@ -4557,6 +4620,7 @@ async function completeCloudFamilyQrLogin(
   serviceTicket: string,
   provider: "quark" | "uc",
 ): Promise<{ providerUid: string }> {
+  await requireAuthenticatedAccountId();
   const { QuarkQrLoginClient, QUARK_QR_PROFILE, UC_QR_PROFILE } = await import("@media-track/workflow");
   const profile = provider === "uc" ? UC_QR_PROFILE : QUARK_QR_PROFILE;
   const { cookie } = await new QuarkQrLoginClient({ profile }).exchangeCookie(serviceTicket);
@@ -4651,6 +4715,7 @@ export async function completeTianyiQrLogin(
   session: TianyiQrSession,
   redirectUrl: string,
 ): Promise<{ providerUid: string }> {
+  await requireAuthenticatedAccountId();
   const { TianyiQrLoginClient } = await import("@media-track/workflow");
   // Wrap ONLY the exchange: a raw transport error (TIANYI_QR_HTTP_FAILED / timeout)
   // becomes an actionable branded message. bind() stays OUTSIDE the try so its
@@ -4726,6 +4791,7 @@ function parsePan123UidOrThrow(token: string): string {
  * API 路由(T8)调用。
  */
 export async function completePan123QrLogin(token: string): Promise<{ providerUid: string }> {
+  await requireAuthenticatedAccountId();
   const trimmed = token.trim();
   if (!trimmed) {
     throw new Error("扫码登录未返回 token，请重新扫码。");

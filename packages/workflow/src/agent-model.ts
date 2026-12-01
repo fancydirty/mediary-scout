@@ -2,6 +2,11 @@ import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible, type OpenAICompatibleProviderSettings } from "@ai-sdk/openai-compatible";
 import type { LanguageModel } from "ai";
 import {
+  createGuardedEndpointFetch,
+  validateEndpointUrlStatic,
+  type LlmDnsLookup,
+} from "./model-gate.js";
+import {
   FREE_LLM_PRESET,
   isAnthropicBaseUrl,
   isFreeLlmPreset,
@@ -38,13 +43,23 @@ export { FREE_LLM_PRESET, isAnthropicBaseUrl, isFreeLlmPreset, normalizeLlmBaseU
 
 const DEFAULT_PROVIDER_NAME = "agent-model";
 
+export interface AgentModelSsrfPolicy {
+  requireHttps?: boolean;
+  blockPrivateAndLoopback?: boolean;
+  lookupImpl?: LlmDnsLookup;
+}
+
 export interface AgentModelOptions {
   apiKey?: string;
   baseURL?: string;
   modelId?: string;
   providerName?: string;
   fetch?: typeof fetch;
+  fetchImpl?: typeof fetch;
+  ssrfPolicy?: AgentModelSsrfPolicy;
 }
+
+export type AgentModelConfig = AgentModelOptions;
 
 /**
  * 部分 OpenAI 兼容网关（如 Kilo Code 代理背后的 OpenRouter/NVIDIA 免费池）在
@@ -311,10 +326,36 @@ export function createAgentProviderConfig(options: AgentModelOptions = {}): {
   // strictly from `part.providerOptions?.google?.thoughtSignature` when serializing step 2+!
   // Forcing `name: "google"` on Gemini endpoints AND relays routing Gemini models ensures real
   // thought signatures round-trip verbatim across multi-step tool loops.
+  const customFetch = options.fetchImpl ?? options.fetch;
+  let guardedBaseFetch: typeof fetch;
+  if (!customFetch) {
+    guardedBaseFetch = createGuardedEndpointFetch(options.ssrfPolicy);
+  } else if (options.ssrfPolicy?.lookupImpl) {
+    guardedBaseFetch = createGuardedEndpointFetch({
+      ...options.ssrfPolicy,
+      fetchImpl: customFetch,
+    });
+  } else {
+    // Offline test `fetch` override: keep static URL safety + `redirect: "error"` without live DNS.
+    guardedBaseFetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const targetUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const staticCheck = validateEndpointUrlStatic(targetUrl, options.ssrfPolicy);
+      if (!staticCheck.ok) {
+        throw new TypeError(staticCheck.error);
+      }
+      const res = await customFetch(input, { ...(init ?? {}), redirect: "error" });
+      if (res.status >= 300 && res.status < 400) {
+        throw new TypeError("Redirect disallowed (redirect: error)");
+      }
+      return res;
+    }) as typeof fetch;
+  }
+
   const providerSettings: OpenAICompatibleProviderSettings = {
     name: isGemini ? "google" : (options.providerName ?? DEFAULT_PROVIDER_NAME),
     baseURL: trimmedBaseURL,
-    fetch: createErrorEnvelopeNormalizingFetch(options.fetch, {
+    fetch: createErrorEnvelopeNormalizingFetch(guardedBaseFetch, {
       backfillGeminiThoughtSignatures: isGemini,
     }),
     ...(key ? { apiKey: key, headers: { "api-key": key } } : {}),

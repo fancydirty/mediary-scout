@@ -52,7 +52,7 @@ export function SupportAuthorLink() {
 
         <div className="flex flex-col gap-5 px-5 py-5">
           <DialogDescription className="m-0 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
-            巡影 Mediary 是一个人业余做的开源项目，不收费、不做托管。如果它帮你省了时间，金额随意，一块也是鼓励。打赏不换任何额外功能。
+            巡影 Mediary 核心功能开源免费、自部署数据全留本地。如果它帮你省了时间，金额随意，一块也是鼓励。打赏不换任何额外功能。
           </DialogDescription>
 
           <div className="grid grid-cols-2 gap-3.5">

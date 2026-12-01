@@ -657,4 +657,119 @@ describe("createAgentModel protocol routing", () => {
     });
     expect(publicOk.ok).toBe(true);
   });
+
+  it("never exempts .localdomain or .home.arpa under MEDIARY_ALLOW_PROXY_FAKE_IP=1", async () => {
+    const { resolveAndValidateEndpointUrl } = await import("./model-gate.js");
+    const prev = process.env.MEDIARY_ALLOW_PROXY_FAKE_IP;
+    try {
+      process.env.MEDIARY_ALLOW_PROXY_FAKE_IP = "1";
+      for (const privateHost of ["https://router.localdomain/v1", "https://nas.home.arpa/v1"]) {
+        const res = await resolveAndValidateEndpointUrl(privateHost, {
+          lookupImpl: async () => [{ address: "198.18.0.10", family: 4 }],
+        });
+        expect(res.ok, privateHost).toBe(false);
+        if (!res.ok) expect(res.reason).toBe("blocked_host");
+      }
+    } finally {
+      if (prev === undefined) delete process.env.MEDIARY_ALLOW_PROXY_FAKE_IP;
+      else process.env.MEDIARY_ALLOW_PROXY_FAKE_IP = prev;
+    }
+  });
+
+  it("probeModelToolCapability validates DNS and routes through globalThis.fetch with redirect='error' when HTTPS_PROXY is set", async () => {
+    const prevProxy = process.env.HTTPS_PROXY;
+    const prevFetch = globalThis.fetch;
+    try {
+      process.env.HTTPS_PROXY = "http://127.0.0.1:7890";
+      let seenRedirect: RequestRedirect | undefined;
+      let fetchCalls = 0;
+      globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        fetchCalls += 1;
+        seenRedirect = init?.redirect;
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as { messages: Array<{ content: string }> };
+        const nonce = /nonce="([^"]+)"/.exec(parsed.messages[1]?.content ?? "")?.[1];
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  tool_calls: [
+                    {
+                      type: "function",
+                      function: {
+                        name: "ping_mediary_probe",
+                        arguments: JSON.stringify({ nonce, ok: true }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+      // Blocked cloud metadata target must still be rejected BEFORE touching globalThis.fetch
+      const blocked = await probeModelToolCapability({
+        baseURL: "https://rebind-imds.example.com/v1",
+        modelId: "deepseek-flash",
+        apiKey: "sk-test",
+        lookupImpl: async () => [{ address: "169.254.169.254", family: 4 }],
+      });
+      expect(blocked.ok).toBe(false);
+      expect(blocked.reason).toBe("blocked_host");
+      expect(fetchCalls).toBe(0);
+
+      // Valid public target under HTTPS_PROXY routes through globalThis.fetch with redirect='error'
+      const ok = await probeModelToolCapability({
+        baseURL: "https://api.deepseek.com/v1",
+        modelId: "deepseek-flash",
+        apiKey: "sk-test",
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      });
+      expect(ok.ok).toBe(true);
+      expect(fetchCalls).toBe(1);
+      expect(seenRedirect).toBe("error");
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevProxy === undefined) delete process.env.HTTPS_PROXY;
+      else process.env.HTTPS_PROXY = prevProxy;
+    }
+  });
+
+  it("createGuardedEndpointFetch blocks SSRF/private/3xx redirects and allows valid public targets", async () => {
+    const { createGuardedEndpointFetch } = await import("./model-gate.js");
+    const calls: Array<{ url: string; redirect: RequestRedirect | undefined }> = [];
+    const innerFetch: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), redirect: init?.redirect });
+      if (String(input).includes("/redirect")) {
+        return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest" } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const guarded = createGuardedEndpointFetch({
+      requireHttps: true,
+      blockPrivateAndLoopback: true,
+      lookupImpl: async (host) => {
+        if (host === "rebind-imds.example.com") return [{ address: "169.254.169.254", family: 4 }];
+        if (host === "rebind-lan.example.com") return [{ address: "192.168.1.5", family: 4 }];
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      fetchImpl: innerFetch,
+    });
+
+    await expect(guarded("https://rebind-imds.example.com/v1/chat")).rejects.toThrow();
+    await expect(guarded("https://rebind-lan.example.com/v1/chat")).rejects.toThrow();
+    await expect(guarded("http://api.example.com/v1/chat")).rejects.toThrow();
+    expect(calls).toHaveLength(0);
+
+    await expect(guarded("https://api.example.com/redirect")).rejects.toThrow(/Redirect disallowed/i);
+    expect(calls[0]?.redirect).toBe("error");
+
+    const ok = await guarded("https://api.example.com/v1/chat");
+    expect(ok.status).toBe(200);
+    expect(calls[1]?.redirect).toBe("error");
+  });
 });

@@ -218,13 +218,32 @@ describe("Jev settings actions", () => {
       expect(await repo.getAccountSetting(ACCOUNT_ID, rt.JEV_BASE_URL_SETTING_KEY)).toBeNull();
     });
 
-    it("a custom Base URL with the account's OWN saved key (left blank this time) is probed with that key", async () => {
+    it("same-origin Base URL update with the account's OWN saved key (left blank) reuses that key; cross-origin URL change with blank key is refused BEFORE probing", async () => {
+      await repo.setAccountSetting(ACCOUNT_ID, rt.JEV_BASE_URL_SETTING_KEY, "https://api.typesafe.ai/v1/systemone");
       await repo.setAccountSetting(ACCOUNT_ID, rt.JEV_API_KEY_SETTING_KEY, "sk-mine");
       process.env.JEV_API_KEY = "sk-shared";
       probeMock.mockResolvedValue({ ok: true, model: "m" });
-      const result = await actions.saveJevConfigAction({ apiKey: "", baseUrl: "https://api.typesafe.ai/v1/systemone" });
-      expect(result.success).toBe(true);
-      expect(probeMock.mock.calls[0]![0]).toEqual({ apiKey: "sk-mine", baseUrl: "https://api.typesafe.ai/v1/systemone" });
+
+      // Same-origin path update preserves own saved key
+      const sameOrigin = await actions.saveJevConfigAction({
+        apiKey: "",
+        baseUrl: "https://api.typesafe.ai/v2/systemone",
+      });
+      expect(sameOrigin.success).toBe(true);
+      expect(probeMock.mock.calls[0]![0]).toEqual({
+        apiKey: "sk-mine",
+        baseUrl: "https://api.typesafe.ai/v2/systemone",
+      });
+
+      // Cross-origin change with blank apiKey MUST be refused BEFORE probing (never leak sk-mine to another origin)
+      probeMock.mockClear();
+      const crossOrigin = await actions.saveJevConfigAction({
+        apiKey: "",
+        baseUrl: "https://evil-jev.example/v1/systemone",
+      });
+      expect(crossOrigin.success).toBe(false);
+      expect(crossOrigin.message).toContain("更换");
+      expect(probeMock).not.toHaveBeenCalled();
     });
 
     // A missing scheme would otherwise cost an 8s probe and come back as the

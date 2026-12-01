@@ -1,0 +1,50 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { NextRequest } from "next/server";
+
+vi.mock("../../../../lib/demo-mode", () => ({ isDemoMode: () => false }));
+vi.mock("../../../../lib/workflow-runtime", () => ({
+  SESSION_COOKIE_NAME: "mt_session",
+  isMultiUserEnabled: vi.fn(() => true),
+  isCookieSecure: vi.fn(() => false),
+  hasLoginPassword: vi.fn(async () => true),
+  loginAccount: vi.fn(async () => ({ ok: true, signedCookie: "signed-token" })),
+}));
+
+import { POST } from "./route";
+import * as runtime from "../../../../lib/workflow-runtime";
+
+function post(headers: Record<string, string> = {}): NextRequest {
+  return new NextRequest("http://localhost:3000/api/auth/login", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin: "http://localhost:3000",
+      host: "localhost:3000",
+      ...headers,
+    },
+    body: JSON.stringify({ username: "owner", password: "correct horse" }),
+  });
+}
+
+describe("POST /api/auth/login", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("blocks cross-origin CSRF with 403 and text/plain requests with 415", async () => {
+    const crossOrigin = await POST(post({ origin: "https://evil.example" }));
+    expect(crossOrigin.status).toBe(403);
+    expect(runtime.loginAccount).not.toHaveBeenCalled();
+
+    const textPlain = await POST(post({ "content-type": "text/plain" }));
+    expect(textPlain.status).toBe(415);
+    expect(runtime.loginAccount).not.toHaveBeenCalled();
+  });
+
+  it("sets session cookie on valid same-origin JSON login", async () => {
+    const res = await POST(post());
+    expect(res.status).toBe(200);
+    expect(runtime.loginAccount).toHaveBeenCalledTimes(1);
+    expect(res.headers.get("set-cookie")).toContain("mt_session=signed-token");
+  });
+});

@@ -171,10 +171,14 @@ export function createBarkChannel(options: {
 }): NotifyChannel {
   const fetchImpl = options.fetchImpl ?? defaultFetch;
   const baseUrl = (options.baseUrl ?? "https://api.day.app").replace(/\/$/, "");
+  const trimmedKey = options.key.trim();
+  const endpoint = /^https?:\/\//i.test(trimmedKey)
+    ? trimmedKey.replace(/\/+$/, "")
+    : `${baseUrl}/${trimmedKey.replace(/^\/+/, "")}`;
   return {
     id: "bark",
     async send(message) {
-      const result = await fetchImpl(`${baseUrl}/${options.key}`, {
+      const result = await fetchImpl(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

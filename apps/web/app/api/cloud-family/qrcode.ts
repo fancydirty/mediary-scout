@@ -3,6 +3,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { QuarkQrLoginClient, QUARK_QR_PROFILE, UC_QR_PROFILE } from "@media-track/workflow";
 import type { CloudDriveQrProfile } from "@media-track/workflow";
 import { isDemoMode } from "../../../lib/demo-mode";
+import { isSameOriginMutation } from "../../../lib/subtitle-api-auth";
 
 /**
  * The four QR routes (token / status / image / confirm) are identical across the
@@ -80,6 +81,13 @@ export function createFamilyQrRoutes(config: FamilyQrRoutesConfig) {
     /** POST — redeem the scanned service_ticket and bind the drive.
      *  ⚠️ The ticket is SINGLE-USE: redeeming it twice yields empty cookies. */
     async confirm(request: NextRequest): Promise<NextResponse> {
+      if (!isSameOriginMutation(request)) {
+        return NextResponse.json({ ok: false, error: "跨站写入请求已被拦截" }, { status: 403 });
+      }
+      const contentType = request.headers.get("content-type") ?? "";
+      if (!contentType.toLowerCase().includes("application/json")) {
+        return NextResponse.json({ ok: false, error: "请求必须使用 JSON 格式" }, { status: 415 });
+      }
       if (isDemoMode()) return NextResponse.json({ error: "演示站只读" }, { status: 403 });
       // Parse the body OUTSIDE the business try/catch: invalid/missing JSON is a
       // client error (400), not an infra failure (502). The runtime type check
@@ -107,6 +115,9 @@ export function createFamilyQrRoutes(config: FamilyQrRoutesConfig) {
         const result = await complete(serviceTicket);
         return NextResponse.json({ ok: true, ...result });
       } catch (error) {
+        if (error instanceof runtime.UnauthenticatedAccountError) {
+          return NextResponse.json({ ok: false, error: error.message }, { status: 401 });
+        }
         if (error instanceof runtime.StorageOwnedByOtherAccountError) {
           return NextResponse.json({ ok: false, error: error.message }, { status: 409 });
         }

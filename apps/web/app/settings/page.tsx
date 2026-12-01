@@ -99,9 +99,10 @@ import {
   getPan115ConnectionStatus,
   getWorkflowRepository,
   getLlmConfig,
+  LLM_API_KEY_SETTING_KEY,
+  LLM_BASE_URL_SETTING_KEY,
+  LLM_MODEL_ID_SETTING_KEY,
   TMDB_API_KEY_SETTING_KEY,
-  PROWLARR_BASE_URL_SETTING_KEY,
-  PROWLARR_API_KEY_SETTING_KEY,
   getProwlarrConfig,
   HAISOU_API_KEY_SETTING_KEY,
   getHaisouApiKey,
@@ -371,6 +372,14 @@ async function LlmConfigSection() {
   await connection();
   const accountId = await getCurrentAccountId();
   const repository = getAccountScopedSettings(accountId);
+  const isMultiUser = isMultiUserEnabled();
+  const isOwner = !isMultiUser || (await resolveCurrentIsOwner());
+  const [ownBaseURL, ownModelId, ownApiKey] = await Promise.all([
+    repository.getOwnSetting(LLM_BASE_URL_SETTING_KEY),
+    repository.getOwnSetting(LLM_MODEL_ID_SETTING_KEY),
+    repository.getOwnSetting(LLM_API_KEY_SETTING_KEY),
+  ]);
+  const hasOwnLlm = Boolean(ownBaseURL?.trim() || ownModelId?.trim() || ownApiKey?.trim());
   const llmDb = await getLlmConfig(repository);
   const baseURL = llmDb.baseURL ?? "";
   const modelId = llmDb.modelId ?? "";
@@ -384,14 +393,32 @@ async function LlmConfigSection() {
   // 「换回免费模型」把预设写进 DB 后 source 是 "db"，但界面必须回到出厂态
   // （胶囊「Kilo 免费池」、表单预填、无按钮）——spec e2e 第 2 步就断言这个。
   const fromFreePreset = isFreeLlmPreset(effectiveLlm);
+  // Multi-user isolation: a non-owner account that has NOT configured its own LLM MUST NOT
+  // see the operator's private baseURL or apiKeyMask in form inputs (which would also freeze
+  // the operator's URL without a key if the member clicked Save).
+  const hideInheritedOperatorLlm = isMultiUser && !isOwner && !hasOwnLlm;
+  const usingSharedOperatorModel = hideInheritedOperatorLlm && !fromFreePreset;
   // fromEnv: a non-blank effective value was filled in by env because its DB field is blank.
   // 免费档不算 env 补的（预设是我们写死的）：isEnvBackedValue 对「DB 空 + 预设生效值」
   // 会误报 true，以前免费态胶囊错误地叠「来自环境变量」就是这么来的。
   const llmFromEnv =
     !fromFreePreset &&
+    !usingSharedOperatorModel &&
     (isEnvBackedValue(baseURL, effectiveLlm.baseURL) ||
       isEnvBackedValue(modelId, effectiveLlm.modelId) ||
       (!apiKeySet && Boolean(effectiveLlm.apiKey?.trim())));
+  const formBaseURL = fromFreePreset
+    ? FREE_LLM_PRESET.baseURL
+    : hideInheritedOperatorLlm
+      ? ""
+      : baseURL;
+  const formModelId = fromFreePreset
+    ? FREE_LLM_PRESET.modelId
+    : hideInheritedOperatorLlm
+      ? ""
+      : modelId;
+  const formApiKeySet = fromFreePreset || hideInheritedOperatorLlm ? false : apiKeySet;
+  const formApiKeyMask = fromFreePreset || hideInheritedOperatorLlm ? "" : apiKeyMask;
   // Jev lives here, not under 资源提供商: it is not a resource SOURCE, it is a second
   // AI service (with its own key) that assists the main model. One read, one rule:
   // getJevConfig applies DB→env fallback; isJevPrefilterActive is the same go/no-go
@@ -463,12 +490,17 @@ async function LlmConfigSection() {
               useState 的旧值让位给服务端真相 —— 否则点完换回按钮表单还留着旧服务地址，
               用户再点一次保存就把旧配置悄悄写回去了（走查实证过这个陷阱）。输入过程
               不会触发（props 只在 action 成功 + refresh 后才变）。 */}
+          {usingSharedOperatorModel ? (
+            <p className="mb-3 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+              当前账号未单独配置模型，正在共用站主配置的共享 AI 模型；如需改用自己的服务，直接在下方填写并保存即可覆盖。
+            </p>
+          ) : null}
           <LlmConfigForm
-            key={`${fromFreePreset ? FREE_LLM_PRESET.baseURL : baseURL}|${fromFreePreset ? FREE_LLM_PRESET.modelId : modelId}`}
-            baseURL={fromFreePreset ? FREE_LLM_PRESET.baseURL : baseURL}
-            modelId={fromFreePreset ? FREE_LLM_PRESET.modelId : modelId}
-            apiKeySet={fromFreePreset ? false : apiKeySet}
-            apiKeyMask={fromFreePreset ? "" : apiKeyMask}
+            key={`${formBaseURL}|${formModelId}`}
+            baseURL={formBaseURL}
+            modelId={formModelId}
+            apiKeySet={formApiKeySet}
+            apiKeyMask={formApiKeyMask}
             hasEffectiveConfig={Boolean(effectiveLlm.baseURL && effectiveLlm.modelId)}
           />
         </ServiceBlock>
@@ -598,18 +630,23 @@ async function ResourceProviderSection() {
   await connection();
   const accountId = await getCurrentAccountId();
   const repository = getAccountScopedSettings(accountId);
+  const isMultiUser = isMultiUserEnabled();
+  const isOwner = !isMultiUser || (await resolveCurrentIsOwner());
   const pansouBaseURL = (await repository.getSetting(PANSOU_BASE_URL_SETTING_KEY)) ?? "";
   const pansouHealth = (await repository.getSetting(PANSOU_HEALTH_SETTING_KEY)) ?? "";
-  const prowlarrBaseURL = (await repository.getSetting(PROWLARR_BASE_URL_SETTING_KEY)) ?? "";
-  const prowlarrApiKeySet = Boolean((await repository.getSetting(PROWLARR_API_KEY_SETTING_KEY))?.trim());
   const haisouApiKeySet = Boolean((await repository.getSetting(HAISOU_API_KEY_SETTING_KEY))?.trim());
   // The form shows DB state; the pill follows what the worker mounts (DB → env).
   const haisouFromEnv = !haisouApiKeySet && Boolean((await getHaisouApiKey(repository))?.trim());
-  // The form shows the DB values; the pill follows what the worker mounts
-  // (getProwlarrConfig: DB → env PROWLARR_BASE_URL / PROWLARR_API_KEY).
-  const prowlarr = await getProwlarrConfig(repository);
+  // Ownership-tier isolated Prowlarr reads (never raw `repository.getSetting` on PROWLARR_*):
+  // `prowlarrDb` reads DB-only config; `prowlarr` applies DB → env fallback for the pill.
+  const [prowlarrDb, prowlarr] = await Promise.all([
+    getProwlarrConfig(repository, {} as NodeJS.ProcessEnv),
+    getProwlarrConfig(repository),
+  ]);
+  const prowlarrBaseURL = prowlarrDb.baseURL ?? "";
+  const prowlarrApiKeySet = Boolean(prowlarrDb.apiKey);
   const prowlarrFromEnv =
-    (!prowlarrBaseURL.trim() && Boolean(prowlarr.baseURL)) || (!prowlarrApiKeySet && Boolean(prowlarr.apiKey));
+    (!prowlarrBaseURL && Boolean(prowlarr.baseURL)) || (!prowlarrApiKeySet && Boolean(prowlarr.apiKey));
   // Prowlarr (磁力/PT) only works for brands that support magnet. Hide it when no
   // connected drive supports it. Shown for legacy/env-only setups (no
   // connected_storages rows) so we never hide it from a working 115.
@@ -617,6 +654,7 @@ async function ResourceProviderSection() {
   const showProwlarr = drives.length === 0 || drives.some((drive) => brandSupportsProwlarr(drive.provider));
   const isDesktop = resolveIsDesktop();
   const magnetBrands = brandsSupportingProwlarr().join(" / ");
+  const ownerCanEditProviders = !isMultiUser || isOwner;
 
   return (
     <section className="m2-card m2-form-col">
@@ -635,7 +673,7 @@ async function ResourceProviderSection() {
         <ServiceBlock
           name="网盘资源搜索（内置）"
           collapsible
-          defaultOpen={Boolean(pansouBaseURL.trim()) || pansouHealth === "unreachable"}
+          defaultOpen={ownerCanEditProviders && (Boolean(pansouBaseURL.trim()) || pansouHealth === "unreachable")}
           pills={pansouPills({
             // The two layers of resolveUserPanSouBaseUrl (DB, then env PANSOU_BASE_URL);
             // both blank → the runtime falls back to the public DEFAULT_PANSOU_BASE_URL.
@@ -670,7 +708,13 @@ async function ResourceProviderSection() {
             </>
           }
         >
-          <PanSouConfigForm baseURL={pansouBaseURL} />
+          {ownerCanEditProviders ? (
+            <PanSouConfigForm baseURL={pansouBaseURL} />
+          ) : (
+            <p className="m-0 text-xs text-[var(--m2-ink-3)]">
+              网盘资源搜索源由站主统一配置维护，当前账号仅使用站点配置。
+            </p>
+          )}
         </ServiceBlock>
         <ServiceBlock
           name="海搜 (haisou)"
@@ -702,7 +746,7 @@ async function ResourceProviderSection() {
           <ServiceBlock
             name="Prowlarr 磁力 / PT"
             collapsible
-            defaultOpen={Boolean(prowlarrBaseURL.trim() || prowlarrApiKeySet)}
+            defaultOpen={ownerCanEditProviders && Boolean(prowlarrBaseURL || prowlarrApiKeySet)}
             pills={prowlarrPills({
               baseURL: prowlarr.baseURL ?? "",
               apiKeySet: Boolean(prowlarr.apiKey),
@@ -723,7 +767,13 @@ async function ResourceProviderSection() {
               </>
             }
           >
-            <ProwlarrConfigForm baseURL={prowlarrBaseURL} apiKeySet={prowlarrApiKeySet} />
+            {ownerCanEditProviders ? (
+              <ProwlarrConfigForm baseURL={prowlarrBaseURL} apiKeySet={prowlarrApiKeySet} />
+            ) : (
+              <p className="m-0 text-xs text-[var(--m2-ink-3)]">
+                Prowlarr 索引服务由站主统一配置维护，当前账号仅使用站点配置。
+              </p>
+            )}
           </ServiceBlock>
         ) : null}
       </div>

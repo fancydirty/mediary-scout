@@ -436,45 +436,6 @@ export interface PushSettingsActionResult {
   sentTo?: string[];
 }
 
-async function validatePushChannelInput(
-  key: "bark" | "serverchan" | "wecom" | "webhook",
-  rawValue: string,
-  options: { isOwner: boolean; strictDns: boolean },
-): Promise<{ ok: true } | { ok: false; message: string }> {
-  const value = rawValue.trim();
-  if (!value) return { ok: true };
-
-  const { resolveAndValidateLlmEndpoint } = await import("../lib/llm-endpoint-guard");
-  if (key === "bark") {
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
-      const check = await resolveAndValidateLlmEndpoint(value, {
-        requireHttps: !options.isOwner,
-        blockPrivateAndLoopback: !options.isOwner,
-      });
-      if (!check.ok && (options.strictDns || check.reason !== "dns_failed")) {
-        return { ok: false, message: `Bark 地址无效：${check.error}` };
-      }
-      return { ok: true };
-    }
-    if (/\s|\.\.|@|[?#\\]/.test(value)) {
-      return { ok: false, message: "Bark Key 格式无效，请仅粘贴 Key 或完整的 https:// 地址。" };
-    }
-    return { ok: true };
-  }
-
-  if (key === "wecom" || key === "webhook") {
-    const label = key === "wecom" ? "企业微信 Webhook" : "通用 Webhook";
-    const check = await resolveAndValidateLlmEndpoint(value, {
-      requireHttps: !options.isOwner,
-      blockPrivateAndLoopback: !options.isOwner,
-    });
-    if (!check.ok && (options.strictDns || check.reason !== "dns_failed")) {
-      return { ok: false, message: `${label} 地址无效：${check.error}` };
-    }
-  }
-  return { ok: true };
-}
-
 export async function savePushSettingsAction(
   settings: Record<string, string>,
 ): Promise<PushSettingsActionResult> {
@@ -482,6 +443,7 @@ export async function savePushSettingsAction(
   try {
     const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    const { validatePushChannelInput } = await import("../lib/llm-endpoint-guard");
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
     const isOwner = await resolveCurrentIsOwner();
@@ -642,11 +604,27 @@ export async function saveQualityPreferenceAction(
 ): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { getWorkflowRepository, requireAuthenticatedAccountId, QUALITY_PREFERENCE_SETTING_KEY } = await import(
-      "../lib/workflow-runtime"
-    );
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      QUALITY_PREFERENCE_SETTING_KEY,
+      SELECTION_PREFERENCE_SETTING_KEY,
+    } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
-    await repository.setAccountSetting(await requireAuthenticatedAccountId(), QUALITY_PREFERENCE_SETTING_KEY, quality.trim());
+    const accountId = await requireAuthenticatedAccountId();
+    const trimmed = quality.trim();
+    const normalizedQuality = trimmed === "high" || trimmed === "medium" ? trimmed : "";
+    // Match `/api/muse/preferences` `qualityWatchMode` semantics: switching to 4K / 1080p / 不限
+    // clears any custom `selection_preference` override so the chosen quality mode genuinely applies.
+    if (repository.setAccountSettingsBatch) {
+      await repository.setAccountSettingsBatch(accountId, [
+        { key: QUALITY_PREFERENCE_SETTING_KEY, value: normalizedQuality },
+        { key: SELECTION_PREFERENCE_SETTING_KEY, value: "" },
+      ]);
+    } else {
+      await repository.setAccountSetting(accountId, QUALITY_PREFERENCE_SETTING_KEY, normalizedQuality);
+      await repository.setAccountSetting(accountId, SELECTION_PREFERENCE_SETTING_KEY, "");
+    }
     return { success: true };
   } catch (error) {
     return { success: false, message: `保存失败：${String(error)}` };
@@ -739,9 +717,11 @@ export async function saveLlmConfigAction(input: {
       normalizeLlmBaseUrl,
       sanitizeLlmApiKey,
     } = await import("@media-track/workflow");
-    const { sameLlmOrigin, validateLlmEndpointUrl } = await import("../lib/llm-endpoint-guard");
+    const { resolveAndValidateLlmEndpoint, sameLlmOrigin } = await import("../lib/llm-endpoint-guard");
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     const {
       getWorkflowRepository,
+      isMultiUserEnabled,
       requireAuthenticatedAccountId,
       LLM_BASE_URL_SETTING_KEY,
       LLM_MODEL_ID_SETTING_KEY,
@@ -749,11 +729,15 @@ export async function saveLlmConfigAction(input: {
     } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
+    const isOwner = !isMultiUserEnabled() || (await resolveCurrentIsOwner());
     const baseURL = normalizeLlmBaseUrl(input.baseURL);
 
     if (baseURL) {
-      const checked = validateLlmEndpointUrl(baseURL);
-      if (!checked.ok) {
+      const checked = await resolveAndValidateLlmEndpoint(baseURL, {
+        blockPrivateAndLoopback: !isOwner,
+        requireHttps: !isOwner,
+      });
+      if (!checked.ok && checked.reason !== "dns_failed") {
         return { success: false, message: checked.error };
       }
     }
@@ -1289,6 +1273,7 @@ export async function saveJevConfigAction(input: {
       JEV_MODEL_SETTING_KEY,
     } = await import("../lib/workflow-runtime");
     const { probeJev, validateJevBaseUrlFormat } = await import("../lib/jev-probe");
+    const { sameLlmOrigin } = await import("../lib/llm-endpoint-guard");
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
     // 留空 = 沿用当前**生效**的配置(account → 全局 → env) —— 与表单上「已设置」
@@ -1298,8 +1283,6 @@ export async function saveJevConfigAction(input: {
     const scoped = getAccountScopedSettings(accountId, repository);
     const effective = await getJevConfig(scoped);
     const typedKey = input.apiKey.trim();
-    const apiKey = typedKey || effective.apiKey || "";
-    if (!apiKey) return { success: false, message: "需要 Jev API Key（OpenRouter 的 sk-or-… 或 TypeSafe 官方控制台的 Key 都可以）。" };
     const typedUrl = input.baseUrl.trim();
     if (typedUrl) {
       const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
@@ -1332,6 +1315,16 @@ export async function saveJevConfigAction(input: {
       const format = validateJevBaseUrlFormat(typedUrl);
       if (!format.ok) return { success: false, message: format.message };
     }
+    // Never forward a previously saved Jev API key to a DIFFERENT host/origin when submitted key is blank!
+    const originChanged = !sameLlmOrigin(effective.baseUrl, baseUrl);
+    if (!typedKey && originChanged) {
+      return {
+        success: false,
+        message: "更换 Jev 接口地址（不同主机/域名）时，为防止旧 Key 发往新地址，请重新填写 Jev API Key。未保存。",
+      };
+    }
+    const apiKey = typedKey || effective.apiKey || "";
+    if (!apiKey) return { success: false, message: "需要 Jev API Key（OpenRouter 的 sk-or-… 或 TypeSafe 官方控制台的 Key 都可以）。" };
     // 存之前真打一次:一个打不通的 key 被保存后,预筛会在每次搜索上静默 fail-open,
     // 用户以为开了其实从没生效 —— 与 PanSou 自建源「活了 6 天」是同一种病。
     const probe = await probeJev({ apiKey, baseUrl });
@@ -1339,8 +1332,23 @@ export async function saveJevConfigAction(input: {
     // 只写用户**这次真输入**的内容:留空的 key 不重写(全局/env 的 key 不会被
     // 复制进 account 行),留空的 URL 写 ""=无覆盖(同 Prowlarr),否则今天的默认
     // 端点会被冻进 DB,日后改 env JEV_BASE_URL 也推不动它。
-    if (typedKey) await repository.setAccountSetting(accountId, JEV_API_KEY_SETTING_KEY, typedKey);
-    await repository.setAccountSetting(accountId, JEV_BASE_URL_SETTING_KEY, typedUrl);
+    // Origin change: clear old key BEFORE writing the new baseURL (or write atomically) so a
+    // concurrent read can never pair the old key with the new host.
+    if (originChanged && typedKey) {
+      if (repository.setAccountSettingsBatch) {
+        await repository.setAccountSettingsBatch(accountId, [
+          { key: JEV_API_KEY_SETTING_KEY, value: typedKey },
+          { key: JEV_BASE_URL_SETTING_KEY, value: typedUrl },
+        ]);
+      } else {
+        await repository.setAccountSetting(accountId, JEV_API_KEY_SETTING_KEY, "");
+        await repository.setAccountSetting(accountId, JEV_BASE_URL_SETTING_KEY, typedUrl);
+        await repository.setAccountSetting(accountId, JEV_API_KEY_SETTING_KEY, typedKey);
+      }
+    } else {
+      if (typedKey) await repository.setAccountSetting(accountId, JEV_API_KEY_SETTING_KEY, typedKey);
+      await repository.setAccountSetting(accountId, JEV_BASE_URL_SETTING_KEY, typedUrl);
+    }
     await repository.setAccountSetting(accountId, JEV_HEALTH_SETTING_KEY, "ok");
     // 记下这次探活的是哪套 key/URL:之后 env 换了 key 或端点挪了,读取端就把 "ok"
     // 当成未测(见 getJevConfig),而不是顶着旧结论让每次搜索静默 fail-open。
@@ -1403,7 +1411,7 @@ export async function testPushNotificationAction(
   try {
     const { getAccountScopedSettings, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
-    const { createPinnedEndpointFetch } = await import("../lib/llm-endpoint-guard");
+    const { createPinnedEndpointFetch, validatePushChannelInput } = await import("../lib/llm-endpoint-guard");
     const accountId = await requireAuthenticatedAccountId();
     const isOwner = await resolveCurrentIsOwner();
     const { sendPushNotifications } = await import("@media-track/workflow");
@@ -1864,6 +1872,7 @@ export async function saveMediaServerSettingsAction(
       parseMediaServerDelaySeconds,
       validateMediaServerUrl,
     } = await import("@media-track/workflow");
+    const { sameLlmOrigin } = await import("../lib/llm-endpoint-guard");
     const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
@@ -1896,9 +1905,17 @@ export async function saveMediaServerSettingsAction(
       }
     }
 
-    // Check completeness when a server URL is provided without an existing or newly typed secret
+    const [prevEmbyUrl, prevJellyfinUrl, prevPlexUrl] = await Promise.all([
+      repository.getAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.embyUrl),
+      repository.getAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.jellyfinUrl),
+      repository.getAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.plexUrl),
+    ]);
+
+    // Check completeness & prevent cross-origin credential forwarding when a server URL origin
+    // changes without a freshly supplied secret.
     const checkPair = async (
       nextUrl: string | undefined,
+      prevUrl: string | null,
       typedSecret: string | undefined,
       secretKey: string,
       serverLabel: string,
@@ -1907,6 +1924,10 @@ export async function saveMediaServerSettingsAction(
       const cleanUrl = nextUrl.trim();
       if (!cleanUrl) return null;
       if (typedSecret?.trim()) return null;
+      const cleanPrev = prevUrl?.trim() ?? "";
+      if (cleanPrev && !sameLlmOrigin(cleanUrl, cleanPrev)) {
+        return `${serverLabel} 更换地址后需要重新填写密钥 / Token（不会沿用旧地址密钥）`;
+      }
       const existingSecret = (await repository.getAccountSetting(accountId, secretKey))?.trim();
       if (!existingSecret) {
         return `${serverLabel} 需要同时填写密钥 / Token`;
@@ -1915,9 +1936,15 @@ export async function saveMediaServerSettingsAction(
     };
 
     const pairError =
-      (await checkPair(input.embyUrl, input.embyApiKey, MEDIA_SERVER_SETTING_KEYS.embyApiKey, "Emby")) ??
-      (await checkPair(input.jellyfinUrl, input.jellyfinApiKey, MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey, "Jellyfin")) ??
-      (await checkPair(input.plexUrl, input.plexToken, MEDIA_SERVER_SETTING_KEYS.plexToken, "Plex"));
+      (await checkPair(input.embyUrl, prevEmbyUrl, input.embyApiKey, MEDIA_SERVER_SETTING_KEYS.embyApiKey, "Emby")) ??
+      (await checkPair(
+        input.jellyfinUrl,
+        prevJellyfinUrl,
+        input.jellyfinApiKey,
+        MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey,
+        "Jellyfin",
+      )) ??
+      (await checkPair(input.plexUrl, prevPlexUrl, input.plexToken, MEDIA_SERVER_SETTING_KEYS.plexToken, "Plex"));
     if (pairError) {
       return { success: false, message: pairError };
     }
@@ -1931,27 +1958,43 @@ export async function saveMediaServerSettingsAction(
       return { success: false, message: `刷新延迟需在 0 到 ${MAX_MEDIA_SERVER_DELAY_SECONDS} 秒之间` };
     }
 
+    // Clear stale secrets BEFORE writing a cleared or cross-origin URL so a concurrent read
+    // or mid-write failure can never send the previous host's key/token to a new origin.
+    const secretTransitions: Array<[string | undefined, string | null, string | undefined, string]> = [
+      [input.embyUrl, prevEmbyUrl, input.embyApiKey, MEDIA_SERVER_SETTING_KEYS.embyApiKey],
+      [input.jellyfinUrl, prevJellyfinUrl, input.jellyfinApiKey, MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey],
+      [input.plexUrl, prevPlexUrl, input.plexToken, MEDIA_SERVER_SETTING_KEYS.plexToken],
+    ];
+    for (const [nextUrl, prevUrl, , secretKey] of secretTransitions) {
+      if (nextUrl === undefined) continue;
+      const cleanNext = nextUrl.trim();
+      const cleanPrev = prevUrl?.trim() ?? "";
+      if (!cleanNext || (cleanPrev && !sameLlmOrigin(cleanNext, cleanPrev))) {
+        await repository.setAccountSetting(accountId, secretKey, "");
+      }
+    }
+
     for (const [settingKey, val] of normalizedUrls) {
       await repository.setAccountSetting(accountId, settingKey, val);
     }
-    if (input.embyUrl !== undefined && !input.embyUrl.trim()) {
-      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.embyApiKey, "");
-    } else if (input.embyApiKey?.trim()) {
-      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.embyApiKey, input.embyApiKey.trim());
+    if (input.embyUrl === undefined || input.embyUrl.trim()) {
+      if (input.embyApiKey?.trim()) {
+        await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.embyApiKey, input.embyApiKey.trim());
+      }
     }
-    if (input.jellyfinUrl !== undefined && !input.jellyfinUrl.trim()) {
-      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey, "");
-    } else if (input.jellyfinApiKey?.trim()) {
-      await repository.setAccountSetting(
-        accountId,
-        MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey,
-        input.jellyfinApiKey.trim(),
-      );
+    if (input.jellyfinUrl === undefined || input.jellyfinUrl.trim()) {
+      if (input.jellyfinApiKey?.trim()) {
+        await repository.setAccountSetting(
+          accountId,
+          MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey,
+          input.jellyfinApiKey.trim(),
+        );
+      }
     }
-    if (input.plexUrl !== undefined && !input.plexUrl.trim()) {
-      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.plexToken, "");
-    } else if (input.plexToken?.trim()) {
-      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.plexToken, input.plexToken.trim());
+    if (input.plexUrl === undefined || input.plexUrl.trim()) {
+      if (input.plexToken?.trim()) {
+        await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.plexToken, input.plexToken.trim());
+      }
     }
     if (typedWebhook) {
       const checked = validateMediaServerUrl(typedWebhook, { allowQuery: true });
@@ -2014,10 +2057,56 @@ export async function testMediaServerRefreshAction(
     if (!(await resolveCurrentIsOwner())) {
       return { success: false, message: "只有站主可以测试媒体服务器刷新。" };
     }
-    const { refreshConfiguredMediaServers } = await import("@media-track/workflow");
+    const { MEDIA_SERVER_SETTING_KEYS, refreshConfiguredMediaServers } = await import("@media-track/workflow");
+    const { sameLlmOrigin } = await import("../lib/llm-endpoint-guard");
     const { getAccountScopedSettings, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const accountId = await requireAuthenticatedAccountId();
     const scoped = getAccountScopedSettings(accountId);
+    if (draft) {
+      const checks: Array<{
+        label: string;
+        draftUrl: string | undefined;
+        draftSecret: string | undefined;
+        urlSettingKey: string;
+        envUrlKey: string;
+      }> = [
+        {
+          label: "Emby",
+          draftUrl: draft.embyUrl,
+          draftSecret: draft.embyApiKey,
+          urlSettingKey: MEDIA_SERVER_SETTING_KEYS.embyUrl,
+          envUrlKey: "MEDIA_TRACK_EMBY_URL",
+        },
+        {
+          label: "Jellyfin",
+          draftUrl: draft.jellyfinUrl,
+          draftSecret: draft.jellyfinApiKey,
+          urlSettingKey: MEDIA_SERVER_SETTING_KEYS.jellyfinUrl,
+          envUrlKey: "MEDIA_TRACK_JELLYFIN_URL",
+        },
+        {
+          label: "Plex",
+          draftUrl: draft.plexUrl,
+          draftSecret: draft.plexToken,
+          urlSettingKey: MEDIA_SERVER_SETTING_KEYS.plexUrl,
+          envUrlKey: "MEDIA_TRACK_PLEX_URL",
+        },
+      ];
+      for (const item of checks) {
+        const nextUrl = item.draftUrl?.trim();
+        if (!nextUrl || item.draftSecret?.trim()) continue;
+        const savedUrl =
+          (await scoped.getSetting(item.urlSettingKey))?.trim() ||
+          process.env[item.envUrlKey]?.trim() ||
+          "";
+        if (!savedUrl || !sameLlmOrigin(nextUrl, savedUrl)) {
+          return {
+            success: false,
+            message: `${item.label} 更换地址后需要重新填写密钥 / Token 再测试（不会将旧地址密钥发往新主机）`,
+          };
+        }
+      }
+    }
     const summary = await refreshConfiguredMediaServers({
       repository: scoped,
       items: [{ titleName: "巡影测试入库刷新", mediaType: "movie", year: 2026 }],

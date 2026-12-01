@@ -11,9 +11,11 @@ import {
   resolveSafeProbeApiKey,
 } from "../../../../lib/llm-endpoint-guard";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
+import { resolveCurrentIsOwner } from "../../../../lib/settings-attention-server";
 import {
   getAccountScopedSettings,
   getCurrentAccountId,
+  isMultiUserEnabled,
   resolveAgentModelConfig,
 } from "../../../../lib/workflow-runtime";
 
@@ -46,7 +48,11 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "请先填写接口地址与模型名称" }, { status: 400 });
   }
 
-  const urlCheck = await resolveAndValidateLlmEndpoint(rawBaseURL);
+  const isOwner = !isMultiUserEnabled() || (await resolveCurrentIsOwner());
+  const urlCheck = await resolveAndValidateLlmEndpoint(rawBaseURL, {
+    blockPrivateAndLoopback: !isOwner,
+    requireHttps: !isOwner,
+  });
   if (!urlCheck.ok) {
     return NextResponse.json({ error: urlCheck.error }, { status: 400 });
   }

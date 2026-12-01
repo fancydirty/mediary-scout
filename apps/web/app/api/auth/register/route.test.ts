@@ -24,7 +24,12 @@ const TUNNEL = { "cf-ray": "8f3-abc", "cf-connecting-ip": "203.0.113.7" };
 function post(headers: Record<string, string> = {}): NextRequest {
   return new NextRequest("http://localhost:3000/api/auth/register", {
     method: "POST",
-    headers: { "content-type": "application/json", ...headers },
+    headers: {
+      "content-type": "application/json",
+      origin: "http://localhost:3000",
+      host: "localhost:3000",
+      ...headers,
+    },
     body: JSON.stringify({ username: "owner", password: "correct horse" }),
   });
 }
@@ -54,5 +59,17 @@ describe("POST /api/auth/register", () => {
     const res = await POST(post(TUNNEL));
     expect(res.status).toBe(200);
     expect(runtime.registerAccount).toHaveBeenCalled();
+  });
+
+  it("blocks cross-origin CSRF with 403 and text/plain simple requests with 415", async () => {
+    vi.mocked(runtime.getBootstrapState).mockResolvedValue({ needsClaim: true, hasExistingLibrary: true });
+
+    const crossOrigin = await POST(post({ origin: "https://evil.example" }));
+    expect(crossOrigin.status).toBe(403);
+    expect(runtime.registerAccount).not.toHaveBeenCalled();
+
+    const textPlain = await POST(post({ "content-type": "text/plain" }));
+    expect(textPlain.status).toBe(415);
+    expect(runtime.registerAccount).not.toHaveBeenCalled();
   });
 });

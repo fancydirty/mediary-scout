@@ -94,7 +94,8 @@ export async function POST(request: NextRequest) {
     // Never forward a previously saved Bot Token to a brand-new custom apiRoot host without explicit re-entry!
     const prevRootForOrigin = current.apiRoot || "https://api.telegram.org";
     const nextRootForOrigin = normalizedApiRoot || "https://api.telegram.org";
-    if (!submittedToken && current.token && !sameLlmOrigin(prevRootForOrigin, nextRootForOrigin)) {
+    const originChanged = !sameLlmOrigin(prevRootForOrigin, nextRootForOrigin);
+    if (!submittedToken && current.token && originChanged) {
       return NextResponse.json(
         { error: "更换自定义反代地址时，为防止旧 Bot Token 发往新主机，请重新粘贴 Bot Token 后保存。" },
         { status: 400 },
@@ -120,9 +121,23 @@ export async function POST(request: NextRequest) {
     }
 
     const nextEnabled = body.enabled !== undefined ? Boolean(body.enabled) : true;
-    await repo.setAccountSetting(accountId, CHANNEL_TG_BOT_TOKEN_KEY, effectiveToken);
-    await repo.setAccountSetting(accountId, CHANNEL_TG_API_ROOT_KEY, normalizedApiRoot);
-    await repo.setAccountSetting(accountId, CHANNEL_TG_ENABLED_KEY, nextEnabled ? "1" : "0");
+    const updates = [
+      { key: CHANNEL_TG_API_ROOT_KEY, value: normalizedApiRoot },
+      { key: CHANNEL_TG_BOT_TOKEN_KEY, value: effectiveToken },
+      { key: CHANNEL_TG_ENABLED_KEY, value: nextEnabled ? "1" : "0" },
+    ];
+    if (repo.setAccountSettingsBatch) {
+      await repo.setAccountSettingsBatch(accountId, updates);
+    } else {
+      // Sequential fallback: if apiRoot origin changed, wipe the old token FIRST, then write
+      // apiRoot before botToken so a concurrent reader can never pair the old token with the new root.
+      if (originChanged) {
+        await repo.setAccountSetting(accountId, CHANNEL_TG_BOT_TOKEN_KEY, "");
+      }
+      await repo.setAccountSetting(accountId, CHANNEL_TG_API_ROOT_KEY, normalizedApiRoot);
+      await repo.setAccountSetting(accountId, CHANNEL_TG_BOT_TOKEN_KEY, effectiveToken);
+      await repo.setAccountSetting(accountId, CHANNEL_TG_ENABLED_KEY, nextEnabled ? "1" : "0");
+    }
     await setTelegramStatus(repo, accountId, {
       state: nextEnabled ? "running" : "stopped",
       botUsername: verified.username,
