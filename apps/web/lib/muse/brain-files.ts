@@ -224,11 +224,15 @@ export function sanitizeMemoryKey(rawKey: string, fallbackPrefix: string, conten
     .replace(/[^a-z0-9:_-]/g, "_")
     .replace(/_+/g, "_")
     .slice(0, 60);
-  if (/^(?:taste|avoid|language|device):[a-z0-9_-]{2,}$/.test(cleaned)) {
+  if (/^(?:taste|avoid|language|device):(?=.*[a-z0-9])[a-z0-9_-]{2,}$/.test(cleaned)) {
     return cleaned;
   }
+  const explicitPrefixMatch = /^(taste|avoid|language|device):/i.exec(rawKey.trim());
+  const effectivePrefix = explicitPrefixMatch
+    ? explicitPrefixMatch[1]!.toLowerCase()
+    : fallbackPrefix;
   const hash = createHash("sha256").update(content, "utf8").digest("hex").slice(0, 8);
-  return `${fallbackPrefix}:m_${hash}`;
+  return `${effectivePrefix}:m_${hash}`;
 }
 
 /**
@@ -481,8 +485,17 @@ export async function applyConsolidatedMemories(input: {
 }
 
 export function inferMemoryPrefix(text: string): "taste" | "avoid" | "language" | "device" {
-  if (/不看|别推|避雷|讨厌|绝不|不要|拒绝|血腥|恐怖/.test(text)) return "avoid";
-  if (/字幕|原声|国配|粤语|日语|英语|双语|简繁|ASS|SRT/i.test(text)) return "language";
+  // 1. Positive override (double-negative): not an avoid rule; continue to remaining categories.
+  const hasPositiveOverride = /不讨厌|不排斥|不介意|不拒绝|并不怕|不怕/.test(text);
+  // 2. Language / subtitle / dubbing ("不要国配" is a language preference, not genre avoid).
+  if (/字幕|原声|国配|粤语|日语|英语|双语|简繁|简体|繁体|配音|ASS|SRT/i.test(text)) {
+    return "language";
+  }
+  // 3. Explicit avoidance intent ONLY (bare genre words like 恐怖/血腥/惊悚 never trigger avoid).
+  if (!hasPositiveOverride && /不看|别推|避雷|讨厌|绝不|不要|拒绝|受不了|不喜欢|反感|别再/.test(text)) {
+    return "avoid";
+  }
+  // 4. Device / drive habits, else general taste.
   if (/电视|TV|Apple TV|Infuse|IINA|PotPlayer|mpv|投影|客厅|Mac|iPad|手机|115|夸克|网盘|4K|HDR|杜比/i.test(text)) {
     return "device";
   }
@@ -583,9 +596,11 @@ export async function extractImportedMemories(input: {
           const rec = item as { key?: unknown; content?: unknown };
           const content = typeof rec.content === "string" ? rec.content.trim().slice(0, 200) : "";
           if (content.length < 2) continue;
+          const rawKeyStr = typeof rec.key === "string" ? rec.key.trim() : "";
+          const explicitPrefix = /^(taste|avoid|language|device):/i.exec(rawKeyStr);
           const key = sanitizeMemoryKey(
-            typeof rec.key === "string" ? rec.key : "",
-            inferMemoryPrefix(content),
+            rawKeyStr,
+            explicitPrefix ? explicitPrefix[1]!.toLowerCase() : inferMemoryPrefix(content),
             content,
           );
           if (seen.has(key)) continue;

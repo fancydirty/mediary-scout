@@ -743,7 +743,8 @@ export function createMuseTools(opts: CreateMuseToolsOptions) {
     }),
 
     fetchSubtitles: tool({
-      description: "为指定影片搜索并自动导入外挂中文字幕（高危写库操作：系统会自动弹出审批卡由用户确认后执行）",
+      description:
+        "为指定影片搜索并自动导入外挂中文字幕（高危写库操作：系统会自动弹出审批卡由用户确认后执行。把用户的语言/字幕要求写进 reason，系统会据此挑选字幕包）",
       inputSchema: BaseApprovalSchema.extend({
         mediaType: z.enum(["movie", "tv", "anime"]).default("movie"),
         seasonNumber: z.number().int().min(1).max(200).optional(),

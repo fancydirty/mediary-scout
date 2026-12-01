@@ -1,8 +1,34 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { InMemoryWorkflowRepository } from "@media-track/workflow";
+import {
+  InMemoryWorkflowRepository,
+  createEpisodeStates,
+  parseTitleIntentNoteSetting,
+} from "@media-track/workflow";
 
 const queueCandidateTrackingMock = vi.fn();
+const queueCandidateSeriesMock = vi.fn();
+const createSubtitleProviderMock = vi.fn();
+const ingestSubtitleMock = vi.fn();
+const rankSubtitleCandidatesMock = vi.fn();
 const state = vi.hoisted(() => ({ repo: null as InMemoryWorkflowRepository | null }));
+
+vi.mock("@media-track/workflow", async () => {
+  const actual = await vi.importActual<typeof import("@media-track/workflow")>("@media-track/workflow");
+  return {
+    ...actual,
+    createSubtitleProviderFromConfig: (...args: unknown[]) => createSubtitleProviderMock(...args),
+    ingestAssrtSubtitlePackage: (...args: unknown[]) => ingestSubtitleMock(...args),
+  };
+});
+
+vi.mock("./subtitle-pick", async () => {
+  const actual = await vi.importActual<typeof import("./subtitle-pick")>("./subtitle-pick");
+  return {
+    ...actual,
+    rankSubtitleCandidates: (...args: Parameters<typeof actual.rankSubtitleCandidates>) =>
+      rankSubtitleCandidatesMock(...args),
+  };
+});
 
 vi.mock("../workflow-runtime", async () => {
   const actual = await vi.importActual<typeof import("../workflow-runtime")>("../workflow-runtime");
@@ -10,6 +36,8 @@ vi.mock("../workflow-runtime", async () => {
     ...actual,
     getWorkflowRepository: () => state.repo!,
     queueCandidateTracking: (...args: unknown[]) => queueCandidateTrackingMock(...args),
+    queueCandidateSeries: (...args: unknown[]) => queueCandidateSeriesMock(...args),
+    resolveAgentModelConfig: async () => ({ baseURL: "", modelId: "", apiKey: "" }),
   };
 });
 
@@ -30,6 +58,10 @@ describe("executeMuseAction single-key durable CAS lock", () => {
   beforeEach(() => {
     clearMuseActionIdempotencyCacheForTests();
     queueCandidateTrackingMock.mockReset();
+    queueCandidateSeriesMock.mockReset();
+    createSubtitleProviderMock.mockReset();
+    ingestSubtitleMock.mockReset();
+    rankSubtitleCandidatesMock.mockReset();
     state.repo = new InMemoryWorkflowRepository();
   });
 
@@ -201,5 +233,466 @@ describe("executeMuseAction single-key durable CAS lock", () => {
     expect(second.ok).toBe(true);
     expect(second.status).toBe("queued");
     expect(queueCandidateTrackingMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes title_intent_note BEFORE queueing acquire_movie/acquire_series, clears on unsupported, and skips blank reason (B2-4)", async () => {
+    const repo = state.repo!;
+    const accountId = "acct_intent_note";
+    const order: string[] = [];
+
+    const origSet = repo.setAccountSetting.bind(repo);
+    vi.spyOn(repo, "setAccountSetting").mockImplementation(async (acct, key, val) => {
+      if (key.startsWith("title_intent_note:")) {
+        order.push(`set:${key}:${val ? "nonempty" : "empty"}`);
+      }
+      return origSet(acct, key, val);
+    });
+
+    queueCandidateTrackingMock.mockImplementationOnce(async () => {
+      order.push("queue_movie");
+      return { status: "queued", workflowRunId: "run_1" };
+    });
+
+    const movieRes = await executeMuseAction({
+      input: {
+        action: "acquire_movie",
+        tmdbId: 693134,
+        mediaType: "movie",
+        title: "沙丘2",
+        reason: "  要 4K HDR10\n不要国配  ",
+      },
+      accountId,
+      scope: { accountId, connectedStorageId: null },
+    });
+    expect(movieRes.ok).toBe(true);
+    expect(order).toEqual(["set:title_intent_note:movie:693134:nonempty", "queue_movie"]);
+    const savedMovieNote = parseTitleIntentNoteSetting(
+      await repo.getAccountSetting(accountId, "title_intent_note:movie:693134"),
+    );
+    expect(savedMovieNote).toMatchObject({
+      v: 1,
+      note: "要 4K HDR10 不要国配",
+      source: "muse_approval",
+    });
+
+    // Unsupported -> clears note back to ""
+    order.length = 0;
+    queueCandidateSeriesMock.mockImplementationOnce(async () => {
+      order.push("queue_series");
+      return { status: "unsupported", message: "网盘掉线" };
+    });
+    const unsupportedRes = await executeMuseAction({
+      input: {
+        action: "acquire_series",
+        tmdbId: 95479,
+        mediaType: "anime",
+        title: "咒术回战",
+        reason: "只要 1080p 简日双语",
+      },
+      accountId,
+      scope: { accountId, connectedStorageId: null },
+    });
+    expect(unsupportedRes.ok).toBe(false);
+    expect(order).toEqual([
+      "set:title_intent_note:anime:95479:nonempty",
+      "queue_series",
+      "set:title_intent_note:anime:95479:empty",
+    ]);
+    expect(await repo.getAccountSetting(accountId, "title_intent_note:anime:95479")).toBe("");
+
+    // Blank reason -> zero writes to title_intent_note
+    order.length = 0;
+    queueCandidateTrackingMock.mockResolvedValueOnce({ status: "queued" });
+    await executeMuseAction({
+      input: {
+        action: "acquire_movie",
+        tmdbId: 157336,
+        mediaType: "movie",
+        title: "星际穿越",
+        reason: "   ",
+      },
+      accountId,
+      scope: { accountId, connectedStorageId: null },
+    });
+    expect(order).toEqual([]);
+    expect(await repo.getAccountSetting(accountId, "title_intent_note:movie:157336")).toBeNull();
+  });
+
+  it("fetch_subtitles delegates ordering to rankSubtitleCandidates with language:* memories and tries orderedIds in sequence (B2-4)", async () => {
+    const repo = state.repo!;
+    const accountId = "acct_sub_pick";
+    await repo.setAccountSetting(accountId, "assrt_token", "tok_test");
+    await repo.upsertUserMemory({
+      id: "m_lang",
+      accountId,
+      key: "language:bilingual",
+      content: "偏好繁体双语 ASS 字幕",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    await repo.upsertUserMemory({
+      id: "m_taste",
+      accountId,
+      key: "taste:scifi",
+      content: "喜欢硬科幻",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+
+    const detailOrder: number[] = [];
+    createSubtitleProviderMock.mockReturnValue({
+      search: async () => [
+        { id: 101, title: "First.srt", lang: "简体", source: "assrt", voteScore: 10 },
+        { id: 202, title: "[TS字幕组] Second.ass", lang: "繁体双语", source: "assrt", voteScore: 20 },
+        { id: 303, title: "Third.ass", lang: "繁体双语", source: "assrt", voteScore: 15 },
+      ],
+      detail: async (id: number) => {
+        detailOrder.push(id);
+        return [{ fileName: `sub_${id}.ass`, url: `https://example.com/${id}.ass` }];
+      },
+    });
+
+    rankSubtitleCandidatesMock.mockResolvedValue({
+      orderedIds: ["202", "303"],
+      usedLlm: true,
+      rationale: "匹配繁体双语",
+    });
+
+    // First candidate (202) fails ingest -> falls back to second candidate (303) which succeeds
+    ingestSubtitleMock
+      .mockResolvedValueOnce({ status: "failed", landedCount: 0, deduplicatedCount: 0, error: "bad archive" })
+      .mockResolvedValueOnce({ status: "succeeded", landedCount: 1, deduplicatedCount: 0 });
+
+    const res = await executeMuseAction({
+      input: {
+        action: "fetch_subtitles",
+        tmdbId: 693134,
+        mediaType: "movie",
+        title: "沙丘2",
+        reason: "请找繁体双语特效字幕",
+      },
+      accountId,
+      scope: { accountId, connectedStorageId: null },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.landedCount).toBe(1);
+    expect(rankSubtitleCandidatesMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "沙丘2",
+        mediaType: "movie",
+        reason: "请找繁体双语特效字幕",
+        languageMemories: ["偏好繁体双语 ASS 字幕"],
+      }),
+    );
+    expect(detailOrder).toEqual([202, 303]);
+  });
+
+  it("wires title_intent_note strictly to matching (mediaType, tmdbId) in buildAccountContextResolver and clears on full untrackTrackedTitle", async () => {
+    const prevSqlite = process.env.MEDIA_TRACK_SQLITE_PATH;
+    const prevPg = process.env.MEDIA_TRACK_POSTGRES_URL;
+    process.env.MEDIA_TRACK_SQLITE_PATH = ":memory:";
+    delete process.env.MEDIA_TRACK_POSTGRES_URL;
+    try {
+      const actualRt = await vi.importActual<typeof import("../workflow-runtime")>("../workflow-runtime");
+      const sqliteRepo = actualRt.getWorkflowRepository();
+      const accountId = "acct_default";
+
+      await sqliteRepo.setAccountSetting(accountId, "selection_preference", "全局优先 1080p");
+      await sqliteRepo.setAccountSetting(
+        accountId,
+        "title_intent_note:tv:95479",
+        JSON.stringify({
+          v: 1,
+          note: "本片要 4K HDR、不要国配",
+          createdAt: "2026-12-02T00:00:00.000Z",
+          source: "muse_approval",
+        }),
+      );
+
+      const resolverFor95479 = actualRt.buildAccountContextResolver(() => ({
+        mediaType: "anime",
+        tmdbId: 95479,
+      }));
+      const ctx95479 = await resolverFor95479(accountId, null);
+      expect(ctx95479.selectionPreference).toContain("全局优先 1080p");
+      expect(ctx95479.selectionPreference).toContain("本片要 4K HDR、不要国配");
+
+      // Different tmdbId or movie with same numeric id MUST NOT inherit tv:95479's note!
+      const resolverForMovieSameId = actualRt.buildAccountContextResolver(() => ({
+        mediaType: "movie",
+        tmdbId: 95479,
+      }));
+      const ctxMovieSameId = await resolverForMovieSameId(accountId, null);
+      expect(ctxMovieSameId.selectionPreference).toBe("全局优先 1080p");
+
+      // Seed two tracked seasons for tv:95479 -> untracking a single season preserves note; untracking whole title clears it!
+      for (const sNum of [1, 2]) {
+        const seasonId = `tmdb_tv_95479_s${sNum}`;
+        await sqliteRepo.saveWorkflowRunSnapshot({
+          accountId,
+          connectedStorageId: null,
+          title: {
+            id: "tmdb_tv_95479",
+            tmdbId: 95479,
+            type: "anime",
+            title: "咒术回战",
+            originalTitle: "Jujutsu Kaisen",
+            year: 2020,
+            aliases: [],
+          },
+          season: {
+            id: seasonId,
+            mediaTitleId: "tmdb_tv_95479",
+            seasonNumber: sNum,
+            status: "active",
+            qualityPreference: "1080p",
+            storageDirectoryId: `dir_s${sNum}`,
+            totalEpisodes: 12,
+            latestAiredEpisode: 12,
+            latestAiredSource: "metadata",
+          },
+          workflowRun: {
+            id: `run_seed_s${sNum}`,
+            kind: "type2_init",
+            status: "succeeded",
+            trackedSeasonId: seasonId,
+            startedAt: "2026-12-01T00:00:00.000Z",
+            finishedAt: "2026-12-01T00:01:00.000Z",
+            auditEvents: [],
+          },
+          episodes: createEpisodeStates({
+            trackedSeasonId: seasonId,
+            seasonNumber: sNum,
+            totalEpisodes: 12,
+            latestAiredEpisode: 12,
+          }),
+          resourceSnapshots: [],
+          decisions: [],
+          transferAttempts: [],
+          notifications: [],
+        });
+      }
+
+      // Single-season untrack (seasonNumber = 2) -> note stays intact
+      const partialUntrack = await actualRt.untrackTrackedTitle(95479, undefined, "tv", 2);
+      expect(partialUntrack.status).toBe("untracked");
+      expect(await sqliteRepo.getAccountSetting(accountId, "title_intent_note:tv:95479")).toContain("本片要 4K HDR");
+
+      // Whole-title untrack (seasonNumber = undefined) -> clears note to ""
+      const fullUntrack = await actualRt.untrackTrackedTitle(95479, undefined, "tv");
+      expect(fullUntrack.status).toBe("untracked");
+      expect(await sqliteRepo.getAccountSetting(accountId, "title_intent_note:tv:95479")).toBe("");
+    } finally {
+      if (prevSqlite === undefined) delete process.env.MEDIA_TRACK_SQLITE_PATH;
+      else process.env.MEDIA_TRACK_SQLITE_PATH = prevSqlite;
+      if (prevPg === undefined) delete process.env.MEDIA_TRACK_POSTGRES_URL;
+      else process.env.MEDIA_TRACK_POSTGRES_URL = prevPg;
+    }
+  });
+
+  it("propagates title_intent_note into selection_preference_applied audit event across queued run and scheduled patrol without leaking to other shows", async () => {
+    const prevSqlite = process.env.MEDIA_TRACK_SQLITE_PATH;
+    const prevPg = process.env.MEDIA_TRACK_POSTGRES_URL;
+    const prevAdapter = process.env.MEDIA_TRACK_AGENT_ADAPTER;
+    const prevStorage = process.env.MEDIA_TRACK_STORAGE_ADAPTER;
+    process.env.MEDIA_TRACK_SQLITE_PATH = ":memory:";
+    delete process.env.MEDIA_TRACK_POSTGRES_URL;
+    process.env.MEDIA_TRACK_AGENT_ADAPTER = "fake";
+    process.env.MEDIA_TRACK_STORAGE_ADAPTER = "fake";
+    try {
+      vi.resetModules();
+      const actualRt = await vi.importActual<typeof import("../workflow-runtime")>("../workflow-runtime");
+      const sqliteRepo = actualRt.getWorkflowRepository();
+      const accountId = "acct_default";
+
+      await sqliteRepo.setAccountSetting(accountId, "selection_preference", "全局默认偏好");
+      await sqliteRepo.setAccountSetting(
+        accountId,
+        "title_intent_note:tv:1001",
+        JSON.stringify({
+          v: 1,
+          note: "只收 4K HDR、不要国配",
+          createdAt: "2026-12-02T00:00:00.000Z",
+          source: "muse_approval",
+        }),
+      );
+
+      // Seed Show A (tmdbId 1001, with note) as queued type2_init + Show B (tmdbId 2002, no note) as active tracked season with missing episode
+      await sqliteRepo.saveWorkflowRunSnapshot({
+        accountId,
+        connectedStorageId: null,
+        title: {
+          id: "tmdb_tv_1001",
+          tmdbId: 1001,
+          type: "tv",
+          title: "测试剧集甲",
+          originalTitle: "Show A",
+          year: 2025,
+          aliases: [],
+        },
+        season: {
+          id: "tmdb_tv_1001_s1",
+          mediaTitleId: "tmdb_tv_1001",
+          seasonNumber: 1,
+          status: "active",
+          qualityPreference: "4K",
+          storageDirectoryId: "",
+          totalEpisodes: 2,
+          latestAiredEpisode: 2,
+          latestAiredSource: "metadata",
+        },
+        workflowRun: {
+          id: "run_queued_1001",
+          kind: "type2_init",
+          status: "queued",
+          trackedSeasonId: "tmdb_tv_1001_s1",
+          startedAt: "2026-12-02T01:00:00.000Z",
+          finishedAt: null,
+          auditEvents: [],
+        },
+        episodes: createEpisodeStates({
+          trackedSeasonId: "tmdb_tv_1001_s1",
+          seasonNumber: 1,
+          totalEpisodes: 2,
+          latestAiredEpisode: 2,
+        }),
+        resourceSnapshots: [],
+        decisions: [],
+        transferAttempts: [],
+        notifications: [],
+      });
+
+      const queuedOutcome = await actualRt.runNextQueuedWorkflow();
+      expect(queuedOutcome.status).toBe("ran");
+      const snap1001 = await sqliteRepo.getWorkflowRunSnapshot("run_queued_1001", {
+        accountId,
+        connectedStorageId: null,
+      });
+      const prefEvent1001 = snap1001?.workflowRun.auditEvents.find(
+        (e) => e.type === "selection_preference_applied",
+      );
+      expect(String(prefEvent1001?.data?.["preference"] ?? "")).toContain("只收 4K HDR、不要国配");
+
+      // Now seed Show A (missing E02) and Show B (missing E01, no note) for scheduled patrol
+      await sqliteRepo.saveWorkflowRunSnapshot({
+        accountId,
+        connectedStorageId: null,
+        title: {
+          id: "tmdb_tv_1001",
+          tmdbId: 1001,
+          type: "tv",
+          title: "测试剧集甲",
+          originalTitle: "Show A",
+          year: 2025,
+          aliases: [],
+        },
+        season: {
+          id: "tmdb_tv_1001_s1",
+          mediaTitleId: "tmdb_tv_1001",
+          seasonNumber: 1,
+          status: "active",
+          qualityPreference: "4K",
+          storageDirectoryId: "dir_a",
+          totalEpisodes: 2,
+          latestAiredEpisode: 2,
+          latestAiredSource: "metadata",
+        },
+        workflowRun: {
+          id: "run_reset_a",
+          kind: "type2_init",
+          status: "succeeded",
+          trackedSeasonId: "tmdb_tv_1001_s1",
+          startedAt: "2026-12-02T01:05:00.000Z",
+          finishedAt: "2026-12-02T01:06:00.000Z",
+          auditEvents: [],
+        },
+        episodes: createEpisodeStates({
+          trackedSeasonId: "tmdb_tv_1001_s1",
+          seasonNumber: 1,
+          totalEpisodes: 2,
+          latestAiredEpisode: 2,
+        }),
+        resourceSnapshots: [],
+        decisions: [],
+        transferAttempts: [],
+        notifications: [],
+      });
+
+      await sqliteRepo.saveWorkflowRunSnapshot({
+        accountId,
+        connectedStorageId: null,
+        title: {
+          id: "tmdb_tv_2002",
+          tmdbId: 2002,
+          type: "tv",
+          title: "测试剧集乙",
+          originalTitle: "Show B",
+          year: 2025,
+          aliases: [],
+        },
+        season: {
+          id: "tmdb_tv_2002_s1",
+          mediaTitleId: "tmdb_tv_2002",
+          seasonNumber: 1,
+          status: "active",
+          qualityPreference: "4K",
+          storageDirectoryId: "dir_b",
+          totalEpisodes: 2,
+          latestAiredEpisode: 2,
+          latestAiredSource: "metadata",
+        },
+        workflowRun: {
+          id: "run_seed_b",
+          kind: "type2_init",
+          status: "succeeded",
+          trackedSeasonId: "tmdb_tv_2002_s1",
+          startedAt: "2026-12-02T01:05:00.000Z",
+          finishedAt: "2026-12-02T01:06:00.000Z",
+          auditEvents: [],
+        },
+        episodes: createEpisodeStates({
+          trackedSeasonId: "tmdb_tv_2002_s1",
+          seasonNumber: 1,
+          totalEpisodes: 2,
+          latestAiredEpisode: 2,
+        }),
+        resourceSnapshots: [],
+        decisions: [],
+        transferAttempts: [],
+        notifications: [],
+      });
+
+      const sweep = await actualRt.runScheduledType3({ force: true });
+      const outA = sweep.outcomes.find((o) => o.trackedSeasonId === "tmdb_tv_1001_s1");
+      const outB = sweep.outcomes.find((o) => o.trackedSeasonId === "tmdb_tv_2002_s1");
+      expect(outA?.status).toBe("ran");
+      expect(outB?.status).toBe("ran");
+      if (outA?.status === "ran" && outB?.status === "ran") {
+        const patrolSnapA = await sqliteRepo.getWorkflowRunSnapshot(outA.workflowRunId, {
+          accountId,
+          connectedStorageId: null,
+        });
+        const patrolSnapB = await sqliteRepo.getWorkflowRunSnapshot(outB.workflowRunId, {
+          accountId,
+          connectedStorageId: null,
+        });
+        const prefA = patrolSnapA?.workflowRun.auditEvents.find(
+          (e) => e.type === "selection_preference_applied",
+        )?.data?.["preference"];
+        const prefB = patrolSnapB?.workflowRun.auditEvents.find(
+          (e) => e.type === "selection_preference_applied",
+        )?.data?.["preference"];
+        expect(String(prefA ?? "")).toContain("只收 4K HDR、不要国配");
+        expect(prefB).toBe("全局默认偏好");
+      }
+    } finally {
+      if (prevSqlite === undefined) delete process.env.MEDIA_TRACK_SQLITE_PATH;
+      else process.env.MEDIA_TRACK_SQLITE_PATH = prevSqlite;
+      if (prevPg === undefined) delete process.env.MEDIA_TRACK_POSTGRES_URL;
+      else process.env.MEDIA_TRACK_POSTGRES_URL = prevPg;
+      if (prevAdapter === undefined) delete process.env.MEDIA_TRACK_AGENT_ADAPTER;
+      else process.env.MEDIA_TRACK_AGENT_ADAPTER = prevAdapter;
+      if (prevStorage === undefined) delete process.env.MEDIA_TRACK_STORAGE_ADAPTER;
+      else process.env.MEDIA_TRACK_STORAGE_ADAPTER = prevStorage;
+    }
   });
 });

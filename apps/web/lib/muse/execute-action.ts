@@ -1,9 +1,14 @@
 import { randomUUID } from "node:crypto";
+import type { LanguageModel } from "ai";
 import {
   MUSE_TOOL_CALL_SETTING_PREFIX,
+  buildTitleIntentNoteSettingKey,
+  createAgentModel,
   createSubtitleProviderFromConfig,
   hasAnySubtitleSource,
   ingestAssrtSubtitlePackage,
+  llmConfigError,
+  normalizeTitleIntentNote,
   parseDurableMuseToolCallSetting,
   queueReplaceRequest,
   type DurableMuseToolCallRecord,
@@ -20,7 +25,9 @@ import {
   getWorkflowRepository,
   queueCandidateSeries,
   queueCandidateTracking,
+  resolveAgentModelConfig,
 } from "../workflow-runtime";
+import { rankSubtitleCandidates } from "./subtitle-pick";
 
 export const MuseActionTypeSchema = z.enum([
   "acquire_movie",
@@ -437,7 +444,24 @@ async function performMuseAction(
 
   if (action === "acquire_movie") {
     markSideEffectStarted?.();
+    const note = normalizeTitleIntentNote(reason);
+    const intentKey = buildTitleIntentNoteSettingKey("movie", tmdbId);
+    if (note) {
+      await repo.setAccountSetting(
+        accountId,
+        intentKey,
+        JSON.stringify({
+          v: 1,
+          note,
+          createdAt: new Date().toISOString(),
+          source: "muse_approval",
+        }),
+      );
+    }
     const res = await queueCandidateTracking(candidateId, targetStorageId ?? undefined, accountId);
+    if (res.status === "unsupported" && note) {
+      await repo.setAccountSetting(accountId, intentKey, "").catch(() => undefined);
+    }
     const ok = res.status === "queued" || res.status === "already_tracked" || res.status === "already_running";
     const errMsg = res.status === "unsupported" ? res.message : undefined;
     const msg =
@@ -453,7 +477,24 @@ async function performMuseAction(
 
   if (action === "acquire_series") {
     markSideEffectStarted?.();
+    const note = normalizeTitleIntentNote(reason);
+    const intentKey = buildTitleIntentNoteSettingKey(mediaType, tmdbId);
+    if (note) {
+      await repo.setAccountSetting(
+        accountId,
+        intentKey,
+        JSON.stringify({
+          v: 1,
+          note,
+          createdAt: new Date().toISOString(),
+          source: "muse_approval",
+        }),
+      );
+    }
     const res = await queueCandidateSeries(candidateId, targetStorageId ?? undefined, accountId);
+    if (res.status === "unsupported" && note) {
+      await repo.setAccountSetting(accountId, intentKey, "").catch(() => undefined);
+    }
     const ok = res.status === "queued" || res.status === "already_tracked" || res.status === "already_running";
     const errMsg = res.status === "unsupported" ? res.message : undefined;
     const msg =
@@ -517,7 +558,7 @@ async function performMuseAction(
   }
 
   // action === "fetch_subtitles"
-  const scopedSettings = getAccountScopedSettings(accountId);
+  const scopedSettings = getAccountScopedSettings(accountId, repo);
   const subtitleCfg: { assrtToken?: string; subdlApiKey?: string; xunleiEnabled?: boolean } =
     typeof getAccountSubtitleConfig === "function"
       ? await getAccountSubtitleConfig(scopedSettings)
@@ -549,33 +590,59 @@ async function performMuseAction(
     };
   }
 
-  // Score candidates to prefer bilingual/simplified Chinese, direct text files (.srt/.ass),
-  // season matches, and higher community vote scores, then try top candidates with fallback.
-  const seasonTagRe = seasonNumber
-    ? new RegExp(`(?:s0?${seasonNumber}\\b|第\\s*0?${seasonNumber}\\s*季|season\\s*0?${seasonNumber}\\b)`, "i")
-    : null;
-  const rankedCandidates = [...candidates].sort((a, b) => {
-    const score = (c: (typeof candidates)[number]) => {
-      let s = typeof c.voteScore === "number" ? Math.min(30, c.voteScore) : 0;
-      const hay = `${c.lang} ${c.title}`;
-      if (/双语|中英|简英/.test(hay)) s += 35;
-      else if (/简体|简中|chs/i.test(hay)) s += 26;
-      else if (/繁体|繁中|中文|cht/i.test(hay)) s += 16;
-      if (mediaType === "movie") {
-        if (c.source === "xunlei") s += 12; // Direct single .srt/.ass without archive failures
-      } else {
-        // For TV/anime seasons, prefer multi-episode season archives (assrt/subdl) ahead of single-episode files
-        if (c.source === "assrt" || c.source === "subdl") s += 14;
-      }
-      if (seasonTagRe && seasonTagRe.test(hay)) s += 20;
-      if (/\.(?:rar|7z)\b/i.test(c.title)) s -= 25;
-      if (/\b(?:HDTS|CAM|TS)\b/i.test(c.title)) s -= 20;
-      return s;
-    };
-    return score(b) - score(a);
-  });
-
   const normalizedType: MediaType = mediaType;
+  let subtitleModel: LanguageModel | null = null;
+  try {
+    const llmCfg = await resolveAgentModelConfig(scopedSettings);
+    if (!llmConfigError(llmCfg)) {
+      const isOwner = true;
+      subtitleModel = createAgentModel({
+        ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
+        ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
+        ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
+        providerName: "mediary-muse-subtitle",
+        ssrfPolicy: {
+          blockPrivateAndLoopback: !isOwner,
+          requireHttps: !isOwner,
+        },
+      });
+    }
+  } catch {
+    subtitleModel = null;
+  }
+
+  const allMemories = repo.listUserMemories
+    ? await repo.listUserMemories(accountId).catch(() => [])
+    : [];
+  const languageMemories = allMemories
+    .filter((m) => m.key.startsWith("language:"))
+    .map((m) => m.content.trim())
+    .filter(Boolean)
+    .slice(0, 8);
+
+  const ranked = await rankSubtitleCandidates({
+    model: subtitleModel,
+    title,
+    mediaType: normalizedType,
+    ...(seasonNumber ? { seasonNumber } : {}),
+    ...(reason ? { reason } : {}),
+    languageMemories,
+    candidates: candidates.map((c) => ({
+      id: String(c.id),
+      title: c.title,
+      lang: c.lang,
+      source: c.source ?? "assrt",
+      ...(typeof c.voteScore === "number" ? { voteScore: c.voteScore } : {}),
+    })),
+    ...(signal ? { signal } : {}),
+  });
+  if (signal?.aborted) return leaseLostResult();
+
+  const candidateById = new Map(candidates.map((c) => [String(c.id), c]));
+  const rankedCandidates = ranked.orderedIds
+    .map((id) => candidateById.get(id))
+    .filter((c): c is (typeof candidates)[number] => c !== undefined);
+
   const maxAttempts = Math.min(5, rankedCandidates.length);
   let lastError: string | undefined;
   let lastStatus: string = "empty_subtitle_package";

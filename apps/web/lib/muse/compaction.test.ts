@@ -518,4 +518,76 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("adopts valid model-provided memory prefixes directly in compaction without overriding via inferMemoryPrefix (B2-5)", async () => {
+    const replyContent = JSON.stringify({
+      memoriesToSave: [
+        // Content contains "不要" which would infer "avoid", but model explicitly gave valid `taste:` prefix!
+        { key: "taste:fast_paced_horror", content: "喜欢快节奏恐怖片，不要拖沓铺垫" },
+        // Model gave valid prefix with non-ASCII slug -> preserves `taste:` prefix on hashed fallback
+        { key: "taste:恐怖电影", content: "不要太无聊，最爱经典血腥 cult 片" },
+        // Model gave NO valid prefix -> falls back to `inferMemoryPrefix` ("language")
+        { key: "no_mandarin_dub", content: "不要国配，只看原声中字" },
+      ],
+      summary: "【明确约束与口味】\n- 喜欢快节奏恐怖片，不要国配",
+    });
+
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "chatcmpl_prefix",
+            object: "chat.completion",
+            created: 1732924800,
+            model: "test-prefix",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: replyContent },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 100, completion_tokens: 60, total_tokens: 160 },
+          }),
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const baseURL = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}/v1`;
+    const model = createOpenAICompatible({ name: "prefix-test", baseURL, apiKey: "k" }).chatModel("test-prefix");
+
+    try {
+      const repo = new InMemoryWorkflowRepository();
+      for (let i = 0; i < 26; i += 1) {
+        await repo.appendMuseMessage({
+          id: `pf_${String(i).padStart(2, "0")}`,
+          accountId: "acct_prefix_keep",
+          role: i % 2 === 0 ? "user" : "assistant",
+          partsJson: JSON.stringify([{ type: "text", text: `对话消息 ${i}` }]),
+          channel: "web",
+          createdAt: new Date(Date.UTC(2026, 11, 1, 0, i)).toISOString(),
+        });
+      }
+
+      await maybeCompactMuseThread({
+        repo,
+        accountId: "acct_prefix_keep",
+        model,
+        nowIso: "2026-12-02T00:00:00.000Z",
+      });
+
+      const saved = await repo.listUserMemories("acct_prefix_keep");
+      const keys = saved.map((m) => m.key);
+      expect(keys).toContain("taste:fast_paced_horror");
+      expect(keys.some((k) => /^taste:m_[0-9a-f]{8}$/.test(k))).toBe(true);
+      expect(keys.some((k) => /^language:m_[0-9a-f]{8}$/.test(k))).toBe(true);
+      expect(keys.some((k) => k.startsWith("avoid:"))).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

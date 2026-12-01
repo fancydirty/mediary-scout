@@ -15,6 +15,7 @@ import {
 import {
   SpaceRecipeSchema,
   deriveRuleSummary,
+  hasPrecedingNegationCue,
   tuneSpaceRecipeWithMatchInfo,
   type SpaceRecipe,
 } from "./recipe";
@@ -276,11 +277,6 @@ async function composeSpecWithLlm(
 export async function tuneSpaceDocumentWithLlm(
   input: TuneSpaceDocumentInput,
 ): Promise<TuneSpaceDocumentResult> {
-  const deterministic = tuneSpaceRecipeWithMatchInfo(input.baseDoc.query, input.instruction);
-  const hasDeterministicLayoutHint = /追更栏|追更日历|播出排期|片源巡检|网盘状态|异常监控|双栏|并排|分栏/.test(
-    input.instruction,
-  );
-
   if (input.model) {
     const llmQuery = await tuneQueryRulesWithLlm(
       input.baseDoc.query,
@@ -288,36 +284,65 @@ export async function tuneSpaceDocumentWithLlm(
       input.librarySamples,
       input.model,
     );
-    const effectiveQuery = llmQuery ?? deterministic.recipe;
+    if (!llmQuery) {
+      return {
+        doc: input.baseDoc,
+        recipe: input.baseDoc.query,
+        source: "unchanged",
+        unchanged: true,
+        message: "AI 模型这次没能给出可用的调整，已保留当前空间，请稍后重试或换个说法",
+      };
+    }
+
     const composedSpec = await composeSpecWithLlm(
       input.baseDoc.spec,
       input.instruction,
-      effectiveQuery,
+      llmQuery,
       input.runtimeStats,
       input.model,
     );
 
     if (composedSpec) {
       return {
-        doc: { version: 2, query: effectiveQuery, spec: composedSpec },
-        recipe: effectiveQuery,
+        doc: { version: 2, query: llmQuery, spec: composedSpec },
+        recipe: llmQuery,
         source: "llm",
       };
     }
 
-    if (llmQuery) {
-      const fallbackSpec = buildDeterministicSpecFromInstruction(effectiveQuery, input.instruction, input.slug);
-      return {
-        doc: { version: 2, query: effectiveQuery, spec: fallbackSpec },
-        recipe: effectiveQuery,
-        source: "partial",
-      };
+    const fallbackSpec = buildDeterministicSpecFromInstruction(llmQuery, input.instruction, input.slug);
+    return {
+      doc: { version: 2, query: llmQuery, spec: fallbackSpec },
+      recipe: llmQuery,
+      source: "partial",
+    };
+  }
+
+  const deterministic = tuneSpaceRecipeWithMatchInfo(input.baseDoc.query, input.instruction);
+  const layoutHintRe = /追更栏|追更日历|播出排期|片源巡检|网盘状态|异常监控|双栏|并排|分栏/g;
+  let hasPositiveLayoutHint = false;
+  let negatedLayoutHint = false;
+  for (const m of input.instruction.matchAll(layoutHintRe)) {
+    if (hasPrecedingNegationCue(input.instruction, m.index ?? 0)) {
+      negatedLayoutHint = true;
+    } else {
+      hasPositiveLayoutHint = true;
     }
   }
 
-  // Honest fallback guard: when LLM failed/unavailable AND ZERO deterministic rules matched,
+  if ((deterministic.negationDetected || negatedLayoutHint) && !deterministic.explicitNegationMatched) {
+    return {
+      doc: input.baseDoc,
+      recipe: input.baseDoc.query,
+      source: "unchanged",
+      unchanged: true,
+      message: "离线模式看不懂带否定的说法，已保留当前空间；配置 AI 模型后可用自然语言精调",
+    };
+  }
+
+  // Honest fallback guard: when offline AND ZERO deterministic rules matched,
   // NEVER clobber the user's existing custom Spec or claim "已按你的偏好调整"!
-  if (!deterministic.matched && !hasDeterministicLayoutHint) {
+  if (!deterministic.matched && !hasPositiveLayoutHint) {
     return {
       doc: input.baseDoc,
       recipe: input.baseDoc.query,
@@ -348,9 +373,17 @@ export function buildDeterministicSpecFromInstruction(
   const rootEl = base.elements[base.root];
   if (!rootEl || !Array.isArray(rootEl.children)) return base;
 
-  const wantsAiring = /追更栏|追更日历|播出排期/.test(instruction) && !base.elements["airingRail"];
-  const wantsHealth = /片源巡检|网盘状态|异常监控/.test(instruction) && !base.elements["healthPanel"];
-  const wantsTwoCol = /双栏|并排|分栏/.test(instruction);
+  const hasUnnegatedHint = (re: RegExp): boolean => {
+    const globalRe = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+    for (const m of instruction.matchAll(globalRe)) {
+      if (!hasPrecedingNegationCue(instruction, m.index ?? 0)) return true;
+    }
+    return false;
+  };
+
+  const wantsAiring = hasUnnegatedHint(/追更栏|追更日历|播出排期/) && !base.elements["airingRail"];
+  const wantsHealth = hasUnnegatedHint(/片源巡检|网盘状态|异常监控/) && !base.elements["healthPanel"];
+  const wantsTwoCol = hasUnnegatedHint(/双栏|并排|分栏/);
 
   if (wantsTwoCol && wantsAiring && wantsHealth) {
     base.elements["opsGrid"] = {

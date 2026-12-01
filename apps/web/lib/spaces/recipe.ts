@@ -263,15 +263,45 @@ export function filterAndSortSpaceEntries(
   });
 }
 
+export interface DeterministicTuneResult {
+  recipe: SpaceRecipe;
+  matched: boolean;
+  /** 指令里出现了否定/取消语义且命中了正向规则关键词 → 离线引擎看不懂，必须原样返回。 */
+  negationDetected: boolean;
+  /** 命中了离线引擎显式支持的清除/避雷规则（如「取消避开已看」「不要恐怖」）。 */
+  explicitNegationMatched?: boolean;
+}
+
+const OFFLINE_NEGATION_CUE_RE = /(?:不要|(?<![特个识区告道久类派性])别|不看|不想|取消|去掉|排除|除了|并非|不是|少点|不再)/;
+const CLAUSE_BREAK_RE = /[，,。；;！!？?\n]/;
+
+export function hasPrecedingNegationCue(
+  text: string,
+  matchIndex: number,
+  consumedSpans: ReadonlyArray< readonly [number, number] > = [],
+): boolean {
+  let windowStart = Math.max(0, matchIndex - 6);
+  for (const [start, end] of consumedSpans) {
+    if (end <= matchIndex && end > windowStart) {
+      windowStart = end;
+    }
+  }
+  if (windowStart >= matchIndex) return false;
+  const rawWindow = text.slice(windowStart, matchIndex);
+  const parts = rawWindow.split(CLAUSE_BREAK_RE);
+  const sameClausePrefix = parts[parts.length - 1] ?? "";
+  return OFFLINE_NEGATION_CUE_RE.test(sameClausePrefix);
+}
+
 /**
  * Instant deterministic natural-language rule updater supporting both ADDING and CLEARING
- * constraints, plus returning whether ANY concrete rule matched so callers never pretend
- * an unrecognized instruction succeeded or overwrite custom layouts.
+ * constraints, plus returning whether ANY concrete rule matched and whether an unsupported
+ * negation hit a positive rule keyword so callers never invert user intent when offline.
  */
 export function tuneSpaceRecipeWithMatchInfo(
   base: SpaceRecipe,
   instruction: string,
-): { recipe: SpaceRecipe; matched: boolean } {
+): DeterministicTuneResult {
   const text = instruction.trim();
   const next: SpaceRecipe = {
     ...base,
@@ -282,164 +312,253 @@ export function tuneSpaceRecipeWithMatchInfo(
     },
   };
   let matched = false;
+  let negationDetected = false;
+  let explicitNegationMatched = false;
+  const consumedSpans: Array<readonly [number, number]> = [];
 
-  // Full filter clear
-  if (/清除筛选|清空筛选|重置筛选|恢复全部|全部显示/.test(text)) {
+  const matchExplicitRule = (re: RegExp, isExplicitNegation: boolean): boolean => {
+    const flags = re.flags.includes("g") ? re.flags : `${re.flags}g`;
+    const globalRe = new RegExp(re.source, flags);
+    let hit = false;
+    for (const m of text.matchAll(globalRe)) {
+      const idx = m.index ?? 0;
+      consumedSpans.push([idx, idx + m[0].length]);
+      hit = true;
+    }
+    if (hit && isExplicitNegation) {
+      explicitNegationMatched = true;
+    }
+    return hit;
+  };
+
+  const isInsideConsumedSpan = (start: number, end: number): boolean =>
+    consumedSpans.some(([cs, ce]) => start >= cs && end <= ce);
+
+  const matchPositiveRule = (re: RegExp): RegExpExecArray | null => {
+    const flags = re.flags.includes("g") ? re.flags : `${re.flags}g`;
+    const globalRe = new RegExp(re.source, flags);
+    let firstPositive: RegExpExecArray | null = null;
+    for (const m of text.matchAll(globalRe)) {
+      const idx = m.index ?? 0;
+      const end = idx + m[0].length;
+      if (isInsideConsumedSpan(idx, end)) continue;
+      if (hasPrecedingNegationCue(text, idx, consumedSpans)) {
+        negationDetected = true;
+      } else if (!firstPositive) {
+        firstPositive = m;
+      }
+    }
+    return firstPositive;
+  };
+
+  // Phase 1: Match all explicit clear / exclusion rules first so their spans take priority
+  // ("取消避开已看", "不要恐怖", "不限年代", etc.).
+  const clearAllHit = matchExplicitRule(/清除筛选|清空筛选|重置筛选|恢复全部|全部显示/, true);
+  const clearMediaTypesHit = matchExplicitRule(/全部类型|电影和剧|不限类型|都要看/, true);
+  const clearUnwatchedHit = matchExplicitRule(/取消避开已看|包含已看|已看也显示|看过的也要/, true);
+  const clearInProgressHit = matchExplicitRule(/取消在看/, true);
+  const clearCompleteHit = matchExplicitRule(/不限收齐/, true);
+  const clearYearHit = matchExplicitRule(/不限年代|取消年代|不限年份|清除年代/, true);
+  const clearMoodHit = matchExplicitRule(/不限气氛|全部气氛|取消气氛/, true);
+  const clearRuntimeHit = matchExplicitRule(/不限时|不限时长|不限片长|取消时长/, true);
+  const clearKeywordsHit = matchExplicitRule(/清除关键词|清空关键词/, true);
+
+  const excludeWords: string[] = [];
+  const excludeGlobalRe = /(?:不要|避开|不看|排除)(恐怖|血腥|惊悚|悬疑|爱情|喜剧|科幻|战争|纪录片)/g;
+  for (const m of text.matchAll(excludeGlobalRe)) {
+    const idx = m.index ?? 0;
+    consumedSpans.push([idx, idx + m[0].length]);
+    if (m[1]) excludeWords.push(m[1].trim());
+  }
+  if (excludeWords.length > 0) {
+    explicitNegationMatched = true;
+  }
+
+  // Phase 2: Evaluate all positive rules with the 6-char negation guard (scanning every positive
+  // rule so negated keywords in secondary clauses like "只看电影，不要动画" are never missed).
+  if (clearAllHit) {
     next.filters = {};
     matched = true;
   }
 
-  // Media type add / clear
-  if (/全部类型|电影和剧|不限类型|都要看/.test(text)) {
+  const posMovie = matchPositiveRule(/只看电影|只要电影|只要影/);
+  const posTv = matchPositiveRule(/只看剧|只要剧|美剧|剧集/);
+  const posAnime = matchPositiveRule(/动漫|动画|番剧/);
+  if (clearMediaTypesHit) {
     delete next.filters.mediaTypes;
     matched = true;
-  } else if (/只看电影|只要电影|只要影/.test(text)) {
+  } else if (posMovie) {
     next.filters.mediaTypes = ["movie"];
     matched = true;
-  } else if (/只看剧|只要剧|美剧|剧集/.test(text)) {
+  } else if (posTv) {
     next.filters.mediaTypes = ["tv"];
     matched = true;
-  } else if (/动漫|动画|番剧/.test(text)) {
+  } else if (posAnime) {
     next.filters.mediaTypes = ["anime"];
     matched = true;
   }
 
-  // Unwatched toggle / clear
-  if (/取消避开已看|包含已看|已看也显示|看过的也要/.test(text)) {
+  const posUnwatched = matchPositiveRule(/没看过|未看|避开已看|跳过已看/);
+  if (clearUnwatchedHit) {
     delete next.filters.onlyUnwatched;
     matched = true;
-  } else if (/没看过|未看|避开已看|跳过已看/.test(text)) {
+  } else if (posUnwatched) {
     next.filters.onlyUnwatched = true;
     matched = true;
   }
 
-  // Status filters
-  if (/在看|继续看|没看完/.test(text)) {
+  const posInProgress = matchPositiveRule(/在看|继续看|没看完/);
+  if (posInProgress) {
     next.filters.onlyInProgress = true;
     matched = true;
-  } else if (/取消在看/.test(text)) {
+  } else if (clearInProgressHit) {
     delete next.filters.onlyInProgress;
     matched = true;
   }
 
-  if (/已收齐|完整|全集/.test(text)) {
+  const posComplete = matchPositiveRule(/已收齐|完整|全集/);
+  if (posComplete) {
     next.filters.onlyComplete = true;
     matched = true;
-  } else if (/不限收齐/.test(text)) {
+  } else if (clearCompleteHit) {
     delete next.filters.onlyComplete;
     matched = true;
   }
 
-  if (/缺集|没收齐|待补/.test(text)) {
+  const posPartial = matchPositiveRule(/缺集|没收齐|待补/);
+  const posAiring = matchPositiveRule(/追更|连载|更新中/);
+  const posReserved = matchPositiveRule(/预定|待上映|未上映/);
+  if (posPartial) {
     next.filters.onlyPartial = true;
     matched = true;
-  } else if (/追更|连载|更新中/.test(text)) {
+  } else if (posAiring) {
     next.filters.onlyAiring = true;
     matched = true;
-  } else if (/预定|待上映|未上映/.test(text)) {
+  } else if (posReserved) {
     next.filters.onlyReserved = true;
     matched = true;
   }
 
-  // Year filters add / clear
-  if (/不限年代|取消年代|不限年份|清除年代/.test(text)) {
+  const posClassic = matchPositiveRule(/经典|老片/);
+  const afterYear = matchPositiveRule(/(20\d{2}|19\d{2})\s*年?(?:(?:以|之)?后|以来|\+)/);
+  const beforeYear = matchPositiveRule(/(20\d{2}|19\d{2})\s*年?(?:(?:以|之)?前|-)/);
+  if (clearYearHit) {
     delete next.filters.minYear;
     delete next.filters.maxYear;
     matched = true;
   } else {
-    if (/经典|老片/.test(text)) {
+    if (posClassic) {
       next.filters.maxYear = 2015;
       delete next.filters.minYear;
       matched = true;
     }
-    const afterYear = text.match(/(20\d{2}|19\d{2})\s*年?(?:(?:以|之)?后|以来|\+)/);
     if (afterYear) {
       next.filters.minYear = Number(afterYear[1]);
       matched = true;
     }
-    const beforeYear = text.match(/(20\d{2}|19\d{2})\s*年?(?:(?:以|之)?前|-)/);
     if (beforeYear) {
       next.filters.maxYear = Number(beforeYear[1]);
       matched = true;
     }
   }
 
-  // Mood add / clear
-  if (/不限气氛|全部气氛|取消气氛/.test(text)) {
+  const posRelax = matchPositiveRule(/轻松|解压|合家欢|下饭/);
+  const posThrill = matchPositiveRule(/烧脑|悬疑|推理/);
+  const posScifi = matchPositiveRule(/硬核科幻|科幻|太空/);
+  const posWarm = matchPositiveRule(/治愈|温暖|暖心/);
+  if (clearMoodHit) {
     delete next.filters.mood;
     matched = true;
-  } else if (/轻松|解压|合家欢|下饭/.test(text)) {
+  } else if (posRelax) {
     next.filters.mood = "relax";
     matched = true;
-  } else if (/烧脑|悬疑|推理/.test(text)) {
+  } else if (posThrill) {
     next.filters.mood = "thrill";
     matched = true;
-  } else if (/硬核科幻|科幻|太空/.test(text)) {
+  } else if (posScifi) {
     next.filters.mood = "scifi";
     matched = true;
-  } else if (/治愈|温暖|暖心/.test(text)) {
+  } else if (posWarm) {
     next.filters.mood = "warm";
     matched = true;
   }
 
-  // Runtime add / clear
-  if (/不限时|不限时长|不限片长|取消时长/.test(text)) {
+  const posRuntime100 = matchPositiveRule(/100\s*分钟|一个半小时|90\s*分钟|短一点/);
+  const posRuntime130 = matchPositiveRule(/(?:2|两)\s*小时|120\s*分钟|130\s*分钟/);
+  if (clearRuntimeHit) {
     delete next.filters.maxRuntimeMinutes;
     matched = true;
-  } else if (/100\s*分钟|一个半小时|90\s*分钟|短一点/.test(text)) {
+  } else if (posRuntime100) {
     next.filters.maxRuntimeMinutes = 100;
     matched = true;
-  } else if (/(?:2|两)\s*小时|120\s*分钟|130\s*分钟/.test(text)) {
+  } else if (posRuntime130) {
     next.filters.maxRuntimeMinutes = 130;
     matched = true;
   }
 
-  // Keywords clear / exclusions
-  if (/清除关键词|清空关键词/.test(text)) {
+  if (clearKeywordsHit) {
     delete next.filters.keywords;
     delete next.filters.excludeKeywords;
     matched = true;
   }
-  const excludeMatch = text.match(/(?:不要|避开|不看|排除)(恐怖|血腥|惊悚|悬疑|爱情|喜剧|科幻|战争|纪录片)/g);
-  if (excludeMatch) {
-    const words = excludeMatch
-      .map((m) => m.replace(/^(?:不要|避开|不看|排除)/, "").trim())
-      .filter(Boolean);
-    const merged = Array.from(new Set([...(next.filters.excludeKeywords ?? []), ...words]));
+  if (excludeWords.length > 0) {
+    const merged = Array.from(new Set([...(next.filters.excludeKeywords ?? []), ...excludeWords]));
     if (merged.length > 0) {
       next.filters.excludeKeywords = merged.slice(0, 8);
       matched = true;
     }
   }
 
-  // Sorting
-  if (/按年份降序|最新优先|新的在前/.test(text)) {
+  const posSortYearDesc = matchPositiveRule(/按年份降序|最新优先|新的在前/);
+  const posSortYearAsc = matchPositiveRule(/按年份升序|老片优先|经典在前/);
+  const posSortMissing = matchPositiveRule(/缺集优先/);
+  if (posSortYearDesc) {
     next.filters.sortBy = "year_desc";
     matched = true;
-  } else if (/按年份升序|老片优先|经典在前/.test(text)) {
+  } else if (posSortYearAsc) {
     next.filters.sortBy = "year_asc";
     matched = true;
-  } else if (/缺集优先/.test(text)) {
+  } else if (posSortMissing) {
     next.filters.sortBy = "missing_desc";
     matched = true;
   }
 
-  // Layout
-  if (/海报墙|网格|平铺/.test(text)) {
+  const posLayoutShelf = matchPositiveRule(/海报墙|网格|平铺/);
+  const posLayoutScreening = matchPositiveRule(/放映厅|大图|推荐/);
+  if (posLayoutShelf) {
     next.layout = "shelf";
     matched = true;
-  } else if (/放映厅|大图|推荐/.test(text)) {
+  } else if (posLayoutScreening) {
     next.layout = "screening";
     matched = true;
   }
 
+  if (negationDetected && !explicitNegationMatched) {
+    return {
+      recipe: base,
+      matched: false,
+      negationDetected: true,
+      explicitNegationMatched: false,
+    };
+  }
+
   if (!matched) {
-    return { recipe: base, matched: false };
+    return {
+      recipe: base,
+      matched: false,
+      negationDetected,
+      explicitNegationMatched,
+    };
   }
 
   next.filters.ruleSummary = deriveRuleSummary(next.filters);
   next.note = `已按你的偏好调整：${text}`;
-  return { recipe: next, matched: true };
+  return {
+    recipe: next,
+    matched: true,
+    negationDetected,
+    explicitNegationMatched,
+  };
 }
 
 export function tuneSpaceRecipeFromInstruction(base: SpaceRecipe, instruction: string): SpaceRecipe {

@@ -39,27 +39,59 @@ Rules:
 
 Output: a JSON array of strings, at most 4 items, nothing else. Example: ["咒术回战","Jujutsu Kaisen"]`;
 
-/** Parse a model answer into clean titles. Tolerates a fenced block or prose
- *  around the array; drops anything that is not a plausible short title. */
-export function parseResolvedTitles(text: string, limit = 4): string[] {
-  const candidates: string[] = [];
-  const arrayMatch = text.match(/\[[\s\S]*\]/);
-  if (arrayMatch) {
+function extractStringTitlesFromParsed(parsed: unknown): string[] | null {
+  if (Array.isArray(parsed)) {
+    return parsed.filter((item): item is string => typeof item === "string");
+  }
+  if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const titles = (parsed as { titles?: unknown }).titles;
+    if (Array.isArray(titles)) {
+      return titles.filter((item): item is string => typeof item === "string");
+    }
+  }
+  return null;
+}
+
+function tryExtractJsonTitleArray(raw: string): string[] {
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = (fenced ? fenced[1]! : raw).trim();
+  if (!candidate) return [];
+
+  try {
+    const direct = extractStringTitlesFromParsed(JSON.parse(candidate));
+    if (direct !== null) return direct;
+  } catch {
+    // Try extracting embedded JSON object or array below
+  }
+
+  const slices: Array<{ start: number; text: string }> = [];
+  const firstBrace = candidate.indexOf("{");
+  const lastBrace = candidate.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    slices.push({ start: firstBrace, text: candidate.slice(firstBrace, lastBrace + 1) });
+  }
+  const firstBracket = candidate.indexOf("[");
+  const lastBracket = candidate.lastIndexOf("]");
+  if (firstBracket >= 0 && lastBracket > firstBracket) {
+    slices.push({ start: firstBracket, text: candidate.slice(firstBracket, lastBracket + 1) });
+  }
+  slices.sort((a, b) => a.start - b.start);
+
+  for (const slice of slices) {
     try {
-      const parsed: unknown = JSON.parse(arrayMatch[0]);
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) if (typeof item === "string") candidates.push(item);
-      }
+      const extracted = extractStringTitlesFromParsed(JSON.parse(slice.text));
+      if (extracted !== null) return extracted;
     } catch {
-      // fall through to line parsing
+      // ignore invalid JSON slice
     }
   }
-  if (candidates.length === 0) {
-    for (const line of text.split("\n")) {
-      const cleaned = line.replace(/^\s*(?:[-*•]|\d+[.)])\s*/u, "").replace(/^["“「]|["”」]$/gu, "").trim();
-      if (cleaned) candidates.push(cleaned);
-    }
-  }
+  return [];
+}
+
+/** Parse a model answer into clean titles. Accepts ONLY a JSON string array or
+ *  `{"titles":[...]}` (optionally wrapped in Markdown fences); never splits raw prose lines. */
+export function parseResolvedTitles(text: string, limit = 4): string[] {
+  const candidates = tryExtractJsonTitleArray(text);
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of candidates) {

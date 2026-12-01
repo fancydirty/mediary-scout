@@ -907,5 +907,8 @@ describe("Muse Tools Security & Loop Closure (🔴 #3 askUserChoice, 🔴 #4 web
     expect(promptWithPrefs).toContain("日本語");
     expect(promptWithPrefs).toContain("4K 优先");
     expect(promptWithPrefs).toContain("电影优先 4K HDR，番剧选 1080p");
+
+    // 7. fetchSubtitles tool description instructs writing subtitle/language requirements into reason
+    expect(tools.fetchSubtitles.description).toContain("把用户的语言/字幕要求写进 reason，系统会据此挑选字幕包");
   });
 });

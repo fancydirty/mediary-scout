@@ -7,6 +7,7 @@ import {
   MUSE_BRAIN_DOC_IDS,
   deterministicConsolidateMemories,
   deterministicExtractImportedMemories,
+  inferMemoryPrefix,
   loadMuseBrainDocs,
   resetMuseBrainDoc,
   saveMuseBrainDoc,
@@ -109,5 +110,16 @@ describe("Muse cognitive brain files & memory consolidation", () => {
       "2001太空漫游这类硬科幻",
       "客厅用 Apple TV 4K",
     ]);
+  });
+
+  it("classifies memory prefixes accurately without mislabeling horror/gore fans or dubbing exclusions as avoid (B2-5)", () => {
+    expect(inferMemoryPrefix("喜欢看恐怖片")).toBe("taste");
+    expect(inferMemoryPrefix("爱看血腥 cult 片")).toBe("taste");
+    expect(inferMemoryPrefix("不看恐怖片")).toBe("avoid");
+    expect(inferMemoryPrefix("受不了血腥")).toBe("avoid");
+    expect(inferMemoryPrefix("不讨厌恐怖片")).toBe("taste");
+    expect(inferMemoryPrefix("并不怕惊悚片")).toBe("taste");
+    expect(inferMemoryPrefix("不要国配，要原声中字")).toBe("language");
+    expect(inferMemoryPrefix("客厅 Apple TV 看 4K HDR")).toBe("device");
   });
 });

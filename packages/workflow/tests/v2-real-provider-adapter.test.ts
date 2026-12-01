@@ -395,4 +395,33 @@ describe("RealResourceProviderV2 — pansou → ResourceProviderV2 adapter", () 
       { id: "s1-3", title: "莉可丽丝 全集 1080p", drive: "magnet", driveLabel: "磁力" },
     ]);
   });
+
+  it("annotates fuzzy fingerprint matches only in V2 view while keeping persisted snapshots clean", async () => {
+    const base = realSnapshot().candidates[0]!;
+    const snapshot: ResourceSnapshot = {
+      ...realSnapshot(),
+      candidates: [
+        { ...base, id: "exact_bad", title: "莉可丽丝 [2.0G]", providerPayload: { url: "https://115.com/s/badlink" } },
+        { ...base, id: "fuzzy_sim", index: 1, title: "莉可丽丝 [2.0G]", providerPayload: { url: "https://115.com/s/newlink" } },
+      ],
+    };
+    const registry = new CandidateRegistry();
+    const adapter = new RealResourceProviderV2({
+      provider: { search: async () => snapshot },
+      registry,
+      workflowRunId: "run-1",
+      rejectedResources: {
+        list: async () => [
+          { linkKey: "115:badlink", label: "莉可丽丝.1080p.mkv", sizeBytes: 2 * 1024 ** 3 },
+        ],
+      },
+    });
+
+    const view = await adapter.search("莉可丽丝");
+    expect(view.candidates).toHaveLength(1);
+    expect(view.candidates[0]?.id).toBe("s1-2");
+    expect(view.candidates[0]?.title).toMatch(/^莉可丽丝 \[2\.0G\]［⚠ 疑似与已拒绝的旧源同版本：.*］$/);
+    expect(adapter.snapshots()[0]?.candidates).toHaveLength(1);
+    expect(adapter.snapshots()[0]?.candidates[0]?.title).toBe("莉可丽丝 [2.0G]");
+  });
 });

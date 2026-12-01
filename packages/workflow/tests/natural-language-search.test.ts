@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV3 } from "ai/test";
 import { parseResolvedTitles, resolveTitles } from "../src/natural-language-search.js";
-import { getSearchPageView, InMemoryMediaSearchCache, stripSeasonMarkers } from "../src/search-view.js";
+import {
+  getSearchPageView,
+  InMemoryMediaSearchCache,
+  stripEditionMarkers,
+  stripSeasonMarkers,
+} from "../src/search-view.js";
 import { InMemorySearchInterpretationCache } from "../src/search-view.js";
 import type { MediaSearchCandidate, MediaSearchProvider } from "../src/search-view.js";
 import type { WorkflowRepository } from "../src/repository.js";
@@ -53,21 +58,35 @@ function providerOf(map: Record<string, MediaSearchCandidate[]>): MediaSearchPro
   };
 }
 
-describe("stripSeasonMarkers", () => {
+describe("stripSeasonMarkers & stripEditionMarkers", () => {
   it.each([
     ["咒术回战 第三季", "咒术回战"],
     ["庆余年 第二季", "庆余年"],
     ["The Last of Us Season 2", "The Last of Us"],
+    ["进击的巨人 Final Season", "进击的巨人"],
+    ["怪奇物语 S04", "怪奇物语"],
+  ])("stripSeasonMarkers(%s) → %s", (input, expected) => {
+    expect(stripSeasonMarkers(input)).toBe(expected);
+    expect(stripEditionMarkers(input)).toBeNull();
+  });
+
+  it.each([
+    ["咒术回战 剧场版", "咒术回战"],
     ["进击的巨人 完结篇", "进击的巨人"],
     ["沙丘 上篇", "沙丘"],
-  ])("strips %s → %s", (input, expected) => {
-    expect(stripSeasonMarkers(input)).toBe(expected);
+    ["沙丘 中篇", "沙丘"],
+    ["沙丘 下篇", "沙丘"],
+  ])("stripEditionMarkers(%s) → %s while stripSeasonMarkers stays null", (input, expected) => {
+    expect(stripEditionMarkers(input)).toBe(expected);
+    expect(stripSeasonMarkers(input)).toBeNull();
   });
 
   it("returns null when there is nothing to strip", () => {
     expect(stripSeasonMarkers("咒术回战")).toBeNull();
     expect(stripSeasonMarkers("")).toBeNull();
     expect(stripSeasonMarkers("  ")).toBeNull();
+    expect(stripEditionMarkers("咒术回战")).toBeNull();
+    expect(stripEditionMarkers("")).toBeNull();
   });
 });
 
@@ -261,12 +280,18 @@ describe("parseResolvedTitles", () => {
     expect(parseResolvedTitles('["咒术回战","Jujutsu Kaisen"]')).toEqual(["咒术回战", "Jujutsu Kaisen"]);
   });
 
-  it("parses a fenced array surrounded by prose", () => {
+  it("parses a fenced array or {\"titles\":[...]} object surrounded by prose", () => {
     expect(parseResolvedTitles('好的：\n```json\n["静雪"]\n```\n以上。')).toEqual(["静雪"]);
+    expect(parseResolvedTitles('```json\n{"titles":["咒术回战 0","Jujutsu Kaisen 0"]}\n```')).toEqual([
+      "咒术回战 0",
+      "Jujutsu Kaisen 0",
+    ]);
+    expect(parseResolvedTitles('{"titles":["凡人修仙传"]}')).toEqual(["凡人修仙传"]);
   });
 
-  it("falls back to bullet lines", () => {
-    expect(parseResolvedTitles("- 咒术回战\n- 死灭回游")).toEqual(["咒术回战", "死灭回游"]);
+  it("rejects raw plain-text or bullet lines instead of splitting by newline", () => {
+    expect(parseResolvedTitles("咒术回战\nJujutsu Kaisen")).toEqual([]);
+    expect(parseResolvedTitles("- 咒术回战\n- 死灭回游")).toEqual([]);
   });
 
   it("drops URLs, duplicates and over-long junk", () => {
@@ -316,6 +341,6 @@ describe("resolveTitles", () => {
 
   it("returns an empty list when the model answers garbage", async () => {
     const titles = await resolveTitles({ query: "描述", model: textModel("我不知道") });
-    expect(titles).toEqual(["我不知道"]);
+    expect(titles).toEqual([]);
   });
 });

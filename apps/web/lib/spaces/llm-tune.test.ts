@@ -171,7 +171,7 @@ describe("M3 Space LLM Composer (catalog.prompt + buildUserPrompt + compileSpecS
     expect(res.doc.spec.elements["spotlight"]).toBeUndefined();
   });
 
-  it("preserves user custom SpaceDocument untouched and reports source=unchanged when LLM fails AND zero rules match", async () => {
+  it("preserves user custom SpaceDocument untouched, skips composeSpecWithLlm, and NEVER falls back to deterministic rules when model is present and llmQuery is null", async () => {
     const customDoc: SpaceDocumentV2 = {
       version: 2,
       query: {
@@ -190,21 +190,73 @@ describe("M3 Space LLM Composer (catalog.prompt + buildUserPrompt + compileSpecS
       },
     };
 
-    const brokenModel = createMockTextModel(["不是JSON", "还是不是补丁", "依然失败"]);
+    let generateCalls = 0;
+    const countingBrokenModel: LanguageModel = {
+      specificationVersion: "v3",
+      provider: "mock",
+      modelId: "mock-broken-model",
+      supportedUrls: {},
+      doGenerate: async () => {
+        generateCalls += 1;
+        return {
+          content: [{ type: "text", text: "不是合法JSON对象" }],
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: {
+            inputTokens: { total: 50, noCache: 50, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 10, text: 10, reasoning: 0 },
+          },
+          warnings: [],
+        };
+      },
+      doStream: async () => {
+        throw new Error("not used");
+      },
+    } as unknown as LanguageModel;
+
+    // Instruction "只看剧集，加一个片源巡检" WOULD match deterministic rules offline,
+    // but when a model is configured and fails, it MUST return source="unchanged", NEVER "fallback"!
+    const snapshotCopy = structuredClone(customDoc);
     const res = await tuneSpaceDocumentWithLlm({
       slug: "my-custom",
       baseDoc: customDoc,
-      instruction: "随便弄得更有电影感一点吧",
+      instruction: "只看剧集，加一个片源巡检",
       librarySamples: [],
-      model: brokenModel,
+      model: countingBrokenModel,
+    });
+
+    expect(generateCalls).toBe(1); // composeSpecWithLlm was NOT called!
+    expect(res.source).toBe("unchanged");
+    expect(res.source).not.toBe("fallback");
+    expect(res.unchanged).toBe(true);
+    expect(res.message).toBe("AI 模型这次没能给出可用的调整，已保留当前空间，请稍后重试或换个说法");
+    expect(res.doc).toBe(customDoc);
+    expect(res.doc).toEqual(snapshotCopy);
+    expect(res.doc.query.note).toBe("精心手工编排的规则");
+    expect(res.doc.spec.elements["airingRail"]?.type).toBe("AiringRail");
+  });
+
+  it("returns unchanged with honest offline negation message when model is absent and instruction negates a positive rule", async () => {
+    const res = await tuneSpaceDocumentWithLlm({
+      slug: "tonight",
+      baseDoc,
+      instruction: "不要动画，只看真人剧",
+      librarySamples: [],
+      model: null,
     });
 
     expect(res.source).toBe("unchanged");
     expect(res.unchanged).toBe(true);
-    expect(res.message).toContain("未能识别有效调整条件");
-    // Exact original custom Spec & note preserved verbatim (ZERO silent clobber!)
-    expect(res.doc).toBe(customDoc);
-    expect(res.doc.query.note).toBe("精心手工编排的规则");
-    expect(res.doc.spec.elements["airingRail"]?.type).toBe("AiringRail");
+    expect(res.doc).toBe(baseDoc);
+    expect(res.message).toBe("离线模式看不懂带否定的说法，已保留当前空间；配置 AI 模型后可用自然语言精调");
+
+    const excludeHorror = await tuneSpaceDocumentWithLlm({
+      slug: "tonight",
+      baseDoc,
+      instruction: "不要恐怖",
+      librarySamples: [],
+      model: null,
+    });
+    expect(excludeHorror.source).toBe("fallback");
+    expect(excludeHorror.doc.query.filters.excludeKeywords).toEqual(["恐怖"]);
   });
 });

@@ -10,7 +10,7 @@ import { CandidateRegistry } from "./candidate-registry.js";
 import type { DeadLinkStore } from "./dead-links.js";
 import { linkHistoryByKey } from "./link-history.js";
 import { resourceLinkKey } from "./resource-link.js";
-import { resourceFingerprintMatches, type LinkHistoryRow } from "../user-requests.js";
+import { isExactRejectedLink, type LinkHistoryRow } from "../user-requests.js";
 import type { UserRequestPromptInput } from "./user-request-block.js";
 import { RealResourceProviderV2 } from "./real-provider-adapter.js";
 import type { StorageV2 } from "./storage-115-simulator.js";
@@ -427,9 +427,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
             try {
               const rows = await listRejected();
               const key = resourceLinkKey(String(registry.get(candidate.id)?.providerPayload?.["url"] ?? ""));
-              return rows.some(
-                (r) => (key !== null && r.linkKey === key) || resourceFingerprintMatches(candidate.title, r),
-              );
+              return isExactRejectedLink(key, rows);
             } catch (error) {
               // Replace run: fail closed — refuse the transfer (the agent sees why and can
               // retry) rather than risk landing the very source the user rejected.

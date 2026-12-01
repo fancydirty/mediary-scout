@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   USER_MESSAGE_LIMITS,
+  describeRejectedFingerprintRisk,
+  isExactRejectedLink,
   normalizeResourceLabel,
   parseSizeFromTitle,
   resourceFingerprintMatches,
@@ -40,6 +42,20 @@ describe("resource fingerprint", () => {
     expect(resourceFingerprintMatches("The Odyssey 2026 [4.6G]", rejected)).toBe(false);
     expect(resourceFingerprintMatches("The Odyssey 2026", rejected)).toBe(false); // no size in title → leave to agent
     expect(resourceFingerprintMatches("The Odyssey 2026 [2.3G]", { ...rejected, sizeBytes: null })).toBe(false);
+  });
+  it("separates exact link rejection from fuzzy fingerprint risk evidence", () => {
+    const refs = [
+      { linkKey: "115:abc", label: "The.Odyssey.2026.1080p.WEB-DL.mkv", sizeBytes: Math.round(2.3 * 1024 ** 3) },
+      { linkKey: null, label: "Legacy.Only.mkv", sizeBytes: 900 * 1024 ** 2 },
+    ];
+    expect(isExactRejectedLink("115:abc", refs)).toBe(true);
+    expect(isExactRejectedLink("115:other", refs)).toBe(false);
+    expect(isExactRejectedLink(null, refs)).toBe(false);
+
+    const risk = describeRejectedFingerprintRisk("The Odyssey 2026 [2.3G]", refs);
+    expect(risk).toContain("⚠ 疑似与已拒绝的旧源同版本：");
+    expect(risk).toContain("2.3 GB");
+    expect(describeRejectedFingerprintRisk("The Odyssey 2026 [9.8G]", refs)).toBeNull();
   });
 });
 

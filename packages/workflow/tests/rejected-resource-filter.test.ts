@@ -12,7 +12,7 @@ function snapshotOf(id: string, rows: Array<{ id: string; title: string; url: st
 }
 
 describe("RealResourceProviderV2 — rejected resources", () => {
-  it("drops a candidate whose link or label+size matches a rejected resource, re-reading the list each search", async () => {
+  it("drops exact rejected linkKeys while keeping fuzzy label+size matches with a V2 warning suffix and raw persisted title", async () => {
     let rejected: Array<{ linkKey: string | null; label: string; sizeBytes: number | null }> = [];
     let n = 0;
     const provider: ResourceProvider = {
@@ -22,23 +22,25 @@ describe("RealResourceProviderV2 — rejected resources", () => {
         { id: "real", title: "奥德赛 诺兰 2026 IMAX [30.5G]", url: "https://115.com/s/real" },
       ]),
     };
+    const registry = new CandidateRegistry();
     const adapter = new RealResourceProviderV2({
-      provider, registry: new CandidateRegistry(), workflowRunId: "r",
+      provider, registry, workflowRunId: "r",
       rejectedResources: { list: async () => rejected },
     });
     expect((await adapter.search("奥德赛")).candidates).toHaveLength(3);
 
     rejected = [{ linkKey: "115:fake1", label: "The.Odyssey.2026.1080p.WEB-DL.mkv", sizeBytes: Math.round(2.3 * 1024 ** 3) }];
     const view = await adapter.search("奥德赛");
-    expect(view.candidates.map((c) => c.title)).toEqual(["奥德赛 诺兰 2026 IMAX [30.5G]"]);
-    // A distinct snapshot id per call (as a real content-addressed provider would
-    // NOT repeat here since the query returns a fresh snapshot each time), so the
-    // persisted snapshot for THIS search is exactly the filtered view.
-    expect(adapter.snapshots().at(-1)!.candidates.map((c) => c.id)).toEqual(["real"]);
-    // The surviving candidate (third in the provider's own list) keeps its
-    // positional alias — it is not renumbered to first after its two neighbours
-    // are filtered out.
-    expect(view.candidates.map((c) => c.id)).toEqual(["s2-3"]);
+    // Exact link `same_link` is dropped; fuzzy look-alike `same_file` stays with a risk warning suffix!
+    expect(view.candidates.map((c) => c.id)).toEqual(["s2-2", "s2-3"]);
+    expect(view.candidates[0]?.title).toContain("The Odyssey 2026 [2.3G]［⚠ 疑似与已拒绝的旧源同版本：");
+    expect(view.candidates[1]?.title).toBe("奥德赛 诺兰 2026 IMAX [30.5G]");
+
+    // Persisted snapshot and registry MUST keep the original unannotated title!
+    const persisted = adapter.snapshots().at(-1)!;
+    expect(persisted.candidates.map((c) => c.id)).toEqual(["same_file", "real"]);
+    expect(persisted.candidates[0]?.title).toBe("The Odyssey 2026 [2.3G]");
+    expect(registry.get("s2-2")?.title).toBe("The Odyssey 2026 [2.3G]");
   });
 
   it("a rejected 夸克 / 天翼 share is dropped by its share id — under any passcode — and other shares of the same title stay", async () => {

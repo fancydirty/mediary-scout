@@ -1,6 +1,10 @@
 import type { ResourceSnapshot } from "../domain.js";
 import type { ResourceProvider } from "../ports.js";
-import { resourceFingerprintMatches } from "../user-requests.js";
+import {
+  describeRejectedFingerprintRisk,
+  isExactRejectedLink,
+  type RejectedResourceRef,
+} from "../user-requests.js";
 import type { CandidateRegistry } from "./candidate-registry.js";
 import { deadLinkKey, type DeadLinkStore } from "./dead-links.js";
 import { brandOfUrl, candidateDriveLabel, resourceLinkKey } from "./resource-link.js";
@@ -30,11 +34,11 @@ export interface RealResourceProviderV2Options {
    *  resource (#15). A failing read fails the search: it never fails open. */
   deadLinkStore?: DeadLinkStore;
   /** The work's rejected resources (user said "not this one"), re-read on every search
-   *  so a rejection made earlier in THIS run applies at once. Matching candidates are
-   *  dropped like dead links. A failing read filters nothing — unless `strict` (a user
-   *  replace run), where it fails the search instead. */
+   *  so a rejection made earlier in THIS run applies at once. Exact `linkKey` matches are
+   *  dropped; fuzzy fingerprint matches stay and get a V2 warning suffix. A failing read
+   *  filters nothing — unless `strict` (a user replace run), where it fails the search. */
   rejectedResources?: {
-    list: () => Promise<Array<{ linkKey: string | null; label: string; sizeBytes: number | null }>>;
+    list: () => Promise<RejectedResourceRef[]>;
     strict?: boolean;
   };
   /** resourceLinkKey → the note for that link. Absent = no history this run. */
@@ -75,9 +79,8 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     // rejected list below fails open (best effort by design).
     const deadKeys = this.deadLinkStore ? new Set(await this.deadLinkStore.listDeadLinkKeys()) : new Set<string>();
     const rejected = await this.readRejected();
-    const rejectedKeys = new Set(rejected.map((r) => r.linkKey).filter((k): k is string => k !== null));
     let deadDropped = 0;
-    let rejectedDropped = 0;
+    let rejectedExactDropped = 0;
     const kept = snapshot.candidates.filter((candidate) => {
       const url = String(candidate.providerPayload?.["url"] ?? "");
       const identity = deadLinkKey(url);
@@ -85,22 +88,31 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
         deadDropped++;
         return false;
       }
-      // A rejection follows every drive's share links, not only the ones dead-link tracking keys.
+      // Exact share/magnet identity is the ONLY hard filter; fuzzy look-alikes stay
+      // in the snapshot and receive an explicit V2 risk suffix for the agent to judge.
       const linkKey = resourceLinkKey(url);
-      if (
-        (linkKey !== null && rejectedKeys.has(linkKey)) ||
-        rejected.some((r) => resourceFingerprintMatches(candidate.title, r))
-      ) {
-        rejectedDropped++;
+      if (isExactRejectedLink(linkKey, rejected)) {
+        rejectedExactDropped++;
         return false;
       }
       return true;
     });
+    const riskByCandidateId = new Map<string, string>();
+    for (const candidate of kept) {
+      const risk = describeRejectedFingerprintRisk(candidate.title, rejected);
+      if (risk !== null) {
+        riskByCandidateId.set(candidate.id, risk);
+      }
+    }
+    const fingerprintFlagged = riskByCandidateId.size;
     if (deadDropped > 0) {
       console.log(`[dead-link] filtered ${deadDropped} known-dead candidate(s) from search ${JSON.stringify(keyword)}`);
     }
-    if (rejectedDropped > 0) {
-      console.log(`[user-message] filtered ${rejectedDropped} user-rejected candidate(s) from search ${JSON.stringify(keyword)}`);
+    if (rejectedExactDropped > 0) {
+      console.log(`[user-message] rejected exact dropped: ${rejectedExactDropped} candidate(s) from search ${JSON.stringify(keyword)}`);
+    }
+    if (fingerprintFlagged > 0) {
+      console.log(`[user-message] fingerprint flagged: ${fingerprintFlagged} candidate(s) in search ${JSON.stringify(keyword)}`);
     }
     // Persist the UNION of every candidate ever observed under this snapshot id,
     // not just this call's filtered view: a candidate the agent already transferred
@@ -150,9 +162,10 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
         const sizeBytes = includeDriveTags && typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize > 0
           ? rawSize
           : undefined;
+        const risk = riskByCandidateId.get(candidate.id);
         return {
           id: aliasOf.get(candidate.id)!,
-          title: candidate.title,
+          title: risk ? `${candidate.title}［${risk}］` : candidate.title,
           ...(drive ? { drive } : {}),
           ...(driveLabel ? { driveLabel } : {}),
           ...(sizeBytes !== undefined ? { sizeBytes } : {}),

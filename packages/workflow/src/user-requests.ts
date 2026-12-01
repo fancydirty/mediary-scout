@@ -261,9 +261,37 @@ export function parseSizeFromTitle(title: string): number | null {
   return Math.round(Number(match[1]) * factor);
 }
 
+export interface RejectedResourceRef {
+  linkKey: string | null;
+  label: string;
+  sizeBytes: number | null;
+}
+
+/** 精确身份（分享链 linkKey）——唯一的硬拦截依据。 */
+export function isExactRejectedLink(
+  linkKey: string | null,
+  rejected: readonly RejectedResourceRef[],
+): boolean {
+  if (linkKey === null || linkKey === "") return false;
+  return rejected.some((r) => r.linkKey !== null && r.linkKey === linkKey);
+}
+
+function formatRejectedByteSize(bytes: number): string {
+  if (bytes >= 1024 ** 4) {
+    return `${Number((bytes / 1024 ** 4).toFixed(2))} TB`;
+  }
+  if (bytes >= 1024 ** 3) {
+    return `${Number((bytes / 1024 ** 3).toFixed(2))} GB`;
+  }
+  if (bytes >= 1024 ** 2) {
+    return `${Math.round(bytes / 1024 ** 2)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
 /** The "same file, different link" rule: the candidate title must carry a size within
- *  2% of the rejected file AND normalize to the same label. Anything short of that is
- *  left for the agent, which sees the rejected list verbatim. */
+ *  2% of the rejected file AND normalize to the same label. Internal helper for
+ *  `describeRejectedFingerprintRisk` — never used as a filter/reject gate. */
 export function resourceFingerprintMatches(
   candidateTitle: string,
   rejected: { label: string; sizeBytes: number | null },
@@ -274,6 +302,19 @@ export function resourceFingerprintMatches(
   if (Math.abs(size - rejected.sizeBytes) / rejected.sizeBytes > 0.02) return false;
   const a = normalizeResourceLabel(candidateTitle);
   return a !== "" && a === normalizeResourceLabel(rejected.label);
+}
+
+/** 模糊相似（去括号同名 + 体积差 ≤2%）——只产出给 Agent 看的证据，绝不单独拦截。 */
+export function describeRejectedFingerprintRisk(
+  candidateTitle: string,
+  rejected: readonly RejectedResourceRef[],
+): string | null {
+  const matched = rejected.find((r) => resourceFingerprintMatches(candidateTitle, r));
+  if (!matched || matched.sizeBytes === null || matched.sizeBytes <= 0) return null;
+  const cleanLabel = matched.label.replace(/[\r\n\t]+/g, " ").trim();
+  const shortLabel = cleanLabel.length > 40 ? `${cleanLabel.slice(0, 39)}…` : cleanLabel;
+  const sizeText = formatRejectedByteSize(matched.sizeBytes);
+  return `⚠ 疑似与已拒绝的旧源同版本：${shortLabel} · ${sizeText}；请对照用户的拒绝理由自行判断`;
 }
 
 /** The flat row both SQL engines store for user_messages. */

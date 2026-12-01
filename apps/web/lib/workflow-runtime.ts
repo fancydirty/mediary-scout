@@ -39,13 +39,16 @@ import {
   createStubAcquisitionModel,
   FREE_LLM_PRESET,
   MUSE_PROACTIVE_SETTING_KEY,
+  buildTitleIntentNoteSettingKey,
   cleanSelectionPreferenceForPrompt,
+  composeSelectionPreferenceWithTitleNote,
   evaluateProactiveNotificationPolicy,
   isFreeLlmPreset,
   isBlankEnvValue,
   llmConfigError,
   matchesProactiveMutedKeyword,
   parseProactivePolicy,
+  parseTitleIntentNoteSetting,
   resolveRuntimeSelectionPreference,
   formatDailyDigestPushText,
   scheduledDigestItems,
@@ -109,6 +112,7 @@ import {
   type WorkflowScope,
   type MediaSearchCandidate,
   type MediaTitle,
+  type MediaType,
   type NotificationEvent,
   type NotifyFetch,
   type ResourceProvider,
@@ -536,6 +540,31 @@ export function notificationWindowSince(): string {
   return new Date(Date.now() - NOTIFICATION_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
 }
 
+async function clearTitleIntentNoteOnUntrack(
+  repo: Pick<WorkflowRepository, "getAccountSetting" | "setAccountSetting" | "listTrackedSeasonStates">,
+  accountId: string,
+  tmdbId: number,
+  mediaKind: "movie" | "tv",
+): Promise<void> {
+  try {
+    const remaining = await repo.listTrackedSeasonStates({ accountId, connectedStorageId: null });
+    const stillTracked = remaining.some(
+      (s) => s.title.tmdbId === tmdbId && (s.title.type === "movie") === (mediaKind === "movie"),
+    );
+    if (stillTracked) return;
+    const types: Array<"movie" | "tv" | "anime"> = mediaKind === "movie" ? ["movie"] : ["tv", "anime"];
+    for (const type of types) {
+      const key = buildTitleIntentNoteSettingKey(type, tmdbId);
+      const cur = await repo.getAccountSetting(accountId, key);
+      if (cur !== null && cur !== "") {
+        await repo.setAccountSetting(accountId, key, "");
+      }
+    }
+  } catch {
+    // Best-effort cleanup; never fail a completed untrack
+  }
+}
+
 /** 取消追踪:解析当前工作区 scope 后委派仓库删除该剧/季的追踪记录(不碰网盘文件)。
  *  mediaKind 区分 movie/tv 命名空间(同一数字 id 可同时是电影和剧集)。 */
 export async function untrackTrackedTitle(
@@ -547,7 +576,11 @@ export async function untrackTrackedTitle(
   const scope = await getActiveWorkspaceScope(storageId);
   const repo = getWorkflowRepository();
   if (scope.connectedStorageId !== null) {
-    return repo.untrackTitle(tmdbId, scope, mediaKind, seasonNumber);
+    const res = await repo.untrackTitle(tmdbId, scope, mediaKind, seasonNumber);
+    if (res.status === "untracked" && seasonNumber === undefined) {
+      await clearTitleIntentNoteOnUntrack(repo, scope.accountId, tmdbId, mediaKind);
+    }
+    return res;
   }
   const states = (await repo.listTrackedSeasonStates(scope)).filter(
     (state) =>
@@ -586,7 +619,11 @@ export async function untrackTrackedTitle(
       removedSeasons += res.removedSeasons;
     }
   }
-  return { status: removedSeasons > 0 ? "untracked" : "not_found", removedSeasons };
+  const finalStatus = removedSeasons > 0 ? "untracked" : "not_found";
+  if (finalStatus === "untracked" && seasonNumber === undefined) {
+    await clearTitleIntentNoteOnUntrack(repo, scope.accountId, tmdbId, mediaKind);
+  }
+  return { status: finalStatus, removedSeasons };
 }
 
 /** Resolve a global page's (通知/活动/设置) active workspace from its `?w` param.
@@ -866,7 +903,49 @@ export async function runStartupMigrations(): Promise<void> {
  * shared one. model/resourceProvider/language stay global (shared author LLM/
  * PanSou) for v1 — per-account LLM/Prowlarr is a later refinement.
  */
-export function buildAccountContextResolver(): ResolveAccountWorkerContext {
+async function readTitleIntentNoteForRun(
+  accountId: string,
+  target: { mediaType: MediaType; tmdbId: number } | undefined,
+  repository: Pick<WorkflowRepository, "getAccountSetting"> = getWorkflowRepository(),
+): Promise<string | undefined> {
+  if (!target || !Number.isInteger(target.tmdbId) || target.tmdbId <= 0) {
+    return undefined;
+  }
+  try {
+    if (target.mediaType === "movie") {
+      const raw = await repository.getAccountSetting(
+        accountId,
+        buildTitleIntentNoteSettingKey("movie", target.tmdbId),
+      );
+      return parseTitleIntentNoteSetting(raw)?.note;
+    }
+    // TV and anime share the TMDB `/tv/<id>` namespace (Muse `acquireSeries` defaults
+    // `mediaType` to `"tv"` before `prepareSeriesTarget` classifies anime vs tv).
+    const primaryType: "tv" | "anime" = target.mediaType === "anime" ? "anime" : "tv";
+    const siblingType: "tv" | "anime" = primaryType === "anime" ? "tv" : "anime";
+    const [rawPrimary, rawSibling] = await Promise.all([
+      repository.getAccountSetting(accountId, buildTitleIntentNoteSettingKey(primaryType, target.tmdbId)),
+      repository.getAccountSetting(accountId, buildTitleIntentNoteSettingKey(siblingType, target.tmdbId)),
+    ]);
+    const parsedPrimary = parseTitleIntentNoteSetting(rawPrimary);
+    const parsedSibling = parseTitleIntentNoteSetting(rawSibling);
+    if (parsedPrimary && parsedSibling) {
+      return parsedSibling.createdAt > parsedPrimary.createdAt
+        ? parsedSibling.note
+        : parsedPrimary.note;
+    }
+    return parsedPrimary?.note ?? parsedSibling?.note;
+  } catch {
+    return undefined;
+  }
+}
+
+export function buildAccountContextResolver(
+  resolveRunTarget?: (
+    accountId: string,
+    connectedStorageId?: string | null,
+  ) => { mediaType: MediaType; tmdbId: number } | undefined,
+): ResolveAccountWorkerContext {
   return async (accountId: string, connectedStorageId?: string | null) => {
     // Per-account settings (account_settings → global → env) drive the agent
     // model, resource providers, language and quality — so each user's
@@ -876,7 +955,21 @@ export function buildAccountContextResolver(): ResolveAccountWorkerContext {
     // specific drive it was queued onto.
     const scoped = getAccountScopedSettings(accountId);
     const parents = await getWorkerStorageParents(accountId, connectedStorageId);
-    const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(scoped);
+    const {
+      model,
+      llmConfig,
+      preferredLanguage,
+      qualityPreference,
+      selectionPreference: globalSelectionPreference,
+    } = await getAgentModel(scoped);
+    const titleNote = await readTitleIntentNoteForRun(
+      accountId,
+      resolveRunTarget?.(accountId, connectedStorageId),
+    );
+    const selectionPreference = composeSelectionPreferenceWithTitleNote(
+      globalSelectionPreference,
+      titleNote,
+    );
     // The run's drive brand selects its resource sources (quark→PanSou quark-only;
     // 115→PanSou+Prowlarr). null when no drive resolves → default 115 fallback.
     const driveProvider =
@@ -1081,7 +1174,23 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
   const selection = selectionPreference === undefined ? {} : { selectionPreference };
   const storage = await getWorkerStorageExecutor(accountId);
   const parents = await getWorkerStorageParents(accountId);
-  const resolveAccountContext = buildAccountContextResolver();
+  let claimedTarget: { mediaType: MediaType; tmdbId: number } | undefined;
+  const claimingRepository: WorkflowRepository = new Proxy(repository, {
+    get(target, prop) {
+      if (prop === "claimNextQueuedWorkflowRun") {
+        return async (arg: Parameters<WorkflowRepository["claimNextQueuedWorkflowRun"]>[0]) => {
+          const claimed = await target.claimNextQueuedWorkflowRun(arg);
+          if (claimed) {
+            claimedTarget = { mediaType: claimed.title.type, tmdbId: claimed.title.tmdbId };
+          }
+          return claimed;
+        };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === "function" ? val.bind(target) : val;
+    },
+  });
+  const resolveAccountContext = buildAccountContextResolver(() => claimedTarget);
   const startedAt = new Date().toISOString();
   const onAuthErrorFreeze = (id: string, reason: string) => freezeConnectedStorage(id, reason);
   const claimOption = claim === undefined ? {} : { claim };
@@ -1093,7 +1202,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     console.error(`[user-message] urgent scan failed: ${error instanceof Error ? error.message : String(error)}`);
   }
   const type2 = await runQueuedType2Workflow({
-    repository,
+    repository: claimingRepository,
     resourceProvider: await getWorkerResourceProvider(),
     storage,
     model,
@@ -1116,7 +1225,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     return type2;
   }
   const series = await runQueuedSeriesInitialization({
-    repository,
+    repository: claimingRepository,
     resourceProvider: await getWorkerResourceProvider(),
     storage,
     model,
@@ -1139,7 +1248,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     return series;
   }
   const movie = await runQueuedMovieAcquisition({
-    repository,
+    repository: claimingRepository,
     resourceProvider: await getWorkerResourceProvider(),
     storage,
     model,
@@ -1161,7 +1270,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     return movie;
   }
   const replace = await runQueuedReplaceRequest({
-    repository,
+    repository: claimingRepository,
     resourceProvider: await getWorkerResourceProvider(),
     storage,
     model,
@@ -1190,7 +1299,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
   // still passed so a free-preset 429/5xx transient error triggers auto-requeue
   // instead of terminally failing the recovery run.
   return runQueuedStagingRecovery({
-    repository,
+    repository: claimingRepository,
     resourceProvider: await getWorkerResourceProvider(),
     storage,
     model,
@@ -2494,25 +2603,142 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
     const accountId = await getCurrentAccountId();
     const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(getAccountScopedSettings(accountId));
     const parents = await getWorkerStorageParents(accountId);
+    type TrackedStateItem = Awaited<ReturnType<WorkflowRepository["listAllTrackedSeasonStates"]>>[number];
+    let observedStates: TrackedStateItem[] = [];
+    let stateCursor = 0;
+    const observedSkipWorkKeys = new Set<string>();
+    const observedFrozenDrives = new Set<string>();
+    const patrolDefaultDrives = new Map<string, Promise<string | null>>();
+    const patrolStatesBySeasonKey = new Map<string, TrackedStateItem>();
+    let patrolQueuesByScope: Map<string, Array<{ mediaType: MediaType; tmdbId: number }>> | null = null;
+    const patrolRankOf = (s: TrackedStateItem): number =>
+      (s.title.type === "movie" || (s.season.status === "active" && s.episodes.length > 0) ? 1_000_000 : 0) +
+      s.episodes.filter((ep) => ep.obtained).length;
+    const patrolWorkKey = (acct: string, drive: string | null | undefined, titleKey: string) =>
+      JSON.stringify([acct, drive ?? "", titleKey]);
+    const patrolRepository: WorkflowRepository = new Proxy(repository, {
+      get(target, prop) {
+        if (prop === "listAllTrackedSeasonStates") {
+          return async () => {
+            const rows = await target.listAllTrackedSeasonStates();
+            observedStates = rows;
+            stateCursor = 0;
+            return rows;
+          };
+        }
+        if (prop === "listWorksWithPendingMessages") {
+          return async (arg: Parameters<WorkflowRepository["listWorksWithPendingMessages"]>[0]) => {
+            const works = await target.listWorksWithPendingMessages(arg);
+            for (const w of works) observedSkipWorkKeys.add(patrolWorkKey(w.accountId, w.drive, w.titleKey));
+            return works;
+          };
+        }
+        if (prop === "listWorksWithPendingReplacements") {
+          return async () => {
+            const works = await target.listWorksWithPendingReplacements();
+            for (const w of works) observedSkipWorkKeys.add(patrolWorkKey(w.accountId, w.drive, w.titleKey));
+            return works;
+          };
+        }
+        if (prop === "listWorksWithProcessingMessages") {
+          return async () => {
+            const works = await target.listWorksWithProcessingMessages();
+            for (const w of works) observedSkipWorkKeys.add(patrolWorkKey(w.accountId, w.drive, w.titleKey));
+            return works;
+          };
+        }
+        if (prop === "listActiveWorkflowRuns") {
+          return async (arg?: Parameters<WorkflowRepository["listActiveWorkflowRuns"]>[0]) => {
+            const runs = await target.listActiveWorkflowRuns(arg);
+            if (typeof arg === "object" && arg !== null && arg.connectedStorageId === null) {
+              for (const run of runs) {
+                if (run.workflowRun.kind === "replace_request" || run.workflowRun.kind === "staging_recovery") {
+                  observedSkipWorkKeys.add(patrolWorkKey(run.accountId, run.connectedStorageId, run.title.id));
+                }
+              }
+            }
+            return runs;
+          };
+        }
+        if (prop === "listConnectedStorages") {
+          return async (acct: string) => {
+            const rows = await target.listConnectedStorages(acct);
+            for (const r of rows) {
+              if (r.status === "frozen") observedFrozenDrives.add(r.id);
+            }
+            return rows;
+          };
+        }
+        const val = Reflect.get(target, prop, target);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
     const pausedByAccount = new Map<string, Promise<Set<number>>>();
     const isPatrolPaused = async (target: {
       accountId: string;
       tmdbId: number;
       mediaType: "movie" | "tv" | "anime";
     }): Promise<boolean> => {
-      if (target.mediaType === "movie") return false;
-      let load = pausedByAccount.get(target.accountId);
-      if (!load) {
-        load = getPausedAutoChaseIds(getAccountScopedSettings(target.accountId))
-          .then((ids) => new Set(ids))
-          .catch(() => new Set<number>());
-        pausedByAccount.set(target.accountId, load);
+      let matchedState: TrackedStateItem | undefined;
+      while (stateCursor < observedStates.length) {
+        const cand = observedStates[stateCursor]!;
+        stateCursor += 1;
+        if (observedSkipWorkKeys.has(patrolWorkKey(cand.accountId, cand.connectedStorageId, cand.title.id))) {
+          continue;
+        }
+        let defDrive = patrolDefaultDrives.get(cand.accountId);
+        if (!defDrive) {
+          defDrive = defaultDriveIdOf(cand.accountId);
+          patrolDefaultDrives.set(cand.accountId, defDrive);
+        }
+        const effDrive = cand.connectedStorageId ?? (await defDrive);
+        if (effDrive !== null && observedFrozenDrives.has(effDrive)) {
+          continue;
+        }
+        if (
+          cand.accountId === target.accountId &&
+          cand.title.tmdbId === target.tmdbId &&
+          cand.title.type === target.mediaType
+        ) {
+          matchedState = cand;
+          break;
+        }
       }
-      const set = await load;
-      return set.has(target.tmdbId);
+      let paused = false;
+      if (target.mediaType !== "movie") {
+        let load = pausedByAccount.get(target.accountId);
+        if (!load) {
+          load = getPausedAutoChaseIds(getAccountScopedSettings(target.accountId))
+            .then((ids) => new Set(ids))
+            .catch(() => new Set<number>());
+          pausedByAccount.set(target.accountId, load);
+        }
+        const set = await load;
+        paused = set.has(target.tmdbId);
+      }
+      if (!paused && matchedState) {
+        const seasonKey = `${matchedState.accountId}::${matchedState.season.id}`;
+        const picked = patrolStatesBySeasonKey.get(seasonKey);
+        if (!picked || patrolRankOf(matchedState) > patrolRankOf(picked)) {
+          patrolStatesBySeasonKey.set(seasonKey, matchedState);
+        }
+      }
+      return paused;
+    };
+    const dequeuePatrolTarget = (acct: string, storageId?: string | null) => {
+      if (!patrolQueuesByScope) {
+        patrolQueuesByScope = new Map();
+        for (const s of patrolStatesBySeasonKey.values()) {
+          const scopeKey = `${s.accountId}::${s.connectedStorageId ?? ""}`;
+          const list = patrolQueuesByScope.get(scopeKey) ?? [];
+          list.push({ mediaType: s.title.type, tmdbId: s.title.tmdbId });
+          patrolQueuesByScope.set(scopeKey, list);
+        }
+      }
+      return patrolQueuesByScope.get(`${acct}::${storageId ?? ""}`)?.shift();
     };
     result = await runScheduledType3Monitoring({
-      repository,
+      repository: patrolRepository,
       resourceProvider: await getWorkerResourceProvider(),
       storage: await getWorkerStorageExecutor(accountId),
       model,
@@ -2526,7 +2752,7 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
       staleActiveRunTimeoutMs: 30 * 60 * 1000,
       maxConcurrentRuns: await getPatrolConcurrency(repository),
       resolveDriveId: defaultDriveIdOf,
-      resolveAccountContext: buildAccountContextResolver(),
+      resolveAccountContext: buildAccountContextResolver(dequeuePatrolTarget),
       onAuthErrorFreeze: (id, reason) => freezeConnectedStorage(id, reason),
       isPatrolPaused,
       mayStartRun: () => {

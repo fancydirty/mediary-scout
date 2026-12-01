@@ -243,6 +243,7 @@ describe("/api/muse/spaces route (CSRF, Auth, Validation, Built-in Kind/Reset, L
     );
     expect(delBuiltin.status).toBe(400);
 
+    llmReplyIdx = 0;
     llmReplies = [
       JSON.stringify({ layout: "shelf", headline: "周末陪家人看", note: "合家欢高分电影", filters: { mediaTypes: ["movie"] } }),
       '{"op":"replace","path":"/elements/header/props/headline","value":"周末陪家人看"}',
@@ -354,7 +355,7 @@ describe("/api/muse/spaces route (CSRF, Auth, Validation, Built-in Kind/Reset, L
     };
     expect(unchangedJson.unchanged).toBe(true);
     expect(unchangedJson.source).toBe("unchanged");
-    expect(unchangedJson.message).toContain("未能识别有效调整条件");
+    expect(unchangedJson.message).toBe("AI 模型这次没能给出可用的调整，已保留当前空间，请稍后重试或换个说法");
     expect(repo.upsertCalls).toBe(0);
 
     // 2b. Creating a BRAND-NEW custom slug when source="unchanged" MUST fail with 422 (never fake ok:true!)

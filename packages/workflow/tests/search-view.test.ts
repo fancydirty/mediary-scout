@@ -510,6 +510,38 @@ describe("getSearchPageView", () => {
     expect(second.cacheStatus).toBe("hit");
     expect(second.candidates[0]?.title).toBe("翘楚");
   });
+
+  it("caches season-marker interpretations authoritatively while leaving edition-marker fallbacks uncached with interpretedLoosely=true", async () => {
+    const interpretations = new (await import("../src/index.js")).InMemorySearchInterpretationCache();
+    const repository = new InMemoryWorkflowRepository();
+    const provider: MediaSearchProvider = {
+      async searchMedia({ query }) {
+        return query === "翘楚" ? [qiaochuCandidate()] : [];
+      },
+    };
+
+    const seasonView = await getSearchPageView({
+      query: "翘楚 第二季",
+      provider,
+      cache: new InMemoryMediaSearchCache(),
+      repository,
+      interpretations,
+    });
+    expect(seasonView.interpretedQuery).toBe("翘楚");
+    expect(seasonView.interpretedLoosely).toBeUndefined();
+    expect(await interpretations.get("翘楚 第二季")).toEqual({ title: "翘楚" });
+
+    const editionView = await getSearchPageView({
+      query: "翘楚 剧场版",
+      provider,
+      cache: new InMemoryMediaSearchCache(),
+      repository,
+      interpretations,
+    });
+    expect(editionView.interpretedQuery).toBe("翘楚");
+    expect(editionView.interpretedLoosely).toBe(true);
+    expect(await interpretations.get("翘楚 剧场版")).toBeNull();
+  });
 });
 
 function countingSearchProvider(results: MediaSearchCandidate[]): MediaSearchProvider & { calls: number } {

@@ -166,8 +166,12 @@ describe("runAcquisitionV2 — user replace request", () => {
       expect.objectContaining({ label: "Show - 13 [CR 1080p].mkv", sizeBytes: OLD_SIZE }),
       expect.objectContaining({ label: "Show - 24 [CR 1080p].mkv", sizeBytes: OLD_SIZE }),
     ]);
-    // The look-alike of the rejected file never reached the agent:
-    expect(seenTitlesOfShow13Search).not.toContain(CR13_TITLE);
+    // Fuzzy look-alike stays visible with a risk warning suffix so the agent can judge:
+    expect(
+      seenTitlesOfShow13Search.some(
+        (t) => t.startsWith(CR13_TITLE) && t.includes("⚠ 疑似与已拒绝的旧源同版本："),
+      ),
+    ).toBe(true);
     expect(seenTitlesOfShow13Search).toContain(NEKOMOE_TITLE);
     // The requested-but-already-obtained episode joined the need.
     expect(result.coverage.obtained).toContain("S01E13");
@@ -177,7 +181,7 @@ describe("runAcquisitionV2 — user replace request", () => {
     );
   });
 
-  it("a look-alike already in the raw pre-search snapshot is refused at transfer once rejected (nothing transferred)", async () => {
+  it("allows transferring a fuzzy look-alike (different/unknown linkKey) instead of hard-blocking with SANDBOX_CANDIDATE_REJECTED", async () => {
     const rejectedRows: RejectedRow[] = [];
     const exec = executor();
     let transferOutput: any;
@@ -186,9 +190,9 @@ describe("runAcquisitionV2 — user replace request", () => {
       doGenerate: async (options) => {
         i += 1;
         if (i === 1) return tool("viewResourceSnapshot", {}, i);
-        if (i === 2) return tool("rejectCurrentSource", { rejections: [{ episode: "S01E13", fileIds: ["old13"] }], reason: "发蓝" }, i);
+        if (i === 2) return tool("rejectCurrentSource", { rejections: [{ episode: "S01E13", fileIds: ["old13"] }], reason: "字幕缺轨，重拉同组修复包" }, i);
         // Every requested episode must be rejected before anything transfers.
-        if (i === 3) return tool("rejectCurrentSource", { rejections: [{ episode: "S01E24", fileIds: ["old24"] }], reason: "发蓝" }, i);
+        if (i === 3) return tool("rejectCurrentSource", { rejections: [{ episode: "S01E24", fileIds: ["old24"] }], reason: "字幕缺轨" }, i);
         if (i === 4) {
           // The raw snapshot document lists "[s1-1] <title>" rows.
           const doc = String(lastToolOutput(options.prompt, "viewResourceSnapshot").document);
@@ -197,7 +201,13 @@ describe("runAcquisitionV2 — user replace request", () => {
         }
         if (i === 5) {
           transferOutput = lastToolOutput(options.prompt, "transferCandidate");
-          return tool("reportReplacement", { results: [{ episode: "S01E13", outcome: "not_found", note: "只有同一版本" }] }, i);
+          return tool("moveToSeason", { moves: [{ season: 1, fileIds: ["dup13"] }] }, i);
+        }
+        if (i === 6) return tool("markObtained", { codes: ["S01E13"] }, i);
+        if (i === 7) {
+          const doc = String(lastToolOutput(options.prompt, "viewResourceSnapshot").document);
+          const lookAlike = /\[(s(\d+)-\d+)\] Show - 13 \[CR 1080p\]/.exec(doc)!;
+          return tool("reportReplacement", { results: [{ episode: "S01E13", outcome: "replaced", candidateId: lookAlike[1], fileIds: ["dup13"], note: "验证通过" }] }, i);
         }
         return text("done");
       },
@@ -205,13 +215,10 @@ describe("runAcquisitionV2 — user replace request", () => {
 
     const result = await runAcquisitionV2(baseRequest(model, exec, rejectedRows));
 
-    expect(String(transferOutput?.error)).toMatch(/SANDBOX_CANDIDATE_REJECTED/);
-    expect(result.outcome.transferAttempts).toEqual([]);
-    expect((await exec.listTree({ directoryId: "staging" })).length).toBe(0);
-    expect(result.replacement?.results).toEqual([
-      { episode: "S01E13", outcome: "not_found", note: "只有同一版本" },
-      { episode: "S01E24", outcome: "not_found", note: "" },
-    ]);
+    expect(transferOutput?.error).toBeUndefined();
+    expect(transferOutput?.attempt?.status).toBe("succeeded");
+    expect(result.outcome.transferAttempts).toHaveLength(1);
+    expect(result.replacement?.results[0]).toMatchObject({ episode: "S01E13", outcome: "replaced" });
   });
 
   it("an episode first reported not_found then upgraded to replaced keeps only the last result", async () => {
@@ -327,7 +334,7 @@ describe("runAcquisitionV2 — user replace request", () => {
       },
     };
     const result = await runAcquisitionV2(req);
-    expect(seen).not.toContain(CR13_TITLE);
+    expect(seen.some((t) => t.startsWith(CR13_TITLE) && t.includes("⚠ 疑似与已拒绝的旧源同版本："))).toBe(true);
     expect(seen).toContain(NEKOMOE_TITLE);
     expect(result.replacement?.rejected).toEqual([expect.objectContaining({ episode: "S01E13" })]);
     expect(result.replacement?.rejectedPersistFailed).toBe(true);

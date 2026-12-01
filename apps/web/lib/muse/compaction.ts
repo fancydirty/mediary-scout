@@ -473,7 +473,11 @@ async function runCompactMuseThreadInternal(
           const rawKey = typeof mem.key === "string" ? mem.key.trim() : "";
           const content = typeof mem.content === "string" ? mem.content.trim().slice(0, 200) : "";
           if (rawKey && content.length >= 2) {
-            const key = sanitizeMemoryKey(rawKey, inferMemoryPrefix(content), content);
+            const explicitPrefixMatch = /^(taste|avoid|language|device):/i.exec(rawKey);
+            const prefix = explicitPrefixMatch
+              ? (explicitPrefixMatch[1]!.toLowerCase() as "taste" | "avoid" | "language" | "device")
+              : inferMemoryPrefix(content);
+            const key = sanitizeMemoryKey(rawKey, prefix, content);
             await input.repo.upsertUserMemory({
               id: `umem_${input.accountId}_${key}`,
               accountId: input.accountId,

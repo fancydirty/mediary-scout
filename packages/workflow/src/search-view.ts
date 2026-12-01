@@ -96,6 +96,9 @@ export interface SearchPageView {
   /** Set when the typed query was a description (or carried an unofficial
    *  season/arc name) and a real title was found instead — the UI says which. */
   interpretedQuery?: string;
+  /** True when an edition suffix (剧场版 / 完结篇 / 上中下篇) fell back to an uncached
+   *  approximate base-title search after LLM resolution was unavailable or empty. */
+  interpretedLoosely?: boolean;
   /** Only when state === "provider_error": the underlying provider failure, for
    *  a diagnostic line in the UI and the reporter's issue. */
   providerError?: string;
@@ -213,6 +216,7 @@ export async function getSearchPageView(input: {
   const cached = await input.cache.get(query);
   let candidates = cached;
   let interpretedQuery: string | undefined;
+  let interpretedLoosely: boolean | undefined;
   if (!candidates) {
     // A deployment that cannot reach ANY TMDB access (GFW-blocked network: direct
     // API and the workers.dev proxy both dead — issue #134) makes the provider
@@ -235,15 +239,17 @@ export async function getSearchPageView(input: {
   // Nothing found for what the user typed. Two common causes are NOT "the work
   // does not exist": (a) they appended an unofficial season/arc name
   // ("咒术回战 第三季" / "死灭回游"), or (b) they described the plot instead of
-  // the title. The suffix strip is free and deterministic; the description
-  // resolution costs one web search plus one model call, so it runs only after —
-  // and its ANSWER is cached, because this page re-renders every five seconds
-  // while an acquisition runs.
+  // the title. Season markers strip deterministically and cache; edition markers
+  // ("剧场版" / "完结篇" / "上中下篇") ask the LLM first and only fall back to an
+  // uncached loose search so a theatrical film query is never cached as a TV show.
   if (candidates.length === 0) {
     const interpreted = await interpretUnfoundQuery(query, input);
     if (interpreted) {
-      interpretedQuery = interpreted;
-      candidates = (await safeSearch(input, interpreted)) ?? [];
+      interpretedQuery = interpreted.title;
+      if (interpreted.loosely) {
+        interpretedLoosely = true;
+      }
+      candidates = (await safeSearch(input, interpreted.title)) ?? [];
     }
   }
 
@@ -252,6 +258,7 @@ export async function getSearchPageView(input: {
     state: "ready",
     cacheStatus: cached ? "hit" : "miss",
     ...(interpretedQuery === undefined ? {} : { interpretedQuery }),
+    ...(interpretedLoosely ? { interpretedLoosely: true } : {}),
     candidates: await Promise.all(
       candidates.map((candidate) => toCandidateCard(candidate, input.repository, now(), input.scope)),
     ),
@@ -278,23 +285,46 @@ async function safeSearch(
 /**
  * Turn an unfound query into a real, searchable title — or null.
  *
- * Order: the free deterministic suffix strip first (covers most cases), then the
- * paid description resolution. Either way the conclusion is remembered, so a
- * repeated render re-uses it instead of paying again.
+ * - Season markers (第N季/部/篇, season N, sN, final season) point to the same
+ *   series and are cached as authoritative interpretations.
+ * - Edition markers (剧场版, 完结篇, 上/中/下篇) often refer to a distinct film/entry:
+ *   try `resolveOnce` (LLM) first (cacheable when found), then fall back to an
+ *   UNCACHED loose search (`loosely: true`) even when the interpretation cache
+ *   already holds `{ title: null }`.
  */
 async function interpretUnfoundQuery(
   query: string,
   input: Parameters<typeof getSearchPageView>[0],
-): Promise<string | null> {
+): Promise<{ title: string; loosely?: boolean } | null> {
+  const editionStripped = stripEditionMarkers(query);
   const cached = await input.interpretations?.get(query).catch(() => null);
-  if (cached) return cached.title;
+  if (cached && cached.title !== null) {
+    return { title: cached.title };
+  }
+  if (cached && cached.title === null && !editionStripped) {
+    return null;
+  }
+
+  if (editionStripped) {
+    if (!cached && input.resolveTitles) {
+      const interpretation = await resolveOnce(query, input);
+      if (interpretation.title) {
+        return { title: interpretation.title };
+      }
+    }
+    const looseFound = await safeSearch(input, editionStripped);
+    if (looseFound && looseFound.length > 0) {
+      return { title: editionStripped, loosely: true };
+    }
+    return null;
+  }
 
   const stripped = stripSeasonMarkers(query);
   if (stripped) {
     const found = await safeSearch(input, stripped);
     if (found && found.length > 0) {
       await input.interpretations?.set(query, { title: stripped }).catch(() => {});
-      return stripped;
+      return { title: stripped };
     }
   }
 
@@ -306,26 +336,28 @@ async function interpretUnfoundQuery(
   }
 
   const interpretation = await resolveOnce(query, input);
-  return interpretation.title;
+  return interpretation.title ? { title: interpretation.title } : null;
 }
 
 function normalizeSearchQuery(query: string): string {
   return query.trim().replace(/\s+/g, " ");
 }
 
-/**
- * Drop a trailing season / part marker so "咒术回战 第三季" and "庆余年 第二季"
- * still reach their series. Deterministic and free — it runs before any model
- * call, because these suffixes are the single most common way a title search
- * returns nothing. Returns null when there is nothing to strip.
- */
+/** 季标记：第N季/部/篇、season N、sN、final season —— 剥掉后指向同一剧集，可缓存为权威解释。 */
 export function stripSeasonMarkers(query: string): string | null {
   const stripped = query
-    .replace(/\s*(?:第\s*[0-9一二三四五六七八九十百]+\s*[季部篇]|season\s*\d+|s\d{1,2})\s*$/iu, "")
-    .replace(/\s*(?:上|下|中)\s*篇\s*$/u, "")
-    .replace(/\s*(?:final\s*season|完结篇|剧场版)\s*$/iu, "")
+    .replace(/\s*(?:第\s*[0-9一二三四五六七八九十百]+\s*[季部篇]|season\s*\d+|s\d{1,2}|final\s*season)\s*$/iu, "")
     .trim();
   return stripped.length > 0 && stripped !== query.trim() ? stripped : null;
+}
+
+/** 版本/形态标记：剧场版、完结篇、上/中/下篇 —— 剥掉后极可能指向另一个作品，不得作为权威解释缓存。 */
+export function stripEditionMarkers(query: string): string | null {
+  const stripped = query
+    .replace(/\s*(?:完结篇|剧场版|(?:上|下|中)\s*篇)\s*$/u, "")
+    .trim();
+  if (stripped.length === 0 || stripped === query.trim()) return null;
+  return stripSeasonMarkers(stripped) ?? stripped;
 }
 
 /** The diagnostic line must stay readable for ANY throw shape: bare String()
