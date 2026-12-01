@@ -104,10 +104,7 @@ services:
       MEDIA_TRACK_DEMO_SEED: "0"
       # 本地持久化数据目录（六盘统一外挂字幕等存放在命名卷 mediary-data 中，升级重建不丢）。
       MEDIA_TRACK_DATA_DIR: /app/data
-      # 隧道 token 也给 web:设置页「远程访问」用它作实例身份，向 Mediary Connect
-      # 报到查状态(仅发 Bearer 头做存活探针,不回传任何端点信息)。不传的话已开通
-      # 的实例会把自己显示成「未开通」。cloudflared 那边同样需要它,两处读同一个
-      # .env 变量。未设时为空 → tab 显示未开通,这正是自建/未开通实例的正确状态。
+      # 可选的 Cloudflare Tunnel token（自建隧道时与 cloudflared 共用同一个 .env 变量）。
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
       # 可观测性:完整有序的 agent 逐步轨迹始终落 agent_steps 表(psql 即可复盘)。
       # 额外把每一步打到 stdout(docker compose logs web)是 OPT-IN —— 它会把工具参数

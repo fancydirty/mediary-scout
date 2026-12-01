@@ -55,7 +55,7 @@ describe("media server settings actions (owner-gated)", () => {
       embyApiKey: "abc",
     });
     expect(saveRes.success).toBe(false);
-    expect(saveRes.message).toContain("站主");
+    expect(saveRes.message).toContain("请先登录");
     expect(state.settings.size).toBe(0);
 
     const testRes = await testMediaServerRefreshAction({
@@ -63,7 +63,7 @@ describe("media server settings actions (owner-gated)", () => {
       embyApiKey: "abc",
     });
     expect(testRes.success).toBe(false);
-    expect(testRes.message).toContain("站主");
+    expect(testRes.message).toContain("请先登录");
   });
 
   it("requires an API key / token when saving a new server URL, preserves existing key on blank, and clears cleanly", async () => {

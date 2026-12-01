@@ -54,7 +54,7 @@ describe("savePanSouBaseUrlAction — owner gate (issue #366)", () => {
   it("匿名哨兵（单用户隧道访客）被拒绝，不探活、不写库", async () => {
     accountId = "acct_unauthenticated";
     const result = await actions.savePanSouBaseUrlAction("http://169.254.169.254/x");
-    expect(result).toEqual({ success: false, message: "只有站主可以修改网盘搜索源。" });
+    expect(result).toEqual({ success: false, message: "请先登录后再修改网盘搜索源。" });
     expect(probeCalls).toEqual([]);
     expect(await repo.getAccountSetting("acct_unauthenticated", "pansou_base_url")).toBeNull();
   });

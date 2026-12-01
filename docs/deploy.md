@@ -268,7 +268,7 @@ Mediary Scout 默认单用户、无登录。公网入口必须挡住,二选一:
 
 **方案 A(推荐):在应用里设访问密码**
 
-在**局域网**里打开 `http://<主机IP>:<端口>/login`(端口默认 3000,改过 `WEB_PORT` 就用那个),设置访问密码。第一次设置只能在局域网里做:外网打开还没设密码的实例只会看到一段提示,没人能抢先替你设。之后要改密码:多用户在「设置 → 账号 → 修改密码」;已开通 Mediary Connect 的单用户实例在「设置 → 远程访问」;其余单用户实例(比如自建隧道)在部署目录里跑下面三行——密码不回显,也不会出现在命令历史和进程参数里:
+在**局域网**里打开 `http://<主机IP>:<端口>/login`（或进入「设置 → 更新与安全 → 访问密码」，端口默认 3000，改过 `WEB_PORT` 就用那个），设置访问密码。第一次设置只能在局域网里做：外网打开还没设密码的实例只会看到一段提示，没人能抢先替你设。之后要改密码或清除密码，直接在「设置 → 更新与安全 → 访问密码」操作；也可以在部署目录里跑下面三行——密码不回显，也不会出现在命令历史和进程参数里：
 
 ```bash
 printf '新密码: '; stty -echo; IFS= read -r PW; stty echo; echo
@@ -363,54 +363,21 @@ d. 登录身份默认走 One-time PIN(邮箱一次性验证码);若登录页提�
 完成后用简短中文汇报:隧道是否 Registered、Access 是否配置、面板是否(由用户确认)能进。
 ```
 
-### 方式三:Mediary Connect（付费托管隧道）
-
-不想自己买域名、配 Cloudflare 的话,[Mediary Connect](https://mediaryconnect.app) 给你一个 `https://<你选的名字>.mediaryconnect.app`。
-
-**最省事:在实例里点完。** 局域网打开「设置 → 远程访问」:填邮箱 → 去邮箱点「确认连接」(核对邮件里的核对码和页面上的一样)→ 选时长,新标签页里微信付款 → 选名字 → 设好访问密码后点「接入」。实例自己取隧道凭据,由更新助手写 `.env`、启动 `cloudflared`(不重启 `web`,正在跑的下载不受影响),页面等到外网能打开才显示「已接通」。一键接入要用新版更新助手:更新助手不会跟着一键更新升级,老部署先在部署目录跑一次 `./scripts/deploy.sh`(或 `docker compose up -d --build updater`);没有新版更新助手时,页面会给出下面第 3 步那条命令,复制到部署目录跑就行。
-
-不想在实例里操作,也可以走控制台:
-
-1. **先在局域网设好访问密码**:打开 `http://<主机IP>:<端口>/login`(端口默认 3000,改过 `WEB_PORT` 就用那个)设一个。它是远程访问唯一的门禁;第一次设置只能在局域网里做。
-2. 在 mediaryconnect.app 用邮箱登录 → 控制台选时长(微信支付)→ 选一个名字。
-3. 控制台点「生成取件码」,然后在部署目录(`docker-compose.yml` 所在的目录)跑:
-
-   ```bash
-   curl -fsSL https://mediaryconnect.app/connect.sh | sh -s -- <取件码>
-   ```
-
-   脚本凭取件码换隧道凭据、写进 `.env`(`TUNNEL_TOKEN`、`MEDIARY_CONNECT_HOSTNAME`)、`docker compose --profile tunnel up -d`,轮询到隧道真通才报成功。取件码 15 分钟有效;部署目录不在当前路径时加 `--dir /path/to/deploy`。也可以复制控制台里的提示词,交给 coding agent 代办。
-4. 浏览器打开 `https://<名字>.mediaryconnect.app`,用访问密码登录。
-
-服务目标固定为 compose 内的 `http://web:3000`。网络不稳时在 `.env` 加 `TUNNEL_TRANSPORT_PROTOCOL=http2`,再 `docker compose --profile tunnel up -d`。
-
 ## 安全
 
-- 本项目只走**自部署**,作者不托管(见 [distribution-and-legal-positioning.md](distribution-and-legal-positioning.md))。默认单用户、无登录。
-- **别在公网裸暴露 `:3000`**。要远程用就走上面的 Tailscale(私有)或 Cloudflare Tunnel + Access(带鉴权)。
-- 当前为单用户单实例设计。局域网内始终免密；在设置页「更新与安全」中设置访问密码后，外网访问需要登录。远程访问建议使用 Tailscale 或自有域名/隧道。
+- 本项目只走**自部署**，作者不托管（见 [distribution-and-legal-positioning.md](distribution-and-legal-positioning.md)）。
+- 当前为单用户单实例设计：局域网内始终免密；在「设置 → 更新与安全 → 访问密码」设置访问密码后，外网访问需要输入密码登录。
+- **别在公网裸暴露 `:3000`**。要远程用就走上面的 Tailscale（私有）或 Cloudflare Tunnel + 访问密码 / Access（带鉴权）。
 
-## 多用户与忘记密码
+## 忘记访问密码怎么办
 
-默认单用户、无登录。想让家人 / 朋友合用同一台实例(各绑各的网盘、各看各的库、互相看不见):
+本项目不发邮件，无需配 SMTP。如果在局域网内，直接打开「设置 → 更新与安全 → 访问密码」即可修改或清除密码；如果只能通过宿主机终端操作，可在部署目录里重设访问密码（请求从 `web` 容器内部发出，按局域网对待，重设后所有外网会话自动失效）：
 
-1. 本项目按单用户单实例运行；局域网内免密，外网访问可设置访问密码。
-2. 第一个打开站点的人会看到**认领屏**:设个用户名 + 密码即成**站主**。
-   - 如果这台实例**之前已经是单用户、有媒体库了**,认领会**原样接管**现有的库和网盘——不会丢。
-3. 之后每个人各自在登录页**注册**自己的账号、连各自的 115 / 夸克。
-
-**忘记密码怎么办**(本项目不发邮件,无需配 SMTP):
-
-- **普通用户忘了** → 找**站主**,在「设置 → 账号管理」里一键给他重置密码(不影响他的网盘和媒体库)。
-- **站主自己忘了** → 在宿主机上跑(谁能进这台机器谁就能找回):
-
-  ```bash
-  docker compose exec web node scripts/reset-password.mjs <用户名> [新密码]
-  ```
-
-  不给新密码就随机生成并打印。登录后到「设置 → 修改密码」改成你自己的。
-
-即便开了多用户,也仍建议放在 Tailscale / Cloudflare Access 之后——登录只为隔离用户数据,不是给公网当门禁。
+```bash
+printf '新密码: '; stty -echo; IFS= read -r PW; stty echo; echo
+printf '%s' "$PW" | docker compose exec -T web node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",async()=>{const r=await fetch("http://127.0.0.1:3000/api/auth/password",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({password:s})});console.log(r.status,await r.text());process.exit(r.ok?0:1)})'
+unset PW
+```
 
 ## 国内构建加速(Docker Hub 常年不稳定)
 

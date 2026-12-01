@@ -26,23 +26,239 @@ describe("model-gate-shared & catalog normalization", () => {
     expect(hasOutboundHttpProxyEnv({ HTTP_PROXY: "http://proxy.test:8080" } as NodeJS.ProcessEnv)).toBe(true);
   });
 
-  it("decompresses buffered gzip response and removes stale encoding headers", async () => {
+  it("decompresses buffered gzip, deflate, and br responses and removes stale encoding headers", async () => {
     const http = await import("node:http");
     const zlib = await import("node:zlib");
-    const server = http.createServer((_req, res) => {
-      const body = zlib.gzipSync(Buffer.from(JSON.stringify({ ok: true })));
-      res.writeHead(200, { "content-type": "application/json", "content-encoding": "gzip", "content-length": String(body.length) });
-      res.end(body);
+    const encodings = [
+      { name: "gzip", compress: (b: Buffer) => zlib.gzipSync(b) },
+      { name: "deflate", compress: (b: Buffer) => zlib.deflateSync(b) },
+      { name: "br", compress: (b: Buffer) => zlib.brotliCompressSync(b) },
+    ] as const;
+    for (const enc of encodings) {
+      const server = http.createServer((req, res) => {
+        expect(req.headers["accept-encoding"]).toBe("identity");
+        const body = enc.compress(Buffer.from(JSON.stringify({ ok: true, enc: enc.name })));
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "content-encoding": enc.name,
+          "content-length": String(body.length),
+        });
+        res.end(body);
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("server did not bind");
+        const response = await fetchWithPinnedAddress(
+          `http://127.0.0.1:${address.port}/`,
+          { address: "127.0.0.1", family: 4 },
+          { method: "GET", headers: { "Accept-Encoding": "gzip, br" } },
+        );
+        expect(await response.json()).toEqual({ ok: true, enc: enc.name });
+        expect(response.headers.has("content-encoding")).toBe(false);
+        expect(response.headers.has("content-length")).toBe(false);
+      } finally {
+        server.close();
+      }
+    }
+  });
+
+  it("decompresses streaming gzip, deflate, and br responses cleanly", async () => {
+    const http = await import("node:http");
+    const zlib = await import("node:zlib");
+    const encodings = [
+      { name: "gzip", compress: (b: Buffer) => zlib.gzipSync(b) },
+      { name: "deflate", compress: (b: Buffer) => zlib.deflateSync(b) },
+      { name: "br", compress: (b: Buffer) => zlib.brotliCompressSync(b) },
+    ] as const;
+    for (const enc of encodings) {
+      const payload = `data: {"chunk":"${enc.name}"}\n\n`;
+      const server = http.createServer((_req, res) => {
+        const body = enc.compress(Buffer.from(payload));
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "content-encoding": enc.name,
+          "content-length": String(body.length),
+        });
+        res.end(body);
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("server did not bind");
+        const response = await fetchWithPinnedAddress(
+          `http://127.0.0.1:${address.port}/stream`,
+          { address: "127.0.0.1", family: 4 },
+          { method: "GET", stream: true },
+        );
+        expect(response.headers.has("content-encoding")).toBe(false);
+        expect(response.headers.has("content-length")).toBe(false);
+        expect(await response.text()).toBe(payload);
+      } finally {
+        server.close();
+      }
+    }
+  });
+
+  it("handles oversize, abort, and corrupt compressed streams without uncaught exceptions", async () => {
+    const http = await import("node:http");
+    const zlib = await import("node:zlib");
+    const uncaught: unknown[] = [];
+    const onUncaught = (err: unknown) => uncaught.push(err);
+    process.on("uncaughtException", onUncaught);
+
+    // 1. Oversize compressed streaming response
+    const oversizeServer = http.createServer((_req, res) => {
+      const big = zlib.gzipSync(Buffer.from("A".repeat(4096)));
+      res.writeHead(200, { "content-type": "text/plain", "content-encoding": "gzip" });
+      res.end(big);
+    });
+    // 2. Corrupt gzip streaming response
+    const corruptServer = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/plain", "content-encoding": "gzip" });
+      res.end(Buffer.from("not-valid-gzip-bytes"));
+    });
+    // 3. Slow compressed streaming response aborted mid-stream
+    const abortServer = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream", "content-encoding": "gzip" });
+      const gz = zlib.createGzip();
+      gz.pipe(res);
+      gz.write("data: first\n\n");
+      gz.flush();
+      res.on("close", () => gz.destroy());
+    });
+
+    await Promise.all([
+      new Promise<void>((r) => oversizeServer.listen(0, "127.0.0.1", r)),
+      new Promise<void>((r) => corruptServer.listen(0, "127.0.0.1", r)),
+      new Promise<void>((r) => abortServer.listen(0, "127.0.0.1", r)),
+    ]);
+
+    try {
+      const addr1 = oversizeServer.address();
+      if (!addr1 || typeof addr1 === "string") throw new Error("server1 did not bind");
+      const oversizeRes = await fetchWithPinnedAddress(
+        `http://127.0.0.1:${addr1.port}/`,
+        { address: "127.0.0.1", family: 4 },
+        { method: "GET", stream: true, maxResponseBytes: 64 },
+      );
+      await expect(oversizeRes.text()).rejects.toThrow(/exceeded size limit/i);
+
+      const addr2 = corruptServer.address();
+      if (!addr2 || typeof addr2 === "string") throw new Error("server2 did not bind");
+      const corruptRes = await fetchWithPinnedAddress(
+        `http://127.0.0.1:${addr2.port}/`,
+        { address: "127.0.0.1", family: 4 },
+        { method: "GET", stream: true },
+      );
+      await expect(corruptRes.text()).rejects.toThrow();
+
+      const addr3 = abortServer.address();
+      if (!addr3 || typeof addr3 === "string") throw new Error("server3 did not bind");
+      const controller = new AbortController();
+      const abortRes = await fetchWithPinnedAddress(
+        `http://127.0.0.1:${addr3.port}/`,
+        { address: "127.0.0.1", family: 4 },
+        { method: "GET", stream: true, signal: controller.signal },
+      );
+      const reader = abortRes.body!.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+      controller.abort(new Error("client-cancelled"));
+      await expect(reader.read()).rejects.toThrow(/client-cancelled|abort/i);
+
+      // Allow any async stream error events to settle
+      await new Promise((r) => setTimeout(r, 20));
+      expect(uncaught).toEqual([]);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      oversizeServer.close();
+      corruptServer.close();
+      abortServer.close();
+    }
+  });
+
+  it("createGuardedEndpointFetch preserves Request method, headers, body, and signal on both pinned and delegated paths", async () => {
+    const http = await import("node:http");
+    let seenMethod = "";
+    let seenAuth = "";
+    let seenBody = "";
+    const server = http.createServer(async (req, res) => {
+      seenMethod = req.method ?? "";
+      seenAuth = String(req.headers["authorization"] ?? "");
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      seenBody = Buffer.concat(chunks).toString("utf8");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    const prevHttp = process.env.HTTP_PROXY;
+    const prevHttps = process.env.HTTPS_PROXY;
+    const prevHttpLower = process.env.http_proxy;
+    const prevHttpsLower = process.env.https_proxy;
     try {
+      delete process.env.HTTP_PROXY;
+      delete process.env.HTTPS_PROXY;
+      delete process.env.http_proxy;
+      delete process.env.https_proxy;
       const address = server.address();
       if (!address || typeof address === "string") throw new Error("server did not bind");
-      const response = await fetchWithPinnedAddress(`http://127.0.0.1:${address.port}/`, { address: "127.0.0.1", family: 4 }, { method: "GET" });
-      expect(await response.json()).toEqual({ ok: true });
-      expect(response.headers.has("content-encoding")).toBe(false);
-      expect(response.headers.has("content-length")).toBe(false);
-    } finally { server.close(); }
+
+      // Pinned path with Request object
+      const pinnedGuarded = createGuardedEndpointFetch({
+        lookupImpl: async () => [{ address: "127.0.0.1", family: 4 }],
+      });
+      const req1 = new Request(`http://127.0.0.1:${address.port}/v1/chat`, {
+        method: "POST",
+        headers: { authorization: "Bearer req-token", "content-type": "application/json" },
+        body: JSON.stringify({ hello: "pinned" }),
+      });
+      const res1 = await pinnedGuarded(req1);
+      expect(res1.status).toBe(200);
+      expect(seenMethod).toBe("POST");
+      expect(seenAuth).toBe("Bearer req-token");
+      expect(seenBody).toBe('{"hello":"pinned"}');
+
+      // Aborted Request signal on pinned path rejects immediately
+      const abortCtrl = new AbortController();
+      abortCtrl.abort(new Error("pre-aborted"));
+      const abortedReq = new Request(`http://127.0.0.1:${address.port}/v1/chat`, {
+        method: "POST",
+        body: "{}",
+        signal: abortCtrl.signal,
+      });
+      await expect(pinnedGuarded(abortedReq)).rejects.toThrow(/pre-aborted|abort/i);
+
+      // Delegated path preserves Request instance
+      let capturedInput: RequestInfo | URL | undefined;
+      const delegatedGuarded = createGuardedEndpointFetch({
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+        fetchImpl: async (input, init) => {
+          capturedInput = input;
+          expect(init?.redirect).toBe("error");
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+      const req2 = new Request("https://api.example.com/v1/chat", {
+        method: "POST",
+        headers: { "x-custom": "keep" },
+        body: JSON.stringify({ hello: "delegated" }),
+      });
+      const res2 = await delegatedGuarded(req2);
+      expect(res2.status).toBe(200);
+      expect(capturedInput).toBeInstanceOf(Request);
+      expect((capturedInput as Request).method).toBe("POST");
+      expect((capturedInput as Request).headers.get("x-custom")).toBe("keep");
+      expect(await (capturedInput as Request).text()).toBe('{"hello":"delegated"}');
+    } finally {
+      if (prevHttp !== undefined) process.env.HTTP_PROXY = prevHttp;
+      if (prevHttps !== undefined) process.env.HTTPS_PROXY = prevHttps;
+      if (prevHttpLower !== undefined) process.env.http_proxy = prevHttpLower;
+      if (prevHttpsLower !== undefined) process.env.https_proxy = prevHttpsLower;
+      server.close();
+    }
   });
   it("ships both >=20 passing 2026-06+ models and legacy/deprecated offline-gate models without polluting fallback providerModels", async () => {
     const entries = Object.values(BUILTIN_FALLBACK_CATALOG);

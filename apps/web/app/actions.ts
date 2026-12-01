@@ -511,7 +511,7 @@ export async function saveDailySweepTimesAction(times: string[]): Promise<PushSe
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {
-      return { success: false, message: "只有站主可以修改定时巡检时间。" };
+      return { success: false, message: "请先登录后再修改定时巡检时间。" };
     }
     const {
       getWorkflowRepository,
@@ -535,7 +535,7 @@ export async function savePatrolConcurrencyAction(value: number): Promise<PushSe
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {
-      return { success: false, message: "只有站主可以修改巡检并发上限。" };
+      return { success: false, message: "请先登录后再修改巡检并发上限。" };
     }
     const {
       getWorkflowRepository,
@@ -560,7 +560,7 @@ export async function runPatrolNowAction(): Promise<PushSettingsActionResult & {
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {
-      return { success: false, message: "只有站主可以手动触发全量巡检。" };
+      return { success: false, message: "请先登录后再手动触发全量巡检。" };
     }
     const { requireAuthenticatedAccountId, runScheduledType3, workerHasConfiguredDrive } = await import(
       "../lib/workflow-runtime"
@@ -718,7 +718,6 @@ export async function saveLlmConfigAction(input: {
       sanitizeLlmApiKey,
     } = await import("@media-track/workflow");
     const { resolveAndValidateLlmEndpoint, sameLlmOrigin } = await import("../lib/llm-endpoint-guard");
-    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     const {
       getWorkflowRepository,
       requireAuthenticatedAccountId,
@@ -1093,7 +1092,7 @@ export async function savePanSouBaseUrlAction(baseURL: string): Promise<PushSett
     // (含匿名访客) 走 resolveCurrentIsOwner 的既有判定（哨兵账号非站主，一律拒绝）。
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {
-      return { success: false, message: "只有站主可以修改网盘搜索源。" };
+      return { success: false, message: "请先登录后再修改网盘搜索源。" };
     }
     const { getWorkflowRepository, getCurrentAccountId, PANSOU_BASE_URL_SETTING_KEY, PANSOU_HEALTH_SETTING_KEY } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
@@ -1137,7 +1136,7 @@ export async function saveProwlarrConfigAction(input: {
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {
-      return { success: false, message: "只有站主可以修改 Prowlarr 搜索源配置。" };
+      return { success: false, message: "请先登录后再修改 Prowlarr 搜索源配置。" };
     }
     const {
       getWorkflowRepository,
@@ -1193,7 +1192,7 @@ export async function clearProwlarrConfigAction(): Promise<PushSettingsActionRes
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {
-      return { success: false, message: "只有站主可以修改 Prowlarr 搜索源配置。" };
+      return { success: false, message: "请先登录后再修改 Prowlarr 搜索源配置。" };
     }
     const { getWorkflowRepository, requireAuthenticatedAccountId, PROWLARR_BASE_URL_SETTING_KEY, PROWLARR_API_KEY_SETTING_KEY } = await import(
       "../lib/workflow-runtime"
@@ -1288,7 +1287,7 @@ export async function saveJevConfigAction(input: {
       if (!(await resolveCurrentIsOwner())) {
         return {
           success: false,
-          message: "只有站主可以配置自定义 Jev Base URL，普通账号请留空使用官方默认地址。未保存。",
+          message: "请先登录后再配置自定义 Jev Base URL。未保存。",
         };
       }
     }
@@ -1738,7 +1737,7 @@ export async function saveMediaServerSettingsAction(
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {
-      return { success: false, message: "只有站主可以配置媒体服务器刷新。" };
+      return { success: false, message: "请先登录后再配置媒体服务器刷新。" };
     }
     const {
       MEDIA_SERVER_SETTING_KEYS,
@@ -1894,7 +1893,7 @@ export async function clearMediaServerChannelAction(
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {
-      return { success: false, message: "只有站主可以配置媒体服务器刷新。" };
+      return { success: false, message: "请先登录后再配置媒体服务器刷新。" };
     }
     const { MEDIA_SERVER_CHANNEL_KEYS, MEDIA_SERVER_SETTING_KEYS } = await import("@media-track/workflow");
     if (!(MEDIA_SERVER_CHANNEL_KEYS as readonly string[]).includes(channel)) {
@@ -1929,7 +1928,7 @@ export async function testMediaServerRefreshAction(
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {
-      return { success: false, message: "只有站主可以测试媒体服务器刷新。" };
+      return { success: false, message: "请先登录后再测试媒体服务器刷新。" };
     }
     const { MEDIA_SERVER_SETTING_KEYS, refreshConfiguredMediaServers } = await import("@media-track/workflow");
     const { sameLlmOrigin } = await import("../lib/llm-endpoint-guard");
@@ -2017,7 +2016,7 @@ export async function setVirtualEmbyEnabledAction(enabled: boolean): Promise<Vir
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {
-      return { ok: false, message: "只有站主可以开关私人影院直连服务。" };
+      return { ok: false, message: "请先登录后再开关私人影院直连服务。" };
     }
     const {
       ensureVirtualEmbyServerId,
@@ -2073,7 +2072,7 @@ export async function startVirtualEmbyBackfillAction(): Promise<VirtualEmbyBackf
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {
-      return { ok: false, message: "只有站主可以触发历史片源索引。" };
+      return { ok: false, message: "请先登录后再触发历史片源索引。" };
     }
     const { after } = await import("next/server");
     const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");

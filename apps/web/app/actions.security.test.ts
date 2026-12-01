@@ -111,12 +111,12 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
         apiKey: "prowlarr-key",
       });
       expect(saveRes.success).toBe(false);
-      expect(saveRes.message).toContain("站主");
+      expect(saveRes.message).toContain("请先登录");
       expect(await repo.getAccountSetting("acct_member", rt.PROWLARR_BASE_URL_SETTING_KEY)).toBeNull();
 
       const clearRes = await actions.clearProwlarrConfigAction();
       expect(clearRes.success).toBe(false);
-      expect(clearRes.message).toContain("站主");
+      expect(clearRes.message).toContain("请先登录");
     });
 
     it("rejects cloud metadata / DNS-rebinding URLs while allowing owner LAN Prowlarr", async () => {
@@ -181,7 +181,7 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
         baseUrl: "http://127.0.0.1:8080/v1/systemone",
       });
       expect(customRes.success).toBe(false);
-      expect(customRes.message).toContain("站主");
+      expect(customRes.message).toContain("请先登录");
       expect(probeJevMock).not.toHaveBeenCalled();
 
       // Non-owners can still save their own API key against the default official Jev endpoint

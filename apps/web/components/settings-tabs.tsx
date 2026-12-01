@@ -102,7 +102,7 @@ export function SettingsTabs(props: {
 
   const select = (tab: SettingsTabId) => {
     // 显式选 tab 即废弃 legacy hash 提示：replaceState 清 URL 片段但不触发
-    // hashchange，不清状态的话旧 #password 会把默认 tab 拽回 account。
+    // hashchange，避免历史锚点把默认 tab 拉偏。
     setHash(undefined);
     const query = settingsTabQuery(new URLSearchParams(searchParams), tab);
     // 浅路由（官方 Native History API 姿势）：tab 状态只有客户端消费、面板全部
@@ -133,7 +133,7 @@ export function SettingsTabs(props: {
     }
     event.preventDefault();
     // Roving tabindex：方向键以「焦点所在 tab」为基准，不是 active——back/forward
-    // 或账号 tab 迟到显现时两者会分离，按 active 起跳会从错误位置移动。
+    // 或动态面板迟到显现时两者会分离，按 active 起跳会从错误位置移动。
     const focusedId = (event.target as HTMLElement).id?.replace("settings-tab-", "");
     const focusedIndex = visibleTabs.findIndex((tab) => tab.id === focusedId);
     const index = focusedIndex >= 0 ? focusedIndex : visibleTabs.findIndex((tab) => tab.id === active);

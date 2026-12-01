@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { validatePushChannelInput } from "./llm-endpoint-guard";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createPinnedEndpointFetch,
+  setLlmEndpointTestHooksForTests,
+  validatePushChannelInput,
+} from "./llm-endpoint-guard";
 
 describe("serverchan SendKey validation", () => {
   it("rejects whitespace and URL path/query/fragment injection characters", async () => {
@@ -10,5 +14,122 @@ describe("serverchan SendKey validation", () => {
   it("accepts a normal SendKey and allows an empty optional value", async () => {
     expect(await validatePushChannelInput("serverchan", "SCT123456789", { isOwner: false, strictDns: true })).toEqual({ ok: true });
     expect(await validatePushChannelInput("serverchan", "", { isOwner: false, strictDns: true })).toEqual({ ok: true });
+  });
+});
+
+describe("createPinnedEndpointFetch Request preservation", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    setLlmEndpointTestHooksForTests(null);
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it("preserves Request method, headers, body, and signal on the outbound proxy branch", async () => {
+    const prevHttpsProxy = process.env.HTTPS_PROXY;
+    try {
+      process.env.HTTPS_PROXY = "http://127.0.0.1:7890";
+      setLlmEndpointTestHooksForTests(null);
+
+      let capturedInput: RequestInfo | URL | undefined;
+      let capturedRedirect: RequestRedirect | undefined;
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        capturedInput = input;
+        capturedRedirect = init?.redirect;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const pinnedFetch = createPinnedEndpointFetch({
+        allowedOriginUrl: "https://api.example.com",
+        requireHttps: true,
+        blockPrivateAndLoopback: true,
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      });
+      const ac = new AbortController();
+      const req = new Request("https://api.example.com/v1/notify", {
+        method: "POST",
+        headers: { authorization: "Bearer proxy-secret", "content-type": "application/json" },
+        body: JSON.stringify({ title: "proxy-body" }),
+        signal: ac.signal,
+      });
+
+      const res = await pinnedFetch(req);
+      expect(res.status).toBe(200);
+      expect(capturedRedirect).toBe("error");
+      expect(capturedInput).toBeInstanceOf(Request);
+      const passedReq = capturedInput as Request;
+      expect(passedReq.method).toBe("POST");
+      expect(passedReq.headers.get("authorization")).toBe("Bearer proxy-secret");
+      expect(passedReq.signal.aborted).toBe(false);
+      ac.abort("proxy-abort");
+      expect(passedReq.signal.aborted).toBe(true);
+      expect(passedReq.signal.reason).toBe("proxy-abort");
+      expect(await passedReq.text()).toBe('{"title":"proxy-body"}');
+    } finally {
+      if (prevHttpsProxy === undefined) delete process.env.HTTPS_PROXY;
+      else process.env.HTTPS_PROXY = prevHttpsProxy;
+    }
+  });
+
+  it("preserves Request method, headers, body, and signal on the direct pinned branch", async () => {
+    const prevHttp = process.env.HTTP_PROXY;
+    const prevHttps = process.env.HTTPS_PROXY;
+    const prevHttpLower = process.env.http_proxy;
+    const prevHttpsLower = process.env.https_proxy;
+    try {
+      delete process.env.HTTP_PROXY;
+      delete process.env.HTTPS_PROXY;
+      delete process.env.http_proxy;
+      delete process.env.https_proxy;
+
+      let seenMethod = "";
+      let seenAuth = "";
+      let seenBody = "";
+      let seenSignal: AbortSignal | null | undefined;
+      setLlmEndpointTestHooksForTests({
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+        fetchImpl: async (_url, init) => {
+          seenMethod = init?.method ?? "";
+          seenAuth = new Headers(init?.headers).get("authorization") ?? "";
+          seenBody =
+            typeof init?.body === "string"
+              ? init.body
+              : init?.body instanceof Uint8Array
+                ? new TextDecoder().decode(init.body)
+                : "";
+          seenSignal = init?.signal;
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+
+      const pinnedFetch = createPinnedEndpointFetch({
+        allowedOriginUrl: "https://api.example.com",
+        requireHttps: true,
+        blockPrivateAndLoopback: true,
+      });
+      const ac = new AbortController();
+      const req = new Request("https://api.example.com/v1/notify", {
+        method: "POST",
+        headers: { authorization: "Bearer direct-secret", "content-type": "application/json" },
+        body: JSON.stringify({ title: "direct-body" }),
+        signal: ac.signal,
+      });
+
+      const res = await pinnedFetch(req);
+      expect(res.status).toBe(200);
+      expect(seenMethod).toBe("POST");
+      expect(seenAuth).toBe("Bearer direct-secret");
+      expect(seenBody).toBe('{"title":"direct-body"}');
+      expect(seenSignal?.aborted).toBe(false);
+      ac.abort("direct-abort");
+      expect(seenSignal?.aborted).toBe(true);
+      expect(seenSignal?.reason).toBe("direct-abort");
+    } finally {
+      if (prevHttp !== undefined) process.env.HTTP_PROXY = prevHttp;
+      if (prevHttps !== undefined) process.env.HTTPS_PROXY = prevHttps;
+      if (prevHttpLower !== undefined) process.env.http_proxy = prevHttpLower;
+      if (prevHttpsLower !== undefined) process.env.https_proxy = prevHttpsLower;
+    }
   });
 });

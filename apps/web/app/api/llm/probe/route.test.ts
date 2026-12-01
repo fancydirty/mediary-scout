@@ -467,4 +467,34 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
       else delete process.env.HTTPS_PROXY;
     }
   });
+
+  it("rejects non-JSON Content-Type with 415 on both /api/llm/probe and /api/llm/discover", async () => {
+    const fetchSpy = vi.fn();
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const probeTextReq = new NextRequest("http://localhost:3000/api/llm/probe", {
+      method: "POST",
+      headers: {
+        "Content-Type": "text/plain",
+        origin: "http://localhost:3000",
+        host: "localhost:3000",
+      },
+      body: JSON.stringify({ baseURL: "https://api.deepseek.com/v1", modelId: "deepseek-flash" }),
+    });
+    const probeRes = await probePost(probeTextReq);
+    expect(probeRes.status).toBe(415);
+
+    const discoverTextReq = new NextRequest("http://localhost:3000/api/llm/discover", {
+      method: "POST",
+      headers: {
+        "Content-Type": "text/plain",
+        origin: "http://localhost:3000",
+        host: "localhost:3000",
+      },
+      body: JSON.stringify({ baseURL: "https://api.deepseek.com/v1" }),
+    });
+    const discoverRes = await discoverPost(discoverTextReq);
+    expect(discoverRes.status).toBe(415);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });

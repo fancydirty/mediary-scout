@@ -10,8 +10,8 @@ import { NextResponse, type NextRequest } from "next/server";
  * 判定相矛盾：服务端会返回 acct_unauthenticated 哨兵，而 proxy 却不把人送去 /login，
  * 结果远程站主看到的是一个没有任何出口的空页面。两侧必须同规则：**远程一律要 session**。
  *
- * 未设密码的远程访客因此落到 /login，那里提供「设置访问密码」表单（app/login/page.tsx）,
- * 站主可以就地设密码并登录，不会被锁死。
+ * 未设密码的远程访客因此落到 /login：首设访问密码仅允许在局域网完成，外网访客会
+ * 看到「请回到局域网设置访问密码」提示，防止公网匿名者抢先设密接管实例。
  *
  * This does cheap PRESENCE gating for the redirect UX (runs on the Edge runtime,
  * no DB access). The authoritative check — signature + session row + expiry — is

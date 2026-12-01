@@ -122,7 +122,7 @@ function CinemaShellInner({
             </button>
 
             <ActivityIsland storageId={storageId} />
-            {accountSlot ? <div className="hidden md:flex">{accountSlot}</div> : null}
+            {accountSlot ? <div className="flex shrink-0 items-center">{accountSlot}</div> : null}
           </div>
         </div>
       </header>

@@ -15,9 +15,9 @@ export function AccountIdentity() {
   };
 
   return (
-    <Button variant="ghost" size="sm" onClick={logout} disabled={isPending} aria-label="退出登录">
+    <Button variant="ghost" size="sm" onClick={logout} disabled={isPending} aria-label="退出登录" title="退出登录" className="px-2.5 sm:px-4">
       {isPending ? <LoaderCircle size={15} className="animate-spin" aria-hidden /> : <LogOut size={15} aria-hidden />}
-      退出登录
+      <span className="hidden sm:inline">退出登录</span>
     </Button>
   );
 }

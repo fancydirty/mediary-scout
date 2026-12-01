@@ -15,6 +15,7 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import * as http from "node:http";
 import * as https from "node:https";
 import { isIP } from "node:net";
+import * as zlib from "node:zlib";
 import { isPrivateOrReservedIp, isTransparentProxyFakeIp } from "./safe-external-url.js";
 import {
   BUILTIN_FALLBACK_CATALOG,
@@ -355,6 +356,7 @@ export async function fetchWithPinnedAddress(
   return new Promise<Response>((resolve, reject) => {
     let settled = false;
     let activeRes: http.IncomingMessage | null = null;
+    let activeDecoder: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null = null;
     const finishError = (err: Error) => {
       if (settled) return;
       settled = true;
@@ -394,6 +396,7 @@ export async function fetchWithPinnedAddress(
           ? reason
           : Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
       req.destroy(err);
+      activeDecoder?.destroy(err);
       activeRes?.destroy(err);
       finishError(err);
     };
@@ -403,6 +406,7 @@ export async function fetchWithPinnedAddress(
       activeRes = res;
       const status = res.statusCode ?? 0;
       if (status >= 300 && status < 400 && res.headers.location) {
+        res.on("error", () => {});
         res.destroy();
         finishError(new TypeError("Redirect disallowed (redirect: error)"));
         return;
@@ -410,6 +414,7 @@ export async function fetchWithPinnedAddress(
 
       const effectiveStatus = status || 502;
       if (effectiveStatus < 200 || effectiveStatus > 599) {
+        res.on("error", () => {});
         res.destroy();
         finishError(new Error(`Unsupported HTTP response status: ${effectiveStatus}`));
         return;
@@ -433,6 +438,7 @@ export async function fetchWithPinnedAddress(
       }
       const bodyless = effectiveStatus === 204 || effectiveStatus === 205 || effectiveStatus === 304;
       if (bodyless) {
+        res.on("error", () => {});
         res.resume();
         res.on("close", () => init.signal?.removeEventListener("abort", onAbort));
         settled = true;
@@ -440,85 +446,109 @@ export async function fetchWithPinnedAddress(
         return;
       }
 
+      const decoder = decompress
+        ? contentEncoding === "gzip"
+          ? zlib.createGunzip()
+          : contentEncoding === "deflate"
+            ? zlib.createInflate()
+            : zlib.createBrotliDecompress()
+        : null;
+      activeDecoder = decoder;
+      const source: NodeJS.ReadableStream = decoder ?? res;
+
       const contentType = headers.get("content-type")?.toLowerCase() ?? "";
       const shouldStream = init.stream === true || contentType.includes("text/event-stream");
       if (shouldStream) {
-        void (async () => {
-          let source: NodeJS.ReadableStream = res;
-          try {
-            if (decompress) {
-              const zlib = await import("node:zlib");
-              const decoder = contentEncoding === "gzip" ? zlib.createGunzip() : contentEncoding === "deflate" ? zlib.createInflate() : zlib.createBrotliDecompress();
-              res.pipe(decoder);
-              source = decoder;
-            }
-          } catch (error) {
-            finishError(error instanceof Error ? error : new Error(String(error)));
-            return;
-          }
-          let totalBytes = 0;
-          let ended = false;
-          let cancelled = false;
-          const bodyStream = new ReadableStream<Uint8Array>({
-            start(controller) {
-              source.on("data", (chunk: Buffer) => {
-                if (cancelled || ended) return;
-                totalBytes += chunk.byteLength;
-                if (totalBytes > maxBytes) {
-                  const sizeErr = new Error("Response body exceeded size limit");
-                  ended = true;
-                  res.destroy(sizeErr);
-                  try { controller.error(sizeErr); } catch { /* stream already closed */ }
-                  return;
+        let totalBytes = 0;
+        let ended = false;
+        let cancelled = false;
+        const bodyStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const failStream = (err: unknown) => {
+              init.signal?.removeEventListener("abort", onAbort);
+              if (cancelled || ended) return;
+              ended = true;
+              const error = err instanceof Error ? err : new Error(String(err));
+              decoder?.destroy();
+              res.destroy();
+              try { controller.error(error); } catch { /* stream already closed */ }
+            };
+            // Always listen on raw `res` too: Readable.pipe() does not forward `error` events,
+            // so destroying `res` (abort / oversize / socket reset) without an error listener
+            // would throw an uncaughtException and crash Node.
+            res.on("error", failStream);
+            if (decoder) {
+              decoder.on("error", failStream);
+              res.on("close", () => {
+                if (!res.complete && !cancelled && !ended) {
+                  failStream(new Error("Response stream closed prematurely"));
                 }
-                try {
-                  controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-                  if (controller.desiredSize !== null && controller.desiredSize <= 0) source.pause();
-                } catch { /* stream already closed */ }
               });
-              source.on("end", () => {
-                init.signal?.removeEventListener("abort", onAbort);
-                if (cancelled || ended) return;
-                ended = true;
-                try { controller.close(); } catch { /* stream already closed */ }
-              });
-              source.on("error", (err) => {
-                init.signal?.removeEventListener("abort", onAbort);
-                if (cancelled || ended) return;
-                ended = true;
-                try { controller.error(err); } catch { /* stream already closed */ }
-              });
-              source.on("close", () => {
-                init.signal?.removeEventListener("abort", onAbort);
-                if (cancelled || ended) return;
-                ended = true;
-                try { controller.error(new Error("Response stream closed prematurely")); } catch { /* stream already closed */ }
-              });
-            },
-            pull() { if (!cancelled && !ended) source.resume(); },
-            cancel() { cancelled = true; init.signal?.removeEventListener("abort", onAbort); res.destroy(); },
-          });
-          settled = true;
-          resolve(new Response(bodyStream, { status: effectiveStatus, headers }));
-        })().catch((error) => finishError(error instanceof Error ? error : new Error(String(error))));
+              res.pipe(decoder);
+            }
+            source.on("data", (chunk: Buffer) => {
+              if (cancelled || ended) return;
+              totalBytes += chunk.byteLength;
+              if (totalBytes > maxBytes) {
+                failStream(new Error("Response body exceeded size limit"));
+                return;
+              }
+              try {
+                controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+                if (controller.desiredSize !== null && controller.desiredSize <= 0) source.pause();
+              } catch { /* stream already closed */ }
+            });
+            source.on("end", () => {
+              init.signal?.removeEventListener("abort", onAbort);
+              if (cancelled || ended) return;
+              ended = true;
+              try { controller.close(); } catch { /* stream already closed */ }
+            });
+            source.on("close", () => {
+              init.signal?.removeEventListener("abort", onAbort);
+              if (cancelled || ended) return;
+              ended = true;
+              decoder?.destroy();
+              res.destroy();
+              try { controller.error(new Error("Response stream closed prematurely")); } catch { /* stream already closed */ }
+            });
+          },
+          pull() { if (!cancelled && !ended) source.resume(); },
+          cancel() {
+            cancelled = true;
+            init.signal?.removeEventListener("abort", onAbort);
+            decoder?.destroy();
+            res.destroy();
+          },
+        });
+        settled = true;
+        resolve(new Response(bodyStream, { status: effectiveStatus, headers }));
         return;
       }
 
       const chunks: Buffer[] = [];
       let totalBytes = 0;
-      const readBuffered = async () => {
-        if (!decompress) return res;
-        const zlib = await import("node:zlib");
-        const decoder = contentEncoding === "gzip" ? zlib.createGunzip() : contentEncoding === "deflate" ? zlib.createInflate() : zlib.createBrotliDecompress();
-        res.pipe(decoder);
-        return decoder;
+      const failBuffered = (err: unknown) => {
+        init.signal?.removeEventListener("abort", onAbort);
+        decoder?.destroy();
+        res.destroy();
+        finishError(err instanceof Error ? err : new Error(String(err)));
       };
-      void readBuffered().then((source) => {
+      res.on("error", failBuffered);
+      if (decoder) {
+        decoder.on("error", failBuffered);
+        res.on("close", () => {
+          if (!res.complete && !settled) {
+            failBuffered(new Error("Response stream closed prematurely"));
+          }
+        });
+        res.pipe(decoder);
+      }
       source.on("data", (chunk: Buffer) => {
+        if (settled) return;
         totalBytes += chunk.byteLength;
         if (totalBytes > maxBytes) {
-          res.destroy();
-          finishError(new Error("Response body exceeded size limit"));
+          failBuffered(new Error("Response body exceeded size limit"));
           return;
         }
         chunks.push(chunk);
@@ -537,11 +567,12 @@ export async function fetchWithPinnedAddress(
         settled = true;
         resolve(response);
       });
-      source.on("error", (err) => {
+      source.on("close", () => {
         init.signal?.removeEventListener("abort", onAbort);
-        finishError(err);
+        if (!settled) {
+          failBuffered(new Error("Response stream closed prematurely"));
+        }
       });
-      }).catch((error) => finishError(error instanceof Error ? error : new Error(String(error))));
     });
 
     req.on("error", (err) => {

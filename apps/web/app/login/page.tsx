@@ -80,8 +80,8 @@ export default function LoginPage() {
     });
   };
 
-  const title = bootstrap?.passwordSet ? "输入密码" : "设置访问密码";
-  const note = bootstrap?.passwordSet
+  const title = !settingPassword ? "输入密码" : "设置访问密码";
+  const note = !settingPassword
     ? "这台实例已设置访问密码。局域网内无需登录，从外网访问需要输入密码。"
     : "给这台实例设一个访问密码。局域网内依旧免登录；设置后从外网访问需要输入它。";
   const buttonText = settingPassword ? "设置密码并进入" : "进入";

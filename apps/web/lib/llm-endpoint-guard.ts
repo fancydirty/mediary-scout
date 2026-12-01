@@ -405,7 +405,7 @@ export function createPinnedEndpointFetch(options: {
     }
 
     if (hasOutboundHttpProxyEnv() && !getLlmPinnedFetchForTests()) {
-      const res = await fetch(targetUrl, { ...(init ?? {}), redirect: "error" });
+      const res = await fetch(input, { ...(init ?? {}), redirect: "error" });
       if (res.status >= 300 && res.status < 400) {
         throw new TypeError("Redirect disallowed (redirect: error)");
       }

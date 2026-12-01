@@ -68,7 +68,7 @@ import { DailySweepForm } from "../../components/daily-sweep-form";
 import { PatrolConcurrencyForm } from "../../components/patrol-concurrency-form";
 import { PatrolNowButton } from "../../components/patrol-now-button";
 import { SettingsTabs } from "../../components/settings-tabs";
-import { AccessPasswordCard } from "../../components/settings/access-password-card";
+import { AccessPasswordSection } from "../../components/settings/access-password-section";
 import { UpdateSection } from "../../components/settings/update-section";
 import { SettingsActionInbox } from "../../components/settings-action-inbox";
 import { SupportAuthorLink } from "../../components/support-author-link";
@@ -81,7 +81,6 @@ import {
   getAccountScopedSettings,
   getAccountSubtitleConfig,
   getCurrentAccountId,
-  hasLoginPassword,
   isRemoteRequest,
   getDailySweepTimes,
   getPatrolConcurrency,
@@ -222,8 +221,8 @@ export default function SettingsPage({
                 }
                 update={
                   <>
-                    <Suspense fallback={null}><UpdateSection /></Suspense>
                     <Suspense fallback={null}><AccessPasswordSection /></Suspense>
+                    <Suspense fallback={null}><UpdateSection /></Suspense>
                   </>
                 }
               />
@@ -297,13 +296,6 @@ async function SettingsAttentionSection({
   return <SettingsActionInbox items={summary.items} />;
 }
 
-async function AccessPasswordSection() {
-  await connection();
-  if (isDemoMode()) return null;
-  const passwordSet = (await hasLoginPassword()) !== false;
-  return <AccessPasswordCard initialPasswordSet={passwordSet} />;
-}
-
 async function LlmConfigSection() {
   await connection();
   const accountId = await getCurrentAccountId();
@@ -321,7 +313,6 @@ async function LlmConfigSection() {
   // 「换回免费模型」把预设写进 DB 后 source 是 "db"，但界面必须回到出厂态
   // （胶囊「Kilo 免费池」、表单预填、无按钮）——spec e2e 第 2 步就断言这个。
   const fromFreePreset = isFreeLlmPreset(effectiveLlm);
-  const usingSharedOperatorModel = false;
   // fromEnv: a non-blank effective value was filled in by env because its DB field is blank.
   // 免费档不算 env 补的（预设是我们写死的）：isEnvBackedValue 对「DB 空 + 预设生效值」
   // 会误报 true，以前免费态胶囊错误地叠「来自环境变量」就是这么来的。
@@ -405,11 +396,6 @@ async function LlmConfigSection() {
               useState 的旧值让位给服务端真相 —— 否则点完换回按钮表单还留着旧服务地址，
               用户再点一次保存就把旧配置悄悄写回去了（走查实证过这个陷阱）。输入过程
               不会触发（props 只在 action 成功 + refresh 后才变）。 */}
-          {usingSharedOperatorModel ? (
-            <p className="mb-3 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-              当前账号未单独配置模型，正在共用站主配置的共享 AI 模型；如需改用自己的服务，直接在下方填写并保存即可覆盖。
-            </p>
-          ) : null}
           <LlmConfigForm
             key={`${formBaseURL}|${formModelId}`}
             baseURL={formBaseURL}
@@ -567,7 +553,6 @@ async function ResourceProviderSection() {
   const showProwlarr = drives.length === 0 || drives.some((drive) => brandSupportsProwlarr(drive.provider));
   const isDesktop = resolveIsDesktop();
   const magnetBrands = brandsSupportingProwlarr().join(" / ");
-  const ownerCanEditProviders = true;
 
   return (
     <section className="m2-card m2-form-col">
@@ -586,7 +571,7 @@ async function ResourceProviderSection() {
         <ServiceBlock
           name="网盘资源搜索（内置）"
           collapsible
-          defaultOpen={ownerCanEditProviders && (Boolean(pansouBaseURL.trim()) || pansouHealth === "unreachable")}
+          defaultOpen={Boolean(pansouBaseURL.trim()) || pansouHealth === "unreachable"}
           pills={pansouPills({
             // The two layers of resolveUserPanSouBaseUrl (DB, then env PANSOU_BASE_URL);
             // both blank → the runtime falls back to the public DEFAULT_PANSOU_BASE_URL.
@@ -621,13 +606,7 @@ async function ResourceProviderSection() {
             </>
           }
         >
-          {ownerCanEditProviders ? (
-            <PanSouConfigForm baseURL={pansouBaseURL} />
-          ) : (
-            <p className="m-0 text-xs text-[var(--m2-ink-3)]">
-              网盘资源搜索源由站主统一配置维护，当前账号仅使用站点配置。
-            </p>
-          )}
+          <PanSouConfigForm baseURL={pansouBaseURL} />
         </ServiceBlock>
         <ServiceBlock
           name="海搜 (haisou)"
@@ -659,7 +638,7 @@ async function ResourceProviderSection() {
           <ServiceBlock
             name="Prowlarr 磁力 / PT"
             collapsible
-            defaultOpen={ownerCanEditProviders && Boolean(prowlarrBaseURL || prowlarrApiKeySet)}
+            defaultOpen={Boolean(prowlarrBaseURL || prowlarrApiKeySet)}
             pills={prowlarrPills({
               baseURL: prowlarr.baseURL ?? "",
               apiKeySet: Boolean(prowlarr.apiKey),
@@ -680,13 +659,7 @@ async function ResourceProviderSection() {
               </>
             }
           >
-            {ownerCanEditProviders ? (
-              <ProwlarrConfigForm baseURL={prowlarrBaseURL} apiKeySet={prowlarrApiKeySet} />
-            ) : (
-              <p className="m-0 text-xs text-[var(--m2-ink-3)]">
-                Prowlarr 索引服务由站主统一配置维护，当前账号仅使用站点配置。
-              </p>
-            )}
+            <ProwlarrConfigForm baseURL={prowlarrBaseURL} apiKeySet={prowlarrApiKeySet} />
           </ServiceBlock>
         ) : null}
       </div>
@@ -969,7 +942,7 @@ async function Pan115Section() {
 
       <p className="mt-5 mb-0 flex items-start gap-2 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--m2-ink-3)]">
         <TriangleAlert size={14} aria-hidden className="mt-0.5 shrink-0 text-[var(--m2-warn)]" />
-        <span>同一网盘账号勿在多个账号或多个实例绑定，易触发风控；每个网盘账号在本实例内只能归属一个用户。</span>
+        <span>同一网盘账号勿在多个实例同时绑定，易触发风控。</span>
       </p>
     </section>
   );

@@ -11,9 +11,12 @@ export function shouldShowSignOut(input: { passwordSet: boolean; hasSession: boo
 /** Request-time session probe; LAN requests have no session and render no control. */
 export async function AccountIdentityLoader() {
   await connection();
-  const passwordSet = (await hasLoginPassword()) === true;
+  const passwordSet = (await hasLoginPassword().catch(() => false)) === true;
   const sessionCookie = (await cookies()).get(SESSION_COOKIE_NAME)?.value;
-  const hasSession = Boolean(sessionCookie && (await resolveSessionAccountId(sessionCookie)) === DEFAULT_ACCOUNT_ID);
+  const resolvedAccountId = sessionCookie
+    ? await resolveSessionAccountId(sessionCookie).catch(() => null)
+    : null;
+  const hasSession = resolvedAccountId === DEFAULT_ACCOUNT_ID;
   if (!shouldShowSignOut({ passwordSet, hasSession })) return null;
   return <AccountIdentity />;
 }
