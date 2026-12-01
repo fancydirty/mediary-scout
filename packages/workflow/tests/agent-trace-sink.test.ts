@@ -92,6 +92,42 @@ describe("makeAgentTraceSink", () => {
     const steps = await repo.listAgentSteps("run1");
     expect(steps.map((s) => s.ordinal)).toEqual([0, 1, 2, 3, 4, 5]);
   });
+
+  it("ignores stage=end and synthetic __* events while still recording silent readSkill starts", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const sink = makeAgentTraceSink({ repository: repo, workflowRunId: "run_live" });
+    sink({ toolName: "__start", args: {}, stage: "start", activity: "正在研判候选资源与入库目录…", phase: "search" });
+    sink({
+      toolName: "readSkill",
+      args: { section: "protocol" },
+      stage: "start",
+      activity: "查阅操作手册（protocol）",
+      phase: "search",
+      silent: true,
+    });
+    sink({
+      toolName: "transferCandidate",
+      args: { candidateId: "c1" },
+      stage: "start",
+      activity: "正在转存资源到网盘…",
+      phase: "transfer",
+    });
+    sink({
+      toolName: "transferCandidate",
+      args: { candidateId: "c1" },
+      stage: "end",
+      ok: true,
+      activity: "已转存，正在判断下一步…",
+      phase: "transfer",
+    });
+    sink({ toolName: "__recovery", args: {}, stage: "start", activity: "恢复", phase: "organize" });
+    await tick();
+
+    const steps = await repo.listAgentSteps("run_live");
+    expect(steps.map((s) => s.toolName)).toEqual(["readSkill", "transferCandidate"]);
+    expect(steps.map((s) => s.ordinal)).toEqual([0, 1]);
+    expect(steps[0]!.activity).toBe("查阅操作手册（protocol）");
+  });
 });
 
 describe("combineToolEventSinks", () => {

@@ -385,6 +385,17 @@ export type SkillSectionName = keyof typeof SECTIONS;
 
 export const SKILL_SECTION_NAMES = Object.keys(SECTIONS) as SkillSectionName[];
 
+/** 预注入到系统提示里的章节（每个 agent 两节）。 */
+export const PRELOADED_SKILL_SECTIONS: Readonly<Record<"movie" | "tv", readonly SkillSectionName[]>> = {
+  movie: ["protocol", "movie"],
+  tv: ["protocol", "tv"],
+};
+
+/** 章节原文（不拼多盘分配块：多盘块已由 task-agents 的 transferModelLine 注入，避免重复）。 */
+export function skillSectionBody(section: SkillSectionName): string {
+  return SECTIONS[section];
+}
+
 /**
  * The brand-specific transfer / dead-links / black-box manual. The transfer model
  * differs by drive brand (115 秒传/magnet vs 夸克 转存分享链/无磁力), so the
@@ -491,15 +502,29 @@ export function readSkillSection(
 }
 
 /**
- * The index a given agent embeds in its system prompt: which sections to read
- * up front and which to re-read when a situation arises. Each agent is pointed
- * ONLY at the sections in its responsibility — the movie agent is not handed the
- * tv playbook and vice versa — plus the shared protocol/dead-links/dedup/mistakes.
+ * On-demand index embedded in the agent's system prompt after the preloaded
+ * `<skill_manual>` blocks. Lists ONLY the on-demand sections (`search`,
+ * `dead-links-black-box`, `dedup`, `subtitle`, `mistakes`) and explicitly tells
+ * the agent NOT to call `readSkill` for its already-preloaded sections (`protocol`
+ * + `movie` / `tv`), nor does it expose the other agent's playbook.
  */
 export function skillIndexForAgent(agent: "movie" | "tv"): string {
   const own = agent; // "movie" or "tv"
-  return `You have a domain skill manual. Read a section on demand with readSkill({ section: "<name>" }) — do not act from memory when a section covers your situation.
-Read NOW, before you start: "protocol" (the Evidence→Facts→Decision + decide-the-covering-set-then-batch method) and "${own}" (your acquisition playbook).
-Re-read the moment you hit it: "search" (your first searches return junk / 0 / wrong works — the per-media-type keyword recipes), "dead-links-black-box" (a transfer fails, or every candidate title is opaque), "dedup" (the same episode lands more than once), "subtitle" (viewSubtitleSnapshot is in your toolset — external Chinese subtitles are available for this run), "mistakes" (worked right/wrong examples).
-Available sections: ${SKILL_SECTION_NAMES.filter((section) => section !== (own === "movie" ? "tv" : "movie")).join(", ")}.`;
+  const other = own === "movie" ? "tv" : "movie";
+  const preloaded = PRELOADED_SKILL_SECTIONS[own];
+  const onDemand = SKILL_SECTION_NAMES.filter(
+    (section) => section !== other && !preloaded.includes(section),
+  );
+  return `You also have on-demand skill manual sections via readSkill({ section: "<name>" }) — do not act from guesswork when an on-demand section covers your situation.
+"protocol" and "${own}" are ALREADY preloaded above in <skill_manual> — do NOT call readSkill for "protocol" or "${own}".
+Read ON DEMAND the moment you hit it: "search" (your first searches return junk / 0 / wrong works — the per-media-type keyword recipes), "dead-links-black-box" (a transfer fails, or every candidate title is opaque), "dedup" (the same episode lands more than once), "subtitle" (viewSubtitleSnapshot is in your toolset — external Chinese subtitles are available for this run), "mistakes" (worked right/wrong examples).
+On-demand sections: ${onDemand.join(", ")}.`;
+}
+
+/** 渲染预载块：<skill_manual section="protocol">…</skill_manual>×2 + 按需章节索引。 */
+export function buildPreloadedSkillBlock(agent: "movie" | "tv"): string {
+  const blocks = PRELOADED_SKILL_SECTIONS[agent].map(
+    (section) => `<skill_manual section="${section}">\n${skillSectionBody(section)}\n</skill_manual>`,
+  );
+  return `${blocks.join("\n\n")}\n\n${skillIndexForAgent(agent)}`;
 }

@@ -46,6 +46,9 @@ export function makeAgentTraceSink(input: {
     // best-effort; a failed clear must never surface
   });
   return (event: AgentToolEvent) => {
+    if (event.stage === "end" || event.toolName.startsWith("__")) {
+      return;
+    }
     const apiCalls = input.apiCallCount?.();
     const step: AgentStep = {
       ordinal: ordinal++,

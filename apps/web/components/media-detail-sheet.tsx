@@ -222,6 +222,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
   // Two-step untrack state
   const [untrackConfirming, setUntrackConfirming] = useState(false);
   const [untrackScope, setUntrackScope] = useState<"title" | "season">("title");
+  const [untrackDeleteFiles, setUntrackDeleteFiles] = useState(false);
   const [untrackError, setUntrackError] = useState<string | null>(null);
   const [untracking, startUntrackTransition] = useTransition();
 
@@ -335,6 +336,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
       setPlayMenuOpen(false);
       setWebPlayItem(null);
       setUntrackConfirming(false);
+      setUntrackDeleteFiles(false);
       setUntrackError(null);
       return;
     }
@@ -354,6 +356,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
     setSubQuery("");
     setUntrackConfirming(false);
     setUntrackScope("title");
+    setUntrackDeleteFiles(false);
     setUntrackError(null);
 
     const qs = new URLSearchParams();
@@ -1114,6 +1117,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
     if (!view) return;
     if (payload?.isDemo) {
       setUntrackConfirming(false);
+      setUntrackDeleteFiles(false);
       showToast("演示站仅展示界面，自部署后可取消片库追踪");
       return;
     }
@@ -1121,6 +1125,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
       view.kind === "tv" && untrackScope === "season" && currentSeasonObj?.tracked
         ? currentSeasonObj.seasonNumber
         : undefined;
+    const deleteDriveFiles = untrackDeleteFiles;
     setUntrackError(null);
     startUntrackTransition(async () => {
       const outcome = await runAction(
@@ -1130,10 +1135,12 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
             storageId,
             mediaKind: view.kind === "movie" ? "movie" : "tv",
             ...(targetSeasonNumber !== undefined ? { seasonNumber: targetSeasonNumber } : {}),
+            ...(deleteDriveFiles ? { deleteDriveFiles: true } : {}),
           }),
         (msg) => {
           setUntrackError(msg);
           setUntrackConfirming(false);
+          setUntrackDeleteFiles(false);
           showToast(msg);
           router.refresh();
         },
@@ -1142,12 +1149,22 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
       const result = outcome.value;
       if (result.status === "untracked") {
         showToast(result.message);
+        const hasPartialFailure = Boolean(
+          result.fileCleanup?.drives.some(
+            (d) => d.outcome !== "deleted" && d.outcome !== "skipped_no_directory",
+          ),
+        );
         if (targetSeasonNumber === undefined) {
           setWebPlayItem(null);
+          setUntrackDeleteFiles(false);
           closeMediaSheet();
           router.refresh();
         } else {
           setUntrackConfirming(false);
+          setUntrackDeleteFiles(false);
+          if (hasPartialFailure) {
+            setUntrackError(result.message);
+          }
           reloadMediaSheet();
           router.refresh();
         }
@@ -1155,6 +1172,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
       }
       setUntrackError(result.message);
       setUntrackConfirming(false);
+      setUntrackDeleteFiles(false);
       showToast(result.message);
     });
   };
@@ -1195,6 +1213,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
     playedDuringSessionRef.current = false;
     setWebPlayItem(null);
     setUntrackConfirming(false);
+    setUntrackDeleteFiles(false);
     closeMediaSheet();
     if (shouldRefresh) {
       router.refresh();
@@ -2135,10 +2154,27 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                         <p className="m-0 text-[13px] font-semibold text-[var(--m2-ink)]">
                           确认从片库取消追踪《{view.title}》？
                         </p>
-                        <p className="mt-1 mb-0 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-                          仅移除巡影片库中的追踪记录，网盘里的视频文件会安全保留（后续重新获取可快速恢复）。
+                        <p
+                          id="sheet-untrack-desc"
+                          className="mt-1 mb-0 text-xs leading-relaxed text-[var(--m2-ink-2)]"
+                        >
+                          {untrackDeleteFiles
+                            ? "将删除本片在各网盘中的影片文件夹（含字幕），大多数网盘可在回收站中恢复"
+                            : "仅移除巡影片库中的追踪记录，网盘里的视频文件会安全保留（后续重新获取可快速恢复）。"}
                         </p>
                       </div>
+
+                      <label className="flex cursor-pointer items-start gap-2 text-xs leading-relaxed text-[var(--m2-ink)] select-none">
+                        <input
+                          type="checkbox"
+                          checked={untrackDeleteFiles}
+                          disabled={untracking}
+                          aria-describedby="sheet-untrack-desc"
+                          onChange={(e) => setUntrackDeleteFiles(e.target.checked)}
+                          className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-[var(--m2-danger)] disabled:cursor-not-allowed"
+                        />
+                        <span>同时从网盘删除已入库的影片文件（移入网盘回收站）</span>
+                      </label>
 
                       {view.kind === "tv" && trackedSeasons.length > 1 && currentSeasonObj?.tracked ? (
                         <div className="flex flex-wrap items-center gap-2" role="radiogroup" aria-label="取消追踪范围">
@@ -2179,13 +2215,22 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                           onClick={handleConfirmUntrack}
                         >
                           {untracking ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : null}
-                          确认取消追踪
+                          {untracking
+                            ? untrackDeleteFiles
+                              ? "正在取消追踪并删除网盘文件…"
+                              : "确认取消追踪"
+                            : untrackDeleteFiles
+                              ? "取消追踪并删除文件"
+                              : "确认取消追踪"}
                         </Button>
                         <Button
                           variant="ghost"
                           size="sm"
                           disabled={untracking}
-                          onClick={() => setUntrackConfirming(false)}
+                          onClick={() => {
+                            setUntrackConfirming(false);
+                            setUntrackDeleteFiles(false);
+                          }}
                         >
                           暂不取消
                         </Button>
@@ -2204,6 +2249,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                         onClick={() => {
                           setUntrackError(null);
                           setUntrackScope("title");
+                          setUntrackDeleteFiles(false);
                           setUntrackConfirming(true);
                         }}
                         className="text-[var(--m2-ink-3)] hover:bg-[var(--m2-danger-soft)] hover:text-[var(--m2-danger)]"

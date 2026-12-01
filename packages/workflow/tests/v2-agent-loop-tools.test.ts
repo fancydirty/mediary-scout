@@ -67,6 +67,33 @@ describe("buildSandboxToolSet — the agent's tool surface over the cage", () =>
     expect(unknown.body).toMatch(/Unknown skill section/); // recoverable, not a crash
   });
 
+  it("readSkill returns a lightweight pointer for preloaded sections while keeping on-demand sections intact", async () => {
+    const { sandbox } = await setup();
+    const tools = buildSandboxToolSet(sandbox, {
+      preloadedSkillSections: ["protocol", "tv"],
+    });
+
+    const preloaded = (await call(tools.readSkill, { section: "protocol" })) as unknown as {
+      section: string;
+      preloaded?: boolean;
+      note?: string;
+      body?: string;
+    };
+    expect(preloaded.section).toBe("protocol");
+    expect(preloaded.preloaded).toBe(true);
+    expect(preloaded.body).toBeUndefined();
+    expect(preloaded.note).toContain('<skill_manual section="protocol">');
+
+    const dedup = (await call(tools.readSkill, { section: "dedup" })) as unknown as {
+      section: string;
+      preloaded?: boolean;
+      body?: string;
+    };
+    expect(dedup.section).toBe("dedup");
+    expect(dedup.preloaded).toBeUndefined();
+    expect(dedup.body).toMatch(/Deduplication/);
+  });
+
   it("drives the sandbox: search → transfer returns forced-reread evidence", async () => {
     const { sandbox } = await setup();
     const tools = buildSandboxToolSet(sandbox);

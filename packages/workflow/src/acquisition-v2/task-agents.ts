@@ -2,7 +2,7 @@ import type { LanguageModel } from "ai";
 import { runAcquisitionAgent, type AcquisitionAgentResult } from "./agent-loop.js";
 import type { AgentToolEvent } from "./activity.js";
 import type { TaskSandbox } from "./sandbox.js";
-import { buildMultiDriveAllocationBlock, skillIndexForAgent, type PromptDriveSummary } from "./skill.js";
+import { buildMultiDriveAllocationBlock, buildPreloadedSkillBlock, type PromptDriveSummary } from "./skill.js";
 import { getStorageBrand } from "../storage-brands.js";
 import { stripMemoryFence, type AgentMemory } from "../agent-memory.js";
 import { LINK_HISTORY_PROMPT } from "./link-history.js";
@@ -12,16 +12,15 @@ import { buildSelectionPreferenceBlock } from "../selection-preference.js";
 export { userRequestBlock, type UserRequestPromptInput } from "./user-request-block.js";
 
 /**
- * The 字字泣血 mandate: the agent MUST read its skill manual before acting and
- * re-read it during the loop. The static prompt is the SHAPE; the skill (read on
- * demand via readSkill) is the DEPTH and the worked right/wrong examples. Written
- * like the original skill's "FIRST ACTIONS (MANDATORY)" — not optional, with the
- * disasters spelled out as the WHY.
+ * Preload core skill sections (`protocol` + `movie` | `tv`) directly into the
+ * system prompt so the agent does not burn a full model round-trip at step 1,
+ * while preserving the hard-won "why" and on-demand `readSkill` discipline.
  */
-function skillMandate(agent: "movie" | "tv"): string {
-  return `⛔ MANDATORY — before ANY reasoning or tool call, read your skill; re-read it DURING the loop. It is NOT optional.
-${skillIndexForAgent(agent)}
-Acting before you have read it — or reaching a transfer/move/delete/mark without having re-read the section that governs it — makes you the old mechanical transferrer: it searched 16 times, hammered 115 into a rate-limit (the 逆鳞), transferred 6 overlapping full-season packs, deleted the LARGER/better files, and left libraries corrupted. DO NOT be that agent. The skill is the source of truth for HOW to act; skipping the governing section before a side effect is task failure.`;
+function preloadedSkillSection(agent: "movie" | "tv"): string {
+  return `⛔ MANDATORY — strictly follow your preloaded skill manual below; when an on-demand situation arises DURING the loop, call readSkill for that section before acting.
+Acting without following the manual — or reaching a transfer/move/delete/mark without consulting the on-demand section that governs a special case — makes you the old mechanical transferrer: it searched 16 times, hammered 115 into a rate-limit (the 逆鳞), transferred 6 overlapping full-season packs, deleted the LARGER/better files, and left libraries corrupted. DO NOT be that agent. The skill is the source of truth for HOW to act.
+
+${buildPreloadedSkillBlock(agent)}`;
 }
 
 /**
@@ -338,7 +337,7 @@ The files already in each Season directory stay where they are. You judge which 
   }
   return `${SANDBOX_BOUNDARY}
 
-${skillMandate("tv")}
+${preloadedSkillSection("tv")}
 ${memoryBlock(options)}${userRequestBlock(options)}${protectExistingLine(options)}${rawSnapshotPointer(options)}${subtitleSnapshotPointer(options)}
 You own the COMPLETE acquisition judgment for one OR MORE seasons of a TV/anime title in scope: keyword strategy, target matching, season/episode coverage, package recognition + normalization, provider-ahead reasoning, staging→season extraction, residue classification, same-episode dedup grouping, and marking. It is ONE deliberation, not separate filters. The need is simply "应有 vs 实有 = which episodes are still missing"; it may span several seasons.
 
@@ -373,7 +372,7 @@ export function buildMovieSystemPrompt(options: TaskAgentPromptOptions): string 
   const loopEnds = movieLoopEnds(options);
   return `${SANDBOX_BOUNDARY}
 
-${skillMandate("movie")}
+${preloadedSkillSection("movie")}
 ${memoryBlock(options)}${userRequestBlock(options)}${protectExistingLine(options)}${rawSnapshotPointer(options)}${subtitleSnapshotPointer(options)}
 You own the COMPLETE acquisition judgment for ONE movie: target正片 identification (guard against remakes/wrong films — cross-check BOTH title AND year), main-file selection, quality tradeoff, rejection of extras/trailers/foreign works, import cleanup, and marking. A movie is a SINGLE video file — there are no seasons or episodes; its one synthetic coverage token is "MOVIE".
 

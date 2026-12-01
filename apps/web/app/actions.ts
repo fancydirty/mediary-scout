@@ -409,25 +409,43 @@ export async function untrackTitleAction(input: {
   // untracking a series never deletes a movie with the same id, and vice versa.
   mediaKind: "movie" | "tv";
   seasonNumber?: number;
-}): Promise<{ status: "untracked" | "not_found" | "in_flight"; message: string }> {
+  deleteDriveFiles?: boolean;
+}): Promise<{
+  status: "untracked" | "not_found" | "in_flight";
+  message: string;
+  fileCleanup?: import("../lib/workflow-runtime").UntrackFileCleanupSummary;
+}> {
   assertNotDemo();
   const { requireAuthenticatedAccountId, untrackTrackedTitle } = await import("../lib/workflow-runtime");
+  const { formatUntrackMessage } = await import("../lib/untrack-summary");
   await requireAuthenticatedAccountId();
-  const result = await untrackTrackedTitle(
-    input.tmdbId,
-    input.storageId,
-    input.mediaKind,
-    input.seasonNumber,
-  );
+  const deleteDriveFiles = input.deleteDriveFiles === true;
+  const result = deleteDriveFiles
+    ? await untrackTrackedTitle(
+        input.tmdbId,
+        input.storageId,
+        input.mediaKind,
+        input.seasonNumber,
+        { deleteDriveFiles: true },
+      )
+    : await untrackTrackedTitle(
+        input.tmdbId,
+        input.storageId,
+        input.mediaKind,
+        input.seasonNumber,
+      );
   revalidatePath("/");
   revalidatePath(`/show/${input.tmdbId}`);
-  if (result.status === "in_flight") {
-    return { status: "in_flight", message: "获取进行中，请等待完成或在「空间 → 片源巡检」取消后再取消追踪。" };
-  }
-  if (result.status === "not_found") {
-    return { status: "not_found", message: "该剧未在当前网盘追踪。" };
-  }
-  return { status: "untracked", message: "已取消追踪（网盘文件已保留）。" };
+  const message = formatUntrackMessage({
+    status: result.status,
+    deleteDriveFiles,
+    ...(result.fileCleanup ? { fileCleanup: result.fileCleanup } : {}),
+  });
+  return {
+    status: result.status,
+    message,
+    ...(result.fileCleanup ? { fileCleanup: result.fileCleanup } : {}),
+  };
 }
 
 export interface PushSettingsActionResult {

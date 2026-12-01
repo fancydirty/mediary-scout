@@ -1,29 +1,44 @@
 /**
- * Zero-dependency web search for the two places that benefit from reading the
- * open web instead of a metadata database:
+ * Zero-dependency web search with high-availability fallback for:
  *
- *  1. the search box — the user describes a plot or cannot recall the title, and
- *     TMDB's keyword search finds nothing;
- *  2. the acquisition agent — checking alternate/localized titles, and mapping
- *     "第二季 / 死灭回游" onto the absolute episode numbers TMDB uses for shows
- *     that its rights-holder never split into seasons.
+ *  1. the search box — plot/memory lookup when TMDB keyword search misses;
+ *  2. the acquisition agent — alternate/localized titles & fan-season episode mapping;
+ *  3. Muse companion (`webSearchMedia`) — live facts, cast, schedules, reviews.
  *
- * Two providers, both plain `fetch` (no SDK):
+ * Primary vendors:
+ *  - **DeepSeek official Search** (`POST {baseURL}/v1/tools/search`) when the user
+ *    configured DeepSeek's official API with their own key;
+ *  - **Parallel anonymous Search MCP** (`https://search.parallel.ai/mcp`) otherwise.
  *
- *  - **Parallel anonymous Search MCP** (`https://search.parallel.ai/mcp`) —
- *    keyless, JSON-RPC `tools/call`. Used when the user has no key of their own.
- *  - **DeepSeek official Search** (`POST {baseURL}/v1/tools/search`) — when the
- *    user's configured LLM endpoint IS DeepSeek's API, their own key already pays
- *    for search, so we use DeepSeek's engine and bill nobody else.
+ * Fallback chain (when `fallback !== false` and primary fails or returns 0 hits):
+ *  - `searxng` (when `MEDIA_TRACK_SEARXNG_URL` is set)
+ *  - `wikipedia` (`zh` + `en` MediaWiki search APIs concurrently)
+ *  - `bing_rss` (opt-in via `MEDIA_TRACK_WEB_SEARCH_BING_RSS=1`, default OFF)
  *
- * Every path returns the same `WebSearchHit[]`; callers never branch on vendor.
- * Web evidence is REFERENCE ONLY — it is never a resource candidate and never
- * proof that a title was acquired.
+ * Web evidence is REFERENCE ONLY — never a resource candidate and never proof that
+ * a title was acquired.
  */
 
+import {
+  MAX_WEB_SEARCH_RESPONSE_BYTES,
+  WEB_SEARCH_USER_AGENT,
+  WebSearchConfigError,
+  WebSearchHttpError,
+  WebSearchParseError,
+  classifyWebSearchFailure,
+  readBoundedWebResponseText,
+  resolveEnabledFallbackVendors,
+  runFallbackVendorSearch,
+} from "./web-search-fallback.js";
+
+export { classifyWebSearchFailure } from "./web-search-fallback.js";
+
 const PARALLEL_MCP_ENDPOINT = "https://search.parallel.ai/mcp";
-const USER_AGENT = "mediary-scout (+https://github.com/fancydirty/mediary-scout)";
 const DEFAULT_TIMEOUT_MS = 20_000;
+const RETRY_MAX_ELAPSED_MS = 5_000;
+const RETRY_MIN_REMAINING_MS = 8_000;
+const RETRY_BACKOFF_MS = 600;
+const MAX_FALLBACK_RESERVE_MS = 8_000;
 
 export interface WebSearchHit {
   title: string;
@@ -32,18 +47,53 @@ export interface WebSearchHit {
   snippet: string;
 }
 
-export type WebSearchVendor = "deepseek" | "parallel";
+export type WebSearchVendor = "deepseek" | "parallel" | "searxng" | "wikipedia" | "bing_rss";
+export type WebSearchFailureKind = "timeout" | "network" | "http_transient" | "http" | "parse" | "config";
+
+export interface WebSearchAttempt {
+  vendor: WebSearchVendor;
+  ok: boolean;
+  ms: number;
+  hits: number;
+  failure?: WebSearchFailureKind;
+  status?: number;
+}
+
+export interface WebSearchOutcome {
+  hits: WebSearchHit[];
+  /** Vendor that produced `hits`; null when all failed or all returned 0 hits. */
+  vendor: WebSearchVendor | null;
+  /** True when `hits` came from a fallback vendor (not deepseek/parallel). */
+  degraded: boolean;
+  attempts: WebSearchAttempt[];
+}
+
+export class WebSearchUnavailableError extends Error {
+  override readonly name = "WebSearchUnavailableError";
+  constructor(
+    readonly kind: WebSearchFailureKind,
+    readonly attempts: WebSearchAttempt[],
+  ) {
+    const primaryStatus = attempts[0]?.status;
+    const detail = primaryStatus !== undefined ? `${kind}, status ${primaryStatus}` : kind;
+    super(`Web search unavailable (${detail})`);
+  }
+}
 
 export interface WebSearchOptions {
   /** The user's LLM endpoint + key (Settings → AI 模型). When the endpoint is
    *  DeepSeek's own API we use their search and their key. */
   llmBaseURL?: string;
   llmApiKey?: string;
-  /** Max seconds for one search; default 20. */
+  /** Total time budget in ms for the whole call (including retry & fallbacks); default 20_000. */
   timeoutMs?: number;
   /** Max hits returned; default 6. */
   limit?: number;
   fetch?: typeof fetch;
+  /** Default true; false = primary vendor only (legacy behavior for tests/diagnostics). */
+  fallback?: boolean;
+  /** Test injection; defaults to process.env. */
+  env?: NodeJS.ProcessEnv;
 }
 
 /** Recognize DeepSeek's official API so its own search endpoint is used (their
@@ -60,26 +110,150 @@ export function isDeepSeekEndpoint(baseURL: string | undefined): boolean {
   return host === "api.deepseek.com" || host.endsWith(".deepseek.com");
 }
 
-/** Which vendor a config resolves to. Exported for the diagnostics line and tests. */
-export function resolveWebSearchVendor(options: Pick<WebSearchOptions, "llmBaseURL" | "llmApiKey">): WebSearchVendor {
+/** Which primary vendor a config resolves to. Exported for diagnostics and tests. */
+export function resolveWebSearchVendor(
+  options: Pick<WebSearchOptions, "llmBaseURL" | "llmApiKey">,
+): "deepseek" | "parallel" {
   const hasKey = (options.llmApiKey ?? "").trim() !== "";
   return hasKey && isDeepSeekEndpoint(options.llmBaseURL) ? "deepseek" : "parallel";
 }
 
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function runAttempt(
+  vendor: WebSearchVendor,
+  fn: () => Promise<WebSearchHit[]>,
+): Promise<{ attempt: WebSearchAttempt; hits: WebSearchHit[] }> {
+  const t0 = Date.now();
+  try {
+    const hits = await fn();
+    const ms = Math.max(0, Date.now() - t0);
+    return {
+      attempt: { vendor, ok: true, ms, hits: hits.length },
+      hits,
+    };
+  } catch (err) {
+    const ms = Math.max(0, Date.now() - t0);
+    const status = err instanceof WebSearchHttpError ? err.status : undefined;
+    const failure = classifyWebSearchFailure(err, status);
+    return {
+      attempt: {
+        vendor,
+        ok: false,
+        ms,
+        hits: 0,
+        failure,
+        ...(status !== undefined ? { status } : {}),
+      },
+      hits: [],
+    };
+  }
+}
+
+/** Never throws on vendor failures — returns full `attempts` trace for diagnostics. */
+export async function webSearchDetailed(
+  query: string,
+  options: WebSearchOptions = {},
+): Promise<WebSearchOutcome> {
+  const trimmed = query.trim();
+  if (!trimmed) {
+    return { hits: [], vendor: null, degraded: false, attempts: [] };
+  }
+  // Always read globalThis.fetch dynamically at call time so runtime proxy
+  // dispatchers installed by instrumentation take effect.
+  const fetchImpl = options.fetch ?? globalThis.fetch;
+  const totalBudgetMs = Math.max(1, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const limit = options.limit ?? 6;
+  const useFallback = options.fallback ?? true;
+  const env = options.env ?? process.env;
+
+  const reserve = useFallback
+    ? Math.min(MAX_FALLBACK_RESERVE_MS, Math.round(0.3 * totalBudgetMs))
+    : 0;
+  const primaryTimeout = Math.max(1, totalBudgetMs - reserve);
+  const primaryVendor = resolveWebSearchVendor(options);
+
+  const callStartedAt = Date.now();
+  const remainingBudget = () => totalBudgetMs - (Date.now() - callStartedAt);
+
+  const runPrimaryOnce = (timeoutMs: number) =>
+    primaryVendor === "deepseek"
+      ? deepSeekSearch(trimmed, { ...options, fetch: fetchImpl, timeoutMs, limit })
+      : parallelSearch(trimmed, { ...options, fetch: fetchImpl, timeoutMs, limit });
+
+  const attempts: WebSearchAttempt[] = [];
+  const first = await runAttempt(primaryVendor, () => runPrimaryOnce(primaryTimeout));
+  attempts.push(first.attempt);
+  if (first.attempt.ok && first.hits.length > 0) {
+    return { hits: first.hits, vendor: primaryVendor, degraded: false, attempts };
+  }
+
+  // One fast retry for transient network / 429 / 502 / 503 / 504 failures when the
+  // failure returned quickly (<5s) and enough budget remains (>=8s). Never retry timeouts.
+  if (
+    !first.attempt.ok &&
+    (first.attempt.failure === "network" || first.attempt.failure === "http_transient") &&
+    first.attempt.ms < RETRY_MAX_ELAPSED_MS &&
+    remainingBudget() >= RETRY_MIN_REMAINING_MS
+  ) {
+    await sleepMs(RETRY_BACKOFF_MS);
+    const remAfterBackoff = remainingBudget();
+    if (remAfterBackoff > 0) {
+      const retryTimeout = Math.max(
+        1,
+        remAfterBackoff > reserve ? remAfterBackoff - reserve : remAfterBackoff,
+      );
+      const second = await runAttempt(primaryVendor, () => runPrimaryOnce(retryTimeout));
+      attempts.push(second.attempt);
+      if (second.attempt.ok && second.hits.length > 0) {
+        return { hits: second.hits, vendor: primaryVendor, degraded: false, attempts };
+      }
+    }
+  }
+
+  if (!useFallback) {
+    return { hits: [], vendor: null, degraded: false, attempts };
+  }
+
+  const fallbackVendors = resolveEnabledFallbackVendors(env);
+  for (const vendor of fallbackVendors) {
+    const rem = remainingBudget();
+    if (rem <= 0) break;
+    const vendorTimeout = Math.min(MAX_FALLBACK_RESERVE_MS, rem);
+    const fb = await runAttempt(vendor, () =>
+      runFallbackVendorSearch(vendor, trimmed, {
+        fetch: fetchImpl,
+        timeoutMs: vendorTimeout,
+        limit,
+        env,
+      }),
+    );
+    attempts.push(fb.attempt);
+    if (fb.attempt.ok && fb.hits.length > 0) {
+      return { hits: fb.hits, vendor, degraded: true, attempts };
+    }
+  }
+
+  return { hits: [], vendor: null, degraded: false, attempts };
+}
+
 /**
- * Run one web search. Throws on transport/config errors — callers treat a search
- * failure as "no web evidence", never as a hard task failure.
+ * Run one web search. Throws `WebSearchUnavailableError` when ALL attempted
+ * vendors failed; returns `[]` when at least one vendor succeeded with 0 matches.
  */
 export async function webSearch(query: string, options: WebSearchOptions = {}): Promise<WebSearchHit[]> {
-  const trimmed = query.trim();
-  if (!trimmed) return [];
-  const vendor = resolveWebSearchVendor(options);
-  const fetchImpl = options.fetch ?? globalThis.fetch;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const limit = options.limit ?? 6;
-  return vendor === "deepseek"
-    ? deepSeekSearch(trimmed, { ...options, fetch: fetchImpl, timeoutMs, limit })
-    : parallelSearch(trimmed, { ...options, fetch: fetchImpl, timeoutMs, limit });
+  if (!query.trim()) return [];
+  const outcome = await webSearchDetailed(query, options);
+  if (outcome.hits.length > 0) {
+    return outcome.hits;
+  }
+  if (outcome.attempts.some((a) => a.ok)) {
+    return [];
+  }
+  const primaryFailure = outcome.attempts[0]?.failure ?? "network";
+  throw new WebSearchUnavailableError(primaryFailure, outcome.attempts);
 }
 
 // ── Parallel (anonymous) ───────────────────────────────────────────────────
@@ -116,54 +290,20 @@ function parseParallelPayload(text: string): WebSearchHit[] {
   return plain ? [{ title: "web search", url: "", snippet: plain }] : [];
 }
 
-const MAX_MCP_RESPONSE_BYTES = 2 * 1024 * 1024;
-
-async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
-  const declared = Number(response.headers.get("content-length") ?? "");
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    throw new Error(`Web search MCP response exceeds ${maxBytes} bytes`);
-  }
-  if (!response.body) {
-    const raw = await response.text();
-    if (Buffer.byteLength(raw, "utf8") > maxBytes) {
-      throw new Error(`Web search MCP response exceeds ${maxBytes} bytes`);
-    }
-    return raw;
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => undefined);
-          throw new Error(`Web search MCP response exceeds ${maxBytes} bytes`);
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
-}
-
 /**
  * Parse an MCP Streamable HTTP response which may arrive EITHER as plain JSON
  * (`application/json`) OR as Server-Sent Events (`text/event-stream` with `data:` lines).
  */
 async function parseMcpResponseJson(response: Response): Promise<unknown> {
   const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-  const raw = await readBoundedText(response, MAX_MCP_RESPONSE_BYTES);
+  const raw = await readBoundedWebResponseText(response, MAX_WEB_SEARCH_RESPONSE_BYTES);
   if (!contentType.includes("text/event-stream")) {
-    return JSON.parse(raw);
+    try {
+      return JSON.parse(raw);
+    } catch {
+      throw new WebSearchParseError("Invalid JSON from web search MCP");
+    }
   }
-  // Parse SSE according to spec: events are separated by blank lines, and multiple
-  // `data:` lines within one event block are joined with `\n` before JSON parsing.
   const eventPayloads: string[] = [];
   for (const block of raw.split(/\r?\n\r?\n/)) {
     const blockDataLines: string[] = [];
@@ -179,7 +319,6 @@ async function parseMcpResponseJson(response: Response): Promise<unknown> {
       eventPayloads.push(blockDataLines.join("\n"));
     }
   }
-  // Prefer the last JSON-RPC event carrying a `result` or `error` field.
   for (let i = eventPayloads.length - 1; i >= 0; i -= 1) {
     try {
       const parsed = JSON.parse(eventPayloads[i]!) as Record<string, unknown>;
@@ -197,7 +336,7 @@ async function parseMcpResponseJson(response: Response): Promise<unknown> {
       // continue
     }
   }
-  throw new Error("Empty or invalid SSE stream from web search MCP");
+  throw new WebSearchParseError("Empty or invalid SSE stream from web search MCP");
 }
 
 async function parallelSearch(
@@ -223,16 +362,15 @@ async function parallelSearch(
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
-      "User-Agent": USER_AGENT,
+      "User-Agent": WEB_SEARCH_USER_AGENT,
     },
     body,
     signal,
   });
   if (!response.ok) {
-    throw new Error(`Web search unavailable (${response.status})`);
+    throw new WebSearchHttpError(response.status);
   }
-  const payload = (await parseMcpResponseJson(response)) as unknown;
-  // MCP wraps the tool result: { result: { content: [{ type, text }], isError? } }
+  const payload = await parseMcpResponseJson(response);
   const result = (payload as { result?: unknown }).result as
     | { content?: unknown; isError?: unknown }
     | undefined;
@@ -253,8 +391,7 @@ async function parallelSearch(
 // ── DeepSeek (user's own key) ──────────────────────────────────────────────
 
 /** DeepSeek rejects queries over 128 Unicode code points. Truncate by CODE POINT
- *  (not UTF-16 units) so an emoji/CJK string is never cut mid-surrogate, and
- *  keep the head — the meaningful part of a search phrase is at the front. */
+ *  (not UTF-16 units) so an emoji/CJK string is never cut mid-surrogate. */
 export function clampQueryForProvider(query: string, max = 128): string {
   const points = [...query];
   return points.length <= max ? query : points.slice(0, max).join("");
@@ -264,12 +401,10 @@ async function deepSeekSearch(
   query: string,
   options: Required<Pick<WebSearchOptions, "fetch" | "timeoutMs" | "limit">> & WebSearchOptions,
 ): Promise<WebSearchHit[]> {
-  // Settings store an OpenAI-compatible base URL, which commonly already ends in
-  // /v1 — the tool routes are mounted under /v1/tools, so strip it first.
   const baseURL = (options.llmBaseURL ?? "").trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
   const apiKey = (options.llmApiKey ?? "").trim();
   if (!baseURL || !apiKey) {
-    throw new Error("DeepSeek search needs a base URL and API key");
+    throw new WebSearchConfigError("DeepSeek search needs a base URL and API key");
   }
   const signal = AbortSignal.timeout(options.timeoutMs);
   const response = await options.fetch(`${baseURL}/v1/tools/search`, {
@@ -277,17 +412,21 @@ async function deepSeekSearch(
     headers: {
       Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json",
-      "User-Agent": USER_AGENT,
+      "User-Agent": WEB_SEARCH_USER_AGENT,
     },
-    // DeepSeek's own limit is 128 code points; a longer local description would
-    // be rejected outright instead of returning evidence.
     body: JSON.stringify({ query: clampQueryForProvider(query), count: options.limit }),
     signal,
   });
   if (!response.ok) {
-    throw new Error(`Web search unavailable (${response.status})`);
+    throw new WebSearchHttpError(response.status);
   }
-  const payload = (await response.json()) as { results?: unknown };
+  const raw = await readBoundedWebResponseText(response, MAX_WEB_SEARCH_RESPONSE_BYTES);
+  let payload: { results?: unknown };
+  try {
+    payload = JSON.parse(raw) as { results?: unknown };
+  } catch {
+    throw new WebSearchParseError("Invalid JSON from DeepSeek search");
+  }
   const results = Array.isArray(payload.results) ? payload.results : [];
   return results
     .flatMap((item): WebSearchHit[] => {
@@ -316,7 +455,7 @@ export function renderWebHits(hits: WebSearchHit[], maxChars = 6_000): string {
   return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
 }
 
-// ── Page reading ───────────────────────────────────────────────────────────
+// ── Page reading (unchanged per §3.4.2 #8) ─────────────────────────────────
 
 export interface WebPage {
   url: string;
@@ -325,15 +464,6 @@ export interface WebPage {
   content: string;
 }
 
-/**
- * Read public pages. `researchTitle`'s excerpts are often too thin to settle a
- * title or an episode mapping, and the agent then needs the source page itself.
- *
- * Both vendors have a dedicated fetch route (Parallel MCP `web_fetch`, DeepSeek
- * `/v1/tools/fetch`); neither is a search — asking a search engine to "read
- * these URLs" silently returns unrelated snippets. Failures are per-URL: one
- * dead page must not discard the others.
- */
 export async function webFetchPages(
   urls: string[],
   options: WebSearchOptions = {},
@@ -352,8 +482,6 @@ async function parallelFetchPages(
   urls: string[],
   options: Required<Pick<WebSearchOptions, "fetch" | "timeoutMs">> & WebSearchOptions,
 ): Promise<WebPage[]> {
-  // Fetch the requested URLs concurrently (bounded to at most 3 by webFetchPages)
-  // so multiple slow pages do not multiply the timeout.
   const settled = await Promise.all(
     urls.map(async (url): Promise<WebPage | null> => {
       try {
@@ -362,7 +490,7 @@ async function parallelFetchPages(
           headers: {
             "Content-Type": "application/json",
             Accept: "application/json, text/event-stream",
-            "User-Agent": USER_AGENT,
+            "User-Agent": WEB_SEARCH_USER_AGENT,
           },
           body: JSON.stringify({
             jsonrpc: "2.0",
@@ -393,7 +521,6 @@ async function parallelFetchPages(
           .trim();
         return text ? { url, title: url, content: text } : null;
       } catch {
-        // Per-URL failure: keep the pages that did load.
         return null;
       }
     }),
@@ -416,7 +543,7 @@ async function deepSeekFetchPages(
           headers: {
             Authorization: `Bearer ${apiKey}`,
             "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
+            "User-Agent": WEB_SEARCH_USER_AGENT,
           },
           body: JSON.stringify({ url }),
           signal: AbortSignal.timeout(options.timeoutMs),
@@ -431,7 +558,6 @@ async function deepSeekFetchPages(
           content,
         };
       } catch {
-        // Per-URL failure.
         return null;
       }
     }),

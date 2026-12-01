@@ -33,12 +33,18 @@ describe("languageLine — Chinese-subtitle selection guidance", () => {
   });
 });
 
+function withoutPreloadedManual(prompt: string): string {
+  return prompt.replace(/<skill_manual section="[^"]+">[\s\S]*?<\/skill_manual>/g, "");
+}
+
 describe("languageLine — 国产 (CN-origin) content needs no 中字 judgement (国产电影 fix)", () => {
   it("movie + 中文 + CN origin → 国产 native line, the 中字 floor is skipped entirely", () => {
-    const p = buildMovieSystemPrompt({ preferredLanguage: "中文", originCountries: ["CN"] });
+    const p = withoutPreloadedManual(
+      buildMovieSystemPrompt({ preferredLanguage: "中文", originCountries: ["CN"] }),
+    );
     expect(p).toMatch(/国产|原生中文|中文对白/);
     expect(p).toMatch(/无需|不需要/);
-    expect(p).not.toContain("subtitleFallback"); // no fallback machinery
+    expect(p).not.toContain("subtitleFallback"); // no fallback machinery in languageLine
     expect(p).not.toContain("HARD requirement"); // no hard floor
   });
 

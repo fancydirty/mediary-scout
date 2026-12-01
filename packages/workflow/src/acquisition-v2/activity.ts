@@ -15,62 +15,98 @@ export type AgentPhase = "search" | "pick" | "transfer" | "verify" | "organize" 
 export interface AgentActivity {
   activity: string;
   phase: AgentPhase;
+  /** true = 只进 agent_steps 轨迹，不写用户可见横幅（readSkill 等元操作）。 */
+  silent?: boolean;
 }
 
-/** A single tool call surfaced to the progress sink: the interpreted activity +
+/** A single tool event surfaced to the progress/trace sinks: the interpreted activity +
  *  the raw name/args (the sink reads markObtained codes to accumulate obtained). */
 export interface AgentToolEvent extends AgentActivity {
+  /** Synthetic lifecycle markers start with "__" (__start / __recovery). */
   toolName: string;
   args: Record<string, unknown>;
+  /** start = 工具开始执行前（既有语义）；end = 工具返回后。缺省视为 start（向后兼容）。 */
+  stage?: "start" | "end";
+  /** 仅 end：工具是否成功（返回对象不含 error / 失败状态）。 */
+  ok?: boolean;
 }
 
 function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
-/** Map ONE real agent tool call to a cleaned activity line + phase. Tool names and
- *  arg keys mirror buildSandboxToolSet in agent-loop.ts exactly. */
+function countMoveFiles(args: Record<string, unknown>): number {
+  const moves = asArray(args.moves) as Array<{ fileIds?: unknown }>;
+  return moves.reduce((sum, move) => sum + asArray(move?.fileIds).length, 0);
+}
+
+/** Map ONE real or synthetic agent tool start event to a cleaned activity line + phase. */
 export function interpretTool(toolName: string, args: Record<string, unknown> = {}): AgentActivity {
   switch (toolName) {
-    case "readSkill":
-      return { activity: "正在查阅操作手册…", phase: "search" };
+    case "__start":
+      return { activity: "正在研判候选资源与入库目录…", phase: "search" };
+    case "__recovery":
+      return { activity: "上一步被模型中断，正在接着整理已落盘文件…", phase: "organize" };
+    case "readSkill": {
+      const rawSection = typeof args.section === "string" ? args.section.trim() : "";
+      const safeSection = /^[a-z][a-z-]{0,31}$/.test(rawSection) ? rawSection : "";
+      return {
+        activity: safeSection ? `查阅操作手册（${safeSection}）` : "查阅操作手册",
+        phase: "search",
+        silent: true,
+      };
+    }
     case "viewResourceSnapshot":
-      // The pre-warmed 活期文档 review: the agent is browsing the system's
-      // already-searched raw candidates (free, read-only) before deciding. It is
-      // search-phase work (orient the candidate set, no transfer yet), so it stays
-      // in the low band — never the generic "处理中…" fallback.
       return { activity: "正在浏览候选资源…", phase: "search" };
     case "searchResources": {
       const keyword = String(args.keyword ?? "").trim();
       return { activity: keyword ? `正在搜索资源:${keyword}` : "正在搜索资源…", phase: "search" };
     }
     case "transferCandidate":
-    case "transferUntilLanded":
-      return { activity: "正在转存到网盘…", phase: "transfer" };
+      return { activity: "正在转存资源到网盘…（大资源包可能需要几分钟）", phase: "transfer" };
+    case "transferUntilLanded": {
+      const count = asArray(args.candidateIds).length;
+      return {
+        activity: count > 0 ? `正在依次尝试 ${count} 个分享链接…` : "正在尝试分享链接…",
+        phase: "transfer",
+      };
+    }
     case "inspectStaging":
       return { activity: "正在核对落盘的视频文件…", phase: "verify" };
     case "inspectTargetDir":
-      // EARLY orientation: the agent inspects the landing/library directory to know
-      // where files go — typically BEFORE search/transfer. So it weighs as early
-      // setup (low band), NOT verify. Classing it as `verify` (66%) made the
-      // monotonic bar jump to ~66% right after this step, before any real work, and
-      // pinned it there through the transfer. (inspectStaging — the post-transfer
-      // landed-file check — is the genuine verify above.)
+      // EARLY orientation: weighs as early setup (low band), NOT verify.
       return { activity: "正在核对入库目录…", phase: "search" };
     case "moveToSeason": {
-      const moves = asArray(args.moves) as Array<{ season?: number }>;
-      const seasons = moves.map((move) => move?.season).filter((season): season is number => typeof season === "number");
+      const moves = asArray(args.moves) as Array<{ season?: unknown; fileIds?: unknown }>;
+      const totalFiles = countMoveFiles(args);
+      const seasons = moves
+        .map((move) => move?.season)
+        .filter((season): season is number => typeof season === "number" && Number.isFinite(season));
       if (seasons.length === 0) {
         return { activity: "正在整理影片文件…", phase: "organize" };
       }
       const unique = Array.from(new Set(seasons));
+      if (unique.length === 1) {
+        return {
+          activity:
+            totalFiles > 0
+              ? `正在把 ${totalFiles} 个文件整理到第 ${unique[0]} 季…`
+              : `正在整理到第 ${unique[0]} 季…`,
+          phase: "organize",
+        };
+      }
       return {
-        activity: unique.length === 1 ? `正在整理到第 ${unique[0]} 季…` : "正在按季整理文件…",
+        activity: totalFiles > 0 ? `正在按季整理 ${totalFiles} 个文件…` : "正在按季整理文件…",
         phase: "organize",
       };
     }
-    case "deleteFiles":
-      return { activity: "正在清理多余文件…", phase: "organize" };
+    case "deleteFiles": {
+      const count = asArray(args.fileIds).length;
+      return {
+        activity: count > 0 ? `正在清理 ${count} 个多余文件…` : "正在清理多余文件…",
+        phase: "organize",
+      };
+    }
     case "flattenMovie":
       return { activity: "正在整理影片文件…", phase: "organize" };
     case "discardStaging":
@@ -89,9 +125,6 @@ export function interpretTool(toolName: string, args: Record<string, unknown> = 
       const episodeCount = codes.filter((code) => code !== "MOVIE").length;
       return { activity: `已确认 ${episodeCount} 集入库`, phase: "mark" };
     }
-    // Subtitle tools (assrt 活期文档 flow). They run AFTER the video landed, so
-    // they weigh in the pick/organize bands — the monotonic clamp keeps the bar
-    // honest either way; the ticker text is what the user actually reads.
     case "viewSubtitleSnapshot":
       return { activity: "正在浏览字幕候选…", phase: "pick" };
     case "transferSubtitle":
@@ -106,6 +139,49 @@ export function interpretTool(toolName: string, args: Record<string, unknown> = 
       return { activity: "未找到可用资源", phase: "finalize" };
     default:
       return { activity: "处理中…", phase: "search" };
+  }
+}
+
+/** End-of-tool honest status shown while the model deliberates on its next turn.
+ *  Returns null when finishing the tool should not change the banner on its own. */
+export function interpretToolEnd(
+  toolName: string,
+  args: Record<string, unknown>,
+  outcome: { ok: boolean },
+): AgentActivity | null {
+  switch (toolName) {
+    case "transferCandidate":
+    case "transferUntilLanded":
+      return outcome.ok
+        ? { activity: "已转存，正在判断下一步…", phase: "transfer" }
+        : { activity: "这份资源没转成功，正在判断下一步…", phase: "transfer" };
+    case "searchResources":
+      return outcome.ok
+        ? { activity: "搜索完成，正在挑选候选…", phase: "pick" }
+        : { activity: "这次搜索没成功，正在判断下一步…", phase: "search" };
+    case "viewResourceSnapshot":
+      return outcome.ok ? { activity: "正在挑选候选资源…", phase: "pick" } : null;
+    case "moveToSeason": {
+      if (!outcome.ok) {
+        return { activity: "有文件没移动成功，正在判断下一步…", phase: "organize" };
+      }
+      const totalFiles = countMoveFiles(args);
+      return {
+        activity:
+          totalFiles > 0
+            ? `已整理 ${totalFiles} 个文件，正在核对下一步…`
+            : "已整理文件，正在核对下一步…",
+        phase: "organize",
+      };
+    }
+    case "flattenMovie":
+      return outcome.ok ? { activity: "影片文件已整理，正在判断下一步…", phase: "organize" } : null;
+    case "transferSubtitle":
+      return outcome.ok
+        ? { activity: "字幕已保存，正在判断下一步…", phase: "organize" }
+        : { activity: "字幕没下载成功，继续处理影片…", phase: "organize" };
+    default:
+      return null;
   }
 }
 

@@ -41,4 +41,52 @@ describe("buildSandboxToolSet onToolCall", () => {
     const tools = buildSandboxToolSet(fakeSandbox);
     expect(typeof (tools as Record<string, ExecutableTool>).searchResources!.execute).toBe("function");
   });
+
+  it("fires onToolEnd with ok:true on success, ok:false on {error}, and ok:false when execute throws (re-throwing the error)", async () => {
+    const ends: Array<{ name: string; ok: boolean }> = [];
+    const fakeSandbox = {
+      searchResources: async (keyword: string) => {
+        if (keyword === "err") throw new Error("guard_refused");
+        return { keyword, candidates: [] };
+      },
+      viewResourceSnapshot: async () => {
+        throw new Error("raw_boom");
+      },
+    } as unknown as TaskSandbox;
+
+    const tools = buildSandboxToolSet(fakeSandbox, {
+      onToolEnd: (name, _args, outcome) => ends.push({ name, ok: outcome.ok }),
+    }) as ToolSet & Record<string, ExecutableTool>;
+
+    await expect(tools.searchResources!.execute({ keyword: "ok" }, {})).resolves.toMatchObject({ keyword: "ok" });
+    await expect(tools.searchResources!.execute({ keyword: "err" }, {})).resolves.toMatchObject({
+      error: "guard_refused",
+    });
+    // viewResourceSnapshot does not wrap in asEvidence, so a throw propagates directly out of execute()
+    await expect(tools.viewResourceSnapshot!.execute({}, {})).rejects.toThrow("raw_boom");
+
+    expect(ends).toEqual([
+      { name: "searchResources", ok: true },
+      { name: "searchResources", ok: false },
+      { name: "viewResourceSnapshot", ok: false },
+    ]);
+  });
+
+  it("a throwing onToolEnd neither breaks normal tool return nor masks an execute error", async () => {
+    const fakeSandbox = {
+      searchResources: async (keyword: string) => ({ keyword }),
+      viewResourceSnapshot: async () => {
+        throw new Error("underlying_boom");
+      },
+    } as unknown as TaskSandbox;
+
+    const tools = buildSandboxToolSet(fakeSandbox, {
+      onToolEnd: () => {
+        throw new Error("onToolEnd_exploded");
+      },
+    }) as ToolSet & Record<string, ExecutableTool>;
+
+    await expect(tools.searchResources!.execute({ keyword: "x" }, {})).resolves.toMatchObject({ keyword: "x" });
+    await expect(tools.viewResourceSnapshot!.execute({}, {})).rejects.toThrow("underlying_boom");
+  });
 });

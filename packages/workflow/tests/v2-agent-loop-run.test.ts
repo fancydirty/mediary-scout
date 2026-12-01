@@ -598,4 +598,76 @@ describe("runAcquisitionAgent — the real AI SDK tool-loop over the sandbox", (
     expect(result.steps).toBe(2);
     expect(result.text).toMatch(/stopping/);
   });
+
+  it("starts directly with viewResourceSnapshot (no up-front readSkill) and emits __start + end progress events, while legacy readSkill-first scripts still work", async () => {
+    const provider = new FakeResourceProviderV2({
+      results: { show: [{ id: "pack1", title: "Show S01 全集" }] },
+    });
+    const storage = new Storage115Simulator({
+      packs: { pack1: { files: [{ path: "Show - 01.mkv", sizeBytes: 100 }] } },
+    });
+    const stagingDirectoryId = await storage.createDirectory({ name: "staging", parentId: "root" });
+    const seasonDirectoryId = await storage.createDirectory({ name: "Season 01", parentId: "root" });
+
+    // Pre-transfer + move so scripted model knows real file id, while still exercising viewResourceSnapshot first.
+    await storage.transferCandidate({ candidateId: "pack1", intoDirectoryId: stagingDirectoryId });
+    const landedId = (await storage.listTree({ directoryId: stagingDirectoryId }))[0]!.id;
+    await storage.moveFiles({ fileIds: [landedId], targetDirectoryId: seasonDirectoryId });
+    const seasonFileId = (await storage.listTree({ directoryId: seasonDirectoryId }))[0]!.id;
+
+    const sandboxDirect = new TaskSandbox({
+      provider,
+      storage,
+      stagingDirectoryId,
+      targetSeasonDirectoryIds: { 1: seasonDirectoryId },
+      need: ["S01E01"],
+    });
+    await sandboxDirect.primeRawSnapshot("show");
+    const events: Array<{ toolName: string; stage?: string; activity: string }> = [];
+    const directModel = scriptedModel([
+      { tool: "viewResourceSnapshot", input: {} },
+      { tool: "inspectTargetDir", input: { season: 1 } },
+      { tool: "markObtained", input: { episodes: [{ code: "S01E01", videoFileIds: [seasonFileId] }] } },
+      { tool: "discardStaging", input: {} },
+      { tool: "finish", input: {} },
+    ]);
+    const directResult = await runAcquisitionAgent({
+      sandbox: sandboxDirect,
+      model: directModel,
+      system: "s",
+      prompt: "p",
+      onProgress: (ev) => events.push({ toolName: ev.toolName, ...(ev.stage ? { stage: ev.stage } : {}), activity: ev.activity }),
+    });
+    expect(directResult.coverage.coverageMet).toBe(true);
+    expect(events[0]).toEqual({
+      toolName: "__start",
+      stage: "start",
+      activity: "正在研判候选资源与入库目录…",
+    });
+    expect(events.some((e) => e.toolName === "viewResourceSnapshot" && e.stage === "end" && e.activity === "正在挑选候选资源…")).toBe(true);
+
+    // Backwards compatibility: an older habit calling readSkill("protocol") first gets the pointer and still finishes.
+    const staging2 = await storage.createDirectory({ name: "staging-2", parentId: "root" });
+    const sandboxLegacy = new TaskSandbox({
+      provider,
+      storage,
+      stagingDirectoryId: staging2,
+      targetSeasonDirectoryIds: { 1: seasonDirectoryId },
+      need: ["S01E01"],
+    });
+    await sandboxLegacy.primeRawSnapshot("show");
+    const legacyModel = scriptedModel([
+      { tool: "readSkill", input: { section: "protocol" } },
+      { tool: "inspectTargetDir", input: { season: 1 } },
+      { tool: "markObtained", input: { episodes: [{ code: "S01E01", videoFileIds: [seasonFileId] }] } },
+      { tool: "finish", input: {} },
+    ]);
+    const legacyResult = await runAcquisitionAgent({
+      sandbox: sandboxLegacy,
+      model: legacyModel,
+      system: "s",
+      prompt: "p",
+    });
+    expect(legacyResult.coverage.coverageMet).toBe(true);
+  });
 });

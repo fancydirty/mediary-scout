@@ -192,17 +192,22 @@ describe("quality guidance injection", () => {
   });
 });
 
-describe("both prompts forcefully mandate reading the skill manual", () => {
+function withoutPreloadedManual(prompt: string): string {
+  return prompt.replace(/<skill_manual section="[^"]+">[\s\S]*?<\/skill_manual>/g, "");
+}
+
+describe("both prompts preload core skill sections and keep on-demand readSkill discipline", () => {
   it.each([
     ["movie", buildMovieSystemPrompt({})],
     ["tv", buildTvAnimeSystemPrompt({})],
-  ])("%s prompt: MANDATORY read of readSkill, its own section, re-read in loop, the disaster as the why", (agent, prompt) => {
+  ])("%s prompt: preloads protocol + own playbook, keeps on-demand readSkill, and names the disaster why", (agent, prompt) => {
+    expect(prompt).toContain('<skill_manual section="protocol">');
+    expect(prompt).toContain(`<skill_manual section="${agent}">`);
     expect(prompt).toMatch(/readSkill/);
     expect(prompt).toMatch(/MANDATORY/);
-    expect(prompt).toMatch(new RegExp(`"${agent}"`)); // pointed at its own playbook section, by quoted name
-    expect(prompt).toMatch(/"protocol"/); // and the shared method section
-    expect(prompt).toMatch(/re-?read|DURING the loop/i); // read again while working, not just at start
-    expect(prompt).toMatch(/逆鳞|hammered 115|corrupted|DO NOT be that agent/); // 字字泣血 — the disaster as the why
+    expect(prompt).toMatch(/ON DEMAND|DURING the loop/i);
+    expect(prompt).toMatch(/逆鳞|hammered 115|corrupted|DO NOT be that agent/);
+    expect(prompt).not.toContain("before ANY reasoning or tool call, read your skill");
   });
 
   it("the movie prompt does NOT hand the agent the tv playbook section, and vice versa", () => {
@@ -228,8 +233,11 @@ describe("Movie system prompt carries movie-specific invariants", () => {
   it("does NOT hand the movie agent TV-only machinery (discardStaging / season distribution)", () => {
     // A movie has no separate staging to discard and no seasons; embedding the
     // TV loop made the agent plan discardStaging() for a film (interrogation caught it).
-    expect(prompt).not.toMatch(/discardStaging/);
-    expect(prompt).not.toMatch(/moveToSeason/);
+    // (Inside `<skill_manual section="movie">` the manual explicitly states `You do NOT moveToSeason and you do NOT discardStaging`.)
+    const outer = withoutPreloadedManual(prompt);
+    expect(outer).not.toMatch(/discardStaging/);
+    expect(outer).not.toMatch(/moveToSeason/);
+    expect(prompt).toContain("You do NOT moveToSeason and you do NOT discardStaging for a movie");
   });
 
   it("offers alternate-title research only when web access is configured", () => {
@@ -267,7 +275,7 @@ describe("中文字幕 floor: HARD for TV/anime, SOFT last-resort fallback for m
   it("non-中文 preference (e.g. English) uses the generic line, no fallback machinery", () => {
     const prompt = buildMovieSystemPrompt({ preferredLanguage: "English" });
     expect(prompt).toMatch(/LANGUAGE PREFERENCE: the user reads English/);
-    expect(prompt).not.toMatch(/subtitleFallback/);
+    expect(withoutPreloadedManual(prompt)).not.toMatch(/subtitleFallback/);
   });
 });
 
@@ -637,11 +645,11 @@ describe("user request prompts — one first step, and the order of the last cal
 
   it("the movie loop of a replace run marks, then reports, then finishes — markObtained is not the last step there", () => {
     const replace = buildMovieSystemPrompt({ userRequests: req });
-    expect(replace).not.toContain("the LAST step");
+    expect(withoutPreloadedManual(replace)).not.toContain("the LAST step");
     expect(replace).toMatch(
       /\n7\. markObtained\(\{ episodes: \[\{ code: "MOVIE", videoFileIds: \["<new feature id>"\] \}\] \}\)[^\n]*\n8\. reportReplacement for MOVIE[^\n]*\n9\. finish\(\)/,
     );
-    expect(buildMovieSystemPrompt({})).toContain(
+    expect(withoutPreloadedManual(buildMovieSystemPrompt({}))).toContain(
       '7. markObtained({ episodes: [{ code: "MOVIE", videoFileIds: ["<chosen feature id>"], subtitleFileIds: ["<chosen subtitle id>"] }] }) — the LAST step, only once the film is in place.',
     );
   });

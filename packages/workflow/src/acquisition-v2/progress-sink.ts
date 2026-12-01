@@ -1,18 +1,27 @@
+import type { WorkflowRunProgress } from "../domain.js";
 import type { WorkflowRepository } from "../repository.js";
-import { phaseProgress, type AgentToolEvent } from "./activity.js";
+import { phaseProgress, type AgentPhase, type AgentToolEvent } from "./activity.js";
+
+interface InFlightEntry {
+  toolName: string;
+  activity: string;
+  phase: AgentPhase;
+}
 
 /**
- * Build the per-tool-call progress sink the runner wires into the agent loop. It
- * turns each real tool event into a monotonic, phase-weighted progress write on
- * the run (for the activity page). Fire-and-forget + error-swallowing: a progress
- * write must NEVER throw and fail an otherwise-good acquisition.
+ * Build the per-tool-call progress sink the runner wires into the agent loop.
  *
- * `neededHint` (the run's missing-episode count) lets the mark phase show a real
- * obtained/needed fraction. For every other phase the bar advances WITHIN the band
- * by an asymptotic step-count fraction (n/(n+2)) — so a long phase (several searches
- * / transfer retries) creeps forward instead of freezing at the midpoint, while
- * never escaping the band. `obtained` accumulates across markObtained calls (the
- * MOVIE sentinel is not an episode and is not counted).
+ * Guarantees (§3.2.3):
+ *  1. Silent events (`readSkill`) never write the user-facing banner.
+ *  2. In-flight tool tracking: when multiple tools execute in parallel in one turn,
+ *     a fast tool finishing while another tool is still running re-asserts the
+ *     most recent still-in-flight tool's start banner rather than overwriting it
+ *     with an end message.
+ *  3. `end` events do not increment `stepsInPhase`, and `percent` stays monotonic.
+ *  4. Ordered + latest-wins DB write serializer: starts the first write
+ *     synchronously when idle, coalesces rapid intermediate updates while a write
+ *     is in flight, and always persists the latest state last without out-of-order
+ *     overwrites. Errors are swallowed.
  */
 export function makeProgressSink(input: {
   repository: Pick<WorkflowRepository, "updateWorkflowRunProgress">;
@@ -24,13 +33,102 @@ export function makeProgressSink(input: {
   const needed = input.neededHint ?? 0;
   let percent = 0;
   let obtained = 0;
-  // Track how many tool calls the agent has made in the CURRENT phase, so the bar
-  // creeps forward within a long phase (e.g., several searches / transfer retries)
-  // instead of freezing at the band midpoint — it should reflect ongoing work.
-  let currentPhase: AgentToolEvent["phase"] | null = null;
+  let currentPhase: AgentPhase | null = null;
   let stepsInPhase = 0;
 
+  let seq = 0;
+  const inFlight = new Map<number, InFlightEntry>();
+
+  let writing = false;
+  let pendingProgress: WorkflowRunProgress | null = null;
+
+  const dispatchWrite = (progress: WorkflowRunProgress): void => {
+    writing = true;
+    let writeTask: Promise<unknown>;
+    try {
+      writeTask = Promise.resolve(
+        input.repository.updateWorkflowRunProgress(input.workflowRunId, progress),
+      );
+    } catch {
+      writeTask = Promise.resolve();
+    }
+    void writeTask
+      .catch(() => {
+        // Progress is a display nicety; never let its write failure surface.
+      })
+      .finally(() => {
+        if (pendingProgress !== null) {
+          const next = pendingProgress;
+          pendingProgress = null;
+          dispatchWrite(next);
+        } else {
+          writing = false;
+        }
+      });
+  };
+
+  const enqueueWrite = (progress: WorkflowRunProgress): void => {
+    if (!writing) {
+      dispatchWrite(progress);
+    } else {
+      pendingProgress = progress;
+    }
+  };
+
   return (event: AgentToolEvent) => {
+    if (event.stage === "end") {
+      for (const [key, item] of inFlight) {
+        if (item.toolName === event.toolName) {
+          inFlight.delete(key);
+          break;
+        }
+      }
+      if (inFlight.size > 0) {
+        const active = Array.from(inFlight.values()).at(-1)!;
+        enqueueWrite({
+          activity: active.activity,
+          phase: active.phase,
+          percent,
+          updatedAt: now(),
+          ...(needed > 0 ? { obtained, needed } : {}),
+        });
+        return;
+      }
+      if (event.silent === true || !event.activity) {
+        return;
+      }
+      const endSubFraction =
+        event.phase === "mark" && needed > 0
+          ? obtained / needed
+          : event.phase === currentPhase && stepsInPhase > 0
+            ? stepsInPhase / (stepsInPhase + 2)
+            : 0;
+      percent = Math.max(percent, phaseProgress(event.phase, endSubFraction));
+      enqueueWrite({
+        activity: event.activity,
+        phase: event.phase,
+        percent,
+        updatedAt: now(),
+        ...(needed > 0 ? { obtained, needed } : {}),
+      });
+      return;
+    }
+
+    if (event.silent === true) {
+      return;
+    }
+
+    if (event.toolName === "__recovery") {
+      inFlight.clear();
+    } else if (!event.toolName.startsWith("__")) {
+      seq += 1;
+      inFlight.set(seq, {
+        toolName: event.toolName,
+        activity: event.activity,
+        phase: event.phase,
+      });
+    }
+
     if (event.toolName === "markObtained") {
       const codes = Array.isArray(event.args.codes) ? event.args.codes : [];
       const episodeCodes = Array.isArray(event.args.episodes)
@@ -45,27 +143,21 @@ export function makeProgressSink(input: {
       );
       obtained += uniqueEpisodes.size;
     }
+
     if (event.phase !== currentPhase) {
       currentPhase = event.phase;
       stepsInPhase = 0;
     }
     stepsInPhase += 1;
-    // The mark phase uses its REAL obtained/needed fraction; every other phase uses
-    // an asymptotic step-count fraction n/(n+2) (1st≈0.33, climbing toward — but
-    // never reaching — the band end, so it stays honest within the band).
     const subFraction =
       event.phase === "mark" && needed > 0 ? obtained / needed : stepsInPhase / (stepsInPhase + 2);
     percent = Math.max(percent, phaseProgress(event.phase, subFraction));
-    void Promise.resolve(
-      input.repository.updateWorkflowRunProgress(input.workflowRunId, {
-        activity: event.activity,
-        phase: event.phase,
-        percent,
-        updatedAt: now(),
-        ...(needed > 0 ? { obtained, needed } : {}),
-      }),
-    ).catch(() => {
-      // Progress is a display nicety; never let its write failure surface.
+    enqueueWrite({
+      activity: event.activity,
+      phase: event.phase,
+      percent,
+      updatedAt: now(),
+      ...(needed > 0 ? { obtained, needed } : {}),
     });
   };
 }

@@ -3,7 +3,7 @@ import { AgentContentFilterError } from "../agent-error.js";
 import { generateText, stepCountIs, type LanguageModel, type ToolSet } from "ai";
 import { z } from "zod";
 import type { SearchHistoryEntry, TaskSandbox } from "./sandbox.js";
-import { readSkillSection, SKILL_SECTION_NAMES, type PromptDriveSummary } from "./skill.js";
+import { PRELOADED_SKILL_SECTIONS, readSkillSection, SKILL_SECTION_NAMES, type PromptDriveSummary } from "./skill.js";
 import {
   DEFAULT_MAX_STEPS,
   buildRepetitionStop,
@@ -12,7 +12,7 @@ import {
   buildNoCoverageStop,
   prepareStepSystemOverride,
 } from "./agent-loop-guards.js";
-import { interpretTool, type AgentToolEvent } from "./activity.js";
+import { interpretTool, interpretToolEnd, type AgentToolEvent } from "./activity.js";
 import { LINK_HISTORY_PROMPT } from "./link-history.js";
 import { createTitleResearchTools, type TitleResearchConfig } from "./title-research.js";
 
@@ -62,18 +62,46 @@ function peakInputTokensOf(turn: unknown): number | undefined {
  * moves/marks, and the evidence that comes back. Off by default (silent in
  * tests); turned on for live e2e so the agent loop is not a black box.
  */
+function isToolResultOk(result: unknown): boolean {
+  if (!result || typeof result !== "object") return true;
+  const rec = result as Record<string, unknown>;
+  if ("error" in rec && rec.error !== undefined && rec.error !== null && rec.error !== false) {
+    return false;
+  }
+  if (rec.status === "failed") {
+    return false;
+  }
+  if (rec.attempt && typeof rec.attempt === "object") {
+    const att = rec.attempt as Record<string, unknown>;
+    if (att.status === "failed") {
+      const hasStaging = Array.isArray(rec.staging) && rec.staging.length > 0;
+      const hasMat = Array.isArray(att.materializedFileIds) && att.materializedFileIds.length > 0;
+      if (!hasStaging && !hasMat) return false;
+    }
+  }
+  if ("transferredCandidateId" in rec && rec.transferredCandidateId === null) {
+    const hasLanded = Array.isArray(rec.landed) && rec.landed.length > 0;
+    if (!hasLanded) return false;
+  }
+  return true;
+}
+
 /**
- * Wrap every tool's execute so each call can (a) emit a cleaned progress event for
- * the activity page (always, when `onToolCall` is given) and (b) log the raw
- * call/result to stdout (opt-in via MEDIA_TRACK_AGENT_LOG=1). The wrapper is a
- * passthrough when neither is active. The progress emit is best-effort — a throw
- * in `onToolCall` must never break the agent's tool execution.
+ * Wrap every tool's execute so each call can (a) emit cleaned start/end progress
+ * events for the activity page and (b) log the raw call/result to stdout (opt-in
+ * via MEDIA_TRACK_AGENT_LOG=1). The wrapper is a passthrough when none is active.
+ * Progress callbacks are best-effort — throws in `onToolCall` or `onToolEnd` must
+ * never break the agent's tool execution or mask an underlying tool error.
  */
 function wrapTools(
   tools: ToolSet,
-  options: { onToolCall?: (toolName: string, args: Record<string, unknown>) => void; log: boolean },
+  options: {
+    onToolCall?: (toolName: string, args: Record<string, unknown>) => void;
+    onToolEnd?: (toolName: string, args: Record<string, unknown>, outcome: { ok: boolean }) => void;
+    log: boolean;
+  },
 ): ToolSet {
-  if (!options.onToolCall && !options.log) {
+  if (!options.onToolCall && !options.onToolEnd && !options.log) {
     return tools;
   }
   const wrapped: Record<string, unknown> = {};
@@ -82,9 +110,10 @@ function wrapTools(
     wrapped[name] = {
       ...(tool as object),
       execute: async (args: unknown, executeOptions: unknown) => {
+        const normArgs = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
         if (options.onToolCall) {
           try {
-            options.onToolCall(name, (args && typeof args === "object" ? args : {}) as Record<string, unknown>);
+            options.onToolCall(name, normArgs);
           } catch {
             // progress is a display nicety — never let it break a tool call
           }
@@ -96,9 +125,28 @@ function wrapTools(
               : "";
           console.log(`[agent] → ${name}${argStr}`);
         }
-        const result = await execute(args, executeOptions);
+        let result: unknown;
+        try {
+          result = await execute(args, executeOptions);
+        } catch (err) {
+          if (options.onToolEnd) {
+            try {
+              options.onToolEnd(name, normArgs, { ok: false });
+            } catch {
+              // never let progress sink mask the original tool error
+            }
+          }
+          throw err;
+        }
         if (options.log) {
           console.log(`[agent] ← ${name}: ${JSON.stringify(result).slice(0, 400)}`);
+        }
+        if (options.onToolEnd) {
+          try {
+            options.onToolEnd(name, normArgs, { ok: isToolResultOk(result) });
+          } catch {
+            // progress is a display nicety — never let it break a tool call
+          }
         }
         return result;
       },
@@ -123,6 +171,10 @@ export function buildSandboxToolSet(
      *  today 115; any brand lights up by implementing the method). */
     subtitle?: boolean;
     onToolCall?: (toolName: string, args: Record<string, unknown>) => void;
+    onToolEnd?: (toolName: string, args: Record<string, unknown>, outcome: { ok: boolean }) => void;
+    /** Sections already pre-injected in `<skill_manual>` in the system prompt.
+     *  Calling `readSkill` on one returns a short pointer instead of duplicating the body. */
+    preloadedSkillSections?: readonly string[];
     /** The run's drive brand — selects the brand-specific dead-links section. */
     storageProvider?: string;
     /** Ordered active drives when running in unified multi-drive mode. */
@@ -138,6 +190,7 @@ export function buildSandboxToolSet(
   } = {},
 ): ToolSet {
   const recover = options.stagingRecovery === true;
+  const preloadedSet = new Set(options.preloadedSkillSections ?? []);
   const tools: Record<string, unknown> = {
     // Web reference only: both tools return untrusted evidence, never a
     // transferable candidate, and never touch storage.
@@ -146,10 +199,17 @@ export function buildSandboxToolSet(
       description:
         // Section list derived from SKILL_SECTION_NAMES — the single source of
         // truth — so adding a section can never leave this description stale.
-        `Read a section of your domain skill manual ON DEMAND — the hard-won playbook for HOW to act. Sections: ${SKILL_SECTION_NAMES.join(", ")}. Read your sections before you act, and re-read the relevant one the moment its situation arises. Acting from memory instead of the skill is how the old agent hammered the drive and corrupted libraries.`,
+        `Read an on-demand section of your domain skill manual when its situation arises (core sections already preloaded in <skill_manual> in your system prompt do not need to be read again). Sections: ${SKILL_SECTION_NAMES.join(", ")}. Read the relevant on-demand section the moment its situation arises — acting from guesswork instead of the manual is how the old agent hammered the drive and corrupted libraries.`,
       inputSchema: z.object({ section: z.string() }),
-      execute: (args: { section: string }) =>
-        Promise.resolve({
+      execute: (args: { section: string }) => {
+        if (preloadedSet.has(args.section)) {
+          return Promise.resolve({
+            section: args.section,
+            preloaded: true,
+            note: `本节已预载在系统提示的 <skill_manual section="${args.section}"> 中，直接查阅即可，无需再次读取。`,
+          });
+        }
+        return Promise.resolve({
           section: args.section,
           body: readSkillSection(
             args.section,
@@ -157,7 +217,8 @@ export function buildSandboxToolSet(
             options.drives,
             options.primaryStorageId,
           ),
-        }),
+        });
+      },
     },
     ...(recover
       ? {}
@@ -333,6 +394,7 @@ export function buildSandboxToolSet(
   const toolSet = tools as ToolSet;
   return wrapTools(toolSet, {
     ...(options.onToolCall ? { onToolCall: options.onToolCall } : {}),
+    ...(options.onToolEnd ? { onToolEnd: options.onToolEnd } : {}),
     log: process.env.MEDIA_TRACK_AGENT_LOG === "1",
   });
 }
@@ -389,8 +451,22 @@ export async function runAcquisitionAgent(
   request: AcquisitionAgentRequest,
 ): Promise<AcquisitionAgentResult> {
   const onProgress = request.onProgress;
+  const emitProgress = (event: AgentToolEvent) => {
+    if (!onProgress) return;
+    try {
+      onProgress(event);
+    } catch {
+      // progress is best-effort
+    }
+  };
+  const preloadedSkillSections = request.stagingRecovery
+    ? []
+    : request.movie
+      ? PRELOADED_SKILL_SECTIONS.movie
+      : PRELOADED_SKILL_SECTIONS.tv;
   const tools = buildSandboxToolSet(request.sandbox, {
     movie: request.movie ?? false,
+    preloadedSkillSections,
     ...(request.subtitle ? { subtitle: true } : {}),
     ...(request.stagingRecovery ? { stagingRecovery: true } : {}),
     ...(request.titleResearch === undefined ? {} : { titleResearch: request.titleResearch }),
@@ -400,7 +476,26 @@ export async function runAcquisitionAgent(
     ...(onProgress
       ? {
           onToolCall: (toolName: string, args: Record<string, unknown>) =>
-            onProgress({ toolName, args, ...interpretTool(toolName, args) }),
+            emitProgress({ toolName, args, stage: "start", ...interpretTool(toolName, args) }),
+          onToolEnd: (toolName: string, args: Record<string, unknown>, outcome: { ok: boolean }) => {
+            const endActivity = interpretToolEnd(toolName, args, outcome);
+            if (endActivity) {
+              emitProgress({ toolName, args, stage: "end", ok: outcome.ok, ...endActivity });
+              return;
+            }
+            const startActivity = interpretTool(toolName, args);
+            if (!startActivity.silent) {
+              emitProgress({
+                toolName,
+                args,
+                stage: "end",
+                ok: outcome.ok,
+                activity: "",
+                phase: startActivity.phase,
+                silent: true,
+              });
+            }
+          },
         }
       : {}),
   });
@@ -440,6 +535,7 @@ export async function runAcquisitionAgent(
       },
     });
 
+  emitProgress({ toolName: "__start", args: {}, stage: "start", ...interpretTool("__start") });
   let result = await generateAgentTurn(request.system, request.prompt, tools, maxSteps);
   let steps = Math.max(result.steps?.length ?? 0, result.finishReason === "content-filter" ? 1 : 0);
   let totalUsageTokens = result.totalUsage?.totalTokens;
@@ -484,9 +580,10 @@ export async function runAcquisitionAgent(
       const recoveryTools = Object.fromEntries(
         Object.entries(tools).filter(([name]) => recoveryToolNames.has(name)),
       ) as ToolSet;
+      emitProgress({ toolName: "__recovery", args: {}, stage: "start", ...interpretTool("__recovery") });
       const recoveryResult = await generateAgentTurn(
         `${request.system}\n\n【恢复】上一次回答被模型内容过滤中断。请从当前 sandbox 的真实状态继续：只使用当前状态完成观察、整理、核对、markObtained 和 finish；不要重新搜索或重复转存。若没有可用落盘，按证据如实收尾。`,
-        `${request.prompt}\n\nContinue the interrupted acquisition from the current sandbox state and reach an honest terminal action. Read the relevant skill section first. Do not search or transfer again; use only the current sandbox evidence and the recovery tools to finish the original task.`,
+        `${request.prompt}\n\nContinue the interrupted acquisition from the current sandbox state and reach an honest terminal action. Follow the preloaded skill manual. Do not search or transfer again; use only the current sandbox evidence and the recovery tools to finish the original task.`,
         recoveryTools,
         remainingSteps,
       );

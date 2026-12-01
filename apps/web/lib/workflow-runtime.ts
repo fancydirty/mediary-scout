@@ -83,7 +83,15 @@ import {
   createExecutorForBrand,
   getStorageBrand,
   isRegisteredStorageProvider,
+  shortDriveLabel,
   allowedResourceTypesForProviders,
+  planLibraryCleanup,
+  executeLibraryCleanup,
+  deleteLocalSubtitleFileAndRecord,
+  type LibraryCleanupDrive,
+  type LibraryCleanupDriveResult,
+  type LibraryCleanupPlan,
+  type LibraryCleanupTarget,
   parseCloudDriveUid,
   parseTianyiUid,
   UC_PROFILE,
@@ -565,65 +573,343 @@ async function clearTitleIntentNoteOnUntrack(
   }
 }
 
-/** 取消追踪:解析当前工作区 scope 后委派仓库删除该剧/季的追踪记录(不碰网盘文件)。
+export interface UntrackOptions {
+  /** 默认 false。true = 取消追踪后删除网盘中本片已入库目录。 */
+  deleteDriveFiles?: boolean;
+  /** 测试注入清理执行器工厂（缺省为 createLibraryCleanupExecutorForStorage）。 */
+  createCleanupExecutor?: (storage: ConnectedStorage) => StorageExecutor;
+  /** 测试注入本地外挂字幕根目录。 */
+  subtitlesRootDir?: string;
+}
+
+export interface UntrackFileCleanupSummary {
+  drives: LibraryCleanupDriveResult[];
+  localSubtitlesRemoved: number;
+}
+
+/** 取消追踪:解析当前工作区 scope 后委派仓库删除该剧/季的追踪记录。
+ *  默认保留网盘文件；当 options.deleteDriveFiles === true 时按「只读核验 → 删 DB → 删远端目录 + 本地外挂字幕」执行。
  *  mediaKind 区分 movie/tv 命名空间(同一数字 id 可同时是电影和剧集)。 */
 export async function untrackTrackedTitle(
   tmdbId: number,
   storageId: string | undefined,
   mediaKind: "movie" | "tv",
   seasonNumber?: number,
-): Promise<{ status: "untracked" | "not_found" | "in_flight"; removedSeasons: number }> {
-  const scope = await getActiveWorkspaceScope(storageId);
-  const repo = getWorkflowRepository();
-  if (scope.connectedStorageId !== null) {
-    const res = await repo.untrackTitle(tmdbId, scope, mediaKind, seasonNumber);
-    if (res.status === "untracked" && seasonNumber === undefined) {
+  options?: UntrackOptions,
+): Promise<{
+  status: "untracked" | "not_found" | "in_flight";
+  removedSeasons: number;
+  fileCleanup?: UntrackFileCleanupSummary;
+}> {
+  if (options?.deleteDriveFiles !== true) {
+    const scope = await getActiveWorkspaceScope(storageId);
+    const repo = getWorkflowRepository();
+    if (scope.connectedStorageId !== null) {
+      const res = await repo.untrackTitle(tmdbId, scope, mediaKind, seasonNumber);
+      if (res.status === "untracked" && seasonNumber === undefined) {
+        await clearTitleIntentNoteOnUntrack(repo, scope.accountId, tmdbId, mediaKind);
+      }
+      return res;
+    }
+    const states = (await repo.listTrackedSeasonStates(scope)).filter(
+      (state) =>
+        state.title.tmdbId === tmdbId &&
+        (state.title.type === "movie") === (mediaKind === "movie") &&
+        (seasonNumber === undefined || state.season.seasonNumber === seasonNumber),
+    );
+    if (states.length === 0) {
+      return { status: "not_found", removedSeasons: 0 };
+    }
+    const targetSeasonIds = new Set(states.map((s) => s.season.id));
+    const activeRuns = await repo.listActiveWorkflowRuns(scope);
+    const hasActiveRun = activeRuns.some(
+      (snap) =>
+        snap.title.tmdbId === tmdbId &&
+        (snap.title.type === "movie") === (mediaKind === "movie") &&
+        ((snap.workflowRun.status === "running" && snap.workflowRun.kind !== "staging_recovery" && targetSeasonIds.has(snap.season.id)) ||
+          snap.workflowRun.kind === "replace_request"),
+    );
+    if (hasActiveRun) {
+      return { status: "in_flight", removedSeasons: 0 };
+    }
+    const storageIds = [...new Set(states.map((s) => s.connectedStorageId))];
+    let removedSeasons = 0;
+    for (const sid of storageIds) {
+      const res = await repo.untrackTitle(
+        tmdbId,
+        { accountId: scope.accountId, connectedStorageId: sid },
+        mediaKind,
+        seasonNumber,
+      );
+      if (res.status === "in_flight") {
+        return res;
+      }
+      if (res.status === "untracked") {
+        removedSeasons += res.removedSeasons;
+      }
+    }
+    const finalStatus = removedSeasons > 0 ? "untracked" : "not_found";
+    if (finalStatus === "untracked" && seasonNumber === undefined) {
       await clearTitleIntentNoteOnUntrack(repo, scope.accountId, tmdbId, mediaKind);
     }
-    return res;
+    return { status: finalStatus, removedSeasons };
   }
-  const states = (await repo.listTrackedSeasonStates(scope)).filter(
+
+  // deleteDriveFiles === true: 1) Read + structural verify -> 2) DB untrack -> 3) Remote delete + local subtitles
+  const scope = await getActiveWorkspaceScope(storageId);
+  const repo = getWorkflowRepository();
+  const allTitleStates = (await repo.listTrackedSeasonStates(scope)).filter(
     (state) =>
       state.title.tmdbId === tmdbId &&
-      (state.title.type === "movie") === (mediaKind === "movie") &&
-      (seasonNumber === undefined || state.season.seasonNumber === seasonNumber),
+      (state.title.type === "movie") === (mediaKind === "movie"),
   );
-  if (states.length === 0) {
+  const targetStates = allTitleStates.filter(
+    (state) => seasonNumber === undefined || state.season.seasonNumber === seasonNumber,
+  );
+  if (targetStates.length === 0) {
     return { status: "not_found", removedSeasons: 0 };
   }
-  const targetSeasonIds = new Set(states.map((s) => s.season.id));
+
+  // Strict in-flight guard: ANY queued or running workflow on target seasons
+  // (including hidden `staging_recovery` runs) or title-wide `replace_request` blocks deletion.
+  const targetSeasonIds = new Set(targetStates.map((s) => s.season.id));
   const activeRuns = await repo.listActiveWorkflowRuns(scope);
   const hasActiveRun = activeRuns.some(
     (snap) =>
       snap.title.tmdbId === tmdbId &&
       (snap.title.type === "movie") === (mediaKind === "movie") &&
-      ((snap.workflowRun.status === "running" && snap.workflowRun.kind !== "staging_recovery" && targetSeasonIds.has(snap.season.id)) ||
-        snap.workflowRun.kind === "replace_request"),
+      (targetSeasonIds.has(snap.season.id) || snap.workflowRun.kind === "replace_request"),
   );
   if (hasActiveRun) {
     return { status: "in_flight", removedSeasons: 0 };
   }
-  const storageIds = [...new Set(states.map((s) => s.connectedStorageId))];
-  let removedSeasons = 0;
+
+  const connectedStorages = await repo.listConnectedStorages(scope.accountId);
+  const storageById = new Map(connectedStorages.map((s) => [s.id, s]));
+  const executorFactory = options.createCleanupExecutor ?? createLibraryCleanupExecutorForStorage;
+  const storageIds = [...new Set(targetStates.map((s) => s.connectedStorageId))];
+
+  type PlannedDriveCleanup =
+    | {
+        sid: string | null;
+        kind: "direct";
+        result: LibraryCleanupDriveResult;
+      }
+    | {
+        sid: string;
+        kind: "planned";
+        drive: LibraryCleanupDrive;
+        executor: StorageExecutor | null;
+        plan: LibraryCleanupPlan;
+      };
+
+  const plannedEntries: PlannedDriveCleanup[] = [];
   for (const sid of storageIds) {
+    const statesOnDrive = targetStates.filter((s) => s.connectedStorageId === sid);
+    const allStatesOnDrive = allTitleStates.filter((s) => s.connectedStorageId === sid);
+    const allSeasonNums = new Set(allStatesOnDrive.map((s) => s.season.seasonNumber));
+    const targetSeasonNums = new Set(statesOnDrive.map((s) => s.season.seasonNumber));
+    const wholeTitle = [...allSeasonNums].every((num) => targetSeasonNums.has(num));
+
+    if (sid === null || !storageById.has(sid)) {
+      plannedEntries.push({
+        sid,
+        kind: "direct",
+        result: {
+          storageId: sid ?? "unscoped",
+          driveLabel: "未绑定网盘",
+          outcome: "skipped_unverified",
+          removedDirectories: 0,
+          reason: "未找到关联的网盘配置，远端文件未删除",
+        },
+      });
+      continue;
+    }
+
+    const storage = storageById.get(sid)!;
+    const brand = isRegisteredStorageProvider(storage.provider)
+      ? getStorageBrand(storage.provider)
+      : null;
+    const driveLabel = shortDriveLabel(
+      storage.label?.trim() || brand?.label || storage.provider,
+    );
+    const drive: LibraryCleanupDrive = {
+      storageId: storage.id,
+      provider: storage.provider,
+      driveLabel,
+      status: storage.status,
+      rootCid: storage.rootCid,
+      moviesCid: storage.moviesCid,
+      tvCid: storage.tvCid,
+      animeCid: storage.animeCid,
+      provisionRootId: brand?.provisionRootId ?? "0",
+    };
+    const repTitle = statesOnDrive[0]!.title;
+    const cleanupTarget: LibraryCleanupTarget = {
+      drive,
+      title: {
+        tmdbId: repTitle.tmdbId,
+        type: repTitle.type,
+        title: repTitle.title,
+        year: repTitle.year ?? null,
+      },
+      seasons: statesOnDrive.map((s) => ({
+        seasonNumber: s.season.seasonNumber,
+        storageDirectoryId: s.season.storageDirectoryId,
+      })),
+      wholeTitle,
+    };
+
+    if (storage.status !== "active") {
+      const offlinePlan = await planLibraryCleanup(cleanupTarget, {
+        listChildDirectories: async () => [],
+      });
+      plannedEntries.push({
+        sid,
+        kind: "planned",
+        drive,
+        executor: null,
+        plan: offlinePlan,
+      });
+      continue;
+    }
+
+    try {
+      const executor = executorFactory(storage);
+      const plan = await planLibraryCleanup(cleanupTarget, executor);
+      plannedEntries.push({
+        sid,
+        kind: "planned",
+        drive,
+        executor,
+        plan,
+      });
+    } catch {
+      plannedEntries.push({
+        sid,
+        kind: "planned",
+        drive,
+        executor: null,
+        plan: {
+          storageId: storage.id,
+          ok: false,
+          outcome: "failed",
+          reason: `读取${driveLabel}目录失败，远端文件未删除`,
+        },
+      });
+    }
+  }
+
+  // DB untrack BEFORE any irreversible remote deletion. If a concurrent patrol
+  // claimed a run between our check and untrackTitle, abort with zero remote deletes.
+  const untrackedEntries: PlannedDriveCleanup[] = [];
+  let removedSeasons = 0;
+  for (const entry of plannedEntries) {
     const res = await repo.untrackTitle(
       tmdbId,
-      { accountId: scope.accountId, connectedStorageId: sid },
+      { accountId: scope.accountId, connectedStorageId: entry.sid },
       mediaKind,
       seasonNumber,
     );
     if (res.status === "in_flight") {
-      return res;
+      return { status: "in_flight", removedSeasons };
     }
     if (res.status === "untracked") {
       removedSeasons += res.removedSeasons;
+      untrackedEntries.push(entry);
     }
   }
-  const finalStatus = removedSeasons > 0 ? "untracked" : "not_found";
-  if (finalStatus === "untracked" && seasonNumber === undefined) {
+  if (removedSeasons === 0) {
+    return { status: "not_found", removedSeasons: 0 };
+  }
+
+  const driveResults: LibraryCleanupDriveResult[] = [];
+  for (const entry of untrackedEntries) {
+    if (entry.kind === "direct") {
+      driveResults.push(entry.result);
+      continue;
+    }
+    if (!entry.plan.ok || !entry.executor) {
+      const nonExecPlan = entry.plan as Extract<LibraryCleanupPlan, { ok: false }>;
+      driveResults.push({
+        storageId: entry.drive.storageId,
+        driveLabel: entry.drive.driveLabel,
+        outcome: nonExecPlan.outcome,
+        removedDirectories: 0,
+        reason: nonExecPlan.reason,
+      });
+      continue;
+    }
+    try {
+      const driveRes = await executeLibraryCleanup(
+        entry.plan,
+        {
+          storageId: entry.drive.storageId,
+          driveLabel: entry.drive.driveLabel,
+          provider: entry.drive.provider,
+        },
+        entry.executor,
+      );
+      driveResults.push(driveRes);
+    } catch {
+      driveResults.push({
+        storageId: entry.drive.storageId,
+        driveLabel: entry.drive.driveLabel,
+        outcome: "failed",
+        removedDirectories: 0,
+        reason: `${entry.drive.driveLabel}远端文件未删除，可在网盘中手动删除`,
+      });
+    }
+  }
+
+  let localSubtitlesRemoved = 0;
+  if (repo.listLocalSubtitles && repo.deleteLocalSubtitle) {
+    const mediaTypes = Array.from(new Set(targetStates.map((s) => s.title.type)));
+    for (const mt of mediaTypes) {
+      try {
+        const subs = await repo.listLocalSubtitles({
+          accountId: scope.accountId,
+          tmdbId,
+          mediaType: mt,
+        });
+        for (const sub of subs) {
+          if (seasonNumber !== undefined && sub.seasonNumber !== seasonNumber) {
+            continue;
+          }
+          try {
+            const deleted = await deleteLocalSubtitleFileAndRecord({
+              repository: repo,
+              accountId: scope.accountId,
+              id: sub.id,
+              ...(options.subtitlesRootDir !== undefined
+                ? { rootDir: options.subtitlesRootDir }
+                : {}),
+            });
+            if (deleted) {
+              localSubtitlesRemoved += 1;
+            }
+          } catch {
+            // Best-effort per subtitle; never fail a completed untrack
+          }
+        }
+      } catch {
+        // Best-effort; never fail a completed untrack
+      }
+    }
+  }
+
+  if (seasonNumber === undefined) {
     await clearTitleIntentNoteOnUntrack(repo, scope.accountId, tmdbId, mediaKind);
   }
-  return { status: finalStatus, removedSeasons };
+
+  return {
+    status: "untracked",
+    removedSeasons,
+    fileCleanup: {
+      drives: driveResults,
+      localSubtitlesRemoved,
+    },
+  };
 }
 
 /** Resolve a global page's (通知/活动/设置) active workspace from its `?w` param.
@@ -3157,6 +3443,29 @@ export function createScanExecutorForStorage(storage: ConnectedStorage): Storage
       ...process.env,
       MEDIA_TRACK_115_MIN_DELAY_MS: process.env.MEDIA_TRACK_115_MIN_DELAY_MS ?? "500",
       MEDIA_TRACK_115_MAX_API_CALLS: "2000",
+    },
+    ...(brand?.authKind === "token"
+      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
+      : {}),
+  });
+}
+
+/** 维护类写执行器：与扫描执行器同凭证/同作用域，115 节奏 500ms、API 上限 120。 */
+export function createLibraryCleanupExecutorForStorage(storage: ConnectedStorage): StorageExecutor {
+  const { cookie, credential } = extractStorageCredential(storage.provider, storage.payload);
+  const scopeCids = [storage.rootCid, storage.moviesCid, storage.tvCid, storage.animeCid].filter(
+    (cid): cid is string => Boolean(cid),
+  );
+  const brand = isRegisteredStorageProvider(storage.provider) ? getStorageBrand(storage.provider) : null;
+  return createExecutorForBrand({
+    provider: storage.provider,
+    cookie,
+    ...(credential !== null ? { credential } : {}),
+    scopeCids,
+    env: {
+      ...process.env,
+      MEDIA_TRACK_115_MIN_DELAY_MS: process.env.MEDIA_TRACK_115_MIN_DELAY_MS ?? "500",
+      MEDIA_TRACK_115_MAX_API_CALLS: "120",
     },
     ...(brand?.authKind === "token"
       ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
