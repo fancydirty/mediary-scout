@@ -21,7 +21,6 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<DualSearchResponse>({
     query: "",
-    local: [],
     external: [],
     interpretedQuery: null,
     providerError: null,
@@ -62,7 +61,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
     abortRef.current = ctrl;
     activeFetchQueryRef.current = trimmed;
     loadingRef.current = true;
-    dataRef.current = { query: "", local: [], external: [], interpretedQuery: null, providerError: null };
+    dataRef.current = { query: "", external: [], interpretedQuery: null, providerError: null };
     setLoading(true);
     setData(dataRef.current);
     setSelectedIndex(0);
@@ -74,7 +73,6 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
       if (!res.ok) {
         const failure: DualSearchResponse = {
           query: trimmed,
-          local: [],
           external: [],
           interpretedQuery: null,
           providerError: res.status === 401 ? "登录状态已过期，请刷新页面重新登录" : "搜索暂时不可用，请稍后重试",
@@ -90,7 +88,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
       }
     } catch (error) {
       if ((error as { name?: string })?.name !== "AbortError" && !ctrl.signal.aborted) {
-        const failure: DualSearchResponse = { query: trimmed, local: [], external: [], interpretedQuery: null, providerError: "搜索连接中断，请检查网络后重试" };
+        const failure: DualSearchResponse = { query: trimmed, external: [], interpretedQuery: null, providerError: "搜索连接中断，请检查网络后重试" };
         dataRef.current = failure;
         setData(failure);
       }
@@ -122,7 +120,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
       abortRef.current?.abort();
       activeFetchQueryRef.current = null;
       loadingRef.current = false;
-      dataRef.current = { query: "", local: [], external: [], interpretedQuery: null, providerError: null };
+      dataRef.current = { query: "", external: [], interpretedQuery: null, providerError: null };
       setLoading(false);
       setData(dataRef.current);
       return;
@@ -133,7 +131,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
     abortRef.current?.abort();
     activeFetchQueryRef.current = null;
     loadingRef.current = true;
-    dataRef.current = { query: "", local: [], external: [], interpretedQuery: null, providerError: null };
+    dataRef.current = { query: "", external: [], interpretedQuery: null, providerError: null };
     setLoading(true);
     setData(dataRef.current);
     setSelectedIndex(0);
@@ -362,9 +360,12 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
           ) : null}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--m2-rule-subtle)] px-4 py-3 text-xs text-[var(--m2-ink-3)] sm:px-5">
-          <span>确定片名可直接一键获取，不经过对话</span>
-          <span className="hidden sm:inline">↑ ↓ 移动 · 回车确认</span>
+        <div className="hidden items-center justify-end gap-2 border-t border-[var(--m2-rule-subtle)] px-4 py-2.5 text-[11px] text-[var(--m2-ink-3)] sm:flex sm:px-5">
+          <span>↑↓ 选择</span>
+          <span aria-hidden="true">·</span>
+          <span>Enter 获取</span>
+          <span aria-hidden="true">·</span>
+          <span>Esc 关闭</span>
         </div>
       </DialogContent>
     </Dialog>

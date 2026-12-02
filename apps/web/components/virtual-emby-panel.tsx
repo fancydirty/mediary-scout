@@ -259,7 +259,11 @@ export function VirtualEmbyPanel({
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-4 py-3">
+      <div
+        className={`flex flex-wrap items-center justify-between gap-3 ${
+          enabled ? "border-b border-[var(--m2-rule-subtle)] pb-4" : ""
+        }`}
+      >
         <div className="flex min-w-0 flex-wrap items-center gap-2.5">
           <span className={enabled ? "m2-badge m2-badge-ok" : "m2-badge"}>
             {enabled ? "已开启" : "未开启"}
@@ -290,7 +294,7 @@ export function VirtualEmbyPanel({
       {enabled ? (
         <div className="space-y-4">
           {showBackfillRow ? (
-            <div className="m2-card-subtle space-y-2">
+            <div className="space-y-2 border-b border-[var(--m2-rule-subtle)] pb-4">
               <div className="m2-field-label mb-0">历史片源索引</div>
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <p
@@ -329,7 +333,7 @@ export function VirtualEmbyPanel({
                     />
                     <span>{failures.length} 部影片未能补建 · 查看原因</span>
                   </summary>
-                  <ul className="mt-2 mb-0 list-none space-y-1.5 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+                  <ul className="mt-2 mb-0 list-none space-y-1.5 border-t border-[var(--m2-rule-subtle)] pt-2.5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
                     {failures.map((item, idx) => (
                       <li key={`${item.title}:${item.seasonNumber ?? "m"}:${item.driveLabel}:${idx}`}>
                         {item.title}
@@ -432,7 +436,7 @@ export function VirtualEmbyPanel({
             </div>
           </div>
 
-          <div className="m2-card-subtle space-y-2.5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+          <div className="space-y-2.5 border-t border-[var(--m2-rule-subtle)] pt-4 text-xs leading-relaxed text-[var(--m2-ink-2)]">
             <p className="m-0">
               <strong className="font-semibold text-[var(--m2-ink)]">
                 连接指南（Infuse / VidHub / 网易爆米花 / Yamby / AfuseKt）：
@@ -449,7 +453,7 @@ export function VirtualEmbyPanel({
           </div>
         </div>
       ) : (
-        <p className="text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
+        <p className="border-t border-[var(--m2-rule-subtle)] pt-4 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
           开启后，无需额外搭建媒体服务器或手动挂载扫库，直接用 Infuse、VidHub、网易爆米花、Yamby 等播放器连接即可畅看你已连接网盘里的全部影视。
         </p>
       )}

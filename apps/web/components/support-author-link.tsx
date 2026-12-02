@@ -15,7 +15,7 @@ const THANKS_URL =
   "https://github.com/fancydirty/mediary-scout/blob/main/docs/support/thanks.md";
 
 /**
- * Quiet settings footer trigger + Mediary 2.0 dialog for voluntary coffee support
+ * Quiet inline global footer trigger + Mediary 2.0 dialog for voluntary coffee support
  * and the public thanks list (`docs/support/thanks.md`).
  */
 export function SupportAuthorLink() {
@@ -25,9 +25,9 @@ export function SupportAuthorLink() {
         <Button
           variant="ghost"
           size="sm"
-          className="text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]"
+          className="h-auto gap-1.5 px-1.5 py-0.5 text-xs font-normal text-[var(--m2-ink-3)] hover:bg-transparent hover:text-[var(--m2-ink)]"
         >
-          <Coffee size={14} aria-hidden />
+          <Coffee size={13} aria-hidden />
           觉得好用？请作者喝杯咖啡
         </Button>
       </DialogTrigger>

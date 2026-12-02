@@ -103,44 +103,46 @@ export function AddDriveBrandTabs({ defaultBrand = "pan115" }: { defaultBrand?: 
         })}
       </div>
 
-      {brand === "pan115" ? (
-        <div className="m2-card-subtle m2-form-col mt-4 p-4 sm:p-5">
-          <Pan115QrConnect />
-        </div>
-      ) : brand === "uc" ? (
-        <div className="m2-card-subtle m2-form-col mt-4 p-4 sm:p-5">
-          <CloudFamilyQrConnect brand="uc" />
-          <FallbackDisclosure label="扫码不行？手动粘 cookie">
-            <CloudFamilyCookieConnect brand="uc" />
-          </FallbackDisclosure>
-        </div>
-      ) : brand === "guangya" ? (
-        <div className="m2-card-subtle m2-form-col mt-4 p-4 sm:p-5">
-          <GuangYaQrConnect />
-          <FallbackDisclosure label="扫码不行？手动粘 token">
-            <GuangYaTokenConnect />
-          </FallbackDisclosure>
-        </div>
-      ) : brand === "tianyi" ? (
-        <div className="m2-card-subtle m2-form-col mt-4 p-4 sm:p-5">
-          <TianyiQrConnect />
-          <FallbackDisclosure label="扫码不行？手动粘 SSON cookie">
-            <TianyiSsonConnect />
-          </FallbackDisclosure>
-        </div>
-      ) : brand === "pan123" ? (
-        <div className="m2-card-subtle m2-form-col mt-4 p-4 sm:p-5">
-          <Pan123QrConnect />
-          <FallbackDisclosure label="扫码不行？手动粘 token">
-            <Pan123TokenConnect />
-          </FallbackDisclosure>
-        </div>
-      ) : brand === "quark" ? (
-        <div className="m2-card-subtle m2-form-col mt-4 p-4 sm:p-5">
-          <QuarkQrConnect />
-          <FallbackDisclosure label="扫码不行？手动粘 cookie">
-            <QuarkCookieConnect />
-          </FallbackDisclosure>
+      {brand ? (
+        <div className="m2-form-col mt-5 border-t border-[var(--m2-rule-subtle)] pt-5">
+          {brand === "pan115" ? (
+            <Pan115QrConnect />
+          ) : brand === "uc" ? (
+            <>
+              <CloudFamilyQrConnect brand="uc" />
+              <FallbackDisclosure label="扫码不行？手动粘 cookie">
+                <CloudFamilyCookieConnect brand="uc" />
+              </FallbackDisclosure>
+            </>
+          ) : brand === "guangya" ? (
+            <>
+              <GuangYaQrConnect />
+              <FallbackDisclosure label="扫码不行？手动粘 token">
+                <GuangYaTokenConnect />
+              </FallbackDisclosure>
+            </>
+          ) : brand === "tianyi" ? (
+            <>
+              <TianyiQrConnect />
+              <FallbackDisclosure label="扫码不行？手动粘 SSON cookie">
+                <TianyiSsonConnect />
+              </FallbackDisclosure>
+            </>
+          ) : brand === "pan123" ? (
+            <>
+              <Pan123QrConnect />
+              <FallbackDisclosure label="扫码不行？手动粘 token">
+                <Pan123TokenConnect />
+              </FallbackDisclosure>
+            </>
+          ) : (
+            <>
+              <QuarkQrConnect />
+              <FallbackDisclosure label="扫码不行？手动粘 cookie">
+                <QuarkCookieConnect />
+              </FallbackDisclosure>
+            </>
+          )}
         </div>
       ) : null}
     </div>

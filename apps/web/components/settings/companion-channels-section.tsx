@@ -42,7 +42,7 @@ interface WeixinChannelState {
   };
 }
 
-export function MuseChannelsSection() {
+export function CompanionChannelsSection() {
   const [tg, setTg] = useState<TelegramChannelState | null>(null);
   const [wx, setWx] = useState<WeixinChannelState | null>(null);
   const [loading, setLoading] = useState(true);
@@ -487,7 +487,7 @@ export function MuseChannelsSection() {
   })();
 
   return (
-    <section id="muse-channels" className="m2-card m2-form-col scroll-mt-20">
+    <section id="companion-channels" className="m2-card m2-form-col scroll-mt-20">
       <div className="mb-5">
         <div className="flex flex-wrap items-center gap-2.5">
           <h2 className="m2-card-title">影伴远程通道</h2>
@@ -526,7 +526,7 @@ export function MuseChannelsSection() {
               ) : null}
 
               {wx?.bound && !qrSession ? (
-                <div className="mt-3.5 space-y-2 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-3 py-2.5 text-xs text-[var(--m2-ink-2)]">
+                <div className="mt-3.5 space-y-2 border-t border-[var(--m2-rule-subtle)] pt-3 text-xs text-[var(--m2-ink-2)]">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[var(--m2-ink-3)]">已绑定微信主人</span>
                     <span className="font-mono text-[var(--m2-ink)]">{wx.ownerUserIdMask ?? "已授权"}</span>
@@ -767,7 +767,7 @@ export function MuseChannelsSection() {
 
                 {/* Pairing approval & allowlist section */}
                 {tg?.configured ? (
-                  <div className="space-y-2.5 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] p-3">
+                  <div className="space-y-2.5 border-t border-[var(--m2-rule-subtle)] pt-3">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-medium text-[var(--m2-ink)]">主人配对审核</span>
                       <button

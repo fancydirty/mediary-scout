@@ -1621,7 +1621,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                     closeMediaSheet();
                     const qs = new URLSearchParams({ ask });
                     if (storageId) qs.set("w", storageId);
-                    router.push(`/muse?${qs.toString()}`);
+                    router.push(`/cue?${qs.toString()}`);
                   }}
                 >
                   <Sparkles size={14} className="shrink-0" aria-hidden="true" />
@@ -1854,100 +1854,102 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                     ) : null}
                   </div>
 
-                  {/* Upload & Online Search Surface */}
-                  <div className="m2-card-subtle space-y-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      {view.kind === "tv" && currentSeasonEpisodeCodes.length > 0 ? (
-                        <select
-                          aria-label="字幕目标集数"
-                          value={subTargetEpisode}
-                          onChange={(e) => setSubTargetEpisode(e.target.value)}
-                          disabled={subMutating}
-                          className="m2-select min-h-9 w-auto min-w-[160px] flex-1 py-1.5 text-xs sm:max-w-[260px]"
-                        >
-                          <option value="auto">
-                            第 {currentSeasonObj?.seasonNumber ?? 1} 季 · 按文件名自动匹配
-                          </option>
-                          {currentSeasonEpisodeCodes.map((code) => (
-                            <option key={code} value={code}>
-                              仅绑定到 {code}
+                  {/* Single-layer External Subtitles Container (controls + candidates + mounted list) */}
+                  <div className="divide-y divide-[var(--m2-rule-subtle)] overflow-hidden rounded-[14px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)]">
+                    <div className="space-y-2.5 p-3.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {view.kind === "tv" && currentSeasonEpisodeCodes.length > 0 ? (
+                          <select
+                            aria-label="字幕目标集数"
+                            value={subTargetEpisode}
+                            onChange={(e) => setSubTargetEpisode(e.target.value)}
+                            disabled={subMutating}
+                            className="m2-select min-h-9 w-auto min-w-[160px] flex-1 py-1.5 text-xs sm:max-w-[260px]"
+                          >
+                            <option value="auto">
+                              第 {currentSeasonObj?.seasonNumber ?? 1} 季 · 按文件名自动匹配
                             </option>
-                          ))}
-                        </select>
-                      ) : null}
+                            {currentSeasonEpisodeCodes.map((code) => (
+                              <option key={code} value={code}>
+                                仅绑定到 {code}
+                              </option>
+                            ))}
+                          </select>
+                        ) : null}
 
-                      <input
-                        ref={subFileInputRef}
-                        type="file"
-                        accept=".srt,.ass,.ssa,.vtt,.sup,.zip"
-                        onChange={(e) => void handleSubFileChange(e)}
-                        hidden
-                      />
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={subMutating}
-                        onClick={() => {
-                          if (payload?.isDemo) {
-                            showToast("演示站仅展示界面，自部署后可上传本地外挂字幕");
-                            return;
-                          }
-                          subFileInputRef.current?.click();
-                        }}
-                      >
-                        <Upload size={13} aria-hidden="true" />
-                        {subUploading ? "上传处理中…" : "上传本地字幕"}
-                      </Button>
+                        <input
+                          ref={subFileInputRef}
+                          type="file"
+                          accept=".srt,.ass,.ssa,.vtt,.sup,.zip"
+                          onChange={(e) => void handleSubFileChange(e)}
+                          hidden
+                        />
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={subMutating}
+                          onClick={() => {
+                            if (payload?.isDemo) {
+                              showToast("演示站仅展示界面，自部署后可上传本地外挂字幕");
+                              return;
+                            }
+                            subFileInputRef.current?.click();
+                          }}
+                        >
+                          <Upload size={13} aria-hidden="true" />
+                          {subUploading ? "上传处理中…" : "上传本地字幕"}
+                        </Button>
+                      </div>
+
+                      <form onSubmit={(e) => void handleOnlineSubSearch(e)} className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={subQuery}
+                          onChange={(e) => setSubQuery(e.target.value)}
+                          placeholder="输入片名或英文原名在线搜字幕…"
+                          aria-label="在线搜字幕"
+                          className="m2-input min-h-9 flex-1 py-1.5 text-xs"
+                        />
+                        <Button
+                          type="submit"
+                          variant="secondary"
+                          size="sm"
+                          disabled={subSearching || subMutating || !subQuery.trim()}
+                        >
+                          {subSearching ? (
+                            <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Search size={13} aria-hidden="true" />
+                          )}
+                          {subSearching ? "搜索中…" : "在线搜字幕"}
+                        </Button>
+                      </form>
+
+                      {subNotice ? (
+                        <div
+                          role="status"
+                          className={`flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-xs ${
+                            subNotice.kind === "ok"
+                              ? "bg-[var(--m2-ok-soft)] text-[var(--m2-accent-text)]"
+                              : "bg-[var(--m2-danger-soft)] text-[var(--m2-danger)]"
+                          }`}
+                        >
+                          <span>{subNotice.text}</span>
+                          {subNotice.showSettingsLink ? (
+                            <Link
+                              href={storageId ? `/settings?tab=services&w=${encodeURIComponent(storageId)}` : "/settings?tab=services"}
+                              onClick={closeMediaSheet}
+                              className="font-medium underline underline-offset-2"
+                            >
+                              前往设置开启
+                            </Link>
+                          ) : null}
+                        </div>
+                      ) : null}
                     </div>
 
-                    <form onSubmit={(e) => void handleOnlineSubSearch(e)} className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        value={subQuery}
-                        onChange={(e) => setSubQuery(e.target.value)}
-                        placeholder="输入片名或英文原名在线搜字幕…"
-                        aria-label="在线搜字幕"
-                        className="m2-input min-h-9 flex-1 py-1.5 text-xs"
-                      />
-                      <Button
-                        type="submit"
-                        variant="secondary"
-                        size="sm"
-                        disabled={subSearching || subMutating || !subQuery.trim()}
-                      >
-                        {subSearching ? (
-                          <Loader2 size={13} className="animate-spin" aria-hidden="true" />
-                        ) : (
-                          <Search size={13} aria-hidden="true" />
-                        )}
-                        {subSearching ? "搜索中…" : "在线搜字幕"}
-                      </Button>
-                    </form>
-
-                    {subNotice ? (
-                      <div
-                        role="status"
-                        className={`flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-xs ${
-                          subNotice.kind === "ok"
-                            ? "bg-[var(--m2-ok-soft)] text-[var(--m2-accent-text)]"
-                            : "bg-[var(--m2-danger-soft)] text-[var(--m2-danger)]"
-                        }`}
-                      >
-                        <span>{subNotice.text}</span>
-                        {subNotice.showSettingsLink ? (
-                          <Link
-                            href={storageId ? `/settings?tab=services&w=${encodeURIComponent(storageId)}` : "/settings?tab=services"}
-                            onClick={closeMediaSheet}
-                            className="font-medium underline underline-offset-2"
-                          >
-                            前往设置开启
-                          </Link>
-                        ) : null}
-                      </div>
-                    ) : null}
-
                     {subCandidates !== null ? (
-                      <div className="space-y-2 pt-1">
+                      <div className="px-3.5 py-3">
                         <div className="flex items-center justify-between text-xs text-[var(--m2-ink-2)]">
                           <span className="m2-tabular">
                             {subCandidates.length > 0
@@ -1964,11 +1966,11 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                         </div>
 
                         {subCandidates.length > 0 ? (
-                          <div className="max-h-[220px] divide-y divide-[var(--m2-rule-subtle)] overflow-y-auto rounded-[12px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)]">
+                          <div className="mt-2.5 max-h-[220px] divide-y divide-[var(--m2-rule-subtle)] overflow-y-auto border-t border-[var(--m2-rule-subtle)]">
                             {subCandidates.map((cand) => (
                               <div
                                 key={`${cand.source ?? "online"}-${cand.id}-${cand.externalId ?? ""}`}
-                                className="flex items-center justify-between gap-3 px-3 py-2.5"
+                                className="flex items-center justify-between gap-3 py-2.5 last:pb-0"
                               >
                                 <div className="min-w-0 flex-1">
                                   <div className="truncate text-xs font-medium text-[var(--m2-ink)]" title={cand.title}>
@@ -2001,139 +2003,139 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
                         ) : null}
                       </div>
                     ) : null}
-                  </div>
 
-                  {/* Mounted Subtitles List */}
-                  {visibleSubtitles.length > 0 ? (
-                    <div className="mt-3 overflow-hidden rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)]">
-                      {visibleSubtitles.map((sub) => {
-                        const detail = subtitleDetailsById[sub.id];
-                        const fallbackStem = sub.displayTitle.replace(/\s*\([A-Z0-9]+\).*$/, "").trim() || "subtitle";
-                        const fileName = detail?.fileName ?? `${fallbackStem}.${sub.ext}`;
-                        const sizeText = detail ? formatBytesCompact(detail.sizeBytes) : "";
-                        const sourceLabel =
-                          sub.source === "drive"
-                            ? "网盘随片"
-                            : detail
-                              ? formatSubtitleSource(detail.source)
-                              : "外挂字幕";
-                        const langLabel = formatSubtitleLang(sub.language);
-                        const isPlayingScope = Boolean(
-                          webPlayItem &&
-                            (view.kind === "movie" ||
-                              (sub.seasonNumber === webPlayItem.seasonNumber &&
-                                episodeNumFromCode(sub.episodeCode) === webPlayItem.episodeNumber)),
-                        );
+                    {/* Mounted Subtitles List */}
+                    {visibleSubtitles.length > 0 ? (
+                      <div className="divide-y divide-[var(--m2-rule-subtle)]">
+                        {visibleSubtitles.map((sub) => {
+                          const detail = subtitleDetailsById[sub.id];
+                          const fallbackStem = sub.displayTitle.replace(/\s*\([A-Z0-9]+\).*$/, "").trim() || "subtitle";
+                          const fileName = detail?.fileName ?? `${fallbackStem}.${sub.ext}`;
+                          const sizeText = detail ? formatBytesCompact(detail.sizeBytes) : "";
+                          const sourceLabel =
+                            sub.source === "drive"
+                              ? "网盘随片"
+                              : detail
+                                ? formatSubtitleSource(detail.source)
+                                : "外挂字幕";
+                          const langLabel = formatSubtitleLang(sub.language);
+                          const isPlayingScope = Boolean(
+                            webPlayItem &&
+                              (view.kind === "movie" ||
+                                (sub.seasonNumber === webPlayItem.seasonNumber &&
+                                  episodeNumFromCode(sub.episodeCode) === webPlayItem.episodeNumber)),
+                          );
 
-                        return (
-                          <div
-                            key={sub.id}
-                            className="flex items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] px-3.5 py-2.5 last:border-b-0"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5">
-                                {view.kind === "tv" ? (
-                                  <span className="m2-tabular shrink-0 rounded-md bg-[var(--m2-paper-2)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--m2-ink-2)]">
-                                    {sub.episodeCode}
+                          return (
+                            <div
+                              key={sub.id}
+                              className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  {view.kind === "tv" ? (
+                                    <span className="m2-tabular shrink-0 rounded-md bg-[var(--m2-paper-2)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--m2-ink-2)]">
+                                      {sub.episodeCode}
+                                    </span>
+                                  ) : null}
+                                  <span
+                                    className="truncate text-[13px] font-medium text-[var(--m2-ink)]"
+                                    title={fileName}
+                                  >
+                                    {detail?.fileName ?? sub.displayTitle}
                                   </span>
-                                ) : null}
-                                <span
-                                  className="truncate text-[13px] font-medium text-[var(--m2-ink)]"
-                                  title={fileName}
-                                >
-                                  {detail?.fileName ?? sub.displayTitle}
-                                </span>
-                                {sub.isDefault ? (
-                                  <span className="m2-badge m2-badge-ok shrink-0 py-0.5 text-[10px]">默认</span>
-                                ) : null}
+                                  {sub.isDefault ? (
+                                    <span className="m2-badge m2-badge-ok shrink-0 py-0.5 text-[10px]">默认</span>
+                                  ) : null}
+                                </div>
+                                <div className="m2-tabular mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--m2-ink-3)]">
+                                  <span>{langLabel}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="uppercase">.{sub.ext}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{sourceLabel}</span>
+                                  {sizeText ? (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>{sizeText}</span>
+                                    </>
+                                  ) : null}
+                                </div>
                               </div>
-                              <div className="m2-tabular mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--m2-ink-3)]">
-                                <span>{langLabel}</span>
-                                <span aria-hidden="true">·</span>
-                                <span className="uppercase">.{sub.ext}</span>
-                                <span aria-hidden="true">·</span>
-                                <span>{sourceLabel}</span>
-                                {sizeText ? (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span>{sizeText}</span>
-                                  </>
+
+                              <div className="flex shrink-0 items-center gap-1">
+                                {!sub.isDefault ? (
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-7 px-2.5 text-[11px]"
+                                    disabled={subMutating}
+                                    title={
+                                      sub.ext === "sup"
+                                        ? "图形字幕仅桌面与外部播放器支持，点击设为默认"
+                                        : isPlayingScope
+                                          ? "切换为当前播放字幕并设为默认"
+                                          : "设为默认字幕"
+                                    }
+                                    onClick={() => void handleSetDefaultSubtitle(sub)}
+                                  >
+                                    {subSettingDefaultId === sub.id
+                                      ? "保存中…"
+                                      : isPlayingScope && sub.ext !== "sup"
+                                        ? "切换"
+                                        : "设默认"}
+                                  </Button>
                                 ) : null}
-                              </div>
-                            </div>
 
-                            <div className="flex shrink-0 items-center gap-1">
-                              {!sub.isDefault ? (
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  className="h-7 px-2.5 text-[11px]"
-                                  disabled={subMutating}
-                                  title={
-                                    sub.ext === "sup"
-                                      ? "图形字幕仅桌面与外部播放器支持，点击设为默认"
-                                      : isPlayingScope
-                                        ? "切换为当前播放字幕并设为默认"
-                                        : "设为默认字幕"
-                                  }
-                                  onClick={() => void handleSetDefaultSubtitle(sub)}
-                                >
-                                  {subSettingDefaultId === sub.id
-                                    ? "保存中…"
-                                    : isPlayingScope && sub.ext !== "sup"
-                                      ? "切换"
-                                      : "设默认"}
-                                </Button>
-                              ) : null}
-
-                              {payload?.isDemo ? (
-                                <button
-                                  type="button"
-                                  aria-label={`下载字幕 ${fileName}`}
-                                  title="下载字幕"
-                                  onClick={() => showToast("演示站仅展示界面，自部署后可下载外挂字幕")}
-                                  className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-ghost-bg)] hover:text-[var(--m2-ink)]"
-                                >
-                                  <Download size={13} aria-hidden="true" />
-                                </button>
-                              ) : (
-                                <a
-                                  href={`/api/subtitles/${encodeURIComponent(sub.id)}`}
-                                  download={fileName}
-                                  aria-label={`下载字幕 ${fileName}`}
-                                  title="下载字幕"
-                                  className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-ghost-bg)] hover:text-[var(--m2-ink)]"
-                                >
-                                  <Download size={13} aria-hidden="true" />
-                                </a>
-                              )}
-
-                              {sub.deletable ? <button
-                                type="button"
-                                aria-label={`删除字幕 ${fileName}`}
-                                title="删除字幕"
-                                disabled={subMutating}
-                                onClick={() => void handleDeleteSubtitle(sub.id)}
-                                className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-danger-soft)] hover:text-[var(--m2-danger)] disabled:cursor-not-allowed disabled:opacity-45"
-                              >
-                                {subDeletingId === sub.id ? (
-                                  <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                                {payload?.isDemo ? (
+                                  <button
+                                    type="button"
+                                    aria-label={`下载字幕 ${fileName}`}
+                                    title="下载字幕"
+                                    onClick={() => showToast("演示站仅展示界面，自部署后可下载外挂字幕")}
+                                    className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-ghost-bg)] hover:text-[var(--m2-ink)]"
+                                  >
+                                    <Download size={13} aria-hidden="true" />
+                                  </button>
                                 ) : (
-                                  <Trash2 size={13} aria-hidden="true" />
+                                  <a
+                                    href={`/api/subtitles/${encodeURIComponent(sub.id)}`}
+                                    download={fileName}
+                                    aria-label={`下载字幕 ${fileName}`}
+                                    title="下载字幕"
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-ghost-bg)] hover:text-[var(--m2-ink)]"
+                                  >
+                                    <Download size={13} aria-hidden="true" />
+                                  </a>
                                 )}
-                              </button> : <span className="rounded bg-[var(--m2-paper-2)] px-1.5 py-1 text-[10px] text-[var(--m2-ink-3)]">网盘</span>}
+
+                                {sub.deletable ? <button
+                                  type="button"
+                                  aria-label={`删除字幕 ${fileName}`}
+                                  title="删除字幕"
+                                  disabled={subMutating}
+                                  onClick={() => void handleDeleteSubtitle(sub.id)}
+                                  className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-danger-soft)] hover:text-[var(--m2-danger)] disabled:cursor-not-allowed disabled:opacity-45"
+                                >
+                                  {subDeletingId === sub.id ? (
+                                    <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                                  ) : (
+                                    <Trash2 size={13} aria-hidden="true" />
+                                  )}
+                                </button> : <span className="rounded bg-[var(--m2-paper-2)] px-1.5 py-1 text-[10px] text-[var(--m2-ink-3)]">网盘</span>}
+                              </div>
                             </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <p className="mt-3 mb-0 text-xs text-[var(--m2-ink-3)]">
-                      {view.kind === "tv" && currentSeasonObj && subScopeFilter === "season" && hasOtherSeasonSubtitles
-                        ? `第 ${currentSeasonObj.seasonNumber} 季暂无外挂字幕（其他季共有 ${effectiveSubtitles.length} 份，可切换到「全部」查看）。`
-                        : "暂无外挂字幕。可上传本地 .srt / .ass / .vtt / .sup / .zip，或在上方直接在线搜字幕挂载。"}
-                    </p>
-                  )}
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="m-0 px-3.5 py-3 text-xs text-[var(--m2-ink-3)]">
+                        {view.kind === "tv" && currentSeasonObj && subScopeFilter === "season" && hasOtherSeasonSubtitles
+                          ? `第 ${currentSeasonObj.seasonNumber} 季暂无外挂字幕（其他季共有 ${effectiveSubtitles.length} 份，可切换到「全部」查看）。`
+                          : "暂无外挂字幕。可上传本地 .srt / .ass / .vtt / .sup / .zip，或在上方直接在线搜字幕挂载。"}
+                      </p>
+                    )}
+                  </div>
 
                   {hiddenSubtitlesCount > 0 ? (
                     <div className="mt-2.5 flex justify-center">
@@ -2149,7 +2151,7 @@ export function MediaDetailSheet({ storageId }: { storageId?: string | undefined
               {isTracked ? (
                 <div className="mt-6 border-t border-[var(--m2-rule-subtle)] pt-4">
                   {untrackConfirming ? (
-                    <div className="m2-card-subtle space-y-3 border-[var(--m2-danger)]/40">
+                    <div className="space-y-3 rounded-[14px] bg-[var(--m2-danger-soft)]/55 p-4">
                       <div>
                         <p className="m-0 text-[13px] font-semibold text-[var(--m2-ink)]">
                           确认从片库取消追踪《{view.title}》？

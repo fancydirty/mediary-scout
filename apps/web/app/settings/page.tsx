@@ -9,7 +9,6 @@ import { connection } from "next/server";
 import { headers } from "next/headers";
 import { Suspense } from "react";
 import {
-  ArrowRight,
   Bell,
   Bot,
   Cable,
@@ -26,7 +25,7 @@ import {
 } from "lucide-react";
 import { AccountIdentityLoader } from "../../components/account-identity-loader";
 import { CinemaShell } from "../../components/cinema-shell";
-import { MuseChannelsSection } from "../../components/settings/muse-channels-section";
+import { CompanionChannelsSection } from "../../components/settings/companion-channels-section";
 import { AddDriveBrandTabs } from "../../components/add-drive-brand-tabs";
 import { TestConnectionButton } from "../../components/test-connection-button";
 import { UnbindStorageButton } from "../../components/unbind-storage-button";
@@ -71,7 +70,6 @@ import { AccessPasswordSection } from "../../components/settings/access-password
 import { MediaServerRefreshSection } from "../../components/settings/media-server-refresh-section";
 import { UpdateSection } from "../../components/settings/update-section";
 import { SettingsActionInbox } from "../../components/settings-action-inbox";
-import { SupportAuthorLink } from "../../components/support-author-link";
 import {
   loadSettingsAttentionSummary,
   markSettingsAttentionSeen,
@@ -192,7 +190,7 @@ export default function SettingsPage({
                     <Suspense fallback={<SectionSkeleton />}>
                       <LlmConfigSection />
                     </Suspense>
-                    <MuseChannelsSection />
+                    <CompanionChannelsSection />
                     <Suspense fallback={<SectionSkeleton />}>
                       <TmdbApiKeySection />
                     </Suspense>
@@ -209,8 +207,8 @@ export default function SettingsPage({
                     <Suspense fallback={<SectionSkeleton />}>
                       <DailySweepSection />
                     </Suspense>
-                    <Suspense fallback={<SectionSkeleton />}>
-                      <MusePreferenceBridgeSection searchParams={searchParams} />
+                    <Suspense fallback={null}>
+                      <CuePreferenceBridgeSection searchParams={searchParams} />
                     </Suspense>
                     <Suspense fallback={<SectionSkeleton />}>
                       <PushNotificationSection />
@@ -225,9 +223,6 @@ export default function SettingsPage({
                 }
               />
             </Suspense>
-            <footer className="mt-12 flex justify-center border-t border-[var(--m2-rule-subtle)] pt-6">
-              <SupportAuthorLink />
-            </footer>
           </>
         )}
       </div>
@@ -801,9 +796,9 @@ async function Pan115Section() {
       </div>
 
       {drives.length === 0 ? (
-        <div className="m2-card-subtle mb-5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+        <p className="mt-0 mb-5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
           还没有连接任何网盘，选择下方品牌完成连接后即可开始获取资源。
-        </div>
+        </p>
       ) : (
         <div className="m2-drive-grid">
           {drives.map((drive) => {
@@ -944,8 +939,8 @@ async function Pan115Section() {
         <AddDriveBrandTabs defaultBrand={drives.length > 0 ? null : "pan115"} />
       </div>
 
-      <p className="mt-5 mb-0 flex items-start gap-2 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--m2-ink-3)]">
-        <TriangleAlert size={14} aria-hidden className="mt-0.5 shrink-0 text-[var(--m2-warn)]" />
+      <p className="mt-5 mb-0 flex items-center gap-2 border-t border-[var(--m2-rule-subtle)] pt-4 text-xs leading-relaxed text-[var(--m2-ink-3)]">
+        <TriangleAlert size={14} aria-hidden className="shrink-0 text-[var(--m2-warn)]" />
         <span>同一网盘账号勿在多个实例同时绑定，易触发风控。</span>
       </p>
     </section>
@@ -997,7 +992,7 @@ async function DailySweepSection() {
   );
 }
 
-async function MusePreferenceBridgeSection({
+async function CuePreferenceBridgeSection({
   searchParams,
 }: {
   searchParams: Promise<{ w?: string }>;
@@ -1005,28 +1000,20 @@ async function MusePreferenceBridgeSection({
   await connection();
   const { w } = await searchParams;
   const trimmedW = w?.trim();
-  const museHref = trimmedW ? `/muse?w=${encodeURIComponent(trimmedW)}` : "/muse";
+  const cueHref = trimmedW ? `/cue?w=${encodeURIComponent(trimmedW)}` : "/cue";
   return (
-    <section className="m2-card m2-form-col">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0 flex-1">
-          <h2 className="m2-card-title">
-            <Sparkles size={17} aria-hidden className="shrink-0 text-[var(--m2-accent-text)]" />
-            <span>观影口味、画质选源与主动提醒边界</span>
-          </h2>
-          <p className="m2-card-note">
-            画质与语言字幕选源偏好、多网盘分工及主动打扰边界已交由「影伴」统一接管。直接和影伴说一句（如「以后优先 4K」「日漫用 1080p」「夜间 0 点后别打扰我」）即可即时生效并长期记住。
-          </p>
-        </div>
-        <Link
-          href={museHref}
-          className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 self-start rounded-full border border-[var(--m2-accent-ring)] bg-[var(--m2-accent-soft)] px-4 text-xs font-semibold text-[var(--m2-accent-text)] no-underline transition hover:border-[var(--m2-accent)] sm:self-center"
-        >
-          <span>去影伴调整偏好与边界</span>
-          <ArrowRight size={13} aria-hidden />
-        </Link>
-      </div>
-    </section>
+    <div className="m2-form-col flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-[14px] bg-[var(--m2-paper-1)] px-4 py-3 text-[13px] text-[var(--m2-ink-2)]">
+      <span className="inline-flex items-center gap-2">
+        <Sparkles size={14} aria-hidden className="shrink-0 text-[var(--m2-accent-text)]" />
+        <span>选源、画质与字幕偏好已交由影伴管理</span>
+      </span>
+      <Link
+        href={cueHref}
+        className="shrink-0 text-xs font-medium text-[var(--m2-accent-text)] no-underline transition-opacity hover:underline"
+      >
+        去影伴调整 →
+      </Link>
+    </div>
   );
 }
 

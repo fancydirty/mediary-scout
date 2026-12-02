@@ -70,7 +70,6 @@ export function CinemaLibraryClient({
     return (
       <div className="m2-container">
         <section className="flex min-h-[460px] flex-col items-start justify-center rounded-[24px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-8 py-14 sm:px-14">
-          <p className="mb-3 text-xs font-medium text-[var(--m2-accent-text)]">私人影院已就绪</p>
           <h1 className="m2-display mb-3 max-w-[18ch] text-3xl font-semibold tracking-[-0.025em] text-[var(--m2-ink)] sm:text-5xl">
             开始收藏你的第一部影片
           </h1>
@@ -83,7 +82,7 @@ export function CinemaLibraryClient({
               搜片直接获取
             </Button>
             <Button variant="secondary" asChild>
-              <Link href="/muse">
+              <Link href="/cue">
                 <Sparkles size={15} aria-hidden="true" />
                 打开影伴挑片
               </Link>
@@ -187,7 +186,7 @@ export function CinemaLibraryClient({
                   className="max-sm:h-10 max-sm:px-4"
                   onClick={() =>
                     router.push(
-                      `/muse?ask=${encodeURIComponent(`帮我找和《${activeHero.title}》风格相近的高分影视，先看看片库有没有`)}`,
+                      `/cue?ask=${encodeURIComponent(`帮我找和《${activeHero.title}》风格相近的高分影视，先看看片库有没有`)}`,
                     )
                   }
                 >
@@ -256,6 +255,8 @@ export function CinemaLibraryClient({
                         <img
                           src={poster}
                           alt={item.title}
+                          loading="lazy"
+                          decoding="async"
                           className="h-full w-full object-cover opacity-75"
                         />
                       ) : (
@@ -308,7 +309,7 @@ export function CinemaLibraryClient({
             <div className="mb-5 flex items-center justify-between gap-4">
               <h2 className="m-0 text-xl font-semibold tracking-[-0.015em] text-[var(--m2-ink)]">继续观看</h2>
               <Button variant="ghost" size="sm" asChild>
-                <Link href="/spaces">去今晚片单</Link>
+                <Link href="/feed">去动态看看</Link>
               </Button>
             </div>
             <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
@@ -324,7 +325,7 @@ export function CinemaLibraryClient({
                     <div className="relative aspect-video w-full overflow-hidden rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] transition-[border-color] duration-150 hover:border-[var(--m2-rule-strong)]">
                       {still ? (
                         // eslint-disable-next-line @next/next/no-img-element
-                        <img src={still} alt={item.title} className="h-full w-full object-cover" />
+                        <img src={still} alt={item.title} loading="lazy" decoding="async" className="h-full w-full object-cover" />
                       ) : null}
                       <div className="m2-still-scrim" aria-hidden="true" />
                       <span
@@ -413,7 +414,7 @@ export function CinemaLibraryClient({
               搜片直接获取
             </Button>
             <Button variant="primary" asChild>
-              <Link href="/muse">打开影伴</Link>
+              <Link href="/cue">打开影伴</Link>
             </Button>
           </div>
         </section>
@@ -439,7 +440,13 @@ function PosterCard({ entry, onOpen }: { entry: CinemaPosterEntry; onOpen: () =>
       <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[12px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] transition-[border-color] duration-150 hover:border-[var(--m2-rule-strong)]">
         {posterSrc ? (
           // eslint-disable-next-line @next/next/no-img-element
-          <img src={posterSrc} alt={entry.title} className="h-full w-full object-cover" />
+          <img
+            src={posterSrc}
+            alt={entry.title}
+            loading="lazy"
+            decoding="async"
+            className="h-full w-full object-cover"
+          />
         ) : (
           <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-3 text-center text-[var(--m2-ink-3)]">
             <Film size={20} aria-hidden="true" />

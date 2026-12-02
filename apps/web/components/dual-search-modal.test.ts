@@ -23,7 +23,7 @@ vi.mock("./ui/dialog", () => ({
 import { DualSearchModal } from "./dual-search-modal";
 
 describe("DualSearchModal direct-search surface", () => {
-  it("shows the minimal empty-query hint without library, quick-jump, or Muse rows", () => {
+  it("shows the minimal empty-query hint and quiet keyboard legend without redundant instructional copy", () => {
     searchState = { ...searchState, searchOpen: true, searchInitialQuery: "" };
     const html = renderToStaticMarkup(createElement(DualSearchModal, {}));
     expect(html).toContain("输入电影、剧集或番剧名称");
@@ -31,6 +31,10 @@ describe("DualSearchModal direct-search surface", () => {
     expect(html).not.toContain("快捷跳转");
     expect(html).not.toContain("拿不定主意？交给影伴");
     expect(html).not.toContain("/muse");
+    expect(html).not.toContain("确定片名可直接一键获取，不经过对话");
+    expect(html).toContain("↑↓ 选择");
+    expect(html).toContain("Enter 获取");
+    expect(html).toContain("Esc 关闭");
     expect(html).toContain("scrollbar-width:none");
   });
 });

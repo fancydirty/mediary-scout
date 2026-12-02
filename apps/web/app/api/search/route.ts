@@ -4,19 +4,6 @@ import { getSearchView } from "../../../lib/search-page";
 import { getInProgressTitles, getLibraryWall } from "../../../lib/library-catalog";
 import { getCurrentAccountId, resolveGlobalWorkspace } from "../../../lib/workflow-runtime";
 
-export interface DualSearchLocalItem {
-  tmdbId: number;
-  title: string;
-  year: number;
-  type: "movie" | "tv" | "anime";
-  posterPath: string | null;
-  state: string;
-  airing: boolean;
-  seasonCount: number;
-  obtainedEpisodes: number;
-  totalAiredEpisodes: number;
-}
-
 export interface DualSearchExternalItem {
   id: string;
   tmdbId: number;
@@ -35,16 +22,14 @@ export interface DualSearchExternalItem {
 
 export interface DualSearchResponse {
   query: string;
-  local: DualSearchLocalItem[];
   external: DualSearchExternalItem[];
   interpretedQuery: string | null;
   providerError: string | null;
 }
 
 /**
- * Dual-mode search API backing the top-bar `⌘K` palette:
- * - Instant local library matches (even when `q` is empty: returns recent picks)
- * - Live TMDB external candidates with direct one-click acquire state (zero LLM chat required)
+ * Direct search API backing the top-bar `⌘K` palette:
+ * returns live TMDB candidates with one-click acquire / already-owned state.
  */
 export async function GET(request: NextRequest) {
   await connection();
@@ -56,47 +41,35 @@ export async function GET(request: NextRequest) {
 
   const q = (request.nextUrl.searchParams.get("q") ?? "").trim();
   const rawW = request.nextUrl.searchParams.get("w")?.trim() || undefined;
-  const workspace = await resolveGlobalWorkspace(rawW);
-  // If an explicit `?w=` was requested but could not resolve to any connected drive
-  // (e.g. account has zero drives), do NOT widen to cross-drive scope; omit `?w` for unified scope.
-  const unresolvedExplicitDrive = Boolean(rawW) && workspace.connectedStorageId === null;
-  const storageId = workspace.connectedStorageId ?? undefined;
-
-  const [wall, inProgress] = unresolvedExplicitDrive
-    ? [[], []]
-    : await Promise.all([
-        getLibraryWall(storageId),
-        getInProgressTitles(storageId),
-      ]);
-
-  const lower = q.toLowerCase();
-  const localMatches = wall
-    .filter((entry) => !lower || entry.title.toLowerCase().includes(lower) || String(entry.year).includes(lower))
-    .slice(0, lower ? 6 : 4)
-    .map<DualSearchLocalItem>((entry) => ({
-      tmdbId: entry.tmdbId,
-      title: entry.title,
-      year: entry.year,
-      type: entry.type,
-      posterPath: entry.posterPath,
-      state: entry.state,
-      airing: entry.airing,
-      seasonCount: entry.seasonCount,
-      obtainedEpisodes: entry.obtainedEpisodes,
-      totalAiredEpisodes: entry.totalAiredEpisodes,
-    }));
-
-  if (!q || unresolvedExplicitDrive) {
+  if (!q) {
     return NextResponse.json<DualSearchResponse>({
       query: q,
-      local: localMatches,
       external: [],
       interpretedQuery: null,
       providerError: null,
     });
   }
 
-  const searchView = await getSearchView(q, storageId);
+  const workspace = await resolveGlobalWorkspace(rawW);
+  // If an explicit `?w=` was requested but could not resolve to any connected drive
+  // (e.g. account has zero drives), do NOT widen to cross-drive scope; omit `?w` for unified scope.
+  const unresolvedExplicitDrive = Boolean(rawW) && workspace.connectedStorageId === null;
+  if (unresolvedExplicitDrive) {
+    return NextResponse.json<DualSearchResponse>({
+      query: q,
+      external: [],
+      interpretedQuery: null,
+      providerError: null,
+    });
+  }
+
+  const storageId = workspace.connectedStorageId ?? undefined;
+  const [searchView, wall, inProgress] = await Promise.all([
+    getSearchView(q, storageId),
+    getLibraryWall(storageId),
+    getInProgressTitles(storageId),
+  ]);
+
   const inProgressKeys = new Set(
     inProgress.map((t) => `${t.type === "movie" ? "movie" : "tv"}:${t.tmdbId}`),
   );
@@ -129,7 +102,6 @@ export async function GET(request: NextRequest) {
 
   return NextResponse.json<DualSearchResponse>({
     query: q,
-    local: localMatches,
     external,
     interpretedQuery: searchView.state === "ready" ? searchView.interpretedQuery ?? null : null,
     providerError: searchView.state === "provider_error" ? searchView.providerError ?? "元数据服务暂时不可用" : null,

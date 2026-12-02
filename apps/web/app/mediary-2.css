@@ -234,6 +234,17 @@ body {
   outline: none;
 }
 
+.m2-shell form:has(.m2-no-outline:focus-visible),
+.m2-dialog form:has(.m2-no-outline:focus-visible),
+.m2-shell .m2-search-capsule:has(.m2-no-outline:focus-visible),
+.m2-dialog:not(:has(form .m2-no-outline:focus-visible)):has(.m2-no-outline:focus-visible) {
+  border-color: color-mix(in oklab, var(--m2-accent) 52%, var(--m2-rule));
+  box-shadow:
+    inset 0 0 0 1px color-mix(in oklab, var(--m2-accent) 42%, transparent),
+    0 0 0 3px color-mix(in oklab, var(--m2-accent) 22%, transparent),
+    var(--m2-shadow-subtle);
+}
+
 .m2-tabular {
   font-variant-numeric: tabular-nums;
 }
@@ -262,13 +273,15 @@ body {
   min-width: 0;
 }
 
-.m2-shell-muse {
+.m2-shell-muse,
+.m2-shell-cue {
   height: 100dvh;
   max-height: 100dvh;
   overflow: hidden;
 }
 
-.m2-shell-muse .m2-main {
+.m2-shell-muse .m2-main,
+.m2-shell-cue .m2-main {
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -882,7 +895,8 @@ body {
   .m2-mobile-bar {
     display: grid;
   }
-  .m2-shell-muse .m2-main {
+  .m2-shell-muse .m2-main,
+  .m2-shell-cue .m2-main {
     padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px));
   }
   .m2-footer {

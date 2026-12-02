@@ -83,7 +83,7 @@ export function ActivityFeed({ storageId }: { storageId?: string | undefined }) 
   return (
     <div className="mx-auto flex w-full max-w-[860px] flex-col gap-5">
       <section className="m2-card">
-        <div className="mb-4 flex items-center justify-between gap-3">
+        <div className="mb-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             {activeCount > 0 ? <span className="m2-pulse" aria-hidden="true" /> : null}
             <h2 className="m2-card-title">正在处理</h2>
@@ -91,9 +91,11 @@ export function ActivityFeed({ storageId }: { storageId?: string | undefined }) 
           <span className="m2-badge m2-tabular">{activeCount} 项</span>
         </div>
         {activeCount === 0 ? (
-          <p className="m-0 py-3 text-[13px] text-[var(--m2-ink-3)]">当前没有正在处理的任务。</p>
+          <p className="m-0 border-t border-[var(--m2-rule-subtle)] pt-3.5 text-[13px] text-[var(--m2-ink-3)]">
+            当前没有正在处理的任务。
+          </p>
         ) : (
-          <div className="flex flex-col gap-3">
+          <div className="divide-y divide-[var(--m2-rule-subtle)] border-t border-[var(--m2-rule-subtle)]">
             {demoActive.map((item) => (
               <DemoRunningRow item={item} key={item.id} />
             ))}
@@ -106,9 +108,9 @@ export function ActivityFeed({ storageId }: { storageId?: string | undefined }) 
 
       <CollapsibleSection title="排队中" count={queued.length} defaultOpen>
         {queued.length === 0 ? (
-          <p className="m-0 py-3 text-[13px] text-[var(--m2-ink-3)]">没有排队的任务。</p>
+          <p className="m-0 pt-0.5 text-[13px] text-[var(--m2-ink-3)]">没有排队的任务。</p>
         ) : (
-          <div className="flex flex-col gap-2.5">
+          <div className="divide-y divide-[var(--m2-rule-subtle)]">
             {queued.map((run) => (
               <QueuedRow run={run} key={run.runId} />
             ))}
@@ -118,10 +120,10 @@ export function ActivityFeed({ storageId }: { storageId?: string | undefined }) 
 
       <CollapsibleSection title="刚刚完成" count={allCompleted.length} note="仅本次浏览" defaultOpen>
         {allCompleted.length === 0 ? (
-          <p className="m-0 py-3 text-[13px] text-[var(--m2-ink-3)]">
+          <p className="m-0 pt-0.5 text-[13px] text-[var(--m2-ink-3)]">
             本次浏览还没有完成的任务，更早历史可在
             <Link
-              href={storageId ? `/notifications?w=${encodeURIComponent(storageId)}` : "/notifications"}
+              href={storageId ? `/feed?w=${encodeURIComponent(storageId)}` : "/feed"}
               className="mx-1 text-[var(--m2-accent-text)] hover:underline"
             >
               片源动态记录
@@ -129,7 +131,7 @@ export function ActivityFeed({ storageId }: { storageId?: string | undefined }) 
             查看。
           </p>
         ) : (
-          <div className="flex flex-col gap-2.5">
+          <div className="divide-y divide-[var(--m2-rule-subtle)]">
             {allCompleted.map((item) => (
               <CompletedRow item={item} key={item.workflowRunId} />
             ))}
@@ -154,7 +156,7 @@ function PosterThumb({
     return (
       // eslint-disable-next-line @next/next/no-img-element
       <img
-        className="h-[68px] w-[46px] shrink-0 rounded-lg border border-[var(--m2-rule-subtle)] object-cover"
+        className="h-[68px] w-[46px] shrink-0 rounded-lg bg-[var(--m2-paper-2)] object-cover"
         src={src}
         alt=""
         loading="lazy"
@@ -169,7 +171,7 @@ function PosterThumb({
         : "bg-[var(--m2-paper-3)] text-[var(--m2-ink-2)]";
   return (
     <span
-      className={`inline-flex h-[68px] w-[46px] shrink-0 items-center justify-center rounded-lg border border-[var(--m2-rule-subtle)] text-xs font-semibold ${fallbackTone}`}
+      className={`inline-flex h-[68px] w-[46px] shrink-0 items-center justify-center rounded-lg text-xs font-semibold ${fallbackTone}`}
     >
       {title.slice(0, 2)}
     </span>
@@ -190,14 +192,16 @@ function RunningRow({ run, storageId }: { run: ActivityActiveRun; storageId?: st
   const sub = seasonLabel(run);
   return (
     <Link
-      className="flex items-start gap-3.5 rounded-2xl border border-[var(--m2-accent-ring)] bg-[var(--m2-paper-2)] p-3.5 no-underline transition hover:border-[var(--m2-accent)] hover:bg-[var(--m2-paper-3)]/70"
+      className="group flex items-start gap-3.5 py-3.5 last:pb-0 no-underline transition-colors"
       href={showHref(run.tmdbId, "library", storageId, run.type)}
     >
       <PosterThumb posterPath={run.posterPath} title={run.title} tone="info" />
       <div className="flex min-w-0 flex-1 flex-col gap-2">
         <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
           <div className="flex min-w-0 flex-wrap items-baseline gap-2">
-            <strong className="truncate text-sm font-semibold text-[var(--m2-ink)]">{run.title}</strong>
+            <strong className="truncate text-sm font-semibold text-[var(--m2-ink)] transition-colors group-hover:text-[var(--m2-accent-text)]">
+              {run.title}
+            </strong>
             {sub ? <span className="text-xs text-[var(--m2-ink-2)]">{sub}</span> : null}
           </div>
           {headline ? (
@@ -242,7 +246,7 @@ type DemoActivityItem = ReturnType<typeof demoInProgressActivityItems>[number];
 function DemoRunningRow({ item }: { item: DemoActivityItem }) {
   const percent = Math.max(3, Math.min(100, item.progress));
   return (
-    <div className="flex items-start gap-3.5 rounded-2xl border border-[var(--m2-accent-ring)] bg-[var(--m2-paper-2)] p-3.5">
+    <div className="flex items-start gap-3.5 py-3.5 last:pb-0">
       <PosterThumb posterPath={item.posterPath} title={item.title} tone="info" />
       <div className="flex min-w-0 flex-1 flex-col gap-2">
         <div className="flex flex-wrap items-baseline gap-2">
@@ -272,7 +276,7 @@ function DemoRunningRow({ item }: { item: DemoActivityItem }) {
 function QueuedRow({ run }: { run: ActivityActiveRun }) {
   const sub = seasonLabel(run);
   return (
-    <div className="flex items-center gap-3.5 rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] p-3.5">
+    <div className="flex items-center gap-3.5 py-3.5 first:pt-0 last:pb-0">
       <PosterThumb posterPath={run.posterPath} title={run.title} tone="muted" />
       <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2.5">
         <div className="min-w-0 flex-1">
@@ -317,7 +321,7 @@ function CompletedRow({ item }: { item: ActivityCompletedItem }) {
     item.status === "complete" || item.status === "acquired" || item.status === "airing" || item.status === "replaced";
   const failed = item.status === "failed";
   return (
-    <div className="flex items-center gap-3.5 rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] p-3.5">
+    <div className="flex items-center gap-3.5 py-3.5 first:pt-0 last:pb-0">
       <PosterThumb posterPath={item.posterPath} title={item.title} tone={ok ? "success" : "warn"} />
       <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2.5">
         <div className="min-w-0 flex-1">
@@ -499,7 +503,7 @@ function CollapsibleSection({
         </span>
         <span className="m2-badge m2-tabular shrink-0">{count} 项</span>
       </button>
-      {open ? <div className="mt-4">{children}</div> : null}
+      {open ? <div className="mt-3.5 border-t border-[var(--m2-rule-subtle)] pt-3">{children}</div> : null}
     </section>
   );
 }

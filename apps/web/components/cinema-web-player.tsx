@@ -1120,7 +1120,7 @@ export function CinemaWebPlayer({
                   sendProgress("close", { keepalive: true, force: true, notifyUi: true });
                   onClose();
                 }}
-                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-black/50 text-white/80 hover:bg-black/80 hover:text-white"
+                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-black/50 text-white/80 hover:bg-black/80 hover:text-white"
               >
                 <X size={14} />
               </button>
@@ -1182,24 +1182,24 @@ export function CinemaWebPlayer({
               controlsVisible ? "opacity-100" : "pointer-events-none opacity-0"
             }`}
           >
-            {/* Accessible Time Slider — explicitly bound to @videojs/react CSS variables! */}
-            <TimeSlider.Root className="group/slider relative mb-2.5 flex h-4 w-full cursor-pointer items-center">
+            {/* Accessible Time Slider — >=32px pointer/touch hit target around sleek 4px track */}
+            <TimeSlider.Root className="group/slider relative -mt-1.5 mb-1 flex h-8 w-full cursor-pointer touch-none items-center py-2">
               <TimeSlider.Track className="relative h-1 w-full rounded-full bg-white/25 transition-all group-hover/slider:h-1.5">
                 <TimeSlider.Buffer className="absolute inset-y-0 left-0 w-[var(--media-slider-buffer,0%)] rounded-full bg-white/35" />
                 <TimeSlider.Fill className="absolute inset-y-0 left-0 w-[var(--media-slider-fill,0%)] rounded-full bg-[var(--m2-accent)]" />
               </TimeSlider.Track>
-              <TimeSlider.Thumb className="absolute top-1/2 left-[var(--media-slider-fill,0%)] h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow transition-transform group-hover/slider:scale-125" />
+              <TimeSlider.Thumb className="absolute top-1/2 left-[var(--media-slider-fill,0%)] h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow transition-transform before:absolute before:-inset-2.5 before:content-[''] group-hover/slider:scale-125" />
             </TimeSlider.Root>
 
             <div className="flex items-center justify-between gap-3 text-white">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 <PlayButton
                   render={(btnProps, state) => (
                     <button
                       {...btnProps}
                       type="button"
                       aria-label={state.paused ? "播放" : "暂停"}
-                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-white hover:bg-white/15"
+                      className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-white hover:bg-white/15"
                     >
                       {state.paused ? <Play size={16} fill="currentColor" /> : <Pause size={16} fill="currentColor" />}
                     </button>
@@ -1213,21 +1213,21 @@ export function CinemaWebPlayer({
                         {...btnProps}
                         type="button"
                         aria-label={state.muted ? "取消静音" : "静音"}
-                        className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-white/90 hover:bg-white/15"
+                        className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-white/90 hover:bg-white/15"
                       >
                         {state.muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
                       </button>
                     )}
                   />
-                  <VolumeSlider.Root className="relative hidden h-4 w-16 cursor-pointer items-center sm:flex">
-                    <VolumeSlider.Track className="relative h-1 w-full rounded-full bg-white/25">
+                  <VolumeSlider.Root className="group/vol relative hidden h-8 w-16 cursor-pointer touch-none items-center py-2 sm:flex">
+                    <VolumeSlider.Track className="relative h-1 w-full rounded-full bg-white/25 transition-all group-hover/vol:h-1.5">
                       <VolumeSlider.Fill className="absolute inset-y-0 left-0 w-[var(--media-slider-fill,0%)] rounded-full bg-white" />
                     </VolumeSlider.Track>
-                    <VolumeSlider.Thumb className="absolute top-1/2 left-[var(--media-slider-fill,0%)] h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white" />
+                    <VolumeSlider.Thumb className="absolute top-1/2 left-[var(--media-slider-fill,0%)] h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white before:absolute before:-inset-3 before:content-['']" />
                   </VolumeSlider.Root>
                 </div>
 
-                <div className="m2-tabular flex items-center gap-1 text-xs text-white/85">
+                <div className="m2-tabular ml-0.5 flex items-center gap-1 text-xs text-white/85">
                   <Time.Value type="current" />
                   <span className="text-white/45">/</span>
                   <Time.Value type="duration" />
@@ -1244,7 +1244,7 @@ export function CinemaWebPlayer({
                     setPlaybackRate(next);
                     if (videoRef.current) videoRef.current.playbackRate = next;
                   }}
-                  className="m2-tabular h-7 cursor-pointer rounded-full px-2 text-xs text-white/85 hover:bg-white/15"
+                  className="m2-tabular inline-flex h-8 min-w-8 cursor-pointer items-center justify-center rounded-full px-2.5 text-xs text-white/85 hover:bg-white/15"
                   title="切换倍速"
                 >
                   {playbackRate}×
@@ -1256,7 +1256,7 @@ export function CinemaWebPlayer({
                     <button
                       type="button"
                       aria-label="字幕与偏移设置"
-                      className={`flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs transition-colors ${
+                      className={`inline-flex h-8 min-w-8 cursor-pointer items-center justify-center gap-1 rounded-full px-2.5 text-xs transition-colors ${
                         selectedSub
                           ? "bg-[var(--m2-accent)]/25 text-[var(--m2-accent)] hover:bg-[var(--m2-accent)]/35"
                           : "text-white/85 hover:bg-white/15"
@@ -1425,7 +1425,7 @@ export function CinemaWebPlayer({
                       {...btnProps}
                       type="button"
                       aria-label="画中画"
-                      className="hidden h-8 w-8 cursor-pointer items-center justify-center rounded-full text-white/85 hover:bg-white/15 sm:flex"
+                      className="hidden h-9 w-9 cursor-pointer items-center justify-center rounded-full text-white/85 hover:bg-white/15 sm:flex"
                     >
                       <PictureInPicture2 size={15} />
                     </button>
@@ -1438,7 +1438,7 @@ export function CinemaWebPlayer({
                       {...btnProps}
                       type="button"
                       aria-label={state.fullscreen ? "退出全屏" : "全屏"}
-                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-white/90 hover:bg-white/15"
+                      className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-white/90 hover:bg-white/15"
                     >
                       {state.fullscreen ? <Minimize size={15} /> : <Maximize size={15} />}
                     </button>
