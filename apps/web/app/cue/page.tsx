@@ -14,7 +14,7 @@ export default function CuePage({
   return (
     <Suspense
       fallback={
-        <CinemaShell active="muse">
+        <CinemaShell active="cue">
           <div className="mx-auto max-w-[840px] px-[var(--m2-page-gutter)] py-8" aria-busy="true" />
         </CinemaShell>
       }
@@ -39,7 +39,7 @@ async function CueSurface({
   const initialNowIso = new Date().toISOString();
   return (
     <CinemaShell
-      active="muse"
+      active="cue"
       storageId={storageId}
       libraryCount={lib.libraryCount}
       hasSpaceAttention={lib.hasSpaceAttention}

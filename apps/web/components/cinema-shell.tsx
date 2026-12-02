@@ -7,9 +7,10 @@ import { CinemaOverlayProvider, useCinemaOverlay } from "./cinema-overlay-contex
 import { ActivityIsland } from "./activity-island";
 import { DualSearchModal } from "./dual-search-modal";
 import { MediaDetailSheet } from "./media-detail-sheet";
+import { SupportAuthorLink } from "./support-author-link";
 import { ThemeSwitcher } from "./theme-switcher";
 
-export type CinemaNavTab = "library" | "muse" | "spaces" | "settings" | "none";
+export type CinemaNavTab = "library" | "feed" | "cue" | "settings" | "none";
 
 export function CinemaShell({
   active,
@@ -70,19 +71,19 @@ function CinemaShellInner({
 
   const wQuery = storageId ? `?w=${encodeURIComponent(storageId)}` : "";
   const libraryHref = "/";
-  const museHref = `/muse${wQuery}`;
-  const spacesHref = `/spaces${wQuery}`;
+  const feedHref = `/feed${wQuery}`;
+  const cueHref = `/cue${wQuery}`;
   const settingsHref = `/settings${wQuery}`;
 
   const navItems: Array<{ id: CinemaNavTab; label: string; href: string; dot?: boolean }> = [
     { id: "library", label: "片库", href: libraryHref },
-    { id: "muse", label: "影伴", href: museHref },
-    { id: "spaces", label: "空间", href: spacesHref, dot: hasSpaceAttention },
+    { id: "feed", label: "动态", href: feedHref },
+    { id: "cue", label: "影伴", href: cueHref, dot: hasSpaceAttention },
     { id: "settings", label: "设置", href: settingsHref },
   ];
 
   return (
-    <div className={`m2-shell${active === "muse" ? " m2-shell-muse" : ""}`}>
+    <div className={`m2-shell${active === "cue" ? " m2-shell-cue" : ""}`}>
       <header className={`m2-topbar${scrolled ? " is-scrolled" : ""}`}>
         <div className="m2-topbar-inner">
           <Link href={libraryHref} className="m2-brand" aria-label="巡影首页">
@@ -129,7 +130,7 @@ function CinemaShellInner({
 
       <main className="m2-main">{children}</main>
 
-      {active !== "muse" ? (
+      {active !== "cue" ? (
         <footer className="m2-footer">
           <span>巡影 Mediary · 私人影院</span>
           <div className="m2-tabular flex flex-wrap items-center gap-3">
@@ -139,6 +140,8 @@ function CinemaShellInner({
                 <span aria-hidden="true">·</span>
               </>
             ) : null}
+            <SupportAuthorLink />
+            <span aria-hidden="true">·</span>
             <ThemeSwitcher />
           </div>
         </footer>
@@ -149,18 +152,18 @@ function CinemaShellInner({
           <Film size={18} aria-hidden="true" />
           片库
         </Link>
-        <Link href={museHref} className={`m2-mobile-tab${active === "muse" ? " is-active" : ""}`}>
-          <MessageCircle size={18} aria-hidden="true" />
-          影伴
+        <Link href={feedHref} className={`m2-mobile-tab${active === "feed" ? " is-active" : ""}`}>
+          <LayoutGrid size={18} aria-hidden="true" />
+          动态
         </Link>
-        <Link href={spacesHref} className={`m2-mobile-tab${active === "spaces" ? " is-active" : ""}`}>
+        <Link href={cueHref} className={`m2-mobile-tab${active === "cue" ? " is-active" : ""}`}>
           <span className="relative inline-flex">
-            <LayoutGrid size={18} aria-hidden="true" />
+            <MessageCircle size={18} aria-hidden="true" />
             {hasSpaceAttention ? (
               <span className="m2-nav-dot absolute -top-0.5 -right-1.5" aria-hidden="true" />
             ) : null}
           </span>
-          空间
+          影伴
         </Link>
         <Link href={settingsHref} className={`m2-mobile-tab${active === "settings" ? " is-active" : ""}`}>
           <Settings size={18} aria-hidden="true" />

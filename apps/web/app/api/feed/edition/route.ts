@@ -1,0 +1,152 @@
+import { connection, NextResponse, type NextRequest } from "next/server";
+import { z } from "zod";
+import { getCinemaLibraryData } from "../../../../lib/cinema-library";
+import { isDemoMode } from "../../../../lib/demo-mode";
+import {
+  loadOrGenerateCueEdition,
+  recordCueEditionFeedback,
+  resolveEditionLiveStatus,
+} from "../../../../lib/feed/edition";
+import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
+import {
+  ensureDemoSeeded,
+  getActiveWorkspaceScope,
+  getCurrentAccountId,
+  getWorkflowRepository,
+} from "../../../../lib/workflow-runtime";
+
+const EditionPostRequestSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("refresh"),
+    storageId: z.string().trim().max(120).optional(),
+  }),
+  z.object({
+    action: z.literal("feedback"),
+    tmdbId: z.number().int().positive(),
+    mediaType: z.enum(["movie", "tv", "anime"]),
+    title: z.string().trim().min(1).max(160),
+    sentiment: z.enum(["like", "dislike"]),
+  }),
+]);
+
+function mediaNamespaceKey(mediaType: string, tmdbId: number): string {
+  return `${mediaType === "movie" ? "movie" : "tv"}:${tmdbId}`;
+}
+
+export async function GET(request: NextRequest) {
+  await connection();
+  const demo = isDemoMode();
+  const repo = getWorkflowRepository();
+  await ensureDemoSeeded(repo);
+  const accountId = await getCurrentAccountId();
+
+  if (!demo && (!accountId || accountId === "acct_unauthenticated")) {
+    return NextResponse.json({ ok: false, error: "请先登录" }, { status: 401 });
+  }
+
+  const storageId = request.nextUrl.searchParams.get("w")?.trim() || undefined;
+  const scope = await getActiveWorkspaceScope(storageId);
+  const [lib, activeRuns] = await Promise.all([
+    getCinemaLibraryData(storageId),
+    accountId && accountId !== "acct_unauthenticated"
+      ? repo.listActiveWorkflowRuns(scope).catch(() => [])
+      : Promise.resolve([]),
+  ]);
+
+  const activeRunKeys = new Set<string>();
+  for (const r of activeRuns) {
+    activeRunKeys.add(mediaNamespaceKey(r.title.type, r.title.tmdbId));
+  }
+  for (const ip of lib.inProgress) {
+    activeRunKeys.add(mediaNamespaceKey(ip.type, ip.tmdbId));
+  }
+
+  const stored = await loadOrGenerateCueEdition({
+    repo,
+    accountId,
+    trackedStates: lib.rawTrackedStates,
+    progressRows: lib.rawProgressRows,
+    libraryEntries: lib.posterEntries,
+    notifications: lib.rawNotifications,
+    forceRefresh: false,
+  });
+
+  const edition = resolveEditionLiveStatus(stored, lib.posterEntries, activeRunKeys);
+  return NextResponse.json(
+    { ok: true, edition },
+    { headers: { "Cache-Control": "no-store" } },
+  );
+}
+
+export async function POST(request: NextRequest) {
+  await connection();
+  if (!isSameOriginMutation(request)) {
+    return NextResponse.json({ ok: false, error: "跨站写入请求已被拦截" }, { status: 403 });
+  }
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("application/json")) {
+    return NextResponse.json({ ok: false, error: "请求必须使用 JSON 格式" }, { status: 415 });
+  }
+  if (isDemoMode()) {
+    return NextResponse.json({ ok: false, error: "演示站只读" }, { status: 403 });
+  }
+
+  const accountId = await getCurrentAccountId();
+  if (!accountId || accountId === "acct_unauthenticated") {
+    return NextResponse.json({ ok: false, error: "请先登录" }, { status: 401 });
+  }
+
+  const rawBody = await request.json().catch(() => null);
+  const parsed = EditionPostRequestSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return NextResponse.json({ ok: false, error: "请求参数校验未通过" }, { status: 400 });
+  }
+
+  const repo = getWorkflowRepository();
+
+  if (parsed.data.action === "feedback") {
+    const feedback = await recordCueEditionFeedback({
+      repo,
+      accountId,
+      tmdbId: parsed.data.tmdbId,
+      mediaType: parsed.data.mediaType,
+      title: parsed.data.title,
+      sentiment: parsed.data.sentiment,
+    });
+    return NextResponse.json(
+      { ok: true, ...feedback },
+      { headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  const storageId = parsed.data.storageId;
+  const scope = await getActiveWorkspaceScope(storageId);
+  const [lib, activeRuns] = await Promise.all([
+    getCinemaLibraryData(storageId),
+    repo.listActiveWorkflowRuns(scope).catch(() => []),
+  ]);
+
+  const activeRunKeys = new Set<string>();
+  for (const r of activeRuns) {
+    activeRunKeys.add(mediaNamespaceKey(r.title.type, r.title.tmdbId));
+  }
+  for (const ip of lib.inProgress) {
+    activeRunKeys.add(mediaNamespaceKey(ip.type, ip.tmdbId));
+  }
+
+  const refreshed = await loadOrGenerateCueEdition({
+    repo,
+    accountId,
+    trackedStates: lib.rawTrackedStates,
+    progressRows: lib.rawProgressRows,
+    libraryEntries: lib.posterEntries,
+    notifications: lib.rawNotifications,
+    forceRefresh: true,
+  });
+
+  const edition = resolveEditionLiveStatus(refreshed, lib.posterEntries, activeRunKeys);
+  return NextResponse.json(
+    { ok: true, edition },
+    { headers: { "Cache-Control": "no-store" } },
+  );
+}

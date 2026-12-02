@@ -50,10 +50,10 @@ export interface CinemaPosterEntry extends LibraryWallEntry {
 export const SPACE_ATTENTION_WINDOW_DAYS = 7;
 
 /**
- * Restrained attention-dot rule for `空间 → 片源巡检`:
+ * Restrained attention-dot rule for `影伴 → 待确认` (`/cue`):
  * ONLY flag genuine human-actionable incidents within the last 7 days
  * (`transfer_failed` / `foreign_work_detected`). Routine `no_coverage` / `partial`
- * patrol outcomes stay visible inside the panel without permanently lighting up top-nav dots.
+ * patrol outcomes stay visible inside `/feed` without permanently lighting up top-nav dots.
  */
 export function isSpaceAttentionNotice(
   notice: { kind: string; createdAt?: string | undefined },
@@ -72,7 +72,7 @@ export function isSpaceAttentionNotice(
 }
 
 /**
- * Single source of truth for top-nav & Spaces `片源巡检` attention dot across `/`, `/muse`, `/spaces`.
+ * Single source of truth for top-nav `影伴` (`/cue`) attention dot across `/`, `/feed`, `/cue`, `/settings`.
  * Lights up ONLY when at least one connected drive is frozen/offline OR there is a 7-day
  * `transfer_failed` / `foreign_work_detected` notice needing human attention.
  */
@@ -97,7 +97,7 @@ export interface CinemaLibraryData {
   inProgress: InProgressTitle[];
   libraryCount: number;
   hasSpaceAttention: boolean;
-  /** Shared raw account snapshots so `/spaces` reuses one DB query pass without duplicating reads. */
+  /** Shared raw account snapshots so `/feed` and `/cue` reuse one DB query pass without duplicating reads. */
   rawProgressRows: PlaybackProgress[];
   rawStorages: Awaited<ReturnType<ReturnType<typeof getWorkflowRepository>["listConnectedStorages"]>>;
   rawNotifications: Awaited<ReturnType<ReturnType<typeof getWorkflowRepository>["listNotifications"]>>;
@@ -126,7 +126,7 @@ function calcPercent(row: PlaybackProgress): number {
 /**
  * Assemble all live data for the Mediary 2.0 Cinema Library (`/`) from the real
  * repository: tracked titles, backdrops/overviews, playback progress, active runs,
- * and whether `空间 → 片源巡检` has pending attention items.
+ * and whether `影伴 → 待确认` has pending attention items.
  */
 function mediaKey(type: string, tmdbId: number): string {
   return `${type === "movie" ? "movie" : "tv"}:${tmdbId}`;
@@ -488,8 +488,8 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
 
 /**
  * Lightweight attention probe shared by secondary pages (`/settings`, `/activity`,
- * `/notifications`, `/foreign-work`) so the top-nav Space dot never disappears
- * when navigating away from `/` or `/spaces`.
+ * `/foreign-work`) so the top-nav `影伴` dot never disappears when navigating away
+ * from `/` or `/feed`.
  */
 export async function getHasSpaceAttention(storageId?: string): Promise<boolean> {
   const accountId = await getCurrentAccountId();

@@ -132,6 +132,27 @@ describe("drainQueueOnce — the in-process queue drainer (one tick)", () => {
     expect(runScheduled).not.toHaveBeenCalled();
     expect(autoUpdate).toHaveBeenCalledTimes(1);
   });
+
+  it("runs refreshCueEdition after the daily sweep and survives its failure without blocking", async () => {
+    const calls: string[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const drained = await drainQueueOnce({
+        runNext: async () => ({ status: "idle" }),
+        runScheduled: async () => void calls.push("sweep"),
+        autoUpdate: async () => void calls.push("auto"),
+        refreshCueEdition: async () => {
+          calls.push("edition");
+          throw new Error("edition boom");
+        },
+      });
+      expect(drained).toBe(0);
+      expect(calls).toEqual(["sweep", "auto", "edition"]);
+      expect(error).toHaveBeenCalledWith(expect.stringContaining("cue edition refresh failed: edition boom"));
+    } finally {
+      error.mockRestore();
+    }
+  });
 });
 
 describe("startBackgroundWorker — the in-process worker loop (auto-drive)", () => {
@@ -284,6 +305,7 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
   // 已删除——这里锁死它不复活。
   afterEach(() => {
     vi.doUnmock("./workflow-runtime");
+    vi.doUnmock("./feed/edition");
     vi.resetModules();
   });
 
@@ -362,6 +384,31 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
     } finally {
       delete process.env.MEDIA_TRACK_PATROL_IGNORE_TIME_GATE;
     }
+  });
+
+  it("refreshCueEdition → regenerateCueEditionIfDirty across active accounts", async () => {
+    const editionSpy = vi.fn(async () => undefined);
+    const fakeRepo = {
+      listAccounts: vi.fn(async () => [{ id: "acct_default" }]),
+    };
+    vi.resetModules();
+    vi.doMock("./workflow-runtime", () => ({
+      runNextQueuedWorkflow: vi.fn(async () => ({ status: "idle" })),
+      runScheduledType3: vi.fn(async () => ({ outcomes: [] })),
+      runAutoUpdateIfDue: vi.fn(async () => undefined),
+      runTmdbEnrichmentWarmIfDue: vi.fn(async () => undefined),
+      recoverOrphanedRuns: vi.fn(async () => 0),
+      workerHasConfiguredDrive: vi.fn(async () => true),
+      getWorkerConcurrency: vi.fn(async () => 1),
+      getWorkflowRepository: () => fakeRepo,
+    }));
+    vi.doMock("./feed/edition", () => ({
+      regenerateCueEditionIfDirty: editionSpy,
+    }));
+    const { defaultRuntime } = await import("./background-worker");
+    const runtime = await defaultRuntime();
+    await runtime.refreshCueEdition?.();
+    expect(editionSpy).toHaveBeenCalledWith(fakeRepo, "acct_default");
   });
 });
 

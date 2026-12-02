@@ -33,6 +33,8 @@ export interface DrainDeps {
   autoUpdate?: (() => Promise<void>) | undefined;
   /** Progressive Virtual Emby TMDB enrichment cache warmer — self-throttled, non-blocking. */
   warmEnrichment?: (() => Promise<void>) | undefined;
+  /** Proactive `/feed` Cue edition cache refresher — runs after sweep when state fingerprint is dirty. */
+  refreshCueEdition?: (() => Promise<void>) | undefined;
   /** How many queued runs may go at once (the 同时处理 setting, shared with the patrol).
    *  Absent ⇒ 1: one after another. */
   concurrency?: (() => Promise<number>) | undefined;
@@ -64,6 +66,17 @@ async function runWarmEnrichment(deps: DrainDeps): Promise<void> {
   }
 }
 
+async function runCueEditionRefresh(deps: DrainDeps): Promise<void> {
+  if (!deps.refreshCueEdition) return;
+  try {
+    await deps.refreshCueEdition();
+  } catch (error) {
+    console.error(
+      `[background-worker] cue edition refresh failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 /**
  * One drain tick: claim+run queued workflows (several at once on different drives,
  * see drainQueue) until nothing is going and nothing more can start (or the safety
@@ -89,6 +102,7 @@ export async function drainQueueOnce(deps: DrainDeps): Promise<number> {
     );
   }
   await checkAutoUpdate(deps);
+  await runCueEditionRefresh(deps);
   // Fire-and-forget: TMDB enrichment warming is self-throttled and guarded against overlap,
   // and must never delay queued acquisitions or daily patrols if TMDB is slow.
   void runWarmEnrichment(deps);
@@ -208,6 +222,8 @@ export interface WorkerRuntime {
   autoUpdate?: () => Promise<void>;
   /** Progressive Virtual Emby TMDB enrichment cache warmer (see DrainDeps). */
   warmEnrichment?: () => Promise<void>;
+  /** Proactive `/feed` Cue edition cache refresher (see DrainDeps). */
+  refreshCueEdition?: () => Promise<void>;
   /** How many queued runs may go at once (see DrainDeps). Optional so test runtimes can omit it. */
   concurrency?: () => Promise<number>;
 }
@@ -234,6 +250,25 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
     runScheduled: () => runScheduledType3(),
     autoUpdate: () => runAutoUpdateIfDue(),
     warmEnrichment: () => runTmdbEnrichmentWarmIfDue(),
+    refreshCueEdition: async () => {
+      const wf = (await import("./workflow-runtime")) as {
+        getWorkflowRepository?: () => import("@media-track/workflow").WorkflowRepository;
+      };
+      if (typeof wf.getWorkflowRepository !== "function") return;
+      const { regenerateCueEditionIfDirty } = await import("./feed/edition");
+      const repo = wf.getWorkflowRepository();
+      const accounts =
+        typeof repo.listAccounts === "function"
+          ? await repo.listAccounts().catch(() => [])
+          : [];
+      const accountIds =
+        accounts.length > 0
+          ? [...new Set(["acct_default", ...accounts.map((a) => a.id)])]
+          : ["acct_default"];
+      for (const accountId of accountIds) {
+        await regenerateCueEditionIfDirty(repo, accountId);
+      }
+    },
     recover: () => recoverOrphanedRuns(),
     isDriveConfigured: () => workerHasConfiguredDrive(),
   };
@@ -284,6 +319,7 @@ export function startBackgroundWorker(options?: { pollMs?: number; runtime?: Wor
           isDriveConfigured: runtime.isDriveConfigured,
           autoUpdate: runtime.autoUpdate,
           warmEnrichment: runtime.warmEnrichment,
+          refreshCueEdition: runtime.refreshCueEdition,
           concurrency: runtime.concurrency,
           pollMs,
         });
