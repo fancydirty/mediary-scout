@@ -25,7 +25,6 @@ import {
   type MediaType,
   type MuseChannel,
   type MuseMessageRecord,
-  type MuseSpaceKind,
   type MuseSpaceRecord,
   type MuseThreadRecord,
   type NotificationEvent,
@@ -55,9 +54,16 @@ import {
   MUSE_THREAD_EPOCH_SETTING_KEY,
   MUSE_TOOL_CALL_SETTING_PREFIX,
   MUSE_VALID_SQL_PREDICATE,
+  buildMuseMessageSearchSnippet,
+  escapeSqlLike,
+  extractSearchableMuseMessageText,
   isPrunableMuseToolCallSetting,
+  matchesMuseSearchTokens,
+  normalizeMuseSpaceKind,
+  parseMuseSearchTokens,
   reservationRequiresTrackedSeason,
   titleBlockFilter,
+  type MuseMessageSearchHit,
   type PersistedWorkflowRunSnapshot,
   type PersistWorkflowRunSnapshotInput,
   type QueuedRunDriveFilter,
@@ -2575,6 +2581,62 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return out;
   }
 
+  async searchMuseMessages(
+    accountId: string,
+    query: string,
+    options?: { excludeMessageIds?: readonly string[]; limit?: number },
+  ): Promise<MuseMessageSearchHit[]> {
+    if (!accountId || accountId === "acct_unauthenticated") return [];
+    const tokens = parseMuseSearchTokens(query);
+    if (tokens.length === 0) return [];
+    await this.ensureSchema();
+
+    const limit = Math.min(20, Math.max(1, Math.floor(options?.limit ?? 8)));
+    const excludeIds = (options?.excludeMessageIds ?? []).filter(Boolean).slice(0, 200);
+    const excludeSet = new Set(excludeIds);
+    const params: unknown[] = [accountId];
+    const whereClauses = [`account_id = $1`, MUSE_VALID_SQL_PREDICATE];
+
+    if (excludeIds.length > 0) {
+      params.push(excludeIds);
+      whereClauses.push(`NOT (id = ANY($${params.length}::text[]))`);
+    }
+    for (const tok of tokens) {
+      params.push(`%${escapeSqlLike(tok)}%`);
+      whereClauses.push(`parts_json ILIKE $${params.length} ESCAPE '\\'`);
+    }
+    const scanCap = Math.min(200, Math.max(48, limit * 8));
+    params.push(scanCap);
+
+    const result = await this.pool.query<{
+      id: string;
+      role: string;
+      parts_json: string;
+      created_at: string;
+    }>(
+      `SELECT id, role, parts_json, created_at FROM muse_messages ` +
+        `WHERE ${whereClauses.join(" AND ")} ` +
+        `ORDER BY created_at DESC, id DESC LIMIT $${params.length}`,
+      params,
+    );
+
+    const hits: MuseMessageSearchHit[] = [];
+    for (const row of result.rows) {
+      if (row.role !== "user" && row.role !== "assistant") continue;
+      if (excludeSet.has(row.id)) continue;
+      const text = extractSearchableMuseMessageText(String(row.parts_json));
+      if (!matchesMuseSearchTokens(text, tokens)) continue;
+      hits.push({
+        id: String(row.id),
+        role: row.role,
+        snippet: buildMuseMessageSearchSnippet(text, tokens, 240),
+        createdAt: String(row.created_at),
+      });
+      if (hits.length >= limit) break;
+    }
+    return hits;
+  }
+
   async deleteMuseMessage(accountId: string, messageId: string): Promise<void> {
     await this.ensureSchema();
     await this.pool.query("DELETE FROM muse_messages WHERE account_id = $1 AND id = $2", [
@@ -2756,9 +2818,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       accountId: String(row.account_id),
       slug: String(row.slug),
       title: String(row.title),
-      kind: (row.kind === "tonight" || row.kind === "schedule" || row.kind === "health"
-        ? row.kind
-        : "custom") as MuseSpaceKind,
+      kind: normalizeMuseSpaceKind(row.kind),
       specJson: String(row.spec_json),
       pinned: Boolean(row.pinned),
       status: row.status === "archived" ? "archived" : "active",

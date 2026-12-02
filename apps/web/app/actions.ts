@@ -326,6 +326,7 @@ export async function importForeignWorkAction(input: {
       movieTitle,
       year,
     });
+    revalidatePath("/feed");
     revalidatePath("/notifications");
     return {
       status: "imported",
@@ -632,7 +633,7 @@ export async function saveQualityPreferenceAction(
     const accountId = await requireAuthenticatedAccountId();
     const trimmed = quality.trim();
     const normalizedQuality = trimmed === "high" || trimmed === "medium" ? trimmed : "";
-    // Match `/api/muse/preferences` `qualityWatchMode` semantics: switching to 4K / 1080p / 不限
+    // Match `/api/cue/preferences` `qualityWatchMode` semantics: switching to 4K / 1080p / 不限
     // clears any custom `selection_preference` override so the chosen quality mode genuinely applies.
     if (repository.setAccountSettingsBatch) {
       await repository.setAccountSettingsBatch(accountId, [
@@ -672,6 +673,7 @@ export async function toggleAutoChaseAction(input: {
     );
     const accountId = await requireAuthenticatedAccountId();
     await setPausedAutoChase(accountId, tmdbId, !input.enabled);
+    revalidatePath("/feed");
     revalidatePath("/spaces");
     return { ok: true, paused: !input.enabled };
   } catch (error) {
@@ -856,14 +858,14 @@ export async function queueSpaceFillAction(input: {
 }): Promise<{ ok: boolean; status: string; message: string }> {
   assertNotDemo();
   const { getActiveWorkspaceScope, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
-  const { MuseActionInputSchema, executeMuseAction } = await import("../lib/muse/execute-action");
+  const { CueActionInputSchema, executeCueAction } = await import("../lib/cue/execute-action");
   const accountId = await requireAuthenticatedAccountId();
-  const parsed = MuseActionInputSchema.safeParse(input);
+  const parsed = CueActionInputSchema.safeParse(input);
   if (!parsed.success || (parsed.data.action !== "acquire_movie" && parsed.data.action !== "replace_source")) {
     return { ok: false, status: "invalid", message: "操作参数无效" };
   }
   const scope = await getActiveWorkspaceScope(parsed.data.storageId);
-  const res = await executeMuseAction({
+  const res = await executeCueAction({
     input: parsed.data,
     accountId,
     scope,

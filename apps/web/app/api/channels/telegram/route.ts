@@ -17,7 +17,7 @@ import {
   rejectTelegramPairingCode,
   removeTelegramAllowedUser,
   setTelegramStatus,
-} from "../../../../lib/muse/channel-store";
+} from "../../../../lib/cue/channel-store";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import { getCurrentAccountId, getWorkflowRepository } from "../../../../lib/workflow-runtime";
 

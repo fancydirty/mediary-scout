@@ -34,7 +34,7 @@ vi.mock("../../../../lib/llm-endpoint-guard", () => ({
   resolveSafeTelegramApiRoot: async () => ({ ok: true, apiRoot: undefined, fetchImpl: undefined }),
   sameLlmOrigin: () => true,
 }));
-vi.mock("../../../../lib/muse/channel-store", () => ({
+vi.mock("../../../../lib/cue/channel-store", () => ({
   CHANNEL_TG_ALLOW_FROM_KEY: "channel_tg_allow_from",
   CHANNEL_TG_API_ROOT_KEY: "channel_tg_api_root",
   CHANNEL_TG_BOT_TOKEN_KEY: "channel_tg_bot_token",

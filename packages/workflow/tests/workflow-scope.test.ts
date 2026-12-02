@@ -86,6 +86,8 @@ describe("workspaceSection", () => {
     expect(workspaceSection("/w/cs_x", "library")).toBe("library");
   });
   it("global pages map by pathname", () => {
+    expect(workspaceSection("/feed", null)).toBe("notifications");
+    expect(workspaceSection("/feed/sub", null)).toBe("notifications");
     expect(workspaceSection("/notifications", null)).toBe("notifications");
     expect(workspaceSection("/activity", null)).toBe("activity");
     expect(workspaceSection("/settings", null)).toBe("settings");
@@ -105,7 +107,8 @@ describe("switcherTabHref", () => {
     expect(switcherTabHref("search", primary, primary)).toBe("/?tab=search");
   });
   it("global sections keep the section, carry ?w (primary omits it)", () => {
-    expect(switcherTabHref("notifications", "cs_quark", primary)).toBe("/notifications?w=cs_quark");
+    expect(switcherTabHref("notifications", "cs_quark", primary)).toBe("/feed?w=cs_quark");
+    expect(switcherTabHref("notifications", primary, primary)).toBe("/feed");
     expect(switcherTabHref("activity", "cs_quark", primary)).toBe("/activity?w=cs_quark");
     expect(switcherTabHref("settings", primary, primary)).toBe("/settings");
   });

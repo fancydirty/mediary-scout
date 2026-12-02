@@ -58,6 +58,10 @@ const nextConfig: NextConfig = {
   async redirects() {
     return [
       { source: "/show/:tmdbId/:seasonNumber", destination: "/show/:tmdbId", permanent: false },
+      { source: "/muse", destination: "/cue", permanent: false },
+      { source: "/muse/:path*", destination: "/cue/:path*", permanent: false },
+      { source: "/spaces", destination: "/feed", permanent: false },
+      { source: "/notifications", destination: "/feed", permanent: false },
     ];
   },
 };

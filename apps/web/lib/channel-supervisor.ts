@@ -24,13 +24,13 @@ import {
   setTelegramStatus,
   setWeixinStatus,
   upsertTelegramPairingPendingCas,
-} from "./muse/channel-store";
+} from "./cue/channel-store";
 import {
   cancelChannelPendingForUser,
   formatChannelQueueSummary,
   handleChannelConfirmCallback,
-  runMuseChannelTurn,
-} from "./muse/run-channel-turn";
+  runCueChannelTurn,
+} from "./cue/run-channel-turn";
 import { isUpdateHoldActive } from "./update-hold";
 import { getLocalTmdbImageCache, getWorkflowRepository } from "./workflow-runtime";
 
@@ -262,7 +262,7 @@ async function startAccountChannelUnlocked(
       // Atomic CAS pairing upsert prevents racing with Web UI pairing approvals!
       upsertPendingPairing: (params) => upsertTelegramPairingPendingCas(repo, accountId, params),
       onUserTurn: (input) =>
-        runMuseChannelTurn({ accountId, input, repo, signal: turnAbortController.signal }),
+        runCueChannelTurn({ accountId, input, repo, signal: turnAbortController.signal }),
       onConfirmAction: (callback) => handleChannelConfirmCallback({ accountId, callback, repo }),
       onQueueCommand: () => formatChannelQueueSummary(accountId, repo),
       onCancelPending: (externalUserId) =>
@@ -316,7 +316,7 @@ async function startAccountChannelUnlocked(
       (await getWeixinConfig(repo, accountId)).contextTokens[wechatUserId]?.token,
     saveContextToken: (wechatUserId, token) => saveWeixinContextToken(repo, accountId, wechatUserId, token),
     onUserTurn: (input) =>
-      runMuseChannelTurn({ accountId, input, repo, signal: turnAbortController.signal }),
+      runCueChannelTurn({ accountId, input, repo, signal: turnAbortController.signal }),
     onStatusChange: (snapshot) => setWeixinStatus(repo, accountId, snapshot),
     resolvePosterBuffer: resolvePosterImageBuffer,
   });

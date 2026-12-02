@@ -2,8 +2,8 @@ import { connection, NextResponse, type NextRequest } from "next/server";
 import QRCode from "qrcode";
 import { startWeixinQrLogin } from "@media-track/workflow";
 import { isDemoMode } from "../../../../../../lib/demo-mode";
-import { getWeixinConfig } from "../../../../../../lib/muse/channel-store";
-import { createWeixinQrSession } from "../../../../../../lib/muse/wechat-qr-sessions";
+import { getWeixinConfig } from "../../../../../../lib/cue/channel-store";
+import { createWeixinQrSession } from "../../../../../../lib/cue/wechat-qr-sessions";
 import { isSameOriginMutation } from "../../../../../../lib/subtitle-api-auth";
 import { getCurrentAccountId, getWorkflowRepository } from "../../../../../../lib/workflow-runtime";
 

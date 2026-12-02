@@ -1,0 +1,849 @@
+import { randomUUID } from "node:crypto";
+import type { LanguageModel } from "ai";
+import {
+  MUSE_TOOL_CALL_SETTING_PREFIX,
+  buildTitleIntentNoteSettingKey,
+  createAgentModel,
+  createSubtitleProviderFromConfig,
+  hasAnySubtitleSource,
+  ingestAssrtSubtitlePackage,
+  ingestUploadedSubtitlePayload,
+  llmConfigError,
+  normalizeTitleIntentNote,
+  parseDurableMuseToolCallSetting,
+  queueReplaceRequest,
+  type DurableMuseToolCallRecord,
+  type DurableMuseToolCallUncertainResult,
+  type MediaType,
+  type WorkflowScope,
+} from "@media-track/workflow";
+import { z } from "zod";
+import { resolveMessageWork } from "../user-message-server";
+import {
+  getAccountScopedSettings,
+  getAccountSubtitleConfig,
+  getAssrtToken,
+  getWorkflowRepository,
+  queueCandidateSeries,
+  queueCandidateTracking,
+  resolveAgentModelConfig,
+} from "../workflow-runtime";
+import { MUSE_ATTACHMENT_ID_RE } from "./attachments-shared";
+import { readMuseAttachment } from "./attachments-store";
+import { rankSubtitleCandidates } from "./subtitle-pick";
+
+export const MuseActionTypeSchema = z.enum([
+  "acquire_movie",
+  "acquire_series",
+  "replace_source",
+  "fetch_subtitles",
+  "mount_subtitle",
+]);
+
+export type MuseActionType = z.infer<typeof MuseActionTypeSchema>;
+
+export const MuseActionInputSchema = z.object({
+  action: MuseActionTypeSchema,
+  tmdbId: z.number().int().positive(),
+  mediaType: z.enum(["movie", "tv", "anime"]),
+  title: z.string().min(1).max(200),
+  candidateId: z.string().max(120).optional(),
+  reason: z.string().max(500).optional(),
+  storageId: z.string().max(120).optional(),
+  seasonNumber: z.number().int().min(0).max(200).optional(),
+  attachmentIds: z.array(z.string().regex(MUSE_ATTACHMENT_ID_RE)).min(1).max(3).optional(),
+  episodeCode: z.string().regex(/^S\d{2}E\d{2,4}$/).optional(),
+});
+
+export type MuseActionInput = z.infer<typeof MuseActionInputSchema>;
+
+export interface MuseActionExecutionResult {
+  ok: boolean;
+  status: string;
+  httpStatus: number;
+  message: string;
+  landedCount?: number | undefined;
+  deduplicated?: boolean | undefined;
+}
+
+interface CachedExecution {
+  result: MuseActionExecutionResult;
+  expiresAt: number;
+}
+
+const IDEMPOTENCY_TTL_MS = 15 * 60 * 1000;
+const IN_PROGRESS_LEASE_MS = 3 * 60 * 1000;
+const IDEMPOTENCY_MAX_ENTRIES = 500;
+const completedByKey = new Map<string, CachedExecution>();
+const inFlightByKey = new Map<string, Promise<MuseActionExecutionResult>>();
+
+/**
+ * Bind idempotency strictly to `(toolCallId, action, tmdbId)` so an upstream LLM provider
+ * reusing a `toolCallId` across two different titles/actions can NEVER silently suppress
+ * the second movie's operation!
+ */
+export function buildMuseActionToolCallKey(
+  toolCallId: string,
+  action: MuseActionType,
+  tmdbId: number,
+): string {
+  return `${toolCallId}:${action}:${tmdbId}`;
+}
+
+function durableToolCallKey(compositeToolCallKey: string): string {
+  return `${MUSE_TOOL_CALL_SETTING_PREFIX}${compositeToolCallKey}`;
+}
+
+export function clearMuseActionIdempotencyCacheForTests(): void {
+  completedByKey.clear();
+  inFlightByKey.clear();
+}
+
+function pruneIdempotencyCache(now: number): void {
+  for (const [k, entry] of completedByKey) {
+    if (entry.expiresAt <= now) completedByKey.delete(k);
+  }
+  while (completedByKey.size > IDEMPOTENCY_MAX_ENTRIES) {
+    const oldestKey = completedByKey.keys().next().value;
+    if (oldestKey === undefined) break;
+    completedByKey.delete(oldestKey);
+  }
+}
+
+/**
+ * Atomically claim `toolCallId` on its dedicated single repository key (`muse:tool_call:<id>`)
+ * via single-key CAS BEFORE running any side effect.
+ * - Single-key linearizability: no dictionary capacity cap, no cross-key race, no post-CAS read.
+ * - Shares `parseDurableMuseToolCallSetting` with repository pruning so malformed records are
+ *   uniformly treated as fail-closed and never pruned.
+ * - Permanent `aborted_uncertain` records never expire and are never evicted.
+ */
+async function claimDurableToolCall(
+  accountId: string,
+  toolCallId: string,
+  now: number,
+): Promise<
+  | { kind: "claimed"; token: string }
+  | { kind: "done"; result: MuseActionExecutionResult }
+  | { kind: "aborted_uncertain"; result: MuseActionExecutionResult }
+  | { kind: "in_progress" }
+  | { kind: "conflict" }
+> {
+  const token = randomUUID();
+  const key = durableToolCallKey(toolCallId);
+  try {
+    const repo = getWorkflowRepository();
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const raw = await repo.getAccountSetting(accountId, key);
+      if (raw !== null) {
+        const existing = parseDurableMuseToolCallSetting(raw);
+        if (!existing) {
+          // Malformed or empty non-null lock record: fail closed rather than allowing re-execution!
+          return { kind: "aborted_uncertain", result: abortedInFlightResult() };
+        }
+        if (existing.state === "aborted_uncertain") {
+          return { kind: "aborted_uncertain", result: existing.result };
+        }
+        if (existing.state === "in_progress" && existing.expiresAt > now) {
+          return { kind: "in_progress" };
+        }
+        if (existing.state === "done" && existing.expiresAt > now) {
+          return { kind: "done", result: existing.result };
+        }
+      }
+      const next: DurableMuseToolCallRecord = {
+        state: "in_progress",
+        token,
+        expiresAt: now + IN_PROGRESS_LEASE_MS,
+      };
+      const won = await repo.compareAndSetAccountSetting(accountId, key, raw, JSON.stringify(next));
+      if (won) return { kind: "claimed", token };
+    }
+    return { kind: "conflict" };
+  } catch {
+    return { kind: "conflict" };
+  }
+}
+
+async function renewDurableToolCallLease(
+  accountId: string,
+  toolCallId: string,
+  token: string,
+): Promise<boolean> {
+  const key = durableToolCallKey(toolCallId);
+  try {
+    const repo = getWorkflowRepository();
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const raw = await repo.getAccountSetting(accountId, key);
+      if (raw === null) return false;
+      const cur = parseDurableMuseToolCallSetting(raw);
+      if (!cur || cur.state !== "in_progress" || cur.token !== token) return false;
+      const next: DurableMuseToolCallRecord = {
+        state: "in_progress",
+        token,
+        expiresAt: Math.max(cur.expiresAt + 1, Date.now() + IN_PROGRESS_LEASE_MS),
+      };
+      const won = await repo.compareAndSetAccountSetting(accountId, key, raw, JSON.stringify(next));
+      if (won) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function settleDurableToolCall(
+  accountId: string,
+  toolCallId: string,
+  token: string,
+  outcome:
+    | { kind: "done"; result: MuseActionExecutionResult }
+    | { kind: "aborted_uncertain"; result: DurableMuseToolCallUncertainResult }
+    | { kind: "release" },
+  now: number,
+): Promise<void> {
+  const key = durableToolCallKey(toolCallId);
+  try {
+    const repo = getWorkflowRepository();
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const raw = await repo.getAccountSetting(accountId, key);
+      if (raw === null) return;
+      const cur = parseDurableMuseToolCallSetting(raw);
+      // Strictly require matching in_progress state & exact unique token for ALL transitions
+      // so an evicted worker whose lease lapsed can NEVER overwrite a newer worker's state!
+      if (!cur || cur.state !== "in_progress" || cur.token !== token) return;
+      const next: DurableMuseToolCallRecord =
+        outcome.kind === "done"
+          ? { state: "done", token, result: outcome.result, expiresAt: now + IDEMPOTENCY_TTL_MS }
+          : outcome.kind === "aborted_uncertain"
+            ? { state: "aborted_uncertain", result: outcome.result }
+            : { state: "released", token };
+      const won = await repo.compareAndSetAccountSetting(accountId, key, raw, JSON.stringify(next));
+      if (won) {
+        if (outcome.kind === "release" || outcome.kind === "done") {
+          await repo.pruneExpiredMuseToolCallSettings?.(accountId, now).catch(() => undefined);
+        }
+        return;
+      }
+    }
+  } catch {
+    // best-effort settle; lease expires automatically if worker crashes
+  }
+}
+
+/**
+ * Shared, idempotent domain action executor used by:
+ * 1. AI SDK v6 native `needsApproval: true` Muse tools (`acquireMovie` / `acquireSeries` / `replaceSource` / `fetchSubtitles`)
+ * 2. Verified `POST /api/cue/confirm` and `queueSpaceFillAction`
+ * 3. External channel turns (Telegram / WeChat) after user inline approval
+ *
+ * Keying by `(accountId, toolCallId)` with token-owned pre-execution repository CAS reservation
+ * guarantees that double-clicks, restarts, or multi-worker retries never enqueue duplicate actions.
+ */
+export async function executeMuseAction(params: {
+  input: MuseActionInput;
+  accountId: string;
+  scope: WorkflowScope;
+  toolCallId?: string | undefined;
+  signal?: AbortSignal | undefined;
+}): Promise<MuseActionExecutionResult> {
+  const { input, accountId, scope, toolCallId, signal } = params;
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      status: "lease_lost",
+      httpStatus: 503,
+      message: "审批租约已中断，操作未执行，请刷新页面后确认状态。",
+    };
+  }
+  const rawToolCallId = toolCallId?.trim() || null;
+  const cleanToolCallId = rawToolCallId
+    ? buildMuseActionToolCallKey(rawToolCallId, input.action, input.tmdbId)
+    : null;
+  const dedupKey = cleanToolCallId ? `${accountId}:${cleanToolCallId}` : null;
+
+  let claimToken: string | null = null;
+  if (dedupKey && cleanToolCallId) {
+    const now = Date.now();
+    const cached = completedByKey.get(dedupKey);
+    if (cached && cached.expiresAt > now) {
+      return { ...cached.result, deduplicated: true };
+    }
+    const existingFlight = inFlightByKey.get(dedupKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+    const claim = await claimDurableToolCall(accountId, cleanToolCallId, now);
+    if (claim.kind === "done") {
+      completedByKey.set(dedupKey, { result: claim.result, expiresAt: now + IDEMPOTENCY_TTL_MS });
+      return { ...claim.result, deduplicated: true };
+    }
+    if (claim.kind === "aborted_uncertain") {
+      return claim.result;
+    }
+    if (claim.kind === "in_progress") {
+      return {
+        ok: false,
+        status: "already_in_progress",
+        httpStatus: 409,
+        message: "该操作正在执行中，请勿重复提交。",
+      };
+    }
+    if (claim.kind === "conflict") {
+      return {
+        ok: false,
+        status: "claim_conflict",
+        httpStatus: 503,
+        message: "操作状态暂时繁忙，请稍后重试。",
+      };
+    }
+    claimToken = claim.token;
+  }
+
+  const leaseAbort = new AbortController();
+  const onParentAbort = () => leaseAbort.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) {
+      leaseAbort.abort(signal.reason);
+    } else {
+      signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  let sideEffectStarted = false;
+  const markSideEffectStarted = () => {
+    sideEffectStarted = true;
+  };
+  const runPromise = performMuseAction(input, accountId, scope, leaseAbort.signal, markSideEffectStarted);
+  if (dedupKey) {
+    inFlightByKey.set(dedupKey, runPromise);
+  }
+  const leaseHeartbeat =
+    claimToken && cleanToolCallId
+      ? setInterval(() => {
+          void renewDurableToolCallLease(accountId, cleanToolCallId, claimToken).then((renewed) => {
+            if (!renewed) {
+              leaseAbort.abort(new Error("durable_tool_lease_lost"));
+            }
+          });
+        }, 45_000)
+      : null;
+  leaseHeartbeat?.unref?.();
+
+  try {
+    const result = await runPromise;
+    if (dedupKey && cleanToolCallId && claimToken) {
+      const now = Date.now();
+      if (result.ok) {
+        pruneIdempotencyCache(now);
+        completedByKey.set(dedupKey, { result, expiresAt: now + IDEMPOTENCY_TTL_MS });
+        await settleDurableToolCall(accountId, cleanToolCallId, claimToken, { kind: "done", result }, now);
+      } else if (sideEffectStarted && (leaseAbort.signal.aborted || result.status === "lease_lost")) {
+        // A side effect was ALREADY in flight when ownership/budget aborted — lock the durable
+        // entry as `aborted_uncertain` instead of releasing so retries cannot duplicate it!
+        const uncertain = abortedInFlightResult();
+        await settleDurableToolCall(
+          accountId,
+          cleanToolCallId,
+          claimToken,
+          { kind: "aborted_uncertain", result: uncertain },
+          now,
+        );
+        return uncertain;
+      } else {
+        await settleDurableToolCall(accountId, cleanToolCallId, claimToken, { kind: "release" }, now);
+      }
+    } else if (!result.ok && sideEffectStarted && (leaseAbort.signal.aborted || result.status === "lease_lost")) {
+      return abortedInFlightResult();
+    }
+    return result;
+  } catch (err) {
+    if (claimToken && cleanToolCallId) {
+      if (sideEffectStarted && leaseAbort.signal.aborted) {
+        await settleDurableToolCall(
+          accountId,
+          cleanToolCallId,
+          claimToken,
+          { kind: "aborted_uncertain", result: abortedInFlightResult() },
+          Date.now(),
+        );
+      } else {
+        await settleDurableToolCall(accountId, cleanToolCallId, claimToken, { kind: "release" }, Date.now());
+      }
+    }
+    throw err;
+  } finally {
+    if (leaseHeartbeat) clearInterval(leaseHeartbeat);
+    if (signal) signal.removeEventListener("abort", onParentAbort);
+    if (dedupKey) {
+      inFlightByKey.delete(dedupKey);
+    }
+  }
+}
+
+function leaseLostResult(): MuseActionExecutionResult {
+  return {
+    ok: false,
+    status: "lease_lost",
+    httpStatus: 503,
+    message: "审批租约已中断，操作已安全中止，请刷新页面确认状态。",
+  };
+}
+
+function abortedInFlightResult(): DurableMuseToolCallUncertainResult {
+  return {
+    ok: false,
+    status: "aborted_in_flight",
+    httpStatus: 503,
+    message: "操作在执行途中因租约或超时中断且结果不确定，为防重复执行已锁定本审批单，请刷新页面核对片库或队列。",
+  };
+}
+
+async function performMuseAction(
+  input: MuseActionInput,
+  accountId: string,
+  scope: WorkflowScope,
+  signal?: AbortSignal,
+  markSideEffectStarted?: () => void,
+): Promise<MuseActionExecutionResult> {
+  if (signal?.aborted) return leaseLostResult();
+  const { action, tmdbId, mediaType, title, reason, storageId, seasonNumber } = input;
+  const repo = getWorkflowRepository();
+
+  // Resolve target drive: explicit override must belong to the account.
+  let targetStorageId: string | null = scope.connectedStorageId ?? null;
+  if (storageId && storageId.trim()) {
+    const storages = await repo.listConnectedStorages(accountId);
+    const matched = storages.find((s) => s.id === storageId.trim());
+    if (!matched) {
+      return {
+        ok: false,
+        status: "invalid_storage",
+        httpStatus: 400,
+        message: "指定的目标网盘不存在或无访问权限，请重新选择网盘。",
+      };
+    }
+    targetStorageId = matched.id;
+  }
+
+  const effectiveScope: WorkflowScope = {
+    accountId,
+    connectedStorageId: targetStorageId,
+  };
+
+  const rawCandidateId = input.candidateId?.trim() ?? "";
+  let candidateId: string;
+  if (action === "acquire_series" || (action !== "acquire_movie" && mediaType !== "movie")) {
+    const season = seasonNumber ?? 1;
+    if (/^tmdb_tv_\d+_s\d+$/.test(rawCandidateId)) {
+      candidateId = rawCandidateId;
+    } else if (/^tmdb_tv_(\d+)$/.test(rawCandidateId)) {
+      candidateId = `${rawCandidateId}_s${season}`;
+    } else {
+      candidateId = `tmdb_tv_${tmdbId}_s${season}`;
+    }
+  } else {
+    candidateId = rawCandidateId || `tmdb_movie_${tmdbId}`;
+  }
+
+  if (signal?.aborted) return leaseLostResult();
+
+  if (action === "acquire_movie") {
+    markSideEffectStarted?.();
+    const note = normalizeTitleIntentNote(reason);
+    const intentKey = buildTitleIntentNoteSettingKey("movie", tmdbId);
+    if (note) {
+      await repo.setAccountSetting(
+        accountId,
+        intentKey,
+        JSON.stringify({
+          v: 1,
+          note,
+          createdAt: new Date().toISOString(),
+          source: "muse_approval",
+        }),
+      );
+    }
+    const res = await queueCandidateTracking(candidateId, targetStorageId ?? undefined, accountId);
+    if (res.status === "unsupported" && note) {
+      await repo.setAccountSetting(accountId, intentKey, "").catch(() => undefined);
+    }
+    const ok = res.status === "queued" || res.status === "already_tracked" || res.status === "already_running";
+    const errMsg = res.status === "unsupported" ? res.message : undefined;
+    const msg =
+      res.status === "queued"
+        ? `已将《${title}》加入后台获取队列，右上角可实时看到找片与字幕进度。`
+        : res.status === "already_tracked"
+          ? `《${title}》已经在你的片库里了。`
+          : res.status === "already_running"
+            ? `《${title}》正在后台处理中，无需重复入队。`
+            : errMsg || `《${title}》暂时无法入队，请检查网盘连接状态。`;
+    return { ok, status: res.status, httpStatus: ok ? 200 : 409, message: msg };
+  }
+
+  if (action === "acquire_series") {
+    markSideEffectStarted?.();
+    const note = normalizeTitleIntentNote(reason);
+    const intentKey = buildTitleIntentNoteSettingKey(mediaType, tmdbId);
+    if (note) {
+      await repo.setAccountSetting(
+        accountId,
+        intentKey,
+        JSON.stringify({
+          v: 1,
+          note,
+          createdAt: new Date().toISOString(),
+          source: "muse_approval",
+        }),
+      );
+    }
+    const res = await queueCandidateSeries(candidateId, targetStorageId ?? undefined, accountId);
+    if (res.status === "unsupported" && note) {
+      await repo.setAccountSetting(accountId, intentKey, "").catch(() => undefined);
+    }
+    const ok = res.status === "queued" || res.status === "already_tracked" || res.status === "already_running";
+    const errMsg = res.status === "unsupported" ? res.message : undefined;
+    const msg =
+      res.status === "queued"
+        ? `已将《${title}》全剧加入后台获取队列，右上角可实时看到每季入库进度。`
+        : res.status === "already_tracked"
+          ? `《${title}》已经在追更片库里了。`
+          : res.status === "already_running"
+            ? `《${title}》正在后台处理中，无需重复入队。`
+            : errMsg || `《${title}》暂时无法加入追更队列，请检查网盘连接状态。`;
+    return { ok, status: res.status, httpStatus: ok ? 200 : 409, message: msg };
+  }
+
+  if (action === "replace_source") {
+    const work = await resolveMessageWork({
+      repo,
+      scope: effectiveScope,
+      tmdbId,
+      mediaType: mediaType === "movie" ? "movie" : "tv",
+    });
+    if (!work) {
+      return {
+        ok: false,
+        status: "not_tracked",
+        httpStatus: 404,
+        message: `《${title}》尚未在当前片库追踪，请先入库后再换源。`,
+      };
+    }
+    const storages = await repo.listConnectedStorages(accountId);
+    const boundDrive = storages.find((s) => s.id === work.drive);
+    if (boundDrive?.status === "frozen") {
+      return {
+        ok: false,
+        status: "drive_frozen",
+        httpStatus: 409,
+        message: "这部作品所在的网盘凭证已失效，请先在「设置 → 网盘」重新绑定。",
+      };
+    }
+    if (signal?.aborted) return leaseLostResult();
+    markSideEffectStarted?.();
+    const body = (reason ?? "").trim() || `请为《${title}》更换更清晰的画质或更稳定的片源版本`;
+    const now = new Date().toISOString();
+    await repo.createUserMessage({
+      ...work,
+      body,
+      episodeTags: mediaType === "movie" ? ["MOVIE"] : [],
+      now,
+    });
+    await repo.markUserMessagesUrgent({ ...work, now });
+    const queued = await queueReplaceRequest({
+      repository: repo,
+      work,
+      origin: "user",
+    });
+    return {
+      ok: true,
+      status: queued.status,
+      httpStatus: 200,
+      message: `已登记《${title}》的换源要求并唤醒后台换源任务（右上角可见进度）。`,
+    };
+  }
+
+  if (action === "mount_subtitle") {
+    const trackedStates = await repo.listTrackedSeasonStates({
+      accountId,
+      connectedStorageId: null,
+    });
+    const matchedStates = trackedStates.filter(
+      (st) =>
+        st.title.tmdbId === tmdbId &&
+        (mediaType === "movie" ? st.title.type === "movie" : st.title.type !== "movie"),
+    );
+    if (matchedStates.length === 0) {
+      return {
+        ok: false,
+        status: "not_in_library",
+        httpStatus: 404,
+        message: `《${title}》还不在片库中，先获取后再挂字幕`,
+      };
+    }
+
+    const authoritativeMediaType: MediaType = matchedStates[0]!.title.type;
+    const rawAttachmentIds = input.attachmentIds ?? [];
+    const uniqueAttachmentIds = [...new Set(rawAttachmentIds)];
+    if (uniqueAttachmentIds.length === 0) {
+      return {
+        ok: false,
+        status: "invalid_attachment",
+        httpStatus: 400,
+        message: "只能挂载你最近上传的字幕文件",
+      };
+    }
+
+    const loadedAttachments: Array<{
+      id: string;
+      filename: string;
+      bytes: Buffer;
+    }> = [];
+    for (const attId of uniqueAttachmentIds) {
+      const loaded = await readMuseAttachment({ accountId, id: attId });
+      if (!loaded || loaded.descriptor.kind !== "subtitle") {
+        return {
+          ok: false,
+          status: "invalid_attachment",
+          httpStatus: 400,
+          message: "只能挂载你最近上传的字幕文件",
+        };
+      }
+      loadedAttachments.push({
+        id: attId,
+        filename: loaded.descriptor.filename,
+        bytes: loaded.bytes,
+      });
+    }
+
+    if (signal?.aborted) return leaseLostResult();
+    markSideEffectStarted?.();
+
+    let totalLanded = 0;
+    let totalDeduplicated = 0;
+    let totalSkipped = 0;
+    let uncertainCount = 0;
+    let lastError: string | undefined;
+
+    const passSeasonBounds =
+      authoritativeMediaType !== "movie" && seasonNumber !== undefined;
+
+    for (const att of loadedAttachments) {
+      if (signal?.aborted) return abortedInFlightResult();
+      const res = await ingestUploadedSubtitlePayload({
+        repository: repo,
+        accountId,
+        tmdbId,
+        mediaType: authoritativeMediaType,
+        fileName: att.filename,
+        data: att.bytes,
+        ...(passSeasonBounds
+          ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber }
+          : {}),
+        ...(input.episodeCode ? { targetEpisodeCode: input.episodeCode } : {}),
+      });
+      totalLanded += res.landedCount;
+      totalDeduplicated += res.deduplicatedCount;
+      totalSkipped += res.skippedCount;
+      uncertainCount += (res.ambiguous?.length ?? 0) + (res.unmatched?.length ?? 0);
+      if (res.error) lastError = res.error;
+    }
+
+    const scopeLabel = input.episodeCode
+      ? `《${title}》${input.episodeCode}`
+      : passSeasonBounds
+        ? `《${title}》第 ${seasonNumber} 季`
+        : `《${title}》`;
+
+    if (totalLanded > 0) {
+      let message: string;
+      if (uncertainCount > 0) {
+        message = `已为${scopeLabel}挂载 ${totalLanded} 个字幕；${uncertainCount} 个文件无法确定是哪一集，已跳过（可在详情页指定集数后再导入）。`;
+      } else if (totalDeduplicated > 0 && totalLanded === totalDeduplicated) {
+        message = `${scopeLabel}已存在相同的字幕文件（共 ${totalLanded} 个），无需重复导入。`;
+      } else if (totalSkipped > 0) {
+        message = `已为${scopeLabel}挂载 ${totalLanded} 个字幕；${totalSkipped} 个文件未匹配或已跳过。`;
+      } else {
+        message = `已为${scopeLabel}挂载 ${totalLanded} 个字幕文件（全网盘通用，网页与桌面端均可加载）。`;
+      }
+      return {
+        ok: true,
+        status: "succeeded",
+        httpStatus: 200,
+        landedCount: totalLanded,
+        message,
+      };
+    }
+
+    if (uncertainCount > 0) {
+      return {
+        ok: false,
+        status: "unmatched_episode",
+        httpStatus: 200,
+        landedCount: 0,
+        message: `未能自动挂载：${uncertainCount} 个文件无法确定是哪一集，已跳过（可在详情页指定集数后再导入）。`,
+      };
+    }
+
+    return {
+      ok: false,
+      status: "failed",
+      httpStatus: 200,
+      landedCount: 0,
+      message: lastError || `未能将上传的字幕挂载到${scopeLabel}，请在详情页手动导入。`,
+    };
+  }
+
+  // action === "fetch_subtitles"
+  const scopedSettings = getAccountScopedSettings(accountId, repo);
+  const subtitleCfg: { assrtToken?: string; subdlApiKey?: string; xunleiEnabled?: boolean } =
+    typeof getAccountSubtitleConfig === "function"
+      ? await getAccountSubtitleConfig(scopedSettings)
+      : await getAssrtToken(scopedSettings).then((tok) => (tok ? { assrtToken: tok } : { xunleiEnabled: true }));
+  if (!hasAnySubtitleSource(subtitleCfg)) {
+    return {
+      ok: false,
+      status: "missing_assrt_token",
+      httpStatus: 400,
+      message: "当前字幕来源已全部关闭，请前往「设置 → AI 与服务 → 字幕来源」开启迅雷免 Key 字幕或填入 assrt.net / SubDL 密钥。",
+    };
+  }
+  if (signal?.aborted) return leaseLostResult();
+  const provider = createSubtitleProviderFromConfig({
+    ...subtitleCfg,
+    tmdbId,
+    mediaType,
+    ...(seasonNumber ? { seasonNumber } : {}),
+    ...(signal ? { signal } : {}),
+  })!;
+  const candidates = await provider.search(title);
+  if (signal?.aborted) return leaseLostResult();
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      status: "no_subtitles_found",
+      httpStatus: 200,
+      message: `暂时没有在字幕库搜到《${title}》的匹配字幕包，你可以稍后在详情页手动上传。`,
+    };
+  }
+
+  const normalizedType: MediaType = mediaType;
+  let subtitleModel: LanguageModel | null = null;
+  try {
+    const llmCfg = await resolveAgentModelConfig(scopedSettings);
+    if (!llmConfigError(llmCfg)) {
+      const isOwner = true;
+      subtitleModel = createAgentModel({
+        ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
+        ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
+        ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
+        providerName: "mediary-muse-subtitle",
+        ssrfPolicy: {
+          blockPrivateAndLoopback: !isOwner,
+          requireHttps: !isOwner,
+        },
+      });
+    }
+  } catch {
+    subtitleModel = null;
+  }
+
+  const allMemories = repo.listUserMemories
+    ? await repo.listUserMemories(accountId).catch(() => [])
+    : [];
+  const languageMemories = allMemories
+    .filter((m) => m.key.startsWith("language:"))
+    .map((m) => m.content.trim())
+    .filter(Boolean)
+    .slice(0, 8);
+
+  const ranked = await rankSubtitleCandidates({
+    model: subtitleModel,
+    title,
+    mediaType: normalizedType,
+    ...(seasonNumber ? { seasonNumber } : {}),
+    ...(reason ? { reason } : {}),
+    languageMemories,
+    candidates: candidates.map((c) => ({
+      id: String(c.id),
+      title: c.title,
+      lang: c.lang,
+      source: c.source ?? "assrt",
+      ...(typeof c.voteScore === "number" ? { voteScore: c.voteScore } : {}),
+    })),
+    ...(signal ? { signal } : {}),
+  });
+  if (signal?.aborted) return leaseLostResult();
+
+  const candidateById = new Map(candidates.map((c) => [String(c.id), c]));
+  const rankedCandidates = ranked.orderedIds
+    .map((id) => candidateById.get(id))
+    .filter((c): c is (typeof candidates)[number] => c !== undefined);
+
+  const maxAttempts = Math.min(5, rankedCandidates.length);
+  let lastError: string | undefined;
+  let lastStatus: string = "empty_subtitle_package";
+
+  for (let i = 0; i < maxAttempts; i += 1) {
+    if (signal?.aborted) return leaseLostResult();
+    const cand = rankedCandidates[i]!;
+    const files = await provider.detail(cand.id);
+    if (signal?.aborted) return leaseLostResult();
+    if (files.length === 0) {
+      continue;
+    }
+    const candSource = cand.source ?? "assrt";
+    markSideEffectStarted?.();
+    const landed = await ingestAssrtSubtitlePackage({
+      repository: repo,
+      accountId,
+      tmdbId,
+      mediaType: normalizedType,
+      candidateId: cand.id,
+      files,
+      source: candSource,
+      sourceRef: `${candSource}:${cand.externalId ?? cand.id}`,
+      refreshFiles: () => provider.detail(cand.id),
+      ...(signal ? { signal } : {}),
+      ...(seasonNumber ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),
+    });
+    if (signal?.aborted && landed.status !== "succeeded") {
+      return abortedInFlightResult();
+    }
+    if (landed.status === "succeeded" && (landed.landedCount > 0 || landed.deduplicatedCount > 0)) {
+      return {
+        ok: true,
+        status: landed.status,
+        httpStatus: 200,
+        landedCount: landed.landedCount,
+        message:
+          landed.landedCount > 0
+            ? `已为《${title}》自动下载并保存 ${landed.landedCount} 份外挂中文字幕（全网盘通用，网页与桌面端均可加载）。`
+            : `《${title}》已存在相同字幕文件，无需重复下载。`,
+      };
+    }
+    lastStatus = landed.status;
+    if (landed.error) lastError = landed.error;
+  }
+
+  return {
+    ok: false,
+    status: lastStatus,
+    httpStatus: 200,
+    landedCount: 0,
+    message:
+      lastError ||
+      `尝试了前 ${maxAttempts} 个字幕候选均未提取到可用字幕文件，建议在详情页手动挑包或上传。`,
+  };
+}
+
+export {
+  MuseActionTypeSchema as CueActionTypeSchema,
+  MuseActionInputSchema as CueActionInputSchema,
+  buildMuseActionToolCallKey as buildCueActionToolCallKey,
+  clearMuseActionIdempotencyCacheForTests as clearCueActionIdempotencyCacheForTests,
+  executeMuseAction as executeCueAction,
+  type MuseActionType as CueActionType,
+  type MuseActionInput as CueActionInput,
+  type MuseActionExecutionResult as CueActionExecutionResult,
+};

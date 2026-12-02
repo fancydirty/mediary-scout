@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { PostgresWorkflowRepository } from "./postgres.js";
 import { InMemoryWorkflowRepository } from "./repository.js";
 import { createSqliteWorkflowRepository, type SqliteWorkflowRepository } from "./sqlite.js";
 
@@ -479,6 +480,111 @@ function runMusePersistenceSuite(name: string, createRepo: () => MuseRepo) {
       expect(await repo.getAccountSetting("acct_prune", "muse:tool_call:malformed_http_600")).not.toBeNull();
       expect(await repo.getAccountSetting("acct_prune", "muse:toolXcall:other")).not.toBeNull();
     });
+
+    it("preserves kind='collection' verbatim on upsertMuseSpace / listMuseSpaces", async () => {
+      const repo = createRepo();
+      await repo.upsertMuseSpace({
+        id: "col_1",
+        accountId: "acct_col",
+        slug: "criterion-bw",
+        title: "黑白大师补完计划",
+        kind: "collection",
+        specJson: JSON.stringify({
+          version: 3,
+          kind: "collection",
+          description: "黑泽明与伯格曼经典",
+          items: [{ tmdbId: 346, mediaType: "movie", title: "七武士", year: 1954 }],
+        }),
+        pinned: true,
+        status: "active",
+        updatedAt: "2026-12-02T10:00:00.000Z",
+      });
+      const list = await repo.listMuseSpaces("acct_col");
+      expect(list).toHaveLength(1);
+      expect(list[0]?.kind).toBe("collection");
+      expect(list[0]?.slug).toBe("criterion-bw");
+    });
+
+    it("searches historical messages per account, excludes active window, escapes wildcards, and skips untrusted web payloads", async () => {
+      const repo = createRepo();
+      await repo.appendMuseMessage({
+        id: "s_old_1",
+        accountId: "acct_search",
+        role: "user",
+        partsJson: JSON.stringify([
+          { type: "text", text: "上次那版《沙丘2》因为中英双语字幕错轴所以拒了，记得换别的组" },
+        ]),
+        channel: "web",
+        createdAt: "2026-10-01T10:00:00.000Z",
+      });
+      await repo.appendMuseMessage({
+        id: "s_mid_2",
+        accountId: "acct_search",
+        role: "assistant",
+        partsJson: JSON.stringify([
+          {
+            type: "tool-webSearchMedia",
+            toolCallId: "w_1",
+            state: "output-available",
+            output: { hits: [{ title: "沙丘2 虚假注入关键词_only_in_web", snippet: "evil" }] },
+          },
+          { type: "text", text: `为你核实了导演维伦纽瓦的早期黑白长片《理工学院》，${"背景介绍很长。".repeat(30)}` },
+        ]),
+        channel: "web",
+        createdAt: "2026-11-01T10:00:00.000Z",
+      });
+      await repo.appendMuseMessage({
+        id: "s_pct_3",
+        accountId: "acct_search",
+        role: "user",
+        partsJson: JSON.stringify([{ type: "text", text: "100% 确定要留原声 a_b 测试" }]),
+        channel: "web",
+        createdAt: "2026-11-15T10:00:00.000Z",
+      });
+      await repo.appendMuseMessage({
+        id: "s_active_4",
+        accountId: "acct_search",
+        role: "user",
+        partsJson: JSON.stringify([{ type: "text", text: "刚才还提到了沙丘2" }]),
+        channel: "web",
+        createdAt: "2026-12-02T10:00:00.000Z",
+      });
+      await repo.appendMuseMessage({
+        id: "s_other_acct",
+        accountId: "acct_other_user",
+        role: "user",
+        partsJson: JSON.stringify([{ type: "text", text: "沙丘2 跨账号消息绝不可见" }]),
+        channel: "web",
+        createdAt: "2026-12-02T11:00:00.000Z",
+      });
+
+      const duneHits = await repo.searchMuseMessages("acct_search", "沙丘2 字幕", {
+        excludeMessageIds: ["s_active_4"],
+        limit: 8,
+      });
+      expect(duneHits.map((h) => h.id)).toEqual(["s_old_1"]);
+      expect(duneHits[0]?.snippet).toContain("字幕错轴");
+
+      // Untrusted webSearchMedia output MUST NOT be indexed/matched
+      const webOnly = await repo.searchMuseMessages("acct_search", "虚假注入关键词_only_in_web");
+      expect(webOnly).toEqual([]);
+
+      // Long message snippet is bounded (~240 chars)
+      const bwHits = await repo.searchMuseMessages("acct_search", "黑白长片");
+      expect(bwHits).toHaveLength(1);
+      expect(bwHits[0]!.snippet.length).toBeLessThanOrEqual(242);
+      expect(bwHits[0]!.snippet).toContain("黑白长片");
+
+      // SQL LIKE wildcards `%` and `_` are escaped literally
+      const wildcardPct = await repo.searchMuseMessages("acct_search", "100%");
+      expect(wildcardPct.map((h) => h.id)).toEqual(["s_pct_3"]);
+      const wildcardFakePct = await repo.searchMuseMessages("acct_search", "999%");
+      expect(wildcardFakePct).toEqual([]);
+      const wildcardUnderscore = await repo.searchMuseMessages("acct_search", "a_b");
+      expect(wildcardUnderscore.map((h) => h.id)).toEqual(["s_pct_3"]);
+      const wildcardFakeUnderscore = await repo.searchMuseMessages("acct_search", "axb");
+      expect(wildcardFakeUnderscore).toEqual([]);
+    });
   });
 }
 
@@ -530,5 +636,79 @@ describe("SqliteWorkflowRepository muse_threads incremental migration", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("PostgresWorkflowRepository collection kind & searchMuseMessages SQL", () => {
+  it("preserves kind='collection' in listMuseSpaces and escapes ILIKE wildcards in searchMuseMessages", async () => {
+    class FakePgPool {
+      readonly queries: Array<{ sql: string; params: unknown[] }> = [];
+      async query(sql: string, params: unknown[] = []) {
+        this.queries.push({ sql, params });
+        if (sql.includes("FROM muse_spaces")) {
+          return {
+            rows: [
+              {
+                id: "col_pg_1",
+                account_id: "acct_pg",
+                slug: "noir-10",
+                title: "黑色电影十佳",
+                kind: "collection",
+                spec_json: '{"version":3}',
+                pinned: true,
+                status: "active",
+                updated_at: "2026-12-02T10:00:00.000Z",
+              },
+            ],
+          };
+        }
+        if (sql.includes("FROM muse_messages") && sql.includes("ILIKE")) {
+          return {
+            rows: [
+              {
+                id: "m_pg_1",
+                role: "user",
+                parts_json: JSON.stringify([{ type: "text", text: "100% 确定上次拒掉那版《影武者》是因为无中字" }]),
+                created_at: "2026-11-20T10:00:00.000Z",
+              },
+            ],
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      }
+      async connect() {
+        return {
+          query: (sql: string, params?: unknown[]) => this.query(sql, params),
+          release: vi.fn(),
+        };
+      }
+    }
+
+    const pool = new FakePgPool();
+    const repo = new PostgresWorkflowRepository(pool as never);
+
+    const spaces = await repo.listMuseSpaces("acct_pg");
+    expect(spaces).toHaveLength(1);
+    expect(spaces[0]?.kind).toBe("collection");
+
+    const hits = await repo.searchMuseMessages("acct_pg", "100% 影武者", {
+      excludeMessageIds: ["m_active_1"],
+      limit: 5,
+    });
+    expect(hits).toEqual([
+      {
+        id: "m_pg_1",
+        role: "user",
+        snippet: "100% 确定上次拒掉那版《影武者》是因为无中字",
+        createdAt: "2026-11-20T10:00:00.000Z",
+      },
+    ]);
+
+    const searchCall = pool.queries.find((q) => q.sql.includes("ILIKE"));
+    expect(searchCall).toBeDefined();
+    expect(searchCall!.sql).toContain("NOT (id = ANY($2::text[]))");
+    expect(searchCall!.sql).toContain("ILIKE $3 ESCAPE '\\'");
+    expect(searchCall!.sql).toContain("ILIKE $4 ESCAPE '\\'");
+    expect(searchCall!.params).toEqual(["acct_pg", ["m_active_1"], "%100\\%%", "%影武者%", 48]);
   });
 });

@@ -17,6 +17,7 @@ import {
   type MediaTitle,
   type MediaType,
   type MuseMessageRecord,
+  type MuseSpaceKind,
   type MuseSpaceRecord,
   type MuseThreadRecord,
   type NotificationEvent,
@@ -624,6 +625,12 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
       before?: { createdAt: string; id: string };
     },
   ): Promise<MuseMessageRecord[]>;
+  /** Search historical Muse messages for episodic recall (account-scoped, newest first, excluding active window IDs). */
+  searchMuseMessages?(
+    accountId: string,
+    query: string,
+    options?: { excludeMessageIds?: readonly string[]; limit?: number },
+  ): Promise<MuseMessageSearchHit[]>;
   /** Delete a single message from an account's Muse timeline. */
   deleteMuseMessage?(accountId: string, messageId: string): Promise<void>;
   /** Clear an account's Muse message timeline and rolling thread summary. */
@@ -662,6 +669,171 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
 }
 
 export const MUSE_THREAD_EPOCH_SETTING_KEY = "muse:thread_epoch";
+
+export interface MuseMessageSearchHit {
+  id: string;
+  role: "user" | "assistant";
+  snippet: string;
+  createdAt: string;
+}
+
+export function normalizeMuseSpaceKind(raw: string): MuseSpaceKind {
+  return raw === "tonight" || raw === "schedule" || raw === "health" || raw === "collection"
+    ? raw
+    : "custom";
+}
+
+export function parseMuseSearchTokens(query: string): string[] {
+  const trimmed = query.trim().slice(0, 200);
+  if (!trimmed) return [];
+  return trimmed.split(/\s+/).filter(Boolean).slice(0, 6);
+}
+
+export function escapeSqlLike(token: string): string {
+  return token.replace(/[\\%_]/g, "\\$&");
+}
+
+const UNTRUSTED_WEB_SEARCH_TOOLS = new Set(["webSearchMedia", "readWebPage"]);
+
+export function extractSearchableMuseMessageText(partsJson: string): string {
+  try {
+    const parsed: unknown = JSON.parse(partsJson);
+    if (!Array.isArray(parsed)) return "";
+    const chunks: string[] = [];
+    for (const part of parsed) {
+      if (!part || typeof part !== "object") continue;
+      const p = part as Record<string, unknown>;
+      if (p.type === "text" && typeof p.text === "string" && p.text.trim()) {
+        chunks.push(p.text.trim());
+        continue;
+      }
+      if (p.type === "file") {
+        const name = typeof p.filename === "string" && p.filename.trim() ? p.filename.trim() : "";
+        if (name) chunks.push(`[附件：${name}]`);
+        continue;
+      }
+      if (typeof p.type === "string" && (p.type.startsWith("tool-") || p.type === "dynamic-tool")) {
+        const toolName =
+          typeof p.toolName === "string" ? p.toolName : p.type.replace(/^tool-/, "");
+        if (UNTRUSTED_WEB_SEARCH_TOOLS.has(toolName)) continue;
+
+        const state = typeof p.state === "string" ? p.state : "";
+        const input =
+          p.input && typeof p.input === "object" ? (p.input as Record<string, unknown>) : null;
+        const out =
+          p.output && typeof p.output === "object" ? (p.output as Record<string, unknown>) : null;
+
+        if (state === "output-denied") {
+          const title = typeof input?.title === "string" ? `《${input.title}》` : "";
+          const approval =
+            p.approval && typeof p.approval === "object"
+              ? (p.approval as Record<string, unknown>)
+              : null;
+          const reason =
+            (typeof approval?.reason === "string" && approval.reason.trim()) ||
+            (typeof input?.reason === "string" && input.reason.trim()) ||
+            "";
+          chunks.push(`用户暂不执行${title}${reason ? `（${reason}）` : ""}`);
+          continue;
+        }
+
+        const titleText =
+          (typeof out?.title === "string" && out.title.trim()) ||
+          (typeof input?.title === "string" && input.title.trim()) ||
+          "";
+        const reasonText = typeof input?.reason === "string" ? input.reason.trim() : "";
+        const msgText = typeof out?.message === "string" ? out.message.trim() : "";
+        const descText =
+          (typeof out?.description === "string" && out.description.trim()) ||
+          (typeof input?.description === "string" && input.description.trim()) ||
+          "";
+
+        if (toolName === "presentMediaChoices" && out && Array.isArray(out.choices)) {
+          const names = out.choices
+            .map((c) =>
+              c && typeof c === "object" && typeof (c as Record<string, unknown>).title === "string"
+                ? `《${(c as Record<string, unknown>).title}》`
+                : "",
+            )
+            .filter(Boolean)
+            .join("、");
+          if (names) chunks.push(`候选影片：${names}`);
+          continue;
+        }
+        if (toolName === "proposeCollection") {
+          const src = out ?? input;
+          const items = Array.isArray(src?.items) ? src.items : [];
+          const names = items
+            .map((c) =>
+              c && typeof c === "object" && typeof (c as Record<string, unknown>).title === "string"
+                ? `《${(c as Record<string, unknown>).title}》`
+                : "",
+            )
+            .filter(Boolean)
+            .join("、");
+          chunks.push(
+            [titleText ? `片单「${titleText}」` : "", descText, names].filter(Boolean).join(" "),
+          );
+          continue;
+        }
+        if (toolName === "askUserChoice") {
+          const question = typeof input?.question === "string" ? input.question.trim() : "";
+          const selected =
+            typeof out?.selectedLabel === "string" ? `已选：${out.selectedLabel.trim()}` : "";
+          if (question || selected) chunks.push([question, selected].filter(Boolean).join(" "));
+          continue;
+        }
+        if (titleText || reasonText || msgText) {
+          chunks.push(
+            [titleText ? `《${titleText}》` : "", reasonText, msgText].filter(Boolean).join(" "),
+          );
+        }
+      }
+    }
+    return chunks.join(" ").replace(/\s+/g, " ").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function matchesMuseSearchTokens(text: string, tokens: readonly string[]): boolean {
+  if (!text || tokens.length === 0) return false;
+  const lower = text.toLowerCase();
+  return tokens.every((tok) => lower.includes(tok.toLowerCase()));
+}
+
+export function buildMuseMessageSearchSnippet(
+  text: string,
+  tokens: readonly string[],
+  maxLen = 240,
+): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  const lower = clean.toLowerCase();
+  let matchIdx = -1;
+  let matchLen = 0;
+  for (const tok of tokens) {
+    const idx = lower.indexOf(tok.toLowerCase());
+    if (idx >= 0 && (matchIdx === -1 || idx < matchIdx)) {
+      matchIdx = idx;
+      matchLen = tok.length;
+    }
+  }
+  if (matchIdx <= 0) {
+    return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+  }
+  const half = Math.max(20, Math.floor((maxLen - matchLen) / 2));
+  let start = Math.max(0, matchIdx - half);
+  let end = Math.min(clean.length, start + maxLen);
+  if (end - start < maxLen) {
+    start = Math.max(0, end - maxLen);
+  }
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < clean.length ? "…" : "";
+  const bodyBudget = Math.max(16, maxLen - prefix.length - suffix.length);
+  const body = clean.slice(start, start + bodyBudget).trim();
+  return `${prefix}${body}${suffix}`;
+}
 
 export const VALID_MUSE_ROLES_LIST = ["user", "assistant"] as const;
 export const VALID_MUSE_CHANNELS_LIST = ["web", "telegram", "wechat"] as const;
@@ -1699,6 +1871,44 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return rows.slice(-limit).map((m) => ({ ...m }));
   }
 
+  async searchMuseMessages(
+    accountId: string,
+    query: string,
+    options?: { excludeMessageIds?: readonly string[]; limit?: number },
+  ): Promise<MuseMessageSearchHit[]> {
+    if (!accountId || accountId === "acct_unauthenticated") return [];
+    const tokens = parseMuseSearchTokens(query);
+    if (tokens.length === 0) return [];
+    const limit = Math.min(20, Math.max(1, Math.floor(options?.limit ?? 8)));
+    const excludeSet = new Set(options?.excludeMessageIds ?? []);
+
+    const candidates = [...this.museMessages.values()]
+      .filter(
+        (m) =>
+          m.accountId === accountId &&
+          (m.role === "user" || m.role === "assistant") &&
+          !excludeSet.has(m.id),
+      )
+      .sort(
+        (a, b) =>
+          b.createdAt.localeCompare(a.createdAt) || (a.id === b.id ? 0 : a.id > b.id ? -1 : 1),
+      );
+
+    const hits: MuseMessageSearchHit[] = [];
+    for (const msg of candidates) {
+      const text = extractSearchableMuseMessageText(msg.partsJson);
+      if (!matchesMuseSearchTokens(text, tokens)) continue;
+      hits.push({
+        id: msg.id,
+        role: msg.role,
+        snippet: buildMuseMessageSearchSnippet(text, tokens, 240),
+        createdAt: msg.createdAt,
+      });
+      if (hits.length >= limit) break;
+    }
+    return hits;
+  }
+
   async deleteMuseMessage(accountId: string, messageId: string): Promise<void> {
     const existing = this.museMessages.get(messageId);
     if (existing && existing.accountId === accountId) {
@@ -1755,14 +1965,17 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   }
 
   async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {
-    this.museSpaces.set(`${entry.accountId}::${entry.slug}`, { ...entry });
+    this.museSpaces.set(`${entry.accountId}::${entry.slug}`, {
+      ...entry,
+      kind: normalizeMuseSpaceKind(entry.kind),
+    });
   }
 
   async listMuseSpaces(accountId: string): Promise<MuseSpaceRecord[]> {
     return [...this.museSpaces.values()]
       .filter((s) => s.accountId === accountId)
       .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt))
-      .map((s) => ({ ...s }));
+      .map((s) => ({ ...s, kind: normalizeMuseSpaceKind(s.kind) }));
   }
 
   async deleteMuseSpace(accountId: string, slug: string): Promise<void> {

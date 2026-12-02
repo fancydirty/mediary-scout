@@ -210,7 +210,9 @@ export type WorkspaceSection =
 /** Classify the current location into a section. Content routes ("/" or "/w/<id>")
  *  are search by default, library when ?tab=library. Unknown routes → "other". */
 export function workspaceSection(pathname: string, tabParam: string | null): WorkspaceSection {
-  if (pathname.startsWith("/notifications")) return "notifications";
+  if (pathname === "/feed" || pathname.startsWith("/feed/") || pathname.startsWith("/notifications")) {
+    return "notifications";
+  }
   if (pathname.startsWith("/activity")) return "activity";
   if (pathname.startsWith("/settings")) return "settings";
   if (pathname === "/" || /^\/w\/[^/]+\/?$/.test(pathname)) {
@@ -238,7 +240,7 @@ export function switcherTabHref(
     case "search":
       return `${basePath}?tab=search`;
     case "notifications":
-      return globalNavHref("/notifications", activeId);
+      return globalNavHref("/feed", activeId);
     case "activity":
       return globalNavHref("/activity", activeId);
     case "settings":

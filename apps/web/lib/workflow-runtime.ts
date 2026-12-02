@@ -45,6 +45,7 @@ import {
   evaluateProactiveNotificationPolicy,
   isFreeLlmPreset,
   isBlankEnvValue,
+  isUrgentAccountActionNotice,
   llmConfigError,
   matchesProactiveMutedKeyword,
   parseProactivePolicy,
@@ -2360,7 +2361,7 @@ export async function pushNotificationsSince(
    *  `workflowRunId`: push only that run's notifications (its own record or its
    *  per-season ones). A queued run passes its own id, since other runs going beside
    *  it write notifications in the same window and each pushes its own when it finishes. */
-  opts: { sweep?: boolean; workflowRunId?: string } = {},
+  opts: { sweep?: boolean; workflowRunId?: string; now?: Date } = {},
 ): Promise<void> {
   try {
     // Cross-account: the drain/sweep may have completed runs for several accounts.
@@ -2409,7 +2410,7 @@ export async function pushNotificationsSince(
       const proactivePolicy = parseProactivePolicy(
         await settings.getSetting(MUSE_PROACTIVE_SETTING_KEY).catch(() => null),
       );
-      const pushNow = new Date();
+      const pushNow = opts.now ?? new Date();
       // Source-drive tags: only when this account has ≥2 drives mounted (else the
       // map is empty and no message carries a source). Resolution is null/unknown
       // safe (legacy run or unbound drive → that entry is simply not tagged).
@@ -2418,13 +2419,19 @@ export async function pushNotificationsSince(
 
       const notifications = entries.map((entry) => entry.notification);
       // A scheduled sweep touches many shows; collapse this account's into ONE
-      // digest. User-triggered events stay per-resource — each its own message.
-      // Filter muted keywords per scheduled item BEFORE building the digest so one muted
-      // show never suppresses unrelated shows in the same daily sweep.
-      const scheduled = scheduledDigestItems(notifications, { skipIfOnlyRoutine: opts.sweep !== true }).filter(
-        (item) => !matchesProactiveMutedKeyword(proactivePolicy, item),
+      // digest. User-triggered events AND urgent drive-offline alerts (even if raised
+      // during a scheduled patrol) stay individual so quiet hours never swallow an
+      // urgent account-action notice into a suppressed daily digest.
+      const nonUrgentNotifications = notifications.filter(
+        (notification) => !isUrgentAccountActionNotice(notification),
       );
-      const individual = notifications.filter((notification) => notification.trigger !== "scheduled");
+      const scheduled = scheduledDigestItems(nonUrgentNotifications, {
+        skipIfOnlyRoutine: opts.sweep !== true,
+      }).filter((item) => !matchesProactiveMutedKeyword(proactivePolicy, item));
+      const individual = notifications.filter(
+        (notification) =>
+          notification.trigger !== "scheduled" || isUrgentAccountActionNotice(notification),
+      );
 
       for (const notification of individual) {
         const policyDecision = evaluateProactiveNotificationPolicy({

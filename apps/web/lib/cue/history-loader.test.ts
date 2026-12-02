@@ -1,0 +1,170 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { InMemoryWorkflowRepository, type NotificationEvent } from "@media-track/workflow";
+
+vi.mock("server-only", () => ({}));
+
+let repo = new InMemoryWorkflowRepository();
+const ACCOUNT_ID = "acct_default";
+
+vi.mock("../demo-mode", () => ({
+  isDemoMode: () => false,
+}));
+
+vi.mock("./brain-files", () => ({
+  loadCueBrainDocs: async () => [],
+  loadMuseBrainDocs: async () => [],
+}));
+
+vi.mock("../workflow-runtime", async () => {
+  const actual = await vi.importActual<typeof import("../workflow-runtime")>("../workflow-runtime");
+  return {
+    ...actual,
+    ensureDemoSeeded: async () => undefined,
+    getCurrentAccountId: async () => ACCOUNT_ID,
+    getActiveWorkspaceScope: async () => ({ accountId: ACCOUNT_ID, connectedStorageId: null }),
+    getWorkflowRepository: () => repo,
+    getAccountScopedSettings: (acctId: string) => actual.getAccountScopedSettings(acctId, repo),
+  };
+});
+
+import { loadCueHistoryData } from "./history-loader";
+
+describe("loadCueHistoryData attentionItems + skills SSR payload (§2.3, §2.6)", () => {
+  beforeEach(() => {
+    repo = new InMemoryWorkflowRepository();
+  });
+
+  it("populates drive_frozen, retriable_failed_run, transfer_failed, foreign_work_detected, and built-in skills while excluding routine no_coverage", async () => {
+    const now = new Date().toISOString();
+
+    await repo.upsertConnectedStorage({
+      id: "cs_frozen_1",
+      accountId: ACCOUNT_ID,
+      provider: "pan115",
+      providerUid: "u_115",
+      label: "115 主力盘",
+      payload: {},
+      createdAt: now,
+    });
+    await repo.setConnectedStorageStatus("cs_frozen_1", "frozen", "会话已过期", now);
+
+    await repo.saveWorkflowRunSnapshot({
+      accountId: ACCOUNT_ID,
+      connectedStorageId: "cs_frozen_1",
+      title: {
+        id: "tmdb_movie_693134",
+        tmdbId: 693134,
+        type: "movie",
+        title: "沙丘2",
+        originalTitle: "Dune: Part Two",
+        year: 2024,
+        aliases: [],
+      },
+      season: {
+        id: "tmdb_movie_693134_s1",
+        mediaTitleId: "tmdb_movie_693134",
+        seasonNumber: 1,
+        status: "active",
+        qualityPreference: "4K",
+        storageDirectoryId: "dir_1",
+        totalEpisodes: 1,
+        latestAiredEpisode: 1,
+        latestAiredSource: "metadata",
+      },
+      workflowRun: {
+        id: "run_retriable_1",
+        kind: "movie_init",
+        status: "failed",
+        trackedSeasonId: "tmdb_movie_693134_s1",
+        startedAt: now,
+        finishedAt: now,
+        auditEvents: [],
+      },
+      episodes: [],
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+
+    const notifications: NotificationEvent[] = [
+      {
+        id: "n_retriable",
+        workflowRunId: "run_retriable_1_s1",
+        kind: "transfer_failed",
+        title: "沙丘2 获取失败",
+        body: "网盘连接超时",
+        createdAt: now,
+      },
+      {
+        id: "n_failed_no_snap",
+        workflowRunId: "run_non_retriable",
+        kind: "transfer_failed",
+        title: "星际穿越 获取异常",
+        body: "候选死链",
+        createdAt: now,
+      },
+      {
+        id: "n_foreign",
+        workflowRunId: "run_foreign_2",
+        kind: "foreign_work_detected",
+        title: "检测到其他作品",
+        body: "目录出现未知影片",
+        createdAt: now,
+      },
+      {
+        id: "n_nocov",
+        workflowRunId: "run_3",
+        kind: "no_coverage",
+        title: "未找到资源",
+        body: "暂未搜到新集",
+        createdAt: now,
+      },
+    ];
+    vi.spyOn(repo, "listNotifications").mockResolvedValue(notifications);
+
+    const payload = await loadCueHistoryData();
+
+    // Built-in Umbrella Skills loaded on SSR without extra roundtrip
+    expect(payload.skills.map((s) => s.slug)).toEqual(["taste-curation", "source-and-subtitles"]);
+
+    expect(
+      payload.attentionItems.map((item) => ({
+        id: item.id,
+        kind: item.kind,
+        workflowRunId: item.workflowRunId ?? null,
+        actionHref: item.actionHref ?? null,
+        actionLabel: item.actionLabel ?? null,
+      })),
+    ).toEqual([
+      {
+        id: "drive_cs_frozen_1",
+        kind: "drive_frozen",
+        workflowRunId: null,
+        actionHref: "/settings?tab=drives",
+        actionLabel: "去重新绑定",
+      },
+      {
+        id: "n_retriable",
+        kind: "retriable_failed_run",
+        workflowRunId: "run_retriable_1",
+        actionHref: null,
+        actionLabel: "重试",
+      },
+      {
+        id: "n_failed_no_snap",
+        kind: "transfer_failed",
+        workflowRunId: "run_non_retriable",
+        actionHref: null,
+        actionLabel: null,
+      },
+      {
+        id: "n_foreign",
+        kind: "foreign_work_detected",
+        workflowRunId: "run_foreign_2",
+        actionHref: "/foreign-work/run_foreign_2",
+        actionLabel: "去核查处理",
+      },
+    ]);
+  });
+});

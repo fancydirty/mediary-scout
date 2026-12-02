@@ -200,7 +200,7 @@ export function isWithinQuietHours(window: QuietHoursWindow, now: Date, timezone
   return cur >= window.startMinutes || cur < window.endMinutes;
 }
 
-function isUrgentAccountActionNotice(notification: NotificationEvent): boolean {
+export function isUrgentAccountActionNotice(notification: NotificationEvent): boolean {
   const hay = `${notification.title} ${notification.body} ${notification.report?.lines?.join(" ") ?? ""}`;
   if (notification.kind === "transfer_failed") {
     return /掉线|过期|重新绑定|重新扫码|认证失败|登录失效|冻结/i.test(hay);

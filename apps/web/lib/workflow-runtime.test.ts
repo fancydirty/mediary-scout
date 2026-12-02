@@ -1906,6 +1906,132 @@ describe("pushNotificationsSince — SSRF & DNS-pinning guard on single + digest
     expect(dispatched).toHaveLength(2);
     expect(dispatched.every((d) => d.url === "https://hooks.example.com/ok" && d.redirect === "error")).toBe(true);
   });
+
+  it("suppresses scheduled sweep digest push during PROACTIVE.md quiet hours while keeping in-app DB notifications intact and letting urgent drive-offline alerts through", async () => {
+    const { pushNotificationsSince } = await import("./workflow-runtime");
+    const { setLlmEndpointTestHooksForTests } = await import("./llm-endpoint-guard");
+
+    const pushedBodies: Array<{ title: string; text: string }> = [];
+    setLlmEndpointTestHooksForTests({
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchImpl: async (_input, init) => {
+        if (typeof init?.body === "string") {
+          pushedBodies.push(JSON.parse(init.body) as { title: string; text: string });
+        }
+        return new Response("ok", { status: 200 });
+      },
+    });
+
+    const repo = new InMemoryWorkflowRepository();
+    await repo.createAccount({
+      id: "acct_quiet",
+      username: "quiet_owner",
+      passwordHash: "h",
+      groupId: null,
+      isOwner: true,
+      createdAt: "2026-12-01T00:00:00.000Z",
+    });
+    await repo.setAccountSetting("acct_quiet", "push_webhook", "https://hooks.example.com/push");
+    await repo.setAccountSetting(
+      "acct_quiet",
+      "muse:brain:proactive",
+      JSON.stringify({
+        content: "# 主动提醒与边界\n\n## 频率与安静时段\n- 安静时段：00:00 – 05:30\n",
+        updatedAt: "2026-12-01T12:00:00.000Z",
+      }),
+    );
+
+    const createdAt = "2026-12-01T18:00:00.000Z"; // 02:00 Asia/Shanghai (inside quiet hours)
+    await repo.saveWorkflowRunSnapshot({
+      accountId: "acct_quiet",
+      connectedStorageId: null,
+      title: {
+        id: "tmdb_tv_999",
+        tmdbId: 999,
+        type: "tv",
+        title: "迷宫饭",
+        originalTitle: "ダンジョン飯",
+        year: 2024,
+        aliases: [],
+      },
+      season: {
+        id: "tmdb_tv_999_s1",
+        mediaTitleId: "tmdb_tv_999",
+        seasonNumber: 1,
+        status: "active",
+        qualityPreference: "4K",
+        storageDirectoryId: "dir_999",
+        totalEpisodes: 24,
+        latestAiredEpisode: 12,
+        latestAiredSource: "metadata",
+      },
+      workflowRun: {
+        id: "run_patrol_1",
+        kind: "type3_monitor",
+        status: "succeeded",
+        trackedSeasonId: "tmdb_tv_999_s1",
+        startedAt: createdAt,
+        finishedAt: createdAt,
+        auditEvents: [],
+      },
+      episodes: [
+        {
+          trackedSeasonId: "tmdb_tv_999_s1",
+          episodeCode: "S01E12",
+          title: "Episode 12",
+          airDate: null,
+          airStatus: "aired",
+          metadataStatus: "confirmed",
+          obtained: true,
+          verifiedFileIds: ["f12"],
+        },
+      ],
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [
+        {
+          id: "n_sched_landed",
+          workflowRunId: "run_patrol_1",
+          kind: "episodes_acquired",
+          title: "迷宫饭",
+          body: "新增 E12",
+          createdAt,
+          trigger: "scheduled",
+          report: {
+            titleName: "迷宫饭",
+            seasonLabel: "第 1 季",
+            status: "airing",
+            lines: ["新增 E12"],
+            newlyObtained: ["E12"],
+            realMissing: [],
+          },
+        },
+        {
+          id: "n_sched_offline",
+          workflowRunId: "run_patrol_1",
+          kind: "transfer_failed",
+          title: "115 网盘掉线",
+          body: "115 登录已过期，网盘已冻结，请重新扫码绑定",
+          createdAt,
+          trigger: "scheduled",
+        },
+      ],
+    });
+
+    await pushNotificationsSince(repo, "2026-12-01T17:55:00.000Z", {
+      sweep: true,
+      now: new Date("2026-12-01T18:05:00.000Z"), // 02:05 Asia/Shanghai
+    });
+
+    // Scheduled digest is suppressed during quiet hours, while urgent drive-offline alert still goes out!
+    expect(pushedBodies).toHaveLength(1);
+    expect(pushedBodies[0]?.title).toContain("115 网盘掉线");
+
+    // In-app DB notifications remain 100% persisted for morning /feed timeline!
+    const storedNotices = await repo.listNotifications({ accountId: "acct_quiet", limit: 10 });
+    expect(storedNotices.map((n) => n.id).sort()).toEqual(["n_sched_landed", "n_sched_offline"]);
+  });
 });
 
 describe("QR login completion pre-auth ordering (no unauthenticated upstream drive calls)", () => {

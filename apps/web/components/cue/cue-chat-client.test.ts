@@ -1,0 +1,273 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import type { CueHistoryResponse } from "../../app/api/cue/history/route";
+import type { CueUIMessage } from "../../lib/cue/shared";
+
+const inspectorSpy = vi.fn();
+
+vi.mock("streamdown", () => ({
+  Streamdown: ({ children }: { children: import("react").ReactNode }) =>
+    createElement("div", null, children),
+}));
+vi.mock("next/link", () => ({
+  default: ({ children, ...props }: Record<string, unknown>) =>
+    createElement("a", props, children as never),
+}));
+vi.mock("next/navigation", () => ({
+  useSearchParams: () => new URLSearchParams(),
+}));
+vi.mock("use-stick-to-bottom", () => ({
+  useStickToBottom: () => ({
+    scrollRef: { current: null },
+    contentRef: { current: null },
+    isAtBottom: true,
+    scrollToBottom: vi.fn(),
+  }),
+}));
+vi.mock("@ai-sdk/react", () => ({
+  useChat: ({ messages }: { messages: CueUIMessage[] }) => ({
+    messages,
+    setMessages: vi.fn(),
+    sendMessage: vi.fn(),
+    addToolApprovalResponse: vi.fn(),
+    addToolOutput: vi.fn(),
+    stop: vi.fn(),
+    regenerate: vi.fn(),
+    clearError: vi.fn(),
+    status: "ready",
+    error: undefined,
+  }),
+}));
+vi.mock("../cinema-overlay-context", () => ({
+  useCinemaOverlay: () => ({
+    openMediaSheet: vi.fn(),
+    refreshActivity: vi.fn(),
+    showToast: vi.fn(),
+  }),
+}));
+vi.mock("./cue-approval-deck", () => ({
+  LegacyConfirmationBadge: () => null,
+  CueApprovalDeck: () => createElement("div", { "data-testid": "approval" }, "approval-card"),
+}));
+vi.mock("./cue-companion-inspector", () => ({
+  CueCompanionInspector: (props: Record<string, unknown>) => {
+    inspectorSpy(props);
+    return null;
+  },
+}));
+
+import { CueChatClient, CueMessageBubble } from "./cue-chat-client";
+
+const noop = () => undefined;
+
+describe("CueMessageBubble & CueChatClient", () => {
+  it("renders askUserChoice & proposeCollection cards cleanly without redundant UI-3 copy or /spaces links", () => {
+    const message = {
+      id: "assistant-1",
+      role: "assistant",
+      metadata: {},
+      parts: [
+        { type: "step-start" },
+        {
+          type: "tool-askUserChoice",
+          toolCallId: "choice-1",
+          state: "input-available",
+          input: {
+            question: "选择要看的电影",
+            options: [
+              { id: "dune1", label: "沙丘 (2021)" },
+              { id: "dune2", label: "沙丘2 (2024)" },
+            ],
+          },
+        },
+        { type: "step-start" },
+        { type: "text", text: "已按你的确认继续处理。" },
+        {
+          type: "tool-proposeCollection",
+          toolCallId: "coll-1",
+          state: "output-available",
+          input: {
+            title: "周末陪家人看",
+            description: "轻松高分合家欢精选",
+            items: [{ tmdbId: 157336, mediaType: "movie", title: "星际穿越", year: 2014 }],
+          },
+          output: {
+            title: "周末陪家人看",
+            description: "轻松高分合家欢精选",
+            items: [{ tmdbId: 157336, mediaType: "movie", title: "星际穿越", year: 2014 }],
+          },
+        },
+        {
+          type: "tool-acquireSeries",
+          toolCallId: "acquire-1",
+          state: "approval-requested",
+          approval: { id: "approval-1" },
+          input: { title: "沙丘", tmdbId: 1, mediaType: "tv", reason: "开始获取" },
+        },
+      ],
+    } as unknown as CueUIMessage;
+
+    const html = renderToStaticMarkup(
+      createElement(CueMessageBubble, {
+        message,
+        drives: [],
+        undoneMemoryKeys: {},
+        isHistoricalAssistant: false,
+        isStreamingThis: false,
+        isLatestAssistant: true,
+        busy: false,
+        isDemo: false,
+        onApprove: noop,
+        onReject: noop,
+        onRetryInterrupted: noop,
+        onSelectUserChoice: noop,
+        onRetryUserChoice: noop,
+        onRequestFromChoice: noop,
+        onUndoMemory: noop,
+        onOpenBrain: noop,
+        onRegenerate: noop,
+        onDelete: noop,
+        onToast: noop,
+      }),
+    );
+
+    expect(html.indexOf("选择要看的电影")).toBeGreaterThanOrEqual(0);
+    expect(html.indexOf("选择要看的电影")).toBeLessThan(html.indexOf("已按你的确认继续处理。"));
+    expect(html.indexOf("已按你的确认继续处理。")).toBeLessThan(html.indexOf("专属片单提案"));
+    expect(html.indexOf("专属片单提案")).toBeLessThan(html.indexOf("approval-card"));
+
+    // UI-3: radiogroup + radio semantics, zero redundant "选 1 / 直接点选 / 生成确认卡" copy
+    expect(html).toContain('role="radiogroup"');
+    expect(html).toContain('role="radio"');
+    expect(html).not.toContain("2 选 1");
+    expect(html).not.toContain("直接点选上方一项");
+    expect(html).not.toContain("生成确认卡");
+
+    // proposeCollection card renders "保存片单" and zero legacy /spaces links
+    expect(html).toContain("保存片单");
+    expect(html).not.toContain("/spaces");
+  });
+
+  it("renders floating glass pills without double border-b header bar (UI-2) and passes initial skills to CueCompanionInspector", () => {
+    inspectorSpy.mockClear();
+    const emptyHistory: CueHistoryResponse = {
+      accountId: "acct_1",
+      messages: [],
+      hasMore: false,
+      nextBeforeCursor: null,
+      recaps: [],
+      memories: [],
+      brainDocs: [],
+      skills: [
+        {
+          slug: "taste-curation",
+          title: "选片与策展手艺",
+          subtitle: "推荐分寸与零剧透铁律",
+          content: "# 选片手艺",
+          locked: false,
+          updatedAt: null,
+        },
+      ],
+      drives: [],
+      activeQueueCount: 0,
+      attentionItems: [],
+      modelLabel: "Gemini",
+      compactedCount: 0,
+      rollingSummary: null,
+      isDemo: false,
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(CueChatClient, {
+        initialHistory: emptyHistory,
+        initialNowIso: "2026-12-02T00:00:00.000Z",
+      }),
+    );
+
+    expect(html).toContain('aria-label="添加图片或字幕文件"');
+    expect(html).not.toContain('aria-label="打开影伴档案与记忆"');
+    expect(html).toContain('accept="image/jpeg,image/png,image/webp,.srt,.ass,.ssa,.vtt"');
+    // UI-2: floating top gradient scrim + glass pills instead of border-b top header bar
+    expect(html).toContain("pointer-events-none absolute inset-x-0 top-0");
+    expect(html).not.toContain("border-b border-[var(--m2-rule-subtle)]/70 bg-[var(--m2-paper)]/95");
+    expect(inspectorSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        open: false,
+        skills: expect.arrayContaining([expect.objectContaining({ slug: "taste-curation" })]),
+      }),
+    );
+  });
+
+  it("normalizes legacy /api/muse/attachments/... and renders /api/cue/attachments/... while rejecting external/data URLs (§2.2)", () => {
+    const userMsg = {
+      id: "user-att-1",
+      role: "user",
+      metadata: {},
+      parts: [
+        {
+          type: "file",
+          mediaType: "image/png",
+          filename: "gundam-poster.png",
+          url: "/api/muse/attachments/matt_0123456789abcdef01234567",
+        },
+        {
+          type: "file",
+          mediaType: "text/x-ssa",
+          filename: "Gundam00.S01E01.chs.ass",
+          url: "/api/cue/attachments/matt_fedcba9876543210fedcba98",
+        },
+        {
+          type: "file",
+          mediaType: "image/png",
+          filename: "evil-external.png",
+          url: "https://evil.example.com/pixel.png",
+        },
+        {
+          type: "file",
+          mediaType: "image/png",
+          filename: "evil-data.png",
+          url: "data:image/png;base64,AAAA",
+        },
+        {
+          type: "text",
+          text: "看看这张海报和字幕",
+        },
+      ],
+    } as unknown as CueUIMessage;
+
+    const html = renderToStaticMarkup(
+      createElement(CueMessageBubble, {
+        message: userMsg,
+        drives: [],
+        undoneMemoryKeys: {},
+        isHistoricalAssistant: false,
+        isStreamingThis: false,
+        isLatestAssistant: false,
+        busy: false,
+        isDemo: false,
+        onApprove: noop,
+        onReject: noop,
+        onRetryInterrupted: noop,
+        onSelectUserChoice: noop,
+        onRetryUserChoice: noop,
+        onRequestFromChoice: noop,
+        onUndoMemory: noop,
+        onOpenBrain: noop,
+        onRegenerate: noop,
+        onDelete: noop,
+        onToast: noop,
+      }),
+    );
+
+    expect(html).toContain('src="/api/cue/attachments/matt_0123456789abcdef01234567"');
+    expect(html).not.toContain('src="/api/muse/attachments/');
+    expect(html).toContain('alt="gundam-poster.png"');
+    expect(html).toContain("ASS");
+    expect(html).toContain("看看这张海报和字幕");
+    expect(html).not.toContain("evil.example.com");
+    expect(html).not.toContain("evil-external.png");
+    expect(html).not.toContain("evil-data.png");
+    expect(html).not.toContain("data:image/png");
+  });
+});

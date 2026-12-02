@@ -654,7 +654,7 @@ export interface MuseMessageRecord {
   createdAt: string;
 }
 
-export type MuseSpaceKind = "tonight" | "schedule" | "health" | "custom";
+export type MuseSpaceKind = "tonight" | "schedule" | "health" | "custom" | "collection";
 
 /** A declarative living Space composed strictly from pre-built UI blocks + filter rules. */
 export interface MuseSpaceRecord {

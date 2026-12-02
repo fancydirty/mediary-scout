@@ -11,7 +11,7 @@ import {
   CHANNEL_WX_SYNC_BUF_KEY,
   getWeixinConfig,
   maskSecretToken,
-} from "../../../../../../lib/muse/channel-store";
+} from "../../../../../../lib/cue/channel-store";
 import {
   claimAndPersistWeixinBinding,
   completeWeixinQrSession,
@@ -20,7 +20,7 @@ import {
   releaseWeixinQrSessionClaim,
   updateWeixinQrSessionBaseUrl,
   type ClaimWeixinQrSessionResult,
-} from "../../../../../../lib/muse/wechat-qr-sessions";
+} from "../../../../../../lib/cue/wechat-qr-sessions";
 import { isSameOriginMutation } from "../../../../../../lib/subtitle-api-auth";
 import { getCurrentAccountId, getWorkflowRepository } from "../../../../../../lib/workflow-runtime";
 
