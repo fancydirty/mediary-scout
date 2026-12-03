@@ -7,6 +7,8 @@ const mockInProgress: Array<Record<string, unknown>> = [];
 const mockStates: Array<Record<string, unknown>> = [];
 const mockProgressRows: Array<Record<string, unknown>> = [];
 const mockEnrichments: Array<Record<string, unknown>> = [];
+const mockEpisodeCopies: Array<Record<string, unknown>> = [];
+const mockNotifications: Array<Record<string, unknown>> = [];
 
 vi.mock("./library-catalog", () => ({
   getLibraryWall: vi.fn(async () => mockWall),
@@ -23,8 +25,10 @@ vi.mock("./workflow-runtime", () => ({
     listTrackedSeasonStates: async () => mockStates,
     listPlaybackProgress: async () => mockProgressRows,
     listConnectedStorages: async () => [],
-    listNotifications: async () => [],
+    listNotifications: async () => mockNotifications,
     listTmdbEnrichments: async () => mockEnrichments,
+    listEpisodeCopiesForSeasons: async (seasonIds: readonly string[]) =>
+      mockEpisodeCopies.filter((c) => seasonIds.includes(String(c.trackedSeasonId))),
   }),
 }));
 
@@ -196,13 +200,15 @@ describe("cinema-library hero selection & metadata", () => {
   });
 });
 
-describe("getCinemaLibraryData anime enrichment and playable in-progress preservation", () => {
+describe("getCinemaLibraryData anime enrichment, Up Next promotion, 15-item caps, and Recently Added", () => {
   beforeEach(() => {
     mockWall.length = 0;
     mockInProgress.length = 0;
     mockStates.length = 0;
     mockProgressRows.length = 0;
     mockEnrichments.length = 0;
+    mockEpisodeCopies.length = 0;
+    mockNotifications.length = 0;
   });
 
   it("enriches anime via tv:<tmdbId> key and preserves playable in-progress series across Poster Wall, Continue Watching, and Hero while hiding unplayable brand-new in-progress titles from Poster Wall", async () => {
@@ -314,19 +320,270 @@ describe("getCinemaLibraryData anime enrichment and playable in-progress preserv
 
     const data = await getCinemaLibraryData();
 
-    // Anime picks up tv:<tmdbId> enrichment cleanly
     const jjk = data.posterEntries.find((e) => e.tmdbId === 95479);
     expect(jjk?.genres).toEqual(["奇幻", "动作", "动画"]);
     expect(jjk?.runtimeMinutes).toBe(24);
 
-    // Already-playable in-progress series stays in posterEntries (Spaces/Calendar/Muse/Wall),
-    // while unplayable brand-new in-progress items remain hidden from posterEntries!
     expect(data.posterEntries.some((e) => e.tmdbId === 1399)).toBe(true);
     expect(data.posterEntries.some((e) => e.tmdbId === 99999)).toBe(false);
 
-    // Already-playable ongoing series with active run is NEVER dropped from Continue Watching or Hero!
     expect(data.continueWatching.map((c) => c.tmdbId)).toEqual([1399]);
+    expect(data.continueWatching[0]?.isUpNext).toBe(false);
     expect(data.heroItems[0]?.tmdbId).toBe(1399);
     expect(data.heroItems.map((h) => h.tmdbId)).toEqual([1399, 95479]);
+  });
+
+  it("promotes finished series episodes to Up Next when a subsequent obtained episode exists (including cross-season) while never resurrecting older half-watched episodes when caught up", async () => {
+    mockWall.push(
+      {
+        tmdbId: 95396,
+        title: "人生切割术",
+        year: 2022,
+        type: "tv",
+        posterPath: "/sev.jpg",
+        seasonCount: 1,
+        obtainedEpisodes: 6,
+        totalAiredEpisodes: 6,
+        totalEpisodes: 9,
+        releaseDate: "2022-02-18",
+        state: "partial",
+        airing: true,
+      },
+      {
+        tmdbId: 209867,
+        title: "葬送的芙莉莲",
+        year: 2023,
+        type: "anime",
+        posterPath: "/frieren.jpg",
+        seasonCount: 2,
+        obtainedEpisodes: 13,
+        totalAiredEpisodes: 13,
+        totalEpisodes: 24,
+        releaseDate: "2023-09-29",
+        state: "partial",
+        airing: true,
+      },
+      {
+        tmdbId: 1396,
+        title: "绝命毒师",
+        year: 2008,
+        type: "tv",
+        posterPath: "/bb.jpg",
+        seasonCount: 1,
+        obtainedEpisodes: 5,
+        totalAiredEpisodes: 6,
+        totalEpisodes: 7,
+        releaseDate: "2008-01-20",
+        state: "partial",
+        airing: true,
+      },
+      {
+        tmdbId: 693134,
+        title: "沙丘 2",
+        year: 2024,
+        type: "movie",
+        posterPath: "/dune2.jpg",
+        seasonCount: 1,
+        obtainedEpisodes: 1,
+        totalAiredEpisodes: 1,
+        totalEpisodes: 1,
+        releaseDate: "2024-03-01",
+        state: "complete",
+        airing: false,
+      },
+    );
+
+    mockStates.push(
+      {
+        title: { tmdbId: 95396, type: "tv", title: "人生切割术", backdropPath: "/sev-bd.jpg" },
+        season: { id: "ts_sev_s1", seasonNumber: 1 },
+        episodes: [
+          { episodeCode: "S01E05", obtained: true },
+          { episodeCode: "S01E06", obtained: true },
+        ],
+      },
+      {
+        title: { tmdbId: 209867, type: "anime", title: "葬送的芙莉莲", backdropPath: "/fr-bd.jpg" },
+        season: { id: "ts_fr_s1", seasonNumber: 1 },
+        episodes: [{ episodeCode: "S01E12", obtained: true }],
+      },
+      {
+        title: { tmdbId: 209867, type: "anime", title: "葬送的芙莉莲", backdropPath: "/fr-bd.jpg" },
+        season: { id: "ts_fr_s2", seasonNumber: 2 },
+        episodes: [{ episodeCode: "S02E01", obtained: true }],
+      },
+      {
+        title: { tmdbId: 1396, type: "tv", title: "绝命毒师", backdropPath: "/bb-bd.jpg" },
+        season: { id: "ts_bb_s1", seasonNumber: 1 },
+        episodes: [
+          { episodeCode: "S01E02", obtained: true },
+          { episodeCode: "S01E05", obtained: true },
+          { episodeCode: "S01E06", obtained: false }, // NOT obtained yet
+        ],
+      },
+    );
+
+    mockProgressRows.push(
+      // Series 1: S01E05 finished -> S01E06 obtained -> Up Next!
+      {
+        accountId: "acct_default",
+        mediaType: "tv",
+        tmdbId: 95396,
+        seasonNumber: 1,
+        episodeNumber: 5,
+        positionTicks: 0,
+        durationTicks: 3_000 * 10_000_000,
+        played: true,
+        lastPlayedAt: "2026-12-03T12:00:00.000Z",
+      },
+      // Series 2: S01E12 finale finished -> S02E01 obtained -> Cross-season Up Next!
+      {
+        accountId: "acct_default",
+        mediaType: "anime",
+        tmdbId: 209867,
+        seasonNumber: 1,
+        episodeNumber: 12,
+        positionTicks: 0,
+        durationTicks: 1_440 * 10_000_000,
+        played: true,
+        lastPlayedAt: "2026-12-03T11:00:00.000Z",
+      },
+      // Series 3: S01E05 finished, S01E06 NOT obtained, older S01E02 half-watched -> MUST NOT resurrect S01E02 or promote S01E06!
+      {
+        accountId: "acct_default",
+        mediaType: "tv",
+        tmdbId: 1396,
+        seasonNumber: 1,
+        episodeNumber: 5,
+        positionTicks: 0,
+        durationTicks: 2_800 * 10_000_000,
+        played: true,
+        lastPlayedAt: "2026-12-03T10:00:00.000Z",
+      },
+      {
+        accountId: "acct_default",
+        mediaType: "tv",
+        tmdbId: 1396,
+        seasonNumber: 1,
+        episodeNumber: 2,
+        positionTicks: 900 * 10_000_000,
+        durationTicks: 2_800 * 10_000_000,
+        played: false,
+        lastPlayedAt: "2026-12-01T10:00:00.000Z",
+      },
+      // Movie finished -> never promoted to Up Next
+      {
+        accountId: "acct_default",
+        mediaType: "movie",
+        tmdbId: 693134,
+        seasonNumber: 1,
+        episodeNumber: 1,
+        positionTicks: 0,
+        durationTicks: 9_600 * 10_000_000,
+        played: true,
+        lastPlayedAt: "2026-12-03T13:00:00.000Z",
+      },
+    );
+
+    const data = await getCinemaLibraryData();
+
+    expect(data.continueWatching.map((item) => item.tmdbId)).toEqual([95396, 209867]);
+    expect(data.continueWatching[0]).toMatchObject({
+      tmdbId: 95396,
+      isUpNext: true,
+      seasonNumber: 1,
+      episodeNumber: 6,
+      progressPercent: 0,
+      subtitle: "人生切割术 · 第 1 季第 6 集",
+      remainingLabel: "接着看第 6 集",
+    });
+    expect(data.continueWatching[1]).toMatchObject({
+      tmdbId: 209867,
+      isUpNext: true,
+      seasonNumber: 2,
+      episodeNumber: 1,
+      progressPercent: 0,
+      subtitle: "葬送的芙莉莲 · 第 2 季第 1 集",
+      remainingLabel: "接着看第 1 集",
+    });
+  });
+
+  it("caps continueWatching and recentlyAdded at 15 items and orders recentlyAdded by episode_copies.recordedAt + acquisition notifications", async () => {
+    for (let i = 1; i <= 18; i += 1) {
+      const id = 5000 + i;
+      const day = String(i).padStart(2, "0");
+      mockWall.push({
+        tmdbId: id,
+        title: `测试影片 ${i}`,
+        year: 2024,
+        type: "movie",
+        posterPath: `/p-${id}.jpg`,
+        seasonCount: 1,
+        obtainedEpisodes: 1,
+        totalAiredEpisodes: 1,
+        totalEpisodes: 1,
+        releaseDate: `2024-01-${day}`,
+        state: "complete",
+        airing: false,
+      });
+      mockStates.push({
+        title: { tmdbId: id, type: "movie", title: `测试影片 ${i}` },
+        season: { id: `ts_${id}`, seasonNumber: 1 },
+        episodes: [{ episodeCode: "S01E01", obtained: true }],
+      });
+      mockProgressRows.push({
+        accountId: "acct_default",
+        mediaType: "movie",
+        tmdbId: id,
+        seasonNumber: 1,
+        episodeNumber: 1,
+        positionTicks: 1_800 * 10_000_000,
+        durationTicks: 7_200 * 10_000_000,
+        played: false,
+        lastPlayedAt: `2026-11-${day}T10:00:00.000Z`,
+      });
+      mockEpisodeCopies.push({
+        trackedSeasonId: `ts_${id}`,
+        episodeCode: "S01E01",
+        storageId: "sto_1",
+        fileIds: [`f_${id}`],
+        sizeBytes: 1024,
+        quality: "4K",
+        runId: `run_${id}`,
+        recordedAt: `2026-10-${day}T08:00:00.000Z`,
+        fileStatus: "present",
+      });
+    }
+
+    // Newer acquisition notification bumps item #2 (tmdbId 5002) to the very top of recentlyAdded!
+    mockNotifications.push({
+      id: "notif_bump_5002",
+      workflowRunId: "run_bump",
+      kind: "episode_replaced",
+      title: "测试影片 2",
+      body: "已替换片源",
+      createdAt: "2026-12-03T09:00:00.000Z",
+      report: {
+        titleName: "测试影片 2",
+        seasonLabel: null,
+        status: "replaced",
+        lines: [],
+        newlyObtained: [],
+        realMissing: [],
+        tmdbId: 5002,
+        mediaType: "movie",
+      },
+    });
+
+    const data = await getCinemaLibraryData();
+
+    expect(data.continueWatching).toHaveLength(15);
+    expect(data.continueWatching[0]?.tmdbId).toBe(5018);
+    expect(data.continueWatching[14]?.tmdbId).toBe(5004);
+
+    expect(data.recentlyAdded).toHaveLength(15);
+    expect(data.recentlyAdded?.[0]?.tmdbId).toBe(5002);
+    expect(data.recentlyAdded?.[0]?.addedAt).toBe("2026-12-03T09:00:00.000Z");
+    expect(data.recentlyAdded?.[1]?.tmdbId).toBe(5018);
   });
 });

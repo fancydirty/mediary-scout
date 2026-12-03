@@ -1,7 +1,6 @@
 import { Suspense } from "react";
 import { connection } from "next/server";
 import { AcquiringPoller } from "../components/acquiring-poller";
-import { AccountIdentityLoader } from "../components/account-identity-loader";
 import { CinemaLibraryClient, type InitialOpenMediaTarget } from "../components/cinema-library-client";
 import { CinemaShell } from "../components/cinema-shell";
 import { DemoSessionLibrary } from "../components/demo-session-library";
@@ -72,14 +71,8 @@ async function HomeSurface({
   return (
     <CinemaShell
       active="library"
-      storageId={activeStorageId}
       libraryCount={data.libraryCount}
       hasSpaceAttention={data.hasSpaceAttention}
-      accountSlot={
-        <Suspense fallback={null}>
-          <AccountIdentityLoader />
-        </Suspense>
-      }
     >
       {data.inProgress.length > 0 ? <AcquiringPoller /> : null}
       <div className="mx-auto max-w-[var(--m2-page-max)] px-[var(--m2-page-gutter)]">

@@ -30,27 +30,159 @@ export function dispatchActivityRefresh(): void {
   }
 }
 
+export function parseOpenMediaFromSearch(search: string): MediaSheetTarget | null {
+  const rawSearch = search.startsWith("?") ? search.slice(1) : search;
+  if (!rawSearch) return null;
+  const params = new URLSearchParams(rawSearch);
+  const openRaw = (params.get("open") ?? "").trim();
+  if (!/^\d+$/.test(openRaw)) return null;
+  const tmdbId = Number(openRaw);
+  if (!Number.isSafeInteger(tmdbId) || tmdbId <= 0) return null;
+  const tRaw = (params.get("t") ?? "").trim();
+  const mediaType: "movie" | "tv" | "anime" | undefined =
+    tRaw === "movie" || tRaw === "tv" || tRaw === "anime" ? tRaw : undefined;
+  return mediaType ? { tmdbId, mediaType } : { tmdbId };
+}
+
+export function buildUrlWithMediaSheet(
+  currentHref: string,
+  target: Pick<MediaSheetTarget, "tmdbId" | "mediaType"> | null,
+): string {
+  const url = new URL(currentHref, "http://localhost");
+  if (target) {
+    url.searchParams.set("open", String(target.tmdbId));
+    if (target.mediaType) {
+      url.searchParams.set("t", target.mediaType);
+    } else {
+      url.searchParams.delete("t");
+    }
+  } else {
+    url.searchParams.delete("open");
+    url.searchParams.delete("t");
+  }
+  const qs = url.searchParams.toString();
+  return `${url.pathname}${qs ? `?${qs}` : ""}${url.hash}`;
+}
+
+export type SheetHistoryOpenTransition =
+  | { kind: "push"; url: string; nextPushed: true }
+  | { kind: "replace"; url: string; nextPushed: boolean }
+  | { kind: "noop"; url: string; nextPushed: boolean };
+
+export type SheetHistoryCloseTransition =
+  | { kind: "back"; nextPushed: false }
+  | { kind: "replace"; url: string; nextPushed: false }
+  | { kind: "noop"; nextPushed: false };
+
+export function computeOpenSheetHistoryTransition(
+  currentHref: string,
+  target: MediaSheetTarget,
+  pushedInSession: boolean,
+): SheetHistoryOpenTransition {
+  const parsedUrl = new URL(currentHref, "http://localhost");
+  const currentInUrl = parseOpenMediaFromSearch(parsedUrl.search);
+  const urlTarget: Pick<MediaSheetTarget, "tmdbId" | "mediaType"> = target.mediaType
+    ? { tmdbId: target.tmdbId, mediaType: target.mediaType }
+    : { tmdbId: target.tmdbId };
+  const nextUrl = buildUrlWithMediaSheet(currentHref, urlTarget);
+
+  if (!currentInUrl) {
+    return { kind: "push", url: nextUrl, nextPushed: true };
+  }
+  if (
+    currentInUrl.tmdbId !== target.tmdbId ||
+    (currentInUrl.mediaType ?? undefined) !== (target.mediaType ?? undefined)
+  ) {
+    return { kind: "replace", url: nextUrl, nextPushed: pushedInSession };
+  }
+  return { kind: "noop", url: nextUrl, nextPushed: pushedInSession };
+}
+
+export function computeCloseSheetHistoryTransition(
+  currentHref: string,
+  pushedInSession: boolean,
+): SheetHistoryCloseTransition {
+  const parsedUrl = new URL(currentHref, "http://localhost");
+  const currentInUrl = parseOpenMediaFromSearch(parsedUrl.search);
+  if (!currentInUrl) {
+    return { kind: "noop", nextPushed: false };
+  }
+  if (pushedInSession) {
+    return { kind: "back", nextPushed: false };
+  }
+  return {
+    kind: "replace",
+    url: buildUrlWithMediaSheet(currentHref, null),
+    nextPushed: false,
+  };
+}
+
 export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
   const [mediaTarget, setMediaTarget] = useState<MediaSheetTarget | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchInitialQuery, setSearchInitialQuery] = useState("");
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pushedHistoryRef = useRef(false);
+
+  const clearOpenFromUrlReplace = useCallback(() => {
+    if (typeof window === "undefined") return;
+    if (parseOpenMediaFromSearch(window.location.search)) {
+      const cleanUrl = buildUrlWithMediaSheet(window.location.href, null);
+      window.history.replaceState(window.history.state, "", cleanUrl);
+    }
+    pushedHistoryRef.current = false;
+  }, []);
 
   const openMediaSheet = useCallback((target: MediaSheetTarget) => {
     setSearchOpen(false);
     setMediaTarget({ ...target });
+
+    if (typeof window !== "undefined") {
+      const transition = computeOpenSheetHistoryTransition(
+        window.location.href,
+        target,
+        pushedHistoryRef.current,
+      );
+      pushedHistoryRef.current = transition.nextPushed;
+      if (transition.kind === "push") {
+        const prevState =
+          typeof window.history.state === "object" && window.history.state !== null
+            ? (window.history.state as Record<string, unknown>)
+            : {};
+        window.history.pushState({ ...prevState, mediarySheet: true }, "", transition.url);
+      } else if (transition.kind === "replace") {
+        window.history.replaceState(window.history.state, "", transition.url);
+      }
+    }
   }, []);
 
   const closeMediaSheet = useCallback(() => {
     setMediaTarget(null);
+
+    if (typeof window !== "undefined") {
+      const transition = computeCloseSheetHistoryTransition(
+        window.location.href,
+        pushedHistoryRef.current,
+      );
+      pushedHistoryRef.current = transition.nextPushed;
+      if (transition.kind === "back") {
+        window.history.back();
+      } else if (transition.kind === "replace") {
+        window.history.replaceState(window.history.state, "", transition.url);
+      }
+    }
   }, []);
 
-  const openSearch = useCallback((initialQuery = "") => {
-    setMediaTarget(null);
-    setSearchInitialQuery(initialQuery);
-    setSearchOpen(true);
-  }, []);
+  const openSearch = useCallback(
+    (initialQuery = "") => {
+      setMediaTarget(null);
+      clearOpenFromUrlReplace();
+      setSearchInitialQuery(initialQuery);
+      setSearchOpen(true);
+    },
+    [clearOpenFromUrlReplace],
+  );
 
   const closeSearch = useCallback(() => {
     setSearchOpen(false);
@@ -70,12 +202,49 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    const syncFromUrl = () => {
+      const target = parseOpenMediaFromSearch(window.location.search);
+      const hasSheetMarker = Boolean(
+        (window.history.state as { mediarySheet?: unknown } | null)?.mediarySheet,
+      );
+      if (target) {
+        pushedHistoryRef.current = hasSheetMarker;
+        setSearchOpen(false);
+        setMediaTarget((prev) =>
+          prev &&
+          prev.tmdbId === target.tmdbId &&
+          (prev.mediaType ?? undefined) === (target.mediaType ?? undefined)
+            ? prev
+            : target,
+        );
+      } else {
+        pushedHistoryRef.current = false;
+        setMediaTarget(null);
+      }
+    };
+
+    const initialTarget = parseOpenMediaFromSearch(window.location.search);
+    if (initialTarget) {
+      pushedHistoryRef.current = Boolean(
+        (window.history.state as { mediarySheet?: unknown } | null)?.mediarySheet,
+      );
+      setMediaTarget((prev) => prev ?? initialTarget);
+    }
+
+    window.addEventListener("popstate", syncFromUrl);
+    return () => window.removeEventListener("popstate", syncFromUrl);
+  }, []);
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setSearchOpen((prev) => {
           const next = !prev;
-          if (next) setMediaTarget(null);
+          if (next) {
+            setMediaTarget(null);
+            clearOpenFromUrlReplace();
+          }
           return next;
         });
       }
@@ -85,7 +254,7 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
       window.removeEventListener("keydown", onKeyDown);
       if (toastTimer.current) clearTimeout(toastTimer.current);
     };
-  }, []);
+  }, [clearOpenFromUrlReplace]);
 
   return (
     <CinemaOverlayContext.Provider

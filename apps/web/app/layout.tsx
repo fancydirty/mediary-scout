@@ -1,8 +1,11 @@
+import { Suspense } from "react";
 import type { Metadata } from "next";
 import { Analytics } from "@vercel/analytics/next";
 import "@fontsource-variable/geist";
 import "@fontsource-variable/fraunces";
 import "./mediary-2.css";
+import { AccountIdentityLoader } from "../components/account-identity-loader";
+import { CinemaPersistentShell } from "../components/cinema-shell";
 import { isDemoMode } from "../lib/demo-mode";
 
 export const metadata: Metadata = {
@@ -36,7 +39,17 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
             </a>
           </div>
         ) : null}
-        {children}
+        <Suspense fallback={<div className="min-h-dvh bg-[var(--m2-paper)]" />}>
+          <CinemaPersistentShell
+            accountSlot={
+              <Suspense fallback={null}>
+                <AccountIdentityLoader />
+              </Suspense>
+            }
+          >
+            {children}
+          </CinemaPersistentShell>
+        </Suspense>
         {/* Vercel Web Analytics — DEMO deploy only: gated on isDemoMode() so a
             self-hosted instance never loads the Vercel insights script (no 404 /
             no third-party beacon off-Vercel). */}
