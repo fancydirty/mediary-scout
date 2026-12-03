@@ -6,14 +6,10 @@ import { FeedClient } from "../../components/feed/feed-client";
 import { NotificationsSeenMarker } from "../../components/notifications-seen-marker";
 import { getFeedPageData } from "../../lib/feed/feed-server-data";
 
-export default function FeedPage({
-  searchParams,
-}: {
-  searchParams?: Promise<{ w?: string }>;
-}) {
+export default function FeedPage() {
   return (
     <Suspense fallback={<FeedShellFallback />}>
-      <FeedSurface searchParams={searchParams} />
+      <FeedSurface />
     </Suspense>
   );
 }
@@ -33,20 +29,13 @@ function FeedShellFallback() {
   );
 }
 
-async function FeedSurface({
-  searchParams,
-}: {
-  searchParams?: Promise<{ w?: string }> | undefined;
-}) {
+async function FeedSurface() {
   await connection();
-  const params = searchParams ? await searchParams : undefined;
-  const rawW = params?.w?.trim() || undefined;
-  const data = await getFeedPageData(rawW);
+  const data = await getFeedPageData();
 
   return (
     <CinemaShell
       active="feed"
-      storageId={data.storageId}
       libraryCount={data.libraryCount}
       hasSpaceAttention={data.hasSpaceAttention}
       accountSlot={

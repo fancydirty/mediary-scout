@@ -1,30 +1,43 @@
 import { describe, expect, it, vi } from "vitest";
-import type { NotificationEvent, TrackedSeasonState } from "@media-track/workflow";
+import type {
+  NotificationEvent,
+  TmdbEnrichmentRecord,
+  TrackedSeasonState,
+} from "@media-track/workflow";
 
 vi.mock("server-only", () => ({}));
 
+import { InMemoryWorkflowRepository } from "@media-track/workflow";
+import * as cinemaLibraryMod from "../cinema-library";
+import * as workflowRuntimeMod from "../workflow-runtime";
 import {
   FEED_TIMELINE_FUTURE_DAYS,
   FEED_TIMELINE_PAST_DAYS,
+  buildEpisodeAirDateLookup,
   buildFeedTimelineDays,
+  getFeedPageData,
+  shanghaiDateIso,
   shanghaiDateKeyFromIso,
 } from "./feed-server-data";
 
 function makeSeriesState(input: {
   tmdbId: number;
   title: string;
+  type?: "tv" | "anime";
   seasonNumber: number;
-  episodes: Array<{ code: string; airDate: string | null; obtained: boolean }>;
+  connectedStorageId?: string | null;
+  status?: "active" | "completed";
+  episodes: Array<{ code: string; airDate: string | null; obtained: boolean; title?: string }>;
 }): TrackedSeasonState {
   const titleId = `tmdb_tv_${input.tmdbId}`;
   const seasonId = `${titleId}_s${input.seasonNumber}`;
   return {
     accountId: "acct_1",
-    connectedStorageId: null,
+    connectedStorageId: input.connectedStorageId ?? null,
     title: {
       id: titleId,
       tmdbId: input.tmdbId,
-      type: "tv",
+      type: input.type ?? "tv",
       title: input.title,
       originalTitle: input.title,
       year: 2025,
@@ -35,7 +48,7 @@ function makeSeriesState(input: {
       id: seasonId,
       mediaTitleId: titleId,
       seasonNumber: input.seasonNumber,
-      status: "active",
+      status: input.status ?? "active",
       qualityPreference: "high",
       storageDirectoryId: "dir_1",
       totalEpisodes: input.episodes.length,
@@ -46,7 +59,7 @@ function makeSeriesState(input: {
       trackedSeasonId: seasonId,
       episodeCode: ep.code,
       airDate: ep.airDate,
-      title: ep.code,
+      title: ep.title ?? ep.code,
       airStatus: ep.obtained ? "aired" : "unaired",
       obtained: ep.obtained,
       metadataStatus: "confirmed",
@@ -82,7 +95,7 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
     expect(days.every((d) => d.badgeCount === 0)).toBe(true);
   });
 
-  it("deduplicates same-day notifications per show/season, merges newlyObtained episodes, ignores routine already_current, and classifies landed vs attention", () => {
+  it("deduplicates same-day notifications per show/season, merges newlyObtained episodes, collects routineChecked without inflating badgeCount, and classifies landed vs attention", () => {
     const nowMs = Date.parse("2026-12-02T10:00:00Z"); // 2026-12-02 18:00 Shanghai
     const trackedStates: TrackedSeasonState[] = [
       makeSeriesState({
@@ -116,18 +129,20 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
         title: "人生切割术 第 2 季",
         body: "新增 S02E05",
         createdAt: "2026-12-02T01:00:00Z",
+        connectedStorageId: "sto_115",
         report: {
           titleName: "人生切割术",
           seasonLabel: "第 2 季",
           status: "airing",
-          lines: ["已获取至第 5 集"],
+          lines: ["已获取至第 5 集", "跨盘分布：115隔离测试 1 集"],
+          driveLabels: ["115隔离测试"],
           newlyObtained: ["E05"],
           realMissing: [],
           tmdbId: 95396,
           mediaType: "tv",
         },
       },
-      // Afternoon run landed E06 on same day -> merges to E05–E06 in one row!
+      // Afternoon run landed E06 on another drive -> merges to E05–E06 in one row with zero driveLabels!
       {
         id: "n_afternoon",
         workflowRunId: "run_2",
@@ -135,11 +150,13 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
         title: "人生切割术 第 2 季",
         body: "新增 S02E06",
         createdAt: "2026-12-02T08:00:00Z",
+        connectedStorageId: "sto_quark",
         report: {
           titleName: "人生切割术",
           seasonLabel: "第 2 季",
           status: "airing",
-          lines: ["已获取至第 6 集"],
+          lines: ["已获取至第 6 集", "跨盘分布：115隔离测试 1 集 · 夸克网盘 1 集"],
+          driveLabels: ["夸克网盘"],
           newlyObtained: ["E06"],
           realMissing: [],
           tmdbId: 95396,
@@ -148,12 +165,41 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
       },
       // Routine already_current sweep -> must NOT count toward badgeCount
       {
-        id: "n_routine",
-        workflowRunId: "run_routine",
+        id: "n_routine_frieren",
+        workflowRunId: "run_routine_1",
         kind: "already_current",
-        title: "例行巡检",
-        body: "无变化",
-        createdAt: "2026-12-02T09:00:00Z",
+        title: "葬送的芙莉莲 第 1 季",
+        body: "已是最新",
+        createdAt: "2026-12-01T22:00:00Z", // 2026-12-02 06:00 Shanghai
+        report: {
+          titleName: "葬送的芙莉莲",
+          seasonLabel: "第 1 季",
+          status: "airing",
+          lines: ["已收齐 9/9 集"],
+          newlyObtained: [],
+          realMissing: [],
+          tmdbId: 209867,
+          mediaType: "anime",
+        },
+      },
+      // Routine already_current for 人生切割术 -> excluded from routineChecked because it already landed today!
+      {
+        id: "n_routine_dup_sev",
+        workflowRunId: "run_routine_2",
+        kind: "already_current",
+        title: "人生切割术 第 2 季",
+        body: "已是最新",
+        createdAt: "2026-12-01T22:00:00Z",
+        report: {
+          titleName: "人生切割术",
+          seasonLabel: "第 2 季",
+          status: "airing",
+          lines: ["已获取至第 5 集"],
+          newlyObtained: [],
+          realMissing: [],
+          tmdbId: 95396,
+          mediaType: "tv",
+        },
       },
       // Yesterday failed transfer with retriable runId
       {
@@ -180,6 +226,10 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
       trackedStates,
       notifications,
       retriableRunIds: new Set(["run_fail_88"]),
+      driveLabelById: new Map([
+        ["sto_115", "115隔离测试"],
+        ["sto_quark", "夸克网盘"],
+      ]),
       nowMs,
     });
 
@@ -188,14 +238,31 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
     expect(yesterday.badgeCount).toBe(1);
     expect(yesterday.attention).toHaveLength(1);
     expect(yesterday.attention[0]?.retriableRunId).toBe("run_fail_88");
+    expect(yesterday.attention[0]?.missingRanges).toEqual(["E03"]);
     // Raw SDK 429 error sanitized to clean Chinese human message
     expect(yesterday.attention[0]?.summary).toContain("限流");
 
     const today = days.find((d) => d.isToday)!;
     expect(today.landed).toHaveLength(1);
     expect(today.landed[0]?.title).toBe("人生切割术");
+    expect(today.landed[0]?.addedRanges).toEqual(["E05–E06"]);
     expect(today.landed[0]?.summary).toContain("E05–E06");
     expect(today.landed[0]?.playable).toBe(true);
+    // Zero everyday storage name spam on normal landed rows
+    expect(today.landed[0]?.driveLabels).toEqual([]);
+    expect(today.landed[0]?.agentLines).toEqual([]);
+
+    // Collapsible routineChecked populated without inflating badgeCount!
+    expect(today.routineTimeLabel).toBe("06:00");
+    expect(today.routineChecked).toHaveLength(1);
+    expect(today.routineChecked[0]).toMatchObject({
+      tmdbId: 209867,
+      mediaType: "anime",
+      title: "葬送的芙莉莲",
+      seasonLabel: "第 1 季",
+      line: "已收齐 9/9 集",
+    });
+
     // 迷雾追凶 has S01E04 airing today and no notification today -> appears in today.scheduled!
     // Meanwhile 人生切割术 already has a landed card today -> NOT duplicated in today.scheduled!
     expect(today.scheduled).toHaveLength(1);
@@ -208,5 +275,438 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
     expect(plusTwo.scheduled).toHaveLength(1);
     expect(plusTwo.scheduled[0]?.label).toBe("更新 S02E07");
     expect(plusTwo.scheduled[0]?.label).not.toContain("守候");
+  });
+
+  it("preserves cross-drive no_coverage & partial report.lines verbatim, cross-checks realMissing against unified trackedStates, and carries selectionPreference", () => {
+    const nowMs = Date.parse("2026-12-03T10:00:00Z"); // 2026-12-03 18:00 Shanghai
+    const trackedStates: TrackedSeasonState[] = [
+      // Show 1 (胆大党): Drive 1 has E01..E08 obtained, E09 still missing across all drives
+      makeSeriesState({
+        tmdbId: 240411,
+        title: "胆大党",
+        type: "anime",
+        seasonNumber: 1,
+        connectedStorageId: "sto_115",
+        episodes: [
+          { code: "S01E07", airDate: null, obtained: true },
+          { code: "S01E08", airDate: null, obtained: true },
+          { code: "S01E09", airDate: null, obtained: false },
+        ],
+      }),
+      // Show 2 (怪兽8号): Drive 1 reported E05 missing in morning, Drive 2 obtained E05 in afternoon!
+      makeSeriesState({
+        tmdbId: 207468,
+        title: "怪兽 8 号",
+        type: "anime",
+        seasonNumber: 1,
+        connectedStorageId: "sto_115",
+        episodes: [{ code: "S01E05", airDate: null, obtained: false }],
+      }),
+      makeSeriesState({
+        tmdbId: 207468,
+        title: "怪兽 8 号",
+        type: "anime",
+        seasonNumber: 1,
+        connectedStorageId: "sto_quark",
+        episodes: [{ code: "S01E05", airDate: null, obtained: true }],
+      }),
+      // Show 3 (流人): pure no_coverage across two drives, E04 still missing
+      makeSeriesState({
+        tmdbId: 113988,
+        title: "流人",
+        type: "tv",
+        seasonNumber: 4,
+        connectedStorageId: "sto_115",
+        episodes: [{ code: "S04E04", airDate: null, obtained: false }],
+      }),
+    ];
+
+    const notifications: NotificationEvent[] = [
+      // Show 1: Drive 1 landed E08 today, E09 still missing; Drive 2 failed because Quark is full
+      {
+        id: "n_ddd_115",
+        workflowRunId: "run_ddd_1",
+        kind: "episodes_restored",
+        title: "胆大党 第 1 季",
+        body: "新增 E08，缺 E09",
+        createdAt: "2026-12-03T01:00:00Z",
+        connectedStorageId: "sto_115",
+        report: {
+          titleName: "胆大党",
+          seasonLabel: "第 1 季",
+          status: "partial",
+          lines: ["本次有新增，仍有已播集数待补"],
+          newlyObtained: ["E08"],
+          realMissing: ["E09"],
+          tmdbId: 240411,
+          mediaType: "anime",
+          selectionPreference: "优先 1080p 简繁内封字幕",
+        },
+      },
+      {
+        id: "n_ddd_quark",
+        workflowRunId: "run_ddd_2",
+        kind: "transfer_failed",
+        title: "胆大党 第 1 季",
+        body: "仅夸克有源但空间已满",
+        createdAt: "2026-12-03T01:05:00Z",
+        connectedStorageId: "sto_quark",
+        report: {
+          titleName: "胆大党",
+          seasonLabel: "第 1 季",
+          status: "failed",
+          lines: ["仅夸克有源但空间已满"],
+          newlyObtained: [],
+          realMissing: ["E07", "E08", "E09"], // E07 & E08 are obtained on Drive 1 -> must resolve to ONLY E09!
+          tmdbId: 240411,
+          mediaType: "anime",
+        },
+      },
+      // Show 2: Morning no_coverage on Drive 1, resolved by Drive 2 in trackedStates + afternoon landing
+      {
+        id: "n_k8_morning",
+        workflowRunId: "run_k8_1",
+        kind: "no_coverage",
+        title: "怪兽 8 号 第 1 季",
+        body: "暂无资源",
+        createdAt: "2026-12-03T00:30:00Z",
+        connectedStorageId: "sto_115",
+        report: {
+          titleName: "怪兽 8 号",
+          seasonLabel: "第 1 季",
+          status: "no_coverage",
+          lines: ["早间巡检暂未出源"],
+          newlyObtained: [],
+          realMissing: ["E05"],
+          tmdbId: 207468,
+          mediaType: "anime",
+        },
+      },
+      {
+        id: "n_k8_afternoon",
+        workflowRunId: "run_k8_2",
+        kind: "episodes_restored",
+        title: "怪兽 8 号 第 1 季",
+        body: "新增 E05",
+        createdAt: "2026-12-03T06:00:00Z",
+        connectedStorageId: "sto_quark",
+        report: {
+          titleName: "怪兽 8 号",
+          seasonLabel: "第 1 季",
+          status: "airing",
+          lines: ["已获取至最新 · 后续更新自动追踪"],
+          newlyObtained: ["E05"],
+          realMissing: [],
+          tmdbId: 207468,
+          mediaType: "anime",
+        },
+      },
+      // Show 3: Pure no_coverage with real human agent explanation — NEVER overwritten with generic boilerplate!
+      {
+        id: "n_sh_nocov",
+        workflowRunId: "run_sh_1",
+        kind: "no_coverage",
+        title: "流人 第 4 季",
+        body: "已播至 E04，当前缺 E04；暂无可用分享源",
+        createdAt: "2026-12-03T02:00:00Z",
+        connectedStorageId: "sto_115",
+        report: {
+          titleName: "流人",
+          seasonLabel: "第 4 季",
+          status: "no_coverage",
+          lines: ["已播至 E04，当前缺 E04；暂无可用分享源"],
+          newlyObtained: [],
+          realMissing: ["E04"],
+          tmdbId: 113988,
+          mediaType: "tv",
+          selectionPreference: "4K HDR 双语字幕",
+        },
+      },
+    ];
+
+    const days = buildFeedTimelineDays({
+      trackedStates,
+      notifications,
+      retriableRunIds: new Set(["run_ddd_2"]),
+      driveLabelById: new Map([
+        ["sto_115", "115隔离测试"],
+        ["sto_quark", "夸克网盘"],
+      ]),
+      nowMs,
+    });
+
+    const today = days.find((d) => d.isToday)!;
+
+    // 胆大党: partial landed item keeps BOTH addedRanges AND unresolved missingRanges + real cross-drive reason + retry + selectionPreference
+    const dandadan = today.landed.find((x) => x.tmdbId === 240411)!;
+    expect(dandadan).toBeDefined();
+    expect(dandadan.addedRanges).toEqual(["E08"]);
+    expect(dandadan.missingRanges).toEqual(["E09"]); // E07 & E08 resolved via sto_115!
+    expect(dandadan.agentLines).toEqual(["仅夸克有源但空间已满"]);
+    expect(dandadan.selectionPreference).toBe("优先 1080p 简繁内封字幕");
+    expect(dandadan.retriableRunId).toBe("run_ddd_2");
+    expect(dandadan.playable).toBe(true);
+
+    // 怪兽 8 号: morning E05 missing resolved by afternoon E05 landing on sto_quark
+    const kaiju = today.landed.find((x) => x.tmdbId === 207468)!;
+    expect(kaiju).toBeDefined();
+    expect(kaiju.addedRanges).toEqual(["E05"]);
+    expect(kaiju.missingRanges).toEqual([]);
+    expect(kaiju.agentLines).toEqual([]);
+
+    // 流人: no_coverage preserves agent's exact lines without overwriting with generic boilerplate or spamming "115隔离测试"
+    const slowHorses = today.attention.find((x) => x.tmdbId === 113988)!;
+    expect(slowHorses).toBeDefined();
+    expect(slowHorses.kind).toBe("no_coverage");
+    expect(slowHorses.missingRanges).toEqual(["E04"]);
+    expect(slowHorses.agentLines).toEqual(["已播至 E04，当前缺 E04；暂无可用分享源"]);
+    expect(slowHorses.summary).toBe("已播至 E04，当前缺 E04；暂无可用分享源");
+    expect(slowHorses.summary).not.toContain("115隔离测试");
+    expect(slowHorses.selectionPreference).toBe("4K HDR 双语字幕");
+  });
+
+  it("never truncates >3 episode ranges in addedRanges or missingRanges", () => {
+    const nowMs = Date.parse("2026-12-03T10:00:00Z");
+    const notifications: NotificationEvent[] = [
+      {
+        id: "n_many_ranges",
+        workflowRunId: "run_many",
+        kind: "tracking_initialized",
+        title: "名侦探柯南 第 1 季",
+        body: "多段入库",
+        createdAt: "2026-12-03T04:00:00Z",
+        report: {
+          titleName: "名侦探柯南",
+          seasonLabel: "第 1 季",
+          status: "partial",
+          lines: ["部分早期集数网盘分享已失效"],
+          // 8 non-contiguous added ranges + 5 non-contiguous missing ranges
+          newlyObtained: ["E01", "E02", "E05", "E08", "E11", "E14", "E17", "E20", "E23"],
+          realMissing: ["E03", "E06", "E09", "E12", "E15"],
+          tmdbId: 30984,
+          mediaType: "anime",
+        },
+      },
+    ];
+
+    const days = buildFeedTimelineDays({
+      trackedStates: [],
+      notifications,
+      nowMs,
+    });
+
+    const today = days.find((d) => d.isToday)!;
+    const item = today.landed[0]!;
+    expect(item.addedRanges).toEqual([
+      "E01–E02",
+      "E05",
+      "E08",
+      "E11",
+      "E14",
+      "E17",
+      "E20",
+      "E23",
+    ]);
+    expect(item.addedRanges).toHaveLength(8);
+    expect(item.missingRanges).toEqual(["E03", "E06", "E09", "E12", "E15"]);
+    expect(item.missingRanges).toHaveLength(5);
+  });
+
+  it("populates Today and +1..+3 upcoming scheduled items from tmdb_enrichment_cache when EpisodeState.airDate is null", () => {
+    // 2026-12-03 in Asia/Shanghai
+    const nowMs = Date.parse("2026-12-03T04:00:00Z");
+    const trackedStates: TrackedSeasonState[] = [
+      makeSeriesState({
+        tmdbId: 240411,
+        title: "胆大党",
+        type: "anime",
+        seasonNumber: 1,
+        episodes: [
+          // Production truth: EpisodeState.airDate is null!
+          { code: "S01E09", airDate: null, obtained: true },
+          { code: "S01E10", airDate: null, obtained: false },
+          { code: "S01E11", airDate: null, obtained: false },
+        ],
+      }),
+    ];
+
+    const enrichmentRecords: TmdbEnrichmentRecord[] = [
+      {
+        tmdbKind: "tv",
+        tmdbId: 240411,
+        seasonNumber: 1,
+        fetchedAt: "2026-12-03T01:00:00Z",
+        seasonData: {
+          seasonNumber: 1,
+          name: "第 1 季",
+          overview: "",
+          airDate: "2026-10-04",
+          posterPath: "/ddd_s1.jpg",
+          episodes: [
+            {
+              episodeNumber: 9,
+              name: "今日已播集",
+              overview: "",
+              airDate: "2026-12-03", // Today (offset 0)
+              runtimeMinutes: 24,
+              stillPath: null,
+              voteAverage: 8.5,
+            },
+            {
+              episodeNumber: 10,
+              name: "你见过牛顿的苹果吗",
+              overview: "",
+              airDate: "2026-12-04", // Tomorrow (offset +1)
+              runtimeMinutes: 24,
+              stillPath: null,
+              voteAverage: null,
+            },
+            {
+              episodeNumber: 11,
+              name: "第 11 集", // Generic placeholder -> filtered out cleanly!
+              overview: "",
+              airDate: "2026-12-06", // +3 days
+              runtimeMinutes: 24,
+              stillPath: null,
+              voteAverage: null,
+            },
+          ],
+        },
+      },
+    ];
+
+    const episodeAirDateLookup = buildEpisodeAirDateLookup(enrichmentRecords);
+    const days = buildFeedTimelineDays({
+      trackedStates,
+      notifications: [],
+      episodeAirDateLookup,
+      nowMs,
+    });
+
+    const today = days.find((d) => d.offset === 0)!;
+    expect(today.scheduled).toHaveLength(1);
+    expect(today.scheduled[0]).toMatchObject({
+      tmdbId: 240411,
+      mediaType: "anime",
+      title: "胆大党",
+      label: "已入库 S01E09 · 今日已播集",
+      obtained: true,
+      playable: true,
+    });
+
+    const plusOne = days.find((d) => d.offset === 1)!;
+    expect(plusOne.dateIso).toBe("2026-12-04");
+    expect(plusOne.badgeCount).toBe(1);
+    expect(plusOne.scheduled[0]).toMatchObject({
+      tmdbId: 240411,
+      title: "胆大党",
+      label: "更新 S01E10 · 你见过牛顿的苹果吗",
+      obtained: false,
+    });
+
+    const plusThree = days.find((d) => d.offset === 3)!;
+    expect(plusThree.dateIso).toBe("2026-12-06");
+    expect(plusThree.badgeCount).toBe(1);
+    expect(plusThree.scheduled[0]?.label).toBe("更新 S01E11");
+  });
+
+  it("getFeedPageData queries unified account pool (connectedStorageId: null), batch-loads listTmdbEnrichments, and warms up to 8 uncached active seasons", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const tomorrowIso = shanghaiDateIso(Date.now(), 1).dateIso;
+
+    // Seed cached TMDB season enrichment for show #1001 so tomorrow's episode populates immediately
+    await repo.upsertTmdbEnrichment({
+      tmdbKind: "tv",
+      tmdbId: 1001,
+      seasonNumber: 1,
+      fetchedAt: new Date().toISOString(),
+      seasonData: {
+        seasonNumber: 1,
+        name: "第 1 季",
+        overview: "",
+        airDate: tomorrowIso,
+        posterPath: "/s1.jpg",
+        episodes: [
+          {
+            episodeNumber: 4,
+            name: "暗潮涌动",
+            overview: "",
+            airDate: tomorrowIso,
+            runtimeMinutes: 48,
+            stillPath: null,
+            voteAverage: 8.4,
+          },
+        ],
+      },
+    });
+
+    // 1 cached active show (#1001) + 10 uncached active shows (#2001..#2010) -> warm capped at 8!
+    const rawTrackedStates: TrackedSeasonState[] = [
+      makeSeriesState({
+        tmdbId: 1001,
+        title: "流人",
+        seasonNumber: 1,
+        status: "active",
+        episodes: [{ code: "S01E04", airDate: null, obtained: false }],
+      }),
+      ...Array.from({ length: 10 }, (_, i) =>
+        makeSeriesState({
+          tmdbId: 2001 + i,
+          title: `追更剧 ${i + 1}`,
+          seasonNumber: 1,
+          status: "active",
+          episodes: [{ code: "S01E02", airDate: null, obtained: false }],
+        }),
+      ),
+    ];
+
+    const listNotifsSpy = vi.spyOn(repo, "listNotifications");
+    const listEnrichSpy = vi.spyOn(repo, "listTmdbEnrichments");
+    const getRepoSpy = vi.spyOn(workflowRuntimeMod, "getWorkflowRepository").mockReturnValue(repo);
+    const getAccountSpy = vi
+      .spyOn(workflowRuntimeMod, "getCurrentAccountId")
+      .mockResolvedValue("acct_1");
+    const warmSpy = vi
+      .spyOn(workflowRuntimeMod, "ensureVirtualEmbyTmdbEnrichment")
+      .mockResolvedValue();
+    const libSpy = vi.spyOn(cinemaLibraryMod, "getCinemaLibraryData").mockResolvedValue({
+      heroItems: [],
+      continueWatching: [],
+      posterEntries: [],
+      inProgress: [],
+      libraryCount: 11,
+      hasSpaceAttention: false,
+      rawProgressRows: [],
+      rawStorages: [],
+      rawNotifications: [],
+      rawTrackedStates,
+    });
+
+    try {
+      const pageData = await getFeedPageData();
+
+      expect(libSpy).toHaveBeenCalledWith(undefined);
+      expect(listNotifsSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          accountId: "acct_1",
+          connectedStorageId: null,
+        }),
+      );
+      expect(listEnrichSpy).toHaveBeenCalledTimes(1);
+      expect(warmSpy).toHaveBeenCalledTimes(1);
+      const warmedTargets = warmSpy.mock.calls[0]?.[0] ?? [];
+      expect(warmedTargets).toHaveLength(8);
+      expect(warmedTargets.every((t) => t.tmdbId >= 2001)).toBe(true);
+
+      expect(pageData.storageId).toBeUndefined();
+      const tomorrowDay = pageData.timelineDays.find((d) => d.offset === 1)!;
+      expect(tomorrowDay.scheduled).toHaveLength(1);
+      expect(tomorrowDay.scheduled[0]?.label).toBe("更新 S01E04 · 暗潮涌动");
+    } finally {
+      getRepoSpy.mockRestore();
+      getAccountSpy.mockRestore();
+      warmSpy.mockRestore();
+      libSpy.mockRestore();
+    }
   });
 });

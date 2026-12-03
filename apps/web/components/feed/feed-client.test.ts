@@ -53,6 +53,7 @@ import { CinemaOverlayProvider } from "../cinema-overlay-context";
 import { CinemaShell } from "../cinema-shell";
 import { FeedClient } from "./feed-client";
 import { FeedSideChat } from "./feed-side-chat";
+import { TrackingTimeline } from "./tracking-timeline";
 
 function makeDays(): FeedTimelineDay[] {
   const days: FeedTimelineDay[] = [];
@@ -61,6 +62,7 @@ function makeDays(): FeedTimelineDay[] {
     const isToday = offset === 0;
     const landed = isToday
       ? [
+          // Normal landed row: >6 ranges (7 ranges -> 6 inline + "+1 段" toggle), driveLabels ignored!
           {
             key: "today:tv:95396",
             tmdbId: 95396,
@@ -69,12 +71,37 @@ function makeDays(): FeedTimelineDay[] {
             seasonLabel: "第 2 季",
             year: 2025,
             posterPath: "/sev.jpg",
-            summary: "新增 E05–E06 · 已跟至最新",
-            addedEpisodeBadge: "E05–E06",
-            driveLabels: ["115"],
-            sizeLabel: "6.4 GB",
+            summary: "新增 E01–E02 · E04 · E06 · E08 · E10 · E12 · E14 · 已跟至最新",
+            statusNote: "已跟至最新",
+            addedEpisodeBadge: "E01–E02 · E04 · E06 · E08 · E10 · E12 · E14",
+            addedRanges: ["E01–E02", "E04", "E06", "E08", "E10", "E12", "E14"],
+            missingRanges: [],
+            agentLines: [],
+            driveLabels: ["115隔离测试", "夸克网盘"],
+            sizeLabel: "约 1.8 GB",
             playable: true,
             createdAt: "2026-12-02T08:00:00Z",
+          },
+          // Partial landed row: BOTH 本次新增 AND 仍缺集 + report.lines + selectionPreference + 播放 + 让影伴补齐/换源
+          {
+            key: "today:anime:240411",
+            tmdbId: 240411,
+            mediaType: "anime" as const,
+            title: "胆大党",
+            seasonLabel: "第 1 季",
+            year: 2024,
+            posterPath: "/ddd.jpg",
+            summary: "新增 E01–E08 · 仍缺 E09",
+            statusNote: null,
+            addedEpisodeBadge: "E01–E08",
+            addedRanges: ["E01–E08"],
+            missingRanges: ["E09"],
+            agentLines: ["仅夸克有源但空间已满"],
+            selectionPreference: "优先 1080p 简繁内封字幕",
+            driveLabels: [],
+            sizeLabel: "约 1.4 GB",
+            playable: true,
+            createdAt: "2026-12-02T07:30:00Z",
           },
         ]
       : [];
@@ -89,9 +116,12 @@ function makeDays(): FeedTimelineDay[] {
             title: "迷雾追凶",
             seasonLabel: "第 1 季",
             posterPath: null,
-            summary: "缺 E03 暂未出源",
-            missingBadge: "缺 E03",
-            kind: "partial" as const,
+            summary: "已播至 E09，当前缺 E09；暂无可用分享源",
+            missingBadge: "仍缺 E09",
+            missingRanges: ["E09"],
+            agentLines: ["已播至 E09，当前缺 E09；暂无可用分享源"],
+            selectionPreference: "4K HDR 双语字幕",
+            kind: "no_coverage" as const,
             retriableRunId: "run_fail_1",
             createdAt: "2026-12-02T07:00:00Z",
           },
@@ -106,12 +136,32 @@ function makeDays(): FeedTimelineDay[] {
               mediaType: "tv" as const,
               title: "人生切割术",
               posterPath: "/sev.jpg",
-              label: "更新 S02E07",
+              label: "更新 S02E15 · 冷港",
               obtained: false,
               playable: true,
             },
           ]
         : [];
+    const routineChecked = isToday
+      ? [
+          {
+            key: "today:routine:anime:209867|s1",
+            tmdbId: 209867,
+            mediaType: "anime" as const,
+            title: "葬送的芙莉莲",
+            seasonLabel: "第 1 季",
+            line: "已收齐 9/9 集",
+          },
+          {
+            key: "today:routine:tv:136315|s1",
+            tmdbId: 136315,
+            mediaType: "tv" as const,
+            title: "熊家餐馆",
+            seasonLabel: "第 3 季",
+            line: "已获取至最新第 10 集 · 后续更新自动追踪",
+          },
+        ]
+      : [];
     days.push({
       dateIso: `2026-12-${String(dayNum).padStart(2, "0")}`,
       offset,
@@ -124,17 +174,18 @@ function makeDays(): FeedTimelineDay[] {
       landed,
       attention,
       scheduled,
+      routineChecked,
+      routineTimeLabel: isToday ? "06:00" : null,
     });
   }
   return days;
 }
 
-describe("CinemaShell nav reorder + FeedClient + FeedSideChat", () => {
-  it("renders CinemaShell with 片库 · 动态 · 影伴 · 设置 order, attention dot on 影伴 (/cue), single unified footer, and zero /spaces or /notifications links", () => {
+describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat", () => {
+  it("renders CinemaShell with 片库 · 动态 · 影伴 · 设置 order, clean ?w=-free links, attention dot on 影伴 (/cue), and unified footer", () => {
     const html = renderToStaticMarkup(
       createElement(CinemaShell, {
         active: "feed",
-        storageId: "sto_main",
         libraryCount: 42,
         hasSpaceAttention: true,
         children: createElement("div", null, "feed-body"),
@@ -150,8 +201,9 @@ describe("CinemaShell nav reorder + FeedClient + FeedSideChat", () => {
     expect(idxCue).toBeGreaterThan(idxFeed);
     expect(idxSettings).toBeGreaterThan(idxCue);
 
-    expect(html).toContain('href="/feed?w=sto_main"');
-    expect(html).toContain('href="/cue?w=sto_main"');
+    expect(html).toContain('href="/feed"');
+    expect(html).toContain('href="/cue"');
+    expect(html).not.toContain("?w=");
     expect(html).toContain("m2-nav-dot");
     expect(html).toContain("请作者喝杯咖啡");
     expect(html).toContain("主题切换");
@@ -160,9 +212,8 @@ describe("CinemaShell nav reorder + FeedClient + FeedSideChat", () => {
     expect(html).not.toContain("/muse");
   });
 
-  it("renders 11-day timeline (badges ONLY when badgeCount > 0), borderless 本期为你挑的, and 活体片单 3-state + 一键收齐 without banned slop", () => {
+  it("renders outcome-centric timeline pills (>6 ranges +N 段 toggle, 仍缺集, preserved report.lines, selectionPreference, collapsible 例行巡检, zero everyday drive spam)", () => {
     const data: FeedPageData = {
-      storageId: "sto_main",
       libraryCount: 12,
       hasSpaceAttention: false,
       timelineDays: makeDays(),
@@ -233,22 +284,50 @@ describe("CinemaShell nav reorder + FeedClient + FeedSideChat", () => {
       createElement(CinemaOverlayProvider, null, createElement(FeedClient, { initialData: data })),
     );
 
-    // Section A: Today's war-report + retry + side-chat trigger
+    // 1. >3 ranges not truncated at 3: 6 ranges rendered inline + "+1 段" toggle!
     expect(html).toContain("追更与入库");
-    expect(html).toContain("人生切割术");
-    expect(html).toContain("新增 E05–E06");
-    expect(html).toContain("迷雾追凶");
+    expect(html).toContain("人生切割术 · 第 2 季");
+    expect(html).toContain("本次新增");
+    expect(html).toContain(">E01–E02<");
+    expect(html).toContain(">E04<");
+    expect(html).toContain(">E06<");
+    expect(html).toContain(">E08<");
+    expect(html).toContain(">E10<");
+    expect(html).toContain(">E12<");
+    expect(html).toContain("+1 段");
+
+    // 2. Zero everyday storage name spam even when `driveLabels` were passed on a landed item!
+    expect(html).not.toContain("115隔离测试");
+    expect(html).not.toContain("夸克网盘");
+
+    // 3. Partial landed show renders BOTH 本次新增 & 仍缺集 + drive-full reason + 选源要求 + 播放 + 让影伴补齐/换源
+    expect(html).toContain("胆大党 · 第 1 季");
+    expect(html).toContain(">E01–E08<");
+    expect(html).toContain("仍缺集");
+    expect(html).toContain(">E09<");
+    expect(html).toContain("仅夸克有源但空间已满");
+    expect(html).toContain("让影伴补齐/换源");
+    expect(html).toContain("选源要求");
+    expect(html).toContain("优先 1080p 简繁内封字幕");
+
+    // 4. Attention row preserves agent's real report.lines verbatim + retry + 让影伴换源
+    expect(html).toContain("迷雾追凶 · 第 1 季");
+    expect(html).toContain("已播至 E09，当前缺 E09；暂无可用分享源");
+    expect(html).toContain("4K HDR 双语字幕");
     expect(html).toContain("让影伴换源");
     expect(html).toContain("重试");
 
+    // 5. Collapsible 例行巡检 bar at bottom of Today's war-report without inflating badgeCount (badgeCount = 3, not 5!)
+    expect(html).toContain("06:00 例行巡检 · 其余 2 部追更剧已核查无新集");
+    expect(html).toContain("葬送的芙莉莲 · 第 1 季");
+    expect(html).toContain("已收齐 9/9 集");
+    expect(html).toContain(">3<");
+    expect(html).not.toContain(">5<");
+
     // Section B: 本期为你挑的 + 活体片单
     expect(html).toContain("本期为你挑的");
-    expect(html).toContain("换一期");
-    expect(html).toContain("编辑策展偏好");
     expect(html).toContain("降临");
-    expect(html).toContain("聊聊这部");
     expect(html).toContain("活体片单");
-    expect(html).toContain("新片单");
     expect(html).toContain("已就绪 1 / 4 部");
     expect(html).toContain("一键收齐未入库 2 部");
 
@@ -259,6 +338,50 @@ describe("CinemaShell nav reorder + FeedClient + FeedSideChat", () => {
     expect(html).not.toContain("上映守候");
     expect(html).not.toContain("暂无排期更新");
     expect(html).not.toContain("/cue?ask=");
+  });
+
+  it("renders RoutineCheckedBar instead of empty-day copy when badgeCount === 0 && routineChecked.length > 0", () => {
+    const routineOnlyDay: FeedTimelineDay = {
+      dateIso: "2026-12-03",
+      offset: 0,
+      dayNumber: 3,
+      weekdayLabel: "今天",
+      relativeSubtitle: null,
+      isToday: true,
+      isFuture: false,
+      badgeCount: 0,
+      landed: [],
+      attention: [],
+      scheduled: [],
+      routineChecked: [
+        {
+          key: "2026-12-03:routine:anime:209867|s1",
+          tmdbId: 209867,
+          mediaType: "anime",
+          title: "葬送的芙莉莲",
+          seasonLabel: "第 1 季",
+          line: "已收齐 9/9 集",
+        },
+      ],
+      routineTimeLabel: "06:00",
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(
+        CinemaOverlayProvider,
+        null,
+        createElement(TrackingTimeline, {
+          days: [routineOnlyDay],
+          isDemo: false,
+          onOpenSideChat: () => undefined,
+        }),
+      ),
+    );
+
+    expect(html).toContain("06:00 例行巡检 · 其余 1 部追更剧已核查无新集");
+    expect(html).toContain("葬送的芙莉莲 · 第 1 季");
+    expect(html).toContain("已收齐 9/9 集");
+    expect(html).not.toContain("这一天没有巡检入库记录");
   });
 
   it("renders isolated FeedSideChat with explicit ephemeral caption", () => {
@@ -274,7 +397,6 @@ describe("CinemaShell nav reorder + FeedClient + FeedSideChat", () => {
             seedContext: "作品：《降临》",
             starterPrompts: ["不剧透聊聊看点"],
           },
-          storageId: "sto_main",
           isDemo: false,
           onClose: () => undefined,
         }),
