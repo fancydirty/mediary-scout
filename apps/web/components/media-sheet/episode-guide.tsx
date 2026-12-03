@@ -228,7 +228,7 @@ export function EpisodeGuide({
             } else if (ep.obtained && !playable && virtualEmbyEnabled && !isDemo) {
               metaSegments.push(
                 <span key="unindexed-offline" className="text-[var(--m2-warn)]">
-                  所属网盘暂不可直连
+                  暂未建立播放直连
                 </span>,
               );
             } else if (rowState === "missing_aired") {

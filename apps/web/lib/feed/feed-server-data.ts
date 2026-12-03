@@ -721,12 +721,16 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
       const missingRanges = collapseToRanges(unresolvedMissingCodes);
       const missingBadge = missingRanges.length > 0 ? missingRanges.join(" · ") : null;
 
-      // 3. Selection preference disclosure (newest non-empty across runs)
+      // 3. Selection preference disclosure (newest non-empty user preference across runs, stripping internal TOOLS.md memo)
       let selectionPreference: string | null = null;
       for (const item of list) {
-        const pref = item.report?.selectionPreference?.trim();
-        if (pref) {
-          selectionPreference = pref;
+        const rawPref = item.report?.selectionPreference?.trim();
+        if (!rawPref) continue;
+        const cleanedPref = rawPref
+          .split(/\n*(?:---\s*\n+)?#\s*设备与网盘备忘/)[0]
+          ?.trim();
+        if (cleanedPref) {
+          selectionPreference = cleanedPref;
           break;
         }
       }
@@ -1248,6 +1252,9 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
       const allObtained = group.isMovie
         ? group.movieObtained
         : group.codes.length > 0 && group.codes.every((c) => group.obtainedByCode.get(c));
+      const anyScheduledObtained = group.isMovie
+        ? group.movieObtained
+        : group.codes.some((c) => Boolean(group.obtainedByCode.get(c)));
 
       const label = group.isMovie
         ? allObtained
@@ -1269,7 +1276,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
         posterPath: group.posterPath,
         label,
         obtained: allObtained,
-        playable: group.anyPlayable,
+        playable: anyScheduledObtained && group.anyPlayable,
       });
     }
   }
