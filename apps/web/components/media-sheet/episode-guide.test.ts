@@ -1,0 +1,543 @@
+import { createElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import { PLAYBACK_TICKS_PER_SECOND } from "@media-track/workflow/playback-thresholds";
+import type { MediaSheetResponse } from "../../app/api/media/[tmdbId]/route";
+import type { TitleHubEpisode, TitleHubSeason, TitleHubView } from "../../lib/library-catalog";
+
+let mockMediaTarget: { tmdbId: number; mediaType?: "movie" | "tv" | "anime"; autoPlay?: boolean } | null = {
+  tmdbId: 99001,
+  mediaType: "anime",
+};
+const capturedDialogSizes: Array<string | undefined> = [];
+
+vi.mock("../cinema-overlay-context", () => ({
+  useCinemaOverlay: () => ({
+    mediaTarget: mockMediaTarget,
+    openMediaSheet: vi.fn(),
+    closeMediaSheet: vi.fn(),
+    searchOpen: false,
+    searchInitialQuery: "",
+    openSearch: vi.fn(),
+    closeSearch: vi.fn(),
+    refreshActivity: vi.fn(),
+    showToast: vi.fn(),
+  }),
+}));
+
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
+}));
+
+vi.mock("../../app/actions", () => ({
+  requestSeasonAction: vi.fn(),
+  requestSeriesAction: vi.fn(),
+  requestTrackingAction: vi.fn(),
+  untrackTitleAction: vi.fn(),
+}));
+
+vi.mock("../ui/dialog", () => ({
+  Dialog: ({ children }: { children?: ReactNode }) => createElement("div", null, children),
+  DialogContent: ({
+    children,
+    size,
+    className,
+    ...rest
+  }: {
+    children?: ReactNode;
+    size?: string;
+    className?: string;
+  }) => {
+    capturedDialogSizes.push(size);
+    return createElement("div", { "data-dialog-size": size ?? "default", className, ...rest }, children);
+  },
+  DialogTitle: ({ children }: { children?: ReactNode }) => createElement("h2", null, children),
+}));
+
+import { MediaDetailSheet } from "../media-detail-sheet";
+import { EpisodeGuide } from "./episode-guide";
+import {
+  resolveNextConsecutivePlayableEpisode,
+  resolvePrimaryPlaybackTarget,
+} from "./playback-target";
+
+function makeDarkSummonerFixture(): MediaSheetResponse {
+  const episodes: TitleHubEpisode[] = [];
+  for (let n = 1; n <= 12; n++) {
+    const code = `S01E${String(n).padStart(2, "0")}`;
+    const isUnindexedFront = n >= 1 && n <= 5;
+    const isIndexedReady = n >= 6 && n <= 9;
+    const isMissingAired = n === 10;
+    const obtained = isUnindexedFront || isIndexedReady;
+    const embyItemId = isIndexedReady ? `ep_an_99001_1_${n}` : undefined;
+    episodes.push({
+      episodeCode: code,
+      title: code,
+      airDate: `2026-10-${String(Math.min(31, n * 2)).padStart(2, "0")}`,
+      airStatus: n <= 10 ? "aired" : "unaired",
+      obtained,
+      metadataStatus: "confirmed",
+      verifiedFileCount: isIndexedReady ? 1 : 0,
+      displayState: obtained ? "obtained" : isMissingAired ? "missing_aired" : "unaired",
+      ...(obtained
+        ? {
+            driveBadges: [
+              {
+                storageId: "cs_115_test",
+                brandLabel: "115",
+                label: "115隔离测试 (mediary-scout-test)",
+                sizeBytes: 1_400_000_000,
+                quality: "1080p",
+              },
+            ],
+          }
+        : {}),
+      ...(embyItemId ? { embyItemId } : {}),
+      realTitle: n === 1 ? "地下迷宫的邂逅" : null,
+      stillPath: n <= 9 ? `/still_${n}.jpg` : null,
+      overview: n === 1 ? "黑暗召唤师在迷宫偶遇勇者小队。" : null,
+      runtimeMinutes: 24,
+      sheetState: isUnindexedFront
+        ? "preparing"
+        : isIndexedReady
+          ? "playable"
+          : isMissingAired
+            ? "missing_aired"
+            : "unaired",
+    });
+  }
+
+  const playbackTokens: Record<string, string> = {};
+  for (let n = 6; n <= 9; n++) {
+    playbackTokens[`ep_an_99001_1_${n}`] = `tok_${n}`;
+  }
+
+  const view: TitleHubView = {
+    kind: "tv",
+    mediaType: "anime",
+    tmdbId: 99001,
+    title: "黑暗召唤师在地下恋爱中",
+    originalTitle: "Dark Summoner",
+    year: 2026,
+    overview: "召唤师与勇者的地下迷宫恋爱物语。",
+    posterPath: "/poster.jpg",
+    backdropPath: "/backdrop.jpg",
+    genres: ["动画", "奇幻", "喜剧"],
+    runtimeMinutes: 24,
+    aggregate: "partial",
+    airing: true,
+    untrackedSeasonNumbers: [],
+    acquiring: false,
+    seasons: [
+      {
+        seasonNumber: 1,
+        totalEpisodes: 12,
+        latestAiredEpisode: 10,
+        tracked: true,
+        status: "active",
+        obtainedCount: 9,
+        missingAiredCount: 1,
+        trackedSeasonId: "tmdb_anime_99001_s1",
+        episodes,
+      },
+    ],
+  };
+
+  return {
+    view,
+    genres: ["动画", "奇幻", "喜剧"],
+    runtimeMinutes: 24,
+    playbackTokens,
+    subtitleCount: 2,
+    subtitles: [
+      {
+        id: "lsub_1",
+        displayTitle: "简体中文 (ASS)",
+        language: "chi",
+        ext: "ass",
+        seasonNumber: 1,
+        episodeCode: "S01E01",
+        isDefault: true,
+        source: "local",
+        deletable: true,
+      },
+      {
+        id: "dsub_2",
+        displayTitle: "繁体中文 (ASS) · 网盘",
+        language: "zho",
+        ext: "ass",
+        seasonNumber: 1,
+        episodeCode: "S01E06",
+        isDefault: true,
+        source: "drive",
+        deletable: false,
+      },
+    ],
+    progressByEpisode: {},
+    isDemo: false,
+    virtualEmbyEnabled: true,
+    playbackIndex: {
+      obtainedEpisodes: 9,
+      indexedEpisodes: 4,
+      unindexedEpisodes: 5,
+      repairable: true,
+    },
+  };
+}
+
+describe("resolvePrimaryPlaybackTarget & resolveNextConsecutivePlayableEpisode (Grill 1 — Never Skip)", () => {
+  it("NEVER skips unindexed E01–E05 to jump to indexed E06 on an unwatched show, and transitions to E01 playable once indexed", () => {
+    const fixture = makeDarkSummonerFixture();
+    const targetBeforeHeal = resolvePrimaryPlaybackTarget(fixture);
+
+    expect(targetBeforeHeal).toEqual({
+      status: "preparing",
+      kind: "tv",
+      preparingLabel: "正在准备第 1 季第 1 集…",
+      title: "黑暗召唤师在地下恋爱中 S1E1",
+      seasonNumber: 1,
+      episodeNumber: 1,
+      startSeconds: 0,
+    });
+
+    // Simulate silent index heal completing for E01
+    const view = fixture.view as TitleHubView;
+    view.seasons[0]!.episodes[0]!.embyItemId = "ep_an_99001_1_1";
+    fixture.playbackTokens["ep_an_99001_1_1"] = "tok_1";
+
+    const targetAfterHeal = resolvePrimaryPlaybackTarget(fixture);
+    expect(targetAfterHeal).toEqual({
+      status: "playable",
+      kind: "tv",
+      embyItemId: "ep_an_99001_1_1",
+      token: "tok_1",
+      label: "播放 · 第 1 季第 1 集",
+      title: "黑暗召唤师在地下恋爱中 S1E1",
+      seasonNumber: 1,
+      episodeNumber: 1,
+      startSeconds: 0,
+    });
+  });
+
+  it("prioritizes (1) half-watched resume, then (2) next obtained after played (even if unindexed!), then (3) S01E01 rewatch", () => {
+    const fixture = makeDarkSummonerFixture();
+
+    // Case (2): S01E01 is watched (`played: true`), S01E02 is obtained but unindexed -> targets S01E02 (never E06!)
+    fixture.progressByEpisode = {
+      "1:1": {
+        seasonNumber: 1,
+        episodeNumber: 1,
+        positionTicks: 0,
+        durationTicks: 1440 * PLAYBACK_TICKS_PER_SECOND,
+        played: true,
+        progressPercent: 100,
+        remainingMinutes: 0,
+        lastPlayedAt: "2026-12-03T08:00:00.000Z",
+      },
+    };
+    expect(resolvePrimaryPlaybackTarget(fixture)).toMatchObject({
+      status: "preparing",
+      seasonNumber: 1,
+      episodeNumber: 2,
+      preparingLabel: "正在准备第 1 季第 2 集…",
+    });
+
+    // Case (1): S01E07 is half-watched (600s / 1440s) -> resume wins over S01E02
+    fixture.progressByEpisode["1:7"] = {
+      seasonNumber: 1,
+      episodeNumber: 7,
+      positionTicks: 600 * PLAYBACK_TICKS_PER_SECOND,
+      durationTicks: 1440 * PLAYBACK_TICKS_PER_SECOND,
+      played: false,
+      progressPercent: 42,
+      remainingMinutes: 14,
+      lastPlayedAt: "2026-12-03T09:00:00.000Z",
+    };
+    expect(resolvePrimaryPlaybackTarget(fixture)).toEqual({
+      status: "playable",
+      kind: "tv",
+      embyItemId: "ep_an_99001_1_7",
+      token: "tok_7",
+      label: "继续播放 · 第 1 季第 7 集",
+      title: "黑暗召唤师在地下恋爱中 S1E7",
+      seasonNumber: 1,
+      episodeNumber: 7,
+      startSeconds: 600,
+    });
+
+    // Case (3): All obtained episodes (1..9) are watched and E01 is indexed -> falls back to rewatch S01E01
+    const view = fixture.view as TitleHubView;
+    view.seasons[0]!.episodes[0]!.embyItemId = "ep_an_99001_1_1";
+    fixture.playbackTokens["ep_an_99001_1_1"] = "tok_1";
+    fixture.progressByEpisode = {};
+    for (let n = 1; n <= 9; n++) {
+      fixture.progressByEpisode[`1:${n}`] = {
+        seasonNumber: 1,
+        episodeNumber: n,
+        positionTicks: 0,
+        durationTicks: 1440 * PLAYBACK_TICKS_PER_SECOND,
+        played: true,
+        progressPercent: 100,
+        remainingMinutes: 0,
+      };
+    }
+    expect(resolvePrimaryPlaybackTarget(fixture)).toMatchObject({
+      status: "playable",
+      seasonNumber: 1,
+      episodeNumber: 1,
+      label: "重播 · 第 1 季第 1 集",
+    });
+  });
+
+  it("never jumps across an unindexed or missing episode during consecutive web auto-advance", () => {
+    const fixture = makeDarkSummonerFixture();
+    const view = fixture.view as TitleHubView;
+    // Give E01 a token while E02 remains unindexed (no token), and E06 has a token
+    view.seasons[0]!.episodes[0]!.embyItemId = "ep_an_99001_1_1";
+    fixture.playbackTokens["ep_an_99001_1_1"] = "tok_1";
+
+    expect(
+      resolveNextConsecutivePlayableEpisode(view, fixture.playbackTokens, fixture.progressByEpisode, 1, 1),
+    ).toBeNull();
+
+    // Consecutive E06 -> E07 (both playable) advances cleanly to E07
+    expect(
+      resolveNextConsecutivePlayableEpisode(view, fixture.playbackTokens, fixture.progressByEpisode, 1, 6),
+    ).toMatchObject({
+      seasonNumber: 1,
+      episodeNumber: 7,
+      embyItemId: "ep_an_99001_1_7",
+    });
+  });
+});
+
+describe("EpisodeGuide 6-state rendering & zero storage noise", () => {
+  it("renders all 6 episode display states accurately with real TMDB stills, titles, air dates, and ZERO storage names", () => {
+    const noisyDrive = [
+      {
+        storageId: "cs_115",
+        brandLabel: "115",
+        label: "115隔离测试 (mediary-scout-test)",
+        sizeBytes: 1_500_000_000,
+        quality: "4K",
+      },
+    ];
+    const season: TitleHubSeason = {
+      seasonNumber: 1,
+      totalEpisodes: 6,
+      latestAiredEpisode: 4,
+      tracked: true,
+      status: "active",
+      obtainedCount: 4,
+      missingAiredCount: 1,
+      trackedSeasonId: "s1",
+      episodes: [
+        {
+          episodeCode: "S01E01",
+          title: "S01E01",
+          airDate: "2026-10-05",
+          airStatus: "aired",
+          obtained: true,
+          metadataStatus: "confirmed",
+          verifiedFileCount: 1,
+          displayState: "obtained",
+          driveBadges: noisyDrive,
+          embyItemId: "ep_1",
+          realTitle: "地下迷宫的邂逅",
+          stillPath: "/still01.jpg",
+          overview: "第一集真实分集剧情简介。",
+          runtimeMinutes: 24,
+          sheetState: "playable",
+        },
+        {
+          episodeCode: "S01E02",
+          title: "第2集",
+          airDate: "2026-10-12",
+          airStatus: "aired",
+          obtained: true,
+          metadataStatus: "confirmed",
+          verifiedFileCount: 0,
+          displayState: "obtained",
+          driveBadges: noisyDrive,
+          realTitle: null,
+          stillPath: null,
+          overview: null,
+          runtimeMinutes: 24,
+          sheetState: "preparing",
+        },
+        {
+          episodeCode: "S01E03",
+          title: "S01E03",
+          airDate: "2026-10-19",
+          airStatus: "aired",
+          obtained: true,
+          metadataStatus: "confirmed",
+          verifiedFileCount: 0,
+          displayState: "obtained",
+          driveBadges: noisyDrive,
+          allMissingOnDrive: true,
+          realTitle: "迷失的契约",
+          stillPath: "/still03.jpg",
+          overview: null,
+          runtimeMinutes: 24,
+          sheetState: "missing_on_drive",
+        },
+        {
+          episodeCode: "S01E04",
+          title: "S01E04",
+          airDate: "2026-10-26",
+          airStatus: "aired",
+          obtained: false,
+          metadataStatus: "confirmed",
+          verifiedFileCount: 0,
+          displayState: "missing_aired",
+          realTitle: "暗夜审判",
+          stillPath: "/still04.jpg",
+          overview: null,
+          runtimeMinutes: 24,
+          sheetState: "missing_aired",
+        },
+        {
+          episodeCode: "S01E05",
+          title: "S01E05",
+          airDate: "2026-12-10",
+          airStatus: "unaired",
+          obtained: true,
+          metadataStatus: "provider_ahead",
+          verifiedFileCount: 1,
+          displayState: "provider_ahead",
+          driveBadges: noisyDrive,
+          embyItemId: "ep_5",
+          realTitle: "超前终章序幕",
+          stillPath: "/still05.jpg",
+          overview: null,
+          runtimeMinutes: 25,
+          sheetState: "provider_ahead",
+        },
+        {
+          episodeCode: "S01E06",
+          title: "Episode 6",
+          airDate: "2026-12-17",
+          airStatus: "unaired",
+          obtained: false,
+          metadataStatus: "confirmed",
+          verifiedFileCount: 0,
+          displayState: "unaired",
+          realTitle: null,
+          stillPath: null,
+          overview: null,
+          runtimeMinutes: null,
+          sheetState: "unaired",
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(EpisodeGuide, {
+        showTitle: "黑暗召唤师在地下恋爱中",
+        showYear: 2026,
+        seasons: [season],
+        currentSeason: season,
+        acquiring: false,
+        busyAction: null,
+        playbackTokens: { ep_1: "tok_1", ep_5: "tok_5" },
+        progressByEpisode: {
+          "1:1": {
+            seasonNumber: 1,
+            episodeNumber: 1,
+            positionTicks: 600 * PLAYBACK_TICKS_PER_SECOND,
+            durationTicks: 1440 * PLAYBACK_TICKS_PER_SECOND,
+            played: false,
+            progressPercent: 42,
+            remainingMinutes: 14,
+          },
+        },
+        isDemo: false,
+        virtualEmbyEnabled: true,
+        playbackIndexRepairable: true,
+        isIndexingPlayback: true,
+        onSelectSeason: vi.fn(),
+        onAcquireSeason: vi.fn(),
+        onPlayEpisode: vi.fn(),
+      }),
+    );
+
+    // All 6 episode states rendered accurately
+    expect(html).toContain('data-episode-state="playable"');
+    expect(html).toContain('data-episode-state="preparing"');
+    expect(html).toContain('data-episode-state="missing_on_drive"');
+    expect(html).toContain('data-episode-state="missing_aired"');
+    expect(html).toContain('data-episode-state="provider_ahead"');
+    expect(html).toContain('data-episode-state="unaired"');
+
+    // Real TMDB stills, titles, runtime, airDates, and synopses
+    expect(html).toContain('/api/tmdb-image/w342/still01.jpg');
+    expect(html).toContain("地下迷宫的邂逅");
+    expect(html).toContain("第一集真实分集剧情简介。");
+    expect(html).toContain("24 分钟");
+    expect(html).toContain('dateTime="2026-10-05"');
+    expect(html).toContain("10月5日");
+    expect(html).toContain("还剩 14 分钟");
+    expect(html).toContain("继续播放");
+
+    // Fallback clean title without redundant E02 + 第 2 集
+    expect(html).not.toContain(">E01<");
+    expect(html).not.toContain(">E02<");
+    expect(html).toContain("第 2 集");
+
+    // Honest badges & right actions for all 6 states
+    expect(html).toContain("准备播放中…");
+    expect(html).toContain("准备中…");
+    expect(html).toContain("盘内文件已移除");
+    expect(html).toContain("已播缺集");
+    expect(html).toContain("超前入库");
+    expect(html).toContain("未播出 · 12月17日播出");
+    expect(html).toContain("立即补齐");
+
+    // ZERO storage name clutter & ZERO static green "已入库" row text
+    expect(html).not.toContain("115隔离测试");
+    expect(html).not.toContain("mediary-scout-test");
+    expect(html).not.toContain("补建播放索引");
+  });
+});
+
+describe("MediaDetailSheet ~1080px theater layout & zero indexing chore buttons", () => {
+  it("uses DialogContent size='theater', shows preparing E01 CTA instead of skipping to E06, exposes missing-aired pill & quiet source popover, collapses subtitles, and removes all '补建播放索引' & '所属网盘' noise", () => {
+    capturedDialogSizes.length = 0;
+    mockMediaTarget = { tmdbId: 99001, mediaType: "anime" };
+    const fixture = makeDarkSummonerFixture();
+
+    const html = renderToStaticMarkup(
+      createElement(MediaDetailSheet, { initialPayload: fixture }),
+    );
+
+    expect(capturedDialogSizes).toContain("theater");
+    expect(html).toContain('data-dialog-size="theater"');
+
+    // Primary CTA prepares E01 instead of jumping to E06!
+    expect(html).toContain("正在准备第 1 季第 1 集…");
+    expect(html).not.toContain("第 1 季第 6 集");
+
+    // Zero "补建播放索引" button or banner anywhere in DOM!
+    expect(html).not.toContain("补建播放索引");
+    expect(html).not.toContain("缺少播放索引");
+
+    // Zero 3-column "所属网盘" engineering table or leaked drive labels in normal view!
+    expect(html).not.toContain("所属网盘");
+    expect(html).not.toContain("115隔离测试");
+    expect(html).not.toContain("mediary-scout-test");
+
+    // Single crisp cinema metadata line + explicit missing-aired amber pill + quiet 片源详情 button
+    expect(html).toContain("动画 · 奇幻 / 喜剧");
+    expect(html).toContain("追更中（已入库 9 / 已播 10 / 共 12 集）");
+    expect(html).toContain("缺 1 集待补");
+    expect(html).toContain("片源详情");
+
+    // External subtitles collapsed by default into a clean summary bar
+    expect(html).toContain("外挂字幕");
+    expect(html).toContain("已挂 2 份");
+    expect(html).toContain("展开管理");
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain("上传本地字幕");
+  });
+});

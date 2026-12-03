@@ -5,6 +5,8 @@ import type {
   EpisodeCopy,
   LocalSubtitle,
   PlaybackProgress,
+  TmdbEnrichmentRecord,
+  TmdbEnrichmentTarget,
   TrackedSeasonState,
 } from "@media-track/workflow";
 
@@ -17,9 +19,11 @@ let mockRemoteRequest = false;
 let mockTrackedStates: TrackedSeasonState[] = [];
 let mockStorages: ConnectedStorage[] = [];
 let mockEpisodeCopies: EpisodeCopy[] = [];
+let mockEnrichments: TmdbEnrichmentRecord[] = [];
 let mockDetailResult: Record<string, unknown> | null = null;
 const mockAccountSettings = new Map<string, string>();
 const getDetailViewMock = vi.fn(async (..._args: unknown[]) => mockDetailResult);
+const ensureTmdbEnrichmentMock = vi.fn(async (_targets: readonly TmdbEnrichmentTarget[]) => undefined);
 
 vi.mock("next/headers", () => ({
   headers: async () => new Headers(),
@@ -45,6 +49,8 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
   getCurrentAccountId: async () => mockAccountId,
   isRemoteRequest: () => mockRemoteRequest,
   resolveGlobalWorkspace: async () => ({ connectedStorageId: null }),
+  ensureVirtualEmbyTmdbEnrichment: (targets: readonly TmdbEnrichmentTarget[]) =>
+    ensureTmdbEnrichmentMock(targets),
   getWorkflowRepository: () => ({
     getSetting: async (key: string) =>
       key === "virtual_emby_enabled" && mockVirtualEmbyEnabled ? "1" : "0",
@@ -59,6 +65,17 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
     listConnectedStorages: async () => mockStorages,
     listEpisodeCopiesForSeasons: async (ids: readonly string[]) =>
       mockEpisodeCopies.filter((c) => ids.includes(c.trackedSeasonId)),
+    listTmdbEnrichments: async (
+      keys: ReadonlyArray<{ tmdbKind: "movie" | "tv"; tmdbId: number; seasonNumber: number }>,
+    ) =>
+      mockEnrichments.filter((row) =>
+        keys.some(
+          (k) =>
+            k.tmdbKind === row.tmdbKind &&
+            k.tmdbId === row.tmdbId &&
+            k.seasonNumber === row.seasonNumber,
+        ),
+      ),
   }),
 }));
 
@@ -73,7 +90,10 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
     mockTrackedStates = [];
     mockStorages = [];
     mockEpisodeCopies = [];
+    mockEnrichments = [];
     mockAccountSettings.clear();
+    ensureTmdbEnrichmentMock.mockReset();
+    ensureTmdbEnrichmentMock.mockImplementation(async () => undefined);
     mockDetailResult = {
       kind: "movie",
       tmdbId: 157336,
@@ -561,5 +581,317 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
       ["drive", false],
       ["drive", false],
     ]);
+  });
+
+  it("populates real TMDB episode titles (stripping generic placeholders), stills, airDates, overviews, genres, and 6-state sheetState, warming cold seasons on demand", async () => {
+    const prevProvider = process.env.MEDIA_TRACK_SEARCH_PROVIDER;
+    process.env.MEDIA_TRACK_SEARCH_PROVIDER = "tmdb";
+    try {
+      mockVirtualEmbyEnabled = true;
+      mockAccountSettings.set("acct_default::virtual_emby_token", "b".repeat(48));
+      mockStorages = [
+        {
+          id: "cs_115",
+          accountId: "acct_default",
+          provider: "pan115",
+          providerUid: "u115",
+          label: "115网盘",
+          payload: { cookie: "UID=1" },
+          rootCid: "root",
+          moviesCid: "movies",
+          tvCid: "tv",
+          animeCid: "anime",
+          status: "active",
+          frozenReason: null,
+          frozenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ];
+      mockTrackedStates = [
+        {
+          accountId: "acct_default",
+          connectedStorageId: "cs_115",
+          title: {
+            id: "tmdb_anime_99001",
+            tmdbId: 99001,
+            type: "anime",
+            title: "黑暗召唤师在地下恋爱中",
+            originalTitle: "Dark Summoner",
+            year: 2026,
+            aliases: [],
+          },
+          season: {
+            id: "tmdb_anime_99001_s1",
+            mediaTitleId: "tmdb_anime_99001",
+            seasonNumber: 1,
+            status: "active",
+            qualityPreference: "1080p",
+            storageDirectoryId: "dir_ds_s1",
+            totalEpisodes: 6,
+            latestAiredEpisode: 4,
+            latestAiredSource: "metadata",
+          },
+          episodes: [
+            {
+              trackedSeasonId: "tmdb_anime_99001_s1",
+              episodeCode: "S01E02",
+              title: "第2集",
+              airDate: "2026-10-12",
+              airStatus: "aired",
+              obtained: true,
+              metadataStatus: "confirmed",
+              verifiedFileIds: [],
+            },
+          ],
+        },
+      ];
+      mockEpisodeCopies = [
+        {
+          trackedSeasonId: "tmdb_anime_99001_s1",
+          episodeCode: "S01E02",
+          storageId: "cs_115",
+          fileIds: [],
+          sizeBytes: null,
+          quality: "1080p",
+          runId: "r1",
+          recordedAt: "2026-12-01T00:00:00.000Z",
+          fileStatus: "present",
+          verifiedAt: null,
+          bindingSource: "legacy",
+        },
+      ];
+      mockDetailResult = {
+        kind: "tv",
+        mediaType: "anime",
+        tmdbId: 99001,
+        title: "黑暗召唤师在地下恋爱中",
+        originalTitle: "Dark Summoner",
+        year: 2026,
+        overview: "",
+        posterPath: "/poster.jpg",
+        backdropPath: "/backdrop.jpg",
+        aggregate: "partial",
+        airing: true,
+        untrackedSeasonNumbers: [],
+        acquiring: false,
+        seasons: [
+          {
+            seasonNumber: 1,
+            totalEpisodes: 6,
+            latestAiredEpisode: 4,
+            tracked: true,
+            status: "active",
+            obtainedCount: 4,
+            missingAiredCount: 1,
+            trackedSeasonId: "tmdb_anime_99001_s1",
+            episodes: [
+              {
+                episodeCode: "S01E01",
+                title: "S01E01",
+                airDate: null,
+                airStatus: "aired",
+                obtained: true,
+                metadataStatus: "confirmed",
+                verifiedFileCount: 1,
+                displayState: "obtained",
+                embyItemId: "ep_an_99001_1_1",
+              },
+              {
+                episodeCode: "S01E02",
+                title: "第2集",
+                airDate: null,
+                airStatus: "aired",
+                obtained: true,
+                metadataStatus: "confirmed",
+                verifiedFileCount: 0,
+                displayState: "obtained",
+              },
+              {
+                episodeCode: "S01E03",
+                title: "Episode 3",
+                airDate: "2026-10-19",
+                airStatus: "aired",
+                obtained: true,
+                metadataStatus: "confirmed",
+                verifiedFileCount: 0,
+                displayState: "obtained",
+                allMissingOnDrive: true,
+              },
+              {
+                episodeCode: "S01E04",
+                title: "S01E04",
+                airDate: null,
+                airStatus: "aired",
+                obtained: false,
+                metadataStatus: "confirmed",
+                verifiedFileCount: 0,
+                displayState: "missing_aired",
+              },
+              {
+                episodeCode: "S01E05",
+                title: "S01E05",
+                airDate: null,
+                airStatus: "unaired",
+                obtained: true,
+                metadataStatus: "provider_ahead",
+                verifiedFileCount: 1,
+                displayState: "provider_ahead",
+                embyItemId: "ep_an_99001_1_5",
+              },
+              {
+                episodeCode: "S01E06",
+                title: "第 6 集",
+                airDate: null,
+                airStatus: "unaired",
+                obtained: false,
+                metadataStatus: "confirmed",
+                verifiedFileCount: 0,
+                displayState: "unaired",
+              },
+            ],
+          },
+        ],
+      };
+
+      // Simulate cold cache -> ensureVirtualEmbyTmdbEnrichment populates mockEnrichments within 2.2s budget!
+      ensureTmdbEnrichmentMock.mockImplementation(async () => {
+        mockEnrichments = [
+          {
+            tmdbKind: "tv",
+            tmdbId: 99001,
+            seasonNumber: 0,
+            fetchedAt: "2026-12-03T10:00:00.000Z",
+            titleData: {
+              overview: "召唤师与勇者在地下迷宫隐瞒身份的恋爱喜剧。",
+              runtimeMinutes: 24,
+              status: "Returning Series",
+              genres: ["动画", "奇幻", "喜剧"],
+              studios: ["Studio A"],
+              people: [],
+            },
+          },
+          {
+            tmdbKind: "tv",
+            tmdbId: 99001,
+            seasonNumber: 1,
+            fetchedAt: "2026-12-03T10:00:00.000Z",
+            seasonData: {
+              seasonNumber: 1,
+              name: "第 1 季",
+              overview: "",
+              airDate: "2026-10-05",
+              posterPath: "/s1.jpg",
+              episodes: [
+                {
+                  episodeNumber: 1,
+                  name: "地下迷宫的邂逅",
+                  overview: "第一集剧情简介。",
+                  airDate: "2026-10-05",
+                  runtimeMinutes: 24,
+                  stillPath: "/still_e01.jpg",
+                  voteAverage: 8.1,
+                },
+                {
+                  episodeNumber: 2,
+                  name: "Episode 2",
+                  overview: "第二集剧情简介。",
+                  airDate: "2026-10-12",
+                  runtimeMinutes: 24,
+                  stillPath: "/still_e02.jpg",
+                  voteAverage: 8.0,
+                },
+                {
+                  episodeNumber: 3,
+                  name: "第 3 集",
+                  overview: "",
+                  airDate: "2026-10-19",
+                  runtimeMinutes: 24,
+                  stillPath: null,
+                  voteAverage: null,
+                },
+                {
+                  episodeNumber: 4,
+                  name: "秘密契约",
+                  overview: "第四集剧情简介。",
+                  airDate: "2026-10-26",
+                  runtimeMinutes: 24,
+                  stillPath: "/still_e04.jpg",
+                  voteAverage: 8.4,
+                },
+                {
+                  episodeNumber: 5,
+                  name: "提前泄露的真心",
+                  overview: "第五集超前源。",
+                  airDate: "2026-12-10",
+                  runtimeMinutes: 24,
+                  stillPath: "/still_e05.jpg",
+                  voteAverage: null,
+                },
+                {
+                  episodeNumber: 6,
+                  name: "第6集",
+                  overview: "",
+                  airDate: "2026-12-17",
+                  runtimeMinutes: null,
+                  stillPath: null,
+                  voteAverage: null,
+                },
+              ],
+            },
+          },
+        ];
+      });
+
+      const res = await GET(new NextRequest("http://localhost:3300/api/media/99001?t=anime"), {
+        params: Promise.resolve({ tmdbId: "99001" }),
+      });
+      expect(res.status).toBe(200);
+      expect(ensureTmdbEnrichmentMock).toHaveBeenCalledTimes(1);
+      expect(ensureTmdbEnrichmentMock).toHaveBeenCalledWith([
+        { tmdbKind: "tv", tmdbId: 99001, seasonNumber: 0 },
+        { tmdbKind: "tv", tmdbId: 99001, seasonNumber: 1, seasonSettled: false },
+      ]);
+
+      const json = (await res.json()) as {
+        genres: string[];
+        runtimeMinutes: number | null;
+        view: {
+          overview: string;
+          seasons: Array<{
+            episodes: Array<{
+              episodeCode: string;
+              realTitle: string | null;
+              airDate: string | null;
+              stillPath: string | null;
+              overview: string | null;
+              runtimeMinutes: number | null;
+              sheetState: string;
+            }>;
+          }>;
+        };
+      };
+
+      expect(json.genres).toEqual(["动画", "奇幻", "喜剧"]);
+      expect(json.runtimeMinutes).toBe(24);
+      expect(json.view.overview).toBe("召唤师与勇者在地下迷宫隐瞒身份的恋爱喜剧。");
+
+      const eps = json.view.seasons[0]!.episodes;
+      expect(eps.map((e) => [e.episodeCode, e.realTitle, e.stillPath, e.airDate, e.sheetState])).toEqual([
+        ["S01E01", "地下迷宫的邂逅", "/still_e01.jpg", "2026-10-05", "playable"],
+        ["S01E02", null, "/still_e02.jpg", "2026-10-12", "preparing"],
+        ["S01E03", null, null, "2026-10-19", "missing_on_drive"],
+        ["S01E04", "秘密契约", "/still_e04.jpg", "2026-10-26", "missing_aired"],
+        ["S01E05", "提前泄露的真心", "/still_e05.jpg", "2026-12-10", "provider_ahead"],
+        ["S01E06", null, null, "2026-12-17", "unaired"],
+      ]);
+      expect(eps[0]!.overview).toBe("第一集剧情简介。");
+      expect(eps[0]!.runtimeMinutes).toBe(24);
+    } finally {
+      if (prevProvider === undefined) {
+        delete process.env.MEDIA_TRACK_SEARCH_PROVIDER;
+      } else {
+        process.env.MEDIA_TRACK_SEARCH_PROVIDER = prevProvider;
+      }
+    }
   });
 });

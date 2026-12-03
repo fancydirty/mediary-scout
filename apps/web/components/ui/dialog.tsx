@@ -30,17 +30,23 @@ export const DialogContent = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
     position?: "center" | "top";
+    size?: "default" | "theater";
   }
->(({ className, children, position = "center", ...props }, ref) => (
+>(({ className, children, position = "center", size = "default", ...props }, ref) => (
   <DialogPortal>
     <DialogOverlay />
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        "m2-dialog fixed left-1/2 z-[510] w-[min(720px,calc(100vw-24px))] -translate-x-1/2 overflow-hidden border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] text-[var(--m2-ink)] shadow-[var(--m2-shadow-overlay)] focus:outline-none",
+        "m2-dialog fixed left-1/2 z-[510] -translate-x-1/2 overflow-hidden border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] text-[var(--m2-ink)] shadow-[var(--m2-shadow-overlay)] focus:outline-none",
+        size === "theater"
+          ? "w-[min(1080px,calc(100vw-32px))]"
+          : "w-[min(720px,calc(100vw-24px))]",
         position === "top"
           ? "top-[72px] rounded-[20px] max-h-[calc(100dvh-104px)]"
-          : "top-1/2 -translate-y-1/2 rounded-[24px] max-h-[min(86dvh,820px)] max-md:top-auto max-md:bottom-0 max-md:translate-y-0 max-md:w-full max-md:rounded-b-none max-md:rounded-t-[24px] max-md:max-h-[90dvh]",
+          : size === "theater"
+            ? "top-1/2 -translate-y-1/2 rounded-[24px] max-h-[min(88dvh,920px)] max-md:top-auto max-md:bottom-0 max-md:translate-y-0 max-md:w-full max-md:rounded-b-none max-md:rounded-t-[24px] max-md:max-h-[92dvh]"
+            : "top-1/2 -translate-y-1/2 rounded-[24px] max-h-[min(86dvh,820px)] max-md:top-auto max-md:bottom-0 max-md:translate-y-0 max-md:w-full max-md:rounded-b-none max-md:rounded-t-[24px] max-md:max-h-[90dvh]",
         className,
       )}
       {...props}

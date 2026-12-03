@@ -19,10 +19,19 @@ import {
   type EpisodeCopy,
   type LocalSubtitle,
   type MediaType,
+  type TmdbEnrichmentRecord,
+  type TmdbEnrichmentTarget,
+  type TmdbEpisodeEnrichment,
 } from "@media-track/workflow";
 import { isDemoMode } from "../../../../lib/demo-mode";
-import { getDetailView, type DetailView } from "../../../../lib/library-catalog";
 import {
+  getDetailView,
+  type DetailView,
+  type SheetEpisodeDisplayState,
+  type TitleHubEpisode,
+} from "../../../../lib/library-catalog";
+import {
+  ensureVirtualEmbyTmdbEnrichment,
   getCurrentAccountId,
   getWorkflowRepository,
   isRemoteRequest,
@@ -37,6 +46,7 @@ export interface EpisodePlaybackInfo {
   played: boolean;
   progressPercent: number;
   remainingMinutes: number;
+  lastPlayedAt?: string | null;
 }
 
 export interface MediaSheetSubtitle {
@@ -53,6 +63,8 @@ export interface MediaSheetSubtitle {
 
 export interface MediaSheetResponse {
   view: DetailView;
+  genres: string[];
+  runtimeMinutes: number | null;
   playbackTokens: Record<string, string>;
   subtitleCount: number;
   subtitles: MediaSheetSubtitle[];
@@ -60,6 +72,23 @@ export interface MediaSheetResponse {
   isDemo: boolean;
   virtualEmbyEnabled: boolean;
   playbackIndex: { obtainedEpisodes: number; indexedEpisodes: number; unindexedEpisodes: number; repairable: boolean };
+}
+
+export function normalizeRealEpisodeTitle(
+  rawTitle: string | null | undefined,
+  episodeNumber: number,
+  episodeCode: string,
+): string | null {
+  if (!rawTitle) return null;
+  const trimmed = rawTitle.trim();
+  if (!trimmed) return null;
+  if (trimmed.toUpperCase() === episodeCode.trim().toUpperCase()) return null;
+  if (/^S\d{1,3}E\d{1,4}$/i.test(trimmed)) return null;
+  if (/^E\d{1,4}$/i.test(trimmed)) return null;
+  if (/^(?:episode|ep\.?)\s*#?\s*0*\d+$/i.test(trimmed)) return null;
+  if (/^第\s*(?:[0-9]+|[零〇一二三四五六七八九十百千两]+)\s*[集话話回幕期]$/u.test(trimmed)) return null;
+  if (/^0*\d+$/.test(trimmed) && Number(trimmed) === episodeNumber) return null;
+  return trimmed;
 }
 
 export async function GET(
@@ -145,6 +174,7 @@ export async function GET(
       played: row.played,
       progressPercent: percent,
       remainingMinutes,
+      lastPlayedAt: row.lastPlayedAt ?? null,
     };
   }
 
@@ -366,10 +396,171 @@ export async function GET(
           unindexedSeriesSeasons: 0,
         }))
       : { unindexedSeasons: 0, unindexedMovies: 0, unindexedSeriesSeasons: 0 };
+  const repairable = virtualEmbyEnabled && backfillCounts.unindexedSeasons > 0;
+
+  const enrichmentTargets: TmdbEnrichmentTarget[] =
+    view.kind === "movie"
+      ? [{ tmdbKind: "movie", tmdbId, seasonNumber: 0 }]
+      : [
+          { tmdbKind: "tv", tmdbId, seasonNumber: 0 },
+          ...view.seasons.map((season) => ({
+            tmdbKind: "tv" as const,
+            tmdbId,
+            seasonNumber: season.seasonNumber,
+            seasonSettled: season.status === "completed",
+          })),
+        ];
+  const enrichmentLookupKeys = enrichmentTargets.map((target) => ({
+    tmdbKind: target.tmdbKind,
+    tmdbId: target.tmdbId,
+    seasonNumber: target.seasonNumber,
+  }));
+  let enrichmentRecords: TmdbEnrichmentRecord[] =
+    typeof repo.listTmdbEnrichments === "function" && enrichmentLookupKeys.length > 0
+      ? await repo.listTmdbEnrichments(enrichmentLookupKeys).catch(() => [])
+      : [];
+  const cachedSeasonNums = new Set(enrichmentRecords.map((record) => record.seasonNumber));
+  const missingTargets = enrichmentTargets.filter((target) => !cachedSeasonNums.has(target.seasonNumber));
+  if (
+    missingTargets.length > 0 &&
+    !demo &&
+    process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb" &&
+    typeof ensureVirtualEmbyTmdbEnrichment === "function" &&
+    typeof repo.listTmdbEnrichments === "function"
+  ) {
+    const warmPromise = ensureVirtualEmbyTmdbEnrichment(missingTargets)
+      .then(() => true)
+      .catch(() => false);
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<false>((resolve) => {
+      timeoutId = setTimeout(() => resolve(false), 2200);
+    });
+    const finishedInTime = await Promise.race([warmPromise, timeoutPromise]);
+    if (timeoutId) clearTimeout(timeoutId);
+    if (finishedInTime) {
+      enrichmentRecords = await repo
+        .listTmdbEnrichments(enrichmentLookupKeys)
+        .catch(() => enrichmentRecords);
+    }
+  }
+
+  const titleEnrichment = enrichmentRecords.find((record) => record.seasonNumber === 0 && record.titleData)?.titleData;
+  const genres = titleEnrichment?.genres ?? [];
+  const runtimeMinutes = titleEnrichment?.runtimeMinutes ?? null;
+  const todayUtc = new Date().toISOString().slice(0, 10);
+
+  const enrichedView: DetailView =
+    view.kind === "movie"
+      ? {
+          ...view,
+          overview: view.overview || titleEnrichment?.overview || "",
+          genres,
+          runtimeMinutes,
+        }
+      : {
+          ...view,
+          overview: view.overview || titleEnrichment?.overview || "",
+          genres,
+          runtimeMinutes,
+          seasons: view.seasons.map((season) => {
+            const seasonData = enrichmentRecords.find(
+              (record) => record.seasonNumber === season.seasonNumber && record.seasonData,
+            )?.seasonData;
+            const tmdbEpByNum = new Map<number, TmdbEpisodeEnrichment>();
+            for (const item of seasonData?.episodes ?? []) {
+              tmdbEpByNum.set(item.episodeNumber, item);
+            }
+
+            if (season.episodes.length === 0 && !season.tracked && seasonData && seasonData.episodes.length > 0) {
+              const previewEpisodes: TitleHubEpisode[] = [...seasonData.episodes]
+                .sort((a, b) => a.episodeNumber - b.episodeNumber)
+                .map((tmdbEp) => {
+                  const code = `S${String(season.seasonNumber).padStart(2, "0")}E${String(tmdbEp.episodeNumber).padStart(2, "0")}`;
+                  const airedByDate = Boolean(
+                    tmdbEp.airDate && /^\d{4}-\d{2}-\d{2}$/.test(tmdbEp.airDate) && tmdbEp.airDate <= todayUtc,
+                  );
+                  const isAired =
+                    season.latestAiredEpisode > 0
+                      ? tmdbEp.episodeNumber <= season.latestAiredEpisode
+                      : airedByDate;
+                  return {
+                    episodeCode: code,
+                    title: tmdbEp.name,
+                    airDate: tmdbEp.airDate,
+                    airStatus: isAired ? "aired" : "unaired",
+                    obtained: false,
+                    metadataStatus: "confirmed",
+                    verifiedFileCount: 0,
+                    displayState: isAired ? "missing_aired" : "unaired",
+                    realTitle: normalizeRealEpisodeTitle(tmdbEp.name, tmdbEp.episodeNumber, code),
+                    stillPath: tmdbEp.stillPath,
+                    overview: tmdbEp.overview?.trim() ? tmdbEp.overview.trim() : null,
+                    runtimeMinutes: tmdbEp.runtimeMinutes ?? null,
+                    sheetState: isAired ? "missing_aired" : "unaired",
+                  };
+                });
+              return {
+                ...season,
+                episodes: previewEpisodes,
+              };
+            }
+
+            return {
+              ...season,
+              episodes: season.episodes.map((ep) => {
+                const epNum = Number(
+                  /E(\d+)$/i.exec(ep.episodeCode)?.[1] ?? /(\d+)$/.exec(ep.episodeCode)?.[1] ?? 0,
+                );
+                const tmdbEp = epNum > 0 ? tmdbEpByNum.get(epNum) : undefined;
+                const realTitle =
+                  normalizeRealEpisodeTitle(tmdbEp?.name, epNum, ep.episodeCode) ??
+                  normalizeRealEpisodeTitle(ep.title, epNum, ep.episodeCode);
+                const airDate = tmdbEp?.airDate ?? ep.airDate ?? null;
+                const stillPath = tmdbEp?.stillPath ?? null;
+                const overview = tmdbEp?.overview?.trim() ? tmdbEp.overview.trim() : null;
+                const epRuntimeMinutes = tmdbEp?.runtimeMinutes ?? null;
+                const hasPlayToken = Boolean(ep.embyItemId && playbackTokens[ep.embyItemId]);
+                const isAhead =
+                  ep.obtained &&
+                  (ep.displayState === "provider_ahead" ||
+                    (season.latestAiredEpisode > 0 && epNum > season.latestAiredEpisode) ||
+                    ep.airStatus === "unaired");
+                const isUnaired =
+                  !ep.obtained &&
+                  (ep.airStatus === "unaired" ||
+                    ep.displayState === "unaired" ||
+                    (ep.airStatus !== "aired" &&
+                      Boolean(airDate && /^\d{4}-\d{2}-\d{2}$/.test(airDate) && airDate > todayUtc)));
+                const sheetState: SheetEpisodeDisplayState = ep.allMissingOnDrive
+                  ? "missing_on_drive"
+                  : ep.obtained && !hasPlayToken && repairable
+                    ? "preparing"
+                    : isAhead
+                      ? "provider_ahead"
+                      : ep.obtained
+                        ? "playable"
+                        : isUnaired
+                          ? "unaired"
+                          : "missing_aired";
+                return {
+                  ...ep,
+                  realTitle,
+                  airDate,
+                  stillPath,
+                  overview,
+                  runtimeMinutes: epRuntimeMinutes,
+                  sheetState,
+                };
+              }),
+            };
+          }),
+        };
 
   return NextResponse.json<MediaSheetResponse>(
     {
-      view,
+      view: enrichedView,
+      genres,
+      runtimeMinutes,
       playbackTokens,
       subtitleCount: formattedSubtitles.length,
       subtitles: formattedSubtitles,
@@ -380,7 +571,7 @@ export async function GET(
         obtainedEpisodes,
         indexedEpisodes,
         unindexedEpisodes,
-        repairable: virtualEmbyEnabled && backfillCounts.unindexedSeasons > 0,
+        repairable,
       },
     },
     { headers: { "Cache-Control": "no-store" } },

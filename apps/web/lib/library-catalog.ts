@@ -44,8 +44,17 @@ import {
   type CandidateTrackingRequestResult,
 } from "./workflow-runtime";
 
+export type SheetEpisodeDisplayState =
+  | "playable"
+  | "preparing"
+  | "provider_ahead"
+  | "missing_on_drive"
+  | "missing_aired"
+  | "unaired";
+
 export interface EpisodeDriveBadge {
   storageId: string;
+  brandLabel?: string;
   label: string;
   sizeBytes: number | null;
   quality: string | null;
@@ -57,6 +66,11 @@ export interface TitleHubEpisode extends EpisodeStatusCell {
   embyItemId?: string;
   allMissingOnDrive?: boolean;
   progressLabel?: string;
+  realTitle?: string | null;
+  stillPath?: string | null;
+  overview?: string | null;
+  runtimeMinutes?: number | null;
+  sheetState?: SheetEpisodeDisplayState;
 }
 
 export interface TitleHubSeason {
@@ -84,6 +98,8 @@ export interface TitleHubView {
   overview: string;
   posterPath: string | null;
   backdropPath: string | null;
+  genres?: string[];
+  runtimeMinutes?: number | null;
   aggregate: TitleAggregateState;
   /** Orthogonal to `aggregate`: any tracked season still airing. A partial title
    *  that is also airing shows BOTH 部分入库 and 追更中. */
@@ -105,6 +121,8 @@ export interface MovieHubView {
   posterPath: string | null;
   backdropPath: string | null;
   releaseDate: string | null;
+  genres?: string[];
+  runtimeMinutes?: number | null;
   /** acquired=已入库, reserved=未上映已预定, acquiring=获取中, missing=已上映未获取, untracked=未追踪. */
   state: "acquired" | "reserved" | "acquiring" | "missing" | "untracked";
   acquiring: boolean;
@@ -226,12 +244,20 @@ async function seriesTargetFor(tmdbId: number): Promise<PreparedSeriesTarget | n
   };
 }
 
+function driveBrandShortLabel(provider: string | undefined): string | undefined {
+  if (provider && isRegisteredStorageProvider(provider)) {
+    return getStorageBrand(provider).label.replace(/\s*网盘$/, "");
+  }
+  return undefined;
+}
+
 function driveBadgeLabel(provider: string | undefined, fallbackLabel?: string | null): string {
   if (fallbackLabel && fallbackLabel.trim().length > 0) {
     return fallbackLabel.trim();
   }
-  if (provider && isRegisteredStorageProvider(provider)) {
-    return getStorageBrand(provider).label.replace(/\s*网盘$/, "");
+  const brand = driveBrandShortLabel(provider);
+  if (brand) {
+    return brand;
   }
   return provider ?? "网盘";
 }
@@ -320,8 +346,10 @@ export async function getTitleHubView(
         const rawDrives = ep.drives ?? [];
         const driveBadges: EpisodeDriveBadge[] = rawDrives.map((d) => {
           const metaInfo = storageMetaById.get(d.storageId);
+          const brandLabel = driveBrandShortLabel(metaInfo?.provider);
           return {
             storageId: d.storageId,
+            ...(brandLabel ? { brandLabel } : {}),
             label: driveBadgeLabel(metaInfo?.provider, metaInfo?.label),
             sizeBytes: d.sizeBytes,
             quality: d.quality,
@@ -497,8 +525,10 @@ export async function getDetailView(
           }
           if (driveBadges.some((b) => b.storageId === d.storageId)) continue;
           const metaInfo = storageMetaById.get(d.storageId);
+          const brandLabel = driveBrandShortLabel(metaInfo?.provider);
           driveBadges.push({
             storageId: d.storageId,
+            ...(brandLabel ? { brandLabel } : {}),
             label: driveBadgeLabel(metaInfo?.provider, metaInfo?.label),
             sizeBytes: d.sizeBytes,
             quality: d.quality,

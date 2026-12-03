@@ -13,6 +13,8 @@ export type EpisodeDisplayState = "obtained" | "provider_ahead" | "missing_aired
 
 export interface EpisodeStatusCell {
   episodeCode: string;
+  title?: string;
+  airDate?: string | null;
   airStatus: AirStatus;
   obtained: boolean;
   metadataStatus: MetadataStatus;
@@ -160,6 +162,8 @@ export async function getTrackedSeasonStatusView(input: {
 function toEpisodeStatusCell(episode: EpisodeState): EpisodeStatusCell {
   return {
     episodeCode: episode.episodeCode,
+    title: episode.title,
+    airDate: episode.airDate,
     airStatus: episode.airStatus,
     obtained: episode.obtained,
     metadataStatus: episode.metadataStatus,

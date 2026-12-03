@@ -65,6 +65,11 @@ describe("getTrackedSeasonStatusView", () => {
       ["S01E03", "unaired"],
       ["S01E04", "provider_ahead"],
     ]);
+    expect(view?.episodes[0]).toMatchObject({
+      episodeCode: "S01E01",
+      title: "Episode 1",
+      airDate: null,
+    });
   });
 
   // 123 醒来 bug (2026-09-04): the same season tracked on two drives. The detail
