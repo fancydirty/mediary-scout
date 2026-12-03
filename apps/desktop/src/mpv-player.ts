@@ -48,6 +48,21 @@ export interface MpvStructuredSubtitleRef {
   isDefault?: boolean;
 }
 
+export interface MpvQueueTrack {
+  url: string;
+  title: string;
+  startSeconds?: number;
+  knownDurationSeconds?: number;
+  subtitleUrls?: string[];
+  subtitles?: MpvStructuredSubtitleRef[];
+  localSubtitles?: MpvLocalSubtitleFile[];
+  embyItemId?: string;
+  tmdbId?: number;
+  mediaType?: "movie" | "tv" | "anime";
+  seasonNumber?: number;
+  episodeNumber?: number;
+}
+
 export interface MpvLaunchRequest {
   url: string;
   title: string;
@@ -60,6 +75,17 @@ export interface MpvLaunchRequest {
   subtitles?: MpvStructuredSubtitleRef[];
   /** Pre-fetched local subtitle files attached via IPC `sub-add` after `file-loaded`. */
   localSubtitles?: MpvLocalSubtitleFile[];
+  /** Optional consecutive playable episode queue for seamless in-window auto-advance on EOF. */
+  queue?: MpvQueueTrack[];
+  embyItemId?: string;
+  tmdbId?: number;
+  mediaType?: "movie" | "tv" | "anime";
+  seasonNumber?: number;
+  episodeNumber?: number;
+}
+
+export interface MpvTrackIdentity {
+  title: string;
   embyItemId?: string;
   tmdbId?: number;
   mediaType?: "movie" | "tv" | "anime";
@@ -72,12 +98,17 @@ export interface MpvProgressEvent {
   durationSeconds: number;
   played: boolean;
   ended: boolean;
+  track?: MpvTrackIdentity;
 }
 
 export interface MpvUiEvent {
   type: "started" | "progress" | "ended" | "error";
   title?: string;
   embyItemId?: string;
+  tmdbId?: number;
+  mediaType?: "movie" | "tv" | "anime";
+  seasonNumber?: number;
+  episodeNumber?: number;
   positionSeconds?: number;
   durationSeconds?: number;
   played?: boolean;
@@ -799,6 +830,8 @@ export interface MpvLaunchOptions {
   spawnImpl?: typeof spawn;
   /** Optional hook to resolve a fresh URL on transient `end-file` error retries. */
   resolveFreshUrl?: (currentUrl: string, attempt: number) => Promise<string> | string;
+  /** Optional hook invoked after EOF final-progress flush to hot-load the next episode inside the same mpv window. */
+  resolveNextTrack?: () => Promise<{ track: MpvQueueTrack; onCleanup?: () => void } | null>;
 }
 
 interface ActiveSession {
@@ -809,6 +842,7 @@ interface ActiveSession {
   createdSocketDir?: string | undefined;
   abortController: AbortController;
   state: MpvSessionState;
+  currentTrack: MpvTrackIdentity;
   finalFlushPromise: Promise<void> | null;
   endedEventEmitted: boolean;
   quitWaitMs: number;
@@ -875,6 +909,7 @@ export class MpvPlayerManager {
           durationSeconds: session.state.durationSeconds,
           played: computePlayedFlag(session.state),
           ended: true,
+          track: { ...session.currentTrack },
         };
         session.finalFlushPromise = Promise.resolve()
           .then(() => session.onProgress!(payload))
@@ -1076,6 +1111,30 @@ export class MpvPlayerManager {
       stdio: ["ignore", "ignore", "pipe"],
     });
 
+    let activeTrack: MpvQueueTrack = {
+      url: request.url,
+      title: request.title,
+      ...(request.startSeconds !== undefined ? { startSeconds: request.startSeconds } : {}),
+      ...(request.knownDurationSeconds !== undefined ? { knownDurationSeconds: request.knownDurationSeconds } : {}),
+      ...(request.subtitleUrls ? { subtitleUrls: request.subtitleUrls } : {}),
+      ...(request.localSubtitles ? { localSubtitles: request.localSubtitles } : {}),
+      ...(request.embyItemId ? { embyItemId: request.embyItemId } : {}),
+      ...(request.tmdbId !== undefined ? { tmdbId: request.tmdbId } : {}),
+      ...(request.mediaType ? { mediaType: request.mediaType } : {}),
+      ...(request.seasonNumber !== undefined ? { seasonNumber: request.seasonNumber } : {}),
+      ...(request.episodeNumber !== undefined ? { episodeNumber: request.episodeNumber } : {}),
+    };
+    let activeTrackCleanup: (() => void) | undefined = options.onCleanup;
+
+    const toTrackIdentity = (t: MpvQueueTrack): MpvTrackIdentity => ({
+      title: t.title,
+      ...(t.embyItemId ? { embyItemId: t.embyItemId } : {}),
+      ...(t.tmdbId !== undefined ? { tmdbId: t.tmdbId } : {}),
+      ...(t.mediaType ? { mediaType: t.mediaType } : {}),
+      ...(t.seasonNumber !== undefined ? { seasonNumber: t.seasonNumber } : {}),
+      ...(t.episodeNumber !== undefined ? { episodeNumber: t.episodeNumber } : {}),
+    });
+
     const session: ActiveSession = {
       id: sessionId,
       proc,
@@ -1084,17 +1143,21 @@ export class MpvPlayerManager {
       ...(createdSocketDir ? { createdSocketDir } : {}),
       abortController,
       state,
+      currentTrack: toTrackIdentity(activeTrack),
       finalFlushPromise: null,
       endedEventEmitted: false,
       quitWaitMs: options.quitWaitMs ?? 1_500,
       termWaitMs: options.termWaitMs ?? 1_000,
       onProgress: options.onProgress,
-      onCleanup: options.onCleanup,
+      onCleanup: () => {
+        const fn = activeTrackCleanup;
+        activeTrackCleanup = undefined;
+        fn?.();
+      },
       emitEndedOnStop: () => {
         options.onEvent?.({
           type: "ended",
-          title: request.title,
-          ...(request.embyItemId ? { embyItemId: request.embyItemId } : {}),
+          ...session.currentTrack,
           reason: state.endFileReason ?? "stop",
           played: computePlayedFlag(state),
         });
@@ -1108,8 +1171,7 @@ export class MpvPlayerManager {
       session.endedEventEmitted = true;
       options.onEvent?.({
         type: "ended",
-        title: request.title,
-        ...(request.embyItemId ? { embyItemId: request.embyItemId } : {}),
+        ...session.currentTrack,
         reason,
         played,
       });
@@ -1177,18 +1239,19 @@ export class MpvPlayerManager {
       if (!force && now - lastEmitAt < 5_000) return;
       lastEmitAt = now;
       const played = computePlayedFlag(state);
+      const trackSnap = { ...session.currentTrack };
       void Promise.resolve(
         options.onProgress({
           positionSeconds: state.positionSeconds,
           durationSeconds: state.durationSeconds,
           played,
           ended: false,
+          track: trackSnap,
         }),
       ).catch(() => undefined);
       options.onEvent?.({
         type: "progress",
-        title: request.title,
-        ...(request.embyItemId ? { embyItemId: request.embyItemId } : {}),
+        ...trackSnap,
         positionSeconds: state.positionSeconds,
         durationSeconds: state.durationSeconds,
         played,
@@ -1200,7 +1263,7 @@ export class MpvPlayerManager {
       if (subtitlesAttached || !ipc.connected || abortController.signal.aborted) return;
       subtitlesAttached = true;
 
-      const locals = request.localSubtitles ?? [];
+      const locals = activeTrack.localSubtitles ?? [];
       if (locals.length > 0) {
         const hasExplicitDefault = locals.some((s) => Boolean(s.isDefault));
         for (let i = 0; i < locals.length; i++) {
@@ -1216,7 +1279,7 @@ export class MpvPlayerManager {
         return;
       }
 
-      for (const subUrl of request.subtitleUrls ?? []) {
+      for (const subUrl of activeTrack.subtitleUrls ?? []) {
         if (abortController.signal.aborted || !ipc.connected) return;
         if (isAllowedMpvMediaUrl(subUrl)) {
           await ipc.sendCommand(["sub-add", subUrl, "auto"], 3_000).catch(() => undefined);
@@ -1246,8 +1309,8 @@ export class MpvPlayerManager {
       let freshUrl: string;
       try {
         freshUrl = options.resolveFreshUrl
-          ? await Promise.resolve(options.resolveFreshUrl(request.url, urlRefreshRetries))
-          : appendCacheBustAttempt(request.url, urlRefreshRetries);
+          ? await Promise.resolve(options.resolveFreshUrl(activeTrack.url, urlRefreshRetries))
+          : appendCacheBustAttempt(activeTrack.url, urlRefreshRetries);
       } catch {
         failStreamAndQuit("刷新视频直链失败，可尝试重新点击播放或切换 IINA。");
         return;
@@ -1270,22 +1333,24 @@ export class MpvPlayerManager {
       }
     };
 
+    let advancingTrack = false;
+
     ipc.onEvent((msg) => {
       if (this.session?.id !== sessionId) return;
       const kind = applyMpvIpcMessage(state, msg);
       if (kind === "file_loaded") {
+        advancingTrack = false;
         progressAnchorAtMs = 0;
         progressAnchorPos = -1;
         lastObservedPos = -1;
         // Do NOT reset `urlRefreshRetries = 0` here: a stream that emits `file-loaded` and
         // immediately fails with `end-file (error)` would otherwise retry forever.
         // Switch to `idle=yes` after first load so real mpv stays open on transient `end-file (error)`
-        // long enough for our 3x URL-refresh hot-reload! We explicitly send `quit` on EOF/unrecoverable error.
+        // and across seamless next-episode transitions! We explicitly send `quit` on final EOF/error.
         void ipc.sendCommand(["set_property", "idle", "yes"], 2_000).catch(() => undefined);
         options.onEvent?.({
           type: "started",
-          title: request.title,
-          ...(request.embyItemId ? { embyItemId: request.embyItemId } : {}),
+          ...session.currentTrack,
         });
         void attachSubtitlesViaIpc();
         return;
@@ -1299,15 +1364,94 @@ export class MpvPlayerManager {
         return;
       }
       if (kind === "eof") {
-        void this.flushFinalProgress(session, 2_500).finally(() => {
+        if (advancingTrack) return;
+        advancingTrack = true;
+        void (async () => {
+          await this.flushFinalProgress(session, 2_500);
+          if (
+            options.resolveNextTrack &&
+            ipc.connected &&
+            !abortController.signal.aborted &&
+            this.session?.id === sessionId
+          ) {
+            const nextResolved = await options.resolveNextTrack().catch(() => null);
+            if (
+              nextResolved &&
+              isAllowedMpvMediaUrl(nextResolved.track.url) &&
+              ipc.connected &&
+              !abortController.signal.aborted &&
+              this.session?.id === sessionId
+            ) {
+              // Notify UI that the finished episode completed (`played: true`) before swapping track
+              options.onEvent?.({
+                type: "ended",
+                ...session.currentTrack,
+                reason: "eof_next",
+                played: true,
+              });
+
+              const prevCleanup = activeTrackCleanup;
+              activeTrack = nextResolved.track;
+              activeTrackCleanup = nextResolved.onCleanup;
+              session.currentTrack = toTrackIdentity(activeTrack);
+              try {
+                prevCleanup?.();
+              } catch {
+                // ignore previous subtitle temp dir cleanup errors
+              }
+
+              // Reset per-track state for the new episode inside the SAME open mpv window
+              session.finalFlushPromise = null;
+              session.endedEventEmitted = false;
+              subtitlesAttached = false;
+              urlRefreshRetries = 0;
+              progressAnchorAtMs = 0;
+              progressAnchorPos = -1;
+              lastObservedPos = -1;
+              state.fileLoaded = false;
+              state.eofReached = false;
+              state.endFileReason = null;
+              state.positionSeconds = nextResolved.track.startSeconds ?? 0;
+              state.durationSeconds = 0;
+              state.paused = false;
+              state.seeking = false;
+
+              const nextShouldReset = shouldResetResumeOnStartup(
+                nextResolved.track.startSeconds,
+                nextResolved.track.knownDurationSeconds,
+              );
+              try {
+                await ipc.sendCommand(
+                  ["set_property", "force-media-title", sanitizeMpvHeaderValue(nextResolved.track.title || "巡影播放")],
+                  3_000,
+                );
+                await ipc.sendCommand(
+                  ["set_property", "start", nextShouldReset ? "none" : String(Math.floor(nextResolved.track.startSeconds!))],
+                  3_000,
+                );
+                await ipc.sendCommand(["loadfile", nextResolved.track.url, "replace"], 5_000);
+                return;
+              } catch {
+                // Fall through to clean session close if IPC loadfile fails
+              }
+            } else if (nextResolved?.onCleanup) {
+              try {
+                nextResolved.onCleanup();
+              } catch {
+                // ignore
+              }
+            }
+          }
+          advancingTrack = false;
           emitEndedOnce("eof", true);
           if (ipc.connected) {
             void ipc.sendCommand(["quit"], 1_000).catch(() => undefined);
           }
-        });
+        })();
         return;
       }
       if (kind === "end_quit") {
+        if (advancingTrack) return;
         const played = computePlayedFlag(state);
         const reason = state.endFileReason ?? "quit";
         void this.flushFinalProgress(session, 2_500).finally(() => {

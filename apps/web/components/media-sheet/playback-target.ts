@@ -354,6 +354,64 @@ export function resolveNextConsecutivePlayableEpisode(
   };
 }
 
+/**
+ * Resolves all strictly consecutive playable episodes after `(currentSeason, currentEpisode)`
+ * for seamless Desktop `mpv` auto-advance (stops immediately at any missing or unindexed gap!).
+ */
+export function resolveConsecutivePlayableQueueAfter(
+  view: TitleHubView,
+  playbackTokens: Record<string, string>,
+  progressByEpisode: Record<string, EpisodePlaybackInfo>,
+  currentSeason: number,
+  currentEpisode: number,
+  maxItems = 50,
+): Array<{
+  seasonNumber: number;
+  episodeNumber: number;
+  embyItemId: string;
+  token: string;
+  startSeconds: number;
+  knownDurationSeconds?: number;
+  label: string;
+  title: string;
+}> {
+  const out: Array<{
+    seasonNumber: number;
+    episodeNumber: number;
+    embyItemId: string;
+    token: string;
+    startSeconds: number;
+    knownDurationSeconds?: number;
+    label: string;
+    title: string;
+  }> = [];
+  let cursorSeason = currentSeason;
+  let cursorEpisode = currentEpisode;
+
+  while (out.length < maxItems) {
+    const next = resolveNextConsecutivePlayableEpisode(
+      view,
+      playbackTokens,
+      progressByEpisode,
+      cursorSeason,
+      cursorEpisode,
+    );
+    if (!next) break;
+    const prog = progressByEpisode[`${next.seasonNumber}:${next.episodeNumber}`];
+    const knownDurationSeconds =
+      prog && prog.durationTicks > 0
+        ? Math.round(prog.durationTicks / PLAYBACK_TICKS_PER_SECOND)
+        : undefined;
+    out.push({
+      ...next,
+      ...(knownDurationSeconds !== undefined ? { knownDurationSeconds } : {}),
+    });
+    cursorSeason = next.seasonNumber;
+    cursorEpisode = next.episodeNumber;
+  }
+  return out;
+}
+
 export function resolveEpisodeRowState(input: {
   episode: TitleHubEpisode;
   season: Pick<TitleHubSeason, "latestAiredEpisode">;

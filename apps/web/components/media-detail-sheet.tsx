@@ -37,6 +37,7 @@ import { EpisodeGuide } from "./media-sheet/episode-guide";
 import {
   episodeNumFromCode,
   formatRemainingMinutes,
+  resolveConsecutivePlayableQueueAfter,
   resolveNextConsecutivePlayableEpisode,
   resolvePrimaryPlaybackTarget,
 } from "./media-sheet/playback-target";
@@ -76,6 +77,24 @@ interface DesktopMpvBridge {
       displayTitle: string;
       language: string;
       isDefault?: boolean;
+    }>;
+    queue?: Array<{
+      url: string;
+      title: string;
+      startSeconds?: number;
+      knownDurationSeconds?: number;
+      subtitles?: Array<{
+        id: string;
+        ext: string;
+        displayTitle: string;
+        language: string;
+        isDefault?: boolean;
+      }>;
+      embyItemId?: string;
+      tmdbId?: number;
+      mediaType?: "movie" | "tv" | "anime";
+      seasonNumber?: number;
+      episodeNumber?: number;
     }>;
     embyItemId?: string;
     tmdbId?: number;
@@ -517,6 +536,40 @@ export function MediaDetailSheet({
           progEntry && progEntry.durationTicks > 0
             ? Math.round(progEntry.durationTicks / PLAYBACK_TICKS_PER_SECOND)
             : undefined;
+        const queue =
+          view.kind === "tv" && payload
+            ? resolveConsecutivePlayableQueueAfter(
+                view,
+                payload.playbackTokens,
+                payload.progressByEpisode,
+                seasonNumber,
+                episodeNumber,
+              ).map((q) => {
+                const qSubs = matchSubtitlesForPlay(effectiveSubtitles, "tv", q.seasonNumber, q.episodeNumber);
+                return {
+                  url: buildPlayUrl(q.embyItemId, q.token),
+                  title: q.title,
+                  startSeconds: q.startSeconds,
+                  ...(q.knownDurationSeconds !== undefined ? { knownDurationSeconds: q.knownDurationSeconds } : {}),
+                  ...(qSubs.length > 0
+                    ? {
+                        subtitles: qSubs.map((s) => ({
+                          id: s.id,
+                          ext: s.ext,
+                          displayTitle: s.displayTitle,
+                          language: s.language,
+                          isDefault: s.isDefault,
+                        })),
+                      }
+                    : {}),
+                  embyItemId: q.embyItemId,
+                  tmdbId: view.tmdbId,
+                  mediaType: resolvedMediaType,
+                  seasonNumber: q.seasonNumber,
+                  episodeNumber: q.episodeNumber,
+                };
+              })
+            : [];
         void bridge
           .playWithMpv({
             url,
@@ -530,6 +583,7 @@ export function MediaDetailSheet({
               language: s.language,
               isDefault: s.isDefault,
             })),
+            ...(queue.length > 0 ? { queue } : {}),
             embyItemId,
             tmdbId: view.tmdbId,
             mediaType: resolvedMediaType,

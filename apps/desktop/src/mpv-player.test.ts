@@ -583,4 +583,124 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
     expect(progressEvents).toHaveLength(0);
     expect(uiEvents.some((e) => e.type === "error")).toBe(true);
   });
+
+  it("seamless EOF auto-advance hot-loads the next episode inside the same mpv window, flushing per-episode progress accurately", async () => {
+    const manager = new MpvPlayerManager();
+    const progressFlushes: MpvProgressEvent[] = [];
+    const uiEvents: MpvUiEvent[] = [];
+    const loadedUrls: string[] = [];
+    const subAddCalls: string[] = [];
+    let e1Cleaned = false;
+    let e2Cleaned = false;
+    let activeConn: net.Socket | null = null;
+    let spawnedChild: FakeMpvChild | null = null;
+
+    const spawnAuto = ((_bin: string, args: readonly string[]) => {
+      const sockPath = args.find((a) => a.startsWith("--input-ipc-server="))!.replace("--input-ipc-server=", "");
+      pathsToClean.push(sockPath);
+      const child = new FakeMpvChild();
+      spawnedChild = child;
+      const server = net.createServer((conn) => {
+        activeConn = conn;
+        let buf = "";
+        conn.on("data", (d) => {
+          buf += d.toString("utf8");
+          let nl = buf.indexOf("\n");
+          while (nl >= 0) {
+            const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
+            buf = buf.slice(nl + 1);
+            conn.write(`${JSON.stringify({ error: "success", request_id: msg.request_id })}\n`);
+            if (msg.command[0] === "loadfile") {
+              loadedUrls.push(String(msg.command[1]));
+              setTimeout(() => {
+                if (!conn.destroyed) {
+                  conn.write(`${JSON.stringify({ event: "file-loaded" })}\n`);
+                  conn.write(`${JSON.stringify({ event: "property-change", name: "duration", data: 1400 })}\n`);
+                  conn.write(`${JSON.stringify({ event: "property-change", name: "time-pos", data: 1390 })}\n`);
+                }
+              }, 10);
+            } else if (msg.command[0] === "sub-add") {
+              subAddCalls.push(String(msg.command[1]));
+            } else if (msg.command[0] === "quit") {
+              child.simulateExit(0);
+            }
+            nl = buf.indexOf("\n");
+          }
+        });
+      });
+      serversToClose.push(server);
+      server.listen(sockPath);
+      return child as unknown as ChildProcess;
+    }) as unknown as typeof import("node:child_process").spawn;
+
+    let queuePopped = false;
+    const res = await manager.launch(
+      {
+        url: "http://127.0.0.1:3000/emby/Videos/ep1/stream",
+        title: "黑暗召唤师 S1E1",
+        embyItemId: "ep1",
+        tmdbId: 335790,
+        mediaType: "anime",
+        seasonNumber: 1,
+        episodeNumber: 1,
+        localSubtitles: [{ localPath: "/tmp/sub_ep1.ass", displayTitle: "简中", language: "chi", isDefault: true }],
+      },
+      {
+        binaryPath: "/usr/local/bin/mpv",
+        spawnImpl: spawnAuto,
+        onCleanup: () => {
+          e1Cleaned = true;
+        },
+        resolveNextTrack: async () => {
+          if (queuePopped) return null;
+          queuePopped = true;
+          return {
+            track: {
+              url: "http://127.0.0.1:3000/emby/Videos/ep2/stream",
+              title: "黑暗召唤师 S1E2",
+              embyItemId: "ep2",
+              tmdbId: 335790,
+              mediaType: "anime",
+              seasonNumber: 1,
+              episodeNumber: 2,
+              localSubtitles: [{ localPath: "/tmp/sub_ep2.ass", displayTitle: "简中", language: "chi", isDefault: true }],
+            },
+            onCleanup: () => {
+              e2Cleaned = true;
+            },
+          };
+        },
+        onProgress: (ev) => {
+          progressFlushes.push(ev);
+        },
+        onEvent: (ev) => {
+          uiEvents.push(ev);
+        },
+      },
+    );
+    expect(res.ok).toBe(true);
+    await vi.waitFor(() => expect(subAddCalls).toContain("/tmp/sub_ep1.ass"));
+
+    // Simulate S1E1 EOF -> should flush E1 played:true, clean E1 subs, and hot-load E2 without exiting mpv!
+    activeConn!.write(`${JSON.stringify({ event: "end-file", reason: "eof" })}\n`);
+    await vi.waitFor(() => expect(loadedUrls).toContain("http://127.0.0.1:3000/emby/Videos/ep2/stream"));
+    await vi.waitFor(() => expect(subAddCalls).toContain("/tmp/sub_ep2.ass"));
+
+    expect(e1Cleaned).toBe(true);
+    expect(e2Cleaned).toBe(false);
+    expect(spawnedChild!.exitCode).toBeNull(); // Same mpv process stayed open!
+    expect(
+      progressFlushes.some((p) => p.ended && p.played && p.track?.episodeNumber === 1),
+    ).toBe(true);
+
+    // Simulate S1E2 EOF (end of queue) -> flushes E2 played:true, cleans E2 subs, and quits mpv!
+    activeConn!.write(`${JSON.stringify({ event: "end-file", reason: "eof" })}\n`);
+    await vi.waitFor(() => expect(spawnedChild!.exitCode).toBe(0));
+    expect(e2Cleaned).toBe(true);
+    expect(
+      progressFlushes.some((p) => p.ended && p.played && p.track?.episodeNumber === 2),
+    ).toBe(true);
+    expect(uiEvents.some((e) => e.type === "ended" && e.reason === "eof_next" && e.episodeNumber === 1)).toBe(true);
+    expect(uiEvents.some((e) => e.type === "ended" && e.reason === "eof" && e.episodeNumber === 2)).toBe(true);
+  });
 });

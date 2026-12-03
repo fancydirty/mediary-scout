@@ -8,6 +8,19 @@ export interface DesktopMpvSubtitleRef {
   isDefault?: boolean;
 }
 
+export interface DesktopMpvQueueItem {
+  url: string;
+  title: string;
+  startSeconds?: number;
+  knownDurationSeconds?: number;
+  subtitles?: DesktopMpvSubtitleRef[];
+  embyItemId?: string;
+  tmdbId?: number;
+  mediaType?: "movie" | "tv" | "anime";
+  seasonNumber?: number;
+  episodeNumber?: number;
+}
+
 export interface DesktopMpvPlayInput {
   url: string;
   title: string;
@@ -16,6 +29,7 @@ export interface DesktopMpvPlayInput {
   headers?: Record<string, string>;
   subtitleUrls?: string[];
   subtitles?: DesktopMpvSubtitleRef[];
+  queue?: DesktopMpvQueueItem[];
   embyItemId?: string;
   tmdbId?: number;
   mediaType?: "movie" | "tv" | "anime";
@@ -27,6 +41,10 @@ export interface DesktopMpvEvent {
   type: "started" | "progress" | "ended" | "error";
   title?: string;
   embyItemId?: string;
+  tmdbId?: number;
+  mediaType?: "movie" | "tv" | "anime";
+  seasonNumber?: number;
+  episodeNumber?: number;
   positionSeconds?: number;
   durationSeconds?: number;
   played?: boolean;

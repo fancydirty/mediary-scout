@@ -46,6 +46,7 @@ import {
   resolveMpvBinary,
   type MpvLaunchRequest,
   type MpvLocalSubtitleFile,
+  type MpvQueueTrack,
   type MpvStructuredSubtitleRef,
   type MpvUiEvent,
 } from "./mpv-player.js";
@@ -200,6 +201,53 @@ function sanitizeSubtitleRefs(raw: unknown): MpvStructuredSubtitleRef[] | undefi
 
 function isAllowedMediaType(raw: unknown): raw is "movie" | "tv" | "anime" {
   return raw === "movie" || raw === "tv" || raw === "anime";
+}
+
+function sanitizeQueueTracks(raw: unknown): MpvQueueTrack[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MpvQueueTrack[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.url !== "string" || !isAllowedMpvMediaUrl(rec.url)) continue;
+    const startSeconds =
+      typeof rec.startSeconds === "number" && Number.isFinite(rec.startSeconds) && rec.startSeconds >= 0
+        ? rec.startSeconds
+        : undefined;
+    const knownDurationSeconds =
+      typeof rec.knownDurationSeconds === "number" &&
+      Number.isFinite(rec.knownDurationSeconds) &&
+      rec.knownDurationSeconds > 0
+        ? rec.knownDurationSeconds
+        : undefined;
+    const tmdbId =
+      typeof rec.tmdbId === "number" && Number.isInteger(rec.tmdbId) && rec.tmdbId > 0
+        ? rec.tmdbId
+        : undefined;
+    const seasonNumber =
+      typeof rec.seasonNumber === "number" && Number.isInteger(rec.seasonNumber) && rec.seasonNumber >= 0
+        ? rec.seasonNumber
+        : undefined;
+    const episodeNumber =
+      typeof rec.episodeNumber === "number" && Number.isInteger(rec.episodeNumber) && rec.episodeNumber >= 1
+        ? rec.episodeNumber
+        : undefined;
+    const safeSubtitles = sanitizeSubtitleRefs(rec.subtitles);
+    out.push({
+      url: rec.url,
+      title: typeof rec.title === "string" && rec.title.trim() ? rec.title.slice(0, 200) : "巡影播放",
+      ...(startSeconds !== undefined ? { startSeconds } : {}),
+      ...(knownDurationSeconds !== undefined ? { knownDurationSeconds } : {}),
+      ...(safeSubtitles ? { subtitles: safeSubtitles } : {}),
+      ...(typeof rec.embyItemId === "string" ? { embyItemId: rec.embyItemId.slice(0, 128) } : {}),
+      ...(tmdbId !== undefined ? { tmdbId } : {}),
+      ...(isAllowedMediaType(rec.mediaType) ? { mediaType: rec.mediaType } : {}),
+      ...(seasonNumber !== undefined ? { seasonNumber } : {}),
+      ...(episodeNumber !== undefined ? { episodeNumber } : {}),
+    });
+    if (out.length >= 50) break;
+  }
+  return out;
 }
 
 function isLoopbackBaseUrl(rawUrl: string | null): rawUrl is string {
@@ -391,16 +439,49 @@ function registerMpvIpcHandlers(): void {
       ...(episodeNumber !== undefined ? { episodeNumber } : {}),
     };
 
+    const sanitizedQueue = sanitizeQueueTracks(input.queue);
+    let queueCursor = 0;
+
     return mpvManager.launch(launchRequest, {
       binaryPath: binary,
       resourcesPath: process.resourcesPath,
       userAgent: `MediaryDesktop/${app.getVersion()}`,
       onCleanup: cleanupSubs,
+      resolveNextTrack: async () => {
+        if (isQuitting || reqSeq !== playRequestSeq || queueCursor >= sanitizedQueue.length) {
+          return null;
+        }
+        const nextItem = sanitizedQueue[queueCursor++];
+        if (!nextItem) return null;
+        const nextPrefetched = await prefetchSubtitlesForMpv(nextItem.subtitles);
+        const cleanupNextSubs = () => {
+          if (nextPrefetched.tempDir) {
+            try {
+              rmSync(nextPrefetched.tempDir, { recursive: true, force: true });
+            } catch {
+              // ignore cleanup errors
+            }
+          }
+        };
+        if (isQuitting || reqSeq !== playRequestSeq) {
+          cleanupNextSubs();
+          return null;
+        }
+        return {
+          track: {
+            ...nextItem,
+            ...(nextPrefetched.files.length > 0 ? { localSubtitles: nextPrefetched.files } : {}),
+          },
+          onCleanup: cleanupNextSubs,
+        };
+      },
       onEvent: (ev) => {
         sendMpvEventToRenderer(ev);
       },
       onProgress: async (ev) => {
-        if (!isLoopbackBaseUrl(serverBaseUrl) || !launchRequest.tmdbId || !launchRequest.mediaType) {
+        const activeTmdbId = ev.track?.tmdbId ?? launchRequest.tmdbId;
+        const activeMediaType = ev.track?.mediaType ?? launchRequest.mediaType;
+        if (!isLoopbackBaseUrl(serverBaseUrl) || !activeTmdbId || !activeMediaType) {
           return;
         }
         const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -412,10 +493,10 @@ function registerMpvIpcHandlers(): void {
         //  2. Send `event: "ended"` ONLY when `ev.played === true`, else `"close"` on non-EOF exit
         //     (so server never misinterprets an early close as finished!) + `clientTimestampMs` for reorder guard.
         const payload: Record<string, unknown> = {
-          tmdbId: launchRequest.tmdbId,
-          mediaType: launchRequest.mediaType,
-          seasonNumber: launchRequest.seasonNumber ?? 1,
-          episodeNumber: launchRequest.episodeNumber ?? 1,
+          tmdbId: activeTmdbId,
+          mediaType: activeMediaType,
+          seasonNumber: ev.track?.seasonNumber ?? launchRequest.seasonNumber ?? 1,
+          episodeNumber: ev.track?.episodeNumber ?? launchRequest.episodeNumber ?? 1,
           positionSeconds: ev.positionSeconds,
           durationSeconds: ev.durationSeconds,
           event: ev.ended ? (ev.played ? "ended" : "close") : "timeupdate",
