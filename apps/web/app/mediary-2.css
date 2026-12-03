@@ -208,6 +208,7 @@
 
 html {
   scrollbar-gutter: stable;
+  scroll-padding-top: 76px;
 }
 
 html,
