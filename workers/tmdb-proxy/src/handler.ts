@@ -258,6 +258,28 @@ export interface KvLike {
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
 }
 
+export type OriginFetchOutcome =
+  | { ok: true; status: number; body: string }
+  | { ok: false; status: null; errorKind: string };
+
+const defaultSingleflight = new Map<string, Promise<OriginFetchOutcome>>();
+
+function runSingleflight<T>(
+  map: Map<string, Promise<T>>,
+  key: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const existing = map.get(key);
+  if (existing) return existing;
+  const promise = fn().finally(() => {
+    if (map.get(key) === promise) {
+      map.delete(key);
+    }
+  });
+  map.set(key, promise);
+  return promise;
+}
+
 export interface HandleTmdbProxyDeps {
   request: Request;
   kv: KvLike;
@@ -266,8 +288,10 @@ export interface HandleTmdbProxyDeps {
   extraTokens?: readonly string[];
   /** Optional Cloudflare Cache API (`caches.default`) layer checked before KV & image origin. */
   edgeCache?: EdgeCacheLike;
-  /** Optional `ctx.waitUntil` hook for non-blocking edge cache writes. */
+  /** Optional `ctx.waitUntil` hook for non-blocking edge/KV cache writes & SWR revalidation. */
   waitUntil?: (p: Promise<unknown>) => void;
+  /** Optional per-isolate singleflight map coalescing concurrent identical origin misses/refreshes. */
+  singleflight?: Map<string, Promise<OriginFetchOutcome>>;
   /** Optional per-IP rate limiter override (defaults to the isolate-scoped limiter). */
   rateLimiter?: IsolateRateLimiter;
   rateLimitConfig?: RateLimitConfig;
@@ -312,6 +336,41 @@ function scheduleBg(waitUntil: ((p: Promise<unknown>) => void) | undefined, p: P
   if (waitUntil) {
     waitUntil(safe);
   }
+}
+
+async function persistKv(
+  kv: KvLike,
+  waitUntil: ((p: Promise<unknown>) => void) | undefined,
+  key: string,
+  value: string,
+  options: { expirationTtl: number },
+): Promise<void> {
+  const write = kv.put(key, value, options).catch(() => undefined);
+  if (waitUntil) {
+    waitUntil(write);
+    return;
+  }
+  await write;
+}
+
+function isSearchPath(path: string): boolean {
+  return path === "search" || path.startsWith("search/");
+}
+
+/**
+ * Path-aware Stale-While-Revalidate eligibility:
+ * Static/semi-static metadata (`movie/*`, `genre/*`, `configuration`, daily `trending/*` feeds)
+ * serve expired KV envelopes immediately (`X-Cache: SWR`) while refreshing in `ctx.waitUntil`.
+ * `tv/*` detail & season paths MUST revalidate synchronously on expiry so scheduled patrol
+ * never misses a newly aired episode!
+ */
+function isSwrEligiblePath(path: string, key: string): boolean {
+  if (path.startsWith("movie/")) return true;
+  if (path.startsWith("genre/") || path === "configuration" || path.startsWith("configuration/")) {
+    return true;
+  }
+  if (isTrendingFeedRequest(key)) return true;
+  return false;
 }
 
 function putJsonEdgeCache(
@@ -409,12 +468,38 @@ async function handleImageProxy(
 
 const MODELS_UPSTREAM_TIMEOUT_MS = 8_000;
 
+async function fetchModelsDistilled(
+  originFetch: typeof fetch,
+  now: () => number,
+): Promise<OriginFetchOutcome> {
+  try {
+    const originResponse = await originFetch(MODELS_DEV_URL, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(MODELS_UPSTREAM_TIMEOUT_MS),
+    });
+    if (!originResponse.ok) {
+      return { ok: true, status: originResponse.status, body: "" };
+    }
+    const rawJson: unknown = await originResponse.json();
+    const distilled = distillModelsDevPayload(rawJson, new Date(now()).toISOString());
+    return { ok: true, status: 200, body: JSON.stringify(distilled) };
+  } catch (error) {
+    return {
+      ok: false,
+      status: null,
+      errorKind: error instanceof Error ? error.name : "unknown",
+    };
+  }
+}
+
 async function handleModelsCatalog(
   request: Request,
   edgeOrigin: string,
   kv: KvLike,
   originFetch: typeof fetch,
   now: () => number,
+  singleflight: Map<string, Promise<OriginFetchOutcome>>,
   edgeCache?: EdgeCacheLike,
   waitUntil?: (p: Promise<unknown>) => void,
 ): Promise<Response> {
@@ -444,24 +529,34 @@ async function handleModelsCatalog(
     staleBody = cached.body;
   }
 
-  try {
-    const originResponse = await originFetch(MODELS_DEV_URL, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(MODELS_UPSTREAM_TIMEOUT_MS),
+  if (staleBody !== null && waitUntil) {
+    const bgRefresh = runSingleflight(singleflight, `models:${MODELS_CATALOG_KV_KEY}`, () =>
+      fetchModelsDistilled(originFetch, now),
+    ).then(async (outcome) => {
+      if (outcome.ok && outcome.status === 200) {
+        await kv.put(MODELS_CATALOG_KV_KEY, envelopeFor(outcome.body, MODELS_CATALOG_TTL_SECONDS, now()), {
+          expirationTtl: MODELS_CATALOG_TTL_SECONDS + STALE_TAIL_SECONDS,
+        });
+        putJsonEdgeCache(edgeCache, undefined, edgeKey, outcome.body, MODELS_CATALOG_TTL_SECONDS);
+      }
     });
-    if (originResponse.ok) {
-      const rawJson: unknown = await originResponse.json();
-      const distilled = distillModelsDevPayload(rawJson, new Date(now()).toISOString());
-      const body = JSON.stringify(distilled);
-      await kv.put(MODELS_CATALOG_KV_KEY, envelopeFor(body, MODELS_CATALOG_TTL_SECONDS, now()), {
-        expirationTtl: MODELS_CATALOG_TTL_SECONDS + STALE_TAIL_SECONDS,
-      });
-      putJsonEdgeCache(edgeCache, waitUntil, edgeKey, body, MODELS_CATALOG_TTL_SECONDS);
-      return new Response(body, { status: 200, headers: jsonHeaders("MISS", request) });
-    }
-  } catch {
-    // Fall through to stale or 504 below
+    scheduleBg(waitUntil, bgRefresh);
+    return new Response(staleBody, { status: 200, headers: jsonHeaders("SWR", request) });
+  }
+
+  const outcome = await runSingleflight(singleflight, `models:${MODELS_CATALOG_KV_KEY}`, () =>
+    fetchModelsDistilled(originFetch, now),
+  );
+  if (outcome.ok && outcome.status === 200) {
+    await persistKv(
+      kv,
+      waitUntil,
+      MODELS_CATALOG_KV_KEY,
+      envelopeFor(outcome.body, MODELS_CATALOG_TTL_SECONDS, now()),
+      { expirationTtl: MODELS_CATALOG_TTL_SECONDS + STALE_TAIL_SECONDS },
+    );
+    putJsonEdgeCache(edgeCache, waitUntil, edgeKey, outcome.body, MODELS_CATALOG_TTL_SECONDS);
+    return new Response(outcome.body, { status: 200, headers: jsonHeaders("MISS", request) });
   }
 
   if (staleBody !== null) {
@@ -474,10 +569,48 @@ async function handleModelsCatalog(
 }
 
 function jsonHeaders(
-  cache: "EDGE-HIT" | "HIT" | "MISS" | "STALE",
+  cache: "EDGE-HIT" | "HIT" | "MISS" | "STALE" | "SWR",
   request: Request,
 ): Record<string, string> {
   return { "Content-Type": "application/json;charset=utf-8", "X-Cache": cache, ...corsHeadersFor(request) };
+}
+
+async function fetchTmdbOriginOnce(
+  key: string,
+  tokens: readonly string[],
+  originFetch: typeof fetch,
+  timeoutMs: number,
+): Promise<OriginFetchOutcome> {
+  const originUrl = `${TMDB_ORIGIN}/${key}`;
+  const startIdx = tokens.length > 1 ? hashString(key) % tokens.length : 0;
+  const upstreamDeadlineSignal = AbortSignal.timeout(timeoutMs);
+  const maxAttempts = Math.min(2, Math.max(1, tokens.length));
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const activeToken = tokens[(startIdx + attempt) % tokens.length] ?? "";
+    try {
+      const originResponse = await originFetch(originUrl, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${activeToken}`,
+          "Content-Type": "application/json;charset=utf-8",
+        },
+        signal: upstreamDeadlineSignal,
+      });
+      const body = await originResponse.text();
+      if (originResponse.status === 429 && attempt + 1 < maxAttempts) {
+        continue;
+      }
+      return { ok: true, status: originResponse.status, body };
+    } catch (error) {
+      return {
+        ok: false,
+        status: null,
+        errorKind: error instanceof Error ? error.name : "unknown",
+      };
+    }
+  }
+  return { ok: false, status: null, errorKind: "unknown" };
 }
 
 export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Response> {
@@ -521,6 +654,7 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
   }
 
   const edgeOrigin = edgeCacheOriginFor(request);
+  const singleflight = deps.singleflight ?? defaultSingleflight;
   if (path === "models" || path === "models/") {
     return handleModelsCatalog(
       request,
@@ -528,6 +662,7 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
       deps.kv,
       originFetch,
       now,
+      singleflight,
       deps.edgeCache,
       deps.waitUntil,
     );
@@ -549,8 +684,9 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
 
   const key = cacheKeyFor(request);
   const jsonEdgeKey = `${edgeOrigin}/__edge-cache/api/${key}`;
+  const searchOnlyAtEdge = isSearchPath(path);
 
-  // 1. Check POP edge cache BEFORE KV (0 KV read cost for hot titles & trending feeds).
+  // 1. Check POP edge cache BEFORE KV (0 KV read cost for hot titles, trending feeds, & search queries).
   if (deps.edgeCache) {
     const edgeHit = await deps.edgeCache.match(jsonEdgeKey).catch(() => undefined);
     if (edgeHit && edgeHit.status === 200) {
@@ -561,82 +697,95 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
     }
   }
 
-  // 2. Check Cloudflare KV shared cache.
-  const cachedRaw = await deps.kv.get(key);
+  // 2. Check Cloudflare KV shared cache (SKIPPED for high-cardinality `search/*` to preserve 0 KV write/read quota).
   let staleBody: string | null = null;
-  if (cachedRaw !== null) {
-    const cached = parseEnvelope(cachedRaw);
-    const currentNow = now();
-    if (cached === null || currentNow < cached.freshUntil) {
-      const body = cached === null ? cachedRaw : cached.body;
-      // Only populate edge cache for v1 envelopes with a known `freshUntil`; legacy raw KV
-      // entries lack an embedded expiry so caching them at edge could outlive KV expiration.
-      if (cached !== null) {
-        putJsonEdgeCache(deps.edgeCache, deps.waitUntil, jsonEdgeKey, body, (cached.freshUntil - currentNow) / 1000);
+  if (!searchOnlyAtEdge) {
+    const cachedRaw = await deps.kv.get(key);
+    if (cachedRaw !== null) {
+      const cached = parseEnvelope(cachedRaw);
+      const currentNow = now();
+      if (cached === null || currentNow < cached.freshUntil) {
+        const body = cached === null ? cachedRaw : cached.body;
+        // Only populate edge cache for v1 envelopes with a known `freshUntil`; legacy raw KV
+        // entries lack an embedded expiry so caching them at edge could outlive KV expiration.
+        if (cached !== null) {
+          putJsonEdgeCache(
+            deps.edgeCache,
+            deps.waitUntil,
+            jsonEdgeKey,
+            body,
+            (cached.freshUntil - currentNow) / 1000,
+          );
+        }
+        return new Response(body, {
+          status: 200,
+          headers: jsonHeaders("HIT", request),
+        });
       }
-      return new Response(body, {
-        status: 200,
-        headers: jsonHeaders("HIT", request),
-      });
+      staleBody = cached.body;
     }
-    staleBody = cached.body;
   }
 
-  // 3. Fetch TMDB origin (with deterministic token pool rotation & single retry on 429,
-  //    sharing one overall timeout budget across attempts).
-  const originUrl = `${TMDB_ORIGIN}/${key}`;
   const tokens = buildTokenPool(token, deps.extraTokens);
-  const startIdx = tokens.length > 1 ? hashString(key) % tokens.length : 0;
-  const upstreamDeadlineSignal = AbortSignal.timeout(timeoutMs);
-  let originResponse: Response | null = null;
-  let body = "";
-  let lastError: unknown = null;
+  const ttl = isTrendingFeedRequest(key) ? TRENDING_TTL_SECONDS : ttlForRequest(path, key);
 
-  const maxAttempts = Math.min(2, tokens.length);
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const activeToken = tokens[(startIdx + attempt) % tokens.length]!;
-    try {
-      originResponse = await originFetch(originUrl, {
-        method: "GET",
-        headers: { Authorization: `Bearer ${activeToken}`, "Content-Type": "application/json;charset=utf-8" },
-        signal: upstreamDeadlineSignal,
-      });
-      body = await originResponse.text();
-      if (originResponse.status === 429 && attempt + 1 < maxAttempts) {
-        continue;
+  // 2b. Path-aware Stale-While-Revalidate (`movie/*`, `genre/*`, `configuration`, `trending/*`):
+  //     Serve stale envelope immediately (~2ms) and refresh origin + KV + Edge in `ctx.waitUntil`.
+  //     `tv/*` paths intentionally skip SWR so patrol always sees newly aired episodes immediately!
+  if (staleBody !== null && deps.waitUntil && isSwrEligiblePath(path, key)) {
+    const bgRefresh = runSingleflight(singleflight, `tmdb:${key}`, () =>
+      fetchTmdbOriginOnce(key, tokens, originFetch, timeoutMs),
+    ).then(async (outcome) => {
+      if (outcome.ok && outcome.status >= 200 && outcome.status < 300) {
+        await deps.kv.put(key, envelopeFor(outcome.body, ttl, now()), {
+          expirationTtl: ttl + STALE_TAIL_SECONDS,
+        });
+        putJsonEdgeCache(deps.edgeCache, undefined, jsonEdgeKey, outcome.body, ttl);
       }
-      break;
-    } catch (error) {
-      lastError = error;
-      originResponse = null;
-      break;
-    }
+    });
+    scheduleBg(deps.waitUntil, bgRefresh);
+    return new Response(staleBody, { status: 200, headers: jsonHeaders("SWR", request) });
   }
 
-  if (!originResponse) {
+  // 3. Fetch TMDB origin via per-isolate Singleflight (coalesces concurrent bursts on the same key).
+  const outcome = await runSingleflight(singleflight, `tmdb:${key}`, () =>
+    fetchTmdbOriginOnce(key, tokens, originFetch, timeoutMs),
+  );
+
+  if (!outcome.ok) {
     if (staleBody !== null) {
       return new Response(staleBody, { status: 200, headers: jsonHeaders("STALE", request) });
     }
-    const kind = lastError instanceof Error ? lastError.name : "unknown";
-    console.error(`tmdb origin fetch failed for ${key.split("?")[0]}: ${kind}`);
-    const reason = kind === "TimeoutError" ? "timeout" : "network";
+    console.error(`tmdb origin fetch failed for ${key.split("?")[0]}: ${outcome.errorKind}`);
+    const reason = outcome.errorKind === "TimeoutError" ? "timeout" : "network";
     return new Response(JSON.stringify({ error: "tmdb_upstream_unreachable", reason }), {
       status: 504,
       headers: jsonHeaders("MISS", request),
     });
   }
 
-  if (!originResponse.ok) {
+  if (outcome.status < 200 || outcome.status >= 300) {
     // Outage-shaped statuses degrade to stale; semantic answers (404 …) pass through.
-    if (staleBody !== null && (originResponse.status >= 500 || originResponse.status === 429)) {
+    if (staleBody !== null && (outcome.status >= 500 || outcome.status === 429)) {
       return new Response(staleBody, { status: 200, headers: jsonHeaders("STALE", request) });
     }
-    return new Response(body, { status: originResponse.status, headers: jsonHeaders("MISS", request) });
+    return new Response(outcome.body, {
+      status: outcome.status,
+      headers: jsonHeaders("MISS", request),
+    });
   }
-  const ttl = isTrendingFeedRequest(key) ? TRENDING_TTL_SECONDS : ttlForRequest(path, key);
-  await deps.kv.put(key, envelopeFor(body, ttl, now()), { expirationTtl: ttl + STALE_TAIL_SECONDS });
-  putJsonEdgeCache(deps.edgeCache, deps.waitUntil, jsonEdgeKey, body, ttl);
-  return new Response(body, { status: 200, headers: jsonHeaders("MISS", request) });
+
+  if (!searchOnlyAtEdge) {
+    await persistKv(
+      deps.kv,
+      deps.waitUntil,
+      key,
+      envelopeFor(outcome.body, ttl, now()),
+      { expirationTtl: ttl + STALE_TAIL_SECONDS },
+    );
+  }
+  putJsonEdgeCache(deps.edgeCache, deps.waitUntil, jsonEdgeKey, outcome.body, ttl);
+  return new Response(outcome.body, { status: 200, headers: jsonHeaders("MISS", request) });
 }
 
 export interface RunScheduledRefreshDeps {
