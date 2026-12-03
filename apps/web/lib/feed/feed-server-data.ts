@@ -1454,7 +1454,7 @@ export async function getFeedPageData(): Promise<FeedPageData> {
   let editionView: CueEditionView | null = null;
   let editionNeedsLazyLoad = false;
 
-  if (cachedEdition && cachedEdition.units.length > 0) {
+  if (cachedEdition && cachedEdition.units.length > 0 && cachedEdition.source !== "fallback") {
     editionView = resolveEditionLiveStatus(cachedEdition, lib.posterEntries, activeRunTmdbKeys);
   } else if (demo) {
     const demoEdition = await generateCueEdition({

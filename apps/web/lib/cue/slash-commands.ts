@@ -51,10 +51,10 @@ const BUILTIN_SKILL_FALLBACKS: ReadonlyArray<{
 const STORAGE_PROVIDER_LABELS: Record<string, string> = {
   pan115: "115 网盘",
   quark: "夸克网盘",
-  pan123: "123 云盘",
-  baidu: "百度网盘",
-  aliyun: "阿里云盘",
-  pikpak: "PikPak",
+  uc: "UC网盘",
+  guangya: "光鸭云盘",
+  tianyi: "天翼云盘",
+  pan123: "123网盘",
 };
 
 export interface CueSegmentBoundary {
@@ -1014,7 +1014,7 @@ export async function executeCueSlashCommand(
       });
 
       const drives = storages
-        .filter((s) => Boolean(STORAGE_PROVIDER_LABELS[s.provider] || s.label?.trim()))
+        .filter((s) => Boolean(STORAGE_PROVIDER_LABELS[s.provider]))
         .map((s) => ({
           id: s.id,
           label: s.label?.trim() || STORAGE_PROVIDER_LABELS[s.provider] || s.provider,
