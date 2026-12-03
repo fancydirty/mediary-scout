@@ -32,6 +32,7 @@ import {
   generateCueEdition,
   parseStoredCueEdition,
   resolveEditionLiveStatus,
+  toShanghaiIssueDate,
   type CueEditionView,
 } from "./edition";
 
@@ -1451,10 +1452,16 @@ export async function getFeedPageData(): Promise<FeedPageData> {
   // Instant 0ms edition when cached! When uncached in production, let client fetch `/api/feed/edition`
   // asynchronously so `/feed` SSR never blocks on a cold LLM call.
   const cachedEdition = parseStoredCueEdition(rawCachedEdition);
+  const todayIssueDate = toShanghaiIssueDate();
   let editionView: CueEditionView | null = null;
   let editionNeedsLazyLoad = false;
 
-  if (cachedEdition && cachedEdition.units.length > 0 && cachedEdition.source !== "fallback") {
+  if (
+    cachedEdition &&
+    cachedEdition.units.length > 0 &&
+    cachedEdition.source === "llm" &&
+    cachedEdition.issueDate === todayIssueDate
+  ) {
     editionView = resolveEditionLiveStatus(cachedEdition, lib.posterEntries, activeRunTmdbKeys);
   } else if (demo) {
     const demoEdition = await generateCueEdition({

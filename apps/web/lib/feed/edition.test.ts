@@ -889,4 +889,99 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
     );
     expect(fallbackHtml).toContain("基础关联简版 · 配置可用 AI 模型后解锁深度策展");
   });
+
+  it("invalidates legacy pre-1.7-F or yesterday cached editions while serving today's LLM edition in 0ms", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const states = [makeTrackedState({ tmdbId: 693134, title: "沙丘 2", type: "movie" })];
+
+    // Seed a legacy Stage 1.6 cached row (missing `issueDate` and `source`)
+    await repo.setAccountSetting(
+      "acct_1",
+      CUE_FEED_EDITION_SETTING_KEY,
+      JSON.stringify({
+        generatedAt: "2026-12-02T12:00:00Z",
+        stateFingerprint: "legacy_fp",
+        units: [
+          {
+            tmdbId: 155,
+            mediaType: "movie",
+            title: "蝙蝠侠：黑暗骑士",
+            year: 2008,
+            posterPath: "/dk.jpg",
+            anchorLabel: "关联自《新蝙蝠侠》",
+            reason: "旧版摘要",
+          },
+        ],
+      }),
+    );
+
+    const { model, prompts } = makeStepSequenceModel([
+      JSON.stringify({
+        angles: [
+          {
+            angleLabel: "冷峻近未来科幻",
+            mediaKind: "movie",
+            seedTmdbId: 693134,
+            withGenres: [878],
+            withoutGenres: [],
+            sortBy: "vote_average.desc",
+          },
+        ],
+      }),
+      JSON.stringify({
+        picks: [
+          {
+            key: "movie:335984",
+            anchorLabel: "冷峻近未来科幻",
+            reason: "摄影光影极简克制，沉浸感十足。",
+          },
+        ],
+      }),
+    ]);
+
+    const fakeFetch: typeof fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            {
+              id: 335984,
+              title: "银翼杀手 2049",
+              release_date: "2017-10-06",
+              poster_path: "/br.jpg",
+              vote_average: 8.1,
+              genre_ids: [878],
+            },
+          ],
+        }),
+        { status: 200 },
+      )) as unknown as typeof fetch;
+
+    // 1) Legacy row missing `issueDate` / `source` is invalidated and regenerated for 2026-12-03
+    const freshToday = await loadOrGenerateCueEdition({
+      repo,
+      accountId: "acct_1",
+      trackedStates: states,
+      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
+      fetchImpl: fakeFetch,
+      model,
+      nowIso: "2026-12-03T12:00:00Z",
+    });
+    expect(prompts).toHaveLength(2);
+    expect(freshToday.issueDate).toBe("2026-12-03");
+    expect(freshToday.source).toBe("llm");
+    expect(freshToday.units[0]?.title).toBe("银翼杀手 2049");
+
+    // 2) Same Shanghai day (2026-12-03 23:30 CST = 15:30Z) hits 0ms cache without calling LLM again
+    const hitSameDay = await loadOrGenerateCueEdition({
+      repo,
+      accountId: "acct_1",
+      trackedStates: states,
+      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
+      fetchImpl: fakeFetch,
+      model,
+      nowIso: "2026-12-03T15:30:00Z",
+    });
+    expect(prompts).toHaveLength(2);
+    expect(hitSameDay.units[0]?.title).toBe("银翼杀手 2049");
+  });
 });

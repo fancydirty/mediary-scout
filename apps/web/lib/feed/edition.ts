@@ -1540,12 +1540,16 @@ export async function loadOrGenerateCueEdition(options: {
     ? await repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY).catch(() => null)
     : null;
   const cached = parseStoredCueEdition(rawCached);
-  const hasValidCached = Boolean(
-    cached && cached.units.length > 0 && cached.source !== "fallback",
+  const todayIssueDate = toShanghaiIssueDate(options.nowIso);
+  const hasFreshTodayLlmCached = Boolean(
+    cached &&
+      cached.units.length > 0 &&
+      cached.source === "llm" &&
+      cached.issueDate === todayIssueDate,
   );
 
-  // Instant 0ms path on `/feed` SSR & GET when valid LLM/legacy cached edition exists and not forcing refresh
-  if (hasValidCached && cached && !options.forceRefresh) {
+  // Instant 0ms path on `/feed` SSR & GET when today's valid 2-step LLM edition is already cached
+  if (hasFreshTodayLlmCached && cached && !options.forceRefresh) {
     return cached;
   }
 
@@ -1584,7 +1588,13 @@ export async function loadOrGenerateCueEdition(options: {
     nowIso: options.nowIso,
   });
 
-  if (generated.units.length === 0 && hasValidCached && cached) {
+  if (
+    generated.units.length === 0 &&
+    !options.forceRefresh &&
+    cached &&
+    cached.units.length > 0 &&
+    cached.source === "llm"
+  ) {
     return cached;
   }
 
