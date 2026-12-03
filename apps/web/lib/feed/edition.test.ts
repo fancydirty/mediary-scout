@@ -1,64 +1,119 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MockLanguageModelV3 } from "ai/test";
 import { describe, expect, it, vi } from "vitest";
-import { InMemoryWorkflowRepository, type TrackedSeasonState } from "@media-track/workflow";
+import {
+  InMemoryWorkflowRepository,
+  type NotificationEvent,
+  type PlaybackProgress,
+  type TrackedSeasonState,
+} from "@media-track/workflow";
+import type { CinemaPosterEntry } from "../cinema-library";
 
 vi.mock("server-only", () => ({}));
+vi.mock("../../components/cue/cue-companion-inspector", () => ({
+  BrainDocEditorModal: () => null,
+}));
 
+import { CinemaOverlayProvider } from "../../components/cinema-overlay-context";
+import { CurationStream } from "../../components/feed/curation-stream";
 import {
   CUE_FEED_DISMISSED_SETTING_KEY,
   CUE_FEED_EDITION_SETTING_KEY,
+  computeCueEditionStateFingerprint,
   generateCueEdition,
+  isEditionRefreshExhausted,
   loadOrGenerateCueEdition,
   parseDismissedEditionKeys,
   parseStoredCueEdition,
   recordCueEditionFeedback,
   regenerateCueEditionIfDirty,
+  selectEditionSeeds,
 } from "./edition";
 
-function makeMovieState(tmdbId: number, title: string): TrackedSeasonState {
-  const titleId = `tmdb_movie_${tmdbId}`;
-  const seasonId = `${titleId}_movie`;
+const USAGE = {
+  inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+  outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+} as const;
+
+function makeStepSequenceModel(responses: ReadonlyArray<string | Error>): {
+  model: MockLanguageModelV3;
+  prompts: string[];
+} {
+  let idx = 0;
+  const prompts: string[] = [];
+  const model = new MockLanguageModelV3({
+    doGenerate: async (opts) => {
+      prompts.push(JSON.stringify(opts.prompt));
+      const step = responses[Math.min(idx, responses.length - 1)]!;
+      idx += 1;
+      if (step instanceof Error) {
+        throw step;
+      }
+      return {
+        content: [{ type: "text" as const, text: step }],
+        finishReason: { unified: "stop" as const, raw: "stop" as const },
+        usage: USAGE,
+        warnings: [],
+      };
+    },
+  });
+  return { model, prompts };
+}
+
+function makeTrackedState(input: {
+  tmdbId: number;
+  title: string;
+  type?: "movie" | "tv" | "anime";
+  year?: number;
+  obtainedCount?: number;
+  totalEpisodes?: number;
+}): TrackedSeasonState {
+  const type = input.type ?? "movie";
+  const total = input.totalEpisodes ?? (type === "movie" ? 1 : 12);
+  const obtainedCount = input.obtainedCount ?? 1;
+  const titleId = `tmdb_${type}_${input.tmdbId}`;
+  const seasonId = `${titleId}_s1`;
   return {
     accountId: "acct_1",
     connectedStorageId: null,
     title: {
       id: titleId,
-      tmdbId,
-      type: "movie",
-      title,
-      originalTitle: title,
-      year: 2024,
+      tmdbId: input.tmdbId,
+      type,
+      title: input.title,
+      originalTitle: input.title,
+      year: input.year ?? 2024,
       aliases: [],
       releaseDate: "2024-03-01",
-      posterPath: `/m_${tmdbId}.jpg`,
+      posterPath: `/p_${input.tmdbId}.jpg`,
     },
     season: {
       id: seasonId,
       mediaTitleId: titleId,
       seasonNumber: 1,
-      status: "completed",
+      status: obtainedCount >= total ? "completed" : "active",
       qualityPreference: "high",
       storageDirectoryId: "dir_m",
-      totalEpisodes: 1,
-      latestAiredEpisode: 1,
+      totalEpisodes: total,
+      latestAiredEpisode: total,
       latestAiredSource: "metadata",
     },
-    episodes: [
-      {
-        trackedSeasonId: seasonId,
-        episodeCode: "MOVIE",
-        airDate: "2024-03-01",
-        title,
-        airStatus: "aired",
-        obtained: true,
-        metadataStatus: "confirmed",
-        verifiedFileIds: ["file_1"],
-      },
-    ],
+    episodes: Array.from({ length: total }, (_, i) => ({
+      trackedSeasonId: seasonId,
+      episodeCode: type === "movie" ? "MOVIE" : `S01E${String(i + 1).padStart(2, "0")}`,
+      airDate: "2024-03-01",
+      title: input.title,
+      airStatus: "aired" as const,
+      obtained: i < obtainedCount,
+      metadataStatus: "confirmed" as const,
+      verifiedFileIds: i < obtainedCount ? [`file_${i + 1}`] : [],
+    })),
   };
 }
 
-describe("edition — deterministic TMDB recall (zero trending), dirty fingerprint, fallback, and feedback", () => {
-  it("never calls trending/* endpoints, filters out avoid: memories & dismissed items, and falls back cleanly when LLM is absent", async () => {
+describe("edition — daily Shanghai cadence, two-step auteur curation, hard diversity cap, and honest fallback", () => {
+  it("never calls trending/* endpoints, filters out avoid: memories & dismissed items, and marks skipLlm output as fallback", async () => {
     const repo = new InMemoryWorkflowRepository();
     await repo.upsertUserMemory({
       id: "m_avoid_horror",
@@ -81,13 +136,9 @@ describe("edition — deterministic TMDB recall (zero trending), dirty fingerpri
         return new Response(
           JSON.stringify({
             results: [
-              // Already owned seed -> excluded
               { id: 693134, title: "沙丘 2", release_date: "2024-03-01", poster_path: "/d2.jpg", genre_ids: [878] },
-              // Horror genre 27 -> excluded by avoid:horror memory!
               { id: 901, title: "午夜惊魂", release_date: "2023-10-01", poster_path: "/h.jpg", genre_ids: [27] },
-              // Dismissed -> excluded!
               { id: 902, title: "已点少推的电影", release_date: "2023-05-01", poster_path: "/d.jpg", genre_ids: [878] },
-              // Valid recommendation -> kept!
               {
                 id: 329865,
                 title: "降临",
@@ -102,6 +153,270 @@ describe("edition — deterministic TMDB recall (zero trending), dirty fingerpri
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
+      if (url.includes("discover/movie")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: 335984,
+                title: "银翼杀手 2049",
+                release_date: "2017-10-06",
+                poster_path: "/br2049.jpg",
+                overview: "赛博荒原上的追寻。",
+                vote_average: 8.0,
+                genre_ids: [878],
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ results: [] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const edition = await generateCueEdition({
+      repo,
+      accountId: "acct_1",
+      trackedStates: [makeTrackedState({ tmdbId: 693134, title: "沙丘 2" })],
+      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
+      fetchImpl: fakeFetch,
+      skipLlm: true,
+    });
+
+    expect(calledUrls.some((u) => u.includes("trending"))).toBe(false);
+    expect(calledUrls.some((u) => u.includes("movie/693134/recommendations"))).toBe(true);
+    expect(calledUrls.some((u) => u.includes("without_genres=27"))).toBe(true);
+    expect(edition.source).toBe("fallback");
+    expect(edition.units.map((u) => u.tmdbId)).toEqual([329865, 335984]);
+    expect(edition.units[0]?.anchorLabel).toContain("沙丘 2");
+  });
+
+  it("keeps daily Asia/Shanghai stateFingerprint stable across routine episode landings & notices, and invalidates on next Shanghai day or memory edit", async () => {
+    const baseStateMorning = makeTrackedState({
+      tmdbId: 95396,
+      title: "人生切割术",
+      type: "tv",
+      obtainedCount: 5,
+      totalEpisodes: 10,
+    });
+    const landedEpisodeEvening = makeTrackedState({
+      tmdbId: 95396,
+      title: "人生切割术",
+      type: "tv",
+      obtainedCount: 7,
+      totalEpisodes: 10,
+    });
+    const newNotice: Pick<NotificationEvent, "id" | "kind"> = {
+      id: "notice_ep7_landed",
+      kind: "season_updated",
+    };
+
+    // 2026-12-03 08:30 CST (00:30Z) vs 2026-12-03 23:30 CST (15:30Z): same Shanghai day!
+    const fpMorning = computeCueEditionStateFingerprint({
+      trackedStates: [baseStateMorning],
+      notifications: [],
+      brainDocs: [{ id: "user", updatedAt: null, content: "# 画像" }],
+      skills: [{ slug: "taste-curation", updatedAt: null, content: "# 手艺" }],
+      memories: [],
+      nowIso: "2026-12-03T00:30:00Z",
+    });
+    const fpEveningAfterEpisodeLanding = computeCueEditionStateFingerprint({
+      trackedStates: [landedEpisodeEvening],
+      notifications: [newNotice],
+      brainDocs: [{ id: "user", updatedAt: null, content: "# 画像" }],
+      skills: [{ slug: "taste-curation", updatedAt: null, content: "# 手艺" }],
+      memories: [],
+      nowIso: "2026-12-03T15:30:00Z",
+    });
+    expect(fpEveningAfterEpisodeLanding).toBe(fpMorning);
+
+    // 2026-12-03T16:05:00Z = 2026-12-04 00:05 CST -> next Shanghai calendar day invalidates!
+    const fpNextShanghaiDay = computeCueEditionStateFingerprint({
+      trackedStates: [landedEpisodeEvening],
+      brainDocs: [{ id: "user", updatedAt: null, content: "# 画像" }],
+      skills: [{ slug: "taste-curation", updatedAt: null, content: "# 手艺" }],
+      memories: [],
+      nowIso: "2026-12-03T16:05:00Z",
+    });
+    expect(fpNextShanghaiDay).not.toBe(fpMorning);
+
+    // Memory feedback change on the same Shanghai day also invalidates!
+    const fpAfterMemoryChange = computeCueEditionStateFingerprint({
+      trackedStates: [landedEpisodeEvening],
+      brainDocs: [{ id: "user", updatedAt: null, content: "# 画像" }],
+      skills: [{ slug: "taste-curation", updatedAt: null, content: "# 手艺" }],
+      memories: [
+        {
+          key: "taste:ed_m_329865",
+          content: "对《降临》这类作品感兴趣",
+          updatedAt: "2026-12-03T12:00:00Z",
+        },
+      ],
+      nowIso: "2026-12-03T15:30:00Z",
+    });
+    expect(fpAfterMemoryChange).not.toBe(fpMorning);
+
+    // Verify regenerateCueEditionIfDirty does 0 network/LLM work when episodes land on the same Shanghai day
+    const repo = new InMemoryWorkflowRepository();
+    const { model } = makeStepSequenceModel([
+      JSON.stringify({
+        angles: [
+          {
+            angleLabel: "高概念职场悬疑",
+            mediaKind: "tv",
+            seedTmdbId: 95396,
+            withGenres: [9648, 18],
+            withoutGenres: [],
+            originalLanguage: "en",
+            minYear: 2018,
+            maxYear: 2026,
+            sortBy: "vote_average.desc",
+          },
+        ],
+      }),
+      JSON.stringify({
+        picks: [
+          {
+            key: "tv:66732",
+            anchorLabel: "高概念职场悬疑",
+            reason: "封闭空间感与冷冽悬念层层递进，群像博弈节奏利落，非常适合深夜连看两集。",
+          },
+        ],
+      }),
+    ]);
+    const fakeFetch: typeof fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            {
+              id: 66732,
+              name: "黑镜",
+              first_air_date: "2019-06-05",
+              poster_path: "/bm.jpg",
+              vote_average: 8.3,
+              genre_ids: [10765, 9648],
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+    ) as unknown as typeof fetch;
+
+    await regenerateCueEditionIfDirty(repo, "acct_1", {
+      trackedStates: [baseStateMorning],
+      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
+      fetchImpl: fakeFetch,
+      model,
+      nowIso: "2026-12-03T01:00:00Z",
+    });
+    const fetchCallsAfterDay1 = (fakeFetch as unknown as ReturnType<typeof vi.fn>).mock.calls.length;
+    expect(fetchCallsAfterDay1).toBeGreaterThan(0);
+
+    // Same Shanghai day, 2 more episodes landed -> 0 fetch calls!
+    await regenerateCueEditionIfDirty(repo, "acct_1", {
+      trackedStates: [landedEpisodeEvening],
+      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
+      fetchImpl: fakeFetch,
+      model,
+      nowIso: "2026-12-03T14:00:00Z",
+    });
+    expect((fakeFetch as unknown as ReturnType<typeof vi.fn>).mock.calls.length).toBe(
+      fetchCallsAfterDay1,
+    );
+  });
+
+  it("executes Two-Step LLM auteur curation across Movie, TV, and Anime discover channels + library gem and persists source='llm'", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    await repo.upsertUserMemory({
+      id: "m_taste_scifi",
+      accountId: "acct_1",
+      key: "taste:scifi",
+      content: "偏爱冷峻哲学感科幻与公路感奇幻番剧",
+      updatedAt: "2026-12-03T00:00:00Z",
+    });
+
+    const states = [
+      makeTrackedState({ tmdbId: 693134, title: "沙丘 2", type: "movie", year: 2024 }),
+      makeTrackedState({ tmdbId: 95396, title: "人生切割术", type: "tv", year: 2022 }),
+      makeTrackedState({ tmdbId: 209867, title: "葬送的芙莉莲", type: "anime", year: 2023 }),
+    ];
+
+    const unplayedGemEntry: CinemaPosterEntry = {
+      tmdbId: 792307,
+      type: "movie",
+      title: "可怜的东西",
+      year: 2023,
+      posterPath: "/pt.jpg",
+      backdropPath: null,
+      overview: "荒诞瑰丽的哥特式成长寓言。",
+      seasonCount: 1,
+      obtainedEpisodes: 1,
+      totalAiredEpisodes: 1,
+      totalEpisodes: 1,
+      releaseDate: "2023-12-08",
+      state: "complete",
+      airing: false,
+    };
+
+    const calledUrls: string[] = [];
+    const fakeFetch: typeof fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url.includes("discover/movie")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: 329865,
+                title: "降临",
+                release_date: "2016-11-11",
+                poster_path: "/arrival.jpg",
+                overview: "语言学家与外星飞船的静谧对话。",
+                vote_average: 7.9,
+                genre_ids: [878, 18],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("discover/tv") && url.includes("with_original_language=ja")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: 83097,
+                name: "奇诺之旅",
+                first_air_date: "2017-10-06",
+                poster_path: "/kino.jpg",
+                overview: "旅人与会说话的摩托在各异城邦间短暂停留。",
+                vote_average: 7.8,
+                genre_ids: [16, 10765],
+                original_language: "ja",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("discover/tv")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: 70523,
+                name: "暗黑",
+                first_air_date: "2017-12-01",
+                poster_path: "/dark.jpg",
+                overview: "精密咬合的时间迷宫。",
+                vote_average: 8.4,
+                genre_ids: [10765, 9648, 18],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
       return new Response(
         JSON.stringify({
           results: [
@@ -110,37 +425,257 @@ describe("edition — deterministic TMDB recall (zero trending), dirty fingerpri
               title: "银翼杀手 2049",
               release_date: "2017-10-06",
               poster_path: "/br2049.jpg",
-              overview: "赛博荒原上的追寻。",
+              overview: "雪夜与霓虹交织的追问。",
               vote_average: 8.0,
               genre_ids: [878],
             },
           ],
         }),
-        { status: 200, headers: { "content-type": "application/json" } },
+        { status: 200 },
       );
     }) as unknown as typeof fetch;
 
-    const edition = await generateCueEdition({
+    const { model, prompts } = makeStepSequenceModel([
+      JSON.stringify({
+        angles: [
+          {
+            angleLabel: "冷峻近未来科幻",
+            mediaKind: "movie",
+            seedTmdbId: 693134,
+            withGenres: [878, 18],
+            withoutGenres: [27],
+            originalLanguage: "en",
+            minYear: 2010,
+            maxYear: 2026,
+            sortBy: "vote_average.desc",
+          },
+          {
+            angleLabel: "精密结构悬疑剧",
+            mediaKind: "tv",
+            seedTmdbId: null,
+            withGenres: [9648, 10765],
+            withoutGenres: [],
+            originalLanguage: "de",
+            minYear: 2015,
+            maxYear: 2024,
+            sortBy: "vote_average.desc",
+          },
+          {
+            angleLabel: "余韵公路奇幻番",
+            mediaKind: "anime",
+            seedTmdbId: 209867,
+            withGenres: [16, 10765],
+            withoutGenres: [],
+            originalLanguage: "ja",
+            minYear: 2010,
+            maxYear: 2026,
+            sortBy: "vote_average.desc",
+          },
+        ],
+      }),
+      JSON.stringify({
+        picks: [
+          {
+            key: "movie:792307",
+            anchorLabel: "片库现片 · 今晚可播",
+            reason: "镜头构图大胆奇崛，黑色幽默里藏着轻盈的生命力，已在片库就绪可直接点开。",
+          },
+          {
+            key: "movie:335984",
+            anchorLabel: "关联自《沙丘 2》",
+            reason: "维伦纽瓦标志性的巨物光影与克制配乐，适合关灯沉浸感受冷冽废土气息。",
+          },
+          {
+            key: "tv:70523",
+            anchorLabel: "精密结构悬疑剧",
+            reason: "叙事齿轮严丝合缝，冷雨森林的氛围感极强，每集收尾都留足余味。",
+          },
+          {
+            key: "tv:83097",
+            anchorLabel: "余韵公路奇幻番",
+            reason: "单元剧节奏淡然克制，与《芙莉莲》同样擅长在旅途注视中留白。",
+          },
+        ],
+      }),
+    ]);
+
+    const stored = await loadOrGenerateCueEdition({
       repo,
       accountId: "acct_1",
-      trackedStates: [makeMovieState(693134, "沙丘 2")],
+      trackedStates: states,
+      libraryEntries: [unplayedGemEntry],
       accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
       fetchImpl: fakeFetch,
-      skipLlm: true,
+      model,
+      nowIso: "2026-12-03T12:00:00Z",
     });
 
-    // Zero trending/* endpoints ever called!
-    expect(calledUrls.some((u) => u.includes("trending"))).toBe(false);
-    expect(calledUrls.some((u) => u.includes("movie/693134/recommendations"))).toBe(true);
-    expect(calledUrls.some((u) => u.includes("without_genres=27"))).toBe(true);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).toContain("library_summary");
+    expect(prompts[0]).toContain("葬送的芙莉莲");
+    expect(prompts[1]).toContain("curatorial_angles");
 
-    expect(edition.units.map((u) => u.tmdbId)).toEqual([329865, 335984]);
-    expect(edition.units[0]?.anchorLabel).toContain("沙丘 2");
+    expect(calledUrls.some((u) => u.includes("discover/movie") && u.includes("vote_count.gte=150"))).toBe(true);
+    expect(
+      calledUrls.some(
+        (u) =>
+          u.includes("discover/tv") &&
+          u.includes("with_genres=16") &&
+          u.includes("with_original_language=ja") &&
+          u.includes("vote_count.gte=80"),
+      ),
+    ).toBe(true);
+
+    expect(stored.source).toBe("llm");
+    expect(stored.issueDate).toBe("2026-12-03");
+    expect(stored.units.map((u) => `${u.mediaType}:${u.tmdbId}`)).toEqual([
+      "movie:792307",
+      "movie:335984",
+      "tv:70523",
+      "anime:83097",
+    ]);
+
+    const persisted = parseStoredCueEdition(
+      await repo.getAccountSetting("acct_1", CUE_FEED_EDITION_SETTING_KEY),
+    );
+    expect(persisted?.source).toBe("llm");
+    expect(persisted?.units).toHaveLength(4);
   });
 
-  it("skips regeneration when stateFingerprint is clean and excludes previous edition IDs on refresh", async () => {
+  it("enforces hard <= 1 item per seed anchor (both when LLM tries to pick 3 from one seed and in fallback) and spreads selectEditionSeeds across franchises/types", async () => {
+    const seeds = selectEditionSeeds(
+      [
+        makeTrackedState({ tmdbId: 438631, title: "沙丘", type: "movie" }),
+        makeTrackedState({ tmdbId: 693134, title: "沙丘 2", type: "movie" }),
+        makeTrackedState({ tmdbId: 157336, title: "星际穿越", type: "movie" }),
+        makeTrackedState({ tmdbId: 95396, title: "人生切割术", type: "tv" }),
+        makeTrackedState({ tmdbId: 209867, title: "葬送的芙莉莲", type: "anime" }),
+      ],
+      [
+        {
+          accountId: "acct_1",
+          tmdbId: 693134,
+          mediaType: "movie",
+          seasonNumber: 1,
+          episodeNumber: 1,
+          positionTicks: 100,
+          durationTicks: 200,
+          played: true,
+          playCount: 1,
+          lastPlayedAt: "2026-12-03T10:00:00Z",
+        } satisfies PlaybackProgress,
+        {
+          accountId: "acct_1",
+          tmdbId: 438631,
+          mediaType: "movie",
+          seasonNumber: 1,
+          episodeNumber: 1,
+          positionTicks: 100,
+          durationTicks: 200,
+          played: true,
+          playCount: 1,
+          lastPlayedAt: "2026-12-03T09:00:00Z",
+        } satisfies PlaybackProgress,
+      ],
+      4,
+    );
+    // Spreads across movie / tv / anime and avoids taking both 沙丘 & 沙丘 2 ahead of 星际穿越!
+    expect(seeds.map((s) => s.title)).toEqual([
+      "沙丘 2",
+      "人生切割术",
+      "葬送的芙莉莲",
+      "星际穿越",
+    ]);
+
     const repo = new InMemoryWorkflowRepository();
-    const states = [makeMovieState(693134, "沙丘 2")];
+    const singleSeedStates = [makeTrackedState({ tmdbId: 157336, title: "星际穿越", type: "movie" })];
+    const fakeFetch: typeof fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("movie/157336/recommendations")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { id: 2001, title: "火星救援", release_date: "2015-10-02", poster_path: "/1.jpg", vote_average: 8.0, genre_ids: [878] },
+              { id: 2002, title: "地心引力", release_date: "2013-10-04", poster_path: "/2.jpg", vote_average: 7.7, genre_ids: [878] },
+              { id: 2003, title: "太阳浩劫", release_date: "2007-04-05", poster_path: "/3.jpg", vote_average: 7.2, genre_ids: [878] },
+              { id: 2004, title: "月球", release_date: "2009-06-12", poster_path: "/4.jpg", vote_average: 7.8, genre_ids: [878] },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("discover/movie")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { id: 3001, title: "降临", release_date: "2016-11-11", poster_path: "/a.jpg", vote_average: 7.9, genre_ids: [878] },
+              { id: 3002, title: "前目的地", release_date: "2014-08-28", poster_path: "/p.jpg", vote_average: 7.5, genre_ids: [878] },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ results: [] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    // LLM greedily tries to pick 3 items from seed:movie:157336!
+    const { model } = makeStepSequenceModel([
+      JSON.stringify({
+        angles: [
+          {
+            angleLabel: "深空硬科幻",
+            mediaKind: "movie",
+            seedTmdbId: 157336,
+            withGenres: [878],
+            withoutGenres: [],
+            originalLanguage: "en",
+            minYear: 2000,
+            maxYear: 2026,
+            sortBy: "vote_average.desc",
+          },
+        ],
+      }),
+      JSON.stringify({
+        picks: [
+          { key: "movie:2001", anchorLabel: "关联自《星际穿越》", reason: "乐观扎实的太空工程自救叙事，节奏明快不沉闷，适合晚间放松观看。" },
+          { key: "movie:2002", anchorLabel: "关联自《星际穿越》", reason: "长镜头营造极强失重临场感，视听压迫感与呼吸节奏拿捏精准。" },
+          { key: "movie:2003", anchorLabel: "关联自《星际穿越》", reason: "幽闭飞船心理张力拉满，配乐极具宿命感与孤寂美学。" },
+          { key: "movie:3001", anchorLabel: "深空硬科幻", reason: "以语言学重构时间感知，镜头克制静谧，余韵绵长。" },
+        ],
+      }),
+    ]);
+
+    const llmEdition = await generateCueEdition({
+      repo,
+      accountId: "acct_1",
+      trackedStates: singleSeedStates,
+      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
+      fetchImpl: fakeFetch,
+      model,
+    });
+    expect(llmEdition.source).toBe("llm");
+    // 2002 and 2003 rejected by hard <= 1 per seed:<kind>:<tmdbId> quota!
+    expect(llmEdition.units.map((u) => u.tmdbId)).toEqual([2001, 3001]);
+    expect(
+      llmEdition.units.filter((u) => u.anchorLabel.includes("星际穿越")),
+    ).toHaveLength(1);
+
+    // Deterministic fallback ALSO enforces <= 1 item from seed:movie:157336!
+    const fallbackEdition = await generateCueEdition({
+      repo,
+      accountId: "acct_1",
+      trackedStates: singleSeedStates,
+      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
+      fetchImpl: fakeFetch,
+      model: null,
+    });
+    expect(fallbackEdition.source).toBe("fallback");
+    expect(fallbackEdition.units.map((u) => u.tmdbId)).toEqual([2001, 3001, 3002]);
+  });
+
+  it("returns source='fallback' when LLM fails/503s and NEVER writes degraded fallback into CUE_FEED_EDITION_SETTING_KEY", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const states = [makeTrackedState({ tmdbId: 693134, title: "沙丘 2" })];
     const fakeFetch: typeof fetch = vi.fn(async () =>
       new Response(
         JSON.stringify({
@@ -153,72 +688,205 @@ describe("edition — deterministic TMDB recall (zero trending), dirty fingerpri
       ),
     ) as unknown as typeof fetch;
 
-    // 1. Cold dirty run writes cache
-    await regenerateCueEditionIfDirty(repo, "acct_1", {
-      trackedStates: states,
-      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
-      fetchImpl: fakeFetch,
-      skipLlm: true,
-    });
+    const { model: brokenModel } = makeStepSequenceModel([
+      new Error("503 Service Unavailable"),
+      new Error("503 Service Unavailable"),
+    ]);
 
-    const cachedAfterFirst = parseStoredCueEdition(
-      await repo.getAccountSetting("acct_1", CUE_FEED_EDITION_SETTING_KEY),
-    );
-    expect(cachedAfterFirst?.units).toHaveLength(2);
-    const callsAfterFirst = (fakeFetch as unknown as ReturnType<typeof vi.fn>).mock.calls.length;
-
-    // 2. Clean fingerprint -> 0 network calls!
-    await regenerateCueEditionIfDirty(repo, "acct_1", {
-      trackedStates: states,
-      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
-      fetchImpl: fakeFetch,
-      skipLlm: true,
-    });
-    expect((fakeFetch as unknown as ReturnType<typeof vi.fn>).mock.calls.length).toBe(callsAfterFirst);
-
-    // 3. Explicit refresh (`forceRefresh: true`) excludes previous edition's [1001, 1002] and picks [1003]
-    const refreshFetch: typeof fetch = vi.fn(async () =>
-      new Response(
-        JSON.stringify({
-          results: [
-            { id: 1001, title: "候选 A", release_date: "2022-01-01", poster_path: "/a.jpg", vote_average: 8.1, genre_ids: [18] },
-            { id: 1002, title: "候选 B", release_date: "2021-01-01", poster_path: "/b.jpg", vote_average: 7.9, genre_ids: [18] },
-            { id: 1003, title: "新候选 C", release_date: "2020-01-01", poster_path: "/c.jpg", vote_average: 8.3, genre_ids: [18] },
-          ],
-        }),
-        { status: 200 },
-      ),
-    ) as unknown as typeof fetch;
-
-    const refreshed = await loadOrGenerateCueEdition({
+    const degraded = await loadOrGenerateCueEdition({
       repo,
       accountId: "acct_1",
       trackedStates: states,
       accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
-      fetchImpl: refreshFetch,
+      fetchImpl: fakeFetch,
+      model: brokenModel,
+      nowIso: "2026-12-03T10:00:00Z",
+    });
+
+    expect(degraded.source).toBe("fallback");
+    expect(degraded.units).toHaveLength(2);
+    // CRITICAL: degraded fallback MUST NOT be cached in DB!
+    expect(await repo.getAccountSetting("acct_1", CUE_FEED_EDITION_SETTING_KEY)).toBeNull();
+
+    // Background patrol with broken model also refuses to lock fallback into DB cache
+    await regenerateCueEditionIfDirty(repo, "acct_1", {
+      trackedStates: states,
+      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
+      fetchImpl: fakeFetch,
+      model: brokenModel,
+      nowIso: "2026-12-03T10:05:00Z",
+    });
+    expect(await repo.getAccountSetting("acct_1", CUE_FEED_EDITION_SETTING_KEY)).toBeNull();
+
+    // Even if a degraded fallback record ever existed in DB, patrol treats it as dirty and upgrades to 'llm'
+    await repo.setAccountSetting(
+      "acct_1",
+      CUE_FEED_EDITION_SETTING_KEY,
+      JSON.stringify(degraded),
+    );
+    const { model: healthyModel } = makeStepSequenceModel([
+      JSON.stringify({
+        angles: [
+          {
+            angleLabel: "冷峻作者电影",
+            mediaKind: "movie",
+            seedTmdbId: 693134,
+            withGenres: [18],
+            withoutGenres: [],
+            originalLanguage: null,
+            minYear: null,
+            maxYear: null,
+            sortBy: "vote_average.desc",
+          },
+        ],
+      }),
+      JSON.stringify({
+        picks: [
+          {
+            key: "movie:1001",
+            anchorLabel: "冷峻作者电影",
+            reason: "叙事冷静克制，人物弧光扎实，适合安静夜晚沉浸细看。",
+          },
+        ],
+      }),
+    ]);
+
+    await regenerateCueEditionIfDirty(repo, "acct_1", {
+      trackedStates: states,
+      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
+      fetchImpl: fakeFetch,
+      model: healthyModel,
+      nowIso: "2026-12-03T10:05:00Z",
+    });
+
+    const upgraded = parseStoredCueEdition(
+      await repo.getAccountSetting("acct_1", CUE_FEED_EDITION_SETTING_KEY),
+    );
+    expect(upgraded?.source).toBe("llm");
+    expect(upgraded?.units.map((u) => u.tmdbId)).toEqual([1001]);
+  });
+
+  it("rotates uncached fallback via currentKeys, detects exhaustion honestly, and renders subtle fallback note in CurationStream", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const states = [makeTrackedState({ tmdbId: 693134, title: "沙丘 2" })];
+    const fakeFetch: typeof fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("discover/movie")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { id: 1001, title: "候选 A", release_date: "2022-01-01", poster_path: "/a.jpg", vote_average: 8.1, genre_ids: [18] },
+              { id: 1002, title: "候选 B", release_date: "2021-01-01", poster_path: "/b.jpg", vote_average: 7.9, genre_ids: [18] },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ results: [] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    // Rotate away from currentKeys=["movie:1001"] -> gets [1002], exhausted = false
+    const rotated = await loadOrGenerateCueEdition({
+      repo,
+      accountId: "acct_1",
+      trackedStates: states,
+      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
+      fetchImpl: fakeFetch,
       model: null,
       forceRefresh: true,
+      currentKeys: ["movie:1001"],
     });
-    expect(refreshed.units.map((u) => u.tmdbId)).toEqual([1003]);
+    expect(rotated.units.map((u) => u.tmdbId)).toEqual([1002]);
+    expect(
+      isEditionRefreshExhausted({
+        nextUnits: rotated.units,
+        currentKeys: ["movie:1001"],
+      }),
+    ).toBe(false);
 
-    // 4. Dislike feedback adds to dismissed list, removes from cached edition, and writes avoid: memory
+    // Exhausted when currentKeys already covers [1001, 1002]
+    const exhaustedRun = await loadOrGenerateCueEdition({
+      repo,
+      accountId: "acct_1",
+      trackedStates: states,
+      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
+      fetchImpl: fakeFetch,
+      model: null,
+      forceRefresh: true,
+      currentKeys: ["movie:1001", "movie:1002"],
+    });
+    expect(exhaustedRun.units).toHaveLength(0);
+    expect(
+      isEditionRefreshExhausted({
+        nextUnits: exhaustedRun.units,
+        currentKeys: ["movie:1001", "movie:1002"],
+      }),
+    ).toBe(true);
+
+    // Feedback still records dislike into dismissed list and avoid: memory
     await recordCueEditionFeedback({
       repo,
       accountId: "acct_1",
-      tmdbId: 1003,
+      tmdbId: 1002,
       mediaType: "movie",
-      title: "新候选 C",
+      title: "候选 B",
       sentiment: "dislike",
     });
-    const dismissed = parseDismissedEditionKeys(
-      await repo.getAccountSetting("acct_1", CUE_FEED_DISMISSED_SETTING_KEY),
+    expect(
+      parseDismissedEditionKeys(
+        await repo.getAccountSetting("acct_1", CUE_FEED_DISMISSED_SETTING_KEY),
+      ),
+    ).toContain("movie:1002");
+
+    // CurationStream renders quiet inline status note when source === 'fallback' && !isDemo
+    const fallbackHtml = renderToStaticMarkup(
+      createElement(
+        CinemaOverlayProvider,
+        null,
+        createElement(CurationStream, {
+          initialEdition: {
+            generatedAt: "2026-12-03T12:00:00Z",
+            stateFingerprint: "fp_fb",
+            source: "fallback",
+            units: [
+              {
+                tmdbId: 1002,
+                mediaType: "movie",
+                title: "候选 B",
+                year: 2021,
+                posterPath: "/b.jpg",
+                anchorLabel: "口碑精选 · 高分电影",
+                reason: "叙事质感扎实。",
+                liveStatus: "unowned",
+              },
+            ],
+          },
+          editionNeedsLazyLoad: false,
+          collections: [],
+          proactiveDoc: {
+            id: "proactive",
+            filename: "PROACTIVE.md",
+            title: "主动提醒与边界",
+            shortTitle: "边界",
+            subtitle: "",
+            aboutThisFile: "",
+            content: "# 边界",
+            updatedAt: null,
+            isCustomized: false,
+          },
+          isDemo: false,
+          busyAcquireKeys: new Set<string>(),
+          queuedAcquireKeys: new Set<string>(),
+          onAcquireSingle: async () => undefined,
+          onAcquireBatch: async () => undefined,
+          onOpenCreateCollection: () => undefined,
+          onOpenEditCollection: () => undefined,
+          onDeleteCollection: async () => undefined,
+          onProactiveDocSaved: () => undefined,
+          onOpenSideChat: () => undefined,
+        }),
+      ),
     );
-    expect(dismissed).toContain("movie:1003");
-    const cachedAfterDislike = parseStoredCueEdition(
-      await repo.getAccountSetting("acct_1", CUE_FEED_EDITION_SETTING_KEY),
-    );
-    expect(cachedAfterDislike?.units).toHaveLength(0);
-    const memories = await repo.listUserMemories("acct_1");
-    expect(memories.some((m) => m.key === "avoid:ed_m_1003")).toBe(true);
+    expect(fallbackHtml).toContain("基础关联简版 · 配置可用 AI 模型后解锁深度策展");
   });
 });

@@ -18,7 +18,6 @@ import { isDemoMode } from "../demo-mode";
 import {
   getAccountScopedSettings,
   getTmdbAccesses,
-  notificationWindowSince,
   resolveAgentModelConfig,
 } from "../workflow-runtime";
 import type { CollectionItemLiveStatus } from "./collections";
@@ -27,6 +26,13 @@ export const CUE_FEED_EDITION_SETTING_KEY = "cue:feed:edition";
 export const CUE_FEED_DISMISSED_SETTING_KEY = "cue:feed:dismissed";
 const MAX_DISMISSED_KEYS = 200;
 const TMDB_HOP_TIMEOUT_MS = 4500;
+const STEP1_ANGLE_TIMEOUT_MS = 18_000;
+const STEP2_SELECTION_TIMEOUT_MS = 25_000;
+const MAX_CANDIDATE_POOL_SIZE = 20;
+const MAX_CANDIDATES_PER_SEED_IN_POOL = 3;
+
+export const CueEditionSourceSchema = z.enum(["llm", "fallback"]);
+export type CueEditionSource = z.infer<typeof CueEditionSourceSchema>;
 
 export const CueEditionUnitSchema = z.object({
   tmdbId: z.number().int().positive(),
@@ -41,7 +47,9 @@ export const CueEditionUnitSchema = z.object({
 
 export const StoredCueEditionSchema = z.object({
   generatedAt: z.string(),
+  issueDate: z.string().optional(),
   stateFingerprint: z.string(),
+  source: CueEditionSourceSchema.optional(),
   units: z.array(CueEditionUnitSchema).max(8),
 });
 
@@ -54,12 +62,31 @@ export interface CueEditionUnitWithStatus extends CueEditionUnit {
 
 export interface CueEditionView {
   generatedAt: string | null;
+  issueDate?: string | undefined;
   stateFingerprint: string;
+  source?: CueEditionSource | undefined;
   units: CueEditionUnitWithStatus[];
 }
 
 function mediaNamespaceKey(mediaType: string, tmdbId: number): string {
   return `${mediaType === "movie" ? "movie" : "tv"}:${tmdbId}`;
+}
+
+const SHANGHAI_DATE_FORMATTER = new Intl.DateTimeFormat("en-US", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+export function toShanghaiIssueDate(nowIso?: string | undefined): string {
+  const parsedMs = nowIso ? Date.parse(nowIso) : Date.now();
+  const date = Number.isFinite(parsedMs) ? new Date(parsedMs) : new Date();
+  const parts = SHANGHAI_DATE_FORMATTER.formatToParts(date);
+  const year = parts.find((p) => p.type === "year")?.value ?? "1970";
+  const month = parts.find((p) => p.type === "month")?.value ?? "01";
+  const day = parts.find((p) => p.type === "day")?.value ?? "01";
+  return `${year}-${month}-${day}`;
 }
 
 export function parseDismissedEditionKeys(raw: string | null | undefined): string[] {
@@ -94,43 +121,50 @@ export function parseStoredCueEdition(raw: string | null | undefined): StoredCue
 
 export function computeCueEditionStateFingerprint(input: {
   trackedStates: readonly TrackedSeasonState[];
-  notifications: readonly Pick<NotificationEvent, "id" | "kind">[];
+  notifications?: readonly Pick<NotificationEvent, "id" | "kind">[] | undefined;
   brainDocs: readonly Pick<CueBrainDocRecord, "id" | "updatedAt" | "content">[];
   skills: readonly Pick<CueSkillRecord, "slug" | "updatedAt" | "content">[];
   memories: readonly Pick<UserMemoryRecord, "key" | "updatedAt" | "content">[];
+  nowIso?: string | undefined;
 }): string {
-  const trackedSig = input.trackedStates
-    .map((s) => {
-      let obtained = 0;
-      for (const ep of s.episodes) {
-        if (ep.obtained) obtained += 1;
-      }
-      return `${s.title.type}:${s.title.tmdbId}:s${s.season.seasonNumber}:${obtained}`;
-    })
+  const issueDate = toShanghaiIssueDate(input.nowIso);
+
+  const titleSetSig = [
+    ...new Set(input.trackedStates.map((s) => `${s.title.type}:${s.title.tmdbId}`)),
+  ]
     .sort()
     .join("|");
 
-  const latestNoticeId =
-    input.notifications.find((n) => n.kind !== "already_current")?.id ?? "";
-
   const brainSig = input.brainDocs
     .filter((d) => d.id === "user" || d.id === "proactive")
-    .map((d) => `${d.id}:${d.updatedAt ?? "default"}:${d.content.length}`)
+    .map(
+      (d) =>
+        `${d.id}:${d.updatedAt ?? "default"}:${createHash("sha256")
+          .update(d.content, "utf8")
+          .digest("hex")
+          .slice(0, 12)}`,
+    )
     .sort()
     .join("|");
 
   const skillSig = input.skills
     .filter((s) => s.slug === "taste-curation")
-    .map((s) => `${s.slug}:${s.updatedAt ?? "default"}:${s.content.length}`)
+    .map(
+      (s) =>
+        `${s.slug}:${s.updatedAt ?? "default"}:${createHash("sha256")
+          .update(s.content, "utf8")
+          .digest("hex")
+          .slice(0, 12)}`,
+    )
     .join("|");
 
   const memSig = input.memories
-    .map((m) => `${m.key}:${m.updatedAt}:${m.content.slice(0, 32)}`)
+    .map((m) => `${m.key}:${m.updatedAt}:${m.content.slice(0, 48)}`)
     .sort()
     .join("|");
 
   return createHash("sha256")
-    .update([trackedSig, latestNoticeId, brainSig, skillSig, memSig].join("\n"), "utf8")
+    .update([issueDate, titleSetSig, brainSig, skillSig, memSig].join("\n"), "utf8")
     .digest("hex")
     .slice(0, 16);
 }
@@ -162,6 +196,7 @@ export interface EditionCandidateItem {
   voteAverage: number | null;
   genreIds: number[];
   defaultAnchorLabel: string;
+  seedGroupKey: string;
   isUnplayedLibraryGem: boolean;
 }
 
@@ -267,72 +302,563 @@ async function fetchTmdbPathWithAccesses(
   return null;
 }
 
-interface LibrarySeed {
+export interface LibrarySeed {
   tmdbId: number;
   tmdbKind: "movie" | "tv";
+  mediaKind: "movie" | "tv" | "anime";
   title: string;
+  year: number | null;
+}
+
+function normalizeFranchiseStem(title: string): string {
+  const cleaned = title
+    .trim()
+    .toLowerCase()
+    .replace(
+      /(?:[\s:：·\-—_]+(?:part\s*\d+|season\s*\d+|第[一二三四五六七八九十\d]+[季部篇章]|剧场版|完结篇|最终章|[ivx]+|\d+))+$/gi,
+      "",
+    )
+    .replace(/\s+\d+$/, "")
+    .trim();
+  return cleaned.length >= 2 ? cleaned : title.trim().toLowerCase();
 }
 
 export function selectEditionSeeds(
   trackedStates: readonly TrackedSeasonState[],
   progressRows: readonly PlaybackProgress[],
-  maxSeeds = 3,
+  maxSeeds = 4,
 ): LibrarySeed[] {
+  if (maxSeeds <= 0) return [];
   const titleByKey = new Map<string, LibrarySeed>();
-  const obtainedSeeds: LibrarySeed[] = [];
-  const seenObtained = new Set<string>();
+  const obtainedByKey = new Set<string>();
 
   for (const st of trackedStates) {
     const tmdbKind: "movie" | "tv" = st.title.type === "movie" ? "movie" : "tv";
     const key = `${tmdbKind}:${st.title.tmdbId}`;
-    const seed: LibrarySeed = {
-      tmdbId: st.title.tmdbId,
-      tmdbKind,
-      title: st.title.title,
-    };
     if (!titleByKey.has(key)) {
-      titleByKey.set(key, seed);
+      titleByKey.set(key, {
+        tmdbId: st.title.tmdbId,
+        tmdbKind,
+        mediaKind: st.title.type,
+        title: st.title.title,
+        year: st.title.year ?? null,
+      });
     }
-    if (!seenObtained.has(key) && st.episodes.some((ep) => ep.obtained)) {
-      seenObtained.add(key);
-      obtainedSeeds.push(seed);
+    if (st.episodes.some((ep) => ep.obtained)) {
+      obtainedByKey.add(key);
     }
   }
 
-  const sortedProgress = [...progressRows].sort((a, b) =>
-    (b.lastPlayedAt ?? "").localeCompare(a.lastPlayedAt ?? ""),
-  );
+  const lastPlayedAtByKey = new Map<string, string>();
+  for (const row of progressRows) {
+    const tmdbKind: "movie" | "tv" = row.mediaType === "movie" ? "movie" : "tv";
+    const key = `${tmdbKind}:${row.tmdbId}`;
+    const prev = lastPlayedAtByKey.get(key) ?? "";
+    const cur = row.lastPlayedAt ?? "";
+    if (!lastPlayedAtByKey.has(key) || cur > prev) {
+      lastPlayedAtByKey.set(key, cur);
+    }
+  }
+
+  const eligible: Array<{ seed: LibrarySeed; key: string; playedAt: string | null }> = [];
+  for (const [key, seed] of titleByKey.entries()) {
+    const playedAt = lastPlayedAtByKey.get(key) ?? null;
+    if (playedAt !== null || obtainedByKey.has(key)) {
+      eligible.push({ seed, key, playedAt });
+    }
+  }
+
+  eligible.sort((a, b) => {
+    const aHasPlay = a.playedAt !== null ? 1 : 0;
+    const bHasPlay = b.playedAt !== null ? 1 : 0;
+    if (aHasPlay !== bHasPlay) return bHasPlay - aHasPlay;
+    if (a.playedAt && b.playedAt && a.playedAt !== b.playedAt) {
+      return b.playedAt.localeCompare(a.playedAt);
+    }
+    return 0;
+  });
+
+  // Group by mediaKind ("movie" | "tv" | "anime") to spread seeds across formats,
+  // ordered by whichever mediaKind has the freshest activity first.
+  const kindOrder: Array<"movie" | "tv" | "anime"> = [];
+  const buckets = new Map<"movie" | "tv" | "anime", LibrarySeed[]>();
+  for (const item of eligible) {
+    const kind = item.seed.mediaKind;
+    let bucket = buckets.get(kind);
+    if (!bucket) {
+      bucket = [];
+      buckets.set(kind, bucket);
+      kindOrder.push(kind);
+    }
+    bucket.push(item.seed);
+  }
 
   const chosen: LibrarySeed[] = [];
   const usedKeys = new Set<string>();
+  const usedStems = new Set<string>();
 
-  for (const row of sortedProgress) {
-    if (chosen.length >= maxSeeds) break;
-    const tmdbKind: "movie" | "tv" = row.mediaType === "movie" ? "movie" : "tv";
-    const key = `${tmdbKind}:${row.tmdbId}`;
-    if (usedKeys.has(key)) continue;
-    const match = titleByKey.get(key);
-    if (match) {
-      usedKeys.add(key);
-      chosen.push(match);
+  // Pass 1: round-robin across media types while avoiding duplicate franchise stems
+  const cursors = new Map<"movie" | "tv" | "anime", number>(kindOrder.map((k) => [k, 0]));
+  let progressed = true;
+  while (chosen.length < maxSeeds && progressed) {
+    progressed = false;
+    for (const kind of kindOrder) {
+      if (chosen.length >= maxSeeds) break;
+      const bucket = buckets.get(kind) ?? [];
+      let cursor = cursors.get(kind) ?? 0;
+      while (cursor < bucket.length) {
+        const cand = bucket[cursor]!;
+        cursor += 1;
+        const key = `${cand.tmdbKind}:${cand.tmdbId}`;
+        const stem = normalizeFranchiseStem(cand.title);
+        if (usedKeys.has(key) || usedStems.has(stem)) continue;
+        usedKeys.add(key);
+        usedStems.add(stem);
+        chosen.push(cand);
+        progressed = true;
+        break;
+      }
+      cursors.set(kind, cursor);
     }
   }
 
-  for (const seed of obtainedSeeds) {
-    if (chosen.length >= maxSeeds) break;
-    const key = `${seed.tmdbKind}:${seed.tmdbId}`;
-    if (usedKeys.has(key)) continue;
-    usedKeys.add(key);
-    chosen.push(seed);
+  // Pass 2: backfill remaining slots if library mostly consists of one franchise
+  if (chosen.length < maxSeeds) {
+    for (const item of eligible) {
+      if (chosen.length >= maxSeeds) break;
+      if (usedKeys.has(item.key)) continue;
+      usedKeys.add(item.key);
+      chosen.push(item.seed);
+    }
   }
 
   return chosen;
+}
+
+function buildLibraryViewingSummary(
+  trackedStates: readonly TrackedSeasonState[],
+  progressRows: readonly PlaybackProgress[],
+  maxTitles = 30,
+): string {
+  interface SummaryEntry {
+    key: string;
+    tmdbId: number;
+    mediaKind: "movie" | "tv" | "anime";
+    title: string;
+    year: number | null;
+    lastPlayedAt: string | null;
+    played: boolean;
+    obtained: boolean;
+  }
+
+  const byKey = new Map<string, SummaryEntry>();
+  for (const st of trackedStates) {
+    const tmdbKind = st.title.type === "movie" ? "movie" : "tv";
+    const key = `${tmdbKind}:${st.title.tmdbId}`;
+    const hasObtained = st.episodes.some((ep) => ep.obtained);
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, {
+        key,
+        tmdbId: st.title.tmdbId,
+        mediaKind: st.title.type,
+        title: st.title.title,
+        year: st.title.year ?? null,
+        lastPlayedAt: null,
+        played: false,
+        obtained: hasObtained,
+      });
+    } else if (hasObtained) {
+      existing.obtained = true;
+    }
+  }
+
+  for (const row of progressRows) {
+    const tmdbKind = row.mediaType === "movie" ? "movie" : "tv";
+    const key = `${tmdbKind}:${row.tmdbId}`;
+    const entry = byKey.get(key);
+    if (entry) {
+      if (
+        row.lastPlayedAt &&
+        (!entry.lastPlayedAt || row.lastPlayedAt > entry.lastPlayedAt)
+      ) {
+        entry.lastPlayedAt = row.lastPlayedAt;
+      }
+      if (row.played || row.positionTicks > 0) {
+        entry.played = true;
+      }
+    }
+  }
+
+  const all = [...byKey.values()].sort((a, b) => {
+    if (a.played !== b.played) return a.played ? -1 : 1;
+    if (a.lastPlayedAt && b.lastPlayedAt && a.lastPlayedAt !== b.lastPlayedAt) {
+      return b.lastPlayedAt.localeCompare(a.lastPlayedAt);
+    }
+    if (a.obtained !== b.obtained) return a.obtained ? -1 : 1;
+    return (b.year ?? 0) - (a.year ?? 0);
+  });
+
+  if (all.length === 0) return "（片库暂空）";
+
+  // Interleave across movie / tv / anime so up to 30 titles represent all media types fairly
+  const byKind: Record<"movie" | "tv" | "anime", SummaryEntry[]> = {
+    movie: [],
+    tv: [],
+    anime: [],
+  };
+  for (const item of all) {
+    byKind[item.mediaKind].push(item);
+  }
+  const activeKinds = (["movie", "tv", "anime"] as const).filter(
+    (k) => byKind[k].length > 0,
+  );
+  const selected: SummaryEntry[] = [];
+  let idx = 0;
+  while (selected.length < maxTitles) {
+    let addedInRound = false;
+    for (const k of activeKinds) {
+      if (selected.length >= maxTitles) break;
+      const item = byKind[k][idx];
+      if (item) {
+        selected.push(item);
+        addedInRound = true;
+      }
+    }
+    if (!addedInRound) break;
+    idx += 1;
+  }
+
+  return selected
+    .map((e) => {
+      const kindLabel =
+        e.mediaKind === "movie" ? "电影" : e.mediaKind === "anime" ? "动画" : "剧集";
+      const statusLabel = e.played ? "近期观看" : e.obtained ? "片库已收" : "追更中";
+      return `- [tmdbId=${e.tmdbId}, ${kindLabel}] 《${e.title}》(${e.year ?? "未知年份"}) · ${statusLabel}`;
+    })
+    .join("\n");
+}
+
+export interface CuratorialAngle {
+  angleLabel: string;
+  mediaKind: "movie" | "tv" | "anime";
+  seedTmdbId: number | null;
+  withGenres: number[];
+  withoutGenres: number[];
+  originalLanguage: string | null;
+  minYear: number | null;
+  maxYear: number | null;
+  sortBy:
+    | "vote_average.desc"
+    | "popularity.desc"
+    | "primary_release_date.desc"
+    | "first_air_date.desc";
+}
+
+function normalizeMovieGenreId(id: number): number {
+  if (id === 10765) return 878;
+  if (id === 10759) return 28;
+  if (id === 10768) return 10752;
+  return id;
+}
+
+function normalizeTvGenreId(id: number): number {
+  if (id === 878 || id === 14) return 10765;
+  if (id === 28 || id === 12) return 10759;
+  if (id === 10752) return 10768;
+  return id;
+}
+
+function parseCuratorialAngles(rawText: string): CuratorialAngle[] {
+  const obj = extractJsonObject(rawText);
+  if (!obj || !Array.isArray(obj.angles)) return [];
+  const out: CuratorialAngle[] = [];
+
+  for (const raw of obj.angles) {
+    if (!raw || typeof raw !== "object") continue;
+    const r = raw as Record<string, unknown>;
+    const mediaKind =
+      r.mediaKind === "movie" || r.mediaKind === "tv" || r.mediaKind === "anime"
+        ? r.mediaKind
+        : null;
+    if (!mediaKind) continue;
+
+    const rawLabel = typeof r.angleLabel === "string" ? r.angleLabel.trim() : "";
+    const angleLabel = (rawLabel || "精选策展切面").slice(0, 24);
+    const seedTmdbId =
+      typeof r.seedTmdbId === "number" && Number.isInteger(r.seedTmdbId) && r.seedTmdbId > 0
+        ? r.seedTmdbId
+        : null;
+
+    const withGenres = Array.isArray(r.withGenres)
+      ? [
+          ...new Set(
+            r.withGenres
+              .filter((g): g is number => typeof g === "number" && Number.isInteger(g) && g > 0)
+              .map((g) =>
+                mediaKind === "movie" ? normalizeMovieGenreId(g) : normalizeTvGenreId(g),
+              ),
+          ),
+        ]
+      : [];
+
+    const withoutGenres = Array.isArray(r.withoutGenres)
+      ? [
+          ...new Set(
+            r.withoutGenres
+              .filter((g): g is number => typeof g === "number" && Number.isInteger(g) && g > 0)
+              .map((g) =>
+                mediaKind === "movie" ? normalizeMovieGenreId(g) : normalizeTvGenreId(g),
+              ),
+          ),
+        ]
+      : [];
+
+    const originalLanguage =
+      typeof r.originalLanguage === "string" && /^[a-z]{2}$/i.test(r.originalLanguage.trim())
+        ? r.originalLanguage.trim().toLowerCase()
+        : null;
+
+    const minYear =
+      typeof r.minYear === "number" &&
+      Number.isInteger(r.minYear) &&
+      r.minYear >= 1920 &&
+      r.minYear <= 2030
+        ? r.minYear
+        : null;
+    const maxYear =
+      typeof r.maxYear === "number" &&
+      Number.isInteger(r.maxYear) &&
+      r.maxYear >= 1920 &&
+      r.maxYear <= 2030 &&
+      (minYear === null || r.maxYear >= minYear)
+        ? r.maxYear
+        : null;
+
+    const sortBy =
+      r.sortBy === "popularity.desc" ||
+      r.sortBy === "primary_release_date.desc" ||
+      r.sortBy === "first_air_date.desc" ||
+      r.sortBy === "vote_average.desc"
+        ? r.sortBy
+        : "vote_average.desc";
+
+    out.push({
+      angleLabel,
+      mediaKind,
+      seedTmdbId,
+      withGenres,
+      withoutGenres,
+      originalLanguage,
+      minYear,
+      maxYear,
+      sortBy,
+    });
+    if (out.length >= 4) break;
+  }
+
+  return out;
+}
+
+async function planCuratorialAnglesWithLlm(input: {
+  model: LanguageModel;
+  userDoc: string;
+  proactiveDoc: string;
+  tasteSkill: string;
+  memories: readonly UserMemoryRecord[];
+  librarySummary: string;
+}): Promise<CuratorialAngle[]> {
+  const memoryLines =
+    input.memories.length > 0
+      ? input.memories.slice(0, 30).map((m) => `- [${m.key}] ${m.content}`).join("\n")
+      : "（暂无已记录记忆）";
+
+  const res = await generateText({
+    model: input.model,
+    abortSignal: AbortSignal.timeout(STEP1_ANGLE_TIMEOUT_MS),
+    system: [
+      "你是巡影（Mediary）私人影院主厨策展人「影伴 Cue」，正在为今日刊期规划 Step 1 选片切面。",
+      "请结合主人的观影画像、策展手艺书、口味记忆与片库脉络，拟定 3 到 4 个视角互补的策展切面（兼顾核心心头好与值得拓展的审美邻域，跨 movie / tv / anime 合理分布，除非主人明确排斥某类）。",
+      "TMDB 类型 ID 速查：",
+      "- Movie (`mediaKind: \"movie\"`): 878 科幻, 9648 悬疑, 80 犯罪, 53 惊悚, 18 剧情, 35 喜剧, 16 动画, 99 纪录, 36 历史, 14 奇幻, 28 动作, 12 冒险, 10749 爱情, 10752 战争, 27 恐怖",
+      "- TV / Anime (`mediaKind: \"tv\" | \"anime\"`): 10765 科幻奇幻, 9648 悬疑, 80 犯罪, 18 剧情, 35 喜剧, 16 动画, 99 纪录, 10759 动作冒险, 10768 战争政治",
+      "规则：",
+      "1. `angleLabel` 为 6–16 字的策展切面名称（如「冷峻近未来科幻」「高密度社会派推理」「治愈系公路番剧」），不要写「关联自…」。",
+      "2. `mediaKind` 取值仅限 `\"movie\"`、`\"tv\"` 或 `\"anime\"`（选 `\"anime\"` 时系统自动限定日本动画 `with_genres=16&with_original_language=ja`）。",
+      "3. 主人在 `<memories>` 中明确排斥的类型必须写入 `withoutGenres`。",
+      "4. `seedTmdbId` 可选填 `<library_summary>` 中某部代表作的整数 `tmdbId`（无需关联单部作品时填 `null`）。",
+      '只输出严格 JSON：{"angles":[{"angleLabel":"冷峻近未来科幻","mediaKind":"movie","seedTmdbId":693134,"withGenres":[878,18],"withoutGenres":[27],"originalLanguage":"en","minYear":2010,"maxYear":2026,"sortBy":"vote_average.desc"}]}',
+    ].join("\n"),
+    prompt: [
+      `<user_profile>\n${input.userDoc.slice(0, 1200)}\n</user_profile>`,
+      `<proactive_boundaries>\n${input.proactiveDoc.slice(0, 800)}\n</proactive_boundaries>`,
+      `<taste_curation_skill>\n${input.tasteSkill.slice(0, 1500)}\n</taste_curation_skill>`,
+      `<memories>\n${memoryLines}\n</memories>`,
+      `<library_summary>\n${input.librarySummary}\n</library_summary>`,
+    ].join("\n\n"),
+  });
+
+  return parseCuratorialAngles(res.text);
+}
+
+function buildFallbackDiscoverAngles(input: {
+  avoidMovieGenres: ReadonlySet<number>;
+  avoidTvGenres: ReadonlySet<number>;
+  preferredMovieGenre: { id: number; label: string } | null;
+}): CuratorialAngle[] {
+  const angles: CuratorialAngle[] = [
+    {
+      angleLabel: input.preferredMovieGenre?.label ?? "口碑精选 · 高分电影",
+      mediaKind: "movie",
+      seedTmdbId: null,
+      withGenres:
+        input.preferredMovieGenre && !input.avoidMovieGenres.has(input.preferredMovieGenre.id)
+          ? [input.preferredMovieGenre.id]
+          : [],
+      withoutGenres: [...input.avoidMovieGenres],
+      originalLanguage: null,
+      minYear: null,
+      maxYear: null,
+      sortBy: "vote_average.desc",
+    },
+    {
+      angleLabel: "口碑精选 · 高分剧集",
+      mediaKind: "tv",
+      seedTmdbId: null,
+      withGenres: [],
+      withoutGenres: [...new Set([...input.avoidTvGenres, 16])],
+      originalLanguage: null,
+      minYear: null,
+      maxYear: null,
+      sortBy: "vote_average.desc",
+    },
+  ];
+
+  if (!input.avoidMovieGenres.has(16) && !input.avoidTvGenres.has(16)) {
+    angles.push({
+      angleLabel: "口碑精选 · 高分动画",
+      mediaKind: "anime",
+      seedTmdbId: null,
+      withGenres: [16],
+      withoutGenres: [...input.avoidTvGenres],
+      originalLanguage: "ja",
+      minYear: null,
+      maxYear: null,
+      sortBy: "vote_average.desc",
+    });
+  }
+
+  return angles;
+}
+
+function buildAngleDiscoverQuery(
+  angle: CuratorialAngle,
+  avoidMovieGenres: ReadonlySet<number>,
+  avoidTvGenres: ReadonlySet<number>,
+): { pathAndQuery: string; tmdbKind: "movie" | "tv"; channelMediaKind: "movie" | "tv" | "anime" } {
+  if (angle.mediaKind === "movie") {
+    const sortBy =
+      angle.sortBy === "popularity.desc" || angle.sortBy === "primary_release_date.desc"
+        ? angle.sortBy
+        : "vote_average.desc";
+    const params = new URLSearchParams({
+      language: "zh-CN",
+      sort_by: sortBy,
+      "vote_count.gte": "150",
+      "vote_average.gte": "7.2",
+      include_adult: "false",
+      page: "1",
+    });
+    const allowedWith = angle.withGenres.filter((g) => !avoidMovieGenres.has(g));
+    if (allowedWith.length > 0) {
+      params.set(
+        "with_genres",
+        allowedWith.length <= 2 ? allowedWith.join(",") : allowedWith.join("|"),
+      );
+    }
+    const withoutSet = new Set<number>([...avoidMovieGenres, ...angle.withoutGenres]);
+    if (withoutSet.size > 0) {
+      params.set("without_genres", [...withoutSet].join(","));
+    }
+    if (angle.originalLanguage) {
+      params.set("with_original_language", angle.originalLanguage);
+    }
+    if (angle.minYear) {
+      params.set("primary_release_date.gte", `${angle.minYear}-01-01`);
+    }
+    if (angle.maxYear) {
+      params.set("primary_release_date.lte", `${angle.maxYear}-12-31`);
+    }
+    return {
+      pathAndQuery: `discover/movie?${params.toString()}`,
+      tmdbKind: "movie",
+      channelMediaKind: "movie",
+    };
+  }
+
+  const sortBy =
+    angle.sortBy === "popularity.desc" || angle.sortBy === "first_air_date.desc"
+      ? angle.sortBy
+      : "vote_average.desc";
+  const params = new URLSearchParams({
+    language: "zh-CN",
+    sort_by: sortBy,
+    "vote_count.gte": "80",
+    "vote_average.gte": angle.mediaKind === "anime" ? "7.5" : "7.4",
+    include_adult: "false",
+    page: "1",
+  });
+
+  if (angle.mediaKind === "anime") {
+    const extraGenres = angle.withGenres.filter(
+      (g) => g !== 16 && !avoidTvGenres.has(g),
+    );
+    const animeGenres = [16, ...extraGenres.slice(0, 1)];
+    params.set("with_genres", animeGenres.join(","));
+    params.set("with_original_language", "ja");
+    const withoutSet = new Set<number>(
+      [...avoidTvGenres, ...angle.withoutGenres].filter((g) => g !== 16),
+    );
+    if (withoutSet.size > 0) {
+      params.set("without_genres", [...withoutSet].join(","));
+    }
+  } else {
+    const allowedWith = angle.withGenres.filter((g) => !avoidTvGenres.has(g));
+    if (allowedWith.length > 0) {
+      params.set(
+        "with_genres",
+        allowedWith.length <= 2 ? allowedWith.join(",") : allowedWith.join("|"),
+      );
+    }
+    const withoutSet = new Set<number>([...avoidTvGenres, ...angle.withoutGenres]);
+    if (withoutSet.size > 0) {
+      params.set("without_genres", [...withoutSet].join(","));
+    }
+    if (angle.originalLanguage) {
+      params.set("with_original_language", angle.originalLanguage);
+    }
+  }
+
+  if (angle.minYear) {
+    params.set("first_air_date.gte", `${angle.minYear}-01-01`);
+  }
+  if (angle.maxYear) {
+    params.set("first_air_date.lte", `${angle.maxYear}-12-31`);
+  }
+
+  return {
+    pathAndQuery: `discover/tv?${params.toString()}`,
+    tmdbKind: "tv",
+    channelMediaKind: angle.mediaKind,
+  };
 }
 
 function parseRawTmdbCandidate(
   raw: TmdbListRawItem,
   tmdbKind: "movie" | "tv",
   defaultAnchorLabel: string,
+  seedGroupKey: string,
+  channelMediaKind?: "movie" | "tv" | "anime" | undefined,
 ): EditionCandidateItem | null {
   if (raw.adult === true) return null;
   const tmdbId = typeof raw.id === "number" && Number.isInteger(raw.id) && raw.id > 0 ? raw.id : null;
@@ -372,9 +898,10 @@ function parseRawTmdbCandidate(
 
   const isAnime =
     tmdbKind === "tv" &&
-    genreIds.includes(16) &&
-    ((Array.isArray(raw.origin_country) && raw.origin_country.includes("JP")) ||
-      raw.original_language === "ja");
+    (channelMediaKind === "anime" ||
+      (genreIds.includes(16) &&
+        ((Array.isArray(raw.origin_country) && raw.origin_country.includes("JP")) ||
+          raw.original_language === "ja")));
 
   return {
     key: `${tmdbKind}:${tmdbId}`,
@@ -387,8 +914,55 @@ function parseRawTmdbCandidate(
     voteAverage,
     genreIds,
     defaultAnchorLabel,
+    seedGroupKey,
     isUnplayedLibraryGem: false,
   };
+}
+
+/**
+ * Deterministic Hard Diversity Gate (Grill 5):
+ * Enforces strictly `<= 1` unit per `seed:<kind>:<tmdbId>` anchor (and per `关联自《...》` label)
+ * and `<= 1` `isUnplayedLibraryGem` across both LLM editorial picks and fallback picks.
+ */
+export function enforceEditionDiversityQuota<
+  T extends {
+    seedGroupKey: string;
+    isUnplayedLibraryGem: boolean;
+    anchorLabel: string;
+  },
+>(items: readonly T[], maxUnits: number): T[] {
+  const out: T[] = [];
+  const usedSeedGroups = new Set<string>();
+  const usedSeedAnchorTitles = new Set<string>();
+  let usedLibraryGem = false;
+
+  for (const item of items) {
+    if (out.length >= maxUnits) break;
+    if (item.isUnplayedLibraryGem || item.seedGroupKey === "library_gem") {
+      if (usedLibraryGem) continue;
+    }
+    if (item.seedGroupKey.startsWith("seed:")) {
+      if (usedSeedGroups.has(item.seedGroupKey)) continue;
+    }
+    const seedTitleMatch = /^关联自《([^》]+)》/.exec(item.anchorLabel.trim());
+    const seedAnchorTitle = seedTitleMatch ? seedTitleMatch[1]!.trim().toLowerCase() : null;
+    if (seedAnchorTitle && usedSeedAnchorTitles.has(seedAnchorTitle)) {
+      continue;
+    }
+
+    if (item.isUnplayedLibraryGem || item.seedGroupKey === "library_gem") {
+      usedLibraryGem = true;
+    }
+    if (item.seedGroupKey.startsWith("seed:")) {
+      usedSeedGroups.add(item.seedGroupKey);
+    }
+    if (seedAnchorTitle) {
+      usedSeedAnchorTitles.add(seedAnchorTitle);
+    }
+    out.push(item);
+  }
+
+  return out;
 }
 
 function extractJsonObject(raw: string): Record<string, unknown> | null {
@@ -443,13 +1017,13 @@ export async function generateCueEdition(
 ): Promise<StoredCueEdition> {
   const { repo, accountId } = options;
   const nowIso = options.nowIso ?? new Date().toISOString();
+  const issueDate = toShanghaiIssueDate(nowIso);
   const fetchImpl = options.fetchImpl ?? fetch;
   const excludeKeys = options.excludeKeys ?? new Set<string>();
 
   const [
     trackedStates,
     progressRows,
-    notifications,
     brainDocs,
     skills,
     memories,
@@ -464,16 +1038,6 @@ export async function generateCueEdition(
       : repo.listPlaybackProgress
         ? repo.listPlaybackProgress(accountId).catch(() => [])
         : Promise.resolve([] as PlaybackProgress[]),
-    options.notifications
-      ? Promise.resolve(options.notifications)
-      : repo
-          .listNotifications({
-            limit: 30,
-            accountId,
-            connectedStorageId: null,
-            since: notificationWindowSince(),
-          })
-          .catch(() => []),
     loadCueBrainDocs(repo, accountId),
     loadCueSkills(repo, accountId),
     repo.listUserMemories ? repo.listUserMemories(accountId).catch(() => []) : Promise.resolve([]),
@@ -485,10 +1049,11 @@ export async function generateCueEdition(
 
   const stateFingerprint = computeCueEditionStateFingerprint({
     trackedStates,
-    notifications,
+    notifications: options.notifications,
     brainDocs,
     skills,
     memories,
+    nowIso,
   });
 
   const dismissedSet = new Set(parseDismissedEditionKeys(rawDismissed));
@@ -532,7 +1097,7 @@ export async function generateCueEdition(
     return true;
   };
 
-  // Optional 1 unplayed playable gem already sitting in the user's library ("今晚现片 · 尚未观看")
+  // Up to 1 unplayed playable gem already sitting in the user's library ("片库现片 · 尚未观看")
   if (options.libraryEntries) {
     for (const entry of options.libraryEntries) {
       if (!isCinemaEntryPlayable(entry)) continue;
@@ -549,6 +1114,7 @@ export async function generateCueEdition(
         voteAverage: null,
         genreIds: [],
         defaultAnchorLabel: "片库现片 · 尚未观看",
+        seedGroupKey: "library_gem",
         isUnplayedLibraryGem: true,
       };
       if (isAllowedCandidate(gem)) {
@@ -559,122 +1125,15 @@ export async function generateCueEdition(
     }
   }
 
-  const seeds = selectEditionSeeds(trackedStates, progressRows, 3);
-
-  const discoverMovieParams = new URLSearchParams({
-    language: "zh-CN",
-    sort_by: "vote_average.desc",
-    "vote_count.gte": "200",
-    "vote_average.gte": "7.4",
-    include_adult: "false",
-    page: "1",
-  });
-  if (preferredMovieGenre && !avoidMovieGenres.has(preferredMovieGenre.id)) {
-    discoverMovieParams.set("with_genres", String(preferredMovieGenre.id));
-  }
-  if (avoidMovieGenres.size > 0) {
-    discoverMovieParams.set("without_genres", [...avoidMovieGenres].join(","));
-  }
-
-  const discoverTvParams = new URLSearchParams({
-    language: "zh-CN",
-    sort_by: "vote_average.desc",
-    "vote_count.gte": "200",
-    "vote_average.gte": "7.6",
-    include_adult: "false",
-    page: "1",
-  });
-  if (avoidTvGenres.size > 0) {
-    discoverTvParams.set("without_genres", [...avoidTvGenres].join(","));
-  }
-
-  const tmdbCalls: Array<
-    Promise<{
-      tmdbKind: "movie" | "tv";
-      anchorLabel: string;
-      items: TmdbListRawItem[];
-    }>
-  > = [
-    ...seeds.map(async (seed) => {
-      const json = await fetchTmdbPathWithAccesses(
-        `${seed.tmdbKind}/${seed.tmdbId}/recommendations?language=zh-CN&page=1`,
-        accesses,
-        fetchImpl,
-      );
-      return {
-        tmdbKind: seed.tmdbKind,
-        anchorLabel: `关联自《${seed.title}》`,
-        items: Array.isArray(json?.results) ? json.results.slice(0, 8) : [],
-      };
-    }),
-    (async () => {
-      const json = await fetchTmdbPathWithAccesses(
-        `discover/movie?${discoverMovieParams.toString()}`,
-        accesses,
-        fetchImpl,
-      );
-      return {
-        tmdbKind: "movie" as const,
-        anchorLabel: preferredMovieGenre?.label ?? "口碑精选 · 高分电影",
-        items: Array.isArray(json?.results) ? json.results.slice(0, 8) : [],
-      };
-    })(),
-  ];
-
-  if (seeds.length < 2) {
-    tmdbCalls.push(
-      (async () => {
-        const json = await fetchTmdbPathWithAccesses(
-          `discover/tv?${discoverTvParams.toString()}`,
-          accesses,
-          fetchImpl,
-        );
-        return {
-          tmdbKind: "tv" as const,
-          anchorLabel: "口碑精选 · 高分剧集",
-          items: Array.isArray(json?.results) ? json.results.slice(0, 6) : [],
-        };
-      })(),
-    );
-  }
-
-  const rawBuckets = await Promise.all(tmdbCalls);
-
-  // Pre-filter each bucket first, then interleave round-robin so seed recommendations
-  // rank ahead of discover and no single seed monopolizes the candidate pool.
-  const filteredBuckets: EditionCandidateItem[][] = rawBuckets.map((bucket) => {
-    const valid: EditionCandidateItem[] = [];
-    for (const rawItem of bucket.items) {
-      const cand = parseRawTmdbCandidate(rawItem, bucket.tmdbKind, bucket.anchorLabel);
-      if (cand && isAllowedCandidate(cand)) {
-        valid.push(cand);
-      }
-    }
-    return valid;
-  });
-
-  const maxBucketLen = filteredBuckets.reduce((m, b) => Math.max(m, b.length), 0);
-  for (let idx = 0; idx < maxBucketLen && candidatePool.length < 16; idx += 1) {
-    for (const bucket of filteredBuckets) {
-      if (candidatePool.length >= 16) break;
-      const cand = bucket[idx];
-      if (!cand || seenCandidateKeys.has(cand.key)) continue;
-      seenCandidateKeys.add(cand.key);
-      candidatePool.push(cand);
-    }
-  }
-
-  if (candidatePool.length === 0) {
-    return {
-      generatedAt: nowIso,
-      stateFingerprint,
-      units: [],
-    };
-  }
-
-  // Resolve LLM model unless explicitly skipped or injected
+  // Resolve LLM model before Step 1 when TMDB recall or candidates can run
   let model: LanguageModel | null = options.model ?? null;
-  if (model === null && options.model === undefined && !options.skipLlm && !isDemoMode()) {
+  if (
+    model === null &&
+    options.model === undefined &&
+    !options.skipLlm &&
+    !isDemoMode() &&
+    (accesses.length > 0 || candidatePool.length > 0)
+  ) {
     try {
       const llmCfg = await resolveAgentModelConfig(getAccountScopedSettings(accountId));
       if (!llmConfigError(llmCfg)) {
@@ -691,36 +1150,208 @@ export async function generateCueEdition(
     }
   }
 
+  const userDoc = brainDocs.find((d) => d.id === "user")?.content ?? "";
+  const proactiveDoc = brainDocs.find((d) => d.id === "proactive")?.content ?? "";
+  const tasteSkill = skills.find((s) => s.slug === "taste-curation")?.content ?? "";
+  const librarySummary = buildLibraryViewingSummary(trackedStates, progressRows, 30);
+
+  // Step 1 · LLM Curatorial Angle Planning (with deterministic diverse fallback)
+  let plannedAngles: CuratorialAngle[] = [];
+  if (model && accesses.length > 0) {
+    try {
+      plannedAngles = await planCuratorialAnglesWithLlm({
+        model,
+        userDoc,
+        proactiveDoc,
+        tasteSkill,
+        memories,
+        librarySummary,
+      });
+    } catch {
+      plannedAngles = [];
+    }
+  }
+
+  const activeAngles =
+    plannedAngles.length > 0
+      ? plannedAngles
+      : buildFallbackDiscoverAngles({
+          avoidMovieGenres,
+          avoidTvGenres,
+          preferredMovieGenre,
+        });
+
+  // Step 2 · Multi-Channel TMDB Recall across up to 4 diverse library seeds + Step 1 discover channels
+  const seeds = selectEditionSeeds(trackedStates, progressRows, 4);
+  if (plannedAngles.length > 0 && seeds.length < 5) {
+    const existingSeedKeys = new Set(seeds.map((s) => `${s.tmdbKind}:${s.tmdbId}`));
+    for (const angle of plannedAngles) {
+      if (!angle.seedTmdbId || seeds.length >= 5) break;
+      const tmdbKind: "movie" | "tv" = angle.mediaKind === "movie" ? "movie" : "tv";
+      const seedKey = `${tmdbKind}:${angle.seedTmdbId}`;
+      if (existingSeedKeys.has(seedKey)) continue;
+      const matchedState = trackedStates.find(
+        (st) =>
+          (st.title.type === "movie" ? "movie" : "tv") === tmdbKind &&
+          st.title.tmdbId === angle.seedTmdbId,
+      );
+      if (matchedState) {
+        existingSeedKeys.add(seedKey);
+        seeds.push({
+          tmdbId: matchedState.title.tmdbId,
+          tmdbKind,
+          mediaKind: matchedState.title.type,
+          title: matchedState.title.title,
+          year: matchedState.title.year ?? null,
+        });
+      }
+    }
+  }
+
+  if (accesses.length > 0) {
+    const tmdbCalls: Array<
+      Promise<{
+        tmdbKind: "movie" | "tv";
+        channelMediaKind: "movie" | "tv" | "anime";
+        anchorLabel: string;
+        seedGroupKey: string;
+        items: TmdbListRawItem[];
+      }>
+    > = [
+      ...seeds.map(async (seed) => {
+        const json = await fetchTmdbPathWithAccesses(
+          `${seed.tmdbKind}/${seed.tmdbId}/recommendations?language=zh-CN&page=1`,
+          accesses,
+          fetchImpl,
+        );
+        return {
+          tmdbKind: seed.tmdbKind,
+          channelMediaKind: seed.mediaKind,
+          anchorLabel: `关联自《${seed.title}》`,
+          seedGroupKey: `seed:${seed.tmdbKind}:${seed.tmdbId}`,
+          items: Array.isArray(json?.results) ? json.results.slice(0, 8) : [],
+        };
+      }),
+      ...activeAngles.map(async (angle, idx) => {
+        const query = buildAngleDiscoverQuery(angle, avoidMovieGenres, avoidTvGenres);
+        const json = await fetchTmdbPathWithAccesses(
+          query.pathAndQuery,
+          accesses,
+          fetchImpl,
+        );
+        return {
+          tmdbKind: query.tmdbKind,
+          channelMediaKind: query.channelMediaKind,
+          anchorLabel: angle.angleLabel,
+          seedGroupKey: `discover:${idx}`,
+          items: Array.isArray(json?.results) ? json.results.slice(0, 8) : [],
+        };
+      }),
+    ];
+
+    const rawBuckets = await Promise.all(tmdbCalls);
+
+    const filteredBuckets: EditionCandidateItem[][] = rawBuckets.map((bucket) => {
+      const valid: EditionCandidateItem[] = [];
+      for (const rawItem of bucket.items) {
+        const cand = parseRawTmdbCandidate(
+          rawItem,
+          bucket.tmdbKind,
+          bucket.anchorLabel,
+          bucket.seedGroupKey,
+          bucket.channelMediaKind,
+        );
+        if (cand && isAllowedCandidate(cand)) {
+          valid.push(cand);
+        }
+      }
+      return valid;
+    });
+
+    // Interleave round-robin with per-bucket cursors and per-seed pool cap
+    const bucketCursors = filteredBuckets.map(() => 0);
+    const poolSeedCounts = new Map<string, number>();
+    let addedInPass = true;
+
+    while (candidatePool.length < MAX_CANDIDATE_POOL_SIZE && addedInPass) {
+      addedInPass = false;
+      for (let bIdx = 0; bIdx < filteredBuckets.length; bIdx += 1) {
+        if (candidatePool.length >= MAX_CANDIDATE_POOL_SIZE) break;
+        const bucket = filteredBuckets[bIdx]!;
+        let cur = bucketCursors[bIdx] ?? 0;
+        while (cur < bucket.length) {
+          const cand = bucket[cur]!;
+          cur += 1;
+          if (seenCandidateKeys.has(cand.key)) continue;
+          if (cand.seedGroupKey.startsWith("seed:")) {
+            const count = poolSeedCounts.get(cand.seedGroupKey) ?? 0;
+            if (count >= MAX_CANDIDATES_PER_SEED_IN_POOL) {
+              cur = bucket.length;
+              break;
+            }
+            poolSeedCounts.set(cand.seedGroupKey, count + 1);
+          }
+          seenCandidateKeys.add(cand.key);
+          candidatePool.push(cand);
+          addedInPass = true;
+          break;
+        }
+        bucketCursors[bIdx] = cur;
+      }
+    }
+  }
+
+  if (candidatePool.length === 0) {
+    return {
+      generatedAt: nowIso,
+      issueDate,
+      stateFingerprint,
+      source: "fallback",
+      units: [],
+    };
+  }
+
   const byKey = new Map(candidatePool.map((c) => [c.key, c]));
   let units: CueEditionUnit[] | null = null;
+  let source: CueEditionSource = "fallback";
 
+  // Step 2b · LLM Editorial Selection & Zero-Spoiler Copy
   if (model && candidatePool.length > 0) {
     try {
-      const userDoc = brainDocs.find((d) => d.id === "user")?.content ?? "";
-      const proactiveDoc = brainDocs.find((d) => d.id === "proactive")?.content ?? "";
-      const tasteSkill = skills.find((s) => s.slug === "taste-curation")?.content ?? "";
       const memoryLines =
         memories.length > 0
-          ? memories.slice(0, 20).map((m) => `- [${m.key}] ${m.content}`).join("\n")
+          ? memories.slice(0, 25).map((m) => `- [${m.key}] ${m.content}`).join("\n")
           : "（暂无已记录记忆）";
+
+      const angleLines = activeAngles.map(
+        (a, i) =>
+          `${i + 1}. ${a.angleLabel} (${
+            a.mediaKind === "movie" ? "电影" : a.mediaKind === "anime" ? "动画" : "剧集"
+          })`,
+      );
 
       const candidateLines = candidatePool.map(
         (c, i) =>
-          `${i + 1}. key="${c.key}" | 《${c.title}》(${c.year ?? "未知年份"}, ${
+          `${i + 1}. key="${c.key}" | group="${c.seedGroupKey}" | 《${c.title}》(${
+            c.year ?? "未知年份"
+          }, ${
             c.mediaType === "movie" ? "电影" : c.mediaType === "anime" ? "动画" : "剧集"
-          }${c.voteAverage ? `, 评分 ${c.voteAverage}` : ""}) | 来源=${c.defaultAnchorLabel} | 简介=${c.overview.slice(0, 110)}`,
+          }${c.voteAverage ? `, 评分 ${c.voteAverage}` : ""}) | 来源=${
+            c.defaultAnchorLabel
+          } | 简介=${c.overview.slice(0, 120)}`,
       );
 
       const res = await generateText({
         model,
-        abortSignal: AbortSignal.timeout(25_000),
+        abortSignal: AbortSignal.timeout(STEP2_SELECTION_TIMEOUT_MS),
         system: [
-          "你是巡影（Mediary）私人影院搭子「影伴 Cue」，正在为用户编排动态页的「本期为你挑的」杂志策展栏。",
+          "你是巡影（Mediary）私人影院主厨策展人「影伴 Cue」，正在为动态页「本期为你挑的」撰写本期最终选片单。",
           "严格遵守以下规则：",
-          "1. 只能从 <candidates> 中挑选 4 到 6 部最契合用户口味与当晚心境的作品（若候选不足 4 部则全部采用），严禁编造不在列表中的 key。",
-          "2. 严守零剧透红线：绝不剧透关键反转、凶手身份或结局走向；不堆砌「影史神作」「必看经典」等空洞套话。",
-          "3. `anchorLabel` 为 6–18 字的策展锚点短签（如「关联自《沙丘 2》」「契合你的冷峻科幻偏好」「片库现片 · 今晚可看」）。",
-          "4. `reason` 为 28–88 字的自然中文推荐语：先给一句干脆结论（强在节奏、镜头美学还是情绪回甘），点明为什么值得现在看。",
+          "1. 只能从 <candidates> 中挑选 4 到 6 部互补佳作（若候选不足 4 部则按实际可选数量挑选），兼顾不同切面与媒介类型，严禁编造不在列表中的 key。",
+          "2. 硬性多样性配额：同一 `seed:*` group 最多只能挑选 1 部（严禁同一部关联锚点重复出现），`library_gem` 最多挑选 1 部。",
+          "3. 严守零剧透红线：绝不剧透关键反转、凶手身份或结局走向；严禁堆砌「影史神作」「必看经典」「封神之作」等空洞套话；严禁直接照搬截断剧情简介。",
+          "4. `anchorLabel` 为 6–18 字精炼策展锚点短签（如「关联自《沙丘 2》」「冷峻近未来科幻」「片库现片 · 今晚可看」）。",
+          "5. `reason` 为 32–96 字的自然中文主厨导语：先给一句干脆结论（强在叙事张力、镜头调度还是情绪回甘），再点明为什么契合主人口味。",
           '只输出严格 JSON：{"picks":[{"key":"movie:123","anchorLabel":"...","reason":"..."}]}',
         ].join("\n"),
         prompt: [
@@ -728,50 +1359,76 @@ export async function generateCueEdition(
           `<proactive_boundaries>\n${proactiveDoc.slice(0, 800)}\n</proactive_boundaries>`,
           `<taste_curation_skill>\n${tasteSkill.slice(0, 1500)}\n</taste_curation_skill>`,
           `<memories>\n${memoryLines}\n</memories>`,
+          `<curatorial_angles>\n${angleLines.join("\n")}\n</curatorial_angles>`,
           `<candidates>\n${candidateLines.join("\n")}\n</candidates>`,
         ].join("\n\n"),
       });
 
       const parsed = extractJsonObject(res.text);
       if (Array.isArray(parsed?.picks) && parsed.picks.length > 0) {
-        const picked: CueEditionUnit[] = [];
-        const used = new Set<string>();
+        const rawValidated: Array<{
+          unit: CueEditionUnit;
+          seedGroupKey: string;
+          isUnplayedLibraryGem: boolean;
+          anchorLabel: string;
+        }> = [];
+        const usedKeys = new Set<string>();
+
         for (const rawPick of parsed.picks) {
           if (!rawPick || typeof rawPick !== "object") continue;
           const rec = rawPick as { key?: unknown; anchorLabel?: unknown; reason?: unknown };
-          const key = typeof rec.key === "string" ? rec.key.trim() : "";
-          const cand = byKey.get(key);
-          if (!cand || used.has(key)) continue;
+          const rawKey = typeof rec.key === "string" ? rec.key.trim() : "";
+          const normalizedKey = rawKey.startsWith("anime:")
+            ? `tv:${rawKey.slice("anime:".length)}`
+            : rawKey;
+          const cand = byKey.get(rawKey) ?? byKey.get(normalizedKey);
+          if (!cand || usedKeys.has(cand.key)) continue;
           const reason = typeof rec.reason === "string" ? rec.reason.trim().slice(0, 240) : "";
           const anchor =
             typeof rec.anchorLabel === "string" && rec.anchorLabel.trim()
               ? rec.anchorLabel.trim().slice(0, 44)
               : cand.defaultAnchorLabel;
           if (reason.length < 8) continue;
-          used.add(key);
-          picked.push({
-            tmdbId: cand.tmdbId,
-            mediaType: cand.mediaType,
-            title: cand.title,
-            year: cand.year,
-            posterPath: cand.posterPath,
-            voteAverage: cand.voteAverage,
+          usedKeys.add(cand.key);
+          rawValidated.push({
+            unit: {
+              tmdbId: cand.tmdbId,
+              mediaType: cand.mediaType,
+              title: cand.title,
+              year: cand.year,
+              posterPath: cand.posterPath,
+              voteAverage: cand.voteAverage,
+              anchorLabel: anchor,
+              reason,
+            },
+            seedGroupKey: cand.seedGroupKey,
+            isUnplayedLibraryGem: cand.isUnplayedLibraryGem,
             anchorLabel: anchor,
-            reason,
           });
-          if (picked.length >= 6) break;
         }
-        if (picked.length > 0) {
-          units = picked;
+
+        const quotaChecked = enforceEditionDiversityQuota(rawValidated, 6);
+        if (quotaChecked.length > 0) {
+          units = quotaChecked.map((x) => x.unit);
+          source = "llm";
         }
       }
     } catch {
-      // Graceful fallback to deterministic verified picks below
+      // Honest fallback below without cache-locking degraded output
     }
   }
 
   if (!units) {
-    units = candidatePool.slice(0, 5).map((cand) => ({
+    const quotaPool = enforceEditionDiversityQuota(
+      candidatePool.map((cand) => ({
+        cand,
+        seedGroupKey: cand.seedGroupKey,
+        isUnplayedLibraryGem: cand.isUnplayedLibraryGem,
+        anchorLabel: cand.defaultAnchorLabel,
+      })),
+      5,
+    );
+    units = quotaPool.map(({ cand }) => ({
       tmdbId: cand.tmdbId,
       mediaType: cand.mediaType,
       title: cand.title,
@@ -781,19 +1438,23 @@ export async function generateCueEdition(
       anchorLabel: cand.defaultAnchorLabel,
       reason: buildFallbackReason(cand),
     }));
+    source = "fallback";
   }
 
   return {
     generatedAt: nowIso,
+    issueDate,
     stateFingerprint,
+    source,
     units,
   };
 }
 
 /**
  * Frozen cross-slice background hook (§0.2 / §3.5):
- * Checks if library/notification/brain/skill/memory fingerprint changed;
- * returns immediately with 0 network/LLM work when clean, or regenerates & caches `"cue:feed:edition"`.
+ * Checks if daily Shanghai issueDate / coarse library title-set / brain / skill / memory
+ * fingerprint changed (or cached edition is degraded `"fallback"`);
+ * returns immediately with 0 network/LLM work when clean, and ONLY persists `"llm"` editions.
  */
 export async function regenerateCueEditionIfDirty(
   repo: WorkflowRepository,
@@ -804,20 +1465,10 @@ export async function regenerateCueEditionIfDirty(
     return;
   }
 
-  const [trackedStates, notifications, brainDocs, skills, memories, rawCached] = await Promise.all([
+  const [trackedStates, brainDocs, skills, memories, rawCached] = await Promise.all([
     options?.trackedStates
       ? Promise.resolve(options.trackedStates)
       : repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
-    options?.notifications
-      ? Promise.resolve(options.notifications)
-      : repo
-          .listNotifications({
-            limit: 30,
-            accountId,
-            connectedStorageId: null,
-            since: notificationWindowSince(),
-          })
-          .catch(() => []),
     loadCueBrainDocs(repo, accountId),
     loadCueSkills(repo, accountId),
     repo.listUserMemories ? repo.listUserMemories(accountId).catch(() => []) : Promise.resolve([]),
@@ -826,14 +1477,20 @@ export async function regenerateCueEditionIfDirty(
 
   const currentFingerprint = computeCueEditionStateFingerprint({
     trackedStates,
-    notifications,
+    notifications: options?.notifications,
     brainDocs,
     skills,
     memories,
+    nowIso: options?.nowIso,
   });
 
   const cached = parseStoredCueEdition(rawCached);
-  if (cached && cached.stateFingerprint === currentFingerprint && cached.units.length > 0) {
+  if (
+    cached &&
+    cached.source !== "fallback" &&
+    cached.stateFingerprint === currentFingerprint &&
+    cached.units.length > 0
+  ) {
     return;
   }
 
@@ -841,11 +1498,10 @@ export async function regenerateCueEditionIfDirty(
     repo,
     accountId,
     trackedStates,
-    notifications,
     ...options,
   });
 
-  if (generated.units.length > 0) {
+  if (generated.units.length > 0 && generated.source === "llm") {
     await repo.setAccountSetting(
       accountId,
       CUE_FEED_EDITION_SETTING_KEY,
@@ -862,30 +1518,56 @@ export async function loadOrGenerateCueEdition(options: {
   libraryEntries?: readonly CinemaPosterEntry[] | undefined;
   notifications?: readonly NotificationEvent[] | undefined;
   forceRefresh?: boolean | undefined;
+  currentKeys?: readonly string[] | undefined;
+  excludeKeys?: ReadonlySet<string> | undefined;
   accesses?: readonly TmdbAccess[] | undefined;
   fetchImpl?: typeof fetch | undefined;
   model?: LanguageModel | null | undefined;
+  nowIso?: string | undefined;
 }): Promise<StoredCueEdition> {
   const { repo, accountId } = options;
   const demo = isDemoMode();
   if (!demo && (!accountId || accountId === "acct_unauthenticated")) {
-    return { generatedAt: new Date().toISOString(), stateFingerprint: "", units: [] };
+    return {
+      generatedAt: new Date().toISOString(),
+      stateFingerprint: "",
+      source: "fallback",
+      units: [],
+    };
   }
 
   const rawCached = !demo
     ? await repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY).catch(() => null)
     : null;
   const cached = parseStoredCueEdition(rawCached);
+  const hasValidCached = Boolean(
+    cached && cached.units.length > 0 && cached.source !== "fallback",
+  );
 
-  // Instant 0ms path on `/feed` SSR & GET when cached and not explicitly refreshing!
-  if (cached && cached.units.length > 0 && !options.forceRefresh) {
+  // Instant 0ms path on `/feed` SSR & GET when valid LLM/legacy cached edition exists and not forcing refresh
+  if (hasValidCached && cached && !options.forceRefresh) {
     return cached;
   }
 
-  const previousKeys =
-    options.forceRefresh && cached
-      ? new Set(cached.units.map((u) => mediaNamespaceKey(u.mediaType, u.tmdbId)))
-      : new Set<string>();
+  const previousKeys = new Set<string>();
+  if (options.excludeKeys) {
+    for (const k of options.excludeKeys) previousKeys.add(k);
+  }
+  if (options.forceRefresh) {
+    if (cached) {
+      for (const u of cached.units) {
+        previousKeys.add(mediaNamespaceKey(u.mediaType, u.tmdbId));
+      }
+    }
+    if (options.currentKeys) {
+      for (const rawKey of options.currentKeys) {
+        const trimmed = rawKey.trim();
+        if (/^(?:movie|tv):\d+$/.test(trimmed)) {
+          previousKeys.add(trimmed);
+        }
+      }
+    }
+  }
 
   const generated = await generateCueEdition({
     repo,
@@ -899,19 +1581,49 @@ export async function loadOrGenerateCueEdition(options: {
     fetchImpl: options.fetchImpl,
     model: options.model,
     skipLlm: demo,
+    nowIso: options.nowIso,
   });
 
-  if (generated.units.length === 0 && cached && cached.units.length > 0) {
+  if (generated.units.length === 0 && hasValidCached && cached) {
     return cached;
   }
 
-  if (!demo && generated.units.length > 0) {
+  // Never persist degraded `"fallback"` output into `CUE_FEED_EDITION_SETTING_KEY`!
+  if (!demo && generated.units.length > 0 && generated.source === "llm") {
     await repo
       .setAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY, JSON.stringify(generated))
       .catch(() => undefined);
   }
 
   return generated;
+}
+
+export function isEditionRefreshExhausted(input: {
+  nextUnits: readonly Pick<CueEditionUnit, "mediaType" | "tmdbId">[];
+  priorUnits?: readonly Pick<CueEditionUnit, "mediaType" | "tmdbId">[] | undefined;
+  currentKeys?: readonly string[] | undefined;
+}): boolean {
+  if (input.nextUnits.length === 0) return true;
+  const nextKeys = input.nextUnits.map((u) => mediaNamespaceKey(u.mediaType, u.tmdbId));
+  const currentSet = new Set<string>();
+  if (input.currentKeys) {
+    for (const raw of input.currentKeys) {
+      const trimmed = raw.trim();
+      if (/^(?:movie|tv):\d+$/.test(trimmed)) {
+        currentSet.add(trimmed);
+      }
+    }
+  }
+  if (currentSet.size > 0) {
+    return nextKeys.every((k) => currentSet.has(k));
+  }
+  const priorSet = new Set<string>(
+    (input.priorUnits ?? []).map((u) => mediaNamespaceKey(u.mediaType, u.tmdbId)),
+  );
+  if (priorSet.size > 0) {
+    return nextKeys.every((k) => priorSet.has(k));
+  }
+  return false;
 }
 
 export function resolveEditionLiveStatus(
@@ -927,7 +1639,10 @@ export function resolveEditionLiveStatus(
   }
   const entryByKey = new Map<
     string,
-    Pick<CinemaPosterEntry, "tmdbId" | "type" | "state" | "airing" | "obtainedEpisodes" | "posterPath" | "year">
+    Pick<
+      CinemaPosterEntry,
+      "tmdbId" | "type" | "state" | "airing" | "obtainedEpisodes" | "posterPath" | "year"
+    >
   >();
   for (const entry of libraryEntries) {
     entryByKey.set(mediaNamespaceKey(entry.type, entry.tmdbId), entry);
@@ -957,7 +1672,9 @@ export function resolveEditionLiveStatus(
 
   return {
     generatedAt: edition.generatedAt,
+    ...(edition.issueDate ? { issueDate: edition.issueDate } : {}),
     stateFingerprint: edition.stateFingerprint,
+    ...(edition.source ? { source: edition.source } : {}),
     units,
   };
 }

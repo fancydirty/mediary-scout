@@ -170,4 +170,106 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
       expect.arrayContaining(["taste:ed_m_329865", "avoid:ed_m_335984"]),
     );
   });
+
+  it("rotates via currentKeys on refresh, reports source='fallback' without locking DB cache, and flags exhausted=true when pool is depleted", async () => {
+    const { getCinemaLibraryData } = await import("../../../../lib/cinema-library");
+    vi.mocked(getCinemaLibraryData).mockResolvedValueOnce({
+      heroItems: [],
+      continueWatching: [],
+      posterEntries: [
+        {
+          tmdbId: 792307,
+          type: "movie",
+          title: "可怜的东西",
+          year: 2023,
+          posterPath: "/pt.jpg",
+          backdropPath: null,
+          overview: "片库未观看佳作。",
+          seasonCount: 1,
+          obtainedEpisodes: 1,
+          totalAiredEpisodes: 1,
+          totalEpisodes: 1,
+          releaseDate: "2023-12-08",
+          state: "complete",
+          airing: false,
+        },
+      ],
+      inProgress: [],
+      libraryCount: 1,
+      hasSpaceAttention: false,
+      rawProgressRows: [],
+      rawStorages: [],
+      rawNotifications: [],
+      rawTrackedStates: [],
+    });
+
+    // 1. Refresh with empty currentKeys discovers the unplayed library gem (exhausted = false, source = fallback)
+    const firstRefresh = await POST(
+      makeJsonPost("http://localhost:3300/api/feed/edition", {
+        action: "refresh",
+        currentKeys: [],
+      }),
+    );
+    expect(firstRefresh.status).toBe(200);
+    const firstJson = (await firstRefresh.json()) as {
+      ok: boolean;
+      exhausted: boolean;
+      source: string;
+      edition: { source?: string; units: Array<{ tmdbId: number }> };
+    };
+    expect(firstJson.exhausted).toBe(false);
+    expect(firstJson.source).toBe("fallback");
+    expect(firstJson.edition.source).toBe("fallback");
+    expect(firstJson.edition.units.map((u) => u.tmdbId)).toEqual([792307]);
+    // Fallback is NEVER written to CUE_FEED_EDITION_SETTING_KEY
+    expect(
+      await mockRepo.getAccountSetting("acct_default", CUE_FEED_EDITION_SETTING_KEY),
+    ).toBeNull();
+
+    // 2. Refresh again passing currentKeys=["movie:792307"] when no other candidates exist -> exhausted = true!
+    vi.mocked(getCinemaLibraryData).mockResolvedValueOnce({
+      heroItems: [],
+      continueWatching: [],
+      posterEntries: [
+        {
+          tmdbId: 792307,
+          type: "movie",
+          title: "可怜的东西",
+          year: 2023,
+          posterPath: "/pt.jpg",
+          backdropPath: null,
+          overview: "片库未观看佳作。",
+          seasonCount: 1,
+          obtainedEpisodes: 1,
+          totalAiredEpisodes: 1,
+          totalEpisodes: 1,
+          releaseDate: "2023-12-08",
+          state: "complete",
+          airing: false,
+        },
+      ],
+      inProgress: [],
+      libraryCount: 1,
+      hasSpaceAttention: false,
+      rawProgressRows: [],
+      rawStorages: [],
+      rawNotifications: [],
+      rawTrackedStates: [],
+    });
+
+    const secondRefresh = await POST(
+      makeJsonPost("http://localhost:3300/api/feed/edition", {
+        action: "refresh",
+        currentKeys: ["movie:792307"],
+      }),
+    );
+    expect(secondRefresh.status).toBe(200);
+    const secondJson = (await secondRefresh.json()) as {
+      ok: boolean;
+      exhausted: boolean;
+      source: string;
+    };
+    expect(secondJson.exhausted).toBe(true);
+    expect(secondJson.source).toBe("fallback");
+  });
 });

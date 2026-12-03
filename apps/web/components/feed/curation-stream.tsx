@@ -95,16 +95,31 @@ export function CurationStream({
     const qs = storageId ? `?w=${encodeURIComponent(storageId)}` : "";
     void fetch(`/api/feed/edition${qs}`, { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: { ok?: boolean; edition?: CueEditionView } | null) => {
-        if (data?.ok && data.edition) {
-          setEdition(data.edition);
-        }
-      })
+      .then(
+        (
+          data: {
+            ok?: boolean;
+            edition?: CueEditionView;
+            source?: "llm" | "fallback";
+          } | null,
+        ) => {
+          if (data?.ok && data.edition) {
+            setEdition({
+              ...data.edition,
+              ...(data.source && !data.edition.source ? { source: data.source } : {}),
+            });
+          }
+        },
+      )
       .catch(() => undefined)
       .finally(() => {
         setLoadingInitialEdition(false);
       });
   }, [editionNeedsLazyLoad, initialEdition, storageId]);
+
+  const visibleUnits = (edition?.units ?? []).filter(
+    (u) => !dismissedKeys.has(mediaNamespaceKey(u.mediaType, u.tmdbId)),
+  );
 
   const handleRefreshEdition = async () => {
     if (refreshingEdition || loadingInitialEdition) return;
@@ -112,6 +127,7 @@ export function CurationStream({
       showToast("演示站展示预设策展样例，自部署后可随时换一期");
       return;
     }
+    const currentKeys = visibleUnits.map((u) => mediaNamespaceKey(u.mediaType, u.tmdbId));
     setRefreshingEdition(true);
     try {
       const res = await fetch("/api/feed/edition", {
@@ -120,20 +136,44 @@ export function CurationStream({
         body: JSON.stringify({
           action: "refresh",
           ...(storageId ? { storageId } : {}),
+          currentKeys,
         }),
       });
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         edition?: CueEditionView;
+        exhausted?: boolean;
+        source?: "llm" | "fallback";
         error?: string;
       };
       if (!res.ok || !json.ok || !json.edition) {
         showToast(json.error ?? "换一期暂时失败，请稍后重试");
         return;
       }
+      const resolvedSource = json.source ?? json.edition.source;
+      if (json.exhausted) {
+        if (json.edition.units.length > 0) {
+          setDismissedKeys(new Set());
+          setEdition({
+            ...json.edition,
+            ...(resolvedSource ? { source: resolvedSource } : {}),
+          });
+        } else if (resolvedSource) {
+          setEdition((prev) => (prev ? { ...prev, source: resolvedSource } : prev));
+        }
+        showToast("当前候选池已展示完毕，添加更多藏片或调整偏好后可刷新更多");
+        return;
+      }
       setDismissedKeys(new Set());
-      setEdition(json.edition);
-      showToast("已为你换上一期新选片");
+      setEdition({
+        ...json.edition,
+        ...(resolvedSource ? { source: resolvedSource } : {}),
+      });
+      if (resolvedSource === "fallback") {
+        showToast("当前模型暂不可用，已切换基础关联简版");
+      } else {
+        showToast("已为你换上一期新选片");
+      }
     } catch {
       showToast("换一期失败，请检查网络连接");
     } finally {
@@ -224,18 +264,21 @@ export function CurationStream({
     return serverStatus;
   };
 
-  const visibleUnits = (edition?.units ?? []).filter(
-    (u) => !dismissedKeys.has(mediaNamespaceKey(u.mediaType, u.tmdbId)),
-  );
-
   return (
     <div className="flex flex-col gap-12">
       {/* Part 1 — 本期为你挑的 (Borderless Editorial Stream) */}
       <section aria-label="本期为你挑的" className="flex flex-col gap-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="m2-display m-0 text-[22px] font-semibold tracking-[-0.02em] text-[var(--m2-ink)]">
-            本期为你挑的
-          </h2>
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <h2 className="m2-display m-0 text-[22px] font-semibold tracking-[-0.02em] text-[var(--m2-ink)]">
+              本期为你挑的
+            </h2>
+            {!isDemo && edition?.source === "fallback" ? (
+              <span className="text-xs text-[var(--m2-ink-3)]">
+                基础关联简版 · 配置可用 AI 模型后解锁深度策展
+              </span>
+            ) : null}
+          </div>
           <div className="flex items-center gap-2">
             <Button
               variant="ghost"

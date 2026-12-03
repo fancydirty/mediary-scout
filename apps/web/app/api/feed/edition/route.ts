@@ -3,7 +3,10 @@ import { z } from "zod";
 import { getCinemaLibraryData } from "../../../../lib/cinema-library";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
+  CUE_FEED_EDITION_SETTING_KEY,
+  isEditionRefreshExhausted,
   loadOrGenerateCueEdition,
+  parseStoredCueEdition,
   recordCueEditionFeedback,
   resolveEditionLiveStatus,
 } from "../../../../lib/feed/edition";
@@ -19,6 +22,7 @@ const EditionPostRequestSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("refresh"),
     storageId: z.string().trim().max(120).optional(),
+    currentKeys: z.array(z.string().trim().max(64)).max(32).optional(),
   }),
   z.object({
     action: z.literal("feedback"),
@@ -73,7 +77,7 @@ export async function GET(request: NextRequest) {
 
   const edition = resolveEditionLiveStatus(stored, lib.posterEntries, activeRunKeys);
   return NextResponse.json(
-    { ok: true, edition },
+    { ok: true, edition, source: edition.source ?? "llm" },
     { headers: { "Cache-Control": "no-store" } },
   );
 }
@@ -121,10 +125,12 @@ export async function POST(request: NextRequest) {
 
   const storageId = parsed.data.storageId;
   const scope = await getActiveWorkspaceScope(storageId);
-  const [lib, activeRuns] = await Promise.all([
+  const [lib, activeRuns, rawPriorCached] = await Promise.all([
     getCinemaLibraryData(storageId),
     repo.listActiveWorkflowRuns(scope).catch(() => []),
+    repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY).catch(() => null),
   ]);
+  const priorCached = parseStoredCueEdition(rawPriorCached);
 
   const activeRunKeys = new Set<string>();
   for (const r of activeRuns) {
@@ -142,11 +148,19 @@ export async function POST(request: NextRequest) {
     libraryEntries: lib.posterEntries,
     notifications: lib.rawNotifications,
     forceRefresh: true,
+    currentKeys: parsed.data.currentKeys,
+  });
+
+  const exhausted = isEditionRefreshExhausted({
+    nextUnits: refreshed.units,
+    priorUnits: priorCached?.units,
+    currentKeys: parsed.data.currentKeys,
   });
 
   const edition = resolveEditionLiveStatus(refreshed, lib.posterEntries, activeRunKeys);
+  const source = edition.source ?? "llm";
   return NextResponse.json(
-    { ok: true, edition },
+    { ok: true, edition, exhausted, source },
     { headers: { "Cache-Control": "no-store" } },
   );
 }
