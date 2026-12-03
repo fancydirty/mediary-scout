@@ -24,6 +24,11 @@ import {
   inferMemoryPrefix,
   sanitizeMemoryKey,
 } from "./brain-files";
+import {
+  CUE_SEGMENT_BOUNDARY_SETTING_KEY,
+  parseCueSegmentBoundary,
+  resolveActiveSegmentThreadState,
+} from "./slash-commands";
 
 export const MUSE_RECENT_WINDOW_MESSAGES = 16;
 export const MUSE_MIN_RECENT_MESSAGES = 6;
@@ -355,6 +360,14 @@ function parseCompactionJson(raw: string): StructuredCompactionPayload | null {
   }
 }
 
+export interface ForceCompactCueThreadResult {
+  compacted: boolean;
+  foldedCount: number;
+  remainingCount: number;
+  thread: MuseThreadRecord | null;
+  message: string;
+}
+
 /**
  * Inspect the account's single Muse timeline using a monotonic DB cursor; when active
  * uncompacted context crosses token or message hysteresis thresholds, flush durable
@@ -370,7 +383,7 @@ export async function maybeCompactMuseThread(
     return existingFlight;
   }
 
-  const runPromise = runCompactMuseThreadInternal(input);
+  const runPromise = runCompactMuseThreadCore(input, { force: false }).then((res) => res.thread);
   inFlightByAccount.set(input.accountId, runPromise);
   try {
     return await runPromise;
@@ -381,72 +394,152 @@ export async function maybeCompactMuseThread(
   }
 }
 
-async function runCompactMuseThreadInternal(
+/**
+ * Explicit `/compact` command handler: compacts active-segment messages down to the most
+ * recent `MUSE_MIN_RECENT_MESSAGES` (= 6) messages aligned to a user turn boundary even
+ * when below automatic 24-message / 12k-token hysteresis thresholds, flushing durable
+ * preferences into `user_memories` first.
+ */
+export async function forceCompactCueThread(
   input: CompactMuseThreadInput,
-): Promise<MuseThreadRecord | null> {
+): Promise<ForceCompactCueThreadResult> {
+  while (inFlightByAccount.has(input.accountId)) {
+    await inFlightByAccount.get(input.accountId)?.catch(() => null);
+  }
+
+  const corePromise = runCompactMuseThreadCore(input, { force: true });
+  const threadPromise = corePromise.then((res) => res.thread);
+  inFlightByAccount.set(input.accountId, threadPromise);
+  try {
+    return await corePromise;
+  } finally {
+    if (inFlightByAccount.get(input.accountId) === threadPromise) {
+      inFlightByAccount.delete(input.accountId);
+    }
+  }
+}
+
+async function runCompactMuseThreadCore(
+  input: CompactMuseThreadInput,
+  options: { force: boolean },
+): Promise<ForceCompactCueThreadResult> {
   if (
     !input.repo.listMuseMessages ||
     !input.repo.getMuseThread ||
     !input.repo.compareAndUpsertMuseThread
   ) {
-    return null;
+    return {
+      compacted: false,
+      foldedCount: 0,
+      remainingCount: 0,
+      thread: null,
+      message: "当前新话题消息较少，无需浓缩。",
+    };
   }
 
-  const epochBefore = input.repo.getAccountSetting
-    ? await input.repo.getAccountSetting(input.accountId, "muse:thread_epoch")
-    : null;
-  const existing = await input.repo.getMuseThread(input.accountId);
+  const [epochBefore, segmentBoundaryRaw, existing] = await Promise.all([
+    input.repo.getAccountSetting
+      ? input.repo.getAccountSetting(input.accountId, "muse:thread_epoch")
+      : Promise.resolve(null),
+    input.repo.getAccountSetting
+      ? input.repo.getAccountSetting(input.accountId, CUE_SEGMENT_BOUNDARY_SETTING_KEY)
+      : Promise.resolve(null),
+    input.repo.getMuseThread(input.accountId),
+  ]);
 
-  // Monotonic cursor query: fetch ONLY messages strictly after the last compacted cursor.
-  // Eliminates the old `limit: 200` + `findIndex` cursor loss bug on lifelong threads.
+  const segmentBoundary = parseCueSegmentBoundary(segmentBoundaryRaw);
+  const { effectiveThreadState, effectiveAfter } = resolveActiveSegmentThreadState(
+    existing,
+    segmentBoundary,
+  );
+
+  // Monotonic cursor query: fetch ONLY messages strictly after the active segment / last compacted cursor.
+  // Eliminates the old `limit: 200` + `findIndex` cursor loss bug AND isolates `/new` rollovers.
   let uncompacted: MuseMessageRecord[];
-  if (existing?.compactedThroughCreatedAt && existing.compactedThroughId) {
+  if (effectiveAfter) {
     uncompacted = await input.repo.listMuseMessages(input.accountId, {
-      after: {
-        createdAt: existing.compactedThroughCreatedAt,
-        id: existing.compactedThroughId,
-      },
+      after: effectiveAfter,
       limit: 400,
     });
   } else {
     const recent = await input.repo.listMuseMessages(input.accountId, { limit: 400 });
-    if (existing?.compactedThroughId) {
-      const idx = recent.findIndex((m) => m.id === existing.compactedThroughId);
+    if (effectiveThreadState?.compactedThroughId) {
+      const idx = recent.findIndex((m) => m.id === effectiveThreadState.compactedThroughId);
       uncompacted = idx >= 0 ? recent.slice(idx + 1) : recent;
     } else {
       uncompacted = recent;
     }
   }
 
-  const estimatedActiveTokens = uncompacted.reduce((sum, m) => sum + estimateMuseMessageTokens(m), 0);
-  // Provider `latestPromptTokens` includes static system prompt + tool schemas (~3.5k tokens);
-  // subtract static overhead before calibrating against the conversation token budget so
-  // tool-heavy setups don't prematurely compact after only a few short turns.
-  const rawProviderTokens = input.latestPromptTokens ?? 0;
-  const calibratedConversationTokens =
-    rawProviderTokens > STATIC_PROMPT_OVERHEAD_TOKENS
-      ? rawProviderTokens - STATIC_PROMPT_OVERHEAD_TOKENS
-      : 0;
-  const effectiveTokens = Math.max(
-    estimatedActiveTokens,
-    calibratedConversationTokens,
-    existing?.lastPromptTokens ?? 0,
-  );
+  let cutoffIdx: number;
+  if (options.force) {
+    if (uncompacted.length <= MUSE_MIN_RECENT_MESSAGES) {
+      return {
+        compacted: false,
+        foldedCount: 0,
+        remainingCount: uncompacted.length,
+        thread: effectiveThreadState,
+        message: "当前新话题消息较少，无需浓缩。",
+      };
+    }
+    cutoffIdx = selectTurnAlignedCutoffIndex(uncompacted, {
+      minRecentMessages: MUSE_MIN_RECENT_MESSAGES,
+      maxRecentMessages: MUSE_MIN_RECENT_MESSAGES,
+      targetRecentTokens: 0,
+    });
+    if (cutoffIdx <= 0) {
+      return {
+        compacted: false,
+        foldedCount: 0,
+        remainingCount: uncompacted.length,
+        thread: effectiveThreadState,
+        message: "当前新话题消息较少，无需浓缩。",
+      };
+    }
+  } else {
+    const estimatedActiveTokens = uncompacted.reduce((sum, m) => sum + estimateMuseMessageTokens(m), 0);
+    // Provider `latestPromptTokens` includes static system prompt + tool schemas (~3.5k tokens);
+    // subtract static overhead before calibrating against the conversation token budget so
+    // tool-heavy setups don't prematurely compact after only a few short turns.
+    const rawProviderTokens = input.latestPromptTokens ?? 0;
+    const calibratedConversationTokens =
+      rawProviderTokens > STATIC_PROMPT_OVERHEAD_TOKENS
+        ? rawProviderTokens - STATIC_PROMPT_OVERHEAD_TOKENS
+        : 0;
+    const effectiveTokens = Math.max(
+      estimatedActiveTokens,
+      calibratedConversationTokens,
+      effectiveThreadState?.lastPromptTokens ?? 0,
+    );
 
-  const shouldCompactByTokens =
-    effectiveTokens >= MUSE_COMPACT_TRIGGER_TOKENS && uncompacted.length >= MUSE_MIN_RECENT_MESSAGES + MUSE_COMPACT_MIN_DELTA;
-  const shouldCompactByCount = uncompacted.length >= MUSE_COMPACT_TRIGGER_MESSAGES;
+    const shouldCompactByTokens =
+      effectiveTokens >= MUSE_COMPACT_TRIGGER_TOKENS &&
+      uncompacted.length >= MUSE_MIN_RECENT_MESSAGES + MUSE_COMPACT_MIN_DELTA;
+    const shouldCompactByCount = uncompacted.length >= MUSE_COMPACT_TRIGGER_MESSAGES;
 
-  if (!shouldCompactByTokens && !shouldCompactByCount) {
-    return existing;
-  }
+    if (!shouldCompactByTokens && !shouldCompactByCount) {
+      return {
+        compacted: false,
+        foldedCount: 0,
+        remainingCount: uncompacted.length,
+        thread: effectiveThreadState,
+        message: "当前新话题消息较少，无需浓缩。",
+      };
+    }
 
-  const targetRecentTokens = shouldCompactByTokens
-    ? Math.min(MUSE_RECENT_WINDOW_TOKENS, Math.max(800, Math.floor(estimatedActiveTokens * 0.45)))
-    : MUSE_RECENT_WINDOW_TOKENS;
-  const cutoffIdx = selectTurnAlignedCutoffIndex(uncompacted, { targetRecentTokens });
-  if (cutoffIdx < MUSE_COMPACT_MIN_DELTA) {
-    return existing;
+    const targetRecentTokens = shouldCompactByTokens
+      ? Math.min(MUSE_RECENT_WINDOW_TOKENS, Math.max(800, Math.floor(estimatedActiveTokens * 0.45)))
+      : MUSE_RECENT_WINDOW_TOKENS;
+    cutoffIdx = selectTurnAlignedCutoffIndex(uncompacted, { targetRecentTokens });
+    if (cutoffIdx < MUSE_COMPACT_MIN_DELTA) {
+      return {
+        compacted: false,
+        foldedCount: 0,
+        remainingCount: uncompacted.length,
+        thread: effectiveThreadState,
+        message: "当前新话题消息较少，无需浓缩。",
+      };
+    }
   }
 
   const delta = uncompacted.slice(0, cutoffIdx);
@@ -459,6 +552,7 @@ async function runCompactMuseThreadInternal(
     .join("\n");
 
   const nowIso = input.nowIso ?? new Date().toISOString();
+  const priorSummary = effectiveThreadState?.summary ?? "";
   let nextSummary = "";
 
   if (input.model && transcript) {
@@ -480,7 +574,7 @@ async function runCompactMuseThreadInternal(
           "   【早期对话要点】方便无缝衔接最新对话的关键锚点",
         ].join("\n"),
         prompt: [
-          existing?.summary ? `【已有滚动摘要】\n${existing.summary}` : "【已有滚动摘要】\n（无）",
+          priorSummary ? `【已有滚动摘要】\n${priorSummary}` : "【已有滚动摘要】\n（无）",
           `\n【新增早期对话（共 ${delta.length} 条）】\n${transcript.slice(0, 9000)}`,
         ].join("\n"),
       });
@@ -523,20 +617,27 @@ async function runCompactMuseThreadInternal(
 
   if (!nextSummary) {
     nextSummary = buildDeterministicRollingSummary({
-      priorSummary: existing?.summary ?? "",
+      priorSummary,
       olderMessages: delta,
     });
   }
 
-  // Abort compaction write if the user cleared the thread while summarization was running!
+  // Abort compaction write if the user cleared or rolled over the thread while summarization was running!
   if (input.repo.getAccountSetting) {
     const epochNow = await input.repo.getAccountSetting(input.accountId, "muse:thread_epoch");
     if (epochNow !== epochBefore) {
-      return null;
+      return {
+        compacted: false,
+        foldedCount: 0,
+        remainingCount: uncompacted.length,
+        thread: null,
+        message: "对话已切换新话题，已跳过旧轮次浓缩。",
+      };
     }
   }
 
   const lastFolded = delta[delta.length - 1]!;
+  const remainingCount = uncompacted.length - cutoffIdx;
   const remainingTokens = uncompacted
     .slice(cutoffIdx)
     .reduce((sum, m) => sum + estimateMuseMessageTokens(m), 0);
@@ -546,7 +647,7 @@ async function runCompactMuseThreadInternal(
     summary: nextSummary,
     compactedThroughId: lastFolded.id,
     compactedThroughCreatedAt: lastFolded.createdAt,
-    compactedCount: (existing?.compactedCount ?? 0) + delta.length,
+    compactedCount: (effectiveThreadState?.compactedCount ?? 0) + delta.length,
     lastPromptTokens: remainingTokens,
     updatedAt: nowIso,
   };
@@ -560,7 +661,14 @@ async function runCompactMuseThreadInternal(
     epochBefore,
   );
   if (!won) {
-    return (await input.repo.getMuseThread(input.accountId)) ?? null;
+    const current = (await input.repo.getMuseThread(input.accountId)) ?? null;
+    return {
+      compacted: false,
+      foldedCount: 0,
+      remainingCount,
+      thread: current,
+      message: "上下文刚已完成更新，无需重复浓缩。",
+    };
   }
 
   // Quiet-Moment Auto-Consolidation (bounded to at most once every 6 hours when >= 10 memories exist):
@@ -599,7 +707,13 @@ async function runCompactMuseThreadInternal(
     }
   }
 
-  return updated;
+  return {
+    compacted: true,
+    foldedCount: delta.length,
+    remainingCount,
+    thread: updated,
+    message: `已将 ${delta.length} 条对话浓缩进摘要（保留最近 ${remainingCount} 条消息）。`,
+  };
 }
 
 export {
@@ -607,5 +721,6 @@ export {
   MUSE_MIN_RECENT_MESSAGES as CUE_MIN_RECENT_MESSAGES,
   MUSE_COMPACT_TRIGGER_MESSAGES as CUE_COMPACT_TRIGGER_MESSAGES,
   maybeCompactMuseThread as maybeCompactCueThread,
+  forceCompactCueThread as forceCompactMuseThread,
   estimateMuseMessageTokens as estimateCueMessageTokens,
 };

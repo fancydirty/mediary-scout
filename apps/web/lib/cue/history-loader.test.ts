@@ -28,6 +28,7 @@ vi.mock("../workflow-runtime", async () => {
 });
 
 import { loadCueHistoryData } from "./history-loader";
+import { executeCueSegmentRollover } from "./slash-commands";
 
 describe("loadCueHistoryData attentionItems + skills SSR payload (§2.3, §2.6)", () => {
   beforeEach(() => {
@@ -166,5 +167,77 @@ describe("loadCueHistoryData attentionItems + skills SSR payload (§2.3, §2.6)"
         actionLabel: "去核查处理",
       },
     ]);
+  });
+
+  it("scopes initial history to active segment after /new rollover and expands archived segments inclusively via before cursor", async () => {
+    await repo.appendMuseMessage({
+      id: "arch_u1",
+      accountId: ACCOUNT_ID,
+      role: "user",
+      partsJson: JSON.stringify([{ type: "text", text: "第一段旧话题提问" }]),
+      channel: "web",
+      createdAt: "2026-12-03T08:00:00.000Z",
+    });
+    await repo.appendMuseMessage({
+      id: "arch_a1",
+      accountId: ACCOUNT_ID,
+      role: "assistant",
+      partsJson: JSON.stringify([{ type: "text", text: "第一段旧话题回答" }]),
+      channel: "web",
+      createdAt: "2026-12-03T08:00:10.000Z",
+    });
+
+    await executeCueSegmentRollover({
+      repo,
+      accountId: ACCOUNT_ID,
+      nowIso: "2026-12-03T09:00:00.000Z",
+    });
+
+    // 1. Immediately after /new (empty active segment): messages=[], hasArchivedSegments=true, hasMore=true
+    const emptyActive = await loadCueHistoryData();
+    expect(emptyActive.messages).toEqual([]);
+    expect(emptyActive.hasArchivedSegments).toBe(true);
+    expect(emptyActive.hasMore).toBe(true);
+    expect(emptyActive.nextBeforeCursor).not.toBeNull();
+    expect(emptyActive.segmentMarkers).toEqual([
+      {
+        afterMessageId: "arch_a1",
+        createdAt: "2026-12-03T08:00:10.000Z",
+        rolledAt: "2026-12-03T09:00:00.000Z",
+      },
+    ]);
+
+    // Expanding archived segment from empty active segment includes the boundary message `arch_a1` itself!
+    const expandedFromEmpty = await loadCueHistoryData({
+      before: emptyActive.nextBeforeCursor!,
+      limit: 40,
+    });
+    expect(expandedFromEmpty.messages.map((m) => m.id)).toEqual(["arch_u1", "arch_a1"]);
+    expect(expandedFromEmpty.hasMore).toBe(false);
+
+    // 2. Append a turn in the new segment and verify initial load returns ONLY the new segment
+    await repo.appendMuseMessage({
+      id: "fresh_u1",
+      accountId: ACCOUNT_ID,
+      role: "user",
+      partsJson: JSON.stringify([{ type: "text", text: "新话题第一句" }]),
+      channel: "telegram",
+      createdAt: "2026-12-03T09:05:00.000Z",
+    });
+
+    const withNewTurn = await loadCueHistoryData();
+    expect(withNewTurn.messages.map((m) => m.id)).toEqual(["fresh_u1"]);
+    expect(withNewTurn.hasArchivedSegments).toBe(true);
+    expect(withNewTurn.hasMore).toBe(true);
+    expect(withNewTurn.nextBeforeCursor).toEqual({
+      createdAt: "2026-12-03T09:05:00.000Z",
+      id: "fresh_u1",
+    });
+
+    const expandedBeforeFresh = await loadCueHistoryData({
+      before: withNewTurn.nextBeforeCursor!,
+      limit: 40,
+    });
+    expect(expandedBeforeFresh.messages.map((m) => m.id)).toEqual(["arch_u1", "arch_a1"]);
   });
 });

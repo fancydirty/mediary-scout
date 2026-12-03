@@ -57,7 +57,8 @@ vi.mock("./cue-companion-inspector", () => ({
   },
 }));
 
-import { CueChatClient, CueMessageBubble } from "./cue-chat-client";
+import { CueChatClient, CueMessageBubble, CueSlashCommandPalette } from "./cue-chat-client";
+import { filterCueSlashCommands } from "../../lib/cue/slash-commands";
 
 const noop = () => undefined;
 
@@ -269,5 +270,90 @@ describe("CueMessageBubble & CueChatClient", () => {
     expect(html).not.toContain("evil-external.png");
     expect(html).not.toContain("evil-data.png");
     expect(html).not.toContain("data:image/png");
+  });
+
+  it("renders floating '/' command palette (role=listbox, data-testid=cue-slash-palette) and archived segment dividers", () => {
+    const baseHistory: CueHistoryResponse = {
+      accountId: "acct_slash",
+      messages: [
+        {
+          id: "arch_a1",
+          role: "assistant",
+          parts: [{ type: "text", text: "上一轮归档的最后一条回复" }],
+          metadata: { createdAt: "2026-12-03T10:00:00.000Z", channel: "web" },
+        },
+        {
+          id: "fresh_u1",
+          role: "user",
+          parts: [{ type: "text", text: "新话题的第一条提问" }],
+          metadata: { createdAt: "2026-12-03T14:20:00.000Z", channel: "web" },
+        },
+      ],
+      hasMore: false,
+      nextBeforeCursor: null,
+      recaps: [],
+      memories: [],
+      brainDocs: [],
+      skills: [],
+      drives: [],
+      activeQueueCount: 0,
+      attentionItems: [],
+      modelLabel: "Gemini",
+      compactedCount: 0,
+      rollingSummary: null,
+      isDemo: false,
+      hasArchivedSegments: true,
+      segmentMarkers: [
+        {
+          afterMessageId: "arch_a1",
+          createdAt: "2026-12-03T10:00:00.000Z",
+          rolledAt: "2026-12-03T14:15:00.000Z",
+        },
+      ],
+    };
+
+    const htmlWithPalette = renderToStaticMarkup(
+      createElement(CueChatClient, {
+        initialHistory: baseHistory,
+        initialNowIso: "2026-12-03T15:00:00.000Z",
+        initialInput: "/ne",
+      }),
+    );
+
+    expect(htmlWithPalette).toContain('placeholder="发消息给影伴，输入 / 唤起快捷指令…"');
+    expect(htmlWithPalette).toContain('data-testid="cue-slash-palette"');
+    expect(htmlWithPalette).toContain('role="listbox"');
+    expect(htmlWithPalette).toContain('aria-selected="true"');
+    expect(htmlWithPalette).toContain("/new");
+    // Segment boundary divider rendered right after `arch_a1` (14:15 UTC -> 22:15 Shanghai)
+    expect(htmlWithPalette).toContain('data-testid="cue-segment-divider"');
+    expect(htmlWithPalette).toContain("新话题 · 22:15");
+
+    // Unexpanded archived segment state renders "查看上一轮对话记录" button
+    const unexpandedHtml = renderToStaticMarkup(
+      createElement(CueChatClient, {
+        initialHistory: {
+          ...baseHistory,
+          messages: [],
+          hasMore: true,
+          nextBeforeCursor: { createdAt: "2026-12-03T10:00:00.000Z", id: "arch_a1\uffff" },
+        },
+        initialNowIso: "2026-12-03T15:00:00.000Z",
+      }),
+    );
+    expect(unexpandedHtml).toContain('data-testid="cue-expand-archived-segment"');
+    expect(unexpandedHtml).toContain("查看上一轮对话记录");
+
+    // Standalone palette highlights active index accurately
+    const allCmds = filterCueSlashCommands("/");
+    const standalonePalette = renderToStaticMarkup(
+      createElement(CueSlashCommandPalette, {
+        commands: allCmds,
+        activeIndex: 2,
+        onHoverIndex: noop,
+        onSelectCommand: noop,
+      }),
+    );
+    expect(standalonePalette).toContain('id="cue-slash-opt-memory"');
   });
 });

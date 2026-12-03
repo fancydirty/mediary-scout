@@ -20,6 +20,7 @@ import {
   createAgentModel,
   isMeaningfulResumePosition,
   isMovieUnreleased,
+  llmConfigError,
   type ChannelConfirmCallbackInput,
   type ChannelConfirmCallbackResult,
   type ChannelMediaChoice,
@@ -51,10 +52,22 @@ import {
   stagePendingConfirmation,
 } from "./channel-store";
 import { loadCueBrainDocs } from "./brain-files";
-import { extractPlainTextFromPartsJson, maybeCompactCueThread } from "./compaction";
+import {
+  extractPlainTextFromPartsJson,
+  forceCompactCueThread,
+  maybeCompactCueThread,
+} from "./compaction";
 import { loadCueSkills } from "./cue-skills";
 import { executeCueAction } from "./execute-action";
 import { buildCueSystemPrompt, createCueTools, loadCueAcquisitionPrefs } from "./cue-tools";
+import { resolveCueModelLabel } from "./history-loader";
+import {
+  executeCueSlashCommand,
+  listActiveWindowMuseMessages,
+  parseCueSlashCommand,
+  readCueSegmentBoundary,
+  resolveActiveSegmentThreadState,
+} from "./slash-commands";
 
 /** Default wall-clock cap for a single external channel turn (prevents stuck turns from blocking shutdown/unbind). */
 export const CHANNEL_TURN_TIMEOUT_MS = 90_000;
@@ -332,9 +345,28 @@ async function loadLibraryForAccount(
 }
 
 const inFlightChannelMessages = new Set<string>();
+const completedSlashChannelTurns = new Map<string, number>();
 /** Short 60s memory of confirmIds consumed by this process to distinguish genuine rapid double-taps
  *  from 15-minute-expired confirmations (expired buttons MUST still send a user-visible reply!). */
 const recentlyConsumedConfirmations = new Map<string, number>();
+
+function markSlashTurnCompletedRecently(key: string): void {
+  const now = Date.now();
+  for (const [k, exp] of completedSlashChannelTurns) {
+    if (exp <= now) completedSlashChannelTurns.delete(k);
+  }
+  completedSlashChannelTurns.set(key, now + 60_000);
+}
+
+function wasSlashTurnCompletedRecently(key: string): boolean {
+  const exp = completedSlashChannelTurns.get(key);
+  if (!exp) return false;
+  if (exp <= Date.now()) {
+    completedSlashChannelTurns.delete(key);
+    return false;
+  }
+  return true;
+}
 
 function markConfirmConsumedRecently(key: string): void {
   const now = Date.now();
@@ -468,7 +500,7 @@ export async function runCueChannelTurn(opts: RunCueChannelTurnOptions): Promise
   const legacyReplyMessageId = legacyUserMessageId ? `${legacyUserMessageId}_reply` : null;
   const inFlightKey = `${accountId}:${userMessageId}`;
 
-  if (inFlightChannelMessages.has(inFlightKey)) {
+  if (inFlightChannelMessages.has(inFlightKey) || wasSlashTurnCompletedRecently(inFlightKey)) {
     return { text: "", deduplicated: true };
   }
 
@@ -553,13 +585,100 @@ async function executeCueChannelTurnInner(params: {
 
   throwIfAborted(turnSignal);
 
+  let effectiveCleanText = cleanText;
+  let effectiveUserMessageId = userMessageId;
+  let effectiveReplyMessageId = replyMessageId;
+  let effectiveAlreadyHasUserMessage = alreadyHasUserMessage;
+
+  // Shortcut 0: Unified "/" Slash Commands (WeChat iLink & Telegram Bot parity — NEVER leaked to LLM!)
+  const parsedSlash = !input.selectedChoice ? parseCueSlashCommand(cleanText) : null;
+  if (parsedSlash) {
+    const [cmdSkills, cmdBrainDocs, cmdModelLabel] = await Promise.all([
+      parsedSlash.kind === "known" && parsedSlash.command === "skills"
+        ? loadCueSkills(repo, accountId)
+        : Promise.resolve(undefined),
+      parsedSlash.kind === "known" && parsedSlash.command === "memory"
+        ? loadCueBrainDocs(repo, accountId)
+        : Promise.resolve(undefined),
+      parsedSlash.kind === "known" && parsedSlash.command === "status"
+        ? resolveCueModelLabel(accountId, false)
+        : Promise.resolve(undefined),
+    ]);
+
+    const slashRes = await executeCueSlashCommand({
+      parsed: parsedSlash,
+      accountId,
+      repo,
+      storageId: activeStorageId ?? null,
+      modelLabel: cmdModelLabel,
+      channel: input.channel,
+      externalUserId: input.externalUserId,
+      skills: cmdSkills,
+      brainDocs: cmdBrainDocs,
+      onCancelBackgroundWork: async () => {
+        cancelBackgroundReviewForLiveTurn(accountId);
+        await clearPendingConfirmationsForUser({
+          repo,
+          accountId,
+          channel: input.channel,
+          externalUserId: input.externalUserId,
+        });
+      },
+      forceCompact:
+        parsedSlash.kind === "known" && parsedSlash.command === "compact"
+          ? async () => {
+              let compactModel: LanguageModel | null = opts.model ?? null;
+              if (!compactModel) {
+                const settings = getAccountScopedSettings(accountId);
+                const llmCfg = await resolveAgentModelConfig(settings);
+                if (!llmConfigError(llmCfg)) {
+                  compactModel = createAgentModel({
+                    ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
+                    ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
+                    ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
+                    ssrfPolicy: {
+                      blockPrivateAndLoopback: false,
+                      requireHttps: false,
+                    },
+                  });
+                }
+              }
+              return forceCompactCueThread({ repo, accountId, model: compactModel });
+            }
+          : undefined,
+    });
+
+    if (slashRes.kind === "reply") {
+      markSlashTurnCompletedRecently(`${accountId}:${userMessageId}`);
+      return { text: slashRes.text };
+    }
+
+    if (slashRes.kind === "new_with_prompt") {
+      effectiveCleanText = slashRes.initialPrompt;
+    } else if (slashRes.kind === "retry") {
+      if (!slashRes.hasMissingAssistantReply || !slashRes.lastUserMessage) {
+        markSlashTurnCompletedRecently(`${accountId}:${userMessageId}`);
+        return { text: slashRes.text };
+      }
+      const recovered = extractPlainTextFromPartsJson(slashRes.lastUserMessage.partsJson).trim();
+      if (!recovered) {
+        markSlashTurnCompletedRecently(`${accountId}:${userMessageId}`);
+        return { text: "上一轮未完成的消息没有可重试的文本内容，请直接重新发送。" };
+      }
+      effectiveCleanText = recovered;
+      effectiveUserMessageId = slashRes.lastUserMessage.id;
+      effectiveReplyMessageId = `${slashRes.lastUserMessage.id}_reply`;
+      effectiveAlreadyHasUserMessage = true;
+    }
+  }
+
   const nowIso = new Date().toISOString();
-  if (repo.appendMuseMessage && !alreadyHasUserMessage) {
+  if (repo.appendMuseMessage && !effectiveAlreadyHasUserMessage) {
     await repo.appendMuseMessage({
-      id: userMessageId,
+      id: effectiveUserMessageId,
       accountId,
       role: "user",
-      partsJson: JSON.stringify([{ type: "text", text: cleanText }]),
+      partsJson: JSON.stringify([{ type: "text", text: effectiveCleanText }]),
       channel: input.channel,
       createdAt: nowIso,
     });
@@ -575,7 +694,7 @@ async function executeCueChannelTurnInner(params: {
       parts.push(...extraParts);
     }
     await repo.appendMuseMessage({
-      id: replyMessageId,
+      id: effectiveReplyMessageId,
       accountId,
       role: "assistant",
       partsJson: JSON.stringify(parts),
@@ -585,7 +704,7 @@ async function executeCueChannelTurnInner(params: {
   };
 
   // Shortcut 1: Explicit approval or cancellation of a pending confirmation (critical for WeChat text UX)
-  if (APPROVE_RE.test(cleanText) || CANCEL_RE.test(cleanText)) {
+  if (APPROVE_RE.test(effectiveCleanText) || CANCEL_RE.test(effectiveCleanText)) {
     const pending = await consumeLatestPendingConfirmationForUser({
       repo,
       accountId,
@@ -593,7 +712,7 @@ async function executeCueChannelTurnInner(params: {
       externalUserId: input.externalUserId,
     });
     if (pending) {
-      if (CANCEL_RE.test(cleanText)) {
+      if (CANCEL_RE.test(effectiveCleanText)) {
         markConfirmConsumedRecently(`${accountId}:${pending.confirmId}`);
         const msg = `好的，已取消对《${pending.input.title}》的操作。`;
         await persistAssistantTurn(msg);
@@ -635,7 +754,7 @@ async function executeCueChannelTurnInner(params: {
 
   // Shortcut 2: Structured quick-pick callback (`selectedChoice`) or numeric reply ("1".."4")
   // resolved deterministically against recently presented choices.
-  let effectiveUserPrompt = cleanText;
+  let effectiveUserPrompt = effectiveCleanText;
   if (input.selectedChoice) {
     const recentChoices = await getRecentChoicesForUser({
       repo,
@@ -665,7 +784,7 @@ async function executeCueChannelTurnInner(params: {
       })。请根据状态告诉我怎么播放，或直接发起入库确认。`;
     }
   } else {
-    const numMatch = CHOICE_NUM_RE.exec(cleanText);
+    const numMatch = CHOICE_NUM_RE.exec(effectiveCleanText);
     if (numMatch) {
       const recentChoices = await getRecentChoicesForUser({
         repo,
@@ -686,35 +805,33 @@ async function executeCueChannelTurnInner(params: {
 
   // Load Cue context: memories, operational lessons, cognitive brain docs, umbrella skills, rolling summary, active prefs, and uncompacted working context
   const settings = getAccountScopedSettings(accountId);
-  const [memories, operationalLessons, brainDocs, skills, threadState, acquisitionPrefs] = await Promise.all([
-    repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
-    repo.listAgentMemories
-      ? repo.listAgentMemories({ accountId, scope: "global" }).catch(() => [])
-      : Promise.resolve([]),
-    loadCueBrainDocs(repo, accountId),
-    loadCueSkills(repo, accountId),
-    repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
-    loadCueAcquisitionPrefs(settings),
-  ]);
+  const [memories, operationalLessons, brainDocs, skills, rawThreadState, segmentBoundary, acquisitionPrefs] =
+    await Promise.all([
+      repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
+      repo.listAgentMemories
+        ? repo.listAgentMemories({ accountId, scope: "global" }).catch(() => [])
+        : Promise.resolve([]),
+      loadCueBrainDocs(repo, accountId),
+      loadCueSkills(repo, accountId),
+      repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
+      readCueSegmentBoundary(repo, accountId),
+      loadCueAcquisitionPrefs(settings),
+    ]);
+  const { effectiveThreadState: threadState, effectiveAfter } = resolveActiveSegmentThreadState(
+    rawThreadState,
+    segmentBoundary,
+  );
 
   let recentRows: MuseMessageRecord[] = [];
   if (repo.listMuseMessages) {
-    if (threadState?.compactedThroughCreatedAt && threadState?.compactedThroughId) {
-      const afterRows = await repo.listMuseMessages(accountId, {
-        after: {
-          createdAt: threadState.compactedThroughCreatedAt,
-          id: threadState.compactedThroughId,
-        },
-        limit: 64,
-      });
-      recentRows = afterRows.length >= 64 ? await repo.listMuseMessages(accountId, { limit: 40 }) : afterRows;
-    } else {
-      recentRows = await repo.listMuseMessages(accountId, { limit: 40 });
-    }
+    recentRows = await listActiveWindowMuseMessages(repo, accountId, {
+      after: effectiveAfter,
+      maxMessages: 40,
+    });
   }
 
   // Keep up to 32 uncompacted messages (> 24 compaction trigger) so turns 17..23 are never lost before compaction fires.
-  const windowRows = recentRows.filter((m) => m.id !== userMessageId).slice(-32);
+  const windowRows = recentRows.filter((m) => m.id !== effectiveUserMessageId).slice(-32);
   const historyMessages = buildRecentConversationMessages(windowRows);
   historyMessages.push({ role: "user", content: effectiveUserPrompt });
 
@@ -744,7 +861,7 @@ async function executeCueChannelTurnInner(params: {
     scope,
     storageId: activeStorageId,
     llmCfg: { baseURL: llmCfg.baseURL, apiKey: llmCfg.apiKey },
-    excludeMessageIds: [...windowRows.map((m) => m.id), userMessageId],
+    excludeMessageIds: [...windowRows.map((m) => m.id), effectiveUserMessageId],
     onInterceptMutatingAction: async (actionInput) => {
       const payload = await stagePendingConfirmation({
         repo,

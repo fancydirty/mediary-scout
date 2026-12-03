@@ -747,4 +747,158 @@ describe("Headless Muse channel turns (WeChat / Telegram parity & safety)", () =
       setLlmEndpointTestHooksForTests(null);
     }
   });
+
+  it("executes WeChat & Telegram /status, /new, /new <prompt>, /retry, and unknown /foo with 0 unnecessary LLM calls and scopes subsequent turns to the new segment", async () => {
+    let llmCallCount = 0;
+    let capturedPromptJson = "";
+    const trackingModel = new MockLanguageModelV3({
+      doGenerate: async (params) => {
+        llmCallCount += 1;
+        capturedPromptJson = JSON.stringify(params.prompt);
+        return {
+          content: [{ type: "text", text: `第 ${llmCallCount} 次模型回复` }],
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: {
+            inputTokens: { total: 100, noCache: 100, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 20, text: 20, reasoning: 0 },
+          },
+          warnings: [],
+        };
+      },
+    });
+
+    await repo.upsertConnectedStorage({
+      id: "cs_wx_1",
+      accountId: ACCOUNT_ID,
+      provider: "pan115",
+      providerUid: "u115",
+      label: "115 主力盘",
+      payload: {},
+      createdAt: "2026-12-03T10:00:00.000Z",
+    });
+
+    // 1. Normal turn in Segment 1
+    const seg1Turn = await runMuseChannelTurn({
+      accountId: ACCOUNT_ID,
+      repo,
+      model: trackingModel,
+      input: {
+        channel: "wechat",
+        externalUserId: "wx_u1",
+        externalMessageId: "wx_seg1_1",
+        text: "我想找老版攻壳机动队",
+      },
+    });
+    expect(seg1Turn.text).toContain("第 1 次模型回复");
+    expect(llmCallCount).toBe(1);
+
+    // 2. `/status` on Telegram -> 0 LLM calls, deterministic snapshot, NOT persisted to muse_messages
+    const statusReply = await runMuseChannelTurn({
+      accountId: ACCOUNT_ID,
+      repo,
+      model: trackingModel,
+      input: {
+        channel: "telegram",
+        externalUserId: "tg_u1",
+        externalMessageId: "tg_status_1",
+        text: "/status",
+      },
+    });
+    expect(llmCallCount).toBe(1);
+    expect(statusReply.text).toContain("115 主力盘（正常）");
+    expect(statusReply.text).toContain("当前话题 2 条消息");
+
+    // Unknown `/foo` -> 0 LLM calls, polite hint
+    const unknownReply = await runMuseChannelTurn({
+      accountId: ACCOUNT_ID,
+      repo,
+      model: trackingModel,
+      input: {
+        channel: "wechat",
+        externalUserId: "wx_u1",
+        externalMessageId: "wx_unknown_1",
+        text: "/foo",
+      },
+    });
+    expect(llmCallCount).toBe(1);
+    expect(unknownReply.text).toContain("/new");
+    expect(unknownReply.text).toContain("/status");
+
+    // 3. Bare `/new` on WeChat -> 0 LLM calls, rolls segment non-destructively
+    const newReply = await runMuseChannelTurn({
+      accountId: ACCOUNT_ID,
+      repo,
+      model: trackingModel,
+      input: {
+        channel: "wechat",
+        externalUserId: "wx_u1",
+        externalMessageId: "wx_new_1",
+        text: "/new",
+      },
+    });
+    expect(llmCallCount).toBe(1);
+    expect(newReply.text).toContain("新一段话题");
+
+    // Archived Segment 1 messages remain searchable via repo.searchMuseMessages!
+    const archivedHits = await repo.searchMuseMessages(ACCOUNT_ID, "攻壳机动队");
+    expect(archivedHits.length).toBe(1);
+
+    // 4. Subsequent turn in Segment 2 MUST NOT include Segment 1 ("攻壳机动队") or "/status" / "/new" in LLM prompt!
+    const seg2Turn = await runMuseChannelTurn({
+      accountId: ACCOUNT_ID,
+      repo,
+      model: trackingModel,
+      input: {
+        channel: "telegram",
+        externalUserId: "tg_u1",
+        externalMessageId: "tg_seg2_1",
+        text: "今晚换个口味看合家欢动画",
+      },
+    });
+    expect(llmCallCount).toBe(2);
+    expect(seg2Turn.text).toContain("第 2 次模型回复");
+    expect(capturedPromptJson).toContain("今晚换个口味看合家欢动画");
+    expect(capturedPromptJson).not.toContain("攻壳机动队");
+    expect(capturedPromptJson).not.toContain("/new");
+    expect(capturedPromptJson).not.toContain("/status");
+
+    // 5. `/retry` when last turn already succeeded -> 0 LLM calls
+    const retryAlreadyDone = await runMuseChannelTurn({
+      accountId: ACCOUNT_ID,
+      repo,
+      model: trackingModel,
+      input: {
+        channel: "telegram",
+        externalUserId: "tg_u1",
+        externalMessageId: "tg_retry_noop",
+        text: "/retry",
+      },
+    });
+    expect(llmCallCount).toBe(2);
+    expect(retryAlreadyDone.text).toContain("已正常回复完毕");
+
+    // 6. Seed an unanswered user message in Segment 2 -> `/retry` re-runs it!
+    await repo.appendMuseMessage({
+      id: "ch_telegram_orphan_u1",
+      accountId: ACCOUNT_ID,
+      role: "user",
+      partsJson: JSON.stringify([{ type: "text", text: "帮我查一下寻梦环游记" }]),
+      channel: "telegram",
+      createdAt: new Date(Date.now() + 5_000).toISOString(),
+    });
+    const retryRecovered = await runMuseChannelTurn({
+      accountId: ACCOUNT_ID,
+      repo,
+      model: trackingModel,
+      input: {
+        channel: "telegram",
+        externalUserId: "tg_u1",
+        externalMessageId: "tg_retry_run",
+        text: "/retry",
+      },
+    });
+    expect(llmCallCount).toBe(3);
+    expect(retryRecovered.text).toContain("第 3 次模型回复");
+    expect(capturedPromptJson).toContain("帮我查一下寻梦环游记");
+  });
 });

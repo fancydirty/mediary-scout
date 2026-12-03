@@ -23,6 +23,15 @@ import {
 import { loadCueBrainDocs, type CueBrainDocRecord } from "./brain-files";
 import { loadCueSkills } from "./cue-skills";
 import type { CueSkillRecord, CueUIMessage } from "./cue-tools";
+import {
+  buildInclusiveBeforeCursor,
+  compareCueMessageCursors,
+  readCueSegmentBoundary,
+  readCueSegmentMarkers,
+  resolveActiveSegmentThreadState,
+  type CueSegmentBoundary,
+  type CueSegmentMarker,
+} from "./slash-commands";
 
 export interface CueRecapItem {
   id: string;
@@ -75,6 +84,9 @@ export interface CueHistoryPayload {
   compactedCount: number;
   rollingSummary: string | null;
   isDemo: boolean;
+  segmentBoundary?: CueSegmentBoundary | null | undefined;
+  segmentMarkers?: CueSegmentMarker[] | undefined;
+  hasArchivedSegments?: boolean | undefined;
 }
 export type MuseHistoryPayload = CueHistoryPayload;
 
@@ -120,6 +132,20 @@ async function lookupWorkflowRunSnapshot(
   return null;
 }
 
+export async function resolveCueModelLabel(accountId: string, demo = isDemoMode()): Promise<string> {
+  if (demo) return "演示模式";
+  if (!accountId || accountId === "acct_unauthenticated") return "未配置模型";
+  const settings = getAccountScopedSettings(accountId);
+  const resolved = await resolveAgentModelConfig(settings);
+  if (resolved.source === "free-preset" || isFreeLlmPreset(resolved)) {
+    return `内置免费体验（${FREE_LLM_PRESET.modelId.split("/").pop() ?? "免费模型"}）`;
+  }
+  if (resolved.modelId) {
+    return resolved.modelId;
+  }
+  return "未配置模型";
+}
+
 export async function loadCueHistoryData(options?: {
   storageId?: string | undefined;
   before?: { createdAt: string; id: string } | undefined;
@@ -132,22 +158,36 @@ export async function loadCueHistoryData(options?: {
   const limit = Math.min(100, Math.max(10, options?.limit ?? 50));
 
   const authed = Boolean(accountId && accountId !== "acct_unauthenticated");
-  const rawRecords =
-    authed && repo.listMuseMessages
-      ? await repo.listMuseMessages(accountId, {
-          limit: limit + 1,
-          ...(options?.before ? { before: options.before } : {}),
-        })
-      : [];
+  const [segmentBoundary, segmentMarkers] = authed
+    ? await Promise.all([
+        readCueSegmentBoundary(repo, accountId),
+        readCueSegmentMarkers(repo, accountId),
+      ])
+    : [null, []];
 
-  const hasMore = rawRecords.length > limit;
-  const pageRecords = hasMore ? rawRecords.slice(rawRecords.length - limit) : rawRecords;
-  const messages = pageRecords.map(recordToCueUIMessage);
-  const oldest = pageRecords[0];
-  const nextBeforeCursor = hasMore && oldest ? { createdAt: oldest.createdAt, id: oldest.id } : null;
-
-  // If paginating older history only, return lightweight payload
+  // If paginating older history (including expanding archived segments), return lightweight payload
   if (options?.before) {
+    let rawRecords =
+      authed && repo.listMuseMessages
+        ? await repo.listMuseMessages(accountId, {
+            limit: limit + 1,
+            before: options.before,
+          })
+        : [];
+    if (
+      segmentBoundary &&
+      options.before.createdAt === segmentBoundary.createdAt &&
+      options.before.id === `${segmentBoundary.id}\uffff`
+    ) {
+      rawRecords = rawRecords.filter((m) => compareCueMessageCursors(m, segmentBoundary) <= 0);
+    }
+    const hasMore = rawRecords.length > limit;
+    const pageRecords = hasMore ? rawRecords.slice(rawRecords.length - limit) : rawRecords;
+    const messages = pageRecords.map(recordToCueUIMessage);
+    const oldest = pageRecords[0];
+    const nextBeforeCursor =
+      hasMore && oldest ? { createdAt: oldest.createdAt, id: oldest.id } : null;
+
     return {
       accountId,
       messages,
@@ -164,8 +204,71 @@ export async function loadCueHistoryData(options?: {
       compactedCount: 0,
       rollingSummary: null,
       isDemo: demo,
+      segmentBoundary,
+      segmentMarkers,
+      hasArchivedSegments: Boolean(segmentBoundary),
     };
   }
+
+  let hasMore = false;
+  let hasArchivedSegments = false;
+  let pageRecords: MuseMessageRecord[] = [];
+  let nextBeforeCursor: { createdAt: string; id: string } | null = null;
+
+  if (authed && repo.listMuseMessages) {
+    if (segmentBoundary) {
+      const [afterAll, archivedProbe] = await Promise.all([
+        repo.listMuseMessages(accountId, {
+          after: { createdAt: segmentBoundary.createdAt, id: segmentBoundary.id },
+          limit: 500,
+        }),
+        repo.listMuseMessages(accountId, {
+          before: buildInclusiveBeforeCursor(segmentBoundary),
+          limit: 4,
+        }),
+      ]);
+      hasArchivedSegments = archivedProbe.some(
+        (m) => compareCueMessageCursors(m, segmentBoundary) <= 0,
+      );
+
+      if (afterAll.length === 500) {
+        const tail = await repo.listMuseMessages(accountId, { limit: limit + 1 });
+        const activeTail = tail.filter((m) => compareCueMessageCursors(m, segmentBoundary) > 0);
+        hasMore = activeTail.length > limit || hasArchivedSegments;
+        pageRecords =
+          activeTail.length > limit ? activeTail.slice(activeTail.length - limit) : activeTail;
+        const oldest = pageRecords[0];
+        nextBeforeCursor = hasMore
+          ? oldest
+            ? { createdAt: oldest.createdAt, id: oldest.id }
+            : buildInclusiveBeforeCursor(segmentBoundary)
+          : null;
+      } else if (afterAll.length > limit) {
+        hasMore = true;
+        pageRecords = afterAll.slice(afterAll.length - limit);
+        const oldest = pageRecords[0]!;
+        nextBeforeCursor = { createdAt: oldest.createdAt, id: oldest.id };
+      } else {
+        pageRecords = afterAll;
+        hasMore = hasArchivedSegments;
+        const oldest = pageRecords[0];
+        nextBeforeCursor = hasArchivedSegments
+          ? oldest
+            ? { createdAt: oldest.createdAt, id: oldest.id }
+            : buildInclusiveBeforeCursor(segmentBoundary)
+          : null;
+      }
+    } else {
+      const rawRecords = await repo.listMuseMessages(accountId, { limit: limit + 1 });
+      hasMore = rawRecords.length > limit;
+      pageRecords = hasMore ? rawRecords.slice(rawRecords.length - limit) : rawRecords;
+      const oldest = pageRecords[0];
+      nextBeforeCursor =
+        hasMore && oldest ? { createdAt: oldest.createdAt, id: oldest.id } : null;
+    }
+  }
+
+  const messages = pageRecords.map(recordToCueUIMessage);
 
   const scope = authed ? await getActiveWorkspaceScope(options?.storageId) : { accountId, connectedStorageId: null };
 
@@ -289,18 +392,8 @@ export async function loadCueHistoryData(options?: {
     });
   }
 
-  let modelLabel = "演示模式";
-  if (!demo && authed) {
-    const settings = getAccountScopedSettings(accountId);
-    const resolved = await resolveAgentModelConfig(settings);
-    if (resolved.source === "free-preset" || isFreeLlmPreset(resolved)) {
-      modelLabel = `内置免费体验（${FREE_LLM_PRESET.modelId.split("/").pop() ?? "免费模型"}）`;
-    } else if (resolved.modelId) {
-      modelLabel = resolved.modelId;
-    } else {
-      modelLabel = "未配置模型";
-    }
-  }
+  const modelLabel = await resolveCueModelLabel(accountId, demo);
+  const { effectiveThreadState } = resolveActiveSegmentThreadState(thread, segmentBoundary);
 
   return {
     accountId,
@@ -315,9 +408,14 @@ export async function loadCueHistoryData(options?: {
     activeQueueCount: activeRuns.length,
     attentionItems,
     modelLabel,
-    compactedCount: thread?.compactedCount ?? 0,
-    rollingSummary: thread?.summary?.trim() ? thread.summary.trim() : null,
+    compactedCount: effectiveThreadState?.compactedCount ?? 0,
+    rollingSummary: effectiveThreadState?.summary?.trim()
+      ? effectiveThreadState.summary.trim()
+      : null,
     isDemo: demo,
+    segmentBoundary,
+    segmentMarkers,
+    hasArchivedSegments,
   };
 }
 export { loadCueHistoryData as loadMuseHistoryData };

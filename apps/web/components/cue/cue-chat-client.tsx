@@ -35,11 +35,13 @@ import {
   Square,
   Trash2,
   Undo2,
+  X,
   XCircle,
 } from "lucide-react";
 import type { UserMemoryRecord } from "@media-track/workflow";
 import type {
   CueAttentionItem,
+  CueHistoryActionResponse,
   CueHistoryResponse,
   CueRecapItem,
 } from "../../app/api/cue/history/route";
@@ -62,6 +64,19 @@ import {
 import { isDemoModeClient } from "../../lib/demo-mode";
 import { CUE_ATTACHMENT_URL_RE } from "../../lib/cue/attachments-shared";
 import { mergeCueHistoryMessages } from "../../lib/cue/live-history-merge";
+import {
+  compareCueMessageCursors,
+  filterCueSlashCommands,
+  formatCueHelpDigest,
+  formatCueMemoriesDigest,
+  formatCueSkillsDigest,
+  formatCueStatusDigest,
+  formatUnknownCueSlashCommandHint,
+  parseCueSlashCommand,
+  type CueSegmentMarker,
+  type CueSlashCommandName,
+  type CueSlashCommandSpec,
+} from "../../lib/cue/slash-commands";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
@@ -158,6 +173,26 @@ function calendarDayBucket(iso?: string): string {
   return `${msg.year}-${msg.month}-${msg.day}`;
 }
 
+function formatSegmentRolloverLabel(rolledAtIso: string | undefined, referenceNowMs: number): string {
+  if (!rolledAtIso) return "新话题";
+  const parsedMs = Date.parse(rolledAtIso);
+  if (!Number.isFinite(parsedMs)) return "新话题";
+  const msg = toShanghaiParts(parsedMs);
+  const ref = toShanghaiParts(referenceNowMs);
+  const diffDays = Math.round((ref.dayStartMs - msg.dayStartMs) / 86_400_000);
+  const hh = String(msg.hours).padStart(2, "0");
+  const mm = String(msg.minutes).padStart(2, "0");
+  if (diffDays <= 0) return `新话题 · ${hh}:${mm}`;
+  if (diffDays === 1) return `新话题 · 昨天 ${hh}:${mm}`;
+  return `新话题 · ${msg.month}月${msg.day}日 ${hh}:${mm}`;
+}
+
+interface LocalSlashNotice {
+  id: string;
+  title: string;
+  text: string;
+}
+
 function summarizeToolResult(name: string, output: unknown): string | null {
   if (!output || typeof output !== "object") return null;
   const out = output as Record<string, unknown>;
@@ -217,10 +252,12 @@ export function CueChatClient({
   storageId,
   initialHistory,
   initialNowIso,
+  initialInput = "",
 }: {
   storageId?: string | undefined;
   initialHistory: CueHistoryResponse;
   initialNowIso?: string | undefined;
+  initialInput?: string | undefined;
 }) {
   const referenceNowMs = useMemo(() => {
     const parsed = initialNowIso ? Date.parse(initialNowIso) : Number.NaN;
@@ -229,7 +266,7 @@ export function CueChatClient({
   const searchParams = useSearchParams();
   const { openMediaSheet, refreshActivity, showToast } = useCinemaOverlay();
   const isDemo = initialHistory.isDemo || isDemoModeClient();
-  const [input, setInput] = useState("");
+  const [input, setInput] = useState(initialInput);
   const [recaps, setRecaps] = useState<CueRecapItem[]>(initialHistory.recaps);
   const [memories, setMemories] = useState<UserMemoryRecord[]>(initialHistory.memories);
   const [brainDocs, setBrainDocs] = useState<CueBrainDocRecord[]>(initialHistory.brainDocs ?? []);
@@ -247,8 +284,22 @@ export function CueChatClient({
   const [rollingSummary, setRollingSummary] = useState<string | null>(initialHistory.rollingSummary);
   const [hasMore, setHasMore] = useState(initialHistory.hasMore);
   const [nextBeforeCursor, setNextBeforeCursor] = useState(initialHistory.nextBeforeCursor);
+  const [segmentMarkers, setSegmentMarkers] = useState<CueSegmentMarker[]>(
+    initialHistory.segmentMarkers ?? [],
+  );
+  const [hasArchivedSegments, setHasArchivedSegments] = useState<boolean>(
+    Boolean(initialHistory.hasArchivedSegments),
+  );
+  const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
+  const [slashDismissedInput, setSlashDismissedInput] = useState<string | null>(null);
+  const [slashBusy, setSlashBusy] = useState(false);
+  const [localNotices, setLocalNotices] = useState<LocalSlashNotice[]>([]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [unseenCount, setUnseenCount] = useState(0);
+
+  const lastSegmentBoundaryIdRef = useRef<string | null>(
+    initialHistory.segmentBoundary?.id ?? null,
+  );
 
   const autoAskedRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -455,10 +506,24 @@ export function CueChatClient({
       .then((res) => (res.ok ? res.json() : null))
       .then((data: CueHistoryResponse | null) => {
         if (!data || statusRef.current !== "ready") return;
-        if (Array.isArray(data.messages)) {
+        const incomingBoundaryId = data.segmentBoundary?.id ?? null;
+        const rolledExternally = incomingBoundaryId !== lastSegmentBoundaryIdRef.current;
+        if (rolledExternally) {
+          lastSegmentBoundaryIdRef.current = incomingBoundaryId;
+          setLocalNotices([]);
+          setHasArchivedSegments(Boolean(data.hasArchivedSegments));
+          setHasMore(Boolean(data.hasMore));
+          setNextBeforeCursor(data.nextBeforeCursor ?? null);
+          if (Array.isArray(data.messages)) {
+            setMessagesRef.current?.(() => data.messages);
+          }
+        } else if (Array.isArray(data.messages)) {
           setMessagesRef.current?.((previous) =>
             statusRef.current === "ready" ? mergeCueHistoryMessages(previous, data.messages) : previous,
           );
+        }
+        if (Array.isArray(data.segmentMarkers)) {
+          setIfStructurallyChanged(setSegmentMarkers, data.segmentMarkers);
         }
         if (Array.isArray(data.memories)) setIfStructurallyChanged(setMemories, data.memories);
         if (Array.isArray(data.brainDocs)) setIfStructurallyChanged(setBrainDocs, data.brainDocs);
@@ -599,9 +664,301 @@ export function CueChatClient({
     void sendMessage({ text: ask });
   }, [searchParams, sendMessage, storageId]);
 
+  const appendLocalNotice = useCallback(
+    (title: string, text: string) => {
+      const id = `slash_notice_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      setLocalNotices((prev) => [...prev.slice(-5), { id, title, text }]);
+      void scrollToBottom();
+    },
+    [scrollToBottom],
+  );
+
+  const dismissLocalNotice = useCallback((id: string) => {
+    setLocalNotices((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const hasUnfinishedApprovalOnLastAssistant = useMemo(() => {
+    const last = messages[messages.length - 1];
+    if (last?.role !== "assistant") return false;
+    return last.parts.some((part) => {
+      const p = part as { type?: string; toolName?: string; toolCallId?: string; state?: string };
+      if (typeof p.type === "string" && p.type.startsWith("tool-") && p.state === "approval-responded") {
+        return true;
+      }
+      if (
+        (p.type === "tool-askUserChoice" || (p.type === "dynamic-tool" && p.toolName === "askUserChoice")) &&
+        p.state === "output-available" &&
+        typeof p.toolCallId === "string" &&
+        pendingClientToolOutputIdsRef.current.has(p.toolCallId)
+      ) {
+        return true;
+      }
+      return false;
+    });
+  }, [messages]);
+
+  const executeSlashFromClient = useCallback(
+    async (command: CueSlashCommandName, rawArgs = "") => {
+      const args = rawArgs.trim();
+      setInput("");
+      setSlashDismissedInput(null);
+      setSlashSelectedIndex(0);
+      clearError();
+
+      if (command === "help") {
+        appendLocalNotice("/help · 快捷指令说明", formatCueHelpDigest());
+        return;
+      }
+
+      if (command === "retry") {
+        if (isBusy) return;
+        if (messages.length === 0) {
+          appendLocalNotice("/retry", "当前新话题还没有可重试的回复。");
+          return;
+        }
+        statusRef.current = "submitted";
+        if (hasUnfinishedApprovalOnLastAssistant) {
+          void sendMessage();
+        } else {
+          void regenerate();
+        }
+        return;
+      }
+
+      if (command === "memory") {
+        openInspectorTo("brain");
+        if (!args && isDemo) {
+          showToast("已打开观影记忆与影伴档案");
+          return;
+        }
+        if (isDemo || !args) {
+          const digest = formatCueMemoriesDigest({
+            memories,
+            query: args || undefined,
+            userBrainDoc: brainDocs.find((d) => d.id === "user") ?? null,
+          });
+          appendLocalNotice(args ? `/memory ${args}` : "/memory · 观影记忆", digest);
+          return;
+        }
+        setSlashBusy(true);
+        try {
+          const res = await fetch("/api/cue/history", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              action: "memory",
+              arg: args,
+              ...(storageId ? { storageId } : {}),
+            }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as CueHistoryActionResponse;
+            appendLocalNotice(`/memory ${args}`, data.text);
+          } else {
+            appendLocalNotice(
+              `/memory ${args}`,
+              formatCueMemoriesDigest({
+                memories,
+                query: args,
+                userBrainDoc: brainDocs.find((d) => d.id === "user") ?? null,
+              }),
+            );
+          }
+        } catch {
+          appendLocalNotice(
+            `/memory ${args}`,
+            formatCueMemoriesDigest({
+              memories,
+              query: args,
+              userBrainDoc: brainDocs.find((d) => d.id === "user") ?? null,
+            }),
+          );
+        } finally {
+          setSlashBusy(false);
+        }
+        return;
+      }
+
+      if (command === "skills") {
+        openInspectorTo("brain");
+        appendLocalNotice("/skills · 手艺书技能", formatCueSkillsDigest(skills));
+        return;
+      }
+
+      if (command === "status") {
+        if (isDemo) {
+          appendLocalNotice(
+            "/status · 系统快照",
+            formatCueStatusDigest({
+              modelLabel: initialHistory.modelLabel || "演示模式",
+              drives,
+              activeQueueCount,
+              segmentMessageCount: messages.length,
+              compactedCount,
+              hasRollingSummary: Boolean(rollingSummary),
+              hasArchivedSegments,
+              memoriesCount: memories.length,
+            }),
+          );
+          return;
+        }
+        setSlashBusy(true);
+        try {
+          const res = await fetch("/api/cue/history", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              action: "status",
+              ...(storageId ? { storageId } : {}),
+            }),
+          });
+          if (!res.ok) {
+            showToast("获取系统状态失败，请稍后重试");
+            return;
+          }
+          const data = (await res.json()) as CueHistoryActionResponse;
+          appendLocalNotice("/status · 系统与网盘状态快照", data.text);
+        } catch {
+          showToast("获取系统状态失败，请检查网络连接");
+        } finally {
+          setSlashBusy(false);
+        }
+        return;
+      }
+
+      if (command === "compact") {
+        if (isDemo) {
+          appendLocalNotice(
+            "/compact · 上下文浓缩",
+            "演示模式暂不执行真实上下文浓缩；自部署后可随时用 `/compact` 将较早对话提炼进长期摘要。",
+          );
+          return;
+        }
+        if (isBusy || slashBusy) return;
+        setSlashBusy(true);
+        try {
+          const res = await fetch("/api/cue/history", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              action: "compact",
+              ...(storageId ? { storageId } : {}),
+            }),
+          });
+          if (!res.ok) {
+            showToast("浓缩上下文失败，请稍后重试");
+            return;
+          }
+          const data = (await res.json()) as CueHistoryActionResponse;
+          if (typeof data.compactedCount === "number") {
+            setCompactedCount(data.compactedCount);
+          }
+          if (data.rollingSummary !== undefined) {
+            setRollingSummary(data.rollingSummary ?? null);
+          }
+          appendLocalNotice("/compact · 上下文浓缩", data.text);
+        } catch {
+          showToast("浓缩上下文失败，请检查网络连接");
+        } finally {
+          setSlashBusy(false);
+        }
+        return;
+      }
+
+      if (command === "new") {
+        if (isBusy) {
+          await stop();
+        }
+        setClearDialogOpen(false);
+        setLocalNotices([]);
+        setSummaryOpen(false);
+
+        if (isDemo) {
+          setMessages([]);
+          setCompactedCount(0);
+          setRollingSummary(null);
+          if (args) {
+            statusRef.current = "submitted";
+            void sendMessage({ text: args });
+            void scrollToBottom();
+          } else {
+            showToast("演示模式下已开启新话题");
+          }
+          return;
+        }
+
+        setSlashBusy(true);
+        try {
+          const res = await fetch("/api/cue/history", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              action: "new_segment",
+              ...(storageId ? { storageId } : {}),
+            }),
+          });
+          if (!res.ok) {
+            showToast("开启新话题失败，请稍后重试");
+            return;
+          }
+          const data = (await res.json()) as CueHistoryActionResponse;
+          lastSegmentBoundaryIdRef.current = data.segmentBoundary?.id ?? null;
+          setMessages([]);
+          setCompactedCount(0);
+          setRollingSummary(null);
+          if (Array.isArray(data.segmentMarkers)) {
+            setSegmentMarkers(data.segmentMarkers);
+          }
+          const hasArch = Boolean(data.hasArchivedSegments);
+          setHasArchivedSegments(hasArch);
+          setHasMore(hasArch);
+          setNextBeforeCursor(data.nextBeforeCursor ?? null);
+
+          if (args) {
+            statusRef.current = "submitted";
+            void sendMessage({ text: args });
+            void scrollToBottom();
+          } else {
+            showToast("已开启新话题，旧对话已无损归档保留");
+          }
+        } catch {
+          showToast("开启新话题失败，请检查网络连接");
+        } finally {
+          setSlashBusy(false);
+        }
+      }
+    },
+    [
+      activeQueueCount,
+      appendLocalNotice,
+      brainDocs,
+      clearError,
+      compactedCount,
+      drives,
+      hasArchivedSegments,
+      hasUnfinishedApprovalOnLastAssistant,
+      initialHistory.modelLabel,
+      isBusy,
+      isDemo,
+      memories,
+      messages.length,
+      openInspectorTo,
+      regenerate,
+      rollingSummary,
+      scrollToBottom,
+      sendMessage,
+      setMessages,
+      showToast,
+      skills,
+      slashBusy,
+      stop,
+      storageId,
+    ],
+  );
+
   const submitText = useCallback(
     (text: string) => {
-      if (isBusy) return;
+      if (isBusy || slashBusy) return;
       if (composerAttachments.hasUploading) {
         showToast("附件上传中…");
         return;
@@ -609,8 +966,28 @@ export function CueChatClient({
       const clean = text.trim();
       const files = composerAttachments.takeReadyParts();
       if (!clean && files.length === 0) return;
+
+      if (files.length === 0 && clean) {
+        const parsedSlash = parseCueSlashCommand(clean);
+        if (parsedSlash) {
+          setInput("");
+          setSlashDismissedInput(null);
+          setSlashSelectedIndex(0);
+          if (parsedSlash.kind === "unknown") {
+            appendLocalNotice(
+              `/${parsedSlash.rawCommand}`,
+              formatUnknownCueSlashCommandHint(parsedSlash.rawCommand),
+            );
+            return;
+          }
+          void executeSlashFromClient(parsedSlash.command, parsedSlash.args);
+          return;
+        }
+      }
+
       clearError();
       setInput("");
+      setSlashDismissedInput(null);
       statusRef.current = "submitted";
       if (clean && files.length > 0) {
         void sendMessage({ text: clean, files });
@@ -621,7 +998,17 @@ export function CueChatClient({
       }
       void scrollToBottom();
     },
-    [clearError, composerAttachments, isBusy, scrollToBottom, sendMessage, showToast],
+    [
+      appendLocalNotice,
+      clearError,
+      composerAttachments,
+      executeSlashFromClient,
+      isBusy,
+      scrollToBottom,
+      sendMessage,
+      showToast,
+      slashBusy,
+    ],
   );
 
   const submitDirectPrompt = useCallback(
@@ -661,6 +1048,9 @@ export function CueChatClient({
           return olderUnique.length > 0 ? [...olderUnique, ...prev] : prev;
         });
       }
+      if (Array.isArray(data.segmentMarkers)) {
+        setSegmentMarkers(data.segmentMarkers);
+      }
       setHasMore(data.hasMore);
       setNextBeforeCursor(data.nextBeforeCursor);
     } catch {
@@ -675,10 +1065,13 @@ export function CueChatClient({
       await stop();
     }
     setClearDialogOpen(false);
+    setLocalNotices([]);
     if (isDemo) {
       setMessages([]);
       setCompactedCount(0);
       setRollingSummary(null);
+      setSegmentMarkers([]);
+      setHasArchivedSegments(false);
       if (!keepMemoriesOnClear) setMemories([]);
       return;
     }
@@ -694,9 +1087,12 @@ export function CueChatClient({
         showToast("清空失败，请稍后重试");
         return;
       }
+      lastSegmentBoundaryIdRef.current = null;
       setMessages([]);
       setCompactedCount(0);
       setRollingSummary(null);
+      setSegmentMarkers([]);
+      setHasArchivedSegments(false);
       setHasMore(false);
       setNextBeforeCursor(null);
       if (!keepMemoriesOnClear) setMemories([]);
@@ -817,27 +1213,70 @@ export function CueChatClient({
     };
   }, [activeQueueCount, compactedCount, isBusy, messages, status]);
 
-  const hasUnfinishedApprovalOnLastAssistant = useMemo(() => {
-    const last = messages[messages.length - 1];
-    if (last?.role !== "assistant") return false;
-    return last.parts.some((part) => {
-      const p = part as { type?: string; toolName?: string; toolCallId?: string; state?: string };
-      if (typeof p.type === "string" && p.type.startsWith("tool-") && p.state === "approval-responded") {
-        return true;
-      }
-      if (
-        (p.type === "tool-askUserChoice" || (p.type === "dynamic-tool" && p.toolName === "askUserChoice")) &&
-        p.state === "output-available" &&
-        typeof p.toolCallId === "string" &&
-        pendingClientToolOutputIdsRef.current.has(p.toolCallId)
-      ) {
-        return true;
-      }
-      return false;
+  const filteredSlashCommands = useMemo(() => {
+    if (composerAttachments.items.length > 0) return [];
+    return filterCueSlashCommands(input);
+  }, [composerAttachments.items.length, input]);
+
+  const isSlashPaletteOpen =
+    composerAttachments.items.length === 0 &&
+    input.startsWith("/") &&
+    !input.includes("\n") &&
+    input !== slashDismissedInput &&
+    filteredSlashCommands.length > 0;
+
+  const activeSlashIndex =
+    filteredSlashCommands.length > 0
+      ? Math.min(slashSelectedIndex, filteredSlashCommands.length - 1)
+      : 0;
+
+  const hasExpandedArchivedMessages = useMemo(() => {
+    const latestMarker = segmentMarkers[segmentMarkers.length - 1];
+    if (!latestMarker || messages.length === 0) return false;
+    return messages.some((m) => {
+      if (m.id === latestMarker.afterMessageId) return true;
+      const createdAt = m.metadata?.createdAt;
+      if (!createdAt) return false;
+      return (
+        compareCueMessageCursors(
+          { createdAt, id: m.id },
+          { createdAt: latestMarker.createdAt, id: latestMarker.afterMessageId },
+        ) <= 0
+      );
     });
-  }, [messages]);
+  }, [messages, segmentMarkers]);
 
   const timelineRows = useMemo(() => {
+    const dividerAfterByMsgId = new Map<string, string>();
+    if (segmentMarkers.length > 0 && messages.length > 0) {
+      const msgIndexById = new Map(messages.map((m, idx) => [m.id, idx]));
+      for (const marker of segmentMarkers) {
+        const label = formatSegmentRolloverLabel(marker.rolledAt, referenceNowMs);
+        if (msgIndexById.has(marker.afterMessageId)) {
+          dividerAfterByMsgId.set(marker.afterMessageId, label);
+          continue;
+        }
+        // Fallback when the exact boundary message was deleted via single-message delete
+        let anchorId: string | null = null;
+        for (const m of messages) {
+          const createdAt = m.metadata?.createdAt;
+          if (!createdAt) continue;
+          const cmp = compareCueMessageCursors(
+            { createdAt, id: m.id },
+            { createdAt: marker.createdAt, id: marker.afterMessageId },
+          );
+          if (cmp <= 0) {
+            anchorId = m.id;
+          } else {
+            break;
+          }
+        }
+        if (anchorId) {
+          dividerAfterByMsgId.set(anchorId, label);
+        }
+      }
+    }
+
     let lastBucket = "";
     return messages.map((msg, idx) => {
       const bucket = calendarDayBucket(msg.metadata?.createdAt);
@@ -846,9 +1285,10 @@ export function CueChatClient({
       const dayLabel = formatCalendarDayLabel(msg.metadata?.createdAt, referenceNowMs);
       const isHistoricalAssistant =
         msg.role === "assistant" && messages.slice(idx + 1).some((later) => later.role === "user");
-      return { msg, idx, dayLabel, showDayDivider, isHistoricalAssistant };
+      const segmentAfterLabel = dividerAfterByMsgId.get(msg.id) ?? null;
+      return { msg, idx, dayLabel, showDayDivider, isHistoricalAssistant, segmentAfterLabel };
     });
-  }, [messages, referenceNowMs]);
+  }, [messages, referenceNowMs, segmentMarkers]);
 
   const inspectorBadgeCount = attentionItems.length + activeQueueCount;
 
@@ -885,11 +1325,11 @@ export function CueChatClient({
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
-                {messages.length > 0 ? (
+                {messages.length > 0 || hasArchivedSegments ? (
                   <button
                     type="button"
-                    aria-label="清空对话记录"
-                    title="清空对话记录"
+                    aria-label="开启新话题或管理对话记录"
+                    title="开启新话题或管理对话记录"
                     onClick={() => setClearDialogOpen(true)}
                     className="pointer-events-auto flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]/75 text-[var(--m2-ink-2)] shadow-[0_8px_24px_rgba(0,0,0,0.2)] backdrop-blur-md transition-colors hover:bg-[var(--m2-paper-2)]/90 hover:text-[var(--m2-ink)]"
                   >
@@ -927,12 +1367,17 @@ export function CueChatClient({
               ref={contentRef}
               className="mx-auto flex min-w-0 w-full max-w-[780px] flex-col gap-4 px-[var(--m2-page-gutter)] pt-14 pb-6"
             >
-              {/* Upward History Pagination */}
+              {/* Upward History / Archived Segment Expansion */}
               {hasMore ? (
                 <div className="flex justify-center pt-1">
                   <Button
                     variant="ghost"
                     size="sm"
+                    data-testid={
+                      hasArchivedSegments && !hasExpandedArchivedMessages
+                        ? "cue-expand-archived-segment"
+                        : "cue-load-older-messages"
+                    }
                     disabled={loadingOlder}
                     onClick={() => void loadOlderMessages()}
                   >
@@ -941,7 +1386,9 @@ export function CueChatClient({
                     ) : (
                       <History size={13} aria-hidden="true" />
                     )}
-                    加载更早对话
+                    {hasArchivedSegments && !hasExpandedArchivedMessages
+                      ? "查看上一轮对话记录"
+                      : "加载更早对话"}
                   </Button>
                 </div>
               ) : null}
@@ -973,8 +1420,8 @@ export function CueChatClient({
                 </div>
               ) : null}
 
-              {/* Zero-Hallucination First-Run Onboarding (Shown ONLY when timeline is empty!) */}
-              {messages.length === 0 ? (
+              {/* Zero-Hallucination First-Run Onboarding (Shown ONLY when timeline & local notices are empty!) */}
+              {messages.length === 0 && localNotices.length === 0 ? (
                 <div className="my-auto flex flex-col gap-5 py-6">
                   <TimelineDivider label="今天" />
                   <div className="rounded-[24px] bg-[var(--m2-paper-1)] px-6 py-6">
@@ -1010,88 +1457,117 @@ export function CueChatClient({
                 </div>
               ) : null}
 
-              {timelineRows.map(({ msg, idx, dayLabel, showDayDivider, isHistoricalAssistant }) => {
-                const isLatestAssistant = idx === messages.length - 1 && msg.role === "assistant";
-                return (
-                  <div key={msg.id} className="flex min-w-0 max-w-full flex-col gap-2.5">
-                    {showDayDivider ? <TimelineDivider label={dayLabel} /> : null}
-                    <CueMessageBubble
-                      message={msg}
-                      storageId={storageId}
-                      drives={drives}
-                      undoneMemoryKeys={undoneMemoryKeys}
-                      isHistoricalAssistant={isHistoricalAssistant}
-                      isStreamingThis={isBusy && isLatestAssistant}
-                      isLatestAssistant={isLatestAssistant && !isBusy}
-                      busy={isBusy}
-                      isDemo={isDemo}
-                      onApprove={(item, overrides) => {
-                        statusRef.current = "submitted";
-                        if (overrides) {
-                          pendingApprovalOverridesRef.current.set(item.approvalId, overrides);
-                        }
-                        void addToolApprovalResponse({
-                          id: item.approvalId,
-                          approved: true,
-                        });
-                      }}
-                      onReject={(item, reason) => {
-                        statusRef.current = "submitted";
-                        void addToolApprovalResponse({
-                          id: item.approvalId,
-                          approved: false,
-                          reason: reason ?? "用户选择暂不执行该操作",
-                        });
-                      }}
-                      onRetryInterrupted={() => {
-                        clearError();
-                        statusRef.current = "submitted";
-                        void sendMessage();
-                      }}
-                      onSelectUserChoice={(toolCallId, option) => {
-                        if (isBusy) return;
-                        clearError();
-                        pendingClientToolOutputIdsRef.current.add(toolCallId);
-                        statusRef.current = "submitted";
-                        const output: AskUserChoiceOutput = {
-                          selectedId: option.id,
-                          selectedLabel: option.label,
-                          ...(option.tmdbId !== undefined ? { tmdbId: option.tmdbId } : {}),
-                          ...(option.mediaType !== undefined ? { mediaType: option.mediaType } : {}),
-                        };
-                        void addToolOutput({
-                          tool: "askUserChoice",
-                          toolCallId,
-                          output,
-                        });
-                      }}
-                      onRetryUserChoice={(toolCallId) => {
-                        if (isBusy) return;
-                        clearError();
-                        statusRef.current = "submitted";
-                        pendingClientToolOutputIdsRef.current.add(toolCallId);
-                        void sendMessage();
-                      }}
-                      onRequestFromChoice={(choice) => {
-                        submitDirectPrompt(
-                          `帮我把《${choice.title}》（${choice.year}，${
-                            choice.mediaType === "movie" ? "电影" : "剧集"
-                          }）加入获取队列，先给我发确认卡`,
-                        );
-                      }}
-                      onUndoMemory={handleUndoMemory}
-                      onOpenBrain={() => openInspectorTo("brain")}
-                      onRegenerate={() => {
-                        clearError();
-                        statusRef.current = "submitted";
-                        void regenerate();
-                      }}
-                      onDelete={() => void handleDeleteMessage(msg.id)}
-                      onToast={showToast}
-                    />
+              {timelineRows.map(
+                ({ msg, idx, dayLabel, showDayDivider, isHistoricalAssistant, segmentAfterLabel }) => {
+                  const isLatestAssistant = idx === messages.length - 1 && msg.role === "assistant";
+                  return (
+                    <div key={msg.id} className="flex min-w-0 max-w-full flex-col gap-2.5">
+                      {showDayDivider ? <TimelineDivider label={dayLabel} /> : null}
+                      <CueMessageBubble
+                        message={msg}
+                        storageId={storageId}
+                        drives={drives}
+                        undoneMemoryKeys={undoneMemoryKeys}
+                        isHistoricalAssistant={isHistoricalAssistant}
+                        isStreamingThis={isBusy && isLatestAssistant}
+                        isLatestAssistant={isLatestAssistant && !isBusy}
+                        busy={isBusy}
+                        isDemo={isDemo}
+                        onApprove={(item, overrides) => {
+                          statusRef.current = "submitted";
+                          if (overrides) {
+                            pendingApprovalOverridesRef.current.set(item.approvalId, overrides);
+                          }
+                          void addToolApprovalResponse({
+                            id: item.approvalId,
+                            approved: true,
+                          });
+                        }}
+                        onReject={(item, reason) => {
+                          statusRef.current = "submitted";
+                          void addToolApprovalResponse({
+                            id: item.approvalId,
+                            approved: false,
+                            reason: reason ?? "用户选择暂不执行该操作",
+                          });
+                        }}
+                        onRetryInterrupted={() => {
+                          clearError();
+                          statusRef.current = "submitted";
+                          void sendMessage();
+                        }}
+                        onSelectUserChoice={(toolCallId, option) => {
+                          if (isBusy) return;
+                          clearError();
+                          pendingClientToolOutputIdsRef.current.add(toolCallId);
+                          statusRef.current = "submitted";
+                          const output: AskUserChoiceOutput = {
+                            selectedId: option.id,
+                            selectedLabel: option.label,
+                            ...(option.tmdbId !== undefined ? { tmdbId: option.tmdbId } : {}),
+                            ...(option.mediaType !== undefined ? { mediaType: option.mediaType } : {}),
+                          };
+                          void addToolOutput({
+                            tool: "askUserChoice",
+                            toolCallId,
+                            output,
+                          });
+                        }}
+                        onRetryUserChoice={(toolCallId) => {
+                          if (isBusy) return;
+                          clearError();
+                          statusRef.current = "submitted";
+                          pendingClientToolOutputIdsRef.current.add(toolCallId);
+                          void sendMessage();
+                        }}
+                        onRequestFromChoice={(choice) => {
+                          submitDirectPrompt(
+                            `帮我把《${choice.title}》（${choice.year}，${
+                              choice.mediaType === "movie" ? "电影" : "剧集"
+                            }）加入获取队列，先给我发确认卡`,
+                          );
+                        }}
+                        onUndoMemory={handleUndoMemory}
+                        onOpenBrain={() => openInspectorTo("brain")}
+                        onRegenerate={() => {
+                          clearError();
+                          statusRef.current = "submitted";
+                          void regenerate();
+                        }}
+                        onDelete={() => void handleDeleteMessage(msg.id)}
+                        onToast={showToast}
+                      />
+                      {segmentAfterLabel ? <SegmentBoundaryDivider label={segmentAfterLabel} /> : null}
+                    </div>
+                  );
+                },
+              )}
+
+              {localNotices.map((notice) => (
+                <div
+                  key={notice.id}
+                  data-testid="cue-slash-notice"
+                  className="flex max-w-[min(92%,640px)] flex-col gap-2 rounded-[22px] bg-[var(--m2-paper-1)] px-4 py-3.5 text-[14px] leading-[1.64] text-[var(--m2-ink)] shadow-[var(--m2-shadow-subtle)]"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[var(--m2-accent-text)]">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Sparkles size={12} aria-hidden="true" />
+                      {notice.title}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="关闭提示"
+                      onClick={() => dismissLocalNotice(notice.id)}
+                      className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
                   </div>
-                );
-              })}
+                  <div className="[&_code]:rounded-[6px] [&_code]:bg-[var(--m2-paper-2)] [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:text-[12px] [&_li]:my-1 [&_p]:my-1.5 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_strong]:font-semibold [&_strong]:text-[var(--m2-ink)] [&_ul]:my-1.5 [&_ul]:list-disc [&_ul]:pl-5">
+                    <Streamdown mode="static">{notice.text}</Streamdown>
+                  </div>
+                </div>
+              ))}
 
               {isBusy ? (
                 <div className="inline-flex items-center gap-2 px-1 text-xs text-[var(--m2-ink-3)]">
@@ -1154,8 +1630,19 @@ export function CueChatClient({
             </AnimatePresence>
           </div>
 
-          {/* Slim Single-Row Frosted Glass Composer + Tucked Background Approval Cap */}
-          <div className="mx-auto w-full max-w-[780px] shrink-0 px-[var(--m2-page-gutter)] pt-1.5 pb-2.5 md:pb-[calc(12px+env(safe-area-inset-bottom))]">
+          {/* Slim Single-Row Frosted Glass Composer + Floating "/" Command Palette + Tucked Background Approval Cap */}
+          <div className="relative mx-auto w-full max-w-[780px] shrink-0 px-[var(--m2-page-gutter)] pt-1.5 pb-2.5 md:pb-[calc(12px+env(safe-area-inset-bottom))]">
+            {isSlashPaletteOpen ? (
+              <CueSlashCommandPalette
+                commands={filteredSlashCommands}
+                activeIndex={activeSlashIndex}
+                onHoverIndex={setSlashSelectedIndex}
+                onSelectCommand={(cmd) => {
+                  void executeSlashFromClient(cmd.name, "");
+                }}
+              />
+            ) : null}
+
             {attentionItems.length > 0 ? (
               <div className="mx-3 -mb-6 flex items-center justify-between gap-3 rounded-t-[24px] border border-b-0 border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-4 pt-2.5 pb-8 text-xs">
                 <span className="inline-flex min-w-0 items-center gap-2 truncate text-[var(--m2-ink-2)]">
@@ -1263,7 +1750,14 @@ export function CueChatClient({
                   ref={textareaRef}
                   rows={1}
                   value={input}
-                  onChange={(e) => setInput(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setInput(nextVal);
+                    setSlashSelectedIndex(0);
+                    if (slashDismissedInput !== null && nextVal !== slashDismissedInput) {
+                      setSlashDismissedInput(null);
+                    }
+                  }}
                   onPaste={(e) => {
                     const pastedImages = extractClipboardImageFiles(e.clipboardData);
                     if (pastedImages.length > 0) {
@@ -1274,13 +1768,59 @@ export function CueChatClient({
                   onKeyDown={(e) => {
                     // Critical Chinese/CJK IME composition guard: Enter while selecting Hanzi must NOT submit!
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (isSlashPaletteOpen && filteredSlashCommands.length > 0) {
+                      if (e.key === "ArrowDown") {
+                        e.preventDefault();
+                        setSlashSelectedIndex((prev) => (prev + 1) % filteredSlashCommands.length);
+                        return;
+                      }
+                      if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        setSlashSelectedIndex(
+                          (prev) =>
+                            (prev - 1 + filteredSlashCommands.length) %
+                            filteredSlashCommands.length,
+                        );
+                        return;
+                      }
+                      if (e.key === "Tab") {
+                        e.preventDefault();
+                        const picked = filteredSlashCommands[activeSlashIndex];
+                        if (picked) {
+                          setInput(`${picked.command} `);
+                          setSlashDismissedInput(null);
+                          setSlashSelectedIndex(0);
+                        }
+                        return;
+                      }
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        setSlashDismissedInput(input);
+                        return;
+                      }
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        const picked = filteredSlashCommands[activeSlashIndex];
+                        if (picked) {
+                          void executeSlashFromClient(picked.name, "");
+                        }
+                        return;
+                      }
+                    }
                     if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
                       submitText(input);
                     }
                   }}
-                  placeholder="发消息给影伴…"
+                  placeholder="发消息给影伴，输入 / 唤起快捷指令…"
                   aria-label="发消息给影伴"
+                  aria-expanded={isSlashPaletteOpen ? true : undefined}
+                  aria-controls={isSlashPaletteOpen ? "cue-slash-listbox" : undefined}
+                  aria-activedescendant={
+                    isSlashPaletteOpen && filteredSlashCommands[activeSlashIndex]
+                      ? `cue-slash-opt-${filteredSlashCommands[activeSlashIndex]!.name}`
+                      : undefined
+                  }
                   className="m2-no-outline max-h-[168px] min-h-[34px] flex-1 resize-none border-0 bg-transparent py-1.5 text-[15px] leading-[22px] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
                 />
 
@@ -1340,33 +1880,67 @@ export function CueChatClient({
           onToast={showToast}
         />
 
-        {/* Safe Radix Confirm Dialog before clearing the lifelong thread */}
+        {/* Rollover vs. Destructive History Dialog */}
         <Dialog open={clearDialogOpen} onOpenChange={setClearDialogOpen}>
-          <DialogContent className="w-[min(440px,calc(100vw-24px))] p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] max-md:w-full">
+          <DialogContent className="w-[min(460px,calc(100vw-24px))] p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] max-md:w-full">
             <DialogTitle className="text-base font-semibold text-[var(--m2-ink)]">
-              确认清空这段主对话？
+              开启新话题或管理历史记录
             </DialogTitle>
-            <DialogDescription className="mt-2 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-              清空后当前聊天记录与折叠摘要将被移除，无法撤销。你的片库影片、下载队列、影伴档案和专属「片单」不会受任何影响。
+            <DialogDescription className="mt-1.5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+              日常换话题建议直接无损翻篇，旧对话会自动保留在上方归档并支持跨段检索，无需删掉聊天记忆。
             </DialogDescription>
 
-            <label className="mt-4 flex cursor-pointer items-center gap-2.5 rounded-[12px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-3.5 py-2.5 text-xs text-[var(--m2-ink)]">
-              <input
-                type="checkbox"
-                checked={keepMemoriesOnClear}
-                onChange={(e) => setKeepMemoriesOnClear(e.target.checked)}
-                className="h-4 w-4 accent-[var(--m2-accent)]"
-              />
-              <span>保留已记住的观影偏好（推荐）</span>
-            </label>
+            {messages.length > 0 ? (
+              <button
+                type="button"
+                disabled={isBusy || slashBusy}
+                onClick={() => {
+                  void executeSlashFromClient("new", "");
+                }}
+                className="mt-4 flex w-full cursor-pointer flex-col gap-1 rounded-[16px] border border-[var(--m2-accent)]/45 bg-[var(--m2-accent-soft)] px-4 py-3.5 text-left transition-colors hover:border-[var(--m2-accent)] disabled:opacity-50"
+              >
+                <span className="inline-flex items-center justify-between gap-2 text-[13px] font-semibold text-[var(--m2-ink)]">
+                  <span>开启新话题（推荐 · 保留历史归档）</span>
+                  <span className="m2-kbd text-[11px] font-normal text-[var(--m2-accent-text)]">
+                    /new
+                  </span>
+                </span>
+                <span className="text-xs leading-relaxed text-[var(--m2-ink-2)]">
+                  清空当前上下文窗口重新开聊；旧记录随时可点「查看上一轮对话记录」上翻查看。
+                </span>
+              </button>
+            ) : null}
 
-            <div className="mt-5 flex items-center justify-end gap-2">
-              <Button variant="ghost" size="sm" onClick={() => setClearDialogOpen(false)}>
-                取消
-              </Button>
-              <Button variant="primary" size="sm" disabled={isBusy} onClick={() => void handleClearConfirmed()}>
-                确认清空
-              </Button>
+            <div className="mt-4 rounded-[16px] bg-[var(--m2-paper)]/80 p-3.5">
+              <div className="text-xs font-medium text-[var(--m2-ink-2)]">彻底清空历史记录</div>
+              <p className="m-0 mt-1 text-[11px] leading-relaxed text-[var(--m2-ink-3)]">
+                永久删除全部归档与当前聊天消息，无法撤销。片库影片、下载队列和专属「片单」不受影响。
+              </p>
+
+              <label className="mt-3 flex cursor-pointer items-center gap-2.5 rounded-[10px] bg-[var(--m2-paper-1)] px-3 py-2 text-xs text-[var(--m2-ink)]">
+                <input
+                  type="checkbox"
+                  checked={keepMemoriesOnClear}
+                  onChange={(e) => setKeepMemoriesOnClear(e.target.checked)}
+                  className="h-4 w-4 accent-[var(--m2-accent)]"
+                />
+                <span>保留已记住的观影偏好（推荐）</span>
+              </label>
+
+              <div className="mt-3 flex items-center justify-end gap-2">
+                <Button variant="ghost" size="sm" onClick={() => setClearDialogOpen(false)}>
+                  取消
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={isBusy || slashBusy}
+                  onClick={() => void handleClearConfirmed()}
+                  className="text-[var(--m2-danger)]"
+                >
+                  彻底清空历史记录
+                </Button>
+              </div>
             </div>
           </DialogContent>
         </Dialog>
@@ -1376,11 +1950,91 @@ export function CueChatClient({
 }
 export { CueChatClient as MuseChatClient };
 
+export function CueSlashCommandPalette({
+  commands,
+  activeIndex,
+  onHoverIndex,
+  onSelectCommand,
+}: {
+  commands: readonly CueSlashCommandSpec[];
+  activeIndex: number;
+  onHoverIndex: (idx: number) => void;
+  onSelectCommand: (cmd: CueSlashCommandSpec) => void;
+}) {
+  return (
+    <div
+      id="cue-slash-listbox"
+      role="listbox"
+      aria-label="快捷斜杠指令"
+      data-testid="cue-slash-palette"
+      className="mb-2 overflow-hidden rounded-[22px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)]/95 p-1.5 shadow-[var(--m2-shadow-overlay)] backdrop-blur-2xl"
+    >
+      {commands.map((cmd, idx) => {
+        const selected = idx === activeIndex;
+        return (
+          <button
+            key={cmd.name}
+            id={`cue-slash-opt-${cmd.name}`}
+            type="button"
+            role="option"
+            aria-selected={selected}
+            onMouseEnter={() => onHoverIndex(idx)}
+            onMouseDown={(e) => {
+              // Keep textarea focus while triggering immediate command selection
+              e.preventDefault();
+            }}
+            onClick={() => onSelectCommand(cmd)}
+            className={`flex w-full cursor-pointer items-center justify-between gap-3 rounded-[14px] px-3 py-2 text-left transition-colors ${
+              selected
+                ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
+                : "text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)]/60 hover:text-[var(--m2-ink)]"
+            }`}
+          >
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5 sm:flex-row sm:items-baseline sm:gap-2.5">
+              <div className="flex shrink-0 items-center gap-1.5">
+                <span className="font-mono text-[13px] font-semibold text-[var(--m2-accent-text)]">
+                  {cmd.command}
+                </span>
+                {cmd.aliases.length > 0 ? (
+                  <span className="font-mono text-[11px] text-[var(--m2-ink-3)]">
+                    /{cmd.aliases[0]}
+                  </span>
+                ) : null}
+                <span className="text-xs font-medium text-[var(--m2-ink)]">{cmd.label}</span>
+              </div>
+              <span className="truncate text-xs text-[var(--m2-ink-3)]">{cmd.description}</span>
+            </div>
+            {selected ? (
+              <span className="hidden shrink-0 text-[11px] text-[var(--m2-ink-3)] sm:inline">
+                {cmd.acceptsArgs ? "Tab 补全 · ↵ 执行" : "↵ 执行"}
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 /** Borderless centered timestamp caption */
 function TimelineDivider({ label }: { label: string }) {
   return (
     <div className="py-2 text-center text-xs font-medium text-[var(--m2-ink-3)]">
       {label}
+    </div>
+  );
+}
+
+/** Non-destructive segment rollover hairline divider (`── 新话题 · HH:mm ──`) */
+function SegmentBoundaryDivider({ label }: { label: string }) {
+  return (
+    <div
+      data-testid="cue-segment-divider"
+      className="my-2 flex items-center justify-center gap-3 py-1.5 text-[11px] font-medium text-[var(--m2-ink-3)] select-none"
+    >
+      <span className="h-px max-w-[72px] flex-1 bg-[var(--m2-rule-subtle)]" aria-hidden="true" />
+      <span>{label}</span>
+      <span className="h-px max-w-[72px] flex-1 bg-[var(--m2-rule-subtle)]" aria-hidden="true" />
     </div>
   );
 }

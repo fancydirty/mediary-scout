@@ -14,9 +14,11 @@ import {
   buildDeterministicRollingSummary,
   estimateMuseMessageTokens,
   extractPlainTextFromPartsJson,
+  forceCompactCueThread,
   maybeCompactMuseThread,
   selectTurnAlignedCutoffIndex,
 } from "./compaction";
+import { executeCueSegmentRollover } from "./slash-commands";
 
 describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alignment + singleflight)", () => {
   it("extracts readable text, memory mutations, and native approval outcomes (approved & denied)", () => {
@@ -620,5 +622,72 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
     const tokens = estimateMuseMessageTokens({ partsJson });
     expect(tokens).toBeGreaterThan(15);
     expect(tokens).toBeLessThan(80);
+  });
+
+  it("forceCompactCueThread (/compact) folds active-segment messages down to 6 recent messages and isolates archived segments", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const accountId = "acct_force_compact";
+
+    // Segment 1 (archived): 6 messages containing "旧话题机甲动画"
+    for (let i = 0; i < 6; i += 1) {
+      await repo.appendMuseMessage({
+        id: `seg1_${i}`,
+        accountId,
+        role: i % 2 === 0 ? "user" : "assistant",
+        partsJson: JSON.stringify([{ type: "text", text: `旧话题机甲动画 ${i}` }]),
+        channel: "web",
+        createdAt: new Date(Date.UTC(2026, 11, 3, 1, i)).toISOString(),
+      });
+    }
+
+    await executeCueSegmentRollover({
+      repo,
+      accountId,
+      nowIso: "2026-12-03T02:00:00.000Z",
+    });
+
+    // Segment 2 (active): only 4 messages (<= 6) -> /compact reports no-op
+    for (let i = 0; i < 4; i += 1) {
+      await repo.appendMuseMessage({
+        id: `seg2_${i}`,
+        accountId,
+        role: i % 2 === 0 ? "user" : "assistant",
+        partsJson: JSON.stringify([
+          { type: "text", text: i === 0 ? "绝不看恐怖片，今晚想看诺兰科幻" : `新话题回复 ${i}` },
+        ]),
+        channel: "web",
+        createdAt: new Date(Date.UTC(2026, 11, 3, 3, i)).toISOString(),
+      });
+    }
+
+    const tooFew = await forceCompactCueThread({ repo, accountId, model: null });
+    expect(tooFew.compacted).toBe(false);
+    expect(tooFew.message).toContain("当前新话题消息较少，无需浓缩");
+
+    // Add 6 more messages in Segment 2 (total 10 in active segment, still well below auto 24 threshold!)
+    for (let i = 4; i < 10; i += 1) {
+      await repo.appendMuseMessage({
+        id: `seg2_${i}`,
+        accountId,
+        role: i % 2 === 0 ? "user" : "assistant",
+        partsJson: JSON.stringify([{ type: "text", text: `新话题后续对话 ${i}` }]),
+        channel: "web",
+        createdAt: new Date(Date.UTC(2026, 11, 3, 3, i)).toISOString(),
+      });
+    }
+
+    const forced = await forceCompactCueThread({
+      repo,
+      accountId,
+      model: null,
+      nowIso: "2026-12-03T04:00:00.000Z",
+    });
+    expect(forced.compacted).toBe(true);
+    expect(forced.foldedCount).toBe(4);
+    expect(forced.remainingCount).toBe(6);
+    expect(forced.message).toContain("已将 4 条对话浓缩进摘要");
+    expect(forced.thread?.summary).toContain("绝不看恐怖片");
+    // Archived Segment 1 text MUST NOT leak into Segment 2's rolling summary
+    expect(forced.thread?.summary).not.toContain("旧话题机甲动画");
   });
 });

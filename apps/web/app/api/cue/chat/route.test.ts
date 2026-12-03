@@ -102,7 +102,7 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
 }));
 
 import { POST as chatPost } from "./route";
-import { DELETE as historyDelete, GET as historyGet } from "../history/route";
+import { DELETE as historyDelete, GET as historyGet, POST as historyPost } from "../history/route";
 import { DELETE as memoriesDelete, GET as memoriesGet, POST as memoriesPost } from "../memories/route";
 import { POST as confirmPost } from "../confirm/route";
 import {
@@ -1357,5 +1357,97 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     await taintedContRes.text();
     await new Promise((r) => setTimeout(r, 40));
     expect(capturedReviewBodies).toHaveLength(0);
+  });
+
+  it("intercepts / slash commands in POST /api/cue/chat & POST /api/cue/history with 0 LLM leakage and scopes active context after /new", async () => {
+    await repo.appendMuseMessage({
+      id: "seg1_old_u",
+      accountId: "acct_default",
+      role: "user",
+      partsJson: JSON.stringify([{ type: "text", text: "之前聊过的异形1979" }]),
+      channel: "web",
+      createdAt: "2026-12-03T01:00:00.000Z",
+    });
+    await repo.appendMuseMessage({
+      id: "seg1_old_a",
+      accountId: "acct_default",
+      role: "assistant",
+      partsJson: JSON.stringify([{ type: "text", text: "异形已入库。" }]),
+      channel: "web",
+      createdAt: "2026-12-03T01:00:05.000Z",
+    });
+
+    capturedGatewayBodies = [];
+
+    // 1. Direct `/status` to POST /api/cue/chat -> 0 gateway LLM calls, deterministic stream!
+    const statusStreamRes = await chatPost(
+      makePost("http://localhost:3300/api/cue/chat", {
+        mode: "message",
+        message: {
+          id: "u_slash_status",
+          role: "user",
+          parts: [{ type: "text", text: "/status" }],
+        },
+      }),
+    );
+    expect(statusStreamRes.status).toBe(200);
+    const statusStreamBody = await statusStreamRes.text();
+    expect(statusStreamBody).toContain("系统与网盘状态快照");
+    expect(capturedGatewayBodies).toHaveLength(0);
+
+    // 2. Direct unknown `/foo` to POST /api/cue/chat -> 0 gateway LLM calls, polite command hint!
+    const unknownStreamRes = await chatPost(
+      makePost("http://localhost:3300/api/cue/chat", {
+        mode: "message",
+        message: {
+          id: "u_slash_foo",
+          role: "user",
+          parts: [{ type: "text", text: "/foo" }],
+        },
+      }),
+    );
+    expect(unknownStreamRes.status).toBe(200);
+    const unknownBody = await unknownStreamRes.text();
+    expect(unknownBody).toContain("/new");
+    expect(capturedGatewayBodies).toHaveLength(0);
+
+    // 3. `POST /api/cue/history` `{ action: "new_segment" }` rolls over non-destructively
+    const rollRes = await historyPost(
+      makePost("http://localhost:3300/api/cue/history", { action: "new_segment" }),
+    );
+    expect(rollRes.status).toBe(200);
+    const rollData = (await rollRes.json()) as {
+      ok: boolean;
+      hasArchivedSegments: boolean;
+      segmentMarkers: Array<{ afterMessageId: string }>;
+    };
+    expect(rollData.ok).toBe(true);
+    expect(rollData.hasArchivedSegments).toBe(true);
+    expect(rollData.segmentMarkers.map((m) => m.afterMessageId)).toEqual(["seg1_old_a"]);
+
+    // Old rows remain intact in DB!
+    expect((await repo.listMuseMessages("acct_default")).map((m) => m.id)).toEqual([
+      "seg1_old_u",
+      "seg1_old_a",
+    ]);
+
+    // 4. Subsequent message in fresh segment does NOT send archived `异形1979` to the LLM gateway
+    const freshTurnRes = await chatPost(
+      makePost("http://localhost:3300/api/cue/chat", {
+        mode: "message",
+        message: {
+          id: "u_fresh_1",
+          role: "user",
+          parts: [{ type: "text", text: "推荐一部宫崎骏动画" }],
+        },
+      }),
+    );
+    expect(freshTurnRes.status).toBe(200);
+    await freshTurnRes.text();
+    expect(capturedGatewayBodies).toHaveLength(1);
+    const sentStr = JSON.stringify(capturedGatewayBodies[0]?.messages ?? []);
+    expect(sentStr).toContain("推荐一部宫崎骏动画");
+    expect(sentStr).not.toContain("异形1979");
+    expect(sentStr).not.toContain("/status");
   });
 });

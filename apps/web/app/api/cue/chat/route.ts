@@ -37,6 +37,7 @@ import { loadCueBrainDocs } from "../../../../lib/cue/brain-files";
 import {
   CUE_COMPACT_TRIGGER_MESSAGES,
   CUE_RECENT_WINDOW_MESSAGES,
+  forceCompactCueThread,
   maybeCompactCueThread,
 } from "../../../../lib/cue/compaction";
 import { loadCueSkills } from "../../../../lib/cue/cue-skills";
@@ -58,7 +59,20 @@ import {
   type MuseChoiceCardPayload,
   type MuseConfirmCardInput,
 } from "../../../../lib/cue/cue-tools";
-import { recordToCueUIMessage } from "../../../../lib/cue/history-loader";
+import {
+  recordToCueUIMessage,
+  resolveCueModelLabel,
+} from "../../../../lib/cue/history-loader";
+import {
+  executeCueSegmentRollover,
+  executeCueSlashCommand,
+  formatCueHelpDigest,
+  formatUnknownCueSlashCommandHint,
+  listActiveWindowMuseMessages,
+  parseCueSlashCommand,
+  readCueSegmentBoundary,
+  resolveActiveSegmentThreadState,
+} from "../../../../lib/cue/slash-commands";
 import {
   VALID_CLIENT_CUE_MESSAGE_ID_RE,
   canonicalizeClientCueUserMessageId,
@@ -736,6 +750,40 @@ function hasMeaningfulAssistantParts(parts: readonly unknown[] | undefined): boo
   return false;
 }
 
+function buildDeterministicSlashReplyStream(messages: UIMessage[], replyText: string) {
+  const stream = createUIMessageStream({
+    originalMessages: messages,
+    generateId: generateAssistantMessageId,
+    execute: ({ writer }) => {
+      const textId = `slash_txt_${Date.now()}`;
+      writer.write({ type: "start-step" });
+      writer.write({ type: "text-start", id: textId });
+      writer.write({ type: "text-delta", id: textId, delta: replyText });
+      writer.write({ type: "text-end", id: textId });
+      writer.write({ type: "finish-step" });
+    },
+  });
+  return createUIMessageStreamResponse({ stream });
+}
+
+function extractIncomingSlashCandidateText(msg: UIMessage | undefined): string | null {
+  if (!msg || msg.role !== "user" || !Array.isArray(msg.parts)) return null;
+  const textChunks: string[] = [];
+  for (const part of msg.parts) {
+    if (!part || typeof part !== "object") continue;
+    const p = part as { type?: unknown; text?: unknown };
+    if (p.type === "file") {
+      // Do not treat multimodal/subtitle uploads as pure slash commands
+      return null;
+    }
+    if (p.type === "text" && typeof p.text === "string" && p.text.trim()) {
+      textChunks.push(p.text.trim());
+    }
+  }
+  if (textChunks.length !== 1) return null;
+  return textChunks[0]!;
+}
+
 export async function POST(request: NextRequest) {
   await connection();
   if (!isSameOriginMutation(request)) {
@@ -772,12 +820,59 @@ export async function POST(request: NextRequest) {
   const storageId =
     typeof body.storageId === "string" && body.storageId.trim() ? body.storageId.trim() : undefined;
 
+  const initialClientMessages = Array.isArray(body.messages) ? body.messages : [];
+  const initialClientLast = initialClientMessages[initialClientMessages.length - 1];
+  const isInitialApprovalOrToolContinuation =
+    body.mode === "approval" ||
+    body.mode === "tool_output" ||
+    Boolean(body.approvals?.length || body.approval || body.toolOutputs?.length) ||
+    (initialClientLast?.role === "assistant" &&
+      (extractApprovalDecisionsFromClientMessage(initialClientLast).length > 0 ||
+        extractClientToolOutputsFromClientMessage(initialClientLast).length > 0));
+
+  const incomingSlashTarget =
+    !isInitialApprovalOrToolContinuation && body.mode !== "regenerate"
+      ? body.message?.role === "user"
+        ? body.message
+        : initialClientLast?.role === "user"
+          ? initialClientLast
+          : undefined
+      : undefined;
+  const slashCandidateText = extractIncomingSlashCandidateText(incomingSlashTarget);
+  const parsedSlash = slashCandidateText ? parseCueSlashCommand(slashCandidateText) : null;
+
   if (demo) {
     const clientMessages = Array.isArray(body.messages)
       ? body.messages
       : body.message
         ? [body.message]
         : [];
+    if (parsedSlash) {
+      if (parsedSlash.kind === "unknown") {
+        return buildDeterministicSlashReplyStream(
+          clientMessages,
+          formatUnknownCueSlashCommandHint(parsedSlash.rawCommand),
+        );
+      }
+      if (parsedSlash.command === "new" && parsedSlash.args.length > 0) {
+        const rewritten: UIMessage = {
+          ...(incomingSlashTarget ?? { id: generateUserMessageId(), role: "user", parts: [] }),
+          role: "user",
+          parts: [{ type: "text", text: parsedSlash.args }],
+        };
+        const lib = await getCinemaLibraryData(storageId);
+        return buildDemoReplyStream([rewritten], lib.posterEntries, false, false);
+      }
+      if (parsedSlash.command === "help") {
+        return buildDeterministicSlashReplyStream(clientMessages, formatCueHelpDigest());
+      }
+      return buildDeterministicSlashReplyStream(
+        clientMessages,
+        parsedSlash.command === "new"
+          ? "演示模式下已开启新一段话题。"
+          : `演示模式暂不修改真实数据；自部署后可直接执行 \`/${parsedSlash.command}\`。`,
+      );
+    }
     const last = clientMessages[clientMessages.length - 1];
     const isDemoApproval =
       body.mode === "approval" ||
@@ -797,25 +892,161 @@ export async function POST(request: NextRequest) {
   const settings = getAccountScopedSettings(accountId);
   const llmCfg = await resolveAgentModelConfig(settings);
   const cfgErr = llmConfigError(llmCfg);
+
+  // Intercept "/" slash commands BEFORE `streamText` so slash commands NEVER leak to the LLM!
+  if (parsedSlash && !isSideThread) {
+    const clientContextForStream =
+      initialClientMessages.length > 0
+        ? initialClientMessages
+        : body.message
+          ? [body.message]
+          : [];
+
+    if (parsedSlash.kind === "known" && parsedSlash.command === "new" && parsedSlash.args.length > 0) {
+      if (cfgErr) {
+        return NextResponse.json({ error: cfgErr }, { status: 400 });
+      }
+      await executeCueSegmentRollover({
+        repo,
+        accountId,
+        onCancelBackgroundWork: () => cancelBackgroundReviewForLiveTurn(accountId),
+      });
+      const rewrittenUser: UIMessage = {
+        ...(incomingSlashTarget ?? { id: generateUserMessageId(), role: "user", parts: [] }),
+        role: "user",
+        parts: [{ type: "text", text: parsedSlash.args }],
+      };
+      if (body.message?.role === "user") {
+        body.message = rewrittenUser;
+      }
+      if (Array.isArray(body.messages) && body.messages.length > 0) {
+        body.messages = [...body.messages.slice(0, -1), rewrittenUser];
+      }
+    } else if (parsedSlash.kind === "known" && parsedSlash.command === "retry") {
+      const boundary = await readCueSegmentBoundary(repo, accountId);
+      const activeMsgs = await listActiveWindowMuseMessages(repo, accountId, {
+        after: boundary ? { createdAt: boundary.createdAt, id: boundary.id } : null,
+        maxMessages: 40,
+      });
+      const hasUserTurn = activeMsgs.some((m) => m.role === "user");
+      if (!hasUserTurn) {
+        return buildDeterministicSlashReplyStream(
+          clientContextForStream,
+          "当前新话题还没有可重试的对话。",
+        );
+      }
+      if (cfgErr) {
+        return NextResponse.json({ error: cfgErr }, { status: 400 });
+      }
+      body.mode = "regenerate";
+      delete body.message;
+      delete body.messageId;
+    } else {
+      const [cmdSkills, cmdBrainDocs, cmdModelLabel] = await Promise.all([
+        parsedSlash.kind === "known" && parsedSlash.command === "skills"
+          ? loadCueSkills(repo, accountId)
+          : Promise.resolve(undefined),
+        parsedSlash.kind === "known" && parsedSlash.command === "memory"
+          ? loadCueBrainDocs(repo, accountId)
+          : Promise.resolve(undefined),
+        parsedSlash.kind === "known" && parsedSlash.command === "status"
+          ? resolveCueModelLabel(accountId, false)
+          : Promise.resolve(undefined),
+      ]);
+      const slashRes = await executeCueSlashCommand({
+        parsed: parsedSlash,
+        accountId,
+        repo,
+        storageId: storageId ?? null,
+        modelLabel: cmdModelLabel,
+        skills: cmdSkills,
+        brainDocs: cmdBrainDocs,
+        onCancelBackgroundWork: () => cancelBackgroundReviewForLiveTurn(accountId),
+        forceCompact:
+          parsedSlash.kind === "known" && parsedSlash.command === "compact"
+            ? async () => {
+                const compactModel = cfgErr
+                  ? null
+                  : createAgentModel({
+                      ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
+                      ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
+                      ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
+                      providerName: "mediary-cue",
+                      ssrfPolicy: {
+                        blockPrivateAndLoopback: false,
+                        requireHttps: false,
+                      },
+                    });
+                return forceCompactCueThread({ repo, accountId, model: compactModel });
+              }
+            : undefined,
+      });
+      const replyText = slashRes.kind === "reply" ? slashRes.text : "已处理快捷指令。";
+      return buildDeterministicSlashReplyStream(clientContextForStream, replyText);
+    }
+  } else if (parsedSlash && isSideThread) {
+    const sideClientMsgs =
+      initialClientMessages.length > 0
+        ? initialClientMessages
+        : body.message
+          ? [body.message]
+          : [];
+    if (parsedSlash.kind === "unknown") {
+      return buildDeterministicSlashReplyStream(
+        sideClientMsgs,
+        formatUnknownCueSlashCommandHint(parsedSlash.rawCommand),
+      );
+    }
+    if (parsedSlash.command === "help") {
+      return buildDeterministicSlashReplyStream(sideClientMsgs, formatCueHelpDigest());
+    }
+    if (parsedSlash.command === "new" && parsedSlash.args.length > 0) {
+      const rewrittenSideUser: UIMessage = {
+        ...(incomingSlashTarget ?? { id: generateUserMessageId(), role: "user", parts: [] }),
+        role: "user",
+        parts: [{ type: "text", text: parsedSlash.args }],
+      };
+      body.message = rewrittenSideUser;
+      body.messages = [rewrittenSideUser];
+    } else {
+      return buildDeterministicSlashReplyStream(
+        sideClientMsgs,
+        "当前为临时侧边对话，主对话专属指令请在 `/cue` 主窗口执行。",
+      );
+    }
+  }
+
   if (cfgErr) {
     return NextResponse.json({ error: cfgErr }, { status: 400 });
   }
 
   const scope = await getActiveWorkspaceScope(storageId);
-  const [memories, operationalLessons, brainDocs, skills, acquisitionPrefs, threadState, threadEpochAtStart] =
-    await Promise.all([
-      repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
-      repo.listAgentMemories
-        ? repo.listAgentMemories({ accountId, scope: "global" }).catch(() => [])
-        : Promise.resolve([]),
-      loadCueBrainDocs(repo, accountId),
-      loadCueSkills(repo, accountId),
-      loadCueAcquisitionPrefs(settings),
-      !isSideThread && repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
-      !isSideThread
-        ? repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY)
-        : Promise.resolve(null),
-    ]);
+  const [
+    memories,
+    operationalLessons,
+    brainDocs,
+    skills,
+    acquisitionPrefs,
+    rawThreadState,
+    segmentBoundary,
+    threadEpochAtStart,
+  ] = await Promise.all([
+    repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
+    repo.listAgentMemories
+      ? repo.listAgentMemories({ accountId, scope: "global" }).catch(() => [])
+      : Promise.resolve([]),
+    loadCueBrainDocs(repo, accountId),
+    loadCueSkills(repo, accountId),
+    loadCueAcquisitionPrefs(settings),
+    !isSideThread && repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
+    !isSideThread ? readCueSegmentBoundary(repo, accountId) : Promise.resolve(null),
+    !isSideThread
+      ? repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY)
+      : Promise.resolve(null),
+  ]);
+  const { effectiveThreadState: threadState, effectiveAfter } = isSideThread
+    ? { effectiveThreadState: null, effectiveAfter: null }
+    : resolveActiveSegmentThreadState(rawThreadState, segmentBoundary);
 
   const workingWindowCap = isSideThread
     ? SIDE_THREAD_WINDOW_CAP
@@ -947,21 +1178,14 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "请输入要发送的消息内容" }, { status: 400 });
     }
   } else {
-    // ---- Server-Owned Single-Thread History ----
+    // ---- Server-Owned Single-Thread History (Scoped to Active Segment!) ----
     let dbRecords: Awaited<ReturnType<NonNullable<typeof repo.listMuseMessages>>> = [];
     if (repo.listMuseMessages) {
-      if (threadState?.compactedThroughCreatedAt && threadState.compactedThroughId) {
-        const afterRows = await repo.listMuseMessages(accountId, {
-          after: {
-            createdAt: threadState.compactedThroughCreatedAt,
-            id: threadState.compactedThroughId,
-          },
-          limit: 120,
+      if (effectiveAfter) {
+        dbRecords = await listActiveWindowMuseMessages(repo, accountId, {
+          after: effectiveAfter,
+          maxMessages: workingWindowCap + 8,
         });
-        dbRecords =
-          afterRows.length >= 120
-            ? await repo.listMuseMessages(accountId, { limit: workingWindowCap + 8 })
-            : afterRows;
       } else {
         const recent = await repo.listMuseMessages(accountId, {
           limit: workingWindowCap + 8,
