@@ -17,7 +17,7 @@ import {
   formatMonthDayLabel,
   formatRemainingMinutes,
   formatSourceLabel,
-  handleSourceRadioNavigation,
+  handleSourceMenuNavigation,
   pickPlaybackSource,
   playableMediaSources,
   resolveEpisodeRowState,
@@ -216,6 +216,7 @@ export function EpisodeGuide({
                   <Popover.Trigger asChild>
                     <button
                       type="button"
+                      aria-haspopup="menu"
                       aria-label={`选择第 ${epNum} 集片源：${formatSourceLabel(selectedSource, badges)}`}
                       className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-full bg-[var(--m2-paper-3)] px-2 py-0.5 text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)]"
                     >
@@ -230,7 +231,7 @@ export function EpisodeGuide({
                       collisionPadding={12}
                       className="z-[580] max-h-[var(--radix-popover-content-available-height)] w-[min(280px,calc(100vw-24px))] overflow-y-auto rounded-[14px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-1.5 text-xs text-[var(--m2-ink)] shadow-[var(--m2-shadow-overlay)]"
                     >
-                      <div role="radiogroup" aria-label="选择播放片源" onKeyDown={handleSourceRadioNavigation}>
+                      <div role="menu" aria-label="选择播放片源" onKeyDown={handleSourceMenuNavigation}>
                         {badges.map((badge, idx) => {
                           const checked = Boolean(badge.mediaSourceId && badge.mediaSourceId === selectedSource.mediaSourceId);
                           const available = Boolean(badge.playable && badge.mediaSourceId);
@@ -238,8 +239,9 @@ export function EpisodeGuide({
                             <Popover.Close asChild key={badge.mediaSourceId ?? `${badge.storageId}:${idx}`}>
                               <button
                                 type="button"
-                                role="radio"
+                                role="menuitemradio"
                                 aria-checked={checked}
+                                tabIndex={checked ? 0 : -1}
                                 disabled={!available}
                                 onClick={() => triggerPlay(badge.mediaSourceId, true)}
                                 className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-[8px] px-2.5 py-2 text-left hover:bg-[var(--m2-paper-3)] aria-checked:text-[var(--m2-accent-text)] disabled:cursor-default disabled:opacity-50"

@@ -66,11 +66,6 @@ vi.mock("react", async (importOriginal) => ({
     slots[idx] = { callback, deps };
     return callback;
   },
-  useEffectEvent<T extends unknown[]>(callback: (...args: T) => void) {
-    const ref = slot(() => ({ callback }))[1];
-    ref.callback = callback;
-    return (...args: T) => ref.callback(...args);
-  },
   useEffect(effect: () => void | (() => void), deps: readonly unknown[]) {
     const [idx, prev] = slot<readonly unknown[] | null>(() => null);
     if (prev && sameDeps(prev, deps)) return;
@@ -158,6 +153,13 @@ async function openSearch(initialQuery = "") {
   return render();
 }
 
+async function searchForDune() {
+  await openSearch("沙丘");
+  pressKey("Enter");
+  await vi.advanceTimersByTimeAsync(0);
+  return render();
+}
+
 function expectOpenDetail(item: DualSearchExternalItem) {
   expect(searchState.closeSearch).toHaveBeenCalledTimes(1);
   expect(searchState.openMediaSheet).toHaveBeenCalledExactlyOnceWith({ tmdbId: item.tmdbId, mediaType: item.mediaType });
@@ -220,12 +222,16 @@ describe("DualSearchModal", () => {
     await vi.advanceTimersByTimeAsync(0);
   });
 
-  it("searches a trimmed opening query once and aborts and resets when cleared", async () => {
+  it("prefills a legacy query without searching and aborts a submitted search when cleared", async () => {
     let completeSearch!: (value: Response) => void;
     fetchSearch.mockImplementationOnce(() => new Promise((resolve) => { completeSearch = resolve; }));
     const initial = await openSearch("  沙丘 ");
     expect(find(initial, "input")?.value).toBe("沙丘");
-    expect(renderToStaticMarkup(initial)).toContain("正在搜索「沙丘」");
+    expect(renderToStaticMarkup(initial)).toContain("按 Enter 搜索「沙丘」");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fetchSearch).not.toHaveBeenCalled();
+    pressKey("Enter");
+    expect(renderToStaticMarkup(render())).toContain("正在搜索「沙丘」");
     pressKey("Enter");
     await vi.advanceTimersByTimeAsync(1000);
     expect(fetchSearch).toHaveBeenCalledTimes(1);
@@ -243,9 +249,22 @@ describe("DualSearchModal", () => {
     expect(fetchSearch).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["HTTP", "network", "provider"])("retries an unchanged query on Enter after a %s error", async (failure) => {
+    if (failure === "network") fetchSearch.mockRejectedValueOnce(new Error("offline"));
+    else if (failure === "HTTP") fetchSearch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    else fetchSearch.mockResolvedValueOnce(Response.json({ query: "沙丘", external: [], providerError: "offline" }));
+    const failed = await searchForDune();
+    expect(renderToStaticMarkup(failed)).toContain("元数据搜索暂时不可用");
+    fetchSearch.mockResolvedValueOnce(response());
+    pressKey("Enter");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchSearch).toHaveBeenCalledTimes(2);
+    expect(renderToStaticMarkup(render())).toContain('aria-label="查看 沙丘 详情"');
+  });
+
   it.each([dune, owned])("opens the detail sheet from the $title row body", async (item) => {
     fetchSearch.mockResolvedValueOnce(response());
-    const tree = await openSearch("沙丘");
+    const tree = await searchForDune();
     const html = renderToStaticMarkup(tree);
     expect(html).toContain("↑↓ 选择 · Enter 查看详情 · 点右侧按钮直接获取 · Esc 关闭");
     expect(html).not.toMatch(/<button\b[^>]*>(?:(?!<\/button>)[\s\S])*<button\b/);
@@ -255,7 +274,7 @@ describe("DualSearchModal", () => {
 
   it("opens the highlighted row on Enter after results are shown", async () => {
     fetchSearch.mockResolvedValueOnce(response());
-    await openSearch("沙丘");
+    await searchForDune();
     pressKey("ArrowDown");
     pressKey("Enter");
     expectOpenDetail(owned);
@@ -265,7 +284,7 @@ describe("DualSearchModal", () => {
   it("queues acquisition via the right pill without closing or opening details", async () => {
     fetchSearch.mockResolvedValueOnce(response());
     vi.mocked(requestTrackingAction).mockResolvedValueOnce({ status: "requested", message: "已加入后台队列" });
-    await openSearch("沙丘");
+    await searchForDune();
     expect(clickButton((props) => props.children === "一键获取")).toHaveBeenCalledTimes(1);
     expect(requestTrackingAction).toHaveBeenCalledExactlyOnceWith({
       candidateId: dune.id, currentState: "can_request", storageId: "drive-1",
@@ -281,7 +300,7 @@ describe("DualSearchModal", () => {
 
   it("opens details from the owned item's right pill instead of acquiring", async () => {
     fetchSearch.mockResolvedValueOnce(response());
-    await openSearch("沙丘");
+    await searchForDune();
     expect(clickButton((props) => props.children === "打开详情")).toHaveBeenCalledTimes(1);
     expectOpenDetail(owned);
   });

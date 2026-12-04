@@ -43,7 +43,7 @@ function season(t: MediaTitle, seasonNumber: number): TrackedSeason {
   };
 }
 
-async function saveRun(repo: InMemoryWorkflowRepository, t: MediaTitle, s: TrackedSeason, run: { id: string; kind: WorkflowKind; status: WorkflowStatus; obtained: boolean }) {
+async function saveRun(repo: InMemoryWorkflowRepository, t: MediaTitle, s: TrackedSeason, run: { id: string; kind: WorkflowKind; status: WorkflowStatus; obtained: boolean; verifiedFileIds?: string[] }) {
   await repo.saveWorkflowRunSnapshot({
     ...scope,
     title: t,
@@ -57,7 +57,9 @@ async function saveRun(repo: InMemoryWorkflowRepository, t: MediaTitle, s: Track
       finishedAt: run.status === "succeeded" ? NOW : null,
       auditEvents: [],
     },
-    episodes: createEpisodeStates({ trackedSeasonId: s.id, seasonNumber: s.seasonNumber, totalEpisodes: 2, latestAiredEpisode: 2 }).map((e) => ({ ...e, obtained: run.obtained })),
+    episodes: createEpisodeStates({ trackedSeasonId: s.id, seasonNumber: s.seasonNumber, totalEpisodes: 2, latestAiredEpisode: 2 }).map((e, index) => ({
+      ...e, obtained: run.obtained, verifiedFileIds: index === 0 ? run.verifiedFileIds ?? [] : [],
+    })),
     resourceSnapshots: [],
     decisions: [],
     transferAttempts: [],
@@ -125,15 +127,62 @@ describe("getInProgressTitles", () => {
         fileIds: ["quark"], sizeBytes: 20, quality: "4K", runId: "seed_42", recordedAt: NOW,
       },
     ]);
+    await repo.setAccountSetting(scope.accountId, "drive_order", '["cs_quark","cs_primary"]');
+    const lan = await hub.getTitleHubView(42, scope.connectedStorageId);
+    expect(lan?.seasons[0]?.episodes[0]?.driveBadges?.map((badge) => badge.storageId)).toEqual(["cs_quark", "cs_primary"]);
     const view = await hub.getTitleHubView(42, scope.connectedStorageId, { allowProxyStreams: false });
     expect(view?.seasons[0]?.episodes[0]).toMatchObject({
       episodeCode: "S01E01",
       embyItemId: expect.any(String),
       driveBadges: [
-        { brandLabel: "115", mediaSourceId: encodeEmbyMediaSourceId(scope.connectedStorageId, "primary"), playable: true },
         { brandLabel: "夸克", mediaSourceId: encodeEmbyMediaSourceId("cs_quark", "quark"), playable: false },
+        { brandLabel: "115", mediaSourceId: encodeEmbyMediaSourceId(scope.connectedStorageId, "primary"), playable: true },
       ],
     });
+  });
+
+  it("merges every unique explicit and verified file on a drive, but never resurrects a tombstone", async () => {
+    const owned = title(43, "Owned");
+    const tracked = season(owned, 1);
+    await saveRun(repo, owned, tracked, { id: "r43", kind: "type2_init", status: "succeeded", obtained: true,
+      verifiedFileIds: ["same", "legacy"] });
+    await repo.upsertConnectedStorage({ id: scope.connectedStorageId, accountId: scope.accountId, provider: "pan115",
+      providerUid: "115-43", payload: {}, createdAt: NOW });
+    const row = { trackedSeasonId: tracked.id, episodeCode: "S01E01", storageId: scope.connectedStorageId,
+      fileIds: [], sizeBytes: 50, quality: "4K", runId: "r43", recordedAt: NOW };
+    const episode = async () => (await hub.getTitleHubView(43))?.seasons[0]?.episodes[0];
+    await repo.upsertEpisodeCopies([row]);
+    expect((await episode())?.driveBadges?.map((badge) => [badge.fileId, badge.playable])).toEqual([
+      ["same", true], ["legacy", true],
+    ]);
+    await repo.upsertEpisodeCopies([{ ...row, fileIds: ["", "same", "alternate", "same"] }]);
+    expect((await episode())?.driveBadges?.map((badge) => [badge.fileId, badge.playable])).toEqual([
+      ["same", true], ["alternate", true], ["legacy", true],
+    ]);
+    await repo.upsertEpisodeCopies([{ ...row, fileStatus: "missing_on_drive" }]);
+    const missing = await episode();
+    expect(missing?.embyItemId).toBeUndefined();
+    expect(missing?.allMissingOnDrive).toBe(true);
+    expect(missing?.driveBadges?.map((badge) => [badge.fileId, badge.playable, badge.fileStatus])).toEqual([
+      ["same", false, "missing_on_drive"], ["alternate", false, "missing_on_drive"],
+    ]);
+  });
+
+  it("recognizes a copies-only movie with a noncanonical episode code", async () => {
+    const movie: MediaTitle = { ...title(44, "A movie"), id: "tmdb_movie_44", type: "movie" };
+    const tracked = season(movie, 1);
+    await saveRun(repo, movie, tracked, { id: "r44", kind: "type2_init", status: "succeeded", obtained: false });
+    await repo.upsertConnectedStorage({ id: scope.connectedStorageId, accountId: scope.accountId, provider: "pan115",
+      providerUid: "115-44", payload: {}, createdAt: NOW });
+    const copy = { trackedSeasonId: tracked.id, episodeCode: "S01E03", storageId: scope.connectedStorageId,
+      fileIds: ["movie"], sizeBytes: 50, quality: "4K", runId: "r44", recordedAt: NOW };
+    await repo.upsertEpisodeCopies([copy]);
+    expect(await hub.getDetailView(44)).toMatchObject({ kind: "movie", obtained: true, state: "acquired", embyItemId: expect.any(String),
+      driveBadges: [expect.objectContaining({ fileId: "movie", playable: true })] });
+    await repo.upsertEpisodeCopies([{ ...copy, fileStatus: "missing_on_drive" }]);
+    const missing = await hub.getDetailView(44);
+    expect(missing).toMatchObject({ kind: "movie", obtained: true, allMissingOnDrive: true });
+    expect(missing).not.toHaveProperty("embyItemId");
   });
 
   it("a title still being fetched is 获取中 — also when a replace run of it is queued too", async () => {

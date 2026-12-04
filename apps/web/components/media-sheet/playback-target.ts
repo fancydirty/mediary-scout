@@ -127,18 +127,19 @@ export function formatSourceLabel(source: SourceSpec, peers: readonly SourceSpec
     .filter(Boolean).join(" · ");
 }
 
-// In the play-now pickers, arrows move focus without starting playback.
-export function handleSourceRadioNavigation(event: KeyboardEvent<HTMLDivElement>) {
+// These are play-now menus, not form radios: arrows navigate, Enter/Space activates.
+export function handleSourceMenuNavigation(event: KeyboardEvent<HTMLDivElement>) {
   const { key } = event;
-  if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return;
-  const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="radio"]:not(:disabled)'));
+  if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(key)) return;
+  const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="menuitemradio"]:not(:disabled)'));
   if (buttons.length === 0) return;
   const active = buttons.findIndex((button) => button === event.target);
-  const step = key === "ArrowUp" || key === "ArrowLeft" ? -1 : 1;
-  const next = key === "Home" ? 0 : key === "End" ? buttons.length - 1 :
-    (active + step + buttons.length) % buttons.length;
+  const next = key === "Home" || (active < 0 && key === "ArrowDown") ? 0 :
+    key === "End" || active < 0 ? buttons.length - 1 :
+      (active + (key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
   event.preventDefault();
   event.stopPropagation();
+  for (const [index, button] of buttons.entries()) button.tabIndex = index === next ? 0 : -1;
   buttons[next]?.focus();
 }
 
@@ -153,8 +154,7 @@ export function pickPlaybackSource(
   preferredStorageId?: string,
   mediaSourceId?: string,
 ): MediaSourceOption | undefined {
-  return sources.find((source) => source.mediaSourceId === mediaSourceId &&
-    (!preferredStorageId || source.storageId === preferredStorageId)) ??
+  return sources.find((source) => source.mediaSourceId === mediaSourceId) ??
     sources.find((source) => source.storageId === preferredStorageId) ?? sources[0];
 }
 

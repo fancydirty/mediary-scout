@@ -23,10 +23,10 @@ import {
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
   createDetailSourceInventory,
+  detailPlaybackAvailability,
   getDetailView,
   loadDetailEpisodeCopies,
   type DetailView,
-  type EpisodeDriveBadge,
   type SheetEpisodeDisplayState,
   type TitleHubEpisode,
 } from "../../../../lib/library-catalog";
@@ -35,7 +35,6 @@ import {
   getCurrentAccountId,
   getWorkflowRepository,
   isRemoteRequest,
-  resolveGlobalWorkspace,
 } from "../../../../lib/workflow-runtime";
 
 export interface EpisodePlaybackInfo {
@@ -108,14 +107,13 @@ export async function GET(
     return NextResponse.json({ error: "invalid tmdbId" }, { status: 400 });
   }
 
-  const w = request.nextUrl.searchParams.get("w") ?? undefined;
   const tRaw = request.nextUrl.searchParams.get("t");
   const typeHint: MediaType | undefined =
     tRaw === "movie" || tRaw === "tv" || tRaw === "anime" ? tRaw : undefined;
 
-  const workspace = await resolveGlobalWorkspace(w);
   const allowProxyStreams = !isRemoteRequest(await headers());
-  const view = await getDetailView(tmdbId, workspace.connectedStorageId ?? undefined, typeHint, {
+  // Theater and Virtual Emby both resolve titles across the account, even for old ?w= links.
+  let view = await getDetailView(tmdbId, undefined, typeHint, {
     allowProxyStreams,
   });
 
@@ -127,23 +125,6 @@ export async function GET(
   const playbackTokens: Record<string, string> = {};
   const hasAuthenticatedAccount = Boolean(accountId && accountId !== "acct_unauthenticated");
   const virtualEmbyEnabled = !demo && hasAuthenticatedAccount && (await isVirtualEmbyEnabled(repo));
-
-  if (virtualEmbyEnabled && accountId) {
-    const masterToken = await ensureVirtualEmbyToken(repo, accountId);
-    const mint = (itemId?: string) => {
-      if (!itemId || playbackTokens[itemId]) return;
-      playbackTokens[itemId] = createVirtualEmbyPlaybackToken({ masterToken, accountId, itemId });
-    };
-    if (view.kind === "movie") {
-      mint(view.embyItemId);
-    } else {
-      for (const s of view.seasons) {
-        for (const ep of s.episodes) {
-          mint(ep.embyItemId);
-        }
-      }
-    }
-  }
 
   const mediaType: MediaType = view.kind === "movie" ? "movie" : (view.mediaType ?? "tv");
   const progressRows =
@@ -207,33 +188,53 @@ export async function GET(
         : Promise.resolve(null),
     ]);
 
-    const seasonIdSet = new Set<string>();
-    for (const st of trackedStates) {
-      if (st.title.tmdbId !== tmdbId || st.title.type !== mediaType) continue;
-      seasonIdSet.add(st.season.id);
-    }
-    if (view.kind === "tv") {
-      for (const s of view.seasons) {
-        if (s.trackedSeasonId) seasonIdSet.add(s.trackedSeasonId);
+    const matchingStates = trackedStates.filter((st) => st.title.tmdbId === tmdbId && st.title.type === mediaType);
+    if (matchingStates.length > 0) {
+      sourceInventory = createDetailSourceInventory({
+        copies: await loadDetailEpisodeCopies(repo, matchingStates.map((st) => st.season.id)),
+        storages,
+        driveOrderRaw,
+        trackedStates: matchingStates,
+        allowProxyStreams,
+        isMovie: view.kind === "movie",
+      });
+      const inventory = sourceInventory;
+      const withSources = <T extends { obtained: boolean; embyItemId?: string; allMissingOnDrive?: boolean }>(
+        row: T, code: string, itemId: () => string | undefined,
+      ) => {
+        const driveBadges = inventory.badgesFor(code);
+        const { obtained, hasPlayableFile, allMissingOnDrive } = detailPlaybackAvailability(row.obtained, driveBadges);
+        const { embyItemId: _id, allMissingOnDrive: _missing, ...rest } = row;
+        const id = hasPlayableFile ? itemId() : undefined;
+        return { ...rest, driveBadges, obtained, ...(id ? { embyItemId: id } : {}),
+          ...(allMissingOnDrive ? { allMissingOnDrive: true } : {}) };
+      };
+      if (view.kind === "movie") {
+        const movie = withSources(view, "MOVIE", () => buildEmbyItemId({ kind: "movie", tmdbId }));
+        view = movie.obtained && movie.state === "missing" ? { ...movie, state: "acquired" } : movie;
+      } else {
+        const seriesType = view.mediaType ?? "tv";
+        view = { ...view, seasons: view.seasons.map((season) => ({
+          ...season,
+          episodes: season.episodes.map((ep) => withSources(ep, ep.episodeCode, () => {
+            const episodeNumber = Number(/E(\d+)$/i.exec(ep.episodeCode)?.[1] ?? 0);
+            return episodeNumber > 0 ? buildEmbyItemId({ kind: "episode", mediaType: seriesType, tmdbId,
+              seasonNumber: season.seasonNumber, episodeNumber }) : undefined;
+          })),
+        })) };
       }
     }
-    sourceInventory = createDetailSourceInventory({
-      copies: await loadDetailEpisodeCopies(repo, [...seasonIdSet]),
-      storages,
-      driveOrderRaw,
-      activeStorageId: workspace.connectedStorageId ?? null,
-      allowProxyStreams,
-      isMovie: view.kind === "movie",
-    });
   }
 
-  const getDriveBadges = (code: string, fallback?: EpisodeDriveBadge[]) => {
-    if (!sourceInventory?.sourcesByCode.has(code.toUpperCase())) return fallback;
-    return sourceInventory.badgesFor(code, fallback?.map((badge) => ({
-      ...badge,
-      fileIds: badge.fileId ? [badge.fileId] : [],
-    })));
-  };
+  if (virtualEmbyEnabled && accountId) {
+    const masterToken = await ensureVirtualEmbyToken(repo, accountId);
+    const mint = (itemId?: string) => {
+      if (!itemId || playbackTokens[itemId]) return;
+      playbackTokens[itemId] = createVirtualEmbyPlaybackToken({ masterToken, accountId, itemId });
+    };
+    if (view.kind === "movie") mint(view.embyItemId);
+    else for (const season of view.seasons) for (const ep of season.episodes) mint(ep.embyItemId);
+  }
 
   const driveSubtitles: Array<{
     id: string;
@@ -405,7 +406,7 @@ export async function GET(
     view.kind === "movie"
       ? {
           ...view,
-          driveBadges: getDriveBadges("MOVIE", view.driveBadges) ?? [],
+          driveBadges: view.driveBadges ?? [],
           overview: view.overview || titleEnrichment?.overview || "",
           genres,
           runtimeMinutes,
@@ -427,9 +428,7 @@ export async function GET(
                 .sort((a, b) => a.episodeNumber - b.episodeNumber)
                 .map((tmdbEp) => {
                   const code = `S${String(season.seasonNumber).padStart(2, "0")}E${String(tmdbEp.episodeNumber).padStart(2, "0")}`;
-                  const isAired = tmdbEp.airDate && /^\d{4}-\d{2}-\d{2}$/.test(tmdbEp.airDate)
-                    ? tmdbEp.airDate <= today
-                    : tmdbEp.episodeNumber <= season.latestAiredEpisode;
+                  const isAired = isEpisodeAired(tmdbEp.airDate, today, tmdbEp.episodeNumber <= season.latestAiredEpisode);
                   return {
                     episodeCode: code,
                     title: tmdbEp.name,
@@ -452,55 +451,48 @@ export async function GET(
               };
             }
 
+            const episodes = season.episodes.map<TitleHubEpisode>((ep) => {
+              const epNum = Number(
+                /E(\d+)$/i.exec(ep.episodeCode)?.[1] ?? /(\d+)$/.exec(ep.episodeCode)?.[1] ?? 0,
+              );
+              const tmdbEp = epNum > 0 ? tmdbEpByNum.get(epNum) : undefined;
+              const realTitle =
+                normalizeRealEpisodeTitle(tmdbEp?.name, epNum, ep.episodeCode) ??
+                normalizeRealEpisodeTitle(ep.title, epNum, ep.episodeCode);
+              const airDate = tmdbEp?.airDate ?? ep.airDate ?? null;
+              const hasPlayToken = Boolean(ep.embyItemId && playbackTokens[ep.embyItemId]);
+              const isAhead = ep.obtained &&
+                (ep.displayState === "provider_ahead" ||
+                  (season.latestAiredEpisode > 0 && epNum > season.latestAiredEpisode) ||
+                  ep.airStatus === "unaired");
+              const isAired = isEpisodeAired(airDate, today, ep.airStatus !== "unknown"
+                ? ep.airStatus === "aired"
+                : ep.displayState !== "unaired" && epNum <= season.latestAiredEpisode);
+              const unobtainedState = isAired ? "missing_aired" : "unaired";
+              const sheetState: SheetEpisodeDisplayState = ep.allMissingOnDrive
+                ? "missing_on_drive"
+                : ep.obtained && !hasPlayToken && repairable
+                  ? "preparing"
+                  : isAhead
+                    ? "provider_ahead"
+                    : ep.obtained ? "playable" : unobtainedState;
+              return {
+                ...ep,
+                airStatus: ep.obtained ? ep.airStatus : isAired ? "aired" : "unaired",
+                displayState: ep.obtained ? ep.displayState : unobtainedState,
+                realTitle,
+                airDate,
+                stillPath: tmdbEp?.stillPath ?? null,
+                overview: tmdbEp?.overview?.trim() || null,
+                runtimeMinutes: tmdbEp?.runtimeMinutes ?? null,
+                sheetState,
+              };
+            });
             return {
               ...season,
-              episodes: season.episodes.map((ep) => {
-                const epNum = Number(
-                  /E(\d+)$/i.exec(ep.episodeCode)?.[1] ?? /(\d+)$/.exec(ep.episodeCode)?.[1] ?? 0,
-                );
-                const tmdbEp = epNum > 0 ? tmdbEpByNum.get(epNum) : undefined;
-                const realTitle =
-                  normalizeRealEpisodeTitle(tmdbEp?.name, epNum, ep.episodeCode) ??
-                  normalizeRealEpisodeTitle(ep.title, epNum, ep.episodeCode);
-                const airDate = tmdbEp?.airDate ?? ep.airDate ?? null;
-                const stillPath = tmdbEp?.stillPath ?? null;
-                const overview = tmdbEp?.overview?.trim() ? tmdbEp.overview.trim() : null;
-                const epRuntimeMinutes = tmdbEp?.runtimeMinutes ?? null;
-                const hasPlayToken = Boolean(ep.embyItemId && playbackTokens[ep.embyItemId]);
-                const isAhead =
-                  ep.obtained &&
-                  (ep.displayState === "provider_ahead" ||
-                    (season.latestAiredEpisode > 0 && epNum > season.latestAiredEpisode) ||
-                    ep.airStatus === "unaired");
-                const isUnaired =
-                  !ep.obtained &&
-                  (ep.airStatus === "unaired" ||
-                    ep.displayState === "unaired" ||
-                    (ep.airStatus !== "aired" &&
-                      Boolean(airDate && /^\d{4}-\d{2}-\d{2}$/.test(airDate) && airDate > today)));
-                const sheetState: SheetEpisodeDisplayState = ep.allMissingOnDrive
-                  ? "missing_on_drive"
-                  : ep.obtained && !hasPlayToken && repairable
-                    ? "preparing"
-                    : isAhead
-                      ? "provider_ahead"
-                      : ep.obtained
-                        ? "playable"
-                        : isUnaired
-                          ? "unaired"
-                          : "missing_aired";
-                const driveBadges = getDriveBadges(ep.episodeCode, ep.driveBadges);
-                return {
-                  ...ep,
-                  ...(driveBadges ? { driveBadges } : {}),
-                  realTitle,
-                  airDate,
-                  stillPath,
-                  overview,
-                  runtimeMinutes: epRuntimeMinutes,
-                  sheetState,
-                };
-              }),
+              episodes,
+              obtainedCount: episodes.filter((ep) => ep.obtained).length,
+              missingAiredCount: episodes.filter((ep) => ep.sheetState === "missing_aired").length,
             };
           }),
         };
@@ -525,6 +517,10 @@ export async function GET(
     },
     { headers: { "Cache-Control": "no-store" } },
   );
+}
+
+function isEpisodeAired(airDate: string | null | undefined, today: string, fallback: boolean): boolean {
+  return airDate && /^\d{4}-\d{2}-\d{2}$/.test(airDate) ? airDate <= today : fallback;
 }
 
 type SheetSubtitleInput = Pick<LocalSubtitle, "id" | "isForced" | "title" | "fileName" | "seasonNumber" | "episodeCode" | "language" | "isHearingImpaired"> & { ext: string; source: "local" | "drive"; deletable: boolean };

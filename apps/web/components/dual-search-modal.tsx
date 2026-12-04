@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Film, Loader2, Search, X } from "lucide-react";
 import type { DualSearchExternalItem, DualSearchResponse } from "../app/api/search/route";
 import { requestSeriesAction, requestTrackingAction } from "../app/actions";
@@ -89,29 +89,12 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
     }
   };
 
-  const searchOnOpen = useEffectEvent(() => {
-    const initialQuery = searchInitialQuery.trim();
-    setQuery(initialQuery);
-    if (initialQuery) void runSearch(initialQuery);
-  });
-
   useEffect(() => {
-    if (!searchOpen) {
-      setQuery("");
-      resetSearch();
-      return;
-    }
-    let cancelled = false;
-    // Skip the discarded effect setup in Strict Mode before starting a request.
-    queueMicrotask(() => {
-      if (!cancelled) searchOnOpen();
-    });
-    return () => {
-      cancelled = true;
-      activeSearchRef.current?.controller.abort();
-      activeSearchRef.current = null;
-    };
-  }, [searchOpen, resetSearch]);
+    resetSearch();
+    // A legacy ?q= deep link is a draft, just like text the user typed.
+    setQuery(searchOpen ? searchInitialQuery.trim() : "");
+    return () => activeSearchRef.current?.controller.abort();
+  }, [searchOpen, searchInitialQuery, resetSearch]);
 
   const trimmed = query.trim();
   const searchingCurrentQuery = pendingQuery === trimmed;
@@ -180,7 +163,9 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
       const currentQuery = event.currentTarget.value.trim();
       if (!currentQuery) return;
       event.preventDefault();
-      if (shouldSearchBeforeEnter({ query: currentQuery, loading: loadingRef.current, resultsQuery: dataRef.current.query })) {
+      const result = dataRef.current;
+      if (shouldSearchBeforeEnter({ query: currentQuery, loading: loadingRef.current,
+        resultsQuery: result.providerError ? "" : result.query })) {
         void runSearch(currentQuery);
         return;
       }

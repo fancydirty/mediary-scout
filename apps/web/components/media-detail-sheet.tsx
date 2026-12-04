@@ -31,7 +31,7 @@ import { tmdbImageUrl } from "../lib/tmdb-image-url";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { Button } from "./ui/button";
 import { useCinemaOverlay, type MediaSheetTarget } from "./cinema-overlay-context";
-import type { CinemaWebPlayerSyncInfo, MediaSourceOption } from "./cinema-web-player";
+import type { CinemaWebPlayerHandle, CinemaWebPlayerSyncInfo, MediaSourceOption } from "./cinema-web-player";
 import { EpisodeGuide } from "./media-sheet/episode-guide";
 import {
   episodeNumFromCode,
@@ -188,6 +188,7 @@ export function MediaDetailSheet({
   const [overviewExpanded, setOverviewExpanded] = useState(false);
   const [playMenuOpen, setPlayMenuOpen] = useState(false);
   const [webPlayItem, setWebPlayItem] = useState<ActivePlayTarget | null>(null);
+  const webPlayerRef = useRef<CinemaWebPlayerHandle>(null);
   const [selectedMovieSource, setSelectedMovieSource] = useState<string>();
   const [preferredStorageId, setPreferredStorageId] = useState<string>();
   const [episodeSourceOverrides, setEpisodeSourceOverrides] = useState<Record<string, string>>({});
@@ -654,6 +655,7 @@ export function MediaDetailSheet({
       }
 
       if (mode === "web") {
+        webPlayerRef.current?.flushProgress();
         setWebPlayItem({
           embyItemId,
           token,
@@ -711,12 +713,12 @@ export function MediaDetailSheet({
   }, [desktopMpvReady, launchPlayer, loading, mediaTarget, payload, primaryPlay, view]);
 
   const handleAcquisitionResult = (status: string, session: number) => {
+    refreshActivity();
     if (session !== openSessionSeqRef.current) return;
     if (["requested", "queued", "reserved", "active_workflow"].includes(status)) {
       setPayload((prev) => prev ? { ...prev, view: { ...prev.view, acquiring: true } } : prev);
       reloadMediaSheet();
     }
-    refreshActivity();
   };
 
   const acquireSeason = async (seasonNumber: number) => {
@@ -823,6 +825,7 @@ export function MediaDetailSheet({
   const handleCloseSheet = useCallback(() => {
     const shouldRefresh = playedDuringSessionRef.current;
     playedDuringSessionRef.current = false;
+    webPlayerRef.current?.flushProgress();
     setWebPlayItem(null);
     closeMediaSheet();
     if (shouldRefresh) {
@@ -1073,7 +1076,12 @@ export function MediaDetailSheet({
                         value={badge.mediaSourceId}
                         checked={Boolean(badge.mediaSourceId && badge.mediaSourceId === activeMovieSource?.mediaSourceId)}
                         disabled={!badge.playable || !badge.mediaSourceId}
-                        onChange={() => setSelectedMovieSource(badge.mediaSourceId)}
+                        onChange={() => {
+                          if (!badge.mediaSourceId) return;
+                          if (!webPlayerRef.current?.selectSource(badge.mediaSourceId)) {
+                            setSelectedMovieSource(badge.mediaSourceId);
+                          }
+                        }}
                         className="peer sr-only"
                       />
                       <span className="inline-flex min-h-8 cursor-pointer items-center rounded-full border border-[var(--m2-rule)] px-3 text-xs text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-2)] peer-checked:border-[var(--m2-accent)]/45 peer-checked:bg-[var(--m2-accent-soft)] peer-checked:text-[var(--m2-accent-text)] peer-focus-visible:outline-2 peer-focus-visible:outline-[var(--m2-accent)] peer-disabled:cursor-default peer-disabled:opacity-55">
@@ -1112,7 +1120,8 @@ export function MediaDetailSheet({
                 return (
                   <div className="mt-5">
                     <CinemaWebPlayer
-                      key={webPlayItem.embyItemId}
+                      ref={webPlayerRef}
+                      itemId={webPlayItem.embyItemId}
                       url={webPlayItem.url}
                       title={webPlayItem.title}
                       tmdbId={view.tmdbId}
@@ -1324,15 +1333,17 @@ export function MediaDetailSheet({
                   indexAttemptSettled={indexAttemptSettled}
                   onSelectSeason={setActiveSeason}
                   onAcquireSeason={(seasonNumber) => void acquireSeason(seasonNumber)}
-                  onPlayEpisode={(epTarget) =>
+                  onPlayEpisode={(epTarget) => {
+                    if (epTarget.rememberSource && epTarget.mediaSourceId && epTarget.embyItemId === webPlayItem?.embyItemId &&
+                      webPlayerRef.current?.selectSource(epTarget.mediaSourceId)) return;
                     launchPlayer(
                       epTarget.embyItemId,
                       epTarget.token,
                       epTarget.title,
                       desktopMpvReady ? "mpv" : "web",
                       epTarget,
-                    )
-                  }
+                    );
+                  }}
                   onDemoPlay={notifyDemoPlay}
                   onEnablePlayback={navigateToEnablePlayback}
                 />

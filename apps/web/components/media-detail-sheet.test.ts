@@ -1,0 +1,225 @@
+import { Children, isValidElement, type ComponentProps, type ReactElement, type ReactNode, type RefObject } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { requestTrackingAction } from "../app/actions";
+import type { MediaSheetResponse, MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
+import { CinemaWebPlayer, type CinemaWebPlayerProps } from "./cinema-web-player";
+import type { MediaSheetTarget } from "./cinema-overlay-context";
+import { MediaDetailSheet } from "./media-detail-sheet";
+import { EpisodeGuide } from "./media-sheet/episode-guide";
+import { Button } from "./ui/button";
+
+vi.mock("next/dynamic", () => ({ default: () => "mock-player" }));
+vi.mock("next/navigation", () => ({ useRouter: () => router }));
+vi.mock("./cinema-overlay-context", () => ({ useCinemaOverlay: () => overlay }));
+vi.mock("../app/actions", () => ({
+  requestTrackingAction: vi.fn(), requestSeriesAction: vi.fn(), requestSeasonAction: vi.fn(), untrackTitleAction: vi.fn(),
+}));
+
+// As in the search tests, drive the actual component handlers without needing a DOM.
+let current: ReturnType<typeof hookHarness>;
+function hookHarness() {
+  let cursor = 0;
+  const slots: unknown[] = [];
+  const pending: Array<() => void> = [];
+  const cleanups = new Map<number, () => void>();
+  function slot<T>(init: () => T): [number, T] {
+    const idx = cursor++;
+    if (!(idx in slots)) slots[idx] = init();
+    return [idx, slots[idx] as T];
+  }
+  function changed(a?: readonly unknown[], b?: readonly unknown[]) {
+    return !a || !b || a.length !== b.length || a.some((value, i) => !Object.is(value, b[i]));
+  }
+  function memo<T>(init: () => T, deps: readonly unknown[]) {
+    const [, cell] = slot(() => ({ value: init(), deps }));
+    if (changed(cell.deps, deps)) Object.assign(cell, { value: init(), deps });
+    return cell.value;
+  }
+  function effect(run: () => void | (() => void), deps?: readonly unknown[]) {
+    const [idx, cell] = slot(() => ({ deps: undefined as readonly unknown[] | undefined }));
+    if (!changed(cell.deps, deps)) return;
+    cell.deps = deps;
+    pending.push(() => {
+      cleanups.get(idx)?.();
+      cleanups.delete(idx);
+      const cleanup = run();
+      if (cleanup) cleanups.set(idx, cleanup);
+    });
+  }
+  return {
+    slot, memo, effect, slots,
+    render<T>(run: () => T) {
+      current = this;
+      cursor = 0;
+      const tree = run();
+      for (const execute of pending.splice(0)) execute();
+      return tree;
+    },
+    unmount() { for (const cleanup of cleanups.values()) cleanup(); },
+  };
+}
+
+vi.mock("react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react")>()),
+  useId: () => "test-source-group",
+  useState<T>(initial: T | (() => T)) {
+    const [i, value] = current.slot(() => typeof initial === "function" ? (initial as () => T)() : initial);
+    const { slots } = current;
+    return [value, (next: T | ((prev: T) => T)) => {
+      slots[i] = typeof next === "function" ? (next as (prev: T) => T)(slots[i] as T) : next;
+    }];
+  },
+  useRef: <T,>(value: T) => current.slot(() => ({ current: value }))[1],
+  useMemo: <T,>(init: () => T, deps: readonly unknown[]) => current.memo(init, deps),
+  useCallback: <T,>(cb: T, deps: readonly unknown[]) => current.memo(() => cb, deps),
+  useEffect: (run: () => void, deps?: readonly unknown[]) => current.effect(run, deps),
+  useLayoutEffect: (run: () => void, deps?: readonly unknown[]) => current.effect(run, deps),
+  useEffectEvent<T extends unknown[]>(cb: (...args: T) => void) {
+    const [, cell] = current.slot(() => ({ cb }));
+    cell.cb = cb;
+    return (...args: T) => cell.cb(...args);
+  },
+  useImperativeHandle<T>(ref: RefObject<T | null> | undefined, init: () => T) {
+    current.effect(() => { if (ref) ref.current = init(); });
+  },
+}));
+
+const overlay = { mediaTarget: null as MediaSheetTarget | null, refreshActivity: vi.fn(), closeMediaSheet: vi.fn(),
+  dismissMediaSheetForNavigation: vi.fn(), showToast: vi.fn() };
+const router = { refresh: vi.fn(), push: vi.fn() };
+const fetchMock = vi.fn<typeof fetch>();
+const sourceBadges = ["a", "b"].map((id) => ({ storageId: id, fileId: id, mediaSourceId: id, label: id, playable: true, quality: null, sizeBytes: 100 }));
+const meta = { tmdbId: 42, title: "Title", originalTitle: "Title", year: 2026, overview: "", posterPath: null,
+  backdropPath: null, acquiring: false };
+const subtitle = (id: string, episodeNumber: number, isDefault = false): MediaSheetSubtitle => ({ id, displayTitle: id, language: "eng",
+  ext: "vtt", episodeCode: `S01E0${episodeNumber}`, seasonNumber: 1, source: "local", deletable: true, isDefault });
+function makePayload(kind: "movie" | "tv", obtained = true): MediaSheetResponse {
+  const view: MediaSheetResponse["view"] = kind === "movie"
+    ? { ...meta, kind, obtained, state: obtained ? "acquired" : "untracked", releaseDate: null,
+      ...(obtained ? { embyItemId: "mov_42", driveBadges: sourceBadges } : {}) }
+    : { ...meta, kind, aggregate: "complete", airing: false, untrackedSeasonNumbers: [], seasons: [{
+      seasonNumber: 1, totalEpisodes: 2, latestAiredEpisode: 2, tracked: true, status: "completed", trackedSeasonId: "tmdb_tv_42_s1",
+      obtainedCount: 2, missingAiredCount: 0, episodes: [1, 2].map((n) => ({ episodeCode: `S01E0${n}`, airStatus: "aired",
+        obtained: true, metadataStatus: "confirmed", verifiedFileCount: 1, displayState: "obtained", embyItemId: `ep_tv_42_1_${n}`,
+        driveBadges: sourceBadges })),
+    }] };
+  return { view, genres: [], runtimeMinutes: null, playbackTokens: obtained ? { mov_42: "tok", ep_tv_42_1_1: "tok1", ep_tv_42_1_2: "tok2" } : {},
+    subtitleCount: 3, subtitles: [subtitle("default", 1, true), subtitle("chosen", 1), subtitle("next", 2, true)],
+    progressByEpisode: {}, isDemo: false, virtualEmbyEnabled: true,
+    playbackIndex: { obtainedEpisodes: 1, indexedEpisodes: 1, unindexedEpisodes: 0, repairable: false } };
+}
+
+function find<P>(node: ReactNode, match: (node: ReactElement<P>) => boolean): ReactElement<P> | undefined {
+  if (!isValidElement<P & { children?: ReactNode }>(node)) return undefined;
+  if (match(node)) return node;
+  for (const child of Children.toArray(node.props.children)) {
+    const found = find(child, match);
+    if (found) return found;
+  }
+}
+function click(tree: ReactNode, button: string) {
+  const el = find<ComponentProps<"button">>(tree, ({ type, props }) => (type === "button" || type === Button) &&
+    Children.toArray(props.children).at(-1) === button);
+  el!.props.onClick!({} as React.MouseEvent<HTMLButtonElement>);
+}
+const playerElement = (tree: ReactNode) => find<CinemaWebPlayerProps>(tree, ({ type }) => type === "mock-player")!;
+
+let sheet: ReturnType<typeof hookHarness>;
+let player: ReturnType<typeof hookHarness>;
+const renderSheet = () => sheet.render(() => MediaDetailSheet({}));
+const renderPlayer = (props: CinemaWebPlayerProps) => player.render(() => CinemaWebPlayer(props));
+async function open(payload: MediaSheetResponse) {
+  overlay.mediaTarget = { tmdbId: payload.view.tmdbId, mediaType: payload.view.kind };
+  fetchMock.mockImplementation(async (url) => String(url).startsWith("/api/media/") ? Response.json(payload) : Response.json({}));
+  renderSheet();
+  await vi.advanceTimersByTimeAsync(0);
+  return renderSheet();
+}
+function videoProps(node: ReactNode) {
+  return find<{
+    src: string; autoPlay: boolean; ref: RefObject<HTMLVideoElement>; onLoadedMetadata: (event: { currentTarget: HTMLVideoElement }) => void;
+  }>(node, ({ props }) => !!props.onLoadedMetadata)!.props;
+}
+function trackUrl(node: ReactNode) {
+  return find<ComponentProps<"track">>(node, ({ type }) => type === "track")?.props.src;
+}
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.useFakeTimers();
+  vi.stubGlobal("fetch", fetchMock);
+  vi.stubGlobal("window", { location: { origin: "http://localhost" }, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    setInterval, clearInterval, localStorage: { getItem: () => null, setItem: vi.fn() } });
+  vi.stubGlobal("document", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+  sheet = hookHarness();
+  player = hookHarness();
+});
+afterEach(() => {
+  sheet.unmount();
+  player.unmount();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe("Theater playback and acquisitions", () => {
+  it("hot-swaps the movie from the hero radio at the live position, preserving captions and pause", async () => {
+    click(await open(makePayload("movie")), "在网页中播放");
+    const active = playerElement(renderSheet());
+    const props = { ...active.props, preferredSubSelection: { seq: 1, id: "chosen" } };
+    renderPlayer(props);
+    const video = { paused: true, ended: false, currentTime: 9, duration: 300, play: vi.fn() } as unknown as HTMLVideoElement;
+    videoProps(renderPlayer(props)).ref.current = video;
+    const radioB = find<ComponentProps<"input">>(renderSheet(), ({ type, props }) => type === "input" && props.value === "b");
+    radioB!.props.onChange!({} as React.ChangeEvent<HTMLInputElement>);
+    const changed = playerElement(renderSheet());
+    expect(changed.props.url).toContain("MediaSourceId=b");
+    video.currentTime = 0; // New media resets native currentTime until the seek.
+    const swapped = renderPlayer({ ...changed.props, preferredSubSelection: props.preferredSubSelection });
+    videoProps(swapped).onLoadedMetadata({ currentTarget: video });
+    expect(video.currentTime).toBe(9);
+    expect(videoProps(swapped).autoPlay).toBe(false);
+    expect(video.play).not.toHaveBeenCalled();
+    expect(trackUrl(swapped)).toContain("chosen");
+  });
+
+  it("switches a playing episode in-place from the guide and keeps the fullscreen host on next episode", async () => {
+    const series = await open(makePayload("tv"));
+    const guide = (tree: ReactNode) => find<ComponentProps<typeof EpisodeGuide>>(tree, ({ type }) => type === EpisodeGuide)!.props;
+    const first = { embyItemId: "ep_tv_42_1_1", title: "First", token: "tok1", seasonNumber: 1, episodeNumber: 1, startSeconds: 0 };
+    guide(series).onPlayEpisode(first);
+    const active = playerElement(renderSheet());
+    const host = renderPlayer(active.props);
+    const video = { paused: false, ended: false, currentTime: 117, duration: 300,
+      textTracks: [], play: vi.fn(async () => undefined) } as unknown as HTMLVideoElement;
+    videoProps(host).ref.current = video;
+    guide(renderSheet()).onPlayEpisode({ ...first, startSeconds: 50, rememberSource: true, mediaSourceId: "b" });
+    const switched = playerElement(renderSheet());
+    expect(switched.props.startSeconds).toBe(0);
+    expect(switched.props.url).toContain("MediaSourceId=b");
+    video.currentTime = 0;
+    videoProps(renderPlayer(switched.props)).onLoadedMetadata({ currentTarget: video });
+    expect(video.currentTime).toBe(117);
+    expect(video.play).toHaveBeenCalledOnce();
+    switched.props.nextEpisode!.onPlay();
+    const next = playerElement(renderSheet());
+    expect(next.props.itemId).toBe("ep_tv_42_1_2");
+    expect(next.type).toBe(active.type);
+    expect(next.key).toBe(active.key);
+    renderPlayer(next.props);
+    expect(trackUrl(renderPlayer(next.props))).toContain("next");
+  });
+
+  it.each(["closed", "switched"])("refreshes global activity after an acquisition from a %s sheet", async (change) => {
+    let complete!: (value: Awaited<ReturnType<typeof requestTrackingAction>>) => void;
+    vi.mocked(requestTrackingAction).mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }));
+    click(await open(makePayload("movie", false)), "一键获取");
+    overlay.mediaTarget = change === "closed" ? null : { tmdbId: 43, mediaType: "tv" };
+    renderSheet();
+    await vi.advanceTimersByTimeAsync(0);
+    fetchMock.mockClear();
+    complete({ status: "requested", message: "queued" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(overlay.refreshActivity).toHaveBeenCalledOnce();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});

@@ -489,7 +489,7 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
               obtained: true,
               metadataStatus: "confirmed",
               verifiedFileCount: 1,
-              embyItemId: "ep_an_14223_1_1",
+              allMissingOnDrive: true,
             },
             {
               trackedSeasonId: "tmdb_anime_14223_s1",
@@ -500,6 +500,7 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
               obtained: true,
               metadataStatus: "confirmed",
               verifiedFileCount: 0,
+              embyItemId: "ep_an_14223_1_2",
             },
           ],
         },
@@ -508,9 +509,10 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
     mockSubtitles = [];
     mockProgress = [];
 
-    const res = await GET(new NextRequest("http://localhost:3300/api/media/14223?t=anime"), {
+    const res = await GET(new NextRequest("http://localhost:3300/api/media/14223?t=anime&w=cs_old"), {
       params: Promise.resolve({ tmdbId: "14223" }),
     });
+    expect(getDetailViewMock).toHaveBeenCalledWith(14223, undefined, "anime", { allowProxyStreams: true });
     expect(res.status).toBe(200);
     const json = (await res.json()) as {
       virtualEmbyEnabled: boolean;
@@ -538,6 +540,8 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
       repairable: true,
     });
     const response = json as unknown as MediaSheetResponse;
+    expect(Object.keys(response.playbackTokens)).toEqual(["ep_an_14223_1_1"]);
+    expect(response.view.kind === "tv" && response.view.seasons[0]!.episodes[0]!.allMissingOnDrive).toBeUndefined();
     expect(response.view.kind === "tv" && response.view.seasons[0]!.episodes[0]!.driveBadges).toEqual([
       expect.objectContaining({
         storageId: "cs_115", brandLabel: "115", playable: true,
@@ -595,7 +599,10 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
     ]);
   });
 
-  it("ranks all movie copies across both episode codes and keeps subtitles from each healthy source", async () => {
+  it("ranks all movie copies across episode codes, mints tokens, and keeps each stream's subtitles", async () => {
+    mockVirtualEmbyEnabled = true;
+    mockAccountSettings.set("acct_default::virtual_emby_token", "c".repeat(48));
+    mockDetailResult = { kind: "movie", tmdbId: 157336, title: "星际穿越", state: "missing", obtained: false };
     const drive115: ConnectedStorage = {
       id: "cs_115", accountId: "acct_default", provider: "pan115", providerUid: "u1", label: "115 (private)",
       payload: { cookie: "UID=1" }, rootCid: "root", moviesCid: "movies", tvCid: "tv", animeCid: "anime",
@@ -618,7 +625,7 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
       episodes: [],
     }];
     const copy: EpisodeCopy = {
-      trackedSeasonId: seasonId, episodeCode: "S01E01", storageId: "cs_115", fileIds: ["115hd"],
+      trackedSeasonId: seasonId, episodeCode: "S01E03", storageId: "cs_115", fileIds: ["", "115hd", "115alt", "115hd"],
       sizeBytes: 10, quality: "1080p", runId: "r1", recordedAt: "2026-12-01T00:00:00.000Z",
       subtitleFiles: [{ fileId: "sub115", name: "interstellar.zh.ass", sizeBytes: 10 }],
     };
@@ -643,17 +650,27 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
       [encodeEmbyMediaSourceId("cs_quark", "quark4k"), true],
       [encodeEmbyMediaSourceId("cs_115", "1154k"), true],
       [encodeEmbyMediaSourceId("cs_115", "115hd"), true],
+      [encodeEmbyMediaSourceId("cs_115", "115alt"), true],
       [encodeEmbyMediaSourceId("cs_missing", "missing4k"), false],
       [encodeEmbyMediaSourceId("cs_frozen", "frozen4k"), false],
     ]);
-    expect(lan.subtitles).toHaveLength(2);
-    expect(new Set(lan.subtitles.map((subtitle) => subtitle.id)).size).toBe(2);
+    expect(lan.view).toMatchObject({ obtained: true, state: "acquired", embyItemId: "mov_157336" });
+    expect(Object.keys(lan.playbackTokens)).toEqual(["mov_157336"]);
+    expect(lan.playbackIndex).toMatchObject({ obtainedEpisodes: 1, indexedEpisodes: 1 });
+    expect(lan.subtitles).toHaveLength(3);
+    expect(new Set(lan.subtitles.map((subtitle) => subtitle.id)).size).toBe(3);
     expect(lan.subtitles.every((subtitle) => subtitle.source === "drive" && subtitle.episodeCode === "MOVIE")).toBe(true);
 
     mockRemoteRequest = true;
     const remote = await load();
     expect(remote.view.kind === "movie" && remote.view.driveBadges?.find((badge) => badge.storageId === "cs_quark")?.playable).toBe(false);
-    expect(remote.subtitles).toHaveLength(1);
+    expect(remote.subtitles).toHaveLength(2);
+
+    mockDetailResult = { ...mockDetailResult, obtained: true, embyItemId: "mov_157336" };
+    mockEpisodeCopies = mockEpisodeCopies.filter((row) => row.storageId === "cs_quark");
+    const remoteProxyOnly = await load();
+    expect(remoteProxyOnly.view).not.toHaveProperty("embyItemId");
+    expect(remoteProxyOnly.playbackTokens).toEqual({});
   });
 
   it("builds untracked season preview rows and trusts air dates over the episode count", async () => {
@@ -671,10 +688,10 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
       kind: "tv", tmdbId: 14223, title: "机动战士高达00", overview: "", acquiring: false,
       seasons: [{ seasonNumber: 1, tracked: false, totalEpisodes: 2, latestAiredEpisode: 2, episodes: [] }],
     };
-    const res = await GET(new NextRequest("http://localhost:3300/api/media/14223?t=tv"), {
+    const load = async () => (await (await GET(new NextRequest("http://localhost:3300/api/media/14223?t=tv"), {
       params: Promise.resolve({ tmdbId: "14223" }),
-    });
-    const { view, playbackTokens } = (await res.json()) as MediaSheetResponse;
+    })).json()) as MediaSheetResponse;
+    const { view, playbackTokens } = await load();
     expect(view.kind === "tv" && view.seasons[0]).toMatchObject({
       tracked: false,
       episodes: [
@@ -683,6 +700,18 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
       ],
     });
     expect(playbackTokens).toEqual({});
+    if (view.kind !== "tv") throw new Error("Expected TV view");
+    mockDetailResult = { ...view, seasons: [{ ...view.seasons[0], tracked: true, episodes: view.seasons[0]!.episodes.map((ep) => ({
+      ...ep, airStatus: ep.airStatus === "aired" ? "unaired" : "aired", displayState: ep.airStatus === "aired" ? "unaired" : "missing_aired",
+    })) }] };
+    const tracked = (await load()).view;
+    expect(tracked.kind === "tv" && tracked.seasons[0]).toMatchObject({
+      missingAiredCount: 1,
+      episodes: [
+        { airStatus: "aired", displayState: "missing_aired", sheetState: "missing_aired" },
+        { airStatus: "unaired", displayState: "unaired", sheetState: "unaired" },
+      ],
+    });
   });
 
   it("populates real TMDB episode titles (stripping generic placeholders), stills, airDates, overviews, genres, and 6-state sheetState, warming cold seasons on demand", async () => {
@@ -762,6 +791,12 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
           bindingSource: "legacy",
         },
       ];
+      const inventoryRow = mockEpisodeCopies[0]!;
+      mockEpisodeCopies.push(
+        { ...inventoryRow, episodeCode: "S01E01", fileIds: ["e01"] },
+        { ...inventoryRow, episodeCode: "S01E03", fileStatus: "missing_on_drive" },
+        { ...inventoryRow, episodeCode: "S01E05", fileIds: ["e05"] },
+      );
       mockDetailResult = {
         kind: "tv",
         mediaType: "anime",
@@ -933,7 +968,7 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
                   episodeNumber: 6,
                   name: "第6集",
                   overview: "",
-                  airDate: "2026-12-17",
+                  airDate: "2099-12-17",
                   runtimeMinutes: null,
                   stillPath: null,
                   voteAverage: null,
@@ -984,7 +1019,7 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
         ["S01E03", null, null, "2026-10-19", "missing_on_drive"],
         ["S01E04", "秘密契约", "/still_e04.jpg", "2026-10-26", "missing_aired"],
         ["S01E05", "提前泄露的真心", "/still_e05.jpg", "2026-12-10", "provider_ahead"],
-        ["S01E06", null, null, "2026-12-17", "unaired"],
+        ["S01E06", null, null, "2099-12-17", "unaired"],
       ]);
       expect(eps[0]!.overview).toBe("第一集剧情简介。");
       expect(eps[0]!.runtimeMinutes).toBe(24);

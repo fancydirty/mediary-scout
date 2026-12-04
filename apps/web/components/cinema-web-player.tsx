@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
   Container,
@@ -37,7 +37,7 @@ import {
 } from "lucide-react";
 import type ASS from "assjs";
 import type { MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
-import { formatSourceLabel, handleSourceRadioNavigation } from "./media-sheet/playback-target";
+import { formatSourceLabel, handleSourceMenuNavigation } from "./media-sheet/playback-target";
 import { Button } from "./ui/button";
 
 const SUB_PREFS_KEY = "mediary.webPlayer.subPrefs.v1";
@@ -82,7 +82,14 @@ export interface MediaSourceOption {
   sizeBytes: number | null;
 }
 
+export interface CinemaWebPlayerHandle {
+  selectSource: (mediaSourceId: string) => boolean;
+  flushProgress: () => void;
+}
+
 export interface CinemaWebPlayerProps {
+  ref?: Ref<CinemaWebPlayerHandle>;
+  itemId: string;
   url: string;
   title: string;
   tmdbId: number;
@@ -176,6 +183,8 @@ function formatTimeLabel(seconds: number): string {
 }
 
 export function CinemaWebPlayer({
+  ref,
+  itemId,
   url,
   title,
   tmdbId,
@@ -228,7 +237,7 @@ export function CinemaWebPlayer({
   const readyToSyncRef = useRef<boolean>(startSeconds < PLAYBACK_RESUME_MIN_SECONDS);
   const pendingInitialSeekRef = useRef<number | null>(null);
   const pendingRecoverySeekRef = useRef<number | null>(null);
-  const pendingSourceSwitchRef = useRef<{ mediaSourceId: string; wasPlaying: boolean } | null>(null);
+  const pendingSourceSwitchRef = useRef<{ itemId: string; mediaSourceId: string; wasPlaying: boolean } | null>(null);
   const lastKnownGoodPosRef = useRef<number>(startSeconds);
   const lastSyncAtRef = useRef<number>(Date.now());
   const lastFlushedKeyRef = useRef<string>("");
@@ -266,7 +275,8 @@ export function CinemaWebPlayer({
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [shouldAutoPlay, setShouldAutoPlay] = useState(true);
   const [controlsVisible, setControlsVisible] = useState<boolean>(true);
-  const [reloadNonce, setReloadNonce] = useState<number>(0);
+  const [reload, setReload] = useState<{ url: string; nonce: number } | null>(null);
+  const reloadStream = () => setReload((prev) => ({ url, nonce: prev?.url === url ? prev.nonce + 1 : 1 }));
   const [resumeBannerSeconds, setResumeBannerSeconds] = useState<number | null>(null);
   const [autoAdvanceCountdown, setAutoAdvanceCountdown] = useState<number | null>(null);
   const [errorBanner, setErrorBanner] = useState<{
@@ -331,7 +341,12 @@ export function CinemaWebPlayer({
   useLayoutEffect(() => {
     clearTransientTimers();
     const pendingSwitch = pendingSourceSwitchRef.current;
-    const isSourceSwitch = pendingSwitch !== null && pendingSwitch.mediaSourceId === activeMediaSourceId;
+    const isSourceSwitch = pendingSwitch?.itemId === itemId && pendingSwitch.mediaSourceId === activeMediaSourceId;
+    if (hideTimerRef.current) {
+      clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+    setControlsVisible(true);
     readyToSyncRef.current = !isSourceSwitch && startSeconds < PLAYBACK_RESUME_MIN_SECONDS;
     pendingInitialSeekRef.current = null;
     if (!isSourceSwitch) {
@@ -354,7 +369,7 @@ export function CinemaWebPlayer({
       setSubOffsetSec(loadSubOffsetForId(nextSub));
       setShouldAutoPlay(true);
     }
-  }, [url, startSeconds, activeMediaSourceId, clearTransientTimers]);
+  }, [itemId, url, startSeconds, activeMediaSourceId, clearTransientTimers]);
 
   // Keep selectedSubId valid when `subtitles` list updates asynchronously without overriding explicit user selection
   useEffect(() => {
@@ -382,18 +397,20 @@ export function CinemaWebPlayer({
     return Math.max(0, v.currentTime);
   }, [startSeconds]);
 
-  const selectPlaybackSource = (mediaSourceId: string) => {
-    if (!onSelectSource || mediaSourceId === (activeMediaSourceId ?? sources?.[0]?.mediaSourceId)) return;
+  const selectPlaybackSource = (mediaSourceId: string): boolean => {
+    if (!onSelectSource || !sources?.some((source) => source.mediaSourceId === mediaSourceId)) return false;
+    if (mediaSourceId === (pendingSourceSwitchRef.current?.mediaSourceId ?? activeMediaSourceId ?? sources[0]?.mediaSourceId)) return true;
     const video = videoRef.current;
     const pending = pendingSourceSwitchRef.current;
-    const livePos = pending ? (pendingRecoverySeekRef.current ?? getLiveSeconds()) : getLiveSeconds();
+    const livePos = pendingRecoverySeekRef.current ?? pendingInitialSeekRef.current ?? getLiveSeconds();
     const wasPlaying = pending?.wasPlaying ?? Boolean(video && !video.paused && !video.ended);
-    pendingSourceSwitchRef.current = { mediaSourceId, wasPlaying };
+    pendingSourceSwitchRef.current = { itemId, mediaSourceId, wasPlaying };
     pendingRecoverySeekRef.current = livePos;
     lastKnownGoodPosRef.current = livePos;
     readyToSyncRef.current = false;
     setShouldAutoPlay(wasPlaying);
     onSelectSource(mediaSourceId);
+    return true;
   };
 
   const emitLocalProgressSync = useCallback(
@@ -505,16 +522,25 @@ export function CinemaWebPlayer({
     [emitLocalProgressSync, episodeNumber, isDemo, mediaType, onProgressSynced, seasonNumber, tmdbId],
   );
 
-  // Flush progress cleanly on pagehide, visibilitychange (mobile tab switch), and unmount
+  useImperativeHandle(ref, () => ({
+    selectSource: selectPlaybackSource,
+    flushProgress: () => {
+      if (!videoRef.current?.ended) sendProgress("close", { keepalive: true, force: true });
+    },
+  }));
+
+  const flushLatestProgress = useEffectEvent(() => sendProgress("close", { keepalive: true, force: true }));
+  // Navigation in the sheet flushes the previous item before changing src. Global event
+  // listeners read the current item instead of flushing stale closures on episode changes.
   useEffect(() => {
     const onPageHide = (e: PageTransitionEvent) => {
       if (!e.persisted) {
-        sendProgress("close", { keepalive: true, force: true });
+        flushLatestProgress();
       }
     };
     const onVisChange = () => {
       if (document.visibilityState === "hidden") {
-        sendProgress("close", { keepalive: true, force: true });
+        flushLatestProgress();
       }
     };
     window.addEventListener("pagehide", onPageHide);
@@ -522,10 +548,10 @@ export function CinemaWebPlayer({
     return () => {
       window.removeEventListener("pagehide", onPageHide);
       document.removeEventListener("visibilitychange", onVisChange);
-      sendProgress("close", { keepalive: true, force: true });
+      flushLatestProgress();
       clearTransientTimers();
     };
-  }, [sendProgress, clearTransientTimers]);
+  }, [clearTransientTimers]);
 
   // Mount/unmount `assjs` for styled ASS/SSA anime subtitles (pure MIT, native browser CJK fonts)
   useEffect(() => {
@@ -868,8 +894,7 @@ export function CinemaWebPlayer({
         ? "[&_video::cue]:text-[24px]"
         : "[&_video::cue]:text-[19px]";
 
-  const srcWithReload =
-    reloadNonce > 0 ? `${url}${url.includes("?") ? "&" : "?"}_r=${reloadNonce}` : url;
+  const srcWithReload = reload?.url === url ? `${url}${url.includes("?") ? "&" : "?"}_r=${reload.nonce}` : url;
 
   return (
     <div
@@ -1004,7 +1029,7 @@ export function CinemaWebPlayer({
                   if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
                   retryTimerRef.current = setTimeout(() => {
                     retryTimerRef.current = null;
-                    setReloadNonce((n) => n + 1);
+                    reloadStream();
                   }, autoRetryCountRef.current * 1_000);
                   return;
                 }
@@ -1307,6 +1332,7 @@ export function CinemaWebPlayer({
                     <Popover.Trigger asChild>
                       <button
                         type="button"
+                        aria-haspopup="menu"
                         aria-label="选择播放片源"
                         className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs text-white/85 hover:bg-white/15"
                       >
@@ -1322,15 +1348,16 @@ export function CinemaWebPlayer({
                         onKeyDown={(e) => e.stopPropagation()}
                         className="pointer-events-auto z-[600] max-h-[var(--radix-popover-content-available-height)] w-[min(280px,calc(100vw-24px))] overflow-y-auto rounded-[14px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-1.5 text-xs text-[var(--m2-ink)] shadow-2xl"
                       >
-                        <div role="radiogroup" aria-label="选择播放片源" onKeyDown={handleSourceRadioNavigation}>
+                        <div role="menu" aria-label="选择播放片源" onKeyDown={handleSourceMenuNavigation}>
                           {sources.map((source, index) => {
                             const selected = source.mediaSourceId === (activeMediaSourceId ?? sources[0]?.mediaSourceId);
                             return (
                               <Popover.Close asChild key={source.mediaSourceId}>
                                 <button
                                   type="button"
-                                  role="radio"
+                                  role="menuitemradio"
                                   aria-checked={selected}
+                                  tabIndex={selected ? 0 : -1}
                                   onClick={() => selectPlaybackSource(source.mediaSourceId)}
                                   className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-[8px] px-2.5 py-2 text-left hover:bg-[var(--m2-paper-3)] aria-checked:text-[var(--m2-accent-text)]"
                                 >
@@ -1566,7 +1593,7 @@ export function CinemaWebPlayer({
                     livePos > 0 ? livePos : (pendingRecoverySeekRef.current ?? lastKnownGoodPosRef.current);
                   autoRetryCountRef.current = 0;
                   setErrorBanner(null);
-                  setReloadNonce((n) => n + 1);
+                  reloadStream();
                 }}
               >
                 重试加载

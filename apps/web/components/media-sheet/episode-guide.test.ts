@@ -82,6 +82,7 @@ import { EpisodeGuide } from "./episode-guide";
 import {
   currentShanghaiYear,
   formatMonthDayLabel,
+  handleSourceMenuNavigation,
   pickPlaybackSource,
   playableMediaSources,
   resolveNextConsecutivePlayableEpisode,
@@ -579,16 +580,36 @@ describe("Season date consistency", () => {
 });
 
 describe("Playback source preference", () => {
-  it("prefers an exact copy on the chosen drive and falls back to a ranked, playable source", () => {
+  it("keeps an exact episode override even after choosing a different preferred drive", () => {
     const sources = playableMediaSources([
       { storageId: "115", label: "115", sizeBytes: null, quality: null, mediaSourceId: "ms_1", playable: true },
       { storageId: "123", label: "123", sizeBytes: null, quality: null, mediaSourceId: "ms_2", playable: true },
       { storageId: "123", label: "123", sizeBytes: null, quality: null, mediaSourceId: "ms_3", playable: true },
       { storageId: "123", label: "123", sizeBytes: null, quality: null, mediaSourceId: "ms_4", playable: false },
     ]);
+    expect(pickPlaybackSource(sources, "123", "ms_1")?.mediaSourceId).toBe("ms_1");
     expect(pickPlaybackSource(sources, "123", "ms_3")?.mediaSourceId).toBe("ms_3");
     expect(pickPlaybackSource(sources, "123", "ms_4")?.mediaSourceId).toBe("ms_2");
     expect(pickPlaybackSource(sources, "missing")?.mediaSourceId).toBe("ms_1");
+  });
+});
+
+describe("Source menu keyboard navigation", () => {
+  it("wraps focus and moves the tab stop without starting playback", () => {
+    const options = [0, -1].map((tabIndex) => ({ tabIndex, focus: vi.fn(), click: vi.fn() }));
+    const keyDown = (key: string, target: (typeof options)[number]) => {
+      const preventDefault = vi.fn();
+      handleSourceMenuNavigation({ key, target, preventDefault, stopPropagation: vi.fn(),
+        currentTarget: { querySelectorAll: () => options } } as unknown as React.KeyboardEvent<HTMLDivElement>);
+      expect(preventDefault).toHaveBeenCalledOnce();
+    };
+    keyDown("ArrowUp", options[0]!);
+    expect(options.map((option) => option.tabIndex)).toEqual([-1, 0]);
+    expect(options[1]!.focus).toHaveBeenCalledOnce();
+    keyDown("Home", options[1]!);
+    expect(options.map((option) => option.tabIndex)).toEqual([0, -1]);
+    expect(options[0]!.focus).toHaveBeenCalledOnce();
+    expect(options.every((option) => option.click.mock.calls.length === 0)).toBe(true);
   });
 });
 

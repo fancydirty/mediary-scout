@@ -193,6 +193,7 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
 
   const closeSearch = useCallback(() => {
     setSearchOpen(false);
+    setSearchInitialQuery("");
   }, []);
 
   const refreshActivity = useCallback(() => {
@@ -216,7 +217,7 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
       );
       if (target) {
         pushedHistoryRef.current = hasSheetMarker;
-        setSearchOpen(false);
+        closeSearch();
         setMediaTarget((prev) =>
           prev &&
           prev.tmdbId === target.tmdbId &&
@@ -240,12 +241,13 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
 
     window.addEventListener("popstate", syncFromUrl);
     return () => window.removeEventListener("popstate", syncFromUrl);
-  }, []);
+  }, [closeSearch]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
+        setSearchInitialQuery("");
         setSearchOpen((prev) => {
           const next = !prev;
           if (next) {
