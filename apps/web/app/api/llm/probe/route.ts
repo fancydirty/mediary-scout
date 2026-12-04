@@ -4,18 +4,19 @@ import {
   fetchDistilledModelCatalog,
   probeModelToolCapability,
 } from "@media-track/workflow";
-import { FREE_LLM_PRESET, LEGACY_FREE_LLM_MODEL_IDS, isFreeLlmPreset } from "@media-track/workflow/model-gate-shared";
+import { FREE_LLM_PRESET, normalizeKiloModelId } from "@media-track/workflow/model-gate-shared";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
   getLlmPinnedFetchForTests,
   resolveAndValidateLlmEndpoint,
-  resolveSafeProbeApiKey,
 } from "../../../../lib/llm-endpoint-guard";
+import { getKeylessKiloModelError } from "../../../../lib/llm-providers";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
   getAccountScopedSettings,
   getCurrentAccountId,
   resolveAgentModelConfig,
+  resolveLlmProbeApiKey,
 } from "../../../../lib/workflow-runtime";
 
 export async function POST(request: NextRequest) {
@@ -40,12 +41,16 @@ export async function POST(request: NextRequest) {
     modelId?: string;
     apiKey?: string;
     clearApiKey?: boolean;
+    keylessKilo?: boolean;
   };
 
   const settings = getAccountScopedSettings(accountId);
   const resolved = await resolveAgentModelConfig(settings);
-  const rawBaseURL = body.baseURL?.trim() || resolved.baseURL || "";
-  const requestedModelId = body.modelId?.trim() || resolved.modelId || "";
+  const keylessKilo = body.keylessKilo === true;
+  const draftBaseURL = body.baseURL?.trim();
+  const rawBaseURL = keylessKilo ? FREE_LLM_PRESET.baseURL : (draftBaseURL ?? resolved.baseURL);
+  const isDraft = keylessKilo || draftBaseURL !== undefined || body.modelId !== undefined;
+  const requestedModelId = isDraft ? body.modelId?.trim() : resolved.modelId;
 
   if (!rawBaseURL || !requestedModelId) {
     return NextResponse.json({ error: "请先填写接口地址与模型名称" }, { status: 400 });
@@ -60,24 +65,12 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: urlCheck.error }, { status: 400 });
   }
 
-  const modelId = isFreeLlmPreset({ baseURL: urlCheck.url, modelId: requestedModelId }) &&
-    LEGACY_FREE_LLM_MODEL_IDS.some((legacyId) => legacyId === requestedModelId)
-    ? FREE_LLM_PRESET.modelId
-    : requestedModelId;
-
-  // Always pair (savedBaseURL, savedKey) strictly from the ownership-isolated resolved config
-  // so an account-owned baseURL can NEVER borrow an operator's global/env API key!
-  const savedBaseURL = resolved.baseURL ?? "";
-  const savedKey = resolved.apiKey ?? "";
-  const apiKey = body.clearApiKey
-    ? ""
-    : resolveSafeProbeApiKey({
-        requestedBaseURL: urlCheck.url,
-        requestedModelId: modelId,
-        submittedApiKey: body.apiKey,
-        savedBaseURL,
-        savedApiKey: savedKey,
-      });
+  const modelId = normalizeKiloModelId(urlCheck.url, requestedModelId);
+  const apiKey = await resolveLlmProbeApiKey(settings, resolved, urlCheck.url, { ...body, keylessKilo });
+  const kiloError = getKeylessKiloModelError(urlCheck.url, modelId, apiKey);
+  if (kiloError && isDraft) {
+    return NextResponse.json({ error: kiloError }, { status: 400 });
+  }
 
   const catalog = await fetchDistilledModelCatalog();
   const verdict = evaluateModelCapability({ baseURL: urlCheck.url, modelId, catalog });

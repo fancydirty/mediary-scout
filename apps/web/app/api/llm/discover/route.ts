@@ -5,18 +5,23 @@ import {
   lookupModelInCatalog,
   type ModelCatalogItem,
 } from "@media-track/workflow";
-import { FREE_LLM_PRESET, isKiloFreeModelId } from "@media-track/workflow/model-gate-shared";
+import {
+  FREE_LLM_PRESET,
+  isKiloFreeModelId,
+  isKiloPresetGateway,
+  isLegacyKiloFreeModelId,
+} from "@media-track/workflow/model-gate-shared";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
   fetchPinnedLlmEndpoint,
   resolveAndValidateLlmEndpoint,
-  resolveSafeProbeApiKey,
 } from "../../../../lib/llm-endpoint-guard";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
   getAccountScopedSettings,
   getCurrentAccountId,
   resolveAgentModelConfig,
+  resolveLlmProbeApiKey,
 } from "../../../../lib/workflow-runtime";
 
 export interface DiscoveredModelOption {
@@ -63,11 +68,13 @@ export async function POST(request: NextRequest) {
     baseURL?: string;
     apiKey?: string;
     clearApiKey?: boolean;
+    keylessKilo?: boolean;
   };
 
   const settings = getAccountScopedSettings(accountId);
   const resolved = await resolveAgentModelConfig(settings);
-  const rawBaseURL = body.baseURL?.trim() || resolved.baseURL || "";
+  const keylessKilo = body.keylessKilo === true;
+  const rawBaseURL = keylessKilo ? FREE_LLM_PRESET.baseURL : body.baseURL?.trim() || resolved.baseURL || "";
   const isOwner = true;
   const urlCheck = await resolveAndValidateLlmEndpoint(rawBaseURL, {
     blockPrivateAndLoopback: !isOwner,
@@ -77,20 +84,9 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: urlCheck.error }, { status: 400 });
   }
 
-  // Always pair (savedBaseURL, savedKey) strictly from the ownership-isolated resolved config
-  // so an account-owned baseURL can NEVER borrow an operator's global/env API key!
-  const savedBaseURL = resolved.baseURL ?? "";
-  const savedKey = resolved.apiKey ?? "";
-  const apiKey = body.clearApiKey
-    ? ""
-    : resolveSafeProbeApiKey({
-        requestedBaseURL: urlCheck.url,
-        submittedApiKey: body.apiKey,
-        savedBaseURL,
-        savedApiKey: savedKey,
-      });
-
-  const kiloFreeOnly = !apiKey && new URL(urlCheck.url).hostname === "api.kilo.ai";
+  const apiKey = await resolveLlmProbeApiKey(settings, resolved, urlCheck.url, { ...body, keylessKilo });
+  const isKiloGateway = isKiloPresetGateway(urlCheck.url, { allowModelsPath: true });
+  const kiloFreeOnly = isKiloGateway && !apiKey;
   const isAnthropic = isAnthropicBaseUrl(urlCheck.url);
   const modelsEndpoint = urlCheck.url.endsWith("/models") ? urlCheck.url : `${urlCheck.url}/models`;
   const headers: Record<string, string> = { Accept: "application/json" };
@@ -135,12 +131,10 @@ export async function POST(request: NextRequest) {
     const discovered: DiscoveredModelOption[] = [];
     for (const item of rawItems) {
       const id = (item.id ?? item.name ?? "").trim();
-      if (!id || seen.has(id)) continue;
-      if (
-        kiloFreeOnly && !isKiloFreeModelId(id) &&
-        !(isZeroPrice(item.pricing?.prompt) && isZeroPrice(item.pricing?.completion))
-      ) {
-        continue;
+      if (!id || seen.has(id) || (isKiloGateway && isLegacyKiloFreeModelId(id))) continue;
+      if (kiloFreeOnly && !isKiloFreeModelId(id)) {
+        // Zero prices alone do not make an ID eligible on the keyless tab.
+        if (keylessKilo || !isZeroPrice(item.pricing?.prompt) || !isZeroPrice(item.pricing?.completion)) continue;
       }
       seen.add(id);
       const catalogMeta = lookupModelInCatalog(id, fullCatalog.models);
@@ -157,6 +151,8 @@ export async function POST(request: NextRequest) {
       if (kiloFreeOnly) {
         const routerFirst = Number(b.id === FREE_LLM_PRESET.modelId) - Number(a.id === FREE_LLM_PRESET.modelId);
         if (routerFirst) return routerFirst;
+        const eligibleFirst = Number(isKiloFreeModelId(b.id)) - Number(isKiloFreeModelId(a.id));
+        if (eligibleFirst) return eligibleFirst;
       }
       const aDate = a.catalogMeta?.releaseDate ?? "";
       const bDate = b.catalogMeta?.releaseDate ?? "";

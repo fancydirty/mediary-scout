@@ -19,10 +19,13 @@ export const FREE_LLM_PRESET: { readonly baseURL: string; readonly modelId: stri
 
 export const LEGACY_FREE_LLM_MODEL_IDS = ["reflection/beam-free", "minimax/minimax-m2.5:free"] as const;
 
+export function isLegacyKiloFreeModelId(modelId: string): boolean {
+  return LEGACY_FREE_LLM_MODEL_IDS.some((id) => id === modelId.trim());
+}
+
 export function isKiloFreeModelId(modelId: string): boolean {
   const id = modelId.trim();
-  return id === FREE_LLM_PRESET.modelId || id.endsWith(":free") || id.endsWith("/free") ||
-    LEGACY_FREE_LLM_MODEL_IDS.some((legacyId) => id === legacyId);
+  return id === FREE_LLM_PRESET.modelId || id.endsWith(":free") || id.endsWith("/free") || isLegacyKiloFreeModelId(id);
 }
 
 export interface ModelCatalogItem {
@@ -120,12 +123,25 @@ export function isAnthropicBaseUrl(raw: string): boolean {
   }
 }
 
-/**
- * Matches free model IDs on the built-in Kilo gateway, not other compatible endpoints.
- */
-export function isFreeLlmPreset(cfg: { baseURL?: string; modelId?: string }): boolean {
-  return normalizeLlmBaseUrl(cfg.baseURL ?? "") === FREE_LLM_PRESET.baseURL &&
-    isKiloFreeModelId(cfg.modelId ?? "");
+export function isKiloPresetGateway(baseURL: string, { allowModelsPath = false } = {}): boolean {
+  try {
+    const url = new URL(normalizeLlmBaseUrl(baseURL));
+    const preset = new URL(FREE_LLM_PRESET.baseURL);
+    return url.origin === preset.origin && !url.username && !url.password && !url.search && !url.hash &&
+      (url.pathname === preset.pathname || (allowModelsPath && url.pathname === `${preset.pathname}/models`));
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the effective config uses the built-in gateway anonymously. */
+export function isFreeLlmPreset(cfg: { baseURL?: string; modelId?: string; apiKey?: string }): boolean {
+  return !cfg.apiKey?.trim() && isKiloPresetGateway(cfg.baseURL ?? "") && isKiloFreeModelId(cfg.modelId ?? "");
+}
+
+export function normalizeKiloModelId(baseURL: string, modelId: string): string {
+  const id = modelId.trim();
+  return isKiloPresetGateway(baseURL) && isLegacyKiloFreeModelId(id) ? FREE_LLM_PRESET.modelId : id;
 }
 
 /**
@@ -619,12 +635,7 @@ export function evaluateModelCapability(input: {
   modelId: string;
   catalog: Record<string, ModelCatalogItem>;
 }): ModelGateVerdict {
-  if (
-    isFreeLlmPreset({
-      ...(input.baseURL ? { baseURL: input.baseURL } : {}),
-      modelId: input.modelId,
-    })
-  ) {
+  if (isKiloPresetGateway(input.baseURL ?? "") && input.modelId.trim() === FREE_LLM_PRESET.modelId) {
     const presetMeta = lookupModelInCatalog(input.modelId, input.catalog);
     const dateNote = presetMeta?.releaseDate ? ` · 发布于 ${presetMeta.releaseDate}` : "";
     return {

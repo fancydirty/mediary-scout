@@ -725,6 +725,7 @@ export async function saveLlmConfigAction(input: {
   modelId: string;
   apiKey: string;
   clearApiKey?: boolean;
+  keylessKilo?: boolean;
 }): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
@@ -737,19 +738,25 @@ export async function saveLlmConfigAction(input: {
       normalizeLlmBaseUrl,
       sanitizeLlmApiKey,
     } = await import("@media-track/workflow");
-    const { isKiloFreeModelId } = await import("@media-track/workflow/model-gate-shared");
+    const { normalizeKiloModelId } = await import("@media-track/workflow/model-gate-shared");
+    const { getKeylessKiloModelError } = await import("../lib/llm-providers");
     const { resolveAndValidateLlmEndpoint, sameLlmOrigin } = await import("../lib/llm-endpoint-guard");
     const {
+      getAccountScopedSettings,
+      getLlmConfig,
       getWorkflowRepository,
+      kiloKeyBinding,
       requireAuthenticatedAccountId,
+      resolveLlmRequestApiKey,
       LLM_BASE_URL_SETTING_KEY,
       LLM_MODEL_ID_SETTING_KEY,
       LLM_API_KEY_SETTING_KEY,
+      LLM_KILO_KEY_BINDING_SETTING_KEY,
     } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
     const isOwner = true;
-    const baseURL = normalizeLlmBaseUrl(input.baseURL);
+    const baseURL = input.keylessKilo ? FREE_LLM_PRESET.baseURL : normalizeLlmBaseUrl(input.baseURL);
 
     if (baseURL) {
       const checked = await resolveAndValidateLlmEndpoint(baseURL, {
@@ -761,18 +768,24 @@ export async function saveLlmConfigAction(input: {
       }
     }
 
-    const cleanModelId = baseURL ? input.modelId.trim() : "";
-    const apiKey = sanitizeLlmApiKey(input.apiKey);
-    const targetIsFreeOrigin = sameLlmOrigin(baseURL, FREE_LLM_PRESET.baseURL);
-    // On this shared origin an old key may belong to a different provider. Only
-    // a freshly submitted key counts, and not if the request also clears it.
-    const effectiveHasKiloKey = Boolean(apiKey && !input.clearApiKey);
-    if (targetIsFreeOrigin && !effectiveHasKiloKey && !isKiloFreeModelId(cleanModelId)) {
-      return {
-        success: false,
-        message: "Kilo 免费池免 Key 仅支持免费模型（如 kilo-auto/free 或带 :free 的模型），请切换免费模型或改用自定义填入 Kilo API Key。",
-      };
-    }
+    const cleanModelId = baseURL ? normalizeKiloModelId(baseURL, input.modelId) : "";
+    const previousBaseURL = normalizeLlmBaseUrl(
+      (await repository.getAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY)) ?? "",
+    );
+    const originChanged = !sameLlmOrigin(baseURL, previousBaseURL);
+    const targetsKiloOrigin = sameLlmOrigin(baseURL, FREE_LLM_PRESET.baseURL);
+    const submittedKey = sanitizeLlmApiKey(input.apiKey);
+    const savedConfig = !originChanged && !submittedKey && !input.keylessKilo && !input.clearApiKey
+      ? await getLlmConfig(getAccountScopedSettings(accountId, repository))
+      : undefined;
+    const effectiveApiKey = resolveLlmRequestApiKey({
+      ...input,
+      baseURL,
+      ...(savedConfig?.apiKey ? { savedApiKey: savedConfig.apiKey } : {}),
+      ...(savedConfig?.baseURL ? { savedBaseURL: savedConfig.baseURL } : {}),
+    });
+    const kiloError = getKeylessKiloModelError(baseURL, cleanModelId, effectiveApiKey);
+    if (kiloError) return { success: false, message: kiloError };
 
     let verdict: ReturnType<typeof evaluateModelCapability> | null = null;
     if (baseURL && cleanModelId) {
@@ -794,39 +807,16 @@ export async function saveLlmConfigAction(input: {
       }
     }
 
-    const previousBaseURL = normalizeLlmBaseUrl(
-      (await repository.getAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY)) ?? "",
-    );
-    // Treat empty `previousBaseURL`, the shared free Kilo origin (whose DB row may still carry
-    // a leftover BYO key from before `restoreFreeLlmAction`), targeting the free origin, or
-    // clearing a BYO `baseURL` to `""` as an origin change so a leftover key is NEVER leaked to
-    // Kilo or a different host/env endpoint!
-    const previousWasFreeOrigin = Boolean(
-      previousBaseURL && sameLlmOrigin(previousBaseURL, FREE_LLM_PRESET.baseURL),
-    );
-    const clearedBaseUrl = Boolean(!baseURL && previousBaseURL);
-    const originChanged = Boolean(
-      clearedBaseUrl ||
-        (baseURL &&
-          (!previousBaseURL ||
-            previousWasFreeOrigin ||
-            targetIsFreeOrigin ||
-            !sameLlmOrigin(baseURL, previousBaseURL))),
-    );
-
     const updates: Array<{ key: string; value: string }> = [
       { key: LLM_BASE_URL_SETTING_KEY, value: baseURL },
       { key: LLM_MODEL_ID_SETTING_KEY, value: cleanModelId },
     ];
-    if (input.clearApiKey) {
-      updates.push({ key: LLM_API_KEY_SETTING_KEY, value: "" });
-    } else if (apiKey) {
-      updates.push({ key: LLM_API_KEY_SETTING_KEY, value: apiKey });
-    } else if (originChanged) {
-      // Switching to a DIFFERENT host/provider without entering a new key MUST clear the old
-      // provider's saved API key atomically so it is NEVER forwarded to the new endpoint!
-      updates.push({ key: LLM_API_KEY_SETTING_KEY, value: "" });
-    }
+    // Write the resolved key with its URL, even on blank-keep. Otherwise a save
+    // racing this one could leave its credential attached to our endpoint.
+    updates.push(
+      { key: LLM_API_KEY_SETTING_KEY, value: effectiveApiKey },
+      { key: LLM_KILO_KEY_BINDING_SETTING_KEY, value: targetsKiloOrigin && effectiveApiKey ? kiloKeyBinding(effectiveApiKey) : "" },
+    );
 
     if (repository.setAccountSettingsBatch) {
       await repository.setAccountSettingsBatch(accountId, updates);

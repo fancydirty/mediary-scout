@@ -7,6 +7,7 @@ const state = vi.hoisted(() => ({
   demo: false,
   isOwner: false,
   repo: null as InMemoryWorkflowRepository | null,
+  modelEnv: {} as Record<string, string>,
   redirect: vi.fn((path: string) => {
     throw Object.assign(new Error(`NEXT_REDIRECT:${path}`), { digest: `NEXT_REDIRECT;replace;${path};307;` });
   }),
@@ -46,7 +47,7 @@ vi.mock("../../lib/workflow-runtime", async () => {
     getWorkflowRepository: () => state.repo!,
     getAccountScopedSettings: (accountId: string) => actual.getAccountScopedSettings(accountId, state.repo!),
     resolveAgentModelConfig: (repo: Parameters<typeof actual.resolveAgentModelConfig>[0]) =>
-      actual.resolveAgentModelConfig(repo, { NODE_ENV: "test" }),
+      actual.resolveAgentModelConfig(repo, { NODE_ENV: "test", ...state.modelEnv }),
     getJevInheritedBaseUrl: () => actual.getJevInheritedBaseUrl(state.repo!, { NODE_ENV: "test" }),
     getJevBaseUrlOverride: (accountId: string) => actual.getJevBaseUrlOverride(accountId, state.repo!),
   };
@@ -132,7 +133,21 @@ describe("SettingsPage main model form", () => {
     state.demo = false;
     state.isOwner = true;
     state.repo = new InMemoryWorkflowRepository();
+    state.modelEnv = {};
   });
+
+  async function renderMainModelForm() {
+    const { default: SettingsPage } = await import("./page");
+    const { LlmConfigForm } = await import("../../components/llm-config-form");
+    const page = SettingsPage({ searchParams: Promise.resolve({}) });
+    const section = findSettingsElement(page, (el) => typeof el.type === "function" && el.type.name === "LlmConfigSection");
+    if (!section || typeof section.type !== "function") throw new Error("Expected LlmConfigSection in SettingsTabs");
+    const tree = await (section.type as (props: unknown) => Promise<unknown>)(section.props);
+    const block = findSettingsElement(tree, (el) => el.props.name === "主模型");
+    expect(block).toBeDefined();
+    expect(block?.props.headerAction).toBeUndefined();
+    return findSettingsElement(block, (el) => el.type === LlmConfigForm);
+  }
 
   it.each([
     ["", "", "kilo-auto/free", false],
@@ -145,20 +160,28 @@ describe("SettingsPage main model form", () => {
     await repo.setAccountSetting(ACCOUNT_ID, "llm_model_id", storedModel);
     await repo.setAccountSetting(ACCOUNT_ID, "llm_api_key", "sk-private-test-key");
 
-    const { default: SettingsPage } = await import("./page");
-    const { LlmConfigForm } = await import("../../components/llm-config-form");
-    const page = SettingsPage({ searchParams: Promise.resolve({}) });
-    const section = findSettingsElement(page, (el) => typeof el.type === "function" && el.type.name === "LlmConfigSection");
-    if (!section || typeof section.type !== "function") throw new Error("Expected LlmConfigSection in SettingsTabs");
-    const tree = await (section.type as (props: unknown) => Promise<unknown>)(section.props);
-    const block = findSettingsElement(tree, (el) => el.props.name === "主模型");
-    expect(block).toBeDefined();
-    expect(block?.props.headerAction).toBeUndefined();
-    const form = findSettingsElement(block, (el) => el.type === LlmConfigForm);
+    const form = await renderMainModelForm();
     expect(form?.props).toMatchObject({
       baseURL: baseURL || "https://api.kilo.ai/api/gateway",
       modelId,
       apiKeySet,
     });
+  });
+
+  it("prefills the current inherited free selection without treating it as a DB override", async () => {
+    const baseURL = "https://api.kilo.ai/api/gateway";
+    state.modelEnv = { AGENT_MODEL_BASE_URL: baseURL, AGENT_MODEL_ID: "vendor/one:free" };
+    expect((await renderMainModelForm())?.props).toMatchObject({ baseURL, modelId: "vendor/one:free", apiKeySet: false });
+
+    state.modelEnv.AGENT_MODEL_ID = "vendor/two:free";
+    expect((await renderMainModelForm())?.props).toMatchObject({ baseURL, modelId: "vendor/two:free", apiKeySet: false });
+    expect(await state.repo!.getAccountSetting(ACCOUNT_ID, "llm_model_id")).toBeNull();
+  });
+
+  it("keeps the inherited paid model out of the editable DB field but available for probing", async () => {
+    const baseURL = "https://api.kilo.ai/api/gateway";
+    await state.repo!.setAccountSetting(ACCOUNT_ID, "llm_base_url", baseURL);
+    state.modelEnv = { AGENT_MODEL_ID: "vendor/paid" };
+    expect((await renderMainModelForm())?.props).toMatchObject({ baseURL, modelId: "", hasEffectiveConfig: true });
   });
 });

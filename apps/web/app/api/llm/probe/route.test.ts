@@ -4,7 +4,9 @@ import { FREE_LLM_PRESET, InMemoryWorkflowRepository } from "@media-track/workfl
 import {
   LLM_API_KEY_SETTING_KEY,
   LLM_BASE_URL_SETTING_KEY,
+  LLM_KILO_KEY_BINDING_SETTING_KEY,
   LLM_MODEL_ID_SETTING_KEY,
+  kiloKeyBinding,
 } from "../../../../lib/workflow-runtime";
 import { setLlmEndpointTestHooksForTests } from "../../../../lib/llm-endpoint-guard";
 import { POST as discoverPost } from "../discover/route";
@@ -189,9 +191,91 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
     expect(seen).toEqual([{ apiKey: null, auth: null, modelId: upstreamModelId }]);
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({
-      verdict: { status: "free_fallback", decision: "allow", source: "preset" },
+      verdict: { source: upstreamModelId === FREE_LLM_PRESET.modelId ? "preset" : "catalog" },
       probe: { ok: false, summary: expect.stringContaining("HTTP 429") },
     });
+  });
+
+  it("uses a Custom Kilo key for a free ID but ignores submitted and saved keys in keyless mode", async () => {
+    const baseURL = FREE_LLM_PRESET.baseURL;
+    const modelId = "nvidia/nemotron-3.5-lightning:free";
+    const savedKey = "sk-kilo-saved";
+    await repo.setAccountSettingsBatch(ACCOUNT_ID, [
+      { key: LLM_BASE_URL_SETTING_KEY, value: baseURL },
+      { key: LLM_MODEL_ID_SETTING_KEY, value: modelId },
+      { key: LLM_API_KEY_SETTING_KEY, value: savedKey },
+      { key: LLM_KILO_KEY_BINDING_SETTING_KEY, value: kiloKeyBinding(savedKey) },
+    ]);
+    const seen: Array<[string | null, string | null]> = [];
+    globalThis.fetch = vi.fn(async (input, init) => {
+      if (String(input) !== `${baseURL}/chat/completions`) return new Response(null, { status: 404 });
+      const headers = new Headers(init?.headers);
+      seen.push([headers.get("authorization"), headers.get("api-key")]);
+      return new Response(null, { status: 429 });
+    });
+
+    for (const draft of [
+      {},
+      { baseURL, modelId },
+      { baseURL, modelId, apiKey: "sk-kilo-new" },
+      { baseURL, modelId, apiKey: "sk-must-not-send", keylessKilo: true },
+      { baseURL, modelId, apiKey: "sk-must-not-send", clearApiKey: true },
+    ]) {
+      expect((await probePost(makeJsonReq("http://localhost:3000/api/llm/probe", draft))).status).toBe(200);
+    }
+    expect(seen).toEqual([
+      [`Bearer ${savedKey}`, savedKey],
+      [`Bearer ${savedKey}`, savedKey],
+      ["Bearer sk-kilo-new", "sk-kilo-new"],
+      [null, null],
+      [null, null],
+    ]);
+  });
+
+  it("does not probe blank or unauthenticated paid Kilo drafts that save would reject", async () => {
+    const fetchSpy = vi.fn();
+    globalThis.fetch = fetchSpy;
+    for (const modelId of ["", "vendor/paid"]) {
+      const response = await probePost(makeJsonReq("http://localhost:3000/api/llm/probe", {
+        baseURL: FREE_LLM_PRESET.baseURL, modelId,
+      }));
+      expect(response.status).toBe(400);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["https://api.kilo.ai/api/gateway/models/", false],
+    ["https://api.kilo.ai/API/Gateway", true],
+    ["https://api.kilo.ai:8443/api/gateway", true],
+  ])("filters free discovery only at the configured gateway: %s", async (baseURL, custom) => {
+    globalThis.fetch = vi.fn(async (input) => {
+      if (new URL(String(input)).hostname !== "api.kilo.ai") return new Response(null, { status: 404 });
+      return Response.json({ data: [{ id: "vendor/paid" }, { id: "vendor/model:free" }] });
+    });
+    const response = await discoverPost(makeJsonReq("http://localhost:3000/api/llm/discover", { baseURL }));
+    expect(response.status).toBe(200);
+    expect((await response.json()).models.map(({ id }: { id: string }) => id).sort())
+      .toEqual(custom ? ["vendor/model:free", "vendor/paid"] : ["vendor/model:free"]);
+  });
+
+  it("filters aliases and price-only IDs before limiting keyless discovery", async () => {
+    const free = "zzz/vendor-model:free";
+    globalThis.fetch = vi.fn(async (input, init) => {
+      if (String(input) !== `${FREE_LLM_PRESET.baseURL}/models`) return new Response(null, { status: 404 });
+      expect(new Headers(init?.headers).get("authorization")).toBeNull();
+      return Response.json({ data: [
+        ...Array.from({ length: 215 }, (_, i) => ({ id: `aaa/zero-${i}`, pricing: { prompt: 0, completion: 0 } })),
+        { id: "reflection/beam-free" }, { id: "minimax/minimax-m2.5:free" },
+        { id: free }, { id: FREE_LLM_PRESET.modelId },
+      ] });
+    });
+
+    const response = await discoverPost(makeJsonReq("http://localhost:3000/api/llm/discover", {
+      baseURL: FREE_LLM_PRESET.baseURL, keylessKilo: true, apiKey: "sk-must-not-send",
+    }));
+    expect(response.status).toBe(200);
+    expect((await response.json()).models.map(({ id }: { id: string }) => id)).toEqual([FREE_LLM_PRESET.modelId, free]);
   });
 
   it("reuses the saved key ONLY for exact same-origin requests unless clearApiKey is true", async () => {

@@ -309,9 +309,7 @@ async function LlmConfigSection() {
   const effectiveLlm = await resolveAgentModelConfig(repository);
   // The DB and environment can also select the keyless Kilo pool explicitly.
   const fromFreePreset = isFreeLlmPreset(effectiveLlm);
-  // fromEnv: a non-blank effective value was filled in by env because its DB field is blank.
-  // 免费档不算 env 补的（预设是我们写死的）：isEnvBackedValue 对「DB 空 + 预设生效值」
-  // 会误报 true，以前免费态胶囊错误地叠「来自环境变量」就是这么来的。
+  // The Kilo pill has its own label; only report env backing for the other providers.
   const llmFromEnv =
     !fromFreePreset &&
     (isEnvBackedValue(baseURL, effectiveLlm.baseURL) ||
@@ -367,7 +365,7 @@ async function LlmConfigSection() {
           })}
           summary={
             fromFreePreset
-              ? "任意 OpenAI 兼容服务；当前用的是内置免费默认值，可直接改成自己的。"
+              ? "当前使用 Kilo 免费池，可直接切换为自己的 OpenAI 兼容服务。"
               : "任意 OpenAI 兼容服务；Key 只存你本机。"
           }
           details={
@@ -382,11 +380,10 @@ async function LlmConfigSection() {
             )
           }
         >
-          {/* Render the effective Kilo selection (including migrated IDs). For other
-              providers keep DB values so an inherited env config isn't frozen on save.
-              The key resets the form when saved server values change after a refresh. */}
+          {/* Show the effective keyless selection, including inherited and migrated IDs.
+              The form only writes changes; refreshing resets it to the saved selection. */}
           <LlmConfigForm
-            key={`${formBaseURL}|${formModelId}`}
+            key={`${formBaseURL}|${formModelId}|${formApiKeyMask}`}
             baseURL={formBaseURL}
             modelId={formModelId}
             apiKeySet={formApiKeySet}

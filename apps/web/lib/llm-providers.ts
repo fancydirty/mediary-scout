@@ -7,7 +7,12 @@
  * (`LLM_BASE_URL` / `LLM_MODEL_ID` / `LLM_API_KEY`).
  */
 
-import { FREE_LLM_PRESET, normalizeLlmBaseUrl } from "@media-track/workflow/model-gate-shared";
+import {
+  FREE_LLM_PRESET,
+  isKiloFreeModelId,
+  isKiloPresetGateway,
+  normalizeLlmBaseUrl,
+} from "@media-track/workflow/model-gate-shared";
 
 export interface LlmProviderPreset {
   id: string;
@@ -201,8 +206,14 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
   },
 ] as const;
 
+export function getKeylessKiloModelError(baseURL: string, modelId: string, apiKey: string): string | null {
+  return isKiloPresetGateway(baseURL) && !apiKey && !isKiloFreeModelId(modelId)
+    ? "Kilo 免费池免 Key 仅支持免费模型（如 kilo-auto/free 或带 :free 的模型），请切换免费模型或改用自定义填入 Kilo API Key。"
+    : null;
+}
+
 export function detectLlmProviderPreset(baseURL: string): LlmProviderPreset {
-  const normalized = normalizeLlmBaseUrl(baseURL).toLowerCase();
+  const normalized = normalizeLlmBaseUrl(baseURL);
   if (!normalized) {
     return LLM_PROVIDER_PRESETS[LLM_PROVIDER_PRESETS.length - 1]!;
   }
@@ -221,7 +232,7 @@ export function detectLlmProviderPreset(baseURL: string): LlmProviderPreset {
       if (!preset.baseURL) continue;
       // The keyless preset fixes the gateway path; other Kilo URLs stay editable.
       if (preset.noApiKey) {
-        if (normalized === preset.baseURL.toLowerCase()) return preset;
+        if (isKiloPresetGateway(normalized)) return preset;
         continue;
       }
       const b = new URL(preset.baseURL.toLowerCase().replace(/\/+$/, ""));
@@ -229,8 +240,8 @@ export function detectLlmProviderPreset(baseURL: string): LlmProviderPreset {
     }
   } catch {
     for (const preset of LLM_PROVIDER_PRESETS) {
-      if (!preset.baseURL) continue;
-      if (normalized === preset.baseURL.toLowerCase().replace(/\/+$/, "")) return preset;
+      if (!preset.baseURL || preset.noApiKey) continue;
+      if (normalized.toLowerCase() === preset.baseURL.toLowerCase().replace(/\/+$/, "")) return preset;
     }
   }
   return LLM_PROVIDER_PRESETS[LLM_PROVIDER_PRESETS.length - 1]!;

@@ -19,11 +19,13 @@ import {
 } from "lucide-react";
 import {
   BUILTIN_FALLBACK_CATALOG,
-  FREE_LLM_PRESET,
   MODEL_GATE_MIN_RELEASE_DATE,
   evaluateModelCapability,
   isKiloFreeModelId,
+  isKiloPresetGateway,
+  isLegacyKiloFreeModelId,
   lookupModelInCatalog,
+  normalizeKiloModelId,
   type ModelCatalogItem,
 } from "@media-track/workflow/model-gate-shared";
 import { saveLlmConfigAction } from "../app/actions";
@@ -145,11 +147,10 @@ export function LlmConfigForm({
 
   const initialPreset = useMemo(() => {
     const preset = detectLlmProviderPreset(initialBaseURL);
-    // A saved paid Kilo configuration still needs the editable Custom form.
-    return preset.noApiKey && initialModelId.trim() && !isKiloFreeModelId(initialModelId)
-      ? customPreset
-      : preset;
-  }, [initialBaseURL, initialModelId]);
+    // The endpoint alone is not a keyless selection: Custom can use a Kilo key
+    // or inherit a model that isn't present in the saved fields.
+    return preset.noApiKey && (apiKeySet || !isKiloFreeModelId(initialModelId)) ? customPreset : preset;
+  }, [apiKeySet, initialBaseURL, initialModelId]);
   const [selectedProviderId, setSelectedProviderId] = useState<string>(initialPreset.id);
   const [showBaseUrlInput, setShowBaseUrlInput] = useState<boolean>(
     () =>
@@ -214,10 +215,13 @@ export function LlmConfigForm({
     [selectedProviderId],
   );
 
-  const requestBaseURL = activePreset.noApiKey ? activePreset.baseURL : baseURL;
-  const requestApiKey = activePreset.noApiKey ? "" : apiKey;
+  const keylessKilo = activePreset.noApiKey === true;
+  const requestBaseURL = keylessKilo ? activePreset.baseURL : baseURL;
+  const requestApiKey = keylessKilo ? "" : apiKey;
+  const requestConfig = { baseURL: requestBaseURL, apiKey: requestApiKey, clearApiKey, keylessKilo };
 
   const isDirty =
+    selectedProviderId !== initialPreset.id ||
     baseURL.trim() !== initialBaseURL.trim() ||
     modelId.trim() !== initialModelId.trim() ||
     apiKey.trim().length > 0 ||
@@ -229,6 +233,7 @@ export function LlmConfigForm({
 
     // 1. Live discovered models from `/api/llm/discover` (highest priority for Ollama / custom relays)
     for (const item of discoveredModels) {
+      if (isKiloPresetGateway(requestBaseURL, { allowModelsPath: true }) && isLegacyKiloFreeModelId(item.id)) continue;
       map.set(item.id, {
         id: item.id,
         name: item.name,
@@ -268,7 +273,7 @@ export function LlmConfigForm({
     }
 
     return [...map.values()];
-  }, [activePreset, catalog, discoveredModels, providerModels]);
+  }, [activePreset, catalog, discoveredModels, providerModels, requestBaseURL]);
 
   const filteredOptions = useMemo(() => {
     const q = modelFilter.trim().toLowerCase();
@@ -288,7 +293,7 @@ export function LlmConfigForm({
   // Shared canonical capability verdict from `@media-track/workflow/model-gate-shared` (includes FREE_LLM_PRESET!)
   const gateVerdict = useMemo(() => {
     if (!modelId.trim()) return null;
-    return evaluateModelCapability({ baseURL: requestBaseURL, modelId, catalog });
+    return evaluateModelCapability({ baseURL: requestBaseURL, modelId: normalizeKiloModelId(requestBaseURL, modelId), catalog });
   }, [requestBaseURL, catalog, modelId]);
 
   const invalidateInFlightRequests = () => {
@@ -329,12 +334,8 @@ export function LlmConfigForm({
     }
   };
 
-  // Kilo never reuses a saved key for form requests, even on the same origin.
-  const canReuseSavedKey = useMemo(() => {
-    const current = extractOriginKey(requestBaseURL);
-    return Boolean(current && current === extractOriginKey(initialBaseURL) &&
-      current !== extractOriginKey(FREE_LLM_PRESET.baseURL));
-  }, [initialBaseURL, requestBaseURL]);
+  const currentOrigin = extractOriginKey(requestBaseURL);
+  const canReuseSavedKey = !keylessKilo && Boolean(currentOrigin && currentOrigin === extractOriginKey(initialBaseURL));
   const savedKeyReusable = apiKeySet && canReuseSavedKey && !clearApiKey;
 
   const handleDiscoverModels = async () => {
@@ -346,7 +347,7 @@ export function LlmConfigForm({
       const res = await fetch("/api/llm/discover", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ baseURL: requestBaseURL, apiKey: requestApiKey, clearApiKey }),
+        body: JSON.stringify(requestConfig),
       });
       if (discoverGenRef.current !== gen) return;
       const json = (await res.json().catch(() => ({}))) as {
@@ -359,17 +360,12 @@ export function LlmConfigForm({
         setDiscoverError(json.error ?? "拉取模型列表失败");
         return;
       }
-      // Zero token pricing alone doesn't establish keyless access. Only offer
-      // IDs the save action accepts on the keyless tab; Custom can still show all results.
-      const options = activePreset.noApiKey
-        ? json.models.filter(({ id }) => isKiloFreeModelId(id))
-        : json.models;
-      setDiscoveredModels(options);
+      setDiscoveredModels(json.models);
       // Reset filter so all discovered models from custom relays are immediately visible
       setModelFilter("");
       setComboOpen(true);
       setHighlightIdx(0);
-      if (options.length === 0) {
+      if (json.models.length === 0) {
         setDiscoverError(activePreset.noApiKey
           ? "未拉取到可免 Key 使用的模型，请选择推荐模型。"
           : "服务商返回了空的模型列表，请直接输入 Model ID。");
@@ -397,7 +393,7 @@ export function LlmConfigForm({
       const res = await fetch("/api/llm/probe", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ baseURL: requestBaseURL, modelId, apiKey: requestApiKey, clearApiKey }),
+        body: JSON.stringify(keylessKilo || isDirty || !hasEffectiveConfig ? { ...requestConfig, modelId } : {}),
       });
       if (probeGenRef.current !== gen) return;
       const json = (await res.json().catch(() => ({}))) as ProbeResponse;
@@ -423,9 +419,11 @@ export function LlmConfigForm({
   };
 
   const handleSave = () => {
+    // Displayed defaults are inherited until the user actually changes something.
+    if (!isDirty) return;
     startTransition(async () => {
       const r = await runAction(
-        () => saveLlmConfigAction({ baseURL: requestBaseURL, modelId, apiKey: requestApiKey, clearApiKey }),
+        () => saveLlmConfigAction({ ...requestConfig, modelId }),
         (msg) => {
           setResult(`❌ ${msg}`);
           setTimeout(() => setResult(null), 4000);
@@ -452,7 +450,7 @@ export function LlmConfigForm({
   const verdictTone = resolveVerdictTone(gateVerdict?.status);
   const verdictBannerClass = resolveVerdictBannerClass(verdictTone);
   const apiKeyPlaceholder = resolveApiKeyPlaceholder(activePreset, savedKeyReusable);
-  const canProbe = Boolean((requestBaseURL.trim() && modelId.trim()) || (!requestBaseURL.trim() && !modelId.trim() && hasEffectiveConfig));
+  const canProbe = Boolean((requestBaseURL.trim() && modelId.trim()) || (!isDirty && hasEffectiveConfig));
   const listboxVisible = comboOpen && filteredOptions.length > 0;
   const activeOptionId =
     listboxVisible && filteredOptions[highlightIdx] ? `llm-model-opt-${highlightIdx}` : undefined;
@@ -839,7 +837,7 @@ export function LlmConfigForm({
 
       {/* Single Merged Probe + Save Bar */}
       <div className="flex flex-wrap items-center gap-2.5 pt-1">
-        <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={isPending}>
+        <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={isPending || !isDirty}>
           {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Check size={14} aria-hidden />}
           保存
         </Button>

@@ -10,6 +10,7 @@ import {
   FREE_LLM_PRESET,
   isAnthropicBaseUrl,
   isFreeLlmPreset,
+  normalizeKiloModelId,
   normalizeLlmBaseUrl,
 } from "./model-gate-shared.js";
 
@@ -397,6 +398,25 @@ function pickEnvValue(modern: string | undefined, legacy: string | undefined): s
   return isBlankEnvValue(modern) ? legacy : modern;
 }
 
+export function resolveAgentModelEnvApiKey(env: NodeJS.ProcessEnv): string | undefined {
+  const modernKey = env.AGENT_MODEL_API_KEY;
+  const legacyKey = env.XIAOMI_MIMO_API_KEY;
+  if (!isBlankEnvValue(modernKey)) return modernKey;
+  if (isBlankEnvValue(legacyKey)) return undefined;
+
+  // A modern URL must not inherit a key already paired with a legacy URL at a different origin.
+  const modernUrl = env.AGENT_MODEL_BASE_URL?.trim();
+  const legacyUrl = env.XIAOMI_MIMO_BASE_URL?.trim();
+  if (modernUrl && legacyUrl) {
+    try {
+      if (new URL(modernUrl).origin !== new URL(legacyUrl).origin) return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return legacyKey;
+}
+
 /**
  * Build the live LanguageModel from env. Reads AGENT_MODEL_* with XIAOMI_MIMO_*
  * as the fallback (back-compat: existing instances that set the legacy keys keep
@@ -412,7 +432,7 @@ function pickEnvValue(modern: string | undefined, legacy: string | undefined): s
  * 不动（显式 options 缺值仍 fail-fast）。
  */
 export function createAgentModelFromEnv(env: NodeJS.ProcessEnv = process.env): LanguageModel {
-  const apiKey = pickEnvValue(env.AGENT_MODEL_API_KEY, env.XIAOMI_MIMO_API_KEY);
+  const apiKey = resolveAgentModelEnvApiKey(env);
   const baseURL = pickEnvValue(env.AGENT_MODEL_BASE_URL, env.XIAOMI_MIMO_BASE_URL);
   const modelId = pickEnvValue(env.AGENT_MODEL_ID, env.XIAOMI_MIMO_MODEL_ID);
   if (isBlankEnvValue(apiKey) && isBlankEnvValue(baseURL) && isBlankEnvValue(modelId)) {
@@ -421,14 +441,11 @@ export function createAgentModelFromEnv(env: NodeJS.ProcessEnv = process.env): L
   const options: AgentModelOptions = {};
   if (apiKey !== undefined) options.apiKey = apiKey;
   if (baseURL !== undefined) options.baseURL = baseURL;
-  if (modelId !== undefined) options.modelId = modelId;
-  // 生效配置等于免费池预设（Copilot r4 High）→ 残留 key 就地丢弃，不得发给
-  // Kilo 第三方免费池。与 web 解析层 resolveAgentModelConfig 守同一不变量
-  // （生效值==预设 → 返回值不带 key）：残留 key 属于用户自带服务（如
-  // DeepSeek），作为 Authorization/api-key 头发给免费池既无意义又泄露。
-  // 本工厂服务直接读 env 的调用方（worker 直连 / CLI / §6a 脚本），不能只靠
-  // web 层防护。回落分支无需处理 —— FREE_LLM_PRESET 本身无 key。
-  if (isFreeLlmPreset(options)) delete options.apiKey;
+  if (modelId !== undefined) options.modelId = normalizeKiloModelId(baseURL ?? "", modelId);
+  // Env has no Custom-tab selection. A preset URL + free ID is anonymous.
+  if (baseURL && options.modelId && isFreeLlmPreset({ baseURL, modelId: options.modelId })) {
+    return createAgentModel({ ...FREE_LLM_PRESET, modelId: options.modelId });
+  }
   return createAgentModel(options);
 }
 

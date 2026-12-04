@@ -36,6 +36,7 @@ import {
   FINISHED_RUN_RETENTION_MS,
   createAgentModel,
   createAgentModelFromEnv,
+  resolveAgentModelEnvApiKey,
   createStubAcquisitionModel,
   FREE_LLM_PRESET,
   MUSE_PROACTIVE_SETTING_KEY,
@@ -46,6 +47,7 @@ import {
   isFreeLlmPreset,
   isBlankEnvValue,
   isUrgentAccountActionNotice,
+  sanitizeLlmApiKey,
   llmConfigError,
   matchesProactiveMutedKeyword,
   parseProactivePolicy,
@@ -136,7 +138,7 @@ import {
   type VerifiedFile,
   type WorkflowRepository,
 } from "@media-track/workflow";
-import { LEGACY_FREE_LLM_MODEL_IDS } from "@media-track/workflow/model-gate-shared";
+import { isKiloPresetGateway, normalizeKiloModelId } from "@media-track/workflow/model-gate-shared";
 import {
   buildPanSouProviderChain,
   resolveUserPanSouBaseUrl,
@@ -1748,6 +1750,57 @@ export async function getQualityPreference(
 export const LLM_BASE_URL_SETTING_KEY = "llm_base_url";
 export const LLM_API_KEY_SETTING_KEY = "llm_api_key";
 export const LLM_MODEL_ID_SETTING_KEY = "llm_model_id";
+// Older restore flows changed the URL without changing the key. Require proof that
+// the actual credential was saved for Kilo, not just that the current URL is Kilo.
+export const LLM_KILO_KEY_BINDING_SETTING_KEY = "llm_kilo_key_binding";
+
+export function kiloKeyBinding(apiKey: string): string {
+  return createHash("sha256").update(sanitizeLlmApiKey(apiKey)).digest("hex");
+}
+
+/** Probe and save accept a fresh key or reuse a credential already paired with
+ * the same origin. Keyless mode takes precedence over both, including drafts. */
+export function resolveLlmRequestApiKey(input: {
+  baseURL: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  keylessKilo?: boolean;
+  savedBaseURL?: string;
+  savedApiKey?: string;
+}): string {
+  if (input.clearApiKey || input.keylessKilo || !input.baseURL) return "";
+  return sanitizeLlmApiKey(input.apiKey ?? "") ||
+    (sameLlmOrigin(input.baseURL, input.savedBaseURL) ? sanitizeLlmApiKey(input.savedApiKey ?? "") : "");
+}
+
+export async function resolveLlmProbeApiKey(
+  repository: ScopedSettingsReader,
+  resolved: { baseURL?: string; apiKey?: string },
+  baseURL: string,
+  draft: { baseURL?: string; apiKey?: string; clearApiKey?: boolean; keylessKilo?: boolean },
+): Promise<string> {
+  const request = { ...draft, baseURL };
+  const explicitKey = resolveLlmRequestApiKey(request);
+  if (explicitKey || draft.clearApiKey || draft.keylessKilo) return explicitKey;
+
+  // Without a draft URL, test the configuration runtime actually uses. A draft
+  // URL would be saved as account-owned, so don't borrow an inherited key.
+  let saved = resolved;
+  if (draft.baseURL?.trim()) {
+    const ownBaseURL = (await repository.getOwnSetting?.(LLM_BASE_URL_SETTING_KEY))?.trim();
+    if (!sameLlmOrigin(baseURL, ownBaseURL)) return "";
+    const db = await getLlmConfig(repository);
+    saved = {
+      ...(db.baseURL ? { baseURL: db.baseURL } : {}),
+      ...(db.apiKey ? { apiKey: db.apiKey } : {}),
+    };
+  }
+  return resolveLlmRequestApiKey({
+    ...request,
+    ...(saved.baseURL ? { savedBaseURL: saved.baseURL } : {}),
+    ...(saved.apiKey ? { savedApiKey: saved.apiKey } : {}),
+  });
+}
 
 /** The user's configured OpenAI-compatible LLM (Settings → AI 与服务). Each field is
  *  undefined when unset/blank, so `getAgentModel` cleanly falls back to .env.
@@ -1765,34 +1818,35 @@ export async function getLlmConfig(
     const value = (await fn(key))?.trim();
     return value ? value : undefined;
   };
+  const readKey = async (read: (key: string) => Promise<string | null>, baseURL: string | undefined) => {
+    if (!baseURL) return undefined; // A key with no saved endpoint cannot follow a new env URL.
+    const apiKey = await readFrom(read, LLM_API_KEY_SETTING_KEY);
+    if (!apiKey) return undefined;
+    const binding = await read(LLM_KILO_KEY_BINDING_SETTING_KEY);
+    const boundToKilo = Boolean(binding && binding === kiloKeyBinding(apiKey));
+    return boundToKilo === sameLlmOrigin(baseURL, FREE_LLM_PRESET.baseURL) ? apiKey : undefined;
+  };
   if (repository.getOwnSetting) {
-    const ownBaseURL = await readFrom((k) => repository.getOwnSetting!(k), LLM_BASE_URL_SETTING_KEY);
-    const ownApiKey = await readFrom((k) => repository.getOwnSetting!(k), LLM_API_KEY_SETTING_KEY);
-    const ownModelId = await readFrom((k) => repository.getOwnSetting!(k), LLM_MODEL_ID_SETTING_KEY);
+    const readOwn = (key: string) => repository.getOwnSetting!(key);
+    const [ownBaseURL, ownModelId] = await Promise.all([
+      readFrom(readOwn, LLM_BASE_URL_SETTING_KEY),
+      readFrom(readOwn, LLM_MODEL_ID_SETTING_KEY),
+    ]);
     const modelId = ownModelId ?? (await readFrom((k) => repository.getSetting(k), LLM_MODEL_ID_SETTING_KEY));
-    if (ownBaseURL) {
-      return {
-        baseURL: ownBaseURL,
-        apiKey: ownApiKey,
-        modelId,
-      };
-    }
-    const globalBaseURL = repository.getGlobalSetting
-      ? await readFrom((k) => repository.getGlobalSetting!(k), LLM_BASE_URL_SETTING_KEY)
-      : await readFrom((k) => repository.getSetting(k), LLM_BASE_URL_SETTING_KEY);
-    const globalApiKey = repository.getGlobalSetting
-      ? await readFrom((k) => repository.getGlobalSetting!(k), LLM_API_KEY_SETTING_KEY)
-      : await readFrom((k) => repository.getSetting(k), LLM_API_KEY_SETTING_KEY);
-    return {
-      baseURL: globalBaseURL,
-      apiKey: ownApiKey ?? globalApiKey,
-      modelId,
-    };
+    if (ownBaseURL) return { baseURL: ownBaseURL, apiKey: await readKey(readOwn, ownBaseURL), modelId };
+
+    const readGlobal = (key: string) => repository.getGlobalSetting
+      ? repository.getGlobalSetting(key)
+      : repository.getSetting(key);
+    const baseURL = await readFrom(readGlobal, LLM_BASE_URL_SETTING_KEY);
+    return { baseURL, apiKey: await readKey(readGlobal, baseURL), modelId };
   }
+  const read = (key: string) => repository.getSetting(key);
+  const baseURL = await readFrom(read, LLM_BASE_URL_SETTING_KEY);
   return {
-    baseURL: await readFrom((k) => repository.getSetting(k), LLM_BASE_URL_SETTING_KEY),
-    apiKey: await readFrom((k) => repository.getSetting(k), LLM_API_KEY_SETTING_KEY),
-    modelId: await readFrom((k) => repository.getSetting(k), LLM_MODEL_ID_SETTING_KEY),
+    baseURL,
+    apiKey: await readKey(read, baseURL),
+    modelId: await readFrom(read, LLM_MODEL_ID_SETTING_KEY),
   };
 }
 
@@ -4047,8 +4101,8 @@ async function getWorkerStorageParents(
  *  DB 只剩 blank-keep 的 key，正是这个形态，不能再让它阻断回落）；②回落分支返回
  *  FREE_LLM_PRESET 且不携带 apiKey —— 残留 key 属于用户自配服务（如 DeepSeek），
  *  绝不能作为 Authorization 头发给 Kilo 免费池第三方（免费池本就无 key 调用）；
- *  ③生效配置属于 Kilo 免费池时同样丢弃残留 key，并将旧免费模型 ID 换成
- *  当前默认路由。两项处理只作用于返回值，不动库。
+ *  ③Kilo 只接收绑定到该 origin 的已存 key，或同源非免费 env 配置的 key。
+ *  旧模型 ID 迁移只作用于返回值，不动库。
  *  注意 env 层的 createAgentModelFromEnv 维持「三键全空」判定不动 —— env 是运维
  *  显式配置，语义不同。半截配置（baseURL/modelId 只有一边非空）照旧原样返回，
  *  由下游 llmConfigError fail-fast（用户错误不静默变免费池）。Shared by
@@ -4073,7 +4127,7 @@ export async function resolveAgentModelConfig(
     const picked = isBlankEnvValue(modern) ? legacy : modern;
     return isBlankEnvValue(picked) ? undefined : picked;
   };
-  const envApiKey = pickEnvValue(env.AGENT_MODEL_API_KEY, env.XIAOMI_MIMO_API_KEY);
+  const envApiKey = resolveAgentModelEnvApiKey(env);
   const envBaseURL = pickEnvValue(env.AGENT_MODEL_BASE_URL, env.XIAOMI_MIMO_BASE_URL);
   const envModelId = pickEnvValue(env.AGENT_MODEL_ID, env.XIAOMI_MIMO_MODEL_ID);
 
@@ -4087,9 +4141,15 @@ export async function resolveAgentModelConfig(
     !ownBaseURL &&
     (!llm.baseURL || Boolean(envBaseURL && sameLlmOrigin(llm.baseURL, envBaseURL)));
 
-  const apiKey = llm.apiKey ?? (canBorrowEnvKey ? envApiKey : undefined);
   const baseURL = llm.baseURL ?? envBaseURL;
-  const modelId = llm.modelId ?? envModelId;
+  const rawModelId = llm.modelId ?? envModelId;
+  const modelId = rawModelId === undefined ? undefined : normalizeKiloModelId(baseURL ?? "", rawModelId);
+  const useKiloEnvKey = !sameLlmOrigin(baseURL, FREE_LLM_PRESET.baseURL) ||
+    (sameLlmOrigin(baseURL, envBaseURL) && !isFreeLlmPreset({
+      baseURL: baseURL ?? "",
+      modelId: modelId ?? "",
+    }));
+  const apiKey = llm.apiKey ?? (canBorrowEnvKey && useKiloEnvKey ? envApiKey : undefined);
   // 出厂回落：只看 baseURL 与 modelId（都比 env 层的「三键全空」宽一档，理由见上）。
   if (isBlankEnvValue(baseURL) && isBlankEnvValue(modelId)) {
     // 不带 apiKey：FREE_LLM_PRESET 本就只有 baseURL/modelId，残留 key 就地丢弃（②）。
@@ -4097,14 +4157,9 @@ export async function resolveAgentModelConfig(
   }
   const source =
     llm.apiKey !== undefined || llm.baseURL !== undefined || llm.modelId !== undefined ? "db" : "env";
-  if (baseURL !== undefined && modelId !== undefined && isFreeLlmPreset({ baseURL, modelId })) {
-    const id = modelId.trim();
-    const isLegacyModel = LEGACY_FREE_LLM_MODEL_IDS.some((legacyId) => id === legacyId);
-    return { baseURL: FREE_LLM_PRESET.baseURL, modelId: isLegacyModel ? FREE_LLM_PRESET.modelId : id, source };
-  }
   return {
     ...(apiKey === undefined ? {} : { apiKey }),
-    ...(baseURL === undefined ? {} : { baseURL }),
+    ...(baseURL === undefined ? {} : { baseURL: isKiloPresetGateway(baseURL) ? FREE_LLM_PRESET.baseURL : baseURL }),
     ...(modelId === undefined ? {} : { modelId }),
     source,
   };

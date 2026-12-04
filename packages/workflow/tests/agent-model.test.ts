@@ -211,6 +211,26 @@ describe("agent-model — the live OpenAI-compatible (BYO) LanguageModel factory
     expect(headers["api-key"]).toBeUndefined();
   });
 
+  it("does not borrow another origin's legacy env key for a modern Kilo URL", () => {
+    const model = createAgentModelFromEnv({
+      AGENT_MODEL_BASE_URL: FREE_LLM_PRESET.baseURL,
+      AGENT_MODEL_ID: "vendor/paid",
+      XIAOMI_MIMO_BASE_URL: "https://api.xiaomimimo.com/v1",
+      XIAOMI_MIMO_API_KEY: "sk-legacy-mimo",
+    });
+    const { headers } = (model as unknown as { config: { headers: () => Record<string, string> } }).config;
+    expect(new Headers(headers()).get("authorization")).toBeNull();
+    expect(new Headers(headers()).get("api-key")).toBeNull();
+  });
+
+  it.each(["reflection/beam-free", "minimax/minimax-m2.5:free"])("migrates legacy Kilo env model %s", (modelId) => {
+    const env = { AGENT_MODEL_ID: ` ${modelId} `, AGENT_MODEL_API_KEY: "sk-test" };
+    const preset = createAgentModelFromEnv({ ...env, AGENT_MODEL_BASE_URL: FREE_LLM_PRESET.baseURL });
+    const custom = createAgentModelFromEnv({ ...env, AGENT_MODEL_BASE_URL: "https://relay.example/v1" });
+    expect(preset).toMatchObject({ modelId: FREE_LLM_PRESET.modelId });
+    expect(custom).toMatchObject({ modelId });
+  });
+
   // 半截 env 是用户错误，不该静默变成免费池（行为与改动前一致）。
   it("still throws on a HALF-configured env (baseURL without modelId)", () => {
     expect(() =>

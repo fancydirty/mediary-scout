@@ -459,17 +459,24 @@ describe("model-gate-shared & catalog normalization", () => {
       },
     };
 
-    for (const modelId of [
-      FREE_LLM_PRESET.modelId,
-      " nvidia/nemotron-3-ultra-550b-a55b:free ",
-      "some-router/free",
-      "reflection/beam-free",
-      "minimax/minimax-m2.5:free",
-    ]) {
-      expect(evaluateModelCapability({ baseURL: `${FREE_LLM_PRESET.baseURL}/`, modelId, catalog: customCatalog }))
-        .toMatchObject({ status: "free_fallback", decision: "allow", source: "preset" });
-      expect(evaluateModelCapability({ baseURL: "https://relay.example/v1", modelId, catalog: customCatalog }).source)
-        .toBe("catalog");
+    expect(evaluateModelCapability({
+      baseURL: `${FREE_LLM_PRESET.baseURL}/`,
+      modelId: FREE_LLM_PRESET.modelId,
+      catalog: customCatalog,
+    })).toMatchObject({ status: "free_fallback", decision: "allow", source: "preset" });
+    expect(evaluateModelCapability({
+      baseURL: "https://relay.example/v1",
+      modelId: FREE_LLM_PRESET.modelId,
+      catalog: customCatalog,
+    }).source).toBe("catalog");
+
+    for (const [id, status] of [["no-tools-model", "warn_no_tools"], ["tiny-ctx", "warn_small_context"]] as const) {
+      const modelId = `vendor/${id}:free`;
+      expect(evaluateModelCapability({
+        baseURL: FREE_LLM_PRESET.baseURL,
+        modelId,
+        catalog: { ...customCatalog, [modelId]: { ...customCatalog[id], id: modelId } },
+      })).toMatchObject({ status, decision: "block", source: "catalog" });
     }
     expect(evaluateModelCapability({ baseURL: FREE_LLM_PRESET.baseURL, modelId: "amazon/ergo-1.0", catalog: customCatalog }).source)
       .toBe("catalog");

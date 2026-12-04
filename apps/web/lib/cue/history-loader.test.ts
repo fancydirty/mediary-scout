@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { InMemoryWorkflowRepository, type NotificationEvent } from "@media-track/workflow";
+import { FREE_LLM_PRESET, InMemoryWorkflowRepository, type NotificationEvent } from "@media-track/workflow";
 
 vi.mock("server-only", () => ({}));
 
@@ -27,8 +27,15 @@ vi.mock("../workflow-runtime", async () => {
   };
 });
 
-import { loadCueHistoryData } from "./history-loader";
+import { loadCueHistoryData, resolveCueModelLabel } from "./history-loader";
 import { executeCueSegmentRollover } from "./slash-commands";
+
+it("labels the selected free Kilo model with its actual ID", async () => {
+  const modelId = "nvidia/nemotron-3.5-lightning:free";
+  await repo.setAccountSetting(ACCOUNT_ID, "llm_base_url", FREE_LLM_PRESET.baseURL);
+  await repo.setAccountSetting(ACCOUNT_ID, "llm_model_id", modelId);
+  expect(await resolveCueModelLabel(ACCOUNT_ID)).toBe(`内置免费体验（${modelId}）`);
+});
 
 describe("loadCueHistoryData attentionItems + skills SSR payload (§2.3, §2.6)", () => {
   beforeEach(() => {

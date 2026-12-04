@@ -11,6 +11,7 @@ import {
   customDirNamesFromEnv,
   isCookieSecure,
   getLlmConfig,
+  kiloKeyBinding,
   getPanSouBaseUrl,
   getProwlarrConfig,
   getAccountScopedSettings,
@@ -30,6 +31,7 @@ import {
   getTmdbAccesses,
   LLM_BASE_URL_SETTING_KEY,
   LLM_API_KEY_SETTING_KEY,
+  LLM_KILO_KEY_BINDING_SETTING_KEY,
   LLM_MODEL_ID_SETTING_KEY,
   PROWLARR_API_KEY_SETTING_KEY,
   PROWLARR_BASE_URL_SETTING_KEY,
@@ -123,17 +125,41 @@ describe("resolveAgentModelConfig（DB → env → 出厂免费预设）", () =>
     expect(cfg).toEqual({ baseURL: "https://env.example/v1", modelId: "legacy-model", source: "env" });
   });
 
-  it("DB 只补了一项（如只有 key）、其余靠 env → source db（DB 层参与了就算 db）", async () => {
+  it.each([FREE_LLM_PRESET.baseURL, "https://env.example/v1"])("does not attach an orphaned DB key to env URL %s", async (baseURL) => {
     const cfg = await resolveAgentModelConfig(
-      repoMap({ [LLM_API_KEY_SETTING_KEY]: "sk-db" }),
-      cast({ AGENT_MODEL_BASE_URL: "https://env.example/v1", AGENT_MODEL_ID: "env-model" }),
+      repoMap({ [LLM_API_KEY_SETTING_KEY]: "sk-residual" }),
+      cast({ AGENT_MODEL_BASE_URL: baseURL, AGENT_MODEL_ID: "gateway/zero-priced" }),
     );
-    expect(cfg).toEqual({
-      apiKey: "sk-db",
-      baseURL: "https://env.example/v1",
-      modelId: "env-model",
-      source: "db",
-    });
+    expect(cfg).toEqual({ baseURL, modelId: "gateway/zero-priced", source: "env" });
+  });
+
+  it("does not attach a legacy key paired with another origin to a modern Kilo env URL", async () => {
+    const cfg = await resolveAgentModelConfig(repoMap({}), cast({
+      AGENT_MODEL_BASE_URL: FREE_LLM_PRESET.baseURL,
+      AGENT_MODEL_ID: "vendor/paid",
+      XIAOMI_MIMO_BASE_URL: "https://api.xiaomimimo.com/v1",
+      XIAOMI_MIMO_API_KEY: "sk-legacy-mimo",
+    }));
+    expect(cfg).toEqual({ baseURL: FREE_LLM_PRESET.baseURL, modelId: "vendor/paid", source: "env" });
+  });
+
+  it("pairs inherited URLs with their own keys, and never attaches a bound Kilo key to another origin", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const accountId = "acct_residual";
+    const baseURL = "https://relay.example/v1";
+    const modelId = "vendor/model";
+    const apiKey = "sk-instance";
+    await repo.setSetting(LLM_BASE_URL_SETTING_KEY, baseURL);
+    await repo.setSetting(LLM_MODEL_ID_SETTING_KEY, modelId);
+    await repo.setSetting(LLM_API_KEY_SETTING_KEY, apiKey);
+    const settings = getAccountScopedSettings(accountId, repo);
+    const key = "sk-kilo-test";
+    await repo.setAccountSetting(accountId, LLM_API_KEY_SETTING_KEY, key);
+    await repo.setAccountSetting(accountId, LLM_KILO_KEY_BINDING_SETTING_KEY, kiloKeyBinding(key));
+    expect(await resolveAgentModelConfig(settings, cast({}))).toEqual({ baseURL, modelId, apiKey, source: "db" });
+
+    await repo.setAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY, baseURL);
+    expect(await resolveAgentModelConfig(settings, cast({}))).toEqual({ baseURL, modelId, source: "db" });
   });
 
   it("DB 空 + env 空 → 回落出厂免费预设（keyless），source free-preset", async () => {

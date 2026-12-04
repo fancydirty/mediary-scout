@@ -89,6 +89,26 @@ describe("restoreFreeLlmAction", () => {
     consoleError.mockRestore();
   });
 
+  it("does not forward the previous provider's key during the two-write Kilo restore", async () => {
+    const previousModel = "vendor/old-model";
+    await repo.setAccountSetting(accountId, "llm_base_url", "https://api.deepseek.com/v1");
+    await repo.setAccountSetting(accountId, "llm_model_id", previousModel);
+    await repo.setAccountSetting(accountId, "llm_api_key", "sk-old-provider");
+
+    const scoped = runtime.getAccountScopedSettings(accountId, repo);
+    const write = repo.setAccountSetting.bind(repo);
+    let duringRestore: Awaited<ReturnType<typeof runtime.resolveAgentModelConfig>> | undefined;
+    vi.spyOn(repo, "setAccountSetting").mockImplementation(async (id, key, value) => {
+      await write(id, key, value);
+      if (key === "llm_base_url") {
+        duringRestore = await runtime.resolveAgentModelConfig(scoped, {} as NodeJS.ProcessEnv);
+      }
+    });
+
+    expect(await actions.restoreFreeLlmAction()).toEqual({ success: true });
+    expect(duringRestore).toEqual({ baseURL: FREE_LLM_PRESET.baseURL, modelId: previousModel, source: "db" });
+  });
+
   it("只写当前账号的行，别的账号配置不受影响", async () => {
     await repo.setAccountSetting("acct_other", "llm_base_url", "https://api.deepseek.com");
     await repo.setAccountSetting("acct_other", "llm_model_id", "deepseek-chat");
@@ -282,6 +302,21 @@ describe("saveLlmConfigAction 清空地址保存即恢复默认", () => {
     expect(await resolve()).toMatchObject({ modelId: "amazon/ergo-1.0", apiKey: "sk-new-kilo" });
   });
 
+  it("keeps a Custom Kilo key for a free ID until the keyless tab is saved", async () => {
+    const kilo = { baseURL: FREE_LLM_PRESET.baseURL, modelId: "nvidia/nemotron-3.5-lightning:free" };
+    const apiKey = "sk-kilo-test";
+    expect(await actions.saveLlmConfigAction({ ...kilo, apiKey })).toEqual({ success: true });
+    expect(await resolve()).toEqual({ ...kilo, apiKey, source: "db" });
+
+    const paid = { ...kilo, modelId: "vendor/paid" };
+    expect(await actions.saveLlmConfigAction({ ...paid, apiKey: "" })).toEqual({ success: true });
+    expect(await resolve()).toEqual({ ...paid, apiKey, source: "db" });
+
+    expect(await actions.saveLlmConfigAction({ ...kilo, apiKey, keylessKilo: true })).toEqual({ success: true });
+    expect(await resolve()).toEqual({ ...kilo, source: "db" });
+    expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
+  });
+
   it("saves the selected keyless Kilo model without carrying over the previous provider's key", async () => {
     await repo.setAccountSetting(accountId, "llm_base_url", "https://api.deepseek.com/v1");
     await repo.setAccountSetting(accountId, "llm_model_id", "deepseek-flash");
@@ -369,6 +404,7 @@ describe("saveLlmConfigAction 清空地址保存即恢复默认", () => {
         ["llm_base_url", "https://api.openai.com/v1"],
         ["llm_model_id", "gpt-4o"],
         ["llm_api_key", "sk-new-openai"],
+        ["llm_kilo_key_binding", ""],
       ]);
     } finally {
       repo.setAccountSetting = origSet;
