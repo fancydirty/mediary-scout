@@ -1,9 +1,21 @@
-import { createElement } from "react";
+import {
+  Children,
+  createElement,
+  isValidElement,
+  type ChangeEvent,
+  type ComponentProps,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { requestSeriesAction, requestTrackingAction } from "../app/actions";
+import type { DualSearchExternalItem, DualSearchResponse } from "../app/api/search/route";
+import { DualSearchModal } from "./dual-search-modal";
 
-let searchState = {
-  searchOpen: true,
+const searchState = {
+  searchOpen: false,
   searchInitialQuery: "",
   closeSearch: vi.fn(),
   openMediaSheet: vi.fn(),
@@ -11,30 +23,266 @@ let searchState = {
   showToast: vi.fn(),
 };
 vi.mock("./cinema-overlay-context", () => ({ useCinemaOverlay: () => searchState }));
-vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 vi.mock("../app/actions", () => ({ requestSeriesAction: vi.fn(), requestTrackingAction: vi.fn() }));
 vi.mock("../lib/demo-mode", () => ({ isDemoModeClient: () => false }));
 vi.mock("../lib/demo-session", () => ({ recordDemoAcquisition: vi.fn() }));
 vi.mock("./ui/dialog", () => ({
-  Dialog: ({ children }: { children: import("react").ReactNode }) => createElement("div", null, children),
-  DialogContent: ({ children }: { children: import("react").ReactNode }) => createElement("div", null, children),
-  DialogTitle: ({ children }: { children: import("react").ReactNode }) => createElement("h2", null, children),
+  Dialog: ({ open, children }: { open: boolean; children: ReactNode }) =>
+    open ? createElement("div", null, children) : null,
+  DialogContent: ({ children, className }: ComponentProps<"div">) => createElement("div", { className }, children),
+  DialogTitle: ({ children }: { children: ReactNode }) => createElement("h2", null, children),
 }));
-import { DualSearchModal } from "./dual-search-modal";
 
-describe("DualSearchModal direct-search surface", () => {
-  it("shows the minimal empty-query hint and quiet keyboard legend without redundant instructional copy", () => {
-    searchState = { ...searchState, searchOpen: true, searchInitialQuery: "" };
-    const html = renderToStaticMarkup(createElement(DualSearchModal, {}));
-    expect(html).toContain("输入电影、剧集或番剧名称");
-    expect(html).not.toContain("片库已有");
-    expect(html).not.toContain("快捷跳转");
-    expect(html).not.toContain("拿不定主意？交给影伴");
-    expect(html).not.toContain("/muse");
-    expect(html).not.toContain("确定片名可直接一键获取，不经过对话");
-    expect(html).toContain("↑↓ 选择");
-    expect(html).toContain("Enter 获取");
-    expect(html).toContain("Esc 关闭");
-    expect(html).toContain("scrollbar-width:none");
+// Like the other node-only component tests, exercise the rendered handlers without a DOM dependency.
+let cursor = 0;
+let slots: unknown[] = [];
+let effects: Array<() => void> = [];
+const cleanups = new Map<number, () => void>();
+
+function slot<T>(initial: () => T): [number, T] {
+  const idx = cursor++;
+  if (!(idx in slots)) slots[idx] = initial();
+  return [idx, slots[idx] as T];
+}
+
+function sameDeps(a: readonly unknown[], b: readonly unknown[]) {
+  return a.length === b.length && a.every((value, idx) => Object.is(value, b[idx]));
+}
+
+vi.mock("react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react")>()),
+  useState<T>(initial: T) {
+    const [idx, value] = slot(() => initial);
+    return [value, (next: T | ((prev: T) => T)) => {
+      slots[idx] = typeof next === "function" ? (next as (prev: T) => T)(slots[idx] as T) : next;
+    }];
+  },
+  useRef<T>(initial: T) {
+    return slot(() => ({ current: initial }))[1];
+  },
+  useCallback<T>(callback: T, deps: readonly unknown[]) {
+    const [idx, prev] = slot(() => ({ callback, deps }));
+    if (sameDeps(prev.deps, deps)) return prev.callback;
+    slots[idx] = { callback, deps };
+    return callback;
+  },
+  useEffectEvent<T extends unknown[]>(callback: (...args: T) => void) {
+    const ref = slot(() => ({ callback }))[1];
+    ref.callback = callback;
+    return (...args: T) => ref.callback(...args);
+  },
+  useEffect(effect: () => void | (() => void), deps: readonly unknown[]) {
+    const [idx, prev] = slot<readonly unknown[] | null>(() => null);
+    if (prev && sameDeps(prev, deps)) return;
+    slots[idx] = deps;
+    effects.push(() => {
+      cleanups.get(idx)?.();
+      cleanups.delete(idx);
+      const cleanup = effect();
+      if (cleanup) cleanups.set(idx, cleanup);
+    });
+  },
+}));
+
+function render() {
+  cursor = 0;
+  const tree = DualSearchModal({ storageId: "drive-1" });
+  for (const effect of effects.splice(0)) effect();
+  return tree;
+}
+
+function find<T extends "input" | "button">(
+  node: ReactNode,
+  tag: T,
+  matches: (props: ComponentProps<T>) => boolean = () => true,
+): ComponentProps<T> | undefined {
+  if (!isValidElement<{ children?: ReactNode }>(node)) return undefined;
+  if (node.type === tag && matches(node.props as ComponentProps<T>)) return node.props as ComponentProps<T>;
+  for (const child of Children.toArray(node.props.children)) {
+    const found = find(child, tag, matches);
+    if (found) return found;
+  }
+}
+
+function typeQuery(value: string) {
+  find(render(), "input")!.onChange!({ currentTarget: { value } } as ChangeEvent<HTMLInputElement>);
+  render();
+}
+
+function pressKey(key: string, isComposing = false, keyCode = 0) {
+  const input = find(render(), "input")!;
+  input.onKeyDown!({
+    key,
+    keyCode,
+    currentTarget: { value: input.value },
+    nativeEvent: { isComposing },
+    preventDefault: vi.fn(),
+  } as unknown as KeyboardEvent<HTMLInputElement>);
+  render();
+}
+
+function clickButton(matches: (props: ComponentProps<"button">) => boolean) {
+  const button = find(render(), "button", matches)!;
+  expect(button.disabled).not.toBe(true);
+  const stopPropagation = vi.fn();
+  button.onClick!({ stopPropagation } as unknown as MouseEvent<HTMLButtonElement>);
+  render();
+  return stopPropagation;
+}
+
+const dune: DualSearchExternalItem = {
+  id: "movie:438631",
+  tmdbId: 438631,
+  title: "沙丘",
+  year: 2021,
+  mediaType: "movie",
+  posterPath: null,
+  overview: "",
+  seasonNumbers: [],
+  acquiring: false,
+  actionState: "can_request",
+  actionLabel: "获取",
+  actionDisabled: false,
+  inLibrary: false,
+};
+const owned: DualSearchExternalItem = { ...dune, id: "movie:693134", title: "沙丘 2", tmdbId: 693134, inLibrary: true };
+const fetchSearch = vi.fn<typeof fetch>();
+const response = (query = "沙丘", external = [dune, owned]) =>
+  Response.json({ query, external, interpretedQuery: null, providerError: null } satisfies DualSearchResponse);
+
+async function openSearch(initialQuery = "") {
+  searchState.searchOpen = true;
+  searchState.searchInitialQuery = initialQuery;
+  render();
+  await vi.advanceTimersByTimeAsync(0);
+  return render();
+}
+
+function expectOpenDetail(item: DualSearchExternalItem) {
+  expect(searchState.closeSearch).toHaveBeenCalledTimes(1);
+  expect(searchState.openMediaSheet).toHaveBeenCalledExactlyOnceWith({ tmdbId: item.tmdbId, mediaType: item.mediaType });
+  expect(searchState.closeSearch.mock.invocationCallOrder[0]!).toBeLessThan(searchState.openMediaSheet.mock.invocationCallOrder[0]!);
+  expect(requestTrackingAction).not.toHaveBeenCalled();
+  expect(requestSeriesAction).not.toHaveBeenCalled();
+}
+
+describe("DualSearchModal", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", fetchSearch);
+    searchState.searchOpen = false;
+    searchState.searchInitialQuery = "";
+  });
+
+  afterEach(() => {
+    for (const cleanup of cleanups.values()) cleanup();
+    cleanups.clear();
+    slots = [];
+    effects = [];
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("stays idle while typing or composing and submits only on Enter or the search button", async () => {
+    fetchSearch.mockResolvedValueOnce(response());
+    const idle = renderToStaticMarkup(await openSearch("  "));
+    expect(idle).toContain("输入片名后按回车搜索");
+    expect(idle).toContain("Enter 搜索 · Esc 关闭");
+    expect(idle).not.toContain('aria-label="执行搜索"');
+    expect(idle).toContain("scrollbar-width:none");
+    expect(fetchSearch).not.toHaveBeenCalled();
+
+    typeQuery("沙");
+    typeQuery("  沙丘 ");
+    pressKey("Enter", true);
+    pressKey("Enter", false, 229);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fetchSearch).not.toHaveBeenCalled();
+    expect(renderToStaticMarkup(render())).toContain("按 Enter 搜索「沙丘」");
+
+    pressKey("Enter");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchSearch).toHaveBeenCalledTimes(1);
+    expect(fetchSearch.mock.calls[0]?.[0]).toBe(`/api/search?${new URLSearchParams({ q: "沙丘", w: "drive-1" })}`);
+    expect(renderToStaticMarkup(render())).toContain('aria-label="查看 沙丘 详情"');
+
+    typeQuery("银翼杀手");
+    await vi.advanceTimersByTimeAsync(1000);
+    const draft = renderToStaticMarkup(render());
+    expect(draft).toContain("按 Enter 搜索「银翼杀手」");
+    expect(draft).not.toContain("搜索结果");
+    expect(fetchSearch).toHaveBeenCalledTimes(1);
+    fetchSearch.mockResolvedValueOnce(response("银翼杀手", []));
+    clickButton((props) => props["aria-label"] === "执行搜索");
+    expect(fetchSearch).toHaveBeenCalledTimes(2);
+    expect(fetchSearch.mock.calls[1]?.[0]).toBe(`/api/search?${new URLSearchParams({ q: "银翼杀手", w: "drive-1" })}`);
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it("searches a trimmed opening query once and aborts and resets when cleared", async () => {
+    let completeSearch!: (value: Response) => void;
+    fetchSearch.mockImplementationOnce(() => new Promise((resolve) => { completeSearch = resolve; }));
+    const initial = await openSearch("  沙丘 ");
+    expect(find(initial, "input")?.value).toBe("沙丘");
+    expect(renderToStaticMarkup(initial)).toContain("正在搜索「沙丘」");
+    pressKey("Enter");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fetchSearch).toHaveBeenCalledTimes(1);
+
+    const signal = fetchSearch.mock.calls[0]?.[1]?.signal;
+    expect(signal?.aborted).toBe(false);
+    typeQuery("  ");
+    expect(signal?.aborted).toBe(true);
+    completeSearch(response());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(renderToStaticMarkup(render())).toContain("输入片名后按回车搜索");
+    expect(renderToStaticMarkup(render())).not.toContain("正在搜索");
+    typeQuery("沙丘");
+    expect(renderToStaticMarkup(render())).toContain("按 Enter 搜索「沙丘」");
+    expect(fetchSearch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([dune, owned])("opens the detail sheet from the $title row body", async (item) => {
+    fetchSearch.mockResolvedValueOnce(response());
+    const tree = await openSearch("沙丘");
+    const html = renderToStaticMarkup(tree);
+    expect(html).toContain("↑↓ 选择 · Enter 查看详情 · 点右侧按钮直接获取 · Esc 关闭");
+    expect(html).not.toMatch(/<button\b[^>]*>(?:(?!<\/button>)[\s\S])*<button\b/);
+    clickButton((props) => props["aria-label"] === `查看 ${item.title} 详情`);
+    expectOpenDetail(item);
+  });
+
+  it("opens the highlighted row on Enter after results are shown", async () => {
+    fetchSearch.mockResolvedValueOnce(response());
+    await openSearch("沙丘");
+    pressKey("ArrowDown");
+    pressKey("Enter");
+    expectOpenDetail(owned);
+    expect(fetchSearch).toHaveBeenCalledTimes(1);
+  });
+
+  it("queues acquisition via the right pill without closing or opening details", async () => {
+    fetchSearch.mockResolvedValueOnce(response());
+    vi.mocked(requestTrackingAction).mockResolvedValueOnce({ status: "requested", message: "已加入后台队列" });
+    await openSearch("沙丘");
+    expect(clickButton((props) => props.children === "一键获取")).toHaveBeenCalledTimes(1);
+    expect(requestTrackingAction).toHaveBeenCalledExactlyOnceWith({
+      candidateId: dune.id, currentState: "can_request", storageId: "drive-1",
+    });
+    expect(find(render(), "button", (props) => props.children === "获取中")?.disabled).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(find(render(), "button", (props) => props.children === "队列中")?.disabled).toBe(true);
+    expect(searchState.refreshActivity).toHaveBeenCalledTimes(1);
+    expect(searchState.showToast).toHaveBeenCalledExactlyOnceWith("已加入后台队列");
+    expect(searchState.closeSearch).not.toHaveBeenCalled();
+    expect(searchState.openMediaSheet).not.toHaveBeenCalled();
+  });
+
+  it("opens details from the owned item's right pill instead of acquiring", async () => {
+    fetchSearch.mockResolvedValueOnce(response());
+    await openSearch("沙丘");
+    expect(clickButton((props) => props.children === "打开详情")).toHaveBeenCalledTimes(1);
+    expectOpenDetail(owned);
   });
 });

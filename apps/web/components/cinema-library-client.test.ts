@@ -217,6 +217,40 @@ describe("CinemaLibraryClient streaming rails, wall filters, and URL helpers", (
     });
   });
 
+  it.each([
+    { type: "movie", playable: true, detail: "影片详情" },
+    { type: "tv", playable: true, detail: "选集与详情" },
+    { type: "movie", playable: false, detail: "查看详情与获取" },
+  ] as const)("keeps the $type Home Hero focused on $detail without 问影伴", ({ type, playable, detail }) => {
+    const poster = makePoster({ tmdbId: 1, title: "精选片名", type });
+    const data: CinemaLibraryData = {
+      heroItems: [{
+        ...poster,
+        metaLine: "2024",
+        playable,
+        progressPercent: playable ? 40 : 0,
+        remainingLabel: playable ? "还剩 40 分钟" : null,
+      }],
+      continueWatching: [],
+      recentlyAdded: [],
+      posterEntries: [poster],
+      inProgress: [],
+      libraryCount: 1,
+      hasSpaceAttention: false,
+      rawProgressRows: [],
+      rawStorages: [],
+      rawNotifications: [],
+      rawTrackedStates: [],
+    };
+    const html = renderToStaticMarkup(createElement(CinemaLibraryClient, { data }));
+    const hero = html.match(/<section[^>]*aria-label="精选影片"[^>]*>[\s\S]*?<\/section>/)?.[0] ?? "";
+    expect(hero).toContain("精选片名");
+    expect(hero).toContain(detail);
+    expect(hero).not.toContain("问影伴");
+    expect(hero.match(/<button\b/g)).toHaveLength(playable ? 2 : 1);
+    expect(hero.includes("继续观看")).toBe(playable);
+  });
+
   it("filters accurately across 电影 / 剧集 / 动画 + 有缺集 / 追更中 / 已收齐 and sorts by added / watched / year / title", () => {
     const movieComplete = makePoster({
       tmdbId: 1,

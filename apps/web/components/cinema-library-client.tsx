@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { ChevronLeft, ChevronRight, Film, Info, Play, Search, Sparkles } from "lucide-react";
 import type {
   CinemaContinueItem,
@@ -156,7 +155,6 @@ export function CinemaLibraryClient({
   initialOpen?: InitialOpenMediaTarget | null;
   initialWallFilters?: Partial<WallFilterState>;
 }) {
-  const router = useRouter();
   const { mediaTarget, openMediaSheet, openSearch } = useCinemaOverlay();
   const [heroIndex, setHeroIndex] = useState(0);
   const [typeFilter, setTypeFilter] = useState<WallTypeFilter>(initialWallFilters?.type ?? "all");
@@ -361,17 +359,6 @@ export function CinemaLibraryClient({
                     查看详情与获取
                   </Button>
                 )}
-                <Button
-                  variant="heroGhost"
-                  className="max-sm:h-10 max-sm:px-4"
-                  onClick={() =>
-                    router.push(
-                      `/cue?ask=${encodeURIComponent(`帮我找和《${activeHero.title}》风格相近的高分影视，先看看片库有没有`)}`,
-                    )
-                  }
-                >
-                  问影伴
-                </Button>
               </div>
             </div>
 
