@@ -59,7 +59,8 @@ import {
 } from "./compaction";
 import { loadCueSkills } from "./cue-skills";
 import { executeCueAction } from "./execute-action";
-import { buildCueSystemPrompt, createCueTools, loadCueAcquisitionPrefs } from "./cue-tools";
+import { buildCueSystemPrompt, createCueAgentGuard, createCueTools, loadCueAcquisitionPrefs } from "./cue-tools";
+import { CUE_MAX_STEPS, CUE_VERIFIED_MEDIA_PART, cueMediaFromStoredParts, parseCueMediaList } from "./turn-guard";
 import { resolveCueModelLabel } from "./history-loader";
 import {
   executeCueSlashCommand,
@@ -412,6 +413,11 @@ function summarizePersistedToolParts(partsJson: string): string {
         if (titles.length > 0) {
           notes.push(`[已展示候选片单: ${titles.join(" / ")}]`);
         }
+      } else if (type === CUE_VERIFIED_MEDIA_PART) {
+        const titles = parseCueMediaList(p.data).slice(0, 6).map((m) =>
+          `《${m.title ?? "未命名"}》(${m.mediaType}, ${m.tmdbId})`,
+        );
+        if (titles.length > 0) notes.push(`[已核实的影视条目: ${titles.join(" / ")}]`);
       } else if (type.startsWith("tool-")) {
         const toolName = type.slice(5);
         const state = typeof p.state === "string" ? p.state : "";
@@ -855,7 +861,16 @@ async function executeCueChannelTurnInner(params: {
   let stagedConfirmation: ChannelPendingConfirmationPayload | undefined;
   let presentedChoices: ChannelMediaChoice[] | undefined;
 
+  const turnGuard = createCueAgentGuard(repo, accountId, windowRows.flatMap((row) => {
+    try {
+      const parts: unknown = JSON.parse(row.partsJson);
+      return Array.isArray(parts) ? cueMediaFromStoredParts(row.role, parts) : [];
+    } catch {
+      return [];
+    }
+  }));
   const tools = createCueTools({
+    turnGuard,
     repo,
     accountId,
     scope,
@@ -914,7 +929,8 @@ async function executeCueChannelTurnInner(params: {
       messages: historyMessages,
       tools,
       abortSignal: turnSignal,
-      stopWhen: stepCountIs(10),
+      stopWhen: stepCountIs(CUE_MAX_STEPS),
+      prepareStep: turnGuard.prepareStep,
       ...(reasoningProviderOptions ? { providerOptions: reasoningProviderOptions } : {}),
     }),
     turnSignal,
@@ -952,6 +968,8 @@ async function executeCueChannelTurnInner(params: {
         : "处理好了，有需要随时叫我。");
 
   const extraParts: Array<Record<string, unknown>> = [];
+  const freshMedia = turnGuard.getFreshMedia();
+  if (freshMedia.length > 0) extraParts.push({ type: CUE_VERIFIED_MEDIA_PART, data: freshMedia });
   if (stagedConfirmation) {
     extraParts.push({
       type: "data-channel-pending",

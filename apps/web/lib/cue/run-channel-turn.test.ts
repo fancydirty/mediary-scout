@@ -7,6 +7,7 @@ import { GET as wxGet } from "../../app/api/channels/wechat/route";
 import { POST as wxQrPoll } from "../../app/api/channels/wechat/qr/poll/route";
 import { POST as wxQrStart } from "../../app/api/channels/wechat/qr/start/route";
 import {
+  CHANNEL_PENDING_CONFIRMATIONS_KEY,
   CHANNEL_TG_BOT_TOKEN_KEY,
   CHANNEL_TG_PAIRING_PENDING_KEY,
   CHANNEL_WX_CREDENTIALS_KEY,
@@ -87,12 +88,23 @@ vi.mock("../workflow-runtime", async () => {
 
 const ACCOUNT_ID = "acct_ch_test";
 
-function createToolCallingModel(): MockLanguageModelV3 {
+const mockUsage = {
+  inputTokens: { total: 120, noCache: 120, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 40, text: 0, reasoning: 0 },
+};
+
+function createToolCallingModel(searchFirst = false): MockLanguageModelV3 {
   let step = 0;
   return new MockLanguageModelV3({
     doGenerate: async () => {
       step += 1;
-      if (step === 1) {
+      if (searchFirst && step === 1) return {
+        content: [{ type: "tool-call", toolCallId: "tc_search", toolName: "searchTmdb", input: JSON.stringify({ query: "沙丘2" }) }],
+        finishReason: { unified: "tool-calls", raw: "tool_calls" },
+        usage: mockUsage,
+        warnings: [],
+      };
+      if (step === (searchFirst ? 2 : 1)) {
         return {
           content: [
             {
@@ -101,8 +113,10 @@ function createToolCallingModel(): MockLanguageModelV3 {
               toolName: "acquireMovie",
               input: JSON.stringify({
                 tmdbId: 693134,
-                title: "沙丘2",
-                year: 2024,
+                title: "模型自拟片名",
+                year: 1900,
+                posterPath: "/wrong.jpg",
+                candidateId: "tmdb_movie_157002",
                 reason: "自动搜索高清中字版并入库",
               }),
             },
@@ -145,13 +159,22 @@ describe("Headless Muse channel turns (WeChat / Telegram parity & safety)", () =
   });
 
   it("writes muse_messages with channel='wechat', stages mutation WITHOUT auto-executing, deduplicates retries, and executes ONLY on '确认'", async () => {
-    const model = createToolCallingModel();
+    const model = createToolCallingModel(true);
 
     // 1. User asks via WeChat -> mutating tool MUST be intercepted, NOT executed!
     const turn1 = await runMuseChannelTurn({
       accountId: ACCOUNT_ID,
       repo,
       model,
+      searchCatalog: async (query) => ({
+        query, state: "ready", cacheStatus: "miss",
+        candidates: [{
+          id: "tmdb_movie_693134", tmdbId: 693134, title: "沙丘2", originalTitle: "Dune: Part Two", year: 2024,
+          posterPath: "/canonical.jpg", mediaType: "movie", overview: "", backdropPath: null,
+          selectedSeasonNumber: null, totalEpisodes: null, latestAiredEpisode: null, seasonNumbers: [],
+          action: { state: "can_request", disabled: false, label: "获取", workflowRunId: null },
+        }],
+      }),
       input: {
         channel: "wechat",
         externalUserId: "wx_owner_1",
@@ -162,15 +185,16 @@ describe("Headless Muse channel turns (WeChat / Telegram parity & safety)", () =
 
     expect(executeMuseActionMock).not.toHaveBeenCalled();
     expect(turn1.pendingConfirmation).toBeDefined();
-    expect(turn1.pendingConfirmation!.title).toBe("沙丘2");
-    expect(turn1.pendingConfirmation!.action).toBe("acquire_movie");
+    expect(turn1.pendingConfirmation).toMatchObject({
+      title: "沙丘2", action: "acquire_movie", year: 2024, posterPath: "/canonical.jpg", candidateId: "tmdb_movie_693134",
+    });
 
     // Verify unified muse_messages persisted with channel: "wechat"
     const history1 = await repo.listMuseMessages(ACCOUNT_ID, { limit: 20 });
     expect(
       history1.some((m) => /^ch_wechat_[0-9a-f]{32}$/.test(m.id) && m.channel === "wechat" && m.role === "user"),
     ).toBe(true);
-    expect(history1.some((m) => m.role === "assistant" && m.channel === "wechat")).toBe(true);
+    expect(history1.some((m) => m.role === "assistant" && m.channel === "wechat" && m.partsJson.includes("data-cue-verified-media"))).toBe(true);
 
     // 2. Network redelivery of same externalMessageId -> idempotently ignored!
     const dup = await runMuseChannelTurn({
@@ -219,7 +243,49 @@ describe("Headless Muse channel turns (WeChat / Telegram parity & safety)", () =
     expect(executeMuseActionMock).not.toHaveBeenCalled();
   });
 
+  it("does not stage an unverified media ID on a text channel", async () => {
+    const result = await runMuseChannelTurn({
+      accountId: ACCOUNT_ID, repo, model: createToolCallingModel(),
+      input: { channel: "telegram", externalUserId: "888001", externalMessageId: "unknown_id", text: "你好" },
+    });
+    expect(result.pendingConfirmation).toBeUndefined();
+    expect(await repo.getAccountSetting(ACCOUNT_ID, CHANNEL_PENDING_CONFIRMATIONS_KEY)).toBeNull();
+    expect(executeMuseActionMock).not.toHaveBeenCalled();
+  });
+
+  it.each([{ unique: false, readSteps: 3 }, { unique: true, readSteps: 9 }])(
+    "forces a final text-only channel step after $readSteps lookups (unique=$unique)", async ({ unique, readSteps }) => {
+      let step = 0;
+      const model = new MockLanguageModelV3({
+        doGenerate: async ({ toolChoice }) => {
+          step += 1;
+          const done = toolChoice?.type === "none";
+          return {
+            content: done ? [{ type: "text", text: "核对完毕。" }] : [{
+              type: "tool-call", toolCallId: `tc_loop_${step}`, toolName: "searchTmdb",
+              input: JSON.stringify({ query: unique ? `关键词 ${step}` : "同一个搜索词" }),
+            }],
+            finishReason: { unified: done ? "stop" : "tool-calls", raw: done ? "stop" : "tool_calls" },
+            usage: mockUsage, warnings: [],
+          };
+        },
+      });
+      const searchCatalog = vi.fn(async (query: string) => ({ query, state: "ready" as const, cacheStatus: "miss" as const, candidates: [] }));
+      const result = await runMuseChannelTurn({
+        accountId: ACCOUNT_ID, repo, model, searchCatalog,
+        input: { channel: "wechat", externalUserId: "wx_loop", externalMessageId: `loop_${unique}`, text: "近况如何？" },
+      });
+      expect(step).toBe(readSteps + 1);
+      expect(searchCatalog).toHaveBeenCalledTimes(unique ? readSteps : 1);
+      expect(result.text).toBe("核对完毕。");
+    },
+  );
+
   it("handles Telegram inline callback confirm atomically so double-tapping executes ONLY once", async () => {
+    await repo.appendMuseMessage({
+      accountId: ACCOUNT_ID, id: "a_prior_search", role: "assistant", channel: "telegram", createdAt: "2026-01-01T00:00:00Z",
+      partsJson: JSON.stringify([{ type: "data-cue-verified-media", data: [{ tmdbId: 693134, mediaType: "movie", title: "沙丘2" }] }]),
+    });
     const model = createToolCallingModel();
     const turn = await runMuseChannelTurn({
       accountId: ACCOUNT_ID,

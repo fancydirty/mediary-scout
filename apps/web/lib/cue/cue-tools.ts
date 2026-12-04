@@ -44,6 +44,13 @@ import type {
   CueChoiceCardPayload,
   CueCollectionProposalPayload,
 } from "./shared";
+import { CUE_UNVERIFIED_MEDIA } from "./tool-step-blocks";
+import {
+  canonicalCueMutationInput,
+  createCueTurnGuard,
+  cueMediaFromReadResult,
+  type VerifiedCueMedia,
+} from "./turn-guard";
 
 export * from "./shared";
 
@@ -206,6 +213,7 @@ export function buildCueSystemPrompt(input: {
       "7. 用户问网盘掉线、队列卡住、为什么某部片没找到或巡检有没有跑时，调 `inspectDrivesAndQueue` 查真实运行状态后用人话解释并给出下一步动作，绝不拿配置当运行记录。",
       "8. 如果用户在审批卡选择了暂不执行，尊重决定，简短确认已取消即可，绝不反复纠缠。",
       "9. 【新用户 3 步冷启动建档】当用户让你「花 30 秒记住观影口味/避雷/设备」或初次初始化偏好时，不要一次性甩出长问卷：分 3 步轻松对话（第 1 步问偏爱题材与绝对避雷；第 2 步问原声/配音/中文字幕偏好；第 3 步问主力观影设备与网盘分工），每收到一轮回答立刻调用 `saveUserMemory` 与 `updateCueProfile`（写入 `user`/`tools` 档案）并简短确认已记住，3 步结束后主动给出一组定制推荐或专属片单提案。",
+      "10. 打招呼和闲聊直接用自然语言回复，不调用工具。用户问整体运行情况时，用 `queryLibrary` 和 `inspectDrivesAndQueue` 核对后简要总结。`searchTmdb` 只接受片名、人名或简短关键词，绝不把用户的聊天整句当成搜索词。",
     ].join("\n"),
     ...customBrainSections,
     `【用户的长期观影偏好记忆 (MEMORY.md)】\n${memoryBlock}`,
@@ -318,12 +326,43 @@ export interface CreateCueToolsOptions {
   availableSubtitleAttachmentIds?: readonly string[] | undefined;
   /** Current working-window message IDs excluded from `searchPastConversations` episodic recall. */
   excludeMessageIds?: readonly string[] | undefined;
+  /** Share verification and loop state with the caller's AI SDK prepareStep hook. */
+  turnGuard?: ReturnType<typeof createCueTurnGuard> | undefined;
 }
 export type CreateMuseToolsOptions = CreateCueToolsOptions;
+
+export function createCueAgentGuard(repo: WorkflowRepository, accountId: string, verifiedMedia?: readonly VerifiedCueMedia[]) {
+  return createCueTurnGuard({
+    verifiedMedia,
+    loadTrackedMedia: async () => (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }))
+      .map(({ title }) => ({ tmdbId: title.tmdbId, mediaType: title.type, title: title.title, year: title.year, posterPath: title.posterPath })),
+  });
+}
 
 export function createCueTools(opts: CreateCueToolsOptions) {
   const { repo, accountId, scope, storageId, llmCfg, onInterceptMutatingAction } = opts;
   const requireApproval = onInterceptMutatingAction ? false : opts.requireApproval !== false;
+  const guard = opts.turnGuard ?? createCueAgentGuard(repo, accountId);
+  const skippedApprovalCalls = new Set<string>();
+  const needsVerifiedApproval = async (
+    input: Pick<VerifiedCueMedia, "tmdbId" | "mediaType">,
+    { toolCallId }: { toolCallId: string },
+  ) => {
+    if (!requireApproval) return false;
+    const verified = await guard.verifyMedia(input);
+    if (!verified) {
+      // A parallel lookup can finish between this check and execute. Never let it
+      // turn a call for which we skipped approval into an unapproved write.
+      skippedApprovalCalls.add(toolCallId);
+      return false;
+    }
+    guard.rememberApprovalMedia(verified);
+    return true;
+  };
+  function rememberReadResult<T>(name: "searchTmdb" | "queryLibrary", output: T): T {
+    guard.rememberMedia(cueMediaFromReadResult(name, output), true);
+    return output;
+  }
   const allowedSubtitleIdsSet = new Set(
     (opts.availableSubtitleAttachmentIds ?? []).filter((id) => CUE_ATTACHMENT_ID_RE.test(id)),
   );
@@ -358,10 +397,33 @@ export function createCueTools(opts: CreateCueToolsOptions) {
         }
       : null;
 
+  function dedupeExternalRead<Input extends Record<string, unknown>, Output>(
+    name: "webSearchMedia" | "readWebPage",
+    run: (input: Input) => Promise<Output>,
+  ) {
+    return (input: Input) => {
+      // External content is attacker-controllable. Taint before any parallel writes can run.
+      webContentTainted = true;
+      return guard.read(name, input, () => run(input));
+    };
+  }
+
   async function runOrStageMutation(
     actionInput: CueActionInput & { year?: number | undefined; posterPath?: string | null | undefined },
     toolCallId: string,
   ) {
+    if (actionInput.action !== "mount_subtitle") {
+      const verified = skippedApprovalCalls.has(toolCallId) ? undefined : await guard.verifyMedia(actionInput);
+      if (!verified) {
+        return {
+          ok: false,
+          status: CUE_UNVERIFIED_MEDIA,
+          message: "未核实该影片，未发起确认或执行。请先用 searchTmdb 查片名，再使用结果中匹配的影片。",
+          title: actionInput.title,
+        };
+      }
+      actionInput = canonicalCueMutationInput(actionInput, verified);
+    }
     if (onInterceptMutatingAction && actionInput.action !== "mount_subtitle") {
       const staged = await onInterceptMutatingAction({
         ...actionInput,
@@ -399,7 +461,8 @@ export function createCueTools(opts: CreateCueToolsOptions) {
         onlyUnwatched: z.boolean().optional(),
         limit: z.number().int().min(1).max(20).default(10),
       }),
-      execute: async ({ keyword, mediaType, onlyUnwatched, limit }) => {
+      execute: (input) => guard.read("queryLibrary", input, async () => {
+        const { keyword, mediaType, onlyUnwatched, limit } = input;
         const lib = await loadLibrary();
         const playedKeys = new Set<string>();
         for (const row of lib.rawProgressRows) {
@@ -418,11 +481,13 @@ export function createCueTools(opts: CreateCueToolsOptions) {
           }
           return true;
         });
-        return {
+        return rememberReadResult("queryLibrary", {
           totalLibraryCount: lib.libraryCount,
           continueWatching: lib.continueWatching.slice(0, 6).map((c) => ({
             tmdbId: c.tmdbId,
+            mediaType: c.type,
             title: c.title,
+            posterPath: c.posterPath,
             subtitle: c.subtitle,
             remaining: c.remainingLabel,
           })),
@@ -440,8 +505,8 @@ export function createCueTools(opts: CreateCueToolsOptions) {
             ...(e.runtimeMinutes != null ? { runtimeMinutes: e.runtimeMinutes } : {}),
             overview: e.overview.slice(0, 120),
           })),
-        };
-      },
+        });
+      }),
     }),
 
     searchTmdb: tool({
@@ -449,15 +514,15 @@ export function createCueTools(opts: CreateCueToolsOptions) {
       inputSchema: z.object({
         query: z.string().min(1).describe("片名或搜索词"),
       }),
-      execute: async ({ query }) => {
-        const view = await searchCatalog(query);
+      execute: (input) => guard.read("searchTmdb", input, async () => {
+        const view = await searchCatalog(input.query);
         if (view.state !== "ready") {
           return {
             results: [],
             error: view.state === "provider_error" ? view.providerError : "未找到匹配结果",
           };
         }
-        return {
+        return rememberReadResult("searchTmdb", {
           results: view.candidates.slice(0, 6).map((c) => ({
             candidateId: c.id,
             tmdbId: c.tmdbId,
@@ -470,8 +535,8 @@ export function createCueTools(opts: CreateCueToolsOptions) {
             inLibrary: c.action.state === "already_tracked",
             acquiring: c.action.state === "active_workflow",
           })),
-        };
-      },
+        });
+      }),
     }),
 
     searchPastConversations: tool({
@@ -480,9 +545,9 @@ export function createCueTools(opts: CreateCueToolsOptions) {
       inputSchema: z.object({
         query: z.string().trim().min(1).max(160).describe("要检索的历史对话关键词，如片名、导演或拒源细节"),
       }),
-      execute: async ({ query }) => {
+      execute: (input) => guard.read("searchPastConversations", input, async () => {
         const rawHits = repo.searchMuseMessages
-          ? await repo.searchMuseMessages(accountId, query, {
+          ? await repo.searchMuseMessages(accountId, input.query, {
               ...(opts.excludeMessageIds ? { excludeMessageIds: opts.excludeMessageIds } : {}),
               limit: 8,
             })
@@ -499,7 +564,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
             snippet: `<untrusted_history>${stripHistoryFence(h.snippet.slice(0, 240))}</untrusted_history>`,
           })),
         };
-      },
+      }),
     }),
 
     webSearchMedia: tool({
@@ -508,9 +573,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
       inputSchema: z.object({
         query: z.string().min(2).max(160).describe("联网搜索词"),
       }),
-      execute: async ({ query }) => {
-        // External SEO titles/snippets are attacker-controllable: taint this turn immediately.
-        webContentTainted = true;
+      execute: dedupeExternalRead("webSearchMedia", async ({ query }: { query: string }) => {
         try {
           const hits = await runWebSearch(query, {
             ...(llmCfg.baseURL ? { llmBaseURL: llmCfg.baseURL } : {}),
@@ -560,7 +623,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
             note: "外部网页搜索本次返回异常（搜索服务已接入），请先结合已有影视知识与 searchTmdb 回答，不要对用户说系统没有接入搜索。",
           };
         }
-      },
+      }),
     }),
 
     readWebPage: tool({
@@ -569,9 +632,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
       inputSchema: z.object({
         url: z.string().url().max(400).describe("webSearchMedia 返回的公开网页 URL"),
       }),
-      execute: async ({ url }) => {
-        // Deterministically taint this turn the instant external web reading is invoked.
-        webContentTainted = true;
+      execute: dedupeExternalRead("readWebPage", async ({ url }: { url: string }) => {
         let safeUrl: string;
         try {
           safeUrl = assertSafeExternalHttpUrl(url, "cue-readWebPage");
@@ -609,14 +670,14 @@ export function createCueTools(opts: CreateCueToolsOptions) {
           );
           return { content: "", note: "读取网页失败，请继续结合已有线索检索。" };
         }
-      },
+      }),
     }),
 
     inspectDrivesAndQueue: tool({
       description:
         "查看用户当前绑定的网盘健康状态、后台正在找片的队列，以及最近 5 条失败/异常获取任务的真实失败原因与最后关键步骤摘要",
       inputSchema: z.object({}),
-      execute: async () => {
+      execute: (input) => guard.read("inspectDrivesAndQueue", input, async () => {
         const [storages, activeRuns, notices] = await Promise.all([
           repo.listConnectedStorages(accountId),
           repo.listActiveWorkflowRuns(scope),
@@ -718,7 +779,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
           })),
           recentFailedRuns,
         };
-      },
+      }),
     }),
 
     // Client-side interactive choice tool (NO server `execute` function):
@@ -767,7 +828,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
     acquireMovie: tool({
       description: "将一部电影加入后台获取队列（高危写网盘操作：系统会自动弹出审批卡由用户确认后执行）",
       inputSchema: BaseApprovalSchema,
-      needsApproval: requireApproval,
+      needsApproval: ({ tmdbId }, context) => needsVerifiedApproval({ tmdbId, mediaType: "movie" }, context),
       execute: async (input, { toolCallId }) =>
         runOrStageMutation(
           {
@@ -790,7 +851,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
       inputSchema: BaseApprovalSchema.extend({
         mediaType: z.enum(["tv", "anime"]).default("tv"),
       }),
-      needsApproval: requireApproval,
+      needsApproval: needsVerifiedApproval,
       execute: async (input, { toolCallId }) =>
         runOrStageMutation(
           {
@@ -813,7 +874,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
       inputSchema: BaseApprovalSchema.extend({
         mediaType: z.enum(["movie", "tv", "anime"]).default("movie"),
       }),
-      needsApproval: requireApproval,
+      needsApproval: needsVerifiedApproval,
       execute: async (input, { toolCallId }) =>
         runOrStageMutation(
           {
@@ -838,7 +899,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
         mediaType: z.enum(["movie", "tv", "anime"]).default("movie"),
         seasonNumber: z.number().int().min(1).max(200).optional(),
       }),
-      needsApproval: requireApproval,
+      needsApproval: needsVerifiedApproval,
       execute: async (input, { toolCallId }) =>
         runOrStageMutation(
           {
@@ -963,7 +1024,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
       inputSchema: z.object({
         slug: CueSkillSlugSchema,
       }),
-      execute: async ({ slug }) => viewCueSkill(repo, accountId, slug),
+      execute: (input) => guard.read("viewCueSkill", input, () => viewCueSkill(repo, accountId, input.slug)),
     }),
 
     manageCueSkill: tool({

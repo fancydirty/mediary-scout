@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CueHistoryResponse } from "../../app/api/cue/history/route";
 import type { CueUIMessage } from "../../lib/cue/shared";
+import { findAdjacentCueToolStepBlock } from "../../lib/cue/tool-step-blocks";
 
 const inspectorSpy = vi.fn();
 const sendMessage = vi.fn();
@@ -153,6 +154,43 @@ describe("CueMessageBubble & CueChatClient", () => {
     expect(html.match(new RegExp(withdrawLabel, "g"))).toHaveLength(1);
     expect(html.indexOf(withdrawLabel)).toBeGreaterThan(html.indexOf(">fresh</div>"));
     expect(html.lastIndexOf('aria-label="删除此条消息"')).toBeGreaterThan(html.indexOf(withdrawLabel));
+  });
+
+  it("merges SDK step boundaries but keeps real content between tool disclosures", () => {
+    const step = { type: "step-start" };
+    const toolPart = (name: string, id: string, output: object) => ({
+      type: `tool-${name}`, toolCallId: id, state: "output-available", input: {}, output,
+    });
+    const message = { id: "a_group", role: "assistant", parts: [
+      step, toolPart("queryLibrary", "read1", { matches: [] }),
+      step, toolPart("inspectDrivesAndQueue", "read2", { drives: [], activeQueueCount: 0 }),
+      step, step, toolPart("searchTmdb", "read3", { results: [] }),
+      { type: "text", text: "再核对一次。" },
+      step, toolPart("searchTmdb", "read4", { duplicate: true, previousSummary: "找到 0 部候选" }),
+      step, toolPart("acquireMovie", "write1", { ok: false, status: "unverified_media" }),
+    ] } as CueUIMessage;
+    const html = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: { ...emptyCueHistory, messages: [message] } }));
+    expect(html).not.toContain("已完成 1 步核对");
+    expect(html.indexOf("已完成 3 步核对")).toBeGreaterThan(-1);
+    expect(html.indexOf("已完成 3 步核对")).toBeLessThan(html.indexOf("再核对一次。"));
+    expect(html.indexOf("已完成 2 步核对")).toBeGreaterThan(html.indexOf("再核对一次。"));
+  });
+
+  it.each(["text", "approval", "choice", "userChoice", "profileEvent", "memoryEvent"])("keeps a %s block as a tool grouping separator", (kind) => {
+    const steps = { kind: "toolSteps" };
+    const boundary = { kind: "stepBoundary" };
+    expect(findAdjacentCueToolStepBlock([steps, boundary, boundary])).toBe(steps);
+    expect(findAdjacentCueToolStepBlock([steps, { kind }, boundary])).toBeUndefined();
+  });
+
+  it("does not render an unverified media rejection as an approval card", () => {
+    const message = { id: "a_blocked", role: "assistant", parts: [{
+      type: "tool-acquireMovie", toolCallId: "blocked", state: "output-available",
+      input: { title: "沙丘2", tmdbId: 157002, reason: "测试" }, output: { ok: false, status: "unverified_media" },
+    }] } as CueUIMessage;
+    const html = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: { ...emptyCueHistory, messages: [message] } }));
+    expect(html).not.toContain("approval-card");
+    expect(html).toContain("已完成 1 步核对");
   });
 
   it("renders askUserChoice & proposeCollection cards cleanly without redundant UI-3 copy or /spaces links", () => {

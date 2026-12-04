@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   consumeStream,
@@ -10,6 +11,7 @@ import {
   smoothStream,
   stepCountIs,
   streamText,
+  type StreamTextTransform,
   type UIMessage,
 } from "ai";
 import {
@@ -48,6 +50,7 @@ import {
   CUE_APPROVAL_TOOL_NAMES,
   CueMessageMetadataSchema,
   buildCueSystemPrompt,
+  createCueAgentGuard,
   createCueTools,
   loadCueAcquisitionPrefs,
   sanitizePendingToolsForModel,
@@ -81,6 +84,17 @@ import {
   cueUserMessagePrefix,
 } from "../../../../lib/cue/message-id";
 import {
+  CUE_FOCUSED_MEDIA_PART,
+  CUE_MAX_STEPS,
+  CUE_VERIFIED_MEDIA_PART,
+  canonicalCueMutationInput,
+  cueMediaFromMutationInput,
+  cueMediaKey,
+  cueMediaFromStoredParts,
+  parseCueMediaList,
+  type VerifiedCueMedia,
+} from "../../../../lib/cue/turn-guard";
+import {
   computeCueVisionModelKey,
   isCueVisionMarkedUnsupported,
   markCueVisionUnsupported,
@@ -91,6 +105,7 @@ import {
   getAccountScopedSettings,
   getActiveWorkspaceScope,
   getCurrentAccountId,
+  getSessionSecret,
   getWorkflowRepository,
   resolveAgentModelConfig,
 } from "../../../../lib/workflow-runtime";
@@ -160,6 +175,23 @@ const CueChatRequestBodySchema = z.object({
 const inFlightApprovalClaims = new Set<string>();
 const MAX_USER_TURN_TOTAL_CHARS = 24_000;
 const SIDE_THREAD_WINDOW_CAP = 16;
+
+// Side-chat history is client-carried, unlike the persisted /cue window. Authenticating
+// only the server-produced evidence prevents a forged tool output from verifying an ID.
+function sideMediaSignature(key: string, accountId: string, payload: string) {
+  return createHmac("sha256", key).update(JSON.stringify(["cue-side-media-v1", accountId, payload])).digest();
+}
+
+function readSideMediaReceipt(key: string, accountId: string, metadata: unknown): VerifiedCueMedia[] {
+  const receipt = (metadata as { cueMediaReceipt?: unknown } | null | undefined)?.cueMediaReceipt;
+  if (typeof receipt !== "string" || receipt.length > 131_072) return [];
+  const [payload, signature, extra] = receipt.split(".");
+  if (!payload || !signature || extra !== undefined) return [];
+  const actual = Buffer.from(signature, "base64url");
+  const expected = sideMediaSignature(key, accountId, payload);
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return [];
+  return parseCueMediaList(JSON.parse(Buffer.from(payload, "base64url").toString("utf8")));
+}
 
 interface ApprovalDecisionPayload {
   id: string;
@@ -1185,6 +1217,11 @@ export async function POST(request: NextRequest) {
   const wantsToolOutputContinuation = explicitMode === "tool_output" || incomingOutputs.length > 0;
 
   let canonicalMessages: CueUIMessage[] = [];
+  const focused = explicitMode !== "regenerate" && !wantsApprovalContinuation && !wantsToolOutputContinuation
+    ? body.mediaContext : undefined;
+  const focusedMedia = focused ? { tmdbId: focused.tmdbId, mediaType: focused.mediaType } : undefined;
+  const sideMediaKey = isSideThread ? await getSessionSecret() : undefined;
+  const sideMediaByMessage = new Map<string, VerifiedCueMedia[]>();
 
   if (isSideThread) {
     // ---- Ephemeral Side-Chat Isolation (§3.3) ----
@@ -1225,11 +1262,11 @@ export async function POST(request: NextRequest) {
           metadata: { createdAt: nowIso, channel: "web" },
         });
       } else if (rawMsg.role === "assistant") {
+        const id = typeof rawMsg.id === "string" && rawMsg.id.trim()
+          ? rawMsg.id.trim().slice(0, 120) : generateAssistantMessageId();
+        if (sideMediaKey) sideMediaByMessage.set(id, readSideMediaReceipt(sideMediaKey, accountId, rawMsg.metadata));
         canonicalMessages.push({
-          id:
-            typeof rawMsg.id === "string" && rawMsg.id.trim()
-              ? rawMsg.id.trim().slice(0, 120)
-              : generateAssistantMessageId(),
+          id,
           role: "assistant",
           parts: (Array.isArray(rawMsg.parts) ? rawMsg.parts.slice(0, 32) : []) as CueUIMessage["parts"],
           metadata: { createdAt: nowIso, channel: "web" },
@@ -1419,6 +1456,7 @@ export async function POST(request: NextRequest) {
       if (cleanParts.length === 0) {
         return NextResponse.json({ error: "消息内容不能为空" }, { status: 400 });
       }
+      if (focusedMedia) cleanParts.push({ type: CUE_FOCUSED_MEDIA_PART, data: focusedMedia });
       const nowIso = new Date().toISOString();
       const msgId = resolveSafeUserMessageId(incomingUser.id, accountId, canonicalMessages);
       const userUiMsg: CueUIMessage = {
@@ -1447,7 +1485,10 @@ export async function POST(request: NextRequest) {
     }
   }
 
-  const startedAtIso = new Date().toISOString();
+  // Keep a very fast assistant turn after its user message even if both start in
+  // the same millisecond (the persisted history breaks timestamp ties by ID).
+  const lastMessageAt = Date.parse(canonicalMessages.at(-1)?.metadata?.createdAt ?? "");
+  const startedAtIso = new Date(Math.max(Date.now(), Number.isFinite(lastMessageAt) ? lastMessageAt + 1 : 0)).toISOString();
   let observedInputTokens: number | undefined;
   try {
     // Working-context slice: strictly post-compaction window capped at `workingWindowCap`
@@ -1471,8 +1512,6 @@ export async function POST(request: NextRequest) {
       acquisitionPrefs,
       ...(isSideThread && body.seedContext ? { seedContext: body.seedContext } : {}),
     });
-    const focused = explicitMode !== "regenerate" && !wantsApprovalContinuation && !wantsToolOutputContinuation
-      ? body.mediaContext : undefined;
     const systemSections = [baseSystemPrompt];
     if (availableSubtitleAttachmentIds.length > 0) {
       const targetHint = focused
@@ -1485,7 +1524,12 @@ export async function POST(request: NextRequest) {
 
     const activeTurnWebTainted = hasExternalWebContentInActiveTurn(canonicalMessages);
     const activeTurnHasUntrustedMedia = hasUntrustedMediaInActiveTurn(canonicalMessages);
+    const turnGuard = createCueAgentGuard(repo, accountId, [
+      ...workingSlice.flatMap((m) => isSideThread ? sideMediaByMessage.get(m.id) ?? [] : cueMediaFromStoredParts(m.role, m.parts)),
+      ...(focusedMedia ? [focusedMedia] : []),
+    ]);
     const tools = createCueTools({
+      turnGuard,
       repo,
       accountId,
       scope,
@@ -1609,6 +1653,28 @@ export async function POST(request: NextRequest) {
         : rawModelMessages;
 
     const reasoningProviderOptions = buildReasoningProviderOptions(llmCfg, "high");
+    // The SDK streams the tool input separately from the approval request. Canonicalize
+    // that input before it reaches the card, without changing the approval ID or lifecycle.
+    const canonicalizeApprovalInput: StreamTextTransform<typeof tools> = () => new TransformStream({
+      async transform(part, controller) {
+        if (part.type === "tool-call" && !part.invalid) {
+          const input = cueMediaFromMutationInput(part.toolName, part.input);
+          if (input?.title) {
+            const verified = await turnGuard.verifyMedia(input);
+            if (verified) {
+              controller.enqueue({
+                ...part,
+                input: canonicalCueMutationInput({
+                  ...(part.input as object), tmdbId: input.tmdbId, title: input.title, year: input.year ?? undefined,
+                }, verified),
+              } as typeof part);
+              return;
+            }
+          }
+        }
+        controller.enqueue(part);
+      },
+    });
 
     const result = streamText({
       model,
@@ -1616,12 +1682,13 @@ export async function POST(request: NextRequest) {
       messages: prunedModelMessages,
       abortSignal: request.signal,
       tools,
-      stopWhen: stepCountIs(10),
+      stopWhen: stepCountIs(CUE_MAX_STEPS),
+      prepareStep: turnGuard.prepareStep,
       ...(reasoningProviderOptions ? { providerOptions: reasoningProviderOptions } : {}),
-      experimental_transform: smoothStream({
+      experimental_transform: [canonicalizeApprovalInput, smoothStream({
         delayInMs: 12,
         chunking: new Intl.Segmenter("zh", { granularity: "word" }),
-      }),
+      })],
       onStepFinish: ({ usage }) => {
         if (typeof usage?.inputTokens === "number" && usage.inputTokens > 0) {
           observedInputTokens = usage.inputTokens;
@@ -1642,10 +1709,22 @@ export async function POST(request: NextRequest) {
             typeof part.totalUsage?.inputTokens === "number"
               ? part.totalUsage.inputTokens
               : observedInputTokens;
+          const sideMedia = sideMediaKey ? [
+            ...(isApprovalContinuation || isToolOutputContinuation ? sideMediaByMessage.get(workingSlice.at(-1)!.id) ?? [] : []),
+            ...(focusedMedia ? [focusedMedia] : []),
+            ...turnGuard.getFreshMedia(),
+            ...turnGuard.getApprovalMedia(),
+          ] : [];
+          const payload = sideMedia.length > 0
+            ? Buffer.from(JSON.stringify([...new Map(sideMedia.map((item) => [cueMediaKey(item), item])).values()])).toString("base64url")
+            : undefined;
           return {
             createdAt: startedAtIso,
             channel: "web" as const,
             ...(inputTokens !== undefined ? { inputTokens } : {}),
+            ...(sideMediaKey && payload ? {
+              cueMediaReceipt: `${payload}.${sideMediaSignature(sideMediaKey, accountId, payload).toString("base64url")}`,
+            } : {}),
           };
         }
         return undefined;
@@ -1666,11 +1745,17 @@ export async function POST(request: NextRequest) {
               await repo.deleteMuseMessage(accountId, regenerateTargetId);
             }
             const msgId = responseMessage.id || generateAssistantMessageId();
+            const approvedMedia = turnGuard.getApprovalMedia();
+            // Keep the original evidence with a pending card even when the next working
+            // window no longer includes the earlier lookup or focused user message.
+            const parts = approvedMedia.length > 0
+              ? [...responseMessage.parts, { type: CUE_VERIFIED_MEDIA_PART, data: approvedMedia }]
+              : responseMessage.parts;
             await repo.appendMuseMessage({
               id: msgId,
               accountId,
               role: "assistant",
-              partsJson: JSON.stringify(responseMessage.parts ?? []),
+              partsJson: JSON.stringify(parts),
               channel: "web",
               createdAt: startedAtIso,
             });

@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { readUIMessageStream, type UIMessage, type UIMessageChunk } from "ai";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -74,6 +75,7 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
   ensureDemoSeeded: async () => undefined,
   isAccountOwner: async () => true,
   getCurrentAccountId: async () => currentAccountId,
+  getSessionSecret: async () => "side-chat-test-key",
   getWorkflowRepository: () => repo,
   getAccountScopedSettings: () => repo,
   getActiveWorkspaceScope: async () => ({ accountId: currentAccountId, connectedStorageId: null }),
@@ -143,6 +145,21 @@ function makePost(url: string, body: unknown, headers: Record<string, string> = 
   });
 }
 
+async function readChatReply(response: Response): Promise<UIMessage> {
+  const chunks = (await response.text()).split("\n")
+    .filter((line) => line.startsWith("data: {")).map((line) => JSON.parse(line.slice(6)) as UIMessageChunk);
+  const stream = new ReadableStream<UIMessageChunk>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+  let reply: UIMessage | undefined;
+  for await (const message of readUIMessageStream({ stream, terminateOnError: true })) reply = message;
+  if (!reply) throw new Error("missing chat reply");
+  return reply;
+}
+
 function makeDelete(url: string): NextRequest {
   return new NextRequest(url, {
     method: "DELETE",
@@ -156,7 +173,9 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     messages: Array<Record<string, unknown>>;
     tools?: Array<{ function?: { name?: string } }>;
     stream?: boolean;
+    tool_choice?: string;
   }> = [];
+  let nextToolCalls: Array<{ name: string; input: object }> = [];
   let capturedReviewBodies: Array<{
     messages: Array<Record<string, unknown>>;
     tools?: Array<{ function?: { name?: string } }>;
@@ -239,6 +258,20 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
           "cache-control": "no-cache",
         });
         const write = (obj: unknown) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
+        const scripted = nextToolCalls.shift();
+        if (scripted) {
+          const header = { id: "chatcmpl_scripted", object: "chat.completion.chunk", created: 1700000100, model: "test-model" };
+          write({
+            ...header,
+            choices: [{ index: 0, finish_reason: null, delta: { role: "assistant", tool_calls: [{
+              index: 0, id: `scripted_call_${capturedGatewayBodies.length}`, type: "function",
+              function: { name: scripted.name, arguments: JSON.stringify(scripted.input) },
+            }] } }],
+          });
+          write({ ...header, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
+          res.end("data: [DONE]\n\n");
+          return;
+        }
         if (emitInjectedMemoryToolCallOnce) {
           emitInjectedMemoryToolCallOnce = false;
           write({
@@ -325,6 +358,7 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     queueSeriesCalls = [];
     capturedGatewayBodies = [];
     capturedReviewBodies = [];
+    nextToolCalls = [];
     clearMuseActionIdempotencyCacheForTests();
   });
 
@@ -500,7 +534,10 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     });
     expect(messages?.find((message) => message.role === "user")?.content).toBe("哪一季已有 4K？");
     expect((await repo.listMuseMessages(accountId)).find((row) => row.role === "user")?.partsJson)
-      .toBe(JSON.stringify([{ type: "text", text: "哪一季已有 4K？" }]));
+      .toBe(JSON.stringify([
+        { type: "text", text: "哪一季已有 4K？" },
+        { type: "data-cue-focused-media", data: { tmdbId: 14223, mediaType: "anime" } },
+      ]));
   });
 
   it("validates focused media and keeps an untracked title hint inside the JSON data block", async () => {
@@ -579,6 +616,101 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     expect(firstNonSystem?.role).toBe("user");
   });
 
+  it.each([{ unique: false, readSteps: 3 }, { unique: true, readSteps: 9 }])(
+    "forces a text-only web step after $readSteps lookups (unique=$unique)", async ({ unique, readSteps }) => {
+      nextToolCalls = Array.from({ length: readSteps }, (_, i) => ({
+        name: "searchTmdb", input: { query: unique ? `关键词 ${i}` : "同一个搜索词" },
+      }));
+      const reply = await chatPost(makePost("http://localhost:3300/api/cue/chat", {
+        message: { id: "u_loop", role: "user", parts: [{ type: "text", text: "你好，请问最近怎么样？" }] },
+      }));
+      const text = await reply.text();
+      expect(capturedGatewayBodies).toHaveLength(readSteps + 1);
+      expect(capturedGatewayBodies.slice(0, readSteps).every((body) => body.tool_choice !== "none")).toBe(true);
+      expect(capturedGatewayBodies.at(-1)?.tool_choice).toBe("none");
+      if (!unique) expect(text.match(/本轮已用相同参数调用该工具/g)).toHaveLength(2);
+      expect(text).toContain("收到");
+    },
+  );
+
+  it("rejects an unknown ID without emitting an approval or writing to the queue", async () => {
+    nextToolCalls = [{ name: "acquireMovie", input: { tmdbId: 157002, title: "沙丘2", reason: "测试" } }];
+    const response = await chatPost(makePost("http://localhost:3300/api/cue/chat", {
+      message: { id: "u_unknown_id", role: "user", parts: [{ type: "text", text: "你好" }] },
+    }));
+    const text = await response.text();
+    expect(text).not.toContain("tool-approval-request");
+    expect(text).toContain("unverified_media");
+    expect(text).toContain("请先用 searchTmdb");
+    expect(queueTrackingCalls).toEqual([]);
+  });
+
+  it("uses catalogue metadata on the card and resumes a genuinely verified approval", async () => {
+    nextToolCalls = [
+      { name: "queryLibrary", input: {} },
+      { name: "acquireMovie", input: { tmdbId: 157336, title: "错误片名", year: 1900, posterPath: "/wrong", candidateId: "tmdb_movie_99999", reason: "测试" } },
+    ];
+    const reply = await readChatReply(await chatPost(makePost("http://localhost:3300/api/cue/chat", {
+      message: { id: "u_verify_id", role: "user", parts: [{ type: "text", text: "帮我获取星际穿越" }] },
+    })));
+    const pending = reply.parts.find((part) => part.type === "tool-acquireMovie") as {
+      approval: { id: string }; state: string; input: { candidateId?: string };
+    } | undefined;
+    expect(pending).toMatchObject({ state: "approval-requested", input: { title: "星际穿越", year: 2014, posterPath: "/p.jpg" } });
+    expect(pending?.input.candidateId).toBeUndefined();
+    expect(queueTrackingCalls).toEqual([]);
+    expect(capturedGatewayBodies).toHaveLength(2);
+
+    // Simulate the lookup being unavailable in the resumed context; use the proof attached to the card.
+    const stored = (await repo.listMuseMessages(currentAccountId)).find((row) => row.id === reply.id)!;
+    const storedParts = JSON.parse(stored.partsJson) as Array<{ type: string }>;
+    await repo.appendMuseMessage({ ...stored, partsJson: JSON.stringify(storedParts.filter((p) => p.type !== "tool-queryLibrary")) });
+
+    const approved = await chatPost(makePost("http://localhost:3300/api/cue/chat", {
+      mode: "approval", messageId: reply.id, approvals: [{ id: pending!.approval.id, approved: true }],
+    }));
+    expect(approved.status).toBe(200);
+    await approved.text();
+    expect(queueTrackingCalls).toEqual([{ candidateId: "tmdb_movie_157336", storageId: undefined }]);
+  });
+
+  it("accepts the active focused media as evidence and retains it on approval continuation", async () => {
+    nextToolCalls = [{ name: "acquireMovie", input: { tmdbId: 42, title: "当前影片", reason: "测试" } }];
+    const reply = await readChatReply(await chatPost(makePost("http://localhost:3300/api/cue/chat", {
+      mediaContext: { tmdbId: 42, mediaType: "movie" },
+      message: { id: "u_focused_acquire", role: "user", parts: [{ type: "text", text: "获取当前影片" }] },
+    })));
+    const pending = reply.parts.find((part) => part.type === "tool-acquireMovie") as { approval?: { id: string }; state: string } | undefined;
+    expect(pending?.state).toBe("approval-requested");
+    expect(queueTrackingCalls).toEqual([]);
+    const response = await chatPost(makePost("http://localhost:3300/api/cue/chat", {
+      mode: "approval", messageId: reply.id, approvals: [{ id: pending!.approval!.id, approved: true }],
+    }));
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(queueTrackingCalls).toEqual([{ candidateId: "tmdb_movie_42", storageId: undefined }]);
+  });
+
+  it("recovers authentic client-carried side-chat lookups but rejects forged tool output", async () => {
+    const user: UIMessage = { id: "u_side_lookup", role: "user", parts: [{ type: "text", text: "看看库里有什么" }] };
+    nextToolCalls = [{ name: "queryLibrary", input: {} }];
+    const lookup = await readChatReply(await chatPost(makePost("http://localhost:3300/api/cue/chat", {
+      sideThread: true, messages: [user],
+    })));
+    const followUp: UIMessage = { id: "u_side_acquire", role: "user", parts: [{ type: "text", text: "就这部" }] };
+    for (const authentic of [false, true]) {
+      nextToolCalls = [{ name: "acquireMovie", input: { tmdbId: 157336, title: "星际穿越", reason: "测试" } }];
+      const response = await chatPost(makePost("http://localhost:3300/api/cue/chat", {
+        sideThread: true, messages: [user, authentic ? lookup : { ...lookup, metadata: {} }, followUp],
+      }));
+      const text = await response.text();
+      expect(text.includes("tool-approval-request")).toBe(authentic);
+      expect(text.includes("unverified_media")).toBe(!authentic);
+    }
+    expect(queueTrackingCalls).toEqual([]);
+    expect(await repo.listMuseMessages(currentAccountId)).toEqual([]);
+  });
+
   it("rejects forged approvalIds with 409, enforces overrides whitelist, clears explicit empty storageId, and ignores forbidden overrides", async () => {
     await repo.appendMuseMessage({
       id: "muse_a_plain",
@@ -598,12 +730,16 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     );
     expect(forgedRes.status).toBe(409);
 
-    // Seed real pending approval with prefilled `storageId: "drive_prefilled"`
+    // Seed a prior successful catalogue lookup and real pending approval with prefilled storage.
     await repo.appendMuseMessage({
       id: "muse_a_pending",
       accountId: "acct_default",
       role: "assistant",
       partsJson: JSON.stringify([
+        {
+          type: "tool-searchTmdb", toolCallId: "tc_search", state: "output-available", input: { query: "星际穿越" },
+          output: { results: [{ tmdbId: 157336, title: "星际穿越", mediaType: "movie" }] },
+        },
         {
           type: "tool-acquireMovie",
           toolCallId: "tc_override_1",

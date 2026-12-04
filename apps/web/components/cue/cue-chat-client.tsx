@@ -64,6 +64,7 @@ import {
 import { isDemoModeClient } from "../../lib/demo-mode";
 import { CUE_ATTACHMENT_URL_RE } from "../../lib/cue/attachments-shared";
 import { mergeCueHistoryMessages } from "../../lib/cue/live-history-merge";
+import { CUE_UNVERIFIED_MEDIA, findAdjacentCueToolStepBlock, summarizeCueToolResult } from "../../lib/cue/tool-step-blocks";
 import {
   compareCueMessageCursors,
   filterCueSlashCommands,
@@ -230,28 +231,11 @@ interface LocalSlashNotice {
 function summarizeToolResult(name: string, output: unknown): string | null {
   if (!output || typeof output !== "object") return null;
   const out = output as Record<string, unknown>;
-  if (name === "queryLibrary" && Array.isArray(out.matches)) {
-    return `命中 ${out.matches.length} 部`;
+  if (name === "readWebPage" && typeof out.content === "string" && out.content.length > 0 &&
+      typeof out.title === "string" && out.title.trim()) {
+    return `已读取「${out.title.trim().slice(0, 20)}」`;
   }
-  if (name === "searchTmdb" && Array.isArray(out.results)) {
-    return `找到 ${out.results.length} 部候选`;
-  }
-  if (name === "searchPastConversations" && Array.isArray(out.hits)) {
-    return `回溯 ${out.hits.length} 条记录`;
-  }
-  if (name === "webSearchMedia" && Array.isArray(out.hits)) {
-    return `检索到 ${out.hits.length} 条线索`;
-  }
-  if (name === "readWebPage" && typeof out.content === "string" && out.content.length > 0) {
-    return typeof out.title === "string" && out.title.trim()
-      ? `已读取「${out.title.trim().slice(0, 20)}」`
-      : "已读取网页正文";
-  }
-  if (name === "inspectDrivesAndQueue" && Array.isArray(out.drives)) {
-    const active = typeof out.activeQueueCount === "number" ? out.activeQueueCount : 0;
-    return `${out.drives.length} 个网盘 · ${active} 个进行中任务`;
-  }
-  return null;
+  return summarizeCueToolResult(name, output);
 }
 
 function setIfStructurallyChanged<T>(setter: (next: T | ((previous: T) => T)) => void, next: T): void {
@@ -2336,7 +2320,7 @@ export function CueMessageBubble({
   const orderedBlocks: OrderedBlock[] = [];
   const appendToolStep = (step: (typeof toolSteps)[number]) => {
     toolSteps.push(step);
-    const previous = orderedBlocks[orderedBlocks.length - 1];
+    const previous = findAdjacentCueToolStepBlock(orderedBlocks);
     if (previous?.kind === "toolSteps") previous.steps.push(step);
     else orderedBlocks.push({ kind: "toolSteps", steps: [step] });
   };
@@ -2372,7 +2356,8 @@ export function CueMessageBubble({
       const name = p.toolName ?? p.type.replace(/^tool-/, "");
       const callId = p.toolCallId ?? `${name}-${toolSteps.length}`;
 
-      if (CUE_APPROVAL_TOOL_NAMES.has(name)) {
+      if (CUE_APPROVAL_TOOL_NAMES.has(name) &&
+          (p.output as { status?: string } | undefined)?.status !== CUE_UNVERIFIED_MEDIA) {
         const inp = p.input as PendingApprovalCardItem["input"] | undefined;
         const isReadyApprovalState =
           (p.state === "approval-requested" && Boolean(p.approval?.id)) ||

@@ -20,6 +20,7 @@ import {
   detectProfileInjectionPatterns,
 } from "./cue-tools";
 import { sanitizePendingToolsForModel } from "./shared";
+import { createCueTurnGuard } from "./turn-guard";
 
 describe("Muse AI SDK v6 native needsApproval + sanitizePendingToolsForModel (real local OpenAI-Compatible SSE)", () => {
   let serverUrl = "";
@@ -987,7 +988,7 @@ describe("Cue Tools Security & Loop Closure (askUserChoice, webContentTainted + 
       kind: "network",
     });
     const netRes = (await tools.webSearchMedia.execute!(
-      { query: "机动战士高达00" },
+      { query: "机动战士高达00 剧情" },
       dummyToolCallOpts,
     )) as { hits: unknown[]; status?: string; note?: string };
     expect(netRes.status).toBe("upstream_unreachable");
@@ -998,7 +999,7 @@ describe("Cue Tools Security & Loop Closure (askUserChoice, webContentTainted + 
       kind: "http_transient",
     });
     const httpTransientRes = (await tools.webSearchMedia.execute!(
-      { query: "机动战士高达00" },
+      { query: "机动战士高达00 角色" },
       dummyToolCallOpts,
     )) as { hits: unknown[]; status?: string; note?: string };
     expect(httpTransientRes.status).toBe("upstream_unreachable");
@@ -1006,12 +1007,48 @@ describe("Cue Tools Security & Loop Closure (askUserChoice, webContentTainted + 
     // 3. Plain Error / other kind -> upstream_error
     errorToThrow = new Error("unexpected parse failure");
     const genericRes = (await tools.webSearchMedia.execute!(
-      { query: "机动战士高达00" },
+      { query: "机动战士高达00 年份" },
       dummyToolCallOpts,
     )) as { hits: unknown[]; status?: string; note?: string };
     expect(genericRes.status).toBe("upstream_error");
     expect(genericRes.note).toContain("不要对用户说系统没有接入搜索");
   });
+
+  it("deduplicates normalized read calls even in flight, per turn", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const turnGuard = createCueTurnGuard();
+    const searchCatalog = vi.fn(async (query: string) => ({ query, state: "ready" as const, cacheStatus: "miss" as const, candidates: [] }));
+    const accountId = "acct_dedupe";
+    const opts = { repo, accountId, scope: { accountId, connectedStorageId: null }, llmCfg: {}, searchCatalog };
+    const tools = createCueTools({ ...opts, turnGuard });
+    const read = (query: string) => tools.searchTmdb.execute!({ query }, dummyToolCallOpts);
+    const [original, duplicate, secondDuplicate] = await Promise.all([read(" Dune  Part Two "), read("dune part two"), read("DUNE PART TWO")]);
+    expect(original).toMatchObject({ results: [] });
+    expect(duplicate).toMatchObject({ duplicate: true, previousSummary: "找到 0 部候选", note: expect.stringContaining("请直接回答用户") });
+    expect(secondDuplicate).toEqual(duplicate);
+    expect(searchCatalog).toHaveBeenCalledTimes(1);
+    expect(turnGuard.prepareStep({ stepNumber: 1 })).toEqual({ toolChoice: "none" });
+    await read("Dune");
+    await createCueTools(opts).searchTmdb.execute!({ query: "dune part two" }, dummyToolCallOpts);
+    expect(searchCatalog).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["acquireMovie", "acquireSeries", "replaceSource", "fetchSubtitles"] as const)(
+    "%s skips approval for unknown media and cannot execute if verification arrives after that check", async (name) => {
+      const repo = new InMemoryWorkflowRepository();
+      const accountId = "acct_verify";
+      const turnGuard = createCueTurnGuard();
+      const tools = createCueTools({ repo, accountId, scope: { accountId, connectedStorageId: null }, llmCfg: {}, turnGuard });
+      const input = { tmdbId: 157002, mediaType: "tv" as const, title: "模型片名", reason: "测试" };
+      const mutation = tools[name];
+      expect(typeof mutation.needsApproval).toBe("function");
+      if (typeof mutation.needsApproval !== "function") throw new Error("missing approval gate");
+      expect(await mutation.needsApproval(input, dummyToolCallOpts)).toBe(false);
+      turnGuard.rememberMedia([{ tmdbId: input.tmdbId, mediaType: name === "acquireMovie" ? "movie" : "anime", title: "核实片名" }]);
+      expect(await mutation.execute!(input, dummyToolCallOpts)).toMatchObject({ ok: false, status: "unverified_media" });
+      expect(await mutation.needsApproval(input, { ...{ messages: [] }, toolCallId: "new_call" })).toBe(true);
+    },
+  );
 
   it("registers mountUploadedSubtitle ONLY when availableSubtitleAttachmentIds is non-empty on Web, never on channels, and blocks non-whitelisted IDs", async () => {
     const repo = new InMemoryWorkflowRepository();

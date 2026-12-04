@@ -3,7 +3,7 @@
  *
  * Re-exports browser-safe gate predicates from `./model-gate-shared.js`, adds
  * cached Worker `/models` catalog fetching (`models` + `providerModels`), and
- * runs a real 30-second tool-call + JSON Schema probe supporting BOTH:
+ * runs a live tool-call + dialogue probe with a shared 30-second budget, supporting BOTH:
  *  - OpenAI-Compatible endpoints (`tool_choice: "auto"`, `max_tokens: 8192` with
  *    automatic `max_completion_tokens` fallback, dual `Authorization` + `api-key`
  *    headers, HTTP 200 `{ error }` envelope unwrapping)
@@ -984,12 +984,92 @@ function diagnoseHttpError(status: number, errText: string): string {
   return `接口返回 HTTP ${status}${compact ? `：${compact}` : ""}`;
 }
 
+const PROBE_TOOL_NAME = "ping_mediary_probe";
+const PROBE_SYSTEM = "You are running a connectivity self-test. Call the probe tool once as requested. After receiving the tool result, confirm success in one short natural-language sentence without calling any more tools.";
+const PROBE_RESULT = "Probe succeeded. Now reply in one short natural-language sentence confirming success. Do not call any more tools.";
+const PROBE_INPUT_SCHEMA = {
+  type: "object",
+  properties: { nonce: { type: "string" }, ok: { type: "boolean" } },
+  required: ["nonce", "ok"],
+  additionalProperties: false,
+};
+
+function probeFinishedWithTools(reason: string | undefined): boolean {
+  return reason === "tool_calls" || reason === "tool_use" || reason === "function_call";
+}
+
+function probeTextResult(hasText: boolean, startedAt: number): LiveToolProbeResult {
+  const latencyMs = Date.now() - startedAt;
+  return hasText
+    ? { ok: true, latencyMs, summary: `连通、工具调用与对话回复实测通过（${latencyMs}ms）` }
+    : {
+        ok: false,
+        latencyMs,
+        summary: "模型在调用工具后无法用自然语言回复（可能是专用工具/决策模型），不能用作影伴与找片主模型。",
+        reason: "no_text_reply",
+      };
+}
+
+function probeSchemaMismatch(startedAt: number): LiveToolProbeResult {
+  return {
+    ok: false,
+    latencyMs: Date.now() - startedAt,
+    summary: "模型返回的工具调用与约束不一致，可能无法准确执行复杂指令",
+    reason: "schema_mismatch",
+  };
+}
+
+async function postProbe<T extends { error?: { message?: string; type?: string; code?: number | string } }>(
+  fetchImpl: typeof fetch,
+  endpoint: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+  payload: object,
+  startedAt: number,
+  retry?: (errorText: string) => object | undefined,
+): Promise<{ body: T } | { failure: LiveToolProbeResult }> {
+  const send = (body: object) => {
+    signal.throwIfAborted();
+    return fetchImpl(endpoint, { method: "POST", headers, redirect: "error", signal, body: JSON.stringify(body) });
+  };
+  let res = await send(payload);
+  let errText = !res.ok ? await res.text().catch(() => "") : "";
+  if (res.status === 400) {
+    const retryPayload = retry?.(errText);
+    if (retryPayload) {
+      res = await send(retryPayload);
+      errText = !res.ok ? await res.text().catch(() => "") : "";
+    }
+  }
+  signal.throwIfAborted();
+  if (!res.ok) {
+    return { failure: {
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      summary: diagnoseHttpError(res.status, errText),
+      reason: `http_${res.status}`,
+    } };
+  }
+  const body = (await res.json()) as T;
+  signal.throwIfAborted();
+  if (body.error) {
+    const code = typeof body.error.code === "number" ? body.error.code : 0;
+    return { failure: {
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      summary: code >= 400 ? diagnoseHttpError(code, body.error.message ?? "") : `接口返回错误：${body.error.message ?? body.error.type ?? "未知错误"}`,
+      reason: "gateway_error",
+    } };
+  }
+  return { body };
+}
+
 async function probeAnthropicMessages(params: {
   base: string;
   modelId: string;
   apiKey?: string | null | undefined;
   nonce: string;
-  timeoutMs: number;
+  signal: AbortSignal;
   startedAt: number;
   fetchImpl: typeof fetch;
 }): Promise<LiveToolProbeResult> {
@@ -1002,95 +1082,60 @@ async function probeAnthropicMessages(params: {
     headers["x-api-key"] = params.apiKey.trim();
   }
 
-  const res = await params.fetchImpl(endpoint, {
-    method: "POST",
-    headers,
-    redirect: "error",
-    signal: AbortSignal.timeout(params.timeoutMs),
-    body: JSON.stringify({
-      model: params.modelId.trim(),
-      max_tokens: 8192,
-      system: "You are running a connectivity self-test. Immediately invoke ping_mediary_probe with the exact nonce and ok=true.",
-      messages: [
-        {
-          role: "user",
-          content: `Call the tool ping_mediary_probe now with nonce="${params.nonce}" and ok=true. Do not reply with plain text.`,
-        },
-      ],
-      tools: [
-        {
-          name: "ping_mediary_probe",
-          description: "Echo nonce to verify JSON tool calling capability.",
-          input_schema: {
-            type: "object",
-            properties: {
-              nonce: { type: "string" },
-              ok: { type: "boolean" },
-            },
-            required: ["nonce", "ok"],
-            additionalProperties: false,
-          },
-        },
-      ],
-      tool_choice: { type: "auto" },
-    }),
-  });
-
-  const latencyMs = Date.now() - params.startedAt;
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    return {
-      ok: false,
-      latencyMs,
-      summary: diagnoseHttpError(res.status, errText),
-      reason: `http_${res.status}`,
-    };
-  }
-
-  const body = (await res.json()) as {
-    type?: string;
+  type AnthropicReply = {
     error?: { message?: string; type?: string };
-    content?: Array<{ type?: string; name?: string; input?: { nonce?: unknown; ok?: unknown } }>;
+    stop_reason?: string;
+    content?: Array<{ type?: string; id?: string; name?: string; text?: string; input?: { nonce?: unknown; ok?: unknown } }>;
   };
-
-  if (body.error) {
+  const request = {
+    model: params.modelId.trim(),
+    max_tokens: 8192,
+    system: PROBE_SYSTEM,
+    tools: [{ name: PROBE_TOOL_NAME, description: "Echo nonce to verify JSON tool calling capability.", input_schema: PROBE_INPUT_SCHEMA }],
+    tool_choice: { type: "auto" },
+  };
+  const userMessage = {
+    role: "user",
+    content: `Call the tool ${PROBE_TOOL_NAME} once with nonce="${params.nonce}" and ok=true. Do not reply with plain text yet.`,
+  };
+  const post = (messages: object[]) => postProbe<AnthropicReply>(
+    params.fetchImpl, endpoint, headers, params.signal, { ...request, messages }, params.startedAt,
+  );
+  const phase1 = await post([userMessage]);
+  if ("failure" in phase1) return phase1.failure;
+  const blocks = phase1.body.content ?? [];
+  const calls = blocks.filter((c) => c.type === "tool_use");
+  const call = calls.find((c) => c.name === PROBE_TOOL_NAME);
+  if (!call?.input) {
     return {
       ok: false,
-      latencyMs,
-      summary: `接口返回错误：${body.error.message ?? body.error.type ?? "未知错误"}`,
-      reason: "gateway_error",
-    };
-  }
-
-  const toolUse = (body.content ?? []).find((c) => c.type === "tool_use" && c.name === "ping_mediary_probe");
-  if (!toolUse?.input) {
-    return {
-      ok: false,
-      latencyMs,
+      latencyMs: Date.now() - params.startedAt,
       summary: "模型未按 Schema 返回工具调用（不支持可靠 function calling）",
       reason: "no_tool_call",
     };
   }
-  if (toolUse.input.nonce !== params.nonce || toolUse.input.ok !== true) {
-    return {
-      ok: false,
-      latencyMs,
-      summary: "模型返回的工具参数与约束不一致，可能无法准确执行复杂指令",
-      reason: "schema_mismatch",
-    };
+  if (calls.length !== 1 || !call.id || call.input.nonce !== params.nonce || call.input.ok !== true) {
+    return probeSchemaMismatch(params.startedAt);
   }
 
-  return {
-    ok: true,
-    latencyMs,
-    summary: `原生 Anthropic 工具调用与 Schema 实测通过（${latencyMs}ms）`,
-  };
+  const phase2 = await post([
+    userMessage,
+    { role: "assistant", content: blocks },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: PROBE_RESULT }] },
+  ]);
+  if ("failure" in phase2) return phase2.failure;
+  const reply = phase2.body;
+  const content = reply.content ?? [];
+  return probeTextResult(
+    !probeFinishedWithTools(reply.stop_reason) && !content.some((c) => c.type === "tool_use") &&
+      content.some((c) => c.type === "text" && typeof c.text === "string" && c.text.trim().length > 0),
+    params.startedAt,
+  );
 }
 
 /**
- * 30-second live tool-call + JSON Schema probe (generous for modern flagship reasoning
- * models such as Gemini 3.8/4, Claude 5.5, and GPT-6.x that emit thinking tokens before
- * returning a tool call).
+ * Verify the tool call's JSON arguments, replay its result, and require a plain
+ * dialogue reply. Both requests (and any token-parameter retry) share one deadline.
  * Uses `tool_choice: "auto"` + `max_tokens: 8192` (with automatic `max_completion_tokens`
  * retry on reasoning models), dual `Authorization` + `api-key` headers, HTTP 200 `{ error }`
  * envelope detection, and native Anthropic Messages support.
@@ -1113,6 +1158,7 @@ export async function probeModelToolCapability(input: {
     return { ok: false, latencyMs: 0, summary: "缺少接口地址（Base URL）", reason: "missing_base_url" };
   }
   const timeoutMs = input.timeoutMs ?? 30_000;
+  const signal = AbortSignal.timeout(Math.max(1, timeoutMs));
   const nonce = `m2_${(startedAt % 100_000).toString(36)}`;
 
   let fetchImpl: typeof fetch;
@@ -1165,14 +1211,13 @@ export async function probeModelToolCapability(input: {
   const protocol = input.protocol ?? (isAnthropicBaseUrl(base) ? "anthropic" : "openai-compatible");
 
   try {
-    const initialRemainingMs = Math.max(1, startedAt + timeoutMs - Date.now());
     if (protocol === "anthropic") {
       return await probeAnthropicMessages({
         base,
         modelId: input.modelId,
         apiKey: input.apiKey,
         nonce,
-        timeoutMs: initialRemainingMs,
+        signal,
         startedAt,
         fetchImpl,
       });
@@ -1187,143 +1232,86 @@ export async function probeModelToolCapability(input: {
       headers["api-key"] = cleanKey;
     }
 
-    const buildOpenAiBody = (useMaxCompletionTokens: boolean) =>
-      JSON.stringify({
-        model: input.modelId.trim(),
-        ...(useMaxCompletionTokens ? { max_completion_tokens: 8192 } : { max_tokens: 8192 }),
-        messages: [
-          {
-            role: "system",
-            content:
-              "You are running a connectivity self-test. Immediately call ping_mediary_probe with the exact nonce and ok=true. Do not answer with text.",
-          },
-          {
-            role: "user",
-            content: `Call ping_mediary_probe with nonce="${nonce}" and ok=true.`,
-          },
-        ],
-        tools: [
-          {
-            type: "function",
-            function: {
-              name: "ping_mediary_probe",
-              description: "Echo nonce to verify JSON tool calling capability.",
-              parameters: {
-                type: "object",
-                properties: {
-                  nonce: { type: "string" },
-                  ok: { type: "boolean" },
-                },
-                required: ["nonce", "ok"],
-                additionalProperties: false,
-              },
-            },
-          },
-        ],
-        // Use `"auto"` instead of forced tool name to avoid HTTP 400 on Claude 5.x & reasoning models!
-        tool_choice: "auto",
-      });
-
-    let res = await fetchImpl(endpoint, {
-      method: "POST",
-      headers,
-      redirect: "error",
-      signal: AbortSignal.timeout(initialRemainingMs),
-      body: buildOpenAiBody(false),
-    });
-
-    // Some reasoning models reject `max_tokens` and require `max_completion_tokens`
-    if (res.status === 400) {
-      const errPreview = await res.clone().text().catch(() => "");
-      if (/max_tokens|max_completion_tokens/i.test(errPreview)) {
-        const retryRemainingMs = startedAt + timeoutMs - Date.now();
-        if (retryRemainingMs <= 50) {
-          return {
-            ok: false,
-            latencyMs: Date.now() - startedAt,
-            summary: `能力探针超时（>${Math.round(timeoutMs / 1000)} 秒），模型响应过慢或网络/代理不通`,
-            reason: "timeout",
-          };
-        }
-        res = await fetchImpl(endpoint, {
-          method: "POST",
-          headers,
-          redirect: "error",
-          signal: AbortSignal.timeout(retryRemainingMs),
-          body: buildOpenAiBody(true),
-        });
-      }
-    }
-
-    const latencyMs = Date.now() - startedAt;
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      return {
-        ok: false,
-        latencyMs,
-        summary: diagnoseHttpError(res.status, errText),
-        reason: `http_${res.status}`,
-      };
-    }
-
-    const body = (await res.json()) as {
+    type OpenAiReply = {
       error?: { message?: string; code?: number | string };
       choices?: Array<{
+        finish_reason?: string;
         message?: {
-          tool_calls?: Array<{
-            function?: { name?: string; arguments?: string };
-          }>;
+          content?: string | Array<{ type?: string; text?: string }> | null;
+          function_call?: object | null;
+          tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
         };
       }>;
     };
+    const messages = [
+      { role: "system", content: PROBE_SYSTEM },
+      { role: "user", content: `Call ${PROBE_TOOL_NAME} once with nonce="${nonce}" and ok=true. Do not reply with plain text yet.` },
+    ];
+    let useMaxCompletionTokens = false;
+    const post = (messages: object[]) => {
+      const buildBody = () => ({
+        model: input.modelId.trim(),
+        ...(useMaxCompletionTokens ? { max_completion_tokens: 8192 } : { max_tokens: 8192 }),
+        messages,
+        tools: [{
+          type: "function",
+          function: { name: PROBE_TOOL_NAME, description: "Echo nonce to verify JSON tool calling capability.", parameters: PROBE_INPUT_SCHEMA },
+        }],
+        // Avoid forced-tool 400s on Claude 5.x and reasoning models.
+        tool_choice: "auto",
+      });
+      return postProbe<OpenAiReply>(fetchImpl, endpoint, headers, signal, buildBody(), startedAt, (errText) => {
+        if (useMaxCompletionTokens || !/max_tokens|max_completion_tokens/i.test(errText)) return;
+        useMaxCompletionTokens = true;
+        return buildBody();
+      });
+    };
 
-    if (body.error && !Array.isArray(body.choices)) {
-      const code = typeof body.error.code === "number" ? body.error.code : 0;
-      return {
-        ok: false,
-        latencyMs,
-        summary: code >= 400 ? diagnoseHttpError(code, body.error.message ?? "") : `接口返回错误：${body.error.message ?? "未知错误"}`,
-        reason: "gateway_error",
-      };
-    }
-
-    const calls = body.choices?.[0]?.message?.tool_calls ?? [];
-    const call = calls.find((c) => c.function?.name === "ping_mediary_probe");
+    const phase1 = await post(messages);
+    if ("failure" in phase1) return phase1.failure;
+    const assistantMessage = phase1.body.choices?.[0]?.message;
+    const calls = assistantMessage?.tool_calls ?? [];
+    const call = calls.find((c) => c.function?.name === PROBE_TOOL_NAME);
     if (!call?.function?.arguments) {
       return {
         ok: false,
-        latencyMs,
+        latencyMs: Date.now() - startedAt,
         summary: "模型未按 Schema 返回工具调用（不支持可靠 function calling）",
         reason: "no_tool_call",
       };
     }
 
-    let parsedArgs: { nonce?: unknown; ok?: unknown };
+    let parsedArgs: { nonce?: unknown; ok?: unknown } | null;
     try {
-      parsedArgs = JSON.parse(call.function.arguments) as { nonce?: unknown; ok?: unknown };
+      parsedArgs = JSON.parse(call.function.arguments) as typeof parsedArgs;
     } catch {
       return {
         ok: false,
-        latencyMs,
+        latencyMs: Date.now() - startedAt,
         summary: "模型返回的工具参数不是合法 JSON",
         reason: "invalid_tool_json",
       };
     }
-
-    if (parsedArgs.nonce !== nonce || parsedArgs.ok !== true) {
-      return {
-        ok: false,
-        latencyMs,
-        summary: "模型返回的工具参数与约束不一致，可能无法准确执行复杂指令",
-        reason: "schema_mismatch",
-      };
+    if (calls.length !== 1 || !call.id || parsedArgs?.nonce !== nonce || parsedArgs.ok !== true) {
+      return probeSchemaMismatch(startedAt);
     }
 
-    return {
-      ok: true,
-      latencyMs,
-      summary: `连通与工具调用实测通过（${latencyMs}ms）`,
-    };
+    const phase2 = await post([
+      ...messages,
+      // Preserve provider-specific replay fields (e.g. reasoning_content / thought signatures).
+      { ...assistantMessage, role: "assistant" },
+      { role: "tool", tool_call_id: call.id, content: PROBE_RESULT },
+    ]);
+    if ("failure" in phase2) return phase2.failure;
+    const reply = phase2.body.choices?.[0];
+    const content = reply?.message?.content;
+    const hasText = typeof content === "string" ? content.trim().length > 0
+      : Array.isArray(content) && content.some((c) => c.type === "text" && typeof c.text === "string" && c.text.trim().length > 0);
+    return probeTextResult(
+      hasText && !reply?.message?.tool_calls?.length && !reply?.message?.function_call &&
+        !probeFinishedWithTools(reply?.finish_reason),
+      startedAt,
+    );
   } catch (error) {
     const latencyMs = Date.now() - startedAt;
     const isTimeout = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");

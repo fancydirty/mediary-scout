@@ -529,6 +529,9 @@ describe("probeModelToolCapability", () => {
       capturedUrl = String(input);
       capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
       capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if ((capturedBody.messages as unknown[]).length === 4) {
+        return Response.json({ choices: [{ message: { content: "The probe succeeded." }, finish_reason: "stop" }] });
+      }
       const userMsg = (capturedBody.messages as Array<{ content: string }>)[1]!.content;
       const nonceMatch = /nonce="([^"]+)"/.exec(userMsg);
       return new Response(
@@ -538,6 +541,7 @@ describe("probeModelToolCapability", () => {
               message: {
                 tool_calls: [
                   {
+                    id: "call_ping",
                     type: "function",
                     function: {
                       name: "ping_mediary_probe",
@@ -581,6 +585,9 @@ describe("probeModelToolCapability", () => {
           { status: 400, headers: { "Content-Type": "application/json" } },
         );
       }
+      if ((parsed.messages as unknown[]).length === 4) {
+        return Response.json({ choices: [{ message: { content: "The probe succeeded." }, finish_reason: "stop" }] });
+      }
       const userMsg = (parsed.messages as Array<{ content: string }>)[1]!.content;
       const nonce = /nonce="([^"]+)"/.exec(userMsg)?.[1];
       return new Response(
@@ -590,6 +597,7 @@ describe("probeModelToolCapability", () => {
               message: {
                 tool_calls: [
                   {
+                    id: "call_ping",
                     type: "function",
                     function: {
                       name: "ping_mediary_probe",
@@ -613,10 +621,12 @@ describe("probeModelToolCapability", () => {
     });
 
     expect(res.ok).toBe(true);
-    expect(bodies).toHaveLength(2);
+    expect(bodies).toHaveLength(3);
     expect(bodies[0]).toHaveProperty("max_tokens", 8192);
-    expect(bodies[1]).toHaveProperty("max_completion_tokens", 8192);
-    expect(bodies[1]).not.toHaveProperty("max_tokens");
+    for (const body of bodies.slice(1)) {
+      expect(body).toHaveProperty("max_completion_tokens", 8192);
+      expect(body).not.toHaveProperty("max_tokens");
+    }
   });
 
   it("detects HTTP 200 { error } fake-success gateway envelopes", async () => {
@@ -646,6 +656,9 @@ describe("probeModelToolCapability", () => {
       capturedUrl = String(input);
       capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
       capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if ((capturedBody.messages as unknown[]).length === 3) {
+        return Response.json({ content: [{ type: "text", text: "The probe succeeded." }], stop_reason: "end_turn" });
+      }
       const userMsg = (capturedBody.messages as Array<{ content: string }>)[0]!.content;
       const nonce = /nonce="([^"]+)"/.exec(userMsg)?.[1];
       return new Response(
@@ -677,6 +690,62 @@ describe("probeModelToolCapability", () => {
     expect(capturedHeaders["anthropic-version"]).toBe("2023-06-01");
     expect(capturedHeaders.Authorization).toBeUndefined();
     expect(capturedBody.tool_choice).toEqual({ type: "auto" });
+  });
+
+  describe.each(["openai-compatible", "anthropic"] as const)("%s follow-up", (protocol) => {
+    const anthropic = protocol === "anthropic";
+    it.each([
+      { behavior: "text", finish: "stop", status: 200, reason: undefined },
+      { behavior: "tools without text", finish: "tool", status: 200, reason: "no_text_reply" },
+      { behavior: "text mixed with tools", finish: "stop", status: 200, reason: "no_text_reply" },
+      { behavior: "text with tool finish", finish: "tool", status: 200, reason: "no_text_reply" },
+      { behavior: "whitespace", finish: "stop", status: 200, reason: "no_text_reply" },
+      { behavior: "HTTP error", finish: "stop", status: 429, reason: "http_429" },
+      { behavior: "gateway envelope", finish: "stop", status: 200, reason: "gateway_error" },
+    ])("reports $behavior", async ({ behavior, finish, status, reason }) => {
+      const calls: Array<{ body: { messages: Array<{ role: string; content: string }> }; signal: AbortSignal | null | undefined }> = [];
+      let assistantEcho: object | undefined;
+      const result = await probeModelToolCapability({
+        baseURL: "https://probe.example.com/v1",
+        modelId: "test-probe",
+        protocol,
+        fetchImpl: async (_input, init) => {
+          const body = JSON.parse(String(init?.body)) as typeof calls[number]["body"];
+          calls.push({ body, signal: init?.signal });
+          if (calls.length === 1) {
+            const nonce = /nonce="([^"]+)"/.exec(body.messages.at(-1)!.content)?.[1];
+            assistantEcho = anthropic
+              ? { role: "assistant", content: [{ type: "tool_use", id: "ping", name: "ping_mediary_probe", input: { nonce, ok: true } }] }
+              : { role: "assistant", content: null, reasoning_content: "preserved", tool_calls: [{ id: "ping", type: "function", function: { name: "ping_mediary_probe", arguments: JSON.stringify({ nonce, ok: true }) } }] };
+            return Response.json(anthropic ? assistantEcho : { choices: [{ message: assistantEcho }] });
+          }
+          if (status !== 200 || behavior === "gateway envelope") {
+            return Response.json({ error: { message: "upstream busy" } }, { status });
+          }
+          const text = behavior === "whitespace" ? "   " : behavior === "tools without text" ? "" : "The probe succeeded.";
+          const callsAgain = behavior === "tools without text" || behavior === "text mixed with tools";
+          return Response.json(anthropic ? {
+            content: [{ type: "text", text }, ...(callsAgain ? [{ type: "tool_use", name: "ping_mediary_probe" }] : [])],
+            stop_reason: finish === "tool" ? "tool_use" : "end_turn",
+          } : { choices: [{
+            message: { content: text, ...(callsAgain ? { tool_calls: [{ id: "again" }] } : {}) },
+            finish_reason: finish === "tool" ? "tool_calls" : "stop",
+          }] });
+        },
+      });
+      expect(result.ok).toBe(reason === undefined);
+      expect(result.reason).toBe(reason);
+      expect(calls).toHaveLength(2);
+      expect(calls[0]!.signal).toBe(calls[1]!.signal);
+      expect(calls[1]!.body).toMatchObject({
+        tool_choice: anthropic ? { type: "auto" } : "auto",
+        tools: [expect.any(Object)],
+      });
+      expect(calls[1]!.body.messages.at(-2)).toEqual(assistantEcho);
+      expect(calls[1]!.body.messages.at(-1)).toEqual(anthropic
+        ? { role: "user", content: [{ type: "tool_result", tool_use_id: "ping", content: expect.stringContaining("natural-language") }] }
+        : { role: "tool", tool_call_id: "ping", content: expect.stringContaining("natural-language") });
+    });
   });
 });
 
@@ -969,6 +1038,7 @@ describe("createAgentModel protocol routing", () => {
         fetchCalls += 1;
         seenRedirect = init?.redirect;
         const parsed = JSON.parse(String(init?.body ?? "{}")) as { messages: Array<{ content: string }> };
+        if (parsed.messages.length === 4) return Response.json({ choices: [{ message: { content: "The probe succeeded." } }] });
         const nonce = /nonce="([^"]+)"/.exec(parsed.messages[1]?.content ?? "")?.[1];
         return new Response(
           JSON.stringify({
@@ -977,6 +1047,7 @@ describe("createAgentModel protocol routing", () => {
                 message: {
                   tool_calls: [
                     {
+                      id: "call_ping",
                       type: "function",
                       function: {
                         name: "ping_mediary_probe",
@@ -1011,7 +1082,7 @@ describe("createAgentModel protocol routing", () => {
         lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
       });
       expect(ok.ok).toBe(true);
-      expect(fetchCalls).toBe(1);
+      expect(fetchCalls).toBe(2);
       expect(seenRedirect).toBe("error");
     } finally {
       globalThis.fetch = prevFetch;
