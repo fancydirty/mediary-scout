@@ -1,5 +1,6 @@
 import {
   FREE_LLM_PRESET,
+  MUSE_THREAD_EPOCH_SETTING_KEY,
   getStorageBrand,
   isFreeLlmPreset,
   isQueueClaimableKind,
@@ -84,6 +85,7 @@ export interface CueHistoryPayload {
   compactedCount: number;
   rollingSummary: string | null;
   isDemo: boolean;
+  threadEpoch?: string | null | undefined;
   segmentBoundary?: CueSegmentBoundary | null | undefined;
   segmentMarkers?: CueSegmentMarker[] | undefined;
   hasArchivedSegments?: boolean | undefined;
@@ -158,12 +160,15 @@ export async function loadCueHistoryData(options?: {
   const limit = Math.min(100, Math.max(10, options?.limit ?? 50));
 
   const authed = Boolean(accountId && accountId !== "acct_unauthenticated");
-  const [segmentBoundary, segmentMarkers] = authed
+  // Read the epoch before reading any rows so a completed-withdraw epoch can
+  // never be attached to a snapshot taken before its deletion.
+  const [segmentBoundary, segmentMarkers, threadEpoch] = authed
     ? await Promise.all([
         readCueSegmentBoundary(repo, accountId),
         readCueSegmentMarkers(repo, accountId),
+        repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY).catch(() => undefined),
       ])
-    : [null, []];
+    : [null, [], undefined];
 
   // If paginating older history (including expanding archived segments), return lightweight payload
   if (options?.before) {
@@ -204,6 +209,7 @@ export async function loadCueHistoryData(options?: {
       compactedCount: 0,
       rollingSummary: null,
       isDemo: demo,
+      ...(threadEpoch !== undefined ? { threadEpoch } : {}),
       segmentBoundary,
       segmentMarkers,
       hasArchivedSegments: Boolean(segmentBoundary),
@@ -413,6 +419,7 @@ export async function loadCueHistoryData(options?: {
       ? effectiveThreadState.summary.trim()
       : null,
     isDemo: demo,
+    ...(threadEpoch !== undefined ? { threadEpoch } : {}),
     segmentBoundary,
     segmentMarkers,
     hasArchivedSegments,

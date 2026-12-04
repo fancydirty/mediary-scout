@@ -65,6 +65,7 @@ import { isDemoModeClient } from "../../lib/demo-mode";
 import { CUE_ATTACHMENT_URL_RE } from "../../lib/cue/attachments-shared";
 import { mergeCueHistoryMessages } from "../../lib/cue/live-history-merge";
 import { CUE_UNVERIFIED_MEDIA, findAdjacentCueToolStepBlock, summarizeCueToolResult } from "../../lib/cue/tool-step-blocks";
+import { loadCueHistoryWindow, shouldReplaceCueHistoryWindow, withdrawCueTurn } from "../../lib/cue/withdraw-client";
 import {
   compareCueMessageCursors,
   filterCueSlashCommands,
@@ -318,6 +319,8 @@ export function CueChatClient({
 
   const [segmentBoundary, setSegmentBoundary] = useState(initialHistory.segmentBoundary ?? null);
   const lastSegmentBoundaryIdRef = useRef<string | null>(initialHistory.segmentBoundary?.id ?? null);
+  const threadEpochRef = useRef(initialHistory.threadEpoch);
+  const historyReloadRequiredRef = useRef(false);
   const [withdrawBusy, setWithdrawBusy] = useState(false);
   const withdrawInFlightRef = useRef(false);
   const withdrawStoppedStreamRef = useRef(false);
@@ -513,6 +516,24 @@ export function CueChatClient({
     [],
   );
 
+  const replaceThreadWindow = useCallback((data: CueHistoryResponse) => {
+    historyRevisionRef.current += 1;
+    historyReloadRequiredRef.current = false;
+    lastSegmentBoundaryIdRef.current = data.segmentBoundary?.id ?? null;
+    if (data.threadEpoch !== undefined) threadEpochRef.current = data.threadEpoch;
+    setSegmentBoundary(data.segmentBoundary ?? null);
+    setLocalNotices([]);
+    setHasArchivedSegments(Boolean(data.hasArchivedSegments));
+    setHasMore(Boolean(data.hasMore));
+    setNextBeforeCursor(data.nextBeforeCursor ?? null);
+    if (Array.isArray(data.segmentMarkers)) setSegmentMarkers(data.segmentMarkers);
+    setCompactedCount(data.compactedCount);
+    setRollingSummary(data.rollingSummary);
+    seenAssistantIdsRef.current = new Set(data.messages.filter((msg) => msg.role === "assistant").map((msg) => msg.id));
+    setUnseenCount(0);
+    setMessagesRef.current?.(() => data.messages);
+  }, []);
+
   const refreshThreadSnapshotSilently = useCallback(() => {
     if (
       isDemoRef.current ||
@@ -523,25 +544,14 @@ export function CueChatClient({
     ) return;
     const revision = historyRevisionRef.current;
     historyPollInFlightRef.current = true;
-    const qs = new URLSearchParams({ limit: "40" });
-    if (storageIdRef.current) qs.set("w", storageIdRef.current);
-    void fetch(`/api/cue/history?${qs.toString()}`, { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: CueHistoryResponse | null) => {
+    void loadCueHistoryWindow(storageIdRef.current)
+      .then((data) => {
         if (!data || statusRef.current !== "ready" || revision !== historyRevisionRef.current) return;
-        const incomingBoundaryId = data.segmentBoundary?.id ?? null;
-        const rolledExternally = incomingBoundaryId !== lastSegmentBoundaryIdRef.current;
-        if (rolledExternally) {
-          lastSegmentBoundaryIdRef.current = incomingBoundaryId;
-          setSegmentBoundary(data.segmentBoundary ?? null);
-          setLocalNotices([]);
-          setHasArchivedSegments(Boolean(data.hasArchivedSegments));
-          setHasMore(Boolean(data.hasMore));
-          setNextBeforeCursor(data.nextBeforeCursor ?? null);
-          if (Array.isArray(data.messages)) {
-            setMessagesRef.current?.(() => data.messages);
-          }
-        } else if (Array.isArray(data.messages)) {
+        if (historyReloadRequiredRef.current || shouldReplaceCueHistoryWindow({
+          boundaryId: lastSegmentBoundaryIdRef.current, threadEpoch: threadEpochRef.current,
+        }, data)) {
+          replaceThreadWindow(data);
+        } else {
           const canonicalUserAliases = new Set(data.messages.flatMap((message) => {
             const rawId = message.role === "user" ? localCueUserMessageId(message.id) : undefined;
             return rawId ? [rawId] : [];
@@ -573,7 +583,7 @@ export function CueChatClient({
       .finally(() => {
         historyPollInFlightRef.current = false;
       });
-  }, []);
+  }, [replaceThreadWindow]);
 
   const {
     messages,
@@ -1177,34 +1187,33 @@ export function CueChatClient({
       textarea?.focus();
       textarea?.setSelectionRange(restoredText.length, restoredText.length);
     });
-    setMessages((previous) => {
+    const truncateLocalTail = () => setMessages((previous) => {
       const idx = previous.findIndex((msg) => msg.id === messageId);
       return idx >= 0 ? previous.slice(0, idx) : previous;
     });
 
     try {
-      if (!isDemo) {
-        const res = await fetch("/api/cue/history", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ action: "withdraw", messageId, ...(storageId ? { storageId } : {}) }),
-        });
-        if (!res.ok) throw new Error("withdraw failed");
-        const data = (await res.json()) as CueHistoryActionResponse;
-        if (data.compactedCount !== undefined) setCompactedCount(data.compactedCount);
-        if (data.rollingSummary !== undefined) setRollingSummary(data.rollingSummary);
+      const result = isDemo ? { withdrawn: true, history: null } : await withdrawCueTurn(messageId, storageId);
+      if (result.history) {
+        withdrawStoppedStreamRef.current = false;
+        replaceThreadWindow(result.history);
+      } else if (!isDemo) {
+        // Never restore a captured array: a failed request may already have deleted rows.
+        historyReloadRequiredRef.current = true;
       }
+      if (!result.withdrawn) {
+        showToast("未确认撤回，编辑内容已保留，请查看最新对话");
+        return;
+      }
+      if (!result.history) truncateLocalTail();
       showToast(target.parts.some((part) => part.type === "file")
         ? "已撤回至输入框，重发前请重新添加附件"
         : "已撤回至输入框，可直接修改重发");
-    } catch {
-      setMessages(messages);
-      showToast("撤回未完成，编辑内容已保留，请稍后重试");
     } finally {
       withdrawInFlightRef.current = false;
       setWithdrawBusy(false);
     }
-  }, [clearError, isBusy, isDemo, messages, segmentBoundary, setMessages, showToast, slashBusy, stop, storageId]);
+  }, [clearError, isBusy, isDemo, messages, replaceThreadWindow, segmentBoundary, setMessages, showToast, slashBusy, stop, storageId]);
 
   const handleDeleteMessage = useCallback(
     async (messageId: string) => {

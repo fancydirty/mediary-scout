@@ -338,6 +338,22 @@ export async function readCueSegmentBoundary(
   return parseCueSegmentBoundary(raw);
 }
 
+/** A missing/cleared setting is valid; corruption or a failed read must never widen a deletion scope. */
+export async function readCueSegmentBoundaryStrict(
+  repo: Pick<WorkflowRepository, "getAccountSetting">,
+  accountId: string,
+): Promise<CueSegmentBoundary | null> {
+  const raw = await repo.getAccountSetting(accountId, CUE_SEGMENT_BOUNDARY_SETTING_KEY);
+  if (raw === null || raw === "") return null; // Full history clear writes the empty-string sentinel.
+  const boundary = parseCueSegmentBoundary(raw);
+  // The cursor compares timestamp strings lexically, so a parseable but non-canonical date is unsafe.
+  if (!boundary || !Number.isFinite(Date.parse(boundary.createdAt)) ||
+    new Date(boundary.createdAt).toISOString() !== boundary.createdAt) {
+    throw new Error("Invalid Cue segment boundary");
+  }
+  return boundary;
+}
+
 export async function readCueSegmentMarkers(
   repo: Pick<WorkflowRepository, "getAccountSetting">,
   accountId: string,

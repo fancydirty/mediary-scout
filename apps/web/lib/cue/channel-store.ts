@@ -47,6 +47,7 @@ export interface StoredPendingConfirmation {
 export interface StoredRecentChoices {
   channel: ExternalChannelKind;
   externalUserId: string;
+  sourceMessageId?: string | undefined;
   choices: ChannelMediaChoice[];
   expiresAt: string;
 }
@@ -528,6 +529,7 @@ export async function saveRecentChoicesForUser(params: {
   channel: ExternalChannelKind;
   externalUserId: string;
   choices: ChannelMediaChoice[];
+  sourceMessageId?: string | undefined;
   nowMs?: number | undefined;
 }): Promise<void> {
   const nowMs = params.nowMs ?? Date.now();
@@ -545,12 +547,45 @@ export async function saveRecentChoicesForUser(params: {
       next[slotKey] = {
         channel: params.channel,
         externalUserId: params.externalUserId,
+        ...(params.sourceMessageId ? { sourceMessageId: params.sourceMessageId } : {}),
         choices: params.choices.slice(0, 4),
         expiresAt: new Date(nowMs + RECENT_CHOICES_TTL_MS).toISOString(),
       };
       return { next, result: undefined, changed: true };
     },
   );
+}
+
+/** Remove only channel actions created by the withdrawn assistant rows. Old choice
+ * slots without provenance cannot be attributed safely and retain their normal TTL. */
+export async function clearWithdrawnChannelState(
+  repo: WorkflowRepository,
+  accountId: string,
+  rows: readonly { id: string; role: string; channel: string; partsJson: string }[],
+): Promise<void> {
+  const confirmIds = new Set<string>();
+  const choiceMessages = new Set<string>();
+  for (const row of rows) {
+    if (row.role !== "assistant" || (row.channel !== "telegram" && row.channel !== "wechat")) continue;
+    const parts = safeParseJson<unknown>(row.partsJson, []);
+    if (!Array.isArray(parts)) continue;
+    for (const part of parts as Array<{ type?: string; data?: { confirmId?: unknown } } | null>) {
+      if (part?.type === "data-channel-pending" && typeof part.data?.confirmId === "string") confirmIds.add(part.data.confirmId);
+      if (part?.type === "data-channel-choices") choiceMessages.add(row.id);
+    }
+  }
+
+  const removeMatching = <T>(key: string, remove: (entry: T, id: string) => boolean) =>
+    updateJsonSettingCas<Record<string, T>, void>(repo, accountId, key, {}, (dict) => {
+      const entries = Object.entries(dict ?? {});
+      const keep = entries.filter(([id, entry]) => !remove(entry, id));
+      return { next: Object.fromEntries(keep), result: undefined, changed: entries.length !== keep.length };
+    });
+  await Promise.all([
+    confirmIds.size > 0 && removeMatching<StoredPendingConfirmation>(CHANNEL_PENDING_CONFIRMATIONS_KEY, (_entry, id) => confirmIds.has(id)),
+    choiceMessages.size > 0 && removeMatching<StoredRecentChoices>(CHANNEL_RECENT_CHOICES_KEY, (entry) =>
+      Boolean(entry?.sourceMessageId && choiceMessages.has(entry.sourceMessageId))),
+  ]);
 }
 
 export async function getRecentChoicesForUser(params: {

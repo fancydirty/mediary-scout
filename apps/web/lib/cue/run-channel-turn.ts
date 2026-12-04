@@ -956,6 +956,7 @@ async function executeCueChannelTurnInner(params: {
       channel: input.channel,
       externalUserId: input.externalUserId,
       choices: presentedChoices,
+      sourceMessageId: effectiveReplyMessageId,
     });
   }
 

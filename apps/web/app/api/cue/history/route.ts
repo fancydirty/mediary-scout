@@ -10,10 +10,7 @@ import {
 } from "../../../../lib/cue/attachments-store";
 import { cancelBackgroundReviewForLiveTurn } from "../../../../lib/cue/background-review";
 import { loadCueBrainDocs } from "../../../../lib/cue/brain-files";
-import {
-  CHANNEL_PENDING_CONFIRMATIONS_KEY,
-  CHANNEL_RECENT_CHOICES_KEY,
-} from "../../../../lib/cue/channel-store";
+import { clearWithdrawnChannelState } from "../../../../lib/cue/channel-store";
 import { forceCompactCueThread } from "../../../../lib/cue/compaction";
 import { loadCueSkills } from "../../../../lib/cue/cue-skills";
 import {
@@ -35,7 +32,7 @@ import {
   executeCueSlashCommand,
   listActiveWindowMuseMessages,
   parseCueSlashCommand,
-  readCueSegmentBoundary,
+  readCueSegmentBoundaryStrict,
   type CueSegmentBoundary,
   type CueSegmentMarker,
 } from "../../../../lib/cue/slash-commands";
@@ -85,6 +82,14 @@ export interface CueHistoryActionResponse {
   rollingSummary?: string | null | undefined;
 }
 
+async function advanceThreadEpoch(repo: ReturnType<typeof getWorkflowRepository>, accountId: string) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const epoch = await repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY);
+    if (await repo.compareAndSetAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY, epoch, String((Number(epoch) || 0) + 1))) return;
+  }
+  throw new Error("Could not advance Cue thread epoch");
+}
+
 async function withdrawCueMessage(
   repo: ReturnType<typeof getWorkflowRepository>,
   accountId: string,
@@ -93,7 +98,12 @@ async function withdrawCueMessage(
   if (!repo.listMuseMessages || !repo.deleteMuseMessage) {
     return NextResponse.json({ error: "当前存储不支持撤回消息" }, { status: 501 });
   }
-  const boundary = await readCueSegmentBoundary(repo, accountId);
+  let boundary: CueSegmentBoundary | null;
+  try {
+    boundary = await readCueSegmentBoundaryStrict(repo, accountId);
+  } catch {
+    return NextResponse.json({ error: "暂时无法确认当前对话分段，未撤回任何消息。请稍后重试。" }, { status: 503 });
+  }
   const after = boundary ? { createdAt: boundary.createdAt, id: boundary.id } : null;
   const scopedAlias = canonicalizeClientCueUserMessageId(accountId, messageId);
   const findTarget = (page: Awaited<ReturnType<NonNullable<typeof repo.listMuseMessages>>>) =>
@@ -116,55 +126,69 @@ async function withdrawCueMessage(
   const first = toDelete[0];
   let resetCompaction = false;
   if (first) {
+    // Legacy replies stamped in the user's millisecond could sort before them.
+    // Recover the tied replies only when we aren't keeping another user turn
+    // from that millisecond on the same channel. Never cross the archive fence.
+    const preceding = active[0]?.createdAt === first.createdAt
+      ? await repo.listMuseMessages(accountId, { before: { createdAt: first.createdAt, id: first.id }, limit: 500 })
+      : active.slice(0, idx);
+    const tied = preceding.filter((row) => row.createdAt === first.createdAt && row.channel === first.channel &&
+      (!after || compareCueMessageCursors(row, after) > 0));
+    if (!tied.some((row) => row.role === "user")) {
+      toDelete.unshift(...tied.filter((row) => row.role === "assistant"));
+    }
+
     cancelBackgroundReviewForLiveTurn(accountId);
     // Fence off late stream/compaction writebacks before removing their turn.
-    const epoch = await repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY);
-    await repo.setAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY, String((Number(epoch) || 0) + 1));
-    // Include a reply that landed between the window read and the epoch bump.
-    const newest = toDelete[toDelete.length - 1]!;
-    toDelete.push(...(await repo.listMuseMessages(accountId, {
-      after: { createdAt: newest.createdAt, id: newest.id },
-      limit: 500,
-    })));
+    await advanceThreadEpoch(repo, accountId);
+    try {
+      // Include a reply that landed between the window read and the epoch bump.
+      const newest = toDelete[toDelete.length - 1]!;
+      toDelete.push(...(await repo.listMuseMessages(accountId, {
+        after: { createdAt: newest.createdAt, id: newest.id },
+        limit: 500,
+      })));
 
-    const ids = new Set(toDelete.map((row) => row.id));
-    const thread = await repo.getMuseThread?.(accountId);
-    if (thread && repo.upsertMuseThread && (
-      ids.has(thread.compactedThroughId) ||
-      (thread.compactedThroughCreatedAt && thread.compactedThroughCreatedAt >= first.createdAt)
-    )) {
-      // The schema uses empty cursors rather than NULL. Discard any summary
-      // derived from withdrawn turns as well as the cursor itself.
-      await repo.upsertMuseThread({
-        accountId,
-        summary: "",
-        compactedThroughId: "",
-        compactedCount: 0,
-        updatedAt: new Date().toISOString(),
-      });
-      resetCompaction = true;
-    }
+      const ids = new Set(toDelete.map((row) => row.id));
+      const thread = await repo.getMuseThread?.(accountId);
+      if (thread && repo.upsertMuseThread && (
+        ids.has(thread.compactedThroughId) ||
+        (thread.compactedThroughCreatedAt && thread.compactedThroughCreatedAt >= first.createdAt)
+      )) {
+        // Discard any summary derived from withdrawn turns as well as the cursor itself.
+        await repo.upsertMuseThread({
+          accountId,
+          summary: "",
+          compactedThroughId: "",
+          compactedCount: 0,
+          updatedAt: new Date().toISOString(),
+        });
+        resetCompaction = true;
+      }
 
-    const attachmentIds = new Set(toDelete.flatMap((row) => extractCueAttachmentIdsFromPartsJson(row.partsJson)));
-    // Delete from the tail so the target remains retryable if a delete fails.
-    // Both ID forms are covered when present in this tail; never delete a raw
-    // or scoped alias outside the active segment.
-    for (const row of [...toDelete].reverse()) {
-      await repo.deleteMuseMessage(accountId, row.id);
+      const attachmentIds = new Set(toDelete.flatMap((row) => extractCueAttachmentIdsFromPartsJson(row.partsJson)));
+      // Leave the target retryable if a delete fails, including any tied legacy replies.
+      for (const row of [...toDelete].reverse()) {
+        if (row.id !== first.id) await repo.deleteMuseMessage(accountId, row.id);
+      }
+      await repo.deleteMuseMessage(accountId, first.id);
+      await Promise.all([
+        clearWithdrawnChannelState(repo, accountId, toDelete),
+        ...[...attachmentIds].map((id) => deleteCueAttachment({ accountId, id }).catch((err) => {
+          console.warn(`[cue] failed to delete attachment ${id} during withdraw`, err);
+        })),
+      ]);
+    } finally {
+      // A poll may observe the fencing epoch before the deletes are visible.
+      // Publish another revision after the attempt (including partial deletes).
+      await advanceThreadEpoch(repo, accountId);
     }
-    await Promise.all([
-      repo.setAccountSetting(accountId, CHANNEL_PENDING_CONFIRMATIONS_KEY, "{}"),
-      repo.setAccountSetting(accountId, CHANNEL_RECENT_CHOICES_KEY, "{}"),
-      ...[...attachmentIds].map((id) => deleteCueAttachment({ accountId, id }).catch((err) => {
-        console.warn(`[cue] failed to delete attachment ${id} during withdraw`, err);
-      })),
-    ]);
   }
 
   return NextResponse.json<CueHistoryActionResponse>({
     ok: true,
     action: "withdraw",
-    text: "已撤回消息",
+    text: toDelete.length > 0 ? "已撤回消息" : "未找到可撤回的消息",
     deletedCount: toDelete.length,
     ...(resetCompaction ? { compactedCount: 0, rollingSummary: null } : {}),
   }, { headers: { "Cache-Control": "no-store" } });
