@@ -1,10 +1,24 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CueHistoryResponse } from "../../app/api/cue/history/route";
 import type { CueUIMessage } from "../../lib/cue/shared";
 
 const inspectorSpy = vi.fn();
+const sendMessage = vi.fn();
+const captureMountEffect = vi.fn<(effect: () => void) => void>();
+let searchParams = new URLSearchParams();
+
+vi.mock("react", async (importOriginal) => {
+  const react = await importOriginal<typeof import("react")>();
+  return {
+    ...react,
+    useEffect: (effect: Parameters<typeof react.useEffect>[0], deps?: Parameters<typeof react.useEffect>[1]) => {
+      if (effect.name === "consumeCueComposerLink") captureMountEffect(effect);
+      react.useEffect(effect, deps);
+    },
+  };
+});
 
 vi.mock("streamdown", () => ({
   Streamdown: ({ children }: { children: import("react").ReactNode }) =>
@@ -15,7 +29,7 @@ vi.mock("next/link", () => ({
     createElement("a", props, children as never),
 }));
 vi.mock("next/navigation", () => ({
-  useSearchParams: () => new URLSearchParams(),
+  useSearchParams: () => searchParams,
 }));
 vi.mock("use-stick-to-bottom", () => ({
   useStickToBottom: () => ({
@@ -29,7 +43,7 @@ vi.mock("@ai-sdk/react", () => ({
   useChat: ({ messages }: { messages: CueUIMessage[] }) => ({
     messages,
     setMessages: vi.fn(),
-    sendMessage: vi.fn(),
+    sendMessage,
     addToolApprovalResponse: vi.fn(),
     addToolOutput: vi.fn(),
     stop: vi.fn(),
@@ -62,7 +76,85 @@ import { filterCueSlashCommands } from "../../lib/cue/slash-commands";
 
 const noop = () => undefined;
 
+const emptyCueHistory: CueHistoryResponse = {
+  accountId: "acct_1",
+  messages: [],
+  hasMore: false,
+  nextBeforeCursor: null,
+  recaps: [],
+  memories: [],
+  brainDocs: [],
+  skills: [],
+  drives: [],
+  activeQueueCount: 0,
+  attentionItems: [],
+  modelLabel: "Gemini",
+  compactedCount: 0,
+  rollingSummary: null,
+  isDemo: false,
+};
+
+afterEach(() => {
+  searchParams = new URLSearchParams();
+  captureMountEffect.mockClear();
+  sendMessage.mockClear();
+  vi.unstubAllGlobals();
+});
+
 describe("CueMessageBubble & CueChatClient", () => {
+  it("renders a media context chip above an empty composer and consumes the link without sending a message", () => {
+    const url = new URL("http://localhost/cue?media=14223:anime&title=机动战士高达00&year=2007&w=drive1&ask=不要自动发送#draft");
+    searchParams = url.searchParams;
+    const routerState = { __NA: true };
+    const replaceState = vi.fn();
+    vi.stubGlobal("window", { location: { href: url.href }, history: { state: routerState, replaceState } });
+    const html = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: emptyCueHistory }));
+
+    expect(html).toContain('data-testid="cue-media-context-chip"');
+    expect(html).toContain('aria-label="移除关联影片"');
+    expect(html).toContain("机动战士高达00");
+    expect(html).toContain("(2007)");
+    expect(html).toMatch(/<textarea[^>]*placeholder="围绕《机动战士高达00》[^>]*><\/textarea>/);
+    expect(html).not.toContain("不要自动发送");
+    // The static renderer doesn't execute effects; exercise the hydration effect
+    // against browser history separately without requiring a DOM test dependency.
+    expect(captureMountEffect).toHaveBeenCalledTimes(1);
+    captureMountEffect.mock.calls[0]![0]();
+    expect(replaceState).toHaveBeenCalledWith(routerState, "", new URL("http://localhost/cue?w=drive1#draft"));
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("never auto-sends a legacy ask link even without a media chip", () => {
+    const url = new URL("http://localhost/cue?ask=帮我找电影");
+    searchParams = url.searchParams;
+    const replaceState = vi.fn();
+    vi.stubGlobal("window", { location: { href: url.href }, history: { state: null, replaceState } });
+    const html = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: emptyCueHistory }));
+    expect(html).not.toContain('data-testid="cue-media-context-chip"');
+    captureMountEffect.mock.calls[0]![0]();
+    expect(replaceState).toHaveBeenCalledWith(null, "", new URL("http://localhost/cue"));
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("shows withdraw immediately before delete on an active user turn but never on archived turns", () => {
+    const createdAt = "2026-12-03T14:20:00.000Z";
+    const userTurn = (id: string): CueUIMessage => ({
+      id, role: "user", parts: [{ type: "text", text: id }], metadata: { createdAt, channel: "web" },
+    });
+    const html = renderToStaticMarkup(createElement(CueChatClient, {
+      initialHistory: {
+        ...emptyCueHistory,
+        messages: [userTurn("archived"), userTurn("boundary"), userTurn("fresh")],
+        segmentBoundary: { id: "boundary", createdAt, rolledAt: createdAt },
+      },
+    }));
+    expect(html.match(/aria-label="删除此条消息"/g)).toHaveLength(3);
+    const withdrawLabel = 'aria-label="撤回此条消息至输入框"';
+    expect(html.match(new RegExp(withdrawLabel, "g"))).toHaveLength(1);
+    expect(html.indexOf(withdrawLabel)).toBeGreaterThan(html.indexOf(">fresh</div>"));
+    expect(html.lastIndexOf('aria-label="删除此条消息"')).toBeGreaterThan(html.indexOf(withdrawLabel));
+  });
+
   it("renders askUserChoice & proposeCollection cards cleanly without redundant UI-3 copy or /spaces links", () => {
     const message = {
       id: "assistant-1",

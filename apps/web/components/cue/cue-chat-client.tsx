@@ -73,6 +73,7 @@ import {
   formatCueStatusDigest,
   formatUnknownCueSlashCommandHint,
   parseCueSlashCommand,
+  type CueSegmentBoundary,
   type CueSegmentMarker,
   type CueSlashCommandName,
   type CueSlashCommandSpec,
@@ -187,6 +188,39 @@ function formatSegmentRolloverLabel(rolledAtIso: string | undefined, referenceNo
   return `新话题 · ${msg.month}月${msg.day}日 ${hh}:${mm}`;
 }
 
+interface AttachedMediaContext {
+  tmdbId: number;
+  mediaType: "movie" | "tv" | "anime";
+  title: string;
+  year?: number;
+}
+
+function readAttachedMediaContext(params: Pick<URLSearchParams, "get">): AttachedMediaContext | null {
+  const match = /^(\d+):(movie|tv|anime)$/.exec(params.get("media") ?? "");
+  const tmdbId = Number(match?.[1]);
+  if (!match || !Number.isSafeInteger(tmdbId) || tmdbId <= 0) return null;
+  const mediaType = match[2] as AttachedMediaContext["mediaType"];
+  const title = params.get("title")?.trim().slice(0, 160) || `TMDB #${tmdbId}`;
+  const yearParam = params.get("year") ?? "";
+  return { tmdbId, mediaType, title, ...(/^[1-9]\d{3}$/.test(yearParam) ? { year: Number(yearParam) } : {}) };
+}
+
+function canWithdrawCueMessage(message: CueUIMessage, boundary: CueSegmentBoundary | null): boolean {
+  if (message.role !== "user" || message.id === boundary?.id) return false;
+  const createdAt = message.metadata?.createdAt;
+  // Only newly submitted client messages lack a server timestamp.
+  return !boundary || !createdAt || compareCueMessageCursors({ createdAt, id: message.id }, boundary) > 0;
+}
+
+function localCueUserMessageId(id: string): string | undefined {
+  return /^muse_u_[\da-f]{10}_(muse_u_[\w-]{16})$/.exec(id)?.[1];
+}
+
+function getWithdrawnMessageText(message: CueUIMessage): string {
+  return message.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n")
+    .replace(/^\[上下文关联影片[：:][^\]\r\n]*\][ \t]*(?:\r?\n[ \t]*){1,2}/, "");
+}
+
 interface LocalSlashNotice {
   id: string;
   title: string;
@@ -266,7 +300,8 @@ export function CueChatClient({
   const searchParams = useSearchParams();
   const { openMediaSheet, refreshActivity, showToast } = useCinemaOverlay();
   const isDemo = initialHistory.isDemo || isDemoModeClient();
-  const [input, setInput] = useState(initialInput);
+  const [attachedMediaContext, setAttachedMediaContext] = useState(() => readAttachedMediaContext(searchParams));
+  const [input, setInput] = useState(attachedMediaContext ? "" : initialInput);
   const [recaps, setRecaps] = useState<CueRecapItem[]>(initialHistory.recaps);
   const [memories, setMemories] = useState<UserMemoryRecord[]>(initialHistory.memories);
   const [brainDocs, setBrainDocs] = useState<CueBrainDocRecord[]>(initialHistory.brainDocs ?? []);
@@ -297,11 +332,12 @@ export function CueChatClient({
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [unseenCount, setUnseenCount] = useState(0);
 
-  const lastSegmentBoundaryIdRef = useRef<string | null>(
-    initialHistory.segmentBoundary?.id ?? null,
-  );
-
-  const autoAskedRef = useRef(false);
+  const [segmentBoundary, setSegmentBoundary] = useState(initialHistory.segmentBoundary ?? null);
+  const lastSegmentBoundaryIdRef = useRef<string | null>(initialHistory.segmentBoundary?.id ?? null);
+  const [withdrawBusy, setWithdrawBusy] = useState(false);
+  const withdrawInFlightRef = useRef(false);
+  const withdrawStoppedStreamRef = useRef(false);
+  const historyRevisionRef = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
@@ -346,10 +382,9 @@ export function CueChatClient({
     if (panelParam === "brain" || panelParam === "activity" || panelParam === "attention") {
       setInspectorTab(panelParam);
       setInspectorOpen(true);
-      const nextParams = new URLSearchParams(searchParams.toString());
-      nextParams.delete("panel");
-      const nextQs = nextParams.toString();
-      window.history.replaceState(null, "", nextQs ? `/cue?${nextQs}` : "/cue");
+      const url = new URL(window.location.href);
+      url.searchParams.delete("panel");
+      window.history.replaceState(window.history.state, "", url);
     }
   }, [searchParams]);
 
@@ -397,11 +432,12 @@ export function CueChatClient({
     () =>
       new DefaultChatTransport({
         api: "/api/cue/chat",
-        prepareSendMessagesRequest: ({ messages: outgoing, trigger }) => {
+        prepareSendMessagesRequest: ({ messages: outgoing, trigger, body }) => {
           const currentStorageId = storageIdRef.current;
           const base = currentStorageId ? { storageId: currentStorageId } : {};
+          const media = body?.mediaContext ? { mediaContext: body.mediaContext } : {};
           if (isDemoRef.current) {
-            return { body: { ...base, messages: outgoing } };
+            return { body: { ...base, ...media, messages: outgoing } };
           }
           if (trigger === "regenerate-message") {
             const lastAssistant = [...outgoing].reverse().find((m) => m.role === "assistant");
@@ -481,6 +517,7 @@ export function CueChatClient({
             return {
               body: {
                 ...base,
+                ...media,
                 mode: "message",
                 message: last,
               },
@@ -497,19 +534,22 @@ export function CueChatClient({
       isDemoRef.current ||
       document.visibilityState !== "visible" ||
       statusRef.current !== "ready" ||
-      historyPollInFlightRef.current
+      historyPollInFlightRef.current ||
+      withdrawInFlightRef.current
     ) return;
+    const revision = historyRevisionRef.current;
     historyPollInFlightRef.current = true;
     const qs = new URLSearchParams({ limit: "40" });
     if (storageIdRef.current) qs.set("w", storageIdRef.current);
     void fetch(`/api/cue/history?${qs.toString()}`, { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: CueHistoryResponse | null) => {
-        if (!data || statusRef.current !== "ready") return;
+        if (!data || statusRef.current !== "ready" || revision !== historyRevisionRef.current) return;
         const incomingBoundaryId = data.segmentBoundary?.id ?? null;
         const rolledExternally = incomingBoundaryId !== lastSegmentBoundaryIdRef.current;
         if (rolledExternally) {
           lastSegmentBoundaryIdRef.current = incomingBoundaryId;
+          setSegmentBoundary(data.segmentBoundary ?? null);
           setLocalNotices([]);
           setHasArchivedSegments(Boolean(data.hasArchivedSegments));
           setHasMore(Boolean(data.hasMore));
@@ -518,9 +558,19 @@ export function CueChatClient({
             setMessagesRef.current?.(() => data.messages);
           }
         } else if (Array.isArray(data.messages)) {
-          setMessagesRef.current?.((previous) =>
-            statusRef.current === "ready" ? mergeCueHistoryMessages(previous, data.messages) : previous,
-          );
+          const canonicalUserAliases = new Set(data.messages.flatMap((message) => {
+            const rawId = message.role === "user" ? localCueUserMessageId(message.id) : undefined;
+            return rawId ? [rawId] : [];
+          }));
+          setMessagesRef.current?.((previous) => {
+            if (statusRef.current !== "ready") return previous;
+            // A persisted turn replaces its temporary useChat ID; otherwise a
+            // single turn could appear twice and the duplicate could survive a withdraw.
+            const merged = mergeCueHistoryMessages(previous, data.messages);
+            return merged.some((msg) => canonicalUserAliases.has(msg.id))
+              ? merged.filter((msg) => !canonicalUserAliases.has(msg.id))
+              : merged;
+          });
         }
         if (Array.isArray(data.segmentMarkers)) {
           setIfStructurallyChanged(setSegmentMarkers, data.segmentMarkers);
@@ -559,6 +609,7 @@ export function CueChatClient({
     transport,
     experimental_throttle: 48,
     sendAutomaticallyWhen: ({ messages: currentMessages }) => {
+      if (withdrawInFlightRef.current) return false;
       const last = currentMessages[currentMessages.length - 1];
       if (!last || last.role !== "assistant") return false;
       const lastStepStartIndex = last.parts.reduce(
@@ -597,9 +648,14 @@ export function CueChatClient({
         );
       });
     },
-    onFinish: () => {
+    onFinish: ({ message }) => {
       pendingApprovalOverridesRef.current.clear();
       pendingClientToolOutputIdsRef.current.clear();
+      if (withdrawStoppedStreamRef.current) {
+        withdrawStoppedStreamRef.current = false;
+        setMessagesRef.current?.((previous) => previous.filter((m) => m.id !== message.id));
+        return;
+      }
       refreshActivity();
       refreshThreadSnapshotSilently();
       if (compactionRefreshTimerRef.current) {
@@ -653,16 +709,26 @@ export function CueChatClient({
     }
   }, [isAtBottom, messages]);
 
-  useEffect(() => {
-    if (autoAskedRef.current) return;
-    const ask = (searchParams.get("ask") ?? "").trim();
-    if (!ask) return;
-    autoAskedRef.current = true;
-    const cleanUrl = storageId ? `/cue?w=${encodeURIComponent(storageId)}` : "/cue";
-    window.history.replaceState(null, "", cleanUrl);
-    statusRef.current = "submitted";
-    void sendMessage({ text: ask });
-  }, [searchParams, sendMessage, storageId]);
+  useEffect(function consumeCueComposerLink() {
+    const url = new URL(window.location.href);
+    const hasMedia = url.searchParams.has("media");
+    const ask = url.searchParams.get("ask");
+    if (!hasMedia && ask === null) return;
+    if (hasMedia) {
+      const media = readAttachedMediaContext(url.searchParams);
+      if (media) {
+        setAttachedMediaContext(media);
+        setInput("");
+        textareaRef.current?.focus();
+      }
+      for (const key of ["media", "title", "year"]) url.searchParams.delete(key);
+    } else if (ask?.trim()) {
+      // A legacy link may suggest a draft, never send it without the user.
+      setInput((previous) => previous || ask.trim());
+    }
+    url.searchParams.delete("ask");
+    window.history.replaceState(window.history.state, "", url);
+  }, [searchParams]);
 
   const appendLocalNotice = useCallback(
     (title: string, text: string) => {
@@ -699,6 +765,7 @@ export function CueChatClient({
 
   const executeSlashFromClient = useCallback(
     async (command: CueSlashCommandName, rawArgs = "") => {
+      if (withdrawInFlightRef.current) return;
       const args = rawArgs.trim();
       setInput("");
       setSlashDismissedInput(null);
@@ -903,6 +970,7 @@ export function CueChatClient({
           }
           const data = (await res.json()) as CueHistoryActionResponse;
           lastSegmentBoundaryIdRef.current = data.segmentBoundary?.id ?? null;
+          setSegmentBoundary(data.segmentBoundary ?? null);
           setMessages([]);
           setCompactedCount(0);
           setRollingSummary(null);
@@ -958,7 +1026,7 @@ export function CueChatClient({
 
   const submitText = useCallback(
     (text: string) => {
-      if (isBusy || slashBusy) return;
+      if (isBusy || slashBusy || withdrawInFlightRef.current) return;
       if (composerAttachments.hasUploading) {
         showToast("附件上传中…");
         return;
@@ -989,17 +1057,14 @@ export function CueChatClient({
       setInput("");
       setSlashDismissedInput(null);
       statusRef.current = "submitted";
-      if (clean && files.length > 0) {
-        void sendMessage({ text: clean, files });
-      } else if (files.length > 0) {
-        void sendMessage({ files });
-      } else {
-        void sendMessage({ text: clean });
-      }
+      const options = attachedMediaContext ? { body: { mediaContext: attachedMediaContext } } : undefined;
+      void sendMessage(clean ? { text: clean, files } : { files }, options);
+      setAttachedMediaContext(null);
       void scrollToBottom();
     },
     [
       appendLocalNotice,
+      attachedMediaContext,
       clearError,
       composerAttachments,
       executeSlashFromClient,
@@ -1014,7 +1079,7 @@ export function CueChatClient({
   const submitDirectPrompt = useCallback(
     (prompt: string) => {
       const clean = prompt.trim();
-      if (!clean || isBusy) return;
+      if (!clean || isBusy || withdrawInFlightRef.current) return;
       clearError();
       statusRef.current = "submitted";
       void sendMessage({ text: clean });
@@ -1024,7 +1089,8 @@ export function CueChatClient({
   );
 
   const loadOlderMessages = useCallback(async () => {
-    if (!hasMore || !nextBeforeCursor || loadingOlder) return;
+    if (!hasMore || !nextBeforeCursor || loadingOlder || withdrawInFlightRef.current) return;
+    const revision = historyRevisionRef.current;
     setLoadingOlder(true);
     try {
       const qs = new URLSearchParams({
@@ -1036,6 +1102,7 @@ export function CueChatClient({
       const res = await fetch(`/api/cue/history?${qs.toString()}`, { cache: "no-store" });
       if (!res.ok) return;
       const data = (await res.json()) as CueHistoryResponse;
+      if (revision !== historyRevisionRef.current) return;
       if (data.messages.length > 0) {
         for (const older of data.messages) {
           if (older.role === "assistant") {
@@ -1061,6 +1128,7 @@ export function CueChatClient({
   }, [hasMore, loadingOlder, nextBeforeCursor, setMessages, showToast, storageId]);
 
   const handleClearConfirmed = useCallback(async () => {
+    if (withdrawInFlightRef.current) return;
     if (isBusy) {
       await stop();
     }
@@ -1088,6 +1156,7 @@ export function CueChatClient({
         return;
       }
       lastSegmentBoundaryIdRef.current = null;
+      setSegmentBoundary(null);
       setMessages([]);
       setCompactedCount(0);
       setRollingSummary(null);
@@ -1102,8 +1171,60 @@ export function CueChatClient({
     }
   }, [isBusy, isDemo, keepMemoriesOnClear, setMessages, showToast, stop, storageId]);
 
+  const handleWithdrawMessage = useCallback(async (messageId: string) => {
+    if (withdrawInFlightRef.current || slashBusy) return;
+    const target = messages.find((msg) => msg.id === messageId);
+    if (!target || !canWithdrawCueMessage(target, segmentBoundary)) return;
+    withdrawInFlightRef.current = true;
+    historyRevisionRef.current += 1;
+    setWithdrawBusy(true);
+    if (isBusy) {
+      withdrawStoppedStreamRef.current = true;
+      void stop();
+    }
+
+    const restoredText = getWithdrawnMessageText(target);
+    clearError();
+    setInput(restoredText);
+    setSlashDismissedInput(null);
+    setSlashSelectedIndex(0);
+    requestAnimationFrame(() => {
+      const textarea = textareaRef.current;
+      textarea?.focus();
+      textarea?.setSelectionRange(restoredText.length, restoredText.length);
+    });
+    setMessages((previous) => {
+      const idx = previous.findIndex((msg) => msg.id === messageId);
+      return idx >= 0 ? previous.slice(0, idx) : previous;
+    });
+
+    try {
+      if (!isDemo) {
+        const res = await fetch("/api/cue/history", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action: "withdraw", messageId, ...(storageId ? { storageId } : {}) }),
+        });
+        if (!res.ok) throw new Error("withdraw failed");
+        const data = (await res.json()) as CueHistoryActionResponse;
+        if (data.compactedCount !== undefined) setCompactedCount(data.compactedCount);
+        if (data.rollingSummary !== undefined) setRollingSummary(data.rollingSummary);
+      }
+      showToast(target.parts.some((part) => part.type === "file")
+        ? "已撤回至输入框，重发前请重新添加附件"
+        : "已撤回至输入框，可直接修改重发");
+    } catch {
+      setMessages(messages);
+      showToast("撤回未完成，编辑内容已保留，请稍后重试");
+    } finally {
+      withdrawInFlightRef.current = false;
+      setWithdrawBusy(false);
+    }
+  }, [clearError, isBusy, isDemo, messages, segmentBoundary, setMessages, showToast, slashBusy, stop, storageId]);
+
   const handleDeleteMessage = useCallback(
     async (messageId: string) => {
+      if (withdrawInFlightRef.current) return;
       if (isDemo) {
         setMessages((prev) => prev.filter((m) => m.id !== messageId));
         return;
@@ -1470,8 +1591,8 @@ export function CueChatClient({
                         undoneMemoryKeys={undoneMemoryKeys}
                         isHistoricalAssistant={isHistoricalAssistant}
                         isStreamingThis={isBusy && isLatestAssistant}
-                        isLatestAssistant={isLatestAssistant && !isBusy}
-                        busy={isBusy}
+                        isLatestAssistant={isLatestAssistant && !isBusy && !withdrawBusy}
+                        busy={isBusy || withdrawBusy}
                         isDemo={isDemo}
                         onApprove={(item, overrides) => {
                           statusRef.current = "submitted";
@@ -1535,6 +1656,8 @@ export function CueChatClient({
                           void regenerate();
                         }}
                         onDelete={() => void handleDeleteMessage(msg.id)}
+                        onWithdraw={canWithdrawCueMessage(msg, segmentBoundary) ? () => void handleWithdrawMessage(msg.id) : undefined}
+                        withdrawDisabled={withdrawBusy || slashBusy}
                         onToast={showToast}
                       />
                       {segmentAfterLabel ? <SegmentBoundaryDivider label={segmentAfterLabel} /> : null}
@@ -1709,6 +1832,30 @@ export function CueChatClient({
                 </div>
               ) : null}
 
+              {attachedMediaContext ? (
+                <div
+                  data-testid="cue-media-context-chip"
+                  className="ml-1 inline-flex max-w-[calc(100%-0.5rem)] items-center gap-1.5 self-start rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] pl-2.5 text-xs text-[var(--m2-ink)]"
+                >
+                  <Film size={13} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
+                  <span className="truncate" title={attachedMediaContext.title}>{attachedMediaContext.title}</span>
+                  {attachedMediaContext.year ? (
+                    <span className="shrink-0 text-[var(--m2-ink-2)]">({attachedMediaContext.year})</span>
+                  ) : null}
+                  <button
+                    type="button"
+                    aria-label="移除关联影片"
+                    onClick={() => {
+                      setAttachedMediaContext(null);
+                      textareaRef.current?.focus();
+                    }}
+                    className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-full text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              ) : null}
+
               <CueAttachmentTray
                 items={composerAttachments.items}
                 onRemove={composerAttachments.remove}
@@ -1812,7 +1959,9 @@ export function CueChatClient({
                       submitText(input);
                     }
                   }}
-                  placeholder="发消息给影伴，输入 / 唤起快捷指令…"
+                  placeholder={attachedMediaContext
+                    ? `围绕《${attachedMediaContext.title}》想让影伴做什么？（如：找 4K 源、补中英字幕…）`
+                    : "发消息给影伴，输入 / 唤起快捷指令…"}
                   aria-label="发消息给影伴"
                   aria-expanded={isSlashPaletteOpen ? true : undefined}
                   aria-controls={isSlashPaletteOpen ? "cue-slash-listbox" : undefined}
@@ -1838,7 +1987,7 @@ export function CueChatClient({
                     type="submit"
                     disabled={
                       (!input.trim() && readyAttachmentCount === 0) ||
-                      composerAttachments.hasUploading
+                      composerAttachments.hasUploading || withdrawBusy
                     }
                     title={composerAttachments.hasUploading ? "附件上传中…" : "发送消息"}
                     aria-label="发送消息"
@@ -2059,6 +2208,8 @@ export function CueMessageBubble({
   onOpenBrain,
   onRegenerate,
   onDelete,
+  onWithdraw,
+  withdrawDisabled,
   onToast,
 }: {
   message: CueUIMessage;
@@ -2080,6 +2231,8 @@ export function CueMessageBubble({
   onOpenBrain: () => void;
   onRegenerate: () => void;
   onDelete: () => void;
+  onWithdraw?: (() => void) | undefined;
+  withdrawDisabled?: boolean;
   onToast: (msg: string) => void;
 }) {
   const channel = message.metadata?.channel;
@@ -2103,6 +2256,19 @@ export function CueMessageBubble({
           </div>
         ) : null}
         <div className="flex items-center gap-1 pr-1 opacity-75 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/msg:opacity-100 focus-within:opacity-100">
+          {onWithdraw ? (
+            <button
+              type="button"
+              aria-label="撤回此条消息至输入框"
+              title="撤回此条消息及后续对话"
+              onClick={onWithdraw}
+              disabled={withdrawDisabled}
+              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--m2-ink-3)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-accent-text)] disabled:cursor-not-allowed disabled:opacity-50 sm:h-7 sm:px-2"
+            >
+              <RotateCcw size={11} aria-hidden="true" />
+              撤回
+            </button>
+          ) : null}
           <button
             type="button"
             aria-label="删除此条消息"

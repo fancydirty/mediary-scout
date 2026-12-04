@@ -1,5 +1,5 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
-import { createAgentModel, llmConfigError } from "@media-track/workflow";
+import { MUSE_THREAD_EPOCH_SETTING_KEY, createAgentModel, llmConfigError } from "@media-track/workflow";
 import { z } from "zod";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
@@ -10,6 +10,10 @@ import {
 } from "../../../../lib/cue/attachments-store";
 import { cancelBackgroundReviewForLiveTurn } from "../../../../lib/cue/background-review";
 import { loadCueBrainDocs } from "../../../../lib/cue/brain-files";
+import {
+  CHANNEL_PENDING_CONFIRMATIONS_KEY,
+  CHANNEL_RECENT_CHOICES_KEY,
+} from "../../../../lib/cue/channel-store";
 import { forceCompactCueThread } from "../../../../lib/cue/compaction";
 import { loadCueSkills } from "../../../../lib/cue/cue-skills";
 import {
@@ -27,8 +31,11 @@ import { canonicalizeClientCueUserMessageId } from "../../../../lib/cue/message-
 import {
   CUE_SEGMENT_BOUNDARY_SETTING_KEY,
   CUE_SEGMENT_MARKERS_SETTING_KEY,
+  compareCueMessageCursors,
   executeCueSlashCommand,
+  listActiveWindowMuseMessages,
   parseCueSlashCommand,
+  readCueSegmentBoundary,
   type CueSegmentBoundary,
   type CueSegmentMarker,
 } from "../../../../lib/cue/slash-commands";
@@ -50,16 +57,24 @@ export type {
 export type CueHistoryResponse = CueHistoryPayload;
 export type MuseHistoryResponse = CueHistoryPayload;
 
-const HistoryActionBodySchema = z.object({
-  action: z.enum(["new_segment", "compact", "status", "memory", "skills", "help"]),
-  arg: z.string().max(400).optional(),
-  storageId: z.string().max(120).optional(),
-});
+const HistoryActionBodySchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("withdraw"),
+    messageId: z.string().trim().min(1).max(160),
+    storageId: z.string().max(120).optional(),
+  }),
+  z.object({
+    action: z.enum(["new_segment", "compact", "status", "memory", "skills", "help"]),
+    arg: z.string().max(400).optional(),
+    storageId: z.string().max(120).optional(),
+  }),
+]);
 
 export interface CueHistoryActionResponse {
   ok: true;
-  action: "new_segment" | "compact" | "status" | "memory" | "skills" | "help";
+  action: z.infer<typeof HistoryActionBodySchema>["action"];
   text: string;
+  deletedCount?: number;
   segmentBoundary?: CueSegmentBoundary | null | undefined;
   segmentMarkers?: CueSegmentMarker[] | undefined;
   hasArchivedSegments?: boolean | undefined;
@@ -68,6 +83,91 @@ export interface CueHistoryActionResponse {
   foldedCount?: number | undefined;
   compactedCount?: number | undefined;
   rollingSummary?: string | null | undefined;
+}
+
+async function withdrawCueMessage(
+  repo: ReturnType<typeof getWorkflowRepository>,
+  accountId: string,
+  messageId: string,
+) {
+  if (!repo.listMuseMessages || !repo.deleteMuseMessage) {
+    return NextResponse.json({ error: "当前存储不支持撤回消息" }, { status: 501 });
+  }
+  const boundary = await readCueSegmentBoundary(repo, accountId);
+  const after = boundary ? { createdAt: boundary.createdAt, id: boundary.id } : null;
+  const scopedAlias = canonicalizeClientCueUserMessageId(accountId, messageId);
+  const findTarget = (page: Awaited<ReturnType<NonNullable<typeof repo.listMuseMessages>>>) =>
+    page.findIndex((row) => row.role === "user" && (row.id === messageId || row.id === scopedAlias));
+  let active = await listActiveWindowMuseMessages(repo, accountId, { after, maxMessages: 500 });
+  let idx = findTarget(active);
+
+  // A user can scroll past the most recent 500 messages. Page back until the
+  // target or the archive boundary, keeping only the active segment.
+  let page = active;
+  while (idx < 0 && page.length === 500) {
+    const { createdAt, id } = page[0]!;
+    page = (await repo.listMuseMessages(accountId, { before: { createdAt, id }, limit: 500 }))
+      .filter((row) => !after || compareCueMessageCursors(row, after) > 0);
+    active = [...page, ...active];
+    idx = findTarget(page);
+  }
+
+  const toDelete = idx < 0 ? [] : active.slice(idx);
+  const first = toDelete[0];
+  let resetCompaction = false;
+  if (first) {
+    cancelBackgroundReviewForLiveTurn(accountId);
+    // Fence off late stream/compaction writebacks before removing their turn.
+    const epoch = await repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY);
+    await repo.setAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY, String((Number(epoch) || 0) + 1));
+    // Include a reply that landed between the window read and the epoch bump.
+    const newest = toDelete[toDelete.length - 1]!;
+    toDelete.push(...(await repo.listMuseMessages(accountId, {
+      after: { createdAt: newest.createdAt, id: newest.id },
+      limit: 500,
+    })));
+
+    const ids = new Set(toDelete.map((row) => row.id));
+    const thread = await repo.getMuseThread?.(accountId);
+    if (thread && repo.upsertMuseThread && (
+      ids.has(thread.compactedThroughId) ||
+      (thread.compactedThroughCreatedAt && thread.compactedThroughCreatedAt >= first.createdAt)
+    )) {
+      // The schema uses empty cursors rather than NULL. Discard any summary
+      // derived from withdrawn turns as well as the cursor itself.
+      await repo.upsertMuseThread({
+        accountId,
+        summary: "",
+        compactedThroughId: "",
+        compactedCount: 0,
+        updatedAt: new Date().toISOString(),
+      });
+      resetCompaction = true;
+    }
+
+    const attachmentIds = new Set(toDelete.flatMap((row) => extractCueAttachmentIdsFromPartsJson(row.partsJson)));
+    // Delete from the tail so the target remains retryable if a delete fails.
+    // Both ID forms are covered when present in this tail; never delete a raw
+    // or scoped alias outside the active segment.
+    for (const row of [...toDelete].reverse()) {
+      await repo.deleteMuseMessage(accountId, row.id);
+    }
+    await Promise.all([
+      repo.setAccountSetting(accountId, CHANNEL_PENDING_CONFIRMATIONS_KEY, "{}"),
+      repo.setAccountSetting(accountId, CHANNEL_RECENT_CHOICES_KEY, "{}"),
+      ...[...attachmentIds].map((id) => deleteCueAttachment({ accountId, id }).catch((err) => {
+        console.warn(`[cue] failed to delete attachment ${id} during withdraw`, err);
+      })),
+    ]);
+  }
+
+  return NextResponse.json<CueHistoryActionResponse>({
+    ok: true,
+    action: "withdraw",
+    text: "已撤回消息",
+    deletedCount: toDelete.length,
+    ...(resetCompaction ? { compactedCount: 0, rollingSummary: null } : {}),
+  }, { headers: { "Cache-Control": "no-store" } });
 }
 
 export async function POST(request: NextRequest) {
@@ -97,8 +197,11 @@ export async function POST(request: NextRequest) {
   if (!parsedBody.success) {
     return NextResponse.json({ error: "请求参数校验失败" }, { status: 400 });
   }
-  const { action, arg, storageId } = parsedBody.data;
   const repo = getWorkflowRepository();
+  if (parsedBody.data.action === "withdraw") {
+    return withdrawCueMessage(repo, accountId, parsedBody.data.messageId);
+  }
+  const { action, arg, storageId } = parsedBody.data;
 
   const commandText =
     action === "new_segment"
