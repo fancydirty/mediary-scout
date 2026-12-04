@@ -501,7 +501,9 @@ const FREE_PRESET_ORIGIN = normalizeHostKey(FREE_LLM_PRESET.baseURL);
 /**
  * Prevents cross-origin API Key leakage when probing/discovering a different provider URL:
  * ONLY falls back to the saved DB key when the requested URL shares the EXACT same origin
- * (`protocol + host + port`) as the saved `baseURL` AND is NOT the free Kilo preset host.
+ * (`protocol + host + port`) as the saved `baseURL`. Never reuse a saved key on the
+ * shared Kilo origin, even without a model ID (discovery): a legacy row may still
+ * contain another provider's key. Explicit request keys take precedence.
  */
 export function resolveSafeProbeApiKey(input: {
   requestedBaseURL: string;

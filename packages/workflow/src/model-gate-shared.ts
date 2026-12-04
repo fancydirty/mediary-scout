@@ -14,8 +14,16 @@ export const DEEPSEEK_OFFICIAL_MODEL_ID = "deepseek-flash";
 
 export const FREE_LLM_PRESET: { readonly baseURL: string; readonly modelId: string } = {
   baseURL: "https://api.kilo.ai/api/gateway",
-  modelId: "reflection/beam-free",
+  modelId: "kilo-auto/free",
 };
+
+export const LEGACY_FREE_LLM_MODEL_IDS = ["reflection/beam-free", "minimax/minimax-m2.5:free"] as const;
+
+export function isKiloFreeModelId(modelId: string): boolean {
+  const id = modelId.trim();
+  return id === FREE_LLM_PRESET.modelId || id.endsWith(":free") || id.endsWith("/free") ||
+    LEGACY_FREE_LLM_MODEL_IDS.some((legacyId) => id === legacyId);
+}
 
 export interface ModelCatalogItem {
   id: string;
@@ -113,15 +121,11 @@ export function isAnthropicBaseUrl(raw: string): boolean {
 }
 
 /**
- * Exact predicate for the built-in free Kilo preset.
+ * Matches free model IDs on the built-in Kilo gateway, not other compatible endpoints.
  */
 export function isFreeLlmPreset(cfg: { baseURL?: string; modelId?: string }): boolean {
-  const baseURL = normalizeLlmBaseUrl(cfg.baseURL ?? "");
-  const modelId = (cfg.modelId ?? "").trim();
-  if (baseURL === "" || modelId === "") {
-    return false;
-  }
-  return baseURL === FREE_LLM_PRESET.baseURL && modelId === FREE_LLM_PRESET.modelId;
+  return normalizeLlmBaseUrl(cfg.baseURL ?? "") === FREE_LLM_PRESET.baseURL &&
+    isKiloFreeModelId(cfg.modelId ?? "");
 }
 
 /**

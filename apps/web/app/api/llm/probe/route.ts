@@ -4,6 +4,7 @@ import {
   fetchDistilledModelCatalog,
   probeModelToolCapability,
 } from "@media-track/workflow";
+import { FREE_LLM_PRESET, LEGACY_FREE_LLM_MODEL_IDS, isFreeLlmPreset } from "@media-track/workflow/model-gate-shared";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
   getLlmPinnedFetchForTests,
@@ -44,9 +45,9 @@ export async function POST(request: NextRequest) {
   const settings = getAccountScopedSettings(accountId);
   const resolved = await resolveAgentModelConfig(settings);
   const rawBaseURL = body.baseURL?.trim() || resolved.baseURL || "";
-  const modelId = body.modelId?.trim() || resolved.modelId || "";
+  const requestedModelId = body.modelId?.trim() || resolved.modelId || "";
 
-  if (!rawBaseURL || !modelId) {
+  if (!rawBaseURL || !requestedModelId) {
     return NextResponse.json({ error: "请先填写接口地址与模型名称" }, { status: 400 });
   }
 
@@ -58,6 +59,11 @@ export async function POST(request: NextRequest) {
   if (!urlCheck.ok) {
     return NextResponse.json({ error: urlCheck.error }, { status: 400 });
   }
+
+  const modelId = isFreeLlmPreset({ baseURL: urlCheck.url, modelId: requestedModelId }) &&
+    LEGACY_FREE_LLM_MODEL_IDS.some((legacyId) => legacyId === requestedModelId)
+    ? FREE_LLM_PRESET.modelId
+    : requestedModelId;
 
   // Always pair (savedBaseURL, savedKey) strictly from the ownership-isolated resolved config
   // so an account-owned baseURL can NEVER borrow an operator's global/env API key!

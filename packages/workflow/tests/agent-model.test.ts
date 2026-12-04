@@ -152,7 +152,7 @@ describe("agent-model — the live OpenAI-compatible (BYO) LanguageModel factory
   it("falls back to FREE_LLM_PRESET (Kilo 免费池) when env configures nothing", () => {
     const model = createAgentModelFromEnv({} as NodeJS.ProcessEnv);
     expect((model as { modelId?: string }).modelId).toBe(FREE_LLM_PRESET.modelId);
-    expect((model as { modelId?: string }).modelId).toBe("reflection/beam-free");
+    expect((model as { modelId?: string }).modelId).toBe("kilo-auto/free");
     const endpoint = (
       model as unknown as {
         config: { url: (o: { path: string }) => string };
@@ -269,7 +269,7 @@ describe("FREE_LLM_PRESET — 出厂免费预设（Kilo Code 公共免费池）"
   // 设计复核并随发版更新 —— 测试钉死防止手滑改错一个字符。
   it("pins the verbatim factory values", () => {
     expect(FREE_LLM_PRESET.baseURL).toBe("https://api.kilo.ai/api/gateway");
-    expect(FREE_LLM_PRESET.modelId).toBe("reflection/beam-free");
+    expect(FREE_LLM_PRESET.modelId).toBe("kilo-auto/free");
   });
 
   // 预设自身的 baseURL 必须已是 normalize 后形态，isFreeLlmPreset 的逐字比较才自反。
@@ -313,19 +313,18 @@ describe("isFreeLlmPreset — normalize 后逐字比较；blank 输入返回 fal
     ).toBe(false);
   });
 
-  it("does NOT match a different modelId (no fuzzy matching)", () => {
-    expect(
-      isFreeLlmPreset({ baseURL: FREE_LLM_PRESET.baseURL, modelId: "kilo-auto/free" }),
-    ).toBe(false);
-    expect(
-      isFreeLlmPreset({
-        baseURL: FREE_LLM_PRESET.baseURL,
-        modelId: "nvidia/nemotron-3-ultra-550b-a55b:free",
-      }),
-    ).toBe(false);
-    expect(
-      isFreeLlmPreset({ baseURL: FREE_LLM_PRESET.baseURL, modelId: "reflection/beam-free-2" }),
-    ).toBe(false);
+  it.each([
+    "kilo-auto/free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "other-router/free",
+    "reflection/beam-free",
+    "minimax/minimax-m2.5:free",
+  ])("matches free Kilo model %s", (modelId) => {
+    expect(isFreeLlmPreset({ baseURL: FREE_LLM_PRESET.baseURL, modelId })).toBe(true);
+  });
+
+  it.each(["amazon/ergo-1.0", "reflection/beam-free-2"])("does not match non-free model %s", (modelId) => {
+    expect(isFreeLlmPreset({ baseURL: FREE_LLM_PRESET.baseURL, modelId })).toBe(false);
   });
 
   it("returns false for blank input (missing fields / empty / whitespace-only)", () => {

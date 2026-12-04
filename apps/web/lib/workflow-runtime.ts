@@ -136,6 +136,7 @@ import {
   type VerifiedFile,
   type WorkflowRepository,
 } from "@media-track/workflow";
+import { LEGACY_FREE_LLM_MODEL_IDS } from "@media-track/workflow/model-gate-shared";
 import {
   buildPanSouProviderChain,
   resolveUserPanSouBaseUrl,
@@ -4046,9 +4047,8 @@ async function getWorkerStorageParents(
  *  DB 只剩 blank-keep 的 key，正是这个形态，不能再让它阻断回落）；②回落分支返回
  *  FREE_LLM_PRESET 且不携带 apiKey —— 残留 key 属于用户自配服务（如 DeepSeek），
  *  绝不能作为 Authorization 头发给 Kilo 免费池第三方（免费池本就无 key 调用）；
- *  ③非回落分支同样防 —— 生效 baseURL/modelId 逐字等于免费预设（isFreeLlmPreset，
- *  「换回免费模型」按钮写库后的形态）时也不携带 apiKey，DB 里的 key 原样保留、
- *  供用户换回自带服务时复用（丢弃只发生在本函数的返回值，不动库）。
+ *  ③生效配置属于 Kilo 免费池时同样丢弃残留 key，并将旧免费模型 ID 换成
+ *  当前默认路由。两项处理只作用于返回值，不动库。
  *  注意 env 层的 createAgentModelFromEnv 维持「三键全空」判定不动 —— env 是运维
  *  显式配置，语义不同。半截配置（baseURL/modelId 只有一边非空）照旧原样返回，
  *  由下游 llmConfigError fail-fast（用户错误不静默变免费池）。Shared by
@@ -4097,17 +4097,13 @@ export async function resolveAgentModelConfig(
   }
   const source =
     llm.apiKey !== undefined || llm.baseURL !== undefined || llm.modelId !== undefined ? "db" : "env";
-  // 生效配置逐字等于免费池预设（无论值来自 DB 还是 env —— 前者即「换回免费
-  // 模型」按钮写库后的形态：地址+模型名来自预设、key 是 blank-keep 留下的残留）
-  // → 与回落分支同样不携带 apiKey：残留 key 属于用户自带服务（如 DeepSeek），
-  // 不得作为 Authorization 头发给 Kilo 第三方免费池。丢弃只发生在返回值，
-  // DB 里的 key 原样保留，供用户换回自带服务时复用。
-  const presetValued = isFreeLlmPreset({
-    ...(baseURL === undefined ? {} : { baseURL }),
-    ...(modelId === undefined ? {} : { modelId }),
-  });
+  if (baseURL !== undefined && modelId !== undefined && isFreeLlmPreset({ baseURL, modelId })) {
+    const id = modelId.trim();
+    const isLegacyModel = LEGACY_FREE_LLM_MODEL_IDS.some((legacyId) => id === legacyId);
+    return { baseURL: FREE_LLM_PRESET.baseURL, modelId: isLegacyModel ? FREE_LLM_PRESET.modelId : id, source };
+  }
   return {
-    ...(apiKey === undefined || presetValued ? {} : { apiKey }),
+    ...(apiKey === undefined ? {} : { apiKey }),
     ...(baseURL === undefined ? {} : { baseURL }),
     ...(modelId === undefined ? {} : { modelId }),
     source,

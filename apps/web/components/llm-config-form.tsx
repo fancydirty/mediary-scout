@@ -19,8 +19,10 @@ import {
 } from "lucide-react";
 import {
   BUILTIN_FALLBACK_CATALOG,
+  FREE_LLM_PRESET,
   MODEL_GATE_MIN_RELEASE_DATE,
   evaluateModelCapability,
+  isKiloFreeModelId,
   lookupModelInCatalog,
   type ModelCatalogItem,
 } from "@media-track/workflow/model-gate-shared";
@@ -102,6 +104,8 @@ function resolveVerdictBannerClass(tone: "ok" | "warn" | "muted"): string {
   return "border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)]";
 }
 
+const customPreset = detectLlmProviderPreset("");
+
 function resolveApiKeyPlaceholder(
   preset: LlmProviderPreset,
   savedKeyReusable: boolean,
@@ -139,14 +143,21 @@ export function LlmConfigForm({
   const [showApiKey, setShowApiKey] = useState(false);
   const [clearApiKey, setClearApiKey] = useState(false);
 
-  const initialPreset = useMemo(() => detectLlmProviderPreset(initialBaseURL), [initialBaseURL]);
+  const initialPreset = useMemo(() => {
+    const preset = detectLlmProviderPreset(initialBaseURL);
+    // A saved paid Kilo configuration still needs the editable Custom form.
+    return preset.noApiKey && initialModelId.trim() && !isKiloFreeModelId(initialModelId)
+      ? customPreset
+      : preset;
+  }, [initialBaseURL, initialModelId]);
   const [selectedProviderId, setSelectedProviderId] = useState<string>(initialPreset.id);
   const [showBaseUrlInput, setShowBaseUrlInput] = useState<boolean>(
     () =>
-      initialPreset.id === "custom" ||
-      initialPreset.id === "ollama" ||
-      (Boolean(initialBaseURL.trim()) &&
-        initialBaseURL.trim().replace(/\/+$/, "") !== initialPreset.baseURL.replace(/\/+$/, "")),
+      !initialPreset.noApiKey &&
+      (initialPreset.id === "custom" ||
+        initialPreset.id === "ollama" ||
+        (Boolean(initialBaseURL.trim()) &&
+          initialBaseURL.trim().replace(/\/+$/, "") !== initialPreset.baseURL.replace(/\/+$/, ""))),
   );
 
   const [catalog, setCatalog] = useState<Record<string, ModelCatalogItem>>(
@@ -202,6 +213,9 @@ export function LlmConfigForm({
     () => LLM_PROVIDER_PRESETS.find((p) => p.id === selectedProviderId) ?? LLM_PROVIDER_PRESETS[0]!,
     [selectedProviderId],
   );
+
+  const requestBaseURL = activePreset.noApiKey ? activePreset.baseURL : baseURL;
+  const requestApiKey = activePreset.noApiKey ? "" : apiKey;
 
   const isDirty =
     baseURL.trim() !== initialBaseURL.trim() ||
@@ -274,12 +288,8 @@ export function LlmConfigForm({
   // Shared canonical capability verdict from `@media-track/workflow/model-gate-shared` (includes FREE_LLM_PRESET!)
   const gateVerdict = useMemo(() => {
     if (!modelId.trim()) return null;
-    return evaluateModelCapability({
-      baseURL,
-      modelId,
-      catalog,
-    });
-  }, [baseURL, catalog, modelId]);
+    return evaluateModelCapability({ baseURL: requestBaseURL, modelId, catalog });
+  }, [requestBaseURL, catalog, modelId]);
 
   const invalidateInFlightRequests = () => {
     discoverGenRef.current += 1;
@@ -299,9 +309,13 @@ export function LlmConfigForm({
     setModelFilter("");
     setComboOpen(false);
     setHighlightIdx(0);
-    if (originMoved) {
-      // Never carry an unsaved draft API key across provider origins!
+    if (originMoved || preset.noApiKey) {
+      // Never carry a draft API key across origins or into the keyless preset.
       setApiKey("");
+    }
+    if (preset.noApiKey) {
+      setClearApiKey(false);
+      setShowApiKey(false);
     }
     if (preset.baseURL) {
       setBaseURL(preset.baseURL);
@@ -309,31 +323,30 @@ export function LlmConfigForm({
     if (preset.defaultModel) {
       setModelId(preset.defaultModel);
     }
-    setShowBaseUrlInput(preset.id === "custom" || preset.id === "ollama");
-    if (!preset.keyOptional) {
+    setShowBaseUrlInput(!preset.noApiKey && (preset.id === "custom" || preset.id === "ollama"));
+    if (!preset.keyOptional && !preset.noApiKey) {
       apiKeyInputRef.current?.focus();
     }
   };
 
-  // Whether the saved API key belongs to the CURRENTLY selected endpoint's origin.
-  const sameOriginAsSaved = useMemo(() => {
-    const a = extractOriginKey(baseURL);
-    const b = extractOriginKey(initialBaseURL);
-    return Boolean(a && b && a === b);
-  }, [baseURL, initialBaseURL]);
-  const savedKeyReusable = apiKeySet && sameOriginAsSaved && !clearApiKey;
+  // Kilo never reuses a saved key for form requests, even on the same origin.
+  const canReuseSavedKey = useMemo(() => {
+    const current = extractOriginKey(requestBaseURL);
+    return Boolean(current && current === extractOriginKey(initialBaseURL) &&
+      current !== extractOriginKey(FREE_LLM_PRESET.baseURL));
+  }, [initialBaseURL, requestBaseURL]);
+  const savedKeyReusable = apiKeySet && canReuseSavedKey && !clearApiKey;
 
   const handleDiscoverModels = async () => {
-    if (discovering || !baseURL.trim()) return;
+    if (discovering || !requestBaseURL.trim()) return;
     const gen = ++discoverGenRef.current;
-    const reqBaseUrl = baseURL;
     setDiscovering(true);
     setDiscoverError(null);
     try {
       const res = await fetch("/api/llm/discover", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ baseURL: reqBaseUrl, apiKey, clearApiKey }),
+        body: JSON.stringify({ baseURL: requestBaseURL, apiKey: requestApiKey, clearApiKey }),
       });
       if (discoverGenRef.current !== gen) return;
       const json = (await res.json().catch(() => ({}))) as {
@@ -346,13 +359,20 @@ export function LlmConfigForm({
         setDiscoverError(json.error ?? "拉取模型列表失败");
         return;
       }
-      setDiscoveredModels(json.models);
+      // Zero token pricing alone doesn't establish keyless access. Only offer
+      // IDs the save action accepts on the keyless tab; Custom can still show all results.
+      const options = activePreset.noApiKey
+        ? json.models.filter(({ id }) => isKiloFreeModelId(id))
+        : json.models;
+      setDiscoveredModels(options);
       // Reset filter so all discovered models from custom relays are immediately visible
       setModelFilter("");
       setComboOpen(true);
       setHighlightIdx(0);
-      if (json.models.length === 0) {
-        setDiscoverError("服务商返回了空的模型列表，请直接输入 Model ID。");
+      if (options.length === 0) {
+        setDiscoverError(activePreset.noApiKey
+          ? "未拉取到可免 Key 使用的模型，请选择推荐模型。"
+          : "服务商返回了空的模型列表，请直接输入 Model ID。");
       }
     } catch {
       if (discoverGenRef.current !== gen) return;
@@ -366,6 +386,10 @@ export function LlmConfigForm({
 
   const handleProbe = async () => {
     if (probing) return;
+    if (activePreset.noApiKey && !isKiloFreeModelId(modelId)) {
+      setProbeFeedback({ ok: false, text: "Kilo 免费池免 Key 仅支持免费模型，请选择推荐模型或改用自定义填入 Kilo API Key。" });
+      return;
+    }
     const gen = ++probeGenRef.current;
     setProbing(true);
     setProbeFeedback(null);
@@ -373,7 +397,7 @@ export function LlmConfigForm({
       const res = await fetch("/api/llm/probe", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ baseURL, modelId, apiKey, clearApiKey }),
+        body: JSON.stringify({ baseURL: requestBaseURL, modelId, apiKey: requestApiKey, clearApiKey }),
       });
       if (probeGenRef.current !== gen) return;
       const json = (await res.json().catch(() => ({}))) as ProbeResponse;
@@ -401,7 +425,7 @@ export function LlmConfigForm({
   const handleSave = () => {
     startTransition(async () => {
       const r = await runAction(
-        () => saveLlmConfigAction({ baseURL, modelId, apiKey, clearApiKey }),
+        () => saveLlmConfigAction({ baseURL: requestBaseURL, modelId, apiKey: requestApiKey, clearApiKey }),
         (msg) => {
           setResult(`❌ ${msg}`);
           setTimeout(() => setResult(null), 4000);
@@ -428,14 +452,14 @@ export function LlmConfigForm({
   const verdictTone = resolveVerdictTone(gateVerdict?.status);
   const verdictBannerClass = resolveVerdictBannerClass(verdictTone);
   const apiKeyPlaceholder = resolveApiKeyPlaceholder(activePreset, savedKeyReusable);
-  const canProbe = Boolean((baseURL.trim() && modelId.trim()) || (!baseURL.trim() && !modelId.trim() && hasEffectiveConfig));
+  const canProbe = Boolean((requestBaseURL.trim() && modelId.trim()) || (!requestBaseURL.trim() && !modelId.trim() && hasEffectiveConfig));
   const listboxVisible = comboOpen && filteredOptions.length > 0;
   const activeOptionId =
     listboxVisible && filteredOptions[highlightIdx] ? `llm-model-opt-${highlightIdx}` : undefined;
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
-      {/* Multi-Provider Selector Strip (14 presets covering CN + Global + Native Anthropic + Local Ollama + Custom) */}
+      {/* Provider presets */}
       <div className="min-w-0">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-medium text-[var(--m2-ink-2)]">
@@ -487,7 +511,7 @@ export function LlmConfigForm({
       </div>
 
       {/* API Key Field with Visibility Toggle, Masked Fingerprint & Clear Action */}
-      <div className="flex min-w-0 flex-col gap-1.5">
+      {!activePreset.noApiKey && <div className="flex min-w-0 flex-col gap-1.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <label className="m2-field-label !mb-0">API Key</label>
           <div className="flex flex-wrap items-center gap-2 text-[11px]">
@@ -509,9 +533,9 @@ export function LlmConfigForm({
                   清除已存 Key
                 </button>
               </>
-            ) : apiKeySet && !sameOriginAsSaved ? (
+            ) : apiKeySet && !canReuseSavedKey ? (
               <span className="text-[var(--m2-warn)]">
-                已切换新服务商，不会沿用旧 Key（请填写新 Key）
+                不会沿用旧 Key（如需认证，请填写新 Key）
               </span>
             ) : clearApiKey ? (
               <button
@@ -549,7 +573,7 @@ export function LlmConfigForm({
             {showApiKey ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
           </button>
         </div>
-      </div>
+      </div>}
 
       {/* Searchable Model Combobox + Live `/models` Discovery Button */}
       <div className="flex min-w-0 flex-col gap-1.5" ref={comboboxWrapRef}>
@@ -557,7 +581,7 @@ export function LlmConfigForm({
           <label className="m2-field-label !mb-0">模型名称（Model ID）</label>
           <button
             type="button"
-            disabled={discovering || !baseURL.trim()}
+            disabled={discovering || !requestBaseURL.trim()}
             onClick={() => void handleDiscoverModels()}
             className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-2.5 py-0.5 text-[11px] text-[var(--m2-ink-2)] transition hover:border-[var(--m2-rule)] hover:text-[var(--m2-ink)] disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -738,8 +762,8 @@ export function LlmConfigForm({
         {discoverError ? <p className="mt-1 text-xs text-[var(--m2-warn)]">{discoverError}</p> : null}
       </div>
 
-      {/* Collapsible Base URL for known providers (expanded automatically for Ollama / Custom / custom relay) */}
-      <div className="flex min-w-0 flex-col gap-1.5">
+      {/* Known providers can expand the endpoint field; the keyless preset fixes it. */}
+      {!activePreset.noApiKey && <div className="flex min-w-0 flex-col gap-1.5">
         {!showBaseUrlInput && activePreset.baseURL ? (
           <button
             type="button"
@@ -761,7 +785,9 @@ export function LlmConfigForm({
                 const originMoved = extractOriginKey(val) !== extractOriginKey(baseURL);
                 invalidateInFlightRequests();
                 setBaseURL(val);
-                const detected = detectLlmProviderPreset(val);
+                const preset = detectLlmProviderPreset(val);
+                // Only an explicit tab click opts into the keyless preset.
+                const detected = preset.noApiKey ? customPreset : preset;
                 setSelectedProviderId(detected.id);
                 setShowBaseUrlInput(
                   detected.id === "custom" ||
@@ -780,7 +806,7 @@ export function LlmConfigForm({
             />
           </div>
         )}
-      </div>
+      </div>}
 
       {/* Live Capability Gate Verdict (from shared `@media-track/workflow/model-gate-shared`) */}
       {gateVerdict ? (

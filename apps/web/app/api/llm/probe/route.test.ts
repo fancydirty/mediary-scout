@@ -126,38 +126,72 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
     expect(seenApiKey).toBeNull();
   });
 
-  it("NEVER leaks a preserved BYO key to the free Kilo preset host even on /api/llm/discover", async () => {
+  it("discovers only free Kilo models without a submitted key and pins the evergreen router first", async () => {
     await repo.setAccountSetting(ACCOUNT_ID, LLM_BASE_URL_SETTING_KEY, FREE_LLM_PRESET.baseURL);
     await repo.setAccountSetting(ACCOUNT_ID, LLM_MODEL_ID_SETTING_KEY, FREE_LLM_PRESET.modelId);
     // Preserved BYO key left in DB after restoring free preset:
     await repo.setAccountSetting(ACCOUNT_ID, LLM_API_KEY_SETTING_KEY, "sk-preserved-byo-secret");
 
-    let seenAuth: string | null = "UNSET";
-    let seenApiKey: string | null = "UNSET";
-
+    const seenKeys: Array<[string | null, string | null]> = [];
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const u = String(input);
-      if (u.includes("api.kilo.ai")) {
-        const headers = new Headers(init?.headers);
-        seenAuth = headers.get("authorization");
-        seenApiKey = headers.get("api-key");
-        return new Response(JSON.stringify({ data: [{ id: FREE_LLM_PRESET.modelId }] }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      return new Response("not found", { status: 404 });
-    }) as unknown as typeof fetch;
+      if (String(input) !== `${FREE_LLM_PRESET.baseURL}/models`) return new Response(null, { status: 404 });
+      const headers = new Headers(init?.headers);
+      seenKeys.push([headers.get("authorization"), headers.get("api-key")]);
+      return Response.json({ data: [
+        { id: "amazon/ergo-1.0", pricing: { prompt: "0", completion: "0.000002" } },
+        { id: "nvidia/nemotron-3-ultra-550b-a55b:free" },
+        { id: "gateway/zero-priced", pricing: { prompt: "0.0", completion: 0 } },
+        { id: "gateway/missing-price", pricing: { prompt: 0 } },
+        { id: "gateway/blank-price", pricing: { prompt: "", completion: 0 } },
+        { id: "gateway/null-price", pricing: { prompt: 0, completion: null } },
+        { id: "kilo-auto/free" },
+      ] });
+    });
 
-    const res = await discoverPost(
-      makeJsonReq("http://localhost:3000/api/llm/discover", {
-        baseURL: FREE_LLM_PRESET.baseURL,
-      }),
-    );
-
+    const req = (apiKey: string) => makeJsonReq("http://localhost:3000/api/llm/discover", {
+      baseURL: FREE_LLM_PRESET.baseURL,
+      apiKey,
+    });
+    const res = await discoverPost(req(""));
     expect(res.status).toBe(200);
-    expect(seenAuth).toBeNull();
-    expect(seenApiKey).toBeNull();
+    const json = await res.json();
+    expect(json.count).toBe(3);
+    expect(json.models[0].id).toBe("kilo-auto/free");
+    expect(json.models.slice(1).map(({ id }: { id: string }) => id).sort()).toEqual([
+      "gateway/zero-priced", "nvidia/nemotron-3-ultra-550b-a55b:free",
+    ]);
+
+    const authenticated = await discoverPost(req("sk-explicit-kilo"));
+    expect(authenticated.status).toBe(200);
+    expect((await authenticated.json()).models).toContainEqual(expect.objectContaining({ id: "amazon/ergo-1.0" }));
+    expect(seenKeys).toEqual([[null, null], ["Bearer sk-explicit-kilo", "sk-explicit-kilo"]]);
+  });
+
+  it.each([
+    ["reflection/beam-free", "kilo-auto/free"],
+    ["nvidia/nemotron-3.5-lightning:free", "nvidia/nemotron-3.5-lightning:free"],
+  ])("probes Kilo model %s as %s without the saved BYO key", async (requestedModelId, upstreamModelId) => {
+    await repo.setAccountSetting(ACCOUNT_ID, LLM_BASE_URL_SETTING_KEY, FREE_LLM_PRESET.baseURL);
+    await repo.setAccountSetting(ACCOUNT_ID, LLM_MODEL_ID_SETTING_KEY, requestedModelId);
+    const seen: Array<{ apiKey: string | null; auth: string | null; modelId: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) !== `${FREE_LLM_PRESET.baseURL}/chat/completions`) return new Response(null, { status: 404 });
+      const hdrs = new Headers(init?.headers);
+      seen.push({ apiKey: hdrs.get("api-key"), auth: hdrs.get("authorization"), modelId: JSON.parse(String(init?.body)).model });
+      return new Response(null, { status: 429 });
+    });
+
+    const res = await probePost(makeJsonReq("http://localhost:3000/api/llm/probe", {
+      baseURL: FREE_LLM_PRESET.baseURL,
+      modelId: requestedModelId,
+      apiKey: "",
+    }));
+    expect(seen).toEqual([{ apiKey: null, auth: null, modelId: upstreamModelId }]);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      verdict: { status: "free_fallback", decision: "allow", source: "preset" },
+      probe: { ok: false, summary: expect.stringContaining("HTTP 429") },
+    });
   });
 
   it("reuses the saved key ONLY for exact same-origin requests unless clearApiKey is true", async () => {

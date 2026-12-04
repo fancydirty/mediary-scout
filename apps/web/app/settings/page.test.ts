@@ -1,8 +1,12 @@
+import { InMemoryWorkflowRepository } from "@media-track/workflow";
+import { isValidElement, type ReactElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const ACCOUNT_ID = "acct_settings_test";
 const state = vi.hoisted(() => ({
   demo: false,
   isOwner: false,
+  repo: null as InMemoryWorkflowRepository | null,
   redirect: vi.fn((path: string) => {
     throw Object.assign(new Error(`NEXT_REDIRECT:${path}`), { digest: `NEXT_REDIRECT;replace;${path};307;` });
   }),
@@ -38,6 +42,13 @@ vi.mock("../../lib/workflow-runtime", async () => {
   return {
     ...actual,
     resolveGlobalWorkspace: () => state.resolveGlobalWorkspace(),
+    getCurrentAccountId: async () => ACCOUNT_ID,
+    getWorkflowRepository: () => state.repo!,
+    getAccountScopedSettings: (accountId: string) => actual.getAccountScopedSettings(accountId, state.repo!),
+    resolveAgentModelConfig: (repo: Parameters<typeof actual.resolveAgentModelConfig>[0]) =>
+      actual.resolveAgentModelConfig(repo, { NODE_ENV: "test" }),
+    getJevInheritedBaseUrl: () => actual.getJevInheritedBaseUrl(state.repo!, { NODE_ENV: "test" }),
+    getJevBaseUrlOverride: (accountId: string) => actual.getJevBaseUrlOverride(accountId, state.repo!),
   };
 });
 
@@ -48,6 +59,20 @@ vi.mock("../../components/cinema-shell", () => ({
 vi.mock("../../components/account-identity-loader", () => ({
   AccountIdentityLoader: () => null,
 }));
+
+type SettingsElement = ReactElement<Record<string, unknown>>;
+
+function findSettingsElement(node: unknown, matches: (el: SettingsElement) => boolean): SettingsElement | undefined {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const el = findSettingsElement(child, matches);
+      if (el) return el;
+    }
+  }
+  if (!isValidElement<Record<string, unknown>>(node)) return;
+  if (matches(node)) return node;
+  return findSettingsElement(node.props.children, matches) ?? findSettingsElement(node.props.services, matches);
+}
 
 describe("SettingsPage top-level fail-closed auth gate", () => {
   beforeEach(() => {
@@ -99,5 +124,41 @@ describe("SettingsPage top-level fail-closed auth gate", () => {
     await shell.type(shell.props);
     expect(state.redirect).not.toHaveBeenCalled();
     expect(state.resolveGlobalWorkspace).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("SettingsPage main model form", () => {
+  beforeEach(() => {
+    state.demo = false;
+    state.isOwner = true;
+    state.repo = new InMemoryWorkflowRepository();
+  });
+
+  it.each([
+    ["", "", "kilo-auto/free", false],
+    ["https://api.kilo.ai/api/gateway", "reflection/beam-free", "kilo-auto/free", false],
+    ["https://api.kilo.ai/api/gateway", "nvidia/nemotron-3.5-lightning:free", "nvidia/nemotron-3.5-lightning:free", false],
+    ["https://api.deepseek.com/v1", "deepseek-flash", "deepseek-flash", true],
+  ])("prefills %s / %s and omits the restore button", async (baseURL, storedModel, modelId, apiKeySet) => {
+    const repo = state.repo!;
+    await repo.setAccountSetting(ACCOUNT_ID, "llm_base_url", baseURL);
+    await repo.setAccountSetting(ACCOUNT_ID, "llm_model_id", storedModel);
+    await repo.setAccountSetting(ACCOUNT_ID, "llm_api_key", "sk-private-test-key");
+
+    const { default: SettingsPage } = await import("./page");
+    const { LlmConfigForm } = await import("../../components/llm-config-form");
+    const page = SettingsPage({ searchParams: Promise.resolve({}) });
+    const section = findSettingsElement(page, (el) => typeof el.type === "function" && el.type.name === "LlmConfigSection");
+    if (!section || typeof section.type !== "function") throw new Error("Expected LlmConfigSection in SettingsTabs");
+    const tree = await (section.type as (props: unknown) => Promise<unknown>)(section.props);
+    const block = findSettingsElement(tree, (el) => el.props.name === "主模型");
+    expect(block).toBeDefined();
+    expect(block?.props.headerAction).toBeUndefined();
+    const form = findSettingsElement(block, (el) => el.type === LlmConfigForm);
+    expect(form?.props).toMatchObject({
+      baseURL: baseURL || "https://api.kilo.ai/api/gateway",
+      modelId,
+      apiKeySet,
+    });
   });
 });

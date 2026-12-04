@@ -1,11 +1,13 @@
 /**
  * Mainstream LLM provider presets & catalog helpers (Mediary 2.0 Model Center).
  *
- * All 14 providers ship verified 2026-06+ default models that pass Mediary's
+ * Providers ship default models that pass Mediary's
  * capability gate cleanly, map to real domestic `-cn` models.dev keys where
  * applicable, and stay 100% compatible with the 3-key storage contract
  * (`LLM_BASE_URL` / `LLM_MODEL_ID` / `LLM_API_KEY`).
  */
+
+import { FREE_LLM_PRESET, normalizeLlmBaseUrl } from "@media-track/workflow/model-gate-shared";
 
 export interface LlmProviderPreset {
   id: string;
@@ -16,6 +18,7 @@ export interface LlmProviderPreset {
   recommendedModels: string[];
   keyUrl?: string;
   keyOptional?: boolean;
+  noApiKey?: boolean;
   /** Whether the endpoint uses Anthropic native Messages API (`@ai-sdk/anthropic`). */
   protocol?: "openai-compatible" | "anthropic";
   /** Matching provider key(s) in the distilled models.dev v2 catalog (`providerModels`). */
@@ -172,18 +175,34 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     note: "本机或局域网自托管模型，API Key 可留空；点「拉取服务商模型」即可自动读取本机已下载模型。",
   },
   {
+    id: "kilo-free",
+    label: "Kilo 免费池",
+    badge: "免 Key",
+    baseURL: FREE_LLM_PRESET.baseURL,
+    defaultModel: FREE_LLM_PRESET.modelId,
+    recommendedModels: [
+      FREE_LLM_PRESET.modelId,
+      "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "nvidia/nemotron-3.5-lightning:free",
+    ],
+    keyOptional: true,
+    noApiKey: true,
+    catalogProviders: [],
+    note: "内置 Kilo 公共免费模型池，免注册免填 API Key（共享限流约 200 次/小时，默认 kilo-auto/free 自动调度可用免费模型）。",
+  },
+  {
     id: "custom",
-    label: "自定义 / 中转",
+    label: "自定义",
     baseURL: "",
     defaultModel: "",
     recommendedModels: [],
     catalogProviders: [],
-    note: "任意 OpenAI / Anthropic 兼容接口或私有中转站（NewAPI / OneAPI 等），支持拉取模型列表与实测工具能力。",
+    note: "任意 OpenAI / Anthropic 兼容接口，支持填写自定义地址、拉取模型列表与实测工具能力。",
   },
 ] as const;
 
 export function detectLlmProviderPreset(baseURL: string): LlmProviderPreset {
-  const normalized = baseURL.trim().toLowerCase().replace(/\/+$/, "");
+  const normalized = normalizeLlmBaseUrl(baseURL).toLowerCase();
   if (!normalized) {
     return LLM_PROVIDER_PRESETS[LLM_PROVIDER_PRESETS.length - 1]!;
   }
@@ -200,6 +219,11 @@ export function detectLlmProviderPreset(baseURL: string): LlmProviderPreset {
     }
     for (const preset of LLM_PROVIDER_PRESETS) {
       if (!preset.baseURL) continue;
+      // The keyless preset fixes the gateway path; other Kilo URLs stay editable.
+      if (preset.noApiKey) {
+        if (normalized === preset.baseURL.toLowerCase()) return preset;
+        continue;
+      }
       const b = new URL(preset.baseURL.toLowerCase().replace(/\/+$/, ""));
       if (host === b.hostname.toLowerCase()) return preset;
     }

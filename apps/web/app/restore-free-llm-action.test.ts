@@ -42,7 +42,7 @@ describe("restoreFreeLlmAction", () => {
     expect(await actions.restoreFreeLlmAction()).toEqual({ success: true });
 
     expect(await repo.getAccountSetting(accountId, "llm_base_url")).toBe(FREE_LLM_PRESET.baseURL);
-    expect(await repo.getAccountSetting(accountId, "llm_model_id")).toBe(FREE_LLM_PRESET.modelId);
+    expect(await repo.getAccountSetting(accountId, "llm_model_id")).toBe("kilo-auto/free");
     // blank-keep 语义：免费池无 key 直连用不到它；用户再换回自己的服务时 key 还在。
     expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("sk-keep-me");
   });
@@ -244,20 +244,6 @@ describe("saveLlmConfigAction 清空地址保存即恢复默认", () => {
     expect(afterEmptySwitch.success).toBe(true);
     expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
 
-    // After restoreFreeLlmAction (which leaves old BYO key on FREE_LLM_PRESET.baseURL),
-    // switching to a non-free model on Kilo origin with blank apiKey MUST wipe the leftover BYO key!
-    await repo.setAccountSetting(accountId, "llm_base_url", "https://api.deepseek.com/v1");
-    await repo.setAccountSetting(accountId, "llm_model_id", "deepseek-flash");
-    await repo.setAccountSetting(accountId, "llm_api_key", "sk-byo-never-leak-to-kilo");
-    expect(await actions.restoreFreeLlmAction()).toEqual({ success: true });
-    const kiloModelSwitch = await actions.saveLlmConfigAction({
-      baseURL: FREE_LLM_PRESET.baseURL,
-      modelId: "claude-sonnet-5-5",
-      apiKey: "",
-    });
-    expect(kiloModelSwitch.success).toBe(true);
-    expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
-
     // Clearing BYO baseURL to "" also wipes the BYO key so it cannot attach to an env baseURL host
     await repo.setAccountSetting(accountId, "llm_base_url", "https://api.deepseek.com/v1");
     await repo.setAccountSetting(accountId, "llm_api_key", "sk-byo-clear-me");
@@ -275,6 +261,36 @@ describe("saveLlmConfigAction 清空地址保存即恢复默认", () => {
       await actions.saveLlmConfigAction({ baseURL: "", modelId: FREE_LLM_PRESET.modelId, apiKey: "" }),
     ).toEqual({ success: true });
     expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
+  });
+
+  it("requires a freshly submitted Kilo key before saving a paid model and keeps the existing config on rejection", async () => {
+    await repo.setAccountSetting(accountId, "llm_base_url", FREE_LLM_PRESET.baseURL);
+    await repo.setAccountSetting(accountId, "llm_model_id", "reflection/beam-free");
+    await repo.setAccountSetting(accountId, "llm_api_key", "sk-leftover-byo");
+    const paidModel = { baseURL: `${FREE_LLM_PRESET.baseURL}/`, modelId: " amazon/ergo-1.0 " };
+
+    for (const keyInput of [{ apiKey: "   " }, { apiKey: "sk-new-kilo", clearApiKey: true }]) {
+      expect(await actions.saveLlmConfigAction({ ...paidModel, ...keyInput })).toEqual({
+        success: false,
+        message: expect.stringContaining("Kilo 免费池免 Key 仅支持免费模型"),
+      });
+      expect(await repo.getAccountSetting(accountId, "llm_model_id")).toBe("reflection/beam-free");
+      expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("sk-leftover-byo");
+    }
+
+    expect(await actions.saveLlmConfigAction({ ...paidModel, apiKey: "sk-new-kilo" })).toEqual({ success: true });
+    expect(await resolve()).toMatchObject({ modelId: "amazon/ergo-1.0", apiKey: "sk-new-kilo" });
+  });
+
+  it("saves the selected keyless Kilo model without carrying over the previous provider's key", async () => {
+    await repo.setAccountSetting(accountId, "llm_base_url", "https://api.deepseek.com/v1");
+    await repo.setAccountSetting(accountId, "llm_model_id", "deepseek-flash");
+    await repo.setAccountSetting(accountId, "llm_api_key", "sk-byo-never-leak-to-kilo");
+    const modelId = "nvidia/nemotron-3-ultra-550b-a55b:free";
+    expect(await actions.saveLlmConfigAction({ baseURL: FREE_LLM_PRESET.baseURL, modelId, apiKey: "" }))
+      .toEqual({ success: true });
+    expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
+    expect(await resolve()).toEqual({ baseURL: FREE_LLM_PRESET.baseURL, modelId, source: "db" });
   });
 
   it("评估前置拦截：拒绝将不支持工具调用或上下文 <128K 的 block 模型写库，同时放行警告模型与免费兜底预设", async () => {

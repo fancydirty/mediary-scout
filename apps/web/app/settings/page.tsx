@@ -33,7 +33,6 @@ import { PushNotificationForm } from "../../components/push-notification-form";
 import { VirtualEmbyPanel } from "../../components/virtual-emby-panel";
 import { getVirtualEmbyBackfillStatus } from "../../lib/virtual-emby-backfill-runner";
 import { LlmConfigForm } from "../../components/llm-config-form";
-import { RestoreFreeLlmButton } from "../../components/restore-free-llm-button";
 import { TmdbApiKeyForm } from "../../components/tmdb-api-key-form";
 import { AssrtTokenForm } from "../../components/assrt-token-form";
 import { SubdlApiKeyForm, XunleiSubtitlesToggle } from "../../components/subtitle-sources-form";
@@ -308,9 +307,7 @@ async function LlmConfigSection() {
   // The form shows the DB values; the pill shows what acquisitions will actually use —
   // the worker's own resolver (DB → AGENT_MODEL_* → XIAOMI_MIMO_* → 出厂免费预设).
   const effectiveLlm = await resolveAgentModelConfig(repository);
-  // 免费档判定用 spec 的 predicate（生效值逐字 == 出厂预设），不只看 source：
-  // 「换回免费模型」把预设写进 DB 后 source 是 "db"，但界面必须回到出厂态
-  // （胶囊「Kilo 免费池」、表单预填、无按钮）——spec e2e 第 2 步就断言这个。
+  // The DB and environment can also select the keyless Kilo pool explicitly.
   const fromFreePreset = isFreeLlmPreset(effectiveLlm);
   // fromEnv: a non-blank effective value was filled in by env because its DB field is blank.
   // 免费档不算 env 补的（预设是我们写死的）：isEnvBackedValue 对「DB 空 + 预设生效值」
@@ -321,7 +318,7 @@ async function LlmConfigSection() {
       isEnvBackedValue(modelId, effectiveLlm.modelId) ||
       (!apiKeySet && Boolean(effectiveLlm.apiKey?.trim())));
   const formBaseURL = fromFreePreset ? FREE_LLM_PRESET.baseURL : baseURL;
-  const formModelId = fromFreePreset ? FREE_LLM_PRESET.modelId : modelId;
+  const formModelId = fromFreePreset ? (effectiveLlm.modelId ?? FREE_LLM_PRESET.modelId) : modelId;
   const formApiKeySet = fromFreePreset ? false : apiKeySet;
   const formApiKeyMask = fromFreePreset ? "" : apiKeyMask;
   // Jev lives here, not under 资源提供商: it is not a resource SOURCE, it is a second
@@ -376,25 +373,18 @@ async function LlmConfigSection() {
           details={
             fromFreePreset ? (
               <p className="m-0">
-                当前生效的内置免费默认值来自 Kilo Code 公共免费模型池：无需注册、不用填
-                Key；每小时限 200 次请求，默认模型为 {FREE_LLM_PRESET.modelId}。该池由第三方提供，可能限速或变动，不保证一直可用。清空地址保存即恢复默认。
+                Kilo 公共免费模型池无需注册或填写 Key，约每小时 200 次共享请求，默认使用 {FREE_LLM_PRESET.modelId} 自动调度。第三方免费服务可能限速或变动。
               </p>
             ) : (
               <p className="m-0">
-                自带你自己的 key——它只存在你这台机器的数据库里，作者看不到。未配置时回落内置免费模型；本地模型
-                Key 可留空。留空 API Key 不会改动已保存的值。
+                自带 API Key 仅存于本机。若不想使用自己的 Key，请选「Kilo 免费池」并保存；本地模型的 Key 也可留空。
               </p>
             )
           }
-          headerAction={fromFreePreset ? undefined : <RestoreFreeLlmButton />}
         >
-          {/* 出厂态表单预填：DB 空时展示预设的真实值（可改）。只在免费档预填 ——
-              env 层在供值时（DB 空、source=env）保持显示 DB 空值，预填会把预设冻进
-              账号行、盖掉 env 层（同下方 Jev override 不预填继承值的理由）。
-              key 绑定服务端初始值：保存/「换回免费模型」后的 router.refresh() 会让
-              useState 的旧值让位给服务端真相 —— 否则点完换回按钮表单还留着旧服务地址，
-              用户再点一次保存就把旧配置悄悄写回去了（走查实证过这个陷阱）。输入过程
-              不会触发（props 只在 action 成功 + refresh 后才变）。 */}
+          {/* Render the effective Kilo selection (including migrated IDs). For other
+              providers keep DB values so an inherited env config isn't frozen on save.
+              The key resets the form when saved server values change after a refresh. */}
           <LlmConfigForm
             key={`${formBaseURL}|${formModelId}`}
             baseURL={formBaseURL}

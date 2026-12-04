@@ -459,13 +459,20 @@ describe("model-gate-shared & catalog normalization", () => {
       },
     };
 
-    expect(
-      evaluateModelCapability({
-        baseURL: FREE_LLM_PRESET.baseURL,
-        modelId: FREE_LLM_PRESET.modelId,
-        catalog: customCatalog,
-      }),
-    ).toMatchObject({ status: "free_fallback", decision: "allow" });
+    for (const modelId of [
+      FREE_LLM_PRESET.modelId,
+      " nvidia/nemotron-3-ultra-550b-a55b:free ",
+      "some-router/free",
+      "reflection/beam-free",
+      "minimax/minimax-m2.5:free",
+    ]) {
+      expect(evaluateModelCapability({ baseURL: `${FREE_LLM_PRESET.baseURL}/`, modelId, catalog: customCatalog }))
+        .toMatchObject({ status: "free_fallback", decision: "allow", source: "preset" });
+      expect(evaluateModelCapability({ baseURL: "https://relay.example/v1", modelId, catalog: customCatalog }).source)
+        .toBe("catalog");
+    }
+    expect(evaluateModelCapability({ baseURL: FREE_LLM_PRESET.baseURL, modelId: "amazon/ergo-1.0", catalog: customCatalog }).source)
+      .toBe("catalog");
 
     expect(evaluateModelCapability({ modelId: "old-deprecated", catalog: customCatalog })).toMatchObject({
       status: "warn_deprecated",

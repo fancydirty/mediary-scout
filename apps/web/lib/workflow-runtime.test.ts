@@ -170,25 +170,34 @@ describe("resolveAgentModelConfig（DB → env → 出厂免费预设）", () =>
     expect(isFreeLlmPreset(cfg)).toBe(true);
   });
 
-  it("DB 存预设地址+模型名、apiKey 是残留（「换回免费模型」按钮写库后的形态）→ 返回预设值且不带 apiKey 键", async () => {
+  it.each([
+    ["kilo-auto/free", "kilo-auto/free"],
+    [" reflection/beam-free ", "kilo-auto/free"],
+    ["minimax/minimax-m2.5:free", "kilo-auto/free"],
+    ["nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3-ultra-550b-a55b:free"],
+  ])("resolves stored free Kilo model %s as %s without the residual BYO key", async (storedModelId, modelId) => {
     const cfg = await resolveAgentModelConfig(
       repoMap({
-        [LLM_BASE_URL_SETTING_KEY]: FREE_LLM_PRESET.baseURL,
-        [LLM_MODEL_ID_SETTING_KEY]: FREE_LLM_PRESET.modelId,
+        [LLM_BASE_URL_SETTING_KEY]: `${FREE_LLM_PRESET.baseURL}/chat/completions`,
+        [LLM_MODEL_ID_SETTING_KEY]: storedModelId,
         [LLM_API_KEY_SETTING_KEY]: "sk-x",
       }),
       cast({}),
     );
-    // toEqual 严格断言：多出的 apiKey 键（值非 undefined）会让它失败。生效值
-    // 等于免费池预设时，blank-keep 的残留 key 不得作为 Authorization 头发给
-    // Kilo 第三方免费池 —— 非回落分支必须同样丢弃它（回落分支已在上一用例覆盖）。
-    expect(cfg).toEqual({
-      baseURL: FREE_LLM_PRESET.baseURL,
-      modelId: FREE_LLM_PRESET.modelId,
-      source: "db",
-    });
+    expect(cfg).toEqual({ baseURL: FREE_LLM_PRESET.baseURL, modelId, source: "db" });
     expect("apiKey" in cfg).toBe(false);
     expect(isFreeLlmPreset(cfg)).toBe(true);
+  });
+
+  it("leaves legacy-named models served by other providers alone", async () => {
+    const baseURL = "https://relay.example/v1";
+    const modelId = "reflection/beam-free";
+    const cfg = await resolveAgentModelConfig(repoMap({}), cast({
+      AGENT_MODEL_BASE_URL: baseURL,
+      AGENT_MODEL_ID: modelId,
+      AGENT_MODEL_API_KEY: "sk-relay",
+    }));
+    expect(cfg).toEqual({ baseURL, modelId, apiKey: "sk-relay", source: "env" });
   });
 
   // Copilot r2 B：与 agent-model.ts 的 createAgentModelFromEnv 同一条规则 —— env

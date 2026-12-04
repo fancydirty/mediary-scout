@@ -5,6 +5,7 @@ import {
   lookupModelInCatalog,
   type ModelCatalogItem,
 } from "@media-track/workflow";
+import { FREE_LLM_PRESET, isKiloFreeModelId } from "@media-track/workflow/model-gate-shared";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
   fetchPinnedLlmEndpoint,
@@ -22,6 +23,18 @@ export interface DiscoveredModelOption {
   id: string;
   name: string;
   catalogMeta?: ModelCatalogItem | null;
+}
+
+interface ProviderModel {
+  id?: string;
+  display_name?: string;
+  name?: string;
+  pricing?: { prompt?: string | number; completion?: string | number };
+}
+
+function isZeroPrice(price: unknown): boolean {
+  return (typeof price === "number" || (typeof price === "string" && price.trim() !== "")) &&
+    Number(price) === 0;
 }
 
 /**
@@ -77,6 +90,7 @@ export async function POST(request: NextRequest) {
         savedApiKey: savedKey,
       });
 
+  const kiloFreeOnly = !apiKey && new URL(urlCheck.url).hostname === "api.kilo.ai";
   const isAnthropic = isAnthropicBaseUrl(urlCheck.url);
   const modelsEndpoint = urlCheck.url.endsWith("/models") ? urlCheck.url : `${urlCheck.url}/models`;
   const headers: Record<string, string> = { Accept: "application/json" };
@@ -107,8 +121,8 @@ export async function POST(request: NextRequest) {
     }
 
     const payload = (await res.json()) as {
-      data?: Array<{ id?: string; display_name?: string; name?: string }>;
-      models?: Array<{ id?: string; display_name?: string; name?: string }>;
+      data?: ProviderModel[];
+      models?: ProviderModel[];
     };
     const rawItems = Array.isArray(payload.data)
       ? payload.data
@@ -122,6 +136,12 @@ export async function POST(request: NextRequest) {
     for (const item of rawItems) {
       const id = (item.id ?? item.name ?? "").trim();
       if (!id || seen.has(id)) continue;
+      if (
+        kiloFreeOnly && !isKiloFreeModelId(id) &&
+        !(isZeroPrice(item.pricing?.prompt) && isZeroPrice(item.pricing?.completion))
+      ) {
+        continue;
+      }
       seen.add(id);
       const catalogMeta = lookupModelInCatalog(id, fullCatalog.models);
       discovered.push({
@@ -129,19 +149,24 @@ export async function POST(request: NextRequest) {
         name: catalogMeta?.name || item.display_name || item.name || id,
         catalogMeta,
       });
-      if (discovered.length >= 200) break;
+      if (!kiloFreeOnly && discovered.length >= 200) break;
     }
 
-    // Sort modern catalog-verified models first (newest releaseDate first)
+    // Pin Kilo's free router above the usual newest-first catalog ordering.
     discovered.sort((a, b) => {
+      if (kiloFreeOnly) {
+        const routerFirst = Number(b.id === FREE_LLM_PRESET.modelId) - Number(a.id === FREE_LLM_PRESET.modelId);
+        if (routerFirst) return routerFirst;
+      }
       const aDate = a.catalogMeta?.releaseDate ?? "";
       const bDate = b.catalogMeta?.releaseDate ?? "";
       if (aDate !== bDate) return bDate.localeCompare(aDate);
       return a.id.localeCompare(b.id);
     });
 
+    const models = discovered.slice(0, 200);
     return NextResponse.json(
-      { ok: true, count: discovered.length, models: discovered },
+      { ok: true, count: models.length, models },
       { headers: { "Cache-Control": "no-store" } },
     );
   } catch (err) {

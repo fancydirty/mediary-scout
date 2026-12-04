@@ -737,6 +737,7 @@ export async function saveLlmConfigAction(input: {
       normalizeLlmBaseUrl,
       sanitizeLlmApiKey,
     } = await import("@media-track/workflow");
+    const { isKiloFreeModelId } = await import("@media-track/workflow/model-gate-shared");
     const { resolveAndValidateLlmEndpoint, sameLlmOrigin } = await import("../lib/llm-endpoint-guard");
     const {
       getWorkflowRepository,
@@ -761,6 +762,18 @@ export async function saveLlmConfigAction(input: {
     }
 
     const cleanModelId = baseURL ? input.modelId.trim() : "";
+    const apiKey = sanitizeLlmApiKey(input.apiKey);
+    const targetIsFreeOrigin = sameLlmOrigin(baseURL, FREE_LLM_PRESET.baseURL);
+    // On this shared origin an old key may belong to a different provider. Only
+    // a freshly submitted key counts, and not if the request also clears it.
+    const effectiveHasKiloKey = Boolean(apiKey && !input.clearApiKey);
+    if (targetIsFreeOrigin && !effectiveHasKiloKey && !isKiloFreeModelId(cleanModelId)) {
+      return {
+        success: false,
+        message: "Kilo 免费池免 Key 仅支持免费模型（如 kilo-auto/free 或带 :free 的模型），请切换免费模型或改用自定义填入 Kilo API Key。",
+      };
+    }
+
     let verdict: ReturnType<typeof evaluateModelCapability> | null = null;
     if (baseURL && cleanModelId) {
       const catalog = await fetchDistilledModelCatalog({ timeoutMs: 2_500 }).catch(
@@ -791,7 +804,6 @@ export async function saveLlmConfigAction(input: {
     const previousWasFreeOrigin = Boolean(
       previousBaseURL && sameLlmOrigin(previousBaseURL, FREE_LLM_PRESET.baseURL),
     );
-    const targetIsFreeOrigin = Boolean(baseURL && sameLlmOrigin(baseURL, FREE_LLM_PRESET.baseURL));
     const clearedBaseUrl = Boolean(!baseURL && previousBaseURL);
     const originChanged = Boolean(
       clearedBaseUrl ||
@@ -802,7 +814,6 @@ export async function saveLlmConfigAction(input: {
             !sameLlmOrigin(baseURL, previousBaseURL))),
     );
 
-    const apiKey = sanitizeLlmApiKey(input.apiKey);
     const updates: Array<{ key: string; value: string }> = [
       { key: LLM_BASE_URL_SETTING_KEY, value: baseURL },
       { key: LLM_MODEL_ID_SETTING_KEY, value: cleanModelId },
