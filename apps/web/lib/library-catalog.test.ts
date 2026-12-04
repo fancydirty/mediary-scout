@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createEpisodeStates,
+  encodeEmbyMediaSourceId,
   InMemoryWorkflowRepository,
   queueReplaceRequest,
   type MediaTitle,
@@ -101,6 +102,38 @@ describe("getInProgressTitles", () => {
     expect(await hub.getInProgressTitles()).toEqual([]);
     const view = await hub.getTitleHubView(42);
     expect(view?.acquiring).toBe(false);
+  });
+
+  it("keeps copies from other connected drives on the scoped title while enforcing stream eligibility", async () => {
+    const owned = title(42, "Owned");
+    const tracked = season(owned, 1);
+    await saveRun(repo, owned, tracked, { id: "seed_42", kind: "type2_init", status: "succeeded", obtained: true });
+    await repo.upsertConnectedStorage({
+      id: scope.connectedStorageId, accountId: scope.accountId, provider: "pan115", providerUid: "115-42",
+      label: "115 (private)", payload: {}, createdAt: NOW,
+    });
+    await repo.upsertConnectedStorage({
+      id: "cs_quark", accountId: scope.accountId, provider: "quark", providerUid: "quark-42", payload: {}, createdAt: NOW,
+    });
+    await repo.upsertEpisodeCopies([
+      {
+        trackedSeasonId: tracked.id, episodeCode: "S01E01", storageId: scope.connectedStorageId,
+        fileIds: ["primary"], sizeBytes: 10, quality: "1080p", runId: "seed_42", recordedAt: NOW,
+      },
+      {
+        trackedSeasonId: tracked.id, episodeCode: "S01E01", storageId: "cs_quark",
+        fileIds: ["quark"], sizeBytes: 20, quality: "4K", runId: "seed_42", recordedAt: NOW,
+      },
+    ]);
+    const view = await hub.getTitleHubView(42, scope.connectedStorageId, { allowProxyStreams: false });
+    expect(view?.seasons[0]?.episodes[0]).toMatchObject({
+      episodeCode: "S01E01",
+      embyItemId: expect.any(String),
+      driveBadges: [
+        { brandLabel: "115", mediaSourceId: encodeEmbyMediaSourceId(scope.connectedStorageId, "primary"), playable: true },
+        { brandLabel: "夸克", mediaSourceId: encodeEmbyMediaSourceId("cs_quark", "quark"), playable: false },
+      ],
+    });
   });
 
   it("a title still being fetched is 获取中 — also when a replace run of it is queued too", async () => {

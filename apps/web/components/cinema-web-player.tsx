@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
   Container,
@@ -37,6 +37,7 @@ import {
 } from "lucide-react";
 import type ASS from "assjs";
 import type { MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
+import { formatSourceLabel, handleSourceRadioNavigation } from "./media-sheet/playback-target";
 import { Button } from "./ui/button";
 
 const SUB_PREFS_KEY = "mediary.webPlayer.subPrefs.v1";
@@ -72,6 +73,15 @@ export interface CinemaWebPlayerNextEpisode {
   onPlay: () => void;
 }
 
+export interface MediaSourceOption {
+  mediaSourceId: string;
+  storageId: string;
+  label: string;
+  brandLabel: string;
+  quality: string | null;
+  sizeBytes: number | null;
+}
+
 export interface CinemaWebPlayerProps {
   url: string;
   title: string;
@@ -81,6 +91,9 @@ export interface CinemaWebPlayerProps {
   episodeNumber: number;
   startSeconds: number;
   subtitles: MediaSheetSubtitle[];
+  sources?: MediaSourceOption[];
+  activeMediaSourceId?: string | undefined;
+  onSelectSource?: (mediaSourceId: string) => void;
   preferredSubSelection?: { id: string; seq: number } | null | undefined;
   isDemo: boolean;
   desktopMpvReady: boolean;
@@ -171,6 +184,9 @@ export function CinemaWebPlayer({
   episodeNumber,
   startSeconds,
   subtitles,
+  sources,
+  activeMediaSourceId,
+  onSelectSource,
   preferredSubSelection,
   isDemo,
   desktopMpvReady,
@@ -212,6 +228,7 @@ export function CinemaWebPlayer({
   const readyToSyncRef = useRef<boolean>(startSeconds < PLAYBACK_RESUME_MIN_SECONDS);
   const pendingInitialSeekRef = useRef<number | null>(null);
   const pendingRecoverySeekRef = useRef<number | null>(null);
+  const pendingSourceSwitchRef = useRef<{ mediaSourceId: string; wasPlaying: boolean } | null>(null);
   const lastKnownGoodPosRef = useRef<number>(startSeconds);
   const lastSyncAtRef = useRef<number>(Date.now());
   const lastFlushedKeyRef = useRef<string>("");
@@ -247,6 +264,7 @@ export function CinemaWebPlayer({
   subOffsetRef.current = subOffsetSec;
 
   const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [shouldAutoPlay, setShouldAutoPlay] = useState(true);
   const [controlsVisible, setControlsVisible] = useState<boolean>(true);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
   const [resumeBannerSeconds, setResumeBannerSeconds] = useState<number | null>(null);
@@ -304,19 +322,23 @@ export function CinemaWebPlayer({
     }
   }, []);
 
-  // Reset per-source playback state ONLY when `url` or `startSeconds` changes
-  // (NEVER tied to `prefs.disabled` so toggling captions mid-playback never breaks progress sync!)
+  // Reset a new stream before its first media event, but retain position and captions on a source switch.
   const prefsDisabledRef = useRef<boolean>(prefs.disabled);
   prefsDisabledRef.current = prefs.disabled;
   const defaultSubIdRef = useRef<string | null>(defaultSubId);
   defaultSubIdRef.current = defaultSubId;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     clearTransientTimers();
-    readyToSyncRef.current = startSeconds < PLAYBACK_RESUME_MIN_SECONDS;
+    const pendingSwitch = pendingSourceSwitchRef.current;
+    const isSourceSwitch = pendingSwitch !== null && pendingSwitch.mediaSourceId === activeMediaSourceId;
+    readyToSyncRef.current = !isSourceSwitch && startSeconds < PLAYBACK_RESUME_MIN_SECONDS;
     pendingInitialSeekRef.current = null;
-    pendingRecoverySeekRef.current = null;
-    lastKnownGoodPosRef.current = startSeconds;
+    if (!isSourceSwitch) {
+      pendingRecoverySeekRef.current = null;
+      pendingSourceSwitchRef.current = null;
+      lastKnownGoodPosRef.current = startSeconds;
+    }
     lastSyncAtRef.current = Date.now();
     lastFlushedKeyRef.current = "";
     autoRetryCountRef.current = 0;
@@ -326,10 +348,13 @@ export function CinemaWebPlayer({
     setResumeBannerSeconds(null);
     setAutoAdvanceCountdown(null);
 
-    const nextSub = prefsDisabledRef.current ? null : defaultSubIdRef.current;
-    setSelectedSubId(nextSub);
-    setSubOffsetSec(loadSubOffsetForId(nextSub));
-  }, [url, startSeconds, clearTransientTimers]);
+    if (!isSourceSwitch) {
+      const nextSub = prefsDisabledRef.current ? null : defaultSubIdRef.current;
+      setSelectedSubId(nextSub);
+      setSubOffsetSec(loadSubOffsetForId(nextSub));
+      setShouldAutoPlay(true);
+    }
+  }, [url, startSeconds, activeMediaSourceId, clearTransientTimers]);
 
   // Keep selectedSubId valid when `subtitles` list updates asynchronously without overriding explicit user selection
   useEffect(() => {
@@ -354,8 +379,22 @@ export function CinemaWebPlayer({
   const getLiveSeconds = useCallback(() => {
     const v = videoRef.current;
     if (!v || !Number.isFinite(v.currentTime)) return startSeconds;
-    return Math.max(0, Math.floor(v.currentTime));
+    return Math.max(0, v.currentTime);
   }, [startSeconds]);
+
+  const selectPlaybackSource = (mediaSourceId: string) => {
+    if (!onSelectSource || mediaSourceId === (activeMediaSourceId ?? sources?.[0]?.mediaSourceId)) return;
+    const video = videoRef.current;
+    const pending = pendingSourceSwitchRef.current;
+    const livePos = pending ? (pendingRecoverySeekRef.current ?? getLiveSeconds()) : getLiveSeconds();
+    const wasPlaying = pending?.wasPlaying ?? Boolean(video && !video.paused && !video.ended);
+    pendingSourceSwitchRef.current = { mediaSourceId, wasPlaying };
+    pendingRecoverySeekRef.current = livePos;
+    lastKnownGoodPosRef.current = livePos;
+    readyToSyncRef.current = false;
+    setShouldAutoPlay(wasPlaying);
+    onSelectSource(mediaSourceId);
+  };
 
   const emitLocalProgressSync = useCallback(
     (positionSeconds: number, durationSeconds: number, explicitPlayed?: boolean) => {
@@ -848,20 +887,31 @@ export function CinemaWebPlayer({
             ref={videoRef}
             src={srcWithReload}
             playsInline
-            autoPlay
+            autoPlay={shouldAutoPlay}
             className="h-full w-full bg-black object-contain"
             onLoadedMetadata={(e) => {
               const v = e.currentTarget;
               v.playbackRate = playbackRate;
-              const targetSeek = pendingRecoverySeekRef.current ?? startSeconds;
+              const sourceSwitch = pendingSourceSwitchRef.current;
+              if (sourceSwitch && sourceSwitch.mediaSourceId !== activeMediaSourceId) return;
+              const desiredPosition = pendingRecoverySeekRef.current ?? startSeconds;
               const isRecovery = pendingRecoverySeekRef.current !== null;
               pendingRecoverySeekRef.current = null;
+              pendingSourceSwitchRef.current = null;
 
-              const canSeek =
-                targetSeek >= PLAYBACK_RESUME_MIN_SECONDS &&
-                Number.isFinite(v.duration) &&
-                v.duration > 0 &&
-                !shouldResetResumeOnStartup(targetSeek, v.duration);
+              // Source changes are not startup resumes: preserve even early or near-end positions.
+              const targetSeek = sourceSwitch && Number.isFinite(v.duration)
+                ? Math.min(desiredPosition, Math.max(0, v.duration - 0.1))
+                : desiredPosition;
+              const canSeek = sourceSwitch
+                ? targetSeek > 0
+                : targetSeek >= PLAYBACK_RESUME_MIN_SECONDS &&
+                  Number.isFinite(v.duration) && v.duration > 0 &&
+                  !shouldResetResumeOnStartup(targetSeek, v.duration);
+              if (sourceSwitch) {
+                const track = trackRef.current?.track;
+                if (track && useNativeVtt) track.mode = "showing";
+              }
 
               if (canSeek) {
                 pendingInitialSeekRef.current = targetSeek;
@@ -881,7 +931,7 @@ export function CinemaWebPlayer({
                   if (
                     cur &&
                     !cur.seeking &&
-                    (pendingInitialSeekRef.current === null || cur.currentTime >= PLAYBACK_RESUME_MIN_SECONDS)
+                    (pendingInitialSeekRef.current === null || Math.abs(cur.currentTime - targetSeek) < 1)
                   ) {
                     readyToSyncRef.current = true;
                     pendingInitialSeekRef.current = null;
@@ -891,8 +941,10 @@ export function CinemaWebPlayer({
                 pendingInitialSeekRef.current = null;
                 readyToSyncRef.current = true;
               }
+              if (sourceSwitch?.wasPlaying) void v.play().catch(() => undefined);
             }}
             onPlay={() => {
+              if (!pendingSourceSwitchRef.current) setShouldAutoPlay(true);
               setAutoAdvanceCountdown(null);
             }}
             onPlaying={() => {
@@ -1191,7 +1243,7 @@ export function CinemaWebPlayer({
               <TimeSlider.Thumb className="absolute top-1/2 left-[var(--media-slider-fill,0%)] h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow transition-transform before:absolute before:-inset-2.5 before:content-[''] group-hover/slider:scale-125" />
             </TimeSlider.Root>
 
-            <div className="flex items-center justify-between gap-3 text-white">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-white">
               <div className="flex items-center gap-1.5">
                 <PlayButton
                   render={(btnProps, state) => (
@@ -1234,7 +1286,7 @@ export function CinemaWebPlayer({
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="ml-auto flex items-center gap-1.5">
                 {/* Playback speed cycle */}
                 <button
                   type="button"
@@ -1249,6 +1301,52 @@ export function CinemaWebPlayer({
                 >
                   {playbackRate}×
                 </button>
+
+                {sources && sources.length >= 2 && onSelectSource ? (
+                  <Popover.Root>
+                    <Popover.Trigger asChild>
+                      <button
+                        type="button"
+                        aria-label="选择播放片源"
+                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs text-white/85 hover:bg-white/15"
+                      >
+                        片源 <ChevronDown size={12} aria-hidden="true" />
+                      </button>
+                    </Popover.Trigger>
+                    <Popover.Portal container={isFullscreen ? (portalContainer ?? fullscreenShellRef.current ?? undefined) : undefined}>
+                      <Popover.Content
+                        side="top"
+                        align="end"
+                        sideOffset={10}
+                        collisionPadding={12}
+                        onKeyDown={(e) => e.stopPropagation()}
+                        className="pointer-events-auto z-[600] max-h-[var(--radix-popover-content-available-height)] w-[min(280px,calc(100vw-24px))] overflow-y-auto rounded-[14px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-1.5 text-xs text-[var(--m2-ink)] shadow-2xl"
+                      >
+                        <div role="radiogroup" aria-label="选择播放片源" onKeyDown={handleSourceRadioNavigation}>
+                          {sources.map((source, index) => {
+                            const selected = source.mediaSourceId === (activeMediaSourceId ?? sources[0]?.mediaSourceId);
+                            return (
+                              <Popover.Close asChild key={source.mediaSourceId}>
+                                <button
+                                  type="button"
+                                  role="radio"
+                                  aria-checked={selected}
+                                  onClick={() => selectPlaybackSource(source.mediaSourceId)}
+                                  className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-[8px] px-2.5 py-2 text-left hover:bg-[var(--m2-paper-3)] aria-checked:text-[var(--m2-accent-text)]"
+                                >
+                                  <span>{formatSourceLabel(source, sources)}</span>
+                                  <span className="shrink-0 text-[11px]">
+                                    {selected ? "正在播放" : null}{index === 0 ? `${selected ? " · " : ""}默认` : null}
+                                  </span>
+                                </button>
+                              </Popover.Close>
+                            );
+                          })}
+                        </div>
+                      </Popover.Content>
+                    </Popover.Portal>
+                  </Popover.Root>
+                ) : null}
 
                 {/* Unified Subtitle & Offset Popover (Radix — Portaled inside fullscreen <Container>) */}
                 <Popover.Root>

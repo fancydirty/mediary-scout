@@ -12,6 +12,7 @@ interface CinemaOverlayContextValue {
   mediaTarget: MediaSheetTarget | null;
   openMediaSheet: (target: MediaSheetTarget) => void;
   closeMediaSheet: () => void;
+  dismissMediaSheetForNavigation: () => void;
   searchOpen: boolean;
   searchInitialQuery: string;
   openSearch: (initialQuery?: string) => void;
@@ -174,6 +175,12 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const dismissMediaSheetForNavigation = useCallback(() => {
+    // Leave ?open= in this history entry so Back can restore the sheet.
+    setMediaTarget(null);
+    pushedHistoryRef.current = false;
+  }, []);
+
   const openSearch = useCallback(
     (initialQuery = "") => {
       setMediaTarget(null);
@@ -262,6 +269,7 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
         mediaTarget,
         openMediaSheet,
         closeMediaSheet,
+        dismissMediaSheetForNavigation,
         searchOpen,
         searchInitialQuery,
         openSearch,

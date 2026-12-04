@@ -1,7 +1,8 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { Check, Loader2, Play } from "lucide-react";
+import * as Popover from "@radix-ui/react-popover";
+import { Check, ChevronDown, Loader2, Play } from "lucide-react";
 import {
   PLAYBACK_TICKS_PER_SECOND,
   isMeaningfulResumePosition,
@@ -11,16 +12,22 @@ import type { TitleHubSeason } from "../../lib/library-catalog";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { Button } from "../ui/button";
 import {
+  currentShanghaiYear,
   episodeNumFromCode,
   formatMonthDayLabel,
   formatRemainingMinutes,
-  formatShortAirMonthDay,
+  formatSourceLabel,
+  handleSourceRadioNavigation,
+  pickPlaybackSource,
+  playableMediaSources,
   resolveEpisodeRowState,
+  seasonSpansPastOrMultipleYears,
 } from "./playback-target";
 
 export interface EpisodeGuideProps {
   showTitle: string;
-  showYear: number;
+  preferredStorageId?: string | undefined;
+  episodeSourceOverrides?: Readonly<Record<string, string>>;
   seasons: TitleHubSeason[];
   currentSeason: TitleHubSeason;
   acquiring: boolean;
@@ -41,6 +48,8 @@ export interface EpisodeGuideProps {
     seasonNumber: number;
     episodeNumber: number;
     startSeconds: number;
+    mediaSourceId?: string | undefined;
+    rememberSource?: boolean | undefined;
   }) => void;
   onDemoPlay?: () => void;
   onEnablePlayback?: () => void;
@@ -48,7 +57,8 @@ export interface EpisodeGuideProps {
 
 export function EpisodeGuide({
   showTitle,
-  showYear,
+  preferredStorageId,
+  episodeSourceOverrides,
   seasons,
   currentSeason,
   acquiring,
@@ -68,6 +78,8 @@ export function EpisodeGuide({
 }: EpisodeGuideProps) {
   const airedInSeason = Math.min(currentSeason.latestAiredEpisode, currentSeason.totalEpisodes);
   const seasonBusy = busyAction === `season-${currentSeason.seasonNumber}` || acquiring;
+  const currentYear = currentShanghaiYear();
+  const forceFullYear = seasonSpansPastOrMultipleYears(currentSeason.episodes, currentYear);
 
   return (
     <section
@@ -165,10 +177,15 @@ export function EpisodeGuide({
 
             const displayTitle = ep.realTitle ?? `第 ${epNum} 集`;
             const stillUrl = tmdbImageUrl(ep.stillPath, "w342");
-            const airDateLabel = formatMonthDayLabel(ep.airDate, showYear > 0 ? showYear : undefined);
-            const shortAirMonthDay = formatShortAirMonthDay(ep.airDate);
+            const airDateLabel = formatMonthDayLabel(ep.airDate, { currentYear, forceFullYear });
+            const badges = ep.driveBadges ?? [];
+            const playableBadges = playableMediaSources(badges);
+            const selectedSource = pickPlaybackSource(
+              playableBadges, preferredStorageId, episodeSourceOverrides?.[`${currentSeason.seasonNumber}:${epNum}`],
+            );
+            const inlineSource = selectedSource ?? badges[0];
 
-            const triggerPlay = () => {
+            const triggerPlay = (mediaSourceId = selectedSource?.mediaSourceId, rememberSource = false) => {
               if (!playable || !ep.embyItemId || !token) return;
               onPlayEpisode({
                 embyItemId: ep.embyItemId,
@@ -177,6 +194,8 @@ export function EpisodeGuide({
                 seasonNumber: currentSeason.seasonNumber,
                 episodeNumber: epNum,
                 startSeconds: epCanResume ? epPosSec : 0,
+                mediaSourceId,
+                rememberSource,
               });
             };
 
@@ -190,6 +209,57 @@ export function EpisodeGuide({
                   {airDateLabel}
                 </time>,
               );
+            }
+            if (playable && selectedSource && playableBadges.length >= 2) {
+              metaSegments.push(
+                <Popover.Root key="sources">
+                  <Popover.Trigger asChild>
+                    <button
+                      type="button"
+                      aria-label={`选择第 ${epNum} 集片源：${formatSourceLabel(selectedSource, badges)}`}
+                      className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-full bg-[var(--m2-paper-3)] px-2 py-0.5 text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)]"
+                    >
+                      <span>{formatSourceLabel(selectedSource, badges)}</span>
+                      <ChevronDown size={12} aria-hidden="true" />
+                      <span aria-hidden="true">+{playableBadges.length - 1}</span>
+                    </button>
+                  </Popover.Trigger>
+                  <Popover.Portal>
+                    <Popover.Content
+                      sideOffset={6}
+                      collisionPadding={12}
+                      className="z-[580] max-h-[var(--radix-popover-content-available-height)] w-[min(280px,calc(100vw-24px))] overflow-y-auto rounded-[14px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-1.5 text-xs text-[var(--m2-ink)] shadow-[var(--m2-shadow-overlay)]"
+                    >
+                      <div role="radiogroup" aria-label="选择播放片源" onKeyDown={handleSourceRadioNavigation}>
+                        {badges.map((badge, idx) => {
+                          const checked = Boolean(badge.mediaSourceId && badge.mediaSourceId === selectedSource.mediaSourceId);
+                          const available = Boolean(badge.playable && badge.mediaSourceId);
+                          return (
+                            <Popover.Close asChild key={badge.mediaSourceId ?? `${badge.storageId}:${idx}`}>
+                              <button
+                                type="button"
+                                role="radio"
+                                aria-checked={checked}
+                                disabled={!available}
+                                onClick={() => triggerPlay(badge.mediaSourceId, true)}
+                                className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-[8px] px-2.5 py-2 text-left hover:bg-[var(--m2-paper-3)] aria-checked:text-[var(--m2-accent-text)] disabled:cursor-default disabled:opacity-50"
+                              >
+                                <span>{formatSourceLabel(badge, badges)}</span>
+                                <span className="shrink-0 text-[11px]">
+                                  {!available ? "不可播放" : checked ? "已选" : null}
+                                  {badge.mediaSourceId === playableBadges[0]?.mediaSourceId ? `${checked ? " · " : ""}默认` : null}
+                                </span>
+                              </button>
+                            </Popover.Close>
+                          );
+                        })}
+                      </div>
+                    </Popover.Content>
+                  </Popover.Portal>
+                </Popover.Root>,
+              );
+            } else if (inlineSource) {
+              metaSegments.push(<span key="source">{formatSourceLabel(inlineSource, badges)}</span>);
             }
             if (isWatched) {
               metaSegments.push(
@@ -234,13 +304,13 @@ export function EpisodeGuide({
             } else if (rowState === "missing_aired") {
               metaSegments.push(
                 <span key="missing-aired" className="font-medium text-[var(--m2-warn)]">
-                  已播缺集
+                  {currentSeason.tracked ? "已播缺集" : "已播出"}
                 </span>,
               );
             } else if (rowState === "unaired") {
               metaSegments.push(
                 <span key="unaired" className="text-[var(--m2-ink-3)]">
-                  {shortAirMonthDay ? `未播出 · ${shortAirMonthDay}播出` : "未播出"}
+                  未播出
                 </span>,
               );
             }
@@ -305,7 +375,7 @@ export function EpisodeGuide({
                 {playable ? (
                   <button
                     type="button"
-                    onClick={triggerPlay}
+                    onClick={() => triggerPlay()}
                     aria-label={`播放 ${paddedNum} ${displayTitle}`}
                     className="m2-still-card group relative aspect-video w-[112px] shrink-0 cursor-pointer overflow-hidden rounded-[8px] border-0 bg-[var(--m2-paper-2)] p-0 text-left sm:w-[136px]"
                   >
@@ -350,7 +420,7 @@ export function EpisodeGuide({
                     <Button
                       variant={isWatching ? "primary" : isWatched ? "ghost" : "secondary"}
                       size="sm"
-                      onClick={triggerPlay}
+                      onClick={() => triggerPlay()}
                     >
                       {isWatching ? (
                         <>
@@ -378,11 +448,11 @@ export function EpisodeGuide({
                       disabled={seasonBusy}
                       onClick={() => onAcquireSeason(currentSeason.seasonNumber)}
                     >
-                      立即补齐
+                      {currentSeason.tracked ? "立即补齐" : "获取本季"}
                     </Button>
                   ) : rowState === "unaired" ? (
                     <span className="m2-tabular px-2 text-xs text-[var(--m2-ink-3)]">
-                      {shortAirMonthDay ?? "待播"}
+                      {airDateLabel ? <time dateTime={ep.airDate ?? undefined}>{airDateLabel}</time> : "待播"}
                     </span>
                   ) : isDemo ? (
                     <Button variant="ghost" size="sm" onClick={onDemoPlay}>

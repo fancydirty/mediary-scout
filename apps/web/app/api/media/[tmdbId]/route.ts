@@ -7,16 +7,13 @@ import {
   buildEmbyItemId,
   encodeDriveSubtitleId,
   ensureVirtualEmbyToken,
-  isDirectRedirectProvider,
   isMeaningfulResumePosition,
   isVirtualEmbyEnabled,
   countUnindexedVirtualEmbySeasons,
   parseSubtitleMetadata,
   normalizeSubtitleScopeKey,
   parseSubtitleDefaultsMap,
-  sortDrivesByOrder,
   subtitleDefaultsSettingKey,
-  type EpisodeCopy,
   type LocalSubtitle,
   type MediaType,
   type TmdbEnrichmentRecord,
@@ -25,8 +22,11 @@ import {
 } from "@media-track/workflow";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
+  createDetailSourceInventory,
   getDetailView,
+  loadDetailEpisodeCopies,
   type DetailView,
+  type EpisodeDriveBadge,
   type SheetEpisodeDisplayState,
   type TitleHubEpisode,
 } from "../../../../lib/library-catalog";
@@ -190,14 +190,13 @@ export async function GET(
         )
       : {};
 
-  let episodeCopies: EpisodeCopy[] = [];
-  const selectedCopyByCode = new Map<string, EpisodeCopy>();
+  let sourceInventory: ReturnType<typeof createDetailSourceInventory> | undefined;
   if (hasAuthenticatedAccount && accountId && (repo.listEpisodeCopiesForSeasons || repo.listEpisodeCopies)) {
     const [trackedStates, storages, driveOrderRaw] = await Promise.all([
       typeof repo.listTrackedSeasonStates === "function"
         ? repo.listTrackedSeasonStates({
             accountId,
-            connectedStorageId: workspace.connectedStorageId ?? null,
+            connectedStorageId: null,
           })
         : Promise.resolve([]),
       typeof repo.listConnectedStorages === "function"
@@ -210,8 +209,7 @@ export async function GET(
 
     const seasonIdSet = new Set<string>();
     for (const st of trackedStates) {
-      if (st.title.tmdbId !== tmdbId) continue;
-      if (view.kind === "movie" ? st.title.type !== "movie" : st.title.type === "movie") continue;
+      if (st.title.tmdbId !== tmdbId || st.title.type !== mediaType) continue;
       seasonIdSet.add(st.season.id);
     }
     if (view.kind === "tv") {
@@ -219,69 +217,23 @@ export async function GET(
         if (s.trackedSeasonId) seasonIdSet.add(s.trackedSeasonId);
       }
     }
-    const seasonIds = [...seasonIdSet];
-    if (seasonIds.length > 0) {
-      episodeCopies = repo.listEpisodeCopiesForSeasons
-        ? await repo.listEpisodeCopiesForSeasons(seasonIds)
-        : (await Promise.all(seasonIds.map((id) => repo.listEpisodeCopies!(id)))).flat();
-    }
-
-    let driveOrder: string[] = [];
-    if (driveOrderRaw) {
-      try {
-        const parsed: unknown = JSON.parse(driveOrderRaw);
-        if (Array.isArray(parsed)) {
-          driveOrder = parsed.filter((v): v is string => typeof v === "string");
-        }
-      } catch {
-        driveOrder = [];
-      }
-    }
-    const eligibleStorages = storages.filter(
-      (s) =>
-        (!workspace.connectedStorageId || s.id === workspace.connectedStorageId) &&
-        (allowProxyStreams || isDirectRedirectProvider(s.provider)),
-    );
-    const orderedStorages = sortDrivesByOrder(eligibleStorages, driveOrder);
-    const driveRank = new Map<string, number>();
-    orderedStorages.forEach((s, idx) => driveRank.set(s.id, idx));
-    const storagesById = new Map(orderedStorages.map((s) => [s.id, s]));
-    const hasCustomOrder = driveOrder.length > 0;
-
-    const isBetterCopy = (candidate: EpisodeCopy, incumbent: EpisodeCopy): boolean => {
-      const storageA = storagesById.get(candidate.storageId);
-      const storageB = storagesById.get(incumbent.storageId);
-      const activeA = storageA?.status === "active" ? 0 : 1;
-      const activeB = storageB?.status === "active" ? 0 : 1;
-      if (activeA !== activeB) return activeA < activeB;
-      if (hasCustomOrder) {
-        const rankA = driveRank.get(candidate.storageId) ?? 9999;
-        const rankB = driveRank.get(incumbent.storageId) ?? 9999;
-        if (rankA !== rankB) return rankA < rankB;
-      } else {
-        const redirA = storageA && isDirectRedirectProvider(storageA.provider) ? 0 : 1;
-        const redirB = storageB && isDirectRedirectProvider(storageB.provider) ? 0 : 1;
-        if (redirA !== redirB) return redirA < redirB;
-        const rankA = driveRank.get(candidate.storageId) ?? 9999;
-        const rankB = driveRank.get(incumbent.storageId) ?? 9999;
-        if (rankA !== rankB) return rankA < rankB;
-      }
-      const sizeA = candidate.sizeBytes ?? 0;
-      const sizeB = incumbent.sizeBytes ?? 0;
-      if (sizeA !== sizeB) return sizeA > sizeB;
-      return candidate.recordedAt.localeCompare(incumbent.recordedAt) > 0;
-    };
-
-    for (const copy of episodeCopies) {
-      if (copy.fileStatus === "missing_on_drive" || copy.fileIds.length === 0 || !copy.fileIds[0]) continue;
-      if (!storagesById.has(copy.storageId)) continue;
-      const key = view.kind === "movie" ? "MOVIE" : copy.episodeCode;
-      const previous = selectedCopyByCode.get(key);
-      if (!previous || isBetterCopy(copy, previous)) {
-        selectedCopyByCode.set(key, copy);
-      }
-    }
+    sourceInventory = createDetailSourceInventory({
+      copies: await loadDetailEpisodeCopies(repo, [...seasonIdSet]),
+      storages,
+      driveOrderRaw,
+      activeStorageId: workspace.connectedStorageId ?? null,
+      allowProxyStreams,
+      isMovie: view.kind === "movie",
+    });
   }
+
+  const getDriveBadges = (code: string, fallback?: EpisodeDriveBadge[]) => {
+    if (!sourceInventory?.sourcesByCode.has(code.toUpperCase())) return fallback;
+    return sourceInventory.badgesFor(code, fallback?.map((badge) => ({
+      ...badge,
+      fileIds: badge.fileId ? [badge.fileId] : [],
+    })));
+  };
 
   const driveSubtitles: Array<{
     id: string;
@@ -319,50 +271,47 @@ export async function GET(
       }
     }
   }
-  for (const [code, copy] of selectedCopyByCode) {
-    const itemId = itemIdForCode.get(code);
-    if (!itemId) continue;
+  const seenDriveSubtitleIds = new Set<string>();
+  for (const [code, itemId] of itemIdForCode) {
     const seasonNumber = view.kind === "movie" ? 0 : Number(/^S(\d+)E/.exec(code)?.[1] ?? 0);
-    const rankedCopySubs = (copy.subtitleFiles ?? [])
-      .map((subtitle, order) => ({
-        subtitle,
-        order,
-        meta: parseSubtitleMetadata(subtitle.name),
-        ext: subtitle.name.split(".").pop()?.toLowerCase(),
-      }))
-      .filter(
-        (
-          entry,
-        ): entry is typeof entry & { ext: LocalSubtitle["ext"] } =>
-          entry.ext === "srt" ||
-          entry.ext === "ass" ||
-          entry.ext === "ssa" ||
-          entry.ext === "vtt" ||
-          entry.ext === "sup",
-      )
-      .sort((a, b) => (a.meta.rank !== b.meta.rank ? a.meta.rank - b.meta.rank : a.order - b.order));
+    for (const { copy, badge } of sourceInventory?.sourcesByCode.get(code.toUpperCase()) ?? []) {
+      if (!badge.playable || !badge.fileId) continue;
+      const rankedCopySubs = (copy.subtitleFiles ?? [])
+        .map((subtitle) => ({
+          subtitle,
+          meta: parseSubtitleMetadata(subtitle.name),
+          ext: subtitle.name.split(".").pop()?.toLowerCase(),
+        }))
+        .filter(
+          (entry): entry is typeof entry & { ext: LocalSubtitle["ext"] } =>
+            entry.ext === "srt" || entry.ext === "ass" || entry.ext === "ssa" || entry.ext === "vtt" || entry.ext === "sup",
+        )
+        .sort((a, b) => a.meta.rank - b.meta.rank);
 
-    for (const { subtitle, meta, ext } of rankedCopySubs) {
-      const id = encodeDriveSubtitleId({
-        v: 1,
-        i: itemId,
-        s: copy.storageId,
-        m: copy.fileIds[0]!,
-        f: subtitle.fileId,
-      });
-      driveSubtitles.push({
-        id,
-        tmdbId,
-        mediaType,
-        seasonNumber,
-        episodeCode: view.kind === "movie" ? "MOVIE" : code,
-        fileName: subtitle.name,
-        ext,
-        language: meta.language,
-        title: meta.title,
-        isForced: meta.isForced,
-        isHearingImpaired: meta.isHearingImpaired,
-      });
+      for (const { subtitle, meta, ext } of rankedCopySubs) {
+        const id = encodeDriveSubtitleId({
+          v: 1,
+          i: itemId,
+          s: copy.storageId,
+          m: badge.fileId,
+          f: subtitle.fileId,
+        });
+        if (seenDriveSubtitleIds.has(id)) continue;
+        seenDriveSubtitleIds.add(id);
+        driveSubtitles.push({
+          id,
+          tmdbId,
+          mediaType,
+          seasonNumber,
+          episodeCode: view.kind === "movie" ? "MOVIE" : code,
+          fileName: subtitle.name,
+          ext,
+          language: meta.language,
+          title: meta.title,
+          isForced: meta.isForced,
+          isHearingImpaired: meta.isHearingImpaired,
+        });
+      }
     }
   }
   const formattedSubtitles = formatSheetSubtitles(
@@ -445,14 +394,18 @@ export async function GET(
   }
 
   const titleEnrichment = enrichmentRecords.find((record) => record.seasonNumber === 0 && record.titleData)?.titleData;
+  const enrichmentBySeason = new Map(enrichmentRecords.flatMap((record) =>
+    record.seasonData ? [[record.seasonNumber, record.seasonData] as const] : [],
+  ));
   const genres = titleEnrichment?.genres ?? [];
   const runtimeMinutes = titleEnrichment?.runtimeMinutes ?? null;
-  const todayUtc = new Date().toISOString().slice(0, 10);
+  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai", dateStyle: "short" }).format();
 
   const enrichedView: DetailView =
     view.kind === "movie"
       ? {
           ...view,
+          driveBadges: getDriveBadges("MOVIE", view.driveBadges) ?? [],
           overview: view.overview || titleEnrichment?.overview || "",
           genres,
           runtimeMinutes,
@@ -463,9 +416,7 @@ export async function GET(
           genres,
           runtimeMinutes,
           seasons: view.seasons.map((season) => {
-            const seasonData = enrichmentRecords.find(
-              (record) => record.seasonNumber === season.seasonNumber && record.seasonData,
-            )?.seasonData;
+            const seasonData = enrichmentBySeason.get(season.seasonNumber);
             const tmdbEpByNum = new Map<number, TmdbEpisodeEnrichment>();
             for (const item of seasonData?.episodes ?? []) {
               tmdbEpByNum.set(item.episodeNumber, item);
@@ -476,13 +427,9 @@ export async function GET(
                 .sort((a, b) => a.episodeNumber - b.episodeNumber)
                 .map((tmdbEp) => {
                   const code = `S${String(season.seasonNumber).padStart(2, "0")}E${String(tmdbEp.episodeNumber).padStart(2, "0")}`;
-                  const airedByDate = Boolean(
-                    tmdbEp.airDate && /^\d{4}-\d{2}-\d{2}$/.test(tmdbEp.airDate) && tmdbEp.airDate <= todayUtc,
-                  );
-                  const isAired =
-                    season.latestAiredEpisode > 0
-                      ? tmdbEp.episodeNumber <= season.latestAiredEpisode
-                      : airedByDate;
+                  const isAired = tmdbEp.airDate && /^\d{4}-\d{2}-\d{2}$/.test(tmdbEp.airDate)
+                    ? tmdbEp.airDate <= today
+                    : tmdbEp.episodeNumber <= season.latestAiredEpisode;
                   return {
                     episodeCode: code,
                     title: tmdbEp.name,
@@ -530,7 +477,7 @@ export async function GET(
                   (ep.airStatus === "unaired" ||
                     ep.displayState === "unaired" ||
                     (ep.airStatus !== "aired" &&
-                      Boolean(airDate && /^\d{4}-\d{2}-\d{2}$/.test(airDate) && airDate > todayUtc)));
+                      Boolean(airDate && /^\d{4}-\d{2}-\d{2}$/.test(airDate) && airDate > today)));
                 const sheetState: SheetEpisodeDisplayState = ep.allMissingOnDrive
                   ? "missing_on_drive"
                   : ep.obtained && !hasPlayToken && repairable
@@ -542,8 +489,10 @@ export async function GET(
                         : isUnaired
                           ? "unaired"
                           : "missing_aired";
+                const driveBadges = getDriveBadges(ep.episodeCode, ep.driveBadges);
                 return {
                   ...ep,
+                  ...(driveBadges ? { driveBadges } : {}),
                   realTitle,
                   airDate,
                   stillPath,

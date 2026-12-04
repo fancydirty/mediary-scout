@@ -1,8 +1,9 @@
-import { createElement, type ReactNode } from "react";
+import { createElement, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { PLAYBACK_TICKS_PER_SECOND } from "@media-track/workflow/playback-thresholds";
 import type { MediaSheetResponse } from "../../app/api/media/[tmdbId]/route";
+import { requestSeriesAction } from "../../app/actions";
 import type { TitleHubEpisode, TitleHubSeason, TitleHubView } from "../../lib/library-catalog";
 
 let mockMediaTarget: { tmdbId: number; mediaType?: "movie" | "tv" | "anime"; autoPlay?: boolean } | null = {
@@ -10,12 +11,34 @@ let mockMediaTarget: { tmdbId: number; mediaType?: "movie" | "tv" | "anime"; aut
   mediaType: "anime",
 };
 const capturedDialogSizes: Array<string | undefined> = [];
+const capturedActions = new Map<string, () => void>();
+const dismissForNavigation = vi.fn();
+const closeMediaSheet = vi.fn();
+const routerPush = vi.fn();
+
+vi.mock("../ui/button", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../ui/button")>();
+  return {
+    ...actual,
+    Button: (props: React.ComponentProps<typeof actual.Button>) => {
+      if (props.onClick) {
+        const handleClick = props.onClick;
+        const text = isValidElement<{ children: ReactNode }>(props.children) ? props.children.props.children : props.children;
+        if (typeof text === "string") {
+          capturedActions.set(text, () => handleClick({} as React.MouseEvent<HTMLButtonElement>));
+        }
+      }
+      return createElement(actual.Button, props);
+    },
+  };
+});
 
 vi.mock("../cinema-overlay-context", () => ({
   useCinemaOverlay: () => ({
     mediaTarget: mockMediaTarget,
     openMediaSheet: vi.fn(),
-    closeMediaSheet: vi.fn(),
+    closeMediaSheet,
+    dismissMediaSheetForNavigation: dismissForNavigation,
     searchOpen: false,
     searchInitialQuery: "",
     openSearch: vi.fn(),
@@ -26,7 +49,7 @@ vi.mock("../cinema-overlay-context", () => ({
 }));
 
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
+  useRouter: () => ({ push: routerPush, refresh: vi.fn() }),
 }));
 
 vi.mock("../../app/actions", () => ({
@@ -57,6 +80,10 @@ vi.mock("../ui/dialog", () => ({
 import { MediaDetailSheet } from "../media-detail-sheet";
 import { EpisodeGuide } from "./episode-guide";
 import {
+  currentShanghaiYear,
+  formatMonthDayLabel,
+  pickPlaybackSource,
+  playableMediaSources,
   resolveNextConsecutivePlayableEpisode,
   resolvePrimaryPlaybackTarget,
 } from "./playback-target";
@@ -311,8 +338,9 @@ describe("resolvePrimaryPlaybackTarget & resolveNextConsecutivePlayableEpisode (
   });
 });
 
-describe("EpisodeGuide 6-state rendering & zero storage noise", () => {
-  it("renders all 6 episode display states accurately with real TMDB stills, titles, air dates, and ZERO storage names", () => {
+describe("EpisodeGuide dates, states and sources", () => {
+  it("renders all 6 episode states, current-year air dates, and compact source labels without account suffixes", () => {
+    const currentYear = currentShanghaiYear();
     const noisyDrive = [
       {
         storageId: "cs_115",
@@ -320,6 +348,8 @@ describe("EpisodeGuide 6-state rendering & zero storage noise", () => {
         label: "115隔离测试 (mediary-scout-test)",
         sizeBytes: 1_500_000_000,
         quality: "4K",
+        mediaSourceId: "ms_115",
+        playable: true,
       },
     ];
     const season: TitleHubSeason = {
@@ -335,7 +365,7 @@ describe("EpisodeGuide 6-state rendering & zero storage noise", () => {
         {
           episodeCode: "S01E01",
           title: "S01E01",
-          airDate: "2026-10-05",
+          airDate: `${currentYear}-10-05`,
           airStatus: "aired",
           obtained: true,
           metadataStatus: "confirmed",
@@ -352,7 +382,7 @@ describe("EpisodeGuide 6-state rendering & zero storage noise", () => {
         {
           episodeCode: "S01E02",
           title: "第2集",
-          airDate: "2026-10-12",
+          airDate: `${currentYear}-10-12`,
           airStatus: "aired",
           obtained: true,
           metadataStatus: "confirmed",
@@ -368,7 +398,7 @@ describe("EpisodeGuide 6-state rendering & zero storage noise", () => {
         {
           episodeCode: "S01E03",
           title: "S01E03",
-          airDate: "2026-10-19",
+          airDate: `${currentYear}-10-19`,
           airStatus: "aired",
           obtained: true,
           metadataStatus: "confirmed",
@@ -385,7 +415,7 @@ describe("EpisodeGuide 6-state rendering & zero storage noise", () => {
         {
           episodeCode: "S01E04",
           title: "S01E04",
-          airDate: "2026-10-26",
+          airDate: `${currentYear}-10-26`,
           airStatus: "aired",
           obtained: false,
           metadataStatus: "confirmed",
@@ -400,13 +430,16 @@ describe("EpisodeGuide 6-state rendering & zero storage noise", () => {
         {
           episodeCode: "S01E05",
           title: "S01E05",
-          airDate: "2026-12-10",
+          airDate: `${currentYear}-12-10`,
           airStatus: "unaired",
           obtained: true,
           metadataStatus: "provider_ahead",
           verifiedFileCount: 1,
           displayState: "provider_ahead",
-          driveBadges: noisyDrive,
+          driveBadges: [...noisyDrive, {
+            storageId: "cs_quark", brandLabel: "夸克", label: "夸克 (private)",
+            sizeBytes: 620 * 1024 * 1024, quality: null, mediaSourceId: "ms_quark", playable: true,
+          }],
           embyItemId: "ep_5",
           realTitle: "超前终章序幕",
           stillPath: "/still05.jpg",
@@ -417,7 +450,7 @@ describe("EpisodeGuide 6-state rendering & zero storage noise", () => {
         {
           episodeCode: "S01E06",
           title: "Episode 6",
-          airDate: "2026-12-17",
+          airDate: `${currentYear}-12-17`,
           airStatus: "unaired",
           obtained: false,
           metadataStatus: "confirmed",
@@ -435,7 +468,7 @@ describe("EpisodeGuide 6-state rendering & zero storage noise", () => {
     const html = renderToStaticMarkup(
       createElement(EpisodeGuide, {
         showTitle: "黑暗召唤师在地下恋爱中",
-        showYear: 2026,
+        preferredStorageId: "cs_quark",
         seasons: [season],
         currentSeason: season,
         acquiring: false,
@@ -475,7 +508,7 @@ describe("EpisodeGuide 6-state rendering & zero storage noise", () => {
     expect(html).toContain("地下迷宫的邂逅");
     expect(html).toContain("第一集真实分集剧情简介。");
     expect(html).toContain("24 分钟");
-    expect(html).toContain('dateTime="2026-10-05"');
+    expect(html).toContain(`dateTime="${currentYear}-10-05"`);
     expect(html).toContain("10月5日");
     expect(html).toContain("还剩 14 分钟");
     expect(html).toContain("继续播放");
@@ -491,18 +524,76 @@ describe("EpisodeGuide 6-state rendering & zero storage noise", () => {
     expect(html).toContain("盘内文件已移除");
     expect(html).toContain("已播缺集");
     expect(html).toContain("超前入库");
-    expect(html).toContain("未播出 · 12月17日播出");
+    expect(html).toContain(">未播出<");
+    expect(html).toContain(">12月17日<");
     expect(html).toContain("立即补齐");
 
-    // ZERO storage name clutter & ZERO static green "已入库" row text
+    // Quiet single source; the multi-source pill uses the preferred drive.
+    expect(html).toContain(">115 · 4K · 1.40 GB<");
+    expect(html).toContain('aria-label="选择第 5 集片源：夸克 · 620 MB"');
+    expect(html).not.toContain("夸克 (private)");
     expect(html).not.toContain("115隔离测试");
     expect(html).not.toContain("mediary-scout-test");
     expect(html).not.toContain("补建播放索引");
   });
 });
 
-describe("MediaDetailSheet ~1080px theater layout & zero indexing chore buttons", () => {
-  it("uses DialogContent size='theater', shows preparing E01 CTA instead of skipping to E06, exposes missing-aired pill & quiet source popover, collapses subtitles, and removes all '补建播放索引' & '所属网盘' noise", () => {
+describe("Season date consistency", () => {
+  const renderDates = (airDates: string[]) => {
+    const fixture = makeDarkSummonerFixture();
+    const original = (fixture.view as TitleHubView).seasons[0]!;
+    const season: TitleHubSeason = {
+      ...original,
+      tracked: false,
+      episodes: airDates.map((airDate, index) => ({
+        ...original.episodes[index]!, airDate, obtained: false, driveBadges: [],
+        sheetState: "missing_aired", displayState: "missing_aired", airStatus: "aired",
+      })),
+    };
+    return renderToStaticMarkup(createElement(EpisodeGuide, {
+      showTitle: "机动战士高达00", seasons: [season], currentSeason: season,
+      acquiring: false, busyAction: null, playbackTokens: {}, progressByEpisode: {}, isDemo: false,
+      virtualEmbyEnabled: false, playbackIndexRepairable: false, isIndexingPlayback: false,
+      onSelectSeason: vi.fn(), onAcquireSeason: vi.fn(), onPlayEpisode: vi.fn(),
+    }));
+  };
+
+  it("uses a full Chinese date throughout Gundam 00's 2007–08 season and shows the preview CTA", () => {
+    const html = renderDates(["2007-10-06", "2008-02-16"]);
+    expect(html).toContain(">2007年10月6日<");
+    expect(html).toContain(">2008年2月16日<");
+    expect(html).not.toContain(">2008-02-16<");
+    expect(html).toContain("获取本季");
+    expect(html).not.toContain("立即补齐");
+  });
+
+  it("uses Shanghai's year boundary and only omits the year if all valid dates are current", () => {
+    const year = currentShanghaiYear();
+    expect(currentShanghaiYear(new Date("2025-12-31T16:00:00Z"))).toBe(2026);
+    expect(formatMonthDayLabel("2007-10-06", 2007)).toBe("10月6日");
+    const html = renderDates([`${year}-10-05`, `${year - 1}-01-08`]);
+    expect(html).toContain(`>${year}年10月5日<`);
+    expect(html).toContain(`>${year - 1}年1月8日<`);
+    expect(renderDates([`${year}-10-05`, "2007-02-30"])).toContain(">10月5日<");
+  });
+});
+
+describe("Playback source preference", () => {
+  it("prefers an exact copy on the chosen drive and falls back to a ranked, playable source", () => {
+    const sources = playableMediaSources([
+      { storageId: "115", label: "115", sizeBytes: null, quality: null, mediaSourceId: "ms_1", playable: true },
+      { storageId: "123", label: "123", sizeBytes: null, quality: null, mediaSourceId: "ms_2", playable: true },
+      { storageId: "123", label: "123", sizeBytes: null, quality: null, mediaSourceId: "ms_3", playable: true },
+      { storageId: "123", label: "123", sizeBytes: null, quality: null, mediaSourceId: "ms_4", playable: false },
+    ]);
+    expect(pickPlaybackSource(sources, "123", "ms_3")?.mediaSourceId).toBe("ms_3");
+    expect(pickPlaybackSource(sources, "123", "ms_4")?.mediaSourceId).toBe("ms_2");
+    expect(pickPlaybackSource(sources, "missing")?.mediaSourceId).toBe("ms_1");
+  });
+});
+
+describe("MediaDetailSheet theater layout & acquisition", () => {
+  it("uses the theater layout, keeps the first unindexed episode as the play target, and offers the cue handoff", () => {
     capturedDialogSizes.length = 0;
     mockMediaTarget = { tmdbId: 99001, mediaType: "anime" };
     const fixture = makeDarkSummonerFixture();
@@ -527,11 +618,13 @@ describe("MediaDetailSheet ~1080px theater layout & zero indexing chore buttons"
     expect(html).not.toContain("115隔离测试");
     expect(html).not.toContain("mediary-scout-test");
 
-    // Single crisp cinema metadata line + explicit missing-aired amber pill + quiet 片源详情 button
+    // Cinema metadata, missing-aired count and handoff, without the old details popover.
     expect(html).toContain("动画 · 奇幻 / 喜剧");
     expect(html).toContain("追更中（已入库 9 / 已播 10 / 共 12 集）");
     expect(html).toContain("缺 1 集待补");
-    expect(html).toContain("片源详情");
+    expect(html).toContain("@ 交给影伴");
+    expect(html).toContain("m2-theater-scroll");
+    expect(html).not.toContain("片源详情");
 
     // External subtitles collapsed by default into a clean summary bar
     expect(html).toContain("外挂字幕");
@@ -539,5 +632,65 @@ describe("MediaDetailSheet ~1080px theater layout & zero indexing chore buttons"
     expect(html).toContain("展开管理");
     expect(html).toContain('aria-expanded="false"');
     expect(html).not.toContain("上传本地字幕");
+  });
+
+  it("shows a movie's ranked sources and passes a structured cue handoff without closing history", () => {
+    const fixture = makeDarkSummonerFixture();
+    mockMediaTarget = { tmdbId: 157336, mediaType: "movie" };
+    capturedActions.clear();
+    dismissForNavigation.mockClear();
+    closeMediaSheet.mockClear();
+    routerPush.mockClear();
+    const html = renderToStaticMarkup(createElement(MediaDetailSheet, {
+      storageId: "cs_115",
+      initialPayload: {
+        ...fixture,
+        view: {
+          kind: "movie", tmdbId: 157336, title: "星际穿越", originalTitle: "Interstellar", year: 2014,
+          overview: "", posterPath: null, backdropPath: null, releaseDate: null,
+          state: "acquired", acquiring: false, obtained: true,
+          driveBadges: [
+            { storageId: "cs_115", brandLabel: "115", label: "115 (private)", sizeBytes: 20 * 1024 ** 3, quality: "4K", mediaSourceId: "ms_115", playable: true },
+            { storageId: "cs_gy", brandLabel: "光鸭", label: "光鸭 (private)", sizeBytes: 10 * 1024 ** 3, quality: "4K", mediaSourceId: "ms_gy", playable: true },
+          ],
+        },
+      },
+    }));
+    expect(html).toContain('role="radiogroup" aria-label="选择播放片源"');
+    expect(html).toContain('checked="" value="ms_115"');
+    expect(html).toContain("光鸭 · 4K · 10.0 GB");
+    expect(html).not.toContain("(private)");
+    capturedActions.get("@ 交给影伴")?.();
+    expect(closeMediaSheet).not.toHaveBeenCalled();
+    expect(dismissForNavigation).toHaveBeenCalledBefore(routerPush);
+    expect(routerPush).toHaveBeenCalledWith(`/cue?${new URLSearchParams({ media: "157336:movie", title: "星际穿越", year: "2014", w: "cs_115" })}`);
+  });
+
+  it("sends a season-qualified _s1 candidate ID for one-click series acquisition", async () => {
+    const fixture = makeDarkSummonerFixture();
+    const view = fixture.view as TitleHubView;
+    mockMediaTarget = { tmdbId: view.tmdbId, mediaType: "anime" };
+    capturedActions.clear();
+    vi.mocked(requestSeriesAction).mockResolvedValueOnce({ status: "requested", message: "queued" });
+    const fetchStub = vi.fn().mockResolvedValue({ ok: false });
+    vi.stubGlobal("fetch", fetchStub);
+    try {
+      renderToStaticMarkup(createElement(MediaDetailSheet, {
+        initialPayload: {
+          ...fixture, view: {
+            ...view, aggregate: "untracked",
+            seasons: [{ ...view.seasons[0]!, tracked: false, episodes: [] }],
+          },
+        },
+      }));
+      const acquireTitleClick = capturedActions.get("一键获取");
+      expect(acquireTitleClick).toBeTypeOf("function");
+      acquireTitleClick?.();
+      await Promise.resolve();
+      expect(requestSeriesAction).toHaveBeenCalledWith({ candidateId: "tmdb_tv_99001_s1", storageId: undefined });
+      expect(fetchStub).toHaveBeenCalledWith("/api/media/99001?t=anime", expect.objectContaining({ cache: "no-store" }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

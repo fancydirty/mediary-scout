@@ -1,6 +1,8 @@
 import {
+  DRIVE_ORDER_SETTING_KEY,
   buildEmbyItemId,
   createTmdbMetadataProvider,
+  encodeEmbyMediaSourceId,
   episodePartsFromCode,
   formatPlaybackProgressLabel,
   getStorageBrand,
@@ -12,11 +14,15 @@ import {
   prepareSeriesTarget,
   queueSeriesInitialization,
   queueTrackingInitialization,
+  sortDrivesByOrder,
+  type ConnectedStorage,
+  type EpisodeCopy,
   type EpisodeCopyFileStatus,
   type EpisodeStatusCell,
   type MediaTitle,
   type PlaybackProgress,
   type PreparedSeriesTarget,
+  type WorkflowRepository,
 } from "@media-track/workflow";
 import { findDemoCandidateByTmdbId } from "./demo-candidates";
 import {
@@ -59,6 +65,9 @@ export interface EpisodeDriveBadge {
   sizeBytes: number | null;
   quality: string | null;
   fileStatus?: EpisodeCopyFileStatus;
+  fileId?: string;
+  mediaSourceId?: string;
+  playable?: boolean;
 }
 
 export interface TitleHubEpisode extends EpisodeStatusCell {
@@ -246,7 +255,7 @@ async function seriesTargetFor(tmdbId: number): Promise<PreparedSeriesTarget | n
 
 function driveBrandShortLabel(provider: string | undefined): string | undefined {
   if (provider && isRegisteredStorageProvider(provider)) {
-    return getStorageBrand(provider).label.replace(/\s*网盘$/, "");
+    return getStorageBrand(provider).label.replace(/\s*(?:网盘|云盘)$/, "");
   }
   return undefined;
 }
@@ -260,6 +269,107 @@ function driveBadgeLabel(provider: string | undefined, fallbackLabel?: string | 
     return brand;
   }
   return provider ?? "网盘";
+}
+
+type CopyFields = Pick<EpisodeCopy, "storageId" | "fileIds" | "sizeBytes" | "quality" | "fileStatus">;
+
+export async function loadDetailEpisodeCopies(repository: WorkflowRepository, seasonIds: readonly string[]) {
+  const ids = [...new Set(seasonIds)];
+  if (ids.length === 0) return [];
+  if (repository.listEpisodeCopiesForSeasons) return repository.listEpisodeCopiesForSeasons(ids);
+  const list = repository.listEpisodeCopies?.bind(repository);
+  return list ? (await Promise.all(ids.map(list))).flat() : [];
+}
+
+export function createDetailSourceInventory(input: {
+  copies: readonly EpisodeCopy[];
+  storages: readonly ConnectedStorage[];
+  driveOrderRaw: string | null;
+  activeStorageId: string | null;
+  allowProxyStreams: boolean;
+  isMovie?: boolean;
+}) {
+  let order: string[] = [];
+  try {
+    const parsed: unknown = JSON.parse(input.driveOrderRaw ?? "null");
+    if (Array.isArray(parsed)) order = parsed.filter((id): id is string => typeof id === "string");
+  } catch {
+    // A malformed setting falls back to the provider and connection order.
+  }
+  const drives = sortDrivesByOrder(input.storages, order);
+  const byId = new Map(drives.map((drive, rank) => [drive.id, { drive, rank }]));
+  const isStoragePlayable = (id: string): boolean => {
+    const storage = byId.get(id)?.drive;
+    return Boolean(storage && storage.status !== "frozen" &&
+      (input.allowProxyStreams || isDirectRedirectProvider(storage.provider)));
+  };
+  const badgeFor = (copy: CopyFields): EpisodeDriveBadge => {
+    const storage = byId.get(copy.storageId)?.drive;
+    const brandLabel = driveBrandShortLabel(storage?.provider);
+    const fileId = copy.fileIds[0];
+    return {
+      storageId: copy.storageId,
+      ...(brandLabel ? { brandLabel } : {}),
+      label: driveBadgeLabel(storage?.provider, storage?.label),
+      sizeBytes: copy.sizeBytes,
+      quality: copy.quality,
+      ...(copy.fileStatus ? { fileStatus: copy.fileStatus } : {}),
+      ...(fileId ? { fileId, mediaSourceId: encodeEmbyMediaSourceId(copy.storageId, fileId) } : {}),
+      playable: Boolean(fileId && copy.fileStatus !== "missing_on_drive" && isStoragePlayable(copy.storageId)),
+    };
+  };
+  const compare = (a: CopyFields, b: CopyFields) => {
+    const driveA = byId.get(a.storageId);
+    const driveB = byId.get(b.storageId);
+    const active = Number(driveB?.drive.status === "active") - Number(driveA?.drive.status === "active");
+    const workspace = Number(b.storageId === input.activeStorageId) - Number(a.storageId === input.activeStorageId);
+    const direct = Number(isDirectRedirectProvider(driveB?.drive.provider ?? "")) -
+      Number(isDirectRedirectProvider(driveA?.drive.provider ?? ""));
+    return active || workspace || (order.length === 0 ? direct : 0) ||
+      (driveA?.rank ?? Infinity) - (driveB?.rank ?? Infinity) || (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0);
+  };
+  const sourcesByCode = new Map<string, Array<{ copy: EpisodeCopy; badge: EpisodeDriveBadge }>>();
+  // episode_copies is keyed by TMDB season, not account. Only expose copies
+  // backed by a storage connected to this account (including frozen drives).
+  const ranked = input.copies.filter((copy) => byId.has(copy.storageId))
+    .sort((a, b) => compare(a, b) || b.recordedAt.localeCompare(a.recordedAt));
+  for (const copy of ranked) {
+    const code = copy.episodeCode.toUpperCase();
+    if (input.isMovie && code !== "S01E01" && code !== "MOVIE") continue;
+    const key = input.isMovie ? "MOVIE" : code;
+    const entries = sourcesByCode.get(key) ?? [];
+    const badge = badgeFor(copy);
+    const duplicate = entries.findIndex((entry) => entry.badge.storageId === badge.storageId && entry.badge.fileId === badge.fileId);
+    if (duplicate < 0) entries.push({ copy, badge });
+    else if (badge.playable && !entries[duplicate]!.badge.playable) entries[duplicate] = { copy, badge };
+    sourcesByCode.set(key, entries);
+  }
+  const badgesFor = (code: string, legacy: readonly CopyFields[] = []): EpisodeDriveBadge[] => {
+    const entries = sourcesByCode.get(code.toUpperCase()) ?? [];
+    const explicitDrives = new Set(entries.map(({ copy }) => copy.storageId));
+    const fallback = legacy.filter((copy) => byId.has(copy.storageId) && !explicitDrives.has(copy.storageId));
+    return [...entries, ...fallback.map((copy) => ({ copy, badge: badgeFor(copy) }))]
+      .sort((a, b) => compare(a.copy, b.copy))
+      .map(({ badge }) => badge);
+  };
+  return { sourcesByCode, badgesFor, isStoragePlayable };
+}
+
+async function detailSourceInventory(
+  repository: WorkflowRepository,
+  scope: { accountId: string; connectedStorageId: string | null },
+  seasonIds: readonly string[],
+  allowProxyStreams: boolean,
+  isMovie = false,
+) {
+  const [storages, copies, driveOrderRaw] = await Promise.all([
+    repository.listConnectedStorages(scope.accountId),
+    loadDetailEpisodeCopies(repository, seasonIds),
+    repository.getAccountSetting?.(scope.accountId, DRIVE_ORDER_SETTING_KEY) ?? null,
+  ]);
+  return createDetailSourceInventory({
+    copies, storages, driveOrderRaw, activeStorageId: scope.connectedStorageId, allowProxyStreams, isMovie,
+  });
 }
 
 export async function getTitleHubView(
@@ -280,15 +390,7 @@ export async function getTitleHubView(
     return null;
   }
 
-  const storages = await repository.listConnectedStorages(scope.accountId);
-  const storageMetaById = new Map(
-    storages.map((s) => [s.id, { provider: s.provider, label: s.label }]),
-  );
-  const isStoragePlayable = (id: string): boolean => {
-    const metaInfo = storageMetaById.get(id);
-    if (!metaInfo) return false;
-    return allowProxyStreams || isDirectRedirectProvider(metaInfo.provider);
-  };
+  const inventory = await detailSourceInventory(repository, scope, trackedStates.map((state) => state.season.id), allowProxyStreams);
 
   const dbTitle = trackedStates[0]?.title;
   const resolvedMediaType: "tv" | "anime" = dbTitle?.type === "anime" ? "anime" : "tv";
@@ -343,43 +445,13 @@ export async function getTitleHubView(
         scope,
       });
       const episodesWithBadges: TitleHubEpisode[] = (view?.episodes ?? []).map((ep) => {
-        const rawDrives = ep.drives ?? [];
-        const driveBadges: EpisodeDriveBadge[] = rawDrives.map((d) => {
-          const metaInfo = storageMetaById.get(d.storageId);
-          const brandLabel = driveBrandShortLabel(metaInfo?.provider);
-          return {
-            storageId: d.storageId,
-            ...(brandLabel ? { brandLabel } : {}),
-            label: driveBadgeLabel(metaInfo?.provider, metaInfo?.label),
-            sizeBytes: d.sizeBytes,
-            quality: d.quality,
-            ...(d.fileStatus ? { fileStatus: d.fileStatus } : {}),
-          };
-        });
+        const driveBadges = inventory.badgesFor(ep.episodeCode, ep.drives);
         const allMissingOnDrive =
-          ep.obtained &&
-          driveBadges.length > 0 &&
-          driveBadges.every((d) => d.fileStatus === "missing_on_drive");
-        const hasUsableFile =
-          rawDrives.some(
-            (d) =>
-              d.fileStatus !== "missing_on_drive" &&
-              d.fileIds.some((id) => Boolean(id)) &&
-              storageMetaById.has(d.storageId),
-          ) ||
-          (rawDrives.length === 0 && ep.verifiedFileCount > 0 && storageMetaById.size > 0);
-        const hasDirectPlayableFile =
-          rawDrives.some(
-            (d) =>
-              d.fileStatus !== "missing_on_drive" &&
-              d.fileIds.some((id) => Boolean(id)) &&
-              isStoragePlayable(d.storageId),
-          ) ||
-          (rawDrives.length === 0 &&
-            ep.verifiedFileCount > 0 &&
-            seasonGroup.some((s) =>
-              Boolean(s.connectedStorageId && isStoragePlayable(s.connectedStorageId)),
-            ));
+          ep.obtained && driveBadges.length > 0 &&
+          driveBadges.every((badge) => badge.fileStatus === "missing_on_drive");
+        const hasPlayableFile = driveBadges.some((badge) => badge.playable) ||
+          (driveBadges.length === 0 && ep.verifiedFileCount > 0 &&
+            seasonGroup.some((s) => Boolean(s.connectedStorageId && inventory.isStoragePlayable(s.connectedStorageId))));
         let episodeNumber = 0;
         try {
           episodeNumber = episodePartsFromCode(ep.episodeCode).episodeNumber;
@@ -391,7 +463,7 @@ export async function getTitleHubView(
             ? formatPlaybackProgressLabel(progressBySeasonEp.get(`${seasonNumber}::${episodeNumber}`))
             : null;
         const embyItemId =
-          ep.obtained && !allMissingOnDrive && hasUsableFile && hasDirectPlayableFile && episodeNumber > 0
+          ep.obtained && hasPlayableFile && episodeNumber > 0
             ? buildEmbyItemId({
                 kind: "episode",
                 mediaType: resolvedMediaType,
@@ -492,81 +564,25 @@ export async function getDetailView(
       (snapshot) => snapshot.title.tmdbId === tmdbId && isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
     );
     let obtained = movieStates.some((s) => s.episodes.some((episode) => episode.obtained));
-    const driveBadges: EpisodeDriveBadge[] = [];
-    let hasUsableMovieFile = false;
-    let hasDirectPlayableMovieFile = false;
-    const storages = await repository.listConnectedStorages(scope.accountId);
-    const storageMetaById = new Map(
-      storages.map((s) => [s.id, { provider: s.provider, label: s.label }]),
-    );
-    const isStoragePlayable = (id: string): boolean => {
-      const metaInfo = storageMetaById.get(id);
-      if (!metaInfo) return false;
-      return allowProxyStreams || isDirectRedirectProvider(metaInfo.provider);
-    };
-    if (repository.obtainedEpisodesForSeason) {
-      const union = await repository.obtainedEpisodesForSeason(movieState.season.id, scope.accountId);
-      if (scope.connectedStorageId === null && union.some((c) => c.obtained)) {
-        obtained = true;
-      }
-      for (const row of union) {
-        if (!row.obtained) continue;
-        for (const d of row.drives) {
-          if (scope.connectedStorageId !== null && d.storageId !== scope.connectedStorageId) continue;
-          if (
-            d.fileStatus !== "missing_on_drive" &&
-            d.fileIds.some((id) => Boolean(id)) &&
-            storageMetaById.has(d.storageId)
-          ) {
-            hasUsableMovieFile = true;
-            if (isStoragePlayable(d.storageId)) {
-              hasDirectPlayableMovieFile = true;
-            }
-          }
-          if (driveBadges.some((b) => b.storageId === d.storageId)) continue;
-          const metaInfo = storageMetaById.get(d.storageId);
-          const brandLabel = driveBrandShortLabel(metaInfo?.provider);
-          driveBadges.push({
-            storageId: d.storageId,
-            ...(brandLabel ? { brandLabel } : {}),
-            label: driveBadgeLabel(metaInfo?.provider, metaInfo?.label),
-            sizeBytes: d.sizeBytes,
-            quality: d.quality,
-            ...(d.fileStatus ? { fileStatus: d.fileStatus } : {}),
-          });
-        }
+    const [inventory, ownership] = await Promise.all([
+      detailSourceInventory(repository, scope, movieStates.map((state) => state.season.id), allowProxyStreams, true),
+      repository.obtainedEpisodesForSeason?.(movieState.season.id, scope.accountId) ?? [],
+    ]);
+    const movieRows = ownership.filter((row) => row.obtained && /^(?:S01E01|MOVIE)$/i.test(row.episodeCode));
+    if (scope.connectedStorageId === null && movieRows.length > 0) obtained = true;
+    const legacyDrives = movieRows.flatMap((row) => row.drives);
+    for (const state of movieStates) {
+      const id = state.connectedStorageId;
+      if (!id || legacyDrives.some((drive) => drive.storageId === id)) continue;
+      const episode = state.episodes.find((ep) => ep.obtained && ep.verifiedFileIds[0]);
+      if (episode) {
+        legacyDrives.push({ storageId: id, fileIds: episode.verifiedFileIds, sizeBytes: null, quality: null });
       }
     }
-    const tombstonedStorages = new Set(
-      driveBadges.filter((b) => b.fileStatus === "missing_on_drive").map((b) => b.storageId),
-    );
-    if (!hasUsableMovieFile) {
-      hasUsableMovieFile = movieStates.some(
-        (s) =>
-          Boolean(
-            s.connectedStorageId &&
-              storageMetaById.has(s.connectedStorageId) &&
-              !tombstonedStorages.has(s.connectedStorageId),
-          ) &&
-          s.episodes.some((ep) => ep.obtained && ep.verifiedFileIds.some((id) => Boolean(id))),
-      );
-    }
-    if (!hasDirectPlayableMovieFile) {
-      hasDirectPlayableMovieFile = movieStates.some(
-        (s) =>
-          Boolean(
-            s.connectedStorageId &&
-              isStoragePlayable(s.connectedStorageId) &&
-              !tombstonedStorages.has(s.connectedStorageId),
-          ) &&
-          s.episodes.some((ep) => ep.obtained && ep.verifiedFileIds.some((id) => Boolean(id))),
-      );
-    }
-    const allMissingOnDrive =
-      obtained &&
-      !hasUsableMovieFile &&
-      driveBadges.length > 0 &&
-      driveBadges.every((d) => d.fileStatus === "missing_on_drive");
+    const driveBadges = inventory.badgesFor("MOVIE", legacyDrives);
+    const hasPlayableFile = driveBadges.some((badge) => badge.playable);
+    const allMissingOnDrive = obtained && driveBadges.length > 0 &&
+      driveBadges.every((badge) => badge.fileStatus === "missing_on_drive");
     const movieProgress = repository.getPlaybackProgress
       ? await repository.getPlaybackProgress({
           accountId: scope.accountId,
@@ -578,7 +594,7 @@ export async function getDetailView(
       : null;
     const progressLabel = formatPlaybackProgressLabel(movieProgress);
     const embyItemId =
-      obtained && !allMissingOnDrive && hasUsableMovieFile && hasDirectPlayableMovieFile
+      obtained && hasPlayableFile
         ? buildEmbyItemId({ kind: "movie", tmdbId })
         : undefined;
     const reserved = isMovieUnreleased(movieState.title.releaseDate, now);

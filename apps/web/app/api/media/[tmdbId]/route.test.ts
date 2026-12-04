@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
+import { encodeEmbyMediaSourceId } from "@media-track/workflow";
 import type {
   ConnectedStorage,
   EpisodeCopy,
@@ -41,7 +42,11 @@ vi.mock("../../../../lib/demo-mode", () => ({
   isDemoMode: () => mockDemoMode,
 }));
 
-vi.mock("../../../../lib/library-catalog", () => ({
+// @ts-expect-error Vitest supports virtual mocks, but its typings omit the option.
+vi.mock("server-only", () => ({}), { virtual: true });
+
+vi.mock("../../../../lib/library-catalog", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../../../lib/library-catalog")>(),
   getDetailView: (...args: unknown[]) => getDetailViewMock(...args),
 }));
 
@@ -79,7 +84,7 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
   }),
 }));
 
-import { GET } from "./route";
+import { GET, type MediaSheetResponse } from "./route";
 
 describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () => {
   beforeEach(() => {
@@ -532,6 +537,13 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
       unindexedEpisodes: 1,
       repairable: true,
     });
+    const response = json as unknown as MediaSheetResponse;
+    expect(response.view.kind === "tv" && response.view.seasons[0]!.episodes[0]!.driveBadges).toEqual([
+      expect.objectContaining({
+        storageId: "cs_115", brandLabel: "115", playable: true,
+        fileId: "180000000000000001", mediaSourceId: encodeEmbyMediaSourceId("cs_115", "180000000000000001"),
+      }),
+    ]);
     expect(json.subtitleCount).toBe(2);
     expect(json.subtitles).toHaveLength(2);
     expect(json.subtitles[0]).toMatchObject({
@@ -581,6 +593,96 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
       ["drive", false],
       ["drive", false],
     ]);
+  });
+
+  it("ranks all movie copies across both episode codes and keeps subtitles from each healthy source", async () => {
+    const drive115: ConnectedStorage = {
+      id: "cs_115", accountId: "acct_default", provider: "pan115", providerUid: "u1", label: "115 (private)",
+      payload: { cookie: "UID=1" }, rootCid: "root", moviesCid: "movies", tvCid: "tv", animeCid: "anime",
+      status: "active", frozenReason: null, frozenAt: null, createdAt: "2026-12-01T00:00:00.000Z",
+    };
+    mockStorages = [drive115,
+      { ...drive115, id: "cs_quark", provider: "quark", label: "夸克" },
+      { ...drive115, id: "cs_frozen", status: "frozen" },
+      { ...drive115, id: "cs_missing", provider: "pan123", label: "123" },
+    ];
+    const seasonId = "tmdb_movie_157336_s1";
+    mockTrackedStates = [{
+      accountId: "acct_default", connectedStorageId: drive115.id,
+      title: { id: "tmdb_movie_157336", tmdbId: 157336, type: "movie", title: "星际穿越", originalTitle: "Interstellar", year: 2014, aliases: [] },
+      season: {
+        id: seasonId, mediaTitleId: "tmdb_movie_157336", seasonNumber: 1,
+        status: "completed", qualityPreference: "4K", storageDirectoryId: "dir", totalEpisodes: 1,
+        latestAiredEpisode: 1, latestAiredSource: "metadata",
+      },
+      episodes: [],
+    }];
+    const copy: EpisodeCopy = {
+      trackedSeasonId: seasonId, episodeCode: "S01E01", storageId: "cs_115", fileIds: ["115hd"],
+      sizeBytes: 10, quality: "1080p", runId: "r1", recordedAt: "2026-12-01T00:00:00.000Z",
+      subtitleFiles: [{ fileId: "sub115", name: "interstellar.zh.ass", sizeBytes: 10 }],
+    };
+    mockEpisodeCopies = [copy,
+      { ...copy, episodeCode: "MOVIE", fileIds: ["1154k"], quality: "4K", sizeBytes: 20, subtitleFiles: [] },
+      { ...copy, episodeCode: "MOVIE", storageId: "cs_quark", fileIds: ["quark4k"], sizeBytes: 30 },
+      { ...copy, storageId: "cs_frozen", fileIds: ["frozen4k"], sizeBytes: 25 },
+      { ...copy, episodeCode: "MOVIE", storageId: "cs_missing", fileIds: ["missing4k"], fileStatus: "missing_on_drive" },
+      { ...copy, episodeCode: "MOVIE", storageId: "cs_other_account", fileIds: ["unowned_file"] },
+    ];
+    mockAccountSettings.set("acct_default::drive_order", '["cs_frozen","cs_quark","cs_115"]');
+    mockSubtitles = [];
+
+    const load = async () => {
+      const res = await GET(new NextRequest("http://localhost:3300/api/media/157336?t=movie"), {
+        params: Promise.resolve({ tmdbId: "157336" }),
+      });
+      return (await res.json()) as MediaSheetResponse;
+    };
+    const lan = await load();
+    expect(lan.view.kind === "movie" && lan.view.driveBadges?.map((badge) => [badge.mediaSourceId, badge.playable])).toEqual([
+      [encodeEmbyMediaSourceId("cs_quark", "quark4k"), true],
+      [encodeEmbyMediaSourceId("cs_115", "1154k"), true],
+      [encodeEmbyMediaSourceId("cs_115", "115hd"), true],
+      [encodeEmbyMediaSourceId("cs_missing", "missing4k"), false],
+      [encodeEmbyMediaSourceId("cs_frozen", "frozen4k"), false],
+    ]);
+    expect(lan.subtitles).toHaveLength(2);
+    expect(new Set(lan.subtitles.map((subtitle) => subtitle.id)).size).toBe(2);
+    expect(lan.subtitles.every((subtitle) => subtitle.source === "drive" && subtitle.episodeCode === "MOVIE")).toBe(true);
+
+    mockRemoteRequest = true;
+    const remote = await load();
+    expect(remote.view.kind === "movie" && remote.view.driveBadges?.find((badge) => badge.storageId === "cs_quark")?.playable).toBe(false);
+    expect(remote.subtitles).toHaveLength(1);
+  });
+
+  it("builds untracked season preview rows and trusts air dates over the episode count", async () => {
+    mockEnrichments = [{
+      tmdbKind: "tv", tmdbId: 14223, seasonNumber: 1, fetchedAt: "2026-01-01T00:00:00.000Z",
+      seasonData: {
+        seasonNumber: 1, name: "第 1 季", overview: "", airDate: "2007-10-06", posterPath: null,
+        episodes: [
+          { episodeNumber: 2, name: "待播标题", overview: "", airDate: "2099-10-06", runtimeMinutes: null, stillPath: null, voteAverage: null },
+          { episodeNumber: 1, name: "天人", overview: " 第 1 集简介。 ", airDate: "2007-10-06", runtimeMinutes: 24, stillPath: "/still.jpg", voteAverage: null },
+        ],
+      },
+    }];
+    mockDetailResult = {
+      kind: "tv", tmdbId: 14223, title: "机动战士高达00", overview: "", acquiring: false,
+      seasons: [{ seasonNumber: 1, tracked: false, totalEpisodes: 2, latestAiredEpisode: 2, episodes: [] }],
+    };
+    const res = await GET(new NextRequest("http://localhost:3300/api/media/14223?t=tv"), {
+      params: Promise.resolve({ tmdbId: "14223" }),
+    });
+    const { view, playbackTokens } = (await res.json()) as MediaSheetResponse;
+    expect(view.kind === "tv" && view.seasons[0]).toMatchObject({
+      tracked: false,
+      episodes: [
+        { episodeCode: "S01E01", obtained: false, airDate: "2007-10-06", airStatus: "aired", sheetState: "missing_aired", realTitle: "天人", runtimeMinutes: 24, stillPath: "/still.jpg", overview: "第 1 集简介。" },
+        { episodeCode: "S01E02", obtained: false, airDate: "2099-10-06", airStatus: "unaired", sheetState: "unaired", realTitle: "待播标题" },
+      ],
+    });
+    expect(playbackTokens).toEqual({});
   });
 
   it("populates real TMDB episode titles (stripping generic placeholders), stills, airDates, overviews, genres, and 6-state sheetState, warming cold seasons on demand", async () => {

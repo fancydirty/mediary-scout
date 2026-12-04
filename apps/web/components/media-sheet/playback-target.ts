@@ -1,14 +1,17 @@
+import type { KeyboardEvent } from "react";
 import {
   PLAYBACK_TICKS_PER_SECOND,
   isMeaningfulResumePosition,
 } from "@media-track/workflow/playback-thresholds";
 import type { EpisodePlaybackInfo, MediaSheetResponse } from "../../app/api/media/[tmdbId]/route";
 import type {
+  EpisodeDriveBadge,
   SheetEpisodeDisplayState,
   TitleHubEpisode,
   TitleHubSeason,
   TitleHubView,
 } from "../../lib/library-catalog";
+import type { MediaSourceOption } from "../cinema-web-player";
 
 export type PrimaryPlaybackTarget =
   | {
@@ -54,32 +57,38 @@ export function formatRemainingMinutes(mins: number): string {
   return `${mins} 分钟`;
 }
 
-export function formatMonthDayLabel(airDate: string | null | undefined, referenceYear?: number): string | null {
-  if (!airDate) return null;
-  const trimmed = airDate.trim();
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
-  if (!match) return trimmed || null;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) {
-    return trimmed;
-  }
-  const currentYear = referenceYear ?? new Date().getUTCFullYear();
-  if (year === currentYear) {
-    return `${month}月${day}日`;
-  }
-  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+const shanghaiYearFormatter = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Shanghai", year: "numeric" });
+
+export function currentShanghaiYear(now = new Date()): number {
+  return Number(shanghaiYearFormatter.format(now));
 }
 
-export function formatShortAirMonthDay(airDate: string | null | undefined): string | null {
-  if (!airDate) return null;
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(airDate.trim());
+function airDateParts(airDate: string | null | undefined) {
+  const iso = airDate?.trim() ?? "";
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
   if (!match) return null;
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  if (!Number.isFinite(month) || !Number.isFinite(day)) return null;
-  return `${month}月${day}日`;
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== iso) return null;
+  return { year: Number(match[1]), month: Number(match[2]), day: Number(match[3]) };
+}
+
+export function seasonSpansPastOrMultipleYears(episodes: readonly Pick<TitleHubEpisode, "airDate">[], currentYear: number): boolean {
+  return episodes.some(({ airDate }) => {
+    const parts = airDateParts(airDate);
+    return parts !== null && parts.year !== currentYear;
+  });
+}
+
+export function formatMonthDayLabel(
+  airDate: string | null | undefined,
+  options?: number | { currentYear?: number; forceFullYear?: boolean },
+): string | null {
+  const parts = airDateParts(airDate);
+  if (!parts) return null;
+  const { year, month, day } = parts;
+  const settings = typeof options === "number" ? { currentYear: options } : options;
+  const includeYear = settings?.forceFullYear || year !== (settings?.currentYear ?? currentShanghaiYear());
+  return `${includeYear ? `${year}年` : ""}${month}月${day}日`;
 }
 
 export function formatBytesHuman(bytes: number | null | undefined): string | null {
@@ -93,6 +102,60 @@ export function formatBytesHuman(bytes: number | null | undefined): string | nul
     return `${mb.toFixed(0)} MB`;
   }
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+type SourceSpec = Pick<EpisodeDriveBadge, "storageId" | "brandLabel" | "label" | "quality" | "sizeBytes" | "mediaSourceId">;
+
+export function formatSourceLabel(source: SourceSpec, peers: readonly SourceSpec[]): string {
+  const { brandLabel, label } = source;
+  let driveLabel = brandLabel || label.replace(/\s*(?:网盘|云盘)$/, "") || label;
+  if (brandLabel) {
+    const otherDrives = peers.filter((peer) => peer.storageId !== source.storageId && peer.brandLabel === brandLabel);
+    if (otherDrives.length > 0) {
+      const brandDrives = [...new Set(peers.filter((peer) => peer.brandLabel === brandLabel).map((peer) => peer.storageId))];
+      driveLabel = label !== brandLabel && !otherDrives.some((peer) => peer.label === label)
+        ? label
+        : `${brandLabel} #${brandDrives.indexOf(source.storageId) + 1}`;
+    }
+  }
+  const size = formatBytesHuman(source.sizeBytes);
+  const sameSpecs = peers.filter((peer) => peer.storageId === source.storageId &&
+    peer.quality === source.quality && formatBytesHuman(peer.sizeBytes) === size);
+  const index = sameSpecs.findIndex((peer) => peer === source ||
+    (peer.mediaSourceId && peer.mediaSourceId === source.mediaSourceId));
+  return [driveLabel, source.quality, size, sameSpecs.length > 1 && index >= 0 ? `版本 ${index + 1}` : null]
+    .filter(Boolean).join(" · ");
+}
+
+// In the play-now pickers, arrows move focus without starting playback.
+export function handleSourceRadioNavigation(event: KeyboardEvent<HTMLDivElement>) {
+  const { key } = event;
+  if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return;
+  const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="radio"]:not(:disabled)'));
+  if (buttons.length === 0) return;
+  const active = buttons.findIndex((button) => button === event.target);
+  const step = key === "ArrowUp" || key === "ArrowLeft" ? -1 : 1;
+  const next = key === "Home" ? 0 : key === "End" ? buttons.length - 1 :
+    (active + step + buttons.length) % buttons.length;
+  event.preventDefault();
+  event.stopPropagation();
+  buttons[next]?.focus();
+}
+
+export function playableMediaSources(badges?: readonly EpisodeDriveBadge[]): MediaSourceOption[] {
+  return (badges ?? []).flatMap(({ playable, mediaSourceId, storageId, label, brandLabel, quality, sizeBytes }) =>
+    playable && mediaSourceId ? [{ mediaSourceId, storageId, label, brandLabel: brandLabel || label, quality, sizeBytes }] : [],
+  );
+}
+
+export function pickPlaybackSource(
+  sources: readonly MediaSourceOption[],
+  preferredStorageId?: string,
+  mediaSourceId?: string,
+): MediaSourceOption | undefined {
+  return sources.find((source) => source.mediaSourceId === mediaSourceId &&
+    (!preferredStorageId || source.storageId === preferredStorageId)) ??
+    sources.find((source) => source.storageId === preferredStorageId) ?? sources[0];
 }
 
 /**
