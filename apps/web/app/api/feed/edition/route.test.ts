@@ -51,7 +51,7 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
   resolveAgentModelConfig: () => Promise.resolve({ baseURL: "", modelId: "", apiKey: "" }),
 }));
 
-import { CUE_FEED_EDITION_SETTING_KEY } from "../../../../lib/feed/edition";
+import { CUE_FEED_EDITION_SETTING_KEY, toShanghaiIssueDate } from "../../../../lib/feed/edition";
 import { GET, POST } from "./route";
 
 function makeJsonPost(url: string, body: unknown, origin = "http://localhost:3300"): NextRequest {
@@ -102,7 +102,9 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
       "acct_default",
       CUE_FEED_EDITION_SETTING_KEY,
       JSON.stringify({
-        generatedAt: "2026-12-02T10:00:00Z",
+        generatedAt: new Date().toISOString(),
+        issueDate: toShanghaiIssueDate(),
+        source: "llm",
         stateFingerprint: "fp_abc",
         units: [
           {
