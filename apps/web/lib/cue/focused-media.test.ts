@@ -32,11 +32,15 @@ describe("focused Cue library snapshot", () => {
     vi.spyOn(repo, "listTrackedSeasonStates").mockResolvedValue([
       state, { ...state, connectedStorageId: "drive-b" },
     ]);
+    const selection = { tmdbId, mediaType, title: "伪造名称" };
+    const fallbackOnly = await buildCueFocusedMediaSnapshot(repo, accountId, selection, []);
+    expect(snapshotJson(fallbackOnly.systemPrompt)).toMatchObject({ driveCopyGroupCount: 2 });
+
     await repo.upsertEpisodeCopies([{
       trackedSeasonId: seasonId, episodeCode: episode.episodeCode, storageId: "drive-b", fileIds: ["non-public-tombstone"],
       sizeBytes: 9000, quality: "4K", recordedAt: now, runId: "run-1", fileStatus: "missing_on_drive",
     }]);
-    const focused = await buildCueFocusedMediaSnapshot(repo, accountId, { tmdbId, mediaType, title: "伪造名称" }, []);
+    const focused = await buildCueFocusedMediaSnapshot(repo, accountId, selection, []);
     expect(snapshotJson(focused.systemPrompt)).toMatchObject({
       title: "片库片名", driveCopyGroupCount: 1,
       driveCopies: [{ storageId: "drive-a", episodeCount: 1, episodesWithKnownSize: 0, sizeBytes: null }],

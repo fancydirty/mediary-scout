@@ -1,5 +1,4 @@
 import {
-  buildCrossDriveEpisodeOwnership,
   getStorageBrand,
   isRegisteredStorageProvider,
   type PreparedSeriesTarget,
@@ -73,35 +72,24 @@ export async function buildCueFocusedMediaSnapshot(
     const trackedSeasons = [...new Set(seasons.values())].sort((a, b) => a - b);
     const copies = await loadDetailEpisodeCopies(repo, [...seasons.keys()]);
     const drivesById = new Map(drives.filter(({ id }) => /^[a-zA-Z0-9_-]{1,120}$/.test(id)).map((drive) => [drive.id, drive]));
-    const ownedStorageIds = new Set(drivesById.keys());
     const movie = focused.mediaType === "movie";
     const groups = new Map<string, {
       seasonNumber: number; storageId: string; driveBrand: string; driveStatus: string;
       quality: string | null; episodeCount: number; sizeBytes: number | null; episodesWithKnownSize: number;
     }>();
     for (const [seasonId, seasonNumber] of [...seasons].sort((a, b) => a[1] - b[1])) {
-      const seasonCopies = copies.filter((copy) => copy.trackedSeasonId === seasonId);
       const inventory = createDetailSourceInventory({
-        copies: seasonCopies, storages: [...drivesById.values()], driveOrderRaw: null,
-        activeStorageId: null, allowProxyStreams: true, isMovie: movie,
+        copies: copies.filter((copy) => copy.trackedSeasonId === seasonId),
+        storages: [...drivesById.values()],
+        driveOrderRaw: null,
+        trackedStates: matches.filter(({ season }) => season.id === seasonId),
+        allowProxyStreams: true,
+        isMovie: movie,
       });
-      const legacy = buildCrossDriveEpisodeOwnership({
-        copies: seasonCopies,
-        driveEpisodeBuckets: matches.filter(({ season }) => season.id === seasonId).map((state) => ({
-          storageId: state.connectedStorageId ?? "", episodes: state.episodes,
-        })),
-        ownedStorageIds,
-      });
-      const byCode = new Map<string, typeof legacy[number]["drives"]>();
-      for (const ep of legacy) {
-        if (!ep.obtained || (movie && !/^(?:S01E01|MOVIE)$/i.test(ep.episodeCode))) continue;
-        const code = movie ? "MOVIE" : ep.episodeCode.toUpperCase();
-        byCode.set(code, [...(byCode.get(code) ?? []), ...ep.drives]);
-      }
-      const codes = new Set([...inventory.sourcesByCode.keys(), ...byCode.keys()]);
-      for (const code of codes) {
+      // The inventory indexes verified-file fallback codes too; use badges to include them.
+      for (const code of inventory.sourcesByCode.keys()) {
         const counted = new Set<string>();
-        for (const badge of inventory.badgesFor(code, byCode.get(code))) {
+        for (const badge of inventory.badgesFor(code)) {
           if (!badge.fileId || badge.fileStatus === "missing_on_drive") continue;
           const drive = drivesById.get(badge.storageId);
           if (!drive) continue;

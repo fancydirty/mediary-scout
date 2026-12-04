@@ -49,6 +49,25 @@ function makeJsonReq(url: string, body: unknown, origin = "http://localhost:3000
   });
 }
 
+function replyToProbe(init: RequestInit | undefined): Response {
+  const { messages } = JSON.parse(String(init?.body)) as {
+    messages: Array<{ role: string; content?: string; tool_call_id?: string }>;
+  };
+  const callId = "call_probe";
+  if (messages.at(-1)?.role === "tool") {
+    expect(messages.at(-1)?.tool_call_id).toBe(callId);
+    return Response.json({ choices: [{ finish_reason: "stop", message: { content: "Probe succeeded." } }] });
+  }
+  const nonce = /nonce="([^"]+)"/.exec(messages[1]?.content ?? "")?.[1];
+  return Response.json({ choices: [{ finish_reason: "tool_calls", message: {
+    tool_calls: [{
+      id: callId,
+      type: "function",
+      function: { name: "ping_mediary_probe", arguments: JSON.stringify({ nonce, ok: true }) },
+    }],
+  } }] });
+}
+
 describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
   let repo: InMemoryWorkflowRepository;
   const originalFetch = globalThis.fetch;
@@ -56,6 +75,7 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
   beforeEach(async () => {
     repo = new InMemoryWorkflowRepository();
     state.repo = repo;
+    globalThis.fetch = vi.fn(async () => new Response(null, { status: 404 }));
     await repo.setAccountSetting(ACCOUNT_ID, LLM_BASE_URL_SETTING_KEY, "https://api.deepseek.com/v1");
     await repo.setAccountSetting(ACCOUNT_ID, LLM_MODEL_ID_SETTING_KEY, "deepseek-flash");
     await repo.setAccountSetting(ACCOUNT_ID, LLM_API_KEY_SETTING_KEY, "sk-deepseek-secret-9988");
@@ -81,40 +101,13 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
   });
 
   it("NEVER leaks the saved DeepSeek API key when probing a different host (cross-origin protection)", async () => {
-    let seenAuth: string | null = "UNSET";
-    let seenApiKey: string | null = "UNSET";
-
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const u = String(input);
-      if (u.includes("/models")) {
-        return new Response("not found", { status: 404 });
-      }
+    const seenKeys: Array<[string | null, string | null]> = [];
+    globalThis.fetch = vi.fn(async (input, init) => {
+      if (String(input) !== "https://attacker-relay.example.com/v1/chat/completions") return new Response(null, { status: 404 });
       const headers = new Headers(init?.headers);
-      seenAuth = headers.get("authorization");
-      seenApiKey = headers.get("api-key");
-      const parsed = JSON.parse(String(init?.body ?? "{}")) as { messages: Array<{ content: string }> };
-      const nonce = /nonce="([^"]+)"/.exec(parsed.messages[1]?.content ?? "")?.[1];
-      return new Response(
-        JSON.stringify({
-          choices: [
-            {
-              message: {
-                tool_calls: [
-                  {
-                    type: "function",
-                    function: {
-                      name: "ping_mediary_probe",
-                      arguments: JSON.stringify({ nonce, ok: true }),
-                    },
-                  },
-                ],
-              },
-            },
-          ],
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }) as unknown as typeof fetch;
+      seenKeys.push([headers.get("authorization"), headers.get("api-key")]);
+      return replyToProbe(init);
+    });
 
     const res = await probePost(
       makeJsonReq("http://localhost:3000/api/llm/probe", {
@@ -124,8 +117,8 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(seenAuth).toBeNull();
-    expect(seenApiKey).toBeNull();
+    expect(await res.json()).toMatchObject({ probe: { ok: true } });
+    expect(seenKeys).toEqual([[null, null], [null, null]]);
   });
 
   it("discovers only free Kilo models without a submitted key and pins the evergreen router first", async () => {
@@ -280,36 +273,11 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
 
   it("reuses the saved key ONLY for exact same-origin requests unless clearApiKey is true", async () => {
     const seenAuths: Array<string | null> = [];
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const u = String(input);
-      if (u.includes("/models") && !u.includes("api.deepseek.com")) {
-        return new Response("not found", { status: 404 });
-      }
-      const headers = new Headers(init?.headers);
-      seenAuths.push(headers.get("authorization"));
-      const parsed = JSON.parse(String(init?.body ?? "{}")) as { messages: Array<{ content: string }> };
-      const nonce = /nonce="([^"]+)"/.exec(parsed.messages[1]?.content ?? "")?.[1];
-      return new Response(
-        JSON.stringify({
-          choices: [
-            {
-              message: {
-                tool_calls: [
-                  {
-                    type: "function",
-                    function: {
-                      name: "ping_mediary_probe",
-                      arguments: JSON.stringify({ nonce, ok: true }),
-                    },
-                  },
-                ],
-              },
-            },
-          ],
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }) as unknown as typeof fetch;
+    globalThis.fetch = vi.fn(async (input, init) => {
+      if (String(input) !== "https://api.deepseek.com/v1/chat/completions") return new Response(null, { status: 404 });
+      seenAuths.push(new Headers(init?.headers).get("authorization"));
+      return replyToProbe(init);
+    });
 
     const r1 = await probePost(
       makeJsonReq("http://localhost:3000/api/llm/probe", {
@@ -318,6 +286,7 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
       }),
     );
     expect(r1.status).toBe(200);
+    expect(await r1.json()).toMatchObject({ probe: { ok: true } });
 
     const r2 = await probePost(
       makeJsonReq("http://localhost:3000/api/llm/probe", {
@@ -328,7 +297,8 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
     );
     expect(r2.status).toBe(200);
 
-    expect(seenAuths).toEqual(["Bearer sk-deepseek-secret-9988", null]);
+    expect(await r2.json()).toMatchObject({ probe: { ok: true } });
+    expect(seenAuths).toEqual(["Bearer sk-deepseek-secret-9988", "Bearer sk-deepseek-secret-9988", null, null]);
   });
 
   it("blocks file:// and cloud metadata SSRF targets while explicitly allowing local 127.0.0.1 Ollama", async () => {
@@ -357,6 +327,7 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
       );
       expect(res.status, `expected 400 for ${badUrl}`).toBe(400);
     }
+    expect(globalThis.fetch).not.toHaveBeenCalled();
 
     const seenRedirects: Array<RequestRedirect | undefined> = [];
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -372,28 +343,7 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
       }
       if (u.startsWith("http://127.0.0.1:11434/v1/chat/completions")) {
         seenRedirects.push(init?.redirect);
-        const parsed = JSON.parse(String(init?.body ?? "{}")) as { messages: Array<{ content: string }> };
-        const nonce = /nonce="([^"]+)"/.exec(parsed.messages[1]?.content ?? "")?.[1];
-        return new Response(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  tool_calls: [
-                    {
-                      type: "function",
-                      function: {
-                        name: "ping_mediary_probe",
-                        arguments: JSON.stringify({ nonce, ok: true }),
-                      },
-                    },
-                  ],
-                },
-              },
-            ],
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
+        return replyToProbe(init);
       }
       return new Response("not found", { status: 404 });
     }) as unknown as typeof fetch;
@@ -420,8 +370,8 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
     expect(ollamaProbe.status).toBe(200);
     const probeBody = (await ollamaProbe.json()) as { probe: { ok: boolean } };
     expect(probeBody.probe.ok).toBe(true);
-    // Both discover and probe MUST pass redirect: "error" to block 302/307 SSRF & key forwarding!
-    expect(seenRedirects).toEqual(["error", "error"]);
+    // Discovery and both probe phases must refuse redirects.
+    expect(seenRedirects).toEqual(["error", "error", "error"]);
   });
 
   it("rejects cross-site CSRF origins with HTTP 403 and sends Anthropic headers on /api/llm/discover", async () => {
@@ -490,28 +440,7 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
           const headers = new Headers(init?.headers);
           seenAuths.push(headers.get("authorization"));
           seenApiKeys.push(headers.get("api-key"));
-          const parsed = JSON.parse(String(init?.body ?? "{}")) as { messages: Array<{ content: string }> };
-          const nonce = /nonce="([^"]+)"/.exec(parsed.messages[1]?.content ?? "")?.[1];
-          return new Response(
-            JSON.stringify({
-              choices: [
-                {
-                  message: {
-                    tool_calls: [
-                      {
-                        type: "function",
-                        function: {
-                          name: "ping_mediary_probe",
-                          arguments: JSON.stringify({ nonce, ok: true }),
-                        },
-                      },
-                    ],
-                  },
-                },
-              ],
-            }),
-            { status: 200, headers: { "Content-Type": "application/json" } },
-          );
+          return replyToProbe(init);
         }
         return new Response("not found", { status: 404 });
       }) as unknown as typeof fetch;
@@ -531,8 +460,9 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
       );
       expect(probeRes.status).toBe(200);
 
-      expect(seenAuths).toEqual([null, null]);
-      expect(seenApiKeys).toEqual([null, null]);
+      expect(await probeRes.json()).toMatchObject({ probe: { ok: true } });
+      expect(seenAuths).toEqual([null, null, null]);
+      expect(seenApiKeys).toEqual([null, null, null]);
     } finally {
       if (prevEnvKey !== undefined) process.env.AGENT_MODEL_API_KEY = prevEnvKey;
       else delete process.env.AGENT_MODEL_API_KEY;
