@@ -1990,7 +1990,16 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     const stmt = this.db.prepare(
       "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?) " +
-        "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO NOTHING",
+        "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
+        "file_ids = excluded.file_ids, " +
+        "size_bytes = COALESCE(excluded.size_bytes, episode_copies.size_bytes), " +
+        "quality = COALESCE(excluded.quality, episode_copies.quality), " +
+        "run_id = excluded.run_id, " +
+        "recorded_at = excluded.recorded_at, " +
+        "verified_at = excluded.verified_at " +
+        "WHERE episode_copies.file_status <> 'missing_on_drive' " +
+        "AND json_array_length(episode_copies.file_ids) = 0 " +
+        "AND json_array_length(excluded.file_ids) > 0",
     );
     let inserted = 0;
     const tx = this.db.transaction(() => {

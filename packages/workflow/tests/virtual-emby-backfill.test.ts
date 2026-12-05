@@ -629,6 +629,75 @@ describe("Virtual Emby historical library backfill", () => {
         },
       ]);
 
+      // 1b. Existing `present` row with empty `fileIds: []` CAN be repaired,
+      // while an empty `missing_on_drive` tombstone must NEVER be resurrected.
+      expect(
+        await repo.insertEpisodeCopiesIfAbsent!([
+          {
+            trackedSeasonId: "empty_repair",
+            episodeCode: "S01E01",
+            storageId: "c",
+            fileIds: [],
+            sizeBytes: 1000,
+            quality: null,
+            runId: "r_empty",
+            recordedAt: "2026-01-01T00:00:00.000Z",
+            fileStatus: "present",
+            verifiedAt: null,
+          },
+          {
+            trackedSeasonId: "empty_tombstone",
+            episodeCode: "S01E01",
+            storageId: "c",
+            fileIds: [],
+            sizeBytes: 1000,
+            quality: null,
+            runId: "r_tomb",
+            recordedAt: "2026-01-01T00:00:00.000Z",
+            fileStatus: "missing_on_drive",
+            verifiedAt: "2026-01-02T00:00:00.000Z",
+          },
+        ]),
+        `${engine.name} seed empty rows`,
+      ).toBe(2);
+
+      expect(
+        await repo.insertEpisodeCopiesIfAbsent!([
+          {
+            trackedSeasonId: "empty_repair",
+            episodeCode: "S01E01",
+            storageId: "c",
+            fileIds: ["repaired_f1"],
+            sizeBytes: 2048,
+            quality: "1080p",
+            runId: "virtual_emby_backfill",
+            recordedAt: "2026-01-04T00:00:00.000Z",
+            fileStatus: "present",
+            verifiedAt: "2026-01-04T00:00:00.000Z",
+          },
+          {
+            trackedSeasonId: "empty_tombstone",
+            episodeCode: "S01E01",
+            storageId: "c",
+            fileIds: ["should_not_resurrect"],
+            sizeBytes: 2048,
+            quality: "1080p",
+            runId: "virtual_emby_backfill",
+            recordedAt: "2026-01-04T00:00:00.000Z",
+            fileStatus: "present",
+            verifiedAt: "2026-01-04T00:00:00.000Z",
+          },
+        ]),
+        `${engine.name} repair empty present row only`,
+      ).toBe(1);
+
+      expect((await repo.listEpisodeCopies!("empty_repair"))[0]?.fileIds, `${engine.name} repaired fileIds`).toEqual([
+        "repaired_f1",
+      ]);
+      expect((await repo.listEpisodeCopies!("empty_tombstone"))[0]?.fileIds, `${engine.name} tombstone intact`).toEqual(
+        [],
+      );
+
       // 2. compareAndSetAccountSetting: initial claim, competing claim fails, same-value CAS fails, valid transition succeeds
       expect(await repo.compareAndSetAccountSetting("acct_1", "lease_key", null, "v1")).toBe(true);
       expect(await repo.compareAndSetAccountSetting("acct_1", "lease_key", null, "v2")).toBe(false);

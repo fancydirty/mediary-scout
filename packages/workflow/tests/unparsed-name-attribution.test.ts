@@ -29,6 +29,16 @@ describe("inferSeasonFileEpisodeCode — attribution-only reading of a file name
     ["三体2 38.mkv", null],
     // A dotted title number is not an audio layout: still two numbers, no guess.
     ["三体2.38.mkv", null],
+    // Malformed season+episode patterns (`SE01.18`, `S01.E05`, `S01-05`, `1x05`)
+    ["天蝎.H265.1080P.SE01.18.mkv", "S01E18"],
+    ["Show.S01.E05.1080p.mkv", "S01E05"],
+    ["Show.S01.EP05.1080p.mkv", "S01E05"],
+    ["Show.S01-05.mkv", "S01E05"],
+    ["Show.1x05.1080p.mkv", "S01E05"],
+    ["Show.SE02.18.mkv", null],
+    ["Show.2x05.1080p.mkv", null],
+    ["Show.S01.2023.mkv", null],
+    ["Show.16x9.mkv", null],
     ["Show AAC2.0 12.mkv", "S01E12"],
   ])("%s → %s", (name, expected) => {
     expect(inferSeasonFileEpisodeCode(name, 1, null)).toBe(expected);

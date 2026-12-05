@@ -1805,7 +1805,16 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         const res = await client.query(
           "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
             "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text) " +
-            "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO NOTHING",
+            "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
+            "file_ids = EXCLUDED.file_ids, " +
+            "size_bytes = COALESCE(EXCLUDED.size_bytes, episode_copies.size_bytes), " +
+            "quality = COALESCE(EXCLUDED.quality, episode_copies.quality), " +
+            "run_id = EXCLUDED.run_id, " +
+            "recorded_at = EXCLUDED.recorded_at, " +
+            "verified_at = EXCLUDED.verified_at " +
+            "WHERE episode_copies.file_status <> 'missing_on_drive' " +
+            "AND jsonb_array_length(episode_copies.file_ids) = 0 " +
+            "AND jsonb_array_length(EXCLUDED.file_ids) > 0",
           [
             copy.trackedSeasonId,
             copy.episodeCode,
