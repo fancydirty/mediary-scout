@@ -95,9 +95,14 @@ function selectCandidateSeasons(
   if (eligible.length === 0) return [];
 
   // Index existing copies by (trackedSeasonId, storageId) -> Set<episodeCode>
-  // Note: includes BOTH `present` and `missing_on_drive` rows so tombstones are never resurrected.
+  // Note: includes valid `present` rows and ALL `missing_on_drive` tombstones (so tombstones
+  // are never resurrected), while treating `present` rows with empty `fileIds` (`[]`) as
+  // unindexed so backfill can automatically repair them.
   const existingCodesBySeasonStorage = new Map<string, Set<string>>();
   for (const copy of existingCopies) {
+    if (copy.fileStatus !== "missing_on_drive" && copy.fileIds.length === 0) {
+      continue;
+    }
     const key = `${copy.trackedSeasonId}::${copy.storageId}`;
     let set = existingCodesBySeasonStorage.get(key);
     if (!set) {

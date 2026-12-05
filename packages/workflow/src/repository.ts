@@ -980,7 +980,26 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     let inserted = 0;
     for (const copy of copies) {
       const key = this.episodeCopyKey(copy.trackedSeasonId, copy.episodeCode, copy.storageId);
-      if (this.episodeCopies.has(key)) continue;
+      const existing = this.episodeCopies.get(key);
+      if (existing) {
+        const canRepairEmpty =
+          existing.fileStatus !== "missing_on_drive" &&
+          existing.fileIds.length === 0 &&
+          copy.fileIds.length > 0;
+        if (!canRepairEmpty) continue;
+        const next = this.normalizeEpisodeCopy(
+          {
+            ...copy,
+            sizeBytes: copy.sizeBytes ?? existing.sizeBytes,
+            quality: copy.quality ?? existing.quality,
+          },
+          existing.fileStatus,
+          copy.verifiedAt,
+        );
+        this.episodeCopies.set(key, next);
+        inserted += 1;
+        continue;
+      }
       const next = this.normalizeEpisodeCopy(copy, copy.fileStatus, copy.verifiedAt);
       this.episodeCopies.set(key, next);
       inserted += 1;

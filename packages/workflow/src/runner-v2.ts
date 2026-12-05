@@ -301,6 +301,33 @@ export function inferSeasonFileEpisodeCode(
   const named = episodeCodeFromFileName(fileName);
   if (named) return inThisSeason(named);
   const stem = fileName.replace(/\.[A-Za-z0-9]+$/, "").trim();
+  // Malformed season+episode notations seen in real cloud-drive packs, e.g.:
+  // `天蝎.H265.1080P.SE01.18.mkv`, `Show.S01.E05.mkv`, `Show.S01.EP05.mkv`, `Show.S01-05.mkv`.
+  const malformedSeasonEp =
+    /(?:^|[^A-Za-z0-9])[Ss][Ee]?(\d{1,2})[\s._-]+(?:([Ee][Pp]?)\s*)?(\d{1,4})(?=$|[^A-Za-z0-9])/.exec(stem);
+  if (malformedSeasonEp?.[1] && malformedSeasonEp[3]) {
+    const parsedSeason = Number(malformedSeasonEp[1]);
+    const epRaw = malformedSeasonEp[3];
+    const epNum = Number(epRaw);
+    const hasExplicitEpTag = Boolean(malformedSeasonEp[2]);
+    const looksLikeYear = !hasExplicitEpTag && epRaw.length === 4 && epNum >= 1900 && epNum <= 2099;
+    if (parsedSeason > 0 && epNum > 0 && !looksLikeYear) {
+      return parsedSeason === seasonNumber
+        ? `S${String(parsedSeason).padStart(2, "0")}E${String(epNum).padStart(2, "0")}`
+        : null;
+    }
+  }
+  // Classic `1x05` / `02x18` notation (require 2-4 digit episode so `16x9` / `4x3` never match).
+  const xSeasonEp = /(?:^|[^A-Za-z0-9])(\d{1,2})[xX](\d{2,4})(?=$|[^A-Za-z0-9])/.exec(stem);
+  if (xSeasonEp?.[1] && xSeasonEp[2]) {
+    const parsedSeason = Number(xSeasonEp[1]);
+    const epNum = Number(xSeasonEp[2]);
+    if (parsedSeason > 0 && epNum > 0 && !(epNum >= 1900 && epNum <= 2099)) {
+      return parsedSeason === seasonNumber
+        ? `S${String(parsedSeason).padStart(2, "0")}E${String(epNum).padStart(2, "0")}`
+        : null;
+    }
+  }
   const bareDigits = /^0*(\d{1,4})$/.exec(stem);
   if (bareDigits?.[1]) {
     const epNum = Number(bareDigits[1]);
