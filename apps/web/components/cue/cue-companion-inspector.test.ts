@@ -407,7 +407,7 @@ describe("Cue Markdown workspace", () => {
     view.click("确认恢复默认");
     await vi.waitFor(() => expect(view.markdown()).toBe(memory.content));
     expect(requests.slice(4).map(({ method, url }) => [method, url])).toEqual([
-      ["DELETE", "/api/cue/workspace?path=MEMORY.md"], ["GET", "/api/cue/workspace"],
+      ["DELETE", "/api/cue/workspace?path=MEMORY.md&readToken=0000000000000003"], ["GET", "/api/cue/workspace"],
     ]);
   });
 
@@ -454,7 +454,7 @@ describe("Cue Markdown workspace", () => {
     await vi.waitFor(() => expect(view.snapshot().some((el) => el.props["data-slot"] === "drawer")).toBe(true));
     expect(view.button(/作者回顾/)).toBeUndefined();
     expect(requests.slice(-2).map(({ method, url }) => [method, url])).toEqual([
-      ["DELETE", "/api/cue/workspace?path=skills%2Fdirector-retrospective.md"], ["GET", "/api/cue/workspace"],
+      ["DELETE", "/api/cue/workspace?path=skills%2Fdirector-retrospective.md&readToken=0000000000000006"], ["GET", "/api/cue/workspace"],
     ]);
   });
 
@@ -473,7 +473,7 @@ describe("Cue Markdown workspace", () => {
     view.submit("新建文件");
     await vi.waitFor(() => expect(view.markdown()).toBe("# 作者笔记\n\n"));
     expect(requests.find(({ method }) => method === "PUT")).toEqual({
-      url: "/api/cue/workspace", method: "PUT", body: { path, title: "作者笔记", subtitle: "讨论作者电影时查阅", content: "# 作者笔记\n\n" },
+      url: "/api/cue/workspace", method: "PUT", body: { path, op: "create", title: "作者笔记", subtitle: "讨论作者电影时查阅", content: "# 作者笔记\n\n" },
     });
   });
 

@@ -38,11 +38,14 @@ function formatStamp(iso: string | null): string {
   if (!iso) return "默认模板";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "已自定义";
-  const [year, month, day] = date.toISOString().slice(2, 10).split("-");
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  const year = String(date.getFullYear()).slice(-2);
   return `${month}.${day}.${year}`;
 }
 
 const FILE_ERRORS: Record<string, string> = {
+  already_exists: "该文件名已存在，请换一个标识。",
   stale_token: "文件已被更新。请复制你的草稿，返回阅读，再重新编辑最新版本。",
   locked: "文件已锁定，请先解锁。",
   file_limit: "这个目录的文件数已达上限。",
@@ -678,16 +681,17 @@ function DialogError({ message }: { message: string }) {
   return message ? <p role="alert" className="my-2 text-xs leading-relaxed text-[var(--m2-danger)]">{message}</p> : null;
 }
 
-function TextField({ label, value, maxLength, onChange }: {
+function TextField({ label, value, maxLength, required = true, onChange }: {
   label: string;
   value: string;
   maxLength: number;
+  required?: boolean;
   onChange: (value: string) => void;
 }) {
   return (
     <label className="block text-xs font-medium text-[var(--m2-ink-2)]">
       {label}
-      <input required value={value} maxLength={maxLength} onChange={(e) => onChange(e.target.value)} className={`mt-1 ${FIELD_CLASS}`} />
+      <input required={required} value={value} maxLength={maxLength} onChange={(e) => onChange(e.target.value)} className={`mt-1 ${FIELD_CLASS}`} />
     </label>
   );
 }
@@ -737,13 +741,16 @@ function MarkdownEditor({ title, subtitle, path, content, maxChars, description,
   const stale = isEdit && version !== draftVersion;
   const disabled = task.pending || Boolean(syncError);
   const updateDraft = (update: Partial<Draft>) => setDraft((prev) => ({ ...prev, ...update }));
+  const resetDraft = () => {
+    setDraft({ content, title, subtitle });
+    setDraftVersion(version);
+  };
   const changeMode = (next: EditMode) => {
     if (disabled) return;
     task.clearError();
     setConfirmRemove(false);
-    if (next === "edit") {
-      setDraft({ content, title, subtitle });
-      setDraftVersion(version);
+    if (next === "edit" && draftVersion !== version) {
+      resetDraft();
     }
     setMode(next);
   };
@@ -782,7 +789,7 @@ function MarkdownEditor({ title, subtitle, path, content, maxChars, description,
                 {hasMetadata ? (
                   <>
                     <TextField label="标题" value={draft.title} maxLength={80} onChange={(next) => updateDraft({ title: next })} />
-                    <TextField label="一句话触发说明" value={draft.subtitle} maxLength={100} onChange={(next) => updateDraft({ subtitle: next })} />
+                    <TextField label="一句话触发说明" required={false} value={draft.subtitle} maxLength={100} onChange={(next) => updateDraft({ subtitle: next })} />
                   </>
                 ) : null}
                 <MarkdownField value={draft.content} onChange={(next) => updateDraft({ content: next })} maxChars={maxChars} />
@@ -803,7 +810,10 @@ function MarkdownEditor({ title, subtitle, path, content, maxChars, description,
               ) : null}
               <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={() => {
                 if (confirmRemove) setConfirmRemove(false);
-                else changeMode("read");
+                else {
+                  resetDraft();
+                  changeMode("read");
+                }
               }}>取消</Button>
               {!confirmRemove ? (
                 <Button type="submit" variant="primary" size="sm" disabled={disabled || !editable || stale || !draft.content.trim() || (hasMetadata && !draft.title.trim())}>保存更改</Button>
@@ -866,7 +876,7 @@ function WorkspaceFileEditorModal({ file, isDemo, onRefresh, onClose, onToast }:
         path: file.path, readToken, content: draft.content,
         ...(file.kind === "root" ? {} : { title: draft.title.trim(), subtitle: draft.subtitle.trim() }),
       }), `已保存「${file.title}」`)}
-      onRemove={canRemove ? () => mutate(`${WORKSPACE_API}?path=${encodeURIComponent(file.path)}`, { method: "DELETE" },
+      onRemove={canRemove ? () => mutate(`${WORKSPACE_API}?path=${encodeURIComponent(file.path)}${file.readToken ? `&readToken=${encodeURIComponent(file.readToken)}` : ""}`, { method: "DELETE" },
         file.resettable ? "已恢复默认模板" : "已删除文件") : undefined}
       removalLabel={file.resettable ? "恢复默认" : "删除文件"}
       headingAction={(disabled, run) => file.kind === "skill" ? (
@@ -903,9 +913,7 @@ function CreateWorkspaceFileModal({ folder, onRefresh, onClose, onCreated }: {
         if (!createdPath && !canCreate) return;
         void task.run(async () => {
           if (!createdPath) {
-            const files = await fetchCueWorkspaceFiles();
-            if (files.some((file) => file.path === path)) throw new Error("该文件名已存在，请换一个标识。");
-            await requestJson(WORKSPACE_API, jsonRequest("PUT", { path, title: title.trim(), subtitle: subtitle.trim(), content }));
+            await requestJson(WORKSPACE_API, jsonRequest("PUT", { path, op: "create", title: title.trim(), subtitle: subtitle.trim(), content }));
             setCreatedPath(path);
           }
           const files = await onRefresh().catch(() => { throw new Error("文件已新建，但未能读取工作区。请重新读取。"); });
@@ -964,6 +972,9 @@ function ImportMemoryModal({ isDemo, onRefresh, onClose, onImported, onToast }: 
           <div className="rounded-xl bg-[var(--m2-paper-2)] p-3 text-xs leading-relaxed text-[var(--m2-ink-2)]">
             <p className="whitespace-pre-wrap">{CUE_MEMORY_IMPORT_PROMPT}</p>
             <Button type="button" variant="ghost" size="sm" className="mt-2" onClick={() => void task.run(async () => {
+              if (!navigator.clipboard?.writeText) {
+                throw new Error("当前浏览器环境不支持自动复制，请手动选中上方提示词复制。");
+              }
               await navigator.clipboard.writeText(CUE_MEMORY_IMPORT_PROMPT);
               onToast("已复制提示词");
             })}><Copy size={13} aria-hidden="true" />复制提示词</Button>
@@ -1021,7 +1032,7 @@ export function BrainDocEditorModal({ doc, isDemo, onClose, onSaved, onToast, in
 }) {
   return (
     <MarkdownEditor key={doc.id} title={doc.title} subtitle={doc.subtitle} path={doc.filename} content={doc.content}
-      maxChars={MAX_CUE_BRAIN_DOC_CHARS} initialMode={initialMode} description={doc.subtitle} onClose={onClose}
+      maxChars={doc.id === "soul" ? MAX_CUE_BRAIN_DOC_CHARS : 6000} initialMode={initialMode} description={doc.subtitle} onClose={onClose}
       onSave={async ({ content }) => {
         const cleaned = content.trim();
         const updated = isDemo

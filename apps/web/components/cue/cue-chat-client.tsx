@@ -327,6 +327,7 @@ export function CueChatClient({
   const withdrawInFlightRef = useRef(false);
   const withdrawStoppedStreamRef = useRef(false);
   const historyRevisionRef = useRef(0);
+  const workspaceRevisionRef = useRef(0);
   const topicChangeInFlightRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -403,8 +404,9 @@ export function CueChatClient({
   }, [openInspectorTo]);
   const handleFocusedFilePath = useCallback(() => setFocusedFilePath(null), []);
   const updateWorkspaceFiles = useCallback((files: CueWorkspaceFileRecord[]) => {
-    // Do not let a history poll that started before the workspace read restore an old token.
-    historyRevisionRef.current += 1;
+    // Bump only workspace revision so in-flight pagination (`loadOlderMessages`) stays intact,
+    // while stale background history polls skip overwriting newer workspace tokens.
+    workspaceRevisionRef.current += 1;
     setIfStructurallyChanged(setWorkspaceFiles, files);
   }, []);
 
@@ -559,6 +561,7 @@ export function CueChatClient({
       topicChangeInFlightRef.current
     ) return;
     const revision = historyRevisionRef.current;
+    const wsRevision = workspaceRevisionRef.current;
     historyPollInFlightRef.current = true;
     void loadCueHistoryWindow(storageIdRef.current)
       .then((data) => {
@@ -585,7 +588,9 @@ export function CueChatClient({
         if (Array.isArray(data.segmentMarkers)) {
           setIfStructurallyChanged(setSegmentMarkers, data.segmentMarkers);
         }
-        if (Array.isArray(data.workspaceFiles)) setIfStructurallyChanged(setWorkspaceFiles, data.workspaceFiles);
+        if (Array.isArray(data.workspaceFiles) && wsRevision === workspaceRevisionRef.current) {
+          setIfStructurallyChanged(setWorkspaceFiles, data.workspaceFiles);
+        }
         if (Array.isArray(data.memories)) setIfStructurallyChanged(setMemories, data.memories);
         if (Array.isArray(data.brainDocs)) setIfStructurallyChanged(setBrainDocs, data.brainDocs);
         if (Array.isArray(data.skills)) setIfStructurallyChanged(setSkills, data.skills);
@@ -775,12 +780,14 @@ export function CueChatClient({
   }, [messages]);
 
   const executeSlashFromClient = useCallback(
-    async (command: CueSlashCommandName, rawArgs = "") => {
+    async (command: CueSlashCommandName, rawArgs = "", options?: { preserveComposer?: boolean }) => {
       if (withdrawInFlightRef.current || topicChangeInFlightRef.current || slashBusy) return;
       const args = rawArgs.trim();
-      setInput("");
-      setSlashDismissedInput(null);
-      setSlashSelectedIndex(0);
+      if (!options?.preserveComposer) {
+        setInput("");
+        setSlashDismissedInput(null);
+        setSlashSelectedIndex(0);
+      }
       clearError();
 
       if (command === "help") {
@@ -842,6 +849,10 @@ export function CueChatClient({
       if (command === "skills") {
         openWorkspaceFile();
         try {
+          if (isDemo && workspaceFiles.length === 0) {
+            appendLocalNotice("/skills · 手艺书技能", formatCueSkillsDigest(skills));
+            return;
+          }
           const files = workspaceFiles.length > 0 || isDemo ? workspaceFiles : await fetchCueWorkspaceFiles();
           if (files !== workspaceFiles) updateWorkspaceFiles(files);
           appendLocalNotice("/skills · 手艺书技能", formatCueSkillsDigest(files.filter((f) => f.kind === "skill")));
@@ -1162,7 +1173,7 @@ export function CueChatClient({
         try {
           updateWorkspaceFiles(await fetchCueWorkspaceFiles());
         } catch {
-          updateWorkspaceFiles([]);
+          updateWorkspaceFiles(workspaceFiles.filter((f) => f.kind !== "memory" && f.path !== "MEMORY.md"));
           showToast("聊天已清空，未能刷新记忆档案。");
           return;
         }
@@ -1459,7 +1470,7 @@ export function CueChatClient({
                     title="开启新话题 (/new)"
                     data-testid="cue-new-topic-button"
                     disabled={slashBusy}
-                    onClick={() => void executeSlashFromClient("new", "")}
+                    onClick={() => void executeSlashFromClient("new", "", { preserveComposer: true })}
                     className="pointer-events-auto inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]/75 px-3 text-xs font-medium text-[var(--m2-ink-2)] shadow-[0_8px_24px_rgba(0,0,0,0.2)] backdrop-blur-md transition-colors hover:bg-[var(--m2-paper-2)]/90 hover:text-[var(--m2-ink)] disabled:cursor-wait disabled:opacity-60"
                   >
                     <Plus size={13} aria-hidden="true" />
@@ -1506,7 +1517,7 @@ export function CueChatClient({
                         ? "cue-expand-archived-segment"
                         : "cue-load-older-messages"
                     }
-                    disabled={loadingOlder}
+                    disabled={loadingOlder || slashBusy}
                     onClick={() => void loadOlderMessages()}
                   >
                     {loadingOlder ? (
@@ -1598,8 +1609,8 @@ export function CueChatClient({
                         undoneMemoryKeys={undoneMemoryKeys}
                         isHistoricalAssistant={isHistoricalAssistant}
                         isStreamingThis={isBusy && isLatestAssistant}
-                        isLatestAssistant={isLatestAssistant && !isBusy && !withdrawBusy}
-                        busy={isBusy || withdrawBusy}
+                        isLatestAssistant={isLatestAssistant && !isBusy && !withdrawBusy && !slashBusy}
+                        busy={isBusy || withdrawBusy || slashBusy}
                         isDemo={isDemo}
                         onApprove={(item, overrides) => {
                           statusRef.current = "submitted";
@@ -1659,6 +1670,7 @@ export function CueChatClient({
                         onOpenBrain={() => openWorkspaceFile()}
                         onOpenWorkspaceFile={openWorkspaceFile}
                         onRegenerate={() => {
+                          if (slashBusy || topicChangeInFlightRef.current) return;
                           clearError();
                           statusRef.current = "submitted";
                           void regenerate();
@@ -2431,9 +2443,11 @@ export function CueMessageBubble({
       if ((name === "manageCueFile" || name === "updateAcquisitionPreferences") && p.state === "output-available") {
         const out = p.output as {
           ok?: boolean;
+          saved?: boolean;
           blocked?: boolean;
           reason?: string;
           message?: string;
+          summary?: string;
           path?: string;
           kind?: CueWorkspaceFileRecord["kind"];
           op?: string;
@@ -2451,26 +2465,27 @@ export function CueMessageBubble({
             deleted: out.op === "delete",
           });
           orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
-        } else if (name === "updateAcquisitionPreferences" && out?.ok !== false && !out?.blocked) {
+        } else if (name === "updateAcquisitionPreferences" && out?.ok === true && !out.blocked) {
           profileEvents.push({
             id: callId,
             filename: "MEMORY.md",
             title: "记忆总纲",
-            changeSummary: out?.message || "已同步选源与语言偏好",
+            changeSummary: out.summary || out.message || "已同步选源与语言偏好",
             isMemory: true,
           });
           orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
         } else {
           const reason = out?.message || out?.reason;
+          const errorByCode: Record<string, string> = {
+            stale_token: "文件已有新版，请重新查阅后再修改。",
+            locked: "手艺已锁定，不会被自动改写。",
+            invalid_path: "文件路径不正确。",
+            not_found: "找不到这份档案。",
+          };
           appendToolStep({
             id: callId,
             label: "更新影伴档案未生效",
-            detail: reason && /\p{Script=Han}/u.test(reason) ? reason : {
-              stale_token: "文件已有新版，请重新查阅后再修改。",
-              locked: "手艺已锁定，不会被自动改写。",
-              invalid_path: "文件路径不正确。",
-              not_found: "找不到这份档案。",
-            }[reason ?? ""] ?? "这次修改未写入档案。",
+            detail: reason && /\p{Script=Han}/u.test(reason) ? reason : (errorByCode[reason ?? ""] ?? "这次修改未写入档案。"),
             status: "error",
           });
         }
@@ -2599,8 +2614,12 @@ export function CueMessageBubble({
         continue;
       }
 
+      const softReadFailed =
+        name === "viewCueFile" &&
+        p.state === "output-available" &&
+        (p.output as { ok?: boolean } | undefined)?.ok === false;
       const stepStatus: "running" | "done" | "error" =
-        p.state === "output-error"
+        p.state === "output-error" || softReadFailed
           ? "error"
           : p.state === "output-available"
             ? "done"
@@ -2611,7 +2630,7 @@ export function CueMessageBubble({
         label: stepStatus === "running" ? labels.running : labels.done,
         detail:
           stepStatus === "error"
-            ? p.errorText ?? "调用失败"
+            ? (softReadFailed ? "未找到影伴档案" : (p.errorText ?? "调用失败"))
             : stepStatus === "done"
               ? summarizeToolResult(name, p.output)
               : null,

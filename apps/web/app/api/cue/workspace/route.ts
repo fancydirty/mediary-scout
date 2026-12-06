@@ -19,6 +19,7 @@ const Save = z.union([
   z
     .object({
       ...fields,
+      op: z.enum(["create", "write"]).optional(),
       content: z.string().min(1).max(8000),
       title: z.string().max(80).optional(),
       subtitle: z.string().max(100).optional(),
@@ -45,7 +46,7 @@ function reply(r: Awaited<ReturnType<typeof editWorkspaceFromUser>>) {
     ? json(r)
     : json(
         { ...r, error: r.reason },
-        ["stale_token", "locked", "file_limit"].includes(r.reason)
+        ["stale_token", "locked", "file_limit", "already_exists"].includes(r.reason)
           ? 409
           : r.reason === "not_found"
             ? 404
@@ -65,7 +66,7 @@ export async function PUT(request: NextRequest) {
   return reply(
     await editWorkspaceFromUser(getWorkflowRepository(), id, {
       ...value,
-      op: "locked" in value ? "lock" : "write",
+      op: "locked" in value ? "lock" : (value.op ?? "write"),
     }),
   );
 }
@@ -73,8 +74,16 @@ export async function DELETE(request: NextRequest) {
   const id = await account(request);
   if (typeof id !== "string") return id;
   const path = request.nextUrl.searchParams.get("path") ?? "";
+  const rawToken = request.nextUrl.searchParams.get("readToken");
+  if (rawToken !== null && !/^[\da-f]{16}$/.test(rawToken)) {
+    return json({ error: "文件版本令牌格式无效" }, 400);
+  }
   const builtin = defaultWorkspace().some((f) => f.path === path);
   return reply(
-    await editWorkspaceFromUser(getWorkflowRepository(), id, { path, op: builtin ? "reset" : "delete" }),
+    await editWorkspaceFromUser(getWorkflowRepository(), id, {
+      path,
+      op: builtin ? "reset" : "delete",
+      ...(rawToken ? { readToken: rawToken } : {}),
+    }),
   );
 }
