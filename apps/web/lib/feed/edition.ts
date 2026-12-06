@@ -1,4 +1,5 @@
-import { loadCueWorkspace, legacyMemoryRecords, mergeWorkspaceNotes, type CueWorkspaceFileRecord } from "../cue/cue-workspace";
+import { loadCueWorkspace, loadCueWorkspacePrefix, legacyMemoryRecords, mergeWorkspaceNotes, type CueWorkspaceFileRecord } from "../cue/cue-workspace";
+import { readRulesSection } from "../cue/workspace-memory";
 import { createHash } from "node:crypto";
 import { generateText, type LanguageModel } from "ai";
 import {
@@ -1149,7 +1150,7 @@ export async function generateCueEdition(
 
   const memories = legacyMemoryRecords(workspaceFiles, accountId);
   const userDoc = workspaceFiles.find(f => f.path === "MEMORY.md")?.content ?? "";
-  const proactiveDoc = userDoc.split("## 选源、字幕与免打扰规则")[1] ?? "";
+  const proactiveDoc = readRulesSection(userDoc);
   const tasteSkill = workspaceFiles.find(f => f.path === "skills/taste-curation.md")?.content ?? "";
   const librarySummary = buildLibraryViewingSummary(trackedStates, progressRows, 30);
 
@@ -1467,7 +1468,7 @@ export async function regenerateCueEditionIfDirty(
     options?.trackedStates
       ? Promise.resolve(options.trackedStates)
       : repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
-    loadCueWorkspace(repo, accountId),
+    loadCueWorkspacePrefix(repo, accountId),
     repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY).catch(() => null),
   ]);
 
@@ -1697,7 +1698,7 @@ export async function recordCueEditionFeedback(input: {
   memoryKey: string;
 }> {
   const { repo, accountId, tmdbId, mediaType, sentiment } = input;
-  const cleanTitle = input.title.trim().slice(0, 120);
+  const cleanTitle = input.title.replace(/[\r\n]+/g, " ").trim().slice(0, 120);
   const nsPrefix = mediaType === "movie" ? "movie" : "tv";
   const mediaKey = `${nsPrefix}:${tmdbId}`;
   const shortKind = mediaType === "movie" ? "m" : "t";
@@ -1743,7 +1744,9 @@ export async function recordCueEditionFeedback(input: {
 
   const memoryKey = `avoid:ed_${shortKind}_${tmdbId}`;
   const saved = await mergeWorkspaceNotes(repo, accountId, [{ key: memoryKey, content: `少推《${cleanTitle}》这类作品` }]);
-  if (!saved.ok) throw new Error(saved.reason);
+  if (!saved.ok && saved.reason !== "locked" && saved.reason !== "too_long" && saved.reason !== "index_full") {
+    throw new Error(saved.reason);
+  }
 
   return { sentiment: "dislike", mediaKey, memoryKey };
 }

@@ -25,9 +25,23 @@ import {
   defaultWorkspace,
   type WorkspaceRepo,
 } from "./cue-workspace";
-import { DEFAULT_MEMORY, readRulesSection, replaceRulesSection } from "./workspace-memory";
+import {
+  DEFAULT_MEMORY,
+  mergeProactiveIntoRulesSection,
+  preserveRulesOnMemoryReset,
+  readRulesSection,
+  replaceRulesSection,
+} from "./workspace-memory";
 import type { CueWorkspaceFileRecord } from "./shared";
 export { MUSE_BRAIN_DOC_SPECS };
+
+export class BrainDocMutationError extends Error {
+  readonly reason: string;
+  constructor(reason: string) {
+    super(reason);
+    this.reason = reason;
+  }
+}
 
 export const MuseBrainDocIdSchema = z.enum(MUSE_BRAIN_DOC_IDS);
 
@@ -77,7 +91,7 @@ export async function saveMuseBrainDoc(
   raw: string,
   nowIso?: string,
 ) {
-  if (docId === "tools") throw new Error("该档案已合并至 MEMORY.md");
+  if (docId === "tools") throw new BrainDocMutationError("forbidden_doc");
   const path = docId === "soul" ? "SOUL.md" : "MEMORY.md";
   const r = await editWorkspaceFromUser(
     repo,
@@ -86,12 +100,23 @@ export async function saveMuseBrainDoc(
       ? {
           path,
           op: "write",
-          transform: (md) => replaceRulesSection(md, raw.trim() || readRulesSection(DEFAULT_MEMORY)),
+          transform: (md) => mergeProactiveIntoRulesSection(md, raw),
         }
-      : { path, op: raw.trim() ? "write" : "reset", content: raw },
+      : docId === "user"
+        ? {
+            path,
+            op: "write",
+            transform: (md) => {
+              if (!raw.trim()) return preserveRulesOnMemoryReset(md);
+              const existingRules = readRulesSection(md);
+              if (!existingRules || readRulesSection(raw)) return raw;
+              return replaceRulesSection(raw, existingRules);
+            },
+          }
+        : { path, op: raw.trim() ? "write" : "reset", content: raw },
     nowIso,
   );
-  if (!r.ok) throw new Error(r.reason);
+  if (!r.ok) throw new BrainDocMutationError(r.reason);
   return (await loadMuseBrainDocs(repo, id)).find((d) => d.id === docId)!;
 }
 export const resetMuseBrainDoc = (repo: WorkspaceRepo, id: string, docId: MuseBrainDocId) =>

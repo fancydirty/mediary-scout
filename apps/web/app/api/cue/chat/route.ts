@@ -1551,6 +1551,7 @@ export async function POST(request: NextRequest) {
           "presentMediaChoices",
           "proposeCollection",
           "viewCueFile",
+          "viewCueSkill",
         ],
       },
     ];

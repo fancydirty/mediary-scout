@@ -1,4 +1,3 @@
-import "server-only";
 import { createHash } from "node:crypto";
 import type { WorkflowRepository } from "@media-track/workflow";
 import { z } from "zod";
@@ -16,6 +15,8 @@ import {
   PROFILE,
   RULES,
   DEFAULT_MEMORY,
+  demoteEmbeddedHeadings,
+  preserveRulesOnMemoryReset,
   reconcileTopicIndex,
   addSectionText,
   applyAcquisitionChange,
@@ -134,20 +135,22 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
   if (proactive.content.trim() && proactive.content !== MUSE_BRAIN_DOC_SPECS.proactive.defaultContent) {
     md =
       md.replace(/\n- 免打扰与安静时段：[^\n]+/, "") +
-      `\n\n${proactive.content.trim().replace(/^#{1,2} /gm, "### ")}`;
+      `\n\n${demoteEmbeddedHeadings(proactive.content.trim())}`;
   }
   const chunks: Array<[string, string]> = [];
   if (user.content.trim() && user.content !== MUSE_BRAIN_DOC_SPECS.user.defaultContent)
-    chunks.push([PROFILE, user.content.trim()]);
+    chunks.push([PROFILE, demoteEmbeddedHeadings(user.content.trim())]);
   const defaultToolLines = new Set(
     MUSE_BRAIN_DOC_SPECS.tools.defaultContent.split("\n").map((l) => l.trim()),
   );
-  const drives = tools.content
+  const customToolRules = tools.content
     .split("\n")
-    .filter((l) => !defaultToolLines.has(l.trim()))
+    .filter((l) => l.trim() && !defaultToolLines.has(l.trim()) && !/^#/.test(l.trim()))
     .flatMap((l) => l.split(/[；;]/))
-    .filter((l) => /网盘|夸克|115|123|光鸭|天翼|UC盘/i.test(l) && !/^#/.test(l));
-  if (drives.length) chunks.push([RULES, drives.join("\n")]);
+    .map((l) => l.replace(/^\s*[-*•·]\s*/, "").trim())
+    .filter((l) => l && !/主力观影设备|Apple\s*TV|Infuse|IINA|PotPlayer|\bmpv\b|播放器/i.test(l));
+  if (customToolRules.length)
+    chunks.push([RULES, customToolRules.map((l) => `- ${l}`).join("\n")]);
   for (const m of memories)
     if (!/^device:/i.test(m.key) && m.content.trim())
       chunks.push([
@@ -272,24 +275,35 @@ async function readWorkspace(
   include: (f: Meta) => boolean,
 ): Promise<File[]> {
   return serial(id, async () => {
-    const s = await state(repo, id);
-    if (!s.before && !s.readonly && !(await commit(repo, id, null, s.entries, s.meta))) {
-      const migrated = await state(repo, id);
-      return Promise.all(
-        migrated.meta.map((f) => (include(f) ? migrated.materialize(f) : { ...f, content: "" })),
-      );
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const s = await state(repo, id);
+        if (!s.before && !s.readonly && !(await commit(repo, id, null, s.entries, s.meta))) {
+          const migrated = await state(repo, id);
+          return await Promise.all(
+            migrated.meta.map((f) => (include(f) ? migrated.materialize(f) : { ...f, content: "" })),
+          );
+        }
+        return await Promise.all(s.meta.map((f) => (include(f) ? s.materialize(f) : { ...f, content: "" })));
+      } catch (err) {
+        if (attempt < 2 && err instanceof Error && err.message === "工作区版本已变化，请重试") {
+          continue;
+        }
+        throw err;
+      }
     }
-    return Promise.all(s.meta.map((f) => (include(f) ? s.materialize(f) : { ...f, content: "" })));
+    throw new Error("工作区版本已变化，请重试");
   });
 }
 export function legacyMemoryRecords(files: File[], accountId: string) {
-  return workspaceMemoryLines(files).map(({ key: prefix, file, content }) => {
-    const key = `${prefix}:${readTokenFor(file.path + "\n" + content)}`;
+  return workspaceMemoryLines(files).map(({ key: prefix, file, content, rawLine }) => {
+    const key = `${prefix}:${readTokenFor(file.path + "\n" + rawLine)}`;
     return {
       accountId,
       id: `${accountId}:${key}`,
       key,
       content,
+      rawLine,
       path: file.path,
       readToken: file.readToken,
       updatedAt: file.updatedAt ?? "",
@@ -297,11 +311,21 @@ export function legacyMemoryRecords(files: File[], accountId: string) {
   });
 }
 export const loadCueWorkspace = (repo: WorkspaceRepo, id: string) => readWorkspace(repo, id, () => true);
+export const loadCueWorkspaceMemories = (repo: WorkspaceRepo, id: string) =>
+  readWorkspace(repo, id, (f) => f.path === "MEMORY.md" || f.kind === "memory");
 export async function clearWorkspaceMemories(repo: WorkspaceRepo, id: string) {
   return serial(id, async () => {
     if (isDemoMode() || unauthenticated(id)) throw new Error("工作区只读");
     const s = await state(repo, id);
-    const root = defaultWorkspace().find((f) => f.path === "MEMORY.md")!;
+    const defaultRoot = defaultWorkspace().find((f) => f.path === "MEMORY.md")!;
+    const existingMeta = s.meta.find((f) => f.path === "MEMORY.md");
+    const existingRoot = existingMeta ? await s.materialize(existingMeta) : defaultRoot;
+    const preservedContent = preserveRulesOnMemoryReset(existingRoot.content);
+    const root = withContent(
+      defaultRoot,
+      preservedContent,
+      preservedContent === DEFAULT_MEMORY ? null : existingRoot.updatedAt,
+    );
     const entries: Entries = {
       ...s.entries,
       ...syncRuntimeSettingsFromMemoryMd(root.content),
@@ -347,6 +371,7 @@ interface Context {
   expectedThreadEpoch?: string | null | undefined;
   user?: boolean;
   allowSoul?: boolean;
+  allowDelete?: boolean;
   tainted?: () => boolean;
   signal?: AbortSignal;
   nowIso?: string | undefined;
@@ -385,7 +410,7 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
       return failure("file_limit");
     let next = { ...base };
     if (
-      (op === "delete" && base.builtin) ||
+      (op === "delete" && (base.builtin || ctx.allowDelete === false)) ||
       (op === "reset" && !base.builtin) ||
       (op === "lock" && base.kind !== "skill")
     )
@@ -482,6 +507,7 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
       changeSummary: `${verb} ${path}${changedLine ? `：${changedLine}` : ""}`,
       readToken: next.readToken,
       updatedAt: next.updatedAt,
+      file: next,
     };
   });
 }
@@ -505,30 +531,55 @@ export const updateWorkspacePreferences = (
     { path: "MEMORY.md", op: "write", transform: (md) => applyAcquisitionChange(md, change) },
     { ...(tainted ? { tainted } : {}) },
   );
-export const mergeWorkspaceNotes = (
+export async function mergeWorkspaceNotes(
   repo: WorkspaceRepo,
   id: string,
   notes: Array<{ key: string; content: string }>,
   expectedThreadEpoch?: string | null,
-) =>
-  mutate(
+) {
+  let insertedCount = 0;
+  const result = await mutate(
     repo,
     id,
     {
       path: "MEMORY.md",
       op: "write",
-      transform: (md) =>
-        notes.reduce(
-          (out, n) =>
-            /^device:/.test(n.key) || !n.content.trim() || out.includes(n.content)
-              ? out
-              : addSectionText(
-                  out,
-                  n.key.startsWith("avoid:") ? AVOID : n.key.startsWith("language:") ? RULES : PROFILE,
-                  `- ${n.content.trim()}`,
-                ),
-          md,
-        ),
+      transform: (md) => {
+        insertedCount = 0;
+        const existingBullets = new Set(
+          md
+            .split("\n")
+            .map((l) => l.replace(/^\s*[-*•·]\s*/, "").trim().toLowerCase())
+            .filter(Boolean),
+        );
+        return notes.reduce((out, n) => {
+          if (/^device:/i.test(n.key)) return out;
+          const singleLine = n.content
+            .replace(/[\r\n]+/g, " ")
+            .replace(/^\s*[-*•·]\s*/, "")
+            .trim()
+            .slice(0, 240);
+          if (
+            !singleLine ||
+            /^(?:字幕与语言偏好|默认画质偏好|画质与选源策略|自定义选源规则|免打扰与安静时段)[：:]/.test(
+              singleLine,
+            )
+          ) {
+            return out;
+          }
+          const normalized = singleLine.toLowerCase();
+          if (existingBullets.has(normalized)) return out;
+          existingBullets.add(normalized);
+          insertedCount += 1;
+          return addSectionText(
+            out,
+            n.key.startsWith("avoid:") ? AVOID : n.key.startsWith("language:") ? RULES : PROFILE,
+            `- ${singleLine}`,
+          );
+        }, md);
+      },
     },
     { expectedThreadEpoch },
   );
+  return result.ok ? { ...result, insertedCount } : result;
+}

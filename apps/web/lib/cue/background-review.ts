@@ -87,7 +87,7 @@ export function createBackgroundReviewTools(opts: {
   accountId: string;
   signal: AbortSignal;
 }) {
-  return workspaceTools(opts.repo, opts.accountId, { signal: opts.signal });
+  return workspaceTools(opts.repo, opts.accountId, { signal: opts.signal, allowDelete: false });
 }
 
 export function startBackgroundReview(input: BackgroundReviewInput): {

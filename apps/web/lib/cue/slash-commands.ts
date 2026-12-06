@@ -909,12 +909,42 @@ export async function executeCueSlashCommand(
 
     case "memory": {
       const q = parsed.args.trim().toLowerCase();
-      const hits = (options.workspaceFiles ?? []).filter(f => f.path === "MEMORY.md" || f.kind === "memory").flatMap(f => {
-        const whole = !q || `${f.path} ${f.title} ${f.subtitle}`.toLowerCase().includes(q);
-        const text = whole ? f.content : f.content.split("\n").filter(l => l.toLowerCase().includes(q)).join("\n");
-        return text ? [`**${f.title}（${f.path}）**\n${text}`] : [];
+      const memFiles = (options.workspaceFiles ?? []).filter(
+        (f) => f.path === "MEMORY.md" || f.kind === "memory",
+      );
+      if (!q) {
+        const root = memFiles.find((f) => f.path === "MEMORY.md");
+        const topics = memFiles.filter((f) => f.kind === "memory");
+        const sections = [
+          root ? `**${root.title}（${root.path}）**\n${root.content.slice(0, 2400)}` : "",
+          topics.length > 0
+            ? [
+                `**专题记忆档案（共 ${topics.length} 份）**`,
+                ...topics.map((t) => `- **${t.title}**（\`${t.path}\`）— ${t.subtitle}`),
+              ].join("\n")
+            : "",
+        ].filter(Boolean);
+        return {
+          kind: "reply",
+          command: "memory",
+          text: sections.join("\n\n") || "当前尚无已记住的观影记忆。",
+        };
+      }
+      const hits = memFiles.flatMap((f) => {
+        const metaMatch = `${f.path} ${f.title} ${f.subtitle}`.toLowerCase().includes(q);
+        const matchedLines = f.content
+          .split("\n")
+          .filter((l) => l.toLowerCase().includes(q))
+          .slice(0, 12)
+          .join("\n");
+        const excerpt = matchedLines || (metaMatch ? f.content.slice(0, 600) : "");
+        return excerpt ? [`**${f.title}（${f.path}）**\n${excerpt}`] : [];
       });
-      return { kind: "reply", command: "memory", text: hits.join("\n\n") || `未找到包含「${parsed.args}」的观影记忆。` };
+      return {
+        kind: "reply",
+        command: "memory",
+        text: hits.slice(0, 8).join("\n\n") || `未找到包含「${parsed.args}」的观影记忆。`,
+      };
     }
     case "skills": {
       const skills = (options.workspaceFiles ?? []).filter(f => f.kind === "skill");

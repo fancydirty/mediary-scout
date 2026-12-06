@@ -1,4 +1,4 @@
-import { loadCueWorkspace, legacyMemoryRecords, editWorkspaceFromUser, clearWorkspaceMemories, mergeWorkspaceNotes } from "../../../../lib/cue/cue-workspace";
+import { loadCueWorkspaceMemories, legacyMemoryRecords, editWorkspaceFromUser, clearWorkspaceMemories, mergeWorkspaceNotes } from "../../../../lib/cue/cue-workspace";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { isDemoMode } from "../../../../lib/demo-mode";
@@ -20,7 +20,7 @@ export async function GET() {
   if (!isDemoMode() && (!accountId || accountId === "acct_unauthenticated")) {
     return NextResponse.json({ error: "请先登录" }, { status: 401 });
   }
-  const memories = legacyMemoryRecords(await loadCueWorkspace(repo, accountId), accountId);
+  const memories = legacyMemoryRecords(await loadCueWorkspaceMemories(repo, accountId), accountId);
   return NextResponse.json({ memories }, { headers: { "Cache-Control": "no-store" } });
 }
 
@@ -46,14 +46,15 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "偏好记忆内容无效（需 2–200 字）" }, { status: 400 });
   }
   const repo = getWorkflowRepository();
-  const { key, content } = parsed.data;
+  const { key } = parsed.data;
+  const content = parsed.data.content.replace(/[\r\n]+/g, " ").trim();
   if (key.startsWith("device:")) return NextResponse.json({ error: "不记录设备档案" }, { status: 400 });
-  const current = legacyMemoryRecords(await loadCueWorkspace(repo, accountId), accountId).find(m => m.key === key);
+  const current = legacyMemoryRecords(await loadCueWorkspaceMemories(repo, accountId), accountId).find(m => m.key === key);
   const result = current
-    ? await editWorkspaceFromUser(repo, accountId, { path: current.path, op: "patch", oldString: current.content, newString: content, readToken: current.readToken })
+    ? await editWorkspaceFromUser(repo, accountId, { path: current.path, op: "patch", oldString: current.rawLine, newString: `- ${content}`, readToken: current.readToken })
     : await mergeWorkspaceNotes(repo, accountId, [{ key, content }]);
   if (!result.ok) return NextResponse.json({ error: result.reason }, { status: 409 });
-  const memory = legacyMemoryRecords(await loadCueWorkspace(repo, accountId), accountId).find(m => m.content === content);
+  const memory = legacyMemoryRecords(await loadCueWorkspaceMemories(repo, accountId), accountId).find(m => m.content === content);
   return NextResponse.json({ ok: true, memory });
 }
 
@@ -80,8 +81,19 @@ export async function DELETE(request: NextRequest) {
   if (!key) {
     return NextResponse.json({ error: "缺少要删除的偏好标识" }, { status: 400 });
   }
-  const current = legacyMemoryRecords(await loadCueWorkspace(repo, accountId), accountId).find(m => m.key === key);
+  const current = legacyMemoryRecords(await loadCueWorkspaceMemories(repo, accountId), accountId).find(m => m.key === key);
   if (!current) return NextResponse.json({ error: "记忆已变化" }, { status: 404 });
-  const result = await editWorkspaceFromUser(repo, accountId, { path: current.path, op: "patch", readToken: current.readToken, oldString: `- ${current.content}`, newString: "" });
+  const result = await editWorkspaceFromUser(repo, accountId, {
+    path: current.path,
+    op: "write",
+    readToken: current.readToken,
+    transform: (md) => {
+      const lines = md.split("\n");
+      const idx = lines.findIndex((l) => l === current.rawLine);
+      if (idx < 0) return md;
+      lines.splice(idx, 1);
+      return lines.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd();
+    },
+  });
   return NextResponse.json(result, { status: result.ok ? 200 : 409 });
 }

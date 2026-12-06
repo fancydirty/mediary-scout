@@ -398,7 +398,7 @@ export async function DELETE(request: NextRequest) {
   if (!repo.clearMuseMessages) {
     return NextResponse.json({ error: "当前存储不支持清空对话" }, { status: 501 });
   }
-  if (!keepMemories && (!repo.listUserMemories || !repo.deleteUserMemory)) {
+  if (!keepMemories && !repo.compareAndSetAccountSettingsBatch && (!repo.listUserMemories || !repo.deleteUserMemory)) {
     return NextResponse.json({ error: "当前存储不支持清空偏好记忆" }, { status: 501 });
   }
   await repo.clearMuseMessages(accountId);
@@ -413,11 +413,15 @@ export async function DELETE(request: NextRequest) {
       }`,
     );
   });
-  if (!keepMemories && repo.listUserMemories && repo.deleteUserMemory) {
-    await clearWorkspaceMemories(repo, accountId);
-    const mems = await repo.listUserMemories(accountId);
-    for (const mem of mems) {
-      await repo.deleteUserMemory(accountId, mem.key);
+  if (!keepMemories) {
+    if (repo.compareAndSetAccountSettingsBatch) {
+      await clearWorkspaceMemories(repo, accountId);
+    }
+    if (repo.listUserMemories && repo.deleteUserMemory) {
+      const mems = await repo.listUserMemories(accountId);
+      for (const mem of mems) {
+        await repo.deleteUserMemory(accountId, mem.key);
+      }
     }
   }
   return NextResponse.json({ ok: true, keptMemories: keepMemories });

@@ -22,7 +22,7 @@ import {
   resolveAgentModelConfig,
 } from "../workflow-runtime";
 import { legacyBrainDocs, type CueBrainDocRecord } from "./brain-files";
-import { loadCueWorkspace, legacyMemoryRecords, type CueWorkspaceFileRecord } from "./cue-workspace";
+import { defaultWorkspace, loadCueWorkspace, legacyMemoryRecords, UnsafeLegacyWorkspaceError, type CueWorkspaceFileRecord } from "./cue-workspace";
 import { CUE_SKILL_SLUGS } from "./shared";
 import type { CueSkillRecord, CueUIMessage } from "./cue-tools";
 import {
@@ -289,7 +289,13 @@ export async function loadCueHistoryData(options?: {
           since: notificationWindowSince(),
         })
       : Promise.resolve([]),
-    loadCueWorkspace(repo, accountId),
+    loadCueWorkspace(repo, accountId).catch((err) => {
+      if (err instanceof UnsafeLegacyWorkspaceError) {
+        console.warn(`[cue] unsafe legacy workspace skipped during history load: ${err.message}`);
+        return defaultWorkspace();
+      }
+      throw err;
+    }),
     authed ? repo.listConnectedStorages(accountId) : Promise.resolve([]),
     authed ? repo.listActiveWorkflowRuns(scope) : Promise.resolve([]),
     authed && repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),

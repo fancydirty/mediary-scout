@@ -3,7 +3,7 @@ import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
-  MAX_CUE_BRAIN_DOC_CHARS,
+  BrainDocMutationError,
   CueBrainDocIdSchema,
   isCueBrainDocId,
   legacyBrainDocs,
@@ -19,7 +19,7 @@ import {
 
 const SaveBrainDocSchema = z.object({
   docId: CueBrainDocIdSchema,
-  content: z.string().max(MAX_CUE_BRAIN_DOC_CHARS),
+  content: z.string().max(6000),
 });
 
 export async function GET() {
@@ -57,9 +57,21 @@ export async function PUT(request: NextRequest) {
   if (!parsed.success || parsed.data.docId === "tools") {
     return NextResponse.json({ error: "档案内容无效（最多 4000 字）" }, { status: 400 });
   }
+  const maxAllowed = parsed.data.docId === "soul" ? 4000 : 6000;
+  if (parsed.data.content.length > maxAllowed) {
+    return NextResponse.json({ error: `档案内容无效（最多 ${maxAllowed} 字）` }, { status: 400 });
+  }
   const repo = getWorkflowRepository();
-  const doc = await saveCueBrainDoc(repo, accountId, parsed.data.docId, parsed.data.content);
-  return NextResponse.json({ ok: true, doc }, { headers: { "Cache-Control": "no-store" } });
+  try {
+    const doc = await saveCueBrainDoc(repo, accountId, parsed.data.docId, parsed.data.content);
+    return NextResponse.json({ ok: true, doc }, { headers: { "Cache-Control": "no-store" } });
+  } catch (err) {
+    if (err instanceof BrainDocMutationError) {
+      const status = err.reason === "stale_token" || err.reason === "locked" ? 409 : 400;
+      return NextResponse.json({ error: err.reason }, { status });
+    }
+    throw err;
+  }
 }
 
 export async function DELETE(request: NextRequest) {
@@ -79,6 +91,14 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: "缺少有效的档案标识" }, { status: 400 });
   }
   const repo = getWorkflowRepository();
-  const doc = await resetCueBrainDoc(repo, accountId, docId);
-  return NextResponse.json({ ok: true, doc }, { headers: { "Cache-Control": "no-store" } });
+  try {
+    const doc = await resetCueBrainDoc(repo, accountId, docId);
+    return NextResponse.json({ ok: true, doc }, { headers: { "Cache-Control": "no-store" } });
+  } catch (err) {
+    if (err instanceof BrainDocMutationError) {
+      const status = err.reason === "stale_token" || err.reason === "locked" ? 409 : 400;
+      return NextResponse.json({ error: err.reason }, { status });
+    }
+    throw err;
+  }
 }

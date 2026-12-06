@@ -563,11 +563,19 @@ async function runCompactMuseThreadCore(
 
       const structured = parseCompactionJson(res.text);
       // A folded web/image turn remains untrusted even after the live turn guard is gone.
-      if (!delta.some(m => /(?:tool-|")(?:readWebPage|webSearchMedia)"|"(?:file|image)"|untrusted_(?:web|media)|data-cue-(?:focused-media|external-read)/.test(m.partsJson)) && Array.isArray(structured?.memoriesToSave)) {
-        notes = structured.memoriesToSave.slice(0, 4).flatMap(m => {
-          if (!m || typeof m.content !== "string" || !m.content.trim() || m.key?.startsWith("device:")) return [];
-          const key = m.key?.match(/^(taste|avoid|language):/)?.[0] ?? `${inferMemoryPrefix(m.content)}:`;
-          return [{ key, content: m.content.trim() }];
+      const hasUntrustedInDelta = delta.some((m) =>
+        /(?:tool-|")(?:readWebPage|webSearchMedia)"|"(?:file|image)"|untrusted_(?:web|media)|data-cue-(?:focused-media|external-read)/.test(
+          m.partsJson,
+        ),
+      );
+      if (!hasUntrustedInDelta && Array.isArray(structured?.memoriesToSave)) {
+        notes = structured.memoriesToSave.slice(0, 4).flatMap((m) => {
+          if (!m || typeof m.content !== "string") return [];
+          const cleanContent = m.content.replace(/[\r\n]+/g, " ").trim();
+          const rawKey = typeof m.key === "string" ? m.key : "";
+          if (!cleanContent || rawKey.startsWith("device:")) return [];
+          const key = rawKey.match(/^(taste|avoid|language):/)?.[0] ?? `${inferMemoryPrefix(cleanContent)}:`;
+          return [{ key, content: cleanContent }];
         });
       }
       let candidateSummary = "";

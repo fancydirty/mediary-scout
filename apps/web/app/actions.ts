@@ -607,10 +607,21 @@ export async function savePreferredLanguageAction(
       "../lib/workflow-runtime"
     );
     const repository = getWorkflowRepository();
+    const accountId = await requireAuthenticatedAccountId();
+    const trimmed = language.trim();
+    if (repository.compareAndSetAccountSettingsBatch) {
+      const { updateWorkspacePreferences } = await import("../lib/cue/cue-workspace");
+      const res = await updateWorkspacePreferences(repository, accountId, { preferredLanguage: trimmed || "中文" });
+      if (!res.ok) return { success: false, message: `保存失败：${res.reason}` };
+      if (!trimmed) {
+        await repository.setAccountSetting(accountId, PREFERRED_LANGUAGE_SETTING_KEY, "");
+      }
+      return { success: true };
+    }
     await repository.setAccountSetting(
-      await requireAuthenticatedAccountId(),
+      accountId,
       PREFERRED_LANGUAGE_SETTING_KEY,
-      language.trim(),
+      trimmed,
     );
     return { success: true };
   } catch (error) {
@@ -633,6 +644,16 @@ export async function saveQualityPreferenceAction(
     const accountId = await requireAuthenticatedAccountId();
     const trimmed = quality.trim();
     const normalizedQuality = trimmed === "high" || trimmed === "medium" ? trimmed : "";
+    if (repository.compareAndSetAccountSettingsBatch) {
+      const { updateWorkspacePreferences } = await import("../lib/cue/cue-workspace");
+      const watchMode = normalizedQuality === "high" ? "4k" : normalizedQuality === "medium" ? "1080p" : "any";
+      const res = await updateWorkspacePreferences(repository, accountId, { qualityWatchMode: watchMode });
+      if (!res.ok) return { success: false, message: `保存失败：${res.reason}` };
+      if (!normalizedQuality) {
+        await repository.setAccountSetting(accountId, QUALITY_PREFERENCE_SETTING_KEY, "");
+      }
+      return { success: true };
+    }
     // Match `/api/cue/preferences` `qualityWatchMode` semantics: switching to 4K / 1080p / 不限
     // clears any custom `selection_preference` override so the chosen quality mode genuinely applies.
     if (repository.setAccountSettingsBatch) {
@@ -706,7 +727,14 @@ export async function saveSelectionPreferenceAction(
       SELECTION_PREFERENCE_SETTING_KEY,
     } = await import("../lib/workflow-runtime");
     const accountId = await requireAuthenticatedAccountId();
-    await getWorkflowRepository().setAccountSetting(
+    const repository = getWorkflowRepository();
+    if (repository.compareAndSetAccountSettingsBatch) {
+      const { updateWorkspacePreferences } = await import("../lib/cue/cue-workspace");
+      const res = await updateWorkspacePreferences(repository, accountId, { selectionPreference: normalized });
+      if (!res.ok) return { success: false, message: `保存失败：${res.reason}` };
+      return { success: true };
+    }
+    await repository.setAccountSetting(
       accountId,
       SELECTION_PREFERENCE_SETTING_KEY,
       normalized,

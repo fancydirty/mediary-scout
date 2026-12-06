@@ -862,7 +862,7 @@ async function executeCueChannelTurnInner(params: {
     }
   }));
   const tools = createCueTools({
-    activeUserText: cleanText,
+    activeUserText: effectiveCleanText,
     turnGuard,
     repo,
     accountId,

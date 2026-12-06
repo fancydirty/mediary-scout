@@ -1,4 +1,4 @@
-import { loadCueWorkspace, legacyMemoryRecords, mergeWorkspaceNotes } from "../../../../../lib/cue/cue-workspace";
+import { loadCueWorkspaceMemories, legacyMemoryRecords, mergeWorkspaceNotes } from "../../../../../lib/cue/cue-workspace";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { createAgentModel, llmConfigError } from "@media-track/workflow";
 import type { LanguageModel } from "ai";
@@ -78,5 +78,5 @@ export async function POST(request: NextRequest) {
   if (!notes.length) return NextResponse.json({ error: "没有可导入的观影偏好" }, { status: 400, headers: NO_STORE });
   const r = await mergeWorkspaceNotes(repo, accountId, notes);
   if (!r.ok) return NextResponse.json({ error: r.reason }, { status: 400, headers: NO_STORE });
-  return NextResponse.json({ ok: true, importedCount: notes.length, usedLlm, summary: "已整理进记忆总纲", memories: legacyMemoryRecords(await loadCueWorkspace(repo, accountId), accountId) }, { headers: NO_STORE });
+  return NextResponse.json({ ok: true, importedCount: r.insertedCount, usedLlm, summary: r.insertedCount > 0 ? "已整理进记忆总纲" : "所选偏好已在记忆总纲中", memories: legacyMemoryRecords(await loadCueWorkspaceMemories(repo, accountId), accountId) }, { headers: NO_STORE });
 }

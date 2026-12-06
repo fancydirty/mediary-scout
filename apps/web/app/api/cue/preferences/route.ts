@@ -149,7 +149,10 @@ export async function PUT(request: NextRequest) {
   }
 
   const result = await updateWorkspacePreferences(getWorkflowRepository(), accountId, { preferredLanguage, selectionPreference, qualityWatchMode });
-  if (!result.ok) return NextResponse.json({ error: result.reason }, { status: 400, headers: NO_STORE });
+  if (!result.ok) {
+    const status = result.reason === "stale_token" || result.reason === "locked" ? 409 : 400;
+    return NextResponse.json({ error: result.reason }, { status, headers: NO_STORE });
+  }
 
   const payload = await readPreferencesPayload(accountId);
   return NextResponse.json({ ok: true, ...payload }, { headers: NO_STORE });

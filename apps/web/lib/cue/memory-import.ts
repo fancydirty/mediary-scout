@@ -46,7 +46,7 @@ export function inferMemoryPrefix(text: string): "taste" | "avoid" | "language" 
   // 1. Positive override (double-negative): not an avoid rule; continue to remaining categories.
   const hasPositiveOverride = /不讨厌|不排斥|不介意|不拒绝|并不怕|不怕/.test(text);
   // 2. Language / subtitle / dubbing ("不要国配" is a language preference, not genre avoid).
-  if (/字幕|原声|国配|粤语|日语|英语|双语|简繁|简体|繁体|配音|ASS|SRT/i.test(text)) {
+  if (/字幕|原声|国配|粤语|日语|英语|双语|简繁|简体|繁体|配音|\b(?:ass|ssa|srt)\b/i.test(text)) {
     return "language";
   }
   // 3. Explicit avoidance intent ONLY (bare genre words like 恐怖/血腥/惊悚 never trigger avoid).
@@ -61,24 +61,15 @@ export function inferMemoryPrefix(text: string): "taste" | "avoid" | "language" 
 }
 
 const LIST_BULLET_PREFIX_RE = /^\s*(?:[-*•·]\s+|\d+[.、)）]\s*)/;
+const EPHEMERAL_MOOD_RE = /^(?:今晚|今天晚上|这周末|刚才|现在)(?:有点|比较|只想|想看|来部)/;
 
 export function deterministicExtractImportedMemories(
   rawText: string,
 ): Array<{ key: string; content: string }> {
-  const lines = rawText
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((line) => line.replace(LIST_BULLET_PREFIX_RE, "").trim())
-    .filter(
-      (line) =>
-        line.length >= 2 &&
-        !/^#+\s/.test(line) &&
-        !/^(?:口味偏好|明确避雷|语言与字幕|观影设备与场景)[:：]?$/.test(line),
-    );
-
   const out: Array<{ key: string; content: string }> = [];
   const seen = new Set<string>();
   let currentPrefix: "taste" | "avoid" | "language" | "device" | null = null;
+  let nonDeviceCount = 0;
 
   for (const rawLine of rawText.replace(/\r\n/g, "\n").split("\n")) {
     const trimmed = rawLine.trim();
@@ -108,22 +99,17 @@ export function deterministicExtractImportedMemories(
       }
     }
     const clean = trimmed.replace(LIST_BULLET_PREFIX_RE, "").trim().slice(0, 200);
-    if (clean.length < 2 || clean.startsWith("#")) continue;
+    if (clean.length < 2 || clean.startsWith("#") || EPHEMERAL_MOOD_RE.test(clean)) continue;
+    const prefix = currentPrefix ?? inferMemoryPrefix(clean);
     const fp = normalizeMemoryFingerprint(clean);
     if (!fp || seen.has(fp)) continue;
     seen.add(fp);
-    const prefix = currentPrefix ?? inferMemoryPrefix(clean);
     const hash = createHash("sha256").update(clean, "utf8").digest("hex").slice(0, 8);
     out.push({ key: `${prefix}:imp_${hash}`, content: clean });
-    if (out.length >= 20) break;
+    if (prefix !== "device") nonDeviceCount += 1;
+    if (nonDeviceCount >= 20) break;
   }
 
-  if (out.length === 0 && lines.length > 0) {
-    const first = lines[0]!.slice(0, 200);
-    const prefix = inferMemoryPrefix(first);
-    const hash = createHash("sha256").update(first, "utf8").digest("hex").slice(0, 8);
-    out.push({ key: `${prefix}:imp_${hash}`, content: first });
-  }
   return out;
 }
 
