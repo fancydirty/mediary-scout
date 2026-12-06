@@ -4,8 +4,11 @@ import type { JSX } from "react";
 import { Streamdown, type Components } from "streamdown";
 import { cn } from "../../lib/cn";
 
-const WORKSPACE_MEMORY_LINK_RE = /^(?:\.\/)?(memories\/[a-z0-9][a-z0-9-]{1,47}\.md)$/;
-const SAFE_EXTERNAL_HTTP_RE = /^https?:\/\//i;
+const INTERNAL_WORKSPACE_LINK_MD_RE =
+  /(?<!!)(\[[^\]]+\])\((?:\.\/)?(memories\/[a-z0-9][a-z0-9-]{1,47}\.md)\)/gi;
+const WORKSPACE_MEMORY_LINK_RE =
+  /^(?:https:\/\/cue-workspace\.local\/|\.?\/)?(memories\/[a-z0-9][a-z0-9-]{1,47}\.md)$/i;
+const SAFE_EXTERNAL_HTTP_RE = /^https?:\/\/(?!cue-workspace\.local\b)/i;
 const SUPPRESSED_IMAGE_COMPONENTS: Components = {
   img: () => null,
 };
@@ -21,7 +24,7 @@ function buildMarkdownComponents(
       const cleanHref = typeof href === "string" ? href.trim() : "";
       const m = WORKSPACE_MEMORY_LINK_RE.exec(cleanHref);
       if (m?.[1]) {
-        const targetPath = m[1];
+        const targetPath = m[1].toLowerCase();
         return (
           <button
             type="button"
@@ -70,6 +73,13 @@ export function CueMarkdown(props: {
   onOpenWorkspacePath?: ((path: string) => void) | undefined;
 }): JSX.Element {
   const { children, variant = "document", className, disabled, onOpenWorkspacePath } = props;
+  const normalizedChildren = onOpenWorkspacePath
+    ? children.replace(
+        INTERNAL_WORKSPACE_LINK_MD_RE,
+        (_full, bracketedLabel: string, relPath: string) =>
+          `${bracketedLabel}(https://cue-workspace.local/${relPath.toLowerCase()})`,
+      )
+    : children;
   return (
     <Streamdown
       mode="static"
@@ -77,7 +87,7 @@ export function CueMarkdown(props: {
       components={buildMarkdownComponents(onOpenWorkspacePath, disabled)}
       className={cn(variant === "document" ? DOCUMENT_TYPOGRAPHY_CLASS : undefined, className)}
     >
-      {children}
+      {normalizedChildren}
     </Streamdown>
   );
 }

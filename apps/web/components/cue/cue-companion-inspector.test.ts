@@ -380,10 +380,14 @@ describe("Cue Markdown workspace", () => {
     const requests = stubWorkspace();
     const view = inspectorHarness();
     view.click(/记忆索引/);
-    expect(view.markdown()).toBe(memory.content);
+    expect(view.markdown()).toBe(
+      memory.content.replace("(memories/slow-cinema.md)", "(https://cue-workspace.local/memories/slow-cinema.md)"),
+    );
     const linkRenderer = h.streamdownCalls[0]?.components?.a;
     expect(linkRenderer).toBeDefined();
-    const linkBtn = walkTree(linkRenderer!({ href: "memories/slow-cinema.md", children: "慢电影" }) as ReactNode).find((el) => el.type === "button");
+    const linkBtn = walkTree(
+      linkRenderer!({ href: "https://cue-workspace.local/memories/slow-cinema.md", children: "慢电影" }) as ReactNode,
+    ).find((el) => el.type === "button");
     expect(linkBtn).toBeDefined();
     (linkBtn!.props.onClick as () => void)();
     expect(view.markdown()).toBe(topic.content);
@@ -392,6 +396,7 @@ describe("Cue Markdown workspace", () => {
     expect(view.snapshot().some((el) => el.text.includes("关于此文件"))).toBe(true);
     expect(view.snapshot().some((el) => el.type === "textarea")).toBe(false);
     view.click("编辑");
+    expect(view.field("Markdown 正文").props.value).toBe(memory.content);
     expect(view.field("Markdown 正文").props.maxLength).toBe(memory.maxChars);
     view.change("Markdown 正文", "# 第一次保存");
     view.submit("保存更改");
@@ -410,7 +415,11 @@ describe("Cue Markdown workspace", () => {
     view.click("恢复默认");
     expect(requests).toHaveLength(4);
     view.click("确认恢复默认");
-    await vi.waitFor(() => expect(view.markdown()).toBe(memory.content));
+    await vi.waitFor(() =>
+      expect(view.markdown()).toBe(
+        memory.content.replace("(memories/slow-cinema.md)", "(https://cue-workspace.local/memories/slow-cinema.md)"),
+      ),
+    );
     expect(requests.slice(4).map(({ method, url }) => [method, url])).toEqual([
       ["DELETE", "/api/cue/workspace?path=MEMORY.md&readToken=0000000000000003"], ["GET", "/api/cue/workspace"],
     ]);

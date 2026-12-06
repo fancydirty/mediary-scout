@@ -20,6 +20,7 @@ import {
   MAX_TOPIC_FILES,
   MAX_TOPIC_MEMORY_CHARS,
   demoteEmbeddedHeadings,
+  mergeProactiveIntoRulesSection,
   preserveRulesOnMemoryReset,
   reconcileTopicIndex,
   stripTopicIndexSection,
@@ -264,9 +265,7 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
     qualityWatchMode: quality === "high" ? "4k" : quality === "medium" ? "1080p" : undefined,
   });
   if (proactive.content.trim() && proactive.content !== MUSE_BRAIN_DOC_SPECS.proactive.defaultContent) {
-    const nextProactive =
-      md.replace(/\n- 免打扰与安静时段：[^\n]+/, "") +
-      `\n\n${demoteEmbeddedHeadings(proactive.content.trim())}`;
+    const nextProactive = mergeProactiveIntoRulesSection(md, proactive.content);
     if (nextProactive.length <= 2400) md = nextProactive;
   }
 
@@ -286,11 +285,20 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
         ),
     );
 
+  const seenBullets = new Set(
+    md
+      .split("\n")
+      .map((l) => l.replace(/^\s*[-*•·]\s*/, "").trim().toLowerCase())
+      .filter(Boolean),
+  );
   const overflowAvoid: string[] = [];
   const overflowRules: string[] = [];
   const tasteBullets: string[] = [];
 
   for (const ruleLine of customToolRules) {
+    const norm = ruleLine.toLowerCase();
+    if (seenBullets.has(norm)) continue;
+    seenBullets.add(norm);
     const candidate = addSectionText(md, RULES, `- ${ruleLine}`);
     if (candidate.length <= 2400 && overflowRules.length === 0) md = candidate;
     else overflowRules.push(`- ${ruleLine}`);
@@ -299,6 +307,9 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
   for (const m of memories) {
     if (/^device:/i.test(m.key) || !m.content.trim()) continue;
     const clean = m.content.trim();
+    const norm = clean.toLowerCase();
+    if (seenBullets.has(norm)) continue;
+    seenBullets.add(norm);
     if (m.key.startsWith("language:")) {
       const candidate = addSectionText(md, RULES, `- ${clean}`);
       if (candidate.length <= 2400 && overflowRules.length === 0) md = candidate;
