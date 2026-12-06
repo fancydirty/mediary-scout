@@ -6,13 +6,15 @@ export type ConnectorChannel = z.infer<typeof ConnectorChannelSchema>;
 export const ShareBrandSchema = ConnectorChannelSchema.exclude(["magnet"]);
 export type ShareBrand = z.infer<typeof ShareBrandSchema>;
 
+// Unicode mode matches only lone surrogate code units, not valid astral characters.
+const jsonbString = z.string().refine((value) => !/[\u0000\uD800-\uDFFF]/u.test(value));
 const channels = z.array(ConnectorChannelSchema);
 const semver = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/;
 export const ConnectorManifestSchema = z.object({
   protocol: z.literal("mediary-connector"),
   protocolVersion: z.literal(1),
   id: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/).optional(),
-  name: z.string().min(1).max(64).refine((name) => name.trim().length > 0 && !/[\p{Cc}\p{Bidi_Control}]/u.test(name)),
+  name: jsonbString.min(1).max(64).refine((name) => name.trim().length > 0 && !/[\p{Cc}\p{Bidi_Control}]/u.test(name)),
   version: z.string().max(128).regex(semver),
   capabilities: z.object({ media: channels, subtitles: z.enum(["none", "text-v1"]) }),
 });
@@ -38,13 +40,13 @@ export const ConnectorFaultCodeSchema = z.enum(["upstream", "timeout", "rate_lim
 export type ConnectorFaultCode = z.infer<typeof ConnectorFaultCodeSchema>;
 
 const mediaHitFields = {
-  title: z.string(),
+  title: jsonbString,
   sizeBytes: z.int().nonnegative().optional(),
-  postedAt: z.string().optional(),
+  postedAt: jsonbString.optional(),
 };
 export const ConnectorMediaHitSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("share"), brand: ShareBrandSchema, url: z.string(), password: z.string().optional(), ...mediaHitFields }),
-  z.object({ kind: z.literal("magnet"), infoHash: z.string(), seeders: z.int().nonnegative().optional(), ...mediaHitFields }),
+  z.object({ kind: z.literal("share"), brand: ShareBrandSchema, url: jsonbString, password: jsonbString.optional(), ...mediaHitFields }),
+  z.object({ kind: z.literal("magnet"), infoHash: jsonbString, seeders: z.int().nonnegative().optional(), ...mediaHitFields }),
 ]);
 export type ConnectorMediaHit = z.infer<typeof ConnectorMediaHitSchema>;
 
@@ -66,9 +68,9 @@ export type ConnectorSubtitleSearchRequest = z.infer<typeof ConnectorSubtitleSea
 export const ConnectorSubtitleRefSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 export const ConnectorSubtitleHitSchema = z.object({
   ref: ConnectorSubtitleRefSchema,
-  title: z.string(),
-  lang: z.string(),
-  releaseSite: z.string().optional(),
+  title: jsonbString,
+  lang: jsonbString,
+  releaseSite: jsonbString.optional(),
   voteScore: z.number().optional(),
 });
 export type ConnectorSubtitleHit = z.infer<typeof ConnectorSubtitleHitSchema>;
@@ -80,7 +82,7 @@ export type ConnectorSubtitleFetchRequest = z.infer<typeof ConnectorSubtitleFetc
 export const CONNECTOR_SUBTITLE_TEXT_MAX_BYTES = 4 * 1024 * 1024;
 export const ConnectorSubtitleFileSchema = z.object({
   filename: z.string().min(1).max(255).refine((name) =>
-    !/[/\\:<>"|?*\p{Cc}\p{Bidi_Control}]/u.test(name) && /[^.]\.(srt|ass|ssa|vtt)$/i.test(name)),
+    !/[/\\:<>"|?*\p{Cc}\p{Bidi_Control}\uD800-\uDFFF]/u.test(name) && /[^.]\.(srt|ass|ssa|vtt)$/i.test(name)),
   text: z.string().max(CONNECTOR_SUBTITLE_TEXT_MAX_BYTES),
 }).refine(({ filename, text }) => {
   if (/[\uD800-\uDFFF]/u.test(text) || Buffer.byteLength(text) > CONNECTOR_SUBTITLE_TEXT_MAX_BYTES || text.includes("\0")) return false;
@@ -91,7 +93,11 @@ export const ConnectorSubtitleFileSchema = z.object({
     if (!events) return false;
     const afterEvents = text.slice(events.index + events[0].length);
     const endOfSection = /^[ \t]*\[/m.exec(afterEvents)?.index;
-    return /^Dialogue:[ \t]*\S/im.test(afterEvents.slice(0, endOfSection));
+    return /^Dialogue:[ \t]*[^,\r\n]*,[ \t]*\d+:\d{2}:\d{2}\.\d{2}[ \t]*,[ \t]*\d+:\d{2}:\d{2}\.\d{2}[ \t]*,(?:[^,\r\n]*,){6}/im.test(afterEvents.slice(0, endOfSection));
+  }
+  if (/\.vtt$/i.test(filename)) {
+    return /^\uFEFF?WEBVTT(?:[ \t][^\r\n]*)?\r?(?:\n|$)/.test(text) &&
+      /^\d{2}:\d{2}(?::\d{2})?\.\d{3}[ \t]+-->[ \t]+\d{2}:\d{2}(?::\d{2})?\.\d{3}/m.test(text);
   }
   return /^[ \t]*(?:\d+:)?\d{2}:\d{2}[,.]\d{3}[ \t]+-->[ \t]+(?:\d+:)?\d{2}:\d{2}[,.]\d{3}/m.test(text);
 }, "Invalid UTF-8 subtitle content");

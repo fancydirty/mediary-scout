@@ -22,6 +22,8 @@ import { SubdlSubtitleProvider } from "./subdl-provider.js";
 
 export interface SubtitleProviderConfig {
   connectors?: readonly ConnectorSubtitleProviderOptions[];
+  /** Acquisition runs provide verified context per connector; do not reconstruct it. */
+  deriveConnectorMediaContext?: boolean;
   assrtToken?: string | undefined;
   subdlApiKey?: string | undefined;
   tmdbId?: number | undefined;
@@ -130,11 +132,16 @@ export class CompositeSubtitleProvider implements AssrtProviderPort {
     const route = this.routeById.get(input.id);
     const effectiveSource = syntheticSource(input.id) ?? input.source ?? route?.source ?? "assrt";
     if (effectiveSource === "connector") {
+      // This instance already verified the reference by searching the connector.
+      // Stateless calls still need a valid, unexpired ticket.
+      if (route?.connector && (input.externalId === undefined || input.externalId === route.externalId)) {
+        return route.connector.detail(input.id);
+      }
       if (input.externalId !== undefined) {
         const connector = this.connectors.find((provider) => provider.acceptsTicket(input));
         return connector ? connector.detailByCandidate(input) : [];
       }
-      return route?.connector ? route.connector.detail(input.id) : [];
+      return [];
     }
     const externalId = input.externalId ?? route?.externalId;
 
@@ -183,7 +190,7 @@ export function createSubtitleProviderFromConfig(
   return new CompositeSubtitleProvider({
     connectors: config.connectors?.map((options) => new ConnectorSubtitleProvider({
       ...options,
-      ...(options.mediaContext === undefined && config.tmdbId !== undefined && config.mediaType !== undefined ? {
+      ...(config.deriveConnectorMediaContext !== false && options.mediaContext === undefined && config.tmdbId !== undefined && config.mediaType !== undefined ? {
         mediaContext: {
           tmdbId: config.tmdbId,
           mediaType: config.mediaType,

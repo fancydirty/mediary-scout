@@ -35,6 +35,7 @@ import {
 import { MUSE_ATTACHMENT_ID_RE } from "./attachments-shared";
 import { readMuseAttachment } from "./attachments-store";
 import { rankSubtitleCandidates } from "./subtitle-pick";
+import { hasSubtitleEpisodeSeason, SUBTITLE_EPISODE_SEASON_REQUIRED } from "./shared";
 
 export const MuseActionTypeSchema = z.enum([
   "acquire_movie",
@@ -58,6 +59,8 @@ export const MuseActionInputSchema = z.object({
   episodeNumber: z.number().int().min(1).max(9999).optional(),
   attachmentIds: z.array(z.string().regex(MUSE_ATTACHMENT_ID_RE)).min(1).max(3).optional(),
   episodeCode: z.string().regex(/^S\d{2}E\d{2,4}$/).optional(),
+}).refine((input) => input.action !== "fetch_subtitles" || hasSubtitleEpisodeSeason(input), {
+  path: ["seasonNumber"], message: SUBTITLE_EPISODE_SEASON_REQUIRED,
 });
 
 export type MuseActionInput = z.infer<typeof MuseActionInputSchema>;
@@ -253,6 +256,9 @@ export async function executeMuseAction(params: {
   signal?: AbortSignal | undefined;
 }): Promise<MuseActionExecutionResult> {
   const { input, accountId, scope, toolCallId, signal } = params;
+  if (input.action === "fetch_subtitles" && !hasSubtitleEpisodeSeason(input)) {
+    return { ok: false, status: "invalid_subtitle_scope", httpStatus: 400, message: SUBTITLE_EPISODE_SEASON_REQUIRED };
+  }
   if (signal?.aborted) {
     return {
       ok: false,
@@ -775,6 +781,7 @@ async function performMuseAction(
     title,
     mediaType: normalizedType,
     ...(subtitleSeason !== undefined ? { seasonNumber: subtitleSeason } : {}),
+    ...(episodeNumber > 0 ? { episodeNumber } : {}),
     ...(reason ? { reason } : {}),
     languageMemories,
     candidates: candidates.map((c) => ({
@@ -815,11 +822,11 @@ async function performMuseAction(
       candidateId: cand.id,
       files,
       source: candSource,
-      sourceRef: `${candSource}:${cand.externalId ?? cand.id}`,
+      sourceRef: `${candSource}:${candSource === "connector" ? cand.id : cand.externalId ?? cand.id}`,
       refreshFiles: () => provider.detail(cand.id),
       ...(signal ? { signal } : {}),
       ...(subtitleSeason !== undefined ? { defaultSeasonNumber: subtitleSeason, targetSeasonNumber: subtitleSeason } : {}),
-      ...(subtitleEpisode ? { targetEpisodeCode: subtitleEpisode } : {}),
+      ...(subtitleEpisode ? { matchEpisodeCode: subtitleEpisode } : {}),
     });
     if (signal?.aborted && landed.status !== "succeeded") {
       return abortedInFlightResult();

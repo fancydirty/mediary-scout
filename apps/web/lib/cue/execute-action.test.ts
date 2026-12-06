@@ -356,6 +356,14 @@ describe("executeMuseAction single-key durable CAS lock", () => {
     expect(await repo.getAccountSetting(accountId, "title_intent_note:movie:157336")).toBeNull();
   });
 
+  it.each(["tv", "anime"] as const)("requires a season for an episode of %s", async (mediaType) => {
+    const input = { action: "fetch_subtitles" as const, tmdbId: 123, mediaType, title: "Test", episodeNumber: 1 };
+    const accountId = "acct_sub_pick";
+    await expect(executeMuseAction({ input, accountId, scope: { accountId, connectedStorageId: null } }))
+      .resolves.toMatchObject({ ok: false, status: "invalid_subtitle_scope", httpStatus: 400 });
+    expect(createSubtitleProviderMock).not.toHaveBeenCalled();
+  });
+
   it.each(["movie", "tv"] as const)("fetch_subtitles sends %s context and tries ranked candidates in sequence", async (mediaType) => {
     const repo = state.repo!;
     const accountId = "acct_sub_pick";
@@ -417,12 +425,16 @@ describe("executeMuseAction single-key durable CAS lock", () => {
     expect(createSubtitleProviderMock).toHaveBeenCalledWith(expect.objectContaining({
       tmdbId: 693134, mediaType, ...(mediaType === "tv" ? { seasonNumber: 2, episodeNumber: 4 } : {}),
     }));
-    if (mediaType === "tv") expect(ingestSubtitleMock).toHaveBeenCalledWith(expect.objectContaining({ targetEpisodeCode: "S02E04" }));
+    if (mediaType === "tv") {
+      expect(ingestSubtitleMock).toHaveBeenCalledWith(expect.objectContaining({ matchEpisodeCode: "S02E04" }));
+      expect(ingestSubtitleMock.mock.calls[0]?.[0]).not.toHaveProperty("targetEpisodeCode");
+    }
     expect(rankSubtitleCandidatesMock).toHaveBeenCalledWith(
       expect.objectContaining({
         title: "沙丘2",
         mediaType,
         reason: "请找繁体双语特效字幕",
+        ...(mediaType === "tv" ? { seasonNumber: 2, episodeNumber: 4 } : {}),
         languageMemories: expect.arrayContaining(["- 偏好繁体双语 ASS 字幕"]),
       }),
     );

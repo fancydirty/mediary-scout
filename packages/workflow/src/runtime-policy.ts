@@ -8,6 +8,8 @@ export interface WorkflowRuntimeEnv extends Record<string, string | undefined> {
  *  passes silently then the worker can never drain the queue. */
 export const VALID_AGENT_ADAPTERS = ["vercel-ai", "fake"] as const;
 const VALID_AGENT_ADAPTER_SET: ReadonlySet<string> = new Set(VALID_AGENT_ADAPTERS);
+export const VALID_WORKFLOW_ADAPTERS = ["connector", "pansou", "fake"] as const;
+const VALID_WORKFLOW_ADAPTER_SET: ReadonlySet<string> = new Set(VALID_WORKFLOW_ADAPTERS);
 
 /**
  * Boot-time + config-time runtime validation. Fail FAST and LOUD on a misconfig
@@ -27,6 +29,9 @@ export function validateRuntimeConfig(env: WorkflowRuntimeEnv): void {
 
 export function resolveWorkflowSearchAdapter(env: WorkflowRuntimeEnv): "connector" | "fake" {
   const explicit = env.MEDIA_TRACK_WORKFLOW_ADAPTER?.trim();
+  if (explicit && !VALID_WORKFLOW_ADAPTER_SET.has(explicit)) {
+    throw new Error(`MEDIA_TRACK_WORKFLOW_ADAPTER_INVALID: "${explicit}" — must be one of ${VALID_WORKFLOW_ADAPTERS.join(", ")}.`);
+  }
   if (explicit === "connector" || explicit === "pansou") return "connector";
   return !explicit && env.MEDIA_TRACK_STORAGE_ADAPTER === "115" ? "connector" : "fake";
 }

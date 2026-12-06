@@ -305,7 +305,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   const target = request.target;
   const season = target.kind === "tv" && target.seasons.length === 1 ? target.seasons[0] : undefined;
   const supplied = request.mediaContext;
-  const mediaType = request.mediaType ?? (target.kind === "tv" && supplied?.mediaType === "anime" ? "anime" : target.kind);
+  const mediaType = target.kind === "movie" ? "movie" : request.mediaType === "anime" ? "anime" : "tv";
   const matchingContext = supplied?.tmdbId === (target.tmdbId ?? supplied?.tmdbId) && supplied?.mediaType === mediaType ? supplied : undefined;
   const year = target.year || matchingContext?.year;
   const parsedContext = VerifiedMediaContextSchema.safeParse({
@@ -649,6 +649,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   const origins = request.originCountries ?? [];
   const effectiveSubtitleConfig: SubtitleProviderConfig = {
     ...(request.subtitleConfig ?? {}),
+    deriveConnectorMediaContext: false,
     ...(request.assrtToken?.trim() ? { assrtToken: request.assrtToken.trim() } : {}),
     ...(request.target.tmdbId ? { tmdbId: request.target.tmdbId } : {}),
     ...(request.target.kind === "tv" && request.target.seasons.length === 1 && request.target.seasons[0]
@@ -665,10 +666,10 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   let subtitleCandidateCount: number | undefined;
   if (subtitleActive) {
     if (effectiveSubtitleConfig.connectors?.length) {
-      const mediaContext = await provider.getMediaContext();
-      effectiveSubtitleConfig.connectors = effectiveSubtitleConfig.connectors.map((connector) => ({
+      const verifiedMediaContext = await provider.getMediaContext();
+      effectiveSubtitleConfig.connectors = effectiveSubtitleConfig.connectors.map(({ mediaContext: _staleContext, ...connector }) => ({
         ...connector,
-        ...(mediaContext ? { mediaContext } : {}),
+        ...(verifiedMediaContext ? { mediaContext: verifiedMediaContext } : {}),
       }));
     }
     const subtitleProvider: AssrtProviderPort =

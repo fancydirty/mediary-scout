@@ -54,14 +54,8 @@ export async function removeConnectorAction(connectorId: string) {
 
 export async function dismissLegacyDiscoveryUpgradeHintAction() {
   return mutateConnectorForOwner(async (repo, accountId) => {
-    const { LEGACY_DISCOVERY_SETTING_KEYS } = await import("../lib/workflow-runtime");
-    const entries = LEGACY_DISCOVERY_SETTING_KEYS.map((key) => ({ key, value: "" }));
-    if (repo.setAccountSettingsBatch) {
-      await repo.setAccountSettingsBatch(accountId, entries);
-    } else {
-      for (const { key, value } of entries) await repo.setAccountSetting(accountId, key, value);
-    }
-    await Promise.all(LEGACY_DISCOVERY_SETTING_KEYS.map((key) => repo.deleteSetting(key)));
+    const { LEGACY_DISCOVERY_HINT_DISMISSED_KEY } = await import("../lib/workflow-runtime");
+    await repo.setAccountSetting(accountId, LEGACY_DISCOVERY_HINT_DISMISSED_KEY, "1");
     return { ok: true } as const;
   });
 }
@@ -1156,14 +1150,10 @@ export async function saveProwlarrConfigAction(input: {
     const {
       getWorkflowRepository,
       requireAuthenticatedAccountId,
-      PROWLARR_BASE_URL_SETTING_KEY,
-      PROWLARR_API_KEY_SETTING_KEY,
+      writeAccountProwlarrConfig,
     } = await import("../lib/workflow-runtime");
-    const {
-      resolveAndValidateLlmEndpoint,
-      sameLlmOrigin,
-      validateLlmEndpointUrl,
-    } = await import("../lib/llm-endpoint-guard");
+    const { resolveAndValidateLlmEndpoint, validateLlmEndpointUrl } = await import("../lib/llm-endpoint-guard");
+    const { normalizeDiscoveryBaseUrl } = await import("@media-track/workflow");
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
     const trimmedBaseURL = input.baseURL.trim();
@@ -1180,22 +1170,10 @@ export async function saveProwlarrConfigAction(input: {
       }
     }
 
-    const previousBaseURL =
-      (await repository.getAccountSetting(accountId, PROWLARR_BASE_URL_SETTING_KEY))?.trim() ?? "";
-    const originChanged = Boolean(
-      (!trimmedBaseURL && previousBaseURL) ||
-        (trimmedBaseURL && (!previousBaseURL || !sameLlmOrigin(trimmedBaseURL, previousBaseURL))),
-    );
-
-    // Clear old API key BEFORE writing a different baseURL origin so a concurrent read
-    // or blank-key switch can never forward the previous host's API key to the new host.
-    if (originChanged) {
-      await repository.setAccountSetting(accountId, PROWLARR_API_KEY_SETTING_KEY, "");
-    }
-    await repository.setAccountSetting(accountId, PROWLARR_BASE_URL_SETTING_KEY, trimmedBaseURL);
-    if (apiKey) {
-      await repository.setAccountSetting(accountId, PROWLARR_API_KEY_SETTING_KEY, apiKey);
-    }
+    await writeAccountProwlarrConfig(repository, accountId, {
+      baseURL: trimmedBaseURL ? normalizeDiscoveryBaseUrl(trimmedBaseURL) : "",
+      ...(apiKey && trimmedBaseURL ? { apiKey } : {}),
+    });
     return { success: true };
   } catch (error) {
     return { success: false, message: `保存失败：${String(error)}` };
@@ -1209,13 +1187,8 @@ export async function clearProwlarrConfigAction(): Promise<PushSettingsActionRes
     if (!(await resolveCurrentIsOwner())) {
       return { success: false, message: "请先登录后再修改 Prowlarr 搜索源配置。" };
     }
-    const { getWorkflowRepository, requireAuthenticatedAccountId, PROWLARR_BASE_URL_SETTING_KEY, PROWLARR_API_KEY_SETTING_KEY } = await import(
-      "../lib/workflow-runtime"
-    );
-    const repository = getWorkflowRepository();
-    const accountId = await requireAuthenticatedAccountId();
-    await repository.setAccountSetting(accountId, PROWLARR_BASE_URL_SETTING_KEY, "");
-    await repository.setAccountSetting(accountId, PROWLARR_API_KEY_SETTING_KEY, "");
+    const { getWorkflowRepository, requireAuthenticatedAccountId, writeAccountProwlarrConfig } = await import("../lib/workflow-runtime");
+    await writeAccountProwlarrConfig(getWorkflowRepository(), await requireAuthenticatedAccountId(), { baseURL: "", apiKey: "" });
     return { success: true };
   } catch (error) {
     return { success: false, message: `清除失败：${String(error)}` };
@@ -1520,9 +1493,6 @@ export async function postUserMessageAction(
     if (!work) return { success: false, message: MESSAGE_NOT_TRACKED };
     const { pickWorkForMessage } = await import("../lib/user-message-server");
     const targetWork = (await pickWorkForMessage({ repo, scope, works, states, episodeTags: input.episodeTags })) ?? work;
-    const { buildReplacementDiscoveryGuard } = await import("../lib/workflow-runtime");
-    const eligible = await buildReplacementDiscoveryGuard(repo)(targetWork);
-    if (!eligible.allowed) return { success: false, message: eligible.message, ...(eligible.code ? { code: eligible.code } : {}) };
     await repo.createUserMessage({ ...targetWork, body: checked.body, episodeTags: input.episodeTags, now: new Date().toISOString() });
     return { success: true };
   } catch (error) {
@@ -1573,26 +1543,24 @@ export type ProcessMessagesNowStatus = "queued" | "already_running" | "nothing_w
 /** 「现在处理」: the work's waiting messages skip the patrol. */
 export async function processMessagesNowAction(
   input: MessageWorkInput,
-): Promise<PushSettingsActionResult & { status?: ProcessMessagesNowStatus }> {
+): Promise<Omit<PushSettingsActionResult, "code"> & { status?: ProcessMessagesNowStatus; code?: DiscoveryEligibilityFailureCode }> {
   assertNotDemo();
   try {
     const { repo, work, works } = await messageWorkFor(input);
     if (!work) return { success: false, message: MESSAGE_NOT_TRACKED };
-    const [storages, messageLists] = await Promise.all([
-      repo.listConnectedStorages(work.accountId),
-      Promise.all(works.map((candidateWork) => repo.listUserMessages(candidateWork))),
-    ]);
+    const messageLists = await Promise.all(works.map((candidateWork) => repo.listUserMessages(candidateWork)));
     const worksWithPending = works.filter((_, index) =>
       messageLists[index]?.some((m) => m.status === "pending"),
     );
-    const checkWorks = worksWithPending.length > 0 ? worksWithPending : [work];
-    for (const candidateWork of checkWorks) {
+    if (worksWithPending.length === 0) return { success: true, status: "nothing_waiting" };
+    const storages = await repo.listConnectedStorages(work.accountId);
+    for (const candidateWork of worksWithPending) {
       const drive = storages.find((s) => s.id === candidateWork.drive);
       if (drive?.status === "frozen") return { success: false, message: "这块网盘登录已失效，重新绑定后再处理" };
     }
     const { buildReplacementDiscoveryGuard } = await import("../lib/workflow-runtime");
     const checkAcquisition = buildReplacementDiscoveryGuard(repo);
-    for (const candidateWork of checkWorks) {
+    for (const candidateWork of worksWithPending) {
       const eligible = await checkAcquisition(candidateWork);
       if (!eligible.allowed) return { success: false, message: eligible.message, ...(eligible.code ? { code: eligible.code } : {}) };
     }
@@ -1602,9 +1570,9 @@ export async function processMessagesNowAction(
     const { queueReplaceRequest } = await import("@media-track/workflow");
     const nowIso = new Date().toISOString();
     const markedCounts = await Promise.all(
-      checkWorks.map((candidateWork) => repo.markUserMessagesUrgent({ ...candidateWork, now: nowIso })),
+      worksWithPending.map((candidateWork) => repo.markUserMessagesUrgent({ ...candidateWork, now: nowIso })),
     );
-    const targetWorks = checkWorks.filter((_, index) => (markedCounts[index] ?? 0) > 0);
+    const targetWorks = worksWithPending.filter((_, index) => (markedCounts[index] ?? 0) > 0);
     if (targetWorks.length === 0) {
       return { success: true, status: "nothing_waiting" };
     }

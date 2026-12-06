@@ -741,7 +741,12 @@ export async function runScheduledType3Monitoring(input: {
     const key = workKey(work);
     if (requestKeys.has(key) || busyKeys.has(key)) continue;
     if (await onFrozenDrive(s.accountId, s.connectedStorageId)) continue;
-    if (input.checkAcquisition && !(await input.checkAcquisition(work)).allowed) continue;
+    try {
+      if (input.checkAcquisition && !(await input.checkAcquisition(work)).allowed) continue;
+    } catch (error) {
+      console.error(`[patrol] discovery check failed for ${work.accountId}/${work.drive}: ${String(error)}`);
+      continue;
+    }
     if (
       input.isPatrolPaused &&
       (await input.isPatrolPaused({

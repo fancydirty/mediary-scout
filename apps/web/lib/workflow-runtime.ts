@@ -1259,8 +1259,9 @@ export function buildAccountContextResolver(
     // when no drive resolves, fall back to the 115 channels.
     const driveProvider =
       (await getAccountStorageCredentials(accountId, connectedStorageId))?.provider ?? "pan115";
-    const assrtToken = await getAssrtToken(scoped);
-    const subtitleConfig = await getAccountSubtitleConfig(scoped);
+    const [subtitleConfig, tmdbAccesses] = await Promise.all([getAccountSubtitleConfig(scoped), getTmdbAccesses(scoped)]);
+    const { assrtToken } = subtitleConfig;
+    const metadataProvider = createTmdbMetadataProvider(tmdbAccesses);
     // Web reference (alternate titles, fan-season ↔ episode mapping) follows THIS
     // account's LLM endpoint — DeepSeek's search when that is what they configured.
     const titleResearch = await resolveTitleResearchOptions(scoped);
@@ -1289,6 +1290,7 @@ export function buildAccountContextResolver(
       llmConfig,
       ...(assrtToken === undefined ? {} : { assrtToken }),
       subtitleConfig,
+      metadataProvider,
       titleResearch,
       ...(jevJudge === undefined ? {} : { jevJudge }),
       agentMemory,
@@ -1893,24 +1895,31 @@ export async function getAccountSubtitleConfig(
   repository?: WorkflowRepository,
 ): Promise<SubtitleProviderConfig> {
   const accountId = settings.accountId;
-  const repo = repository ?? (accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID ? getWorkflowRepository() : null);
-  const [assrtToken, subdlApiKey, enabled] = await Promise.all([
-    getAssrtToken(settings),
-    getSubdlApiKey(settings),
-    repo && accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID ? loadEnabledConnectorsWithSecrets(repo, accountId) : [],
-  ]);
-  const subtitleConnectors = enabled.filter(({ item }) => item.manifest.capabilities.subtitles === "text-v1");
-  const ticketSecret = repo && subtitleConnectors.length > 0 ? await getOrCreateSubtitleTicketSecret(repo) : null;
-  return {
+  const [assrtToken, subdlApiKey] = await Promise.all([getAssrtToken(settings), getSubdlApiKey(settings)]);
+  const config: SubtitleProviderConfig = {
     ...(assrtToken ? { assrtToken } : {}),
     ...(subdlApiKey ? { subdlApiKey } : {}),
-    ...(ticketSecret && accountId ? {
-      connectors: subtitleConnectors.map(({ item, bearerToken }) => ({
+  };
+  if (!accountId || accountId === UNAUTHENTICATED_ACCOUNT_ID) return config;
+  try {
+    const repo = repository ?? getWorkflowRepository();
+    const supportsSubtitles = (item: Awaited<ReturnType<typeof listConnectorsForUi>>[number]) => item.manifest.capabilities.subtitles === "text-v1";
+    if (!(await listConnectorsForUi(repo, accountId)).some((item) => item.enabled && supportsSubtitles(item))) return config;
+    const enabled = await loadEnabledConnectorsWithSecrets(repo, accountId, supportsSubtitles);
+    if (enabled.length === 0) return config;
+    const ticketSecret = await getOrCreateSubtitleTicketSecret(repo);
+    return {
+      ...config,
+      connectors: enabled.map(({ item, bearerToken }) => ({
         baseUrl: item.baseUrl, expectedOrigin: item.origin, connectorId: item.id, configRev: item.rev, accountId, ticketSecret,
+        ...(item.networkClass ? { expectedNetworkClass: item.networkClass } : {}),
         ...(bearerToken ? { bearerToken } : {}),
       })),
-    } : {}),
-  };
+    };
+  } catch {
+    console.warn(`[subtitles] could not load connector settings for ${accountId}`);
+    return config;
+  }
 }
 
 /** Author-deployed CF Worker that proxies TMDB with the author's key (KV-cached).
@@ -1984,7 +1993,7 @@ export function resolveIsDesktop(env: Record<string, string | undefined> = proce
 }
 
 const LEGACY_DISCOVERY_CONFIG_KEYS = ["pansou_base_url", "haisou_api_key"] as const;
-export const LEGACY_DISCOVERY_SETTING_KEYS = [...LEGACY_DISCOVERY_CONFIG_KEYS, "pansou_last_probe"] as const;
+export const LEGACY_DISCOVERY_HINT_DISMISSED_KEY = "discovery:v1:legacy_hint_dismissed";
 
 /** Migration UI only. Legacy settings no longer configure any provider. */
 export async function hasLegacyDiscoveryConfigHint(
@@ -1993,6 +2002,9 @@ export async function hasLegacyDiscoveryConfigHint(
 ): Promise<{ hasDbLegacy: boolean; hasEnvLegacy: boolean }> {
   if (accountId === UNAUTHENTICATED_ACCOUNT_ID) return { hasDbLegacy: false, hasEnvLegacy: false };
   const repo = getWorkflowRepository();
+  if (await repo.getAccountSetting(accountId, LEGACY_DISCOVERY_HINT_DISMISSED_KEY) === "1") {
+    return { hasDbLegacy: false, hasEnvLegacy: false };
+  }
   const values = await Promise.all(LEGACY_DISCOVERY_CONFIG_KEYS.flatMap((key) => [
     repo.getAccountSetting(accountId, key), repo.getSetting(key),
   ]));
@@ -2004,6 +2016,40 @@ export async function hasLegacyDiscoveryConfigHint(
 
 export const PROWLARR_BASE_URL_SETTING_KEY = "prowlarr_base_url";
 export const PROWLARR_API_KEY_SETTING_KEY = "prowlarr_api_key";
+
+function readProwlarrApiKey(raw: string | null, baseURL: string | undefined): string | undefined {
+  const value = raw?.trim();
+  if (!value) return undefined;
+  if (!(value.startsWith("{") || value.startsWith("["))) return value; // Legacy plain-string setting.
+  try {
+    const parsed = JSON.parse(value);
+    if (baseURL && parsed?.v === 1 && parsed.origin === new URL(baseURL).origin && typeof parsed.apiKey === "string") {
+      return parsed.apiKey.trim() || undefined;
+    }
+  } catch { /* Malformed envelopes must never be used as raw API keys. */ }
+  return undefined;
+}
+
+/** Write the URL and its origin-bound credential as one transaction. */
+export async function writeAccountProwlarrConfig(
+  repository: WorkflowRepository,
+  accountId: string,
+  input: { baseURL?: string; apiKey?: string },
+): Promise<{ originChanged: boolean }> {
+  if (!repository.setAccountSettingsBatch) throw new Error("Atomic Prowlarr settings writes are not supported");
+  const previousBaseURL = (await repository.getAccountSetting(accountId, PROWLARR_BASE_URL_SETTING_KEY))?.trim() ?? "";
+  const baseURL = input.baseURL ?? (previousBaseURL || (await getProwlarrConfig(getAccountScopedSettings(accountId, repository))).baseURL || "");
+  const originChanged = previousBaseURL !== baseURL && !sameLlmOrigin(previousBaseURL, baseURL);
+  const apiKey = input.apiKey ?? (!originChanged
+    ? readProwlarrApiKey(await repository.getAccountSetting(accountId, PROWLARR_API_KEY_SETTING_KEY), previousBaseURL)
+    : undefined);
+  if (apiKey && !baseURL) throw new Error("请先填写 Prowlarr 地址。");
+  await repository.setAccountSettingsBatch(accountId, [
+    { key: PROWLARR_BASE_URL_SETTING_KEY, value: baseURL },
+    { key: PROWLARR_API_KEY_SETTING_KEY, value: apiKey ? JSON.stringify({ v: 1, origin: new URL(baseURL).origin, apiKey }) : "" },
+  ]);
+  return { originChanged };
+}
 
 /** The user's configured Prowlarr indexer aggregator (Settings → 资源连接器).
  *  Each field undefined when unset/blank → getWorkerResourceProvider skips it.
@@ -2022,46 +2068,24 @@ export async function getProwlarrConfig(
     const rawOwnUrl = await repository.getOwnSetting(PROWLARR_BASE_URL_SETTING_KEY);
     const rawOwnKey = await repository.getOwnSetting(PROWLARR_API_KEY_SETTING_KEY);
     const ownUrl = rawOwnUrl?.trim() || undefined;
-    const ownKey = rawOwnKey?.trim() || undefined;
-    if (ownUrl) {
-      return {
-        baseURL: ownUrl,
-        apiKey: ownKey,
-      };
-    }
+    if (ownUrl) return { baseURL: ownUrl, apiKey: readProwlarrApiKey(rawOwnKey, ownUrl) };
     const globalUrl = repository.getGlobalSetting
       ? (await repository.getGlobalSetting(PROWLARR_BASE_URL_SETTING_KEY))?.trim() || undefined
       : (await repository.getSetting(PROWLARR_BASE_URL_SETTING_KEY))?.trim() || undefined;
-    const globalKey = repository.getGlobalSetting
-      ? (await repository.getGlobalSetting(PROWLARR_API_KEY_SETTING_KEY))?.trim() || undefined
-      : (await repository.getSetting(PROWLARR_API_KEY_SETTING_KEY))?.trim() || undefined;
-    if (globalUrl) {
-      const canBorrowEnvKey =
-        rawOwnKey !== "" && Boolean(envUrl && sameLlmOrigin(globalUrl, envUrl));
-      return {
-        baseURL: globalUrl,
-        apiKey: ownKey ?? (rawOwnKey === "" ? undefined : globalKey) ?? (canBorrowEnvKey ? envKey : undefined),
-      };
-    }
-    return {
-      baseURL: envUrl,
-      apiKey: ownKey ?? (rawOwnKey === "" ? undefined : globalKey ?? envKey),
-    };
+    const baseURL = globalUrl ?? envUrl;
+    if (rawOwnKey !== null) return { baseURL, apiKey: readProwlarrApiKey(rawOwnKey, baseURL) };
+    const rawGlobalKey = repository.getGlobalSetting
+      ? await repository.getGlobalSetting(PROWLARR_API_KEY_SETTING_KEY)
+      : await repository.getSetting(PROWLARR_API_KEY_SETTING_KEY);
+    const canBorrowEnvKey = !globalUrl || Boolean(envUrl && sameLlmOrigin(globalUrl, envUrl));
+    return { baseURL, apiKey: rawGlobalKey?.trim() ? readProwlarrApiKey(rawGlobalKey, baseURL) : canBorrowEnvKey ? envKey : undefined };
   }
 
   const dbUrl = (await repository.getSetting(PROWLARR_BASE_URL_SETTING_KEY))?.trim() || undefined;
-  const dbKey = (await repository.getSetting(PROWLARR_API_KEY_SETTING_KEY))?.trim() || undefined;
-  if (dbUrl) {
-    const canBorrowEnvKey = Boolean(envUrl && sameLlmOrigin(dbUrl, envUrl));
-    return {
-      baseURL: dbUrl,
-      apiKey: dbKey ?? (canBorrowEnvKey ? envKey : undefined),
-    };
-  }
-  return {
-    baseURL: envUrl,
-    apiKey: dbKey ?? envKey,
-  };
+  const rawDbKey = await repository.getSetting(PROWLARR_API_KEY_SETTING_KEY);
+  const baseURL = dbUrl ?? envUrl;
+  const canBorrowEnvKey = !dbUrl || Boolean(envUrl && sameLlmOrigin(dbUrl, envUrl));
+  return { baseURL, apiKey: rawDbKey?.trim() ? readProwlarrApiKey(rawDbKey, baseURL) : canBorrowEnvKey ? envKey : undefined };
 }
 
 export function isFakeWorkflowAdapter(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -2072,7 +2096,8 @@ export type DiscoveryEligibilityFailureCode =
   | "no_connector_configured"
   | "all_connectors_disabled"
   | "subtitle_only_connector"
-  | "drive_channel_mismatch";
+  | "drive_channel_mismatch"
+  | "drive_unavailable";
 
 type DiscoveryEligibility =
   | { eligible: true; channels?: DiscoveryMediaChannel[] }
@@ -2080,10 +2105,15 @@ type DiscoveryEligibility =
 
 type DiscoveryEligibilityRepository = Pick<WorkflowRepository, "getSetting" | "getAccountSetting" | "listConnectedStorages">;
 
+function hasUsableLegacyEnv115(accountId: string, storages: readonly ConnectedStorage[], env: NodeJS.ProcessEnv): boolean {
+  return accountId === DEFAULT_ACCOUNT_ID && storages.length === 0 && Boolean(env.PAN115_COOKIE?.trim()) &&
+    Boolean(env.MEDIA_TRACK_115_TEST_ROOT_CID?.trim() || env.MEDIA_TRACK_115_WRITE_SCOPE_CIDS?.trim());
+}
+
 export async function resolveDiscoveryEligibility(
   repo: DiscoveryEligibilityRepository,
   accountId: string,
-  options?: { targetStorageProvider?: string; env?: NodeJS.ProcessEnv },
+  options?: { targetStorageProvider?: string; expectedStorageId?: string | null; env?: NodeJS.ProcessEnv },
 ): Promise<DiscoveryEligibility> {
   const env = options?.env ?? process.env;
   if (isFakeWorkflowAdapter(env)) return { eligible: true };
@@ -2092,9 +2122,17 @@ export async function resolveDiscoveryEligibility(
     .map((drive) => drive.provider);
   const pinned = options?.targetStorageProvider;
   const providers = pinned !== undefined ? activeProviders.filter((provider) => provider === pinned) : activeProviders;
-  if (storages.length === 0 && env.PAN115_COOKIE?.trim() && (!pinned || pinned === "pan115")) providers.push("pan115");
-  // No usable drive: the caller owns the no-drive/frozen error, not discovery.
-  if (providers.length === 0) return { eligible: true };
+  if (options?.expectedStorageId) {
+    const workspace = storages.find((drive) => drive.id === options.expectedStorageId);
+    if (!workspace || workspace.status === "frozen") return {
+      eligible: false, code: "drive_unavailable", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。",
+    };
+  } else if (!pinned && hasUsableLegacyEnv115(accountId, storages, env)) {
+    providers.push("pan115");
+  } else if (options?.expectedStorageId === null) {
+    return { eligible: false, code: "drive_unavailable", message: NO_CONNECTED_DRIVE_MESSAGE };
+  }
+  if (providers.length === 0) return { eligible: false, code: "drive_unavailable", message: NO_CONNECTED_DRIVE_MESSAGE };
   const driveChannels = discoveryChannelsForStorageBrand(providers);
   const settings = getAccountScopedSettings(accountId, repo);
   const [connectors, prowlarr] = await Promise.all([
@@ -2108,7 +2146,7 @@ export async function resolveDiscoveryEligibility(
   if (sourceChannels.size > 0) return {
     eligible: false, code: "drive_channel_mismatch",
     message: sourceChannels.size === 1 && sourceChannels.has("magnet")
-      ? "当前已接入的资源源仅提供磁力候选，但已连接的网盘不支持磁力离线转存；请前往「设置 → 资源与服务」接入支持对应网盘分享链的资源连接器。"
+      ? "当前已接入的搜索源仅提供磁力候选，但已连接的网盘不支持磁力离线转存；请前往「设置 → 资源与服务」接入支持对应网盘分享链的资源连接器。"
       : "当前资源连接器不支持目标网盘的资源类型；请前往「设置 → 资源与服务」添加兼容的连接器，或切换到支持的网盘。",
   };
   if (connectors.length > 0 && enabled.length === 0) return {
@@ -2948,7 +2986,10 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
       const key = JSON.stringify([work.accountId, work.drive]);
       let eligibility = patrolDiscovery.get(key);
       if (!eligibility) {
-        eligibility = replacementGuard(work);
+        eligibility = replacementGuard(work).catch((error: unknown) => {
+          console.error(`[patrol] discovery check failed for ${work.accountId}/${work.drive}: ${String(error)}`);
+          return { allowed: false as const, message: "暂时无法检查搜索源配置。" };
+        });
         patrolDiscovery.set(key, eligibility);
       }
       return eligibility;
@@ -3362,6 +3403,7 @@ export async function getWorkerResourceProvider(
           name: item.manifest.name,
           provider: new ExternalConnectorProvider({
             baseUrl: item.baseUrl, expectedOrigin: item.origin, connectorLabel: item.manifest.name, channels,
+            ...(item.networkClass ? { expectedNetworkClass: item.networkClass } : {}),
             ...(bearerToken ? { bearerToken } : {}),
             onSourceHealth: async (health) => {
               const status = health.status === "healthy" ? "ok" : health.status === "degraded" ? "degraded" : "fault";
@@ -3800,15 +3842,17 @@ export async function checkQueueDiscovery(
   if (workspace.unknown) return { status: "unsupported", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。" };
   if (workspace.frozen) return { status: "unsupported", message: frozenDriveMessage(workspace.provider, "获取") };
   if (isFakeWorkflowAdapter()) return null;
-  if (!workspace.id && (!process.env.PAN115_COOKIE?.trim() || (await repo.listConnectedStorages(accountId)).length > 0)) {
+  if (!workspace.id && (pinnedStorageId || !hasUsableLegacyEnv115(accountId, await repo.listConnectedStorages(accountId), process.env))) {
     return { status: "unsupported", message: NO_CONNECTED_DRIVE_MESSAGE };
   }
-  const eligibility = await resolveDiscoveryEligibility(repo, accountId,
-    pinnedStorageId && workspace.provider ? { targetStorageProvider: workspace.provider } : undefined);
+  const eligibility = await resolveDiscoveryEligibility(repo, accountId, {
+    expectedStorageId: workspace.id,
+    ...(pinnedStorageId && workspace.provider ? { targetStorageProvider: workspace.provider } : {}),
+  });
   return eligibility.eligible ? null : { status: "unsupported", code: eligibility.code, message: eligibility.message };
 }
 
-export function buildReplacementDiscoveryGuard(repo: WorkflowRepository): ReplacementAcquisitionGuard {
+export function buildReplacementDiscoveryGuard(repo: WorkflowRepository): ReplacementAcquisitionGuard<DiscoveryEligibilityFailureCode> {
   return async (work) => {
     const workspace = await resolveQueueStorage(work.accountId, work.drive || null, repo);
     const blocked = await checkQueueDiscovery(repo, work.accountId, workspace, work.drive);
@@ -4048,11 +4092,7 @@ async function getWorkerStorageExecutor(
     // placeholder so outer callers (runScheduledType3, runNextQueuedWorkflow) don't
     // crash on "PAN115_COOKIE is required" or "MEDIA_TRACK_115_WRITE_SCOPE_REQUIRED"
     // when a DB-hydrated pan115.cookie mirror exists without env write-scope CIDs.
-    const hasEnv115Cookie = (process.env.PAN115_COOKIE ?? "").trim().length > 0;
-    const hasEnv115WriteScope =
-      (process.env.MEDIA_TRACK_115_TEST_ROOT_CID ?? "").trim().length > 0 ||
-      (process.env.MEDIA_TRACK_115_WRITE_SCOPE_CIDS ?? "").trim().length > 0;
-    if (hasEnv115Cookie && hasEnv115WriteScope) {
+    if (!connectedStorageId && hasUsableLegacyEnv115(accountId, await getWorkflowRepository().listConnectedStorages(accountId), process.env)) {
       return createProtectedPan115CookieStorageExecutorFromEnv({ env: process.env });
     }
     return createUnconfiguredStorageExecutor();

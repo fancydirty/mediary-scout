@@ -706,15 +706,12 @@ export async function queueRemainingSeasons(
   const repository = getWorkflowRepository();
   const scope = await getActiveWorkspaceScope(storageId);
   await ensureDemoSeeded(repository);
-  const queueWorkspace = await resolveQueueStorage(scope.accountId, storageId, repository);
-  const blocked = await checkQueueDiscovery(repository, scope.accountId, queueWorkspace, storageId);
-  if (blocked) return blocked;
   const target = await seriesTargetFor(tmdbId);
   if (!target) {
     return { status: "unsupported", message: "无法获取该剧的季信息。" };
   }
   const trackedSeasonNumbers = new Set(
-    (await repository.listTrackedSeasonStates({ accountId: scope.accountId, connectedStorageId: queueWorkspace.id }))
+    (await repository.listTrackedSeasonStates(scope))
       .filter((state) => state.title.tmdbId === tmdbId && state.title.type !== "movie")
       .map((state) => state.season.seasonNumber),
   );
@@ -728,6 +725,9 @@ export async function queueRemainingSeasons(
       trackedSeasonId: `tmdb_tv_${tmdbId}_s${target.seasons[0]?.seasonNumber ?? 1}`,
     };
   }
+  const queueWorkspace = await resolveQueueStorage(scope.accountId, storageId, repository);
+  const blocked = await checkQueueDiscovery(repository, scope.accountId, queueWorkspace, storageId);
+  if (blocked) return blocked;
   const request = await queueSeriesInitialization({
     title: target.title,
     seasons: remaining,

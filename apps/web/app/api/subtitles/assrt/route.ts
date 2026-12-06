@@ -2,6 +2,10 @@ import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   CONNECTOR_SYNTHETIC_MAX_ID,
   CONNECTOR_SYNTHETIC_MIN_ID,
+  SUBDL_SYNTHETIC_MIN_ID,
+  SUBDL_SYNTHETIC_MAX_ID,
+  XUNLEI_SYNTHETIC_MIN_ID,
+  XUNLEI_SYNTHETIC_MAX_ID,
   createSubtitleProviderFromConfig,
   hasAnySubtitleSource,
   ingestAssrtSubtitlePackage,
@@ -109,8 +113,10 @@ export async function POST(request: NextRequest) {
   }
 
   const source = parseCandidateSource(body["source"]);
-  const isConnectorId = candidateId >= CONNECTOR_SYNTHETIC_MIN_ID && candidateId <= CONNECTOR_SYNTHETIC_MAX_ID;
-  if (!source || isConnectorId !== (source === "connector")) {
+  const idSource = candidateId >= CONNECTOR_SYNTHETIC_MIN_ID && candidateId <= CONNECTOR_SYNTHETIC_MAX_ID ? "connector"
+    : candidateId >= SUBDL_SYNTHETIC_MIN_ID && candidateId <= SUBDL_SYNTHETIC_MAX_ID ? "subdl"
+    : candidateId >= XUNLEI_SYNTHETIC_MIN_ID && candidateId <= XUNLEI_SYNTHETIC_MAX_ID ? "xunlei" : "assrt";
+  if (source !== idSource) {
     return NextResponse.json(
       { error: "字幕候选与来源不匹配（支持 connector / xunlei / assrt / subdl）" },
       { status: 400, headers: SUBTITLE_NO_STORE },
@@ -190,7 +196,7 @@ export async function POST(request: NextRequest) {
       candidateId,
       files,
       source,
-      sourceRef: `${source}:${externalId ?? candidateId}`,
+      sourceRef: `${source}:${source === "connector" ? candidateId : externalId ?? candidateId}`,
       refreshFiles: fetchFiles,
       ...(allowedSeasons ? { allowedSeasons } : {}),
       ...(seasonNumber !== null ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),

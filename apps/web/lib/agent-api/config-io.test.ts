@@ -61,6 +61,8 @@ import {
   LLM_API_KEY_SETTING_KEY,
   LLM_BASE_URL_SETTING_KEY,
   LLM_MODEL_ID_SETTING_KEY,
+  PROWLARR_BASE_URL_SETTING_KEY,
+  PROWLARR_API_KEY_SETTING_KEY,
 } from "../workflow-runtime";
 import { maskSecret, isMaskedPlaceholder, writeAgentConfig } from "./config-io";
 
@@ -91,6 +93,28 @@ describe("isMaskedPlaceholder", () => {
   it("passes a genuine new secret", () => {
     expect(isMaskedPlaceholder("sk-realkey123456")).toBe(false);
     expect(isMaskedPlaceholder("https://api.example.com")).toBe(false);
+  });
+});
+
+describe("writeAgentConfig Prowlarr writes", () => {
+  beforeEach(() => {
+    accountSettings.clear();
+    writeOrder.length = 0;
+    disableBatchWrites = false;
+  });
+
+  it("binds a new key to its configured origin and refuses non-atomic writes", async () => {
+    const baseURL = "https://prowlarr.example/prefix";
+    const input = { prowlarr: { baseURL, apiKey: "fixture-key" } };
+    expect(await writeAgentConfig("owner", input)).toEqual({ ok: true, updated: ["prowlarr.baseURL", "prowlarr.apiKey"] });
+    expect(writeOrder).toEqual([
+      { key: PROWLARR_BASE_URL_SETTING_KEY, value: baseURL },
+      { key: PROWLARR_API_KEY_SETTING_KEY, value: JSON.stringify({ v: 1, origin: "https://prowlarr.example", apiKey: "fixture-key" }) },
+    ]);
+    writeOrder.length = 0;
+    disableBatchWrites = true;
+    expect(await writeAgentConfig("owner", input)).toMatchObject({ ok: false, field: "prowlarr.baseURL" });
+    expect(writeOrder).toEqual([]);
   });
 });
 

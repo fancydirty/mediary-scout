@@ -55,7 +55,7 @@ export function buildSettingsAttentionItems(input: {
   brandLabel: (provider: string) => string;
   llmConfigured: boolean;
   /** Recorded connector health only; the settings badge must never probe on poll. */
-  hasFaultedEnabledConnector?: boolean;
+  faultedConnectors?: ReadonlyArray<{ id: string; name: string }>;
   /** The newer release the 「更新」 tab offers, or null. Owner-only, never in demo mode. On
    *  desktop it is the newest release with both installers, which the tab offers to download. */
   availableUpdate: { tag: string; commit: string; currentLabel: string } | null;
@@ -96,13 +96,13 @@ export function buildSettingsAttentionItems(input: {
     });
   }
 
-  if (input.hasFaultedEnabledConnector) {
+  for (const { id, name } of input.faultedConnectors ?? []) {
     items.push({
-      id: "search_source_unreachable",
+      id: `connector_fault:${id}`,
       kind: "search_source_unreachable",
       severity: "warning",
-      title: "资源连接器连接异常",
-      body: "有已启用的资源连接器最近一次请求失败，请检查连接器服务状态、地址或访问密钥。",
+      title: `${name} 连接异常`,
+      body: "最近一次请求失败，请检查连接器服务状态、地址或访问密钥。",
       actionLabel: "去检查",
       href: href("services"),
     });
@@ -158,7 +158,7 @@ export const ATTENTION_DISMISSED_KEY = "attention_dismissed";
 export const ATTENTION_STATE_SINCE_KEY = "attention_state_since";
 
 const ATTENTION_ID_RE =
-  /^(missing_llm|search_source_unreachable|frozen:[A-Za-z0-9_-]{1,64}|update:[0-9a-f]{7,40})$/;
+  /^(missing_llm|connector_fault:[A-Za-z0-9_-]{1,64}|frozen:[A-Za-z0-9_-]{1,64}|update:[0-9a-f]{7,40})$/;
 
 /** Dismiss endpoint allow-list: only the id shapes the builder can emit. */
 export function isAttentionItemId(id: string): boolean {

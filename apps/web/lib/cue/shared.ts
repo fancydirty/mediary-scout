@@ -154,6 +154,12 @@ export interface CueApprovalInput {
 }
 export type MuseApprovalInput = CueApprovalInput;
 
+export const SUBTITLE_EPISODE_SEASON_REQUIRED = "为剧集或动画的单集补字幕时，请同时指定季号。";
+
+export function hasSubtitleEpisodeSeason(input: Pick<CueApprovalInput, "mediaType" | "episodeNumber" | "seasonNumber">): boolean {
+  return input.mediaType === "movie" || input.episodeNumber === undefined || input.seasonNumber !== undefined;
+}
+
 export interface CueConfirmCardInput extends CueApprovalInput {
   action: CueActionType;
 }

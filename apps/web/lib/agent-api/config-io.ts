@@ -1,4 +1,5 @@
 import {
+  normalizeDiscoveryBaseUrl,
   normalizeSelectionPreference,
   SELECTION_PREFERENCE_MAX_LENGTH,
 } from "@media-track/workflow";
@@ -18,8 +19,7 @@ import {
   SELECTION_PREFERENCE_SETTING_KEY,
   PREFERRED_LANGUAGE_SETTING_KEY,
   DAILY_SWEEP_TIME_SETTING_KEY,
-  PROWLARR_BASE_URL_SETTING_KEY,
-  PROWLARR_API_KEY_SETTING_KEY,
+  writeAccountProwlarrConfig,
   TMDB_API_KEY_SETTING_KEY,
 } from "../workflow-runtime";
 
@@ -332,34 +332,25 @@ export async function writeAgentConfig(
     }
   }
 
-  if (input.prowlarr) {
-    const { sameLlmOrigin, validateLlmEndpointUrl } = await import("../llm-endpoint-guard");
-    const prevBaseURL = ((await repository.getAccountSetting(accountId, PROWLARR_BASE_URL_SETTING_KEY)) ?? "").trim();
-    const nextBaseURL = input.prowlarr.baseURL !== undefined ? input.prowlarr.baseURL.trim() : undefined;
-    if (nextBaseURL !== undefined && nextBaseURL) {
-      const checked = validateLlmEndpointUrl(nextBaseURL);
-      if (!checked.ok) {
-        return { ok: false, field: "prowlarr.baseURL", message: checked.error };
+  if (input.prowlarr && (input.prowlarr.baseURL !== undefined || input.prowlarr.apiKey !== undefined)) {
+    const { validateLlmEndpointUrl } = await import("../llm-endpoint-guard");
+    let baseURL = input.prowlarr.baseURL?.trim();
+    if (baseURL) {
+      const checked = validateLlmEndpointUrl(baseURL);
+      if (!checked.ok) return { ok: false, field: "prowlarr.baseURL", message: checked.error };
+      try { baseURL = normalizeDiscoveryBaseUrl(baseURL); } catch {
+        return { ok: false, field: "prowlarr.baseURL", message: "请输入不带查询参数或片段的 Prowlarr 地址。" };
       }
     }
-    const originChanged =
-      nextBaseURL !== undefined &&
-      Boolean(
-        (!nextBaseURL && prevBaseURL) ||
-          (nextBaseURL && (!prevBaseURL || !sameLlmOrigin(nextBaseURL, prevBaseURL))),
-      );
-    if (originChanged) {
-      await setAccount(PROWLARR_API_KEY_SETTING_KEY, "");
-    }
-    if (nextBaseURL !== undefined) {
-      await setAccount(PROWLARR_BASE_URL_SETTING_KEY, nextBaseURL);
-      updated.push("prowlarr.baseURL");
-    }
-    if (input.prowlarr.apiKey !== undefined) {
-      await setAccount(PROWLARR_API_KEY_SETTING_KEY, input.prowlarr.apiKey.trim());
-      updated.push("prowlarr.apiKey");
-    } else if (originChanged) {
-      updated.push("prowlarr.apiKey");
+    try {
+      const { originChanged } = await writeAccountProwlarrConfig(repository, accountId, {
+        ...(baseURL !== undefined ? { baseURL } : {}),
+        ...(input.prowlarr.apiKey !== undefined ? { apiKey: baseURL === "" ? "" : input.prowlarr.apiKey.trim() } : {}),
+      });
+      if (baseURL !== undefined) updated.push("prowlarr.baseURL");
+      if (input.prowlarr.apiKey !== undefined || originChanged) updated.push("prowlarr.apiKey");
+    } catch {
+      return { ok: false, field: "prowlarr.baseURL", message: "无法保存 Prowlarr 配置，请检查地址后重试。" };
     }
   }
 

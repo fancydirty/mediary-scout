@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { assertWorkflowAgentAdapterPolicy } from "../src/index.js";
+import { assertWorkflowAgentAdapterPolicy, resolveWorkflowSearchAdapter, validateRuntimeConfig } from "../src/index.js";
 
 describe("assertWorkflowAgentAdapterPolicy", () => {
+  it("fails closed on a mistyped search adapter", () => {
+    const env = { MEDIA_TRACK_WORKFLOW_ADAPTER: " connectro " };
+    expect(() => resolveWorkflowSearchAdapter(env)).toThrow(/MEDIA_TRACK_WORKFLOW_ADAPTER_INVALID/);
+    expect(() => validateRuntimeConfig(env)).toThrow(/MEDIA_TRACK_WORKFLOW_ADAPTER_INVALID/);
+  });
+
   it("rejects a fake agent when the live PanSou provider is enabled", () => {
     expect(() =>
       assertWorkflowAgentAdapterPolicy({

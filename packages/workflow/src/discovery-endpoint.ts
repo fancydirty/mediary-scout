@@ -3,6 +3,7 @@ import { lookup } from "node:dns/promises";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest, type RequestOptions } from "node:https";
 import { BlockList, isIP, type TcpNetConnectOpts } from "node:net";
+import { networkInterfaces } from "node:os";
 import { ConnectorManifestSchema, type ConnectorManifest } from "./connector-protocol.js";
 
 export const DISCOVERY_LIMITS = {
@@ -54,8 +55,10 @@ export function normalizeDiscoveryBaseUrl(rawUrl: string): string {
 
 export interface DiscoveryAddress { address: string; family: number }
 export type DiscoveryLookup = (hostname: string, options: { all: true }) => Promise<DiscoveryAddress[]>;
+export type DiscoveryNetworkClass = "public" | "private";
 export interface DiscoveryEndpointOptions {
   bearerToken?: string;
+  expectedNetworkClass?: DiscoveryNetworkClass;
   /** Trusted test seam. Production leaves this unset and uses the pinned socket. */
   fetchImpl?: typeof fetch;
   lookupImpl?: DiscoveryLookup;
@@ -69,6 +72,7 @@ export interface ResolvedDiscoveryEndpoint {
   /** Every address here has passed the same policy; used for safe A/AAAA fallback. */
   addresses: readonly DiscoveryAddress[];
   privateNetwork: boolean;
+  networkClass: DiscoveryNetworkClass;
 }
 
 const blocked = new BlockList();
@@ -79,6 +83,7 @@ blocked.addSubnet("224.0.0.0", 4, "ipv4");
 blocked.addSubnet("240.0.0.0", 4, "ipv4");
 blocked.addAddress("100.100.100.200", "ipv4");
 blocked.addAddress("fd00:ec2::254", "ipv6");
+blocked.addAddress("fd00:ec2::23", "ipv6");
 // Do not permit transition addresses to tunnel around IPv4 policy.
 blocked.addSubnet("2001::", 32, "ipv6");
 blocked.addSubnet("2002::", 16, "ipv6");
@@ -120,7 +125,7 @@ async function abortable<T>(pending: Promise<T>, signal?: AbortSignal): Promise<
 
 export async function validateAndResolveDiscoveryEndpoint(
   rawUrl: string,
-  options: Pick<DiscoveryEndpointOptions, "lookupImpl" | "signal"> = {},
+  options: Pick<DiscoveryEndpointOptions, "lookupImpl" | "signal" | "expectedNetworkClass"> = {},
 ): Promise<ResolvedDiscoveryEndpoint> {
   const url = new URL(normalizeDiscoveryBaseUrl(rawUrl));
   const hostname = url.hostname.replace(/^\[|\]$/g, "");
@@ -141,16 +146,34 @@ export async function validateAndResolveDiscoveryEndpoint(
     throw new DiscoveryEndpointError("ssrf_blocked", "Discovery host resolved to a prohibited address or to mixed public and private addresses");
   }
   const port = url.port || (url.protocol === "https:" ? "443" : "80");
-  if (port === (process.env.PORT?.trim() || "3000") && addresses.some(({ address, family }) =>
-    loopback.check(address, family === 4 ? "ipv4" : "ipv6"))) {
-    throw new DiscoveryEndpointError("ssrf_blocked", "Discovery endpoint cannot use Mediary's own listening port");
+  if (port === (process.env.PORT?.trim() || "3000")) {
+    const interfaces = new BlockList();
+    for (const entries of Object.values(networkInterfaces())) {
+      for (const entry of entries ?? []) {
+        interfaces.addAddress(entry.address.split("%", 1)[0]!, entry.family === "IPv4" ? "ipv4" : "ipv6");
+      }
+    }
+    if (addresses.some(({ address, family }) => {
+      const protocol = family === 4 ? "ipv4" : "ipv6";
+      return loopback.check(address, protocol) || interfaces.check(address, protocol);
+    })) {
+      throw new DiscoveryEndpointError("ssrf_blocked", "Discovery endpoint cannot use Mediary's own listening port");
+    }
   }
-  return { url, hostname, address: first.address, family: first.family, addresses, privateNetwork: policies.has("private") };
+  const privateNetwork = policies.has("private");
+  const networkClass = privateNetwork ? "private" : "public";
+  if (options.expectedNetworkClass && networkClass !== options.expectedNetworkClass) {
+    throw new DiscoveryEndpointError("ssrf_blocked", "Discovery host changed network class (public/private); re-probe in Settings to authorize");
+  }
+  return { url, hostname, address: first.address, family: first.family, addresses, privateNetwork, networkClass };
 }
 
 export interface FetchDiscoveryJsonOptions extends DiscoveryEndpointOptions {
   /** Credentials are allowed only at this origin, regardless of the route. */
   expectedOrigin?: string;
+  authHeader?: { name: string; value: string };
+  /** Query parameters are added after the endpoint URL passes validation. */
+  searchParams?: URLSearchParams;
   /** A configuration probe must refuse, not silently omit, a supplied token. */
   rejectPublicHttpToken?: boolean;
   body?: object;
@@ -160,6 +183,10 @@ export interface FetchDiscoveryJsonOptions extends DiscoveryEndpointOptions {
 }
 
 export async function fetchDiscoveryJson(url: string, options: FetchDiscoveryJsonOptions): Promise<unknown> {
+  return (await fetchResolvedDiscoveryJson(url, options)).json;
+}
+
+async function fetchResolvedDiscoveryJson(url: string, options: FetchDiscoveryJsonOptions): Promise<{ json: unknown; networkClass: DiscoveryNetworkClass }> {
   const timeout = AbortSignal.timeout(options.timeoutMs);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   const body = options.body === undefined ? undefined : JSON.stringify(options.body);
@@ -167,6 +194,7 @@ export async function fetchDiscoveryJson(url: string, options: FetchDiscoveryJso
     throw new DiscoveryEndpointError("request_too_large", "Discovery request exceeds its byte limit");
   }
   const endpoint = await validateAndResolveDiscoveryEndpoint(url, { ...options, signal });
+  if (options.searchParams) endpoint.url.search = options.searchParams.toString();
   const headers: Record<string, string> = { Accept: "application/json", "Accept-Encoding": "identity" };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -179,6 +207,9 @@ export async function fetchDiscoveryJson(url: string, options: FetchDiscoveryJso
       throw new DiscoveryEndpointError("invalid_url", "公网资源连接器使用 Bearer Token 时必须使用 HTTPS。");
     }
   }
+  if (options.authHeader && options.expectedOrigin === endpoint.url.origin && (endpoint.url.protocol === "https:" || endpoint.privateNetwork)) {
+    headers[options.authHeader.name] = options.authHeader.value;
+  }
   const method = body === undefined ? "GET" : "POST";
   try {
     const fetchImpl = options.fetchImpl;
@@ -189,7 +220,7 @@ export async function fetchDiscoveryJson(url: string, options: FetchDiscoveryJso
       : await readPinnedResponse(await requestPinned(endpoint, { method, headers, body, signal }), options.maxBytes);
     signal.throwIfAborted();
     try {
-      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(json));
+      return { json: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(json)), networkClass: endpoint.networkClass };
     } catch {
       throw new DiscoveryEndpointError("invalid_json", "Discovery endpoint did not return valid UTF-8 JSON");
     }
@@ -275,19 +306,19 @@ async function readTestResponse(response: Response, maxBytes: number, signal: Ab
 }
 
 export type ConnectorManifestProbeResult =
-  | { ok: true; normalizedBaseUrl: string; origin: string; manifest: ConnectorManifest }
+  | { ok: true; normalizedBaseUrl: string; origin: string; networkClass: DiscoveryNetworkClass; manifest: ConnectorManifest }
   | { ok: false; reason: "invalid_url" | "ssrf_blocked" | "unreachable" | "auth_failed" | "http_error" | "invalid_manifest"; message: string; status?: number };
 
 export async function probeConnectorManifest(baseUrl: string, options: DiscoveryEndpointOptions = {}): Promise<ConnectorManifestProbeResult> {
   try {
     const normalizedBaseUrl = normalizeDiscoveryBaseUrl(baseUrl);
     const origin = new URL(normalizedBaseUrl).origin;
-    const json = await fetchDiscoveryJson(`${normalizedBaseUrl}/manifest.json`, {
+    const { json, networkClass } = await fetchResolvedDiscoveryJson(`${normalizedBaseUrl}/manifest.json`, {
       ...options, ...DISCOVERY_LIMITS.manifest, expectedOrigin: origin, rejectPublicHttpToken: true,
     });
     const parsed = ConnectorManifestSchema.safeParse(json);
     return parsed.success
-      ? { ok: true, normalizedBaseUrl, origin, manifest: parsed.data }
+      ? { ok: true, normalizedBaseUrl, origin, networkClass, manifest: parsed.data }
       : { ok: false, reason: "invalid_manifest", message: "Response does not match Mediary Connector Protocol v1" };
   } catch (error) {
     if (!(error instanceof DiscoveryEndpointError)) return { ok: false, reason: "unreachable", message: "Could not probe the discovery endpoint" };

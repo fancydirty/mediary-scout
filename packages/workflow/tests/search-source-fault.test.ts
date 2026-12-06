@@ -61,6 +61,20 @@ describe("classifySearchSourceFault", () => {
     expect(fault!.reason).toContain("连不上");
   });
 
+  it.each([["PROWLARR_AUTH_FAILED", "Prowlarr API 密钥"], ["CONNECTOR_AUTH", "连接器访问密钥"]])(
+    "gives actionable settings copy for %s", (errorCode, key) => {
+      const fault = classifySearchSourceFault([refusedEvent({ errorCodes: [errorCode] })]);
+      expect(fault?.reason).toContain(key);
+      expect(fault?.reason).not.toContain("源恢复");
+    },
+  );
+
+  it("does not treat an unnamed fault without NO_SEARCH_SOURCE as unconfigured", () => {
+    const fault = classifySearchSourceFault([refusedEvent({ unhealthySources: [], status: "unhealthy" })]);
+    expect(fault?.reason).toContain("连不上");
+    expect(fault?.reason).not.toContain("未配置");
+  });
+
   it("falls back to a generic name when the source list is missing", () => {
     const fault = classifySearchSourceFault([refusedEvent({ unhealthySources: [] })]);
     expect(fault!.reason).toContain("搜索源");

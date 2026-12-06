@@ -110,6 +110,19 @@ function buildTestZip(entries: Array<{ name: string; data: Buffer; compress?: bo
 }
 
 describe("local-subtitles — path safety, encoding normalization, and ZIP extraction", () => {
+  it.each([false, true])("lands only the matching episode from a season pack (archive: %s)", async (archive) => {
+    const repository = new InMemoryWorkflowRepository();
+    const text = "1\n00:00:01,000 --> 00:00:02,000\n你好\n";
+    const parts = [{ name: "[01].srt", data: Buffer.from(text) }, { name: "[02].srt", data: Buffer.from(text) }];
+    const result = await ingestAssrtSubtitlePackage({
+      repository, accountId: "account", tmdbId: 42, mediaType: "tv", candidateId: 7, rootDir: await makeTempDir(),
+      defaultSeasonNumber: 3, matchEpisodeCode: "S03E02",
+      files: archive ? [{ filename: "season.zip", url: "https://assrt.example/season.zip" }]
+        : parts.map(({ name }) => ({ filename: name, inlineText: text, url: "" })),
+      fetchBinary: async () => buildTestZip(parts),
+    });
+    expect(result).toMatchObject({ status: "succeeded", landedCount: 1, skippedCount: 1, episodes: ["S03E02"], landedFilenames: ["[02].srt"] });
+  });
   it("rejects path traversal storage keys", () => {
     expect(() => resolveLocalSubtitleFilePath("/tmp/subs", "../etc/passwd")).toThrow(/LOCAL_SUBTITLE_INVALID_KEY/);
     expect(() => resolveLocalSubtitleFilePath("/tmp/subs", "/etc/passwd")).toThrow(/LOCAL_SUBTITLE_INVALID_KEY/);

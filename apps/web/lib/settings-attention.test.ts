@@ -69,13 +69,13 @@ describe("buildSettingsAttentionItems", () => {
       brandLabel,
       llmConfigured: true,
       availableUpdate: null,
-      hasFaultedEnabledConnector: true,
+      faultedConnectors: [{ id: "connector-a", name: "家庭索引" }],
     });
     expect(items.map((i) => i.kind)).toEqual(["search_source_unreachable"]);
     expect(items[0]?.severity).toBe("warning");
     expect(items[0]?.href).toBe("/settings?tab=services");
-    expect(items[0]?.title).toBe("资源连接器连接异常");
-    expect(items[0]?.body).toBe("有已启用的资源连接器最近一次请求失败，请检查连接器服务状态、地址或访问密钥。");
+    expect(items[0]?.title).toBe("家庭索引 连接异常");
+    expect(items[0]?.body).toBe("最近一次请求失败，请检查连接器服务状态、地址或访问密钥。");
   });
 
   it("stays quiet when no enabled connector reported a fault", () => {
@@ -86,14 +86,24 @@ describe("buildSettingsAttentionItems", () => {
       brandLabel,
       llmConfigured: true,
       availableUpdate: null,
-      hasFaultedEnabledConnector: false,
+      faultedConnectors: [],
     });
     expect(items).toEqual([]);
   });
 
-  it("accepts search_source_unreachable as a dismissible id", () => {
-    // 不加进白名单的话,用户点「不再提示」会被存储层静默丢弃。
-    expect(isAttentionItemId("search_source_unreachable")).toBe(true);
+  it("dismisses a fault only for its own connector", () => {
+    const idA = "connector_fault:connector-a";
+    const idB = "connector_fault:connector-b";
+    expect(isAttentionItemId(idA)).toBe(true);
+    const items = buildSettingsAttentionItems({
+      demo: false, isOwner: true, drives: [], brandLabel, llmConfigured: true, availableUpdate: null,
+      faultedConnectors: [{ id: "connector-a", name: "索引 A" }, { id: "connector-b", name: "索引 B" }],
+    });
+    const result = applySettingsAttentionState({
+      items, seenAt: null, dismissed: { [idA]: "2026-06-03T00:00:00Z" },
+      stateSince: { [idA]: "2026-06-02T00:00:00Z" }, now: "2026-06-04T00:00:00Z",
+    });
+    expect(result.items.map((item) => item.id)).toEqual([idB]);
   });
 
   it("offers the newer release and links to the update tab (owner only), release-scoped id", () => {

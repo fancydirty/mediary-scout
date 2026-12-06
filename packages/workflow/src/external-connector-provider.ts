@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { canonicalizeInfoHash, canonicalizeShareCandidateUrl } from "./acquisition-v2/resource-link.js";
+import { canonicalizeInfoHash, canonicalizeShareCandidateUrl, resourceLinkKey } from "./acquisition-v2/resource-link.js";
 import {
   ConnectorMediaReplySchema,
   ConnectorSearchRequestSchema,
@@ -65,10 +65,34 @@ export class ExternalConnectorProvider implements ResourceProvider {
           ? { status: "healthy", unhealthySources: [] }
           : { status: "degraded", unhealthySources, reason: data.reason };
         const channels = body.data.channels;
+        const seen = new Map<string, CandidateFact>();
+        let inChannel = 0;
         for (const hit of data.results) {
           if (channels && !channels.includes(hit.kind === "magnet" ? "magnet" : hit.brand)) continue;
+          inChannel++;
           const fact = candidateFact(hit);
-          if (fact) facts.push(fact);
+          if (!fact) continue;
+          const url = String(fact.providerPayload["url"]);
+          const key = resourceLinkKey(url) ?? url;
+          const prior = seen.get(key);
+          if (!prior) {
+            seen.set(key, fact);
+            facts.push(fact);
+            continue;
+          }
+          const hasPassword = (payload: CandidateFact["providerPayload"]) => Boolean(payload["password"]);
+          if (hasPassword(fact.providerPayload) && !hasPassword(prior.providerPayload)) {
+            prior.title = fact.title;
+            prior.providerPayload["url"] = url;
+          }
+          for (const field of ["password", "seeders", "sizeBytes", "postedAt"] as const) {
+            const value = prior.providerPayload[field];
+            const next = fact.providerPayload[field];
+            if ((value === undefined || value === "") && next !== undefined && next !== "") prior.providerPayload[field] = next;
+          }
+        }
+        if (inChannel > 0 && facts.length === 0) {
+          sourceHealth = { status: "protocol_error", unhealthySources, errorCode: "CONNECTOR_BAD_HITS", message: "Connector returned no valid hits for the requested channels" };
         }
       }
     } catch (error) {
@@ -77,7 +101,7 @@ export class ExternalConnectorProvider implements ResourceProvider {
       sourceHealth = {
         status: reason === "unreachable" || reason === "http_error" || reason === "auth_failed" ? "unreachable" : "protocol_error",
         unhealthySources,
-        errorCode: `CONNECTOR_${reason.toUpperCase()}`,
+        errorCode: reason === "auth_failed" ? "CONNECTOR_AUTH" : `CONNECTOR_${reason.toUpperCase()}`,
         message: failure?.message ?? "Connector search failed",
       };
       facts.length = 0;

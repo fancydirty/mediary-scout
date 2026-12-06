@@ -29,6 +29,7 @@ export interface ChannelPendingConfirmationPayload {
   reason?: string | undefined;
   storageId?: string | undefined;
   seasonNumber?: number | undefined;
+  episodeNumber?: number | undefined;
 }
 
 export interface ChannelTurnInput {

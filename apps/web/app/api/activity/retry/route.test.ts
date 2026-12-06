@@ -11,10 +11,14 @@ vi.mock("../../../../lib/demo-mode", () => ({ isDemoMode: vi.fn(() => false) }))
 const retryFailedWorkflowRun = vi.fn();
 const getWorkflowRunSnapshot = vi.fn();
 const getCurrentAccountId = vi.fn(async () => "acct_default");
+const resolveQueueStorage = vi.fn();
+const checkQueueDiscovery = vi.fn();
 
 vi.mock("../../../../lib/workflow-runtime", () => ({
   getCurrentAccountId: () => getCurrentAccountId(),
   getWorkflowRepository: vi.fn(() => ({ retryFailedWorkflowRun, getWorkflowRunSnapshot })),
+  resolveQueueStorage: (...args: unknown[]) => resolveQueueStorage(...args),
+  checkQueueDiscovery: (...args: unknown[]) => checkQueueDiscovery(...args),
 }));
 
 import { isDemoMode } from "../../../../lib/demo-mode";
@@ -41,16 +45,25 @@ describe("POST /api/activity/retry", () => {
     vi.clearAllMocks();
     vi.mocked(isDemoMode).mockReturnValue(false);
     getCurrentAccountId.mockResolvedValue("acct_default");
+    resolveQueueStorage.mockResolvedValue({ id: "drive", provider: "quark", frozen: false, unknown: false });
+    checkQueueDiscovery.mockResolvedValue(null);
   });
 
-  it("returns the retried result without a reason (and does not re-read the run)", async () => {
+  it("returns the retried result after checking the failed run's workspace", async () => {
     retryFailedWorkflowRun.mockResolvedValue({ status: "retried" });
+    getWorkflowRunSnapshot.mockResolvedValue({ connectedStorageId: "drive", workflowRun: { kind: "type2_init", status: "failed" } });
+    expect(await (await post({ runId: "r1" })).json()).toEqual({ status: "retried" });
+    expect(getWorkflowRunSnapshot).toHaveBeenCalledWith("r1", "acct_default");
+    expect(resolveQueueStorage).toHaveBeenCalledWith("acct_default", "drive", expect.anything());
+    expect(checkQueueDiscovery).toHaveBeenCalledBefore(retryFailedWorkflowRun);
+  });
 
-    const body = (await (await post({ runId: "r1" })).json()) as Record<string, unknown>;
-
-    expect(body).toEqual({ status: "retried" });
-    // Happy path stays a single query — the snapshot read is refusal-path only.
-    expect(getWorkflowRunSnapshot).not.toHaveBeenCalled();
+  it("does not requeue a claimable failed run when discovery is unavailable", async () => {
+    getWorkflowRunSnapshot.mockResolvedValue({ connectedStorageId: "drive", workflowRun: { kind: "type2_init", status: "failed" } });
+    checkQueueDiscovery.mockResolvedValue({ status: "unsupported", message: "Configure a connector" });
+    expect(await (await post({ runId: "r1" })).json()).toEqual({ status: "not_retriable", reason: "discovery_unavailable", message: "Configure a connector" });
+    expect(checkQueueDiscovery).toHaveBeenCalledWith(expect.anything(), "acct_default", expect.objectContaining({ id: "drive" }), "drive");
+    expect(retryFailedWorkflowRun).not.toHaveBeenCalled();
   });
 
   it("reports kind_not_retriable for a patrol run so the UI can explain the real remedy", async () => {

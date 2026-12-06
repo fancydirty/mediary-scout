@@ -63,7 +63,7 @@ describe("connector registry", () => {
     const added = await addOrUpdateConnector(repo, account, { baseUrl: ` HTTPS://SOURCE.EXAMPLE/v1/// `, bearerToken: " key-123 " }, opts);
     if (!added.ok) throw new Error(added.message);
     const { item } = added;
-    expect(item).toMatchObject({ baseUrl, origin: "https://source.example", rev: 1, hasToken: true, enabled: true, manifest });
+    expect(item).toMatchObject({ baseUrl, origin: "https://source.example", rev: 1, hasToken: true, enabled: true, manifest, networkClass: "public" });
     expect(tokenSent(opts)).toBe("Bearer key-123");
     expect(cas).toHaveBeenCalledExactlyOnceWith(account, CONNECTOR_REGISTRY_KEY, null, [
       { key: CONNECTOR_REGISTRY_KEY, value: JSON.stringify({ v: 1, rev: 1, items: [item] }) },
@@ -79,7 +79,8 @@ describe("connector registry", () => {
     expect(await listConnectorsForUi(repo, "acct_b")).toEqual([]);
     expect(await loadEnabledConnectorsWithSecrets(repo, "acct_b")).toEqual([]);
     await repo.setAccountSetting(account, secretKey(item.id), JSON.stringify({ v: 1, origin: "https://other.example", token: "key-123" }));
-    expect(await loadEnabledConnectorsWithSecrets(repo, account)).toEqual([{ item }]);
+    expect(await loadEnabledConnectorsWithSecrets(repo, account)).toEqual([]);
+    expect(await listConnectorsForUi(repo, account)).toMatchObject([{ id: item.id, lastHealth: { status: "fault", message: expect.stringContaining("访问密钥缺失") } }]);
   });
 
   it("sanitizes stored records before returning them even if unknown secret fields were appended", async () => {
@@ -123,7 +124,7 @@ describe("connector registry", () => {
     const add = (index: number, id = account) => addOrUpdateConnector(repo, id, { baseUrl: `${baseUrl}/${index}` }, opts);
     const initial = await add(0);
     if (!initial.ok) throw new Error(initial.message);
-    expect(await reprobeConnector(repo, account, initial.item.id, opts)).toMatchObject({ ok: true, item: { rev: 2 } });
+    expect(await reprobeConnector(repo, account, initial.item.id, opts)).toMatchObject({ ok: true, item: { rev: 1 } });
     for (let i = 1; i < 4; i++) expect(await add(i)).toMatchObject({ ok: true });
     expect(await add(4)).toMatchObject({ ok: false, message: expect.stringContaining("频繁") });
     expect(await add(4, "acct_b")).toMatchObject({ ok: true });
@@ -133,6 +134,34 @@ describe("connector registry", () => {
     for (let i = 4; i < 8; i++) expect(await add(i)).toMatchObject({ ok: true });
     expect(await add(8)).toMatchObject({ ok: false, message: expect.stringContaining("最多添加 8 个") });
     expect(opts.fetchImpl).toHaveBeenCalledTimes(10);
+  });
+
+  it("changes revisions only when reprobe changes the manifest or network class", async () => {
+    const initial = await addOrUpdateConnector(repo, account, { baseUrl }, probe());
+    if (!initial.ok) throw new Error(initial.message);
+    const id = initial.item.id;
+    await recordConnectorSearchHealth(repo, account, id, 1, "fault", "timeout");
+    await expect(reprobeConnector(repo, account, id, probe())).resolves.toMatchObject({ ok: true, item: { rev: 1, lastHealth: { status: "ok" } } });
+    const lanProbe = { ...probe(), lookupImpl: async () => [{ address: "192.168.10.2", family: 4 }] };
+    await expect(reprobeConnector(repo, account, id, lanProbe)).resolves.toMatchObject({ ok: true, item: { rev: 2, networkClass: "private" } });
+    await expect(reprobeConnector(repo, account, id, { ...lanProbe, fetchImpl: probe("New name").fetchImpl })).resolves.toMatchObject({ ok: true, item: { rev: 3 } });
+  });
+
+  it("reports CAS read exhaustion rather than treating a changing registry as empty", async () => {
+    const initial = await addOrUpdateConnector(repo, account, { baseUrl, bearerToken: "key" }, probe());
+    if (!initial.ok) throw new Error(initial.message);
+    const getSetting = repo.getAccountSetting.bind(repo);
+    let rev = 0;
+    vi.spyOn(repo, "getAccountSetting").mockImplementation((accountId, key) => key === CONNECTOR_REGISTRY_KEY
+      ? Promise.resolve(JSON.stringify({ v: 1, rev: ++rev, items: [initial.item] }))
+      : getSetting(accountId, key));
+    await expect(loadEnabledConnectorsWithSecrets(repo, account)).rejects.toThrow("configuration kept changing");
+  });
+
+  it("can recover a corrupt registry by adding a connector", async () => {
+    await repo.setAccountSetting(account, CONNECTOR_REGISTRY_KEY, "{unparseable");
+    await expect(addOrUpdateConnector(repo, account, { baseUrl }, probe())).resolves.toMatchObject({ ok: true });
+    await expect(listConnectorsForUi(repo, account)).resolves.toMatchObject([{ baseUrl }]);
   });
 
   it("fences stale health, reprobes with the bound token, and tombstones removed connectors", async () => {

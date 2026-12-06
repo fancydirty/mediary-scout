@@ -143,31 +143,39 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
         "http://192.168.1.50:9696",
       );
       expect(await repo.getAccountSetting("acct_owner", rt.PROWLARR_API_KEY_SETTING_KEY)).toBe(
-        "sk-lan-prowlarr",
+        JSON.stringify({ v: 1, origin: "http://192.168.1.50:9696", apiKey: "sk-lan-prowlarr" }),
       );
     });
 
-    it("wipes old prowlarr_api_key BEFORE writing a different baseURL origin when submitted apiKey is blank", async () => {
+    it("atomically switches origins and refuses a new key observed with a stale URL", async () => {
       await repo.setAccountSetting("acct_owner", rt.PROWLARR_BASE_URL_SETTING_KEY, "http://192.168.1.50:9696");
       await repo.setAccountSetting("acct_owner", rt.PROWLARR_API_KEY_SETTING_KEY, "sk-old-prowlarr");
 
-      const writeOrder: Array<[string, string]> = [];
-      const origSet = repo.setAccountSetting.bind(repo);
-      repo.setAccountSetting = async (acct, key, value) => {
-        writeOrder.push([key, value]);
-        return origSet(acct, key, value);
-      };
-
-      const res = await actions.saveProwlarrConfigAction({
-        baseURL: "https://prowlarr-new.example.com",
-        apiKey: "",
-      });
-      expect(res.success).toBe(true);
-      expect(writeOrder).toEqual([
-        [rt.PROWLARR_API_KEY_SETTING_KEY, ""],
-        [rt.PROWLARR_BASE_URL_SETTING_KEY, "https://prowlarr-new.example.com"],
+      const batch = vi.spyOn(repo, "setAccountSettingsBatch");
+      const { PROWLARR_API_KEY_SETTING_KEY: keySetting, PROWLARR_BASE_URL_SETTING_KEY: urlSetting } = rt;
+      const scoped = rt.getAccountScopedSettings("acct_owner", repo);
+      const env = { NODE_ENV: "test" } as const;
+      await expect(rt.getProwlarrConfig(scoped, env)).resolves.toEqual({ baseURL: "http://192.168.1.50:9696", apiKey: "sk-old-prowlarr" });
+      const baseURL = "https://prowlarr-new.example.com";
+      const apiKey = "new-key";
+      await expect(actions.saveProwlarrConfigAction({ baseURL, apiKey })).resolves.toMatchObject({ success: true });
+      expect(batch).toHaveBeenCalledExactlyOnceWith("acct_owner", [
+        { key: urlSetting, value: baseURL },
+        { key: keySetting, value: JSON.stringify({ v: 1, origin: baseURL, apiKey }) },
       ]);
-      expect(await repo.getAccountSetting("acct_owner", rt.PROWLARR_API_KEY_SETTING_KEY)).toBe("");
+      await expect(rt.getProwlarrConfig(scoped, env)).resolves.toEqual({ baseURL, apiKey });
+      const staleUrl = "http://192.168.1.50:9696";
+      await expect(rt.getProwlarrConfig({
+        ...scoped, getOwnSetting: (key) => key === urlSetting ? Promise.resolve(staleUrl) : scoped.getOwnSetting(key),
+      }, env)).resolves.toEqual({ baseURL: staleUrl, apiKey: undefined });
+      await expect(actions.saveProwlarrConfigAction({ baseURL: "https://another.example.com", apiKey: "" })).resolves.toMatchObject({ success: true });
+      expect(batch).toHaveBeenLastCalledWith("acct_owner", [
+        { key: urlSetting, value: "https://another.example.com" }, { key: keySetting, value: "" },
+      ]);
+      await expect(actions.clearProwlarrConfigAction()).resolves.toMatchObject({ success: true });
+      expect(batch).toHaveBeenLastCalledWith("acct_owner", [
+        { key: urlSetting, value: "" }, { key: keySetting, value: "" },
+      ]);
     });
   });
 

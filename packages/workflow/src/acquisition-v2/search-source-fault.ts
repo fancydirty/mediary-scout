@@ -49,7 +49,7 @@ export function classifySearchSourceFault(
     return null;
   }
   // NO_SEARCH_SOURCE is a static configuration fault, not a transient outage.
-  if (relevant.some((event) => event.data?.["errorCode"] === "NO_SEARCH_SOURCE")) {
+  if (relevant.some((event) => event.data?.["errorCode"] === "NO_SEARCH_SOURCE" || stringArray(event.data?.["errorCodes"]).includes("NO_SEARCH_SOURCE"))) {
     return { reason: NO_SEARCH_SOURCE_MESSAGE, sources: [], status: "unhealthy" };
   }
   // 只有「拒绝上报」才代表整轮证据全不健康。单条 search_source_unhealthy 可能
@@ -63,8 +63,13 @@ export function classifySearchSourceFault(
   const named = sources.length > 0 ? sources.join("、") : "搜索源";
   // 协议不匹配时应检查配置；网络不可用时应等恢复或换源。
   const isProtocol = status.includes("protocol_error") && !status.includes("unreachable");
-  const reason = status === "unhealthy" && sources.length === 0
-    ? NO_SEARCH_SOURCE_MESSAGE
+  const codes = new Set([refused.data?.["errorCode"], ...stringArray(refused.data?.["errorCodes"])]);
+  const keys = [
+    ...(codes.has("PROWLARR_AUTH_FAILED") ? ["Prowlarr API 密钥"] : []),
+    ...(codes.has("CONNECTOR_AUTH") || codes.has("CONNECTOR_AUTH_FAILED") ? ["连接器访问密钥"] : []),
+  ];
+  const reason = keys.length > 0
+    ? `${named}鉴权失败，没能取回候选。请前往「设置 → 资源与服务」检查${keys.join("和")}后重试。`
     : isProtocol
       ? `${named} 的响应不符合预期的接口格式（地址可能指向了别的服务），本轮没能取回任何候选。请检查搜索源地址后重试。`
       : `${named} 本轮连不上，没能取回任何候选。已按「搜索源不可用」收尾，资源留待源恢复后自动重试。`;

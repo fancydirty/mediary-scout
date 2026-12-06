@@ -622,17 +622,23 @@ export class Pan123StorageExecutor implements StorageExecutor {
   }
 }
 
+const PAN123_SHARE_HOST = /^(?:www\.)?123(?:pan|592|684|865|912)\.(?:com|cn)$/i;
+
+export function isPan123ShareHost(hostname: string): boolean {
+  return PAN123_SHARE_HOST.test(hostname);
+}
+
 /** 123 分享链有多镜像域(123pan.com / 123684.com / 123865.com / 123912.com,com/cn),
  *  提取码在 `pwd`/`password` query。先 split("#") 去 fragment 再解 query(照 天翼
  *  parseTianyiShareUrl 的风格)。providerPayload.password 优先于此(见 transfer)。 */
 export function parsePan123ShareUrl(url: string): { shareKey: string; sharePwd: string } | null {
   const noFragment = url.split("#")[0] ?? url;
-  const m = /^https?:\/\/(?:www\.)?123(?:684|865|912|pan)\.(?:com|cn)\/s\/([0-9A-Za-z_-]+)\/?(?:\?|$)/i.exec(noFragment);
-  if (!m?.[1]) {
+  const m = /^https?:\/\/([^/]+)\/s\/([0-9A-Za-z_-]+)\/?(?:\?|$)/i.exec(noFragment);
+  if (!m?.[2] || !isPan123ShareHost(m[1]!)) {
     return null;
   }
   const params = new URLSearchParams(noFragment.split("?")[1] ?? "");
-  return { shareKey: m[1], sharePwd: params.get("pwd") ?? params.get("password") ?? "" };
+  return { shareKey: m[2], sharePwd: params.get("pwd") ?? params.get("password") ?? "" };
 }
 
 function verifiedFileFromItem(

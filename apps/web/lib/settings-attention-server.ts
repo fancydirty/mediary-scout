@@ -125,7 +125,8 @@ export async function loadSettingsAttentionSummary(options?: {
     })),
     brandLabel,
     llmConfigured: llmConfigError(llm) === null,
-    hasFaultedEnabledConnector: connectors.some((item) => item.enabled && item.lastHealth?.status === "fault"),
+    faultedConnectors: connectors.filter((item) => item.enabled && item.lastHealth?.status === "fault")
+      .map((item) => ({ id: item.id, name: item.manifest.name })),
     availableUpdate,
     ...(workspace.activeStorageId ? { activeStorageId: workspace.activeStorageId } : {}),
   });

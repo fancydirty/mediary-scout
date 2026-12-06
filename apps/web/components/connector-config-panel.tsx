@@ -57,12 +57,16 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const baseUrl = String(new FormData(event.currentTarget).get("baseUrl") ?? "").trim();
+    const form = event.currentTarget;
+    const baseUrl = String(new FormData(form).get("baseUrl") ?? "").trim();
     const token = bearerToken.trim();
     mutate(
       () => addConnectorAction({ baseUrl, ...(token ? { bearerToken: token } : {}) }),
       "连接器已保存。",
-      () => setBearerToken(""),
+      () => {
+        form.reset();
+        setBearerToken("");
+      },
     );
   }
 
@@ -92,9 +96,10 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                     <p className="text-xs leading-relaxed text-[var(--m2-ink-2)] [overflow-wrap:anywhere]">{item.lastHealth.message}</p>
                   ) : null}
                 </div>
-                <div className="flex shrink-0 items-center gap-1.5 sm:justify-end">
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:justify-end">
                   <Button variant="ghost" size="sm" disabled={pending} aria-label={`检测 ${name}`} onClick={() => mutate(() => reprobeConnectorAction(item.id), "检测通过。")}>检测</Button>
                   <Button variant="ghost" size="sm" disabled={pending} aria-label={`移除 ${name}`} onClick={() => mutate(() => removeConnectorAction(item.id), "连接器已移除。")}>移除</Button>
+                  {item.hasToken ? <Button variant="ghost" size="sm" disabled={pending} aria-label={`清除 ${name} 的密钥`} onClick={() => mutate(() => addConnectorAction({ baseUrl: item.baseUrl, bearerToken: "" }), "密钥已清除。")}>清除密钥</Button> : null}
                   <Switch checked={item.enabled} disabled={pending} aria-label={`启用 ${name}`} onCheckedChange={(enabled) => mutate(() => toggleConnectorAction({ connectorId: item.id, enabled }), enabled ? "连接器已启用。" : "连接器已停用。")} />
                 </div>
               </li>
@@ -148,10 +153,10 @@ export function LegacyDiscoveryUpgradeNotice({
       <div className="min-w-0 flex-1 space-y-1 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
         <p>旧版内置搜索设置已停用。要继续自动搜索，请在下方添加兼容 Mediary Connector 协议的服务地址。</p>
         {legacyHint.hasEnvLegacy ? <p>可从部署环境移除 <code>PANSOU_BASE_URL</code> 和 <code>HAISOU_API_KEY</code>；应用已不再读取它们来搜索。</p> : null}
-        <p>从旧版 Docker 部署升级时，可运行 <code>docker compose rm -sf pansou</code> 清理旧容器。</p>
+        <p>从旧版 Docker 部署升级时，替换 Compose 文件后，运行 <code>docker compose up -d --remove-orphans</code> 启动新版并清理旧容器。</p>
         <ActionFeedback feedback={feedback} />
       </div>
-      {legacyHint.hasDbLegacy ? <Button variant="ghost" size="sm" disabled={pending} onClick={dismiss}>不再提示</Button> : null}
+      <Button variant="ghost" size="sm" disabled={pending} onClick={dismiss}>不再提示</Button>
     </div>
   );
 }

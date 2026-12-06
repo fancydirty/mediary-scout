@@ -43,19 +43,19 @@ describe("LegacyDiscoveryUpgradeNotice", () => {
   const render = (hasDbLegacy: boolean, hasEnvLegacy: boolean, connectorCount: number) =>
     renderToStaticMarkup(createElement(LegacyDiscoveryUpgradeNotice, { legacyHint: { hasDbLegacy, hasEnvLegacy }, connectorCount }));
 
-  it("offers DB dismissal even with connectors installed, then hides the notice once legacy settings clear", () => {
+  it("offers DB dismissal even with connectors installed, then hides the notice once dismissed", () => {
     const html = render(true, false, 1);
     expect(html).toContain("不再提示");
-    expect(html).toContain("docker compose rm -sf pansou");
+    expect(html).toContain("docker compose up -d --remove-orphans");
     expect(html).not.toContain("PANSOU_BASE_URL");
     expect(render(false, false, 1)).toBe("");
   });
 
-  it("explains env cleanup without offering to dismiss env settings", () => {
+  it("explains env cleanup and lets the owner dismiss the hint", () => {
     const html = render(false, true, 0);
     expect(html).toContain("PANSOU_BASE_URL");
     expect(html).toContain("HAISOU_API_KEY");
-    expect(html).not.toContain("不再提示");
+    expect(html).toContain("不再提示");
     expect(render(false, true, 1)).toBe("");
   });
 });

@@ -243,6 +243,40 @@ describe("Headless Muse channel turns (WeChat / Telegram parity & safety)", () =
     expect(executeMuseActionMock).not.toHaveBeenCalled();
   });
 
+  it.each(["wechat", "telegram"] as const)("round-trips subtitle episode scope through %s confirmation", async (channel) => {
+    await repo.appendMuseMessage({
+      accountId: ACCOUNT_ID, id: `verified_${channel}`, role: "assistant", channel, createdAt: "2026-01-01T00:00:00Z",
+      partsJson: JSON.stringify([{ type: "data-cue-verified-media", data: [{ tmdbId: 123, mediaType: "tv", title: "Example show" }] }]),
+    });
+    let step = 0;
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => (++step === 1 ? {
+        content: [{ type: "tool-call", toolCallId: "tc_subs", toolName: "fetchSubtitles", input: JSON.stringify({
+          tmdbId: 123, mediaType: "tv", title: "Example show", reason: "简中", seasonNumber: 0, episodeNumber: 4,
+        }) }],
+        finishReason: { unified: "tool-calls", raw: "tool_calls" }, usage: mockUsage, warnings: [],
+      } : {
+        content: [{ type: "text", text: "请确认补字幕。" }],
+        finishReason: { unified: "stop", raw: "stop" }, usage: mockUsage, warnings: [],
+      }),
+    });
+    const externalUserId = `owner_${channel}`;
+    const turn = await runMuseChannelTurn({ accountId: ACCOUNT_ID, repo, model, input: {
+      channel, externalUserId, externalMessageId: "sub1", text: "给 Example show 特别篇第 4 集补字幕",
+    } });
+    const subtitleScope = { action: "fetch_subtitles", tmdbId: 123, seasonNumber: 0, episodeNumber: 4 };
+    expect(turn.pendingConfirmation).toMatchObject(subtitleScope);
+    expect(executeMuseActionMock).not.toHaveBeenCalled();
+    if (channel === "telegram") {
+      await handleChannelConfirmCallback({ accountId: ACCOUNT_ID, repo,
+        callback: { confirmId: turn.pendingConfirmation!.confirmId, externalUserId, decision: "ok" },
+      });
+    } else {
+      await runMuseChannelTurn({ accountId: ACCOUNT_ID, repo, model, input: { channel, externalUserId, externalMessageId: "sub2", text: "确认" } });
+    }
+    expect(executeMuseActionMock).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ input: expect.objectContaining(subtitleScope) }));
+  });
+
   it("does not stage an unverified media ID on a text channel", async () => {
     const result = await runMuseChannelTurn({
       accountId: ACCOUNT_ID, repo, model: createToolCallingModel(),

@@ -9,6 +9,7 @@ import {
   CONNECTOR_SYNTHETIC_MAX_ID,
   CONNECTOR_SYNTHETIC_MIN_ID,
   ConnectorSubtitleFileSchema,
+  ConnectorSubtitleHitSchema,
   ConnectorSubtitleProvider,
   createLocalSubtitleLandingPort,
   createSqliteWorkflowRepository,
@@ -88,6 +89,33 @@ describe("connector subtitle search and detail", () => {
     expect(leftFetch).toHaveBeenCalledOnce();
   });
 
+  it("sanitizes and bounds subtitle labels without breaking Unicode", async () => {
+    for (const field of ["title", "lang", "releaseSite"]) {
+      for (const forbidden of ["\u0000", "\ud800", "\udfff"]) {
+        expect(ConnectorSubtitleHitSchema.safeParse({ ...hit, [field]: `bad${forbidden}` }).success).toBe(false);
+      }
+    }
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ status: "ok", results: [{
+      ...hit, title: `A\n\tB${"x".repeat(235)}🎬 extra`, lang: `zh\u001f${"x".repeat(80)}`, releaseSite: `A\x7f${"B".repeat(80)}`,
+    }] }));
+    const [candidate] = await new ConnectorSubtitleProvider(config(fetchImpl)).search("Movie");
+    expect(candidate?.title).toBe(`A B${"x".repeat(235)}🎬`);
+    expect(candidate?.lang).toHaveLength(64);
+    expect(candidate?.releaseSite).toHaveLength(80);
+    expect(candidate?.releaseSite).toMatch(/^A B/);
+  });
+
+  it("keeps an expired ticket usable in the searching instance, never a fresh one", async () => {
+    let clock = now;
+    const opts = config(transport(), { now: () => clock });
+    const current = createSubtitleProviderFromConfig({ connectors: [opts] })!;
+    const [candidate] = await current.search("Movie");
+    clock += CONNECTOR_SUBTITLE_TICKET_TTL_SECONDS * 1000;
+    expect(await current.detailByCandidate(candidate!)).toHaveLength(1);
+    expect(await current.detailByCandidate({ ...candidate!, externalId: "tampered" })).toEqual([]);
+    expect(await createSubtitleProviderFromConfig({ connectors: [opts] })!.detailByCandidate(candidate!)).toEqual([]);
+  });
+
   it("supports unsigned same-run search/detail without enabling unsigned stateless lookup", async () => {
     const fetchImpl = transport();
     const opts: ConnectorSubtitleProviderOptions = { baseUrl, fetchImpl, connectorId: "dev", configRev: 1 };
@@ -143,6 +171,8 @@ describe("connector subtitle search and detail", () => {
     { filename, text: `<html>${text}</html>` }, { filename, text: `{\"error\":\"bad\"}\n${text}` },
     { filename, text: "notice --> but no timestamps" }, { filename, text: `${text}\0` }, { filename, text: `${text}\ud800` },
     { filename, text: `${text}${"你".repeat(1_500_000)}` }, { filename: "Film.ass", text: "[Script Info]\nDialogue: bad" },
+    { filename: "Wrong.vtt", text }, { filename: "Wrong.vtt", text: `WEBVTT\n\n${text}` },
+    { filename: "Malformed.ass", text: "[Events]\nDialogue: 0,0:01:01.00,0:01:03.00,Hi\n" },
   ])("rejects unsafe filenames or non-subtitle text (#%#)", async (file) => {
     const provider = new ConnectorSubtitleProvider(config(transport(file)));
     const [candidate] = await provider.search("Movie");
@@ -150,9 +180,9 @@ describe("connector subtitle search and detail", () => {
   });
 
   it.each([
-    { filename, text }, { filename: "Movie.ass", text: "[Script Info]\n[Events]\nDialogue: 0,0:01:01,0:01:03,Hi\n" },
+    { filename, text }, { filename: "Movie.ass", text: "[Script Info]\n[Events]\nDialogue: 0,0:01:01.00,0:01:03.00,Default,,0,0,0,,Hi\n" },
     { filename: "Movie.vtt", text: "WEBVTT\n\n00:01.000 --> 00:02.000\nhi\n" },
-    { filename: "Movie.ssa", text: "[Events]\nDialogue: 0,0:01:01,0:01:03,Hi\n" },
+    { filename: "Movie.ssa", text: "[Events]\nDialogue: Marked=0,0:01:01.00,0:01:03.00,Default,,0,0,0,,Hi\n" },
   ])("accepts subtitle cues in supported formats: $filename", (file) => {
     expect(ConnectorSubtitleFileSchema.safeParse(file).success).toBe(true);
   });

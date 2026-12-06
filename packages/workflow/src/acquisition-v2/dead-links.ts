@@ -82,9 +82,15 @@ export function deadLinkKey(url: string): { key: string; kind: DeadLinkKind } | 
   if (share) {
     return { key: `115:${share.shareCode.toLowerCase()}`, kind: "pan115" };
   }
-  const magnet = url.match(MAGNET_BTIH);
-  if (magnet) {
-    return { key: `magnet:${magnet[1]!.toLowerCase()}`, kind: "magnet" };
+  const trimmed = url.trim();
+  if (/^magnet:/i.test(trimmed)) {
+    const query = /^magnet:\?([^#]*)/i.exec(trimmed)?.[1];
+    const btihParams = new URLSearchParams(query).getAll("xt").filter((xt) => /^urn:btih:/i.test(xt));
+    // Legacy fallback tolerates a trailing release label, but never guesses among
+    // multiple distinct BTIH parameters. Canonical parsing handles equivalent encodings.
+    if (new Set(btihParams.map((xt) => xt.toLowerCase())).size > 1) return null;
+    const magnet = (btihParams[0] ?? trimmed).match(MAGNET_BTIH);
+    return magnet ? { key: `magnet:${magnet[1]!.toLowerCase()}`, kind: "magnet" } : null;
   }
   // Same parser the executor transfers with — the whole path segment is the id.
   const guangya = parseGuangYaShareUrl(url);

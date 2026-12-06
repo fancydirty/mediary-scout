@@ -252,7 +252,7 @@ Searching "奥本海默" returns mixed links: a few 115 shares (some 链接已�
 - ALSO WRONG (复联4 live): a top-quality correct film landed (English scene name, no 中字 marker) — the agent then burned FIVE searches ("国语"/"中字"/"简繁" variants) hunting a Chinese-subs version. Those marker words are STRIPPED to the bare title, so each was just re-running the raw search already read. If the raw snapshot showed no better 中字 candidate, there is none to find: keep the landed film, markObtained with subtitleFallback:true, finish. One landed good file + no visibly-better candidate = STOP.
 
 ## Keyword reality (lived)
-For wildcard share-title matching, search the BARE title first. Do not append resolution, subtitle, or year tokens: "抓娃娃 2024" returned ZERO while "抓娃娃" returned dozens. Use the year to judge returned titles, and try an established original/English title or alias only if recall is weak.`;
+For wildcard share-title matching, search the BARE title first. Do not append resolution, subtitle, or year tokens: "抓娃娃 2024" returned ZERO while "抓娃娃" returned dozens. Use the year to judge returned titles, and try an established original/English title or alias if recall is weak. A year-qualified fallback is only for a bare-title result containing exclusively wrong-year remakes.`;
 
 const TV = `# TV / anime acquisition playbook
 
@@ -337,11 +337,11 @@ const SEARCH = `# Keyword strategy by media type (observed search behavior)
 | 铁拳教育 2024 | 0 | | Oppenheimer(英文) | 23(中文名是 8 倍) |
 | 庆余年(raw) | 146 | | 庆余年 第二季 | 24(几乎全是子集) |
 
-结论:① 只看裸标题的全量召回(活期文档);② 画质/字幕/年份/季/子类型词**绝不进搜索关键词**(进了就是归零或子集,没好果子吃);③ 外国片用**中文译名**(中文名召回是英文原名的好几倍)。
+结论:① 只看裸标题的全量召回(活期文档);② 画质/字幕/季/子类型词**不进搜索关键词**，年份只在裸名结果全是错误年份翻拍时用来消歧;③ 外国片用**中文译名**(中文名召回是英文原名的好几倍)。
 > 护栏:即便你把画质/字幕词拼进 searchResources 的关键词,系统也会**自动 strip 掉**它们再搜,并回你一条 notice——别依赖它,自己就别加。
 
 ## 🔎 searchResources 已降格:只用于「繁体 / 英文 / 原名」升级
-raw 已经预搜并摆在活期文档里了,**不要再用 searchResources 重搜 raw**(只会命中 dedup、白占预算)。searchResources 的正当用途只剩一个:当活期文档里的中文 raw 候选不满足时,用**繁体中文 / 英文原名 / 罗马音**做升级搜索(召回不同的资源池)。想缩小范围 → 直接在活期文档里用语义判断,别发新的限定词搜索(那都是 raw 子集)。
+raw 已经预搜并摆在活期文档里了。**只有搜索源故障或不健康警告才重搜原词**；健康快照（包括 0 条）会命中缓存。候选不足时用不同的通行别名（繁体中文 / 英文原名 / 罗马音）升级搜索；若裸名只召回错误年份的翻拍，可以加目标年份消歧。其他筛选直接在活期文档里做。
 
 ## 📖 阅读纪律(怎么读活期文档)
 - 用你的语义智能扫这份文档:读标题判 identity / 覆盖 / 画质 / 中字。
@@ -354,14 +354,14 @@ raw 已经预搜并摆在活期文档里了,**不要再用 searchResources 重�
 Your per-run input already gives you THIS title's recipe (searchHints). The map below is for the 繁体/英文/原名 升级 case and same-name disambiguation — read it when the活期文档 + injected hint isn't enough.
 
 ## Universal laws (every type)
-- A single 0 almost NEVER means "no resource": search sources can be intermittent — the SAME keyword can swing 0↔900 between consecutive calls (measured: Breaking Bad 0→903; 斗破苍穹/遮天 once reported 0 are really 140-196). On a 0 (升级搜索时), re-run the SAME keyword 2-3 times before ever concluding empty. Most "0"s are lies.
+- Retry the SAME keyword only when the snapshot reports a source fault or unhealthy warning. A healthy 0-hit snapshot is cached: try a distinct, established alias instead. If the bare title returned only a wrong-year remake, try the title with the target year as a disambiguation fallback.
 - Quality is NOT a search word. Putting 4K/1080P/蓝光/中字/字幕 into the keyword filters the title match AND skews to wrong works — measured归零 above. Read quality/中字 off the returned titles instead (the system strips these tokens for you if you slip).
 - count ≠ relevance: read the top titles to confirm the work itself + full coverage.
 - Sub-type tokens NEVER go in the query: +美剧/+韩剧/+日剧/+国产剧/+番剧/+动画 almost never help — they zero the pool or top it with noise. The ONLY exceptions: 国漫's +国漫 (a real release tag, for disambiguating same-name live-action) and Chernobyl's +美剧 (the one show whose bare name is always 0).
 - The 升级 keyword's LANGUAGE follows the user's subtitle preference. Prefer 中文 subs (the default) → the 中文译名 already recalled in the活期文档 is best (Chinese-named resources carry 中字 AND recall better). Prefer the original language → only then search by the original/English name (huge recall but mostly NO Chinese subs). The English/original name is the 升级 fallback for "中文名 still 0", and you must then pick the results that carry 中字; if none do, that's weak coverage for a 中文 user.
 
-## Per type (升级搜索时 lead with the BARE 中文 name + hard re-search; tokens are NEVER added)
-- 电影 (movie): bare 中文名 (imported films use the common 网盘 译名; sequels keep the Chinese number: 沙丘2/银河护卫队3). Same-name trap → use the year to disambiguate the returned candidates, not as a query token (measured 抓娃娃 2024→0 vs 抓娃娃→dozens). English name ONLY if itself distinctive (Killers of the Flower Moon); common-word English is a disaster (YOLO/Napoleon/Inception/Barbie). NEVER 中文名+画质, +电影.
+## Per type (start with the bare 中文 name; use the retry and alias rules above)
+- 电影 (movie): bare 中文名 (imported films use the common 网盘 译名; sequels keep the Chinese number: 沙丘2/银河护卫队3). Same-name trap → first use the year to disambiguate the returned candidates (measured 抓娃娃 2024→0 vs 抓娃娃→dozens); try a year-qualified query only if the bare title returned exclusively wrong-year remakes. English name ONLY if itself distinctive (Killers of the Flower Moon); common-word English is a disaster (YOLO/Napoleon/Inception/Barbie). NEVER 中文名+画质, +电影.
 - 国产剧 (CN tv): bare 中文名 (8/10 puts the 全N集/COMPLETE pack on top). Multi-season: the bare name recalls ALL seasons' packs at once — NEVER search season-by-season (庆余年 第二季 collapses to 24 from 146). NEVER +国产剧/电视剧, bare English, quality words.
 - 美剧 (US tv): bare 中文译名 (measured: 权力的游戏83/绝命毒师83/怪奇物语129, all on-target WITH 中字). English name only as the "中文名 still 0" 升级 fallback, then pick the 内封/外挂简繁中字 results. NEVER 中文名+美剧 (measured 0-for-7), bare English as the opener. Chernobyl is the lone exception: 切尔诺贝利 美剧.
 - 韩剧 (KR tv): bare 中文译名 (stable). too-niche translation that won't recall (衣袖红镶边) → English original (The Red Sleeve) as 升级. NEVER +韩剧, common-word English as opener (Kingdom/Penthouse/Signal).

@@ -731,6 +731,7 @@ async function executeCueChannelTurnInner(params: {
             reason: pending.input.reason,
             storageId: pending.input.storageId,
             seasonNumber: pending.input.seasonNumber,
+            episodeNumber: pending.input.episodeNumber,
           },
           accountId,
           scope,
@@ -887,6 +888,7 @@ async function executeCueChannelTurnInner(params: {
           reason: actionInput.reason,
           storageId: actionInput.storageId,
           seasonNumber: actionInput.seasonNumber,
+          episodeNumber: actionInput.episodeNumber,
         },
       });
       stagedConfirmation = payload;
@@ -1077,6 +1079,7 @@ export async function handleChannelConfirmCallback(params: {
         reason: record.input.reason,
         storageId: record.input.storageId,
         seasonNumber: record.input.seasonNumber,
+        episodeNumber: record.input.episodeNumber,
       },
       accountId: params.accountId,
       scope,

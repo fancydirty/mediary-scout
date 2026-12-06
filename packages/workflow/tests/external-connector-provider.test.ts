@@ -4,6 +4,7 @@ import {
   canonicalizeInfoHash,
   canonicalizeShareCandidateUrl,
   CompositeResourceProvider,
+  deadLinkKey,
   ConnectorManifestSchema,
   ConnectorMediaReplySchema,
   ConnectorSearchRequestSchema,
@@ -62,6 +63,12 @@ describe("Connector protocol v1 schemas", () => {
     expect(ConnectorMediaReplySchema.safeParse({ status: "fault", reason: "auth", results: [hit] }).success).toBe(false);
     expect(ConnectorMediaReplySchema.safeParse({ status: "degraded", reason: "secret prose", results: [] }).success).toBe(false);
     expect(ConnectorMediaReplySchema.safeParse({ status: "ok", results: [{ ...hit, brand: "magnet" }] }).success).toBe(false);
+    for (const field of ["title", "url", "password", "postedAt"]) {
+      for (const bad of ["\0", "\ud800", "\udfff"]) {
+        expect(ConnectorMediaReplySchema.safeParse({ status: "ok", results: [{ ...hit, [field]: bad }] }).success).toBe(false);
+      }
+    }
+    expect(ConnectorMediaReplySchema.safeParse({ status: "ok", results: [{ ...hit, title: "电影 🎬" }] }).success).toBe(true);
     const subtitle = { ref: "valid_ref-2", title: "Title", lang: "zh" };
     expect(ConnectorSubtitleReplySchema.safeParse({ status: "ok", results: Array(30).fill(subtitle) }).success).toBe(true);
     expect(ConnectorSubtitleReplySchema.safeParse({ status: "ok", results: Array(31).fill(subtitle) }).success).toBe(false);
@@ -81,7 +88,7 @@ describe("share and magnet canonicalization", () => {
     expect(canonicalizeShareCandidateUrl(`https://${host}/s/share`, "115")).toEqual({ url: `https://${host}/s/share` });
   });
 
-  it.each(["123pan.com", "123684.com", "123865.com", "123912.com", "123pan.cn"])("allows 123 share host %s and its www alias", (host) => {
+  it.each(["123pan.com", "123684.com", "123865.com", "123912.com", "123pan.cn", "123684.cn", "123865.cn", "123912.cn", "123592.cn"])("allows 123 share host %s and its www alias", (host) => {
     for (const prefix of ["", "www."]) expect(canonicalizeShareCandidateUrl(`https://${prefix}${host}/s/share`, "123")).not.toBeNull();
   });
 
@@ -93,6 +100,21 @@ describe("share and magnet canonicalization", () => {
     expect(canonicalizeShareCandidateUrl("https://115.com/s/share?password=a&password=b", "115")).toBeNull();
     expect(canonicalizeShareCandidateUrl("https://pan.quark.cn/s/share-more", "quark")).toBeNull();
     expect(canonicalizeShareCandidateUrl("https://user@pan.quark.cn/s/share", "quark")).toBeNull();
+  });
+
+  it("extracts Quark/UC fragment passcodes without retaining the fragment", () => {
+    for (const [brand, url] of [["quark", "https://pan.quark.cn/s/Abc"], ["uc", "https://drive.uc.cn/s/Abc"]] as const) {
+      expect(canonicalizeShareCandidateUrl(`${url}#pwd=1234`, brand)).toEqual({ url, password: "1234" });
+      expect(canonicalizeShareCandidateUrl(`${url}#1234`, brand)).toEqual({ url, password: "1234" });
+      expect(canonicalizeShareCandidateUrl(`${url}?pwd=1234#xyz`, brand)).toBeNull();
+    }
+  });
+
+  it("does not key BTIH inside HTTP URLs or conflicting legacy magnets", () => {
+    for (const url of [`https://other.example/btih:${hash}`, `magnet:?xt=urn:btih:${hash}&xt=urn:btih:${"c".repeat(40)}`]) {
+      expect(deadLinkKey(url)).toBeNull();
+      expect(resourceLinkKey(url)).toBeNull();
+    }
   });
 
   it("decodes base32 and hex to a single BTIH and strips private tracker params", () => {
@@ -124,6 +146,24 @@ describe("ExternalConnectorProvider", () => {
     expect(snapshot.candidates.slice(0, 6).every((c) => c.providerPayload.password === "abcd")).toBe(true);
   });
 
+  it("deduplicates a single reply while retaining access codes and metadata", async () => {
+    const snapshot = await provider({ status: "ok", results: [
+      { ...hit, postedAt: "2026-06-01" }, { ...hit, url: "https://anxia.com/s/Scope?password=1234", sizeBytes: 9 },
+      { kind: "magnet", title: "Torrent", infoHash: base32, sizeBytes: 12 },
+      { kind: "magnet", title: "Torrent", infoHash: hash, seeders: 0 },
+    ] }).search({ keyword: "x" });
+    expect(snapshot.candidates.map((c) => c.providerPayload)).toEqual([
+      { url: "https://anxia.com/s/Scope", password: "1234", postedAt: "2026-06-01", sizeBytes: 9 },
+      { url: `magnet:?xt=urn:btih:${hash}`, infoHash: hash, seeders: 0, sizeBytes: 12 },
+    ]);
+  });
+
+  it("flags a reply that had in-channel hits but none could be canonicalized", async () => {
+    const snapshot = await provider({ status: "ok", results: [{ ...hit, url: "https://incorrect.example/s/Scope" }] }, { channels: ["115"] }).search({ keyword: "x" });
+    expect(snapshot.candidates).toEqual([]);
+    expect(snapshot.sourceHealth).toMatchObject({ status: "protocol_error", errorCode: "CONNECTOR_BAD_HITS" });
+  });
+
   it("does not promote hits outside requested channels", async () => {
     const snapshot = await provider({ status: "ok", results: [hit] }, { channels: ["quark"] }).search({ keyword: "x" });
     expect(snapshot.candidates).toEqual([]);
@@ -141,7 +181,7 @@ describe("ExternalConnectorProvider", () => {
   it.each([
     [async () => new Response("bad json"), "protocol_error", "CONNECTOR_INVALID_JSON"],
     [async () => Response.json({ status: "ok", results: [{ kind: "bad" }] }), "protocol_error", "CONNECTOR_INVALID_JSON"],
-    [async () => new Response(null, { status: 401 }), "unreachable", "CONNECTOR_AUTH_FAILED"],
+    [async () => new Response(null, { status: 401 }), "unreachable", "CONNECTOR_AUTH"],
     [async () => new Response(null, { status: 500 }), "unreachable", "CONNECTOR_HTTP_ERROR"],
     [async () => { throw new Error("socket disconnected"); }, "unreachable", "CONNECTOR_UNREACHABLE"],
   ] as const)("does not turn transport or schema failures into empty evidence (#%#)", async (fetchImpl, status, errorCode) => {

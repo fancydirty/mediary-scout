@@ -241,6 +241,7 @@ export function CueCompanionInspector(props: CueCompanionInspectorProps) {
       const json = (await res.json().catch(() => ({}))) as {
         status?: "retried" | "not_retriable";
         error?: string;
+        message?: string;
       };
       if (!res.ok) {
         onToast(json.error ?? "重试失败，请稍后再试");
@@ -251,7 +252,7 @@ export function CueCompanionInspector(props: CueCompanionInspectorProps) {
         onAttentionItemRetried?.(item.id);
         onToast(`已将《${item.title}》重新加入找片队列`);
       } else {
-        onToast("该任务已处理或不支持直接重试，可让影伴换源");
+        onToast(json.message ?? "该任务已处理或不支持直接重试，可让影伴换源");
       }
     } catch {
       onToast("重试请求失败，请检查网络连接");

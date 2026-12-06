@@ -1,8 +1,8 @@
 import type { ShareBrand } from "../connector-protocol.js";
 import type { ResourceType } from "../domain.js";
 import { parseGuangYaShareUrl } from "../guangya-client.js";
-import { parsePan123ShareUrl } from "../pan123-storage-executor.js";
-import { parseQuarkShareUrl, parseUcShareUrl } from "../quark-storage-executor.js";
+import { isPan123ShareHost, parsePan123ShareUrl } from "../pan123-storage-executor.js";
+import { cloudFamilyFragmentPasscode, parseQuarkShareUrl, parseUcShareUrl } from "../quark-storage-executor.js";
 import { parsePan115ShareUrl } from "../storage-115-executor.js";
 import type { StorageProvider } from "../storage-brands.js";
 import { parseTianyiShareUrl } from "../tianyi-storage-executor.js";
@@ -103,12 +103,11 @@ export function resourceLinkKey(url: string): string | null {
   return null;
 }
 
-const shareHosts: Record<ShareBrand, RegExp> = {
+const shareHosts: Record<Exclude<ShareBrand, "123">, RegExp> = {
   "115": /^(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)$/,
   quark: /^pan\.quark\.cn$/,
   uc: /^drive\.uc\.cn$/,
   guangya: /^(?:www\.)?guangyapan\.com$/,
-  "123": /^(?:www\.)?(?:123(?:pan|684|865|912)\.com|123pan\.cn)$/,
   tianyi: /^cloud\.189\.cn$/,
 };
 const passwordKeys: Record<ShareBrand, readonly string[]> = {
@@ -131,7 +130,8 @@ export function canonicalizeShareCandidateUrl(
   if (!raw || raw[1]!.includes("@") || /[\\\p{Cc}]/u.test(value)) return null;
   let parsed: URL;
   try { parsed = new URL(value); } catch { return null; }
-  if (!shareHosts[expectedBrand]?.test(parsed.hostname) || parsed.port || raw[2] !== parsed.pathname) return null;
+  const knownHost = expectedBrand === "123" ? isPan123ShareHost(parsed.hostname) : shareHosts[expectedBrand]?.test(parsed.hostname);
+  if (!knownHost || parsed.port || raw[2] !== parsed.pathname) return null;
 
   let path: string;
   if (expectedBrand === "tianyi") {
@@ -150,7 +150,9 @@ export function canonicalizeShareCandidateUrl(
     path = parsed.pathname.replace(/\/$/, "");
   }
 
-  const passwords = new Set([...passwordKeys[expectedBrand].flatMap((key) => parsed.searchParams.getAll(key)), explicitPassword]
+  const fragmentPassword = expectedBrand === "quark" || expectedBrand === "uc"
+    ? cloudFamilyFragmentPasscode(parsed.hash.slice(1)) : undefined;
+  const passwords = new Set([...passwordKeys[expectedBrand].flatMap((key) => parsed.searchParams.getAll(key)), fragmentPassword, explicitPassword]
     .map((password) => password?.trim()).filter((password): password is string => Boolean(password)));
   if (passwords.size > 1) return null;
   const password = passwords.values().next().value;

@@ -23,10 +23,12 @@ import { workspaceTools, requestsSoulEdit } from "./workspace-tools";
 import { TAINTED_WRITE_BLOCK_REASON, detectProfileInjectionPatterns, sanitizeProfileMarkdown } from "./workspace-safety";
 export { TAINTED_WRITE_BLOCK_REASON, detectProfileInjectionPatterns };
 import { executeCueAction, type CueActionInput } from "./execute-action";
-import type {
-  CueActionType,
-  CueChoiceCardPayload,
-  CueCollectionProposalPayload,
+import {
+  hasSubtitleEpisodeSeason,
+  SUBTITLE_EPISODE_SEASON_REQUIRED,
+  type CueActionType,
+  type CueChoiceCardPayload,
+  type CueCollectionProposalPayload,
 } from "./shared";
 import { CUE_UNVERIFIED_MEDIA } from "./tool-step-blocks";
 import {
@@ -769,8 +771,8 @@ export function createCueTools(opts: CreateCueToolsOptions) {
       inputSchema: BaseApprovalSchema.extend({
         mediaType: z.enum(["movie", "tv", "anime"]).default("movie"),
         seasonNumber: z.number().int().min(0).max(200).optional(),
-        episodeNumber: z.number().int().min(1).max(9999).optional(),
-      }),
+        episodeNumber: z.number().int().min(1).max(9999).optional().describe("单集字幕的集号；剧集或动画指定集号时必须同时填写季号"),
+      }).refine(hasSubtitleEpisodeSeason, { path: ["seasonNumber"], message: SUBTITLE_EPISODE_SEASON_REQUIRED }),
       needsApproval: needsVerifiedApproval,
       execute: async (input, { toolCallId }) =>
         runOrStageMutation(

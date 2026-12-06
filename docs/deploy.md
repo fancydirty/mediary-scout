@@ -201,7 +201,7 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 在「设置 → AI 与服务 → 资源连接器」添加兼容 Mediary Connector 协议的服务地址和可选访问密钥，也可单独配置 Prowlarr。没有配置适用的搜索源时不会发起资源搜索。
 
-从旧版 Compose 部署升级时，请在替换旧 Compose 文件前运行 `docker compose rm -sf pansou` 清理旧容器。
+从旧版 Compose 部署升级时，请在替换 Compose 文件后运行 `docker compose up -d --remove-orphans`，启动新版并清理已移除的旧服务容器。
 
 ## 可选增强
 

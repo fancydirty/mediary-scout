@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { ProwlarrResourceProvider } from "../src/index.js";
@@ -109,11 +109,12 @@ describe("ProwlarrResourceProvider default transport", () => {
   });
 
   it.each([
-    { status: 500, body: "[]", expected: "unreachable", errorCode: "PROWLARR_HTTP_ERROR" },
+    { status: 500, body: "[]", expected: "unreachable", errorCode: "PROWLARR_UNREACHABLE" },
     { status: 401, body: "[]", expected: "unreachable", errorCode: "PROWLARR_AUTH_FAILED" },
     { status: 403, body: "[]", expected: "unreachable", errorCode: "PROWLARR_AUTH_FAILED" },
     { status: 200, body: "<html>", expected: "protocol_error", errorCode: "PROWLARR_BAD_RESPONSE" },
     { status: 200, body: "{}", expected: "protocol_error", errorCode: "PROWLARR_BAD_RESPONSE" },
+    { status: 200, body: "[{}]", expected: "protocol_error", errorCode: "PROWLARR_BAD_RESPONSE" },
   ])("reports HTTP $status body $body as $expected", async ({ status, body, expected, errorCode }) => {
     server = createServer((_request, response) => { response.writeHead(status); response.end(body); });
     await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
@@ -122,6 +123,28 @@ describe("ProwlarrResourceProvider default transport", () => {
     const snapshot = await provider.search({ keyword: "x" });
     expect(snapshot.candidates).toEqual([]);
     expect(snapshot.sourceHealth).toMatchObject({ status: expected, unhealthySources: ["Prowlarr"], errorCode });
+  });
+
+  it("uses the pinned socket with origin-bound auth, validates release records, and separates fault and empty snapshot IDs", async () => {
+    const requests = vi.fn();
+    server = createServer((request, response) => {
+      requests(request.headers.host, request.headers["x-api-key"], request.method, request.url);
+      response.end(requests.mock.calls.length === 1 ? "[{}]" : '[{"protocol":"usenet","title":"No torrent"}]');
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const lookupImpl = vi.fn(async () => [{ address: "127.0.0.1", family: 4 }]);
+    const provider = new ProwlarrResourceProvider({ baseURL: `http://indexer.invalid:${port}/prowlarr`, apiKey: "key-test", lookupImpl });
+    const input = { keyword: "A & B", workflowRunId: "run1" };
+    const bad = await provider.search(input);
+    const empty = await provider.search(input);
+    expect(bad.sourceHealth?.errorCode).toBe("PROWLARR_BAD_RESPONSE");
+    expect(empty.sourceHealth?.status).toBe("healthy");
+    expect(empty.candidates).toEqual([]);
+    expect(empty.id).not.toBe(bad.id);
+    expect(lookupImpl).toHaveBeenCalledWith("indexer.invalid", { all: true });
+    expect(lookupImpl).toHaveBeenCalledTimes(2);
+    expect(requests).toHaveBeenLastCalledWith(`indexer.invalid:${port}`, "key-test", "GET", "/prowlarr/api/v1/search?query=A+%26+B&type=search");
   });
 
   it("returns an empty unhealthy snapshot instead of hanging when Prowlarr never responds", async () => {

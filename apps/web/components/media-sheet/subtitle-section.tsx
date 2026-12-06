@@ -35,7 +35,8 @@ function formatSubtitleLang(language: string): string {
 }
 
 function formatSubtitleSource(source?: string): string {
-  if (source === "xunlei") return "迅雷";
+  if (source === "connector") return "连接器字幕";
+  if (source === "xunlei") return "迅雷字幕";
   if (source === "subdl") return "SubDL";
   if (source === "assrt") return "在线源";
   if (source === "upload") return "本地上传";

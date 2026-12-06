@@ -633,6 +633,7 @@ function partitionAutoSubtitleTargets<T>(input: {
   defaultSeasonNumber?: number;
   targetSeasonNumber?: number;
   targetEpisodeCode?: string;
+  matchEpisodeCode?: string;
 }): {
   accepted: Array<{
     item: T;
@@ -682,6 +683,10 @@ function partitionAutoSubtitleTargets<T>(input: {
           });
         }
       }
+      continue;
+    }
+    if (input.matchEpisodeCode && target.episodeCode !== input.matchEpisodeCode) {
+      skippedCount += 1;
       continue;
     }
     prelim.push({ item: entry.item, cleanName: entry.cleanName, target });
@@ -997,6 +1002,8 @@ export async function ingestAssrtSubtitlePackage(input: {
   defaultSeasonNumber?: number;
   targetSeasonNumber?: number;
   targetEpisodeCode?: string;
+  /** Auto-match a specific episode by filename, including inside archives; never relabel files. */
+  matchEpisodeCode?: string;
   rootDir?: string;
   fetchBinary?: SubtitleBinaryFetcher;
   signal?: AbortSignal | undefined;
@@ -1031,6 +1038,7 @@ export async function ingestAssrtSubtitlePackage(input: {
     const partitioned = partitionAutoSubtitleTargets({
       entries: directCandidates,
       mediaType: input.mediaType,
+      ...(input.matchEpisodeCode ? { matchEpisodeCode: input.matchEpisodeCode } : {}),
       ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
       ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
       ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
@@ -1265,6 +1273,7 @@ export async function ingestAssrtSubtitlePackage(input: {
       accountId: input.accountId,
       tmdbId: input.tmdbId,
       mediaType: input.mediaType,
+      ...(input.matchEpisodeCode ? { matchEpisodeCode: input.matchEpisodeCode } : {}),
       payloads: extracted.map((entry) => ({
         fileName: entry.fileName,
         matchName: entry.archivePath,
@@ -1372,6 +1381,7 @@ async function persistSubtitlePayloads(input: {
   targetSeasonNumber?: number;
   targetEpisodeCode?: string;
   rootDir?: string;
+  matchEpisodeCode?: string;
   fallbackError?: string;
 }): Promise<LocalSubtitleLandResult> {
   const savedSubtitles: LocalSubtitle[] = [];
@@ -1398,6 +1408,7 @@ async function persistSubtitlePayloads(input: {
   const partitioned = partitionAutoSubtitleTargets({
     entries: validPayloads,
     mediaType: input.mediaType,
+    ...(input.matchEpisodeCode ? { matchEpisodeCode: input.matchEpisodeCode } : {}),
     ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
     ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
     ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),

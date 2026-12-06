@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { fetchWithTimeout } from "./fetch-with-timeout.js";
+import { DISCOVERY_LIMITS, DiscoveryEndpointError, fetchDiscoveryJson, normalizeDiscoveryBaseUrl, type DiscoveryEndpointOptions } from "./discovery-endpoint.js";
 import type { ResourceCandidate, ResourceSnapshot } from "./domain.js";
 import type { ResourceProvider, ResourceSearchInput } from "./ports.js";
 import { canonicalizeInfoHash } from "./acquisition-v2/resource-link.js";
@@ -12,7 +12,7 @@ export interface ProwlarrFetchInit {
 
 export type ProwlarrFetchJson = (url: string, init: ProwlarrFetchInit) => Promise<unknown>;
 
-export interface ProwlarrResourceProviderOptions {
+export interface ProwlarrResourceProviderOptions extends Pick<DiscoveryEndpointOptions, "lookupImpl" | "fetchImpl"> {
   baseURL: string;
   apiKey: string;
   fetchJson?: ProwlarrFetchJson;
@@ -37,31 +37,39 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 export class ProwlarrResourceProvider implements ResourceProvider {
   private readonly baseURL: string;
   private readonly apiKey: string;
-  private readonly fetchJson: ProwlarrFetchJson;
+  private readonly fetchJson: ProwlarrFetchJson | undefined;
   private readonly now: () => string;
   private readonly requestTimeoutMs: number;
 
-  constructor(options: ProwlarrResourceProviderOptions) {
+  constructor(private readonly options: ProwlarrResourceProviderOptions) {
     this.baseURL = options.baseURL.replace(/\/+$/, "");
     this.apiKey = options.apiKey;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-    this.fetchJson = options.fetchJson ?? ((url, init) => defaultFetchJson(url, init, this.requestTimeoutMs));
+    this.fetchJson = options.fetchJson;
     this.now = options.now ?? (() => new Date().toISOString());
   }
 
   async search(input: ResourceSearchInput): Promise<ResourceSnapshot> {
-    const url = `${this.baseURL}/api/v1/search?query=${encodeURIComponent(input.keyword)}&type=search`;
     let releases: unknown[] = [];
     let sourceHealth: MergedSourceHealth = { status: "healthy", unhealthySources: [] };
     try {
-      const response = await this.fetchJson(url, {
-        method: "GET",
-        headers: { "X-Api-Key": this.apiKey, Accept: "application/json" },
-      });
+      const response = this.fetchJson
+        ? await this.fetchJson(`${this.baseURL}/api/v1/search?query=${encodeURIComponent(input.keyword)}&type=search`, {
+            method: "GET",
+            headers: { "X-Api-Key": this.apiKey, Accept: "application/json" },
+          })
+        : await this.fetchPinned(input.keyword);
       if (!Array.isArray(response)) throw new ProwlarrSearchError("PROWLARR_BAD_RESPONSE", "Prowlarr search did not return an array");
+      if (!response.every((release) => isRecord(release) && stringValue(release["protocol"]).trim().length > 0)) {
+        throw new ProwlarrSearchError("PROWLARR_BAD_RESPONSE", "Prowlarr returned malformed release records");
+      }
       releases = response;
     } catch (error) {
-      const failure = error instanceof ProwlarrSearchError ? error : undefined;
+      const failure = error instanceof ProwlarrSearchError ? error : error instanceof DiscoveryEndpointError
+        ? new ProwlarrSearchError(error.reason === "auth_failed" ? "PROWLARR_AUTH_FAILED"
+          : error.reason === "invalid_json" || error.reason === "body_too_large" ? "PROWLARR_BAD_RESPONSE"
+          : "PROWLARR_UNREACHABLE", error.message)
+        : undefined;
       const protocolError = failure?.code === "PROWLARR_BAD_RESPONSE" || error instanceof SyntaxError;
       sourceHealth = {
         status: protocolError ? "protocol_error" : "unreachable",
@@ -72,7 +80,7 @@ export class ProwlarrResourceProvider implements ResourceProvider {
     }
 
     const facts = collectFacts(releases);
-    const snapshotId = createSnapshotId(input.keyword, facts, input.workflowRunId);
+    const snapshotId = createSnapshotId(input.keyword, facts, sourceHealth, input.workflowRunId);
     const candidates: ResourceCandidate[] = facts.map((fact, index) => ({
       id: `${snapshotId}_candidate_${index + 1}`,
       snapshotId,
@@ -90,6 +98,20 @@ export class ProwlarrResourceProvider implements ResourceProvider {
     }));
 
     return { id: snapshotId, provider: "prowlarr", keyword: input.keyword, candidates, createdAt: this.now(), sourceHealth };
+  }
+
+  private fetchPinned(keyword: string): Promise<unknown> {
+    const baseURL = normalizeDiscoveryBaseUrl(this.baseURL);
+    const { lookupImpl, fetchImpl } = this.options;
+    return fetchDiscoveryJson(`${baseURL}/api/v1/search`, {
+      ...(lookupImpl ? { lookupImpl } : {}),
+      ...(fetchImpl ? { fetchImpl } : {}),
+      maxBytes: DISCOVERY_LIMITS.mediaSearch.maxBytes,
+      timeoutMs: this.requestTimeoutMs,
+      expectedOrigin: new URL(baseURL).origin,
+      authHeader: { name: "X-Api-Key", value: this.apiKey },
+      searchParams: new URLSearchParams({ query: keyword, type: "search" }),
+    });
   }
 }
 
@@ -129,20 +151,12 @@ export function createProwlarrResourceProviderFromEnv(
   return new ProwlarrResourceProvider({ baseURL, apiKey });
 }
 
-async function defaultFetchJson(url: string, init: ProwlarrFetchInit, timeoutMs: number): Promise<unknown> {
-  const response = await fetchWithTimeout(url, { method: init.method, headers: init.headers, redirect: "error" }, timeoutMs);
-  if (response.status !== 200) {
-    void response.body?.cancel().catch(() => undefined);
-    const code = response.status === 401 || response.status === 403 ? "PROWLARR_AUTH_FAILED" : "PROWLARR_HTTP_ERROR";
-    throw new ProwlarrSearchError(code, `Prowlarr search failed with HTTP ${response.status}`);
-  }
-  return response.json();
-}
-
-function createSnapshotId(keyword: string, facts: ProwlarrFact[], workflowRunId?: string): string {
+function createSnapshotId(keyword: string, facts: ProwlarrFact[], sourceHealth: MergedSourceHealth, workflowRunId?: string): string {
   const material = JSON.stringify({
     workflowRunId: workflowRunId ?? null,
     keyword,
+    status: sourceHealth.status,
+    errorCode: sourceHealth.errorCode ?? null,
     facts: facts.map((f) => ({ title: f.title, infoHash: f.infoHash, magnet: f.magnet, indexer: f.indexer })),
   });
   const hash = createHash("sha1").update(material).digest("hex").slice(0, 12);
@@ -158,5 +172,5 @@ function stringValue(value: unknown): string {
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

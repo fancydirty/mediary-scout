@@ -22,15 +22,16 @@ describe("getSearchRecipe — post-deep-research recipe", () => {
     expect(r).toContain("国漫"); // +国漫 still present as disambiguator
   });
 
-  it("jp-anime forbids +年份 (脆/偏) and mandates 复搜 on 0", () => {
+  it("jp-anime discourages +年份 and shares the fault-only retry rule", () => {
     const r = getSearchRecipe("jp-anime");
     expect(r).toMatch(/避免[^]*年份|年份[^]*(避免|禁|脆|别)/);
     expect(r).toMatch(/复搜/);
   });
 
-  it("universal laws: 复搜 hardened (multiple times), 子类型词 forbidden (国漫 exception), 语言 follows 字幕偏好", () => {
+  it("universal laws: only repeat on failure; aliases for healthy misses and year for disambiguation", () => {
     const r = getSearchRecipe("movie"); // laws ride on every recipe
-    expect(r).toMatch(/复搜[^。]*[2-3]|[2-3][^。]*次/); // re-search 2-3 times
+    expect(r).toMatch(/只在快照提示搜索源故障或不健康时原样复搜/);
+    expect(r).toMatch(/健康的 0 命中会被缓存.*别名.*目标年份消歧/);
     expect(r).toContain("子类型词"); // the new sub-type-token law
     expect(r).toContain("国漫"); // its stated exception
     expect(r).toMatch(/字幕偏好|偏好[^。]*中文译名/); // search-language-follows-subtitle law

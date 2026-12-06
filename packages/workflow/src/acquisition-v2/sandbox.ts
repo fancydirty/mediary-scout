@@ -1655,10 +1655,11 @@ export class TaskSandbox {
       ];
       const sources = unhealthySources.length > 0 ? unhealthySources.join("、") : "未知";
       const statuses = [...new Set(unusable.map((snapshot) => snapshot.sourceHealth!.status))].join("/");
+      const errorCodes = [...new Set(unusable.flatMap(({ sourceHealth }) => sourceHealth?.errorCode ? [sourceHealth.errorCode] : []))];
       this.auditEvents.push({
         type: "no_coverage_refused_source_unhealthy",
         message: `拒绝无覆盖上报:证据基 ${snapshots.length} 份快照全部来自不健康的搜索源(${statuses}): ${sources}`,
-        data: { reason, status: statuses, unhealthySources, snapshotCount: snapshots.length },
+        data: { reason, status: statuses, unhealthySources, errorCodes, snapshotCount: snapshots.length },
       });
       throw new Error(
         `SANDBOX_SOURCE_UNHEALTHY: 搜索源「${sources}」本次全程故障(${statuses}),你手上这 ${snapshots.length} 份快照没有一份是有效证据。「没有资源」这个结论不被这份证据支持,已拒绝上报——不要再改措辞重试。请直接结束本次任务并如实说明是搜索源故障(不是这部片子没有资源):本轮按「搜索源不可用」收尾,资源留待源恢复后重试。`,
@@ -2513,7 +2514,8 @@ export class TaskSandbox {
     }
     const provider = this.subtitleProvider;
     const source = matchedCandidate.source ?? provider.resolveCandidateSource?.(input.candidateId) ?? "assrt";
-    const loadFiles = () => provider.detailByCandidate
+    // The connector candidate was returned by this exact provider instance.
+    const loadFiles = () => source !== "connector" && provider.detailByCandidate
       ? provider.detailByCandidate(matchedCandidate)
       : provider.detail(input.candidateId);
     let files: AssrtSubtitleFile[];

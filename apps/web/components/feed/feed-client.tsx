@@ -79,7 +79,7 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
         if (!silent) {
           showToast(result.message);
         }
-        const discoveryBlock = !enqueued && (result.code || result.message.includes("设置 → 资源与服务"))
+        const discoveryBlock = !enqueued && result.code
           ? result.message
           : undefined;
         return { enqueued, ...(discoveryBlock ? { discoveryBlock } : {}) };
@@ -113,7 +113,7 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
       for (const target of targets) {
         const result = await enqueueSingleTarget(target, true);
         if (result.discoveryBlock) {
-          showToast(result.discoveryBlock);
+          showToast(okCount > 0 ? `已加入 ${okCount} 部作品；其余未加入：${result.discoveryBlock}` : result.discoveryBlock);
           return;
         }
         if (result.enqueued) okCount += 1;

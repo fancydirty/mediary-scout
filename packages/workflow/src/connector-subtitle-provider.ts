@@ -73,6 +73,10 @@ export interface ConnectorSubtitleProviderOptions extends DiscoveryEndpointOptio
   now?: () => number;
 }
 
+function sanitizeSubtitleLabel(value: string, maxLength: number): string {
+  return value.replace(/\p{Cc}+/gu, " ").trim().slice(0, maxLength).replace(/[\uD800-\uDBFF]$/, "");
+}
+
 export class ConnectorSubtitleProvider implements AssrtProviderPort {
   private readonly refs = new Map<number, string>();
 
@@ -100,8 +104,10 @@ export class ConnectorSubtitleProvider implements AssrtProviderPort {
         }
         this.refs.set(id, ref);
         seen.add(id);
-        candidates.push({ id, title, lang, source: "connector", ...(externalId ? { externalId } : {}),
-          ...(releaseSite !== undefined ? { releaseSite } : {}), ...(voteScore !== undefined ? { voteScore } : {}) });
+        candidates.push({ id, title: sanitizeSubtitleLabel(title, 240), lang: sanitizeSubtitleLabel(lang, 64),
+          source: "connector", ...(externalId ? { externalId } : {}),
+          ...(releaseSite !== undefined ? { releaseSite: sanitizeSubtitleLabel(releaseSite, 80) } : {}),
+          ...(voteScore !== undefined ? { voteScore } : {}) });
       }
       return candidates;
     } catch {

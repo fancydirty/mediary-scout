@@ -62,23 +62,23 @@ const QUEUE_ATTEMPTS = 3;
 
 /** The application owns discovery and drive configuration. Keep the guard at the
  * reservation boundary so both user and unattended replacement paths use it. */
-export type ReplacementAcquisitionGuard = (work: UserMessageScope) => Promise<
-  { allowed: true } | { allowed: false; code?: string; message: string }
+export type ReplacementAcquisitionGuard<Code extends string = string> = (work: UserMessageScope) => Promise<
+  { allowed: true } | { allowed: false; code?: Code; message: string }
 >;
 
-type QueueReplaceResult =
+type QueueReplaceResult<Code extends string> =
   | { status: "queued" | "already_running" | "not_tracked"; workflowRunId: string | null }
-  | { status: "unsupported"; workflowRunId: null; code?: string; message: string };
+  | { status: "unsupported"; workflowRunId: null; code?: Code; message: string };
 
-export async function queueReplaceRequest(input: {
+export async function queueReplaceRequest<Code extends string>(input: {
   repository: WorkflowRepository;
   work: UserMessageScope;
   now?: () => string;
   createWorkflowRunId?: () => string;
   /** Default "user". Recorded on the queued audit event. */
   origin?: ReplaceRequestOrigin;
-  checkAcquisition?: ReplacementAcquisitionGuard;
-}): Promise<QueueReplaceResult> {
+  checkAcquisition?: ReplacementAcquisitionGuard<Code>;
+}): Promise<QueueReplaceResult<Code>> {
   const now = input.now ?? (() => new Date().toISOString());
   const workflowRunId = input.createWorkflowRunId?.() ?? crypto.randomUUID();
   const queuedAt = now();
@@ -88,9 +88,13 @@ export async function queueReplaceRequest(input: {
     const lock = states[0];
     if (!lock) return { status: "not_tracked", workflowRunId: null };
     const gate = await input.checkAcquisition?.(input.work);
-    if (gate && !gate.allowed) return {
-      status: "unsupported", workflowRunId: null, message: gate.message, ...(gate.code ? { code: gate.code } : {}),
-    };
+    if (gate && !gate.allowed) {
+      const active = (await input.repository.listActiveWorkflowRuns({ accountId: input.work.accountId, connectedStorageId: lock.connectedStorageId }))
+        .find((run) => run.workflowRun.kind === "replace_request" && run.title.id === input.work.titleKey &&
+          userMessageDrive(run.connectedStorageId) === input.work.drive);
+      if (active) return { status: "already_running", workflowRunId: active.workflowRun.id };
+      return { status: "unsupported", workflowRunId: null, message: gate.message, ...(gate.code ? { code: gate.code } : {}) };
+    }
     const reservation = await input.repository.reserveWorkflowRun({
       accountId: lock.accountId,
       ...(lock.connectedStorageId != null ? { connectedStorageId: lock.connectedStorageId } : {}),
@@ -166,10 +170,11 @@ export async function enqueueUrgentReplaceRequests(input: {
       ...(input.checkAcquisition ? { checkAcquisition: input.checkAcquisition } : {}),
     });
     if (result.status === "queued") n += 1;
-    // Nothing of the work is tracked on its drive any more: no run can ever take these
-    // messages, so stop scanning them every tick (untracking withdraws them; this covers
-    // whatever slipped past that).
-    if (result.status === "not_tracked") await input.repository.clearUserMessagesUrgent({ ...work, now: nowIso });
+    // Either the work was untracked or its drive/search source is not ready.
+    // Leave pending messages for patrol rather than scanning them on every idle tick.
+    if (result.status === "not_tracked" || result.status === "unsupported") {
+      await input.repository.clearUserMessagesUrgent({ ...work, now: nowIso });
+    }
   }
   return n;
 }
@@ -384,6 +389,7 @@ export async function runQueuedReplaceRequest(
       accountId: claimed.accountId,
       connectedStorageId: claimed.connectedStorageId,
       ...optionalDeps(deps),
+      ...(deps.metadataProvider ? { metadataProvider: deps.metadataProvider } : {}),
       workflowRun: { id: runId, startedAt: claimed.workflowRun.startedAt, finishedAt: null },
       userRequest,
       notice,

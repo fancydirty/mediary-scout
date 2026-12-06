@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   ConnectorManifestSchema,
   isRetiredDiscoveryBaseUrl,
@@ -6,6 +7,7 @@ import {
   probeConnectorManifest,
   type ConnectorManifest,
   type DiscoveryEndpointOptions,
+  type DiscoveryNetworkClass,
   type WorkflowRepository,
 } from "@media-track/workflow";
 import { z } from "zod";
@@ -20,6 +22,7 @@ const probeHistory = new Map<string, number[]>();
 const secretKey = (id: string) => `discovery:v1:secret:${id}`;
 const notFound = { ok: false, message: "未找到该资源连接器。" } as const;
 const conflict = { ok: false, message: "资源连接器配置已变更，请刷新后重试。" } as const;
+const missingSecretMessage = "访问密钥缺失或与当前地址不匹配，请重新填写密钥。";
 const rateLimited = { ok: false, message: "探测过于频繁，请稍后重试（每分钟最多 5 次）。" } as const;
 
 type ProbeOptions = Omit<DiscoveryEndpointOptions, "bearerToken">;
@@ -33,6 +36,7 @@ export interface StoredConnectorItem {
   rev: number;
   baseUrl: string;
   origin: string;
+  networkClass?: DiscoveryNetworkClass;
   enabled: boolean;
   manifest: ConnectorManifest;
   hasToken: boolean;
@@ -52,7 +56,7 @@ type ItemResult = { ok: true; item: StoredConnectorItem } | Failure;
 
 const itemSchema = z.object({
   id: z.uuid(), rev: z.int().positive(), baseUrl: z.string(), origin: z.string(), enabled: z.boolean(),
-  manifest: ConnectorManifestSchema, hasToken: z.boolean(),
+  manifest: ConnectorManifestSchema, hasToken: z.boolean(), networkClass: z.enum(["public", "private"]).optional(),
   lastHealth: z.object({ status: z.enum(["ok", "degraded", "fault"]), observedAt: z.string(), message: z.string().optional() }).optional(),
   createdAt: z.string(), updatedAt: z.string(),
 }).refine(({ baseUrl, origin }) => {
@@ -78,7 +82,7 @@ async function readRegistry(repo: RegistryReader, accountId: string) {
   // The schema strips unknown fields, including any mistakenly embedded secret.
   const registry: StoredConnectorRegistry = {
     ...parsed.data,
-    items: parsed.data.items.map(({ lastHealth, ...item }) => ({ ...item, ...(lastHealth ? {
+    items: parsed.data.items.map(({ lastHealth, networkClass, ...item }) => ({ ...item, ...(networkClass ? { networkClass } : {}), ...(lastHealth ? {
       lastHealth: { status: lastHealth.status, observedAt: lastHealth.observedAt, ...(lastHealth.message !== undefined ? { message: lastHealth.message } : {}) },
     } : {}) })),
   };
@@ -95,20 +99,33 @@ async function readSecret(repo: RegistryReader, accountId: string, item: StoredC
   return parsed.success && parsed.data.origin === item.origin ? parsed.data.token : undefined;
 }
 
-export async function loadEnabledConnectorsWithSecrets(repo: RegistryReader, accountId: string): Promise<Array<{ item: StoredConnectorItem; bearerToken?: string }>> {
+export async function loadEnabledConnectorsWithSecrets(
+  repo: RegistryWriter, accountId: string, include: (item: StoredConnectorItem) => boolean = () => true,
+): Promise<Array<{ item: StoredConnectorItem; bearerToken?: string }>> {
   for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
     const { registry } = await readRegistry(repo, accountId);
     if (!registry) return [];
-    const items = registry.items.filter((item) => item.enabled);
+    const items = registry.items.filter((item) => item.enabled && include(item));
     const enabled = await Promise.all(items.map(async (item) => {
       const bearerToken = await readSecret(repo, accountId, item);
       return { item, ...(bearerToken ? { bearerToken } : {}) };
     }));
     // A config write during the reads can pair a new secret with an old revision.
     // Health writes don't change the registry's configuration generation.
-    if (!items.some((item) => item.hasToken) || (await readRegistry(repo, accountId)).registry?.rev === registry.rev) return enabled;
+    if (items.some((item) => item.hasToken) && (await readRegistry(repo, accountId)).registry?.rev !== registry.rev) continue;
+    const usable: typeof enabled = [];
+    for (const entry of enabled) {
+      if (entry.item.hasToken && !entry.bearerToken) {
+        if (entry.item.lastHealth?.message !== missingSecretMessage) {
+          await recordConnectorSearchHealth(repo, accountId, entry.item.id, entry.item.rev, "fault", missingSecretMessage);
+        }
+      } else {
+        usable.push(entry);
+      }
+    }
+    return usable;
   }
-  return [];
+  throw new Error("Connector configuration kept changing while loading credentials");
 }
 
 function claimProbe(accountId: string): boolean {
@@ -132,12 +149,13 @@ type SettingEntry = { key: string; value: string };
 async function mutateRegistry<T>(
   repo: RegistryWriter, accountId: string,
   mutate: (registry: StoredConnectorRegistry) => { value: T; registry: StoredConnectorRegistry; extra?: SettingEntry[] } | Failure,
+  recoverCorrupt = false,
 ): Promise<T | Failure> {
   if (!repo.compareAndSetAccountSettingsBatch) throw new Error("Atomic connector settings writes are not supported");
   for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
     const { raw, registry } = await readRegistry(repo, accountId);
-    if (!registry) return { ok: false, message: "资源连接器配置无法读取。" };
-    const next = mutate(registry);
+    if (!registry && !recoverCorrupt) return { ok: false, message: "资源连接器配置无法读取。" };
+    const next = mutate(registry ?? { v: 1, rev: 0, items: [] });
     if ("ok" in next) return next;
     if (await repo.compareAndSetAccountSettingsBatch(accountId, CONNECTOR_REGISTRY_KEY, raw, [
       { key: CONNECTOR_REGISTRY_KEY, value: JSON.stringify(next.registry) }, ...(next.extra ?? []),
@@ -166,11 +184,11 @@ export async function addOrUpdateConnector(
     return { ok: false, message: "Bearer Token 最多 2048 个字符，且仅允许不含空白的可打印 ASCII 字符。" };
   }
   const { registry } = await readRegistry(repo, accountId);
-  if (!registry) return { ok: false, message: "资源连接器配置无法读取。" };
-  const existing = registry.items.find((item) => item.baseUrl === baseUrl);
+  const existing = registry?.items.find((item) => item.baseUrl === baseUrl);
   const limit = { ok: false, message: `每个账号最多添加 ${MAX_CONNECTORS} 个资源连接器。` } as const;
-  if (!existing && registry.items.length >= MAX_CONNECTORS) return limit;
+  if (!existing && (registry?.items.length ?? 0) >= MAX_CONNECTORS) return limit;
   const bearerToken = suppliedToken ?? (existing && await readSecret(repo, accountId, existing));
+  if (suppliedToken === undefined && existing?.hasToken && !bearerToken) return { ok: false, message: missingSecretMessage };
   if (!claimProbe(accountId)) return rateLimited;
   const probed = await probeConnectorManifest(baseUrl, { ...probeOpts, ...(bearerToken ? { bearerToken } : {}) });
   if (!probed.ok) return { ok: false, message: probed.message };
@@ -182,7 +200,7 @@ export async function addOrUpdateConnector(
     if (!latest && current.items.length >= MAX_CONNECTORS) return limit;
     const item: StoredConnectorItem = {
       id, rev: (latest?.rev ?? 0) + 1, baseUrl: probed.normalizedBaseUrl, origin: probed.origin,
-      enabled: latest?.enabled ?? true, manifest: probed.manifest,
+      enabled: latest?.enabled ?? true, manifest: probed.manifest, networkClass: probed.networkClass,
       hasToken: suppliedToken === undefined ? latest?.hasToken ?? false : suppliedToken !== "",
       lastHealth: probeOk(now), createdAt: latest?.createdAt ?? now, updatedAt: now,
     };
@@ -190,22 +208,31 @@ export async function addOrUpdateConnector(
     return { value: { ok: true, item }, registry: { ...current, rev: current.rev + 1, items },
       ...(suppliedToken !== undefined ? { extra: [{ key: secretKey(id), value: suppliedToken ? JSON.stringify({ v: 1, origin: item.origin, token: suppliedToken }) : "" }] } : {}),
     };
-  });
+  }, registry === null);
 }
 
 export async function reprobeConnector(repo: RegistryWriter, accountId: string, connectorId: string, probeOpts?: ProbeOptions): Promise<ItemResult> {
   const item = (await listConnectorsForUi(repo, accountId)).find((entry) => entry.id === connectorId);
   if (!item) return notFound;
   const bearerToken = await readSecret(repo, accountId, item);
+  if (item.hasToken && !bearerToken) {
+    await recordConnectorSearchHealth(repo, accountId, item.id, item.rev, "fault", missingSecretMessage);
+    return { ok: false, message: missingSecretMessage };
+  }
   if (!claimProbe(accountId)) return rateLimited;
   const probed = await probeConnectorManifest(item.baseUrl, { ...probeOpts, ...(bearerToken ? { bearerToken } : {}) });
   if (!probed.ok) {
     await recordConnectorSearchHealth(repo, accountId, item.id, item.rev, "fault", probed.message);
     return { ok: false, message: probed.message };
   }
-  return updateItem(repo, accountId, connectorId, (current, now) => current.rev === item.rev ? {
-    ...current, manifest: probed.manifest, lastHealth: probeOk(now),
-  } : null);
+  return updateItem(repo, accountId, connectorId, (current, now) => {
+    if (current.rev !== item.rev) return null;
+    const changed = current.networkClass !== probed.networkClass || !isDeepStrictEqual(current.manifest, probed.manifest);
+    return {
+      ...current, manifest: probed.manifest, networkClass: probed.networkClass, lastHealth: probeOk(now),
+      ...(changed ? { rev: current.rev + 1, updatedAt: now } : {}),
+    };
+  });
 }
 
 async function updateItem(
@@ -216,10 +243,9 @@ async function updateItem(
     const current = registry.items.find((entry) => entry.id === connectorId);
     if (!current) return notFound;
     const now = new Date().toISOString();
-    const updated = update(current, now);
-    if (!updated) return conflict;
-    const item = { ...updated, rev: current.rev + 1, updatedAt: now };
-    return { value: { ok: true, item }, registry: { ...registry, rev: registry.rev + 1,
+    const item = update(current, now);
+    if (!item) return conflict;
+    return { value: { ok: true, item }, registry: { ...registry, rev: registry.rev + (item.rev === current.rev ? 0 : 1),
       items: registry.items.map((entry) => entry.id === connectorId ? item : entry),
     } };
   });
@@ -227,7 +253,7 @@ async function updateItem(
 
 export async function setConnectorEnabled(repo: RegistryWriter, accountId: string, connectorId: string, enabled: boolean): Promise<ItemResult> {
   if (typeof enabled !== "boolean") return { ok: false, message: "无效的资源连接器状态。" };
-  return updateItem(repo, accountId, connectorId, (item) => ({ ...item, enabled }));
+  return updateItem(repo, accountId, connectorId, (item, now) => item.enabled === enabled ? item : ({ ...item, enabled, rev: item.rev + 1, updatedAt: now }));
 }
 
 export async function removeConnector(repo: RegistryWriter, accountId: string, connectorId: string): Promise<{ ok: true } | Failure> {
