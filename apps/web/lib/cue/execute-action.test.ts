@@ -13,6 +13,7 @@ const ingestUploadedSubtitleMock = vi.fn();
 const rankSubtitleCandidatesMock = vi.fn();
 const state = vi.hoisted(() => ({ repo: null as InMemoryWorkflowRepository | null }));
 
+vi.mock("server-only", () => ({}));
 vi.mock("@media-track/workflow", async () => {
   const actual = await vi.importActual<typeof import("@media-track/workflow")>("@media-track/workflow");
   return {
@@ -388,7 +389,7 @@ describe("executeMuseAction single-key durable CAS lock", () => {
         title: "沙丘2",
         mediaType: "movie",
         reason: "请找繁体双语特效字幕",
-        languageMemories: ["偏好繁体双语 ASS 字幕"],
+        languageMemories: expect.arrayContaining(["- 偏好繁体双语 ASS 字幕"]),
       }),
     );
     expect(detailOrder).toEqual([202, 303]);

@@ -18,7 +18,7 @@ import type {
   WorkflowRepository,
 } from "@media-track/workflow";
 import type { ForceCompactCueThreadResult } from "./compaction";
-import type { CueBrainDocRecord, CueSkillRecord, CueSkillSlug } from "./shared";
+import type { CueBrainDocRecord, CueSkillRecord, CueWorkspaceFileRecord } from "./shared";
 
 export const CUE_SEGMENT_BOUNDARY_SETTING_KEY = "cue:segment_boundary";
 export const CUE_SEGMENT_MARKERS_SETTING_KEY = "cue:segment_markers";
@@ -27,26 +27,7 @@ export const MAX_CUE_SEGMENT_MARKERS = 50;
 const THREAD_EPOCH_SETTING_KEY = "muse:thread_epoch";
 const CHANNEL_PENDING_CONFIRMATIONS_SETTING_KEY = "channel_pending_confirmations";
 const CHANNEL_RECENT_CHOICES_SETTING_KEY = "channel_recent_choices";
-const USER_BRAIN_SETTING_KEY = "muse:brain:user";
-const SKILL_SETTING_PREFIX = "cue:skill:";
 const DEFAULT_MIN_RECENT_MESSAGES = 6;
-
-const BUILTIN_SKILL_FALLBACKS: ReadonlyArray<{
-  slug: CueSkillSlug;
-  title: string;
-  subtitle: string;
-}> = [
-  {
-    slug: "taste-curation",
-    title: "选片与策展手艺",
-    subtitle: "推荐分寸、零剧透铁律与主题片单策展心法",
-  },
-  {
-    slug: "source-and-subtitles",
-    title: "选源与字幕手艺",
-    subtitle: "画质权衡、字幕组甄别与片源核查经验",
-  },
-];
 
 const STORAGE_PROVIDER_LABELS: Record<string, string> = {
   pan115: "115 网盘",
@@ -546,7 +527,7 @@ export function formatCueMemoriesDigest(input: {
   return sections.join("\n");
 }
 
-export function formatCueSkillsDigest(skills: readonly CueSkillRecord[]): string {
+export function formatCueSkillsDigest(skills: readonly (Omit<CueSkillRecord, "slug"> & { slug: string })[]): string {
   if (skills.length === 0) {
     return "当前没有启用的手艺书技能。";
   }
@@ -612,7 +593,7 @@ export function formatCueStatusDigest(snapshot: CueStatusSnapshotInput): string 
     `- **已连网盘**：${driveSummary}`,
     `- **后台获取队列**：${queueSummary}`,
     `- **当前会话窗口**：${segmentBits.join(" · ")}`,
-    `- **长期观影记忆**：已记住 ${snapshot.memoriesCount} 条偏好与避雷`,
+    `- **长期观影记忆**：${snapshot.memoriesCount} 份记忆档案`,
   ].join("\n");
 }
 
@@ -813,63 +794,6 @@ async function clearPendingChannelStateOnRollover(
   }
 }
 
-async function readUserBrainDocFallback(
-  repo: Pick<WorkflowRepository, "getAccountSetting">,
-  accountId: string,
-): Promise<Pick<CueBrainDocRecord, "content" | "isCustomized"> | null> {
-  const raw = await repo.getAccountSetting(accountId, USER_BRAIN_SETTING_KEY).catch(() => null);
-  if (!raw || !raw.trim()) return null;
-  try {
-    const parsed = JSON.parse(raw) as { content?: unknown };
-    if (typeof parsed?.content === "string" && parsed.content.trim()) {
-      return { content: parsed.content.trim(), isCustomized: true };
-    }
-  } catch {
-    return { content: raw.trim(), isCustomized: true };
-  }
-  return null;
-}
-
-async function readSkillsFallback(
-  repo: Pick<WorkflowRepository, "getAccountSetting">,
-  accountId: string,
-): Promise<CueSkillRecord[]> {
-  const out: CueSkillRecord[] = [];
-  for (const spec of BUILTIN_SKILL_FALLBACKS) {
-    const raw = await repo
-      .getAccountSetting(accountId, `${SKILL_SETTING_PREFIX}${spec.slug}`)
-      .catch(() => null);
-    let locked = false;
-    let updatedAt: string | null = null;
-    let content = `# ${spec.title}`;
-    if (raw?.trim()) {
-      try {
-        const parsed = JSON.parse(raw) as {
-          content?: unknown;
-          locked?: unknown;
-          updatedAt?: unknown;
-        };
-        if (typeof parsed.content === "string" && parsed.content.trim()) {
-          content = parsed.content;
-        }
-        locked = Boolean(parsed.locked);
-        updatedAt = typeof parsed.updatedAt === "string" && parsed.updatedAt ? parsed.updatedAt : null;
-      } catch {
-        // ignore
-      }
-    }
-    out.push({
-      slug: spec.slug,
-      title: spec.title,
-      subtitle: spec.subtitle,
-      content,
-      locked,
-      updatedAt,
-    });
-  }
-  return out;
-}
-
 export interface ExecuteCueSlashCommandOptions {
   parsed: ParsedCueSlashCommand;
   accountId: string;
@@ -892,8 +816,7 @@ export interface ExecuteCueSlashCommandOptions {
   modelLabel?: string | undefined;
   channel?: ExternalChannelKind | undefined;
   externalUserId?: string | undefined;
-  skills?: readonly CueSkillRecord[] | undefined;
-  brainDocs?: readonly CueBrainDocRecord[] | undefined;
+  workspaceFiles?: readonly CueWorkspaceFileRecord[] | undefined;
   onCancelBackgroundWork?: (() => void | Promise<void>) | undefined;
   forceCompact?: (() => Promise<ForceCompactCueThreadResult>) | undefined;
 }
@@ -985,32 +908,21 @@ export async function executeCueSlashCommand(
     }
 
     case "memory": {
-      const memories = repo.listUserMemories ? await repo.listUserMemories(accountId) : [];
-      const userDoc =
-        options.brainDocs?.find((d) => d.id === "user") ??
-        (await readUserBrainDocFallback(repo, accountId));
-      return {
-        kind: "reply",
-        command: "memory",
-        text: formatCueMemoriesDigest({
-          memories,
-          query: parsed.args || undefined,
-          userBrainDoc: userDoc,
-        }),
-      };
+      const q = parsed.args.trim().toLowerCase();
+      const hits = (options.workspaceFiles ?? []).filter(f => f.path === "MEMORY.md" || f.kind === "memory").flatMap(f => {
+        const whole = !q || `${f.path} ${f.title} ${f.subtitle}`.toLowerCase().includes(q);
+        const text = whole ? f.content : f.content.split("\n").filter(l => l.toLowerCase().includes(q)).join("\n");
+        return text ? [`**${f.title}（${f.path}）**\n${text}`] : [];
+      });
+      return { kind: "reply", command: "memory", text: hits.join("\n\n") || `未找到包含「${parsed.args}」的观影记忆。` };
     }
-
     case "skills": {
-      const skills = options.skills ?? (await readSkillsFallback(repo, accountId));
-      return {
-        kind: "reply",
-        command: "skills",
-        text: formatCueSkillsDigest(skills),
-      };
+      const skills = (options.workspaceFiles ?? []).filter(f => f.kind === "skill");
+      return { kind: "reply", command: "skills", text: formatCueSkillsDigest(skills) };
     }
 
     case "status": {
-      const [boundary, thread, storages, activeRuns, memories] = await Promise.all([
+      const [boundary, thread, storages, activeRuns] = await Promise.all([
         readCueSegmentBoundary(repo, accountId),
         repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
         repo.listConnectedStorages ? repo.listConnectedStorages(accountId) : Promise.resolve([]),
@@ -1020,7 +932,6 @@ export async function executeCueSlashCommand(
               connectedStorageId: options.storageId ?? null,
             })
           : Promise.resolve([]),
-        repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
       ]);
 
       const { effectiveThreadState } = resolveActiveSegmentThreadState(thread, boundary);
@@ -1051,7 +962,7 @@ export async function executeCueSlashCommand(
           compactedCount: effectiveThreadState?.compactedCount ?? 0,
           hasRollingSummary: Boolean(effectiveThreadState?.summary?.trim()),
           hasArchivedSegments: Boolean(boundary),
-          memoriesCount: memories.length,
+          memoriesCount: (options.workspaceFiles ?? []).filter(f => f.kind === "memory" || f.path === "MEMORY.md").length,
         }),
       };
     }

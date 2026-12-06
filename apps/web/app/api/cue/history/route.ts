@@ -9,10 +9,9 @@ import {
   deleteCueAttachment,
 } from "../../../../lib/cue/attachments-store";
 import { cancelBackgroundReviewForLiveTurn } from "../../../../lib/cue/background-review";
-import { loadCueBrainDocs } from "../../../../lib/cue/brain-files";
+import { clearWorkspaceMemories, loadCueWorkspace } from "../../../../lib/cue/cue-workspace";
 import { clearWithdrawnChannelState } from "../../../../lib/cue/channel-store";
 import { forceCompactCueThread } from "../../../../lib/cue/compaction";
-import { loadCueSkills } from "../../../../lib/cue/cue-skills";
 import {
   loadCueHistoryData,
   resolveCueModelLabel,
@@ -51,7 +50,8 @@ export type {
   MuseDriveOption,
   MuseRecapItem,
 };
-export type CueHistoryResponse = CueHistoryPayload;
+// v1 browser fixtures may not carry the new field; the server payload always does.
+export type CueHistoryResponse = Omit<CueHistoryPayload, "workspaceFiles"> & Partial<Pick<CueHistoryPayload, "workspaceFiles">>;
 export type MuseHistoryResponse = CueHistoryPayload;
 
 const HistoryActionBodySchema = z.discriminatedUnion("action", [
@@ -236,9 +236,8 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "无效指令" }, { status: 400 });
   }
 
-  const [skills, brainDocs, modelLabel] = await Promise.all([
-    action === "skills" ? loadCueSkills(repo, accountId) : Promise.resolve(undefined),
-    action === "memory" ? loadCueBrainDocs(repo, accountId) : Promise.resolve(undefined),
+  const [workspaceFiles, modelLabel] = await Promise.all([
+    ["skills", "memory", "status"].includes(action) ? loadCueWorkspace(repo, accountId) : Promise.resolve(undefined),
     action === "status" ? resolveCueModelLabel(accountId, false) : Promise.resolve(undefined),
   ]);
 
@@ -248,8 +247,7 @@ export async function POST(request: NextRequest) {
     repo,
     storageId: storageId?.trim() || null,
     modelLabel,
-    skills,
-    brainDocs,
+    workspaceFiles,
     onCancelBackgroundWork: () => cancelBackgroundReviewForLiveTurn(accountId),
     forceCompact:
       action === "compact"
@@ -416,6 +414,7 @@ export async function DELETE(request: NextRequest) {
     );
   });
   if (!keepMemories && repo.listUserMemories && repo.deleteUserMemory) {
+    await clearWorkspaceMemories(repo, accountId);
     const mems = await repo.listUserMemories(accountId);
     for (const mem of mems) {
       await repo.deleteUserMemory(accountId, mem.key);

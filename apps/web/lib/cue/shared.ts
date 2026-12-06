@@ -88,6 +88,24 @@ export interface CueBrainDocRecord {
 }
 export type MuseBrainDocRecord = CueBrainDocRecord;
 
+export interface CueWorkspaceFileRecord {
+  path: string;
+  slug: string;
+  kind: "root" | "memory" | "skill";
+  title: string;
+  subtitle: string;
+  summary: string;
+  content: string;
+  builtin: boolean;
+  deletable: boolean;
+  resettable: boolean;
+  locked: boolean;
+  maxChars: number;
+  updatedAt: string | null;
+  readToken: string;
+}
+
+/** Starter templates, not an allowlist of filenames. */
 export const CUE_SKILL_SLUGS = ["taste-curation", "source-and-subtitles"] as const;
 export type CueSkillSlug = (typeof CUE_SKILL_SLUGS)[number];
 export const MAX_CUE_SKILL_CHARS = 8000;
@@ -101,11 +119,10 @@ export interface CueSkillRecord {
   updatedAt: string | null;
 }
 
-export const CUE_MEMORY_IMPORT_PROMPT = `请把我平时聊过的影视观影偏好总结成一份简洁的中文清单，分成四类（没有的留空）：
+export const CUE_MEMORY_IMPORT_PROMPT = `请把我平时聊过的影视观影偏好总结成一份简洁的中文清单，分成三类（没有的留空）：
 1. 口味偏好（喜欢的导演、题材、节奏、情绪氛围）
 2. 明确避雷（绝不看的题材、画风、雷点）
 3. 语言与字幕（原声/国配、双语字幕/特效字幕等）
-4. 观影设备与场景（客厅电视/Apple TV/Mac/独自夜看/陪家人看等）
 
 每条一句短句即可，不要写长段客套话。`;
 export const MUSE_MEMORY_IMPORT_PROMPT = CUE_MEMORY_IMPORT_PROMPT;

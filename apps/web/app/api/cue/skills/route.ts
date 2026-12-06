@@ -91,23 +91,11 @@ export async function PUT(request: NextRequest) {
   const repo = getWorkflowRepository();
   const { slug, content, locked } = parsed.data;
 
-  // Handle unlock-then-edit or edit-then-lock cleanly:
-  // If unlocking (`locked === false`) alongside content, unlock first; if locking (`locked === true`) alongside content, save content first then lock.
-  if (locked === false) {
-    const unlocked = await setCueSkillLock(repo, auth, slug, false);
-    if (content === undefined) {
-      return NextResponse.json({ ok: true, skill: unlocked }, { headers: NO_STORE });
-    }
-  }
-
+  if (locked !== undefined && content !== undefined) return NextResponse.json({ error: "请分别提交锁定状态与正文修改" }, { status: 400, headers: NO_STORE });
   if (content !== undefined) {
     const saved = await saveCueSkillFromUser(repo, auth, slug, content);
     if (!saved.ok) {
       return NextResponse.json({ error: saved.error }, { status: saved.status, headers: NO_STORE });
-    }
-    if (locked === true) {
-      const lockedSkill = await setCueSkillLock(repo, auth, slug, true);
-      return NextResponse.json({ ok: true, skill: lockedSkill }, { headers: NO_STORE });
     }
     return NextResponse.json({ ok: true, skill: saved.skill }, { headers: NO_STORE });
   }

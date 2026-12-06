@@ -35,14 +35,13 @@ import {
   shouldRunBackgroundReview,
   startBackgroundReview,
 } from "../../../../lib/cue/background-review";
-import { loadCueBrainDocs } from "../../../../lib/cue/brain-files";
+import { loadCueWorkspace, loadCueWorkspacePrefix } from "../../../../lib/cue/cue-workspace";
 import {
   CUE_COMPACT_TRIGGER_MESSAGES,
   CUE_RECENT_WINDOW_MESSAGES,
   forceCompactCueThread,
   maybeCompactCueThread,
 } from "../../../../lib/cue/compaction";
-import { loadCueSkills } from "../../../../lib/cue/cue-skills";
 import { buildCueFocusedMediaSnapshot } from "../../../../lib/cue/focused-media";
 import {
   AskUserChoiceOutputSchema,
@@ -51,7 +50,6 @@ import {
   buildCueSystemPrompt,
   createCueAgentGuard,
   createCueTools,
-  loadCueAcquisitionPrefs,
   sanitizePendingToolsForModel,
   type AskUserChoiceOutput,
   type CueChoiceCardItem,
@@ -986,12 +984,9 @@ export async function POST(request: NextRequest) {
       delete body.message;
       delete body.messageId;
     } else {
-      const [cmdSkills, cmdBrainDocs, cmdModelLabel] = await Promise.all([
-        parsedSlash.kind === "known" && parsedSlash.command === "skills"
-          ? loadCueSkills(repo, accountId)
-          : Promise.resolve(undefined),
-        parsedSlash.kind === "known" && parsedSlash.command === "memory"
-          ? loadCueBrainDocs(repo, accountId)
+      const [workspaceFiles, cmdModelLabel] = await Promise.all([
+        parsedSlash.kind === "known" && ["skills", "memory", "status"].includes(parsedSlash.command)
+          ? loadCueWorkspace(repo, accountId)
           : Promise.resolve(undefined),
         parsedSlash.kind === "known" && parsedSlash.command === "status"
           ? resolveCueModelLabel(accountId, false)
@@ -1003,8 +998,7 @@ export async function POST(request: NextRequest) {
         repo,
         storageId: storageId ?? null,
         modelLabel: cmdModelLabel,
-        skills: cmdSkills,
-        brainDocs: cmdBrainDocs,
+        workspaceFiles,
         onCancelBackgroundWork: () => cancelBackgroundReviewForLiveTurn(accountId),
         forceCompact:
           parsedSlash.kind === "known" && parsedSlash.command === "compact"
@@ -1066,22 +1060,16 @@ export async function POST(request: NextRequest) {
 
   const scope = await getActiveWorkspaceScope(storageId);
   const [
-    memories,
+    workspaceFiles,
     operationalLessons,
-    brainDocs,
-    skills,
-    acquisitionPrefs,
     rawThreadState,
     segmentBoundary,
     threadEpochAtStart,
   ] = await Promise.all([
-    repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
+    loadCueWorkspacePrefix(repo, accountId),
     repo.listAgentMemories
       ? repo.listAgentMemories({ accountId, scope: "global" }).catch(() => [])
       : Promise.resolve([]),
-    loadCueBrainDocs(repo, accountId),
-    loadCueSkills(repo, accountId),
-    loadCueAcquisitionPrefs(settings),
     !isSideThread && repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
     !isSideThread ? readCueSegmentBoundary(repo, accountId) : Promise.resolve(null),
     !isSideThread
@@ -1434,12 +1422,9 @@ export async function POST(request: NextRequest) {
     const untrustedFocusedContext = !isSideThread ? focusedSnapshot?.untrustedContext : undefined;
     const availableSubtitleAttachmentIds = collectRecentSubtitleAttachmentIds(canonicalMessages);
     const baseSystemPrompt = buildCueSystemPrompt({
-      memories,
+      workspaceFiles,
       operationalLessons,
-      brainDocs,
-      skills,
       threadState: isSideThread ? null : threadState,
-      acquisitionPrefs,
       ...(isSideThread && body.seedContext ? { seedContext: body.seedContext } : {}),
     });
     const systemSections = [baseSystemPrompt];
@@ -1460,6 +1445,7 @@ export async function POST(request: NextRequest) {
       ...(focusedMedia ? [focusedMedia] : []),
     ]);
     const tools = createCueTools({
+      activeUserText: extractUserPlainText(lastUser),
       turnGuard,
       repo,
       accountId,
@@ -1564,7 +1550,7 @@ export async function POST(request: NextRequest) {
           "inspectDrivesAndQueue",
           "presentMediaChoices",
           "proposeCollection",
-          "viewCueSkill",
+          "viewCueFile",
         ],
       },
     ];
@@ -1722,7 +1708,7 @@ export async function POST(request: NextRequest) {
             const windowUserTurns = canonicalMessages.filter((m) => m.role === "user").length;
             const turnIndex = compactedUserTurns + windowUserTurns;
             const finalWebTainted =
-              activeTurnWebTainted || hasExternalWebContentInParts(responseMessage.parts);
+              turnGuard.tainted || activeTurnWebTainted || hasExternalWebContentInParts(responseMessage.parts);
 
             if (
               shouldRunBackgroundReview({

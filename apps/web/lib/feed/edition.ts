@@ -1,3 +1,4 @@
+import { loadCueWorkspace, legacyMemoryRecords, mergeWorkspaceNotes, type CueWorkspaceFileRecord } from "../cue/cue-workspace";
 import { createHash } from "node:crypto";
 import { generateText, type LanguageModel } from "ai";
 import {
@@ -12,8 +13,8 @@ import {
 } from "@media-track/workflow";
 import { z } from "zod";
 import { isCinemaEntryPlayable, type CinemaPosterEntry } from "../cinema-library";
-import { loadCueBrainDocs, type CueBrainDocRecord } from "../cue/brain-files";
-import { loadCueSkills, type CueSkillRecord } from "../cue/cue-skills";
+import type { CueBrainDocRecord } from "../cue/brain-files";
+import type { CueSkillRecord } from "../cue/cue-skills";
 import { isDemoMode } from "../demo-mode";
 import {
   getAccountScopedSettings,
@@ -122,9 +123,10 @@ export function parseStoredCueEdition(raw: string | null | undefined): StoredCue
 export function computeCueEditionStateFingerprint(input: {
   trackedStates: readonly TrackedSeasonState[];
   notifications?: readonly Pick<NotificationEvent, "id" | "kind">[] | undefined;
-  brainDocs: readonly Pick<CueBrainDocRecord, "id" | "updatedAt" | "content">[];
-  skills: readonly Pick<CueSkillRecord, "slug" | "updatedAt" | "content">[];
-  memories: readonly Pick<UserMemoryRecord, "key" | "updatedAt" | "content">[];
+  workspaceFiles?: readonly CueWorkspaceFileRecord[];
+  brainDocs?: readonly Pick<CueBrainDocRecord, "id" | "updatedAt" | "content">[];
+  skills?: readonly Pick<CueSkillRecord, "slug" | "updatedAt" | "content">[];
+  memories?: readonly Pick<UserMemoryRecord, "key" | "updatedAt" | "content">[];
   nowIso?: string | undefined;
 }): string {
   const issueDate = toShanghaiIssueDate(input.nowIso);
@@ -135,7 +137,7 @@ export function computeCueEditionStateFingerprint(input: {
     .sort()
     .join("|");
 
-  const brainSig = input.brainDocs
+  const brainSig = (input.brainDocs ?? [])
     .filter((d) => d.id === "user" || d.id === "proactive")
     .map(
       (d) =>
@@ -147,7 +149,7 @@ export function computeCueEditionStateFingerprint(input: {
     .sort()
     .join("|");
 
-  const skillSig = input.skills
+  const skillSig = (input.skills ?? [])
     .filter((s) => s.slug === "taste-curation")
     .map(
       (s) =>
@@ -158,13 +160,14 @@ export function computeCueEditionStateFingerprint(input: {
     )
     .join("|");
 
-  const memSig = input.memories
+  const memSig = (input.memories ?? [])
     .map((m) => `${m.key}:${m.updatedAt}:${m.content.slice(0, 48)}`)
     .sort()
     .join("|");
 
+  const workspaceSig = (input.workspaceFiles ?? []).filter(f => f.path === "MEMORY.md" || f.kind === "memory" || f.path === "skills/taste-curation.md").map(f => `${f.path}:${f.readToken}`).sort().join("|");
   return createHash("sha256")
-    .update([issueDate, titleSetSig, brainSig, skillSig, memSig].join("\n"), "utf8")
+    .update([issueDate, titleSetSig, brainSig, skillSig, memSig, workspaceSig].join("\n"), "utf8")
     .digest("hex")
     .slice(0, 16);
 }
@@ -221,7 +224,7 @@ const TASTE_MOVIE_GENRE_RULES: ReadonlyArray<{
   { positive: /历史|传记|年代/, negated: /(?:不|别|少|厌|拒).{0,6}(?:历史|传记|年代)/, genreId: 36, label: "契合你的历史叙事偏好" },
 ];
 
-function deriveGenreFiltersFromMemories(memories: readonly UserMemoryRecord[]): {
+export function deriveGenreFiltersFromMemories(files: CueWorkspaceFileRecord[]): {
   avoidMovieGenres: Set<number>;
   avoidTvGenres: Set<number>;
   avoidKeywords: string[];
@@ -233,7 +236,7 @@ function deriveGenreFiltersFromMemories(memories: readonly UserMemoryRecord[]): 
   let preferredMovieGenre: { id: number; label: string } | null;
   preferredMovieGenre = null;
 
-  for (const mem of memories) {
+  for (const mem of legacyMemoryRecords(files, "")) {
     if (mem.key.startsWith("avoid:")) {
       for (const rule of AVOID_GENRE_RULES) {
         if (rule.pattern.test(mem.content)) {
@@ -243,7 +246,7 @@ function deriveGenreFiltersFromMemories(memories: readonly UserMemoryRecord[]): 
       }
       // Only hard-exclude exact title matches recorded by explicit user dismissal (`avoid:ed_*`),
       // leaving nuanced prose memories to the LLM curator's semantic judgment.
-      if (mem.key.startsWith("avoid:ed_")) {
+      if (mem.content.startsWith("少推《")) {
         const quoted = mem.content.match(/《([^》]{1,40})》/g);
         if (quoted) {
           for (const q of quoted) {
@@ -1024,9 +1027,7 @@ export async function generateCueEdition(
   const [
     trackedStates,
     progressRows,
-    brainDocs,
-    skills,
-    memories,
+    workspaceFiles,
     rawDismissed,
     accesses,
   ] = await Promise.all([
@@ -1038,9 +1039,7 @@ export async function generateCueEdition(
       : repo.listPlaybackProgress
         ? repo.listPlaybackProgress(accountId).catch(() => [])
         : Promise.resolve([] as PlaybackProgress[]),
-    loadCueBrainDocs(repo, accountId),
-    loadCueSkills(repo, accountId),
-    repo.listUserMemories ? repo.listUserMemories(accountId).catch(() => []) : Promise.resolve([]),
+    loadCueWorkspace(repo, accountId),
     repo.getAccountSetting(accountId, CUE_FEED_DISMISSED_SETTING_KEY).catch(() => null),
     options.accesses
       ? Promise.resolve(options.accesses)
@@ -1050,15 +1049,13 @@ export async function generateCueEdition(
   const stateFingerprint = computeCueEditionStateFingerprint({
     trackedStates,
     notifications: options.notifications,
-    brainDocs,
-    skills,
-    memories,
+    workspaceFiles,
     nowIso,
   });
 
   const dismissedSet = new Set(parseDismissedEditionKeys(rawDismissed));
   const { avoidMovieGenres, avoidTvGenres, avoidKeywords, preferredMovieGenre } =
-    deriveGenreFiltersFromMemories(memories);
+    deriveGenreFiltersFromMemories(workspaceFiles);
 
   const playableLibraryKeys = new Set<string>();
   const playedKeys = new Set<string>();
@@ -1150,9 +1147,10 @@ export async function generateCueEdition(
     }
   }
 
-  const userDoc = brainDocs.find((d) => d.id === "user")?.content ?? "";
-  const proactiveDoc = brainDocs.find((d) => d.id === "proactive")?.content ?? "";
-  const tasteSkill = skills.find((s) => s.slug === "taste-curation")?.content ?? "";
+  const memories = legacyMemoryRecords(workspaceFiles, accountId);
+  const userDoc = workspaceFiles.find(f => f.path === "MEMORY.md")?.content ?? "";
+  const proactiveDoc = userDoc.split("## 选源、字幕与免打扰规则")[1] ?? "";
+  const tasteSkill = workspaceFiles.find(f => f.path === "skills/taste-curation.md")?.content ?? "";
   const librarySummary = buildLibraryViewingSummary(trackedStates, progressRows, 30);
 
   // Step 1 · LLM Curatorial Angle Planning (with deterministic diverse fallback)
@@ -1465,22 +1463,18 @@ export async function regenerateCueEditionIfDirty(
     return;
   }
 
-  const [trackedStates, brainDocs, skills, memories, rawCached] = await Promise.all([
+  const [trackedStates, workspaceFiles, rawCached] = await Promise.all([
     options?.trackedStates
       ? Promise.resolve(options.trackedStates)
       : repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
-    loadCueBrainDocs(repo, accountId),
-    loadCueSkills(repo, accountId),
-    repo.listUserMemories ? repo.listUserMemories(accountId).catch(() => []) : Promise.resolve([]),
+    loadCueWorkspace(repo, accountId),
     repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY).catch(() => null),
   ]);
 
   const currentFingerprint = computeCueEditionStateFingerprint({
     trackedStates,
     notifications: options?.notifications,
-    brainDocs,
-    skills,
-    memories,
+    workspaceFiles,
     nowIso: options?.nowIso,
   });
 
@@ -1704,22 +1698,14 @@ export async function recordCueEditionFeedback(input: {
 }> {
   const { repo, accountId, tmdbId, mediaType, sentiment } = input;
   const cleanTitle = input.title.trim().slice(0, 120);
-  const nowIso = input.nowIso ?? new Date().toISOString();
   const nsPrefix = mediaType === "movie" ? "movie" : "tv";
   const mediaKey = `${nsPrefix}:${tmdbId}`;
   const shortKind = mediaType === "movie" ? "m" : "t";
 
   if (sentiment === "like") {
     const memoryKey = `taste:ed_${shortKind}_${tmdbId}`;
-    if (repo.upsertUserMemory) {
-      await repo.upsertUserMemory({
-        id: `umem_${accountId}_${memoryKey}`,
-        accountId,
-        key: memoryKey,
-        content: `对《${cleanTitle}》这类作品感兴趣`,
-        updatedAt: nowIso,
-      });
-    }
+    const saved = await mergeWorkspaceNotes(repo, accountId, [{ key: memoryKey, content: `对《${cleanTitle}》这类作品感兴趣` }]);
+    if (!saved.ok) throw new Error(saved.reason);
     return { sentiment: "like", mediaKey, memoryKey };
   }
 
@@ -1756,15 +1742,8 @@ export async function recordCueEditionFeedback(input: {
   }
 
   const memoryKey = `avoid:ed_${shortKind}_${tmdbId}`;
-  if (repo.upsertUserMemory) {
-    await repo.upsertUserMemory({
-      id: `umem_${accountId}_${memoryKey}`,
-      accountId,
-      key: memoryKey,
-      content: `少推《${cleanTitle}》这类作品`,
-      updatedAt: nowIso,
-    });
-  }
+  const saved = await mergeWorkspaceNotes(repo, accountId, [{ key: memoryKey, content: `少推《${cleanTitle}》这类作品` }]);
+  if (!saved.ok) throw new Error(saved.reason);
 
   return { sentiment: "dislike", mediaKey, memoryKey };
 }

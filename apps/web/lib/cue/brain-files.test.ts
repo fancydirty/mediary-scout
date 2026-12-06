@@ -1,11 +1,10 @@
+import { loadCueWorkspace } from "./cue-workspace";
 import { describe, expect, it, vi } from "vitest";
 import { InMemoryWorkflowRepository } from "@media-track/workflow";
 
 vi.mock("server-only", () => ({}));
 
 import {
-  MUSE_BRAIN_DOC_IDS,
-  deterministicConsolidateMemories,
   deterministicExtractImportedMemories,
   inferMemoryPrefix,
   loadMuseBrainDocs,
@@ -20,7 +19,7 @@ describe("Muse cognitive brain files & memory consolidation", () => {
     const accountId = "acct_test";
 
     const initial = await loadMuseBrainDocs(repo, accountId);
-    expect(initial.map((d) => d.id)).toEqual([...MUSE_BRAIN_DOC_IDS]);
+    expect(initial.map((d) => d.id)).toEqual(["soul", "user", "proactive"]);
     expect(initial.every((d) => !d.isCustomized)).toBe(true);
     expect(initial.find((d) => d.id === "soul")?.filename).toBe("SOUL.md");
 
@@ -38,25 +37,12 @@ describe("Muse cognitive brain files & memory consolidation", () => {
     expect(reset.content).toContain("私人影院搭子");
   });
 
-  it("keeps buildMuseSystemPrompt static prefix identical for prompt caching and injects only customized brain docs", async () => {
+  it("keeps buildMuseSystemPrompt static prefix identical for prompt caching while injecting both current roots", async () => {
     const repo = new InMemoryWorkflowRepository();
-    const defaultDocs = await loadMuseBrainDocs(repo, "acct_1");
+    const workspaceFiles = await loadCueWorkspace(repo, "acct_1");
+    const promptA = buildMuseSystemPrompt({ workspaceFiles, threadState: null });
     await saveMuseBrainDoc(repo, "acct_1", "soul", "说话极简，像影迷老友。");
-    await saveMuseBrainDoc(repo, "acct_1", "tools", "客厅用 Apple TV 4K + Infuse。");
-    const customDocs = await loadMuseBrainDocs(repo, "acct_1");
-
-    const promptA = buildMuseSystemPrompt({
-      memories: [],
-      existingSpaces: [],
-      threadState: null,
-      brainDocs: defaultDocs,
-    });
-    const promptB = buildMuseSystemPrompt({
-      memories: [{ id: "m1", accountId: "acct_1", key: "avoid:horror", content: "不看恐怖片", updatedAt: "2026-11-30T00:00:00Z" }],
-      existingSpaces: [],
-      threadState: null,
-      brainDocs: customDocs,
-    });
+    const promptB = buildMuseSystemPrompt({ workspaceFiles: await loadCueWorkspace(repo, "acct_1"), threadState: null });
 
     const staticMarker = "8. 如果用户在审批卡选择了暂不执行";
     const prefixA = promptA.slice(0, promptA.indexOf(staticMarker) + staticMarker.length);
@@ -64,23 +50,13 @@ describe("Muse cognitive brain files & memory consolidation", () => {
     const dynamicA = promptA.slice(prefixA.length);
     const dynamicB = promptB.slice(prefixB.length);
     expect(prefixA).toBe(prefixB);
-    expect(dynamicA).not.toContain("【影伴性格 (SOUL.md)】");
-    expect(dynamicB).toContain("【影伴性格 (SOUL.md)】");
+    expect(dynamicA).toContain("【影伴性格 (SOUL.md · readToken=");
     expect(dynamicB).toContain("说话极简，像影迷老友。");
-    expect(dynamicB).toContain("【设备与网盘备忘 (TOOLS.md)】");
-    expect(dynamicB).toContain("Apple TV 4K + Infuse");
+    expect(dynamicB).not.toContain("TOOLS.md");
+    expect(dynamicB).not.toContain("Infuse");
   });
 
-  it("deduplicates memories preferring newest entries and extracts structured imported bullets", () => {
-    const res = deterministicConsolidateMemories([
-      { id: "1", accountId: "a", key: "avoid:horror_old", content: "绝不看恐怖片", updatedAt: "2026-11-01T00:00:00Z" },
-      { id: "2", accountId: "a", key: "avoid:horror_new", content: "绝不看恐怖片！", updatedAt: "2026-11-29T00:00:00Z" },
-      { id: "3", accountId: "a", key: "language:jp", content: "日漫只看日语原声中字", updatedAt: "2026-11-20T00:00:00Z" },
-    ]);
-    expect(res.kept).toHaveLength(2);
-    expect(res.kept.map((m) => m.key)).toContain("avoid:horror_new");
-    expect(res.removedKeys).toEqual(["avoid:horror_old"]);
-
+  it("extracts structured bullets from old exported profiles", () => {
     const imported = deterministicExtractImportedMemories(`
 1. 口味偏好
 - 偏爱硬科幻与悬疑推理，喜欢诺兰和维伦纽瓦

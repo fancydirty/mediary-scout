@@ -5,6 +5,7 @@ import {
   SELECTION_PREFERENCE_MAX_LENGTH,
 } from "@media-track/workflow";
 
+vi.mock("server-only", () => ({}));
 let authenticated = true;
 let demoMode = false;
 let repo = new InMemoryWorkflowRepository();

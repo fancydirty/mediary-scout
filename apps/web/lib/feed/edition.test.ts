@@ -8,6 +8,7 @@ import {
   type PlaybackProgress,
   type TrackedSeasonState,
 } from "@media-track/workflow";
+import { loadCueWorkspace, editWorkspaceFromUser } from "../cue/cue-workspace";
 import type { CinemaPosterEntry } from "../cinema-library";
 
 vi.mock("server-only", () => ({}));
@@ -21,6 +22,7 @@ import {
   CUE_FEED_DISMISSED_SETTING_KEY,
   CUE_FEED_EDITION_SETTING_KEY,
   computeCueEditionStateFingerprint,
+  deriveGenreFiltersFromMemories,
   generateCueEdition,
   isEditionRefreshExhausted,
   loadOrGenerateCueEdition,
@@ -30,6 +32,23 @@ import {
   regenerateCueEditionIfDirty,
   selectEditionSeeds,
 } from "./edition";
+
+it("invalidates the feed fingerprint on workspace edits and uses root and topic genre rules", async () => {
+  const repo = new InMemoryWorkflowRepository(), id = "edition-reader";
+  const fingerprint = async () => computeCueEditionStateFingerprint({ trackedStates: [], workspaceFiles: await loadCueWorkspace(repo, id), nowIso: "2026-12-01" });
+  const before = await fingerprint();
+  await editWorkspaceFromUser(repo, id, { path: "MEMORY.md", op: "write", content: "## 明确避雷\n- 恐怖片" });
+  const after = await fingerprint();
+  expect(after).not.toBe(before);
+  await editWorkspaceFromUser(repo, id, { path: "memories/cinema.md", op: "write", content: "# 常驻口味\n- 喜欢硬科幻" });
+  const topic = await fingerprint();
+  expect(topic).not.toBe(after);
+  const filters = deriveGenreFiltersFromMemories(await loadCueWorkspace(repo, id));
+  expect(filters.avoidMovieGenres.has(27)).toBe(true);
+  expect(filters.preferredMovieGenre?.id).toBe(878);
+  await editWorkspaceFromUser(repo, id, { path: "memories/cinema.md", op: "patch", oldString: "科幻", newString: "悬疑" });
+  expect(await fingerprint()).not.toBe(topic);
+});
 
 const USAGE = {
   inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },

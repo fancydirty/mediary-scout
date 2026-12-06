@@ -75,7 +75,7 @@ export async function rankSubtitleCandidates(input: {
   mediaType: MediaType;
   seasonNumber?: number;
   reason?: string; // 审批备注（不可信用户文本）
-  languageMemories: string[]; // listUserMemories 中 language:* 的 content，≤ 8 条
+  languageMemories: string[]; // 工作区中的音轨与字幕说明，≤ 8 条
   candidates: SubtitlePickCandidate[]; // 截前 40 个
   signal?: AbortSignal;
 }): Promise<{ orderedIds: string[]; usedLlm: boolean; rationale?: string }> {

@@ -1,3 +1,4 @@
+import { loadCueWorkspace } from "./cue-workspace";
 import { randomUUID } from "node:crypto";
 import type { LanguageModel } from "ai";
 import {
@@ -748,14 +749,9 @@ async function performMuseAction(
     subtitleModel = null;
   }
 
-  const allMemories = repo.listUserMemories
-    ? await repo.listUserMemories(accountId).catch(() => [])
-    : [];
-  const languageMemories = allMemories
-    .filter((m) => m.key.startsWith("language:"))
-    .map((m) => m.content.trim())
-    .filter(Boolean)
-    .slice(0, 8);
+  const workspace = await loadCueWorkspace(repo, accountId);
+  const languageMemories = workspace.filter(f => f.path === "MEMORY.md" || f.kind === "memory")
+    .flatMap(f => f.content.split("\n")).filter(l => /字幕|配音|音轨|原声|语言/.test(l)).slice(0, 8);
 
   const ranked = await rankSubtitleCandidates({
     model: subtitleModel,

@@ -11,19 +11,15 @@
  *  - Per-account Singleflight mutex preventing concurrent requests / approval continuations
  *    from racing and clobbering `muse_threads`.
  *  - Pre-Compaction Memory Flush: durable likes/dislikes/constraints discovered in folding
- *    messages are persisted into `user_memories` BEFORE old turns are folded.
+ *    messages are merged into MEMORY.md only after the fold wins its epoch/cursor CAS.
  *  - Structured deterministic fallback that NEVER slices away leading negative constraints.
  */
 
 import { generateText, type LanguageModel } from "ai";
 import { estimateTokenCount } from "tokenx";
 import type { MuseMessageRecord, MuseThreadRecord, WorkflowRepository } from "@media-track/workflow";
-import {
-  applyConsolidatedMemories,
-  consolidateUserMemories,
-  inferMemoryPrefix,
-  sanitizeMemoryKey,
-} from "./brain-files";
+import { mergeWorkspaceNotes, type WorkspaceRepo } from "./cue-workspace";
+import { inferMemoryPrefix } from "./brain-files";
 import {
   CUE_SEGMENT_BOUNDARY_SETTING_KEY,
   parseCueSegmentBoundary,
@@ -38,10 +34,6 @@ export const MUSE_COMPACT_TRIGGER_TOKENS = 12_000;
 export const MUSE_RECENT_WINDOW_TOKENS = 4_500;
 export const MUSE_MAX_SUMMARY_CHARS = 1800;
 const STATIC_PROMPT_OVERHEAD_TOKENS = 3_500;
-const AUTO_CONSOLIDATE_MIN_MEMORIES = 10;
-const AUTO_CONSOLIDATE_COOLDOWN_MS = 6 * 60 * 60 * 1000;
-const LAST_AUTO_CONSOLIDATE_KEY = "muse:last_auto_consolidate_at";
-
 const inFlightByAccount = new Map<string, Promise<MuseThreadRecord | null>>();
 
 function formatFilePartPlaceholder(part: Record<string, unknown>): string | null {
@@ -118,6 +110,8 @@ export function extractPlainTextFromPartsJson(partsJson: string): string {
         if (state === "output-available" && out) {
           if (toolName === "saveUserMemory" && typeof out.content === "string") {
             chunks.push(`[记住偏好 ${typeof out.key === "string" ? out.key : ""}] ${out.content}`);
+          } else if (toolName === "manageCueFile" && out.ok === true && typeof out.changeSummary === "string") {
+            chunks.push(`[影伴档案] ${out.changeSummary}`);
           } else if (toolName === "deleteUserMemory" && typeof out.key === "string") {
             chunks.push(`[忘掉偏好] ${out.key}`);
           } else if (toolName === "presentMediaChoices" && typeof out.question === "string") {
@@ -319,20 +313,7 @@ export function selectTurnAlignedCutoffIndex(
 }
 
 export interface CompactMuseThreadInput {
-  repo: Pick<
-    WorkflowRepository,
-    "listMuseMessages" | "getMuseThread" | "upsertMuseThread" | "upsertUserMemory"
-  > &
-    Partial<
-      Pick<
-        WorkflowRepository,
-        | "compareAndUpsertMuseThread"
-        | "getAccountSetting"
-        | "setAccountSetting"
-        | "listUserMemories"
-        | "deleteUserMemory"
-      >
-    >;
+  repo: WorkspaceRepo & Pick<WorkflowRepository, "listMuseMessages" | "getMuseThread" | "upsertMuseThread" | "compareAndUpsertMuseThread">;
   accountId: string;
   model?: LanguageModel | null;
   nowIso?: string;
@@ -371,7 +352,7 @@ export interface ForceCompactCueThreadResult {
 /**
  * Inspect the account's single Muse timeline using a monotonic DB cursor; when active
  * uncompacted context crosses token or message hysteresis thresholds, flush durable
- * preferences to `user_memories` and fold older complete turns into `muse_threads.summary`.
+ * preferences to `MEMORY.md` and fold older complete turns into `muse_threads.summary`.
  *
  * Protected by a per-account Singleflight mutex.
  */
@@ -398,7 +379,7 @@ export async function maybeCompactMuseThread(
  * Explicit `/compact` command handler: compacts active-segment messages down to the most
  * recent `MUSE_MIN_RECENT_MESSAGES` (= 6) messages aligned to a user turn boundary even
  * when below automatic 24-message / 12k-token hysteresis thresholds, flushing durable
- * preferences into `user_memories` first.
+ * preferences into `MEMORY.md`.
  */
 export async function forceCompactCueThread(
   input: CompactMuseThreadInput,
@@ -554,6 +535,7 @@ async function runCompactMuseThreadCore(
   const nowIso = input.nowIso ?? new Date().toISOString();
   const priorSummary = effectiveThreadState?.summary ?? "";
   let nextSummary = "";
+  let notes: Array<{ key: string; content: string }> = [];
 
   if (input.model && transcript) {
     try {
@@ -566,7 +548,7 @@ async function runCompactMuseThreadCore(
           '{"memoriesToSave":[{"key":"avoid:horror","content":"绝不看恐怖片"}],"summary":"..."}',
           "",
           "规则：",
-          "1. `memoriesToSave`（Pre-Compaction Memory Flush）：只提取新增对话中明确出现的长期观影口味、避雷、语言字幕或设备习惯（最多 4 条，key 前缀必须为 `taste:` / `avoid:` / `language:` / `device:`，若无则空数组 []）。",
+          "1. `memoriesToSave`（Pre-Compaction Memory Flush）：只提取新增对话中明确出现的长期观影口味、避雷、语言字幕习惯（绝不记录单晚心情）（最多 4 条，key 前缀必须为 `taste:` / `avoid:` / `language:`，若无则空数组 []）。",
           "2. `summary`：将【已有滚动摘要】与【新增早期对话】增量合并为 ≤650 字的高密度中文状态摘要，严格分成 4 节：",
           "   【明确约束与口味】保留所有既有否定约束与偏好，绝不改写丢弃",
           "   【当前关注与待办】近期在找/在追的片目或未完事项",
@@ -580,25 +562,13 @@ async function runCompactMuseThreadCore(
       });
 
       const structured = parseCompactionJson(res.text);
-      if (structured?.memoriesToSave && Array.isArray(structured.memoriesToSave) && input.repo.upsertUserMemory) {
-        for (const mem of structured.memoriesToSave.slice(0, 4)) {
-          const rawKey = typeof mem.key === "string" ? mem.key.trim() : "";
-          const content = typeof mem.content === "string" ? mem.content.trim().slice(0, 200) : "";
-          if (rawKey && content.length >= 2) {
-            const explicitPrefixMatch = /^(taste|avoid|language|device):/i.exec(rawKey);
-            const prefix = explicitPrefixMatch
-              ? (explicitPrefixMatch[1]!.toLowerCase() as "taste" | "avoid" | "language" | "device")
-              : inferMemoryPrefix(content);
-            const key = sanitizeMemoryKey(rawKey, prefix, content);
-            await input.repo.upsertUserMemory({
-              id: `umem_${input.accountId}_${key}`,
-              accountId: input.accountId,
-              key,
-              content,
-              updatedAt: nowIso,
-            });
-          }
-        }
+      // A folded web/image turn remains untrusted even after the live turn guard is gone.
+      if (!delta.some(m => /(?:tool-|")(?:readWebPage|webSearchMedia)"|"(?:file|image)"|untrusted_(?:web|media)|data-cue-(?:focused-media|external-read)/.test(m.partsJson)) && Array.isArray(structured?.memoriesToSave)) {
+        notes = structured.memoriesToSave.slice(0, 4).flatMap(m => {
+          if (!m || typeof m.content !== "string" || !m.content.trim() || m.key?.startsWith("device:")) return [];
+          const key = m.key?.match(/^(taste|avoid|language):/)?.[0] ?? `${inferMemoryPrefix(m.content)}:`;
+          return [{ key, content: m.content.trim() }];
+        });
       }
       let candidateSummary = "";
       if (structured && typeof structured.summary === "string" && structured.summary.trim()) {
@@ -671,40 +641,10 @@ async function runCompactMuseThreadCore(
     };
   }
 
-  // Quiet-Moment Auto-Consolidation (bounded to at most once every 6 hours when >= 10 memories exist):
-  // keeps MEMORY.md tight and resolves superseded contradictions automatically without user button clicks.
-  if (
-    input.model &&
-    input.repo.listUserMemories &&
-    input.repo.upsertUserMemory &&
-    input.repo.deleteUserMemory &&
-    input.repo.getAccountSetting &&
-    input.repo.setAccountSetting
-  ) {
-    try {
-      const lastRaw = await input.repo.getAccountSetting(input.accountId, LAST_AUTO_CONSOLIDATE_KEY);
-      const lastMs = lastRaw ? Date.parse(lastRaw) : NaN;
-      const nowMs = Date.parse(nowIso);
-      const cooldownOk = !Number.isFinite(lastMs) || !Number.isFinite(nowMs) || nowMs - lastMs >= AUTO_CONSOLIDATE_COOLDOWN_MS;
-      if (cooldownOk) {
-        const memBefore = await input.repo.listUserMemories(input.accountId);
-        if (memBefore.length >= AUTO_CONSOLIDATE_MIN_MEMORIES) {
-          const consolidated = await consolidateUserMemories({ memories: memBefore, model: input.model });
-          if (consolidated.usedLlm && consolidated.removedKeys.length > 0 && consolidated.kept.length > 0) {
-            await applyConsolidatedMemories({
-              repo: input.repo,
-              accountId: input.accountId,
-              snapshotBefore: memBefore,
-              result: consolidated,
-              nowIso,
-            });
-          }
-          await input.repo.setAccountSetting(input.accountId, LAST_AUTO_CONSOLIDATE_KEY, nowIso);
-        }
-      }
-    } catch {
-      // Background auto-consolidation never blocks compaction completion
-    }
+  // Flush only the winning fold. Never let a lost epoch/CAS resurrect a discarded preference.
+  if (notes.length) {
+    const flushed = await mergeWorkspaceNotes(input.repo, input.accountId, notes, epochBefore);
+    if (!flushed.ok) console.warn(`[cue] memory flush skipped: ${flushed.reason}`);
   }
 
   return {

@@ -52,6 +52,7 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
 }));
 
 import { CUE_FEED_EDITION_SETTING_KEY, toShanghaiIssueDate } from "../../../../lib/feed/edition";
+import { viewCueFile } from "../../../../lib/cue/cue-workspace";
 import { GET, POST } from "./route";
 
 function makeJsonPost(url: string, body: unknown, origin = "http://localhost:3300"): NextRequest {
@@ -138,7 +139,7 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
     expect(getJson.edition.units).toHaveLength(2);
     expect(getJson.edition.units[0]?.liveStatus).toBe("unowned");
 
-    // Like feedback -> writes taste: memory
+    // Like feedback -> edits the canonical profile.
     const likeRes = await POST(
       makeJsonPost("http://localhost:3300/api/feed/edition", {
         action: "feedback",
@@ -167,10 +168,11 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
     ).json()) as { edition: { units: Array<{ tmdbId: number }> } };
     expect(afterGetJson.edition.units.map((u) => u.tmdbId)).toEqual([329865]);
 
-    const memories = await mockRepo.listUserMemories("acct_default");
-    expect(memories.map((m) => m.key)).toEqual(
-      expect.arrayContaining(["taste:ed_m_329865", "avoid:ed_m_335984"]),
-    );
+    const memory = await viewCueFile(mockRepo, "acct_default", "MEMORY.md");
+    if (!memory.ok) throw new Error(memory.reason);
+    expect(memory.content.split("## 明确避雷")[0]).toContain("对《降临》这类作品感兴趣");
+    expect(memory.content.split("## 明确避雷")[1]).toContain("少推《银翼杀手 2049》这类作品");
+    expect(await mockRepo.listUserMemories("acct_default")).toEqual([]);
   });
 
   it("rotates via currentKeys on refresh, reports source='fallback' without locking DB cache, and flags exhausted=true when pool is depleted", async () => {

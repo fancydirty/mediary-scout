@@ -41,7 +41,7 @@ import {
   notificationWindowSince,
   resolveAgentModelConfig,
 } from "../workflow-runtime";
-import { cancelBackgroundReviewForLiveTurn } from "./background-review";
+import { cancelBackgroundReviewForLiveTurn, shouldRunBackgroundReview, startBackgroundReview } from "./background-review";
 import {
   clearPendingConfirmationsForUser,
   consumeLatestPendingConfirmationForUser,
@@ -51,15 +51,14 @@ import {
   saveRecentChoicesForUser,
   stagePendingConfirmation,
 } from "./channel-store";
-import { loadCueBrainDocs } from "./brain-files";
+import { loadCueWorkspace, loadCueWorkspacePrefix } from "./cue-workspace";
 import {
   extractPlainTextFromPartsJson,
   forceCompactCueThread,
   maybeCompactCueThread,
 } from "./compaction";
-import { loadCueSkills } from "./cue-skills";
 import { executeCueAction } from "./execute-action";
-import { buildCueSystemPrompt, createCueAgentGuard, createCueTools, loadCueAcquisitionPrefs } from "./cue-tools";
+import { buildCueSystemPrompt, createCueAgentGuard, createCueTools } from "./cue-tools";
 import { CUE_MAX_STEPS, CUE_VERIFIED_MEDIA_PART, cueMediaFromStoredParts, parseCueMediaList } from "./turn-guard";
 import { resolveCueModelLabel } from "./history-loader";
 import {
@@ -599,12 +598,9 @@ async function executeCueChannelTurnInner(params: {
   // Shortcut 0: Unified "/" Slash Commands (WeChat iLink & Telegram Bot parity — NEVER leaked to LLM!)
   const parsedSlash = !input.selectedChoice ? parseCueSlashCommand(cleanText) : null;
   if (parsedSlash) {
-    const [cmdSkills, cmdBrainDocs, cmdModelLabel] = await Promise.all([
-      parsedSlash.kind === "known" && parsedSlash.command === "skills"
-        ? loadCueSkills(repo, accountId)
-        : Promise.resolve(undefined),
-      parsedSlash.kind === "known" && parsedSlash.command === "memory"
-        ? loadCueBrainDocs(repo, accountId)
+    const [workspaceFiles, cmdModelLabel] = await Promise.all([
+      parsedSlash.kind === "known" && ["skills", "memory", "status"].includes(parsedSlash.command)
+        ? loadCueWorkspace(repo, accountId)
         : Promise.resolve(undefined),
       parsedSlash.kind === "known" && parsedSlash.command === "status"
         ? resolveCueModelLabel(accountId, false)
@@ -619,8 +615,7 @@ async function executeCueChannelTurnInner(params: {
       modelLabel: cmdModelLabel,
       channel: input.channel,
       externalUserId: input.externalUserId,
-      skills: cmdSkills,
-      brainDocs: cmdBrainDocs,
+      workspaceFiles,
       onCancelBackgroundWork: async () => {
         cancelBackgroundReviewForLiveTurn(accountId);
         await clearPendingConfirmationsForUser({
@@ -809,19 +804,16 @@ async function executeCueChannelTurnInner(params: {
     }
   }
 
-  // Load Cue context: memories, operational lessons, cognitive brain docs, umbrella skills, rolling summary, active prefs, and uncompacted working context
+  // Freeze the same root documents and compact index used by the web channel.
   const settings = getAccountScopedSettings(accountId);
-  const [memories, operationalLessons, brainDocs, skills, rawThreadState, segmentBoundary, acquisitionPrefs] =
+  const [workspaceFiles, operationalLessons, rawThreadState, segmentBoundary] =
     await Promise.all([
-      repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
+      loadCueWorkspacePrefix(repo, accountId),
       repo.listAgentMemories
         ? repo.listAgentMemories({ accountId, scope: "global" }).catch(() => [])
         : Promise.resolve([]),
-      loadCueBrainDocs(repo, accountId),
-      loadCueSkills(repo, accountId),
       repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
       readCueSegmentBoundary(repo, accountId),
-      loadCueAcquisitionPrefs(settings),
     ]);
   const { effectiveThreadState: threadState, effectiveAfter } = resolveActiveSegmentThreadState(
     rawThreadState,
@@ -870,6 +862,7 @@ async function executeCueChannelTurnInner(params: {
     }
   }));
   const tools = createCueTools({
+    activeUserText: cleanText,
     turnGuard,
     repo,
     accountId,
@@ -913,12 +906,9 @@ async function executeCueChannelTurnInner(params: {
       : "\n\n【当前沟通渠道：Telegram 对话】回复简洁清晰；如果触发了入库/换源/补字幕待确认，界面会自动附带确认按钮，提示用户点下方按钮确认即可。";
 
   const systemPrompt = `${buildCueSystemPrompt({
-    memories,
+    workspaceFiles,
     operationalLessons,
-    brainDocs,
-    skills,
     threadState,
-    acquisitionPrefs,
     supportsInteractiveChoice: false,
   })}${channelAddendum}`;
 
@@ -969,6 +959,8 @@ async function executeCueChannelTurnInner(params: {
         : "处理好了，有需要随时叫我。");
 
   const extraParts: Array<Record<string, unknown>> = [];
+  const webTainted = turnGuard.tainted;
+  if (webTainted) extraParts.push({ type: "data-cue-external-read", data: true });
   const freshMedia = turnGuard.getFreshMedia();
   if (freshMedia.length > 0) extraParts.push({ type: CUE_VERIFIED_MEDIA_PART, data: freshMedia });
   if (stagedConfirmation) {
@@ -989,6 +981,11 @@ async function executeCueChannelTurnInner(params: {
     });
   }
   await persistAssistantTurn(replyText, extraParts);
+
+  const turnIndex = Math.floor((threadState?.compactedCount ?? 0) / 2) + historyMessages.filter(m => m.role === "user").length;
+  if (!stagedConfirmation && shouldRunBackgroundReview({ latestUserText: cleanText, turnIndex, activeTurnWebTainted: webTainted, activeTurnHasUntrustedMedia: false })) {
+    void startBackgroundReview({ repo, accountId, model, systemPrompt, modelMessages: [...historyMessages, ...result.response.messages], turnIndex }).done;
+  }
 
   // Trigger unified single-thread rolling compaction asynchronously (same as Web `/cue`)
   const promptTokens =

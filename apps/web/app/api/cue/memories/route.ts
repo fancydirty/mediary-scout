@@ -1,9 +1,9 @@
+import { loadCueWorkspace, legacyMemoryRecords, editWorkspaceFromUser, clearWorkspaceMemories, mergeWorkspaceNotes } from "../../../../lib/cue/cue-workspace";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
-  ensureDemoSeeded,
   getCurrentAccountId,
   getWorkflowRepository,
 } from "../../../../lib/workflow-runtime";
@@ -16,15 +16,11 @@ const UpsertMemorySchema = z.object({
 export async function GET() {
   await connection();
   const repo = getWorkflowRepository();
-  await ensureDemoSeeded(repo);
   const accountId = await getCurrentAccountId();
   if (!isDemoMode() && (!accountId || accountId === "acct_unauthenticated")) {
     return NextResponse.json({ error: "请先登录" }, { status: 401 });
   }
-  const memories =
-    accountId && accountId !== "acct_unauthenticated" && repo.listUserMemories
-      ? await repo.listUserMemories(accountId)
-      : [];
+  const memories = legacyMemoryRecords(await loadCueWorkspace(repo, accountId), accountId);
   return NextResponse.json({ memories }, { headers: { "Cache-Control": "no-store" } });
 }
 
@@ -50,18 +46,15 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "偏好记忆内容无效（需 2–200 字）" }, { status: 400 });
   }
   const repo = getWorkflowRepository();
-  if (!repo.upsertUserMemory) {
-    return NextResponse.json({ error: "当前存储不支持保存偏好记忆" }, { status: 501 });
-  }
-  const record = {
-    id: `umem_${accountId}_${parsed.data.key}`,
-    accountId,
-    key: parsed.data.key,
-    content: parsed.data.content,
-    updatedAt: new Date().toISOString(),
-  };
-  await repo.upsertUserMemory(record);
-  return NextResponse.json({ ok: true, memory: record });
+  const { key, content } = parsed.data;
+  if (key.startsWith("device:")) return NextResponse.json({ error: "不记录设备档案" }, { status: 400 });
+  const current = legacyMemoryRecords(await loadCueWorkspace(repo, accountId), accountId).find(m => m.key === key);
+  const result = current
+    ? await editWorkspaceFromUser(repo, accountId, { path: current.path, op: "patch", oldString: current.content, newString: content, readToken: current.readToken })
+    : await mergeWorkspaceNotes(repo, accountId, [{ key, content }]);
+  if (!result.ok) return NextResponse.json({ error: result.reason }, { status: 409 });
+  const memory = legacyMemoryRecords(await loadCueWorkspace(repo, accountId), accountId).find(m => m.content === content);
+  return NextResponse.json({ ok: true, memory });
 }
 
 export async function DELETE(request: NextRequest) {
@@ -79,13 +72,7 @@ export async function DELETE(request: NextRequest) {
   const repo = getWorkflowRepository();
   const resetAll = request.nextUrl.searchParams.get("all") === "true";
   if (resetAll) {
-    if (!repo.listUserMemories || !repo.deleteUserMemory) {
-      return NextResponse.json({ error: "当前存储不支持重置偏好记忆" }, { status: 501 });
-    }
-    const all = await repo.listUserMemories(accountId);
-    for (const mem of all) {
-      await repo.deleteUserMemory(accountId, mem.key);
-    }
+    await clearWorkspaceMemories(repo, accountId);
     return NextResponse.json({ ok: true, clearedAll: true });
   }
 
@@ -93,9 +80,8 @@ export async function DELETE(request: NextRequest) {
   if (!key) {
     return NextResponse.json({ error: "缺少要删除的偏好标识" }, { status: 400 });
   }
-  if (!repo.deleteUserMemory) {
-    return NextResponse.json({ error: "当前存储不支持删除偏好记忆" }, { status: 501 });
-  }
-  await repo.deleteUserMemory(accountId, key);
-  return NextResponse.json({ ok: true });
+  const current = legacyMemoryRecords(await loadCueWorkspace(repo, accountId), accountId).find(m => m.key === key);
+  if (!current) return NextResponse.json({ error: "记忆已变化" }, { status: 404 });
+  const result = await editWorkspaceFromUser(repo, accountId, { path: current.path, op: "patch", readToken: current.readToken, oldString: `- ${current.content}`, newString: "" });
+  return NextResponse.json(result, { status: result.ok ? 200 : 409 });
 }

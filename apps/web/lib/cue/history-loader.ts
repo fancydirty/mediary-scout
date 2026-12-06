@@ -21,8 +21,9 @@ import {
   notificationWindowSince,
   resolveAgentModelConfig,
 } from "../workflow-runtime";
-import { loadCueBrainDocs, type CueBrainDocRecord } from "./brain-files";
-import { loadCueSkills } from "./cue-skills";
+import { legacyBrainDocs, type CueBrainDocRecord } from "./brain-files";
+import { loadCueWorkspace, legacyMemoryRecords, type CueWorkspaceFileRecord } from "./cue-workspace";
+import { CUE_SKILL_SLUGS } from "./shared";
 import type { CueSkillRecord, CueUIMessage } from "./cue-tools";
 import {
   buildInclusiveBeforeCursor,
@@ -75,6 +76,7 @@ export interface CueHistoryPayload {
   hasMore: boolean;
   nextBeforeCursor: { createdAt: string; id: string } | null;
   recaps: CueRecapItem[];
+  workspaceFiles: CueWorkspaceFileRecord[];
   memories: UserMemoryRecord[];
   brainDocs: CueBrainDocRecord[];
   skills: CueSkillRecord[];
@@ -199,6 +201,7 @@ export async function loadCueHistoryData(options?: {
       hasMore,
       nextBeforeCursor,
       recaps: [],
+      workspaceFiles: [],
       memories: [],
       brainDocs: [],
       skills: [],
@@ -278,7 +281,7 @@ export async function loadCueHistoryData(options?: {
 
   const scope = authed ? await getActiveWorkspaceScope(options?.storageId) : { accountId, connectedStorageId: null };
 
-  const [notifications, memories, brainDocs, skills, storages, activeRuns, thread] = await Promise.all([
+  const [notifications, workspaceFiles, storages, activeRuns, thread] = await Promise.all([
     authed
       ? repo.listNotifications({
           limit: 16,
@@ -286,9 +289,7 @@ export async function loadCueHistoryData(options?: {
           since: notificationWindowSince(),
         })
       : Promise.resolve([]),
-    authed && repo.listUserMemories ? repo.listUserMemories(accountId) : Promise.resolve([]),
-    loadCueBrainDocs(repo, accountId),
-    loadCueSkills(repo, accountId),
+    loadCueWorkspace(repo, accountId),
     authed ? repo.listConnectedStorages(accountId) : Promise.resolve([]),
     authed ? repo.listActiveWorkflowRuns(scope) : Promise.resolve([]),
     authed && repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
@@ -407,9 +408,10 @@ export async function loadCueHistoryData(options?: {
     hasMore,
     nextBeforeCursor,
     recaps,
-    memories,
-    brainDocs,
-    skills,
+    workspaceFiles,
+    memories: legacyMemoryRecords(workspaceFiles, accountId),
+    brainDocs: legacyBrainDocs(workspaceFiles),
+    skills: CUE_SKILL_SLUGS.map(slug => ({ ...workspaceFiles.find(f => f.path === `skills/${slug}.md`)!, slug })),
     drives,
     activeQueueCount: activeRuns.length,
     attentionItems,

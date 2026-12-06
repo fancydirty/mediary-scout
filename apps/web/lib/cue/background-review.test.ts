@@ -71,7 +71,7 @@ describe("background-review (Warm Prefix-Cache Fork + Live Turn Preemption)", ()
     ).toBe(true);
   });
 
-  it("reuses exact systemPrompt + modelMessages prefix, exposes ONLY the 5-tool whitelist (user/tools brain only), and updates skills via view->manage", async () => {
+  it("reuses exact systemPrompt + modelMessages prefix, exposes only workspace view/manage, forbids persona writes, and patches skills", async () => {
     const repo = new InMemoryWorkflowRepository();
     const exactSystemPrompt = "STATIC_PERSONA_PREFIX\n【手艺书 · 可自我修订】\n...";
     const exactModelMessages: ModelMessage[] = [
@@ -96,21 +96,15 @@ describe("background-review (Warm Prefix-Cache Fork + Live Turn Preemption)", ()
         const tools = opts.tools as Record<string, { execute: (args: unknown, ctx: unknown) => Promise<unknown>; inputSchema?: { safeParse?: (v: unknown) => { success: boolean } } }>;
         capturedToolNames = Object.keys(tools).sort();
 
-        // Verify updateBrainDoc schema strictly rejects `soul` and `proactive`
-        const docSchema = tools.updateBrainDoc!.inputSchema!;
-        expect(docSchema.safeParse!({ doc: "soul", content: "hacked soul content" }).success).toBe(false);
-        expect(docSchema.safeParse!({ doc: "proactive", content: "hacked proactive" }).success).toBe(false);
-        expect(docSchema.safeParse!({ doc: "user", content: "# 我的观影画像\n- 独自深夜看片" }).success).toBe(true);
-        expect(docSchema.safeParse!({ doc: "tools", content: "# 设备备忘\n- 客厅 Apple TV Infuse" }).success).toBe(true);
-
-        // Execute viewCueSkill -> manageCueSkill to refine taste-curation craft
-        const viewed = (await tools.viewCueSkill!.execute(
-          { slug: "taste-curation" },
+        const denied = await tools.manageCueFile!.execute({ path: "SOUL.md", op: "write", content: "看似普通的人设更新" }, {});
+        expect(denied).toMatchObject({ ok: false, reason: "forbidden_doc" });
+        const viewed = (await tools.viewCueFile!.execute(
+          { path: "skills/taste-curation.md" },
           { toolCallId: "tc_1", messages: [] },
         )) as { readToken: string };
-        const managed = (await tools.manageCueSkill!.execute(
+        const managed = (await tools.manageCueFile!.execute(
           {
-            slug: "taste-curation",
+            path: "skills/taste-curation.md",
             op: "patch",
             readToken: viewed.readToken,
             oldString: "**严守零剧透红线**：绝不提前点破关键反转",
@@ -135,14 +129,8 @@ describe("background-review (Warm Prefix-Cache Fork + Live Turn Preemption)", ()
       content: _COMBINED_REVIEW_PROMPT,
     });
 
-    // Strict 5-tool whitelist
-    expect(capturedToolNames).toEqual([
-      "deleteUserMemory",
-      "manageCueSkill",
-      "saveUserMemory",
-      "updateBrainDoc",
-      "viewCueSkill",
-    ]);
+    // A review cannot reach acquisition, queue, or persona tools.
+    expect(capturedToolNames).toEqual(["manageCueFile", "viewCueFile"]);
 
     const updatedSkills = await loadCueSkills(repo, "acct_review");
     expect(updatedSkills[0]?.content).toContain("连『有反转』也不暗示");

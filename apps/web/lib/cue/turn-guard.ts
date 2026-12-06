@@ -29,7 +29,7 @@ export function parseCueMediaList(value: unknown): VerifiedCueMedia[] {
 }
 
 type ReadTool = "queryLibrary" | "searchTmdb" | "searchPastConversations" | "webSearchMedia" |
-  "readWebPage" | "inspectDrivesAndQueue" | "viewCueSkill";
+  "readWebPage" | "inspectDrivesAndQueue"; // Workspace views are live reads, never memoize a stale token.
 
 export function cueMediaFromReadResult(name: string, output: unknown): VerifiedCueMedia[] {
   if (!output || typeof output !== "object") return [];
@@ -60,8 +60,6 @@ function readKey(name: ReadTool, input: Record<string, unknown>): string {
       return JSON.stringify([name, text(input.keyword), input.mediaType ?? "all", input.onlyUnwatched ?? false, input.limit ?? 10]);
     case "inspectDrivesAndQueue":
       return name;
-    case "viewCueSkill":
-      return JSON.stringify([name, input.slug]);
     case "readWebPage": {
       const rawUrl = String(input.url).trim();
       try {
@@ -112,6 +110,7 @@ export function createCueTurnGuard(options?: {
   const approvalMedia = new Map<string, VerifiedCueMedia>();
   let tracked: Promise<Map<string, VerifiedCueMedia>> | undefined;
   let duplicateCalls = 0;
+  let tainted = false;
   function rememberMedia(items: readonly VerifiedCueMedia[], fresh = false) {
     for (const item of items) {
       const key = cueMediaKey(item);
@@ -130,6 +129,8 @@ export function createCueTurnGuard(options?: {
   rememberMedia(options?.verifiedMedia ?? []);
   return {
     rememberMedia,
+    get tainted() { return tainted; },
+    taint() { tainted = true; },
     getFreshMedia: () => [...freshMedia.values()],
     rememberApprovalMedia: (media: VerifiedCueMedia) => approvalMedia.set(cueMediaKey(media), media),
     getApprovalMedia: () => [...approvalMedia.values()],

@@ -1,3 +1,4 @@
+import { loadCueWorkspace, legacyMemoryRecords } from "../../../../lib/cue/cue-workspace";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { isDemoMode } from "../../../../lib/demo-mode";
@@ -5,7 +6,7 @@ import {
   MAX_CUE_BRAIN_DOC_CHARS,
   CueBrainDocIdSchema,
   isCueBrainDocId,
-  loadCueBrainDocs,
+  legacyBrainDocs,
   resetCueBrainDoc,
   saveCueBrainDoc,
 } from "../../../../lib/cue/brain-files";
@@ -29,12 +30,9 @@ export async function GET() {
   if (!isDemoMode() && (!accountId || accountId === "acct_unauthenticated")) {
     return NextResponse.json({ error: "请先登录" }, { status: 401 });
   }
-  const [docs, memories] = await Promise.all([
-    loadCueBrainDocs(repo, accountId),
-    accountId && accountId !== "acct_unauthenticated" && repo.listUserMemories
-      ? repo.listUserMemories(accountId)
-      : Promise.resolve([]),
-  ]);
+  const files = await loadCueWorkspace(repo, accountId);
+  const docs = legacyBrainDocs(files);
+  const memories = legacyMemoryRecords(files, accountId);
   return NextResponse.json({ docs, memories }, { headers: { "Cache-Control": "no-store" } });
 }
 
@@ -56,7 +54,7 @@ export async function PUT(request: NextRequest) {
   }
   const raw = await request.json().catch(() => null);
   const parsed = SaveBrainDocSchema.safeParse(raw);
-  if (!parsed.success) {
+  if (!parsed.success || parsed.data.docId === "tools") {
     return NextResponse.json({ error: "档案内容无效（最多 4000 字）" }, { status: 400 });
   }
   const repo = getWorkflowRepository();
@@ -77,7 +75,7 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: "请先登录" }, { status: 401 });
   }
   const docId = (request.nextUrl.searchParams.get("doc") ?? "").trim();
-  if (!isCueBrainDocId(docId)) {
+  if (!isCueBrainDocId(docId) || docId === "tools") {
     return NextResponse.json({ error: "缺少有效的档案标识" }, { status: 400 });
   }
   const repo = getWorkflowRepository();

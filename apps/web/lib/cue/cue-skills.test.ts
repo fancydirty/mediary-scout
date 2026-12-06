@@ -3,6 +3,7 @@ import { InMemoryWorkflowRepository } from "@media-track/workflow";
 
 vi.mock("server-only", () => ({}));
 
+import { viewCueFile } from "./cue-workspace";
 import {
   CUE_SKILL_SLUGS,
   CUE_SKILL_SPECS,
@@ -73,6 +74,8 @@ describe("cue-skills (Living Umbrella Skills)", () => {
     expect(patched.readToken).not.toBe(viewed.readToken);
     expect(patched.skill.content).toContain("连『最后有反转』这类暗示也一律不说");
     expect(patched.skill.updatedAt).toBe("2026-12-02T12:00:00.000Z");
+    expect(await viewCueFile(repo, "acct_1", "skills/taste-curation.md")).toMatchObject({ content: patched.skill.content, readToken: patched.readToken });
+    expect(await repo.getAccountSetting("acct_1", "cue:skill:taste-curation")).toBeNull();
 
     // Reusing the old readToken now fails with stale_token!
     const replayOldToken = await manageCueSkill(repo, "acct_1", {

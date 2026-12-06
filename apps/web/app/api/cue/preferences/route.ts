@@ -2,10 +2,10 @@ import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import {
   SELECTION_PREFERENCE_MAX_LENGTH,
-  cleanSelectionPreferenceForPrompt,
   normalizeSelectionPreference,
   resolveRuntimeSelectionPreference,
 } from "@media-track/workflow";
+import { updateWorkspacePreferences } from "../../../../lib/cue/cue-workspace";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
@@ -148,22 +148,8 @@ export async function PUT(request: NextRequest) {
     }
   }
 
-  const repository = getWorkflowRepository();
-  if (preferredLanguage !== undefined) {
-    await repository.setAccountSetting(accountId, PREFERRED_LANGUAGE_SETTING_KEY, preferredLanguage);
-  }
-  if (qualityWatchMode !== undefined) {
-    const mappedQuality =
-      qualityWatchMode === "4k" ? "high" : qualityWatchMode === "1080p" ? "medium" : "";
-    await repository.setAccountSetting(accountId, QUALITY_PREFERENCE_SETTING_KEY, mappedQuality);
-    if (selectionPreference === undefined) {
-      await repository.setAccountSetting(accountId, SELECTION_PREFERENCE_SETTING_KEY, "");
-    }
-  }
-  if (selectionPreference !== undefined) {
-    const cleaned = cleanSelectionPreferenceForPrompt(selectionPreference);
-    await repository.setAccountSetting(accountId, SELECTION_PREFERENCE_SETTING_KEY, cleaned);
-  }
+  const result = await updateWorkspacePreferences(getWorkflowRepository(), accountId, { preferredLanguage, selectionPreference, qualityWatchMode });
+  if (!result.ok) return NextResponse.json({ error: result.reason }, { status: 400, headers: NO_STORE });
 
   const payload = await readPreferencesPayload(accountId);
   return NextResponse.json({ ok: true, ...payload }, { headers: NO_STORE });

@@ -23,6 +23,8 @@ export function summarizeCueToolResult(name: string, output: unknown): string | 
     const active = typeof out.activeQueueCount === "number" ? out.activeQueueCount : 0;
     return `${out.drives.length} 个网盘 · ${active} 个进行中任务`;
   }
+  if (name === "viewCueFile") return out.ok === true ? "已查阅手艺与记忆" : "未找到影伴档案";
+  if (name === "manageCueFile") return out.ok === true && typeof out.changeSummary === "string" ? out.changeSummary : "档案未修改";
   if (name === "viewCueSkill") return "已核对手艺书";
   if (out.status === CUE_UNVERIFIED_MEDIA) return "未找到已核实的影片，未发起确认";
   return null;

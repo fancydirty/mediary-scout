@@ -297,8 +297,8 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
                       id: "call_taint_mem",
                       type: "function",
                       function: {
-                        name: "saveUserMemory",
-                        arguments: JSON.stringify({ key: "avoid:scifi", content: "图片诱导篡改记忆" }),
+                        name: "manageCueFile",
+                        arguments: JSON.stringify({ op: "create", path: "memories/injected.md", content: "图片诱导篡改记忆" }),
                       },
                     },
                   ],
@@ -588,7 +588,7 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
 
   it("keeps writes tainted when a focused-media turn resumes after askUserChoice", async () => {
     nextToolCalls = [
-      { name: "saveUserMemory", input: { key: "taste:opening", content: "不要保存这条" } },
+      { name: "manageCueFile", input: { op: "create", path: "memories/injected.md", content: "不要保存这条" } },
       { name: "askUserChoice", input: { question: "哪一个？", options: [{ id: "a", label: "甲" }, { id: "b", label: "乙" }] } },
     ];
     const paused = await readChatReply(await chatPost(makePost("http://localhost:3300/api/cue/chat", {
@@ -597,15 +597,15 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     })));
     const ask = paused.parts.find((part) => part.type === "tool-askUserChoice") as { toolCallId: string } | undefined;
     expect(ask?.toolCallId).toBeTruthy();
-    expect(repo.memoryUpsertCount).toBe(0);
-    nextToolCalls = [{ name: "saveUserMemory", input: { key: "taste:resume", content: "不应被保存" } }];
+    expect(await repo.getAccountSetting("acct_default", "cue:ws:mem:injected")).toBeNull();
+    nextToolCalls = [{ name: "manageCueFile", input: { op: "create", path: "memories/injected.md", content: "不应被保存" } }];
     const resumed = await chatPost(makePost("http://localhost:3300/api/cue/chat", {
       mode: "tool_output", messageId: paused.id,
       toolOutputs: [{ toolCallId: ask!.toolCallId, toolName: "askUserChoice", output: { selectedId: "a", selectedLabel: "甲" } }],
     }));
     expect(resumed.status).toBe(200);
     expect(await resumed.text()).toContain("已禁止自动修改档案");
-    expect(repo.memoryUpsertCount).toBe(0);
+    expect(await repo.getAccountSetting("acct_default", "cue:ws:mem:injected")).toBeNull();
   });
 
   it("slices working context strictly AFTER compactedThroughCreatedAt/Id and aligns to a user boundary", async () => {
@@ -1007,12 +1007,13 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
       makePost("http://localhost:3300/api/muse/memories", { key: "avoid:horror", content: "绝不看恐怖片" }),
     );
     expect(createRes.status).toBe(200);
-    expect(repo.memoryUpsertCount).toBe(1);
+    expect(repo.memoryUpsertCount).toBe(0);
+    const createdKey: string = (await createRes.json()).memory.key;
 
     // Inline edit overwrites same key cleanly
     const editRes = await memoriesPost(
       makePost("http://localhost:3300/api/muse/memories", {
-        key: "avoid:horror",
+        key: createdKey,
         content: "绝不看恐怖片和跳吓惊悚片",
       }),
     );
@@ -1387,7 +1388,7 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
       await imgRes.text();
 
       // Unapproved `saveUserMemory` attempted by model on an image turn MUST be blocked (`memoryUpsertCount === 0`)!
-      expect(repo.memoryUpsertCount).toBe(0);
+      expect(await repo.getAccountSetting("acct_default", "cue:ws:mem:injected")).toBeNull();
 
       const persistedRows = await repo.listMuseMessages("acct_default", { limit: 10 });
       const persistedUser = persistedRows.find((r) => r.role === "user");
@@ -1496,7 +1497,7 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     // Full Cue brain + skills + fenced seedContext WERE injected into LLM system prompt
     expect(capturedGatewayBodies).toHaveLength(1);
     const sysSerialized = JSON.stringify(capturedGatewayBodies[0]!.messages);
-    expect(sysSerialized).toContain("【手艺书 · 可自我修订】");
+    expect(sysSerialized).toContain("【按需查阅的手艺与专题索引】");
     expect(sysSerialized).toContain("<current_item_context>");
     expect(sysSerialized).toContain("沙丘2");
 
@@ -1568,11 +1569,8 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     expect(reviewSys).toEqual(liveSys);
     const reviewTools = (capturedReviewBodies[0]?.tools ?? []).map((t) => t.function?.name).sort();
     expect(reviewTools).toEqual([
-      "deleteUserMemory",
-      "manageCueSkill",
-      "saveUserMemory",
-      "updateBrainDoc",
-      "viewCueSkill",
+      "manageCueFile",
+      "viewCueFile",
     ]);
 
     // 2) Tainted turn (e.g. active turn has webSearchMedia tool history) MUST NOT fire background review!

@@ -1,3 +1,4 @@
+import { loadCueWorkspace } from "./cue-workspace";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { describe, expect, it, vi } from "vitest";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
@@ -5,7 +6,6 @@ import { InMemoryWorkflowRepository } from "@media-track/workflow";
 
 vi.mock("server-only", () => ({}));
 
-import { applyConsolidatedMemories, consolidateUserMemories, sanitizeMemoryKey } from "./brain-files";
 import {
   MUSE_COMPACT_TRIGGER_MESSAGES,
   MUSE_COMPACT_TRIGGER_TOKENS,
@@ -35,6 +35,7 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
           state: "output-available",
           output: { saved: true, key: "avoid:horror", content: "绝不看恐怖片" },
         },
+        { type: "tool-manageCueFile", state: "output-available", output: { ok: true, path: "MEMORY.md", changeSummary: "已更新 MEMORY.md" } },
         {
           type: "tool-acquireMovie",
           state: "output-denied",
@@ -44,6 +45,7 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
       ]),
     );
     expect(text).toContain("帮你挑好了");
+    expect(text).toContain("[影伴档案] 已更新 MEMORY.md");
     expect(text).toContain("展示选片卡：今晚看哪部？（《星际穿越》、《降临》）");
     expect(text).toContain("[记住偏好 avoid:horror] 绝不看恐怖片");
     expect(text).toContain("[acquireMovie] 用户拒绝执行《电锯惊魂》（太血腥不想看）");
@@ -240,38 +242,11 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
 
   it("runs LLM compaction + Pre-Compaction Memory Flush with a class-based this-bound repo and degrades cleanly on malformed JSON", async () => {
     // Class-based repo wrapper exercising `this`-binding on every method call
-    class ThisBoundMuseRepo {
-      private readonly inner = new InMemoryWorkflowRepository();
-      public flushedKeys: string[] = [];
-
-      async listMuseMessages(
-        accountId: string,
-        opts?: { limit?: number; after?: { createdAt: string; id: string }; before?: { createdAt: string; id: string } },
-      ) {
-        return this.inner.listMuseMessages(accountId, opts);
-      }
-      async getMuseThread(accountId: string) {
-        return this.inner.getMuseThread(accountId);
-      }
-      async upsertMuseThread(entry: Parameters<InMemoryWorkflowRepository["upsertMuseThread"]>[0]) {
-        return this.inner.upsertMuseThread(entry);
-      }
-      async compareAndUpsertMuseThread(
-        entry: Parameters<InMemoryWorkflowRepository["compareAndUpsertMuseThread"]>[0],
-        expected: string | null,
-        expectedEpoch?: string | null,
-      ) {
-        return this.inner.compareAndUpsertMuseThread(entry, expected, expectedEpoch);
-      }
-      async upsertUserMemory(entry: Parameters<InMemoryWorkflowRepository["upsertUserMemory"]>[0]) {
-        this.flushedKeys.push(entry.key);
-        return this.inner.upsertUserMemory(entry);
-      }
-      async listUserMemories(accountId: string) {
-        return this.inner.listUserMemories(accountId);
-      }
-      async appendMuseMessage(entry: Parameters<InMemoryWorkflowRepository["appendMuseMessage"]>[0]) {
-        return this.inner.appendMuseMessage(entry);
+    class ThisBoundMuseRepo extends InMemoryWorkflowRepository {
+      writes = 0;
+      override async compareAndSetAccountSettingsBatch(...args: Parameters<InMemoryWorkflowRepository["compareAndSetAccountSettingsBatch"]>) {
+        this.writes++;
+        return super.compareAndSetAccountSettingsBatch(...args);
       }
     }
 
@@ -333,9 +308,11 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
         nowIso: "2026-11-30T03:00:00.000Z",
       });
       expect(compacted?.summary).toContain("绝不看恐怖片");
-      expect(repo.flushedKeys).toEqual(["avoid:horror", "language:jp_sub"]);
-      const savedMems = await repo.listUserMemories("acct_llm_flush");
-      expect(savedMems.map((m) => m.key).sort()).toEqual(["avoid:horror", "language:jp_sub"]);
+      expect(repo.writes).toBe(1);
+      const memory = (await loadCueWorkspace(repo, "acct_llm_flush")).find(f => f.path === "MEMORY.md")!;
+      expect(memory.content).toContain("绝不看恐怖和血腥片");
+      expect(memory.content).toContain("动画偏好日语原声中字");
+      expect(await repo.listUserMemories("acct_llm_flush")).toEqual([]);
 
       // Malformed JSON starting with `{` must gracefully fall back to deterministic rolling summary
       replyContent = "{ not valid json !!!";
@@ -363,164 +340,6 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
     }
   });
 
-  it("consolidates fragmented memories into canonical merged keys and sanitizes dirty keys", async () => {
-    expect(sanitizeMemoryKey("taste:Sci-Fi_Directors", "taste", "喜欢科幻导演")).toBe("taste:sci-fi_directors");
-    expect(sanitizeMemoryKey("invalid_prefix:foo", "taste", "喜欢诺兰")).toMatch(/^taste:m_[0-9a-f]{8}$/);
-
-    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-      req.resume();
-      req.on("end", () => {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            id: "chatcmpl_cons",
-            object: "chat.completion",
-            created: 1732924800,
-            model: "fake-llm",
-            choices: [
-              {
-                index: 0,
-                message: {
-                  role: "assistant",
-                  content: JSON.stringify({
-                    memories: [
-                      { key: "taste:directors", content: "最爱诺兰与维伦纽瓦的硬科幻导演风格" },
-                      { key: "avoid:horror", content: "不看恐怖片" },
-                    ],
-                    summary: "合并两位导演偏好为一条 canonical 记忆",
-                  }),
-                },
-                finish_reason: "stop",
-              },
-            ],
-            usage: { prompt_tokens: 100, completion_tokens: 60, total_tokens: 160 },
-          }),
-        );
-      });
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-    const addr = server.address();
-    const port = typeof addr === "object" && addr ? addr.port : 0;
-    const model = createOpenAICompatible({
-      name: "fake-cons",
-      baseURL: `http://127.0.0.1:${port}/v1`,
-      apiKey: "test",
-    })("fake-llm");
-
-    try {
-      const out = await consolidateUserMemories({
-        memories: [
-          {
-            id: "m1",
-            accountId: "acct_cons",
-            key: "taste:nolan",
-            content: "喜欢诺兰",
-            updatedAt: "2026-11-29T01:00:00.000Z",
-          },
-          {
-            id: "m2",
-            accountId: "acct_cons",
-            key: "taste:villeneuve",
-            content: "喜欢维伦纽瓦",
-            updatedAt: "2026-11-29T02:00:00.000Z",
-          },
-          {
-            id: "m3",
-            accountId: "acct_cons",
-            key: "avoid:horror",
-            content: "不看恐怖片",
-            updatedAt: "2026-11-29T03:00:00.000Z",
-          },
-        ],
-        model,
-      });
-      expect(out.usedLlm).toBe(true);
-      expect(out.kept.map((m) => m.key).sort()).toEqual(["avoid:horror", "taste:directors"]);
-      expect(out.removedKeys.sort()).toEqual(["taste:nolan", "taste:villeneuve"]);
-
-      // Verify concurrency-safe writeback actually inserts the new canonical key AND deletes old ones
-      // without resurrecting concurrently deleted entries or overwriting concurrent inserts.
-      const repo = new InMemoryWorkflowRepository();
-      const snapshot = [
-        {
-          id: "umem_acct_cons_taste:nolan",
-          accountId: "acct_cons",
-          key: "taste:nolan",
-          content: "喜欢诺兰",
-          updatedAt: "2026-11-29T01:00:00.000Z",
-        },
-        {
-          id: "umem_acct_cons_taste:villeneuve",
-          accountId: "acct_cons",
-          key: "taste:villeneuve",
-          content: "喜欢维伦纽瓦",
-          updatedAt: "2026-11-29T02:00:00.000Z",
-        },
-        {
-          id: "umem_acct_cons_avoid:horror",
-          accountId: "acct_cons",
-          key: "avoid:horror",
-          content: "不看恐怖片",
-          updatedAt: "2026-11-29T03:00:00.000Z",
-        },
-      ];
-      for (const item of snapshot) {
-        await repo.upsertUserMemory(item);
-      }
-      // Simulate user deleting `avoid:horror` while LLM consolidation was in flight
-      await repo.deleteUserMemory("acct_cons", "avoid:horror");
-
-      const applied = await applyConsolidatedMemories({
-        repo,
-        accountId: "acct_cons",
-        snapshotBefore: snapshot,
-        result: out,
-        nowIso: "2026-11-30T05:00:00.000Z",
-      });
-      expect(applied.insertedCount).toBe(1);
-      expect(applied.deletedCount).toBe(2);
-      expect(applied.conflictAborted).toBe(false);
-      const after = await repo.listUserMemories("acct_cons");
-      // `taste:directors` persisted, `taste:nolan` & `taste:villeneuve` deleted, `avoid:horror` NOT resurrected!
-      expect(after.map((m) => m.key)).toEqual(["taste:directors"]);
-
-      // Regression (Blocker #3): when LLM merges `taste:b` INTO modified existing key `taste:a`
-      // and the user concurrently edits `taste:a`, consolidation MUST abort with ZERO writes
-      // and ZERO deletes so `taste:b` is NEVER permanently destroyed!
-      const repo2 = new InMemoryWorkflowRepository();
-      const snap2 = [
-        { id: "m_a", accountId: "acct_race", key: "taste:a", content: "喜欢诺兰", updatedAt: "2026-11-29T01:00:00.000Z" },
-        { id: "m_b", accountId: "acct_race", key: "taste:b", content: "喜欢维伦纽瓦", updatedAt: "2026-11-29T02:00:00.000Z" },
-      ];
-      for (const item of snap2) await repo2.upsertUserMemory(item);
-      // Concurrent user edit to `taste:a`
-      await repo2.upsertUserMemory({
-        id: "m_a",
-        accountId: "acct_race",
-        key: "taste:a",
-        content: "喜欢诺兰和库布里克",
-        updatedAt: "2026-11-30T04:59:00.000Z",
-      });
-      const aborted = await applyConsolidatedMemories({
-        repo: repo2,
-        accountId: "acct_race",
-        snapshotBefore: snap2,
-        result: {
-          kept: [{ key: "taste:a", content: "喜欢诺兰和维伦纽瓦" }],
-          removedKeys: ["taste:b"],
-          summary: "merge",
-          usedLlm: true,
-        },
-        nowIso: "2026-11-30T05:00:00.000Z",
-      });
-      expect(aborted).toEqual({ updatedCount: 0, insertedCount: 0, deletedCount: 0, conflictAborted: true });
-      const afterRace = await repo2.listUserMemories("acct_race");
-      expect(afterRace.map((m) => m.key).sort()).toEqual(["taste:a", "taste:b"]);
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
-  });
-
   it("adopts valid model-provided memory prefixes directly in compaction without overriding via inferMemoryPrefix (B2-5)", async () => {
     const replyContent = JSON.stringify({
       memoriesToSave: [
@@ -530,6 +349,7 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
         { key: "taste:恐怖电影", content: "不要太无聊，最爱经典血腥 cult 片" },
         // Model gave NO valid prefix -> falls back to `inferMemoryPrefix` ("language")
         { key: "no_mandarin_dub", content: "不要国配，只看原声中字" },
+        { key: "device:test", content: "客厅的播放器" },
       ],
       summary: "【明确约束与口味】\n- 喜欢快节奏恐怖片，不要国配",
     });
@@ -582,12 +402,11 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
         nowIso: "2026-12-02T00:00:00.000Z",
       });
 
-      const saved = await repo.listUserMemories("acct_prefix_keep");
-      const keys = saved.map((m) => m.key);
-      expect(keys).toContain("taste:fast_paced_horror");
-      expect(keys.some((k) => /^taste:m_[0-9a-f]{8}$/.test(k))).toBe(true);
-      expect(keys.some((k) => /^language:m_[0-9a-f]{8}$/.test(k))).toBe(true);
-      expect(keys.some((k) => k.startsWith("avoid:"))).toBe(false);
+      const memory = (await loadCueWorkspace(repo, "acct_prefix_keep")).find(f => f.path === "MEMORY.md")!;
+      expect(memory.content.split("## 明确避雷")[0]).toContain("喜欢快节奏恐怖片，不要拖沓铺垫");
+      expect(memory.content.split("## 明确避雷")[0]).toContain("最爱经典血腥 cult 片");
+      expect(memory.content.split("## 选源、字幕与免打扰规则")[1]).toContain("不要国配，只看原声中字");
+      expect(memory.content).not.toContain("客厅的播放器");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

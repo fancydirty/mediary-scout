@@ -1,3 +1,4 @@
+import { editWorkspaceFromUser, loadCueWorkspace } from "./cue-workspace";
 import { describe, expect, it, vi } from "vitest";
 import { InMemoryWorkflowRepository, MUSE_THREAD_EPOCH_SETTING_KEY } from "@media-track/workflow";
 
@@ -312,7 +313,7 @@ describe("Cue unified slash command registry, parser & non-destructive segment r
       accountId,
       "muse:brain:user",
       JSON.stringify({
-        content: "# 我的观影画像\n- 平时在客厅用 Apple TV + Infuse 看片",
+        content: "# 我的观影画像\n- 平时喜欢作者电影",
         updatedAt: "2026-12-03T08:05:00.000Z",
       }),
     );
@@ -357,38 +358,45 @@ describe("Cue unified slash command registry, parser & non-destructive segment r
     }
 
     // /memory (grouped into 口味偏好 / 避雷边界 / 选源习惯 + USER.md excerpt)
+    await editWorkspaceFromUser(repo, accountId, { path: "skills/retrospective.md", op: "create", content: "按年代策展" });
+    await editWorkspaceFromUser(repo, accountId, { path: "memories/favorite-directors.md", op: "create", content: "诺兰的剪辑节奏" });
+    const workspaceFiles = await loadCueWorkspace(repo, accountId);
     const memAll = await executeCueSlashCommand({
+      workspaceFiles,
       parsed: parseCueSlashCommand("/memory")!,
       accountId,
       repo,
     });
     expect(memAll.kind).toBe("reply");
     if (memAll.kind === "reply") {
-      expect(memAll.text).toContain("口味偏好");
-      expect(memAll.text).toContain("避雷边界");
-      expect(memAll.text).toContain("选源习惯");
-      expect(memAll.text).toContain("USER.md 摘录");
-      expect(memAll.text).toContain("Apple TV");
+      expect(memAll.text).toContain("常驻口味");
+      expect(memAll.text).toContain("明确避雷");
+      expect(memAll.text).toContain("选源、字幕与免打扰规则");
+      expect(memAll.text).toContain("MEMORY.md");
+      expect(memAll.text).toContain("平时喜欢作者电影");
     }
 
     // /memory <query> filter
     const memFiltered = await executeCueSlashCommand({
+      workspaceFiles,
       parsed: parseCueSlashCommand("/memory 诺兰")!,
       accountId,
       repo,
     });
     if (memFiltered.kind === "reply") {
-      expect(memFiltered.text).toContain("诺兰");
+      expect(memFiltered.text).toContain("诺兰的剪辑节奏");
       expect(memFiltered.text).not.toContain("血腥恐怖片");
     }
 
     // /skills
     const skillsRes = await executeCueSlashCommand({
+      workspaceFiles,
       parsed: parseCueSlashCommand("/skills")!,
       accountId,
       repo,
     });
     if (skillsRes.kind === "reply") {
+      expect(skillsRes.text).toContain("retrospective");
       expect(skillsRes.text).toContain("taste-curation");
       expect(skillsRes.text).toContain("自定义 / 影伴沉淀");
       expect(skillsRes.text).toContain("source-and-subtitles");
@@ -420,6 +428,7 @@ describe("Cue unified slash command registry, parser & non-destructive segment r
 
     // /status
     const statusRes = await executeCueSlashCommand({
+      workspaceFiles,
       parsed: parseCueSlashCommand("/status")!,
       accountId,
       repo,
@@ -431,7 +440,7 @@ describe("Cue unified slash command registry, parser & non-destructive segment r
       expect(statusRes.text).toContain("夸克追番盘（凭证已失效）");
       expect(statusRes.text).toContain("当前话题 10 条消息");
       expect(statusRes.text).toContain("已浓缩 4 条更早对话");
-      expect(statusRes.text).toContain("已记住 3 条偏好与避雷");
+      expect(statusRes.text).toContain("2 份记忆档案");
     }
 
     // /retry when last message is assistant -> explains last turn already succeeded
