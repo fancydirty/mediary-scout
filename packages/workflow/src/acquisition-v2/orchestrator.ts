@@ -92,7 +92,7 @@ export interface RunAcquisitionV2Request {
   /** TMDB origin_country of the title — when it includes CN the movie prompt skips
    *  the 中文 subtitle floor (国产片 natively Chinese-spoken). */
   originCountries?: string[];
-  /** This title's per-media-type PanSou keyword recipe, injected into the prompt. */
+  /** This title's per-media-type search keyword recipe, injected into the prompt. */
   searchHints?: string;
   /** Rendered quality-preference guidance (召回后选片优先级), injected into the prompt. */
   qualityGuidance?: string;
@@ -412,7 +412,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   const sandbox = new TaskSandbox({
     provider,
     storage,
-    // The agent names aliases, never urls. Two PanSou titles of one share only
+    // The agent names aliases, never urls. Two titles of one share only
     // meet here, via the registry the provider recorded them under.
     linkOf: (id) => resourceLinkKey(String(registry.get(id)?.providerPayload?.["url"] ?? "")),
     // Movie-only 中文字幕软兜底: 8+2 budget + last-resort raw landing (the prompt's

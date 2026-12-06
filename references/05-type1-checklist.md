@@ -25,15 +25,15 @@ If any item above is violated, stop and report failure instead of continuing.
   └── ⚠️ STOP - Output `total_episodes=<n>` (from `number_of_episodes`)
   └── ⚠️ STOP - Confirm in_production=False, all episodes aired
 
-□ Step 3: Pansou Search
-  └── pansou.search("名称")
+□ Step 3: Resource Connector Search
+  └── search_source.search("名称")
   └── ⚠️ STOP - Output `count_115=<n>, count_magnet=<n>` from search result
 
 □ Step 4: Extract Links
-  └── links = pansou.extract_all_links(result["115"], "115")
+  └── links = LinkCollection(result["115"])
   └── all_links = []
   └── links.each(lambda i, link: all_links.append(link))
-  └── snapshot = pansou.extract_link_snapshot(result["115"], "115")
+  └── snapshot = LinkSnapshot(result["115"])
   └── ⚠️ STOP - Output `covered_missing=[...]` and `uncovered_missing=[...]` using title-index evidence
   └── plan = snapshot.create_transfer_plan(chosen_indices, keyword="名称")
   └── ⚠️ STOP - Output `chosen_indices=[...]` and `plan.snapshot_id=<id>` (plan must come from SAME `snapshot`; no re-extract)
@@ -63,7 +63,7 @@ If any item above is violated, stop and report failure instead of continuing.
   └── Execute only the `TransferPlan` created in Step 4
   └── `pan115.execute_transfer_plan(plan=plan, save_dir_id=...)`
   └── Do NOT re-run extract/list before transfer
-  └── Same-keyword `pansou.search()` is runtime-blocked while this plan is active in the current Python session
+  └── Do not repeat the search while this plan is active; the plan is bound to the reviewed snapshot
   └── Record success/msg for each
   └── ⚠️ STOP - Output `transfer_ok_count=<n>` and per-link `success/msg`
 

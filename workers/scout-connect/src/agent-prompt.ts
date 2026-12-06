@@ -62,7 +62,6 @@ http://<局域网IP>:<端口>/login,端口默认 3000);设置后远程访问必�
    已实测可用(2026-08-01,大陆直连):docker.1ms.run · dockerproxy.net ·
    docker.m.daocloud.io · hub.rat.dev。**公共镜像站会轮流失效,一个不通就换
    下一个**,逐个试到 \`docker pull -q <站>/cloudflare/cloudflared:latest\` 成功。
-   注意 pansou 走 ghcr.io,不受这个变量影响(墙内通常可直连)。
    若该实例的 docker-compose.yml 还没有 DOCKER_MIRROR 支持(老版本,image 是
    硬编码的),提示用户 \`git pull\` 更新部署文件后重试。
 

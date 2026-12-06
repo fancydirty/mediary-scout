@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // §6a interrogation: ask the SHIPPING TV/anime task-agent prompt how it would
 // handle the Lycoris-Recoil edge cases — real Mimo endpoint, NO tools, NO side
-// effects, no 115, no PanSou. This verifies "聪明" before spending real money on
+// effects, no 115, no connector. This verifies "聪明" before spending real money on
 // transfers. Run `npm run build:workflow` first so packages/workflow/dist exists.
 //
 // Usage:
@@ -54,7 +54,7 @@ function loadDotEnv(envPath) {
 const args = parseArgs(process.argv.slice(2));
 if (args.help) {
   console.log("Usage: node scripts/interrogate-acquisition-agent.mjs [--scenario <text>] [--language <lang>]");
-  console.log("Read-only: asks the real model how it would reason. No 115/PanSou side effects.");
+  console.log("Read-only: asks the real model how it would reason. No 115/connector side effects.");
   process.exit(0);
 }
 

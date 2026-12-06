@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { CompositeResourceProvider } from "../src/composite-provider.js";
 import type { ResourceProvider } from "../src/ports.js";
 import type { ResourceSnapshot } from "../src/domain.js";
-import { PanSouProtocolError } from "../src/resource-source-health.js";
+import { SourceProtocolError } from "../src/resource-source-health.js";
 
 function stubProvider(over: Partial<ResourceSnapshot> = {}): ResourceProvider {
   return {
@@ -29,7 +29,7 @@ describe("CompositeResourceProvider source health", () => {
   it("is healthy when all members answered", async () => {
     const composite = new CompositeResourceProvider({
       providers: [
-        { name: "pansou", provider: stubProvider() },
+        { name: "connector", provider: stubProvider() },
         { name: "prowlarr", provider: stubProvider() },
       ],
     });
@@ -41,7 +41,7 @@ describe("CompositeResourceProvider source health", () => {
   it("is degraded and names the dead member when one throws", async () => {
     const composite = new CompositeResourceProvider({
       providers: [
-        { name: "pansou", provider: stubProvider() },
+        { name: "connector", provider: stubProvider() },
         { name: "prowlarr", provider: throwingProvider("boom", "ECONNREFUSED") },
       ],
     });
@@ -53,24 +53,24 @@ describe("CompositeResourceProvider source health", () => {
   it("is unreachable when every member is down", async () => {
     const composite = new CompositeResourceProvider({
       providers: [
-        { name: "pansou", provider: throwingProvider("boom", "ECONNREFUSED") },
+        { name: "connector", provider: throwingProvider("boom", "ECONNREFUSED") },
         { name: "prowlarr", provider: throwingProvider("boom", "ETIMEDOUT") },
       ],
     });
     const snapshot = await composite.search({ keyword: "k" });
     expect(snapshot.sourceHealth?.status).toBe("unreachable");
-    expect(snapshot.sourceHealth?.unhealthySources).toEqual(["pansou", "prowlarr"]);
+    expect(snapshot.sourceHealth?.unhealthySources).toEqual(["connector", "prowlarr"]);
   });
 
   it("reads a member's OWN unhealthy self-report even though it did not throw", async () => {
-    // PanSou reports unreachable via sourceHealth rather than by throwing (Task 2),
+    // The connector reports unreachable via sourceHealth rather than by throwing (Task 2),
     // so reading only the Promise status would miss it entirely.
     const composite = new CompositeResourceProvider({
       providers: [
         {
-          name: "pansou",
+          name: "connector",
           provider: stubProvider({
-            sourceHealth: { status: "unreachable", unhealthySources: ["pansou"] },
+            sourceHealth: { status: "unreachable", unhealthySources: ["connector"] },
           }),
         },
         { name: "prowlarr", provider: stubProvider() },
@@ -78,7 +78,7 @@ describe("CompositeResourceProvider source health", () => {
     });
     const snapshot = await composite.search({ keyword: "k" });
     expect(snapshot.sourceHealth?.status).toBe("degraded");
-    expect(snapshot.sourceHealth?.unhealthySources).toEqual(["pansou"]);
+    expect(snapshot.sourceHealth?.unhealthySources).toEqual(["connector"]);
   });
 
   it("never reports unreachable while candidates were actually returned", async () => {
@@ -99,14 +99,14 @@ describe("CompositeResourceProvider source health", () => {
             index: 0,
             title: "命中",
             type: "quark",
-            source: "pansou",
+            source: "connector",
             providerPayload: { url: "https://pan.quark.cn/s/abc" },
           },
         ],
       }),
     };
     const composite = new CompositeResourceProvider({
-      providers: [{ name: "pansou", provider: degradedWithCandidate }],
+      providers: [{ name: "connector", provider: degradedWithCandidate }],
     });
 
     const snapshot = await composite.search({ keyword: "k" });
@@ -121,9 +121,9 @@ describe("CompositeResourceProvider source health", () => {
     const composite = new CompositeResourceProvider({
       providers: [
         {
-          name: "pansou",
+          name: "connector",
           provider: stubProvider({
-            sourceHealth: { status: "protocol_error", unhealthySources: ["pansou"] },
+            sourceHealth: { status: "protocol_error", unhealthySources: ["connector"] },
           }),
         },
       ],
@@ -147,7 +147,7 @@ describe("CompositeResourceProvider source health", () => {
       }),
     };
     const composite = new CompositeResourceProvider({
-      providers: [{ name: "pansou", provider: degradedProvider }],
+      providers: [{ name: "connector", provider: degradedProvider }],
     });
 
     const snapshot = await composite.search({ keyword: "k" });
@@ -155,16 +155,16 @@ describe("CompositeResourceProvider source health", () => {
     expect(snapshot.sourceHealth?.status).toBe("degraded");
   });
 
-  it("preserves protocol_error when a member THROWS PanSouProtocolError", async () => {
+  it("preserves protocol_error when a member THROWS SourceProtocolError", async () => {
     // 硬编码 unreachable 会把「地址指向了别的服务」压成「源挂了」,用户拿到
     // 错误的处置建议(Copilot 评审的 suppressed 意见)。
     const throwingProtocol: ResourceProvider = {
       search: async () => {
-        throw new PanSouProtocolError("not a PanSou payload");
+        throw new SourceProtocolError("not a source payload");
       },
     };
     const composite = new CompositeResourceProvider({
-      providers: [{ name: "pansou", provider: throwingProtocol }],
+      providers: [{ name: "connector", provider: throwingProtocol }],
     });
 
     const snapshot = await composite.search({ keyword: "k" });
@@ -190,14 +190,14 @@ describe("CompositeResourceProvider source health", () => {
           index: 0,
           title: "命中",
           type: "quark",
-          source: "pansou",
+          source: "connector",
           providerPayload: { url: "https://pan.quark.cn/s/abc" },
         },
       ],
     });
     const composite = new CompositeResourceProvider({
       providers: [
-        { name: "pansou", provider: withCandidate },
+        { name: "connector", provider: withCandidate },
         { name: "prowlarr", provider: throwingProvider("boom", "ECONNREFUSED") },
       ],
     });

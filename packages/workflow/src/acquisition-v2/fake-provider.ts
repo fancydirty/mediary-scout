@@ -1,12 +1,12 @@
 /**
  * Deterministic resource provider for the Acquisition V2 rebuild (Phase 0). It
- * stands in for PanSou: a keyword search returns a snapshot of candidates whose
+ * stands in for a resource connector: a keyword search returns a snapshot of candidates whose
  * ids double as Storage115Simulator pack ids (so the loop can transfer them).
  *
  * It models the real provider's awkward edges: empty results are a miss (not an
  * error), some keywords genuinely error (evidence to recover from, not the end),
  * and snapshot ids are CONTENT-ADDRESSED — the same candidate set recurs with
- * the same id across different keywords (PanSou 踩坑2), so persistence must dedup
+ * the same id across different keywords (observed with a content-hashing source), so persistence must dedup
  * on the id rather than assume one snapshot per search.
  */
 
@@ -22,9 +22,9 @@ export interface SimResourceCandidate {
   drive?: string;
   /** Short agent-facing Chinese brand/channel label (e.g. "夸克", "115", "磁力"). */
   driveLabel?: string;
-  /** Known resource size in bytes when the upstream search source provides it (e.g. Haisou/Prowlarr). */
+  /** Known resource size in bytes when the upstream search source provides it (e.g. connectors/Prowlarr). */
   sizeBytes?: number;
-  /** PanSou post date (YYYY-MM-DD) when the provider actually has one. A share
+  /** Upstream post date (YYYY-MM-DD) when the provider actually has one. A share
    *  posted before the missing episode aired almost certainly does not contain it. */
   postedAt?: string;
   /** This work's own transfers of the same link over the last 30 days. */
@@ -48,7 +48,7 @@ export interface ResourceSnapshotV2 {
   prefilterDropped?: number;
 }
 
-/** The provider surface the sandbox depends on — the fake and the real PanSou
+/** The provider surface the sandbox depends on — the fake and the real connector
  *  adapter both satisfy it. */
 export interface ResourceProviderV2 {
   search(keyword: string): Promise<ResourceSnapshotV2>;

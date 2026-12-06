@@ -1,5 +1,5 @@
 // §7 form B — REAL acquisition / multi-account-invariant e2e (fully automated).
-// Drives the REAL worker (runNextQueuedWorkflow) against the REAL 115 / PanSou /
+// Drives the REAL worker (runNextQueuedWorkflow) against the REAL 115 / connector /
 // agent, ONLY touching the TEST 115 roots (env MEDIA_TRACK_*_PARENT_CID).
 //
 //   npx tsx scripts/multi-account-acquire-e2e.mts single   # single-user real acquisition

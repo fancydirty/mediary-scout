@@ -233,7 +233,7 @@ describe("describeAgentRunError — does NOT misclassify netdisk (brand) auth er
 //
 // worker 的免费档文案只在这两个判定器（加上已有的 isLlmRateLimitError /
 // isLlmAuthError）命中时启用；识别不了就退回 agnostic 文案。口径与既有分类器
-// 同款保守：非 LLM 上游（网盘品牌、PanSou/Prowlarr 搜索源）一律短路为 false。
+// 同款保守：非 LLM 上游（网盘品牌、connector/Prowlarr 搜索源）一律短路为 false。
 describe("isLlmModelGoneError — 免费池模型下架（404 / model not found）", () => {
   it("matches 'model not found' gateway text", () => {
     expect(isLlmModelGoneError(new Error("Model not found: nvidia/nemotron-3-ultra-550b-a55b:free"))).toBe(true);
@@ -262,7 +262,7 @@ describe("isLlmModelGoneError — 免费池模型下架（404 / model not found�
   });
 
   it("does NOT match a netdisk/搜索源 error that mentions a model-ish word", () => {
-    expect(isLlmModelGoneError(new Error("PanSou search failed: upstream model route not found"))).toBe(false);
+    expect(isLlmModelGoneError(new Error("SOURCE_BAD_RESPONSE: upstream model route not found"))).toBe(false);
   });
 
   it("returns false for ordinary acquisition errors", () => {
@@ -307,7 +307,7 @@ describe("isLlmServerError — LLM 网关 5xx（服务波动）", () => {
     expect(isLlmServerError(outer)).toBe(true);
   });
 
-  it("short-circuits non-LLM upstreams (netdisk brand / PanSou / Prowlarr)", () => {
+  it("short-circuits non-LLM upstreams (netdisk brand / connector / Prowlarr)", () => {
     // Prowlarr 搜索源 503 带 "prowlarr" 前缀 —— 不是 Kilo 的锅。
     expect(isLlmServerError(new Error("Prowlarr search failed with HTTP 503"))).toBe(false);
     // 网盘品牌限流/5xx 同理。
@@ -353,8 +353,8 @@ describe("isLlmHttpStatusError — message-only 状态形态（免费档退避�
     expect(isLlmHttpStatusError(Object.assign(new Error("PAN115_REQUEST_FAILED: 请求失败"), { statusCode: 502 }))).toBe(false);
   });
 
-  it("short-circuits search-source (PanSou/Prowlarr) 5xx errors", () => {
-    expect(isLlmHttpStatusError(new Error("PanSou search failed with HTTP 502"))).toBe(false);
+  it("short-circuits search-source (connector/Prowlarr) 5xx errors", () => {
+    expect(isLlmHttpStatusError(new Error("SOURCE_REQUEST_ERROR: HTTP 502"))).toBe(false);
     expect(isLlmHttpStatusError(new Error("Prowlarr query returned HTTP 520"))).toBe(false);
   });
 

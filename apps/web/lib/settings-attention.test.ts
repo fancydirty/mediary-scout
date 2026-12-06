@@ -61,7 +61,7 @@ describe("buildSettingsAttentionItems", () => {
     expect(items[0]?.href).toBe("/settings?tab=services");
   });
 
-  it("warns when the custom search source is unreachable", () => {
+  it("warns when an enabled connector reported a fault", () => {
     const items = buildSettingsAttentionItems({
       demo: false,
       isOwner: true,
@@ -69,15 +69,16 @@ describe("buildSettingsAttentionItems", () => {
       brandLabel,
       llmConfigured: true,
       availableUpdate: null,
-      searchSource: { custom: true, reachable: false },
+      hasFaultedEnabledConnector: true,
     });
     expect(items.map((i) => i.kind)).toEqual(["search_source_unreachable"]);
     expect(items[0]?.severity).toBe("warning");
     expect(items[0]?.href).toBe("/settings?tab=services");
-    expect(items[0]?.body).toContain("本次无法使用这个搜索源");
+    expect(items[0]?.title).toBe("资源连接器连接异常");
+    expect(items[0]?.body).toBe("有已启用的资源连接器最近一次请求失败，请检查连接器服务状态、地址或访问密钥。");
   });
 
-  it("stays quiet when the custom search source is reachable", () => {
+  it("stays quiet when no enabled connector reported a fault", () => {
     const items = buildSettingsAttentionItems({
       demo: false,
       isOwner: true,
@@ -85,20 +86,7 @@ describe("buildSettingsAttentionItems", () => {
       brandLabel,
       llmConfigured: true,
       availableUpdate: null,
-      searchSource: { custom: true, reachable: true },
-    });
-    expect(items).toEqual([]);
-  });
-
-  it("stays quiet when there is no custom search source (nothing for the user to fix)", () => {
-    const items = buildSettingsAttentionItems({
-      demo: false,
-      isOwner: true,
-      drives: [],
-      brandLabel,
-      llmConfigured: true,
-      availableUpdate: null,
-      searchSource: { custom: false, reachable: false },
+      hasFaultedEnabledConnector: false,
     });
     expect(items).toEqual([]);
   });

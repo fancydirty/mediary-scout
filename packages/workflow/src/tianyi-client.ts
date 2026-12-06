@@ -815,7 +815,7 @@ async function defaultTianyiResolveRedirect(
 
 async function defaultTianyiFetch(url: string, init: TianyiHttpInit): Promise<{ status: number; text: string }> {
   // HARD project rule "新外部HTTP一律带超时": a bare fetch with no AbortController hung
-  // the whole app in the PanSou incident. 20s matches the WEB-face probes' budget.
+  // the whole app in a search-provider outage. 20s matches the WEB-face probes' budget.
   const requestInit: RequestInit = {
     method: init.method,
     headers: init.headers,

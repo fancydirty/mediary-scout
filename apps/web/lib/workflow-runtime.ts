@@ -11,7 +11,6 @@ import {
 } from "./login-throttle";
 import {
   ExternalConnectorProvider,
-  CONNECTOR_CHANNELS,
   NO_SEARCH_SOURCE_MESSAGE,
   discoveryChannelsForStorageBrand,
   resolveWorkflowSearchAdapter,
@@ -19,7 +18,6 @@ import {
   createBootstrapPan115CookieStorageExecutor,
   CompositeResourceProvider,
   ProwlarrResourceProvider,
-  HaisouResourceProvider,
   createJevJudge,
   DEFAULT_JEV_BASE_URL,
   type JevJudge,
@@ -129,7 +127,6 @@ import {
   type MediaType,
   type NotificationEvent,
   type NotifyFetch,
-  isRetiredPanSouBaseUrl,
   type ResourceProvider,
   type DiscoveryMediaChannel,
   type SubtitleProviderConfig,
@@ -145,7 +142,6 @@ import {
   type WorkflowRepository,
 } from "@media-track/workflow";
 import { isKiloPresetGateway, normalizeKiloModelId } from "@media-track/workflow/model-gate-shared";
-import { buildPanSouProviderChain, resolveUserPanSouBaseUrl } from "./pansou-chain";
 import {
   getOrCreateSubtitleTicketSecret,
   listConnectorsForUi,
@@ -1191,13 +1187,7 @@ export async function runStartupMigrations(): Promise<void> {
   }
 }
 
-/**
- * §7 form B: resolve the per-account worker context for a CLAIMED run. The worker
- * drains a cross-account queue; for each run it calls this with the run's owner so
- * the acquisition transfers to THAT account's 115 (cookie + landing CIDs), not a
- * shared one. model/resourceProvider/language stay global (shared author LLM/
- * PanSou) for v1 — per-account LLM/Prowlarr is a later refinement.
- */
+/** Read the title-specific acquisition preference for the claimed run's account. */
 async function readTitleIntentNoteForRun(
   accountId: string,
   target: { mediaType: MediaType; tmdbId: number } | undefined,
@@ -1265,8 +1255,8 @@ export function buildAccountContextResolver(
       globalSelectionPreference,
       titleNote,
     );
-    // The run's drive brand selects its resource sources (quark→PanSou quark-only;
-    // 115→PanSou+Prowlarr). null when no drive resolves → default 115 fallback.
+    // The run's drive brand limits which connector channels can be used;
+    // when no drive resolves, fall back to the 115 channels.
     const driveProvider =
       (await getAccountStorageCredentials(accountId, connectedStorageId))?.provider ?? "pan115";
     const assrtToken = await getAssrtToken(scoped);
@@ -1404,39 +1394,6 @@ export async function resolveAccountActiveDrives(
     console.warn(`[multi-drive] failed to resolve active drives for ${accountId}: ${String(error)}`);
     return [];
   }
-}
-
-/** 记录自建搜索源的最新健康结论,供设置页徽章读取(它每 8s 轮询,不能自己打网络)。
- *  幂等:值未变化就不写,避免每次搜索都产生一次 DB 写。 */
-//  ⚠️ 必须按账号分键:多用户模式下一个进程服务多个账号,不分键会让账号 B 的
-//  结论因为账号 A 刚写过同一个值而被跳过 —— 于是 B 的源挂了却永远不告警,
-//  正是本 PR 要消灭的那种静默。
-const lastRecordedPanSouHealth = new Map<string, string>();
-async function recordPanSouHealth(healthy: boolean, accountId?: string): Promise<void> {
-  const value = healthy ? "ok" : "unhealthy";
-  try {
-    // 有 request scope(设置页/HTTP)时用请求账号;worker 路径没有 request scope,
-    // 必须用调用方传入的 run 所属账号 —— 否则多用户模式下所有健康结论都记到
-    // acct_default 名下,B 用户永远看不到「自建源连不上」的告警。
-    const resolved = accountId ?? (await getCurrentAccountId());
-    if (lastRecordedPanSouHealth.get(resolved) === value) return;
-    await getWorkflowRepository().setAccountSetting(
-      resolved,
-      PANSOU_HEALTH_SETTING_KEY,
-      value,
-    );
-    lastRecordedPanSouHealth.set(resolved, value);
-  } catch (error) {
-    // 搜索不能因为一次设置写失败而失败。但不静默:打出来,否则就是本 PR 要修的病。
-    console.warn(
-      `[pansou-health] 记录健康态失败(不影响本次搜索): ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-}
-
-/** Test-only: 清掉幂等缓存,免得跨用例串味。 */
-export function __resetPanSouHealthCacheForTests(): void {
-  lastRecordedPanSouHealth.clear();
 }
 
 /** Claim and run the next queued run. The in-process worker passes `claim` (its drive
@@ -1912,7 +1869,6 @@ export const TMDB_API_KEY_SETTING_KEY = "tmdb_api_key";
 
 export const ASSRT_TOKEN_SETTING_KEY = "assrt_token";
 export const SUBDL_API_KEY_SETTING_KEY = "subdl_api_key";
-export const XUNLEI_SUBTITLES_ENABLED_SETTING_KEY = "xunlei_subtitles_enabled";
 
 /** The user's assrt.net subtitle API token (Settings → 字幕来源). Undefined when
  *  unset/blank → the orchestrator skips assrt unless another source is active. */
@@ -1931,33 +1887,23 @@ export async function getSubdlApiKey(
   return value ? value : undefined;
 }
 
-/** The third-party subtitle source is opt-in; an absent setting sends no requests. */
-export async function getXunleiSubtitlesEnabled(
-  repository: { getSetting(key: string): Promise<string | null> },
-): Promise<boolean> {
-  const raw = (await repository.getSetting(XUNLEI_SUBTITLES_ENABLED_SETTING_KEY))?.trim().toLowerCase();
-  return raw === "true" || raw === "1" || raw === "on";
-}
-
 /** Combined account-scoped configuration for optional subtitle sources. */
 export async function getAccountSubtitleConfig(
   settings: ScopedSettingsReader,
   repository?: WorkflowRepository,
-): Promise<SubtitleProviderConfig & { xunleiEnabled: boolean }> {
+): Promise<SubtitleProviderConfig> {
   const accountId = settings.accountId;
   const repo = repository ?? (accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID ? getWorkflowRepository() : null);
-  const [assrtToken, subdlApiKey, xunleiEnabled, enabled] = await Promise.all([
+  const [assrtToken, subdlApiKey, enabled] = await Promise.all([
     getAssrtToken(settings),
     getSubdlApiKey(settings),
-    getXunleiSubtitlesEnabled(settings),
-    repo && accountId ? loadEnabledConnectorsWithSecrets(repo, accountId) : [],
+    repo && accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID ? loadEnabledConnectorsWithSecrets(repo, accountId) : [],
   ]);
   const subtitleConnectors = enabled.filter(({ item }) => item.manifest.capabilities.subtitles === "text-v1");
   const ticketSecret = repo && subtitleConnectors.length > 0 ? await getOrCreateSubtitleTicketSecret(repo) : null;
   return {
     ...(assrtToken ? { assrtToken } : {}),
     ...(subdlApiKey ? { subdlApiKey } : {}),
-    xunleiEnabled,
     ...(ticketSecret && accountId ? {
       connectors: subtitleConnectors.map(({ item, bearerToken }) => ({
         baseUrl: item.baseUrl, expectedOrigin: item.origin, connectorId: item.id, configRev: item.rev, accountId, ticketSecret,
@@ -2037,31 +1983,29 @@ export function resolveIsDesktop(env: Record<string, string | undefined> = proce
   return env.MEDIA_TRACK_DESKTOP === "1";
 }
 
-export const PANSOU_BASE_URL_SETTING_KEY = "pansou_base_url";
+const LEGACY_DISCOVERY_CONFIG_KEYS = ["pansou_base_url", "haisou_api_key"] as const;
+export const LEGACY_DISCOVERY_SETTING_KEYS = [...LEGACY_DISCOVERY_CONFIG_KEYS, "pansou_last_probe"] as const;
 
-/** 自建搜索源的最新健康结论。取值只有三种:`"ok"` / `"unhealthy"` / `""`(未配或
- *  已清空)—— **不是**结构化 reason,别按 reason 去解析。
- *  两个写入方:保存时探活(actions / config-io)与每次真实搜索后的回写
- *  (recordPanSouHealth)。设置页徽章每 8s 轮询,绝不能在那条路径上打网络,
- *  所以它只读这里。 */
-export const PANSOU_HEALTH_SETTING_KEY = "pansou_last_probe";
-
-/** The effective PanSou URL (DB > env), or blank when unset or retired. */
-export async function getPanSouBaseUrl(
-  repository: { getSetting(key: string): Promise<string | null> },
-  env: Record<string, string | undefined> = process.env,
-): Promise<string> {
-  const configured = resolveUserPanSouBaseUrl(
-    await repository.getSetting(PANSOU_BASE_URL_SETTING_KEY),
-    env,
-  );
-  return isRetiredPanSouBaseUrl(configured) ? "" : configured;
+/** Migration UI only. Legacy settings no longer configure any provider. */
+export async function hasLegacyDiscoveryConfigHint(
+  accountId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ hasDbLegacy: boolean; hasEnvLegacy: boolean }> {
+  if (accountId === UNAUTHENTICATED_ACCOUNT_ID) return { hasDbLegacy: false, hasEnvLegacy: false };
+  const repo = getWorkflowRepository();
+  const values = await Promise.all(LEGACY_DISCOVERY_CONFIG_KEYS.flatMap((key) => [
+    repo.getAccountSetting(accountId, key), repo.getSetting(key),
+  ]));
+  return {
+    hasDbLegacy: values.some((value) => Boolean(value?.trim())),
+    hasEnvLegacy: Boolean(env.PANSOU_BASE_URL?.trim() || env.HAISOU_API_KEY?.trim()),
+  };
 }
 
 export const PROWLARR_BASE_URL_SETTING_KEY = "prowlarr_base_url";
 export const PROWLARR_API_KEY_SETTING_KEY = "prowlarr_api_key";
 
-/** The user's configured Prowlarr indexer aggregator (Settings → 资源提供商).
+/** The user's configured Prowlarr indexer aggregator (Settings → 资源连接器).
  *  Each field undefined when unset/blank → getWorkerResourceProvider skips it.
  *
  *  Security invariant: an account-owned `prowlarr_base_url` NEVER inherits a global
@@ -2120,24 +2064,6 @@ export async function getProwlarrConfig(
   };
 }
 
-export const HAISOU_API_KEY_SETTING_KEY = "haisou_api_key";
-
-/** 海搜 (haisou) 的官方 API key —— idatariver 项目 b9d1，站方页脚「开放接口」
- *  指向的就是它。每日前 100 次免费，之后阶梯计费，所以它只做补充源。
- *
- *  为什么不走 haisou.cc 自己的 /api/v2：那条路要用户的登录 cookie
- *  (`hs_web_session`)，匿名配额耗尽后连续 429，而且站方页面明写不要用脚本
- *  调用。官方 API 只要一个 apikey，是站方给出的程序化入口。 */
-export async function getHaisouApiKey(
-  repository: { getSetting(key: string): Promise<string | null> },
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<string | undefined> {
-  const dbValue = (await repository.getSetting(HAISOU_API_KEY_SETTING_KEY))?.trim();
-  if (dbValue) return dbValue;
-  const envValue = env["HAISOU_API_KEY"]?.trim();
-  return envValue ? envValue : undefined;
-}
-
 export function isFakeWorkflowAdapter(env: NodeJS.ProcessEnv = process.env): boolean {
   return resolveWorkflowSearchAdapter(env) === "fake";
 }
@@ -2171,16 +2097,12 @@ export async function resolveDiscoveryEligibility(
   if (providers.length === 0) return { eligible: true };
   const driveChannels = discoveryChannelsForStorageBrand(providers);
   const settings = getAccountScopedSettings(accountId, repo);
-  const [connectors, prowlarr, pansou, haisou] = await Promise.all([
+  const [connectors, prowlarr] = await Promise.all([
     listConnectorsForUi(repo, accountId), getProwlarrConfig(settings, env),
-    getPanSouBaseUrl(settings, env), getHaisouApiKey(settings, env),
   ]);
   const enabled = connectors.filter((item) => item.enabled);
   const sourceChannels = new Set(enabled.flatMap((item) => item.manifest.capabilities.media));
   if (prowlarr.baseURL && prowlarr.apiKey) sourceChannels.add("magnet");
-  // Temporary compatibility until Stage 2-2 removes these two sources.
-  if (pansou) for (const channel of CONNECTOR_CHANNELS) sourceChannels.add(channel);
-  if (haisou) for (const channel of CONNECTOR_CHANNELS) if (channel !== "magnet") sourceChannels.add(channel);
   const channels = driveChannels.filter((channel) => sourceChannels.has(channel));
   if (channels.length > 0) return { eligible: true, channels };
   if (sourceChannels.size > 0) return {
@@ -3450,14 +3372,6 @@ export async function getWorkerResourceProvider(
         });
       }
     }
-    const pansou = buildPanSouProviderChain({
-      userBaseURL: await getPanSouBaseUrl(settings),
-      allowedTypes,
-      onSourceHealth: (healthy) => {
-        void recordPanSouHealth(healthy, accountId);
-      },
-    });
-    if (pansou) providers.push({ name: "pansou", provider: pansou });
     if (allowedTypes.includes("magnet")) {
       const prowlarr = await getProwlarrConfig(settings);
       if (prowlarr.baseURL && prowlarr.apiKey) {
@@ -3466,16 +3380,6 @@ export async function getWorkerResourceProvider(
           provider: new ProwlarrResourceProvider({ baseURL: prowlarr.baseURL, apiKey: prowlarr.apiKey }),
         });
       }
-    }
-    // 海搜：站方官方 API（idatariver b9d1），配了 key 才启用。它排在 PanSou 之后
-    // 只是数组顺序，没有优先级含义 —— Composite 是并集去重。每日前 100 次免费，
-    // 按实际巡检量（一天一个时间点、活跃季个位数）绰绰有余。
-    const haisouApiKey = await getHaisouApiKey(settings);
-    if (haisouApiKey) {
-      providers.push({
-        name: "haisou",
-        provider: new HaisouResourceProvider({ apiKey: haisouApiKey, allowedTypes: allowedTypes.filter((type) => type !== "magnet") }),
-      });
     }
     return providers.length > 1
       ? new CompositeResourceProvider({ providers })
@@ -4206,7 +4110,7 @@ async function getWorkerStorageParents(
 /**
  * The V2 acquisition agent is a bare LanguageModel driving the sandbox tool-loop
  * (not the old AgentNodes). The adapter policy forces vercel-ai whenever the live
- * PanSou provider or 115 storage is in use; the fake adapter gets a no-op stub so
+ * connector adapter or 115 storage is in use; the fake adapter gets a no-op stub so
  * dev/demo runs complete without a real model. The preferred subtitle language is
  * passed to each workflow as standing context, not baked into the model instance.
  */

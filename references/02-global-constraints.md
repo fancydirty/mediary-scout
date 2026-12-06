@@ -127,18 +127,16 @@ For transfer decisions, indices are evidence only; execution input must be stabl
 - Transfer step MUST execute only that plan via `pan115.execute_transfer_plan(plan=plan, ...)`.
 - Do not execute via `all_links[i]`, raw re-extracted strings, or freshly rebound indices at execution time.
 - Between decision and transfer, do NOT re-extract/re-list/re-sort links.
-- Runtime guard: once a `TransferPlan` exists, re-searching the same normalized keyword in the same Python session is rejected until the plan is executed, released, or expires by TTL.
+- Once a `TransferPlan` exists, do not re-search or replace its snapshot before executing or abandoning it. The standalone plan helper performs no network requests.
 
 Forbidden patterns:
-- Re-running `extract_all_links(...).each(...)` between decision and transfer.
+- Re-running `LinkCollection(...).each(...)` between decision and transfer.
 - `pan115.transfer(url=all_links[i]["url"], ...)` in execution step.
 - `pan115.transfer(url="<raw string>", ...)` with an unbound URL.
 - Re-searching the same keyword and creating a fresh snapshot/plan after the decision step.
 - Any "decide on [i], then re-fetch and execute [i]" flow.
 
-Short-term search stability:
-- `pansou.search()` caches the same normalized keyword for a short TTL and returns the same result ordering during that window.
-- This is a stabilizer for repeated same-keyword searches, not a substitute for `TransferPlan`.
+Do not rely on stable result ordering across requests. A frozen `TransferPlan` is the only source for execution.
 
 #### Side-effect Verification (mandatory)
 
@@ -170,7 +168,7 @@ The following methods now return **protected collection objects** that **FORCE f
 
 | Method | Returns | Protection |
 |--------|---------|------------|
-| `pansou.extract_all_links()` | `LinkCollection` | ❌ No slicing, ❌ No for-loop |
+| `LinkCollection()` | `LinkCollection` | ❌ No slicing, ❌ No for-loop |
 | `pan115.list_files()` | `FileCollection` | ❌ No slicing, ❌ No for-loop |
 | `pan115.list_video_files()` | `FileCollection` | ❌ No slicing, ❌ No for-loop |
 | `pan115.list_video_files_snapshot()` | `FileSnapshot` | ❌ No slicing, ❌ No for-loop, one-time delete apply |
@@ -179,12 +177,10 @@ The following methods now return **protected collection objects** that **FORCE f
 
 ```python
 # ✅ CORRECT: Use .each() to iterate ALL items
-links = pansou.extract_all_links(result["magnet"], "magnet")
-# Output: 🔍 EXTRACT RESULT: 49 links found
+links = LinkCollection(result["magnet"])
 
 all_links = []
 links.each(lambda i, link: all_links.append(link))
-# Output: ✅ Successfully processed all 49 links
 
 # Now all_links contains ALL 49 links - analyze coverage
 ```
@@ -318,7 +314,7 @@ Before calling ANY method:
 
 ## System Overview
 
-clawd-media-track automates media acquisition: **TMDB → Pansou → 115 Cloud Storage**
+clawd-media-track automates media acquisition: **TMDB → the resource connector → 115 Cloud Storage**
 
 Three resource types:
 - **Type 1**: One-time acquisition (movies / completed series with full coverage)
@@ -376,7 +372,7 @@ Use `./.venv/bin/python` instead of `python` or `python3`.
 **示例**：
 ```
 [Type 2 - Step 1] TMDB搜索 "太平年" → 找到 tmdb_id=279446
-[Type 2 - Step 3] Pansou搜索 → 115: 5条, 磁力: 12条
+[Type 2 - Step 3] 资源连接器搜索 → 115: 5条, 磁力: 12条
 [Type 2 - Step 4] 提取链接 → 共17条，分析覆盖情况...
 [Type 2 - Step 7] 转存 3 个资源 → 2成功, 1过期
 [Type 2 - Step 8] 扁平化 → 移动5文件，删除2文件夹
@@ -400,23 +396,21 @@ Use `./.venv/bin/python` instead of `python` or `python3`.
 
 ```python
 # ❌ WRONG: Multi-step script (forbidden)
-result = pansou.search("太平年")
-links = pansou.extract_all_links(result["magnet"], "magnet")
+result = search_source.search("太平年")
+links = LinkCollection(result["magnet"])
 for link in links:  # This will error anyway
     pan115.transfer(link["url"], folder_id)
 
 # ✅ CORRECT: Step by step with decision points
 
 # Step 1: Search
-result = pansou.search("太平年")
+result = search_source.search("太平年")
 # ⚠️ STOP - Output `result_count=<n>` and require `result_count >= 1`
 
 # Step 2: Extract and analyze ALL links
-links = pansou.extract_all_links(result["magnet"], "magnet")
-# Output shows: 🔍 EXTRACT RESULT: 49 links found
+links = LinkCollection(result["magnet"])
 all_links = []
 links.each(lambda i, link: all_links.append(link))
-# Output shows: ✅ Successfully processed all 49 links
 # ⚠️ STOP - Now analyze all 49 links to determine coverage
 
 # Step 3: Intelligent decision (agent's value!)

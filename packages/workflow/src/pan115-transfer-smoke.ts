@@ -24,7 +24,7 @@ export interface Pan115ShareAdapterSmokeResult {
 /**
  * Adapter smoke harness only.
  *
- * This probes PanSou -> 115 transfer/verification behavior and records provider
+ * This probes resource search -> 115 transfer/verification behavior and records provider
  * failure surfaces. Production workflow fallback must remain agent-decision
  * driven through selected snapshot candidates, not this sequential harness.
  */

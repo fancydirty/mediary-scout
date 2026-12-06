@@ -35,7 +35,7 @@ Bootstrap Step 1 is complete when the following values are all present and usabl
 - local Python environment is ready
 - `TMDB_READ_TOKEN`
 - `PAN115_COOKIE`
-- `PANSOU_BASE_URL`
+- `MEDIARY_CONNECTOR_URL`
 
 At the end of this stage, CID values may still be empty.
 That is expected.
@@ -93,7 +93,7 @@ When multiple values are missing, resolve them in this fixed order:
 
 1. `TMDB_READ_TOKEN`
 2. `PAN115_COOKIE`
-3. `PANSOU_BASE_URL`
+3. `MEDIARY_CONNECTOR_URL`
 
 Do not ask for multiple missing values in one message unless the human explicitly asks for the full checklist.
 
@@ -156,7 +156,7 @@ Concrete relay order:
 
 - if `TMDB_READ_TOKEN` is missing, ask for that first
 - once TMDB is validated, if `PAN115_COOKIE` is missing, ask for that next
-- when an explicitly requested search workflow needs `PANSOU_BASE_URL`, ask for the user's own configured service; never select an endpoint automatically
+- when an explicitly requested search workflow needs `MEDIARY_CONNECTOR_URL`, ask for the user's own configured service; never select an endpoint automatically
 - once Step 1 is complete, do not say bootstrap is done; ask for Step 2 approval instead
 - only after Step 2 completes may the agent say bootstrap is complete and normal Type 1 / Type 2 / Type 3 work can begin
 
@@ -165,7 +165,7 @@ Suggested bootstrap summary when Step 1 is incomplete:
 `Bootstrap is not complete yet. I still need your help with these Step 1 requirements before normal resource work can begin:
 - TMDB read token
 - 115 cookie
-- Pansou base URL
+- Mediary Connector URL
 After those are ready, I will still need your approval to initialize the 115 workspace and write the CID values into .env.
 I will ask for them one at a time, starting with the next missing item.`
 
@@ -240,9 +240,9 @@ Suggested relay:
    UID=...; CID=...; SEID=...; KID=...
 9. Then send me that full cookie string`
 
-### `PANSOU_BASE_URL`
+### `MEDIARY_CONNECTOR_URL`
 
-This legacy CLI workflow uses `PANSOU_BASE_URL` only for resource searches. Ask the human for the address of their own compatible service before running an authorized search. If absent, skip search setup; do not pick or deploy a service automatically. The web and desktop media libraries do not require this value.
+Standalone live diagnostic scripts optionally use `MEDIARY_CONNECTOR_URL` (and `MEDIARY_CONNECTOR_TOKEN` for authentication). Python transfer helpers do not issue searches. Ask the human for the address of their own compatible service before running an authorized search. If absent, skip search setup; do not pick or deploy a service automatically. The web and desktop media libraries do not require this value.
 
 ---
 
@@ -253,7 +253,7 @@ Bootstrap Step 1 is complete when:
 1. `TMDB_READ_TOKEN` exists
 2. `TMDB_READ_TOKEN` passes a minimal connectivity check
 3. `PAN115_COOKIE` exists and passes a minimal connectivity check
-4. If resource search is requested, `PANSOU_BASE_URL` is explicitly configured and passes a minimal connectivity check
+4. If resource search is requested, `MEDIARY_CONNECTOR_URL` is explicitly configured and passes a minimal connectivity check
 
 When the required checks pass, the correct next state is:
 

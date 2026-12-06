@@ -28,7 +28,7 @@ import {
 import type { LocalSubtitleLandingPort } from "../local-subtitles.js";
 import { candidateDriveLabel } from "./resource-link.js";
 
-/** Quality / subtitle / source tokens that PanSou share titles almost never carry,
+/** Quality / subtitle / source tokens that share titles almost never carry,
  *  so appending them collapses recall (实测归零). Case-insensitive; word-ish so
  *  "1080p" / "WEB-DL" / "BluRay" match as units. 中字/国语/双语/字幕 are CJK so they
  *  match anywhere. */
@@ -36,14 +36,14 @@ const QUALITY_SUBTITLE_TOKEN =
   /\b(?:4k|2160p|1080p|720p|hdr|dv|remux|web-?dl|bluray|bdrip)\b|蓝光|中字|国语|双语|字幕/gi;
 
 const STRIP_NOTICE =
-  "已从关键词移除画质/字幕词(如 4K/1080p/蓝光/中字/字幕):PanSou 是通配符匹配,加这些只会把召回打成子集或归零,raw 裸标题召回最全。已改用裸标题搜索。";
+  "已从关键词移除画质/字幕词(如 4K/1080p/蓝光/中字/字幕):分享标题搜索通常是通配符匹配,加这些只会把召回打成子集或归零,raw 裸标题召回最全。已改用裸标题搜索。";
 
 /** Threshold for large snapshot digestion hint (病3). */
 const LARGE_SNAPSHOT_DIGEST_THRESHOLD = 10;
 
 /** 预搜(raw 预热)拿到**不可用**结果(unreachable / protocol_error 快照,或 provider
  *  直接抛错)时的退避重试间隔。生产实测源抖动多在 60 秒内自愈(2026-09 前那次持续
- *  11 天的 PanSou 抖动也是间歇的),5 秒窗口的救率高;重试仍坏就落首搜那份,不无限
+ *  搜索源的抖动也是间歇的),5 秒窗口的救率高;重试仍坏就落首搜那份,不无限
  *  重试。degraded / healthy 都是可用证据,一律不重试(重试只为救「真的拿不到」,不为
  *  救「次优」——重试结果可能更坏,不得把可用结果换掉)。只作用于预搜路径——agent 的
  *  searchResources 不自动重试(dedup 只信健康快照已给它自愈能力,agent 自己会
@@ -247,7 +247,7 @@ function stripQualitySubtitleTokens(keyword: string): { keyword: string; strippe
  */
 export interface TaskSandboxOptions {
   provider: ResourceProviderV2;
-  /** Max distinct PanSou searches per task (the system's search budget). */
+  /** Max distinct searches per task (the system's search budget). */
   searchBudget?: number;
   /** 预搜退避重试的等待毫秒数(默认 PRESEARCH_RETRY_DELAY_MS)。测试注入 0。 */
   presearchRetryDelayMs?: number;
@@ -726,7 +726,7 @@ export class TaskSandbox {
    *  searches are capped by the budget. Every observed snapshot is recorded so a
    *  later transferCandidate can be bound to a snapshot seen in THIS task. */
   async searchResources(keyword: string): Promise<SearchToolResult> {
-    // C5 guardrail: PanSou wildcard-matches share titles, which almost never carry
+    // C5 guardrail: search sources often wildcard-match share titles, which almost never carry
     // 画质/字幕 markers — so a quality/subtitle-laden keyword collapses recall to a
     // subset or to ZERO (实测 铁拳教育 84→+1080p=0, 奥本海默 185→+中字=0). Strip those
     // tokens so the bare title is what gets searched, and tell the
@@ -774,7 +774,7 @@ export class TaskSandbox {
     // searching a keyword that was pre-warmed.
     //
     // 但 dedup 只信任健康快照:缓存不健康(unreachable/protocol_error/degraded)时
-    // 不算「已搜过」,落到下方真实搜索重打 provider。事故原形:PanSou 抖动时的
+    // 不算「已搜过」,落到下方真实搜索重打 provider。事故原形:搜索源抖动时的
     // 「双源全挂 0 候选快照」被 dedup 永久钉死关键词,agent 复搜根本没打到已恢复的
     // 源,一次瞬断被放大成「该片候选池永久丢失」(《猛攻》4K 大文件全程没被搜出)。
     const cachedSnapshot = this.snapshotByKeyword.get(normalized);

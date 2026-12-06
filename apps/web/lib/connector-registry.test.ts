@@ -49,6 +49,14 @@ describe("connector registry", () => {
   });
   afterEach(() => vi.useRealTimers());
 
+  it("refuses the retired default without probing or storing it", async () => {
+    const opts = probe();
+    await expect(addOrUpdateConnector(repo, account, { baseUrl: "https://SO.252035.XYZ./v1" }, opts))
+      .resolves.toEqual({ ok: false, message: "已退役的旧默认地址不能用作资源连接器。" });
+    expect(opts.fetchImpl).not.toHaveBeenCalled();
+    expect(await listConnectorsForUi(repo, account)).toEqual([]);
+  });
+
   it("normalizes and commits registry and scoped token in the same CAS without exposing it", async () => {
     const cas = vi.spyOn(repo, "compareAndSetAccountSettingsBatch");
     const opts = probe();

@@ -84,7 +84,6 @@ AI 功能可接入你自己的 OpenAI 兼容模型（密钥保存在实例中）
 
 ## 致谢
 
-- [PanSou](https://github.com/fish2018/pansou-web)：可选的搜索集成
 - [Prowlarr](https://github.com/Prowlarr/Prowlarr)：索引器管理（可选）
 - [p115client](https://github.com/ChenyangGao/p115client)：115 API 参考
 - [p123client](https://github.com/ChenyangGao/p123client)：123网盘 API 参考

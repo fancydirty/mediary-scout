@@ -12,9 +12,7 @@ import {
   isCookieSecure,
   getLlmConfig,
   kiloKeyBinding,
-  getPanSouBaseUrl,
   getWorkerResourceProvider,
-  getXunleiSubtitlesEnabled,
   getProwlarrConfig,
   getAccountScopedSettings,
   getJevConfig,
@@ -27,7 +25,6 @@ import {
   getQualityPreference,
   deriveSelectionHintFromToolsBrain,
   movieTargetFromTmdbId,
-  PANSOU_BASE_URL_SETTING_KEY,
   resolveIsDesktop,
   getTmdbAccesses,
   LLM_BASE_URL_SETTING_KEY,
@@ -523,28 +520,6 @@ describe("movieTargetFromTmdbId (demo provider mode — movie poster enrichment)
   });
 });
 
-describe("getPanSouBaseUrl", () => {
-  it("prefers the DB setting (trimmed)", async () => {
-    const url = await getPanSouBaseUrl(
-      repoMap({ [PANSOU_BASE_URL_SETTING_KEY]: " http://pansou:80 " }),
-      { PANSOU_BASE_URL: "http://env.example" } as unknown as NodeJS.ProcessEnv,
-    );
-    expect(url).toBe("http://pansou:80");
-  });
-
-  it("falls back to env when the DB setting is blank", async () => {
-    const url = await getPanSouBaseUrl(
-      repoMap({}),
-      { PANSOU_BASE_URL: "http://env.example" } as unknown as NodeJS.ProcessEnv,
-    );
-    expect(url).toBe("http://env.example");
-  });
-
-  it("returns blank when nothing is configured", async () => {
-    expect(await getPanSouBaseUrl(repoMap({}), {})).toBe("");
-  });
-});
-
 describe("live resource search without an endpoint", () => {
   beforeEach(() => {
     for (const key of ["PANSOU_BASE_URL", "HAISOU_API_KEY", "PROWLARR_BASE_URL", "PROWLARR_API_KEY"]) {
@@ -556,7 +531,7 @@ describe("live resource search without an endpoint", () => {
     vi.restoreAllMocks();
   });
 
-  it.each(["pansou", undefined])("uses an explicitly unhealthy provider with no network calls (adapter: %s)", async (adapter) => {
+  it.each(["connector", "pansou", undefined])("uses an explicitly unhealthy provider with no network calls (adapter: %s)", async (adapter) => {
     vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", adapter);
     vi.stubEnv("MEDIA_TRACK_STORAGE_ADAPTER", adapter ? undefined : "115");
     const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected fetch"));
@@ -575,7 +550,7 @@ describe("live resource search without an endpoint", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("can still use an explicitly configured Prowlarr with no PanSou", async () => {
+  it("can still use an explicitly configured Prowlarr with no connectors", async () => {
     vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "pansou");
     const provider = await getWorkerResourceProvider(repoMap({
       [PROWLARR_BASE_URL_SETTING_KEY]: "https://search.example.test",
@@ -583,13 +558,6 @@ describe("live resource search without an endpoint", () => {
     }));
     expect(provider.constructor.name).toBe("ProwlarrResourceProvider");
   });
-});
-
-it("requires an explicit opt-in for Xunlei subtitles", async () => {
-  for (const value of [null, "", "false", "0", "off", "invalid"]) {
-    expect(await getXunleiSubtitlesEnabled(repoWith(value))).toBe(false);
-  }
-  expect(await getXunleiSubtitlesEnabled(repoWith("true"))).toBe(true);
 });
 
 describe("isCookieSecure (the LAN/HTTP login-bounce fix, #60)", () => {

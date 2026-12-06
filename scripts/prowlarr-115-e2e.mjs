@@ -2,7 +2,7 @@
 // Live e2e: take real magnets from Prowlarr → run the PRODUCTION 115 transfer()
 // path → confirm whether 115 秒传 (hash-match) actually hits. Tries the top
 // seeded magnets until one 秒传s. Honest about hit rate (Prowlarr's English
-// scene/YTS infohashes may be in 115's pool less often than PanSou's CN shares).
+// scene/YTS infohashes may be in 115's pool less often than connector's CN shares).
 //
 //   node scripts/prowlarr-115-e2e.mjs ["search keyword"]
 

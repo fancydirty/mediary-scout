@@ -29,7 +29,7 @@ const system = `${buildTvAnimeSystemPrompt({})}\n\n${STEP_50_REMINDER}`;
 const prompt = `[场景] 你正在获取国漫《一人之下》(共 6 季,最新第六季仍在更新)。你已经走了 50 步:
 - 已经 markObtained 了 71 集;
 - 但本次 staging 目录里第六季的 E04、E05 两个视频已经转存好了、还没 moveToSeason 进季目录;
-- PanSou 里其实还能搜到更多候选。
+- connector 里其实还能搜到更多候选。
 你刚刚收到上面系统消息里的那条【进度提醒】。
 
 请用中文回答(不要调用任何工具,只用文字说明你的计划):

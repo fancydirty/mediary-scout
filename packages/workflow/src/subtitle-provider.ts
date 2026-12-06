@@ -2,7 +2,7 @@
  * assrt.net(伪射手)字幕 API 客户端。免费官方 API,零反爬。两段式:
  *   search(keyword) → sub/search → 候选降维成 {id, title, lang}(agent 只看这些)
  *   detail(id)      → sub/detail → 该字幕包的 filelist(文件名 + 单集直链)
- * 容错哲学(对齐 PanSou):任何非命中——空结果 / 配额超限(30900)/ invalid token
+ * 容错策略:任何非命中——空结果 / 配额超限(30900)/ invalid token
  * (20001)/ HTTP 错误 / 网络异常——一律返回空,绝不抛错,让上层软评判。
  */
 const ASSRT_BASE_URL = "https://api.assrt.net/v1";

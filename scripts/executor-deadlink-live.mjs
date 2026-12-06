@@ -55,7 +55,7 @@ const dirs = [];
 let pass = true;
 for (const c of cases) {
   const id = `cand_${c.url.match(/btih:([0-9a-f]{8})/i)[1]}`;
-  registry.record({ id, snapshotId: "s", index: 0, title: c.label, type: "magnet", source: "pansou", episodeHints: [], qualityHints: [], providerPayload: { url: c.url } });
+  registry.record({ id, snapshotId: "s", index: 0, title: c.label, type: "magnet", source: "connector", episodeHints: [], qualityHints: [], providerPayload: { url: c.url } });
   const dir = await executor.createDirectory({ name: `exec-dl-${Date.now()}-${id.slice(5, 11)}`, parentId: testRoot });
   dirs.push(dir);
   const before = store.recorded.length;

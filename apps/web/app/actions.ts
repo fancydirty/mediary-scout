@@ -52,6 +52,20 @@ export async function removeConnectorAction(connectorId: string) {
   return mutateConnectorForOwner((repo, accountId) => removeConnector(repo, accountId, connectorId));
 }
 
+export async function dismissLegacyDiscoveryUpgradeHintAction() {
+  return mutateConnectorForOwner(async (repo, accountId) => {
+    const { LEGACY_DISCOVERY_SETTING_KEYS } = await import("../lib/workflow-runtime");
+    const entries = LEGACY_DISCOVERY_SETTING_KEYS.map((key) => ({ key, value: "" }));
+    if (repo.setAccountSettingsBatch) {
+      await repo.setAccountSettingsBatch(accountId, entries);
+    } else {
+      for (const { key, value } of entries) await repo.setAccountSetting(accountId, key, value);
+    }
+    await Promise.all(LEGACY_DISCOVERY_SETTING_KEYS.map((key) => repo.deleteSetting(key)));
+    return { ok: true } as const;
+  });
+}
+
 export interface TestStorageConnectionResult {
   ok: boolean;
   status: "active" | "frozen";
@@ -1129,79 +1143,6 @@ export async function clearSubdlApiKeyAction(): Promise<PushSettingsActionResult
   }
 }
 
-export async function saveXunleiSubtitlesEnabledAction(enabled: boolean): Promise<PushSettingsActionResult> {
-  assertNotDemo();
-  try {
-    const {
-      getWorkflowRepository,
-      requireAuthenticatedAccountId,
-      UnauthenticatedAccountError,
-      XUNLEI_SUBTITLES_ENABLED_SETTING_KEY,
-    } = await import("../lib/workflow-runtime");
-    let accountId: string;
-    try {
-      accountId = await requireAuthenticatedAccountId();
-    } catch (err) {
-      if (err instanceof UnauthenticatedAccountError) {
-        return { success: false, message: "请先登录" };
-      }
-      throw err;
-    }
-    await getWorkflowRepository().setAccountSetting(
-      accountId,
-      XUNLEI_SUBTITLES_ENABLED_SETTING_KEY,
-      enabled ? "true" : "false",
-    );
-    return { success: true };
-  } catch (error) {
-    return { success: false, message: `保存失败：${String(error)}` };
-  }
-}
-
-export async function savePanSouBaseUrlAction(baseURL: string): Promise<PushSettingsActionResult> {
-  assertNotDemo();
-  try {
-    // 探活是服务端向调用者给的任意地址发请求（issue #366 SSRF）。这个设置影响
-    // 整个实例的资源搜索走向，属于站主级配置：多用户下非站主账号不得写。单用户
-    // (含匿名访客) 走 resolveCurrentIsOwner 的既有判定（哨兵账号非站主，一律拒绝）。
-    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
-    if (!(await resolveCurrentIsOwner())) {
-      return { success: false, message: "请先登录后再修改网盘搜索源。" };
-    }
-    const { getWorkflowRepository, getCurrentAccountId, PANSOU_BASE_URL_SETTING_KEY, PANSOU_HEALTH_SETTING_KEY } = await import("../lib/workflow-runtime");
-    const repository = getWorkflowRepository();
-    const accountId = await getCurrentAccountId();
-    const trimmed = baseURL.trim();
-    // Empty clears the override; only an explicitly configured env URL can replace it.
-    // 清空是正当操作,不必探活;顺手把上次的探活结论也清掉,否则设置页会对着一个
-    // 已经不存在的自建源继续告警。
-    if (!trimmed) {
-      await repository.setAccountSetting(accountId, PANSOU_BASE_URL_SETTING_KEY, "");
-      await repository.setAccountSetting(accountId, PANSOU_HEALTH_SETTING_KEY, "");
-      return { success: true };
-    }
-    // 先做便宜的格式校验再花 8s 探活:少了它,一个漏写 scheme 的地址会拿到
-    // 「连不上」这种含糊回复,而真正的问题是格式。agent API 侧本来就有这条校验,
-    // 两个入口理应一致。
-    const { probePanSou, validatePanSouBaseUrlFormat } = await import("../lib/pansou-probe");
-    const format = validatePanSouBaseUrlFormat(trimmed);
-    if (!format.ok) {
-      return { success: false, message: format.message };
-    }
-    // 存之前先真打一次。以前只校验 ^https?:// ,于是一个打不通的地址会被欣然
-    // 保存,之后每次获取都静默失败并报成「未找到资源」——事故里这样活了 6 天。
-    const probe = await probePanSou(trimmed);
-    if (!probe.ok) {
-      return { success: false, message: probe.message };
-    }
-    await repository.setAccountSetting(accountId, PANSOU_BASE_URL_SETTING_KEY, trimmed);
-    await repository.setAccountSetting(accountId, PANSOU_HEALTH_SETTING_KEY, "ok");
-    return { success: true };
-  } catch (error) {
-    return { success: false, message: `保存失败：${String(error)}` };
-  }
-}
-
 export async function saveProwlarrConfigAction(input: {
   baseURL: string;
   apiKey: string;
@@ -1281,49 +1222,6 @@ export async function clearProwlarrConfigAction(): Promise<PushSettingsActionRes
   }
 }
 
-/** 海搜官方 API（idatariver 项目 b9d1）。保存前先真打一次搜索，把
- *  「key 无效 / 没余额」在保存这一刻就告诉用户 —— 否则它会一路静默成
- *  「这个源没结果」，用户永远查不到原因。 */
-export async function saveHaisouConfigAction(input: {
-  apiKey: string;
-}): Promise<PushSettingsActionResult> {
-  assertNotDemo();
-  try {
-    const { getWorkflowRepository, requireAuthenticatedAccountId, HAISOU_API_KEY_SETTING_KEY } = await import(
-      "../lib/workflow-runtime"
-    );
-    const accountId = await requireAuthenticatedAccountId();
-    const apiKey = input.apiKey.trim();
-    if (!apiKey) {
-      return { success: false, message: "请填入 API Key" };
-    }
-    const { HaisouResourceProvider } = await import("@media-track/workflow");
-    const probe = new HaisouResourceProvider({ apiKey });
-    const snapshot = await probe.search({ keyword: "沙丘" });
-    if (snapshot.sourceHealth && snapshot.sourceHealth.status !== "healthy") {
-      return { success: false, message: "API Key 无效或额度不足（上游返回失败码）" };
-    }
-    await getWorkflowRepository().setAccountSetting(accountId, HAISOU_API_KEY_SETTING_KEY, apiKey);
-    return { success: true };
-  } catch (error) {
-    return { success: false, message: `保存失败：${String(error)}` };
-  }
-}
-
-export async function clearHaisouConfigAction(): Promise<PushSettingsActionResult> {
-  assertNotDemo();
-  try {
-    const { getWorkflowRepository, requireAuthenticatedAccountId, HAISOU_API_KEY_SETTING_KEY } = await import(
-      "../lib/workflow-runtime"
-    );
-    const accountId = await requireAuthenticatedAccountId();
-    await getWorkflowRepository().setAccountSetting(accountId, HAISOU_API_KEY_SETTING_KEY, "");
-    return { success: true };
-  } catch (error) {
-    return { success: false, message: `清除失败：${String(error)}` };
-  }
-}
-
 export async function saveJevConfigAction(input: {
   apiKey: string;
   baseUrl: string;
@@ -1381,7 +1279,7 @@ export async function saveJevConfigAction(input: {
     // 于是一个从没测过的端点被记成 healthy + enabled。
     const baseUrl = typedUrl || (await getJevInheritedBaseUrl(repository));
     // 先跑便宜的格式校验:漏写 scheme 的地址否则要耗满 8s 探活,再换回一句
-    // 含糊的「连不上」,而真正的问题是格式(与 PanSou 同一条规则)。只校验用户这次
+    // 含糊的「连不上」,而真正的问题是格式。只校验用户这次
     // 输入的地址:继承来的(全局/env)是运营方的配置,不拿 http 规则去拦它。
     if (typedUrl) {
       const format = validateJevBaseUrlFormat(typedUrl);
@@ -1398,7 +1296,7 @@ export async function saveJevConfigAction(input: {
     const apiKey = typedKey || effective.apiKey || "";
     if (!apiKey) return { success: false, message: "需要 Jev API Key（OpenRouter 的 sk-or-… 或 TypeSafe 官方控制台的 Key 都可以）。" };
     // 存之前真打一次:一个打不通的 key 被保存后,预筛会在每次搜索上静默 fail-open,
-    // 用户以为开了其实从没生效 —— 与 PanSou 自建源「活了 6 天」是同一种病。
+    // 用户以为开了其实从没生效。
     const probe = await probeJev({ apiKey, baseUrl });
     if (!probe.ok) return { success: false, message: probe.message };
     // 只写用户**这次真输入**的内容:留空的 key 不重写(全局/env 的 key 不会被

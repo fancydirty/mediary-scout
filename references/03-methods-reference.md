@@ -53,44 +53,25 @@ tmdb.get_tv_genres()
 
 ---
 
-### pansou_client.py
+### Search source and `transfer_plan.py`
+
+The app searches through connectors configured in Settings. The standalone Python helpers do not ship a search client. In the examples below, `search_source.search(keyword)` stands for an authorized query to the user's own source. Normalize the hits into `{"115": [...], "magnet": [...]}` before using them with the offline helpers:
 
 ```python
-from pansou_client import PansouClient
-pansou = PansouClient()
+from transfer_plan import LinkCollection, LinkSnapshot
 
-# Search
-result = pansou.search("太平年")
-# Returns: {"115": [...], "magnet": [...]} - raw result lists
-# ⚠️ STOP - Output `115_count=<n>, magnet_count=<n>` via len(result["115"]), len(result["magnet"])
-
-# Extract all links for evidence
-links_115 = pansou.extract_all_links(result["115"], link_type="115")
-# Output: 🔍 EXTRACT RESULT: X links found
-# ⚠️ STOP - Must use .each() to iterate ALL
+result = search_source.search("太平年")  # pseudocode: caller-supplied source
+# STOP: report 115_count and magnet_count before processing matches.
+links_115 = LinkCollection(result["115"])
 all_115 = []
 links_115.each(lambda i, link: all_115.append(link))
-# Output: ✅ Successfully processed all X links
+snapshot_115 = LinkSnapshot(all_115)
 
-# Freeze the current decision window for later planning
-snapshot_115 = pansou.extract_link_snapshot(result["115"], link_type="115")
-
-# Extract magnet links
-links_magnet = pansou.extract_all_links(result["magnet"], link_type="magnet")
-# Output: 🔍 EXTRACT RESULT: X links found
-# ⚠️ STOP - Must use .each() to iterate ALL
+links_magnet = LinkCollection(result["magnet"])
 all_magnets = []
 links_magnet.each(lambda i, link: all_magnets.append(link))
-# Output: ✅ Successfully processed all X links
-
-# Freeze the current decision window for later planning
-snapshot_magnet = pansou.extract_link_snapshot(result["magnet"], link_type="magnet")
-
-# Same normalized keyword is cached briefly to stabilize result ordering
-same_result = pansou.search("太平年")
+snapshot_magnet = LinkSnapshot(all_magnets)
 ```
-
-`PansouClient()` reads `PANSOU_BASE_URL` from environment by default.
 
 **Link dict format**: `{"title": "...", "type": "115/magnet", "url": "...", "password": "...", "source": "..."}`
 
@@ -108,12 +89,12 @@ same_result = pansou.search("太平年")
 
 ```python
 # ✅ CORRECT: Movie search - name only, NO year
-result = pansou.search("侠影之谜")
-result = pansou.search("Batman Begins")
+result = search_source.search("侠影之谜")
+result = search_source.search("Batman Begins")
 
 # ❌ WRONG: Do NOT include year in movie search
-result = pansou.search("侠影之谜 2005")      # Don't do this!
-result = pansou.search("Batman Begins 2005") # Don't do this!
+result = search_source.search("侠影之谜 2005")      # Don't do this!
+result = search_source.search("Batman Begins 2005") # Don't do this!
 ```
 
 **Why**: Most resources don't include year in title. Adding year filters out valid results.
@@ -126,10 +107,10 @@ result = pansou.search("Batman Begins 2005") # Don't do this!
 
 ```python
 # ✅ CORRECT: First search - show name only, NO season
-result = pansou.search("匹兹堡医护前线")
+result = search_source.search("匹兹堡医护前线")
 
 # ❌ WRONG: Do NOT include season in first search
-result = pansou.search("匹兹堡医护前线 第二季")  # Don't do this!
+result = search_source.search("匹兹堡医护前线 第二季")  # Don't do this!
 ```
 
 **Why**: Many resources don't include season info in title. Searching with season may miss them.
@@ -138,9 +119,8 @@ result = pansou.search("匹兹堡医护前线 第二季")  # Don't do this!
 1. Search without season → Check coverage
 2. If insufficient, retry WITH season → Check coverage  
 3. Try traditional Chinese → Check coverage
-4. Try keyword + year (e.g., "白日提灯 2026") → Often surfaces magnet links not found in plain search
-5. If 115 links all fail ("分享已拒绝"), use magnet links from year-suffixed search as fallback
-6. Give up if still no coverage
+4. If 115 links all fail ("分享已拒绝"), evaluate magnet candidates separately. Keep year out of wildcard share-title searches.
+5. Conclude no coverage only after repeating a zero-hit query 2–3 times.
 
 ### For Movies - Search WITHOUT Year
 
@@ -148,12 +128,12 @@ result = pansou.search("匹兹堡医护前线 第二季")  # Don't do this!
 
 ```python
 # ✅ CORRECT: Movie name only
-result = pansou.search("侠影之谜")
-result = pansou.search("Batman Begins")
+result = search_source.search("侠影之谜")
+result = search_source.search("Batman Begins")
 
 # ❌ WRONG: Do NOT include year
-result = pansou.search("侠影之谜 2005")      # Filters out valid results!
-result = pansou.search("Batman Begins 2005") # Filters out valid results!
+result = search_source.search("侠影之谜 2005")      # Filters out valid results!
+result = search_source.search("Batman Begins 2005") # Filters out valid results!
 ```
 
 **Why**: Most movie resources don't include year in title. Adding year:
@@ -220,7 +200,7 @@ Decision: Select best quality from verified matches → Transfer ✅
 
 ```python
 # Step 1: Extract all links
-links = pansou.extract_all_links(result["magnet"], "magnet")
+links = LinkCollection(result["magnet"])
 all_links = []
 links.each(lambda i, link: all_links.append(link))
 
@@ -236,7 +216,7 @@ for i, link in enumerate(all_links):
 
 # Step 4: Create an immutable transfer plan once from the SAME snapshot
 chosen_indices = []  # Filled after Step 3 decision (indices are evidence only)
-snapshot = pansou.extract_link_snapshot(result["magnet"], "magnet")
+snapshot = LinkSnapshot(result["magnet"])
 plan = snapshot.create_transfer_plan(chosen_indices, keyword="太平年")
 # TransferPlan uses .to_urls() method (not .urls attribute)
 results = pan115.execute_transfer_plan(plan=plan, save_dir_id=folder_id)
@@ -244,7 +224,7 @@ results = pan115.execute_transfer_plan(plan=plan, save_dir_id=folder_id)
 ```
 
 Between plan creation and execution:
-- Do NOT call `pansou.search()` again for the same keyword in the same Python session.
+- Do NOT call `search_source.search()` again for the same keyword in the same Python session.
 - Runtime guard rejects same-keyword re-search while the plan is still active.
 
 ### ⛔ CRITICAL: TransferPlan Cannot Be Pickled Across Sessions
@@ -262,8 +242,8 @@ import pickle; pickle.dump(plan, open('/tmp/plan.pkl', 'wb'))
 plan = pickle.load(open('/tmp/plan.pkl', 'rb'))  # TypeError!
 
 # ✅ CORRECT: All in one session
-result = pansou.search("八千里路云和月")
-snapshot = pansou.extract_link_snapshot(result["115"], link_type="115")
+result = search_source.search("八千里路云和月")
+snapshot = LinkSnapshot(result["115"])
 plan = snapshot.create_transfer_plan([5, 6], keyword="八千里路云和月")
 results = pan115.execute_transfer_plan(plan=plan, save_dir_id=save_dir_id)
 ```

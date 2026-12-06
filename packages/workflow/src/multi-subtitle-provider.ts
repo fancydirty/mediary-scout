@@ -2,7 +2,7 @@
  * Multi-source Chinese subtitle aggregator implementing `AssrtProviderPort`.
  *
  * Unifies:
- *  - `Xunlei` (`api-shoulei-ssl.xunlei.com`, ZERO API key / ZERO CAPTCHA, default enabled)
+ *  - enabled Mediary connectors with `text-v1` subtitle support
  *  - `assrt.net` (official free API, optional user token)
  *  - `SubDL` (official free REST API, optional user API key, TMDB ID + ZH/ZH_BG + season/episode matching)
  *
@@ -19,18 +19,11 @@ import {
 } from "./subtitle-provider.js";
 import { CONNECTOR_SYNTHETIC_MAX_ID, CONNECTOR_SYNTHETIC_MIN_ID, ConnectorSubtitleProvider, type ConnectorSubtitleProviderOptions } from "./connector-subtitle-provider.js";
 import { SubdlSubtitleProvider } from "./subdl-provider.js";
-import {
-  XUNLEI_SYNTHETIC_MAX_ID,
-  XUNLEI_SYNTHETIC_MIN_ID,
-  XunleiSubtitleProvider,
-} from "./xunlei-subtitle-provider.js";
 
 export interface SubtitleProviderConfig {
   connectors?: readonly ConnectorSubtitleProviderOptions[];
   assrtToken?: string | undefined;
   subdlApiKey?: string | undefined;
-  /** Zero-API-key Xunlei Chinese subtitle oracle. Explicitly set `true` by runtime defaults. */
-  xunleiEnabled?: boolean | undefined;
   tmdbId?: number | undefined;
   mediaType?: "movie" | "tv" | "anime" | undefined;
   seasonNumber?: number | undefined;
@@ -43,12 +36,14 @@ export function hasAnySubtitleSource(config?: SubtitleProviderConfig | null): bo
   return Boolean(
     config.assrtToken?.trim() ||
       config.subdlApiKey?.trim() ||
-      config.xunleiEnabled === true ||
       config.connectors?.length,
   );
 }
 
 const MAX_ROUTED_CANDIDATES = 512;
+// Reserved for historical candidates; this source no longer performs network I/O.
+export const XUNLEI_SYNTHETIC_MIN_ID = 1_000_000_001;
+export const XUNLEI_SYNTHETIC_MAX_ID = 1_999_999_999;
 export const SUBDL_SYNTHETIC_MIN_ID = 2_000_000_001;
 export const SUBDL_SYNTHETIC_MAX_ID = 2_090_000_000;
 
@@ -62,20 +57,17 @@ function syntheticSource(id: number): SubtitleCandidateSource | undefined {
 export class CompositeSubtitleProvider implements AssrtProviderPort {
   private readonly assrt?: AssrtSubtitleProvider;
   private readonly subdl?: SubdlSubtitleProvider;
-  private readonly xunlei?: XunleiSubtitleProvider;
   private readonly connectors: readonly ConnectorSubtitleProvider[];
   private readonly routeById = new Map<number, { source: SubtitleCandidateSource; externalId?: string; connector?: ConnectorSubtitleProvider }>();
 
   constructor(options: {
     assrt?: AssrtSubtitleProvider;
     subdl?: SubdlSubtitleProvider;
-    xunlei?: XunleiSubtitleProvider;
     connectors?: readonly ConnectorSubtitleProvider[];
   }) {
     this.connectors = options.connectors ?? [];
     if (options.assrt) this.assrt = options.assrt;
     if (options.subdl) this.subdl = options.subdl;
-    if (options.xunlei) this.xunlei = options.xunlei;
   }
 
   private rememberRoute(id: number, source: SubtitleCandidateSource, externalId?: string, connector?: ConnectorSubtitleProvider): void {
@@ -95,7 +87,6 @@ export class CompositeSubtitleProvider implements AssrtProviderPort {
   async search(keyword: string): Promise<AssrtCandidate[]> {
     const tasks: Array<{ source: SubtitleCandidateSource; run: () => Promise<AssrtCandidate[]>; connector?: ConnectorSubtitleProvider }> = [];
     if (this.assrt) tasks.push({ source: "assrt", run: () => this.assrt!.search(keyword) });
-    if (this.xunlei) tasks.push({ source: "xunlei", run: () => this.xunlei!.search(keyword) });
     if (this.subdl) tasks.push({ source: "subdl", run: () => this.subdl!.search(keyword) });
     for (const connector of this.connectors) tasks.push({ source: "connector", run: () => connector.search(keyword), connector });
     if (tasks.length === 0) return [];
@@ -151,18 +142,7 @@ export class CompositeSubtitleProvider implements AssrtProviderPort {
       if (!this.subdl) return [];
       return externalId ? this.subdl.detailByExternalId(externalId) : this.subdl.detail(input.id);
     }
-    if (effectiveSource === "xunlei") {
-      if (!this.xunlei) return [];
-      if (!input.filenameHint) {
-        const cached = await this.xunlei.detail(input.id);
-        if (cached.length > 0 && (!externalId || cached[0]?.url === externalId)) {
-          return cached;
-        }
-      }
-      return externalId
-        ? this.xunlei.detailByExternalId(externalId, input.filenameHint)
-        : this.xunlei.detail(input.id);
-    }
+    if (effectiveSource === "xunlei") return [];
     if (!this.assrt) return [];
     return this.assrt.detail(input.id);
   }
@@ -190,15 +170,6 @@ export function createSubtitleProviderFromConfig(
           : {}),
       })
     : undefined;
-  const xunlei =
-    config.xunleiEnabled === true
-      ? new XunleiSubtitleProvider({
-          ...(config.mediaType !== undefined ? { mediaType: config.mediaType } : {}),
-          ...(config.seasonNumber !== undefined ? { seasonNumber: config.seasonNumber } : {}),
-          ...(config.episodeNumber !== undefined ? { episodeNumber: config.episodeNumber } : {}),
-          ...(sig ? { signal: sig } : {}),
-        })
-      : undefined;
   const subdl = config.subdlApiKey?.trim()
     ? new SubdlSubtitleProvider({
         apiKey: config.subdlApiKey.trim(),
@@ -223,7 +194,6 @@ export function createSubtitleProviderFromConfig(
       ...(sig && !options.signal ? { signal: sig } : {}),
     })) ?? [],
     ...(assrt ? { assrt } : {}),
-    ...(xunlei ? { xunlei } : {}),
     ...(subdl ? { subdl } : {}),
   });
 }

@@ -5,7 +5,7 @@
  * - Coverage ALWAYS comes first: when no candidate satisfies the preference (or
  *   all preferred shares are dead), the agent falls back to the best available
  *   playable release rather than leaving episodes/movies missing.
- * - Format/quality/codec tokens NEVER enter PanSou search keywords (they collapse
+ * - Format/quality/codec tokens NEVER enter share-title search keywords (they collapse
  *   recall to zero).
  */
 

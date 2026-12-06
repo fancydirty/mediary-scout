@@ -5,6 +5,7 @@
 //
 // Lands into a fresh staging dir UNDER the designated test folder
 // (media-track-test, fid 9c7a165441ac4d67b53b540a141b7d0d), then recycles it.
+import { createConnectorFromEnv } from "./discovery-provider.mjs";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -26,8 +27,6 @@ type ResourceCandidate = import("@media-track/workflow").ResourceCandidate;
 
 const cookie = readFileSync("/tmp/quark-cookie.txt", "utf8").trim();
 const TEST_ROOT = "9c7a165441ac4d67b53b540a141b7d0d"; // media-track-test
-const PANSOU = process.env.PANSOU_BASE_URL;
-if (!PANSOU) throw new Error("PANSOU_BASE_URL not set in .env");
 
 let failed = 0;
 const ok = (n: string, c: boolean) => {
@@ -42,7 +41,7 @@ function shareCandidate(url: string, password: string): ResourceCandidate {
     index: 0,
     title: "quark e2e",
     type: "manual",
-    source: "pansou",
+    source: "connector",
     episodeHints: [],
     qualityHints: [],
     providerPayload: { url, password },
@@ -58,22 +57,12 @@ const exec = new QuarkStorageExecutor({
   minVideoSizeBytes: 1,
 });
 
-// --- 1) PanSou → quark links ---
-const psRes = await fetch(`${PANSOU}/api/search`, {
-  method: "POST",
-  headers: { "Content-Type": "application/json", "User-Agent": "clawd/1.0" },
-  body: JSON.stringify({ kw: "肖申克的救赎", res: "all" }),
-});
-const ps = (await psRes.json()) as { data?: { results?: Array<{ title?: string; links?: Array<{ type?: string; url?: string; password?: string }> }> } };
-const quarkLinks: Array<{ url: string; password: string }> = [];
-for (const r of ps.data?.results ?? []) {
-  for (const l of r.links ?? []) {
-    if ((l.type === "quark" || String(l.url).includes("pan.quark.cn/s/")) && l.url) {
-      quarkLinks.push({ url: l.url, password: l.password ?? "" });
-    }
-  }
-}
-ok(`PanSou returned quark links (${quarkLinks.length})`, quarkLinks.length > 0);
+// --- 1) Connector → quark links ---
+const snapshot = await createConnectorFromEnv(["quark"]).search({ keyword: "肖申克的救赎" });
+const quarkLinks = snapshot.candidates.flatMap(({ providerPayload: { url, password } }) =>
+  typeof url === "string" ? [{ url, password: typeof password === "string" ? password : "" }] : [],
+);
+ok(`Connector returned quark links (${quarkLinks.length})`, quarkLinks.length > 0);
 
 // --- 2) transfer a real share into a fresh staging dir ---
 const staging = await exec.createDirectory({ name: `e2e-${Date.now()}`, parentId: TEST_ROOT });

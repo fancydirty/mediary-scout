@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest, type RequestOptions } from "node:https";
@@ -19,6 +20,18 @@ export class DiscoveryEndpointError extends Error {
   constructor(readonly reason: DiscoveryEndpointFailureReason, message: string, readonly status?: number) {
     super(message);
     this.name = "DiscoveryEndpointError";
+  }
+}
+
+const RETIRED_HOST_SHA256 = "63f54cbd934d2b76de6c2d296651ee711c6bcdf112e6c7aa731b4c2fc12ea87f";
+
+/** Refuse the retired default without shipping its hostname in production. */
+export function isRetiredDiscoveryBaseUrl(baseURL: string): boolean {
+  try {
+    const hostname = new URL(baseURL.trim()).hostname.toLowerCase().replace(/\.+$/, "");
+    return createHash("sha256").update(hostname).digest("hex") === RETIRED_HOST_SHA256;
+  } catch {
+    return false;
   }
 }
 

@@ -32,11 +32,11 @@ clawd-media/
 
 ```python
 # ❌ WRONG - Will raise ValueError
-links = pansou.extract_all_links(...)
+links = LinkCollection(...)
 links[:5]  # FORBIDDEN
 
 # ✅ CORRECT
-links = pansou.extract_all_links(...)
+links = LinkCollection(...)
 all_links = []
 links.each(lambda i, link: all_links.append(link))  # ALL links
 ```
@@ -66,18 +66,18 @@ links.each(lambda i, link: print(link))
 
 ```python
 # ❌ WRONG - No decision points
-result = pansou.search(...)
-links = pansou.extract_all_links(...)
+result = search_source.search(...)
+links = LinkCollection(...)
 all_links = []
 links.each(lambda i, link: all_links.append(link))
 pan115.transfer(...)
 pan115.flatten_directory(...)
 
 # ✅ CORRECT - Step by step with STOPs
-result = pansou.search(...)
+result = search_source.search(...)
 # ⚠️ STOP
 
-links = pansou.extract_all_links(...)
+links = LinkCollection(...)
 all_links = []
 links.each(lambda i, link: all_links.append(link))
 # ⚠️ STOP - Output `evidence=[...]`, `decision=<action|skip>`, `reason=<evidence-linked>`

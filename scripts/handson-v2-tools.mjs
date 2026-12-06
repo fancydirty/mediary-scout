@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // HANDS-ON V2-tools harness — Claude is the FIRST user of the V2 sandbox tools
 // (plan §305 / [[localize-skill-into-agent-prompt]]). It drives the REAL TaskSandbox
-// (RealStorageV2 over the real fail-loud 115 executor + real PanSou) against the 115
+// (RealStorageV2 over the real fail-loud 115 executor + real connector) against the 115
 // TEST ROOT, so I experience real 115 nesting / returns / rough edges BEFORE writing
 // the agent's skill from imagination.
 //
@@ -22,6 +22,7 @@
 //   flatten-movie --movie-cid <cid>
 //   move          --staging-cid <cid> --season-map '{"1":"<seasonCid>"}' --plan '[{"season":1,"fileIds":["..."]}]'
 //   discard       --staging-cid <cid> [--season-map '{"1":"<cid>"}']
+import { createConnectorFromEnv } from "./discovery-provider.mjs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { loadPan115Cookie } from "./_lib/pan115-cookie.mjs";
@@ -64,11 +65,10 @@ function buildExecutor() {
   return createProtectedStorage();
 }
 
-let createPanSou, createProtectedStorage, CandidateRegistry, RealResourceProviderV2, RealStorageV2, TaskSandbox;
+let createProtectedStorage, CandidateRegistry, RealResourceProviderV2, RealStorageV2, TaskSandbox;
 
 async function loadDeps() {
   const mod = await import(path.join(repoRoot, "packages/workflow/dist/index.js"));
-  createPanSou = mod.createPanSouResourceProviderFromEnv;
   createProtectedStorage = () => mod.createProtectedPan115CookieStorageExecutorFromEnv({ env: process.env });
   CandidateRegistry = mod.CandidateRegistry;
   RealResourceProviderV2 = mod.RealResourceProviderV2;
@@ -112,7 +112,7 @@ function pickCandidate(snapshot, selector, registry) {
 async function cmdSearch(args) {
   const registry = new CandidateRegistry();
   const provider = new RealResourceProviderV2({
-    provider: createPanSou(),
+    provider: createConnectorFromEnv(),
     registry,
     workflowRunId: "handson",
   });
@@ -139,7 +139,7 @@ async function cmdTransfer(args) {
 
   const executor = buildExecutor();
   const registry = new CandidateRegistry();
-  const provider = new RealResourceProviderV2({ provider: createPanSou(), registry, workflowRunId: "handson" });
+  const provider = new RealResourceProviderV2({ provider: createConnectorFromEnv(), registry, workflowRunId: "handson" });
   const storage = new RealStorageV2({ executor, registry, workflowRunId: "handson" });
 
   // Build the real directory layout under the test root, then a sandbox over it.
@@ -227,7 +227,7 @@ async function cmdTransferUntil(args) {
 
   const executor = buildExecutor();
   const registry = new CandidateRegistry();
-  const provider = new RealResourceProviderV2({ provider: createPanSou(), registry, workflowRunId: "handson" });
+  const provider = new RealResourceProviderV2({ provider: createConnectorFromEnv(), registry, workflowRunId: "handson" });
   const storage = new RealStorageV2({ executor, registry, workflowRunId: "handson" });
   const movieDir = args["movie-cid"] ?? (await executor.createDirectory({ name: args.name, parentId }));
   console.log(`movie dir: ${movieDir}  (${args.name})`);

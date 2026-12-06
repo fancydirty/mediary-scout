@@ -1,14 +1,15 @@
 // Research for the quality-preference feature (高/中/不限).
-// Read-only PanSou search (NO 115). Goal: build an EVIDENCE-BASED taxonomy of how
+// Read-only connector search (NO 115). Goal: build an EVIDENCE-BASED taxonomy of how
 // quality tokens are actually written in result TITLES, per media subtype, and —
 // crucially — whether each tier (高≈4K / 中≈1080p) even EXISTS per subtype. That
 // availability grounds the "prefer the tier, fall back to next-best coverage" rule.
 //
 // Uses A.2-recommended (NON quality-polluted) keywords so recall reflects reality
-// (守 search-methodology 铁律: 画质不进查询词). PanSou client file-caches, so reruns
+// (守 search-methodology 铁律: 画质不进查询词). connector client file-caches, so reruns
 // are free. NOT a DDoS — bounded keyword set.
 //
 //   node scripts/quality-token-research.mjs
+import { createConnectorFromEnv } from "./discovery-provider.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
@@ -27,10 +28,7 @@ try {
   }
 } catch {}
 
-const { createPanSouResourceProviderFromEnv } = await import(
-  path.join(repoRoot, "packages/workflow/dist/index.js")
-);
-const provider = createPanSouResourceProviderFromEnv();
+const provider = createConnectorFromEnv();
 
 // Token catalog: every quality-ish token we want to count in titles.
 const TOKENS = [

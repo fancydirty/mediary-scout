@@ -8,10 +8,10 @@
 # Action: Wait 15 seconds, retry. Report after 3 consecutive failures.
 ```
 
-### Pansou Returns Empty Results (0 resources)
+### Search Source Returns Empty Results (0 resources)
 
 ```python
-# Scenario: pansou.search() returns {"115": [], "magnet": []}
+# Scenario: search_source.search() returns {"115": [], "magnet": []}
 # 
 # This could mean:
 # 1. Network fluctuation (request succeeded but data incomplete)
@@ -210,7 +210,7 @@ for show in shows:
     missing_eps = show.missing   # Missing episodes
     
     # Search resources
-    result = pansou.search(show.name)
+    result = search_source.search(show.name)
     
     # Analyze each resource
     for link in all_links:
@@ -266,7 +266,7 @@ total_episodes = details.get("number_of_episodes", 0)
 
 if not in_production and latest_episode == total_episodes:
     # Completed series with all episodes aired
-    # Check Pansou for complete collection
+    # Check the resource connector for complete collection
     # If single resource covers all → Type 1
     # If multiple resources needed → Type 2
     pass

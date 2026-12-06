@@ -26,7 +26,7 @@ describe("buildServerEnv", () => {
     // Use live adapters without silently configuring a resource source.
     const env = buildServerEnv({ port: 1, sqlitePath: "/x.db", baseEnv: {} });
     expect(env.MEDIA_TRACK_SEARCH_PROVIDER).toBe("tmdb");
-    expect(env.MEDIA_TRACK_WORKFLOW_ADAPTER).toBe("pansou");
+    expect(env.MEDIA_TRACK_WORKFLOW_ADAPTER).toBe("connector");
     expect(env.PANSOU_BASE_URL).toBeUndefined();
     expect(env.MEDIA_TRACK_STORAGE_ADAPTER).toBe("115");
     expect(env.MEDIA_TRACK_AGENT_ADAPTER).toBe("vercel-ai"); // required when storage=115 (validateRuntimeConfig)

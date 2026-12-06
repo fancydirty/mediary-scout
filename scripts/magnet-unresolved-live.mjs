@@ -24,7 +24,7 @@ const fakeUrl = "magnet:?xt=urn:btih:abcdefabcdefabcdefabcdefabcdefabcdefabcd";
 const key = deadLinkKey(fakeUrl).key;
 const registry = new CandidateRegistry();
 const storage = new RealStorageV2({ executor, registry, workflowRunId: "unresolved-live", deadLinkStore: repo });
-registry.record({ id: "fake", snapshotId: "s", index: 0, title: "fake", type: "magnet", source: "pansou", episodeHints: [], qualityHints: [], providerPayload: { url: fakeUrl } });
+registry.record({ id: "fake", snapshotId: "s", index: 0, title: "fake", type: "magnet", source: "connector", episodeHints: [], qualityHints: [], providerPayload: { url: fakeUrl } });
 
 let pass = false, stagingDir = null;
 try {

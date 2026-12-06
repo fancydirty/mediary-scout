@@ -19,7 +19,6 @@ import zlib from "node:zlib";
 import type { LocalSubtitle, LocalSubtitleSource, MediaType } from "./domain.js";
 import { assertSafeExternalHttpUrl, createGuardedDnsLookup } from "./safe-external-url.js";
 import type { AssrtSubtitleFile } from "./subtitle-provider.js";
-import { sanitizeXunleiSubtitleUrl } from "./xunlei-subtitle-provider.js";
 import { decodeSubtitleBytes } from "./subtitle-encoding.js";
 import type { WorkflowRepository } from "./repository.js";
 import {
@@ -415,9 +414,12 @@ export async function downloadExternalSubtitleBytes(
     maxBytes: number;
     timeoutMs?: number;
     signal?: AbortSignal | undefined;
-    validateUrl?: (url: string) => void;
+    source?: LocalSubtitleSource;
   },
 ): Promise<Buffer> {
+  if (options.source === "xunlei") {
+    throw new Error("LOCAL_SUBTITLE_DOWNLOAD_DISABLED: legacy subtitle source network download is retired");
+  }
   const errorPrefix = "LOCAL_SUBTITLE_DOWNLOAD_FAILED";
   if (options.signal?.aborted) {
     throw new Error(`${errorPrefix}: download aborted`);
@@ -427,7 +429,6 @@ export async function downloadExternalSubtitleBytes(
   const guardedLookup = createGuardedDnsLookup(errorPrefix);
 
   let currentUrl = assertSafeExternalHttpUrl(rawUrl, errorPrefix);
-  options.validateUrl?.(currentUrl);
 
   for (let hop = 0; hop <= MAX_DOWNLOAD_REDIRECT_HOPS; hop += 1) {
     if (options.signal?.aborted) {
@@ -537,7 +538,6 @@ export async function downloadExternalSubtitleBytes(
         throw new Error(`${errorPrefix}: too many redirects`);
       }
       currentUrl = assertSafeExternalHttpUrl(new URL(response.location, currentUrl).toString(), errorPrefix);
-      options.validateUrl?.(currentUrl);
       continue;
     }
 
@@ -1009,15 +1009,7 @@ export async function ingestAssrtSubtitlePackage(input: {
       downloadExternalSubtitleBytes(url, {
         ...opts,
         ...(input.signal ? { signal: input.signal } : {}),
-        ...(effectiveSource === "xunlei"
-          ? {
-              validateUrl: (hopUrl: string) => {
-                if (!sanitizeXunleiSubtitleUrl(hopUrl)) {
-                  throw new Error("LOCAL_SUBTITLE_DOWNLOAD_FAILED: untrusted xunlei subtitle redirect target");
-                }
-              },
-            }
-          : {}),
+        source: effectiveSource,
       }));
 
   const directEntries = input.files.filter((file) => {

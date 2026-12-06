@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from p115client import P115Client
-from pansou_client import BoundTransferUrl, TransferPlan
+from transfer_plan import BoundTransferUrl, TransferPlan
 
 
 class FileCollection:

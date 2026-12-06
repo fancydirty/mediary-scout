@@ -83,7 +83,6 @@ Mediary Scout is open-source, self-hosted software. It does not host or distribu
 
 ## Credits
 
-- [PanSou](https://github.com/fish2018/pansou-web): optional search integration
 - [Prowlarr](https://github.com/Prowlarr/Prowlarr): indexer manager (optional)
 - [p115client](https://github.com/ChenyangGao/p115client): 115 API reference
 - [p123client](https://github.com/ChenyangGao/p123client): 123 API reference

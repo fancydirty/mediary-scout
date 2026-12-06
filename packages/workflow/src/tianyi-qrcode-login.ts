@@ -485,7 +485,7 @@ function parseJsonOrThrow(res: TianyiQrRawResponse, label: string): Record<strin
 
 async function defaultRawFetch(url: string, init: TianyiQrRequestInit): Promise<TianyiQrRawResponse> {
   // HARD project rule: new external HTTP ALWAYS carries a timeout (a bare fetch hung
-  // the whole app in the PanSou incident). 20s matches the probes' 15–20s budget.
+  // the whole app in a search-provider outage). 20s matches the probes' 15–20s budget.
   const res = await fetch(url, {
     method: init.method,
     redirect: "manual",

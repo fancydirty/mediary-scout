@@ -37,12 +37,12 @@ export class CompositeResourceProvider implements ResourceProvider {
       if (result.status !== "fulfilled") {
         // 以前这里直接 continue,失败就此消失 —— 部分搜索看起来和完整搜索一样。
         // 用 classifySourceFailure 而非硬编码 unreachable:成员抛的可能是
-        // PanSouProtocolError(地址指向了别的服务),那与「源挂了」要给用户不同
+        // SourceProtocolError(地址指向了别的服务),那与「源挂了」要给用户不同
         // 的处置建议,不能在这一层就压平。
         healths.push({ status: classifySourceFailure(result.reason), source: name });
         continue;
       }
-      // 成员可能不抛错而是自报不健康(PanSou 就是这样),所以要读字段而不是
+      // 成员可能不抛错而是自报不健康(资源连接器 就是这样),所以要读字段而不是
       // 只看 Promise 状态。缺字段的老 provider 视为 healthy(向后兼容)。
       const own = result.value.sourceHealth;
       healths.push({ ...own, status: memberStatus(own?.status), source: name });

@@ -25,9 +25,9 @@ export function validateRuntimeConfig(env: WorkflowRuntimeEnv): void {
   assertWorkflowAgentAdapterPolicy(env);
 }
 
-export function resolveWorkflowSearchAdapter(env: WorkflowRuntimeEnv): "connector" | "pansou" | "fake" {
+export function resolveWorkflowSearchAdapter(env: WorkflowRuntimeEnv): "connector" | "fake" {
   const explicit = env.MEDIA_TRACK_WORKFLOW_ADAPTER?.trim();
-  if (explicit === "connector" || explicit === "pansou") return explicit;
+  if (explicit === "connector" || explicit === "pansou") return "connector";
   return !explicit && env.MEDIA_TRACK_STORAGE_ADAPTER === "115" ? "connector" : "fake";
 }
 

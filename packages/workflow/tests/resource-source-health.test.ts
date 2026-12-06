@@ -3,7 +3,7 @@ import {
   classifySourceFailure,
   mergeSourceHealth,
   isSourceUsable,
-  PanSouProtocolError,
+  SourceProtocolError,
   hasRecognisedUnreachableCode,
 } from "../src/resource-source-health.js";
 
@@ -26,16 +26,16 @@ describe("classifySourceFailure", () => {
     expect(classifySourceFailure(new Error("Request timed out after 8000ms"))).toBe("unreachable");
   });
 
-  it("classifies a non-PanSou JSON shape as protocol_error", () => {
-    expect(classifySourceFailure(new Error("PANSOU_BAD_RESPONSE: not a PanSou payload"))).toBe(
+  it("classifies a incompatible JSON shape as protocol_error", () => {
+    expect(classifySourceFailure(new Error("SOURCE_BAD_RESPONSE: not a source payload"))).toBe(
       "protocol_error",
     );
   });
 
-  it("classifies PanSouProtocolError by instanceof, not by message text", () => {
+  it("classifies SourceProtocolError by instanceof, not by message text", () => {
     // instanceof is the type-safe path; the string prefix is only a cross-process
     // fallback. Renaming the message must not downgrade protocol_error.
-    expect(classifySourceFailure(new PanSouProtocolError("whatever wording"))).toBe(
+    expect(classifySourceFailure(new SourceProtocolError("whatever wording"))).toBe(
       "protocol_error",
     );
   });
@@ -62,19 +62,19 @@ describe("classifySourceFailure", () => {
 
 describe("isSourceUsable", () => {
   it("treats healthy as usable", () => {
-    expect(isSourceUsable({ status: "healthy", source: "pansou" })).toBe(true);
+    expect(isSourceUsable({ status: "healthy", source: "connector" })).toBe(true);
   });
 
   it("treats unreachable and protocol_error as unusable", () => {
-    expect(isSourceUsable({ status: "unreachable", source: "pansou" })).toBe(false);
-    expect(isSourceUsable({ status: "protocol_error", source: "pansou" })).toBe(false);
+    expect(isSourceUsable({ status: "unreachable", source: "connector" })).toBe(false);
+    expect(isSourceUsable({ status: "protocol_error", source: "connector" })).toBe(false);
   });
 });
 
 describe("mergeSourceHealth", () => {
   it("is healthy when every source answered", () => {
     const merged = mergeSourceHealth([
-      { status: "healthy", source: "pansou" },
+      { status: "healthy", source: "connector" },
       { status: "healthy", source: "prowlarr" },
     ]);
     expect(merged.status).toBe("healthy");
@@ -83,7 +83,7 @@ describe("mergeSourceHealth", () => {
 
   it("is degraded when some sources answered and some did not", () => {
     const merged = mergeSourceHealth([
-      { status: "healthy", source: "pansou" },
+      { status: "healthy", source: "connector" },
       { status: "unreachable", source: "prowlarr" },
     ]);
     expect(merged.status).toBe("degraded");
@@ -92,25 +92,25 @@ describe("mergeSourceHealth", () => {
 
   it("is unreachable when no source answered", () => {
     const merged = mergeSourceHealth([
-      { status: "unreachable", source: "pansou" },
+      { status: "unreachable", source: "connector" },
       { status: "protocol_error", source: "prowlarr" },
     ]);
     expect(merged.status).toBe("unreachable");
-    expect(merged.unhealthySources).toEqual(["pansou", "prowlarr"]);
+    expect(merged.unhealthySources).toEqual(["connector", "prowlarr"]);
   });
 
   it("preserves protocol_error when it is the single cause of a total failure", () => {
     // 「地址填错了」与「源挂了」的处置动作不同,压平成 unreachable 会把用户
     // 引向错误的排查方向 —— 这两个状态存在的全部理由就是区分它们。
-    const merged = mergeSourceHealth([{ status: "protocol_error", source: "pansou" }]);
+    const merged = mergeSourceHealth([{ status: "protocol_error", source: "connector" }]);
     expect(merged.status).toBe("protocol_error");
-    expect(merged.unhealthySources).toEqual(["pansou"]);
+    expect(merged.unhealthySources).toEqual(["connector"]);
   });
 
   it("falls back to unreachable when a total failure has mixed causes", () => {
     // No single actionable remedy to offer, so do not imply one.
     const merged = mergeSourceHealth([
-      { status: "protocol_error", source: "pansou" },
+      { status: "protocol_error", source: "connector" },
       { status: "unreachable", source: "prowlarr" },
     ]);
     expect(merged.status).toBe("unreachable");
@@ -128,7 +128,7 @@ describe("mergeSourceHealth", () => {
   it("is degraded (not protocol_error) when another source still answers", () => {
     const merged = mergeSourceHealth([
       { status: "healthy", source: "prowlarr" },
-      { status: "protocol_error", source: "pansou" },
+      { status: "protocol_error", source: "connector" },
     ]);
     expect(merged.status).toBe("degraded");
   });

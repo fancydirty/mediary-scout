@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>巡影 Mediary Scout — 自部署的私人网盘影院</title>
-  <meta name="description" content="把夸克、UC、115、123、光鸭、天翼网盘中的影片整理到同一个 TMDB 片库。支持 302 直连、虚拟 Emby 和 Cue AI 观影助手，提供 macOS、Windows 与 NAS Docker 版本。">
+  <meta name="description" content="把网盘追踪的影视用 TMDB 整理成片库。115、123、光鸭、天翼支持 302 直连，夸克和 UC 仅支持局域网代理播放。提供虚拟 Emby、Cue 观影助手及桌面与 Docker 版本。">
 
   <link rel="canonical" href="https://mediaryscout.app/">
   <link rel="alternate" hreflang="zh-CN" href="https://mediaryscout.app/">
@@ -13,7 +13,7 @@
 
   <!-- Open Graph -->
   <meta property="og:title" content="巡影 Mediary Scout — 自部署的私人网盘影院">
-  <meta property="og:description" content="管理自己的网盘影片，用 TMDB 整理片库，经 302 直连或虚拟 Emby 播放，与 Cue 一起找下一部想看的电影。">
+  <meta property="og:description" content="用 TMDB 整理追踪片单。115、123、光鸭、天翼支持 302 直连，夸克和 UC 仅限局域网代理播放。">
   <meta property="og:image" content="https://mediaryscout.app/assets/og.png">
   <meta property="og:url" content="https://mediaryscout.app/">
   <meta property="og:type" content="website">
@@ -38,7 +38,7 @@
       "alternateName": ["巡影", "巡影 Mediary Scout"],
       "url": "https://mediaryscout.app/",
       "softwareVersion": "2026.1029.0",
-      "description": "开源自部署的私人网盘影院。支持 TMDB 片库、302 直连、虚拟 Emby、Cue AI 观影助手，以及使用自有资源连接器的可选自动追踪。",
+      "description": "开源自部署的私人网盘影院。支持 TMDB 片库、虚拟 Emby、Cue AI 观影助手，以及使用自有资源连接器的可选自动追踪。",
       "applicationCategory": "MultimediaApplication",
       "operatingSystem": "macOS, Windows, Docker (Linux / NAS / iStoreOS)",
       "license": "https://github.com/fancydirty/mediary-scout/blob/main/LICENSE",
@@ -135,7 +135,7 @@
         <div class="nav-links">
           <a href="/features/multi-drive-agent/">多盘协作</a>
           <span aria-hidden="true">·</span>
-          <a href="/guides/which-cloud-drive/">六盘实测对比</a>
+          <a href="/guides/which-cloud-drive/">六大网盘功能对比</a>
           <span aria-hidden="true">·</span>
           <a href="/guides/docker-nas-deploy/">NAS 部署</a>
           <span aria-hidden="true">·</span>
@@ -161,7 +161,7 @@
   <section id="hero">
     <div class="container">
       <h1>巡影 Mediary Scout<br>你的<em>私人网盘影院</em></h1>
-      <p class="hero-sub">把 <strong>夸克 / UC / 115 / 123 / 光鸭 / 天翼</strong> 网盘里的影片汇入 TMDB 片库，通过 302 直连或虚拟 Emby 播放。想看点什么，就和 AI 观影助手 Cue 聊聊。</p>
+      <p class="hero-sub">连接 <strong>夸克 / UC / 115 / 123 / 光鸭 / 天翼</strong> 网盘，用 TMDB 整理追踪的电影与剧集，或为虚拟 Emby 索引网盘目录。想看点什么，就和 AI 观影助手 Cue 聊聊。</p>
 
       <div class="cta-row">
         <a class="pill cta-main" data-dl data-dl-platform="mac" href="https://github.com/fancydirty/mediary-scout/releases/latest">
@@ -188,11 +188,11 @@
           <div class="dot dot-green"></div>
         </div>
         <div class="ticker-content">
-          <div class="tk-line">▸ 连接个人网盘，导入已有影片</div>
+          <div class="tk-line">▸ 连接个人网盘，为虚拟 Emby 索引片库目录</div>
           <div class="tk-line">▸ 用 TMDB 匹配片名、海报和剧集</div>
           <div class="tk-line">▸ 在同一个片库查看每部影片所在网盘</div>
           <div class="tk-line">▸ Cue 帮你挑选今晚想看的影片</div>
-          <div class="tk-line done">✓ 通过 HTTP 302 或虚拟 Emby 直连播放</div>
+          <div class="tk-line done">✓ 按网盘能力播放：302 直连或局域网代理</div>
         </div>
       </div>
     </div>
@@ -290,8 +290,8 @@
           </div>
           <div class="feat-item">
             <div class="feat-num">02</div>
-            <b>302 直连与虚拟 Emby</b>
-            <span>网页可从网盘直连播放；Infuse、网易爆米花等播放器可通过虚拟 Emby 浏览片库，无需创建 STRM。</span>
+            <b>按网盘能力播放</b>
+            <span>115、123、光鸭、天翼在局域网和远程访问时均可经 HTTP 302 直连；夸克、UC 仅在局域网通过本地服务代理播放，远程访问时禁用。Infuse 等播放器可通过虚拟 Emby 浏览片库，无需创建 STRM。</span>
           </div>
           <div class="feat-item">
             <div class="feat-num">03</div>
@@ -322,14 +322,14 @@
   <section id="explore">
     <div class="container">
       <h2 style="font-size:32px;font-weight:700;margin:0 0 12px 0;text-align:center">深入了解巡影 Mediary Scout</h2>
-      <p style="font-size:14px;color:var(--text-muted);text-align:center;margin:0 auto 32px;max-width:640px">从网盘横向实测对比、多盘智能分配机制，到 NAS Docker 自部署与同类工具选型指南</p>
+      <p style="font-size:14px;color:var(--text-muted);text-align:center;margin:0 auto 32px;max-width:640px">从网盘功能对比、多盘智能分配机制，到 NAS Docker 自部署与同类工具选型指南</p>
 
       <div class="hub-grid">
         <a class="hub-card" href="/guides/which-cloud-drive/">
           <div>
-            <div class="hub-card-tag">DRIVE BENCHMARK · 实测数据</div>
-            <h3>夸克 / UC / 115 / 123 / 光鸭 / 天翼：自动追剧该选哪个网盘？</h3>
-            <p>比较六种网盘的登录方式、媒体导入与播放能力，按你的现有片库选择。</p>
+            <div class="hub-card-tag">网盘选型</div>
+            <h3>六大网盘功能对比</h3>
+            <p>比较夸克、UC、115、123、光鸭和天翼的登录方式、转存与播放能力。</p>
           </div>
           <span class="hub-card-more">查看六大网盘功能对比 →</span>
         </a>
@@ -373,8 +373,8 @@
         <a class="hub-card" href="/guides/cloud-drive-setup/">
           <div>
             <div class="hub-card-tag">SETUP GUIDE · 网盘与搜索源</div>
-            <h3>六大网盘扫码连接教程与海搜 / Prowlarr / 字幕源配置</h3>
-            <p>夸克、UC、115、123、光鸭、天翼手机扫码绑定全流程，以及海搜 API、Prowlarr 种子索引器与 assrt 字幕配置方法。</p>
+            <h3>六大网盘扫码连接与资源连接器配置</h3>
+            <p>夸克、UC、115、123、光鸭、天翼的绑定步骤，以及资源连接器、Prowlarr 和外挂字幕的配置方法。</p>
           </div>
           <span class="hub-card-more">查看网盘连接指南 →</span>
         </a>

@@ -13,9 +13,9 @@ describe("allowedResourceTypesForKinds", () => {
   it("maps a 光鸭 brand's kinds to its own share links + magnet (dual path since 2026-09)", () => {
     expect(allowedResourceTypesForKinds(getStorageBrand("guangya").resourceProviderKinds)).toEqual(["guangya", "magnet"]);
     // A custom kind set with only the share source stays share-only.
-    expect(allowedResourceTypesForKinds(["pansou-guangya"])).toEqual(["guangya"]);
+    expect(allowedResourceTypesForKinds(["connector-guangya"])).toEqual(["guangya"]);
     // The legacy magnet-only kind set (pre-share installs) keeps working.
-    expect(allowedResourceTypesForKinds(["pansou-magnet", "prowlarr"])).toEqual(["magnet"]);
+    expect(allowedResourceTypesForKinds(["connector-magnet", "prowlarr"])).toEqual(["magnet"]);
   });
 
   it("maps a 115 brand's kinds to 115 + magnet", () => {
@@ -26,33 +26,33 @@ describe("allowedResourceTypesForKinds", () => {
   });
 
   it("falls back to 115 + magnet for an unknown/legacy kind set", () => {
-    expect(allowedResourceTypesForKinds(["pansou-115", "prowlarr"])).toEqual(["115", "magnet"]);
+    expect(allowedResourceTypesForKinds(["connector-115", "prowlarr"])).toEqual(["115", "magnet"]);
   });
 });
 
 describe("STORAGE_BRANDS registry", () => {
-  it("registers tianyi as a token-auth share brand with pansou-tianyi kind", () => {
+  it("registers tianyi as a token-auth share brand with connector-tianyi kind", () => {
     const b = getStorageBrand("tianyi");
     expect(b.label).toBe("天翼云盘");
     expect(b.authKind).toBe("token");
-    expect(b.resourceProviderKinds).toEqual(["pansou-tianyi"]);
+    expect(b.resourceProviderKinds).toEqual(["connector-tianyi"]);
     expect(b.assumeChineseSubsFromChineseTitle).toBe(true);
     expect(brandSupportsProwlarr("tianyi")).toBe(false);
-    expect(allowedResourceTypesForKinds(["pansou-tianyi"])).toEqual(["tianyi"]);
+    expect(allowedResourceTypesForKinds(["connector-tianyi"])).toEqual(["tianyi"]);
   });
 
   it("registers pan123 as a token-auth dual share + magnet brand", () => {
     const b = getStorageBrand("pan123");
     expect(b.label).toBe("123网盘");
     expect(b.authKind).toBe("token");
-    expect(b.resourceProviderKinds).toEqual(["pansou-123", "prowlarr"]);
+    expect(b.resourceProviderKinds).toEqual(["connector-123", "prowlarr"]);
     expect(b.assumeChineseSubsFromChineseTitle).toBe(true);
     expect(b.provisionRootId).toBe("0");
     expect(b.requiredCredentialKeys).toEqual(["token"]);
     expect(brandSupportsProwlarr("pan123")).toBe(true);
     expect(allowedResourceTypesForKinds(b.resourceProviderKinds)).toEqual(["123", "magnet"]);
     // Legacy/custom kind sets without a magnet source stay share-only.
-    expect(allowedResourceTypesForKinds(["pansou-123"])).toEqual(["123"]);
+    expect(allowedResourceTypesForKinds(["connector-123"])).toEqual(["123"]);
   });
 
   it("existing cookie brands report authKind cookie; guangya token", () => {

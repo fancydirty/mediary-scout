@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Live smoke for the AcquisitionPlanningAgent: real Mimo endpoint + real
-// PanSou search, zero storage side effects. Run `npm run build:workflow`
+// connector search, zero storage side effects. Run `npm run build:workflow`
 // first so packages/workflow/dist exists.
 //
 // Usage:
@@ -8,6 +8,7 @@
 //     --title "翘楚" --keyword "翘楚 4K" --season 1 \
 //     --missing S01E15 --latest 14 --alias "Ashes to Crown"
 
+import { createConnectorFromEnv } from "./discovery-provider.mjs";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -24,8 +25,8 @@ Options:
   --quality  <string>   Quality preference (default: 4K)
   --help                Show this help
 
-Reads AGENT_MODEL_* and PANSOU_BASE_URL from .env / environment.
-This run is read-only: it searches PanSou and asks the model to plan;
+Reads AGENT_MODEL_* and MEDIARY_CONNECTOR_URL from .env / environment.
+This run is read-only: it searches connector and asks the model to plan;
 it never touches 115 storage.`;
 
 function parseArgs(argv) {
@@ -88,13 +89,12 @@ if (!process.env.AGENT_MODEL_API_KEY) {
   console.error("AGENT_MODEL_API_KEY is not set (in .env or the environment). Aborting.");
   process.exit(1);
 }
-if (!process.env.PANSOU_BASE_URL) {
-  console.error("PANSOU_BASE_URL is not set (in .env or the environment). Aborting.");
+if (!process.env.MEDIARY_CONNECTOR_URL) {
+  console.error("MEDIARY_CONNECTOR_URL is not set (in .env or the environment). Aborting.");
   process.exit(1);
 }
 
 const {
-  createPanSouResourceProviderFromEnv,
   createAgentNodesFromEnv,
   runAcquisitionPlanningSmoke,
 } = await import(path.join(repoRoot, "packages/workflow/dist/index.js"));
@@ -113,7 +113,7 @@ const input = {
   qualityPreference: args.quality ?? "4K",
   missingEpisodes,
   latestAiredEpisode: latestAired,
-  initialKeyword: args.keyword ?? `${args.title} 4K`,
+  initialKeyword: args.keyword ?? args.title,
 };
 
 console.log("=== acquisition planning live smoke (read-only) ===");
@@ -124,7 +124,7 @@ const startedAt = Date.now();
 const result = await runAcquisitionPlanningSmoke({
   ...input,
   agents: createAgentNodesFromEnv(process.env),
-  resourceProvider: createPanSouResourceProviderFromEnv(),
+  resourceProvider: createConnectorFromEnv(),
 });
 const elapsedSeconds = ((Date.now() - startedAt) / 1000).toFixed(1);
 

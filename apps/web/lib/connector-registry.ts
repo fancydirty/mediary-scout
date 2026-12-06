@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import {
   ConnectorManifestSchema,
-  isRetiredPanSouBaseUrl,
+  isRetiredDiscoveryBaseUrl,
   normalizeDiscoveryBaseUrl,
   probeConnectorManifest,
   type ConnectorManifest,
@@ -57,7 +57,7 @@ const itemSchema = z.object({
   createdAt: z.string(), updatedAt: z.string(),
 }).refine(({ baseUrl, origin }) => {
   try {
-    return normalizeDiscoveryBaseUrl(baseUrl) === baseUrl && new URL(baseUrl).origin === origin && !isRetiredPanSouBaseUrl(baseUrl);
+    return normalizeDiscoveryBaseUrl(baseUrl) === baseUrl && new URL(baseUrl).origin === origin && !isRetiredDiscoveryBaseUrl(baseUrl);
   } catch {
     return false;
   }
@@ -157,7 +157,7 @@ export async function addOrUpdateConnector(
   try { baseUrl = normalizeDiscoveryBaseUrl(input.baseUrl.trim()); } catch {
     return { ok: false, message: "请输入有效的 HTTP(S) 资源连接器地址，不要附带登录信息、查询参数或片段。" };
   }
-  if (isRetiredPanSouBaseUrl(baseUrl)) return { ok: false, message: "已退役的公共 PanSou 地址不能用作资源连接器。" };
+  if (isRetiredDiscoveryBaseUrl(baseUrl)) return { ok: false, message: "已退役的旧默认地址不能用作资源连接器。" };
   if (input.bearerToken !== undefined && typeof input.bearerToken !== "string") {
     return { ok: false, message: "Bearer Token 无效。" };
   }

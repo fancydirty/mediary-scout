@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   DISCOVERY_LIMITS,
   fetchDiscoveryJson,
+  isRetiredDiscoveryBaseUrl,
   normalizeDiscoveryBaseUrl,
   probeConnectorManifest,
   validateAndResolveDiscoveryEndpoint,
@@ -19,6 +20,16 @@ const dns = (address: string, family = 4): DiscoveryLookup => async () => [{ add
 function json(data: unknown): Response {
   return Response.json(data);
 }
+
+describe("retired discovery address", () => {
+  it.each(["https://so.252035.xyz", " HTTP://SO.252035.XYZ.:8787/connector/ "])("recognizes %s by hostname", (url) => {
+    expect(isRetiredDiscoveryBaseUrl(url)).toBe(true);
+  });
+
+  it.each(["", "so.252035.xyz", "https://example.com/so.252035.xyz", "https://so.252035.xyz.example.com"])("does not match %s", (url) => {
+    expect(isRetiredDiscoveryBaseUrl(url)).toBe(false);
+  });
+});
 
 describe("Mediary Connector endpoint transport", () => {
   it("normalizes a prefixed base URL and probes the fixed manifest route with LAN auth", async () => {

@@ -20,10 +20,10 @@ export function buildServerEnv(input: { port: number; sqlitePath: string; baseEn
     // defaults via baseEnv (e.g. MEDIA_TRACK_STORAGE_ADAPTER=fake).
     // storage=115 is "live storage mode"; the actual brand (115/quark/guangya) is
     // resolved per-drive from the DB. agent=vercel-ai is required whenever storage=115
-    // or workflow=pansou (validateRuntimeConfig); the LLM model is built lazily from
+    // or workflow=connector (validateRuntimeConfig); the LLM model is built lazily from
     // per-account DB settings, so a keyless/driveless desktop still BOOTS and idles.
     MEDIA_TRACK_SEARCH_PROVIDER: "tmdb",
-    MEDIA_TRACK_WORKFLOW_ADAPTER: "pansou",
+    MEDIA_TRACK_WORKFLOW_ADAPTER: "connector",
     MEDIA_TRACK_STORAGE_ADAPTER: "115",
     MEDIA_TRACK_AGENT_ADAPTER: "vercel-ai",
     ...input.baseEnv,

@@ -1,6 +1,6 @@
 // §6a 问询: does the real MiMo understand the NEW (more complex) search recipe?
 // Builds the actual TV-agent system prompt (searchHints=new recipe + 中文 字幕偏好)
-// and poses the tricky scenarios. No 115 / no PanSou — pure comprehension check.
+// and poses the tricky scenarios. No 115 / no connector — pure comprehension check.
 //   node scripts/search-recipe-inquiry.mjs
 import path from "node:path";
 import { fileURLToPath } from "node:url";

@@ -6,6 +6,7 @@
 // still 秒传s, "garbled = dead" is disproven (garbled is just a display/encoding
 // artifact, orthogonal to the content cache). TEST ROOT only; cleans up.
 
+import { createConnectorFromEnv } from "./discovery-provider.mjs";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -14,10 +15,10 @@ function loadDotEnv(p) { let raw; try { raw = readFileSync(p, "utf8"); } catch {
   for (const line of raw.split("\n")) { const t = line.trim(); if (!t || t.startsWith("#")) continue; const eq = t.indexOf("="); if (eq === -1) continue; const k = t.slice(0, eq).trim(); let v = t.slice(eq + 1).trim(); if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1); if (process.env[k] === undefined) process.env[k] = v; } }
 loadDotEnv(path.join(repoRoot, ".env"));
 
-const { createPanSouResourceProviderFromEnv, createProtectedPan115CookieStorageExecutorFromEnv, Pan115CookieClient } =
+const { createProtectedPan115CookieStorageExecutorFromEnv, Pan115CookieClient } =
   await import(path.join(repoRoot, "packages/workflow/dist/index.js"));
 const testRoot = process.env.MEDIA_TRACK_115_TEST_ROOT_CID;
-const provider = createPanSouResourceProviderFromEnv();
+const provider = createConnectorFromEnv();
 const storage = createProtectedPan115CookieStorageExecutorFromEnv({ env: process.env });
 const client = new Pan115CookieClient({ cookie: process.env.PAN115_COOKIE });
 

@@ -1,7 +1,7 @@
 // Behavioral verification of the medium-quality CEILING fix
 // (commit `fix(search-profile): medium 画质指引改双边对称`).
 //
-// Runs a REAL acquisition (default account / real 115 TEST root / real PanSou /
+// Runs a REAL acquisition (default account / real 115 TEST root / real connector /
 // real agent) at quality=medium on a BLOCKBUSTER whose recall genuinely contains
 // a 4K REMUX. Proves end-to-end that the agent now:
 //   (1) SAW a 4K/REMUX candidate in recall (so the test is meaningful), and
@@ -34,7 +34,7 @@ const repo = rt.getWorkflowRepository();
 const pool = new pg.Pool({ connectionString: process.env.MEDIA_TRACK_POSTGRES_URL! });
 
 const ACCT = "acct_default";
-// Blockbusters whose PanSou recall reliably carries a TRUE 2160p/4K REMUX (the
+// Blockbusters whose connector recall reliably carries a TRUE 2160p/4K REMUX (the
 // exact original-bug class). Tried in order until one's recall actually contains
 // one (so the assertion replicates the 74.9GB-remux scenario, not just a 原盘).
 // Lead with FRESH titles (not acquired earlier this session, so the test root
@@ -175,7 +175,7 @@ try {
   }
 
   if (!chosenTarget) {
-    console.log("\nINCONCLUSIVE: none of the targets had a 4K/REMUX in recall this run (PanSou jitter). Re-run.");
+    console.log("\nINCONCLUSIVE: none of the targets had a 4K/REMUX in recall this run (connector jitter). Re-run.");
     failed++;
   }
 } finally {

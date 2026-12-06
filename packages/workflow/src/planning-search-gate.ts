@@ -2,8 +2,8 @@
  * Deterministic guardrails for the planning agents' searchResources tool.
  *
  * The Mimo model does not reliably obey "be economical" prompt guidance — a
- * single TV/anime planning loop was observed issuing 16 PanSou searches, most
- * of them trivial keyword variants of one another. Each PanSou call costs
+ * single TV/anime planning loop was observed issuing 16 resource searches, most
+ * of them trivial keyword variants of one another. Each search call costs
  * ~10-25s, so the thrash dominated wall-clock time.
  *
  * Two guardrails enforced at the tool boundary (the model cannot override

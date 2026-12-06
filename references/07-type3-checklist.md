@@ -35,8 +35,8 @@ For scheduled monitoring (sub-agent cron job):
   └── If NO missing episodes exist (Step 3 shows no coverage):
       └── Continue to Step 4 (full search required)
 
-□ Step 4: Pansou Search
-  └── pansou.search(show.name)
+□ Step 4: Resource Connector Search
+  └── search_source.search(show.name)
   └── ⚠️ STOP - Evidence required:
       └── 必须同时报告：115_count=X, magnet_count=Y（两者缺一不可）
       └── 如果任一类 count>0，必须在后续步骤中提取并分析该类链接
@@ -44,10 +44,10 @@ For scheduled monitoring (sub-agent cron job):
 
 □ Step 5: Extract and Analyze Links
   └── 必须分别提取 115 链接和 magnet 链接：
-      └── links_115 = pansou.extract_all_links(result["115"], "115") 如果 115_count>0
-      └── links_magnet = pansou.extract_all_links(result["magnet"], "magnet") 如果 magnet_count>0
+      └── links_115 = LinkCollection(result["115"]) 如果 115_count>0
+      └── links_magnet = LinkCollection(result["magnet"]) 如果 magnet_count>0
       └── 只要 count>0，就必须用 .each() 遍历全部并展示标题
-  └── Freeze the same result set with `snapshot = pansou.extract_link_snapshot(...)`
+  └── Freeze the same result set with `snapshot = LinkSnapshot(...)`
   └── ⚠️ STOP - Evidence required:
       └── Print EVERY link title with an index: [i] title
       └── No truncation (`[:N]`, top-N, "...and N more") is allowed

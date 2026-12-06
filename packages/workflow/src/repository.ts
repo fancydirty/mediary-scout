@@ -417,7 +417,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   setSetting(key: string, value: string): Promise<void>;
   /** Remove an instance-level setting (no-op if missing). */
   deleteSetting(key: string): Promise<void>;
-  /** Per-account settings: LLM/TMDB/Prowlarr/PanSou/画质/语言/push, etc. */
+  /** Per-account settings: LLM/TMDB/Prowlarr/connectors/画质/语言/push, etc. */
   getAccountSetting(accountId: string, key: string): Promise<string | null>;
   setAccountSetting(accountId: string, key: string, value: string): Promise<void>;
   /** Atomically persist multiple per-account settings inside a single transaction. */

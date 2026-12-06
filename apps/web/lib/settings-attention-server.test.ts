@@ -1,14 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FREE_LLM_PRESET } from "@media-track/workflow";
+import { CONNECTOR_REGISTRY_KEY } from "./connector-registry";
+import { connectorFixture } from "./connector-test-fixtures";
 
 vi.mock("./demo-mode", () => ({ isDemoMode: vi.fn(() => false) }));
 vi.mock("./update-view-server", () => ({ loadUpdateView: vi.fn(async () => ({ available: null, current: { label: "v2026.09.28", tag: "v2026.09.28" } })) }));
-vi.mock("@media-track/workflow", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@media-track/workflow")>()),
-  isRetiredPanSouBaseUrl: (url: string) => url === "https://retired.example.test",
-}));
-vi.mock("./workflow-runtime", async (importOriginal) => ({
-  getPanSouBaseUrl: (await importOriginal<typeof import("./workflow-runtime")>()).getPanSouBaseUrl,
+vi.mock("./workflow-runtime", () => ({
   getAccountScopedSettings: vi.fn(() => ({ getSetting: async () => null })),
   getCurrentAccountId: vi.fn(async () => "acct_default"),
   getLlmConfig: vi.fn(async () => ({ baseURL: "https://llm.example", modelId: "m" })),
@@ -19,8 +16,6 @@ vi.mock("./workflow-runtime", async (importOriginal) => ({
   })),
   getWorkflowRepository: vi.fn(),
   resolveIsDesktop: vi.fn(() => false),
-  PANSOU_BASE_URL_SETTING_KEY: "pansou_base_url",
-  PANSOU_HEALTH_SETTING_KEY: "pansou_last_probe",
   UNAUTHENTICATED_ACCOUNT_ID: "acct_unauthenticated",
 }));
 
@@ -208,76 +203,26 @@ describe("loadSettingsAttentionSummary — per-account state", () => {
     expect(repository.setAccountSetting).not.toHaveBeenCalled();
   });
 
-  /** 自建搜索源告警的数据来源必须是**存下来的**探活结论,不能现打网络:
-   *  这个函数在徽章轮询路径上,每 8s 跑一次。 */
-  it("warns for an env-injected source even when the DB setting is empty", async () => {
-    vi.stubEnv("PANSOU_BASE_URL", "https://search.example.test");
-    makeRepository([]);
-    const settings = new Map([["pansou_last_probe", "unhealthy"]]);
-    (getAccountScopedSettings as ReturnType<typeof vi.fn>).mockReturnValue({
-      getSetting: async (key: string) => settings.get(key) ?? null,
-    });
-
-    const summary = await loadSettingsAttentionSummary();
-
-    const item = summary.items.find((i) => i.kind === "search_source_unreachable");
-    expect(item).toBeDefined();
-  });
-
-  it.each([null, "https://retired.example.test"])("ignores stale health for an unset or retired source (%s)", async (baseURL) => {
-    makeRepository([]);
-    const getSetting = async (key: string) => key === "pansou_base_url" ? baseURL : key === "pansou_last_probe" ? "unhealthy" : null;
-    vi.mocked(getAccountScopedSettings).mockReturnValue({
-      accountId: "acct_default",
-      getSetting,
-      getOwnSetting: getSetting,
-      getGlobalSetting: async () => null,
-    });
-    const summary = await loadSettingsAttentionSummary();
-    expect(summary.items.map((i) => i.kind)).not.toContain("search_source_unreachable");
-  });
-
-  it("warns from the STORED probe verdict, without probing the network", async () => {
-    const settings = new Map<string, string>([
-      ["pansou_base_url", "http://192.168.1.10:8899"],
-      // 真实合约只有 "ok" | "unhealthy" | ""(workflow-runtime.ts);"unreachable"
-      // 不是写入方会存的值。用真值让测试与生产行为对齐,免得将来收紧校验时碎掉。
-      ["pansou_last_probe", "unhealthy"],
-    ]);
-    (getAccountScopedSettings as ReturnType<typeof vi.fn>).mockReturnValue({
-      getSetting: async (key: string) => settings.get(key) ?? null,
-    });
+  it.each([
+    [true, "fault", true],
+    [false, "fault", false],
+    [true, "ok", false],
+    [true, "degraded", false],
+    [true, undefined, false],
+  ] as const)("uses stored connector health only (enabled=%s, status=%s)", async (enabled, status, warn) => {
+    const { repository } = makeRepository([]);
+    await repository.setAccountSetting("acct_default", CONNECTOR_REGISTRY_KEY, JSON.stringify({
+      v: 1, rev: 1, items: [connectorFixture({ enabled, status })],
+    }));
     const fetchSpy = vi.spyOn(globalThis, "fetch");
-    makeRepository([]);
-
-    const summary = await loadSettingsAttentionSummary({});
-
-    expect(summary.items.map((i) => i.kind)).toContain("search_source_unreachable");
-    expect(fetchSpy).not.toHaveBeenCalled();
-    fetchSpy.mockRestore();
-  });
-
-  it("stays quiet when the stored verdict is ok", async () => {
-    const settings = new Map<string, string>([
-      ["pansou_base_url", "http://192.168.1.10:8899"],
-      ["pansou_last_probe", "ok"],
-    ]);
-    (getAccountScopedSettings as ReturnType<typeof vi.fn>).mockReturnValue({
-      getSetting: async (key: string) => settings.get(key) ?? null,
-    });
-    makeRepository([]);
-    const summary = await loadSettingsAttentionSummary({});
-    expect(summary.items.map((i) => i.kind)).not.toContain("search_source_unreachable");
-  });
-
-  it("stays quiet for a custom source that has never been probed (老用户不该被假警报打扰)", async () => {
-    const settings = new Map<string, string>([["pansou_base_url", "http://192.168.1.10:8899"]]);
-    (getAccountScopedSettings as ReturnType<typeof vi.fn>).mockReturnValue({
-      getSetting: async (key: string) => settings.get(key) ?? null,
-    });
-    makeRepository([]);
-    const summary = await loadSettingsAttentionSummary({});
-    expect(summary.items.map((i) => i.kind)).not.toContain("search_source_unreachable");
+    try {
+      const summary = await loadSettingsAttentionSummary();
+      const item = summary.items.find((entry) => entry.kind === "search_source_unreachable");
+      expect(Boolean(item)).toBe(warn);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it("demo mode returns empty without touching the repository", async () => {

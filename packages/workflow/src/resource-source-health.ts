@@ -6,7 +6,7 @@
  */
 
 /** 单个源的状态。protocol_error 与 unreachable 分开，是因为它们的用户动作不同：
- *  前者「地址填错了/那不是 PanSou」，后者「源挂了/网络不通」。
+ *  前者「地址填错了/那不是 资源连接器」，后者「源挂了/网络不通」。
  *
  *  degraded 的存在是为了让「部分证据」的信号能穿过复合层:一个成员(比如
  *  复合源中一个后端不可用时)自报 degraded,意味着它**答了话、给了
@@ -17,7 +17,7 @@ export type SourceStatus = "healthy" | "degraded" | "unreachable" | "protocol_er
 
 export interface SourceHealth {
   status: SourceStatus;
-  /** 源名（pansou / prowlarr / …），用于告知用户是哪个挂了。 */
+  /** 源名（connector / prowlarr / …），用于告知用户是哪个挂了。 */
   source: string;
   unhealthySources?: string[];
   reason?: string;
@@ -29,7 +29,7 @@ export interface SourceHealth {
  *  「没找到」这个结论不成立（证据不完整）。
  *
  *  `protocol_error` 必须能穿透合并层而不被压成 `unreachable`：这两者存在的
- *  全部理由就是用户的处置动作不同（「地址填错了/那不是 PanSou」 vs
+ *  全部理由就是用户的处置动作不同（「地址填错了/那不是 资源连接器」 vs
  *  「源挂了/网络不通」）。压平之后会告诉一个填错地址的用户「你的源挂了」，
  *  把他引向错误的排查方向 —— 那正是本次要消灭的那类误导。 */
 export type MergedSourceHealth =
@@ -43,28 +43,28 @@ export type MergedSourceHealth =
     };
 
 /** 协议层失败的哨兵前缀。仅作为跨进程/跨包的兜底识别手段——同进程内请抛
- *  `PanSouProtocolError`，靠 instanceof 判定，避免改一句错误文案就把
+ *  `SourceProtocolError`，靠 instanceof 判定，避免改一句错误文案就把
  *  protocol_error 静默降级成 unreachable（用户会因此拿到错误的排查建议）。 */
-export const PROTOCOL_ERROR_PREFIX = "PANSOU_BAD_RESPONSE";
+export const PROTOCOL_ERROR_PREFIX = "SOURCE_BAD_RESPONSE";
 
-/** 「连上了，但对方不是 PanSou」。与仓库既有的 Pan115AuthError / QuarkAuthError
+/** 「连上了，但对方不是 资源连接器」。与仓库既有的 Pan115AuthError / QuarkAuthError
  *  等同一形制。消息仍带 PROTOCOL_ERROR_PREFIX，使字符串兜底路径继续成立。 */
-export class PanSouProtocolError extends Error {
+export class SourceProtocolError extends Error {
   constructor(detail: string) {
     super(`${PROTOCOL_ERROR_PREFIX}: ${detail}`);
-    this.name = "PanSouProtocolError";
+    this.name = "SourceProtocolError";
   }
 }
 
-/** 「按 PanSou 协议应答了,但报了错」—— 比如限流/参数错(code != 0)。这与
- *  `PanSouProtocolError` 相反:后者表示「地址指向的东西不是 PanSou」,前者表示
- *  「源是 PanSou,只是此刻临时出错」。分类上归 unreachable(临时故障,等恢复/重试),
+/** 「按 资源连接器 协议应答了,但报了错」—— 比如限流/参数错(code != 0)。这与
+ *  `SourceProtocolError` 相反:后者表示「地址指向的东西不是 资源连接器」,前者表示
+ *  「源是 资源连接器,只是此刻临时出错」。分类上归 unreachable(临时故障,等恢复/重试),
  *  绝不能归 protocol_error —— 否则会告诉一个源其实没配错的用户「地址填错了」,
  *  把他引向错误的排查方向。 */
-export class PanSouRequestError extends Error {
+export class SourceRequestError extends Error {
   constructor(detail: string) {
-    super(`PANSOU_REQUEST_ERROR: ${detail}`);
-    this.name = "PanSouRequestError";
+    super(`SOURCE_REQUEST_ERROR: ${detail}`);
+    this.name = "SourceRequestError";
   }
 }
 
@@ -87,7 +87,7 @@ const UNREACHABLE_CODES = new Set([
 export function classifySourceFailure(error: unknown): "unreachable" | "protocol_error" {
   // instanceof 优先:同进程内这是类型安全的判定。字符串前缀留作兜底,
   // 覆盖跨包/跨进程(错误经序列化后 instanceof 失效)的情形。
-  if (error instanceof PanSouProtocolError) {
+  if (error instanceof SourceProtocolError) {
     return "protocol_error";
   }
   const message = error instanceof Error ? error.message : String(error);

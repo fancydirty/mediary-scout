@@ -37,11 +37,11 @@ describe("storage brand registry", () => {
     const u = getStorageBrand("uc");
     expect(u.provider).toBe("uc");
     expect(u.label).toBe("UC网盘");
-    expect(u.resourceProviderKinds).toEqual(["pansou-uc"]);
+    expect(u.resourceProviderKinds).toEqual(["connector-uc"]);
     // No usable magnet/offline API on UC → magnet sources stay hidden, exactly
     // like 夸克. This is what keeps the agent from ever seeing a magnet candidate.
     expect(u.resourceProviderKinds).not.toContain("prowlarr");
-    expect(u.resourceProviderKinds).not.toContain("pansou-magnet");
+    expect(u.resourceProviderKinds).not.toContain("connector-magnet");
     // Same family cookie key names as 夸克 — one parser serves both.
     expect(u.parseUid("__pus=p; __uid=uc-42")).toBe("uc-42");
     expect(u.parseUid("__pus=p; __kps=only-kps")).toBe("only-kps");
@@ -56,7 +56,7 @@ describe("storage brand registry", () => {
   });
 
   it("maps the uc resource kind to the uc link type only", () => {
-    expect(allowedResourceTypesForKinds(["pansou-uc"])).toEqual(["uc"]);
+    expect(allowedResourceTypesForKinds(["connector-uc"])).toEqual(["uc"]);
   });
 
   it("a UC auth failure is classified as a netdisk auth error, but 'no such model' is NOT", () => {
@@ -78,7 +78,7 @@ describe("storage brand registry", () => {
     const g = getStorageBrand("guangya");
     expect(g.provider).toBe("guangya");
     expect(g.label).toBe("光鸭云盘");
-    expect(g.resourceProviderKinds).toContain("pansou-magnet");
+    expect(g.resourceProviderKinds).toContain("connector-magnet");
     expect(g.resourceProviderKinds).toContain("prowlarr"); // 光鸭支持磁力
     expect(g.parseUid).toBe(parseGuangYaUid);
     expect(g.parseUid(makeGuangYaJwt({ sub: "U1" }))).toBe("U1");
@@ -90,7 +90,7 @@ describe("storage brand registry", () => {
     const q = getStorageBrand("quark");
     expect(q.provider).toBe("quark");
     expect(q.label).toBe("夸克网盘");
-    expect(q.resourceProviderKinds).toContain("pansou-quark");
+    expect(q.resourceProviderKinds).toContain("connector-quark");
     expect(q.resourceProviderKinds).not.toContain("prowlarr"); // 磁力对夸克隐藏
     expect(q.parseUid).toBe(parseQuarkUid);
     expect(q.isAuthError(new QuarkAuthError("x"))).toBe(true);
@@ -101,7 +101,7 @@ describe("storage brand registry", () => {
     const p = getStorageBrand("pan115");
     expect(p.provider).toBe("pan115");
     expect(p.label).toBe("115 网盘");
-    expect(p.resourceProviderKinds).toContain("pansou-115");
+    expect(p.resourceProviderKinds).toContain("connector-115");
     expect(p.resourceProviderKinds).toContain("prowlarr");
     expect(p.parseUid).toBe(parsePan115Uid);
     expect(p.isAuthError).toBe(isPan115AuthError);
@@ -146,8 +146,8 @@ describe("storage brand registry", () => {
 
   it("allowedResourceTypesForKinds and allowedResourceTypesForProviders compute the full union across connected drives (C5)", () => {
     // Previously allowedResourceTypesForKinds short-circuited on the first `if`, so
-    // passing ["pansou-quark", "pansou-115"] returned only ["quark"]. Now it returns the union.
-    expect(allowedResourceTypesForKinds(["pansou-quark", "pansou-115"]).sort()).toEqual([
+    // passing ["connector-quark", "connector-115"] returned only ["quark"]. Now it returns the union.
+    expect(allowedResourceTypesForKinds(["connector-quark", "connector-115"]).sort()).toEqual([
       "115",
       "magnet",
       "quark",

@@ -12,7 +12,7 @@ const USAGE = {
  * honestly reports no coverage, so a dev/demo worker run completes cleanly
  * without a real agent. Real acquisition requires AGENT_MODEL configuration
  * (MEDIA_TRACK_AGENT_ADAPTER=vercel-ai); the adapter policy enforces that
- * whenever the live PanSou provider or 115 storage is in use.
+ * whenever the live resource provider or 115 storage is in use.
  */
 export function createStubAcquisitionModel(): LanguageModel {
   let step = 0;

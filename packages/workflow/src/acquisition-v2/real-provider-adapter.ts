@@ -12,7 +12,7 @@ import { brandOfUrl, candidateDriveLabel, resourceLinkKey } from "./resource-lin
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js";
 
 /**
- * Phase 6 — the real PanSou provider as a ResourceProviderV2. It runs the real
+ * Phase 6 — the real connector provider as a ResourceProviderV2. It runs the real
  * search, records each candidate's full payload in the shared registry (so the
  * storage adapter can transfer by id), and hands the agent only the V2 view:
  * id, title, postedAt (YYYY-MM-DD) when the payload date is real, and
@@ -20,7 +20,7 @@ import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js"
  * url or provider index.
  *
  * The ids the agent sees are short run-local aliases (snapshot `s2`, candidate
- * `s2-14`), not the provider's `pansou_<runId>_<hash>_candidate_14`: the long form
+ * `s2-14`), not the provider's `<provider>_<runId>_<hash>_candidate_14`: the long form
  * was longer than the titles themselves and every search result re-sent it for
  * every row. Persisted snapshots and transfer attempts keep the real ids — the
  * registry resolves an alias back to the real candidate.
@@ -237,7 +237,7 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
   }
 }
 
-/** YYYY-MM-DD when `datetime` is a real calendar date. PanSou sends
+/** YYYY-MM-DD when `datetime` is a real calendar date. A search source can send
  *  `0001-01-01T00:00:00Z` for unknown, and a year before 2000 is not a post date. */
 function postedAtFromDatetime(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;

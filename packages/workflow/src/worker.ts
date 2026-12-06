@@ -204,7 +204,7 @@ export interface AccountWorkerContext {
   storageProvider?: string;
   /** assrt token (Settings → 字幕来源). Undefined = 字幕流程不触发。 */
   assrtToken?: string;
-  /** Multi-source subtitle config (Xunlei zero-key / assrt / SubDL). */
+  /** Multi-source subtitle config (connectors / assrt / SubDL). */
   subtitleConfig?: SubtitleProviderConfig;
   /** Optional Jev candidate prefilter, resolved per account from Settings. */
   jevJudge?: JevJudge;
@@ -279,7 +279,7 @@ export const FREE_LLM_MODEL_GONE_LINE =
 /**
  * 首行失败标题：免费档 + 可明确识别的 LLM 调用失败 → 点名 Kilo 的可操作文案；
  *  其余一切（自带模型、非 LLM 错误、识别不了的）→ 现有 agnostic 文案。口径
- *  保守：分类器（isLlm*Error）都带非-LLM 上游（网盘品牌/PanSou/Prowlarr）短路，
+ *  保守：分类器（isLlm*Error）都带非-LLM 上游（网盘品牌/connector/Prowlarr）短路，
  *  网盘错/搜索源错绝不冒充「Kilo 挂了」。auth(401/403) 也归入「池不可用」：
  *  免费预设不带 key，从 Kilo 回 401/403 只能是池侧访问策略变了，agnostic 的
  *  「检查 API Key」指引对没配过 key 的免费档用户是误导。
@@ -364,7 +364,7 @@ export async function handleWorkflowRunFailure(input: {
   // status code 429" / "HTTP 520 from gateway"，isLlm* 的短语/数值分类器
   // 刻意不认裸数字）与 transient 层（开关打开后）实际匹配的形态同源
   // （nodeCarriesHttpStatusShape），保证门控不再比被门控的能力窄（Copilot
-  // r6 M）。非 LLM 排除保留：网盘/PanSou/Prowlarr 的 429/5xx 不因此进门，
+  // r6 M）。非 LLM 排除保留：网盘/connector/Prowlarr 的 429/5xx 不因此进门，
   // BYO 维持既有保守连接类分类 —— Kilo 免费池的恢复策略不扩大到别人的
   // 失败上（Copilot r5 M）。
   const transient = isTransientForRun(error, input.llmConfig);

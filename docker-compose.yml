@@ -1,4 +1,4 @@
-# media-track 自部署:一把拉起 web(Next + 进程内 worker) / Postgres / PanSou。
+# media-track 自部署:一把拉起 web(Next + 进程内 worker) / Postgres。
 #   docker compose up -d   →   打开 http://<host>:3000   →   设置页扫码连 115 即用
 # TMDB 经 §1 CF Worker 开箱即用;LLM key / 自己的 TMDB key / Prowlarr 在设置页填。
 # ---- Docker Hub 镜像源(墙内必读) ----
@@ -18,7 +18,6 @@
 # 换一个不通就换下一个 —— 公共镜像站会轮流失效,别只记住一个。
 #
 # 留空(默认)= 直连 Docker Hub 官方,境外网络无需任何设置。
-# 注意 pansou 走的是 ghcr.io,**不受此变量影响**(ghcr 在墙内通常可直连)。
 #
 # build 阶段(Dockerfile 里的 node 基础镜像)要同一个值:
 #   docker compose build --build-arg DOCKER_MIRROR=docker.1ms.run web
@@ -48,23 +47,6 @@ services:
     logging: *default-logging
     restart: unless-stopped
 
-  pansou:
-    # Retain compatibility for explicit self-hosted setups, but do not start it by default.
-    profiles: [pansou]
-    image: ${PANSOU_IMAGE:-ghcr.io/fish2018/pansou-web:latest}
-    environment:
-      CHANNELS: ${PANSOU_CHANNELS:-}
-      ENABLED_PLUGINS: ${PANSOU_ENABLED_PLUGINS:-}
-      PLUGIN_ENABLED: ${PANSOU_PLUGIN_ENABLED:-false}
-      HTTP_PROXY: ${HTTP_PROXY:-}
-      HTTPS_PROXY: ${HTTPS_PROXY:-}
-      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,pansou,postgres,web}
-      http_proxy: ${http_proxy:-${HTTP_PROXY:-}}
-      https_proxy: ${https_proxy:-${HTTPS_PROXY:-}}
-      no_proxy: ${no_proxy:-${NO_PROXY:-localhost,127.0.0.1,pansou,postgres,web}}
-    logging: *default-logging
-    restart: unless-stopped
-
   web:
     build:
       context: .
@@ -87,9 +69,9 @@ services:
       # App self-creates its schema on first query (CREATE TABLE IF NOT EXISTS).
       MEDIA_TRACK_POSTGRES_URL: postgres://mediatrack:mediatrack@postgres:5432/mediatrack
       MEDIA_TRACK_SEARCH_PROVIDER: tmdb
-      MEDIA_TRACK_WORKFLOW_ADAPTER: pansou
+      MEDIA_TRACK_WORKFLOW_ADAPTER: connector
       MEDIA_TRACK_STORAGE_ADAPTER: "115"
-      # Live trio: pansou + 115 REQUIRE the vercel-ai agent (assertWorkflowAgentAdapterPolicy).
+      # Live connector or 115 adapters require the vercel-ai agent (assertWorkflowAgentAdapterPolicy).
       # "real" is not a valid value — it fails the policy and the worker can never drain the
       # queue (获取 stuck "排队", category dirs never provisioned). Must be vercel-ai.
       MEDIA_TRACK_AGENT_ADAPTER: vercel-ai

@@ -54,11 +54,8 @@ export function buildSettingsAttentionItems(input: {
   }>;
   brandLabel: (provider: string) => string;
   llmConfigured: boolean;
-  /** 自建搜索源状态。`custom` = 通过设置或环境变量配置了自建地址;`reachable` =
-   *  最新健康态(两个来源:保存时探活 + 每次真实搜索后的运行时回写,见
-   *  recordPanSouHealth)。**刻意不在这里探活** —— 这个函数在徽章轮询路径上,
-   *  每 8s 一次,真打网络等于每 8s 捶一遍用户的 PanSou。 */
-  searchSource?: { custom: boolean; reachable: boolean };
+  /** Recorded connector health only; the settings badge must never probe on poll. */
+  hasFaultedEnabledConnector?: boolean;
   /** The newer release the 「更新」 tab offers, or null. Owner-only, never in demo mode. On
    *  desktop it is the newest release with both installers, which the tab offers to download. */
   availableUpdate: { tag: string; commit: string; currentLabel: string } | null;
@@ -99,14 +96,13 @@ export function buildSettingsAttentionItems(input: {
     });
   }
 
-  if (input.searchSource?.custom && !input.searchSource.reachable) {
-    // 只有配置了自建源且记录到故障时才提醒。
+  if (input.hasFaultedEnabledConnector) {
     items.push({
       id: "search_source_unreachable",
       kind: "search_source_unreachable",
       severity: "warning",
-      title: "自建搜索源连不上",
-      body: "本次无法使用这个搜索源。请检查 PanSou 服务是否在运行，以及地址与端口是否填对。",
+      title: "资源连接器连接异常",
+      body: "有已启用的资源连接器最近一次请求失败，请检查连接器服务状态、地址或访问密钥。",
       actionLabel: "去检查",
       href: href("services"),
     });

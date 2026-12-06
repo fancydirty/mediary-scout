@@ -181,7 +181,7 @@ export function transferModelLine(options: TaskAgentPromptOptions): string {
     return `\nTRANSFER MODEL — UC网盘 (this drive): SAME protocol as 夸克. Every candidate is a UC分享链 (drive.uc.cn/s/<id>, 转存分享链). UC has NO usable magnet / offline-download API, so there are NO magnet candidates and a magnet would fail loud (UC_NO_MAGNET); ignore any 115/magnet wording — it does not apply here. A dead/expired share fails LOUD (分享地址已失效 / 好友已取消了分享 / 分享不存在 / 提取码错误) — switch to the next covering UC分享. IMPORTANT: UC dead links are the NORM, roughly half of any gathered list is already expired by the time you see it. A run of them is NOT "this title has no resources" — keep walking the ranked list. Read the "dead-links-black-box" skill section: on this drive it is the UC version.`;
   }
   if (options.storageProvider === "guangya") {
-    return `\nTRANSFER MODEL — 光鸭云盘 (this drive): DUAL path like 123. (1) 光鸭分享链 (guangyapan.com/s/<id>): a server-side 转存 (restore_share) into staging — the whole share root (folders included) lands in seconds. It FAILS LOUD when unusable: 分享已失效 / 分享链接错误 / 参数错误 (dead or malformed link), or GUANGYA_SHARE_EMPTY (the share opens but lists no files — common on PanSou; treat it as dead) — switch to the next covering candidate at once. GUANGYA_RESTORE_TIMEOUT is different: the 转存 is still running (no_target_change) — inspectStaging before trying anything else, or the film may land twice. Because it fails loud, a ranked list of 光鸭分享 for one film may go to transferUntilLanded. (2) 磁力/ed2k/BT: offline download (resolve_res → create_task → poll); a dead magnet does NOT error loudly — trust the staging reread, and on nothing-landed switch to the next covering candidate. Prefer a transparent 光鸭分享 when one covers the need (instant, no seeding). Another brand's share (夸克/115/123/天翼) cannot land here and fails loud (GUANGYA_UNSUPPORTED_LINK). Read the "dead-links-black-box" skill section: on this drive it is the 光鸭 version.`;
+    return `\nTRANSFER MODEL — 光鸭云盘 (this drive): DUAL path like 123. (1) 光鸭分享链 (guangyapan.com/s/<id>): a server-side 转存 (restore_share) into staging — the whole share root (folders included) lands in seconds. It FAILS LOUD when unusable: 分享已失效 / 分享链接错误 / 参数错误 (dead or malformed link), or GUANGYA_SHARE_EMPTY (the share opens but lists no files — a known search result failure; treat it as dead) — switch to the next covering candidate at once. GUANGYA_RESTORE_TIMEOUT is different: the 转存 is still running (no_target_change) — inspectStaging before trying anything else, or the film may land twice. Because it fails loud, a ranked list of 光鸭分享 for one film may go to transferUntilLanded. (2) 磁力/ed2k/BT: offline download (resolve_res → create_task → poll); a dead magnet does NOT error loudly — trust the staging reread, and on nothing-landed switch to the next covering candidate. Prefer a transparent 光鸭分享 when one covers the need (instant, no seeding). Another brand's share (夸克/115/123/天翼) cannot land here and fails loud (GUANGYA_UNSUPPORTED_LINK). Read the "dead-links-black-box" skill section: on this drive it is the 光鸭 version.`;
   }
   if (options.storageProvider === "tianyi") {
     return `\nTRANSFER MODEL — 天翼云盘 (this drive): every candidate is a 天翼分享链 (cloud.189.cn/t/<code>, a 转存分享链 — the 115-秒传 equivalent): the system SHARE_SAVE's the share's files into staging. 天翼 has NO magnet / offline-download API, so there are NO magnet candidates and a magnet would fail loud (TIANYI_NO_MAGNET); ignore any 115/magnet wording — it does not apply here. A dead/expired share fails LOUD (分享不存在 / 已失效 / 已过期 / 需要提取码 / ShareNotFound) — switch to the next covering 天翼分享. Read the "dead-links-black-box" skill section: on this drive it is the 天翼 version.`;
@@ -198,7 +198,7 @@ function languageLine(options: TaskAgentPromptOptions): string {
     return "";
   }
   // 中文 subtitle preference: judge Chinese subs from the RELEASE NATURE, not from
-  // "the title contains Chinese chars" (PanSou prepends the show's 中文片名 to English
+  // "the title contains Chinese chars" (a search source may prepend the show's 中文片名 to English
   // scene filenames, which fools that). The 中字 resource MUST win when reachable.
   if (lang.includes("中")) {
     // 国产 (CN-origin) titles are natively Chinese-spoken — there is no 中字 to hunt
@@ -219,8 +219,8 @@ function languageLine(options: TaskAgentPromptOptions): string {
 
     const head = `\nLANGUAGE PREFERENCE: the user reads 中文 subtitles — ${
       options.subtitleFallback ? "strongly preferred; search hard for it first" : "a HARD requirement, not a nice-to-have"
-    }. Judge Chinese subs from the RELEASE, NOT from "the title contains Chinese characters": PanSou often prepends the show's 中文片名 to an English scene filename (中文片名-Name.Year.1080p.WEB-DL.Codec-GROUP) — mentally STRIP that prefix and judge what remains.
-- English scene release (Name.Year.Resolution.Source.Codec-GROUP — dotted ASCII + a scene group like EaZy/RARBG/Guyute/NTb/FLUX/CMCT) → assume NO 中文 subs: foreign-only, the user CANNOT read it.
+    }. Judge Chinese subs from the RELEASE, NOT from "the title contains Chinese characters": a search source may prepend the show's 中文片名 to an English scene filename (中文片名-Name.Year.1080p.WEB-DL.H264-GROUP) — mentally STRIP that prefix and judge what remains.
+- English scene release (Name.Year.1080p.WEB-DL.H264-GROUP — dotted ASCII + a scene group suffix) → assume NO 中文 subs: foreign-only, the user CANNOT read it.
 - Chinese-community release (a real 中文 release name; or 国语/中字/中英/简繁/双语/CHS-ENG/CHS/中英双字/国粤双语 markers; or a Chinese release group; bracketed/spaced formatting) → ships 中文 subs. Do NOT require the literal "中字" token — a genuine Chinese-community release carries them. 资源名是中文的,默认就应该带有中文字幕(别因为标题不写「中字」字样就当成生肉)。${brandStrengthen}
 - NEVER infer 中文 subs from "it has a subtitle file" or "it's an .mkv": an mkv embeds subtitles that are usually NOT 中文; only the release naming tells you.`;
     // Movie: SOFT last-resort fallback. TV/anime: HARD floor (no 生肉 dumping — a raw
@@ -239,7 +239,7 @@ Among reachable candidates a 中文-subbed one MUST win. If NO 中文-subbed can
 function searchHintsBlock(options: TaskAgentPromptOptions): string {
   return options.searchHints === undefined || options.searchHints === ""
     ? ""
-    : `\nSEARCH STRATEGY (this title — PanSou keyword recipe; the skill's "search" section is the full map):\n${options.searchHints}\n`;
+    : `\nSEARCH STRATEGY (this title — search keyword recipe; the skill's "search" section is the full map):\n${options.searchHints}\n`;
 }
 
 function qualityGuidanceBlock(options: TaskAgentPromptOptions): string {

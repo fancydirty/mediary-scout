@@ -17,8 +17,8 @@ Stop and fix bootstrap/config first instead of improvising.
 - `TMDB_READ_TOKEN`
   - Used by `TMDBClient()`
   - This is the TMDB read token, not a numeric TMDB ID
-- `PANSOU_BASE_URL`
-  - Required by `PansouClient()` only for resource searches
+- `MEDIARY_CONNECTOR_URL`
+  - Required by `standalone live diagnostic scripts only; configure the application connector in Settings
   - Use a reachable service explicitly configured by the user. There is no default address.
 - `PAN115_COOKIE`
   - Used by `Pan115Client()`

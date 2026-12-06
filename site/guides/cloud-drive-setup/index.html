@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>夸克/UC/115/123/光鸭/天翼六大网盘扫码连接教程与海搜/Prowlarr/字幕配置 — 巡影 Mediary Scout</title>
-  <meta name="description" content="巡影 Mediary Scout 六大网盘（夸克、UC、115、123网盘、光鸭云盘、天翼云盘）手机 App 扫码登录与连接配置全指南，以及海搜 Haisou API、Prowlarr 磁力索引器、assrt 伪射手外挂字幕与 Jev 语义预筛的配置方法。">
+  <title>夸克/UC/115/123/光鸭/天翼网盘连接、资源连接器与字幕配置 — 巡影 Mediary Scout</title>
+  <meta name="description" content="巡影 Mediary Scout 六大网盘（夸克、UC、115、123网盘、光鸭云盘、天翼云盘）扫码登录指南，以及可选的 Mediary 资源连接器、Prowlarr 磁力索引器与外挂字幕配置方法。">
 
   <link rel="canonical" href="https://mediaryscout.app/guides/cloud-drive-setup/">
 
-  <meta property="og:title" content="六大网盘扫码连接教程与海搜 / Prowlarr / 字幕配置 — 巡影 Mediary Scout">
-  <meta property="og:description" content="手把手教你扫码绑定夸克、UC、115、123、光鸭、天翼六大网盘，并配置海搜 API、Prowlarr 与 assrt 自动字幕。">
+  <meta property="og:title" content="六大网盘连接、资源连接器与字幕配置 — 巡影 Mediary Scout">
+  <meta property="og:description" content="扫码绑定夸克、UC、115、123、光鸭、天翼，并按需接入资源连接器、Prowlarr 与外挂字幕。">
   <meta property="og:url" content="https://mediaryscout.app/guides/cloud-drive-setup/">
   <meta property="og:type" content="article">
   <meta property="og:image" content="https://mediaryscout.app/assets/og.png">
@@ -25,7 +25,7 @@
     "@graph": [
       {
         "@type": "Article",
-        "headline": "夸克/UC/115/123/光鸭/天翼六大网盘扫码连接教程与海搜/Prowlarr/字幕配置",
+        "headline": "夸克/UC/115/123/光鸭/天翼网盘连接、资源连接器与字幕配置",
         "description": "巡影 Mediary Scout 网盘绑定、搜索源扩展与外挂字幕配置完整教程。",
         "datePublished": "2026-10-29",
         "dateModified": "2026-10-29",
@@ -70,7 +70,7 @@
         <div class="nav-links">
           <a href="/features/multi-drive-agent/">多盘协作</a>
           <span aria-hidden="true">·</span>
-          <a href="/guides/which-cloud-drive/">六盘实测对比</a>
+          <a href="/guides/which-cloud-drive/">六大网盘功能对比</a>
           <span aria-hidden="true">·</span>
           <a href="/guides/docker-nas-deploy/">NAS 部署</a>
           <span aria-hidden="true">·</span>
@@ -128,23 +128,16 @@
     </ul>
 
     <h2>二、可选资源连接器与服务（设置 → AI 与服务）</h2>
-    <p>管理和播放自己的媒体不需要搜索服务。自动追踪只使用你明确配置的连接器。</p>
+    <p>管理和播放自己的媒体不需要搜索服务。自动追踪只使用你明确配置的资源连接器或 Prowlarr。</p>
 
-    <h3>1. PanSou（可选）</h3>
-    <p>如果你已有自建实例，在「设置 → AI 与服务 → 资源提供商」填写服务地址。</p>
+    <h3>1. Mediary 资源连接器（可选）</h3>
+    <p>在「设置 → AI 与服务 → 资源连接器」填写兼容 Mediary Connector 协议的服务地址与可选访问密钥。接入时会识别该服务支持的网盘、磁力与字幕能力。</p>
 
-    <h3>2. 海搜（Haisou）官方 API 补充源（可选）</h3>
-    <ul>
-      <li>如果你已有服务方的海搜 API Key，可在「设置 → AI 与服务 → 资源提供商」添加。未配置时不会请求此服务。</li>
-    </ul>
-
-    <h3>3. Prowlarr（可选）</h3>
+    <h3>2. Prowlarr（可选）</h3>
     <p>如果你有自己的 Prowlarr 实例且网盘支持离线导入，可配置服务地址及 API Key。仅连接你有权使用的服务。</p>
 
-    <h3>4. assrt.net（伪射手）外挂中文字幕（推荐开启）</h3>
-    <ul>
-      <li>在 <a href="https://secure.assrt.net/user/register.xml" target="_blank" rel="noopener noreferrer">assrt.net 注册页面</a> 免费注册并复制 32 位 Token 填入「设置 → 字幕来源」。当 Agent 获取欧美电影或日本生肉番剧时，会自动拉取简繁双语字幕包并改名对齐到视频文件旁。</li>
-    </ul>
+    <h3>3. 外挂字幕（可选）</h3>
+    <p>启用支持字幕的连接器后，可通过该连接器检索字幕。也可在「设置 → AI 与服务 → 字幕来源」填入 <a href="https://secure.assrt.net/user/register.xml" target="_blank" rel="noopener noreferrer">assrt.net</a> Token 或 SubDL API Key。匹配并下载的字幕保存到服务端本地。</p>
 
     <div class="next">
       <p>相关阅读：<a href="/guides/which-cloud-drive/">六大网盘功能对比</a> · <a href="/features/multi-drive-agent/">多网盘统一协作机制详解</a> · <a href="/guides/docker-nas-deploy/">NAS / Docker 部署指南</a></p>

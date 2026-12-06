@@ -47,9 +47,9 @@ const storage = createProtectedPan115CookieStorageExecutorFromEnv({ env: process
 const client = new Pan115CookieClient({ cookie: process.env.PAN115_COOKIE });
 
 const DEFAULT_MAGNETS = [
-  // From PanSou "奥本海默 2023" (candidate #10) — a clean 40-hex infohash.
+  // From connector "奥本海默 2023" (candidate #10) — a clean 40-hex infohash.
   "magnet:?xt=urn:btih:edef9b0fc91c9ccdf5b3e43f6cc5278160e81dd5",
-  // Candidate #9 — note the junk "2160P" glued onto the infohash by PanSou's
+  // Candidate #9 — note the junk "2160P" glued onto the infohash by connector's
   // loose parsing. A real-world wart the dead-link infohash extractor must survive.
   "magnet:?xt=urn:btih:8e39a62e48e3cedb488355d863a4a27df8ed720a2160P",
   // Control: Big Buck Bunny — a famous well-seeded torrent 115 very likely has

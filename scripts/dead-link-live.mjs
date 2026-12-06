@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// #15 live verification: prove the dead-link loop against REAL PanSou + REAL 115
+// #15 live verification: prove the dead-link loop against REAL connector + REAL 115
 // test root + REAL Postgres (dev DB). Two halves:
 //   (a) FILTER: record a real candidate's key as dead → search again → it's gone
 //       from the agent's view.
@@ -7,6 +7,7 @@
 //       #14) → its infohash lands in dead_links.
 // Both test rows + the staging dir are cleaned up at the end. TEST ROOT only.
 
+import { createConnectorFromEnv } from "./discovery-provider.mjs";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -33,7 +34,6 @@ function loadDotEnv(p) {
 loadDotEnv(path.join(repoRoot, ".env"));
 
 const {
-  createPanSouResourceProviderFromEnv,
   createProtectedPan115CookieStorageExecutorFromEnv,
   createPostgresWorkflowRepositorySync,
   CandidateRegistry,
@@ -44,7 +44,7 @@ const {
 
 const POSTGRES = process.env.MEDIA_TRACK_POSTGRES_URL || "postgresql://mediatrack:mediatrack@localhost:5432/media_track";
 const repo = createPostgresWorkflowRepositorySync({ connectionString: POSTGRES });
-const provider = createPanSouResourceProviderFromEnv();
+const provider = createConnectorFromEnv();
 const executor = createProtectedPan115CookieStorageExecutorFromEnv({ env: process.env });
 const testRoot = process.env.MEDIA_TRACK_115_TEST_ROOT_CID;
 
@@ -91,7 +91,7 @@ try {
     index: 0,
     title: "奥本海默 (malformed magnet)",
     type: "magnet",
-    source: "pansou",
+    source: "connector",
     episodeHints: [],
     qualityHints: [],
     providerPayload: { url: badMagnetUrl },

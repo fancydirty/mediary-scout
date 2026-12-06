@@ -252,7 +252,7 @@ export function normalizeResourceLabel(label: string): string {
     .toLowerCase();
 }
 
-/** A size PanSou-style titles often carry ("[2.2G]", "850MB"). Null when absent. */
+/** A size share titles often carry ("[2.2G]", "850MB"). Null when absent. */
 export function parseSizeFromTitle(title: string): number | null {
   const match = /(\d+(?:\.\d+)?)\s*(T|G|M)(?:i?B)?\b/i.exec(title);
   if (!match) return null;

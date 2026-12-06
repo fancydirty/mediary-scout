@@ -218,13 +218,13 @@ export function isLlmRateLimitError(error: unknown, depth = 0): boolean {
   return cause === undefined ? false : isLlmRateLimitError(cause, depth + 1);
 }
 
-// 搜索源（非 LLM 的 HTTP 上游）：PanSou/Prowlarr 的报错前缀。免费档失败文案要
+// 搜索源（非 LLM 的 HTTP 上游）：connector/Prowlarr 的报错前缀。免费档失败文案要
 // 点名 Kilo，把搜索源的 4xx/5xx 说成「Kilo 池不可用」会把用户引向完全错误的
 // 方向 —— 与 BRAND_*_MARKERS 同款短路教训。
-const NON_LLM_UPSTREAM_MARKERS = ["pansou", "prowlarr", "resource_source_fault:", "connector_"];
+const NON_LLM_UPSTREAM_MARKERS = ["prowlarr", "resource_source_fault:", "connector_", "source_bad_response", "source_request_error"];
 
 /** True if this error (one node, name+message) is a NON-LLM upstream error — a
- *  netdisk brand error OR a search-source (PanSou/Prowlarr) error. Such errors
+ *  netdisk brand error OR a search-source (connector/Prowlarr) error. Such errors
  *  must never be reported as an AI-模型 problem. */
 function isNonLlmUpstreamError(error: unknown): boolean {
   if (isBrandError(error)) {
@@ -283,7 +283,7 @@ const LLM_SERVER_ERROR_PATTERNS = [
  * True if `error` (or anything in its `cause` chain) is an LLM gateway server
  * fluctuation: a 5xx statusCode, or a standard 5xx phrase in the message. Used
  * ONLY to pick the free-tier「Kilo 公共免费池暂时不可用」failure copy; a non-LLM
- * upstream (netdisk / PanSou / Prowlarr) short-circuits to false. Recursion-bounded.
+ * upstream (netdisk / connector / Prowlarr) short-circuits to false. Recursion-bounded.
  */
 export function isLlmServerError(error: unknown, depth = 0): boolean {
   if (error === null || error === undefined || depth > 5) {
@@ -314,7 +314,7 @@ export function isLlmServerError(error: unknown, depth = 0): boolean {
  * (single source of truth), so the gate can never be narrower than the gated
  * capability again (Copilot r6 M).
  *
- * A non-LLM upstream (netdisk brand / PanSou / Prowlarr) short-circuits to
+ * A non-LLM upstream (netdisk brand / connector / Prowlarr) short-circuits to
  * false on any chain node — a drive's or search source's 5xx does not enter
  * the free pool's 1/5/15 backoff just because it carries a status token.
  * Recursion-bounded.

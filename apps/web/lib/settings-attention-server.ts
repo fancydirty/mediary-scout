@@ -5,6 +5,7 @@ import {
   resolveWorkspaceFromParam,
   type WorkflowRepository,
 } from "@media-track/workflow";
+import { listConnectorsForUi } from "./connector-registry";
 import { isDemoMode } from "./demo-mode";
 import { loadUpdateView } from "./update-view-server";
 import {
@@ -20,9 +21,7 @@ import {
 import {
   getAccountScopedSettings,
   getCurrentAccountId,
-  getPanSouBaseUrl,
   getWorkflowRepository,
-  PANSOU_HEALTH_SETTING_KEY,
   resolveAgentModelConfig,
   UNAUTHENTICATED_ACCOUNT_ID,
 } from "./workflow-runtime";
@@ -101,17 +100,10 @@ export async function loadSettingsAttentionSummary(options?: {
   // 判定用 llmConfigError === null（Copilot r2 C）：Boolean(baseURL && modelId)
   // 会把纯空白串当 truthy —— 空白 baseURL + 有值 modelId 的形态会被误标
   // configured、抑制提醒，而获取链路的 llmConfigError 会拒绝这种配置。
-  const [llm, isOwner] = await Promise.all([
+  const [llm, isOwner, connectors] = await Promise.all([
     resolveAgentModelConfig(getAccountScopedSettings(accountId)),
     resolveIsOwner(repository, accountId),
-  ]);
-
-  // Poll only recorded health for a configured source; never probe here. Old
-  // health rows alone cannot make an unset or retired address appear configured.
-  const scopedSettings = getAccountScopedSettings(accountId);
-  const [pansouBaseUrl, pansouHealth] = await Promise.all([
-    getPanSouBaseUrl(scopedSettings),
-    scopedSettings.getSetting(PANSOU_HEALTH_SETTING_KEY),
+    listConnectorsForUi(repository, accountId), // Read recorded health; never probe on poll.
   ]);
   // update_available 只对站主存在（见 buildSettingsAttentionItems 的 isOwner
   // 门控），所以非站主不该付这份代价。徽章每 8s 轮询：传 updaterStatus:false 跳过
@@ -133,7 +125,7 @@ export async function loadSettingsAttentionSummary(options?: {
     })),
     brandLabel,
     llmConfigured: llmConfigError(llm) === null,
-    searchSource: { custom: Boolean(pansouBaseUrl), reachable: pansouHealth?.trim() !== "unhealthy" },
+    hasFaultedEnabledConnector: connectors.some((item) => item.enabled && item.lastHealth?.status === "fault"),
     availableUpdate,
     ...(workspace.activeStorageId ? { activeStorageId: workspace.activeStorageId } : {}),
   });

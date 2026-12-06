@@ -1,13 +1,14 @@
-// Research: how should the agent search PanSou for ANIME to actually land resources?
-// Read-only (PanSou search only, no 115). Compares keyword strategies per title so
+// Research: how should the agent search connector for ANIME to actually land resources?
+// Read-only (connector search only, no 115). Compares keyword strategies per title so
 // we can de-mechanize the prompt (esp. the 4K insistence).
 //
 //   npm run build:workflow && node scripts/anime-search-research.mjs
+import { createConnectorFromEnv } from "./discovery-provider.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-// Load repo-root .env (PANSOU_BASE_URL etc.) the same way next.config does.
+// Load repo-root .env (MEDIARY_CONNECTOR_URL etc.) the same way next.config does.
 try {
   const { readFileSync } = await import("node:fs");
   for (const line of readFileSync(path.join(repoRoot, ".env"), "utf8").split("\n")) {
@@ -22,8 +23,7 @@ try {
   }
 } catch {}
 
-const { createPanSouResourceProviderFromEnv } = await import(path.join(repoRoot, "packages/workflow/dist/index.js"));
-const provider = createPanSouResourceProviderFromEnv();
+const provider = createConnectorFromEnv();
 
 const QUALITY = /4k|2160|1080|720|bdrip|webrip|web-dl|hevc|x265|remux|uhd/i;
 function qualityBuckets(titles) {

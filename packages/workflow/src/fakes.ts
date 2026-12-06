@@ -43,7 +43,7 @@ export class FakeResourceProvider implements ResourceProvider {
   // `workflowRunId` is accepted for contract parity with real providers but does
   // NOT scope the id: the fake's per-instance counter is already unique within a
   // test, and stable `snapshot_N` ids keep fixtures readable. Cross-run id
-  // scoping is a content-hashing-provider concern, covered by the PanSou tests.
+  // scoping is a content-hashing-provider concern, covered by the connector tests.
   async search(input: { keyword: string; workflowRunId?: string }): Promise<ResourceSnapshot> {
     const error = this.keywordErrors[input.keyword];
     if (error !== undefined) {

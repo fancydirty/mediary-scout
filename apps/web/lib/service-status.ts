@@ -1,6 +1,5 @@
 // apps/web/lib/service-status.ts
-import { isRetiredPanSouBaseUrl } from "@media-track/workflow";
-import { resolveUserPanSouBaseUrl } from "./pansou-chain";
+import type { StoredConnectorItem } from "./connector-registry";
 
 /**
  * 设置 → 资源与服务 每个「服务块」头部的状态胶囊。输入是各服务的**生效配置**：
@@ -80,33 +79,17 @@ export function tmdbPills(input: { userKeySet: boolean; envKeySet: boolean }): S
   return [{ label: "代理兜底", tone: "neutral" }];
 }
 
-/** Optional PanSou service on the Compose network. */
-const BUNDLED_PANSOU_HOSTNAME = "pansou";
-
-function isBundledPanSou(baseURL: string): boolean {
-  try {
-    return new URL(baseURL).hostname === BUNDLED_PANSOU_HOSTNAME;
-  } catch {
-    return false; // 解析不了的地址不可能是自带容器
+/** Summarize enabled connectors without allowing parked entries to trigger warnings. */
+export function connectorOverviewPills(items: StoredConnectorItem[]): ServicePill[] {
+  if (items.length === 0) return [{ label: "未接入", tone: "off" }];
+  const enabled = items.filter((item) => item.enabled);
+  if (enabled.length === 0) return [{ label: "全部停用", tone: "off" }];
+  const pills: ServicePill[] = [{ label: `${enabled.length} 个已启用`, tone: "on" }];
+  if (enabled.some((item) => item.lastHealth?.status === "fault")) {
+    pills.push({ label: "连接异常", tone: "warn" });
+  } else if (enabled.some((item) => item.lastHealth?.status === "degraded")) {
+    pills.push({ label: "部分降级", tone: "warn" });
   }
-}
-
-/** PanSou：DB 优先于环境变量；未配置或已停用的地址不显示旧健康状态。 */
-export function pansouPills(input: {
-  dbBaseURL: string;
-  envBaseURL: string;
-  health: string | null;
-}): ServicePill[] {
-  const baseURL = resolveUserPanSouBaseUrl(input.dbBaseURL, { PANSOU_BASE_URL: input.envBaseURL });
-  if (!baseURL) return [{ label: "未配置", tone: "off" }];
-  if (isRetiredPanSouBaseUrl(baseURL)) return [{ label: "旧默认源已停用", tone: "warn" }];
-
-  const fromEnv = !input.dbBaseURL.trim();
-  const pills: ServicePill[] = isBundledPanSou(baseURL)
-    ? [{ label: "本地容器", tone: "on" }]
-    : [{ label: "自定义实例", tone: "on" }];
-  if (fromEnv) pills.push(ENV_SOURCE_PILL);
-  if (input.health === "unhealthy") pills.push({ label: "连不上", tone: "warn" });
   return pills;
 }
 
@@ -125,22 +108,10 @@ export function prowlarrPills(input: { baseURL: string; apiKeySet: boolean; from
   return [first, ...source, { label: "仅磁力盘", tone: "neutral" }];
 }
 
-/** 海搜：apikeySet 是 getHaisouApiKey 的生效值（DB → env HAISOU_API_KEY），
- *  fromEnv = 空的那项由 env 补上。「每天 100 次免费」写进胶囊，因为它是这个源
- *  最重要的使用约束 —— 额度用完会静默变成「没结果」。 */
-export function haisouPills(input: { apiKeySet: boolean; fromEnv: boolean }): ServicePill[] {
-  const first: ServicePill = input.apiKeySet
-    ? { label: "已接入", tone: "on" }
-    : { label: "未配置", tone: "off" };
-  const source = input.fromEnv && input.apiKeySet ? [ENV_SOURCE_PILL] : [];
-  return [first, ...source, { label: "每日 100 次免费", tone: "neutral" }];
-}
-
-/** 迅雷字幕：须主动启用。 */
-export function xunleiSubtitlePills(input: { enabled: boolean }): ServicePill[] {
-  return input.enabled
-    ? [{ label: "已开启", tone: "on" }, { label: "免 API Key", tone: "neutral" }]
-    : [{ label: "已关闭", tone: "off" }];
+export function connectorSubtitlePills(subtitleConnectorNames: string[]): ServicePill[] {
+  return subtitleConnectorNames.length
+    ? [{ label: `${subtitleConnectorNames.length} 个连接器`, tone: "on" }]
+    : [{ label: "未接入", tone: "off" }];
 }
 
 /** assrt：只有 DB 一层（getAssrtToken 不读 env），DB 里有没有 token 就是生效值。 */

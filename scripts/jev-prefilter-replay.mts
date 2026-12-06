@@ -1,6 +1,6 @@
 // scripts/jev-prefilter-replay.mts
 //
-// Two guards on the Jev prefilter, both offline (no acquisition, no 115, no PanSou):
+// Two guards on the Jev prefilter, both offline (no acquisition, no 115, no connector):
 //
 //   1. SENTINELS — a fixed set of hand-labelled titles that pin the question wording
 //      in jev-judge.ts. They encode the cases the wording was tuned for AND the case

@@ -78,7 +78,7 @@ curl -H "Authorization: Bearer $TOKEN" "$BASE/api/agent/config"
   "qualityPreference": "4K",
   "preferredLanguage": "zh",
   "dailySweepTime": "09:30",
-  "pansouBaseUrl": "…",
+  "connectors": [],
   "prowlarr": { "baseURL": "…", "apiKey": "***" },
   "tmdbApiKey": "***",
   "push": { "bark": "…", "serverchan": "***" },
@@ -123,7 +123,7 @@ curl -X PUT \
 - **不接受 `storages`**：改盘绑定要在桌面 app 做（QR/凭据交互无法 agent 化）。
 - **校验失败 → 400**：响应含具体字段名与失败原因，据此修正后重试。
 
-**可写字段（示例）**：`qualityPreference`、`preferredLanguage`、`dailySweepTime`、`pansouBaseUrl`、`llm.{baseURL,modelId,apiKey}`、`prowlarr.{baseURL,apiKey}`、`tmdbApiKey`、`push.{bark,serverchan,…}`。以 GET 返回的结构为准。
+**可写字段（示例）**：`qualityPreference`、`preferredLanguage`、`dailySweepTime`、`llm.{baseURL,modelId,apiKey}`、`prowlarr.{baseURL,apiKey}`、`tmdbApiKey`、`push.{bark,serverchan,…}`。`connectors` 为只读列表，包含地址、能力、启用状态和 `hasToken`，不会返回访问密钥。在「设置 → AI 与服务 → 资源连接器」添加或管理连接器。
 
 ---
 

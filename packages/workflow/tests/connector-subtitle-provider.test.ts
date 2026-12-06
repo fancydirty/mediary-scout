@@ -13,6 +13,7 @@ import {
   createLocalSubtitleLandingPort,
   createSqliteWorkflowRepository,
   createSubtitleProviderFromConfig,
+  downloadExternalSubtitleBytes,
   FakeResourceProviderV2,
   readLocalSubtitleFile,
   signConnectorSubtitleTicket,
@@ -23,7 +24,6 @@ import {
   verifyConnectorSubtitleTicket,
   XUNLEI_SYNTHETIC_MAX_ID,
   XUNLEI_SYNTHETIC_MIN_ID,
-  XunleiSubtitleProvider,
   type ConnectorSubtitleProviderOptions,
 } from "../src/index.js";
 
@@ -103,11 +103,10 @@ describe("connector subtitle search and detail", () => {
   it("isolates historical namespaces from connector IDs and bounds SubDL", async () => {
     const assrt = new AssrtSubtitleProvider({ token: "test", fetchJson: vi.fn() });
     const subdl = new SubdlSubtitleProvider({ apiKey: "test", fetchJson: vi.fn() });
-    const xunlei = new XunleiSubtitleProvider({ fetchJson: vi.fn() });
     const assrtDetail = vi.spyOn(assrt, "detail").mockResolvedValue([]);
     const subdlDetail = vi.spyOn(subdl, "detail").mockResolvedValue([]);
-    const xunleiDetail = vi.spyOn(xunlei, "detail").mockResolvedValue([]);
-    const composite = new CompositeSubtitleProvider({ assrt, subdl, xunlei });
+    const fetchImpl = transport();
+    const composite = new CompositeSubtitleProvider({ assrt, subdl, connectors: [new ConnectorSubtitleProvider(config(fetchImpl))] });
     for (const id of [SUBDL_SYNTHETIC_MIN_ID, SUBDL_SYNTHETIC_MAX_ID]) {
       expect(composite.resolveCandidateSource(id)).toBe("subdl");
       await composite.detail(id);
@@ -115,8 +114,8 @@ describe("connector subtitle search and detail", () => {
     }
     for (const id of [XUNLEI_SYNTHETIC_MIN_ID, XUNLEI_SYNTHETIC_MAX_ID]) {
       expect(composite.resolveCandidateSource(id)).toBe("xunlei");
-      await composite.detail(id);
-      expect(xunleiDetail).toHaveBeenCalledWith(id);
+      expect(await composite.detail(id)).toEqual([]);
+      expect(await composite.detailByCandidate({ id, source: "assrt", externalId: "https://legacy.example/old.srt" })).toEqual([]);
     }
     for (const id of [CONNECTOR_SYNTHETIC_MIN_ID, CONNECTOR_SYNTHETIC_MAX_ID]) {
       expect(composite.resolveCandidateSource(id)).toBe("connector");
@@ -125,6 +124,7 @@ describe("connector subtitle search and detail", () => {
     expect(composite.resolveCandidateSource(CONNECTOR_SYNTHETIC_MAX_ID + 1)).toBeUndefined();
     expect(subdlDetail).toHaveBeenCalledTimes(2);
     expect(assrtDetail).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it("authenticates ticket contents and enforces expiration at 30 minutes", () => {
@@ -155,6 +155,11 @@ describe("connector subtitle search and detail", () => {
     { filename: "Movie.ssa", text: "[Events]\nDialogue: 0,0:01:01,0:01:03,Hi\n" },
   ])("accepts subtitle cues in supported formats: $filename", (file) => {
     expect(ConnectorSubtitleFileSchema.safeParse(file).success).toBe(true);
+  });
+
+  it("rejects default network downloads for the historical subtitle source before parsing the URL", async () => {
+    await expect(downloadExternalSubtitleBytes("not a URL", { source: "xunlei", maxBytes: 1024 }))
+      .rejects.toThrow("LOCAL_SUBTITLE_DOWNLOAD_DISABLED: legacy subtitle source network download is retired");
   });
 
   it("lands inline UTF-8 through the real sandbox and SQLite store without downloading URLs or persisting tickets", async () => {

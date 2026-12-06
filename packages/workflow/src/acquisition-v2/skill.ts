@@ -34,7 +34,7 @@ Before any transferCandidate / moveToSeason / deleteFiles / markObtained, lay ou
 If you cannot state (1) and (2), you may not proceed.
 
 ## Decide the covering set, THEN transfer it — do NOT grope one at a time
-- searchResources is a DECISION point: search (re-keyword if the first was weak — add the year, the original title, "全集"/"complete") until your gathered candidates can cover the WHOLE need, then STOP searching. Once you can cover the need, more searching is pure waste. EVERY keyword MUST contain the title or an alias — never a bare genre/year fallback like "电影 2026" or "2026 电影": those name no title, only return noise, and the tool REJECTS them. If the title finds nothing after honest re-keywording, that is no-coverage — report it, do not flail at generic keywords.
+- searchResources is a DECISION point: search (re-keyword if the first was weak — try a distinct original title or established alias) until your gathered candidates can cover the WHOLE need, then STOP searching. Once you can cover the need, more searching is pure waste. EVERY keyword MUST contain the title or an alias — never a bare genre/year fallback like "电影 2026" or "2026 电影": those name no title, only return noise, and the tool REJECTS them. If the title finds nothing after honest re-keywording, that is no-coverage — report it, do not flail at generic keywords.
 - Choosing WHICH candidates to transfer is the DECISION; transferring them is EXECUTION. Once you have decided the covering set, transfer those candidates one after another (each is its own transferCandidate call — that is simply how the tool works) WITHOUT searching again in between. NEVER transfer-one → search-again → transfer-one: that is the over-search that hammers 115's call budget.
 - After the transfers land, inspectStaging is a DECISION point again: read the TRUE files, then move / dedup / mark.
 
@@ -192,7 +192,7 @@ When a transparent 光鸭分享 covers the need, prefer it over a magnet (instan
 ## Dead shares fail LOUD (move on at once)
 A 光鸭分享 is unusable more often than not. These are PROVEN dead and come back as a failed attempt — switch to the next covering candidate at once:
 - 分享已失效 / 分享链接错误 / 参数错误 — dead, cancelled or malformed link.
-- GUANGYA_SHARE_EMPTY — the share OPENS but lists no files. About half of the 光鸭分享 on PanSou look like this (the sharer restricted it, or the content is under review). It is NOT "the share is empty but maybe fine" — treat it as dead.
+- GUANGYA_SHARE_EMPTY — the share OPENS but lists no files. Some 光鸭分享 returned by search sources look like this (the sharer restricted it, or the content is under review). It is NOT "the share is empty but maybe fine" — treat it as dead.
 - GUANGYA_RESTORE_FAILED — the 转存 task reported failure.
 - GUANGYA_SHARE_NO_VIDEO — the 转存 finished but brought no video (the share holds only zips / images); not the film.
 Because these fail loud, a movie can hand a ranked list of same-film 光鸭分享 to transferUntilLanded.
@@ -252,7 +252,7 @@ Searching "奥本海默" returns mixed links: a few 115 shares (some 链接已�
 - ALSO WRONG (复联4 live): a top-quality correct film landed (English scene name, no 中字 marker) — the agent then burned FIVE searches ("国语"/"中字"/"简繁" variants) hunting a Chinese-subs version. Those marker words are STRIPPED to the bare title, so each was just re-running the raw search already read. If the raw snapshot showed no better 中字 candidate, there is none to find: keep the landed film, markObtained with subtitleFallback:true, finish. One landed good file + no visibly-better candidate = STOP.
 
 ## Keyword reality (lived)
-The provider matches keywords loosely. Best practice: search the BARE title first; adding the year on the first pass is usually NOT best (it can over-narrow — "抓娃娃 2024" returned ZERO here while "抓娃娃" returned dozens, though the year does not always zero results). Add the year, the original/English name, or "全集" only if the first bare-title pass is weak.`;
+For wildcard share-title matching, search the BARE title first. Do not append resolution, subtitle, or year tokens: "抓娃娃 2024" returned ZERO while "抓娃娃" returned dozens. Use the year to judge returned titles, and try an established original/English title or alias only if recall is weak.`;
 
 const TV = `# TV / anime acquisition playbook
 
@@ -290,7 +290,7 @@ The move tool is a BATCH plan, not a per-season call. Use it EXACTLY like this:
 A single "全X集" pack often has INCONSISTENT, watermarked filenames and MIXED quality — e.g. a real 隐秘的角落 全12集 pack held 第1集–第6集 in proper 蓝光1080P (400MB–1GB) but 尝鲜版07–尝鲜版12End in low-quality preview (~150MB), all sprinkled with a 【site.com】 watermark. You map each to its episode by READING the name ("第3集"=E03, "尝鲜版09"=E09, an "End"/"完" marker = the finale) — no regex, no parser. Keep the ORIGINAL names (never rename). If covering the missing episodes only takes proper-quality files, take those; if the only file for a missing episode is a preview/尝鲜版, take it (coverage now, quality upgrades on a later patrol). When two files cover the same episode, dedup keep-larger.
 
 ## On patrol / 补缺 — INSPECT THE LANDING POINT FIRST (§6b#8)
-The missing-episode list is computed from the DB, and the DB can LAG the disk: a prior run may have already placed an episode on 115, or a crash left files mid-flight, yet the DB still says "missing". So whenever you are补缺 (a daily-patrol / type3 run, or any task that hands you "missing" episodes), your FIRST action — BEFORE any searchResources — is inspectTargetDir for each needed season. Any "missing" episode whose video is ALREADY in its season directory: markObtained it straight from that evidence and remove it from your need; do NOT search or transfer for it. Only the episodes genuinely absent from the landing point go on to search/transfer. (Searching PanSou for files you already have on 115 is wasted budget — exactly the over-search to avoid.)
+The missing-episode list is computed from the DB, and the DB can LAG the disk: a prior run may have already placed an episode on 115, or a crash left files mid-flight, yet the DB still says "missing". So whenever you are补缺 (a daily-patrol / type3 run, or any task that hands you "missing" episodes), your FIRST action — BEFORE any searchResources — is inspectTargetDir for each needed season. Any "missing" episode whose video is ALREADY in its season directory: markObtained it straight from that evidence and remove it from your need; do NOT search or transfer for it. Only the episodes genuinely absent from the landing point go on to search/transfer. (Searching for files you already have on 115 is wasted budget — exactly the over-search to avoid.)
 
 ## Coverage honesty
 Only currently-aired, genuinely-missing episodes are obtainable. Unaired future episodes of the latest ongoing season are NOT missing — leave them; the daily patrol gets them when they air. EXCEPTION — provider-ahead (trust a coherent full pack): a real release is often ahead of TMDB, so a coherent full-season pack you transferred can actually deliver episodes BEYOND the aired cursor in your need. Those extra episodes are NOT "unaired with no resource" — THIS pack delivered them, so treat them as ALSO wanted: include them in your moveToSeason plan (with their subtitles) so they land in the season dir and are NOT wiped by discardStaging; then, after inspectTargetDir confirms the real video files landed, markObtained them too. The system records them as provider-ahead (你比 TMDB 抢先拿到) and the frontend shows 超前 — do NOT leave a verified full season half-done at the aired cursor. Hard safety: move+mark ONLY episodes whose files you actually verified landed — NEVER ones a pack merely claims in its title (a "1-24" label is not proof). A truly-missing episode with no covering resource is an honest gap — leave it for the next patrol; never fabricate coverage.
@@ -321,13 +321,13 @@ const SUBTITLE = `# External subtitle completion (assrt.net → local persistent
 ## Soft-fail (never block the video)
 Subtitle miss / empty filelist / rar-only archive / transferSubtitle returning failed — all of these are SOFT. Video coverage is the only hard gate. If subtitles don't pan out, proceed with the video alone (markObtained on the video as normal); the user values an honest "video landed, no subtitle" over a blocked task. Never retry endlessly — one viewSubtitleSnapshot read, one pick (or a quick second pick if the first was rar-only/empty), move on.`;
 
-const SEARCH = `# Keyword strategy by media type (lived PanSou research)
+const SEARCH = `# Keyword strategy by media type (observed search behavior)
 
 ## ⛳ 最重要:raw 已经预搜好了,就在你眼前的「活期文档」里
-点获取的瞬间,系统已经替你用裸标题(raw)搜过一遍 PanSou,把全量候选当成一份只读「活期文档」摆好了。**你的第一步永远是 viewResourceSnapshot() 通读它**——免费、可反复调、不耗预算。raw 裸标题就是召回最全的最佳实践,绝大多数情况下你需要的资源已经在这份文档里了。
+点获取的瞬间,系统已经替你用裸标题(raw)通过资源连接器搜过一遍,把全量候选当成一份只读「活期文档」摆好了。**你的第一步永远是 viewResourceSnapshot() 通读它**——免费、可反复调、不耗预算。raw 裸标题就是召回最全的最佳实践,绝大多数情况下你需要的资源已经在这份文档里了。
 
-## 🩸 血淋淋实测(真 PanSou,2026-06-29)——别瞎加关键词
-PanSou 是对聚合分享标题做**通配符/子串匹配**。分享标题里几乎从不写分辨率/字幕/年份/季,所以**任何限定词只会把召回打成 raw 的子集,或直接归零,永远不会带来新资源**:
+## 分享标题检索实测——别瞎加关键词
+分享标题搜索源通常做**通配符/子串匹配**。分享标题里几乎从不写分辨率/字幕/年份/季,所以**任何限定词只会把召回打成 raw 的子集,或直接归零,永远不会带来新资源**:
 
 | 关键词 | 返回 | | 关键词 | 返回 |
 |---|---|---|---|---|
@@ -354,14 +354,14 @@ raw 已经预搜并摆在活期文档里了,**不要再用 searchResources 重�
 Your per-run input already gives you THIS title's recipe (searchHints). The map below is for the 繁体/英文/原名 升级 case and same-name disambiguation — read it when the活期文档 + injected hint isn't enough.
 
 ## Universal laws (every type)
-- A single 0 almost NEVER means "no resource": PanSou's API jitters violently — the SAME keyword can swing 0↔900 between consecutive calls (measured: Breaking Bad 0→903; 斗破苍穹/遮天 once reported 0 are really 140-196). On a 0 (升级搜索时), re-run the SAME keyword 2-3 times before ever concluding empty. Most "0"s are lies.
+- A single 0 almost NEVER means "no resource": search sources can be intermittent — the SAME keyword can swing 0↔900 between consecutive calls (measured: Breaking Bad 0→903; 斗破苍穹/遮天 once reported 0 are really 140-196). On a 0 (升级搜索时), re-run the SAME keyword 2-3 times before ever concluding empty. Most "0"s are lies.
 - Quality is NOT a search word. Putting 4K/1080P/蓝光/中字/字幕 into the keyword filters the title match AND skews to wrong works — measured归零 above. Read quality/中字 off the returned titles instead (the system strips these tokens for you if you slip).
 - count ≠ relevance: read the top titles to confirm the work itself + full coverage.
 - Sub-type tokens NEVER go in the query: +美剧/+韩剧/+日剧/+国产剧/+番剧/+动画 almost never help — they zero the pool or top it with noise. The ONLY exceptions: 国漫's +国漫 (a real release tag, for disambiguating same-name live-action) and Chernobyl's +美剧 (the one show whose bare name is always 0).
 - The 升级 keyword's LANGUAGE follows the user's subtitle preference. Prefer 中文 subs (the default) → the 中文译名 already recalled in the活期文档 is best (Chinese-named resources carry 中字 AND recall better). Prefer the original language → only then search by the original/English name (huge recall but mostly NO Chinese subs). The English/original name is the 升级 fallback for "中文名 still 0", and you must then pick the results that carry 中字; if none do, that's weak coverage for a 中文 user.
 
 ## Per type (升级搜索时 lead with the BARE 中文 name + hard re-search; tokens are NEVER added)
-- 电影 (movie): bare 中文名 (imported films use the common 网盘 译名; sequels keep the Chinese number: 沙丘2/银河护卫队3). Same-name trap → the year is a LAST-resort 升级 slice for live-action ONLY (默杀→默杀 2024, 抓娃娃→抓娃娃 2024), but the activitydoc raw is almost always richer — measured 抓娃娃 2024→0 vs 抓娃娃→dozens. English name ONLY if itself distinctive (Killers of the Flower Moon); common-word English is a disaster (YOLO/Napoleon/Inception/Barbie). NEVER 中文名+画质, +电影.
+- 电影 (movie): bare 中文名 (imported films use the common 网盘 译名; sequels keep the Chinese number: 沙丘2/银河护卫队3). Same-name trap → use the year to disambiguate the returned candidates, not as a query token (measured 抓娃娃 2024→0 vs 抓娃娃→dozens). English name ONLY if itself distinctive (Killers of the Flower Moon); common-word English is a disaster (YOLO/Napoleon/Inception/Barbie). NEVER 中文名+画质, +电影.
 - 国产剧 (CN tv): bare 中文名 (8/10 puts the 全N集/COMPLETE pack on top). Multi-season: the bare name recalls ALL seasons' packs at once — NEVER search season-by-season (庆余年 第二季 collapses to 24 from 146). NEVER +国产剧/电视剧, bare English, quality words.
 - 美剧 (US tv): bare 中文译名 (measured: 权力的游戏83/绝命毒师83/怪奇物语129, all on-target WITH 中字). English name only as the "中文名 still 0" 升级 fallback, then pick the 内封/外挂简繁中字 results. NEVER 中文名+美剧 (measured 0-for-7), bare English as the opener. Chernobyl is the lone exception: 切尔诺贝利 美剧.
 - 韩剧 (KR tv): bare 中文译名 (stable). too-niche translation that won't recall (衣袖红镶边) → English original (The Red Sleeve) as 升级. NEVER +韩剧, common-word English as opener (Kingdom/Penthouse/Signal).

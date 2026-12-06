@@ -1,6 +1,6 @@
 /**
  * Dead-link identity + detection. A "dead link" is a resource (115 share or
- * magnet) we have PROVEN cannot give us the file — so PanSou results matching a
+ * magnet) we have PROVEN cannot give us the file — so search results matching a
  * dead key are filtered out before the agent ever sees them, and we never burn a
  * transfer on them again. Recording must be CONSERVATIVE: a false positive hides
  * a real resource forever, so we only record on deterministic death signals.
@@ -73,7 +73,7 @@ const MAGNET_BTIH = /btih:([0-9a-fA-F]{40})/;
  * The stable identity for a resource url, used BOTH to record a dead link and to
  * match candidates against the dead set. A 115 share is keyed by its share code
  * (host / password / #fragment are irrelevant); a magnet by its lowercased 40-hex
- * infohash (junk PanSou glues on, e.g. a trailing "2160P", is ignored by the
+ * infohash (junk from search results, e.g. a trailing "2160P", is ignored by the
  * fixed-width match). Returns null for anything we cannot identify — we never key
  * the unknown.
  */

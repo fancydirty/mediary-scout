@@ -1,6 +1,6 @@
 ---
 name: clawd-media-track
-description: "Resource tracking and acquisition workflow for media resources. MUST use when the user asks to get, add, track, monitor, search, acquire, transfer, or initialize movies, TV shows, anime, Pansou resources, or 115 cloud storage items with the clawd-media-track system. For every clawd-media-track task: first read mandatory references in order, identify task type (Type 1/2/3), output step-labeled checkpoints, wait for explicit user confirmation before any side-effecting action, and verify side effects after execution."
+description: "Resource tracking and acquisition workflow for media resources. MUST use when the user asks to get, add, track, monitor, search, acquire, transfer, or initialize movies, TV shows, anime, resources from a configured connector, or 115 cloud storage items with the clawd-media-track system. For every clawd-media-track task: first read mandatory references in order, identify task type (Type 1/2/3), output step-labeled checkpoints, wait for explicit user confirmation before any side-effecting action, and verify side effects after execution."
 ---
 
 # clawd-media-track Skill
@@ -85,7 +85,7 @@ If any hard rule is violated, stop and report failure instead of improvising.
 
 - Project directory: skill repo root
 - Python runtime: `./.venv/bin/python`
-- Auth/config: constructors read environment-backed config; do not hardcode cookies, tokens, base URLs, or CIDs in the skill
+- Auth/config: do not hardcode cookies, tokens, base URLs, or CIDs. The app searches only through sources configured in Settings. The Python helpers can bind reviewed hits into a transfer plan; they no longer provide a search client. For app-managed acquisition, use `skills/mediary-scout/SKILL.md`.
 
 ## File Map
 

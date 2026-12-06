@@ -973,7 +973,7 @@ async function defaultPan123Fetch(
   contentType?: string | null;
 }> {
   // HARD project rule "新外部HTTP一律带超时": a bare fetch with no AbortController
-  // hung the whole app in the PanSou incident.
+  // hung the whole app in a search-provider outage.
   const requestInit: RequestInit = {
     method: init.method,
     headers: init.headers,

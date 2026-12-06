@@ -50,10 +50,10 @@ describe("DOCKER_MIRROR 覆盖全部 Docker Hub 镜像", () => {
     expect(envExample).toMatch(/^DOCKER_MIRROR=$/m);
   });
 
-  it("pansou 不受影响(它走 ghcr.io,墙内通常可直连)", () => {
-    const line = compose.split("\n").find((l) => l.includes("pansou-web"));
-    expect(line).toContain("ghcr.io");
-    expect(line).not.toContain("DOCKER_MIRROR");
+  it("uses the connector adapter without bundling a search container", () => {
+    expect(compose).toMatch(/^\s+MEDIA_TRACK_WORKFLOW_ADAPTER: connector$/m);
+    expect(compose).not.toMatch(/^\s+pansou:/m);
+    expect(compose).not.toContain("pansou-web");
   });
 
   it("connect.sh 能识别真实的 Docker Hub 报错并给出解法", () => {

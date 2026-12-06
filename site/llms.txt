@@ -10,15 +10,15 @@
 
 ## Features
 
-- **Unified library:** Organize your existing media with TMDB metadata and see which drive stores each movie or episode.
-- **Direct playback:** Stream via HTTP 302 redirects or connect compatible players through Virtual Emby. No drive mounts or STRM files are required.
+- **Unified library:** Organize tracked titles with TMDB metadata and index existing drive folders for Virtual Emby.
+- **Playback:** 115, 123Pan, GuangYaPan, and Tianyi support HTTP 302 redirects on LAN and remotely. Quark and UC stream through a local server proxy on LAN only and are disabled for remote playback. Compatible players can browse via Virtual Emby without drive mounts or STRM files.
 - **Cue:** An AI cinema companion for film conversations and recommendations. Supports user-configured OpenAI-compatible models.
 - **Optional automated tracking:** Resource search is not configured by default. Connect your own authorized resource services to enable tracking. Optional subtitle services are configured separately.
 - **Write protection:** Optional workflows check available drive space and restrict writes to designated locations.
 
 ## Guides
 
-- [Cloud drive comparison](https://mediaryscout.app/guides/which-cloud-drive/): Supported drive features and login methods.
+- [Cloud Drive Capability Comparison](https://mediaryscout.app/guides/which-cloud-drive/): Supported drive features and login methods.
 - [Cloud drive setup](https://mediaryscout.app/guides/cloud-drive-setup/): Connect a drive and configure optional services.
 - [Docker and NAS deployment](https://mediaryscout.app/guides/docker-nas-deploy/): Set up and update a self-hosted instance.
 - [Virtual Emby](https://github.com/fancydirty/mediary-scout/blob/main/docs/virtual-emby.md): Connect compatible players.

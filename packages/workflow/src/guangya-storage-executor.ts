@@ -270,7 +270,7 @@ export class GuangYaStorageExecutor implements StorageExecutor {
    *  item (a folder restores whole) → poll the restore task → reread the target.
    *  A share that is PROVEN unusable fails LOUD as a `failed` attempt so the agent
    *  switches candidates at once (dead 201, malformed 112/200, unlistable — the empty
-   *  list half the real PanSou links return — or a task that reports a non-running
+   *  list some returned share links return — or a task that reports a non-running
    *  failure status). A restore still RUNNING when the poll window ends is NOT dead:
    *  there is no cancel call and it may land later, so it comes back as
    *  `no_target_change` (GUANGYA_RESTORE_TIMEOUT) — transferUntilLanded stops on
@@ -292,7 +292,7 @@ export class GuangYaStorageExecutor implements StorageExecutor {
       if (!client.getShareAccessToken || !client.listShareFiles || !client.restoreShare || !client.getTaskStatus) {
         throw new Error("GUANGYA_SHARE_UNSUPPORTED: client has no share-transfer methods");
       }
-      // PanSou's password field wins over one embedded in the url (same as 夸克/天翼/123).
+      // The candidate's password field wins over one embedded in the url (same as 夸克/天翼/123).
       const code = stringValue(input.candidate.providerPayload["password"]) || input.share.code;
       const accessToken = await client.getShareAccessToken(input.share.shareId, code);
       const rootItems = await client.listShareFiles(accessToken, "");

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
+import { revalidatePath } from "next/cache";
 import {
   createSubtitleProviderFromConfig,
   DEFAULT_ACCOUNT_ID,
@@ -113,13 +114,42 @@ describe("discovery configuration at the queue and provider boundaries", () => {
     await expect(rt.queueCandidateTracking("tmdb_movie_1", undefined, accountId)).resolves.toEqual({ status: "unsupported", message: expect.stringContaining("尚未连接可用网盘") });
   });
 
-  it("keeps explicitly configured legacy share sources until their migration", async () => {
+  it("reports legacy settings for migration only and clears them on dismissal", async () => {
     await attachDrive(repo, "quark");
-    await repo.setAccountSetting(accountId, "pansou_base_url", "https://legacy.example");
-    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toEqual({ eligible: true, channels: ["quark"] });
-    await repo.setAccountSetting(accountId, "pansou_base_url", "");
-    await repo.setAccountSetting(accountId, "haisou_api_key", "local-key");
-    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toEqual({ eligible: true, channels: ["quark"] });
+    const keys = ["pansou_base_url", "haisou_api_key", "pansou_last_probe"];
+    for (const key of keys) {
+      await repo.setAccountSetting(accountId, key, " legacy value ");
+      await repo.setSetting(key, " global legacy value ");
+    }
+    await repo.setAccountSetting(accountId, "subdl_api_key", "keep me");
+    const env = { ...live, PANSOU_BASE_URL: "https://legacy.example", HAISOU_API_KEY: "legacy-key" };
+    await expect(rt.hasLegacyDiscoveryConfigHint(accountId, env)).resolves.toEqual({ hasDbLegacy: true, hasEnvLegacy: true });
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env })).resolves.toMatchObject({ eligible: false, code: "no_connector_configured" });
+    const provider = await rt.getWorkerResourceProvider(rt.getAccountScopedSettings(accountId), "quark");
+    await expect(provider.search({ keyword: "Movie" })).resolves.toMatchObject({ provider: "unconfigured" });
+
+    const { dismissLegacyDiscoveryUpgradeHintAction } = await import("../app/actions");
+    await expect(dismissLegacyDiscoveryUpgradeHintAction()).resolves.toEqual({ ok: true });
+    expect(revalidatePath).toHaveBeenCalledWith("/settings");
+    for (const key of keys) {
+      expect(await repo.getAccountSetting(accountId, key)).toBe("");
+      expect(await repo.getSetting(key)).toBeNull();
+    }
+    expect(await repo.getAccountSetting(accountId, "subdl_api_key")).toBe("keep me");
+    await expect(rt.hasLegacyDiscoveryConfigHint(accountId, env)).resolves.toEqual({ hasDbLegacy: false, hasEnvLegacy: true });
+    await expect(rt.hasLegacyDiscoveryConfigHint(accountId, { ...live, PANSOU_BASE_URL: " " })).resolves.toEqual({ hasDbLegacy: false, hasEnvLegacy: false });
+  });
+
+  it("refuses legacy cleanup when the account is not the owner", async () => {
+    await repo.setAccountSetting(accountId, "pansou_base_url", "account value");
+    await repo.setSetting("haisou_api_key", "global value");
+    vi.spyOn(rt, "isAccountOwner").mockResolvedValue(false);
+    vi.mocked(revalidatePath).mockClear();
+    const { dismissLegacyDiscoveryUpgradeHintAction } = await import("../app/actions");
+    await expect(dismissLegacyDiscoveryUpgradeHintAction()).resolves.toMatchObject({ ok: false });
+    expect(await repo.getAccountSetting(accountId, "pansou_base_url")).toBe("account value");
+    expect(await repo.getSetting("haisou_api_key")).toBe("global value");
+    expect(revalidatePath).not.toHaveBeenCalled();
   });
 
   it("preserves explicit fake search even with live 115 storage and infers live search only for blank settings", async () => {

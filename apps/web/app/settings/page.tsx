@@ -35,9 +35,10 @@ import { getVirtualEmbyBackfillStatus } from "../../lib/virtual-emby-backfill-ru
 import { LlmConfigForm } from "../../components/llm-config-form";
 import { TmdbApiKeyForm } from "../../components/tmdb-api-key-form";
 import { AssrtTokenForm } from "../../components/assrt-token-form";
-import { SubdlApiKeyForm, XunleiSubtitlesToggle } from "../../components/subtitle-sources-form";
+import { SubdlApiKeyForm } from "../../components/subtitle-sources-form";
 import { ProwlarrConfigForm } from "../../components/prowlarr-config-form";
-import { HaisouConfigForm } from "../../components/haisou-config-form";
+import { ConnectorConfigPanel, LegacyDiscoveryUpgradeNotice } from "../../components/connector-config-panel";
+import { listConnectorsForUi } from "../../lib/connector-registry";
 import { JevPrefilterForm } from "../../components/jev-prefilter-form";
 import { ServiceBlock } from "../../components/service-block";
 import { AgentMemoryNotes, AgentMemoryStats } from "../../components/agent-memory-panel";
@@ -50,17 +51,15 @@ import {
 } from "../../lib/agent-memory-server";
 import {
   assrtPills,
-  haisouPills,
+  connectorOverviewPills,
+  connectorSubtitlePills,
   isEnvBackedValue,
   jevPills,
   llmPills,
-  pansouPills,
   prowlarrPills,
   subdlPills,
   tmdbPills,
-  xunleiSubtitlePills,
 } from "../../lib/service-status";
-import { PanSouConfigForm } from "../../components/pansou-config-form";
 import { DailySweepForm } from "../../components/daily-sweep-form";
 import { PatrolConcurrencyForm } from "../../components/patrol-concurrency-form";
 import { PatrolNowButton } from "../../components/patrol-now-button";
@@ -77,7 +76,9 @@ import {
 import {
   getAccountConnectedStorages,
   getAccountScopedSettings,
-  getAccountSubtitleConfig,
+  getAssrtToken,
+  getSubdlApiKey,
+  hasLegacyDiscoveryConfigHint,
   getCurrentAccountId,
   isRemoteRequest,
   getDailySweepTimes,
@@ -91,8 +92,6 @@ import {
   getLlmConfig,
   TMDB_API_KEY_SETTING_KEY,
   getProwlarrConfig,
-  HAISOU_API_KEY_SETTING_KEY,
-  getHaisouApiKey,
   resolveAgentModelConfig,
   getJevConfig,
   getJevBaseUrlOverride,
@@ -101,14 +100,11 @@ import {
   JEV_API_KEY_SETTING_KEY,
   JEV_BASE_URL_SETTING_KEY,
   JEV_MODEL_SETTING_KEY,
-  PANSOU_BASE_URL_SETTING_KEY,
-  PANSOU_HEALTH_SETTING_KEY,
   resolveGlobalWorkspace,
 } from "../../lib/workflow-runtime";
 import {
   brandSupportsProwlarr,
   brandsSupportingProwlarr,
-  isRetiredPanSouBaseUrl,
   ensureVirtualEmbyToken,
   formatDriveSpaceSummary,
   FREE_LLM_PRESET,
@@ -514,11 +510,10 @@ async function ResourceProviderSection() {
   await connection();
   const accountId = await getCurrentAccountId();
   const repository = getAccountScopedSettings(accountId);
-  const pansouBaseURL = (await repository.getSetting(PANSOU_BASE_URL_SETTING_KEY)) ?? "";
-  const pansouHealth = (await repository.getSetting(PANSOU_HEALTH_SETTING_KEY)) ?? "";
-  const haisouApiKeySet = Boolean((await repository.getSetting(HAISOU_API_KEY_SETTING_KEY))?.trim());
-  // The form shows DB state; the pill follows what the worker mounts (DB → env).
-  const haisouFromEnv = !haisouApiKeySet && Boolean((await getHaisouApiKey(repository))?.trim());
+  const [connectors, legacyHint] = await Promise.all([
+    listConnectorsForUi(getWorkflowRepository(), accountId),
+    hasLegacyDiscoveryConfigHint(accountId),
+  ]);
   // Ownership-tier isolated Prowlarr reads (never raw `repository.getSetting` on PROWLARR_*):
   // `prowlarrDb` reads DB-only config; `prowlarr` applies DB → env fallback for the pill.
   const [prowlarrDb, prowlarr] = await Promise.all([
@@ -541,58 +536,19 @@ async function ResourceProviderSection() {
       <div className="mb-5">
         <h2 className="m2-card-title">
           <Radio size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
-          <span>资源提供商</span>
+          <span>资源连接器</span>
         </h2>
-        <p className="m2-card-note">
-          {showProwlarr
-            ? "按需接入你自己的搜索服务，为自动追踪提供候选。"
-            : "按需接入你自己的搜索服务。当前网盘不支持磁力离线，因此不显示 Prowlarr。"}
-        </p>
+        <p className="m2-card-note">接入兼容 Mediary Connector 协议的外部搜索服务；官方默认不内置任何片源搜索源。</p>
       </div>
+      <LegacyDiscoveryUpgradeNotice legacyHint={legacyHint} connectorCount={connectors.length} />
       <div>
         <ServiceBlock
-          name="网盘搜索（PanSou，可选）"
-          collapsible
-          defaultOpen={Boolean(pansouBaseURL.trim()) || pansouHealth === "unhealthy"}
-          pills={pansouPills({
-            dbBaseURL: pansouBaseURL,
-            envBaseURL: process.env.PANSOU_BASE_URL ?? "",
-            health: pansouHealth,
-          })}
-          summary="填写你自己的 PanSou 服务地址。"
-          details={
-            <p className="m-0">
-              留空并保存会清除设置页覆盖值。如果部署时设置了 PANSOU_BASE_URL，则使用该地址；否则不启用 PanSou。
-            </p>
-          }
+          name="外部资源连接器"
+          collapsible={false}
+          pills={connectorOverviewPills(connectors)}
+          summary="粘贴连接器地址即可自动识别支持的网盘频道、磁力与免 Key 字幕能力。"
         >
-          <PanSouConfigForm baseURL={isRetiredPanSouBaseUrl(pansouBaseURL) ? "" : pansouBaseURL} />
-        </ServiceBlock>
-        <ServiceBlock
-          name="海搜 (haisou)"
-          collapsible
-          defaultOpen={haisouApiKeySet}
-          pills={haisouPills({ apiKeySet: haisouApiKeySet || haisouFromEnv, fromEnv: haisouFromEnv })}
-          summary="可选的第三方搜索服务，使用你自己的 API Key 接入。"
-          details={
-            <>
-              <p className="m-0">
-                此接入使用服务方的开放接口，只需填写 API Key，不需要登录账号或粘贴 cookie。
-              </p>
-              <p className="m-0">
-                <b>每天前 100 次免费</b>，之后阶梯计费（约 $0.0001/次）。按常规用量（每天巡检一两个时间点）够用；如果巡检时间点很密或同时追很多部，可能会碰到额度上限。额度用完后该源会返回「没结果」而不是报错，适合作为主力源的补充。
-              </p>
-              <p className="m-0">
-                取 Key：{" "}
-                <a href="https://www.idatariver.com/zh-cn/console/apikeys" target="_blank" rel="noopener noreferrer">
-                  idatariver 控制台 → API Keys <ExternalLink size={12} aria-hidden />
-                </a>{" "}
-                （注册免费，选中 haisou API 项目即可）
-              </p>
-            </>
-          }
-        >
-          <HaisouConfigForm apiKeySet={haisouApiKeySet} />
+          <ConnectorConfigPanel connectors={connectors} />
         </ServiceBlock>
         {showProwlarr ? (
           <ServiceBlock
@@ -608,7 +564,7 @@ async function ResourceProviderSection() {
             details={
               <>
                 <p className="m-0">
-                  Prowlarr 是索引器聚合器：用它把你的公共/私有种子站统一成一个 API，找片时会把磁力候选与网盘搜索结果合并挑选。磁力靠网盘秒传瞬时转存。不填则只用内置网盘搜索。留空 API Key 不改动已保存的值。
+                  Prowlarr 是索引器聚合器：用它把你的公共/私有种子站统一成一个 API，找片时会把磁力候选与网盘搜索结果合并挑选。磁力靠网盘秒传瞬时转存。不填则仅使用上方已接入的资源连接器。留空 API Key 不改动已保存的值。
                 </p>
                 <p className="m-0">
                   了解 Prowlarr{" "}
@@ -629,11 +585,18 @@ async function ResourceProviderSection() {
 
 async function SubtitleSourceSection() {
   await connection();
-  const repository = getAccountScopedSettings(await getCurrentAccountId());
-  const subtitleCfg = await getAccountSubtitleConfig(repository);
-  const xunleiEnabled = subtitleCfg.xunleiEnabled;
-  const tokenSet = Boolean(subtitleCfg.assrtToken);
-  const subdlKeySet = Boolean(subtitleCfg.subdlApiKey);
+  const accountId = await getCurrentAccountId();
+  const repository = getAccountScopedSettings(accountId);
+  const [connectors, assrtToken, subdlApiKey] = await Promise.all([
+    listConnectorsForUi(getWorkflowRepository(), accountId),
+    getAssrtToken(repository),
+    getSubdlApiKey(repository),
+  ]);
+  const subtitleConnectorNames = connectors
+    .filter((item) => item.enabled && item.manifest.capabilities.subtitles === "text-v1")
+    .map((item) => item.manifest.name);
+  const tokenSet = Boolean(assrtToken);
+  const subdlKeySet = Boolean(subdlApiKey);
 
   return (
     <section className="m2-card m2-form-col">
@@ -645,19 +608,15 @@ async function SubtitleSourceSection() {
         <p className="m2-card-note">可选的外挂字幕服务。启用或配置后才会查询，字幕保存到本地。</p>
       </div>
       <div>
-        <ServiceBlock
-          name="迅雷中文字幕（可选）"
-          collapsible={false}
-          pills={xunleiSubtitlePills({ enabled: xunleiEnabled })}
-          summary="启用后可匹配中文简体或双语 .srt / .ass 字幕，无需 API Key。"
-          details={
-            <p className="m-0">
-              调用迅雷公开字幕索引按片名与剧集号匹配字幕文件，直接下载保存到本地持久化卷并自动转码，网页播放器、桌面端与直连播放器开箱即可加载。若同时配置了伪射手或 SubDL，会多源并行合并候选。
-            </p>
-          }
-        >
-          <XunleiSubtitlesToggle initialEnabled={xunleiEnabled} />
-        </ServiceBlock>
+        {subtitleConnectorNames.length > 0 ? (
+          <ServiceBlock
+            name="连接器免 Key 字幕"
+            collapsible={false}
+            pills={connectorSubtitlePills(subtitleConnectorNames)}
+            summary={`已通过资源连接器（${subtitleConnectorNames.join("、")}）提供中文字幕检索与 UTF-8 直传落盘。`}
+            children={null}
+          />
+        ) : null}
 
         <ServiceBlock
           name="assrt.net 字幕"

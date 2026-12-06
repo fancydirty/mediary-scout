@@ -154,7 +154,7 @@ async function defaultPan123QrFetch(
   init: { method: string; headers: Record<string, string> },
 ): Promise<Pan123QrRawResponse> {
   // HARD project rule: every new external HTTP call carries a timeout (a bare
-  // fetch hung the whole app in the PanSou incident).
+  // fetch hung the whole app in a search-provider outage).
   const res = await fetch(url, {
     method: init.method,
     headers: init.headers,

@@ -1,5 +1,5 @@
 // Behavioral verification of the Chinese-subtitle SELECTION fix.
-// Runs a REAL movie acquisition (default account / real 115 TEST root / real PanSou /
+// Runs a REAL movie acquisition (default account / real 115 TEST root / real connector /
 // real agent) with preferredLanguage=中文 + quality=medium, and asserts on what the
 // AGENT SELECTED (snap.decisions): for a title whose 115-reachable recall has BOTH an
 // English scene rip (Name.Year...-GROUP, no 中文 subs) AND a Chinese-community 中字
@@ -144,7 +144,7 @@ try {
     break;
   }
 
-  if (!chosen) { console.log("\nINCONCLUSIVE: no target's 115 recall had BOTH an English-scene AND a 中字 candidate this run (PanSou jitter / brand filter). Re-run."); failed++; }
+  if (!chosen) { console.log("\nINCONCLUSIVE: no target's 115 recall had BOTH an English-scene AND a 中字 candidate this run (connector jitter / brand filter). Re-run."); failed++; }
 } finally {
   await pool.end();
 }

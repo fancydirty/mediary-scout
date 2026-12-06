@@ -21,7 +21,7 @@ export interface MetadataProvider {
 export interface ResourceProvider {
   /**
    * `workflowRunId`, when given, namespaces the returned snapshot/candidate ids
-   * to that run. Content-hashing providers (PanSou) otherwise yield the SAME id
+   * to that run. Content-hashing providers otherwise yield the SAME id
    * for identical results across runs, so a re-acquisition collides on the
    * global resource_snapshots primary key and the second run's snapshot is lost
    * — the same reason transfer-attempt ids are run-scoped.
