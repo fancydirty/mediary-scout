@@ -15,6 +15,7 @@ import {
   type CueBrainDocRecord,
   type CueWorkspaceFileRecord,
 } from "../../lib/cue/shared";
+import { MUSE_BRAIN_DOC_SPECS } from "../../lib/cue/workspace-templates";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { useIsDesktop } from "../../lib/use-is-desktop";
 import { Button } from "../ui/button";
@@ -108,10 +109,15 @@ export type MuseCompanionInspectorProps = CueCompanionInspectorProps;
 function legacyFiles({ brainDocs, memories }: CueCompanionInspectorProps): FileRecord[] {
   const soul = brainDocs?.find((file) => file.id === "soul");
   const user = brainDocs?.find((file) => file.id === "user");
+  const customUser =
+    user?.content?.trim() && user.content.trim() !== MUSE_BRAIN_DOC_SPECS.user.defaultContent.trim()
+      ? user.content.trim()
+      : "";
   const avoidLines = memories?.filter((entry) => /^avoid:/.test(entry.key)).map((entry) => `- ${entry.content}`) ?? [];
+  const langLines = memories?.filter((entry) => /^language:/.test(entry.key)).map((entry) => `- ${entry.content}`) ?? [];
   const tasteLines = memories?.filter((entry) => /^taste:/.test(entry.key)).map((entry) => `- ${entry.content}`) ?? [];
   const base = { builtin: true, locked: false, deletable: false, resettable: true, readToken: "", summary: "", updatedAt: null };
-  const hasTaste = Boolean(user?.content?.trim() || tasteLines.length > 0);
+  const hasTaste = Boolean(customUser || tasteLines.length > 0);
   const out: FileRecord[] = [
     { ...base, kind: "root", path: "SOUL.md", slug: "soul", title: "影伴性格", subtitle: "语气风格与审美立场", content: soul?.content ?? "", updatedAt: soul?.updatedAt ?? null, maxChars: MAX_CUE_BRAIN_DOC_CHARS },
     {
@@ -124,10 +130,11 @@ function legacyFiles({ brainDocs, memories }: CueCompanionInspectorProps): FileR
       content: [
         "# 记忆索引",
         ...(avoidLines.length > 0 ? ["## 明确避雷", ...avoidLines] : []),
+        ...(langLines.length > 0 ? ["## 选源、字幕与免打扰规则", ...langLines] : []),
         ...(hasTaste ? ["## 专题记忆索引", "- [观影口味与常驻偏好](memories/taste-profile.md) — 常驻偏爱的导演、题材风格与观影习惯"] : []),
       ].join("\n\n"),
       updatedAt: user?.updatedAt ?? null,
-      maxChars: 3200,
+      maxChars: 4800,
     },
   ];
   if (hasTaste) {
@@ -142,7 +149,7 @@ function legacyFiles({ brainDocs, memories }: CueCompanionInspectorProps): FileR
       title: "观影口味与常驻偏好",
       subtitle: "常驻偏爱的导演、题材风格与观影习惯",
       summary: "常驻偏爱的导演、题材风格与观影习惯",
-      content: ["# 观影口味与常驻偏好", user?.content, ...tasteLines].filter(Boolean).join("\n\n"),
+      content: ["# 观影口味与常驻偏好", customUser, ...tasteLines].filter(Boolean).join("\n\n"),
       updatedAt: user?.updatedAt ?? null,
       maxChars: 6000,
     });
@@ -795,7 +802,7 @@ function MarkdownEditor({ title, subtitle, path, content, maxChars, description,
           ) : null}
         </div>
         <TabsContent value="read" className="m-0 min-h-0 overflow-y-auto px-5 py-4">
-          {content.trim() ? <CueMarkdown onOpenWorkspacePath={onOpenPath}>{content}</CueMarkdown> : <p className="text-sm text-[var(--m2-ink-3)]">这份档案还没有正文。</p>}
+          {content.trim() ? <CueMarkdown disabled={disabled} onOpenWorkspacePath={onOpenPath}>{content}</CueMarkdown> : <p className="text-sm text-[var(--m2-ink-3)]">这份档案还没有正文。</p>}
         </TabsContent>
         <TabsContent value="edit" className="m-0 min-h-0 flex-1">
           <form className="flex h-full min-h-0 flex-col" onSubmit={(e) => {

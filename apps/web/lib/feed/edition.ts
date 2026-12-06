@@ -168,7 +168,7 @@ export function computeCueEditionStateFingerprint(input: {
     .join("|");
 
   const workspaceSig = (input.workspaceFiles ?? [])
-    .filter((f) => f.path === "MEMORY.md" || f.kind === "memory")
+    .filter((f) => f.path === "SOUL.md" || f.path === "MEMORY.md" || f.kind === "memory")
     .map((f) => `${f.path}:${f.readToken}`)
     .sort()
     .join("|");
@@ -671,15 +671,19 @@ function parseCuratorialAngles(rawText: string): CuratorialAngle[] {
 
 async function planCuratorialAnglesWithLlm(input: {
   model: LanguageModel;
+  soulDoc: string;
   userDoc: string;
   proactiveDoc: string;
-  memories: readonly UserMemoryRecord[];
+  memories: ReadonlyArray<Pick<UserMemoryRecord, "key" | "content"> & { path?: string; title?: string }>;
   librarySummary: string;
   signal?: AbortSignal | undefined;
 }): Promise<CuratorialAngle[]> {
   const memoryLines =
     input.memories.length > 0
-      ? input.memories.slice(0, 30).map((m) => `- [${m.key}] ${m.content}`).join("\n")
+      ? input.memories
+          .slice(0, 30)
+          .map((m) => `- [${m.title ? `${m.title} · ${m.key.split(":")[0]}` : m.key}] ${m.content}`)
+          .join("\n")
       : "（暂无已记录记忆）";
 
   const timeoutSig = AbortSignal.timeout(STEP1_ANGLE_TIMEOUT_MS);
@@ -688,7 +692,7 @@ async function planCuratorialAnglesWithLlm(input: {
     abortSignal: input.signal ? AbortSignal.any([timeoutSig, input.signal]) : timeoutSig,
     system: [
       "你是巡影（Mediary）私人影院主厨策展人「影伴 Cue」，正在为今日刊期规划 Step 1 选片切面。",
-      "请结合主人的记忆索引、专题口味记忆与片库脉络，拟定 3 到 4 个视角互补的策展切面（兼顾核心心头好与值得拓展的审美邻域，跨 movie / tv / anime 合理分布，除非主人明确排斥某类）。",
+      "请结合主人的审美性格、记忆索引、专题口味记忆与片库脉络，拟定 3 到 4 个视角互补的策展切面（兼顾核心心头好与值得拓展的审美邻域，跨 movie / tv / anime 合理分布，除非主人明确排斥某类）。",
       "TMDB 类型 ID 速查：",
       "- Movie (`mediaKind: \"movie\"`): 878 科幻, 9648 悬疑, 80 犯罪, 53 惊悚, 18 剧情, 35 喜剧, 16 动画, 99 纪录, 36 历史, 14 奇幻, 28 动作, 12 冒险, 10749 爱情, 10752 战争, 27 恐怖",
       "- TV / Anime (`mediaKind: \"tv\" | \"anime\"`): 10765 科幻奇幻, 9648 悬疑, 80 犯罪, 18 剧情, 35 喜剧, 16 动画, 99 纪录, 10759 动作冒险, 10768 战争政治",
@@ -700,6 +704,7 @@ async function planCuratorialAnglesWithLlm(input: {
       '只输出严格 JSON：{"angles":[{"angleLabel":"冷峻近未来科幻","mediaKind":"movie","seedTmdbId":693134,"withGenres":[878,18],"withoutGenres":[27],"originalLanguage":"en","minYear":2010,"maxYear":2026,"sortBy":"vote_average.desc"}]}',
     ].join("\n"),
     prompt: [
+      `<soul_principles>\n${input.soulDoc.slice(0, 800)}\n</soul_principles>`,
       `<user_profile>\n${input.userDoc.slice(0, 1200)}\n</user_profile>`,
       `<proactive_boundaries>\n${input.proactiveDoc.slice(0, 800)}\n</proactive_boundaries>`,
       `<memories>\n${memoryLines}\n</memories>`,
@@ -1155,7 +1160,8 @@ export async function generateCueEdition(
   }
 
   const memories = legacyMemoryRecords(workspaceFiles, accountId);
-  const userDoc = workspaceFiles.find(f => f.path === "MEMORY.md")?.content ?? "";
+  const soulDoc = workspaceFiles.find((f) => f.path === "SOUL.md")?.content ?? "";
+  const userDoc = workspaceFiles.find((f) => f.path === "MEMORY.md")?.content ?? "";
   const proactiveDoc = readRulesSection(userDoc);
   const librarySummary = buildLibraryViewingSummary(trackedStates, progressRows, 30);
 
@@ -1165,6 +1171,7 @@ export async function generateCueEdition(
     try {
       plannedAngles = await planCuratorialAnglesWithLlm({
         model,
+        soulDoc,
         userDoc,
         proactiveDoc,
         memories,
@@ -1360,6 +1367,7 @@ export async function generateCueEdition(
           '只输出严格 JSON：{"picks":[{"key":"movie:123","anchorLabel":"...","reason":"..."}]}',
         ].join("\n"),
         prompt: [
+          `<soul_principles>\n${soulDoc.slice(0, 800)}\n</soul_principles>`,
           `<user_profile>\n${userDoc.slice(0, 1200)}\n</user_profile>`,
           `<proactive_boundaries>\n${proactiveDoc.slice(0, 800)}\n</proactive_boundaries>`,
           `<memories>\n${memoryLines}\n</memories>`,

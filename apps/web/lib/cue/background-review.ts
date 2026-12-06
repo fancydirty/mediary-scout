@@ -5,8 +5,8 @@ import { workspaceTools } from "./workspace-tools";
 
 export const _COMBINED_REVIEW_PROMPT = [
   "【后台静默复盘 · 不向用户展示任何文字】",
-  "只记录用户明确表达的长期口味偏好、硬雷区与私人推荐规矩，不记一次性临时心境。若无新事实或本轮已写入完毕，零工具调用直接结束。",
-  "MEMORY.md 只维护称呼、硬雷区（## 明确避雷）与选源规则；具体的导演/类型审美、观影场景、待看片单线索及用户约定的推荐格式规矩，一律归入独立的 memories/<slug>.md（先 viewCueFile 查已有专题并精确 patch，没有对应专题时 create 并提供清晰的 title 与单行 subtitle 摘要，系统会自动同步进 MEMORY.md 索引）。绝不修改 SOUL.md。",
+  "只记录用户明确表达的称呼偏好、长期口味偏好、常驻观影习惯、硬雷区与私人推荐规矩，不记单次临时心境或一次性场景。若无新事实或本轮已写入完毕，零工具调用直接结束。",
+  "MEMORY.md 只维护称呼、硬雷区（## 明确避雷）与选源规则；具体的导演/类型审美、常驻观影场景、待看片单线索及用户约定的推荐格式规矩，一律归入独立的 memories/<slug>.md（先 viewCueFile 查已有专题并精确 patch，没有对应专题时 create 并提供清晰的 title 与单行 subtitle 摘要，系统会自动同步进 MEMORY.md 索引）。绝不修改 SOUL.md。",
   "_DO_NOT_CAPTURE_BLOCK：不记工具故障、自缚规则或 UPDATE 流水账。",
 ].join("\n");
 

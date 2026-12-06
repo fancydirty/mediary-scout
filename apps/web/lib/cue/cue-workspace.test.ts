@@ -169,19 +169,63 @@ describe("Markdown workspace (True Index MEMORY.md -> memories/*.md)", () => {
     await repo.setAccountSetting(id, "cue:ws:v2_migrated", "1");
     await repo.setAccountSetting(id, "cue:ws:index", legacyIndex);
     await repo.setAccountSetting(id, "cue:ws:root:soul", soul.content);
-    await repo.setAccountSetting(id, "cue:ws:root:memory", mem.content);
-    await repo.setAccountSetting(id, "cue:ws:skill:taste-curation", "old-builtin");
+    await repo.setAccountSetting(
+      id,
+      "cue:ws:root:memory",
+      "# 记忆总纲\n\n## 观影画像与常驻口味\n- 偏爱侯孝贤长镜头\n\n## 明确避雷\n- 恐怖片",
+    );
+    await repo.setAccountSetting(id, "cue:ws:skill:taste-curation", "# 选片与策展手艺\n\n## 1. 审美立场与零剧透分寸\n- 不剧透");
     await repo.setAccountSetting(id, "cue:ws:skill:director-trilogy", customBody);
+
+    // Fix legacy root token to match the seeded root content
+    const seededRoot = "# 记忆总纲\n\n## 观影画像与常驻口味\n- 偏爱侯孝贤长镜头\n\n## 明确避雷\n- 恐怖片";
+    const parsedIdx = JSON.parse(legacyIndex) as Array<Record<string, unknown>>;
+    parsedIdx[1]!.readToken = readTokenFor(seededRoot);
+    parsedIdx[2]!.readToken = readTokenFor("# 选片与策展手艺\n\n## 1. 审美立场与零剧透分寸\n- 不剧透");
+    await repo.setAccountSetting(id, "cue:ws:index", JSON.stringify(parsedIdx));
 
     const files = await loadCueWorkspace(repo, id);
     expect(files.map((f) => f.path)).toEqual([
       "SOUL.md",
       "MEMORY.md",
       "memories/director-trilogy.md",
+      "memories/taste-profile.md",
     ]);
     expect(files[1]!.title).toBe("记忆索引");
+    expect(files[1]!.content).not.toContain("偏爱侯孝贤长镜头");
     expect(files[1]!.content).toContain("[导演三部曲巡礼](memories/director-trilogy.md) — 做导演巡礼时查阅");
-    expect(files[2]!.content).toBe(customBody);
+    expect(files[1]!.content).toContain("[观影口味与常驻偏好](memories/taste-profile.md)");
+    expect(files[2]!.content).toContain("固定列三部代表作");
+    expect(files[3]!.content).toContain("偏爱侯孝贤长镜头");
+
+    // Verify parallel create(memories/*) + patch(MEMORY.md) using turn-start readToken succeeds without false stale_token
+    const startRoot = (await loadCueWorkspacePrefix(repo, id))[1]!;
+    const [createdNew, patchedRoot] = await Promise.all([
+      manageCueFile(repo, id, {
+        path: "memories/family-weekend.md",
+        op: "create",
+        title: "家庭周末共赏",
+        subtitle: "陪家人看片时查阅",
+        content: "# 家庭周末共赏\n- 2小时内温情口碑片",
+      }),
+      manageCueFile(repo, id, {
+        path: "MEMORY.md",
+        op: "patch",
+        readToken: startRoot.readToken,
+        oldString: "## 明确避雷\n- 恐怖片",
+        newString: "## 明确避雷\n- 恐怖片\n- 虐待动物题材",
+      }),
+    ]);
+    expect(createdNew.ok).toBe(true);
+    expect(patchedRoot.ok).toBe(true);
+    const finalRoot = await viewCueFile(repo, id, "MEMORY.md");
+    expect(finalRoot).toMatchObject({
+      ok: true,
+      content: expect.stringContaining("虐待动物题材"),
+    });
+    if (finalRoot.ok) {
+      expect(finalRoot.content).toContain("[家庭周末共赏](memories/family-weekend.md) — 陪家人看片时查阅");
+    }
   });
 
   it("spills large legacy profiles into linked memories/*.md pages instead of slicing user data", async () => {

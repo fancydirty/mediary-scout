@@ -29,7 +29,7 @@ export function workspaceTools(
     }),
     manageCueFile: tool({
       description:
-        "整理影伴记忆库：具体口味偏好、观影场景、私人推荐格式规矩与待看片单线索一律新建或原地 patch 到独立的 memories/<slug>.md（传入中文 title 与一句话高信息密度 subtitle，系统会自动将其索引同步至 MEMORY.md）；MEMORY.md 仅维护核心硬雷区/称呼与选源规则；过时的 memories/<slug>.md 可 delete。修改已有文件必须传当前 readToken；同一轮对同一文件的多处改动合并为单次调用。",
+        "整理影伴记忆库：长期复用的具体口味偏好、常驻观影场景习惯（如平时周末陪家人）、私人推荐格式规矩与待看片单线索一律新建或原地 patch 到独立的 memories/<slug>.md（传入中文 title 与一句话高信息密度 subtitle，系统会自动将其索引同步至 MEMORY.md）；MEMORY.md 仅维护称呼、硬雷区与选源规则；单次临时情况（如今晚加班困、今天临时陪朋友看一次）绝不持久化；过时的 memories/<slug>.md 可 delete。修改已有文件必须传当前 readToken；同一轮对同一文件的多处改动合并为单次调用；若同一轮既改 MEMORY.md 又新建专题，优先先改 MEMORY.md。",
       inputSchema: ManageCueFileSchema,
       execute: (input) => manageCueFile(repo, accountId, input, context),
     }),

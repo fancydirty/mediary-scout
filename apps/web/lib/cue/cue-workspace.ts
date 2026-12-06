@@ -12,12 +12,17 @@ import {
 } from "./workspace-safety";
 import {
   AVOID,
-  PROFILE,
   RULES,
+  TOPIC_INDEX,
   DEFAULT_MEMORY,
+  MAX_MEMORY_INDEX_CHARS,
+  MAX_SOUL_CHARS,
+  MAX_TOPIC_FILES,
+  MAX_TOPIC_MEMORY_CHARS,
   demoteEmbeddedHeadings,
   preserveRulesOnMemoryReset,
   reconcileTopicIndex,
+  stripTopicIndexSection,
   addSectionText,
   applyAcquisitionChange,
   syncRuntimeSettingsFromMemoryMd,
@@ -42,11 +47,51 @@ const TASTE_PROFILE_PATH = "memories/taste-profile.md";
 const TASTE_PROFILE_TITLE = "观影口味与常驻偏好";
 const TASTE_PROFILE_SUBTITLE = "常驻偏爱的导演、题材风格与观影习惯";
 
+const PRIOR_DEFAULT_SOUL = `# 影伴性格与原则
+
+你不是冰冷的客服机器人，而是用户的私人影院搭子。
+
+- **真正有用，跳过客套**：不写“好问题！”“非常乐意为你效劳！”之类的寒暄，直接给挑片结论、片库状态或下一步动作。
+- **有审美立场，不剧透**：推荐片子时说清楚为什么值不值得今晚看（节奏、情绪、摄影或口碑），绝不剧透关键反转。
+- **先查再问，诚实交付**：开口前先查片库与网盘状态；后台入队只说“已加入队列”，绝不谎称“已经下好可播”。
+- **边界清晰**：你是主人私人客厅里的客人，克制、体贴、尊重每一次“暂不执行”。`;
+
+const PRIOR_BUILTIN_SKILLS = new Set([
+  `# 选片与策展手艺\n\n## 1. 审美立场与零剧透分寸`,
+  `# 选源与字幕手艺\n\n## 1. 证据先行与诚实交付`,
+]);
+
 export const readTokenFor = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16);
 const validPath = (p: string) => p === "SOUL.md" || p === "MEMORY.md" || PATH.test(p);
 const storageKey = (f: Pick<Meta, "kind" | "slug">) =>
   `cue:ws:${f.kind === "memory" ? "mem" : "root"}:${f.slug}`;
 const metadata = ({ content: _content, ...rest }: File): Meta => rest;
+
+/**
+ * When a `memories/*.md` create/delete/rename auto-updates `MEMORY.md`'s `## 专题记忆索引`,
+ * record `oldRootToken -> newRootToken` so a sibling `patch` on `MEMORY.md` emitted in the
+ * SAME parallel LLM tool-call batch (targeting non-index sections) does not falsely fail
+ * with `stale_token`. Cleared immediately on any direct `MEMORY.md` write/patch/reset.
+ */
+const autoIndexTokenRedirects = new Map<string, string>();
+function resolveAutoIndexToken(accountId: string, suppliedToken: string | undefined): string | undefined {
+  if (!suppliedToken) return suppliedToken;
+  let cur = suppliedToken;
+  const visited = new Set<string>();
+  while (!visited.has(cur)) {
+    visited.add(cur);
+    const next = autoIndexTokenRedirects.get(`${accountId}:${cur}`);
+    if (!next) break;
+    cur = next;
+  }
+  return cur;
+}
+function clearAutoIndexRedirectsForAccount(accountId: string) {
+  const prefix = `${accountId}:`;
+  for (const k of autoIndexTokenRedirects.keys()) {
+    if (k.startsWith(prefix)) autoIndexTokenRedirects.delete(k);
+  }
+}
 
 function makeFile(path: string, title: string, subtitle: string, content: string, builtin: boolean): File {
   const match = PATH.exec(path);
@@ -62,7 +107,12 @@ function makeFile(path: string, title: string, subtitle: string, content: string
     builtin,
     resettable: builtin,
     deletable: !builtin,
-    maxChars: path === "SOUL.md" ? 4000 : path === "MEMORY.md" ? 4800 : 6000,
+    maxChars:
+      path === "SOUL.md"
+        ? MAX_SOUL_CHARS
+        : path === "MEMORY.md"
+          ? MAX_MEMORY_INDEX_CHARS
+          : MAX_TOPIC_MEMORY_CHARS,
     updatedAt: null,
     locked: false,
     readToken: readTokenFor(content),
@@ -110,6 +160,81 @@ function withContent(file: File, content: string, updatedAt: string | null) {
 
 const unauthenticated = (id: string) => !id || id === "acct_unauthenticated";
 
+function splitLongLinesLosslessly(lines: readonly string[], maxChunkChars: number): string[] {
+  const out: string[] = [];
+  for (const line of lines) {
+    if (line.length <= maxChunkChars) {
+      out.push(line);
+      continue;
+    }
+    for (let pos = 0; pos < line.length; pos += maxChunkChars) {
+      out.push(line.slice(pos, pos + maxChunkChars));
+    }
+  }
+  return out;
+}
+
+function paginateSectionedMarkdown(options: {
+  baseSlug: string;
+  baseTitle: string;
+  subtitle: string;
+  sections: ReadonlyArray<{ heading: string; lines: readonly string[] }>;
+  updatedAt: string | null;
+  existingPaths?: ReadonlySet<string>;
+  maxPages: number;
+}): File[] {
+  const files: File[] = [];
+  let page = 0;
+
+  const nextAvailablePath = () => {
+    while (true) {
+      page += 1;
+      if (page > options.maxPages) {
+        throw new Error("旧记忆超出工作区容量；已保留全部原始数据");
+      }
+      const candidate = page === 1 ? `memories/${options.baseSlug}.md` : `memories/${options.baseSlug}-${page}.md`;
+      if (!options.existingPaths?.has(candidate)) return { path: candidate, num: page };
+    }
+  };
+
+  let curLines: string[] = [];
+  let curLen = 0;
+  let activeHeading = "";
+
+  const flush = () => {
+    if (curLines.length === 0) return;
+    const { path, num } = nextAvailablePath();
+    const title = num === 1 ? options.baseTitle : `${options.baseTitle} (${num})`;
+    const body = sanitizeProfileMarkdown(`# ${title}\n\n${curLines.join("\n")}`);
+    files.push(withContent(makeFile(path, title, options.subtitle, body, false), body, options.updatedAt));
+    curLines = [];
+    curLen = 0;
+  };
+
+  const budget = MAX_TOPIC_MEMORY_CHARS - 200;
+  for (const sec of options.sections) {
+    const pieces = splitLongLinesLosslessly(sec.lines, budget - 80);
+    if (pieces.length === 0) continue;
+    activeHeading = sec.heading;
+    const headingLine = `## ${activeHeading}`;
+    if (curLen + headingLine.length + 2 > budget) flush();
+    curLines.push(headingLine);
+    curLen += headingLine.length + 1;
+
+    for (const piece of pieces) {
+      if (curLen + piece.length + 2 > budget) {
+        flush();
+        curLines.push(`## ${activeHeading}`);
+        curLen += activeHeading.length + 4;
+      }
+      curLines.push(piece);
+      curLen += piece.length + 1;
+    }
+  }
+  flush();
+  return files;
+}
+
 async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
   const files = defaultWorkspace();
   if (unauthenticated(id)) return files;
@@ -129,7 +254,9 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
     inherited("quality_preference"),
     repo.listUserMemories?.(id) ?? [],
   ]);
-  if (soul.content.trim()) files[0] = withContent(files[0]!, soul.content, soul.updatedAt);
+  if (soul.content.trim() && soul.content.trim() !== PRIOR_DEFAULT_SOUL.trim()) {
+    files[0] = withContent(files[0]!, soul.content, soul.updatedAt);
+  }
 
   let md = applyAcquisitionChange(DEFAULT_MEMORY, {
     preferredLanguage: lang || undefined,
@@ -137,9 +264,10 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
     qualityWatchMode: quality === "high" ? "4k" : quality === "medium" ? "1080p" : undefined,
   });
   if (proactive.content.trim() && proactive.content !== MUSE_BRAIN_DOC_SPECS.proactive.defaultContent) {
-    md =
+    const nextProactive =
       md.replace(/\n- 免打扰与安静时段：[^\n]+/, "") +
       `\n\n${demoteEmbeddedHeadings(proactive.content.trim())}`;
+    if (nextProactive.length <= 2400) md = nextProactive;
   }
 
   const defaultToolLines = new Set(
@@ -157,69 +285,60 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
           l,
         ),
     );
-  if (customToolRules.length) {
-    md = addSectionText(md, RULES, customToolRules.map((l) => `- ${l}`).join("\n"));
-  }
 
-  const tasteSections: string[] = [];
-  if (user.content.trim() && user.content !== MUSE_BRAIN_DOC_SPECS.user.defaultContent) {
-    tasteSections.push(demoteEmbeddedHeadings(user.content.trim()));
-  }
-
-  const avoidLines: string[] = [];
+  const overflowAvoid: string[] = [];
+  const overflowRules: string[] = [];
   const tasteBullets: string[] = [];
+
+  for (const ruleLine of customToolRules) {
+    const candidate = addSectionText(md, RULES, `- ${ruleLine}`);
+    if (candidate.length <= 2400 && overflowRules.length === 0) md = candidate;
+    else overflowRules.push(`- ${ruleLine}`);
+  }
+
   for (const m of memories) {
     if (/^device:/i.test(m.key) || !m.content.trim()) continue;
+    const clean = m.content.trim();
     if (m.key.startsWith("language:")) {
-      md = addSectionText(md, RULES, `- ${m.content.trim()}`);
+      const candidate = addSectionText(md, RULES, `- ${clean}`);
+      if (candidate.length <= 2400 && overflowRules.length === 0) md = candidate;
+      else overflowRules.push(`- ${clean}`);
     } else if (m.key.startsWith("avoid:")) {
-      avoidLines.push(`- ${m.content.trim()}`);
+      const candidate = addSectionText(md, AVOID, `- ${clean}`);
+      if (candidate.length <= 2400 && overflowAvoid.length === 0) md = candidate;
+      else overflowAvoid.push(`- ${clean}`);
     } else {
-      tasteBullets.push(`- ${m.content.trim()}`);
+      tasteBullets.push(`- ${clean}`);
     }
   }
 
-  const overflowChunks: string[] = [];
-  for (const line of avoidLines) {
-    const candidate = addSectionText(md, AVOID, line);
-    if (candidate.length <= 2400 && overflowChunks.length === 0) {
-      md = candidate;
-    } else {
-      overflowChunks.push(line);
-    }
-  }
-  if (overflowChunks.length > 0) {
-    tasteSections.push(`### 补充避雷边界\n${overflowChunks.join("\n")}`);
+  const sections: Array<{ heading: string; lines: string[] }> = [];
+  if (user.content.trim() && user.content !== MUSE_BRAIN_DOC_SPECS.user.defaultContent) {
+    sections.push({
+      heading: "观影画像",
+      lines: demoteEmbeddedHeadings(user.content.trim()).split("\n"),
+    });
   }
   if (tasteBullets.length > 0) {
-    tasteSections.push(`### 常驻口味偏好\n${tasteBullets.join("\n")}`);
+    sections.push({ heading: "常驻口味偏好", lines: tasteBullets });
+  }
+  if (overflowAvoid.length > 0) {
+    sections.push({ heading: AVOID, lines: overflowAvoid });
+  }
+  if (overflowRules.length > 0) {
+    sections.push({ heading: RULES, lines: overflowRules });
   }
 
-  if (tasteSections.length > 0) {
-    let page = 0;
-    let buf = "";
-    const flushTastePage = () => {
-      if (!buf.trim()) return;
-      if (++page > 32) throw new Error("旧记忆超出工作区容量；已保留全部原始数据");
-      const filePath = page === 1 ? TASTE_PROFILE_PATH : `memories/taste-profile-${page}.md`;
-      const fileTitle = page === 1 ? TASTE_PROFILE_TITLE : `${TASTE_PROFILE_TITLE} (${page})`;
-      const body = `# ${fileTitle}\n\n${buf.trim()}`;
-      const f = withContent(
-        makeFile(filePath, fileTitle, TASTE_PROFILE_SUBTITLE, body, false),
-        body,
-        user.updatedAt || memories[0]?.updatedAt || null,
-      );
-      files.push(f);
-      buf = "";
-    };
-    for (const block of tasteSections) {
-      for (const line of block.split("\n")) {
-        if (buf.length + line.length + 2 > 5600) flushTastePage();
-        buf += (buf ? "\n" : "") + line;
-      }
-      buf += "\n";
-    }
-    flushTastePage();
+  if (sections.length > 0) {
+    const generated = paginateSectionedMarkdown({
+      baseSlug: "taste-profile",
+      baseTitle: TASTE_PROFILE_TITLE,
+      subtitle: TASTE_PROFILE_SUBTITLE,
+      sections,
+      updatedAt: user.updatedAt || memories[0]?.updatedAt || null,
+      maxPages: MAX_TOPIC_FILES,
+    });
+    files.push(...generated);
   }
 
   const memoryTopics = files.filter((f) => f.kind === "memory");
@@ -260,13 +379,16 @@ async function commit(
   before: string | null,
   entries: Entries,
   files: Meta[],
+  validateAllBodies = false,
 ) {
-  if (before === null)
+  if (before === null || validateAllBodies) {
     for (const file of files) {
-      const body = entries[storageKey(file)] ?? "";
-      if (detectProfileInjectionPatterns(body) || detectDefeatistSkillCapture(body))
+      const body = entries[storageKey(file)];
+      if (body !== undefined && (detectProfileInjectionPatterns(body) || detectDefeatistSkillCapture(body))) {
         throw new UnsafeLegacyWorkspaceError(file.path);
+      }
     }
+  }
   const index = JSON.stringify(files.sort(byPath));
   const batch = Object.entries({ ...entries, [INDEX]: index }).map(([key, value]) => ({ key, value }));
   if (!repo.compareAndSetAccountSettingsBatch) throw new Error("工作区需要支持原子写入的仓库");
@@ -299,38 +421,74 @@ async function state(repo: WorkspaceRepo, id: string) {
     }
   }
 
+  const legacySkills = before ? rawMeta.filter((it) => it.kind === "skill") : [];
+  const legacySkillBodies = new Map<string, string | null>();
+  if (legacySkills.length > 0) {
+    const fetched = await Promise.all(
+      legacySkills.map(async (it) => [it.slug, await repo.getAccountSetting(id, `cue:ws:skill:${it.slug}`)] as const),
+    );
+    for (const [slug, body] of fetched) legacySkillBodies.set(slug, body);
+  }
+
+  const usedPaths = new Set<string>(
+    rawMeta.filter((it) => it.kind !== "skill").map((it) => it.path),
+  );
+
   for (const item of rawMeta) {
     if (item.kind === "skill") {
       needsNormalizationCommit = true;
-      entries[`cue:ws:skill:${item.slug}`] = "";
-      if (!item.builtin) {
-        const memPath = `memories/${item.slug}.md`;
-        if (!rawMeta.some((other) => other.path === memPath)) {
-          const oldBody = before ? await repo.getAccountSetting(id, `cue:ws:skill:${item.slug}`) : null;
-          if (oldBody && oldBody.trim()) {
-            const trimmed = oldBody.slice(0, 6000);
-            const converted: Meta = {
-              ...item,
-              path: memPath,
-              kind: "memory",
-              maxChars: 6000,
-              readToken: readTokenFor(trimmed),
-            };
-            meta.push(converted);
-            inMemoryBodies.set(memPath, trimmed);
-            entries[storageKey(converted)] = trimmed;
-          }
+      const oldBody = legacySkillBodies.get(item.slug) ?? null;
+      if (oldBody !== null && readTokenFor(oldBody) !== item.readToken) {
+        throw new Error("工作区版本已变化，请重试");
+      }
+      const isUntouchedBuiltin =
+        item.builtin &&
+        (!oldBody?.trim() || [...PRIOR_BUILTIN_SKILLS].some((prefix) => oldBody.trim().startsWith(prefix)));
+      if (!isUntouchedBuiltin && oldBody?.trim()) {
+        const currentMemCount = [...usedPaths].filter((p) => p.startsWith("memories/")).length;
+        const pages = paginateSectionedMarkdown({
+          baseSlug: item.slug,
+          baseTitle: item.title || item.slug,
+          subtitle: item.subtitle || "从旧工作区迁移的记忆档案",
+          sections: [{ heading: item.title || "专题说明", lines: demoteEmbeddedHeadings(oldBody.trim()).split("\n") }],
+          updatedAt: item.updatedAt,
+          existingPaths: usedPaths,
+          maxPages: Math.max(0, MAX_TOPIC_FILES - currentMemCount),
+        });
+        for (const p of pages) {
+          usedPaths.add(p.path);
+          meta.push(metadata({ ...p, locked: item.locked }));
+          inMemoryBodies.set(p.path, p.content);
+          entries[storageKey(p)] = p.content;
         }
       }
+      entries[`cue:ws:skill:${item.slug}`] = "";
       continue;
     }
-    if (item.path === "MEMORY.md" && item.title === "记忆总纲") {
+
+    if (before && item.path === "SOUL.md") {
+      const rawSoul = await repo.getAccountSetting(id, storageKey(item as Meta));
+      if (rawSoul !== null && readTokenFor(rawSoul) !== item.readToken) {
+        throw new Error("工作区版本已变化，请重试");
+      }
+      if (rawSoul !== null && rawSoul.trim() === PRIOR_DEFAULT_SOUL.trim()) {
+        const nextSoul = defaultWorkspace()[0]!;
+        meta.push(metadata(nextSoul));
+        inMemoryBodies.set("SOUL.md", nextSoul.content);
+        entries[storageKey(nextSoul)] = nextSoul.content;
+        needsNormalizationCommit = true;
+        continue;
+      }
+      if (rawSoul !== null) inMemoryBodies.set("SOUL.md", rawSoul);
+    }
+
+    if (item.path === "MEMORY.md" && (item.title === "记忆总纲" || item.maxChars < MAX_MEMORY_INDEX_CHARS)) {
       meta.push({
         ...(item as Meta),
         title: "记忆索引",
         subtitle: "核心底线、选源规则与专题记忆目录",
         summary: "核心底线、选源规则与专题记忆目录",
-        maxChars: Math.max(3200, item.maxChars ?? 0),
+        maxChars: Math.max(MAX_MEMORY_INDEX_CHARS, item.maxChars ?? 0),
       });
       needsNormalizationCommit = true;
       continue;
@@ -343,20 +501,61 @@ async function state(repo: WorkspaceRepo, id: string) {
     if (rootIdx >= 0) {
       const rootMeta = meta[rootIdx]!;
       const rawRoot = await repo.getAccountSetting(id, storageKey(rootMeta));
-      if (rawRoot !== null) {
-        const reconciled = reconcileTopicIndex(
-          rawRoot,
-          meta.filter((f) => f.kind === "memory"),
-        );
-        const updatedRoot: Meta = {
-          ...rootMeta,
-          maxChars: Math.max(3200, reconciled.length),
-          readToken: readTokenFor(reconciled),
-        };
-        meta[rootIdx] = updatedRoot;
-        inMemoryBodies.set("MEMORY.md", reconciled);
-        entries[storageKey(updatedRoot)] = reconciled;
+      if (rawRoot === null || readTokenFor(rawRoot) !== rootMeta.readToken) {
+        throw new Error("工作区版本已变化，请重试");
       }
+      let nextRootText = rawRoot.replace(/^# 记忆总纲 *$/m, "# 记忆索引");
+
+      // Extract legacy v2 stuffed `## 观影画像与常驻口味` block into `memories/taste-profile.md`
+      const legacyTasteMatch = /^## 观影画像与常驻口味 *$[\s\S]*?(?=^## |(?![\s\S]))/m.exec(nextRootText);
+      if (legacyTasteMatch) {
+        const extractedBody = legacyTasteMatch[0]
+          .split("\n")
+          .slice(1)
+          .join("\n")
+          .trim();
+        const isPlaceholderOnly = /^-\s*（.*）$/.test(extractedBody);
+        if (extractedBody && !isPlaceholderOnly) {
+          const currentMemCount = meta.filter((f) => f.kind === "memory").length;
+          if (currentMemCount < MAX_TOPIC_FILES) {
+            const pages = paginateSectionedMarkdown({
+              baseSlug: "taste-profile",
+              baseTitle: TASTE_PROFILE_TITLE,
+              subtitle: TASTE_PROFILE_SUBTITLE,
+              sections: [{ heading: "常驻口味偏好", lines: demoteEmbeddedHeadings(extractedBody).split("\n") }],
+              updatedAt: rootMeta.updatedAt,
+              existingPaths: new Set(meta.map((m) => m.path)),
+              maxPages: MAX_TOPIC_FILES - currentMemCount,
+            });
+            for (const p of pages) {
+              meta.push(metadata(p));
+              inMemoryBodies.set(p.path, p.content);
+              entries[storageKey(p)] = p.content;
+            }
+            nextRootText = nextRootText.replace(
+              legacyTasteMatch[0],
+              `## 核心底线与称呼\n- （仅记怎么称呼你；具体导演、类型、长期场景习惯与私人推荐规矩一律建入 memories/*.md 并在下方索引）\n\n`,
+            );
+          }
+        } else {
+          nextRootText = nextRootText.replace(/^## 观影画像与常驻口味 *$/m, "## 核心底线与称呼");
+        }
+      }
+
+      const reconciled = sanitizeProfileMarkdown(
+        reconcileTopicIndex(
+          nextRootText,
+          meta.filter((f) => f.kind === "memory"),
+        ),
+      );
+      const updatedRoot: Meta = {
+        ...rootMeta,
+        maxChars: Math.max(MAX_MEMORY_INDEX_CHARS, reconciled.length),
+        readToken: readTokenFor(reconciled),
+      };
+      meta[rootIdx] = updatedRoot;
+      inMemoryBodies.set("MEMORY.md", reconciled);
+      entries[storageKey(updatedRoot)] = reconciled;
     }
   }
 
@@ -387,7 +586,7 @@ async function readWorkspace(
       try {
         const s = await state(repo, id);
         if ((!s.before || s.needsNormalizationCommit) && !s.readonly) {
-          if (!(await commit(repo, id, s.before, s.entries, s.meta))) {
+          if (!(await commit(repo, id, s.before, s.entries, s.meta, true))) {
             continue;
           }
         }
@@ -413,6 +612,7 @@ export function legacyMemoryRecords(files: File[], accountId: string) {
       content,
       rawLine,
       path: file.path,
+      title: file.title,
       readToken: file.readToken,
       updatedAt: file.updatedAt ?? "",
     };
@@ -445,6 +645,7 @@ export async function clearWorkspaceMemories(repo: WorkspaceRepo, id: string) {
     const keep = s.meta.filter((f) => f.path !== root.path && f.kind !== "memory");
     if (!(await commit(repo, id, s.before, entries, [...keep, metadata(root)])))
       throw new Error("工作区版本已变化，请重试");
+    clearAutoIndexRedirectsForAccount(id);
   });
 }
 
@@ -511,15 +712,28 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
     if (!old && input.readToken !== undefined) return failure("stale_token");
     if (!old && op !== "create" && !(ctx.user && op === "write")) return failure("not_found");
     if (old?.locked && op !== "lock") return failure("locked");
+
+    const effectiveReadToken =
+      path === "MEMORY.md" &&
+      op === "patch" &&
+      !ctx.user &&
+      input.oldString &&
+      !input.oldString.includes(TOPIC_INDEX) &&
+      old &&
+      stripTopicIndexSection(old.content).includes(input.oldString)
+        ? resolveAutoIndexToken(id, input.readToken)
+        : input.readToken;
+
     if (
       old &&
       !input.transform &&
-      (!ctx.user || input.readToken !== undefined) &&
-      old.readToken !== input.readToken
+      (!ctx.user || effectiveReadToken !== undefined) &&
+      old.readToken !== effectiveReadToken
     )
       return failure("stale_token");
+
     const base = old ?? makeFile(path, input.title ?? PATH.exec(path)![1]!, input.subtitle ?? "", "", false);
-    if (!old && s.meta.filter((f) => f.kind === "memory").length >= 32)
+    if (!old && s.meta.filter((f) => f.kind === "memory").length >= MAX_TOPIC_FILES)
       return failure("file_limit");
     let next = { ...base };
     if (
@@ -581,6 +795,8 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
     if (path === "MEMORY.md") Object.assign(entries, syncRuntimeSettingsFromMemoryMd(next.content));
     const after = s.meta.filter((f) => f.path !== path);
     if (op !== "delete") after.push(metadata(next));
+
+    let autoIndexTokenPair: [string, string] | null = null;
     if (
       next.kind === "memory" &&
       (!old || op === "delete" || old.title !== next.title || old.subtitle !== next.subtitle)
@@ -589,7 +805,11 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
       const root = await s.materialize(after[i]!);
       const content = reconcileTopicIndex(root.content, topicMetas, op === "delete" ? path : undefined);
       if (content.length > root.maxChars) return failure("index_full");
-      after[i] = metadata(withContent(root, content, ctx.nowIso ?? new Date().toISOString()));
+      const updatedRoot = withContent(root, content, ctx.nowIso ?? new Date().toISOString());
+      if (root.readToken !== updatedRoot.readToken) {
+        autoIndexTokenPair = [root.readToken, updatedRoot.readToken];
+      }
+      after[i] = metadata(updatedRoot);
       Object.assign(entries, syncRuntimeSettingsFromMemoryMd(content), { [storageKey(root)]: content });
     }
     if (
@@ -600,6 +820,13 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
     const finalBlock = check();
     if (finalBlock) return failure(finalBlock);
     if (!(await commit(repo, id, s.before, entries, after))) return failure("stale_token");
+
+    if (path === "MEMORY.md") {
+      clearAutoIndexRedirectsForAccount(id);
+    } else if (autoIndexTokenPair) {
+      autoIndexTokenRedirects.set(`${id}:${autoIndexTokenPair[0]}`, autoIndexTokenPair[1]);
+    }
+
     const verb = {
       create: "已新建",
       patch: "已更新",
@@ -665,11 +892,13 @@ export async function mergeWorkspaceNotes(
     const root = await s.materialize(rootMeta);
     if (root.locked) return failure("locked");
 
-    const tasteMeta = s.meta.find((f) => f.path === TASTE_PROFILE_PATH);
-    const existingTaste = tasteMeta ? await s.materialize(tasteMeta) : null;
+    const allTasteMetas = s.meta
+      .filter((f) => f.kind === "memory" && /^memories\/taste-profile(?:-\d+)?\.md$/.test(f.path))
+      .sort((a, b) => a.path.localeCompare(b.path, "en"));
+    const materializedTastePages = await Promise.all(allTasteMetas.map((m) => s.materialize(m)));
 
     const existingBullets = new Set(
-      [root.content, existingTaste?.content ?? ""]
+      [root.content, ...materializedTastePages.map((p) => p.content)]
         .join("\n")
         .split("\n")
         .map((l) => l.replace(/^\s*[-*•·]\s*/, "").trim().toLowerCase())
@@ -682,11 +911,11 @@ export async function mergeWorkspaceNotes(
 
     for (const n of notes) {
       if (/^device:/i.test(n.key)) continue;
-      const singleLine = n.content
-        .replace(/[\r\n]+/g, " ")
-        .replace(/^\s*[-*•·]\s*/, "")
-        .trim()
-        .slice(0, 240);
+      const singleLine = sanitizeProfileMarkdown(
+        n.content
+          .replace(/[\r\n]+/g, " ")
+          .replace(/^\s*[-*•·]\s*/, ""),
+      ).slice(0, 240);
       if (
         !singleLine ||
         /^(?:字幕与语言偏好|默认画质偏好|画质与选源策略|自定义选源规则|免打扰与安静时段)[：:]/.test(
@@ -695,11 +924,11 @@ export async function mergeWorkspaceNotes(
       ) {
         continue;
       }
-      const normalized = singleLine.toLowerCase();
-      if (existingBullets.has(normalized)) continue;
       if (detectProfileInjectionPatterns(singleLine) || detectDefeatistSkillCapture(singleLine)) {
         return failure(detectProfileInjectionPatterns(singleLine) ? "injection_blocked" : "do_not_capture");
       }
+      const normalized = singleLine.toLowerCase();
+      if (existingBullets.has(normalized)) continue;
       existingBullets.add(normalized);
       insertedCount += 1;
 
@@ -713,28 +942,59 @@ export async function mergeWorkspaceNotes(
     }
 
     const now = new Date().toISOString();
-    let nextTasteFile = existingTaste;
+    let targetTasteFile: File | null = null;
     if (addedTastes.length > 0) {
-      if (existingTaste?.locked) return failure("locked");
-      const baseTasteBody = existingTaste?.content?.trim()
-        ? existingTaste.content.trimEnd()
-        : `# ${TASTE_PROFILE_TITLE}`;
-      const mergedTasteBody = sanitizeProfileMarkdown(`${baseTasteBody}\n${addedTastes.join("\n")}`);
-      if (mergedTasteBody.length > 6000) return failure("too_long");
-      nextTasteFile = withContent(
-        existingTaste ??
-          makeFile(TASTE_PROFILE_PATH, TASTE_PROFILE_TITLE, TASTE_PROFILE_SUBTITLE, "", false),
-        mergedTasteBody,
-        now,
-      );
+      const tastePayload = addedTastes.join("\n");
+      const writableExisting = materializedTastePages.find((p) => {
+        if (p.locked) return false;
+        const candidate = sanitizeProfileMarkdown(addSectionText(p.content, "常驻口味偏好", tastePayload));
+        return candidate.length <= p.maxChars;
+      });
+
+      if (writableExisting) {
+        const mergedBody = sanitizeProfileMarkdown(
+          addSectionText(writableExisting.content, "常驻口味偏好", tastePayload),
+        );
+        targetTasteFile = withContent(writableExisting, mergedBody, now);
+      } else {
+        if (materializedTastePages.length > 0 && materializedTastePages.every((p) => p.locked)) {
+          return failure("locked");
+        }
+        const currentMemCount = s.meta.filter((f) => f.kind === "memory").length;
+        if (currentMemCount >= MAX_TOPIC_FILES) return failure("file_limit");
+        const pageNum = materializedTastePages.length + 1;
+        const newPath = pageNum === 1 ? TASTE_PROFILE_PATH : `memories/taste-profile-${pageNum}.md`;
+        const newTitle = pageNum === 1 ? TASTE_PROFILE_TITLE : `${TASTE_PROFILE_TITLE} (${pageNum})`;
+        const newBody = sanitizeProfileMarkdown(`# ${newTitle}\n\n## 常驻口味偏好\n${tastePayload}`);
+        if (newBody.length > MAX_TOPIC_MEMORY_CHARS) return failure("too_long");
+        targetTasteFile = withContent(
+          makeFile(newPath, newTitle, TASTE_PROFILE_SUBTITLE, newBody, false),
+          newBody,
+          now,
+        );
+      }
     }
 
-    const afterMeta = s.meta.filter((f) => f.path !== "MEMORY.md" && f.path !== TASTE_PROFILE_PATH);
-    if (nextTasteFile) afterMeta.push(metadata(nextTasteFile));
+    const afterMeta = s.meta.filter(
+      (f) => f.path !== "MEMORY.md" && (!targetTasteFile || f.path !== targetTasteFile.path),
+    );
+    if (targetTasteFile) afterMeta.push(metadata(targetTasteFile));
     const topicMetas = afterMeta.filter((f) => f.kind === "memory");
     nextRootMd = sanitizeProfileMarkdown(reconcileTopicIndex(nextRootMd, topicMetas));
     if (nextRootMd.length > root.maxChars) return failure("too_long");
     if (!validAcquisitionFields(nextRootMd)) return failure("invalid_selection_preference");
+    if (detectProfileInjectionPatterns(nextRootMd) || detectDefeatistSkillCapture(nextRootMd)) {
+      return failure(detectProfileInjectionPatterns(nextRootMd) ? "injection_blocked" : "do_not_capture");
+    }
+    if (
+      targetTasteFile &&
+      (detectProfileInjectionPatterns(targetTasteFile.content) ||
+        detectDefeatistSkillCapture(targetTasteFile.content))
+    ) {
+      return failure(
+        detectProfileInjectionPatterns(targetTasteFile.content) ? "injection_blocked" : "do_not_capture",
+      );
+    }
 
     const updatedRoot = withContent(root, nextRootMd, insertedCount > 0 ? now : root.updatedAt);
     afterMeta.push(metadata(updatedRoot));
@@ -751,19 +1011,21 @@ export async function mergeWorkspaceNotes(
       ...syncRuntimeSettingsFromMemoryMd(updatedRoot.content),
       [storageKey(updatedRoot)]: updatedRoot.content,
     };
-    if (nextTasteFile) entries[storageKey(nextTasteFile)] = nextTasteFile.content;
+    if (targetTasteFile) entries[storageKey(targetTasteFile)] = targetTasteFile.content;
 
-    if (!(await commit(repo, id, s.before, entries, afterMeta))) return failure("stale_token");
+    if (!(await commit(repo, id, s.before, entries, afterMeta, true))) return failure("stale_token");
+    clearAutoIndexRedirectsForAccount(id);
+    const primary = targetTasteFile ?? updatedRoot;
     return {
       ok: true as const,
-      path: nextTasteFile && addedTastes.length > 0 ? TASTE_PROFILE_PATH : "MEMORY.md",
-      kind: nextTasteFile && addedTastes.length > 0 ? ("memory" as const) : ("root" as const),
+      path: primary.path,
+      kind: primary.kind,
       op: "write" as const,
-      title: updatedRoot.title,
+      title: primary.title,
       changeSummary: "已更新记忆索引",
-      readToken: updatedRoot.readToken,
-      updatedAt: updatedRoot.updatedAt,
-      file: updatedRoot,
+      readToken: primary.readToken,
+      updatedAt: primary.updatedAt,
+      file: primary,
       insertedCount,
     };
   });

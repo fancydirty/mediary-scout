@@ -2656,8 +2656,7 @@ export function CueMessageBubble({
             const label = mentionsPath
               ? `${ev.changeSummary}${ev.title === ev.filename || ev.changeSummary.includes(ev.title) ? "" : ` · ${ev.title}`}`
               : `${ev.deleted ? "已删除" : "已更新"} ${ev.title}${ev.filename && ev.filename !== ev.title ? ` (${ev.filename})` : ""}`;
-            const normalizedFilename = ev.filename.replace(/^skills\//, "memories/");
-            const path = !ev.deleted && /^(?:SOUL\.md|MEMORY\.md|memories\/[a-z0-9][a-z0-9-]{1,47}\.md)$/.test(normalizedFilename) ? normalizedFilename : undefined;
+            const path = !ev.deleted && /^(?:SOUL\.md|MEMORY\.md|memories\/[a-z0-9][a-z0-9-]{1,47}\.md)$/.test(ev.filename) ? ev.filename : undefined;
             return (
               <button
                 key={ev.id}

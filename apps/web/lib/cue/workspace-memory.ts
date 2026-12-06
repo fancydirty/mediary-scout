@@ -5,12 +5,16 @@ export const PROFILE = "核心底线与称呼";
 export const AVOID = "明确避雷";
 export const RULES = "选源、字幕与免打扰规则";
 export const TOPIC_INDEX = "专题记忆索引";
+export const MAX_SOUL_CHARS = 4000;
+export const MAX_MEMORY_INDEX_CHARS = 4800;
+export const MAX_TOPIC_MEMORY_CHARS = 6000;
+export const MAX_TOPIC_FILES = 32;
 export const STRATEGY = "剧集与新番以已播集数完整收齐优先；电影优先高画质稳定片源";
 const LANGUAGE = "中文（优先原声双语/中文字幕）";
 export const DEFAULT_MEMORY = `# 记忆索引
 
 ## ${PROFILE}
-- （仅记怎么称呼你；具体导演、类型、场景与私人推荐规矩一律建入 memories/*.md 并在下方索引）
+- （仅记怎么称呼你；具体导演、类型、长期场景习惯与私人推荐规矩一律建入 memories/*.md 并在下方索引）
 
 ## ${AVOID}
 - （仅记绝不触碰的硬雷区，如血腥恐怖、虐待动物、严禁剧透）
@@ -67,11 +71,16 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const INDEX_SECTION_RE = /^## (?:专题索引|专题记忆索引) *$[\s\S]*?(?=^## |(?![\s\S]))/m;
+
+export function stripTopicIndexSection(md: string): string {
+  return md.replace(INDEX_SECTION_RE, "").trimEnd();
+}
+
 /**
- * Keep `MEMORY.md`'s `## 专题记忆索引` synchronized with `memories/*.md` files:
- * - Formats entries as `- [标题](memories/<slug>.md) — 一句话触发摘要`
- * - Updates auto-managed index bullets when a memory file's title/subtitle changes
- * - Removes deleted `memories/<slug>.md` entries without clobbering unrelated sections
+ * Keep `MEMORY.md`'s `## 专题记忆索引` synchronized with `memories/*.md` files.
+ * Strictly scoped to the `## 专题记忆索引` (or legacy `## 专题索引`) section so user prose
+ * and intentional whitespace outside the managed index section are NEVER altered.
  */
 export function reconcileTopicIndex(
   md: string,
@@ -89,54 +98,58 @@ export function reconcileTopicIndex(
       )
     : null;
 
-  const normalizedHeadingMd = md.replace(/^## 专题索引 *$/gm, `## ${TOPIC_INDEX}`);
-  const lines = normalizedHeadingMd.split("\n");
-  const nextLines: string[] = [];
-  let inIndexSection = false;
+  const existingMatch = INDEX_SECTION_RE.exec(md);
+  if (!existingMatch) {
+    if (topics.length === 0) return md;
+    return `${md.trimEnd()}\n\n## ${TOPIC_INDEX}\n${topics.map(formatTopicBullet).join("\n")}`;
+  }
 
-  for (const line of lines) {
-    if (/^## /.test(line)) {
-      inIndexSection = /^## 专题记忆索引 *$/.test(line);
-      nextLines.push(line);
-      continue;
-    }
-    if (removedLineRe && removedLineRe.test(line)) {
-      continue;
-    }
-    if (inIndexSection) {
-      const linkMatch = /^\s*[-*]\s+\[[^\]]*\]\((memories\/[a-z0-9][a-z0-9-]{1,47}\.md)\)(?:\s*—\s*.*)?$/.exec(
-        line,
-      );
-      const bareMatch = /^\s*[-*]\s+(memories\/[a-z0-9][a-z0-9-]{1,47}\.md)\s*$/.exec(line);
-      const matchedPath = linkMatch?.[1] ?? bareMatch?.[1];
-      if (matchedPath) {
-        const entry = activeMap.get(matchedPath);
-        if (!entry) continue;
-        if (entry.title) {
-          nextLines.push(formatTopicBullet(entry));
-          continue;
-        }
+  const sectionLines = existingMatch[0].split("\n").slice(1);
+  const keptLines: string[] = [];
+  const seenPaths = new Set<string>();
+
+  for (const line of sectionLines) {
+    if (!line.trim()) continue;
+    if (removedLineRe && removedLineRe.test(line)) continue;
+    const linkMatch = /^\s*[-*]\s+\[[^\]]*\]\((memories\/[a-z0-9][a-z0-9-]{1,47}\.md)\)(?:\s*—\s*.*)?$/.exec(
+      line,
+    );
+    const bareMatch = /^\s*[-*]\s+(memories\/[a-z0-9][a-z0-9-]{1,47}\.md)(?:\s*[—:：·（(].*)?\s*$/.exec(
+      line,
+    );
+    const matchedPath = linkMatch?.[1] ?? bareMatch?.[1];
+    if (matchedPath) {
+      const entry = activeMap.get(matchedPath);
+      if (!entry || seenPaths.has(matchedPath)) continue;
+      seenPaths.add(matchedPath);
+      if (entry.title && (linkMatch || /^\s*[-*]\s+memories\/[a-z0-9][a-z0-9-]{1,47}\.md\s*$/.test(line))) {
+        keptLines.push(formatTopicBullet(entry));
+      } else {
+        keptLines.push(line);
       }
+      continue;
     }
-    nextLines.push(line);
+    keptLines.push(line);
   }
 
-  let out = nextLines
-    .join("\n")
-    .replace(/\n+## 专题记忆索引\s*(?=\n## |\s*$)/g, "")
-    .replace(/\n{3,}/g, "\n\n")
-    .trimEnd();
-
-  const missing = topics.filter(
-    (t) =>
-      !new RegExp(`(?:\\(${escapeRegExp(t.path)}\\)|(?:^|\\s)${escapeRegExp(t.path)}(?:$|\\s|[—:：·（(]))`, "m").test(
-        out,
-      ),
-  );
-  if (missing.length > 0) {
-    out = addSectionText(out, TOPIC_INDEX, missing.map(formatTopicBullet).join("\n"));
+  for (const topic of topics) {
+    if (!seenPaths.has(topic.path)) {
+      keptLines.push(formatTopicBullet(topic));
+    }
   }
-  return out;
+
+  const before = md.slice(0, existingMatch.index).trimEnd();
+  const after = md.slice(existingMatch.index + existingMatch[0].length).replace(/^\n+/, "");
+
+  if (keptLines.length === 0) {
+    if (!before) return after;
+    if (!after) return before;
+    return `${before}\n\n${after}`;
+  }
+
+  const renderedSection = `## ${TOPIC_INDEX}\n${keptLines.join("\n")}`;
+  const head = before ? `${before}\n\n${renderedSection}` : renderedSection;
+  return after ? `${head}\n\n${after}` : head;
 }
 
 export function readRulesSection(md: string) {
@@ -211,8 +224,6 @@ export interface AcquisitionChange {
   qualityWatchMode?: "4k" | "1080p" | "any" | undefined;
 }
 
-// Continuation lines in a setting are indented: multiline selection prose round-trips
-// without ever turning a quoted heading or bullet into another runtime directive.
 function field(label: string) {
   return new RegExp(`^[-*] ${label}[：:]([^\\n]*(?:\\n  [^\\n]*)*)`, "m");
 }
@@ -253,7 +264,6 @@ export function applyAcquisitionChange(md: string, change: AcquisitionChange) {
   return md;
 }
 
-/** Entries are committed in the SAME transaction as the Markdown and manifest. */
 export function validAcquisitionFields(md: string) {
   const rule = readField(md, "自定义选源规则") ?? readField(md, "画质与选源策略");
   return !rule || rule === STRATEGY || cleanSelectionPreferenceForPrompt(rule) === rule;
@@ -272,15 +282,12 @@ export function syncRuntimeSettingsFromMemoryMd(md: string) {
     preferred_language: lang === LANGUAGE || !lang ? "中文" : lang,
     quality_preference: /4k/i.test(quality ?? "") ? "high" : quality?.includes("1080p") ? "medium" : "any",
     selection_preference: rule === STRATEGY || !rule ? "" : cleanSelectionPreferenceForPrompt(rule),
-    // Scope notification parsing strictly to notification rules inside `## 选源、字幕与免打扰规则`
-    // so profile tastes or multiline selection rules can never hijack push delivery.
     "muse:brain:proactive": mutedBullets
       ? `${notifyRulesOnly}\n\n## 绝不打扰我\n${mutedBullets}`
       : notifyRulesOnly,
   };
 }
 
-/** Read-only projections for feed and transitional UI. No KV memory is consulted after migration. */
 export function workspaceMemoryLines(files: readonly CueWorkspaceFileRecord[]) {
   return files.flatMap((f) => {
     if (f.path !== "MEMORY.md" && f.kind !== "memory") return [];

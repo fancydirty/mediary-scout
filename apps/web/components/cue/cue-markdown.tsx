@@ -5,33 +5,42 @@ import { Streamdown, type Components } from "streamdown";
 import { cn } from "../../lib/cn";
 
 const WORKSPACE_MEMORY_LINK_RE = /^(?:\.\/)?(memories\/[a-z0-9][a-z0-9-]{1,47}\.md)$/;
+const SAFE_EXTERNAL_HTTP_RE = /^https?:\/\//i;
 const SUPPRESSED_IMAGE_COMPONENTS: Components = {
   img: () => null,
 };
 
-function buildMarkdownComponents(onOpenWorkspacePath?: (path: string) => void): Components {
+function buildMarkdownComponents(
+  onOpenWorkspacePath?: (path: string) => void,
+  disabled?: boolean,
+): Components {
   if (!onOpenWorkspacePath) return SUPPRESSED_IMAGE_COMPONENTS;
   return {
     img: () => null,
     a: ({ href, children: linkChildren }) => {
-      const m = typeof href === "string" ? WORKSPACE_MEMORY_LINK_RE.exec(href.trim()) : null;
+      const cleanHref = typeof href === "string" ? href.trim() : "";
+      const m = WORKSPACE_MEMORY_LINK_RE.exec(cleanHref);
       if (m?.[1]) {
         const targetPath = m[1];
         return (
           <button
             type="button"
+            disabled={disabled}
             onClick={() => onOpenWorkspacePath(targetPath)}
-            className="cursor-pointer font-medium text-[var(--m2-accent-text)] underline underline-offset-2 hover:opacity-85"
+            className="cursor-pointer font-medium text-[var(--m2-accent-text)] underline underline-offset-2 hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {linkChildren}
           </button>
         );
       }
-      return (
-        <a href={href} target="_blank" rel="noreferrer noopener">
-          {linkChildren}
-        </a>
-      );
+      if (SAFE_EXTERNAL_HTTP_RE.test(cleanHref)) {
+        return (
+          <a href={cleanHref} target="_blank" rel="noreferrer noopener">
+            {linkChildren}
+          </a>
+        );
+      }
+      return <span>{linkChildren}</span>;
     },
   };
 }
@@ -57,14 +66,15 @@ export function CueMarkdown(props: {
   /** document = 档案正文排版；本批只实现 document。 */
   variant?: "document";
   className?: string;
+  disabled?: boolean | undefined;
   onOpenWorkspacePath?: ((path: string) => void) | undefined;
 }): JSX.Element {
-  const { children, variant = "document", className, onOpenWorkspacePath } = props;
+  const { children, variant = "document", className, disabled, onOpenWorkspacePath } = props;
   return (
     <Streamdown
       mode="static"
       skipHtml
-      components={buildMarkdownComponents(onOpenWorkspacePath)}
+      components={buildMarkdownComponents(onOpenWorkspacePath, disabled)}
       className={cn(variant === "document" ? DOCUMENT_TYPOGRAPHY_CLASS : undefined, className)}
     >
       {children}
