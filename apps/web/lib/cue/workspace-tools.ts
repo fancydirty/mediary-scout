@@ -29,7 +29,7 @@ export function workspaceTools(
     }),
     manageCueFile: tool({
       description:
-        "整理工作区：新建专注的专题或手艺，优先原地 patch，或删除过时的自建文件。已有文件必须传当前 readToken。新建时给出 title 与单行 subtitle 说明何时查阅。",
+        "整理工作区：新建专注的专题或手艺，优先原地 patch，或删除过时的自建文件。已有文件必须传当前 readToken；同一轮改同一文件多处时合并在一次调用中（勿并发多次 patch 同一文件）。新建时给出 title 与单行 subtitle 说明何时查阅。",
       inputSchema: ManageCueFileSchema,
       execute: (input) => manageCueFile(repo, accountId, input, context),
     }),
