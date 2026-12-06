@@ -23,8 +23,7 @@ import {
 } from "../workflow-runtime";
 import { legacyBrainDocs, type CueBrainDocRecord } from "./brain-files";
 import { defaultWorkspace, loadCueWorkspace, legacyMemoryRecords, UnsafeLegacyWorkspaceError, type CueWorkspaceFileRecord } from "./cue-workspace";
-import { CUE_SKILL_SLUGS } from "./shared";
-import type { CueSkillRecord, CueUIMessage } from "./cue-tools";
+import type { CueUIMessage } from "./cue-tools";
 import {
   buildInclusiveBeforeCursor,
   compareCueMessageCursors,
@@ -79,7 +78,6 @@ export interface CueHistoryPayload {
   workspaceFiles: CueWorkspaceFileRecord[];
   memories: UserMemoryRecord[];
   brainDocs: CueBrainDocRecord[];
-  skills: CueSkillRecord[];
   drives: CueDriveOption[];
   activeQueueCount: number;
   attentionItems: CueAttentionItem[];
@@ -204,7 +202,6 @@ export async function loadCueHistoryData(options?: {
       workspaceFiles: [],
       memories: [],
       brainDocs: [],
-      skills: [],
       drives: [],
       activeQueueCount: 0,
       attentionItems: [],
@@ -417,7 +414,6 @@ export async function loadCueHistoryData(options?: {
     workspaceFiles,
     memories: legacyMemoryRecords(workspaceFiles, accountId),
     brainDocs: legacyBrainDocs(workspaceFiles),
-    skills: CUE_SKILL_SLUGS.map(slug => ({ ...workspaceFiles.find(f => f.path === `skills/${slug}.md`)!, slug })),
     drives,
     activeQueueCount: activeRuns.length,
     attentionItems,

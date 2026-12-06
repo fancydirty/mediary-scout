@@ -11,7 +11,7 @@ import {
   shouldRunBackgroundReview,
   startBackgroundReview,
 } from "./background-review";
-import { loadCueSkills } from "./cue-skills";
+import { viewCueFile } from "./cue-workspace";
 
 describe("background-review (Warm Prefix-Cache Fork + Live Turn Preemption)", () => {
   it("gates triggers accurately: blocks tainted/media/sideThread turns, fires on correction signals or every 4th turn", () => {
@@ -71,9 +71,9 @@ describe("background-review (Warm Prefix-Cache Fork + Live Turn Preemption)", ()
     ).toBe(true);
   });
 
-  it("reuses exact systemPrompt + modelMessages prefix, exposes only workspace view/manage, forbids persona writes, and patches skills", async () => {
+  it("reuses exact systemPrompt + modelMessages prefix, exposes only workspace view/manage, forbids persona writes, and creates indexed topic memories", async () => {
     const repo = new InMemoryWorkflowRepository();
-    const exactSystemPrompt = "STATIC_PERSONA_PREFIX\n【手艺书 · 可自我修订】\n...";
+    const exactSystemPrompt = "STATIC_PERSONA_PREFIX\n【记忆索引 (MEMORY.md)】\n...";
     const exactModelMessages: ModelMessage[] = [
       { role: "user", content: "你刚才推荐时把反转说出来了，以后悬疑片连『有反转』都别提！" },
       { role: "assistant", content: "记下了，以后聊悬疑片绝不提任何反转暗示。" },
@@ -98,21 +98,17 @@ describe("background-review (Warm Prefix-Cache Fork + Live Turn Preemption)", ()
 
         const denied = await tools.manageCueFile!.execute({ path: "SOUL.md", op: "write", content: "看似普通的人设更新" }, {});
         expect(denied).toMatchObject({ ok: false, reason: "forbidden_doc" });
-        const viewed = (await tools.viewCueFile!.execute(
-          { path: "skills/taste-curation.md" },
-          { toolCallId: "tc_1", messages: [] },
-        )) as { readToken: string };
-        const managed = (await tools.manageCueFile!.execute(
+        const created = (await tools.manageCueFile!.execute(
           {
-            path: "skills/taste-curation.md",
-            op: "patch",
-            readToken: viewed.readToken,
-            oldString: "**严守零剧透红线**：绝不提前点破关键反转",
-            newString: "**严守零剧透红线**：连『有反转』也不暗示，绝不提前点破关键反转",
+            path: "memories/mystery-no-spoiler.md",
+            op: "create",
+            title: "悬疑片推荐分寸",
+            subtitle: "推荐悬疑片时查阅——连『有反转』也不暗示",
+            content: "# 悬疑片推荐分寸\n- 连『有反转』也不暗示，绝不提前点破悬念结构。",
           },
           { toolCallId: "tc_2", messages: [] },
         )) as { ok: boolean };
-        expect(managed.ok).toBe(true);
+        expect(created.ok).toBe(true);
 
         return { text: "" } as never;
       }) as never,
@@ -132,8 +128,13 @@ describe("background-review (Warm Prefix-Cache Fork + Live Turn Preemption)", ()
     // A review cannot reach acquisition, queue, or persona tools.
     expect(capturedToolNames).toEqual(["manageCueFile", "viewCueFile"]);
 
-    const updatedSkills = await loadCueSkills(repo, "acct_review");
-    expect(updatedSkills[0]?.content).toContain("连『有反转』也不暗示");
+    const topicFile = await viewCueFile(repo, "acct_review", "memories/mystery-no-spoiler.md");
+    expect(topicFile).toMatchObject({ ok: true, content: expect.stringContaining("连『有反转』也不暗示") });
+    const indexFile = await viewCueFile(repo, "acct_review", "MEMORY.md");
+    expect(indexFile).toMatchObject({
+      ok: true,
+      content: expect.stringContaining("[悬疑片推荐分寸](memories/mystery-no-spoiler.md) — 推荐悬疑片时查阅——连『有反转』也不暗示"),
+    });
     expect(getActiveBackgroundReviewCountForTests()).toBe(0);
   });
 

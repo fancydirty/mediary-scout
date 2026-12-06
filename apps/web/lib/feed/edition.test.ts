@@ -235,7 +235,6 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
       trackedStates: [baseStateMorning],
       notifications: [],
       brainDocs: [{ id: "user", updatedAt: null, content: "# 画像" }],
-      skills: [{ slug: "taste-curation", updatedAt: null, content: "# 手艺" }],
       memories: [],
       nowIso: "2026-12-03T00:30:00Z",
     });
@@ -243,7 +242,6 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
       trackedStates: [landedEpisodeEvening],
       notifications: [newNotice],
       brainDocs: [{ id: "user", updatedAt: null, content: "# 画像" }],
-      skills: [{ slug: "taste-curation", updatedAt: null, content: "# 手艺" }],
       memories: [],
       nowIso: "2026-12-03T15:30:00Z",
     });
@@ -253,7 +251,6 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
     const fpNextShanghaiDay = computeCueEditionStateFingerprint({
       trackedStates: [landedEpisodeEvening],
       brainDocs: [{ id: "user", updatedAt: null, content: "# 画像" }],
-      skills: [{ slug: "taste-curation", updatedAt: null, content: "# 手艺" }],
       memories: [],
       nowIso: "2026-12-03T16:05:00Z",
     });
@@ -263,7 +260,6 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
     const fpAfterMemoryChange = computeCueEditionStateFingerprint({
       trackedStates: [landedEpisodeEvening],
       brainDocs: [{ id: "user", updatedAt: null, content: "# 画像" }],
-      skills: [{ slug: "taste-curation", updatedAt: null, content: "# 手艺" }],
       memories: [
         {
           key: "taste:ed_m_329865",

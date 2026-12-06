@@ -402,11 +402,16 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
         nowIso: "2026-12-02T00:00:00.000Z",
       });
 
-      const memory = (await loadCueWorkspace(repo, "acct_prefix_keep")).find(f => f.path === "MEMORY.md")!;
-      expect(memory.content.split("## 明确避雷")[0]).toContain("喜欢快节奏恐怖片，不要拖沓铺垫");
-      expect(memory.content.split("## 明确避雷")[0]).toContain("最爱经典血腥 cult 片");
+      const wsFiles = await loadCueWorkspace(repo, "acct_prefix_keep");
+      const memory = wsFiles.find((f) => f.path === "MEMORY.md")!;
+      const tasteProfile = wsFiles.find((f) => f.path === "memories/taste-profile.md")!;
+      expect(memory.content).toContain("[观影口味与常驻偏好](memories/taste-profile.md)");
+      expect(tasteProfile.content).toContain("喜欢快节奏恐怖片，不要拖沓铺垫");
+      expect(tasteProfile.content).toContain("最爱经典血腥 cult 片");
+      expect(memory.content.split("## 明确避雷")[1]?.split("## 选源")[0] ?? "").not.toContain("喜欢快节奏恐怖片");
       expect(memory.content.split("## 选源、字幕与免打扰规则")[1]).toContain("不要国配，只看原声中字");
       expect(memory.content).not.toContain("客厅的播放器");
+      expect(tasteProfile.content).not.toContain("客厅的播放器");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

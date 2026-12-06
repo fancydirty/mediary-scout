@@ -128,9 +128,8 @@ describe("loadCueHistoryData attentionItems + skills SSR payload (§2.3, §2.6)"
 
     const payload = await loadCueHistoryData();
 
-    // Built-in Umbrella Skills loaded on SSR without extra roundtrip
-    expect(payload.workspaceFiles.map(f => f.path)).toEqual(["SOUL.md", "MEMORY.md", "skills/source-and-subtitles.md", "skills/taste-curation.md"]);
-    expect(payload.skills.map((s) => s.slug)).toEqual(["taste-curation", "source-and-subtitles"]);
+    // Core root workspace docs loaded on SSR without extra roundtrip
+    expect(payload.workspaceFiles.map(f => f.path)).toEqual(["SOUL.md", "MEMORY.md"]);
 
     expect(
       payload.attentionItems.map((item) => ({

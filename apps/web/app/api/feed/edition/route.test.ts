@@ -170,8 +170,11 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
 
     const memory = await viewCueFile(mockRepo, "acct_default", "MEMORY.md");
     if (!memory.ok) throw new Error(memory.reason);
-    expect(memory.content.split("## 明确避雷")[0]).toContain("对《降临》这类作品感兴趣");
+    expect(memory.content).toContain("[观影口味与常驻偏好](memories/taste-profile.md)");
     expect(memory.content.split("## 明确避雷")[1]).toContain("少推《银翼杀手 2049》这类作品");
+    const tasteTopic = await viewCueFile(mockRepo, "acct_default", "memories/taste-profile.md");
+    if (!tasteTopic.ok) throw new Error(tasteTopic.reason);
+    expect(tasteTopic.content).toContain("对《降临》这类作品感兴趣");
     expect(await mockRepo.listUserMemories("acct_default")).toEqual([]);
   });
 

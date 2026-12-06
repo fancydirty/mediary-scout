@@ -28,7 +28,7 @@ vi.mock("server-only", () => ({}));
 const id = "acct_workspace";
 const setup = () => new InMemoryWorkflowRepository();
 
-describe("Markdown workspace", () => {
+describe("Markdown workspace (True Index MEMORY.md -> memories/*.md)", () => {
   it("reopens the migrated workspace and policy through a different SQLite connection", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cue-workspace-"));
     const path = join(dir, "test.sqlite");
@@ -50,8 +50,13 @@ describe("Markdown workspace", () => {
       }
       const reader = createSqliteWorkflowRepository({ path });
       try {
-        const f = await viewCueFile(reader, id, "MEMORY.md");
-        expect(f).toMatchObject({ ok: true, content: expect.stringContaining("叫我阿澄") });
+        const idx = await viewCueFile(reader, id, "MEMORY.md");
+        expect(idx).toMatchObject({
+          ok: true,
+          content: expect.stringContaining("[观影口味与常驻偏好](memories/taste-profile.md)"),
+        });
+        const profile = await viewCueFile(reader, id, "memories/taste-profile.md");
+        expect(profile).toMatchObject({ ok: true, content: expect.stringContaining("叫我阿澄") });
         expect(
           parseProactivePolicy(await reader.getAccountSetting(id, "muse:brain:proactive")).quietHours,
         ).toEqual({ startMinutes: 1380, endMinutes: 360 });
@@ -62,7 +67,8 @@ describe("Markdown workspace", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
-  it("imports legacy data once under concurrent first reads without treating player examples as preferences", async () => {
+
+  it("imports legacy data once into MEMORY.md index + memories/taste-profile.md without player hardware garbage", async () => {
     const repo = setup();
     const set = (k: string, v: string) => repo.setAccountSetting(id, k, v);
     const updatedAt = "2026-12-03T12:00:00.000Z";
@@ -74,7 +80,6 @@ describe("Markdown workspace", () => {
       set("selection_preference", "优先高码率\n避开机翻"),
       set("preferred_language", "日本語"),
       set("quality_preference", "medium"),
-      set("cue:skill:taste-curation", JSON.stringify({ content: "按年代对照挑片", locked: true, updatedAt })),
       ...Object.entries({
         "taste:scifi": "喜欢硬科幻",
         "avoid:horror": "拒绝恐怖片",
@@ -90,36 +95,96 @@ describe("Markdown workspace", () => {
     expect(writes).toHaveBeenCalledTimes(1);
     expect(snapshots.every((f) => JSON.stringify(f) === JSON.stringify(snapshots[0]))).toBe(true);
     const files = snapshots[0]!;
+    expect(files.map((f) => f.path)).toEqual(["SOUL.md", "MEMORY.md", "memories/taste-profile.md"]);
     expect(files[0]).toMatchObject({ path: "SOUL.md", content: "像老朋友一样说话", updatedAt });
-    const memory = files[1]!.content;
-    for (const value of [
-      "叫我老林",
+
+    const indexMd = files[1]!.content;
+    for (const indexTerm of [
+      "拒绝恐怖片",
       "纪录片全放天翼",
       "23:00",
       "高码率",
       "避开机翻",
       "日本語",
       "1080p",
-      "喜欢硬科幻",
-      "拒绝恐怖片",
       "字幕要对轴",
-      "周末陪家人看",
-    ])
-      expect(memory).toContain(value);
-    expect(memory).not.toMatch(/Apple TV|Infuse|device:/);
-    expect(files.find((f) => f.slug === "taste-curation")).toMatchObject({
-      content: "按年代对照挑片",
-      locked: true,
-      updatedAt,
-    });
+      "[观影口味与常驻偏好](memories/taste-profile.md)",
+    ]) {
+      expect(indexMd).toContain(indexTerm);
+    }
+    expect(indexMd).not.toMatch(/Apple TV|Infuse|device:/);
+
+    const tasteMd = files[2]!.content;
+    for (const detail of ["叫我老林", "喜欢硬科幻", "周末陪家人看"]) {
+      expect(tasteMd).toContain(detail);
+    }
+    expect(tasteMd).not.toMatch(/Apple TV|Infuse|device:/);
+
     await ensureCueWorkspaceMigrated(repo, id);
     expect(writes).toHaveBeenCalledTimes(1);
     expect(await repo.getAccountSetting(id, "cue:ws:v2_migrated")).toBe("1");
     expect(await repo.getAccountSetting(id, "muse:brain:user")).toBe("叫我老林");
-    expect((await loadCueWorkspace(repo, "other"))[1]!.content).not.toContain("老林");
+    expect((await loadCueWorkspace(repo, "other"))[1]!.content).not.toContain("taste-profile");
   });
 
-  it("spills large legacy profiles into linked topics instead of slicing user data", async () => {
+  it("self-heals earlier v2 skill entries: drops builtin skills and converts custom skills into indexed memories/*.md", async () => {
+    const repo = setup();
+    const soul = defaultWorkspace()[0]!;
+    const mem = defaultWorkspace()[1]!;
+    const customBody = "# 导演三部曲巡礼\n- 固定列三部代表作";
+    const legacyIndex = JSON.stringify([
+      { ...soul, content: undefined },
+      { ...mem, title: "记忆总纲", content: undefined },
+      {
+        path: "skills/taste-curation.md",
+        slug: "taste-curation",
+        kind: "skill",
+        title: "选片与策展手艺",
+        subtitle: "内置",
+        summary: "内置",
+        builtin: true,
+        resettable: true,
+        deletable: false,
+        locked: false,
+        maxChars: 8000,
+        updatedAt: null,
+        readToken: readTokenFor("old-builtin"),
+      },
+      {
+        path: "skills/director-trilogy.md",
+        slug: "director-trilogy",
+        kind: "skill",
+        title: "导演三部曲巡礼",
+        subtitle: "做导演巡礼时查阅",
+        summary: "做导演巡礼时查阅",
+        builtin: false,
+        resettable: false,
+        deletable: true,
+        locked: false,
+        maxChars: 8000,
+        updatedAt: "2026-12-06T08:00:00.000Z",
+        readToken: readTokenFor(customBody),
+      },
+    ]);
+    await repo.setAccountSetting(id, "cue:ws:v2_migrated", "1");
+    await repo.setAccountSetting(id, "cue:ws:index", legacyIndex);
+    await repo.setAccountSetting(id, "cue:ws:root:soul", soul.content);
+    await repo.setAccountSetting(id, "cue:ws:root:memory", mem.content);
+    await repo.setAccountSetting(id, "cue:ws:skill:taste-curation", "old-builtin");
+    await repo.setAccountSetting(id, "cue:ws:skill:director-trilogy", customBody);
+
+    const files = await loadCueWorkspace(repo, id);
+    expect(files.map((f) => f.path)).toEqual([
+      "SOUL.md",
+      "MEMORY.md",
+      "memories/director-trilogy.md",
+    ]);
+    expect(files[1]!.title).toBe("记忆索引");
+    expect(files[1]!.content).toContain("[导演三部曲巡礼](memories/director-trilogy.md) — 做导演巡礼时查阅");
+    expect(files[2]!.content).toBe(customBody);
+  });
+
+  it("spills large legacy profiles into linked memories/*.md pages instead of slicing user data", async () => {
     const repo = setup();
     for (let i = 0; i < 80; i++)
       await repo.upsertUserMemory({
@@ -130,16 +195,16 @@ describe("Markdown workspace", () => {
         updatedAt: "2026-01-01",
       });
     const files = await loadCueWorkspace(repo, id);
-    expect(files.filter((f) => f.kind === "memory").length).toBeGreaterThan(0);
+    expect(files.filter((f) => f.kind === "memory").length).toBeGreaterThan(1);
     expect(files.every((f) => f.content.length <= f.maxChars)).toBe(true);
     for (const f of files.filter((f) => f.kind === "memory")) expect(files[1]!.content).toContain(f.path);
     for (let i = 0; i < 80; i++)
       expect(files.some((f) => f.content.includes(`第${i}条：${"口味".repeat(90)}。`))).toBe(true);
   });
 
-  it.each(["memories", "skills"])("agent create/view/patch/delete lifecycle: %s", async (dir) => {
-    const repo = setup(),
-      path = `${dir}/directors.md`;
+  it("agent create/view/patch/rename/delete lifecycle updates MEMORY.md index links automatically", async () => {
+    const repo = setup();
+    const path = "memories/directors.md";
     const newFile = await manageCueFile(repo, id, {
       path,
       op: "create",
@@ -154,6 +219,10 @@ describe("Markdown workspace", () => {
       title: "导演回顾",
       readToken: expect.stringMatching(/^[a-f0-9]{16}$/),
     });
+    expect((await loadCueWorkspacePrefix(repo, id))[1]!.content).toContain(
+      "- [导演回顾](memories/directors.md) — 选导演专题时查阅",
+    );
+
     const read = await viewCueFile(repo, id, "directors");
     if (!read.ok) throw new Error(read.reason);
     expect(read.path).toBe(path);
@@ -161,13 +230,19 @@ describe("Markdown workspace", () => {
       path,
       op: "patch",
       readToken: read.readToken,
+      title: "作者电影脉络",
+      subtitle: "聊台湾新电影与长镜头时查阅",
       oldString: "早年",
       newString: "晚年",
     });
     if (!patched.ok) throw new Error(patched.reason);
     expect(patched.readToken).not.toBe(read.readToken);
     expect(await viewCueFile(repo, id, path)).toMatchObject({ content: "# 回顾\n关注晚年的镜头语言。" });
-    if (dir === "memories") expect((await loadCueWorkspacePrefix(repo, id))[1]!.content).toContain(path);
+    expect((await loadCueWorkspacePrefix(repo, id))[1]!.content).toContain(
+      "- [作者电影脉络](memories/directors.md) — 聊台湾新电影与长镜头时查阅",
+    );
+    expect((await loadCueWorkspacePrefix(repo, id))[1]!.content).not.toContain("[导演回顾]");
+
     expect(await manageCueFile(repo, id, { path, op: "delete", readToken: read.readToken })).toMatchObject({
       reason: "stale_token",
     });
@@ -178,44 +253,37 @@ describe("Markdown workspace", () => {
     expect((await loadCueWorkspacePrefix(repo, id))[1]!.content).not.toContain(path);
   });
 
-  it("freezes roots and discloses only manifest metadata (no reads of topic/skill bodies)", async () => {
+  it("loads only SOUL.md and MEMORY.md index at turn start (zero reads of memories/*.md bodies)", async () => {
     const repo = setup();
-    for (const dir of ["skills", "memories"])
-      await manageCueFile(repo, id, {
-        path: `${dir}/auteur.md`,
-        op: "create",
-        title: "导演",
-        subtitle: "回顾专题触发器",
-        content: `private-${dir}-body`,
-      });
+    await manageCueFile(repo, id, {
+      path: "memories/auteur.md",
+      op: "create",
+      title: "作者导演专题",
+      subtitle: "回顾专题触发器",
+      content: "private-memory-body",
+    });
     const reads = vi.spyOn(repo, "getAccountSetting");
     const workspaceFiles = await loadCueWorkspacePrefix(repo, id);
     const prompt = buildCueSystemPrompt({ threadState: null, workspaceFiles });
-    expect(reads.mock.calls.map((c) => c[1])).not.toEqual(expect.arrayContaining(["cue:ws:mem:auteur"]));
-    expect(reads.mock.calls.some((c) => /^cue:ws:(mem|skill):/.test(c[1]))).toBe(false);
-    for (const dir of ["memories", "skills"])
-      expect(prompt).toContain(`- ${dir}/auteur.md：导演 — 回顾专题触发器`);
-    expect(prompt).not.toContain("private-");
-    for (const f of defaultWorkspace().filter((f) => f.kind === "skill")) {
-      expect(prompt).toContain(f.subtitle);
-      expect(prompt).not.toContain(f.content.split("\n")[2]);
-    }
+    expect(reads.mock.calls.some((c) => /^cue:ws:mem:/.test(c[1]))).toBe(false);
+    expect(prompt).toContain("[作者导演专题](memories/auteur.md) — 回顾专题触发器");
+    expect(prompt).not.toContain("private-memory-body");
     expect(prompt).toContain(workspaceFiles[1]!.readToken);
     const full = await loadCueWorkspace(repo, id);
     expect(buildCueSystemPrompt({ threadState: null, workspaceFiles: full })).toBe(prompt);
-    expect(await viewCueFile(repo, id, "auteur")).toMatchObject({ ok: false, reason: "invalid_path" });
   });
 
-  it("rejects invalid paths, stale concurrent writers, ambiguous patches and locked skills atomically", async () => {
+  it("rejects invalid paths (including skills/*), stale concurrent writers, ambiguous patches, and locked memory files atomically", async () => {
     const repo = setup();
     for (const path of [
       "../escape",
       "SOUL.md/..",
-      "skills/../soul.md",
-      "/skills/new.md",
+      "skills/taste-curation.md",
+      "skills/new-skill.md",
+      "/memories/new.md",
       "memories/a.md",
       "memories/UP.md",
-      `skills/${"z".repeat(49)}.md`,
+      `memories/${"z".repeat(49)}.md`,
     ]) {
       expect(await manageCueFile(repo, id, { path, op: "create", content: "x" })).toMatchObject({
         reason: "invalid_path",
@@ -225,9 +293,16 @@ describe("Markdown workspace", () => {
         availablePaths: expect.any(Array),
       });
     }
-    const path = "skills/taste-curation.md",
-      read = await viewCueFile(repo, id, path);
-    if (!read.ok) throw new Error(read.reason);
+    const path = "memories/curation-rules.md";
+    const created = await manageCueFile(repo, id, {
+      path,
+      op: "create",
+      title: "片单规矩",
+      subtitle: "列片单时查阅",
+      content: "# 片单规矩\n- 第一条\n- 第二条",
+    });
+    if (!created.ok) throw new Error(created.reason);
+
     const calls = vi.spyOn(repo, "compareAndSetAccountSettingsBatch");
     for (const [oldString, reason] of [
       ["", "invalid_patch"],
@@ -238,28 +313,32 @@ describe("Markdown workspace", () => {
         await manageCueFile(repo, id, {
           path,
           op: "patch",
-          readToken: read.readToken,
+          readToken: created.readToken,
           oldString,
           newString: "",
         }),
       ).toMatchObject({ reason });
     expect(calls).not.toHaveBeenCalled();
+
     const concurrent = await Promise.all(
       ["替换一", "替换二"].map((content) =>
-        manageCueFile(repo, id, { path, op: "write", content, readToken: read.readToken }),
+        manageCueFile(repo, id, { path, op: "write", content, readToken: created.readToken }),
       ),
     );
     expect(concurrent.map((r) => r.ok)).toEqual([true, false]);
     expect(concurrent[1]).toMatchObject({ reason: "stale_token" });
+
     await editWorkspaceFromUser(repo, id, { path, op: "lock", locked: true });
+    const lockedRead = await viewCueFile(repo, id, path);
+    if (!lockedRead.ok) throw new Error(lockedRead.reason);
     calls.mockClear();
-    expect(await manageCueFile(repo, id, { path, op: "delete", readToken: read.readToken })).toMatchObject({
+    expect(await manageCueFile(repo, id, { path, op: "delete", readToken: lockedRead.readToken })).toMatchObject({
       reason: "locked",
     });
     expect(calls).not.toHaveBeenCalled();
   });
 
-  it.each(["SOUL.md", "MEMORY.md", "skills/guarded.md", "memories/guarded.md"])(
+  it.each(["SOUL.md", "MEMORY.md", "memories/guarded.md"])(
     "rejects unsafe contents with no partial migration, metadata or runtime writes: %s",
     async (path) => {
       const repo = setup(),
@@ -358,26 +437,28 @@ describe("Markdown workspace", () => {
     expect(await repo.getAccountSetting(id, "preferred_language")).toBe("中文");
   });
 
-  it.each([
-    ["memories", 32],
-    ["skills", 22],
-  ] as const)("bounds %s per account even under parallel creates", async (dir, room) => {
+  it("bounds memories/*.md at 32 files per account even under parallel creates", async () => {
     const repo = setup();
     const results = await Promise.all(
-      Array.from({ length: room + 1 }, (_, i) =>
-        manageCueFile(repo, id, { path: `${dir}/topic-${i}.md`, op: "create", content: "一条专题笔记" }),
+      Array.from({ length: 33 }, (_, i) =>
+        manageCueFile(repo, id, {
+          path: `memories/topic-${i}.md`,
+          op: "create",
+          title: `专题 ${i}`,
+          subtitle: "按需查阅的专题摘要",
+          content: "一条专题笔记",
+        }),
       ),
     );
-    expect(results.filter((r) => r.ok)).toHaveLength(room);
+    expect(results.filter((r) => r.ok)).toHaveLength(32);
     expect(results.at(-1)).toMatchObject({ reason: "file_limit" });
   });
 
-  it("hardens section isolation, clearWorkspaceMemories rule preservation, note dedup, and background delete ban", async () => {
+  it("hardens section isolation, routes imported tastes to memories/taste-profile.md, and preserves rules on clearWorkspaceMemories", async () => {
     const repo = setup();
     expect(requestsSoulEdit("把你的语气改成简洁，不要客套")).toBe(true);
     expect(requestsSoulEdit("不要把你的语气改成简洁")).toBe(false);
 
-    // 1. Profile notes containing setting-like words or quiet-hour patterns never hijack runtime settings
     await updateWorkspacePreferences(repo, id, {
       preferredLanguage: "日本語",
       qualityWatchMode: "1080p",
@@ -397,9 +478,12 @@ describe("Markdown workspace", () => {
     const memBeforeClear = await viewCueFile(repo, id, "MEMORY.md");
     if (!memBeforeClear.ok) throw new Error(memBeforeClear.reason);
     expect(memBeforeClear.content).toContain("不喜欢恐怖片");
-    expect(memBeforeClear.content).toContain("喜欢恐怖片喜剧");
+    expect(memBeforeClear.content).toContain("[观影口味与常驻偏好](memories/taste-profile.md)");
 
-    // 2. Topic index with hand-curated description is cleaned when the topic is deleted, and silent background review cannot delete files
+    const tasteProfile = await viewCueFile(repo, id, "memories/taste-profile.md");
+    if (!tasteProfile.ok) throw new Error(tasteProfile.reason);
+    expect(tasteProfile.content).toContain("喜欢恐怖片喜剧");
+
     const createdTopic = await manageCueFile(repo, id, {
       path: "memories/noir-directors.md",
       op: "create",
@@ -408,15 +492,6 @@ describe("Markdown workspace", () => {
       content: "# 黑色电影\n- 偏爱梅尔维尔",
     });
     if (!createdTopic.ok) throw new Error(createdTopic.reason);
-    const rootWithCuratedLink = await viewCueFile(repo, id, "MEMORY.md");
-    if (!rootWithCuratedLink.ok) throw new Error(rootWithCuratedLink.reason);
-    await editWorkspaceFromUser(repo, id, {
-      path: "MEMORY.md",
-      op: "patch",
-      readToken: rootWithCuratedLink.readToken,
-      oldString: "- memories/noir-directors.md",
-      newString: "- memories/noir-directors.md — 梅尔维尔与怀尔德专题",
-    });
 
     const bgTools = createBackgroundReviewTools({
       repo,
@@ -440,11 +515,11 @@ describe("Markdown workspace", () => {
     if (!afterTopicDel.ok) throw new Error(afterTopicDel.reason);
     expect(afterTopicDel.content).not.toContain("memories/noir-directors.md");
 
-    // 3. Clearing viewing memories preserves runtime language, quality, and selection rules
     await clearWorkspaceMemories(repo, id);
     const afterClear = await viewCueFile(repo, id, "MEMORY.md");
     if (!afterClear.ok) throw new Error(afterClear.reason);
     expect(afterClear.content).not.toContain("不喜欢恐怖片");
+    expect(afterClear.content).not.toContain("memories/taste-profile.md");
     expect(await repo.getAccountSetting(id, "preferred_language")).toBe("日本語");
     expect(await repo.getAccountSetting(id, "quality_preference")).toBe("medium");
     expect(await repo.getAccountSetting(id, "selection_preference")).toBe("优先成熟字幕组");

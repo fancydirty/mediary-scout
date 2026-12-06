@@ -4,9 +4,37 @@ import type { JSX } from "react";
 import { Streamdown, type Components } from "streamdown";
 import { cn } from "../../lib/cn";
 
+const WORKSPACE_MEMORY_LINK_RE = /^(?:\.\/)?(memories\/[a-z0-9][a-z0-9-]{1,47}\.md)$/;
 const SUPPRESSED_IMAGE_COMPONENTS: Components = {
   img: () => null,
 };
+
+function buildMarkdownComponents(onOpenWorkspacePath?: (path: string) => void): Components {
+  if (!onOpenWorkspacePath) return SUPPRESSED_IMAGE_COMPONENTS;
+  return {
+    img: () => null,
+    a: ({ href, children: linkChildren }) => {
+      const m = typeof href === "string" ? WORKSPACE_MEMORY_LINK_RE.exec(href.trim()) : null;
+      if (m?.[1]) {
+        const targetPath = m[1];
+        return (
+          <button
+            type="button"
+            onClick={() => onOpenWorkspacePath(targetPath)}
+            className="cursor-pointer font-medium text-[var(--m2-accent-text)] underline underline-offset-2 hover:opacity-85"
+          >
+            {linkChildren}
+          </button>
+        );
+      }
+      return (
+        <a href={href} target="_blank" rel="noreferrer noopener">
+          {linkChildren}
+        </a>
+      );
+    },
+  };
+}
 
 const DOCUMENT_TYPOGRAPHY_CLASS = [
   "max-w-[68ch] text-[15px] leading-[1.7] text-[var(--m2-ink)]",
@@ -29,13 +57,14 @@ export function CueMarkdown(props: {
   /** document = 档案正文排版；本批只实现 document。 */
   variant?: "document";
   className?: string;
+  onOpenWorkspacePath?: ((path: string) => void) | undefined;
 }): JSX.Element {
-  const { children, variant = "document", className } = props;
+  const { children, variant = "document", className, onOpenWorkspacePath } = props;
   return (
     <Streamdown
       mode="static"
       skipHtml
-      components={SUPPRESSED_IMAGE_COMPONENTS}
+      components={buildMarkdownComponents(onOpenWorkspacePath)}
       className={cn(variant === "document" ? DOCUMENT_TYPOGRAPHY_CLASS : undefined, className)}
     >
       {children}

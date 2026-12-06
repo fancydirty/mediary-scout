@@ -1,18 +1,19 @@
 import { cleanSelectionPreferenceForPrompt } from "@media-track/workflow";
 import type { CueWorkspaceFileRecord } from "./shared";
 
-export const PROFILE = "观影画像与常驻口味";
+export const PROFILE = "核心底线与称呼";
 export const AVOID = "明确避雷";
 export const RULES = "选源、字幕与免打扰规则";
+export const TOPIC_INDEX = "专题记忆索引";
 export const STRATEGY = "剧集与新番以已播集数完整收齐优先；电影优先高画质稳定片源";
 const LANGUAGE = "中文（优先原声双语/中文字幕）";
-export const DEFAULT_MEMORY = `# 记忆总纲
+export const DEFAULT_MEMORY = `# 记忆索引
 
 ## ${PROFILE}
-- （记录怎么称呼你、常驻偏爱的导演/题材/节奏，单次临时心情不记入此处）
+- （仅记怎么称呼你；具体导演、类型、场景与私人推荐规矩一律建入 memories/*.md 并在下方索引）
 
 ## ${AVOID}
-- （记录绝不触碰的题材、雷点或严禁剧透底线）
+- （仅记绝不触碰的硬雷区，如血腥恐怖、虐待动物、严禁剧透）
 
 ## ${RULES}
 - 字幕与语言偏好：${LANGUAGE}
@@ -40,19 +41,102 @@ export function addSectionText(md: string, heading: string, text: string) {
     .trimEnd();
 }
 
-/** Keep plain path pointers in sync without rewriting hand-curated descriptions. */
-export function reconcileTopicIndex(md: string, paths: readonly string[], removed?: string) {
-  const escapedRemoved = removed ? removed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
-  const removedBulletRe = escapedRemoved
-    ? new RegExp(`^\\s*[-*]\\s+${escapedRemoved}(?:$|\\s|[—:：·（(])`)
+export type TopicIndexEntry =
+  | string
+  | {
+      path: string;
+      title?: string | undefined;
+      subtitle?: string | undefined;
+    };
+
+function normalizeTopicEntry(item: TopicIndexEntry): { path: string; title: string; subtitle: string } {
+  if (typeof item === "string") return { path: item, title: "", subtitle: "" };
+  return {
+    path: item.path,
+    title: (item.title ?? "").replace(/[\r\n[\]]+/g, " ").trim(),
+    subtitle: (item.subtitle ?? "").replace(/[\r\n]+/g, " ").trim(),
+  };
+}
+
+function formatTopicBullet(entry: { path: string; title: string; subtitle: string }): string {
+  if (!entry.title) return `- ${entry.path}`;
+  return `- [${entry.title}](${entry.path})${entry.subtitle ? ` — ${entry.subtitle}` : ""}`;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Keep `MEMORY.md`'s `## 专题记忆索引` synchronized with `memories/*.md` files:
+ * - Formats entries as `- [标题](memories/<slug>.md) — 一句话触发摘要`
+ * - Updates auto-managed index bullets when a memory file's title/subtitle changes
+ * - Removes deleted `memories/<slug>.md` entries without clobbering unrelated sections
+ */
+export function reconcileTopicIndex(
+  md: string,
+  topicsInput: readonly TopicIndexEntry[],
+  removed?: string,
+) {
+  const topics = topicsInput
+    .map(normalizeTopicEntry)
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const activeMap = new Map(topics.map((t) => [t.path, t]));
+  const removedEsc = removed ? escapeRegExp(removed) : "";
+  const removedLineRe = removedEsc
+    ? new RegExp(
+        `^\\s*[-*]\\s+(?:\\[[^\\]]*\\]\\(${removedEsc}\\)|${removedEsc})(?:$|\\s|[—:：·（(])`,
+      )
     : null;
-  const lines = md.split("\n").filter((line) => !removedBulletRe || !removedBulletRe.test(line));
-  const missing = paths.filter((path) => !lines.some((line) => line.includes(path))).sort();
-  const clean = lines
+
+  const normalizedHeadingMd = md.replace(/^## 专题索引 *$/gm, `## ${TOPIC_INDEX}`);
+  const lines = normalizedHeadingMd.split("\n");
+  const nextLines: string[] = [];
+  let inIndexSection = false;
+
+  for (const line of lines) {
+    if (/^## /.test(line)) {
+      inIndexSection = /^## 专题记忆索引 *$/.test(line);
+      nextLines.push(line);
+      continue;
+    }
+    if (removedLineRe && removedLineRe.test(line)) {
+      continue;
+    }
+    if (inIndexSection) {
+      const linkMatch = /^\s*[-*]\s+\[[^\]]*\]\((memories\/[a-z0-9][a-z0-9-]{1,47}\.md)\)(?:\s*—\s*.*)?$/.exec(
+        line,
+      );
+      const bareMatch = /^\s*[-*]\s+(memories\/[a-z0-9][a-z0-9-]{1,47}\.md)\s*$/.exec(line);
+      const matchedPath = linkMatch?.[1] ?? bareMatch?.[1];
+      if (matchedPath) {
+        const entry = activeMap.get(matchedPath);
+        if (!entry) continue;
+        if (entry.title) {
+          nextLines.push(formatTopicBullet(entry));
+          continue;
+        }
+      }
+    }
+    nextLines.push(line);
+  }
+
+  let out = nextLines
     .join("\n")
-    .replace(/\n+## 专题索引\s*$/, "")
+    .replace(/\n+## 专题记忆索引\s*(?=\n## |\s*$)/g, "")
+    .replace(/\n{3,}/g, "\n\n")
     .trimEnd();
-  return missing.length ? addSectionText(clean, "专题索引", missing.map((p) => `- ${p}`).join("\n")) : clean;
+
+  const missing = topics.filter(
+    (t) =>
+      !new RegExp(`(?:\\(${escapeRegExp(t.path)}\\)|(?:^|\\s)${escapeRegExp(t.path)}(?:$|\\s|[—:：·（(]))`, "m").test(
+        out,
+      ),
+  );
+  if (missing.length > 0) {
+    out = addSectionText(out, TOPIC_INDEX, missing.map(formatTopicBullet).join("\n"));
+  }
+  return out;
 }
 
 export function readRulesSection(md: string) {
@@ -62,7 +146,10 @@ function effectiveRulesScope(md: string) {
   const explicit = readRulesSection(md);
   if (explicit) return explicit;
   return md
-    .replace(/^## (?:观影画像与常驻口味|明确避雷|专题索引) *$[\s\S]*?(?=^## |(?![\s\S]))/gm, "")
+    .replace(
+      /^## (?:核心底线与称呼|观影画像与常驻口味|明确避雷|专题索引|专题记忆索引) *$[\s\S]*?(?=^## |(?![\s\S]))/gm,
+      "",
+    )
     .trim();
 }
 export function replaceRulesSection(md: string, rules: string) {

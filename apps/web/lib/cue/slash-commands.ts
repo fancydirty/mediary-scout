@@ -18,7 +18,7 @@ import type {
   WorkflowRepository,
 } from "@media-track/workflow";
 import type { ForceCompactCueThreadResult } from "./compaction";
-import type { CueBrainDocRecord, CueSkillRecord, CueWorkspaceFileRecord } from "./shared";
+import type { CueBrainDocRecord, CueWorkspaceFileRecord } from "./shared";
 
 export const CUE_SEGMENT_BOUNDARY_SETTING_KEY = "cue:segment_boundary";
 export const CUE_SEGMENT_MARKERS_SETTING_KEY = "cue:segment_markers";
@@ -54,7 +54,6 @@ export type CueSlashCommandName =
   | "new"
   | "compact"
   | "memory"
-  | "skills"
   | "status"
   | "retry"
   | "help";
@@ -98,16 +97,7 @@ export const CUE_SLASH_COMMANDS: readonly CueSlashCommandSpec[] = [
     usage: "/memory [关键词]",
     acceptsArgs: true,
     argPlaceholder: "可选：按关键词筛选偏好与避雷",
-    description: "查看影伴已记住的口味与避雷（在网页端可直接打开记忆档案）",
-  },
-  {
-    name: "skills",
-    command: "/skills",
-    aliases: [],
-    label: "查看手艺书技能",
-    usage: "/skills",
-    acceptsArgs: false,
-    description: "查看当前启用的影伴手艺书（选片策展、排障、字幕等）",
+    description: "查看影伴记忆索引与专题记忆（在网页端可直接打开记忆档案）",
   },
   {
     name: "status",
@@ -443,8 +433,7 @@ export function formatCueHelpDigest(): string {
     "",
     "- `/new [新话题内容]`（别名 `/reset`）— 开启新一段对话（旧记录无损归档，仍可上翻查看与跨段检索）",
     "- `/compact` — 立即将较早对话提炼进长期摘要，释放当前上下文窗口",
-    "- `/memory [关键词]` — 查看或按关键词检索已记住的口味、避雷与选源习惯",
-    "- `/skills` — 查看当前启用的影伴手艺书（选片策展、选源与字幕等）",
+    "- `/memory [关键词]` — 查看记忆索引或按关键词检索专题记忆与避雷习惯",
     "- `/status` — 查看当前模型、网盘连接状态、后台获取队列与会话摘要",
     "- `/retry` — 重新生成上一轮中断或失败的回复",
     "- `/help` — 列出全部 `/` 快捷指令与用法说明",
@@ -525,22 +514,6 @@ export function formatCueMemoriesDigest(input: {
   }
 
   return sections.join("\n");
-}
-
-export function formatCueSkillsDigest(skills: readonly (Omit<CueSkillRecord, "slug"> & { slug: string })[]): string {
-  if (skills.length === 0) {
-    return "当前没有启用的手艺书技能。";
-  }
-  const lines = [`**当前启用的影伴手艺书（共 ${skills.length} 册）**`, ""];
-  for (const skill of skills) {
-    const source = !skill.updatedAt
-      ? "内置"
-      : skill.locked
-        ? "自定义（已锁定）"
-        : "自定义 / 影伴沉淀";
-    lines.push(`- **${skill.title}**（\`${skill.slug}\` · ${source}）— ${skill.subtitle}`);
-  }
-  return lines.join("\n");
 }
 
 export interface CueStatusSnapshotInput {
@@ -945,10 +918,6 @@ export async function executeCueSlashCommand(
         command: "memory",
         text: hits.slice(0, 8).join("\n\n") || `未找到包含「${parsed.args}」的观影记忆。`,
       };
-    }
-    case "skills": {
-      const skills = (options.workspaceFiles ?? []).filter(f => f.kind === "skill");
-      return { kind: "reply", command: "skills", text: formatCueSkillsDigest(skills) };
     }
 
     case "status": {

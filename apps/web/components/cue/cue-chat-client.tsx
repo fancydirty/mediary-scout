@@ -17,7 +17,6 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
-  BookOpen,
   Brain,
   Check,
   ChevronDown,
@@ -57,7 +56,6 @@ import {
   type CueChoiceCardPayload,
   type CueCollectionProposalPayload,
   type CueConfirmCardInput,
-  type CueSkillRecord,
   type CueUIMessage,
   type CueWorkspaceFileRecord,
 } from "../../lib/cue/shared";
@@ -71,7 +69,6 @@ import {
   filterCueSlashCommands,
   formatCueHelpDigest,
   formatCueMemoriesDigest,
-  formatCueSkillsDigest,
   formatCueStatusDigest,
   formatUnknownCueSlashCommandHint,
   parseCueSlashCommand,
@@ -113,10 +110,8 @@ const TOOL_LABELS: Record<string, { running: string; done: string }> = {
   proposeCollection: { running: "正在为你编排专属片单…", done: "起草专属片单提案" },
   saveUserMemory: { running: "正在记住你的观影偏好…", done: "记住观影偏好" },
   deleteUserMemory: { running: "正在更新你的观影偏好…", done: "更新观影偏好" },
-  viewCueFile: { running: "正在查阅手艺与记忆档案…", done: "查阅手艺与记忆档案" },
-  manageCueFile: { running: "正在沉淀记忆与手艺档案…", done: "更新影伴档案" },
-  viewCueSkill: { running: "正在查阅手艺书…", done: "查阅手艺书" },
-  manageCueSkill: { running: "正在修订手艺书…", done: "修订手艺书" },
+  viewCueFile: { running: "正在查阅记忆档案…", done: "查阅记忆档案" },
+  manageCueFile: { running: "正在整理记忆档案…", done: "更新记忆档案" },
   updateCueProfile: { running: "正在更新影伴档案…", done: "更新影伴档案" },
   updateMuseProfile: { running: "正在更新影伴档案…", done: "更新影伴档案" },
   updateAcquisitionPreferences: { running: "正在更新找片选源偏好…", done: "更新找片选源偏好" },
@@ -292,7 +287,6 @@ export function CueChatClient({
   const [recaps, setRecaps] = useState<CueRecapItem[]>(initialHistory.recaps);
   const [memories, setMemories] = useState<UserMemoryRecord[]>(initialHistory.memories);
   const [brainDocs, setBrainDocs] = useState<CueBrainDocRecord[]>(initialHistory.brainDocs ?? []);
-  const [skills, setSkills] = useState<CueSkillRecord[]>(initialHistory.skills ?? []);
   const [workspaceFiles, setWorkspaceFiles] = useState<CueWorkspaceFileRecord[]>(initialHistory.workspaceFiles ?? []);
   const [drives, setDrives] = useState<CueHistoryResponse["drives"]>(initialHistory.drives);
   const [activeQueueCount, setActiveQueueCount] = useState<number>(initialHistory.activeQueueCount);
@@ -593,7 +587,6 @@ export function CueChatClient({
         }
         if (Array.isArray(data.memories)) setIfStructurallyChanged(setMemories, data.memories);
         if (Array.isArray(data.brainDocs)) setIfStructurallyChanged(setBrainDocs, data.brainDocs);
-        if (Array.isArray(data.skills)) setIfStructurallyChanged(setSkills, data.skills);
         if (Array.isArray(data.recaps)) setIfStructurallyChanged(setRecaps, data.recaps);
         if (Array.isArray(data.attentionItems)) setIfStructurallyChanged(setAttentionItems, data.attentionItems);
         if (Array.isArray(data.drives)) setIfStructurallyChanged(setDrives, data.drives);
@@ -853,22 +846,6 @@ export function CueChatClient({
           showToast("查询记忆失败，请稍后重试");
         } finally {
           setSlashBusy(false);
-        }
-        return;
-      }
-
-      if (command === "skills") {
-        openWorkspaceFile();
-        try {
-          if (isDemo && workspaceFiles.length === 0) {
-            appendLocalNotice("/skills · 手艺书技能", formatCueSkillsDigest(skills));
-            return;
-          }
-          const files = workspaceFiles.length > 0 || isDemo ? workspaceFiles : await fetchCueWorkspaceFiles();
-          if (files !== workspaceFiles) updateWorkspaceFiles(files);
-          appendLocalNotice("/skills · 手艺书技能", formatCueSkillsDigest(files.filter((f) => f.kind === "skill")));
-        } catch {
-          showToast("读取手艺技能失败，请稍后重试");
         }
         return;
       }
@@ -1587,7 +1564,7 @@ export function CueChatClient({
                         确定片名想直接下也可以随时按 <span className="m2-kbd">⌘K</span>；
                       </span>
                       <span className="sm:hidden">确定片名想直接下可点右上角搜索；</span>
-                      随时点左上角「影伴」可以查看或直接编辑我的性格、观影记忆、手艺书与打扰边界。
+                      随时点左上角「影伴」或右上角「档案」可以查看、编辑我的性格与观影记忆库。
                     </p>
 
                     <div className="mt-4 flex flex-wrap gap-2">
@@ -2045,7 +2022,6 @@ export function CueChatClient({
           attentionItems={attentionItems}
           memories={memories}
           brainDocs={brainDocs}
-          skills={skills}
           workspaceFiles={workspaceFiles}
           onWorkspaceFilesChange={updateWorkspaceFiles}
           focusedFilePath={focusedFilePath}
@@ -2285,7 +2261,6 @@ export function CueMessageBubble({
     filename: string;
     title: string;
     changeSummary: string;
-    isSkill?: boolean | undefined;
     isMemory?: boolean | undefined;
     deleted?: boolean | undefined;
   }> = [];
@@ -2471,7 +2446,6 @@ export function CueMessageBubble({
             filename: out.path,
             title: out.title || out.path,
             changeSummary: out.changeSummary || `已更新 ${out.path}`,
-            isSkill: out.kind === "skill",
             isMemory: out.path === "MEMORY.md" || out.kind === "memory",
             deleted: out.op === "delete",
           });
@@ -2480,7 +2454,7 @@ export function CueMessageBubble({
           profileEvents.push({
             id: callId,
             filename: "MEMORY.md",
-            title: "记忆总纲",
+            title: "记忆索引",
             changeSummary: out.summary || out.message || "已同步选源与语言偏好",
             isMemory: true,
           });
@@ -2489,7 +2463,7 @@ export function CueMessageBubble({
           const reason = out?.message || out?.reason;
           const errorByCode: Record<string, string> = {
             stale_token: "文件已有新版，请重新查阅后再修改。",
-            locked: "手艺已锁定，不会被自动改写。",
+            locked: "记忆档案已锁定，不会被自动改写。",
             invalid_path: "文件路径不正确。",
             not_found: "找不到这份档案。",
           };
@@ -2525,34 +2499,6 @@ export function CueMessageBubble({
             id: callId,
             label: "更新影伴档案未生效",
             detail: out?.reason ?? "被安全策略拦截",
-            status: "error",
-          });
-        }
-        continue;
-      }
-
-      if (name === "manageCueSkill" && p.state === "output-available") {
-        const out = p.output as {
-          ok?: boolean;
-          blocked?: boolean;
-          reason?: string;
-          message?: string;
-          skill?: { title?: string };
-        } | undefined;
-        if (out?.ok === true && !out.blocked && out.skill?.title) {
-          profileEvents.push({
-            id: callId,
-            filename: "",
-            title: out.skill.title,
-            changeSummary: "已原地修订手艺书",
-            isSkill: true,
-          });
-          orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
-        } else {
-          appendToolStep({
-            id: callId,
-            label: "修订手艺书未生效",
-            detail: out?.message ?? out?.reason ?? "被安全策略或乐观锁拦截",
             status: "error",
           });
         }
@@ -2705,13 +2651,13 @@ export function CueMessageBubble({
           }
           case "profileEvent": {
             const ev = profileEvents[block.index]!;
-            const Icon = ev.isSkill ? BookOpen : ev.isMemory ? Brain : FileText;
+            const Icon = ev.isMemory ? Brain : FileText;
             const mentionsPath = ev.filename && ev.changeSummary.includes(ev.filename);
             const label = mentionsPath
               ? `${ev.changeSummary}${ev.title === ev.filename || ev.changeSummary.includes(ev.title) ? "" : ` · ${ev.title}`}`
               : `${ev.deleted ? "已删除" : "已更新"} ${ev.title}${ev.filename && ev.filename !== ev.title ? ` (${ev.filename})` : ""}`;
-            // Older brain tools also emitted filenames retired by the workspace migration.
-            const path = !ev.deleted && /^(?:SOUL\.md|MEMORY\.md|(?:memories|skills)\/[a-z0-9][a-z0-9-]{1,47}\.md)$/.test(ev.filename) ? ev.filename : undefined;
+            const normalizedFilename = ev.filename.replace(/^skills\//, "memories/");
+            const path = !ev.deleted && /^(?:SOUL\.md|MEMORY\.md|memories\/[a-z0-9][a-z0-9-]{1,47}\.md)$/.test(normalizedFilename) ? normalizedFilename : undefined;
             return (
               <button
                 key={ev.id}

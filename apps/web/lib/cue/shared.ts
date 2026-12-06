@@ -91,7 +91,7 @@ export type MuseBrainDocRecord = CueBrainDocRecord;
 export interface CueWorkspaceFileRecord {
   path: string;
   slug: string;
-  kind: "root" | "memory" | "skill";
+  kind: "root" | "memory";
   title: string;
   subtitle: string;
   summary: string;
@@ -103,20 +103,6 @@ export interface CueWorkspaceFileRecord {
   maxChars: number;
   updatedAt: string | null;
   readToken: string;
-}
-
-/** Starter templates, not an allowlist of filenames. */
-export const CUE_SKILL_SLUGS = ["taste-curation", "source-and-subtitles"] as const;
-export type CueSkillSlug = (typeof CUE_SKILL_SLUGS)[number];
-export const MAX_CUE_SKILL_CHARS = 8000;
-
-export interface CueSkillRecord {
-  slug: CueSkillSlug;
-  title: string;
-  subtitle: string;
-  content: string;
-  locked: boolean;
-  updatedAt: string | null;
 }
 
 export const CUE_MEMORY_IMPORT_PROMPT = `请把我平时聊过的影视观影偏好总结成一份简洁的中文清单，分成三类（没有的留空）：

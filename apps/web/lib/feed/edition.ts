@@ -15,7 +15,6 @@ import {
 import { z } from "zod";
 import { isCinemaEntryPlayable, type CinemaPosterEntry } from "../cinema-library";
 import type { CueBrainDocRecord } from "../cue/brain-files";
-import type { CueSkillRecord } from "../cue/cue-skills";
 import { isDemoMode } from "../demo-mode";
 import {
   getAccountScopedSettings,
@@ -140,7 +139,6 @@ export function computeCueEditionStateFingerprint(input: {
   notifications?: readonly Pick<NotificationEvent, "id" | "kind">[] | undefined;
   workspaceFiles?: readonly CueWorkspaceFileRecord[];
   brainDocs?: readonly Pick<CueBrainDocRecord, "id" | "updatedAt" | "content">[];
-  skills?: readonly Pick<CueSkillRecord, "slug" | "updatedAt" | "content">[];
   memories?: readonly Pick<UserMemoryRecord, "key" | "updatedAt" | "content">[];
   nowIso?: string | undefined;
 }): string {
@@ -164,25 +162,18 @@ export function computeCueEditionStateFingerprint(input: {
     .sort()
     .join("|");
 
-  const skillSig = (input.skills ?? [])
-    .filter((s) => s.slug === "taste-curation")
-    .map(
-      (s) =>
-        `${s.slug}:${s.updatedAt ?? "default"}:${createHash("sha256")
-          .update(s.content, "utf8")
-          .digest("hex")
-          .slice(0, 12)}`,
-    )
-    .join("|");
-
   const memSig = (input.memories ?? [])
     .map((m) => `${m.key}:${m.updatedAt}:${m.content.slice(0, 48)}`)
     .sort()
     .join("|");
 
-  const workspaceSig = (input.workspaceFiles ?? []).filter(f => f.path === "MEMORY.md" || f.kind === "memory" || f.path === "skills/taste-curation.md").map(f => `${f.path}:${f.readToken}`).sort().join("|");
+  const workspaceSig = (input.workspaceFiles ?? [])
+    .filter((f) => f.path === "MEMORY.md" || f.kind === "memory")
+    .map((f) => `${f.path}:${f.readToken}`)
+    .sort()
+    .join("|");
   return createHash("sha256")
-    .update([issueDate, titleSetSig, brainSig, skillSig, memSig, workspaceSig].join("\n"), "utf8")
+    .update([issueDate, titleSetSig, brainSig, memSig, workspaceSig].join("\n"), "utf8")
     .digest("hex")
     .slice(0, 16);
 }
@@ -682,7 +673,6 @@ async function planCuratorialAnglesWithLlm(input: {
   model: LanguageModel;
   userDoc: string;
   proactiveDoc: string;
-  tasteSkill: string;
   memories: readonly UserMemoryRecord[];
   librarySummary: string;
   signal?: AbortSignal | undefined;
@@ -698,7 +688,7 @@ async function planCuratorialAnglesWithLlm(input: {
     abortSignal: input.signal ? AbortSignal.any([timeoutSig, input.signal]) : timeoutSig,
     system: [
       "你是巡影（Mediary）私人影院主厨策展人「影伴 Cue」，正在为今日刊期规划 Step 1 选片切面。",
-      "请结合主人的观影画像、策展手艺书、口味记忆与片库脉络，拟定 3 到 4 个视角互补的策展切面（兼顾核心心头好与值得拓展的审美邻域，跨 movie / tv / anime 合理分布，除非主人明确排斥某类）。",
+      "请结合主人的记忆索引、专题口味记忆与片库脉络，拟定 3 到 4 个视角互补的策展切面（兼顾核心心头好与值得拓展的审美邻域，跨 movie / tv / anime 合理分布，除非主人明确排斥某类）。",
       "TMDB 类型 ID 速查：",
       "- Movie (`mediaKind: \"movie\"`): 878 科幻, 9648 悬疑, 80 犯罪, 53 惊悚, 18 剧情, 35 喜剧, 16 动画, 99 纪录, 36 历史, 14 奇幻, 28 动作, 12 冒险, 10749 爱情, 10752 战争, 27 恐怖",
       "- TV / Anime (`mediaKind: \"tv\" | \"anime\"`): 10765 科幻奇幻, 9648 悬疑, 80 犯罪, 18 剧情, 35 喜剧, 16 动画, 99 纪录, 10759 动作冒险, 10768 战争政治",
@@ -712,7 +702,6 @@ async function planCuratorialAnglesWithLlm(input: {
     prompt: [
       `<user_profile>\n${input.userDoc.slice(0, 1200)}\n</user_profile>`,
       `<proactive_boundaries>\n${input.proactiveDoc.slice(0, 800)}\n</proactive_boundaries>`,
-      `<taste_curation_skill>\n${input.tasteSkill.slice(0, 1500)}\n</taste_curation_skill>`,
       `<memories>\n${memoryLines}\n</memories>`,
       `<library_summary>\n${input.librarySummary}\n</library_summary>`,
     ].join("\n\n"),
@@ -1168,7 +1157,6 @@ export async function generateCueEdition(
   const memories = legacyMemoryRecords(workspaceFiles, accountId);
   const userDoc = workspaceFiles.find(f => f.path === "MEMORY.md")?.content ?? "";
   const proactiveDoc = readRulesSection(userDoc);
-  const tasteSkill = workspaceFiles.find(f => f.path === "skills/taste-curation.md")?.content ?? "";
   const librarySummary = buildLibraryViewingSummary(trackedStates, progressRows, 30);
 
   // Step 1 · LLM Curatorial Angle Planning (with deterministic diverse fallback)
@@ -1179,7 +1167,6 @@ export async function generateCueEdition(
         model,
         userDoc,
         proactiveDoc,
-        tasteSkill,
         memories,
         librarySummary,
         signal: options.signal,
@@ -1375,7 +1362,6 @@ export async function generateCueEdition(
         prompt: [
           `<user_profile>\n${userDoc.slice(0, 1200)}\n</user_profile>`,
           `<proactive_boundaries>\n${proactiveDoc.slice(0, 800)}\n</proactive_boundaries>`,
-          `<taste_curation_skill>\n${tasteSkill.slice(0, 1500)}\n</taste_curation_skill>`,
           `<memories>\n${memoryLines}\n</memories>`,
           `<curatorial_angles>\n${angleLines.join("\n")}\n</curatorial_angles>`,
           `<candidates>\n${candidateLines.join("\n")}\n</candidates>`,

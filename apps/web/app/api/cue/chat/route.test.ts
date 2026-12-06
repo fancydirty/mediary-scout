@@ -1494,10 +1494,10 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     expect(await repo.listMuseMessages("acct_default", { limit: 20 })).toHaveLength(0);
     expect(await repo.getMuseThread("acct_default")).toBeNull();
 
-    // Full Cue brain + skills + fenced seedContext WERE injected into LLM system prompt
+    // Full Cue brain + MEMORY.md index + fenced seedContext WERE injected into LLM system prompt
     expect(capturedGatewayBodies).toHaveLength(1);
     const sysSerialized = JSON.stringify(capturedGatewayBodies[0]!.messages);
-    expect(sysSerialized).toContain("【按需查阅的手艺与专题索引】");
+    expect(sysSerialized).toContain("记忆索引 (MEMORY.md");
     expect(sysSerialized).toContain("<current_item_context>");
     expect(sysSerialized).toContain("沙丘2");
 

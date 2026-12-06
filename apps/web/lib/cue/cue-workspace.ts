@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import type { WorkflowRepository } from "@media-track/workflow";
 import { z } from "zod";
 import { isDemoMode } from "../demo-mode";
-import { CUE_SKILL_SLUGS, type CueWorkspaceFileRecord } from "./shared";
-import { CUE_SKILL_SPECS, MUSE_BRAIN_DOC_SPECS } from "./workspace-templates";
+import type { CueWorkspaceFileRecord } from "./shared";
+import { MUSE_BRAIN_DOC_SPECS } from "./workspace-templates";
 import {
   detectDefeatistSkillCapture,
   detectProfileInjectionPatterns,
@@ -32,56 +32,62 @@ export type WorkspaceRepo = Pick<WorkflowRepository, "getAccountSetting" | "setA
   Partial<Pick<WorkflowRepository, "listUserMemories" | "getSetting" | "compareAndSetAccountSettingsBatch">>;
 type File = CueWorkspaceFileRecord;
 type Meta = Omit<File, "content">;
+type LegacyRawMeta = Omit<Meta, "kind"> & { kind: "root" | "memory" | "skill" };
+
 const INDEX = "cue:ws:index";
 const MIGRATED = "cue:ws:v2_migrated";
-const PATH = /^(memories|skills)\/([a-z0-9][a-z0-9-]{1,47})\.md$/;
+const PATH = /^memories\/([a-z0-9][a-z0-9-]{1,47})\.md$/;
 const BARE = /^[a-z0-9][a-z0-9-]{1,47}(?:\.md)?$/;
+const TASTE_PROFILE_PATH = "memories/taste-profile.md";
+const TASTE_PROFILE_TITLE = "观影口味与常驻偏好";
+const TASTE_PROFILE_SUBTITLE = "常驻偏爱的导演、题材风格与观影习惯";
+
 export const readTokenFor = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16);
 const validPath = (p: string) => p === "SOUL.md" || p === "MEMORY.md" || PATH.test(p);
-const storageKey = (f: Meta) => `cue:ws:${f.kind === "memory" ? "mem" : f.kind}:${f.slug}`;
+const storageKey = (f: Pick<Meta, "kind" | "slug">) =>
+  `cue:ws:${f.kind === "memory" ? "mem" : "root"}:${f.slug}`;
 const metadata = ({ content: _content, ...rest }: File): Meta => rest;
+
 function makeFile(path: string, title: string, subtitle: string, content: string, builtin: boolean): File {
   const match = PATH.exec(path);
-  const kind = !match ? "root" : match[1] === "skills" ? "skill" : "memory";
+  const kind: "root" | "memory" = match ? "memory" : "root";
   return {
     path,
     title,
     subtitle,
     summary: subtitle,
     kind,
-    slug: match?.[2] ?? path.slice(0, -3).toLowerCase(),
+    slug: match?.[1] ?? path.slice(0, -3).toLowerCase(),
     content,
     builtin,
     resettable: builtin,
     deletable: !builtin,
-    maxChars: path === "SOUL.md" ? 4000 : kind === "skill" ? 8000 : 6000,
+    maxChars: path === "SOUL.md" ? 4000 : path === "MEMORY.md" ? 4800 : 6000,
     updatedAt: null,
     locked: false,
     readToken: readTokenFor(content),
   };
 }
+
 export function defaultWorkspace(): File[] {
   const soul = MUSE_BRAIN_DOC_SPECS.soul;
   return [
     makeFile("SOUL.md", soul.title, soul.subtitle, soul.defaultContent, true),
     makeFile(
       "MEMORY.md",
-      "记忆总纲",
-      "核心观影画像、口味避雷、选源免打扰规则与专题索引",
+      "记忆索引",
+      "核心底线、选源规则与专题记忆目录",
       DEFAULT_MEMORY,
       true,
     ),
-    ...CUE_SKILL_SLUGS.map((slug) => {
-      const s = CUE_SKILL_SPECS[slug];
-      return makeFile(`skills/${slug}.md`, s.title, s.subtitle, s.defaultContent, true);
-    }),
   ];
 }
+
 function byPath(a: Meta, b: Meta) {
-  const rank = (f: Meta) =>
-    f.path === "SOUL.md" ? 0 : f.path === "MEMORY.md" ? 1 : f.kind === "memory" ? 2 : 3;
+  const rank = (f: Meta) => (f.path === "SOUL.md" ? 0 : f.path === "MEMORY.md" ? 1 : 2);
   return rank(a) - rank(b) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 }
+
 function unpack(raw: string | null): { content: string; locked: boolean; updatedAt: string | null } {
   if (!raw) return { content: "", locked: false, updatedAt: null };
   try {
@@ -97,9 +103,11 @@ function unpack(raw: string | null): { content: string; locked: boolean; updated
   }
   return { content: raw, locked: false, updatedAt: null };
 }
+
 function withContent(file: File, content: string, updatedAt: string | null) {
   return { ...file, content, updatedAt, readToken: readTokenFor(content) };
 }
+
 const unauthenticated = (id: string) => !id || id === "acct_unauthenticated";
 
 async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
@@ -111,7 +119,7 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
     if (own || (own === "" && key === "selection_preference")) return own;
     return !demo && repo.getSetting ? await repo.getSetting(key) : null;
   }
-  const [soul, user, proactive, tools, lang, selection, quality, memories, skills] = await Promise.all([
+  const [soul, user, proactive, tools, lang, selection, quality, memories] = await Promise.all([
     get("muse:brain:soul").then(unpack),
     get("muse:brain:user").then(unpack),
     get("muse:brain:proactive").then(unpack),
@@ -120,13 +128,9 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
     inherited("selection_preference"),
     inherited("quality_preference"),
     repo.listUserMemories?.(id) ?? [],
-    Promise.all(CUE_SKILL_SLUGS.map((s) => get(`cue:skill:${s}`).then(unpack))),
   ]);
   if (soul.content.trim()) files[0] = withContent(files[0]!, soul.content, soul.updatedAt);
-  skills.forEach((s, i) => {
-    const file = files[i + 2]!;
-    files[i + 2] = { ...withContent(file, s.content || file.content, s.updatedAt), locked: s.locked };
-  });
+
   let md = applyAcquisitionChange(DEFAULT_MEMORY, {
     preferredLanguage: lang || undefined,
     selectionPreference: selection || undefined,
@@ -137,9 +141,7 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
       md.replace(/\n- 免打扰与安静时段：[^\n]+/, "") +
       `\n\n${demoteEmbeddedHeadings(proactive.content.trim())}`;
   }
-  const chunks: Array<[string, string]> = [];
-  if (user.content.trim() && user.content !== MUSE_BRAIN_DOC_SPECS.user.defaultContent)
-    chunks.push([PROFILE, demoteEmbeddedHeadings(user.content.trim())]);
+
   const defaultToolLines = new Set(
     MUSE_BRAIN_DOC_SPECS.tools.defaultContent.split("\n").map((l) => l.trim()),
   );
@@ -155,48 +157,75 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
           l,
         ),
     );
-  if (customToolRules.length)
-    chunks.push([RULES, customToolRules.map((l) => `- ${l}`).join("\n")]);
-  for (const m of memories)
-    if (!/^device:/i.test(m.key) && m.content.trim())
-      chunks.push([
-        m.key.startsWith("avoid:") ? AVOID : m.key.startsWith("language:") ? RULES : PROFILE,
-        `- ${m.content}`,
-      ]);
-  // Large v1 profiles spill into topic files; never silently truncate a preference to fit MEMORY.md.
-  let overflow = "";
-  let page = 0;
-  function finishPage() {
-    if (!overflow) return;
-    if (++page > 32) throw new Error("旧记忆超出工作区容量；已保留全部原始数据");
-    files.push(
-      makeFile(
-        `memories/imported-${page}.md`,
-        `迁移的观影笔记 ${page}`,
-        "原档案中的常驻偏好与避雷",
-        overflow.trim(),
-        false,
-      ),
-    );
-    overflow = "";
+  if (customToolRules.length) {
+    md = addSectionText(md, RULES, customToolRules.map((l) => `- ${l}`).join("\n"));
   }
-  for (const [heading, text] of chunks) {
-    const next = addSectionText(md, heading, text);
-    if (next.length <= 5000 && !overflow) md = next;
-    else {
-      const entry = `\n## ${heading}\n${text}\n`;
-      if (overflow.length + entry.length > 6000) finishPage();
-      overflow += entry;
+
+  const tasteSections: string[] = [];
+  if (user.content.trim() && user.content !== MUSE_BRAIN_DOC_SPECS.user.defaultContent) {
+    tasteSections.push(demoteEmbeddedHeadings(user.content.trim()));
+  }
+
+  const avoidLines: string[] = [];
+  const tasteBullets: string[] = [];
+  for (const m of memories) {
+    if (/^device:/i.test(m.key) || !m.content.trim()) continue;
+    if (m.key.startsWith("language:")) {
+      md = addSectionText(md, RULES, `- ${m.content.trim()}`);
+    } else if (m.key.startsWith("avoid:")) {
+      avoidLines.push(`- ${m.content.trim()}`);
+    } else {
+      tasteBullets.push(`- ${m.content.trim()}`);
     }
   }
-  finishPage();
-  if (page)
-    md +=
-      "\n\n## 专题索引\n" +
-      files
-        .filter((f) => f.kind === "memory")
-        .map((f) => `- ${f.path}`)
-        .join("\n");
+
+  const overflowChunks: string[] = [];
+  for (const line of avoidLines) {
+    const candidate = addSectionText(md, AVOID, line);
+    if (candidate.length <= 2400 && overflowChunks.length === 0) {
+      md = candidate;
+    } else {
+      overflowChunks.push(line);
+    }
+  }
+  if (overflowChunks.length > 0) {
+    tasteSections.push(`### 补充避雷边界\n${overflowChunks.join("\n")}`);
+  }
+  if (tasteBullets.length > 0) {
+    tasteSections.push(`### 常驻口味偏好\n${tasteBullets.join("\n")}`);
+  }
+
+  if (tasteSections.length > 0) {
+    let page = 0;
+    let buf = "";
+    const flushTastePage = () => {
+      if (!buf.trim()) return;
+      if (++page > 32) throw new Error("旧记忆超出工作区容量；已保留全部原始数据");
+      const filePath = page === 1 ? TASTE_PROFILE_PATH : `memories/taste-profile-${page}.md`;
+      const fileTitle = page === 1 ? TASTE_PROFILE_TITLE : `${TASTE_PROFILE_TITLE} (${page})`;
+      const body = `# ${fileTitle}\n\n${buf.trim()}`;
+      const f = withContent(
+        makeFile(filePath, fileTitle, TASTE_PROFILE_SUBTITLE, body, false),
+        body,
+        user.updatedAt || memories[0]?.updatedAt || null,
+      );
+      files.push(f);
+      buf = "";
+    };
+    for (const block of tasteSections) {
+      for (const line of block.split("\n")) {
+        if (buf.length + line.length + 2 > 5600) flushTastePage();
+        buf += (buf ? "\n" : "") + line;
+      }
+      buf += "\n";
+    }
+    flushTastePage();
+  }
+
+  const memoryTopics = files.filter((f) => f.kind === "memory");
+  if (memoryTopics.length > 0) {
+    md = reconcileTopicIndex(md, memoryTopics);
+  }
   files[1] = withContent(
     files[1]!,
     md,
@@ -217,12 +246,14 @@ async function serial<T>(id: string, fn: () => Promise<T>): Promise<T> {
     if (pending.get(id) === next) pending.delete(id);
   }
 }
+
 type Entries = Record<string, string>;
 export class UnsafeLegacyWorkspaceError extends Error {
   constructor(path: string) {
     super(`旧档案 ${path} 含有不允许的控制指令或故障记录；已保留原始数据，未执行迁移。`);
   }
 }
+
 async function commit(
   repo: WorkspaceRepo,
   id: string,
@@ -230,9 +261,6 @@ async function commit(
   entries: Entries,
   files: Meta[],
 ) {
-  // Legacy rows predate the guards. Never promote a poisoned v1 document into
-  // the system prefix (or mark a partial import as complete). Fail loudly; the
-  // original records stay intact, and a user replacement can repair that path.
   if (before === null)
     for (const file of files) {
       const body = entries[storageKey(file)] ?? "";
@@ -244,6 +272,7 @@ async function commit(
   if (!repo.compareAndSetAccountSettingsBatch) throw new Error("工作区需要支持原子写入的仓库");
   return repo.compareAndSetAccountSettingsBatch(id, INDEX, before, batch);
 }
+
 async function state(repo: WorkspaceRepo, id: string) {
   const demo = isDemoMode();
   const readonly = demo || unauthenticated(id);
@@ -251,30 +280,103 @@ async function state(repo: WorkspaceRepo, id: string) {
   const before = marker ? await repo.getAccountSetting(id, INDEX) : null;
   if (marker && !before) throw new Error("工作区索引缺失");
   const initial = before ? [] : await importLegacy(repo, id, demo);
-  const meta: Meta[] = before ? JSON.parse(before) : initial.map(metadata);
+  const rawMeta: LegacyRawMeta[] = before ? JSON.parse(before) : initial.map(metadata);
   const entries: Entries = {};
-  if (!before && !readonly) {
-    for (const f of initial) entries[storageKey(f)] = f.content;
-    entries["muse:brain:proactive"] = syncRuntimeSettingsFromMemoryMd(
-      initial.find((f) => f.path === "MEMORY.md")!.content,
-    )["muse:brain:proactive"];
-    entries[MIGRATED] = "1";
+  let needsNormalizationCommit = false;
+
+  const meta: Meta[] = [];
+  const inMemoryBodies = new Map<string, string>();
+  if (!before) {
+    for (const f of initial) {
+      inMemoryBodies.set(f.path, f.content);
+      if (!readonly) entries[storageKey(f)] = f.content;
+    }
+    if (!readonly) {
+      entries["muse:brain:proactive"] = syncRuntimeSettingsFromMemoryMd(
+        initial.find((f) => f.path === "MEMORY.md")!.content,
+      )["muse:brain:proactive"];
+      entries[MIGRATED] = "1";
+    }
   }
+
+  for (const item of rawMeta) {
+    if (item.kind === "skill") {
+      needsNormalizationCommit = true;
+      entries[`cue:ws:skill:${item.slug}`] = "";
+      if (!item.builtin) {
+        const memPath = `memories/${item.slug}.md`;
+        if (!rawMeta.some((other) => other.path === memPath)) {
+          const oldBody = before ? await repo.getAccountSetting(id, `cue:ws:skill:${item.slug}`) : null;
+          if (oldBody && oldBody.trim()) {
+            const trimmed = oldBody.slice(0, 6000);
+            const converted: Meta = {
+              ...item,
+              path: memPath,
+              kind: "memory",
+              maxChars: 6000,
+              readToken: readTokenFor(trimmed),
+            };
+            meta.push(converted);
+            inMemoryBodies.set(memPath, trimmed);
+            entries[storageKey(converted)] = trimmed;
+          }
+        }
+      }
+      continue;
+    }
+    if (item.path === "MEMORY.md" && item.title === "记忆总纲") {
+      meta.push({
+        ...(item as Meta),
+        title: "记忆索引",
+        subtitle: "核心底线、选源规则与专题记忆目录",
+        summary: "核心底线、选源规则与专题记忆目录",
+        maxChars: Math.max(3200, item.maxChars ?? 0),
+      });
+      needsNormalizationCommit = true;
+      continue;
+    }
+    meta.push(item as Meta);
+  }
+
+  if (before && needsNormalizationCommit) {
+    const rootIdx = meta.findIndex((f) => f.path === "MEMORY.md");
+    if (rootIdx >= 0) {
+      const rootMeta = meta[rootIdx]!;
+      const rawRoot = await repo.getAccountSetting(id, storageKey(rootMeta));
+      if (rawRoot !== null) {
+        const reconciled = reconcileTopicIndex(
+          rawRoot,
+          meta.filter((f) => f.kind === "memory"),
+        );
+        const updatedRoot: Meta = {
+          ...rootMeta,
+          maxChars: Math.max(3200, reconciled.length),
+          readToken: readTokenFor(reconciled),
+        };
+        meta[rootIdx] = updatedRoot;
+        inMemoryBodies.set("MEMORY.md", reconciled);
+        entries[storageKey(updatedRoot)] = reconciled;
+      }
+    }
+  }
+
   return {
     before,
     meta,
     entries,
     readonly,
+    needsNormalizationCommit,
     async materialize(f: Meta): Promise<File> {
-      const content = !before
-        ? initial.find((r) => r.path === f.path)!.content
-        : await repo.getAccountSetting(id, storageKey(f));
+      const cached = inMemoryBodies.get(f.path);
+      const content =
+        cached !== undefined ? cached : await repo.getAccountSetting(id, storageKey(f));
       if (content === null || readTokenFor(content) !== f.readToken)
         throw new Error("工作区版本已变化，请重试");
       return { ...f, content };
     },
   };
 }
+
 async function readWorkspace(
   repo: WorkspaceRepo,
   id: string,
@@ -284,11 +386,10 @@ async function readWorkspace(
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
         const s = await state(repo, id);
-        if (!s.before && !s.readonly && !(await commit(repo, id, null, s.entries, s.meta))) {
-          const migrated = await state(repo, id);
-          return await Promise.all(
-            migrated.meta.map((f) => (include(f) ? migrated.materialize(f) : { ...f, content: "" })),
-          );
+        if ((!s.before || s.needsNormalizationCommit) && !s.readonly) {
+          if (!(await commit(repo, id, s.before, s.entries, s.meta))) {
+            continue;
+          }
         }
         return await Promise.all(s.meta.map((f) => (include(f) ? s.materialize(f) : { ...f, content: "" })));
       } catch (err) {
@@ -301,6 +402,7 @@ async function readWorkspace(
     throw new Error("工作区版本已变化，请重试");
   });
 }
+
 export function legacyMemoryRecords(files: File[], accountId: string) {
   return workspaceMemoryLines(files).map(({ key: prefix, file, content, rawLine }) => {
     const key = `${prefix}:${readTokenFor(file.path + "\n" + rawLine)}`;
@@ -316,9 +418,11 @@ export function legacyMemoryRecords(files: File[], accountId: string) {
     };
   });
 }
+
 export const loadCueWorkspace = (repo: WorkspaceRepo, id: string) => readWorkspace(repo, id, () => true);
 export const loadCueWorkspaceMemories = (repo: WorkspaceRepo, id: string) =>
   readWorkspace(repo, id, (f) => f.path === "MEMORY.md" || f.kind === "memory");
+
 export async function clearWorkspaceMemories(repo: WorkspaceRepo, id: string) {
   return serial(id, async () => {
     if (isDemoMode() || unauthenticated(id)) throw new Error("工作区只读");
@@ -343,11 +447,13 @@ export async function clearWorkspaceMemories(repo: WorkspaceRepo, id: string) {
       throw new Error("工作区版本已变化，请重试");
   });
 }
+
 export const loadCueWorkspacePrefix = (repo: WorkspaceRepo, id: string) =>
   readWorkspace(repo, id, (f) => f.kind === "root");
 export const ensureCueWorkspaceMigrated = async (repo: WorkspaceRepo, id: string) => {
   await readWorkspace(repo, id, () => false);
 };
+
 export async function viewCueFile(repo: WorkspaceRepo, id: string, path: string) {
   const hint = path.trim();
   const bare = BARE.test(hint);
@@ -388,6 +494,7 @@ type Action = Omit<Input, "op"> & {
   transform?: (content: string) => string;
 };
 const failure = (reason: string) => ({ ok: false as const, blocked: true as const, reason });
+
 async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Context) {
   const check = () => (ctx.tainted?.() ? TAINTED_WRITE_BLOCK_REASON : ctx.signal?.aborted ? "aborted" : null);
   return serial(id, async () => {
@@ -411,14 +518,14 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
       old.readToken !== input.readToken
     )
       return failure("stale_token");
-    const base = old ?? makeFile(path, input.title ?? PATH.exec(path)![2]!, input.subtitle ?? "", "", false);
-    if (!old && s.meta.filter((f) => f.kind === base.kind).length >= (base.kind === "skill" ? 24 : 32))
+    const base = old ?? makeFile(path, input.title ?? PATH.exec(path)![1]!, input.subtitle ?? "", "", false);
+    if (!old && s.meta.filter((f) => f.kind === "memory").length >= 32)
       return failure("file_limit");
     let next = { ...base };
     if (
       (op === "delete" && (base.builtin || ctx.allowDelete === false)) ||
       (op === "reset" && !base.builtin) ||
-      (op === "lock" && base.kind !== "skill")
+      (op === "lock" && base.kind !== "memory")
     )
       return failure("forbidden_op");
     if (op === "reset") next = defaultWorkspace().find((f) => f.path === path)!;
@@ -461,10 +568,12 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
       if (detectDefeatistSkillCapture(inspected)) return failure("do_not_capture");
       next = withContent(next, content, ctx.nowIso ?? new Date().toISOString());
     }
-    const topicPaths = s.meta.filter((f) => f.kind === "memory" && f.path !== path).map((f) => f.path);
-    if (next.kind === "memory" && op !== "delete") topicPaths.push(path);
+
+    const topicMetas: Meta[] = s.meta.filter((f) => f.kind === "memory" && f.path !== path);
+    if (next.kind === "memory" && op !== "delete") topicMetas.push(metadata(next));
+
     if (path === "MEMORY.md") {
-      next = withContent(next, reconcileTopicIndex(next.content, topicPaths), next.updatedAt);
+      next = withContent(next, reconcileTopicIndex(next.content, topicMetas), next.updatedAt);
       if (next.content.length > next.maxChars) return failure("too_long");
       if (!validAcquisitionFields(next.content)) return failure("invalid_selection_preference");
     }
@@ -472,10 +581,13 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
     if (path === "MEMORY.md") Object.assign(entries, syncRuntimeSettingsFromMemoryMd(next.content));
     const after = s.meta.filter((f) => f.path !== path);
     if (op !== "delete") after.push(metadata(next));
-    if (next.kind === "memory" && (!old || op === "delete")) {
+    if (
+      next.kind === "memory" &&
+      (!old || op === "delete" || old.title !== next.title || old.subtitle !== next.subtitle)
+    ) {
       const i = after.findIndex((f) => f.path === "MEMORY.md");
       const root = await s.materialize(after[i]!);
-      const content = reconcileTopicIndex(root.content, topicPaths, op === "delete" ? path : undefined);
+      const content = reconcileTopicIndex(root.content, topicMetas, op === "delete" ? path : undefined);
       if (content.length > root.maxChars) return failure("index_full");
       after[i] = metadata(withContent(root, content, ctx.nowIso ?? new Date().toISOString()));
       Object.assign(entries, syncRuntimeSettingsFromMemoryMd(content), { [storageKey(root)]: content });
@@ -517,6 +629,7 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
     };
   });
 }
+
 export const manageCueFile = (
   repo: WorkspaceRepo,
   id: string,
@@ -537,55 +650,121 @@ export const updateWorkspacePreferences = (
     { path: "MEMORY.md", op: "write", transform: (md) => applyAcquisitionChange(md, change) },
     { ...(tainted ? { tainted } : {}) },
   );
+
 export async function mergeWorkspaceNotes(
   repo: WorkspaceRepo,
   id: string,
   notes: Array<{ key: string; content: string }>,
   expectedThreadEpoch?: string | null,
 ) {
-  let insertedCount = 0;
-  const result = await mutate(
-    repo,
-    id,
-    {
-      path: "MEMORY.md",
-      op: "write",
-      transform: (md) => {
-        insertedCount = 0;
-        const existingBullets = new Set(
-          md
-            .split("\n")
-            .map((l) => l.replace(/^\s*[-*•·]\s*/, "").trim().toLowerCase())
-            .filter(Boolean),
-        );
-        return notes.reduce((out, n) => {
-          if (/^device:/i.test(n.key)) return out;
-          const singleLine = n.content
-            .replace(/[\r\n]+/g, " ")
-            .replace(/^\s*[-*•·]\s*/, "")
-            .trim()
-            .slice(0, 240);
-          if (
-            !singleLine ||
-            /^(?:字幕与语言偏好|默认画质偏好|画质与选源策略|自定义选源规则|免打扰与安静时段)[：:]/.test(
-              singleLine,
-            )
-          ) {
-            return out;
-          }
-          const normalized = singleLine.toLowerCase();
-          if (existingBullets.has(normalized)) return out;
-          existingBullets.add(normalized);
-          insertedCount += 1;
-          return addSectionText(
-            out,
-            n.key.startsWith("avoid:") ? AVOID : n.key.startsWith("language:") ? RULES : PROFILE,
-            `- ${singleLine}`,
-          );
-        }, md);
-      },
-    },
-    { expectedThreadEpoch },
-  );
-  return result.ok ? { ...result, insertedCount } : result;
+  return serial(id, async () => {
+    if (unauthenticated(id) || isDemoMode()) return failure("read_only");
+    const s = await state(repo, id);
+    const rootMeta = s.meta.find((f) => f.path === "MEMORY.md");
+    if (!rootMeta) return failure("not_found");
+    const root = await s.materialize(rootMeta);
+    if (root.locked) return failure("locked");
+
+    const tasteMeta = s.meta.find((f) => f.path === TASTE_PROFILE_PATH);
+    const existingTaste = tasteMeta ? await s.materialize(tasteMeta) : null;
+
+    const existingBullets = new Set(
+      [root.content, existingTaste?.content ?? ""]
+        .join("\n")
+        .split("\n")
+        .map((l) => l.replace(/^\s*[-*•·]\s*/, "").trim().toLowerCase())
+        .filter(Boolean),
+    );
+
+    let nextRootMd = root.content;
+    const addedTastes: string[] = [];
+    let insertedCount = 0;
+
+    for (const n of notes) {
+      if (/^device:/i.test(n.key)) continue;
+      const singleLine = n.content
+        .replace(/[\r\n]+/g, " ")
+        .replace(/^\s*[-*•·]\s*/, "")
+        .trim()
+        .slice(0, 240);
+      if (
+        !singleLine ||
+        /^(?:字幕与语言偏好|默认画质偏好|画质与选源策略|自定义选源规则|免打扰与安静时段)[：:]/.test(
+          singleLine,
+        )
+      ) {
+        continue;
+      }
+      const normalized = singleLine.toLowerCase();
+      if (existingBullets.has(normalized)) continue;
+      if (detectProfileInjectionPatterns(singleLine) || detectDefeatistSkillCapture(singleLine)) {
+        return failure(detectProfileInjectionPatterns(singleLine) ? "injection_blocked" : "do_not_capture");
+      }
+      existingBullets.add(normalized);
+      insertedCount += 1;
+
+      if (n.key.startsWith("avoid:")) {
+        nextRootMd = addSectionText(nextRootMd, AVOID, `- ${singleLine}`);
+      } else if (n.key.startsWith("language:")) {
+        nextRootMd = addSectionText(nextRootMd, RULES, `- ${singleLine}`);
+      } else {
+        addedTastes.push(`- ${singleLine}`);
+      }
+    }
+
+    const now = new Date().toISOString();
+    let nextTasteFile = existingTaste;
+    if (addedTastes.length > 0) {
+      if (existingTaste?.locked) return failure("locked");
+      const baseTasteBody = existingTaste?.content?.trim()
+        ? existingTaste.content.trimEnd()
+        : `# ${TASTE_PROFILE_TITLE}`;
+      const mergedTasteBody = sanitizeProfileMarkdown(`${baseTasteBody}\n${addedTastes.join("\n")}`);
+      if (mergedTasteBody.length > 6000) return failure("too_long");
+      nextTasteFile = withContent(
+        existingTaste ??
+          makeFile(TASTE_PROFILE_PATH, TASTE_PROFILE_TITLE, TASTE_PROFILE_SUBTITLE, "", false),
+        mergedTasteBody,
+        now,
+      );
+    }
+
+    const afterMeta = s.meta.filter((f) => f.path !== "MEMORY.md" && f.path !== TASTE_PROFILE_PATH);
+    if (nextTasteFile) afterMeta.push(metadata(nextTasteFile));
+    const topicMetas = afterMeta.filter((f) => f.kind === "memory");
+    nextRootMd = sanitizeProfileMarkdown(reconcileTopicIndex(nextRootMd, topicMetas));
+    if (nextRootMd.length > root.maxChars) return failure("too_long");
+    if (!validAcquisitionFields(nextRootMd)) return failure("invalid_selection_preference");
+
+    const updatedRoot = withContent(root, nextRootMd, insertedCount > 0 ? now : root.updatedAt);
+    afterMeta.push(metadata(updatedRoot));
+
+    if (
+      expectedThreadEpoch !== undefined &&
+      (await repo.getAccountSetting(id, "muse:thread_epoch")) !== expectedThreadEpoch
+    ) {
+      return failure("thread_changed");
+    }
+
+    const entries: Entries = {
+      ...s.entries,
+      ...syncRuntimeSettingsFromMemoryMd(updatedRoot.content),
+      [storageKey(updatedRoot)]: updatedRoot.content,
+    };
+    if (nextTasteFile) entries[storageKey(nextTasteFile)] = nextTasteFile.content;
+
+    if (!(await commit(repo, id, s.before, entries, afterMeta))) return failure("stale_token");
+    return {
+      ok: true as const,
+      path: nextTasteFile && addedTastes.length > 0 ? TASTE_PROFILE_PATH : "MEMORY.md",
+      kind: nextTasteFile && addedTastes.length > 0 ? ("memory" as const) : ("root" as const),
+      op: "write" as const,
+      title: updatedRoot.title,
+      changeSummary: "已更新记忆索引",
+      readToken: updatedRoot.readToken,
+      updatedAt: updatedRoot.updatedAt,
+      file: updatedRoot,
+      insertedCount,
+    };
+  });
 }

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { AnimatePresence, motion } from "motion/react";
 import {
-  Activity, AlertTriangle, BookOpen, Brain, Check, ChevronRight, Copy, ExternalLink,
+  Activity, AlertTriangle, Brain, Check, ChevronRight, Copy, ExternalLink,
   FileText, Film, Heart, Loader2, Lock, Plus, RefreshCw, ShieldAlert, Sparkles, Unlock, X,
 } from "lucide-react";
 import type { UserMemoryRecord } from "@media-track/workflow";
@@ -12,9 +12,7 @@ import type { CueAttentionItem, CueRecapItem } from "../../app/api/cue/history/r
 import {
   CUE_MEMORY_IMPORT_PROMPT,
   MAX_CUE_BRAIN_DOC_CHARS,
-  MAX_CUE_SKILL_CHARS,
   type CueBrainDocRecord,
-  type CueSkillRecord,
   type CueWorkspaceFileRecord,
 } from "../../lib/cue/shared";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
@@ -27,8 +25,7 @@ import { CueMarkdown } from "./cue-markdown";
 
 export type CompanionInspectorTab = "activity" | "attention" | "brain";
 type FileRecord = CueWorkspaceFileRecord;
-type Folder = "memories" | "skills";
-type Overlay = { kind: "file"; path: string } | { kind: "create"; folder: Folder } | { kind: "import" | "clear" };
+type Overlay = { kind: "file"; path: string } | { kind: "create" } | { kind: "import" | "clear" };
 const WORKSPACE_API = "/api/cue/workspace";
 const FILE_SLUG = /^[a-z0-9][a-z0-9-]{1,47}$/;
 const FIELD_CLASS = "w-full rounded-xl border border-[var(--m2-rule)] bg-[var(--m2-paper)] px-3 py-2 text-sm text-[var(--m2-ink)] focus-visible:outline-2 focus-visible:outline-[var(--m2-accent)]";
@@ -97,12 +94,10 @@ export interface CueCompanionInspectorProps {
   onRequestClearHistory?: ((keepMemories: boolean) => Promise<void> | void) | undefined;
   memories?: UserMemoryRecord[] | undefined;
   brainDocs?: CueBrainDocRecord[] | undefined;
-  skills?: CueSkillRecord[] | undefined;
   isDemo: boolean;
   busy: boolean;
   onMemoriesChange?: ((next: UserMemoryRecord[]) => void) | undefined;
   onBrainDocsChange?: ((next: CueBrainDocRecord[]) => void) | undefined;
-  onSkillsChange?: ((next: CueSkillRecord[]) => void) | undefined;
   onAttentionItemRetried?: ((itemId: string) => void) | undefined;
   onSubmitPrompt: (prompt: string) => void;
   onOpenMedia: (target: { tmdbId: number; mediaType?: "movie" | "tv" | "anime" }) => void;
@@ -110,16 +105,49 @@ export interface CueCompanionInspectorProps {
 }
 export type MuseCompanionInspectorProps = CueCompanionInspectorProps;
 
-function legacyFiles({ brainDocs, skills, memories }: CueCompanionInspectorProps): FileRecord[] {
+function legacyFiles({ brainDocs, memories }: CueCompanionInspectorProps): FileRecord[] {
   const soul = brainDocs?.find((file) => file.id === "soul");
   const user = brainDocs?.find((file) => file.id === "user");
-  const memoryLines = memories?.filter((entry) => /^(taste|avoid|language):/.test(entry.key)).map((entry) => `- ${entry.content}`) ?? [];
+  const avoidLines = memories?.filter((entry) => /^avoid:/.test(entry.key)).map((entry) => `- ${entry.content}`) ?? [];
+  const tasteLines = memories?.filter((entry) => /^taste:/.test(entry.key)).map((entry) => `- ${entry.content}`) ?? [];
   const base = { builtin: true, locked: false, deletable: false, resettable: true, readToken: "", summary: "", updatedAt: null };
-  return [
+  const hasTaste = Boolean(user?.content?.trim() || tasteLines.length > 0);
+  const out: FileRecord[] = [
     { ...base, kind: "root", path: "SOUL.md", slug: "soul", title: "影伴性格", subtitle: "语气风格与审美立场", content: soul?.content ?? "", updatedAt: soul?.updatedAt ?? null, maxChars: MAX_CUE_BRAIN_DOC_CHARS },
-    { ...base, kind: "root", path: "MEMORY.md", slug: "memory", title: "记忆总纲", subtitle: "画像、避雷与选源规则", content: ["# 记忆总纲", user?.content, ...memoryLines].filter(Boolean).join("\n\n"), updatedAt: user?.updatedAt ?? null, maxChars: 6000 },
-    ...(skills ?? []).map((skill): FileRecord => ({ ...base, ...skill, kind: "skill", path: `skills/${skill.slug}.md`, maxChars: MAX_CUE_SKILL_CHARS })),
+    {
+      ...base,
+      kind: "root",
+      path: "MEMORY.md",
+      slug: "memory",
+      title: "记忆索引",
+      subtitle: "核心底线、选源规则与专题目录",
+      content: [
+        "# 记忆索引",
+        ...(avoidLines.length > 0 ? ["## 明确避雷", ...avoidLines] : []),
+        ...(hasTaste ? ["## 专题记忆索引", "- [观影口味与常驻偏好](memories/taste-profile.md) — 常驻偏爱的导演、题材风格与观影习惯"] : []),
+      ].join("\n\n"),
+      updatedAt: user?.updatedAt ?? null,
+      maxChars: 3200,
+    },
   ];
+  if (hasTaste) {
+    out.push({
+      ...base,
+      builtin: false,
+      deletable: true,
+      resettable: false,
+      kind: "memory",
+      path: "memories/taste-profile.md",
+      slug: "taste-profile",
+      title: "观影口味与常驻偏好",
+      subtitle: "常驻偏爱的导演、题材风格与观影习惯",
+      summary: "常驻偏爱的导演、题材风格与观影习惯",
+      content: ["# 观影口味与常驻偏好", user?.content, ...tasteLines].filter(Boolean).join("\n\n"),
+      updatedAt: user?.updatedAt ?? null,
+      maxChars: 6000,
+    });
+  }
+  return out;
 }
 
 export function CueCompanionInspector(props: CueCompanionInspectorProps) {
@@ -228,7 +256,7 @@ export function CueCompanionInspector(props: CueCompanionInspectorProps) {
   const activeFile = overlay?.kind === "file" ? files.find((f) => f.path === overlay.path) : undefined;
   const passportCards = [
     { path: "SOUL.md", title: "影伴性格", subtitle: "语气风格与审美立场", icon: Heart, bg: "var(--m2-passport-soul-bg)" },
-    { path: "MEMORY.md", title: "记忆总纲", subtitle: "画像、避雷与选源规则", icon: Brain, bg: "var(--m2-passport-memory-bg)" },
+    { path: "MEMORY.md", title: "记忆索引", subtitle: "底线、选源规则与专题目录", icon: Brain, bg: "var(--m2-passport-memory-bg)" },
   ];
 
   const inspectorBody = (
@@ -293,10 +321,8 @@ export function CueCompanionInspector(props: CueCompanionInspectorProps) {
                 {loadError ? <Button variant="ghost" size="sm" onClick={() => setLoadRetry((n) => n + 1)}>重试</Button> : null}
               </div>
             ) : null}
-            <WorkspaceFolder folder="memories" files={files.filter((f) => f.kind === "memory")} onOpen={openFile}
-              canCreate={!isDemo && !needsFiles} onCreate={() => setOverlay({ kind: "create", folder: "memories" })} />
-            <WorkspaceFolder folder="skills" files={files.filter((f) => f.kind === "skill")} onOpen={openFile}
-              canCreate={!isDemo && !needsFiles} onCreate={() => setOverlay({ kind: "create", folder: "skills" })} />
+            <WorkspaceMemoriesFolder files={files.filter((f) => f.kind === "memory")} onOpen={openFile}
+              canCreate={!isDemo && !needsFiles} onCreate={() => setOverlay({ kind: "create" })} />
             <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-[var(--m2-rule-subtle)] pt-2">
               <Button variant="ghost" size="sm" onClick={() => setOverlay({ kind: "import" })}>导入外部记忆…</Button>
               {onRequestClearHistory ? (
@@ -555,13 +581,13 @@ export function CueCompanionInspector(props: CueCompanionInspectorProps) {
       {open && overlay?.kind === "file" ? (
         activeFile ? (
           <WorkspaceFileEditorModal key={activeFile.path} file={activeFile} isDemo={isDemo}
-            onRefresh={refreshFiles} onClose={closeOverlay} onToast={onToast} />
+            onRefresh={refreshFiles} onClose={closeOverlay} onOpenPath={openFile} onToast={onToast} />
         ) : (
           <MarkdownModal title="找不到文件" path={overlay.path} description="这份档案可能已被删除，或工作区尚未读取成功。" onClose={closeOverlay} />
         )
       ) : null}
       {open && overlay?.kind === "create" ? (
-        <CreateWorkspaceFileModal folder={overlay.folder} onRefresh={refreshFiles} onClose={closeOverlay} onCreated={openFile} />
+        <CreateWorkspaceFileModal onRefresh={refreshFiles} onClose={closeOverlay} onCreated={openFile} />
       ) : null}
       {open && overlay?.kind === "import" ? (
         <ImportMemoryModal isDemo={isDemo} onRefresh={refreshFiles} onClose={closeOverlay} onImported={() => openFile("MEMORY.md")} onToast={onToast} />
@@ -574,23 +600,19 @@ export function CueCompanionInspector(props: CueCompanionInspectorProps) {
 }
 export { CueCompanionInspector as MuseCompanionInspector };
 
-function WorkspaceFolder({ folder, files, canCreate, onCreate, onOpen }: {
-  folder: Folder;
+function WorkspaceMemoriesFolder({ files, canCreate, onCreate, onOpen }: {
   files: FileRecord[];
   canCreate: boolean;
   onCreate: () => void;
   onOpen: (path: string) => void;
 }) {
-  const isSkill = folder === "skills";
-  const label = isSkill ? "手艺技能" : "专题记忆";
-  const Icon = isSkill ? BookOpen : FileText;
   return (
-    <section aria-label={label}>
+    <section aria-label="专题记忆">
       <div className="mb-1 flex items-center justify-between gap-2">
         <h3 className="flex flex-wrap items-baseline gap-x-2 text-sm font-semibold text-[var(--m2-ink)]">
-          {label}<code className="text-[11px] font-normal text-[var(--m2-ink-3)]">{folder}/</code>
+          专题记忆<code className="text-[11px] font-normal text-[var(--m2-ink-3)]">memories/</code>
         </h3>
-        <Button variant="ghost" size="sm" disabled={!canCreate} onClick={onCreate} aria-label={`新建${label}文件`}>
+        <Button variant="ghost" size="sm" disabled={!canCreate} onClick={onCreate} aria-label="新建专题记忆文件">
           <Plus size={13} aria-hidden="true" />新建
         </Button>
       </div>
@@ -599,16 +621,15 @@ function WorkspaceFolder({ folder, files, canCreate, onCreate, onOpen }: {
           {files.map((file) => (
             <li key={file.path}>
               <button type="button" onClick={() => onOpen(file.path)} className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2 py-2.5 text-left hover:bg-[var(--m2-paper-2)]">
-                <Icon size={15} className="shrink-0 text-[var(--m2-ink-2)]" aria-hidden="true" />
+                <FileText size={15} className="shrink-0 text-[var(--m2-ink-2)]" aria-hidden="true" />
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-1.5 text-[13px] font-medium text-[var(--m2-ink)]">
                     <span className="truncate">{file.title}</span>
                     {file.locked ? <Lock size={12} role="img" aria-label="已锁定" className="shrink-0 text-[var(--m2-ink-3)]" /> : null}
-                    {isSkill && !file.builtin ? <span className="shrink-0 rounded-full bg-[var(--m2-paper-3)] px-1.5 text-[10px] font-normal text-[var(--m2-ink-2)]">自建</span> : null}
                   </span>
                   {file.subtitle ? <span className="block truncate text-xs text-[var(--m2-ink-2)]" title={file.subtitle}>{file.subtitle}</span> : null}
                   <span className="block truncate font-mono text-[10px] text-[var(--m2-ink-3)]" title={file.path}>
-                    {file.path}{!isSkill && file.updatedAt ? ` · ${formatStamp(file.updatedAt)}` : ""}
+                    {file.path}{file.updatedAt ? ` · ${formatStamp(file.updatedAt)}` : ""}
                   </span>
                 </span>
                 <ChevronRight size={13} className="shrink-0 text-[var(--m2-ink-3)]" aria-hidden="true" />
@@ -618,7 +639,7 @@ function WorkspaceFolder({ folder, files, canCreate, onCreate, onOpen }: {
         </ul>
       ) : (
         <p className="text-xs leading-relaxed text-[var(--m2-ink-3)]">
-          {isSkill ? "暂无手艺文件。" : "深度导演、片单或类型片偏好会由影伴按需拆分为独立 .md 存档，空闲时不占上下文。"}
+          导演审美、家庭场景、待看片单与私人推荐规矩会由影伴拆分为独立 .md 存档，并在 MEMORY.md 自动维护索引。
         </p>
       )}
     </section>
@@ -711,7 +732,7 @@ type EditMode = "read" | "edit";
 type Draft = { content: string; title: string; subtitle: string };
 
 function MarkdownEditor({ title, subtitle, path, content, maxChars, description, version, editable = true,
-  hasMetadata, initialMode = "read", onSave, onRemove, removalLabel, headingAction, onClose, onRefreshVersion, syncError,
+  hasMetadata, initialMode = "read", onSave, onRemove, removalLabel, headingAction, onClose, onOpenPath, onRefreshVersion, syncError,
 }: {
   title: string;
   subtitle: string;
@@ -728,6 +749,7 @@ function MarkdownEditor({ title, subtitle, path, content, maxChars, description,
   removalLabel?: string;
   headingAction?: (disabled: boolean, run: ReturnType<typeof useDialogTask>["run"]) => ReactNode;
   onClose: () => void;
+  onOpenPath?: ((path: string) => void) | undefined;
   onRefreshVersion?: (() => Promise<void>) | undefined;
   syncError?: string;
 }) {
@@ -773,7 +795,7 @@ function MarkdownEditor({ title, subtitle, path, content, maxChars, description,
           ) : null}
         </div>
         <TabsContent value="read" className="m-0 min-h-0 overflow-y-auto px-5 py-4">
-          {content.trim() ? <CueMarkdown>{content}</CueMarkdown> : <p className="text-sm text-[var(--m2-ink-3)]">这份档案还没有正文。</p>}
+          {content.trim() ? <CueMarkdown onOpenWorkspacePath={onOpenPath}>{content}</CueMarkdown> : <p className="text-sm text-[var(--m2-ink-3)]">这份档案还没有正文。</p>}
         </TabsContent>
         <TabsContent value="edit" className="m-0 min-h-0 flex-1">
           <form className="flex h-full min-h-0 flex-col" onSubmit={(e) => {
@@ -828,19 +850,18 @@ function MarkdownEditor({ title, subtitle, path, content, maxChars, description,
 
 function aboutWorkspaceFile(file: FileRecord) {
   if (file.path === "SOUL.md") return "常驻核心档案，决定影伴的说话语气与审美立场。默认仅在你明确要求时修改。";
-  if (file.path === "MEMORY.md") return "常驻记忆总纲与索引，记录核心口味、避雷及选源免打扰规则。保存后同步选源与安静时段设置。";
-  return file.kind === "memory"
-    ? "按需查阅的专题记忆文件，平时不占用对话上下文，影伴仅在相关话题时读取。"
-    : "按需查阅的程序性手艺书，平时仅保留一行索引，锁定后影伴不会自动改写。";
+  if (file.path === "MEMORY.md") return "常驻记忆索引表，维护核心避雷、选源免打扰规则与 memories/*.md 专题目录。点下方链接可直接跳至对应专题。";
+  return "按需查阅的专题记忆文件，平时不占用对话上下文，锁定后影伴不会自动改写。";
 }
 
 type RefreshFiles = () => Promise<FileRecord[]>;
 
-function WorkspaceFileEditorModal({ file, isDemo, onRefresh, onClose, onToast }: {
+function WorkspaceFileEditorModal({ file, isDemo, onRefresh, onClose, onOpenPath, onToast }: {
   file: FileRecord;
   isDemo: boolean;
   onRefresh: RefreshFiles;
   onClose: () => void;
+  onOpenPath: (path: string) => void;
   onToast: (message: string) => void;
 }) {
   const [needsSync, setNeedsSync] = useState(false);
@@ -872,6 +893,7 @@ function WorkspaceFileEditorModal({ file, isDemo, onRefresh, onClose, onToast }:
       syncError={needsSync ? "更改已写入，但未能读取最新文件。请重新读取后再编辑。" : ""}
       onRefreshVersion={needsSync ? refreshVersion : undefined}
       onClose={onClose}
+      onOpenPath={onOpenPath}
       onSave={(draft, readToken) => mutate(WORKSPACE_API, jsonRequest("PUT", {
         path: file.path, readToken, content: draft.content,
         ...(file.kind === "root" ? {} : { title: draft.title.trim(), subtitle: draft.subtitle.trim() }),
@@ -879,17 +901,16 @@ function WorkspaceFileEditorModal({ file, isDemo, onRefresh, onClose, onToast }:
       onRemove={canRemove ? () => mutate(`${WORKSPACE_API}?path=${encodeURIComponent(file.path)}${file.readToken ? `&readToken=${encodeURIComponent(file.readToken)}` : ""}`, { method: "DELETE" },
         file.resettable ? "已恢复默认模板" : "已删除文件") : undefined}
       removalLabel={file.resettable ? "恢复默认" : "删除文件"}
-      headingAction={(disabled, run) => file.kind === "skill" ? (
-        <Button type="button" variant="ghost" size="sm" disabled={disabled || readonly} aria-label={file.locked ? "解锁手艺" : "锁定手艺"}
-          onClick={() => void run(() => mutate(WORKSPACE_API, jsonRequest("PUT", { path: file.path, readToken: file.readToken, locked: !file.locked }), file.locked ? "已解锁手艺" : "已锁定手艺"))}>
+      headingAction={(disabled, run) => file.kind === "memory" ? (
+        <Button type="button" variant="ghost" size="sm" disabled={disabled || readonly} aria-label={file.locked ? "解锁记忆" : "锁定记忆"}
+          onClick={() => void run(() => mutate(WORKSPACE_API, jsonRequest("PUT", { path: file.path, readToken: file.readToken, locked: !file.locked }), file.locked ? "已解锁记忆" : "已锁定记忆"))}>
           {file.locked ? <Lock size={15} aria-hidden="true" /> : <Unlock size={15} aria-hidden="true" />}
         </Button>
       ) : null} />
   );
 }
 
-function CreateWorkspaceFileModal({ folder, onRefresh, onClose, onCreated }: {
-  folder: Folder;
+function CreateWorkspaceFileModal({ onRefresh, onClose, onCreated }: {
   onRefresh: RefreshFiles;
   onClose: () => void;
   onCreated: (path: string) => void;
@@ -900,14 +921,14 @@ function CreateWorkspaceFileModal({ folder, onRefresh, onClose, onCreated }: {
   const [bodyOverride, setBodyOverride] = useState<string | null>(null);
   const [createdPath, setCreatedPath] = useState<string | null>(null);
   const task = useDialogTask();
-  const maxChars = folder === "skills" ? MAX_CUE_SKILL_CHARS : 6000;
+  const maxChars = 6000;
   const content = bodyOverride ?? (title.trim() ? `# ${title.trim()}\n\n` : "");
-  const path = `${folder}/${slug}.md`;
+  const path = `memories/${slug}.md`;
   const slugValid = FILE_SLUG.test(slug);
   const canCreate = slugValid && Boolean(title.trim() && subtitle.trim() && content.trim()) && content.length <= maxChars;
   return (
-    <MarkdownModal title={folder === "skills" ? "新建手艺技能" : "新建专题记忆"} path={slug ? path : `${folder}/`} busy={task.pending}
-      description="用一句话写清影伴什么时候该查阅这份档案。" onClose={onClose}>
+    <MarkdownModal title="新建专题记忆" path={slug ? path : "memories/"} busy={task.pending}
+      description="用一句话写清这份专题记忆的摘要，系统会自动将其挂进 MEMORY.md 索引。" onClose={onClose}>
       <form className="flex min-h-0 flex-col" onSubmit={(e) => {
         e.preventDefault();
         if (!createdPath && !canCreate) return;
@@ -964,7 +985,7 @@ function ImportMemoryModal({ isDemo, onRefresh, onClose, onImported, onToast }: 
             setImported(true);
           }
           await onRefresh().catch(() => { throw new Error("记忆已导入，但未能读取工作区。请重新读取。"); });
-          onToast("已整理进记忆总纲");
+          onToast("已整理进记忆索引");
           onImported();
         });
       }}>
@@ -1007,9 +1028,9 @@ function ClearHistoryModal({ onConfirm, onClose }: {
         <label className="flex cursor-pointer items-start gap-2.5">
           <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--m2-accent)]" checked={keepMemories} disabled={task.pending}
             onChange={(e) => setKeepMemories(e.target.checked)} />
-          保留全部 .md 记忆与手艺档案（推荐）
+          保留全部 .md 记忆档案（推荐）
         </label>
-        {!keepMemories ? <p className="mt-2 text-xs leading-relaxed">也会重置记忆总纲并删除专题记忆；性格与手艺文件不会删除。</p> : null}
+        {!keepMemories ? <p className="mt-2 text-xs leading-relaxed">也会重置记忆索引并删除专题记忆；性格档案不会删除。</p> : null}
         <DialogError message={task.error} />
       </div>
       <div className={ACTIONS_CLASS}>

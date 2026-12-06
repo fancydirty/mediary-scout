@@ -61,7 +61,7 @@ const HistoryActionBodySchema = z.discriminatedUnion("action", [
     storageId: z.string().max(120).optional(),
   }),
   z.object({
-    action: z.enum(["new_segment", "compact", "status", "memory", "skills", "help"]),
+    action: z.enum(["new_segment", "compact", "status", "memory", "help"]),
     arg: z.string().max(400).optional(),
     storageId: z.string().max(120).optional(),
   }),
@@ -237,7 +237,7 @@ export async function POST(request: NextRequest) {
   }
 
   const [workspaceFiles, modelLabel] = await Promise.all([
-    ["skills", "memory", "status"].includes(action) ? loadCueWorkspace(repo, accountId) : Promise.resolve(undefined),
+    ["memory", "status"].includes(action) ? loadCueWorkspace(repo, accountId) : Promise.resolve(undefined),
     action === "status" ? resolveCueModelLabel(accountId, false) : Promise.resolve(undefined),
   ]);
 

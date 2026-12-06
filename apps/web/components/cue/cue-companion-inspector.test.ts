@@ -231,24 +231,20 @@ const sampleSoulDoc: CueBrainDocRecord = {
 };
 
 function file(path: string, title: string, options: Partial<CueWorkspaceFileRecord> = {}): CueWorkspaceFileRecord {
-  const kind = path.startsWith("skills/") ? "skill" : path.startsWith("memories/") ? "memory" : "root";
+  const kind: "root" | "memory" = path.startsWith("memories/") ? "memory" : "root";
   const builtin = !path.includes("/");
   return {
     path, title, kind, slug: path.split("/").at(-1)!.replace(/\.md$/, ""),
     subtitle: "触发说明", summary: "触发说明", content: `# ${title}`, builtin, resettable: builtin,
-    deletable: !builtin, locked: false, maxChars: kind === "skill" ? 8000 : 6000,
+    deletable: !builtin, locked: false, maxChars: path === "MEMORY.md" ? 4800 : 6000,
     readToken: "0123456789abcdef", updatedAt: "2026-12-01T10:00:00.000Z", ...options,
   };
 }
 const soul = file("SOUL.md", "影伴性格", { content: sampleSoulDoc.content, maxChars: 4000 });
-const memory = file("MEMORY.md", "记忆总纲");
+const memory = file("MEMORY.md", "记忆索引", { content: "# 记忆索引\n\n## 专题记忆索引\n- [慢电影](memories/slow-cinema.md) — 触发说明" });
 const topic = file("memories/slow-cinema.md", "慢电影");
-const directorSkill = file("skills/director-retrospective.md", "导演回顾");
-const builtins = [
-  file("skills/taste-curation.md", "选片手艺", { builtin: true, deletable: false, resettable: true }),
-  file("skills/source-and-subtitles.md", "字幕手艺", { builtin: true, deletable: false, resettable: true }),
-];
-const initialWorkspace = [soul, memory, topic, directorSkill, ...builtins];
+const directorTopic = file("memories/director-retrospective.md", "导演回顾");
+const initialWorkspace = [soul, memory, topic, directorTopic];
 const noop = () => undefined;
 const onToast = vi.fn();
 const props: CueCompanionInspectorProps = {
@@ -349,14 +345,13 @@ afterEach(() => {
 });
 
 describe("Cue Markdown workspace", () => {
-  it("renders the passports, file trees, locked and custom skills without legacy form controls", () => {
+  it("renders SOUL.md, MEMORY.md index, and memories/ list without skills or legacy form controls", () => {
     const html = renderToStaticMarkup(createElement(CueCompanionInspector, {
-      ...props, workspaceFiles: initialWorkspace.map((entry) => entry === directorSkill ? { ...entry, locked: true } : entry),
+      ...props, workspaceFiles: initialWorkspace.map((entry) => entry === directorTopic ? { ...entry, locked: true } : entry),
     }));
-    for (const text of ["Gemini", "影伴性格", "SOUL.md · 12.01.26", "记忆总纲", "MEMORY.md · 12.01.26", "专题记忆", topic.path,
-      "手艺技能", ...builtins.map((entry) => entry.title), "导演回顾", directorSkill.path, "已锁定", "自建"])
+    for (const text of ["Gemini", "影伴性格", "SOUL.md · 12.01.26", "记忆索引", "MEMORY.md · 12.01.26", "专题记忆", topic.path, "导演回顾", directorTopic.path, "已锁定"])
       expect(html).toContain(text);
-    for (const text of ["在线 · 随时可聊", "播放设备", "选源与语言规则", "最近记住的偏好", "TOOLS.md", "USER.md", "PROACTIVE.md"])
+    for (const text of ["手艺", "skills/", "在线 · 随时可聊", "播放设备", "选源与语言规则", "最近记住的偏好", "TOOLS.md", "USER.md", "PROACTIVE.md"])
       expect(html).not.toContain(text);
     expect(html).not.toContain("清空聊天记录");
   });
@@ -371,19 +366,29 @@ describe("Cue Markdown workspace", () => {
 
     h.slotsByKey.clear();
     h.depsByKey.clear();
-    const legacy = inspectorHarness({ workspaceFiles: undefined, brainDocs: [sampleSoulDoc], skills: [{
-      slug: "taste-curation", title: "旧手艺", content: "# 旧手艺", subtitle: "选片", locked: false, updatedAt: null,
-    }] });
-    expect(legacy.button(/旧手艺/)).toBeDefined();
-    expect(legacy.button(/记忆总纲/)).toBeDefined();
+    const legacy = inspectorHarness({
+      workspaceFiles: undefined,
+      brainDocs: [sampleSoulDoc],
+      memories: [{ id: "m1", accountId: "a1", key: "taste:scifi", content: "喜欢硬科幻", updatedAt: "2026-12-01" }],
+    });
+    expect(legacy.button(/观影口味与常驻偏好/)).toBeDefined();
+    expect(legacy.button(/记忆索引/)).toBeDefined();
     await vi.waitFor(() => expect(legacy.button(/导演回顾/)).toBeDefined());
   });
 
-  it("reads, edits, saves twice with fresh read tokens, then restores the built-in template", async () => {
+  it("reads, jumps via MEMORY.md index link, edits, saves twice with fresh read tokens, then restores the built-in template", async () => {
     const requests = stubWorkspace();
     const view = inspectorHarness();
-    view.click(/记忆总纲/);
+    view.click(/记忆索引/);
     expect(view.markdown()).toBe(memory.content);
+    const linkRenderer = h.streamdownCalls[0]?.components?.a;
+    expect(linkRenderer).toBeDefined();
+    const linkBtn = walkTree(linkRenderer!({ href: "memories/slow-cinema.md", children: "慢电影" }) as ReactNode).find((el) => el.type === "button");
+    expect(linkBtn).toBeDefined();
+    (linkBtn!.props.onClick as () => void)();
+    expect(view.markdown()).toBe(topic.content);
+    view.click("关闭");
+    view.click(/记忆索引/);
     expect(view.snapshot().some((el) => el.text.includes("关于此文件"))).toBe(true);
     expect(view.snapshot().some((el) => el.type === "textarea")).toBe(false);
     view.click("编辑");
@@ -414,7 +419,7 @@ describe("Cue Markdown workspace", () => {
   it("preserves an in-progress draft when a newer token arrives instead of overwriting the agent's version", () => {
     const requests = stubWorkspace();
     const view = inspectorHarness();
-    view.click(/记忆总纲/);
+    view.click(/记忆索引/);
     view.click("编辑");
     view.change("Markdown 正文", "# 草稿");
     view.update({ workspaceFiles: initialWorkspace.map((entry) => entry === memory ? { ...entry, readToken: "fedcba9876543210", content: "# 新版本" } : entry) });
@@ -424,19 +429,19 @@ describe("Cue Markdown workspace", () => {
     expect(requests).toEqual([]);
   });
 
-  it("refreshes a focused dynamic skill, yields the mobile drawer, then locks, unlocks, edits and deletes it", async () => {
+  it("refreshes a focused dynamic topic memory, yields the mobile drawer, then locks, unlocks, edits and deletes it", async () => {
     h.isDesktop = false;
     const requests = stubWorkspace();
     const onFocusedFilePathHandled = vi.fn();
-    const view = inspectorHarness({ workspaceFiles: [soul, memory], focusedFilePath: directorSkill.path, onFocusedFilePathHandled });
+    const view = inspectorHarness({ workspaceFiles: [soul, memory], focusedFilePath: directorTopic.path, onFocusedFilePathHandled });
     expect(view.snapshot().some((el) => el.props["data-slot"] === "drawer")).toBe(true);
-    await vi.waitFor(() => expect(view.markdown()).toBe(directorSkill.content));
+    await vi.waitFor(() => expect(view.markdown()).toBe(directorTopic.content));
     expect(onFocusedFilePathHandled).toHaveBeenCalledTimes(1);
     expect(view.snapshot().some((el) => el.props["data-slot"] === "drawer")).toBe(false);
-    view.click("锁定手艺");
-    await vi.waitFor(() => expect(view.button("解锁手艺")?.props.disabled).toBe(false));
+    view.click("锁定记忆");
+    await vi.waitFor(() => expect(view.button("解锁记忆")?.props.disabled).toBe(false));
     expect(view.button("编辑")?.props.disabled).toBe(true);
-    view.click("解锁手艺");
+    view.click("解锁记忆");
     await vi.waitFor(() => expect(view.button("编辑")?.props.disabled).toBe(false));
     view.click("编辑");
     view.change("标题", "作者回顾");
@@ -444,9 +449,9 @@ describe("Cue Markdown workspace", () => {
     view.submit("保存更改");
     await vi.waitFor(() => expect(view.snapshot().some((el) => el.type === "h2" && el.text === "作者回顾")).toBe(true));
     expect(requests.filter(({ method }) => method === "PUT").map(({ body }) => body)).toEqual([
-      { path: directorSkill.path, locked: true, readToken: directorSkill.readToken },
-      { path: directorSkill.path, locked: false, readToken: "0000000000000002" },
-      { path: directorSkill.path, title: "作者回顾", subtitle: "整理作者片单时查阅", content: directorSkill.content, readToken: "0000000000000004" },
+      { path: directorTopic.path, locked: true, readToken: directorTopic.readToken },
+      { path: directorTopic.path, locked: false, readToken: "0000000000000002" },
+      { path: directorTopic.path, title: "作者回顾", subtitle: "整理作者片单时查阅", content: directorTopic.content, readToken: "0000000000000004" },
     ]);
     view.click("编辑");
     view.click("删除文件");
@@ -454,21 +459,21 @@ describe("Cue Markdown workspace", () => {
     await vi.waitFor(() => expect(view.snapshot().some((el) => el.props["data-slot"] === "drawer")).toBe(true));
     expect(view.button(/作者回顾/)).toBeUndefined();
     expect(requests.slice(-2).map(({ method, url }) => [method, url])).toEqual([
-      ["DELETE", "/api/cue/workspace?path=skills%2Fdirector-retrospective.md&readToken=0000000000000006"], ["GET", "/api/cue/workspace"],
+      ["DELETE", "/api/cue/workspace?path=memories%2Fdirector-retrospective.md&readToken=0000000000000006"], ["GET", "/api/cue/workspace"],
     ]);
   });
 
-  it.each([["专题记忆", "memories"], ["手艺技能", "skills"]])("creates a %s Markdown file and opens it in reading mode", async (label, folder) => {
+  it("creates a memories/ Markdown file and opens it in reading mode", async () => {
     const requests = stubWorkspace();
     const view = inspectorHarness();
-    view.click(`新建${label}文件`);
+    view.click("新建专题记忆文件");
     view.change("文件名标识", "Q");
     expect(view.button("新建文件")?.props.disabled).toBe(true);
     view.change("文件名标识", "Auteur Notes");
     view.change("标题", "作者笔记");
     view.change("一句话触发说明", "讨论作者电影时查阅");
     expect(view.field("Markdown 正文").props.value).toBe("# 作者笔记\n\n");
-    const path = `${folder}/auteur-notes.md`;
+    const path = "memories/auteur-notes.md";
     expect(view.snapshot().some((el) => el.type === "code" && el.text === path)).toBe(true);
     view.submit("新建文件");
     await vi.waitFor(() => expect(view.markdown()).toBe("# 作者笔记\n\n"));
@@ -502,7 +507,7 @@ describe("Cue Markdown workspace", () => {
     const view = inspectorHarness({ onRequestClearHistory });
     view.click("清空聊天记录…");
     expect(onRequestClearHistory).not.toHaveBeenCalled();
-    const checkbox = view.field("保留全部 .md 记忆与手艺档案");
+    const checkbox = view.field("保留全部 .md 记忆档案");
     expect(checkbox.props.checked).toBe(true);
     if (!keep) (checkbox.props.onChange as (event: unknown) => void)({ target: { checked: false } });
     view.click("确认清空");

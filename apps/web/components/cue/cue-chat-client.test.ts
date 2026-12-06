@@ -87,7 +87,6 @@ const emptyCueHistory: CueHistoryResponse = {
   recaps: [],
   memories: [],
   brainDocs: [],
-  skills: [],
   drives: [],
   activeQueueCount: 0,
   attentionItems: [],
@@ -97,10 +96,10 @@ const emptyCueHistory: CueHistoryResponse = {
   isDemo: false,
 };
 
-const workspaceSkill: CueWorkspaceFileRecord = {
-  path: "skills/director-retrospective.md", slug: "director-retrospective", title: "导演回顾",
-  subtitle: "整理作者片单时查阅", summary: "整理作者片单时查阅", kind: "skill", content: "# 导演回顾",
-  builtin: false, deletable: true, resettable: false, locked: false, maxChars: 8000,
+const workspaceTopic: CueWorkspaceFileRecord = {
+  path: "memories/director-retrospective.md", slug: "director-retrospective", title: "导演回顾",
+  subtitle: "整理作者片单时查阅", summary: "整理作者片单时查阅", kind: "memory", content: "# 导演回顾",
+  builtin: false, deletable: true, resettable: false, locked: false, maxChars: 6000,
   updatedAt: null, readToken: "0123456789abcdef",
 };
 
@@ -138,7 +137,7 @@ describe("CueMessageBubble & CueChatClient", () => {
 
     const messages: CueUIMessage[] = [{ id: "u1", role: "user", parts: [{ type: "text", text: "聊聊电影" }] }];
     const populatedHtml = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: {
-      ...emptyCueHistory, messages, compactedCount: 3, workspaceFiles: [workspaceSkill],
+      ...emptyCueHistory, messages, compactedCount: 3, workspaceFiles: [workspaceTopic],
     } }));
     expect(populatedHtml).toContain('data-testid="cue-new-topic-button"');
     expect(populatedHtml).toContain('aria-label="开启新话题"');
@@ -148,7 +147,7 @@ describe("CueMessageBubble & CueChatClient", () => {
     expect(populatedHtml).not.toContain("彻底清空历史记录");
     expect(populatedHtml).not.toContain('role="dialog"');
     expect(inspectorSpy.mock.lastCall?.[0]).toMatchObject({
-      workspaceFiles: [workspaceSkill], onRequestClearHistory: expect.any(Function),
+      workspaceFiles: [workspaceTopic], onRequestClearHistory: expect.any(Function),
     });
   });
 
@@ -174,9 +173,9 @@ describe("CueMessageBubble & CueChatClient", () => {
       { type: "step-start" }, tool("queryLibrary", "library", { matches: [] }),
       { type: "step-start" }, tool("viewCueFile", "read", { ok: true }),
       { type: "step-start" }, tool("manageCueFile", "blocked", { ok: false, blocked: true, reason: "locked" }),
-      tool("manageCueFile", "root", { ok: true, path: "MEMORY.md", kind: "root", title: "记忆总纲" }),
+      tool("manageCueFile", "root", { ok: true, path: "MEMORY.md", kind: "root", title: "记忆索引" }),
       tool("manageCueFile", "topic", { ok: true, path: "memories/slow-cinema.md", kind: "memory", title: "慢电影" }),
-      tool("manageCueFile", "skill", { ok: true, path: workspaceSkill.path, kind: "skill", op: "create", title: workspaceSkill.title, changeSummary: `已新建 ${workspaceSkill.path}` }),
+      tool("manageCueFile", "created", { ok: true, path: workspaceTopic.path, kind: "memory", op: "create", title: workspaceTopic.title, changeSummary: `已新建 ${workspaceTopic.path}` }),
       tool("manageCueFile", "deleted", { ok: true, path: "memories/obsolete.md", kind: "memory", op: "delete", changeSummary: "已删除 memories/obsolete.md" }),
       tool("updateAcquisitionPreferences", "prefs", { ok: true }),
     ] } as CueUIMessage;
@@ -187,23 +186,23 @@ describe("CueMessageBubble & CueChatClient", () => {
     const elements = elementTree(rendered);
     expect(elements.flatMap((el) => el.props.steps ? [el.props.steps] : [])).toEqual([[
       expect.objectContaining({ id: "library", status: "done" }),
-      expect.objectContaining({ id: "read", label: "查阅手艺与记忆档案", status: "done" }),
-      expect.objectContaining({ id: "blocked", detail: "手艺已锁定，不会被自动改写。", status: "error" }),
+      expect.objectContaining({ id: "read", label: "查阅记忆档案", status: "done" }),
+      expect.objectContaining({ id: "blocked", detail: "记忆档案已锁定，不会被自动改写。", status: "error" }),
     ]]);
     const chips = elements.filter((el) => el.type === "button" && el.props.title);
     expect(chips).toHaveLength(5);
     chips.forEach((chip) => chip.props.onClick!());
     expect(onOpenWorkspaceFile.mock.calls).toEqual([
-      ["MEMORY.md"], ["memories/slow-cinema.md"], [workspaceSkill.path], [undefined], ["MEMORY.md"],
+      ["MEMORY.md"], ["memories/slow-cinema.md"], [workspaceTopic.path], [undefined], ["MEMORY.md"],
     ]);
     expect(onOpenBrain).not.toHaveBeenCalled();
     elementTree(CueMessageBubble({ ...props, onOpenWorkspaceFile: undefined })).find((el) => el.props.title === "已更新 MEMORY.md")!.props.onClick!();
     expect(onOpenBrain).toHaveBeenCalledOnce();
     const html = renderToStaticMarkup(rendered);
-    expect(html).toContain("已更新 MEMORY.md · 记忆总纲");
-    expect(html).toContain("已更新 记忆总纲 (MEMORY.md)");
-    expect(html).toContain(`已新建 ${workspaceSkill.path} · ${workspaceSkill.title}`);
-    expect(html).not.toContain("已更新「记忆总纲」(MEMORY.md)：已更新 MEMORY.md");
+    expect(html).toContain("已更新 MEMORY.md · 记忆索引");
+    expect(html).toContain("已更新 记忆索引 (MEMORY.md)");
+    expect(html).toContain(`已新建 ${workspaceTopic.path} · ${workspaceTopic.title}`);
+    expect(html).not.toContain("已更新「记忆索引」(MEMORY.md)：已更新 MEMORY.md");
   });
 
   it("renders a media context chip above an empty composer and consumes the link without sending a message", () => {
@@ -383,7 +382,7 @@ describe("CueMessageBubble & CueChatClient", () => {
     expect(html).not.toContain("/spaces");
   });
 
-  it("renders floating glass pills without double border-b header bar (UI-2) and passes initial skills to CueCompanionInspector", () => {
+  it("renders floating glass pills without double border-b header bar (UI-2) and passes initial workspaceFiles to CueCompanionInspector", () => {
     inspectorSpy.mockClear();
     const emptyHistory: CueHistoryResponse = {
       accountId: "acct_1",
@@ -393,16 +392,7 @@ describe("CueMessageBubble & CueChatClient", () => {
       recaps: [],
       memories: [],
       brainDocs: [],
-      skills: [
-        {
-          slug: "taste-curation",
-          title: "选片与策展手艺",
-          subtitle: "推荐分寸与零剧透铁律",
-          content: "# 选片手艺",
-          locked: false,
-          updatedAt: null,
-        },
-      ],
+      workspaceFiles: [workspaceTopic],
       drives: [],
       activeQueueCount: 0,
       attentionItems: [],
@@ -428,7 +418,7 @@ describe("CueMessageBubble & CueChatClient", () => {
     expect(inspectorSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         open: false,
-        skills: expect.arrayContaining([expect.objectContaining({ slug: "taste-curation" })]),
+        workspaceFiles: [workspaceTopic],
       }),
     );
   });
@@ -527,7 +517,6 @@ describe("CueMessageBubble & CueChatClient", () => {
       recaps: [],
       memories: [],
       brainDocs: [],
-      skills: [],
       drives: [],
       activeQueueCount: 0,
       attentionItems: [],

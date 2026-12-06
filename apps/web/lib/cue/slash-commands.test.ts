@@ -20,12 +20,11 @@ import {
 } from "./slash-commands";
 
 describe("Cue unified slash command registry, parser & non-destructive segment rollover", () => {
-  it("parses all 7 canonical slash commands, /reset alias, /new <prompt> combo, and unknown /foo while ignoring paths & URLs", () => {
+  it("parses all 6 canonical slash commands, /reset alias, /new <prompt> combo, and unknown /foo while ignoring paths & URLs", () => {
     expect(CUE_SLASH_COMMANDS.map((c) => c.name)).toEqual([
       "new",
       "compact",
       "memory",
-      "skills",
       "status",
       "retry",
       "help",
@@ -59,8 +58,9 @@ describe("Cue unified slash command registry, parser & non-destructive segment r
       args: "诺兰",
     });
     expect(parseCueSlashCommand("/skills")).toMatchObject({
-      kind: "known",
-      command: "skills",
+      kind: "unknown",
+      command: null,
+      rawCommand: "skills",
     });
     expect(parseCueSlashCommand("/status")).toMatchObject({
       kind: "known",
@@ -94,11 +94,11 @@ describe("Cue unified slash command registry, parser & non-destructive segment r
   });
 
   it("filters CUE_SLASH_COMMANDS by prefix, alias, and Chinese label for composer palette", () => {
-    expect(filterCueSlashCommands("/").length).toBe(7);
+    expect(filterCueSlashCommands("/").length).toBe(6);
     expect(filterCueSlashCommands("/ne").map((c) => c.name)).toEqual(["new"]);
     expect(filterCueSlashCommands("/res").map((c) => c.name)).toEqual(["new"]);
     expect(filterCueSlashCommands("/mem").map((c) => c.name)).toEqual(["memory"]);
-    expect(filterCueSlashCommands("/手艺").map((c) => c.name)).toEqual(["skills"]);
+    expect(filterCueSlashCommands("/skills")).toEqual([]);
     // Paths or multi-line / post-arg input hide autocomplete listbox
     expect(filterCueSlashCommands("/mnt/nvme")).toEqual([]);
     expect(filterCueSlashCommands("/new 今晚看什么")).toEqual([]);
@@ -116,9 +116,10 @@ describe("Cue unified slash command registry, parser & non-destructive segment r
     expect(res.kind).toBe("reply");
     if (res.kind === "reply") {
       expect(res.command).toBeNull();
-      for (const valid of ["/new", "/compact", "/memory", "/skills", "/status", "/retry", "/help"]) {
+      for (const valid of ["/new", "/compact", "/memory", "/status", "/retry", "/help"]) {
         expect(res.text).toContain(valid);
       }
+      expect(res.text).not.toContain("/skills");
     }
   });
 
@@ -357,9 +358,14 @@ describe("Cue unified slash command registry, parser & non-destructive segment r
       });
     }
 
-    // /memory (grouped into 口味偏好 / 避雷边界 / 选源习惯 + USER.md excerpt)
-    await editWorkspaceFromUser(repo, accountId, { path: "skills/retrospective.md", op: "create", content: "按年代策展" });
-    await editWorkspaceFromUser(repo, accountId, { path: "memories/favorite-directors.md", op: "create", content: "诺兰的剪辑节奏" });
+    // /memory (MEMORY.md index + memories/*.md topic notes)
+    await editWorkspaceFromUser(repo, accountId, {
+      path: "memories/favorite-directors.md",
+      op: "create",
+      title: "偏爱导演",
+      subtitle: "诺兰与作者电影",
+      content: "# 偏爱导演\n- 诺兰的剪辑节奏",
+    });
     const workspaceFiles = await loadCueWorkspace(repo, accountId);
     const memAll = await executeCueSlashCommand({
       workspaceFiles,
@@ -369,11 +375,22 @@ describe("Cue unified slash command registry, parser & non-destructive segment r
     });
     expect(memAll.kind).toBe("reply");
     if (memAll.kind === "reply") {
-      expect(memAll.text).toContain("常驻口味");
       expect(memAll.text).toContain("明确避雷");
       expect(memAll.text).toContain("选源、字幕与免打扰规则");
       expect(memAll.text).toContain("MEMORY.md");
-      expect(memAll.text).toContain("平时喜欢作者电影");
+      expect(memAll.text).toContain("memories/taste-profile.md");
+      expect(memAll.text).toContain("memories/favorite-directors.md");
+    }
+
+    // /memory <query> filter searches inside memories/*.md bodies too
+    const memAuthorFiltered = await executeCueSlashCommand({
+      workspaceFiles,
+      parsed: parseCueSlashCommand("/memory 作者电影")!,
+      accountId,
+      repo,
+    });
+    if (memAuthorFiltered.kind === "reply") {
+      expect(memAuthorFiltered.text).toContain("平时喜欢作者电影");
     }
 
     // /memory <query> filter
@@ -386,21 +403,6 @@ describe("Cue unified slash command registry, parser & non-destructive segment r
     if (memFiltered.kind === "reply") {
       expect(memFiltered.text).toContain("诺兰的剪辑节奏");
       expect(memFiltered.text).not.toContain("血腥恐怖片");
-    }
-
-    // /skills
-    const skillsRes = await executeCueSlashCommand({
-      workspaceFiles,
-      parsed: parseCueSlashCommand("/skills")!,
-      accountId,
-      repo,
-    });
-    if (skillsRes.kind === "reply") {
-      expect(skillsRes.text).toContain("retrospective");
-      expect(skillsRes.text).toContain("taste-curation");
-      expect(skillsRes.text).toContain("自定义 / 影伴沉淀");
-      expect(skillsRes.text).toContain("source-and-subtitles");
-      expect(skillsRes.text).toContain("内置");
     }
 
     // /compact via forceCompactCueThread (10 messages > 6 min recent -> folds 4, keeps 6!)
@@ -440,7 +442,7 @@ describe("Cue unified slash command registry, parser & non-destructive segment r
       expect(statusRes.text).toContain("夸克追番盘（凭证已失效）");
       expect(statusRes.text).toContain("当前话题 10 条消息");
       expect(statusRes.text).toContain("已浓缩 4 条更早对话");
-      expect(statusRes.text).toContain("2 份记忆档案");
+      expect(statusRes.text).toContain("3 份记忆档案");
     }
 
     // /retry when last message is assistant -> explains last turn already succeeded
@@ -484,7 +486,7 @@ describe("Cue unified slash command registry, parser & non-destructive segment r
       expect(helpRes.text).toContain("/reset");
       expect(helpRes.text).toContain("/compact");
       expect(helpRes.text).toContain("/memory");
-      expect(helpRes.text).toContain("/skills");
+      expect(helpRes.text).not.toContain("/skills");
       expect(helpRes.text).toContain("/status");
       expect(helpRes.text).toContain("/retry");
     }

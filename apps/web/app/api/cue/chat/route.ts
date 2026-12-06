@@ -988,7 +988,7 @@ export async function POST(request: NextRequest) {
       delete body.messageId;
     } else {
       const [workspaceFiles, cmdModelLabel] = await Promise.all([
-        parsedSlash.kind === "known" && ["skills", "memory", "status"].includes(parsedSlash.command)
+        parsedSlash.kind === "known" && ["memory", "status"].includes(parsedSlash.command)
           ? loadCueWorkspace(repo, accountId)
           : Promise.resolve(undefined),
         parsedSlash.kind === "known" && parsedSlash.command === "status"
@@ -1554,7 +1554,6 @@ export async function POST(request: NextRequest) {
           "presentMediaChoices",
           "proposeCollection",
           "viewCueFile",
-          "viewCueSkill",
         ],
       },
     ];
