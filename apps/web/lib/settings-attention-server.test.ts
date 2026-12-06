@@ -1,9 +1,14 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FREE_LLM_PRESET } from "@media-track/workflow";
 
 vi.mock("./demo-mode", () => ({ isDemoMode: vi.fn(() => false) }));
 vi.mock("./update-view-server", () => ({ loadUpdateView: vi.fn(async () => ({ available: null, current: { label: "v2026.09.28", tag: "v2026.09.28" } })) }));
-vi.mock("./workflow-runtime", () => ({
+vi.mock("@media-track/workflow", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@media-track/workflow")>()),
+  isRetiredPanSouBaseUrl: (url: string) => url === "https://retired.example.test",
+}));
+vi.mock("./workflow-runtime", async (importOriginal) => ({
+  getPanSouBaseUrl: (await importOriginal<typeof import("./workflow-runtime")>()).getPanSouBaseUrl,
   getAccountScopedSettings: vi.fn(() => ({ getSetting: async () => null })),
   getCurrentAccountId: vi.fn(async () => "acct_default"),
   getLlmConfig: vi.fn(async () => ({ baseURL: "https://llm.example", modelId: "m" })),
@@ -67,7 +72,10 @@ function makeRepository(drives: Drive[], accounts: Record<string, { isOwner: boo
 const T_OLD = "2026-07-01T00:00:00.000Z";
 const T_MID = "2026-07-02T00:00:00.000Z";
 
+afterEach(() => vi.unstubAllEnvs());
+
 beforeEach(() => {
+  vi.stubEnv("PANSOU_BASE_URL", undefined);
   vi.clearAllMocks();
   (isDemoMode as ReturnType<typeof vi.fn>).mockReturnValue(false);
   (getCurrentAccountId as ReturnType<typeof vi.fn>).mockResolvedValue("acct_default");
@@ -203,12 +211,9 @@ describe("loadSettingsAttentionSummary — per-account state", () => {
   /** 自建搜索源告警的数据来源必须是**存下来的**探活结论,不能现打网络:
    *  这个函数在徽章轮询路径上,每 8s 跑一次。 */
   it("warns for an env-injected source even when the DB setting is empty", async () => {
-    // compose 用 PANSOU_BASE_URL 注入自带容器,DB 是空的。只看 DB 会把 env-only
-    // 场景误判成未配置,于是 recordPanSouHealth 写了 unhealthy、徽章却不亮。
-    const settings = new Map<string, string>([
-      // 注意:pansou_base_url 留空(env 注入场景),只有健康结论被写下。
-      ["pansou_last_probe", "unhealthy"],
-    ]);
+    vi.stubEnv("PANSOU_BASE_URL", "https://search.example.test");
+    makeRepository([]);
+    const settings = new Map([["pansou_last_probe", "unhealthy"]]);
     (getAccountScopedSettings as ReturnType<typeof vi.fn>).mockReturnValue({
       getSetting: async (key: string) => settings.get(key) ?? null,
     });
@@ -217,6 +222,19 @@ describe("loadSettingsAttentionSummary — per-account state", () => {
 
     const item = summary.items.find((i) => i.kind === "search_source_unreachable");
     expect(item).toBeDefined();
+  });
+
+  it.each([null, "https://retired.example.test"])("ignores stale health for an unset or retired source (%s)", async (baseURL) => {
+    makeRepository([]);
+    const getSetting = async (key: string) => key === "pansou_base_url" ? baseURL : key === "pansou_last_probe" ? "unhealthy" : null;
+    vi.mocked(getAccountScopedSettings).mockReturnValue({
+      accountId: "acct_default",
+      getSetting,
+      getOwnSetting: getSetting,
+      getGlobalSetting: async () => null,
+    });
+    const summary = await loadSettingsAttentionSummary();
+    expect(summary.items.map((i) => i.kind)).not.toContain("search_source_unreachable");
   });
 
   it("warns from the STORED probe verdict, without probing the network", async () => {

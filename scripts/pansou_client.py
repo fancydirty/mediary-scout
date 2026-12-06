@@ -3,9 +3,10 @@ import os
 import re
 import tempfile
 from copy import deepcopy
-from hashlib import sha1
+from hashlib import sha1, sha256
 from time import time
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import unquote, urlsplit
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -13,6 +14,8 @@ load_dotenv()
 import requests
 
 
+# Same retired hostname digest as the workflow provider.
+_RETIRED_HOST_SHA256 = "63f54cbd934d2b76de6c2d296651ee711c6bcdf112e6c7aa731b4c2fc12ea87f"
 _SEARCH_CACHE: Dict[str, Dict[str, Any]] = {}
 _ACTIVE_TRANSFER_PLANS: Dict[str, Dict[str, Any]] = {}
 
@@ -182,11 +185,14 @@ class PansouClient:
         plan_lock_ttl_seconds: int = 3600,
         cache_path: Optional[str] = None,
     ):
-        self.base_url = base_url or os.getenv("PANSOU_BASE_URL")
+        self.base_url = (base_url or os.getenv("PANSOU_BASE_URL") or "").strip().rstrip("/")
         if not self.base_url:
             raise ValueError(
                 "PANSOU_BASE_URL must be set in environment variables or passed to the constructor."
             )
+        hostname = unquote(urlsplit(self.base_url).hostname or "").lower().rstrip(".")
+        if sha256(hostname.encode()).hexdigest() == _RETIRED_HOST_SHA256:
+            raise ValueError("The previous default PanSou service has been retired. Configure your own service.")
 
         self.wait_time = wait_time
         self.cache_ttl_seconds = cache_ttl_seconds
@@ -300,7 +306,7 @@ class PansouClient:
 
         search_data = {"kw": effective_keyword, "res": "all"}
         response = self.session.post(
-            f"{self.base_url}/api/search", json=search_data, timeout=60
+            f"{self.base_url}/api/search", json=search_data, timeout=60, allow_redirects=False
         )
         response.raise_for_status()
 

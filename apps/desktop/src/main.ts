@@ -615,7 +615,7 @@ function createWindow(url: string): void {
     },
   });
   const serverOrigin = new URL(url).origin;
-  // Links out of the app (GitHub, 请作者喝杯咖啡, installer downloads) open in the system
+  // Links out of the app (GitHub, installer downloads) open in the system
   // browser; Electron would otherwise open them in a new app window.
   mainWindow.webContents.setWindowOpenHandler(({ url: target }) => {
     const kind = linkTarget(target, serverOrigin);

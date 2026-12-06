@@ -1147,7 +1147,7 @@ export async function savePanSouBaseUrlAction(baseURL: string): Promise<PushSett
     const repository = getWorkflowRepository();
     const accountId = await getCurrentAccountId();
     const trimmed = baseURL.trim();
-    // Empty = clear the override → falls back to env / public default.
+    // Empty clears the override; only an explicitly configured env URL can replace it.
     // 清空是正当操作,不必探活;顺手把上次的探活结论也清掉,否则设置页会对着一个
     // 已经不存在的自建源继续告警。
     if (!trimmed) {

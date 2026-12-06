@@ -54,7 +54,7 @@ export function buildSettingsAttentionItems(input: {
   }>;
   brandLabel: (provider: string) => string;
   llmConfigured: boolean;
-  /** 自建搜索源状态。`custom` = 用户在设置页填了自己的地址;`reachable` =
+  /** 自建搜索源状态。`custom` = 通过设置或环境变量配置了自建地址;`reachable` =
    *  最新健康态(两个来源:保存时探活 + 每次真实搜索后的运行时回写,见
    *  recordPanSouHealth)。**刻意不在这里探活** —— 这个函数在徽章轮询路径上,
    *  每 8s 一次,真打网络等于每 8s 捶一遍用户的 PanSou。 */
@@ -100,16 +100,13 @@ export function buildSettingsAttentionItems(input: {
   }
 
   if (input.searchSource?.custom && !input.searchSource.reachable) {
-    // 只有用户自己配了源才提:没配的人无事可修,提了也只是噪音。
-    // 事故原型:自建源挂了 6 天,产品全程只说「暂未找到可用资源」。现在检索会
-    // 退到官方源续命 —— 这让功能不至于全断,但也让故障更隐蔽,所以必须在这里
-    // 明说,并给出可执行的排查方向(容器/地址/端口)。
+    // 只有配置了自建源且记录到故障时才提醒。
     items.push({
       id: "search_source_unreachable",
       kind: "search_source_unreachable",
       severity: "warning",
       title: "自建搜索源连不上",
-      body: "已自动改用官方搜索源继续工作，但官方源资源较少，命中率会下降。请检查 PanSou 容器是否在运行、地址与端口是否填对。",
+      body: "本次无法使用这个搜索源。请检查 PanSou 服务是否在运行，以及地址与端口是否填对。",
       actionLabel: "去检查",
       href: href("services"),
     });

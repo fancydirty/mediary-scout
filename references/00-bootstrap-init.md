@@ -156,7 +156,7 @@ Concrete relay order:
 
 - if `TMDB_READ_TOKEN` is missing, ask for that first
 - once TMDB is validated, if `PAN115_COOKIE` is missing, ask for that next
-- once 115 is validated, if `PANSOU_BASE_URL` is missing, ask the human to choose between the default public service and a self-hosted deployment
+- when an explicitly requested search workflow needs `PANSOU_BASE_URL`, ask for the user's own configured service; never select an endpoint automatically
 - once Step 1 is complete, do not say bootstrap is done; ask for Step 2 approval instead
 - only after Step 2 completes may the agent say bootstrap is complete and normal Type 1 / Type 2 / Type 3 work can begin
 
@@ -242,53 +242,7 @@ Suggested relay:
 
 ### `PANSOU_BASE_URL`
 
-If missing:
-
-- ask the human which path they want:
-  - use the default public PanSou service provided by the repository
-  - or self-host a `pansou-web` container
-- do not frame this as "the human must provide a base URL"
-- if the human chooses the public service, use the repository default value
-- if the human chooses self-hosting, ask the human to provide a deployment environment
-- once a base URL is known, test connectivity
-- only write it into `.env` after a successful connectivity check
-
-Suggested relay:
-
-`PanSou is not configured yet, and I need your decision before I continue. You have two paths:
-1. Use the default public service provided with this repository
-   - fastest setup
-   - no deployment work
-   - good for bootstrap and normal use
-   - results may differ from a self-hosted instance
-   - if the public service becomes unavailable later, you will need to switch to a self-hosted deployment
-2. Use a self-hosted pansou-web container
-   - requires a deployment environment
-   - gives you more control and independence
-   - may be preferable if you want more consistent results or do not want to rely on a public service
-Please tell me which path you want.
-If you want the default public service, I will use the repository default URL, validate it, and write it into .env.
-If you want self-hosting, tell me where I should deploy the pansou-web container.` 
-
-If the human chooses the default public service:
-
-- use the repository default URL
-- validate connectivity
-- then write the verified value into `.env`
-
-If the human chooses self-hosting:
-
-1. ask where the container should be deployed
-2. go to the provided machine or environment
-3. check whether Docker or an equivalent container runtime is available
-4. read the upstream `pansou-web` repository documentation before deployment
-5. follow the upstream repository's deployment instructions instead of inventing a local variant here
-6. choose an unused reachable port
-7. verify the deployed service is reachable
-8. write the resulting `PANSOU_BASE_URL` into `.env`
-
-This repository owns the orchestration around self-hosting.
-The actual container deployment instructions belong to the upstream `pansou-web` project.
+This legacy CLI workflow uses `PANSOU_BASE_URL` only for resource searches. Ask the human for the address of their own compatible service before running an authorized search. If absent, skip search setup; do not pick or deploy a service automatically. The web and desktop media libraries do not require this value.
 
 ---
 
@@ -299,9 +253,9 @@ Bootstrap Step 1 is complete when:
 1. `TMDB_READ_TOKEN` exists
 2. `TMDB_READ_TOKEN` passes a minimal connectivity check
 3. `PAN115_COOKIE` exists and passes a minimal connectivity check
-4. `PANSOU_BASE_URL` exists and passes a minimal connectivity check
+4. If resource search is requested, `PANSOU_BASE_URL` is explicitly configured and passes a minimal connectivity check
 
-If all three are ready, the correct next state is:
+When the required checks pass, the correct next state is:
 
 - `ENV_READY_CID_PENDING`
 

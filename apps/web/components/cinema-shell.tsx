@@ -17,7 +17,6 @@ import { CinemaOverlayProvider, useCinemaOverlay } from "./cinema-overlay-contex
 import { ActivityIsland } from "./activity-island";
 import { DualSearchModal } from "./dual-search-modal";
 import { MediaDetailSheet } from "./media-detail-sheet";
-import { SupportAuthorLink } from "./support-author-link";
 import { ThemeSwitcher } from "./theme-switcher";
 
 export type CinemaNavTab = "library" | "feed" | "cue" | "settings" | "none";
@@ -281,8 +280,6 @@ function CinemaShellFrame({
                 <span aria-hidden="true">·</span>
               </>
             ) : null}
-            <SupportAuthorLink />
-            <span aria-hidden="true">·</span>
             <ThemeSwitcher />
           </div>
         </footer>

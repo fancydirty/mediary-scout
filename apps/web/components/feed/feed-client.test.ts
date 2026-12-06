@@ -25,9 +25,6 @@ vi.mock("../media-detail-sheet", () => ({
 vi.mock("../theme-switcher", () => ({
   ThemeSwitcher: () => createElement("span", null, "主题切换"),
 }));
-vi.mock("../support-author-link", () => ({
-  SupportAuthorLink: () => createElement("span", null, "请作者喝杯咖啡"),
-}));
 vi.mock("../cue/cue-companion-inspector", () => ({
   BrainDocEditorModal: () => null,
 }));
@@ -223,7 +220,6 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
     expect(html).toContain('href="/cue"');
     expect(html).not.toContain("?w=");
     expect(html).toContain("m2-nav-dot");
-    expect(html).toContain("请作者喝杯咖啡");
     expect(html).toContain("主题切换");
     expect(html).not.toContain("/spaces");
     expect(html).not.toContain("/notifications");

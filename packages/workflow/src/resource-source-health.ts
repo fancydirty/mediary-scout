@@ -9,7 +9,7 @@
  *  前者「地址填错了/那不是 PanSou」，后者「源挂了/网络不通」。
  *
  *  degraded 的存在是为了让「部分证据」的信号能穿过复合层:一个成员(比如
- *  FallbackResourceProvider 回落官方源后)自报 degraded,意味着它**答了话、给了
+ *  复合源中一个后端不可用时)自报 degraded,意味着它**答了话、给了
  *  候选**、但证据不完整。折成 healthy 会让不完整证据看起来像完整证据(把本 PR
  *  要消灭的「静默误导」从另一端放回来);折成 unreachable 又会与「它确实给了
  *  候选」自相矛盾。所以合并层必须**透传** degraded,而不是折向任何一端。 */
@@ -28,10 +28,15 @@ export interface SourceHealth {
  *  全部理由就是用户的处置动作不同（「地址填错了/那不是 PanSou」 vs
  *  「源挂了/网络不通」）。压平之后会告诉一个填错地址的用户「你的源挂了」，
  *  把他引向错误的排查方向 —— 那正是本次要消灭的那类误导。 */
-export interface MergedSourceHealth {
-  status: "healthy" | "degraded" | "unreachable" | "protocol_error";
-  unhealthySources: string[];
-}
+export type MergedSourceHealth =
+  | { status: SourceStatus; unhealthySources: string[] }
+  | {
+      status: "unhealthy";
+      reason: "unreachable";
+      errorCode: "NO_SEARCH_SOURCE";
+      message: string;
+      unhealthySources?: never;
+    };
 
 /** 协议层失败的哨兵前缀。仅作为跨进程/跨包的兜底识别手段——同进程内请抛
  *  `PanSouProtocolError`，靠 instanceof 判定，避免改一句错误文案就把
@@ -121,9 +126,7 @@ export function isSourceUsable(health: SourceHealth): boolean {
  * fallback-provider.ts 有一个同口径的本地谓词（它吃的是域快照，不是 V2 快照）。
  */
 export function isMergedSourceEvidenceUsable(health: MergedSourceHealth | undefined): boolean {
-  if (!health) return true;
-  if (health.status === "degraded") return true;
-  return isSourceUsable({ status: health.status, source: health.unhealthySources.join("、") });
+  return !health || health.status === "healthy" || health.status === "degraded";
 }
 
 export function mergeSourceHealth(healths: readonly SourceHealth[]): MergedSourceHealth {
@@ -133,11 +136,11 @@ export function mergeSourceHealth(healths: readonly SourceHealth[]): MergedSourc
   // 两个集合要分开:
   //  - `unusable` = 完全不可用的源(unreachable/protocol_error),决定「是否全挂」。
   //  - `unhealthySources` = 所有「不是完全健康」的源,决定「点名谁」。degraded 的
-  //    源(比如回落官方源后)必须也能被点名,否则全 degraded 时报 [] → 上层只能
+  //    源也必须能被点名,否则全 degraded 时报 [] → 上层只能
   //    显示「未知」。
   const unusable = healths.filter((h) => !isSourceUsable(h));
   const unhealthySources = healths.filter((h) => h.status !== "healthy").map((h) => h.source);
-  // 任何源自报 degraded(比如回落官方源后)都说明整体证据不完整 —— 即使没有源
+  // 任何源自报 degraded 都说明整体证据不完整 —— 即使没有源
   // 完全挂掉。此时必须带 degraded 信号,否则「部分证据」看起来像「完整证据」。
   const anyDegraded = healths.some((h) => h.status === "degraded");
   if (unusable.length === 0 && anyDegraded) {

@@ -5,7 +5,7 @@
  *
  * 只在**保存**时打这一次网络。设置页徽章每 8s 轮询一次，绝不能在那条路径上探活。
  */
-import { isPanSouSearchData } from "@media-track/workflow";
+import { isPanSouSearchData, isRetiredPanSouBaseUrl } from "@media-track/workflow";
 import {
   fetchPinnedLlmEndpoint,
   getLlmPinnedFetchForTests,
@@ -28,12 +28,12 @@ export async function probePanSou(
   options: { fetchImpl?: typeof fetch; lookupImpl?: LlmDnsLookup } = {},
 ): Promise<PanSouProbeResult> {
   const trimmedBase = baseURL.trim();
-  const staticCheck = validateLlmEndpointUrl(trimmedBase);
+  const staticCheck = validatePanSouBaseUrlFormat(trimmedBase);
   if (!staticCheck.ok) {
     return {
       ok: false,
       reason: "unreachable",
-      message: `${staticCheck.error}，未保存。`,
+      message: staticCheck.message,
     };
   }
   let pinned: { address: string; family: 4 | 6 } | null = null;
@@ -123,8 +123,8 @@ export async function probePanSou(
       ok: false,
       reason: "unreachable",
       message: aborted
-        ? `搜索源 ${PROBE_TIMEOUT_MS / 1000} 秒内无响应，未保存；若想先跑起来，清空本项即可回落官方源。`
-        : "连不上该搜索源，未保存。请检查地址、端口与容器是否在运行；若想先跑起来，清空本项即可回落官方源。",
+        ? `搜索源 ${PROBE_TIMEOUT_MS / 1000} 秒内无响应，未保存。`
+        : "连不上该搜索源，未保存。请检查地址、端口与服务是否在运行。",
     };
   }
 }
@@ -147,6 +147,9 @@ export function validatePanSouBaseUrlFormat(baseURL: string): { ok: true } | { o
   const trimmed = baseURL.trim();
   if (!/^https?:\/\//i.test(trimmed)) {
     return { ok: false, message: "地址需以 http:// 或 https:// 开头，未保存。" };
+  }
+  if (isRetiredPanSouBaseUrl(trimmed)) {
+    return { ok: false, message: "旧默认源已停用，未保存。请填写你自己的搜索服务地址。" };
   }
   const checked = validateLlmEndpointUrl(trimmed);
   if (!checked.ok) {

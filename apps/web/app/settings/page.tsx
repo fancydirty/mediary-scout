@@ -104,11 +104,11 @@ import {
   PANSOU_BASE_URL_SETTING_KEY,
   PANSOU_HEALTH_SETTING_KEY,
   resolveGlobalWorkspace,
-  resolveIsDesktop,
 } from "../../lib/workflow-runtime";
 import {
   brandSupportsProwlarr,
   brandsSupportingProwlarr,
+  isRetiredPanSouBaseUrl,
   ensureVirtualEmbyToken,
   formatDriveSpaceSummary,
   FREE_LLM_PRESET,
@@ -510,9 +510,6 @@ async function TmdbApiKeySection() {
   );
 }
 
-const PANSOU_SELF_HOST_TUTORIAL_URL =
-  "https://github.com/fancydirty/mediary-scout/blob/main/docs/pansou-self-host.md";
-
 async function ResourceProviderSection() {
   await connection();
   const accountId = await getCurrentAccountId();
@@ -537,7 +534,6 @@ async function ResourceProviderSection() {
   // connected_storages rows) so we never hide it from a working 115.
   const drives = await getAccountConnectedStorages();
   const showProwlarr = drives.length === 0 || drives.some((drive) => brandSupportsProwlarr(drive.provider));
-  const isDesktop = resolveIsDesktop();
   const magnetBrands = brandsSupportingProwlarr().join(" / ");
 
   return (
@@ -549,61 +545,39 @@ async function ResourceProviderSection() {
         </h2>
         <p className="m2-card-note">
           {showProwlarr
-            ? "自动找片的资源来源；以网盘搜索为主，磁力源可选加挂、结果自动合并"
-            : "自动找片的资源来源；当前已连接的网盘不支持磁力离线，Prowlarr 已自动隐藏"}
+            ? "按需接入你自己的搜索服务，为自动追踪提供候选。"
+            : "按需接入你自己的搜索服务。当前网盘不支持磁力离线，因此不显示 Prowlarr。"}
         </p>
       </div>
       <div>
         <ServiceBlock
-          name="网盘资源搜索（内置）"
+          name="网盘搜索（PanSou，可选）"
           collapsible
-          defaultOpen={Boolean(pansouBaseURL.trim()) || pansouHealth === "unreachable"}
+          defaultOpen={Boolean(pansouBaseURL.trim()) || pansouHealth === "unhealthy"}
           pills={pansouPills({
-            // The two layers of resolveUserPanSouBaseUrl (DB, then env PANSOU_BASE_URL);
-            // both blank → the runtime falls back to the public DEFAULT_PANSOU_BASE_URL.
             dbBaseURL: pansouBaseURL,
-            envBaseURL: process.env.PANSOU_BASE_URL?.trim() ?? "",
+            envBaseURL: process.env.PANSOU_BASE_URL ?? "",
             health: pansouHealth,
           })}
-          summary={
-            isDesktop
-              ? "未配置时用公共默认实例，建议自建。"
-              : "默认内置、开箱即用；填地址可换成自建或公共实例。"
-          }
+          summary="填写你自己的 PanSou 服务地址。"
           details={
-            <>
-              {isDesktop ? (
-                <p className="m-0">
-                  桌面端<b>不含</b>内置搜索容器。未在下方配置时，默认指向公共实例（资源有限、偶尔不稳）。想要更丰富的网盘源（尤其 115 分享、4K），建议自建一个配好频道的实例，把地址填在下方。{" "}
-                  <a href={PANSOU_SELF_HOST_TUTORIAL_URL} target="_blank" rel="noopener noreferrer">
-                    查看自建教程 <ExternalLink size={12} aria-hidden />
-                  </a>
-                </p>
-              ) : (
-                <p className="m-0">
-                  内置网盘资源搜索源，开箱即用。docker compose 部署会自动指向自带容器；想换成自建实例或公共域名时在此手填覆盖。留空则回退到环境变量 / 公共默认实例。
-                </p>
-              )}
-              <p className="m-0">
-                <a href="https://github.com/fish2018/pansou" target="_blank" rel="noopener noreferrer">
-                  了解更多 <ExternalLink size={12} aria-hidden />
-                </a>
-              </p>
-            </>
+            <p className="m-0">
+              留空并保存会清除设置页覆盖值。如果部署时设置了 PANSOU_BASE_URL，则使用该地址；否则不启用 PanSou。
+            </p>
           }
         >
-          <PanSouConfigForm baseURL={pansouBaseURL} />
+          <PanSouConfigForm baseURL={isRetiredPanSouBaseUrl(pansouBaseURL) ? "" : pansouBaseURL} />
         </ServiceBlock>
         <ServiceBlock
           name="海搜 (haisou)"
           collapsible
           defaultOpen={haisouApiKeySet}
           pills={haisouPills({ apiKeySet: haisouApiKeySet || haisouFromEnv, fromEnv: haisouFromEnv })}
-          summary="补充源：自有索引（夸克 2.48 亿文件，光鸭/天翼也有量）。走站方官方 API，每天前 100 次免费。"
+          summary="可选的第三方搜索服务，使用你自己的 API Key 接入。"
           details={
             <>
               <p className="m-0">
-                海搜是独立索引的网盘搜索库，与默认搜索源数据不重合。此接入走官方开放接口，只需填写 API Key，不需要登录账号或粘贴 cookie。
+                此接入使用服务方的开放接口，只需填写 API Key，不需要登录账号或粘贴 cookie。
               </p>
               <p className="m-0">
                 <b>每天前 100 次免费</b>，之后阶梯计费（约 $0.0001/次）。按常规用量（每天巡检一两个时间点）够用；如果巡检时间点很密或同时追很多部，可能会碰到额度上限。额度用完后该源会返回「没结果」而不是报错，适合作为主力源的补充。
@@ -668,14 +642,14 @@ async function SubtitleSourceSection() {
           <Subtitles size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
           <span>字幕来源</span>
         </h2>
-        <p className="m2-card-note">外挂中文字幕自动补全（开箱即用免 Key 中文源 + 多源并行检索，本地持久化卷六盘通用）</p>
+        <p className="m2-card-note">可选的外挂字幕服务。启用或配置后才会查询，字幕保存到本地。</p>
       </div>
       <div>
         <ServiceBlock
-          name="迅雷公开中文字幕（默认）"
+          name="迅雷中文字幕（可选）"
           collapsible={false}
           pills={xunleiSubtitlePills({ enabled: xunleiEnabled })}
-          summary="免 API Key、免注册、零验证码，开箱即可自动匹配中文简体/双语 .srt / .ass 外挂字幕。"
+          summary="启用后可匹配中文简体或双语 .srt / .ass 字幕，无需 API Key。"
           details={
             <p className="m-0">
               调用迅雷公开字幕索引按片名与剧集号匹配字幕文件，直接下载保存到本地持久化卷并自动转码，网页播放器、桌面端与直连播放器开箱即可加载。若同时配置了伪射手或 SubDL，会多源并行合并候选。

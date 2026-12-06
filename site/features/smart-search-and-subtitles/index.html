@@ -101,10 +101,10 @@
     <h2>一、一句话给 Agent 留言换源（全盘永久拉黑坏链）</h2>
     <p>在日常观影中，如果你发现某部电影是枪版假片，或者某部剧的第 13、24 集画面发蓝、音轨错位，你不需要去网盘里手动翻删再重搜：</p>
     <ol>
-      <li>直接在巡影的<strong>作品详情页留言板</strong>点选对应集数（或直接打字说「第 13 集画质发蓝，换一个版本」「这是无中字生肉，换带简中字幕的」），可选择「现在处理」或等下次日常巡检。</li>
+      <li>直接在巡影的<strong>作品详情页留言板</strong>点选对应集数（或直接打字说「第 13 集画质发蓝，换一个版本」「这是无中字生肉，换带简中字幕的」），配置自己的资源连接器后，可选择「现在处理」或等下次自动追踪。</li>
       <li>Agent 启动换源任务后，先读取目标目录里的现有文件，调用 <code>rejectCurrentSource</code> 将坏文件的<strong>名称、体积以及当初转存它的原始分享链/磁力指纹（<code>resourceLinkKey</code>）</strong>写入全账号拒绝表（<code>rejected_resources</code>）。</li>
       <li>随后 Agent 在排除坏链的候选池里挑选新资源转存，并在找到新版本前<strong>保护旧文件不被误删</strong>（避免没找到新源却把旧文件删空）。</li>
-      <li>被拒绝的坏源在所有已连接网盘上<strong>永久拉黑</strong> —— 即便别的频道把同一条分享链换了个标题重发，未来任何巡检或换源也绝不会再次转存它。</li>
+      <li>被拒绝的坏源在所有已连接网盘上<strong>永久拉黑</strong> —— 即便你已配置的连接器用其他标题返回同一个链接，也不会再次选用它。</li>
     </ol>
 
     <h2>二、外挂中文字幕自动补全与批量改名对位（assrt.net）</h2>
@@ -151,7 +151,7 @@
         <h3>指南、教程与对比</h3>
         <ul>
           <li><a href="/guides/">教程与指南中心</a></li>
-          <li><a href="/guides/which-cloud-drive/">六大网盘实测资源量对比</a></li>
+          <li><a href="/guides/which-cloud-drive/">六大网盘功能对比</a></li>
           <li><a href="/guides/docker-nas-deploy/">NAS / 软路由 Docker 部署教程</a></li>
           <li><a href="/guides/cloud-drive-setup/">六大网盘扫码连接与搜索源配置</a></li>
           <li><a href="/compare/mediary-scout-vs-moviepilot-sonarr/">对比 MoviePilot / Sonarr / CloudDrive2</a></li>

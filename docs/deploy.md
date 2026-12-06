@@ -15,9 +15,9 @@ Mediary Scout 有两种部署方式:
 
 ---
 
-> **English summary.** Self-host with one command — `docker compose up -d` brings up web (Next.js + in-process worker) + Postgres + a bundled PanSou. Open `http://<host>:3000`, go to Settings, scan-login your drive (115 / Quark / UC / 123 / Tianyi / GuangYaPan by QR; Quark/UC also support cookie paste and GuangYaPan also supports token paste), add an OpenAI-compatible LLM endpoint, and you're running. To reach it from your phone / TV / on the go, use **Tailscale** (private mesh — safest). **Never expose `:3000` raw to the internet.** Full walkthrough below (Chinese).
+> **English summary.** `docker compose up -d` starts the web app, Postgres, and the update helper. Open `http://<host>:3000` and connect a personal drive in Settings. For optional automated tracking, configure your own resource connector. Use a private mesh such as **Tailscale** for remote access; don't expose `:3000` directly to the internet.
 
-一行命令起整套:**web(Next + 进程内 worker)+ Postgres + 自带 PanSou**。本指南覆盖:选宿主 → compose 起服务 → 从自己的设备访问 → 安全/升级。
+一行命令启动 Web、Postgres 和更新助手。本指南覆盖部署、网盘连接、私有远程访问、升级和备份。
 
 ## 目录
 - [让 AI agent 帮你部署](#让-ai-agent-帮你部署)
@@ -26,7 +26,7 @@ Mediary Scout 有两种部署方式:
 - [光鸭云盘(GuangYaPan)连接](#光鸭云盘guangyapan连接)
 - [天翼云盘连接](#天翼云盘连接)
 - [123网盘连接](#123网盘连接)
-- [想跑真实获取还需要](#想跑真实获取还需要)
+- [可选自动追踪](#可选自动追踪)
 - [可选增强](#可选增强)
 - [从你的设备访问](#从你的设备访问)
 - [安全](#安全)
@@ -40,7 +40,7 @@ Mediary Scout 有两种部署方式:
 想让 AI agent(Claude Code、Codex、opencode 等)带你部署,把下面这段提示词丢给它,它会先问清楚再替你执行:
 
 ````markdown
-你要部署 Mediary Scout(巡影),一个自部署的媒体获取 agent。按仓库 docs/deploy.md 来。按下面顺序问用户,然后执行。
+你要部署 Mediary Scout(巡影),一个自部署的私人网盘影院。按仓库 docs/deploy.md 来。按下面顺序问用户,然后执行。
 
 ## 必问(没答案别开始)
 1. **部署到哪台机器?** NAS / 软路由 / 闲置 PC / VPS,以及我怎么操作它——SSH 进去,还是在它本机终端跑命令?
@@ -49,13 +49,13 @@ Mediary Scout 有两种部署方式:
 2. **只在局域网用,还是出门也要用?**
    - 只在局域网(默认——同一 WiFi 下的设备打开 `http://<主机IP>:3000`)
    - Tailscale(私有 mesh——家用推荐,无需公网 IP、自动加密)
-3. **现在就配真实获取,还是先起来看看?** 真实获取需要一块支持的网盘(夸克 / UC / 115 / 光鸭 / 123 / 天翼)+ 一个 OpenAI 兼容的 AI 模型接口。先不配也能起来看界面,之后在设置页配。
+3. **要连接哪块网盘？** 可选夸克、UC、115、光鸭、123 或天翼。要使用自动追踪，再配置用户自己的资源连接器。
 
 ## 可选——一句话问,都不需要就跳过
 4. 这些可选项有想现在配的吗?都不需要就回「跳过」:
    - 通知推送(Bark / Server酱 / 企业微信 / webhook)
    - 自己的 TMDB key(不配默认走作者代理,开箱即用)
-   - Prowlarr 磁力聚合(115 / 光鸭 / 123 可用)
+   - 用户自己的资源连接器和字幕服务
    - 国内构建加速(registry mirror + npm 镜像)
 
 ## 然后执行
@@ -128,7 +128,7 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 打开 `http://<你的主机>:3000`:
 1. **设置 → 网盘**:在品牌瓦片里选一个开始连接——115 / 夸克 / UC / 天翼 / 123 / 光鸭均支持扫码登录，夸克与 UC 也可粘贴 cookie，光鸭也可粘贴 token（见各品牌连接小节）；凭证入库后自动用于转存。六大品牌可各绑一块盘，互为独立工作区。
-2. 就这样。**TMDB 元数据经作者 CF Worker 开箱即用**(想用自己额度可在设置填 TMDB key);**PanSou 网盘搜索源已自带**。
+2. 导入已有媒体，使用 TMDB 元数据整理片库。默认不启用资源搜索；已有媒体的管理与播放不受影响。
 
 ### 组成 / 端口
 
@@ -136,22 +136,17 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 |---|---|---|
 | `web` | 本仓库 `Dockerfile` | Next.js + 进程内 worker(`instrumentation.ts` 自启),`:3000` |
 | `postgres` | `postgres:16-alpine` | 持久卷 `pgdata`;表首次查询自建,无需迁移 |
-| `pansou` | `ghcr.io/fish2018/pansou-web` | 网盘搜索源,compose 内经服务名 `http://pansou` 调用 |
+| `updater` | `updater/Dockerfile` | 网页更新助手 |
 
 ### 覆盖配置
 
-`docker-compose.yml` 的 `environment:` 已设好库连接、PanSou 地址、adapters。要覆盖额外项(TMDB / 115 cookie / LLM / Prowlarr / CID),在仓库根放 `.env`(参照 `.env.example`)——compose 会自动加载(缺失也无妨)。
+`docker-compose.yml` 已设好数据库连接和运行适配器。额外配置放在仓库根目录的 `.env`，参照 `.env.example`；可以不创建此文件。
 
 ## 光鸭云盘(GuangYaPan)连接
 
 光鸭云盘(迅雷旗下,2026 年上线)和 115、123 一样走两条路:
 
-- **光鸭分享链**(`guangyapan.com/s/…`):PanSou 搜到的光鸭分享,服务端直接转存进你的盘,文件夹整个转,几秒就完成。
-- **磁力 / ed2k / BT**:PanSou(magnet 类型)和可选 Prowlarr 找到的磁力,经光鸭的离线下载拉进盘里。
-
-> ⚠️ PanSou 上的光鸭分享有不少打得开却列不出文件(可能是分享者设了限制,或内容在审核),这种会明确报 `GUANGYA_SHARE_EMPTY`,agent 会换下一个候选。别的网盘(115 / 夸克 / UC / 123 / 天翼)的分享链落不到光鸭,会报 `GUANGYA_UNSUPPORTED_LINK`。想要磁力覆盖更全,可以再配 **Prowlarr**。
->
-> 和所有获取一样,光鸭也需要先配好 **AI 模型(LLM)**,见下文「[想跑真实获取还需要](#想跑真实获取还需要)」。
+- 支持转存有权访问的光鸭分享和网盘自身的离线导入能力。其他网盘的分享链接不能直接转存到光鸭。
 
 光鸭现已支持在设置页直接扫码登录，也可以手动粘贴 **`access_token` + `refresh_token`**（不是 cookie）。`access_token` 约 2 小时过期，`refresh_token` 会在过期时自动续期，续期后的新 token 自动写回该盘，无需你手动重粘。
 
@@ -195,7 +190,6 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 - **连接**:设置 → 网盘 → 选「天翼云盘」→ 用天翼云盘 App 扫码。扫码不便时点开「手动粘 SSON cookie」:浏览器登录 [cloud.189.cn](https://cloud.189.cn) 后,从开发者工具 → Application → Cookies 里复制 `SSON` 的值粘入。
 - 会话由系统自动续期;显示「掉线」时重新扫码绑定同一账号即可恢复,追踪数据不丢。
-- 资源量提示:PanSou 上天翼分享目前偏少(电影尤其弱,剧/动漫可用),见[各盘资源量对比](drive-brand-evaluations.md#已支持五盘的资源量2026-07-抽样)。
 
 ## 123网盘连接
 
@@ -203,12 +197,10 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 - **连接**:设置 → 网盘 → 选「123网盘」→ 用 123网盘 App 扫码(登录约 **90 天**有效)。扫码不便时点开「手动粘 token」:浏览器登录 [123pan.com](https://www.123pan.com) 网页版后,开发者工具 → Application → Local Storage 里找 `eyJ…` 开头的登录 token 整段粘入。
 - token 到期后显示「掉线」,重新扫码即恢复。
-- 磁力候选来自 PanSou 和 Prowlarr(配了的话);免费账号的离线下载额度很少,主要还是靠分享链。
 
-## 想跑真实获取还需要
+## 可选自动追踪
 
-- **AI 模型**(设置 → AI 模型):填一个 OpenAI 兼容的 `baseURL / apiKey / modelId`——agent 靠它决策。不填则获取流程无法规划。
-- **网盘**(设置 → 网盘):扫码或粘凭证绑定。绑定时会在盘里自动建好 `Mediary Scout/{Movies,TV,Anime}` 三个落盘目录,不用手填目录 ID。
+在「设置 → AI 与服务 → 资源提供商」填写自己的搜索服务地址或凭证。没有配置时不会发起资源搜索。你也可以通过 `.env` 为既有的自建 PanSou 实例设置 `PANSOU_BASE_URL`。设置页填写的地址优先；旧默认地址不会再连接。升级前若已启动过旧版 Compose 的搜索容器，不再使用时可运行 `docker compose --profile pansou stop pansou` 停止它，不会删除卷或数据库记录。
 
 ## 可选增强
 
@@ -216,8 +208,7 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 - **出站代理**(`.env` 设 `HTTP_PROXY` / `HTTPS_PROXY`):墙内想用**自己的 TMDB token / 额度**时用得到。TMDB 的 API 主机(`api.themoviedb.org`)在国内常被单独墙(官网能开 ≠ API 能通),直连不到你的 token 就用不上。给容器配一个能穿透的代理即可让全部出站请求(TMDB / PanSou / Prowlarr)走它:在仓库根 `.env` 里写 `HTTP_PROXY=http://172.17.0.1:7890` 和 `HTTPS_PROXY=http://172.17.0.1:7890`(`172.17.0.1` 是 Docker 默认网关,指向宿主机;端口换成你宿主上代理软件的实际端口,如 Clash 的 7890),再 `docker compose up -d`。`NO_PROXY` 可排除内网地址。**不设代理时行为不变**——TMDB token 留空走作者内置代理依旧开箱即用,这条只为「墙内 + 想用自己 token」准备。
   - **内置代理也连不上时同样用此法**(#83 实例,现已缓解):内置 TMDB 代理曾托管在 `*.workers.dev` 域名下,该域名在部分国内网络/运营商下会被整域阻断——症状是搜索报 `All N TMDB access(es) failed: TimeoutError`(N 为通道数,未配 token 时为 1)。**现默认代理已换自定义域名 `tmdb-proxy.mediaryscout.app`,绝大多数国内网络可直连**;若你的网络连它也阻断,再按上面配 `HTTP_PROXY` / `HTTPS_PROXY` 让容器出站走代理。
   - **WSL2 部署注意**(#83 踩坑实录):容器内的 `127.0.0.1` 指容器自身,填 Windows 宿主上的代理要用 WSL2 虚拟网卡的宿主 IP;且 Windows 防火墙常拦截来自 WSL2 虚拟网卡的入站连接(即使代理软件开了「允许局域网连接」),需要放行防火墙或在 WSL2 内起一层转发(监听 0.0.0.0 转发到 127.0.0.1:代理端口),容器再指向 WSL2 自身 IP。
-- **Prowlarr**(设置 → 资源提供商):接入索引器聚合,磁力与 PanSou 结果合并,走 115 / 光鸭 / 123 的离线下载落盘(夸克、UC 和天翼没有可用的磁力接口)。
-- **换 PanSou 实例**(设置 → 资源提供商):默认用 compose 自带的;想指向别的实例/公共域名在此手填。
+- **AI 模型与字幕**：可配置 OpenAI 兼容模型接口；字幕服务也可按需单独启用。
 
 ## 从你的设备访问
 
@@ -243,7 +234,7 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 ## 安全
 
-- 本项目只走**自部署**，作者不托管（见 [distribution-and-legal-positioning.md](distribution-and-legal-positioning.md)）。
+- 本项目是自部署软件，不托管影视内容。请只连接你有权访问的网盘及服务。
 - 当前为单用户单实例设计：局域网内始终免密；「设置 → 更新与安全 → 访问密码」仅在经 Cloudflare 代理头（`cf-ray` / `cdn-loop` / `cf-connecting-ip`）进入的外网链路上生效。
 - **别在公网裸暴露 `:3000`**。远程访问优先走上方的 **Tailscale（私有组网）**；若自行接入非 Cloudflare 反代域名，必须在反代层配置前置鉴权（如 Basic Auth / Authelia / Authentik），不可仅依赖内置访问密码。
 
@@ -259,7 +250,7 @@ unset PW
 
 ## 国内构建加速(Docker Hub 常年不稳定)
 
-Docker Hub 和 ghcr 在国内常年不稳定,首次 `docker compose up` 构建 / 拉取会卡住。下面的镜像加速**只解决 Docker Hub**(占绝大多数镜像);来自 ghcr 的 `pansou` 是例外,见本节末尾。典型报错(任一即是此问题):
+Docker Hub 在国内可能不稳定，导致首次 `docker compose up` 构建或拉取失败。以下镜像加速仅适用于 Docker Hub。典型报错：
 
 ```
 failed to fetch oauth token: Post "https://auth.docker.io/token": ... i/o timeout
@@ -289,10 +280,6 @@ docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com
 ```
 
 > 镜像地址会失效/限速,`docker.1ms.run` 只是示例;搜「Docker 镜像加速 可用」找当前能用的即可。配好后,所有 **Docker Hub** 镜像(`postgres`、构建 web 用的 `node`、`cloudflared`)都会走镜像 —— 本仓库 Dockerfile 已**特意不写 `# syntax=` 指令**,避免它绕过镜像、第一步就卡死(见 #46)。
-
-**⚠️ 注意 `pansou` 例外**:它来自 **ghcr.io**(`ghcr.io/fish2018/pansou-web`),而 Docker 的 `registry-mirrors` **只对 Docker Hub 生效、管不到 ghcr**。若 ghcr 也连不上,二选一:
-- 在 `.env` 设 `PANSOU_IMAGE=` 指向一个 ghcr 镜像/代理(如 `ghcr.nju.edu.cn/fish2018/pansou-web:latest`,镜像可用性自行确认),再 `docker compose up -d`;
-- 或者不用自带 pansou —— 把 `PANSOU_BASE_URL` 指到一个外部 PanSou 实例,然后 `docker compose up -d web`(不起 pansou 容器)。
 
 作者实测在带镜像加速的软路由(iStoreOS)上一把过。
 

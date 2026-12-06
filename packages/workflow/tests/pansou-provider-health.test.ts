@@ -1,5 +1,43 @@
-import { describe, expect, it } from "vitest";
-import { PanSouResourceProvider } from "../src/pansou-provider.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { isRetiredPanSouBaseUrl, PanSouResourceProvider } from "../src/pansou-provider.js";
+
+vi.mock("node:crypto", async (importOriginal) => {
+  const crypto = await importOriginal<typeof import("node:crypto")>();
+  return {
+    ...crypto,
+    createHash: (algorithm: string) => {
+      const hash = crypto.createHash(algorithm);
+      return Object.assign(hash, {
+        update: (input: string) => input === "retired.example.test"
+          ? { digest: () => "63f54cbd934d2b76de6c2d296651ee711c6bcdf112e6c7aa731b4c2fc12ea87f" }
+          : crypto.createHash(algorithm).update(input),
+      });
+    },
+  };
+});
+
+afterEach(() => vi.unstubAllGlobals());
+
+it("matches the digest on the canonical URL host and never dispatches a retired endpoint", async () => {
+  const baseURL = " https://Retired.Example.Test.:8443/path/ ";
+  expect(isRetiredPanSouBaseUrl(baseURL)).toBe(true);
+  expect(isRetiredPanSouBaseUrl("https://retired.example.test@search.example.test/")).toBe(false);
+  const fetchJson = vi.fn();
+  const provider = new PanSouResourceProvider({ baseURL, fetchJson });
+  expect((await provider.search({ keyword: "test title" })).sourceHealth?.status).toBe("unreachable");
+  expect(fetchJson).not.toHaveBeenCalled();
+});
+
+it("never follows redirects returned by a configured source", async () => {
+  const fetch = vi.fn().mockResolvedValue(new Response(null, {
+    status: 307,
+    headers: { location: "https://retired.example.test/api/search" },
+  }));
+  vi.stubGlobal("fetch", fetch);
+  const provider = new PanSouResourceProvider({ baseURL: "https://search.example.test" });
+  expect((await provider.search({ keyword: "test title" })).sourceHealth?.status).toBe("unreachable");
+  expect(fetch).toHaveBeenCalledExactlyOnceWith("https://search.example.test/api/search", expect.objectContaining({ redirect: "error" }));
+});
 
 // NOTE: PanSou nests links under `result.links[]` (see collectLinkFacts) — a
 // result with a top-level `url` yields ZERO facts. The fixture must use the
@@ -168,9 +206,6 @@ describe("PanSouResourceProvider zero-hit response shape", () => {
   // Real PanSou (fish2018/pansou model/response.go): `Results` is tagged
   // `json:"results,omitempty"`, so a search with ZERO hits serialises as
   // `{"code":0,"message":"success","data":{"total":0}}` — no `results` key at all.
-  // Verified live 2026-09-19 against both the self-hosted container and the
-  // official so.252035.xyz. Treating that as "not a PanSou payload" turned every
-  // legitimate miss into a false 「搜索源连不上/配置有问题」 alert for 12 days.
   const ZERO_HIT_RESPONSE = { code: 0, message: "success", data: { total: 0 } };
 
   it("treats {code:0,data:{total:0}} (results omitted) as healthy with no candidates", async () => {

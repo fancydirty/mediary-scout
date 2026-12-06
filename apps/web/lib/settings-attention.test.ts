@@ -61,8 +61,6 @@ describe("buildSettingsAttentionItems", () => {
     expect(items[0]?.href).toBe("/settings?tab=services");
   });
 
-  /** 事故复盘:自建源挂了 6 天,产品从头到尾只说「暂未找到可用资源」。
-   *  Task 5 让检索退到官方源续命,但那恰恰让故障更隐蔽 —— 必须在设置页说出来。 */
   it("warns when the custom search source is unreachable", () => {
     const items = buildSettingsAttentionItems({
       demo: false,
@@ -76,8 +74,7 @@ describe("buildSettingsAttentionItems", () => {
     expect(items.map((i) => i.kind)).toEqual(["search_source_unreachable"]);
     expect(items[0]?.severity).toBe("warning");
     expect(items[0]?.href).toBe("/settings?tab=services");
-    // 正文必须交代「还在靠官方源撑着」,否则用户无从判断这条有多急。
-    expect(items[0]?.body).toContain("官方");
+    expect(items[0]?.body).toContain("本次无法使用这个搜索源");
   });
 
   it("stays quiet when the custom search source is reachable", () => {

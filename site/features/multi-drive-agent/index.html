@@ -96,7 +96,7 @@
     <h1>多网盘统一协作获取与六盘实时余量保护机制</h1>
     <p class="meta">2026-10-29 · 适用版本：巡影 v2026.10.29 及以上</p>
 
-    <p>玩网盘追剧的用户手里往往不止一块网盘：有人平时用 <strong>115 网盘</strong> 或 <strong>光鸭云盘</strong> 秒传磁力蓝光原盘，有人用 <strong>123网盘</strong> 或 <strong>UC网盘</strong> 转存国产新剧分享链，还有人的 <strong>夸克网盘</strong> 曾经开过 6TB 会员、存了 1.3TB 剧集后会员到期退回 10GB 总额度（处于 <code>-1.34 TB</code> 超额冻结状态）。</p>
+    <p>你可以在同一个片库管理多个网盘中的个人媒体。巡影展示文件所在的网盘和剩余空间，避免向超额的网盘写入。</p>
 
     <p>如果工具把每块网盘割裂成孤立的工作区，你点一部剧之前还得先猜「这部剧在哪个网盘有资源？那块盘还有没有空间？」。<strong>巡影（Mediary Scout）</strong>通过统一多网盘协调器（<code>MultiDriveStorageV2</code>），让一个 AI Agent 同时统筹你已连接的全部网盘。</p>
 
@@ -123,7 +123,7 @@
     </div>
 
     <h2>二、多盘智能分配的 7 条铁律</h2>
-    <p>当 PanSou、海搜和 Prowlarr 把所有已连接网盘的候选资源汇总成一份多品牌快照（每条候选标注 <code>· 115</code>、<code>· 夸克</code>、<code>· UC</code>、<code>· 123</code>、<code>· 光鸭</code>、<code>· 磁力</code>，并按每品牌轮转保底配额防止单一高产网盘挤掉其他网盘候选）交给 Agent 后，Agent 严格执行以下 7 条分配铁律：</p>
+    <p>启用自动追踪后，你配置的资源连接器会把候选汇总成一份多品牌快照（每条候选标注 <code>· 115</code>、<code>· 夸克</code>、<code>· UC</code>、<code>· 123</code>、<code>· 光鸭</code>、<code>· 磁力</code>，并按每品牌轮转保底配额防止单一高产网盘挤掉其他网盘候选）交给 Agent 后，Agent 严格执行以下 7 条分配铁律：</p>
 
     <ol>
       <li><strong>剩余空间 &lt;= 0 的网盘严禁落盘</strong>：余量数据的唯一作用就是排除装不下的盘。已超额网盘上的候选哪怕画质再高，也一律跳过。</li>
@@ -143,7 +143,7 @@
     </ul>
 
     <div class="next">
-      <p>相关阅读：<a href="/guides/which-cloud-drive/">六大网盘实测资源量对比</a> · <a href="/features/smart-search-and-subtitles/">AI 语义选片、留言换源与外挂字幕补全</a> · <a href="/guides/cloud-drive-setup/">六大网盘扫码连接教程</a></p>
+      <p>相关阅读：<a href="/guides/which-cloud-drive/">六大网盘功能对比</a> · <a href="/features/smart-search-and-subtitles/">AI 语义选片、留言换源与外挂字幕补全</a> · <a href="/guides/cloud-drive-setup/">六大网盘扫码连接教程</a></p>
     </div>
   </main>
 
@@ -163,7 +163,7 @@
         <h3>指南、教程与对比</h3>
         <ul>
           <li><a href="/guides/">教程与指南中心</a></li>
-          <li><a href="/guides/which-cloud-drive/">六大网盘实测资源量对比</a></li>
+          <li><a href="/guides/which-cloud-drive/">六大网盘功能对比</a></li>
           <li><a href="/guides/docker-nas-deploy/">NAS / 软路由 Docker 部署教程</a></li>
           <li><a href="/guides/cloud-drive-setup/">六大网盘扫码连接与搜索源配置</a></li>
           <li><a href="/compare/mediary-scout-vs-moviepilot-sonarr/">对比 MoviePilot / Sonarr / CloudDrive2</a></li>

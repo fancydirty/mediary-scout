@@ -43,7 +43,7 @@ export function PanSouConfigForm({ baseURL: initialBaseURL }: { baseURL: string 
             className="m2-input flex-1"
             value={baseURL}
             onChange={(event) => setBaseURL(event.target.value)}
-            placeholder="形如 http://host:port，留空用默认实例"
+            placeholder="例如 https://search.example.test"
             aria-label="网盘搜索服务地址"
           />
           <Button type="button" variant="primary" size="sm" className="shrink-0 self-start sm:self-auto" onClick={handleSave} disabled={isPending}>

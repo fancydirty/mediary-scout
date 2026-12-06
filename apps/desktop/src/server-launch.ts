@@ -15,9 +15,9 @@ export function pickFreePort(): Promise<number> {
 export function buildServerEnv(input: { port: number; sqlitePath: string; baseEnv: NodeJS.ProcessEnv }): NodeJS.ProcessEnv {
   return {
     // Real-product adapter DEFAULTS (mirror the container's docker-compose env) so a
-    // fresh desktop performs real acquisitions instead of running the fake executor +
-    // demo search. Placed BEFORE the baseEnv spread so a developer can override them
-    // (e.g. MEDIA_TRACK_STORAGE_ADAPTER=fake) from the launching shell.
+    // fresh desktop is ready for real integrations rather than fake data. Resource
+    // searches still require an explicit source. The launching shell can override these
+    // defaults via baseEnv (e.g. MEDIA_TRACK_STORAGE_ADAPTER=fake).
     // storage=115 is "live storage mode"; the actual brand (115/quark/guangya) is
     // resolved per-drive from the DB. agent=vercel-ai is required whenever storage=115
     // or workflow=pansou (validateRuntimeConfig); the LLM model is built lazily from
@@ -34,8 +34,7 @@ export function buildServerEnv(input: { port: number; sqlitePath: string; baseEn
     PORT: String(input.port),
     MEDIA_TRACK_SQLITE_PATH: input.sqlitePath,
     MEDIA_TRACK_DATA_DIR: path.dirname(input.sqlitePath),
-    // Desktop shell identity — the settings UI reads this (resolveIsDesktop) to
-    // show honest PanSou copy: unlike compose, desktop bundles NO PanSou container.
+    // Desktop shell identity, including desktop-specific update handling.
     MEDIA_TRACK_DESKTOP: "1",
   };
 }

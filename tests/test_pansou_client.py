@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+from hashlib import sha256
 from unittest.mock import Mock, patch
 
 import requests
@@ -57,6 +58,16 @@ class PansouClientConfigTests(unittest.TestCase):
 
         self.assertIn("PANSOU_BASE_URL", str(ctx.exception))
 
+    def test_retired_environment_url_is_rejected_before_creating_a_session(self):
+        pansou_client = load_pansou_module(self)
+        digest = sha256(b"retired.example.test").hexdigest()
+        with patch.object(pansou_client, "_RETIRED_HOST_SHA256", digest), patch.dict(
+            os.environ, {"PANSOU_BASE_URL": " HTTPS://Retired.Example.Test.:8443/ "}
+        ), patch.object(pansou_client.requests, "Session") as session:
+            with self.assertRaisesRegex(ValueError, "has been retired"):
+                pansou_client.PansouClient()
+        session.assert_not_called()
+
 
 class PansouClientFailureModeTests(unittest.TestCase):
     def test_search_propagates_request_errors(self):
@@ -69,6 +80,7 @@ class PansouClientFailureModeTests(unittest.TestCase):
 
         with self.assertRaises(requests.exceptions.ConnectionError):
             client.search("太平年")
+        self.assertIs(client.session.post.call_args.kwargs["allow_redirects"], False)
 
 
 class PansouTransferBindingTests(unittest.TestCase):

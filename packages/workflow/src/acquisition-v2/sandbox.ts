@@ -95,6 +95,9 @@ function isSnapshotEvidenceUsable(snapshot: ResourceSnapshotV2): boolean {
  */
 function sourceHealthWarning(health: MergedSourceHealth | undefined): string | undefined {
   if (!health || health.status === "healthy") return undefined;
+  if (health.status === "unhealthy") {
+    return `${health.message}。本次未搜索，不能据此判定「没有资源」；请先在设置中配置搜索服务。`;
+  }
   const sources = health.unhealthySources.length > 0 ? health.unhealthySources.join("、") : "未知";
   switch (health.status) {
     case "degraded":
@@ -871,16 +874,14 @@ export class TaskSandbox {
 
     // Task 9: 源不健康 → 明确告诉 agent 证据不完整。没有这一步,源挂掉与「确实
     // 没有」在 agent 眼里同形(都是空候选),它只会 reportNoCoverage。
-    const healthWarning = sourceHealthWarning(snapshot.sourceHealth);
-    if (healthWarning) {
+    const health = snapshot.sourceHealth;
+    const healthWarning = sourceHealthWarning(health);
+    if (health && healthWarning) {
+      const detail = health.status === "unhealthy" ? health.message : health.unhealthySources.join("、") || "未知";
       this.auditEvents.push({
         type: "search_source_unhealthy",
-        message: `搜索「${effectiveKeyword}」时搜索源不健康(${snapshot.sourceHealth!.status}): ${snapshot.sourceHealth!.unhealthySources.join("、") || "未知"}`,
-        data: {
-          keyword: effectiveKeyword,
-          status: snapshot.sourceHealth!.status,
-          unhealthySources: snapshot.sourceHealth!.unhealthySources,
-        },
+        message: `搜索「${effectiveKeyword}」时搜索源不健康(${health.status}): ${detail}`,
+        data: { keyword: effectiveKeyword, ...health },
       });
     }
     const searchWarnings = healthWarning ? [...tabooWarnings, healthWarning] : [...tabooWarnings];
@@ -892,7 +893,7 @@ export class TaskSandbox {
     // 没叫过、也不在其 searchResources 返回里),那种「仍在你此前的返回里」是假的。
     if (cachedUntrusted) {
       const oldCount = cachedSnapshot.candidates.length;
-      const oldSources = cachedSnapshot.sourceHealth?.unhealthySources.join("、") ?? "";
+      const oldSources = cachedSnapshot.sourceHealth?.unhealthySources?.join("、") ?? "";
       searchWarnings.unshift(
         `上次搜索「${effectiveKeyword}」的缓存快照来自不健康的搜索源(${cachedSnapshot.sourceHealth?.status ?? "未知"}${oldSources ? `：${oldSources}` : ""}),不予采信;本次已重搜真实源,以下为新结果。` +
           (oldCount > 0 ? `若你此前已读过该快照,上次有 ${oldCount} 条候选可对照;未读过则请以本次结果为准。` : ""),

@@ -20,8 +20,8 @@ import {
 import {
   getAccountScopedSettings,
   getCurrentAccountId,
+  getPanSouBaseUrl,
   getWorkflowRepository,
-  PANSOU_BASE_URL_SETTING_KEY,
   PANSOU_HEALTH_SETTING_KEY,
   resolveAgentModelConfig,
   UNAUTHENTICATED_ACCOUNT_ID,
@@ -106,25 +106,13 @@ export async function loadSettingsAttentionSummary(options?: {
     resolveIsOwner(repository, accountId),
   ]);
 
-  // 自建搜索源:**只读 DB,绝不探活**。这个函数在徽章轮询路径上(每 8s 一次),
-  // 在这里打网络等于每 8s 捶一遍用户的 PanSou。健康态有两个写入方:保存时探活
-  // 与每次真实搜索后的运行时回写(recordPanSouHealth)。这里只读结论。
-  //
-  // custom 只认 DB 设置(不含 env PANSOU_BASE_URL):env 配的源从不经过保存探活,
-  // reachable 对它没有意义,拿一个从没被探过的源告警只会是假警报。
+  // Poll only recorded health for a configured source; never probe here. Old
+  // health rows alone cannot make an unset or retired address appear configured.
   const scopedSettings = getAccountScopedSettings(accountId);
   const [pansouBaseUrl, pansouHealth] = await Promise.all([
-    scopedSettings.getSetting(PANSOU_BASE_URL_SETTING_KEY),
+    getPanSouBaseUrl(scopedSettings),
     scopedSettings.getSetting(PANSOU_HEALTH_SETTING_KEY),
   ]);
-  // 判「是否配了自建源」要同时认 DB 与 env 注入:compose 用 PANSOU_BASE_URL 注入
-  // 自带容器,DB 是空的 —— 只看 DB 会把 env-only 场景误判成未配置,于是
-  // recordPanSouHealth 明明写了 unhealthy、徽章却永不亮(Copilot 评审)。
-  // 健康结论本身就是「有一个源在跑」的证据,作为兜底信号。
-  const customSearchSource = Boolean(pansouBaseUrl?.trim() || pansouHealth?.trim());
-  // 没有结论时按「可达」处理:这条提醒只在有确凿失败证据时才响。宁可漏报也不
-  // 能对着一个从没探过的源(老用户在本次改动之前保存的)天天报假警。
-  const searchSourceReachable = (pansouHealth?.trim() ?? "") !== "" ? pansouHealth!.trim() === "ok" : true;
   // update_available 只对站主存在（见 buildSettingsAttentionItems 的 isOwner
   // 门控），所以非站主不该付这份代价。徽章每 8s 轮询：传 updaterStatus:false 跳过
   // 更新助手往返，只问发布视图有没有更新的发行版。桌面也算——loadUpdateView 在桌面
@@ -145,7 +133,7 @@ export async function loadSettingsAttentionSummary(options?: {
     })),
     brandLabel,
     llmConfigured: llmConfigError(llm) === null,
-    searchSource: { custom: customSearchSource, reachable: searchSourceReachable },
+    searchSource: { custom: Boolean(pansouBaseUrl), reachable: pansouHealth?.trim() !== "unhealthy" },
     availableUpdate,
     ...(workspace.activeStorageId ? { activeStorageId: workspace.activeStorageId } : {}),
   });

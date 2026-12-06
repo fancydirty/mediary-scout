@@ -1,4 +1,5 @@
 import {
+  isRetiredPanSouBaseUrl,
   normalizeSelectionPreference,
   SELECTION_PREFERENCE_MAX_LENGTH,
 } from "@media-track/workflow";
@@ -91,7 +92,7 @@ export async function readAgentConfig(accountId: string): Promise<AgentConfigVie
     selectionPreference,
     preferredLanguage: language,
     dailySweepTime: sweepTime,
-    pansouBaseUrl: pansou,
+    pansouBaseUrl: pansou && !isRetiredPanSouBaseUrl(pansou) ? pansou : null,
     prowlarr: prowlarr.baseURL
       ? { baseURL: prowlarr.baseURL, apiKey: maskSecret(prowlarr.apiKey) }
       : null,

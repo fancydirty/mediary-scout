@@ -18,17 +18,16 @@ describe("buildServerEnv", () => {
     // 巡检零点 bug 的源头特例已退役：per-slot 认领语义下桌面无需任何调度 flag。
     expect(env.MEDIA_TRACK_PATROL_IGNORE_TIME_GATE).toBeUndefined();
     expect(env.ELECTRON_RUN_AS_NODE).toBe("1");
-    expect(env.MEDIA_TRACK_DESKTOP).toBe("1"); // desktop shell identity → honest PanSou copy
+    expect(env.MEDIA_TRACK_DESKTOP).toBe("1");
     expect(env.EXISTING).toBe("keep"); // preserves the base env
   });
 
   it("defaults to the real-product adapters so the desktop is functional (not fake/demo)", () => {
-    // Without these, the spawned server uses the fake storage executor + demo search
-    // (adapter defaults to "fake"). Match the container's docker-compose adapters so a
-    // fresh desktop performs real 115/quark/guangya acquisitions once a drive is added.
+    // Use live adapters without silently configuring a resource source.
     const env = buildServerEnv({ port: 1, sqlitePath: "/x.db", baseEnv: {} });
     expect(env.MEDIA_TRACK_SEARCH_PROVIDER).toBe("tmdb");
     expect(env.MEDIA_TRACK_WORKFLOW_ADAPTER).toBe("pansou");
+    expect(env.PANSOU_BASE_URL).toBeUndefined();
     expect(env.MEDIA_TRACK_STORAGE_ADAPTER).toBe("115");
     expect(env.MEDIA_TRACK_AGENT_ADAPTER).toBe("vercel-ai"); // required when storage=115 (validateRuntimeConfig)
   });

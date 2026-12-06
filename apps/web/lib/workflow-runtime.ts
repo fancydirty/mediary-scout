@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { LanguageModel } from "ai";
 import { isAgentMemoryEnabled } from "./agent-memory-server";
 import { createPinnedEndpointFetch, sameLlmOrigin } from "./llm-endpoint-guard";
@@ -126,6 +126,7 @@ import {
   type MediaType,
   type NotificationEvent,
   type NotifyFetch,
+  isRetiredPanSouBaseUrl,
   type ResourceProvider,
   type ResourceType,
   type SeasonMetadataSync,
@@ -139,11 +140,7 @@ import {
   type WorkflowRepository,
 } from "@media-track/workflow";
 import { isKiloPresetGateway, normalizeKiloModelId } from "@media-track/workflow/model-gate-shared";
-import {
-  buildPanSouProviderChain,
-  resolveUserPanSouBaseUrl,
-  DEFAULT_PANSOU_BASE_URL as PUBLIC_PANSOU_BASE_URL,
-} from "./pansou-chain";
+import { buildPanSouProviderChain, resolveUserPanSouBaseUrl } from "./pansou-chain";
 import { findDemoCandidateById, findDemoCandidateByTmdbId } from "./demo-candidates";
 import { seedDemoWorkflowRepository } from "./demo-workflow";
 import { isDemoMode } from "./demo-mode";
@@ -1923,16 +1920,15 @@ export async function getSubdlApiKey(
   return value ? value : undefined;
 }
 
-/** Zero-API-key Xunlei Chinese subtitle oracle — enabled by default unless explicitly set to "false". */
+/** The third-party subtitle source is opt-in; an absent setting sends no requests. */
 export async function getXunleiSubtitlesEnabled(
   repository: { getSetting(key: string): Promise<string | null> },
 ): Promise<boolean> {
   const raw = (await repository.getSetting(XUNLEI_SUBTITLES_ENABLED_SETTING_KEY))?.trim().toLowerCase();
-  if (raw === "false" || raw === "0" || raw === "off") return false;
-  return true;
+  return raw === "true" || raw === "1" || raw === "on";
 }
 
-/** Combined account-scoped subtitle configuration (Xunlei zero-key default + optional assrt.net & SubDL). */
+/** Combined account-scoped configuration for optional subtitle sources. */
 export async function getAccountSubtitleConfig(
   repository: { getSetting(key: string): Promise<string | null> },
 ): Promise<{ assrtToken?: string; subdlApiKey?: string; xunleiEnabled: boolean }> {
@@ -2013,10 +2009,7 @@ export async function getTmdbAccesses(
   return accesses;
 }
 
-/** True when the app runs inside the Electron desktop shell (server-launch sets
- *  MEDIA_TRACK_DESKTOP=1). Unlike the docker/compose stack, the desktop shell
- *  does NOT bundle a PanSou container — so the settings copy points the user at
- *  the self-host tutorial instead of claiming "内置、开箱即用". */
+/** True when the app runs inside the Electron desktop shell (MEDIA_TRACK_DESKTOP=1). */
 export function resolveIsDesktop(env: Record<string, string | undefined> = process.env): boolean {
   return env.MEDIA_TRACK_DESKTOP === "1";
 }
@@ -2030,27 +2023,16 @@ export const PANSOU_BASE_URL_SETTING_KEY = "pansou_base_url";
  *  所以它只读这里。 */
 export const PANSOU_HEALTH_SETTING_KEY = "pansou_last_probe";
 
-/** Default public PanSou instance (author-hosted), used when neither the DB
- *  setting nor env overrides it. The compose stack injects PANSOU_BASE_URL to
- *  point at the bundled `pansou` service instead.
- *  从 ./pansou-chain 再导出:装配链要用同一个常量判「用户配的是不是官方源」,
- *  两份字面量一旦漂移,fallback 就会把官方源包成自己的备源、每次失败白跑两遍。 */
-export { DEFAULT_PANSOU_BASE_URL } from "./pansou-chain";
-
-/** The PanSou search aggregator base URL: DB setting > env PANSOU_BASE_URL >
- *  public default. No runtime container auto-detection — compose wires the
- *  service name and this lets a self-hoster override it by hand.
- *  前两层复用 resolveUserPanSouBaseUrl:它和装配链共用一份优先级,免得这里改了
- *  而检索路径没改(或反过来)。 */
+/** The effective PanSou URL (DB > env), or blank when unset or retired. */
 export async function getPanSouBaseUrl(
   repository: { getSetting(key: string): Promise<string | null> },
-  env: NodeJS.ProcessEnv = process.env,
+  env: Record<string, string | undefined> = process.env,
 ): Promise<string> {
   const configured = resolveUserPanSouBaseUrl(
     await repository.getSetting(PANSOU_BASE_URL_SETTING_KEY),
     env,
   );
-  return configured || PUBLIC_PANSOU_BASE_URL;
+  return isRetiredPanSouBaseUrl(configured) ? "" : configured;
 }
 
 export const PROWLARR_BASE_URL_SETTING_KEY = "prowlarr_base_url";
@@ -3330,6 +3312,22 @@ function parseTvCandidateId(candidateId: string): { tmdbId: number; seasonNumber
   };
 }
 
+const unconfiguredResourceProvider: ResourceProvider = {
+  search: async ({ keyword }) => ({
+    id: `unconfigured_${randomUUID()}`,
+    provider: "unconfigured",
+    keyword,
+    candidates: [],
+    createdAt: new Date().toISOString(),
+    sourceHealth: {
+      status: "unhealthy",
+      reason: "unreachable",
+      errorCode: "NO_SEARCH_SOURCE",
+      message: "未配置资源搜索服务",
+    },
+  }),
+};
+
 export async function getWorkerResourceProvider(
   settings: { getSetting(key: string): Promise<string | null> } = getWorkflowRepository(),
   provider: string | readonly string[] = "pan115",
@@ -3340,33 +3338,22 @@ export async function getWorkerResourceProvider(
   // ?? base),走的是 buildAccountContextResolver 那条带 accountId 的路径;这里的
   // base provider 只在无 resolver(单用户/兜底)时被实际使用,此时 getCurrentAccountId()
   // 正确地返回 default 账号,所以两处都不丢账号作用域。
-  if (process.env.MEDIA_TRACK_WORKFLOW_ADAPTER === "pansou") {
+  if (process.env.MEDIA_TRACK_WORKFLOW_ADAPTER === "pansou" || process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115") {
     // Unified multi-drive assembly: take the UNION of resourceProviderKinds across
     // all active connected drives so the agent sees candidates from every connected
     // drive at once (and Prowlarr is included whenever at least one active drive
     // supports magnets).
     const providerList: readonly string[] = typeof provider === "string" ? [provider] : provider;
     const { kinds, allowedTypes } = allowedResourceTypesForProviders(providerList);
-    const providers: Array<{ name: string; provider: ResourceProvider }> = [
-      {
-        name: "pansou",
-        // 用户配了自建源(DB 或 compose 注入的 env)就包一层 fallback:自建源挂掉时
-        // 退到官方源续命,并把结果标 degraded —— 而不是像事故里那样静默报「没找到」。
-        provider: buildPanSouProviderChain({
-          userBaseURL: resolveUserPanSouBaseUrl(
-            await settings.getSetting(PANSOU_BASE_URL_SETTING_KEY),
-          ),
-          allowedTypes,
-          // 把每次真实搜索观察到的结论回写,设置页徽章才有东西可读。缺了这条,
-          // 告警在生产中永远不触发:保存时探活只写 "ok",而本次事故恰恰是
-          // 「保存时好的、之后才挂」。写失败不能影响搜索本身,所以 catch 后
-          // 只记日志——但**不静默**,否则又是本 PR 要消灭的那个毛病。
-          onSourceHealth: (healthy) => {
-            void recordPanSouHealth(healthy, accountId);
-          },
-        }),
+    const providers: Array<{ name: string; provider: ResourceProvider }> = [];
+    const pansou = buildPanSouProviderChain({
+      userBaseURL: await getPanSouBaseUrl(settings),
+      allowedTypes,
+      onSourceHealth: (healthy) => {
+        void recordPanSouHealth(healthy, accountId);
       },
-    ];
+    });
+    if (pansou) providers.push({ name: "pansou", provider: pansou });
     if (kinds.includes("prowlarr")) {
       const prowlarr = await getProwlarrConfig(settings);
       if (prowlarr.baseURL && prowlarr.apiKey) {
@@ -3388,7 +3375,7 @@ export async function getWorkerResourceProvider(
     }
     return providers.length > 1
       ? new CompositeResourceProvider({ providers })
-      : providers[0]!.provider;
+      : providers[0]?.provider ?? unconfiguredResourceProvider;
   }
   fakeResourceProvider ??= new FakeResourceProvider({
     keywordResults: {

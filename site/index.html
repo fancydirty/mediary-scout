@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>巡影 Mediary Scout — 开源网盘自动追剧与影视资源转存 AI Agent（夸克/UC/115/123/光鸭/天翼）</title>
-  <meta name="description" content="巡影（Mediary Scout）是开源自部署的网盘自动追剧与影视资源获取 AI Agent。支持夸克、UC、115、123、光鸭、天翼六大网盘统一协作，实时感知网盘剩余空间、单盘优先收齐、跨盘互补补缺、自动回读验证与外挂中文字幕补全。提供 macOS / Windows 桌面版与 NAS Docker 部署。">
+  <title>巡影 Mediary Scout — 自部署的私人网盘影院</title>
+  <meta name="description" content="把夸克、UC、115、123、光鸭、天翼网盘中的影片整理到同一个 TMDB 片库。支持 302 直连、虚拟 Emby 和 Cue AI 观影助手，提供 macOS、Windows 与 NAS Docker 版本。">
 
   <link rel="canonical" href="https://mediaryscout.app/">
   <link rel="alternate" hreflang="zh-CN" href="https://mediaryscout.app/">
@@ -12,8 +12,8 @@
   <link rel="alternate" hreflang="x-default" href="https://mediaryscout.app/">
 
   <!-- Open Graph -->
-  <meta property="og:title" content="巡影 Mediary Scout — 开源网盘自动追剧与影视资源转存 AI Agent">
-  <meta property="og:description" content="指定一部电影、剧集或番剧，Mediary Scout 跨源检索、按画质与剩余空间择优转存进你的夸克/UC/115/123/光鸭/天翼网盘、回读核对并持续追踪缺集。">
+  <meta property="og:title" content="巡影 Mediary Scout — 自部署的私人网盘影院">
+  <meta property="og:description" content="管理自己的网盘影片，用 TMDB 整理片库，经 302 直连或虚拟 Emby 播放，与 Cue 一起找下一部想看的电影。">
   <meta property="og:image" content="https://mediaryscout.app/assets/og.png">
   <meta property="og:url" content="https://mediaryscout.app/">
   <meta property="og:type" content="website">
@@ -38,7 +38,7 @@
       "alternateName": ["巡影", "巡影 Mediary Scout"],
       "url": "https://mediaryscout.app/",
       "softwareVersion": "2026.1029.0",
-      "description": "开源自部署的网盘自动追剧与影视资源获取 AI Agent。支持夸克、UC、115、123、光鸭、天翼六大网盘多盘统一协作获取、实时剩余容量感知、回读核对、外挂中文字幕自动补全与定时追更补缺。",
+      "description": "开源自部署的私人网盘影院。支持 TMDB 片库、302 直连、虚拟 Emby、Cue AI 观影助手，以及使用自有资源连接器的可选自动追踪。",
       "applicationCategory": "MultimediaApplication",
       "operatingSystem": "macOS, Windows, Docker (Linux / NAS / iStoreOS)",
       "license": "https://github.com/fancydirty/mediary-scout/blob/main/LICENSE",
@@ -77,7 +77,7 @@
           "name": "使用巡影 Mediary Scout 要花钱吗？没有 AI Key 能用吗？",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "软件完全免费开源。未配置自有 AI Key 时，出厂内置 Kilo 免费公共模型池，安装完成连上网盘即可直接获取影视资源；你也可以随时在设置里填入 DeepSeek、智谱 GLM、小米 MiMo 或 OpenRouter 等任意 OpenAI 兼容接口。"
+            "text": "软件免费开源。管理片库和播放不需要 AI Key；AI 功能可使用 Kilo 免费模型池或你自己的 OpenAI 兼容接口。资源搜索默认未配置，自动追踪需要自己的资源连接器。"
           }
         },
         {
@@ -85,7 +85,7 @@
           "name": "支持哪些网盘？多块网盘怎么一起用？",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "目前已原生支持夸克网盘、UC网盘、115网盘、123网盘、光鸭云盘、天翼云盘六大品牌。自 v2026.10.29 起采用统一多盘协作架构：无需手动切换网盘工作区，Agent 自动实时探测全部已连网盘的剩余容量（会员到期超额的网盘自动禁止写入），单块网盘能收齐时绝不拆盘，单盘都不全时自动跨盘互补收齐。"
+            "text": "支持夸克、UC、115、123、光鸭和天翼。多个网盘可以共用一个片库；可选自动追踪会检查剩余空间，避免写入超额的网盘。"
           }
         },
         {
@@ -93,7 +93,7 @@
           "name": "巡影 Mediary Scout 和 MoviePilot / Sonarr 有什么区别？",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "MoviePilot 与 Sonarr 主要面向私有 PT 站下载到本地 NAS 机械硬盘做硬链接；巡影 Mediary Scout 专为云网盘生态（夸克/UC/115/123/光鸭/天翼分享链转存 + 磁力秒传离线）打造，文件直接转存进云盘不占本地硬盘，且用 AI Agent 语义判断取代繁琐的正则表达式配置。"
+            "text": "巡影以个人网盘片库和直连播放为核心。MoviePilot 和 Sonarr 更侧重本地 NAS 媒体自动化。"
           }
         },
         {
@@ -160,8 +160,8 @@
   <!-- Hero section: H1 carries both brand names + primary search keywords -->
   <section id="hero">
     <div class="container">
-      <h1>巡影 Mediary Scout<br>自建网盘的自动追剧 <em>agent</em></h1>
-      <p class="hero-sub">指定一部电影、剧集或番剧，AI agent 自动跨源检索、按画质与网盘剩余容量择优转存进你的 <strong>夸克 / UC / 115 / 123 / 光鸭 / 天翼</strong> 网盘、回读真实文件核对，并持续追踪缺集。凭证据，不凭感觉。</p>
+      <h1>巡影 Mediary Scout<br>你的<em>私人网盘影院</em></h1>
+      <p class="hero-sub">把 <strong>夸克 / UC / 115 / 123 / 光鸭 / 天翼</strong> 网盘里的影片汇入 TMDB 片库，通过 302 直连或虚拟 Emby 播放。想看点什么，就和 AI 观影助手 Cue 聊聊。</p>
 
       <div class="cta-row">
         <a class="pill cta-main" data-dl data-dl-platform="mac" href="https://github.com/fancydirty/mediary-scout/releases/latest">
@@ -179,7 +179,7 @@
         <a class="pill cta-outline" href="https://demo.mediaryscout.app">在线只读 Demo</a>
       </div>
 
-      <p class="hero-note">开源免费 · 内置免费 AI 模型装完即用 · macOS 签名公证 / Windows 桌面版 · NAS Docker 一键自部署</p>
+      <p class="hero-note">开源免费 · macOS 签名公证 / Windows 桌面版 · NAS Docker 自部署</p>
 
       <div class="ticker-window">
         <div class="ticker-dots">
@@ -188,11 +188,11 @@
           <div class="dot dot-green"></div>
         </div>
         <div class="ticker-content">
-          <div class="tk-line">▸ 跨源检索（PanSou + 海搜 + Prowlarr）· 命中 6 盘 180 个候选</div>
-          <div class="tk-line">▸ 容量门控 · 排除已超额夸克盘 · 选 115 2160p 杜比视界中字版</div>
-          <div class="tk-line">▸ 云端秒传 / 分享转存进你的网盘 · 零本地磁盘占用</div>
-          <div class="tk-line">▸ 回读目录核对真实文件 + assrt 外挂简繁字幕自动对位改名</div>
-          <div class="tk-line done">✓ 已入库 · 详情页标注每集所在网盘与体积</div>
+          <div class="tk-line">▸ 连接个人网盘，导入已有影片</div>
+          <div class="tk-line">▸ 用 TMDB 匹配片名、海报和剧集</div>
+          <div class="tk-line">▸ 在同一个片库查看每部影片所在网盘</div>
+          <div class="tk-line">▸ Cue 帮你挑选今晚想看的影片</div>
+          <div class="tk-line done">✓ 通过 HTTP 302 或虚拟 Emby 直连播放</div>
         </div>
       </div>
     </div>
@@ -208,7 +208,7 @@
   <!-- Scrollytelling "它正在工作": 4-act sticky window -->
   <section id="how">
     <div class="container">
-      <h2>Mediary Scout 如何自动完成一次网盘获取</h2>
+      <h2>可选自动追踪：接入你自己的资源连接器</h2>
       <div class="how-wrap">
         <div class="how-marker" data-scene="0"></div>
         <div class="how-marker" data-scene="1"></div>
@@ -224,7 +224,7 @@
             </div>
             <div class="how-search"><svg width="13" height="13" viewBox="0 0 18 18" fill="none" aria-hidden="true" style="vertical-align: middle; display: inline-block;"><circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.8"/><line x1="13" y1="13" x2="16.5" y2="16.5" stroke="currentColor" stroke-width="1.8"/></svg> 幻视任务<span class="how-cursor">▏</span></div>
             <div class="how-ticker">
-              <div class="how-line" data-need="1">▸ 全盘并集检索 · 识别候选所属品牌与通道</div>
+              <div class="how-line" data-need="1">▸ 检索用户已配置的连接器 · 识别候选所属网盘</div>
               <div class="how-line" data-need="1">▸ 核对六盘余量 · 优先单盘收齐，不全时跨盘互补</div>
               <div class="how-line" data-need="2">▸ 秒传 / 分享转存至对应网盘 · 零本地流量消耗</div>
               <div class="how-line" data-need="2">▸ 回读目录验明正身 · 剔除推广垃圾与低码率重复集</div>
@@ -240,7 +240,7 @@
           <div class="how-captions">
             <div class="how-caption" data-cap="0">
               <b>检索与指定（支持片名或剧情描述）</b>
-              <span>搜片名，或直接输入「男主带着小绿瓶修仙的国漫」描述剧情，点获取后由 agent 全权接管。</span>
+              <span>用 TMDB 匹配片名，也可用自然语言描述。自动追踪仅查询你配置的资源服务。</span>
             </div>
             <div class="how-caption" data-cap="1">
               <b>多盘容量感知与择优分配</b>
@@ -248,7 +248,7 @@
             </div>
             <div class="how-caption" data-cap="2">
               <b>云端转存、回读核对与自动补字幕</b>
-              <span>分享链与磁力秒传直接落入你的网盘；转存后回读真实目录验明集数，外语生肉自动从 assrt 补配简繁双语字幕并改名对齐。</span>
+              <span>导入你有权访问的媒体后，回读目录核对文件和集数。可另行配置字幕服务。</span>
             </div>
             <div class="how-caption" data-cap="3">
               <b>日常巡检追更与一句话留言换源</b>
@@ -263,7 +263,7 @@
   <!-- Features v4: poster wall solo block + flat editorial column -->
   <section id="features">
     <div class="container">
-      <h2>不止网盘自动转存，更是跨网盘统一媒体库</h2>
+      <h2>分散在不同网盘的影片，放进同一个片库</h2>
       <div class="feat-split">
         <div class="feat-glow" aria-hidden="true"></div>
 
@@ -290,18 +290,18 @@
           </div>
           <div class="feat-item">
             <div class="feat-num">02</div>
-            <b>AI 语义择优与黑盒验证</b>
-            <span>内置 Jev 语义预筛剔除同名假片与违规噪音；遇到黑盒资源包先转入临时 staging 目录回读核验，确认无误再移入正式季目录。</span>
+            <b>302 直连与虚拟 Emby</b>
+            <span>网页可从网盘直连播放；Infuse、网易爆米花等播放器可通过虚拟 Emby 浏览片库，无需创建 STRM。</span>
           </div>
           <div class="feat-item">
             <div class="feat-num">03</div>
-            <b>一句话留言换源与作品记忆</b>
-            <span>对已入库剧集留言即可触发换源，被拒坏链全盘永久拉黑；每次运行自动沉淀作品级搜索记忆，越用越准。</span>
+            <b>TMDB 片库</b>
+            <span>给自己的影片补齐海报、简介和剧集信息，并查看每个文件所在网盘。</span>
           </div>
           <div class="feat-item">
             <div class="feat-num">04</div>
-            <b>自然语言找片与动漫分季对齐</b>
-            <span>记不清片名可直接搜剧情描述；面对《死神千年血战篇》等官方不分季而发布组按篇命名的番剧，自动联网查证对齐集号。</span>
+            <b>Cue AI 观影助手</b>
+            <span>和 Cue 聊喜欢的类型、回想记不清的片名，或从自己的片库里找下一部想看的电影。</span>
           </div>
         </div>
       </div>
@@ -312,7 +312,7 @@
           <span class="trust-green">开源自部署</span>
           <span>凭证仅存于你的设备</span>
           <span>云端转存不占本地磁盘</span>
-          <span>内置免费 AI 模型开箱即用</span>
+          <span>搜索连接器按需配置</span>
         </div>
       </div>
     </div>
@@ -329,9 +329,9 @@
           <div>
             <div class="hub-card-tag">DRIVE BENCHMARK · 实测数据</div>
             <h3>夸克 / UC / 115 / 123 / 光鸭 / 天翼：自动追剧该选哪个网盘？</h3>
-            <p>基于同一套 PanSou + 海搜 + Prowlarr 环境的真实资源量采样对比，详解分享链转存与磁力秒传双通道差异。</p>
+            <p>比较六种网盘的登录方式、媒体导入与播放能力，按你的现有片库选择。</p>
           </div>
-          <span class="hub-card-more">查看六大网盘实测对比 →</span>
+          <span class="hub-card-more">查看六大网盘功能对比 →</span>
         </a>
 
         <a class="hub-card" href="/features/multi-drive-agent/">
@@ -365,7 +365,7 @@
           <div>
             <div class="hub-card-tag">DEPLOYMENT · 部署教程</div>
             <h3>NAS / 软路由 iStoreOS / Linux Docker Compose 部署指南</h3>
-            <p>一行命令启动 Web + 内置 PanSou + Postgres + 自动更新器，支持国内镜像加速、多账号隔离与 AI 自动部署提示词。</p>
+            <p>一行命令启动 Web、Postgres 与自动更新助手。按需连接你的网盘与自有服务。</p>
           </div>
           <span class="hub-card-more">查看 Docker 部署教程 →</span>
         </a>
@@ -416,7 +416,7 @@
         <div class="deploy-col">
           <div class="deploy-eyebrow">DOCKER COMPOSE</div>
           <b>NAS · 软路由 · 服务器 24 小时追更</b>
-          <p>自带 PanSou 搜索容器与每日自动更新助手，支持全家多账号独立媒体库与 <a href="/features/agent-api/" style="color:var(--accent)">Agent HTTP API</a>。</p>
+          <p>支持每日自动更新、多网盘媒体库与 <a href="/features/agent-api/" style="color:var(--accent)">Agent HTTP API</a>。</p>
           <code class="deploy-code">docker compose up -d</code>
           <a class="deploy-link" href="/guides/docker-nas-deploy/">阅读 NAS / Docker 完整部署教程（含 AI 自动部署提示词） →</a>
         </div>
@@ -465,7 +465,7 @@
           </svg>
         </summary>
         <div class="faq-body">
-          <p>软件免费开源；出厂已内置 Kilo 公共免费 AI 模型池，无需注册或填 Key 就能直接搜片获取。如果你追求更快的推理速度，也可以在「设置 → AI 模型」里填入 DeepSeek、智谱 GLM、小米 MiMo 等任意 OpenAI 兼容接口。</p>
+          <p>软件免费开源。管理片库和播放不需要 AI Key；AI 功能可使用 Kilo 免费模型池或你自己的 OpenAI 兼容接口。资源搜索默认未配置，自动追踪需要自己的资源连接器。</p>
         </div>
       </details>
       <details name="faq" class="faq">
@@ -476,7 +476,7 @@
           </svg>
         </summary>
         <div class="faq-body">
-          <p>支持 <strong>夸克、UC、115、123、光鸭、天翼</strong> 六大网盘（均支持手机扫码登录）。你可以同时绑定多块网盘，系统会自动查询每块盘的剩余容量（会员到期超额的盘自动禁止写入），遵循「单盘能收齐绝不拆盘、单盘都不全时跨盘互补收齐」的原则。不知道主力用哪个盘？看 <a href="/guides/which-cloud-drive/">六大网盘实测资源量对比</a> 与 <a href="/features/multi-drive-agent/">多网盘统一协作机制详解</a>。</p>
+          <p>支持 <strong>夸克、UC、115、123、光鸭和天翼</strong>。多个网盘可以共用一个片库；可选自动追踪会检查剩余空间，避免写入超额的网盘。参见 <a href="/guides/which-cloud-drive/">六大网盘功能对比</a>。</p>
         </div>
       </details>
       <details name="faq" class="faq">
@@ -487,7 +487,7 @@
           </svg>
         </summary>
         <div class="faq-body">
-          <p>MoviePilot 和 Sonarr 的核心是「PT 种子下载到本地硬盘 + 正则表达式整理硬链接」；而巡影 Mediary Scout 专为「国内云网盘分享链转存 + 磁力秒传离线」设计，零本地硬盘占用、无需公网 IP 保种、无需手写正则规则。详见 <a href="/compare/mediary-scout-vs-moviepilot-sonarr/">Mediary Scout 与 MoviePilot / Sonarr 深度对比</a>。</p>
+          <p>巡影以个人网盘片库和直连播放为核心。MoviePilot 和 Sonarr 更侧重本地 NAS 媒体自动化。详见 <a href="/compare/mediary-scout-vs-moviepilot-sonarr/">Mediary Scout 与 MoviePilot / Sonarr 深度对比</a>。</p>
         </div>
       </details>
       <details name="faq" class="faq">
@@ -549,7 +549,7 @@
         <h3>指南、教程与对比</h3>
         <ul>
           <li><a href="/guides/">教程与指南中心</a></li>
-          <li><a href="/guides/which-cloud-drive/">六大网盘实测资源量对比</a></li>
+          <li><a href="/guides/which-cloud-drive/">六大网盘功能对比</a></li>
           <li><a href="/guides/docker-nas-deploy/">NAS / 软路由 Docker 部署教程</a></li>
           <li><a href="/guides/cloud-drive-setup/">六大网盘扫码连接与搜索源配置</a></li>
           <li><a href="/compare/mediary-scout-vs-moviepilot-sonarr/">对比 MoviePilot / Sonarr / CloudDrive2</a></li>

@@ -1,5 +1,6 @@
 // apps/web/lib/service-status.ts
-import { DEFAULT_PANSOU_BASE_URL, normalizePanSouBaseUrl } from "./pansou-chain";
+import { isRetiredPanSouBaseUrl } from "@media-track/workflow";
+import { resolveUserPanSouBaseUrl } from "./pansou-chain";
 
 /**
  * 设置 → 资源与服务 每个「服务块」头部的状态胶囊。输入是各服务的**生效配置**：
@@ -79,7 +80,7 @@ export function tmdbPills(input: { userKeySet: boolean; envKeySet: boolean }): S
   return [{ label: "代理兜底", tone: "neutral" }];
 }
 
-/** compose 自带的 PanSou 服务名：docker-compose.yml 注入 `PANSOU_BASE_URL: http://pansou`。 */
+/** Optional PanSou service on the Compose network. */
 const BUNDLED_PANSOU_HOSTNAME = "pansou";
 
 function isBundledPanSou(baseURL: string): boolean {
@@ -90,31 +91,21 @@ function isBundledPanSou(baseURL: string): boolean {
   }
 }
 
-/** PanSou：dbBaseURL / envBaseURL 是 resolveUserPanSouBaseUrl 的两层生效输入（DB 优先、
- *  再 env PANSOU_BASE_URL；两层都空时 runtime 用作者的公共默认实例）。env 指向 compose
- *  自带的 `pansou` 容器 = 内置实例；指向别处 = 自定义实例 · 来自环境变量。
- *  `health` 是 pansou_last_probe 的原值（"ok" / "unhealthy" / "" / null）。只有
- *  unhealthy 才追加告警 —— 与设置页注意事项 search_source_unreachable 同源。 */
+/** PanSou：DB 优先于环境变量；未配置或已停用的地址不显示旧健康状态。 */
 export function pansouPills(input: {
   dbBaseURL: string;
   envBaseURL: string;
   health: string | null;
 }): ServicePill[] {
-  const pills: ServicePill[] = [];
-  const dbBaseURL = normalizePanSouBaseUrl(input.dbBaseURL);
-  const envBaseURL = normalizePanSouBaseUrl(input.envBaseURL);
-  const dbIsPublic = dbBaseURL === DEFAULT_PANSOU_BASE_URL;
-  const envIsPublic = !dbBaseURL && envBaseURL === DEFAULT_PANSOU_BASE_URL;
-  if (dbIsPublic || envIsPublic || (!dbBaseURL && !envBaseURL)) {
-    pills.push({ label: "公共默认实例", tone: "neutral" });
-    if (envIsPublic) pills.push(ENV_SOURCE_PILL);
-  } else if (dbBaseURL) {
-    pills.push({ label: "自定义实例", tone: "on" });
-  } else if (isBundledPanSou(envBaseURL)) {
-    pills.push({ label: "内置实例", tone: "neutral" });
-  } else {
-    pills.push({ label: "自定义实例", tone: "on" }, ENV_SOURCE_PILL);
-  }
+  const baseURL = resolveUserPanSouBaseUrl(input.dbBaseURL, { PANSOU_BASE_URL: input.envBaseURL });
+  if (!baseURL) return [{ label: "未配置", tone: "off" }];
+  if (isRetiredPanSouBaseUrl(baseURL)) return [{ label: "旧默认源已停用", tone: "warn" }];
+
+  const fromEnv = !input.dbBaseURL.trim();
+  const pills: ServicePill[] = isBundledPanSou(baseURL)
+    ? [{ label: "本地容器", tone: "on" }]
+    : [{ label: "自定义实例", tone: "on" }];
+  if (fromEnv) pills.push(ENV_SOURCE_PILL);
   if (input.health === "unhealthy") pills.push({ label: "连不上", tone: "warn" });
   return pills;
 }
@@ -145,10 +136,10 @@ export function haisouPills(input: { apiKeySet: boolean; fromEnv: boolean }): Se
   return [first, ...source, { label: "每日 100 次免费", tone: "neutral" }];
 }
 
-/** 迅雷公开中文字幕：免 API Key，默认开启。 */
+/** 迅雷字幕：须主动启用。 */
 export function xunleiSubtitlePills(input: { enabled: boolean }): ServicePill[] {
   return input.enabled
-    ? [{ label: "已开启", tone: "on" }, { label: "免 Key 开箱即用", tone: "neutral" }]
+    ? [{ label: "已开启", tone: "on" }, { label: "免 API Key", tone: "neutral" }]
     : [{ label: "已关闭", tone: "off" }];
 }
 

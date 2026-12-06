@@ -23,7 +23,6 @@ import { resolveMessageWork } from "../user-message-server";
 import {
   getAccountScopedSettings,
   getAccountSubtitleConfig,
-  getAssrtToken,
   getWorkflowRepository,
   queueCandidateSeries,
   queueCandidateTracking,
@@ -697,10 +696,7 @@ async function performMuseAction(
 
   // action === "fetch_subtitles"
   const scopedSettings = getAccountScopedSettings(accountId, repo);
-  const subtitleCfg: { assrtToken?: string; subdlApiKey?: string; xunleiEnabled?: boolean } =
-    typeof getAccountSubtitleConfig === "function"
-      ? await getAccountSubtitleConfig(scopedSettings)
-      : await getAssrtToken(scopedSettings).then((tok) => (tok ? { assrtToken: tok } : { xunleiEnabled: true }));
+  const subtitleCfg = await getAccountSubtitleConfig(scopedSettings);
   if (!hasAnySubtitleSource(subtitleCfg)) {
     return {
       ok: false,

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <b>An agent-driven media library for your own cloud drives.</b>
+  <b>A self-hosted personal cinema for your cloud drives.</b>
 </p>
 
 <p align="center">
@@ -19,15 +19,13 @@
   <a href="README.md">中文</a>
 </p>
 
-Ask for a movie, show or anime; an agent searches for it, transfers the best match into your own drive (Quark / UC / 115 / GuangYaPan / 123 / Tianyi), reads the drive back to confirm it landed, and keeps filling in episodes that are still missing. Includes a built-in [zero-scan Virtual Emby server](docs/virtual-emby.md) so players like Infuse, VidHub, Yamby, and AfuseKt connect straight to all six drives.
+Organize the movies, shows, and anime already on your drives with TMDB metadata. Talk about films and find something to watch with **Cue**, your AI cinema companion. Stream directly from your drive via HTTP 302 redirects, or connect Infuse, VidHub, and other players through [Virtual Emby](docs/virtual-emby.md) without mounting drives or generating STRM files.
 
 Download: [GitHub Releases](https://github.com/fancydirty/mediary-scout/releases/latest) (macOS / Windows desktop app)
 
-Support the author: [buy me a coffee](docs/support/README.md)
-
 Community: this project takes part in and endorses the [LINUX DO community](https://linux.do), where many users self-host, share drive tips, and get deployment questions answered fast. [![认可 LINUX DO](https://img.shields.io/badge/LINUX%20DO-认可-2ecc71?style=flat&labelColor=1f1f1f)](https://linux.do)
 
-![Mediary Scout: search a title, hit 获取, and the agent searches, transfers, and verifies it into your drive](docs/images/demo.gif)
+![Mediary Scout media library and optional automation demo](docs/images/demo.gif)
 
 ## Install
 
@@ -38,7 +36,7 @@ Community: this project takes part in and endorses the [LINUX DO community](http
 | macOS (Apple Silicon) | [.dmg](https://github.com/fancydirty/mediary-scout/releases/latest) | Signed and notarized |
 | Windows (x64) | [.exe](https://github.com/fancydirty/mediary-scout/releases/latest) | Unsigned: when SmartScreen prompts, click "Run anyway" |
 
-Install, open it, connect a drive and add an AI model in Settings, then search a title and hit 获取. The app tells you when a new version is out.
+Install the app, connect a drive in Settings, and import your existing media. The app notifies you when a new version is available.
 
 ### Docker (NAS / router / server)
 
@@ -52,23 +50,23 @@ Open `http://<host>:3000` and configure it in Settings. Later updates are one cl
 | | Desktop app | Docker |
 |---|---|---|
 | Best for | Personal use on Mac / Windows | NAS or server, always on |
-| Scheduled gap-fill | While the app is open | 24/7 |
+| Optional scheduled tracking | While the app is open | 24/7 |
 | Phone / remote access | This machine only | Tailscale (private mesh) |
 
-Either way, bringing your own OpenAI-compatible AI model endpoint is an optional upgrade (the key stays in your own instance). Without a configured AI model, the app defaults to Kilo Code's free public model pool (no signup needed; the acquisition conversation context - search queries, task and message content, candidate results, file names - is sent to Kilo and its upstream model providers). Metadata works out of the box. Resource search uses PanSou: Docker bundles one, the desktop app defaults to a public instance you can swap for your own in Settings; Prowlarr can be added for magnets.
+**Resource search is not configured by default.** Bring your own resource connectors if you want automated tracking. Library management and playback don't require them.
+
+AI features can use your own OpenAI-compatible endpoint (the key stays in your instance). Without one, the app uses Kilo Code's free model pool and sends the relevant AI context to Kilo and its upstream providers.
 
 ## Supported drives
 
-When multiple drives are connected, the agent unifies all drive pools, checks live free space before every transfer, and can even complete a single season across multiple drives ([Multi-Drive Agent overview](https://mediaryscout.app/features/multi-drive-agent/)):
+Connect multiple drives to browse them in a single library. Optional automation checks available space before writing.
 
-- **Quark**: share-link transfer; QR login; the largest pool on PanSou.
-- **UC Drive**: share-link transfer; QR login; generous free storage.
-- **115**: share links + magnets; QR login.
-- **123**: share links + magnets; free accounts can transfer; QR login. [Setup](docs/deploy.md#123网盘连接)
-- **GuangYaPan (光鸭)**: share links + magnets; paste a token to log in. [Setup](docs/deploy.md#光鸭云盘guangyapan连接)
-- **Tianyi (天翼)**: share-link transfer; QR login; few movies. [Setup](docs/deploy.md#天翼云盘连接)
+- **Quark / UC Drive / 115**: connect with a QR code.
+- **123Pan**: [setup](docs/deploy.md#123网盘连接).
+- **GuangYaPan (光鸭)**: [setup](docs/deploy.md#光鸭云盘guangyapan连接).
+- **Tianyi (天翼)**: [setup](docs/deploy.md#天翼云盘连接).
 
-Per-drive resource counts, and why only these six: [Cloud drive comparison](https://mediaryscout.app/guides/which-cloud-drive/) · [drive evaluations](docs/drive-brand-evaluations.md) (Chinese).
+See the [cloud drive comparison](https://mediaryscout.app/guides/which-cloud-drive/) for supported features (Chinese).
 
 ## More docs
 
@@ -81,11 +79,11 @@ Per-drive resource counts, and why only these six: [Cloud drive comparison](http
 
 ## Disclaimer
 
-Mediary Scout is open-source, self-hosted software. It is not offered, and never will be offered, as a hosted service: you run your own instance and bring your own drive and AI model credentials. It performs the same file operations you could do by hand in your own cloud drive. See [project positioning](docs/distribution-and-legal-positioning.md). Not affiliated with 115, Quark, UC, GuangYaPan, 123, Tianyi, TMDB, or any indexer.
+Mediary Scout is open-source, self-hosted software. It does not host or distribute media. Only manage media and services that you are authorized to access. Mediary Scout is not affiliated with the cloud drive providers, TMDB, or other services it integrates with.
 
 ## Credits
 
-- [PanSou](https://github.com/fish2018/pansou-web): resource search backend
+- [PanSou](https://github.com/fish2018/pansou-web): optional search integration
 - [Prowlarr](https://github.com/Prowlarr/Prowlarr): indexer manager (optional)
 - [p115client](https://github.com/ChenyangGao/p115client): 115 API reference
 - [p123client](https://github.com/ChenyangGao/p123client): 123 API reference

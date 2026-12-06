@@ -29,9 +29,6 @@ vi.mock("./media-detail-sheet", () => ({
 vi.mock("./theme-switcher", () => ({
   ThemeSwitcher: () => createElement("span", null, "主题切换"),
 }));
-vi.mock("./support-author-link", () => ({
-  SupportAuthorLink: () => createElement("span", null, "请作者喝杯咖啡"),
-}));
 
 vi.mock("./cinema-overlay-context", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./cinema-overlay-context")>();

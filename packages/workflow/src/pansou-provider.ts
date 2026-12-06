@@ -30,6 +30,17 @@ export interface PanSouFetchInit {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+const RETIRED_HOST_SHA256 = "63f54cbd934d2b76de6c2d296651ee711c6bcdf112e6c7aa731b4c2fc12ea87f";
+
+/** Refuse legacy values without shipping the retired hostname in new builds. */
+export function isRetiredPanSouBaseUrl(baseURL: string): boolean {
+  try {
+    const hostname = new URL(baseURL.trim()).hostname.toLowerCase().replace(/\.+$/, "");
+    return createHash("sha256").update(hostname).digest("hex") === RETIRED_HOST_SHA256;
+  } catch {
+    return false;
+  }
+}
 
 /** PanSou searches in progress per server, across every provider in this process.
  *  One PanSou fans each search out to dozens of channels and starts answering 502
@@ -90,6 +101,7 @@ interface PanSouLinkFact {
 
 export class PanSouResourceProvider implements ResourceProvider {
   private readonly baseURL: string;
+  private readonly retired: boolean;
   private readonly fetchJson: PanSouFetchJson;
   private readonly now: () => string;
   private readonly maxSearchAttempts: number;
@@ -99,7 +111,8 @@ export class PanSouResourceProvider implements ResourceProvider {
   private readonly requestTimeoutMs: number;
 
   constructor(options: PanSouResourceProviderOptions) {
-    this.baseURL = options.baseURL.replace(/\/+$/, "");
+    this.baseURL = options.baseURL.trim().replace(/\/+$/, "");
+    this.retired = isRetiredPanSouBaseUrl(this.baseURL);
     this.fetchJson = options.fetchJson ?? defaultFetchJson;
     this.now = options.now ?? (() => new Date().toISOString());
     this.maxSearchAttempts = options.maxSearchAttempts ?? 4;
@@ -110,6 +123,7 @@ export class PanSouResourceProvider implements ResourceProvider {
   }
 
   private async fetchFacts(keyword: string): Promise<PanSouLinkFact[]> {
+    if (this.retired) throw new PanSouRequestError("旧默认源已停用");
     const response = await this.fetchJson(`${this.baseURL}/api/search`, {
       method: "POST",
       headers: {
@@ -215,6 +229,7 @@ async function defaultFetchJson(url: string, init: PanSouFetchInit): Promise<unk
     method: init.method,
     headers: init.headers,
     body: init.body,
+    redirect: "error",
     signal: AbortSignal.timeout(init.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS),
   });
   if (!response.ok) {
@@ -232,8 +247,7 @@ function isPanSouErrorResponse(value: unknown): boolean {
 
 /** PanSou `SearchResponse` data (fish2018/pansou model/response.go). `Results` is
  *  tagged `json:"results,omitempty"`, so a search with ZERO hits serialises as
- *  `{"code":0,"message":"success","data":{"total":0}}` — no `results` key at all
- *  (verified live 2026-09-19 on the self-hosted container and so.252035.xyz).
+ *  `{"code":0,"message":"success","data":{"total":0}}` — no `results` key at all.
  *
  *  Rule, in order:
  *   1. a PRESENT `results` must be an array — a numeric `total` never excuses a

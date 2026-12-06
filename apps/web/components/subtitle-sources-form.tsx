@@ -53,7 +53,7 @@ export function XunleiSubtitlesToggle({ initialEnabled }: { initialEnabled: bool
             自动从迅雷公开字幕库匹配中文外挂字幕
           </div>
           <div className="mt-0.5 text-xs text-[var(--m2-ink-3)]">
-            免注册、免 API Key、直接返回简体/双语 .srt / .ass 文件，默认开启
+            启用后查询迅雷字幕服务；无需 API Key
           </div>
         </div>
         <Switch

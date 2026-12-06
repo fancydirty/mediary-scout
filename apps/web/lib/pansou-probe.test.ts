@@ -1,5 +1,20 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { probePanSou, validatePanSouBaseUrlFormat } from "./pansou-probe";
+
+vi.mock("@media-track/workflow", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@media-track/workflow")>()),
+  isRetiredPanSouBaseUrl: (url: string) => url === "https://retired.example.test",
+}));
+
+it("refuses a retired endpoint before DNS or fetch", async () => {
+  const url = "https://retired.example.test";
+  const lookupImpl = vi.fn();
+  const fetchImpl = vi.fn();
+  expect(validatePanSouBaseUrlFormat(url)).toMatchObject({ ok: false, message: expect.stringContaining("旧默认源已停用") });
+  expect(await probePanSou(url, { lookupImpl, fetchImpl })).toMatchObject({ ok: false });
+  expect(lookupImpl).not.toHaveBeenCalled();
+  expect(fetchImpl).not.toHaveBeenCalled();
+});
 
 /** PanSou 正常响应的最小形状:data.results 是数组。探活只看形状,不看命中。 */
 function pansouResponse(body: unknown = { data: { results: [] } }, status = 200): typeof fetch {

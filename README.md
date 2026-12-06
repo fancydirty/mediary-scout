@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>巡影 · Mediary Scout</b><br>
-  <b>给你自己网盘用的 agent 驱动媒体库。</b>
+  <b>自部署的私人网盘影院。</b>
 </p>
 
 <p align="center">
@@ -20,15 +20,13 @@
   <a href="README.en.md">English</a>
 </p>
 
-你说要哪部电影、剧或番，agent 自己去搜资源，挑最合适的转存进你自己的网盘（夸克 / UC / 115 / 光鸭 / 123 / 天翼），转完读回来确认真的到了，之后缺哪集还会接着补。内置[零扫库虚拟 Emby](docs/virtual-emby.md)，打开网易爆米花 / Infuse / Yamby / VidHub 等播放器直连就能看。
+把自己网盘里的电影、剧集和动画整理成一座私人影院。用 TMDB 维护片库，用 **Cue** 聊电影、找片单；网页支持 HTTP 302 网盘直连播放，[虚拟 Emby](docs/virtual-emby.md)可接网易爆米花、Infuse、Yamby 或 VidHub，无需挂载或生成 STRM。
 
 点击前往下载：[GitHub Releases](https://github.com/fancydirty/mediary-scout/releases/latest)（macOS / Windows 桌面版）
 
-点击前往赏饭：[要饭嘛，不寒碜](docs/support/README.md)
-
 交流：本项目积极参与并认可 [LINUX DO 社区](https://linux.do)，许多用户在那里自部署、交流网盘经验，部署问题也能很快得到回应。 [![认可 LINUX DO](https://img.shields.io/badge/LINUX%20DO-认可-2ecc71?style=flat&labelColor=1f1f1f)](https://linux.do)
 
-![巡影：搜片 → 点获取 → agent 自动搜索、转存、验证落进你的网盘](docs/images/demo.gif)
+![巡影媒体库与可选自动化流程演示](docs/images/demo.gif)
 
 ## 安装
 
@@ -39,7 +37,7 @@
 | macOS（Apple 芯片） | [.dmg](https://github.com/fancydirty/mediary-scout/releases/latest) | 已签名公证，直接打开 |
 | Windows（x64） | [.exe](https://github.com/fancydirty/mediary-scout/releases/latest) | 未签名，SmartScreen 弹窗时点「仍要运行」 |
 
-安装后打开 → 在设置里连网盘、填 AI 模型 → 搜片点「获取」。有新版本时应用会提示你下载。
+安装后在设置里连接你的网盘，再导入已有媒体。应用会提示你下载新版本。
 
 ### Docker（NAS / 软路由 / 服务器）
 
@@ -53,23 +51,23 @@ docker compose up -d
 | | 桌面版 | Docker |
 |---|---|---|
 | 适合 | 自己用，Mac / Windows | NAS、服务器，常开 |
-| 定时巡检补缺 | 应用开着时才跑 | 24 小时 |
+| 可选定时追踪 | 应用开着时才跑 | 可全天运行 |
 | 手机、出门访问 | 仅本机 | Tailscale 私有组网 |
 
-两种形态下，自带 OpenAI 兼容的 AI 模型接口都是可选升级（key 只存在你自己的实例里）。未配置 AI 模型时，默认使用 Kilo Code 的公共免费模型池（无需注册；获取任务的对话上下文——搜索查询、任务与留言内容、候选结果、文件名等——会发送给 Kilo 及其上游模型提供商）。影视信息开箱即用。资源搜索用 PanSou：Docker 版自带一个，桌面版默认用公共实例，可以在设置里换成你自己的；可选再接 Prowlarr 找磁力。
+**资源搜索默认未配置。** 桌面和 Docker 均可在设置里接入你自己的资源连接器，为自动追踪提供候选；不配置也能整理和播放已有媒体。
+
+AI 功能可接入你自己的 OpenAI 兼容模型（密钥保存在实例中）。未配置时使用 Kilo Code 的免费模型池；AI 功能所需的上下文会发送给 Kilo 及其上游模型提供商。
 
 ## 支持的网盘
 
-连接多个网盘时，agent 会自动联合各盘资源池并按实时剩余容量与画质分配落盘，也可以跨盘凑齐同一季（[多网盘联合获取详解](https://mediaryscout.app/features/multi-drive-agent/)）：
+可以同时连接多个网盘，在一个片库中浏览；使用可选自动化时，巡影会检查网盘余量再执行写入：
 
-- **夸克**：分享链转存，扫码登录，PanSou 上资源最多。
-- **UC网盘**：分享链转存，扫码登录，免费容量大。
-- **115**：分享链 + 磁力，扫码登录。
-- **123网盘**：分享链 + 磁力，免费账号也能转存，扫码登录。[连接教程](docs/deploy.md#123网盘连接)
-- **光鸭云盘**：分享链 + 磁力，粘 token 登录。[连接教程](docs/deploy.md#光鸭云盘guangyapan连接)
-- **天翼云盘**：分享链转存，扫码登录，电影资源偏少。[连接教程](docs/deploy.md#天翼云盘连接)
+- **夸克 / UC / 115**：扫码连接。
+- **123网盘**：[连接教程](docs/deploy.md#123网盘连接)。
+- **光鸭云盘**：[连接教程](docs/deploy.md#光鸭云盘guangyapan连接)。
+- **天翼云盘**：[连接教程](docs/deploy.md#天翼云盘连接)。
 
-各盘资源量对比、为什么只支持这六家：[追剧用哪个网盘好](https://mediaryscout.app/guides/which-cloud-drive/) · [网盘评估](docs/drive-brand-evaluations.md)。
+选型参考：[六大网盘功能对比](https://mediaryscout.app/guides/which-cloud-drive/)。
 
 ## 更多文档
 
@@ -82,11 +80,11 @@ docker compose up -d
 
 ## 免责声明
 
-巡影是开源、自部署的软件，不提供、也永远不会提供托管服务：你自己跑实例，自带网盘和 AI 模型的凭证。它做的就是你本可以在自己网盘里手动完成的那些文件操作。详见[项目定位](docs/distribution-and-legal-positioning.md)。与 115、夸克、UC、光鸭、123、天翼、TMDB 及任何索引器均无隶属关系。
+巡影是开源、自部署的软件，不托管或分发影视内容。请仅管理你有权访问的媒体和服务。巡影与网盘服务商、TMDB 及其他服务提供商均无隶属关系。
 
 ## 致谢
 
-- [PanSou](https://github.com/fish2018/pansou-web)：资源搜索后端
+- [PanSou](https://github.com/fish2018/pansou-web)：可选的搜索集成
 - [Prowlarr](https://github.com/Prowlarr/Prowlarr)：索引器管理（可选）
 - [p115client](https://github.com/ChenyangGao/p115client)：115 API 参考
 - [p123client](https://github.com/ChenyangGao/p123client)：123网盘 API 参考

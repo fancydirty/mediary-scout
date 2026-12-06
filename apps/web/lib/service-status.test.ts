@@ -1,5 +1,5 @@
 // apps/web/lib/service-status.test.ts
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   assrtPills,
   isEnvBackedValue,
@@ -180,6 +180,11 @@ describe("tmdbPills（与 getTmdbAccesses 同序：DB Key → env TMDB_READ_TOKE
   });
 });
 
+vi.mock("@media-track/workflow", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@media-track/workflow")>()),
+  isRetiredPanSouBaseUrl: (url: string) => url === "https://retired.example.test/",
+}));
+
 describe("pansouPills（dbBaseURL / envBaseURL = resolveUserPanSouBaseUrl 的两层）", () => {
   it.each<Case<typeof pansouPills>>([
     {
@@ -193,14 +198,14 @@ describe("pansouPills（dbBaseURL / envBaseURL = resolveUserPanSouBaseUrl 的两
       want: [{ label: "自定义实例", tone: "on" }],
     },
     {
-      name: "DB 空、env 指向自带容器 http://pansou → 内置实例 (neutral)",
+      name: "DB 空、env 指向可选容器 http://pansou → 本地容器 + 来自环境变量",
       input: { dbBaseURL: "", envBaseURL: "http://pansou", health: "ok" },
-      want: [{ label: "内置实例", tone: "neutral" }],
+      want: [{ label: "本地容器", tone: "on" }, ENV],
     },
     {
-      name: "自带容器带端口也算内置；DB 只有空白也算没填",
+      name: "容器带端口也算本地；DB 只有空白也算没填",
       input: { dbBaseURL: "  ", envBaseURL: "http://pansou:8888", health: "" },
-      want: [{ label: "内置实例", tone: "neutral" }],
+      want: [{ label: "本地容器", tone: "on" }, ENV],
     },
     {
       name: "DB 空、env 指向别的实例 → 自定义实例 + 来自环境变量",
@@ -208,14 +213,14 @@ describe("pansouPills（dbBaseURL / envBaseURL = resolveUserPanSouBaseUrl 的两
       want: [{ label: "自定义实例", tone: "on" }, ENV],
     },
     {
-      name: "DB 显式填官方默认（带尾斜杠）→ 公共默认实例",
-      input: { dbBaseURL: "https://so.252035.xyz/", envBaseURL: "", health: null },
-      want: [{ label: "公共默认实例", tone: "neutral" }],
+      name: "DB 指向旧地址 → 只显示停用状态，不使用 env 替换",
+      input: { dbBaseURL: "https://retired.example.test/", envBaseURL: "https://search.example.test", health: "unhealthy" },
+      want: [{ label: "旧默认源已停用", tone: "warn" }],
     },
     {
-      name: "env 指向官方默认 → 公共默认实例 + 来自环境变量",
-      input: { dbBaseURL: "", envBaseURL: "https://so.252035.xyz/", health: null },
-      want: [{ label: "公共默认实例", tone: "neutral" }, ENV],
+      name: "env 指向旧地址 → 只显示停用状态",
+      input: { dbBaseURL: "", envBaseURL: "https://retired.example.test/", health: "ok" },
+      want: [{ label: "旧默认源已停用", tone: "warn" }],
     },
     {
       name: "env 值不是合法 URL（不抛）→ 按非内置处理",
@@ -223,9 +228,9 @@ describe("pansouPills（dbBaseURL / envBaseURL = resolveUserPanSouBaseUrl 的两
       want: [{ label: "自定义实例", tone: "on" }, ENV],
     },
     {
-      name: "两层都空 → 公共默认实例 (neutral)",
-      input: { dbBaseURL: "", envBaseURL: "", health: "" },
-      want: [{ label: "公共默认实例", tone: "neutral" }],
+      name: "两层都空 → 未配置 (off)，忽略残留健康状态",
+      input: { dbBaseURL: "", envBaseURL: "", health: "unhealthy" },
+      want: [{ label: "未配置", tone: "off" }],
     },
     {
       name: "最近探活 unhealthy → 追加 连不上 (warn)",

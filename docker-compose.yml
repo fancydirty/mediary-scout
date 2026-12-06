@@ -49,17 +49,13 @@ services:
     restart: unless-stopped
 
   pansou:
-    # From ghcr.io — a Docker Hub registry mirror does NOT cover this. If ghcr is
-    # blocked (mainland China), set PANSOU_IMAGE in .env to a ghcr mirror/proxy.
+    # Retain compatibility for explicit self-hosted setups, but do not start it by default.
+    profiles: [pansou]
     image: ${PANSOU_IMAGE:-ghcr.io/fish2018/pansou-web:latest}
-    # Good channel/plugin defaults (115 + 网盘源 Telegram channels). WITHOUT this,
-    # a fresh pansou-web indexes only magnet channels and returns ZERO 115 shares —
-    # the agent then never sees the good 网盘 4K/REMUX resources. See the file header.
-    env_file:
-      - deploy/pansou.channels.env
-    # Forward optional outbound proxy vars from `.env` so mainland self-hosters who
-    # configure HTTP_PROXY/HTTPS_PROXY give the bundled PanSou container Telegram access too.
     environment:
+      CHANNELS: ${PANSOU_CHANNELS:-}
+      ENABLED_PLUGINS: ${PANSOU_ENABLED_PLUGINS:-}
+      PLUGIN_ENABLED: ${PANSOU_PLUGIN_ENABLED:-false}
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,pansou,postgres,web}
@@ -87,13 +83,9 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      pansou:
-        condition: service_started
     environment:
       # App self-creates its schema on first query (CREATE TABLE IF NOT EXISTS).
       MEDIA_TRACK_POSTGRES_URL: postgres://mediatrack:mediatrack@postgres:5432/mediatrack
-      # Bundled PanSou via the compose service name (override per-instance in 设置).
-      PANSOU_BASE_URL: http://pansou
       MEDIA_TRACK_SEARCH_PROVIDER: tmdb
       MEDIA_TRACK_WORKFLOW_ADAPTER: pansou
       MEDIA_TRACK_STORAGE_ADAPTER: "115"

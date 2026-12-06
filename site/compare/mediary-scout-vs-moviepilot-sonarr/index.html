@@ -119,13 +119,13 @@
         </tr>
         <tr>
           <td><strong>主要资源来源</strong></td>
-          <td>公开网盘分享链（PanSou / 海搜）+ 公共磁力秒传（Prowlarr）</td>
-          <td>私有 PT 站点（需邀请码与考核保种）+ 公开 BT</td>
+          <td>你自己的网盘媒体；自动追踪仅使用你明确配置的连接器</td>
+          <td>用户配置的本地下载工作流与索引器</td>
           <td>Usenet + 英文 PT/BT 索引器（Prowlarr / Jackett）</td>
         </tr>
         <tr>
           <td><strong>本地硬盘与带宽消耗</strong></td>
-          <td><strong>0 本地视频占用</strong>（云端直接转存 / 离线秒传）</td>
+          <td><strong>无需在服务器保存视频副本</strong>（云盘直连播放）</td>
           <td>高（需数十 TB 本地硬盘 + 24 小时上传保种带宽）</td>
           <td>高（全程本地下载存储）</td>
         </tr>
@@ -175,7 +175,7 @@
     <h2>三、巡影 Mediary Scout 与 CloudDrive2 / AList / Infuse 是什么关系？</h2>
     <div class="callout">
       <p><strong>黄金互补搭档，而非竞争对手！</strong></p>
-      <p><strong>巡影 Mediary Scout 负责「找片、选片、转存、整理、追更入盘」</strong>；而 <strong>Infuse / VidHub / CloudDrive2 / AList / Emby</strong> 负责「把你网盘里整理干净的规范目录挂载出来播放」。</p>
+      <p><strong>巡影 Mediary Scout</strong> 用 TMDB 整理你的个人网盘媒体，内置虚拟 Emby，可直接连接 <strong>Infuse / VidHub</strong> 等兼容播放器。</p>
     </div>
     <p>巡影在你的网盘里生成的目录结构天然符合媒体中心规范：</p>
     <pre><code>Mediary Scout/
@@ -195,7 +195,7 @@
     <p>而且因为巡影所有的转存、改名和去重都走网盘官方 Web API 直接在云端完成（而不是通过 FUSE 本地挂载盘去全盘高频扫盘），<strong>不会触发网盘针对挂载扫盘的 403 风控冻结</strong>。等巡影把文件干干净净放进 <code>Season 01</code> 后，你打开 Apple TV / Mac / iPad 上的 Infuse 或 VidHub 直接点播即可！</p>
 
     <div class="next">
-      <p>下一步：<a href="/guides/which-cloud-drive/">查看六大网盘实测资源量对比</a> · <a href="/guides/docker-nas-deploy/">阅读 NAS / Docker 一键部署指南</a> · <a href="/">返回首页下载桌面版</a></p>
+      <p>下一步：<a href="/guides/which-cloud-drive/">查看六大网盘功能对比</a> · <a href="/guides/docker-nas-deploy/">阅读 NAS / Docker 一键部署指南</a> · <a href="/">返回首页下载桌面版</a></p>
     </div>
   </main>
 
@@ -215,7 +215,7 @@
         <h3>指南、教程与对比</h3>
         <ul>
           <li><a href="/guides/">教程与指南中心</a></li>
-          <li><a href="/guides/which-cloud-drive/">六大网盘实测资源量对比</a></li>
+          <li><a href="/guides/which-cloud-drive/">六大网盘功能对比</a></li>
           <li><a href="/guides/docker-nas-deploy/">NAS / 软路由 Docker 部署教程</a></li>
           <li><a href="/guides/cloud-drive-setup/">六大网盘扫码连接与搜索源配置</a></li>
           <li><a href="/compare/mediary-scout-vs-moviepilot-sonarr/">对比 MoviePilot / Sonarr / CloudDrive2</a></li>

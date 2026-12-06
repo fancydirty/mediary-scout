@@ -17,6 +17,8 @@ function settingsWith(entries: Record<string, string>) {
 describe("getWorkerResourceProvider — haisou mounting", () => {
   beforeEach(() => {
     process.env.MEDIA_TRACK_WORKFLOW_ADAPTER = "pansou";
+    vi.stubEnv("PANSOU_BASE_URL", undefined);
+    vi.stubEnv("HAISOU_API_KEY", undefined);
     // Keep the test offline: the providers must not reach the network here.
     vi.stubGlobal(
       "fetch",
@@ -27,14 +29,23 @@ describe("getWorkerResourceProvider — haisou mounting", () => {
   afterEach(() => {
     if (ORIGINAL_ADAPTER === undefined) delete process.env.MEDIA_TRACK_WORKFLOW_ADAPTER;
     else process.env.MEDIA_TRACK_WORKFLOW_ADAPTER = ORIGINAL_ADAPTER;
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.resetModules();
   });
 
-  it("mounts haisou when an api key is configured", async () => {
+  it("mounts only Haisou when it is the only configured source", async () => {
     const { getWorkerResourceProvider } = await import("./workflow-runtime");
     const provider = await getWorkerResourceProvider(settingsWith({ haisou_api_key: "idr_test" }));
-    // A Composite means "more than one source" — PanSou alone is returned bare.
+    expect(provider.constructor.name).toBe("HaisouResourceProvider");
+  });
+
+  it("combines explicitly configured PanSou and Haisou", async () => {
+    const { getWorkerResourceProvider } = await import("./workflow-runtime");
+    const provider = await getWorkerResourceProvider(settingsWith({
+      haisou_api_key: "idr_test",
+      pansou_base_url: "https://search.example.test",
+    }));
     expect(provider.constructor.name).toBe("CompositeResourceProvider");
     const names = (provider as unknown as { providers: Array<{ name: string }> }).providers.map((p) => p.name);
     expect(names).toContain("haisou");
@@ -64,12 +75,8 @@ describe("getWorkerResourceProvider — haisou mounting", () => {
   it("scopes haisou to the connected drive's brands (a quark drive must not receive 115 links)", async () => {
     const { getWorkerResourceProvider } = await import("./workflow-runtime");
     const provider = await getWorkerResourceProvider(settingsWith({ haisou_api_key: "idr_test" }), "quark");
-    const entries = (provider as unknown as { providers: Array<{ name: string; provider: unknown }> }).providers;
-    const haisou = entries.find((e) => e.name === "haisou");
-    expect(haisou).toBeDefined();
     // The allowedTypes the factory passes down must exclude 115 for a quark drive.
-    // (It is a readonly array on the provider, not a Set.)
-    const allowed = (haisou!.provider as unknown as { allowedTypes?: readonly string[] }).allowedTypes;
+    const allowed = (provider as unknown as { allowedTypes?: readonly string[] }).allowedTypes;
     expect(Array.isArray(allowed)).toBe(true);
     expect(allowed!.length).toBeGreaterThan(0);
     expect(allowed).not.toContain("115");

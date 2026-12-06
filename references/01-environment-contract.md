@@ -18,12 +18,8 @@ Stop and fix bootstrap/config first instead of improvising.
   - Used by `TMDBClient()`
   - This is the TMDB read token, not a numeric TMDB ID
 - `PANSOU_BASE_URL`
-  - Used by `PansouClient()`
-  - Must be a reachable PanSou base URL
-  - Bootstrap can satisfy this in two ways:
-    - write the repository's verified public service URL after the human chooses the public path
-    - or write a self-hosted deployment URL after the human chooses self-hosting
-  - Users who self-host should replace the default with their own deployment URL
+  - Required by `PansouClient()` only for resource searches
+  - Use a reachable service explicitly configured by the user. There is no default address.
 - `PAN115_COOKIE`
   - Used by `Pan115Client()`
   - Must be a valid authenticated cookie string for the target 115 account

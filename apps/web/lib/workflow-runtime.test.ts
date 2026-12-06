@@ -13,6 +13,8 @@ import {
   getLlmConfig,
   kiloKeyBinding,
   getPanSouBaseUrl,
+  getWorkerResourceProvider,
+  getXunleiSubtitlesEnabled,
   getProwlarrConfig,
   getAccountScopedSettings,
   getJevConfig,
@@ -26,7 +28,6 @@ import {
   deriveSelectionHintFromToolsBrain,
   movieTargetFromTmdbId,
   PANSOU_BASE_URL_SETTING_KEY,
-  DEFAULT_PANSOU_BASE_URL,
   resolveIsDesktop,
   getTmdbAccesses,
   LLM_BASE_URL_SETTING_KEY,
@@ -539,11 +540,56 @@ describe("getPanSouBaseUrl", () => {
     expect(url).toBe("http://env.example");
   });
 
-  it("falls back to the public default when nothing is configured", async () => {
-    const url = await getPanSouBaseUrl(repoMap({}), {} as unknown as NodeJS.ProcessEnv);
-    expect(url).toBe(DEFAULT_PANSOU_BASE_URL);
-    expect(DEFAULT_PANSOU_BASE_URL).toMatch(/^https?:\/\//);
+  it("returns blank when nothing is configured", async () => {
+    expect(await getPanSouBaseUrl(repoMap({}), {})).toBe("");
   });
+});
+
+describe("live resource search without an endpoint", () => {
+  beforeEach(() => {
+    for (const key of ["PANSOU_BASE_URL", "HAISOU_API_KEY", "PROWLARR_BASE_URL", "PROWLARR_API_KEY"]) {
+      vi.stubEnv(key, undefined);
+    }
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it.each(["pansou", undefined])("uses an explicitly unhealthy provider with no network calls (adapter: %s)", async (adapter) => {
+    vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", adapter);
+    vi.stubEnv("MEDIA_TRACK_STORAGE_ADAPTER", adapter ? undefined : "115");
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected fetch"));
+    const provider = await getWorkerResourceProvider(repoMap({}));
+    expect(await provider.search({ keyword: "test title" })).toMatchObject({
+      provider: "unconfigured",
+      keyword: "test title",
+      candidates: [],
+      sourceHealth: {
+        status: "unhealthy",
+        reason: "unreachable",
+        errorCode: "NO_SEARCH_SOURCE",
+        message: "未配置资源搜索服务",
+      },
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("can still use an explicitly configured Prowlarr with no PanSou", async () => {
+    vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "pansou");
+    const provider = await getWorkerResourceProvider(repoMap({
+      [PROWLARR_BASE_URL_SETTING_KEY]: "https://search.example.test",
+      [PROWLARR_API_KEY_SETTING_KEY]: "key",
+    }));
+    expect(provider.constructor.name).toBe("ProwlarrResourceProvider");
+  });
+});
+
+it("requires an explicit opt-in for Xunlei subtitles", async () => {
+  for (const value of [null, "", "false", "0", "off", "invalid"]) {
+    expect(await getXunleiSubtitlesEnabled(repoWith(value))).toBe(false);
+  }
+  expect(await getXunleiSubtitlesEnabled(repoWith("true"))).toBe(true);
 });
 
 describe("isCookieSecure (the LAN/HTTP login-bounce fix, #60)", () => {

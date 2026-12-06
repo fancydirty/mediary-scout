@@ -2,6 +2,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InMemoryWorkflowRepository } from "@media-track/workflow";
 
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+vi.mock("@media-track/workflow", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@media-track/workflow")>()),
+  isRetiredPanSouBaseUrl: (url: string) => url === "https://retired.example.test",
+}));
 
 /**
  * issue #366 回归：`savePanSouBaseUrlAction` 的探活是服务端向调用者给的任意地址
@@ -49,6 +53,14 @@ describe("savePanSouBaseUrlAction — owner gate (issue #366)", () => {
     expect(result).toEqual({ success: true });
     expect(probeCalls).toEqual(["http://pansou.internal:8888"]);
     expect(await repo.getAccountSetting("acct_default", "pansou_base_url")).toBe("http://pansou.internal:8888");
+  });
+
+  it("rejects a retired endpoint before probing and leaves the existing setting intact", async () => {
+    await repo.setAccountSetting("acct_default", "pansou_base_url", "https://search.example.test");
+    const result = await actions.savePanSouBaseUrlAction("https://retired.example.test");
+    expect(result).toMatchObject({ success: false, message: expect.stringContaining("旧默认源已停用") });
+    expect(probeCalls).toEqual([]);
+    expect(await repo.getAccountSetting("acct_default", "pansou_base_url")).toBe("https://search.example.test");
   });
 
   it("匿名哨兵（单用户隧道访客）被拒绝，不探活、不写库", async () => {

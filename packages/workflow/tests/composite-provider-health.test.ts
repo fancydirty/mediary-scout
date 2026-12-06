@@ -142,7 +142,7 @@ describe("CompositeResourceProvider source health", () => {
         provider: "stub",
         keyword: "k",
         createdAt: "2026-08-06T00:00:00.000Z",
-        sourceHealth: { status: "degraded", unhealthySources: ["官方搜索源"] },
+        sourceHealth: { status: "degraded", unhealthySources: ["secondary"] },
         candidates: [],
       }),
     };
