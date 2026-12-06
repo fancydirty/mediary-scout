@@ -148,7 +148,13 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
     .filter((l) => l.trim() && !defaultToolLines.has(l.trim()) && !/^#/.test(l.trim()))
     .flatMap((l) => l.split(/[；;]/))
     .map((l) => l.replace(/^\s*[-*•·]\s*/, "").trim())
-    .filter((l) => l && !/主力观影设备|Apple\s*TV|Infuse|IINA|PotPlayer|\bmpv\b|播放器/i.test(l));
+    .filter(
+      (l) =>
+        l &&
+        !/主力观影设备|日常桌面观影|观影设备|待补充|\bMac\b|\biPad\b|电视|投影|Apple\s*TV|Infuse|IINA|PotPlayer|\bmpv\b|播放器/i.test(
+          l,
+        ),
+    );
   if (customToolRules.length)
     chunks.push([RULES, customToolRules.map((l) => `- ${l}`).join("\n")]);
   for (const m of memories)

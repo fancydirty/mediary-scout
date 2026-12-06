@@ -2639,6 +2639,10 @@ export function CueMessageBubble({
     }
   }
 
+  if (!isStreamingThis && !orderedBlocks.some((b) => b.kind !== "stepBoundary")) {
+    return null;
+  }
+
   return (
     <div className="group/msg flex flex-col items-start gap-2.5">
       {channelBadge ? (

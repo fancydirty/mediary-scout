@@ -33,6 +33,20 @@ const STEP2_SELECTION_TIMEOUT_MS = 25_000;
 const MAX_CANDIDATE_POOL_SIZE = 20;
 const MAX_CANDIDATES_PER_SEED_IN_POOL = 3;
 
+const activeEditionControllers = new Map<string, AbortController>();
+
+export function cancelBackgroundEditionForLiveTurn(accountId: string): void {
+  const key = accountId.trim();
+  if (!key) return;
+  const active = activeEditionControllers.get(key);
+  if (active) {
+    activeEditionControllers.delete(key);
+    const reason = new Error("Background edition curation preempted by live chat turn");
+    reason.name = "AbortError";
+    active.abort(reason);
+  }
+}
+
 export const CueEditionSourceSchema = z.enum(["llm", "fallback"]);
 export type CueEditionSource = z.infer<typeof CueEditionSourceSchema>;
 
@@ -671,15 +685,17 @@ async function planCuratorialAnglesWithLlm(input: {
   tasteSkill: string;
   memories: readonly UserMemoryRecord[];
   librarySummary: string;
+  signal?: AbortSignal | undefined;
 }): Promise<CuratorialAngle[]> {
   const memoryLines =
     input.memories.length > 0
       ? input.memories.slice(0, 30).map((m) => `- [${m.key}] ${m.content}`).join("\n")
       : "（暂无已记录记忆）";
 
+  const timeoutSig = AbortSignal.timeout(STEP1_ANGLE_TIMEOUT_MS);
   const res = await generateText({
     model: input.model,
-    abortSignal: AbortSignal.timeout(STEP1_ANGLE_TIMEOUT_MS),
+    abortSignal: input.signal ? AbortSignal.any([timeoutSig, input.signal]) : timeoutSig,
     system: [
       "你是巡影（Mediary）私人影院主厨策展人「影伴 Cue」，正在为今日刊期规划 Step 1 选片切面。",
       "请结合主人的观影画像、策展手艺书、口味记忆与片库脉络，拟定 3 到 4 个视角互补的策展切面（兼顾核心心头好与值得拓展的审美邻域，跨 movie / tv / anime 合理分布，除非主人明确排斥某类）。",
@@ -1014,6 +1030,7 @@ export interface GenerateCueEditionOptions {
   model?: LanguageModel | null | undefined;
   skipLlm?: boolean | undefined;
   nowIso?: string | undefined;
+  signal?: AbortSignal | undefined;
 }
 
 export async function generateCueEdition(
@@ -1156,7 +1173,7 @@ export async function generateCueEdition(
 
   // Step 1 · LLM Curatorial Angle Planning (with deterministic diverse fallback)
   let plannedAngles: CuratorialAngle[] = [];
-  if (model && accesses.length > 0) {
+  if (model && accesses.length > 0 && !options.signal?.aborted) {
     try {
       plannedAngles = await planCuratorialAnglesWithLlm({
         model,
@@ -1165,6 +1182,7 @@ export async function generateCueEdition(
         tasteSkill,
         memories,
         librarySummary,
+        signal: options.signal,
       });
     } catch {
       plannedAngles = [];
@@ -1315,7 +1333,7 @@ export async function generateCueEdition(
   let source: CueEditionSource = "fallback";
 
   // Step 2b · LLM Editorial Selection & Zero-Spoiler Copy
-  if (model && candidatePool.length > 0) {
+  if (model && candidatePool.length > 0 && !options.signal?.aborted) {
     try {
       const memoryLines =
         memories.length > 0
@@ -1340,9 +1358,10 @@ export async function generateCueEdition(
           } | 简介=${c.overview.slice(0, 120)}`,
       );
 
+      const step2Timeout = AbortSignal.timeout(STEP2_SELECTION_TIMEOUT_MS);
       const res = await generateText({
         model,
-        abortSignal: AbortSignal.timeout(STEP2_SELECTION_TIMEOUT_MS),
+        abortSignal: options.signal ? AbortSignal.any([step2Timeout, options.signal]) : step2Timeout,
         system: [
           "你是巡影（Mediary）私人影院主厨策展人「影伴 Cue」，正在为动态页「本期为你挑的」撰写本期最终选片单。",
           "严格遵守以下规则：",
@@ -1489,19 +1508,29 @@ export async function regenerateCueEditionIfDirty(
     return;
   }
 
-  const generated = await generateCueEdition({
-    repo,
-    accountId,
-    trackedStates,
-    ...options,
-  });
-
-  if (generated.units.length > 0 && generated.source === "llm") {
-    await repo.setAccountSetting(
+  cancelBackgroundEditionForLiveTurn(accountId);
+  const ctrl = new AbortController();
+  activeEditionControllers.set(accountId, ctrl);
+  try {
+    const generated = await generateCueEdition({
+      repo,
       accountId,
-      CUE_FEED_EDITION_SETTING_KEY,
-      JSON.stringify(generated),
-    );
+      trackedStates,
+      signal: ctrl.signal,
+      ...options,
+    });
+
+    if (!ctrl.signal.aborted && generated.units.length > 0 && generated.source === "llm") {
+      await repo.setAccountSetting(
+        accountId,
+        CUE_FEED_EDITION_SETTING_KEY,
+        JSON.stringify(generated),
+      );
+    }
+  } finally {
+    if (activeEditionControllers.get(accountId) === ctrl) {
+      activeEditionControllers.delete(accountId);
+    }
   }
 }
 
@@ -1568,20 +1597,34 @@ export async function loadOrGenerateCueEdition(options: {
     }
   }
 
-  const generated = await generateCueEdition({
-    repo,
-    accountId,
-    trackedStates: options.trackedStates,
-    progressRows: options.progressRows,
-    libraryEntries: options.libraryEntries,
-    notifications: options.notifications,
-    excludeKeys: previousKeys,
-    accesses: options.accesses,
-    fetchImpl: options.fetchImpl,
-    model: options.model,
-    skipLlm: demo,
-    nowIso: options.nowIso,
-  });
+  let bgCtrl: AbortController | null = null;
+  if (!demo && !options.forceRefresh) {
+    cancelBackgroundEditionForLiveTurn(accountId);
+    bgCtrl = new AbortController();
+    activeEditionControllers.set(accountId, bgCtrl);
+  }
+  let generated: StoredCueEdition;
+  try {
+    generated = await generateCueEdition({
+      repo,
+      accountId,
+      trackedStates: options.trackedStates,
+      progressRows: options.progressRows,
+      libraryEntries: options.libraryEntries,
+      notifications: options.notifications,
+      excludeKeys: previousKeys,
+      accesses: options.accesses,
+      fetchImpl: options.fetchImpl,
+      model: options.model,
+      skipLlm: demo,
+      nowIso: options.nowIso,
+      signal: bgCtrl?.signal,
+    });
+  } finally {
+    if (bgCtrl && activeEditionControllers.get(accountId) === bgCtrl) {
+      activeEditionControllers.delete(accountId);
+    }
+  }
 
   if (
     generated.units.length === 0 &&

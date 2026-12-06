@@ -35,6 +35,7 @@ import {
   shouldRunBackgroundReview,
   startBackgroundReview,
 } from "../../../../lib/cue/background-review";
+import { cancelBackgroundEditionForLiveTurn } from "../../../../lib/feed/edition";
 import { loadCueWorkspace, loadCueWorkspacePrefix } from "../../../../lib/cue/cue-workspace";
 import {
   CUE_COMPACT_TRIGGER_MESSAGES,
@@ -926,7 +927,9 @@ export async function POST(request: NextRequest) {
     return buildDemoReplyStream(clientMessages, lib.posterEntries, isDemoApproval, isDemoToolOutput);
   }
 
-  // Preempt any in-flight post-turn background review immediately when a new live main-thread turn arrives!
+  // Preempt any in-flight background review or background feed edition curation immediately
+  // so 1-concurrency models (e.g. glm-5.3-flash) always prioritize live user chat turns!
+  cancelBackgroundEditionForLiveTurn(accountId);
   if (!isSideThread) {
     cancelBackgroundReviewForLiveTurn(accountId);
   }
@@ -1601,6 +1604,7 @@ export async function POST(request: NextRequest) {
 
     const result = streamText({
       model,
+      maxRetries: 4,
       system: systemPrompt,
       messages: prunedModelMessages,
       abortSignal: request.signal,
