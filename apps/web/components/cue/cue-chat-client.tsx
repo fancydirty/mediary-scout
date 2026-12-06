@@ -672,6 +672,17 @@ export function CueChatClient({
         setMessagesRef.current?.((previous) => previous.filter((m) => m.id !== message.id));
         return;
       }
+      statusRef.current = "ready";
+      if (
+        !isDemoRef.current &&
+        message.parts.some(
+          (p) =>
+            p.type === "tool-manageCueFile" ||
+            (p as { toolName?: string }).toolName === "manageCueFile",
+        )
+      ) {
+        void fetchCueWorkspaceFiles().then(updateWorkspaceFiles).catch(() => undefined);
+      }
       refreshActivity();
       refreshThreadSnapshotSilently();
       if (compactionRefreshTimerRef.current) {
@@ -680,7 +691,7 @@ export function CueChatClient({
       compactionRefreshTimerRef.current = setTimeout(() => {
         compactionRefreshTimerRef.current = null;
         refreshThreadSnapshotSilently();
-      }, 3000);
+      }, 4000);
     },
   });
 
@@ -1431,14 +1442,14 @@ export function CueChatClient({
       <div className="flex min-h-0 w-full flex-1 overflow-hidden">
         {/* Main Calm Companion Chat Stage */}
         <div className="relative flex min-w-0 flex-1 flex-col">
-          {/* UI-2: Floating Glass Companion Pills over Transparent Top Gradient Scrim (ZERO double border line below CinemaShell) */}
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-[var(--m2-paper)]/92 via-[var(--m2-paper)]/45 to-transparent pt-3 pb-5">
+          {/* UI-2: Floating Glass Companion Pills over Top Gradient Scrim (ZERO double border line below CinemaShell) */}
+          <div className="pointer-events-none absolute inset-x-0 top-0 z-20 bg-[linear-gradient(to_bottom,var(--m2-paper)_0%,color-mix(in_srgb,var(--m2-paper)_86%,transparent)_58%,transparent_100%)] pt-3 pb-6">
             <div className="mx-auto flex w-full max-w-[780px] items-center justify-between gap-2 px-[var(--m2-page-gutter)]">
               <div className="flex min-w-0 flex-1 items-center">
                 <button
                   type="button"
                   onClick={() => openInspectorTo(attentionItems.length > 0 ? "attention" : "brain")}
-                  className="pointer-events-auto inline-flex h-9 min-w-0 max-w-[min(100%,340px)] cursor-pointer items-center gap-2 rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]/75 pr-3.5 pl-1.5 text-xs shadow-[0_8px_24px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:bg-[var(--m2-paper-2)]/90"
+                  className="pointer-events-auto inline-flex h-9 min-w-0 max-w-[min(100%,340px)] cursor-pointer items-center gap-2 rounded-full border border-[var(--m2-rule-subtle)] bg-[color-mix(in_srgb,var(--m2-paper-1)_88%,transparent)] pr-3.5 pl-1.5 text-xs shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md transition-colors hover:bg-[var(--m2-paper-2)]"
                 >
                   <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[radial-gradient(circle_at_30%_25%,var(--m2-accent),var(--m2-paper-3)_80%)]">
                     <Sparkles size={11} className="text-[var(--m2-accent-ink)]" aria-hidden="true" />
@@ -1471,7 +1482,7 @@ export function CueChatClient({
                     data-testid="cue-new-topic-button"
                     disabled={slashBusy}
                     onClick={() => void executeSlashFromClient("new", "", { preserveComposer: true })}
-                    className="pointer-events-auto inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]/75 px-3 text-xs font-medium text-[var(--m2-ink-2)] shadow-[0_8px_24px_rgba(0,0,0,0.2)] backdrop-blur-md transition-colors hover:bg-[var(--m2-paper-2)]/90 hover:text-[var(--m2-ink)] disabled:cursor-wait disabled:opacity-60"
+                    className="pointer-events-auto inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--m2-rule-subtle)] bg-[color-mix(in_srgb,var(--m2-paper-1)_88%,transparent)] px-3 text-xs font-medium text-[var(--m2-ink-2)] shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)] disabled:cursor-wait disabled:opacity-60"
                   >
                     <Plus size={13} aria-hidden="true" />
                     <span>新话题</span>
@@ -1482,10 +1493,10 @@ export function CueChatClient({
                   type="button"
                   aria-label={inspectorOpen ? "收起影伴档案面板" : "打开影伴档案面板"}
                   onClick={() => setInspectorVisible(!inspectorOpen)}
-                  className={`pointer-events-auto relative inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--m2-rule-subtle)] px-3 text-xs font-medium shadow-[0_8px_24px_rgba(0,0,0,0.2)] backdrop-blur-md transition-colors ${
+                  className={`pointer-events-auto relative inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--m2-rule-subtle)] px-3 text-xs font-medium shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md transition-colors ${
                     inspectorOpen
                       ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
-                      : "bg-[var(--m2-paper-1)]/75 text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-2)]/90 hover:text-[var(--m2-ink)]"
+                      : "bg-[color-mix(in_srgb,var(--m2-paper-1)_88%,transparent)] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
                   }`}
                 >
                   <PanelRight size={14} aria-hidden="true" />
