@@ -1,4 +1,5 @@
 import type { AuditEvent } from "../domain.js";
+import { NO_SEARCH_SOURCE_MESSAGE } from "../resource-source-health.js";
 
 /**
  * 搜索源故障判定 —— `transfer-block.ts` 的搜索层孪生兄弟。
@@ -47,6 +48,10 @@ export function classifySearchSourceFault(
   if (relevant.length === 0) {
     return null;
   }
+  // NO_SEARCH_SOURCE is a static configuration fault, not a transient outage.
+  if (relevant.some((event) => event.data?.["errorCode"] === "NO_SEARCH_SOURCE")) {
+    return { reason: NO_SEARCH_SOURCE_MESSAGE, sources: [], status: "unhealthy" };
+  }
   // 只有「拒绝上报」才代表整轮证据全不健康。单条 search_source_unhealthy 可能
   // 只是某一次搜索赶上抖动，之后又搜到了东西 —— 那种情况下报源故障是过度判定。
   const refused = relevant.find((event) => event.type === REFUSED_EVENT);
@@ -59,7 +64,7 @@ export function classifySearchSourceFault(
   // 协议不匹配时应检查配置；网络不可用时应等恢复或换源。
   const isProtocol = status.includes("protocol_error") && !status.includes("unreachable");
   const reason = status === "unhealthy" && sources.length === 0
-    ? "本轮没有配置搜索源，未执行搜索。请在设置中配置搜索源后重试。"
+    ? NO_SEARCH_SOURCE_MESSAGE
     : isProtocol
       ? `${named} 的响应不符合预期的接口格式（地址可能指向了别的服务），本轮没能取回任何候选。请检查搜索源地址后重试。`
       : `${named} 本轮连不上，没能取回任何候选。已按「搜索源不可用」收尾，资源留待源恢复后自动重试。`;

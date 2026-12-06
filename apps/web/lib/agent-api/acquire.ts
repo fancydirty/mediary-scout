@@ -1,5 +1,5 @@
 import { createTmdbSearchProvider, type MediaSearchProvider } from "@media-track/workflow";
-import { getTmdbAccesses, getAccountScopedSettings, queueCandidateTracking } from "../workflow-runtime";
+import { getTmdbAccesses, getAccountScopedSettings, queueCandidateTracking, type DiscoveryEligibilityFailureCode } from "../workflow-runtime";
 
 export interface AcquireInput {
   query: string;
@@ -16,6 +16,7 @@ export interface AcquireResult {
   message: string;
   workflowRunId?: string | null;
   trackedSeasonId?: string;
+  code?: DiscoveryEligibilityFailureCode;
 }
 
 function normalizeExactTitle(value: string | null | undefined): string {
@@ -30,7 +31,7 @@ function normalizeExactTitle(value: string | null | undefined): string {
  */
 export async function acquireMedia(input: AcquireInput, accountId: string): Promise<AcquireResult> {
   if (input.tmdbId) {
-    return queueByTmdbId(input.tmdbId, input.type ?? "tv", input.season, input.storageId);
+    return queueByTmdbId(accountId, input.tmdbId, input.type ?? "tv", input.season, input.storageId);
   }
 
   const provider = await getTmdbSearchProvider(accountId);
@@ -59,7 +60,7 @@ export async function acquireMedia(input: AcquireInput, accountId: string): Prom
 
   if (exactMatches.length === 1) {
     const exact = exactMatches[0]!;
-    return queueByTmdbId(exact.tmdbId, exact.mediaType, input.season, input.storageId, {
+    return queueByTmdbId(accountId, exact.tmdbId, exact.mediaType, input.season, input.storageId, {
       title: exact.title,
       year: exact.year,
     });
@@ -78,6 +79,7 @@ export async function acquireMedia(input: AcquireInput, accountId: string): Prom
 }
 
 async function queueByTmdbId(
+  accountId: string,
   tmdbId: number,
   type: "tv" | "movie",
   season: number | null | undefined,
@@ -90,7 +92,7 @@ async function queueByTmdbId(
   const candidateId =
     type === "movie" ? `tmdb_movie_${tmdbId}` : `tmdb_tv_${tmdbId}_s${season ?? 1}`;
 
-  const result = await queueCandidateTracking(candidateId, storageId ?? undefined);
+  const result = await queueCandidateTracking(candidateId, storageId ?? undefined, accountId);
 
   const matched = {
     tmdbId,
@@ -100,7 +102,10 @@ async function queueByTmdbId(
   };
 
   if (result.status === "unsupported") {
-    return { status: "unsupported", message: result.message ?? "不支持的获取目标。", matched };
+    return {
+      status: "unsupported", message: result.message, matched,
+      ...(result.code ? { code: result.code } : {}),
+    };
   }
   if (result.status === "already_tracked") {
     return { status: "already_tracked", message: "已在追踪，后台会继续按缺集状态检查。", matched };

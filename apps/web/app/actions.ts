@@ -3,6 +3,8 @@
 import { revalidatePath } from "next/cache";
 import { queueCandidateSeries, queueCandidateTracking, reserveCandidate } from "../lib/workflow-runtime";
 import { assertNotDemo } from "../lib/demo-mode";
+import { addOrUpdateConnector, removeConnector, reprobeConnector, setConnectorEnabled } from "../lib/connector-registry";
+import type { DiscoveryEligibilityFailureCode } from "../lib/workflow-runtime";
 
 /**
  * Acquire-time LLM pre-check (issue #52) — NARROWED with the shipped free preset:
@@ -15,6 +17,39 @@ async function acquireLlmNotConfigured(): Promise<RequestTrackingActionResult | 
   const { getCurrentAccountId, acquireLlmPreflightError } = await import("../lib/workflow-runtime");
   const message = await acquireLlmPreflightError(await getCurrentAccountId());
   return message ? { status: "llm_not_configured", message } : null;
+}
+
+async function mutateConnectorForOwner<T>(
+  mutate: (repository: ReturnType<typeof import("../lib/workflow-runtime").getWorkflowRepository>, accountId: string) => Promise<T>,
+): Promise<T | { ok: false; message: string }> {
+  assertNotDemo();
+  try {
+    const { requireAuthenticatedAccountId, isAccountOwner, getWorkflowRepository } = await import("../lib/workflow-runtime");
+    const accountId = await requireAuthenticatedAccountId();
+    const repo = getWorkflowRepository();
+    if (!(await isAccountOwner(accountId, repo))) return { ok: false, message: "仅站点所有者可以管理资源连接器。" };
+    const result = await mutate(repo, accountId);
+    revalidatePath("/settings");
+    return result;
+  } catch {
+    return { ok: false, message: "无法更新资源连接器，请稍后重试。" };
+  }
+}
+
+export async function addConnectorAction(input: { baseUrl: string; bearerToken?: string }) {
+  return mutateConnectorForOwner((repo, accountId) => addOrUpdateConnector(repo, accountId, input));
+}
+
+export async function toggleConnectorAction(input: { connectorId: string; enabled: boolean }) {
+  return mutateConnectorForOwner((repo, accountId) => setConnectorEnabled(repo, accountId, input.connectorId, input.enabled));
+}
+
+export async function reprobeConnectorAction(connectorId: string) {
+  return mutateConnectorForOwner((repo, accountId) => reprobeConnector(repo, accountId, connectorId));
+}
+
+export async function removeConnectorAction(connectorId: string) {
+  return mutateConnectorForOwner((repo, accountId) => removeConnector(repo, accountId, connectorId));
 }
 
 export interface TestStorageConnectionResult {
@@ -177,6 +212,7 @@ export interface RequestTrackingActionResult {
     // (NOT flipped to 获取中/已请求) — it is a not-started result, like `unsupported`.
     | "llm_not_configured";
   message: string;
+  code?: DiscoveryEligibilityFailureCode;
 }
 
 export async function requestTrackingAction(input?: {
@@ -241,12 +277,7 @@ export async function requestTrackingAction(input?: {
         message: "获取任务已在运行中，不会重复创建。",
       };
     }
-    if (request.status === "unsupported") {
-      return {
-        status: "unsupported",
-        message: request.message,
-      };
-    }
+    if (request.status === "unsupported") return request;
 
     revalidatePath("/");
     return {
@@ -280,9 +311,7 @@ export async function requestSeriesAction(input: {
   if (request.status === "already_running") {
     return { status: "active_workflow", message: "全剧获取任务已在运行中。" };
   }
-  if (request.status === "unsupported") {
-    return { status: "unsupported", message: request.message };
-  }
+  if (request.status === "unsupported") return request;
   revalidatePath("/");
   return { status: "requested", message: "全剧获取已加入后台队列。" };
 }
@@ -363,9 +392,7 @@ export async function requestSeasonAction(input: {
   if (request.status === "already_running") {
     return { status: "active_workflow", message: "本季获取任务已在运行中。" };
   }
-  if (request.status === "unsupported") {
-    return { status: "unsupported", message: request.message };
-  }
+  if (request.status === "unsupported") return request;
   revalidatePath(`/show/${input.tmdbId}`);
   revalidatePath("/");
   return { status: "requested", message: `第 ${input.seasonNumber} 季已加入后台队列。` };
@@ -393,9 +420,7 @@ export async function requestRemainingAction(input: {
   if (request.status === "already_running") {
     return { status: "active_workflow", message: "获取任务已在运行中。" };
   }
-  if (request.status === "unsupported") {
-    return { status: "unsupported", message: request.message };
-  }
+  if (request.status === "unsupported") return request;
   revalidatePath(`/show/${input.tmdbId}`);
   revalidatePath("/");
   return { status: "requested", message: "剩余季已加入后台队列。" };
@@ -1597,6 +1622,9 @@ export async function postUserMessageAction(
     if (!work) return { success: false, message: MESSAGE_NOT_TRACKED };
     const { pickWorkForMessage } = await import("../lib/user-message-server");
     const targetWork = (await pickWorkForMessage({ repo, scope, works, states, episodeTags: input.episodeTags })) ?? work;
+    const { buildReplacementDiscoveryGuard } = await import("../lib/workflow-runtime");
+    const eligible = await buildReplacementDiscoveryGuard(repo)(targetWork);
+    if (!eligible.allowed) return { success: false, message: eligible.message, ...(eligible.code ? { code: eligible.code } : {}) };
     await repo.createUserMessage({ ...targetWork, body: checked.body, episodeTags: input.episodeTags, now: new Date().toISOString() });
     return { success: true };
   } catch (error) {
@@ -1652,9 +1680,6 @@ export async function processMessagesNowAction(
   try {
     const { repo, work, works } = await messageWorkFor(input);
     if (!work) return { success: false, message: MESSAGE_NOT_TRACKED };
-    // Like every acquire entry point: never queue a run that can only fail in the worker.
-    const preflight = await acquireLlmNotConfigured();
-    if (preflight) return { success: false, message: preflight.message };
     const [storages, messageLists] = await Promise.all([
       repo.listConnectedStorages(work.accountId),
       Promise.all(works.map((candidateWork) => repo.listUserMessages(candidateWork))),
@@ -1667,6 +1692,15 @@ export async function processMessagesNowAction(
       const drive = storages.find((s) => s.id === candidateWork.drive);
       if (drive?.status === "frozen") return { success: false, message: "这块网盘登录已失效，重新绑定后再处理" };
     }
+    const { buildReplacementDiscoveryGuard } = await import("../lib/workflow-runtime");
+    const checkAcquisition = buildReplacementDiscoveryGuard(repo);
+    for (const candidateWork of checkWorks) {
+      const eligible = await checkAcquisition(candidateWork);
+      if (!eligible.allowed) return { success: false, message: eligible.message, ...(eligible.code ? { code: eligible.code } : {}) };
+    }
+    // Like every acquire entry point: never queue a run that can only fail in the worker.
+    const preflight = await acquireLlmNotConfigured();
+    if (preflight) return { success: false, message: preflight.message };
     const { queueReplaceRequest } = await import("@media-track/workflow");
     const nowIso = new Date().toISOString();
     const markedCounts = await Promise.all(
@@ -1677,8 +1711,12 @@ export async function processMessagesNowAction(
       return { success: true, status: "nothing_waiting" };
     }
     const results = await Promise.all(
-      targetWorks.map((targetWork) => queueReplaceRequest({ repository: repo, work: targetWork, origin: "user" })),
+      targetWorks.map((targetWork) => queueReplaceRequest({ repository: repo, work: targetWork, origin: "user", checkAcquisition })),
     );
+    if (results.every((r) => r.status !== "queued" && r.status !== "already_running")) {
+      const blocked = results.find((r) => r.status === "unsupported");
+      if (blocked) return { success: false, message: blocked.message, ...(blocked.code ? { code: blocked.code } : {}) };
+    }
     if (results.every((r) => r.status === "not_tracked")) {
       return { success: false, message: MESSAGE_NOT_TRACKED };
     }

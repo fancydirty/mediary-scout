@@ -70,6 +70,10 @@ blocked.addAddress("fd00:ec2::254", "ipv6");
 blocked.addSubnet("2001::", 32, "ipv6");
 blocked.addSubnet("2002::", 16, "ipv6");
 
+const loopback = new BlockList();
+loopback.addSubnet("127.0.0.0", 8, "ipv4");
+loopback.addAddress("::1", "ipv6");
+
 const local = new BlockList();
 for (const [ip, prefix] of [["10.0.0.0", 8], ["127.0.0.0", 8], ["172.16.0.0", 12], ["192.168.0.0", 16], ["100.64.0.0", 10]] as const) {
   local.addSubnet(ip, prefix, "ipv4");
@@ -123,12 +127,19 @@ export async function validateAndResolveDiscoveryEndpoint(
   if (policies.has("blocked") || policies.size > 1 || (first.family !== 4 && first.family !== 6)) {
     throw new DiscoveryEndpointError("ssrf_blocked", "Discovery host resolved to a prohibited address or to mixed public and private addresses");
   }
+  const port = url.port || (url.protocol === "https:" ? "443" : "80");
+  if (port === (process.env.PORT?.trim() || "3000") && addresses.some(({ address, family }) =>
+    loopback.check(address, family === 4 ? "ipv4" : "ipv6"))) {
+    throw new DiscoveryEndpointError("ssrf_blocked", "Discovery endpoint cannot use Mediary's own listening port");
+  }
   return { url, hostname, address: first.address, family: first.family, addresses, privateNetwork: policies.has("private") };
 }
 
 export interface FetchDiscoveryJsonOptions extends DiscoveryEndpointOptions {
   /** Credentials are allowed only at this origin, regardless of the route. */
   expectedOrigin?: string;
+  /** A configuration probe must refuse, not silently omit, a supplied token. */
+  rejectPublicHttpToken?: boolean;
   body?: object;
   maxRequestBytes?: number;
   maxBytes: number;
@@ -148,9 +159,12 @@ export async function fetchDiscoveryJson(url: string, options: FetchDiscoveryJso
     headers["Content-Type"] = "application/json";
     headers["Content-Length"] = String(Buffer.byteLength(body));
   }
-  if (options.bearerToken && options.expectedOrigin === endpoint.url.origin &&
-      (endpoint.url.protocol === "https:" || endpoint.privateNetwork)) {
-    headers["Authorization"] = `Bearer ${options.bearerToken}`;
+  if (options.bearerToken && options.expectedOrigin === endpoint.url.origin) {
+    if (endpoint.url.protocol === "https:" || endpoint.privateNetwork) {
+      headers["Authorization"] = `Bearer ${options.bearerToken}`;
+    } else if (options.rejectPublicHttpToken) {
+      throw new DiscoveryEndpointError("invalid_url", "公网资源连接器使用 Bearer Token 时必须使用 HTTPS。");
+    }
   }
   const method = body === undefined ? "GET" : "POST";
   try {
@@ -255,7 +269,9 @@ export async function probeConnectorManifest(baseUrl: string, options: Discovery
   try {
     const normalizedBaseUrl = normalizeDiscoveryBaseUrl(baseUrl);
     const origin = new URL(normalizedBaseUrl).origin;
-    const json = await fetchDiscoveryJson(`${normalizedBaseUrl}/manifest.json`, { ...options, ...DISCOVERY_LIMITS.manifest, expectedOrigin: origin });
+    const json = await fetchDiscoveryJson(`${normalizedBaseUrl}/manifest.json`, {
+      ...options, ...DISCOVERY_LIMITS.manifest, expectedOrigin: origin, rejectPublicHttpToken: true,
+    });
     const parsed = ConnectorManifestSchema.safeParse(json);
     return parsed.success
       ? { ok: true, normalizedBaseUrl, origin, manifest: parsed.data }

@@ -1,0 +1,253 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NextRequest } from "next/server";
+import {
+  createSubtitleProviderFromConfig,
+  DEFAULT_ACCOUNT_ID,
+  enqueueUrgentReplaceRequests,
+  queueReplaceRequest,
+  reserveMovie,
+  type ConnectorManifest,
+  type WorkflowRepository,
+} from "@media-track/workflow";
+import { addOrUpdateConnector, listConnectorsForUi, resetConnectorProbeRateLimitForTests, setConnectorEnabled } from "./connector-registry";
+
+vi.mock("next/server", async (importOriginal) => ({
+  ...await importOriginal<typeof import("next/server")>(), connection: async () => undefined,
+}));
+vi.mock("server-only", () => ({}));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+vi.mock("./agent-api/guard", () => ({ agentApiGuard: async () => null }));
+vi.mock("./agent-api/owner", () => ({ getOwnerAccountId: async () => "acct_owner" }));
+
+const manifest: ConnectorManifest = {
+  protocol: "mediary-connector", protocolVersion: 1, name: "Local suite connector", version: "1.0.0",
+  capabilities: { media: ["115", "magnet"], subtitles: "text-v1" },
+};
+const live = { NODE_ENV: "test", MEDIA_TRACK_WORKFLOW_ADAPTER: "connector" } as const;
+const now = "2026-06-01T01:00:00.000Z";
+const accountId = DEFAULT_ACCOUNT_ID;
+
+async function attachDrive(repo: WorkflowRepository, provider: "pan115" | "quark", owner = accountId) {
+  if (!(await repo.getAccountById(owner))) await repo.createAccount({
+    id: owner, username: owner, groupId: null, passwordHash: "unused", isOwner: true, createdAt: now,
+  });
+  const id = `cs_${owner}_${provider}`;
+  await repo.upsertConnectedStorage({ id, accountId: owner, provider, providerUid: id, payload: { cookie: "session" }, createdAt: now });
+  return id;
+}
+
+function probeMedia(media: ConnectorManifest["capabilities"]["media"]) {
+  return {
+    lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+    fetchImpl: async () => Response.json({ ...manifest, capabilities: { ...manifest.capabilities, media } }),
+  };
+}
+
+async function trackedMovie(repo: WorkflowRepository, drive: string, owner = accountId, tmdbId = 1) {
+  const titleKey = `tmdb_movie_${tmdbId}`;
+  await reserveMovie({
+    repository: repo, accountId: owner, connectedStorageId: drive,
+    title: { id: titleKey, tmdbId, type: "movie", title: "Film", originalTitle: "Film", year: 2026, aliases: [] },
+  });
+  return { accountId: owner, drive, titleKey };
+}
+
+describe("discovery configuration at the queue and provider boundaries", () => {
+  let rt: typeof import("./workflow-runtime");
+  let repo: WorkflowRepository;
+  beforeEach(async () => {
+    for (const key of ["PANSOU_BASE_URL", "HAISOU_API_KEY", "PROWLARR_BASE_URL", "PROWLARR_API_KEY", "PAN115_COOKIE", "MEDIA_TRACK_POSTGRES_URL", "MEDIA_TRACK_DEMO_MODE", "MEDIA_TRACK_SEARCH_PROVIDER"]) vi.stubEnv(key, undefined);
+    vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+    vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "connector");
+    vi.stubEnv("MEDIA_TRACK_AGENT_ADAPTER", "vercel-ai");
+    vi.stubEnv("MEDIA_TRACK_STORAGE_ADAPTER", "fake");
+    vi.resetModules();
+    resetConnectorProbeRateLimitForTests();
+    rt = await import("./workflow-runtime");
+    repo = rt.getWorkflowRepository();
+  });
+  afterEach(() => {
+    (repo as WorkflowRepository & { close?: () => void }).close?.();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it("distinguishes empty registry, subtitle-only, disabled, and incompatible media connectors", async () => {
+    await attachDrive(repo, "quark");
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toMatchObject({ eligible: false, code: "no_connector_configured" });
+    const subtitleOnly = await addOrUpdateConnector(repo, accountId, { baseUrl: "https://subs.example" }, probeMedia([]));
+    if (!subtitleOnly.ok) throw new Error(subtitleOnly.message);
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toMatchObject({ eligible: false, code: "subtitle_only_connector" });
+    await setConnectorEnabled(repo, accountId, subtitleOnly.item.id, false);
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toMatchObject({ eligible: false, code: "all_connectors_disabled" });
+    await addOrUpdateConnector(repo, accountId, { baseUrl: "https://media.example" }, probeMedia(["115"]));
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toMatchObject({ eligible: false, code: "drive_channel_mismatch" });
+    await addOrUpdateConnector(repo, accountId, { baseUrl: "https://quark.example" }, probeMedia(["quark"]));
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toEqual({ eligible: true, channels: ["quark"] });
+  });
+
+  it("allows Prowlarr for 115 but not pinned Quark, and excludes frozen 115 from the union", async () => {
+    const pan = await attachDrive(repo, "pan115");
+    const quark = await attachDrive(repo, "quark");
+    await repo.setAccountSetting(accountId, "prowlarr_base_url", "https://indexer.example");
+    await repo.setAccountSetting(accountId, "prowlarr_api_key", "key");
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toEqual({ eligible: true, channels: ["magnet"] });
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live, targetStorageProvider: "pan115" })).resolves.toEqual({ eligible: true, channels: ["magnet"] });
+    await expect(rt.queueCandidateTracking("tmdb_movie_1", quark, accountId)).resolves.toMatchObject({ status: "unsupported", code: "drive_channel_mismatch", message: expect.stringContaining("磁力") });
+    await repo.setConnectedStorageStatus(pan, "frozen", "expired", now);
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toMatchObject({ eligible: false, code: "drive_channel_mismatch" });
+    expect((await rt.getWorkerResourceProvider(rt.getAccountScopedSettings(accountId), "pan115")).constructor.name).toBe("ProwlarrResourceProvider");
+    expect(await (await rt.getWorkerResourceProvider(rt.getAccountScopedSettings(accountId), "quark")).search({ keyword: "Movie" })).toMatchObject({ sourceHealth: { errorCode: "NO_SEARCH_SOURCE" } });
+  });
+
+  it("does not infer a drive from Prowlarr or legacy configuration unless the env cookie exists", async () => {
+    await repo.setSetting("prowlarr_base_url", "https://indexer.example");
+    await repo.setSetting("prowlarr_api_key", "key");
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toEqual({ eligible: true });
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: { ...live, PAN115_COOKIE: "\n cookie " } })).resolves.toEqual({ eligible: true, channels: ["magnet"] });
+    await expect(rt.queueCandidateTracking("tmdb_movie_1", undefined, accountId)).resolves.toEqual({ status: "unsupported", message: expect.stringContaining("尚未连接可用网盘") });
+  });
+
+  it("keeps explicitly configured legacy share sources until their migration", async () => {
+    await attachDrive(repo, "quark");
+    await repo.setAccountSetting(accountId, "pansou_base_url", "https://legacy.example");
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toEqual({ eligible: true, channels: ["quark"] });
+    await repo.setAccountSetting(accountId, "pansou_base_url", "");
+    await repo.setAccountSetting(accountId, "haisou_api_key", "local-key");
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toEqual({ eligible: true, channels: ["quark"] });
+  });
+
+  it("preserves explicit fake search even with live 115 storage and infers live search only for blank settings", async () => {
+    vi.stubEnv("MEDIA_TRACK_STORAGE_ADAPTER", "115");
+    vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "fake");
+    const drives = vi.spyOn(repo, "listConnectedStorages");
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId)).resolves.toEqual({ eligible: true });
+    expect(drives).not.toHaveBeenCalled();
+    expect((await rt.getWorkerResourceProvider(rt.getAccountScopedSettings(accountId))).constructor.name).toBe("FakeResourceProvider");
+    await attachDrive(repo, "pan115");
+    await expect(rt.queueCandidateTracking("tmdb_movie_1311031", undefined, accountId)).resolves.toMatchObject({ status: "queued" });
+    vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "  ");
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId)).resolves.toMatchObject({ eligible: false, code: "no_connector_configured" });
+  });
+
+  it("refuses movie, season, series and replacement reservations and skips their scheduled or urgent runs", async () => {
+    const drive = await attachDrive(repo, "pan115");
+    const work = await trackedMovie(repo, drive);
+    await trackedMovie(repo, drive, accountId, 2); // ordinary patrol target, with no pending replacement
+    const reserve = vi.spyOn(repo, "reserveWorkflowRun");
+    const sourceFetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network"));
+    const blocked = { status: "unsupported", code: "no_connector_configured", message: expect.stringContaining("设置 → 资源与服务") };
+    await expect(rt.queueCandidateTracking("tmdb_movie_1", drive, accountId)).resolves.toEqual(blocked);
+    await expect(rt.queueCandidateTracking("tmdb_tv_1_s1", drive, accountId)).resolves.toEqual(blocked);
+    await expect(rt.queueCandidateSeries("tmdb_tv_1_s1", drive, accountId)).resolves.toEqual(blocked);
+    const { queueRemainingSeasons } = await import("./library-catalog");
+    await expect(queueRemainingSeasons(1396, drive)).resolves.toEqual(blocked);
+    const checkAcquisition = rt.buildReplacementDiscoveryGuard(repo);
+    await expect(queueReplaceRequest({ repository: repo, work, checkAcquisition })).resolves.toEqual({ ...blocked, workflowRunId: null });
+    await repo.createUserMessage({ ...work, body: "换源", episodeTags: ["MOVIE"], now });
+    await repo.markUserMessagesUrgent({ ...work, now });
+    await expect(enqueueUrgentReplaceRequests({ repository: repo, checkAcquisition })).resolves.toBe(0);
+    // Do not even resolve a half-configured model for an ineligible account.
+    await repo.setAccountSetting(accountId, rt.LLM_BASE_URL_SETTING_KEY, "https://model.example");
+    await expect(rt.runScheduledType3({ force: true })).resolves.toEqual({ outcomes: [] });
+    expect(reserve).not.toHaveBeenCalled();
+    expect(sourceFetch).not.toHaveBeenCalled();
+  });
+
+  it("returns an HTTP 409 with the owner account's connector error, not the default account's config", async () => {
+    const owner = "acct_owner";
+    const ownerDrive = await attachDrive(repo, "quark", owner);
+    await attachDrive(repo, "pan115");
+    await repo.setAccountSetting(accountId, "pansou_base_url", "https://legacy.example");
+    const reserve = vi.spyOn(repo, "reserveWorkflowRun");
+    const { POST } = await import("../app/api/agent/acquire/route");
+    const response = await POST(new NextRequest("http://localhost/api/agent/acquire", {
+      method: "POST", body: JSON.stringify({ tmdbId: 1, type: "movie", storageId: ownerDrive }),
+    }));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: "no_connector_configured", message: expect.stringContaining("设置 → 资源与服务") });
+    expect(reserve).not.toHaveBeenCalled();
+  });
+
+  it("refuses connector actions in demo mode before probing", async () => {
+    vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "1");
+    const { addConnectorAction, toggleConnectorAction, reprobeConnectorAction, removeConnectorAction } = await import("../app/actions");
+    await expect(addConnectorAction({ baseUrl: "https://no-request.example" })).rejects.toThrow();
+    await expect(toggleConnectorAction({ connectorId: "test", enabled: true })).rejects.toThrow();
+    await expect(reprobeConnectorAction("test")).rejects.toThrow();
+    await expect(removeConnectorAction("test")).rejects.toThrow();
+    expect(await listConnectorsForUi(repo, accountId)).toEqual([]);
+  });
+
+  it("searches a real local media/subtitle connector with the matching channels, stores health, and accepts stateless subtitle tickets only at that revision", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "mediary-discovery-"));
+    vi.stubEnv("MEDIA_TRACK_DATA_DIR", dataDir);
+    const requests: Array<{ path?: string; auth?: string; body?: unknown }> = [];
+    const server = createServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const payload = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined;
+      requests.push({ ...(req.url ? { path: req.url } : {}), ...(req.headers.authorization ? { auth: req.headers.authorization } : {}), ...(payload ? { body: payload } : {}) });
+      res.setHeader("content-type", "application/json");
+      if (req.url === "/manifest.json") res.end(JSON.stringify(manifest));
+      else if (req.url === "/search") res.end(JSON.stringify({ status: "degraded", reason: "timeout", results: [{ kind: "magnet", title: "Test", infoHash: "a".repeat(40) }] }));
+      else if (req.url === "/subtitles/search") res.end(JSON.stringify({ status: "ok", results: [{ ref: "zh_sub", title: "Subtitle", lang: "zh" }] }));
+      else if (req.url === "/subtitles/fetch") res.end(JSON.stringify({ filename: "film.S02E04.srt", text: "1\n00:00:01,000 --> 00:00:03,000\n字幕\n" }));
+      else { res.statusCode = 404; res.end(); }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const { addConnectorAction, toggleConnectorAction, removeConnectorAction } = await import("../app/actions");
+      const connected = await addConnectorAction({ baseUrl, bearerToken: "local-key" });
+      if (!connected.ok) throw new Error(connected.message);
+      const scoped = rt.getAccountScopedSettings(accountId);
+      const provider = await rt.getWorkerResourceProvider(scoped, "pan115");
+      const mediaContext = { tmdbId: 123, mediaType: "tv" as const, season: 2 };
+      await expect(provider.search({ keyword: "Test", mediaContext })).resolves.toMatchObject({
+        candidates: [{ type: "magnet", title: "Test" }],
+        sourceHealth: { status: "degraded" },
+      });
+      expect((await listConnectorsForUi(repo, accountId))[0]).toMatchObject({ lastHealth: { status: "degraded", message: "timeout" }, rev: 1 });
+      const config = await rt.getAccountSubtitleConfig(scoped, repo);
+      expect(config.connectors).toMatchObject([{ connectorId: connected.item.id, configRev: 1, accountId, expectedOrigin: baseUrl }]);
+      const { GET, POST } = await import("../app/api/subtitles/assrt/route");
+      const path = "http://localhost/api/subtitles/assrt";
+      const search = await GET(new NextRequest(`${path}?q=Test&tmdbId=123&mediaType=tv&seasonNumber=2&episodeNumber=4`));
+      const { candidates: [subtitle] } = await search.json();
+      expect(subtitle).toMatchObject({ source: "connector", externalId: expect.any(String) });
+      const importSubtitle = (externalId: string | undefined) => POST(new NextRequest(path, {
+        method: "POST", headers: { origin: "http://localhost", host: "localhost" },
+        body: JSON.stringify({ tmdbId: 123, mediaType: "tv", seasonNumber: 2, episodeCode: "S02E04", candidateId: subtitle.id, source: subtitle.source, externalId }),
+      }));
+      expect((await importSubtitle(undefined)).status).toBe(400);
+      const imported = await importSubtitle(subtitle.externalId);
+      expect(imported.status).toBe(200);
+      expect(await imported.json()).toMatchObject({ ok: true, landedCount: 1, subtitles: [{ source: "connector" }] });
+      expect(await toggleConnectorAction({ connectorId: connected.item.id, enabled: false })).toMatchObject({ ok: true });
+      expect(createSubtitleProviderFromConfig(await rt.getAccountSubtitleConfig(scoped, repo))).toBeNull();
+      expect(await toggleConnectorAction({ connectorId: connected.item.id, enabled: true })).toMatchObject({ ok: true });
+      expect((await importSubtitle(subtitle.externalId)).status).toBe(422);
+      expect(requests).toEqual([
+        { path: "/manifest.json", auth: "Bearer local-key" },
+        { path: "/search", auth: "Bearer local-key", body: { keyword: "Test", mediaContext, channels: ["115", "magnet"] } },
+        { path: "/subtitles/search", auth: "Bearer local-key", body: { keyword: "Test", mediaContext, episode: 4 } },
+        { path: "/subtitles/fetch", auth: "Bearer local-key", body: { ref: "zh_sub" } },
+      ]);
+      const { readAgentConfig } = await import("./agent-api/config-io");
+      const configView = await readAgentConfig(accountId);
+      expect(configView.connectors).toMatchObject([{ id: connected.item.id, hasToken: true, manifest }]);
+      expect(JSON.stringify(configView)).not.toContain("local-key");
+      expect(await removeConnectorAction(connected.item.id)).toEqual({ ok: true });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+});

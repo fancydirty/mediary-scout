@@ -1,5 +1,7 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
+  CONNECTOR_SYNTHETIC_MAX_ID,
+  CONNECTOR_SYNTHETIC_MIN_ID,
   createSubtitleProviderFromConfig,
   hasAnySubtitleSource,
   ingestAssrtSubtitlePackage,
@@ -26,7 +28,7 @@ const MAX_ASSRT_JSON_BODY_BYTES = 64 * 1024;
 
 function parseCandidateSource(raw: unknown): SubtitleCandidateSource | null {
   if (raw === undefined || raw === null || raw === "") return "assrt";
-  if (raw === "subdl" || raw === "assrt" || raw === "xunlei") return raw;
+  if (raw === "subdl" || raw === "assrt" || raw === "xunlei" || raw === "connector") return raw;
   return null;
 }
 
@@ -46,20 +48,20 @@ export async function GET(request: NextRequest) {
   const subtitleCfg = await getAccountSubtitleConfig(getAccountScopedSettings(auth.accountId));
   if (!hasAnySubtitleSource(subtitleCfg)) {
     return NextResponse.json(
-      { error: "当前所有字幕来源均已关闭，请在设置页开启迅雷免 Key 字幕或填入 assrt.net / SubDL 密钥" },
+      { error: "当前所有字幕来源均已关闭，请前往「设置 → 资源与服务」添加字幕连接器或配置其他字幕来源。" },
       { status: 400, headers: SUBTITLE_NO_STORE },
     );
   }
 
   const tmdbIdParam = parsePositiveInt(request.nextUrl.searchParams.get("tmdbId"));
   const mediaTypeParam = parseSubtitleMediaType(request.nextUrl.searchParams.get("mediaType"));
-  const seasonParam = parsePositiveInt(request.nextUrl.searchParams.get("seasonNumber"));
+  const seasonParam = parseSeasonNumber(request.nextUrl.searchParams.get("seasonNumber"));
   const episodeParam = parsePositiveInt(request.nextUrl.searchParams.get("episodeNumber"));
   const provider = createSubtitleProviderFromConfig({
     ...subtitleCfg,
     ...(tmdbIdParam ? { tmdbId: tmdbIdParam } : {}),
     ...(mediaTypeParam ? { mediaType: mediaTypeParam } : {}),
-    ...(seasonParam ? { seasonNumber: seasonParam } : {}),
+    ...(seasonParam !== null ? { seasonNumber: seasonParam } : {}),
     ...(episodeParam ? { episodeNumber: episodeParam } : {}),
     signal: request.signal,
   });
@@ -107,37 +109,24 @@ export async function POST(request: NextRequest) {
   }
 
   const source = parseCandidateSource(body["source"]);
-  if (!source) {
+  const isConnectorId = candidateId >= CONNECTOR_SYNTHETIC_MIN_ID && candidateId <= CONNECTOR_SYNTHETIC_MAX_ID;
+  if (!source || isConnectorId !== (source === "connector")) {
     return NextResponse.json(
-      { error: "无效的字幕来源参数（仅支持 xunlei / assrt / subdl）" },
+      { error: "字幕候选与来源不匹配（支持 connector / xunlei / assrt / subdl）" },
       { status: 400, headers: SUBTITLE_NO_STORE },
     );
   }
   const externalId =
     typeof body["externalId"] === "string" && body["externalId"].trim()
-      ? body["externalId"].trim().slice(0, 512)
+      ? body["externalId"].trim().slice(0, source === "connector" ? 4140 : 512)
       : undefined;
   const filenameHint =
     typeof body["filenameHint"] === "string" && body["filenameHint"].trim()
       ? body["filenameHint"].trim().slice(0, 200)
       : undefined;
-  if ((source === "subdl" || source === "xunlei") && !externalId) {
+  if ((source === "subdl" || source === "xunlei" || source === "connector") && !externalId) {
     return NextResponse.json(
       { error: "缺少有效的字幕候选 externalId" },
-      { status: 400, headers: SUBTITLE_NO_STORE },
-    );
-  }
-
-  const subtitleCfg = await getAccountSubtitleConfig(getAccountScopedSettings(auth.accountId));
-  const provider = createSubtitleProviderFromConfig({
-    ...subtitleCfg,
-    tmdbId,
-    mediaType,
-    signal: request.signal,
-  });
-  if (!provider) {
-    return NextResponse.json(
-      { error: "当前所有字幕来源均已关闭，请在设置页开启迅雷免 Key 字幕或填入 assrt.net / SubDL 密钥" },
       { status: 400, headers: SUBTITLE_NO_STORE },
     );
   }
@@ -161,6 +150,19 @@ export async function POST(request: NextRequest) {
   const allowedSeasons = allowedSeasonsParsed.value;
   const rawEpisodeCode = typeof body["episodeCode"] === "string" ? body["episodeCode"].trim() : "";
   const targetEpisodeCode = rawEpisodeCode && rawEpisodeCode !== "auto" ? rawEpisodeCode : undefined;
+  const episodeNumber = parsePositiveInt(body["episodeNumber"] ?? /^S\d+E(\d+)$/i.exec(rawEpisodeCode)?.[1]);
+  const subtitleCfg = await getAccountSubtitleConfig(getAccountScopedSettings(auth.accountId));
+  const provider = createSubtitleProviderFromConfig({
+    ...subtitleCfg, tmdbId, mediaType, signal: request.signal,
+    ...(seasonNumber !== null ? { seasonNumber } : {}),
+    ...(episodeNumber !== null ? { episodeNumber } : {}),
+  });
+  if (!provider) {
+    return NextResponse.json(
+      { error: "当前所有字幕来源均已关闭，请前往「设置 → 资源与服务」添加字幕连接器或配置其他字幕来源。" },
+      { status: 400, headers: SUBTITLE_NO_STORE },
+    );
+  }
 
   const repository = getWorkflowRepository();
   let result: Awaited<ReturnType<typeof ingestAssrtSubtitlePackage>>;

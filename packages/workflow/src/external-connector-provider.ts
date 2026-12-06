@@ -24,6 +24,7 @@ export interface ExternalConnectorProviderOptions extends DiscoveryEndpointOptio
   expectedOrigin?: string;
   channels?: readonly ConnectorChannel[];
   now?: () => string;
+  onSourceHealth?: (health: MergedSourceHealth) => void | Promise<void>;
 }
 
 type CandidateFact = Pick<ResourceCandidate, "title" | "type" | "providerPayload">;
@@ -80,6 +81,11 @@ export class ExternalConnectorProvider implements ResourceProvider {
         message: failure?.message ?? "Connector search failed",
       };
       facts.length = 0;
+    }
+    try {
+      await this.options.onSourceHealth?.(sourceHealth);
+    } catch {
+      // Advisory persistence must never turn a valid search into a source fault.
     }
     const hash = createHash("sha256").update(JSON.stringify([this.options.baseUrl, source, input, facts, sourceHealth])).digest("hex").slice(0, 16);
     const id = input.workflowRunId ? `connector_${input.workflowRunId}_${hash}` : `connector_${hash}`;

@@ -6,6 +6,7 @@ import {
   buildTitleIntentNoteSettingKey,
   createAgentModel,
   createSubtitleProviderFromConfig,
+  episodeCode,
   hasAnySubtitleSource,
   ingestAssrtSubtitlePackage,
   ingestUploadedSubtitlePayload,
@@ -21,12 +22,15 @@ import {
 import { z } from "zod";
 import { resolveMessageWork } from "../user-message-server";
 import {
+  buildReplacementDiscoveryGuard,
+  checkQueueDiscovery,
   getAccountScopedSettings,
   getAccountSubtitleConfig,
   getWorkflowRepository,
   queueCandidateSeries,
   queueCandidateTracking,
   resolveAgentModelConfig,
+  resolveQueueStorage,
 } from "../workflow-runtime";
 import { MUSE_ATTACHMENT_ID_RE } from "./attachments-shared";
 import { readMuseAttachment } from "./attachments-store";
@@ -51,6 +55,7 @@ export const MuseActionInputSchema = z.object({
   reason: z.string().max(500).optional(),
   storageId: z.string().max(120).optional(),
   seasonNumber: z.number().int().min(0).max(200).optional(),
+  episodeNumber: z.number().int().min(1).max(9999).optional(),
   attachmentIds: z.array(z.string().regex(MUSE_ATTACHMENT_ID_RE)).min(1).max(3).optional(),
   episodeCode: z.string().regex(/^S\d{2}E\d{2,4}$/).optional(),
 });
@@ -446,6 +451,11 @@ async function performMuseAction(
     candidateId = rawCandidateId || `tmdb_movie_${tmdbId}`;
   }
 
+  if (action === "acquire_movie" || action === "acquire_series") {
+    const workspace = await resolveQueueStorage(accountId, targetStorageId, repo);
+    const blocked = await checkQueueDiscovery(repo, accountId, workspace, targetStorageId);
+    if (blocked) return { ok: false, status: "failed", httpStatus: 409, message: blocked.message };
+  }
   if (signal?.aborted) return leaseLostResult();
 
   if (action === "acquire_movie") {
@@ -539,6 +549,9 @@ async function performMuseAction(
         message: "这部作品所在的网盘凭证已失效，请先在「设置 → 网盘」重新绑定。",
       };
     }
+    const checkAcquisition = buildReplacementDiscoveryGuard(repo);
+    const eligibility = await checkAcquisition(work);
+    if (!eligibility.allowed) return { ok: false, status: "failed", httpStatus: 409, message: eligibility.message };
     if (signal?.aborted) return leaseLostResult();
     markSideEffectStarted?.();
     const body = (reason ?? "").trim() || `请为《${title}》更换更清晰的画质或更稳定的片源版本`;
@@ -554,7 +567,9 @@ async function performMuseAction(
       repository: repo,
       work,
       origin: "user",
+      checkAcquisition,
     });
+    if (queued.status === "unsupported") return { ok: false, status: "failed", httpStatus: 409, message: queued.message };
     return {
       ok: true,
       status: queued.status,
@@ -696,21 +711,27 @@ async function performMuseAction(
 
   // action === "fetch_subtitles"
   const scopedSettings = getAccountScopedSettings(accountId, repo);
-  const subtitleCfg = await getAccountSubtitleConfig(scopedSettings);
+  const subtitleCfg = await getAccountSubtitleConfig(scopedSettings, repo);
   if (!hasAnySubtitleSource(subtitleCfg)) {
     return {
       ok: false,
       status: "missing_assrt_token",
       httpStatus: 400,
-      message: "当前字幕来源已全部关闭，请前往「设置 → AI 与服务 → 字幕来源」开启迅雷免 Key 字幕或填入 assrt.net / SubDL 密钥。",
+      message: "当前字幕来源已全部关闭，请前往「设置 → 资源与服务」添加字幕连接器或配置其他字幕来源。",
     };
   }
   if (signal?.aborted) return leaseLostResult();
+  const episode = mediaType === "movie" ? null : /^S(\d+)E(\d+)$/.exec(input.episodeCode ?? "");
+  const subtitleSeason = episode ? Number(episode[1]) : seasonNumber;
+  const episodeNumber = mediaType === "movie" ? 0 : episode ? Number(episode[2]) : input.episodeNumber ?? 0;
+  const subtitleEpisode = subtitleSeason !== undefined && episodeNumber > 0
+    ? episodeCode(subtitleSeason, episodeNumber) : undefined;
   const provider = createSubtitleProviderFromConfig({
     ...subtitleCfg,
     tmdbId,
     mediaType,
-    ...(seasonNumber ? { seasonNumber } : {}),
+    ...(subtitleSeason !== undefined ? { seasonNumber: subtitleSeason } : {}),
+    ...(episodeNumber > 0 ? { episodeNumber } : {}),
     ...(signal ? { signal } : {}),
   })!;
   const candidates = await provider.search(title);
@@ -753,7 +774,7 @@ async function performMuseAction(
     model: subtitleModel,
     title,
     mediaType: normalizedType,
-    ...(seasonNumber ? { seasonNumber } : {}),
+    ...(subtitleSeason !== undefined ? { seasonNumber: subtitleSeason } : {}),
     ...(reason ? { reason } : {}),
     languageMemories,
     candidates: candidates.map((c) => ({
@@ -797,7 +818,8 @@ async function performMuseAction(
       sourceRef: `${candSource}:${cand.externalId ?? cand.id}`,
       refreshFiles: () => provider.detail(cand.id),
       ...(signal ? { signal } : {}),
-      ...(seasonNumber ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),
+      ...(subtitleSeason !== undefined ? { defaultSeasonNumber: subtitleSeason, targetSeasonNumber: subtitleSeason } : {}),
+      ...(subtitleEpisode ? { targetEpisodeCode: subtitleEpisode } : {}),
     });
     if (signal?.aborted && landed.status !== "succeeded") {
       return abortedInFlightResult();

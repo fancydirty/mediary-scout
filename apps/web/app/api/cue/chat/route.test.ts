@@ -100,6 +100,9 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
   },
   getAssrtToken: async () => null,
   getAccountSubtitleConfig: async () => ({}),
+  resolveQueueStorage: async () => ({ id: null, unknown: false, frozen: false, provider: null }),
+  checkQueueDiscovery: async () => null,
+  buildReplacementDiscoveryGuard: () => async () => ({ allowed: true }),
   getSearchView: async () => ({ state: "ready", candidates: [] }),
 }));
 

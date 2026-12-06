@@ -569,7 +569,7 @@ describe("live resource search without an endpoint", () => {
         status: "unhealthy",
         reason: "unreachable",
         errorCode: "NO_SEARCH_SOURCE",
-        message: "未配置资源搜索服务",
+        message: expect.stringContaining("设置 → 资源与服务"),
       },
     });
     expect(fetch).not.toHaveBeenCalled();
@@ -1174,15 +1174,9 @@ describe("workerHasConfiguredDrive (C1: any account's drive counts)", () => {
         notifications: [],
       });
 
-      await expect(rt.runScheduledType3({ force: true })).resolves.toMatchObject({
-        outcomes: [
-          expect.objectContaining({
-            trackedSeasonId: "tmdb_tv_154494_s1",
-            status: "failed",
-            errorMessage: expect.stringContaining("尚未连接可用网盘"),
-          }),
-        ],
-      });
+      const reserve = vi.spyOn(repo, "reserveWorkflowRun");
+      await expect(rt.runScheduledType3({ force: true })).resolves.toEqual({ outcomes: [] });
+      expect(reserve).not.toHaveBeenCalled();
     } finally {
       if (prevAgent === undefined) delete process.env.MEDIA_TRACK_AGENT_ADAPTER;
       else process.env.MEDIA_TRACK_AGENT_ADAPTER = prevAgent;

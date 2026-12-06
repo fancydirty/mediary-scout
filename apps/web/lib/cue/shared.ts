@@ -147,6 +147,7 @@ export interface CueApprovalInput {
   candidateId?: string | undefined;
   reason: string;
   seasonNumber?: number | undefined;
+  episodeNumber?: number | undefined;
   storageId?: string | undefined;
   attachmentIds?: string[] | undefined;
   episodeCode?: string | undefined;

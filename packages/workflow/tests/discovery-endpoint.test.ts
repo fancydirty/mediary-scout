@@ -80,6 +80,17 @@ describe("Mediary Connector endpoint transport", () => {
     expect(new Headers(fetchImpl.mock.calls[0]?.[1]?.headers).get("Authorization")).toBe(authorization ?? null);
   });
 
+  it("rejects a loopback manifest on Mediary's own listening port", async () => {
+    vi.stubEnv("PORT", "3800");
+    try {
+      const fetchImpl = vi.fn<typeof fetch>(async () => json(manifest));
+      const lookupImpl = dns("127.0.0.1");
+      expect(await probeConnectorManifest("http://local-alias:3800", { fetchImpl, lookupImpl })).toMatchObject({ ok: false, reason: "ssrf_blocked" });
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(await probeConnectorManifest("http://local-alias:3801", { fetchImpl, lookupImpl })).toMatchObject({ ok: true });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it.each([
     [() => new Response(null, { status: 302, headers: { Location: "http://localhost/other" } }), "http_error"],
     [() => new Response(null, { status: 401 }), "auth_failed"],

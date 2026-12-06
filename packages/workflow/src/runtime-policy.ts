@@ -25,8 +25,14 @@ export function validateRuntimeConfig(env: WorkflowRuntimeEnv): void {
   assertWorkflowAgentAdapterPolicy(env);
 }
 
+export function resolveWorkflowSearchAdapter(env: WorkflowRuntimeEnv): "connector" | "pansou" | "fake" {
+  const explicit = env.MEDIA_TRACK_WORKFLOW_ADAPTER?.trim();
+  if (explicit === "connector" || explicit === "pansou") return explicit;
+  return !explicit && env.MEDIA_TRACK_STORAGE_ADAPTER === "115" ? "connector" : "fake";
+}
+
 export function assertWorkflowAgentAdapterPolicy(env: WorkflowRuntimeEnv): void {
-  const usesLiveProvider = env.MEDIA_TRACK_WORKFLOW_ADAPTER === "connector" || env.MEDIA_TRACK_WORKFLOW_ADAPTER === "pansou";
+  const usesLiveProvider = resolveWorkflowSearchAdapter(env) !== "fake";
   const usesLiveStorage = env.MEDIA_TRACK_STORAGE_ADAPTER === "115";
   if (!usesLiveProvider && !usesLiveStorage) {
     return;

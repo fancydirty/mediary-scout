@@ -133,9 +133,11 @@ export function isMergedSourceEvidenceUsable(health: MergedSourceHealth | undefi
   return !health || health.status === "healthy" || health.status === "degraded";
 }
 
+export const NO_SEARCH_SOURCE_MESSAGE = "未配置与当前网盘兼容的资源搜索服务。请前往「设置 → 资源与服务」接入资源连接器后重试。";
+
 export function mergeSourceHealth(healths: readonly SourceHealth[]): MergedSourceHealth {
   if (healths.length === 0) {
-    return { status: "unhealthy", reason: "unreachable", errorCode: "NO_SEARCH_SOURCE", message: "No discovery sources configured" };
+    return { status: "unhealthy", reason: "unreachable", errorCode: "NO_SEARCH_SOURCE", message: NO_SEARCH_SOURCE_MESSAGE };
   }
   // 两个集合要分开:
   //  - `unusable` = 完全不可用的源(unreachable/protocol_error),决定「是否全挂」。

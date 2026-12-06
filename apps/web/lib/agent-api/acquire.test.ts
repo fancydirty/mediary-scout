@@ -54,7 +54,16 @@ describe("Agent API acquireMedia exact-match & ambiguity rules (B2-3)", () => {
     const res = await acquireMedia({ query: "  dune:\u3000part two  " }, "acct_1");
     expect(res.status).toBe("requested");
     expect(res.matched).toEqual({ tmdbId: 693134, title: "沙丘2", year: 2024, type: "movie" });
-    expect(queueCandidateTrackingMock).toHaveBeenCalledWith("tmdb_movie_693134", undefined);
+    expect(queueCandidateTrackingMock).toHaveBeenCalledWith("tmdb_movie_693134", undefined, "acct_1");
+  });
+
+  it("uses the owner account for explicit TMDB IDs and preserves discovery errors", async () => {
+    queueCandidateTrackingMock.mockResolvedValue({ status: "unsupported", code: "no_connector_configured", message: "请添加资源连接器" });
+    await expect(acquireMedia({ query: "", tmdbId: 52, season: 2, storageId: "cs_owner" }, "acct_owner")).resolves.toMatchObject({
+      status: "unsupported", code: "no_connector_configured", message: "请添加资源连接器",
+    });
+    expect(queueCandidateTrackingMock).toHaveBeenCalledExactlyOnceWith("tmdb_tv_52_s2", "cs_owner", "acct_owner");
+    expect(searchMediaMock).not.toHaveBeenCalled();
   });
 
   it("returns ambiguous (without fabricated score) in TMDB original order when two remakes share the exact same title", async () => {

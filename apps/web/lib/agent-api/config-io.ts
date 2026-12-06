@@ -26,6 +26,8 @@ import {
   TMDB_API_KEY_SETTING_KEY,
 } from "../workflow-runtime";
 
+import { listConnectorsForUi, type StoredConnectorItem } from "../connector-registry";
+
 const PUSH_CHANNEL_KEYS = ["bark", "serverchan", "wecom", "webhook"] as const;
 type PushChannelKey = (typeof PUSH_CHANNEL_KEYS)[number];
 
@@ -37,6 +39,7 @@ export interface AgentConfigView {
   dailySweepTime: string;
   pansouBaseUrl: string | null;
   prowlarr: { baseURL: string; apiKey: string | null } | null;
+  connectors: StoredConnectorItem[];
   tmdbApiKey: string | null;
   push: Partial<Record<PushChannelKey, string>>;
   storages: Array<{ id: string; brand: string; name: string | null }>;
@@ -59,7 +62,7 @@ export function isMaskedPlaceholder(value: string): boolean {
 export async function readAgentConfig(accountId: string): Promise<AgentConfigView> {
   const settings = getAccountScopedSettings(accountId);
   const repository = getWorkflowRepository();
-  const [llm, quality, selectionPreference, language, sweepTime, prowlarr, storageRows] = await Promise.all([
+  const [llm, quality, selectionPreference, language, sweepTime, prowlarr, storageRows, connectors] = await Promise.all([
     getLlmConfig(settings),
     getQualityPreference(settings),
     getSelectionPreference(settings),
@@ -67,6 +70,7 @@ export async function readAgentConfig(accountId: string): Promise<AgentConfigVie
     getDailySweepTime(repository),
     getProwlarrConfig(settings),
     repository.listConnectedStorages(accountId),
+    listConnectorsForUi(repository, accountId),
   ]);
   const pansou = (await settings.getSetting(PANSOU_BASE_URL_SETTING_KEY))?.trim() || null;
   const tmdbKey = (await settings.getSetting(TMDB_API_KEY_SETTING_KEY))?.trim() || null;
@@ -96,6 +100,7 @@ export async function readAgentConfig(accountId: string): Promise<AgentConfigVie
     prowlarr: prowlarr.baseURL
       ? { baseURL: prowlarr.baseURL, apiKey: maskSecret(prowlarr.apiKey) }
       : null,
+    connectors,
     tmdbApiKey: maskSecret(tmdbKey),
     push,
     storages: storageRows.map((row) => ({

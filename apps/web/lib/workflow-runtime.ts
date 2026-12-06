@@ -10,7 +10,11 @@ import {
   normalizeThrottleKey,
 } from "./login-throttle";
 import {
-  PanSouResourceProvider,
+  ExternalConnectorProvider,
+  CONNECTOR_CHANNELS,
+  NO_SEARCH_SOURCE_MESSAGE,
+  discoveryChannelsForStorageBrand,
+  resolveWorkflowSearchAdapter,
   createProtectedPan115CookieStorageExecutorFromEnv,
   createBootstrapPan115CookieStorageExecutor,
   CompositeResourceProvider,
@@ -87,7 +91,6 @@ import {
   getStorageBrand,
   isRegisteredStorageProvider,
   shortDriveLabel,
-  allowedResourceTypesForProviders,
   planLibraryCleanup,
   executeLibraryCleanup,
   deleteLocalSubtitleFileAndRecord,
@@ -128,7 +131,9 @@ import {
   type NotifyFetch,
   isRetiredPanSouBaseUrl,
   type ResourceProvider,
-  type ResourceType,
+  type DiscoveryMediaChannel,
+  type SubtitleProviderConfig,
+  type ReplacementAcquisitionGuard,
   type SeasonMetadataSync,
   type StagingJanitorDrive,
   type StorageExecutor,
@@ -141,6 +146,12 @@ import {
 } from "@media-track/workflow";
 import { isKiloPresetGateway, normalizeKiloModelId } from "@media-track/workflow/model-gate-shared";
 import { buildPanSouProviderChain, resolveUserPanSouBaseUrl } from "./pansou-chain";
+import {
+  getOrCreateSubtitleTicketSecret,
+  listConnectorsForUi,
+  loadEnabledConnectorsWithSecrets,
+  recordConnectorSearchHealth,
+} from "./connector-registry";
 import { findDemoCandidateById, findDemoCandidateByTmdbId } from "./demo-candidates";
 import { seedDemoWorkflowRepository } from "./demo-workflow";
 import { isDemoMode } from "./demo-mode";
@@ -166,6 +177,7 @@ export type CandidateTrackingRequestResult =
   | {
       status: "unsupported";
       message: string;
+      code?: DiscoveryEligibilityFailureCode;
     };
 
 let repository: WorkflowRepository | null = null;
@@ -1089,12 +1101,8 @@ export async function queueCandidateTracking(
     }
   }
   const workspace = await resolveQueueStorage(accountId, connectedStorageId);
-  if (workspace.unknown) {
-    return { status: "unsupported", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。" };
-  }
-  if (workspace.frozen) {
-    return { status: "unsupported", message: frozenDriveMessage(workspace.provider, "获取") };
-  }
+  const discoveryBlock = await checkQueueDiscovery(getWorkflowRepository(), accountId, workspace, connectedStorageId);
+  if (discoveryBlock) return discoveryBlock;
   const movieTmdbId = parseMovieCandidateId(candidateId);
   if (movieTmdbId !== null) {
     const movie = await movieTargetFromTmdbId(movieTmdbId, accountId);
@@ -1461,6 +1469,9 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
   const selection = selectionPreference === undefined ? {} : { selectionPreference };
   const storage = await getWorkerStorageExecutor(accountId);
   const parents = await getWorkerStorageParents(accountId);
+  // The claimed account gets its own provider from the resolver. Avoid reading the
+  // default account's registry and secrets on every idle queue scan.
+  const resourceProvider: ResourceProvider = { search: async (input) => (await getWorkerResourceProvider()).search(input) };
   let claimedTarget: { mediaType: MediaType; tmdbId: number } | undefined;
   const claimingRepository: WorkflowRepository = new Proxy(repository, {
     get(target, prop) {
@@ -1484,13 +1495,13 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
   // Urgent user messages ("现在处理", written mid-run, or retry after a failure) get a
   // replace_request as soon as the queue is free — never waiting for the patrol.
   try {
-    await enqueueUrgentReplaceRequests({ repository });
+    await enqueueUrgentReplaceRequests({ repository, checkAcquisition: buildReplacementDiscoveryGuard(repository) });
   } catch (error) {
     console.error(`[user-message] urgent scan failed: ${error instanceof Error ? error.message : String(error)}`);
   }
   const type2 = await runQueuedType2Workflow({
     repository: claimingRepository,
-    resourceProvider: await getWorkerResourceProvider(),
+    resourceProvider,
     storage,
     model,
     // Free-tier failure copy (Task 5): lets the worker's failure handler run
@@ -1513,7 +1524,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
   }
   const series = await runQueuedSeriesInitialization({
     repository: claimingRepository,
-    resourceProvider: await getWorkerResourceProvider(),
+    resourceProvider,
     storage,
     model,
     // Free-tier failure copy (Task 5): lets the worker's failure handler run
@@ -1536,7 +1547,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
   }
   const movie = await runQueuedMovieAcquisition({
     repository: claimingRepository,
-    resourceProvider: await getWorkerResourceProvider(),
+    resourceProvider,
     storage,
     model,
     // Free-tier failure copy (Task 5): lets the worker's failure handler run
@@ -1558,7 +1569,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
   }
   const replace = await runQueuedReplaceRequest({
     repository: claimingRepository,
-    resourceProvider: await getWorkerResourceProvider(),
+    resourceProvider,
     storage,
     model,
     // Free-tier failure copy (Task 5): lets the worker's failure handler run
@@ -1587,7 +1598,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
   // instead of terminally failing the recovery run.
   return runQueuedStagingRecovery({
     repository: claimingRepository,
-    resourceProvider: await getWorkerResourceProvider(),
+    resourceProvider,
     storage,
     model,
     llmConfig,
@@ -1930,17 +1941,29 @@ export async function getXunleiSubtitlesEnabled(
 
 /** Combined account-scoped configuration for optional subtitle sources. */
 export async function getAccountSubtitleConfig(
-  repository: { getSetting(key: string): Promise<string | null> },
-): Promise<{ assrtToken?: string; subdlApiKey?: string; xunleiEnabled: boolean }> {
-  const [assrtToken, subdlApiKey, xunleiEnabled] = await Promise.all([
-    getAssrtToken(repository),
-    getSubdlApiKey(repository),
-    getXunleiSubtitlesEnabled(repository),
+  settings: ScopedSettingsReader,
+  repository?: WorkflowRepository,
+): Promise<SubtitleProviderConfig & { xunleiEnabled: boolean }> {
+  const accountId = settings.accountId;
+  const repo = repository ?? (accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID ? getWorkflowRepository() : null);
+  const [assrtToken, subdlApiKey, xunleiEnabled, enabled] = await Promise.all([
+    getAssrtToken(settings),
+    getSubdlApiKey(settings),
+    getXunleiSubtitlesEnabled(settings),
+    repo && accountId ? loadEnabledConnectorsWithSecrets(repo, accountId) : [],
   ]);
+  const subtitleConnectors = enabled.filter(({ item }) => item.manifest.capabilities.subtitles === "text-v1");
+  const ticketSecret = repo && subtitleConnectors.length > 0 ? await getOrCreateSubtitleTicketSecret(repo) : null;
   return {
     ...(assrtToken ? { assrtToken } : {}),
     ...(subdlApiKey ? { subdlApiKey } : {}),
     xunleiEnabled,
+    ...(ticketSecret && accountId ? {
+      connectors: subtitleConnectors.map(({ item, bearerToken }) => ({
+        baseUrl: item.baseUrl, expectedOrigin: item.origin, connectorId: item.id, configRev: item.rev, accountId, ticketSecret,
+        ...(bearerToken ? { bearerToken } : {}),
+      })),
+    } : {}),
   };
 }
 
@@ -2113,6 +2136,71 @@ export async function getHaisouApiKey(
   if (dbValue) return dbValue;
   const envValue = env["HAISOU_API_KEY"]?.trim();
   return envValue ? envValue : undefined;
+}
+
+export function isFakeWorkflowAdapter(env: NodeJS.ProcessEnv = process.env): boolean {
+  return resolveWorkflowSearchAdapter(env) === "fake";
+}
+
+export type DiscoveryEligibilityFailureCode =
+  | "no_connector_configured"
+  | "all_connectors_disabled"
+  | "subtitle_only_connector"
+  | "drive_channel_mismatch";
+
+type DiscoveryEligibility =
+  | { eligible: true; channels?: DiscoveryMediaChannel[] }
+  | { eligible: false; code: DiscoveryEligibilityFailureCode; message: string };
+
+type DiscoveryEligibilityRepository = Pick<WorkflowRepository, "getSetting" | "getAccountSetting" | "listConnectedStorages">;
+
+export async function resolveDiscoveryEligibility(
+  repo: DiscoveryEligibilityRepository,
+  accountId: string,
+  options?: { targetStorageProvider?: string; env?: NodeJS.ProcessEnv },
+): Promise<DiscoveryEligibility> {
+  const env = options?.env ?? process.env;
+  if (isFakeWorkflowAdapter(env)) return { eligible: true };
+  const storages = await repo.listConnectedStorages(accountId);
+  const activeProviders = storages.filter((drive) => drive.status !== "frozen" && isRegisteredStorageProvider(drive.provider))
+    .map((drive) => drive.provider);
+  const pinned = options?.targetStorageProvider;
+  const providers = pinned !== undefined ? activeProviders.filter((provider) => provider === pinned) : activeProviders;
+  if (storages.length === 0 && env.PAN115_COOKIE?.trim() && (!pinned || pinned === "pan115")) providers.push("pan115");
+  // No usable drive: the caller owns the no-drive/frozen error, not discovery.
+  if (providers.length === 0) return { eligible: true };
+  const driveChannels = discoveryChannelsForStorageBrand(providers);
+  const settings = getAccountScopedSettings(accountId, repo);
+  const [connectors, prowlarr, pansou, haisou] = await Promise.all([
+    listConnectorsForUi(repo, accountId), getProwlarrConfig(settings, env),
+    getPanSouBaseUrl(settings, env), getHaisouApiKey(settings, env),
+  ]);
+  const enabled = connectors.filter((item) => item.enabled);
+  const sourceChannels = new Set(enabled.flatMap((item) => item.manifest.capabilities.media));
+  if (prowlarr.baseURL && prowlarr.apiKey) sourceChannels.add("magnet");
+  // Temporary compatibility until Stage 2-2 removes these two sources.
+  if (pansou) for (const channel of CONNECTOR_CHANNELS) sourceChannels.add(channel);
+  if (haisou) for (const channel of CONNECTOR_CHANNELS) if (channel !== "magnet") sourceChannels.add(channel);
+  const channels = driveChannels.filter((channel) => sourceChannels.has(channel));
+  if (channels.length > 0) return { eligible: true, channels };
+  if (sourceChannels.size > 0) return {
+    eligible: false, code: "drive_channel_mismatch",
+    message: sourceChannels.size === 1 && sourceChannels.has("magnet")
+      ? "当前已接入的资源源仅提供磁力候选，但已连接的网盘不支持磁力离线转存；请前往「设置 → 资源与服务」接入支持对应网盘分享链的资源连接器。"
+      : "当前资源连接器不支持目标网盘的资源类型；请前往「设置 → 资源与服务」添加兼容的连接器，或切换到支持的网盘。",
+  };
+  if (connectors.length > 0 && enabled.length === 0) return {
+    eligible: false, code: "all_connectors_disabled",
+    message: "资源连接器已全部停用，无法自动搜索片源；请前往「设置 → 资源与服务」启用支持片源搜索的连接器。",
+  };
+  if (enabled.some((item) => item.manifest.capabilities.subtitles === "text-v1")) return {
+    eligible: false, code: "subtitle_only_connector",
+    message: "当前启用的资源连接器只提供字幕，无法自动搜索片源；请前往「设置 → 资源与服务」添加支持片源搜索的连接器。",
+  };
+  return {
+    eligible: false, code: "no_connector_configured",
+    message: "尚未接入资源连接器，无法自动搜索片源；请先前往「设置 → 资源与服务」添加资源连接器。",
+  };
 }
 
 export const JEV_API_KEY_SETTING_KEY = "jev_api_key";
@@ -2583,12 +2671,8 @@ export async function queueCandidateSeries(
     }
   }
   const workspace = await resolveQueueStorage(accountId, connectedStorageId);
-  if (workspace.unknown) {
-    return { status: "unsupported", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。" };
-  }
-  if (workspace.frozen) {
-    return { status: "unsupported", message: frozenDriveMessage(workspace.provider, "获取") };
-  }
+  const discoveryBlock = await checkQueueDiscovery(getWorkflowRepository(), accountId, workspace, connectedStorageId);
+  if (discoveryBlock) return discoveryBlock;
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb") {
     const target = await prepareSeriesTarget({
       tmdbId: parsed.tmdbId,
@@ -2930,15 +3014,23 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
   try {
     await hydratePan115CookieFromDb();
     const sync = tmdbSeasonMetadataSync();
-    const accountId = await getCurrentAccountId();
-    const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(getAccountScopedSettings(accountId));
-    const parents = await getWorkerStorageParents(accountId);
     type TrackedStateItem = Awaited<ReturnType<WorkflowRepository["listAllTrackedSeasonStates"]>>[number];
     let observedStates: TrackedStateItem[] = [];
     let stateCursor = 0;
     const observedSkipWorkKeys = new Set<string>();
     const observedFrozenDrives = new Set<string>();
     const patrolDefaultDrives = new Map<string, Promise<string | null>>();
+    const patrolDiscovery = new Map<string, ReturnType<ReplacementAcquisitionGuard>>();
+    const replacementGuard = buildReplacementDiscoveryGuard(repository);
+    const checkPatrolAcquisition: ReplacementAcquisitionGuard = (work) => {
+      const key = JSON.stringify([work.accountId, work.drive]);
+      let eligibility = patrolDiscovery.get(key);
+      if (!eligibility) {
+        eligibility = replacementGuard(work);
+        patrolDiscovery.set(key, eligibility);
+      }
+      return eligibility;
+    };
     const patrolStatesBySeasonKey = new Map<string, TrackedStateItem>();
     let patrolQueuesByScope: Map<string, Array<{ mediaType: MediaType; tmdbId: number }>> | null = null;
     const patrolRankOf = (s: TrackedStateItem): number =>
@@ -3025,6 +3117,9 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
         if (effDrive !== null && observedFrozenDrives.has(effDrive)) {
           continue;
         }
+        if (!isFakeWorkflowAdapter() && !(await checkPatrolAcquisition({
+          accountId: cand.accountId, drive: cand.connectedStorageId ?? "", titleKey: cand.title.id,
+        })).allowed) continue;
         if (
           cand.accountId === target.accountId &&
           cand.title.tmdbId === target.tmdbId &&
@@ -3069,22 +3164,19 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
     };
     result = await runScheduledType3Monitoring({
       repository: patrolRepository,
-      resourceProvider: await getWorkerResourceProvider(),
-      storage: await getWorkerStorageExecutor(accountId),
-      model,
-      llmConfig,
-      ...(preferredLanguage === undefined ? {} : { preferredLanguage }),
-      ...(qualityPreference === undefined ? {} : { qualityPreference }),
-      ...(selectionPreference === undefined ? {} : { selectionPreference }),
-      storageParentDirectoryId: parents.tv,
-      animeStorageParentDirectoryId: parents.anime,
-      moviesParentDirectoryId: parents.movies,
+      // Real dependencies are resolved per account only after the patrol gate;
+      // inactive accounts may have neither a drive nor functioning model config.
+      resourceProvider: unconfiguredResourceProvider,
+      storage: createUnconfiguredStorageExecutor(),
+      model: createStubAcquisitionModel(),
+      storageParentDirectoryId: "",
       staleActiveRunTimeoutMs: 30 * 60 * 1000,
       maxConcurrentRuns: await getPatrolConcurrency(repository),
       resolveDriveId: defaultDriveIdOf,
       resolveAccountContext: buildAccountContextResolver(dequeuePatrolTarget),
       onAuthErrorFreeze: (id, reason) => freezeConnectedStorage(id, reason),
       isPatrolPaused,
+      ...(!isFakeWorkflowAdapter() ? { checkAcquisition: checkPatrolAcquisition } : {}),
       mayStartRun: () => {
         const allowed = mayStartRun();
         if (!allowed) heldBack = true;
@@ -3323,29 +3415,41 @@ const unconfiguredResourceProvider: ResourceProvider = {
       status: "unhealthy",
       reason: "unreachable",
       errorCode: "NO_SEARCH_SOURCE",
-      message: "未配置资源搜索服务",
+      message: NO_SEARCH_SOURCE_MESSAGE,
     },
   }),
 };
 
 export async function getWorkerResourceProvider(
-  settings: { getSetting(key: string): Promise<string | null> } = getWorkflowRepository(),
+  settings?: ScopedSettingsReader,
   provider: string | readonly string[] = "pan115",
-  accountId?: string,
+  accountId = settings?.accountId ?? (settings ? undefined : DEFAULT_ACCOUNT_ID),
+  repository?: WorkflowRepository,
 ): Promise<ResourceProvider> {
-  // accountId 仅用于健康结论回写(recordPanSouHealth)。多账户场景下,worker 在
-  // claim 后按 run 所属账号重建 provider(resolveWorkerDeps: ctx.resourceProvider
-  // ?? base),走的是 buildAccountContextResolver 那条带 accountId 的路径;这里的
-  // base provider 只在无 resolver(单用户/兜底)时被实际使用,此时 getCurrentAccountId()
-  // 正确地返回 default 账号,所以两处都不丢账号作用域。
-  if (process.env.MEDIA_TRACK_WORKFLOW_ADAPTER === "pansou" || process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115") {
-    // Unified multi-drive assembly: take the UNION of resourceProviderKinds across
-    // all active connected drives so the agent sees candidates from every connected
-    // drive at once (and Prowlarr is included whenever at least one active drive
-    // supports magnets).
-    const providerList: readonly string[] = typeof provider === "string" ? [provider] : provider;
-    const { kinds, allowedTypes } = allowedResourceTypesForProviders(providerList);
+  if (!isFakeWorkflowAdapter()) {
+    settings ??= getAccountScopedSettings(accountId ?? DEFAULT_ACCOUNT_ID, repository);
+    const allowedTypes = discoveryChannelsForStorageBrand(provider);
+    if (allowedTypes.length === 0) return unconfiguredResourceProvider;
     const providers: Array<{ name: string; provider: ResourceProvider }> = [];
+    if (accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID) {
+      const repo = repository ?? getWorkflowRepository();
+      for (const { item, bearerToken } of await loadEnabledConnectorsWithSecrets(repo, accountId)) {
+        const channels = allowedTypes.filter((channel) => item.manifest.capabilities.media.includes(channel));
+        if (channels.length === 0) continue;
+        providers.push({
+          name: item.manifest.name,
+          provider: new ExternalConnectorProvider({
+            baseUrl: item.baseUrl, expectedOrigin: item.origin, connectorLabel: item.manifest.name, channels,
+            ...(bearerToken ? { bearerToken } : {}),
+            onSourceHealth: async (health) => {
+              const status = health.status === "healthy" ? "ok" : health.status === "degraded" ? "degraded" : "fault";
+              await recordConnectorSearchHealth(repo, accountId, item.id, item.rev, status, health.message ?? health.reason)
+                .catch(() => undefined); // Health is advisory, not a search failure.
+            },
+          }),
+        });
+      }
+    }
     const pansou = buildPanSouProviderChain({
       userBaseURL: await getPanSouBaseUrl(settings),
       allowedTypes,
@@ -3354,7 +3458,7 @@ export async function getWorkerResourceProvider(
       },
     });
     if (pansou) providers.push({ name: "pansou", provider: pansou });
-    if (kinds.includes("prowlarr")) {
+    if (allowedTypes.includes("magnet")) {
       const prowlarr = await getProwlarrConfig(settings);
       if (prowlarr.baseURL && prowlarr.apiKey) {
         providers.push({
@@ -3370,7 +3474,7 @@ export async function getWorkerResourceProvider(
     if (haisouApiKey) {
       providers.push({
         name: "haisou",
-        provider: new HaisouResourceProvider({ apiKey: haisouApiKey, allowedTypes }),
+        provider: new HaisouResourceProvider({ apiKey: haisouApiKey, allowedTypes: allowedTypes.filter((type) => type !== "magnet") }),
       });
     }
     return providers.length > 1
@@ -3748,12 +3852,14 @@ async function getAccountStorageCredentials(
 export async function resolveQueueStorage(
   accountId: string,
   explicitConnectedStorageId?: string | null,
+  repository?: WorkflowRepository,
 ): Promise<{ id: string | null; frozen: boolean; unknown: boolean; provider: string | null }> {
   try {
-    const storages = (await getWorkflowRepository().listConnectedStorages(accountId)).filter(
+    const repo = repository ?? getWorkflowRepository();
+    const storages = (await repo.listConnectedStorages(accountId)).filter(
       (storage) => isRegisteredStorageProvider(storage.provider),
     );
-    const order = await getAccountDriveOrder(accountId);
+    const order = await getAccountDriveOrder(accountId, repo);
     const ordered = sortDrivesByOrder(storages, order);
     if (!explicitConnectedStorageId) {
       const firstActive = ordered.find((s) => s.status !== "frozen");
@@ -3778,6 +3884,32 @@ export async function resolveQueueStorage(
 export function frozenDriveMessage(provider: string | null, action: "获取" | "预定"): string {
   const label = provider ? getStorageBrand(provider).label : "网盘";
   return `该网盘已掉线，请重新扫码绑定同一个${label}后再${action}。`;
+}
+
+/** Resolve the storage refusal first so a connector error never masks a drive issue. */
+export async function checkQueueDiscovery(
+  repo: DiscoveryEligibilityRepository,
+  accountId: string,
+  workspace: Awaited<ReturnType<typeof resolveQueueStorage>>,
+  pinnedStorageId?: string | null,
+): Promise<Extract<CandidateTrackingRequestResult, { status: "unsupported" }> | null> {
+  if (workspace.unknown) return { status: "unsupported", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。" };
+  if (workspace.frozen) return { status: "unsupported", message: frozenDriveMessage(workspace.provider, "获取") };
+  if (isFakeWorkflowAdapter()) return null;
+  if (!workspace.id && (!process.env.PAN115_COOKIE?.trim() || (await repo.listConnectedStorages(accountId)).length > 0)) {
+    return { status: "unsupported", message: NO_CONNECTED_DRIVE_MESSAGE };
+  }
+  const eligibility = await resolveDiscoveryEligibility(repo, accountId,
+    pinnedStorageId && workspace.provider ? { targetStorageProvider: workspace.provider } : undefined);
+  return eligibility.eligible ? null : { status: "unsupported", code: eligibility.code, message: eligibility.message };
+}
+
+export function buildReplacementDiscoveryGuard(repo: WorkflowRepository): ReplacementAcquisitionGuard {
+  return async (work) => {
+    const workspace = await resolveQueueStorage(work.accountId, work.drive || null, repo);
+    const blocked = await checkQueueDiscovery(repo, work.accountId, workspace, work.drive);
+    return blocked ? { allowed: false, message: blocked.message, ...(blocked.code ? { code: blocked.code } : {}) } : { allowed: true };
+  };
 }
 
 /** Marks a drive frozen — its cookie died. Called when a worker/probe hits a

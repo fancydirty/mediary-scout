@@ -38,7 +38,7 @@ import { createTtlMemo } from "./series-target-memo";
 import { InMemoryJsonCache, PostgresMediaSearchCache, type DurableJsonCache } from "./tmdb-cache";
 import {
   ensureDemoSeeded,
-  frozenDriveMessage,
+  checkQueueDiscovery,
   getAccountScopedSettings,
   getActiveWorkspaceScope,
   getCurrentAccountId,
@@ -690,7 +690,7 @@ export async function queueSeasonTracking(
   storageId?: string,
 ): Promise<CandidateTrackingRequestResult> {
   const scope = await getActiveWorkspaceScope(storageId);
-  return queueCandidateTracking(`tmdb_tv_${tmdbId}_s${seasonNumber}`, scope.connectedStorageId);
+  return queueCandidateTracking(`tmdb_tv_${tmdbId}_s${seasonNumber}`, storageId, scope.accountId);
 }
 
 /**
@@ -706,12 +706,15 @@ export async function queueRemainingSeasons(
   const repository = getWorkflowRepository();
   const scope = await getActiveWorkspaceScope(storageId);
   await ensureDemoSeeded(repository);
+  const queueWorkspace = await resolveQueueStorage(scope.accountId, storageId, repository);
+  const blocked = await checkQueueDiscovery(repository, scope.accountId, queueWorkspace, storageId);
+  if (blocked) return blocked;
   const target = await seriesTargetFor(tmdbId);
   if (!target) {
     return { status: "unsupported", message: "无法获取该剧的季信息。" };
   }
   const trackedSeasonNumbers = new Set(
-    (await repository.listTrackedSeasonStates(scope))
+    (await repository.listTrackedSeasonStates({ accountId: scope.accountId, connectedStorageId: queueWorkspace.id }))
       .filter((state) => state.title.tmdbId === tmdbId && state.title.type !== "movie")
       .map((state) => state.season.seasonNumber),
   );
@@ -724,13 +727,6 @@ export async function queueRemainingSeasons(
       workflowRunId: null,
       trackedSeasonId: `tmdb_tv_${tmdbId}_s${target.seasons[0]?.seasonNumber ?? 1}`,
     };
-  }
-  const queueWorkspace = await resolveQueueStorage(scope.accountId, scope.connectedStorageId);
-  if (queueWorkspace.unknown) {
-    return { status: "unsupported", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。" };
-  }
-  if (queueWorkspace.frozen) {
-    return { status: "unsupported", message: frozenDriveMessage(queueWorkspace.provider, "获取") };
   }
   const request = await queueSeriesInitialization({
     title: target.title,

@@ -31,10 +31,10 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
   const [queuedAcquireKeys, setQueuedAcquireKeys] = useState<Set<string>>(new Set());
 
   const enqueueSingleTarget = useCallback(
-    async (target: DirectAcquireTarget, silent = false): Promise<boolean> => {
+    async (target: DirectAcquireTarget, silent = false): Promise<{ enqueued: boolean; discoveryBlock?: string }> => {
       const key = mediaNamespaceKey(target.mediaType, target.tmdbId);
       if (busyAcquireKeys.has(key) || queuedAcquireKeys.has(key)) {
-        return false;
+        return { enqueued: false };
       }
 
       if (isDemo) {
@@ -50,7 +50,7 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
         if (!silent) {
           showToast(`已将《${target.title}》加入演示获取队列`);
         }
-        return true;
+        return { enqueued: true };
       }
 
       setBusyAcquireKeys((prev) => new Set(prev).add(key));
@@ -79,12 +79,15 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
         if (!silent) {
           showToast(result.message);
         }
-        return enqueued;
+        const discoveryBlock = !enqueued && (result.code || result.message.includes("设置 → 资源与服务"))
+          ? result.message
+          : undefined;
+        return { enqueued, ...(discoveryBlock ? { discoveryBlock } : {}) };
       } catch (error) {
         if (!silent) {
           showToast(error instanceof Error ? error.message : "发起获取失败，请稍后重试");
         }
-        return false;
+        return { enqueued: false };
       } finally {
         setBusyAcquireKeys((prev) => {
           const next = new Set(prev);
@@ -108,8 +111,12 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
       if (targets.length === 0) return;
       let okCount = 0;
       for (const target of targets) {
-        const ok = await enqueueSingleTarget(target, true);
-        if (ok) okCount += 1;
+        const result = await enqueueSingleTarget(target, true);
+        if (result.discoveryBlock) {
+          showToast(result.discoveryBlock);
+          return;
+        }
+        if (result.enqueued) okCount += 1;
       }
       if (okCount > 0) {
         showToast(`片单「${collectionTitle}」已有 ${okCount} 部作品加入后台队列`);

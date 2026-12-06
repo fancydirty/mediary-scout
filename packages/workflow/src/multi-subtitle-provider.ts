@@ -50,7 +50,7 @@ export function hasAnySubtitleSource(config?: SubtitleProviderConfig | null): bo
 
 const MAX_ROUTED_CANDIDATES = 512;
 export const SUBDL_SYNTHETIC_MIN_ID = 2_000_000_001;
-export const SUBDL_SYNTHETIC_MAX_ID = 2_999_999_999;
+export const SUBDL_SYNTHETIC_MAX_ID = 2_090_000_000;
 
 function syntheticSource(id: number): SubtitleCandidateSource | undefined {
   if (id >= CONNECTOR_SYNTHETIC_MIN_ID && id <= CONNECTOR_SYNTHETIC_MAX_ID) return "connector";
@@ -212,6 +212,14 @@ export function createSubtitleProviderFromConfig(
   return new CompositeSubtitleProvider({
     connectors: config.connectors?.map((options) => new ConnectorSubtitleProvider({
       ...options,
+      ...(options.mediaContext === undefined && config.tmdbId !== undefined && config.mediaType !== undefined ? {
+        mediaContext: {
+          tmdbId: config.tmdbId,
+          mediaType: config.mediaType,
+          ...(config.seasonNumber !== undefined ? { season: config.seasonNumber } : {}),
+        },
+      } : {}),
+      ...(options.episode === undefined && config.episodeNumber !== undefined ? { episode: config.episodeNumber } : {}),
       ...(sig && !options.signal ? { signal: sig } : {}),
     })) ?? [],
     ...(assrt ? { assrt } : {}),

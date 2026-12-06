@@ -95,9 +95,10 @@ function isSnapshotEvidenceUsable(snapshot: ResourceSnapshotV2): boolean {
  */
 function sourceHealthWarning(health: MergedSourceHealth | undefined): string | undefined {
   if (!health || health.status === "healthy") return undefined;
-  if (health.status === "unhealthy") {
-    return `${health.message}。本次未搜索，不能据此判定「没有资源」；请先在设置中配置搜索服务。`;
+  if (health.errorCode === "NO_SEARCH_SOURCE") {
+    return `${health.message ?? "未配置资源搜索服务。"} 本次未搜索，不能据此判定「没有资源」。`;
   }
+  if (health.status === "unhealthy") return health.message;
   const sources = health.unhealthySources.length > 0 ? health.unhealthySources.join("、") : "未知";
   switch (health.status) {
     case "degraded":
@@ -2328,7 +2329,7 @@ export class TaskSandbox {
     } catch (error) {
       searchError = error;
     }
-    if (snapshot === undefined || !isSnapshotEvidenceUsable(snapshot)) {
+    if (snapshot === undefined || (snapshot.sourceHealth?.errorCode !== "NO_SEARCH_SOURCE" && !isSnapshotEvidenceUsable(snapshot))) {
       await new Promise((resolve) => setTimeout(resolve, this.presearchRetryDelayMs));
       try {
         const retried = await this.provider.search(keyword);
@@ -2351,6 +2352,13 @@ export class TaskSandbox {
       throw searchError;
     }
     this.logSearch(keyword, { outcome: "ok", snapshot });
+    if (snapshot.sourceHealth?.errorCode === "NO_SEARCH_SOURCE") {
+      this.auditEvents.push({
+        type: "search_source_unhealthy",
+        message: snapshot.sourceHealth.message ?? "未配置资源搜索服务。",
+        data: { keyword, ...snapshot.sourceHealth },
+      });
+    }
 
     // Record in dedup map so agent re-searching this keyword hits dedup
     this.snapshotByKeyword.set(normalized, snapshot);
@@ -2395,6 +2403,8 @@ export class TaskSandbox {
     const remaining = paginated ? Math.max(0, total - offset - truncated.length) : total - truncated.length;
 
     let document = `📋 Raw snapshot (snapshotId: ${snapshotId}, ${total} candidates):\n\n`;
+    const warning = sourceHealthWarning(this.rawSnapshot.sourceHealth);
+    if (warning) document += `⚠ ${warning}\n\n`;
 
     // Only append `· <品牌>` when the snapshot mixes multiple distinct channels/brands.
     // Single-brand snapshots stay byte-identical to the legacy representation.

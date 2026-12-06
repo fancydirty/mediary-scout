@@ -48,7 +48,7 @@ import { isBrandStorageAuthError } from "./storage-auth-error.js";
 import { userMessageDrive, type UserMessageScope } from "./user-requests.js";
 // Circular with replace-request.ts (it uses this module's claim helpers); both sides
 // only call the other's functions at run time, never at module evaluation.
-import { queueReplaceRequest } from "./replace-request.js";
+import { queueReplaceRequest, type ReplacementAcquisitionGuard } from "./replace-request.js";
 
 async function maybeFreezeOnBrandAuthError(input: {
   connectedStorageId: string | null | undefined;
@@ -655,6 +655,8 @@ export async function runScheduledType3Monitoring(input: {
   /** Checked before each show's run is reserved; a false stops the rest of the sweep
    *  from starting (those shows are reported skipped_active). */
   mayStartRun?: MayStartRun;
+  /** Configuration gate for both ordinary and replacement patrol reservations. */
+  checkAcquisition?: ReplacementAcquisitionGuard;
   /** Optional per-title pause predicate (e.g. user paused auto-chase in Spaces).
    *  Paused shows stay in the library & Emby untouched, and simply skip daily patrol. */
   isPatrolPaused?: (input: {
@@ -710,7 +712,10 @@ export async function runScheduledType3Monitoring(input: {
     // Still in requestKeys, so the ordinary patrol leaves the work alone too.
     if (await onFrozenDrive(accountId, drive === "" ? null : drive)) continue;
     try {
-      await queueReplaceRequest({ repository: input.repository, work: { accountId, drive, titleKey }, now, origin: "patrol" });
+      await queueReplaceRequest({
+        repository: input.repository, work: { accountId, drive, titleKey }, now, origin: "patrol",
+        ...(input.checkAcquisition ? { checkAcquisition: input.checkAcquisition } : {}),
+      });
     } catch (error) {
       // One work's queueing failure must not abort the whole sweep; the next sweep retries it.
       console.error(`[user-message] patrol could not queue a replace request for ${titleKey}: ${String(error)}`);
@@ -732,9 +737,11 @@ export async function runScheduledType3Monitoring(input: {
   const patrolStatesBySeasonKey = new Map<string, (typeof trackedStates)[number]>();
   let skippedPaused = 0;
   for (const s of trackedStates) {
-    const key = workKey({ accountId: s.accountId, drive: userMessageDrive(s.connectedStorageId), titleKey: s.title.id });
+    const work = { accountId: s.accountId, drive: userMessageDrive(s.connectedStorageId), titleKey: s.title.id };
+    const key = workKey(work);
     if (requestKeys.has(key) || busyKeys.has(key)) continue;
     if (await onFrozenDrive(s.accountId, s.connectedStorageId)) continue;
+    if (input.checkAcquisition && !(await input.checkAcquisition(work)).allowed) continue;
     if (
       input.isPatrolPaused &&
       (await input.isPatrolPaused({

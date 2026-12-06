@@ -29,6 +29,9 @@ export async function POST(request: NextRequest) {
   const accountId = await getOwnerAccountId();
   const result = await acquireMedia(body, accountId);
 
+  if (result.code) {
+    return NextResponse.json({ error: result.code, message: result.message }, { status: 409 });
+  }
   if (result.status === "ambiguous") {
     return NextResponse.json(result, { status: 409 });
   }

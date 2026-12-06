@@ -60,6 +60,16 @@ export type ReplaceRequestOrigin = "patrol" | "user";
  *  untracked between the read and the reservation (see queueReplaceRequest). */
 const QUEUE_ATTEMPTS = 3;
 
+/** The application owns discovery and drive configuration. Keep the guard at the
+ * reservation boundary so both user and unattended replacement paths use it. */
+export type ReplacementAcquisitionGuard = (work: UserMessageScope) => Promise<
+  { allowed: true } | { allowed: false; code?: string; message: string }
+>;
+
+type QueueReplaceResult =
+  | { status: "queued" | "already_running" | "not_tracked"; workflowRunId: string | null }
+  | { status: "unsupported"; workflowRunId: null; code?: string; message: string };
+
 export async function queueReplaceRequest(input: {
   repository: WorkflowRepository;
   work: UserMessageScope;
@@ -67,7 +77,8 @@ export async function queueReplaceRequest(input: {
   createWorkflowRunId?: () => string;
   /** Default "user". Recorded on the queued audit event. */
   origin?: ReplaceRequestOrigin;
-}): Promise<{ status: "queued" | "already_running" | "not_tracked"; workflowRunId: string | null }> {
+  checkAcquisition?: ReplacementAcquisitionGuard;
+}): Promise<QueueReplaceResult> {
   const now = input.now ?? (() => new Date().toISOString());
   const workflowRunId = input.createWorkflowRunId?.() ?? crypto.randomUUID();
   const queuedAt = now();
@@ -76,6 +87,10 @@ export async function queueReplaceRequest(input: {
     // The lowest season is the lock: the run is reserved on it, title-level exclusive.
     const lock = states[0];
     if (!lock) return { status: "not_tracked", workflowRunId: null };
+    const gate = await input.checkAcquisition?.(input.work);
+    if (gate && !gate.allowed) return {
+      status: "unsupported", workflowRunId: null, message: gate.message, ...(gate.code ? { code: gate.code } : {}),
+    };
     const reservation = await input.repository.reserveWorkflowRun({
       accountId: lock.accountId,
       ...(lock.connectedStorageId != null ? { connectedStorageId: lock.connectedStorageId } : {}),
@@ -132,6 +147,7 @@ const ORPHANED_MESSAGE_GRACE_MS = 10 * 60 * 1000;
 export async function enqueueUrgentReplaceRequests(input: {
   repository: WorkflowRepository;
   now?: () => string;
+  checkAcquisition?: ReplacementAcquisitionGuard;
 }): Promise<number> {
   const nowIso = (input.now ?? (() => new Date().toISOString()))();
   // A worker that died between claiming messages and finishing them leaves them in
@@ -145,7 +161,10 @@ export async function enqueueUrgentReplaceRequests(input: {
   // releaseAfterFailure), so a broken setup (dead LLM key, missing library dir) is never
   // retried here every few seconds; 现在处理 makes the work urgent again.
   for (const work of await input.repository.listWorksWithPendingMessages({ urgentOnly: true })) {
-    const result = await queueReplaceRequest({ repository: input.repository, work, ...(input.now ? { now: input.now } : {}) });
+    const result = await queueReplaceRequest({
+      repository: input.repository, work, ...(input.now ? { now: input.now } : {}),
+      ...(input.checkAcquisition ? { checkAcquisition: input.checkAcquisition } : {}),
+    });
     if (result.status === "queued") n += 1;
     // Nothing of the work is tracked on its drive any more: no run can ever take these
     // messages, so stop scanning them every tick (untracking withdraws them; this covers

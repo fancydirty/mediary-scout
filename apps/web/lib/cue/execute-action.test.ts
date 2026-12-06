@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   InMemoryWorkflowRepository,
+  buildTitleIntentNoteSettingKey,
   createEpisodeStates,
   parseTitleIntentNoteSetting,
+  reserveMovie,
 } from "@media-track/workflow";
 
 const queueCandidateTrackingMock = vi.fn();
@@ -72,6 +74,33 @@ describe("executeMuseAction single-key durable CAS lock", () => {
     ingestUploadedSubtitleMock.mockReset();
     rankSubtitleCandidatesMock.mockReset();
     state.repo = new InMemoryWorkflowRepository();
+  });
+
+  it.each(["acquire_movie", "acquire_series", "replace_source"] as const)("blocks %s before recording intents or queueing", async (action) => {
+    vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "connector");
+    for (const key of ["PANSOU_BASE_URL", "HAISOU_API_KEY", "PROWLARR_BASE_URL", "PROWLARR_API_KEY"]) vi.stubEnv(key, undefined);
+    try {
+      const repo = state.repo!;
+      const accountId = "acct_discovery";
+      const connectedStorageId = "cs_1";
+      const scope = { accountId, connectedStorageId };
+      await repo.upsertConnectedStorage({ id: connectedStorageId, accountId, provider: "pan115", providerUid: "1", payload: {}, createdAt: "2026-01-01T00:00:00Z" });
+      if (action === "replace_source") {
+        await reserveMovie({ ...scope, repository: repo, title: {
+          id: `tmdb_movie_${SAMPLE_INPUT.tmdbId}`, tmdbId: SAMPLE_INPUT.tmdbId, type: "movie", title: "沙丘2", originalTitle: "Dune", year: 2024, aliases: [],
+        } });
+      }
+      const reserve = vi.spyOn(repo, "reserveWorkflowRun");
+      const createMessage = vi.spyOn(repo, "createUserMessage");
+      const mediaType = action === "acquire_series" ? "tv" : "movie";
+      const result = await executeMuseAction({ accountId, scope, input: { ...SAMPLE_INPUT, action, mediaType, reason: "找更清晰的版本" } });
+      expect(result).toEqual({ ok: false, status: "failed", httpStatus: 409, message: expect.stringContaining("设置 → 资源与服务") });
+      expect(await repo.getAccountSetting(accountId, buildTitleIntentNoteSettingKey(mediaType, SAMPLE_INPUT.tmdbId))).toBeNull();
+      expect(createMessage).not.toHaveBeenCalled();
+      expect(reserve).not.toHaveBeenCalled();
+      expect(queueCandidateTrackingMock).not.toHaveBeenCalled();
+      expect(queueCandidateSeriesMock).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it("blocks a racing retry across worker settlement of aborted_uncertain via single-key CAS", async () => {
@@ -327,7 +356,7 @@ describe("executeMuseAction single-key durable CAS lock", () => {
     expect(await repo.getAccountSetting(accountId, "title_intent_note:movie:157336")).toBeNull();
   });
 
-  it("fetch_subtitles delegates ordering to rankSubtitleCandidates with language:* memories and tries orderedIds in sequence (B2-4)", async () => {
+  it.each(["movie", "tv"] as const)("fetch_subtitles sends %s context and tries ranked candidates in sequence", async (mediaType) => {
     const repo = state.repo!;
     const accountId = "acct_sub_pick";
     await repo.setAccountSetting(accountId, "assrt_token", "tok_test");
@@ -374,9 +403,10 @@ describe("executeMuseAction single-key durable CAS lock", () => {
       input: {
         action: "fetch_subtitles",
         tmdbId: 693134,
-        mediaType: "movie",
+        mediaType,
         title: "沙丘2",
         reason: "请找繁体双语特效字幕",
+        ...(mediaType === "tv" ? { seasonNumber: 2, episodeNumber: 4 } : {}),
       },
       accountId,
       scope: { accountId, connectedStorageId: null },
@@ -384,10 +414,14 @@ describe("executeMuseAction single-key durable CAS lock", () => {
 
     expect(res.ok).toBe(true);
     expect(res.landedCount).toBe(1);
+    expect(createSubtitleProviderMock).toHaveBeenCalledWith(expect.objectContaining({
+      tmdbId: 693134, mediaType, ...(mediaType === "tv" ? { seasonNumber: 2, episodeNumber: 4 } : {}),
+    }));
+    if (mediaType === "tv") expect(ingestSubtitleMock).toHaveBeenCalledWith(expect.objectContaining({ targetEpisodeCode: "S02E04" }));
     expect(rankSubtitleCandidatesMock).toHaveBeenCalledWith(
       expect.objectContaining({
         title: "沙丘2",
-        mediaType: "movie",
+        mediaType,
         reason: "请找繁体双语特效字幕",
         languageMemories: expect.arrayContaining(["- 偏好繁体双语 ASS 字幕"]),
       }),

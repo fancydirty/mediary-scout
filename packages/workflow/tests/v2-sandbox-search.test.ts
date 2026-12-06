@@ -6,6 +6,8 @@ import { CandidateRegistry } from "../src/acquisition-v2/candidate-registry.js";
 import type { ResourceProvider } from "../src/ports.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "../src/acquisition-v2/fake-provider.js";
 import { JEV_UNCERTAIN_LEGEND } from "../src/jev-judge.js";
+import { classifySearchSourceFault } from "../src/acquisition-v2/search-source-fault.js";
+import { mergeSourceHealth, NO_SEARCH_SOURCE_MESSAGE } from "../src/resource-source-health.js";
 
 describe("TaskSandbox — searchResources (system-budgeted, dedup, snapshot-bound)", () => {
   it("returns the full candidate snapshot for a fresh keyword", async () => {
@@ -514,6 +516,21 @@ describe("真适配器 → 沙箱 端到端：健康态不能在接缝处掉（T
 });
 
 describe("预搜(prime)路径也必须带上健康态警告（Task 9 生产主路径）", () => {
+  it("does not retry missing configuration and reports it before the agent starts", async () => {
+    vi.useFakeTimers();
+    try {
+      const search = vi.fn(async (keyword: string) => ({ id: "unconfigured", keyword, candidates: [], sourceHealth: mergeSourceHealth([]) }));
+      const sandbox = new TaskSandbox({ provider: { search } });
+      const primed = sandbox.primeRawSnapshot("Title");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+      await primed;
+      expect(search).toHaveBeenCalledOnce();
+      expect(sandbox.viewResourceSnapshot().document).toContain(NO_SEARCH_SOURCE_MESSAGE);
+      expect(classifySearchSourceFault(sandbox.auditTrail())).toEqual({ status: "unhealthy", sources: [], reason: NO_SEARCH_SOURCE_MESSAGE });
+    } finally { vi.useRealTimers(); }
+  });
+
   it("prime 时源就挂了：agent 复搜该词不再吃缓存，重搜真源且警告随返回给它", async () => {
     // 生产里系统会先 primeRawSnapshot，agent 被提示词引导去 viewResourceSnapshot。
     // 当 prime 拿到 0 候选时，agent 通常会再 searchResources 同一个词。事故里那条

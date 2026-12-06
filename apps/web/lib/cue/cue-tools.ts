@@ -768,7 +768,8 @@ export function createCueTools(opts: CreateCueToolsOptions) {
         "为指定影片搜索并自动导入外挂中文字幕（高危写库操作：系统会自动弹出审批卡由用户确认后执行。把用户的语言/字幕要求写进 reason，系统会据此挑选字幕包）",
       inputSchema: BaseApprovalSchema.extend({
         mediaType: z.enum(["movie", "tv", "anime"]).default("movie"),
-        seasonNumber: z.number().int().min(1).max(200).optional(),
+        seasonNumber: z.number().int().min(0).max(200).optional(),
+        episodeNumber: z.number().int().min(1).max(9999).optional(),
       }),
       needsApproval: needsVerifiedApproval,
       execute: async (input, { toolCallId }) =>
@@ -784,6 +785,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
             reason: input.reason,
             storageId: input.storageId,
             seasonNumber: input.seasonNumber,
+            episodeNumber: input.episodeNumber,
           },
           toolCallId,
         ),
