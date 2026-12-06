@@ -23,6 +23,8 @@ import {
   demoteEmbeddedHeadings,
   mergeProactiveIntoRulesSection,
   preserveRulesOnMemoryReset,
+  readLegacyProactiveAcquisitionFallback,
+  readRulesSection,
   reconcileTopicIndex,
   stripTopicIndexSection,
   addSectionText,
@@ -260,10 +262,17 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
     files[0] = withContent(files[0]!, soul.content, soul.updatedAt);
   }
 
+  const proactiveAcqFallback = readLegacyProactiveAcquisitionFallback(proactive.content);
   let md = applyAcquisitionChange(DEFAULT_MEMORY, {
-    preferredLanguage: lang || undefined,
-    selectionPreference: selection || undefined,
-    qualityWatchMode: quality === "high" ? "4k" : quality === "medium" ? "1080p" : undefined,
+    preferredLanguage: lang || proactiveAcqFallback.preferredLanguage || undefined,
+    selectionPreference:
+      selection !== null ? selection || undefined : proactiveAcqFallback.selectionPreference,
+    qualityWatchMode:
+      quality === "high"
+        ? "4k"
+        : quality === "medium"
+          ? "1080p"
+          : proactiveAcqFallback.qualityWatchMode,
   });
   if (proactive.content.trim() && proactive.content !== MUSE_BRAIN_DOC_SPECS.proactive.defaultContent) {
     const nextProactive = mergeProactiveIntoRulesSection(md, proactive.content);
@@ -286,20 +295,23 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
         ),
     );
 
-  const seenBullets = new Set(
-    md
+  const seenRules = new Set(
+    readRulesSection(md)
       .split("\n")
+      .slice(1)
       .map((l) => l.replace(/^\s*[-*•·]\s*/, "").trim().toLowerCase())
       .filter(Boolean),
   );
+  const seenAvoid = new Set<string>();
+  const seenTaste = new Set<string>();
   const overflowAvoid: string[] = [];
   const overflowRules: string[] = [];
   const tasteBullets: string[] = [];
 
   for (const ruleLine of customToolRules) {
     const norm = ruleLine.toLowerCase();
-    if (seenBullets.has(norm)) continue;
-    seenBullets.add(norm);
+    if (seenRules.has(norm)) continue;
+    seenRules.add(norm);
     const candidate = addSectionText(md, RULES, `- ${ruleLine}`);
     if (candidate.length <= 2400 && overflowRules.length === 0) md = candidate;
     else overflowRules.push(`- ${ruleLine}`);
@@ -309,17 +321,21 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
     if (/^device:/i.test(m.key) || !m.content.trim()) continue;
     const clean = m.content.trim();
     const norm = clean.toLowerCase();
-    if (seenBullets.has(norm)) continue;
-    seenBullets.add(norm);
     if (m.key.startsWith("language:")) {
+      if (seenRules.has(norm)) continue;
+      seenRules.add(norm);
       const candidate = addSectionText(md, RULES, `- ${clean}`);
       if (candidate.length <= 2400 && overflowRules.length === 0) md = candidate;
       else overflowRules.push(`- ${clean}`);
     } else if (m.key.startsWith("avoid:")) {
+      if (seenAvoid.has(norm)) continue;
+      seenAvoid.add(norm);
       const candidate = addSectionText(md, AVOID, `- ${clean}`);
       if (candidate.length <= 2400 && overflowAvoid.length === 0) md = candidate;
       else overflowAvoid.push(`- ${clean}`);
     } else {
+      if (seenTaste.has(norm)) continue;
+      seenTaste.add(norm);
       tasteBullets.push(`- ${clean}`);
     }
   }
@@ -494,16 +510,28 @@ async function state(repo: WorkspaceRepo, id: string) {
       if (rawSoul !== null) inMemoryBodies.set("SOUL.md", rawSoul);
     }
 
-    if (item.path === "MEMORY.md" && (item.title === "记忆总纲" || item.maxChars < MAX_MEMORY_INDEX_CHARS)) {
-      meta.push({
-        ...(item as Meta),
-        title: "记忆索引",
-        subtitle: "核心底线、选源规则与专题记忆目录",
-        summary: "核心底线、选源规则与专题记忆目录",
-        maxChars: Math.max(MAX_MEMORY_INDEX_CHARS, item.maxChars ?? 0),
-      });
-      needsNormalizationCommit = true;
-      continue;
+    if (before && item.path === "MEMORY.md") {
+      const rawRoot = await repo.getAccountSetting(id, storageKey(item as Meta));
+      if (rawRoot !== null && readTokenFor(rawRoot) !== item.readToken) {
+        throw new Error("工作区版本已变化，请重试");
+      }
+      if (rawRoot !== null) {
+        inMemoryBodies.set("MEMORY.md", rawRoot);
+        if (dedupeRulesSection(rawRoot) !== rawRoot) {
+          needsNormalizationCommit = true;
+        }
+      }
+      if (item.title === "记忆总纲" || item.maxChars < MAX_MEMORY_INDEX_CHARS) {
+        meta.push({
+          ...(item as Meta),
+          title: "记忆索引",
+          subtitle: "核心底线、选源规则与专题记忆目录",
+          summary: "核心底线、选源规则与专题记忆目录",
+          maxChars: Math.max(MAX_MEMORY_INDEX_CHARS, item.maxChars ?? 0),
+        });
+        needsNormalizationCommit = true;
+        continue;
+      }
     }
     meta.push(item as Meta);
   }
@@ -512,7 +540,7 @@ async function state(repo: WorkspaceRepo, id: string) {
     const rootIdx = meta.findIndex((f) => f.path === "MEMORY.md");
     if (rootIdx >= 0) {
       const rootMeta = meta[rootIdx]!;
-      const rawRoot = await repo.getAccountSetting(id, storageKey(rootMeta));
+      const rawRoot = inMemoryBodies.get("MEMORY.md") ?? (await repo.getAccountSetting(id, storageKey(rootMeta)));
       if (rawRoot === null || readTokenFor(rawRoot) !== rootMeta.readToken) {
         throw new Error("工作区版本已变化，请重试");
       }

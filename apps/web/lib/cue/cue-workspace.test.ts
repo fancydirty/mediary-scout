@@ -599,4 +599,55 @@ describe("Markdown workspace (True Index MEMORY.md -> memories/*.md)", () => {
     expect((mem.content.match(/选源、字幕与免打扰规则/g) ?? []).length).toBe(1);
     expect((mem.content.match(/观影偏好原声，需搭配中文字幕/g) ?? []).length).toBe(1);
   });
+
+  it("preserves proactive language fallback, cross-section bullets, paragraph breaks, and self-heals v3 duplicated rules", async () => {
+    const repo = setup();
+    const updatedAt = "2026-12-03T00:00:00.000Z";
+    await repo.setAccountSetting(
+      id,
+      "muse:brain:proactive",
+      JSON.stringify({
+        content: [
+          "## 选源、字幕与免打扰规则",
+          "- 字幕与语言偏好：法语",
+          "",
+          "### 推送节奏",
+          "- 仅工作日",
+          "",
+          "### 安静时段",
+          "- 仅工作日",
+        ].join("\n"),
+        updatedAt,
+      }),
+    );
+    await repo.upsertUserMemory({ id: "avoid:slow", key: "avoid:slow", content: "实验噪音", updatedAt, accountId: id });
+    await repo.upsertUserMemory({ id: "taste:slow", key: "taste:slow", content: "实验噪音", updatedAt, accountId: id });
+
+    const mem = await viewCueFile(repo, id, "MEMORY.md");
+    if (!mem.ok) throw new Error(mem.reason);
+    expect(mem.content).toContain("字幕与语言偏好：法语");
+    expect(mem.content).toContain("实验噪音");
+    expect((mem.content.match(/- 仅工作日/g) ?? []).length).toBe(2);
+    expect(mem.content).toContain("##### 推送节奏\n- 仅工作日\n\n##### 安静时段");
+
+    const taste = await viewCueFile(repo, id, "memories/taste-profile.md");
+    if (!taste.ok) throw new Error(taste.reason);
+    expect(taste.content).toContain("实验噪音");
+
+    // Simulate an already-migrated v3 MEMORY.md with duplicated heading & bullet
+    const polluted = mem.content.replace(
+      "##### 推送节奏",
+      "###### 选源、字幕与免打扰规则\n- 仅工作日\n- 仅工作日\n\n##### 推送节奏",
+    );
+    await repo.setAccountSetting(id, "cue:ws:root:memory", polluted);
+    const rawIdx = JSON.parse((await repo.getAccountSetting(id, "cue:ws:index")) ?? "[]") as Array<Record<string, unknown>>;
+    await repo.setAccountSetting(
+      id,
+      "cue:ws:index",
+      JSON.stringify(rawIdx.map((item) => (item.path === "MEMORY.md" ? { ...item, readToken: readTokenFor(polluted) } : item))),
+    );
+    const healed = await viewCueFile(repo, id, "MEMORY.md");
+    if (!healed.ok) throw new Error(healed.reason);
+    expect((healed.content.match(/选源、字幕与免打扰规则/g) ?? []).length).toBe(1);
+  });
 });

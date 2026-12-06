@@ -209,25 +209,55 @@ export function dedupeRulesSection(md: string): string {
   const items: string[] = [];
   for (const line of rawLines) {
     if (/^#{1,6}\s*选源、字幕与免打扰规则\s*$/.test(line.trim())) continue;
-    if (/^\s{2,}\S/.test(line) && items.length > 0) {
+    if (/^\s{2,}\S/.test(line) && items.length > 0 && items[items.length - 1] !== "") {
       items[items.length - 1] = `${items[items.length - 1]}\n${line}`;
       continue;
     }
-    if (!line.trim()) continue;
-    items.push(line);
+    items.push(line.trim() === "" ? "" : line);
   }
   const seenBullets = new Set<string>();
+  let currentSubheading = "";
   const kept: string[] = [];
   for (const item of items) {
+    if (item === "") {
+      if (kept.length > 0 && kept[kept.length - 1] !== "") kept.push("");
+      continue;
+    }
     const trimmed = item.trim();
+    if (/^#{3,6}\s+\S/.test(trimmed)) {
+      currentSubheading = trimmed.toLowerCase();
+      kept.push(item);
+      continue;
+    }
     if (/^[-*•·]\s+/.test(trimmed)) {
-      const key = trimmed.replace(/^[-*•·]\s+/, "").trim().toLowerCase();
+      const key = `${currentSubheading}::${trimmed.replace(/^[-*•·]\s+/, "").trim().toLowerCase()}`;
       if (seenBullets.has(key)) continue;
       seenBullets.add(key);
     }
     kept.push(item);
   }
+  while (kept[kept.length - 1] === "") kept.pop();
   return replaceRulesSection(md, `## ${RULES}\n${kept.join("\n")}`);
+}
+
+export function readLegacyProactiveAcquisitionFallback(raw: string): AcquisitionChange {
+  if (!raw.trim()) return {};
+  const lang = readField(raw, "字幕与语言偏好");
+  const qualityRaw = readField(raw, "默认画质偏好");
+  const rule = readField(raw, "自定义选源规则") ?? readField(raw, "画质与选源策略");
+  const qualityWatchMode =
+    qualityRaw === "4K 优先"
+      ? "4k"
+      : qualityRaw === "1080p 优先"
+        ? "1080p"
+        : qualityRaw === "不限"
+          ? "any"
+          : undefined;
+  return {
+    preferredLanguage: lang || undefined,
+    selectionPreference: rule || undefined,
+    qualityWatchMode,
+  };
 }
 
 export function mergeProactiveIntoRulesSection(currentMd: string, nextProactiveRaw: string): string {

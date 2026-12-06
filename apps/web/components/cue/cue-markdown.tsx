@@ -4,14 +4,25 @@ import type { JSX } from "react";
 import { Streamdown, type Components } from "streamdown";
 import { cn } from "../../lib/cn";
 
-const INTERNAL_WORKSPACE_LINK_MD_RE =
-  /(?<!!)(\[[^\]]+\])\((?:\.\/)?(memories\/[a-z0-9][a-z0-9-]{1,47}\.md)\)/gi;
+const INTERNAL_WORKSPACE_LINK_OR_CODE_RE =
+  /(```[\s\S]*?```|`[^`\n]+`)|(?<!!)(\[[^\]]+\])\((?:\.\/)?(memories\/[a-z0-9][a-z0-9-]{1,47}\.md)((?:\s+(?:"[^"]*"|'[^']*'))?)\)/gi;
 const WORKSPACE_MEMORY_LINK_RE =
   /^(?:https:\/\/cue-workspace\.local\/|\.?\/)?(memories\/[a-z0-9][a-z0-9-]{1,47}\.md)$/i;
-const SAFE_EXTERNAL_HTTP_RE = /^https?:\/\/(?!cue-workspace\.local\b)/i;
 const SUPPRESSED_IMAGE_COMPONENTS: Components = {
   img: () => null,
 };
+
+function isSafeExternalHttpUrl(rawHref: string): boolean {
+  try {
+    const parsed = new URL(rawHref);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.hostname.toLowerCase() !== "cue-workspace.local"
+    );
+  } catch {
+    return false;
+  }
+}
 
 function buildMarkdownComponents(
   onOpenWorkspacePath?: (path: string) => void,
@@ -36,7 +47,7 @@ function buildMarkdownComponents(
           </button>
         );
       }
-      if (SAFE_EXTERNAL_HTTP_RE.test(cleanHref)) {
+      if (isSafeExternalHttpUrl(cleanHref)) {
         return (
           <a href={cleanHref} target="_blank" rel="noreferrer noopener">
             {linkChildren}
@@ -75,9 +86,17 @@ export function CueMarkdown(props: {
   const { children, variant = "document", className, disabled, onOpenWorkspacePath } = props;
   const normalizedChildren = onOpenWorkspacePath
     ? children.replace(
-        INTERNAL_WORKSPACE_LINK_MD_RE,
-        (_full, bracketedLabel: string, relPath: string) =>
-          `${bracketedLabel}(https://cue-workspace.local/${relPath.toLowerCase()})`,
+        INTERNAL_WORKSPACE_LINK_OR_CODE_RE,
+        (
+          full,
+          codeSpan: string | undefined,
+          bracketedLabel: string,
+          relPath: string,
+          linkTitle: string | undefined,
+        ) =>
+          codeSpan
+            ? full
+            : `${bracketedLabel}(https://cue-workspace.local/${relPath.toLowerCase()}${linkTitle ?? ""})`,
       )
     : children;
   return (
