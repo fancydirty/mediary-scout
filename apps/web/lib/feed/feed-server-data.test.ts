@@ -142,7 +142,7 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
           mediaType: "tv",
         },
       },
-      // Afternoon run landed E06 on another drive -> merges to E05–E06 in one row with zero driveLabels!
+      // Afternoon run landed E06 on another drive -> merges to E05–E06 in one row
       {
         id: "n_afternoon",
         workflowRunId: "run_2",
@@ -158,6 +158,26 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
           lines: ["已获取至第 6 集", "跨盘分布：115隔离测试 1 集 · 夸克网盘 1 集"],
           driveLabels: ["夸克网盘"],
           newlyObtained: ["E06"],
+          realMissing: [],
+          tmdbId: 95396,
+          mediaType: "tv",
+        },
+      },
+      // A later run on 115 didn't land anything, but must not erase the morning landing's brand.
+      {
+        id: "n_115_later",
+        workflowRunId: "run_115_later",
+        kind: "no_coverage",
+        title: "人生切割术 第 2 季",
+        body: "暂无资源",
+        createdAt: "2026-12-02T09:00:00Z",
+        connectedStorageId: "sto_115",
+        report: {
+          titleName: "人生切割术",
+          seasonLabel: "第 2 季",
+          status: "no_coverage",
+          lines: ["暂无资源"],
+          newlyObtained: [],
           realMissing: [],
           tmdbId: 95396,
           mediaType: "tv",
@@ -226,10 +246,7 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
       trackedStates,
       notifications,
       retriableRunIds: new Set(["run_fail_88"]),
-      driveLabelById: new Map([
-        ["sto_115", "115隔离测试"],
-        ["sto_quark", "夸克网盘"],
-      ]),
+      driveBrandById: new Map([["sto_115", "115"]]),
       nowMs,
     });
 
@@ -248,8 +265,7 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
     expect(today.landed[0]?.addedRanges).toEqual(["E05–E06"]);
     expect(today.landed[0]?.summary).toContain("E05–E06");
     expect(today.landed[0]?.playable).toBe(true);
-    // Zero everyday storage name spam on normal landed rows
-    expect(today.landed[0]?.driveLabels).toEqual([]);
+    expect(today.landed[0]?.driveLabels).toEqual(["夸克", "115"]);
     expect(today.landed[0]?.agentLines).toEqual([]);
 
     // Collapsible routineChecked populated without inflating badgeCount!
@@ -348,14 +364,14 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
         workflowRunId: "run_ddd_2",
         kind: "transfer_failed",
         title: "胆大党 第 1 季",
-        body: "仅夸克有源但空间已满",
+        body: "空间已满",
         createdAt: "2026-12-03T01:05:00Z",
         connectedStorageId: "sto_quark",
         report: {
           titleName: "胆大党",
           seasonLabel: "第 1 季",
           status: "failed",
-          lines: ["仅夸克有源但空间已满"],
+          lines: ["空间已满"],
           newlyObtained: [],
           realMissing: ["E07", "E08", "E09"], // E07 & E08 are obtained on Drive 1 -> must resolve to ONLY E09!
           tmdbId: 240411,
@@ -428,9 +444,10 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
       trackedStates,
       notifications,
       retriableRunIds: new Set(["run_ddd_2"]),
-      driveLabelById: new Map([
-        ["sto_115", "115隔离测试"],
-        ["sto_quark", "夸克网盘"],
+      driveLabelById: new Map([["sto_quark", "夸克备用盘"]]),
+      driveBrandById: new Map([
+        ["sto_115", "115"],
+        ["sto_quark", "夸克"],
       ]),
       nowMs,
     });
@@ -442,7 +459,8 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
     expect(dandadan).toBeDefined();
     expect(dandadan.addedRanges).toEqual(["E08"]);
     expect(dandadan.missingRanges).toEqual(["E09"]); // E07 & E08 resolved via sto_115!
-    expect(dandadan.agentLines).toEqual(["仅夸克有源但空间已满"]);
+    expect(dandadan.agentLines).toEqual(["夸克备用盘：空间已满"]);
+    expect(dandadan.driveLabels).toEqual(["115"]);
     expect(dandadan.selectionPreference).toBe("优先 1080p 简繁内封字幕");
     expect(dandadan.retriableRunId).toBe("run_ddd_2");
     expect(dandadan.playable).toBe(true);
@@ -453,6 +471,7 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
     expect(kaiju.addedRanges).toEqual(["E05"]);
     expect(kaiju.missingRanges).toEqual([]);
     expect(kaiju.agentLines).toEqual([]);
+    expect(kaiju.driveLabels).toEqual(["夸克"]);
 
     // 流人: no_coverage preserves agent's exact lines without overwriting with generic boilerplate or spamming "115隔离测试"
     const slowHorses = today.attention.find((x) => x.tmdbId === 113988)!;
@@ -463,6 +482,68 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
     expect(slowHorses.summary).toBe("已播至 E04，当前缺 E04；暂无可用分享源");
     expect(slowHorses.summary).not.toContain("115隔离测试");
     expect(slowHorses.selectionPreference).toBe("4K HDR 双语字幕");
+  });
+
+  it("normalizes and deduplicates fallback report labels without exposing storage nicknames", () => {
+    const days = buildFeedTimelineDays({
+      trackedStates: [],
+      notifications: [{
+        id: "n_legacy",
+        workflowRunId: "run_legacy",
+        kind: "tracking_completed",
+        title: "流人 第 4 季",
+        body: "全季已收齐",
+        createdAt: "2026-12-03T01:00:00Z",
+        report: {
+          titleName: "流人",
+          seasonLabel: "第 4 季",
+          status: "complete",
+          lines: [],
+          driveLabels: ["115 网盘", "夸克网盘", "UC网盘", "光鸭云盘", "天翼云盘", "123网盘", "夸克", "115隔离测试", "私人网盘"],
+          newlyObtained: [],
+          realMissing: [],
+        },
+      }],
+      nowMs: Date.parse("2026-12-03T10:00:00Z"),
+    });
+
+    expect(days.find((d) => d.isToday)?.landed[0]?.driveLabels).toEqual([
+      "115", "夸克", "UC", "光鸭", "天翼", "123",
+    ]);
+  });
+
+  it("uses only clean airing runs as fallback when there is no stronger landing signal", () => {
+    const airing: NotificationEvent = {
+      id: "n_airing",
+      workflowRunId: "run_airing",
+      kind: "episodes_restored",
+      title: "流人 第 4 季",
+      body: "已跟至最新",
+      createdAt: "2026-12-03T01:00:00Z",
+      connectedStorageId: "sto_guangya",
+      report: {
+        titleName: "流人",
+        seasonLabel: "第 4 季",
+        status: "airing",
+        lines: [],
+        newlyObtained: [],
+        realMissing: [],
+      },
+    };
+    const days = buildFeedTimelineDays({
+      trackedStates: [],
+      notifications: [airing, {
+        ...airing,
+        id: "n_failed",
+        workflowRunId: "run_failed",
+        kind: "transfer_failed",
+        connectedStorageId: "sto_123",
+      }],
+      driveBrandById: new Map([["sto_guangya", "光鸭"], ["sto_123", "123"]]),
+      nowMs: Date.parse("2026-12-03T10:00:00Z"),
+    });
+
+    expect(days.find((d) => d.isToday)?.landed[0]?.driveLabels).toEqual(["光鸭"]);
   });
 
   it("never truncates >3 episode ranges in addedRanges or missingRanges", () => {
@@ -610,9 +691,18 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
     expect(plusThree.scheduled[0]?.label).toBe("更新 S01E11");
   });
 
-  it("getFeedPageData queries unified account pool (connectedStorageId: null), batch-loads listTmdbEnrichments, and warms up to 8 uncached active seasons", async () => {
+  it("getFeedPageData keeps the unified pool, maps storage providers to brands, and warms up to 8 uncached active seasons", async () => {
     const repo = new InMemoryWorkflowRepository();
     const tomorrowIso = shanghaiDateIso(Date.now(), 1).dateIso;
+    await repo.upsertConnectedStorage({
+      id: "sto_uc",
+      accountId: "acct_1",
+      provider: "uc",
+      providerUid: "test_uc",
+      label: "我的追剧盘",
+      payload: {},
+      createdAt: new Date().toISOString(),
+    });
 
     // Seed cached TMDB season enrichment for show #1001 so tomorrow's episode populates immediately
     await repo.upsertTmdbEnrichment({
@@ -660,7 +750,25 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
       ),
     ];
 
-    const listNotifsSpy = vi.spyOn(repo, "listNotifications");
+    const listNotifsSpy = vi.spyOn(repo, "listNotifications").mockResolvedValue([{
+      id: "n_uc",
+      workflowRunId: "run_uc",
+      kind: "movie_acquired",
+      title: "降临",
+      body: "已入库",
+      createdAt: new Date().toISOString(),
+      connectedStorageId: "sto_uc",
+      report: {
+        titleName: "降临",
+        mediaType: "movie",
+        seasonLabel: null,
+        status: "acquired",
+        lines: [],
+        driveLabels: ["我的追剧盘"],
+        newlyObtained: [],
+        realMissing: [],
+      },
+    }]);
     const listEnrichSpy = vi.spyOn(repo, "listTmdbEnrichments");
     const getRepoSpy = vi.spyOn(workflowRuntimeMod, "getWorkflowRepository").mockReturnValue(repo);
     const getAccountSpy = vi
@@ -677,7 +785,7 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
       libraryCount: 11,
       hasSpaceAttention: false,
       rawProgressRows: [],
-      rawStorages: [],
+      rawStorages: await repo.listConnectedStorages("acct_1"),
       rawNotifications: [],
       rawTrackedStates,
     });
@@ -699,6 +807,7 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
       expect(warmedTargets.every((t) => t.tmdbId >= 2001)).toBe(true);
 
       expect(pageData.storageId).toBeUndefined();
+      expect(pageData.timelineDays.find((d) => d.isToday)?.landed[0]?.driveLabels).toEqual(["UC"]);
       const tomorrowDay = pageData.timelineDays.find((d) => d.offset === 1)!;
       expect(tomorrowDay.scheduled).toHaveLength(1);
       expect(tomorrowDay.scheduled[0]?.label).toBe("更新 S01E04 · 暗潮涌动");

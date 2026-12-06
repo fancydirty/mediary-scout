@@ -30,9 +30,8 @@ export function formatUntrackMessage(input: {
     return "该剧未在当前网盘追踪。";
   }
   if (input.status === "in_flight") {
-    return input.deleteDriveFiles
-      ? "获取或整理正在进行，请等待完成或在「空间 → 片源巡检」取消后再操作（未删除任何文件）。"
-      : "获取进行中，请等待完成或在「空间 → 片源巡检」取消后再取消追踪。";
+    const note = input.deleteDriveFiles ? "（未删除任何文件）" : "";
+    return `获取或整理正在进行，请等待当前任务完成后再取消追踪${note}。`;
   }
 
   if (!input.deleteDriveFiles || !input.fileCleanup) {

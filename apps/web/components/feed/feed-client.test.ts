@@ -62,7 +62,7 @@ function makeDays(): FeedTimelineDay[] {
     const isToday = offset === 0;
     const landed = isToday
       ? [
-          // Normal landed row: >6 ranges (7 ranges -> 6 inline + "+1 段" toggle), driveLabels ignored!
+          // Airing landed row: 7 ranges -> 6 inline + "+1 段" toggle, followed by status, brands and size.
           {
             key: "today:tv:95396",
             tmdbId: 95396,
@@ -77,12 +77,12 @@ function makeDays(): FeedTimelineDay[] {
             addedRanges: ["E01–E02", "E04", "E06", "E08", "E10", "E12", "E14"],
             missingRanges: [],
             agentLines: [],
-            driveLabels: ["115隔离测试", "夸克网盘"],
+            driveLabels: ["115", "夸克"],
             sizeLabel: "约 1.8 GB",
             playable: true,
             createdAt: "2026-12-02T08:00:00Z",
           },
-          // Partial landed row: BOTH 本次新增 AND 仍缺集 + report.lines + selectionPreference + 播放 + 让影伴补齐/换源
+          // Partial landed row: both sets of pills, brand and size, agent explanation and actions.
           {
             key: "today:anime:240411",
             tmdbId: 240411,
@@ -98,10 +98,28 @@ function makeDays(): FeedTimelineDay[] {
             missingRanges: ["E09"],
             agentLines: ["仅夸克有源但空间已满"],
             selectionPreference: "优先 1080p 简繁内封字幕",
-            driveLabels: [],
+            driveLabels: ["夸克"],
             sizeLabel: "约 1.4 GB",
             playable: true,
             createdAt: "2026-12-02T07:30:00Z",
+          },
+          {
+            key: "today:movie:603",
+            tmdbId: 603,
+            mediaType: "movie" as const,
+            title: "黑客帝国",
+            seasonLabel: null,
+            year: 1999,
+            posterPath: "/matrix.jpg",
+            summary: "高清片源已就位",
+            addedEpisodeBadge: null,
+            addedRanges: [],
+            missingRanges: [],
+            agentLines: [],
+            driveLabels: ["光鸭"],
+            sizeLabel: "约 12.4 GB",
+            playable: true,
+            createdAt: "2026-12-02T07:15:00Z",
           },
         ]
       : [];
@@ -212,7 +230,7 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
     expect(html).not.toContain("/muse");
   });
 
-  it("renders outcome-centric timeline pills (>6 ranges +N 段 toggle, 仍缺集, preserved report.lines, selectionPreference, collapsible 例行巡检, zero everyday drive spam)", () => {
+  it("renders timeline outcomes with short drive brands and no repeated selection preference disclosures", () => {
     const data: FeedPageData = {
       libraryCount: 12,
       hasSpaceAttention: false,
@@ -296,33 +314,36 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
     expect(html).toContain(">E12<");
     expect(html).toContain("+1 段");
 
-    // 2. Zero everyday storage name spam even when `driveLabels` were passed on a landed item!
-    expect(html).not.toContain("115隔离测试");
-    expect(html).not.toContain("夸克网盘");
+    // 2. Landed metadata uses short brands for both pill rows and movie rows.
+    expect(html).toContain("已跟至最新 · 115 / 夸克 · 约 1.8 GB");
+    expect(html).toContain(">高清片源已就位</span>");
+    expect(html).toContain(">· 光鸭 · 约 12.4 GB<");
+    expect(html).not.toMatch(/115隔离测试|网盘|云盘|来自\s*(?:115|夸克|光鸭)/);
 
-    // 3. Partial landed show renders BOTH 本次新增 & 仍缺集 + drive-full reason + 选源要求 + 播放 + 让影伴补齐/换源
+    // 3. Partial landed show keeps both sets of pills, brand/size, and the drive-full explanation.
     expect(html).toContain("胆大党 · 第 1 季");
     expect(html).toContain(">E01–E08<");
     expect(html).toContain("仍缺集");
     expect(html).toContain(">E09<");
     expect(html).toContain("仅夸克有源但空间已满");
     expect(html).toContain("让影伴补齐/换源");
-    expect(html).toContain("选源要求");
-    expect(html).toContain("优先 1080p 简繁内封字幕");
+    expect(html).toContain(">夸克 · 约 1.4 GB<");
+    expect(html).not.toContain("选源要求");
+    expect(html).not.toContain("优先 1080p 简繁内封字幕");
 
     // 4. Attention row preserves agent's real report.lines verbatim + retry + 让影伴换源
     expect(html).toContain("迷雾追凶 · 第 1 季");
     expect(html).toContain("已播至 E09，当前缺 E09；暂无可用分享源");
-    expect(html).toContain("4K HDR 双语字幕");
+    expect(html).not.toContain("4K HDR 双语字幕");
     expect(html).toContain("让影伴换源");
     expect(html).toContain("重试");
 
-    // 5. Collapsible 例行巡检 bar at bottom of Today's war-report without inflating badgeCount (badgeCount = 3, not 5!)
+    // 5. Collapsible 例行巡检 bar doesn't inflate the count of 3 landed + 1 attention item.
     expect(html).toContain("06:00 例行巡检 · 其余 2 部追更剧已核查无新集");
     expect(html).toContain("葬送的芙莉莲 · 第 1 季");
     expect(html).toContain("已收齐 9/9 集");
-    expect(html).toContain(">3<");
-    expect(html).not.toContain(">5<");
+    expect(html).toContain(">4<");
+    expect(html).not.toContain(">6<");
 
     // Section B: 本期为你挑的 + 活体片单
     expect(html).toContain("本期为你挑的");

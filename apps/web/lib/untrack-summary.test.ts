@@ -92,20 +92,20 @@ describe("formatUntrackMessage (§3.3.6 table coverage)", () => {
     ).toBe("已取消追踪并删除第 1、2 季；第 3 季目录结构已变化，未删除。");
   });
 
-  it("in_flight with deleteDriveFiles=true -> confirms zero files were deleted", () => {
+  it("asks the user to wait for in-flight work and confirms no files were deleted if requested", () => {
     expect(
       formatUntrackMessage({
         status: "in_flight",
         deleteDriveFiles: true,
       }),
-    ).toBe("获取或整理正在进行，请等待完成或在「空间 → 片源巡检」取消后再操作（未删除任何文件）。");
+    ).toBe("获取或整理正在进行，请等待当前任务完成后再取消追踪（未删除任何文件）。");
 
     expect(
       formatUntrackMessage({
         status: "in_flight",
         deleteDriveFiles: false,
       }),
-    ).toBe("获取进行中，请等待完成或在「空间 → 片源巡检」取消后再取消追踪。");
+    ).toBe("获取或整理正在进行，请等待当前任务完成后再取消追踪。");
   });
 
   it("appends local external subtitle removal count when localSubtitlesRemoved > 0", () => {

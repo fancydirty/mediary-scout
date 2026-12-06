@@ -431,31 +431,6 @@ function EpisodeRangePills({
   );
 }
 
-function SelectionPreferenceDetails({
-  preference,
-}: {
-  preference?: string | null | undefined;
-}) {
-  const trimmed = preference?.trim();
-  if (!trimmed) return null;
-
-  return (
-    <details className="group/pref mt-1.5 text-xs">
-      <summary className="inline-flex cursor-pointer list-none items-center gap-1 text-[11px] font-medium text-[var(--m2-ink-3)] select-none transition-colors hover:text-[var(--m2-ink-2)] [&::-webkit-details-marker]:hidden">
-        <ChevronRight
-          size={12}
-          aria-hidden="true"
-          className="shrink-0 transition-transform duration-150 group-open/pref:rotate-90"
-        />
-        <span>选源要求</span>
-      </summary>
-      <p className="m-0 mt-1 pl-4 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-        {trimmed}
-      </p>
-    </details>
-  );
-}
-
 function LandedRow({
   item,
   retrying,
@@ -480,10 +455,12 @@ function LandedRow({
   const hasPills = addedRanges.length > 0 || missingRanges.length > 0;
   const hasMissing = missingRanges.length > 0;
 
-  // Never render everyday `driveLabels` on landed rows (unified storage pool)
+  const driveBrands = item.driveLabels.join(" / ");
   const inlineTailParts: string[] = [];
-  if (!hasMissing && item.statusNote) inlineTailParts.push(item.statusNote);
+  if (hasPills && !hasMissing && item.statusNote) inlineTailParts.push(item.statusNote);
+  if (driveBrands) inlineTailParts.push(driveBrands);
   if (item.sizeLabel) inlineTailParts.push(item.sizeLabel);
+  const inlineTail = inlineTailParts.join(" · ");
 
   return (
     <div
@@ -514,17 +491,17 @@ function LandedRow({
             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
               <EpisodeRangePills label="本次新增" ranges={addedRanges} tone="added" />
               <EpisodeRangePills label="仍缺集" ranges={missingRanges} tone="missing" />
-              {inlineTailParts.length > 0 ? (
+              {inlineTail ? (
                 <span className="m2-tabular text-xs text-[var(--m2-ink-3)]">
-                  {inlineTailParts.join(" · ")}
+                  {inlineTail}
                 </span>
               ) : null}
             </div>
           ) : (
             <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[var(--m2-ink-2)]">
               <span>{item.summary}</span>
-              {item.sizeLabel ? (
-                <span className="m2-tabular text-[var(--m2-ink-3)]">· {item.sizeLabel}</span>
+              {inlineTail ? (
+                <span className="m2-tabular text-[var(--m2-ink-3)]">· {inlineTail}</span>
               ) : null}
             </div>
           )}
@@ -540,8 +517,6 @@ function LandedRow({
               ))}
             </div>
           ) : null}
-
-          <SelectionPreferenceDetails preference={item.selectionPreference} />
         </div>
       </div>
 
@@ -653,8 +628,6 @@ function AttentionRow({
               lines.map((line) => <span key={line}>{line}</span>)
             )}
           </div>
-
-          <SelectionPreferenceDetails preference={item.selectionPreference} />
         </div>
       </div>
 

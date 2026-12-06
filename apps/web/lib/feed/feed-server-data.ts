@@ -4,6 +4,7 @@ import {
   isRegisteredStorageProvider,
   isTmdbEnrichmentFresh,
   landedSize,
+  shortDriveLabel,
   type NotificationEvent,
   type TmdbEnrichmentRecord,
   type TmdbEnrichmentTarget,
@@ -42,6 +43,7 @@ export const FEED_TIMELINE_FUTURE_DAYS = 3;
 const SHANGHAI_OFFSET_MS = 8 * 3600 * 1000;
 const WEEKDAYS_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
 const MAX_FEED_SEASON_ENRICHMENT_WARM = 8;
+const LANDED_DRIVE_BRANDS = new Set(["115", "夸克", "UC", "光鸭", "天翼", "123"]);
 
 const LANDED_REPORTLESS_KINDS = new Set([
   "series_initialized",
@@ -351,6 +353,36 @@ function mentionsAnyDriveName(line: string, driveLabel: string | undefined): boo
   return /115|夸克|quark|天翼|123|光鸭|阿里云|alipan|百度|UC\s*网盘|\bUC\b/i.test(line);
 }
 
+function normalizeDriveBrand(label: string): string | undefined {
+  const short = shortDriveLabel(label.trim()).toUpperCase();
+  return LANDED_DRIVE_BRANDS.has(short) ? short : undefined;
+}
+
+function isInitializedWithFiles({ kind, report }: NotificationEvent): boolean {
+  return (
+    (kind === "series_initialized" || kind === "package_initialized" || kind === "tracking_initialized") &&
+    (report?.fileCount ?? 0) > 0
+  );
+}
+
+function hasLandedContent(item: NotificationEvent): boolean {
+  const { kind, report } = item;
+  if (report?.newlyObtained?.some((code) => code.trim())) return true;
+  const status = report?.status;
+  if (
+    kind === "no_coverage" || kind === "transfer_failed" || kind === "failed" ||
+    status === "no_coverage" || status === "failed" || status === "retrying"
+  ) {
+    return false;
+  }
+
+  return (
+    status === "complete" || status === "acquired" || status === "replaced" ||
+    kind === "replacement_done" || isInitializedWithFiles(item) ||
+    (!report && LANDED_REPORTLESS_KINDS.has(kind))
+  );
+}
+
 function resolveEnrichedEpisodeInfo(
   lookup: EpisodeAirDateLookup | undefined,
   tmdbId: number,
@@ -375,6 +407,7 @@ export interface BuildFeedTimelineInput {
   notifications: readonly NotificationEvent[];
   retriableRunIds?: ReadonlySet<string>;
   driveLabelById?: ReadonlyMap<string, string>;
+  driveBrandById?: ReadonlyMap<string, string>;
   episodeAirDateLookup?: EpisodeAirDateLookup | undefined;
   storageId?: string | undefined;
   nowMs?: number | undefined;
@@ -722,7 +755,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
       const missingRanges = collapseToRanges(unresolvedMissingCodes);
       const missingBadge = missingRanges.length > 0 ? missingRanges.join(" · ") : null;
 
-      // 3. Selection preference disclosure (newest non-empty user preference across runs, stripping internal TOOLS.md memo)
+      // 3. Side chat context: newest non-empty user preference, without the internal TOOLS.md memo
       let selectionPreference: string | null = null;
       for (const item of list) {
         const rawPref = item.report?.selectionPreference?.trim();
@@ -749,19 +782,15 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
       const anyReplaced = latestPerDrive.some(
         (it) => it.report?.status === "replaced" || it.kind === "replacement_done",
       );
-      const anyAiringClean = latestPerDrive.some(
+      const cleanAiringItems = latestPerDrive.filter(
         (it) =>
           it.report?.status === "airing" &&
           it.kind !== "no_coverage" &&
-          it.kind !== "transfer_failed",
+          it.kind !== "transfer_failed" &&
+          it.kind !== "failed",
       );
-      const anyInitWithFiles = latestPerDrive.some(
-        (it) =>
-          (it.kind === "series_initialized" ||
-            it.kind === "package_initialized" ||
-            it.kind === "tracking_initialized") &&
-          (it.report?.fileCount ?? 0) > 0,
-      );
+      const anyAiringClean = cleanAiringItems.length > 0;
+      const anyInitWithFiles = latestPerDrive.some(isInitializedWithFiles);
       const anyReportlessLanded = latestPerDrive.some(
         (it) => !it.report && LANDED_REPORTLESS_KINDS.has(it.kind),
       );
@@ -812,6 +841,24 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
       };
 
       if (isLanded) {
+        // A later retry can supersede a drive's status, but not files it landed earlier that day.
+        const landedRuns = list.filter(hasLandedContent);
+        const driveBrands = new Set<string>();
+        for (const item of landedRuns.length > 0 ? landedRuns : cleanAiringItems) {
+          const mappedBrand = item.connectedStorageId
+            ? input.driveBrandById?.get(item.connectedStorageId)
+            : undefined;
+          const brand = mappedBrand ? normalizeDriveBrand(mappedBrand) : undefined;
+          if (brand) {
+            driveBrands.add(brand);
+          } else {
+            for (const label of item.report?.driveLabels ?? []) {
+              const fallbackBrand = normalizeDriveBrand(label);
+              if (fallbackBrand) driveBrands.add(fallbackBrand);
+            }
+          }
+        }
+
         // Find real landed size from any run in this group that landed files
         let sizeLabel: string | null = null;
         for (const item of list) {
@@ -915,8 +962,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
           agentLines,
           ...(selectionPreference ? { selectionPreference } : {}),
           ...(missingRanges.length > 0 && retriableRunId ? { retriableRunId } : {}),
-          // Eliminate everyday drive label noise: unified storage pool never spams drive names on landed rows
-          driveLabels: [],
+          driveLabels: [...driveBrands],
           sizeLabel,
           playable: Boolean(
             meta?.playable ||
@@ -1327,12 +1373,14 @@ export async function getFeedPageData(): Promise<FeedPageData> {
     ]);
 
   const driveLabelById = new Map<string, string>();
+  const driveBrandById = new Map<string, string>();
   for (const s of lib.rawStorages) {
     const nickname = s.label?.trim();
     const brandName = isRegisteredStorageProvider(s.provider)
-      ? getStorageBrand(s.provider).label.replace(/\s*(?:网盘|云盘)$/, "")
-      : s.provider;
-    driveLabelById.set(s.id, nickname || brandName);
+      ? shortDriveLabel(getStorageBrand(s.provider).label)
+      : undefined;
+    driveLabelById.set(s.id, nickname || brandName || s.provider);
+    if (brandName) driveBrandById.set(s.id, brandName);
   }
 
   // Batch-load `tmdb_enrichment_cache` for tracked TV/anime seasons so Today & +1..+3 upcoming
@@ -1440,6 +1488,7 @@ export async function getFeedPageData(): Promise<FeedPageData> {
     notifications: feedNotifications,
     retriableRunIds,
     driveLabelById,
+    driveBrandById,
     episodeAirDateLookup,
   });
 
