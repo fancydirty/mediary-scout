@@ -1,50 +1,21 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { AnimatePresence, motion } from "motion/react";
 import {
-  Activity,
-  AlertTriangle,
-  Bell,
-  BookOpen,
-  Brain,
-  Check,
-  ChevronRight,
-  Copy,
-  ExternalLink,
-  FileText,
-  Film,
-  Heart,
-  Loader2,
-  Lock,
-  Monitor,
-  Pencil,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  ShieldAlert,
-  SlidersHorizontal,
-  Sparkles,
-  Trash2,
-  Unlock,
-  Upload,
-  User,
-  Wand2,
-  X,
+  Activity, AlertTriangle, BookOpen, Brain, Check, ChevronRight, Copy, ExternalLink,
+  FileText, Film, Heart, Loader2, Lock, Plus, RefreshCw, ShieldAlert, Sparkles, Unlock, X,
 } from "lucide-react";
 import type { UserMemoryRecord } from "@media-track/workflow";
-import {
-  SELECTION_PREFERENCE_MAX_LENGTH,
-  SELECTION_PREFERENCE_PRESETS,
-} from "@media-track/workflow/selection-preference";
 import type { CueAttentionItem, CueRecapItem } from "../../app/api/cue/history/route";
 import {
   CUE_MEMORY_IMPORT_PROMPT,
+  MAX_CUE_BRAIN_DOC_CHARS,
   MAX_CUE_SKILL_CHARS,
-  type CueBrainDocId,
   type CueBrainDocRecord,
   type CueSkillRecord,
+  type CueWorkspaceFileRecord,
 } from "../../lib/cue/shared";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { useIsDesktop } from "../../lib/use-is-desktop";
@@ -55,31 +26,55 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
 import { CueMarkdown } from "./cue-markdown";
 
 export type CompanionInspectorTab = "activity" | "attention" | "brain";
-
-const CATEGORY_OPTIONS = [
-  { prefix: "taste", label: "口味偏好" },
-  { prefix: "avoid", label: "明确避雷" },
-  { prefix: "language", label: "语言字幕" },
-  { prefix: "device", label: "播放设备" },
-] as const;
-
-function categoryLabelFromKey(key: string): string {
-  const prefix = key.split(":")[0]?.toLowerCase() ?? "";
-  if (prefix === "taste") return "口味";
-  if (prefix === "avoid") return "避雷";
-  if (prefix === "language") return "语言字幕";
-  if (prefix === "device") return "设备";
-  return "偏好";
-}
+type FileRecord = CueWorkspaceFileRecord;
+type Folder = "memories" | "skills";
+type Overlay = { kind: "file"; path: string } | { kind: "create"; folder: Folder } | { kind: "import" | "clear" };
+const WORKSPACE_API = "/api/cue/workspace";
+const FILE_SLUG = /^[a-z0-9][a-z0-9-]{1,47}$/;
+const FIELD_CLASS = "w-full rounded-xl border border-[var(--m2-rule)] bg-[var(--m2-paper)] px-3 py-2 text-sm text-[var(--m2-ink)] focus-visible:outline-2 focus-visible:outline-[var(--m2-accent)]";
+const ACTIONS_CLASS = "flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-[var(--m2-rule-subtle)] px-5 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]";
 
 function formatStamp(iso: string | null): string {
   if (!iso) return "默认模板";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "已自定义";
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  const yy = String(d.getFullYear()).slice(-2);
-  return `${mm}.${dd}.${yy}`;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "已自定义";
+  const [year, month, day] = date.toISOString().slice(2, 10).split("-");
+  return `${month}.${day}.${year}`;
+}
+
+const FILE_ERRORS: Record<string, string> = {
+  stale_token: "文件已被更新。请复制你的草稿，返回阅读，再重新编辑最新版本。",
+  locked: "文件已锁定，请先解锁。",
+  file_limit: "这个目录的文件数已达上限。",
+  index_full: "记忆总纲没有空间添加这份专题索引，请先整理总纲。",
+  invalid_metadata: "请检查标题和触发说明。",
+  invalid_selection_preference: "记忆总纲中的选源规则格式有误，请检查后重试。",
+  injection_blocked: "档案含有不允许的控制指令，未写入。",
+  do_not_capture: "这段内容不能写入影伴档案。",
+  too_long: "内容超过文件字数上限。",
+  too_short: "请输入 Markdown 正文。",
+  not_found: "这份文件已不存在。",
+};
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data || data.ok === false) {
+    const code = data?.error ?? data?.reason;
+    const message = typeof code === "string" ? (FILE_ERRORS[code] ?? (/\p{Script=Han}/u.test(code) ? code : null)) : null;
+    throw new Error(message ?? "操作未完成，请稍后重试。");
+  }
+  return data as T;
+}
+
+function jsonRequest(method: "PUT" | "POST", body: object): RequestInit {
+  return { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+}
+
+export async function fetchCueWorkspaceFiles(signal?: AbortSignal): Promise<FileRecord[]> {
+  const data = await requestJson<{ files?: FileRecord[] }>(WORKSPACE_API, { cache: "no-store", signal: signal ?? null });
+  if (!Array.isArray(data.files)) throw new Error("读取工作区失败，请稍后重试。");
+  return data.files;
 }
 
 export interface CueCompanionInspectorProps {
@@ -92,13 +87,18 @@ export interface CueCompanionInspectorProps {
   activeQueueCount: number;
   recaps: CueRecapItem[];
   attentionItems: CueAttentionItem[];
-  memories: UserMemoryRecord[];
-  brainDocs: CueBrainDocRecord[];
+  workspaceFiles?: FileRecord[] | undefined;
+  onWorkspaceFilesChange?: ((next: FileRecord[]) => void) | undefined;
+  focusedFilePath?: string | null | undefined;
+  onFocusedFilePathHandled?: (() => void) | undefined;
+  onRequestClearHistory?: ((keepMemories: boolean) => Promise<void> | void) | undefined;
+  memories?: UserMemoryRecord[] | undefined;
+  brainDocs?: CueBrainDocRecord[] | undefined;
   skills?: CueSkillRecord[] | undefined;
   isDemo: boolean;
   busy: boolean;
-  onMemoriesChange: (next: UserMemoryRecord[]) => void;
-  onBrainDocsChange: (next: CueBrainDocRecord[]) => void;
+  onMemoriesChange?: ((next: UserMemoryRecord[]) => void) | undefined;
+  onBrainDocsChange?: ((next: CueBrainDocRecord[]) => void) | undefined;
   onSkillsChange?: ((next: CueSkillRecord[]) => void) | undefined;
   onAttentionItemRetried?: ((itemId: string) => void) | undefined;
   onSubmitPrompt: (prompt: string) => void;
@@ -107,57 +107,82 @@ export interface CueCompanionInspectorProps {
 }
 export type MuseCompanionInspectorProps = CueCompanionInspectorProps;
 
+function legacyFiles({ brainDocs, skills, memories }: CueCompanionInspectorProps): FileRecord[] {
+  const soul = brainDocs?.find((file) => file.id === "soul");
+  const user = brainDocs?.find((file) => file.id === "user");
+  const memoryLines = memories?.filter((entry) => /^(taste|avoid|language):/.test(entry.key)).map((entry) => `- ${entry.content}`) ?? [];
+  const base = { builtin: true, locked: false, deletable: false, resettable: true, readToken: "", summary: "", updatedAt: null };
+  return [
+    { ...base, kind: "root", path: "SOUL.md", slug: "soul", title: "影伴性格", subtitle: "语气风格与审美立场", content: soul?.content ?? "", updatedAt: soul?.updatedAt ?? null, maxChars: MAX_CUE_BRAIN_DOC_CHARS },
+    { ...base, kind: "root", path: "MEMORY.md", slug: "memory", title: "记忆总纲", subtitle: "画像、避雷与选源规则", content: ["# 记忆总纲", user?.content, ...memoryLines].filter(Boolean).join("\n\n"), updatedAt: user?.updatedAt ?? null, maxChars: 6000 },
+    ...(skills ?? []).map((skill): FileRecord => ({ ...base, ...skill, kind: "skill", path: `skills/${skill.slug}.md`, maxChars: MAX_CUE_SKILL_CHARS })),
+  ];
+}
+
 export function CueCompanionInspector(props: CueCompanionInspectorProps) {
   const {
-    open,
-    onOpenChange,
-    activeTab,
-    onTabChange,
-    livePresence,
-    activeQueueCount,
-    recaps,
-    attentionItems,
-    memories,
-    brainDocs,
-    skills = [],
-    isDemo,
-    busy,
-    onMemoriesChange,
-    onBrainDocsChange,
-    onSkillsChange,
-    onAttentionItemRetried,
-    onSubmitPrompt,
-    onOpenMedia,
-    onToast,
+    open, onOpenChange, activeTab, onTabChange, livePresence, modelLabel, activeQueueCount, recaps,
+    attentionItems, workspaceFiles, onWorkspaceFilesChange, focusedFilePath, onFocusedFilePathHandled,
+    onRequestClearHistory, isDemo, busy, onAttentionItemRetried, onSubmitPrompt, onOpenMedia, onToast,
   } = props;
-
-  const [editingDoc, setEditingDoc] = useState<CueBrainDocRecord | null>(null);
-  const [editingSkill, setEditingSkill] = useState<CueSkillRecord | null>(null);
-  const [memorySheetOpen, setMemorySheetOpen] = useState(false);
-  const [prefsModalOpen, setPrefsModalOpen] = useState(false);
+  const [localFiles, setLocalFiles] = useState<FileRecord[] | null>(null);
+  const [overlay, setOverlay] = useState<Overlay | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [loadRetry, setLoadRetry] = useState(0);
   const [retryingRunIds, setRetryingRunIds] = useState<Record<string, boolean>>({});
   const [retriedItemIds, setRetriedItemIds] = useState<Record<string, boolean>>({});
   const isDesktop = useIsDesktop(1024);
+  const useLocalFiles = workspaceFiles === undefined || !onWorkspaceFilesChange;
+  const records = (useLocalFiles ? localFiles ?? workspaceFiles : workspaceFiles) ?? null;
+  const files = (records === null || (isDemo && records.length === 0)) ? legacyFiles(props) : records;
+  const needsFiles = !records?.length;
+  const refreshFiles = useCallback(async (signal?: AbortSignal) => {
+    const next = await fetchCueWorkspaceFiles(signal);
+    if (!signal?.aborted) {
+      if (useLocalFiles) setLocalFiles(next);
+      onWorkspaceFilesChange?.(next);
+    }
+    return next;
+  }, [onWorkspaceFilesChange, useLocalFiles]);
 
   useEffect(() => {
-    if (!open || isDemo || skills.length > 0 || !onSkillsChange) return;
-    const ctrl = new AbortController();
-    void (async () => {
-      try {
-        const res = await fetch("/api/cue/skills", {
-          cache: "no-store",
-          signal: ctrl.signal,
-        });
-        const data = (await res.json().catch(() => ({}))) as { skills?: CueSkillRecord[] };
-        if (!ctrl.signal.aborted && res.ok && Array.isArray(data.skills) && data.skills.length > 0) {
-          onSkillsChange(data.skills);
-        }
-      } catch {
-        // best-effort fallback when SSR already supplied skills
+    if (!open || isDemo || !needsFiles || focusedFilePath) return;
+    const controller = new AbortController();
+    void refreshFiles(controller.signal).then(() => {
+      if (!controller.signal.aborted) setLoadError("");
+    }).catch(() => {
+      if (!controller.signal.aborted) setLoadError("工作区暂时无法读取。");
+    });
+    return () => controller.abort();
+  }, [open, isDemo, needsFiles, focusedFilePath, refreshFiles, loadRetry]);
+
+  // Tool chips can arrive before the next history poll, including newly created files.
+  useEffect(() => {
+    if (!open || !focusedFilePath) return;
+    const path = focusedFilePath;
+    if (isDemo) {
+      setOverlay({ kind: "file", path });
+      onFocusedFilePathHandled?.();
+      return;
+    }
+    const controller = new AbortController();
+    void refreshFiles(controller.signal).then((next) => {
+      if (controller.signal.aborted) return;
+      if (next.some((file) => file.path === path)) setOverlay({ kind: "file", path });
+      else onToast(`工作区中已没有 ${path}`);
+    }).catch(() => {
+      if (!controller.signal.aborted) {
+        setOverlay({ kind: "file", path });
+        onToast("未能刷新工作区，显示本地档案。");
       }
-    })();
-    return () => ctrl.abort();
-  }, [open, isDemo, skills.length, onSkillsChange]);
+    }).finally(() => {
+      if (!controller.signal.aborted) onFocusedFilePathHandled?.();
+    });
+    return () => controller.abort();
+  }, [open, isDemo, focusedFilePath, onFocusedFilePathHandled, onToast, refreshFiles]);
+
+  const closeOverlay = () => setOverlay(null);
+  const openFile = (path: string) => setOverlay({ kind: "file", path });
 
   const handleRetryFailedRun = async (item: CueAttentionItem) => {
     const runId = item.workflowRunId?.trim();
@@ -197,250 +222,82 @@ export function CueCompanionInspector(props: CueCompanionInspectorProps) {
     }
   };
 
-  const soulDoc = brainDocs.find((d) => d.id === "soul") ?? null;
-  const secondaryDocs = brainDocs.filter((d) => d.id !== "soul");
+  const activeFile = overlay?.kind === "file" ? files.find((f) => f.path === overlay.path) : undefined;
+  const passportCards = [
+    { path: "SOUL.md", title: "影伴性格", subtitle: "语气风格与审美立场", icon: Heart, bg: "var(--m2-passport-soul-bg)" },
+    { path: "MEMORY.md", title: "记忆总纲", subtitle: "画像、避雷与选源规则", icon: Brain, bg: "var(--m2-passport-memory-bg)" },
+  ];
 
   const inspectorBody = (
     <div className="flex h-full flex-col">
-      {/* Companion Identity Header */}
       <div className="flex shrink-0 items-center justify-between gap-3 px-5 pt-4 pb-3">
         <div className="flex min-w-0 items-center gap-3">
-          <div className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[radial-gradient(circle_at_30%_25%,var(--m2-accent),var(--m2-paper-3)_78%)] shadow-[0_6px_18px_rgba(0,0,0,0.35)]">
+          <div className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[radial-gradient(circle_at_30%_25%,var(--m2-accent),var(--m2-paper-3)_78%)]">
             <Sparkles size={16} className="text-[var(--m2-accent-ink)]" aria-hidden="true" />
-            <span
-              className={`absolute -right-0.5 -bottom-0.5 h-3 w-3 rounded-full border-2 border-[var(--m2-paper-1)] ${
-                livePresence.tone === "warn"
-                  ? "bg-[var(--m2-warn)]"
-                  : livePresence.tone === "accent"
-                    ? "animate-pulse bg-[var(--m2-accent)]"
-                    : "bg-[var(--m2-ok)]"
-              }`}
-              aria-hidden="true"
-            />
+            {livePresence.label ? (
+              <span aria-hidden="true" className={`absolute -right-0.5 -bottom-0.5 h-3 w-3 rounded-full border-2 border-[var(--m2-paper-1)] ${
+                livePresence.tone === "warn" ? "bg-[var(--m2-warn)]" : livePresence.tone === "accent" ? "bg-[var(--m2-accent)]" : "bg-[var(--m2-ok)]"
+              }`} />
+            ) : null}
           </div>
           <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
-              <span className="text-sm font-semibold text-[var(--m2-ink)]">影伴状态</span>
-            </div>
-            <p className="m-0 mt-0.5 truncate text-[11px] text-[var(--m2-ink-3)]">{livePresence.label}</p>
+            <div className="text-sm font-semibold text-[var(--m2-ink)]">影伴工作区</div>
+            <p className="m-0 mt-0.5 truncate text-xs text-[var(--m2-ink-3)]">{livePresence.label || modelLabel || "Markdown 认知档案"}</p>
           </div>
         </div>
-
-        <button
-          type="button"
-          aria-label="收起影伴面板"
-          onClick={() => onOpenChange(false)}
-          className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
-        >
-          <X size={15} />
-        </button>
+        <Button type="button" variant="ghost" size="sm" aria-label="收起影伴面板" onClick={() => onOpenChange(false)}>
+          <X size={15} aria-hidden="true" />
+        </Button>
       </div>
 
-      {/* 3-Tab Companion Pill Switcher (Real Radix Tabs with WAI-ARIA arrow-key navigation) */}
-      <Tabs
-        value={activeTab}
-        onValueChange={(next) => onTabChange(next as CompanionInspectorTab)}
-        className="flex min-h-0 flex-1 flex-col"
-      >
+      <Tabs value={activeTab} onValueChange={(next) => onTabChange(next as CompanionInspectorTab)} className="flex min-h-0 flex-1 flex-col">
         <div className="shrink-0 px-5 pb-3">
           <TabsList className="grid w-full grid-cols-3 gap-1" aria-label="影伴面板切换">
-            {(
-              [
-                { id: "brain" as const, label: "影伴档案", icon: Brain, count: memories.length },
-                { id: "activity" as const, label: "动态队列", icon: Activity, count: activeQueueCount + recaps.length },
-                { id: "attention" as const, label: "待确认", icon: ShieldAlert, count: attentionItems.length },
-              ] as const
-            ).map((tab) => {
-              const Icon = tab.icon;
-              return (
-                <TabsTrigger key={tab.id} value={tab.id} className="px-2">
-                  <Icon size={13} aria-hidden="true" />
-                  <span className="truncate">{tab.label}</span>
-                  {tab.id === "attention" && tab.count > 0 ? (
-                    <span className="m2-tabular inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--m2-warn)] px-1 text-[10px] font-semibold text-[var(--m2-accent-ink)]">
-                      {tab.count}
-                    </span>
-                  ) : null}
-                </TabsTrigger>
-              );
-            })}
+            <TabsTrigger value="brain" className="px-2"><Brain size={13} aria-hidden="true" />影伴档案</TabsTrigger>
+            <TabsTrigger value="activity" className="px-2"><Activity size={13} aria-hidden="true" />动态队列</TabsTrigger>
+            <TabsTrigger value="attention" className="px-2">
+              <ShieldAlert size={13} aria-hidden="true" />待确认
+              {attentionItems.length > 0 ? (
+                <span className="m2-tabular inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--m2-warn)] px-1 text-[10px] font-semibold text-[var(--m2-accent-ink)]">{attentionItems.length}</span>
+              ) : null}
+            </TabsTrigger>
           </TabsList>
         </div>
 
-        {/* Scrollable Inspector Body */}
         <div data-vaul-no-drag className="min-h-0 flex-1 overflow-y-auto px-5 pb-6">
-          <TabsContent value="brain" className="m-0">
-            <div className="flex flex-col gap-4">
-              {/* Collectible Companion Passport Cards: Soul & Memory */}
-              <div className="grid grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  onClick={() => soulDoc && setEditingDoc(soulDoc)}
-                  className="group relative flex h-[138px] cursor-pointer flex-col justify-between overflow-hidden rounded-[22px] border border-[var(--m2-rule-subtle)] p-4 text-left shadow-[var(--m2-shadow-subtle)] transition-transform duration-150 hover:-translate-y-0.5"
-                  style={{ background: "var(--m2-passport-soul-bg)" }}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <span className="text-[15px] font-semibold text-[var(--m2-passport-ink)]">影伴性格</span>
-                    <Heart size={14} className="text-[var(--m2-passport-ink-2)] transition-transform group-hover:scale-110" aria-hidden="true" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="truncate text-[11px] text-[var(--m2-passport-ink-2)]">审美立场与说话风格</div>
-                    <div className="m2-tabular mt-1 truncate text-[10px] font-medium tracking-wider text-[var(--m2-passport-ink-3)] uppercase">
-                      {formatStamp(soulDoc?.updatedAt ?? null)}
-                    </div>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setMemorySheetOpen(true)}
-                  className="group relative flex h-[138px] cursor-pointer flex-col justify-between overflow-hidden rounded-[22px] border border-[var(--m2-rule-subtle)] p-4 text-left shadow-[var(--m2-shadow-subtle)] transition-transform duration-150 hover:-translate-y-0.5"
-                  style={{ background: "var(--m2-passport-memory-bg)" }}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <span className="text-[15px] font-semibold text-[var(--m2-passport-ink)]">观影记忆</span>
-                    <Brain size={14} className="text-[var(--m2-passport-ink-2)] transition-transform group-hover:scale-110" aria-hidden="true" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="truncate text-[11px] text-[var(--m2-passport-ink-2)]">
-                      已记住 {memories.length} 条偏好
-                    </div>
-                    <div className="m2-tabular mt-1 truncate text-[10px] font-medium tracking-wider text-[var(--m2-passport-ink-3)] uppercase">
-                      {memories[0]?.updatedAt ? formatStamp(memories[0].updatedAt) : "等待积累"}
-                    </div>
-                  </div>
-                </button>
-              </div>
-
-              {/* Secondary Companion Profile Rows + Living Umbrella Skills */}
-              <div className="flex flex-col gap-1.5">
-                <div className="px-1 text-[11px] font-semibold text-[var(--m2-ink-3)]">系统档案</div>
-                {secondaryDocs.map((doc) => {
-                  const Icon =
-                    doc.id === "user" ? User : doc.id === "proactive" ? Bell : Monitor;
-                  return (
-                    <button
-                      key={doc.id}
-                      type="button"
-                      onClick={() => setEditingDoc(doc)}
-                      className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-[16px] bg-[var(--m2-paper-2)]/70 px-3.5 py-3 text-left transition-colors hover:bg-[var(--m2-paper-2)]"
-                    >
-                      <div className="flex min-w-0 items-center gap-3">
-                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-[var(--m2-paper-3)] text-[var(--m2-ink-2)]">
-                          <Icon size={14} aria-hidden="true" />
-                        </span>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className="truncate text-[13px] font-medium text-[var(--m2-ink)]">
-                              {doc.title}
-                            </span>
-                            {doc.isCustomized ? (
-                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--m2-accent)]" aria-label="已自定义" />
-                            ) : null}
-                          </div>
-                          <div className="truncate text-[11px] text-[var(--m2-ink-3)]">
-                            {doc.subtitle}
-                          </div>
-                        </div>
-                      </div>
-                      <ChevronRight size={14} className="shrink-0 text-[var(--m2-ink-3)]" aria-hidden="true" />
-                    </button>
-                  );
-                })}
-                <button
-                  type="button"
-                  onClick={() => setPrefsModalOpen(true)}
-                  className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-[16px] bg-[var(--m2-paper-2)]/70 px-3.5 py-3 text-left transition-colors hover:bg-[var(--m2-paper-2)]"
-                >
-                  <div className="flex min-w-0 items-center gap-3">
-                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-[var(--m2-paper-3)] text-[var(--m2-ink-2)]">
-                      <SlidersHorizontal size={14} aria-hidden="true" />
+          <TabsContent value="brain" className="m-0 flex flex-col gap-5">
+            <div className="grid grid-cols-2 gap-2.5">
+              {passportCards.map(({ path, title, subtitle, icon: Icon, bg }) => {
+                const file = files.find((item) => item.path === path);
+                return (
+                  <button key={path} type="button" disabled={!file} onClick={() => openFile(path)}
+                    className="flex min-h-28 min-w-0 cursor-pointer flex-col justify-between gap-3 rounded-2xl p-3.5 text-left transition-opacity hover:opacity-90 disabled:cursor-default disabled:opacity-60"
+                    style={{ background: bg }}>
+                    <span className="flex items-start justify-between gap-1 text-sm font-semibold text-[var(--m2-passport-ink)]">
+                      {title}<Icon size={14} className="shrink-0 text-[var(--m2-passport-ink-2)]" aria-hidden="true" />
                     </span>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate text-[13px] font-medium text-[var(--m2-ink)]">
-                          选源与语言规则
-                        </span>
-                      </div>
-                      <div className="truncate text-[11px] text-[var(--m2-ink-3)]">
-                        离线也可直接查看或调整选源要求与偏好语言
-                      </div>
-                    </div>
-                  </div>
-                  <ChevronRight size={14} className="shrink-0 text-[var(--m2-ink-3)]" aria-hidden="true" />
-                </button>
-
-                {skills.length > 0 ? (
-                  <div className="mt-2 flex flex-col gap-1.5">
-                    <div className="px-1 text-[11px] font-semibold text-[var(--m2-ink-3)]">手艺书</div>
-                    {skills.map((skill) => (
-                      <button
-                        key={skill.slug}
-                        type="button"
-                        onClick={() => setEditingSkill(skill)}
-                        className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-[16px] bg-[var(--m2-paper-2)]/70 px-3.5 py-3 text-left transition-colors hover:bg-[var(--m2-paper-2)]"
-                      >
-                        <div className="flex min-w-0 items-center gap-3">
-                          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-[var(--m2-paper-3)] text-[var(--m2-ink-2)]">
-                            <BookOpen size={14} aria-hidden="true" />
-                          </span>
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <span className="truncate text-[13px] font-medium text-[var(--m2-ink)]">
-                                {skill.title}
-                              </span>
-                              {skill.locked ? (
-                                <Lock
-                                  size={11}
-                                  className="shrink-0 text-[var(--m2-ink-3)]"
-                                  aria-label="已锁定"
-                                />
-                              ) : skill.updatedAt ? (
-                                <span
-                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--m2-accent)]"
-                                  aria-label="已演进"
-                                />
-                              ) : null}
-                            </div>
-                            <div className="truncate text-[11px] text-[var(--m2-ink-3)]">
-                              {skill.subtitle}
-                            </div>
-                          </div>
-                        </div>
-                        <ChevronRight size={14} className="shrink-0 text-[var(--m2-ink-3)]" aria-hidden="true" />
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
+                    <span>
+                      <span className="block text-xs leading-snug text-[var(--m2-passport-ink-2)]">{subtitle}</span>
+                      <span className="mt-1.5 block font-mono text-[10px] text-[var(--m2-passport-ink-3)]">{path}{file ? ` · ${formatStamp(file.updatedAt)}` : ""}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            {!isDemo && needsFiles ? (
+              <div role="status" className="flex items-center justify-between gap-2 text-xs text-[var(--m2-ink-3)]">
+                {loadError || "正在读取工作区…"}
+                {loadError ? <Button variant="ghost" size="sm" onClick={() => setLoadRetry((n) => n + 1)}>重试</Button> : null}
               </div>
-
-              {/* Quick Memory Preview */}
-              {memories.length > 0 ? (
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between px-1">
-                    <span className="text-[11px] font-semibold text-[var(--m2-ink-3)]">最近记住的偏好</span>
-                    <button
-                      type="button"
-                      onClick={() => setMemorySheetOpen(true)}
-                      className="cursor-pointer text-[11px] font-medium text-[var(--m2-accent-text)] hover:underline"
-                    >
-                      管理全部 ({memories.length})
-                    </button>
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    {memories.slice(0, 4).map((mem) => (
-                      <div
-                        key={mem.key}
-                        className="rounded-[12px] bg-[var(--m2-paper-2)]/55 px-3 py-2 text-xs leading-relaxed text-[var(--m2-ink-2)]"
-                      >
-                        <span className="mr-1.5 rounded-full bg-[var(--m2-paper-3)] px-1.5 py-0.5 text-[10px] text-[var(--m2-ink-3)]">
-                          {categoryLabelFromKey(mem.key)}
-                        </span>
-                        {mem.content}
-                      </div>
-                    ))}
-                  </div>
-                </div>
+            ) : null}
+            <WorkspaceFolder folder="memories" files={files.filter((f) => f.kind === "memory")} onOpen={openFile}
+              canCreate={!isDemo && !needsFiles} onCreate={() => setOverlay({ kind: "create", folder: "memories" })} />
+            <WorkspaceFolder folder="skills" files={files.filter((f) => f.kind === "skill")} onOpen={openFile}
+              canCreate={!isDemo && !needsFiles} onCreate={() => setOverlay({ kind: "create", folder: "skills" })} />
+            <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-[var(--m2-rule-subtle)] pt-2">
+              <Button variant="ghost" size="sm" onClick={() => setOverlay({ kind: "import" })}>导入外部记忆…</Button>
+              {onRequestClearHistory ? (
+                <Button variant="ghost" size="sm" disabled={busy} onClick={() => setOverlay({ kind: "clear" })}>清空聊天记录…</Button>
               ) : null}
             </div>
           </TabsContent>
@@ -682,1515 +539,504 @@ export function CueCompanionInspector(props: CueCompanionInspectorProps) {
         ) : null}
       </AnimatePresence>
 
-      {/* Mobile & Tablet Real Swipe-To-Dismiss Drawer (`vaul`) — mounted ONLY on `< 1024px` */}
-      {isDesktop === false ? (
-        <Drawer
-          open={open && !editingDoc && !editingSkill && !memorySheetOpen && !prefsModalOpen}
-          onOpenChange={onOpenChange}
-          noBodyStyles
-        >
+      {isDesktop === false && open && !overlay ? (
+        <Drawer open onOpenChange={onOpenChange} noBodyStyles>
           <DrawerContent className="h-[82dvh] max-h-[82dvh] p-0">
-            <DrawerTitle className="sr-only">影伴状态与档案</DrawerTitle>
-            <DrawerDescription className="sr-only">
-              查看影伴动态队列、待确认事项以及可编辑的性格、画像、边界、手艺书与记忆档案
-            </DrawerDescription>
+            <DrawerTitle className="sr-only">影伴工作区</DrawerTitle>
+            <DrawerDescription className="sr-only">查看动态队列、待确认事项和 Markdown 档案。</DrawerDescription>
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{inspectorBody}</div>
           </DrawerContent>
         </Drawer>
       ) : null}
 
-      {/* Clean Read/Edit Markdown Dossier Modal for SOUL / USER / PROACTIVE / TOOLS */}
-      {editingDoc ? (
-        <BrainDocEditorModal
-          doc={editingDoc}
-          isDemo={isDemo}
-          onClose={() => setEditingDoc(null)}
-          onSaved={(updated) => {
-            onBrainDocsChange(brainDocs.map((d) => (d.id === updated.id ? updated : d)));
-            setEditingDoc(updated);
-          }}
-          onToast={onToast}
-        />
+      {open && overlay?.kind === "file" ? (
+        activeFile ? (
+          <WorkspaceFileEditorModal key={activeFile.path} file={activeFile} isDemo={isDemo}
+            onRefresh={refreshFiles} onClose={closeOverlay} onToast={onToast} />
+        ) : (
+          <MarkdownModal title="找不到文件" path={overlay.path} description="这份档案可能已被删除，或工作区尚未读取成功。" onClose={closeOverlay} />
+        )
       ) : null}
-
-      {/* Living Umbrella Skill Read/Edit + Lock Modal */}
-      {editingSkill ? (
-        <SkillEditorModal
-          skill={editingSkill}
-          isDemo={isDemo}
-          onClose={() => setEditingSkill(null)}
-          onSaved={(updated) => {
-            onSkillsChange?.(skills.map((s) => (s.slug === updated.slug ? updated : s)));
-            setEditingSkill(updated);
-          }}
-          onToast={onToast}
-        />
+      {open && overlay?.kind === "create" ? (
+        <CreateWorkspaceFileModal folder={overlay.folder} onRefresh={refreshFiles} onClose={closeOverlay} onCreated={openFile} />
       ) : null}
-
-      {/* Upgraded MEMORY.md Dossier Sheet (Consolidate + Import + Transparent Edit) */}
-      <MemoryDossierModal
-        open={memorySheetOpen}
-        onOpenChange={setMemorySheetOpen}
-        memories={memories}
-        isDemo={isDemo}
-        onMemoriesChange={onMemoriesChange}
-        onToast={onToast}
-      />
-
-      {/* Offline-Resilient Direct Standing Selection & Language Preferences Editor */}
-      <SelectionPreferencesModal
-        open={prefsModalOpen}
-        onOpenChange={setPrefsModalOpen}
-        isDemo={isDemo}
-        onToast={onToast}
-      />
+      {open && overlay?.kind === "import" ? (
+        <ImportMemoryModal isDemo={isDemo} onRefresh={refreshFiles} onClose={closeOverlay} onImported={() => openFile("MEMORY.md")} onToast={onToast} />
+      ) : null}
+      {open && overlay?.kind === "clear" && onRequestClearHistory ? (
+        <ClearHistoryModal onConfirm={onRequestClearHistory} onClose={closeOverlay} />
+      ) : null}
     </>
   );
 }
 export { CueCompanionInspector as MuseCompanionInspector };
 
-export function SkillEditorModal({
-  skill,
-  isDemo,
-  onClose,
-  onSaved,
-  onToast,
-  initialMode = "read",
-}: {
-  skill: CueSkillRecord;
-  isDemo: boolean;
-  onClose: () => void;
-  onSaved: (updated: CueSkillRecord) => void;
-  onToast: (msg: string) => void;
-  initialMode?: "read" | "edit";
+function WorkspaceFolder({ folder, files, canCreate, onCreate, onOpen }: {
+  folder: Folder;
+  files: FileRecord[];
+  canCreate: boolean;
+  onCreate: () => void;
+  onOpen: (path: string) => void;
 }) {
-  const [mode, setMode] = useState<"read" | "edit">(skill.locked ? "read" : initialMode);
-  const [editTab, setEditTab] = useState<"write" | "preview">("write");
-  const [draft, setDraft] = useState(skill.content);
-  const [saving, setSaving] = useState(false);
-
-  useEffect(() => {
-    setDraft(skill.content);
-    setMode(skill.locked ? "read" : initialMode);
-    setEditTab("write");
-  }, [skill.slug, initialMode, skill.locked]);
-
-  useEffect(() => {
-    if (mode === "read") {
-      setDraft(skill.content);
-    }
-  }, [skill.content, mode]);
-
-  const enterEditMode = () => {
-    if (skill.locked) return;
-    setDraft(skill.content);
-    setEditTab("write");
-    setMode("edit");
-  };
-
-  const handleCancelEdit = () => {
-    setDraft(skill.content);
-    setEditTab("write");
-    setMode("read");
-  };
-
-  const handleToggleLock = async () => {
-    if (saving) return;
-    const nextLocked = !skill.locked;
-    if (isDemo) {
-      const updated: CueSkillRecord = { ...skill, locked: nextLocked };
-      if (nextLocked) setMode("read");
-      onSaved(updated);
-      onToast(nextLocked ? `已锁定「${skill.title}」` : `已解锁「${skill.title}」`);
-      return;
-    }
-    setSaving(true);
-    try {
-      const res = await fetch("/api/cue/skills", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ slug: skill.slug, locked: nextLocked }),
-      });
-      const json = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        skill?: CueSkillRecord;
-        error?: string;
-      };
-      if (!res.ok || !json.skill) {
-        onToast(json.error ?? "更新锁定状态失败");
-        return;
-      }
-      if (json.skill.locked) setMode("read");
-      onSaved(json.skill);
-      onToast(json.skill.locked ? `已锁定「${skill.title}」` : `已解锁「${skill.title}」`);
-    } catch {
-      onToast("更新锁定状态失败，请检查网络连接");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleSave = async () => {
-    if (saving || skill.locked) return;
-    const trimmed = draft.trim();
-    if (isDemo) {
-      const updated: CueSkillRecord = {
-        ...skill,
-        content: trimmed || skill.content,
-        updatedAt: new Date().toISOString(),
-      };
-      setDraft(updated.content);
-      setEditTab("write");
-      setMode("read");
-      onSaved(updated);
-      onToast(`演示模式已临时保存「${skill.title}」`);
-      return;
-    }
-    setSaving(true);
-    try {
-      const res = await fetch("/api/cue/skills", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ slug: skill.slug, content: trimmed }),
-      });
-      const json = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        skill?: CueSkillRecord;
-        error?: string;
-      };
-      if (!res.ok || !json.skill) {
-        onToast(json.error ?? "保存手艺书失败");
-        return;
-      }
-      setDraft(json.skill.content);
-      setEditTab("write");
-      setMode("read");
-      onSaved(json.skill);
-      onToast(`已保存「${skill.title}」`);
-    } catch {
-      onToast("保存失败，请检查网络连接");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleReset = async () => {
-    if (saving || skill.locked) return;
-    if (isDemo) {
-      onToast("演示站仅支持临时预览编辑");
-      return;
-    }
-    setSaving(true);
-    try {
-      const res = await fetch(`/api/cue/skills?slug=${encodeURIComponent(skill.slug)}`, {
-        method: "DELETE",
-      });
-      const json = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        skill?: CueSkillRecord;
-        error?: string;
-      };
-      if (!res.ok || !json.skill) {
-        onToast(json.error ?? "恢复默认失败");
-        return;
-      }
-      setDraft(json.skill.content);
-      setEditTab("write");
-      setMode("read");
-      onSaved(json.skill);
-      onToast(`已将「${skill.title}」恢复默认手艺`);
-    } catch {
-      onToast("恢复默认失败，请检查网络连接");
-    } finally {
-      setSaving(false);
-    }
-  };
-
+  const isSkill = folder === "skills";
+  const label = isSkill ? "手艺技能" : "专题记忆";
+  const Icon = isSkill ? BookOpen : FileText;
   return (
-    <Dialog open onOpenChange={(next) => (!next ? onClose() : undefined)}>
-      <DialogContent className="flex max-h-[86dvh] w-[min(680px,calc(100vw-24px))] flex-col p-0 max-md:w-full">
-        {mode === "read" ? (
-          <>
-            <div className="flex items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-4">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <BookOpen size={16} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
-                <div className="min-w-0">
-                  <DialogTitle className="truncate text-base font-semibold text-[var(--m2-ink)]">
-                    {skill.title}
-                  </DialogTitle>
-                  <DialogDescription className="truncate text-xs text-[var(--m2-ink-3)]">
-                    {skill.subtitle}
-                  </DialogDescription>
-                </div>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <Button
-                  variant={skill.locked ? "secondary" : "ghost"}
-                  size="sm"
-                  disabled={saving}
-                  aria-pressed={skill.locked}
-                  onClick={() => void handleToggleLock()}
-                >
-                  {skill.locked ? (
-                    <Lock size={13} aria-hidden="true" />
-                  ) : (
-                    <Unlock size={13} aria-hidden="true" />
-                  )}
-                  {skill.locked ? "已锁定" : "锁定"}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={skill.locked || saving}
-                  onClick={enterEditMode}
-                >
-                  <Pencil size={13} aria-hidden="true" />
-                  编辑
-                </Button>
-                <button
-                  type="button"
-                  aria-label="关闭手艺书弹窗"
-                  onClick={onClose}
-                  className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
-                >
-                  <X size={15} />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-5">
-              {skill.content.trim().length > 0 ? (
-                <CueMarkdown>{skill.content}</CueMarkdown>
-              ) : (
-                <p className="m-0 py-8 text-sm text-[var(--m2-ink-3)]">
-                  这份手艺书暂无内容。
-                </p>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] text-xs">
-              <div className="flex items-center gap-2.5">
-                {skill.updatedAt ? (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={saving || skill.locked}
-                    onClick={() => void handleReset()}
-                  >
-                    <RotateCcw size={12} aria-hidden="true" />
-                    恢复默认
-                  </Button>
-                ) : null}
-                <span className="m2-tabular text-[var(--m2-ink-3)]">
-                  {skill.locked
-                    ? "已锁定（影伴不会自动改写）"
-                    : skill.updatedAt
-                      ? `上次演进 ${formatStamp(skill.updatedAt)}`
-                      : "默认手艺"}
+    <section aria-label={label}>
+      <div className="mb-1 flex items-center justify-between gap-2">
+        <h3 className="flex flex-wrap items-baseline gap-x-2 text-sm font-semibold text-[var(--m2-ink)]">
+          {label}<code className="text-[11px] font-normal text-[var(--m2-ink-3)]">{folder}/</code>
+        </h3>
+        <Button variant="ghost" size="sm" disabled={!canCreate} onClick={onCreate} aria-label={`新建${label}文件`}>
+          <Plus size={13} aria-hidden="true" />新建
+        </Button>
+      </div>
+      {files.length > 0 ? (
+        <ul className="divide-y divide-[var(--m2-rule-subtle)]">
+          {files.map((file) => (
+            <li key={file.path}>
+              <button type="button" onClick={() => onOpen(file.path)} className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2 py-2.5 text-left hover:bg-[var(--m2-paper-2)]">
+                <Icon size={15} className="shrink-0 text-[var(--m2-ink-2)]" aria-hidden="true" />
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-1.5 text-[13px] font-medium text-[var(--m2-ink)]">
+                    <span className="truncate">{file.title}</span>
+                    {file.locked ? <Lock size={12} role="img" aria-label="已锁定" className="shrink-0 text-[var(--m2-ink-3)]" /> : null}
+                    {isSkill && !file.builtin ? <span className="shrink-0 rounded-full bg-[var(--m2-paper-3)] px-1.5 text-[10px] font-normal text-[var(--m2-ink-2)]">自建</span> : null}
+                  </span>
+                  {file.subtitle ? <span className="block truncate text-xs text-[var(--m2-ink-2)]" title={file.subtitle}>{file.subtitle}</span> : null}
+                  <span className="block truncate font-mono text-[10px] text-[var(--m2-ink-3)]" title={file.path}>
+                    {file.path}{!isSkill && file.updatedAt ? ` · ${formatStamp(file.updatedAt)}` : ""}
+                  </span>
                 </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <Button variant="secondary" size="sm" onClick={onClose}>
-                  关闭
-                </Button>
-              </div>
-            </div>
-          </>
-        ) : (
-          <Tabs
-            value={editTab}
-            onValueChange={(next) => setEditTab(next as "write" | "preview")}
-            className="flex min-h-0 flex-1 flex-col"
-          >
-            <div className="flex items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-3.5">
-              <div className="min-w-0">
-                <DialogTitle className="truncate text-base font-semibold text-[var(--m2-ink)]">
-                  {skill.title}
-                </DialogTitle>
-                <DialogDescription className="sr-only">{skill.subtitle}</DialogDescription>
-              </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <TabsList aria-label="手艺书编辑与预览切换">
-                  <TabsTrigger value="write">编辑</TabsTrigger>
-                  <TabsTrigger value="preview">预览</TabsTrigger>
-                </TabsList>
-                <button
-                  type="button"
-                  aria-label="关闭手艺书编辑器"
-                  onClick={onClose}
-                  className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
-                >
-                  <X size={15} />
-                </button>
-              </div>
-            </div>
+                <ChevronRight size={13} className="shrink-0 text-[var(--m2-ink-3)]" aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-xs leading-relaxed text-[var(--m2-ink-3)]">
+          {isSkill ? "暂无手艺文件。" : "深度导演、片单或类型片偏好会由影伴按需拆分为独立 .md 存档，空闲时不占上下文。"}
+        </p>
+      )}
+    </section>
+  );
+}
 
-            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-5 py-4">
-              <TabsContent value="write" className="m-0 flex min-h-0 flex-1 flex-col">
-                <textarea
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  maxLength={MAX_CUE_SKILL_CHARS}
-                  rows={12}
-                  autoFocus
-                  aria-label={`${skill.title} 正文`}
-                  className="min-h-[260px] w-full flex-1 resize-y rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)]/70 p-4 text-[15px] leading-[1.7] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-rule)] focus:outline-none"
-                />
-              </TabsContent>
-              <TabsContent value="preview" className="m-0 flex-1 px-1 py-1">
-                {draft.trim().length > 0 ? (
-                  <CueMarkdown>{draft}</CueMarkdown>
-                ) : (
-                  <p className="m-0 py-8 text-sm text-[var(--m2-ink-3)]">
-                    切回「编辑」输入内容即可预览。
-                  </p>
-                )}
-              </TabsContent>
+function MarkdownModal({ title, path, description, headingAction, compact, busy, onClose, children }: {
+  title: string;
+  path?: string;
+  description: string;
+  headingAction?: ReactNode;
+  compact?: boolean;
+  busy?: boolean;
+  onClose: () => void;
+  children?: ReactNode;
+}) {
+  return (
+    <Dialog open onOpenChange={(next) => { if (!next && !busy) onClose(); }}>
+      <DialogContent className={`flex flex-col p-0 max-md:w-full ${compact ? "w-[min(460px,calc(100vw-24px))]" : "w-[min(680px,calc(100vw-24px))]"}`}>
+        <div className="shrink-0 border-b border-[var(--m2-rule-subtle)] px-5 py-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <DialogTitle className="break-words text-base font-semibold text-[var(--m2-ink)]">{title}</DialogTitle>
+              {path ? <code className="mt-1 inline-block max-w-full break-all rounded-full bg-[var(--m2-paper-2)] px-2 py-0.5 text-[11px] text-[var(--m2-ink-2)]">{path}</code> : null}
             </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] text-xs">
-              <span className="m2-tabular text-[var(--m2-ink-3)]">
-                {draft.length} / {MAX_CUE_SKILL_CHARS} 字
-              </span>
-              <div className="flex items-center gap-2">
-                <Button variant="ghost" size="sm" disabled={saving} onClick={handleCancelEdit}>
-                  取消
-                </Button>
-                <Button variant="primary" size="sm" disabled={saving} onClick={() => void handleSave()}>
-                  {saving ? (
-                    <Loader2 size={13} className="animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Check size={13} aria-hidden="true" />
-                  )}
-                  保存更改
-                </Button>
-              </div>
+            <div className="flex shrink-0 gap-1">
+              {headingAction}
+              <Button type="button" variant="ghost" size="sm" disabled={busy} aria-label="关闭" onClick={onClose}>
+                <X size={16} aria-hidden="true" />
+              </Button>
             </div>
-          </Tabs>
-        )}
+          </div>
+          <DialogDescription className="mt-2 text-xs leading-relaxed text-[var(--m2-ink-2)]">{description}</DialogDescription>
+        </div>
+        {children}
       </DialogContent>
     </Dialog>
   );
 }
 
-export function BrainDocEditorModal({
-  doc,
-  isDemo,
-  onClose,
-  onSaved,
-  onToast,
-  initialMode = "read",
+function useDialogTask() {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const run = async (action: () => Promise<void>) => {
+    if (pending) return;
+    setPending(true);
+    setError("");
+    try {
+      await action();
+    } catch (err) {
+      setError(err instanceof Error && !(err instanceof TypeError) ? err.message : "请求失败，请检查网络后重试。");
+    } finally {
+      setPending(false);
+    }
+  };
+  return { pending, error, clearError: () => setError(""), run };
+}
+
+function DialogError({ message }: { message: string }) {
+  return message ? <p role="alert" className="my-2 text-xs leading-relaxed text-[var(--m2-danger)]">{message}</p> : null;
+}
+
+function TextField({ label, value, maxLength, onChange }: {
+  label: string;
+  value: string;
+  maxLength: number;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <label className="block text-xs font-medium text-[var(--m2-ink-2)]">
+      {label}
+      <input required value={value} maxLength={maxLength} onChange={(e) => onChange(e.target.value)} className={`mt-1 ${FIELD_CLASS}`} />
+    </label>
+  );
+}
+
+function MarkdownField({ value, onChange, maxChars }: { value: string; onChange: (value: string) => void; maxChars: number }) {
+  return (
+    <label className="block text-xs font-medium text-[var(--m2-ink-2)]">
+      Markdown 正文
+      <textarea aria-label="Markdown 正文" value={value} onChange={(e) => onChange(e.target.value)} maxLength={maxChars} rows={9}
+        className={`mt-1 min-h-36 resize-y font-mono leading-relaxed ${FIELD_CLASS}`} />
+      <span className="m2-tabular block text-right text-[var(--m2-ink-3)]">{value.length} / {maxChars}</span>
+    </label>
+  );
+}
+
+type EditMode = "read" | "edit";
+type Draft = { content: string; title: string; subtitle: string };
+
+function MarkdownEditor({ title, subtitle, path, content, maxChars, description, version, editable = true,
+  hasMetadata, initialMode = "read", onSave, onRemove, removalLabel, headingAction, onClose, onRefreshVersion, syncError,
 }: {
+  title: string;
+  subtitle: string;
+  path: string;
+  content: string;
+  maxChars: number;
+  description: string;
+  version?: string;
+  editable?: boolean;
+  hasMetadata?: boolean;
+  initialMode?: EditMode;
+  onSave: (draft: Draft, version?: string) => Promise<void>;
+  onRemove?: (() => Promise<void>) | undefined;
+  removalLabel?: string;
+  headingAction?: (disabled: boolean, run: ReturnType<typeof useDialogTask>["run"]) => ReactNode;
+  onClose: () => void;
+  onRefreshVersion?: (() => Promise<void>) | undefined;
+  syncError?: string;
+}) {
+  const [mode, setMode] = useState<EditMode>(initialMode);
+  const [draft, setDraft] = useState<Draft>({ content, title, subtitle });
+  const [draftVersion, setDraftVersion] = useState(version);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const task = useDialogTask();
+  const isEdit = mode === "edit";
+  const dirty = isEdit && (draft.content !== content || draft.title !== title || draft.subtitle !== subtitle);
+  const stale = isEdit && version !== draftVersion;
+  const disabled = task.pending || Boolean(syncError);
+  const updateDraft = (update: Partial<Draft>) => setDraft((prev) => ({ ...prev, ...update }));
+  const changeMode = (next: EditMode) => {
+    if (disabled) return;
+    task.clearError();
+    setConfirmRemove(false);
+    if (next === "edit") {
+      setDraft({ content, title, subtitle });
+      setDraftVersion(version);
+    }
+    setMode(next);
+  };
+
+  return (
+    <MarkdownModal title={title} path={path} description={description} busy={task.pending} onClose={onClose}
+      headingAction={headingAction?.(disabled || dirty, task.run)}>
+      <Tabs value={mode} onValueChange={(value) => changeMode(value as EditMode)} className="flex min-h-0 flex-col">
+        <div className="shrink-0 px-5 pt-3">
+          <TabsList aria-label="档案阅读与编辑">
+            <TabsTrigger value="read" disabled={disabled}>阅读</TabsTrigger>
+            <TabsTrigger value="edit" disabled={disabled || !editable}>编辑</TabsTrigger>
+          </TabsList>
+          <DialogError message={syncError || (stale ? FILE_ERRORS.stale_token! : task.error)} />
+          {onRefreshVersion ? (
+            <Button variant="secondary" size="sm" disabled={task.pending} onClick={() => void task.run(async () => {
+              await onRefreshVersion();
+              setMode("read");
+            })}>重新读取</Button>
+          ) : null}
+        </div>
+        <TabsContent value="read" className="m-0 min-h-0 overflow-y-auto px-5 py-4">
+          {content.trim() ? <CueMarkdown>{content}</CueMarkdown> : <p className="text-sm text-[var(--m2-ink-3)]">这份档案还没有正文。</p>}
+        </TabsContent>
+        <TabsContent value="edit" className="m-0 min-h-0 flex-1">
+          <form className="flex h-full min-h-0 flex-col" onSubmit={(e) => {
+            e.preventDefault();
+            if (!editable || disabled || stale || confirmRemove || !draft.content.trim() || (hasMetadata && !draft.title.trim())) return;
+            void task.run(async () => {
+              await onSave(draft, draftVersion);
+              setMode("read");
+            });
+          }}>
+            <div className="min-h-0 space-y-3 overflow-y-auto px-5 py-4">
+              <fieldset disabled={!editable || disabled} className="min-w-0 space-y-3">
+                {hasMetadata ? (
+                  <>
+                    <TextField label="标题" value={draft.title} maxLength={80} onChange={(next) => updateDraft({ title: next })} />
+                    <TextField label="一句话触发说明" value={draft.subtitle} maxLength={100} onChange={(next) => updateDraft({ subtitle: next })} />
+                  </>
+                ) : null}
+                <MarkdownField value={draft.content} onChange={(next) => updateDraft({ content: next })} maxChars={maxChars} />
+              </fieldset>
+              {!editable ? <p className="text-xs text-[var(--m2-ink-3)]">文件已锁定，请先解锁。</p> : null}
+            </div>
+            <div className={ACTIONS_CLASS}>
+              {onRemove ? (
+                <Button type="button" variant="ghost" size="sm" disabled={disabled || !editable || stale}
+                  className="mr-auto text-[var(--m2-danger)]" onClick={() => {
+                    if (!confirmRemove) setConfirmRemove(true);
+                    else void task.run(async () => {
+                      await onRemove();
+                      setMode("read");
+                      setConfirmRemove(false);
+                    });
+                  }}>{confirmRemove ? `确认${removalLabel}` : removalLabel}</Button>
+              ) : null}
+              <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={() => {
+                if (confirmRemove) setConfirmRemove(false);
+                else changeMode("read");
+              }}>取消</Button>
+              {!confirmRemove ? (
+                <Button type="submit" variant="primary" size="sm" disabled={disabled || !editable || stale || !draft.content.trim() || (hasMetadata && !draft.title.trim())}>保存更改</Button>
+              ) : null}
+            </div>
+          </form>
+        </TabsContent>
+      </Tabs>
+    </MarkdownModal>
+  );
+}
+
+function aboutWorkspaceFile(file: FileRecord) {
+  if (file.path === "SOUL.md") return "常驻核心档案，决定影伴的说话语气与审美立场。默认仅在你明确要求时修改。";
+  if (file.path === "MEMORY.md") return "常驻记忆总纲与索引，记录核心口味、避雷及选源免打扰规则。保存后同步选源与安静时段设置。";
+  return file.kind === "memory"
+    ? "按需查阅的专题记忆文件，平时不占用对话上下文，影伴仅在相关话题时读取。"
+    : "按需查阅的程序性手艺书，平时仅保留一行索引，锁定后影伴不会自动改写。";
+}
+
+type RefreshFiles = () => Promise<FileRecord[]>;
+
+function WorkspaceFileEditorModal({ file, isDemo, onRefresh, onClose, onToast }: {
+  file: FileRecord;
+  isDemo: boolean;
+  onRefresh: RefreshFiles;
+  onClose: () => void;
+  onToast: (message: string) => void;
+}) {
+  const [needsSync, setNeedsSync] = useState(false);
+  const refreshVersion = async () => {
+    const files = await onRefresh();
+    setNeedsSync(false);
+    if (!files.some((entry) => entry.path === file.path)) onClose();
+  };
+  const mutate = async (url: string, init: RequestInit, message: string) => {
+    try {
+      await requestJson(url, init);
+    } catch (error) {
+      if (error instanceof Error && error.message === FILE_ERRORS.stale_token) await onRefresh().catch(() => undefined);
+      throw error;
+    }
+    try {
+      await refreshVersion();
+      onToast(message);
+    } catch {
+      setNeedsSync(true);
+    }
+  };
+  const readonly = isDemo || !file.readToken;
+  const canRemove = !readonly && (file.resettable || file.deletable);
+  return (
+    <MarkdownEditor title={file.title} subtitle={file.subtitle} path={file.path} content={file.content} maxChars={file.maxChars}
+      description={`关于此文件 · ${aboutWorkspaceFile(file)}`} version={file.readToken}
+      editable={!readonly && !file.locked} hasMetadata={file.kind !== "root"}
+      syncError={needsSync ? "更改已写入，但未能读取最新文件。请重新读取后再编辑。" : ""}
+      onRefreshVersion={needsSync ? refreshVersion : undefined}
+      onClose={onClose}
+      onSave={(draft, readToken) => mutate(WORKSPACE_API, jsonRequest("PUT", {
+        path: file.path, readToken, content: draft.content,
+        ...(file.kind === "root" ? {} : { title: draft.title.trim(), subtitle: draft.subtitle.trim() }),
+      }), `已保存「${file.title}」`)}
+      onRemove={canRemove ? () => mutate(`${WORKSPACE_API}?path=${encodeURIComponent(file.path)}`, { method: "DELETE" },
+        file.resettable ? "已恢复默认模板" : "已删除文件") : undefined}
+      removalLabel={file.resettable ? "恢复默认" : "删除文件"}
+      headingAction={(disabled, run) => file.kind === "skill" ? (
+        <Button type="button" variant="ghost" size="sm" disabled={disabled || readonly} aria-label={file.locked ? "解锁手艺" : "锁定手艺"}
+          onClick={() => void run(() => mutate(WORKSPACE_API, jsonRequest("PUT", { path: file.path, readToken: file.readToken, locked: !file.locked }), file.locked ? "已解锁手艺" : "已锁定手艺"))}>
+          {file.locked ? <Lock size={15} aria-hidden="true" /> : <Unlock size={15} aria-hidden="true" />}
+        </Button>
+      ) : null} />
+  );
+}
+
+function CreateWorkspaceFileModal({ folder, onRefresh, onClose, onCreated }: {
+  folder: Folder;
+  onRefresh: RefreshFiles;
+  onClose: () => void;
+  onCreated: (path: string) => void;
+}) {
+  const [slug, setSlug] = useState("");
+  const [title, setTitle] = useState("");
+  const [subtitle, setSubtitle] = useState("");
+  const [bodyOverride, setBodyOverride] = useState<string | null>(null);
+  const [createdPath, setCreatedPath] = useState<string | null>(null);
+  const task = useDialogTask();
+  const maxChars = folder === "skills" ? MAX_CUE_SKILL_CHARS : 6000;
+  const content = bodyOverride ?? (title.trim() ? `# ${title.trim()}\n\n` : "");
+  const path = `${folder}/${slug}.md`;
+  const slugValid = FILE_SLUG.test(slug);
+  const canCreate = slugValid && Boolean(title.trim() && subtitle.trim() && content.trim()) && content.length <= maxChars;
+  return (
+    <MarkdownModal title={folder === "skills" ? "新建手艺技能" : "新建专题记忆"} path={slug ? path : `${folder}/`} busy={task.pending}
+      description="用一句话写清影伴什么时候该查阅这份档案。" onClose={onClose}>
+      <form className="flex min-h-0 flex-col" onSubmit={(e) => {
+        e.preventDefault();
+        if (!createdPath && !canCreate) return;
+        void task.run(async () => {
+          if (!createdPath) {
+            const files = await fetchCueWorkspaceFiles();
+            if (files.some((file) => file.path === path)) throw new Error("该文件名已存在，请换一个标识。");
+            await requestJson(WORKSPACE_API, jsonRequest("PUT", { path, title: title.trim(), subtitle: subtitle.trim(), content }));
+            setCreatedPath(path);
+          }
+          const files = await onRefresh().catch(() => { throw new Error("文件已新建，但未能读取工作区。请重新读取。"); });
+          const savedPath = createdPath ?? path;
+          if (!files.some((file) => file.path === savedPath)) throw new Error("工作区中已找不到新建的文件。");
+          onCreated(savedPath);
+        });
+      }}>
+        <div className="min-h-0 overflow-y-auto px-5 py-4">
+          <fieldset disabled={task.pending || Boolean(createdPath)} className="min-w-0 space-y-3">
+            <TextField label="文件名标识" value={slug} maxLength={48} onChange={(value) => {
+              setSlug(value.toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9-]/g, "").replace(/^-+/, ""));
+            }} />
+            <p className="text-xs text-[var(--m2-ink-3)]">2–48 个小写字母、数字或连字符，以字母或数字开头。</p>
+            <TextField label="标题" value={title} maxLength={80} onChange={setTitle} />
+            <TextField label="一句话触发说明" value={subtitle} maxLength={100} onChange={setSubtitle} />
+            <MarkdownField value={content} onChange={setBodyOverride} maxChars={maxChars} />
+          </fieldset>
+          <DialogError message={task.error} />
+        </div>
+        <div className={ACTIONS_CLASS}>
+          <Button type="button" variant="ghost" size="sm" disabled={task.pending} onClick={onClose}>取消</Button>
+          <Button type="submit" variant="primary" size="sm" disabled={task.pending || (!createdPath && !canCreate)}>{createdPath ? "重新读取" : "新建文件"}</Button>
+        </div>
+      </form>
+    </MarkdownModal>
+  );
+}
+
+function ImportMemoryModal({ isDemo, onRefresh, onClose, onImported, onToast }: {
+  isDemo: boolean;
+  onRefresh: RefreshFiles;
+  onClose: () => void;
+  onImported: () => void;
+  onToast: (message: string) => void;
+}) {
+  const [rawText, setRawText] = useState("");
+  const [imported, setImported] = useState(false);
+  const task = useDialogTask();
+  return (
+    <MarkdownModal compact title="导入外部记忆" description="把这段提示词发给另一个助手，再将整理结果粘贴到这里。" busy={task.pending} onClose={onClose}>
+      <form className="flex min-h-0 flex-col" onSubmit={(e) => {
+        e.preventDefault();
+        if (isDemo || rawText.trim().length < 2) return;
+        void task.run(async () => {
+          if (!imported) {
+            await requestJson("/api/cue/memories/consolidate", jsonRequest("POST", { mode: "import", rawText: rawText.trim() }));
+            setImported(true);
+          }
+          await onRefresh().catch(() => { throw new Error("记忆已导入，但未能读取工作区。请重新读取。"); });
+          onToast("已整理进记忆总纲");
+          onImported();
+        });
+      }}>
+        <div className="min-h-0 space-y-3 overflow-y-auto px-5 py-4">
+          <div className="rounded-xl bg-[var(--m2-paper-2)] p-3 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+            <p className="whitespace-pre-wrap">{CUE_MEMORY_IMPORT_PROMPT}</p>
+            <Button type="button" variant="ghost" size="sm" className="mt-2" onClick={() => void task.run(async () => {
+              await navigator.clipboard.writeText(CUE_MEMORY_IMPORT_PROMPT);
+              onToast("已复制提示词");
+            })}><Copy size={13} aria-hidden="true" />复制提示词</Button>
+          </div>
+          <label className="block text-xs font-medium text-[var(--m2-ink-2)]">
+            粘贴整理结果
+            <textarea rows={5} maxLength={6000} value={rawText} onChange={(e) => setRawText(e.target.value)}
+              disabled={isDemo || imported || task.pending} className={`mt-1 resize-y ${FIELD_CLASS}`} />
+          </label>
+          {isDemo ? <p className="text-xs text-[var(--m2-ink-3)]">演示工作区为只读。</p> : null}
+          <DialogError message={task.error} />
+        </div>
+        <div className={ACTIONS_CLASS}>
+          <Button type="submit" variant="primary" size="sm" disabled={isDemo || task.pending || rawText.trim().length < 2}>{imported ? "重新读取" : "导入记忆"}</Button>
+        </div>
+      </form>
+    </MarkdownModal>
+  );
+}
+
+function ClearHistoryModal({ onConfirm, onClose }: {
+  onConfirm: (keepMemories: boolean) => Promise<void> | void;
+  onClose: () => void;
+}) {
+  const [keepMemories, setKeepMemories] = useState(true);
+  const task = useDialogTask();
+  return (
+    <MarkdownModal compact title="清空聊天记录" description="当前聊天和已归档的对话都会永久删除，无法撤销。只想换个话题时，请用「新话题」。" busy={task.pending} onClose={onClose}>
+      <div className="min-h-0 overflow-y-auto px-5 py-4 text-sm text-[var(--m2-ink-2)]">
+        <label className="flex cursor-pointer items-start gap-2.5">
+          <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--m2-accent)]" checked={keepMemories} disabled={task.pending}
+            onChange={(e) => setKeepMemories(e.target.checked)} />
+          保留全部 .md 记忆与手艺档案（推荐）
+        </label>
+        {!keepMemories ? <p className="mt-2 text-xs leading-relaxed">也会重置记忆总纲并删除专题记忆；性格与手艺文件不会删除。</p> : null}
+        <DialogError message={task.error} />
+      </div>
+      <div className={ACTIONS_CLASS}>
+        <Button variant="ghost" size="sm" disabled={task.pending} onClick={onClose}>取消</Button>
+        <Button variant="secondary" size="sm" className="text-[var(--m2-danger)]" disabled={task.pending}
+          onClick={() => void task.run(async () => { await onConfirm(keepMemories); onClose(); })}>确认清空</Button>
+      </div>
+    </MarkdownModal>
+  );
+}
+
+/** Feed preferences still use the legacy brain endpoint. Only the editor shell is shared. */
+export function BrainDocEditorModal({ doc, isDemo, onClose, onSaved, onToast, initialMode = "read" }: {
   doc: CueBrainDocRecord;
   isDemo: boolean;
   onClose: () => void;
   onSaved: (updated: CueBrainDocRecord) => void;
   onToast: (msg: string) => void;
-  initialMode?: "read" | "edit";
+  initialMode?: EditMode;
 }) {
-  const [mode, setMode] = useState<"read" | "edit">(initialMode);
-  const [editTab, setEditTab] = useState<"write" | "preview">("write");
-  const [draft, setDraft] = useState(doc.content);
-  const [saving, setSaving] = useState(false);
-
-  useEffect(() => {
-    setDraft(doc.content);
-    setMode(initialMode);
-    setEditTab("write");
-  }, [doc.id, initialMode]);
-
-  useEffect(() => {
-    if (mode === "read") {
-      setDraft(doc.content);
-    }
-  }, [doc.content, mode]);
-
-  const enterEditMode = () => {
-    setDraft(doc.content);
-    setEditTab("write");
-    setMode("edit");
-  };
-
-  const handleCancelEdit = () => {
-    setDraft(doc.content);
-    setEditTab("write");
-    setMode("read");
-  };
-
-  const handleSave = async () => {
-    if (saving) return;
-    const trimmed = draft.trim();
-    if (isDemo) {
-      const updated: CueBrainDocRecord = {
-        ...doc,
-        content: trimmed || doc.content,
-        isCustomized: true,
-        updatedAt: new Date().toISOString(),
-      };
-      setDraft(updated.content);
-      setEditTab("write");
-      setMode("read");
-      onSaved(updated);
-      onToast(`演示模式已临时保存「${doc.title}」`);
-      return;
-    }
-    setSaving(true);
-    try {
-      const res = await fetch("/api/cue/brain", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ docId: doc.id as CueBrainDocId, content: trimmed }),
-      });
-      const json = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        doc?: CueBrainDocRecord;
-        error?: string;
-      };
-      if (!res.ok || !json.doc) {
-        onToast(json.error ?? "保存档案失败");
-        return;
-      }
-      setDraft(json.doc.content);
-      setEditTab("write");
-      setMode("read");
-      onSaved(json.doc);
-      onToast(`已保存「${doc.title}」`);
-    } catch {
-      onToast("保存失败，请检查网络连接");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleReset = async () => {
-    if (saving) return;
-    if (isDemo) {
-      onToast("演示站仅支持临时预览编辑");
-      return;
-    }
-    setSaving(true);
-    try {
-      const res = await fetch(`/api/cue/brain?doc=${encodeURIComponent(doc.id)}`, { method: "DELETE" });
-      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; doc?: CueBrainDocRecord; error?: string };
-      if (!res.ok || !json.doc) {
-        onToast(json.error ?? "恢复默认失败");
-        return;
-      }
-      setDraft(json.doc.content);
-      setEditTab("write");
-      setMode("read");
-      onSaved(json.doc);
-      onToast(`已将「${doc.title}」恢复默认模板`);
-    } catch {
-      onToast("恢复默认失败，请检查网络");
-    } finally {
-      setSaving(false);
-    }
-  };
-
   return (
-    <Dialog open onOpenChange={(next) => (!next ? onClose() : undefined)}>
-      <DialogContent className="flex max-h-[86dvh] w-[min(680px,calc(100vw-24px))] flex-col p-0 max-md:w-full">
-        {mode === "read" ? (
-          <>
-            <div className="flex items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-4">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <FileText size={16} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
-                <div className="min-w-0">
-                  <DialogTitle className="truncate text-base font-semibold text-[var(--m2-ink)]">
-                    {doc.title}
-                  </DialogTitle>
-                  <DialogDescription className="truncate text-xs text-[var(--m2-ink-3)]">
-                    {doc.subtitle}
-                  </DialogDescription>
-                </div>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <Button variant="ghost" size="sm" onClick={enterEditMode}>
-                  <Pencil size={13} aria-hidden="true" />
-                  编辑
-                </Button>
-                <button
-                  type="button"
-                  aria-label="关闭档案弹窗"
-                  onClick={onClose}
-                  className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
-                >
-                  <X size={15} />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-5">
-              {doc.content.trim().length > 0 ? (
-                <CueMarkdown>{doc.content}</CueMarkdown>
-              ) : (
-                <p className="m-0 py-8 text-sm text-[var(--m2-ink-3)]">
-                  这份档案还是空的，点「编辑」开始写。
-                </p>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] text-xs">
-              <div className="flex items-center gap-2.5">
-                {doc.isCustomized ? (
-                  <Button variant="ghost" size="sm" disabled={saving} onClick={() => void handleReset()}>
-                    <RotateCcw size={12} aria-hidden="true" />
-                    恢复默认
-                  </Button>
-                ) : null}
-                <span className="m2-tabular text-[var(--m2-ink-3)]">
-                  {doc.updatedAt ? `上次修改 ${formatStamp(doc.updatedAt)}` : "默认模板"}
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <Button variant="secondary" size="sm" onClick={onClose}>
-                  关闭
-                </Button>
-              </div>
-            </div>
-          </>
-        ) : (
-          <Tabs
-            value={editTab}
-            onValueChange={(next) => setEditTab(next as "write" | "preview")}
-            className="flex min-h-0 flex-1 flex-col"
-          >
-            <div className="flex items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-3.5">
-              <div className="min-w-0">
-                <DialogTitle className="truncate text-base font-semibold text-[var(--m2-ink)]">
-                  {doc.title}
-                </DialogTitle>
-                <DialogDescription className="sr-only">{doc.subtitle}</DialogDescription>
-              </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <TabsList aria-label="档案编辑与预览切换">
-                  <TabsTrigger value="write">编辑</TabsTrigger>
-                  <TabsTrigger value="preview">预览</TabsTrigger>
-                </TabsList>
-                <button
-                  type="button"
-                  aria-label="关闭档案编辑器"
-                  onClick={onClose}
-                  className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
-                >
-                  <X size={15} />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-5 py-4">
-              <TabsContent value="write" className="m-0 flex min-h-0 flex-1 flex-col">
-                <textarea
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  maxLength={4000}
-                  rows={12}
-                  autoFocus
-                  aria-label={`${doc.title} 正文`}
-                  className="min-h-[260px] w-full flex-1 resize-y rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)]/70 p-4 text-[15px] leading-[1.7] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-rule)] focus:outline-none"
-                />
-              </TabsContent>
-              <TabsContent value="preview" className="m-0 flex-1 px-1 py-1">
-                {draft.trim().length > 0 ? (
-                  <CueMarkdown>{draft}</CueMarkdown>
-                ) : (
-                  <p className="m-0 py-8 text-sm text-[var(--m2-ink-3)]">
-                    这份档案还是空的，切回「编辑」输入内容即可预览。
-                  </p>
-                )}
-              </TabsContent>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] text-xs">
-              <span className="m2-tabular text-[var(--m2-ink-3)]">{draft.length} / 4000 字</span>
-              <div className="flex items-center gap-2">
-                <Button variant="ghost" size="sm" disabled={saving} onClick={handleCancelEdit}>
-                  取消
-                </Button>
-                <Button variant="primary" size="sm" disabled={saving} onClick={() => void handleSave()}>
-                  {saving ? (
-                    <Loader2 size={13} className="animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Check size={13} aria-hidden="true" />
-                  )}
-                  保存更改
-                </Button>
-              </div>
-            </div>
-          </Tabs>
-        )}
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-function MemoryDossierModal({
-  open,
-  onOpenChange,
-  memories,
-  isDemo,
-  onMemoriesChange,
-  onToast,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  memories: UserMemoryRecord[];
-  isDemo: boolean;
-  onMemoriesChange: (next: UserMemoryRecord[]) => void;
-  onToast: (msg: string) => void;
-}) {
-  const [category, setCategory] = useState<(typeof CATEGORY_OPTIONS)[number]["prefix"]>("taste");
-  const [content, setContent] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [consolidating, setConsolidating] = useState(false);
-  const [importOpen, setImportOpen] = useState(false);
-  const [importText, setImportText] = useState("");
-  const [copiedPrompt, setCopiedPrompt] = useState(false);
-  const [showRawImportPrompt, setShowRawImportPrompt] = useState(false);
-  const [confirmReset, setConfirmReset] = useState(false);
-  const [editingKey, setEditingKey] = useState<string | null>(null);
-  const [editingContent, setEditingContent] = useState("");
-
-  const copyImportPrompt = async () => {
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(CUE_MEMORY_IMPORT_PROMPT);
-        setCopiedPrompt(true);
-        onToast("已复制导出提示词，发给任意 AI 后把结果粘贴到下方即可");
-        setTimeout(() => setCopiedPrompt(false), 2500);
-        return;
-      }
-    } catch {
-      // Fall through to legacy textarea copy / raw display (LAN HTTP)
-    }
-    try {
-      const ta = document.createElement("textarea");
-      ta.value = CUE_MEMORY_IMPORT_PROMPT;
-      ta.setAttribute("readonly", "");
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand("copy");
-      document.body.removeChild(ta);
-      if (ok) {
-        setCopiedPrompt(true);
-        onToast("已复制导出提示词，发给任意 AI 后把结果粘贴到下方即可");
-        setTimeout(() => setCopiedPrompt(false), 2500);
-        return;
-      }
-    } catch {
-      // ignore
-    }
-    setShowRawImportPrompt(true);
-    onToast("当前局域网 HTTP 环境禁止自动剪贴板，已展开原文供长按/全选复制");
-  };
-
-  const handleAdd = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const clean = content.trim();
-    if (clean.length < 2 || busy) return;
-    if (isDemo) {
-      const fake: UserMemoryRecord = {
-        id: `demo_mem_${Date.now()}`,
-        accountId: "demo",
-        key: `${category}:custom_${Date.now().toString(36).slice(-4)}`,
-        content: clean,
-        updatedAt: new Date().toISOString(),
-      };
-      onMemoriesChange([fake, ...memories]);
-      setContent("");
-      onToast("演示模式已临时记录该偏好");
-      return;
-    }
-
-    setBusy(true);
-    try {
-      const key = `${category}:user_${Date.now().toString(36).slice(-5)}`;
-      const res = await fetch("/api/cue/memories", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ key, content: clean }),
-      });
-      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; memory?: UserMemoryRecord; error?: string };
-      if (!res.ok || !json.memory) {
-        onToast(json.error ?? "保存偏好失败");
-        return;
-      }
-      onMemoriesChange([json.memory, ...memories.filter((m) => m.key !== json.memory!.key)]);
-      setContent("");
-      onToast("已记住这条观影偏好");
-    } catch {
-      onToast("保存偏好失败，请检查网络连接");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSaveEdit = async (key: string) => {
-    const clean = editingContent.trim();
-    if (clean.length < 2 || busy) return;
-    if (isDemo) {
-      onMemoriesChange(
-        memories.map((m) =>
-          m.key === key ? { ...m, content: clean, updatedAt: new Date().toISOString() } : m,
-        ),
-      );
-      setEditingKey(null);
-      setEditingContent("");
-      onToast("演示模式已临时修改该偏好");
-      return;
-    }
-    setBusy(true);
-    try {
-      const res = await fetch("/api/cue/memories", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ key, content: clean }),
-      });
-      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; memory?: UserMemoryRecord; error?: string };
-      if (!res.ok || !json.memory) {
-        onToast(json.error ?? "修改偏好失败");
-        return;
-      }
-      onMemoriesChange(memories.map((m) => (m.key === key ? json.memory! : m)));
-      setEditingKey(null);
-      setEditingContent("");
-      onToast("已修改这条观影偏好");
-    } catch {
-      onToast("修改偏好失败，请检查网络连接");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleDelete = async (key: string) => {
-    if (busy) return;
-    if (isDemo) {
-      onMemoriesChange(memories.filter((m) => m.key !== key));
-      if (editingKey === key) setEditingKey(null);
-      return;
-    }
-    setBusy(true);
-    try {
-      const res = await fetch(`/api/cue/memories?key=${encodeURIComponent(key)}`, { method: "DELETE" });
-      if (!res.ok) {
-        onToast("删除失败，请稍后重试");
-        return;
-      }
-      onMemoriesChange(memories.filter((m) => m.key !== key));
-      if (editingKey === key) setEditingKey(null);
-      onToast("已忘掉这条偏好");
-    } catch {
-      onToast("删除失败，请检查网络连接");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleConsolidate = async () => {
-    if (consolidating || memories.length < 2) return;
-    if (isDemo) {
-      onToast("演示模式已模拟检查重复与冲突偏好，当前记忆整洁无冲突");
-      return;
-    }
-    setConsolidating(true);
-    try {
-      const res = await fetch("/api/cue/memories/consolidate", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ mode: "consolidate" }),
-      });
-      const json = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        memories?: UserMemoryRecord[];
-        summary?: string;
-        error?: string;
-      };
-      if (!res.ok || !json.ok) {
-        onToast(json.error ?? "整理记忆失败");
-        return;
-      }
-      if (Array.isArray(json.memories)) onMemoriesChange(json.memories);
-      onToast(json.summary ?? "已完成记忆整理与去重");
-    } catch {
-      onToast("整理失败，请检查网络");
-    } finally {
-      setConsolidating(false);
-    }
-  };
-
-  const handleImport = async () => {
-    const clean = importText.trim();
-    if (clean.length < 2 || consolidating) return;
-    if (isDemo) {
-      const lines = clean
-        .split(/\r?\n/)
-        .map((l) => l.replace(/^[\s\-*•·\d.、]+/, "").trim())
-        .filter((l) => l.length >= 2)
-        .slice(0, 6);
-      if (lines.length === 0) return;
-      const now = new Date().toISOString();
-      const added: UserMemoryRecord[] = lines.map((line, i) => ({
-        id: `demo_imp_${Date.now()}_${i}`,
-        accountId: "demo",
-        key: `taste:imp_${Date.now().toString(36).slice(-4)}_${i}`,
-        content: line.slice(0, 120),
-        updatedAt: now,
-      }));
-      onMemoriesChange([...added, ...memories]);
-      setImportText("");
-      setImportOpen(false);
-      onToast(`演示模式已临时导入 ${added.length} 条观影偏好`);
-      return;
-    }
-    setConsolidating(true);
-    try {
-      const res = await fetch("/api/cue/memories/consolidate", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ mode: "import", rawText: clean }),
-      });
-      const json = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        memories?: UserMemoryRecord[];
-        summary?: string;
-        error?: string;
-      };
-      if (!res.ok || !json.ok) {
-        onToast(json.error ?? "导入记忆失败");
-        return;
-      }
-      if (Array.isArray(json.memories)) onMemoriesChange(json.memories);
-      setImportText("");
-      setImportOpen(false);
-      onToast(json.summary ?? "已导入观影偏好");
-    } catch {
-      onToast("导入失败，请检查网络");
-    } finally {
-      setConsolidating(false);
-    }
-  };
-
-  const handleResetAll = async () => {
-    if (isDemo) {
-      onMemoriesChange([]);
-      setConfirmReset(false);
-      setEditingKey(null);
-      return;
-    }
-    setBusy(true);
-    try {
-      const res = await fetch("/api/cue/memories?all=true", { method: "DELETE" });
-      if (!res.ok) {
-        onToast("重置失败，请稍后重试");
-        return;
-      }
-      onMemoriesChange([]);
-      setConfirmReset(false);
-      setEditingKey(null);
-      onToast("已重置全部观影偏好（对话记录与片单均保持不变）");
-    } catch {
-      onToast("重置失败，请检查网络连接");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[86dvh] w-[min(620px,calc(100vw-24px))] flex-col p-0 max-md:w-full">
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-4">
-          <div className="flex items-center gap-2.5">
-            <Brain size={16} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
-            <div>
-              <DialogTitle className="text-base font-semibold text-[var(--m2-ink)]">
-                观影记忆
-              </DialogTitle>
-              <DialogDescription className="text-xs text-[var(--m2-ink-3)]">
-                透明可见，支持编辑、导入与一键整理冲突偏好。
-              </DialogDescription>
-            </div>
-          </div>
-          <button
-            type="button"
-            aria-label="关闭观影记忆"
-            onClick={() => onOpenChange(false)}
-            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
-          >
-            <X size={15} />
-          </button>
-        </div>
-
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-          {/* Consolidate + Import toolbar */}
-          <div className="mb-4 flex flex-wrap items-center gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={consolidating || memories.length < 2}
-              onClick={() => void handleConsolidate()}
-            >
-              {consolidating ? (
-                <Loader2 size={13} className="animate-spin" aria-hidden="true" />
-              ) : (
-                <Wand2 size={13} aria-hidden="true" />
-              )}
-              整理去重与合并冲突
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => setImportOpen((v) => !v)}
-            >
-              <Upload size={13} aria-hidden="true" />
-              {importOpen ? "收起导入" : "导入记忆"}
-            </Button>
-          </div>
-
-          {/* Portable Memory Import Panel */}
-          {importOpen ? (
-            <div className="mb-4 flex flex-col gap-2.5 rounded-[16px] border border-[var(--m2-rule)] bg-[var(--m2-paper)] p-3.5 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-[var(--m2-ink)]">从其他 AI 助手或笔记一键导入观影偏好</span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => void copyImportPrompt()}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[var(--m2-paper-2)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--m2-accent-text)] hover:bg-[var(--m2-paper-3)]"
-                  >
-                    {copiedPrompt ? <Check size={11} /> : <Copy size={11} />}
-                    {copiedPrompt ? "已复制提示词" : "复制导入提示词"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowRawImportPrompt((v) => !v)}
-                    className="inline-flex cursor-pointer items-center rounded-full px-2 py-1.5 text-[11px] text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
-                  >
-                    {showRawImportPrompt ? "收起原文" : "查看原文"}
-                  </button>
-                </div>
-              </div>
-              {showRawImportPrompt ? (
-                <textarea
-                  readOnly
-                  rows={5}
-                  value={CUE_MEMORY_IMPORT_PROMPT}
-                  onFocus={(e) => e.currentTarget.select()}
-                  aria-label="可手动复制的记忆导入提示词原文"
-                  className="w-full resize-none rounded-[10px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--m2-ink-2)]"
-                />
-              ) : null}
-              <textarea
-                rows={4}
-                value={importText}
-                onChange={(e) => setImportText(e.target.value)}
-                maxLength={6000}
-                placeholder="把其他 AI 生成的偏好总结，或者你自己的几条观影习惯粘贴到这里…"
-                className="w-full resize-y rounded-[10px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] p-3 text-xs leading-relaxed text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-rule-strong)] focus:outline-none"
-              />
-              <div className="flex justify-end gap-2">
-                <Button variant="ghost" size="sm" onClick={() => setImportOpen(false)}>
-                  取消
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={consolidating || importText.trim().length < 2}
-                  onClick={() => void handleImport()}
-                >
-                  {consolidating ? <Loader2 size={12} className="animate-spin" /> : null}
-                  提取并保存记忆
-                </Button>
-              </div>
-            </div>
-          ) : null}
-
-          {/* Quick manual add */}
-          <form
-            onSubmit={(e) => void handleAdd(e)}
-            className="mb-4 flex flex-col gap-2 rounded-[14px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] p-3"
-          >
-            <div className="flex flex-wrap items-center gap-1.5">
-              {CATEGORY_OPTIONS.map((opt) => (
-                <button
-                  key={opt.prefix}
-                  type="button"
-                  onClick={() => setCategory(opt.prefix)}
-                  className={`cursor-pointer rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                    category === opt.prefix
-                      ? "bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
-                      : "bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)]"
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-            <div className="flex min-w-0 items-center gap-2">
-              <input
-                type="text"
-                value={content}
-                onChange={(e) => setContent(e.target.value)}
-                maxLength={200}
-                placeholder="例如：绝不看恐怖片 / 偏好日语原声中字 / 客厅用 Apple TV 4K"
-                className="h-9 min-w-0 flex-1 rounded-[10px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-3 text-xs text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-rule-strong)] focus:outline-none"
-              />
-              <Button type="submit" variant="primary" size="sm" disabled={busy || consolidating || content.trim().length < 2}>
-                <Plus size={13} aria-hidden="true" />
-                记住
-              </Button>
-            </div>
-          </form>
-
-          {memories.length === 0 ? (
-            <div className="rounded-[14px] border border-dashed border-[var(--m2-rule)] px-4 py-8 text-center text-xs text-[var(--m2-ink-3)]">
-              还没有记录个人观影偏好。聊天里提到你的口味或避雷时，影伴会自动记下；也可以直接添加或点击上方「导入记忆」。
-            </div>
-          ) : (
-            <ul className="m-0 flex list-none flex-col gap-2 p-0">
-              {memories.map((mem) => {
-                const isEditing = editingKey === mem.key;
-                return (
-                  <li
-                    key={mem.key}
-                    className="flex items-start justify-between gap-3 rounded-[14px] bg-[var(--m2-paper-2)]/70 px-3.5 py-3 text-xs"
-                  >
-                    {isEditing ? (
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          void handleSaveEdit(mem.key);
-                        }}
-                        className="flex flex-1 items-center gap-2"
-                      >
-                        <input
-                          type="text"
-                          value={editingContent}
-                          onChange={(e) => setEditingContent(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Escape") {
-                              e.stopPropagation();
-                              setEditingKey(null);
-                              setEditingContent("");
-                            }
-                          }}
-                          maxLength={200}
-                          autoFocus
-                          aria-label="编辑观影偏好内容"
-                          className="h-9 min-w-0 flex-1 rounded-[8px] border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-1)] px-2.5 text-xs text-[var(--m2-ink)] focus:outline-none sm:h-8"
-                        />
-                        <button
-                          type="submit"
-                          disabled={busy || consolidating || editingContent.trim().length < 2}
-                          aria-label="保存修改"
-                          className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-[var(--m2-accent-text)] hover:bg-[var(--m2-paper-3)] disabled:opacity-40 sm:h-8 sm:w-8"
-                        >
-                          <Check size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label="取消修改"
-                          onClick={() => {
-                            setEditingKey(null);
-                            setEditingContent("");
-                          }}
-                          className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)] sm:h-8 sm:w-8"
-                        >
-                          <X size={14} />
-                        </button>
-                      </form>
-                    ) : (
-                      <>
-                        <div className="min-w-0 flex-1">
-                          <span className="mr-2 inline-block rounded-full bg-[var(--m2-paper-3)] px-2 py-0.5 text-[10px] font-medium text-[var(--m2-ink-2)]">
-                            {categoryLabelFromKey(mem.key)}
-                          </span>
-                          <span className="leading-relaxed text-[var(--m2-ink)]">{mem.content}</span>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={busy || consolidating}
-                            aria-label={`编辑偏好：${mem.content}`}
-                            onClick={() => {
-                              setEditingKey(mem.key);
-                              setEditingContent(mem.content);
-                            }}
-                            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)] disabled:opacity-40 sm:h-8 sm:w-8"
-                          >
-                            <Pencil size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy || consolidating}
-                            aria-label={`删除偏好：${mem.content}`}
-                            onClick={() => void handleDelete(mem.key)}
-                            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-danger)] disabled:opacity-40 sm:h-8 sm:w-8"
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
-                      </>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] text-xs">
-          <span className="text-[var(--m2-ink-3)]">仅管理观影记忆，对话记录、片库与片单均保持不变。</span>
-          {memories.length > 0 ? (
-            confirmReset ? (
-              <div className="flex items-center gap-2">
-                <Button variant="ghost" size="sm" onClick={() => setConfirmReset(false)}>
-                  取消
-                </Button>
-                <Button variant="secondary" size="sm" disabled={busy || consolidating} onClick={() => void handleResetAll()}>
-                  确认全部清空
-                </Button>
-              </div>
-            ) : (
-              <Button variant="ghost" size="sm" onClick={() => setConfirmReset(true)}>
-                重置全部偏好
-              </Button>
-            )
-          ) : null}
-        </div>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-const LANGUAGE_OPTIONS = [
-  { value: "中文", label: "中文" },
-  { value: "English", label: "English" },
-  { value: "日本語", label: "日本語" },
-  { value: "한국어", label: "한국어" },
-  { value: "any", label: "不限" },
-] as const;
-
-function SelectionPreferencesModal({
-  open,
-  onOpenChange,
-  isDemo,
-  onToast,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  isDemo: boolean;
-  onToast: (msg: string) => void;
-}) {
-  const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [reloadTick, setReloadTick] = useState(0);
-  const [preferredLanguage, setPreferredLanguage] = useState<string>("中文");
-  const [selectionPreference, setSelectionPreference] = useState<string>("");
-  const [isCustomSelection, setIsCustomSelection] = useState<boolean>(false);
-
-  useEffect(() => {
-    if (!open) return;
-    if (isDemo) {
-      setLoadError(null);
-      setLoading(false);
-      return;
-    }
-    const ctrl = new AbortController();
-    setLoading(true);
-    setLoadError(null);
-    void (async () => {
-      try {
-        const res = await fetch("/api/cue/preferences", {
-          cache: "no-store",
-          signal: ctrl.signal,
-        });
-        const data = (await res.json().catch(() => ({}))) as {
-          preferredLanguage?: string;
-          selectionPreference?: string;
-          isCustomSelection?: boolean;
-          error?: string;
-        };
-        if (ctrl.signal.aborted) return;
-        if (!res.ok) {
-          setLoadError(data.error ?? "读取选源与语言规则失败");
-          return;
-        }
-        setPreferredLanguage(data.preferredLanguage ?? "中文");
-        setSelectionPreference(data.selectionPreference ?? "");
-        setIsCustomSelection(Boolean(data.isCustomSelection));
-      } catch {
-        if (!ctrl.signal.aborted) {
-          setLoadError("读取选源与语言规则失败，请检查网络连接");
-        }
-      } finally {
-        if (!ctrl.signal.aborted) {
-          setLoading(false);
-        }
-      }
-    })();
-    return () => ctrl.abort();
-  }, [open, isDemo, reloadTick]);
-
-  const handleSave = async () => {
-    if (saving || loading || loadError) return;
-    const trimmed = selectionPreference.trim();
-    if (trimmed.length > SELECTION_PREFERENCE_MAX_LENGTH) {
-      onToast(`选源要求最多 ${SELECTION_PREFERENCE_MAX_LENGTH} 字`);
-      return;
-    }
-    if (isDemo) {
-      setSelectionPreference(trimmed);
-      setIsCustomSelection(trimmed.length > 0);
-      onToast("演示模式已临时保存选源与语言规则");
-      onOpenChange(false);
-      return;
-    }
-    setSaving(true);
-    try {
-      const res = await fetch("/api/cue/preferences", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          preferredLanguage,
-          selectionPreference: trimmed,
-        }),
-      });
-      const json = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        preferredLanguage?: string;
-        selectionPreference?: string;
-        isCustomSelection?: boolean;
-        error?: string;
-      };
-      if (!res.ok || !json.ok) {
-        onToast(json.error ?? "保存选源与语言规则失败");
-        return;
-      }
-      setPreferredLanguage(json.preferredLanguage ?? preferredLanguage);
-      setSelectionPreference(json.selectionPreference ?? trimmed);
-      setIsCustomSelection(Boolean(json.isCustomSelection));
-      onToast("已保存选源与语言规则");
-      onOpenChange(false);
-    } catch {
-      onToast("保存失败，请检查网络连接");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleReset = async () => {
-    if (saving || loading || loadError) return;
-    if (isDemo) {
-      setPreferredLanguage("中文");
-      setSelectionPreference("");
-      setIsCustomSelection(false);
-      onToast("演示模式已清空自定义规则，将按覆盖完整优先自动选源");
-      return;
-    }
-    setSaving(true);
-    try {
-      const res = await fetch("/api/cue/preferences", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          preferredLanguage: "中文",
-          selectionPreference: "",
-          qualityWatchMode: "any",
-        }),
-      });
-      const json = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        preferredLanguage?: string;
-        selectionPreference?: string;
-        isCustomSelection?: boolean;
-        error?: string;
-      };
-      if (!res.ok || !json.ok) {
-        onToast(json.error ?? "清空自定义规则失败");
-        return;
-      }
-      setPreferredLanguage(json.preferredLanguage ?? "中文");
-      setSelectionPreference(json.selectionPreference ?? "");
-      setIsCustomSelection(Boolean(json.isCustomSelection));
-      onToast("已清空自定义规则，将按覆盖完整优先自动选源");
-    } catch {
-      onToast("清空自定义规则失败，请检查网络连接");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[86dvh] w-[min(620px,calc(100vw-24px))] flex-col p-0 max-md:w-full">
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-4">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <SlidersHorizontal size={16} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
-            <div className="min-w-0">
-              <DialogTitle className="truncate text-base font-semibold text-[var(--m2-ink)]">
-                选源与语言规则
-              </DialogTitle>
-              <DialogDescription className="truncate text-xs text-[var(--m2-ink-3)]">
-                直接写入长期生效的字幕语言与选源策略，不依赖大模型在线
-              </DialogDescription>
-            </div>
-          </div>
-          <button
-            type="button"
-            aria-label="关闭选源与语言规则"
-            onClick={() => onOpenChange(false)}
-            className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
-          >
-            <X size={15} />
-          </button>
-        </div>
-
-        <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-5 py-4">
-          {loading ? (
-            <div className="flex items-center justify-center gap-2 py-10 text-xs text-[var(--m2-ink-3)]">
-              <Loader2 size={14} className="animate-spin" aria-hidden="true" />
-              正在读取当前规则…
-            </div>
-          ) : (
-            <>
-              {loadError ? (
-                <div className="flex items-center justify-between gap-3 rounded-[14px] border border-[var(--m2-warn)]/40 bg-[var(--m2-warn-soft)] px-4 py-3 text-xs text-[var(--m2-warn)]">
-                  <span>{loadError}</span>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={loading}
-                    onClick={() => setReloadTick((n) => n + 1)}
-                    className="h-7 shrink-0 px-2.5 text-[11px]"
-                  >
-                    重试读取
-                  </Button>
-                </div>
-              ) : null}
-
-              <div className="flex flex-col gap-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[13px] font-medium text-[var(--m2-ink)]">偏好语言</span>
-                  <span className="text-[11px] text-[var(--m2-ink-3)]">找片与自动补字幕时的优先语言</span>
-                </div>
-                <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="偏好语言">
-                  {LANGUAGE_OPTIONS.map((opt) => {
-                    const active = preferredLanguage === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        disabled={saving || Boolean(loadError)}
-                        onClick={() => setPreferredLanguage(opt.value)}
-                        className={`cursor-pointer rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                          active
-                            ? "border-[var(--m2-accent-ring)] bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
-                            : "border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)]"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="flex flex-col gap-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[13px] font-medium text-[var(--m2-ink)]">选源要求</span>
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                        isCustomSelection
-                          ? "bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
-                          : "bg-[var(--m2-paper-2)] text-[var(--m2-ink-3)]"
-                      }`}
-                    >
-                      {isCustomSelection ? "已生效" : "未设置额外规则"}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {SELECTION_PREFERENCE_PRESETS.map((preset) => {
-                      const active = selectionPreference.trim() === preset.text;
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          disabled={saving || Boolean(loadError)}
-                          onClick={() => setSelectionPreference(preset.text)}
-                          className={`cursor-pointer rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                            active
-                              ? "bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
-                              : "bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
-                          }`}
-                        >
-                          {preset.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <textarea
-                  value={selectionPreference}
-                  onChange={(e) => setSelectionPreference(e.target.value)}
-                  maxLength={SELECTION_PREFERENCE_MAX_LENGTH}
-                  rows={6}
-                  disabled={saving || Boolean(loadError)}
-                  aria-label="选源要求"
-                  placeholder="当前未设置额外选源限制，系统按「覆盖完整优先」自动选源；可点上方「默认推荐 / 4K 优先 / 省空间 1080p」一键填入，或自由编写后点击保存生效…"
-                  className="min-h-[140px] w-full resize-y rounded-[16px] border border-[var(--m2-rule)] bg-[var(--m2-paper)] p-3.5 text-[13px] leading-[1.65] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-rule-strong)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-                />
-                <p className="m-0 text-[11px] leading-relaxed text-[var(--m2-ink-3)]">
-                  仅在召回多版本时作为软优先级参考（覆盖完整永远优先，找不到理想画质会自动退取可播版本）。
-                </p>
-              </div>
-            </>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] text-xs">
-          <div className="flex items-center gap-2.5">
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={saving || loading || Boolean(loadError)}
-              onClick={() => void handleReset()}
-            >
-              <RotateCcw size={12} aria-hidden="true" />
-              清空自定义规则
-            </Button>
-            <span className="m2-tabular text-[var(--m2-ink-3)]">
-              {selectionPreference.length} / {SELECTION_PREFERENCE_MAX_LENGTH} 字
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
-              取消
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={saving || loading || Boolean(loadError)}
-              onClick={() => void handleSave()}
-            >
-              {saving ? (
-                <Loader2 size={13} className="animate-spin" aria-hidden="true" />
-              ) : (
-                <Check size={13} aria-hidden="true" />
-              )}
-              保存
-            </Button>
-          </div>
-        </div>
-      </DialogContent>
-    </Dialog>
+    <MarkdownEditor key={doc.id} title={doc.title} subtitle={doc.subtitle} path={doc.filename} content={doc.content}
+      maxChars={MAX_CUE_BRAIN_DOC_CHARS} initialMode={initialMode} description={doc.subtitle} onClose={onClose}
+      onSave={async ({ content }) => {
+        const cleaned = content.trim();
+        const updated = isDemo
+          ? { ...doc, content: cleaned, isCustomized: true, updatedAt: new Date().toISOString() }
+          : (await requestJson<{ doc: CueBrainDocRecord }>("/api/cue/brain", jsonRequest("PUT", { docId: doc.id, content: cleaned }))).doc;
+        if (!updated) throw new Error("保存档案失败，请重试。");
+        onSaved(updated);
+        onToast(isDemo ? `演示模式已临时保存「${doc.title}」` : `已保存「${doc.title}」`);
+      }}
+      removalLabel="恢复默认"
+      onRemove={!isDemo && doc.isCustomized ? async () => {
+        const { doc: updated } = await requestJson<{ doc: CueBrainDocRecord }>(`/api/cue/brain?doc=${encodeURIComponent(doc.id)}`, { method: "DELETE" });
+        if (!updated) throw new Error("恢复默认失败，请重试。");
+        onSaved(updated);
+        onToast("已恢复默认模板");
+      } : undefined} />
   );
 }

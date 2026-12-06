@@ -1,11 +1,12 @@
-import { createElement } from "react";
+import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CueHistoryResponse } from "../../app/api/cue/history/route";
-import type { CueUIMessage } from "../../lib/cue/shared";
+import type { CueUIMessage, CueWorkspaceFileRecord } from "../../lib/cue/shared";
+import type { CueCompanionInspectorProps } from "./cue-companion-inspector";
 import { findAdjacentCueToolStepBlock } from "../../lib/cue/tool-step-blocks";
 
-const inspectorSpy = vi.fn();
+const inspectorSpy = vi.fn<(props: CueCompanionInspectorProps) => void>();
 const sendMessage = vi.fn();
 const captureMountEffect = vi.fn<(effect: () => void) => void>();
 let searchParams = new URLSearchParams();
@@ -65,8 +66,9 @@ vi.mock("./cue-approval-deck", () => ({
   LegacyConfirmationBadge: () => null,
   CueApprovalDeck: () => createElement("div", { "data-testid": "approval" }, "approval-card"),
 }));
-vi.mock("./cue-companion-inspector", () => ({
-  CueCompanionInspector: (props: Record<string, unknown>) => {
+vi.mock("./cue-companion-inspector", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./cue-companion-inspector")>(),
+  CueCompanionInspector: (props: CueCompanionInspectorProps) => {
     inspectorSpy(props);
     return null;
   },
@@ -95,7 +97,30 @@ const emptyCueHistory: CueHistoryResponse = {
   isDemo: false,
 };
 
+const workspaceSkill: CueWorkspaceFileRecord = {
+  path: "skills/director-retrospective.md", slug: "director-retrospective", title: "导演回顾",
+  subtitle: "整理作者片单时查阅", summary: "整理作者片单时查阅", kind: "skill", content: "# 导演回顾",
+  builtin: false, deletable: true, resettable: false, locked: false, maxChars: 8000,
+  updatedAt: null, readToken: "0123456789abcdef",
+};
+
+function elementTree(node: ReactNode): Array<ReactElement<{ children?: ReactNode; onClick?: () => void; title?: string; steps?: unknown }>> {
+  if (Array.isArray(node)) return node.flatMap(elementTree);
+  if (!isValidElement<{ children?: ReactNode; onClick?: () => void; title?: string; steps?: unknown }>(node)) return [];
+  return [node, ...elementTree(node.props.children)];
+}
+
+function bubbleProps(message: CueUIMessage): Parameters<typeof CueMessageBubble>[0] {
+  return {
+    message, drives: [], undoneMemoryKeys: {}, isHistoricalAssistant: false, isStreamingThis: false,
+    isLatestAssistant: true, busy: false, isDemo: false, onApprove: noop, onReject: noop,
+    onRetryInterrupted: noop, onSelectUserChoice: noop, onRetryUserChoice: noop, onRequestFromChoice: noop,
+    onUndoMemory: noop, onOpenBrain: noop, onRegenerate: noop, onDelete: noop, onToast: noop,
+  };
+}
+
 afterEach(() => {
+  inspectorSpy.mockClear();
   searchParams = new URLSearchParams();
   captureMountEffect.mockClear();
   sendMessage.mockClear();
@@ -103,6 +128,84 @@ afterEach(() => {
 });
 
 describe("CueMessageBubble & CueChatClient", () => {
+  it("keeps idle presence and onboarding quiet, and uses a non-destructive one-click topic action", () => {
+    const html = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: emptyCueHistory }));
+    expect(html).not.toContain("在线 · 随时可聊");
+    expect(html).toContain("花 30 秒聊聊我的观影口味、避雷和字幕习惯");
+    expect(html).not.toContain("常用设备");
+    expect(html).not.toContain("cue-new-topic-button");
+    expect(inspectorSpy.mock.lastCall?.[0].livePresence).toEqual({ tone: "ok", label: "" });
+
+    const messages: CueUIMessage[] = [{ id: "u1", role: "user", parts: [{ type: "text", text: "聊聊电影" }] }];
+    const populatedHtml = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: {
+      ...emptyCueHistory, messages, compactedCount: 3, workspaceFiles: [workspaceSkill],
+    } }));
+    expect(populatedHtml).toContain('data-testid="cue-new-topic-button"');
+    expect(populatedHtml).toContain('aria-label="开启新话题"');
+    expect(populatedHtml).toContain('title="开启新话题 (/new)"');
+    expect(populatedHtml).toContain("已整理 3 条更早对话");
+    expect(populatedHtml).not.toContain("在线 ·");
+    expect(populatedHtml).not.toContain("彻底清空历史记录");
+    expect(populatedHtml).not.toContain('role="dialog"');
+    expect(inspectorSpy.mock.lastCall?.[0]).toMatchObject({
+      workspaceFiles: [workspaceSkill], onRequestClearHistory: expect.any(Function),
+    });
+  });
+
+  it("refreshes the workspace when confirmed history deletion also clears memories", async () => {
+    const fetchMock = vi.fn(async (url: string) => Response.json(url === "/api/cue/workspace" ? { files: [] } : { ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    renderToStaticMarkup(createElement(CueChatClient, { initialHistory: emptyCueHistory }));
+    const clear = inspectorSpy.mock.lastCall![0].onRequestClearHistory!;
+    await clear(true);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/cue/history?keepMemories=true"]);
+    await clear(false);
+    expect(fetchMock).toHaveBeenCalledWith("/api/cue/history?keepMemories=false", { method: "DELETE" });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/cue/history?keepMemories=true", "/api/cue/history?keepMemories=false", "/api/cue/workspace",
+    ]);
+  });
+
+  it("merges Hermes reads and blocked writes into tool steps, and makes evolution chips open exact Markdown paths", () => {
+    const tool = (name: string, id: string, output: object) => ({
+      type: `tool-${name}`, toolCallId: id, state: "output-available", input: {}, output,
+    });
+    const message = { id: "workspace-turn", role: "assistant", parts: [
+      { type: "step-start" }, tool("queryLibrary", "library", { matches: [] }),
+      { type: "step-start" }, tool("viewCueFile", "read", { ok: true }),
+      { type: "step-start" }, tool("manageCueFile", "blocked", { ok: false, blocked: true, reason: "locked" }),
+      tool("manageCueFile", "root", { ok: true, path: "MEMORY.md", kind: "root", title: "记忆总纲" }),
+      tool("manageCueFile", "topic", { ok: true, path: "memories/slow-cinema.md", kind: "memory", title: "慢电影" }),
+      tool("manageCueFile", "skill", { ok: true, path: workspaceSkill.path, kind: "skill", op: "create", title: workspaceSkill.title, changeSummary: `已新建 ${workspaceSkill.path}` }),
+      tool("manageCueFile", "deleted", { ok: true, path: "memories/obsolete.md", kind: "memory", op: "delete", changeSummary: "已删除 memories/obsolete.md" }),
+      tool("updateAcquisitionPreferences", "prefs", { ok: true }),
+    ] } as CueUIMessage;
+    const onOpenWorkspaceFile = vi.fn();
+    const onOpenBrain = vi.fn();
+    const props = { ...bubbleProps(message), onOpenWorkspaceFile, onOpenBrain };
+    const rendered = CueMessageBubble(props);
+    const elements = elementTree(rendered);
+    expect(elements.flatMap((el) => el.props.steps ? [el.props.steps] : [])).toEqual([[
+      expect.objectContaining({ id: "library", status: "done" }),
+      expect.objectContaining({ id: "read", label: "查阅手艺与记忆档案", status: "done" }),
+      expect.objectContaining({ id: "blocked", detail: "手艺已锁定，不会被自动改写。", status: "error" }),
+    ]]);
+    const chips = elements.filter((el) => el.type === "button" && el.props.title);
+    expect(chips).toHaveLength(5);
+    chips.forEach((chip) => chip.props.onClick!());
+    expect(onOpenWorkspaceFile.mock.calls).toEqual([
+      ["MEMORY.md"], ["memories/slow-cinema.md"], [workspaceSkill.path], [undefined], ["MEMORY.md"],
+    ]);
+    expect(onOpenBrain).not.toHaveBeenCalled();
+    elementTree(CueMessageBubble({ ...props, onOpenWorkspaceFile: undefined })).find((el) => el.props.title === "已更新 MEMORY.md")!.props.onClick!();
+    expect(onOpenBrain).toHaveBeenCalledOnce();
+    const html = renderToStaticMarkup(rendered);
+    expect(html).toContain("已更新 MEMORY.md · 记忆总纲");
+    expect(html).toContain("已更新 记忆总纲 (MEMORY.md)");
+    expect(html).toContain(`已新建 ${workspaceSkill.path} · ${workspaceSkill.title}`);
+    expect(html).not.toContain("已更新「记忆总纲」(MEMORY.md)：已更新 MEMORY.md");
+  });
+
   it("renders a media context chip above an empty composer and consumes the link without sending a message", () => {
     const url = new URL("http://localhost/cue?media=14223:anime&title=机动战士高达00&year=2007&w=drive1&ask=不要自动发送#draft");
     searchParams = url.searchParams;

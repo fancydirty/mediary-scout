@@ -30,7 +30,6 @@ import {
   PanelRight,
   Plus,
   RefreshCw,
-  RotateCcw,
   Sparkles,
   Square,
   Trash2,
@@ -60,6 +59,7 @@ import {
   type CueConfirmCardInput,
   type CueSkillRecord,
   type CueUIMessage,
+  type CueWorkspaceFileRecord,
 } from "../../lib/cue/shared";
 import { isDemoModeClient } from "../../lib/demo-mode";
 import { CUE_ATTACHMENT_URL_RE } from "../../lib/cue/attachments-shared";
@@ -82,7 +82,6 @@ import {
 } from "../../lib/cue/slash-commands";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { Button } from "../ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
 import { useCinemaOverlay } from "../cinema-overlay-context";
 import {
   CueApprovalDeck,
@@ -92,6 +91,7 @@ import {
 } from "./cue-approval-deck";
 import {
   CueCompanionInspector,
+  fetchCueWorkspaceFiles,
   type CompanionInspectorTab,
 } from "./cue-companion-inspector";
 import {
@@ -113,6 +113,8 @@ const TOOL_LABELS: Record<string, { running: string; done: string }> = {
   proposeCollection: { running: "正在为你编排专属片单…", done: "起草专属片单提案" },
   saveUserMemory: { running: "正在记住你的观影偏好…", done: "记住观影偏好" },
   deleteUserMemory: { running: "正在更新你的观影偏好…", done: "更新观影偏好" },
+  viewCueFile: { running: "正在查阅手艺与记忆档案…", done: "查阅手艺与记忆档案" },
+  manageCueFile: { running: "正在沉淀记忆与手艺档案…", done: "更新影伴档案" },
   viewCueSkill: { running: "正在查阅手艺书…", done: "查阅手艺书" },
   manageCueSkill: { running: "正在修订手艺书…", done: "修订手艺书" },
   updateCueProfile: { running: "正在更新影伴档案…", done: "更新影伴档案" },
@@ -128,7 +130,7 @@ const TOOL_LABELS: Record<string, { running: string; done: string }> = {
 };
 
 const ONBOARDING_PROMPTS = [
-  "花 30 秒记住我的观影口味、避雷和常用设备",
+  "花 30 秒聊聊我的观影口味、避雷和字幕习惯",
   "今晚只有两个小时，帮我从片库挑一部高分电影",
   "检查一下我所有网盘和后台队列有没有异常",
   "帮我挑一份「周末陪家人看」的高分轻松片单",
@@ -291,14 +293,14 @@ export function CueChatClient({
   const [memories, setMemories] = useState<UserMemoryRecord[]>(initialHistory.memories);
   const [brainDocs, setBrainDocs] = useState<CueBrainDocRecord[]>(initialHistory.brainDocs ?? []);
   const [skills, setSkills] = useState<CueSkillRecord[]>(initialHistory.skills ?? []);
+  const [workspaceFiles, setWorkspaceFiles] = useState<CueWorkspaceFileRecord[]>(initialHistory.workspaceFiles ?? []);
   const [drives, setDrives] = useState<CueHistoryResponse["drives"]>(initialHistory.drives);
   const [activeQueueCount, setActiveQueueCount] = useState<number>(initialHistory.activeQueueCount);
   const [attentionItems, setAttentionItems] = useState<CueAttentionItem[]>(initialHistory.attentionItems);
   const [undoneMemoryKeys, setUndoneMemoryKeys] = useState<Record<string, boolean>>({});
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<CompanionInspectorTab>("brain");
-  const [clearDialogOpen, setClearDialogOpen] = useState(false);
-  const [keepMemoriesOnClear, setKeepMemoriesOnClear] = useState(true);
+  const [focusedFilePath, setFocusedFilePath] = useState<string | null>(null);
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [compactedCount, setCompactedCount] = useState(initialHistory.compactedCount);
   const [rollingSummary, setRollingSummary] = useState<string | null>(initialHistory.rollingSummary);
@@ -325,6 +327,7 @@ export function CueChatClient({
   const withdrawInFlightRef = useRef(false);
   const withdrawStoppedStreamRef = useRef(false);
   const historyRevisionRef = useRef(0);
+  const topicChangeInFlightRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
@@ -393,6 +396,17 @@ export function CueChatClient({
     },
     [setInspectorVisible],
   );
+
+  const openWorkspaceFile = useCallback((path?: string) => {
+    openInspectorTo("brain");
+    setFocusedFilePath(path ?? null);
+  }, [openInspectorTo]);
+  const handleFocusedFilePath = useCallback(() => setFocusedFilePath(null), []);
+  const updateWorkspaceFiles = useCallback((files: CueWorkspaceFileRecord[]) => {
+    // Do not let a history poll that started before the workspace read restore an old token.
+    historyRevisionRef.current += 1;
+    setIfStructurallyChanged(setWorkspaceFiles, files);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -527,6 +541,7 @@ export function CueChatClient({
     setHasMore(Boolean(data.hasMore));
     setNextBeforeCursor(data.nextBeforeCursor ?? null);
     if (Array.isArray(data.segmentMarkers)) setSegmentMarkers(data.segmentMarkers);
+    if (Array.isArray(data.workspaceFiles)) setIfStructurallyChanged(setWorkspaceFiles, data.workspaceFiles);
     setCompactedCount(data.compactedCount);
     setRollingSummary(data.rollingSummary);
     seenAssistantIdsRef.current = new Set(data.messages.filter((msg) => msg.role === "assistant").map((msg) => msg.id));
@@ -540,7 +555,8 @@ export function CueChatClient({
       document.visibilityState !== "visible" ||
       statusRef.current !== "ready" ||
       historyPollInFlightRef.current ||
-      withdrawInFlightRef.current
+      withdrawInFlightRef.current ||
+      topicChangeInFlightRef.current
     ) return;
     const revision = historyRevisionRef.current;
     historyPollInFlightRef.current = true;
@@ -569,6 +585,7 @@ export function CueChatClient({
         if (Array.isArray(data.segmentMarkers)) {
           setIfStructurallyChanged(setSegmentMarkers, data.segmentMarkers);
         }
+        if (Array.isArray(data.workspaceFiles)) setIfStructurallyChanged(setWorkspaceFiles, data.workspaceFiles);
         if (Array.isArray(data.memories)) setIfStructurallyChanged(setMemories, data.memories);
         if (Array.isArray(data.brainDocs)) setIfStructurallyChanged(setBrainDocs, data.brainDocs);
         if (Array.isArray(data.skills)) setIfStructurallyChanged(setSkills, data.skills);
@@ -759,7 +776,7 @@ export function CueChatClient({
 
   const executeSlashFromClient = useCallback(
     async (command: CueSlashCommandName, rawArgs = "") => {
-      if (withdrawInFlightRef.current) return;
+      if (withdrawInFlightRef.current || topicChangeInFlightRef.current || slashBusy) return;
       const args = rawArgs.trim();
       setInput("");
       setSlashDismissedInput(null);
@@ -787,18 +804,17 @@ export function CueChatClient({
       }
 
       if (command === "memory") {
-        openInspectorTo("brain");
-        if (!args && isDemo) {
-          showToast("已打开观影记忆与影伴档案");
+        if (!args) {
+          openWorkspaceFile("MEMORY.md");
           return;
         }
-        if (isDemo || !args) {
+        if (isDemo) {
           const digest = formatCueMemoriesDigest({
             memories,
-            query: args || undefined,
+            query: args,
             userBrainDoc: brainDocs.find((d) => d.id === "user") ?? null,
           });
-          appendLocalNotice(args ? `/memory ${args}` : "/memory · 观影记忆", digest);
+          appendLocalNotice(`/memory ${args}`, digest);
           return;
         }
         setSlashBusy(true);
@@ -812,28 +828,11 @@ export function CueChatClient({
               ...(storageId ? { storageId } : {}),
             }),
           });
-          if (res.ok) {
-            const data = (await res.json()) as CueHistoryActionResponse;
-            appendLocalNotice(`/memory ${args}`, data.text);
-          } else {
-            appendLocalNotice(
-              `/memory ${args}`,
-              formatCueMemoriesDigest({
-                memories,
-                query: args,
-                userBrainDoc: brainDocs.find((d) => d.id === "user") ?? null,
-              }),
-            );
-          }
+          if (!res.ok) throw new Error("memory lookup failed");
+          const data = (await res.json()) as CueHistoryActionResponse;
+          appendLocalNotice(`/memory ${args}`, data.text);
         } catch {
-          appendLocalNotice(
-            `/memory ${args}`,
-            formatCueMemoriesDigest({
-              memories,
-              query: args,
-              userBrainDoc: brainDocs.find((d) => d.id === "user") ?? null,
-            }),
-          );
+          showToast("查询记忆失败，请稍后重试");
         } finally {
           setSlashBusy(false);
         }
@@ -841,8 +840,14 @@ export function CueChatClient({
       }
 
       if (command === "skills") {
-        openInspectorTo("brain");
-        appendLocalNotice("/skills · 手艺书技能", formatCueSkillsDigest(skills));
+        openWorkspaceFile();
+        try {
+          const files = workspaceFiles.length > 0 || isDemo ? workspaceFiles : await fetchCueWorkspaceFiles();
+          if (files !== workspaceFiles) updateWorkspaceFiles(files);
+          appendLocalNotice("/skills · 手艺书技能", formatCueSkillsDigest(files.filter((f) => f.kind === "skill")));
+        } catch {
+          showToast("读取手艺技能失败，请稍后重试");
+        }
         return;
       }
 
@@ -927,14 +932,10 @@ export function CueChatClient({
       }
 
       if (command === "new") {
-        if (isBusy) {
-          await stop();
-        }
-        setClearDialogOpen(false);
-        setLocalNotices([]);
-        setSummaryOpen(false);
-
         if (isDemo) {
+          if (isBusy) await stop();
+          setLocalNotices([]);
+          setSummaryOpen(false);
           setMessages([]);
           setCompactedCount(0);
           setRollingSummary(null);
@@ -948,8 +949,11 @@ export function CueChatClient({
           return;
         }
 
+        topicChangeInFlightRef.current = true;
+        historyRevisionRef.current += 1;
         setSlashBusy(true);
         try {
+          if (isBusy) await stop();
           const res = await fetch("/api/cue/history", {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -964,6 +968,8 @@ export function CueChatClient({
           }
           const data = (await res.json()) as CueHistoryActionResponse;
           lastSegmentBoundaryIdRef.current = data.segmentBoundary?.id ?? null;
+          setLocalNotices([]);
+          setSummaryOpen(false);
           setSegmentBoundary(data.segmentBoundary ?? null);
           setMessages([]);
           setCompactedCount(0);
@@ -986,6 +992,7 @@ export function CueChatClient({
         } catch {
           showToast("开启新话题失败，请检查网络连接");
         } finally {
+          topicChangeInFlightRef.current = false;
           setSlashBusy(false);
         }
       }
@@ -1004,17 +1011,18 @@ export function CueChatClient({
       isDemo,
       memories,
       messages.length,
-      openInspectorTo,
+      openWorkspaceFile,
       regenerate,
       rollingSummary,
       scrollToBottom,
       sendMessage,
       setMessages,
       showToast,
-      skills,
       slashBusy,
       stop,
       storageId,
+      updateWorkspaceFiles,
+      workspaceFiles,
     ],
   );
 
@@ -1121,49 +1129,50 @@ export function CueChatClient({
     }
   }, [hasMore, loadingOlder, nextBeforeCursor, setMessages, showToast, storageId]);
 
-  const handleClearConfirmed = useCallback(async () => {
-    if (withdrawInFlightRef.current) return;
-    if (isBusy) {
-      await stop();
+  const handleClearHistory = useCallback(async (keepMemories: boolean) => {
+    if (withdrawInFlightRef.current || topicChangeInFlightRef.current || slashBusy) {
+      throw new Error("请等待当前对话操作结束后再清空记录。");
     }
-    setClearDialogOpen(false);
-    setLocalNotices([]);
-    if (isDemo) {
-      setMessages([]);
-      setCompactedCount(0);
-      setRollingSummary(null);
-      setSegmentMarkers([]);
-      setHasArchivedSegments(false);
-      if (!keepMemoriesOnClear) setMemories([]);
-      return;
-    }
+    topicChangeInFlightRef.current = true;
+    historyRevisionRef.current += 1;
+    setSlashBusy(true);
     try {
-      const qs = new URLSearchParams({
-        keepMemories: keepMemoriesOnClear ? "true" : "false",
-      });
+      if (isBusy) await stop();
+      const qs = new URLSearchParams({ keepMemories: String(keepMemories) });
       if (storageId) qs.set("w", storageId);
-      const res = await fetch(`/api/cue/history?${qs.toString()}`, {
-        method: "DELETE",
-      });
-      if (!res.ok) {
-        showToast("清空失败，请稍后重试");
-        return;
-      }
+      const res = await fetch(`/api/cue/history?${qs}`, { method: "DELETE" });
+      if (!res.ok) throw new Error("清空聊天记录失败，请稍后重试。");
+
       lastSegmentBoundaryIdRef.current = null;
       setSegmentBoundary(null);
       setMessages([]);
+      setLocalNotices([]);
+      setSummaryOpen(false);
       setCompactedCount(0);
       setRollingSummary(null);
       setSegmentMarkers([]);
       setHasArchivedSegments(false);
       setHasMore(false);
       setNextBeforeCursor(null);
-      if (!keepMemoriesOnClear) setMemories([]);
-      showToast(keepMemoriesOnClear ? "已清空对话记录（已保留观影偏好记忆）" : "已清空对话与观影偏好");
-    } catch {
-      showToast("清空失败，请检查网络连接");
+      setUnseenCount(0);
+      seenAssistantIdsRef.current.clear();
+      setUndoneMemoryKeys({});
+      if (!keepMemories) {
+        setMemories([]);
+        try {
+          updateWorkspaceFiles(await fetchCueWorkspaceFiles());
+        } catch {
+          updateWorkspaceFiles([]);
+          showToast("聊天已清空，未能刷新记忆档案。");
+          return;
+        }
+      }
+      showToast(keepMemories ? "已清空聊天记录，档案已保留" : "已清空聊天记录与观影记忆");
+    } finally {
+      topicChangeInFlightRef.current = false;
+      setSlashBusy(false);
     }
-  }, [isBusy, isDemo, keepMemoriesOnClear, setMessages, showToast, stop, storageId]);
+  }, [isBusy, setMessages, showToast, slashBusy, stop, storageId, updateWorkspaceFiles]);
 
   const handleWithdrawMessage = useCallback(async (messageId: string) => {
     if (withdrawInFlightRef.current || slashBusy) return;
@@ -1323,7 +1332,7 @@ export function CueChatClient({
     }
     return {
       tone: "ok" as const,
-      label: compactedCount > 0 ? `在线 · 已整理 ${compactedCount} 条更早对话` : "在线 · 随时可聊",
+      label: compactedCount > 0 ? `已整理 ${compactedCount} 条更早对话` : "",
     };
   }, [activeQueueCount, compactedCount, isBusy, messages, status]);
 
@@ -1424,30 +1433,37 @@ export function CueChatClient({
                     <Sparkles size={11} className="text-[var(--m2-accent-ink)]" aria-hidden="true" />
                   </span>
                   <span className="shrink-0 font-semibold text-[var(--m2-ink)]">影伴</span>
-                  <span
-                    className={`h-[6px] w-[6px] shrink-0 rounded-full ${
-                      livePresence.tone === "warn"
-                        ? "bg-[var(--m2-warn)]"
-                        : livePresence.tone === "accent"
-                          ? "animate-pulse bg-[var(--m2-accent)]"
-                          : "bg-[var(--m2-ok)]"
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span className="truncate text-[var(--m2-ink-2)]">{livePresence.label}</span>
+                  {livePresence.label ? (
+                    <>
+                      <span
+                        className={`h-[6px] w-[6px] shrink-0 rounded-full ${
+                          livePresence.tone === "warn"
+                            ? "bg-[var(--m2-warn)]"
+                            : livePresence.tone === "accent"
+                              ? "animate-pulse bg-[var(--m2-accent)]"
+                              : "bg-[var(--m2-ok)]"
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span className="truncate text-[var(--m2-ink-2)]">{livePresence.label}</span>
+                    </>
+                  ) : null}
                 </button>
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
-                {messages.length > 0 || hasArchivedSegments ? (
+                {messages.length > 0 ? (
                   <button
                     type="button"
-                    aria-label="开启新话题或管理对话记录"
-                    title="开启新话题或管理对话记录"
-                    onClick={() => setClearDialogOpen(true)}
-                    className="pointer-events-auto flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]/75 text-[var(--m2-ink-2)] shadow-[0_8px_24px_rgba(0,0,0,0.2)] backdrop-blur-md transition-colors hover:bg-[var(--m2-paper-2)]/90 hover:text-[var(--m2-ink)]"
+                    aria-label="开启新话题"
+                    title="开启新话题 (/new)"
+                    data-testid="cue-new-topic-button"
+                    disabled={slashBusy}
+                    onClick={() => void executeSlashFromClient("new", "")}
+                    className="pointer-events-auto inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]/75 px-3 text-xs font-medium text-[var(--m2-ink-2)] shadow-[0_8px_24px_rgba(0,0,0,0.2)] backdrop-blur-md transition-colors hover:bg-[var(--m2-paper-2)]/90 hover:text-[var(--m2-ink)] disabled:cursor-wait disabled:opacity-60"
                   >
-                    <RotateCcw size={14} aria-hidden="true" />
+                    <Plus size={13} aria-hidden="true" />
+                    <span>新话题</span>
                   </button>
                 ) : null}
 
@@ -1467,8 +1483,6 @@ export function CueChatClient({
                     <span className="m2-tabular inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--m2-warn)] px-1 text-[10px] font-semibold text-[var(--m2-accent-ink)]">
                       {inspectorBadgeCount}
                     </span>
-                  ) : memories.length > 0 ? (
-                    <span className="m2-tabular text-[11px] text-[var(--m2-ink-3)]">{memories.length}</span>
                   ) : null}
                 </button>
               </div>
@@ -1642,7 +1656,8 @@ export function CueChatClient({
                           );
                         }}
                         onUndoMemory={handleUndoMemory}
-                        onOpenBrain={() => openInspectorTo("brain")}
+                        onOpenBrain={() => openWorkspaceFile()}
+                        onOpenWorkspaceFile={openWorkspaceFile}
                         onRegenerate={() => {
                           clearError();
                           statusRef.current = "submitted";
@@ -2008,11 +2023,13 @@ export function CueChatClient({
           memories={memories}
           brainDocs={brainDocs}
           skills={skills}
+          workspaceFiles={workspaceFiles}
+          onWorkspaceFilesChange={updateWorkspaceFiles}
+          focusedFilePath={focusedFilePath}
+          onFocusedFilePathHandled={handleFocusedFilePath}
+          onRequestClearHistory={isDemo ? undefined : handleClearHistory}
           isDemo={isDemo}
-          busy={isBusy}
-          onMemoriesChange={setMemories}
-          onBrainDocsChange={setBrainDocs}
-          onSkillsChange={setSkills}
+          busy={isBusy || slashBusy}
           onAttentionItemRetried={(id) => {
             setAttentionItems((prev) => prev.filter((item) => item.id !== id));
             refreshActivity();
@@ -2022,70 +2039,6 @@ export function CueChatClient({
           onToast={showToast}
         />
 
-        {/* Rollover vs. Destructive History Dialog */}
-        <Dialog open={clearDialogOpen} onOpenChange={setClearDialogOpen}>
-          <DialogContent className="w-[min(460px,calc(100vw-24px))] p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] max-md:w-full">
-            <DialogTitle className="text-base font-semibold text-[var(--m2-ink)]">
-              开启新话题或管理历史记录
-            </DialogTitle>
-            <DialogDescription className="mt-1.5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-              日常换话题建议直接无损翻篇，旧对话会自动保留在上方归档并支持跨段检索，无需删掉聊天记忆。
-            </DialogDescription>
-
-            {messages.length > 0 ? (
-              <button
-                type="button"
-                disabled={isBusy || slashBusy}
-                onClick={() => {
-                  void executeSlashFromClient("new", "");
-                }}
-                className="mt-4 flex w-full cursor-pointer flex-col gap-1 rounded-[16px] border border-[var(--m2-accent)]/45 bg-[var(--m2-accent-soft)] px-4 py-3.5 text-left transition-colors hover:border-[var(--m2-accent)] disabled:opacity-50"
-              >
-                <span className="inline-flex items-center justify-between gap-2 text-[13px] font-semibold text-[var(--m2-ink)]">
-                  <span>开启新话题（推荐 · 保留历史归档）</span>
-                  <span className="m2-kbd text-[11px] font-normal text-[var(--m2-accent-text)]">
-                    /new
-                  </span>
-                </span>
-                <span className="text-xs leading-relaxed text-[var(--m2-ink-2)]">
-                  清空当前上下文窗口重新开聊；旧记录随时可点「查看上一轮对话记录」上翻查看。
-                </span>
-              </button>
-            ) : null}
-
-            <div className="mt-4 rounded-[16px] bg-[var(--m2-paper)]/80 p-3.5">
-              <div className="text-xs font-medium text-[var(--m2-ink-2)]">彻底清空历史记录</div>
-              <p className="m-0 mt-1 text-[11px] leading-relaxed text-[var(--m2-ink-3)]">
-                永久删除全部归档与当前聊天消息，无法撤销。片库影片、下载队列和专属「片单」不受影响。
-              </p>
-
-              <label className="mt-3 flex cursor-pointer items-center gap-2.5 rounded-[10px] bg-[var(--m2-paper-1)] px-3 py-2 text-xs text-[var(--m2-ink)]">
-                <input
-                  type="checkbox"
-                  checked={keepMemoriesOnClear}
-                  onChange={(e) => setKeepMemoriesOnClear(e.target.checked)}
-                  className="h-4 w-4 accent-[var(--m2-accent)]"
-                />
-                <span>保留已记住的观影偏好（推荐）</span>
-              </label>
-
-              <div className="mt-3 flex items-center justify-end gap-2">
-                <Button variant="ghost" size="sm" onClick={() => setClearDialogOpen(false)}>
-                  取消
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={isBusy || slashBusy}
-                  onClick={() => void handleClearConfirmed()}
-                  className="text-[var(--m2-danger)]"
-                >
-                  彻底清空历史记录
-                </Button>
-              </div>
-            </div>
-          </DialogContent>
-        </Dialog>
       </div>
     </MotionConfig>
   );
@@ -2199,6 +2152,7 @@ export function CueMessageBubble({
   onRequestFromChoice,
   onUndoMemory,
   onOpenBrain,
+  onOpenWorkspaceFile,
   onRegenerate,
   onDelete,
   onWithdraw,
@@ -2222,6 +2176,7 @@ export function CueMessageBubble({
   onRequestFromChoice: (choice: CueChoiceCardItem) => void;
   onUndoMemory: (key: string) => void;
   onOpenBrain: () => void;
+  onOpenWorkspaceFile?: ((path?: string) => void) | undefined;
   onRegenerate: () => void;
   onDelete: () => void;
   onWithdraw?: (() => void) | undefined;
@@ -2258,7 +2213,7 @@ export function CueMessageBubble({
               disabled={withdrawDisabled}
               className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--m2-ink-3)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-accent-text)] disabled:cursor-not-allowed disabled:opacity-50 sm:h-7 sm:px-2"
             >
-              <RotateCcw size={11} aria-hidden="true" />
+              <Undo2 size={11} aria-hidden="true" />
               撤回
             </button>
           ) : null}
@@ -2308,6 +2263,8 @@ export function CueMessageBubble({
     title: string;
     changeSummary: string;
     isSkill?: boolean | undefined;
+    isMemory?: boolean | undefined;
+    deleted?: boolean | undefined;
   }> = [];
   const collectionProposals: Array<{
     id: string;
@@ -2363,7 +2320,7 @@ export function CueMessageBubble({
         errorText?: string;
       };
       const name = p.toolName ?? p.type.replace(/^tool-/, "");
-      const callId = p.toolCallId ?? `${name}-${toolSteps.length}`;
+      const callId = p.toolCallId ?? `${name}-${partIndex}`;
 
       if (CUE_APPROVAL_TOOL_NAMES.has(name) &&
           (p.output as { status?: string } | undefined)?.status !== CUE_UNVERIFIED_MEDIA) {
@@ -2467,6 +2424,55 @@ export function CueMessageBubble({
             },
           });
           orderedBlocks.push({ kind: "collectionProposal", index: collectionProposals.length - 1 });
+        }
+        continue;
+      }
+
+      if ((name === "manageCueFile" || name === "updateAcquisitionPreferences") && p.state === "output-available") {
+        const out = p.output as {
+          ok?: boolean;
+          blocked?: boolean;
+          reason?: string;
+          message?: string;
+          path?: string;
+          kind?: CueWorkspaceFileRecord["kind"];
+          op?: string;
+          title?: string;
+          changeSummary?: string;
+        } | undefined;
+        if (name === "manageCueFile" && out?.ok === true && !out.blocked && typeof out.path === "string" && out.path) {
+          profileEvents.push({
+            id: callId,
+            filename: out.path,
+            title: out.title || out.path,
+            changeSummary: out.changeSummary || `已更新 ${out.path}`,
+            isSkill: out.kind === "skill",
+            isMemory: out.path === "MEMORY.md" || out.kind === "memory",
+            deleted: out.op === "delete",
+          });
+          orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
+        } else if (name === "updateAcquisitionPreferences" && out?.ok !== false && !out?.blocked) {
+          profileEvents.push({
+            id: callId,
+            filename: "MEMORY.md",
+            title: "记忆总纲",
+            changeSummary: out?.message || "已同步选源与语言偏好",
+            isMemory: true,
+          });
+          orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
+        } else {
+          const reason = out?.message || out?.reason;
+          appendToolStep({
+            id: callId,
+            label: "更新影伴档案未生效",
+            detail: reason && /\p{Script=Han}/u.test(reason) ? reason : {
+              stale_token: "文件已有新版，请重新查阅后再修改。",
+              locked: "手艺已锁定，不会被自动改写。",
+              invalid_path: "文件路径不正确。",
+              not_found: "找不到这份档案。",
+            }[reason ?? ""] ?? "这次修改未写入档案。",
+            status: "error",
+          });
         }
         continue;
       }
@@ -2665,21 +2671,23 @@ export function CueMessageBubble({
           }
           case "profileEvent": {
             const ev = profileEvents[block.index]!;
+            const Icon = ev.isSkill ? BookOpen : ev.isMemory ? Brain : FileText;
+            const mentionsPath = ev.filename && ev.changeSummary.includes(ev.filename);
+            const label = mentionsPath
+              ? `${ev.changeSummary}${ev.title === ev.filename || ev.changeSummary.includes(ev.title) ? "" : ` · ${ev.title}`}`
+              : `${ev.deleted ? "已删除" : "已更新"} ${ev.title}${ev.filename && ev.filename !== ev.title ? ` (${ev.filename})` : ""}`;
+            // Older brain tools also emitted filenames retired by the workspace migration.
+            const path = !ev.deleted && /^(?:SOUL\.md|MEMORY\.md|(?:memories|skills)\/[a-z0-9][a-z0-9-]{1,47}\.md)$/.test(ev.filename) ? ev.filename : undefined;
             return (
               <button
                 key={ev.id}
                 type="button"
-                onClick={onOpenBrain}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[var(--m2-paper-2)] px-3 py-1.5 text-xs text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+                onClick={() => onOpenWorkspaceFile ? onOpenWorkspaceFile(path) : onOpenBrain()}
+                className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-full bg-[var(--m2-paper-2)] px-3 py-1.5 text-left text-xs text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+                title={ev.changeSummary}
               >
-                {ev.isSkill ? (
-                  <BookOpen size={11} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
-                ) : (
-                  <FileText size={11} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
-                )}
-                <span>
-                  已更新「{ev.title}」{ev.filename ? `(${ev.filename})` : ""}：{ev.changeSummary}
-                </span>
+                <Icon size={13} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
+                <span className="min-w-0 break-words">{label}</span>
               </button>
             );
           }

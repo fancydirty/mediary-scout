@@ -1,10 +1,11 @@
 import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CueBrainDocRecord, CueSkillRecord } from "../../lib/cue/shared";
+import type { CueBrainDocRecord, CueWorkspaceFileRecord } from "../../lib/cue/shared";
 
 const h = vi.hoisted(() => ({
   hookMode: false,
+  isDesktop: true,
   currentKey: "root",
   cursor: 0,
   slotsByKey: new Map<string, unknown[]>(),
@@ -43,6 +44,15 @@ vi.mock("react", async () => {
         curSlots[idx] = typeof next === "function" ? (next as (p: T) => T)(prev) : next;
       };
       return [slots[idx] as T, setState] as const;
+    },
+    useCallback: <T extends (...args: never[]) => unknown>(callback: T, deps: readonly unknown[]) => {
+      if (!h.hookMode) return actual.useCallback(callback, deps);
+      const key = h.currentKey;
+      const idx = h.cursor++;
+      const slots = h.slotsByKey.get(key)!;
+      const cache = slots[idx] as { callback: T; deps: readonly unknown[] } | undefined;
+      if (!cache || deps.some((dep, i) => !Object.is(dep, cache.deps[i]))) slots[idx] = { callback, deps };
+      return (slots[idx] as NonNullable<typeof cache>).callback;
     },
     useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => {
       if (!h.hookMode) {
@@ -107,7 +117,7 @@ vi.mock("next/link", () => ({
 }));
 
 vi.mock("../../lib/use-is-desktop", () => ({
-  useIsDesktop: () => true,
+  useIsDesktop: () => h.isDesktop,
 }));
 
 vi.mock("../ui/button", () => ({
@@ -150,12 +160,13 @@ vi.mock("../ui/tabs", () => ({
   },
   TabsList: ({ children, ...rest }: Record<string, unknown>) =>
     createElement("div", { role: "tablist", ...rest }, children as ReactNode),
-  TabsTrigger: ({ value, children }: { value: string; children?: ReactNode }) =>
+  TabsTrigger: ({ value, children, ...props }: { value: string; children?: ReactNode; disabled?: boolean }) =>
     createElement(
       "button",
       {
         type: "button",
         role: "tab",
+        ...props,
         "data-tab-value": value,
         onClick: () => h.onTabsChange?.(value),
       },
@@ -167,11 +178,18 @@ vi.mock("../ui/tabs", () => ({
       : null,
 }));
 
+vi.mock("../ui/drawer", () => ({
+  Drawer: ({ children }: { children?: ReactNode }) => createElement("div", { "data-slot": "drawer" }, children),
+  DrawerContent: ({ children }: { children?: ReactNode }) => createElement("div", null, children),
+  DrawerTitle: ({ children }: { children?: ReactNode }) => createElement("h2", null, children),
+  DrawerDescription: ({ children }: { children?: ReactNode }) => createElement("p", null, children),
+}));
+
 import { CueMarkdown } from "./cue-markdown";
 import {
   BrainDocEditorModal,
   CueCompanionInspector,
-  SkillEditorModal,
+  type CueCompanionInspectorProps,
 } from "./cue-companion-inspector";
 
 interface CollectedElement {
@@ -181,425 +199,356 @@ interface CollectedElement {
 }
 
 function extractText(node: ReactNode): string {
-  if (node == null || typeof node === "boolean") return "";
   if (typeof node === "string" || typeof node === "number") return String(node);
   if (Array.isArray(node)) return node.map(extractText).join("");
-  if (isValidElement(node)) {
-    return extractText((node.props as { children?: ReactNode }).children);
-  }
-  return "";
+  return isValidElement<{ children?: ReactNode }>(node) ? extractText(node.props.children) : "";
 }
 
-function walkTree(
-  node: ReactNode,
-  out: CollectedElement[] = [],
-  pathPrefix = "root",
-): CollectedElement[] {
-  if (node == null || typeof node === "boolean") return out;
-  if (Array.isArray(node)) {
-    for (let i = 0; i < node.length; i += 1) {
-      walkTree(node[i], out, `${pathPrefix}[${i}]`);
-    }
-    return out;
-  }
-  if (!isValidElement(node)) return out;
-  const el = node as ReactElement<Record<string, unknown>>;
-  if (typeof el.type === "function") {
-    const fn = el.type as ((p: Record<string, unknown>) => ReactNode) & { name?: string };
-    const compKey = `${pathPrefix}/${fn.name || "Component"}`;
-    const prevKey = h.currentKey;
-    const prevCursor = h.cursor;
-    h.currentKey = compKey;
+// Hook and primitive stubs keep interaction tests runnable in the project's Node-only Vitest setup.
+function walkTree(node: ReactNode, path = "root"): CollectedElement[] {
+  if (Array.isArray(node)) return node.flatMap((item, idx) => walkTree(item, `${path}[${idx}]`));
+  if (!isValidElement<Record<string, unknown>>(node)) return [];
+  const { type, props, key } = node;
+  if (typeof type === "function") {
+    const saved = [h.currentKey, h.cursor] as const;
+    h.currentKey = `${path}/${type.name}:${key ?? ""}`;
     h.cursor = 0;
-    let rendered: ReactNode;
-    try {
-      rendered = fn(el.props);
-    } finally {
-      h.currentKey = prevKey;
-      h.cursor = prevCursor;
-    }
-    return walkTree(rendered, out, compKey);
+    const rendered = (type as (props: Record<string, unknown>) => ReactNode)(props);
+    const componentPath = h.currentKey;
+    [h.currentKey, h.cursor] = saved;
+    return walkTree(rendered, componentPath);
   }
-  if (typeof el.type === "string") {
-    out.push({
-      type: el.type,
-      props: el.props,
-      text: extractText(el.props.children as ReactNode),
-    });
-  }
-  walkTree(el.props.children as ReactNode, out, `${pathPrefix}/${String(el.type)}`);
-  return out;
+  if (typeof type !== "string" && type !== Symbol.for("react.fragment")) return [];
+  const children = props.children as ReactNode;
+  const el = typeof type === "string" ? [{ type, props, text: extractText(children) }] : [];
+  return [...el, ...walkTree(children, `${path}/${String(type)}`)];
 }
 
 const sampleSoulDoc: CueBrainDocRecord = {
-  id: "soul",
-  filename: "SOUL.md",
-  title: "影伴性格",
-  shortTitle: "性格",
-  subtitle: "决定影伴的说话语气与审美立场",
-  aboutThisFile: "这里曾是手搓的关于这份档案绿竖条说明框文本",
-  content: "# 审美立场\n\n偏爱**冷峻科幻**与胶片质感。",
-  updatedAt: "2026-12-01T10:00:00.000Z",
-  isCustomized: true,
+  id: "soul", filename: "SOUL.md", title: "影伴性格", shortTitle: "性格",
+  subtitle: "语气风格与审美立场", aboutThisFile: "旧档案的说明",
+  content: "# 偏爱冷峻科幻", updatedAt: "2026-12-01T10:00:00.000Z", isCustomized: true,
 };
 
-describe("CueMarkdown, BrainDocEditorModal, SkillEditorModal & CueCompanionInspector", () => {
-  const originalFetch = globalThis.fetch;
+function file(path: string, title: string, options: Partial<CueWorkspaceFileRecord> = {}): CueWorkspaceFileRecord {
+  const kind = path.startsWith("skills/") ? "skill" : path.startsWith("memories/") ? "memory" : "root";
+  const builtin = !path.includes("/");
+  return {
+    path, title, kind, slug: path.split("/").at(-1)!.replace(/\.md$/, ""),
+    subtitle: "触发说明", summary: "触发说明", content: `# ${title}`, builtin, resettable: builtin,
+    deletable: !builtin, locked: false, maxChars: kind === "skill" ? 8000 : 6000,
+    readToken: "0123456789abcdef", updatedAt: "2026-12-01T10:00:00.000Z", ...options,
+  };
+}
+const soul = file("SOUL.md", "影伴性格", { content: sampleSoulDoc.content, maxChars: 4000 });
+const memory = file("MEMORY.md", "记忆总纲");
+const topic = file("memories/slow-cinema.md", "慢电影");
+const directorSkill = file("skills/director-retrospective.md", "导演回顾");
+const builtins = [
+  file("skills/taste-curation.md", "选片手艺", { builtin: true, deletable: false, resettable: true }),
+  file("skills/source-and-subtitles.md", "字幕手艺", { builtin: true, deletable: false, resettable: true }),
+];
+const initialWorkspace = [soul, memory, topic, directorSkill, ...builtins];
+const noop = () => undefined;
+const onToast = vi.fn();
+const props: CueCompanionInspectorProps = {
+  open: true, onOpenChange: noop, activeTab: "brain", onTabChange: noop,
+  livePresence: { tone: "ok", label: "" }, modelLabel: "Gemini", activeQueueCount: 0, recaps: [],
+  attentionItems: [], workspaceFiles: initialWorkspace, isDemo: false, busy: false,
+  onSubmitPrompt: noop, onOpenMedia: noop, onToast,
+};
 
-  afterEach(() => {
-    h.hookMode = false;
-    h.currentKey = "root";
+function renderHarness(render: () => ReactElement) {
+  h.hookMode = true;
+  const snapshot = () => {
     h.cursor = 0;
+    h.streamdownCalls = [];
+    return walkTree(render());
+  };
+  const button = (label: string | RegExp) => snapshot().find((el) => {
+    if (el.type !== "button") return false;
+    const name = String(el.props["aria-label"] ?? el.text);
+    return typeof label === "string" ? name === label : label.test(name);
+  });
+  const click = (label: string | RegExp) => {
+    const target = button(label);
+    expect(target, `button ${label}`).toBeDefined();
+    expect(target!.props.disabled).not.toBe(true);
+    (target!.props.onClick as () => void)();
+  };
+  const field = (label: string) => {
+    const inputLabel = snapshot().find((el) => el.type === "label" && el.text.startsWith(label));
+    expect(inputLabel, `input ${label}`).toBeDefined();
+    return walkTree(inputLabel!.props.children as ReactNode).find(({ type }) => type === "input" || type === "textarea")!;
+  };
+  const change = (label: string, value: string) => (field(label).props.onChange as (event: unknown) => void)({ target: { value } });
+  const submit = (label: string) => {
+    const submitButton = button(label);
+    expect(submitButton).toBeDefined();
+    expect(submitButton!.props.disabled).not.toBe(true);
+    const form = snapshot().find((el) => el.type === "form");
+    (form!.props.onSubmit as (event: unknown) => void)({ preventDefault: noop });
+  };
+  const markdown = () => { snapshot(); return h.streamdownCalls[0]?.children; };
+  return { snapshot, button, click, field, change, submit, markdown };
+}
+
+function stubWorkspace(initial = initialWorkspace) {
+  let files = initial;
+  const requests: Array<{ url: string; method: string; body: unknown }> = [];
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    requests.push({ url, method, body });
+    if (url === "/api/cue/workspace" && method === "GET") return Response.json({ files });
+    if (url === "/api/cue/workspace" && method === "PUT") {
+      const existing = files.find((record) => record.path === body.path);
+      if (existing && existing.readToken !== body.readToken) return Response.json({ error: "stale_token" }, { status: 409 });
+      const { readToken: _token, ...rest } = body;
+      const next = { ...(existing ?? file(body.path, body.title)), ...rest, readToken: requests.length.toString(16).padStart(16, "0") };
+      files = [...files.filter((record) => record.path !== body.path), next];
+      return Response.json({ ok: true });
+    }
+    if (url.startsWith("/api/cue/workspace?") && method === "DELETE") {
+      const path = new URL(url, "http://localhost").searchParams.get("path");
+      const original = initialWorkspace.find((record) => record.path === path && record.resettable);
+      files = files.filter((record) => record.path !== path);
+      if (original) files.push(original);
+      return Response.json({ ok: true });
+    }
+    if (url === "/api/cue/memories/consolidate" && method === "POST") {
+      files = files.map((record) => record.path === "MEMORY.md" ? { ...record, content: "# 导入的偏好" } : record);
+      return Response.json({ ok: true });
+    }
+    throw new Error(`unexpected request: ${method} ${url}`);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return requests;
+}
+
+function inspectorHarness(overrides: Partial<CueCompanionInspectorProps> = {}) {
+  let options = { ...props, ...overrides };
+  const onWorkspaceFilesChange = vi.fn((workspaceFiles: CueWorkspaceFileRecord[]) => {
+    if (options.workspaceFiles !== undefined) options = { ...options, workspaceFiles };
+  });
+  const view = renderHarness(() => createElement(CueCompanionInspector, { ...options, onWorkspaceFilesChange }));
+  return { ...view, onWorkspaceFilesChange, update: (next: Partial<CueCompanionInspectorProps>) => { options = { ...options, ...next }; } };
+}
+
+afterEach(() => {
+  h.hookMode = false;
+  h.currentKey = "root";
+  h.cursor = 0;
+  h.slotsByKey.clear();
+  h.depsByKey.clear();
+  h.streamdownCalls = [];
+  h.onTabsChange = null;
+  h.isDesktop = true;
+  onToast.mockClear();
+  vi.unstubAllGlobals();
+});
+
+describe("Cue Markdown workspace", () => {
+  it("renders the passports, file trees, locked and custom skills without legacy form controls", () => {
+    const html = renderToStaticMarkup(createElement(CueCompanionInspector, {
+      ...props, workspaceFiles: initialWorkspace.map((entry) => entry === directorSkill ? { ...entry, locked: true } : entry),
+    }));
+    for (const text of ["Gemini", "影伴性格", "SOUL.md · 12.01.26", "记忆总纲", "MEMORY.md · 12.01.26", "专题记忆", topic.path,
+      "手艺技能", ...builtins.map((entry) => entry.title), "导演回顾", directorSkill.path, "已锁定", "自建"])
+      expect(html).toContain(text);
+    for (const text of ["在线 · 随时可聊", "播放设备", "选源与语言规则", "最近记住的偏好", "TOOLS.md", "USER.md", "PROACTIVE.md"])
+      expect(html).not.toContain(text);
+    expect(html).not.toContain("清空聊天记录");
+  });
+
+  it("fetches an empty controlled workspace on open and supports legacy fixtures with local state", async () => {
+    const requests = stubWorkspace();
+    const controlled = inspectorHarness({ workspaceFiles: [] });
+    controlled.snapshot();
+    await vi.waitFor(() => expect(controlled.button(/导演回顾/)).toBeDefined());
+    expect(controlled.onWorkspaceFilesChange).toHaveBeenCalledWith(initialWorkspace);
+    expect(requests.map(({ method }) => method)).toEqual(["GET"]);
+
     h.slotsByKey.clear();
     h.depsByKey.clear();
-    h.streamdownCalls = [];
-    h.onTabsChange = null;
-    globalThis.fetch = originalFetch;
+    const legacy = inspectorHarness({ workspaceFiles: undefined, brainDocs: [sampleSoulDoc], skills: [{
+      slug: "taste-curation", title: "旧手艺", content: "# 旧手艺", subtitle: "选片", locked: false, updatedAt: null,
+    }] });
+    expect(legacy.button(/旧手艺/)).toBeDefined();
+    expect(legacy.button(/记忆总纲/)).toBeDefined();
+    await vi.waitFor(() => expect(legacy.button(/导演回顾/)).toBeDefined());
   });
 
-  it("CueMarkdown forwards mode='static', skipHtml=true, and suppresses img rendering to null", () => {
-    renderToStaticMarkup(createElement(CueMarkdown, null, "# 标题\n\n![tracker](https://evil.example/p.png)"));
+  it("reads, edits, saves twice with fresh read tokens, then restores the built-in template", async () => {
+    const requests = stubWorkspace();
+    const view = inspectorHarness();
+    view.click(/记忆总纲/);
+    expect(view.markdown()).toBe(memory.content);
+    expect(view.snapshot().some((el) => el.text.includes("关于此文件"))).toBe(true);
+    expect(view.snapshot().some((el) => el.type === "textarea")).toBe(false);
+    view.click("编辑");
+    expect(view.field("Markdown 正文").props.maxLength).toBe(memory.maxChars);
+    view.change("Markdown 正文", "# 第一次保存");
+    view.submit("保存更改");
+    await vi.waitFor(() => expect(view.markdown()).toBe("# 第一次保存"));
+    view.click("编辑");
+    view.change("Markdown 正文", "# 第二次保存");
+    view.submit("保存更改");
+    await vi.waitFor(() => expect(view.markdown()).toBe("# 第二次保存"));
+    expect(requests).toEqual([
+      { url: "/api/cue/workspace", method: "PUT", body: { path: memory.path, readToken: memory.readToken, content: "# 第一次保存" } },
+      { url: "/api/cue/workspace", method: "GET", body: undefined },
+      { url: "/api/cue/workspace", method: "PUT", body: { path: memory.path, readToken: "0000000000000001", content: "# 第二次保存" } },
+      { url: "/api/cue/workspace", method: "GET", body: undefined },
+    ]);
+    view.click("编辑");
+    view.click("恢复默认");
+    expect(requests).toHaveLength(4);
+    view.click("确认恢复默认");
+    await vi.waitFor(() => expect(view.markdown()).toBe(memory.content));
+    expect(requests.slice(4).map(({ method, url }) => [method, url])).toEqual([
+      ["DELETE", "/api/cue/workspace?path=MEMORY.md"], ["GET", "/api/cue/workspace"],
+    ]);
+  });
+
+  it("preserves an in-progress draft when a newer token arrives instead of overwriting the agent's version", () => {
+    const requests = stubWorkspace();
+    const view = inspectorHarness();
+    view.click(/记忆总纲/);
+    view.click("编辑");
+    view.change("Markdown 正文", "# 草稿");
+    view.update({ workspaceFiles: initialWorkspace.map((entry) => entry === memory ? { ...entry, readToken: "fedcba9876543210", content: "# 新版本" } : entry) });
+    expect(view.field("Markdown 正文").props.value).toBe("# 草稿");
+    expect(view.button("保存更改")?.props.disabled).toBe(true);
+    expect(view.snapshot().some((el) => el.props.role === "alert" && el.text.includes("文件已被更新"))).toBe(true);
+    expect(requests).toEqual([]);
+  });
+
+  it("refreshes a focused dynamic skill, yields the mobile drawer, then locks, unlocks, edits and deletes it", async () => {
+    h.isDesktop = false;
+    const requests = stubWorkspace();
+    const onFocusedFilePathHandled = vi.fn();
+    const view = inspectorHarness({ workspaceFiles: [soul, memory], focusedFilePath: directorSkill.path, onFocusedFilePathHandled });
+    expect(view.snapshot().some((el) => el.props["data-slot"] === "drawer")).toBe(true);
+    await vi.waitFor(() => expect(view.markdown()).toBe(directorSkill.content));
+    expect(onFocusedFilePathHandled).toHaveBeenCalledTimes(1);
+    expect(view.snapshot().some((el) => el.props["data-slot"] === "drawer")).toBe(false);
+    view.click("锁定手艺");
+    await vi.waitFor(() => expect(view.button("解锁手艺")?.props.disabled).toBe(false));
+    expect(view.button("编辑")?.props.disabled).toBe(true);
+    view.click("解锁手艺");
+    await vi.waitFor(() => expect(view.button("编辑")?.props.disabled).toBe(false));
+    view.click("编辑");
+    view.change("标题", "作者回顾");
+    view.change("一句话触发说明", "整理作者片单时查阅");
+    view.submit("保存更改");
+    await vi.waitFor(() => expect(view.snapshot().some((el) => el.type === "h2" && el.text === "作者回顾")).toBe(true));
+    expect(requests.filter(({ method }) => method === "PUT").map(({ body }) => body)).toEqual([
+      { path: directorSkill.path, locked: true, readToken: directorSkill.readToken },
+      { path: directorSkill.path, locked: false, readToken: "0000000000000002" },
+      { path: directorSkill.path, title: "作者回顾", subtitle: "整理作者片单时查阅", content: directorSkill.content, readToken: "0000000000000004" },
+    ]);
+    view.click("编辑");
+    view.click("删除文件");
+    view.click("确认删除文件");
+    await vi.waitFor(() => expect(view.snapshot().some((el) => el.props["data-slot"] === "drawer")).toBe(true));
+    expect(view.button(/作者回顾/)).toBeUndefined();
+    expect(requests.slice(-2).map(({ method, url }) => [method, url])).toEqual([
+      ["DELETE", "/api/cue/workspace?path=skills%2Fdirector-retrospective.md"], ["GET", "/api/cue/workspace"],
+    ]);
+  });
+
+  it.each([["专题记忆", "memories"], ["手艺技能", "skills"]])("creates a %s Markdown file and opens it in reading mode", async (label, folder) => {
+    const requests = stubWorkspace();
+    const view = inspectorHarness();
+    view.click(`新建${label}文件`);
+    view.change("文件名标识", "Q");
+    expect(view.button("新建文件")?.props.disabled).toBe(true);
+    view.change("文件名标识", "Auteur Notes");
+    view.change("标题", "作者笔记");
+    view.change("一句话触发说明", "讨论作者电影时查阅");
+    expect(view.field("Markdown 正文").props.value).toBe("# 作者笔记\n\n");
+    const path = `${folder}/auteur-notes.md`;
+    expect(view.snapshot().some((el) => el.type === "code" && el.text === path)).toBe(true);
+    view.submit("新建文件");
+    await vi.waitFor(() => expect(view.markdown()).toBe("# 作者笔记\n\n"));
+    expect(requests.find(({ method }) => method === "PUT")).toEqual({
+      url: "/api/cue/workspace", method: "PUT", body: { path, title: "作者笔记", subtitle: "讨论作者电影时查阅", content: "# 作者笔记\n\n" },
+    });
+  });
+
+  it("copies the import prompt, imports raw notes, then reloads MEMORY.md", async () => {
+    const requests = stubWorkspace();
+    const copy = vi.fn(async () => undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText: copy } });
+    const view = inspectorHarness();
+    view.click("导入外部记忆…");
+    view.click("复制提示词");
+    expect(copy).toHaveBeenCalledWith(expect.stringContaining("字幕"));
+    expect(copy).not.toHaveBeenCalledWith(expect.stringContaining("设备"));
+    await vi.waitFor(() => expect(view.button("导入记忆")?.props.disabled).toBe(true));
+    view.change("粘贴整理结果", "更喜欢原声字幕。");
+    await vi.waitFor(() => expect(view.button("导入记忆")?.props.disabled).toBe(false));
+    view.submit("导入记忆");
+    await vi.waitFor(() => expect(view.markdown()).toBe("# 导入的偏好"));
+    expect(requests).toEqual([
+      { url: "/api/cue/memories/consolidate", method: "POST", body: { mode: "import", rawText: "更喜欢原声字幕。" } },
+      { url: "/api/cue/workspace", method: "GET", body: undefined },
+    ]);
+  });
+
+  it.each([true, false])("confirms clear history only from the workspace footer (keep memories: %s)", async (keep) => {
+    const onRequestClearHistory = vi.fn(async () => undefined);
+    const view = inspectorHarness({ onRequestClearHistory });
+    view.click("清空聊天记录…");
+    expect(onRequestClearHistory).not.toHaveBeenCalled();
+    const checkbox = view.field("保留全部 .md 记忆与手艺档案");
+    expect(checkbox.props.checked).toBe(true);
+    if (!keep) (checkbox.props.onChange as (event: unknown) => void)({ target: { checked: false } });
+    view.click("确认清空");
+    await vi.waitFor(() => expect(view.button("确认清空")).toBeUndefined());
+    expect(onRequestClearHistory).toHaveBeenCalledExactlyOnceWith(keep);
+  });
+
+  it("keeps attention links and direct retry intact", async () => {
+    const fetchMock = vi.fn(async () => Response.json({ status: "retried" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const onAttentionItemRetried = vi.fn();
+    const attention = { detail: "详情", suggestedPrompt: "核查", createdAt: "2026-12-02T01:00:00.000Z" };
+    const view = inspectorHarness({ activeTab: "attention", onAttentionItemRetried, attentionItems: [
+      { ...attention, id: "drive", kind: "drive_frozen", title: "115 凭证过期", actionHref: "/settings?tab=drives" },
+      { ...attention, id: "retry", kind: "retriable_failed_run", title: "沙丘2", workflowRunId: "run_99" },
+      { ...attention, id: "foreign", kind: "foreign_work_detected", title: "异形", workflowRunId: "run_fw_1" },
+    ] });
+    expect(view.snapshot().filter((el) => el.type === "a").map((el) => el.props.href)).toEqual(["/settings?tab=drives", "/foreign-work/run_fw_1"]);
+    expect(view.button("待确认3")).toBeDefined();
+    expect(view.button("影伴档案")).toBeDefined();
+    view.click("重试");
+    await vi.waitFor(() => expect(onAttentionItemRetried).toHaveBeenCalledWith("retry"));
+    expect(fetchMock).toHaveBeenCalledWith("/api/activity/retry", expect.objectContaining({ method: "POST", body: '{"runId":"run_99"}' }));
+  });
+});
+
+describe("shared Markdown shell", () => {
+  it("renders static Markdown without HTML or external images", () => {
+    renderToStaticMarkup(createElement(CueMarkdown, null, "# 标题\n\n![tracker](https://example.test/p.png)"));
     expect(h.streamdownCalls).toHaveLength(1);
     const call = h.streamdownCalls[0]!;
-    expect(call.mode).toBe("static");
-    expect(call.skipHtml).toBe(true);
-    expect(call.children).toBe("# 标题\n\n![tracker](https://evil.example/p.png)");
-    expect(typeof call.components?.img).toBe("function");
-    expect(call.components!.img!({ src: "https://evil.example/p.png" })).toBeNull();
+    expect(call).toMatchObject({ mode: "static", skipHtml: true });
+    expect(call.components?.img?.({ src: "https://example.test/p.png" })).toBeNull();
   });
 
-  it("opens in clean reading mode by default without textarea, '关于这份档案', or font-mono", () => {
-    const html = renderToStaticMarkup(
-      createElement(BrainDocEditorModal, {
-        doc: sampleSoulDoc,
-        isDemo: false,
-        onClose: vi.fn(),
-        onSaved: vi.fn(),
-        onToast: vi.fn(),
-      }),
-    );
-
-    expect(html).not.toContain("<textarea");
-    expect(html).not.toContain("关于这份档案");
-    expect(html).not.toContain(sampleSoulDoc.aboutThisFile);
-    expect(html).toContain("编辑");
-    expect(html).toContain("关闭");
-    expect(h.streamdownCalls).toHaveLength(1);
-    expect(h.streamdownCalls[0]!.children).toBe(sampleSoulDoc.content);
-  });
-
-  it("transitions read -> edit -> preview -> cancel -> edit -> save while staying open in reading mode with updated content", async () => {
-    let currentDoc = { ...sampleSoulDoc };
-    let modalClosed = false;
-    const toasts: string[] = [];
-    const putBodies: unknown[] = [];
-
-    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      putBodies.push(JSON.parse(String(init?.body ?? "{}")));
-      const updatedDoc: CueBrainDocRecord = {
-        ...currentDoc,
-        content: "# 全新性格\n\n干脆利落，少说废话。",
-        updatedAt: "2026-12-02T05:00:00.000Z",
-        isCustomized: true,
-      };
-      return new Response(JSON.stringify({ ok: true, doc: updatedDoc }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    }) as typeof fetch;
-
-    h.hookMode = true;
-    const renderSnapshot = () => {
-      h.cursor = 0;
-      h.streamdownCalls = [];
-      return walkTree(
-        createElement(BrainDocEditorModal, {
-          doc: currentDoc,
-          isDemo: false,
-          onClose: () => {
-            modalClosed = true;
-          },
-          onSaved: (updated) => {
-            currentDoc = updated;
-          },
-          onToast: (msg) => toasts.push(msg),
-        }),
-      );
-    };
-
-    // 1. Default reading mode
-    let els = renderSnapshot();
-    expect(els.some((e) => e.type === "textarea")).toBe(false);
-    const editBtn = els.find((e) => e.type === "button" && e.text.includes("编辑"));
-    expect(editBtn).toBeDefined();
-
-    // 2. Click "编辑" -> non-monospace textarea + "编辑 / 预览" tabs appear
-    (editBtn!.props.onClick as () => void)();
-    els = renderSnapshot();
-    const textarea = els.find((e) => e.type === "textarea");
-    expect(textarea).toBeDefined();
-    expect(String(textarea!.props.className ?? "")).not.toContain("font-mono");
-    expect(els.some((e) => e.type === "button" && e.props.role === "tab" && e.text === "编辑")).toBe(true);
-    expect(els.some((e) => e.type === "button" && e.props.role === "tab" && e.text === "预览")).toBe(true);
-
-    // Type draft text & switch to "预览" tab -> MuseMarkdown renders the draft
-    (textarea!.props.onChange as (ev: { target: { value: string } }) => void)({
-      target: { value: "# 草稿预览\n\n临时修改内容" },
-    });
-    const previewTab = els.find((e) => e.type === "button" && e.props.role === "tab" && e.text === "预览");
-    (previewTab!.props.onClick as () => void)();
-    els = renderSnapshot();
-    expect(h.streamdownCalls).toHaveLength(1);
-    expect(h.streamdownCalls[0]!.children).toBe("# 草稿预览\n\n临时修改内容");
-
-    // 3. Click "取消" -> discards draft and returns to reading mode showing original doc.content
-    const cancelBtn = els.find((e) => e.type === "button" && e.text === "取消");
-    expect(cancelBtn).toBeDefined();
-    (cancelBtn!.props.onClick as () => void)();
-    els = renderSnapshot();
-    expect(els.some((e) => e.type === "textarea")).toBe(false);
-    expect(h.streamdownCalls[0]!.children).toBe(sampleSoulDoc.content);
-
-    // 4. Re-enter edit, modify draft, click "保存更改" -> calls PUT /api/muse/brain, stays open in reading mode with new content!
-    const editAgainBtn = els.find((e) => e.type === "button" && e.text.includes("编辑"));
-    (editAgainBtn!.props.onClick as () => void)();
-    els = renderSnapshot();
-    const textarea2 = els.find((e) => e.type === "textarea")!;
-    (textarea2.props.onChange as (ev: { target: { value: string } }) => void)({
-      target: { value: "# 全新性格\n\n干脆利落，少说废话。" },
-    });
-    els = renderSnapshot();
-    const saveBtn = els.find((e) => e.type === "button" && e.text.includes("保存更改"));
-    expect(saveBtn).toBeDefined();
-    (saveBtn!.props.onClick as () => void)();
-    await new Promise((r) => setTimeout(r, 15));
-
-    expect(putBodies).toEqual([
-      { docId: "soul", content: "# 全新性格\n\n干脆利落，少说废话。" },
-    ]);
-    expect(modalClosed).toBe(false);
-
-    els = renderSnapshot();
-    expect(els.some((e) => e.type === "textarea")).toBe(false);
-    expect(h.streamdownCalls).toHaveLength(1);
-    expect(h.streamdownCalls[0]!.children).toBe("# 全新性格\n\n干脆利落，少说废话。");
-    expect(toasts).toContain("已保存「影伴性格」");
-  });
-
-  it("keeps BrainDocEditorModal mounted inside CueCompanionInspector after onSaved updates the doc", async () => {
-    let docs = [sampleSoulDoc];
-    globalThis.fetch = vi.fn(async () =>
-      new Response(
-        JSON.stringify({
-          ok: true,
-          doc: { ...sampleSoulDoc, content: "# 保存后仍在阅读态" },
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      ),
-    ) as typeof fetch;
-
-    h.hookMode = true;
-    const renderInspector = () => {
-      h.cursor = 0;
-      h.streamdownCalls = [];
-      return walkTree(
-        createElement(CueCompanionInspector, {
-          open: true,
-          onOpenChange: vi.fn(),
-          activeTab: "brain",
-          onTabChange: vi.fn(),
-          livePresence: { tone: "ok", label: "在线" },
-          modelLabel: "Gemini",
-          activeQueueCount: 0,
-          recaps: [],
-          attentionItems: [],
-          memories: [],
-          brainDocs: docs,
-          isDemo: false,
-          busy: false,
-          onMemoriesChange: vi.fn(),
-          onBrainDocsChange: (next) => {
-            docs = next;
-          },
-          onSubmitPrompt: vi.fn(),
-          onOpenMedia: vi.fn(),
-          onToast: vi.fn(),
-        }),
-      );
-    };
-
-    // Click "影伴性格" card to open modal
-    let els = renderInspector();
-    const soulCard = els.find((e) => e.type === "button" && e.text.includes("影伴性格"));
-    expect(soulCard).toBeDefined();
-    (soulCard!.props.onClick as () => void)();
-
-    // Modal is open in reading mode
-    els = renderInspector();
-    expect(els.some((e) => e.props["data-slot"] === "dialog")).toBe(true);
-    const editBtn = els.find((e) => e.type === "button" && e.text.includes("编辑"));
-    (editBtn!.props.onClick as () => void)();
-
-    // Click "保存更改" -> modal MUST stay mounted (`data-slot="dialog"` still present) and show new content!
-    els = renderInspector();
-    const saveBtn = els.find((e) => e.type === "button" && e.text.includes("保存更改"));
-    (saveBtn!.props.onClick as () => void)();
-    await new Promise((r) => setTimeout(r, 15));
-
-    els = renderInspector();
-    expect(els.some((e) => e.props["data-slot"] === "dialog")).toBe(true);
-    expect(els.some((e) => e.type === "textarea")).toBe(false);
-    expect(h.streamdownCalls[0]?.children).toBe("# 保存后仍在阅读态");
-  });
-
-  it("renders Umbrella Skills under 系统档案, disables SkillEditorModal editing when locked, omits 驱动模型 & green callout, and wires Ops attention actions (§2.3, §2.6, UI-1/3)", async () => {
-    const sampleSkills: CueSkillRecord[] = [
-      {
-        slug: "taste-curation",
-        title: "选片与策展手艺",
-        subtitle: "推荐分寸、零剧透铁律与主题片单策展心法",
-        content: "# 选片与策展手艺\n- 严守零剧透红线",
-        locked: false,
-        updatedAt: null,
-      },
-      {
-        slug: "source-and-subtitles",
-        title: "选源与字幕手艺",
-        subtitle: "画质权衡、字幕组甄别与片源核查经验",
-        content: "# 选源与字幕手艺\n- 证据先行",
-        locked: true,
-        updatedAt: "2026-12-02T01:00:00.000Z",
-      },
-    ];
-
-    const brainHtml = renderToStaticMarkup(
-      createElement(CueCompanionInspector, {
-        open: true,
-        onOpenChange: vi.fn(),
-        activeTab: "brain",
-        onTabChange: vi.fn(),
-        livePresence: { tone: "ok", label: "在线" },
-        modelLabel: "Gemini-Pro",
-        activeQueueCount: 0,
-        recaps: [],
-        attentionItems: [],
-        memories: [],
-        brainDocs: [sampleSoulDoc],
-        skills: sampleSkills,
-        isDemo: false,
-        busy: false,
-        onMemoriesChange: vi.fn(),
-        onBrainDocsChange: vi.fn(),
-        onSkillsChange: vi.fn(),
-        onSubmitPrompt: vi.fn(),
-        onOpenMedia: vi.fn(),
-        onToast: vi.fn(),
-      }),
-    );
-
-    expect(brainHtml).toContain("手艺书");
-    expect(brainHtml).toContain("选片与策展手艺");
-    expect(brainHtml).toContain("选源与字幕手艺");
-    // UI-3: model footer removed from Cue inspector
-    expect(brainHtml).not.toContain("驱动模型：");
-
-    // Locked SkillEditorModal disables "编辑" and "恢复默认" buttons
-    h.hookMode = true;
-    const lockedModalEls = walkTree(
-      createElement(SkillEditorModal, {
-        skill: sampleSkills[1]!,
-        isDemo: false,
-        onClose: vi.fn(),
-        onSaved: vi.fn(),
-        onToast: vi.fn(),
-      }),
-    );
-    const editSkillBtn = lockedModalEls.find((e) => e.type === "button" && e.text.includes("编辑"));
-    const resetSkillBtn = lockedModalEls.find((e) => e.type === "button" && e.text.includes("恢复默认"));
-    const lockToggleBtn = lockedModalEls.find((e) => e.type === "button" && e.text.includes("已锁定"));
-    expect(editSkillBtn?.props.disabled).toBe(true);
-    expect(resetSkillBtn?.props.disabled).toBe(true);
-    expect(lockToggleBtn?.props["aria-pressed"]).toBe(true);
-
-    // Ops attention tab: drive_frozen link, retriable_failed_run 1-click retry POST, foreign_work_detected link
-    const retryBodies: unknown[] = [];
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input) === "/api/activity/retry") {
-        retryBodies.push(JSON.parse(String(init?.body ?? "{}")));
-        return new Response(JSON.stringify({ status: "retried" }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      return new Response("{}", { status: 200 });
-    }) as typeof fetch;
-
-    h.hookMode = true;
-    const renderAttention = () => {
-      h.cursor = 0;
-      return walkTree(
-        createElement(CueCompanionInspector, {
-          open: true,
-          onOpenChange: vi.fn(),
-          activeTab: "attention",
-          onTabChange: vi.fn(),
-          livePresence: { tone: "warn", label: "有异常待处理" },
-          activeQueueCount: 0,
-          recaps: [],
-          attentionItems: [
-            {
-              id: "drive_1",
-              kind: "drive_frozen",
-              title: "115 主力盘 凭证已失效",
-              detail: "会话已过期",
-              actionHref: "/settings?tab=drives",
-              actionLabel: "去重新绑定",
-              suggestedPrompt: "检查掉线",
-              createdAt: "2026-12-02T01:00:00.000Z",
-            },
-            {
-              id: "n_retry",
-              kind: "retriable_failed_run",
-              title: "沙丘2",
-              detail: "转存超时",
-              workflowRunId: "run_99",
-              actionLabel: "重试",
-              suggestedPrompt: "换源",
-              createdAt: "2026-12-02T01:00:00.000Z",
-            },
-            {
-              id: "n_fw",
-              kind: "foreign_work_detected",
-              title: "异形",
-              detail: "误入其他作品",
-              workflowRunId: "run_fw_1",
-              actionHref: "/foreign-work/run_fw_1",
-              actionLabel: "去核查处理",
-              suggestedPrompt: "核查",
-              createdAt: "2026-12-02T01:00:00.000Z",
-            },
-          ],
-          memories: [],
-          brainDocs: [],
-          skills: sampleSkills,
-          isDemo: false,
-          busy: false,
-          onMemoriesChange: vi.fn(),
-          onBrainDocsChange: vi.fn(),
-          onSubmitPrompt: vi.fn(),
-          onOpenMedia: vi.fn(),
-          onToast: vi.fn(),
-        }),
-      );
-    };
-
-    const attEls = renderAttention();
-    expect(attEls.some((e) => e.type === "a" && e.props.href === "/settings?tab=drives")).toBe(true);
-    expect(attEls.some((e) => e.type === "a" && e.props.href === "/foreign-work/run_fw_1")).toBe(true);
-    const retryBtn = attEls.find((e) => e.type === "button" && e.text.includes("重试"));
-    expect(retryBtn).toBeDefined();
-    (retryBtn!.props.onClick as () => void)();
-    await new Promise((r) => setTimeout(r, 15));
-    expect(retryBodies).toEqual([{ runId: "run_99" }]);
+  it("keeps the Feed's BrainDocEditorModal initial edit mode, legacy API, and saved-doc callback", async () => {
+    let doc: CueBrainDocRecord = { ...sampleSoulDoc, id: "proactive", filename: "PROACTIVE.md", title: "推送偏好" };
+    const fetchMock = vi.fn(async () => Response.json({ ok: true, doc: { ...doc, content: "# 新推送设置" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const view = renderHarness(() => createElement(BrainDocEditorModal, {
+      doc, isDemo: false, onClose: noop, onSaved: (updated) => { doc = updated; }, onToast, initialMode: "edit",
+    }));
+    expect(view.field("Markdown 正文").props.value).toBe(doc.content);
+    view.change("Markdown 正文", "# 新推送设置");
+    view.submit("保存更改");
+    await vi.waitFor(() => expect(view.markdown()).toBe("# 新推送设置"));
+    expect(fetchMock).toHaveBeenCalledWith("/api/cue/brain", expect.objectContaining({ method: "PUT", body: JSON.stringify({ docId: "proactive", content: "# 新推送设置" }) }));
   });
 });
