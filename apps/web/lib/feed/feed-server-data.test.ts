@@ -546,6 +546,82 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
     expect(days.find((d) => d.isToday)?.landed[0]?.driveLabels).toEqual(["光鸭"]);
   });
 
+  it("prefers reported destination brands over run primary storage and keeps partial series_initialized destinations without fileCount", () => {
+    const nowMs = Date.parse("2026-12-03T10:00:00Z");
+    const days = buildFeedTimelineDays({
+      trackedStates: [],
+      notifications: [
+        {
+          id: "n_cross_dest",
+          workflowRunId: "run_cross_dest",
+          kind: "episodes_restored",
+          title: "怪奇物语 第 5 季",
+          body: "跨盘入库",
+          createdAt: "2026-12-03T05:00:00Z",
+          connectedStorageId: "sto_115",
+          report: {
+            titleName: "怪奇物语",
+            seasonLabel: "第 5 季",
+            status: "complete",
+            lines: [],
+            driveLabels: ["夸克网盘"],
+            newlyObtained: ["E08"],
+            realMissing: [],
+          },
+        },
+        {
+          id: "n_partial_series_init",
+          workflowRunId: "run_partial_series_init",
+          kind: "series_initialized",
+          title: "瑞克和莫蒂",
+          body: "部分入库",
+          createdAt: "2026-12-03T04:00:00Z",
+          connectedStorageId: "sto_123",
+          report: {
+            titleName: "瑞克和莫蒂",
+            seasonLabel: null,
+            status: "partial",
+            lines: ["第 1 季已完整获取"],
+            driveLabels: ["天翼云盘"],
+            newlyObtained: [],
+            realMissing: ["S02E03"],
+          },
+        },
+        {
+          id: "n_second_series_drive",
+          workflowRunId: "run_second_series_drive",
+          kind: "series_initialized",
+          title: "瑞克和莫蒂",
+          body: "补齐入库",
+          createdAt: "2026-12-03T06:00:00Z",
+          connectedStorageId: "sto_uc",
+          report: {
+            titleName: "瑞克和莫蒂",
+            seasonLabel: null,
+            status: "complete",
+            lines: ["全 2 季已完整获取"],
+            fileCount: 20,
+            newlyObtained: [],
+            realMissing: [],
+          },
+        },
+      ],
+      driveBrandById: new Map([
+        ["sto_115", "115"],
+        ["sto_123", "123"],
+        ["sto_uc", "UC"],
+      ]),
+      nowMs,
+    });
+
+    const today = days.find((d) => d.isToday)!;
+    const stranger = today.landed.find((it) => it.title === "怪奇物语")!;
+    expect(stranger.driveLabels).toEqual(["夸克"]);
+
+    const rick = today.landed.find((it) => it.title === "瑞克和莫蒂")!;
+    expect(rick.driveLabels).toEqual(["UC", "天翼"]);
+  });
+
   it("never truncates >3 episode ranges in addedRanges or missingRanges", () => {
     const nowMs = Date.parse("2026-12-03T10:00:00Z");
     const notifications: NotificationEvent[] = [
