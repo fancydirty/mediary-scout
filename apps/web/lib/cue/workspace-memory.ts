@@ -202,6 +202,34 @@ export function stripAcquisitionLinesFromRules(rulesText: string): string {
   return out.trimEnd();
 }
 
+export function dedupeRulesSection(md: string): string {
+  const current = readRulesSection(md);
+  if (!current) return md;
+  const rawLines = current.split("\n").slice(1);
+  const items: string[] = [];
+  for (const line of rawLines) {
+    if (/^#{1,6}\s*选源、字幕与免打扰规则\s*$/.test(line.trim())) continue;
+    if (/^\s{2,}\S/.test(line) && items.length > 0) {
+      items[items.length - 1] = `${items[items.length - 1]}\n${line}`;
+      continue;
+    }
+    if (!line.trim()) continue;
+    items.push(line);
+  }
+  const seenBullets = new Set<string>();
+  const kept: string[] = [];
+  for (const item of items) {
+    const trimmed = item.trim();
+    if (/^[-*•·]\s+/.test(trimmed)) {
+      const key = trimmed.replace(/^[-*•·]\s+/, "").trim().toLowerCase();
+      if (seenBullets.has(key)) continue;
+      seenBullets.add(key);
+    }
+    kept.push(item);
+  }
+  return replaceRulesSection(md, `## ${RULES}\n${kept.join("\n")}`);
+}
+
 export function mergeProactiveIntoRulesSection(currentMd: string, nextProactiveRaw: string): string {
   const acqLines = extractAcquisitionLinesFromRules(currentMd);
   const defaultAcqLines = extractAcquisitionLinesFromRules(DEFAULT_MEMORY);
@@ -209,13 +237,14 @@ export function mergeProactiveIntoRulesSection(currentMd: string, nextProactiveR
   const cleanedIncoming = stripAcquisitionLinesFromRules(
     nextProactiveRaw
       .trim()
-      .replace(/^##\s*选源、字幕与免打扰规则\s*\n?/m, "")
+      .replace(/^#{1,6}\s*选源、字幕与免打扰规则\s*$/gm, "")
+      .replace(/\n{3,}/g, "\n\n")
       .trim(),
   );
   const notifyPart = cleanedIncoming
     ? demoteEmbeddedHeadings(cleanedIncoming)
     : "- 免打扰与安静时段：未启用安静时段；毫无变化的例行巡检不打扰";
-  return replaceRulesSection(currentMd, `## ${RULES}\n${[...preservedAcq, notifyPart].join("\n")}`);
+  return dedupeRulesSection(replaceRulesSection(currentMd, `## ${RULES}\n${[...preservedAcq, notifyPart].join("\n")}`));
 }
 
 export interface AcquisitionChange {

@@ -19,6 +19,7 @@ import {
   MAX_SOUL_CHARS,
   MAX_TOPIC_FILES,
   MAX_TOPIC_MEMORY_CHARS,
+  dedupeRulesSection,
   demoteEmbeddedHeadings,
   mergeProactiveIntoRulesSection,
   preserveRulesOnMemoryReset,
@@ -554,9 +555,11 @@ async function state(repo: WorkspaceRepo, id: string) {
       }
 
       const reconciled = sanitizeProfileMarkdown(
-        reconcileTopicIndex(
-          nextRootText,
-          meta.filter((f) => f.kind === "memory"),
+        dedupeRulesSection(
+          reconcileTopicIndex(
+            nextRootText,
+            meta.filter((f) => f.kind === "memory"),
+          ),
         ),
       );
       const updatedRoot: Meta = {

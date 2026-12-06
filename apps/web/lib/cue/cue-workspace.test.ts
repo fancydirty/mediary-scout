@@ -568,4 +568,35 @@ describe("Markdown workspace (True Index MEMORY.md -> memories/*.md)", () => {
     expect(await repo.getAccountSetting(id, "quality_preference")).toBe("medium");
     expect(await repo.getAccountSetting(id, "selection_preference")).toBe("优先成熟字幕组");
   });
+
+  it("strips demoted duplicate rule headings and repeated language bullets when importing legacy proactive docs", async () => {
+    const repo = setup();
+    const updatedAt = "2026-12-02T00:00:00.000Z";
+    await repo.setAccountSetting(
+      id,
+      "muse:brain:proactive",
+      JSON.stringify({
+        content: [
+          "#### 选源、字幕与免打扰规则",
+          "",
+          "###### 选源、字幕与免打扰规则",
+          "- 免打扰与安静时段：未启用安静时段；毫无变化的例行巡检不打扰",
+          "- 观影偏好原声，需搭配中文字幕",
+          "- 观影偏好原声，需搭配中文字幕",
+        ].join("\n"),
+        updatedAt,
+      }),
+    );
+    await repo.upsertUserMemory({
+      id: "language:sub",
+      key: "language:sub",
+      content: "观影偏好原声，需搭配中文字幕",
+      updatedAt,
+      accountId: id,
+    });
+    const mem = await viewCueFile(repo, id, "MEMORY.md");
+    if (!mem.ok) throw new Error(mem.reason);
+    expect((mem.content.match(/选源、字幕与免打扰规则/g) ?? []).length).toBe(1);
+    expect((mem.content.match(/观影偏好原声，需搭配中文字幕/g) ?? []).length).toBe(1);
+  });
 });
