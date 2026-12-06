@@ -1022,9 +1022,10 @@ export async function ingestAssrtSubtitlePackage(input: {
 
   const directEntries = input.files.filter((file) => {
     const clean = sanitizeSubtitleFileName(file.filename);
-    return clean !== null && getSubtitleFormatSpec(clean) !== null;
+    return clean !== null && getSubtitleFormatSpec(clean) !== null &&
+      (file.inlineText !== undefined || (effectiveSource !== "connector" && !!file.url));
   });
-  const zipEntries = input.files.filter((file) => isZipFilename(file.filename));
+  const zipEntries = input.files.filter((file) => effectiveSource !== "connector" && file.inlineText === undefined && isZipFilename(file.filename));
 
   if (directEntries.length > 0) {
     // Filter BEFORE downloading when TV/anime episode matching already excludes irrelevant files
@@ -1105,43 +1106,28 @@ export async function ingestAssrtSubtitlePackage(input: {
 
       let data: Buffer;
       try {
-        // Reuse refreshed URLs immediately for queued files once a refresh has been triggered.
-        const initialRefreshedUrl = refreshPromise ? (await refreshPromise).get(file.filename) : undefined;
-        const attemptUrl = initialRefreshedUrl || file.url;
-        try {
-          data = await fetcher(attemptUrl, {
-            maxBytes: perFileCap,
-            timeoutMs: SUBTITLE_DOWNLOAD_TIMEOUT_MS,
-          });
-        } catch (firstErr) {
-          if (!initialRefreshedUrl && input.refreshFiles && isLikelyExpiredDownloadError(firstErr)) {
-            const refreshed = await refreshUrlMap();
-            const freshUrl = refreshed.get(file.filename);
-            if (freshUrl && freshUrl !== attemptUrl) {
-              try {
-                data = await fetcher(freshUrl, {
-                  maxBytes: perFileCap,
-                  timeoutMs: SUBTITLE_DOWNLOAD_TIMEOUT_MS,
-                });
-              } catch (retryErr) {
-                return {
-                  kind: "download_error" as const,
-                  error: retryErr instanceof Error ? retryErr.message : String(retryErr),
-                };
-              }
-            } else {
-              return {
-                kind: "download_error" as const,
-                error: firstErr instanceof Error ? firstErr.message : String(firstErr),
-              };
-            }
-          } else {
-            return {
-              kind: "download_error" as const,
-              error: firstErr instanceof Error ? firstErr.message : String(firstErr),
-            };
+        input.signal?.throwIfAborted();
+        if (file.inlineText !== undefined) {
+          if (Buffer.byteLength(file.inlineText) > perFileCap) {
+            return { kind: "budget" as const, error: "字幕文件超过体积限制" };
+          }
+          data = Buffer.from(file.inlineText, "utf8");
+        } else {
+          // Reuse refreshed URLs for queued files once a refresh has been triggered.
+          const initialRefreshedUrl = refreshPromise ? (await refreshPromise).get(file.filename) : undefined;
+          const attemptUrl = initialRefreshedUrl || file.url;
+          const options = { maxBytes: perFileCap, timeoutMs: SUBTITLE_DOWNLOAD_TIMEOUT_MS };
+          try {
+            data = await fetcher(attemptUrl, options);
+          } catch (firstErr) {
+            if (initialRefreshedUrl || !input.refreshFiles || !isLikelyExpiredDownloadError(firstErr)) throw firstErr;
+            const freshUrl = (await refreshUrlMap()).get(file.filename);
+            if (!freshUrl || freshUrl === attemptUrl) throw firstErr;
+            data = await fetcher(freshUrl, options);
           }
         }
+      } catch (error) {
+        return { kind: "download_error" as const, error: error instanceof Error ? error.message : String(error) };
       } finally {
         reservedBytes -= perFileCap;
       }

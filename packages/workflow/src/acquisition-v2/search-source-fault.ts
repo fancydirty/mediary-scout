@@ -56,12 +56,13 @@ export function classifySearchSourceFault(
   const sources = stringArray(refused.data?.["unhealthySources"]);
   const status = typeof refused.data?.["status"] === "string" ? refused.data["status"] : "unknown";
   const named = sources.length > 0 ? sources.join("、") : "搜索源";
-  // protocol_error 与单纯连不上要给不同建议:前者是「地址指向的东西不是 PanSou」,
-  // 用户要去改配置;后者是「源挂了/网络不通」,等恢复或换源。
+  // 协议不匹配时应检查配置；网络不可用时应等恢复或换源。
   const isProtocol = status.includes("protocol_error") && !status.includes("unreachable");
-  const reason = isProtocol
-    ? `${named} 返回的不是 PanSou 接口格式（地址可能指向了别的服务），本轮没能取回任何候选。请检查搜索源地址后重试。`
-    : `${named} 本轮连不上，没能取回任何候选。已按「搜索源不可用」收尾，资源留待源恢复后自动重试。`;
+  const reason = status === "unhealthy" && sources.length === 0
+    ? "本轮没有配置搜索源，未执行搜索。请在设置中配置搜索源后重试。"
+    : isProtocol
+      ? `${named} 的响应不符合预期的接口格式（地址可能指向了别的服务），本轮没能取回任何候选。请检查搜索源地址后重试。`
+      : `${named} 本轮连不上，没能取回任何候选。已按「搜索源不可用」收尾，资源留待源恢复后自动重试。`;
   return { reason, sources, status };
 }
 

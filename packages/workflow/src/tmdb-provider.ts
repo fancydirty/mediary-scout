@@ -8,6 +8,7 @@ import type {
   TmdbTitleEnrichment,
   TrackedSeason,
 } from "./domain.js";
+import type { MetadataProvider } from "./ports.js";
 import { classifyMediaType } from "./media-classification.js";
 import type { MediaSearchCandidate, MediaSearchProvider } from "./search-view.js";
 
@@ -259,7 +260,7 @@ interface TmdbMovieDetails {
   origin_country: string[];
 }
 
-export class TmdbMetadataProvider {
+export class TmdbMetadataProvider implements MetadataProvider {
   private readonly accesses: TmdbAccess[];
   private readonly language: string;
   private readonly fetchJson: TmdbFetchJson;
@@ -307,6 +308,12 @@ export class TmdbMetadataProvider {
 
   async getMovieDetails(tmdbId: number): Promise<TmdbMovieDetails> {
     return parseMovieDetails(await this.get(`movie/${tmdbId}`, { language: this.language }));
+  }
+
+  async getExternalIds(mediaType: "movie" | "tv", tmdbId: number): Promise<{ imdbId: string | null }> {
+    const raw = await this.get(`${mediaType}/${tmdbId}/external_ids`, {});
+    const imdbId = isRecord(raw) ? raw["imdb_id"] : null;
+    return { imdbId: typeof imdbId === "string" && /^tt[0-9]{7,12}$/.test(imdbId) ? imdbId : null };
   }
 
   async getMovieEnrichment(tmdbId: number): Promise<TmdbTitleEnrichment> {

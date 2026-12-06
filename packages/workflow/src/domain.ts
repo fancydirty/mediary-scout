@@ -592,7 +592,7 @@ export interface PlaybackProgress {
   lastPlayedAt: string;
 }
 
-export type LocalSubtitleSource = "assrt" | "subdl" | "xunlei" | "upload";
+export type LocalSubtitleSource = "assrt" | "subdl" | "xunlei" | "upload" | "connector";
 export type LocalSubtitleExt = "srt" | "ass" | "ssa" | "vtt" | "sup";
 export type LocalSubtitleCodec = "subrip" | "ass" | "ssa" | "vtt" | "pgssub";
 

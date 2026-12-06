@@ -91,7 +91,7 @@ function isSnapshotEvidenceUsable(snapshot: ResourceSnapshotV2): boolean {
  *
  * 同一条教义见 transfer-block.ts：把系统故障报成「暂未找到资源」是拿资源
  * 给系统问题背锅（别甩锅）。unreachable 与 protocol_error 分开措辞，因为用户的
- * 处置动作不同（源挂了/网络不通 vs 地址填错了、那头根本不是 PanSou）。
+ * 处置动作不同（源挂了/网络不通 vs 地址指向了错误的服务）。
  */
 function sourceHealthWarning(health: MergedSourceHealth | undefined): string | undefined {
   if (!health || health.status === "healthy") return undefined;
@@ -103,7 +103,7 @@ function sourceHealthWarning(health: MergedSourceHealth | undefined): string | u
     case "degraded":
       return `搜索源「${sources}」本次未响应,只有部分源答复:本次结果是不完整证据。已返回的候选照常可用,可以正常筛选转存;但不要因为没搜到就下「没有资源」的结论,更不要据此 reportNoCoverage——缺的那部分源可能正好有。`;
     case "protocol_error":
-      return `搜索源「${sources}」返回了无法解析的响应:配置的地址可能指向的根本不是 PanSou(填错地址/被网关或登录页拦截)。本次等于没搜,「没有资源」这个结论不被这份证据支持,不要 reportNoCoverage;请如实说明是搜索源配置有问题。`;
+      return `搜索源「${sources}」返回了无法解析的响应：地址可能指向了错误的服务，或被网关或登录页拦截。本次等于没搜，不能据此判定「没有资源」，不要 reportNoCoverage；请如实说明是搜索源配置有问题。`;
     case "unreachable":
       return `搜索源「${sources}」本次连不上,一个候选都没能取回。这是搜索源故障,不是这部片子没有资源:「没有资源」这个结论不被这份证据支持,不要 reportNoCoverage;请如实说明是搜索源不可用。`;
   }
@@ -2495,14 +2495,20 @@ export class TaskSandbox {
     if (!this.subtitleProvider) {
       throw new Error("SANDBOX_NO_SUBTITLE_PROVIDER: subtitle flow was not primed");
     }
-    if (!this.subtitleSnapshot || !this.subtitleSnapshot.some((c) => c.id === input.candidateId)) {
+    const matchedCandidate = this.subtitleSnapshot?.find((c) => c.id === input.candidateId);
+    if (!matchedCandidate) {
       throw new Error(
         `SANDBOX_SUBTITLE_NOT_IN_SNAPSHOT: candidate ${input.candidateId} was not in the pre-warmed subtitle snapshot`,
       );
     }
+    const provider = this.subtitleProvider;
+    const source = matchedCandidate.source ?? provider.resolveCandidateSource?.(input.candidateId) ?? "assrt";
+    const loadFiles = () => provider.detailByCandidate
+      ? provider.detailByCandidate(matchedCandidate)
+      : provider.detail(input.candidateId);
     let files: AssrtSubtitleFile[];
     try {
-      files = await this.subtitleProvider.detail(input.candidateId);
+      files = await loadFiles();
     } catch {
       return {
         status: "failed",
@@ -2526,17 +2532,14 @@ export class TaskSandbox {
       };
     }
     try {
-      const provider = this.subtitleProvider;
-      const matchedCandidate = this.subtitleSnapshot.find((c) => c.id === input.candidateId);
-      const source =
-        matchedCandidate?.source ?? provider.resolveCandidateSource?.(input.candidateId) ?? "assrt";
-      const sourceRef = matchedCandidate?.externalId
+      // A connector externalId is a short-lived credential, not a persistent source ID.
+      const sourceRef = source !== "connector" && matchedCandidate.externalId
         ? `${source}:${matchedCandidate.externalId}`
         : `${source}:${input.candidateId}`;
       const res = await this.localSubtitlePort.landAssrtFiles({
         candidateId: input.candidateId,
         files,
-        refreshFiles: () => provider.detail(input.candidateId),
+        ...(files.some((file) => file.inlineText === undefined) ? { refreshFiles: loadFiles } : {}),
         source,
         sourceRef,
       });

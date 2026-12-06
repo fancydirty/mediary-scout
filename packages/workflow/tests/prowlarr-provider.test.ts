@@ -30,7 +30,7 @@ describe("ProwlarrResourceProvider", () => {
           indexer: "1337x",
           seeders: 42,
           size: 1024,
-          downloadUrl: "https://1337x.example/torrent/1",
+          downloadUrl: "https://1337x.example/torrent/1?passkey=SECRET_TRACKER_TOKEN",
         },
       ],
       calls,
@@ -45,6 +45,9 @@ describe("ProwlarrResourceProvider", () => {
     expect(c.source).toBe("1337x");
     expect(c.providerPayload.url).toBe("magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01");
     expect(c.providerPayload.infoHash).toBe("abcdef0123456789abcdef0123456789abcdef01");
+    expect(c.providerPayload).not.toHaveProperty("downloadUrl");
+    expect(JSON.stringify(snap)).not.toContain("SECRET_TRACKER_TOKEN");
+    expect(snap.sourceHealth).toEqual({ status: "healthy", unhealthySources: [] });
   });
 
   it("uses a magnet downloadUrl when infoHash is absent and back-fills the hash", async () => {
@@ -57,7 +60,7 @@ describe("ProwlarrResourceProvider", () => {
       },
     ]).search({ keyword: "Show" });
     const c = snap.candidates[0]!;
-    expect(c.providerPayload.url).toContain("magnet:?xt=urn:btih:DEADBEEF");
+    expect(c.providerPayload.url).toBe("magnet:?xt=urn:btih:deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
     expect(c.providerPayload.infoHash).toBe("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
   });
 
@@ -68,14 +71,16 @@ describe("ProwlarrResourceProvider", () => {
     expect(snap.candidates).toHaveLength(0);
   });
 
-  it("skips usenet releases", async () => {
+  it("marks a valid usenet-only or empty response as healthy", async () => {
     const snap = await provider([
       { title: "Usenet", protocol: "usenet", infoHash: "AA", indexer: "NZB" },
     ]).search({ keyword: "x" });
     expect(snap.candidates).toHaveLength(0);
+    expect(snap.sourceHealth).toEqual({ status: "healthy", unhealthySources: [] });
+    expect((await provider([]).search({ keyword: "x" })).sourceHealth).toEqual({ status: "healthy", unhealthySources: [] });
   });
 
-  it("returns an empty snapshot when the request fails", async () => {
+  it("returns an unreachable snapshot when the request fails", async () => {
     const failing = new ProwlarrResourceProvider({
       baseURL: "https://prowlarr.example",
       apiKey: "K",
@@ -87,10 +92,11 @@ describe("ProwlarrResourceProvider", () => {
     const snap = await failing.search({ keyword: "x" });
     expect(snap.candidates).toHaveLength(0);
     expect(snap.provider).toBe("prowlarr");
+    expect(snap.sourceHealth).toMatchObject({ status: "unreachable", unhealthySources: ["Prowlarr"] });
   });
 });
 
-describe("ProwlarrResourceProvider default transport timeout", () => {
+describe("ProwlarrResourceProvider default transport", () => {
   let server: Server | undefined;
 
   afterEach(async () => {
@@ -102,7 +108,23 @@ describe("ProwlarrResourceProvider default transport timeout", () => {
     server = undefined;
   });
 
-  it("returns an empty snapshot instead of hanging when Prowlarr never responds", async () => {
+  it.each([
+    { status: 500, body: "[]", expected: "unreachable", errorCode: "PROWLARR_HTTP_ERROR" },
+    { status: 401, body: "[]", expected: "unreachable", errorCode: "PROWLARR_AUTH_FAILED" },
+    { status: 403, body: "[]", expected: "unreachable", errorCode: "PROWLARR_AUTH_FAILED" },
+    { status: 200, body: "<html>", expected: "protocol_error", errorCode: "PROWLARR_BAD_RESPONSE" },
+    { status: 200, body: "{}", expected: "protocol_error", errorCode: "PROWLARR_BAD_RESPONSE" },
+  ])("reports HTTP $status body $body as $expected", async ({ status, body, expected, errorCode }) => {
+    server = createServer((_request, response) => { response.writeHead(status); response.end(body); });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const provider = new ProwlarrResourceProvider({ baseURL: `http://127.0.0.1:${port}`, apiKey: "K" });
+    const snapshot = await provider.search({ keyword: "x" });
+    expect(snapshot.candidates).toEqual([]);
+    expect(snapshot.sourceHealth).toMatchObject({ status: expected, unhealthySources: ["Prowlarr"], errorCode });
+  });
+
+  it("returns an empty unhealthy snapshot instead of hanging when Prowlarr never responds", async () => {
     server = createServer(() => {
       // Accept the connection but intentionally never send headers or a body.
     });
@@ -118,6 +140,7 @@ describe("ProwlarrResourceProvider default transport timeout", () => {
     const snapshot = await provider.search({ keyword: "timeout" });
 
     expect(snapshot.candidates).toEqual([]);
+    expect(snapshot.sourceHealth).toMatchObject({ status: "unreachable", unhealthySources: ["Prowlarr"] });
     expect(Date.now() - startedAt).toBeLessThan(2_000);
   }, 3_000);
 });

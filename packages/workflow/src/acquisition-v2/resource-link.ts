@@ -1,3 +1,4 @@
+import type { ShareBrand } from "../connector-protocol.js";
 import type { ResourceType } from "../domain.js";
 import { parseGuangYaShareUrl } from "../guangya-client.js";
 import { parsePan123ShareUrl } from "../pan123-storage-executor.js";
@@ -84,7 +85,12 @@ export function candidateDriveLabel(type: ResourceType | string | undefined): st
  * fragment never makes the same share look like another.
  */
 export function resourceLinkKey(url: string): string | null {
-  const known = deadLinkKey(url);
+  if (/^magnet:/i.test(url.trim())) {
+    const magnet = canonicalizeInfoHash(url);
+    return magnet ? `magnet:${magnet.infoHash}` : deadLinkKey(url)?.key ?? null;
+  }
+  // A tracking parameter on a share must not be mistaken for its BTIH.
+  const known = deadLinkKey(url.split(/[?#]/, 1)[0] ?? "");
   if (known) return known.key;
   const quark = parseQuarkShareUrl(url);
   if (quark) return `quark:${quark.pwdId}`;
@@ -95,4 +101,98 @@ export function resourceLinkKey(url: string): string | null {
   const tianyi = parseTianyiShareUrl(url);
   if (tianyi) return `tianyi:${tianyi.shareCode}`;
   return null;
+}
+
+const shareHosts: Record<ShareBrand, RegExp> = {
+  "115": /^(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)$/,
+  quark: /^pan\.quark\.cn$/,
+  uc: /^drive\.uc\.cn$/,
+  guangya: /^(?:www\.)?guangyapan\.com$/,
+  "123": /^(?:www\.)?(?:123(?:pan|684|865|912)\.com|123pan\.cn)$/,
+  tianyi: /^cloud\.189\.cn$/,
+};
+const passwordKeys: Record<ShareBrand, readonly string[]> = {
+  "115": ["password"],
+  quark: ["passcode", "pwd"],
+  uc: ["passcode", "pwd"],
+  guangya: ["pwd", "code", "password"],
+  "123": ["pwd", "password"],
+  tianyi: ["accessCode", "pwd"],
+};
+
+/** Only persist the share identity and separately validated access code. */
+export function canonicalizeShareCandidateUrl(
+  rawUrl: string,
+  expectedBrand: ShareBrand,
+  explicitPassword?: string,
+): { url: string; password?: string } | null {
+  const value = rawUrl.trim();
+  const raw = /^https?:\/\/([^/?#]+)(\/[^?#]*)/i.exec(value);
+  if (!raw || raw[1]!.includes("@") || /[\\\p{Cc}]/u.test(value)) return null;
+  let parsed: URL;
+  try { parsed = new URL(value); } catch { return null; }
+  if (!shareHosts[expectedBrand]?.test(parsed.hostname) || parsed.port || raw[2] !== parsed.pathname) return null;
+
+  let path: string;
+  if (expectedBrand === "tianyi") {
+    if (parsed.pathname === "/web/share") {
+      const codes = parsed.searchParams.getAll("code");
+      if (codes.length !== 1 || !/^[0-9A-Za-z]+$/.test(codes[0]!)) return null;
+      path = `/t/${codes[0]}`;
+    } else {
+      if (!/^\/t\/[0-9A-Za-z]+\/?$/.test(parsed.pathname)) return null;
+      path = parsed.pathname.replace(/\/$/, "");
+    }
+  } else {
+    const allowsPunctuation = expectedBrand === "123" || expectedBrand === "guangya";
+    const pattern = allowsPunctuation ? /^\/s\/[0-9A-Za-z_-]+\/?$/ : /^\/s\/[0-9A-Za-z]+\/?$/;
+    if (!pattern.test(parsed.pathname)) return null;
+    path = parsed.pathname.replace(/\/$/, "");
+  }
+
+  const passwords = new Set([...passwordKeys[expectedBrand].flatMap((key) => parsed.searchParams.getAll(key)), explicitPassword]
+    .map((password) => password?.trim()).filter((password): password is string => Boolean(password)));
+  if (passwords.size > 1) return null;
+  const password = passwords.values().next().value;
+  if (password && /[\p{Cc}\p{Bidi_Control}]/u.test(password)) return null;
+  const url = `https://${parsed.hostname}${path}`;
+  if (brandOfUrl(url) !== expectedBrand || resourceLinkKey(url) === null) return null;
+  return { url, ...(password ? { password } : {}) };
+}
+
+function decodeInfoHash(value: string): string | null {
+  if (/^[0-9a-f]{40}$/i.test(value)) return value.toLowerCase();
+  if (!/^[a-z2-7]{32}$/i.test(value)) return null;
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const bytes = Buffer.alloc(20);
+  let bits = 0;
+  let accumulator = 0;
+  let offset = 0;
+  for (const char of value.toUpperCase()) {
+    accumulator = (accumulator << 5) | alphabet.indexOf(char);
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes[offset++] = (accumulator >>> bits) & 0xff;
+    }
+  }
+  return bytes.toString("hex");
+}
+
+/** Convert RFC4648 base32/hex hashes or magnet URIs into tracker-free magnets. */
+export function canonicalizeInfoHash(rawHashOrMagnet: string): { infoHash: string; magnetUri: string } | null {
+  const value = rawHashOrMagnet.trim();
+  let infoHash: string | null = null;
+  if (/^magnet:\?/i.test(value)) {
+    const params = new URLSearchParams(value.slice("magnet:?".length).split("#", 1)[0]);
+    for (const xt of params.getAll("xt")) {
+      if (!/^urn:btih:/i.test(xt)) continue;
+      const hash = decodeInfoHash(xt.slice("urn:btih:".length));
+      if (!hash || (infoHash && hash !== infoHash)) return null;
+      infoHash = hash;
+    }
+  } else {
+    infoHash = decodeInfoHash(value);
+  }
+  return infoHash ? { infoHash, magnetUri: `magnet:?xt=urn:btih:${infoHash}` } : null;
 }

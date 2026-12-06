@@ -145,11 +145,13 @@ function messageOf(error: unknown): string {
   return "";
 }
 
-/** True if this error (one node, name+message) is a netdisk brand auth error —
- *  which must NEVER be reported as an AI-模型 auth failure. */
-function isBrandAuthError(error: unknown): boolean {
-  const msg = messageOf(error);
-  return BRAND_AUTH_MARKERS.some((marker) => msg.includes(marker));
+function hasNonLlmUpstreamCause(error: unknown): boolean {
+  let node = error;
+  for (let depth = 0; node != null && depth <= 5; depth++) {
+    if (isNonLlmUpstreamError(node)) return true;
+    node = (node as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 /**
@@ -164,7 +166,7 @@ export function isLlmAuthError(error: unknown, depth = 0): boolean {
     return false;
   }
   // A brand auth error anywhere short-circuits: NOT an LLM-auth error.
-  if (isBrandAuthError(error)) {
+  if (hasNonLlmUpstreamCause(error)) {
     return false;
   }
   const status = extractHttpStatus(error);
@@ -201,8 +203,8 @@ export function isLlmRateLimitError(error: unknown, depth = 0): boolean {
   if (error === null || error === undefined || depth > 5) {
     return false;
   }
-  // A netdisk error anywhere short-circuits: NOT an LLM rate-limit error.
-  if (isBrandError(error)) {
+  // Check upstream markers even when the wrapper carries its own status code.
+  if (hasNonLlmUpstreamCause(error)) {
     return false;
   }
   if (extractHttpStatus(error) === 429) {
@@ -219,7 +221,7 @@ export function isLlmRateLimitError(error: unknown, depth = 0): boolean {
 // 搜索源（非 LLM 的 HTTP 上游）：PanSou/Prowlarr 的报错前缀。免费档失败文案要
 // 点名 Kilo，把搜索源的 4xx/5xx 说成「Kilo 池不可用」会把用户引向完全错误的
 // 方向 —— 与 BRAND_*_MARKERS 同款短路教训。
-const NON_LLM_UPSTREAM_MARKERS = ["pansou", "prowlarr"];
+const NON_LLM_UPSTREAM_MARKERS = ["pansou", "prowlarr", "resource_source_fault:", "connector_"];
 
 /** True if this error (one node, name+message) is a NON-LLM upstream error — a
  *  netdisk brand error OR a search-source (PanSou/Prowlarr) error. Such errors
@@ -228,7 +230,10 @@ function isNonLlmUpstreamError(error: unknown): boolean {
   if (isBrandError(error)) {
     return true;
   }
-  const msg = messageOf(error);
+  // A worker boundary can serialize a source error into an ordinary object.
+  const details = error as { message?: unknown; code?: unknown; errorCode?: unknown } | null;
+  const msg = [messageOf(error), details?.message, details?.code, details?.errorCode]
+    .filter((value): value is string => typeof value === "string").join(" ").toLowerCase();
   return NON_LLM_UPSTREAM_MARKERS.some((marker) => msg.includes(marker));
 }
 
@@ -255,7 +260,7 @@ export function isLlmModelGoneError(error: unknown, depth = 0): boolean {
   if (error === null || error === undefined || depth > 5) {
     return false;
   }
-  if (isNonLlmUpstreamError(error)) {
+  if (hasNonLlmUpstreamCause(error)) {
     return false;
   }
   const msg = messageOf(error);
@@ -284,7 +289,7 @@ export function isLlmServerError(error: unknown, depth = 0): boolean {
   if (error === null || error === undefined || depth > 5) {
     return false;
   }
-  if (isNonLlmUpstreamError(error)) {
+  if (hasNonLlmUpstreamCause(error)) {
     return false;
   }
   const status = extractHttpStatus(error);
@@ -318,7 +323,7 @@ export function isLlmHttpStatusError(error: unknown, depth = 0): boolean {
   if (error === null || error === undefined || depth > 5) {
     return false;
   }
-  if (isNonLlmUpstreamError(error)) {
+  if (hasNonLlmUpstreamCause(error)) {
     return false;
   }
   if (nodeCarriesHttpStatusShape(error)) {

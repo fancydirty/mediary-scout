@@ -1,0 +1,185 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import {
+  AssrtSubtitleProvider,
+  CompositeSubtitleProvider,
+  CONNECTOR_SUBTITLE_TICKET_TTL_SECONDS,
+  CONNECTOR_SYNTHETIC_MAX_ID,
+  CONNECTOR_SYNTHETIC_MIN_ID,
+  ConnectorSubtitleFileSchema,
+  ConnectorSubtitleProvider,
+  createLocalSubtitleLandingPort,
+  createSqliteWorkflowRepository,
+  createSubtitleProviderFromConfig,
+  FakeResourceProviderV2,
+  readLocalSubtitleFile,
+  signConnectorSubtitleTicket,
+  SUBDL_SYNTHETIC_MAX_ID,
+  SUBDL_SYNTHETIC_MIN_ID,
+  SubdlSubtitleProvider,
+  TaskSandbox,
+  verifyConnectorSubtitleTicket,
+  XUNLEI_SYNTHETIC_MAX_ID,
+  XUNLEI_SYNTHETIC_MIN_ID,
+  XunleiSubtitleProvider,
+  type ConnectorSubtitleProviderOptions,
+} from "../src/index.js";
+
+const now = 1_700_000_000_000;
+const text = "1\n00:00:01,000 --> 00:00:03,000\n你好，Mediary 🎬\n";
+const filename = "Movie.chs.srt";
+const hit = { ref: "episode_ref-12", title: "Movie", lang: "zh", releaseSite: "Index", voteScore: 7 };
+const scope = { accountId: "account", connectorId: "connector-a", configRev: 2 };
+const ticketSecret = "test-hmac-key";
+const baseUrl = "http://127.0.0.1:7878/connector";
+const mediaContext = { tmdbId: 77, imdbId: "tt0123456", mediaType: "movie", year: 2001 } as const;
+
+function transport(file: unknown = { filename, text }) {
+  return vi.fn<typeof fetch>(async (url) => {
+    if (String(url).endsWith("/search")) return Response.json({ status: "degraded", reason: "upstream", results: [hit, hit] });
+    return Response.json(file);
+  });
+}
+
+function config(fetchImpl: typeof fetch, overrides: Partial<ConnectorSubtitleProviderOptions> = {}): ConnectorSubtitleProviderOptions {
+  return { baseUrl, fetchImpl, now: () => now, ...scope, ticketSecret, ...overrides };
+}
+
+describe("connector subtitle search and detail", () => {
+  it("posts search context and fetches inline text with opaque ref only", async () => {
+    const fetchImpl = transport({ filename, text, url: "https://unused.invalid/" });
+    const provider = new ConnectorSubtitleProvider(config(fetchImpl, { mediaContext, episode: 2 }));
+    const candidates = await provider.search("Movie");
+    expect(candidates).toHaveLength(1);
+    const candidate = candidates[0]!;
+    expect(candidate).toMatchObject({ title: hit.title, lang: "zh", releaseSite: "Index", voteScore: 7, source: "connector", externalId: expect.any(String) });
+    expect(candidate.id).toBeGreaterThanOrEqual(CONNECTOR_SYNTHETIC_MIN_ID);
+    expect(candidate.id).toBeLessThanOrEqual(CONNECTOR_SYNTHETIC_MAX_ID);
+    expect(await provider.detail(candidate.id)).toEqual([{ filename, url: "", inlineText: text }]);
+    expect(fetchImpl.mock.calls.map(([url, init]) => [url, init?.method, JSON.parse(String(init?.body))])).toEqual([
+      [`${baseUrl}/subtitles/search`, "POST", { keyword: "Movie", mediaContext, episode: 2 }],
+      [`${baseUrl}/subtitles/fetch`, "POST", { ref: hit.ref }],
+    ]);
+  });
+
+  it("routes multiple connectors from the cache and fresh composites via scoped tickets", async () => {
+    const leftFetch = transport();
+    const rightFetch = transport({ filename: "Right.srt", text });
+    const options = [config(leftFetch), config(rightFetch, { connectorId: "connector-b" })];
+    const active = createSubtitleProviderFromConfig({ connectors: options })!;
+    const [left, right] = await active.search("Movie");
+    expect(left!.id).not.toBe(right!.id);
+    expect(await active.detail(right!.id)).toEqual([{ filename: "Right.srt", url: "", inlineText: text }]);
+    leftFetch.mockClear(); rightFetch.mockClear();
+    const fresh = createSubtitleProviderFromConfig({ connectors: [...options].reverse() })!;
+    expect(await fresh.detail(left!.id)).toEqual([]);
+    expect(fresh.resolveCandidateSource(left!.id)).toBe("connector");
+    expect(await fresh.detailByCandidate({ id: left!.id, externalId: left!.externalId })).toEqual([{ filename, url: "", inlineText: text }]);
+    expect(await fresh.detailByCandidate({ id: right!.id, externalId: left!.externalId })).toEqual([]);
+    expect(await fresh.detailByCandidate({ id: left!.id, externalId: right!.externalId })).toEqual([]);
+    expect(leftFetch).toHaveBeenCalledOnce();
+    expect(rightFetch).not.toHaveBeenCalled();
+    for (const changed of [{ configRev: "next" }, { accountId: "another" }, { now: () => now + CONNECTOR_SUBTITLE_TICKET_TTL_SECONDS * 1000 }]) {
+      const newProvider = createSubtitleProviderFromConfig({ connectors: [config(leftFetch, changed)] })!;
+      expect(await newProvider.detailByCandidate(left!)).toEqual([]);
+    }
+    expect(leftFetch).toHaveBeenCalledOnce();
+  });
+
+  it("supports unsigned same-run search/detail without enabling unsigned stateless lookup", async () => {
+    const fetchImpl = transport();
+    const opts: ConnectorSubtitleProviderOptions = { baseUrl, fetchImpl, connectorId: "dev", configRev: 1 };
+    const current = createSubtitleProviderFromConfig({ connectors: [opts] })!;
+    const [candidate] = await current.search("Movie");
+    expect(candidate?.externalId).toBeUndefined();
+    expect(await current.detail(candidate!.id)).toHaveLength(1);
+    const fresh = createSubtitleProviderFromConfig({ connectors: [opts] })!;
+    expect(await fresh.detailByCandidate({ id: candidate!.id, externalId: hit.ref })).toEqual([]);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("isolates historical namespaces from connector IDs and bounds SubDL", async () => {
+    const assrt = new AssrtSubtitleProvider({ token: "test", fetchJson: vi.fn() });
+    const subdl = new SubdlSubtitleProvider({ apiKey: "test", fetchJson: vi.fn() });
+    const xunlei = new XunleiSubtitleProvider({ fetchJson: vi.fn() });
+    const assrtDetail = vi.spyOn(assrt, "detail").mockResolvedValue([]);
+    const subdlDetail = vi.spyOn(subdl, "detail").mockResolvedValue([]);
+    const xunleiDetail = vi.spyOn(xunlei, "detail").mockResolvedValue([]);
+    const composite = new CompositeSubtitleProvider({ assrt, subdl, xunlei });
+    for (const id of [SUBDL_SYNTHETIC_MIN_ID, SUBDL_SYNTHETIC_MAX_ID]) {
+      expect(composite.resolveCandidateSource(id)).toBe("subdl");
+      await composite.detail(id);
+      expect(subdlDetail).toHaveBeenCalledWith(id);
+    }
+    for (const id of [XUNLEI_SYNTHETIC_MIN_ID, XUNLEI_SYNTHETIC_MAX_ID]) {
+      expect(composite.resolveCandidateSource(id)).toBe("xunlei");
+      await composite.detail(id);
+      expect(xunleiDetail).toHaveBeenCalledWith(id);
+    }
+    for (const id of [CONNECTOR_SYNTHETIC_MIN_ID, CONNECTOR_SYNTHETIC_MAX_ID]) {
+      expect(composite.resolveCandidateSource(id)).toBe("connector");
+      expect(await composite.detailByCandidate({ id, source: "subdl", externalId: "bad" })).toEqual([]);
+    }
+    expect(composite.resolveCandidateSource(CONNECTOR_SYNTHETIC_MAX_ID + 1)).toBeUndefined();
+    expect(subdlDetail).toHaveBeenCalledTimes(2);
+    expect(assrtDetail).not.toHaveBeenCalled();
+  });
+
+  it("authenticates ticket contents and enforces expiration at 30 minutes", () => {
+    const signed = signConnectorSubtitleTicket({ ...scope, ref: hit.ref }, ticketSecret, now);
+    expect(verifyConnectorSubtitleTicket(signed, ticketSecret, scope, now)).toEqual({
+      ...scope, ref: hit.ref, v: 1, exp: now / 1000 + CONNECTOR_SUBTITLE_TICKET_TTL_SECONDS,
+    });
+    const tampered = `${signed[0] === "a" ? "b" : "a"}${signed.slice(1)}`;
+    expect(verifyConnectorSubtitleTicket(tampered, ticketSecret, scope, now)).toBeNull();
+    expect(verifyConnectorSubtitleTicket(signed, "wrong-secret", scope, now)).toBeNull();
+    expect(verifyConnectorSubtitleTicket(signed, ticketSecret, scope, now + CONNECTOR_SUBTITLE_TICKET_TTL_SECONDS * 1000)).toBeNull();
+  });
+
+  it.each([
+    { filename: "../Movie.srt", text }, { filename: "Movie.txt", text }, { filename: "sub\\Movie.srt", text },
+    { filename, text: `<html>${text}</html>` }, { filename, text: `{\"error\":\"bad\"}\n${text}` },
+    { filename, text: "notice --> but no timestamps" }, { filename, text: `${text}\0` }, { filename, text: `${text}\ud800` },
+    { filename, text: `${text}${"你".repeat(1_500_000)}` }, { filename: "Film.ass", text: "[Script Info]\nDialogue: bad" },
+  ])("rejects unsafe filenames or non-subtitle text (#%#)", async (file) => {
+    const provider = new ConnectorSubtitleProvider(config(transport(file)));
+    const [candidate] = await provider.search("Movie");
+    expect(await provider.detail(candidate!.id)).toEqual([]);
+  });
+
+  it.each([
+    { filename, text }, { filename: "Movie.ass", text: "[Script Info]\n[Events]\nDialogue: 0,0:01:01,0:01:03,Hi\n" },
+    { filename: "Movie.vtt", text: "WEBVTT\n\n00:01.000 --> 00:02.000\nhi\n" },
+    { filename: "Movie.ssa", text: "[Events]\nDialogue: 0,0:01:01,0:01:03,Hi\n" },
+  ])("accepts subtitle cues in supported formats: $filename", (file) => {
+    expect(ConnectorSubtitleFileSchema.safeParse(file).success).toBe(true);
+  });
+
+  it("lands inline UTF-8 through the real sandbox and SQLite store without downloading URLs or persisting tickets", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "connector-subtitles-"));
+    const repository = createSqliteWorkflowRepository({ path: join(rootDir, "workflow.db") });
+    const fetchBinary = vi.fn(async () => Buffer.from("1\n00:00:01,000 --> 00:00:03,000\n历史迅雷字幕\n"));
+    try {
+      const fetchImpl = transport();
+      const provider = createSubtitleProviderFromConfig({ connectors: [config(fetchImpl)] })!;
+      const localSubtitlePort = createLocalSubtitleLandingPort({ repository, accountId: scope.accountId, tmdbId: 77, mediaType: "movie", rootDir, fetchBinary });
+      const sandbox = new TaskSandbox({ provider: new FakeResourceProviderV2({}), localSubtitlePort });
+      await sandbox.primeSubtitleSnapshot("Movie", provider);
+      const candidateId = Number(/\[(3\d{9})\]/.exec(sandbox.viewSubtitleSnapshot().document)?.[1]);
+      expect(await sandbox.transferSubtitle({ candidateId })).toMatchObject({ status: "succeeded", landedCount: 1, episodes: ["MOVIE"] });
+      expect(fetchBinary).not.toHaveBeenCalled();
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      await localSubtitlePort.landAssrtFiles({ candidateId: XUNLEI_SYNTHETIC_MIN_ID, source: "xunlei", files: [{ filename: "Legacy.srt", url: "https://legacy.example/subtitle.srt" }] });
+      const rows = await repository.listLocalSubtitles({ accountId: scope.accountId, tmdbId: 77, mediaType: "movie" });
+      expect(rows.map((row) => row.source).sort()).toEqual(["connector", "xunlei"]);
+      const subtitle = rows.find((row) => row.source === "connector")!;
+      expect(subtitle.sourceRef).toBe(`connector:${candidateId}`);
+      expect((await readLocalSubtitleFile({ rootDir, storageKey: subtitle.storageKey }))?.toString("utf8")).toBe(text);
+    } finally {
+      repository.close();
+      await rm(rootDir, { recursive: true, force: true });
+    }
+  });
+});

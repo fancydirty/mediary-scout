@@ -1,6 +1,7 @@
 import type { AgentMemoryStore } from "../agent-memory.js";
 import type { LanguageModel } from "ai";
-import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "../ports.js";
+import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "../ports.js";
+import type { VerifiedMediaContext } from "../connector-protocol.js";
 import type { AuditEvent } from "../domain.js";
 import {
   bindRecoveryDirectories,
@@ -45,6 +46,9 @@ export interface RunAcquisitionV2WorkflowRequest {
   model: LanguageModel;
   workflowRunId: string;
   title: { name: string; year: number; aliases: string[]; tmdbId: number };
+  mediaContext?: VerifiedMediaContext;
+  mediaType?: "tv" | "anime";
+  metadataProvider?: MetadataProvider;
   /** Library category parent (Movies/TV/Anime), chosen by title.type upstream. */
   categoryParentId: string;
   seasons: V2WorkflowSeason[];
@@ -199,6 +203,9 @@ export async function runAcquisitionV2Workflow(
   // Run the strong TV/anime agent over the sandbox.
   const v2 = await runAcquisitionV2({
     provider: request.provider,
+    ...(request.mediaContext ? { mediaContext: request.mediaContext } : {}),
+    ...(request.mediaType ? { mediaType: request.mediaType } : {}),
+    ...(request.metadataProvider ? { metadataProvider: request.metadataProvider } : {}),
     executor: request.executor,
     model: request.model,
     workflowRunId: request.workflowRunId,

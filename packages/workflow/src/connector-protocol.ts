@@ -1,0 +1,98 @@
+import { z } from "zod";
+
+export const CONNECTOR_CHANNELS = ["115", "quark", "uc", "guangya", "123", "tianyi", "magnet"] as const;
+export const ConnectorChannelSchema = z.enum(CONNECTOR_CHANNELS);
+export type ConnectorChannel = z.infer<typeof ConnectorChannelSchema>;
+export const ShareBrandSchema = ConnectorChannelSchema.exclude(["magnet"]);
+export type ShareBrand = z.infer<typeof ShareBrandSchema>;
+
+const channels = z.array(ConnectorChannelSchema);
+const semver = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/;
+export const ConnectorManifestSchema = z.object({
+  protocol: z.literal("mediary-connector"),
+  protocolVersion: z.literal(1),
+  id: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/).optional(),
+  name: z.string().min(1).max(64).refine((name) => name.trim().length > 0 && !/[\p{Cc}\p{Bidi_Control}]/u.test(name)),
+  version: z.string().max(128).regex(semver),
+  capabilities: z.object({ media: channels, subtitles: z.enum(["none", "text-v1"]) }),
+});
+export type ConnectorManifest = z.infer<typeof ConnectorManifestSchema>;
+
+export const VerifiedMediaContextSchema = z.object({
+  tmdbId: z.int().positive(),
+  imdbId: z.string().regex(/^tt[0-9]{7,12}$/).optional(),
+  mediaType: z.enum(["movie", "tv", "anime"]),
+  season: z.int().nonnegative().optional(),
+  year: z.int().positive().optional(),
+});
+export type VerifiedMediaContext = z.infer<typeof VerifiedMediaContextSchema>;
+
+const searchContext = {
+  keyword: z.string().min(1).max(256),
+  mediaContext: VerifiedMediaContextSchema.optional(),
+};
+export const ConnectorSearchRequestSchema = z.object({ ...searchContext, channels: channels.optional() });
+export type ConnectorSearchRequest = z.infer<typeof ConnectorSearchRequestSchema>;
+
+export const ConnectorFaultCodeSchema = z.enum(["upstream", "timeout", "rate_limited", "auth", "protocol", "unsupported_context"]);
+export type ConnectorFaultCode = z.infer<typeof ConnectorFaultCodeSchema>;
+
+const mediaHitFields = {
+  title: z.string(),
+  sizeBytes: z.int().nonnegative().optional(),
+  postedAt: z.string().optional(),
+};
+export const ConnectorMediaHitSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("share"), brand: ShareBrandSchema, url: z.string(), password: z.string().optional(), ...mediaHitFields }),
+  z.object({ kind: z.literal("magnet"), infoHash: z.string(), seeders: z.int().nonnegative().optional(), ...mediaHitFields }),
+]);
+export type ConnectorMediaHit = z.infer<typeof ConnectorMediaHitSchema>;
+
+function replySchema<T extends z.ZodType>(hit: T, maxHits: number) {
+  const results = z.array(hit).max(maxHits);
+  return z.discriminatedUnion("status", [
+    z.object({ status: z.literal("ok"), results }),
+    z.object({ status: z.literal("degraded"), results, reason: ConnectorFaultCodeSchema }),
+    z.object({ status: z.literal("fault"), results: z.tuple([]), reason: ConnectorFaultCodeSchema }),
+  ]);
+}
+
+export const ConnectorMediaReplySchema = replySchema(ConnectorMediaHitSchema, 500);
+export type ConnectorMediaReply = z.infer<typeof ConnectorMediaReplySchema>;
+
+export const ConnectorSubtitleSearchRequestSchema = z.object({ ...searchContext, episode: z.int().positive().optional() });
+export type ConnectorSubtitleSearchRequest = z.infer<typeof ConnectorSubtitleSearchRequestSchema>;
+
+export const ConnectorSubtitleRefSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+export const ConnectorSubtitleHitSchema = z.object({
+  ref: ConnectorSubtitleRefSchema,
+  title: z.string(),
+  lang: z.string(),
+  releaseSite: z.string().optional(),
+  voteScore: z.number().optional(),
+});
+export type ConnectorSubtitleHit = z.infer<typeof ConnectorSubtitleHitSchema>;
+export const ConnectorSubtitleReplySchema = replySchema(ConnectorSubtitleHitSchema, 30);
+export type ConnectorSubtitleReply = z.infer<typeof ConnectorSubtitleReplySchema>;
+export const ConnectorSubtitleFetchRequestSchema = z.object({ ref: ConnectorSubtitleRefSchema });
+export type ConnectorSubtitleFetchRequest = z.infer<typeof ConnectorSubtitleFetchRequestSchema>;
+
+export const CONNECTOR_SUBTITLE_TEXT_MAX_BYTES = 4 * 1024 * 1024;
+export const ConnectorSubtitleFileSchema = z.object({
+  filename: z.string().min(1).max(255).refine((name) =>
+    !/[/\\:<>"|?*\p{Cc}\p{Bidi_Control}]/u.test(name) && /[^.]\.(srt|ass|ssa|vtt)$/i.test(name)),
+  text: z.string().max(CONNECTOR_SUBTITLE_TEXT_MAX_BYTES),
+}).refine(({ filename, text }) => {
+  if (/[\uD800-\uDFFF]/u.test(text) || Buffer.byteLength(text) > CONNECTOR_SUBTITLE_TEXT_MAX_BYTES || text.includes("\0")) return false;
+  const start = text.trimStart();
+  if (/^[<{\[]/.test(start) && !/^\[(?:Script Info|Events|V4\+? Styles)\]/i.test(start)) return false;
+  if (/\.(ass|ssa)$/i.test(filename)) {
+    const events = /^\[Events\][ \t]*\r?\n/im.exec(text);
+    if (!events) return false;
+    const afterEvents = text.slice(events.index + events[0].length);
+    const endOfSection = /^[ \t]*\[/m.exec(afterEvents)?.index;
+    return /^Dialogue:[ \t]*\S/im.test(afterEvents.slice(0, endOfSection));
+  }
+  return /^[ \t]*(?:\d+:)?\d{2}:\d{2}[,.]\d{3}[ \t]+-->[ \t]+(?:\d+:)?\d{2}:\d{2}[,.]\d{3}/m.test(text);
+}, "Invalid UTF-8 subtitle content");
+export type ConnectorSubtitleFile = z.infer<typeof ConnectorSubtitleFileSchema>;

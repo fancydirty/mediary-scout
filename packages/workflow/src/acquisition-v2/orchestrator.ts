@@ -3,7 +3,8 @@ import { buildReflectionDigest, runMemoryReflection } from "./agent-loop.js";
 import { getStorageBrand, isRegisteredStorageProvider, shortDriveLabel } from "../storage-brands.js";
 import type { LanguageModel } from "ai";
 import type { AgentDecision, AuditEvent, ResourceSnapshot, TransferAttempt } from "../domain.js";
-import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "../ports.js";
+import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "../ports.js";
+import { VerifiedMediaContextSchema, type VerifiedMediaContext } from "../connector-protocol.js";
 import type { AcquisitionAgentResult } from "./agent-loop.js";
 import type { AgentToolEvent } from "./activity.js";
 import { CandidateRegistry } from "./candidate-registry.js";
@@ -73,6 +74,9 @@ export interface RunAcquisitionV2Request {
   model: LanguageModel;
   workflowRunId: string;
   target: AcquisitionV2Target;
+  mediaContext?: VerifiedMediaContext;
+  mediaType?: VerifiedMediaContext["mediaType"];
+  metadataProvider?: MetadataProvider;
   /** The scoped staging dir (under the show dir / storage parent — NEVER inside the Season dir). */
   stagingDirectoryId: string;
   /** TV: season number -> scoped Season directory. A multi-season pack's files are
@@ -298,10 +302,25 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   const searchProvider = request.jevJudge
     ? new JevPrefilterProvider({ inner: request.provider, target: jevTargetOf(request.target), judge: request.jevJudge })
     : request.provider;
+  const target = request.target;
+  const season = target.kind === "tv" && target.seasons.length === 1 ? target.seasons[0] : undefined;
+  const supplied = request.mediaContext;
+  const mediaType = request.mediaType ?? (target.kind === "tv" && supplied?.mediaType === "anime" ? "anime" : target.kind);
+  const matchingContext = supplied?.tmdbId === (target.tmdbId ?? supplied?.tmdbId) && supplied?.mediaType === mediaType ? supplied : undefined;
+  const year = target.year || matchingContext?.year;
+  const parsedContext = VerifiedMediaContextSchema.safeParse({
+    tmdbId: target.tmdbId ?? matchingContext?.tmdbId,
+    mediaType,
+    ...(year !== undefined ? { year } : {}),
+    ...(matchingContext?.imdbId ? { imdbId: matchingContext.imdbId } : {}),
+    ...(season !== undefined ? { season } : {}),
+  });
   const provider = new RealResourceProviderV2({
     provider: searchProvider,
     registry,
     workflowRunId: request.workflowRunId,
+    ...(parsedContext.success ? { mediaContext: parsedContext.data } : {}),
+    ...(request.metadataProvider ? { metadataProvider: request.metadataProvider } : {}),
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
     // Re-read on every search (closure over the collectors declared below; first
     // called only once the agent searches).
@@ -635,7 +654,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ...(request.target.kind === "tv" && request.target.seasons.length === 1 && request.target.seasons[0]
       ? { seasonNumber: request.target.seasons[0] }
       : {}),
-    mediaType: request.target.kind === "movie" ? "movie" : "tv",
+    mediaType,
   };
   const subtitleActive =
     !request.stagingRecovery &&
@@ -645,6 +664,13 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     Boolean(request.localSubtitlePort);
   let subtitleCandidateCount: number | undefined;
   if (subtitleActive) {
+    if (effectiveSubtitleConfig.connectors?.length) {
+      const mediaContext = await provider.getMediaContext();
+      effectiveSubtitleConfig.connectors = effectiveSubtitleConfig.connectors.map((connector) => ({
+        ...connector,
+        ...(mediaContext ? { mediaContext } : {}),
+      }));
+    }
     const subtitleProvider: AssrtProviderPort =
       request.assrtProvider ??
       createSubtitleProviderFromConfig(effectiveSubtitleConfig) ??

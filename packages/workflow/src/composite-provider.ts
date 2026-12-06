@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ResourceCandidate, ResourceSnapshot } from "./domain.js";
-import type { ResourceProvider } from "./ports.js";
+import type { ResourceProvider, ResourceSearchInput } from "./ports.js";
+import { canonicalizeInfoHash, resourceLinkKey } from "./acquisition-v2/resource-link.js";
 import {
   classifySourceFailure,
   mergeSourceHealth,
@@ -13,8 +14,6 @@ export interface CompositeResourceProviderOptions {
   now?: () => string;
 }
 
-const BTIH_RE = /urn:btih:([0-9a-z]+)/i;
-
 export class CompositeResourceProvider implements ResourceProvider {
   private readonly providers: Array<{ name: string; provider: ResourceProvider }>;
   private readonly now: () => string;
@@ -24,13 +23,13 @@ export class CompositeResourceProvider implements ResourceProvider {
     this.now = options.now ?? (() => new Date().toISOString());
   }
 
-  async search(input: { keyword: string; workflowRunId?: string }): Promise<ResourceSnapshot> {
+  async search(input: ResourceSearchInput): Promise<ResourceSnapshot> {
     const settled = await Promise.allSettled(
       this.providers.map((entry) => entry.provider.search(input)),
     );
 
     const merged: ResourceCandidate[] = [];
-    const seen = new Set<string>();
+    const seen = new Map<string, number>();
     const sourceSnapshotIds: string[] = [];
     const healths: SourceHealth[] = [];
     for (const [index, result] of settled.entries()) {
@@ -46,13 +45,17 @@ export class CompositeResourceProvider implements ResourceProvider {
       // 成员可能不抛错而是自报不健康(PanSou 就是这样),所以要读字段而不是
       // 只看 Promise 状态。缺字段的老 provider 视为 healthy(向后兼容)。
       const own = result.value.sourceHealth;
-      healths.push({ status: memberStatus(own?.status), source: name });
+      healths.push({ ...own, status: memberStatus(own?.status), source: name });
       sourceSnapshotIds.push(result.value.id);
       for (const candidate of result.value.candidates) {
         const key = dedupeKey(candidate);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        merged.push(candidate);
+        const prior = seen.get(key);
+        if (prior === undefined) {
+          seen.set(key, merged.length);
+          merged.push(candidate);
+        } else if (candidate.type !== "magnet" && hasPassword(candidate) && !hasPassword(merged[prior]!)) {
+          merged[prior] = candidate;
+        }
       }
     }
 
@@ -93,17 +96,20 @@ function memberStatus(status: string | undefined): SourceStatus {
 }
 
 function dedupeKey(candidate: ResourceCandidate): string {
-  const payloadHash = candidate.providerPayload["infoHash"];
-  if (typeof payloadHash === "string" && payloadHash) {
-    return `btih:${payloadHash.toLowerCase()}`;
-  }
   const url = candidate.providerPayload["url"];
   if (typeof url === "string" && url) {
-    const m = BTIH_RE.exec(url);
-    if (m) return `btih:${m[1]!.toLowerCase()}`;
-    return `url:${url}`;
+    const key = resourceLinkKey(url);
+    if (key) return key;
   }
-  return `id:${candidate.id}`;
+  const payloadHash = candidate.providerPayload["infoHash"];
+  const magnet = typeof payloadHash === "string" ? canonicalizeInfoHash(payloadHash) : null;
+  if (magnet) return `magnet:${magnet.infoHash}`;
+  return typeof url === "string" && url ? `url:${url}` : `id:${candidate.id}`;
+}
+
+function hasPassword(candidate: ResourceCandidate): boolean {
+  const password = candidate.providerPayload["password"];
+  return typeof password === "string" && password.trim().length > 0;
 }
 
 function createSnapshotId(keyword: string, sourceSnapshotIds: string[], workflowRunId?: string): string {

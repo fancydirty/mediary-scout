@@ -10,7 +10,7 @@ import type {
   TrackedSeason,
   WorkflowStatus,
 } from "./domain.js";
-import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "./ports.js";
+import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "./ports.js";
 import type { PersistedWorkflowRunSnapshot, QueueClaimOptions, WorkflowRepository } from "./repository.js";
 import {
   AUTO_REQUEUE_BACKOFF_MS,
@@ -108,6 +108,7 @@ export async function resolveWorkerDeps(
 ): Promise<{
   storage: StorageExecutor;
   resourceProvider: ResourceProvider;
+  metadataProvider: MetadataProvider | undefined;
   model: LanguageModel;
   llmConfig: { baseURL?: string; modelId?: string } | undefined;
   preferredLanguage: string | undefined;
@@ -128,6 +129,7 @@ export async function resolveWorkerDeps(
   return {
     storage: ctx.storage ?? base.storage,
     resourceProvider: ctx.resourceProvider ?? base.resourceProvider,
+    metadataProvider: resolve ? ctx.metadataProvider : base.metadataProvider,
     model: ctx.model ?? base.model,
     // The failure-copy config must describe the model THIS run actually uses.
     // The resolver's model wins only when it discloses its config; a resolver
@@ -187,6 +189,7 @@ export type MayStartRun = () => boolean;
 export interface AccountWorkerContext {
   storage?: StorageExecutor;
   resourceProvider?: ResourceProvider;
+  metadataProvider?: MetadataProvider;
   model?: LanguageModel;
   /** The config (baseURL/modelId only, never the key) that built `model`.
    *  Informational: the worker consults it only for free-preset-gated
@@ -518,6 +521,7 @@ export async function runQueuedType2Workflow(input: {
         ),
       ),
       resourceProvider: deps.resourceProvider,
+      ...(deps.metadataProvider ? { metadataProvider: deps.metadataProvider } : {}),
       storage: deps.storage,
       model: deps.model,
       repository: input.repository,
@@ -940,6 +944,7 @@ async function patrolTrackedState(args: {
           ),
         ),
         resourceProvider: deps.resourceProvider,
+        ...(deps.metadataProvider ? { metadataProvider: deps.metadataProvider } : {}),
         storage: deps.storage,
         model: deps.model,
         repository: input.repository,
@@ -1073,6 +1078,7 @@ async function patrolMovie(args: {
     storageProvider: string | undefined;
     assrtToken: string | undefined;
     subtitleConfig: SubtitleProviderConfig | undefined;
+    metadataProvider?: MetadataProvider | undefined;
     jevJudge: JevJudge | undefined;
     agentMemory: boolean | undefined;
     titleResearch: TitleResearchOptions | undefined;
@@ -1164,6 +1170,7 @@ async function patrolMovie(args: {
       title: state.title,
       categoryParentId: moviesParent,
       resourceProvider: deps.resourceProvider,
+      ...(deps.metadataProvider ? { metadataProvider: deps.metadataProvider } : {}),
       storage: deps.storage,
       model: deps.model,
       repository: input.repository,
@@ -1351,6 +1358,7 @@ export async function runQueuedMovieAcquisition(input: {
       categoryParentId:
         deps.moviesParentDirectoryId ?? input.moviesParentDirectoryId,
       resourceProvider: deps.resourceProvider,
+      ...(deps.metadataProvider ? { metadataProvider: deps.metadataProvider } : {}),
       storage: deps.storage,
       model: deps.model,
       repository: input.repository,
@@ -1480,6 +1488,7 @@ export async function runQueuedSeriesInitialization(input: {
       ),
       seasonQualityRecord: claimed.season.qualityPreference,
       resourceProvider: deps.resourceProvider,
+      ...(deps.metadataProvider ? { metadataProvider: deps.metadataProvider } : {}),
       storage: deps.storage,
       model: deps.model,
       repository: input.repository,

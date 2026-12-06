@@ -12,6 +12,7 @@
  */
 import { parsePan115Uid } from "./account-credentials.js";
 import type { ResourceType } from "./domain.js";
+import type { ConnectorChannel } from "./connector-protocol.js";
 import { isGuangYaAuthError, parseGuangYaUid } from "./guangya-client.js";
 import { isPan115AuthError } from "./pan115-cookie-client.js";
 import { isPan123AuthError, parsePan123Uid } from "./pan123-client.js";
@@ -28,6 +29,27 @@ export type ResourceProviderKind =
   | "pansou-123"
   | "pansou-guangya"
   | "prowlarr";
+
+export type DiscoveryMediaChannel = ConnectorChannel;
+
+const discoveryChannels: Record<StorageProvider, readonly DiscoveryMediaChannel[]> = {
+  pan115: ["115", "magnet"],
+  guangya: ["guangya", "magnet"],
+  pan123: ["123", "magnet"],
+  quark: ["quark"],
+  uc: ["uc"],
+  tianyi: ["tianyi"],
+};
+
+export function brandDiscoveryChannels(provider: string): readonly DiscoveryMediaChannel[] {
+  return isRegisteredStorageProvider(provider) ? discoveryChannels[provider] : [];
+}
+
+/** Channels supported by at least one selected drive, with no implicit default. */
+export function discoveryChannelsForStorageBrand(providers: string | readonly string[]): DiscoveryMediaChannel[] {
+  const brands = typeof providers === "string" ? [providers] : providers;
+  return [...new Set(brands.flatMap(brandDiscoveryChannels))];
+}
 
 export interface StorageBrand {
   provider: StorageProvider;

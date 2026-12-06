@@ -52,8 +52,8 @@ describe("CompositeResourceProvider", () => {
   it("dedupes by infohash across providers", async () => {
     const composite = new CompositeResourceProvider({
       providers: [
-        { name: "pansou", provider: fakeProvider("pansou", [{ url: "magnet:?xt=urn:btih:dup", infoHash: "dup" }]) },
-        { name: "prowlarr", provider: fakeProvider("prowlarr", [{ url: "magnet:?xt=urn:btih:dup&x=1", infoHash: "DUP" }]) },
+        { name: "pansou", provider: fakeProvider("pansou", [{ url: `magnet:?xt=urn:btih:${"ab".repeat(20)}` }]) },
+        { name: "prowlarr", provider: fakeProvider("prowlarr", [{ url: `magnet:?xt=urn:btih:${"AB".repeat(20)}&x=1`, infoHash: "AB".repeat(20) }]) },
       ],
     });
     const snap = await composite.search({ keyword: "x" });

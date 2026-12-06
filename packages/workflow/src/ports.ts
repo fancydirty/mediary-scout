@@ -6,6 +6,18 @@ import type {
   VerifiedFile,
 } from "./domain.js";
 
+import type { VerifiedMediaContext } from "./connector-protocol.js";
+
+export interface ResourceSearchInput {
+  keyword: string;
+  workflowRunId?: string;
+  mediaContext?: VerifiedMediaContext;
+}
+
+export interface MetadataProvider {
+  getExternalIds?(mediaType: "movie" | "tv", tmdbId: number): Promise<{ imdbId?: string | null }>;
+}
+
 export interface ResourceProvider {
   /**
    * `workflowRunId`, when given, namespaces the returned snapshot/candidate ids
@@ -14,7 +26,7 @@ export interface ResourceProvider {
    * global resource_snapshots primary key and the second run's snapshot is lost
    * — the same reason transfer-attempt ids are run-scoped.
    */
-  search(input: { keyword: string; workflowRunId?: string }): Promise<ResourceSnapshot>;
+  search(input: ResourceSearchInput): Promise<ResourceSnapshot>;
 }
 
 /** A video file whose name exposes no episode identity — invisible to verification until rescued. */

@@ -407,7 +407,7 @@ describe("sandbox 搜索源健康态 → agent 可见警告（Task 9）", () => 
     expect(warning).toContain("reportNoCoverage");
   });
 
-  it("protocol_error：警告与单纯挂掉相区分（地址可能不是 PanSou）", async () => {
+  it("protocol_error：警告与单纯挂掉相区分（地址可能指向了错误的服务）", async () => {
     const sandbox = new TaskSandbox({
       provider: healthProvider({ status: "protocol_error", unhealthySources: ["pansou"] }),
       titleTerms: ["攻壳机动队"],
@@ -417,7 +417,7 @@ describe("sandbox 搜索源健康态 → agent 可见警告（Task 9）", () => 
 
     const warning = (result.warnings ?? []).find((w) => w.includes("搜索源"));
     expect(warning).toBeDefined();
-    expect(warning).toContain("PanSou");
+    expect(warning).toContain("地址可能指向了错误的服务");
     // 两种故障的处置动作不同，文案必须可分辨。
     const unreachableSandbox = new TaskSandbox({
       provider: healthProvider({ status: "unreachable", unhealthySources: ["pansou"] }),

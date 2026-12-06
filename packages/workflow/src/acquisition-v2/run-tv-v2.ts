@@ -1,7 +1,8 @@
 import type { AgentMemoryStore } from "../agent-memory.js";
 import type { LanguageModel } from "ai";
 import type { MediaTitle } from "../domain.js";
-import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "../ports.js";
+import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "../ports.js";
+import type { VerifiedMediaContext } from "../connector-protocol.js";
 import {
   bridgeV2WorkflowToResult,
   type BridgedV2Result,
@@ -35,6 +36,8 @@ export interface RunTvAcquisitionV2Request {
   /** Library category parent (Movies/TV/Anime), chosen by title.type upstream. */
   categoryParentId: string;
   resourceProvider: ResourceProvider;
+  mediaContext?: VerifiedMediaContext;
+  metadataProvider?: MetadataProvider;
   storage: StorageExecutor;
   model: LanguageModel;
   workflowRunId: string;
@@ -98,6 +101,9 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
   const qualityGuidance = getQualityGuidance(profile, request.qualityPreference);
   const v2 = await runAcquisitionV2Workflow({
     provider: request.resourceProvider,
+    mediaType: request.title.type === "anime" ? "anime" : "tv",
+    ...(request.mediaContext ? { mediaContext: request.mediaContext } : {}),
+    ...(request.metadataProvider ? { metadataProvider: request.metadataProvider } : {}),
     executor: request.storage,
     model: request.model,
     workflowRunId: request.workflowRunId,

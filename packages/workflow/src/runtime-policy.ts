@@ -26,7 +26,7 @@ export function validateRuntimeConfig(env: WorkflowRuntimeEnv): void {
 }
 
 export function assertWorkflowAgentAdapterPolicy(env: WorkflowRuntimeEnv): void {
-  const usesLiveProvider = env.MEDIA_TRACK_WORKFLOW_ADAPTER === "pansou";
+  const usesLiveProvider = env.MEDIA_TRACK_WORKFLOW_ADAPTER === "connector" || env.MEDIA_TRACK_WORKFLOW_ADAPTER === "pansou";
   const usesLiveStorage = env.MEDIA_TRACK_STORAGE_ADAPTER === "115";
   if (!usesLiveProvider && !usesLiveStorage) {
     return;
@@ -37,6 +37,6 @@ export function assertWorkflowAgentAdapterPolicy(env: WorkflowRuntimeEnv): void 
   }
 
   throw new Error(
-    "MEDIA_TRACK_AGENT_ADAPTER_REQUIRED_FOR_LIVE_WORKFLOW: set MEDIA_TRACK_AGENT_ADAPTER=vercel-ai when MEDIA_TRACK_WORKFLOW_ADAPTER=pansou or MEDIA_TRACK_STORAGE_ADAPTER=115.",
+    "MEDIA_TRACK_AGENT_ADAPTER_REQUIRED_FOR_LIVE_WORKFLOW: set MEDIA_TRACK_AGENT_ADAPTER=vercel-ai when MEDIA_TRACK_WORKFLOW_ADAPTER=connector (or legacy pansou) or MEDIA_TRACK_STORAGE_ADAPTER=115.",
   );
 }

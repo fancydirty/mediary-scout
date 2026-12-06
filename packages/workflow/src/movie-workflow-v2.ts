@@ -17,7 +17,8 @@ import {
 import { buildMovieReport, buildReplacementReport, emptyRunOutcome, formatReportPushText } from "./notification-report.js";
 import { classifyTransferBlock } from "./acquisition-v2/transfer-block.js";
 import { classifySearchSourceFault } from "./acquisition-v2/search-source-fault.js";
-import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "./ports.js";
+import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "./ports.js";
+import type { VerifiedMediaContext } from "./connector-protocol.js";
 import type { DeadLinkStore } from "./acquisition-v2/dead-links.js";
 import { readLandedSize, type LandedSize } from "./acquisition-v2/landed-size.js";
 import type { AgentToolEvent } from "./acquisition-v2/activity.js";
@@ -43,6 +44,8 @@ function defaultNowIso(): string {
 export interface RunMovieAcquisitionV2Request {
   title: MediaTitle;
   resourceProvider: ResourceProvider;
+  mediaContext?: VerifiedMediaContext;
+  metadataProvider?: MetadataProvider;
   storage: StorageExecutor;
   model: LanguageModel;
   workflowRunId: string;
@@ -121,6 +124,8 @@ export async function runMovieAcquisitionV2(
 
   const v2 = await runAcquisitionV2({
     provider: request.resourceProvider,
+    ...(request.mediaContext ? { mediaContext: request.mediaContext } : {}),
+    ...(request.metadataProvider ? { metadataProvider: request.metadataProvider } : {}),
     executor: request.storage,
     model: request.model,
     workflowRunId: request.workflowRunId,

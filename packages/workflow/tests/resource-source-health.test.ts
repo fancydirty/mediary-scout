@@ -133,9 +133,7 @@ describe("mergeSourceHealth", () => {
     expect(merged.status).toBe("degraded");
   });
 
-  it("is healthy for an empty list (no sources configured is not a failure)", () => {
-    const merged = mergeSourceHealth([]);
-    expect(merged.status).toBe("healthy");
-    expect(merged.unhealthySources).toEqual([]);
+  it("distinguishes zero configured sources from a successful empty search", () => {
+    expect(mergeSourceHealth([])).toMatchObject({ status: "unhealthy", errorCode: "NO_SEARCH_SOURCE" });
   });
 });

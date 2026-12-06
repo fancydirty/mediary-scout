@@ -25,7 +25,8 @@ import { makeProgressSink } from "./acquisition-v2/progress-sink.js";
 import { makeAgentTraceSink, combineToolEventSinks } from "./acquisition-v2/agent-trace-sink.js";
 import { runMovieAcquisitionV2, type MovieAcquisitionV2Result, type RunMovieAcquisitionV2Request } from "./movie-workflow-v2.js";
 import type { JevJudge } from "./jev-judge.js";
-import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "./ports.js";
+import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "./ports.js";
+import type { VerifiedMediaContext } from "./connector-protocol.js";
 import type { PersistWorkflowRunSnapshotInput, WorkflowRepository } from "./repository.js";
 import { userMessageDrive } from "./user-requests.js";
 import { formatReportPushText, stampReplaceNotification } from "./notification-report.js";
@@ -50,6 +51,8 @@ interface TvV2Common {
   title: MediaTitle;
   categoryParentId: string;
   resourceProvider: ResourceProvider;
+  mediaContext?: VerifiedMediaContext;
+  metadataProvider?: MetadataProvider;
   storage: StorageExecutor;
   model: LanguageModel;
   repository: WorkflowRepository;
@@ -102,6 +105,8 @@ function passthrough(
   input: TvV2Common,
   seasons?: readonly number[],
 ): {
+  mediaContext?: VerifiedMediaContext;
+  metadataProvider?: MetadataProvider;
   searchBudget?: number;
   maxSteps?: number;
   preferredLanguage?: string;
@@ -119,6 +124,8 @@ function passthrough(
   return {
     ...memoryOption(input),
     ...localSubtitlePortOption({ ...input, ...(seasons ? { seasons } : {}) }),
+    ...(input.mediaContext ? { mediaContext: input.mediaContext } : {}),
+    ...(input.metadataProvider ? { metadataProvider: input.metadataProvider } : {}),
     ...(input.searchBudget === undefined ? {} : { searchBudget: input.searchBudget }),
     ...(input.maxSteps === undefined ? {} : { maxSteps: input.maxSteps }),
     ...(input.preferredLanguage === undefined ? {} : { preferredLanguage: input.preferredLanguage }),
@@ -1770,6 +1777,8 @@ export async function runMovieAcquisitionV2AndPersist(input: {
   title: MediaTitle;
   categoryParentId: string;
   resourceProvider: ResourceProvider;
+  mediaContext?: VerifiedMediaContext;
+  metadataProvider?: MetadataProvider;
   storage: StorageExecutor;
   model: LanguageModel;
   repository: WorkflowRepository;
@@ -1815,6 +1824,8 @@ export async function runMovieAcquisitionV2AndPersist(input: {
   const result = await runMovieAcquisitionV2({
     title: input.title,
     resourceProvider: input.resourceProvider,
+    ...(input.mediaContext ? { mediaContext: input.mediaContext } : {}),
+    ...(input.metadataProvider ? { metadataProvider: input.metadataProvider } : {}),
     storage: input.storage,
     model: input.model,
     workflowRunId: input.workflowRun.id,

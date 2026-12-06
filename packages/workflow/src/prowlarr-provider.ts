@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { fetchWithTimeout } from "./fetch-with-timeout.js";
 import type { ResourceCandidate, ResourceSnapshot } from "./domain.js";
-import type { ResourceProvider } from "./ports.js";
+import type { ResourceProvider, ResourceSearchInput } from "./ports.js";
+import { canonicalizeInfoHash } from "./acquisition-v2/resource-link.js";
+import type { MergedSourceHealth } from "./resource-source-health.js";
 
 export interface ProwlarrFetchInit {
   method: "GET";
@@ -25,10 +27,11 @@ interface ProwlarrFact {
   infoHash: string;
   seeders: number | null;
   sizeBytes: number | null;
-  downloadUrl: string;
 }
 
-const BTIH_RE = /urn:btih:([0-9a-z]+)/i;
+class ProwlarrSearchError extends Error {
+  constructor(readonly code: string, message: string) { super(message); }
+}
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 
 export class ProwlarrResourceProvider implements ResourceProvider {
@@ -46,17 +49,26 @@ export class ProwlarrResourceProvider implements ResourceProvider {
     this.now = options.now ?? (() => new Date().toISOString());
   }
 
-  async search(input: { keyword: string; workflowRunId?: string }): Promise<ResourceSnapshot> {
+  async search(input: ResourceSearchInput): Promise<ResourceSnapshot> {
     const url = `${this.baseURL}/api/v1/search?query=${encodeURIComponent(input.keyword)}&type=search`;
     let releases: unknown[] = [];
+    let sourceHealth: MergedSourceHealth = { status: "healthy", unhealthySources: [] };
     try {
       const response = await this.fetchJson(url, {
         method: "GET",
         headers: { "X-Api-Key": this.apiKey, Accept: "application/json" },
       });
-      releases = Array.isArray(response) ? response : [];
-    } catch {
-      releases = []; // network/parse error → empty evidence from this source
+      if (!Array.isArray(response)) throw new ProwlarrSearchError("PROWLARR_BAD_RESPONSE", "Prowlarr search did not return an array");
+      releases = response;
+    } catch (error) {
+      const failure = error instanceof ProwlarrSearchError ? error : undefined;
+      const protocolError = failure?.code === "PROWLARR_BAD_RESPONSE" || error instanceof SyntaxError;
+      sourceHealth = {
+        status: protocolError ? "protocol_error" : "unreachable",
+        unhealthySources: ["Prowlarr"],
+        errorCode: failure?.code ?? (protocolError ? "PROWLARR_BAD_RESPONSE" : "PROWLARR_UNREACHABLE"),
+        message: failure?.message ?? (protocolError ? "Prowlarr search returned invalid JSON" : "Could not reach Prowlarr or read its response"),
+      };
     }
 
     const facts = collectFacts(releases);
@@ -74,11 +86,10 @@ export class ProwlarrResourceProvider implements ResourceProvider {
         seeders: fact.seeders,
         sizeBytes: fact.sizeBytes,
         indexer: fact.indexer,
-        downloadUrl: fact.downloadUrl,
       },
     }));
 
-    return { id: snapshotId, provider: "prowlarr", keyword: input.keyword, candidates, createdAt: this.now() };
+    return { id: snapshotId, provider: "prowlarr", keyword: input.keyword, candidates, createdAt: this.now(), sourceHealth };
   }
 }
 
@@ -89,31 +100,19 @@ function collectFacts(releases: unknown[]): ProwlarrFact[] {
     if (!isRecord(release)) continue;
     if (stringValue(release["protocol"]) !== "torrent") continue; // usenet can't 秒传
 
-    const downloadUrl = stringValue(release["downloadUrl"]);
-    let infoHash = stringValue(release["infoHash"]).toLowerCase();
-    let magnet: string;
-    if (infoHash) {
-      magnet = `magnet:?xt=urn:btih:${infoHash}`;
-    } else if (downloadUrl.startsWith("magnet:")) {
-      magnet = downloadUrl;
-      const m = BTIH_RE.exec(downloadUrl);
-      infoHash = m ? m[1]!.toLowerCase() : "";
-    } else {
-      continue; // only a .torrent http link, no hash → 115 秒传 can't match
-    }
-
-    const dedupeKey = infoHash || magnet;
-    if (seen.has(dedupeKey)) continue;
-    seen.add(dedupeKey);
+    const link = stringValue(release["downloadUrl"]);
+    const canonical = canonicalizeInfoHash(stringValue(release["infoHash"])) ??
+      (/^magnet:\?/i.test(link) ? canonicalizeInfoHash(link) : null);
+    if (!canonical || seen.has(canonical.infoHash)) continue;
+    seen.add(canonical.infoHash);
 
     facts.push({
       title: stringValue(release["title"]),
       indexer: stringValue(release["indexer"]),
-      magnet,
-      infoHash,
+      magnet: canonical.magnetUri,
+      infoHash: canonical.infoHash,
       seeders: numberOrNull(release["seeders"]),
       sizeBytes: numberOrNull(release["size"]),
-      downloadUrl,
     });
   }
   return facts;
@@ -131,9 +130,11 @@ export function createProwlarrResourceProviderFromEnv(
 }
 
 async function defaultFetchJson(url: string, init: ProwlarrFetchInit, timeoutMs: number): Promise<unknown> {
-  const response = await fetchWithTimeout(url, { method: init.method, headers: init.headers }, timeoutMs);
-  if (!response.ok) {
-    throw new Error(`Prowlarr search failed with HTTP ${response.status}`);
+  const response = await fetchWithTimeout(url, { method: init.method, headers: init.headers, redirect: "error" }, timeoutMs);
+  if (response.status !== 200) {
+    void response.body?.cancel().catch(() => undefined);
+    const code = response.status === 401 || response.status === 403 ? "PROWLARR_AUTH_FAILED" : "PROWLARR_HTTP_ERROR";
+    throw new ProwlarrSearchError(code, `Prowlarr search failed with HTTP ${response.status}`);
   }
   return response.json();
 }

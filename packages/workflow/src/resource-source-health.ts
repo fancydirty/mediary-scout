@@ -19,6 +19,10 @@ export interface SourceHealth {
   status: SourceStatus;
   /** 源名（pansou / prowlarr / …），用于告知用户是哪个挂了。 */
   source: string;
+  unhealthySources?: string[];
+  reason?: string;
+  errorCode?: string;
+  message?: string;
 }
 
 /** 多源合并后的整体健康态。degraded = 部分源答了：拿到的候选可用，但
@@ -29,7 +33,7 @@ export interface SourceHealth {
  *  「源挂了/网络不通」）。压平之后会告诉一个填错地址的用户「你的源挂了」，
  *  把他引向错误的排查方向 —— 那正是本次要消灭的那类误导。 */
 export type MergedSourceHealth =
-  | { status: SourceStatus; unhealthySources: string[] }
+  | (Omit<SourceHealth, "source" | "unhealthySources"> & { unhealthySources: string[] })
   | {
       status: "unhealthy";
       reason: "unreachable";
@@ -131,7 +135,7 @@ export function isMergedSourceEvidenceUsable(health: MergedSourceHealth | undefi
 
 export function mergeSourceHealth(healths: readonly SourceHealth[]): MergedSourceHealth {
   if (healths.length === 0) {
-    return { status: "healthy", unhealthySources: [] };
+    return { status: "unhealthy", reason: "unreachable", errorCode: "NO_SEARCH_SOURCE", message: "No discovery sources configured" };
   }
   // 两个集合要分开:
   //  - `unusable` = 完全不可用的源(unreachable/protocol_error),决定「是否全挂」。
@@ -139,12 +143,19 @@ export function mergeSourceHealth(healths: readonly SourceHealth[]): MergedSourc
   //    源也必须能被点名,否则全 degraded 时报 [] → 上层只能
   //    显示「未知」。
   const unusable = healths.filter((h) => !isSourceUsable(h));
-  const unhealthySources = healths.filter((h) => h.status !== "healthy").map((h) => h.source);
+  const unhealthy = healths.filter((h) => h.status !== "healthy");
+  const unhealthySources = [...new Set(unhealthy.flatMap((h) => h.unhealthySources?.length ? h.unhealthySources : [h.source]))];
+  const only = unhealthy.length === 1 ? unhealthy[0] : undefined;
+  const details = {
+    ...(only?.reason ? { reason: only.reason } : {}),
+    ...(only?.errorCode ? { errorCode: only.errorCode } : {}),
+    ...(only?.message ? { message: only.message } : {}),
+  };
   // 任何源自报 degraded 都说明整体证据不完整 —— 即使没有源
   // 完全挂掉。此时必须带 degraded 信号,否则「部分证据」看起来像「完整证据」。
   const anyDegraded = healths.some((h) => h.status === "degraded");
   if (unusable.length === 0 && anyDegraded) {
-    return { status: "degraded", unhealthySources };
+    return { status: "degraded", unhealthySources, ...details };
   }
   if (unusable.length === 0) {
     return { status: "healthy", unhealthySources };
@@ -152,7 +163,7 @@ export function mergeSourceHealth(healths: readonly SourceHealth[]): MergedSourc
   if (unusable.length !== healths.length) {
     // 还有源在答:候选可用,但「没找到」不成立。此时具体是哪种失败不重要 ——
     // 用户的当务之急是知道证据不完整,而不是去修某一个源。
-    return { status: "degraded", unhealthySources };
+    return { status: "degraded", unhealthySources, ...details };
   }
   // 全挂。若所有失败同因,把这个因保留下来,好给出对症的处置建议;
   // 混合失败则退回 unreachable(没有单一的建议可给)。
@@ -160,6 +171,7 @@ export function mergeSourceHealth(healths: readonly SourceHealth[]): MergedSourc
   return {
     status: everyStatus.size === 1 && everyStatus.has("protocol_error") ? "protocol_error" : "unreachable",
     unhealthySources,
+    ...details,
   };
 }
 

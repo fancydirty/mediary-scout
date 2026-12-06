@@ -49,7 +49,8 @@ describe("classifySearchSourceFault", () => {
     const outage = classifySearchSourceFault([refusedEvent({ status: "unreachable" })]);
     const wrongThing = classifySearchSourceFault([refusedEvent({ status: "protocol_error" })]);
     expect(outage!.reason).toContain("连不上");
-    expect(wrongThing!.reason).toContain("不是 PanSou");
+    expect(wrongThing!.reason).toContain("不符合预期的接口格式");
+    expect(wrongThing!.reason).not.toContain("PanSou");
     expect(wrongThing!.reason).not.toEqual(outage!.reason);
   });
 

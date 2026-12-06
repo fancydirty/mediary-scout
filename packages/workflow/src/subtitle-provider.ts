@@ -10,7 +10,7 @@ const ASSRT_FETCH_TIMEOUT_MS = 15000;
 
 export type AssrtFetchJson = (url: string) => Promise<unknown>;
 
-export type SubtitleCandidateSource = "assrt" | "subdl" | "xunlei";
+export type SubtitleCandidateSource = "assrt" | "subdl" | "xunlei" | "connector";
 
 export interface AssrtCandidate {
   id: number;
@@ -32,7 +32,16 @@ export interface AssrtCandidate {
 
 export interface AssrtSubtitleFile {
   filename: string;
+  /** Empty for inline subtitle files: these must never initiate an external download. */
   url: string;
+  inlineText?: string;
+}
+
+export interface SubtitleCandidateRef {
+  id: number;
+  source?: SubtitleCandidateSource | undefined;
+  externalId?: string | undefined;
+  filenameHint?: string | undefined;
 }
 
 /** The subtitle-provider surface the orchestrator/sandbox depend on (search +
@@ -41,6 +50,7 @@ export interface AssrtSubtitleFile {
 export interface AssrtProviderPort {
   search(keyword: string): Promise<AssrtCandidate[]>;
   detail(id: number): Promise<AssrtSubtitleFile[]>;
+  detailByCandidate?(input: SubtitleCandidateRef): Promise<AssrtSubtitleFile[]>;
   resolveCandidateSource?(id: number): SubtitleCandidateSource | undefined;
 }
 

@@ -627,7 +627,7 @@ export class Pan123StorageExecutor implements StorageExecutor {
  *  parseTianyiShareUrl 的风格)。providerPayload.password 优先于此(见 transfer)。 */
 export function parsePan123ShareUrl(url: string): { shareKey: string; sharePwd: string } | null {
   const noFragment = url.split("#")[0] ?? url;
-  const m = /https?:\/\/(?:www\.)?123(?:684|865|912|pan)\.(?:com|cn)\/s\/([0-9A-Za-z_-]+)/.exec(noFragment);
+  const m = /^https?:\/\/(?:www\.)?123(?:684|865|912|pan)\.(?:com|cn)\/s\/([0-9A-Za-z_-]+)\/?(?:\?|$)/i.exec(noFragment);
   if (!m?.[1]) {
     return null;
   }

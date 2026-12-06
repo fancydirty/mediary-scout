@@ -1,5 +1,6 @@
 import type { ResourceSnapshot } from "../domain.js";
-import type { ResourceProvider } from "../ports.js";
+import type { MetadataProvider, ResourceProvider } from "../ports.js";
+import type { VerifiedMediaContext } from "../connector-protocol.js";
 import {
   describeRejectedFingerprintRisk,
   isExactRejectedLink,
@@ -29,6 +30,8 @@ export interface RealResourceProviderV2Options {
   registry: CandidateRegistry;
   /** Run-scopes content-addressed snapshot ids so re-acquisitions don't collide. */
   workflowRunId: string;
+  mediaContext?: VerifiedMediaContext;
+  metadataProvider?: MetadataProvider;
   /** When set, candidates whose link is known-dead are dropped BEFORE the agent
    *  sees them (and never recorded/persisted), so it never re-transfers a dead
    *  resource (#15). A failing read fails the search: it never fails open. */
@@ -49,6 +52,9 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
   private readonly provider: ResourceProvider;
   private readonly registry: CandidateRegistry;
   private readonly workflowRunId: string;
+  private readonly mediaContext: VerifiedMediaContext | undefined;
+  private readonly metadataProvider: MetadataProvider | undefined;
+  private contextPromise?: Promise<VerifiedMediaContext | undefined>;
   private readonly deadLinkStore: DeadLinkStore | undefined;
   private readonly rejectedResources: RealResourceProviderV2Options["rejectedResources"];
   private readonly linkHistory: ReadonlyMap<string, string> | undefined;
@@ -61,6 +67,8 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     this.provider = options.provider;
     this.registry = options.registry;
     this.workflowRunId = options.workflowRunId;
+    this.mediaContext = options.mediaContext;
+    this.metadataProvider = options.metadataProvider;
     this.deadLinkStore = options.deadLinkStore;
     this.rejectedResources = options.rejectedResources;
     this.linkHistory = options.linkHistory;
@@ -72,8 +80,27 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     return [...this.observedSnapshots.values()];
   }
 
+  /** One best-effort TMDB lookup per run, shared by all searches and subtitles. */
+  getMediaContext(): Promise<VerifiedMediaContext | undefined> {
+    this.contextPromise ??= this.resolveMediaContext();
+    return this.contextPromise;
+  }
+
+  private async resolveMediaContext(): Promise<VerifiedMediaContext | undefined> {
+    const context = this.mediaContext;
+    if (!context || context.imdbId || !this.metadataProvider?.getExternalIds) return context;
+    try {
+      const { imdbId } = await this.metadataProvider.getExternalIds(context.mediaType === "anime" ? "tv" : context.mediaType, context.tmdbId);
+      if (imdbId && /^tt[0-9]{7,12}$/.test(imdbId)) return { ...context, imdbId };
+    } catch {
+      // TMDB failure does not prevent keyword or TMDB-ID discovery.
+    }
+    return context;
+  }
+
   async search(keyword: string): Promise<ResourceSnapshotV2> {
-    const snapshot = await this.provider.search({ keyword, workflowRunId: this.workflowRunId });
+    const mediaContext = await this.getMediaContext();
+    const snapshot = await this.provider.search({ keyword, workflowRunId: this.workflowRunId, ...(mediaContext ? { mediaContext } : {}) });
     // A dead-link read error fails the search. Filtering nothing instead would show
     // every link already proven dead — and let the agent transfer it again. Only the
     // rejected list below fails open (best effort by design).
@@ -152,7 +179,8 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
       id: snapshotAlias,
       keyword: snapshot.keyword,
       candidates: kept.map((candidate, idx) => {
-        const postedAt = postedAtFromDatetime(candidate.providerPayload?.["datetime"]);
+        const postedAt = postedAtFromDatetime(candidate.providerPayload?.["postedAt"]) ??
+          postedAtFromDatetime(candidate.providerPayload?.["datetime"]);
         const rawUrl = candidate.providerPayload?.["url"];
         const linkKey = typeof rawUrl === "string" ? resourceLinkKey(rawUrl) : null;
         const linkHistory = linkKey ? this.linkHistory?.get(linkKey) : undefined;

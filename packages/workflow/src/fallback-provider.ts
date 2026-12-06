@@ -1,5 +1,5 @@
 import type { ResourceSnapshot } from "./domain.js";
-import type { ResourceProvider } from "./ports.js";
+import type { ResourceProvider, ResourceSearchInput } from "./ports.js";
 import {
   classifySourceFailure,
   mergeSourceHealth,
@@ -26,7 +26,7 @@ export class FallbackResourceProvider implements ResourceProvider {
     this.fallbackOnEmpty = options.fallbackOnEmpty === true;
   }
 
-  async search(input: { keyword: string; workflowRunId?: string }): Promise<ResourceSnapshot> {
+  async search(input: ResourceSearchInput): Promise<ResourceSnapshot> {
     const primary = await attempt(this.primary.provider, input);
     if (primary.ok && isUsable(primary.snapshot)) {
       if (this.fallbackOnEmpty && primary.snapshot.candidates.length === 0) {
@@ -109,7 +109,7 @@ type Attempt =
  *  「静默吞错」的改动里再写一个 bare catch,是自相矛盾的。 */
 async function attempt(
   provider: ResourceProvider,
-  input: { keyword: string; workflowRunId?: string },
+  input: ResourceSearchInput,
 ): Promise<Attempt> {
   try {
     return { ok: true, snapshot: await provider.search(input) };
