@@ -58,7 +58,8 @@ function normalizeTopicEntry(item: TopicIndexEntry): { path: string; title: stri
   return {
     path: item.path,
     title: (item.title ?? "").replace(/[\r\n[\]]+/g, " ").trim(),
-    subtitle: (item.subtitle ?? "").replace(/[\r\n]+/g, " ").trim(),
+    // A summary is plain text in the index; only the file entry is a link.
+    subtitle: (item.subtitle ?? "").replace(/[\r\n[\]]+/g, " ").trim(),
   };
 }
 

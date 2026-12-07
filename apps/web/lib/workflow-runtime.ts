@@ -38,7 +38,6 @@ import {
   FINISHED_RUN_RETENTION_MS,
   createAgentModel,
   createAgentModelFromEnv,
-  resolveAgentModelEnvApiKey,
   createStubAcquisitionModel,
   FREE_LLM_PRESET,
   MUSE_PROACTIVE_SETTING_KEY,
@@ -2017,13 +2016,14 @@ export async function hasLegacyDiscoveryConfigHint(
 export const PROWLARR_BASE_URL_SETTING_KEY = "prowlarr_base_url";
 export const PROWLARR_API_KEY_SETTING_KEY = "prowlarr_api_key";
 
-function readProwlarrApiKey(raw: string | null, baseURL: string | undefined): string | undefined {
+function readProwlarrApiKey(raw: string | null, baseURL: string | undefined, hasPairedDbUrl = true): string | undefined {
   const value = raw?.trim();
-  if (!value) return undefined;
-  if (!(value.startsWith("{") || value.startsWith("["))) return value; // Legacy plain-string setting.
+  if (!value || !baseURL) return undefined;
+  // Legacy plain strings are only safe with a URL from their own settings tier.
+  if (!(value.startsWith("{") || value.startsWith("["))) return hasPairedDbUrl ? value : undefined;
   try {
     const parsed = JSON.parse(value);
-    if (baseURL && parsed?.v === 1 && parsed.origin === new URL(baseURL).origin && typeof parsed.apiKey === "string") {
+    if (parsed?.v === 1 && parsed.origin === new URL(baseURL).origin && typeof parsed.apiKey === "string") {
       return parsed.apiKey.trim() || undefined;
     }
   } catch { /* Malformed envelopes must never be used as raw API keys. */ }
@@ -2062,7 +2062,7 @@ export async function getProwlarrConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ baseURL: string | undefined; apiKey: string | undefined }> {
   const envUrl = env.PROWLARR_BASE_URL?.trim() || undefined;
-  const envKey = env.PROWLARR_API_KEY?.trim() || undefined;
+  const envKey = envUrl ? env.PROWLARR_API_KEY?.trim() || undefined : undefined;
 
   if (repository.getOwnSetting) {
     const rawOwnUrl = await repository.getOwnSetting(PROWLARR_BASE_URL_SETTING_KEY);
@@ -2073,19 +2073,19 @@ export async function getProwlarrConfig(
       ? (await repository.getGlobalSetting(PROWLARR_BASE_URL_SETTING_KEY))?.trim() || undefined
       : (await repository.getSetting(PROWLARR_BASE_URL_SETTING_KEY))?.trim() || undefined;
     const baseURL = globalUrl ?? envUrl;
-    if (rawOwnKey !== null) return { baseURL, apiKey: readProwlarrApiKey(rawOwnKey, baseURL) };
+    if (rawOwnKey !== null) return { baseURL, apiKey: readProwlarrApiKey(rawOwnKey, baseURL, false) };
     const rawGlobalKey = repository.getGlobalSetting
       ? await repository.getGlobalSetting(PROWLARR_API_KEY_SETTING_KEY)
       : await repository.getSetting(PROWLARR_API_KEY_SETTING_KEY);
     const canBorrowEnvKey = !globalUrl || Boolean(envUrl && sameLlmOrigin(globalUrl, envUrl));
-    return { baseURL, apiKey: rawGlobalKey?.trim() ? readProwlarrApiKey(rawGlobalKey, baseURL) : canBorrowEnvKey ? envKey : undefined };
+    return { baseURL, apiKey: rawGlobalKey?.trim() ? readProwlarrApiKey(rawGlobalKey, baseURL, Boolean(globalUrl)) : canBorrowEnvKey ? envKey : undefined };
   }
 
   const dbUrl = (await repository.getSetting(PROWLARR_BASE_URL_SETTING_KEY))?.trim() || undefined;
   const rawDbKey = await repository.getSetting(PROWLARR_API_KEY_SETTING_KEY);
   const baseURL = dbUrl ?? envUrl;
   const canBorrowEnvKey = !dbUrl || Boolean(envUrl && sameLlmOrigin(dbUrl, envUrl));
-  return { baseURL, apiKey: rawDbKey?.trim() ? readProwlarrApiKey(rawDbKey, baseURL) : canBorrowEnvKey ? envKey : undefined };
+  return { baseURL, apiKey: rawDbKey?.trim() ? readProwlarrApiKey(rawDbKey, baseURL, Boolean(dbUrl)) : canBorrowEnvKey ? envKey : undefined };
 }
 
 export function isFakeWorkflowAdapter(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -4190,8 +4190,15 @@ export async function resolveAgentModelConfig(
     const picked = isBlankEnvValue(modern) ? legacy : modern;
     return isBlankEnvValue(picked) ? undefined : picked;
   };
-  const envApiKey = resolveAgentModelEnvApiKey(env);
   const envBaseURL = pickEnvValue(env.AGENT_MODEL_BASE_URL, env.XIAOMI_MIMO_BASE_URL);
+  // Only consider credentials whose own tier names the selected origin. In
+  // particular, an orphaned modern key must not shadow a paired legacy key.
+  const envKeyAtOrigin = (url: string | undefined, key: string | undefined) =>
+    sameLlmOrigin(envBaseURL, url) ? key : undefined;
+  const envApiKey = pickEnvValue(
+    envKeyAtOrigin(env.AGENT_MODEL_BASE_URL, env.AGENT_MODEL_API_KEY),
+    envKeyAtOrigin(env.XIAOMI_MIMO_BASE_URL, env.XIAOMI_MIMO_API_KEY),
+  );
   const envModelId = pickEnvValue(env.AGENT_MODEL_ID, env.XIAOMI_MIMO_MODEL_ID);
 
   // Ownership-tier isolation: an account-owned `llm_base_url` NEVER borrows the operator's
