@@ -213,8 +213,8 @@ export function detectWorkspaceConflict(a: SyncEnvelope<WorkspacePayload>, b: Sy
       a.payload.baseHash === b.payload.contentHash || b.payload.baseHash === a.payload.contentHash) return null;
   const losing = totalOrder(a, b) >= 0 ? b : a;
   const stem = (losing.payload.path.split("/").pop() ?? "").replace(/\.md$/i, "");
-  const slug = stem.replace(/[^\p{L}\p{N}_.-]/gu, "-").replace(/^\.+/, "") || "workspace";
-  return { conflictCopyPath: `memories/${slug}~conflict-${deviceShortId(losing.deviceId)}.md`,
+  const slug = stem.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30) || "workspace";
+  return { conflictCopyPath: `memories/${slug}-conflict-${deviceShortId(losing.deviceId)}.md`,
     losingContent: losing.payload.content, losingHlc: losing.hlc, losingDeviceId: losing.deviceId };
 }
 

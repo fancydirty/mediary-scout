@@ -285,7 +285,7 @@ describe("typed joins", () => {
     expect(mergeWorkspacePayload(a, b)).toEqual(b.payload);
     expect(detectWorkspaceConflict(b, a)).toBeNull();
     expect(mergeWorkspacePayload(b, c)).toEqual(c.payload);
-    expect(detectWorkspaceConflict(b, c)).toEqual({ conflictCopyPath: "memories/cue~conflict-bob00000.md",
+    expect(detectWorkspaceConflict(b, c)).toEqual({ conflictCopyPath: "memories/cue-conflict-bob00000.md",
       losingContent: "content B", losingHlc: b.hlc, losingDeviceId: "bob" });
     expect(mergeSyncEnvelope("workspace", mergeSyncEnvelope("workspace", a, b), c).payload).toEqual(c.payload);
     expect(mergeSyncEnvelope("workspace", a, mergeSyncEnvelope("workspace", b, c)).payload).toEqual(c.payload);
@@ -574,7 +574,7 @@ describe("engine against the exact Worker HTTP contract", () => {
     await Promise.all([sync(relay, b, "bob"), sync(relay, a, "alice")]);
     await sync(relay, a, "alice");
     await sync(relay, b, "bob");
-    const path = "memories/cue~conflict-alice000.md";
+    const path = "memories/cue-conflict-alice000.md";
     const losing = a.conflictCopies.get(path) ?? b.conflictCopies.get(path);
     expect(losing).toMatchObject({ losingContent: "content A", losingDeviceId: "alice" });
     expect(a.get("workspace", "entity")?.envelope.payload).toEqual(note("B", "base"));

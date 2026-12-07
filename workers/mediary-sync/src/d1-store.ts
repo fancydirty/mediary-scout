@@ -1,5 +1,5 @@
 import {
-  MAX_VAULTS, MAX_VAULT_BLOB_BYTES, MINUTE, WRITE_LIMIT, envelope, mailboxFull,
+  MAX_VAULTS, MAX_VAULT_BLOB_BYTES, MINUTE, STALE_LOCK_MS, WRITE_LIMIT, envelope, mailboxFull,
   type BlobRow, type CasResult, type RecordInput, type RecordRow, type SyncStore, type Vault, type VaultKey,
 } from "./store.js";
 
@@ -132,11 +132,17 @@ export function createD1Store(db: D1Database): SyncStore {
         lock.vaultId, blobId, lock.vaultId, lock.owner));
       return result.results.length === 1;
     },
-    async lock(key, owner, kind, staleBefore) {
-      const result = await all(stmt(`INSERT INTO vault_locks (vault_id, owner, kind)
-        SELECT id, ?, ? FROM vaults WHERE id = ? AND auth_hash = ? AND (? IS NULL OR last_seen_at < ?)
-        ON CONFLICT(vault_id) DO NOTHING RETURNING owner`, owner, kind, key.id, key.authHash,
-      staleBefore ?? null, staleBefore ?? null));
+    async lock(key, owner, kind, now, staleBefore) {
+      const staleLockCutoff = now - STALE_LOCK_MS;
+      const result = await all(stmt(`INSERT INTO vault_locks (vault_id, owner, kind, acquired_at)
+        SELECT v.id, ?, ?, ? FROM vaults v WHERE v.id = ? AND v.auth_hash = ?
+          AND (? IS NULL OR v.last_seen_at < ? OR EXISTS (
+            SELECT 1 FROM vault_locks l WHERE l.vault_id = v.id AND l.kind = 'wipe' AND l.acquired_at <= ?
+          ))
+        ON CONFLICT(vault_id) DO UPDATE SET owner = excluded.owner, kind = excluded.kind, acquired_at = excluded.acquired_at
+          WHERE vault_locks.acquired_at <= ? AND (vault_locks.kind = 'blob' OR excluded.kind = 'wipe')
+        RETURNING owner`, owner, kind, now, key.id, key.authHash,
+      staleBefore ?? null, staleBefore ?? null, staleLockCutoff, staleLockCutoff));
       return result.results.length ? { vaultId: key.id, owner } : null;
     },
     async unlock(lock) {
@@ -150,10 +156,13 @@ export function createD1Store(db: D1Database): SyncStore {
         stmt("DELETE FROM vault_locks WHERE vault_id = ? AND owner = ?", lock.vaultId, lock.owner),
       ]);
     },
-    async staleVaults(cutoff, afterId, limit) {
+    async staleVaults(cutoff, staleLockCutoff, afterId, limit) {
       const result = await all<{ id: string; auth_hash: string }>(stmt(
-        `SELECT id, auth_hash FROM vaults WHERE last_seen_at < ? AND id > ? ORDER BY id LIMIT ?`,
-        cutoff, afterId, limit,
+        `SELECT v.id, v.auth_hash FROM vaults v
+         WHERE (v.last_seen_at < ? OR EXISTS (
+           SELECT 1 FROM vault_locks l WHERE l.vault_id = v.id AND l.kind = 'wipe' AND l.acquired_at <= ?
+         )) AND v.id > ? ORDER BY v.id LIMIT ?`,
+        cutoff, staleLockCutoff, afterId, limit,
       ));
       return result.results;
     },

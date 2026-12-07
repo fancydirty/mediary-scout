@@ -7,6 +7,7 @@ export const MAX_VAULTS = 50_000;
 export const WRITE_LIMIT = 120;
 export const MINUTE = 60_000;
 export const DAY = 24 * 60 * MINUTE;
+export const STALE_LOCK_MS = 15 * MINUTE;
 
 export const COLLECTIONS = new Set([
   "title", "season", "episode", "copy", "progress", "subtitle", "workspace", "muse_msg", "muse_thread",
@@ -68,10 +69,10 @@ export interface SyncStore {
   getBlob(vaultId: string, blobId: string): Promise<BlobRow | null>;
   insertBlob(lock: VaultLock, blobId: string, size: number, now: number): Promise<boolean>;
   removeBlob(lock: VaultLock, blobId: string): Promise<boolean>;
-  lock(key: VaultKey, owner: string, kind: "blob" | "wipe", staleBefore?: number): Promise<VaultLock | null>;
+  lock(key: VaultKey, owner: string, kind: "blob" | "wipe", now: number, staleBefore?: number): Promise<VaultLock | null>;
   unlock(lock: VaultLock): Promise<void>;
   removeVault(lock: VaultLock): Promise<void>;
-  staleVaults(cutoff: number, afterId: string, limit: number): Promise<Array<{ id: string; auth_hash: string }>>;
+  staleVaults(cutoff: number, staleLockCutoff: number, afterId: string, limit: number): Promise<Array<{ id: string; auth_hash: string }>>;
   prune(tombstonesBefore: number, windowMinute: number): Promise<boolean>;
 }
 export interface VaultLock { vaultId: string; owner: string }

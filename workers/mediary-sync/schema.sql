@@ -41,11 +41,13 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 );
 CREATE INDEX IF NOT EXISTS idx_rate_limits_gc ON rate_limits (window_minute);
 
--- Non-expiring cross-isolate exclusion for mutations spanning D1 and R2.
+-- Cross-isolate exclusion for mutations spanning D1 and R2; dead isolates (>=15m)
+-- self-heal forward (blob -> blob/wipe; interrupted wipe -> wipe only).
 CREATE TABLE IF NOT EXISTS vault_locks (
   vault_id TEXT PRIMARY KEY,
   owner TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('blob', 'wipe'))
+  kind TEXT NOT NULL CHECK (kind IN ('blob', 'wipe')),
+  acquired_at INTEGER NOT NULL
 );
 
 -- Abort the D1 batch on quota exhaustion, rather than hiding writes/results

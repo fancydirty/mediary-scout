@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import worker from "./index.js";
-import { DAY, MAX_BLOB_BYTES, MAX_RECORD_BYTES, MINUTE } from "./store.js";
+import { DAY, MAX_BLOB_BYTES, MAX_RECORD_BYTES, MINUTE, STALE_LOCK_MS } from "./store.js";
 import { blobPath, encodeId, fixture, item, now, otherToken, otherVault, recordPath, schema, token, vaultId } from "./test-fixture.js";
 
 let f: ReturnType<typeof fixture>;
@@ -246,6 +246,22 @@ it("scheduled work deletes stale vaults, including orphan objects, but honors th
   expect(f.snapshot().vaults).toMatchObject([{ id: otherVault, last_seen_at: stale + 1 }]);
   expect(f.snapshot().rate_limits).toEqual([]);
   expect(f.snapshot().blobs).toEqual([]);
+});
+
+it("self-heals stranded dead-isolate locks after 15m while keeping interrupted wipes forward-only", async () => {
+  await upload();
+  f.sql.prepare("INSERT INTO vault_locks (vault_id, owner, kind, acquired_at) VALUES (?, 'dead-blob', 'blob', ?)").run(vaultId, now);
+  expect((await f.call("PUT", blobPath(2), { body: Uint8Array.of(9), time: now + STALE_LOCK_MS - 1 })).status).toBe(503);
+  expect((await f.call("PUT", blobPath(2), { body: Uint8Array.of(9), time: now + STALE_LOCK_MS })).status).toBe(200);
+  expect(f.snapshot().vault_locks).toEqual([]);
+
+  f.sql.prepare("INSERT INTO vault_locks (vault_id, owner, kind, acquired_at) VALUES (?, 'dead-wipe', 'wipe', ?)").run(vaultId, now);
+  expect((await f.call("PUT", blobPath(3), { body: Uint8Array.of(9), time: now + STALE_LOCK_MS + 1000 })).status).toBe(503);
+  expect((await f.call("PUT", recordPath(3), { json: item(3), time: now + STALE_LOCK_MS + 1000 })).status).toBe(503);
+  expect((await f.call("DELETE", "", { time: now + STALE_LOCK_MS - 1 })).status).toBe(503);
+  expect((await f.call("DELETE", "", { time: now + STALE_LOCK_MS })).status).toBe(200);
+  expect(f.bucket.objects.size).toBe(0);
+  expect(f.snapshot()).toEqual({ vaults: [], records: [], blobs: [], rate_limits: [], vault_locks: [] });
 });
 
 it("ships the same schema for fresh installs and the Wrangler migration", () => {

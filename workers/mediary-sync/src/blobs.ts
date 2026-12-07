@@ -1,17 +1,17 @@
 import { sameHash } from "./auth.js";
 import {
-  DAY, MAX_VAULT_BLOB_BYTES, MINUTE, HttpError, busy, mailboxFull, unauthorized,
+  DAY, MAX_VAULT_BLOB_BYTES, MINUTE, STALE_LOCK_MS, HttpError, busy, mailboxFull, unauthorized,
   type BlobBucket, type SyncStore, type Vault, type VaultKey, type VaultLock,
 } from "./store.js";
 
-// Do not steal an expired lock: an R2 operation can still complete after a
-// D1 lease's expiry, and R2 delete has no fencing-token precondition.
+// Active locks (<15m) are never stolen; dead isolates (>=15m) self-heal forward
+// (blob -> blob/wipe; interrupted wipe -> wipe only).
 export async function takeLock(
-  store: SyncStore, key: VaultKey, kind: "blob" | "wipe",
+  store: SyncStore, key: VaultKey, kind: "blob" | "wipe", now: number,
   checkAccess: () => Promise<Vault>,
 ): Promise<VaultLock> {
   for (let attempt = 0; attempt < 5; attempt++) {
-    const lock = await store.lock(key, crypto.randomUUID(), kind);
+    const lock = await store.lock(key, crypto.randomUUID(), kind, now);
     if (lock) return lock;
     await checkAccess();
     await new Promise(resolve => setTimeout(resolve, 15 * (attempt + 1)));
@@ -84,15 +84,16 @@ export async function maintain(store: SyncStore, bucket: BlobBucket, now: number
     if (!await store.prune(now - 90 * DAY, Math.floor(now / MINUTE))) break;
   }
   const cutoff = now - 180 * DAY;
+  const staleLockCutoff = now - STALE_LOCK_MS;
   let after = "";
   let failed = false;
   for (let i = 0; i < 10; i++) {
-    const stale = await store.staleVaults(cutoff, after, 20);
+    const stale = await store.staleVaults(cutoff, staleLockCutoff, after, 20);
     for (const vault of stale) {
       after = vault.id;
       try {
-        // Recheck last_seen_at when taking the lock, not just when listing.
-        const lock = await store.lock({ id: vault.id, authHash: vault.auth_hash }, crypto.randomUUID(), "wipe", cutoff);
+        // Recheck last_seen_at / stranded wipe lock when taking the lock, not just when listing.
+        const lock = await store.lock({ id: vault.id, authHash: vault.auth_hash }, crypto.randomUUID(), "wipe", now, cutoff);
         if (!lock) continue;
         try {
           await wipe(store, bucket, lock);

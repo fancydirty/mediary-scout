@@ -131,8 +131,12 @@ export async function handleSync(
       throw badRequest();
     }
     if (resource === "blobs" && (!identifier || !OPAQUE_ID.test(identifier))) throw badRequest();
+    const isVaultDelete = parts.length === 4 && method === "DELETE";
     const initial = await store.getVault(id);
-    if (initial) verify(initial, key);
+    if (initial) {
+      if (!sameHash(initial.auth_hash, key.authHash)) throw unauthorized();
+      if (initial.wiping && !isVaultDelete) throw busy();
+    }
     const checkAccess = async () => {
       const vault = await store.getVault(id);
       if (!vault) throw unauthorized();
@@ -194,7 +198,7 @@ export async function handleSync(
         const data = await boundedBody(request, MAX_BLOB_BYTES).arrayBuffer();
         if (!data.byteLength) throw badRequest();
         if (!initial) await charge();
-        const lock = await takeLock(store, key, "blob", checkAccess);
+        const lock = await takeLock(store, key, "blob", serverTime, checkAccess);
         try {
           const sizeBytes = await putBlob(store, bucket, lock, await checkAccess(), identifier, data, serverTime);
           return json({ ok: true, sizeBytes, serverTime });
@@ -225,7 +229,7 @@ export async function handleSync(
         }
       }
       if (method === "DELETE") {
-        const lock = await takeLock(store, key, "blob", checkAccess);
+        const lock = await takeLock(store, key, "blob", serverTime, checkAccess);
         try {
           await requireTouched(store, key, serverTime);
           const deleted = await deleteBlob(store, bucket, lock, identifier);
@@ -235,7 +239,12 @@ export async function handleSync(
     }
     if (parts.length === 4 && method === "DELETE") {
       if (!initial) throw unauthorized();
-      const lock = await takeLock(store, key, "wipe", checkAccess);
+      const checkWipeAccess = async () => {
+        const vault = await store.getVault(id);
+        if (!vault || !sameHash(vault.auth_hash, key.authHash)) throw unauthorized();
+        return vault;
+      };
+      const lock = await takeLock(store, key, "wipe", serverTime, checkWipeAccess);
       try { await wipe(store, bucket, lock); } finally { await store.unlock(lock); }
       return json({ ok: true, deleted: true, serverTime });
     }

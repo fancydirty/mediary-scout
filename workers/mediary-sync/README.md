@@ -35,13 +35,14 @@ D1 storage separately: the aggregate D1 capacity is not the per-vault quota.
   contention returns `503` with `Retry-After`. R2 and D1 are separate services:
   missing R2 bytes can be repaired by retrying the same upload, and a wipe lists
   the entire vault prefix, not just D1-indexed objects.
-- A hard interruption can strand a row in `vault_locks`. It is deliberately
-  **not** stealable on a timer: R2 has no fencing precondition for deletion.
-  To recover, stop traffic and cron to the affected vault, confirm the old
-  invocation and its R2 operations have drained, then remove only that lock
-  (match its vault ID and owner). Retry the original operation, or retry the
-  wipe if the interrupted operation was a wipe. Do not reset counters to
-  recover a lock. Ordinary request failures release their lock automatically.
+- A hard interruption (isolate eviction/crash) that strands a row in
+  `vault_locks` self-heals forward after 15 minutes (`STALE_LOCK_MS`, well past
+  Cloudflare's request isolate lifetime): a stranded `blob` lock can be
+  reclaimed by subsequent `blob` or `wipe` operations (all blob mutations are
+  idempotent), while a stranded `wipe` lock blocks normal reads/writes and can
+  only be reclaimed forward into another `wipe` (retried `DELETE /v1/vaults/:id`
+  or daily scheduled maintenance). Ordinary request failures release their lock
+  immediately.
 - Daily maintenance works in bounded batches. If a large backlog builds up,
   eligible data may take multiple runs to clear. A vault wipe removes live
   D1/R2 data; Cloudflare backup, rollback, and retention policies are separate.
