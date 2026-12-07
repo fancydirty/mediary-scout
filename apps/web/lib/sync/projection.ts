@@ -1,0 +1,457 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  DEFAULT_ACCOUNT_ID, SYNC_LOCAL_CONFIG_KEY, SYNC_PREFERENCE_KEYS, SYNC_PROJECTION_TABLES, UNSCOPED_STORAGE, syncProjectionTables, isStagingJanitorId,
+  sanitizeSubtitleFileName, type MediaTitle, type SyncProjection, type SyncProjectionCommit, type SyncProjectionRow, type SyncProjectionTable,
+} from "@media-track/workflow";
+import {
+  connectorLogicalKey, connectorSecretLogicalKey, copyLogicalKey, deadLinkLogicalKey, driveLogicalKey, episodeLogicalKey,
+  memoryLogicalKey, msgLogicalKey, museMsgLogicalKey, museSpaceLogicalKey, museThreadLogicalKey, progressLogicalKey,
+  rejectedLogicalKey, seasonLogicalKey, settingLogicalKey, sourceLogicalKey, subtitleLogicalKey, titleLogicalKey,
+  toMediaNamespace, userMemoryLogicalKey, workspaceLogicalKey,
+  type DrivePayload, type EpisodePayload, type EpisodeStatePayload, type SyncCollection, type SyncEnvelope,
+} from "@media-track/workflow/sync";
+import { DRIVE_MODES_KEY, UNSCOPED_DRIVE_KEY, credentialMode, exportDrive, objectValue, portableDriveKey, receiveDriveCredential, toDbProvider, type DriveModes } from "./drive-policy";
+import { readWorkspaceProjection, workspacePayload } from "./workspace";
+
+export const CONFIG_KEY = SYNC_LOCAL_CONFIG_KEY;
+const REGISTRY = "discovery:v1:registry";
+const SECRET = "discovery:v1:secret:";
+const prefs = new Set<string>(SYNC_PREFERENCE_KEYS);
+const mediaTypes = new Set(["movie", "tv", "anime"]);
+const subtitleExtensions = new Set(["srt", "ass", "ssa", "vtt", "sup"]);
+const flags = new Set(["played", "is_forced", "is_hearing_impaired", "permanent", "urgent", "pinned"]);
+const keyedDrive = /^(?:115|123|quark|uc|guangya|tianyi|unscoped):/;
+
+const text = (x: unknown) => String(x ?? "");
+const json = (x: unknown): unknown => typeof x === "string" ? JSON.parse(x) : x;
+const array = (x: unknown): unknown[] => Array.isArray(x) ? x : [];
+const prop = (x: unknown, key: string) => objectValue(x)[key];
+const decodeIds = (x: unknown) => array(json(x)).map(id => {
+  if (typeof id === "number" && !Number.isSafeInteger(id)) throw new Error("Unsafe synced file ID");
+  return text(id);
+});
+const omit = (r: SyncProjectionRow, ...keys: string[]) => Object.fromEntries(Object.entries(r).filter(([k]) => !keys.includes(k)));
+const pk = (table: SyncProjectionTable, row: SyncProjectionRow) => JSON.stringify(SYNC_PROJECTION_TABLES[table][0].split(" ").map(key => row[key]));
+export const entity = (coll: SyncCollection, key: string) => `${coll}\0${key}`;
+export const wireHash = (value: string) => createHash("sha256").update(value).digest("hex");
+
+const auxiliaries = {
+  muse_msg: "muse_messages", muse_thread: "muse_threads", muse_space: "muse_spaces", memory: "agent_memories",
+  user_memory: "user_memories", rejected: "rejected_resources", source: "episode_sources", dead_link: "dead_links", msg: "user_messages",
+} satisfies Partial<Record<SyncCollection, SyncProjectionTable>>;
+type Aux = keyof typeof auxiliaries;
+function isAux(coll: SyncCollection): coll is Aux { return Object.hasOwn(auxiliaries, coll); }
+function auxKey(coll: Aux, row: SyncProjectionRow): string {
+  switch (coll) {
+    case "muse_msg": return museMsgLogicalKey(text(row.id));
+    case "muse_thread": return museThreadLogicalKey();
+    case "muse_space": return museSpaceLogicalKey(text(row.slug));
+    case "memory": return memoryLogicalKey(text(row.scope), text(row.title_key), text(row.name));
+    case "user_memory": return userMemoryLogicalKey(text(row.key));
+    case "rejected": return rejectedLogicalKey(text(row.id));
+    case "source": return sourceLogicalKey(text(row.drive), text(row.title_key), text(row.episode));
+    case "dead_link": return deadLinkLogicalKey(text(row.key));
+    case "msg": return msgLogicalKey(text(row.id));
+  }
+}
+
+interface Projected {
+  coll: SyncCollection;
+  key: string;
+  payload: unknown;
+  row?: SyncProjectionRow;
+}
+interface SeasonRef { titleKey: string; driveKey: string; seasonNumber: number }
+const seasonKey = ({ titleKey, driveKey, seasonNumber }: SeasonRef) => {
+  const [ns, tmdbId] = titleKey.split(":");
+  return seasonLogicalKey(ns as "movie" | "tv", tmdbId!, seasonNumber, driveKey);
+};
+const copyKey = ({ titleKey, driveKey, seasonNumber }: SeasonRef, episodeCode: string) => {
+  const [ns, tmdbId] = titleKey.split(":");
+  return copyLogicalKey(ns as "movie" | "tv", tmdbId!, seasonNumber, driveKey, episodeCode);
+};
+const progressKey = (r: SyncProjectionRow) => progressLogicalKey(toMediaNamespace(r.media_type as MediaTitle["type"]), text(r.tmdb_id), Number(r.season_number), Number(r.episode_number));
+const subtitleKey = (r: SyncProjectionRow) => subtitleLogicalKey(r.media_type as MediaTitle["type"], text(r.tmdb_id), Number(r.season_number), text(r.episode_code), text(r.sha256));
+const titleKeyOf = (t: MediaTitle) => titleLogicalKey(toMediaNamespace(t.type), t.tmdbId);
+const episodeBucket = (id: unknown, storage: unknown) => JSON.stringify([id, storage]);
+
+export class Projection {
+  readonly tables: Record<SyncProjectionTable, Map<string, SyncProjectionRow>>;
+  readonly settings: Map<string, string>;
+  private readonly drives = new Map<string, SyncProjectionRow>();
+  private readonly driveKeys = new Map<string, string>();
+  private readonly titles = new Map<string, SyncProjectionRow>();
+  private readonly titleKeys = new Map<string, string>();
+  private readonly seasons = new Map<string, SyncProjectionRow>();
+  private readonly seasonRefs = new Map<string, SeasonRef>();
+  private readonly episodeRows = new Map<string, Map<string, SyncProjectionRow>>();
+  private readonly copyRows = new Map<string, Map<string, SyncProjectionRow>>();
+  readonly modes: DriveModes;
+
+  constructor(readonly accountId: string, readonly before: SyncProjection) {
+    this.tables = Object.fromEntries(syncProjectionTables.map(t => [t, new Map(before[t].map(r => [pk(t, r), r]))])) as Projection["tables"];
+    this.settings = new Map(before.account_settings.map(r => [text(r.key), text(r.value)]));
+    this.modes = objectValue(this.settings.get(DRIVE_MODES_KEY)) as DriveModes;
+    for (const r of before.connected_storages) this.indexDrive(r);
+    for (const r of before.media_titles) this.indexTitle(r);
+    for (const r of before.tracked_seasons) this.indexSeason(r);
+    for (const [table, index, scope] of [["episode_states", this.episodeRows, "connected_storage_id"], ["episode_copies", this.copyRows, "storage_id"]] as const) {
+      for (const r of before[table]) {
+        const key = episodeBucket(r.tracked_season_id, r[scope]);
+        const group = index.get(key) ?? new Map();
+        group.set(text(r.episode_code), r);
+        index.set(key, group);
+      }
+    }
+  }
+
+  private indexDrive(row: SyncProjectionRow) {
+    const key = portableDriveKey(text(row.provider), text(row.provider_uid));
+    if (!key) return;
+    this.drives.set(key, row);
+    this.driveKeys.set(text(row.id), key);
+  }
+  private indexTitle(row: SyncProjectionRow) {
+    const title = json(row.payload) as MediaTitle;
+    const key = titleKeyOf(title);
+    this.titles.set(key, row);
+    this.titleKeys.set(text(row.id), key);
+  }
+  private indexSeason(row: SyncProjectionRow) {
+    if (isStagingJanitorId(text(row.id))) return;
+    const titleKey = this.titleKeys.get(text(row.media_title_id));
+    const driveKey = this.portableStorage(text(row.connected_storage_id));
+    if (titleKey && driveKey) {
+      const ref = { titleKey, driveKey, seasonNumber: Number(prop(row.payload, "seasonNumber")) };
+      this.seasons.set(seasonKey(ref), row);
+      this.seasonRefs.set(episodeBucket(row.id, row.connected_storage_id), ref);
+    }
+  }
+  driveMode(key: string) { return credentialMode(this.modes, text(this.drives.get(key)?.id), key); }
+  private portableStorage(id: string) { return id === UNSCOPED_STORAGE ? UNSCOPED_DRIVE_KEY : this.driveKeys.get(id); }
+  private localStorage(key: string) { return key === UNSCOPED_DRIVE_KEY ? UNSCOPED_STORAGE : this.drives.get(key)?.id as string | undefined; }
+  private put(table: SyncProjectionTable, row: SyncProjectionRow) { this.tables[table].set(pk(table, row), row); }
+  private remove(table: SyncProjectionTable, row: SyncProjectionRow | undefined) { if (row) this.tables[table].delete(pk(table, row)); }
+  private seasonBucket(row: SyncProjectionRow) { return episodeBucket(row.id, row.connected_storage_id); }
+
+  collect(): Map<string, Projected> {
+    const result = new Map<string, Projected>();
+    const add = (coll: SyncCollection, key: string, payload: unknown, row?: SyncProjectionRow) => {
+      result.set(entity(coll, key), { coll, key, payload, ...(row ? { row } : {}) });
+    };
+    for (const row of this.tables.connected_storages.values()) {
+      const payload = exportDrive(row, this.modes);
+      if (payload) add("drive", driveLogicalKey(payload.provider, payload.providerUid), payload, row);
+    }
+    const referenced = new Set([...this.seasons.values()].map(r => r.media_title_id));
+    for (const [key, row] of this.titles) if (referenced.has(row.id)) add("title", key, omit(objectValue(row.payload), "id"), row);
+    for (const [key, row] of this.seasons) {
+      const bucket = this.seasonBucket(row);
+      const ref = this.seasonRefs.get(bucket)!;
+      add("season", key, { ...omit(objectValue(row.payload), "id", "mediaTitleId"), ...ref }, row);
+      const episodes = Object.fromEntries([...(this.episodeRows.get(bucket) ?? [])].map(([code, ep]) => {
+        const record = objectValue(ep.payload);
+        return [code, { ...omit(record, "trackedSeasonId", "obtained", "episodeCode"), status: record.obtained ? "obtained" : "missing",
+          verifiedFileIds: decodeIds(record.verifiedFileIds ?? []) }];
+      }));
+      const [ns, tmdbId] = ref.titleKey.split(":");
+      add("episode", episodeLogicalKey(ns as "movie" | "tv", tmdbId!, ref.seasonNumber, ref.driveKey), { episodes });
+      for (const [code, copy] of this.copyRows.get(bucket) ?? []) {
+        add("copy", copyKey(ref, code), {
+          fileIds: decodeIds(copy.file_ids), sizeBytes: copy.size_bytes == null ? null : text(copy.size_bytes), quality: copy.quality,
+          runId: copy.run_id, recordedAt: copy.recorded_at, fileStatus: copy.file_status, verifiedAt: copy.verified_at,
+          subtitleFiles: json(copy.subtitle_files), bindingSource: copy.binding_source,
+        }, copy);
+      }
+    }
+    for (const row of this.tables.playback_progress.values()) add("progress", progressKey(row), {
+      tmdbId: row.tmdb_id, mediaType: row.media_type, seasonNumber: row.season_number, episodeNumber: row.episode_number,
+      positionTicks: text(row.position_ticks), durationTicks: text(row.duration_ticks), played: Boolean(row.played),
+      playCount: row.play_count, lastPlayedAt: row.last_played_at, resetAt: row.reset_at ?? null,
+    }, row);
+    for (const row of this.tables.local_subtitles.values()) add("subtitle", subtitleKey(row), {
+      ...omit(row, "account_id", "id", "storage_key"), is_forced: Boolean(row.is_forced), is_hearing_impaired: Boolean(row.is_hearing_impaired), size_bytes: Number(row.size_bytes),
+    }, row);
+    for (const [path, { content }] of readWorkspaceProjection(this.settings)) add("workspace", workspaceLogicalKey(path), workspacePayload(path, content));
+    for (const coll of Object.keys(auxiliaries) as Aux[]) for (const row of this.tables[auxiliaries[coll]].values()) {
+      const payload = omit(row, "account_id");
+      for (const [key, v] of Object.entries(payload)) if (flags.has(key)) payload[key] = Boolean(v);
+      if (payload.size_bytes != null) payload.size_bytes = text(payload.size_bytes);
+      if (coll === "msg" || coll === "source") {
+        const driveKey = row.drive ? this.portableStorage(text(row.drive)) : "";
+        if (driveKey === undefined) continue;
+        payload.drive = driveKey;
+      }
+      if (coll === "memory" && text(row.provider).startsWith("cs_")) {
+        const driveKey = this.portableStorage(text(row.provider));
+        if (!driveKey) continue;
+        payload.provider = driveKey;
+      }
+      if (coll === "msg") {
+        if (row.status === "withdrawn") continue;
+        // A run's claim belongs to this installation; only completed reply/run references are portable.
+        if (row.status === "processing") { payload.status = "pending"; payload.run_id = null; }
+        if (row.status === "done") payload.status = "processed";
+      }
+      add(coll, auxKey(coll, payload), payload, row);
+    }
+    const registry = this.registry();
+    for (const item of registry.items) {
+      const id = text(item.id);
+      if (!validConnectorId(id)) continue;
+      add("connector", connectorLogicalKey(id), omit(item, "lastHealth"));
+      const raw = this.settings.get(SECRET + id);
+      const secret = objectValue(raw);
+      if (item.hasToken && secret.v === 1 && secret.origin === item.origin && typeof secret.token === "string" && secret.token) {
+        add("connector_secret", connectorSecretLogicalKey(id), { v: 1, origin: secret.origin, token: secret.token });
+      }
+    }
+    for (const key of prefs) {
+      const value = this.settings.get(key);
+      if (value === undefined) continue;
+      if (key === "drive_order") {
+        const ids = array(json(value));
+        add("setting", settingLogicalKey(key), { value: JSON.stringify(ids.flatMap(id => this.portableStorage(text(id)) ?? [])) });
+      } else add("setting", settingLogicalKey(key), { value });
+    }
+    return result;
+  }
+
+  private registry() {
+    const raw = objectValue(this.settings.get(REGISTRY));
+    return { v: 1, rev: Number(raw.rev ?? 0), items: array(raw.items).map(objectValue) };
+  }
+
+  apply(coll: SyncCollection, envelope: SyncEnvelope, current: Projected | undefined, titleEnvelope?: SyncEnvelope): void {
+    const key = envelope.logicalKey;
+    const raw = envelope.deleted ? null : envelope.payload;
+    const payload = objectValue(raw);
+    const existing = current?.row;
+    if (isAux(coll)) {
+      const table = auxiliaries[coll];
+      if (!raw) { this.remove(table, existing); return; }
+      if (auxKey(coll, payload) !== key) throw new Error("Invalid sync auxiliary identity");
+      if (coll === "dead_link" && this.accountId !== DEFAULT_ACCOUNT_ID) return;
+      const row: SyncProjectionRow = { ...payload, account_id: this.accountId };
+      if (existing?.id !== undefined && ["muse_space", "memory", "user_memory"].includes(coll)) row.id = existing.id;
+      if (coll === "memory" && keyedDrive.test(text(payload.provider))) {
+        row.provider = this.localStorage(text(payload.provider));
+        if (row.provider === undefined) return;
+      }
+      if (coll === "msg" || coll === "source") {
+        const id = payload.drive ? this.localStorage(text(payload.drive)) : "";
+        if (id === undefined) return;
+        row.drive = id;
+        if (coll === "msg") {
+          if (payload.status === "processed") {
+            row.status = "done";
+            // The join can select a newer pending edit as its display body but
+            // keeps the processed witness. Retain its reply and completion time.
+            const completed = envelope.mergeState?.find(v => !v.deleted && prop(v.payload, "status") === "processed");
+            if (completed) for (const field of ["processed_at", "run_id", "reply"]) row[field] = prop(completed.payload, field);
+          } else if (payload.status === "pending" && existing?.status === "processing") {
+            row.status = "processing";
+            row.run_id = existing.run_id;
+          }
+        }
+      }
+      this.put(table, row);
+      return;
+    }
+    switch (coll) {
+      case "drive": {
+        const prior = this.drives.get(key);
+        const override = this.driveMode(key) === "local_override";
+        if (!raw) {
+          if (!override && prior) { this.remove("connected_storages", prior); this.drives.delete(key); }
+          // Keep the storage ID mapping for season/copy removals on this page.
+          break;
+        }
+        const p = raw as DrivePayload;
+        const provider = toDbProvider(p.provider);
+        if (!provider || driveLogicalKey(p.provider, p.providerUid) !== key) throw new Error("Invalid synced drive identity");
+        const update = override ? null : receiveDriveCredential(provider, p, prior);
+        const row = {
+          ...prior, id: prior?.id ?? `cs_${randomUUID().replace(/-/g, "").slice(0, 16)}`, account_id: this.accountId,
+          provider, provider_uid: p.providerUid, label: p.label, created_at: prior?.created_at ?? p.createdAt,
+          root_cid: p.rootCid, movies_cid: p.moviesCid, tv_cid: p.tvCid, anime_cid: p.animeCid,
+          payload: update ? JSON.stringify(update.payload) : prior?.payload ?? "{}",
+          status: update?.unfreeze ? "active" : prior?.status ?? "active",
+          frozen_reason: update?.unfreeze ? null : prior?.frozen_reason ?? null, frozen_at: update?.unfreeze ? null : prior?.frozen_at ?? null,
+        };
+        // pg needs JSON text for new rows; a pre-existing override payload is never updated.
+        this.put("connected_storages", row);
+        this.indexDrive(row);
+        break;
+      }
+      case "title": {
+        if (!raw) {
+          if (existing && ![...this.tables.tracked_seasons.values()].some(row => row.media_title_id === existing.id)) this.remove("media_titles", existing);
+          break;
+        }
+        if (this.titles.has(key)) this.writeTitle(key, raw as MediaTitle);
+        break;
+      }
+      case "season": {
+        const prior = this.seasons.get(key);
+        if (!raw) {
+          if (prior) {
+            const bucket = this.seasonBucket(prior);
+            for (const ep of this.episodeRows.get(bucket)?.values() ?? []) this.remove("episode_states", ep);
+            for (const copy of this.copyRows.get(bucket)?.values() ?? []) this.remove("episode_copies", copy);
+            this.episodeRows.delete(bucket);
+            this.copyRows.delete(bucket);
+            this.seasons.delete(key);
+            this.remove("tracked_seasons", prior);
+          }
+          break;
+        }
+        const ref = raw as SeasonRef;
+        if (seasonKey(ref) !== key) throw new Error("Invalid synced season identity");
+        const storageId = this.localStorage(ref.driveKey);
+        if (!storageId) return;
+        const parent = this.titles.get(ref.titleKey) ?? (titleEnvelope && !titleEnvelope.deleted && titleEnvelope.payload
+          ? this.writeTitle(ref.titleKey, titleEnvelope.payload as MediaTitle) : undefined);
+        if (!parent) return;
+        const id = prior?.id ?? `${parent.id}_s${ref.seasonNumber}`;
+        const row = { id, media_title_id: parent.id, connected_storage_id: storageId, account_id: this.accountId,
+          payload: JSON.stringify({ ...omit(payload, "titleKey", "driveKey"), id, mediaTitleId: parent.id }) };
+        this.put("tracked_seasons", row);
+        this.indexSeason(row);
+        break;
+      }
+      case "episode": {
+        const season = this.seasons.get(key);
+        if (!season) return;
+        const bucket = this.seasonBucket(season);
+        const previous = this.episodeRows.get(bucket) ?? new Map<string, SyncProjectionRow>();
+        const next = new Map<string, SyncProjectionRow>();
+        for (const [code, ep] of Object.entries((raw as EpisodePayload | null)?.episodes ?? {})) {
+          if (ep.deleted) continue;
+          const row = { tracked_season_id: season.id, connected_storage_id: season.connected_storage_id, episode_code: code,
+            payload: JSON.stringify({ ...omit(ep, "deleted", "resetAt", "copyEpoch", "status"), episodeCode: code, trackedSeasonId: season.id,
+              obtained: ep.status === "obtained", verifiedFileIds: ep.verifiedFileIds ?? [] }) };
+          this.put("episode_states", row);
+          next.set(code, row);
+        }
+        for (const [code, old] of previous) if (!next.has(code)) this.remove("episode_states", old);
+        this.episodeRows.set(bucket, next);
+        break;
+      }
+      case "copy": {
+        if (!raw) {
+          if (existing) this.copyRows.get(episodeBucket(existing.tracked_season_id, existing.storage_id))?.delete(text(existing.episode_code));
+          this.remove("episode_copies", existing);
+          break;
+        }
+        const index = key.lastIndexOf(":");
+        const season = this.seasons.get(key.slice(0, index));
+        if (!season) return;
+        const code = key.slice(index + 1);
+        const row = { tracked_season_id: season.id, storage_id: season.connected_storage_id, episode_code: code,
+          file_ids: JSON.stringify(decodeIds(payload.fileIds)), size_bytes: payload.sizeBytes, quality: payload.quality, run_id: payload.runId,
+          recorded_at: payload.recordedAt, file_status: payload.fileStatus, verified_at: payload.verifiedAt,
+          subtitle_files: JSON.stringify(payload.subtitleFiles ?? []), binding_source: payload.bindingSource };
+        this.put("episode_copies", row);
+        const bucket = this.seasonBucket(season);
+        const group = this.copyRows.get(bucket) ?? new Map();
+        group.set(code, row);
+        this.copyRows.set(bucket, group);
+        break;
+      }
+      case "progress": {
+        if (!raw) { this.remove("playback_progress", existing); break; }
+        if (![payload.positionTicks, payload.durationTicks].every(v => typeof v === "string" && /^\d{1,19}$/.test(v) && BigInt(v) <= 9223372036854775807n)) {
+          throw new Error("Invalid synced playback ticks");
+        }
+        const row = { account_id: this.accountId, tmdb_id: payload.tmdbId, media_type: existing?.media_type ?? payload.mediaType,
+          season_number: payload.seasonNumber, episode_number: payload.episodeNumber, position_ticks: payload.positionTicks, duration_ticks: payload.durationTicks,
+          played: payload.played, play_count: payload.playCount, last_played_at: payload.lastPlayedAt, reset_at: payload.resetAt ?? null };
+        if (!mediaTypes.has(text(row.media_type)) || progressKey(row) !== key) throw new Error("Invalid synced playback identity");
+        this.put("playback_progress", row);
+        break;
+      }
+      case "subtitle": {
+        if (!raw) { this.remove("local_subtitles", existing); break; }
+        const ext = text(payload.ext), sha256 = text(payload.sha256);
+        if (!mediaTypes.has(text(payload.media_type)) || !subtitleExtensions.has(ext) || !sanitizeSubtitleFileName(text(payload.file_name)) ||
+            !/^[a-f0-9]{64}$/.test(sha256) || subtitleKey(payload) !== key) throw new Error("Invalid synced subtitle metadata");
+        const id = existing?.id ?? `lsub_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+        // Keep local storage paths and IDs out of the encrypted portable envelope.
+        const hash = wireHash(this.accountId).slice(0, 12);
+        this.put("local_subtitles", { ...payload, id, account_id: this.accountId,
+          storage_key: existing?.storage_key ?? `${hash}/${payload.media_type}_${Number(payload.tmdb_id)}/${payload.media_type === "movie" ? "movie" : `s${Number(payload.season_number)}`}/${id}.${ext}` });
+        break;
+      }
+      case "connector": {
+        if (!validConnectorId(key) || (raw && payload.id !== key)) throw new Error("Invalid synced connector ID");
+        const registry = this.registry();
+        const prior = registry.items.find(item => item.id === key);
+        registry.items = registry.items.filter(item => item.id !== key);
+        if (raw) {
+          registry.items.push({ ...payload, ...(prior?.lastHealth && prior.origin === payload.origin ? { lastHealth: prior.lastHealth } : {}) });
+        } else this.settings.delete(SECRET + key);
+        registry.rev++;
+        this.settings.set(REGISTRY, JSON.stringify(registry));
+        break;
+      }
+      case "connector_secret": {
+        if (!validConnectorId(key)) throw new Error("Invalid synced connector secret ID");
+        if (!raw) this.settings.delete(SECRET + key);
+        else {
+          const item = this.registry().items.find(it => it.id === key);
+          if (item?.hasToken && item.origin === payload.origin && typeof payload.token === "string" && payload.v === 1) {
+            this.settings.set(SECRET + key, JSON.stringify({ v: 1, origin: payload.origin, token: payload.token }));
+          }
+        }
+        break;
+      }
+      case "setting": {
+        if (!prefs.has(key)) return;
+        if (!raw) this.settings.delete(key);
+        else if (typeof payload.value === "string") {
+          if (key === "drive_order") {
+            const ids = array(json(payload.value)).map(drive => this.localStorage(text(drive)));
+            if (ids.every(id => id !== undefined)) this.settings.set(key, JSON.stringify(ids));
+          } else this.settings.set(key, payload.value);
+        }
+        break;
+      }
+    }
+  }
+
+  private writeTitle(key: string, payload: MediaTitle): SyncProjectionRow {
+    if (!mediaTypes.has(payload.type) || !Number.isSafeInteger(payload.tmdbId) || titleKeyOf(payload) !== key) throw new Error("Invalid synced title identity");
+    const id = this.titles.get(key)?.id ?? `tmdb_${toMediaNamespace(payload.type)}_${payload.tmdbId}`;
+    const row = { id, payload: JSON.stringify({ ...payload, id }) };
+    this.put("media_titles", row);
+    this.indexTitle(row);
+    return row;
+  }
+
+  changes(): SyncProjectionCommit["changes"] {
+    this.tables.account_settings.clear();
+    for (const [key, value] of this.settings) this.put("account_settings", { account_id: this.accountId, key, value });
+    const adds: Array<SyncProjectionCommit["changes"][number]> = [], removes: typeof adds = [];
+    for (const table of syncProjectionTables) {
+      const before = new Map(this.before[table].map(row => [pk(table, row), row]));
+      for (const [key, after] of this.tables[table]) {
+        const prior = before.get(key);
+        before.delete(key);
+        if (JSON.stringify(prior) !== JSON.stringify(after)) adds.push({ table, ...(prior ? { before: prior } : {}), after });
+      }
+      for (const old of before.values()) removes.push({ table, before: old });
+    }
+    return [...adds, ...removes.reverse()];
+  }
+}
+
+const validConnectorId = (value: string) => /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(value);
+
+export function projectEpisodeChanges(next: EpisodePayload, previous: EpisodePayload | null, hlc: string): EpisodePayload {
+  const episodes: Record<string, EpisodeStatePayload> = { ...next.episodes };
+  for (const [code, old] of Object.entries(previous?.episodes ?? {})) {
+    if (!Object.hasOwn(episodes, code)) episodes[code] = old.deleted ? old : { ...old, status: "missing", deleted: true, verifiedFileIds: [], resetAt: hlc };
+  }
+  return { episodes };
+}

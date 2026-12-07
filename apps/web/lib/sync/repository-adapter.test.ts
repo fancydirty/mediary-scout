@@ -1,0 +1,274 @@
+import Database from "better-sqlite3";
+import { randomUUID } from "node:crypto";
+import pg from "pg";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  DEFAULT_ACCOUNT_ID, PostgresWorkflowRepository, SqliteWorkflowRepository, saveLocalSubtitleFile, readLocalSubtitleFile,
+  deleteLocalSubtitleFileAndRecord, type WorkflowRepository,
+} from "@media-track/workflow";
+import { deriveVaultKeys, generateMasterSyncKey, MediarySyncHttpClient, runSyncCycle } from "@media-track/workflow/sync";
+import { workerFixture } from "./test-worker";
+import { RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
+import { defaultWorkspace, loadCueWorkspace, readTokenFor } from "../cue/cue-workspace";
+
+const accountId = DEFAULT_ACCOUNT_ID;
+const configKey = "sync:v1:local_config";
+const now = "2026-03-11T12:00:00.000Z";
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const clean of cleanups.splice(0).reverse()) await clean(); });
+
+function sqlite() {
+  const sql = new Database(":memory:");
+  cleanups.push(() => { sql.close(); });
+  return { sql, repo: new SqliteWorkflowRepository(sql) };
+}
+
+const title = { id: "tmdb_tv_701", type: "anime" as const, tmdbId: 701, title: "Sync Show", originalTitle: "Sync Show", year: 2025, aliases: ["one"] };
+const longestId = "987654321234567890";
+const watch = { accountId, tmdbId: title.tmdbId, mediaType: title.type, seasonNumber: 1, episodeNumber: 1,
+  positionTicks: 15_000_000, durationTicks: 20_000_000, played: true, playCount: 1, lastPlayedAt: now };
+const driveList = [
+  ["pan115", { cookie: "UID=one" }], ["quark", { cookie: "UID=two; __puus=local-only", streamHeaders: { Authorization: "private" } }],
+  ["uc", { cookie: "UID=three; __puus=other" }], ["guangya", { accessToken: "AT", refreshToken: "RT", deviceId: "phone" }],
+  ["pan123", { token: "123-source" }], ["tianyi", { accessToken: "TAT", refreshToken: "TRT", sson: "SSO", sessionKey: "local-session", sessionSecret: "local-secret", familySessionKey: "local-family" }],
+] as const;
+
+async function setupSync() {
+  const worker = workerFixture();
+  cleanups.push(worker.close);
+  const keys = await deriveVaultKeys(generateMasterSyncKey());
+  const client = new MediarySyncHttpClient("https://sync.example", keys, worker.transport);
+  const folder = await mkdtemp(join(tmpdir(), "mediary-sync-test-"));
+  cleanups.push(() => rm(folder, { recursive: true, force: true }));
+  const a = sqlite(), b = sqlite();
+  const rootA = join(folder, "a"), rootB = join(folder, "b");
+  const run = (repo: WorkflowRepository, deviceId: string, rootDir: string, pageSize = 3) => runSyncCycle({
+    adapter: new RepositorySyncAdapter(repo, accountId, deviceId, { rootDir }), keys, client, deviceId, pageSize,
+  });
+  return { a, b, worker, rootA, rootB, run, cycleA: () => run(a.repo, "device-a", rootA), cycleB: () => run(b.repo, "device-b", rootB) };
+}
+
+function seedSeason(sql: Database.Database, id: string, storageId: string, number = 1) {
+  sql.prepare("INSERT OR IGNORE INTO media_titles VALUES (?, ?)").run(title.id, JSON.stringify(title));
+  sql.prepare("INSERT INTO tracked_seasons (id, media_title_id, account_id, connected_storage_id, payload) VALUES (?, ?, ?, ?, ?)")
+    .run(id, title.id, accountId, storageId, JSON.stringify({ id, mediaTitleId: title.id, seasonNumber: number,
+      status: "active", qualityPreference: "any", storageDirectoryId: "folder", totalEpisodes: 8, latestAiredEpisode: 2, latestAiredSource: "tmdb" }));
+}
+
+async function writeWorkspace(repo: SqliteWorkflowRepository, notes: Record<string, string>) {
+  const files = defaultWorkspace().map(f => ({ ...f, content: notes[f.path] ?? f.content }));
+  const extra = Object.entries(notes).filter(([path]) => path.startsWith("memories/")).map(([path, content]) => ({
+    ...files[0]!, path, slug: path.slice(9, -3), kind: "memory" as const, title: path.slice(9, -3), subtitle: "", summary: "",
+    builtin: false, resettable: false, deletable: true, content,
+  }));
+  const index = [...files, ...extra].map(({ content, ...meta }) => ({ ...meta, readToken: readTokenFor(content) }));
+  await repo.setAccountSettingsBatch(accountId, [
+    ...[...files, ...extra].map(f => ({ key: `cue:ws:${f.kind === "root" ? "root" : "mem"}:${f.slug}`, value: f.content })),
+    { key: "cue:ws:index", value: JSON.stringify(index) }, { key: "cue:ws:v2_migrated", value: "1" },
+  ]);
+}
+
+function workspaceEdit(repo: SqliteWorkflowRepository, name: string, content: string) {
+  return repo.setAccountSetting(accountId, `cue:ws:mem:${name}`, content);
+}
+
+describe("two SQLite replicas through the real Worker", () => {
+  it("remaps a multi-drive library, progress resets, subtitle blobs, Cue files, connectors and drive policy across small pages", async () => {
+    const { a, b, rootA, rootB, worker, cycleA, cycleB } = await setupSync();
+    for (const [provider, payload] of driveList) await a.repo.upsertConnectedStorage({ id: `cs_a_${provider}`, accountId, provider,
+      providerUid: `${provider}-uid`, payload: { ...payload, meta: { credentialEpoch: 2 } }, label: provider, rootCid: "root", createdAt: now });
+    await b.repo.upsertConnectedStorage({ id: "cs_b_pan123", accountId, provider: "pan123", providerUid: "pan123-uid",
+      payload: { token: "LOCAL ONLY", meta: { credentialEpoch: 88 } }, label: "pan123", rootCid: "root", createdAt: now });
+    await b.repo.setAccountSetting(accountId, "sync:v1:drive_modes", JSON.stringify({ "123:pan123-uid": "local_override" }));
+    await a.repo.setConnectedStorageStatus("cs_a_pan115", "frozen", "private freeze", now);
+    seedSeason(a.sql, "original-season", "cs_a_pan115");
+    seedSeason(a.sql, "second-season", "cs_a_tianyi");
+    const ep = { trackedSeasonId: "original-season", episodeCode: "S01E01", airDate: now, title: "Pilot", airStatus: "aired",
+      obtained: true, metadataStatus: "confirmed", verifiedFileIds: [longestId] };
+    a.sql.prepare("INSERT INTO episode_states (tracked_season_id, connected_storage_id, episode_code, payload) VALUES (?, ?, ?, ?)")
+      .run(ep.trackedSeasonId, "cs_a_pan115", ep.episodeCode, JSON.stringify(ep));
+    a.sql.prepare("INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, run_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(ep.trackedSeasonId, ep.episodeCode, "cs_a_pan115", JSON.stringify([longestId]), "local-run", now);
+    await a.repo.upsertPlaybackProgress(watch);
+    const srt = new TextEncoder().encode("1\n00:00:01,000 --> 00:00:02,000\nSecret subtitle line\n");
+    const subtitle = (await saveLocalSubtitleFile({ repository: a.repo, rootDir: rootA, accountId, tmdbId: title.tmdbId,
+      mediaType: title.type, seasonNumber: 1, episodeCode: ep.episodeCode, rawBytes: srt, fileName: "Sync.S01E01.eng.forced.srt", source: "upload" })).subtitle;
+    await writeWorkspace(a.repo, { "SOUL.md": "# Sync soul", "memories/films.md": "# Films\n\nCommon base" });
+    const connectorId = "df152e7e-7c21-4d31-a05f-47be3c1b558b";
+    const origin = "https://resource.example";
+    await a.repo.setAccountSettingsBatch(accountId, [
+      { key: "discovery:v1:registry", value: JSON.stringify({ v: 1, rev: 2, items: [{ id: connectorId, origin, baseUrl: origin, hasToken: true, enabled: true }] }) },
+      { key: `discovery:v1:secret:${connectorId}`, value: JSON.stringify({ v: 1, origin, token: "private-token" }) },
+      { key: "virtual_emby_token", value: "NEVER SYNC" }, { key: "patrol_concurrency", value: "4" },
+      { key: "drive_order", value: JSON.stringify(["cs_a_tianyi", "cs_a_pan115"]) },
+    ]);
+    await a.repo.appendMuseMessage({ id: "muse-message", accountId, role: "user", partsJson: '[{"type":"text","text":"hi"}]', channel: "web", createdAt: now });
+    await a.repo.upsertUserMemory({ id: "memory-id", accountId, key: "taste", content: "indie movies", updatedAt: now });
+    await a.repo.upsertMuseThread({ accountId, summary: "Previously discussed indie films", compactedThroughId: "muse-message", compactedCount: 1, updatedAt: now });
+    await a.repo.upsertMuseSpace({ id: "space-id", accountId, slug: "indie", title: "Indie films", kind: "collection", specJson: "{}", pinned: true, status: "active", updatedAt: now });
+    await a.repo.upsertAgentMemory({ accountId, titleKey: title.id, now, entry: { scope: "title", name: "test-memory", kind: "drive", description: "Drive-specific note", body: "Note", provider: "cs_a_pan115" } });
+    await a.repo.recordDeadLink({ key: "115:dead", kind: "pan115", reason: "not found", permanent: true, now });
+    a.sql.prepare("INSERT INTO user_messages (id, account_id, drive, title_key, body, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("request-id", accountId, "cs_a_pan115", title.id, "Bad audio", "pending", now, now);
+    a.sql.prepare("INSERT INTO rejected_resources (id, account_id, title_key, episode, label, reason, message_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("rejected-id", accountId, title.id, ep.episodeCode, "wrong copy", "bad audio", "request-id", now);
+    a.sql.prepare("INSERT INTO episode_sources (account_id, drive, title_key, episode, label, run_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(accountId, "cs_a_pan115", title.id, ep.episodeCode, "source", "local-run", now);
+    await cycleA();
+    await cycleB();
+    const storages = await b.repo.listConnectedStorages(accountId);
+    const byProvider = Object.fromEntries(storages.map(d => [d.provider, d]));
+    expect(storages).toHaveLength(6);
+    expect(byProvider.pan115).toMatchObject({ status: "active", frozenAt: null, frozenReason: null });
+    expect(byProvider.pan115!.id).not.toBe("cs_a_pan115");
+    expect(byProvider.quark!.payload).toEqual({ cookie: "UID=two", meta: { credentialEpoch: 2 } });
+    expect(byProvider.uc!.payload).toEqual({ cookie: "UID=three", meta: { credentialEpoch: 2 } });
+    expect(byProvider.pan123).toMatchObject({ id: "cs_b_pan123", payload: { token: "LOCAL ONLY", meta: { credentialEpoch: 88 } } });
+    expect(byProvider.tianyi!.payload).toEqual({ accessToken: "TAT", refreshToken: "TRT", sson: "SSO", meta: { credentialEpoch: 2 } });
+    expect((await b.repo.getSyncStateRecord({ accountId, coll: "drive", logicalKey: "123:pan123-uid" }))!.envelopeJson).not.toContain("LOCAL ONLY");
+    expect(await b.repo.getAccountSetting(accountId, "virtual_emby_token")).toBeNull();
+    expect(await b.repo.getAccountSetting(accountId, "patrol_concurrency")).toBe("4");
+    expect(JSON.parse((await b.repo.getAccountSetting(accountId, "drive_order"))!)).toEqual([byProvider.tianyi!.id, byProvider.pan115!.id]);
+    expect(await b.repo.getAccountSetting(accountId, `discovery:v1:secret:${connectorId}`)).toContain("private-token");
+    expect(await b.repo.getAccountSetting(accountId, "discovery:v1:registry")).toContain(connectorId);
+    expect(await b.repo.listUserMemories(accountId)).toEqual([expect.objectContaining({ content: "indie movies" })]);
+    expect(await b.repo.listMuseMessages(accountId)).toEqual([expect.objectContaining({ id: "muse-message" })]);
+    expect(await b.repo.getMuseThread(accountId)).toMatchObject({ compactedThroughId: "muse-message", summary: "Previously discussed indie films" });
+    expect(await b.repo.listMuseSpaces(accountId)).toEqual([expect.objectContaining({ slug: "indie", pinned: true })]);
+    expect(await b.repo.listAgentMemories({ accountId, scope: "title", titleKey: title.id })).toEqual([expect.objectContaining({ body: "Note", provider: byProvider.pan115!.id })]);
+    expect(await b.repo.listRejectedResources({ accountId, titleKey: title.id })).toEqual([expect.objectContaining({ label: "wrong copy", messageId: "request-id" })]);
+    expect(await b.repo.listDeadLinkKeys()).toEqual(["115:dead"]);
+    const work = { accountId, titleKey: title.id, drive: byProvider.pan115!.id };
+    expect(await b.repo.listUserMessages(work)).toEqual([expect.objectContaining({ body: "Bad audio", status: "pending" })]);
+    expect(await b.repo.listEpisodeSources(work)).toEqual([expect.objectContaining({ label: "source" })]);
+    const seasons = await b.repo.listTrackedSeasonStates(accountId);
+    expect(seasons).toHaveLength(2);
+    const installed = seasons.find(s => s.connectedStorageId === byProvider.pan115!.id)!;
+    expect(installed.season.id).not.toBe("original-season");
+    expect(installed.episodes[0]?.verifiedFileIds).toEqual([longestId]);
+    expect(await b.repo.listEpisodeCopies(installed.season.id)).toEqual([expect.objectContaining({ storageId: byProvider.pan115!.id, fileIds: [longestId] })]);
+    expect(await b.repo.getPlaybackProgress(watch)).toMatchObject({ played: true, positionTicks: 15_000_000 });
+    const [local] = await b.repo.listAllLocalSubtitles(accountId);
+    expect(local).toMatchObject({ sha256: subtitle.sha256, language: subtitle.language, isForced: subtitle.isForced });
+    const bytes = await readLocalSubtitleFile({ rootDir: rootB, storageKey: local!.storageKey });
+    expect(bytes).toEqual(await readLocalSubtitleFile({ rootDir: rootA, storageKey: subtitle.storageKey }));
+    expect(worker.blobs.size).toBe(1);
+    expect(new TextDecoder().decode([...worker.blobs.values()][0])).not.toContain("Secret subtitle line");
+    expect(await b.repo.getAccountSetting(accountId, "cue:ws:root:soul")).toBe("# Sync soul");
+    expect(await b.repo.getAccountSetting(accountId, "cue:ws:root:memory")).toContain("memories/films.md");
+
+    // A completed request must not regress to pending, or lose its reply when
+    // B authors a newer pending edit while disconnected.
+    const reply = { results: [], oldFiles: [], runId: "completion-run" };
+    a.sql.prepare("UPDATE user_messages SET status = 'done', reply = ?, run_id = ?, processed_at = ? WHERE id = ?")
+      .run(JSON.stringify(reply), reply.runId, now, "request-id");
+    await cycleA();
+    b.sql.prepare("UPDATE user_messages SET body = ? WHERE id = ?").run("Bad audio, episode one", "request-id");
+    await cycleB();
+    expect(await b.repo.listUserMessages(work)).toEqual([expect.objectContaining({ status: "done", processedAt: now, reply })]);
+
+    // B's position moves backward without reset; the merge retains the high copy.
+    await b.repo.upsertPlaybackProgress({ ...watch, played: false, positionTicks: 7_000_000 });
+    await cycleB();
+    await cycleA();
+    expect(await a.repo.getPlaybackProgress(watch)).toMatchObject({ positionTicks: 15_000_000 });
+    // A later explicit reset survives out-of-order old progress and a new adapter.
+    await a.repo.upsertPlaybackProgress({ ...watch, positionTicks: 0, played: false });
+    await cycleA();
+    await cycleB();
+    expect(await b.repo.getPlaybackProgress(watch)).toMatchObject({ played: false, positionTicks: 0, resetAt: expect.any(String) });
+
+    await workspaceEdit(a.repo, "films", "# Films\n\nBranch A");
+    await workspaceEdit(b.repo, "films", "# Films\n\nBranch B");
+    await cycleA();
+    await cycleB();
+    const files = await loadCueWorkspace(b.repo, accountId);
+    const conflict = files.find(f => f.path.includes("films-conflict-"));
+    expect(conflict?.content).toMatch(/Branch [AB]/);
+    expect(files.find(f => f.path === "MEMORY.md")?.content).toContain(conflict!.path);
+    const state = await b.repo.getSyncStateRecord({ accountId, coll: "workspace", logicalKey: "memories/films.md" });
+    expect(JSON.parse(state!.envelopeJson).mergeState).toEqual(expect.arrayContaining([
+      expect.objectContaining({ payload: expect.objectContaining({ content: "# Films\n\nBranch A" }) }),
+      expect.objectContaining({ payload: expect.objectContaining({ content: "# Films\n\nBranch B" }) }),
+    ]));
+    await cycleA();
+    await cycleB();
+    expect((await loadCueWorkspace(b.repo, accountId)).filter(f => f.path.includes("films-conflict-")).length).toBe(1);
+
+    const target = byProvider.tianyi!;
+    await b.repo.upsertConnectedStorage({ ...target, payload: { ...(target.payload as object), sessionKey: "b-session", sessionSecret: "b-secret" } });
+    await b.repo.setConnectedStorageStatus(target.id, "frozen", "old", now);
+    const tianyi = (await a.repo.findConnectedStorageByUid("tianyi", "tianyi-uid"))!;
+    await a.repo.upsertConnectedStorage({ ...tianyi, payload: { accessToken: "TAT", refreshToken: "TRT2", meta: { credentialEpoch: 3 } } });
+    await cycleA(); await cycleB();
+    expect(await b.repo.findConnectedStorageByUid("tianyi", "tianyi-uid")).toMatchObject({ status: "active", payload: { sessionKey: "b-session", refreshToken: "TRT2" } });
+    await a.repo.upsertConnectedStorage({ ...tianyi, payload: { accessToken: "TAT-new", refreshToken: "TRT3", meta: { credentialEpoch: 4 } } });
+    await cycleA(); await cycleB();
+    expect((await b.repo.findConnectedStorageByUid("tianyi", "tianyi-uid"))?.payload).toEqual({ accessToken: "TAT-new", refreshToken: "TRT3", meta: { credentialEpoch: 4 } });
+
+    await a.repo.untrackTitle(title.tmdbId, { accountId, connectedStorageId: "cs_a_pan115" }, "tv", 1);
+    await deleteLocalSubtitleFileAndRecord({ repository: a.repo, rootDir: rootA, accountId, id: subtitle.id });
+    await cycleA(); await cycleB();
+    expect(await b.repo.listAllLocalSubtitles(accountId)).toEqual([]);
+    expect(await readLocalSubtitleFile({ rootDir: rootB, storageKey: local!.storageKey })).toBeNull();
+    expect((await b.repo.listTrackedSeasonStates(accountId)).map(s => s.connectedStorageId)).toEqual([target.id]);
+    await cycleA(); await cycleB();
+    expect((await cycleA()).pushed).toBe(0);
+    expect((await cycleB()).pushed).toBe(0);
+  });
+
+  it.runIf(!!process.env.MEDIA_TRACK_TEST_SYNC_POSTGRES_URL)("converges between SQLite and PostgreSQL on the same Worker", async () => {
+    const { a, rootB, cycleA, run } = await setupSync();
+    const connectionString = process.env.MEDIA_TRACK_TEST_SYNC_POSTGRES_URL!;
+    const schema = `sync_${randomUUID().replace(/-/g, "")}`;
+    const admin = new pg.Pool({ connectionString });
+    cleanups.push(() => admin.end());
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    cleanups.push(async () => { await admin.query(`DROP SCHEMA ${schema} CASCADE`); });
+    const pool = new pg.Pool({ connectionString, options: `-c search_path=${schema}` });
+    const postgres = new PostgresWorkflowRepository(pool);
+    cleanups.push(() => postgres.close());
+    await a.repo.upsertConnectedStorage({ accountId, id: "cs_sqlite", provider: "pan115", providerUid: "1234",
+      label: "scan", payload: { cookie: "UID=1234", meta: { credentialEpoch: 1 } }, rootCid: "001", createdAt: now });
+    seedSeason(a.sql, "local-season", "cs_sqlite");
+    await a.repo.upsertPlaybackProgress(watch);
+    // Decimal ticks use the same wire representation even outside Number's safe range.
+    a.sql.prepare("UPDATE playback_progress SET duration_ticks = ?").run(987654321234567890n);
+    await cycleA();
+    await run(postgres, "postgres", rootB);
+    const drive = (await postgres.listConnectedStorages(accountId))[0]!;
+    expect(drive).toMatchObject({ provider: "pan115", providerUid: "1234", rootCid: "001", status: "active" });
+    expect(await postgres.listTrackedSeasonStates(accountId)).toEqual([expect.objectContaining({ connectedStorageId: drive.id })]);
+    expect((await postgres.readSyncProjection(accountId)).playback_progress[0]!.duration_ticks).toBe(longestId);
+    const state = (await postgres.getSyncStateRecord({ accountId, coll: "drive", logicalKey: "115:1234" }))!;
+    expect(await postgres.upsertSyncStateRecord({ ...state, expectedLocalHash: null })).toBe(false);
+    expect(await postgres.upsertSyncStateRecord({ ...state, expectedLocalHash: "changed" })).toBe(false);
+    await postgres.upsertConnectedStorage({ ...drive, payload: { cookie: "UID=1234; CID=new", meta: { credentialEpoch: 2 } } });
+    await run(postgres, "postgres", rootB);
+    await cycleA();
+    expect(await a.repo.findConnectedStorageByUid("pan115", "1234")).toMatchObject({ id: "cs_sqlite", payload: { meta: { credentialEpoch: 2 } } });
+    await a.repo.untrackTitle(title.tmdbId, { accountId, connectedStorageId: "cs_sqlite" }, "tv", 1);
+    await cycleA();
+    await run(postgres, "postgres", rootB);
+    expect(await postgres.listTrackedSeasonStates(accountId)).toEqual([]);
+  });
+
+  it("does not commit a remote page when an application row raced the snapshot", async () => {
+    const { a } = await setupSync();
+    await a.repo.setAccountSetting(accountId, "patrol_concurrency", "2");
+    const adapter = new RepositorySyncAdapter(a.repo, accountId, "racer");
+    const checkpoint = await adapter.loadCheckpoint();
+    const local = (await adapter.getLocalRecord("setting", "patrol_concurrency"))!;
+    const envelope = { ...local.envelope, payload: { value: "8" } };
+    await a.repo.setAccountSetting(accountId, "patrol_concurrency", "3");
+    await expect(adapter.applyRemoteBatch({ blobs: [], workspaceConflicts: [], checkpoint: { ...checkpoint, cursor: 20 }, records: [
+      { ...local, envelope, expectedLocalHash: local.localHash, remoteRev: 8, pushedHash: "remote" },
+    ] })).rejects.toBeInstanceOf(SyncLocalRaceError);
+    expect(await a.repo.getAccountSetting(accountId, "patrol_concurrency")).toBe("3");
+    expect(JSON.parse((await a.repo.getAccountSetting(accountId, configKey))!).cursor).toBe(0);
+    expect(await a.repo.getSyncStateRecord({ accountId, coll: "setting", logicalKey: "patrol_concurrency" })).toMatchObject({ remoteRev: 0 });
+  });
+});

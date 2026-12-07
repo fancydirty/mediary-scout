@@ -270,7 +270,152 @@ export type WorkflowRunReservationResult =
       status: "not_tracked";
     };
 
+export interface SyncStateKey { accountId: string; coll: string; logicalKey: string }
+export interface SyncStateRow extends SyncStateKey {
+  remoteRev: number;
+  localHash: string;
+  pushedHash: string | null;
+  envelopeJson: string;
+  updatedAt: string;
+  /** Hash of materialized application data, which can differ from the wire projection. */
+  projectionHash?: string | null;
+}
+export type SyncStateWrite = SyncStateRow & { expectedLocalHash?: string | null };
+export type SyncStateReceipt = SyncStateKey & Pick<SyncStateRow, "remoteRev" | "pushedHash">;
+
+export const syncStateKey = ({ accountId, coll, logicalKey }: SyncStateKey) => JSON.stringify([accountId, coll, logicalKey]);
+
+// Only this explicitly enumerated projection can be read/written by the sync adapter.
+// It uses DB-shaped rows so the same diff/transaction works on both SQL engines.
+export const SYNC_PROJECTION_TABLES = {
+  media_titles: ["id", "payload"],
+  tracked_seasons: ["id connected_storage_id", "account_id media_title_id payload"],
+  episode_states: ["tracked_season_id connected_storage_id episode_code", "payload"],
+  episode_copies: ["tracked_season_id episode_code storage_id", "file_ids size_bytes quality run_id recorded_at file_status verified_at subtitle_files binding_source"],
+  connected_storages: ["id", "account_id provider provider_uid label payload root_cid movies_cid tv_cid anime_cid status frozen_reason frozen_at created_at"],
+  playback_progress: ["account_id tmdb_id media_type season_number episode_number", "position_ticks duration_ticks played play_count last_played_at reset_at"],
+  local_subtitles: ["id", "account_id tmdb_id media_type season_number episode_code file_name storage_key ext codec language title is_forced is_hearing_impaired size_bytes sha256 source source_ref created_at"],
+  account_settings: ["account_id key", "value"],
+  muse_messages: ["id", "account_id role parts_json channel created_at"],
+  muse_threads: ["account_id", "summary compacted_through_id compacted_through_created_at last_prompt_tokens compacted_count updated_at"],
+  muse_spaces: ["account_id slug", "id title kind spec_json pinned status updated_at"],
+  agent_memories: ["account_id scope title_key name", "id description kind body provider created_at updated_at last_used_at source_run_id"],
+  user_memories: ["account_id key", "id content updated_at"],
+  rejected_resources: ["id", "account_id title_key episode link_key label size_bytes reason message_id created_at"],
+  episode_sources: ["account_id drive title_key episode", "link_key label size_bytes run_id recorded_at"],
+  dead_links: ["key", "kind reason permanent expires_at recorded_at"],
+  user_messages: ["id", "account_id drive title_key body episode_tags status urgent run_id reply created_at updated_at processed_at"],
+} as const;
+export const SYNC_LOCAL_CONFIG_KEY = "sync:v1:local_config";
+export const SYNC_PREFERENCE_KEYS = ["quality_preference", "subtitle_preference", "preferred_language", "selection_preference",
+  "daily_sweep_times", "patrol_concurrency", "virtual_emby_enabled", "agent_memory_enabled", "drive_order"] as const;
+export type SyncProjectionTable = keyof typeof SYNC_PROJECTION_TABLES;
+export type SyncProjectionRow = Record<string, unknown>;
+export type SyncProjection = Record<SyncProjectionTable, SyncProjectionRow[]>;
+export interface SyncProjectionCommit {
+  accountId: string;
+  expected: SyncProjection;
+  changes: readonly { table: SyncProjectionTable; before?: SyncProjectionRow; after?: SyncProjectionRow }[];
+  states: readonly SyncStateWrite[];
+}
+
+export const syncProjectionTables = Object.keys(SYNC_PROJECTION_TABLES) as SyncProjectionTable[];
+export function readSyncProjectionSql(table: SyncProjectionTable, param: string): string {
+  const columns = SYNC_PROJECTION_TABLES[table].join(" ").split(" ");
+  const select = columns.map(c => ["position_ticks", "duration_ticks", "size_bytes"].includes(c) ? `CAST(t.${c} AS TEXT) AS ${c}` : `t.${c}`).join(", ");
+  const seasonScope = `s.account_id = ${param}`;
+  const where = table === "media_titles" ? `EXISTS (SELECT 1 FROM tracked_seasons s WHERE s.media_title_id = t.id AND ${seasonScope})`
+    : table === "episode_states" || table === "episode_copies" ? `EXISTS (SELECT 1 FROM tracked_seasons s WHERE s.id = t.tracked_season_id AND s.connected_storage_id = t.${table === "episode_states" ? "connected_storage_id" : "storage_id"} AND ${seasonScope})`
+    // dead_links is instance-global; only the owner/default vault may export it.
+    : table === "dead_links" ? `${param} = 'acct_default'` : `t.account_id = ${param}`;
+  const settingFilter = table !== "account_settings" ? "" : ` AND (t.key IN (${[...SYNC_PREFERENCE_KEYS,
+    SYNC_LOCAL_CONFIG_KEY, "sync:v1:drive_modes", "muse:brain:proactive", "discovery:v1:registry", "cue:ws:index", "cue:ws:v2_migrated"].map(key => `'${key}'`).join(", ")})
+    OR t.key LIKE 'cue:ws:root:%' OR t.key LIKE 'cue:ws:mem:%' OR t.key LIKE 'discovery:v1:secret:%')`;
+  return `SELECT ${select} FROM ${table} t WHERE ${where}${settingFilter} ORDER BY ${SYNC_PROJECTION_TABLES[table][0].split(" ").join(", ")}`;
+}
+
+export interface SyncProjectionStatement { sql: string; values: unknown[]; guardEmpty?: boolean }
+export function syncProjectionStatements(change: SyncProjectionCommit["changes"][number], sqlite: boolean): SyncProjectionStatement[] {
+  const { table, before, after } = change;
+  const [keys, fields] = SYNC_PROJECTION_TABLES[table].map(s => s.split(" ")) as [string[], string[]];
+  const param = (i: number) => sqlite ? `?${i + 1}` : `$${i + 1}`;
+  const where = (cols: string[]) => cols.map((c, i) => `${c} = ${param(i)}`).join(" AND ");
+  const value = (c: string, row: SyncProjectionRow) => {
+    const val = row[c];
+    return sqlite && typeof val === "boolean" ? Number(val) : val ?? null;
+  };
+  if (after) {
+    const cols = [...keys, ...fields];
+    if (before) {
+      const changed = fields.filter(c => before[c] !== after[c]);
+      if (!changed.length) return [];
+      return [{ sql: `UPDATE ${table} SET ${changed.map((c, i) => `${c} = ${param(keys.length + i)}`).join(", ")} WHERE ${where(keys)}`,
+        values: [...keys.map(c => value(c, before)), ...changed.map(c => value(c, after))] }];
+    }
+    const conflict = table === "media_titles" ? " ON CONFLICT (id) DO NOTHING" : "";
+    return [{ sql: `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map((_, i) => param(i)).join(", ")})${conflict}`,
+      values: cols.map(c => value(c, after)) }];
+  }
+  if (!before) return [];
+  const removal = { sql: `DELETE FROM ${table} WHERE ${where(keys)}`, values: keys.map(c => value(c, before)) };
+  if (table === "media_titles") {
+    removal.sql += " AND NOT EXISTS (SELECT 1 FROM tracked_seasons s WHERE s.media_title_id = media_titles.id)";
+  }
+  if (table !== "tracked_seasons") return [removal];
+  const json = (field: string) => sqlite ? `json_extract(payload, '$.${field}')` : `payload->>'${field}'`;
+  const work = `account_id = ${param(0)} AND connected_storage_id = ${param(1)}`;
+  const scope = `${work} AND tracked_season_id = ${param(2)}`;
+  const values = [before.account_id, before.connected_storage_id, before.id];
+  const title = before.media_title_id;
+  const messageDrive = before.connected_storage_id === UNSCOPED_STORAGE ? "" : before.connected_storage_id;
+  const remaining = `EXISTS (SELECT 1 FROM tracked_seasons s WHERE s.account_id = ${param(0)} AND s.media_title_id = ${param(2)} AND s.connected_storage_id = ${param(3)})`;
+  const request = `account_id = ${param(0)} AND drive = ${param(1)} AND title_key = ${param(2)}`;
+  const season = (typeof before.payload === "string" ? JSON.parse(before.payload) : before.payload) as TrackedSeason;
+  return [
+    { sql: `SELECT id FROM workflow_runs WHERE ${scope} AND ${json("status")} = 'running'`, values, guardEmpty: true },
+    { sql: `SELECT id FROM workflow_runs WHERE ${work} AND ${json("kind")} = 'replace_request' AND ${json("status")} IN ('queued', 'running')
+      AND tracked_season_id IN (SELECT id FROM tracked_seasons WHERE ${work} AND media_title_id = ${param(2)})`,
+      values: [before.account_id, before.connected_storage_id, title], guardEmpty: true },
+    ...["notifications", "transfer_attempts", "agent_decisions", "agent_steps", "resource_snapshots"].map(child => ({
+      sql: `DELETE FROM ${child} WHERE workflow_run_id IN (SELECT id FROM workflow_runs WHERE ${scope})`, values,
+    })),
+    { sql: `DELETE FROM workflow_runs WHERE ${scope}`, values },
+    removal,
+    { sql: `DELETE FROM pending_replacements WHERE ${request} AND (NOT ${remaining} OR episode LIKE ${param(4)})`,
+      values: [before.account_id, messageDrive, title, before.connected_storage_id, `S${String(season.seasonNumber).padStart(2, "0")}E%`] },
+    { sql: `UPDATE user_messages SET status = 'withdrawn' WHERE ${request} AND status = 'pending' AND NOT ${remaining}`,
+      values: [before.account_id, messageDrive, title, before.connected_storage_id] },
+    { sql: `DELETE FROM media_titles WHERE id = ${param(0)} AND NOT EXISTS (SELECT 1 FROM tracked_seasons WHERE media_title_id = ${param(0)})`, values: [title] },
+  ];
+}
+
+export const SYNC_STATE_COLUMNS = "account_id, coll, logical_key, remote_rev, local_hash, pushed_hash, envelope_json, updated_at, projection_hash";
+export const SYNC_STATE_SELECT = `SELECT account_id AS "accountId", coll, logical_key AS "logicalKey",
+  remote_rev AS "remoteRev", local_hash AS "localHash", pushed_hash AS "pushedHash", envelope_json AS "envelopeJson",
+  updated_at AS "updatedAt", projection_hash AS "projectionHash" FROM sync_state`;
+export function syncStateWriteStatement(row: SyncStateWrite, sqlite: boolean): SyncProjectionStatement {
+  const p = (i: number) => sqlite ? `?${i}` : `$${i}`;
+  const keys = [row.accountId, row.coll, row.logicalKey];
+  const fields = [row.remoteRev, row.localHash, row.pushedHash, row.envelopeJson, row.updatedAt, row.projectionHash ?? null];
+  const columns = SYNC_STATE_COLUMNS.split(", ").slice(3);
+  if (typeof row.expectedLocalHash === "string") return {
+    sql: `UPDATE sync_state SET ${columns.map((c, i) => `${c} = ${p(i + 4)}`).join(", ")} WHERE account_id = ${p(1)} AND coll = ${p(2)} AND logical_key = ${p(3)} AND local_hash = ${p(10)}`,
+    values: [...keys, ...fields, row.expectedLocalHash],
+  };
+  return { sql: `INSERT INTO sync_state (${SYNC_STATE_COLUMNS}) VALUES (${[...keys, ...fields].map((_, i) => p(i + 1)).join(", ")}) ON CONFLICT (account_id, coll, logical_key) DO ${row.expectedLocalHash === null ? "NOTHING" : `UPDATE SET ${columns.map(c => `${c} = excluded.${c}`).join(", ")}`}`,
+    values: [...keys, ...fields] };
+}
+
 export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, UserRequestStore {
+  getSyncStateRecord?(input: SyncStateKey): Promise<SyncStateRow | null>;
+  listSyncStateRecords?(accountId: string): Promise<SyncStateRow[]>;
+  upsertSyncStateRecord?(row: SyncStateWrite): Promise<boolean>;
+  markSyncStatePushed?(input: SyncStateReceipt): Promise<void>;
+  /** Optionally replace the local vault config atomically with dropping its receipts. */
+  clearSyncState?(accountId: string, replacementConfig?: string): Promise<void>;
+  readSyncProjection?(accountId: string): Promise<SyncProjection>;
+  commitSyncProjection?(batch: SyncProjectionCommit): Promise<SyncProjection | null>;
+  listAllLocalSubtitles?(accountId: string): Promise<LocalSubtitle[]>;
   saveWorkflowRunSnapshot(
     input: PersistWorkflowRunSnapshotInput & {
       /** Write the run only. The season's episode bucket stays as stored.
@@ -1012,6 +1157,39 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   private readonly episodeCopies = new Map<string, EpisodeCopy>();
   private readonly playbackProgress = new Map<string, PlaybackProgress>();
   private readonly localSubtitles = new Map<string, LocalSubtitle>();
+  private readonly syncStates = new Map<string, SyncStateRow>();
+
+  async getSyncStateRecord(key: SyncStateKey): Promise<SyncStateRow | null> {
+    const row = this.syncStates.get(syncStateKey(key));
+    return row ? { ...row } : null;
+  }
+
+  async listSyncStateRecords(accountId: string): Promise<SyncStateRow[]> {
+    return [...this.syncStates.values()].filter(row => row.accountId === accountId).map(row => ({ ...row }));
+  }
+
+  async upsertSyncStateRecord({ expectedLocalHash, ...row }: SyncStateWrite): Promise<boolean> {
+    const key = syncStateKey(row);
+    if (expectedLocalHash !== undefined && (this.syncStates.get(key)?.localHash ?? null) !== expectedLocalHash) return false;
+    this.syncStates.set(key, row);
+    return true;
+  }
+
+  async markSyncStatePushed(input: SyncStateReceipt): Promise<void> {
+    const key = syncStateKey(input);
+    const row = this.syncStates.get(key);
+    if (row) this.syncStates.set(key, { ...row, remoteRev: input.remoteRev, pushedHash: input.pushedHash });
+  }
+
+  async clearSyncState(accountId: string, replacementConfig?: string): Promise<void> {
+    for (const [key, row] of this.syncStates) if (row.accountId === accountId) this.syncStates.delete(key);
+    if (replacementConfig !== undefined) await this.setAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY, replacementConfig);
+  }
+
+  async listAllLocalSubtitles(accountId: string): Promise<LocalSubtitle[]> {
+    return [...this.localSubtitles.values()].filter(row => row.accountId === accountId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)).map(row => ({ ...row }));
+  }
   private readonly tmdbEnrichments = new Map<string, TmdbEnrichmentRecord>();
   private readonly museMessages = new Map<string, MuseMessageRecord>();
   private readonly museThreads = new Map<string, MuseThreadRecord>();
@@ -1575,6 +1753,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
   async upsertPlaybackProgress(entry: PlaybackProgress): Promise<void> {
     const key = playbackProgressKey(entry);
+    const resetAt = entry.resetAt === undefined ? this.playbackProgress.get(key)?.resetAt : entry.resetAt;
     this.playbackProgress.set(key, {
       accountId: entry.accountId,
       tmdbId: Math.trunc(entry.tmdbId),
@@ -1586,6 +1765,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       played: Boolean(entry.played),
       playCount: Math.max(0, Math.trunc(entry.playCount)),
       lastPlayedAt: entry.lastPlayedAt,
+      ...(resetAt == null ? {} : { resetAt }),
     });
   }
 

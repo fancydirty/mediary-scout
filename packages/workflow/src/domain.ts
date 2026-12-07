@@ -590,6 +590,8 @@ export interface PlaybackProgress {
   played: boolean;
   playCount: number;
   lastPlayedAt: string;
+  /** Hybrid logical clock of the last explicit watch-progress reset. */
+  resetAt?: string | null;
 }
 
 export type LocalSubtitleSource = "assrt" | "subdl" | "xunlei" | "upload" | "connector";

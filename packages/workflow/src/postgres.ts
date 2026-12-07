@@ -54,6 +54,8 @@ import {
   MUSE_THREAD_EPOCH_SETTING_KEY,
   MUSE_TOOL_CALL_SETTING_PREFIX,
   MUSE_VALID_SQL_PREDICATE,
+  readSyncProjectionSql, syncProjectionTables, syncProjectionStatements, SYNC_LOCAL_CONFIG_KEY, SYNC_STATE_SELECT, syncStateWriteStatement,
+  type SyncProjection, type SyncProjectionCommit, type SyncStateKey, type SyncStateRow, type SyncStateWrite, type SyncStateReceipt,
   buildMuseMessageSearchSnippet,
   escapeSqlLike,
   extractSearchableMuseMessageText,
@@ -332,6 +334,13 @@ const SCHEMA = `
     play_count int NOT NULL DEFAULT 0,
     last_played_at text NOT NULL,
     PRIMARY KEY (account_id, tmdb_id, media_type, season_number, episode_number)
+  );
+  ALTER TABLE playback_progress ADD COLUMN IF NOT EXISTS reset_at TEXT;
+  CREATE TABLE IF NOT EXISTS sync_state (
+    account_id TEXT NOT NULL, coll TEXT NOT NULL, logical_key TEXT NOT NULL,
+    remote_rev INTEGER NOT NULL DEFAULT 0, local_hash TEXT NOT NULL, pushed_hash TEXT,
+    envelope_json TEXT NOT NULL, updated_at TEXT NOT NULL, projection_hash TEXT,
+    PRIMARY KEY (account_id, coll, logical_key)
   );
   CREATE INDEX IF NOT EXISTS playback_progress_account ON playback_progress (account_id, last_played_at DESC);
   CREATE INDEX IF NOT EXISTS playback_progress_account_title ON playback_progress (account_id, media_type, tmdb_id);
@@ -1392,6 +1401,98 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     });
   }
 
+  async getSyncStateRecord(key: SyncStateKey): Promise<SyncStateRow | null> {
+    await this.ensureSchema();
+    return (await this.pool.query<SyncStateRow>(`${SYNC_STATE_SELECT} WHERE account_id = $1 AND coll = $2 AND logical_key = $3`,
+      [key.accountId, key.coll, key.logicalKey])).rows[0] ?? null;
+  }
+
+  async listSyncStateRecords(accountId: string): Promise<SyncStateRow[]> {
+    await this.ensureSchema();
+    return (await this.pool.query<SyncStateRow>(`${SYNC_STATE_SELECT} WHERE account_id = $1 ORDER BY coll, logical_key`, [accountId])).rows;
+  }
+
+  async upsertSyncStateRecord(row: SyncStateWrite): Promise<boolean> {
+    await this.ensureSchema();
+    const { sql, values } = syncStateWriteStatement(row, false);
+    return (await this.pool.query(sql, values)).rowCount === 1;
+  }
+
+  async markSyncStatePushed(input: SyncStateReceipt): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query("UPDATE sync_state SET remote_rev = $4, pushed_hash = $5 WHERE account_id = $1 AND coll = $2 AND logical_key = $3",
+      [input.accountId, input.coll, input.logicalKey, input.remoteRev, input.pushedHash]);
+  }
+
+  async clearSyncState(accountId: string, replacementConfig?: string): Promise<void> {
+    await this.ensureSchema();
+    await this.withTransaction(async client => {
+      await client.query("DELETE FROM sync_state WHERE account_id = $1", [accountId]);
+      if (replacementConfig !== undefined) await client.query(
+        "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value",
+        [accountId, SYNC_LOCAL_CONFIG_KEY, replacementConfig]);
+    });
+  }
+
+  async readSyncProjection(accountId: string): Promise<SyncProjection> {
+    await this.ensureSchema();
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const entries = [];
+      for (const table of syncProjectionTables) entries.push([table, (await client.query(readSyncProjectionSql(table, "$1"), [accountId])).rows]);
+      await client.query("COMMIT");
+      return Object.fromEntries(entries) as SyncProjection;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async commitSyncProjection(batch: SyncProjectionCommit): Promise<SyncProjection | null> {
+    await this.ensureSchema();
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+      for (const table of syncProjectionTables) {
+        const { rows } = await client.query(readSyncProjectionSql(table, "$1"), [batch.accountId]);
+        if (JSON.stringify(rows) !== JSON.stringify(batch.expected[table])) {
+          await client.query("ROLLBACK");
+          return null;
+        }
+      }
+      for (const state of batch.states) {
+        const { sql, values } = syncStateWriteStatement(state, false);
+        if ((await client.query(sql, values)).rowCount !== 1) {
+          await client.query("ROLLBACK");
+          return null;
+        }
+      }
+      for (const change of batch.changes) for (const statement of syncProjectionStatements(change, false)) {
+        const result = await client.query(statement.sql, statement.values);
+        if (statement.guardEmpty && result.rows.length) {
+          await client.query("ROLLBACK");
+          return null;
+        }
+      }
+      const next = { ...batch.expected };
+      // Parent changes can alter the visible children without an explicit write.
+      if (batch.changes.length) for (const table of syncProjectionTables) {
+        next[table] = (await client.query(readSyncProjectionSql(table, "$1"), [batch.accountId])).rows;
+      }
+      await client.query("COMMIT");
+      return next;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      if ((error as { code?: string }).code === "40001") return null;
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async getSetting(key: string): Promise<string | null> {
     await this.ensureSchema();
     const result = await this.pool.query("SELECT value FROM app_settings WHERE key = $1", [key]);
@@ -2126,11 +2227,12 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   async upsertPlaybackProgress(entry: PlaybackProgress): Promise<void> {
     await this.ensureSchema();
     await this.pool.query(
-      "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at) " +
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) " +
+      "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at) " +
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) " +
         "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET " +
         "position_ticks = EXCLUDED.position_ticks, duration_ticks = EXCLUDED.duration_ticks, " +
-        "played = EXCLUDED.played, play_count = EXCLUDED.play_count, last_played_at = EXCLUDED.last_played_at",
+        "played = EXCLUDED.played, play_count = EXCLUDED.play_count, last_played_at = EXCLUDED.last_played_at, reset_at = " +
+        "CASE WHEN $12::boolean THEN EXCLUDED.reset_at ELSE playback_progress.reset_at END",
       [
         entry.accountId,
         Math.trunc(entry.tmdbId),
@@ -2142,6 +2244,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         Boolean(entry.played),
         Math.max(0, Math.trunc(entry.playCount)),
         entry.lastPlayedAt,
+        entry.resetAt ?? null,
+        entry.resetAt !== undefined,
       ],
     );
   }
@@ -2155,7 +2259,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   }): Promise<PlaybackProgress | null> {
     await this.ensureSchema();
     const result = await this.pool.query<PgPlaybackProgressRow>(
-      "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at " +
+      "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at " +
         "FROM playback_progress WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $3 AND season_number = $4 AND episode_number = $5",
       [
         input.accountId,
@@ -2185,7 +2289,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       clauses.push(`tmdb_id = $${params.length}`);
     }
     const result = await this.pool.query<PgPlaybackProgressRow>(
-      "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at " +
+      "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at " +
         `FROM playback_progress WHERE ${clauses.join(" AND ")} ORDER BY last_played_at DESC`,
       params,
     );
@@ -2298,6 +2402,12 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
           a.createdAt.localeCompare(b.createdAt) ||
           a.id.localeCompare(b.id),
       );
+  }
+
+  async listAllLocalSubtitles(accountId: string): Promise<LocalSubtitle[]> {
+    await this.ensureSchema();
+    const { rows } = await this.pool.query<PgLocalSubtitleRow>("SELECT * FROM local_subtitles WHERE account_id = $1 ORDER BY created_at ASC, id ASC", [accountId]);
+    return rows.map(mapPgLocalSubtitleRow);
   }
 
   async getLocalSubtitleById(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
@@ -3721,6 +3831,7 @@ interface PgPlaybackProgressRow {
   played: boolean;
   play_count: number | string;
   last_played_at: string;
+  reset_at: string | null;
 }
 
 function mapPgPlaybackProgressRow(row: PgPlaybackProgressRow): PlaybackProgress {
@@ -3735,6 +3846,7 @@ function mapPgPlaybackProgressRow(row: PgPlaybackProgressRow): PlaybackProgress 
     played: Boolean(row.played),
     playCount: Number(row.play_count),
     lastPlayedAt: String(row.last_played_at),
+    ...(row.reset_at == null ? {} : { resetAt: row.reset_at }),
   };
 }
 

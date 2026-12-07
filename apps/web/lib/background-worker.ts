@@ -21,6 +21,8 @@ export interface DrainDeps {
   runNext: (claim?: QueueClaimOptions) => Promise<{ status: string }>;
   /** The daily 巡检 — self-gated to run at most once per day after the set time. */
   runScheduled: () => Promise<unknown>;
+  /** Mediary Sync pull/push; production ticks self-throttle. */
+  sync?: (() => Promise<void>) | undefined;
   /** Safety cap on runs per tick so a never-idle queue can't spin forever. */
   maxDrains?: number;
   /** Whether any drive is connected. When provided and false (a fresh instance
@@ -42,6 +44,14 @@ export interface DrainDeps {
   pollMs?: number | undefined;
   /** Injectable wait (tests). */
   sleep?: ((ms: number) => Promise<void>) | undefined;
+}
+
+async function checkSync(deps: DrainDeps): Promise<void> {
+  try {
+    await deps.sync?.();
+  } catch {
+    console.warn("[background-worker] Mediary Sync tick failed; will retry");
+  }
 }
 
 async function checkAutoUpdate(deps: DrainDeps): Promise<void> {
@@ -86,6 +96,8 @@ async function runCueEditionRefresh(deps: DrainDeps): Promise<void> {
  * sweep never starves the auto-update check either.
  */
 export async function drainQueueOnce(deps: DrainDeps): Promise<number> {
+  // A fresh follower may get its first drive from this pull.
+  await checkSync(deps);
   // Fresh instance, no 网盘 connected yet → nothing the worker can do. Skip QUIETLY
   // (don't call runNext/runScheduled, which would build a drive client and throw
   // every poll). Resumes automatically once the user connects a drive.
@@ -94,6 +106,7 @@ export async function drainQueueOnce(deps: DrainDeps): Promise<number> {
     return 0;
   }
   const drained = await drainQueue(deps);
+  if (drained > 0) await checkSync(deps);
   try {
     await deps.runScheduled();
   } catch (error) {
@@ -213,6 +226,7 @@ export interface WorkerRuntime {
   runNext: (claim?: QueueClaimOptions) => Promise<{ status: string }>;
   /** Self-gated daily 巡检. */
   runScheduled: () => Promise<unknown>;
+  sync?: (() => Promise<void>) | undefined;
   /** Requeue orphaned "running" runs left by a dead worker; returns the count. */
   recover: () => Promise<number>;
   /** Whether any drive is connected (gates the tick — see DrainDeps). Optional so
@@ -248,6 +262,7 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
     runNext: (claim) => runNextQueuedWorkflow(claim),
     concurrency: () => getWorkerConcurrency(),
     runScheduled: () => runScheduledType3(),
+    sync: async () => (await import("./sync")).runMediarySyncTickIfDue(),
     autoUpdate: () => runAutoUpdateIfDue(),
     warmEnrichment: () => runTmdbEnrichmentWarmIfDue(),
     refreshCueEdition: async () => {
@@ -316,6 +331,7 @@ export function startBackgroundWorker(options?: { pollMs?: number; runtime?: Wor
         const drained = await drainQueueOnce({
           runNext: runtime.runNext,
           runScheduled: runtime.runScheduled,
+          sync: runtime.sync,
           isDriveConfigured: runtime.isDriveConfigured,
           autoUpdate: runtime.autoUpdate,
           warmEnrichment: runtime.warmEnrichment,

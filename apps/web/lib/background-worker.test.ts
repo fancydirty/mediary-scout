@@ -71,6 +71,20 @@ describe("drainQueueOnce — the in-process queue drainer (one tick)", () => {
     expect(runScheduled).not.toHaveBeenCalled(); // never tried → no "daily sweep failed" throw
   });
 
+  it("pulls before checking for a drive and syncs again after a queued run", async () => {
+    const calls: string[] = [];
+    let configured = false;
+    const drained = await drainQueueOnce({
+      sync: async () => { calls.push("sync"); configured = true; },
+      isDriveConfigured: async () => { calls.push("drive-check"); return configured; },
+      runNext: async () => { calls.push("run"); return { status: "ran" }; },
+      runScheduled: async () => { calls.push("patrol"); },
+      maxDrains: 1,
+    });
+    expect(drained).toBe(1);
+    expect(calls).toEqual(["sync", "drive-check", "run", "sync", "patrol"]);
+  });
+
   it("drains + sweeps normally when a drive IS configured", async () => {
     const runNext = vi.fn(async () => ({ status: "idle" as const }));
     const runScheduled = vi.fn(async () => ({ outcomes: [] }));
