@@ -46,7 +46,7 @@ export interface SyncWrite {
 export interface SyncBatchWrite extends SyncWrite { coll: SyncCollection; ek: string; }
 export type SyncWriteResult = { ok: true; rev: number; seq: number } | { ok: false; conflict: SyncStoredRecord | null };
 export type SyncSingleWriteResult = SyncWriteResult & { serverTime: number; incarnation?: string };
-export interface SyncBatchResult { serverTime: number; results: SyncWriteResult[]; }
+export interface SyncBatchResult { serverTime: number; incarnation?: string; results: SyncWriteResult[]; }
 
 export class SyncHttpError extends Error {
   override name = "SyncHttpError";

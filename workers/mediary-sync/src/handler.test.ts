@@ -66,7 +66,7 @@ it("rejects malformed IDs, tokens, query parameters and write envelopes", async 
 
 it("handles mixed batch results, absent conflicts, PUT conflicts and authenticated DELETE tombstones", async () => {
   const results = await f.call("POST", "/records:batch", { json: { items: [item(1), item(2, { expectedRev: 4 }), item(3)] } });
-  expect(await results.json()).toEqual({ serverTime: now, results: [{ ok: true, rev: 1, seq: 1 },
+  expect(await results.json()).toEqual({ serverTime: now, incarnation: expect.any(String), results: [{ ok: true, rev: 1, seq: 1 },
     { ok: false, conflict: null }, { ok: true, rev: 1, seq: 2 }] });
   const conflict = await put();
   expect(conflict.status).toBe(409);

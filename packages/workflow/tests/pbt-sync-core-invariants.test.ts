@@ -430,7 +430,7 @@ class Mailbox {
       this.writeSizes.push(items.length);
       await this.beforeBatch?.();
       this.incarnation ??= crypto.randomUUID();
-      return json({ serverTime, results: items.map(item => this.cas(item)) });
+      return json({ serverTime, incarnation: this.incarnation, results: items.map(item => this.cas(item)) });
     }
     const record = /^\/records\/([^/]+)\/([A-Za-z0-9_-]{43})$/.exec(path);
     if (record && (method === "PUT" || method === "DELETE")) {

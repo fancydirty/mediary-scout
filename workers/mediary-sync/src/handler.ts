@@ -202,7 +202,7 @@ export async function handleSync(
         await checkAccess();
         throw busy();
       }
-      if (batch) return jsonList(`{"serverTime":${serverTime},"results":[`, write.results, "]}");
+      if (batch) return jsonList(`{"serverTime":${serverTime},"incarnation":${JSON.stringify(write.incarnation)},"results":[`, write.results, "]}");
       const result = write.results[0]!;
       const leaseMetadata = identifier === "lease" ? { incarnation: write.incarnation } : {};
       return json({ ...result, serverTime, ...leaseMetadata }, result.ok ? 200 : 409);

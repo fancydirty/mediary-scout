@@ -211,6 +211,10 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
       pending = [];
       if (!items.length) break;
       const reply = await client.pushBatch(items);
+      if (incarnation && reply.incarnation && reply.incarnation !== incarnation) {
+        throw new SyncVaultResetError("Remote sync vault was wiped or recreated");
+      }
+      incarnation = reply.incarnation ?? incarnation;
       vaultExists = true;
       observe(reply.serverTime);
       if (reply.results.length !== ready.length) throw new Error("Invalid sync batch response length");
