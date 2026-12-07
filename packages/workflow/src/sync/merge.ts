@@ -55,6 +55,8 @@ export interface WorkspacePayload {
   content: string;
   contentHash: string;
   baseHash?: string | null;
+  /** Most recent distinct ancestor content hashes, capped at 64. */
+  ancestors?: readonly string[];
 }
 export interface MessagePayload { status: "pending" | "processed"; [field: string]: unknown; }
 export interface LeasePayload { holderDeviceId: string; expiresAt: number; }
@@ -120,10 +122,10 @@ function mergeTitle(history: readonly Live<TitlePayload>[]): TitlePayload {
 }
 function mergeSeason(history: readonly Live<SeasonPayload>[]): SeasonPayload {
   const result = addPreferredStrings(history[0]!.payload, history, ["storageDirectoryId"]);
-  for (const key of ["latestAiredEpisode", "totalEpisodes"] as const) {
-    const counts = history.flatMap(v => typeof v.payload[key] === "number" ? [v.payload[key]] : []);
-    if (counts.length) result[key] = Math.max(...counts);
-  }
+  const totals = history.flatMap(v => typeof v.payload.totalEpisodes === "number" ? [v.payload.totalEpisodes] : []);
+  if (totals.length) result.totalEpisodes = Math.max(...totals);
+  const latestAired = history.map(v => v.payload.latestAiredEpisode).find(value => typeof value === "number");
+  if (latestAired !== undefined) result.latestAiredEpisode = latestAired;
   return result;
 }
 
@@ -208,9 +210,24 @@ export interface WorkspaceConflict {
   losingHlc: Hlc;
   losingDeviceId: string;
 }
+const workspaceDescendsFrom = (next: WorkspacePayload, prev: WorkspacePayload): boolean =>
+  next.baseHash === prev.contentHash || next.ancestors?.includes(prev.contentHash) === true;
+
+/** An adapter creating a new document supplies its path on the returned payload. */
+export function appendWorkspaceAncestor(
+  prevPayload: WorkspacePayload | null | undefined, nextContent: string, nextContentHash: string,
+): WorkspacePayload {
+  if (prevPayload?.contentHash === nextContentHash) return prevPayload;
+  return {
+    path: prevPayload?.path ?? "", content: nextContent, contentHash: nextContentHash,
+    baseHash: prevPayload?.contentHash ?? null,
+    ancestors: prevPayload ? [...new Set([prevPayload.contentHash, ...(prevPayload.ancestors ?? [])])].slice(0, 64) : [],
+  };
+}
+
 export function detectWorkspaceConflict(a: SyncEnvelope<WorkspacePayload>, b: SyncEnvelope<WorkspacePayload>): WorkspaceConflict | null {
   if (!isLive(a) || !isLive(b) || a.payload.contentHash === b.payload.contentHash ||
-      a.payload.baseHash === b.payload.contentHash || b.payload.baseHash === a.payload.contentHash) return null;
+      workspaceDescendsFrom(a.payload, b.payload) || workspaceDescendsFrom(b.payload, a.payload)) return null;
   const losing = totalOrder(a, b) >= 0 ? b : a;
   const stem = (losing.payload.path.split("/").pop() ?? "").replace(/\.md$/i, "");
   const slug = stem.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30) || "workspace";
@@ -219,10 +236,9 @@ export function detectWorkspaceConflict(a: SyncEnvelope<WorkspacePayload>, b: Sy
 }
 
 function workspaceHead(history: readonly Live<WorkspacePayload>[]): Live<WorkspacePayload> {
-  // The snapshots form edges from base hashes to contents. Retaining the edges
-  // prevents a concurrent branch from turning an intermediate fast-forward into LWW.
+  // Honor causal edges even for legacy snapshots whose clocks are out of order.
   const superseded = new Set(history.flatMap(({ payload }) =>
-    payload.baseHash && payload.baseHash !== payload.contentHash ? [payload.baseHash] : [],
+    [payload.baseHash, ...(payload.ancestors ?? [])].filter(hash => hash && hash !== payload.contentHash),
   ));
   return history.find(entry => !superseded.has(entry.payload.contentHash)) ?? history[0]!;
 }
@@ -262,8 +278,9 @@ function dominates(coll: SyncCollection, newest: SyncVersion<unknown>, older: Sy
     }
     case "season": {
       const left = a as SeasonPayload, right = b as SeasonPayload;
-      return (left.latestAiredEpisode ?? -Infinity) >= (right.latestAiredEpisode ?? -Infinity) &&
-        (left.totalEpisodes ?? -Infinity) >= (right.totalEpisodes ?? -Infinity) && stringsCover(left, right, ["storageDirectoryId"]);
+      return (left.totalEpisodes ?? -Infinity) >= (right.totalEpisodes ?? -Infinity) &&
+        (right.latestAiredEpisode === undefined || typeof left.latestAiredEpisode === "number") &&
+        stringsCover(left, right, ["storageDirectoryId"]);
     }
     case "episode": {
       const left = (a as EpisodePayload).episodes, right = (b as EpisodePayload).episodes;
@@ -298,7 +315,8 @@ function dominates(coll: SyncCollection, newest: SyncVersion<unknown>, older: Sy
     }
     case "workspace": {
       const left = a as WorkspacePayload, right = b as WorkspacePayload;
-      return left.contentHash === right.contentHash && (left.baseHash ?? null) === (right.baseHash ?? null);
+      return (left.contentHash === right.contentHash && (left.baseHash ?? null) === (right.baseHash ?? null)) ||
+        workspaceDescendsFrom(left, right);
     }
     case "msg": return (b as MessagePayload).status !== "processed" || (a as MessagePayload).status === "processed";
     default: return false;

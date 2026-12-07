@@ -1,5 +1,5 @@
 import {
-  MAX_VAULTS, MAX_VAULT_BLOB_BYTES, MINUTE, STALE_LOCK_MS, WRITE_LIMIT, envelope, mailboxFull,
+  MAX_VAULTS, MAX_VAULT_BLOB_BYTES, MINUTE, STALE_LOCK_MS, WRITE_LIMIT, busy, envelope, mailboxFull,
   type BlobRow, type CasResult, type RecordInput, type RecordRow, type SyncStore, type Vault, type VaultKey,
 } from "./store.js";
 
@@ -17,8 +17,8 @@ export interface D1Database {
   batch<T>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]>;
 }
 
-const vaultFields = "auth_hash, next_seq, record_count, blob_bytes";
-const notWiping = `NOT EXISTS (SELECT 1 FROM vault_locks WHERE vault_id = v.id AND kind = 'wipe')`;
+const vaultFields = "auth_hash, incarnation, next_seq, record_count, blob_bytes";
+const notWiping = `v.wiping = 0 AND NOT EXISTS (SELECT 1 FROM vault_locks WHERE vault_id = v.id AND kind = 'wipe')`;
 const access = `v.id = ? AND v.auth_hash = ? AND ${notWiping}`;
 const recordFields = "coll, ek, rev, seq, deleted, hlc, device, ct";
 const locked = `EXISTS (SELECT 1 FROM vault_locks WHERE vault_id = ? AND owner = ?)`;
@@ -49,9 +49,9 @@ export function createD1Store(db: D1Database): SyncStore {
       // Cap check and INSERT are one write statement, not a count read followed
       // by an insert. Always return the winner's verifier for reauthentication.
       const result = await transaction([
-        stmt(`INSERT INTO vaults (id, auth_hash, created_at, last_seen_at)
-              SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM vaults) < ?
-              ON CONFLICT(id) DO NOTHING`, key.id, key.authHash, now, now, MAX_VAULTS),
+        stmt(`INSERT INTO vaults (id, auth_hash, incarnation, created_at, last_seen_at)
+              SELECT ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM vaults) < ?
+              ON CONFLICT(id) DO NOTHING`, key.id, key.authHash, crypto.randomUUID(), now, now, MAX_VAULTS),
         getVault(key.id),
       ]);
       return (result[1]?.results[0] as Vault | undefined) ?? null;
@@ -84,24 +84,27 @@ export function createD1Store(db: D1Database): SyncStore {
       ]);
       return !vault?.results.length ? "unavailable" : rate?.results.length ? "ok" : "limited";
     },
-    async writeRecords(key, items, now) {
-      const statements = [stmt(`SELECT id FROM vaults v WHERE ${access}`, key.id, key.authHash)];
+    async writeRecords(key, items, now, expectedIncarnation) {
+      // Incarnation and revision must both match in the same transaction.
+      const writeAccess = expectedIncarnation === undefined ? access : `${access} AND v.incarnation = ?`;
+      const writeKey = expectedIncarnation === undefined ? [key.id, key.authHash] : [key.id, key.authHash, expectedIncarnation];
+      const statements = [stmt(`SELECT incarnation FROM vaults v WHERE ${writeAccess}`, ...writeKey)];
       for (const item of items) {
         // The INSERT path is legal only at rev 0. For existing rows, the
         // upsert's compare and trigger-based sequence allocation are atomic.
         statements.push(stmt(`INSERT INTO records (vault_id, coll, ek, rev, seq, deleted, hlc, device, ct, updated_at)
-          SELECT v.id, ?, ?, 1, v.next_seq + 1, ?, ?, ?, ?, ? FROM vaults v WHERE ${access}
+          SELECT v.id, ?, ?, 1, v.next_seq + 1, ?, ?, ?, ?, ? FROM vaults v WHERE ${writeAccess}
             AND (? = 0 OR EXISTS (SELECT 1 FROM records WHERE vault_id = v.id AND coll = ? AND ek = ?))
           ON CONFLICT(vault_id, coll, ek) DO UPDATE SET rev = records.rev + 1, seq = excluded.seq,
             deleted = excluded.deleted, hlc = excluded.hlc, device = excluded.device,
             ct = excluded.ct, updated_at = excluded.updated_at
           WHERE records.rev = ? RETURNING rev, seq`, item.coll, item.ek, Number(item.deleted),
-        item.hlc, item.device, item.ct, now, key.id, key.authHash, item.expectedRev, item.coll, item.ek, item.expectedRev));
+        item.hlc, item.device, item.ct, now, ...writeKey, item.expectedRev, item.coll, item.ek, item.expectedRev));
         // SQLite changes() counts the preceding top-level statement, not the
         // trigger. Read conflict ciphertext inside the very same transaction.
         statements.push(stmt(`SELECT ${recordFields} FROM records
           WHERE vault_id = ? AND coll = ? AND ek = ? AND changes() = 0
-            AND EXISTS (SELECT 1 FROM vaults v WHERE ${access})`, key.id, item.coll, item.ek, key.id, key.authHash));
+            AND EXISTS (SELECT 1 FROM vaults v WHERE ${writeAccess})`, key.id, item.coll, item.ek, ...writeKey));
       }
       let results;
       try {
@@ -110,13 +113,14 @@ export function createD1Store(db: D1Database): SyncStore {
         if (error instanceof Error && error.message.includes("mediary_mailbox_full")) throw mailboxFull();
         throw error;
       }
-      if (!results[0]?.results.length) return null;
-      return items.map((_, i): CasResult => {
+      const vault = results[0]?.results[0] as Pick<Vault, "incarnation"> | undefined;
+      if (!vault) return null;
+      return { incarnation: vault.incarnation, results: items.map((_, i): CasResult => {
         const write = results[i * 2 + 1]?.results[0] as { rev: number; seq: number } | undefined;
         if (write) return { ok: true, rev: write.rev, seq: write.seq };
         const current = results[i * 2 + 2]?.results[0] as RecordRow | undefined;
         return { ok: false, conflict: current ? envelope(current) : null };
-      });
+      }) };
     },
     getBlob: (vaultId, blobId) => stmt(`SELECT size_bytes FROM blobs WHERE vault_id = ? AND blob_id = ?`,
       vaultId, blobId).first<BlobRow>(),
@@ -136,17 +140,24 @@ export function createD1Store(db: D1Database): SyncStore {
       const staleLockCutoff = now - STALE_LOCK_MS;
       const result = await all(stmt(`INSERT INTO vault_locks (vault_id, owner, kind, acquired_at)
         SELECT v.id, ?, ?, ? FROM vaults v WHERE v.id = ? AND v.auth_hash = ?
-          AND (? IS NULL OR v.last_seen_at < ? OR EXISTS (
+          AND (? = 'wipe' OR v.wiping = 0)
+          AND (? IS NULL OR v.wiping = 1 OR v.last_seen_at < ? OR EXISTS (
             SELECT 1 FROM vault_locks l WHERE l.vault_id = v.id AND l.kind = 'wipe' AND l.acquired_at <= ?
           ))
         ON CONFLICT(vault_id) DO UPDATE SET owner = excluded.owner, kind = excluded.kind, acquired_at = excluded.acquired_at
           WHERE vault_locks.acquired_at <= ? AND (vault_locks.kind = 'blob' OR excluded.kind = 'wipe')
-        RETURNING owner`, owner, kind, now, key.id, key.authHash,
+        RETURNING owner`, owner, kind, now, key.id, key.authHash, kind,
       staleBefore ?? null, staleBefore ?? null, staleLockCutoff, staleLockCutoff));
       return result.results.length ? { vaultId: key.id, owner } : null;
     },
     async unlock(lock) {
       await all(stmt("DELETE FROM vault_locks WHERE vault_id = ? AND owner = ?", lock.vaultId, lock.owner));
+    },
+    async markWiping(lock) {
+      const result = await all(stmt(`UPDATE vaults SET wiping = 1 WHERE id = ? AND EXISTS (
+        SELECT 1 FROM vault_locks WHERE vault_id = ? AND owner = ? AND kind = 'wipe'
+      ) RETURNING id`, lock.vaultId, lock.vaultId, lock.owner));
+      if (!result.results.length) throw busy();
     },
     async removeVault(lock) {
       await transaction([
@@ -159,7 +170,7 @@ export function createD1Store(db: D1Database): SyncStore {
     async staleVaults(cutoff, staleLockCutoff, afterId, limit) {
       const result = await all<{ id: string; auth_hash: string }>(stmt(
         `SELECT v.id, v.auth_hash FROM vaults v
-         WHERE (v.last_seen_at < ? OR EXISTS (
+         WHERE (v.wiping = 1 OR v.last_seen_at < ? OR EXISTS (
            SELECT 1 FROM vault_locks l WHERE l.vault_id = v.id AND l.kind = 'wipe' AND l.acquired_at <= ?
          )) AND v.id > ? ORDER BY v.id LIMIT ?`,
         cutoff, staleLockCutoff, afterId, limit,

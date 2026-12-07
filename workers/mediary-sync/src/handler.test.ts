@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { deriveBlobId, deriveVaultKeys, openSyncBlob, sealSyncBlob, sha256Hex } from "../../../packages/workflow/src/sync/index.js";
+import { handleSync } from "./handler.js";
 import worker from "./index.js";
 import { DAY, MAX_BLOB_BYTES, MAX_RECORD_BYTES, MINUTE, STALE_LOCK_MS } from "./store.js";
 import { blobPath, encodeId, fixture, item, now, otherToken, otherVault, recordPath, schema, token, vaultId } from "./test-fixture.js";
@@ -14,7 +16,7 @@ const key = (i = 1) => `${vaultId}/${encodeId(i)}`;
 
 it("serves hello and preflight with no-store and nosniff, without storage side effects", async () => {
   const hello = await f.call("GET", "/v1/hello", { token: null });
-  expect(await hello.json()).toEqual({ protocol: 1, serverTime: now, maxRecordBytes: 262144, maxBlobBytes: 8388608, maxBatchSize: 200 });
+  expect(await hello.json()).toEqual({ protocol: 1, serverTime: now, maxRecordBytes: 262144, maxBlobBytes: 20_971_584, maxBatchSize: 200 });
   const preflight = await f.call("OPTIONS", blobPath(), { token: null });
   const badAuth = await f.call("GET", "/status", { token: null });
   expect(preflight.status).toBe(204);
@@ -29,9 +31,9 @@ it("serves hello and preflight with no-store and nosniff, without storage side e
 });
 
 it("returns exact empty vault shapes without creating storage", async () => {
-  expect(await (await f.call("GET", "/status")).json()).toEqual({ exists: false, serverTime: now,
+  expect(await (await f.call("GET", "/status")).json()).toEqual({ exists: false, incarnation: null, serverTime: now,
     nextSeq: 0, recordCount: 0, blobBytes: 0, quota: { maxRecords: 50000, maxBlobBytes: 536870912 } });
-  expect(await (await f.call("GET", "/changes?since=123")).json()).toEqual({ exists: false, changes: [],
+  expect(await (await f.call("GET", "/changes?since=123")).json()).toEqual({ exists: false, incarnation: null, changes: [],
     nextSeq: 0, hasMore: false, serverTime: now });
   expect((await f.call("DELETE", "")).status).toBe(401);
   expect((await f.call("HEAD", blobPath())).status).toBe(401);
@@ -72,7 +74,8 @@ it("handles mixed batch results, absent conflicts, PUT conflicts and authenticat
     hlc: "clock", device: "device", ct: "eA" }, serverTime: now });
   expect(await (await f.call("DELETE", recordPath(), { json: { expectedRev: 1, hlc: "clock2", device: "other", ct: "dA" } })).json())
     .toEqual({ ok: true, rev: 2, seq: 3, serverTime: now });
-  expect(await (await f.call("GET", "/changes")).json()).toEqual({ exists: true, changes: [
+  const { incarnation } = await (await f.call("GET", "/status")).json();
+  expect(await (await f.call("GET", "/changes")).json()).toEqual({ exists: true, incarnation, changes: [
     { coll: "title", ek: encodeId(3), rev: 1, seq: 2, deleted: false, hlc: "clock", device: "device", ct: "eA" },
     { coll: "title", ek: encodeId(1), rev: 2, seq: 3, deleted: true, hlc: "clock2", device: "other", ct: "dA" },
   ], nextSeq: 3, hasMore: false, serverTime: now });
@@ -97,6 +100,52 @@ it("uses the exact fixed-window rate limit and rounds Retry-After up", async () 
   expect(limited.headers.get("Retry-After")).toBe("1");
   expect(f.snapshot().rate_limits).toMatchObject([{ write_count: 120 }]);
   expect((await f.call("PUT", recordPath(3), { json: item(3), time: now + MINUTE })).status).toBe(200);
+});
+
+it("charges blob deletes, including misses, but lets a rate-limited vault wipe", async () => {
+  await upload();
+  f.sql.exec("UPDATE rate_limits SET write_count = 119");
+  expect(await (await f.call("DELETE", blobPath(2))).json()).toMatchObject({ ok: true, deleted: false });
+  expect(f.snapshot().rate_limits).toMatchObject([{ write_count: 120 }]);
+  const limited = await f.call("DELETE", blobPath());
+  expect(limited.status).toBe(429);
+  expect(limited.headers.get("Retry-After")).toBe("60");
+  expect(f.bucket.objects.has(key())).toBe(true);
+  expect(f.snapshot().vault_locks).toEqual([]);
+  expect((await f.call("DELETE", "")).status).toBe(200);
+  expect(f.bucket.objects.size).toBe(0);
+});
+
+it("returns a stable UUIDv4 incarnation per vault and assigns a different one after recreation", async () => {
+  await put();
+  const { incarnation } = await (await f.call("GET", "/status")).json();
+  expect(incarnation).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  expect(await (await f.call("GET", "/changes")).json()).toMatchObject({ incarnation });
+  expect((await f.call("DELETE", "")).status).toBe(200);
+  expect(await (await f.call("GET", "/changes")).json()).toMatchObject({ exists: false, incarnation: null });
+  await upload();
+  const status = await (await f.call("GET", "/status")).json();
+  expect(status.incarnation).not.toBe(incarnation);
+  expect(await (await f.call("GET", "/changes")).json()).toMatchObject({ incarnation: status.incarnation });
+});
+
+it("checks lease incarnation inside the CAS transaction even if recreation follows request authentication", async () => {
+  const path = `/records/lease/${encodeId(1)}`;
+  const acquisition = await f.call("PUT", path, { json: item() });
+  const { incarnation } = await acquisition.json();
+  expect(acquisition.status).toBe(200);
+  expect(await (await f.call("GET", "/status")).json()).toMatchObject({ incarnation });
+  const store = { ...f.store, async writeRecords(...args: Parameters<typeof f.store.writeRecords>) {
+    expect((await f.call("DELETE", "")).status).toBe(200);
+    expect(await (await f.call("PUT", path, { json: item() })).json()).toMatchObject({ ok: true, rev: 1 });
+    return f.store.writeRecords(...args);
+  } };
+  const release = new Request(`https://sync.example/v1/vaults/${vaultId}${path}`, {
+    method: "PUT", headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ ...item(1, { deleted: true, expectedRev: 1 }), expectedIncarnation: incarnation }),
+  });
+  expect((await handleSync(release, store, f.bucket, now)).status).toBe(409);
+  expect(f.snapshot().records).toMatchObject([{ rev: 1, deleted: 0 }]);
 });
 
 it("enforces the 50,000 vault cap without denying an existing vault", async () => {
@@ -151,6 +200,48 @@ it("validates binary size, serves GET/HEAD, and refuses quota overflow before R2
   expect(f.snapshot().vaults).toMatchObject([{ blob_bytes: 536870912 }]);
 });
 
+it("round-trips a sealed 15 MiB subtitle through the blind mailbox", async () => {
+  const keys = await deriveVaultKeys(new Uint8Array(32));
+  const bytes = new Uint8Array(15 * 1024 * 1024).fill(42);
+  const hash = await sha256Hex(bytes);
+  const blobId = await deriveBlobId(keys.kId, hash);
+  const sealed = await sealSyncBlob(keys, blobId, bytes);
+  const opts = { vaultId: keys.vaultId, token: keys.authToken };
+  const path = `/blobs/${blobId}`;
+  const put = await f.call("PUT", path, { ...opts, body: new Uint8Array(sealed) });
+  expect(await put.json()).toMatchObject({ ok: true, sizeBytes: bytes.byteLength + 45 });
+  const response = await f.call("GET", path, opts);
+  expect(response.status).toBe(200);
+  const open = await openSyncBlob(keys, blobId, new Uint8Array(await response.arrayBuffer()), hash);
+  expect(open.byteLength).toBe(bytes.byteLength);
+  expect(await sha256Hex(open)).toBe(hash);
+});
+
+it("starts the production blob lock clock after the slow upload body arrives", async () => {
+  let clock = now;
+  const timer = vi.spyOn(Date, "now").mockImplementation(() => clock);
+  try {
+    const body = new ReadableStream<Uint8Array>({ pull(controller) {
+      clock = now + STALE_LOCK_MS;
+      controller.enqueue(Uint8Array.of(1));
+      controller.close();
+    } });
+    const init: RequestInit & { duplex: "half" } = {
+      method: "PUT", body, duplex: "half", headers: { Authorization: `Bearer ${token}` },
+    };
+    const request = new Request(`https://sync.example/v1/vaults/${vaultId}${blobPath()}`, init);
+    const put = f.bucket.put.bind(f.bucket);
+    const seen: unknown[] = [];
+    vi.spyOn(f.bucket, "put").mockImplementationOnce(async (path, data) => {
+      seen.push(...f.snapshot().vault_locks!);
+      await put(path, data);
+    });
+    const response = await worker.fetch(request, { DB: f.db, BLOBS: f.bucket });
+    expect(await response.json()).toMatchObject({ ok: true, serverTime: now });
+    expect(seen).toMatchObject([{ vault_id: vaultId, kind: "blob", acquired_at: now + STALE_LOCK_MS }]);
+  } finally { timer.mockRestore(); }
+});
+
 it("repairs a missing R2 object without double-counting and compensates a rejected D1 insert", async () => {
   await upload();
   f.bucket.objects.delete(key());
@@ -183,6 +274,35 @@ it("serializes blob retries and prevents uploads escaping a concurrent vault wip
   expect((await put(2)).status).toBe(503);
   proceed();
   expect((await wiping).status).toBe(200);
+  expect(f.bucket.objects.size).toBe(0);
+  expect(f.snapshot()).toEqual({ vaults: [], records: [], blobs: [], rate_limits: [], vault_locks: [] });
+});
+
+it.each(["retry", "maintenance"])("fails closed after a partial R2 wipe and resumes immediately via %s", async recovery => {
+  for (const i of [1, 2, 3]) expect((await upload(i)).status).toBe(200);
+  await put();
+  const remove = f.bucket.delete.bind(f.bucket);
+  const failure = vi.spyOn(f.bucket, "delete")
+    .mockImplementationOnce(async keys => { await remove(keys); })
+    .mockRejectedValueOnce(new Error("R2 unavailable"));
+  const failed = await f.call("DELETE", "");
+  expect(failed.status).toBe(500);
+  expect(await failed.json()).toEqual({ error: "internal_error" });
+  expect(f.snapshot().vaults).toMatchObject([{ wiping: 1, record_count: 1 }]);
+  expect(f.snapshot().vault_locks).toEqual([]);
+  expect([...f.bucket.objects.keys()]).toEqual([key(3)]);
+  for (const response of await Promise.all([f.call("GET", "/status"), f.call("GET", "/changes"), put(2),
+    upload(4), f.call("GET", blobPath(3)), f.call("HEAD", blobPath(3)), f.call("DELETE", blobPath(3))])) {
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Retry-After")).toBe("1");
+  }
+  failure.mockRestore();
+  if (recovery === "retry") expect((await f.call("DELETE", "")).status).toBe(200);
+  else {
+    const jobs: Promise<unknown>[] = [];
+    worker.scheduled({ scheduledTime: now }, { DB: f.db, BLOBS: f.bucket }, { waitUntil: job => jobs.push(job) });
+    await Promise.all(jobs);
+  }
   expect(f.bucket.objects.size).toBe(0);
   expect(f.snapshot()).toEqual({ vaults: [], records: [], blobs: [], rate_limits: [], vault_locks: [] });
 });

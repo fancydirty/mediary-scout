@@ -1,15 +1,15 @@
 import fc from "fast-check";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
-  advanceHlcLocal, base64UrlToBytes, bytesToBase64Url, canonicalJsonStringify, compareHlc, copyLogicalKey,
+  advanceHlcLocal, appendWorkspaceAncestor, base64UrlToBytes, bytesToBase64Url, canonicalJsonStringify, compareHlc, copyLogicalKey,
   deriveBlobId, deriveEntityKey, deriveVaultKeys, detectWorkspaceConflict, driveLogicalKey, episodeLogicalKey,
   formatMasterSyncKey, formatSyncPairingUri, generateMasterSyncKey, hashSyncEnvelope, maxDecimalIntStrings,
   MediarySyncHttpClient, mergeSyncEnvelope, mergeWorkspacePayload, openSyncBlob, openSyncRecord,
   parseMasterSyncKey, parseMasterSyncKeyOrUri, parseSyncPairingUri, progressLogicalKey, receiveHlcRemote, releaseLease,
   runSyncCycle, sanitizeCredentialForSync, sealSyncBlob, sealSyncRecord, seasonLogicalKey, sha256Hex,
-  sourceLogicalKey, subtitleLogicalKey, SYNC_COLLECTIONS, SyncCryptoError, SyncHttpError, toMediaNamespace,
+  sourceLogicalKey, subtitleLogicalKey, SYNC_COLLECTIONS, SyncCryptoError, SyncHttpError, SyncVaultResetError, toMediaNamespace,
   tryAcquireOrRenewLease, type CopyPayload, type DrivePayload, type EpisodePayload, type LocalSyncRecord,
-  type MessagePayload, type ProgressPayload, type SeasonPayload, type SyncApplyBatch, type SyncBatchWrite,
+  type MessagePayload, type ProgressPayload, type SeasonPayload, type SubtitlePayload, type SyncApplyBatch, type SyncBatchWrite,
   type SyncCheckpoint, type SyncCollection, type SyncEnvelope, type SyncPayloads, type SyncStorageAdapter,
   type SyncChange, type SyncPushReceipt, type SyncWriteResult, type TitlePayload, type VaultKeys,
   type WorkspaceConflict, type WorkspacePayload,
@@ -206,7 +206,8 @@ describe("typed joins", () => {
   const copies: fc.Arbitrary<CopyPayload> = fc.record({ fileIds: files, fileStatus: fc.constantFrom("present", "missing_on_drive", null),
     verifiedAt: fc.constantFrom(null, "0010", "0020"), recordedAt: fc.constantFrom(null, "0000", "0015") });
   assertLaws("title", fc.record({ title: text, poster: text, aliases: fc.array(fc.string({ maxLength: 3 }), { maxLength: 3 }) }));
-  assertLaws("season", fc.record({ latestAiredEpisode: fc.nat(6), totalEpisodes: fc.nat(10), status: text, qualityPreference: text, latestAiredSource: text, storageDirectoryId: text }));
+  assertLaws("season", fc.record({ latestAiredEpisode: fc.oneof(fc.nat(6), fc.constant(null)), totalEpisodes: fc.nat(10), status: text,
+    qualityPreference: text, latestAiredSource: text, storageDirectoryId: text }, { requiredKeys: ["totalEpisodes"] }));
   assertLaws("episode", fc.dictionary(fc.constantFrom("E01", "E02", "E03"), fc.record({
     status: fc.constantFrom("obtained" as const, "pending" as const, "missing" as const, "failed" as const), verifiedFileIds: files,
     copyEpoch: fc.nat(3), resetAt: fc.nat(5).map(n => h(n)), deleted: fc.boolean(),
@@ -216,7 +217,9 @@ describe("typed joins", () => {
     positionTicks: fc.bigInt({ min: 0n, max: 9_223_372_036_854_775_807n }).map(String), playCount: fc.nat(3), played: fc.boolean(),
     resetAt: fc.oneof(fc.constant(null), fc.nat(8).map(n => h(n))),
   }));
-  assertLaws("workspace", fc.tuple(fc.constantFrom("a", "b", "c"), fc.constantFrom(undefined, "a", "b", "c")).map(([a, b]) => note(a, b)));
+  // Independent concurrent edits share a base. Generate causal edits together below,
+  // so their clocks and transitive ancestry agree.
+  assertLaws("workspace", fc.constantFrom("a", "b", "c").map(hash => note(hash, "base")));
   assertLaws("drive", fc.record({ rootCid: text, moviesCid: text, tvCid: text, animeCid: text, credentialEpoch: fc.nat(4), credential: text })
     .map(c => drive({ ...c, provider: "115" })));
   assertLaws("msg", fc.record({ status: fc.constantFrom("pending" as const, "processed" as const), content: text }));
@@ -229,9 +232,14 @@ describe("typed joins", () => {
     const c = env<TitlePayload>({ title: "newer-name", aliases: ["d"] }, 2);
     expect(mergeSyncEnvelope("title", mergeSyncEnvelope("title", a, b), c).payload)
       .toEqual({ title: "newer-name", poster: "art", aliases: ["a", "b", "c", "d"] });
-    const seasonA = env<SeasonPayload>({ latestAiredEpisode: 6, totalEpisodes: 22, status: "paused", storageDirectoryId: "900719925474099313" }, 1);
-    const seasonB = env<SeasonPayload>({ latestAiredEpisode: 2, totalEpisodes: 12, status: "tracking", storageDirectoryId: "" }, 2);
-    expect(mergeSyncEnvelope("season", seasonA, seasonB).payload).toEqual({ latestAiredEpisode: 6, totalEpisodes: 22, status: "tracking", storageDirectoryId: "900719925474099313" });
+    const seasonA = env<SeasonPayload>({ latestAiredEpisode: 14, totalEpisodes: 22, status: "paused", storageDirectoryId: "900719925474099313" }, 1);
+    const seasonB = env<SeasonPayload>({ latestAiredEpisode: 1, totalEpisodes: 12, status: "tracking", storageDirectoryId: "" }, 2);
+    const merged = mergeSyncEnvelope("season", seasonA, seasonB);
+    expect(merged.payload).toEqual({ latestAiredEpisode: 1, totalEpisodes: 22, status: "tracking", storageDirectoryId: "900719925474099313" });
+    expect(mergeSyncEnvelope("season", merged, env<SeasonPayload>({ latestAiredEpisode: null, status: "latest" }, 3)).payload)
+      .toMatchObject({ latestAiredEpisode: 1, totalEpisodes: 22, status: "latest" });
+    const corrected = env<SeasonPayload>({ ...seasonA.payload, latestAiredEpisode: 1 }, 2);
+    expect(mergeSyncEnvelope("season", corrected, seasonA)).toEqual(corrected);
     for (const [coll, live] of [["title", b], ["season", seasonB]] as const) {
       expect(mergeSyncEnvelope(coll, live, { ...live, deleted: true, payload: null }).deleted).toBe(false);
       expect(mergeSyncEnvelope(coll, live, { ...live, hlc: h(4), deleted: true, payload: null }).deleted).toBe(true);
@@ -291,6 +299,45 @@ describe("typed joins", () => {
     expect(mergeSyncEnvelope("workspace", a, mergeSyncEnvelope("workspace", b, c)).payload).toEqual(c.payload);
   });
 
+  it("keeps just the heads of concurrent workspace branches across regrouping and reconciliation", () => {
+    fc.assert(fc.property(fc.uniqueArray(fc.string({ minLength: 1 }), { minLength: 5, maxLength: 5 }), hashes => {
+      const [root, child, tip, fork, resolution] = hashes as [string, string, string, string, string];
+      const a = env(note(root), 1);
+      const b = env(appendWorkspaceAncestor(a.payload, child, child), 2);
+      const c = env(appendWorkspaceAncestor(b.payload, tip, tip), 3);
+      const d = env(appendWorkspaceAncestor(a.payload, fork, fork), 4, "bob");
+      const join = (x: typeof a, y: typeof a) => mergeSyncEnvelope("workspace", x, y);
+      expect(join(join(a, b), c)).toEqual(join(a, join(b, c)));
+      expect(join(a, c)).toEqual(c);
+      expect(detectWorkspaceConflict(a, c)).toBeNull();
+      const concurrent = join(join(d, a), join(b, c));
+      expect(join(join(d, join(a, b)), c)).toEqual(concurrent);
+      expect(concurrent.mergeState?.map(v => v.payload?.contentHash)).toEqual([fork, tip]);
+      expect(detectWorkspaceConflict(c, d)?.losingContent).toBe(tip);
+      const reconciled = env({ ...appendWorkspaceAncestor(d.payload, "merged content", resolution),
+        ancestors: [fork, tip, child, root] }, 5);
+      expect(join(concurrent, reconciled)).toEqual(reconciled);
+    }), options);
+  });
+
+  it("compacts 60 successive 4 KiB workspace edits to less than 12 KiB ciphertext and bounds distinct ancestry", async () => {
+    const logicalKey = "memories/cue.md";
+    const ek = await deriveEntityKey(keys.kId, "workspace", logicalKey);
+    let head = env({ ...appendWorkspaceAncestor(null, "", await sha256Hex("")), path: logicalKey }, 0, "alice", logicalKey);
+    for (let i = 1; i <= 60; i++) {
+      const content = String(i).padStart(4096, "x");
+      const authored = env(appendWorkspaceAncestor(head.payload, content, await sha256Hex(content)), i, "alice", logicalKey);
+      head = mergeSyncEnvelope("workspace", head, authored);
+      expect(head.mergeState).toBeUndefined();
+      expect((await sealSyncRecord(keys, { ...head, coll: "workspace", ek, targetRev: i })).length).toBeLessThan(12 * 1024);
+    }
+    const prev = { ...head.payload!, ancestors: ["earliest", "earliest", ...Array.from({ length: 70 }, (_, i) => String(i))] };
+    const next = appendWorkspaceAncestor(prev, "new", "new-hash");
+    expect(next).toMatchObject({ path: logicalKey, baseHash: prev.contentHash });
+    expect(next.ancestors).toEqual([prev.contentHash, "earliest", ...Array.from({ length: 62 }, (_, i) => String(i))]);
+    expect(appendWorkspaceAncestor(next, next.content, next.contentHash)).toEqual(next);
+  });
+
   it("joins drive credential epochs separately from CIDs, and sanitizes all six providers", () => {
     const a = env(drive({ credentialEpoch: 9, credential: '{"accessToken":"durable"}', rootCid: "900719925474099313" }), 1);
     const b = env(drive({ credentialEpoch: 8, credential: null, rootCid: "", tvCid: "900719925474099312" }), 2);
@@ -315,12 +362,16 @@ describe("typed joins", () => {
 class Mailbox {
   now = 50_000;
   private nextSeq = 0;
-  private exists = false;
+  private incarnation: string | null = null;
+  private get exists() { return this.incarnation !== null; }
   records = new Map<string, SyncChange>();
   blobs = new Map<string, Uint8Array>();
   operations: string[] = [];
   writeSizes: number[] = [];
   beforeBatch: (() => Promise<void>) | undefined;
+  beforeLeaseWrite: (() => Promise<void>) | undefined;
+  maxBlobBytes = 20_971_584;
+  failBlobDelete = false;
   subtitleBlobId: string | undefined;
 
   current(coll: SyncCollection, ek: string) { return this.records.get(`${coll}/${ek}`); }
@@ -331,7 +382,7 @@ class Mailbox {
       const { coll: _coll, ek: _ek, ...conflict } = current;
       return { ok: false, conflict };
     }
-    this.exists = true;
+    this.incarnation ??= crypto.randomUUID();
     const rev = expectedRev + 1;
     const seq = ++this.nextSeq;
     this.records.set(`${coll}/${ek}`, { coll, ek, rev, seq, deleted, hlc, device, ct });
@@ -350,14 +401,14 @@ class Mailbox {
     const { pathname } = url;
     if (pathname === "/v1/hello" && method === "GET") {
       expect(request.headers.has("authorization")).toBe(false);
-      return json({ protocol: 1, serverTime, maxRecordBytes: 262144, maxBlobBytes: 8388608, maxBatchSize: 200 });
+      return json({ protocol: 1, serverTime, maxRecordBytes: 262_144, maxBlobBytes: this.maxBlobBytes, maxBatchSize: 200 });
     }
     if (request.headers.get("authorization") !== `Bearer ${keys.authToken}`) return err(401);
     const prefix = `/v1/vaults/${keys.vaultId}`;
     if (pathname !== prefix && !pathname.startsWith(`${prefix}/`)) return err(404);
     const path = pathname.slice(prefix.length);
     this.operations.push(`${method} ${path}${url.search}`);
-    if (path === "/status" && method === "GET") return json({ exists: this.exists, serverTime, nextSeq: this.nextSeq,
+    if (path === "/status" && method === "GET") return json({ exists: this.exists, incarnation: this.incarnation, serverTime, nextSeq: this.nextSeq,
       recordCount: this.records.size, blobBytes: [...this.blobs.values()].reduce((sum, blob) => sum + blob.length, 0),
       quota: { maxRecords: 50000, maxBlobBytes: 536870912 } });
     if (path === "/changes" && method === "GET") {
@@ -366,41 +417,46 @@ class Mailbox {
       if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) return err(400);
       const found = [...this.records.values()].filter(r => r.seq > since).sort((a, b) => a.seq - b.seq).slice(0, limit + 1);
       const changes = found.slice(0, limit);
-      return json({ exists: this.exists, changes, nextSeq: this.exists ? changes.at(-1)?.seq ?? Math.max(since, this.nextSeq) : 0,
+      return json({ exists: this.exists, incarnation: this.incarnation, changes,
+        nextSeq: this.exists ? changes.at(-1)?.seq ?? Math.max(since, this.nextSeq) : 0,
         hasMore: found.length > limit, serverTime });
     }
     if (path === "/records:batch" && method === "POST") {
       const { items } = await request.json() as { items: SyncBatchWrite[] };
       if (!Array.isArray(items) || items.length < 1 || items.length > 200 ||
           new Set(items.map(item => `${item.coll}/${item.ek}`)).size !== items.length) return err(400);
+      if (items.some(item => item.ct.length > 262_144)) return err(413);
       if (this.subtitleBlobId && items.some(item => item.coll === "subtitle" && !item.deleted) && !this.blobs.has(this.subtitleBlobId)) return err(422);
       this.writeSizes.push(items.length);
       await this.beforeBatch?.();
-      this.exists = true;
+      this.incarnation ??= crypto.randomUUID();
       return json({ serverTime, results: items.map(item => this.cas(item)) });
     }
     const record = /^\/records\/([^/]+)\/([A-Za-z0-9_-]{43})$/.exec(path);
     if (record && (method === "PUT" || method === "DELETE")) {
       const [, coll, ek] = record;
       if (!(SYNC_COLLECTIONS as readonly string[]).includes(coll!)) return err(400);
-      const input = await request.json() as Omit<SyncBatchWrite, "coll" | "ek">;
+      const { expectedIncarnation, ...input } = await request.json() as Omit<SyncBatchWrite, "coll" | "ek"> & { expectedIncarnation?: string };
       if (Object.hasOwn(input, "coll") || Object.hasOwn(input, "ek") || (method === "DELETE" && Object.hasOwn(input, "deleted"))) return err(400);
-      this.exists = true;
+      if (coll === "lease") await this.beforeLeaseWrite?.();
+      if (expectedIncarnation && expectedIncarnation !== this.incarnation) return json({ ok: false, conflict: null, serverTime }, 409);
+      this.incarnation ??= crypto.randomUUID();
       const result = this.cas({ ...input, coll: coll as SyncCollection, ek: ek!, deleted: method === "DELETE" || input.deleted });
-      return json({ ...result, serverTime }, result.ok ? 200 : 409);
+      return json({ ...result, serverTime, ...(coll === "lease" ? { incarnation: this.incarnation } : {}) }, result.ok ? 200 : 409);
     }
     const blob = /^\/blobs\/([A-Za-z0-9_-]{43})$/.exec(path);
     if (blob) {
       const id = blob[1]!;
       if (method === "PUT") {
         const bytes = new Uint8Array(await request.arrayBuffer());
-        if (!bytes.length || bytes.length > 8388608) return err(400);
-        this.exists = true;
+        if (!bytes.length) return err(400);
+        if (bytes.length > this.maxBlobBytes) return err(413);
+        this.incarnation ??= crypto.randomUUID();
         if (!this.blobs.has(id)) this.blobs.set(id, bytes);
         return json({ ok: true, sizeBytes: this.blobs.get(id)!.length, serverTime });
       }
       if (!this.exists) return err(401);
-      if (method === "DELETE") return json({ ok: true, deleted: this.blobs.delete(id), serverTime });
+      if (method === "DELETE") return this.failBlobDelete ? err(503) : json({ ok: true, deleted: this.blobs.delete(id), serverTime });
       const found = this.blobs.get(id);
       return found ? new Response(method === "HEAD" ? null : new Uint8Array(found)) : err(404);
     }
@@ -409,7 +465,7 @@ class Mailbox {
       this.blobs.clear();
       this.records.clear();
       this.nextSeq = 0;
-      this.exists = false;
+      this.incarnation = null;
       return json({ ok: true, deleted: true, serverTime });
     }
     return err(404);
@@ -433,6 +489,10 @@ class Replica implements SyncStorageAdapter {
   async getLocalRecord(coll: SyncCollection, logicalKey: string) { return this.get(coll, logicalKey); }
   async hasBlob(sha256: string) { return this.blobs.has(sha256); }
   async readBlob(sha256: string) { return this.blobs.get(sha256) ?? null; }
+  async isBlobReferenced(sha256: string) {
+    return [...this.records.values()].some(r => r.coll === "subtitle" && !r.envelope.deleted &&
+      (r.envelope.payload as { sha256: string } | null)?.sha256 === sha256);
+  }
   async listDirtyRecords() { return [...this.records.values()].filter(r => r.localHash !== r.pushedHash); }
   async applyRemoteBatch(batch: SyncApplyBatch) {
     if (this.rejectNextPage && batch.records.length) throw new Error("transaction rejected");
@@ -566,6 +626,80 @@ describe("engine against the exact Worker HTTP contract", () => {
     expect(c.records.size).toBe(0);
   });
 
+  it.each(["record", "blob", "server 413", "configured record", "configured blob"])("isolates an oversized %s from sibling writes", async kind => {
+    const relay = new Mailbox(), a = new Replica();
+    const tooLarge = "oversized";
+    await a.edit("setting", env({ value: 1 }, 1, "alice", "first"));
+    if (kind.endsWith("record")) {
+      const length = kind === "record" ? 262_144 : 1_024;
+      await a.edit("setting", env({ value: "x".repeat(length) }, 2, "alice", tooLarge));
+    } else {
+      const bytes = new Uint8Array(kind === "blob" ? 20 * 1024 * 1024 + 64 : 32);
+      const sha256 = await sha256Hex(bytes);
+      a.blobs.set(sha256, bytes);
+      await a.edit("subtitle", env({ sha256 }, 2, "alice", tooLarge));
+      if (kind === "server 413") relay.maxBlobBytes = bytes.length; // Sealing makes it too large for this server.
+    }
+    await a.edit("setting", env({ value: 2 }, 3, "alice", "last"));
+    const opts = { client: relay.client(), adapter: a, deviceId: "alice", keys,
+      ...(kind === "configured record" ? { maxRecordBytes: 1_024 } : {}),
+      ...(kind === "configured blob" ? { maxBlobBytes: 32 } : {}) };
+    expect(await runSyncCycle(opts)).toMatchObject({ pushed: 2, skippedOversized: 1, remainingConflicts: 0 });
+    expect(await a.listDirtyRecords()).toMatchObject([{ envelope: { logicalKey: tooLarge } }]);
+    expect(await runSyncCycle(opts)).toMatchObject({ pushed: 0, skippedOversized: 1, remainingConflicts: 0 });
+    expect(relay.writeSizes).toEqual([2]); // No empty batch when all remaining items are oversized.
+    expect(relay.blobs.size).toBe(0);
+    expect(relay.operations.filter(op => op.startsWith("PUT /blobs/"))).toHaveLength(kind === "server 413" ? 2 : 0);
+  });
+
+  it.each(["unreferenced", "referenced", "delete failed"])("reclaims a subtitle after a successful tombstone push: %s", async mode => {
+    const relay = new Mailbox(), a = new Replica();
+    const bytes = utf8.encode("shared subtitle");
+    const sha256 = await sha256Hex(bytes);
+    const id = await deriveBlobId(keys.kId, sha256);
+    a.blobs.set(sha256, bytes);
+    await a.edit("subtitle", env({ sha256 }, 1));
+    if (mode === "referenced") await a.edit("subtitle", env({ sha256 }, 2, "alice", "another-episode"));
+    await sync(relay, a, "alice");
+    await sync(relay, a, "alice");
+    await a.edit("subtitle", env<SubtitlePayload>(null, 3, "alice", "entity", true));
+    a.get("subtitle", "entity")!.reclaimBlobSha256 = sha256;
+    relay.failBlobDelete = mode === "delete failed";
+    expect(await sync(relay, a, "alice")).toMatchObject({ pushed: 1, skippedOversized: 0 });
+    expect(await a.listDirtyRecords()).toEqual([]);
+    expect(relay.blobs.has(id)).toBe(mode !== "unreferenced");
+    const deleteAt = relay.operations.indexOf(`DELETE /blobs/${id}`);
+    if (mode === "referenced") expect(deleteAt).toBe(-1);
+    else expect(deleteAt).toBeGreaterThan(relay.operations.lastIndexOf("POST /records:batch"));
+    const ek = await deriveEntityKey(keys.kId, "subtitle", "entity");
+    const decrypted = await openSyncRecord(keys, relay.current("subtitle", ek)!);
+    expect(decrypted).toMatchObject({ deleted: true, payload: null });
+    expect(decrypted).not.toHaveProperty("reclaimBlobSha256");
+  });
+
+  it.each(["wiped", "recreated", "legacy cursor", "incarnation without cursor"])("stops before applying changes to a reset vault: %s", async mode => {
+    const relay = new Mailbox(), a = new Replica();
+    const client = relay.client();
+    await a.edit("setting", env({ value: "keep local" }, 1));
+    await sync(relay, a, "alice");
+    await sync(relay, a, "alice");
+    expect(a.checkpoint).toMatchObject({ cursor: 1, incarnation: (await client.status()).incarnation });
+    if (mode === "legacy cursor") delete a.checkpoint.incarnation;
+    if (mode === "incarnation without cursor") a.checkpoint.cursor = 0;
+    const before = { ...a.checkpoint };
+    await client.destroyVault();
+    if (mode === "recreated") {
+      const b = new Replica();
+      await b.edit("setting", env({ value: "replacement" }, 2));
+      await sync(relay, b, "bob");
+      expect(await client.status()).toMatchObject({ nextSeq: before.cursor });
+    }
+    await expect(sync(relay, a, "alice")).rejects.toThrow(new SyncVaultResetError("Remote sync vault was wiped or recreated"));
+    await expect(sync(relay, a, "alice")).rejects.toBeInstanceOf(SyncVaultResetError);
+    expect(a.checkpoint).toEqual(before);
+    expect(a.get("setting", "entity")?.envelope.payload).toEqual({ value: "keep local" });
+  });
+
   it("makes a non-destructive workspace conflict copy on CAS reconciliation", async () => {
     const relay = new Mailbox(), a = new Replica(), b = new Replica();
     await a.edit("workspace", env(note("A", "base"), 5, "alice"));
@@ -615,6 +749,26 @@ describe("engine against the exact Worker HTTP contract", () => {
     expect(await client.deleteBlob(id)).toMatchObject({ deleted: true });
     expect(await client.destroyVault()).toMatchObject({ deleted: true });
     expect(await client.status()).toMatchObject({ exists: false, nextSeq: 0 });
+  });
+
+  it.each([false, true])("fences an old lease at the same revision after recreation (race: %s)", async race => {
+    const relay = new Mailbox();
+    const a = { client: relay.client(), keys, purpose: "patrol", deviceId: "alice", ttlMs: 100 };
+    const b = { ...a, deviceId: "bob" };
+    const oldGrant = (await tryAcquireOrRenewLease(a))!;
+    expect(oldGrant.incarnation).toBe((await a.client.status()).incarnation);
+    const recreate = async () => {
+      relay.beforeLeaseWrite = undefined;
+      await a.client.destroyVault();
+      if (!race) expect(await releaseLease(a, oldGrant)).toBe(false);
+      const currentGrant = (await tryAcquireOrRenewLease(b))!;
+      expect(currentGrant.rev).toBe(oldGrant.rev);
+      expect(currentGrant.incarnation).not.toBe(oldGrant.incarnation);
+    };
+    if (race) relay.beforeLeaseWrite = recreate;
+    else await recreate();
+    expect(await releaseLease(a, oldGrant)).toBe(false);
+    expect(await tryAcquireOrRenewLease(a)).toBeNull();
   });
 
   it("elects exactly one lease holder and gates renew/takeover/release on Worker time and CAS", async () => {

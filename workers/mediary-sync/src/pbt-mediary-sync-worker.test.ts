@@ -50,7 +50,8 @@ it("paginates without skipping current changes or replaying seqs across interlea
         const ahead = [...model.values()].filter(change => change.seq > cursor).sort((a, b) => a.seq - b.seq);
         const expected = ahead.slice(0, limit);
         const nextSeq = expected.at(-1)?.seq ?? Math.max(cursor, seq);
-        expect(actual).toEqual({ exists: true, changes: expected, nextSeq, hasMore: ahead.length > limit, serverTime: now });
+        expect(actual).toEqual({ exists: true, incarnation: (await f.store.getVault(vaultId))?.incarnation,
+          changes: expected, nextSeq, hasMore: ahead.length > limit, serverTime: now });
         for (const row of expected) {
           expect(row.seq).toBeGreaterThan(cursor);
           observed.set(row.ek, row.seq);

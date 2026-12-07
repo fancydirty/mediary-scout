@@ -1,5 +1,5 @@
 export const MAX_RECORD_BYTES = 262_144;
-export const MAX_BLOB_BYTES = 8_388_608;
+export const MAX_BLOB_BYTES = 20 * 1024 * 1024 + 64;
 export const MAX_BATCH_SIZE = 200;
 export const MAX_RECORDS = 50_000;
 export const MAX_VAULT_BLOB_BYTES = 536_870_912;
@@ -18,6 +18,7 @@ export const COLLECTIONS = new Set([
 export interface VaultKey { id: string; authHash: string }
 export interface Vault {
   auth_hash: string;
+  incarnation: string;
   next_seq: number;
   record_count: number;
   blob_bytes: number;
@@ -65,12 +66,14 @@ export interface SyncStore {
   readChanges(key: VaultKey, since: number, limit: number, now: number):
     Promise<{ vault: Vault; rows: RecordRow[] } | null>;
   chargeWrite(key: VaultKey, now: number): Promise<"ok" | "limited" | "unavailable">;
-  writeRecords(key: VaultKey, items: RecordInput[], now: number): Promise<CasResult[] | null>;
+  writeRecords(key: VaultKey, items: RecordInput[], now: number, expectedIncarnation?: string):
+    Promise<{ incarnation: string; results: CasResult[] } | null>;
   getBlob(vaultId: string, blobId: string): Promise<BlobRow | null>;
   insertBlob(lock: VaultLock, blobId: string, size: number, now: number): Promise<boolean>;
   removeBlob(lock: VaultLock, blobId: string): Promise<boolean>;
   lock(key: VaultKey, owner: string, kind: "blob" | "wipe", now: number, staleBefore?: number): Promise<VaultLock | null>;
   unlock(lock: VaultLock): Promise<void>;
+  markWiping(lock: VaultLock): Promise<void>;
   removeVault(lock: VaultLock): Promise<void>;
   staleVaults(cutoff: number, staleLockCutoff: number, afterId: string, limit: number): Promise<Array<{ id: string; auth_hash: string }>>;
   prune(tombstonesBefore: number, windowMinute: number): Promise<boolean>;

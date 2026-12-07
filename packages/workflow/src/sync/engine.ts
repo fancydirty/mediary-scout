@@ -13,6 +13,12 @@ import {
 } from "./merge.js";
 
 const MAX_RETRY_ROUNDS = 3;
+const DEFAULT_MAX_RECORD_BYTES = 262_144;
+const DEFAULT_MAX_BLOB_BYTES = 20 * 1024 * 1024 + 64;
+
+export class SyncVaultResetError extends Error {
+  override name = "SyncVaultResetError";
+}
 
 export interface SyncCycleOptions {
   client: MediarySyncHttpClient;
@@ -20,11 +26,15 @@ export interface SyncCycleOptions {
   adapter: SyncStorageAdapter;
   deviceId: string;
   pageSize?: number;
+  maxRecordBytes?: number;
+  maxBlobBytes?: number;
 }
 
 export interface SyncCycleResult extends SyncCheckpoint {
   pulled: number;
   pushed: number;
+  /** Too large to push; these records remain dirty. */
+  skippedOversized: number;
   /** CAS still contended; these records remain dirty for the next cycle. */
   remainingConflicts: number;
 }
@@ -89,16 +99,18 @@ async function reconcile(options: SyncCycleOptions, work: PageWork, coll: SyncCo
   }
   const localHash = await hashSyncEnvelope(envelope);
   const pushedHash = await hashSyncEnvelope(decoded);
-  return { coll, envelope, remoteRev: remote.rev, localHash, pushedHash, expectedLocalHash: local?.localHash ?? null };
+  const reclaimBlobSha256 = envelope.deleted && localHash === local?.localHash ? local.reclaimBlobSha256 : undefined;
+  return { coll, envelope, remoteRev: remote.rev, localHash, pushedHash, expectedLocalHash: local?.localHash ?? null,
+    ...(reclaimBlobSha256 ? { reclaimBlobSha256 } : {}) };
 }
 
 async function ensureRemoteBlob(
-  { keys, client, adapter }: SyncCycleOptions, sha256: string, vaultExists: boolean,
-): Promise<number | null> {
+  { keys, client, adapter, maxBlobBytes = DEFAULT_MAX_BLOB_BYTES }: SyncCycleOptions, sha256: string, vaultExists: boolean,
+): Promise<{ oversized: true } | { oversized: false; serverTime?: number }> {
   const blobId = await deriveBlobId(keys.kId, sha256);
   if (vaultExists) {
     try {
-      if (await client.headBlob(blobId)) return null;
+      if (await client.headBlob(blobId)) return { oversized: false };
     } catch (error) {
       // HEAD deliberately responds 401, not 404, before lazy vault creation.
       // Only a fresh authenticated status asserting absence permits an upload.
@@ -110,16 +122,25 @@ async function ensureRemoteBlob(
   const bytes = new Uint8Array(source);
   if (await sha256Hex(bytes) !== sha256) throw new SyncCryptoError("Corrupt local subtitle blob");
   const encrypted = await sealSyncBlob(keys, blobId, bytes);
-  return (await client.putBlob(blobId, encrypted)).serverTime;
+  if (encrypted.byteLength > maxBlobBytes) return { oversized: true };
+  return { oversized: false, serverTime: (await client.putBlob(blobId, encrypted)).serverTime };
+}
+
+async function reclaimSubtitleBlob({ adapter, client, keys }: SyncCycleOptions, record: LocalSyncRecord): Promise<void> {
+  const sha256 = record.reclaimBlobSha256;
+  if (record.coll !== "subtitle" || !record.envelope.deleted || !sha256 || !/^[a-f0-9]{64}$/.test(sha256)) return;
+  if (await adapter.isBlobReferenced?.(sha256) === false) await client.deleteBlob(await deriveBlobId(keys.kId, sha256));
 }
 
 /** Run serially per adapter/vault; local edits may race but must respect the adapter's guarded apply contract. */
 export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycleResult> {
-  const { client, adapter, keys, deviceId, pageSize } = options;
+  const { client, adapter, keys, deviceId, pageSize, maxRecordBytes = DEFAULT_MAX_RECORD_BYTES } = options;
   assertVault(options);
-  let { cursor, hlc } = await adapter.loadCheckpoint();
+  const checkpoint = await adapter.loadCheckpoint();
+  let { cursor, hlc, incarnation = null } = checkpoint;
   let pulled = 0;
   let pushed = 0;
+  let skippedOversized = 0;
   let remainingConflicts = 0;
   let vaultExists: boolean;
   const observe = (serverTime: number, remoteHlc?: Hlc) => {
@@ -127,6 +148,10 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
   };
   do {
     const page = await client.changes(cursor, pageSize);
+    if ((cursor > 0 || incarnation) && (!page.exists || (incarnation && page.incarnation && page.incarnation !== incarnation))) {
+      throw new SyncVaultResetError("Remote sync vault was wiped or recreated");
+    }
+    incarnation = page.incarnation ?? incarnation;
     vaultExists = page.exists;
     if (!Number.isSafeInteger(page.nextSeq) || page.nextSeq < 0 ||
         (page.exists && page.nextSeq < cursor) || (!page.exists && (page.nextSeq !== 0 || page.changes.length || page.hasMore)) ||
@@ -143,7 +168,7 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
       previousSeq = change.seq;
     }
     if (page.changes.length && previousSeq !== page.nextSeq) throw new Error("Invalid sync page cursor");
-    await applyBatch(adapter, work, { cursor: page.nextSeq, hlc });
+    await applyBatch(adapter, work, { cursor: page.nextSeq, hlc, incarnation });
     cursor = page.nextSeq;
     pulled += work.records.length;
     if (!page.hasMore) break;
@@ -151,37 +176,53 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
 
   const dirty = (await adapter.listDirtyRecords()).filter(record => record.coll !== "lease" && record.localHash !== record.pushedHash);
   const uploadedBlobs = new Set<string>();
+  const oversizedBlobs = new Set<string>();
   for (let start = 0; start < dirty.length; start += SYNC_BATCH_LIMIT) {
     let pending: PendingWrite[] = await Promise.all(dirty.slice(start, start + SYNC_BATCH_LIMIT).map(async record => ({
       local: record, ek: await deriveEntityKey(keys.kId, record.coll, record.envelope.logicalKey), uploadedHash: record.localHash,
     })));
     for (let round = 0; pending.length && round <= MAX_RETRY_ROUNDS; round++) {
+      const ready: PendingWrite[] = [];
       const items: SyncBatchWrite[] = [];
       for (const item of pending) {
         const { coll, envelope, remoteRev } = item.local;
         const outgoing = exportEnvelope(coll, envelope);
+        const write = await recordWrite(keys, coll, item.ek, remoteRev, outgoing);
+        if (write.ct.length > maxRecordBytes) { skippedOversized++; continue; }
         const sha256 = subtitleHash(coll, outgoing);
         if (sha256 && !uploadedBlobs.has(sha256)) {
-          const time = await ensureRemoteBlob(options, sha256, vaultExists);
-          if (time !== null) observe(time);
+          if (oversizedBlobs.has(sha256)) { skippedOversized++; continue; }
+          const blob = await ensureRemoteBlob(options, sha256, vaultExists).catch((error: unknown) => {
+            if (error instanceof SyncHttpError && error.status === 413) return { oversized: true } as const;
+            throw error;
+          });
+          if (blob.oversized) {
+            oversizedBlobs.add(sha256);
+            skippedOversized++;
+            continue;
+          }
+          if (blob.serverTime !== undefined) observe(blob.serverTime);
           uploadedBlobs.add(sha256);
           vaultExists = true;
         }
-        items.push(await recordWrite(keys, coll, item.ek, remoteRev, outgoing));
+        ready.push(item);
+        items.push(write);
       }
+      pending = [];
+      if (!items.length) break;
       const reply = await client.pushBatch(items);
       vaultExists = true;
       observe(reply.serverTime);
-      if (reply.results.length !== pending.length) throw new Error("Invalid sync batch response length");
-      const retries: PendingWrite[] = [];
-      for (let i = 0; i < pending.length; i++) {
-        const { ek, local, uploadedHash } = pending[i]!;
+      if (reply.results.length !== ready.length) throw new Error("Invalid sync batch response length");
+      for (let i = 0; i < ready.length; i++) {
+        const { ek, local, uploadedHash } = ready[i]!;
         const { coll, envelope } = local;
         const logicalKey = envelope.logicalKey;
         const result = reply.results[i]!;
         if (result.ok) {
           if (result.rev !== local.remoteRev + 1 || !Number.isSafeInteger(result.seq) || result.seq < 1) throw new Error("Invalid sync write receipt");
           await adapter.markPushed({ coll, logicalKey, remoteRev: result.rev, pushedHash: uploadedHash });
+          await reclaimSubtitleBlob(options, local).catch(() => undefined);
           pushed++;
         } else if (result.conflict) {
           const work = pageWork();
@@ -189,8 +230,8 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
           observe(reply.serverTime, result.conflict.hlc);
           // Re-read in reconciliation, so an edit made while the request was in flight participates too.
           work.records.push(applied);
-          await applyBatch(adapter, work, { cursor, hlc });
-          if (applied.localHash !== applied.pushedHash) retries.push({ ek, local: applied, uploadedHash: applied.localHash });
+          await applyBatch(adapter, work, { cursor, hlc, incarnation });
+          if (applied.localHash !== applied.pushedHash) pending.push({ ek, local: applied, uploadedHash: applied.localHash });
         } else {
           const current = await adapter.getLocalRecord(coll, logicalKey);
           if (!current) continue;
@@ -198,22 +239,21 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
             await adapter.markPushed({ coll, logicalKey, remoteRev: 0, pushedHash: current.localHash });
           } else {
             const absent = { ...current, remoteRev: 0, pushedHash: null, expectedLocalHash: current.localHash };
-            await applyBatch(adapter, { ...pageWork(), records: [absent] }, { cursor, hlc });
-            retries.push({ ek, local: absent, uploadedHash: absent.localHash });
+            await applyBatch(adapter, { ...pageWork(), records: [absent] }, { cursor, hlc, incarnation });
+            pending.push({ ek, local: absent, uploadedHash: absent.localHash });
           }
         }
       }
-      pending = retries;
     }
     remainingConflicts += pending.length;
   }
-  await applyBatch(adapter, pageWork(), { cursor, hlc });
-  return { cursor, hlc, pulled, pushed, remainingConflicts };
+  await applyBatch(adapter, pageWork(), { cursor, hlc, incarnation });
+  return { cursor, hlc, incarnation, pulled, pushed, skippedOversized, remainingConflicts };
 }
 
 export type SyncLeaseIdentity = Pick<SyncCycleOptions, "client" | "keys" | "deviceId"> & { purpose: string };
 export interface SyncLeaseOptions extends SyncLeaseIdentity { ttlMs: number; }
-export interface LeaseGrant { purpose: string; rev: number; hlc: Hlc; payload: LeasePayload; }
+export interface LeaseGrant { purpose: string; rev: number; hlc: Hlc; payload: LeasePayload; incarnation?: string | null; }
 
 /** Server-time cooperative lease. It does not fence an external call after its TTL expires. */
 export async function tryAcquireOrRenewLease(options: SyncLeaseOptions): Promise<LeaseGrant | null> {
@@ -221,7 +261,7 @@ export async function tryAcquireOrRenewLease(options: SyncLeaseOptions): Promise
   assertVault(options);
   if (!purpose || !Number.isSafeInteger(ttlMs) || ttlMs <= 0) throw new TypeError("Invalid lease purpose or TTL");
   const ek = await deriveEntityKey(keys.kId, "lease", purpose);
-  let { serverTime } = await client.status();
+  let { serverTime, incarnation = null } = await client.status();
   let expectedRev = 0;
   let hlc: Hlc | null = null;
   for (let round = 0; round <= MAX_RETRY_ROUNDS; round++) {
@@ -230,9 +270,11 @@ export async function tryAcquireOrRenewLease(options: SyncLeaseOptions): Promise
     if (!Number.isSafeInteger(expiresAt)) throw new RangeError("Lease expiration exceeds safe range");
     const payload: LeasePayload = { holderDeviceId: deviceId, expiresAt };
     const write = await recordWrite(keys, "lease", ek, expectedRev, { logicalKey: purpose, hlc, deviceId, deleted: false, payload });
-    const result = await client.putRecord("lease", ek, write);
+    const result = await client.putRecord("lease", ek, write, incarnation);
     serverTime = result.serverTime;
-    if (result.ok) return serverTime >= expiresAt ? null : { purpose, rev: result.rev, hlc, payload };
+    // Bind the grant (or retry) to the CAS transaction's incarnation, including on lazy creation.
+    incarnation = result.incarnation ?? incarnation;
+    if (result.ok) return serverTime >= expiresAt ? null : { purpose, rev: result.rev, hlc, payload, incarnation };
     expectedRev = result.conflict?.rev ?? 0;
     if (!result.conflict) continue;
     const current = await recordEnvelope(keys, "lease", ek, result.conflict);
@@ -253,8 +295,9 @@ export async function releaseLease(options: SyncLeaseIdentity, grant: LeaseGrant
   assertVault(options);
   if (grant.purpose !== purpose || grant.payload.holderDeviceId !== deviceId) return false;
   const ek = await deriveEntityKey(keys.kId, "lease", purpose);
-  const { serverTime } = await client.status();
-  const hlc = advanceHlcLocal(grant.hlc, serverTime, deviceId);
+  const status = await client.status();
+  if (!status.exists || (grant.incarnation && status.incarnation !== grant.incarnation)) return false;
+  const hlc = advanceHlcLocal(grant.hlc, status.serverTime, deviceId);
   const write = await recordWrite(keys, "lease", ek, grant.rev, { logicalKey: purpose, hlc, deviceId, deleted: true, payload: null });
-  return (await client.putRecord("lease", ek, write)).ok;
+  return (await client.putRecord("lease", ek, write, grant.incarnation)).ok;
 }

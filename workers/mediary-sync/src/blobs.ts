@@ -7,11 +7,11 @@ import {
 // Active locks (<15m) are never stolen; dead isolates (>=15m) self-heal forward
 // (blob -> blob/wipe; interrupted wipe -> wipe only).
 export async function takeLock(
-  store: SyncStore, key: VaultKey, kind: "blob" | "wipe", now: number,
+  store: SyncStore, key: VaultKey, kind: "blob" | "wipe", now: () => number,
   checkAccess: () => Promise<Vault>,
 ): Promise<VaultLock> {
   for (let attempt = 0; attempt < 5; attempt++) {
-    const lock = await store.lock(key, crypto.randomUUID(), kind, now);
+    const lock = await store.lock(key, crypto.randomUUID(), kind, now());
     if (lock) return lock;
     await checkAccess();
     await new Promise(resolve => setTimeout(resolve, 15 * (attempt + 1)));
@@ -59,6 +59,7 @@ export async function deleteBlob(store: SyncStore, bucket: BlobBucket, lock: Vau
 }
 
 export async function wipe(store: SyncStore, bucket: BlobBucket, lock: VaultLock): Promise<void> {
+  await store.markWiping(lock);
   // List the prefix, not the D1 index: also erase orphaned R2 objects from
   // interrupted/unconfirmed uploads. R2 permits 1,000 keys per batch delete.
   let cursor: string | undefined;

@@ -112,8 +112,11 @@ async function createVault(store: SyncStore, key: VaultKey, serverTime: number) 
 }
 
 export async function handleSync(
-  request: Request, store: SyncStore, bucket: BlobBucket, serverTime = Date.now(),
+  request: Request, store: SyncStore, bucket: BlobBucket, time?: number,
 ): Promise<Response> {
+  const serverTime = time ?? Date.now();
+  // A body may take a long time to arrive. Start the lock clock when acquiring it.
+  const lockTime = time === undefined ? () => Math.max(serverTime, Date.now()) : () => serverTime;
   async function route(): Promise<Response> {
     const { method } = request;
     const { pathname, searchParams } = new URL(request.url);
@@ -153,19 +156,20 @@ export async function handleSync(
 
     if (resource === "status" && parts.length === 5 && method === "GET") {
       const vault = initial ? await requireTouched(store, key, serverTime) : null;
-      return json({ exists: Boolean(vault), serverTime, nextSeq: vault?.next_seq ?? 0,
+      return json({ exists: Boolean(vault), incarnation: vault?.incarnation ?? null, serverTime, nextSeq: vault?.next_seq ?? 0,
         recordCount: vault?.record_count ?? 0, blobBytes: vault?.blob_bytes ?? 0, quota: QUOTA });
     }
     if (resource === "changes" && parts.length === 5 && method === "GET") {
       const since = queryInt(searchParams, "since", 0, 0, Number.MAX_SAFE_INTEGER);
       const limit = queryInt(searchParams, "limit", MAX_BATCH_SIZE, 1, MAX_BATCH_SIZE);
-      if (!initial) return json({ exists: false, changes: [], nextSeq: 0, hasMore: false, serverTime });
+      if (!initial) return json({ exists: false, incarnation: null, changes: [], nextSeq: 0, hasMore: false, serverTime });
       const page = await store.readChanges(key, since, limit, serverTime);
       if (!page) { await checkAccess(); throw busy(); }
       const hasMore = page.rows.length > limit;
       const rows = page.rows.slice(0, limit);
       const nextSeq = rows.at(-1)?.seq ?? Math.max(since, page.vault.next_seq);
-      return jsonList('{"exists":true,"changes":[', rows.map(row => ({ coll: row.coll, ek: row.ek, ...envelope(row) })),
+      return jsonList(`{"exists":true,"incarnation":${JSON.stringify(page.vault.incarnation)},"changes":[`,
+        rows.map(row => ({ coll: row.coll, ek: row.ek, ...envelope(row) })),
         `],"nextSeq":${nextSeq},"hasMore":${hasMore},"serverTime":${serverTime}}`);
     }
     const batch = resource === "records:batch" && parts.length === 5 && method === "POST";
@@ -184,12 +188,24 @@ export async function handleSync(
       } else {
         items = [itemInput(body, { coll: identifier!, ek: ek!, tombstone: method === "DELETE" })];
       }
+      const expectedIncarnation = !batch && identifier === "lease" && isObject(body) ? body.expectedIncarnation : undefined;
+      if (expectedIncarnation !== undefined && !isLabel(expectedIncarnation)) throw badRequest();
+      const staleLease = () => json({ ok: false, conflict: null, serverTime }, 409);
+      if (expectedIncarnation !== undefined && initial?.incarnation !== expectedIncarnation) return staleLease();
       if (!initial) await charge();
-      const results = await store.writeRecords(key, items, serverTime);
-      if (!results) { await checkAccess(); throw busy(); }
-      if (batch) return jsonList(`{"serverTime":${serverTime},"results":[`, results, "]}");
-      const result = results[0]!;
-      return json({ ...result, serverTime }, result.ok ? 200 : 409);
+      const write = await store.writeRecords(key, items, serverTime, expectedIncarnation);
+      if (!write) {
+        if (expectedIncarnation !== undefined) {
+          const current = await store.getVault(id);
+          if (!current || verify(current, key).incarnation !== expectedIncarnation) return staleLease();
+        }
+        await checkAccess();
+        throw busy();
+      }
+      if (batch) return jsonList(`{"serverTime":${serverTime},"results":[`, write.results, "]}");
+      const result = write.results[0]!;
+      const leaseMetadata = identifier === "lease" ? { incarnation: write.incarnation } : {};
+      return json({ ...result, serverTime, ...leaseMetadata }, result.ok ? 200 : 409);
     }
 
     if (resource === "blobs" && parts.length === 6 && identifier) {
@@ -198,7 +214,7 @@ export async function handleSync(
         const data = await boundedBody(request, MAX_BLOB_BYTES).arrayBuffer();
         if (!data.byteLength) throw badRequest();
         if (!initial) await charge();
-        const lock = await takeLock(store, key, "blob", serverTime, checkAccess);
+        const lock = await takeLock(store, key, "blob", lockTime, checkAccess);
         try {
           const sizeBytes = await putBlob(store, bucket, lock, await checkAccess(), identifier, data, serverTime);
           return json({ ok: true, sizeBytes, serverTime });
@@ -206,7 +222,7 @@ export async function handleSync(
       }
       if (!initial) throw unauthorized();
       if (method === "HEAD" || method === "GET") {
-        await requireTouched(store, key, serverTime);
+        const vault = await requireTouched(store, key, serverTime);
         const indexed = await store.getBlob(id, identifier);
         if (!indexed) throw notFound();
         const path = blobKey(id, identifier);
@@ -217,8 +233,8 @@ export async function handleSync(
         let serve = false;
         try {
           // A wipe/recreation could have happened during the R2 read. Never
-          // return a new vault's bytes to an old bearer.
-          await checkAccess();
+          // return a new vault's bytes for a read scoped to the old incarnation.
+          if ((await checkAccess()).incarnation !== vault.incarnation) throw unauthorized();
           if (!object || object.size !== indexed.size_bytes) throw notFound();
           serve = true;
           return new Response(stream, { headers: {
@@ -229,7 +245,8 @@ export async function handleSync(
         }
       }
       if (method === "DELETE") {
-        const lock = await takeLock(store, key, "blob", serverTime, checkAccess);
+        await charge();
+        const lock = await takeLock(store, key, "blob", lockTime, checkAccess);
         try {
           await requireTouched(store, key, serverTime);
           const deleted = await deleteBlob(store, bucket, lock, identifier);
@@ -244,7 +261,7 @@ export async function handleSync(
         if (!vault || !sameHash(vault.auth_hash, key.authHash)) throw unauthorized();
         return vault;
       };
-      const lock = await takeLock(store, key, "wipe", serverTime, checkWipeAccess);
+      const lock = await takeLock(store, key, "wipe", lockTime, checkWipeAccess);
       try { await wipe(store, bucket, lock); } finally { await store.unlock(lock); }
       return json({ ok: true, deleted: true, serverTime });
     }

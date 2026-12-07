@@ -6,6 +6,7 @@ import type { SyncPayloads, WorkspaceConflict } from "./merge.js";
 export interface SyncCheckpoint {
   cursor: number;
   hlc: Hlc | null;
+  incarnation?: string | null;
 }
 
 export interface LocalSyncRecord<C extends SyncCollection = SyncCollection> {
@@ -15,6 +16,8 @@ export interface LocalSyncRecord<C extends SyncCollection = SyncCollection> {
   remoteRev: number;
   localHash: string;
   pushedHash: string | null;
+  /** Local-only digest of the blob formerly referenced by a subtitle tombstone. */
+  reclaimBlobSha256?: string;
 }
 
 export interface RemoteSyncApplication extends LocalSyncRecord {
@@ -42,7 +45,7 @@ export interface SyncStorageAdapter {
   getLocalRecord(coll: SyncCollection, logicalKey: string): Promise<LocalSyncRecord | null>;
   /**
    * Atomic apply callback: guard expectedLocalHash before storing records (including mergeState),
-   * verified blobs, workspace conflict copies and the checkpoint. A conflict copy must not replace
+   * verified blobs, workspace conflict copies and the checkpoint (including incarnation). A conflict copy must not replace
    * unrelated existing content at that path; replay of the same copy should be harmless.
    */
   applyRemoteBatch(batch: SyncApplyBatch): Promise<void>;
@@ -52,6 +55,8 @@ export interface SyncStorageAdapter {
   markPushed(receipt: SyncPushReceipt): Promise<void>;
   hasBlob?(sha256: string): Promise<boolean>;
   readBlob?(sha256: string): Promise<Uint8Array | null>;
+  /** Return false only when this digest has no remaining subtitle references. */
+  isBlobReferenced?(sha256: string): Promise<boolean>;
 }
 
 /** Same hash for locally authored and remotely applied envelopes; excludes wire address and CAS revision. */

@@ -12,6 +12,7 @@ export interface SyncHello {
 }
 export interface SyncVaultStatus {
   exists: boolean;
+  incarnation?: string | null;
   serverTime: number;
   nextSeq: number;
   recordCount: number;
@@ -29,6 +30,7 @@ export interface SyncStoredRecord {
 export interface SyncChange extends SyncStoredRecord { coll: SyncCollection; ek: string; }
 export interface SyncChangesPage {
   exists: boolean;
+  incarnation?: string | null;
   changes: SyncChange[];
   nextSeq: number;
   hasMore: boolean;
@@ -43,7 +45,7 @@ export interface SyncWrite {
 }
 export interface SyncBatchWrite extends SyncWrite { coll: SyncCollection; ek: string; }
 export type SyncWriteResult = { ok: true; rev: number; seq: number } | { ok: false; conflict: SyncStoredRecord | null };
-export type SyncSingleWriteResult = SyncWriteResult & { serverTime: number };
+export type SyncSingleWriteResult = SyncWriteResult & { serverTime: number; incarnation?: string };
 export interface SyncBatchResult { serverTime: number; results: SyncWriteResult[]; }
 
 export class SyncHttpError extends Error {
@@ -110,10 +112,10 @@ export class MediarySyncHttpClient {
     if (!items.length || items.length > SYNC_BATCH_LIMIT) throw new RangeError("Invalid sync batch size");
     return this.json<SyncBatchResult>(this.request(this.vaultPath("/records:batch"), "POST", { json: { items } }));
   }
-  putRecord(coll: SyncCollection, ek: string, write: SyncWrite) {
+  putRecord(coll: SyncCollection, ek: string, write: SyncWrite, expectedIncarnation?: string | null) {
     const { expectedRev, deleted, hlc, device, ct } = write;
     return this.json<SyncSingleWriteResult>(this.request(this.recordPath(coll, ek), "PUT",
-      { json: { expectedRev, deleted, hlc, device, ct } }), 409);
+      { json: { expectedRev, deleted, hlc, device, ct, ...(expectedIncarnation ? { expectedIncarnation } : {}) } }), 409);
   }
   deleteRecord(coll: SyncCollection, ek: string, write: Omit<SyncWrite, "deleted">) {
     const { expectedRev, hlc, device, ct } = write;
