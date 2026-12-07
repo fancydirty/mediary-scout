@@ -16,6 +16,7 @@ export default tseslint.config(
       "**/.next/**",
       "**/node_modules/**",
       ".omo/**",
+      ".worktrees/**",
       "**/*.js",
       "**/*.cjs",
       "**/*.mjs",
