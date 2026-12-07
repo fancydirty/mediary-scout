@@ -2,6 +2,10 @@ export type SyncDeviceRole = "primary" | "follower";
 
 export type SyncDriveCredentialMode = "synced" | "local_override";
 
+export type SyncDevicePlatformKind = "server" | "desktop" | "mobile";
+
+export type SyncDevicePresenceTier = "online" | "recent" | "offline" | "unknown";
+
 export interface SyncDrivePolicyItem {
   storageId: string;
   provider: string;
@@ -41,6 +45,56 @@ export interface SyncRemoteQuotaSummary {
   maxBlobBytes: number;
 }
 
+export interface SyncDeviceView {
+  deviceId: string;
+  label: string;
+  platformKind: SyncDevicePlatformKind;
+  role: SyncDeviceRole;
+  isSelf: boolean;
+  canAcquire: boolean;
+  holdsPatrol: boolean;
+  isPreferredExecutor: boolean;
+  presence: SyncDevicePresenceTier;
+  lastSeenAt: number | null;
+  registered: boolean;
+  evicted: boolean;
+}
+
+export interface SyncGroupView {
+  devices: SyncDeviceView[];
+  liveCount: number;
+  maxDevices: number;
+  full: boolean;
+  presenceSupported: boolean;
+}
+
+export type SyncOrderViewState =
+  | "running"
+  | "dispatched"
+  | "waiting_for_device"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export interface SyncOrderView {
+  key: string;
+  title: string;
+  op: "track" | "replace";
+  state: SyncOrderViewState;
+  executorLabel: string | null;
+  requestedByLabel: string | null;
+  since: number;
+  message?: string;
+}
+
+export interface SyncEvictionNotice {
+  kind: "evicted";
+  byLabel: string | null;
+  at: string;
+  /** True while autonomous scheduled patrol remains quarantined until user confirms standalone or re-joins. */
+  quarantined: boolean;
+}
+
 export interface SyncStatusSnapshot {
   enabled: boolean;
   serverUrl: string;
@@ -57,6 +111,9 @@ export interface SyncStatusSnapshot {
   remoteQuota: SyncRemoteQuotaSummary | null;
   patrolLease: SyncLeaseView;
   drives: SyncDrivePolicyItem[];
+  group?: SyncGroupView;
+  orders?: SyncOrderView[];
+  notice?: SyncEvictionNotice | null;
 }
 
 export interface SyncPairingReveal {
