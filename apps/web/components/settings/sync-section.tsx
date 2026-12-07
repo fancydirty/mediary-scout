@@ -15,9 +15,9 @@ export async function SyncSection() {
       <div className="mb-5">
         <h2 className="m2-card-title">
           <ShieldCheck size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
-          <span>多端零知识同步</span>
+          <span>多端同步组</span>
         </h2>
-        <p className="m2-card-note">片库、观影进度、本地字幕与 Cue 记忆经本机端到端加密后多端自动合并，云端仅存密文</p>
+        <p className="m2-card-note">把家里主路由、电脑和手机连成一组，自动同步片库、观看进度、本地字幕与影伴记忆</p>
       </div>
       <SyncPanel key={`${initialStatus.enabled}:${initialStatus.vaultId ?? ""}:${initialStatus.serverUrl}`} initialStatus={initialStatus} />
     </section>

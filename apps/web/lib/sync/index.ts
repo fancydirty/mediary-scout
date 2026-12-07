@@ -75,11 +75,11 @@ async function serial<T>(accountId: string, action: () => Promise<T>): Promise<T
 /** Serialize token persistence with remote drive projection in this process. */
 export const withMediarySyncAccountLock = serial;
 
-async function context(accountId?: string): Promise<AccountContext> {
-  const runtime = await import("../workflow-runtime");
-  const id = accountId ?? await runtime.requireAuthenticatedAccountId();
+async function context(accountId?: string, repo?: WorkflowRepository): Promise<AccountContext> {
+  const runtime = repo && accountId ? null : await import("../workflow-runtime");
+  const id = accountId ?? await runtime!.requireAuthenticatedAccountId();
   if (!id || id === "acct_unauthenticated") throw new Error("Authentication required");
-  return { accountId: id, repo: runtime.getWorkflowRepository() };
+  return { accountId: id, repo: repo ?? runtime!.getWorkflowRepository() };
 }
 
 async function readConfig({ repo, accountId }: AccountContext) {
@@ -636,18 +636,18 @@ export async function canCurrentDeviceRunScheduledPatrol(accountId = DEFAULT_ACC
   });
 }
 
-export async function isMediarySyncFollower(accountId = DEFAULT_ACCOUNT_ID): Promise<boolean> {
-  const config = await configOf(await context(accountId));
+export async function isMediarySyncFollower(accountId = DEFAULT_ACCOUNT_ID, repo?: WorkflowRepository): Promise<boolean> {
+  const config = await configOf(await context(accountId, repo));
   return !!config?.enabled && (config.role === "follower" || platformKind() === "mobile");
 }
 
-export async function isMediarySyncQuarantined(accountId?: string): Promise<boolean> {
-  const config = await configOf(await context(accountId));
+export async function isMediarySyncQuarantined(accountId?: string, repo?: WorkflowRepository): Promise<boolean> {
+  const config = await configOf(await context(accountId, repo));
   return !config?.enabled && config?.evictionNotice?.quarantined === true;
 }
 
-export async function isMediarySyncEnabled(accountId: string): Promise<boolean> {
-  return !!(await configOf(await context(accountId)))?.enabled;
+export async function isMediarySyncEnabled(accountId: string, repo?: WorkflowRepository): Promise<boolean> {
+  return !!(await configOf(await context(accountId, repo)))?.enabled;
 }
 
 /** Local-only check immediately before beginning a reserved run. Existing

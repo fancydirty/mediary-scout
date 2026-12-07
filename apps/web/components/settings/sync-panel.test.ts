@@ -349,7 +349,10 @@ describe("SyncSection", () => {
     expect(connection).toHaveBeenCalledBefore(mocks.getSyncStatusSnapshot);
     const html = renderToStaticMarkup(section);
     expect(html).toContain('id="mediary-sync"');
+    expect(html).toContain("多端同步组");
     expect(html).toContain("组内设备");
+    expect(html).not.toContain("零知识");
+    expect(html).not.toContain("密文");
     expect(html).toContain(paired.maskedKey);
     expect(html).not.toContain(reveal.formattedKey);
     expect(html).not.toContain(reveal.qrDataUrl);

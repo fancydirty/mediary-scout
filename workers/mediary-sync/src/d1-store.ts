@@ -45,9 +45,10 @@ export function createD1Store(db: D1Database): SyncStore {
     `SELECT ${vaultFields}, NOT (${notWiping}) AS wiping FROM vaults v WHERE id = ?`, id,
   );
 
-  const deviceRows = (key: VaultKey) => stmt(`SELECT ${deviceFields} FROM device_slots
+  const deviceRows = (key: VaultKey, callerSlot: string | null = null) => stmt(`SELECT ${deviceFields} FROM device_slots
     WHERE vault_id = ? AND EXISTS (SELECT 1 FROM vaults v WHERE ${access})
-    ORDER BY created_at ASC, slot ASC LIMIT 70`, key.id, key.id, key.authHash);
+    ORDER BY (slot = ?) DESC, (evicted_at IS NOT NULL) ASC, evicted_at DESC, created_at ASC, slot ASC LIMIT 70`,
+  key.id, key.id, key.authHash, callerSlot);
 
   return {
     getVault: (id) => getVault(id).first<Vault>(),
@@ -74,7 +75,7 @@ export function createD1Store(db: D1Database): SyncStore {
         statements.push(stmt(`UPDATE device_slots SET last_seen_at = ?
           WHERE vault_id = ? AND slot = ? AND evicted_at IS NULL AND last_seen_at <= ?
             AND EXISTS (SELECT 1 FROM vaults v WHERE ${access})`,
-        now, key.id, deviceSlot, now - PRESENCE_COALESCE_MS, key.id, key.authHash), deviceRows(key));
+        now, key.id, deviceSlot, now - PRESENCE_COALESCE_MS, key.id, key.authHash), deviceRows(key, deviceSlot));
       }
       for (let offset = 0; offset <= limit; offset += 70) {
         statements.push(stmt(`SELECT ${recordFields} FROM records

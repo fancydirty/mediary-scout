@@ -1538,14 +1538,19 @@ export async function processMessagesNowAction(
     if (worksWithPending.length === 0) return { success: true, status: "nothing_waiting" };
     const { acquireLlmPreflightError, buildReplacementDiscoveryGuard, queueReplaceForWork } = await import("../lib/workflow-runtime");
     const { isMediarySyncEnabled, isMediarySyncQuarantined } = await import("../lib/sync");
-    if (await isMediarySyncQuarantined(work.accountId)) return { success: false, message: QUARANTINED_ACQUISITION_MESSAGE };
-    if (!await isMediarySyncEnabled(work.accountId)) {
+    if (await isMediarySyncQuarantined(work.accountId, repo)) return { success: false, message: QUARANTINED_ACQUISITION_MESSAGE };
+    if (!await isMediarySyncEnabled(work.accountId, repo)) {
+      const storages = await repo.listConnectedStorages(work.accountId);
+      for (const candidateWork of worksWithPending) {
+        const drive = storages.find((s) => s.id === candidateWork.drive);
+        if (drive?.status === "frozen") return { success: false, message: "这块网盘登录已失效，重新绑定后再处理" };
+      }
       const check = buildReplacementDiscoveryGuard(repo);
       for (const candidateWork of worksWithPending) {
         const eligible = await check(candidateWork);
         if (!eligible.allowed) return { success: false, message: eligible.message, ...(eligible.code ? { code: eligible.code } : {}) };
       }
-      const preflight = await acquireLlmPreflightError(work.accountId);
+      const preflight = await acquireLlmPreflightError({ settings: (await import("../lib/workflow-runtime")).getAccountScopedSettings(work.accountId, repo) });
       if (preflight) return { success: false, message: preflight };
     }
     const nowIso = new Date().toISOString();
