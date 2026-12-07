@@ -6,11 +6,14 @@ import type { BlobBucket } from "./store.js";
 export interface Env {
   DB: D1Database;
   BLOBS: BlobBucket;
+  MEDIARY_SYNC_REQUIRE_DEVICE?: string;
 }
 
 export default {
   fetch(request: Request, env: Env): Promise<Response> {
-    return handleSync(request, createD1Store(env.DB), env.BLOBS);
+    return handleSync(request, createD1Store(env.DB), env.BLOBS, undefined, {
+      requireDeviceHeader: env.MEDIARY_SYNC_REQUIRE_DEVICE === "1",
+    });
   },
   scheduled(event: { scheduledTime: number }, env: Env, ctx: { waitUntil(promise: Promise<unknown>): void }): void {
     ctx.waitUntil(maintain(createD1Store(env.DB), env.BLOBS, event.scheduledTime).catch(() => {

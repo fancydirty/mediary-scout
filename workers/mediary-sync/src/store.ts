@@ -10,6 +10,10 @@ export const WRITE_LIMIT = 120;
 export const MINUTE = 60_000;
 export const DAY = 24 * 60 * MINUTE;
 export const STALE_LOCK_MS = 15 * MINUTE;
+export const MAX_DEVICES = 5;
+export const PRESENCE_COALESCE_MS = 60_000;
+export const EVICTED_SLOT_RETENTION_MS = 400 * DAY;
+export const MAX_EVICTED_SLOTS_PER_VAULT = 64;
 
 export const COLLECTIONS = new Set([
   "title", "season", "episode", "copy", "progress", "subtitle", "workspace", "muse_msg", "muse_thread",
@@ -52,6 +56,15 @@ export function envelope({ rev, seq, deleted, hlc, device, ct }: RecordRow) {
 export type CasResult = { ok: true; rev: number; seq: number } |
   { ok: false; conflict: ReturnType<typeof envelope> | null };
 export interface BlobRow { size_bytes: number }
+export interface DeviceSlotRow {
+  slot: string;
+  created_at: number;
+  last_seen_at: number;
+  evicted_at: number | null;
+}
+export function devicePresence(row: DeviceSlotRow) {
+  return { slot: row.slot, createdAt: row.created_at, lastSeenAt: row.last_seen_at, evictedAt: row.evicted_at };
+}
 
 export class HttpError extends Error {
   constructor(readonly status: number, readonly code: string, readonly retryAfter?: number) {
@@ -61,13 +74,22 @@ export class HttpError extends Error {
 export const unauthorized = () => new HttpError(401, "unauthorized");
 export const busy = () => new HttpError(503, "busy", 1);
 export const mailboxFull = () => new HttpError(507, "mailbox_full");
+export const deviceLimitReached = () => new HttpError(403, "device_limit_reached");
+export const deviceEvicted = () => new HttpError(403, "device_evicted");
+export const paymentRequired = () => new HttpError(402, "payment_required");
 
 export interface SyncStore {
   getVault(id: string): Promise<Vault | null>;
   createVault(key: VaultKey, now: number): Promise<Vault | null>;
   touch(key: VaultKey, now: number): Promise<Vault | null>;
-  readChanges(key: VaultKey, since: number, limit: number, now: number):
-    Promise<{ vault: Vault; rows: RecordRow[] } | null>;
+  readChanges(key: VaultKey, since: number, limit: number, now: number, deviceSlot?: string):
+    Promise<{ vault: Vault; rows: RecordRow[]; devices?: DeviceSlotRow[] } | null>;
+  claimDevice(key: VaultKey, slot: string, now: number, expectedIncarnation?: string):
+    Promise<{ incarnation: string; device: DeviceSlotRow; liveCount: number; devices: DeviceSlotRow[] } | null>;
+  evictDevice(key: VaultKey, slot: string, now: number): Promise<boolean>;
+  listDevices(key: VaultKey, now: number): Promise<DeviceSlotRow[] | null>;
+  isDeviceEvicted(vaultId: string, slot: string): Promise<boolean>;
+  isDeviceLive(vaultId: string, slot: string): Promise<boolean>;
   chargeWrite(key: VaultKey, now: number): Promise<"ok" | "limited" | "unavailable">;
   writeRecords(key: VaultKey, items: RecordInput[], now: number, expectedIncarnation?: string):
     Promise<{ incarnation: string; results: CasResult[] } | null>;
@@ -79,7 +101,7 @@ export interface SyncStore {
   markWiping(lock: VaultLock): Promise<void>;
   removeVault(lock: VaultLock): Promise<void>;
   staleVaults(cutoff: number, staleLockCutoff: number, afterId: string, limit: number): Promise<Array<{ id: string; auth_hash: string }>>;
-  prune(tombstonesBefore: number, windowMinute: number): Promise<boolean>;
+  prune(tombstonesBefore: number, windowMinute: number, evictedSlotsBefore?: number): Promise<boolean>;
 }
 export interface VaultLock { vaultId: string; owner: string }
 

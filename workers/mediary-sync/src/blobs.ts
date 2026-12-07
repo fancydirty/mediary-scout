@@ -1,6 +1,6 @@
 import { sameHash } from "./auth.js";
 import {
-  DAY, MAX_VAULT_BLOB_BYTES, MINUTE, STALE_LOCK_MS, HttpError, busy, mailboxFull, unauthorized,
+  DAY, EVICTED_SLOT_RETENTION_MS, MAX_VAULT_BLOB_BYTES, MINUTE, STALE_LOCK_MS, HttpError, busy, mailboxFull, unauthorized,
   type BlobBucket, type SyncStore, type Vault, type VaultKey, type VaultLock,
 } from "./store.js";
 
@@ -82,7 +82,7 @@ export async function requireTouched(store: SyncStore, key: VaultKey, now: numbe
 export async function maintain(store: SyncStore, bucket: BlobBucket, now: number): Promise<void> {
   // Bound per-run work; further eligible rows are picked up on subsequent runs.
   for (let i = 0; i < 20; i++) {
-    if (!await store.prune(now - 90 * DAY, Math.floor(now / MINUTE))) break;
+    if (!await store.prune(now - 90 * DAY, Math.floor(now / MINUTE), now - EVICTED_SLOT_RETENTION_MS)) break;
   }
   const cutoff = now - 180 * DAY;
   const staleLockCutoff = now - STALE_LOCK_MS;
