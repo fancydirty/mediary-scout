@@ -152,6 +152,9 @@ import { findDemoCandidateById, findDemoCandidateByTmdbId } from "./demo-candida
 import { seedDemoWorkflowRepository } from "./demo-workflow";
 import { isDemoMode } from "./demo-mode";
 import { isUpdateHoldActive, whileInFlight } from "./update-hold";
+import { canCurrentDeviceRunScheduledPatrol, isMediarySyncFollower, PATROL_LEASE_TTL_MS, runMediarySyncNow,
+  tryRefreshDriveCredentialFromSyncBeforeFreeze, withMediarySyncAccountLock } from "./sync";
+import { credentialEpoch, objectValue } from "./sync/drive-policy";
 import { DEFAULT_AUTO_UPDATE_TIME, isAutoUpdateTime, shouldAutoUpdate } from "./auto-update-schedule";
 
 /** Checked by the workflow package right before each claim or patrol reservation, not
@@ -1153,6 +1156,7 @@ export async function queueCandidateTracking(
  * Returns the requeued count (terminal-failed runs are not counted).
  */
 export async function recoverOrphanedRuns(): Promise<number> {
+  if (await isMediarySyncFollower()) return 0;
   return getWorkflowRepository().requeueRunningWorkflowRuns();
 }
 
@@ -1408,10 +1412,20 @@ export async function runNextQueuedWorkflow(claim?: QueueClaimOptions) {
     return { status: "idle" as const };
   }
   // In flight for the updater's busy check, from here to the claim it guards.
-  return whileInFlight(() => runNextQueuedWorkflowNow(claim));
+  return whileInFlight(async () => {
+    let claimedAccount: string | undefined;
+    try {
+      return await runNextQueuedWorkflowNow(claim, account => {
+        claimedAccount = account;
+        void runMediarySyncNow(account);
+      });
+    } finally {
+      if (claimedAccount) void runMediarySyncNow(claimedAccount);
+    }
+  });
 }
 
-async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
+async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, onClaim: (accountId: string) => void) {
   const repository = getWorkflowRepository();
   // §7 form B: the worker resolves each CLAIMED run's account credentials via
   // resolveAccountContext (claim-first), so bob's acquisition lands in bob's 115.
@@ -1426,8 +1440,11 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
   const language = preferredLanguage === undefined ? {} : { preferredLanguage };
   const quality = qualityPreference === undefined ? {} : { qualityPreference };
   const selection = selectionPreference === undefined ? {} : { selectionPreference };
-  const storage = await getWorkerStorageExecutor(accountId);
-  const parents = await getWorkerStorageParents(accountId);
+  // A follower's idle queue tick must not auto-provision or probe a synced drive.
+  // An explicitly queued run still resolves its own credentials after claiming.
+  const follower = await isMediarySyncFollower(accountId);
+  const storage = follower ? createUnconfiguredStorageExecutor() : await getWorkerStorageExecutor(accountId);
+  const parents = follower ? { tv: "", anime: "", movies: "" } : await getWorkerStorageParents(accountId);
   // The claimed account gets its own provider from the resolver. Avoid reading the
   // default account's registry and secrets on every idle queue scan.
   const resourceProvider: ResourceProvider = { search: async (input) => (await getWorkerResourceProvider()).search(input) };
@@ -1439,6 +1456,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
           const claimed = await target.claimNextQueuedWorkflowRun(arg);
           if (claimed) {
             claimedTarget = { mediaType: claimed.title.type, tmdbId: claimed.title.tmdbId };
+            onClaim(claimed.accountId);
           }
           return claimed;
         };
@@ -1449,12 +1467,12 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
   });
   const resolveAccountContext = buildAccountContextResolver(() => claimedTarget);
   const startedAt = new Date().toISOString();
-  const onAuthErrorFreeze = (id: string, reason: string) => freezeConnectedStorage(id, reason);
+  const onAuthErrorFreeze = async (id: string, reason: string) => { await freezeConnectedStorage(id, reason); };
   const claimOption = claim === undefined ? {} : { claim };
   // Urgent user messages ("现在处理", written mid-run, or retry after a failure) get a
   // replace_request as soon as the queue is free — never waiting for the patrol.
   try {
-    await enqueueUrgentReplaceRequests({ repository, checkAcquisition: buildReplacementDiscoveryGuard(repository) });
+    if (!follower) await enqueueUrgentReplaceRequests({ repository, checkAcquisition: buildReplacementDiscoveryGuard(repository) });
   } catch (error) {
     console.error(`[user-message] urgent scan failed: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -1552,6 +1570,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     await pushNotificationsSince(repository, startedAt, { workflowRunId: replace.workflowRunId });
     return replace;
   }
+  if (follower) return { status: "idle" as const };
   // Leftover staging heals itself. No notification and no push — llmConfig is
   // still passed so a free-preset 429/5xx transient error triggers auto-requeue
   // instead of terminally failing the recovery run.
@@ -2948,7 +2967,7 @@ export async function runTmdbEnrichmentWarmIfDue(): Promise<void> {
  */
 type ScheduledType3Result = {
   outcomes: Awaited<ReturnType<typeof runScheduledType3Monitoring>>;
-  skipped?: "already_swept_today" | "before_scheduled_time" | "update_in_progress";
+  skipped?: "already_swept_today" | "before_scheduled_time" | "update_in_progress" | "not_primary";
   scheduledFor?: string;
 };
 
@@ -2969,6 +2988,7 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
   let priorClaims: string[] = [];
   let claimDate = "";
   if (!options?.force) {
+    if (!(await canCurrentDeviceRunScheduledPatrol()).allowed) return { skipped: "not_primary", outcomes: [] };
     const times = await getDailySweepTimes(repository);
     const { date, hhmm } = beijingDateTime();
     priorClaims = await readSweepClaims(repository, date);
@@ -3012,6 +3032,17 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
   // Set when an update hold stopped a show from being reserved mid-sweep: the sweep is
   // then not complete, and its slots must stay open for the new version.
   let heldBack = false;
+  let lostLease = false;
+  let renewing = false;
+  // A full library can take longer than one lease TTL. Stop new drive work if
+  // an online renewal denies ownership (the lease cannot fence an in-flight RPC).
+  const heartbeat = options?.force ? undefined : setInterval(() => {
+    if (renewing || lostLease) return;
+    renewing = true;
+    void canCurrentDeviceRunScheduledPatrol().then(result => { lostLease = !result.allowed; }, () => { lostLease = true; })
+      .finally(() => { renewing = false; });
+  }, PATROL_LEASE_TTL_MS / 4);
+  const mayContinuePatrol = () => !lostLease && mayStartRun();
   try {
     await hydratePan115CookieFromDb();
     const sync = tmdbSeasonMetadataSync();
@@ -3178,11 +3209,11 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
       maxConcurrentRuns: await getPatrolConcurrency(repository),
       resolveDriveId: defaultDriveIdOf,
       resolveAccountContext: buildAccountContextResolver(dequeuePatrolTarget),
-      onAuthErrorFreeze: (id, reason) => freezeConnectedStorage(id, reason),
+      onAuthErrorFreeze: async (id, reason) => { await freezeConnectedStorage(id, reason); },
       isPatrolPaused,
       ...(!isFakeWorkflowAdapter() ? { checkAcquisition: checkPatrolAcquisition } : {}),
       mayStartRun: () => {
-        const allowed = mayStartRun();
+        const allowed = mayContinuePatrol();
         if (!allowed) heldBack = true;
         return allowed;
       },
@@ -3198,15 +3229,15 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
         );
       }
       await pushNotificationsSince(repository, startedAt, { sweep: true });
-      return { skipped: "update_in_progress" as const, outcomes: result };
+      return { skipped: lostLease ? "not_primary" as const : "update_in_progress" as const, outcomes: result };
     };
-    if (heldBack) return await stopForUpdate();
+    if (heldBack || lostLease) return await stopForUpdate();
     try {
       const janitor = await sweepOrphanStagingDirs({
         repository,
         drives: await stagingJanitorDrives(),
         now: new Date().toISOString(),
-        mayStartRun,
+        mayStartRun: mayContinuePatrol,
       });
       if (janitor.held) heldBack = true;
     } catch (error) {
@@ -3216,7 +3247,7 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
     }
     // The janitor stopped for an update, or the hold started after both had passed their
     // checks: either way the new version should run today's sweep, so do not mark it done.
-    if (heldBack || !mayStartRun()) return await stopForUpdate();
+    if (heldBack || !mayContinuePatrol()) return await stopForUpdate();
     await repository.setSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY, new Date().toISOString());
     await pushNotificationsSince(repository, startedAt, { sweep: true });
     return { outcomes: result };
@@ -3236,6 +3267,9 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
       }
     }
     throw error;
+  } finally {
+    if (heartbeat) clearInterval(heartbeat);
+    void runMediarySyncNow(DEFAULT_ACCOUNT_ID);
   }
 }
 
@@ -3526,15 +3560,15 @@ function extractStorageCredential(
   if (brand?.authKind === "token") {
     // Token brands store an opaque credential blob. It counts as "connected" iff
     // every brand-required key (registry: requiredCredentialKeys) is a non-empty
-    // string — 光鸭 needs accessToken+refreshToken (deviceId optional, rides along
-    // in the blob); 天翼 needs the sessionKey/accessToken/refreshToken trio. Return
-    // the raw blob as-is (the brand client trims/validates the rest downstream);
-    // any required key missing → not-connected, exactly like an empty cookie.
+    // string. Return the raw blob as-is (the brand client trims/validates the
+    // rest downstream); any required key missing counts like an empty cookie.
     const blob = (payload ?? {}) as Record<string, unknown>;
     // A token brand with no requiredCredentialKeys is a REGISTRY MISCONFIG, not a
     // connected drive: `[].every(...)` is vacuously true, so without this guard any
     // payload (even {}) would silently pass. Require a non-empty key list.
-    const requiredKeys = brand.requiredCredentialKeys ?? [];
+    // A synced Tianyi drive intentionally lacks the IP-bound sessionKey.
+    // The local client renews it from the durable tokens on demand.
+    const requiredKeys = provider === "tianyi" ? ["accessToken", "refreshToken"] : brand.requiredCredentialKeys ?? [];
     const ok =
       requiredKeys.length > 0 &&
       requiredKeys.every((key) => typeof blob[key] === "string" && (blob[key] as string).trim().length > 0);
@@ -3676,7 +3710,7 @@ function makeTokenPersister(
   storageId: string,
   provider: string,
 ): (creds: unknown) => Promise<void> {
-  return async (creds) => {
+  return async (creds) => withMediarySyncAccountLock(accountId, async () => {
     try {
       const blob = (creds ?? {}) as Record<string, unknown>;
       const repository = getWorkflowRepository();
@@ -3694,10 +3728,11 @@ function makeTokenPersister(
         console.warn(`[media-track] ${provider} token refresh: incomplete blob for ${storageId}, skip persist`);
         return;
       }
-      const prevMeta = (drive.payload as { meta?: unknown } | null)?.meta;
+      const previous = objectValue(drive.payload);
       const payload = {
+        ...(provider === "tianyi" && typeof previous.sson === "string" ? { sson: previous.sson } : {}),
         ...blob,
-        ...(prevMeta === undefined ? {} : { meta: prevMeta }),
+        meta: { ...objectValue(previous.meta), credentialEpoch: credentialEpoch(previous, 0) + 1 },
       };
       await repository.upsertConnectedStorage({
         id: drive.id,
@@ -3715,7 +3750,7 @@ function makeTokenPersister(
     } catch (error) {
       console.error(`[media-track] token refresh persist failed for ${storageId}: ${String(error)}`);
     }
-  };
+  });
 }
 
 function hasUsableStorageCredential(storage: { provider: string; payload: unknown }): boolean {
@@ -3787,18 +3822,13 @@ async function getAccountStorageCredentials(
       try {
         const p = await provisionDriveCategoryDirs(drive.provider, cookie, credential);
         ({ rootCid, moviesCid, tvCid, animeCid } = p);
-        await getWorkflowRepository().upsertConnectedStorage({
-          id: drive.id,
-          accountId,
-          provider: drive.provider,
-          providerUid: drive.providerUid,
-          label: drive.label,
-          payload: drive.payload,
-          rootCid,
-          moviesCid,
-          tvCid,
-          animeCid,
-          createdAt: drive.createdAt,
+        await withMediarySyncAccountLock(accountId, async () => {
+          const repository = getWorkflowRepository();
+          const current = await repository.findConnectedStorageByUid(drive.provider, drive.providerUid);
+          if (current?.id === drive.id && current.accountId === accountId) {
+            // Provisioning ran outside the lock and can race a credential pull.
+            await repository.upsertConnectedStorage({ ...current, rootCid, moviesCid, tvCid, animeCid });
+          }
         });
         console.log(`[media-track] auto-provisioned ${drive.provider} dirs for ${drive.id} (root=${rootCid})`);
       } catch (error) {
@@ -3903,8 +3933,12 @@ export function buildReplacementDiscoveryGuard(repo: WorkflowRepository): Replac
 
 /** Marks a drive frozen — its cookie died. Called when a worker/probe hits a
  *  Pan115AuthError. Resolves the run/drive's owning connected_storage id. */
-async function freezeConnectedStorage(storageId: string, reason: string): Promise<void> {
+async function freezeConnectedStorage(storageId: string, reason: string): Promise<boolean> {
   try {
+    if (await tryRefreshDriveCredentialFromSyncBeforeFreeze(storageId)) {
+      console.info(`[media-track] recovered credentials for ${storageId} via Mediary Sync; skipped freeze`);
+      return false;
+    }
     await getWorkflowRepository().setConnectedStorageStatus(
       storageId,
       "frozen",
@@ -3915,6 +3949,7 @@ async function freezeConnectedStorage(storageId: string, reason: string): Promis
   } catch (error) {
     console.error(`[media-track] failed to freeze ${storageId}: ${String(error)}`);
   }
+  return true;
 }
 
 /**
@@ -3947,7 +3982,8 @@ export async function testConnection(
     // The brand's own dead-cookie signal → freeze; anything else (network/
     // transient) is NOT a reason to freeze.
     if (brand.isAuthError(error)) {
-      await freezeConnectedStorage(creds.id, error instanceof Error ? error.message : String(error));
+      const frozen = await freezeConnectedStorage(creds.id, error instanceof Error ? error.message : String(error));
+      if (!frozen) return { ok: true, status: "active", message: "已通过 Mediary Sync 更新网盘凭证。" };
       return { ok: false, status: "frozen", message: `网盘登录已失效，请重新绑定同一个${brand.label}。` };
     }
     return { ok: false, status: creds.status, message: `连接检测失败：${String(error)}` };
@@ -4695,7 +4731,8 @@ export async function resolveCachedDriveSpace(
       return { totalBytes: cached.totalBytes, usedBytes: cached.usedBytes };
     }
 
-    if (status === "frozen" || process.env.MEDIA_TRACK_STORAGE_ADAPTER !== "115") {
+    if (status === "frozen" || process.env.MEDIA_TRACK_STORAGE_ADAPTER !== "115" ||
+        (!options?.forceRefresh && await isMediarySyncFollower(accountId))) {
       return cached ? { totalBytes: cached.totalBytes, usedBytes: cached.usedBytes } : null;
     }
 
@@ -4772,10 +4809,19 @@ async function refreshConnectedStorage(
   existing: { id: string; status: "active" | "frozen" },
   row: Parameters<ReturnType<typeof getWorkflowRepository>["upsertConnectedStorage"]>[0],
 ): Promise<void> {
-  await repository.upsertConnectedStorage(row);
-  if (existing.status === "frozen") {
-    await repository.setConnectedStorageStatus(existing.id, "active", null, null);
-  }
+  await withMediarySyncAccountLock(row.accountId, async () => {
+    const latest = await repository.findConnectedStorageByUid(row.provider, row.providerUid);
+    if (latest && latest.accountId !== row.accountId) throw new StorageOwnedByOtherAccountError();
+    const payload = objectValue(row.payload);
+    await repository.upsertConnectedStorage({ ...row, id: latest?.id ?? row.id,
+      rootCid: latest ? latest.rootCid : row.rootCid ?? null, moviesCid: latest ? latest.moviesCid : row.moviesCid ?? null,
+      tvCid: latest ? latest.tvCid : row.tvCid ?? null, animeCid: latest ? latest.animeCid : row.animeCid ?? null,
+      payload: { ...payload, meta: { ...objectValue(payload.meta), credentialEpoch: credentialEpoch(latest?.payload, 0) + 1 } },
+    });
+    if ((latest?.status ?? existing.status) === "frozen") {
+      await repository.setConnectedStorageStatus(latest?.id ?? existing.id, "active", null, null);
+    }
+  });
 }
 
 /**
@@ -4819,7 +4865,7 @@ async function bindTokenConnectedStorage(input: {
   if (decision.action === "reject") {
     throw new StorageOwnedByOtherAccountError();
   }
-  const payload = { ...credentialBlob, meta };
+  const payload = { ...credentialBlob, meta: { ...meta, credentialEpoch: credentialEpoch(existing?.payload, 0) + 1 } };
   if (decision.action === "refresh" && existing) {
     // Same account re-login → refresh the credential blob, keep the resolved CIDs.
     await refreshConnectedStorage(repository, existing, {
@@ -4895,7 +4941,7 @@ async function bindPan115ConnectedStorage(input: {
   }
   const payload = {
     cookie: input.cookie,
-    meta: { userName: input.userName, app: input.app, connectedAt: new Date().toISOString() },
+    meta: { userName: input.userName, app: input.app, connectedAt: new Date().toISOString(), credentialEpoch: credentialEpoch(existing?.payload, 0) + 1 },
   };
   if (decision.action === "refresh" && existing) {
     // Keep the already-resolved directory CIDs; only refresh the cookie.
@@ -5061,7 +5107,7 @@ async function connectCloudFamilyCookie(
       { cause: error },
     );
   }
-  const payload = { cookie, meta: { connectedAt: new Date().toISOString() } };
+  const payload = { cookie, meta: { connectedAt: new Date().toISOString(), credentialEpoch: credentialEpoch(existing?.payload, 0) + 1 } };
   if (decision.action === "refresh" && existing) {
     // Same account re-bind → refresh the cookie, keep the resolved CIDs.
     await refreshConnectedStorage(repository, existing, {
@@ -5165,7 +5211,12 @@ export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: st
   // constant across runs, so 光鸭's risk control sees one device, not many.
   const deviceId = generateGuangYaDeviceId();
   // validateToken() confirms the pair is live AND yields the authoritative sub.
-  const client = new GuangYaClient({ accessToken, refreshToken, deviceId });
+  let currentAccessToken = accessToken;
+  let currentRefreshToken = refreshToken;
+  const client = new GuangYaClient({ accessToken, refreshToken, deviceId, onTokensRefreshed: (tokens) => {
+    currentAccessToken = tokens.accessToken;
+    currentRefreshToken = tokens.refreshToken;
+  } });
   let providerUid: string;
   try {
     providerUid = await client.validateToken();
@@ -5183,7 +5234,7 @@ export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: st
   return bindTokenConnectedStorage({
     provider: "guangya",
     providerUid,
-    credentialBlob: { accessToken, refreshToken, deviceId: pinnedDeviceId },
+    credentialBlob: { accessToken: currentAccessToken, refreshToken: currentRefreshToken, deviceId: pinnedDeviceId },
     meta: { connectedAt: new Date().toISOString() },
     existing, // reuse the row we just fetched for deviceId-pinning (no double lookup)
   });
@@ -5198,9 +5249,9 @@ export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: st
  * ⚠️ 持久身份 loginName 落在 payload.meta.loginName(不放顶层):会话续期时
  *   makeTokenPersister 用 client 回传的凭证 blob + 保留的 meta 覆盖 payload,顶层
  *   loginName 会被冲掉,只有 meta 里的才持久(见 T6 契约注释 makeTokenPersister)。
- *   顶层只放会轮换的凭证(sessionKey/accessToken/refreshToken/familySessionKey)。
+ *   顶层放会轮换的凭证(sessionKey/accessToken/refreshToken/familySessionKey)和可选的 SSON。
  */
-async function bindTianyiConnectedStorage(session: TianyiSession): Promise<{ providerUid: string }> {
+async function bindTianyiConnectedStorage(session: TianyiSession, sson?: string): Promise<{ providerUid: string }> {
   const providerUid = parseTianyiUid(session.loginName);
   if (!providerUid) {
     throw new Error("无法确定天翼云盘账号(登录返回的 loginName 为空);请重新扫码或粘贴 SSON 后重试。");
@@ -5214,6 +5265,7 @@ async function bindTianyiConnectedStorage(session: TianyiSession): Promise<{ pro
     ...(session.sessionSecret ? { sessionSecret: session.sessionSecret } : {}),
     accessToken: session.accessToken,
     refreshToken: session.refreshToken,
+    ...(sson ? { sson } : {}),
     ...(session.familySessionKey ? { familySessionKey: session.familySessionKey } : {}),
   };
   return bindTokenConnectedStorage({
@@ -5271,7 +5323,7 @@ export async function connectTianyiSson(sson: string): Promise<{ providerUid: st
       `无法用该 SSON 登录天翼云盘（请确认 cookie 完整且未过期）：${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  return bindTianyiConnectedStorage(session);
+  return bindTianyiConnectedStorage(session, trimmed);
 }
 
 /**

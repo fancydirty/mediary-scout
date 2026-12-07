@@ -857,6 +857,25 @@ export async function saveLocalSubtitleFile(input: {
   }
 }
 
+/** Write already-normalized, authenticated sync bytes without reinterpreting subtitle metadata. */
+export async function writeSyncedLocalSubtitleFile(input: {
+  rootDir?: string; storageKey: string; sha256: string; bytes: Uint8Array;
+}): Promise<void> {
+  if (input.bytes.byteLength === 0 || input.bytes.byteLength > MAX_VIRTUAL_EMBY_SUBTITLE_BYTES ||
+      createHash("sha256").update(input.bytes).digest("hex") !== input.sha256) {
+    throw new Error("Invalid synced subtitle content");
+  }
+  const pathOnDisk = resolveLocalSubtitleFilePath(input.rootDir ?? resolveLocalSubtitlesRootDir(), input.storageKey);
+  const tmp = `${pathOnDisk}.${randomBytes(8).toString("hex")}.tmp`;
+  await mkdir(path.dirname(pathOnDisk), { recursive: true });
+  try {
+    await writeFile(tmp, input.bytes, { flag: "wx" });
+    await rename(tmp, pathOnDisk);
+  } finally {
+    await unlink(tmp).catch(() => undefined);
+  }
+}
+
 export async function readLocalSubtitleFile(input: {
   rootDir?: string;
   storageKey: string;
