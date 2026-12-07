@@ -151,12 +151,12 @@ export function canonicalizeShareCandidateUrl(
   }
 
   const keys = passwordKeys[expectedBrand];
-  const fragmentPasswords: Array<string | undefined> = [];
+  let fragmentPasswords: Array<string | undefined> = [];
   if (expectedBrand === "quark" || expectedBrand === "uc") {
     const fragment = parsed.hash.slice(1);
     const fragmentParams = new URLSearchParams(fragment);
-    fragmentPasswords.push(...keys.flatMap((key) => fragmentParams.getAll(key)));
-    if (fragmentPasswords.length === 0) fragmentPasswords.push(cloudFamilyFragmentPasscode(fragment));
+    fragmentPasswords = keys.flatMap((key) => fragmentParams.getAll(key));
+    if (fragmentPasswords.length === 0) fragmentPasswords = [cloudFamilyFragmentPasscode(fragment)];
   }
   const passwords = new Set([...keys.flatMap((key) => parsed.searchParams.getAll(key)), ...fragmentPasswords, explicitPassword]
     .map((password) => password?.trim()).filter((password): password is string => Boolean(password)));

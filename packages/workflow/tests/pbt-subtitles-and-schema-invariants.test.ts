@@ -203,3 +203,11 @@ it.each(["recovers", "latches"] as const)("shares one schema attempt per wave an
       expect(client.release).toHaveBeenCalledTimes(mode === "recovers" ? 1 : 0);
     }), pbt);
 });
+
+it("accepts CR, LF, and CRLF WebVTT for .vtt and rejects all three when disguised as .srt", () => {
+  for (const eol of ["\n", "\r\n", "\r"]) {
+    const vttText = `WEBVTT${eol}${eol}00:00:01.000 --> 00:00:02.000${eol}Hello${eol}`;
+    expect(ConnectorSubtitleFileSchema.safeParse({ filename: "Movie.vtt", text: vttText }).success).toBe(true);
+    expect(ConnectorSubtitleFileSchema.safeParse({ filename: "Movie.srt", text: vttText }).success).toBe(false);
+  }
+});

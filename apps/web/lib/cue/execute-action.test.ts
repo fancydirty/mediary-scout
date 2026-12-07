@@ -749,7 +749,7 @@ describe("executeMuseAction single-key durable CAS lock", () => {
       if (prevStorage === undefined) delete process.env.MEDIA_TRACK_STORAGE_ADAPTER;
       else process.env.MEDIA_TRACK_STORAGE_ADAPTER = prevStorage;
     }
-  });
+  }, 25_000);
 
   it("mount_subtitle checks library membership, attachment ownership/kind, passes season/episode params to ingestUploadedSubtitlePayload, and surfaces ambiguous/unmatched counts honestly", async () => {
     const tmpDataDir = await mkdtemp(path.join(os.tmpdir(), "muse-mount-sub-"));

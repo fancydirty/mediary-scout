@@ -309,3 +309,13 @@ it("rejects single-character ticket mutations and enforces scope and expiration"
       expect(verifyConnectorSubtitleTicket(`${payload}.${mutateChar(tag, index, ["A", "B"])}`, secret, scope, now)).toBeNull();
     }), pbt);
 });
+
+it("handles massive Quark/UC fragment param lists without exceeding JS call-stack spread limits", () => {
+  const repeatedSame = Array.from({ length: 70_000 }, () => "pwd=a1b2").join("&");
+  expect(canonicalizeShareCandidateUrl(`https://pan.quark.cn/s/abc123def#${repeatedSame}`, "quark")).toEqual({
+    url: "https://pan.quark.cn/s/abc123def",
+    password: "a1b2",
+  });
+  const conflicting = `${repeatedSame}&pwd=z9y8`;
+  expect(canonicalizeShareCandidateUrl(`https://pan.quark.cn/s/abc123def#${conflicting}`, "quark")).toBeNull();
+});

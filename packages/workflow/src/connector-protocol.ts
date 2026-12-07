@@ -95,10 +95,11 @@ export const ConnectorSubtitleFileSchema = z.object({
     const endOfSection = /^[ \t]*\[/m.exec(afterEvents)?.index;
     return /^Dialogue:[ \t]*[^,\r\n]*,[ \t]*\d+:\d{2}:\d{2}\.\d{2}[ \t]*,[ \t]*\d+:\d{2}:\d{2}\.\d{2}[ \t]*,(?:[^,\r\n]*,){6}/im.test(afterEvents.slice(0, endOfSection));
   }
-  const hasWebVttHeader = /^WEBVTT(?:[ \t][^\r\n]*)?\r?(?:\n|$)/;
+  const hasWebVttHeader = /^WEBVTT(?:[ \t][^\r\n]*)?(?:\r\n|\r|\n|$)/;
   if (/\.vtt$/i.test(filename)) {
-    return hasWebVttHeader.test(text.replace(/^\uFEFF/, "")) &&
-      /^\d{2}:\d{2}(?::\d{2})?\.\d{3}[ \t]+-->[ \t]+\d{2}:\d{2}(?::\d{2})?\.\d{3}/m.test(text);
+    const normalized = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+    return hasWebVttHeader.test(normalized) &&
+      /^\d{2}:\d{2}(?::\d{2})?\.\d{3}[ \t]+-->[ \t]+\d{2}:\d{2}(?::\d{2})?\.\d{3}/m.test(normalized);
   }
   // Timestamp shapes overlap; do not accept a WebVTT file disguised as SRT.
   if (hasWebVttHeader.test(start)) return false;

@@ -398,23 +398,32 @@ function pickEnvValue(modern: string | undefined, legacy: string | undefined): s
   return isBlankEnvValue(modern) ? legacy : modern;
 }
 
+function sameEnvOrigin(left: string | undefined, right: string | undefined): boolean {
+  if (isBlankEnvValue(left) || isBlankEnvValue(right)) return false;
+  try {
+    return new URL(left!.trim()).origin === new URL(right!.trim()).origin;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveAgentModelEnvApiKey(env: NodeJS.ProcessEnv): string | undefined {
   const modernKey = env.AGENT_MODEL_API_KEY;
   const legacyKey = env.XIAOMI_MIMO_API_KEY;
-  if (!isBlankEnvValue(modernKey)) return modernKey;
-  if (isBlankEnvValue(legacyKey)) return undefined;
-
-  // A modern URL must not inherit a key already paired with a legacy URL at a different origin.
-  const modernUrl = env.AGENT_MODEL_BASE_URL?.trim();
-  const legacyUrl = env.XIAOMI_MIMO_BASE_URL?.trim();
-  if (modernUrl && legacyUrl) {
-    try {
-      if (new URL(modernUrl).origin !== new URL(legacyUrl).origin) return undefined;
-    } catch {
-      return undefined;
-    }
+  const selectedUrl = pickEnvValue(env.AGENT_MODEL_BASE_URL, env.XIAOMI_MIMO_BASE_URL);
+  // Half-configured env (key set, both URLs blank) still surfaces to llmConfigError.
+  if (isBlankEnvValue(selectedUrl)) {
+    const picked = pickEnvValue(modernKey, legacyKey);
+    return isBlankEnvValue(picked) ? undefined : picked;
   }
-  return legacyKey;
+
+  // Only consider credentials whose own tier names the selected origin (or inherits
+  // a legacy key when modern and legacy URLs share the same origin). An orphaned
+  // modern key with no modern URL must never be sent to a legacy endpoint.
+  const modernCandidate = sameEnvOrigin(selectedUrl, env.AGENT_MODEL_BASE_URL) ? modernKey : undefined;
+  const legacyCandidate = sameEnvOrigin(selectedUrl, env.XIAOMI_MIMO_BASE_URL) ? legacyKey : undefined;
+  const picked = pickEnvValue(modernCandidate, legacyCandidate);
+  return isBlankEnvValue(picked) ? undefined : picked;
 }
 
 /**

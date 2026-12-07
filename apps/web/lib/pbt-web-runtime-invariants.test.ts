@@ -1,4 +1,10 @@
-import { FREE_LLM_PRESET, InMemoryWorkflowRepository, type ConnectorManifest } from "@media-track/workflow";
+import {
+  createAgentModelFromEnv,
+  FREE_LLM_PRESET,
+  InMemoryWorkflowRepository,
+  resolveAgentModelEnvApiKey,
+  type ConnectorManifest,
+} from "@media-track/workflow";
 import fc from "fast-check";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -450,4 +456,45 @@ it("keeps Cue topic links in bijection with files, rejecting traversal and defea
       expect(current.filter((file) => file.kind === "memory").map((file) => [file.path, file.content])).toEqual([...files].sort(([a], [b]) => a.localeCompare(b)));
     }
   }), options);
+});
+
+it("aligns workflow and web LLM env key origin isolation and ignores orphaned Prowlarr plaintext keys in favor of paired fallbacks", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  const orphanModernEnv = {
+    AGENT_MODEL_API_KEY: "modern-orphan-secret",
+    XIAOMI_MIMO_BASE_URL: "https://legacy.example/v1",
+    XIAOMI_MIMO_API_KEY: "legacy-paired-secret",
+    XIAOMI_MIMO_MODEL_ID: "mimo-v2",
+  } as unknown as NodeJS.ProcessEnv;
+  expect(resolveAgentModelEnvApiKey(orphanModernEnv)).toBe("legacy-paired-secret");
+  expect((await runtime.resolveAgentModelConfig(repo, orphanModernEnv)).apiKey).toBe("legacy-paired-secret");
+  expect(() => createAgentModelFromEnv(orphanModernEnv)).not.toThrow();
+
+  // Half-configured env (key only, both URLs blank) still surfaces to llmConfigError instead of silently falling back to Kilo free pool.
+  expect(() => createAgentModelFromEnv({ AGENT_MODEL_API_KEY: "only-key" } as unknown as NodeJS.ProcessEnv)).toThrow();
+
+  // Global orphaned plaintext key + complete env pair -> uses complete env pair.
+  const prowlarrRepo = new InMemoryWorkflowRepository();
+  await prowlarrRepo.setSetting(runtime.PROWLARR_API_KEY_SETTING_KEY, "leftover-global-plaintext");
+  expect(
+    await runtime.getProwlarrConfig(prowlarrRepo, {
+      PROWLARR_BASE_URL: "https://env-prowlarr.example",
+      PROWLARR_API_KEY: "env-paired-key",
+    } as unknown as NodeJS.ProcessEnv),
+  ).toEqual({ baseURL: "https://env-prowlarr.example", apiKey: "env-paired-key" });
+
+  // Account orphaned plaintext key + complete global pair -> inherits complete global pair; explicit blank clears key.
+  await prowlarrRepo.setSetting(runtime.PROWLARR_BASE_URL_SETTING_KEY, "http://192.168.1.10:9696");
+  await prowlarrRepo.setSetting(runtime.PROWLARR_API_KEY_SETTING_KEY, "global-paired-key");
+  await prowlarrRepo.setAccountSetting(account, runtime.PROWLARR_API_KEY_SETTING_KEY, "leftover-account-plaintext");
+  const scoped = runtime.getAccountScopedSettings(account, prowlarrRepo);
+  expect(await runtime.getProwlarrConfig(scoped, {} as unknown as NodeJS.ProcessEnv)).toEqual({
+    baseURL: "http://192.168.1.10:9696",
+    apiKey: "global-paired-key",
+  });
+  await prowlarrRepo.setAccountSetting(account, runtime.PROWLARR_API_KEY_SETTING_KEY, "");
+  expect(await runtime.getProwlarrConfig(scoped, {} as unknown as NodeJS.ProcessEnv)).toEqual({
+    baseURL: "http://192.168.1.10:9696",
+    apiKey: undefined,
+  });
 });

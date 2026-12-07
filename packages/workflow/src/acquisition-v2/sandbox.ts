@@ -516,6 +516,9 @@ export class TaskSandbox {
    *  move or deleteFiles has not cleared. The harness reads this and will not
    *  delete staging while it is non-empty — those files may be the only copies. */
   private readonly unmovedFileIds = new Set<string>();
+  /** Target dir for an acknowledged move whose immediate read-back lagged; a later
+   *  listing of that target dir confirms arrival and clears the cleanup hold. */
+  private readonly pendingMoveTargetByFileId = new Map<string, string>();
   /** Set only when discardStaging returns. A recovery finish is not permission
    *  to delete the leftover; the harness coverage read of finish() is not either. */
   private leftoverDiscarded = false;
@@ -561,6 +564,17 @@ export class TaskSandbox {
     });
     if (isStaging) {
       for (const file of files) this.knownStagingFileIds.add(file.id);
+    } else {
+      const arrived: string[] = [];
+      for (const file of files) {
+        if (this.pendingMoveTargetByFileId.get(file.id) === directoryId) {
+          this.pendingMoveTargetByFileId.delete(file.id);
+          this.unmovedFileIds.delete(file.id);
+          this.knownStagingFileIds.delete(file.id);
+          arrived.push(file.id);
+        }
+      }
+      if (arrived.length > 0) this.markKept(arrived);
     }
     return files;
   }
@@ -1218,7 +1232,9 @@ export class TaskSandbox {
     if (!this.storage || !this.stagingDirectoryId) {
       throw new Error("SANDBOX: no storage/staging handle configured");
     }
-    // Resolve every target up front; reject an unknown/unscoped season before any move.
+    // Resolve every target up front; reject an unknown/unscoped season or conflicting
+    // target assignments before any move.
+    const seenTargetByFileId = new Map<string, string>();
     const resolved = input.moves.map((move) => {
       const targetDir = this.resolveTargetDir(move.season);
       if (!targetDir) {
@@ -1228,7 +1244,19 @@ export class TaskSandbox {
             : `SANDBOX_NO_SEASON_DIR: no scoped directory for season ${move.season} (out of this task's season scope)`,
         );
       }
-      return { season: move.season, targetDir, fileIds: move.fileIds };
+      const uniqueIds: string[] = [];
+      for (const fileId of move.fileIds) {
+        const existingTarget = seenTargetByFileId.get(fileId);
+        if (existingTarget !== undefined) {
+          if (existingTarget !== targetDir) {
+            throw new Error(`SANDBOX_CONFLICTING_MOVE_TARGETS: ${fileId}`);
+          }
+          continue;
+        }
+        seenTargetByFileId.set(fileId, targetDir);
+        uniqueIds.push(fileId);
+      }
+      return { season: move.season, targetDir, fileIds: uniqueIds };
     });
     // Validate ALL fileIds against the current staging snapshot before any move.
     // A budget refusal here never reaches the move loop, so it has to hold the
@@ -1248,11 +1276,13 @@ export class TaskSandbox {
     const outOfScope = resolved.flatMap((move) => move.fileIds).filter((fileId) => !stagingIds.has(fileId));
     if (outOfScope.length > 0) {
       // Still refuse the write against a stale listing. But the whole batch is
-      // aborted: hold the previously observed files instead of letting cleanup
-      // destroy their only copies. Unknown ids never gain scope or pin staging.
+      // aborted: hold previously observed or materialized staging files instead of
+      // letting cleanup destroy their only copies. Unknown ids never pin staging.
       for (const { fileIds } of resolved) {
         for (const id of fileIds) {
-          if (this.knownStagingFileIds.has(id)) this.unmovedFileIds.add(id);
+          if (this.knownStagingFileIds.has(id) || this.filePlace.get(id) === "staging") {
+            this.unmovedFileIds.add(id);
+          }
         }
       }
       throw new Error(`SANDBOX_FILES_NOT_IN_STAGING: ${outOfScope.join(",")}`);
@@ -1270,9 +1300,12 @@ export class TaskSandbox {
     // files did not move. The agent otherwise marks the episodes obtained and the
     // only copies sit in staging (2026-09-27, 14 episodes).
     for (const move of resolved) {
+      if (move.fileIds.length === 0) continue;
       let landed: readonly string[] | null = null;
+      let acknowledged: readonly string[] = [];
       try {
         const moved = await this.storage.moveFiles({ fileIds: move.fileIds, targetDirectoryId: move.targetDir });
+        acknowledged = moved.moved;
         // An acknowledgement is not proof of landing. Reuse the season read-back
         // here so cleanup cannot run in between, or delete on a lagging/failed read.
         if (this.storage.moveResultNeedsReadback && move.season !== undefined && moved.moved.length > 0) {
@@ -1286,19 +1319,31 @@ export class TaskSandbox {
         // A movie's target IS staging, so those files were already kept at landing.
         if (move.targetDir !== this.stagingDirectoryId) {
           this.markKept(landed);
-          for (const id of landed) this.knownStagingFileIds.delete(id);
+          for (const id of landed) {
+            this.knownStagingFileIds.delete(id);
+            this.pendingMoveTargetByFileId.delete(id);
+          }
         }
         if (landed.length !== move.fileIds.length) {
           throw new Error(`moveFiles verified ${landed.length} of ${move.fileIds.length}`);
         }
         for (const fileId of move.fileIds) {
           this.unmovedFileIds.delete(fileId);
+          this.pendingMoveTargetByFileId.delete(fileId);
         }
       } catch (error) {
         const landedIds = new Set(landed ?? []);
+        const ackIds = new Set(acknowledged);
         for (const fileId of move.fileIds) {
-          if (landedIds.has(fileId)) this.unmovedFileIds.delete(fileId);
-          else this.unmovedFileIds.add(fileId);
+          if (landedIds.has(fileId)) {
+            this.unmovedFileIds.delete(fileId);
+            this.pendingMoveTargetByFileId.delete(fileId);
+          } else {
+            this.unmovedFileIds.add(fileId);
+            if (move.targetDir !== this.stagingDirectoryId && ackIds.has(fileId)) {
+              this.pendingMoveTargetByFileId.set(fileId, move.targetDir);
+            }
+          }
         }
         const reason = error instanceof Error ? error.message : String(error);
         const missed = landed === null ? move.fileIds : move.fileIds.filter((fileId) => !landedIds.has(fileId));
@@ -1347,6 +1392,7 @@ export class TaskSandbox {
     for (const fileId of deleted) {
       this.knownStagingFileIds.delete(fileId);
       this.unmovedFileIds.delete(fileId);
+      this.pendingMoveTargetByFileId.delete(fileId);
       for (const [code, binding] of this.episodeBindings) {
         if (!binding.files.some((file) => file.fileId === fileId)) continue;
         const files = binding.files.filter((file) => file.fileId !== fileId);

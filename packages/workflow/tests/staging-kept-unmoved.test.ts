@@ -53,6 +53,14 @@ class StuckFileExecutor extends FakeStorageExecutor {
   /** The moveToSeason preflight listing is refused (115 wall), before any move. */
   failPreflight = false;
 
+  override async listChildDirectories(parentId: string): Promise<Array<{ id: string; name: string }>> {
+    const base = await super.listChildDirectories(parentId);
+    if (parentId === "show-left" && !base.some((d) => d.id === "stg-leftover")) {
+      return [...base, { id: "stg-leftover", name: "staging-leftover" }];
+    }
+    return base;
+  }
+
   override async listTree(): Promise<Array<{ path: string; providerFileId: string; sizeBytes: number }>> {
     if (this.failPreflight) {
       throw new Error("PAN115_RATE_LIMIT: API call budget exhausted before listItems");
@@ -668,17 +676,19 @@ function recoveryRequest(executor: StuckFileExecutor, model: MockLanguageModelV3
 }
 
 describe("recovery discards an adopted leftover only after discardStaging", () => {
-  function seedLeftover(executor: FakeStorageExecutor) {
-    executor.seedDirectoryFiles("stg-leftover", [
+  async function seedLeftover(executor: FakeStorageExecutor) {
+    const stgId = await executor.createDirectory({ name: "staging-leftover", parentId: "show-left" });
+    executor.seedDirectoryFiles(stgId, [
       {
         id: "only-copy",
-        storageDirectoryId: "stg-leftover",
+        storageDirectoryId: stgId,
         name: "Show.S01E01.mkv",
         sizeBytes: 1000,
         episodeCode: "S01E01",
         providerFileId: "only-copy",
       },
     ]);
+    return stgId;
   }
 
   it("keeps the leftover when the model stops without calling finish or discardStaging", async () => {
@@ -690,7 +700,7 @@ describe("recovery discards an adopted leftover only after discardStaging", () =
 
   it("keeps the leftover and its file when the recovery calls finish and then stops", async () => {
     const executor = new FakeStorageExecutor();
-    seedLeftover(executor);
+    const stgId = await seedLeftover(executor);
     let step = 0;
     const model = new MockLanguageModelV3({
       doGenerate: async () => {
@@ -708,16 +718,16 @@ describe("recovery discards an adopted leftover only after discardStaging", () =
       runAcquisitionV2Workflow({
         ...workflowRequest(executor as StuckFileExecutor, model),
         maxSteps: 2,
-        stagingRecovery: { showDirectoryId: "show-left", stagingDirectoryId: "stg-leftover" },
+        stagingRecovery: { showDirectoryId: "show-left", stagingDirectoryId: stgId },
       }),
-    ).resolves.toMatchObject({ directories: { stagingDirectoryId: "stg-leftover" } });
-    const files = await executor.listTree({ directoryId: "stg-leftover" });
+    ).resolves.toMatchObject({ directories: { stagingDirectoryId: stgId } });
+    const files = await executor.listTree({ directoryId: stgId });
     expect(files.map((file) => file.providerFileId)).toContain("only-copy");
   });
 
   it("removes the leftover when the recovery calls discardStaging and then finish", async () => {
     const executor = new FakeStorageExecutor();
-    seedLeftover(executor);
+    const stgId = await seedLeftover(executor);
     let step = 0;
     const model = new MockLanguageModelV3({
       doGenerate: async () => {
@@ -730,10 +740,10 @@ describe("recovery discards an adopted leftover only after discardStaging", () =
       runAcquisitionV2Workflow({
         ...workflowRequest(executor as StuckFileExecutor, model),
         maxSteps: 2,
-        stagingRecovery: { showDirectoryId: "show-left", stagingDirectoryId: "stg-leftover" },
+        stagingRecovery: { showDirectoryId: "show-left", stagingDirectoryId: stgId },
       }),
-    ).resolves.toMatchObject({ directories: { stagingDirectoryId: "stg-leftover" } });
-    expect(await executor.listTree({ directoryId: "stg-leftover" })).toEqual([]);
+    ).resolves.toMatchObject({ directories: { stagingDirectoryId: stgId } });
+    expect(await executor.listTree({ directoryId: stgId })).toEqual([]);
   });
 
   it("still discards a fresh staging dir when an ordinary run stops without finish", async () => {

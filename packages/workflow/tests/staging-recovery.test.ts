@@ -853,7 +853,7 @@ describe("staging_recovery", () => {
       await storage.createDirectory({ name: "Season 01", parentId: showId }),
       await storage.createDirectory({ name: "Season 02", parentId: showId }),
     ];
-    await storage.createDirectory({ name: "staging-old", parentId: showId });
+    const stgId = await storage.createDirectory({ name: "staging-old", parentId: showId });
     for (const seasonNumber of [1, 2] as const) {
       const season = {
         id: `title_7_s${seasonNumber}`,
@@ -908,7 +908,7 @@ describe("staging_recovery", () => {
           {
             type: "staging_recovery_queued",
             message: "queued",
-            data: { stagingDirectoryId: "stg", showDirectoryId: showId, seasonNumbers: [1, 2] },
+            data: { stagingDirectoryId: stgId, showDirectoryId: showId, seasonNumbers: [1, 2] },
           },
         ],
       },
@@ -924,7 +924,7 @@ describe("staging_recovery", () => {
       seasons: states.map((state) => ({ season: state.season, episodes: state.episodes })),
       lockSeasonNumber: 1,
       lockAuditEvents: [],
-      stagingRecovery: { showDirectoryId: showId, stagingDirectoryId: "stg" },
+      stagingRecovery: { showDirectoryId: showId, stagingDirectoryId: stgId },
       categoryParentId: "unused",
       resourceProvider: {
         async search(): Promise<ResourceSnapshot> {
@@ -976,6 +976,7 @@ describe("staging_recovery", () => {
     const storage = new FakeStorageExecutor();
     const showId = await storage.createDirectory({ name: "Show (2024) {tmdb-7}", parentId: "root" });
     const seasonDir = await storage.createDirectory({ name: "Season 01", parentId: showId });
+    const stgId = await storage.createDirectory({ name: "staging-old", parentId: showId });
     const season = {
       id: "title_7_s1",
       mediaTitleId: title.id,
@@ -1037,7 +1038,7 @@ describe("staging_recovery", () => {
       seasons: [{ season, episodes }],
       lockSeasonNumber: 1,
       lockAuditEvents: [],
-      stagingRecovery: { showDirectoryId: showId, stagingDirectoryId: "stg" },
+      stagingRecovery: { showDirectoryId: showId, stagingDirectoryId: stgId },
       categoryParentId: "unused",
       resourceProvider: {
         async search(): Promise<ResourceSnapshot> {
@@ -1117,6 +1118,9 @@ describe("staging_recovery", () => {
       transferAttempts: [],
       notifications: [],
     });
+    const storage = new FakeStorageExecutor();
+    const showId = await storage.createDirectory({ name: "Show (2024) {tmdb-7}", parentId: "root" });
+    const stgId = await storage.createDirectory({ name: "staging-old", parentId: showId });
     await repo.reserveWorkflowRun({
       ...scope,
       title,
@@ -1133,7 +1137,7 @@ describe("staging_recovery", () => {
           {
             type: "staging_recovery_queued",
             message: "queued",
-            data: { stagingDirectoryId: "stg", showDirectoryId: "show", seasonNumbers: [1] },
+            data: { stagingDirectoryId: stgId, showDirectoryId: showId, seasonNumbers: [1] },
           },
         ],
       },
@@ -1152,7 +1156,7 @@ describe("staging_recovery", () => {
           return { id: "snap", provider: "pansou", keyword: "Show", candidates: [], createdAt: "2026-09-28T03:00:00.000Z" };
         },
       },
-      storage: new FakeStorageExecutor(),
+      storage,
       model: new MockLanguageModelV3({
         doGenerate: async () => {
           untracked ??= await repo.untrackTitle(7, scope, "tv");

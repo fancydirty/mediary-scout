@@ -408,4 +408,80 @@ describe("agent termination and progress properties", { timeout: 20_000 }, () =>
       expect(persisted.at(-1)).toMatchObject(final);
     }), runs);
   });
+
+  it("enforces OCR edge-case invariants: non-derived recovery Season guard, materialized hold, delayed arrival clearance, and conflicting move rejection", async () => {
+    // 1. 115/Quark recovery (no categoryDirectoryIds) still refuses Season 01 as staging.
+    await expect(
+      bindRecoveryDirectories({
+        executor: {
+          createDirectory: async () => "created",
+          listChildDirectories: async () => [{ id: "dir_season_1", name: "Season 01" }],
+        },
+        showDirectoryId: "dir_show",
+        stagingDirectoryId: "dir_season_1",
+        seasons: [1],
+      }),
+    ).rejects.toThrow(/STAGING_RECOVERY_UNREACHABLE/);
+
+    // 2. Materialized transfer ID omitted from both lagging staging listings still pins staging on refused move.
+    const sim = new Storage115Simulator({
+      packs: { cand_1: { files: [{ path: "Show.S01E01.mkv", sizeBytes: 500_000_000 }] } },
+    });
+    const stg = await sim.createDirectory({ name: "staging-run", parentId: "root" });
+    const s1 = await sim.createDirectory({ name: "Season 01", parentId: "root" });
+    const s2 = await sim.createDirectory({ name: "Season 02", parentId: "root" });
+    let stagingVisible = false;
+    let seasonVisible = false;
+    const moveCalls: Array<{ fileIds: string[]; targetDirectoryId: string }> = [];
+    const realList = sim.listTree.bind(sim);
+    const realMove = sim.moveFiles.bind(sim);
+    const laggingStorage = Object.assign(sim, {
+      moveResultNeedsReadback: true as const,
+      listTree: async (input: { directoryId: string; maxDepth?: number }) => {
+        if (input.directoryId === stg && !stagingVisible) return [];
+        if (input.directoryId === s1 && !seasonVisible) return [];
+        return realList(input);
+      },
+      moveFiles: async (req: { fileIds: string[]; targetDirectoryId: string }) => {
+        moveCalls.push(req);
+        return realMove(req);
+      },
+    });
+    const provider = new FakeResourceProviderV2({
+      results: { Show: [{ id: "cand_1", title: "Show S01E01 1080p", drive: "115" }] },
+    });
+    const box = new TaskSandbox({
+      provider,
+      storage: laggingStorage,
+      stagingDirectoryId: stg,
+      targetSeasonDirectoryIds: { 1: s1, 2: s2 },
+      need: ["S01E01"],
+    });
+    const searchRes = await box.searchResources("Show");
+    const snapId = searchRes.snapshot!.id;
+    const alias = searchRes.snapshot!.candidates[0]!.id;
+    const transferRes = await box.transferCandidate({ snapshotId: snapId, candidateId: alias });
+    const matId = transferRes.attempt.materializedFileIds[0]!;
+    await expect(box.moveToSeason({ moves: [{ season: 1, fileIds: [matId] }] })).rejects.toThrow(/SANDBOX_FILES_NOT_IN_STAGING/);
+    expect(box.unmovedStagingFileIds()).toContain(matId);
+
+    // 3. Conflicting target assignments in one batch abort before touching storage.
+    stagingVisible = true;
+    await expect(
+      box.moveToSeason({
+        moves: [
+          { season: 1, fileIds: [matId] },
+          { season: 2, fileIds: [matId] },
+        ],
+      }),
+    ).rejects.toThrow(/SANDBOX_CONFLICTING_MOVE_TARGETS/);
+    expect(moveCalls).toHaveLength(0);
+
+    // 4. First season read-back lags (empty), holding staging; later inspectTargetDir confirms arrival and clears hold.
+    await expect(box.moveToSeason({ moves: [{ season: 1, fileIds: [matId] }] })).rejects.toThrow(/MOVE_NOT_DONE/);
+    expect(box.unmovedStagingFileIds()).toContain(matId);
+    const inspected = (seasonVisible = true, await box.inspectTargetDir({ season: 1 }));
+    expect(inspected.map((f) => f.id)).toEqual([matId]);
+    expect(box.unmovedStagingFileIds()).toEqual([]);
+  });
 });
