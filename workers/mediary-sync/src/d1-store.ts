@@ -1,0 +1,170 @@
+import {
+  MAX_VAULTS, MAX_VAULT_BLOB_BYTES, MINUTE, WRITE_LIMIT, envelope, mailboxFull,
+  type BlobRow, type CasResult, type RecordInput, type RecordRow, type SyncStore, type Vault, type VaultKey,
+} from "./store.js";
+
+// Minimal structural subsets of the Cloudflare binding, like scout-connect.
+// No read-replica session: authorization and cursors must all use the primary.
+type Value = number | string | null;
+interface D1Result<T> { results: T[]; success: boolean; meta: { changes: number } }
+export interface D1PreparedStatement {
+  bind(...values: Value[]): D1PreparedStatement;
+  first<T>(): Promise<T | null>;
+  all<T>(): Promise<D1Result<T>>;
+}
+export interface D1Database {
+  prepare(sql: string): D1PreparedStatement;
+  batch<T>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]>;
+}
+
+const vaultFields = "auth_hash, next_seq, record_count, blob_bytes";
+const notWiping = `NOT EXISTS (SELECT 1 FROM vault_locks WHERE vault_id = v.id AND kind = 'wipe')`;
+const access = `v.id = ? AND v.auth_hash = ? AND ${notWiping}`;
+const recordFields = "coll, ek, rev, seq, deleted, hlc, device, ct";
+const locked = `EXISTS (SELECT 1 FROM vault_locks WHERE vault_id = ? AND owner = ?)`;
+
+export function createD1Store(db: D1Database): SyncStore {
+  const stmt = (sql: string, ...values: Value[]) => db.prepare(sql).bind(...values);
+  const transaction = async (statements: D1PreparedStatement[]) => {
+    const results = await db.batch<unknown>(statements);
+    if (results.some(r => !r.success)) throw new Error("D1 transaction failed");
+    return results;
+  };
+  const all = async <T>(statement: D1PreparedStatement) => {
+    const result = await statement.all<T>();
+    if (!result.success) throw new Error("D1 statement failed");
+    return result;
+  };
+  const touch = (key: VaultKey, now: number) => stmt(
+    `UPDATE vaults AS v SET last_seen_at = MAX(last_seen_at, ?) WHERE ${access}
+     RETURNING ${vaultFields}, 0 AS wiping`, now, key.id, key.authHash,
+  );
+  const getVault = (id: string) => stmt(
+    `SELECT ${vaultFields}, NOT (${notWiping}) AS wiping FROM vaults v WHERE id = ?`, id,
+  );
+
+  return {
+    getVault: (id) => getVault(id).first<Vault>(),
+    async createVault(key, now) {
+      // Cap check and INSERT are one write statement, not a count read followed
+      // by an insert. Always return the winner's verifier for reauthentication.
+      const result = await transaction([
+        stmt(`INSERT INTO vaults (id, auth_hash, created_at, last_seen_at)
+              SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM vaults) < ?
+              ON CONFLICT(id) DO NOTHING`, key.id, key.authHash, now, now, MAX_VAULTS),
+        getVault(key.id),
+      ]);
+      return (result[1]?.results[0] as Vault | undefined) ?? null;
+    },
+    touch: (key, now) => touch(key, now).first<Vault>(),
+    async readChanges(key, since, limit, now) {
+      // One snapshot for the page and high-water mark: reading next_seq after a
+      // separate page query could make an empty page skip a concurrent write.
+      // Split the D1 SELECTs so no statement exceeds its result-size limit
+      // even when all 201 ciphertexts are max-sized. They are one D1 transaction.
+      const statements = [touch(key, now)];
+      for (let offset = 0; offset <= limit; offset += 70) {
+        statements.push(stmt(`SELECT ${recordFields} FROM records
+          WHERE vault_id = ? AND seq > ? AND EXISTS (SELECT 1 FROM vaults v WHERE ${access})
+          ORDER BY seq ASC LIMIT ? OFFSET ?`, key.id, since, key.id, key.authHash,
+        Math.min(70, limit + 1 - offset), offset));
+      }
+      const [head, ...parts] = await transaction(statements);
+      const vault = head?.results[0] as Vault | undefined;
+      return vault ? { vault, rows: parts.flatMap(part => part.results as RecordRow[]) } : null;
+    },
+    async chargeWrite(key, now) {
+      const minute = Math.floor(now / MINUTE);
+      const [vault, rate] = await transaction([
+        touch(key, now),
+        stmt(`INSERT INTO rate_limits (vault_id, window_minute, write_count)
+              SELECT v.id, ?, 1 FROM vaults v WHERE ${access}
+              ON CONFLICT(vault_id, window_minute) DO UPDATE SET write_count = write_count + 1
+                WHERE write_count < ? RETURNING write_count`, minute, key.id, key.authHash, WRITE_LIMIT),
+      ]);
+      return !vault?.results.length ? "unavailable" : rate?.results.length ? "ok" : "limited";
+    },
+    async writeRecords(key, items, now) {
+      const statements = [stmt(`SELECT id FROM vaults v WHERE ${access}`, key.id, key.authHash)];
+      for (const item of items) {
+        // The INSERT path is legal only at rev 0. For existing rows, the
+        // upsert's compare and trigger-based sequence allocation are atomic.
+        statements.push(stmt(`INSERT INTO records (vault_id, coll, ek, rev, seq, deleted, hlc, device, ct, updated_at)
+          SELECT v.id, ?, ?, 1, v.next_seq + 1, ?, ?, ?, ?, ? FROM vaults v WHERE ${access}
+            AND (? = 0 OR EXISTS (SELECT 1 FROM records WHERE vault_id = v.id AND coll = ? AND ek = ?))
+          ON CONFLICT(vault_id, coll, ek) DO UPDATE SET rev = records.rev + 1, seq = excluded.seq,
+            deleted = excluded.deleted, hlc = excluded.hlc, device = excluded.device,
+            ct = excluded.ct, updated_at = excluded.updated_at
+          WHERE records.rev = ? RETURNING rev, seq`, item.coll, item.ek, Number(item.deleted),
+        item.hlc, item.device, item.ct, now, key.id, key.authHash, item.expectedRev, item.coll, item.ek, item.expectedRev));
+        // SQLite changes() counts the preceding top-level statement, not the
+        // trigger. Read conflict ciphertext inside the very same transaction.
+        statements.push(stmt(`SELECT ${recordFields} FROM records
+          WHERE vault_id = ? AND coll = ? AND ek = ? AND changes() = 0
+            AND EXISTS (SELECT 1 FROM vaults v WHERE ${access})`, key.id, item.coll, item.ek, key.id, key.authHash));
+      }
+      let results;
+      try {
+        results = await transaction(statements);
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("mediary_mailbox_full")) throw mailboxFull();
+        throw error;
+      }
+      if (!results[0]?.results.length) return null;
+      return items.map((_, i): CasResult => {
+        const write = results[i * 2 + 1]?.results[0] as { rev: number; seq: number } | undefined;
+        if (write) return { ok: true, rev: write.rev, seq: write.seq };
+        const current = results[i * 2 + 2]?.results[0] as RecordRow | undefined;
+        return { ok: false, conflict: current ? envelope(current) : null };
+      });
+    },
+    getBlob: (vaultId, blobId) => stmt(`SELECT size_bytes FROM blobs WHERE vault_id = ? AND blob_id = ?`,
+      vaultId, blobId).first<BlobRow>(),
+    async insertBlob(lock, blobId, size, now) {
+      const result = await all(stmt(`INSERT INTO blobs (vault_id, blob_id, size_bytes, created_at)
+        SELECT id, ?, ?, ? FROM vaults WHERE id = ? AND blob_bytes + ? <= ? AND ${locked}
+        ON CONFLICT(vault_id, blob_id) DO NOTHING RETURNING size_bytes`, blobId, size, now,
+      lock.vaultId, size, MAX_VAULT_BLOB_BYTES, lock.vaultId, lock.owner));
+      return result.results.length === 1;
+    },
+    async removeBlob(lock, blobId) {
+      const result = await all(stmt(`DELETE FROM blobs WHERE vault_id = ? AND blob_id = ? AND ${locked} RETURNING blob_id`,
+        lock.vaultId, blobId, lock.vaultId, lock.owner));
+      return result.results.length === 1;
+    },
+    async lock(key, owner, kind, staleBefore) {
+      const result = await all(stmt(`INSERT INTO vault_locks (vault_id, owner, kind)
+        SELECT id, ?, ? FROM vaults WHERE id = ? AND auth_hash = ? AND (? IS NULL OR last_seen_at < ?)
+        ON CONFLICT(vault_id) DO NOTHING RETURNING owner`, owner, kind, key.id, key.authHash,
+      staleBefore ?? null, staleBefore ?? null));
+      return result.results.length ? { vaultId: key.id, owner } : null;
+    },
+    async unlock(lock) {
+      await all(stmt("DELETE FROM vault_locks WHERE vault_id = ? AND owner = ?", lock.vaultId, lock.owner));
+    },
+    async removeVault(lock) {
+      await transaction([
+        ...["blobs", "records", "rate_limits"].map(table => stmt(`DELETE FROM ${table} WHERE vault_id = ? AND ${locked}`,
+          lock.vaultId, lock.vaultId, lock.owner)),
+        stmt(`DELETE FROM vaults WHERE id = ? AND ${locked}`, lock.vaultId, lock.vaultId, lock.owner),
+        stmt("DELETE FROM vault_locks WHERE vault_id = ? AND owner = ?", lock.vaultId, lock.owner),
+      ]);
+    },
+    async staleVaults(cutoff, afterId, limit) {
+      const result = await all<{ id: string; auth_hash: string }>(stmt(
+        `SELECT id, auth_hash FROM vaults WHERE last_seen_at < ? AND id > ? ORDER BY id LIMIT ?`,
+        cutoff, afterId, limit,
+      ));
+      return result.results;
+    },
+    async prune(tombstonesBefore, windowMinute) {
+      const results = await transaction([
+        stmt(`DELETE FROM records WHERE rowid IN (SELECT r.rowid FROM records r JOIN vaults v ON v.id = r.vault_id
+          WHERE r.deleted = 1 AND r.updated_at < ? AND r.seq < v.next_seq - 100000 LIMIT 1000)`, tombstonesBefore),
+        stmt(`DELETE FROM rate_limits WHERE rowid IN (SELECT rowid FROM rate_limits
+          WHERE window_minute < ? LIMIT 10000)`, windowMinute),
+      ]);
+      return (results[0]?.meta.changes ?? 0) >= 1000 || (results[1]?.meta.changes ?? 0) >= 10000;
+    },
+  };
+}

@@ -1,0 +1,75 @@
+CREATE TABLE IF NOT EXISTS vaults (
+  id TEXT PRIMARY KEY,
+  auth_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  next_seq INTEGER NOT NULL DEFAULT 0,
+  record_count INTEGER NOT NULL DEFAULT 0,
+  blob_bytes INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_vaults_last_seen ON vaults (last_seen_at, id);
+
+CREATE TABLE IF NOT EXISTS records (
+  vault_id TEXT NOT NULL,
+  coll TEXT NOT NULL,
+  ek TEXT NOT NULL,
+  rev INTEGER NOT NULL,
+  seq INTEGER NOT NULL,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  hlc TEXT NOT NULL,
+  device TEXT NOT NULL,
+  ct TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (vault_id, coll, ek)
+);
+CREATE INDEX IF NOT EXISTS idx_records_vault_seq ON records (vault_id, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_records_gc ON records (deleted, updated_at);
+
+CREATE TABLE IF NOT EXISTS blobs (
+  vault_id TEXT NOT NULL,
+  blob_id TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (vault_id, blob_id)
+);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+  vault_id TEXT NOT NULL,
+  window_minute INTEGER NOT NULL,
+  write_count INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (vault_id, window_minute)
+);
+CREATE INDEX IF NOT EXISTS idx_rate_limits_gc ON rate_limits (window_minute);
+
+-- Non-expiring cross-isolate exclusion for mutations spanning D1 and R2.
+CREATE TABLE IF NOT EXISTS vault_locks (
+  vault_id TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('blob', 'wipe'))
+);
+
+-- Abort the D1 batch on quota exhaustion, rather than hiding writes/results
+-- for some of its items behind an HTTP 507. Updates remain allowed at quota.
+CREATE TRIGGER IF NOT EXISTS records_limit BEFORE INSERT ON records
+WHEN (SELECT record_count FROM vaults WHERE id = NEW.vault_id) >= 50000
+  AND NOT EXISTS (SELECT 1 FROM records WHERE vault_id = NEW.vault_id
+                  AND coll = NEW.coll AND ek = NEW.ek)
+BEGIN
+  SELECT RAISE(ABORT, 'mediary_mailbox_full');
+END;
+CREATE TRIGGER IF NOT EXISTS records_inserted AFTER INSERT ON records BEGIN
+  UPDATE vaults SET next_seq = NEW.seq, record_count = record_count + 1 WHERE id = NEW.vault_id;
+END;
+CREATE TRIGGER IF NOT EXISTS records_changed AFTER UPDATE OF seq ON records BEGIN
+  UPDATE vaults SET next_seq = NEW.seq WHERE id = NEW.vault_id;
+END;
+CREATE TRIGGER IF NOT EXISTS records_removed AFTER DELETE ON records BEGIN
+  UPDATE vaults SET record_count = MAX(0, record_count - 1) WHERE id = OLD.vault_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS blobs_inserted AFTER INSERT ON blobs BEGIN
+  UPDATE vaults SET blob_bytes = blob_bytes + NEW.size_bytes WHERE id = NEW.vault_id;
+END;
+CREATE TRIGGER IF NOT EXISTS blobs_removed AFTER DELETE ON blobs BEGIN
+  UPDATE vaults SET blob_bytes = MAX(0, blob_bytes - OLD.size_bytes) WHERE id = OLD.vault_id;
+END;

@@ -1,0 +1,14 @@
+{
+  "name": "mediary-sync",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-06-01",
+  "d1_databases": [
+    { "binding": "DB", "database_name": "mediary-sync" }
+  ],
+  "r2_buckets": [
+    { "binding": "BLOBS", "bucket_name": "mediary-sync-blobs" }
+  ],
+  "triggers": { "crons": ["0 4 * * *"] },
+  // Do not emit request logs or traces for this ciphertext-only service.
+  "observability": { "enabled": false }
+}

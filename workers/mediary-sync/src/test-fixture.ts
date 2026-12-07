@@ -1,0 +1,103 @@
+import { readFileSync } from "node:fs";
+import Database from "better-sqlite3";
+import { createD1Store, type D1Database, type D1PreparedStatement } from "./d1-store.js";
+import { handleSync } from "./handler.js";
+import type { BlobBucket, RecordInput } from "./store.js";
+
+export const schema = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
+export const now = 1_800_000_000_000;
+export const vaultId = "a".repeat(26);
+export const otherVault = "b".repeat(26);
+export const token = "A".repeat(43);
+export const otherToken = "B".repeat(43);
+export const encodeId = (i: number) => i.toString(36).padStart(43, "_");
+export const blobPath = (i = 1) => `/blobs/${encodeId(i)}`;
+export const recordPath = (i = 1) => `/records/title/${encodeId(i)}`;
+export const item = (i = 1, fields: Partial<RecordInput> = {}): RecordInput => ({
+  coll: "title", ek: encodeId(i), expectedRev: 0, deleted: false, hlc: "clock", device: "device", ct: "eA", ...fields,
+});
+
+class Prepared implements D1PreparedStatement {
+  constructor(private readonly db: Database.Database, private readonly sql: string,
+    private readonly values: Array<string | number | null> = []) {}
+
+  bind(...values: Array<string | number | null>) { return new Prepared(this.db, this.sql, values); }
+  execute<T>() {
+    const statement = this.db.prepare(this.sql);
+    if (statement.reader) {
+      const results = statement.all(...this.values) as T[];
+      return { success: true, results, meta: { changes: 0 } };
+    }
+    const meta = statement.run(...this.values);
+    return { success: true, results: [] as T[], meta };
+  }
+  async all<T>() { return this.execute<T>(); }
+  async first<T>() { return this.execute<T>().results[0] ?? null; }
+}
+
+class SQLiteD1 implements D1Database {
+  constructor(private readonly db: Database.Database) {}
+  prepare(sql: string) { return new Prepared(this.db, sql); }
+  async batch<T>(statements: D1PreparedStatement[]) {
+    return this.db.transaction(() => statements.map(statement => {
+      if (!(statement instanceof Prepared)) throw new Error("Unexpected statement");
+      return statement.execute<T>();
+    })).immediate();
+  }
+}
+
+export class MemoryBucket implements BlobBucket {
+  readonly objects = new Map<string, ArrayBuffer>();
+  calls = 0;
+  async head(key: string) {
+    this.calls++;
+    const data = this.objects.get(key);
+    return data ? { size: data.byteLength } : null;
+  }
+  async get(key: string) {
+    this.calls++;
+    const data = this.objects.get(key);
+    return data ? { size: data.byteLength, body: new Response(data).body! } : null;
+  }
+  async put(key: string, data: ArrayBuffer) {
+    this.calls++;
+    this.objects.set(key, data.slice(0));
+  }
+  async delete(keys: string | string[]) {
+    this.calls++;
+    for (const key of [keys].flat()) this.objects.delete(key);
+  }
+  async list({ prefix, limit, cursor = "" }: { prefix: string; limit: number; cursor?: string }) {
+    this.calls++;
+    // Artificially small pages to exercise pagination and prefix isolation.
+    const keys = [...this.objects.keys()].filter(key => key.startsWith(prefix) && key > cursor).sort();
+    const page = keys.slice(0, Math.min(2, limit));
+    const objects = page.map(key => ({ key }));
+    return keys.length > page.length ? { objects, truncated: true as const, cursor: page.at(-1)! }
+      : { objects, truncated: false as const };
+  }
+}
+
+export function fixture() {
+  const sql = new Database(":memory:");
+  sql.exec(schema);
+  const db: D1Database = new SQLiteD1(sql);
+  const store = createD1Store(db);
+  const bucket = new MemoryBucket();
+  function call(method: string, path: string, options: {
+    vaultId?: string; token?: string | null; time?: number; body?: BodyInit; json?: unknown;
+  } = {}) {
+    const id = options.vaultId ?? vaultId;
+    const bearer = options.token === undefined ? token : options.token;
+    const headers = new Headers(bearer === null ? undefined : { Authorization: `Bearer ${bearer}` });
+    const body = options.json === undefined ? options.body : JSON.stringify(options.json);
+    if (options.json !== undefined) headers.set("Content-Type", "application/json");
+    const request = new Request(`https://sync.example${path.startsWith("/v1/") ? path : `/v1/vaults/${id}${path}`}`,
+      { method, headers, ...(body === undefined ? {} : { body }) });
+    // Fresh adapters per fetch, like independent Worker invocations.
+    return handleSync(request, createD1Store(new SQLiteD1(sql)), bucket, options.time ?? now);
+  }
+  const snapshot = () => Object.fromEntries(["vaults", "records", "blobs", "rate_limits", "vault_locks"]
+    .map(table => [table, sql.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()]));
+  return { sql, db, store, bucket, call, snapshot, close: () => sql.close() };
+}
