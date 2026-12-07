@@ -68,6 +68,9 @@ import {
   queueTrackingInitialization,
   reserveMovie,
   enqueueUrgentReplaceRequests,
+  queueReplaceRequest,
+  type UserMessageScope,
+  userMessageDrive,
   runQueuedMovieAcquisition,
   runQueuedReplaceRequest,
   runQueuedStagingRecovery,
@@ -152,9 +155,13 @@ import { findDemoCandidateById, findDemoCandidateByTmdbId } from "./demo-candida
 import { seedDemoWorkflowRepository } from "./demo-workflow";
 import { isDemoMode } from "./demo-mode";
 import { isUpdateHoldActive, whileInFlight } from "./update-hold";
-import { canCurrentDeviceRunScheduledPatrol, isMediarySyncFollower, PATROL_LEASE_TTL_MS, runMediarySyncNow,
-  tryRefreshDriveCredentialFromSyncBeforeFreeze, withMediarySyncAccountLock } from "./sync";
-import { credentialEpoch, driveStorageIdForBinding, objectValue } from "./sync/drive-policy";
+import { canCurrentDeviceRunScheduledPatrol, canStartMediarySyncWorkflowRun, isMediarySyncAcquisitionHeldByPeer,
+  isMediarySyncFollower, isMediarySyncQuarantined,
+  PATROL_LEASE_TTL_MS, routeMediarySyncAcquisition, runMediarySyncNow, tryRefreshDriveCredentialFromSyncBeforeFreeze,
+  withMediarySyncAccountLock } from "./sync";
+import { isRemoteAcquisitionReceipt, type AcquisitionUnavailableCode, type LocalAcquisitionResult, type RemoteAcquisitionReceipt } from "./sync/acquisition-router";
+import type { AcquireTicketPayload } from "@media-track/workflow/sync";
+import { credentialEpoch, driveStorageIdForBinding, objectValue, portableDriveKey } from "./sync/drive-policy";
 import { DEFAULT_AUTO_UPDATE_TIME, isAutoUpdateTime, shouldAutoUpdate } from "./auto-update-schedule";
 
 /** Checked by the workflow package right before each claim or patrol reservation, not
@@ -167,7 +174,8 @@ export function isUpdateInProgress(): boolean {
   return isUpdateHoldActive(Date.now());
 }
 
-export type CandidateTrackingRequestResult =
+export type CandidateTrackingRequestResult = LocalTrackingRequestResult | RemoteAcquisitionReceipt;
+type LocalTrackingRequestResult =
   | {
       status: "queued" | "already_running" | "already_tracked";
       workflowRunId: string | null;
@@ -176,7 +184,7 @@ export type CandidateTrackingRequestResult =
   | {
       status: "unsupported";
       message: string;
-      code?: DiscoveryEligibilityFailureCode;
+      code?: DiscoveryEligibilityFailureCode | AcquisitionUnavailableCode | "llm_not_configured";
     };
 
 let repository: WorkflowRepository | null = null;
@@ -1081,24 +1089,46 @@ export async function getWorkflowStatusView(
   });
 }
 
-export async function queueCandidateTracking(
-  candidateId: string,
-  connectedStorageId?: string | null,
-  accountIdOverride?: string,
-): Promise<CandidateTrackingRequestResult> {
-  let accountId: string;
-  if (accountIdOverride && accountIdOverride !== "acct_unauthenticated") {
-    accountId = accountIdOverride;
-  } else {
-    try {
-      accountId = await requireAuthenticatedAccountId();
-    } catch (error) {
-      return {
-        status: "unsupported",
-        message: error instanceof Error ? error.message : "未登录，无法获取。",
-      };
-    }
-  }
+async function queueAccount(accountId?: string) {
+  return accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID ? accountId : await requireAuthenticatedAccountId().catch(() => null);
+}
+
+interface OrderDetails { title?: string; note?: string; mediaType?: MediaType }
+function candidateOrder(candidateId: string, op: "tracking" | "series", details?: OrderDetails) {
+  const movie = parseMovieCandidateId(candidateId);
+  const tv = parseTvCandidateId(candidateId);
+  const tmdbId = op === "series" ? tv?.tmdbId : movie ?? tv?.tmdbId;
+  if (!tmdbId || !Number.isSafeInteger(tmdbId)) return null;
+  const mediaType: MediaType = movie != null ? "movie" : details?.mediaType === "anime" ? "anime" : "tv";
+  return { op: op === "series" ? "track_series" as const : movie != null ? "track_movie" as const : "track_season" as const,
+    target: { candidateId, tmdbId, mediaType, title: details?.title || findDemoCandidateByTmdbId(tmdbId)?.title || (movie != null ? "电影" : "剧集"),
+      ...(tv ? { seasonNumber: tv.seasonNumber } : {}) }, ...(details?.note ? { note: details.note } : {}) };
+}
+
+async function withTitleIntent<T extends LocalAcquisitionResult>(repo: WorkflowRepository, accountId: string,
+  target: { mediaType: MediaType; tmdbId: number } | undefined, note: string | undefined, run: () => Promise<T>): Promise<T> {
+  if (!target || !note) return run();
+  const key = buildTitleIntentNoteSettingKey(target.mediaType, target.tmdbId);
+  await repo.setAccountSetting(accountId, key, JSON.stringify({ v: 1, note, createdAt: new Date().toISOString(), source: "muse_approval" }));
+  const result = await run();
+  if (result.status === "unsupported") await repo.setAccountSetting(accountId, key, "").catch(() => undefined);
+  return result;
+}
+
+export async function queueCandidateTracking(candidateId: string, connectedStorageId?: string | null,
+  accountIdOverride?: string, details?: OrderDetails): Promise<CandidateTrackingRequestResult> {
+  const accountId = await queueAccount(accountIdOverride);
+  if (!accountId) return { status: "unsupported", message: "未登录，无法获取。" };
+  const order = candidateOrder(candidateId, "tracking", details);
+  return routeMediarySyncAcquisition({ accountId, ...(connectedStorageId !== undefined ? { storageId: connectedStorageId } : {}),
+    prepare: () => order, runLocal: () => withTitleIntent(getWorkflowRepository(), accountId, order?.target, details?.note,
+      () => queueCandidateTrackingLocal(candidateId, connectedStorageId, accountId)) });
+}
+
+export async function queueCandidateTrackingLocal(candidateId: string, connectedStorageId: string | null | undefined,
+  accountId: string): Promise<LocalTrackingRequestResult> {
+  const llmError = await acquireLlmPreflightError(accountId);
+  if (llmError) return { status: "unsupported", code: "llm_not_configured", message: llmError };
   const workspace = await resolveQueueStorage(accountId, connectedStorageId);
   const discoveryBlock = await checkQueueDiscovery(getWorkflowRepository(), accountId, workspace, connectedStorageId);
   if (discoveryBlock) return discoveryBlock;
@@ -1155,9 +1185,18 @@ export async function queueCandidateTracking(
  * instead: parking those in `queued` strands them and blocks the season.
  * Returns the requeued count (terminal-failed runs are not counted).
  */
+const isSyncExecutionBlocked = async (accountId: string) =>
+  await isMediarySyncFollower(accountId) || await isMediarySyncQuarantined(accountId);
+
 export async function recoverOrphanedRuns(): Promise<number> {
-  if (await isMediarySyncFollower()) return 0;
-  return getWorkflowRepository().requeueRunningWorkflowRuns();
+  const repository = getWorkflowRepository();
+  if (await isSyncExecutionBlocked(DEFAULT_ACCOUNT_ID)) return 0;
+  // Crash recovery has no per-account scope. Never reopen an evicted account's
+  // runs as a side effect of recovery for another account.
+  for (const account of await repository.listAccounts()) {
+    if (account.id !== DEFAULT_ACCOUNT_ID && await isSyncExecutionBlocked(account.id)) return 0;
+  }
+  return repository.requeueRunningWorkflowRuns();
 }
 
 /**
@@ -1432,6 +1471,8 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
   // The base deps below are the default account's, used as the fallback the
   // resolver overrides per run.
   const accountId = DEFAULT_ACCOUNT_ID;
+  const mayExecute = async () => !await isSyncExecutionBlocked(accountId);
+  if (!await mayExecute()) return { status: "idle" as const };
   await hydratePan115CookieFromDb();
   // The user's language preference is standing context baked into the agent
   // instance (one global preference), so every workflow — movie, series, type2,
@@ -1440,11 +1481,8 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
   const language = preferredLanguage === undefined ? {} : { preferredLanguage };
   const quality = qualityPreference === undefined ? {} : { qualityPreference };
   const selection = selectionPreference === undefined ? {} : { selectionPreference };
-  // A follower's idle queue tick must not auto-provision or probe a synced drive.
-  // An explicitly queued run still resolves its own credentials after claiming.
-  const follower = await isMediarySyncFollower(accountId);
-  const storage = follower ? createUnconfiguredStorageExecutor() : await getWorkerStorageExecutor(accountId);
-  const parents = follower ? { tv: "", anime: "", movies: "" } : await getWorkerStorageParents(accountId);
+  const storage = await getWorkerStorageExecutor(accountId);
+  const parents = await getWorkerStorageParents(accountId);
   // The claimed account gets its own provider from the resolver. Avoid reading the
   // default account's registry and secrets on every idle queue scan.
   const resourceProvider: ResourceProvider = { search: async (input) => (await getWorkerResourceProvider()).search(input) };
@@ -1453,12 +1491,30 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
     get(target, prop) {
       if (prop === "claimNextQueuedWorkflowRun") {
         return async (arg: Parameters<WorkflowRepository["claimNextQueuedWorkflowRun"]>[0]) => {
-          const claimed = await target.claimNextQueuedWorkflowRun(arg);
-          if (claimed) {
-            claimedTarget = { mediaType: claimed.title.type, tmdbId: claimed.title.tmdbId };
-            onClaim(claimed.accountId);
-          }
-          return claimed;
+          return withMediarySyncAccountLock(accountId, async () => {
+            if (!await mayExecute()) return null;
+            const excluded = new Set(arg.excludeConnectedStorageIds);
+            let excludeUnbound = arg.excludeUnbound ?? false;
+            for (const account of await target.listAccounts()) {
+              if (account.id === accountId || !await isSyncExecutionBlocked(account.id)) continue;
+              for (const run of await target.listActiveWorkflowRuns(account.id)) {
+                if (run.connectedStorageId) excluded.add(run.connectedStorageId);
+                else excludeUnbound = true;
+              }
+            }
+            const claimed = await target.claimNextQueuedWorkflowRun({ ...arg, excludeConnectedStorageIds: [...excluded], excludeUnbound });
+            if (claimed) {
+              if (!await canStartMediarySyncWorkflowRun(claimed.accountId, claimed.workflowRun.id)) {
+                await target.saveWorkflowRunSnapshot({ ...claimed, keepCurrentEpisodes: true, workflowRun: { ...claimed.workflowRun, status: "failed",
+                  finishedAt: new Date().toISOString(), auditEvents: [...claimed.workflowRun.auditEvents,
+                    { type: "sync_order_refused", message: "同步组当前不允许本机开始这项任务。" }] } });
+                return null;
+              }
+              claimedTarget = { mediaType: claimed.title.type, tmdbId: claimed.title.tmdbId };
+              onClaim(claimed.accountId);
+            }
+            return claimed;
+          });
         };
       }
       const val = Reflect.get(target, prop, target);
@@ -1472,7 +1528,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
   // Urgent user messages ("现在处理", written mid-run, or retry after a failure) get a
   // replace_request as soon as the queue is free — never waiting for the patrol.
   try {
-    if (!follower) await enqueueUrgentReplaceRequests({ repository, checkAcquisition: buildReplacementDiscoveryGuard(repository) });
+    if (await mayExecute()) await enqueueMediaryUrgentReplaceRequests(repository);
   } catch (error) {
     console.error(`[user-message] urgent scan failed: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -1570,7 +1626,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
     await pushNotificationsSince(repository, startedAt, { workflowRunId: replace.workflowRunId });
     return replace;
   }
-  if (follower) return { status: "idle" as const };
+  if (!await mayExecute()) return { status: "idle" as const };
   // Leftover staging heals itself. No notification and no push — llmConfig is
   // still passed so a free-preset 429/5xx transient error triggers auto-requeue
   // instead of terminally failing the recovery run.
@@ -2668,28 +2724,22 @@ export async function pushNotificationsSince(
   }
 }
 
-export async function queueCandidateSeries(
-  candidateId: string,
-  connectedStorageId?: string | null,
-  accountIdOverride?: string,
-): Promise<CandidateTrackingRequestResult> {
+export async function queueCandidateSeries(candidateId: string, connectedStorageId?: string | null,
+  accountIdOverride?: string, details?: OrderDetails): Promise<CandidateTrackingRequestResult> {
+  const accountId = await queueAccount(accountIdOverride);
+  if (!accountId) return { status: "unsupported", message: "未登录，无法获取。" };
+  const order = candidateOrder(candidateId, "series", details);
+  return routeMediarySyncAcquisition({ accountId, ...(connectedStorageId !== undefined ? { storageId: connectedStorageId } : {}),
+    prepare: () => order, runLocal: () => withTitleIntent(getWorkflowRepository(), accountId, order?.target, details?.note,
+      () => queueCandidateSeriesLocal(candidateId, connectedStorageId, accountId)) });
+}
+
+export async function queueCandidateSeriesLocal(candidateId: string, connectedStorageId: string | null | undefined,
+  accountId: string): Promise<LocalTrackingRequestResult> {
   const parsed = parseTvCandidateId(candidateId);
-  if (!parsed) {
-    return { status: "unsupported", message: "暂时只支持剧集的全剧获取。" };
-  }
-  let accountId: string;
-  if (accountIdOverride && accountIdOverride !== "acct_unauthenticated") {
-    accountId = accountIdOverride;
-  } else {
-    try {
-      accountId = await requireAuthenticatedAccountId();
-    } catch (error) {
-      return {
-        status: "unsupported",
-        message: error instanceof Error ? error.message : "未登录，无法获取。",
-      };
-    }
-  }
+  if (!parsed) return { status: "unsupported", message: "暂时只支持剧集的全剧获取。" };
+  const llmError = await acquireLlmPreflightError(accountId);
+  if (llmError) return { status: "unsupported", code: "llm_not_configured", message: llmError };
   const workspace = await resolveQueueStorage(accountId, connectedStorageId);
   const discoveryBlock = await checkQueueDiscovery(getWorkflowRepository(), accountId, workspace, connectedStorageId);
   if (discoveryBlock) return discoveryBlock;
@@ -3092,8 +3142,12 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
         if (prop === "reserveWorkflowRun") {
           // Replacement requests and janitor recovery also reserve runs, and
           // may have awaited more reads since their last scheduling check.
-          return async (arg: Parameters<WorkflowRepository["reserveWorkflowRun"]>[0]) =>
-            mayStartPatrolWork() ? target.reserveWorkflowRun(arg) : { status: "not_tracked" as const };
+          return async (arg: Parameters<WorkflowRepository["reserveWorkflowRun"]>[0]) => {
+            if (!mayStartPatrolWork() || await isMediarySyncAcquisitionHeldByPeer(arg.accountId ?? DEFAULT_ACCOUNT_ID,
+              arg.connectedStorageId ?? null, { mediaType: arg.title.type, tmdbId: arg.title.tmdbId, candidateId: "", title: arg.title.title }) ||
+              !mayStartPatrolWork()) return { status: "not_tracked" as const };
+            return target.reserveWorkflowRun(arg);
+          };
         }
         if (prop === "listAllTrackedSeasonStates") {
           return async () => {
@@ -3956,7 +4010,7 @@ export async function checkQueueDiscovery(
   accountId: string,
   workspace: Awaited<ReturnType<typeof resolveQueueStorage>>,
   pinnedStorageId?: string | null,
-): Promise<Extract<CandidateTrackingRequestResult, { status: "unsupported" }> | null> {
+): Promise<{ status: "unsupported"; message: string; code?: DiscoveryEligibilityFailureCode } | null> {
   if (workspace.unknown) return { status: "unsupported", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。" };
   if (workspace.frozen) return { status: "unsupported", message: frozenDriveMessage(workspace.provider, "获取") };
   if (isFakeWorkflowAdapter()) return null;
@@ -3968,6 +4022,76 @@ export async function checkQueueDiscovery(
     ...(pinnedStorageId && workspace.provider ? { targetStorageProvider: workspace.provider } : {}),
   });
   return eligibility.eligible ? null : { status: "unsupported", code: eligibility.code, message: eligibility.message };
+}
+
+type LocalReplaceResult = Awaited<ReturnType<typeof queueReplaceRequest<string>>>;
+
+export async function queueReplaceForWork(repo: WorkflowRepository, work: UserMessageScope, options?: {
+  automatic?: boolean; messageId?: string; runLocal?: () => Promise<LocalReplaceResult>;
+}) {
+  const runLocal = options?.runLocal ?? (() => queueReplaceRequest<string>({ repository: repo, work, origin: "user",
+    checkAcquisition: async current => {
+      const blocked = await buildReplacementDiscoveryGuard(repo)(current);
+      if (!blocked.allowed) return blocked;
+      const missing = await acquireLlmPreflightError({ settings: getAccountScopedSettings(current.accountId, repo) });
+      return missing ? { allowed: false, message: missing, code: "llm_not_configured" } : { allowed: true };
+    } }));
+  return routeMediarySyncAcquisition({ repo, accountId: work.accountId, storageId: work.drive || null, runLocal,
+    prepare: async () => {
+      const state = (await repo.listTrackedSeasonStates({ accountId: work.accountId, connectedStorageId: work.drive || null }))
+        .find(s => userMessageDrive(s.connectedStorageId) === work.drive && s.title.id === work.titleKey);
+      if (!state) return null;
+      const { title, season } = state;
+      return { op: "replace", target: { mediaType: title.type, tmdbId: title.tmdbId, title: title.title, candidateId: title.id,
+        seasonNumber: season.seasonNumber, ...(options?.messageId ? { replaceMessageId: options.messageId } : {}) },
+        ...(options?.automatic ? { automatic: true } : {}) };
+    } });
+}
+
+export async function enqueueMediaryUrgentReplaceRequests(repository: WorkflowRepository) {
+  const discovery = buildReplacementDiscoveryGuard(repository);
+  const checkAcquisition: ReplacementAcquisitionGuard = async work => {
+    const result = await discovery(work);
+    if (!result.allowed) return result;
+    const missing = await acquireLlmPreflightError({ settings: getAccountScopedSettings(work.accountId, repository) });
+    return missing ? { allowed: false, message: missing } : result;
+  };
+  // Wrap the discovery-guarded reservation so the ticket remains held until
+  // the resulting local run ID is durably associated with it.
+  const ticketGuard = async (work: UserMessageScope, runLocal: () => Promise<LocalReplaceResult>): Promise<LocalReplaceResult> => {
+    const heldByPeer = { status: "unsupported", code: "held_by_peer", message: "另一台设备正在处理", workflowRunId: null } as const;
+    if (await isSyncExecutionBlocked(work.accountId)) return heldByPeer;
+    const result = await queueReplaceForWork(repository, work, { automatic: true, runLocal });
+    if (isRemoteAcquisitionReceipt(result)) return heldByPeer;
+    return result.status === "unsupported" ? { ...result, workflowRunId: null } : result;
+  };
+  return enqueueUrgentReplaceRequests({ repository, checkAcquisition, queueWork: ticketGuard });
+}
+
+export async function executeMediarySyncAcquisition(repo: WorkflowRepository, accountId: string,
+  ticket: AcquireTicketPayload): Promise<LocalAcquisitionResult> {
+  const drive = (await repo.listConnectedStorages(accountId)).find(d => portableDriveKey(d.provider, d.providerUid) === ticket.driveKey);
+  const { op, target } = ticket;
+  if (!drive) return { status: "unsupported", message: "主处理设备未连接该网盘。" };
+  return withTitleIntent(repo, accountId, target, ticket.note, async () => {
+    switch (op) {
+      case "track_movie":
+      case "track_season": return queueCandidateTrackingLocal(target.candidateId, drive.id, accountId);
+      case "track_series": return queueCandidateSeriesLocal(target.candidateId, drive.id, accountId);
+      case "track_remaining": {
+        const { queueRemainingSeasonsLocal } = await import("./library-catalog");
+        return queueRemainingSeasonsLocal(target.tmdbId, drive.id, accountId, target.seasonNumbers);
+      }
+      case "replace": {
+        const state = (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: drive.id })).find(s =>
+          s.title.tmdbId === target.tmdbId && (s.title.type === "movie") === (target.mediaType === "movie"));
+        if (!state) return { status: "unsupported", message: "这部作品尚未在该网盘上追踪。" };
+        return queueReplaceRequest({ repository: repo, work: { accountId, drive: drive.id, titleKey: state.title.id }, origin: "user",
+          checkAcquisition: buildReplacementDiscoveryGuard(repo) });
+      }
+      default: return { status: "unsupported", message: "不支持该获取操作。" };
+    }
+  });
 }
 
 export function buildReplacementDiscoveryGuard(repo: WorkflowRepository): ReplacementAcquisitionGuard<DiscoveryEligibilityFailureCode> {

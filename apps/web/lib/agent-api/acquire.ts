@@ -1,5 +1,6 @@
 import { createTmdbSearchProvider, type MediaSearchProvider } from "@media-track/workflow";
 import { getTmdbAccesses, getAccountScopedSettings, queueCandidateTracking, type DiscoveryEligibilityFailureCode } from "../workflow-runtime";
+import { describeAcquisitionReceipt, isRemoteAcquisitionReceipt, type AcquisitionUnavailableCode, type RemoteAcquisitionReceipt } from "../sync/acquisition-router";
 
 export interface AcquireInput {
   query: string;
@@ -10,13 +11,14 @@ export interface AcquireInput {
 }
 
 export interface AcquireResult {
-  status: "requested" | "already_tracked" | "reserved" | "ambiguous" | "not_found" | "unsupported";
+  status: "requested" | "already_tracked" | "reserved" | "ambiguous" | "not_found" | "unsupported" | RemoteAcquisitionReceipt["status"];
+  executor?: { deviceId: string; label: string };
   matched?: { tmdbId: number; title: string; year: number | null; type: "tv" | "movie" };
   candidates?: Array<{ tmdbId: number; title: string; year: number | null; type: "tv" | "movie"; score?: number }>;
   message: string;
   workflowRunId?: string | null;
   trackedSeasonId?: string;
-  code?: DiscoveryEligibilityFailureCode;
+  code?: DiscoveryEligibilityFailureCode | AcquisitionUnavailableCode | "llm_not_configured";
 }
 
 function normalizeExactTitle(value: string | null | undefined): string {
@@ -92,7 +94,8 @@ async function queueByTmdbId(
   const candidateId =
     type === "movie" ? `tmdb_movie_${tmdbId}` : `tmdb_tv_${tmdbId}_s${season ?? 1}`;
 
-  const result = await queueCandidateTracking(candidateId, storageId ?? undefined, accountId);
+  const result = matchedTitle ? await queueCandidateTracking(candidateId, storageId ?? undefined, accountId, { title: matchedTitle.title })
+    : await queueCandidateTracking(candidateId, storageId ?? undefined, accountId);
 
   const matched = {
     tmdbId,
@@ -101,6 +104,8 @@ async function queueByTmdbId(
     type,
   };
 
+  if (isRemoteAcquisitionReceipt(result)) return { status: result.status, message: describeAcquisitionReceipt(result),
+    ...("peer" in result ? { executor: result.peer } : {}) };
   if (result.status === "unsupported") {
     return {
       status: "unsupported", message: result.message, matched,

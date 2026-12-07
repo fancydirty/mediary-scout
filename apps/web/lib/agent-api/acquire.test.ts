@@ -54,7 +54,7 @@ describe("Agent API acquireMedia exact-match & ambiguity rules (B2-3)", () => {
     const res = await acquireMedia({ query: "  dune:\u3000part two  " }, "acct_1");
     expect(res.status).toBe("requested");
     expect(res.matched).toEqual({ tmdbId: 693134, title: "沙丘2", year: 2024, type: "movie" });
-    expect(queueCandidateTrackingMock).toHaveBeenCalledWith("tmdb_movie_693134", undefined, "acct_1");
+    expect(queueCandidateTrackingMock).toHaveBeenCalledWith("tmdb_movie_693134", undefined, "acct_1", { title: "沙丘2" });
   });
 
   it("uses the owner account for explicit TMDB IDs and preserves discovery errors", async () => {

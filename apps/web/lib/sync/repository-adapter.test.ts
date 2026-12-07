@@ -100,7 +100,7 @@ describe("two SQLite replicas through the real Worker", () => {
     const connectorId = "df152e7e-7c21-4d31-a05f-47be3c1b558b";
     const origin = "https://resource.example";
     await a.repo.setAccountSettingsBatch(accountId, [
-      { key: "discovery:v1:registry", value: JSON.stringify({ v: 1, rev: 2, items: [{ id: connectorId, origin, baseUrl: origin, hasToken: true, enabled: true }] }) },
+      { key: "discovery:v1:registry", value: JSON.stringify({ v: 1, rev: 2, items: [{ id: connectorId, origin, baseUrl: origin, networkClass: "public", hasToken: true, enabled: true }] }) },
       { key: `discovery:v1:secret:${connectorId}`, value: JSON.stringify({ v: 1, origin, token: "private-token" }) },
       { key: "virtual_emby_token", value: "NEVER SYNC" }, { key: "patrol_concurrency", value: "4" },
       { key: "drive_order", value: JSON.stringify(["cs_a_tianyi", "cs_a_pan115"]) },

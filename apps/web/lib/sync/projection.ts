@@ -16,6 +16,11 @@ import { readWorkspaceProjection, workspacePayload } from "./workspace";
 export const CONFIG_KEY = SYNC_LOCAL_CONFIG_KEY;
 const REGISTRY = "discovery:v1:registry";
 const SECRET = "discovery:v1:secret:";
+const MAX_CONNECTORS = 8;
+
+export function isShareablePublicConnector(item: Record<string, unknown>): boolean {
+  return item.networkClass === "public" && /^https:\/\//i.test(String(item.baseUrl ?? "")) && /^https:\/\//i.test(String(item.origin ?? ""));
+}
 const prefs = new Set<string>(SYNC_PREFERENCE_KEYS);
 const mediaTypes = new Set(["movie", "tv", "anime"]);
 const subtitleExtensions = new Set(["srt", "ass", "ssa", "vtt", "sup"]);
@@ -210,10 +215,11 @@ export class Projection {
     for (const item of registry.items) {
       const id = text(item.id);
       if (!validConnectorId(id)) continue;
-      add("connector", connectorLogicalKey(id), omit(item, "lastHealth"));
+      const shareable = isShareablePublicConnector(item);
+      if (shareable) add("connector", connectorLogicalKey(id), omit(item, "lastHealth"));
       const raw = this.settings.get(SECRET + id);
       const secret = objectValue(raw);
-      if (item.hasToken && secret.v === 1 && secret.origin === item.origin && typeof secret.token === "string" && secret.token) {
+      if (shareable && item.hasToken && secret.v === 1 && secret.origin === item.origin && typeof secret.token === "string" && secret.token) {
         add("connector_secret", connectorSecretLogicalKey(id), { v: 1, origin: secret.origin, token: secret.token });
       }
     }
@@ -399,6 +405,12 @@ export class Projection {
         if (!validConnectorId(key) || (raw && payload.id !== key)) throw new Error("Invalid synced connector ID");
         const registry = this.registry();
         const prior = registry.items.find(item => item.id === key);
+        if (prior && !isShareablePublicConnector(prior)) break;
+        if (raw && !isShareablePublicConnector(payload)) {
+          if (!prior) this.settings.delete(SECRET + key);
+          break;
+        }
+        if (raw && !prior && registry.items.length >= MAX_CONNECTORS) break;
         registry.items = registry.items.filter(item => item.id !== key);
         if (raw) {
           registry.items.push({ ...payload, ...(prior?.lastHealth && prior.origin === payload.origin ? { lastHealth: prior.lastHealth } : {}) });
@@ -409,10 +421,11 @@ export class Projection {
       }
       case "connector_secret": {
         if (!validConnectorId(key)) throw new Error("Invalid synced connector secret ID");
+        const prior = this.registry().items.find(item => item.id === key);
+        if (prior && !isShareablePublicConnector(prior)) break;
         if (!raw) this.settings.delete(SECRET + key);
         else {
-          const item = this.registry().items.find(it => it.id === key);
-          if (item?.hasToken && item.origin === payload.origin && typeof payload.token === "string" && payload.v === 1) {
+          if (prior?.hasToken && prior.origin === payload.origin && typeof payload.token === "string" && payload.v === 1) {
             this.settings.set(SECRET + key, JSON.stringify({ v: 1, origin: payload.origin, token: payload.token }));
           }
         }

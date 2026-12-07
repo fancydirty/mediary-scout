@@ -6,17 +6,23 @@ import {
   validateEndpointUrlStatic, type WorkflowRepository,
 } from "@media-track/workflow";
 import {
-  base64UrlToBytes, bytesToBase64Url, deriveVaultKeys, formatMasterSyncKey, formatSyncPairingUri, generateMasterSyncKey,
-  MediarySyncHttpClient, parseMasterSyncKeyOrUri, releaseLease, runSyncCycle, SyncHttpError, SyncVaultResetError,
-  tryAcquireOrRenewLease, type LeaseGrant,
+  advanceHlcLocal, base64UrlToBytes, bytesToBase64Url, canonicalJsonStringify, deriveDeviceSlot, deriveVaultKeys, deviceLogicalKey,
+  formatMasterSyncKey, formatSyncPairingUri, generateMasterSyncKey, isTicketClaimLive, mergeSyncEnvelope,
+  MediarySyncHttpClient, parseMasterSyncKeyOrUri, releaseLease, runSyncCycle, SyncDeviceEvictedError, SyncDeviceLimitError,
+  SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError, tryAcquireOrRenewLease, type DevicePayload, type LeaseGrant, type SyncEnvelope,
 } from "@media-track/workflow/sync";
 import { isDemoMode } from "../demo-mode";
 import type {
-  SyncActionResult, SyncDeviceRole, SyncDriveCredentialMode, SyncLastCycleSummary, SyncPairingReveal, SyncStatusSnapshot,
+  SyncActionResult, SyncDeviceRole, SyncDriveCredentialMode, SyncEvictionNotice, SyncLastCycleSummary, SyncPairingReveal, SyncStatusSnapshot,
 } from "../sync-types";
 import { DRIVE_MODES_KEY, credentialEpoch, credentialMode, drivePolicy, hasUsableCredential, isPortableDriveKey, objectValue, portableDriveKey, type DriveModes } from "./drive-policy";
 import { CONFIG_KEY } from "./projection";
-import { RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
+import { commitRuntimeRecord, RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
+import { baseProfile, buildRoster, deviceProfile, estimatedServerTime, localDeviceProfile, platformKind, type PresenceCache } from "./roster";
+import {
+  cancelOrder, localTicket, QUARANTINED_ACQUISITION_MESSAGE, reconcileOrderTickets, requeueHeldOrders, routeOrder, ticketKeyFor, viewOrders,
+  type AcquisitionOrder, type AcquisitionRefusal, type HeldTicket, type LocalAcquisitionResult, type OrderRuntime, type RemoteAcquisitionReceipt,
+} from "./acquisition-router";
 
 export const DEFAULT_MEDIARY_SYNC_URL = "https://sync.mediaryscout.app";
 export const PATROL_LEASE_TTL_MS = 120_000;
@@ -41,17 +47,22 @@ interface LocalConfig {
   leaseGrant: LeaseGrant | null;
   leaseValidUntilLocalMs: number | null;
   observedLease: { holderDeviceId: string | null; expiresAtMs: number | null } | null;
+  joinedAt: number;
+  presence: PresenceCache | null;
+  evictionNotice: SyncEvictionNotice | null;
+  heldTickets: Record<string, HeldTicket>;
 }
 interface AccountContext { accountId: string; repo: WorkflowRepository }
 type Failure = { ok: false; code: string; message: string };
 const failure = (code: string, message: string): Failure => ({ ok: false, code, message });
-const notEnabled = () => failure("not_enabled", "Mediary Sync 尚未启用。");
+const notEnabled = () => failure("not_enabled", "尚未加入同步组。");
+const alreadyEnabled = () => failure("already_enabled", "这台设备已经在同步组中。");
 // The shared contract defaults to Record<string, never> as an empty extension.
 const success = async (ctx: AccountContext) => ({ ok: true, status: await snapshot(ctx) }) as SyncActionResult;
 const mutexes = new Map<string, Promise<unknown>>();
 const lastTick = new Map<string, number>();
 const leaseChecks = new Map<string, { at: number; vaultId: string; configGeneration: number; allowed: boolean }>();
-const VAULT_RESET_MESSAGE = "云端同步信箱已被清空或重建，请轮换密钥或断开后重新开启同步。";
+const VAULT_RESET_MESSAGE = "这个同步组已在其他设备上被清空或更换了密钥，请用新邀请码重新加入。";
 let tickInFlight: Promise<void> | undefined;
 let tickCheckedAt = -Infinity;
 
@@ -74,7 +85,8 @@ async function context(accountId?: string): Promise<AccountContext> {
 async function readConfig({ repo, accountId }: AccountContext) {
   const raw = await repo.getAccountSetting(accountId, CONFIG_KEY);
   const config: LocalConfig | null = raw ? {
-    configGeneration: 0, incarnation: null, leaseValidUntilLocalMs: null, ...JSON.parse(raw),
+    configGeneration: 0, incarnation: null, leaseValidUntilLocalMs: null,
+    joinedAt: 0, presence: null, evictionNotice: null, heldTickets: {}, ...JSON.parse(raw),
   } : null;
   return { raw, config };
 }
@@ -140,8 +152,8 @@ const transport: typeof fetch = async (input, init) => {
 // from the successful CAS. Capture that clock here, without another network RTT.
 class PatrolClient extends MediarySyncHttpClient {
   leaseClock: { serverTime: number; requestStartedAt: number } | undefined;
-  constructor(private readonly config: LocalConfig, keys: Awaited<ReturnType<typeof deriveVaultKeys>>) {
-    super(config.serverUrl, keys, transport);
+  constructor(private readonly config: LocalConfig, keys: Awaited<ReturnType<typeof deriveVaultKeys>>, deviceSlot: string) {
+    super(config.serverUrl, keys, transport, { deviceSlot });
   }
   override async status() {
     const status = await super.status();
@@ -161,7 +173,169 @@ class PatrolClient extends MediarySyncHttpClient {
 async function connection(config: LocalConfig) {
   const keys = await deriveVaultKeys(base64UrlToBytes(config.masterKeyBase64Url));
   if (keys.vaultId !== config.vaultId) throw new Error("Invalid local Mediary Sync config");
-  return { client: new MediarySyncHttpClient(config.serverUrl, keys, transport), keys, deviceId: config.deviceId, purpose: LEASE_PURPOSE };
+  const slot = await deriveDeviceSlot(keys.kId, config.deviceId);
+  return { client: new MediarySyncHttpClient(config.serverUrl, keys, transport, { deviceSlot: slot }), keys, slot,
+    deviceId: config.deviceId, purpose: LEASE_PURPOSE };
+}
+
+async function claimSlot(config: LocalConfig): Promise<LocalConfig> {
+  const conn = await connection(config);
+  try {
+    const reply = await conn.client.claimDevice(conn.slot, config.incarnation);
+    const { serverTime } = reply;
+    // The slot claim is atomic; the optional roster probe is just for display.
+    const devices = await conn.client.listDevices().then(result => result.devices).catch(() => [reply.device]);
+    return { ...config, joinedAt: reply.device.createdAt, incarnation: reply.incarnation,
+      presence: { supported: true, serverTime, fetchedAtMs: Date.now(), devices } };
+  } catch (error) {
+    if (error instanceof SyncHttpError && error.status === 404) return config; // Legacy endpoint, without a roster.
+    if (error instanceof SyncHttpError && error.status === 409) throw new SyncVaultResetError(VAULT_RESET_MESSAGE);
+    throw error;
+  }
+}
+
+const syncRows = async (ctx: AccountContext) => await ctx.repo.listSyncStateRecords?.(ctx.accountId) ?? [];
+const isEvicted = (error: unknown) => error instanceof SyncDeviceEvictedError || (error instanceof SyncHttpError && error.code === "device_evicted");
+const patrolHolder = (config: LocalConfig) => patrolLeaseDeadline(config) > 0 ? config.deviceId
+  : (config.observedLease?.expiresAtMs ?? 0) > estimatedServerTime(config.presence) ? config.observedLease?.holderDeviceId ?? null : null;
+
+function sameGroup(current: LocalConfig | null, config: LocalConfig): current is LocalConfig {
+  return !!current?.enabled && current.vaultId === config.vaultId && current.configGeneration === config.configGeneration &&
+    current.deviceId === config.deviceId && current.role === config.role;
+}
+
+async function writeDevice(ctx: AccountContext, config: LocalConfig, profile: DevicePayload, wall: number) {
+  const { raw, config: live } = await readConfig(ctx);
+  if (!raw || !sameGroup(live, config)) throw new SyncLocalRaceError();
+  const key = deviceLogicalKey(profile.deviceId);
+  const prior = (await syncRows(ctx)).find(row => row.coll === "device" && row.logicalKey === key);
+  const before = deviceProfile(prior);
+  if (before?.evictedAt != null || canonicalJsonStringify(before) === canonicalJsonStringify(profile)) return;
+  const prev = prior ? JSON.parse(prior.envelopeJson) as SyncEnvelope<DevicePayload> : null;
+  const clock = live.hlc && live.hlc > (prev?.hlc ?? "") ? live.hlc : prev?.hlc;
+  const hlc = advanceHlcLocal(clock, wall, config.deviceId);
+  const authored: SyncEnvelope<DevicePayload> = { logicalKey: key, deviceId: config.deviceId, hlc, deleted: false, payload: profile };
+  await commitRuntimeRecord({ ...ctx, expectedConfig: raw, coll: "device", prior, remoteRev: prior?.remoteRev ?? 0,
+    envelope: prev ? mergeSyncEnvelope("device", prev, authored) : authored, acknowledged: false });
+}
+
+async function syncReplica(ctx: AccountContext, config: LocalConfig, conn: Awaited<ReturnType<typeof connection>>) {
+  await writeDevice(ctx, config, await localDeviceProfile(ctx.repo, ctx.accountId, config), Date.now());
+  const adapter = new RepositorySyncAdapter(ctx.repo, ctx.accountId, config.deviceId,
+    { configGeneration: config.configGeneration, vaultId: config.vaultId });
+  const result = await runSyncCycle({ ...conn, adapter });
+  const at = new Date().toISOString();
+  return updateLiveConfig(ctx, config, latest => ({ ...latest, lastSyncAt: at,
+    presence: result.presence ? { supported: result.presence.supported, serverTime: result.presence.serverTime,
+      fetchedAtMs: Date.now(), devices: [...result.presence.devices] } : latest.presence,
+    lastSyncResult: { ok: true, pulled: result.pulled, pushed: result.pushed, skippedOversized: result.skippedOversized,
+      remainingConflicts: result.remainingConflicts, at } }));
+}
+
+function disabledConfig(config: LocalConfig, notice: SyncEvictionNotice | null): LocalConfig {
+  return { ...config, enabled: false, masterKeyBase64Url: "", vaultId: "", deviceId: "", configGeneration: config.configGeneration + 1,
+    incarnation: null, cursor: 0, hlc: null, lastSyncAt: null, lastSyncResult: null, leaseGrant: null,
+    leaseValidUntilLocalMs: null, observedLease: null, presence: null, evictionNotice: notice, heldTickets: {} };
+}
+
+async function quarantine(ctx: AccountContext, config: LocalConfig, at: string) {
+  const { raw, config: latest } = await readConfig(ctx);
+  if (!sameGroup(latest, config)) throw new SyncLocalRaceError();
+  const profiles = (await syncRows(ctx)).map(deviceProfile);
+  const evictedBy = profiles.find(p => p?.deviceId === config.deviceId)?.evictedBy;
+  const byLabel = evictedBy ? profiles.find(p => p?.deviceId === evictedBy)?.label ?? null : null;
+  await release(latest);
+  await activate(ctx, disabledConfig(latest, { kind: "evicted", byLabel, at, quarantined: true }), raw);
+}
+
+async function orderRuntime(ctx: AccountContext, config: LocalConfig, conn: Awaited<ReturnType<typeof connection>>, capabilities = true): Promise<OrderRuntime> {
+  const roster = capabilities ? (await buildRoster({ keys: conn.keys, rows: await syncRows(ctx),
+    self: await localDeviceProfile(ctx.repo, ctx.accountId, config), presence: config.presence, patrolHolder: patrolHolder(config), selfOnline: true })).roster : [];
+  if (roster.find(device => device.deviceId === config.deviceId)?.evictedAt != null) throw new SyncDeviceEvictedError();
+  return {
+    ...ctx, deviceId: config.deviceId, deviceLabel: config.deviceLabel, roster, connection: conn,
+    status: async () => {
+      const status = await conn.client.status();
+      if (config.incarnation && (!status.exists || status.incarnation !== config.incarnation)) throw new SyncVaultResetError(VAULT_RESET_MESSAGE);
+      return status;
+    },
+    held: async () => {
+      const live = await configOf(ctx);
+      if (!sameGroup(live, config)) throw new SyncLocalRaceError();
+      return live.heldTickets;
+    },
+    saveHeld: async (key, held) => {
+      await updateLiveConfig(ctx, config, live => {
+        if (live.heldTickets[key]?.claimNonce !== held.claimNonce) throw new SyncLocalRaceError();
+        return { ...live, heldTickets: { ...live.heldTickets, [key]: held } };
+      });
+    },
+    forgetHeld: async (key, nonce) => {
+      await updateLiveConfig(ctx, config, live => {
+        if (live.heldTickets[key]?.claimNonce !== nonce) return live;
+        const heldTickets = { ...live.heldTickets };
+        delete heldTickets[key];
+        return { ...live, heldTickets };
+      });
+    },
+    remember: async (key, envelope, remoteRev, held) => {
+      const { raw, config: live } = await readConfig(ctx);
+      if (!raw || !sameGroup(live, config)) throw new SyncLocalRaceError();
+      const prior = (await syncRows(ctx)).find(row => row.coll === "lease" && row.logicalKey === key);
+      if (prior && prior.remoteRev >= remoteRev) {
+        if (held) throw new SyncLocalRaceError();
+        return;
+      }
+      await commitRuntimeRecord({ ...ctx, coll: "lease", envelope, remoteRev, prior, expectedConfig: raw, acknowledged: true,
+        ...(held ? { nextConfig: JSON.stringify({ ...live, heldTickets: { ...live.heldTickets, [key]: held } }) } : {}) });
+    },
+    execute: async ticket => {
+      const runtime = await import("../workflow-runtime");
+      return runtime.executeMediarySyncAcquisition(ctx.repo, ctx.accountId, ticket);
+    },
+  };
+}
+
+/** One admission path for all ways a person or background worker can ask for a title. */
+export async function routeMediarySyncAcquisition<T extends LocalAcquisitionResult>(input: {
+  accountId: string; repo?: WorkflowRepository; storageId?: string | null; prepare: () => AcquisitionOrder | null | Promise<AcquisitionOrder | null>;
+  runLocal: () => Promise<T>;
+}): Promise<T | RemoteAcquisitionReceipt | AcquisitionRefusal> {
+  const ctx = input.repo ? { accountId: input.accountId, repo: input.repo } : await context(input.accountId);
+  return serial(ctx.accountId, async () => {
+    let config = await configOf(ctx);
+    if (!config?.enabled) return config?.evictionNotice?.quarantined
+      ? { status: "unsupported", message: QUARANTINED_ACQUISITION_MESSAGE } : input.runLocal();
+    try {
+      const order = await input.prepare();
+      if (!order) return { status: "unsupported", message: "无法识别要处理的影片。" };
+      const runtime = await import("../workflow-runtime");
+      const workspace = await runtime.resolveQueueStorage(ctx.accountId, input.storageId, ctx.repo);
+      const drive = (await ctx.repo.listConnectedStorages(ctx.accountId)).find(d => d.id === workspace.id);
+      const driveKey = drive && portableDriveKey(drive.provider, drive.providerUid);
+      if (!driveKey) return { status: "unsupported", code: "drive_not_on_primary", message: "找不到这项任务对应的网盘，请在同步组中连接网盘后重试。" };
+      const conn = await connection(config);
+      // Publish user_messages before offering a replacement to a remote worker.
+      if (order.op === "replace" && !order.automatic) config = await syncReplica(ctx, config, conn);
+      return await routeOrder(await orderRuntime(ctx, config, conn), driveKey, order, input.runLocal);
+    } catch (error) {
+      const refused = await recordCycleFailure(ctx, config, error);
+      return { status: "unsupported", message: isEvicted(error) ? QUARANTINED_ACQUISITION_MESSAGE : refused.message };
+    }
+  });
+}
+
+export async function isMediarySyncAcquisitionHeldByPeer(accountId: string, storageId: string | null, target: AcquisitionOrder["target"]): Promise<boolean> {
+  const ctx = await context(accountId);
+  const config = await configOf(ctx);
+  if (!config?.enabled) return config?.evictionNotice?.quarantined === true;
+  if (config.role !== "primary" || platformKind() === "mobile") return true;
+  const drive = (await ctx.repo.listConnectedStorages(accountId)).find(d => d.id === storageId);
+  const driveKey = drive && portableDriveKey(drive.provider, drive.providerUid);
+  if (!driveKey || target.tmdbId < 1) return false;
+  const key = ticketKeyFor(driveKey, target);
+  const ticket = localTicket((await syncRows(ctx)).find(row => row.coll === "lease" && row.logicalKey === key));
+  return !!ticket && ticket.holderDeviceId !== config.deviceId && isTicketClaimLive(ticket, estimatedServerTime(config.presence));
 }
 
 function normalizeServer(input: string) {
@@ -182,7 +356,8 @@ async function newConfig(input: {
     serverUrl, customServerUrl: serverUrl !== normalizeServer(defaultUrl()), deviceId: previous?.deviceId || randomUUID(),
     deviceLabel: deviceLabel?.trim().slice(0, 80) || previous?.deviceLabel || hostname().slice(0, 80), role,
     configGeneration: (previous?.configGeneration ?? 0) + 1, incarnation: null,
-    cursor: 0, hlc: null, lastSyncAt: null, lastSyncResult: null, leaseGrant: null, leaseValidUntilLocalMs: null, observedLease: null };
+    cursor: 0, hlc: null, lastSyncAt: null, lastSyncResult: null, leaseGrant: null, leaseValidUntilLocalMs: null, observedLease: null,
+    joinedAt: Date.now(), presence: null, evictionNotice: null, heldTickets: {} };
 }
 
 async function pairing(config: LocalConfig): Promise<SyncPairingReveal> {
@@ -193,16 +368,36 @@ async function pairing(config: LocalConfig): Promise<SyncPairingReveal> {
 }
 
 async function snapshot(ctx: AccountContext, probeRemote = false): Promise<SyncStatusSnapshot> {
-  const [config, modes, drives] = await Promise.all([configOf(ctx), modesOf(ctx), ctx.repo.listConnectedStorages(ctx.accountId)]);
+  const [saved, modes, drives] = await Promise.all([configOf(ctx), modesOf(ctx), ctx.repo.listConnectedStorages(ctx.accountId)]);
+  let config = saved;
   const enabled = !!config?.enabled;
   const grant = config?.leaseGrant;
-  const holder = grant ? { holderDeviceId: grant.payload.holderDeviceId, expiresAtMs: config.leaseValidUntilLocalMs } : config?.observedLease;
+  const holder = grant ? { holderDeviceId: grant.payload.holderDeviceId, expiresAtMs: config?.leaseValidUntilLocalMs ?? null } : config?.observedLease;
   let remoteQuota: SyncStatusSnapshot["remoteQuota"] = null;
-  if (enabled && probeRemote && config) try {
-    const { client } = await connection(config);
-    const remote = await client.status();
-    remoteQuota = { exists: remote.exists, recordCount: remote.recordCount, blobBytes: remote.blobBytes, ...remote.quota };
-  } catch { /* A quota probe never hides local status. */ }
+  let group: SyncStatusSnapshot["group"];
+  let orders: SyncStatusSnapshot["orders"];
+  if (config?.enabled) {
+    const conn = await connection(config);
+    if (probeRemote) {
+      try {
+        const remote = await conn.client.status();
+        remoteQuota = { exists: remote.exists, recordCount: remote.recordCount, blobBytes: remote.blobBytes, ...remote.quota };
+      } catch { /* A quota probe never hides local status. */ }
+      if (config.presence?.supported !== false) try {
+        const { serverTime, devices } = await conn.client.listDevices();
+        const presence = { supported: true, serverTime, devices, fetchedAtMs: Date.now() };
+        try { config = await updateLiveConfig(ctx, config, latest => ({ ...latest, presence })); }
+        catch { /* A concurrent cycle may have written a fresher observation. */ }
+      } catch { /* Keep cached presence when the remote is offline. */ }
+    }
+    const rows = await syncRows(ctx);
+    const self = deviceProfile(rows.find(row => row.coll === "device" && row.logicalKey === config?.deviceId)) ?? baseProfile(config);
+    const view = await buildRoster({ keys: conn.keys, rows, self: { ...self, label: config.deviceLabel, role: config.role, platformKind: platformKind(),
+      acquireTargets: config.role === "primary" && platformKind() !== "mobile" ? self.acquireTargets : [] },
+      presence: config.presence, patrolHolder: patrolHolder(config) });
+    group = view.group;
+    orders = viewOrders(rows, view.roster, estimatedServerTime(config.presence));
+  }
   const keyParts = enabled && config ? formatMasterSyncKey(base64UrlToBytes(config.masterKeyBase64Url)).split("-") : null;
   return { enabled, serverUrl: config?.serverUrl || defaultUrl(), defaultServerUrl: defaultUrl(), isCustomServerUrl: config?.customServerUrl ?? false,
     deviceId: config?.deviceId ?? "", deviceLabel: config?.deviceLabel ?? "", role: config?.role ?? "primary", vaultId: enabled ? config?.vaultId ?? null : null,
@@ -211,56 +406,59 @@ async function snapshot(ctx: AccountContext, probeRemote = false): Promise<SyncS
     patrolLease: { holderDeviceId: holder?.holderDeviceId ?? null, holderIsSelf: !!holder?.holderDeviceId && holder.holderDeviceId === config?.deviceId,
       expiresAtMs: holder?.expiresAtMs ?? null, active: !!holder?.holderDeviceId && (config && holder.holderDeviceId === config.deviceId
         ? patrolLeaseDeadline(config) > 0 : (holder.expiresAtMs ?? 0) > Date.now()) },
-    drives: drives.map(drive => drivePolicy(drive, modes)) };
+    drives: drives.map(drive => drivePolicy(drive, modes)), ...(group ? { group } : {}), ...(orders ? { orders } : {}),
+    notice: config?.evictionNotice ?? null };
 }
 
 export async function getSyncStatusSnapshot(accountId?: string, options?: { probeRemote?: boolean }): Promise<SyncStatusSnapshot> {
-  return snapshot(await context(accountId), options?.probeRemote);
+  const ctx = await context(accountId);
+  return options?.probeRemote ? serial(ctx.accountId, () => snapshot(ctx, true)) : snapshot(ctx);
 }
 
 function reportError(error: unknown): Failure {
-  if (error instanceof SyncVaultResetError) return failure("vault_reset", VAULT_RESET_MESSAGE);
+  const code = error instanceof SyncHttpError ? error.code : null;
+  if (error instanceof SyncDeviceLimitError || code === "device_limit_reached") return failure("device_limit_reached", "同步组已满 5 台设备，请先在其他设备上移除一台后再加入。");
+  if (isEvicted(error)) return failure("device_evicted", "这台设备已被移出同步组。");
+  if (error instanceof SyncPaymentRequiredError || code === "payment_required" || (error instanceof SyncHttpError && error.status === 402)) {
+    return failure("payment_required", "这个同步组需要开通订阅后才能继续使用或添加设备。");
+  }
+  if (error instanceof SyncVaultResetError || code === "vault_reset") return failure("vault_reset", VAULT_RESET_MESSAGE);
   if (error instanceof SyncEndpointError) return failure("invalid_endpoint", "自定义同步服务必须使用公网 HTTPS 地址，除非部署方已明确允许。");
-  if (error instanceof SyncNetworkError) return failure("remote_unreachable", "暂时无法连接 Mediary Sync 服务器。");
-  if (error instanceof SyncHttpError) return failure("remote_http_error", `Mediary Sync 服务器返回 HTTP ${error.status}。`);
+  if (error instanceof SyncNetworkError) return failure("remote_unreachable", "暂时无法连接同步组服务器。");
+  if (error instanceof SyncHttpError && error.status === 401) return failure("unauthorized", "同步组未授权，请确认邀请码是否有效。");
+  if (error instanceof SyncHttpError) return failure("remote_http_error", `同步组服务器返回 HTTP ${error.status}。`);
   if (error instanceof SyncLocalRaceError) return failure("local_changed", "同步过程中本机数据发生变化，请重试。");
-  return failure("sync_failed", "Mediary Sync 操作失败，请检查配置后重试。");
+  return failure("sync_failed", "同步组操作失败，请检查配置后重试。");
 }
 
 async function action<T>(accountId: string | undefined, run: (ctx: AccountContext) => Promise<T>): Promise<T | Failure> {
-  if (isDemoMode()) return failure("demo_mode", "演示模式不支持修改 Mediary Sync。");
+  if (isDemoMode()) return failure("demo_mode", "演示模式不支持修改同步组。");
   try {
     const ctx = await context(accountId);
     return await serial(ctx.accountId, () => run(ctx));
   } catch (error) { return reportError(error); }
 }
 
-async function activate(ctx: AccountContext, config: LocalConfig, expectedConfig: string | null, driveModes?: DriveModes, applySetupDefaults = false) {
+async function activate(ctx: AccountContext, config: LocalConfig, expectedConfig: string | null, driveModes?: DriveModes) {
   if (!ctx.repo.clearSyncState || !ctx.repo.commitSyncProjection || !ctx.repo.compareAndSetAccountSettingsBatch) {
     throw new Error("Mediary Sync requires a durable repository");
   }
   const settings = [];
-  if (driveModes || applySetupDefaults) {
+  if (driveModes) {
     const modes = await modesOf(ctx);
-    let dirtyModes = Boolean(driveModes);
-    for (const [key, mode] of Object.entries(driveModes ?? {})) {
+    for (const [key, mode] of Object.entries(driveModes)) {
       if (isPortableDriveKey(key) && (mode === "synced" || mode === "local_override")) modes[key] = mode;
     }
     for (const drive of await ctx.repo.listConnectedStorages(ctx.accountId)) {
       const key = portableDriveKey(drive.provider, drive.providerUid);
       if (!key) continue;
-      const mode = driveModes && Object.hasOwn(driveModes, drive.id) ? driveModes[drive.id]
-        : driveModes && Object.hasOwn(driveModes, key) ? driveModes[key] : undefined;
+      const mode = Object.hasOwn(driveModes, drive.id) ? driveModes[drive.id] : Object.hasOwn(driveModes, key) ? driveModes[key] : undefined;
       if (mode === "synced" || mode === "local_override") {
         delete modes[drive.id];
         modes[key] = mode;
-        dirtyModes = true;
-      } else if (applySetupDefaults && drive.provider === "pan123" && !Object.hasOwn(modes, drive.id) && !Object.hasOwn(modes, key)) {
-        modes[key] = "local_override";
-        dirtyModes = true;
       }
     }
-    if (dirtyModes) settings.push({ key: DRIVE_MODES_KEY, value: JSON.stringify(modes) });
+    settings.push({ key: DRIVE_MODES_KEY, value: JSON.stringify(modes) });
   }
   // Config, cursor reset and credential consent become visible together.
   if (!await ctx.repo.clearSyncState(ctx.accountId, JSON.stringify(config), { expectedConfig, settings })) throw new SyncLocalRaceError();
@@ -273,12 +471,13 @@ export async function enableMediarySync(input?: {
 }): Promise<SyncActionResult<{ reveal: SyncPairingReveal }>> {
   return action(input?.accountId, async ctx => {
     const { raw, config: previous } = await readConfig(ctx);
-    if (previous?.enabled) return failure("already_enabled", "Mediary Sync 已启用，可查看现有配对密钥。");
+    if (previous?.enabled) return alreadyEnabled();
     const config = await newConfig({ master: generateMasterSyncKey(), serverUrl: input?.serverUrl?.trim() || defaultUrl(),
       deviceLabel: input?.deviceLabel, role: input?.role ?? "primary", previous });
     await validateServer(config.serverUrl);
     const reveal = await pairing(config);
-    await activate(ctx, config, raw, input?.driveModes, true);
+    const joined = await claimSlot(config);
+    await activate(ctx, joined, raw, input?.driveModes);
     return { ok: true as const, status: await snapshot(ctx), reveal };
   });
 }
@@ -288,16 +487,17 @@ export async function pairMediarySync(input: {
 }): Promise<SyncActionResult> {
   return action(input.accountId, async ctx => {
     const { raw, config: previous } = await readConfig(ctx);
-    if (previous?.enabled) return failure("already_enabled", "请先取消现有 Mediary Sync 配对。");
+    if (previous?.enabled) return alreadyEnabled();
     let key: ReturnType<typeof parseMasterSyncKeyOrUri>;
     try { key = parseMasterSyncKeyOrUri(input.keyOrUri); }
-    catch { return failure("invalid_key", "无法识别此配对密钥或链接。"); }
+    catch { return failure("invalid_key", "无法识别这个邀请码或邀请链接，请重新复制或扫码。"); }
     const config = await newConfig({ master: key.masterBytes, serverUrl: input.serverUrl?.trim() || key.serverUrl || defaultUrl(),
       deviceLabel: input.deviceLabel, role: input.role ?? "follower", previous });
     const { client } = await connection(config);
     const remote = await client.status();
-    if (!remote.exists) return failure("vault_not_found", "未找到该密钥对应的云端同步库，请确认首台设备已开启同步并完成首次推送。");
-    await activate(ctx, { ...config, incarnation: remote.incarnation ?? null }, raw, input.driveModes, true);
+    if (!remote.exists) return failure("vault_not_found", "未找到该邀请码对应的同步组，请确认创建它的设备已完成首次同步。");
+    const joined = await claimSlot({ ...config, incarnation: remote.incarnation ?? null });
+    await activate(ctx, joined, raw, input.driveModes);
     return success(ctx);
   });
 }
@@ -323,9 +523,11 @@ function patrolLeaseDeadline(config: LocalConfig): number {
 }
 
 async function renew(ctx: AccountContext, config: LocalConfig, conn: Awaited<ReturnType<typeof connection>>): Promise<number> {
-  if (config.role !== "primary") return 0;
+  const existingDeadline = patrolLeaseDeadline(config);
+  if (existingDeadline - Date.now() > PATROL_LEASE_TTL_MS / 2) return existingDeadline;
+  if (config.role !== "primary" || platformKind() === "mobile") return 0;
   try {
-    const client = new PatrolClient(config, conn.keys);
+    const client = new PatrolClient(config, conn.keys, conn.slot);
     const grant = await tryAcquireOrRenewLease({ ...conn, client, ttlMs: PATROL_LEASE_TTL_MS });
     const clock = client.leaseClock;
     // Use the start of the CAS request (rather than the receipt time) as a
@@ -353,6 +555,10 @@ async function renew(ctx: AccountContext, config: LocalConfig, conn: Awaited<Ret
 async function recordCycleFailure(ctx: AccountContext, config: LocalConfig, error: unknown) {
   const result = reportError(error);
   const at = new Date().toISOString();
+  if (isEvicted(error)) {
+    try { await quarantine(ctx, config, at); } catch (race) { return reportError(race); }
+    return result;
+  }
   try {
     await updateLiveConfig(ctx, config, latest => ({ ...latest, lastSyncAt: at,
       ...(error instanceof SyncVaultResetError ? { leaseGrant: null, leaseValidUntilLocalMs: null, observedLease: null } : {}),
@@ -368,14 +574,10 @@ async function cycle(ctx: AccountContext): Promise<SyncActionResult> {
   lastTick.set(ctx.accountId, Date.now());
   try {
     const conn = await connection(config);
-    if (config.role === "primary") await renew(ctx, config, conn);
-    const adapter = new RepositorySyncAdapter(ctx.repo, ctx.accountId, config.deviceId,
-      { configGeneration: config.configGeneration, vaultId: config.vaultId });
-    const result = await runSyncCycle({ ...conn, adapter });
-    const at = new Date().toISOString();
-    await updateLiveConfig(ctx, config, latest => ({ ...latest, lastSyncAt: at,
-      lastSyncResult: { ok: true, pulled: result.pulled, pushed: result.pushed, skippedOversized: result.skippedOversized,
-        remainingConflicts: result.remainingConflicts, at } }));
+    const active = await syncReplica(ctx, config, conn);
+    if (active.role === "primary") await renew(ctx, active, conn);
+    const latest = (await configOf(ctx))!;
+    if (await reconcileOrderTickets(await orderRuntime(ctx, latest, conn))) await syncReplica(ctx, latest, conn);
     return success(ctx);
   } catch (error) {
     return recordCycleFailure(ctx, config, error);
@@ -412,8 +614,8 @@ export async function canCurrentDeviceRunScheduledPatrol(accountId = DEFAULT_ACC
   const ctx = await context(accountId);
   return serial(accountId, async () => {
     const config = await configOf(ctx);
-    if (!config?.enabled) return { allowed: true };
-    if (config.role === "primary") {
+    if (!config?.enabled) return config?.evictionNotice?.quarantined ? { allowed: false, reason: "not_primary" } : { allowed: true };
+    if (config.role === "primary" && platformKind() !== "mobile") {
       const recent = leaseChecks.get(accountId);
       const cachedDeadline = patrolLeaseDeadline(config);
       // Avoid hammering the lease endpoint on idle polls, but never cache
@@ -426,7 +628,7 @@ export async function canCurrentDeviceRunScheduledPatrol(accountId = DEFAULT_ACC
         const leaseDeadlineMs = await renew(ctx, config, await connection(config));
         if (leaseDeadlineMs > Date.now()) return { allowed: true, leaseDeadlineMs };
       } catch (error) {
-        if (error instanceof SyncVaultResetError) await recordCycleFailure(ctx, config, error);
+        if (error instanceof SyncVaultResetError || isEvicted(error)) await recordCycleFailure(ctx, config, error);
         // Auth/protocol errors fail closed; only renew handles offline fallback.
       }
     }
@@ -436,7 +638,32 @@ export async function canCurrentDeviceRunScheduledPatrol(accountId = DEFAULT_ACC
 
 export async function isMediarySyncFollower(accountId = DEFAULT_ACCOUNT_ID): Promise<boolean> {
   const config = await configOf(await context(accountId));
-  return !!config?.enabled && config.role === "follower";
+  return !!config?.enabled && (config.role === "follower" || platformKind() === "mobile");
+}
+
+export async function isMediarySyncQuarantined(accountId?: string): Promise<boolean> {
+  const config = await configOf(await context(accountId));
+  return !config?.enabled && config?.evictionNotice?.quarantined === true;
+}
+
+export async function isMediarySyncEnabled(accountId: string): Promise<boolean> {
+  return !!(await configOf(await context(accountId)))?.enabled;
+}
+
+/** Local-only check immediately before beginning a reserved run. Existing
+ * standalone runs have no binding; routed runs must still have their claim. */
+export async function canStartMediarySyncWorkflowRun(accountId: string, workflowRunId: string): Promise<boolean> {
+  const ctx = await context(accountId);
+  const config = await configOf(ctx);
+  if (!config?.enabled) return !config?.evictionNotice?.quarantined;
+  if (config.role !== "primary" || platformKind() === "mobile") return false;
+  const binding = Object.entries(config.heldTickets).find(([, held]) => held.workflowRunId === workflowRunId);
+  if (!binding) return true;
+  const [logicalKey, held] = binding;
+  if (held.localDeadlineMs <= Date.now()) return false;
+  const row = await ctx.repo.getSyncStateRecord?.({ accountId, coll: "lease", logicalKey });
+  const ticket = localTicket(row ?? undefined);
+  return ticket?.state === "claimed" && ticket.holderDeviceId === config.deviceId && ticket.claimNonce === held.claimNonce;
 }
 
 export async function tryRefreshDriveCredentialFromSyncBeforeFreeze(storageId: string, failedEpoch?: number): Promise<boolean> {
@@ -474,8 +701,10 @@ export async function updateMediarySyncRole(input: {
       const { client } = await connection(updated);
       const remote = await client.status();
       await release(config);
-      await activate(ctx, { ...updated, configGeneration: config.configGeneration + 1, incarnation: remote.incarnation ?? null,
-        cursor: 0, hlc: null, leaseGrant: null, leaseValidUntilLocalMs: null, observedLease: null, lastSyncAt: null, lastSyncResult: null }, raw);
+      const joined = await claimSlot({ ...updated, configGeneration: config.configGeneration + 1, incarnation: remote.incarnation ?? null,
+        cursor: 0, hlc: null, leaseGrant: null, leaseValidUntilLocalMs: null, observedLease: null, lastSyncAt: null, lastSyncResult: null,
+        presence: null, heldTickets: {} });
+      await activate(ctx, joined, raw);
     } else {
       if (role !== config.role) leaseChecks.delete(ctx.accountId);
       if (role === "follower") {
@@ -513,11 +742,77 @@ export async function unlinkMediarySync(input?: { wipeRemoteVault?: boolean; acc
     if (input?.wipeRemoteVault) {
       const { client } = await connection(config);
       await client.destroyVault();
-    } else await release(config);
-    await activate(ctx, { ...config, configGeneration: config.configGeneration + 1, incarnation: null, enabled: false,
-      masterKeyBase64Url: "", vaultId: "", cursor: 0, hlc: null, lastSyncAt: null, lastSyncResult: null,
-      leaseGrant: null, leaseValidUntilLocalMs: null, observedLease: null }, raw);
+    } else {
+      await release(config);
+      const conn = await connection(config);
+      try { await requeueHeldOrders(await orderRuntime(ctx, config, conn, false)); } catch { /* Best effort. */ }
+      try { await conn.client.evictDevice(conn.slot); } catch { /* Best effort. */ }
+    }
+    const current = await readConfig(ctx); // Requeuing does not advance the cursor, but may update local state.
+    if (current.raw !== raw) throw new SyncLocalRaceError();
+    await activate(ctx, disabledConfig(config, null), raw);
     return success(ctx);
+  });
+}
+
+export async function dismissMediarySyncNotice(accountId?: string): Promise<SyncActionResult> {
+  return action(accountId, async ctx => {
+    const { config, raw } = await readConfig(ctx);
+    if (config?.evictionNotice) await compareAndSave(ctx, raw, { ...config, evictionNotice: null });
+    return success(ctx);
+  });
+}
+
+export async function evictMediarySyncDevice(input: { deviceId: string; accountId?: string }): Promise<SyncActionResult> {
+  return action(input.accountId, async ctx => {
+    const config = await configOf(ctx);
+    if (!config?.enabled) return notEnabled();
+    const target = input.deviceId.trim();
+    if (!target || target === config.deviceId) return failure("invalid_device", "请选择要移除的其他设备。");
+    const conn = await connection(config);
+    try {
+      // Check the caller slot too: the Worker accepts DELETE with the group
+      // token, even on installations that require a live slot for record CAS.
+      const presence = await conn.client.listDevices();
+      if (presence.devices.some(d => d.slot === conn.slot && d.evictedAt != null)) throw new SyncDeviceEvictedError();
+      const opaque = /^slot:([A-Za-z0-9_-]{43})$/.exec(target)?.[1];
+      const targetSlot = opaque ?? await deriveDeviceSlot(conn.keys.kId, target);
+      const slot = presence.devices.find(d => d.slot === targetSlot);
+      const prior = deviceProfile((await syncRows(ctx)).find(row => row.coll === "device" && row.logicalKey === target));
+      if (targetSlot === conn.slot || (!slot && !prior)) return failure("invalid_device", "未找到要移除的设备，请刷新设备列表。");
+      const { serverTime } = await conn.client.evictDevice(targetSlot);
+      // An unprofiled slot has no decryptable device ID yet. The worker's
+      // tombstone still prevents it from ever authoring a profile or rejoining.
+      if (!opaque) await writeDevice(ctx, config, { ...(prior ?? baseProfile({ deviceId: target,
+        deviceLabel: "同步组设备", role: "follower", joinedAt: slot?.createdAt ?? serverTime })),
+        evictedAt: slot?.evictedAt ?? serverTime, evictedBy: config.deviceId }, serverTime);
+      return cycle(ctx);
+    } catch (error) { return recordCycleFailure(ctx, config, error); }
+  });
+}
+
+export async function cancelMediarySyncOrder(input: { key: string; accountId?: string }): Promise<SyncActionResult> {
+  return action(input.accountId, async ctx => {
+    const config = await configOf(ctx);
+    if (!config?.enabled) return notEnabled();
+    if (!input.key.startsWith("acquire:")) return failure("invalid_order", "找不到该任务。");
+    try {
+      const runtime = await orderRuntime(ctx, config, await connection(config), false);
+      if (!await cancelOrder(runtime, input.key)) return failure("order_not_queued", "只有尚未开始处理的任务可以取消。");
+      return success(ctx);
+    } catch (error) { return recordCycleFailure(ctx, config, error); }
+  });
+}
+
+export async function reconcileMediarySyncOrdersNow(accountId?: string): Promise<SyncActionResult> {
+  return action(accountId, async ctx => {
+    const config = await configOf(ctx);
+    if (!config?.enabled) return notEnabled();
+    try {
+      const conn = await connection(config);
+      if (await reconcileOrderTickets(await orderRuntime(ctx, config, conn))) await syncReplica(ctx, config, conn);
+      return success(ctx);
+    } catch (error) { return recordCycleFailure(ctx, config, error); }
   });
 }
 
@@ -533,7 +828,8 @@ export async function rotateMediarySyncKey(input?: {
       const { client } = await connection(previous);
       await client.destroyVault();
     } else await release(previous);
-    await activate(ctx, config, raw);
+    const joined = await claimSlot(config);
+    await activate(ctx, joined, raw);
     return { ok: true as const, status: await snapshot(ctx), reveal };
   });
 }

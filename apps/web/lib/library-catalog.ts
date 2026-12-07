@@ -24,6 +24,7 @@ import {
   type PreparedSeriesTarget,
   type TrackedSeasonState,
   type WorkflowRepository,
+  type WorkflowScope,
 } from "@media-track/workflow";
 import { findDemoCandidateByTmdbId } from "./demo-candidates";
 import {
@@ -38,6 +39,7 @@ import { createTtlMemo } from "./series-target-memo";
 import { InMemoryJsonCache, PostgresMediaSearchCache, type DurableJsonCache } from "./tmdb-cache";
 import {
   ensureDemoSeeded,
+  acquireLlmPreflightError,
   checkQueueDiscovery,
   getAccountScopedSettings,
   getActiveWorkspaceScope,
@@ -195,12 +197,12 @@ export async function loadSeriesTargetWithCache(
   return value;
 }
 
-async function loadSeriesTarget(tmdbId: number): Promise<PreparedSeriesTarget | null> {
+async function loadSeriesTarget(tmdbId: number, accountId?: string): Promise<PreparedSeriesTarget | null> {
   return loadSeriesTargetWithCache(tmdbId, getDurableTargetCache(), async (id) =>
     prepareSeriesTarget({
       tmdbId: id,
       qualityPreference: "4K",
-      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(await getCurrentAccountId()))),
+      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(accountId ?? await getCurrentAccountId()))),
     }),
   );
 }
@@ -219,9 +221,9 @@ const seriesTargetMemo = createTtlMemo<PreparedSeriesTarget>({
  * write failure does not discard a live result. Demo candidates otherwise;
  * null when the title was never known.
  */
-async function seriesTargetFor(tmdbId: number): Promise<PreparedSeriesTarget | null> {
+async function seriesTargetFor(tmdbId: number, accountId?: string): Promise<PreparedSeriesTarget | null> {
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb") {
-    return seriesTargetMemo(tmdbId);
+    return accountId ? loadSeriesTarget(tmdbId, accountId) : seriesTargetMemo(tmdbId);
   }
 
   const candidate = findDemoCandidateByTmdbId(tmdbId);
@@ -699,25 +701,41 @@ export async function queueSeasonTracking(
  * lifecycle (Type 3 for active ones); the reconcile step makes any
  * resource overlap harmless.
  */
-export async function queueRemainingSeasons(
-  tmdbId: number,
-  storageId?: string,
-): Promise<CandidateTrackingRequestResult> {
+export async function queueRemainingSeasons(tmdbId: number, storageId?: string): Promise<CandidateTrackingRequestResult> {
   const repository = getWorkflowRepository();
   const scope = await getActiveWorkspaceScope(storageId);
+  const { routeMediarySyncAcquisition } = await import("./sync");
+  return routeMediarySyncAcquisition({ repo: repository, accountId: scope.accountId, ...(storageId !== undefined ? { storageId } : {}),
+    prepare: async () => {
+      const target = await seriesTargetFor(tmdbId, scope.accountId);
+      if (!target) return null;
+      const { remaining } = await remainingTarget(tmdbId, scope, target);
+      return { op: "track_remaining", target: { tmdbId, mediaType: target.title.type, title: target.title.title,
+        candidateId: `tmdb_tv_${tmdbId}_s1`, seasonNumbers: remaining.map(season => season.seasonNumber) } };
+    },
+    runLocal: () => queueRemainingSeasonsLocal(tmdbId, storageId, scope.accountId, undefined, scope),
+  });
+}
+
+async function remainingTarget(tmdbId: number, scope: WorkflowScope, target: PreparedSeriesTarget, seasonNumbers?: readonly number[]) {
+  const tracked = new Set((await getWorkflowRepository().listTrackedSeasonStates(scope))
+    .filter(state => state.title.tmdbId === tmdbId && state.title.type !== "movie").map(state => state.season.seasonNumber));
+  return { remaining: target.seasons.filter(season => !tracked.has(season.seasonNumber) &&
+    (seasonNumbers === undefined || seasonNumbers.includes(season.seasonNumber))) };
+}
+
+export async function queueRemainingSeasonsLocal(tmdbId: number, storageId: string | undefined, accountId: string,
+  seasonNumbers?: readonly number[], resolvedScope?: WorkflowScope): Promise<Exclude<CandidateTrackingRequestResult, import("./sync/acquisition-router").RemoteAcquisitionReceipt>> {
+  const repository = getWorkflowRepository();
+  const scope = resolvedScope ?? { accountId, connectedStorageId: (await resolveQueueStorage(accountId, storageId, repository)).id };
+  const llmError = await acquireLlmPreflightError(accountId);
+  if (llmError) return { status: "unsupported", code: "llm_not_configured", message: llmError };
   await ensureDemoSeeded(repository);
-  const target = await seriesTargetFor(tmdbId);
+  const target = await seriesTargetFor(tmdbId, accountId);
   if (!target) {
     return { status: "unsupported", message: "无法获取该剧的季信息。" };
   }
-  const trackedSeasonNumbers = new Set(
-    (await repository.listTrackedSeasonStates(scope))
-      .filter((state) => state.title.tmdbId === tmdbId && state.title.type !== "movie")
-      .map((state) => state.season.seasonNumber),
-  );
-  const remaining = target.seasons.filter(
-    (season) => !trackedSeasonNumbers.has(season.seasonNumber),
-  );
+  const { remaining } = await remainingTarget(tmdbId, scope, target, seasonNumbers);
   if (remaining.length === 0) {
     return {
       status: "already_tracked",

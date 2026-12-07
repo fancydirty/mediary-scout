@@ -1438,6 +1438,9 @@ export async function POST(request: NextRequest) {
       systemSections.push(`【本轮附件】用户上传了字幕文件（见 \`<subtitle_attachment>\`）。${targetHint}调用 \`mountUploadedSubtitle\` 会弹审批卡，工具返回成功前不得声称已挂载。`);
     }
     if (focusedSnapshot) systemSections.push(focusedSnapshot.systemPrompt);
+    const { loadCueSyncTelemetrySection } = await import("../../../../lib/cue/sync-telemetry");
+    const syncTelemetry = await loadCueSyncTelemetrySection(accountId);
+    if (syncTelemetry) systemSections.push(syncTelemetry);
     const systemPrompt = systemSections.join("\n\n");
 
     const activeTurnWebTainted = hasExternalWebContentInActiveTurn(canonicalMessages);

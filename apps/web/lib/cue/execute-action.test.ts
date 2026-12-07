@@ -3,7 +3,6 @@ import {
   InMemoryWorkflowRepository,
   buildTitleIntentNoteSettingKey,
   createEpisodeStates,
-  parseTitleIntentNoteSetting,
   reserveMovie,
 } from "@media-track/workflow";
 
@@ -273,23 +272,10 @@ describe("executeMuseAction single-key durable CAS lock", () => {
     expect(queueCandidateTrackingMock).toHaveBeenCalledTimes(1);
   });
 
-  it("writes title_intent_note BEFORE queueing acquire_movie/acquire_series, clears on unsupported, and skips blank reason (B2-4)", async () => {
+  it("forwards a normalized title intent to the acquisition router without writing it on the ordering device", async () => {
     const repo = state.repo!;
     const accountId = "acct_intent_note";
-    const order: string[] = [];
-
-    const origSet = repo.setAccountSetting.bind(repo);
-    vi.spyOn(repo, "setAccountSetting").mockImplementation(async (acct, key, val) => {
-      if (key.startsWith("title_intent_note:")) {
-        order.push(`set:${key}:${val ? "nonempty" : "empty"}`);
-      }
-      return origSet(acct, key, val);
-    });
-
-    queueCandidateTrackingMock.mockImplementationOnce(async () => {
-      order.push("queue_movie");
-      return { status: "queued", workflowRunId: "run_1" };
-    });
+    queueCandidateTrackingMock.mockResolvedValueOnce({ status: "dispatched_to_peer", peer: { label: "客厅电脑", deviceId: "pc" }, ticketKey: "order" });
 
     const movieRes = await executeMuseAction({
       input: {
@@ -302,23 +288,11 @@ describe("executeMuseAction single-key durable CAS lock", () => {
       accountId,
       scope: { accountId, connectedStorageId: null },
     });
-    expect(movieRes.ok).toBe(true);
-    expect(order).toEqual(["set:title_intent_note:movie:693134:nonempty", "queue_movie"]);
-    const savedMovieNote = parseTitleIntentNoteSetting(
-      await repo.getAccountSetting(accountId, "title_intent_note:movie:693134"),
-    );
-    expect(savedMovieNote).toMatchObject({
-      v: 1,
-      note: "要 4K HDR10 不要国配",
-      source: "muse_approval",
-    });
+    expect(movieRes).toMatchObject({ ok: true, status: "dispatched_to_peer", httpStatus: 202, message: expect.stringContaining("客厅电脑") });
+    expect(queueCandidateTrackingMock).toHaveBeenLastCalledWith("tmdb_movie_693134", undefined, accountId, { title: "沙丘2", note: "要 4K HDR10 不要国配" });
+    expect(await repo.getAccountSetting(accountId, "title_intent_note:movie:693134")).toBeNull();
 
-    // Unsupported -> clears note back to ""
-    order.length = 0;
-    queueCandidateSeriesMock.mockImplementationOnce(async () => {
-      order.push("queue_series");
-      return { status: "unsupported", message: "网盘掉线" };
-    });
+    queueCandidateSeriesMock.mockResolvedValueOnce({ status: "unsupported", message: "网盘掉线" });
     const unsupportedRes = await executeMuseAction({
       input: {
         action: "acquire_series",
@@ -331,15 +305,9 @@ describe("executeMuseAction single-key durable CAS lock", () => {
       scope: { accountId, connectedStorageId: null },
     });
     expect(unsupportedRes.ok).toBe(false);
-    expect(order).toEqual([
-      "set:title_intent_note:anime:95479:nonempty",
-      "queue_series",
-      "set:title_intent_note:anime:95479:empty",
-    ]);
-    expect(await repo.getAccountSetting(accountId, "title_intent_note:anime:95479")).toBe("");
-
-    // Blank reason -> zero writes to title_intent_note
-    order.length = 0;
+    expect(queueCandidateSeriesMock).toHaveBeenLastCalledWith("tmdb_tv_95479_s1", undefined, accountId,
+      { title: "咒术回战", mediaType: "anime", note: "只要 1080p 简日双语" });
+    expect(await repo.getAccountSetting(accountId, "title_intent_note:anime:95479")).toBeNull();
     queueCandidateTrackingMock.mockResolvedValueOnce({ status: "queued" });
     await executeMuseAction({
       input: {
@@ -352,7 +320,7 @@ describe("executeMuseAction single-key durable CAS lock", () => {
       accountId,
       scope: { accountId, connectedStorageId: null },
     });
-    expect(order).toEqual([]);
+    expect(queueCandidateTrackingMock).toHaveBeenLastCalledWith("tmdb_movie_157336", undefined, accountId, { title: "星际穿越" });
     expect(await repo.getAccountSetting(accountId, "title_intent_note:movie:157336")).toBeNull();
   });
 

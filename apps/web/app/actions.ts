@@ -4,19 +4,15 @@ import { revalidatePath } from "next/cache";
 import { queueCandidateSeries, queueCandidateTracking, reserveCandidate } from "../lib/workflow-runtime";
 import { assertNotDemo } from "../lib/demo-mode";
 import { addOrUpdateConnector, removeConnector, reprobeConnector, setConnectorEnabled } from "../lib/connector-registry";
-import type { DiscoveryEligibilityFailureCode } from "../lib/workflow-runtime";
+import type { CandidateTrackingRequestResult, DiscoveryEligibilityFailureCode } from "../lib/workflow-runtime";
+import { describeAcquisitionReceipt, isRemoteAcquisitionReceipt, QUARANTINED_ACQUISITION_MESSAGE, type AcquisitionUnavailableCode } from "../lib/sync/acquisition-router";
 
-/**
- * Acquire-time LLM pre-check (issue #52) — NARROWED with the shipped free preset:
- * 零配置时 resolveAgentModelConfig 回落 FREE_LLM_PRESET，不再拦截（开箱即用）；
- * acquireLlmPreflightError 只拦半截配置（baseURL/modelId 一空一非空）——那种
- * run 入队后会在 claim 前死于 llmConfigError 且无人收尸（ghost run），所以在
- * 点击时用同一条文案友好拦下（详见其注释）。
- */
-async function acquireLlmNotConfigured(): Promise<RequestTrackingActionResult | null> {
-  const { getCurrentAccountId, acquireLlmPreflightError } = await import("../lib/workflow-runtime");
-  const message = await acquireLlmPreflightError(await getCurrentAccountId());
-  return message ? { status: "llm_not_configured", message } : null;
+function trackingReceipt(request: CandidateTrackingRequestResult): RequestTrackingActionResult | null {
+  if (isRemoteAcquisitionReceipt(request)) return { status: request.status === "already_running_on_peer" ? "active_workflow" : "requested",
+    message: describeAcquisitionReceipt(request) };
+  if (request.status !== "unsupported") return null;
+  return request.code === "llm_not_configured" ? { status: "llm_not_configured", message: request.message } :
+    { status: "unsupported", message: request.message, ...(request.code ? { code: request.code } : {}) };
 }
 
 async function mutateConnectorForOwner<T>(
@@ -220,7 +216,7 @@ export interface RequestTrackingActionResult {
     // (NOT flipped to 获取中/已请求) — it is a not-started result, like `unsupported`.
     | "llm_not_configured";
   message: string;
-  code?: DiscoveryEligibilityFailureCode;
+  code?: DiscoveryEligibilityFailureCode | AcquisitionUnavailableCode;
 }
 
 export async function requestTrackingAction(input?: {
@@ -268,11 +264,9 @@ export async function requestTrackingAction(input?: {
   }
 
   if (input?.candidateId) {
-    const preflight = await acquireLlmNotConfigured();
-    if (preflight) {
-      return preflight;
-    }
     const request = await queueCandidateTracking(input.candidateId, input.storageId);
+    const receipt = trackingReceipt(request);
+    if (receipt) return receipt;
     if (request.status === "already_tracked") {
       return {
         status: "already_tracked",
@@ -285,12 +279,10 @@ export async function requestTrackingAction(input?: {
         message: "获取任务已在运行中，不会重复创建。",
       };
     }
-    if (request.status === "unsupported") return request;
-
     revalidatePath("/");
     return {
       status: "requested",
-      message: "已加入后台队列，完成后会通知你。",
+      message: "已加入后台队列，完成后会通知你。"
     };
   }
 
@@ -308,18 +300,15 @@ export async function requestSeriesAction(input: {
   storageId: string | undefined;
 }): Promise<RequestTrackingActionResult> {
   assertNotDemo();
-  const preflight = await acquireLlmNotConfigured();
-  if (preflight) {
-    return preflight;
-  }
   const request = await queueCandidateSeries(input.candidateId, input.storageId);
+  const receipt = trackingReceipt(request);
+  if (receipt) return receipt;
   if (request.status === "already_tracked") {
     return { status: "already_tracked", message: "全剧已追踪，后台会继续按缺集状态检查。" };
   }
   if (request.status === "already_running") {
     return { status: "active_workflow", message: "全剧获取任务已在运行中。" };
   }
-  if (request.status === "unsupported") return request;
   revalidatePath("/");
   return { status: "requested", message: "全剧获取已加入后台队列。" };
 }
@@ -388,19 +377,16 @@ export async function requestSeasonAction(input: {
   storageId: string | undefined;
 }): Promise<RequestTrackingActionResult> {
   assertNotDemo();
-  const preflight = await acquireLlmNotConfigured();
-  if (preflight) {
-    return preflight;
-  }
   const { queueSeasonTracking } = await import("../lib/library-catalog");
   const request = await queueSeasonTracking(input.tmdbId, input.seasonNumber, input.storageId);
+  const receipt = trackingReceipt(request);
+  if (receipt) return receipt;
   if (request.status === "already_tracked") {
     return { status: "already_tracked", message: "本季已追踪。" };
   }
   if (request.status === "already_running") {
     return { status: "active_workflow", message: "本季获取任务已在运行中。" };
   }
-  if (request.status === "unsupported") return request;
   revalidatePath(`/show/${input.tmdbId}`);
   revalidatePath("/");
   return { status: "requested", message: `第 ${input.seasonNumber} 季已加入后台队列。` };
@@ -416,19 +402,16 @@ export async function requestRemainingAction(input: {
   assertNotDemo();
   const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
   await requireAuthenticatedAccountId();
-  const preflight = await acquireLlmNotConfigured();
-  if (preflight) {
-    return preflight;
-  }
   const { queueRemainingSeasons } = await import("../lib/library-catalog");
   const request = await queueRemainingSeasons(input.tmdbId, input.storageId);
+  const receipt = trackingReceipt(request);
+  if (receipt) return receipt;
   if (request.status === "already_tracked") {
     return { status: "already_tracked", message: "所有季都已在追踪。" };
   }
   if (request.status === "already_running") {
     return { status: "active_workflow", message: "获取任务已在运行中。" };
   }
-  if (request.status === "unsupported") return request;
   revalidatePath(`/show/${input.tmdbId}`);
   revalidatePath("/");
   return { status: "requested", message: "剩余季已加入后台队列。" };
@@ -1553,21 +1536,18 @@ export async function processMessagesNowAction(
       messageLists[index]?.some((m) => m.status === "pending"),
     );
     if (worksWithPending.length === 0) return { success: true, status: "nothing_waiting" };
-    const storages = await repo.listConnectedStorages(work.accountId);
-    for (const candidateWork of worksWithPending) {
-      const drive = storages.find((s) => s.id === candidateWork.drive);
-      if (drive?.status === "frozen") return { success: false, message: "这块网盘登录已失效，重新绑定后再处理" };
+    const { acquireLlmPreflightError, buildReplacementDiscoveryGuard, queueReplaceForWork } = await import("../lib/workflow-runtime");
+    const { isMediarySyncEnabled, isMediarySyncQuarantined } = await import("../lib/sync");
+    if (await isMediarySyncQuarantined(work.accountId)) return { success: false, message: QUARANTINED_ACQUISITION_MESSAGE };
+    if (!await isMediarySyncEnabled(work.accountId)) {
+      const check = buildReplacementDiscoveryGuard(repo);
+      for (const candidateWork of worksWithPending) {
+        const eligible = await check(candidateWork);
+        if (!eligible.allowed) return { success: false, message: eligible.message, ...(eligible.code ? { code: eligible.code } : {}) };
+      }
+      const preflight = await acquireLlmPreflightError(work.accountId);
+      if (preflight) return { success: false, message: preflight };
     }
-    const { buildReplacementDiscoveryGuard } = await import("../lib/workflow-runtime");
-    const checkAcquisition = buildReplacementDiscoveryGuard(repo);
-    for (const candidateWork of worksWithPending) {
-      const eligible = await checkAcquisition(candidateWork);
-      if (!eligible.allowed) return { success: false, message: eligible.message, ...(eligible.code ? { code: eligible.code } : {}) };
-    }
-    // Like every acquire entry point: never queue a run that can only fail in the worker.
-    const preflight = await acquireLlmNotConfigured();
-    if (preflight) return { success: false, message: preflight.message };
-    const { queueReplaceRequest } = await import("@media-track/workflow");
     const nowIso = new Date().toISOString();
     const markedCounts = await Promise.all(
       worksWithPending.map((candidateWork) => repo.markUserMessagesUrgent({ ...candidateWork, now: nowIso })),
@@ -1577,11 +1557,13 @@ export async function processMessagesNowAction(
       return { success: true, status: "nothing_waiting" };
     }
     const results = await Promise.all(
-      targetWorks.map((targetWork) => queueReplaceRequest({ repository: repo, work: targetWork, origin: "user", checkAcquisition })),
+      targetWorks.map((targetWork) => queueReplaceForWork(repo, targetWork)),
     );
+    const remote = results.find(isRemoteAcquisitionReceipt);
+    if (remote) return { success: true, status: "already_running", message: describeAcquisitionReceipt(remote) };
     if (results.every((r) => r.status !== "queued" && r.status !== "already_running")) {
       const blocked = results.find((r) => r.status === "unsupported");
-      if (blocked) return { success: false, message: blocked.message, ...(blocked.code ? { code: blocked.code } : {}) };
+      if (blocked) return { success: false, message: blocked.message };
     }
     if (results.every((r) => r.status === "not_tracked")) {
       return { success: false, message: MESSAGE_NOT_TRACKED };

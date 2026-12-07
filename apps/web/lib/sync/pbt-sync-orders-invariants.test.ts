@@ -1,0 +1,418 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+import Database from "better-sqlite3";
+import fc from "fast-check";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createEpisodeStates, reserveMovie, SqliteWorkflowRepository, type WorkflowRepository } from "@media-track/workflow";
+import { ACQUIRE_TICKET_TTL_MS, PRESENCE_ONLINE_WINDOW_MS, type AcquireTicketPayload } from "@media-track/workflow/sync";
+import { workerFixture } from "./test-worker";
+import { CONFIG_KEY, Projection } from "./projection";
+import { DRIVE_MODES_KEY } from "./drive-policy";
+import {
+  canCurrentDeviceRunScheduledPatrol, cancelMediarySyncOrder, dismissMediarySyncNotice,
+  enableMediarySync, evictMediarySyncDevice, getSyncStatusSnapshot, isMediarySyncQuarantined, pairMediarySync,
+  reconcileMediarySyncOrdersNow, runMediarySyncNow, setMediarySyncDriveMode, unlinkMediarySync,
+} from "./index";
+import { localTicket } from "./acquisition-router";
+import { queueCandidateSeries, queueCandidateTracking, queueReplaceForWork, enqueueMediaryUrgentReplaceRequests } from "../workflow-runtime";
+import { queueRemainingSeasons } from "../library-catalog";
+import { loadCueSyncTelemetrySection } from "../cue/sync-telemetry";
+
+vi.mock("server-only", () => ({}));
+const state = vi.hoisted(() => ({ repo: null as null | (() => WorkflowRepository), account: null as null | (() => string) }));
+vi.mock("@media-track/workflow", async importOriginal => ({
+  ...await importOriginal<typeof import("@media-track/workflow")>(),
+  // Every production entrypoint sees its own replica, even across concurrent awaits.
+  createSqliteWorkflowRepository: () => new Proxy({}, {
+    get(_target, key) {
+      const repo = state.repo!();
+      const value: unknown = Reflect.get(repo, key, repo);
+      return typeof value === "function" ? value.bind(repo) : value;
+    },
+  }),
+}));
+vi.mock("../workflow-runtime", async importOriginal => ({
+  ...await importOriginal<typeof import("../workflow-runtime")>(),
+  getActiveWorkspaceScope: async (storageId?: string) => ({ accountId: state.account!(), connectedStorageId: storageId ?? null }),
+}));
+
+const store = new AsyncLocalStorage<{ repo: SqliteWorkflowRepository; accountId: string }>();
+const serverUrl = "http://sync.test";
+const title = { id: "tmdb_movie_1311031", type: "movie" as const, tmdbId: 1311031,
+  title: "我的僵尸女儿", originalTitle: "My Zombie Daughter", year: 2025, aliases: [] };
+const tvCandidate = "tmdb_tv_1396_s1";
+const orderKey = "acquire:115:shared:movie:1311031";
+const registryKey = "discovery:v1:registry";
+const secretKey = (id: string) => `discovery:v1:secret:${id}`;
+const cleanup: Array<() => void> = [];
+
+beforeEach(() => {
+  state.repo = () => store.getStore()!.repo;
+  state.account = () => store.getStore()!.accountId;
+  vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+  vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
+  vi.stubEnv("MEDIA_TRACK_AGENT_ADAPTER", "fake");
+  vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "connector");
+  vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "demo");
+  vi.stubEnv("MEDIARY_SYNC_URL", serverUrl);
+  vi.stubEnv("MEDIA_TRACK_PLATFORM_KIND", "");
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-06-01T00:02:00Z"));
+});
+afterEach(() => {
+  for (const close of cleanup.splice(0).reverse()) close();
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+function replicas(options?: Parameters<typeof workerFixture>[1]) {
+  // Separate account IDs simulate isolated process mutexes, while sharing one encrypted group.
+  const fixture = workerFixture(() => Date.now(), { requireDeviceHeader: true, ...options });
+  cleanup.push(fixture.close);
+  const fetch = vi.fn<typeof globalThis.fetch>((...args) => fixture.transport(...args));
+  vi.stubGlobal("fetch", fetch);
+  function replica(label: string) {
+    const sql = new Database(":memory:");
+    const repo = new SqliteWorkflowRepository(sql);
+    const accountId = `acct_${randomUUID()}`;
+    cleanup.push(() => { sql.close(); });
+    const run = <T>(fn: () => T): T => store.run({ repo, accountId }, fn);
+    return { repo, sql, accountId, run, label,
+      cycle: () => run(() => runMediarySyncNow(accountId)),
+      status: (probeRemote = false) => run(() => getSyncStatusSnapshot(accountId, { probeRemote })),
+      pair: (keyOrUri: string, role: "primary" | "follower" = "follower") => run(() => pairMediarySync({ accountId, keyOrUri, deviceLabel: label, role })),
+      enable: () => run(() => enableMediarySync({ accountId, deviceLabel: label })),
+      raw: () => repo.getAccountSetting(accountId, CONFIG_KEY),
+      active: () => repo.listActiveWorkflowRuns({ accountId, connectedStorageId: null }),
+      storage: async () => (await repo.listConnectedStorages(accountId))[0]!.id,
+      ticket: async (key = orderKey) => localTicket(await repo.getSyncStateRecord({ accountId, coll: "lease", logicalKey: key }) ?? undefined),
+      track: async () => {
+        const id = (await repo.listConnectedStorages(accountId))[0]!.id;
+        return run(() => queueCandidateTracking(title.id, id, accountId, { title: title.title, note: "只要原声" }));
+      },
+      settle: async (status: "succeeded" | "no_coverage" = "succeeded") => {
+        const runs = await repo.listActiveWorkflowRuns({ accountId, connectedStorageId: null });
+        expect(runs).toHaveLength(1);
+        const snap = (await repo.getWorkflowRunSnapshot(runs[0]!.workflowRun.id, accountId))!;
+        await repo.saveWorkflowRunSnapshot({ ...snap, workflowRun: { ...snap.workflowRun, status, finishedAt: new Date().toISOString() },
+          ...(status === "succeeded" && snap.title.type === "movie" ? { episodes: [{
+            ...createEpisodeStates({ trackedSeasonId: snap.season.id, seasonNumber: 1, totalEpisodes: 1, latestAiredEpisode: 1 })[0]!,
+            episodeCode: "MOVIE", obtained: true, verifiedFileIds: ["12345"],
+          }] } : {}),
+        });
+        expect(await run(() => reconcileMediarySyncOrdersNow(accountId))).toMatchObject({ ok: true });
+      },
+    };
+  }
+  return { replica, fixture, fetch };
+}
+type Replica = ReturnType<ReturnType<typeof replicas>["replica"]>;
+
+async function enable(a: Replica) {
+  const enabled = await a.enable();
+  if (!enabled.ok) throw new Error(enabled.message);
+  return enabled.reveal.pairingUri;
+}
+
+async function configure(a: Replica, publicConnector = false) {
+  await a.repo.upsertConnectedStorage({ id: `cs_${a.accountId}`, provider: "pan115", providerUid: "shared", accountId: a.accountId,
+    payload: { cookie: "local-fake" }, createdAt: new Date().toISOString() });
+  const configs = [{ origin: "http://reel-hub:8787", networkClass: "private", token: "private-home-token" },
+    ...(publicConnector ? [{ origin: "https://pub.example.com", networkClass: "public", token: "public-group-token" }] : [])];
+  const items = configs.map(({ origin, networkClass }, rev) => ({ id: randomUUID(), origin, baseUrl: origin, networkClass,
+    hasToken: true, enabled: true, rev: rev + 1, manifest: { protocol: "mediary-connector", protocolVersion: 1, name: `Connector ${rev}`,
+      version: "1.0.0", capabilities: { media: ["115"], subtitles: "none" } }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }));
+  await a.repo.setAccountSettingsBatch(a.accountId, [
+    { key: registryKey, value: JSON.stringify({ v: 1, rev: 1, items }) },
+    ...items.map(({ origin, id }, i) => ({ key: secretKey(id), value: JSON.stringify({ v: 1, origin, token: configs[i]!.token }) })),
+  ]);
+  return items;
+}
+
+async function replacementWork(a: Replica) {
+  const drive = await a.storage();
+  const work = { accountId: a.accountId, drive, titleKey: title.id };
+  await a.repo.createUserMessage({ ...work, now: new Date().toISOString(), body: "这一版音轨不对。", episodeTags: ["MOVIE"] });
+  await a.repo.markUserMessagesUrgent({ ...work, now: new Date().toISOString() });
+  return work;
+}
+
+async function reserveAnchor(a: Replica) {
+  await reserveMovie({ repository: a.repo, accountId: a.accountId, connectedStorageId: await a.storage(), title });
+}
+
+function advance(ms: number) { vi.setSystemTime(Date.now() + ms); }
+
+async function foundTicket(replica: Replica, key?: string): Promise<AcquireTicketPayload> {
+  const ticket = await replica.ticket(key);
+  expect(ticket).not.toBeNull();
+  return ticket!;
+}
+
+describe("Mediary sync group across real SQLite replicas", () => {
+  it("caps the roster at five, counts unprofiled slots, quarantines eviction, and rejoins with a fresh slot", async () => {
+    const { replica } = replicas();
+    const a = replica("主机"), x = replica("旧设备"), y = replica("新设备");
+    const invite = await enable(a);
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(await x.pair(invite, "primary")).toMatchObject({ ok: true });
+    expect(await x.cycle()).toMatchObject({ ok: true });
+    const oldId = (await x.status()).deviceId;
+    for (let i = 0; i < 3; i++) expect(await replica(`观影机 ${i}`).pair(invite)).toMatchObject({ ok: true });
+    expect((await a.status(true)).group).toMatchObject({ liveCount: 5, maxDevices: 5, full: true,
+      devices: expect.arrayContaining([expect.objectContaining({ label: "同步组设备", registered: true })]) });
+    expect(await y.pair(invite)).toMatchObject({ ok: false, code: "device_limit_reached" });
+    expect(await y.raw()).toBeNull();
+    expect(await a.run(() => evictMediarySyncDevice({ accountId: a.accountId, deviceId: oldId }))).toMatchObject({ ok: true, status: { group: { liveCount: 4 } } });
+    expect(await y.pair(invite)).toMatchObject({ ok: true, status: { group: { liveCount: 5, full: true } } });
+    expect(await x.cycle()).toMatchObject({ ok: false, code: "device_evicted" });
+    expect(JSON.parse((await x.raw())!)).toMatchObject({ enabled: false, deviceId: "", masterKeyBase64Url: "", vaultId: "", heldTickets: {},
+      evictionNotice: { kind: "evicted", quarantined: true } });
+    expect(await x.run(() => isMediarySyncQuarantined(x.accountId))).toBe(true);
+    expect(await x.run(() => canCurrentDeviceRunScheduledPatrol(x.accountId))).toEqual({ allowed: false, reason: "not_primary" });
+    expect(await x.run(() => queueCandidateTracking(title.id, null, x.accountId))).toMatchObject({ status: "unsupported", message: expect.stringContaining("已被移出同步组") });
+    expect(await x.run(() => dismissMediarySyncNotice(x.accountId))).toMatchObject({ ok: true, status: { notice: null } });
+    expect(await x.run(() => canCurrentDeviceRunScheduledPatrol(x.accountId))).toEqual({ allowed: true });
+    expect(await y.run(() => unlinkMediarySync({ accountId: y.accountId }))).toMatchObject({ ok: true, status: { deviceId: "", notice: null } });
+    expect(await x.pair(invite)).toMatchObject({ ok: true, status: { group: { liveCount: 5 } } });
+    expect((await x.status()).deviceId).not.toBe(oldId);
+  });
+
+  it("refuses unpaid activation or pairing without overwriting local state", async () => {
+    let paid = true;
+    const { replica } = replicas({ entitlement: async () => paid ? "ok" : "payment_required" });
+    const a = replica("主机"), b = replica("候补"), c = replica("新主机");
+    const invite = await enable(a);
+    paid = false;
+    expect(await b.pair(invite)).toMatchObject({ ok: false, code: "payment_required" });
+    expect(await b.raw()).toBeNull();
+    expect(await c.enable()).toMatchObject({ ok: false, code: "payment_required" });
+    expect(await c.raw()).toBeNull();
+  });
+
+  it("shares only public HTTPS connectors and secrets, and protects an existing private item from stale tombstones", async () => {
+    const { replica } = replicas();
+    const a = replica("主机"), b = replica("观影机");
+    const [privateItem, publicItem] = await configure(a, true);
+    const invite = await enable(a);
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    await b.pair(invite);
+    expect(await b.cycle()).toMatchObject({ ok: true });
+    const decoded = await b.repo.listSyncStateRecords(b.accountId);
+    const receiver = JSON.stringify(decoded);
+    expect(receiver).not.toContain("reel-hub");
+    expect(receiver).not.toContain("private-home-token");
+    expect(await b.repo.getAccountSetting(b.accountId, registryKey)).toContain("https://pub.example.com");
+    expect(await b.repo.getAccountSetting(b.accountId, secretKey(privateItem!.id))).toBeNull();
+    expect(await b.repo.getAccountSetting(b.accountId, secretKey(publicItem!.id))).toContain("public-group-token");
+    expect(await a.repo.getAccountSetting(a.accountId, registryKey)).toContain("reel-hub");
+    expect(await a.repo.getAccountSetting(a.accountId, secretKey(privateItem!.id))).toContain("private-home-token");
+    const projected = new Projection(a.accountId, await a.repo.readSyncProjection(a.accountId));
+    const tombstone = { deleted: true, payload: null, logicalKey: privateItem!.id, deviceId: "peer", hlc: "001780000000000-0000-peer0000" };
+    projected.apply("connector", tombstone, undefined);
+    projected.apply("connector_secret", tombstone, undefined);
+    expect(projected.settings.get(registryKey)).toContain("reel-hub");
+    expect(projected.settings.get(secretKey(privateItem!.id))).toContain("private-home-token");
+  });
+
+  it.each(["movie", "season", "series", "remaining", "replace"] as const)("dispatches %s from a connector-free Follower, runs locally only on the Primary, then publishes completion", async op => {
+    const { replica, fetch } = replicas();
+    const a = replica("客厅电脑"), b = replica("手机<>【】&\n");
+    await configure(a);
+    const invite = await enable(a);
+    if (op === "replace") await reserveAnchor(a);
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    await b.pair(invite);
+    expect(await b.cycle()).toMatchObject({ ok: true });
+    expect(await b.repo.getAccountSetting(b.accountId, registryKey)).toBeNull();
+    const storage = await b.storage();
+    const result = op === "movie" ? await b.track() : op === "season" ? await b.run(() => queueCandidateTracking(tvCandidate, storage, b.accountId))
+      : op === "series" ? await b.run(() => queueCandidateSeries(tvCandidate, storage, b.accountId))
+      : op === "remaining" ? await b.run(() => queueRemainingSeasons(1396, storage))
+      : await b.run(async () => queueReplaceForWork(b.repo, await replacementWork(b)));
+    expect(result).toMatchObject({ status: "dispatched_to_peer", peer: { label: a.label } });
+    if (result.status !== "dispatched_to_peer") throw new Error("not dispatched");
+    expect(await b.active()).toHaveLength(0);
+    const expectedOp = op === "replace" ? "replace" : `track_${op}`;
+    expect(await foundTicket(b, result.ticketKey)).toMatchObject({ state: "queued", op: expectedOp });
+    if (op === "remaining") expect((await foundTicket(b, result.ticketKey)).target.seasonNumbers).toEqual([1, 2, 3, 4, 5]);
+    const calls = fetch.mock.calls.length;
+    const section = await b.run(() => loadCueSyncTelemetrySection(b.accountId));
+    expect(section).toContain("同步组其他设备：客厅电脑（主处理 · 在线）");
+    expect(section).toContain("跨设备任务：");
+    expect(section).not.toContain("<>【】&");
+    expect(fetch.mock.calls).toHaveLength(calls);
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(await a.active()).toHaveLength(1);
+    expect(await foundTicket(a, result.ticketKey)).toMatchObject({ state: "claimed", attempt: 1 });
+    if (op === "movie") {
+      expect(await a.repo.getAccountSetting(a.accountId, "title_intent_note:movie:1311031")).toContain("只要原声");
+      expect(await b.repo.getAccountSetting(b.accountId, "title_intent_note:movie:1311031")).toBeNull();
+    }
+    await a.settle();
+    expect(await b.cycle()).toMatchObject({ ok: true, status: { orders: [expect.objectContaining({ state: "done", message: "已完成获取" })] } });
+    if (op === "movie") expect((await b.repo.listTrackedSeasonStates(b.accountId))[0]?.episodes).toMatchObject([{ obtained: true, verifiedFileIds: ["12345"] }]);
+  });
+
+  it("queues while the Primary is offline, deduplicates repeated orders, and takes work on the first cycle after returning", async () => {
+    const { replica } = replicas();
+    const a = replica("主机"), b = replica("观影机");
+    await configure(a);
+    const invite = await enable(a);
+    await a.cycle();
+    await b.pair(invite);
+    await b.cycle();
+    advance(PRESENCE_ONLINE_WINDOW_MS + 1);
+    const first = await b.track();
+    expect(first).toMatchObject({ status: "queued_waiting_for_peer", ticketKey: orderKey, waitingFor: [{ label: a.label, lastSeenAt: expect.any(Number) }] });
+    const repeated = await b.track();
+    expect(repeated).toMatchObject({ status: "already_queued", ticketKey: orderKey });
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(await a.active()).toHaveLength(1);
+    expect(await foundTicket(a)).toMatchObject({ state: "claimed", attempt: 1 });
+    expect(await b.run(() => cancelMediarySyncOrder({ key: orderKey, accountId: b.accountId }))).toMatchObject({ ok: false, code: "order_not_queued" });
+  });
+
+  it("cancels a queued order so the executor never starts it", async () => {
+    const { replica } = replicas();
+    const a = replica("主机"), b = replica("观影机");
+    await configure(a);
+    const invite = await enable(a);
+    await a.cycle();
+    await b.pair(invite);
+    await b.cycle();
+    expect(await b.track()).toMatchObject({ status: "dispatched_to_peer" });
+    expect(await b.run(() => cancelMediarySyncOrder({ key: orderKey, accountId: b.accountId }))).toMatchObject({ ok: true });
+    expect(await foundTicket(b)).toMatchObject({ state: "cancelled", holderDeviceId: null, claimNonce: null, expiresAt: null });
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(await a.active()).toHaveLength(0);
+  });
+
+  it("renews a live claim without changing its nonce and does not retry a terminal failure", async () => {
+    const { replica } = replicas();
+    const a = replica("主机");
+    await configure(a);
+    await enable(a);
+    // Admission uses fresh capabilities before a profile has even been pushed.
+    expect(await a.track()).toMatchObject({ status: "queued" });
+    const first = await foundTicket(a);
+    advance(ACQUIRE_TICKET_TTL_MS / 2 + 1);
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(await foundTicket(a)).toMatchObject({ claimNonce: first.claimNonce, expiresAt: expect.any(Number) });
+    expect((await foundTicket(a)).expiresAt).toBeGreaterThan(first.expiresAt!);
+    await a.settle("no_coverage");
+    expect(await foundTicket(a)).toMatchObject({ state: "failed", outcome: { code: "no_coverage" } });
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(await a.active()).toHaveLength(0);
+  });
+
+  it("takes over an expired offline claim and retires the previous executor's stale local queue row", async () => {
+    const { replica } = replicas();
+    const a = replica("主机甲"), b = replica("主机乙");
+    await Promise.all([configure(a), configure(b)]);
+    const invite = await enable(a);
+    await a.cycle();
+    await b.pair(invite, "primary");
+    await b.cycle();
+    expect(await a.track()).toMatchObject({ status: "queued" });
+    const old = await foundTicket(a);
+    advance(ACQUIRE_TICKET_TTL_MS + 1);
+    expect(await b.cycle()).toMatchObject({ ok: true });
+    const reassigned = await foundTicket(b);
+    expect(reassigned).toMatchObject({ holderDeviceId: (await b.status()).deviceId, state: "claimed", attempt: 2 });
+    expect(reassigned.claimNonce).not.toEqual(old.claimNonce);
+    expect(await b.active()).toHaveLength(1);
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(await a.active()).toHaveLength(0);
+  });
+
+  it("does not advertise an executor's capabilities on mobile or with an invalid local LLM configuration", async () => {
+    const { replica } = replicas();
+    const a = replica("主机");
+    await configure(a);
+    await enable(a);
+    vi.stubEnv("MEDIA_TRACK_PLATFORM_KIND", "mobile");
+    expect(await a.cycle()).toMatchObject({ ok: true, status: { group: { devices: [expect.objectContaining({ platformKind: "mobile", canAcquire: false })] } } });
+    expect(await a.track()).toMatchObject({ status: "unsupported", code: "no_primary" });
+    vi.stubEnv("MEDIA_TRACK_PLATFORM_KIND", "");
+    vi.stubEnv("MEDIA_TRACK_AGENT_ADAPTER", "vercel-ai");
+    await a.repo.setAccountSetting(a.accountId, "llm_base_url", "https://llm.example.com/v1");
+    expect(await a.cycle()).toMatchObject({ ok: true, status: { group: { devices: [expect.objectContaining({ canAcquire: false })] } } });
+    expect(await a.track()).toMatchObject({ status: "unsupported", code: "no_connector_in_group" });
+  });
+
+  it("awards at most one title/drive claim across permutations of acquisition, replacement, and urgent scans", async () => {
+    await fc.assert(fc.asyncProperty(fc.boolean(), fc.constantFrom("track", "replace", "urgent"), async (swap, opponent) => {
+      const { replica } = replicas();
+      const a = replica("主机甲"), b = replica("主机乙");
+      await Promise.all([configure(a), configure(b)]);
+      const invite = await enable(a);
+      await b.pair(invite, "primary");
+      const [first, other] = swap ? [b, a] : [a, b];
+      if (opponent !== "track") await reserveAnchor(other);
+      const work = opponent === "track" ? null : await replacementWork(other);
+      const start1 = () => first.track();
+      const start2 = () => other.run(() => opponent === "urgent" ? enqueueMediaryUrgentReplaceRequests(other.repo)
+        : work ? queueReplaceForWork(other.repo, work) : other.track());
+      // Each replica reaches the same authoritative revision even if its roster differs.
+      const results = await Promise.all(swap ? [start2(), start1()] : [start1(), start2()]);
+      const runs = (await Promise.all([a.active(), b.active()])).flat();
+      expect(runs, JSON.stringify(results)).toHaveLength(1);
+      if (opponent === "urgent" && work && (await other.active()).length === 0) {
+        expect(await other.repo.listUserMessages(work)).toMatchObject([{ status: "pending", urgent: true }]);
+      }
+    }), { numRuns: 12, examples: [[true, "urgent"], [false, "urgent"]] });
+  });
+
+  it("preserves urgent when the remote claim is already held", async () => {
+    const { replica } = replicas();
+    const a = replica("主机甲"), b = replica("主机乙");
+    await Promise.all([configure(a), configure(b)]);
+    const invite = await enable(a);
+    await b.pair(invite, "primary");
+    await reserveAnchor(b);
+    expect(await a.track()).toMatchObject({ status: "queued" });
+    const work = await replacementWork(b);
+    expect(await b.run(() => enqueueMediaryUrgentReplaceRequests(b.repo))).toBe(0);
+    expect(await b.active()).toHaveLength(0);
+    expect(await b.repo.listUserMessages(work)).toMatchObject([{ urgent: true, status: "pending" }]);
+  });
+
+  it("defaults all six drive credentials to synced and never overwrites an existing opt-out", async () => {
+    const { replica } = replicas();
+    const a = replica("主机"), b = replica("其他设备");
+    for (const provider of ["pan115", "quark", "uc", "guangya", "pan123", "tianyi"]) {
+      await a.repo.upsertConnectedStorage({ id: `cs_${provider}`, provider, providerUid: provider, accountId: a.accountId,
+        payload: { cookie: "fake-cookie", token: "fake-token", accessToken: "fake-access", refreshToken: "fake-refresh" }, createdAt: new Date().toISOString() });
+    }
+    const invite = await enable(a);
+    expect((await a.status()).drives.map(d => d.credentialMode)).toEqual(Array(6).fill("synced"));
+    await a.run(() => setMediarySyncDriveMode({ accountId: a.accountId, storageId: "cs_pan123", credentialMode: "local_override" }));
+    await a.cycle();
+    await b.repo.setAccountSetting(b.accountId, DRIVE_MODES_KEY, JSON.stringify({ "123:pan123": "local_override" }));
+    await b.pair(invite);
+    expect(await b.cycle()).toMatchObject({ ok: true, status: { drives: expect.arrayContaining([expect.objectContaining({
+      provider: "pan123", credentialMode: "local_override", credentialModeExplicit: true, credentialEpoch: 0,
+    })]) } });
+  });
+
+  it("makes zero lease/profile writes on healthy 15s ticks and renews only at half-life", async () => {
+    const { replica, fetch } = replicas();
+    const a = replica("主机");
+    await configure(a);
+    await enable(a);
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    const writeCount = () => fetch.mock.calls.filter(([url, init]) => String(url).includes("/records") && init?.method !== "GET").length;
+    const baseline = writeCount();
+    for (let i = 0; i < 3; i++) {
+      advance(15_000);
+      expect(await a.cycle()).toMatchObject({ ok: true });
+      expect(writeCount()).toBe(baseline);
+    }
+    advance(15_000);
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(writeCount()).toBe(baseline + 2); // Patrol's revision-zero CAS discovery, then its renewal.
+    expect(fetch.mock.calls.filter(([url]) => String(url).includes("/v1/vaults/")).every(([, init]) => new Headers(init?.headers).has("x-mediary-device"))).toBe(true);
+  });
+});

@@ -152,6 +152,8 @@ export async function enqueueUrgentReplaceRequests(input: {
   repository: WorkflowRepository;
   now?: () => string;
   checkAcquisition?: ReplacementAcquisitionGuard;
+  /** Application admission may coordinate the reservation across installations. */
+  queueWork?: (work: UserMessageScope, queueLocal: () => Promise<QueueReplaceResult<string>>) => Promise<QueueReplaceResult<string>>;
 }): Promise<number> {
   const nowIso = (input.now ?? (() => new Date().toISOString()))();
   // A worker that died between claiming messages and finishing them leaves them in
@@ -165,14 +167,15 @@ export async function enqueueUrgentReplaceRequests(input: {
   // releaseAfterFailure), so a broken setup (dead LLM key, missing library dir) is never
   // retried here every few seconds; 现在处理 makes the work urgent again.
   for (const work of await input.repository.listWorksWithPendingMessages({ urgentOnly: true })) {
-    const result = await queueReplaceRequest({
+    const queueLocal = () => queueReplaceRequest({
       repository: input.repository, work, ...(input.now ? { now: input.now } : {}),
       ...(input.checkAcquisition ? { checkAcquisition: input.checkAcquisition } : {}),
     });
+    const result = await (input.queueWork ? input.queueWork(work, queueLocal) : queueLocal());
     if (result.status === "queued") n += 1;
     // Either the work was untracked or its drive/search source is not ready.
     // Leave pending messages for patrol rather than scanning them on every idle tick.
-    if (result.status === "not_tracked" || result.status === "unsupported") {
+    if (result.status === "not_tracked" || (result.status === "unsupported" && result.code !== "held_by_peer")) {
       await input.repository.clearUserMessagesUrgent({ ...work, now: nowIso });
     }
   }

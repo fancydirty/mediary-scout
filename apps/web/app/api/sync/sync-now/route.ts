@@ -3,6 +3,7 @@ import { isDemoMode } from "../../../../lib/demo-mode";
 import { resolveCurrentIsOwner } from "../../../../lib/settings-attention-server";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import { runMediarySyncNow } from "../../../../lib/sync";
+import { syncHttpStatus } from "../mutation";
 
 const headers = { "Cache-Control": "no-store" };
 
@@ -19,7 +20,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ ok: false, code: "unauthorized", message: "请先登录" }, { status: 401, headers });
     }
     const result = await runMediarySyncNow();
-    const status = result.ok ? 200 : /^(remote_|sync_failed$|not_wired$)/.test(result.code) ? 502 : 400;
+    const status = syncHttpStatus(result);
     return NextResponse.json(result, { status, headers });
   } catch {
     return NextResponse.json({ ok: false, code: "internal_error", message: "无法立即同步，请重试。" }, { status: 500, headers });

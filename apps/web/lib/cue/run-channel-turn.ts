@@ -59,6 +59,7 @@ import {
 } from "./compaction";
 import { executeCueAction } from "./execute-action";
 import { buildCueSystemPrompt, createCueAgentGuard, createCueTools } from "./cue-tools";
+import { loadCueSyncTelemetrySection } from "./sync-telemetry";
 import { CUE_MAX_STEPS, CUE_VERIFIED_MEDIA_PART, cueMediaFromStoredParts, parseCueMediaList } from "./turn-guard";
 import { resolveCueModelLabel } from "./history-loader";
 import {
@@ -907,12 +908,15 @@ async function executeCueChannelTurnInner(params: {
       ? "\n\n【当前沟通渠道：微信文字对话】请保持回复简洁清晰，勿使用复杂 Markdown 表格；如果触发了入库/换源/补字幕待确认，告知用户直接回复「确认」即可开始。"
       : "\n\n【当前沟通渠道：Telegram 对话】回复简洁清晰；如果触发了入库/换源/补字幕待确认，界面会自动附带确认按钮，提示用户点下方按钮确认即可。";
 
-  const systemPrompt = `${buildCueSystemPrompt({
+  const systemSections = [`${buildCueSystemPrompt({
     workspaceFiles,
     operationalLessons,
     threadState,
     supportsInteractiveChoice: false,
-  })}${channelAddendum}`;
+  })}${channelAddendum}`];
+  const syncTelemetry = await loadCueSyncTelemetrySection(accountId);
+  if (syncTelemetry) systemSections.push(syncTelemetry);
+  const systemPrompt = systemSections.join("\n\n");
 
   const result = await awaitWithAbort(
     generateText({

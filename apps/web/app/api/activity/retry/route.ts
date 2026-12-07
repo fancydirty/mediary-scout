@@ -2,7 +2,9 @@ import { isDemoMode } from "../../../../lib/demo-mode";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import { checkQueueDiscovery, getCurrentAccountId, getWorkflowRepository, resolveQueueStorage } from "../../../../lib/workflow-runtime";
-import { isQueueClaimableKind } from "@media-track/workflow";
+import { isQueueClaimableKind, isUserVisibleWorkflowKind } from "@media-track/workflow";
+import { routeMediarySyncAcquisition } from "../../../../lib/sync";
+import { describeAcquisitionReceipt, isRemoteAcquisitionReceipt } from "../../../../lib/sync/acquisition-router";
 import type { RetryRefusalReason } from "../../../../lib/activity-view";
 
 /**
@@ -37,13 +39,29 @@ export async function POST(request: NextRequest) {
   }
   const repository = getWorkflowRepository();
   const snapshot = await repository.getWorkflowRunSnapshot(runId, accountId);
-  if (snapshot?.workflowRun.status === "failed" && isQueueClaimableKind(snapshot.workflowRun.kind)) {
+  if (snapshot?.workflowRun.status === "failed" && isQueueClaimableKind(snapshot.workflowRun.kind) && isUserVisibleWorkflowKind(snapshot.workflowRun.kind)) {
     const storageId = snapshot.connectedStorageId;
-    const workspace = await resolveQueueStorage(accountId, storageId, repository);
-    const blocked = await checkQueueDiscovery(repository, accountId, workspace, storageId);
-    if (blocked) return NextResponse.json({ status: "not_retriable", reason: "discovery_unavailable", message: blocked.message });
-    const result = await repository.retryFailedWorkflowRun(runId, accountId);
-    return NextResponse.json(result.status === "retried" ? result : { ...result, reason: "not_failed" });
+    const result = await routeMediarySyncAcquisition({ accountId, repo: repository, storageId,
+      prepare: () => {
+        const { title, season } = snapshot;
+        const kind = snapshot.workflowRun.kind;
+        const op = kind === "replace_request" ? "replace" : kind === "movie_init" ? "track_movie"
+          : kind === "type1_package_init" ? "track_series" : "track_season";
+        const candidateId = title.type === "movie" ? `tmdb_movie_${title.tmdbId}` : `tmdb_tv_${title.tmdbId}_s${season.seasonNumber}`;
+        return { op, target: { candidateId, tmdbId: title.tmdbId, mediaType: title.type, title: title.title, seasonNumber: season.seasonNumber } };
+      },
+      runLocal: async () => {
+        const workspace = await resolveQueueStorage(accountId, storageId, repository);
+        const blocked = await checkQueueDiscovery(repository, accountId, workspace, storageId);
+        if (blocked) return blocked;
+        const result = await repository.retryFailedWorkflowRun(runId, accountId);
+        return { ...result, workflowRunId: result.status === "retried" ? runId : null };
+      },
+    });
+    if (isRemoteAcquisitionReceipt(result)) return NextResponse.json({ status: "retried", message: describeAcquisitionReceipt(result),
+      ...("peer" in result ? { delegatedToLabel: result.peer.label } : {}) }, { status: 202 });
+    if (result.status === "unsupported") return NextResponse.json({ status: "not_retriable", reason: "discovery_unavailable", message: result.message });
+    return NextResponse.json(result.status === "retried" ? { status: "retried" } : { status: "not_retriable", reason: "not_failed" });
   }
   // Status is checked FIRST: a patrol that is currently running was refused for
   // its status, not its kind, so claiming "巡检任务不能重试" would be the wrong

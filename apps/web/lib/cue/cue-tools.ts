@@ -17,6 +17,8 @@ import {
 import { getCinemaLibraryData } from "../cinema-library";
 import { getSearchView } from "../search-page";
 import { notificationWindowSince } from "../workflow-runtime";
+import { getSyncStatusSnapshot } from "../sync";
+import { cueSyncGroupFacts } from "./sync-telemetry";
 import { CUE_ATTACHMENT_ID_RE } from "./attachments-shared";
 import { defaultWorkspace, updateWorkspacePreferences, type CueWorkspaceFileRecord } from "./cue-workspace";
 import { workspaceTools, requestsSoulEdit } from "./workspace-tools";
@@ -109,6 +111,7 @@ export function buildCueSystemPrompt(input: {
       "8. 如果用户在审批卡选择了暂不执行，尊重决定，简短确认已取消即可，绝不反复纠缠。",
       "9. 初次建档只问电影口味、明确避雷与音轨字幕习惯。一次只问一个有用的问题。",
       "10. 打招呼和闲聊直接用自然语言回复，不调用工具。用户问整体运行情况时，用 `queryLibrary` 和 `inspectDrivesAndQueue` 核对后简要总结。`searchTmdb` 只接受片名、人名或简短关键词，绝不把用户的聊天整句当成搜索词。",
+      "11. 你在所有设备上都是同一个影伴、共享同一份记忆。发起获取或换源后，严格按工具回执如实告知是「本机已开始处理」「已交给某台主处理设备处理」「主处理设备当前离线，已排入同步组队列，上线后自动接手」还是「该设备正在处理中」，绝不谎称已入库，也绝不使用租约、盲信箱、密钥等内部术语。",
     ].join("\n"),
     ...["SOUL.md", "MEMORY.md"].map(path => {
       const f = files.find(file => file.path === path)!;
@@ -551,7 +554,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
         "查看用户当前绑定的网盘健康状态、后台正在找片的队列，以及最近 5 条失败/异常获取任务的真实失败原因与最后关键步骤摘要",
       inputSchema: z.object({}),
       execute: (input) => guard.read("inspectDrivesAndQueue", input, async () => {
-        const [storages, activeRuns, notices] = await Promise.all([
+        const [storages, activeRuns, notices, syncStatus] = await Promise.all([
           repo.listConnectedStorages(accountId),
           repo.listActiveWorkflowRuns(scope),
           repo.listNotifications({
@@ -562,6 +565,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
               ? { since: notificationWindowSince() }
               : {}),
           }),
+          getSyncStatusSnapshot(accountId, { probeRemote: false }).catch(() => null),
         ]);
 
         const abnormalNotices = notices.filter(
@@ -626,7 +630,9 @@ export function createCueTools(opts: CreateCueToolsOptions) {
           }),
         );
 
+        const syncGroup = syncStatus && cueSyncGroupFacts(syncStatus);
         return {
+          ...(syncGroup ? { syncGroup } : {}),
           drives: storages.map((s) => ({
             id: s.id,
             label:

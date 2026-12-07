@@ -43,6 +43,9 @@ async function setup(options?: { clockOffsetMs?: number }) {
   let afterSyncFetch: ((url: URL, response: Response) => Promise<void>) | undefined;
   const fetchStub = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input));
+    if (url.hostname === "127.0.0.1" && url.pathname.startsWith("/custom/v1/")) {
+      return worker.transport(new URL(url.pathname.slice("/custom".length) + url.search, serverUrl), init);
+    }
     if (url.hostname !== "sync.example") return drive(url, init);
     if (!online) throw new TypeError("offline");
     if (url.pathname.endsWith("/status")) observations++;
@@ -113,7 +116,7 @@ describe("Mediary Sync runtime", () => {
     const before = observations();
     const cycles = await Promise.all([service.runMediarySyncNow(accountId), service.runMediarySyncNow(accountId)]);
     expect(cycles.every(value => value.ok)).toBe(true);
-    expect(observations() - before).toBeGreaterThanOrEqual(2);
+    expect(observations() - before).toBe(1); // The second cycle reuses the healthy grant.
     expect((await service.getSyncStatusSnapshot(accountId)).patrolLease).toMatchObject({ holderIsSelf: true, active: true });
     offline();
     expect(await service.canCurrentDeviceRunScheduledPatrol()).toEqual({ allowed: true, leaseDeadlineMs: expect.any(Number) });
@@ -165,7 +168,7 @@ describe("Mediary Sync runtime", () => {
       if (url.pathname.endsWith("/status")) { renewStarted(); await renewGate; }
     });
     try {
-      await vi.advanceTimersByTimeAsync(service.PATROL_LEASE_TTL_MS / 4);
+      await vi.advanceTimersByTimeAsync(service.PATROL_LEASE_TTL_MS / 2);
       await renewing;
       vi.setSystemTime((await readConfig()).leaseValidUntilLocalMs);
       continueWalk();
@@ -200,20 +203,17 @@ describe("Mediary Sync runtime", () => {
     expect(await repo.findConnectedStorageByUid("pan123", "private")).toMatchObject({ payload: { token: "not-for-peers" } });
   });
 
-  it("defaults local single-session pan123 drives to local_override on setup when driveModes is omitted and reports epoch 0 on metadata-only peers", async () => {
+  it("defaults single-session pan123 drives to synced unless the owner opts out", async () => {
     const { service, repo, peer, peerSync } = await setup();
     await repo.upsertConnectedStorage({ accountId, id: "cs_123", provider: "pan123", providerUid: "u123", label: "123盘",
-      payload: { token: "keep-local", meta: { credentialEpoch: 9 } }, createdAt: time });
+      payload: { token: "synced-token", meta: { credentialEpoch: 9 } }, createdAt: time });
     const enabled = await service.enableMediarySync({ accountId, serverUrl });
     if (!enabled.ok) throw new Error(enabled.message);
-    expect(enabled.status.drives[0]).toMatchObject({ credentialMode: "local_override", credentialModeExplicit: true, credentialEpoch: 9 });
+    expect(enabled.status.drives[0]).toMatchObject({ credentialMode: "synced", credentialModeExplicit: false, credentialEpoch: 9 });
     expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true });
     const { masterBytes } = parseSyncPairingUri(enabled.reveal.pairingUri);
     await peerSync(masterBytes);
-    expect(await peer.findConnectedStorageByUid("pan123", "u123")).toMatchObject({ payload: {} });
-    const { drivePolicy } = await import("./drive-policy");
-    const peerDrive = (await peer.listConnectedStorages(accountId))[0]!;
-    expect(drivePolicy(peerDrive, {})).toMatchObject({ credentialEpoch: 0 });
+    expect(await peer.findConnectedStorageByUid("pan123", "u123")).toMatchObject({ payload: { token: "synced-token", meta: { credentialEpoch: 9 } } });
   });
 
   it.each(["unlink", "rotate", "endpoint reset"] as const)("cannot overwrite a config generation changed by a concurrent %s", async action => {
@@ -252,7 +252,7 @@ describe("Mediary Sync runtime", () => {
       expect(await (await import("./index")).rotateMediarySyncKey({ accountId })).toMatchObject({ ok: true });
     });
     expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: false, code: "local_changed" });
-    expect(await readConfig()).toMatchObject({ configGeneration: 2, enabled: true, lastSyncResult: null, cursor: 0, incarnation: null });
+    expect(await readConfig()).toMatchObject({ configGeneration: 2, enabled: true, lastSyncResult: null, cursor: 0, incarnation: expect.any(String) });
     expect(await repo.listSyncStateRecords!(accountId)).toEqual([]);
   });
 
@@ -309,7 +309,7 @@ describe("Mediary Sync runtime", () => {
     expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: false, code: "vault_reset" });
     expect(await client.status()).toMatchObject({ exists: false });
     expect(await readConfig()).toMatchObject({ incarnation: before.incarnation, cursor: before.cursor, leaseGrant: null, leaseValidUntilLocalMs: null,
-      lastSyncResult: { ok: false, message: expect.stringContaining("云端同步信箱已被清空或重建") } });
+      lastSyncResult: { ok: false, message: expect.stringContaining("请用新邀请码重新加入") } });
   });
 
   it.each(["http://evil.example", "https://169.254.169.254", "https://127.0.0.1", "https://0.0.0.0", "https://[fe80::1]"])(
@@ -327,7 +327,7 @@ describe("Mediary Sync runtime", () => {
     const { service, repo } = await setup();
     expect(await service.enableMediarySync({ accountId, serverUrl, role: "follower" })).toMatchObject({ ok: true });
     await repo.setAccountSetting(accountId, "patrol_concurrency", "1".repeat(280_000));
-    expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true, status: { lastSyncResult: { pushed: 0, skippedOversized: 1 } } });
+    expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true, status: { lastSyncResult: { pushed: 1, skippedOversized: 1 } } });
     expect(await repo.getSyncStateRecord!({ accountId, coll: "setting", logicalKey: "patrol_concurrency" })).toMatchObject({ pushedHash: null, remoteRev: 0 });
   });
 
@@ -342,7 +342,7 @@ describe("Mediary Sync runtime", () => {
       vi.stubEnv("MEDIARY_SYNC_URL", endpoint);
       expect(await service.enableMediarySync({ accountId, serverUrl: endpoint })).toMatchObject({ ok: false, code: "invalid_endpoint" });
     }
-    expect(fetchStub).not.toHaveBeenCalled();
+    expect(fetchStub.mock.calls.every(([url]) => new URL(String(url)).hostname === "127.0.0.1")).toBe(true);
   });
 
   it("checks DNS on each request and blocks private answers after initial public validation", async () => {
@@ -353,8 +353,7 @@ describe("Mediary Sync runtime", () => {
     dnsLookup.mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }]);
     dnsLookup.mockResolvedValue([{ address: "93.184.216.34", family: 4 }, { address: "127.0.0.1", family: 4 }]);
     const endpoint = "https://public.example";
-    expect(await service.enableMediarySync({ accountId, serverUrl: endpoint })).toMatchObject({ ok: true });
-    expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: false, code: "invalid_endpoint" });
+    expect(await service.enableMediarySync({ accountId, serverUrl: endpoint })).toMatchObject({ ok: false, code: "invalid_endpoint" });
     expect(dnsLookup).toHaveBeenCalledTimes(2);
     expect(unpinned).not.toHaveBeenCalled();
   });

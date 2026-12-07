@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import type { LanguageModel } from "ai";
 import {
   MUSE_TOOL_CALL_SETTING_PREFIX,
-  buildTitleIntentNoteSettingKey,
   createAgentModel,
   createSubtitleProviderFromConfig,
   episodeCode,
@@ -13,7 +12,6 @@ import {
   llmConfigError,
   normalizeTitleIntentNote,
   parseDurableMuseToolCallSetting,
-  queueReplaceRequest,
   type DurableMuseToolCallRecord,
   type DurableMuseToolCallUncertainResult,
   type MediaType,
@@ -21,6 +19,8 @@ import {
 } from "@media-track/workflow";
 import { z } from "zod";
 import { resolveMessageWork } from "../user-message-server";
+import { isMediarySyncEnabled, isMediarySyncQuarantined } from "../sync";
+import { describeAcquisitionReceipt, isRemoteAcquisitionReceipt, QUARANTINED_ACQUISITION_MESSAGE } from "../sync/acquisition-router";
 import {
   buildReplacementDiscoveryGuard,
   checkQueueDiscovery,
@@ -29,6 +29,7 @@ import {
   getWorkflowRepository,
   queueCandidateSeries,
   queueCandidateTracking,
+  queueReplaceForWork,
   resolveAgentModelConfig,
   resolveQueueStorage,
 } from "../workflow-runtime";
@@ -457,33 +458,21 @@ async function performMuseAction(
     candidateId = rawCandidateId || `tmdb_movie_${tmdbId}`;
   }
 
-  if (action === "acquire_movie" || action === "acquire_series") {
-    const workspace = await resolveQueueStorage(accountId, targetStorageId, repo);
-    const blocked = await checkQueueDiscovery(repo, accountId, workspace, targetStorageId);
-    if (blocked) return { ok: false, status: "failed", httpStatus: 409, message: blocked.message };
+  if (action === "acquire_movie" || action === "acquire_series" || action === "replace_source") {
+    if (await isMediarySyncQuarantined(accountId)) return { ok: false, status: "unsupported", httpStatus: 409, message: QUARANTINED_ACQUISITION_MESSAGE };
+    if (action !== "replace_source" && !await isMediarySyncEnabled(accountId)) {
+      const workspace = await resolveQueueStorage(accountId, targetStorageId, repo);
+      const blocked = await checkQueueDiscovery(repo, accountId, workspace, targetStorageId);
+      if (blocked) return { ok: false, status: "failed", httpStatus: 409, message: blocked.message };
+    }
   }
   if (signal?.aborted) return leaseLostResult();
 
   if (action === "acquire_movie") {
     markSideEffectStarted?.();
     const note = normalizeTitleIntentNote(reason);
-    const intentKey = buildTitleIntentNoteSettingKey("movie", tmdbId);
-    if (note) {
-      await repo.setAccountSetting(
-        accountId,
-        intentKey,
-        JSON.stringify({
-          v: 1,
-          note,
-          createdAt: new Date().toISOString(),
-          source: "muse_approval",
-        }),
-      );
-    }
-    const res = await queueCandidateTracking(candidateId, targetStorageId ?? undefined, accountId);
-    if (res.status === "unsupported" && note) {
-      await repo.setAccountSetting(accountId, intentKey, "").catch(() => undefined);
-    }
+    const res = await queueCandidateTracking(candidateId, targetStorageId ?? undefined, accountId, { title, ...(note ? { note } : {}) });
+    if (isRemoteAcquisitionReceipt(res)) return { ok: true, status: res.status, httpStatus: 202, message: describeAcquisitionReceipt(res) };
     const ok = res.status === "queued" || res.status === "already_tracked" || res.status === "already_running";
     const errMsg = res.status === "unsupported" ? res.message : undefined;
     const msg =
@@ -500,23 +489,8 @@ async function performMuseAction(
   if (action === "acquire_series") {
     markSideEffectStarted?.();
     const note = normalizeTitleIntentNote(reason);
-    const intentKey = buildTitleIntentNoteSettingKey(mediaType, tmdbId);
-    if (note) {
-      await repo.setAccountSetting(
-        accountId,
-        intentKey,
-        JSON.stringify({
-          v: 1,
-          note,
-          createdAt: new Date().toISOString(),
-          source: "muse_approval",
-        }),
-      );
-    }
-    const res = await queueCandidateSeries(candidateId, targetStorageId ?? undefined, accountId);
-    if (res.status === "unsupported" && note) {
-      await repo.setAccountSetting(accountId, intentKey, "").catch(() => undefined);
-    }
+    const res = await queueCandidateSeries(candidateId, targetStorageId ?? undefined, accountId, { title, mediaType, ...(note ? { note } : {}) });
+    if (isRemoteAcquisitionReceipt(res)) return { ok: true, status: res.status, httpStatus: 202, message: describeAcquisitionReceipt(res) };
     const ok = res.status === "queued" || res.status === "already_tracked" || res.status === "already_running";
     const errMsg = res.status === "unsupported" ? res.message : undefined;
     const msg =
@@ -545,36 +519,18 @@ async function performMuseAction(
         message: `《${title}》尚未在当前片库追踪，请先入库后再换源。`,
       };
     }
-    const storages = await repo.listConnectedStorages(accountId);
-    const boundDrive = storages.find((s) => s.id === work.drive);
-    if (boundDrive?.status === "frozen") {
-      return {
-        ok: false,
-        status: "drive_frozen",
-        httpStatus: 409,
-        message: "这部作品所在的网盘凭证已失效，请先在「设置 → 网盘」重新绑定。",
-      };
+    if (!await isMediarySyncEnabled(accountId)) {
+      const eligibility = await buildReplacementDiscoveryGuard(repo)(work);
+      if (!eligibility.allowed) return { ok: false, status: "failed", httpStatus: 409, message: eligibility.message };
     }
-    const checkAcquisition = buildReplacementDiscoveryGuard(repo);
-    const eligibility = await checkAcquisition(work);
-    if (!eligibility.allowed) return { ok: false, status: "failed", httpStatus: 409, message: eligibility.message };
     if (signal?.aborted) return leaseLostResult();
     markSideEffectStarted?.();
     const body = (reason ?? "").trim() || `请为《${title}》更换更清晰的画质或更稳定的片源版本`;
     const now = new Date().toISOString();
-    await repo.createUserMessage({
-      ...work,
-      body,
-      episodeTags: mediaType === "movie" ? ["MOVIE"] : [],
-      now,
-    });
+    const message = await repo.createUserMessage({ ...work, body, episodeTags: mediaType === "movie" ? ["MOVIE"] : [], now });
     await repo.markUserMessagesUrgent({ ...work, now });
-    const queued = await queueReplaceRequest({
-      repository: repo,
-      work,
-      origin: "user",
-      checkAcquisition,
-    });
+    const queued = await queueReplaceForWork(repo, work, { messageId: message.id });
+    if (isRemoteAcquisitionReceipt(queued)) return { ok: true, status: queued.status, httpStatus: 202, message: describeAcquisitionReceipt(queued) };
     if (queued.status === "unsupported") return { ok: false, status: "failed", httpStatus: 409, message: queued.message };
     return {
       ok: true,

@@ -16,7 +16,7 @@ const checkQueueDiscovery = vi.fn();
 
 vi.mock("../../../../lib/workflow-runtime", () => ({
   getCurrentAccountId: () => getCurrentAccountId(),
-  getWorkflowRepository: vi.fn(() => ({ retryFailedWorkflowRun, getWorkflowRunSnapshot })),
+  getWorkflowRepository: vi.fn(() => ({ retryFailedWorkflowRun, getWorkflowRunSnapshot, getAccountSetting: async () => null })),
   resolveQueueStorage: (...args: unknown[]) => resolveQueueStorage(...args),
   checkQueueDiscovery: (...args: unknown[]) => checkQueueDiscovery(...args),
 }));

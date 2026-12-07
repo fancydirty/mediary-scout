@@ -3,6 +3,7 @@ import { agentApiGuard } from "../../../../lib/agent-api/guard";
 import { acquireMedia, type AcquireInput } from "../../../../lib/agent-api/acquire";
 import { assertNotDemoFromEnv } from "../../../../lib/demo-mode";
 import { getOwnerAccountId } from "../../../../lib/agent-api/owner";
+import { isRemoteAcquisitionReceipt } from "../../../../lib/sync/acquisition-router";
 
 export async function POST(request: NextRequest) {
   await connection();
@@ -38,5 +39,5 @@ export async function POST(request: NextRequest) {
   if (result.status === "not_found") {
     return NextResponse.json(result, { status: 404 });
   }
-  return NextResponse.json(result);
+  return NextResponse.json(result, { status: isRemoteAcquisitionReceipt(result) ? 202 : 200 });
 }

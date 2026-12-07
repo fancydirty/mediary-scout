@@ -4,6 +4,7 @@ import { isDemoMode } from "../../../../lib/demo-mode";
 import { resolveCurrentIsOwner } from "../../../../lib/settings-attention-server";
 import { isSameOriginMutation, readBoundedBodyBytes } from "../../../../lib/subtitle-api-auth";
 import { pairMediarySync } from "../../../../lib/sync";
+import { pairingFailureMessage, syncHttpStatus } from "../mutation";
 
 const headers = { "Cache-Control": "no-store" };
 const inputSchema = z.object({
@@ -43,12 +44,10 @@ export async function POST(request: NextRequest) {
     });
     if (!result.ok) {
       // Only return fixed copy; never echo an error containing the supplied key.
-      const isUpstream = /^(remote_|sync_failed$|not_wired$)/.test(result.code);
-      const message = isUpstream ? "暂时无法连接 Mediary Sync 服务器，请稍后重试。"
-        : result.code === "vault_not_found" ? "未找到该密钥对应的云端同步库，请确认首台设备已开启同步并完成首次推送。"
-        : result.code === "invalid_endpoint" ? "自定义同步服务必须使用公网 HTTPS 地址，除非部署方已明确允许。"
-        : "无法接入同步库，请检查配对信息和同步服务地址。";
-      return NextResponse.json({ ok: false, code: result.code, message }, { status: isUpstream ? 502 : 400, headers });
+      const status = syncHttpStatus(result);
+      const message = Object.hasOwn(pairingFailureMessage, result.code) ? pairingFailureMessage[result.code]
+        : status === 502 ? "暂时无法连接同步组服务器，请稍后重试。" : "无法加入同步组，请检查邀请码和同步服务地址。";
+      return NextResponse.json({ ok: false, code: result.code, message }, { status, headers });
     }
     return NextResponse.json({ ok: true, status: result.status }, { headers });
   } catch {

@@ -4,6 +4,7 @@ import { isDemoMode } from "../../../../lib/demo-mode";
 import { resolveCurrentIsOwner } from "../../../../lib/settings-attention-server";
 import { isSameOriginMutation, readBoundedBodyBytes } from "../../../../lib/subtitle-api-auth";
 import { enableMediarySync } from "../../../../lib/sync";
+import { syncHttpStatus } from "../mutation";
 
 const headers = { "Cache-Control": "no-store" };
 const inputSchema = z.object({
@@ -39,7 +40,7 @@ export async function POST(request: NextRequest) {
       ...(role !== undefined ? { role } : {}),
       ...(driveModes !== undefined ? { driveModes } : {}),
     });
-    const status = result.ok ? 200 : /^(remote_|sync_failed$|not_wired$)/.test(result.code) ? 502 : 400;
+    const status = syncHttpStatus(result);
     return NextResponse.json(result, { status, headers });
   } catch {
     // Never log or return exceptions from operations that handle key material.

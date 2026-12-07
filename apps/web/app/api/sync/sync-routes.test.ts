@@ -2,6 +2,9 @@ import { NextRequest, connection } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SyncPairingReveal, SyncStatusSnapshot } from "../../../lib/sync-types";
 import { POST as driveMode } from "./drive-mode/route";
+import { POST as evictDevice } from "./evict-device/route";
+import { POST as cancelOrder } from "./cancel-order/route";
+import { POST as dismissNotice } from "./dismiss-notice/route";
 import { POST as enable } from "./enable/route";
 import { POST as pair } from "./pair/route";
 import { POST as reveal } from "./reveal/route";
@@ -24,6 +27,9 @@ const mocks = vi.hoisted(() => ({
     setMediarySyncDriveMode: vi.fn(),
     unlinkMediarySync: vi.fn(),
     rotateMediarySyncKey: vi.fn(),
+    evictMediarySyncDevice: vi.fn(),
+    cancelMediarySyncOrder: vi.fn(),
+    dismissMediarySyncNotice: vi.fn(),
   },
 }));
 vi.mock("next/server", async (importOriginal) => ({
@@ -71,6 +77,9 @@ const mutations = [
   { path: "drive-mode", handler: driveMode, service: "setMediarySyncDriveMode", input: { storageId: "drive1", credentialMode: "local_override" }, output: ok },
   { path: "unlink", handler: unlink, service: "unlinkMediarySync", input: { wipeRemoteVault: true }, output: { ok: true, status: { ...snapshot, enabled: false } } },
   { path: "rotate", handler: rotate, service: "rotateMediarySyncKey", input: { wipePreviousRemoteVault: true }, output: withReveal },
+  { path: "evict-device", handler: evictDevice, service: "evictMediarySyncDevice", input: { deviceId: "device-2" }, output: ok },
+  { path: "cancel-order", handler: cancelOrder, service: "cancelMediarySyncOrder", input: { key: "acquire:115:abc:movie:42" }, output: ok },
+  { path: "dismiss-notice", handler: dismissNotice, service: "dismissMediarySyncNotice", input: undefined, output: ok },
 ] as const;
 const endpoints = [
   { path: "status", handle: status },
@@ -156,6 +165,9 @@ it.each([
   ["drive-mode", driveMode, "setMediarySyncDriveMode", [{ credentialMode: "synced" }, { storageId: "  ", credentialMode: "synced" }, { storageId: "s", credentialMode: "global" }]],
   ["unlink", unlink, "unlinkMediarySync", ["{", { wipeRemoteVault: "false" }, { wipeRemoteVault: null }]],
   ["rotate", rotate, "rotateMediarySyncKey", [{ wipePreviousRemoteVault: 1 }, { wipePreviousRemoteVault: null }]],
+  ["evict-device", evictDevice, "evictMediarySyncDevice", [undefined, {}, { deviceId: " " }, { deviceId: 1 }]],
+  ["cancel-order", cancelOrder, "cancelMediarySyncOrder", [undefined, {}, { key: "patrol" }, { key: 1 }]],
+  ["dismiss-notice", dismissNotice, "dismissMediarySyncNotice", ["null", "{"]],
 ] as const)("%s rejects malformed input without calling the service", async (path, handler, service, badInputs) => {
   for (const input of badInputs) {
     expect(await check(await handler(request(path, input)), 400)).toMatchObject({ ok: false, code: "invalid_input" });
@@ -191,7 +203,7 @@ it("pair maps upstream reachability errors to 502 without echoing the supplied k
 it("gives actionable missing-vault feedback without echoing the supplied key", async () => {
   mocks.services.pairMediarySync.mockResolvedValueOnce({ ok: false, code: "vault_not_found", message: pairing.formattedKey });
   const result = await check(await pair(request("pair", { keyOrUri: pairing.formattedKey })), 400);
-  expect(result).toMatchObject({ ok: false, code: "vault_not_found", message: expect.stringContaining("首台设备") });
+  expect(result).toMatchObject({ ok: false, code: "vault_not_found", message: expect.stringContaining("创建它的设备") });
   expect(JSON.stringify(result)).not.toContain(pairing.formattedKey);
 });
 
@@ -203,5 +215,18 @@ it.each([
     const error = { ok: false, code, message: "同步服务不可用" };
     mocks.services[service].mockResolvedValueOnce(error);
     expect(await check(await handler(request(path)), httpStatus)).toEqual(error);
+  }
+});
+
+it.each([
+  ["enable", enable, "enableMediarySync", {}],
+  ["pair", pair, "pairMediarySync", { keyOrUri: pairing.formattedKey }],
+] as const)("%s maps entitlement, roster and authorization refusals", async (path, handler, service, input) => {
+  for (const [code, status] of [["payment_required", 402], ["device_limit_reached", 403], ["device_evicted", 403],
+    ["demo_mode", 403], ["unauthorized", 401], ["remote_unreachable", 502], ["remote_http_error", 502]] as const) {
+    mocks.services[service].mockResolvedValueOnce({ ok: false, code, message: "同步组操作未完成" });
+    const body = await check(await handler(request(path, input)), status);
+    expect(body).toMatchObject({ ok: false, code });
+    expect(JSON.stringify(body)).not.toContain(pairing.formattedKey);
   }
 });

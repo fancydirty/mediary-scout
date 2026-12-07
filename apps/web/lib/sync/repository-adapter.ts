@@ -10,7 +10,8 @@ import {
   type SyncApplyBatch, type SyncCheckpoint, type SyncCollection, type SyncEnvelope, type SyncPushReceipt,
   type SyncStorageAdapter, type WorkspacePayload,
 } from "@media-track/workflow/sync";
-import { CONFIG_KEY, Projection, entity, projectEpisodeChanges, wireHash } from "./projection";
+import { CONFIG_KEY, Projection, entity, isShareablePublicConnector, projectEpisodeChanges, wireHash } from "./projection";
+import { objectValue } from "./drive-policy";
 import { applyWorkspaceProjection } from "./workspace";
 
 const payloadHash = (payload: unknown) => wireHash(canonicalJsonStringify(payload));
@@ -22,6 +23,28 @@ const UNPROJECTED = null;
 
 export class SyncLocalRaceError extends Error {
   constructor() { super("Local data changed during sync; retry the cycle"); }
+}
+
+/** Commit a runtime-authored record without advancing the feed cursor. A CAS
+ * receipt and its local execution metadata must become visible together. */
+export async function commitRuntimeRecord(input: {
+  repo: WorkflowRepository; accountId: string; expectedConfig: string;
+  nextConfig?: string; coll: "device" | "lease"; envelope: SyncEnvelope;
+  prior?: SyncStateRow | undefined; remoteRev: number; acknowledged: boolean;
+}): Promise<void> {
+  const { repo, accountId, expectedConfig, nextConfig, coll, envelope, prior, remoteRev, acknowledged } = input;
+  const expected = await repo.readSyncProjection?.(accountId);
+  const configRow = expected?.account_settings.find(row => row.key === CONFIG_KEY);
+  if (!expected || !configRow || configRow.value !== expectedConfig) throw new SyncLocalRaceError();
+  const localHash = envelopeHash(envelope);
+  const changes: SyncProjectionCommit["changes"] = nextConfig === undefined ? [] : [{
+    table: "account_settings", before: configRow, after: { ...configRow, value: nextConfig },
+  }];
+  if (!await repo.commitSyncProjection?.({ accountId, expected, changes, states: [{
+    accountId, coll, logicalKey: envelope.logicalKey, remoteRev, localHash, projectionHash: null,
+    pushedHash: acknowledged ? localHash : prior?.pushedHash ?? null, envelopeJson: canonicalJsonStringify(envelope),
+    updatedAt: updatedAt(envelope.hlc), expectedLocalHash: prior?.localHash ?? null,
+  }] })) throw new SyncLocalRaceError();
 }
 
 /** The SQL backends implement the same guarded transaction over the live tables,
@@ -143,8 +166,17 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
 
   async listDirtyRecords(): Promise<LocalSyncRecord[]> {
     const dirty: LocalSyncRecord[] = [];
-    for (const row of this.states.values()) if (isSyncCollection(row.coll) && row.localHash !== row.pushedHash) {
-      dirty.push(localRecord(row.coll, row));
+    const projected = this.projection.collect();
+    for (const [id, row] of this.states) if (isSyncCollection(row.coll) && row.localHash !== row.pushedHash) {
+      const record = localRecord(row.coll, row);
+      // A pre-upgrade dirty row must not leak credentials even if it no longer
+      // has a projection baseline from which to author a tombstone.
+      if (!record.envelope.deleted && (row.coll === "connector" || row.coll === "connector_secret")) {
+        if (!projected.has(id)) continue;
+        if (row.coll === "connector" && !isShareablePublicConnector(objectValue(record.envelope.payload))) continue;
+        if (row.coll === "connector_secret" && objectValue(projected.get(id)?.payload).origin !== objectValue(record.envelope.payload).origin) continue;
+      }
+      dirty.push(record);
     }
     return dirty;
   }
