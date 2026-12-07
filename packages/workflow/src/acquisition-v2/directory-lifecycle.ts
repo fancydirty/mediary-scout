@@ -106,9 +106,11 @@ export async function bindRecoveryDirectories(
     );
   }
   const children = await pace(() => input.executor.listChildDirectories(input.showDirectoryId));
-  if (categories.size > 0 && !children.some((child) => child.id === input.stagingDirectoryId)) {
+  // A sibling Season NN directory is reachable too, but never an adopted staging
+  // handle: discardStaging would otherwise be able to trash the library folder.
+  if (categories.size > 0 && !children.some((child) => child.id === input.stagingDirectoryId && /^staging-.+$/.test(child.name))) {
     throw new Error(
-      `STAGING_RECOVERY_UNREACHABLE: staging dir ${input.stagingDirectoryId} is no longer under show dir ${input.showDirectoryId}`,
+      `STAGING_RECOVERY_UNREACHABLE: directory ${input.stagingDirectoryId} is not a staging dir under show dir ${input.showDirectoryId}`,
     );
   }
   const seasonDirectoryIds: Record<number, string> = {};
