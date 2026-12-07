@@ -66,6 +66,7 @@ import { PatrolNowButton } from "../../components/patrol-now-button";
 import { SettingsTabs } from "../../components/settings-tabs";
 import { AccessPasswordSection } from "../../components/settings/access-password-section";
 import { MediaServerRefreshSection } from "../../components/settings/media-server-refresh-section";
+import { SyncSection } from "../../components/settings/sync-section";
 import { UpdateSection } from "../../components/settings/update-section";
 import { SettingsActionInbox } from "../../components/settings-action-inbox";
 import {
@@ -121,6 +122,7 @@ function SectionSkeleton({ fullWidth = false }: { fullWidth?: boolean }) {
     <div
       className={`${fullWidth ? "w-full" : "m2-form-col"} h-44 animate-pulse rounded-[20px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)]`}
       aria-hidden
+      data-settings-placeholder
     />
   );
 }
@@ -142,23 +144,7 @@ export default function SettingsPage({
           </p>
         </header>
 
-        {isDemoMode() ? (
-          <div className="m2-card">
-            <p className="m-0 text-sm leading-relaxed text-[var(--m2-ink-2)]">
-              这是只读演示站，不提供网盘连接、登录与任何写入设置。想真正使用（连 夸克/UC/115/光鸭/123/天翼、配大模型
-              Key、自定义画质与通知）请{" "}
-              <a
-                href="https://github.com/fancydirty/mediary-scout"
-                target="_blank"
-                rel="noreferrer"
-                className="text-[var(--m2-accent-text)] underline underline-offset-4 hover:opacity-90"
-              >
-                自部署
-              </a>
-              。
-            </p>
-          </div>
-        ) : (
+        <SettingsModeContent>
           <>
             <Suspense fallback={null}>
               <SettingsAttentionSection searchParams={searchParams} />
@@ -179,6 +165,11 @@ export default function SettingsPage({
                       <MediaServerRefreshSection />
                     </Suspense>
                   </>
+                }
+                sync={
+                  <Suspense fallback={<SectionSkeleton />}>
+                    <SyncSection />
+                  </Suspense>
                 }
                 services={
                   <>
@@ -219,7 +210,7 @@ export default function SettingsPage({
               />
             </Suspense>
           </>
-        )}
+        </SettingsModeContent>
       </div>
     </div>
   );
@@ -238,6 +229,28 @@ export default function SettingsPage({
     >
       <SettingsWorkspaceShell searchParams={searchParams}>{content}</SettingsWorkspaceShell>
     </Suspense>
+  );
+}
+
+async function SettingsModeContent({ children }: { children: React.ReactNode }) {
+  await connection();
+  if (!isDemoMode()) return children;
+  return (
+    <div className="m2-card">
+      <p className="m-0 text-sm leading-relaxed text-[var(--m2-ink-2)]">
+        这是只读演示站，不提供网盘连接、登录与任何写入设置。想真正使用（连 夸克/UC/115/光鸭/123/天翼、配大模型
+        Key、自定义画质与通知）请{" "}
+        <a
+          href="https://github.com/fancydirty/mediary-scout"
+          target="_blank"
+          rel="noreferrer"
+          className="text-[var(--m2-accent-text)] underline underline-offset-4 hover:opacity-90"
+        >
+          自部署
+        </a>
+        。
+      </p>
+    </div>
   );
 }
 

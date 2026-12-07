@@ -36,6 +36,9 @@ describe("settingsTabQuery", () => {
   it("写 tab 且保留既有参数（w 工作区）", () => {
     expect(settingsTabQuery(new URLSearchParams("w=abc"), "patrol")).toBe("tab=patrol&w=abc");
   });
+  it("writes a sync deep link while preserving workspace context", () => {
+    expect(settingsTabQuery(new URLSearchParams("tab=update&w=abc"), "sync")).toBe("tab=sync&w=abc");
+  });
   it("默认 tab 时删掉 tab 参数保持 URL 干净", () => {
     expect(settingsTabQuery(new URLSearchParams("tab=patrol&w=abc"), "drives")).toBe("w=abc");
   });
@@ -52,11 +55,22 @@ describe("update tab", () => {
   });
 });
 
+describe("sync tab", () => {
+  it("fails closed until sync content streams, independently of update", () => {
+    expect(resolveSettingsTab("sync", {})).toBe("drives");
+    expect(resolveSettingsTab("sync", { sync: false, update: true })).toBe("drives");
+    expect(resolveSettingsTab("sync", { sync: true })).toBe("sync");
+    expect(resolveSettingsTab("sync", true)).toBe("drives");
+    expect(resolveSettingsTab("update", { sync: true })).toBe("drives");
+  });
+});
+
 describe("SETTINGS_TABS", () => {
-  it("五个 tab、顺序与标签固定", () => {
+  it("六个 tab、顺序与标签固定", () => {
     expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual([
       "drives",
       "playback",
+      "sync",
       "services",
       "patrol",
       "update",
@@ -64,13 +78,14 @@ describe("SETTINGS_TABS", () => {
     expect(SETTINGS_TABS.map((tab) => tab.label)).toEqual([
       "网盘",
       "播放与直连",
+      "多端同步",
       "AI 与服务",
       "巡检与提醒",
       "更新与安全",
     ]);
   });
 
-  it("仅观察 update tab 是否有内容", () => {
-    expect([...OBSERVED_SETTINGS_TABS]).toEqual(["update"]);
+  it("仅观察 sync 和 update tab 是否有内容", () => {
+    expect([...OBSERVED_SETTINGS_TABS]).toEqual(["sync", "update"]);
   });
 });

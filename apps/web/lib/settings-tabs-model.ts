@@ -3,6 +3,7 @@
 export const SETTINGS_TABS = [
   { id: "drives", label: "网盘" },
   { id: "playback", label: "播放与直连" },
+  { id: "sync", label: "多端同步" },
   { id: "services", label: "AI 与服务" },
   { id: "patrol", label: "巡检与提醒" },
   { id: "update", label: "更新与安全" },
@@ -20,10 +21,9 @@ const TAB_IDS = new Set<string>(SETTINGS_TABS.map((tab) => tab.id));
  * → hide). See the MutationObserver in `settings-tabs.tsx` for why the flag
  * cannot simply be read from env at build time.
  *
- * Update renders null in demo mode, so the observed mechanism keeps the read-only
- * demo shell from exposing empty security controls.
+ * Sync and update can render null, so the rail never exposes empty controls.
  */
-export const OBSERVED_SETTINGS_TABS = ["update"] as const;
+export const OBSERVED_SETTINGS_TABS = ["sync", "update"] as const;
 
 export type ObservedSettingsTabId = (typeof OBSERVED_SETTINGS_TABS)[number];
 

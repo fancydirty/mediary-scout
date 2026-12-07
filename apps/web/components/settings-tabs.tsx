@@ -19,14 +19,15 @@ function isObserved(tab: SettingsTabId): tab is ObservedSettingsTabId {
 }
 
 /**
- * 设置页 tab 壳：五个 slot 常挂载（Suspense 流式照旧），按当前 tab 显隐。
+ * 设置页 tab 壳：六个 slot 常挂载（Suspense 流式照旧），按当前 tab 显隐。
  * - tab 状态 = ?tab=（原生 replaceState 软导航，保留 ?w）。
- * - 「更新与安全」的可见性不读服务端 flag（cacheComponents 会把 build 时的
- *   env 值烤进静态壳）：观察对应 slot 是否真的流出了内容（演示站渲染 null）。
+ * - 「多端同步」与「更新与安全」是否可见取决于服务端实际流出的内容，
+ *   不读取会被 cacheComponents 烤进静态壳的构建时 env 值。
  */
 export function SettingsTabs(props: {
   drives: ReactNode;
   playback: ReactNode;
+  sync: ReactNode;
   services: ReactNode;
   patrol: ReactNode;
   update: ReactNode;
@@ -53,7 +54,10 @@ export function SettingsTabs(props: {
       // 函数式更新：多个 observer 各自异步触发，读闭包里的旧 state 会互相覆盖。
       // 值未变时返回原对象，避免每次 mutation 都换引用触发无谓重渲染。
       const check = () => {
-        const next = node.childElementCount > 0;
+        // React streams templates and temporary fallbacks before the actual section.
+        const next = [...node.children].some(
+          (child) => !child.matches("template, script, [data-settings-placeholder]"),
+        );
         setObservedVisible((prev) => (prev[id] === next ? prev : { ...prev, [id]: next }));
       };
       check();
@@ -115,6 +119,7 @@ export function SettingsTabs(props: {
   const panels: Array<{ id: SettingsTabId; content: ReactNode }> = [
     { id: "drives", content: props.drives },
     { id: "playback", content: props.playback },
+    { id: "sync", content: props.sync },
     { id: "services", content: props.services },
     { id: "patrol", content: props.patrol },
     { id: "update", content: props.update },

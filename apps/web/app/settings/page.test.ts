@@ -1,5 +1,6 @@
 import { InMemoryWorkflowRepository } from "@media-track/workflow";
-import { isValidElement, type ReactElement } from "react";
+import { Suspense, isValidElement, type ReactElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const ACCOUNT_ID = "acct_settings_test";
@@ -125,6 +126,34 @@ describe("SettingsPage top-level fail-closed auth gate", () => {
     await shell.type(shell.props);
     expect(state.redirect).not.toHaveBeenCalled();
     expect(state.resolveGlobalWorkspace).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("SettingsPage sync slot", () => {
+  it("streams SyncSection into the owner tabs with a non-content placeholder", async () => {
+    state.demo = false;
+    const { default: SettingsPage } = await import("./page");
+    const { SettingsTabs } = await import("../../components/settings-tabs");
+    const { SyncSection } = await import("../../components/settings/sync-section");
+    const page = SettingsPage({ searchParams: Promise.resolve({}) });
+    const tabs = findSettingsElement(page, (el) => el.type === SettingsTabs);
+    const slot = tabs?.props.sync;
+    if (!isValidElement<{ children: unknown; fallback: ReactElement }>(slot)) throw new Error("Expected sync slot");
+    expect(slot.type).toBe(Suspense);
+    expect(findSettingsElement(slot, (el) => el.type === SyncSection)).toBeDefined();
+    expect(renderToStaticMarkup(slot.props.fallback)).toContain("data-settings-placeholder");
+  });
+
+  it("selects the readonly content at request time, not when constructing the shell", async () => {
+    state.demo = false;
+    const { default: SettingsPage } = await import("./page");
+    const page = SettingsPage({ searchParams: Promise.resolve({ w: "test", tab: "sync" }) });
+    state.demo = true;
+    const mode = findSettingsElement(page, (el) => typeof el.type === "function" && el.type.name === "SettingsModeContent");
+    if (!mode || typeof mode.type !== "function") throw new Error("Expected request-time settings mode gate");
+    const result = await (mode.type as (props: unknown) => Promise<ReactElement>)(mode.props);
+    expect(renderToStaticMarkup(result)).toContain("这是只读演示站");
+    expect(renderToStaticMarkup(result)).not.toContain("多端同步");
   });
 });
 
