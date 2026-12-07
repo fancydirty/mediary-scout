@@ -544,4 +544,177 @@ describe("assignSeasonDirectoryFiles — season-level deterministic fallbacks", 
     });
     expect(res.size).toBe(0);
   });
+
+  it("offset-maps merged-season and split-cour sub-season packs (Season 2, S2, Part 2, Cour 2, S02E01..N)", () => {
+    const codes24 = Array.from({ length: 24 }, (_, i) => `S01E${String(i + 1).padStart(2, "0")}`);
+    const pad = (n: number) => String(n).padStart(2, "0");
+
+    // 1. Live landing of 《虚构推理》: DBD-Raws S1 [01..12] + UHA-WINGS&VCB-Studio Season 2 [01..12] (with Ma10p)
+    const s1Files = Array.from({ length: 12 }, (_, i) =>
+      vf(`s1_${i + 1}`, `[DBD-Raws][Kyokou Suiri S1][${pad(i + 1)}][1080P][BDRip][HEVC-10bit][FLAC].mkv`, 500_000_000),
+    );
+    const s2Files = Array.from({ length: 12 }, (_, i) =>
+      vf(
+        `s2_${i + 1}`,
+        `[UHA-WINGS&VCB-Studio] Kyokou Suiri Season 2 [${pad(i + 1)}][Ma10p_1080p][x265_flac].mkv`,
+        620_000_000,
+      ),
+    );
+    const kyokouLive = assignSeasonDirectoryFiles({
+      seasonNumber: 1,
+      targetCodes: codes24,
+      knownSeasonCodes: new Set(codes24),
+      allowFallback: true,
+      videoFiles: [...s1Files, ...s2Files.slice().reverse()],
+    });
+    expect(kyokouLive.size).toBe(24);
+    expect(kyokouLive.get("S01E01")?.map((f) => f.id)).toEqual(["s1_1"]);
+    expect(kyokouLive.get("S01E12")?.map((f) => f.id)).toEqual(["s1_12"]);
+    expect(kyokouLive.get("S01E13")?.map((f) => f.id)).toEqual(["s2_1"]);
+    expect(kyokouLive.get("S01E24")?.map((f) => f.id)).toEqual(["s2_12"]);
+
+    // 2. Backfill pass: S01E01..E12 already present via existingFileIds, only S01E13..E24 missing
+    const kyokouBackfill = assignSeasonDirectoryFiles({
+      seasonNumber: 1,
+      targetCodes: codes24.slice(12),
+      knownSeasonCodes: new Set(codes24),
+      existingFileIds: new Set(s1Files.map((f) => f.id)),
+      allowFallback: true,
+      videoFiles: [...s1Files, ...s2Files],
+    });
+    expect(kyokouBackfill.size).toBe(12);
+    expect(kyokouBackfill.get("S01E13")?.map((f) => f.id)).toEqual(["s2_1"]);
+    expect(kyokouBackfill.get("S01E24")?.map((f) => f.id)).toEqual(["s2_12"]);
+
+    // 3. `[Show S2][01..03]`, `Part 1 + Part 2 [01..03]`, `Cour 2 - 01..03`, and explicit `S02E01..03`
+    const codes6 = ["S01E01", "S01E02", "S01E03", "S01E04", "S01E05", "S01E06"];
+    const s2Bracket = assignSeasonDirectoryFiles({
+      seasonNumber: 1,
+      targetCodes: codes6,
+      allowFallback: true,
+      videoFiles: [
+        ...[1, 2, 3].map((n) => vf(`a${n}`, `[DBD-Raws][Anime S1][0${n}][1080P].mkv`)),
+        ...[1, 2, 3].map((n) => vf(`b${n}`, `[DBD-Raws][Anime S2][0${n}][1080P].mkv`)),
+      ],
+    });
+    expect(s2Bracket.get("S01E01")?.map((f) => f.id)).toEqual(["a1"]);
+    expect(s2Bracket.get("S01E04")?.map((f) => f.id)).toEqual(["b1"]);
+    expect(s2Bracket.get("S01E06")?.map((f) => f.id)).toEqual(["b3"]);
+
+    const partSplit = assignSeasonDirectoryFiles({
+      seasonNumber: 1,
+      targetCodes: codes6,
+      allowFallback: true,
+      videoFiles: [
+        ...[1, 2, 3].map((n) => vf(`p1_${n}`, `[Sub] Spy x Family Part 1 [0${n}][1080p].mkv`)),
+        ...[1, 2, 3].map((n) => vf(`p2_${n}`, `[Sub] Spy x Family Part 2 [0${n}][1080p].mkv`)),
+      ],
+    });
+    expect(partSplit.get("S01E02")?.map((f) => f.id)).toEqual(["p1_2"]);
+    expect(partSplit.get("S01E04")?.map((f) => f.id)).toEqual(["p2_1"]);
+    expect(partSplit.get("S01E06")?.map((f) => f.id)).toEqual(["p2_3"]);
+
+    const courAndExplicit = assignSeasonDirectoryFiles({
+      seasonNumber: 1,
+      targetCodes: codes6,
+      allowFallback: true,
+      videoFiles: [
+        ...[1, 2, 3].map((n) => vf(`c1_${n}`, `Show.S01E0${n}.1080p.mkv`)),
+        ...[1, 2, 3].map((n) => vf(`c2_${n}`, `[Sub] Show Cour 2 - 0${n} (1080p).mkv`)),
+      ],
+    });
+    expect(courAndExplicit.get("S01E04")?.map((f) => f.id)).toEqual(["c2_1"]);
+    expect(courAndExplicit.get("S01E06")?.map((f) => f.id)).toEqual(["c2_3"]);
+
+    const s02Explicit = assignSeasonDirectoryFiles({
+      seasonNumber: 1,
+      targetCodes: codes6,
+      allowFallback: true,
+      videoFiles: [
+        ...[1, 2, 3].map((n) => vf(`e1_${n}`, `Show.S01E0${n}.1080p.mkv`)),
+        ...[1, 2, 3].map((n) => vf(`e2_${n}`, `Show.S02E0${n}.1080p.mkv`)),
+      ],
+    });
+    expect(s02Explicit.get("S01E04")?.map((f) => f.id)).toEqual(["e2_1"]);
+    expect(s02Explicit.get("S01E06")?.map((f) => f.id)).toEqual(["e2_3"]);
+  });
+
+  it("refuses sub-season offset mapping when range starts at E01, has gaps, mismatches count, mixes markers, or precedes seasonNumber", () => {
+    // Starts at E01 with no prior bound episodes -> never offset-bind S02 into S01E01..E02
+    const atStart = assignSeasonDirectoryFiles({
+      seasonNumber: 1,
+      targetCodes: ["S01E01", "S01E02"],
+      allowFallback: true,
+      videoFiles: [vf("x1", "Show.S02E01.mkv"), vf("x2", "Show.S02E02.mkv")],
+    });
+    expect(atStart.size).toBe(0);
+
+    // Non-contiguous local episode numbers (1, 3 instead of 1, 2) -> rejected
+    const gapped = assignSeasonDirectoryFiles({
+      seasonNumber: 1,
+      targetCodes: ["S01E01", "S01E02", "S01E03"],
+      allowFallback: true,
+      videoFiles: [
+        vf("s1", "Show.S01E01.mkv"),
+        vf("s2_1", "[Sub] Show Season 2 [01][1080p].mkv"),
+        vf("s2_3", "[Sub] Show Season 2 [03][1080p].mkv"),
+      ],
+    });
+    expect([...gapped.keys()]).toEqual(["S01E01"]);
+
+    // Earlier season (Season 1) misfiled inside Season 2 -> never offset-bind backward
+    const earlierSeason = assignSeasonDirectoryFiles({
+      seasonNumber: 2,
+      targetCodes: ["S02E01", "S02E02", "S02E03"],
+      allowFallback: true,
+      videoFiles: [
+        vf("s2_1", "Show.S02E01.mkv"),
+        vf("s1_1", "[Sub] Show Season 1 [01][1080p].mkv"),
+        vf("s1_2", "[Sub] Show Season 1 [02][1080p].mkv"),
+      ],
+    });
+    expect([...earlierSeason.keys()]).toEqual(["S02E01"]);
+
+    // Stray unrelated unmapped non-extra video present alongside sub-season pack -> rejected
+    const withStray = assignSeasonDirectoryFiles({
+      seasonNumber: 1,
+      targetCodes: ["S01E01", "S01E02", "S01E03"],
+      allowFallback: true,
+      videoFiles: [
+        vf("s1", "Show.S01E01.mkv"),
+        vf("s2_1", "[Sub] Show Season 2 [01][1080p].mkv"),
+        vf("s2_2", "[Sub] Show Season 2 [02][1080p].mkv"),
+        vf("stray", "unknown_video.mkv"),
+      ],
+    });
+    expect([...withStray.keys()]).toEqual(["S01E01"]);
+
+    // Mixed follow-up sub-season markers (Season 2 + Cour 2) -> rejected
+    const mixedMarkers = assignSeasonDirectoryFiles({
+      seasonNumber: 1,
+      targetCodes: ["S01E01", "S01E02", "S01E03"],
+      allowFallback: true,
+      videoFiles: [
+        vf("s1", "Show.S01E01.mkv"),
+        vf("s2_1", "[Sub] Show Season 2 [01][1080p].mkv"),
+        vf("c2_2", "[Sub] Show Cour 2 [02][1080p].mkv"),
+      ],
+    });
+    expect([...mixedMarkers.keys()]).toEqual(["S01E01"]);
+
+    // Documentary `Part 2` and Chinese variety `第05期` remain direct episode numbers in Season 1
+    const doc = assignSeasonDirectoryFiles({
+      seasonNumber: 1,
+      targetCodes: ["S01E01", "S01E02", "S01E05"],
+      allowFallback: true,
+      videoFiles: [
+        vf("d1", "28.Up.Part.1.1984.1080p.mkv"),
+        vf("d2", "28.Up.Part.2.1984.1080p.mkv"),
+        vf("v5", "综艺节目.第05期.1080p.mkv"),
+      ],
+    });
+    expect(doc.get("S01E01")?.map((f) => f.id)).toEqual(["d1"]);
+    expect(doc.get("S01E02")?.map((f) => f.id)).toEqual(["d2"]);
+    expect(doc.get("S01E05")?.map((f) => f.id)).toEqual(["v5"]);
+  });
 });

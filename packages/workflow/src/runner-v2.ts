@@ -342,6 +342,209 @@ const RELEASE_DATE_RE = /(?:^|[^0-9])((?:19[5-9]|20\d)\d)[-._]?(0[1-9]|1[0-2])[-
 const CHINESE_ORDER_MARKER_RE =
   /([上中下])(?:集|篇)(?=$|[^A-Za-z0-9\u4e00-\u9fff])|(?:^|[\s._\-(（【\[])([上中下])(?:部)?(?=$|[\s._\-)）】\]]|[\s._-]+(?:(?:19|20)\d{2}|\d{3,4}[pi]|4[Kk]|Blu-?Ray|WEB|HDTV|[hx]\.?26[45]))/i;
 
+const CJK_SMALL_NUM_VALUES: Readonly<Record<string, number>> = {
+  一: 1,
+  二: 2,
+  两: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+};
+
+/** Part/Pt marker followed by a distinct episode number (e.g. `Part 2 [01]`, `Part 2 - 01`,
+ *  `Part 2 EP01`, `Part 2 第01话`), distinguishing split-cour anime from documentary episodes
+ *  like `28.Up.Part.2.1984.mkv` where `Part 2` itself is the episode number. */
+const SUB_SEASON_PART_WITH_EP_RE = new RegExp(
+  `(?:^|[^A-Za-z0-9])(?:Part|Pt)[\\s._-]*(?:0*([1-9])|(${ROMAN_TOKEN_SOURCE}))(?=[\\s._\\]\\)\\-–—]+(?:\\[\\s*0*\\d{1,3}\\s*\\]|[-–—]\\s*0*\\d{1,3}(?=$|[^A-Za-z0-9])|(?:EP|E)[\\s._-]*0*\\d{1,3}(?=$|[^A-Za-z0-9])|第\\s*0*\\d{1,3}\\s*(?:集|话|話|期|回)))`,
+  "i",
+);
+
+const EXPLICIT_SEASON_WORD_RE =
+  /(?:^|[^A-Za-z0-9])Season[\s._-]*0*([1-9]\d?)(?=$|[^A-Za-z0-9])|(?:^|[^A-Za-z0-9])([1-9]\d?)(?:st|nd|rd|th)[\s._-]*Season(?=$|[^A-Za-z0-9])/i;
+
+const CHINESE_SEASON_WORD_RE = /第\s*(?:0*([1-9]\d?)|([一二两三四五六七八九]))\s*季/;
+
+const STANDALONE_S_TAG_RE = /(?:^|[^A-Za-z0-9])[Ss]0*([1-9]\d?)(?=$|[^A-Za-z0-9])/;
+
+const COUR_MARKER_RE =
+  /(?:^|[^A-Za-z0-9])Cour[\s._-]*0*([1-9])(?=$|[^A-Za-z0-9])|(?:^|[^A-Za-z0-9])([1-9])(?:st|nd|rd|th)[\s._-]*Cour(?=$|[^A-Za-z0-9])/i;
+
+const SECOND_HALF_COUR_ZH_RE = /(?:下半季|后半季|後半季)/;
+
+function parseExplicitSeasonTag(stem: string): number | null {
+  const sEp = /(?:^|[^A-Za-z0-9])[Ss][Ee]?0*([1-9]\d?)[Ee]0*\d/.exec(stem);
+  if (sEp?.[1]) return Number(sEp[1]);
+  const word = EXPLICIT_SEASON_WORD_RE.exec(stem);
+  const wordNum = word?.[1] ?? word?.[2];
+  if (wordNum) {
+    const n = Number(wordNum);
+    if (n > 0 && n <= 30) return n;
+  }
+  const zh = CHINESE_SEASON_WORD_RE.exec(stem);
+  if (zh?.[1]) {
+    const n = Number(zh[1]);
+    if (n > 0 && n <= 30) return n;
+  } else if (zh?.[2]) {
+    return CJK_SMALL_NUM_VALUES[zh[2]] ?? null;
+  }
+  const sTag = STANDALONE_S_TAG_RE.exec(stem);
+  if (sTag?.[1]) {
+    const n = Number(sTag[1]);
+    if (n > 0 && n <= 30) return n;
+  }
+  return null;
+}
+
+/** Identify a follow-up sub-season / split-cour pack marker (`Season 2`, `S2`, `S02E..`,
+ *  `2nd Season`, `第2季`, `Part 2 [01]`, `Cour 2`, `下半季`) inside a merged TMDB season.
+ *  Never matches earlier seasons (`parsedSeason <= seasonNumber`) or bare title numerals (`三体2`). */
+function detectFollowUpSubSeasonKey(fileName: string | undefined, seasonNumber: number): string | null {
+  if (!fileName) return null;
+  const stem = fileName.replace(/\.[A-Za-z0-9]+$/, "").trim();
+  const explicitSeason = parseExplicitSeasonTag(stem);
+  if (explicitSeason !== null && explicitSeason > seasonNumber) {
+    return `season:${explicitSeason}`;
+  }
+  const malformed =
+    /(?:^|[^A-Za-z0-9])[Ss][Ee]?0*([1-9]\d?)[\s._-]+(?:([Ee][Pp]?)\s*)?(\d{1,4})(?=$|[^A-Za-z0-9])/.exec(stem);
+  if (malformed?.[1] && malformed[3]) {
+    const n = Number(malformed[1]);
+    const epNum = Number(malformed[3]);
+    if (n > seasonNumber && n <= 30 && epNum > 0 && (Boolean(malformed[2]) || !looksLikeReleaseYear(malformed[3], epNum))) {
+      return `season:${n}`;
+    }
+  }
+  const xSe = /(?:^|[^A-Za-z0-9])0*([1-9]\d?)[xX](\d{2,4})(?=$|[^A-Za-z0-9])/.exec(stem);
+  if (xSe?.[1] && xSe[2]) {
+    const n = Number(xSe[1]);
+    const epNum = Number(xSe[2]);
+    if (n > seasonNumber && n <= 30 && epNum > 0 && !looksLikeReleaseYear(xSe[2], epNum)) {
+      return `season:${n}`;
+    }
+  }
+  const partWithEp = SUB_SEASON_PART_WITH_EP_RE.exec(stem);
+  if (partWithEp) {
+    const partNum = partWithEp[1]
+      ? Number(partWithEp[1])
+      : partWithEp[2]
+        ? ROMAN_PART_VALUES[partWithEp[2].toUpperCase()] ?? 0
+        : 0;
+    if (partNum >= 2) return `part:${partNum}`;
+  }
+  const cour = COUR_MARKER_RE.exec(stem);
+  const courRaw = cour?.[1] ?? cour?.[2];
+  if (courRaw) {
+    const courNum = Number(courRaw);
+    if (courNum >= 2) return `cour:${courNum}`;
+  }
+  if (SECOND_HALF_COUR_ZH_RE.test(stem)) {
+    return "cour:2";
+  }
+  return null;
+}
+
+function extractDirectSubSeasonEpisode(stem: string): number | null {
+  const sEp = /[Ss]\d{1,2}[Ee]0*(\d{1,4})/.exec(stem);
+  if (sEp?.[1]) {
+    const n = Number(sEp[1]);
+    if (n > 0) return n;
+  }
+  const malformed =
+    /(?:^|[^A-Za-z0-9])[Ss][Ee]?\d{1,2}[\s._-]+(?:([Ee][Pp]?)\s*)?0*(\d{1,4})(?=$|[^A-Za-z0-9])/.exec(stem);
+  if (malformed?.[2]) {
+    const n = Number(malformed[2]);
+    if (n > 0 && (Boolean(malformed[1]) || !looksLikeReleaseYear(malformed[2], n))) return n;
+  }
+  const xSe = /(?:^|[^A-Za-z0-9])\d{1,2}[xX]0*(\d{2,4})(?=$|[^A-Za-z0-9])/.exec(stem);
+  if (xSe?.[1]) {
+    const n = Number(xSe[1]);
+    if (n > 0 && !looksLikeReleaseYear(xSe[1], n)) return n;
+  }
+  const epTag = /(?:^|[^A-Za-z0-9])(?:EP[\s._-]*|E\s*)0*(\d{1,4})(?=$|[^A-Za-z0-9])/i.exec(stem);
+  if (epTag?.[1]) {
+    const n = Number(epTag[1]);
+    if (n > 0 && !looksLikeReleaseYear(epTag[1], n)) return n;
+  }
+  const zh = /第\s*0*(\d{1,4})\s*(?:集|话|話|期|回)/.exec(stem);
+  if (zh?.[1]) {
+    const n = Number(zh[1]);
+    if (n > 0) return n;
+  }
+  const bracketed = [...stem.matchAll(/\[\s*0*(\d{1,3})\s*\]/g)];
+  if (bracketed.length === 1 && bracketed[0]?.[1]) {
+    const n = Number(bracketed[0][1]);
+    if (n > 0) return n;
+  }
+  return null;
+}
+
+/** Extract exact 1..N local episode numbers across a homogeneous sub-season pack. */
+function resolveContiguousSubSeasonPack(
+  files: readonly SeasonDirectoryVideoFile[],
+  expectedCount: number,
+): SeasonDirectoryVideoFile[] | null {
+  if (files.length !== expectedCount || expectedCount < 2) return null;
+  if (!files.every((f) => Boolean(f.name?.trim()))) return null;
+  const stems = files.map((f) => f.name!.replace(/\.[A-Za-z0-9]+$/, "").trim());
+
+  const validateAndOrder = (nums: readonly (number | null)[]): SeasonDirectoryVideoFile[] | null => {
+    const ordered = new Array<SeasonDirectoryVideoFile | undefined>(expectedCount);
+    for (let i = 0; i < files.length; i += 1) {
+      const n = nums[i];
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > expectedCount) return null;
+      if (ordered[n - 1] !== undefined) return null;
+      ordered[n - 1] = files[i]!;
+    }
+    return ordered.every((f): f is SeasonDirectoryVideoFile => f !== undefined) ? ordered : null;
+  };
+
+  const directOrder = validateAndOrder(stems.map((s) => extractDirectSubSeasonEpisode(s)));
+  if (directOrder) return directOrder;
+
+  const tokenLists = stems.map((s) => stripSeasonFileTechTokens(s).match(/\d+/g) ?? []);
+  const tokenCount = tokenLists[0]?.length ?? 0;
+  if (tokenCount >= 1 && tokenLists.every((t) => t.length === tokenCount)) {
+    const varyingIndices: number[] = [];
+    for (let i = 0; i < tokenCount; i += 1) {
+      if (new Set(tokenLists.map((t) => Number(t[i]))).size > 1) varyingIndices.push(i);
+    }
+    if (varyingIndices.length === 1) {
+      const v = varyingIndices[0]!;
+      return validateAndOrder(
+        tokenLists.map((t) => {
+          const raw = t[v]!;
+          return raw.length <= 4 ? Number(raw) : null;
+        }),
+      );
+    }
+  }
+  return null;
+}
+
+function parseContiguousEpisodeRange(codes: readonly string[]): { first: number; length: number } | null {
+  if (codes.length === 0) return null;
+  const nums: number[] = [];
+  let expectedSeason: number | null = null;
+  for (const code of codes) {
+    const m = /^S(\d+)E(\d+)$/i.exec(code);
+    if (!m?.[1] || !m[2]) return null;
+    const s = Number(m[1]);
+    const e = Number(m[2]);
+    if (expectedSeason === null) expectedSeason = s;
+    else if (s !== expectedSeason) return null;
+    nums.push(e);
+  }
+  nums.sort((a, b) => a - b);
+  for (let i = 1; i < nums.length; i += 1) {
+    if (nums[i] !== nums[i - 1]! + 1) return null;
+  }
+  return { first: nums[0]!, length: nums.length };
+}
+
 function looksLikeReleaseYear(rawDigits: string, num: number): boolean {
   return rawDigits.length === 4 && num >= 1900 && num <= 2099;
 }
@@ -429,6 +632,12 @@ export function classifySeasonFileEpisode(
         : { kind: "other_season" };
     }
   }
+  // Explicit season word/tag naming a different season (`Season 2 [01]`, `2nd Season [01]`,
+  // `第2季 [01]`, `[Show S2][01]`): never collide with this season's episode numbers.
+  const explicitSeasonTag = parseExplicitSeasonTag(stem);
+  if (explicitSeasonTag !== null && explicitSeasonTag !== seasonNumber) {
+    return { kind: "other_season" };
+  }
   const bareDigits = /^0*(\d{1,4})$/.exec(stem);
   if (bareDigits?.[1]) {
     const epNum = Number(bareDigits[1]);
@@ -453,7 +662,9 @@ export function classifySeasonFileEpisode(
     }
   }
   // Documentary / miniseries part notations: `28.Up.Part1.1984`, `49.up.Part.2.2005`, `Pt.III`, `Episode.2`.
-  const partMatch = PART_OR_EPISODE_RE.exec(stem);
+  // Skip when `Part N` is followed by its own distinct episode counter (`Part 2 [01]`, `Part 2 - 01`).
+  const isSplitCourPartWithEp = SUB_SEASON_PART_WITH_EP_RE.test(stem);
+  const partMatch = isSplitCourPartWithEp ? null : PART_OR_EPISODE_RE.exec(stem);
   if (partMatch?.[1]) {
     const epNum = Number(partMatch[1]);
     if (epNum > 0 && !looksLikeReleaseYear(partMatch[1], epNum)) {
@@ -566,6 +777,7 @@ export function assignSeasonDirectoryFiles(
   const explicitByCode = new Map<string, SeasonDirectoryVideoFile[]>();
   const heuristicByCode = new Map<string, SeasonDirectoryVideoFile[]>();
   const unmappedRaw: SeasonDirectoryVideoFile[] = [];
+  const followUpSubSeasonRaw: Array<{ file: SeasonDirectoryVideoFile; key: string }> = [];
   let largestMainSize = 0;
 
   for (const vf of input.videoFiles) {
@@ -577,8 +789,29 @@ export function assignSeasonDirectoryFiles(
     }
     if (input.existingFileIds?.has(vf.id)) continue;
 
+    const subSeasonKey = detectFollowUpSubSeasonKey(vf.name, input.seasonNumber);
     const classified = classifySeasonFileEpisode(vf.name, input.seasonNumber, vf.episodeCode);
-    if (classified.kind === "other_season") continue;
+    if (classified.kind === "other_season") {
+      if (subSeasonKey) {
+        followUpSubSeasonRaw.push({ file: vf, key: subSeasonKey });
+      }
+      continue;
+    }
+    const hasCanonicalSameSeasonCode =
+      classified.kind === "matched" &&
+      classified.confidence === "explicit" &&
+      /[Ss]\d{1,2}[Ee]\d/.test(vf.name ?? "");
+    if (
+      !hasCanonicalSameSeasonCode &&
+      subSeasonKey &&
+      (subSeasonKey.startsWith("part:") || subSeasonKey.startsWith("cour:"))
+    ) {
+      // Split-cour pack inside the same TMDB season (e.g. `Part 2 [01..12]`, `Cour 2 [01..12]`).
+      // Keep out of regular `S01E01..E12` slots so it cannot collide with Part 1,
+      // while letting already-canonical `Cour 2 S01E13` names bind directly.
+      followUpSubSeasonRaw.push({ file: vf, key: subSeasonKey });
+      continue;
+    }
     if (classified.kind === "unmapped") {
       unmappedRaw.push(vf);
       continue;
@@ -659,6 +892,41 @@ export function assignSeasonDirectoryFiles(
             pool = pool.filter((f) => !resolvedIds.has(f.id));
             remainingCodes = [...targetSet].filter((c) => !assigned.has(c)).sort(compareEpisodeCodes);
           }
+        }
+      }
+    }
+
+    // 1.5. Merged-season / split-cour sub-season offset pack (common for anime on TMDB,
+    // e.g. `Kyokou Suiri S1 [01..12]` + `Season 2 [01..12]` landed inside a 24-ep Season 01).
+    // Fires ONLY when:
+    // - earlier episodes of this season are already bound (assigned now or present in existingFileIds);
+    // - remainingCodes is a contiguous >= 2 block starting strictly after E01 (e.g. E13..E24);
+    // - zero unrelated unmapped videos remain in `pool`;
+    // - every follow-up sub-season file shares one identical marker (`season:2` / `part:2` / `cour:2`)
+    //   and resolves to the exact contiguous local sequence `1..N` (`N === remainingCodes.length`).
+    const subSeasonPool =
+      largestMainSize >= MAIN_VIDEO_THRESHOLD_BYTES
+        ? followUpSubSeasonRaw.filter((x) => (x.file.sizeBytes || 0) >= SAMPLE_FILTER_BYTES)
+        : [...followUpSubSeasonRaw];
+    const hasPriorBound = assigned.size > 0 || (input.existingFileIds?.size ?? 0) > 0;
+    if (
+      hasPriorBound &&
+      pool.length === 0 &&
+      remainingCodes.length >= 2 &&
+      subSeasonPool.length === remainingCodes.length
+    ) {
+      const range = parseContiguousEpisodeRange(remainingCodes);
+      const distinctKeys = new Set(subSeasonPool.map((x) => x.key));
+      if (range && range.first > 1 && distinctKeys.size === 1) {
+        const ordered = resolveContiguousSubSeasonPack(
+          subSeasonPool.map((x) => x.file),
+          remainingCodes.length,
+        );
+        if (ordered) {
+          for (let i = 0; i < ordered.length; i += 1) {
+            assigned.set(remainingCodes[i]!, [ordered[i]!]);
+          }
+          remainingCodes = [];
         }
       }
     }
