@@ -23,21 +23,16 @@ import type { ConnectedStorage } from "./account-credentials.js";
 import type { EpisodeCopy } from "./domain.js";
 import type { StorageExecutor } from "./ports.js";
 import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
-import { inferSeasonFileEpisodeCode } from "./runner-v2.js";
+import {
+  assignSeasonDirectoryFiles,
+  filterOutTinySamples,
+  isExtraOrTrailerFileName,
+  sortVideosDesc,
+} from "./runner-v2.js";
 import { isBrandStorageAuthError } from "./storage-auth-error.js";
 
 const DEFAULT_PER_DRIVE_DELAY_MS = 150;
-const MAIN_VIDEO_THRESHOLD_BYTES = 100 * 1024 * 1024;
-const SAMPLE_FILTER_BYTES = 20 * 1024 * 1024;
 const BACKFILL_RUN_ID = "virtual_emby_backfill";
-const EXTRA_OR_TRAILER_RE =
-  /(?:^|[\s._\-[\]()])(?:trailer|teaser|sample|featurette|behind[\s._-]*the[\s._-]*scenes|making[\s._-]*of|deleted[\s._-]*scenes?|bonus|extras?|preview|promo|ncop|nced)(?:$|[\s._\-[\]()])|(?:预告片?|花絮|片花|特辑|幕后|删减片段|彩蛋)/i;
-
-function isExtraOrTrailerFileName(name: string | undefined): boolean {
-  if (!name) return false;
-  const stem = name.replace(/\.[A-Za-z0-9]+$/, "");
-  return EXTRA_OR_TRAILER_RE.test(stem);
-}
 
 export interface VirtualEmbyUnindexedCounts {
   unindexedSeasons: number;
@@ -63,9 +58,15 @@ export interface VirtualEmbyBackfillResult extends VirtualEmbyBackfillProgress {
 interface CandidateSeason {
   state: TrackedSeasonState;
   storage: ConnectedStorage;
-  /** Episode codes that already have ANY `episode_copies` row (present OR missing_on_drive)
+  /** Episode codes that already have ANY valid `present` copy OR `missing_on_drive` tombstone
    *  on `(state.season.id, storage.id)`. Never overwritten or resurrected. */
   existingCodes: Set<string>;
+  /** Existing valid `present` file IDs per episode code so already-indexed files are never
+   *  reused by season-level fallback, and drifted directories disable fallback safely. */
+  existingPresentCopies: Array<{ episodeCode: string; fileIds: string[] }>;
+  /** True when this `(season, storage)` has any `missing_on_drive` tombstone; disables
+   *  unmapped positional fallback so a re-uploaded opaque file never resurrects a tombstone. */
+  hasMissingOnDriveTombstone: boolean;
 }
 
 function selectCandidateSeasons(
@@ -95,9 +96,16 @@ function selectCandidateSeasons(
   if (eligible.length === 0) return [];
 
   // Index existing copies by (trackedSeasonId, storageId) -> Set<episodeCode>
-  // Note: includes BOTH `present` and `missing_on_drive` rows so tombstones are never resurrected.
+  // Note: includes valid `present` rows and ALL `missing_on_drive` tombstones (so tombstones
+  // are never resurrected), while treating `present` rows with empty `fileIds` (`[]`) as
+  // unindexed so backfill can automatically repair them.
   const existingCodesBySeasonStorage = new Map<string, Set<string>>();
+  const existingPresentBySeasonStorage = new Map<string, Array<{ episodeCode: string; fileIds: string[] }>>();
+  const tombstoneKeys = new Set<string>();
   for (const copy of existingCopies) {
+    if (copy.fileStatus !== "missing_on_drive" && copy.fileIds.length === 0) {
+      continue;
+    }
     const key = `${copy.trackedSeasonId}::${copy.storageId}`;
     let set = existingCodesBySeasonStorage.get(key);
     if (!set) {
@@ -105,16 +113,28 @@ function selectCandidateSeasons(
       existingCodesBySeasonStorage.set(key, set);
     }
     set.add(copy.episodeCode);
+    if (copy.fileStatus === "missing_on_drive") {
+      tombstoneKeys.add(key);
+    } else {
+      let list = existingPresentBySeasonStorage.get(key);
+      if (!list) {
+        list = [];
+        existingPresentBySeasonStorage.set(key, list);
+      }
+      list.push({ episodeCode: copy.episodeCode, fileIds: [...copy.fileIds] });
+    }
   }
 
   const candidates: CandidateSeason[] = [];
   for (const { state, storage } of eligible) {
-    const existingCodes =
-      existingCodesBySeasonStorage.get(`${state.season.id}::${storage.id}`) ?? new Set<string>();
+    const key = `${state.season.id}::${storage.id}`;
+    const existingCodes = existingCodesBySeasonStorage.get(key) ?? new Set<string>();
+    const existingPresentCopies = existingPresentBySeasonStorage.get(key) ?? [];
+    const hasMissingOnDriveTombstone = tombstoneKeys.has(key);
     if (state.title.type === "movie") {
       // Movie needs backfill only when this (season, storage) has NO episode_copies row at all.
       if (existingCodes.size === 0) {
-        candidates.push({ state, storage, existingCodes });
+        candidates.push({ state, storage, existingCodes, existingPresentCopies, hasMissingOnDriveTombstone });
       }
       continue;
     }
@@ -122,7 +142,7 @@ function selectCandidateSeasons(
       (ep) => ep.obtained && !existingCodes.has(ep.episodeCode),
     );
     if (hasUnindexedObtained) {
-      candidates.push({ state, storage, existingCodes });
+      candidates.push({ state, storage, existingCodes, existingPresentCopies, hasMissingOnDriveTombstone });
     }
   }
   return candidates;
@@ -206,31 +226,13 @@ export async function countUnindexedVirtualEmbySeasons(
   };
 }
 
-function sortVideosDesc<T extends { id: string; sizeBytes: number }>(files: readonly T[]): T[] {
-  return [...files].sort((a, b) => {
-    const diff = (b.sizeBytes || 0) - (a.sizeBytes || 0);
-    if (diff !== 0) return diff;
-    return a.id.localeCompare(b.id);
-  });
-}
-
-function filterOutTinySamples<T extends { id: string; sizeBytes: number }>(sortedDesc: readonly T[]): T[] {
-  if (sortedDesc.length <= 1) return [...sortedDesc];
-  const largestSize = sortedDesc[0]?.sizeBytes ?? 0;
-  if (largestSize < MAIN_VIDEO_THRESHOLD_BYTES) {
-    return [...sortedDesc];
-  }
-  const kept = sortedDesc.filter((f) => (f.sizeBytes || 0) >= SAMPLE_FILTER_BYTES);
-  return kept.length > 0 ? kept : [sortedDesc[0]!];
-}
-
 function buildCopiesFromDirectoryListing(
   candidate: CandidateSeason,
   videoFiles: readonly { id: string; name?: string; sizeBytes: number; episodeCode: string | null }[],
   nowIso: string,
 ): EpisodeCopy[] {
   if (videoFiles.length === 0) return [];
-  const { state, storage, existingCodes } = candidate;
+  const { state, storage, existingCodes, existingPresentCopies, hasMissingOnDriveTombstone } = candidate;
   const quality = state.season.qualityPreference?.trim() || null;
 
   if (state.title.type === "movie") {
@@ -258,40 +260,45 @@ function buildCopiesFromDirectoryListing(
     ];
   }
 
-  // TV / Anime: map video files into episode codes using the canonical season-directory parser,
-  // restricted strictly to episodes marked `obtained` so stray/unverified files are never exposed.
-  const obtainedCodes = new Set(
-    state.episodes.filter((ep) => ep.obtained).map((ep) => ep.episodeCode),
-  );
-  const filesByCode = new Map<string, Array<{ id: string; sizeBytes: number }>>();
-  for (const vf of videoFiles) {
-    if (!vf.id || !vf.name?.trim() || isExtraOrTrailerFileName(vf.name)) continue;
-    const code = inferSeasonFileEpisodeCode(vf.name, state.season.seasonNumber, vf.episodeCode);
-    if (!code) continue;
-    if (!obtainedCodes.has(code) || existingCodes.has(code)) continue;
-    let bucket = filesByCode.get(code);
-    if (!bucket) {
-      bucket = [];
-      filesByCode.set(code, bucket);
+  // TV / Anime: map video files into episode codes using the canonical season-directory
+  // resolver shared with live V2 landing, restricted strictly to obtained episodes lacking
+  // valid existing copies so stray/unverified files and tombstones are never touched.
+  const targetCodes = state.episodes
+    .filter((ep) => ep.obtained && !existingCodes.has(ep.episodeCode))
+    .map((ep) => ep.episodeCode);
+  const knownSeasonCodes = new Set(state.episodes.map((ep) => ep.episodeCode));
+  const listedIds = new Set(videoFiles.map((vf) => vf.id).filter(Boolean));
+  const existingFileIds = new Set<string>();
+  let allExistingPresentOnDrive = true;
+  for (const copy of existingPresentCopies) {
+    let anyFound = false;
+    for (const fid of copy.fileIds) {
+      existingFileIds.add(fid);
+      if (listedIds.has(fid)) anyFound = true;
     }
-    bucket.push({ id: vf.id, sizeBytes: vf.sizeBytes });
+    if (!anyFound) allExistingPresentOnDrive = false;
   }
 
+  const filesByCode = assignSeasonDirectoryFiles({
+    videoFiles,
+    seasonNumber: state.season.seasonNumber,
+    targetCodes,
+    knownSeasonCodes,
+    existingFileIds,
+    allowFallback: !hasMissingOnDriveTombstone && allExistingPresentOnDrive,
+    requireFileName: true,
+  });
+
   const out: EpisodeCopy[] = [];
-  for (const [episodeCode, rawFiles] of filesByCode.entries()) {
-    const filtered = filterOutTinySamples(sortVideosDesc(rawFiles));
-    const dedupIds: string[] = [];
-    const seen = new Set<string>();
+  for (const [episodeCode, files] of filesByCode.entries()) {
+    const dedupIds = files.map((f) => f.id);
+    if (dedupIds.length === 0) continue;
     let totalSize = 0;
-    for (const f of filtered) {
-      if (seen.has(f.id)) continue;
-      seen.add(f.id);
-      dedupIds.push(f.id);
+    for (const f of files) {
       if (Number.isFinite(f.sizeBytes) && f.sizeBytes > 0) {
         totalSize += f.sizeBytes;
       }
     }
-    if (dedupIds.length === 0) continue;
     out.push({
       trackedSeasonId: state.season.id,
       episodeCode,
