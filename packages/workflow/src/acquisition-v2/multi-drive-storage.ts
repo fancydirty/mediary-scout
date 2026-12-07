@@ -87,6 +87,7 @@ interface DriveRuntimeState {
  *    or `unmovedFileIds`.
  */
 export class MultiDriveStorageV2 implements StorageV2 {
+  readonly moveResultNeedsReadback = true;
   private readonly states = new Map<string, DriveRuntimeState>();
   private readonly orderedDrives: AcquisitionDriveContext[];
   private readonly primaryStorageId: string | null;

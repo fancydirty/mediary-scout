@@ -510,7 +510,9 @@ export class TaskSandbox {
    *  backs one episode: E24 can never be reported replaced by E13's file. A backing file
    *  can no longer be deleted this run (see deleteFiles). */
   private readonly fileBackedEpisode = new Map<string, string>();
-  /** Ids from a moveToSeason that threw MOVE_NOT_DONE and that a later successful
+  /** Staging files already shown to the agent; one lagging list is not proof of absence. */
+  private readonly knownStagingFileIds = new Set<string>();
+  /** File ids whose requested move is still unverified and that a later successful
    *  move or deleteFiles has not cleared. The harness reads this and will not
    *  delete staging while it is non-empty — those files may be the only copies. */
   private readonly unmovedFileIds = new Set<string>();
@@ -548,14 +550,19 @@ export class TaskSandbox {
 
   /** A listing. The staging directory of a recovery is walked to the depth the
    *  janitor already verified; every other directory keeps the storage default. */
-  private listTreeOf(directoryId: string): Promise<SimTreeFile[]> {
+  private async listTreeOf(directoryId: string): Promise<SimTreeFile[]> {
     if (!this.storage) {
       throw new Error("SANDBOX: no storage configured");
     }
-    if (directoryId === this.stagingDirectoryId && this.stagingListDepth !== undefined) {
-      return this.storage.listTree({ directoryId, maxDepth: this.stagingListDepth });
+    const isStaging = directoryId === this.stagingDirectoryId;
+    const files = await this.storage.listTree({
+      directoryId,
+      ...(isStaging && this.stagingListDepth !== undefined ? { maxDepth: this.stagingListDepth } : {}),
+    });
+    if (isStaging) {
+      for (const file of files) this.knownStagingFileIds.add(file.id);
     }
-    return this.storage.listTree({ directoryId });
+    return files;
   }
 
   /** Every scoped target directory (all seasons + the movie) — the union used for
@@ -1240,6 +1247,14 @@ export class TaskSandbox {
     const stagingIds = new Set(stagingTree.map((file) => file.id));
     const outOfScope = resolved.flatMap((move) => move.fileIds).filter((fileId) => !stagingIds.has(fileId));
     if (outOfScope.length > 0) {
+      // Still refuse the write against a stale listing. But the whole batch is
+      // aborted: hold the previously observed files instead of letting cleanup
+      // destroy their only copies. Unknown ids never gain scope or pin staging.
+      for (const { fileIds } of resolved) {
+        for (const id of fileIds) {
+          if (this.knownStagingFileIds.has(id)) this.unmovedFileIds.add(id);
+        }
+      }
       throw new Error(`SANDBOX_FILES_NOT_IN_STAGING: ${outOfScope.join(",")}`);
     }
     // A movie's staging IS its movie dir, so the old film sits "in staging" too.
@@ -1249,22 +1264,32 @@ export class TaskSandbox {
     for (const fileId of resolved.flatMap((move) => move.fileIds)) {
       this.unmovedFileIds.add(fileId);
     }
+    const seasons: Record<number, SimTreeFile[]> = {};
     // Execute each move (the system does the per-file moves under the hood).
     // A failure — a 115 budget refusal in particular — must come back saying the
     // files did not move. The agent otherwise marks the episodes obtained and the
     // only copies sit in staging (2026-09-27, 14 episodes).
     for (const move of resolved) {
-      // null = moveFiles threw before any list. A returned list, even a short one,
-      // is the ids already in the season; only the rest are still only in staging.
       let landed: readonly string[] | null = null;
       try {
         const moved = await this.storage.moveFiles({ fileIds: move.fileIds, targetDirectoryId: move.targetDir });
-        landed = moved.moved;
+        // An acknowledgement is not proof of landing. Reuse the season read-back
+        // here so cleanup cannot run in between, or delete on a lagging/failed read.
+        if (this.storage.moveResultNeedsReadback && move.season !== undefined && moved.moved.length > 0) {
+          const tree = await this.listTreeOf(move.targetDir);
+          seasons[move.season] = tree;
+          const visible = new Set(tree.map(({ id }) => id));
+          landed = moved.moved.filter((id) => visible.has(id));
+        } else {
+          landed = moved.moved;
+        }
         // A movie's target IS staging, so those files were already kept at landing.
-        // 115 can answer ok:false and return moved: [] — those files are still in staging.
-        if (move.targetDir !== this.stagingDirectoryId) this.markKept(moved.moved);
-        if (moved.moved.length !== move.fileIds.length) {
-          throw new Error(`moveFiles moved ${moved.moved.length} of ${move.fileIds.length}`);
+        if (move.targetDir !== this.stagingDirectoryId) {
+          this.markKept(landed);
+          for (const id of landed) this.knownStagingFileIds.delete(id);
+        }
+        if (landed.length !== move.fileIds.length) {
+          throw new Error(`moveFiles verified ${landed.length} of ${move.fileIds.length}`);
         }
         for (const fileId of move.fileIds) {
           this.unmovedFileIds.delete(fileId);
@@ -1282,10 +1307,9 @@ export class TaskSandbox {
         );
       }
     }
-    // Force-reread every touched target season + staging for one-shot verification.
-    const seasons: Record<number, SimTreeFile[]> = {};
+    // Return the read-back from every touched target season and a fresh staging view.
     for (const move of resolved) {
-      if (move.season !== undefined) {
+      if (move.season !== undefined && !Object.hasOwn(seasons, move.season)) {
         seasons[move.season] = await this.listTreeOf(move.targetDir);
       }
     }
@@ -1321,6 +1345,7 @@ export class TaskSandbox {
     const { deleted } = await this.storage.deleteFiles({ directoryId, fileIds: input.fileIds });
     this.markThrown(deleted);
     for (const fileId of deleted) {
+      this.knownStagingFileIds.delete(fileId);
       this.unmovedFileIds.delete(fileId);
       for (const [code, binding] of this.episodeBindings) {
         if (!binding.files.some((file) => file.fileId === fileId)) continue;

@@ -534,23 +534,16 @@ async function seasonFromEpisodeGroupFallback(input: {
 }): Promise<TmdbSeasonDetails> {
   // Fetch failures propagate as themselves: a transient error must not read as "this season is gone".
   const summaries = await input.metadataProvider.getTvEpisodeGroups(input.tmdbId);
-  const groupDetails = await Promise.all(
-    summaries.map(async (summary) => ({ summary, details: await input.metadataProvider.getTvEpisodeGroup(summary.id) })),
+  const groupDetails = await Promise.all(summaries.map(({ id }) => input.metadataProvider.getTvEpisodeGroup(id)));
+  // Position can shift (e.g. Specials), and a group type cannot disambiguate
+  // two matching names: alternate orders may assign different episodes to the season.
+  const matches = groupDetails.flatMap(({ groups }) =>
+    groups.filter((group) => seasonGroupNameMatches(group.name, input.seasonNumber)),
   );
-  const preferredTypes = new Set([1, 6, 7]);
-  // Match by name only: a subgroup's order is its position in the group (a Specials subgroup shifts it),
-  // so it cannot identify a season on its own.
-  const matches = groupDetails.flatMap(({ summary, details }) =>
-    details.groups
-      .filter((group) => seasonGroupNameMatches(group.name, input.seasonNumber))
-      .map((group) => ({ group, preferred: preferredTypes.has(summary.type ?? details.type ?? 0) })),
-  );
-  const preferredMatches = matches.filter((match) => match.preferred);
-  const selected = preferredMatches.length > 0 ? preferredMatches : matches;
-  if (selected.length !== 1) {
+  if (matches.length !== 1) {
     throw input.originalError;
   }
-  const episodes = [...selected[0]!.group.episodes]
+  const episodes = [...matches[0]!.episodes]
     .sort((left, right) => (left.order ?? Number.MAX_SAFE_INTEGER) - (right.order ?? Number.MAX_SAFE_INTEGER))
     .map((episode, index) => ({ episode_number: index + 1, air_date: episode.air_date ?? null }));
   return { season_number: input.seasonNumber, episodes };

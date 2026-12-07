@@ -155,6 +155,41 @@ function wrapTools(
   return wrapped as ToolSet;
 }
 
+/** The SDK starts the calls in a step in model order, but awaits them in parallel.
+ * A terminal call is a barrier: it sees every preceding result, and trailing calls
+ * must not touch the sandbox unless that terminal call is refused. Calls without a
+ * terminal between them still run in parallel. This state is local to one turn. */
+function gateTerminalTools(tools: ToolSet): ToolSet {
+  const inFlight = new Set<Promise<unknown>>();
+  let terminalBarrier: Promise<unknown> | undefined;
+  let finished = false;
+  return Object.fromEntries(Object.entries(tools).map(([name, tool]) => {
+    const execute = tool.execute;
+    if (!execute) return [name, tool];
+    const terminal = name === "finish" || name === "reportNoCoverage";
+    return [name, {
+      ...tool,
+      execute: (args: Parameters<typeof execute>[0], options: Parameters<typeof execute>[1]) => {
+        const earlier = terminal ? [...inFlight] : [];
+        const barrier = terminalBarrier;
+        const call = (async () => {
+          if (barrier) await barrier;
+          if (finished) return { error: "SANDBOX_ALREADY_FINISHED: skipped after a successful terminal call" };
+          if (terminal) await Promise.allSettled(earlier);
+          const result = await execute(args, options);
+          if (terminal && result !== null && typeof result === "object" && !("error" in result)) {
+            finished = name === "finish" ? "coverageMet" in result && result.coverageMet === true : "reason" in result;
+          }
+          return result;
+        })();
+        inFlight.add(call);
+        if (terminal) terminalBarrier = call.catch(() => undefined);
+        return call.finally(() => { inFlight.delete(call); });
+      },
+    }];
+  }));
+}
+
 /** Build the AI SDK ToolSet that exposes the sandbox to the model. Each tool's
  *  execute drives the sandbox and returns its (already reread) evidence. The
  *  movie-only `transferUntilLanded` is included only when `options.movie` — the
@@ -505,7 +540,7 @@ export async function runAcquisitionAgent(
       model: request.model,
       system,
       prompt,
-      tools: toolSet,
+      tools: gateTerminalTools(toolSet),
       // Five stops: step cap (cost/runaway), repetition (agent crazy), systemic
       // transfer block (account quota/auth — every candidate will fail, stop grinding),
       // successful reportNoCoverage (terminal declaration — no second report), and

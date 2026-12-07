@@ -78,6 +78,8 @@ export interface StorageV2 {
   /** Recursive list of subdirectories under a directory (path relative to it) —
    *  the source of the wrapper-dir handle flatten removes. */
   listSubdirectories(input: { directoryId: string; maxDepth?: number }): Promise<Array<{ id: string; path: string }>>;
+  /** Real providers may return an acknowledgement, before the target state is visible. */
+  readonly moveResultNeedsReadback?: boolean;
   moveFiles(input: { fileIds: string[]; targetDirectoryId: string }): Promise<{ moved: string[] }>;
   /** Rename a single file in place (same directory) — the subtitle-rename exception. */
   renameFile(input: { directoryId: string; fileId: string; newName: string }): Promise<void>;

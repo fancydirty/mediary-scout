@@ -30,6 +30,7 @@ export interface RealStorageV2Options {
 }
 
 export class RealStorageV2 implements StorageV2 {
+  readonly moveResultNeedsReadback = true;
   private readonly executor: StorageExecutor;
   private readonly registry: CandidateRegistry;
   private readonly workflowRunId: string;
