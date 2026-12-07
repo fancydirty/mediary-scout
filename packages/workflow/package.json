@@ -9,6 +9,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./sync": {
+      "types": "./dist/sync/index.d.ts",
+      "default": "./dist/sync/index.js"
+    },
     "./scope": {
       "types": "./dist/workflow-scope.d.ts",
       "default": "./dist/workflow-scope.js"

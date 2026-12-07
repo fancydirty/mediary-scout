@@ -1,0 +1,10 @@
+export * from "./adapter.js";
+export * from "./client.js";
+export * from "./codec.js";
+export * from "./engine.js";
+export * from "./identity.js";
+export {
+  base64UrlToBytes, bytesToBase64Url, deriveVaultKeys, formatMasterSyncKey, formatSyncPairingUri, generateMasterSyncKey,
+  parseMasterSyncKey, parseMasterSyncKeyOrUri, parseSyncPairingUri, sha256Hex, type SyncPairing, type VaultKeys,
+} from "./key.js";
+export * from "./merge.js";
