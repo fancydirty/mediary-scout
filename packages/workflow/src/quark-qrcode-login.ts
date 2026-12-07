@@ -238,14 +238,9 @@ export class QuarkQrLoginClient {
   }
 }
 
-/** Absorb one Set-Cookie line into the jar (first `k=v` pair only). */
-/** Set-Cookie with an empty value is normally a DELETION (browsers see
- *  `expires=Thu, 01 Jan 1970`, which is exactly what UC returns for a spent
- *  ticket — verified live). Treating every empty value as a plain overwrite
- *  would let a later hop wipe a good cookie from an earlier one, so:
- *    - explicit epoch/past expiry → delete from the jar
- *    - empty value without a deletion marker → ignore (never clobber a good one)
- *  Non-empty values always win, in arrival order.
+/** Absorb one Set-Cookie line into the jar. An explicit expiry deletes even
+ *  when the value is non-empty. An empty value without a deletion marker is
+ *  ignored so a later hop cannot wipe a good cookie from an earlier one.
  */
 function absorbCookie(jar: Map<string, string>, raw: string): void {
   const parts = raw.split(";");
@@ -254,25 +249,21 @@ function absorbCookie(jar: Map<string, string>, raw: string): void {
   if (eq <= 0) return;
   const key = pair.slice(0, eq).trim();
   const value = pair.slice(eq + 1).trim();
-  if (value) {
-    jar.set(key, value);
-    return;
-  }
   if (isDeletion(parts.slice(1))) jar.delete(key);
+  else if (value) jar.set(key, value);
 }
 
-/** A cookie is being deleted when its expiry is already in the past, or
- *  `max-age=0`. Browsers drop any already-expired cookie, not just the epoch
- *  ones — a server may clear with e.g. `expires=Wed, 01 Jan 2025 …`.
- *  A malformed attr (`Max-Age` with no value, `Max-Age=`) must NOT count:
- *  `Number("")` is 0, which would read as "delete" and wipe a live cookie. */
+/** A past expiry or a nonpositive decimal Max-Age deletes a cookie. Ignore
+ *  malformed values: Number() also accepts empty, scientific and infinite
+ *  values, none of which are valid Max-Age deletion markers. */
 function isDeletion(attributes: string[]): boolean {
   for (const attr of attributes) {
-    const [rawName, rawValue = ""] = attr.split("=");
-    const name = rawName?.trim().toLowerCase();
-    const value = rawValue.trim();
+    const eq = attr.indexOf("=");
+    if (eq < 0) continue;
+    const name = attr.slice(0, eq).trim().toLowerCase();
+    const value = attr.slice(eq + 1).trim();
     if (value === "") continue;
-    if (name === "max-age" && Number(value) <= 0) return true;
+    if (name === "max-age" && /^-?\d+$/.test(value) && Number(value) <= 0) return true;
     if (name === "expires") {
       const at = Date.parse(value);
       if (Number.isFinite(at) && at <= Date.now()) return true;
