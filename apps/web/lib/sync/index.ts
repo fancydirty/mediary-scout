@@ -134,8 +134,8 @@ export async function getSyncStatusSnapshot(accountId?: string, options?: { prob
 }
 
 function reportError(error: unknown): Failure {
-  if (error instanceof SyncNetworkError) return failure("server_unreachable", "暂时无法连接 Mediary Sync 服务器。");
-  if (error instanceof SyncHttpError) return failure("server_error", `Mediary Sync 服务器返回 HTTP ${error.status}。`);
+  if (error instanceof SyncNetworkError) return failure("remote_unreachable", "暂时无法连接 Mediary Sync 服务器。");
+  if (error instanceof SyncHttpError) return failure("remote_http_error", `Mediary Sync 服务器返回 HTTP ${error.status}。`);
   if (error instanceof SyncLocalRaceError) return failure("local_changed", "同步过程中本机数据发生变化，请重试。");
   return failure("sync_failed", "Mediary Sync 操作失败，请检查配置后重试。");
 }

@@ -108,6 +108,22 @@ export function SyncPanel({ initialStatus }: { initialStatus: SyncStatusSnapshot
         setReveal(null);
       }
       setFeedback({ action, ok: true, message: ACTION_NOTICE[action] });
+      if (action === "enable" || action === "pair" || action === "rotate") {
+        const synced = await submitSyncRequest({ action: "sync-now" });
+        if (synced.ok) {
+          setStatus(synced.status);
+          void fetch("/api/sync/status", { cache: "no-store", credentials: "same-origin" })
+            .then(async (r) => (r.ok ? (await r.json() as SyncActionResult) : null))
+            .then((probed) => {
+              if (probed?.ok) {
+                setStatus((cur) => sameVault(cur, probed.status)
+                  ? { ...cur, remoteQuota: probed.status.remoteQuota, patrolLease: probed.status.patrolLease }
+                  : cur);
+              }
+            })
+            .catch(() => {});
+        }
+      }
     } finally {
       inFlight.current = false;
       setPending(null);
