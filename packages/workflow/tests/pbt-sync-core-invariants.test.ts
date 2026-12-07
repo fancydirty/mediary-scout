@@ -1,0 +1,643 @@
+import fc from "fast-check";
+import { beforeAll, describe, expect, it } from "vitest";
+import {
+  advanceHlcLocal, base64UrlToBytes, bytesToBase64Url, canonicalJsonStringify, compareHlc, copyLogicalKey,
+  deriveBlobId, deriveEntityKey, deriveVaultKeys, detectWorkspaceConflict, driveLogicalKey, episodeLogicalKey,
+  formatMasterSyncKey, formatSyncPairingUri, generateMasterSyncKey, hashSyncEnvelope, maxDecimalIntStrings,
+  MediarySyncHttpClient, mergeSyncEnvelope, mergeWorkspacePayload, openSyncBlob, openSyncRecord,
+  parseMasterSyncKey, parseMasterSyncKeyOrUri, parseSyncPairingUri, progressLogicalKey, receiveHlcRemote, releaseLease,
+  runSyncCycle, sanitizeCredentialForSync, sealSyncBlob, sealSyncRecord, seasonLogicalKey, sha256Hex,
+  sourceLogicalKey, subtitleLogicalKey, SYNC_COLLECTIONS, SyncCryptoError, SyncHttpError, toMediaNamespace,
+  tryAcquireOrRenewLease, type CopyPayload, type DrivePayload, type EpisodePayload, type LocalSyncRecord,
+  type MessagePayload, type ProgressPayload, type SeasonPayload, type SyncApplyBatch, type SyncBatchWrite,
+  type SyncCheckpoint, type SyncCollection, type SyncEnvelope, type SyncPayloads, type SyncStorageAdapter,
+  type SyncChange, type SyncPushReceipt, type SyncWriteResult, type TitlePayload, type VaultKeys,
+  type WorkspaceConflict, type WorkspacePayload,
+} from "../src/sync/index.js";
+
+const options = { numRuns: 150, seed: 0x5137b };
+const master = Uint8Array.from({ length: 32 }, (_, i) => i);
+const h = (ms: number, device = "alice") => advanceHlcLocal(null, ms, device);
+function env<T>(payload: T | null, ms: number, device = "alice", logicalKey = "entity", deleted = false): SyncEnvelope<T> {
+  return { logicalKey, hlc: h(ms, device), deviceId: device, payload, deleted };
+}
+const playback = (positionTicks: string, extra: Partial<ProgressPayload> = {}): ProgressPayload =>
+  ({ positionTicks, durationTicks: "999999999999999999", played: false, playCount: 1, ...extra });
+const note = (hash: string, baseHash?: string): WorkspacePayload =>
+  ({ path: "memories/cue.md", content: `content ${hash}`, contentHash: hash, ...(baseHash ? { baseHash } : {}) });
+const drive = (extra: Partial<DrivePayload> = {}): DrivePayload => ({ provider: "tianyi", providerUid: "abc", label: "drive",
+  rootCid: null, moviesCid: null, tvCid: null, animeCid: null, createdAt: "2026-01-01", credentialEpoch: 0, ...extra });
+const utf8 = new TextEncoder();
+let keys: VaultKeys;
+beforeAll(async () => { keys = await deriveVaultKeys(master); });
+
+describe("portable key and identity wire contract", () => {
+  it("matches independent SHA-256, HKDF and HMAC golden vectors", async () => {
+    expect(keys.vaultId).toBe("b2m5nx36z6v041z6tzk2vs5m2r");
+    expect(keys.authToken).toBe("k5vdhg1gp6CAGJ-MiNz9nzCaozDYr4Jjy-Qz3I-FgMU");
+    expect(keys.authHash).toBe("c3f831b0d680fb29ab085996222daea4637bfe9e4072c87ecd2218a5f00af7c3");
+    expect(await sha256Hex(keys.authToken)).toBe(keys.authHash);
+    const hex = (bytes: Uint8Array) => Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+    expect(hex(keys.kRecord)).toBe("b2ae8cec26776a247edfded7c9138e041e23137e642a3cad50df0bcc737d6fd8");
+    expect(hex(keys.kBlob)).toBe("70d0fd4013ad1d2bf51832281e93436c74e10c4de2aae2ec5f81e4cf0f35077a");
+    expect(await deriveEntityKey(keys.kId, "season", "tv:9:s1:uc:abc")).toBe("C1bMlA5Zg2jGeSi3VIVOewZNjerHdT5J-yPt2Qr6vdw");
+    expect(await deriveBlobId(keys.kId, "0".repeat(64))).toBe("Um2tpDTM2PPNmvumHz5KCdAdfGuT0x3Mhr4NTV5FLWI");
+    expect(generateMasterSyncKey()).toHaveLength(32);
+  });
+
+  it("round-trips keys, aliases and pairing URIs; rejects all 15 aliases in the trailing padding", () => {
+    const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    fc.assert(fc.property(fc.uint8Array({ minLength: 32, maxLength: 32 }), bytes => {
+      const serverUrl = "https://sync.example.test/path?q=hello+world";
+      const formatted = formatMasterSyncKey(bytes);
+      expect(formatted).toMatch(/^MS1-(?:[A-Z0-9]{4}-){12}[A-Z0-9]{4}$/);
+      expect(parseMasterSyncKey(` ${formatted.toLowerCase().replace(/0/g, "o").replace(/1/g, "l").replace(/^msl/, "ms1").replace(/-/g, " ")} `)).toEqual(bytes);
+      expect(parseMasterSyncKeyOrUri(formatted.replace(/-/g, ""))).toEqual({ masterBytes: bytes, formattedKey: formatted });
+      const uri = formatSyncPairingUri(bytes, serverUrl);
+      expect(uri).toBe(`mediary-sync://pair?v=1&k=${formatted.slice(4).replace(/-/g, "")}&s=${encodeURIComponent(serverUrl)}`);
+      expect(parseMasterSyncKeyOrUri(uri)).toEqual({ masterBytes: bytes, formattedKey: formatted, serverUrl });
+      const last = alphabet.indexOf(formatted.at(-1)!);
+      for (let i = 1; i < 16; i++) {
+        expect(() => parseMasterSyncKey(`${formatted.slice(0, -1)}${alphabet[last + i]}`)).toThrow(/canonical/);
+      }
+    }), options);
+  });
+
+  it("fails closed on ambiguous pairing parameters, invalid symbols and credential-bearing URLs", () => {
+    const uri = formatSyncPairingUri(master);
+    for (const invalid of [uri.replace("v=1", "v=2"), `${uri}&v=1`, `${uri}&k=extra`, "mediary-sync://pair?v=1",
+      uri.replace("pair?", "other?"), `${uri}&s=ftp%3A%2F%2Fsync.example.test`, `${uri}&s=https%3A%2F%2Fu%3Ap%40sync.example.test`,
+      `${uri}&s=http%3A%2F%2Fa&s=http%3A%2F%2Fb`]) expect(() => parseSyncPairingUri(invalid)).toThrow();
+    expect(() => formatSyncPairingUri(master, "https://u:p@sync.example.test")).toThrow();
+    expect(() => parseMasterSyncKey(`MS1-${"0".repeat(50)}U0`)).toThrow();
+    expect(() => parseMasterSyncKey(`MS1-${"0".repeat(51)}`)).toThrow();
+    expect(() => base64UrlToBytes("Zg==")).toThrow();
+    expect(() => base64UrlToBytes("Zh")).toThrow();
+  });
+
+  it("canonically encodes arbitrary bytes in unpadded base64url", () => {
+    fc.assert(fc.property(fc.uint8Array({ maxLength: 128 }), bytes => {
+      const text = bytesToBase64Url(bytes);
+      expect(text).toMatch(/^[A-Za-z0-9_-]*$/);
+      expect(text.length).toBe(Math.ceil(bytes.length * 8 / 6));
+      expect(base64UrlToBytes(text)).toEqual(bytes);
+    }), options);
+  });
+
+  it("separates physical drives but shares viewer progress and TV/anime namespaces", async () => {
+    expect(SYNC_COLLECTIONS).toEqual(["title", "season", "episode", "copy", "progress", "subtitle", "workspace", "muse_msg", "muse_thread", "muse_space", "memory", "user_memory", "rejected", "source", "dead_link", "msg", "connector", "connector_secret", "drive", "setting", "lease", "device"]);
+    const ns = toMediaNamespace("anime");
+    expect(ns).toBe("tv");
+    const a = driveLogicalKey(" uc ", " 123 "), b = driveLogicalKey("quark", "123");
+    expect(a).toBe("uc:123");
+    expect(seasonLogicalKey(ns, 10, 1, a)).toBe("tv:10:s1:uc:123");
+    expect(episodeLogicalKey(ns, 10, 1, b)).toBe("tv:10:s1:quark:123");
+    expect(copyLogicalKey(ns, 10, 1, a, "E01")).toBe("tv:10:s1:uc:123:E01");
+    expect(progressLogicalKey(ns, 10, 1, 2)).toBe("tv:10:s1:e2");
+    expect(subtitleLogicalKey("movie", 10, 1, "E01", "c".repeat(64))).toBe(`movie:10:s0:MOVIE:${"c".repeat(64)}`);
+    expect(sourceLogicalKey("", "tv:10", "E01")).toBe("unbound:tv:10:E01");
+    expect(() => driveLogicalKey("uc", " ")).toThrow();
+    const season = seasonLogicalKey(ns, 10, 1, a);
+    expect(await deriveEntityKey(keys.kId, "season", season)).not.toBe(await deriveEntityKey(keys.kId, "episode", season));
+    expect(await deriveEntityKey(keys.kId, "season", season)).not.toBe(await deriveEntityKey(keys.kId, "season", seasonLogicalKey(ns, 10, 1, b)));
+  });
+
+  it("advances past both local and remote clocks including an exhausted counter", () => {
+    fc.assert(fc.property(fc.nat(1_000_000), fc.nat(1_000_000), fc.integer({ min: 0, max: 0xffff }), (wall, skew, counter) => {
+      const remote = `${String(wall).padStart(15, "0")}-${counter.toString(16).padStart(4, "0")}-zzzzzzzz`;
+      const local = h(skew);
+      const result = receiveHlcRemote(local, remote, Math.min(wall, skew), "bob");
+      expect(result).toMatch(/^\d{15}-[0-9a-f]{4}-[0-9a-z]{8}$/);
+      expect(compareHlc(result, local)).toBe(1);
+      expect(compareHlc(result, remote)).toBe(1);
+      expect(advanceHlcLocal(result, 0, "bob") > result).toBe(true);
+    }), options);
+    expect(advanceHlcLocal("000000000000009-ffff-zzzzzzzz", 1, "bob")).toBe("000000000000010-0000-bob00000");
+    expect(receiveHlcRemote(h(1), "000000000000009-ffff-zzzzzzzz", 1, "bob")).toBe("000000000000010-0000-bob00000");
+  });
+});
+
+describe("authenticated record and blob framing", () => {
+  it("sorts recursively, omits object undefined, and forbids non-finite or rounded integers", () => {
+    expect(canonicalJsonStringify({ z: [undefined, { z: 1, a: 2 }], y: undefined, "2": "b", "10": "a" }))
+      .toBe('{"10":"a","2":"b","z":[null,{"a":2,"z":1}]}');
+    for (const n of [NaN, Infinity, -Infinity, 100_000_000_000_000_001, -Number.MAX_SAFE_INTEGER - 1]) {
+      expect(() => canonicalJsonStringify({ value: [n] })).toThrow();
+    }
+    expect(canonicalJsonStringify({ id: "900719925474099312" })).toBe('{"id":"900719925474099312"}');
+  });
+
+  it("seals each int64 ID losslessly and authenticates target revision and tombstone AAD", async () => {
+    const logicalKey = "tv:100:s2:uc:888:E07";
+    const ek = await deriveEntityKey(keys.kId, "copy", logicalKey);
+    await fc.assert(fc.asyncProperty(fc.bigInt({ min: 100_000_000_000_000_001n, max: 999_999_999_999_999_999n }), fc.integer({ min: 1, max: 50_000 }), async (id, rev) => {
+      const payload: CopyPayload = { fileIds: [id.toString()] };
+      const inner = env(payload, 8, "alice", logicalKey);
+      const ct = await sealSyncRecord(keys, { ...inner, coll: "copy", ek, targetRev: rev });
+      const wire = { coll: "copy" as const, ek, rev, deleted: false, ct };
+      expect(await openSyncRecord(keys, wire)).toEqual({ ...inner, coll: "copy", v: 1 });
+      await expect(openSyncRecord(keys, { ...wire, rev: rev + 1 })).rejects.toBeInstanceOf(SyncCryptoError);
+      await expect(openSyncRecord(keys, { ...wire, deleted: true })).rejects.toBeInstanceOf(SyncCryptoError);
+    }), options);
+  });
+
+  it("opens known AES fixture and rejects a forged logical identity even with valid AEAD", async () => {
+    const coll = "title" as const;
+    const logicalKey = "tv:7";
+    const ek = await deriveEntityKey(keys.kId, coll, logicalKey);
+    const fixture = async (inner: unknown) => {
+      const salt = new Uint8Array(16).fill(7), iv = new Uint8Array(12).fill(21);
+      const ikm = await crypto.subtle.importKey("raw", new Uint8Array(keys.kRecord), "HKDF", false, ["deriveKey"]);
+      const key = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt,
+        info: utf8.encode("mediary-sync/v1/record-seal") }, ikm, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv,
+        additionalData: utf8.encode(`mediary-sync/v1/record|${keys.vaultId}|${coll}|${ek}|4|0`), tagLength: 128 },
+      key, utf8.encode(JSON.stringify(inner))));
+      return { coll, ek, rev: 4, deleted: false, ct: bytesToBase64Url(Uint8Array.of(1, ...salt, ...iv, ...ct)) };
+    };
+    const inner = { v: 1, coll, ...env({ title: "one" }, 3, "alice", logicalKey) };
+    expect(await openSyncRecord(keys, await fixture(inner))).toEqual(inner);
+    for (const wrongInner of [{ ...inner, logicalKey: "tv:8" }, { ...inner, coll: "season" },
+      { ...inner, v: 2 }, { ...inner, deleted: true }, { ...inner, payload: { id: 90071992547409930 } }]) {
+      await expect(openSyncRecord(keys, await fixture(wrongInner))).rejects.toBeInstanceOf(SyncCryptoError);
+    }
+    await expect(openSyncRecord(keys, { ...await fixture(inner), hlc: h(400) })).rejects.toBeInstanceOf(SyncCryptoError);
+    await expect(openSyncRecord(keys, { ...await fixture(inner), device: "bob" })).rejects.toBeInstanceOf(SyncCryptoError);
+    const sealInput = { ...inner, coll, ek, targetRev: 4 };
+    const two = await Promise.all([sealSyncRecord(keys, sealInput), sealSyncRecord(keys, sealInput)]);
+    expect(base64UrlToBytes(two[0]!).slice(1, 17)).not.toEqual(base64UrlToBytes(two[1]!).slice(1, 17));
+    expect(base64UrlToBytes(two[0]!).slice(17, 29)).not.toEqual(base64UrlToBytes(two[1]!).slice(17, 29));
+  });
+
+  it("authenticates binary blob identity, length and optional plaintext digest", async () => {
+    await fc.assert(fc.asyncProperty(fc.uint8Array({ maxLength: 300 }), async bytes => {
+      const digest = await sha256Hex(bytes);
+      const id = await deriveBlobId(keys.kId, digest);
+      const ct = await sealSyncBlob(keys, id, bytes);
+      expect(ct[0]).toBe(1);
+      expect(ct.length).toBe(bytes.length + 45);
+      expect(await openSyncBlob(keys, id, ct, digest)).toEqual(bytes);
+      await expect(openSyncBlob(keys, "x".repeat(43), ct)).rejects.toBeInstanceOf(SyncCryptoError);
+      await expect(openSyncBlob(keys, id, ct.subarray(1))).rejects.toBeInstanceOf(SyncCryptoError);
+      await expect(openSyncBlob(keys, id, ct, "f".repeat(64))).rejects.toBeInstanceOf(SyncCryptoError);
+      ct[ct.length - 1] = ct[ct.length - 1]! ^ 1;
+      await expect(openSyncBlob(keys, id, ct)).rejects.toBeInstanceOf(SyncCryptoError);
+    }), options);
+  });
+});
+
+function assertLaws<C extends SyncCollection>(collection: C, payload: fc.Arbitrary<SyncPayloads[C]>): void {
+  it(`${collection}: commutative, associative and idempotent including clocks, ties and tombstones`, () => {
+    const item = fc.record({ payload, ms: fc.nat(6), device: fc.constantFrom("alice", "bob"), deleted: fc.oneof(fc.constant(false), fc.constant(false), fc.constant(true)) })
+      .map(v => env(v.deleted ? null : v.payload, v.ms, v.device, "entity", v.deleted));
+    fc.assert(fc.property(item, item, item, (a, b, c) => {
+      const merge = (x: typeof a, y: typeof a) => mergeSyncEnvelope(collection, x, y);
+      expect(merge(a, a)).toEqual(a);
+      expect(merge(a, b)).toEqual(merge(b, a));
+      expect(merge(merge(a, b), c)).toEqual(merge(a, merge(b, c)));
+      expect(merge(merge(a, b), a)).toEqual(merge(a, b));
+    }), options);
+  });
+}
+
+describe("typed joins", () => {
+  const files = fc.uniqueArray(fc.constantFrom("900719925474099313", "900719925474099312", "999999999999999999"), { maxLength: 3 });
+  const text = fc.constantFrom(null, "", "art", "新作", "other");
+  const copies: fc.Arbitrary<CopyPayload> = fc.record({ fileIds: files, fileStatus: fc.constantFrom("present", "missing_on_drive", null),
+    verifiedAt: fc.constantFrom(null, "0010", "0020"), recordedAt: fc.constantFrom(null, "0000", "0015") });
+  assertLaws("title", fc.record({ title: text, poster: text, aliases: fc.array(fc.string({ maxLength: 3 }), { maxLength: 3 }) }));
+  assertLaws("season", fc.record({ latestAiredEpisode: fc.nat(6), totalEpisodes: fc.nat(10), status: text, qualityPreference: text, latestAiredSource: text, storageDirectoryId: text }));
+  assertLaws("episode", fc.dictionary(fc.constantFrom("E01", "E02", "E03"), fc.record({
+    status: fc.constantFrom("obtained" as const, "pending" as const, "missing" as const, "failed" as const), verifiedFileIds: files,
+    copyEpoch: fc.nat(3), resetAt: fc.nat(5).map(n => h(n)), deleted: fc.boolean(),
+  })).map(episodes => ({ episodes })));
+  assertLaws("copy", copies);
+  assertLaws("progress", fc.record({ durationTicks: fc.bigInt({ min: 0n, max: 9_223_372_036_854_775_807n }).map(String),
+    positionTicks: fc.bigInt({ min: 0n, max: 9_223_372_036_854_775_807n }).map(String), playCount: fc.nat(3), played: fc.boolean(),
+    resetAt: fc.oneof(fc.constant(null), fc.nat(8).map(n => h(n))),
+  }));
+  assertLaws("workspace", fc.tuple(fc.constantFrom("a", "b", "c"), fc.constantFrom(undefined, "a", "b", "c")).map(([a, b]) => note(a, b)));
+  assertLaws("drive", fc.record({ rootCid: text, moviesCid: text, tvCid: text, animeCid: text, credentialEpoch: fc.nat(4), credential: text })
+    .map(c => drive({ ...c, provider: "115" })));
+  assertLaws("msg", fc.record({ status: fc.constantFrom("pending" as const, "processed" as const), content: text }));
+  assertLaws("subtitle", fc.record({ sha256: fc.constantFrom("a".repeat(64), "b".repeat(64)), language: text }));
+  assertLaws("setting", fc.record({ value: text }));
+
+  it("keeps title facets and season maxima while resolving independently stamped scalars", () => {
+    const a = env<TitlePayload>({ title: "original", poster: "art", aliases: ["b", "a", "a"] }, 1);
+    const b = env<TitlePayload>({ title: "", poster: null, aliases: ["c"] }, 3);
+    const c = env<TitlePayload>({ title: "newer-name", aliases: ["d"] }, 2);
+    expect(mergeSyncEnvelope("title", mergeSyncEnvelope("title", a, b), c).payload)
+      .toEqual({ title: "newer-name", poster: "art", aliases: ["a", "b", "c", "d"] });
+    const seasonA = env<SeasonPayload>({ latestAiredEpisode: 6, totalEpisodes: 22, status: "paused", storageDirectoryId: "900719925474099313" }, 1);
+    const seasonB = env<SeasonPayload>({ latestAiredEpisode: 2, totalEpisodes: 12, status: "tracking", storageDirectoryId: "" }, 2);
+    expect(mergeSyncEnvelope("season", seasonA, seasonB).payload).toEqual({ latestAiredEpisode: 6, totalEpisodes: 22, status: "tracking", storageDirectoryId: "900719925474099313" });
+    for (const [coll, live] of [["title", b], ["season", seasonB]] as const) {
+      expect(mergeSyncEnvelope(coll, live, { ...live, deleted: true, payload: null }).deleted).toBe(false);
+      expect(mergeSyncEnvelope(coll, live, { ...live, hlc: h(4), deleted: true, payload: null }).deleted).toBe(true);
+    }
+  });
+
+  it("makes obtained and processed monotonic unless explicitly reset, without crossing copy epochs", () => {
+    const obtained = env<EpisodePayload>({ episodes: { E01: { status: "obtained", copyEpoch: 7, verifiedFileIds: ["900719925474099313"] } } }, 2);
+    const pending = env<EpisodePayload>({ episodes: { E01: { status: "pending", copyEpoch: 7, verifiedFileIds: ["900719925474099312"] } } }, 4);
+    const merged = mergeSyncEnvelope("episode", obtained, pending);
+    expect(merged.payload?.episodes.E01).toEqual({ status: "obtained", copyEpoch: 7, verifiedFileIds: ["900719925474099312", "900719925474099313"] });
+    const epoch = env<EpisodePayload>({ episodes: { E01: { status: "failed", copyEpoch: 3, verifiedFileIds: [] } } }, 5);
+    expect(mergeSyncEnvelope("episode", merged, epoch).payload?.episodes.E01).toEqual(epoch.payload?.episodes.E01);
+    const reset = env<EpisodePayload>({ episodes: { E01: { status: "missing", deleted: true } } }, 6);
+    expect(mergeSyncEnvelope("episode", merged, reset).payload?.episodes.E01).toMatchObject({ deleted: true, status: "missing", verifiedFileIds: [] });
+    const a = env<MessagePayload>({ status: "processed" }, 2), b = env<MessagePayload>({ status: "pending" }, 3);
+    expect(mergeSyncEnvelope("msg", a, b).payload?.status).toBe("processed");
+  });
+
+  it("keeps non-empty copies and does not clear missing-on-drive without greater verification", () => {
+    const fileIds = ["900719925474099313"];
+    const missing = env<CopyPayload>({ fileIds, fileStatus: "missing_on_drive", verifiedAt: "2026-02-01" }, 1);
+    const empty = env<CopyPayload>({ fileIds: [], fileStatus: "present", verifiedAt: "2026-02-10" }, 4);
+    const tie = env<CopyPayload>({ fileIds, fileStatus: "present", verifiedAt: "2026-02-01" }, 3);
+    const newer = env<CopyPayload>({ fileIds, fileStatus: "present", verifiedAt: "2026-02-02" }, 2);
+    expect(mergeSyncEnvelope("copy", missing, empty).payload).toEqual(missing.payload);
+    expect(mergeSyncEnvelope("copy", missing, tie).payload?.fileStatus).toBe("missing_on_drive");
+    expect(mergeSyncEnvelope("copy", mergeSyncEnvelope("copy", missing, tie), newer).payload?.fileStatus).toBe("present");
+    expect(mergeSyncEnvelope("copy", newer, missing).payload?.fileIds).toEqual(fileIds);
+  });
+
+  it("keeps large progress when clocks disagree, then supersedes only pre-reset events", async () => {
+    const a = env(playback("900719925474099313", { played: true, playCount: 5 }), 1);
+    const b = env(playback("900719925474099312"), 5);
+    const reset = env(playback("0", { resetAt: h(3) }), 3);
+    const merged = mergeSyncEnvelope("progress", a, b);
+    expect(merged.payload).toMatchObject({ positionTicks: "900719925474099313", played: true, playCount: 5 });
+    const ek = await deriveEntityKey(keys.kId, "progress", merged.logicalKey);
+    const ct = await sealSyncRecord(keys, { ...merged, coll: "progress", ek, targetRev: 9 });
+    const { v: _v, coll: _coll, ...decoded } = await openSyncRecord<ProgressPayload>(keys, { coll: "progress", ek, ct, rev: 9, deleted: false });
+    expect(decoded).toEqual(merged);
+    expect(mergeSyncEnvelope("progress", decoded, reset).payload).toMatchObject({ positionTicks: "900719925474099312", played: false, playCount: 5 });
+    expect(mergeSyncEnvelope("progress", a, reset).payload).toMatchObject({ positionTicks: "0", played: false });
+    expect(maxDecimalIntStrings("99", "000100")).toBe("100");
+  });
+
+  it("fast-forwards workspace content and identifies the losing divergent copy", () => {
+    const a = env(note("A"), 5, "alice");
+    const b = env(note("B", "A"), 1, "bob");
+    const c = env(note("C", "A"), 3, "carol");
+    expect(mergeWorkspacePayload(a, b)).toEqual(b.payload);
+    expect(detectWorkspaceConflict(b, a)).toBeNull();
+    expect(mergeWorkspacePayload(b, c)).toEqual(c.payload);
+    expect(detectWorkspaceConflict(b, c)).toEqual({ conflictCopyPath: "memories/cue~conflict-bob00000.md",
+      losingContent: "content B", losingHlc: b.hlc, losingDeviceId: "bob" });
+    expect(mergeSyncEnvelope("workspace", mergeSyncEnvelope("workspace", a, b), c).payload).toEqual(c.payload);
+    expect(mergeSyncEnvelope("workspace", a, mergeSyncEnvelope("workspace", b, c)).payload).toEqual(c.payload);
+  });
+
+  it("joins drive credential epochs separately from CIDs, and sanitizes all six providers", () => {
+    const a = env(drive({ credentialEpoch: 9, credential: '{"accessToken":"durable"}', rootCid: "900719925474099313" }), 1);
+    const b = env(drive({ credentialEpoch: 8, credential: null, rootCid: "", tvCid: "900719925474099312" }), 2);
+    expect(mergeSyncEnvelope("drive", a, b).payload).toMatchObject({ credentialEpoch: 9, credential: a.payload?.credential,
+      rootCid: a.payload?.rootCid, tvCid: b.payload?.tvCid });
+    for (const provider of ["quark", "uc"] as const) {
+      expect(sanitizeCredentialForSync(provider, "__puus=x; __pus=y; __kps=a; __uid=b; __puus =c")).toBe("__pus=y; __kps=a; __uid=b");
+      expect(JSON.parse(sanitizeCredentialForSync(provider, '{"cookie":"__uid=1; __puus=2","streamHeaders":{"Cookie":"stream"},"meta":{"download_headers":{"Cookie":"cdn"},"keep":42}}')))
+        .toEqual({ cookie: "__uid=1", meta: { keep: 42 } });
+    }
+    expect(JSON.parse(sanitizeCredentialForSync("tianyi", '{"sessionKey":"ip","sessionSecret":"secret","familySessionKey":"family","accessToken":"a","refreshToken":"r","sson":"s","meta":{"loginName":"n"}}')))
+      .toEqual({ accessToken: "a", refreshToken: "r", sson: "s", meta: { loginName: "n" } });
+    expect(() => sanitizeCredentialForSync("tianyi", "sessionKey=unstructured")).toThrow();
+    const tuple = '{ "accessToken": "a", "refreshToken": "b", "deviceId": "did" }';
+    expect(sanitizeCredentialForSync("guangya", tuple)).toBe(tuple);
+    expect(sanitizeCredentialForSync("115", "UID=1_A; CID=xyz")).toBe("UID=1_A; CID=xyz");
+    expect(sanitizeCredentialForSync("123", '{"token":"b"}')).toBe('{"token":"b"}');
+  });
+});
+
+/** Blind mailbox: the mock never opens data, and CAS comparison/update is synchronous. */
+class Mailbox {
+  now = 50_000;
+  private nextSeq = 0;
+  private exists = false;
+  records = new Map<string, SyncChange>();
+  blobs = new Map<string, Uint8Array>();
+  operations: string[] = [];
+  writeSizes: number[] = [];
+  beforeBatch: (() => Promise<void>) | undefined;
+  subtitleBlobId: string | undefined;
+
+  current(coll: SyncCollection, ek: string) { return this.records.get(`${coll}/${ek}`); }
+  cas({ coll, ek, expectedRev, deleted, hlc, device, ct }: SyncBatchWrite): SyncWriteResult {
+    const current = this.current(coll, ek);
+    if ((current?.rev ?? 0) !== expectedRev) {
+      if (!current) return { ok: false, conflict: null };
+      const { coll: _coll, ek: _ek, ...conflict } = current;
+      return { ok: false, conflict };
+    }
+    this.exists = true;
+    const rev = expectedRev + 1;
+    const seq = ++this.nextSeq;
+    this.records.set(`${coll}/${ek}`, { coll, ek, rev, seq, deleted, hlc, device, ct });
+    return { ok: true, rev, seq };
+  }
+
+  fetch: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    expect(url.origin).toBe("https://relay.example.test");
+    expect(request.redirect).toBe("error");
+    const serverTime = this.now;
+    const json = (value: unknown, status = 200) => Response.json(value, { status });
+    const err = (status: number) => new Response(null, { status });
+    const { method } = request;
+    const { pathname } = url;
+    if (pathname === "/v1/hello" && method === "GET") {
+      expect(request.headers.has("authorization")).toBe(false);
+      return json({ protocol: 1, serverTime, maxRecordBytes: 262144, maxBlobBytes: 8388608, maxBatchSize: 200 });
+    }
+    if (request.headers.get("authorization") !== `Bearer ${keys.authToken}`) return err(401);
+    const prefix = `/v1/vaults/${keys.vaultId}`;
+    if (pathname !== prefix && !pathname.startsWith(`${prefix}/`)) return err(404);
+    const path = pathname.slice(prefix.length);
+    this.operations.push(`${method} ${path}${url.search}`);
+    if (path === "/status" && method === "GET") return json({ exists: this.exists, serverTime, nextSeq: this.nextSeq,
+      recordCount: this.records.size, blobBytes: [...this.blobs.values()].reduce((sum, blob) => sum + blob.length, 0),
+      quota: { maxRecords: 50000, maxBlobBytes: 536870912 } });
+    if (path === "/changes" && method === "GET") {
+      const since = Number(url.searchParams.get("since") ?? 0);
+      const limit = Number(url.searchParams.get("limit") ?? 200);
+      if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) return err(400);
+      const found = [...this.records.values()].filter(r => r.seq > since).sort((a, b) => a.seq - b.seq).slice(0, limit + 1);
+      const changes = found.slice(0, limit);
+      return json({ exists: this.exists, changes, nextSeq: this.exists ? changes.at(-1)?.seq ?? Math.max(since, this.nextSeq) : 0,
+        hasMore: found.length > limit, serverTime });
+    }
+    if (path === "/records:batch" && method === "POST") {
+      const { items } = await request.json() as { items: SyncBatchWrite[] };
+      if (!Array.isArray(items) || items.length < 1 || items.length > 200 ||
+          new Set(items.map(item => `${item.coll}/${item.ek}`)).size !== items.length) return err(400);
+      if (this.subtitleBlobId && items.some(item => item.coll === "subtitle" && !item.deleted) && !this.blobs.has(this.subtitleBlobId)) return err(422);
+      this.writeSizes.push(items.length);
+      await this.beforeBatch?.();
+      this.exists = true;
+      return json({ serverTime, results: items.map(item => this.cas(item)) });
+    }
+    const record = /^\/records\/([^/]+)\/([A-Za-z0-9_-]{43})$/.exec(path);
+    if (record && (method === "PUT" || method === "DELETE")) {
+      const [, coll, ek] = record;
+      if (!(SYNC_COLLECTIONS as readonly string[]).includes(coll!)) return err(400);
+      const input = await request.json() as Omit<SyncBatchWrite, "coll" | "ek">;
+      if (Object.hasOwn(input, "coll") || Object.hasOwn(input, "ek") || (method === "DELETE" && Object.hasOwn(input, "deleted"))) return err(400);
+      this.exists = true;
+      const result = this.cas({ ...input, coll: coll as SyncCollection, ek: ek!, deleted: method === "DELETE" || input.deleted });
+      return json({ ...result, serverTime }, result.ok ? 200 : 409);
+    }
+    const blob = /^\/blobs\/([A-Za-z0-9_-]{43})$/.exec(path);
+    if (blob) {
+      const id = blob[1]!;
+      if (method === "PUT") {
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        if (!bytes.length || bytes.length > 8388608) return err(400);
+        this.exists = true;
+        if (!this.blobs.has(id)) this.blobs.set(id, bytes);
+        return json({ ok: true, sizeBytes: this.blobs.get(id)!.length, serverTime });
+      }
+      if (!this.exists) return err(401);
+      if (method === "DELETE") return json({ ok: true, deleted: this.blobs.delete(id), serverTime });
+      const found = this.blobs.get(id);
+      return found ? new Response(method === "HEAD" ? null : new Uint8Array(found)) : err(404);
+    }
+    if (!path && method === "DELETE") {
+      if (!this.exists) return err(401);
+      this.blobs.clear();
+      this.records.clear();
+      this.nextSeq = 0;
+      this.exists = false;
+      return json({ ok: true, deleted: true, serverTime });
+    }
+    return err(404);
+  };
+  client() { return new MediarySyncHttpClient("https://relay.example.test/", keys, this.fetch); }
+}
+
+class Replica implements SyncStorageAdapter {
+  checkpoint: SyncCheckpoint = { cursor: 0, hlc: null };
+  records = new Map<string, LocalSyncRecord>();
+  blobs = new Map<string, Uint8Array>();
+  conflictCopies = new Map<string, WorkspaceConflict>();
+  rejectNextPage = false;
+  get(coll: SyncCollection, logicalKey: string) { return this.records.get(`${coll}/${logicalKey}`) ?? null; }
+  async edit<C extends SyncCollection>(coll: C, envelope: SyncEnvelope<SyncPayloads[C]>, revision?: number) {
+    const prior = this.get(coll, envelope.logicalKey);
+    this.records.set(`${coll}/${envelope.logicalKey}`, { coll, envelope,
+      remoteRev: revision ?? prior?.remoteRev ?? 0, pushedHash: prior?.pushedHash ?? null, localHash: await hashSyncEnvelope(envelope) });
+  }
+  async loadCheckpoint() { return { ...this.checkpoint }; }
+  async getLocalRecord(coll: SyncCollection, logicalKey: string) { return this.get(coll, logicalKey); }
+  async hasBlob(sha256: string) { return this.blobs.has(sha256); }
+  async readBlob(sha256: string) { return this.blobs.get(sha256) ?? null; }
+  async listDirtyRecords() { return [...this.records.values()].filter(r => r.localHash !== r.pushedHash); }
+  async applyRemoteBatch(batch: SyncApplyBatch) {
+    if (this.rejectNextPage && batch.records.length) throw new Error("transaction rejected");
+    for (const record of batch.records) {
+      const current = this.get(record.coll, record.envelope.logicalKey);
+      if ((current?.localHash ?? null) !== record.expectedLocalHash) throw new Error("concurrent local edit");
+    }
+    for (const { expectedLocalHash: _expected, ...record } of batch.records) this.records.set(`${record.coll}/${record.envelope.logicalKey}`, record);
+    for (const blob of batch.blobs) this.blobs.set(blob.sha256, blob.bytes);
+    for (const copy of batch.workspaceConflicts) this.conflictCopies.set(copy.conflictCopyPath, copy);
+    this.checkpoint = batch.checkpoint;
+  }
+  async markPushed({ coll, logicalKey, remoteRev, pushedHash }: SyncPushReceipt) {
+    const current = this.get(coll, logicalKey);
+    if (current) this.records.set(`${coll}/${logicalKey}`, { ...current, remoteRev, pushedHash });
+  }
+}
+
+const sync = (relay: Mailbox, adapter: Replica, deviceId: string, pageSize?: number) =>
+  runSyncCycle({ client: relay.client(), adapter, deviceId, keys, ...(pageSize === undefined ? {} : { pageSize }) });
+function raceFirstBatches(mailbox: Mailbox): void {
+  let count = 0;
+  let unlock!: () => void;
+  const bothArrived = new Promise<void>(resolve => { unlock = resolve; });
+  mailbox.beforeBatch = async () => {
+    if (++count === 2) unlock();
+    await bothArrived;
+  };
+}
+
+describe("engine against the exact Worker HTTP contract", () => {
+  it("converges multi-device CAS races without losing or rounding the high position", async () => {
+    const ticks = fc.bigInt({ min: 100_000_000_000_000_001n, max: 999_999_999_999_999_999n });
+    await fc.assert(fc.asyncProperty(ticks, ticks, fc.boolean(), async (aTicks, bTicks, reverse) => {
+      const relay = new Mailbox(), a = new Replica(), b = new Replica();
+      await Promise.all([a.edit("progress", env(playback(String(aTicks), { played: true }), 1, "alice")),
+        b.edit("progress", env(playback(String(bTicks), { playCount: 2 }), 2, "bob"))]);
+      raceFirstBatches(relay);
+      if (reverse) await Promise.all([sync(relay, b, "bob", 1), sync(relay, a, "alice", 1)]);
+      else await Promise.all([sync(relay, a, "alice", 1), sync(relay, b, "bob", 1)]);
+      await sync(relay, a, "alice", 1);
+      await sync(relay, b, "bob", 1);
+      const expected = { positionTicks: String(aTicks > bTicks ? aTicks : bTicks), played: true, playCount: 2 };
+      expect(a.get("progress", "entity")?.envelope.payload).toMatchObject(expected);
+      expect(b.get("progress", "entity")?.envelope).toEqual(a.get("progress", "entity")?.envelope);
+      expect(await a.listDirtyRecords()).toEqual([]);
+      expect(await b.listDirtyRecords()).toEqual([]);
+      expect(relay.writeSizes).toEqual([1, 1, 1]);
+    }), options);
+  }, 30_000);
+
+  it("splits 201 uploads at the Worker limit and persists each page only after atomic apply", async () => {
+    const relay = new Mailbox(), a = new Replica(), b = new Replica();
+    for (let i = 0; i < 201; i++) await a.edit("setting", env({ i }, i, "alice", `setting-${i}`));
+    expect(await sync(relay, a, "alice")).toMatchObject({ pushed: 201, cursor: 0 });
+    expect(relay.writeSizes).toEqual([200, 1]);
+    b.rejectNextPage = true;
+    await expect(sync(relay, b, "bob", 50)).rejects.toThrow("transaction rejected");
+    expect(b.checkpoint).toEqual({ cursor: 0, hlc: null });
+    expect(b.records.size).toBe(0);
+    b.rejectNextPage = false;
+    expect(await sync(relay, b, "bob", 50)).toMatchObject({ pulled: 201, cursor: 201, pushed: 0 });
+    expect(b.records.size).toBe(201);
+    expect(relay.operations).toContain("GET /changes?since=200&limit=50");
+    expect(compareHlc(b.checkpoint.hlc!, h(relay.now))).toBe(1);
+  });
+
+  it("handles absent CAS rows, including GC'd tombstones, without sealing at stale revisions", async () => {
+    const relay = new Mailbox(), a = new Replica();
+    await a.edit("setting", env({ value: "new" }, 5, "alice", "present"), 8);
+    await a.edit("setting", env(null, 6, "alice", "gone", true), 7);
+    const result = await sync(relay, a, "alice");
+    expect(result).toMatchObject({ pushed: 1, remainingConflicts: 0 });
+    expect(a.get("setting", "gone")?.remoteRev).toBe(0);
+    const ek = await deriveEntityKey(keys.kId, "setting", "present");
+    const record = relay.current("setting", ek)!;
+    expect(record.rev).toBe(1);
+    expect((await openSyncRecord(keys, record)).payload).toEqual({ value: "new" });
+    expect(await a.listDirtyRecords()).toEqual([]);
+  });
+
+  it("bounds CAS retries to three additional rounds and leaves unresolved edits dirty", async () => {
+    const relay = new Mailbox(), a = new Replica();
+    const coll = "setting";
+    const remote = env({ value: "remote" }, 1);
+    const ek = await deriveEntityKey(keys.kId, coll, remote.logicalKey);
+    relay.beforeBatch = async () => {
+      const expectedRev = relay.current(coll, ek)?.rev ?? 0;
+      const ct = await sealSyncRecord(keys, { ...remote, coll, ek, targetRev: expectedRev + 1 });
+      relay.cas({ expectedRev, coll, ek, deleted: false, ct, hlc: remote.hlc, device: remote.deviceId });
+    };
+    await a.edit(coll, env({ value: "local" }, 5));
+    expect(await sync(relay, a, "alice")).toMatchObject({ pushed: 0, remainingConflicts: 1 });
+    expect(relay.writeSizes).toEqual([1, 1, 1, 1]);
+    expect(await a.listDirtyRecords()).toHaveLength(1);
+    relay.beforeBatch = undefined;
+    expect(await sync(relay, a, "alice")).toMatchObject({ pushed: 1, remainingConflicts: 0 });
+  });
+
+  it("keeps local edits made during an upload dirty", async () => {
+    const relay = new Mailbox(), a = new Replica();
+    await a.edit("setting", env({ value: "sent" }, 1));
+    relay.beforeBatch = async () => {
+      relay.beforeBatch = undefined;
+      await a.edit("setting", env({ value: "racing edit" }, 2));
+    };
+    expect(await sync(relay, a, "alice")).toMatchObject({ pushed: 1 });
+    expect(await a.listDirtyRecords()).toHaveLength(1);
+    expect(await sync(relay, a, "alice")).toMatchObject({ pushed: 1 });
+    expect(await a.listDirtyRecords()).toHaveLength(0);
+  });
+
+  it("uploads subtitle blobs first even for a new vault, verifies/downloads them before applying, and rejects tampering", async () => {
+    const relay = new Mailbox(), a = new Replica(), b = new Replica(), c = new Replica();
+    const bytes = utf8.encode("字幕\nhello");
+    const sha256 = await sha256Hex(bytes);
+    const blobId = await deriveBlobId(keys.kId, sha256);
+    relay.subtitleBlobId = blobId;
+    a.blobs.set(sha256, bytes);
+    const logicalKey = subtitleLogicalKey("tv", 4, 1, "S01E01", sha256);
+    await a.edit("subtitle", env({ sha256, language: "zh" }, 1, "alice", logicalKey));
+    expect(await sync(relay, a, "alice")).toMatchObject({ pushed: 1 });
+    expect(relay.operations.indexOf(`PUT /blobs/${blobId}`)).toBeLessThan(relay.operations.indexOf("POST /records:batch"));
+    expect(relay.blobs.get(blobId)).not.toEqual(bytes);
+    expect(await sync(relay, b, "bob")).toMatchObject({ pulled: 1 });
+    expect(b.blobs.get(sha256)).toEqual(bytes);
+    expect(b.get("subtitle", logicalKey)?.envelope.payload).toEqual({ sha256, language: "zh" });
+    relay.blobs.set(blobId, await sealSyncBlob(keys, blobId, utf8.encode("not the same subtitle")));
+    await expect(sync(relay, c, "carol")).rejects.toBeInstanceOf(SyncCryptoError);
+    expect(c.checkpoint.cursor).toBe(0);
+    expect(c.records.size).toBe(0);
+  });
+
+  it("makes a non-destructive workspace conflict copy on CAS reconciliation", async () => {
+    const relay = new Mailbox(), a = new Replica(), b = new Replica();
+    await a.edit("workspace", env(note("A", "base"), 5, "alice"));
+    await b.edit("workspace", env(note("B", "base"), 6, "bob"));
+    raceFirstBatches(relay);
+    await Promise.all([sync(relay, b, "bob"), sync(relay, a, "alice")]);
+    await sync(relay, a, "alice");
+    await sync(relay, b, "bob");
+    const path = "memories/cue~conflict-alice000.md";
+    const losing = a.conflictCopies.get(path) ?? b.conflictCopies.get(path);
+    expect(losing).toMatchObject({ losingContent: "content A", losingDeviceId: "alice" });
+    expect(a.get("workspace", "entity")?.envelope.payload).toEqual(note("B", "base"));
+    expect(b.get("workspace", "entity")?.envelope.payload).toEqual(note("B", "base"));
+  });
+
+  it("strips local-only drive fields and IP-bound credentials before upload", async () => {
+    const relay = new Mailbox(), a = new Replica(), b = new Replica();
+    await a.edit("drive", env({ ...drive({ credential: '{"sessionKey":"ephemeral","accessToken":"durable"}' }),
+      status: "frozen", frozenReason: "local only", frozenAt: "today" }, 3));
+    await sync(relay, a, "alice");
+    await sync(relay, b, "bob");
+    expect(b.get("drive", "entity")?.envelope.payload).toEqual(drive({ credential: '{"accessToken":"durable"}' }));
+  });
+
+  it("authenticates all scoped endpoints and round-trips single record tombstones and vault destruction", async () => {
+    const relay = new Mailbox();
+    const client = relay.client();
+    expect(await client.hello()).toMatchObject({ protocol: 1, maxBatchSize: 200 });
+    expect(await client.status()).toMatchObject({ exists: false, nextSeq: 0 });
+    const other = new MediarySyncHttpClient("https://relay.example.test", { ...keys, authToken: "_".repeat(43) }, relay.fetch);
+    await expect(other.status()).rejects.toBeInstanceOf(SyncHttpError);
+    const coll = "setting";
+    const live = env({ value: true }, 1);
+    const ek = await deriveEntityKey(keys.kId, coll, live.logicalKey);
+    const ct = await sealSyncRecord(keys, { ...live, coll, ek, targetRev: 1 });
+    expect(await client.putRecord(coll, ek, { expectedRev: 0, deleted: false, hlc: live.hlc, device: live.deviceId, ct })).toMatchObject({ rev: 1, seq: 1 });
+    const deleted = env(null, 2, "alice", live.logicalKey, true);
+    const tombstone = await sealSyncRecord(keys, { ...deleted, coll, ek, targetRev: 2 });
+    expect(await client.deleteRecord(coll, ek, { expectedRev: 1, hlc: deleted.hlc, device: deleted.deviceId, ct: tombstone })).toMatchObject({ rev: 2, seq: 2 });
+    const { changes } = await client.changes(0, 1);
+    expect(changes).toHaveLength(1);
+    expect(await openSyncRecord(keys, changes[0]!)).toMatchObject({ deleted: true, payload: null });
+    const id = await deriveBlobId(keys.kId, "0".repeat(64));
+    expect(await client.headBlob(id)).toBe(false);
+    await client.putBlob(id, Uint8Array.of(1));
+    expect(await client.getBlob(id)).toEqual(Uint8Array.of(1));
+    expect(await client.deleteBlob(id)).toMatchObject({ deleted: true });
+    expect(await client.destroyVault()).toMatchObject({ deleted: true });
+    expect(await client.status()).toMatchObject({ exists: false, nextSeq: 0 });
+  });
+
+  it("elects exactly one lease holder and gates renew/takeover/release on Worker time and CAS", async () => {
+    const relay = new Mailbox();
+    const a = { client: relay.client(), keys, purpose: "patrol", deviceId: "alice", ttlMs: 100 };
+    const b = { ...a, client: relay.client(), deviceId: "bob" };
+    const [left, right] = await Promise.all([tryAcquireOrRenewLease(a), tryAcquireOrRenewLease(b)]);
+    expect([left, right].filter(Boolean)).toHaveLength(1);
+    const winner = left ? a : b;
+    const loser = left ? b : a;
+    const initial = (left ?? right)!;
+    expect(initial.payload).toEqual({ holderDeviceId: winner.deviceId, expiresAt: relay.now + 100 });
+    expect(await tryAcquireOrRenewLease(loser)).toBeNull();
+    relay.now += 50;
+    const renewed = (await tryAcquireOrRenewLease(winner))!;
+    expect(renewed.rev).toBeGreaterThan(initial.rev);
+    expect(await releaseLease(winner, initial)).toBe(false);
+    expect(await releaseLease(loser, renewed)).toBe(false);
+    relay.now = renewed.payload.expiresAt;
+    const takeover = (await tryAcquireOrRenewLease(loser))!;
+    expect(takeover.payload.holderDeviceId).toBe(loser.deviceId);
+    expect(await releaseLease(winner, renewed)).toBe(false);
+    expect(await releaseLease(loser, takeover)).toBe(true);
+    expect(await tryAcquireOrRenewLease(winner)).toMatchObject({ payload: { holderDeviceId: winner.deviceId } });
+  });
+});
