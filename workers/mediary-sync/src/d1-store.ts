@@ -1,6 +1,7 @@
 import {
-  MAX_VAULTS, MAX_VAULT_BLOB_BYTES, MINUTE, STALE_LOCK_MS, WRITE_LIMIT, busy, envelope, mailboxFull,
-  type BlobRow, type CasResult, type RecordInput, type RecordRow, type SyncStore, type Vault, type VaultKey,
+  EVICTED_SLOT_RETENTION_MS, MAX_EVICTED_SLOTS_PER_VAULT, MAX_VAULTS, MAX_VAULT_BLOB_BYTES, MINUTE,
+  PRESENCE_COALESCE_MS, STALE_LOCK_MS, WRITE_LIMIT, busy, deviceEvicted, deviceLimitReached, envelope, mailboxFull,
+  type BlobRow, type CasResult, type DeviceSlotRow, type RecordInput, type RecordRow, type SyncStore, type Vault, type VaultKey,
 } from "./store.js";
 
 // Minimal structural subsets of the Cloudflare binding, like scout-connect.
@@ -21,6 +22,7 @@ const vaultFields = "auth_hash, incarnation, next_seq, record_count, record_byte
 const notWiping = `v.wiping = 0 AND NOT EXISTS (SELECT 1 FROM vault_locks WHERE vault_id = v.id AND kind = 'wipe')`;
 const access = `v.id = ? AND v.auth_hash = ? AND ${notWiping}`;
 const recordFields = "coll, ek, rev, seq, deleted, hlc, device, ct";
+const deviceFields = "slot, created_at, last_seen_at, evicted_at";
 const locked = `EXISTS (SELECT 1 FROM vault_locks WHERE vault_id = ? AND owner = ?)`;
 
 export function createD1Store(db: D1Database): SyncStore {
@@ -43,6 +45,10 @@ export function createD1Store(db: D1Database): SyncStore {
     `SELECT ${vaultFields}, NOT (${notWiping}) AS wiping FROM vaults v WHERE id = ?`, id,
   );
 
+  const deviceRows = (key: VaultKey) => stmt(`SELECT ${deviceFields} FROM device_slots
+    WHERE vault_id = ? AND EXISTS (SELECT 1 FROM vaults v WHERE ${access})
+    ORDER BY created_at ASC, slot ASC LIMIT 70`, key.id, key.id, key.authHash);
+
   return {
     getVault: (id) => getVault(id).first<Vault>(),
     async createVault(key, now) {
@@ -57,12 +63,19 @@ export function createD1Store(db: D1Database): SyncStore {
       return (result[1]?.results[0] as Vault | undefined) ?? null;
     },
     touch: (key, now) => touch(key, now).first<Vault>(),
-    async readChanges(key, since, limit, now) {
+    async readChanges(key, since, limit, now, deviceSlot) {
       // One snapshot for the page and high-water mark: reading next_seq after a
       // separate page query could make an empty page skip a concurrent write.
       // Split the D1 SELECTs so no statement exceeds its result-size limit
       // even when all 201 ciphertexts are max-sized. They are one D1 transaction.
       const statements = [touch(key, now)];
+      if (deviceSlot !== undefined) {
+        // Polls refresh only claimed, live slots, without touching the feed.
+        statements.push(stmt(`UPDATE device_slots SET last_seen_at = ?
+          WHERE vault_id = ? AND slot = ? AND evicted_at IS NULL AND last_seen_at <= ?
+            AND EXISTS (SELECT 1 FROM vaults v WHERE ${access})`,
+        now, key.id, deviceSlot, now - PRESENCE_COALESCE_MS, key.id, key.authHash), deviceRows(key));
+      }
       for (let offset = 0; offset <= limit; offset += 70) {
         statements.push(stmt(`SELECT ${recordFields} FROM records
           WHERE vault_id = ? AND seq > ? AND EXISTS (SELECT 1 FROM vaults v WHERE ${access})
@@ -71,7 +84,54 @@ export function createD1Store(db: D1Database): SyncStore {
       }
       const [head, ...parts] = await transaction(statements);
       const vault = head?.results[0] as Vault | undefined;
-      return vault ? { vault, rows: parts.flatMap(part => part.results as RecordRow[]) } : null;
+      if (!vault) return null;
+      const devices = deviceSlot === undefined ? undefined : parts[1]!.results as DeviceSlotRow[];
+      const rows = (devices ? parts.slice(2) : parts).flatMap(part => part.results as RecordRow[]);
+      return devices ? { vault, rows, devices } : { vault, rows };
+    },
+    async claimDevice(key, slot, now, expectedIncarnation) {
+      const writeAccess = expectedIncarnation === undefined ? access : `${access} AND v.incarnation = ?`;
+      const writeKey = expectedIncarnation === undefined ? [key.id, key.authHash] : [key.id, key.authHash, expectedIncarnation];
+      let results;
+      try {
+        results = await transaction([
+          stmt(`INSERT INTO device_slots (vault_id, slot, created_at, last_seen_at)
+            SELECT v.id, ?, ?, ? FROM vaults v WHERE ${writeAccess}
+            ON CONFLICT(vault_id, slot) DO UPDATE SET last_seen_at = MAX(device_slots.last_seen_at, excluded.last_seen_at)
+            WHERE device_slots.evicted_at IS NULL RETURNING ${deviceFields}`, slot, now, now, ...writeKey),
+          stmt(`SELECT incarnation, (SELECT COUNT(*) FROM device_slots WHERE vault_id = v.id AND evicted_at IS NULL) AS liveCount
+            FROM vaults v WHERE ${access}`, key.id, key.authHash),
+          deviceRows(key),
+        ]);
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("mediary_device_limit")) throw deviceLimitReached();
+        throw error;
+      }
+      const vault = results[1]?.results[0] as { incarnation: string; liveCount: number } | undefined;
+      if (!vault || (expectedIncarnation !== undefined && expectedIncarnation !== vault.incarnation)) return null;
+      const device = results[0]?.results[0] as DeviceSlotRow | undefined;
+      // With access and incarnation confirmed, only a tombstone suppresses RETURNING.
+      if (!device) throw deviceEvicted();
+      return { ...vault, device, devices: results[2]!.results as DeviceSlotRow[] };
+    },
+    async evictDevice(key, slot, now) {
+      const result = await all(stmt(`INSERT INTO device_slots (vault_id, slot, created_at, last_seen_at, evicted_at)
+        SELECT v.id, ?, ?, ?, ? FROM vaults v WHERE ${access}
+        ON CONFLICT(vault_id, slot) DO UPDATE SET evicted_at = COALESCE(device_slots.evicted_at, excluded.evicted_at)`,
+      slot, now, now, now, key.id, key.authHash));
+      return result.meta.changes > 0;
+    },
+    async listDevices(key, now) {
+      const [vault, devices] = await transaction([touch(key, now), deviceRows(key)]);
+      return vault?.results.length ? devices!.results as DeviceSlotRow[] : null;
+    },
+    async isDeviceEvicted(vaultId, slot) {
+      return (await stmt(`SELECT 1 FROM device_slots WHERE vault_id = ? AND slot = ? AND evicted_at IS NOT NULL`,
+        vaultId, slot).first()) !== null;
+    },
+    async isDeviceLive(vaultId, slot) {
+      return (await stmt(`SELECT 1 FROM device_slots WHERE vault_id = ? AND slot = ? AND evicted_at IS NULL`,
+        vaultId, slot).first()) !== null;
     },
     async chargeWrite(key, now) {
       const minute = Math.floor(now / MINUTE);
@@ -161,7 +221,7 @@ export function createD1Store(db: D1Database): SyncStore {
     },
     async removeVault(lock) {
       await transaction([
-        ...["blobs", "records", "rate_limits"].map(table => stmt(`DELETE FROM ${table} WHERE vault_id = ? AND ${locked}`,
+        ...["blobs", "records", "rate_limits", "device_slots"].map(table => stmt(`DELETE FROM ${table} WHERE vault_id = ? AND ${locked}`,
           lock.vaultId, lock.vaultId, lock.owner)),
         stmt(`DELETE FROM vaults WHERE id = ? AND ${locked}`, lock.vaultId, lock.vaultId, lock.owner),
         stmt("DELETE FROM vault_locks WHERE vault_id = ? AND owner = ?", lock.vaultId, lock.owner),
@@ -177,14 +237,20 @@ export function createD1Store(db: D1Database): SyncStore {
       ));
       return result.results;
     },
-    async prune(tombstonesBefore, windowMinute) {
+    async prune(tombstonesBefore, windowMinute, evictedSlotsBefore = windowMinute * MINUTE - EVICTED_SLOT_RETENTION_MS) {
       const results = await transaction([
         stmt(`DELETE FROM records WHERE rowid IN (SELECT r.rowid FROM records r JOIN vaults v ON v.id = r.vault_id
           WHERE r.deleted = 1 AND r.updated_at < ? AND r.seq < v.next_seq - 100000 LIMIT 1000)`, tombstonesBefore),
         stmt(`DELETE FROM rate_limits WHERE rowid IN (SELECT rowid FROM rate_limits
           WHERE window_minute < ? LIMIT 10000)`, windowMinute),
+        stmt(`DELETE FROM device_slots WHERE rowid IN (SELECT rowid FROM device_slots
+          WHERE evicted_at < ? LIMIT 1000)`, evictedSlotsBefore),
+        stmt(`DELETE FROM device_slots WHERE rowid IN (SELECT rowid FROM (
+          SELECT rowid, ROW_NUMBER() OVER (PARTITION BY vault_id ORDER BY evicted_at DESC, slot DESC) AS newest_rank
+          FROM device_slots WHERE evicted_at IS NOT NULL
+        ) WHERE newest_rank > ? LIMIT 1000)`, MAX_EVICTED_SLOTS_PER_VAULT),
       ]);
-      return (results[0]?.meta.changes ?? 0) >= 1000 || (results[1]?.meta.changes ?? 0) >= 10000;
+      return results.some((result, index) => result.meta.changes >= (index === 1 ? 10000 : 1000));
     },
   };
 }

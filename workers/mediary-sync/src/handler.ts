@@ -1,8 +1,9 @@
 import { OPAQUE_ID, requestHash, sameHash } from "./auth.js";
 import { blobKey, deleteBlob, putBlob, requireTouched, takeLock, wipe } from "./blobs.js";
 import {
-  COLLECTIONS, MAX_RECORDS, MAX_BLOB_BYTES, MAX_BATCH_BODY_BYTES, MAX_BATCH_SIZE, MAX_RECORD_BYTES, MAX_VAULT_BLOB_BYTES, MINUTE,
-  HttpError, busy, envelope, unauthorized, type BlobBucket, type RecordInput, type SyncStore, type Vault, type VaultKey,
+  COLLECTIONS, MAX_RECORDS, MAX_BLOB_BYTES, MAX_BATCH_BODY_BYTES, MAX_BATCH_SIZE, MAX_DEVICES, MAX_RECORD_BYTES,
+  MAX_VAULT_BLOB_BYTES, MINUTE, HttpError, busy, deviceEvicted, devicePresence, envelope, paymentRequired, unauthorized,
+  type BlobBucket, type RecordInput, type SyncStore, type Vault, type VaultKey,
 } from "./store.js";
 
 const VAULT_ID = /^[0-9a-hjkmnp-tv-z]{26}$/;
@@ -11,8 +12,8 @@ const QUOTA = { maxRecords: MAX_RECORDS, maxBlobBytes: MAX_VAULT_BLOB_BYTES };
 const HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, HEAD, PUT, POST, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Authorization, Content-Type",
-  "Access-Control-Expose-Headers": "Retry-After",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Mediary-Device",
+  "Access-Control-Expose-Headers": "Retry-After, X-Mediary-Sync-Error",
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
 };
@@ -58,10 +59,19 @@ function boundedBody(request: Request, max: number): Response {
   })));
 }
 
-async function readJson(request: Request, maxBytes: number): Promise<unknown> {
+async function readJson(request: Request, maxBytes: number, allowEmpty = false): Promise<unknown> {
   // Never buffer an unbounded request body inside a 128 MiB Worker isolate.
+  if (allowEmpty && !request.body) return {};
   const text = await boundedBody(request, maxBytes).text();
+  if (allowEmpty && !text) return {};
   try { return JSON.parse(text) as unknown; } catch { throw badRequest(); }
+}
+
+function deviceHeader(request: Request): string | undefined {
+  const value = request.headers.get("X-Mediary-Device");
+  if (value === null) return undefined;
+  if (!OPAQUE_ID.test(value)) throw badRequest();
+  return value;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -110,8 +120,14 @@ async function createVault(store: SyncStore, key: VaultKey, serverTime: number) 
   return verify(vault, key);
 }
 
+type EntitlementOp = "create_vault" | "claim_device";
+export interface SyncOptions {
+  entitlement?: (input: { vaultId: string; op: EntitlementOp }) => Promise<"ok" | "payment_required">;
+  requireDeviceHeader?: boolean;
+}
+
 export async function handleSync(
-  request: Request, store: SyncStore, bucket: BlobBucket, time?: number,
+  request: Request, store: SyncStore, bucket: BlobBucket, time?: number, options?: SyncOptions,
 ): Promise<Response> {
   const serverTime = time ?? Date.now();
   // A body may take a long time to arrive. Start the lock clock when acquiring it.
@@ -122,6 +138,7 @@ export async function handleSync(
     if (method === "OPTIONS") return new Response(null, { status: 204 });
     if (pathname === "/v1/hello" && method === "GET") return json({
       protocol: 1, serverTime, maxRecordBytes: MAX_RECORD_BYTES, maxBlobBytes: MAX_BLOB_BYTES, maxBatchSize: MAX_BATCH_SIZE,
+      features: ["devices-v1"], maxDevices: MAX_DEVICES,
     });
 
     const parts = pathname.split("/");
@@ -139,13 +156,29 @@ export async function handleSync(
       if (!sameHash(initial.auth_hash, key.authHash)) throw unauthorized();
       if (initial.wiping && !isVaultDelete) throw busy();
     }
+    const callerSlot = deviceHeader(request);
     const checkAccess = async () => {
       const vault = await store.getVault(id);
       if (!vault) throw unauthorized();
       return verify(vault, key);
     };
-    const charge = async () => {
+    const checkEntitlement = async (op: EntitlementOp) => {
+      if (await options?.entitlement?.({ vaultId: id, op }) === "payment_required") throw paymentRequired();
+    };
+    const ensureVault = async (op?: "claim_device") => {
+      if (!initial) await checkEntitlement("create_vault");
+      if (op) await checkEntitlement(op);
       if (!initial) await createVault(store, key, serverTime);
+    };
+    const requireDeviceAccess = async (write: boolean) => {
+      if (write && options?.requireDeviceHeader) {
+        if (!callerSlot) throw badRequest();
+        if (!initial || !await store.isDeviceLive(id, callerSlot)) throw deviceEvicted();
+      } else if (callerSlot && initial && await store.isDeviceEvicted(id, callerSlot)) {
+        throw deviceEvicted();
+      }
+    };
+    const charge = async () => {
       const rate = await store.chargeWrite(key, serverTime);
       if (rate === "unavailable") { await checkAccess(); throw busy(); }
       if (rate === "limited") {
@@ -161,18 +194,60 @@ export async function handleSync(
     if (resource === "changes" && parts.length === 5 && method === "GET") {
       const since = queryInt(searchParams, "since", 0, 0, Number.MAX_SAFE_INTEGER);
       const limit = queryInt(searchParams, "limit", MAX_BATCH_SIZE, 1, MAX_BATCH_SIZE);
-      if (!initial) return json({ exists: false, incarnation: null, changes: [], nextSeq: 0, hasMore: false, serverTime });
-      const page = await store.readChanges(key, since, limit, serverTime);
+      if (!initial) return json({ exists: false, incarnation: null, changes: [], nextSeq: 0, hasMore: false, serverTime,
+        ...(callerSlot ? { device: "unknown", devices: [] } : {}) });
+      const page = await store.readChanges(key, since, limit, serverTime, callerSlot);
       if (!page) { await checkAccess(); throw busy(); }
       const hasMore = page.rows.length > limit;
       const rows = page.rows.slice(0, limit);
       const nextSeq = rows.at(-1)?.seq ?? Math.max(since, page.vault.next_seq);
+      let presence = "";
+      if (callerSlot) {
+        const devices = page.devices ?? [];
+        const caller = devices.find(row => row.slot === callerSlot);
+        const device = !caller ? "unknown" : caller.evicted_at === null ? "live" : "evicted";
+        presence = `,"device":${JSON.stringify(device)},"devices":${JSON.stringify(devices.map(devicePresence))}`;
+      }
       return jsonList(`{"exists":true,"incarnation":${JSON.stringify(page.vault.incarnation)},"changes":[`,
         rows.map(row => ({ coll: row.coll, ek: row.ek, ...envelope(row) })),
-        `],"nextSeq":${nextSeq},"hasMore":${hasMore},"serverTime":${serverTime}}`);
+        `],"nextSeq":${nextSeq},"hasMore":${hasMore},"serverTime":${serverTime}${presence}}`);
+    }
+    if (resource === "devices" && parts.length === 5 && method === "GET") {
+      const devices = initial ? await store.listDevices(key, serverTime) : [];
+      if (!devices) { await checkAccess(); throw busy(); }
+      return json({ serverTime, maxDevices: MAX_DEVICES, devices: devices.map(devicePresence) });
+    }
+    if (resource === "devices" && parts.length === 6 && (method === "PUT" || method === "DELETE")) {
+      if (!identifier || !OPAQUE_ID.test(identifier)) throw badRequest();
+      if (method === "DELETE") {
+        if (!initial) throw unauthorized();
+        await charge();
+        if (!await store.evictDevice(key, identifier, serverTime)) { await checkAccess(); throw busy(); }
+        return json({ ok: true, evicted: true, serverTime });
+      }
+      const body = await readJson(request, 4096, true);
+      if (!isObject(body)) throw badRequest();
+      const { expectedIncarnation } = body;
+      if (expectedIncarnation !== undefined && !isLabel(expectedIncarnation)) throw badRequest();
+      const conflict = () => new HttpError(409, "conflict");
+      if (expectedIncarnation !== undefined && initial?.incarnation !== expectedIncarnation) throw conflict();
+      await ensureVault("claim_device");
+      await charge();
+      const claim = await store.claimDevice(key, identifier, serverTime, expectedIncarnation);
+      if (!claim) {
+        if (expectedIncarnation !== undefined) {
+          const current = await store.getVault(id);
+          if (!current || verify(current, key).incarnation !== expectedIncarnation) throw conflict();
+        }
+        await checkAccess();
+        throw busy();
+      }
+      return json({ ok: true, device: devicePresence(claim.device), liveCount: claim.liveCount, maxDevices: MAX_DEVICES,
+        incarnation: claim.incarnation, serverTime });
     }
     const batch = resource === "records:batch" && parts.length === 5 && method === "POST";
     if (batch || (resource === "records" && parts.length === 7 && identifier && ek && (method === "PUT" || method === "DELETE"))) {
+      await requireDeviceAccess(true);
       // Throttle authenticated attempts before reading large bodies. A
       // malformed request must not claim a previously unregistered vault.
       if (initial) await charge();
@@ -193,7 +268,7 @@ export async function handleSync(
         : json({ ok: false, conflict: null, serverTime }, 409);
       if (expectedIncarnation !== undefined && initial?.incarnation !== expectedIncarnation) return staleIncarnation();
       const writeTime = lockTime();
-      if (!initial) await charge();
+      if (!initial) { await ensureVault(); await charge(); }
       const write = await store.writeRecords(key, items, writeTime, expectedIncarnation);
       if (!write) {
         if (expectedIncarnation !== undefined) {
@@ -210,11 +285,14 @@ export async function handleSync(
     }
 
     if (resource === "blobs" && parts.length === 6 && identifier) {
+      if (method === "PUT" || method === "DELETE" || method === "GET" || method === "HEAD") {
+        await requireDeviceAccess(method === "PUT" || method === "DELETE");
+      }
       if (method === "PUT") {
         if (initial) await charge();
         const data = await boundedBody(request, MAX_BLOB_BYTES).arrayBuffer();
         if (!data.byteLength) throw badRequest();
-        if (!initial) await charge();
+        if (!initial) { await ensureVault(); await charge(); }
         const lock = await takeLock(store, key, "blob", lockTime, checkAccess);
         try {
           const sizeBytes = await putBlob(store, bucket, lock, await checkAccess(), identifier, data, serverTime);
@@ -276,6 +354,7 @@ export async function handleSync(
     // Do not log storage errors (D1/R2 metadata may contain query arguments).
     const safe = error instanceof HttpError ? error : new HttpError(500, "internal_error");
     response = json({ error: safe.code }, safe.status);
+    response.headers.set("X-Mediary-Sync-Error", safe.code);
     if (safe.retryAfter !== undefined) response.headers.set("Retry-After", String(safe.retryAfter));
     if (safe.status === 401) response.headers.set("WWW-Authenticate", "Bearer");
   }
