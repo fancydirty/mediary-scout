@@ -277,27 +277,129 @@ function progressAndTraceSink(input: {
   );
 }
 
-/** Infer an episode code for a file already placed inside a known `Season NN`
- *  directory when `episodeCodeFromFileName` returned null (e.g. `1.mp4`..`8.mp4`
- *  or `EP03.mkv`). Used ONLY for attributing already-marked `obtainedEpisodes` to
- *  their storage drive and file IDs — never to decide whether an episode is obtained
- *  (that stays 100% the agent's `markObtained`). */
-export function inferSeasonFileEpisodeCode(
+export const EXTRA_OR_TRAILER_FILE_RE =
+  /(?:^|[\s._\-[\]()])(?:trailer|teaser|sample|featurette|behind[\s._-]*the[\s._-]*scenes|making[\s._-]*of|deleted[\s._-]*scenes?|bonus|extras?|preview|promo|ncop|nced)(?:$|[\s._\-[\]()])|(?:预告片?|花絮|片花|特辑|幕后|删减片段|彩蛋)/i;
+
+export function isExtraOrTrailerFileName(name: string | undefined): boolean {
+  if (!name) return false;
+  const stem = name.replace(/\.[A-Za-z0-9]+$/, "");
+  return EXTRA_OR_TRAILER_FILE_RE.test(stem);
+}
+
+const MAIN_VIDEO_THRESHOLD_BYTES = 100 * 1024 * 1024;
+const SAMPLE_FILTER_BYTES = 20 * 1024 * 1024;
+
+export function sortVideosDesc<T extends { id: string; sizeBytes: number }>(files: readonly T[]): T[] {
+  return [...files].sort((a, b) => {
+    const diff = (b.sizeBytes || 0) - (a.sizeBytes || 0);
+    if (diff !== 0) return diff;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+export function filterOutTinySamples<T extends { id: string; sizeBytes: number }>(sortedDesc: readonly T[]): T[] {
+  if (sortedDesc.length <= 1) return [...sortedDesc];
+  const largestSize = sortedDesc[0]?.sizeBytes ?? 0;
+  if (largestSize < MAIN_VIDEO_THRESHOLD_BYTES) {
+    return [...sortedDesc];
+  }
+  const kept = sortedDesc.filter((f) => (f.sizeBytes || 0) >= SAMPLE_FILTER_BYTES);
+  return kept.length > 0 ? kept : [sortedDesc[0]!];
+}
+
+const ROMAN_PART_VALUES: Readonly<Record<string, number>> = {
+  I: 1,
+  II: 2,
+  III: 3,
+  IV: 4,
+  V: 5,
+  VI: 6,
+  VII: 7,
+  VIII: 8,
+  IX: 9,
+  X: 10,
+  XI: 11,
+  XII: 12,
+};
+
+const ROMAN_TOKEN_SOURCE = "XII|XI|IX|VIII|VII|VI|IV|V|III|II|I|X";
+
+const PART_OR_EPISODE_RE = new RegExp(
+  `(?:^|[^A-Za-z0-9])(?:Part|Pt|Episode)[\\s._-]*(?:0*(\\d{1,4})|(${ROMAN_TOKEN_SOURCE}))(?=$|[^A-Za-z0-9])`,
+  "i",
+);
+
+const STANDALONE_ROMAN_PART_RE = new RegExp(
+  `[\\s._-](${ROMAN_TOKEN_SOURCE})(?=$|[\\s._-]+(?:(?:19|20)\\d{2}|\\d{3,4}[pi]\\b|\\d{1,2}[Kk]\\b|[Bb]lu-?[Rr]ay|BLURAY|[Bb][Dd][Rr]ip|[Ww][Ee][Bb]-?[Dd][Ll]|[Ww][Ee][Bb][Rr]ip|[Hh][Dd][Tt][Vv]|[Dd][Vv][Dd][Rr]ip|[Rr][Ee][Mm][Uu][Xx]|[hx]\\.?26[45]))`,
+);
+
+const CHINESE_PART_OR_EP_RE = /第\s*0*(\d{1,4})\s*(?:话|話|期|回|部分|篇)/;
+
+const X_OF_Y_RE = /(?:^|[^A-Za-z0-9])0*(\d{1,3})[\s._-]*of[\s._-]*0*(\d{1,3})(?=$|[^A-Za-z0-9])/i;
+
+const RELEASE_DATE_RE = /(?:^|[^0-9])((?:19[5-9]|20\d)\d)[-._]?(0[1-9]|1[0-2])[-._]?(0[1-9]|[12]\d|3[01])(?=$|[^0-9])/g;
+
+const CHINESE_ORDER_MARKER_RE =
+  /([上中下])(?:集|篇)(?=$|[^A-Za-z0-9\u4e00-\u9fff])|(?:^|[\s._\-(（【\[])([上中下])(?:部)?(?=$|[\s._\-)）】\]]|[\s._-]+(?:(?:19|20)\d{2}|\d{3,4}[pi]|4[Kk]|Blu-?Ray|WEB|HDTV|[hx]\.?26[45]))/i;
+
+function looksLikeReleaseYear(rawDigits: string, num: number): boolean {
+  return rawDigits.length === 4 && num >= 1900 && num <= 2099;
+}
+
+function stripSeasonFileTechTokens(stem: string): string {
+  return stem
+    .replace(/\d{3,4}[pi]\b/gi, " ")
+    .replace(/\b\d{1,2}k\b/gi, " ")
+    .replace(/[hx]\.?26[45]/gi, " ")
+    .replace(/(?:^|[^A-Za-z0-9])(?:hdr10\+?|av1)(?=$|[^A-Za-z0-9])/gi, " ")
+    .replace(/\d+(?:\.\d+)?\s*(?:fps|帧|bit)/gi, " ")
+    .replace(/\d+\s*audios?/gi, " ")
+    .replace(/(?:dd(?:p|\+)?|e?ac-?3|aac|dts(?:-?hd)?(?:\s*ma)?|truehd|atmos|flac|opus|lpcm)[\s._-]*\d\.\d/gi, " ")
+    .replace(/(?:19|20)\d{2}/g, " ")
+    .replace(/s\d{1,2}(?!\d)/gi, " ");
+}
+
+function compareEpisodeCodes(a: string, b: string): number {
+  const ma = /^S(\d+)E(\d+)$/i.exec(a);
+  const mb = /^S(\d+)E(\d+)$/i.exec(b);
+  if (ma && mb) {
+    const sDiff = Number(ma[1]) - Number(mb[1]);
+    if (sDiff !== 0) return sDiff;
+    return Number(ma[2]) - Number(mb[2]);
+  }
+  return a.localeCompare(b, undefined, { numeric: true });
+}
+
+export type SeasonFileEpisodeClassification =
+  | { kind: "matched"; code: string; confidence: "explicit" | "heuristic" }
+  | { kind: "other_season" }
+  | { kind: "unmapped" };
+
+/** Classify a file inside a known `Season NN` directory into:
+ *  - `matched` (`explicit` tag vs `heuristic` Roman/bare-number guess),
+ *  - `other_season` (explicitly names another season — misfiled, never falls back),
+ *  - `unmapped` (no episode signal in filename alone). */
+export function classifySeasonFileEpisode(
   fileName: string | undefined,
   seasonNumber: number,
   explicitCode: string | null,
-): string | null {
+): SeasonFileEpisodeClassification {
   const seasonPrefix = `S${String(seasonNumber).padStart(2, "0")}`;
+  const formatEp = (epNum: number): string => `${seasonPrefix}E${String(epNum).padStart(2, "0")}`;
   // The file sits in this season's directory. The parser reports a season-less name
   // (`第3集`) as S01; it is this season's episode. A code naming another season — or
-  // one with no file name to show it was season-less — is misfiled: nothing.
-  const inThisSeason = (code: string): string | null => {
+  // one with no file name to show it was season-less — is misfiled: `other_season`.
+  const inThisSeason = (code: string): SeasonFileEpisodeClassification => {
     const parts = /^S(\d+)E(\d+)$/.exec(code);
-    if (!parts || Number(parts[1]) === seasonNumber) return code;
-    return fileName === undefined || /[Ss]\d{1,2}[Ee]\d/.test(fileName) ? null : `${seasonPrefix}E${parts[2]}`;
+    if (!parts || Number(parts[1]) === seasonNumber) {
+      return { kind: "matched", code, confidence: "explicit" };
+    }
+    return fileName === undefined || /[Ss]\d{1,2}[Ee]\d/.test(fileName)
+      ? { kind: "other_season" }
+      : { kind: "matched", code: `${seasonPrefix}E${parts[2]}`, confidence: "explicit" };
   };
   if (explicitCode) return inThisSeason(explicitCode);
-  if (!fileName) return null;
+  if (!fileName) return { kind: "unmapped" };
   const named = episodeCodeFromFileName(fileName);
   if (named) return inThisSeason(named);
   const stem = fileName.replace(/\.[A-Za-z0-9]+$/, "").trim();
@@ -310,11 +412,10 @@ export function inferSeasonFileEpisodeCode(
     const epRaw = malformedSeasonEp[3];
     const epNum = Number(epRaw);
     const hasExplicitEpTag = Boolean(malformedSeasonEp[2]);
-    const looksLikeYear = !hasExplicitEpTag && epRaw.length === 4 && epNum >= 1900 && epNum <= 2099;
-    if (parsedSeason > 0 && epNum > 0 && !looksLikeYear) {
+    if (parsedSeason > 0 && epNum > 0 && (hasExplicitEpTag || !looksLikeReleaseYear(epRaw, epNum))) {
       return parsedSeason === seasonNumber
-        ? `S${String(parsedSeason).padStart(2, "0")}E${String(epNum).padStart(2, "0")}`
-        : null;
+        ? { kind: "matched", code: `S${String(parsedSeason).padStart(2, "0")}E${String(epNum).padStart(2, "0")}`, confidence: "explicit" }
+        : { kind: "other_season" };
     }
   }
   // Classic `1x05` / `02x18` notation (require 2-4 digit episode so `16x9` / `4x3` never match).
@@ -322,45 +423,299 @@ export function inferSeasonFileEpisodeCode(
   if (xSeasonEp?.[1] && xSeasonEp[2]) {
     const parsedSeason = Number(xSeasonEp[1]);
     const epNum = Number(xSeasonEp[2]);
-    if (parsedSeason > 0 && epNum > 0 && !(epNum >= 1900 && epNum <= 2099)) {
+    if (parsedSeason > 0 && epNum > 0 && !looksLikeReleaseYear(xSeasonEp[2], epNum)) {
       return parsedSeason === seasonNumber
-        ? `S${String(parsedSeason).padStart(2, "0")}E${String(epNum).padStart(2, "0")}`
-        : null;
+        ? { kind: "matched", code: `S${String(parsedSeason).padStart(2, "0")}E${String(epNum).padStart(2, "0")}`, confidence: "explicit" }
+        : { kind: "other_season" };
     }
   }
   const bareDigits = /^0*(\d{1,4})$/.exec(stem);
   if (bareDigits?.[1]) {
     const epNum = Number(bareDigits[1]);
     if (epNum > 0) {
-      return `${seasonPrefix}E${String(epNum).padStart(2, "0")}`;
+      return { kind: "matched", code: formatEp(epNum), confidence: "explicit" };
     }
   }
-  const epTag = /(?:^|[^A-Za-z0-9])(?:EP?|E)\s*0*(\d{1,4})(?:$|[^A-Za-z0-9])/i.exec(stem);
+  // `EP03`, `EP.03`, `EP-03`, `E03`, `E 03` (guard against release years like `Wall-E 2008`).
+  const epTag = /(?:^|[^A-Za-z0-9])(?:EP[\s._-]*|E\s*)0*(\d{1,4})(?=$|[^A-Za-z0-9])/i.exec(stem);
   if (epTag?.[1]) {
     const epNum = Number(epTag[1]);
+    if (epNum > 0 && !looksLikeReleaseYear(epTag[1], epNum)) {
+      return { kind: "matched", code: formatEp(epNum), confidence: "explicit" };
+    }
+  }
+  // Chinese episode/part counters missed by `第N集`: `第03话`, `第05期`, `第12回`, `第2部分`, `第3篇`.
+  const chinesePart = CHINESE_PART_OR_EP_RE.exec(stem);
+  if (chinesePart?.[1]) {
+    const epNum = Number(chinesePart[1]);
     if (epNum > 0) {
-      return `${seasonPrefix}E${String(epNum).padStart(2, "0")}`;
+      return { kind: "matched", code: formatEp(epNum), confidence: "explicit" };
+    }
+  }
+  // Documentary / miniseries part notations: `28.Up.Part1.1984`, `49.up.Part.2.2005`, `Pt.III`, `Episode.2`.
+  const partMatch = PART_OR_EPISODE_RE.exec(stem);
+  if (partMatch?.[1]) {
+    const epNum = Number(partMatch[1]);
+    if (epNum > 0 && !looksLikeReleaseYear(partMatch[1], epNum)) {
+      return { kind: "matched", code: formatEp(epNum), confidence: "explicit" };
+    }
+  } else if (partMatch?.[2]) {
+    const romanNum = ROMAN_PART_VALUES[partMatch[2].toUpperCase()];
+    if (romanNum && romanNum > 0) {
+      return { kind: "matched", code: formatEp(romanNum), confidence: "explicit" };
+    }
+  }
+  // BBC / PBS documentary `1of3` / `2 of 6` counters.
+  const xOfY = X_OF_Y_RE.exec(stem);
+  if (xOfY?.[1] && xOfY[2]) {
+    const epNum = Number(xOfY[1]);
+    const totalNum = Number(xOfY[2]);
+    if (epNum > 0 && totalNum >= 2 && epNum <= totalNum) {
+      return { kind: "matched", code: formatEp(epNum), confidence: "explicit" };
+    }
+  }
+  // Case-sensitive uppercase Roman numeral part marker before release year / tech tag / end of stem,
+  // e.g. `42.up.I.1998.1080p`, `28.up.II.1984.1080p`. Marked `heuristic` so out-of-range title numerals
+  // (e.g. `World.War.II.1999` in a 1-episode season) still demote cleanly to season-level fallback.
+  const romanMatch = STANDALONE_ROMAN_PART_RE.exec(stem);
+  if (romanMatch?.[1]) {
+    const before = stem.slice(0, romanMatch.index);
+    const isEnglishPronounI = romanMatch[1] === "I" && /(?:^|[\s._-])and$/i.test(before);
+    const romanNum = !isEnglishPronounI ? ROMAN_PART_VALUES[romanMatch[1]] : undefined;
+    if (romanNum && romanNum > 0) {
+      return { kind: "matched", code: formatEp(romanNum), confidence: "heuristic" };
     }
   }
   // `38~4K`, `52 4K`, `CZZLZDWS-45`: once the technical tokens are gone, a name
   // left with exactly one number names the episode. Two numbers is a guess — none.
-  const numbers = stem
-    .replace(/\d{3,4}[pi]\b/gi, " ")
-    .replace(/\b\d{1,2}k\b/gi, " ")
-    .replace(/[hx]\.?26[45]/gi, " ")
-    .replace(/\d+(?:\.\d+)?\s*(?:fps|帧|bit)/gi, " ")
-    .replace(/\d+\s*audios?/gi, " ")
-    .replace(/(?:ddp?|e?ac3|aac|dts(?:-?hd)?(?:\s*ma)?|truehd|atmos|flac|opus)[\s.]*\d\.\d/gi, " ")
-    .replace(/(?:19|20)\d{2}/g, " ")
-    .replace(/s\d{1,2}(?!\d)/gi, " ")
-    .match(/\d+/g);
+  const numbers = stripSeasonFileTechTokens(stem).match(/\d+/g);
   if (numbers?.length === 1 && numbers[0]!.length <= 4) {
     const epNum = Number(numbers[0]);
     if (epNum > 0) {
-      return `${seasonPrefix}E${String(epNum).padStart(2, "0")}`;
+      return { kind: "matched", code: formatEp(epNum), confidence: "heuristic" };
     }
   }
-  return null;
+  return { kind: "unmapped" };
+}
+
+/** Infer an episode code for a file already placed inside a known `Season NN`
+ *  directory when `episodeCodeFromFileName` returned null (e.g. `1.mp4`..`8.mp4`
+ *  or `EP03.mkv`). Used ONLY for attributing already-marked `obtainedEpisodes` to
+ *  their storage drive and file IDs — never to decide whether an episode is obtained
+ *  (that stays 100% the agent's `markObtained`). */
+export function inferSeasonFileEpisodeCode(
+  fileName: string | undefined,
+  seasonNumber: number,
+  explicitCode: string | null,
+): string | null {
+  const result = classifySeasonFileEpisode(fileName, seasonNumber, explicitCode);
+  return result.kind === "matched" ? result.code : null;
+}
+
+export interface SeasonDirectoryVideoFile {
+  id: string;
+  name?: string;
+  sizeBytes: number;
+  episodeCode: string | null;
+}
+
+export interface AssignSeasonDirectoryFilesInput {
+  videoFiles: readonly SeasonDirectoryVideoFile[];
+  seasonNumber: number;
+  targetCodes: readonly string[];
+  /** All episode codes known for this season (obtained + unobtained + existing).
+   *  Heuristic matches outside this set (e.g. `7.Plus.Seven` → `S02E07` in a 1-ep season)
+   *  demote to unmapped instead of hijacking or blocking season-level fallback. */
+  knownSeasonCodes?: ReadonlySet<string>;
+  /** File IDs already bound to existing `present` copies on this `(season, storage)`. */
+  existingFileIds?: ReadonlySet<string>;
+  /** Allow deterministic season-level fallbacks (varying-number stripping, `上/中/下`,
+   *  distinct `YYYY-MM-DD` dates, and exact 1-to-1 single remaining file ↔ episode). */
+  allowFallback?: boolean;
+  /** Skip files lacking a non-empty file name (used by Virtual Emby backfill). */
+  requireFileName?: boolean;
+}
+
+function dedupAndFilterSeasonFiles(files: readonly SeasonDirectoryVideoFile[]): SeasonDirectoryVideoFile[] {
+  const filtered = files.length > 1 ? filterOutTinySamples(sortVideosDesc(files)) : [...files];
+  const dedup: SeasonDirectoryVideoFile[] = [];
+  const seen = new Set<string>();
+  for (const f of filtered) {
+    if (seen.has(f.id)) continue;
+    seen.add(f.id);
+    dedup.push(f);
+  }
+  return dedup;
+}
+
+/** Map a season directory's video listing to `targetCodes`, sharing one canonical
+ *  implementation across live V2 landing (`runner-v2.ts`) and historical Virtual
+ *  Emby backfill (`virtual-emby-backfill.ts`). Never binds cross-season misfiled
+ *  files, trailers/extras, tiny samples, or stray explicit episodes. */
+export function assignSeasonDirectoryFiles(
+  input: AssignSeasonDirectoryFilesInput,
+): Map<string, SeasonDirectoryVideoFile[]> {
+  const targetSet = new Set(input.targetCodes);
+  if (targetSet.size === 0 || input.videoFiles.length === 0) {
+    return new Map();
+  }
+  const knownSet = new Set(input.knownSeasonCodes ?? []);
+  for (const code of targetSet) knownSet.add(code);
+  const seasonPrefix = `S${String(input.seasonNumber).padStart(2, "0")}`;
+
+  const explicitByCode = new Map<string, SeasonDirectoryVideoFile[]>();
+  const heuristicByCode = new Map<string, SeasonDirectoryVideoFile[]>();
+  const unmappedRaw: SeasonDirectoryVideoFile[] = [];
+  let largestMainSize = 0;
+
+  for (const vf of input.videoFiles) {
+    if (!vf.id) continue;
+    if (input.requireFileName && !vf.name?.trim()) continue;
+    if (isExtraOrTrailerFileName(vf.name)) continue;
+    if (Number.isFinite(vf.sizeBytes) && vf.sizeBytes > largestMainSize) {
+      largestMainSize = vf.sizeBytes;
+    }
+    if (input.existingFileIds?.has(vf.id)) continue;
+
+    const classified = classifySeasonFileEpisode(vf.name, input.seasonNumber, vf.episodeCode);
+    if (classified.kind === "other_season") continue;
+    if (classified.kind === "unmapped") {
+      unmappedRaw.push(vf);
+      continue;
+    }
+    if (classified.confidence === "explicit") {
+      const bucket = explicitByCode.get(classified.code) ?? [];
+      bucket.push(vf);
+      explicitByCode.set(classified.code, bucket);
+      continue;
+    }
+    if (knownSet.has(classified.code)) {
+      const bucket = heuristicByCode.get(classified.code) ?? [];
+      bucket.push(vf);
+      heuristicByCode.set(classified.code, bucket);
+    } else {
+      // Out-of-range title number (e.g. `21.up.1977` → `S03E21` in a 1-ep season).
+      unmappedRaw.push(vf);
+    }
+  }
+
+  const assigned = new Map<string, SeasonDirectoryVideoFile[]>();
+  for (const [code, files] of explicitByCode) {
+    if (targetSet.has(code)) assigned.set(code, [...files]);
+  }
+  for (const [code, files] of heuristicByCode) {
+    if (explicitByCode.has(code)) {
+      // Another file explicitly claimed this episode; demote the weaker guess to unmapped.
+      unmappedRaw.push(...files);
+    } else if (targetSet.has(code)) {
+      assigned.set(code, [...files]);
+    }
+  }
+
+  if (input.allowFallback) {
+    let remainingCodes = [...targetSet].filter((c) => !assigned.has(c)).sort(compareEpisodeCodes);
+    let pool =
+      largestMainSize >= MAIN_VIDEO_THRESHOLD_BYTES
+        ? unmappedRaw.filter((f) => (f.sizeBytes || 0) >= SAMPLE_FILTER_BYTES)
+        : [...unmappedRaw];
+
+    // 1. Constant title-number stripping across >= 2 unmapped files (e.g. `三体2 01.mkv`, `三体2 02.mkv`).
+    if (remainingCodes.length > 0 && pool.length >= 2 && pool.every((f) => Boolean(f.name?.trim()))) {
+      const tokenLists = pool.map((f) =>
+        stripSeasonFileTechTokens(f.name!.replace(/\.[A-Za-z0-9]+$/, "").trim()).match(/\d+/g) ?? [],
+      );
+      const tokenCount = tokenLists[0]?.length ?? 0;
+      if (tokenCount >= 2 && tokenLists.every((t) => t.length === tokenCount)) {
+        const varyingIndices: number[] = [];
+        for (let i = 0; i < tokenCount; i += 1) {
+          const vals = new Set(tokenLists.map((t) => Number(t[i])));
+          if (vals.size > 1) varyingIndices.push(i);
+        }
+        if (varyingIndices.length === 1) {
+          const v = varyingIndices[0]!;
+          const proposed = pool.map((f, idx) => {
+            const raw = tokenLists[idx]![v]!;
+            const epNum = Number(raw);
+            return {
+              file: f,
+              epNum,
+              code: epNum > 0 && raw.length <= 4 ? `${seasonPrefix}E${String(epNum).padStart(2, "0")}` : null,
+            };
+          });
+          const proposedCodes = proposed.map((p) => p.code);
+          const allValidAndUnique =
+            proposedCodes.every((c): c is string => c !== null && knownSet.has(c)) &&
+            new Set(proposedCodes).size === proposed.length;
+          if (allValidAndUnique) {
+            const remainingSet = new Set(remainingCodes);
+            const resolvedIds = new Set<string>();
+            for (const p of proposed) {
+              if (!p.code) continue;
+              if (remainingSet.has(p.code) && !assigned.has(p.code)) {
+                assigned.set(p.code, [p.file]);
+              }
+              resolvedIds.add(p.file.id);
+            }
+            pool = pool.filter((f) => !resolvedIds.has(f.id));
+            remainingCodes = [...targetSet].filter((c) => !assigned.has(c)).sort(compareEpisodeCodes);
+          }
+        }
+      }
+    }
+
+    // 2. Exact Chinese `上`/`下` (2 eps) or `上`/`中`/`下` (3 eps) marker set.
+    if (remainingCodes.length === pool.length && (pool.length === 2 || pool.length === 3)) {
+      const orderRank: Record<string, number> = { 上: 1, 中: 2, 下: 3 };
+      const marked = pool.map((f) => {
+        const stem = (f.name ?? "").replace(/\.[A-Za-z0-9]+$/, "").trim();
+        const m = CHINESE_ORDER_MARKER_RE.exec(stem);
+        const marker = m?.[1] ?? m?.[2] ?? null;
+        return { file: f, marker };
+      });
+      const markerSet = new Set(marked.map((x) => x.marker).filter((m): m is string => m !== null));
+      const validPair = pool.length === 2 && markerSet.size === 2 && markerSet.has("上") && markerSet.has("下");
+      const validTriple =
+        pool.length === 3 && markerSet.size === 3 && markerSet.has("上") && markerSet.has("中") && markerSet.has("下");
+      if (validPair || validTriple) {
+        const sorted = [...marked].sort((a, b) => orderRank[a.marker!]! - orderRank[b.marker!]!);
+        for (let i = 0; i < sorted.length; i += 1) {
+          assigned.set(remainingCodes[i]!, [sorted[i]!.file]);
+        }
+        pool = [];
+        remainingCodes = [];
+      }
+    }
+
+    // 3. Exact distinct `YYYY-MM-DD` / `YYYYMMDD` release dates (variety/talk/docs).
+    if (remainingCodes.length === pool.length && pool.length >= 2) {
+      const dated = pool.map((f) => {
+        const stem = (f.name ?? "").replace(/\.[A-Za-z0-9]+$/, "").trim();
+        const matches = [...stem.matchAll(RELEASE_DATE_RE)].map((m) => `${m[1]}${m[2]}${m[3]}`);
+        return { file: f, date: matches.length === 1 ? matches[0]! : null };
+      });
+      const dateSet = new Set(dated.map((d) => d.date).filter((d): d is string => d !== null));
+      if (dateSet.size === pool.length) {
+        const sorted = [...dated].sort((a, b) => a.date!.localeCompare(b.date!));
+        for (let i = 0; i < sorted.length; i += 1) {
+          assigned.set(remainingCodes[i]!, [sorted[i]!.file]);
+        }
+        pool = [];
+        remainingCodes = [];
+      }
+    }
+
+    // 4. Unambiguous 1-to-1 single remaining video file ↔ single remaining episode.
+    if (remainingCodes.length === 1 && pool.length === 1) {
+      assigned.set(remainingCodes[0]!, [pool[0]!]);
+    }
+  }
+
+  const out = new Map<string, SeasonDirectoryVideoFile[]>();
+  for (const [code, files] of assigned) {
+    const cleaned = dedupAndFilterSeasonFiles(files);
+    if (cleaned.length > 0) out.set(code, cleaned);
+  }
+  return out;
 }
 
 interface TouchedSeasonDriveScan {
@@ -389,17 +744,19 @@ async function scanTouchedSeasonDrives(
       const byEp = new Map<string, { fileIds: string[]; sizeBytes: number }>();
       let unmappedFileCount = 0;
       for (const vf of videoFiles) {
-        const code = inferSeasonFileEpisodeCode(vf.name, seasonNumber, vf.episodeCode);
-        if (!code) {
-          // Only a name that says nothing counts; a misfiled episode of another season
-          // says plenty and must not draw the fallback to its drive.
-          if (!vf.episodeCode && !episodeCodeFromFileName(vf.name ?? "")) unmappedFileCount += 1;
+        const classified = classifySeasonFileEpisode(vf.name, seasonNumber, vf.episodeCode);
+        if (classified.kind === "other_season") {
+          // A misfiled episode of another season says plenty and must not draw the fallback to its drive.
           continue;
         }
-        const cur = byEp.get(code) ?? { fileIds: [], sizeBytes: 0 };
+        if (classified.kind === "unmapped") {
+          if (!isExtraOrTrailerFileName(vf.name)) unmappedFileCount += 1;
+          continue;
+        }
+        const cur = byEp.get(classified.code) ?? { fileIds: [], sizeBytes: 0 };
         cur.fileIds.push(vf.id);
         cur.sizeBytes += vf.sizeBytes;
-        byEp.set(code, cur);
+        byEp.set(classified.code, cur);
       }
       return { drive, seasonDirId, videoFiles, byEp, unmappedFileCount };
     }),
@@ -427,10 +784,29 @@ function createLazySeasonScans(
  * the directory and reported as new every day (伟大的长征: `38~4K.mp4`,
  * `CZZLZDWS-45.mkv`).
  */
+function countUnmappedFilesForSeason(
+  scan: TouchedSeasonDriveScan,
+  seasonNumber: number,
+  knownSeasonCodes?: ReadonlySet<string>,
+): number {
+  if (!knownSeasonCodes || knownSeasonCodes.size === 0) return scan.unmappedFileCount;
+  let count = scan.unmappedFileCount;
+  for (const vf of scan.videoFiles) {
+    if (isExtraOrTrailerFileName(vf.name)) continue;
+    const classified = classifySeasonFileEpisode(vf.name, seasonNumber, vf.episodeCode);
+    if (classified.kind === "matched" && classified.confidence === "heuristic" && !knownSeasonCodes.has(classified.code)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 function attributeLandedEpisodes(
   scans: readonly TouchedSeasonDriveScan[],
   landed: readonly string[],
   primaryStorageId: string | null,
+  seasonNumber?: number,
+  knownSeasonCodes?: ReadonlySet<string>,
 ): Map<string, Set<string>> {
   const byDrive = new Map<string, Set<string>>();
   const place = (storageId: string, code: string) => {
@@ -460,9 +836,13 @@ function attributeLandedEpisodes(
     let most = 0;
     for (const scan of scans) {
       const isPrimary = scan.drive.storageId === primaryStorageId;
-      if (scan.unmappedFileCount > most || (scan.unmappedFileCount === most && most > 0 && isPrimary)) {
+      const unmapped =
+        seasonNumber !== undefined
+          ? countUnmappedFilesForSeason(scan, seasonNumber, knownSeasonCodes)
+          : scan.unmappedFileCount;
+      if (unmapped > most || (unmapped === most && most > 0 && isPrimary)) {
         target = scan.drive.storageId;
-        most = scan.unmappedFileCount;
+        most = unmapped;
       }
     }
     target ??= primaryStorageId;
@@ -490,17 +870,34 @@ async function resolvePrimaryDriveSeasonEpisodes(input: {
     : await scanTouchedSeasonDrives(touched, input.seasonResult.season.seasonNumber);
   const nonEmptyScans = scans.filter((s) => s.videoFiles.length > 0);
   const primaryScan = scans.find((s) => s.drive.storageId === input.primaryStorageId);
+  const seasonNumber = input.seasonResult.season.seasonNumber;
+  const knownSeasonCodes = new Set(input.seasonResult.episodes.map((ep) => ep.episodeCode));
+  const prior = input.priorObtained ?? new Set<string>();
+  const landed = input.seasonResult.episodes
+    .filter((ep) => ep.obtained && !prior.has(ep.episodeCode))
+    .map((ep) => ep.episodeCode);
   if (
     (touched.length === 1 && primaryScan) ||
     (nonEmptyScans.length === 1 && nonEmptyScans[0]!.drive.storageId === input.primaryStorageId)
   ) {
-    return input.seasonResult.episodes;
-  }
-  const byEp = new Map<string, string[]>();
-  if (primaryScan) {
-    for (const [code, info] of primaryScan.byEp) {
-      byEp.set(code, info.fileIds);
-    }
+    if (!primaryScan || landed.length === 0) return input.seasonResult.episodes;
+    const needsIds = input.seasonResult.episodes.some(
+      (ep) => ep.obtained && !prior.has(ep.episodeCode) && ep.verifiedFileIds.length === 0,
+    );
+    if (!needsIds) return input.seasonResult.episodes;
+    const resolved = assignSeasonDirectoryFiles({
+      videoFiles: primaryScan.videoFiles,
+      seasonNumber,
+      targetCodes: landed,
+      knownSeasonCodes,
+      allowFallback: prior.size === 0,
+    });
+    if (resolved.size === 0) return input.seasonResult.episodes;
+    return input.seasonResult.episodes.map((ep) => {
+      if (!ep.obtained || prior.has(ep.episodeCode) || ep.verifiedFileIds.length > 0) return ep;
+      const files = resolved.get(ep.episodeCode);
+      return files && files.length > 0 ? { ...ep, verifiedFileIds: files.map((f) => f.id) } : ep;
+    });
   }
   const existingState = await input.repository.getTrackedSeasonState(
     input.seasonResult.season.id,
@@ -509,11 +906,31 @@ async function resolvePrimaryDriveSeasonEpisodes(input: {
   const priorByCode = new Map(
     (existingState?.episodes ?? []).filter((e) => e.obtained).map((e) => [e.episodeCode, e.verifiedFileIds]),
   );
-  const prior = input.priorObtained ?? new Set<string>();
-  const landed = input.seasonResult.episodes
-    .filter((ep) => ep.obtained && !prior.has(ep.episodeCode))
-    .map((ep) => ep.episodeCode);
-  const onPrimary = attributeLandedEpisodes(scans, landed, input.primaryStorageId).get(input.primaryStorageId);
+  const onPrimary = attributeLandedEpisodes(
+    scans,
+    landed,
+    input.primaryStorageId,
+    seasonNumber,
+    knownSeasonCodes,
+  ).get(input.primaryStorageId);
+  const byEp = new Map<string, string[]>();
+  if (primaryScan) {
+    for (const [code, info] of primaryScan.byEp) {
+      byEp.set(code, info.fileIds);
+    }
+    if (onPrimary && onPrimary.size > 0) {
+      const resolved = assignSeasonDirectoryFiles({
+        videoFiles: primaryScan.videoFiles,
+        seasonNumber,
+        targetCodes: [...onPrimary],
+        knownSeasonCodes,
+        allowFallback: prior.size === 0,
+      });
+      for (const [code, files] of resolved) {
+        if (files.length > 0) byEp.set(code, files.map((f) => f.id));
+      }
+    }
+  }
   return input.seasonResult.episodes.map((ep) => {
     const driveFiles = ep.obtained ? byEp.get(ep.episodeCode) : undefined;
     const priorFiles = priorByCode.get(ep.episodeCode);
@@ -583,7 +1000,15 @@ async function recordTouchedSeasonCopies(input: {
   // A read-only inspection also counts a drive as touched; its directory shows the
   // earlier episodes too, which were recorded when they landed — only this run's are
   // attributed.
-  const attribution = attributeLandedEpisodes(scans, [...landedCodes], input.primaryStorageId);
+  const seasonNumber = input.seasonResult.season.seasonNumber;
+  const knownSeasonCodes = new Set(input.seasonResult.episodes.map((ep) => ep.episodeCode));
+  const attribution = attributeLandedEpisodes(
+    scans,
+    [...landedCodes],
+    input.primaryStorageId,
+    seasonNumber,
+    knownSeasonCodes,
+  );
 
   const copies: EpisodeCopy[] = [];
   const verifiedByCode = new Map(
@@ -608,12 +1033,29 @@ async function recordTouchedSeasonCopies(input: {
     // Opaque names: share the directory's bytes among the episodes — only when the
     // directory holds nothing but this run's files (no episode the drive held before).
     const dirHoldsOnlyThisRun = !driveHeldBefore;
+    const resolvedByEp = assignSeasonDirectoryFiles({
+      videoFiles,
+      seasonNumber,
+      targetCodes: driveCodes,
+      knownSeasonCodes,
+      allowFallback: dirHoldsOnlyThisRun,
+    });
+    const infoForCode = (code: string): { fileIds: string[]; sizeBytes: number } | undefined => {
+      const files = resolvedByEp.get(code);
+      if (files && files.length > 0) {
+        return {
+          fileIds: files.map((f) => f.id),
+          sizeBytes: files.reduce((sum, f) => sum + f.sizeBytes, 0),
+        };
+      }
+      return byEp.get(code);
+    };
     const perFileFallbackBytes =
-      byEp.size === 0 && videoFiles.length > 0 && driveCodes.length > 0 && dirHoldsOnlyThisRun
+      resolvedByEp.size === 0 && byEp.size === 0 && videoFiles.length > 0 && driveCodes.length > 0 && dirHoldsOnlyThisRun
         ? Math.round(videoFiles.reduce((sum, vf) => sum + vf.sizeBytes, 0) / driveCodes.length)
         : null;
     for (const code of driveCodes) {
-      const info = byEp.get(code);
+      const info = infoForCode(code);
       const fallbackFileIds = verifiedByCode.get(code) ?? [];
       copies.push({
         trackedSeasonId: input.seasonResult.season.id,
@@ -637,7 +1079,7 @@ async function recordTouchedSeasonCopies(input: {
       );
       const driveEpisodes = input.seasonResult.episodes.map((ep) => {
         const inDriveSet = driveCodeSet.has(ep.episodeCode);
-        const info = inDriveSet ? byEp.get(ep.episodeCode) : undefined;
+        const info = inDriveSet ? infoForCode(ep.episodeCode) : undefined;
         const priorFiles = priorByCode.get(ep.episodeCode);
         const isObtained = inDriveSet || priorFiles !== undefined;
         let verifiedFileIds: string[] = [];

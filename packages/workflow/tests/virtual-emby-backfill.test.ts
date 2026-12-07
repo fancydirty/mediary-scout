@@ -707,4 +707,228 @@ describe("Virtual Emby historical library backfill", () => {
       expect(await repo.getAccountSetting("acct_1", "lease_key")).toBe("v2");
     }
   });
+
+  it("repairs empty fileIds across unrenamed multi-season documentary packs (The Up Series) without touching tombstones", async () => {
+    const repo = createSqliteWorkflowRepository({ path: ":memory:" });
+    await repo.upsertConnectedStorage(makeStorage({ id: "cs_quark", provider: "quark", label: "夸克网盘" }));
+
+    const seasonsSpec = [
+      {
+        num: 1,
+        eps: ["S01E01"],
+        files: [["fid_s1e1", "Seven.Up.1964.1080p.BluRay.x264.FLAC.2.0-SONYHD.mkv", 3_742_492_594]],
+      },
+      {
+        num: 2,
+        eps: ["S02E01"],
+        files: [["fid_s2e1", "7.Plus.Seven.1970.1080p.BluRay.x264.FLAC.2.0-SONYHD.mkv", 5_004_088_589]],
+      },
+      {
+        num: 3,
+        eps: ["S03E01"],
+        files: [["fid_s3e1", "21.up.1977.1080p.BluRay.x264.FLAC.2.0-SONYHD.mkv", 7_774_788_412]],
+      },
+      {
+        num: 4,
+        eps: ["S04E01", "S04E02"],
+        files: [
+          ["fid_s4e1", "28.Up.Part1.1984.1080p.BluRay.x265.10bit.FLAC.2.0.mkv", 2_763_588_755],
+          ["fid_s4e2", "28.up.II.1984.1080p.BluRay.x265.10bit.FLAC.2.0-SONYHD.mkv", 3_740_147_777],
+        ],
+      },
+      {
+        num: 5,
+        eps: ["S05E01"],
+        files: [["fid_s5e1", "35.up.1991.1080p.BluRay.x264.FLAC.2.0-SONYHD.mkv", 9_349_631_471]],
+      },
+      {
+        num: 6,
+        eps: ["S06E01", "S06E02"],
+        files: [
+          ["fid_s6e1", "42.up.I.1998.1080p.BluRay.x264.FLAC.2.0-SONYHD.mkv", 5_152_930_673],
+          ["fid_s6e2", "42.Up.Part2.1998.1080p.BluRay.x265.10bit.FLAC.2.0.mkv", 3_734_516_474],
+        ],
+      },
+      {
+        num: 7,
+        eps: ["S07E01", "S07E02"],
+        files: [
+          ["fid_s7e1", "49.Up.Part1.2005.1080p.BluRay.x265.10bit.FLAC.2.0.mkv", 3_494_838_580],
+          ["fid_s7e2", "49.up.Part.2.2005.1080p.BluRay.x264.FLAC.2.0-SONYHD.mkv", 5_943_676_734],
+        ],
+      },
+      {
+        num: 8,
+        eps: ["S08E01", "S08E02", "S08E03"],
+        files: [
+          ["fid_s8e1", "56.up.Part1.2012.1080p.BluRay.x264.FLAC.2.0-SONYHD.mkv", 3_645_754_681],
+          ["fid_s8e2", "56.up.Part2.2012.1080p.BluRay.x264.FLAC.2.0-SONYHD.mkv", 3_253_719_766],
+          ["fid_s8e3", "56.up.Part3.2012.1080p.BluRay.x264.FLAC.2.0-SONYHD.mkv", 3_349_709_650],
+        ],
+      },
+      {
+        num: 9,
+        eps: ["S09E01", "S09E02", "S09E03"],
+        files: [
+          ["fid_s9e1", "63.up.Part1.2019.1080p.BluRay.x264.FLAC.2.0-SONYHD.mkv", 4_847_647_266],
+          ["fid_s9e2", "63.up.Part2.2019.1080p.BluRay.x264.FLAC.2.0-SONYHD.mkv", 4_492_518_751],
+          ["fid_s9e3", "63.up.Part3.2019.1080p.BluRay.x264.FLAC.2.0-SONYHD.mkv", 4_892_744_859],
+        ],
+      },
+    ] as const;
+
+    const filesByDir: Record<string, VerifiedFile[]> = {};
+    for (const spec of seasonsSpec) {
+      const seasonId = `tmdb_tv_32350_s${spec.num}`;
+      const dirId = `dir_up_s${spec.num}`;
+      filesByDir[dirId] = spec.files.map(([id, name, size]) => makeFile(id, name, size, dirId, null));
+      await repo.saveWorkflowRunSnapshot({
+        accountId: "acct_default",
+        connectedStorageId: "cs_quark",
+        title: {
+          id: "tmdb_tv_32350",
+          tmdbId: 32350,
+          type: "tv",
+          title: "人生七年",
+          originalTitle: "Up",
+          year: 1964,
+          aliases: [],
+        },
+        season: {
+          id: seasonId,
+          mediaTitleId: "tmdb_tv_32350",
+          seasonNumber: spec.num,
+          totalEpisodes: spec.eps.length,
+          latestAiredEpisode: spec.eps.length,
+          latestAiredSource: "metadata",
+          status: "completed",
+          qualityPreference: "1080p",
+          storageDirectoryId: dirId,
+        },
+        workflowRun: {
+          id: `run_up_${spec.num}`,
+          kind: "type2_init",
+          status: "succeeded",
+          trackedSeasonId: seasonId,
+          startedAt: "2026-12-06T00:00:00.000Z",
+          finishedAt: "2026-12-06T00:01:00.000Z",
+          auditEvents: [],
+        },
+        episodes: spec.eps.map((code) => ({
+          trackedSeasonId: seasonId,
+          episodeCode: code,
+          airStatus: "aired",
+          obtained: true,
+          verifiedFileIds: [],
+          metadataStatus: "confirmed",
+          title: code,
+          airDate: "1964-05-05",
+        })),
+        resourceSnapshots: [],
+        decisions: [],
+        transferAttempts: [],
+        notifications: [],
+      });
+      // Seed broken empty `fileIds: []` present rows, matching the production failure state
+      await repo.upsertEpisodeCopies(
+        spec.eps.map((code) => ({
+          trackedSeasonId: seasonId,
+          episodeCode: code,
+          storageId: "cs_quark",
+          fileIds: [],
+          sizeBytes: null,
+          quality: null,
+          runId: `run_up_${spec.num}`,
+          recordedAt: "2026-12-06T00:01:00.000Z",
+          fileStatus: "present",
+          verifiedAt: null,
+        })),
+      );
+    }
+
+    const result = await backfillVirtualEmbyCopies({
+      repository: repo,
+      accountId: "acct_default",
+      perDriveDelayMs: 0,
+      now: () => new Date("2026-12-07T14:00:00.000Z"),
+      createExecutor: () => makeFakeExecutor(filesByDir),
+    });
+
+    expect(result.indexedSeasons).toBe(9);
+    expect(result.indexedEpisodes).toBe(16);
+    expect(result.failedSeasons).toBe(0);
+
+    for (const spec of seasonsSpec) {
+      const copies = await repo.listEpisodeCopies(`tmdb_tv_32350_s${spec.num}`);
+      const byCode = new Map(copies.map((c) => [c.episodeCode, c]));
+      spec.eps.forEach((code, idx) => {
+        const [expectedId, , expectedSize] = spec.files[idx]!;
+        expect(byCode.get(code)?.fileIds, `${code} fileIds`).toEqual([expectedId]);
+        expect(byCode.get(code)?.sizeBytes, `${code} sizeBytes`).toBe(expectedSize);
+      });
+    }
+    expect((await countUnindexedVirtualEmbySeasons(repo, "acct_default")).unindexedSeasons).toBe(0);
+
+    // Tombstone guard: an opaque file must NEVER be mapped by fallback when the season holds a tombstone
+    await repo.saveWorkflowRunSnapshot({
+      accountId: "acct_default",
+      connectedStorageId: "cs_quark",
+      title: { id: "mt_tomb", tmdbId: 88888, type: "tv", title: "TombDoc", originalTitle: "TombDoc", year: 2020, aliases: [] },
+      season: {
+        id: "ts_tomb_s1",
+        mediaTitleId: "mt_tomb",
+        seasonNumber: 1,
+        totalEpisodes: 2,
+        latestAiredEpisode: 2,
+        latestAiredSource: "metadata",
+        status: "completed",
+        qualityPreference: "1080p",
+        storageDirectoryId: "dir_tomb",
+      },
+      workflowRun: {
+        id: "run_tomb",
+        kind: "type2_init",
+        status: "succeeded",
+        trackedSeasonId: "ts_tomb_s1",
+        startedAt: "2026-12-06T00:00:00.000Z",
+        finishedAt: "2026-12-06T00:01:00.000Z",
+        auditEvents: [],
+      },
+      episodes: ["S01E01", "S01E02"].map((code) => ({
+        trackedSeasonId: "ts_tomb_s1",
+        episodeCode: code,
+        airStatus: "aired",
+        obtained: true,
+        verifiedFileIds: [],
+        metadataStatus: "confirmed",
+        title: code,
+        airDate: "2020-01-01",
+      })),
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+    await repo.upsertEpisodeCopies([
+      {
+        trackedSeasonId: "ts_tomb_s1",
+        episodeCode: "S01E01",
+        storageId: "cs_quark",
+        fileIds: ["old_e1"],
+        sizeBytes: 1_000_000_000,
+        quality: "1080p",
+        runId: "run_tomb",
+        recordedAt: "2026-12-06T00:01:00.000Z",
+        fileStatus: "missing_on_drive",
+        verifiedAt: "2026-12-06T00:02:00.000Z",
+      },
+    ]);
+    const tombRes = await backfillVirtualEmbyCopies({
+      repository: repo,
+      accountId: "acct_default",
+      perDriveDelayMs: 0,
+      createExecutor: () => makeFakeExecutor({ dir_tomb: [makeFile("opaque_1", "Opaque.Doc.2020.mkv", 2_000_000_000, "dir_tomb", null)] }),
+    });
+    expect(tombRes.indexedEpisodes).toBe(0);
+  });
 });
