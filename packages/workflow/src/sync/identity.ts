@@ -5,6 +5,7 @@ export const SYNC_COLLECTIONS = [
   "muse_space", "memory", "user_memory", "rejected", "source", "dead_link", "msg", "connector",
   "connector_secret", "drive", "setting", "lease", "device",
 ] as const;
+export const MAX_GROUP_DEVICES = 5;
 export type SyncCollection = typeof SYNC_COLLECTIONS[number];
 export type MediaNamespace = "movie" | "tv";
 export type SyncMediaType = MediaNamespace | "anime";
@@ -48,6 +49,14 @@ export const settingLogicalKey = (key: string) => key;
 export const leaseLogicalKey = (purpose: string) => purpose;
 export const deviceLogicalKey = (deviceId: string) => deviceId;
 
+export function acquireTicketLogicalKey(driveKey: string, titleKey: string): string {
+  if (typeof driveKey !== "string" || !driveKey || /[\s\0]/.test(driveKey) ||
+      typeof titleKey !== "string" || /[\s\0]/.test(titleKey) || !/^(?:movie|tv):[1-9]\d*$/.test(titleKey)) {
+    throw new TypeError("Invalid acquisition ticket identity");
+  }
+  return `acquire:${driveKey}:${titleKey}`;
+}
+
 const utf8 = new TextEncoder();
 async function opaqueId(kId: CryptoKey, text: string): Promise<string> {
   const digest = await globalThis.crypto.subtle.sign("HMAC", kId, utf8.encode(text));
@@ -55,6 +64,7 @@ async function opaqueId(kId: CryptoKey, text: string): Promise<string> {
 }
 export const deriveEntityKey = (kId: CryptoKey, coll: SyncCollection, logicalKey: string) => opaqueId(kId, `${coll}:${logicalKey}`);
 export const deriveBlobId = (kId: CryptoKey, sha256Lower: string) => opaqueId(kId, `blob:${sha256Lower}`);
+export const deriveDeviceSlot = (kId: CryptoKey, deviceId: string): Promise<string> => opaqueId(kId, `slot:${deviceId}`);
 
 export type Hlc = string;
 const HLC = /^(\d{15})-([0-9a-f]{4})-([0-9a-z]{8})$/;

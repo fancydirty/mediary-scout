@@ -26,6 +26,12 @@ export class SyncCryptoError extends Error {
   override name = "SyncCryptoError";
 }
 
+export function assertDeviceNotTombstoned({ deleted, payload, mergeState }: SyncEnvelope): void {
+  if (deleted || payload === null || mergeState?.some(version => version.deleted || version.payload === null)) {
+    throw new SyncCryptoError("Device records cannot be tombstoned");
+  }
+}
+
 // This field is reserved within the encrypted payload. The v1 outer and inner record
 // framing do not change for merged records; the Worker never sees merge evidence.
 const EVIDENCE = "$mediarySyncV1";
@@ -114,6 +120,7 @@ export async function sealSyncRecord<T>(keys: Pick<VaultKeys, "vaultId" | "kReco
   if (!logicalKey || !isVersion(input) || (isObject(payload) && Object.hasOwn(payload, EVIDENCE))) {
     throw new SyncCryptoError("Invalid sync record envelope");
   }
+  if (coll === "device") assertDeviceNotTombstoned(input);
   if (mergeState !== undefined && (!isObject(payload) || mergeState.length < 2 || !mergeState.every(isVersion))) {
     throw new SyncCryptoError("Invalid merge evidence");
   }
@@ -126,6 +133,7 @@ export async function openSyncRecord<T = unknown>(keys: Pick<VaultKeys, "vaultId
   const { coll, ek, rev, deleted, ct } = input;
   try {
     checkAddress(coll, ek, rev, deleted);
+    if (coll === "device" && deleted) throw new SyncCryptoError("Device records cannot be tombstoned");
     const bytes = await open(keys.kRecord, "record", base64UrlToBytes(ct), recordAad(keys.vaultId, coll, ek, rev, deleted));
     const inner: unknown = JSON.parse(utf8Decode.decode(bytes));
     if (!isObject(inner) || !isVersion(inner) || inner.v !== 1 || inner.coll !== coll ||
@@ -144,8 +152,10 @@ export async function openSyncRecord<T = unknown>(keys: Pick<VaultKeys, "vaultId
       payload = projected;
       mergeState = state as SyncVersion<T>[];
     }
-    return { v: 1, coll, logicalKey: inner.logicalKey, hlc: inner.hlc, deviceId: inner.deviceId,
+    const record: OpenedSyncRecord<T> = { v: 1, coll, logicalKey: inner.logicalKey, hlc: inner.hlc, deviceId: inner.deviceId,
       deleted: inner.deleted, payload: payload as T | null, ...(mergeState ? { mergeState } : {}) };
+    if (coll === "device") assertDeviceNotTombstoned(record);
+    return record;
   } catch (error) {
     if (error instanceof SyncCryptoError) throw error;
     throw new SyncCryptoError("Could not authenticate sync record", { cause: error });

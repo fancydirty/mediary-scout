@@ -1,4 +1,4 @@
-import { canonicalJsonStringify, type SyncEnvelope, type SyncVersion } from "./codec.js";
+import { assertDeviceNotTombstoned, canonicalJsonStringify, type SyncEnvelope, type SyncVersion } from "./codec.js";
 import type { DrivePayload } from "./drive.js";
 export { sanitizeCredentialForSync, type DrivePayload, type SyncDriveProvider } from "./drive.js";
 import { compareHlc, deviceShortId, type Hlc, type SyncCollection } from "./identity.js";
@@ -61,6 +61,26 @@ export interface WorkspacePayload {
 export interface MessagePayload { status: "pending" | "processed"; [field: string]: unknown; }
 export interface LeasePayload { holderDeviceId: string; expiresAt: number; }
 
+export type SyncPlatformKind = "server" | "desktop" | "mobile";
+export interface DeviceAcquireTarget {
+  driveKey: string;
+  channels: readonly string[];
+}
+export interface DevicePayload {
+  v: 1;
+  deviceId: string;
+  label: string;
+  platformKind: SyncPlatformKind;
+  role: "primary" | "follower";
+  /** Empty iff cannot execute acquisition orders locally (mobile is always []). */
+  acquireTargets: readonly DeviceAcquireTarget[];
+  homeConnectorIds?: readonly string[];
+  routingProtocol: 1;
+  joinedAt: number;
+  evictedAt?: number | null;
+  evictedBy?: string | null;
+}
+
 interface SpecializedPayloads {
   title: TitlePayload;
   season: SeasonPayload;
@@ -72,6 +92,7 @@ interface SpecializedPayloads {
   drive: DrivePayload;
   msg: MessagePayload;
   lease: LeasePayload;
+  device: DevicePayload;
 }
 export type SyncPayloads = SpecializedPayloads & Record<Exclude<SyncCollection, keyof SpecializedPayloads>, unknown>;
 
@@ -255,6 +276,21 @@ function mergeDrive(history: readonly Live<DrivePayload>[]): DrivePayload {
     ...(credentials.credential === undefined ? {} : { credential: credentials.credential }) };
 }
 
+type DeviceEviction = DevicePayload & { evictedAt: number };
+const hasDeviceEviction = (payload: DevicePayload): payload is DeviceEviction =>
+  typeof payload.evictedAt === "number" && Number.isSafeInteger(payload.evictedAt);
+const evictionOrder = (a: DeviceEviction, b: DeviceEviction) =>
+  score(a.evictedAt, b.evictedAt) || score(a.evictedBy ?? "", b.evictedBy ?? "");
+
+function mergeDevice(history: readonly Live<DevicePayload>[]): DevicePayload {
+  const latest = history[0]!.payload;
+  let first: DeviceEviction | undefined;
+  for (const { payload } of history) {
+    if (hasDeviceEviction(payload) && (!first || evictionOrder(payload, first) < 0)) first = payload;
+  }
+  return first ? { ...latest, evictedAt: first.evictedAt, evictedBy: first.evictedBy ?? null } : latest;
+}
+
 function snapshot<T>({ hlc, deviceId, deleted, payload }: SyncVersion<T>): SyncVersion<T> {
   return { hlc, deviceId, deleted, payload };
 }
@@ -319,13 +355,22 @@ function dominates(coll: SyncCollection, newest: SyncVersion<unknown>, older: Sy
         workspaceDescendsFrom(left, right);
     }
     case "msg": return (b as MessagePayload).status !== "processed" || (a as MessagePayload).status === "processed";
+    case "device": {
+      const left = a as DevicePayload, right = b as DevicePayload;
+      // Equal eviction times still have an independently ordered attribution.
+      return !hasDeviceEviction(right) || (hasDeviceEviction(left) && evictionOrder(left, right) <= 0);
+    }
     default: return false;
   }
 }
 
-const JOINED = new Set<SyncCollection>(["title", "season", "episode", "copy", "progress", "workspace", "drive", "msg"]);
+const JOINED = new Set<SyncCollection>(["title", "season", "episode", "copy", "progress", "workspace", "drive", "msg", "device"]);
 
 export function mergeSyncEnvelope<C extends SyncCollection>(coll: C, a: SyncEnvelope<SyncPayloads[C]>, b: SyncEnvelope<SyncPayloads[C]>): SyncEnvelope<SyncPayloads[C]> {
+  if (coll === "device") {
+    assertDeviceNotTombstoned(a);
+    assertDeviceNotTombstoned(b);
+  }
   if (a.logicalKey !== b.logicalKey) throw new TypeError("Cannot merge different sync entities");
   if (!JOINED.has(coll)) return totalOrder(a, b) >= 0 ? a : b;
   if (canonicalJsonStringify(a) === canonicalJsonStringify(b)) return a;
@@ -350,6 +395,7 @@ export function mergeSyncEnvelope<C extends SyncCollection>(coll: C, a: SyncEnve
       case "progress": payload = mergeProgress(live as Live<ProgressPayload>[]); break;
       case "workspace": selected = workspaceHead(live as Live<WorkspacePayload>[]); payload = selected.payload; break;
       case "drive": payload = mergeDrive(live as Live<DrivePayload>[]); break;
+      case "device": payload = mergeDevice(live as Live<DevicePayload>[]); break;
       case "msg": if (live.some(v => (v.payload as MessagePayload).status === "processed")) {
         payload = { ...(payload as MessagePayload), status: "processed" };
       } break;
