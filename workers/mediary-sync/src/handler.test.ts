@@ -384,6 +384,28 @@ it("self-heals stranded dead-isolate locks after 15m while keeping interrupted w
   expect(f.snapshot()).toEqual({ vaults: [], records: [], blobs: [], rate_limits: [], vault_locks: [] });
 });
 
+it("enforces per-vault total record ciphertext quota and binds batch pushes to expectedIncarnation", async () => {
+  const first = await f.call("POST", "/records:batch", { json: { items: [item(1, { ct: "A".repeat(MAX_RECORD_BYTES) })] } });
+  const body = await first.json() as { incarnation: string };
+  expect(first.status).toBe(200);
+  expect((await f.call("POST", "/records:batch", {
+    json: { expectedIncarnation: "stale-incarnation", items: [item(2)] },
+  })).status).toBe(409);
+
+  // If the vault was wiped, a stale batch push carrying expectedIncarnation fails closed without recreating the vault.
+  expect((await f.call("DELETE", "")).status).toBe(200);
+  expect((await f.call("POST", "/records:batch", {
+    json: { expectedIncarnation: body.incarnation, items: [item(2)] },
+  })).status).toBe(409);
+  expect(f.snapshot().vaults).toEqual([]);
+
+  // Recreate and verify record_bytes quota (64 MiB) rejects overflow with 507 while allowing shrinking updates.
+  await f.call("PUT", recordPath(1), { json: item(1, { ct: "B".repeat(200_000) }) });
+  f.sql.prepare("UPDATE vaults SET record_bytes = 67108860 WHERE id = ?").run(vaultId);
+  expect((await f.call("PUT", recordPath(2), { json: item(2, { ct: "C".repeat(100) }) })).status).toBe(507);
+  expect((await f.call("PUT", recordPath(1), { json: item(1, { expectedRev: 1, ct: "D".repeat(10) }) })).status).toBe(200);
+});
+
 it("ships the same schema for fresh installs and the Wrangler migration", () => {
   expect(readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8")).toBe(schema);
 });

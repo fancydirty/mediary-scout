@@ -135,8 +135,9 @@ describe("two SQLite replicas through the real Worker", () => {
     expect(await b.repo.getAccountSetting(accountId, `discovery:v1:secret:${connectorId}`)).toContain("private-token");
     expect(await b.repo.getAccountSetting(accountId, "discovery:v1:registry")).toContain(connectorId);
     expect(await b.repo.listUserMemories(accountId)).toEqual([expect.objectContaining({ content: "indie movies" })]);
-    expect(await b.repo.listMuseMessages(accountId)).toEqual([expect.objectContaining({ id: "muse-message" })]);
-    expect(await b.repo.getMuseThread(accountId)).toMatchObject({ compactedThroughId: "muse-message", summary: "Previously discussed indie films" });
+    // Raw Cue chat logs stay device-local so cloud D1 only carries distilled cognitive workspace & memories.
+    expect(await b.repo.listMuseMessages(accountId)).toEqual([]);
+    expect(await b.repo.getMuseThread(accountId)).toBeNull();
     expect(await b.repo.listMuseSpaces(accountId)).toEqual([expect.objectContaining({ slug: "indie", pinned: true })]);
     expect(await b.repo.listAgentMemories({ accountId, scope: "title", titleKey: title.id })).toEqual([expect.objectContaining({ body: "Note", provider: byProvider.pan115!.id })]);
     expect(await b.repo.listRejectedResources({ accountId, titleKey: title.id })).toEqual([expect.objectContaining({ label: "wrong copy", messageId: "request-id" })]);
@@ -360,9 +361,11 @@ describe("two SQLite replicas through the real Worker", () => {
     expect(workspace.some(file => file.path.includes("-conflict-"))).toBe(false);
   });
 
-  it.runIf(!!process.env.MEDIA_TRACK_TEST_SYNC_POSTGRES_URL)("converges between SQLite and PostgreSQL on the same Worker", async () => {
+  const syncPgUrl = process.env.MEDIA_TRACK_TEST_SYNC_POSTGRES_URL ||
+    (process.env.MEDIA_TRACK_CI_REQUIRE_POSTGRES === "1" ? process.env.MEDIA_TRACK_POSTGRES_URL : undefined);
+  it.runIf(!!syncPgUrl)("converges between SQLite and PostgreSQL on the same Worker", async () => {
     const { a, rootB, cycleA, run } = await setupSync();
-    const connectionString = process.env.MEDIA_TRACK_TEST_SYNC_POSTGRES_URL!;
+    const connectionString = syncPgUrl!;
     const schema = `sync_${randomUUID().replace(/-/g, "")}`;
     const admin = new pg.Pool({ connectionString });
     cleanups.push(() => admin.end());

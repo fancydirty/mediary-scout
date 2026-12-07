@@ -2,8 +2,16 @@
   "name": "mediary-sync",
   "main": "src/index.ts",
   "compatibility_date": "2026-06-01",
+  "workers_dev": true,
+  "routes": [
+    { "pattern": "sync.mediaryscout.app", "custom_domain": true }
+  ],
   "d1_databases": [
-    { "binding": "DB", "database_name": "mediary-sync" }
+    {
+      "binding": "DB",
+      "database_name": "mediary-sync",
+      "database_id": "008e94d0-c204-42f5-b8ca-e1d925590434"
+    }
   ],
   "r2_buckets": [
     { "binding": "BLOBS", "bucket_name": "mediary-sync-blobs" }

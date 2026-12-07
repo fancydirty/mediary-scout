@@ -108,9 +108,10 @@ export class MediarySyncHttpClient {
     }
     return this.json<SyncChangesPage>(this.request(this.vaultPath(`/changes?since=${since}&limit=${limit}`), "GET"));
   }
-  pushBatch(items: readonly SyncBatchWrite[]) {
+  pushBatch(items: readonly SyncBatchWrite[], expectedIncarnation?: string | null) {
     if (!items.length || items.length > SYNC_BATCH_LIMIT) throw new RangeError("Invalid sync batch size");
-    return this.json<SyncBatchResult>(this.request(this.vaultPath("/records:batch"), "POST", { json: { items } }));
+    return this.json<SyncBatchResult>(this.request(this.vaultPath("/records:batch"), "POST",
+      { json: { items, ...(expectedIncarnation ? { expectedIncarnation } : {}) } }));
   }
   putRecord(coll: SyncCollection, ek: string, write: SyncWrite, expectedIncarnation?: string | null) {
     const { expectedRev, deleted, hlc, device, ct } = write;

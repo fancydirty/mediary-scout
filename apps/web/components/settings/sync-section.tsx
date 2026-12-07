@@ -19,7 +19,7 @@ export async function SyncSection() {
         </h2>
         <p className="m2-card-note">片库、观影进度、本地字幕与 Cue 记忆经本机端到端加密后多端自动合并，云端仅存密文</p>
       </div>
-      <SyncPanel initialStatus={initialStatus} />
+      <SyncPanel key={`${initialStatus.enabled}:${initialStatus.vaultId ?? ""}:${initialStatus.serverUrl}`} initialStatus={initialStatus} />
     </section>
   );
 }

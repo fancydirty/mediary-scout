@@ -360,7 +360,7 @@ function SetupSync({ serverUrl, drives, pending, mutate, enableFeedback, pairFee
           <fieldset disabled={busy} className="min-w-0 space-y-3">
             <label className="block">
               <span className="m2-field-label">同步密钥或配对链接</span>
-              <input aria-label="同步密钥或配对链接" aria-describedby={pairOrigin ? "sync-pair-server" : undefined} className="m2-input w-full font-mono" type="password" placeholder="MS1-… / mediary-sync://pair?…" value={keyOrUri} onChange={(event) => setKeyOrUri(event.currentTarget.value)} maxLength={512} autoComplete="off" spellCheck={false} required />
+              <input aria-label="同步密钥或配对链接" aria-describedby={pairOrigin ? "sync-pair-server" : undefined} className="m2-input w-full font-mono" type="password" placeholder="MS1-… / mediary-sync://pair?…" value={keyOrUri} onChange={(event) => setKeyOrUri(event.currentTarget.value)} maxLength={2500} autoComplete="off" spellCheck={false} required />
             </label>
             {pairOrigin ? (
               <p id="sync-pair-server" role="status" className="break-all text-xs leading-relaxed text-[var(--m2-ink-2)]">

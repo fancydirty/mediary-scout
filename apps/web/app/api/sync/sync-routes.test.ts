@@ -151,7 +151,7 @@ it("no-store also covers unexpected status failures", async () => {
 
 it.each([
   ["enable", enable, "enableMediarySync", ["{", "null", [], { role: "admin" }, { serverUrl: "file:///etc" }, { serverUrl: "https://user:secret@foo.test" }, { deviceLabel: 123 }, { driveModes: { cs_test: "global" } }]],
-  ["pair", pair, "pairMediarySync", [undefined, {}, { keyOrUri: " " }, { keyOrUri: "X".repeat(513) }, { keyOrUri: 123 }, { keyOrUri: "key", role: "admin" }, { keyOrUri: "key", serverUrl: false }, { keyOrUri: "key", driveModes: ["local_override"] }]],
+  ["pair", pair, "pairMediarySync", [undefined, {}, { keyOrUri: " " }, { keyOrUri: "X".repeat(2501) }, { keyOrUri: 123 }, { keyOrUri: "key", role: "admin" }, { keyOrUri: "key", serverUrl: false }, { keyOrUri: "key", driveModes: ["local_override"] }]],
   ["role", role, "updateMediarySyncRole", [{ role: "admin" }, { serverUrl: "not-a-url" }, { deviceLabel: false }, "null"]],
   ["drive-mode", driveMode, "setMediarySyncDriveMode", [{ credentialMode: "synced" }, { storageId: "  ", credentialMode: "synced" }, { storageId: "s", credentialMode: "global" }]],
   ["unlink", unlink, "unlinkMediarySync", ["{", { wipeRemoteVault: "false" }, { wipeRemoteVault: null }]],
@@ -172,13 +172,20 @@ it.each([
   expect(mocks.services[service]).toHaveBeenCalledExactlyOnceWith({});
 });
 
-it("pair accepts a 512-character input but never echoes key material on validation failure", async () => {
-  const input = { keyOrUri: "X".repeat(512) };
+it("pair accepts a long self-hosted pairing URI input but never echoes key material on validation failure", async () => {
+  const input = { keyOrUri: "X".repeat(2500) };
   mocks.services.pairMediarySync.mockResolvedValueOnce({ ok: false, code: "invalid_key", message: input.keyOrUri });
   const body = await check(await pair(request("pair", input)), 400);
   expect(mocks.services.pairMediarySync).toHaveBeenCalledExactlyOnceWith(input);
   expect(body).toMatchObject({ ok: false, code: "invalid_key" });
   expect(JSON.stringify(body)).not.toContain(input.keyOrUri);
+});
+
+it("pair maps upstream reachability errors to 502 without echoing the supplied key", async () => {
+  mocks.services.pairMediarySync.mockResolvedValueOnce({ ok: false, code: "remote_unreachable", message: pairing.formattedKey });
+  const result = await check(await pair(request("pair", { keyOrUri: pairing.formattedKey })), 502);
+  expect(result).toMatchObject({ ok: false, code: "remote_unreachable", message: expect.stringContaining("暂时无法连接") });
+  expect(JSON.stringify(result)).not.toContain(pairing.formattedKey);
 });
 
 it("gives actionable missing-vault feedback without echoing the supplied key", async () => {

@@ -1,7 +1,9 @@
 export const MAX_RECORD_BYTES = 262_144;
 export const MAX_BLOB_BYTES = 20 * 1024 * 1024 + 64;
 export const MAX_BATCH_SIZE = 200;
+export const MAX_BATCH_BODY_BYTES = 8 * 1024 * 1024;
 export const MAX_RECORDS = 50_000;
+export const MAX_VAULT_RECORD_BYTES = 64 * 1024 * 1024;
 export const MAX_VAULT_BLOB_BYTES = 536_870_912;
 export const MAX_VAULTS = 50_000;
 export const WRITE_LIMIT = 120;
@@ -21,6 +23,7 @@ export interface Vault {
   incarnation: string;
   next_seq: number;
   record_count: number;
+  record_bytes: number;
   blob_bytes: number;
   wiping: number;
 }

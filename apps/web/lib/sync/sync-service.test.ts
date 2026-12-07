@@ -200,6 +200,22 @@ describe("Mediary Sync runtime", () => {
     expect(await repo.findConnectedStorageByUid("pan123", "private")).toMatchObject({ payload: { token: "not-for-peers" } });
   });
 
+  it("defaults local single-session pan123 drives to local_override on setup when driveModes is omitted and reports epoch 0 on metadata-only peers", async () => {
+    const { service, repo, peer, peerSync } = await setup();
+    await repo.upsertConnectedStorage({ accountId, id: "cs_123", provider: "pan123", providerUid: "u123", label: "123盘",
+      payload: { token: "keep-local", meta: { credentialEpoch: 9 } }, createdAt: time });
+    const enabled = await service.enableMediarySync({ accountId, serverUrl });
+    if (!enabled.ok) throw new Error(enabled.message);
+    expect(enabled.status.drives[0]).toMatchObject({ credentialMode: "local_override", credentialModeExplicit: true, credentialEpoch: 9 });
+    expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true });
+    const { masterBytes } = parseSyncPairingUri(enabled.reveal.pairingUri);
+    await peerSync(masterBytes);
+    expect(await peer.findConnectedStorageByUid("pan123", "u123")).toMatchObject({ payload: {} });
+    const { drivePolicy } = await import("./drive-policy");
+    const peerDrive = (await peer.listConnectedStorages(accountId))[0]!;
+    expect(drivePolicy(peerDrive, {})).toMatchObject({ credentialEpoch: 0 });
+  });
+
   it.each(["unlink", "rotate", "endpoint reset"] as const)("cannot overwrite a config generation changed by a concurrent %s", async action => {
     const { service, repo, readConfig, afterSyncFetch } = await setup();
     expect(await service.enableMediarySync({ accountId, role: "follower", serverUrl })).toMatchObject({ ok: true });

@@ -7,7 +7,7 @@ import { pairMediarySync } from "../../../../lib/sync";
 
 const headers = { "Cache-Control": "no-store" };
 const inputSchema = z.object({
-  keyOrUri: z.string().max(512).trim().min(1),
+  keyOrUri: z.string().max(2500).trim().min(1),
   serverUrl: z.string().trim().max(2048).regex(/^https?:\/\/[^/?#@]+(?:[/?#]|$)/i).pipe(z.url()).optional(),
   deviceLabel: z.string().trim().max(128).optional(),
   role: z.enum(["primary", "follower"]).optional(),
@@ -43,10 +43,12 @@ export async function POST(request: NextRequest) {
     });
     if (!result.ok) {
       // Only return fixed copy; never echo an error containing the supplied key.
-      const message = result.code === "vault_not_found" ? "未找到该密钥对应的云端同步库，请确认首台设备已开启同步并完成首次推送。"
+      const isUpstream = /^(remote_|sync_failed$|not_wired$)/.test(result.code);
+      const message = isUpstream ? "暂时无法连接 Mediary Sync 服务器，请稍后重试。"
+        : result.code === "vault_not_found" ? "未找到该密钥对应的云端同步库，请确认首台设备已开启同步并完成首次推送。"
         : result.code === "invalid_endpoint" ? "自定义同步服务必须使用公网 HTTPS 地址，除非部署方已明确允许。"
         : "无法接入同步库，请检查配对信息和同步服务地址。";
-      return NextResponse.json({ ok: false, code: result.code, message }, { status: 400, headers });
+      return NextResponse.json({ ok: false, code: result.code, message }, { status: isUpstream ? 502 : 400, headers });
     }
     return NextResponse.json({ ok: true, status: result.status }, { headers });
   } catch {

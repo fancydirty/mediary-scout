@@ -235,26 +235,32 @@ async function action<T>(accountId: string | undefined, run: (ctx: AccountContex
   } catch (error) { return reportError(error); }
 }
 
-async function activate(ctx: AccountContext, config: LocalConfig, expectedConfig: string | null, driveModes?: DriveModes) {
+async function activate(ctx: AccountContext, config: LocalConfig, expectedConfig: string | null, driveModes?: DriveModes, applySetupDefaults = false) {
   if (!ctx.repo.clearSyncState || !ctx.repo.commitSyncProjection || !ctx.repo.compareAndSetAccountSettingsBatch) {
     throw new Error("Mediary Sync requires a durable repository");
   }
   const settings = [];
-  if (driveModes) {
+  if (driveModes || applySetupDefaults) {
     const modes = await modesOf(ctx);
-    for (const [key, mode] of Object.entries(driveModes)) {
+    let dirtyModes = Boolean(driveModes);
+    for (const [key, mode] of Object.entries(driveModes ?? {})) {
       if (isPortableDriveKey(key) && (mode === "synced" || mode === "local_override")) modes[key] = mode;
     }
     for (const drive of await ctx.repo.listConnectedStorages(ctx.accountId)) {
       const key = portableDriveKey(drive.provider, drive.providerUid);
       if (!key) continue;
-      const mode = Object.hasOwn(driveModes, drive.id) ? driveModes[drive.id] : Object.hasOwn(driveModes, key) ? driveModes[key] : undefined;
+      const mode = driveModes && Object.hasOwn(driveModes, drive.id) ? driveModes[drive.id]
+        : driveModes && Object.hasOwn(driveModes, key) ? driveModes[key] : undefined;
       if (mode === "synced" || mode === "local_override") {
         delete modes[drive.id];
         modes[key] = mode;
+        dirtyModes = true;
+      } else if (applySetupDefaults && drive.provider === "pan123" && !Object.hasOwn(modes, drive.id) && !Object.hasOwn(modes, key)) {
+        modes[key] = "local_override";
+        dirtyModes = true;
       }
     }
-    settings.push({ key: DRIVE_MODES_KEY, value: JSON.stringify(modes) });
+    if (dirtyModes) settings.push({ key: DRIVE_MODES_KEY, value: JSON.stringify(modes) });
   }
   // Config, cursor reset and credential consent become visible together.
   if (!await ctx.repo.clearSyncState(ctx.accountId, JSON.stringify(config), { expectedConfig, settings })) throw new SyncLocalRaceError();
@@ -272,7 +278,7 @@ export async function enableMediarySync(input?: {
       deviceLabel: input?.deviceLabel, role: input?.role ?? "primary", previous });
     await validateServer(config.serverUrl);
     const reveal = await pairing(config);
-    await activate(ctx, config, raw, input?.driveModes);
+    await activate(ctx, config, raw, input?.driveModes, true);
     return { ok: true as const, status: await snapshot(ctx), reveal };
   });
 }
@@ -291,7 +297,7 @@ export async function pairMediarySync(input: {
     const { client } = await connection(config);
     const remote = await client.status();
     if (!remote.exists) return failure("vault_not_found", "未找到该密钥对应的云端同步库，请确认首台设备已开启同步并完成首次推送。");
-    await activate(ctx, { ...config, incarnation: remote.incarnation ?? null }, raw, input.driveModes);
+    await activate(ctx, { ...config, incarnation: remote.incarnation ?? null }, raw, input.driveModes, true);
     return success(ctx);
   });
 }
@@ -442,8 +448,9 @@ export async function tryRefreshDriveCredentialFromSyncBeforeFreeze(storageId: s
       if (!(await configOf(ctx))?.enabled) continue;
       const drive = (await repo.listConnectedStorages(accountId)).find(row => row.id === storageId);
       if (!drive || credentialMode(await modesOf(ctx), storageId, portableDriveKey(drive.provider, drive.providerUid)) !== "synced") continue;
-      const epoch = failedEpoch ?? credentialEpoch(drive.payload);
-      if (credentialEpoch(drive.payload) > epoch && hasUsableCredential(drive.provider, drive.payload)) return true;
+      const currentEpoch = hasUsableCredential(drive.provider, drive.payload) ? credentialEpoch(drive.payload) : credentialEpoch(drive.payload, 0);
+      const epoch = failedEpoch ?? currentEpoch;
+      if (currentEpoch > epoch && hasUsableCredential(drive.provider, drive.payload)) return true;
       await runMediarySyncNow(accountId);
       const current = (await repo.listConnectedStorages(accountId)).find(row => row.id === storageId);
       return !!current && credentialEpoch(current.payload) > epoch && hasUsableCredential(current.provider, current.payload);

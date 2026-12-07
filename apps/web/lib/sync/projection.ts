@@ -5,7 +5,7 @@ import {
 } from "@media-track/workflow";
 import {
   connectorLogicalKey, connectorSecretLogicalKey, copyLogicalKey, deadLinkLogicalKey, driveLogicalKey, episodeLogicalKey,
-  memoryLogicalKey, msgLogicalKey, museMsgLogicalKey, museSpaceLogicalKey, museThreadLogicalKey, progressLogicalKey,
+  memoryLogicalKey, msgLogicalKey, museSpaceLogicalKey, progressLogicalKey,
   rejectedLogicalKey, seasonLogicalKey, settingLogicalKey, sourceLogicalKey, subtitleLogicalKey, titleLogicalKey,
   toMediaNamespace, userMemoryLogicalKey, workspaceLogicalKey,
   type DrivePayload, type EpisodePayload, type EpisodeStatePayload, type SyncCollection, type SyncEnvelope,
@@ -36,15 +36,13 @@ export const entity = (coll: SyncCollection, key: string) => `${coll}\0${key}`;
 export const wireHash = (value: string) => createHash("sha256").update(value).digest("hex");
 
 const auxiliaries = {
-  muse_msg: "muse_messages", muse_thread: "muse_threads", muse_space: "muse_spaces", memory: "agent_memories",
+  muse_space: "muse_spaces", memory: "agent_memories",
   user_memory: "user_memories", rejected: "rejected_resources", source: "episode_sources", dead_link: "dead_links", msg: "user_messages",
 } satisfies Partial<Record<SyncCollection, SyncProjectionTable>>;
 type Aux = keyof typeof auxiliaries;
 function isAux(coll: SyncCollection): coll is Aux { return Object.hasOwn(auxiliaries, coll); }
 function auxKey(coll: Aux, row: SyncProjectionRow): string {
   switch (coll) {
-    case "muse_msg": return museMsgLogicalKey(text(row.id));
-    case "muse_thread": return museThreadLogicalKey();
     case "muse_space": return museSpaceLogicalKey(text(row.slug));
     case "memory": return memoryLogicalKey(text(row.scope), text(row.title_key), text(row.name));
     case "user_memory": return userMemoryLogicalKey(text(row.key));

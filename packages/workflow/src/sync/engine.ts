@@ -15,6 +15,7 @@ import {
 const MAX_RETRY_ROUNDS = 3;
 const DEFAULT_MAX_RECORD_BYTES = 262_144;
 const DEFAULT_MAX_BLOB_BYTES = 20 * 1024 * 1024 + 64;
+const MAX_BATCH_CT_BYTES = 4 * 1024 * 1024;
 
 export class SyncVaultResetError extends Error {
   override name = "SyncVaultResetError";
@@ -210,41 +211,57 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
       }
       pending = [];
       if (!items.length) break;
-      const reply = await client.pushBatch(items);
-      if (incarnation && reply.incarnation && reply.incarnation !== incarnation) {
-        throw new SyncVaultResetError("Remote sync vault was wiped or recreated");
-      }
-      incarnation = reply.incarnation ?? incarnation;
-      vaultExists = true;
-      observe(reply.serverTime);
-      if (reply.results.length !== ready.length) throw new Error("Invalid sync batch response length");
-      for (let i = 0; i < ready.length; i++) {
-        const { ek, local, uploadedHash } = ready[i]!;
-        const { coll, envelope } = local;
-        const logicalKey = envelope.logicalKey;
-        const result = reply.results[i]!;
-        if (result.ok) {
-          if (result.rev !== local.remoteRev + 1 || !Number.isSafeInteger(result.seq) || result.seq < 1) throw new Error("Invalid sync write receipt");
-          await adapter.markPushed({ coll, logicalKey, remoteRev: result.rev, pushedHash: uploadedHash });
-          await reclaimSubtitleBlob(options, local).catch(() => undefined);
-          pushed++;
-        } else if (result.conflict) {
-          const work = pageWork();
-          const applied = await reconcile(options, work, coll, ek, result.conflict);
-          observe(reply.serverTime, result.conflict.hlc);
-          // Re-read in reconciliation, so an edit made while the request was in flight participates too.
-          work.records.push(applied);
-          await applyBatch(adapter, work, { cursor, hlc, incarnation });
-          if (applied.localHash !== applied.pushedHash) pending.push({ ek, local: applied, uploadedHash: applied.localHash });
-        } else {
-          const current = await adapter.getLocalRecord(coll, logicalKey);
-          if (!current) continue;
-          if (current.envelope.deleted) {
-            await adapter.markPushed({ coll, logicalKey, remoteRev: 0, pushedHash: current.localHash });
+      for (let chunkStart = 0; chunkStart < items.length;) {
+        let chunkEnd = chunkStart;
+        let chunkBytes = 0;
+        while (chunkEnd < items.length && (chunkEnd === chunkStart || chunkBytes + items[chunkEnd]!.ct.length <= MAX_BATCH_CT_BYTES)) {
+          chunkBytes += items[chunkEnd]!.ct.length;
+          chunkEnd++;
+        }
+        const chunkReady = ready.slice(chunkStart, chunkEnd);
+        const chunkItems = items.slice(chunkStart, chunkEnd);
+        chunkStart = chunkEnd;
+        const reply = await client.pushBatch(chunkItems, incarnation).catch((error: unknown) => {
+          if (error instanceof SyncHttpError && error.status === 409) {
+            throw new SyncVaultResetError("Remote sync vault was wiped or recreated");
+          }
+          throw error;
+        });
+        if (incarnation && reply.incarnation && reply.incarnation !== incarnation) {
+          throw new SyncVaultResetError("Remote sync vault was wiped or recreated");
+        }
+        incarnation = reply.incarnation ?? incarnation;
+        vaultExists = true;
+        observe(reply.serverTime);
+        if (reply.results.length !== chunkReady.length) throw new Error("Invalid sync batch response length");
+        for (let i = 0; i < chunkReady.length; i++) {
+          const { ek, local, uploadedHash } = chunkReady[i]!;
+          const { coll, envelope } = local;
+          const logicalKey = envelope.logicalKey;
+          const result = reply.results[i]!;
+          if (result.ok) {
+            if (result.rev !== local.remoteRev + 1 || !Number.isSafeInteger(result.seq) || result.seq < 1) throw new Error("Invalid sync write receipt");
+            await adapter.markPushed({ coll, logicalKey, remoteRev: result.rev, pushedHash: uploadedHash });
+            await reclaimSubtitleBlob(options, local).catch(() => undefined);
+            pushed++;
+          } else if (result.conflict) {
+            const work = pageWork();
+            const applied = await reconcile(options, work, coll, ek, result.conflict);
+            observe(reply.serverTime, result.conflict.hlc);
+            // Re-read in reconciliation, so an edit made while the request was in flight participates too.
+            work.records.push(applied);
+            await applyBatch(adapter, work, { cursor, hlc, incarnation });
+            if (applied.localHash !== applied.pushedHash) pending.push({ ek, local: applied, uploadedHash: applied.localHash });
           } else {
-            const absent = { ...current, remoteRev: 0, pushedHash: null, expectedLocalHash: current.localHash };
-            await applyBatch(adapter, { ...pageWork(), records: [absent] }, { cursor, hlc, incarnation });
-            pending.push({ ek, local: absent, uploadedHash: absent.localHash });
+            const current = await adapter.getLocalRecord(coll, logicalKey);
+            if (!current) continue;
+            if (current.envelope.deleted) {
+              await adapter.markPushed({ coll, logicalKey, remoteRev: 0, pushedHash: current.localHash });
+            } else {
+              const absent = { ...current, remoteRev: 0, pushedHash: null, expectedLocalHash: current.localHash };
+              await applyBatch(adapter, { ...pageWork(), records: [absent] }, { cursor, hlc, incarnation });
+              pending.push({ ek, local: absent, uploadedHash: absent.localHash });
+            }
           }
         }
       }

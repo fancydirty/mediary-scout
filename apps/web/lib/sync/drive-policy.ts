@@ -36,8 +36,9 @@ export function credentialMode(modes: DriveModes, id: string, key?: string): Syn
 
 export function drivePolicy(drive: ConnectedStorage, modes: DriveModes): SyncDrivePolicyItem {
   const key = portableDriveKey(drive.provider, drive.providerUid);
+  const epoch = hasUsableCredential(drive.provider, drive.payload) ? credentialEpoch(drive.payload) : credentialEpoch(drive.payload, 0);
   return { storageId: drive.id, provider: drive.provider, providerUid: drive.providerUid, label: drive.label ?? "", status: drive.status,
-    credentialEpoch: credentialEpoch(drive.payload), credentialMode: credentialMode(modes, drive.id, key),
+    credentialEpoch: epoch, credentialMode: credentialMode(modes, drive.id, key),
     credentialModeExplicit: Object.hasOwn(modes, drive.id) || (key !== undefined && Object.hasOwn(modes, key)),
     singleSessionSensitive: drive.provider === "pan123" };
 }

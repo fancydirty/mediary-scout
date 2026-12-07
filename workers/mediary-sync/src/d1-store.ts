@@ -17,7 +17,7 @@ export interface D1Database {
   batch<T>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]>;
 }
 
-const vaultFields = "auth_hash, incarnation, next_seq, record_count, blob_bytes";
+const vaultFields = "auth_hash, incarnation, next_seq, record_count, record_bytes, blob_bytes";
 const notWiping = `v.wiping = 0 AND NOT EXISTS (SELECT 1 FROM vault_locks WHERE vault_id = v.id AND kind = 'wipe')`;
 const access = `v.id = ? AND v.auth_hash = ? AND ${notWiping}`;
 const recordFields = "coll, ek, rev, seq, deleted, hlc, device, ct";

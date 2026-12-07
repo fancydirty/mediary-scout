@@ -1,7 +1,7 @@
 import { OPAQUE_ID, requestHash, sameHash } from "./auth.js";
 import { blobKey, deleteBlob, putBlob, requireTouched, takeLock, wipe } from "./blobs.js";
 import {
-  COLLECTIONS, MAX_RECORDS, MAX_BLOB_BYTES, MAX_BATCH_SIZE, MAX_RECORD_BYTES, MAX_VAULT_BLOB_BYTES, MINUTE,
+  COLLECTIONS, MAX_RECORDS, MAX_BLOB_BYTES, MAX_BATCH_BODY_BYTES, MAX_BATCH_SIZE, MAX_RECORD_BYTES, MAX_VAULT_BLOB_BYTES, MINUTE,
   HttpError, busy, envelope, unauthorized, type BlobBucket, type RecordInput, type SyncStore, type Vault, type VaultKey,
 } from "./store.js";
 
@@ -58,10 +58,9 @@ function boundedBody(request: Request, max: number): Response {
   })));
 }
 
-async function readJson(request: Request, maxItems: number): Promise<unknown> {
-  // Includes transport overhead for the JSON framing and metadata in addition
-  // to the per-ciphertext limit. Never buffer an unbounded request body.
-  const text = await boundedBody(request, maxItems * (MAX_RECORD_BYTES + 4096) + 4096).text();
+async function readJson(request: Request, maxBytes: number): Promise<unknown> {
+  // Never buffer an unbounded request body inside a 128 MiB Worker isolate.
+  const text = await boundedBody(request, maxBytes).text();
   try { return JSON.parse(text) as unknown; } catch { throw badRequest(); }
 }
 
@@ -177,7 +176,7 @@ export async function handleSync(
       // Throttle authenticated attempts before reading large bodies. A
       // malformed request must not claim a previously unregistered vault.
       if (initial) await charge();
-      const body = await readJson(request, batch ? MAX_BATCH_SIZE : 1);
+      const body = await readJson(request, batch ? MAX_BATCH_BODY_BYTES : MAX_RECORD_BYTES + 4096);
       let items: RecordInput[];
       if (batch) {
         if (!isObject(body) || !Array.isArray(body.items) || body.items.length < 1 || body.items.length > MAX_BATCH_SIZE) {
@@ -188,24 +187,26 @@ export async function handleSync(
       } else {
         items = [itemInput(body, { coll: identifier!, ek: ek!, tombstone: method === "DELETE" })];
       }
-      const expectedIncarnation = !batch && identifier === "lease" && isObject(body) ? body.expectedIncarnation : undefined;
+      const expectedIncarnation = (batch || identifier === "lease") && isObject(body) ? body.expectedIncarnation : undefined;
       if (expectedIncarnation !== undefined && !isLabel(expectedIncarnation)) throw badRequest();
-      const staleLease = () => json({ ok: false, conflict: null, serverTime }, 409);
-      if (expectedIncarnation !== undefined && initial?.incarnation !== expectedIncarnation) return staleLease();
+      const staleIncarnation = () => batch ? new Response(JSON.stringify({ error: "vault_reset" }), { status: 409, headers: { "Content-Type": "application/json" } })
+        : json({ ok: false, conflict: null, serverTime }, 409);
+      if (expectedIncarnation !== undefined && initial?.incarnation !== expectedIncarnation) return staleIncarnation();
+      const writeTime = lockTime();
       if (!initial) await charge();
-      const write = await store.writeRecords(key, items, serverTime, expectedIncarnation);
+      const write = await store.writeRecords(key, items, writeTime, expectedIncarnation);
       if (!write) {
         if (expectedIncarnation !== undefined) {
           const current = await store.getVault(id);
-          if (!current || verify(current, key).incarnation !== expectedIncarnation) return staleLease();
+          if (!current || verify(current, key).incarnation !== expectedIncarnation) return staleIncarnation();
         }
         await checkAccess();
         throw busy();
       }
-      if (batch) return jsonList(`{"serverTime":${serverTime},"incarnation":${JSON.stringify(write.incarnation)},"results":[`, write.results, "]}");
+      if (batch) return jsonList(`{"serverTime":${writeTime},"incarnation":${JSON.stringify(write.incarnation)},"results":[`, write.results, "]}");
       const result = write.results[0]!;
       const leaseMetadata = identifier === "lease" ? { incarnation: write.incarnation } : {};
-      return json({ ...result, serverTime, ...leaseMetadata }, result.ok ? 200 : 409);
+      return json({ ...result, serverTime: writeTime, ...leaseMetadata }, result.ok ? 200 : 409);
     }
 
     if (resource === "blobs" && parts.length === 6 && identifier) {

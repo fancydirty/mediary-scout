@@ -296,8 +296,6 @@ export const SYNC_PROJECTION_TABLES = {
   playback_progress: ["account_id tmdb_id media_type season_number episode_number", "position_ticks duration_ticks played play_count last_played_at reset_at"],
   local_subtitles: ["id", "account_id tmdb_id media_type season_number episode_code file_name storage_key ext codec language title is_forced is_hearing_impaired size_bytes sha256 source source_ref created_at"],
   account_settings: ["account_id key", "value"],
-  muse_messages: ["id", "account_id role parts_json channel created_at"],
-  muse_threads: ["account_id", "summary compacted_through_id compacted_through_created_at last_prompt_tokens compacted_count updated_at"],
   muse_spaces: ["account_id slug", "id title kind spec_json pinned status updated_at"],
   agent_memories: ["account_id scope title_key name", "id description kind body provider created_at updated_at last_used_at source_run_id"],
   user_memories: ["account_id key", "id content updated_at"],

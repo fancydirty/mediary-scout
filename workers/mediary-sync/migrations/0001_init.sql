@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS vaults (
   last_seen_at INTEGER NOT NULL,
   next_seq INTEGER NOT NULL DEFAULT 0,
   record_count INTEGER NOT NULL DEFAULT 0,
+  record_bytes INTEGER NOT NULL DEFAULT 0,
   blob_bytes INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_vaults_last_seen ON vaults (last_seen_at, id);
@@ -53,22 +54,34 @@ CREATE TABLE IF NOT EXISTS vault_locks (
 );
 
 -- Abort the D1 batch on quota exhaustion, rather than hiding writes/results
--- for some of its items behind an HTTP 507. Updates remain allowed at quota.
+-- for some of its items behind an HTTP 507. Shrinking updates remain allowed.
 CREATE TRIGGER IF NOT EXISTS records_limit BEFORE INSERT ON records
-WHEN (SELECT record_count FROM vaults WHERE id = NEW.vault_id) >= 50000
-  AND NOT EXISTS (SELECT 1 FROM records WHERE vault_id = NEW.vault_id
-                  AND coll = NEW.coll AND ek = NEW.ek)
+WHEN (
+  ((SELECT record_count FROM vaults WHERE id = NEW.vault_id) >= 50000
+    AND NOT EXISTS (SELECT 1 FROM records WHERE vault_id = NEW.vault_id
+                    AND coll = NEW.coll AND ek = NEW.ek))
+  OR (SELECT record_bytes FROM vaults WHERE id = NEW.vault_id)
+    - COALESCE((SELECT LENGTH(ct) FROM records WHERE vault_id = NEW.vault_id
+                AND coll = NEW.coll AND ek = NEW.ek), 0)
+    + LENGTH(NEW.ct) > 67108864
+)
+BEGIN
+  SELECT RAISE(ABORT, 'mediary_mailbox_full');
+END;
+CREATE TRIGGER IF NOT EXISTS records_update_limit BEFORE UPDATE OF ct ON records
+WHEN LENGTH(NEW.ct) > LENGTH(OLD.ct)
+  AND (SELECT record_bytes FROM vaults WHERE id = NEW.vault_id) - LENGTH(OLD.ct) + LENGTH(NEW.ct) > 67108864
 BEGIN
   SELECT RAISE(ABORT, 'mediary_mailbox_full');
 END;
 CREATE TRIGGER IF NOT EXISTS records_inserted AFTER INSERT ON records BEGIN
-  UPDATE vaults SET next_seq = NEW.seq, record_count = record_count + 1 WHERE id = NEW.vault_id;
+  UPDATE vaults SET next_seq = NEW.seq, record_count = record_count + 1, record_bytes = record_bytes + LENGTH(NEW.ct) WHERE id = NEW.vault_id;
 END;
-CREATE TRIGGER IF NOT EXISTS records_changed AFTER UPDATE OF seq ON records BEGIN
-  UPDATE vaults SET next_seq = NEW.seq WHERE id = NEW.vault_id;
+CREATE TRIGGER IF NOT EXISTS records_changed AFTER UPDATE OF seq, ct ON records BEGIN
+  UPDATE vaults SET next_seq = NEW.seq, record_bytes = MAX(0, record_bytes - LENGTH(OLD.ct) + LENGTH(NEW.ct)) WHERE id = NEW.vault_id;
 END;
 CREATE TRIGGER IF NOT EXISTS records_removed AFTER DELETE ON records BEGIN
-  UPDATE vaults SET record_count = MAX(0, record_count - 1) WHERE id = OLD.vault_id;
+  UPDATE vaults SET record_count = MAX(0, record_count - 1), record_bytes = MAX(0, record_bytes - LENGTH(OLD.ct)) WHERE id = OLD.vault_id;
 END;
 
 CREATE TRIGGER IF NOT EXISTS blobs_inserted AFTER INSERT ON blobs BEGIN
