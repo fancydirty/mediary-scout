@@ -10,6 +10,7 @@ const inputSchema = z.object({
   serverUrl: z.string().trim().max(2048).regex(/^https?:\/\/[^/?#@]+(?:[/?#]|$)/i).pipe(z.url()).optional(),
   deviceLabel: z.string().trim().max(128).optional(),
   role: z.enum(["primary", "follower"]).optional(),
+  driveModes: z.record(z.string().min(1).max(256), z.enum(["synced", "local_override"])).optional(),
 });
 
 export async function POST(request: NextRequest) {
@@ -31,11 +32,12 @@ export async function POST(request: NextRequest) {
     if (!input.success) {
       return NextResponse.json({ ok: false, code: "invalid_input", message: "请检查同步服务地址、本机名称和角色。" }, { status: 400, headers });
     }
-    const { serverUrl, deviceLabel, role } = input.data;
+    const { serverUrl, deviceLabel, role, driveModes } = input.data;
     const result = await enableMediarySync({
       ...(serverUrl !== undefined ? { serverUrl } : {}),
       ...(deviceLabel !== undefined ? { deviceLabel } : {}),
       ...(role !== undefined ? { role } : {}),
+      ...(driveModes !== undefined ? { driveModes } : {}),
     });
     const status = result.ok ? 200 : /^(remote_|sync_failed$|not_wired$)/.test(result.code) ? 502 : 400;
     return NextResponse.json(result, { status, headers });

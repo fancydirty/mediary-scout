@@ -99,7 +99,7 @@ import {
   MUSE_THREAD_EPOCH_SETTING_KEY,
   MUSE_TOOL_CALL_SETTING_PREFIX,
   MUSE_VALID_SQL_PREDICATE,
-  readSyncProjectionSql, syncProjectionTables, syncProjectionStatements, SYNC_LOCAL_CONFIG_KEY, SYNC_STATE_SELECT, syncStateWriteStatement,
+  readSyncProjectionSql, syncProjectionTables, syncProjectionStatements, SYNC_LOCAL_CONFIG_KEY, SYNC_DRIVE_ALIASES_KEY, SYNC_STATE_SELECT, syncStateWriteStatement, syncPortableDriveKey, type SyncStateResetGuard,
   type SyncProjection, type SyncProjectionCommit, type SyncStateKey, type SyncStateRow, type SyncStateWrite, type SyncStateReceipt,
   buildMuseMessageSearchSnippet,
   escapeSqlLike,
@@ -1534,17 +1534,28 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return this.runSyncProjectionStatement(sql, values) === 1;
   }
 
-  async markSyncStatePushed(input: SyncStateReceipt): Promise<void> {
-    this.db.prepare("UPDATE sync_state SET remote_rev = ?, pushed_hash = ? WHERE account_id = ? AND coll = ? AND logical_key = ?")
-      .run(input.remoteRev, input.pushedHash, input.accountId, input.coll, input.logicalKey);
+  async markSyncStatePushed(input: SyncStateReceipt): Promise<boolean> {
+    const args = [input.remoteRev, input.pushedHash, input.accountId, input.coll, input.logicalKey];
+    const guarded = input.expectedConfig !== undefined;
+    return this.db.prepare("UPDATE sync_state SET remote_rev = ?1, pushed_hash = ?2 WHERE account_id = ?3 AND coll = ?4 AND logical_key = ?5" +
+      (guarded ? " AND local_hash = ?2 AND EXISTS (SELECT 1 FROM account_settings WHERE account_id = ?3 AND key = ?6 AND value = ?7)" : ""))
+      .run(Object.fromEntries([...args, ...(guarded ? [SYNC_LOCAL_CONFIG_KEY, input.expectedConfig] : [])].map((v, i) => [i + 1, v]))).changes === 1;
   }
 
-  async clearSyncState(accountId: string, replacementConfig?: string): Promise<void> {
-    this.db.transaction(() => {
-      this.db.prepare("DELETE FROM sync_state WHERE account_id = ?").run(accountId);
-      if (replacementConfig !== undefined) this.db.prepare(
+  async clearSyncState(accountId: string, replacementConfig?: string, guard?: SyncStateResetGuard): Promise<boolean> {
+    return this.db.transaction(() => {
+      if (guard) {
+        const current = this.db.prepare("SELECT value FROM account_settings WHERE account_id = ? AND key = ?")
+          .get(accountId, SYNC_LOCAL_CONFIG_KEY) as { value: string } | undefined;
+        if ((current?.value ?? null) !== guard.expectedConfig) return false;
+      }
+      const upsert = this.db.prepare(
         "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value",
-      ).run(accountId, SYNC_LOCAL_CONFIG_KEY, replacementConfig);
+      );
+      this.db.prepare("DELETE FROM sync_state WHERE account_id = ?").run(accountId);
+      if (replacementConfig !== undefined) upsert.run(accountId, SYNC_LOCAL_CONFIG_KEY, replacementConfig);
+      for (const { key, value } of guard?.settings ?? []) upsert.run(accountId, key, value);
+      return true;
     }).immediate();
   }
 
@@ -1962,6 +1973,12 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       if (active) {
         return { ok: false as const, reason: "active_runs" as const };
       }
+      // Preserve the workspace identity even if this is the first sync since upgrading.
+      const key = syncPortableDriveKey(String(row.provider), String(row.provider_uid));
+      if (key) this.db.prepare(
+        "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) " +
+        "ON CONFLICT (account_id, key) DO UPDATE SET value = json_patch(account_settings.value, excluded.value)",
+      ).run(accountId, SYNC_DRIVE_ALIASES_KEY, JSON.stringify({ [key]: storageId }));
       this.db
         .prepare("DELETE FROM connected_storages WHERE id = ? AND account_id = ?")
         .run(storageId, accountId);

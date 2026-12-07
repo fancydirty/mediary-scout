@@ -1,4 +1,4 @@
-import type { ConnectedStorage, SyncProjectionRow } from "@media-track/workflow";
+import { SYNC_DRIVE_ALIASES_KEY, syncPortableDriveKey, type ConnectedStorage, type SyncProjectionRow, type WorkflowRepository } from "@media-track/workflow";
 import { driveLogicalKey, sanitizeCredentialForSync, type DrivePayload, type SyncDriveProvider } from "@media-track/workflow/sync";
 import type { SyncDriveCredentialMode, SyncDrivePolicyItem } from "../sync-types";
 
@@ -9,10 +9,14 @@ export type DbDriveProvider = "pan115" | "quark" | "uc" | "guangya" | "pan123" |
 const providers: Record<DbDriveProvider, SyncDriveProvider> = { pan115: "115", quark: "quark", uc: "uc", guangya: "guangya", pan123: "123", tianyi: "tianyi" };
 export const toSyncProvider = (provider: string): SyncDriveProvider | undefined => Object.hasOwn(providers, provider) ? providers[provider as DbDriveProvider] : undefined;
 export const toDbProvider = (provider: SyncDriveProvider): DbDriveProvider | undefined => (Object.keys(providers) as DbDriveProvider[]).find(p => providers[p] === provider);
-export const portableDriveKey = (provider: string, uid: string) => {
-  const wire = toSyncProvider(provider);
-  return wire ? driveLogicalKey(wire, uid) : undefined;
-};
+export const portableDriveKey = syncPortableDriveKey;
+export const isPortableDriveKey = (key: string) => /^(?:115|123|quark|uc|guangya|tianyi):\S(?:.*\S)?$/.test(key);
+
+export async function driveStorageIdForBinding(repo: WorkflowRepository, accountId: string, provider: string, uid: string, fallback: string) {
+  const key = portableDriveKey(provider, uid);
+  const id = key && objectValue(await repo.getAccountSetting(accountId, SYNC_DRIVE_ALIASES_KEY))[key];
+  return typeof id === "string" && id ? id : fallback;
+}
 
 export function objectValue(value: unknown): Record<string, unknown> {
   if (typeof value === "string") {
@@ -31,8 +35,10 @@ export function credentialMode(modes: DriveModes, id: string, key?: string): Syn
 }
 
 export function drivePolicy(drive: ConnectedStorage, modes: DriveModes): SyncDrivePolicyItem {
+  const key = portableDriveKey(drive.provider, drive.providerUid);
   return { storageId: drive.id, provider: drive.provider, providerUid: drive.providerUid, label: drive.label ?? "", status: drive.status,
-    credentialEpoch: credentialEpoch(drive.payload), credentialMode: credentialMode(modes, drive.id, portableDriveKey(drive.provider, drive.providerUid)),
+    credentialEpoch: credentialEpoch(drive.payload), credentialMode: credentialMode(modes, drive.id, key),
+    credentialModeExplicit: Object.hasOwn(modes, drive.id) || (key !== undefined && Object.hasOwn(modes, key)),
     singleSessionSensitive: drive.provider === "pan123" };
 }
 

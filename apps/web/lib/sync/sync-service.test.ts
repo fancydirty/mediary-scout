@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,15 +11,22 @@ import { workerFixture } from "./test-worker";
 
 const accountId = DEFAULT_ACCOUNT_ID;
 const serverUrl = "http://sync.example:8484";
+const configKey = "sync:v1:local_config";
+const dnsLookup = vi.hoisted(() => vi.fn());
+vi.mock("node:dns/promises", async importOriginal => ({ ...await importOriginal<typeof import("node:dns/promises")>(), lookup: dnsLookup }));
+
 const time = "2026-03-11T12:00:00.000Z";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+  dnsLookup.mockReset();
   for (const clean of cleanups.splice(0).reverse()) await clean();
 });
 
-async function setup() {
+async function setup(options?: { clockOffsetMs?: number }) {
   vi.resetModules();
   const folder = await mkdtemp(join(tmpdir(), "mediary-sync-service-"));
   cleanups.push(() => rm(folder, { recursive: true, force: true }));
@@ -26,17 +34,21 @@ async function setup() {
   vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
   vi.stubEnv("MEDIA_TRACK_STORAGE_ADAPTER", "115");
   vi.stubEnv("MEDIARY_SYNC_URL", "https://sync.mediaryscout.app");
-  const worker = workerFixture();
+  vi.stubEnv("MEDIARY_SYNC_ALLOW_PRIVATE_ENDPOINTS", "1");
+  const worker = workerFixture(() => Date.now() + (options?.clockOffsetMs ?? 0));
   cleanups.push(worker.close);
   let online = true;
   let drive: (url: URL, init?: RequestInit) => Promise<Response> = async url => { throw new Error(`Unexpected drive call: ${url.host}`); };
   let observations = 0;
+  let afterSyncFetch: ((url: URL, response: Response) => Promise<void>) | undefined;
   const fetchStub = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input));
     if (url.hostname !== "sync.example") return drive(url, init);
     if (!online) throw new TypeError("offline");
     if (url.pathname.endsWith("/status")) observations++;
-    return worker.transport(url, init);
+    const response = await worker.transport(url, init);
+    await afterSyncFetch?.(url, response);
+    return response;
   });
   vi.stubGlobal("fetch", fetchStub);
   const service = await import("./index");
@@ -51,8 +63,11 @@ async function setup() {
     const client = new MediarySyncHttpClient(serverUrl, keys);
     return runSyncCycle({ keys, client, deviceId: "peer", adapter: new RepositorySyncAdapter(peer, accountId, "peer", { rootDir: join(folder, "peer") }) });
   }
-  return { service, runtime, repo, peer, peerSync, fetchStub, observations: () => observations,
-    offline: () => { online = false; }, online: () => { online = true; }, driveFetch: (handler: typeof drive) => { drive = handler; } };
+  return { service, runtime, repo, peer, peerSync, fetchStub, worker, observations: () => observations,
+    offline: () => { online = false; }, online: () => { online = true; }, driveFetch: (handler: typeof drive) => { drive = handler; },
+    afterSyncFetch: (hook: typeof afterSyncFetch) => { afterSyncFetch = hook; },
+    readConfig: async () => JSON.parse((await repo.getAccountSetting(accountId, configKey))!),
+  };
 }
 
 describe("Mediary Sync runtime", () => {
@@ -65,6 +80,7 @@ describe("Mediary Sync runtime", () => {
     expect(await repo.hasAnyConnectedStorage()).toBe(false);
     expect(await service.pairMediarySync({ accountId, keyOrUri: formatSyncPairingUri(master, serverUrl) })).toMatchObject({ ok: true, status: { role: "follower", serverUrl } });
     expect(await runtime.runScheduledType3()).toEqual({ skipped: "not_primary", outcomes: [] });
+    expect(await runtime.runScheduledType3({ force: true })).toEqual({ skipped: "not_primary", outcomes: [] });
     expect(await runtime.recoverOrphanedRuns()).toBe(0);
     const { drainQueueOnce } = await import("../background-worker");
     const runNext = vi.fn(async () => ({ status: "idle" }));
@@ -100,7 +116,7 @@ describe("Mediary Sync runtime", () => {
     expect(observations() - before).toBeGreaterThanOrEqual(2);
     expect((await service.getSyncStatusSnapshot(accountId)).patrolLease).toMatchObject({ holderIsSelf: true, active: true });
     offline();
-    expect(await service.canCurrentDeviceRunScheduledPatrol()).toEqual({ allowed: true });
+    expect(await service.canCurrentDeviceRunScheduledPatrol()).toEqual({ allowed: true, leaseDeadlineMs: expect.any(Number) });
     online();
     expect(await service.updateMediarySyncRole({ accountId, role: "follower" })).toMatchObject({ ok: true });
     expect(await tryAcquireOrRenewLease({ ...primary, ttlMs: 120_000 })).not.toBeNull();
@@ -115,7 +131,282 @@ describe("Mediary Sync runtime", () => {
     expect(await service.unlinkMediarySync({ accountId })).toMatchObject({ ok: true, status: { enabled: false, maskedKey: null } });
   });
 
-  it("persists GuangYa's rotated refresh token and pulls a newer epoch instead of freezing after auth failure", async () => {
+  it("never starts offline work without a grant or at its deadline, even with server clock skew", async () => {
+    const { service, runtime, offline, online, readConfig } = await setup({ clockOffsetMs: 3_600_000 });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.now();
+    expect(await service.enableMediarySync({ accountId, serverUrl })).toMatchObject({ ok: true });
+    offline();
+    expect(await service.canCurrentDeviceRunScheduledPatrol()).toMatchObject({ allowed: false });
+    online();
+    expect(await service.canCurrentDeviceRunScheduledPatrol()).toEqual({ allowed: true, leaseDeadlineMs: start + service.PATROL_LEASE_TTL_MS });
+    const config = await readConfig();
+    expect(config.leaseGrant.payload.expiresAt - config.leaseValidUntilLocalMs).toBe(3_600_000);
+    offline();
+    vi.setSystemTime(config.leaseValidUntilLocalMs - 1);
+    expect(await service.canCurrentDeviceRunScheduledPatrol()).toMatchObject({ allowed: true });
+    vi.setSystemTime(config.leaseValidUntilLocalMs);
+    expect(await runtime.runScheduledType3({ force: true })).toEqual({ skipped: "not_primary", outcomes: [] });
+  });
+
+  it("heartbeats during forced patrol and stops when its deadline passes before renewal completes", async () => {
+    const { service, runtime, repo, afterSyncFetch, readConfig } = await setup();
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    expect(await service.enableMediarySync({ accountId, serverUrl })).toMatchObject({ ok: true });
+    let walkStarted!: () => void, continueWalk!: () => void, renewStarted!: () => void, continueRenew!: () => void;
+    const walking = new Promise<void>(resolve => { walkStarted = resolve; });
+    const walkGate = new Promise<void>(resolve => { continueWalk = resolve; });
+    const renewing = new Promise<void>(resolve => { renewStarted = resolve; });
+    const renewGate = new Promise<void>(resolve => { continueRenew = resolve; });
+    vi.spyOn(repo, "listAllTrackedSeasonStates").mockImplementationOnce(async () => { walkStarted(); await walkGate; return []; });
+    const patrol = runtime.runScheduledType3({ force: true });
+    await walking;
+    afterSyncFetch(async url => {
+      if (url.pathname.endsWith("/status")) { renewStarted(); await renewGate; }
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(service.PATROL_LEASE_TTL_MS / 4);
+      await renewing;
+      vi.setSystemTime((await readConfig()).leaseValidUntilLocalMs);
+      continueWalk();
+      expect(await patrol).toEqual({ skipped: "not_primary", outcomes: [] });
+    } finally {
+      continueWalk();
+      continueRenew();
+      afterSyncFetch(undefined);
+      await service.canCurrentDeviceRunScheduledPatrol(); // drain the account lock before teardown
+    }
+  });
+
+  it.each(["enable", "pair"] as const)("applies drive consent before the first %s sync", async action => {
+    const { service, repo, peer, peerSync } = await setup();
+    const master = generateMasterSyncKey();
+    await repo.upsertConnectedStorage({ accountId, id: "cs_private", provider: "pan123", providerUid: "private", label: "Private",
+      payload: { token: "not-for-peers", meta: { credentialEpoch: 50 } }, createdAt: time });
+    if (action === "pair") {
+      await peer.setAccountSetting(accountId, "patrol_concurrency", "2");
+      await peerSync(master);
+    }
+    const enabled = action === "enable"
+      ? await service.enableMediarySync({ accountId, serverUrl, driveModes: { cs_private: "local_override" } })
+      : await service.pairMediarySync({ accountId, keyOrUri: formatSyncPairingUri(master, serverUrl), driveModes: { "123:private": "local_override" } });
+    expect(enabled).toMatchObject({ ok: true, status: { drives: [{ credentialMode: "local_override", credentialModeExplicit: true }] } });
+    expect(JSON.parse((await repo.getAccountSetting(accountId, "sync:v1:drive_modes"))!)).toEqual({ "123:private": "local_override" });
+    expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true });
+    const state = await repo.getSyncStateRecord!({ accountId, coll: "drive", logicalKey: "123:private" });
+    expect(state!.envelopeJson).not.toContain("not-for-peers");
+    await peerSync("reveal" in enabled ? parseSyncPairingUri(enabled.reveal.pairingUri).masterBytes : master);
+    expect(await peer.findConnectedStorageByUid("pan123", "private")).toMatchObject({ label: "Private", payload: {} });
+    expect(await repo.findConnectedStorageByUid("pan123", "private")).toMatchObject({ payload: { token: "not-for-peers" } });
+  });
+
+  it.each(["unlink", "rotate", "endpoint reset"] as const)("cannot overwrite a config generation changed by a concurrent %s", async action => {
+    const { service, repo, readConfig, afterSyncFetch } = await setup();
+    expect(await service.enableMediarySync({ accountId, role: "follower", serverUrl })).toMatchObject({ ok: true });
+    await repo.setAccountSetting(accountId, "patrol_concurrency", "3");
+    const before = await readConfig();
+    let replacement: string | null = null;
+    afterSyncFetch(async url => {
+      if (!url.pathname.endsWith("/changes")) return;
+      afterSyncFetch(undefined);
+      // A separate command process has its own JS mutex, but the same database.
+      vi.resetModules();
+      const otherService = await import("./index");
+      const result = action === "unlink" ? await otherService.unlinkMediarySync({ accountId })
+        : action === "rotate" ? await otherService.rotateMediarySyncKey({ accountId })
+        : await otherService.updateMediarySyncRole({ accountId, serverUrl: "http://sync.example:8485" });
+      expect(result).toMatchObject({ ok: true });
+      replacement = await repo.getAccountSetting(accountId, configKey);
+    });
+    expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: false, code: "local_changed" });
+    expect(await repo.getAccountSetting(accountId, configKey)).toBe(replacement);
+    expect(await readConfig()).toMatchObject({ configGeneration: before.configGeneration + 1, enabled: action !== "unlink", cursor: 0, leaseGrant: null,
+      ...(action === "endpoint reset" ? { vaultId: before.vaultId, serverUrl: "http://sync.example:8485" } : {}) });
+    expect(await repo.listSyncStateRecords!(accountId)).toEqual([]);
+  });
+
+  it("does not commit a stale push receipt into a rotated generation", async () => {
+    const { service, repo, afterSyncFetch, readConfig } = await setup();
+    expect(await service.enableMediarySync({ accountId, role: "follower", serverUrl })).toMatchObject({ ok: true });
+    await repo.setAccountSetting(accountId, "patrol_concurrency", "3");
+    afterSyncFetch(async url => {
+      if (!url.pathname.endsWith("/records:batch")) return;
+      afterSyncFetch(undefined);
+      vi.resetModules();
+      expect(await (await import("./index")).rotateMediarySyncKey({ accountId })).toMatchObject({ ok: true });
+    });
+    expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: false, code: "local_changed" });
+    expect(await readConfig()).toMatchObject({ configGeneration: 2, enabled: true, lastSyncResult: null, cursor: 0, incarnation: null });
+    expect(await repo.listSyncStateRecords!(accountId)).toEqual([]);
+  });
+
+  it("does not save an in-flight lease renewal after a concurrent unlink", async () => {
+    const { service, repo, readConfig, afterSyncFetch } = await setup();
+    expect(await service.enableMediarySync({ accountId, serverUrl })).toMatchObject({ ok: true });
+    afterSyncFetch(async url => {
+      if (!url.pathname.includes("/records/lease/")) return;
+      afterSyncFetch(undefined);
+      vi.resetModules();
+      expect(await (await import("./index")).unlinkMediarySync({ accountId })).toMatchObject({ ok: true });
+    });
+    expect(await service.canCurrentDeviceRunScheduledPatrol()).toMatchObject({ allowed: false });
+    expect(await readConfig()).toMatchObject({ configGeneration: 2, enabled: false, leaseGrant: null, vaultId: "" });
+    expect(await repo.listSyncStateRecords!(accountId)).toEqual([]);
+  });
+
+  it("does not freeze a newer credential that arrived during the explicit probe", async () => {
+    const { repo, runtime, driveFetch } = await setup();
+    const drive = { id: "cs_guangya", accountId, provider: "guangya", providerUid: "retry-race", label: "brand",
+      rootCid: "root", moviesCid: "movies", tvCid: "tv", animeCid: "anime", createdAt: time,
+      payload: { accessToken: "old-access", refreshToken: "old-refresh", meta: { credentialEpoch: 1 } } };
+    await repo.upsertConnectedStorage(drive);
+    driveFetch(async (url) => {
+      if (url.pathname === "/v1/user/me") await repo.upsertConnectedStorage({ ...drive,
+        payload: { accessToken: "raced-access", refreshToken: "raced-refresh", meta: { credentialEpoch: 2 } } });
+      return Response.json({ error: "invalid_grant" }, { status: 401 });
+    });
+    // No Sync is enabled: the newer token is unverified, so it must not be
+    // frozen on the old token's 401 or reported as working.
+    expect(await runtime.testConnection(accountId, drive.id)).toMatchObject({ ok: false, status: "active" });
+    expect(await repo.findConnectedStorageByUid(drive.provider, drive.providerUid)).toMatchObject({ status: "active", payload: { accessToken: "raced-access" } });
+  });
+
+  it("rejects a nonexistent vault without activating or changing consent", async () => {
+    const { service, repo } = await setup();
+    const keyOrUri = formatSyncPairingUri(generateMasterSyncKey(), serverUrl);
+    expect(await service.pairMediarySync({ accountId, keyOrUri, driveModes: { cs_foo: "local_override" } })).toMatchObject({ ok: false, code: "vault_not_found" });
+    expect(await repo.getAccountSetting(accountId, configKey)).toBeNull();
+    expect(await repo.getAccountSetting(accountId, "sync:v1:drive_modes")).toBeNull();
+  });
+
+  it.each(["primary", "follower"] as const)("latches the incarnation and reports a wiped vault without recreating it (%s)", async role => {
+    const { service, repo, readConfig } = await setup();
+    const enabled = await service.enableMediarySync({ accountId, serverUrl, role });
+    if (!enabled.ok) throw new Error(enabled.message);
+    const client = new MediarySyncHttpClient(serverUrl, await deriveVaultKeys(parseSyncPairingUri(enabled.reveal.pairingUri).masterBytes));
+    await repo.setAccountSetting(accountId, "patrol_concurrency", "3");
+    expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true });
+    const before = await readConfig();
+    expect(before.incarnation).toEqual((await client.status()).incarnation);
+    if (role === "follower") expect(before.cursor).toBe(0); // no pulls, only the initial push
+    await client.destroyVault();
+    expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: false, code: "vault_reset" });
+    expect(await client.status()).toMatchObject({ exists: false });
+    expect(await readConfig()).toMatchObject({ incarnation: before.incarnation, cursor: before.cursor, leaseGrant: null, leaseValidUntilLocalMs: null,
+      lastSyncResult: { ok: false, message: expect.stringContaining("云端同步信箱已被清空或重建") } });
+  });
+
+  it.each(["http://evil.example", "https://169.254.169.254", "https://127.0.0.1", "https://0.0.0.0", "https://[fe80::1]"])(
+    "rejects non-allowlisted endpoints before making a credentialed request: %s", async endpoint => {
+      const { service, repo, fetchStub } = await setup();
+      vi.stubEnv("MEDIARY_SYNC_ALLOW_PRIVATE_ENDPOINTS", "0");
+      expect(await service.enableMediarySync({ accountId, serverUrl: endpoint })).toMatchObject({ ok: false, code: "invalid_endpoint" });
+      expect(await service.pairMediarySync({ accountId, keyOrUri: formatSyncPairingUri(generateMasterSyncKey(), endpoint) })).toMatchObject({ ok: false, code: "invalid_endpoint" });
+      expect(fetchStub).not.toHaveBeenCalled();
+      expect(await repo.getAccountSetting(accountId, configKey)).toBeNull();
+    },
+  );
+
+  it("reports oversized changes without marking them pushed", async () => {
+    const { service, repo } = await setup();
+    expect(await service.enableMediarySync({ accountId, serverUrl, role: "follower" })).toMatchObject({ ok: true });
+    await repo.setAccountSetting(accountId, "patrol_concurrency", "1".repeat(280_000));
+    expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true, status: { lastSyncResult: { pushed: 0, skippedOversized: 1 } } });
+    expect(await repo.getSyncStateRecord!({ accountId, coll: "setting", logicalKey: "patrol_concurrency" })).toMatchObject({ pushedHash: null, remoteRev: 0 });
+  });
+
+  it("allows an operator origin but still blocks link-local and metadata endpoints", async () => {
+    const { service, fetchStub } = await setup();
+    vi.stubEnv("MEDIARY_SYNC_ALLOW_PRIVATE_ENDPOINTS", "0");
+    vi.stubEnv("MEDIARY_SYNC_URL", "http://127.0.0.1:8484/configured");
+    expect(await service.enableMediarySync({ accountId, serverUrl: "http://127.0.0.1:8484/custom" })).toMatchObject({ ok: true });
+    expect(await service.unlinkMediarySync({ accountId })).toMatchObject({ ok: true });
+    vi.stubEnv("MEDIARY_SYNC_ALLOW_PRIVATE_ENDPOINTS", "1");
+    for (const endpoint of ["https://169.254.169.254", "http://0.0.0.0", "https://[fe80::1]"]) {
+      vi.stubEnv("MEDIARY_SYNC_URL", endpoint);
+      expect(await service.enableMediarySync({ accountId, serverUrl: endpoint })).toMatchObject({ ok: false, code: "invalid_endpoint" });
+    }
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
+  it("checks DNS on each request and blocks private answers after initial public validation", async () => {
+    const { service } = await setup();
+    vi.stubEnv("MEDIARY_SYNC_ALLOW_PRIVATE_ENDPOINTS", "0");
+    const unpinned = vi.fn();
+    vi.stubGlobal("fetch", (...args: unknown[]) => unpinned(...args));
+    dnsLookup.mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }]);
+    dnsLookup.mockResolvedValue([{ address: "93.184.216.34", family: 4 }, { address: "127.0.0.1", family: 4 }]);
+    const endpoint = "https://public.example";
+    expect(await service.enableMediarySync({ accountId, serverUrl: endpoint })).toMatchObject({ ok: true });
+    expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: false, code: "invalid_endpoint" });
+    expect(dnsLookup).toHaveBeenCalledTimes(2);
+    expect(unpinned).not.toHaveBeenCalled();
+  });
+
+  it("connects to the validated address without resolving the hostname again in the socket", async () => {
+    const { service, worker } = await setup();
+    for (const env of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]) vi.stubEnv(env, "");
+    vi.stubGlobal("fetch", async () => { throw new Error("unexpected unpinned transport"); });
+    const server = createServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const body = Buffer.concat(chunks);
+      const response = await worker.transport(`http://${req.headers.host}${req.url}`, { method: req.method!,
+        headers: req.headers as Record<string, string>, ...(body.length ? { body: new Uint8Array(body) } : {}) });
+      res.writeHead(response.status, Object.fromEntries(response.headers));
+      res.end(Buffer.from(await response.arrayBuffer()));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const port = (server.address() as { port: number }).port;
+    dnsLookup.mockResolvedValue([{ address: "127.0.0.1", family: 4 }]);
+    const endpoint = `http://this-host-does-not-resolve.invalid:${port}`;
+    expect(await service.enableMediarySync({ accountId, serverUrl: endpoint })).toMatchObject({ ok: true });
+    expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true, status: { patrolLease: { active: true } } });
+    expect(dnsLookup).toHaveBeenCalledWith("this-host-does-not-resolve.invalid", expect.objectContaining({ all: true }));
+  });
+
+  it.each(["bind", "auto-provision"] as const)("persists GuangYa refresh tokens even when %s directory provisioning fails later", async action => {
+    const { runtime, repo, driveFetch } = await setup();
+    const id = "cs_guangya_uid";
+    if (action === "auto-provision") {
+      await repo.upsertConnectedStorage({ accountId, id, provider: "guangya", providerUid: "uid", label: "auto", createdAt: time,
+        payload: { accessToken: "initial-access", refreshToken: "initial-refresh", deviceId: "pinned", meta: { credentialEpoch: 1 } } });
+    }
+    let rotations = 0;
+    let directoryFailures = 0;
+    const probes: string[] = [];
+    driveFetch(async (url, init) => {
+      const bearer = new Headers(init?.headers).get("Authorization");
+      if (url.pathname === "/v1/user/me") {
+        probes.push(bearer!);
+        return Response.json({ sub: "uid" });
+      }
+      if (url.pathname === "/v1/auth/token") {
+        rotations++;
+        expect(JSON.parse(String(init?.body))).toMatchObject({ refresh_token: "initial-refresh" });
+        return Response.json({ access_token: "rotated-access", refresh_token: "rotated-refresh" });
+      }
+      if (url.pathname.endsWith("/get_file_list")) {
+        return bearer === "Bearer initial-access" ? Response.json({}, { status: 401 }) : Response.json({ data: { list: [] } });
+      }
+      if (url.pathname.endsWith("/create_dir")) {
+        directoryFailures++;
+        expect(bearer).toBe("Bearer rotated-access");
+        return Response.json({ msg: "failed to create" }, { status: 500 });
+      }
+      return Response.json({ data: {} });
+    });
+    if (action === "bind") expect(await runtime.connectGuangYa("initial-access", "initial-refresh")).toEqual({ providerUid: "uid" });
+    else expect(await runtime.testConnection(accountId, id)).toMatchObject({ ok: true });
+    expect(rotations).toBe(1);
+    expect(directoryFailures).toBeGreaterThan(0);
+    expect(probes).toEqual([action === "bind" ? "Bearer initial-access" : "Bearer rotated-access"]);
+    expect(await repo.findConnectedStorageByUid("guangya", "uid")).toMatchObject({ rootCid: null,
+      payload: { accessToken: "rotated-access", refreshToken: "rotated-refresh", meta: { credentialEpoch: 2 } } });
+  });
+
+  it.each([true, false])("re-probes a synced GuangYa credential before reporting success (peer token valid: %s)", async peerTokenValid => {
     const { service, runtime, repo, peer, peerSync, driveFetch } = await setup();
     await repo.upsertConnectedStorage({ id: "cs_guangya", accountId, provider: "guangya", providerUid: "uid",
       label: "brand", rootCid: "root", moviesCid: "movies", tvCid: "tv", animeCid: "anime", createdAt: time,
@@ -138,9 +429,20 @@ describe("Mediary Sync runtime", () => {
     const old = (await peer.findConnectedStorageByUid("guangya", "uid"))!;
     await peer.upsertConnectedStorage({ ...old, payload: { accessToken: "peer-access", refreshToken: "peer-refresh", deviceId: "pinned", meta: { credentialEpoch: 3 } } });
     await peerSync(masterBytes);
-    driveFetch(async () => Response.json({ error: "invalid_grant" }, { status: 401 }));
-    expect(await runtime.testConnection(accountId, "cs_guangya")).toMatchObject({ ok: true, status: "active" });
-    expect(await repo.findConnectedStorageByUid("guangya", "uid")).toMatchObject({ status: "active", frozenAt: null,
-      payload: { refreshToken: "peer-refresh", meta: { credentialEpoch: 3 } } });
+    const probes: string[] = [];
+    driveFetch(async (url, init) => {
+      const bearer = new Headers(init?.headers).get("Authorization");
+      if (url.pathname === "/v1/user/me") {
+        probes.push(bearer!);
+        if (peerTokenValid && bearer === "Bearer peer-access") return Response.json({ sub: "uid" });
+      }
+      return Response.json({ error: "invalid_grant" }, { status: 401 });
+    });
+    const result = await runtime.testConnection(accountId, "cs_guangya");
+    expect(probes).toEqual(["Bearer refreshed-access", "Bearer peer-access"]);
+    expect(result).toMatchObject({ ok: peerTokenValid, status: peerTokenValid ? "active" : "frozen" });
+    if (peerTokenValid) expect(result.message).toContain("并验证连接正常");
+    expect(await repo.findConnectedStorageByUid("guangya", "uid")).toMatchObject({ status: result.status,
+      frozenAt: peerTokenValid ? null : expect.any(String), payload: { refreshToken: "peer-refresh", meta: { credentialEpoch: 3 } } });
   });
 });

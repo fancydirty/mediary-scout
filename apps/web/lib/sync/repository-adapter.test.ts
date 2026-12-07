@@ -213,11 +213,151 @@ describe("two SQLite replicas through the real Worker", () => {
     await deleteLocalSubtitleFileAndRecord({ repository: a.repo, rootDir: rootA, accountId, id: subtitle.id });
     await cycleA(); await cycleB();
     expect(await b.repo.listAllLocalSubtitles(accountId)).toEqual([]);
+    expect(worker.blobs.size).toBe(0);
+    const subtitleStates = (await a.repo.listSyncStateRecords(accountId)).filter(row => row.coll === "subtitle");
+    expect(subtitleStates).toHaveLength(1);
+    expect(JSON.parse(subtitleStates[0]!.envelopeJson)).toMatchObject({ deleted: true });
     expect(await readLocalSubtitleFile({ rootDir: rootB, storageKey: local!.storageKey })).toBeNull();
     expect((await b.repo.listTrackedSeasonStates(accountId)).map(s => s.connectedStorageId)).toEqual([target.id]);
     await cycleA(); await cycleB();
     expect((await cycleA()).pushed).toBe(0);
     expect((await cycleB()).pushed).toBe(0);
+  });
+
+  it.each([1, 200])("retains library and run history through drive unbind and re-projection (page size %i)", async pageSize => {
+    const { a, b, rootA, rootB, run } = await setupSync();
+    const aliasesKey = "sync:v1:drive_aliases";
+    const drive = { id: "cs_original", accountId, provider: "pan115", providerUid: "retained", label: "old",
+      payload: { cookie: "UID=retained" }, createdAt: now };
+    await a.repo.upsertConnectedStorage(drive);
+    seedSeason(a.sql, "original-season", drive.id);
+    a.sql.prepare("INSERT INTO episode_states VALUES (?, ?, ?, ?)").run("original-season", drive.id, "S01E01",
+      JSON.stringify({ episodeCode: "S01E01", obtained: true, verifiedFileIds: ["video"] }));
+    a.sql.prepare("INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, run_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run("original-season", "S01E01", drive.id, '["video"]', "run-a", now);
+    await a.repo.upsertAgentMemory({ accountId, titleKey: title.id, now, entry: { scope: "title", name: "retained", kind: "drive", description: "Note", body: "Note", provider: drive.id } });
+    a.sql.prepare("INSERT INTO episode_sources (account_id, drive, title_key, episode, label, run_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(accountId, drive.id, title.id, "S01E01", "source", "run-a", now);
+    a.sql.prepare("INSERT INTO user_messages (id, account_id, drive, title_key, body, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("msg-a", accountId, drive.id, title.id, "Keep", "pending", now, now);
+    const syncA = () => run(a.repo, "a", rootA, pageSize);
+    const syncB = () => run(b.repo, "b", rootB, pageSize);
+    await syncA(); await syncB();
+    const localId = (await b.repo.listConnectedStorages(accountId))[0]!.id;
+    const season = (await b.repo.listTrackedSeasonStates(accountId))[0]!.season;
+    const history = { id: "completed-b", tracked_season_id: season.id, account_id: accountId, connected_storage_id: localId, payload: '{"status":"completed"}' };
+    b.sql.prepare("INSERT INTO workflow_runs (id, tracked_season_id, account_id, connected_storage_id, payload) VALUES (@id, @tracked_season_id, @account_id, @connected_storage_id, @payload)").run(history);
+    // Simulate an upgraded replica unbinding before the new adapter has seeded aliases.
+    a.sql.prepare("DELETE FROM account_settings WHERE account_id = ? AND key = ?").run(accountId, aliasesKey);
+    expect(await a.repo.tryUnbindConnectedStorage(accountId, drive.id)).toMatchObject({ ok: true });
+    expect((await syncA()).pushed).toBe(1);
+    expect((await syncB()).pushed).toBe(0);
+    expect(await b.repo.listConnectedStorages(accountId)).toEqual([]);
+    expect(JSON.parse((await b.repo.getAccountSetting(accountId, aliasesKey))!)).toEqual({ "115:retained": localId });
+    expect(await b.repo.listTrackedSeasonStates(accountId)).toMatchObject([{ season, connectedStorageId: localId, episodes: [{ verifiedFileIds: ["video"] }] }]);
+    expect(await b.repo.listEpisodeCopies(season.id)).toMatchObject([{ storageId: localId, fileIds: ["video"] }]);
+    expect(b.sql.prepare("SELECT * FROM workflow_runs").all()).toEqual([history]);
+    expect(await b.repo.listAgentMemories({ accountId, scope: "title", titleKey: title.id })).toMatchObject([{ provider: localId }]);
+    const work = { accountId, drive: localId, titleKey: title.id };
+    expect(await b.repo.listEpisodeSources(work)).toMatchObject([{ label: "source" }]);
+    expect(await b.repo.listUserMessages(work)).toMatchObject([{ body: "Keep" }]);
+    const c = sqlite(); // only sees the drive tombstone, even if child pages come first
+    await run(c.repo, "c", rootB, pageSize);
+    expect(await c.repo.listConnectedStorages(accountId)).toEqual([]);
+    expect(await c.repo.listTrackedSeasonStates(accountId)).toMatchObject([{ episodes: [{ verifiedFileIds: ["video"] }] }]);
+    expect((await c.repo.listSyncStateRecords(accountId)).some(row => row.logicalKey === aliasesKey)).toBe(false);
+    await a.repo.upsertConnectedStorage({ ...drive, label: "rebound" });
+    await syncA(); await syncB();
+    expect(await b.repo.listConnectedStorages(accountId)).toMatchObject([{ id: localId, label: "rebound" }]);
+    expect(b.sql.prepare("SELECT * FROM workflow_runs").all()).toEqual([history]);
+  });
+
+  it("does not re-publish an override toggle or erase a peer credential on a metadata edit", async () => {
+    const { a, b, rootB, cycleA, cycleB, run } = await setupSync();
+    await a.repo.upsertConnectedStorage({ accountId, id: "cs_a", provider: "pan123", providerUid: "shared", label: "shared",
+      payload: { token: "from-peer-a", meta: { credentialEpoch: 5 } }, createdAt: now });
+    await cycleA(); await cycleB();
+    const [drive] = await b.repo.listConnectedStorages(accountId);
+    await b.repo.setAccountSetting(accountId, "sync:v1:drive_modes", JSON.stringify({ "123:shared": "local_override" }));
+    const ownToken = { token: "private-b", meta: { credentialEpoch: 99 } };
+    await b.repo.upsertConnectedStorage({ ...drive!, payload: ownToken });
+    expect((await cycleB()).pushed).toBe(0);
+    await b.repo.upsertConnectedStorage({ ...drive!, label: "updated by B", moviesCid: "new-movies", payload: ownToken });
+    expect((await cycleB()).pushed).toBe(1);
+    const state = await b.repo.getSyncStateRecord({ accountId, coll: "drive", logicalKey: "123:shared" });
+    expect(state!.envelopeJson).not.toContain("private-b");
+    expect(JSON.parse(state!.envelopeJson)).toMatchObject({ deviceId: "device-b", payload: { credentialEpoch: 5 }, mergeState: expect.arrayContaining([
+      expect.objectContaining({ deviceId: "device-a", payload: expect.objectContaining({ credential: expect.stringContaining("from-peer-a") }) }),
+    ]) });
+    const c = sqlite();
+    await run(c.repo, "device-c", rootB);
+    expect(await c.repo.listConnectedStorages(accountId)).toMatchObject([{ label: "updated by B", moviesCid: "new-movies", payload: { token: "from-peer-a" } }]);
+    // A device that had authored the published credential can remove its own.
+    await a.repo.setAccountSetting(accountId, "sync:v1:drive_modes", JSON.stringify({ "123:shared": "local_override" }));
+    expect((await cycleA()).pushed).toBe(1);
+    expect((await a.repo.getSyncStateRecord({ accountId, coll: "drive", logicalKey: "123:shared" }))!.envelopeJson).not.toContain("from-peer-a");
+    expect((await b.repo.findConnectedStorageByUid("pan123", "shared"))!.payload).toEqual(ownToken);
+  });
+
+  it("bumps and persists a copy epoch when an obtained episode replaces verified files", async () => {
+    const { a, b, cycleA, cycleB } = await setupSync();
+    seedSeason(a.sql, "original-season", "__unscoped__");
+    const ep = { episodeCode: "S01E01", obtained: true, verifiedFileIds: ["old"], title: "episode" };
+    a.sql.prepare("INSERT INTO episode_states VALUES (?, ?, ?, ?)").run("original-season", "__unscoped__", ep.episodeCode, JSON.stringify(ep));
+    await cycleA(); await cycleB();
+    const change = (sql: Database.Database, fileIds: string[], title: string) => sql.prepare("UPDATE episode_states SET payload = json_set(payload, '$.verifiedFileIds', json(?), '$.title', ?)").run(JSON.stringify(fileIds), title);
+    change(a.sql, ["new"], "replacement");
+    change(b.sql, ["old"], "newer offline metadata");
+    await cycleA(); await cycleB(); await cycleA();
+    const episodeAt = (sql: Database.Database) => JSON.parse((sql.prepare("SELECT payload FROM episode_states").get() as { payload: string }).payload);
+    expect(episodeAt(a.sql)).toMatchObject({ verifiedFileIds: ["new"], copyEpoch: expect.any(String) });
+    const epoch = episodeAt(a.sql).copyEpoch;
+    expect(episodeAt(b.sql)).toMatchObject({ verifiedFileIds: ["new"], copyEpoch: epoch });
+    change(b.sql, ["extra", "new"], "additive update");
+    await cycleB(); await cycleA();
+    expect(episodeAt(a.sql)).toMatchObject({ verifiedFileIds: ["extra", "new"], copyEpoch: epoch });
+    a.sql.prepare("UPDATE episode_states SET payload = json_set(payload, '$.obtained', json('false'), '$.verifiedFileIds', json('[]'))").run();
+    await cycleA(); await cycleB();
+    expect(episodeAt(b.sql)).toMatchObject({ verifiedFileIds: [], obtained: false });
+    expect(episodeAt(b.sql).copyEpoch > epoch).toBe(true);
+  });
+
+  it("does not reclaim a subtitle blob until the last live reference is deleted", async () => {
+    const { a, b, rootA, cycleA, cycleB, worker } = await setupSync();
+    const source = { repository: a.repo, rootDir: rootA, accountId, tmdbId: title.tmdbId, mediaType: title.type, seasonNumber: 1,
+      rawBytes: new TextEncoder().encode("1\n00:00:01,000 --> 00:00:02,000\nShared text\n"), fileName: "film.en.srt", source: "upload" as const };
+    const first = (await saveLocalSubtitleFile({ ...source, episodeCode: "S01E01" })).subtitle;
+    const second = (await saveLocalSubtitleFile({ ...source, episodeCode: "S01E02" })).subtitle;
+    expect(first.sha256).toBe(second.sha256);
+    await cycleA(); await cycleB();
+    expect(worker.blobs.size).toBe(1);
+    await deleteLocalSubtitleFileAndRecord({ repository: a.repo, rootDir: rootA, accountId, id: first.id });
+    await cycleA(); await cycleB();
+    expect(worker.blobs.size).toBe(1);
+    expect(await b.repo.listAllLocalSubtitles(accountId)).toMatchObject([{ episodeCode: "S01E02" }]);
+    await deleteLocalSubtitleFileAndRecord({ repository: a.repo, rootDir: rootA, accountId, id: second.id });
+    await cycleA(); await cycleB();
+    expect(worker.blobs.size).toBe(0);
+  });
+
+  it("compacts consecutive workspace versions and recognizes an older ancestor across skipped pulls", async () => {
+    const { a, b, cycleA, cycleB } = await setupSync();
+    const logicalKey = "memories/films.md";
+    const getState = async () => JSON.parse((await a.repo.getSyncStateRecord({ accountId, coll: "workspace", logicalKey }))!.envelopeJson);
+    await writeWorkspace(a.repo, { [logicalKey]: "base" });
+    await cycleA(); await cycleB();
+    const baseHash = (await getState()).payload.contentHash;
+    await workspaceEdit(a.repo, "films", "intermediate");
+    await cycleA();
+    const earlierHash = (await getState()).payload.contentHash;
+    await workspaceEdit(a.repo, "films", "head");
+    await cycleA(); await cycleB();
+    const state = await getState();
+    expect(state.payload).toMatchObject({ path: logicalKey, content: "head", ancestors: [earlierHash, baseHash], baseHash: earlierHash });
+    expect(state.mergeState).toBeUndefined();
+    const workspace = await loadCueWorkspace(b.repo, accountId);
+    expect(workspace.find(file => file.path === logicalKey)?.content).toBe("head");
+    expect(workspace.some(file => file.path.includes("-conflict-"))).toBe(false);
   });
 
   it.runIf(!!process.env.MEDIA_TRACK_TEST_SYNC_POSTGRES_URL)("converges between SQLite and PostgreSQL on the same Worker", async () => {
@@ -250,6 +390,11 @@ describe("two SQLite replicas through the real Worker", () => {
     await run(postgres, "postgres", rootB);
     await cycleA();
     expect(await a.repo.findConnectedStorageByUid("pan115", "1234")).toMatchObject({ id: "cs_sqlite", payload: { meta: { credentialEpoch: 2 } } });
+    expect(await postgres.tryUnbindConnectedStorage(accountId, drive.id)).toMatchObject({ ok: true });
+    await run(postgres, "postgres", rootB); await cycleA();
+    expect(await a.repo.listConnectedStorages(accountId)).toEqual([]);
+    expect(await a.repo.listTrackedSeasonStates(accountId)).toMatchObject([{ connectedStorageId: "cs_sqlite" }]);
+    expect(JSON.parse((await postgres.getAccountSetting(accountId, "sync:v1:drive_aliases"))!)).toEqual({ "115:1234": drive.id });
     await a.repo.untrackTitle(title.tmdbId, { accountId, connectedStorageId: "cs_sqlite" }, "tv", 1);
     await cycleA();
     await run(postgres, "postgres", rootB);

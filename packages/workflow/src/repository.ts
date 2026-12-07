@@ -281,7 +281,7 @@ export interface SyncStateRow extends SyncStateKey {
   projectionHash?: string | null;
 }
 export type SyncStateWrite = SyncStateRow & { expectedLocalHash?: string | null };
-export type SyncStateReceipt = SyncStateKey & Pick<SyncStateRow, "remoteRev" | "pushedHash">;
+export type SyncStateReceipt = SyncStateKey & Pick<SyncStateRow, "remoteRev" | "pushedHash"> & { expectedConfig?: string };
 
 export const syncStateKey = ({ accountId, coll, logicalKey }: SyncStateKey) => JSON.stringify([accountId, coll, logicalKey]);
 
@@ -307,6 +307,17 @@ export const SYNC_PROJECTION_TABLES = {
   user_messages: ["id", "account_id drive title_key body episode_tags status urgent run_id reply created_at updated_at processed_at"],
 } as const;
 export const SYNC_LOCAL_CONFIG_KEY = "sync:v1:local_config";
+export const SYNC_DRIVE_ALIASES_KEY = "sync:v1:drive_aliases";
+/** The persisted alias is local; only this portable identity goes on the wire. */
+export function syncPortableDriveKey(provider: string, uid: string): string | undefined {
+  if (!uid.trim()) return undefined;
+  const brand = provider === "pan115" ? "115" : provider === "pan123" ? "123" : provider;
+  return ["115", "123", "quark", "uc", "guangya", "tianyi"].includes(brand) ? `${brand}:${uid.trim()}` : undefined;
+}
+export interface SyncStateResetGuard {
+  expectedConfig: string | null;
+  settings?: ReadonlyArray<{ key: string; value: string }>;
+}
 export const SYNC_PREFERENCE_KEYS = ["quality_preference", "subtitle_preference", "preferred_language", "selection_preference",
   "daily_sweep_times", "patrol_concurrency", "virtual_emby_enabled", "agent_memory_enabled", "drive_order"] as const;
 export type SyncProjectionTable = keyof typeof SYNC_PROJECTION_TABLES;
@@ -329,7 +340,7 @@ export function readSyncProjectionSql(table: SyncProjectionTable, param: string)
     // dead_links is instance-global; only the owner/default vault may export it.
     : table === "dead_links" ? `${param} = 'acct_default'` : `t.account_id = ${param}`;
   const settingFilter = table !== "account_settings" ? "" : ` AND (t.key IN (${[...SYNC_PREFERENCE_KEYS,
-    SYNC_LOCAL_CONFIG_KEY, "sync:v1:drive_modes", "muse:brain:proactive", "discovery:v1:registry", "cue:ws:index", "cue:ws:v2_migrated"].map(key => `'${key}'`).join(", ")})
+    SYNC_LOCAL_CONFIG_KEY, SYNC_DRIVE_ALIASES_KEY, "sync:v1:drive_modes", "muse:brain:proactive", "discovery:v1:registry", "cue:ws:index", "cue:ws:v2_migrated"].map(key => `'${key}'`).join(", ")})
     OR t.key LIKE 'cue:ws:root:%' OR t.key LIKE 'cue:ws:mem:%' OR t.key LIKE 'discovery:v1:secret:%')`;
   return `SELECT ${select} FROM ${table} t WHERE ${where}${settingFilter} ORDER BY ${SYNC_PROJECTION_TABLES[table][0].split(" ").join(", ")}`;
 }
@@ -410,9 +421,9 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   getSyncStateRecord?(input: SyncStateKey): Promise<SyncStateRow | null>;
   listSyncStateRecords?(accountId: string): Promise<SyncStateRow[]>;
   upsertSyncStateRecord?(row: SyncStateWrite): Promise<boolean>;
-  markSyncStatePushed?(input: SyncStateReceipt): Promise<void>;
+  markSyncStatePushed?(input: SyncStateReceipt): Promise<boolean>;
   /** Optionally replace the local vault config atomically with dropping its receipts. */
-  clearSyncState?(accountId: string, replacementConfig?: string): Promise<void>;
+  clearSyncState?(accountId: string, replacementConfig?: string, guard?: SyncStateResetGuard): Promise<boolean>;
   readSyncProjection?(accountId: string): Promise<SyncProjection>;
   commitSyncProjection?(batch: SyncProjectionCommit): Promise<SyncProjection | null>;
   listAllLocalSubtitles?(accountId: string): Promise<LocalSubtitle[]>;
@@ -1175,15 +1186,21 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return true;
   }
 
-  async markSyncStatePushed(input: SyncStateReceipt): Promise<void> {
+  async markSyncStatePushed(input: SyncStateReceipt): Promise<boolean> {
+    if (input.expectedConfig !== undefined && await this.getAccountSetting(input.accountId, SYNC_LOCAL_CONFIG_KEY) !== input.expectedConfig) return false;
     const key = syncStateKey(input);
     const row = this.syncStates.get(key);
-    if (row) this.syncStates.set(key, { ...row, remoteRev: input.remoteRev, pushedHash: input.pushedHash });
+    if (!row || (input.expectedConfig !== undefined && row.localHash !== input.pushedHash)) return false;
+    this.syncStates.set(key, { ...row, remoteRev: input.remoteRev, pushedHash: input.pushedHash });
+    return true;
   }
 
-  async clearSyncState(accountId: string, replacementConfig?: string): Promise<void> {
+  async clearSyncState(accountId: string, replacementConfig?: string, guard?: SyncStateResetGuard): Promise<boolean> {
+    if (guard && !await this.compareAndSetAccountSettingsBatch(accountId, SYNC_LOCAL_CONFIG_KEY, guard.expectedConfig,
+      [...(guard.settings ?? []), ...(replacementConfig === undefined ? [] : [{ key: SYNC_LOCAL_CONFIG_KEY, value: replacementConfig }])])) return false;
     for (const [key, row] of this.syncStates) if (row.accountId === accountId) this.syncStates.delete(key);
-    if (replacementConfig !== undefined) await this.setAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY, replacementConfig);
+    if (!guard && replacementConfig !== undefined) await this.setAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY, replacementConfig);
+    return true;
   }
 
   async listAllLocalSubtitles(accountId: string): Promise<LocalSubtitle[]> {

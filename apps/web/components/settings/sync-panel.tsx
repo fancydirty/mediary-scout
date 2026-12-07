@@ -26,9 +26,12 @@ const ACTION_NOTICE = {
   rotate: "已轮换密钥，请用新密钥重新配对其他设备。",
 } as const;
 
+type DeviceInput = { role?: SyncDeviceRole; deviceLabel?: string; serverUrl?: string };
+type DriveModes = Record<string, SyncDriveCredentialMode>;
 type SyncCommand =
-  | { action: "enable" | "role"; input: { role?: SyncDeviceRole; deviceLabel?: string; serverUrl?: string } }
-  | { action: "pair"; input: { keyOrUri: string; role: SyncDeviceRole; deviceLabel?: string; serverUrl?: string } }
+  | { action: "role"; input: DeviceInput }
+  | { action: "enable"; input: DeviceInput & { driveModes?: DriveModes } }
+  | { action: "pair"; input: DeviceInput & { keyOrUri: string; role: SyncDeviceRole; driveModes?: DriveModes } }
   | { action: "reveal" | "sync-now"; input?: never }
   | { action: "drive-mode"; input: { storageId: string; credentialMode: SyncDriveCredentialMode } }
   | { action: "unlink"; input: { wipeRemoteVault: boolean } }
@@ -59,6 +62,13 @@ export async function submitSyncRequest({ action, input }: SyncCommand): Promise
     // Proxies may respond with HTML, and a network failure may not have a response.
   }
   return { ok: false, code: "request_failed", message: "同步请求未成功，请检查网络后重试。" };
+}
+
+export async function syncAfterActivation(onPending: (action: Action) => void, onFeedback: (feedback: Feedback) => void) {
+  onPending("sync-now");
+  const synced = await submitSyncRequest({ action: "sync-now" });
+  if (!synced.ok) onFeedback({ action: "sync-now", ok: false, message: synced.message });
+  return synced;
 }
 
 export function SyncPanel({ initialStatus }: { initialStatus: SyncStatusSnapshot }) {
@@ -109,7 +119,7 @@ export function SyncPanel({ initialStatus }: { initialStatus: SyncStatusSnapshot
       }
       setFeedback({ action, ok: true, message: ACTION_NOTICE[action] });
       if (action === "enable" || action === "pair" || action === "rotate") {
-        const synced = await submitSyncRequest({ action: "sync-now" });
+        const synced = await syncAfterActivation(setPending, setFeedback);
         if (synced.ok) {
           setStatus(synced.status);
           void fetch("/api/sync/status", { cache: "no-store", credentials: "same-origin" })
@@ -142,6 +152,7 @@ export function SyncPanel({ initialStatus }: { initialStatus: SyncStatusSnapshot
     return (
       <SetupSync
         serverUrl={status.serverUrl}
+        drives={status.drives}
         pending={pending}
         mutate={mutate}
         enableFeedback={feedbackFor("enable", "unlink")}
@@ -179,7 +190,9 @@ export function SyncPanel({ initialStatus }: { initialStatus: SyncStatusSnapshot
           <p className={lastSync?.ok === false ? "text-[var(--m2-warn)]" : undefined}>
             最近同步：{formatSyncTime(lastSync?.at ?? status.lastSyncAt)}
             {lastSync ? lastSync.ok ? ` · 拉取 ${lastSync.pulled} / 推送 ${lastSync.pushed}` : " · 同步失败，可重试" : null}
+            {lastSync?.skippedOversized ? ` · ${lastSync.skippedOversized} 条超出大小限制，未推送` : null}
           </p>
+          {lastSync?.ok === false && lastSync.message && feedback?.action !== "sync-now" ? <p>{lastSync.message}</p> : null}
           {quota ? (
             <p>云端记录 {formatNumber.format(quota.recordCount)} / {formatNumber.format(quota.maxRecords)} · 字幕块 {toMB(quota.blobBytes)} MB / {toMB(quota.maxBlobBytes)} MB</p>
           ) : null}
@@ -256,8 +269,36 @@ function DeviceNameField({ active = false, defaultValue }: { active?: boolean; d
   );
 }
 
-function SetupSync({ serverUrl, pending, mutate, enableFeedback, pairFeedback }: {
+export function pairingServerOrigin(keyOrUri: string) {
+  try {
+    const uri = new URL(keyOrUri.trim());
+    if (uri.protocol !== "mediary-sync:" || uri.host !== "pair") return null;
+    const server = uri.searchParams.get("s");
+    if (!server) return null;
+    const target = new URL(server);
+    return ["http:", "https:"].includes(target.protocol) ? target.origin : null;
+  } catch { return null; }
+}
+
+export function initialDriveModes(drives: readonly SyncDrivePolicyItem[]): DriveModes {
+  return Object.fromEntries(drives.map(drive => [drive.storageId,
+    drive.singleSessionSensitive && !drive.credentialModeExplicit ? "local_override" : drive.credentialMode]));
+}
+
+export function setupCommand(action: "enable" | "pair", fields: FormData, address: string, defaultAddress: string, keyOrUri: string, driveModes: DriveModes): SyncCommand | null {
+  const deviceLabel = String(fields.get("deviceLabel") ?? "").trim();
+  const serverUrl = address.trim();
+  const common = { ...(deviceLabel ? { deviceLabel } : {}), ...(Object.keys(driveModes).length ? { driveModes } : {}) };
+  if (action === "enable") return { action, input: { ...common, role: "primary", ...(serverUrl ? { serverUrl } : {}) } };
+  if (!keyOrUri.trim()) return null;
+  // Leave the untouched default out so the pairing link can supply its endpoint.
+  return { action, input: { ...common, role: fields.get("role") === "primary" ? "primary" : "follower", keyOrUri: keyOrUri.trim(),
+    ...(serverUrl && serverUrl !== defaultAddress ? { serverUrl } : {}) } };
+}
+
+function SetupSync({ serverUrl, drives, pending, mutate, enableFeedback, pairFeedback }: {
   serverUrl: string;
+  drives: SyncDrivePolicyItem[];
   pending: Action | null;
   mutate: Mutate;
   enableFeedback: ReactNode;
@@ -265,29 +306,40 @@ function SetupSync({ serverUrl, pending, mutate, enableFeedback, pairFeedback }:
 }) {
   const [address, setAddress] = useState(serverUrl);
   const [keyOrUri, setKeyOrUri] = useState("");
+  const [driveModes, setDriveModes] = useState(() => initialDriveModes(drives));
+  const pairOrigin = pairingServerOrigin(keyOrUri);
+  const addressOverridesLink = !!address.trim() && address.trim() !== serverUrl;
   const busy = pending !== null;
 
   function submit(event: FormEvent<HTMLFormElement>, action: "enable" | "pair") {
     event.preventDefault();
-    const fields = new FormData(event.currentTarget);
-    const deviceLabel = String(fields.get("deviceLabel") ?? "").trim() || undefined;
-    // Leave the untouched default out of pair requests so a QR link can supply its own endpoint.
-    const trimmedAddress = address.trim();
-    const device = deviceLabel ? { deviceLabel } : {};
-    if (action === "enable") {
-      void mutate({ action, input: { role: "primary", ...device, ...(trimmedAddress ? { serverUrl: trimmedAddress } : {}) } });
-    } else if (keyOrUri.trim()) {
-      void mutate({ action, input: {
-        role: fields.get("role") === "primary" ? "primary" : "follower",
-        keyOrUri: keyOrUri.trim(),
-        ...device,
-        ...(trimmedAddress && trimmedAddress !== serverUrl ? { serverUrl: trimmedAddress } : {}),
-      } });
-    }
+    const command = setupCommand(action, new FormData(event.currentTarget), address, serverUrl, keyOrUri, driveModes);
+    if (command) void mutate(command);
   }
 
   return (
     <div aria-busy={busy}>
+      {drives.length ? (
+        <ServiceBlock name="本机已有网盘的登录态策略" summary="此选择对下方两种接入方式都生效。选本机独立登录仍会同步追踪记录，但不会上传本机登录态。">
+          <ul className="divide-y divide-[var(--m2-rule-subtle)]">
+            {drives.map(drive => {
+              const label = drive.label || DRIVE_BRANDS.get(drive.provider) || drive.provider;
+              return (
+                <li key={drive.storageId} className="py-2 first:pt-0 last:pb-0">
+                  <label className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                    <span className="min-w-0 text-sm [overflow-wrap:anywhere]">{label}</span>
+                    <select aria-label={`${label}：登录态策略`} className="m2-select max-w-full" value={driveModes[drive.storageId]} disabled={busy}
+                      onChange={(event) => { const mode = event.currentTarget.value as SyncDriveCredentialMode; setDriveModes(current => ({ ...current, [drive.storageId]: mode })); }}>
+                      <option value="synced">同步登录态</option>
+                      <option value="local_override">本机独立登录</option>
+                    </select>
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
+        </ServiceBlock>
+      ) : null}
       <ServiceBlock name="新建加密同步库" summary="本机作为首台主设备。开启后，可用配对二维码或密钥接入其他设备。">
         <form method="post" onSubmit={(event) => submit(event, "enable")}>
           <fieldset disabled={busy} className="flex min-w-0 flex-wrap items-end gap-3">
@@ -298,7 +350,7 @@ function SetupSync({ serverUrl, pending, mutate, enableFeedback, pairFeedback }:
         <div className="mt-3">
           <FieldDisclosure title="同步服务地址">
             <input aria-label="同步服务地址" className="m2-input w-full" type="url" value={address} onChange={(event) => setAddress(event.currentTarget.value)} maxLength={2048} disabled={busy} autoComplete="off" />
-            <p className="self-center text-xs leading-relaxed text-[var(--m2-ink-2)]">两种接入方式都可使用自托管的 HTTP 或 HTTPS 服务。</p>
+            <p className="self-center text-xs leading-relaxed text-[var(--m2-ink-2)]">两种接入方式均支持自托管 HTTPS。HTTP 或内网地址需要部署方允许。</p>
           </FieldDisclosure>
         </div>
         {enableFeedback}
@@ -308,8 +360,13 @@ function SetupSync({ serverUrl, pending, mutate, enableFeedback, pairFeedback }:
           <fieldset disabled={busy} className="min-w-0 space-y-3">
             <label className="block">
               <span className="m2-field-label">同步密钥或配对链接</span>
-              <input aria-label="同步密钥或配对链接" className="m2-input w-full font-mono" type="password" placeholder="MS1-… / mediary-sync://pair?…" value={keyOrUri} onChange={(event) => setKeyOrUri(event.currentTarget.value)} maxLength={512} autoComplete="off" spellCheck={false} required />
+              <input aria-label="同步密钥或配对链接" aria-describedby={pairOrigin ? "sync-pair-server" : undefined} className="m2-input w-full font-mono" type="password" placeholder="MS1-… / mediary-sync://pair?…" value={keyOrUri} onChange={(event) => setKeyOrUri(event.currentTarget.value)} maxLength={512} autoComplete="off" spellCheck={false} required />
             </label>
+            {pairOrigin ? (
+              <p id="sync-pair-server" role="status" className="break-all text-xs leading-relaxed text-[var(--m2-ink-2)]">
+                配对链接指定同步服务：{pairOrigin}{addressOverridesLink ? "（将使用上方手动填写的地址）" : ""}
+              </p>
+            ) : null}
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="min-w-0">
                 <span className="m2-field-label">本机角色</span>

@@ -54,7 +54,7 @@ import {
   MUSE_THREAD_EPOCH_SETTING_KEY,
   MUSE_TOOL_CALL_SETTING_PREFIX,
   MUSE_VALID_SQL_PREDICATE,
-  readSyncProjectionSql, syncProjectionTables, syncProjectionStatements, SYNC_LOCAL_CONFIG_KEY, SYNC_STATE_SELECT, syncStateWriteStatement,
+  readSyncProjectionSql, syncProjectionTables, syncProjectionStatements, SYNC_LOCAL_CONFIG_KEY, SYNC_DRIVE_ALIASES_KEY, SYNC_STATE_SELECT, syncStateWriteStatement, syncPortableDriveKey, type SyncStateResetGuard,
   type SyncProjection, type SyncProjectionCommit, type SyncStateKey, type SyncStateRow, type SyncStateWrite, type SyncStateReceipt,
   buildMuseMessageSearchSnippet,
   escapeSqlLike,
@@ -1418,19 +1418,31 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return (await this.pool.query(sql, values)).rowCount === 1;
   }
 
-  async markSyncStatePushed(input: SyncStateReceipt): Promise<void> {
+  async markSyncStatePushed(input: SyncStateReceipt): Promise<boolean> {
     await this.ensureSchema();
-    await this.pool.query("UPDATE sync_state SET remote_rev = $4, pushed_hash = $5 WHERE account_id = $1 AND coll = $2 AND logical_key = $3",
-      [input.accountId, input.coll, input.logicalKey, input.remoteRev, input.pushedHash]);
+    const guarded = input.expectedConfig !== undefined;
+    const result = await this.pool.query("UPDATE sync_state SET remote_rev = $4, pushed_hash = $5 WHERE account_id = $1 AND coll = $2 AND logical_key = $3" +
+      (guarded ? " AND local_hash = $5 AND EXISTS (SELECT 1 FROM account_settings WHERE account_id = $1 AND key = $6 AND value = $7)" : ""),
+      [input.accountId, input.coll, input.logicalKey, input.remoteRev, input.pushedHash, ...(guarded ? [SYNC_LOCAL_CONFIG_KEY, input.expectedConfig] : [])]);
+    return result.rowCount === 1;
   }
 
-  async clearSyncState(accountId: string, replacementConfig?: string): Promise<void> {
+  async clearSyncState(accountId: string, replacementConfig?: string, guard?: SyncStateResetGuard): Promise<boolean> {
     await this.ensureSchema();
-    await this.withTransaction(async client => {
+    return this.withTransaction(async client => {
+      const upsert = "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+        "ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value";
+      if (guard) {
+        if (replacementConfig === undefined) throw new Error("Guarded sync reset needs a replacement config");
+        const params = [accountId, SYNC_LOCAL_CONFIG_KEY, replacementConfig];
+        const result = guard.expectedConfig === null
+          ? await client.query("INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", params)
+          : await client.query("UPDATE account_settings SET value = $3 WHERE account_id = $1 AND key = $2 AND value = $4", [...params, guard.expectedConfig]);
+        if (result.rowCount !== 1) return false;
+        for (const { key, value } of guard.settings ?? []) await client.query(upsert, [accountId, key, value]);
+      } else if (replacementConfig !== undefined) await client.query(upsert, [accountId, SYNC_LOCAL_CONFIG_KEY, replacementConfig]);
       await client.query("DELETE FROM sync_state WHERE account_id = $1", [accountId]);
-      if (replacementConfig !== undefined) await client.query(
-        "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value",
-        [accountId, SYNC_LOCAL_CONFIG_KEY, replacementConfig]);
+      return true;
     });
   }
 
@@ -1868,14 +1880,15 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       if (active.rows.length > 0) {
         return { ok: false as const, reason: "active_runs" as const };
       }
-      await client.query("DELETE FROM connected_storages WHERE id = $1 AND account_id = $2", [
-        storageId,
-        accountId,
-      ]);
-      return {
-        ok: true as const,
-        storage: connectedStorageFromRow(locked.rows[0] as Record<string, unknown>),
-      };
+      const storage = connectedStorageFromRow(locked.rows[0] as Record<string, unknown>);
+      const key = syncPortableDriveKey(storage.provider, storage.providerUid);
+      if (key) await client.query(
+        "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+        "ON CONFLICT (account_id, key) DO UPDATE SET value = (account_settings.value::jsonb || excluded.value::jsonb)::text",
+        [accountId, SYNC_DRIVE_ALIASES_KEY, JSON.stringify({ [key]: storageId })],
+      );
+      await client.query("DELETE FROM connected_storages WHERE id = $1 AND account_id = $2", [storageId, accountId]);
+      return { ok: true as const, storage };
     });
   }
 

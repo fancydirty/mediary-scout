@@ -3,7 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SyncPairingReveal, SyncStatusSnapshot } from "../../lib/sync-types";
-import { submitSyncRequest, SyncPairingBlock, SyncPanel } from "./sync-panel";
+import { initialDriveModes, pairingServerOrigin, setupCommand, submitSyncRequest, syncAfterActivation, SyncPairingBlock, SyncPanel } from "./sync-panel";
 import { SyncSection } from "./sync-section";
 
 const mocks = vi.hoisted(() => ({
@@ -57,6 +57,47 @@ describe("SyncPanel", () => {
     expect(html).toContain('<option value="follower" selected="">仅点播从设备（推荐）</option>');
     expect(html).toMatch(/<input[^>]+aria-label="同步服务地址"[^>]+type="url"[^>]+value="https:\/\/sync\.example\.test"/);
     expect(html).not.toContain("立即同步");
+  });
+
+  it("renders pre-activation consent and includes the selected policies in both setup requests", async () => {
+    const drive = { storageId: "cs_123", provider: "pan123", providerUid: "123-uid", label: "家庭盘", status: "active",
+      credentialMode: "synced", singleSessionSensitive: true, credentialEpoch: 1 } as const;
+    const other = { ...drive, storageId: "cs_115", provider: "pan115", label: "追剧盘", singleSessionSensitive: false };
+    const html = renderPanel({ ...unpaired, drives: [drive, other] });
+    expect(html.indexOf("本机已有网盘的登录态策略")).toBeLessThan(html.indexOf("开启多端同步"));
+    expect(html).toContain('aria-label="家庭盘：登录态策略"');
+    expect(html).toContain('<option value="local_override" selected="">本机独立登录</option>');
+    const defaults = initialDriveModes([drive, other]);
+    expect(defaults).toEqual({ cs_123: "local_override", cs_115: "synced" });
+    expect(initialDriveModes([{ ...drive, credentialModeExplicit: true }])).toEqual({ cs_123: "synced" });
+    const driveModes = { ...defaults, cs_115: "local_override" as const };
+    const fetch = vi.fn().mockImplementation(async () => Response.json({ ok: true, status: paired }));
+    vi.stubGlobal("fetch", fetch);
+    for (const path of ["enable", "pair"] as const) {
+      const command = setupCommand(path, new FormData(), unpaired.serverUrl, unpaired.serverUrl, reveal.pairingUri, driveModes)!;
+      await submitSyncRequest(command);
+      expect(fetch).toHaveBeenLastCalledWith(`/api/sync/${path}`, expect.objectContaining({ body: JSON.stringify(command.input) }));
+      expect(command.input).toMatchObject({ driveModes });
+      if (path === "pair") expect(command.input).not.toHaveProperty("serverUrl");
+    }
+  });
+
+  it("discloses the endpoint origin from a pairing link without displaying its secret or path", () => {
+    const source = `${reveal.pairingUri}&s=${encodeURIComponent("https://sync.example.test:444/worker/path")}`;
+    expect(pairingServerOrigin(source)).toBe("https://sync.example.test:444");
+    expect(pairingServerOrigin(reveal.pairingUri)).toBeNull();
+    expect(pairingServerOrigin(`${reveal.pairingUri}&s=javascript%3Aalert(1)`)).toBeNull();
+  });
+
+  it("shows initial sync as pending and surfaces its failure after activation", async () => {
+    const failure = { ok: false, code: "vault_reset", message: "云端同步信箱已被清空或重建。" };
+    const events: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async path => {
+      events.push(path);
+      return Response.json(failure, { status: 400 });
+    }));
+    await expect(syncAfterActivation(action => events.push(action), feedback => events.push(feedback))).resolves.toEqual(failure);
+    expect(events).toEqual(["sync-now", "/api/sync/sync-now", { action: "sync-now", ok: false, message: failure.message }]);
   });
 
   it("renders the active overview with safe local status, quota and settings controls", () => {

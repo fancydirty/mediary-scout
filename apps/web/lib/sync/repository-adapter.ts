@@ -5,7 +5,7 @@ import {
   type SyncProjectionCommit, type SyncStateRow, type SyncStateWrite, type WorkflowRepository,
 } from "@media-track/workflow";
 import {
-  advanceHlcLocal, canonicalJsonStringify, isHlc, isSyncCollection, mergeSyncEnvelope,
+  advanceHlcLocal, appendWorkspaceAncestor, canonicalJsonStringify, isHlc, isSyncCollection, mergeSyncEnvelope,
   type DrivePayload, type EpisodePayload, type LeaseGrant, type LeasePayload, type LocalSyncRecord, type ProgressPayload,
   type SyncApplyBatch, type SyncCheckpoint, type SyncCollection, type SyncEnvelope, type SyncPushReceipt,
   type SyncStorageAdapter, type WorkspacePayload,
@@ -34,7 +34,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
   private readonly rootDir: string;
 
   constructor(private readonly repo: WorkflowRepository, private readonly accountId: string,
-    private readonly deviceId: string, options?: { rootDir?: string }) {
+    private readonly deviceId: string, private readonly options?: { rootDir?: string; configGeneration?: number; vaultId?: string }) {
     if (!repo.readSyncProjection || !repo.commitSyncProjection || !repo.listSyncStateRecords || !repo.markSyncStatePushed) {
       throw new Error("Repository does not support Mediary Sync");
     }
@@ -52,20 +52,31 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       for (const clock of [envelope.hlc, ...(envelope.mergeState ?? []).map(v => v.hlc)]) if (isHlc(clock) && (!hlc || clock > hlc)) hlc = clock;
     }
     const cursor = Number(config.cursor ?? 0);
-    this.checkpoint = { cursor, hlc };
+    const incarnation = typeof config.incarnation === "string" ? config.incarnation : null;
+    this.checkpoint = { cursor, hlc, incarnation };
     const writes: SyncStateWrite[] = [];
     const current = this.projection.collect();
     const nextClock = () => (hlc = advanceHlcLocal(hlc, Date.now(), this.deviceId));
+    const changedEpisodes = new Map<SyncStateWrite, string>();
     for (const [id, data] of current) {
       const prior = this.states.get(id);
       let projectionHash = payloadHash(data.payload);
-      if (projectionHash === prior?.projectionHash) continue;
-      const prev = prior && decode(prior);
+      const previous = prior && decode(prior);
+      const override = data.coll === "drive" && this.projection.driveMode(data.key) === "local_override";
+      const prev = previous && override ? scrubOwnDriveCredentials(previous, this.deviceId) : previous;
+      if (prior && prev && (projectionHash === prior.projectionHash ||
+          (override && !prev.deleted && driveMetadataHash(prev.payload) === driveMetadataHash(data.payload)))) {
+        if (prev !== previous || projectionHash !== prior.projectionHash) {
+          // An opt-out changes the local projection baseline, not peer credentials.
+          writes.push(this.state(data.coll, prev, projectionHash, prior, prior.remoteRev, prior.pushedHash));
+        }
+        continue;
+      }
       const clock = nextClock();
       let payload = data.payload;
       if (data.coll === "workspace") {
-        const previous = prev?.payload as WorkspacePayload | null | undefined;
-        if (previous) payload = { ...(payload as WorkspacePayload), baseHash: previous.contentHash };
+        const next = payload as WorkspacePayload;
+        payload = { ...appendWorkspaceAncestor(prev?.payload as WorkspacePayload | null | undefined, next.content, next.contentHash), path: data.key };
       } else if (data.coll === "progress") {
         const current = payload as ProgressPayload;
         const previous = prev?.payload as ProgressPayload | null | undefined;
@@ -78,11 +89,17 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
         payload = projectEpisodeChanges(payload as EpisodePayload, prev?.payload as EpisodePayload | null, clock);
       }
       const authored: SyncEnvelope = { logicalKey: data.key, hlc: clock, deviceId: this.deviceId, deleted: false, payload };
-      // Opting out must never send old credentials from merge evidence; opting
-      // back in authors a fresh live version even if the label has not changed.
-      const override = data.coll === "drive" && this.projection.driveMode(data.key) === "local_override";
-      const envelope = prev ? mergeSyncEnvelope(data.coll, override ? withoutDriveCredential(prev) : prev, authored) : authored;
-      writes.push(this.state(data.coll, envelope, projectionHash, prior, prior?.remoteRev ?? 0, prior?.pushedHash ?? null));
+      const envelope = prev ? mergeSyncEnvelope(data.coll, prev, authored) : authored;
+      const write = this.state(data.coll, envelope, projectionHash, prior, prior?.remoteRev ?? 0, prior?.pushedHash ?? null);
+      writes.push(write);
+      if (data.coll === "episode" && payloadHash(payload) !== projectionHash) {
+        this.projection.apply("episode", authored, data);
+        changedEpisodes.set(write, id);
+      }
+    }
+    if (changedEpisodes.size) {
+      const projected = this.projection.collect();
+      for (const [write, id] of changedEpisodes) write.projectionHash = payloadHash(projected.get(id)!.payload);
     }
     for (const [id, prior] of this.states) {
       if (!isSyncCollection(prior.coll) || prior.coll === "lease" || prior.coll === "device" || current.has(id) || prior.projectionHash == null) continue;
@@ -91,11 +108,18 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       writes.push(this.state(prior.coll, { logicalKey: prior.logicalKey, hlc: nextClock(), deviceId: this.deviceId, deleted: true, payload: null }, null,
         prior, prior.remoteRev, prior.pushedHash));
     }
-    if (writes.length) await this.commit(writes, { cursor, hlc });
+    if (writes.length || this.projection.changes().length) await this.commit(writes, { cursor, hlc, incarnation });
     return this.checkpoint;
   }
 
-  private config(): Record<string, unknown> { return JSON.parse(this.projection.settings.get(CONFIG_KEY) ?? "{}"); }
+  private config(): Record<string, unknown> {
+    const config = JSON.parse(this.projection.settings.get(CONFIG_KEY) ?? "{}") as Record<string, unknown>;
+    if (this.options?.configGeneration !== undefined && (!config.enabled ||
+        (config.configGeneration ?? 0) !== this.options.configGeneration || config.vaultId !== this.options.vaultId)) {
+      throw new SyncLocalRaceError();
+    }
+    return config;
+  }
 
   private state(coll: SyncCollection, envelope: SyncEnvelope, projectionHash: string | null,
     prior: SyncStateRow | undefined, remoteRev: number, pushedHash: string | null): SyncStateWrite {
@@ -105,7 +129,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
 
   async getLocalRecord(coll: SyncCollection, logicalKey: string): Promise<LocalSyncRecord | null> {
     const row = this.mergeCandidate(coll, logicalKey);
-    return row ? { coll, envelope: decode(row), remoteRev: row.remoteRev, localHash: row.localHash, pushedHash: row.pushedHash } : null;
+    return row ? localRecord(coll, row) : null;
   }
 
   private mergeCandidate(coll: SyncCollection, logicalKey: string): SyncStateRow | undefined {
@@ -120,13 +144,16 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
   async listDirtyRecords(): Promise<LocalSyncRecord[]> {
     const dirty: LocalSyncRecord[] = [];
     for (const row of this.states.values()) if (isSyncCollection(row.coll) && row.localHash !== row.pushedHash) {
-      dirty.push({ coll: row.coll, envelope: decode(row), remoteRev: row.remoteRev, localHash: row.localHash, pushedHash: row.pushedHash });
+      dirty.push(localRecord(row.coll, row));
     }
     return dirty;
   }
 
   async markPushed(receipt: SyncPushReceipt): Promise<void> {
-    await this.repo.markSyncStatePushed!({ accountId: this.accountId, ...receipt });
+    const expectedConfig = this.projection.settings.get(CONFIG_KEY);
+    if (!expectedConfig || !await this.repo.markSyncStatePushed!({ accountId: this.accountId, ...receipt, expectedConfig })) {
+      throw new SyncLocalRaceError();
+    }
     const row = this.states.get(entity(receipt.coll, receipt.logicalKey));
     if (row) Object.assign(row, { remoteRev: receipt.remoteRev, pushedHash: receipt.pushedHash });
   }
@@ -145,7 +172,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     }));
     const work = [...new Map([...pending, ...incoming]).entries()].sort(([, a], [, b]) => (rank[a.coll] ?? 5) - (rank[b.coll] ?? 5));
     const workspace: Parameters<typeof applyWorkspaceProjection>[1][number][] = [];
-    let leaseUpdate: { observedLease: { holderDeviceId: string | null; expiresAtMs: number | null }; leaseGrant?: null } | undefined;
+    let leaseUpdate: { observedLease: { holderDeviceId: string | null; expiresAtMs: number | null }; leaseGrant?: null; leaseValidUntilLocalMs?: null } | undefined;
     const config = this.config();
     const storedGrant = config.leaseGrant as LeaseGrant | null;
     for (const [id, { coll, envelope }] of work) {
@@ -157,7 +184,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
         const rev = incoming.get(id)?.remoteRev ?? 0;
         if (!storedGrant || rev >= storedGrant.rev) leaseUpdate = {
           observedLease: { holderDeviceId: lease?.holderDeviceId ?? null, expiresAtMs: lease?.expiresAt ?? null },
-          ...(storedGrant && lease?.holderDeviceId !== this.deviceId ? { leaseGrant: null } : {}),
+          ...(storedGrant && lease?.holderDeviceId !== this.deviceId ? { leaseGrant: null, leaseValidUntilLocalMs: null } : {}),
         };
       } else if (coll !== "setting") {
         const titleKey = coll === "season" && !envelope.deleted ? (envelope.payload as { titleKey?: string })?.titleKey : undefined;
@@ -174,18 +201,16 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     const writes: SyncStateWrite[] = [];
     for (const [id, record] of incoming) {
       const coll = record.coll;
-      let { envelope, pushedHash } = record;
+      let { envelope } = record;
       if (coll === "drive" && this.projection.driveMode(envelope.logicalKey) === "local_override") {
-        envelope = withoutDriveCredential(envelope);
-        // A local override never pushes a credential, including on the core's
-        // immediate CAS retry (which reuses the application passed to this callback).
+        envelope = scrubOwnDriveCredentials(envelope, this.deviceId);
+        // The core reuses this object for an immediate CAS retry. Keep the remote
+        // hash so scrubbing a previously published self credential remains dirty.
         record.envelope = envelope;
-        if (record.localHash === record.pushedHash) pushedHash = envelopeHash(envelope);
         record.localHash = envelopeHash(envelope);
-        record.pushedHash = pushedHash;
       }
       const data = projected.get(id);
-      writes.push(this.state(coll, envelope, data ? payloadHash(data.payload) : UNPROJECTED, this.states.get(id), record.remoteRev, pushedHash));
+      writes.push(this.state(coll, envelope, data ? payloadHash(data.payload) : UNPROJECTED, this.states.get(id), record.remoteRev, record.pushedHash));
     }
     // A parent tombstone, connector change, or the derived topic index can also
     // change materialized data for an entity that was not on this page. Update
@@ -227,7 +252,9 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
 
   private async commit(states: readonly SyncStateWrite[], checkpoint: SyncCheckpoint, configUpdate?: object) {
     const config = this.config();
-    this.projection.settings.set(CONFIG_KEY, JSON.stringify({ ...config, ...checkpoint, ...configUpdate }));
+    // `before.account_settings` includes the config row, so the repository also
+    // checks it in the same transaction as projections and the checkpoint.
+    this.projection.settings.set(CONFIG_KEY, JSON.stringify({ ...config, ...checkpoint, incarnation: checkpoint.incarnation ?? null, ...configUpdate }));
     const next = await this.repo.commitSyncProjection!({ accountId: this.accountId, expected: this.projection.before, changes: this.projection.changes(), states });
     if (!next) {
       throw new SyncLocalRaceError();
@@ -235,6 +262,15 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     for (const row of states) this.states.set(entity(row.coll as SyncCollection, row.logicalKey), row);
     this.checkpoint = checkpoint;
     this.projection = new Projection(this.accountId, next);
+  }
+
+  async isBlobReferenced(sha256: string): Promise<boolean> {
+    for (const row of this.projection.tables.local_subtitles.values()) if (row.sha256 === sha256) return true;
+    for (const row of this.states.values()) if (row.coll === "subtitle") {
+      const envelope = decode(row);
+      if (!envelope.deleted && (envelope.payload as { sha256?: string } | null)?.sha256 === sha256) return true;
+    }
+    return false;
   }
 
   async hasBlob(sha256: string): Promise<boolean> { return !!await this.readBlob(sha256); }
@@ -267,12 +303,35 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
 const wireHashBytes = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const deferredCollections = new Set<SyncCollection>(["title", "season", "episode", "copy", "source", "memory", "msg", "connector_secret", "setting"]);
 
-function withoutDriveCredential(envelope: SyncEnvelope): SyncEnvelope {
-  const clean = (payload: unknown) => {
-    if (!payload) return null;
-    const { credential: _private, ...rest } = payload as DrivePayload;
-    return { ...rest, credentialEpoch: 0 };
-  };
-  return { ...envelope, payload: clean(envelope.payload),
-    ...(envelope.mergeState ? { mergeState: envelope.mergeState.map(witness => ({ ...witness, payload: clean(witness.payload) })) } : {}) };
+function localRecord(coll: SyncCollection, row: SyncStateRow): LocalSyncRecord {
+  const envelope = decode(row);
+  const reclaimBlobSha256 = coll === "subtitle" && envelope.deleted ? /:([a-f0-9]{64})$/.exec(row.logicalKey)?.[1] : undefined;
+  return { coll, envelope, remoteRev: row.remoteRev, localHash: row.localHash, pushedHash: row.pushedHash,
+    ...(reclaimBlobSha256 ? { reclaimBlobSha256 } : {}) };
+}
+
+function stripDriveCredential(payload: unknown) {
+  if (!payload) return null;
+  const { credential: _private, ...rest } = payload as DrivePayload;
+  return { ...rest, credentialEpoch: 0 };
+}
+
+function driveMetadataHash(payload: unknown) {
+  if (!payload) return null;
+  // `createdAt` is retained locally when a peer record is materialized over an
+  // existing drive. An opt-out must not mistake that for an authored edit.
+  const { createdAt: _createdAt, credential: _credential, credentialEpoch: _epoch, ...metadata } = payload as DrivePayload;
+  return payloadHash(metadata);
+}
+
+function scrubOwnDriveCredentials(envelope: SyncEnvelope, ownDeviceId: string): SyncEnvelope {
+  const { logicalKey, mergeState, ...head } = envelope;
+  const versions = mergeState ?? [head];
+  if (!versions.some(v => v.deviceId === ownDeviceId && v.payload &&
+      ((v.payload as DrivePayload).credential !== undefined || (v.payload as DrivePayload).credentialEpoch !== 0))) return envelope;
+  // The merged head can be a local metadata edit whose credential belongs to a
+  // peer. Recompute it from the witnesses rather than treating it as self-authored.
+  return versions.map((v): SyncEnvelope<DrivePayload> => ({ logicalKey, ...v,
+    payload: v.deviceId === ownDeviceId ? stripDriveCredential(v.payload) : v.payload as DrivePayload | null,
+  })).reduce((a, b) => mergeSyncEnvelope("drive", a, b));
 }

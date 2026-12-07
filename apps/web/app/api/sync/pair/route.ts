@@ -11,6 +11,7 @@ const inputSchema = z.object({
   serverUrl: z.string().trim().max(2048).regex(/^https?:\/\/[^/?#@]+(?:[/?#]|$)/i).pipe(z.url()).optional(),
   deviceLabel: z.string().trim().max(128).optional(),
   role: z.enum(["primary", "follower"]).optional(),
+  driveModes: z.record(z.string().min(1).max(256), z.enum(["synced", "local_override"])).optional(),
 });
 
 export async function POST(request: NextRequest) {
@@ -32,16 +33,20 @@ export async function POST(request: NextRequest) {
     if (!input.success) {
       return NextResponse.json({ ok: false, code: "invalid_input", message: "请检查同步密钥或配对链接、服务地址和本机设置。" }, { status: 400, headers });
     }
-    const { keyOrUri, serverUrl, deviceLabel, role } = input.data;
+    const { keyOrUri, serverUrl, deviceLabel, role, driveModes } = input.data;
     const result = await pairMediarySync({
       keyOrUri,
       ...(serverUrl !== undefined ? { serverUrl } : {}),
       ...(deviceLabel !== undefined ? { deviceLabel } : {}),
       ...(role !== undefined ? { role } : {}),
+      ...(driveModes !== undefined ? { driveModes } : {}),
     });
     if (!result.ok) {
-      // A service/parser error could include the supplied secret. Never echo it.
-      return NextResponse.json({ ok: false, code: result.code, message: "无法接入同步库，请检查配对信息和同步服务地址。" }, { status: 400, headers });
+      // Only return fixed copy; never echo an error containing the supplied key.
+      const message = result.code === "vault_not_found" ? "未找到该密钥对应的云端同步库，请确认首台设备已开启同步并完成首次推送。"
+        : result.code === "invalid_endpoint" ? "自定义同步服务必须使用公网 HTTPS 地址，除非部署方已明确允许。"
+        : "无法接入同步库，请检查配对信息和同步服务地址。";
+      return NextResponse.json({ ok: false, code: result.code, message }, { status: 400, headers });
     }
     return NextResponse.json({ ok: true, status: result.status }, { headers });
   } catch {

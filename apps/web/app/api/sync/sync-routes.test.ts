@@ -63,8 +63,8 @@ function request(path: string, body?: unknown, origin: string | null = ORIGIN, f
 }
 
 const mutations = [
-  { path: "enable", handler: enable, service: "enableMediarySync", input: { serverUrl: "http://127.0.0.1:8787", deviceLabel: "客厅", role: "primary" }, output: withReveal },
-  { path: "pair", handler: pair, service: "pairMediarySync", input: { keyOrUri: pairing.pairingUri, role: "follower", deviceLabel: "移动端" }, output: ok },
+  { path: "enable", handler: enable, service: "enableMediarySync", input: { serverUrl: "http://127.0.0.1:8787", deviceLabel: "客厅", role: "primary", driveModes: { cs_test: "local_override" } }, output: withReveal },
+  { path: "pair", handler: pair, service: "pairMediarySync", input: { keyOrUri: pairing.pairingUri, role: "follower", deviceLabel: "移动端", driveModes: { "123:foo": "synced" } }, output: ok },
   { path: "reveal", handler: reveal, service: "revealMediarySyncPairing", input: undefined, output: withReveal },
   { path: "sync-now", handler: syncNow, service: "runMediarySyncNow", input: undefined, output: ok },
   { path: "role", handler: role, service: "updateMediarySyncRole", input: { role: "follower", deviceLabel: "NAS", serverUrl: SERVER_URL }, output: ok },
@@ -150,8 +150,8 @@ it("no-store also covers unexpected status failures", async () => {
 });
 
 it.each([
-  ["enable", enable, "enableMediarySync", ["{", "null", [], { role: "admin" }, { serverUrl: "file:///etc" }, { serverUrl: "https://user:secret@foo.test" }, { deviceLabel: 123 }]],
-  ["pair", pair, "pairMediarySync", [undefined, {}, { keyOrUri: " " }, { keyOrUri: "X".repeat(513) }, { keyOrUri: 123 }, { keyOrUri: "key", role: "admin" }, { keyOrUri: "key", serverUrl: false }]],
+  ["enable", enable, "enableMediarySync", ["{", "null", [], { role: "admin" }, { serverUrl: "file:///etc" }, { serverUrl: "https://user:secret@foo.test" }, { deviceLabel: 123 }, { driveModes: { cs_test: "global" } }]],
+  ["pair", pair, "pairMediarySync", [undefined, {}, { keyOrUri: " " }, { keyOrUri: "X".repeat(513) }, { keyOrUri: 123 }, { keyOrUri: "key", role: "admin" }, { keyOrUri: "key", serverUrl: false }, { keyOrUri: "key", driveModes: ["local_override"] }]],
   ["role", role, "updateMediarySyncRole", [{ role: "admin" }, { serverUrl: "not-a-url" }, { deviceLabel: false }, "null"]],
   ["drive-mode", driveMode, "setMediarySyncDriveMode", [{ credentialMode: "synced" }, { storageId: "  ", credentialMode: "synced" }, { storageId: "s", credentialMode: "global" }]],
   ["unlink", unlink, "unlinkMediarySync", ["{", { wipeRemoteVault: "false" }, { wipeRemoteVault: null }]],
@@ -179,6 +179,13 @@ it("pair accepts a 512-character input but never echoes key material on validati
   expect(mocks.services.pairMediarySync).toHaveBeenCalledExactlyOnceWith(input);
   expect(body).toMatchObject({ ok: false, code: "invalid_key" });
   expect(JSON.stringify(body)).not.toContain(input.keyOrUri);
+});
+
+it("gives actionable missing-vault feedback without echoing the supplied key", async () => {
+  mocks.services.pairMediarySync.mockResolvedValueOnce({ ok: false, code: "vault_not_found", message: pairing.formattedKey });
+  const result = await check(await pair(request("pair", { keyOrUri: pairing.formattedKey })), 400);
+  expect(result).toMatchObject({ ok: false, code: "vault_not_found", message: expect.stringContaining("首台设备") });
+  expect(JSON.stringify(result)).not.toContain(pairing.formattedKey);
 });
 
 it.each([

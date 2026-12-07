@@ -9,6 +9,8 @@ export interface SyncDrivePolicyItem {
   label: string;
   status: "active" | "frozen";
   credentialMode: SyncDriveCredentialMode;
+  /** Distinguishes a saved choice from the service's legacy default. */
+  credentialModeExplicit?: boolean;
   credentialEpoch: number;
   /** True for brands sensitive to concurrent multi-IP active sessions (e.g. pan123). */
   singleSessionSensitive: boolean;
@@ -25,6 +27,7 @@ export interface SyncLastCycleSummary {
   ok: boolean;
   pulled: number;
   pushed: number;
+  skippedOversized?: number;
   remainingConflicts: number;
   at: string;
   message?: string;

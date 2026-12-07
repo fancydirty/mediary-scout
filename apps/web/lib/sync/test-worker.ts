@@ -5,7 +5,7 @@ import { handleSync } from "../../../../workers/mediary-sync/src/handler.js";
 import type { BlobBucket } from "../../../../workers/mediary-sync/src/store.js";
 
 /** In-process production Worker with D1 (SQLite) and R2 test bindings. */
-export function workerFixture(): { transport: typeof fetch; blobs: Map<string, ArrayBuffer>; close: () => void } {
+export function workerFixture(clock?: () => number): { transport: typeof fetch; blobs: Map<string, ArrayBuffer>; close: () => void } {
   const sql = new Database(":memory:");
   sql.exec(readFileSync(new URL("../../../../workers/mediary-sync/schema.sql", import.meta.url), "utf8"));
   class Statement implements D1PreparedStatement {
@@ -39,5 +39,5 @@ export function workerFixture(): { transport: typeof fetch; blobs: Map<string, A
       return keys.length > page.length ? { objects, truncated: true, cursor: page.at(-1)! } : { objects, truncated: false };
     },
   };
-  return { transport: (url, init) => handleSync(new Request(url, init), createD1Store(db), bucket), blobs, close: () => { sql.close(); } };
+  return { transport: (url, init) => handleSync(new Request(url, init), createD1Store(db), bucket, clock?.()), blobs, close: () => { sql.close(); } };
 }

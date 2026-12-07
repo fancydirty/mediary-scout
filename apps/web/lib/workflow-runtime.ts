@@ -154,7 +154,7 @@ import { isDemoMode } from "./demo-mode";
 import { isUpdateHoldActive, whileInFlight } from "./update-hold";
 import { canCurrentDeviceRunScheduledPatrol, isMediarySyncFollower, PATROL_LEASE_TTL_MS, runMediarySyncNow,
   tryRefreshDriveCredentialFromSyncBeforeFreeze, withMediarySyncAccountLock } from "./sync";
-import { credentialEpoch, objectValue } from "./sync/drive-policy";
+import { credentialEpoch, driveStorageIdForBinding, objectValue } from "./sync/drive-policy";
 import { DEFAULT_AUTO_UPDATE_TIME, isAutoUpdateTime, shouldAutoUpdate } from "./auto-update-schedule";
 
 /** Checked by the workflow package right before each claim or patrol reservation, not
@@ -2983,12 +2983,15 @@ export async function runScheduledType3(options?: { force?: boolean }): Promise<
 }
 
 async function runScheduledType3Now(options?: { force?: boolean }): Promise<ScheduledType3Result> {
+  const gate = await canCurrentDeviceRunScheduledPatrol();
+  if (!gate.allowed) return { skipped: "not_primary", outcomes: [] };
+  let syncEnabled = gate.leaseDeadlineMs !== undefined;
+  let currentLeaseDeadlineMs = gate.leaseDeadlineMs ?? 0;
   const repository = getWorkflowRepository();
   let claimedNow: string[] = [];
   let priorClaims: string[] = [];
   let claimDate = "";
   if (!options?.force) {
-    if (!(await canCurrentDeviceRunScheduledPatrol()).allowed) return { skipped: "not_primary", outcomes: [] };
     const times = await getDailySweepTimes(repository);
     const { date, hhmm } = beijingDateTime();
     priorClaims = await readSweepClaims(repository, date);
@@ -3034,15 +3037,26 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
   let heldBack = false;
   let lostLease = false;
   let renewing = false;
-  // A full library can take longer than one lease TTL. Stop new drive work if
-  // an online renewal denies ownership (the lease cannot fence an in-flight RPC).
-  const heartbeat = options?.force ? undefined : setInterval(() => {
+  // Force bypasses schedule slots, not ownership. The synchronous deadline
+  // gates new work even while a heartbeat is blocked or the cloud is offline.
+  const leaseExpired = () => syncEnabled && Date.now() >= currentLeaseDeadlineMs;
+  const heartbeat = setInterval(() => {
     if (renewing || lostLease) return;
     renewing = true;
-    void canCurrentDeviceRunScheduledPatrol().then(result => { lostLease = !result.allowed; }, () => { lostLease = true; })
-      .finally(() => { renewing = false; });
+    void canCurrentDeviceRunScheduledPatrol().then(result => {
+      if (!result.allowed || leaseExpired() || (syncEnabled && result.leaseDeadlineMs === undefined)) lostLease = true;
+      else if (result.leaseDeadlineMs !== undefined) {
+        syncEnabled = true;
+        currentLeaseDeadlineMs = result.leaseDeadlineMs;
+      }
+    }, () => { lostLease = true; }).finally(() => { renewing = false; });
   }, PATROL_LEASE_TTL_MS / 4);
-  const mayContinuePatrol = () => !lostLease && mayStartRun();
+  const mayContinuePatrol = () => !lostLease && !leaseExpired() && mayStartRun();
+  const mayStartPatrolWork = () => {
+    if (mayContinuePatrol()) return true;
+    heldBack = true;
+    return false;
+  };
   try {
     await hydratePan115CookieFromDb();
     const sync = tmdbSeasonMetadataSync();
@@ -3075,6 +3089,12 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
       JSON.stringify([acct, drive ?? "", titleKey]);
     const patrolRepository: WorkflowRepository = new Proxy(repository, {
       get(target, prop) {
+        if (prop === "reserveWorkflowRun") {
+          // Replacement requests and janitor recovery also reserve runs, and
+          // may have awaited more reads since their last scheduling check.
+          return async (arg: Parameters<WorkflowRepository["reserveWorkflowRun"]>[0]) =>
+            mayStartPatrolWork() ? target.reserveWorkflowRun(arg) : { status: "not_tracked" as const };
+        }
         if (prop === "listAllTrackedSeasonStates") {
           return async () => {
             const rows = await target.listAllTrackedSeasonStates();
@@ -3197,6 +3217,7 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
       }
       return patrolQueuesByScope.get(`${acct}::${storageId ?? ""}`)?.shift();
     };
+    const resolvePatrolContext = buildAccountContextResolver(dequeuePatrolTarget);
     result = await runScheduledType3Monitoring({
       repository: patrolRepository,
       // Real dependencies are resolved per account only after the patrol gate;
@@ -3208,15 +3229,11 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
       staleActiveRunTimeoutMs: 30 * 60 * 1000,
       maxConcurrentRuns: await getPatrolConcurrency(repository),
       resolveDriveId: defaultDriveIdOf,
-      resolveAccountContext: buildAccountContextResolver(dequeuePatrolTarget),
+      resolveAccountContext: async (accountId, driveId) => mayStartPatrolWork() ? resolvePatrolContext(accountId, driveId) : {},
       onAuthErrorFreeze: async (id, reason) => { await freezeConnectedStorage(id, reason); },
       isPatrolPaused,
       ...(!isFakeWorkflowAdapter() ? { checkAcquisition: checkPatrolAcquisition } : {}),
-      mayStartRun: () => {
-        const allowed = mayContinuePatrol();
-        if (!allowed) heldBack = true;
-        return allowed;
-      },
+      mayStartRun: mayStartPatrolWork,
       ...(sync ? { syncSeasonMetadata: sync } : {}),
     });
     // Release this call's slots (as on a failure) and do not stamp a completed sweep,
@@ -3229,15 +3246,15 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
         );
       }
       await pushNotificationsSince(repository, startedAt, { sweep: true });
-      return { skipped: lostLease ? "not_primary" as const : "update_in_progress" as const, outcomes: result };
+      return { skipped: lostLease || leaseExpired() ? "not_primary" as const : "update_in_progress" as const, outcomes: result };
     };
-    if (heldBack || lostLease) return await stopForUpdate();
+    if (heldBack || lostLease || leaseExpired()) return await stopForUpdate();
     try {
       const janitor = await sweepOrphanStagingDirs({
-        repository,
-        drives: await stagingJanitorDrives(),
+        repository: patrolRepository,
+        drives: await stagingJanitorDrives(mayStartPatrolWork),
         now: new Date().toISOString(),
-        mayStartRun: mayContinuePatrol,
+        mayStartRun: mayStartPatrolWork,
       });
       if (janitor.held) heldBack = true;
     } catch (error) {
@@ -3268,7 +3285,7 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
     }
     throw error;
   } finally {
-    if (heartbeat) clearInterval(heartbeat);
+    clearInterval(heartbeat);
     void runMediarySyncNow(DEFAULT_ACCOUNT_ID);
   }
 }
@@ -3306,7 +3323,7 @@ function tmdbSeasonMetadataSync(): SeasonMetadataSync | undefined {
 /** One fresh executor per connected drive. Frozen drives are handed over with an
  *  empty executor — the janitor skips them before any call. A drive whose
  *  executor cannot be built is omitted; the rest of the patrol still runs. */
-async function stagingJanitorDrives(): Promise<StagingJanitorDrive[]> {
+async function stagingJanitorDrives(mayStart: () => boolean): Promise<StagingJanitorDrive[]> {
   const repository = getWorkflowRepository();
   const drives: StagingJanitorDrive[] = [];
   for (const account of await repository.listAccounts()) {
@@ -3323,7 +3340,9 @@ async function stagingJanitorDrives(): Promise<StagingJanitorDrive[]> {
         });
         continue;
       }
+      if (!mayStart()) return [];
       try {
+        const executor = await getWorkerStorageExecutor(account.id, storage.id);
         drives.push({
           accountId: account.id,
           storageId: storage.id,
@@ -3331,7 +3350,12 @@ async function stagingJanitorDrives(): Promise<StagingJanitorDrive[]> {
           provider: storage.provider,
           tvCid: storage.tvCid,
           animeCid: storage.animeCid,
-          executor: await getWorkerStorageExecutor(account.id, storage.id),
+          executor: {
+            listChildDirectories: executor.listChildDirectories.bind(executor),
+            listTree: executor.listTree.bind(executor),
+            ...(executor.listSubdirectories ? { listSubdirectories: executor.listSubdirectories.bind(executor) } : {}),
+            removeDirectory: async id => mayStart() ? executor.removeDirectory(id) : { removed: false },
+          },
         });
       } catch (error) {
         console.error(
@@ -3541,6 +3565,7 @@ interface AccountStorageCredentials {
   cookie: string;
   /** Token blob for token-auth brands (光鸭/天翼). null for cookie-auth brands. */
   credential: TokenCredential | null;
+  epoch: number;
   rootCid: string | null;
   moviesCid: string | null;
   tvCid: string | null;
@@ -3659,6 +3684,7 @@ async function provisionDriveCategoryDirs(
   provider: string,
   cookie: string,
   credential: TokenCredential | null,
+  onCredentialRefresh?: (blob: unknown) => Promise<void>,
 ): Promise<{ rootCid: string; moviesCid: string; tvCid: string; animeCid: string }> {
   // Per-brand provisioning root is DATA in the registry ("0"/"0"/""/"-11"), not
   // logic — one lookup drives every arm below (was hardcoded per branch).
@@ -3672,7 +3698,7 @@ async function provisionDriveCategoryDirs(
   // and the provision silently failed, leaving the drive with no CIDs.
   let executor: StorageExecutor;
   if (brand.authKind === "token") {
-    executor = createExecutorForBrand({ provider, credential: credential ?? {}, scopeCids: [] });
+    executor = createExecutorForBrand({ provider, credential: credential ?? {}, scopeCids: [], ...(onCredentialRefresh ? { onCredentialRefresh } : {}) });
   } else if (provider === "pan115") {
     executor = createBootstrapPan115CookieStorageExecutor({ cookie });
   } else {
@@ -3709,6 +3735,7 @@ function makeTokenPersister(
   accountId: string,
   storageId: string,
   provider: string,
+  guard?: { expectedEpoch: number },
 ): (creds: unknown) => Promise<void> {
   return async (creds) => withMediarySyncAccountLock(accountId, async () => {
     try {
@@ -3728,12 +3755,8 @@ function makeTokenPersister(
         console.warn(`[media-track] ${provider} token refresh: incomplete blob for ${storageId}, skip persist`);
         return;
       }
-      const previous = objectValue(drive.payload);
-      const payload = {
-        ...(provider === "tianyi" && typeof previous.sson === "string" ? { sson: previous.sson } : {}),
-        ...blob,
-        meta: { ...objectValue(previous.meta), credentialEpoch: credentialEpoch(previous, 0) + 1 },
-      };
+      if (guard && credentialEpoch(drive.payload) !== guard.expectedEpoch) return;
+      const payload = refreshedTokenPayload(provider, blob, objectValue(drive.payload));
       await repository.upsertConnectedStorage({
         id: drive.id,
         accountId,
@@ -3747,10 +3770,19 @@ function makeTokenPersister(
         animeCid: drive.animeCid,
         createdAt: drive.createdAt,
       });
+      if (guard) guard.expectedEpoch = payload.meta.credentialEpoch;
     } catch (error) {
       console.error(`[media-track] token refresh persist failed for ${storageId}: ${String(error)}`);
     }
   });
+}
+
+function refreshedTokenPayload(provider: string, blob: TokenCredential, previous: Record<string, unknown>) {
+  return {
+    ...(provider === "tianyi" && typeof previous.sson === "string" ? { sson: previous.sson } : {}),
+    ...blob,
+    meta: { ...objectValue(previous.meta), credentialEpoch: credentialEpoch(previous, 0) + 1 },
+  };
 }
 
 function hasUsableStorageCredential(storage: { provider: string; payload: unknown }): boolean {
@@ -3805,7 +3837,8 @@ async function getAccountStorageCredentials(
     if (!drive) {
       return null;
     }
-    const { cookie, credential } = extractStorageCredential(drive.provider, drive.payload);
+    let { cookie, credential } = extractStorageCredential(drive.provider, drive.payload);
+    let epoch = credentialEpoch(drive.payload);
     // No usable credential (no cookie for 115/夸克, no token blob for 光鸭/天翼)
     // → treat as not-connected, exactly like the old empty-cookie guard.
     if (!cookie && !credential) {
@@ -3819,21 +3852,34 @@ async function getAccountStorageCredentials(
     // null and the scoped executor still fails loud (surfaced, not silent).
     const liveMode = process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115";
     if (liveMode && drive.status === "active" && !(rootCid && moviesCid && tvCid && animeCid)) {
+      let latestBlob: TokenCredential | null = null;
+      let provisioned: Awaited<ReturnType<typeof provisionDriveCategoryDirs>> | undefined;
       try {
-        const p = await provisionDriveCategoryDirs(drive.provider, cookie, credential);
-        ({ rootCid, moviesCid, tvCid, animeCid } = p);
-        await withMediarySyncAccountLock(accountId, async () => {
-          const repository = getWorkflowRepository();
-          const current = await repository.findConnectedStorageByUid(drive.provider, drive.providerUid);
-          if (current?.id === drive.id && current.accountId === accountId) {
-            // Provisioning ran outside the lock and can race a credential pull.
-            await repository.upsertConnectedStorage({ ...current, rootCid, moviesCid, tvCid, animeCid });
-          }
+        provisioned = await provisionDriveCategoryDirs(drive.provider, cookie, credential, async refreshed => {
+          const blob = objectValue(refreshed);
+          if (extractStorageCredential(drive.provider, blob).credential) latestBlob = blob;
         });
-        console.log(`[media-track] auto-provisioned ${drive.provider} dirs for ${drive.id} (root=${rootCid})`);
+        console.log(`[media-track] auto-provisioned ${drive.provider} dirs for ${drive.id} (root=${provisioned.rootCid})`);
       } catch (error) {
         console.error(`[media-track] auto-provision failed for ${drive.id}: ${String(error)}`);
       }
+      // A refresh token can be consumed before a later directory fails. Persist
+      // the refresh independently of the CIDs, without overwriting a newer pull.
+      const latest = await withMediarySyncAccountLock(accountId, async () => {
+        const repository = getWorkflowRepository();
+        const current = await repository.findConnectedStorageByUid(drive.provider, drive.providerUid);
+        if (current?.id !== drive.id || current.accountId !== accountId) return null;
+        const previous = objectValue(current.payload);
+        const rotated = latestBlob !== null && credentialEpoch(previous) === epoch;
+        const payload = rotated ? refreshedTokenPayload(drive.provider, latestBlob!, previous) : current.payload;
+        const next = { ...current, ...provisioned, payload };
+        if (rotated || provisioned) await repository.upsertConnectedStorage(next);
+        return next;
+      });
+      if (!latest) return null;
+      ({ rootCid, moviesCid, tvCid, animeCid } = latest);
+      ({ cookie, credential } = extractStorageCredential(drive.provider, latest.payload));
+      epoch = credentialEpoch(latest.payload);
     }
     return {
       id: drive.id,
@@ -3841,6 +3887,7 @@ async function getAccountStorageCredentials(
       status: drive.status,
       cookie,
       credential,
+      epoch,
       rootCid,
       moviesCid,
       tvCid,
@@ -3933,23 +3980,29 @@ export function buildReplacementDiscoveryGuard(repo: WorkflowRepository): Replac
 
 /** Marks a drive frozen — its cookie died. Called when a worker/probe hits a
  *  Pan115AuthError. Resolves the run/drive's owning connected_storage id. */
-async function freezeConnectedStorage(storageId: string, reason: string): Promise<boolean> {
+async function freezeConnectedStorage(storageId: string, reason: string, failedEpoch?: number, accountId?: string): Promise<boolean> {
   try {
-    if (await tryRefreshDriveCredentialFromSyncBeforeFreeze(storageId)) {
-      console.info(`[media-track] recovered credentials for ${storageId} via Mediary Sync; skipped freeze`);
-      return false;
+    const repository = getWorkflowRepository();
+    const accounts = accountId ? [accountId] : [...new Set([DEFAULT_ACCOUNT_ID, ...(await repository.listAccounts()).map(a => a.id)])];
+    for (const owner of accounts) {
+      const drive = (await repository.listConnectedStorages(owner)).find(row => row.id === storageId);
+      if (!drive) continue;
+      const epoch = failedEpoch ?? credentialEpoch(drive.payload);
+      // Background callers let the next run test a newly pulled credential.
+      // The explicit connection test already pulled and probed its candidate.
+      if (failedEpoch === undefined) await tryRefreshDriveCredentialFromSyncBeforeFreeze(storageId, epoch);
+      return await withMediarySyncAccountLock(owner, async () => {
+        const latest = (await repository.listConnectedStorages(owner)).find(row => row.id === storageId);
+        if (!latest || credentialEpoch(latest.payload) > epoch) return false;
+        await repository.setConnectedStorageStatus(storageId, "frozen", reason, new Date().toISOString());
+        console.warn(`[media-track] froze connected_storage ${storageId}: ${reason}`);
+        return true;
+      });
     }
-    await getWorkflowRepository().setConnectedStorageStatus(
-      storageId,
-      "frozen",
-      reason,
-      new Date().toISOString(),
-    );
-    console.warn(`[media-track] froze connected_storage ${storageId}: ${reason}`);
   } catch (error) {
     console.error(`[media-track] failed to freeze ${storageId}: ${String(error)}`);
   }
-  return true;
+  return false;
 }
 
 /**
@@ -3967,27 +4020,44 @@ export async function testConnection(
     return { ok: false, status: "frozen", message: "找不到该网盘的凭证。" };
   }
   const brand = getStorageBrand(creds.provider);
-  try {
-    await probeStorageConnection(
-      creds.provider,
-      creds.cookie,
-      creds.rootCid,
-      creds.credential,
-      makeTokenPersister(accountId, creds.id, creds.provider),
-    );
-    await getWorkflowRepository().setConnectedStorageStatus(creds.id, "active", null, null);
-    await resolveCachedDriveSpace(accountId, creds.id, "active", { forceRefresh: true });
-    return { ok: true, status: "active", message: "连接正常。" };
-  } catch (error) {
-    // The brand's own dead-cookie signal → freeze; anything else (network/
-    // transient) is NOT a reason to freeze.
-    if (brand.isAuthError(error)) {
-      const frozen = await freezeConnectedStorage(creds.id, error instanceof Error ? error.message : String(error));
-      if (!frozen) return { ok: true, status: "active", message: "已通过 Mediary Sync 更新网盘凭证。" };
-      return { ok: false, status: "frozen", message: `网盘登录已失效，请重新绑定同一个${brand.label}。` };
+  let failedEpoch = creds.epoch;
+  const probe = async (candidate: AccountStorageCredentials, synced = false) => {
+    const attempted = { expectedEpoch: candidate.epoch };
+    try {
+      await probeStorageConnection(candidate.provider, candidate.cookie, candidate.rootCid, candidate.credential,
+        makeTokenPersister(accountId, candidate.id, candidate.provider, attempted));
+    } finally {
+      // A probe can rotate and test a fresh token itself. Compare the final
+      // attempted epoch, not the initial one, when deciding whether to freeze.
+      failedEpoch = attempted.expectedEpoch;
     }
-    return { ok: false, status: creds.status, message: `连接检测失败：${String(error)}` };
+    await getWorkflowRepository().setConnectedStorageStatus(candidate.id, "active", null, null);
+    await resolveCachedDriveSpace(accountId, candidate.id, "active", { forceRefresh: true });
+    return { ok: true, status: "active" as const, message: synced ? "已通过 Mediary Sync 更新网盘凭证并验证连接正常。" : "连接正常。" };
+  };
+  let authError: unknown;
+  try { return await probe(creds); }
+  catch (error) {
+    if (!brand.isAuthError(error)) return { ok: false, status: creds.status, message: `连接检测失败：${String(error)}` };
+    authError = error;
   }
+  // A pulled credential is a candidate, not proof it can authenticate.
+  if (await tryRefreshDriveCredentialFromSyncBeforeFreeze(creds.id, failedEpoch)) {
+    const retryCreds = await getAccountStorageCredentials(accountId, connectedStorageId, { strictId: true });
+    if (retryCreds) {
+      try { return await probe(retryCreds, true); }
+      catch (error) {
+        if (!brand.isAuthError(error)) return { ok: false, status: retryCreds.status, message: `连接检测失败：${String(error)}` };
+        authError = error;
+      }
+    }
+  }
+  const frozen = await freezeConnectedStorage(creds.id, authError instanceof Error ? authError.message : String(authError), failedEpoch, accountId);
+  if (!frozen) {
+    const latest = (await getWorkflowRepository().listConnectedStorages(accountId)).find(row => row.id === creds.id);
+    return { ok: false, status: latest?.status ?? "frozen", message: "未能确认网盘连接，请重试。" };
+  }
+  return { ok: false, status: "frozen", message: `网盘登录已失效，请重新绑定同一个${brand.label}。` };
 }
 
 /** A cheap brand-specific read used to probe whether a drive's cookie is alive.
@@ -4891,19 +4961,23 @@ async function bindTokenConnectedStorage(input: {
     tvCid: null,
     animeCid: null,
   };
+  let latestBlob: Record<string, unknown> = payload;
   try {
-    cids = await provisionDriveCategoryDirs(provider, "", credentialBlob);
+    cids = await provisionDriveCategoryDirs(provider, "", credentialBlob, async refreshed => {
+      const blob = objectValue(refreshed);
+      if (extractStorageCredential(provider, blob).credential) latestBlob = refreshedTokenPayload(provider, blob, latestBlob);
+    });
   } catch (error) {
     console.error(`[media-track] ${provider} directory provision failed (will store without CIDs): ${String(error)}`);
   }
   const idSuffix = providerUid.replace(/[^A-Za-z0-9]/g, "").slice(0, 48);
   await repository.upsertConnectedStorage({
-    id: `cs_${provider}_${idSuffix}`,
+    id: await driveStorageIdForBinding(repository, accountId, provider, providerUid, `cs_${provider}_${idSuffix}`),
     accountId,
     provider,
     providerUid,
     label: null,
-    payload,
+    payload: latestBlob,
     rootCid: cids.rootCid,
     moviesCid: cids.moviesCid,
     tvCid: cids.tvCid,
@@ -4997,7 +5071,7 @@ async function bindPan115ConnectedStorage(input: {
     }
   }
   await repository.upsertConnectedStorage({
-    id: `cs_${providerUid}`,
+    id: await driveStorageIdForBinding(repository, input.accountId, "pan115", providerUid, `cs_${providerUid}`),
     accountId: input.accountId,
     provider: "pan115",
     providerUid,
@@ -5149,7 +5223,7 @@ async function connectCloudFamilyCookie(
   }
   const idSuffix = providerUid.replace(/[^A-Za-z0-9]/g, "").slice(0, 48);
   await repository.upsertConnectedStorage({
-    id: `cs_${provider}_${idSuffix}`,
+    id: await driveStorageIdForBinding(repository, accountId, provider, providerUid, `cs_${provider}_${idSuffix}`),
     accountId,
     provider,
     providerUid,

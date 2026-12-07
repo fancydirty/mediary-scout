@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  DEFAULT_ACCOUNT_ID, SYNC_LOCAL_CONFIG_KEY, SYNC_PREFERENCE_KEYS, SYNC_PROJECTION_TABLES, UNSCOPED_STORAGE, syncProjectionTables, isStagingJanitorId,
+  DEFAULT_ACCOUNT_ID, SYNC_LOCAL_CONFIG_KEY, SYNC_DRIVE_ALIASES_KEY, SYNC_PREFERENCE_KEYS, SYNC_PROJECTION_TABLES, UNSCOPED_STORAGE, syncProjectionTables, isStagingJanitorId,
   sanitizeSubtitleFileName, type MediaTitle, type SyncProjection, type SyncProjectionCommit, type SyncProjectionRow, type SyncProjectionTable,
 } from "@media-track/workflow";
 import {
@@ -10,7 +10,7 @@ import {
   toMediaNamespace, userMemoryLogicalKey, workspaceLogicalKey,
   type DrivePayload, type EpisodePayload, type EpisodeStatePayload, type SyncCollection, type SyncEnvelope,
 } from "@media-track/workflow/sync";
-import { DRIVE_MODES_KEY, UNSCOPED_DRIVE_KEY, credentialMode, exportDrive, objectValue, portableDriveKey, receiveDriveCredential, toDbProvider, type DriveModes } from "./drive-policy";
+import { DRIVE_MODES_KEY, UNSCOPED_DRIVE_KEY, credentialMode, exportDrive, isPortableDriveKey, objectValue, portableDriveKey, receiveDriveCredential, toDbProvider, type DriveModes } from "./drive-policy";
 import { readWorkspaceProjection, workspacePayload } from "./workspace";
 
 export const CONFIG_KEY = SYNC_LOCAL_CONFIG_KEY;
@@ -80,6 +80,7 @@ export class Projection {
   readonly settings: Map<string, string>;
   private readonly drives = new Map<string, SyncProjectionRow>();
   private readonly driveKeys = new Map<string, string>();
+  private readonly driveAliases = new Map<string, string>();
   private readonly titles = new Map<string, SyncProjectionRow>();
   private readonly titleKeys = new Map<string, string>();
   private readonly seasons = new Map<string, SyncProjectionRow>();
@@ -92,6 +93,12 @@ export class Projection {
     this.tables = Object.fromEntries(syncProjectionTables.map(t => [t, new Map(before[t].map(r => [pk(t, r), r]))])) as Projection["tables"];
     this.settings = new Map(before.account_settings.map(r => [text(r.key), text(r.value)]));
     this.modes = objectValue(this.settings.get(DRIVE_MODES_KEY)) as DriveModes;
+    for (const [key, id] of Object.entries(objectValue(this.settings.get(SYNC_DRIVE_ALIASES_KEY)))) {
+      if (typeof id === "string" && id) {
+        this.driveAliases.set(key, id);
+        this.driveKeys.set(id, key);
+      }
+    }
     for (const r of before.connected_storages) this.indexDrive(r);
     for (const r of before.media_titles) this.indexTitle(r);
     for (const r of before.tracked_seasons) this.indexSeason(r);
@@ -109,7 +116,13 @@ export class Projection {
     const key = portableDriveKey(text(row.provider), text(row.provider_uid));
     if (!key) return;
     this.drives.set(key, row);
-    this.driveKeys.set(text(row.id), key);
+    this.rememberDrive(key, text(row.id));
+  }
+  private rememberDrive(key: string, id: string) {
+    this.driveKeys.set(id, key);
+    if (this.driveAliases.get(key) === id) return;
+    this.driveAliases.set(key, id);
+    this.settings.set(SYNC_DRIVE_ALIASES_KEY, JSON.stringify(Object.fromEntries(this.driveAliases)));
   }
   private indexTitle(row: SyncProjectionRow) {
     const title = json(row.payload) as MediaTitle;
@@ -127,9 +140,9 @@ export class Projection {
       this.seasonRefs.set(episodeBucket(row.id, row.connected_storage_id), ref);
     }
   }
-  driveMode(key: string) { return credentialMode(this.modes, text(this.drives.get(key)?.id), key); }
+  driveMode(key: string) { return credentialMode(this.modes, this.driveAliases.get(key) ?? "", key); }
   private portableStorage(id: string) { return id === UNSCOPED_STORAGE ? UNSCOPED_DRIVE_KEY : this.driveKeys.get(id); }
-  private localStorage(key: string) { return key === UNSCOPED_DRIVE_KEY ? UNSCOPED_STORAGE : this.drives.get(key)?.id as string | undefined; }
+  private localStorage(key: string) { return key === UNSCOPED_DRIVE_KEY ? UNSCOPED_STORAGE : this.driveAliases.get(key); }
   private put(table: SyncProjectionTable, row: SyncProjectionRow) { this.tables[table].set(pk(table, row), row); }
   private remove(table: SyncProjectionTable, row: SyncProjectionRow | undefined) { if (row) this.tables[table].delete(pk(table, row)); }
   private seasonBucket(row: SyncProjectionRow) { return episodeBucket(row.id, row.connected_storage_id); }
@@ -152,7 +165,7 @@ export class Projection {
       const episodes = Object.fromEntries([...(this.episodeRows.get(bucket) ?? [])].map(([code, ep]) => {
         const record = objectValue(ep.payload);
         return [code, { ...omit(record, "trackedSeasonId", "obtained", "episodeCode"), status: record.obtained ? "obtained" : "missing",
-          verifiedFileIds: decodeIds(record.verifiedFileIds ?? []) }];
+          verifiedFileIds: decodeIds(record.verifiedFileIds ?? []).sort() }];
       }));
       const [ns, tmdbId] = ref.titleKey.split(":");
       add("episode", episodeLogicalKey(ns as "movie" | "tv", tmdbId!, ref.seasonNumber, ref.driveKey), { episodes });
@@ -264,7 +277,8 @@ export class Projection {
         const override = this.driveMode(key) === "local_override";
         if (!raw) {
           if (!override && prior) { this.remove("connected_storages", prior); this.drives.delete(key); }
-          // Keep the storage ID mapping for season/copy removals on this page.
+          // A fresh replica may only ever see the tombstone, not the original drive.
+          if (!this.driveAliases.has(key) && isPortableDriveKey(key)) this.rememberDrive(key, newStorageId());
           break;
         }
         const p = raw as DrivePayload;
@@ -272,7 +286,7 @@ export class Projection {
         if (!provider || driveLogicalKey(p.provider, p.providerUid) !== key) throw new Error("Invalid synced drive identity");
         const update = override ? null : receiveDriveCredential(provider, p, prior);
         const row = {
-          ...prior, id: prior?.id ?? `cs_${randomUUID().replace(/-/g, "").slice(0, 16)}`, account_id: this.accountId,
+          ...prior, id: this.driveAliases.get(key) ?? newStorageId(), account_id: this.accountId,
           provider, provider_uid: p.providerUid, label: p.label, created_at: prior?.created_at ?? p.createdAt,
           root_cid: p.rootCid, movies_cid: p.moviesCid, tv_cid: p.tvCid, anime_cid: p.animeCid,
           payload: update ? JSON.stringify(update.payload) : prior?.payload ?? "{}",
@@ -329,7 +343,7 @@ export class Projection {
         for (const [code, ep] of Object.entries((raw as EpisodePayload | null)?.episodes ?? {})) {
           if (ep.deleted) continue;
           const row = { tracked_season_id: season.id, connected_storage_id: season.connected_storage_id, episode_code: code,
-            payload: JSON.stringify({ ...omit(ep, "deleted", "resetAt", "copyEpoch", "status"), episodeCode: code, trackedSeasonId: season.id,
+            payload: JSON.stringify({ ...omit(ep, "deleted", "resetAt", "status"), episodeCode: code, trackedSeasonId: season.id,
               obtained: ep.status === "obtained", verifiedFileIds: ep.verifiedFileIds ?? [] }) };
           this.put("episode_states", row);
           next.set(code, row);
@@ -446,12 +460,23 @@ export class Projection {
   }
 }
 
+const newStorageId = () => `cs_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
 const validConnectorId = (value: string) => /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(value);
 
 export function projectEpisodeChanges(next: EpisodePayload, previous: EpisodePayload | null, hlc: string): EpisodePayload {
   const episodes: Record<string, EpisodeStatePayload> = { ...next.episodes };
   for (const [code, old] of Object.entries(previous?.episodes ?? {})) {
-    if (!Object.hasOwn(episodes, code)) episodes[code] = old.deleted ? old : { ...old, status: "missing", deleted: true, verifiedFileIds: [], resetAt: hlc };
+    const current = Object.hasOwn(episodes, code) ? episodes[code] : undefined;
+    if (!current) {
+      episodes[code] = old.deleted ? old : { ...old, status: "missing", deleted: true, verifiedFileIds: [], resetAt: hlc, copyEpoch: hlc };
+      continue;
+    }
+    const ids = new Set(current.verifiedFileIds ?? []);
+    if ((old.status === "obtained" && current.status === "missing") || old.verifiedFileIds?.some(id => !ids.has(id))) {
+      episodes[code] = { ...current, copyEpoch: hlc };
+    } else if (old.copyEpoch !== undefined) {
+      episodes[code] = { ...current, copyEpoch: old.copyEpoch };
+    }
   }
   return { episodes };
 }
