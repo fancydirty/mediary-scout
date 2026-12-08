@@ -18,10 +18,12 @@
  * response is ever handed to raw JSON.parse.
  */
 
-import { createHmac } from "node:crypto";
 import { parseFiniteMetric } from "./domain.js";
+import type { DriveManualGet } from "./drive-http.js";
+import { withResponseBodyTimeout } from "./fetch-with-timeout.js";
+import { hmacSha1HexUpper, randomUuid } from "./portable-bytes.js";
 import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
-import { assertSafeExternalHttpUrl, guardedManualGet } from "./safe-external-url.js";
+import { assertSafeExternalHttpUrl } from "./safe-url.js";
 
 const WEB_BASE = "https://cloud.189.cn";
 const API_BASE = "https://api.cloud.189.cn"; // OPEN face — getSessionForPC (token exchange)
@@ -142,12 +144,19 @@ export interface TianyiClientOptions {
   refreshToken: string;
   familySessionKey?: string;
   fetchImpl?: TianyiFetch;
+  /** Required for download resolution unless a complete redirect resolver is supplied. */
+  manualGet?: DriveManualGet;
   /** Injectable single-hop redirect resolver for download URLs (tests pass a stub). */
   resolveRedirect?: TianyiResolveRedirect;
   /** Injectable sleep between poll attempts (tests pass a no-op). */
   sleepImpl?: (ms: number) => Promise<void>;
   /** 会话/token 自愈后回写 DB(credential blob),复用光鸭 onCredentialRefresh 模式。 */
   onCredentialRefresh?: (creds: TianyiCredential) => void | Promise<void>;
+  /** Read a newer synced token pair before consuming the current refresh token. */
+  beforeRefresh?: () => Promise<{ accessToken: string; refreshToken?: string } | null>;
+  allowTokenRefresh?: boolean;
+  /** Persist a new durable token pair before using it to mint a PC session. */
+  onTokensRotated?: (tokens: Pick<TianyiCredential, "accessToken" | "refreshToken">) => Promise<void>;
 }
 
 export class TianyiClient {
@@ -159,7 +168,11 @@ export class TianyiClient {
   private readonly fetchImpl: TianyiFetch;
   private readonly resolveRedirect: TianyiResolveRedirect;
   private readonly sleepFn: (ms: number) => Promise<void>;
-  private readonly onCredentialRefresh: ((creds: TianyiCredential) => void | Promise<void>) | undefined;
+  private readonly onCredentialRefresh: TianyiClientOptions["onCredentialRefresh"];
+  private readonly beforeRefresh: TianyiClientOptions["beforeRefresh"];
+  private readonly onTokensRotated: TianyiClientOptions["onTokensRotated"];
+  private readonly allowTokenRefresh: boolean;
+  private pendingTokens: Pick<TianyiCredential, "accessToken" | "refreshToken"> | undefined;
   private noCachSeq = 0;
 
   constructor(opts: TianyiClientOptions) {
@@ -169,9 +182,12 @@ export class TianyiClient {
     this.refreshToken = opts.refreshToken?.trim() ?? "";
     this.familySessionKey = opts.familySessionKey?.trim() || undefined;
     this.fetchImpl = opts.fetchImpl ?? defaultTianyiFetch;
-    this.resolveRedirect = opts.resolveRedirect ?? defaultTianyiResolveRedirect;
+    this.resolveRedirect = opts.resolveRedirect ?? ((url, headers) => resolveTianyiRedirect(url, headers, opts.manualGet));
     this.sleepFn = opts.sleepImpl ?? sleep;
     this.onCredentialRefresh = opts.onCredentialRefresh;
+    this.beforeRefresh = opts.beforeRefresh;
+    this.onTokensRotated = opts.onTokensRotated;
+    this.allowTokenRefresh = opts.allowTokenRefresh ?? true;
   }
 
   // ── WEB 面传输(sessionKey query + 会话自愈) ───────────────────────────────
@@ -275,17 +291,30 @@ export class TianyiClient {
    * (tianyi-qr-poll.mjs / tianyi-probe-login.mjs)与 wes-lin/cloud189-sdk。
    */
   private async renewSession(): Promise<void> {
-    // 1) 尝试 getSessionForPC(accessToken)
-    let session = await this.exchangeAccessTokenForSession(this.accessToken);
-    // 2) 失败(accessToken 过期)→ refreshToken.do 换新 accessToken → 再 getSessionForPC
-    if (!session && this.refreshToken) {
-      const refreshed = await this.refreshAccessToken(this.refreshToken);
+    if (this.pendingTokens) await this.acceptRotatedTokens(this.pendingTokens);
+    let { accessToken, refreshToken } = this;
+    let session = await this.exchangeAccessTokenForSession(accessToken);
+    if (!session) {
+      const peer = await this.beforeRefresh?.();
+      const peerAccess = peer?.accessToken.trim();
+      if (peerAccess) {
+        const changed = peerAccess !== accessToken;
+        accessToken = peerAccess;
+        const peerRefresh = peer?.refreshToken?.trim();
+        if (changed || peerRefresh) refreshToken = peerRefresh ?? "";
+        if (changed) session = await this.exchangeAccessTokenForSession(accessToken);
+      }
+    }
+    if (!session && refreshToken && this.allowTokenRefresh) {
+      const refreshed = await this.refreshAccessToken(refreshToken);
       if (refreshed) {
-        this.accessToken = refreshed.accessToken;
-        if (refreshed.refreshToken) {
-          this.refreshToken = refreshed.refreshToken;
+        const nextRefresh = refreshed.refreshToken || refreshToken;
+        if (refreshed.accessToken !== accessToken || nextRefresh !== refreshToken) {
+          await this.acceptRotatedTokens({ accessToken: refreshed.accessToken, refreshToken: nextRefresh });
         }
-        session = await this.exchangeAccessTokenForSession(this.accessToken);
+        this.accessToken = accessToken = refreshed.accessToken;
+        this.refreshToken = refreshToken = nextRefresh;
+        session = await this.exchangeAccessTokenForSession(accessToken);
       }
     }
     if (!session) {
@@ -299,12 +328,8 @@ export class TianyiClient {
     } else if (keyChanged) {
       this.sessionSecret = "";
     }
-    if (session.accessToken) {
-      this.accessToken = session.accessToken;
-    }
-    if (session.refreshToken) {
-      this.refreshToken = session.refreshToken;
-    }
+    this.accessToken = session.accessToken || accessToken;
+    this.refreshToken = session.refreshToken || refreshToken;
     if (session.familySessionKey) {
       this.familySessionKey = session.familySessionKey;
     }
@@ -325,6 +350,14 @@ export class TianyiClient {
       }
       await this.onCredentialRefresh(creds);
     }
+  }
+
+  private async acceptRotatedTokens(tokens: Pick<TianyiCredential, "accessToken" | "refreshToken">): Promise<void> {
+    this.pendingTokens = tokens;
+    await this.onTokensRotated?.(tokens);
+    this.accessToken = tokens.accessToken;
+    this.refreshToken = tokens.refreshToken;
+    this.pendingTokens = undefined;
   }
 
   /** POST api.cloud.189.cn/getSessionForPC.action?...&accessToken=<at> → 全套 session。
@@ -496,7 +529,7 @@ export class TianyiClient {
     }
     const date = new Date().toUTCString();
     const signStr = `SessionKey=${this.sessionKey}&Operate=GET&RequestURI=${requestUri}&Date=${date}`;
-    const signature = createHmac("sha1", secret).update(signStr).digest("hex").toUpperCase();
+    const signature = await hmacSha1HexUpper(secret, signStr);
     const q = new URLSearchParams(params);
     const res = await this.fetchImpl(`${API_BASE}${requestUri}?${q.toString()}`, {
       method: "GET",
@@ -504,7 +537,7 @@ export class TianyiClient {
         Date: date,
         SessionKey: this.sessionKey,
         Signature: signature,
-        "X-Request-ID": globalThis.crypto.randomUUID(),
+        "X-Request-ID": randomUuid(),
         Accept: "application/json;charset=UTF-8",
         "User-Agent": USER_AGENT,
       },
@@ -787,13 +820,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 const MAX_REDIRECT_HOPS = 5;
 
-async function defaultTianyiResolveRedirect(
+async function resolveTianyiRedirect(
   url: string,
   headers: Record<string, string>,
+  manualGet: DriveManualGet | undefined,
 ): Promise<string> {
   let current = assertSafeExternalHttpUrl(url, "TIANYI_DOWNLOAD_FAILED");
+  if (!manualGet) throw new Error("TIANYI_DOWNLOAD_FAILED: a manual redirect transport is required");
   for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop += 1) {
-    const res = await guardedManualGet({
+    const res = await manualGet({
       url: current,
       headers: { ...headers, Range: "bytes=0-0" },
       timeoutMs: 20_000,
@@ -813,17 +848,6 @@ async function defaultTianyiResolveRedirect(
   throw new Error("TIANYI_DOWNLOAD_FAILED: too many redirects while resolving download URL");
 }
 
-async function defaultTianyiFetch(url: string, init: TianyiHttpInit): Promise<{ status: number; text: string }> {
-  // HARD project rule "新外部HTTP一律带超时": a bare fetch with no AbortController hung
-  // the whole app in a search-provider outage. 20s matches the WEB-face probes' budget.
-  const requestInit: RequestInit = {
-    method: init.method,
-    headers: init.headers,
-    signal: AbortSignal.timeout(20_000),
-  };
-  if (init.body !== undefined) {
-    requestInit.body = init.body;
-  }
-  const res = await fetch(url, requestInit);
-  return { status: res.status, text: await res.text() };
+function defaultTianyiFetch(url: string, init: TianyiHttpInit): Promise<{ status: number; text: string }> {
+  return withResponseBodyTimeout(url, init, 20_000, async res => ({ status: res.status, text: await res.text() }));
 }

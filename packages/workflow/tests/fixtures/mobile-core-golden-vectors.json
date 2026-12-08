@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "masterKeyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "vaultId": "b2m5nx36z6v041z6tzk2vs5m2r",
+  "authToken": "k5vdhg1gp6CAGJ-MiNz9nzCaozDYr4Jjy-Qz3I-FgMU",
+  "authHash": "c3f831b0d680fb29ab085996222daea4637bfe9e4072c87ecd2218a5f00af7c3",
+  "recordRootHex": "b2ae8cec26776a247edfded7c9138e041e23137e642a3cad50df0bcc737d6fd8",
+  "blobRootHex": "70d0fd4013ad1d2bf51832281e93436c74e10c4de2aae2ec5f81e4cf0f35077a",
+  "nonceFixture": {"saltHex": "000102030405060708090a0b0c0d0e0f", "ivHex": "000102030405060708090a0b"},
+  "emptyBlob": {
+    "plaintextHex": "",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "blobId": "b9WlHCqH-Zr_pGYpCJ-oqjNSVXCQolP5TUi2eQYtMB0",
+    "aad": "mediary-sync/v1/blob|b2m5nx36z6v041z6tzk2vs5m2r|b9WlHCqH-Zr_pGYpCJ-oqjNSVXCQolP5TUi2eQYtMB0|0",
+    "envelopeBytes": 45,
+    "envelopeBase64Url": "AQABAgMEBQYHCAkKCwwNDg8AAQIDBAUGBwgJCguqIPiDau7UDXgf6FHHP81A",
+    "ciphertextAndTagHex": "aa20f8836aeed40d781fe851c73fcd40"
+  },
+  "nonzeroOffsetBlob": {
+    "backingHex": "f000ff41f1",
+    "subarray": [1, 4],
+    "plaintextHex": "00ff41",
+    "sha256": "a90a10503fbfc95789ff38a1bb5039cb71869ab9c0eb1cb51c4a9099f2933c6b",
+    "blobId": "hUfInmz_X06nPfLZKp3QRJ1n9YOs9WXxKw5l0SjEkuw",
+    "aad": "mediary-sync/v1/blob|b2m5nx36z6v041z6tzk2vs5m2r|hUfInmz_X06nPfLZKp3QRJ1n9YOs9WXxKw5l0SjEkuw|3",
+    "envelopeBytes": 48,
+    "envelopeBase64Url": "AQABAgMEBQYHCAkKCwwNDg8AAQIDBAUGBwgJCgvK5ST3ySFr2GpqMvpGF-FeThuy",
+    "ciphertextAndTagHex": "cae524f7c9216bd86a6a32fa4617e15e4e1bb2"
+  },
+  "record": {
+    "coll": "title",
+    "logicalKey": "movie:42",
+    "deviceId": "golden",
+    "hlc": "001790000000123-0000-golden00",
+    "deleted": false,
+    "payload": {"tmdbId": 42, "title": "电影 🎬"},
+    "ek": "pRKngqFbij0XWiq-SFZch3_RMrkd1pFGU4taICuhous",
+    "targetRev": 3,
+    "aad": "mediary-sync/v1/record|b2m5nx36z6v041z6tzk2vs5m2r|title|pRKngqFbij0XWiq-SFZch3_RMrkd1pFGU4taICuhous|3|0",
+    "ct": "AQABAgMEBQYHCAkKCwwNDg8AAQIDBAUGBwgJCgsejXvUg-HPXFsbp4l66rfA37t-S6NDWOTBppI3PpAlnmj44VPNXv02zqylPHN0Pu023UYR9aOibx4LF1y4f9L5b7SdPuH0eGYxJCi8RpbBtzRRIblPst9B_lbsxTRy9061K-R5pUhbWMtEu3q4WaMUoDIq96b3fVJifgGzlQ1gjJOlcZn45PYwON_G_hxSycJR0FqICCVxaGGgRe0jCMKbrinnUNJ_2ZQlBBfwwvJz_r-6_ws86g"
+  },
+  "malformedUtf8": {"hex": "c0af", "fatal": true},
+  "crc32": {"utf8": "123456789", "unsigned": 3421780262},
+  "signPath": {"path": "/b/api/file/download_info", "nowMs": 1790000000123, "random": 0.12345678, "k": "111651656", "v": "1790000000-1234568-2023907795"},
+  "hmacSha1": {"key": "key", "message": "The quick brown fox jumps over the lazy dog", "hexUpper": "DE7C9B85B8B78AA6BC8A7A36F70A90701C9DB4D9"},
+  "base64": {"input": " +_8\n//w \t", "hex": "fbff3fff", "standard": "+/8//w=="},
+  "m115": {
+    "requestKeyHex": "000102030405060708090a0b0c0d0e0f",
+    "ciphertext": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADk=",
+    "plaintextHex": "309784e32f3e127c895f21b6feddf5ed588e51b66fbb4e6b12a420c9e2dd21f5404f60ba4fac4243666c9ad8923d6ed37ca5eba46580ce876fe7225acbc909091e1da25b00a38bde08e2ab5b6def3f2a6313e34375b1804094383e72a4c2d252ea3dd4ce6696"
+  },
+  "pairing": {"serverUrl": "https://sync.example", "uri": "mediary-sync://pair?v=1&k=000G40R40M30E209185GR38E1W8124GK2GAHC5RR34D1P70X3RFG&s=https%3A%2F%2Fsync.example"},
+  "bigId": {"json": "{\"fileId\": 123456789012345678}", "value": "123456789012345678"},
+  "quarkCookie": {
+    "base": "__uid=uid; __puus=old",
+    "folded": "sid=1; Expires=Wed, 21 Oct 2027 07:28:00 GMT, __puus=new",
+    "afterFolded": "__uid=uid; __puus=new; sid=1",
+    "malformedMaxAge": "__puus=; Max-Age= "
+  }
+}

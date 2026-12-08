@@ -17,7 +17,7 @@
  */
 
 import { parseFiniteMetric } from "./domain.js";
-import { fetchWithTimeout } from "./fetch-with-timeout.js";
+import { withResponseBodyTimeout } from "./fetch-with-timeout.js";
 import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 
 /** The per-brand half of the family protocol: everything that actually differs. */
@@ -113,6 +113,7 @@ export interface QuarkHttpInit {
   headers: Record<string, string>;
   body?: string;
   signal?: AbortSignal;
+  credentials?: RequestCredentials;
 }
 
 export type QuarkFetchJson = (url: string, init: QuarkHttpInit) => Promise<unknown>;
@@ -130,6 +131,7 @@ export interface QuarkCookieClientOptions {
   /** Optional header-aware transport for `/file/download`, which rotates `__puus`
    *  via `Set-Cookie`. Defaults to real fetch when `fetchJson` is not injected. */
   fetchDownloadResponse?: QuarkFetchDownloadResponse;
+  credentials?: RequestCredentials;
   userAgent?: string;
   /** Injectable sleep between task-poll attempts (tests pass a no-op). */
   sleep?: (ms: number) => Promise<void>;
@@ -194,12 +196,13 @@ export class QuarkCookieClient {
     }
     this.cookie = cookie;
     this.profile = options.profile ?? QUARK_PROFILE;
-    this.fetchJson = options.fetchJson ?? defaultFetchJson;
-    this.fetchDownloadResponse =
-      options.fetchDownloadResponse ??
-      (options.fetchJson
-        ? async (url, init) => ({ body: await this.fetchJson(url, init), setCookies: [] })
-        : defaultFetchDownloadResponse);
+    const credentials = options.credentials === undefined ? {} : { credentials: options.credentials };
+    const fetchJson = options.fetchJson ?? defaultFetchJson;
+    const fetchDownload = options.fetchDownloadResponse ?? (options.fetchJson
+      ? async (url: string, init: QuarkHttpInit) => ({ body: await fetchJson(url, init), setCookies: [] })
+      : defaultFetchDownloadResponse);
+    this.fetchJson = (url, init) => fetchJson(url, { ...init, ...credentials });
+    this.fetchDownloadResponse = (url, init) => fetchDownload(url, { ...init, ...credentials });
     this.userAgent = options.userAgent ?? this.profile.userAgent;
     this.sleepFn = options.sleep ?? sleep;
     this.pollAttempts = options.pollAttempts ?? DEFAULT_POLL_ATTEMPTS;
@@ -418,7 +421,7 @@ export class QuarkCookieClient {
     }
     const fileName = stringValue(recordValue(first, "file_name"));
     const fileSize = numberValue(recordValue(first, "size"));
-    const effectiveCookie = mergeCookies(this.cookie, setCookies);
+    const effectiveCookie = mergeCookies(this.cookie, setCookies.flatMap(splitSetCookieHeader));
     return {
       url,
       headers: {
@@ -549,27 +552,12 @@ async function defaultFetchDownloadResponse(
   url: string,
   init: QuarkHttpInit,
 ): Promise<{ body: unknown; setCookies: string[] }> {
-  const requestInit: RequestInit = { method: init.method, headers: init.headers };
-  if (init.body !== undefined) {
-    requestInit.body = init.body;
-  }
-  if (init.signal !== undefined) {
-    requestInit.signal = init.signal;
-  }
-  const response = await fetchWithTimeout(url, requestInit, DEFAULT_HTTP_TIMEOUT_MS);
-  const setCookies =
-    typeof response.headers.getSetCookie === "function"
-      ? response.headers.getSetCookie()
-      : (() => {
-          const single = response.headers.get("set-cookie");
-          return single ? splitSetCookieHeader(single) : [];
-        })();
-  const text = await response.text();
-  try {
-    return { body: JSON.parse(text) as unknown, setCookies };
-  } catch {
-    throw new Error(`QUARK_HTTP_FAILED: ${response.status}`);
-  }
+  return withResponseBodyTimeout(url, init, DEFAULT_HTTP_TIMEOUT_MS, async response => {
+    const lines = response.headers.getSetCookie?.();
+    const folded = lines?.length ? null : response.headers.get("set-cookie");
+    const setCookies = folded ? [folded] : lines ?? [];
+    return { body: await readQuarkJson(response), setCookies };
+  });
 }
 
 /** Split a comma-joined `Set-Cookie` header without breaking commas inside `Expires=Day, DD Mon YYYY...`.
@@ -614,8 +602,8 @@ export function mergeCookies(baseCookie: string, setCookies: readonly string[]):
     const lowerAttrs = segments.slice(1).map((s) => s.toLowerCase());
     const isDeleted = lowerAttrs.some((attr) => {
       if (attr.startsWith("max-age=")) {
-        const n = Number(attr.slice("max-age=".length));
-        return Number.isFinite(n) && n <= 0;
+        const rawMaxAge = attr.slice("max-age=".length).trim();
+        return /^[+-]?\d+$/.test(rawMaxAge) && Number(rawMaxAge) <= 0;
       }
       if (attr.startsWith("expires=")) {
         const ts = Date.parse(attr.slice("expires=".length));
@@ -639,15 +627,11 @@ function isFamilyNotFoundError(error: unknown): boolean {
   return /\bcode=(?:41008|41002|23000|23001)\b|file\s*not\s*found|文件不存在|已删除/i.test(error.message);
 }
 
-async function defaultFetchJson(url: string, init: QuarkHttpInit): Promise<unknown> {
-  const requestInit: RequestInit = { method: init.method, headers: init.headers };
-  if (init.body !== undefined) {
-    requestInit.body = init.body;
-  }
-  if (init.signal !== undefined) {
-    requestInit.signal = init.signal;
-  }
-  const response = await fetchWithTimeout(url, requestInit, DEFAULT_HTTP_TIMEOUT_MS);
+function defaultFetchJson(url: string, init: QuarkHttpInit): Promise<unknown> {
+  return withResponseBodyTimeout(url, init, DEFAULT_HTTP_TIMEOUT_MS, readQuarkJson);
+}
+
+async function readQuarkJson(response: Response): Promise<unknown> {
   // Quark returns its {code:31001} auth body WITH HTTP 401, so parse the JSON
   // regardless of status — the code (not the HTTP status) is the real signal.
   const text = await response.text();

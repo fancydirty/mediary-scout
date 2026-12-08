@@ -56,6 +56,8 @@ export interface SyncStorageAdapter {
   /** Return true only if local bytes exist and their digest matches sha256.
    * Without a verified cache hit, the engine downloads and verifies the blob. */
   hasBlob?(sha256: string): Promise<boolean>;
+  /** Apply metadata now and let this device fetch/cache the subtitle when needed. */
+  deferBlob?(sha256: string): Promise<boolean>;
   readBlob?(sha256: string): Promise<Uint8Array | null>;
   /** Return false only when this digest has no remaining subtitle references. */
   isBlobReferenced?(sha256: string): Promise<boolean>;

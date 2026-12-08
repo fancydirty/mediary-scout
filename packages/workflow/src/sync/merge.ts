@@ -321,7 +321,7 @@ function dominates(coll: SyncCollection, newest: SyncVersion<unknown>, older: Sy
     case "episode": {
       const left = (a as EpisodePayload).episodes, right = (b as EpisodePayload).episodes;
       return Object.entries(right).every(([code, prev]) => {
-        const next = Object.hasOwn(left, code) ? left[code] : undefined;
+        const next = Object.prototype.hasOwnProperty.call(left, code) ? left[code] : undefined;
         if (!next) return false;
         const nextReset = episodeReset(next, newest.hlc);
         if (nextReset < episodeReset(prev, older.hlc)) return false;

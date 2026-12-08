@@ -1,5 +1,5 @@
 import type { NotificationEvent, NotificationReport } from "./domain.js";
-import { fetchWithTimeout } from "./fetch-with-timeout.js";
+import { withResponseBodyTimeout } from "./fetch-with-timeout.js";
 import { formatReportPushText, landedSize } from "./notification-report.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
 
@@ -152,10 +152,10 @@ export type NotifyFetch = (
 
 const DEFAULT_HTTP_TIMEOUT_MS = 20_000;
 
-const defaultFetch: NotifyFetch = async (url, init) => {
-  const response = await fetchWithTimeout(url, { ...init, redirect: "error" }, DEFAULT_HTTP_TIMEOUT_MS);
+const defaultFetch: NotifyFetch = (url, init) => withResponseBodyTimeout(url, { ...init, redirect: "error" }, DEFAULT_HTTP_TIMEOUT_MS, async response => {
+  void response.body?.cancel().catch(() => undefined);
   return { ok: response.ok, status: response.status };
-};
+});
 
 function assertDelivered(channelId: string, result: { ok: boolean; status: number }): void {
   if (!result.ok) {

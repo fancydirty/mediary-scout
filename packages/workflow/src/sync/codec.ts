@@ -110,11 +110,11 @@ function isObject(value: unknown): value is Record<string, unknown> {
 function isVersion(value: unknown): value is SyncVersion<unknown> {
   return isObject(value) && isHlc(value.hlc) && typeof value.deviceId === "string" &&
     value.deviceId.length > 0 && value.deviceId.length <= 64 && typeof value.deleted === "boolean" &&
-    Object.hasOwn(value, "payload") && (value.deleted ? value.payload === null : value.payload != null);
+    Object.prototype.hasOwnProperty.call(value, "payload") && (value.deleted ? value.payload === null : value.payload !== null && value.payload !== undefined);
 }
 
 function hasMergeMarker(payload: unknown): boolean {
-  return isObject(payload) && Object.hasOwn(payload, EVIDENCE);
+  return isObject(payload) && Object.prototype.hasOwnProperty.call(payload, EVIDENCE);
 }
 
 function assertMergeState(coll: SyncCollection, deleted: boolean, payload: unknown, state: unknown): asserts state is SyncVersion<unknown>[] {
@@ -147,7 +147,7 @@ export async function openSyncRecord<T = unknown>(keys: Pick<VaultKeys, "vaultId
     if (coll === "device" && deleted) throw new SyncCryptoError("Device records cannot be tombstoned");
     const bytes = await open(keys.kRecord, "record", base64UrlToBytes(ct), recordAad(keys.vaultId, coll, ek, rev, deleted));
     const inner: unknown = JSON.parse(utf8Decode.decode(bytes));
-    if (!isObject(inner) || !isVersion(inner) || Object.hasOwn(inner, "mergeState") || inner.v !== 1 || inner.coll !== coll ||
+    if (!isObject(inner) || !isVersion(inner) || Object.prototype.hasOwnProperty.call(inner, "mergeState") || inner.v !== 1 || inner.coll !== coll ||
         Boolean(inner.deleted) !== Boolean(deleted) || typeof inner.logicalKey !== "string" || !inner.logicalKey ||
         (input.hlc !== undefined && inner.hlc !== input.hlc) || (input.device !== undefined && inner.deviceId !== input.device) ||
         await deriveEntityKey(keys.kId, coll, inner.logicalKey) !== ek) {
@@ -157,7 +157,7 @@ export async function openSyncRecord<T = unknown>(keys: Pick<VaultKeys, "vaultId
     canonicalJsonStringify(inner);
     let payload = inner.payload;
     let mergeState: readonly SyncVersion<T>[] | undefined;
-    if (isObject(payload) && Object.hasOwn(payload, EVIDENCE)) {
+    if (isObject(payload) && Object.prototype.hasOwnProperty.call(payload, EVIDENCE)) {
       const { [EVIDENCE]: state, ...projected } = payload;
       assertMergeState(coll, inner.deleted, projected, state);
       payload = projected;

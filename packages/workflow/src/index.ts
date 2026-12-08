@@ -56,6 +56,7 @@ export * from "./tianyi-client.js";
 export * from "./tianyi-qrcode-login.js";
 export * from "./tianyi-storage-executor.js";
 export * from "./pan123-client.js";
+export { Pan123Client, TianyiClient } from "./drive-clients-node.js";
 export * from "./pan123-qrcode-login.js";
 export * from "./pan123-storage-executor.js";
 export * from "./storage-brands.js";
@@ -111,6 +112,7 @@ export * from "./staging-recovery.js";
 export {
   assertSafeExternalHttpUrl,
   createGuardedDnsLookup,
+  guardedManualGet,
   isPrivateOrReservedIp,
   isTransparentProxyFakeIp,
 } from "./safe-external-url.js";

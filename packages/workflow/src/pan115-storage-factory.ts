@@ -12,6 +12,10 @@ import {
   type Pan115FetchJson,
 } from "./pan115-cookie-client.js";
 
+export function createPan115CookieClientFromEnv(env: Record<string, string | undefined> = process.env): Pan115CookieClient {
+  return new Pan115CookieClient({ cookie: env["PAN115_COOKIE"] ?? "" });
+}
+
 export interface ProtectedPan115CookieStorageExecutorFromEnvOptions {
   env?: Record<string, string | undefined>;
   fetchJson?: Pan115FetchJson;

@@ -1,7 +1,8 @@
 import { parseFiniteMetric } from "./domain.js";
 import { fetchWithTimeout } from "./fetch-with-timeout.js";
+import { base64UrlDecodeToUtf8, randomUuid } from "./portable-bytes.js";
 import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
-import { assertSafeExternalHttpUrl } from "./safe-external-url.js";
+import { assertSafeExternalHttpUrl } from "./safe-url.js";
 
 /**
  * 光鸭云盘 (GuangYaPan) HTTP client — the brand-3 analogue of Pan115CookieClient
@@ -79,14 +80,17 @@ export interface GuangYaTokens {
   deviceId: string;
 }
 
-export type GuangYaFetch = (url: string, init: RequestInit) => Promise<Response>;
+export type GuangYaFetch = (url: string, init: RequestInit) => Promise<Pick<Response, "ok" | "status" | "json">>;
 
 export interface GuangYaClientOptions {
   accessToken: string;
   refreshToken: string;
   /** Stable per-install device id sent as the `Did` header. Auto-generated (32 hex) if empty. */
   deviceId?: string;
-  /** Called after a successful refresh so the caller can persist the new tokens. */
+  /** Read a newer synced pair before consuming the single-use refresh token. */
+  beforeRefresh?: () => Promise<{ accessToken: string; refreshToken: string } | null>;
+  allowTokenRefresh?: boolean;
+  /** Persist the new pair before it is used for the retry. */
   onTokensRefreshed?: (tokens: GuangYaTokens) => void | Promise<void>;
   /** Injectable for tests; defaults to global fetch. */
   fetchImpl?: GuangYaFetch;
@@ -120,7 +124,7 @@ export function parseGuangYaUid(accessToken: string): string | null {
     return null;
   }
   try {
-    const payloadJson = Buffer.from(payloadSegment, "base64url").toString("utf8");
+    const payloadJson = base64UrlDecodeToUtf8(payloadSegment);
     const payload = JSON.parse(payloadJson) as unknown;
     const sub = recordValue(payload, "sub");
     return typeof sub === "string" && sub.length > 0 ? sub : null;
@@ -147,11 +151,16 @@ export function parseGuangYaShareUrl(url: string): { shareId: string; code: stri
   return { shareId: m[1], code: params.get("pwd") ?? params.get("code") ?? params.get("password") ?? "" };
 }
 
+type GuangYaAttempt = "initial" | "peer" | "rotated";
+
 export class GuangYaClient {
   private accessToken: string;
   private refreshToken: string;
   private readonly deviceId: string;
-  private readonly onTokensRefreshed: ((tokens: GuangYaTokens) => void | Promise<void>) | undefined;
+  private readonly onTokensRefreshed: GuangYaClientOptions["onTokensRefreshed"];
+  private readonly beforeRefresh: GuangYaClientOptions["beforeRefresh"];
+  private readonly allowTokenRefresh: boolean;
+  private pendingTokens: GuangYaTokens | undefined;
   private readonly fetchImpl: GuangYaFetch;
 
   constructor(options: GuangYaClientOptions) {
@@ -163,29 +172,28 @@ export class GuangYaClient {
     this.refreshToken = options.refreshToken.trim();
     this.deviceId = options.deviceId?.trim() || generateGuangYaDeviceId();
     this.onTokensRefreshed = options.onTokensRefreshed;
+    this.beforeRefresh = options.beforeRefresh;
+    this.allowTokenRefresh = options.allowTokenRefresh ?? true;
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetchWithTimeout(url, init, DEFAULT_HTTP_TIMEOUT_MS));
   }
 
   /** GET account/v1/user/me (Bearer); refresh+retry once on 401. Returns `sub`. */
   async validateToken(): Promise<string> {
-    const sub = await this.getMeSub(false);
+    const sub = await this.getMeSub("initial");
     if (!sub) {
       throw new GuangYaAuthError("GUANGYA_VALIDATE_FAILED: response missing sub");
     }
     return sub;
   }
 
-  private async getMeSub(retried: boolean): Promise<string> {
+  private async getMeSub(attempt: GuangYaAttempt): Promise<string> {
     const response = await this.fetchImpl(`${AUTH_HOST}/v1/user/me`, {
       method: "GET",
       headers: this.authHeaders(),
     });
     if (response.status === 401) {
-      if (retried) {
-        throw new GuangYaAuthError("GUANGYA_VALIDATE_FAILED: 401 after refresh");
-      }
-      await this.refreshTokens();
-      return this.getMeSub(true);
+      if (attempt === "rotated") throw new GuangYaAuthError("GUANGYA_VALIDATE_FAILED: 401 after refresh");
+      return this.getMeSub(await this.refreshTokens(attempt === "initial"));
     }
     const body = (await response.json()) as unknown;
     const sub = recordValue(body, "sub");
@@ -279,7 +287,7 @@ export class GuangYaClient {
    *  which postAPI already turns into a loud GUANGYA_API_FAILED carrying the msg. */
   async getShareAccessToken(shareId: string, code: string): Promise<string> {
     const envelope: { top?: unknown } = {};
-    const data = await this.postAPI("/userres/v1/get_share_access_token", { shareId, code }, false, envelope);
+    const data = await this.postAPI("/userres/v1/get_share_access_token", { shareId, code }, "initial", envelope);
     // Real responses carry data.accessToken (probe 2026-09-24); guangyaclient-go also
     // models a top-level access_token, so accept either rather than call a live share dead.
     const token = stringValue(recordValue(data, "accessToken")) || stringValue(recordValue(envelope.top, "access_token"));
@@ -411,26 +419,28 @@ export class GuangYaClient {
    * `msg===""||msg==="success"`; otherwise throw (GuangYaAuthError on auth
    * failure, plain Error otherwise) carrying the server msg.
    */
-  private async postAPI(path: string, body: unknown, retried = false, envelope?: { top?: unknown }): Promise<unknown> {
+  private async postAPI(path: string, body: unknown, attempt: GuangYaAttempt = "initial", envelope?: { top?: unknown }): Promise<unknown> {
     const response = await this.fetchImpl(`${API_HOST}${path}`, {
       method: "POST",
       headers: this.apiHeaders(),
       body: JSON.stringify(body),
     });
-    const json = (await response.json().catch(() => ({}))) as unknown;
+    const json = (await response.json().catch((error: unknown) => {
+      if (error instanceof SyntaxError) return {};
+      throw error;
+    })) as unknown;
     if (envelope) envelope.top = json;
     const numericCode = parseEnvelopeCode(recordValue(json, "code"));
     const authExpired =
       response.status === 401 ||
       (response.ok && numericCode !== null && GUANGYA_AUTH_EXPIRED_CODES.has(numericCode));
     if (authExpired) {
-      if (retried) {
+      if (attempt === "rotated") {
         throw new GuangYaAuthError(
           `GUANGYA_AUTH_FAILED: ${response.status === 401 ? "401" : `code=${numericCode}`} after refresh (${path})`,
         );
       }
-      await this.refreshTokens();
-      return this.postAPI(path, body, true, envelope);
+      return this.postAPI(path, body, await this.refreshTokens(attempt === "initial"), envelope);
     }
     const msg = stringValue(recordValue(json, "msg"));
     if (response.ok && (numericCode === null || numericCode === 0) && (msg === "" || msg.toLowerCase() === "success")) {
@@ -442,10 +452,25 @@ export class GuangYaClient {
 
   /**
    * Exchange the refresh_token for a fresh access (and possibly refresh) token.
-   * Updates in-memory tokens and notifies onTokensRefreshed. Throws
-   * GuangYaAuthError on failure (refresh token dead).
+   * Publishes tokens only after persistence. Throws GuangYaAuthError on rejection.
    */
-  private async refreshTokens(): Promise<void> {
+  private async refreshTokens(consultPeer: boolean): Promise<Exclude<GuangYaAttempt, "initial">> {
+    const peer = consultPeer ? await this.beforeRefresh?.() : null;
+    const peerAccess = peer?.accessToken.trim();
+    const peerRefresh = peer?.refreshToken.trim();
+    if (peerAccess && peerRefresh) {
+      if (peerAccess !== this.accessToken || peerRefresh !== this.refreshToken) this.pendingTokens = undefined;
+      this.refreshToken = peerRefresh;
+      if (peerAccess !== this.accessToken) {
+        this.accessToken = peerAccess;
+        return "peer";
+      }
+    }
+    if (this.pendingTokens) {
+      await this.acceptRotatedTokens(this.pendingTokens);
+      return "rotated";
+    }
+    if (!this.allowTokenRefresh) throw new GuangYaAuthError("GUANGYA_REFRESH_FAILED: no durable credential writer");
     const response = await this.fetchImpl(`${AUTH_HOST}/v1/auth/token`, {
       method: "POST",
       headers: {
@@ -458,7 +483,7 @@ export class GuangYaClient {
       }),
     });
     const json = (await response.json()) as unknown;
-    const accessToken = stringValue(recordValue(json, "access_token"));
+    const accessToken = stringValue(recordValue(json, "access_token")).trim();
     if (!response.ok || !accessToken) {
       const error = stringValue(recordValue(json, "error"));
       const description = stringValue(recordValue(json, "error_description"));
@@ -466,18 +491,19 @@ export class GuangYaClient {
         `GUANGYA_REFRESH_FAILED: ${error || response.status} ${description}`.trim(),
       );
     }
-    this.accessToken = accessToken.trim();
-    const refreshToken = stringValue(recordValue(json, "refresh_token"));
-    if (refreshToken) {
-      this.refreshToken = refreshToken.trim();
+    const refreshToken = stringValue(recordValue(json, "refresh_token")).trim() || this.refreshToken;
+    if (accessToken !== this.accessToken || refreshToken !== this.refreshToken) {
+      await this.acceptRotatedTokens({ accessToken, refreshToken, deviceId: this.deviceId });
     }
-    if (this.onTokensRefreshed) {
-      await this.onTokensRefreshed({
-        accessToken: this.accessToken,
-        refreshToken: this.refreshToken,
-        deviceId: this.deviceId,
-      });
-    }
+    return "rotated";
+  }
+
+  private async acceptRotatedTokens(tokens: GuangYaTokens): Promise<void> {
+    this.pendingTokens = tokens;
+    await this.onTokensRefreshed?.(tokens);
+    this.accessToken = tokens.accessToken;
+    this.refreshToken = tokens.refreshToken;
+    this.pendingTokens = undefined;
   }
 
   private authHeaders(): Record<string, string> {
@@ -504,7 +530,7 @@ export class GuangYaClient {
  * client's internal default (when no deviceId is supplied) calls this same helper.
  */
 export function generateGuangYaDeviceId(): string {
-  return globalThis.crypto.randomUUID().replace(/-/g, "");
+  return randomUuid().replace(/-/g, "");
 }
 
 function toItem(raw: Record<string, unknown>): GuangYaItem {

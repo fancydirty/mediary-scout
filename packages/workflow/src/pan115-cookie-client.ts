@@ -1,6 +1,6 @@
 import { parseFiniteMetric } from "./domain.js";
 import { lixianRsaEncrypt, m115Decode, m115Encode, m115GenerateKey } from "./pan115-lixian-cipher.js";
-import { fetchWithTimeout } from "./fetch-with-timeout.js";
+import { withResponseBodyTimeout } from "./fetch-with-timeout.js";
 import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 import type {
   Pan115ActionResult,
@@ -435,7 +435,7 @@ export class Pan115CookieClient implements Pan115StorageApi {
     const decodedText = new TextDecoder().decode(m115Decode(encryptedData, key));
     let decoded: unknown;
     try {
-      decoded = JSON.parse(decodedText);
+      decoded = parsePan115Json(decodedText);
     } catch {
       throw new Error("PAN115_DOWNURL_FAILED: decrypted payload is not valid JSON");
     }
@@ -541,29 +541,24 @@ export class Pan115CookieClient implements Pan115StorageApi {
   }
 }
 
-export function createPan115CookieClientFromEnv(
-  env: Record<string, string | undefined> = process.env,
-): Pan115CookieClient {
-  const cookie = normalizeCookie(env["PAN115_COOKIE"]);
-  if (!cookie) {
-    throw new Error("PAN115_COOKIE is required to create Pan115CookieClient");
-  }
-  return new Pan115CookieClient({ cookie });
+const PAN115_ID_KEYS = new Set(["fid", "file_id", "fileId", "cid", "pid", "share_id", "shareId", "task_id", "taskId"]);
+const JSON_STRING_OR_NUMBER_FIELD = /("(?:[^"\\]|\\[\s\S])*")(?:([ \t\r\n]*:[ \t\r\n]*)(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=\s*[,}]))?/g;
+
+/** Match whole JSON string tokens; quoted prose cannot impersonate a key. The
+ * 115 protocol permits opaque string ids or integer decimal literals only. */
+export function parsePan115Json(text: string): unknown {
+  return JSON.parse(text.replace(JSON_STRING_OR_NUMBER_FIELD, (token, key: string, separator?: string, number?: string) => {
+    if (number === undefined || !PAN115_ID_KEYS.has(key.includes("\\") ? JSON.parse(key) as string : key.slice(1, -1))) return token;
+    if (!/^-?\d+$/.test(number)) throw new TypeError("PAN115_JSON_ID_NOT_INTEGER_LITERAL");
+    return number.replace(/^-/, "").length >= 16 ? `${key}${separator}"${number}"` : token;
+  }));
 }
 
-async function defaultFetchJson(url: string, init: Pan115HttpInit): Promise<unknown> {
-  const requestInit: RequestInit = {
-    method: init.method,
-    headers: init.headers,
-  };
-  if (init.body !== undefined) {
-    requestInit.body = init.body;
-  }
-  const response = await fetchWithTimeout(url, requestInit, DEFAULT_HTTP_TIMEOUT_MS);
-  if (!response.ok) {
-    throw new Error(`PAN115_HTTP_FAILED: ${response.status}`);
-  }
-  return response.json();
+function defaultFetchJson(url: string, init: Pan115HttpInit): Promise<unknown> {
+  return withResponseBodyTimeout(url, init, DEFAULT_HTTP_TIMEOUT_MS, async response => {
+    if (!response.ok) throw new Error(`PAN115_HTTP_FAILED: ${response.status}`);
+    return parsePan115Json(await response.text());
+  });
 }
 
 function actionResultFromResponse(response: unknown): Pan115ActionResult {

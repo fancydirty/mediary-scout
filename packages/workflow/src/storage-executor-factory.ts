@@ -17,6 +17,7 @@ import { Pan123StorageExecutor } from "./pan123-storage-executor.js";
 import type { StorageExecutor } from "./ports.js";
 import { QuarkCookieClient, UC_PROFILE } from "./quark-cookie-client.js";
 import { QuarkStorageExecutor } from "./quark-storage-executor.js";
+import { guardedManualGet } from "./safe-external-url.js";
 import { TianyiClient } from "./tianyi-client.js";
 import type { TianyiClientOptions, TianyiCredential } from "./tianyi-client.js";
 import { TianyiStorageExecutor } from "./tianyi-storage-executor.js";
@@ -90,7 +91,7 @@ export function createExecutorForBrand(input: {
     // 纯 token 模型:v1 无凭证刷新(web 面无 refresh 端点,401 → Pan123AuthError
     // → registry isAuthError 冻结重扫),故不接 onCredentialRefresh。
     return new Pan123StorageExecutor({
-      client: new Pan123Client({ token: c.token ?? "" }),
+      client: new Pan123Client({ token: c.token ?? "", manualGet: guardedManualGet }),
       writeScopeDirectoryIds: input.scopeCids,
     });
   }
@@ -100,6 +101,7 @@ export function createExecutorForBrand(input: {
     // keys to `undefined`.
     const clientOptions: TianyiClientOptions = {
       sessionKey: c.sessionKey ?? "",
+      manualGet: guardedManualGet,
       accessToken: c.accessToken ?? "",
       refreshToken: c.refreshToken ?? "",
     };

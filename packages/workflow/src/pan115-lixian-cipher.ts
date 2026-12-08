@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { base64DecodeLenient, base64EncodeStd, randomBytes } from "./portable-bytes.js";
 
 // 115 lixianssp + m115 (app/chrome/downurl) cipher.
 // The offline-download endpoint (POST https://lixian.115.com/lixianssp/) uses
@@ -114,7 +114,7 @@ export function lixianRsaEncrypt(data: Uint8Array): string {
   const reversed = xor115(data, RSA_KEY).reverse();
   const xorData = new Uint8Array(16 + reversed.length);
   xorData.set(xor115(reversed, G_KEY_L), 16);
-  return Buffer.from(rsaEncryptWithPubkey(xorData)).toString("base64");
+  return base64EncodeStd(rsaEncryptWithPubkey(xorData));
 }
 
 function m115XorDeriveKey(seed: Uint8Array, size: number): Uint8Array {
@@ -185,7 +185,7 @@ function m115RsaDecrypt(data: Uint8Array): Uint8Array {
 
 /** Generate a fresh 16-byte ephemeral key for one m115 request/response pair. */
 export function m115GenerateKey(): Uint8Array {
-  return Uint8Array.from(randomBytes(16));
+  return randomBytes(16);
 }
 
 /** Encode a request payload for 115's proapi `app/chrome/downurl` endpoint; returns base64. */
@@ -198,7 +198,7 @@ export function m115Encode(input: Uint8Array, key: Uint8Array): string {
   const step1 = xor115(input, m115XorDeriveKey(key, 4)).reverse();
   const step2 = xor115(step1, G_KEY_L);
   buf.set(step2, 16);
-  return Buffer.from(m115RsaEncrypt(buf)).toString("base64");
+  return base64EncodeStd(m115RsaEncrypt(buf));
 }
 
 /** Decode a base64 response `data` payload from 115's `app/chrome/downurl` endpoint. */
@@ -206,7 +206,7 @@ export function m115Decode(inputBase64: string, key: Uint8Array): Uint8Array {
   if (key.length !== 16) {
     throw new Error(`m115Decode requires a 16-byte key, got ${key.length}`);
   }
-  const raw = Uint8Array.from(Buffer.from(inputBase64, "base64"));
+  const raw = base64DecodeLenient(inputBase64);
   const decrypted = m115RsaDecrypt(raw);
   if (decrypted.length < 16) {
     throw new Error(`m115Decode failed: decrypted payload too short (${decrypted.length} bytes)`);

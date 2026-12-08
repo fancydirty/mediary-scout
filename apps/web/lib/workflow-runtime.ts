@@ -89,6 +89,7 @@ import {
   provisionCategoryDirs,
   parsePan115Uid,
   createExecutorForBrand,
+  guardedManualGet,
   getStorageBrand,
   isRegisteredStorageProvider,
   shortDriveLabel,
@@ -4327,6 +4328,7 @@ async function probeStorageConnection(
     // a dead session that later wrongly freezes the drive. Both renewal steps
     // failing throws TianyiAuthError (caller freezes). rootCid unused.
     await new TianyiClient({
+      manualGet: guardedManualGet,
       sessionKey: blob.sessionKey ?? "",
       ...(blob.sessionSecret === undefined ? {} : { sessionSecret: blob.sessionSecret }),
       accessToken: blob.accessToken ?? "",
@@ -4342,7 +4344,7 @@ async function probeStorageConnection(
     // maxPages:1 守住 cheap-read 契约——验活只需第一页,不为存量大账号全量翻页。
     // 死 token → Pan123Client 抛 Pan123AuthError → registry isAuthError 冻结。
     // onCredentialRefresh 不接(client 无该 option),签名里的参数对 pan123 闲置。
-    await new Pan123Client({ token: blob.token ?? "" }).listFiles("0", { maxPages: 1 });
+    await new Pan123Client({ token: blob.token ?? "", manualGet: guardedManualGet }).listFiles("0", { maxPages: 1 });
     return;
   }
   if (provider === "quark" || provider === "uc") {

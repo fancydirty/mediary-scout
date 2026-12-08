@@ -176,6 +176,25 @@ describe("Quark & UC getDownloadUrl", () => {
     await expect(authDeadClient.getDownloadUrl({ fileId: "fid-1" })).rejects.toBeInstanceOf(QuarkAuthError);
   });
 
+  it.each([true, false])("splits folded download cookies with an Expires comma (getSetCookie=%s)", async (hasArray) => {
+    const folded = "sid=1; Expires=Wed, 21 Oct 2027 07:28:00 GMT, __puus=new";
+    const response = Response.json({ code: 0, data: [{ download_url: "https://cdn.quark.cn/movie" }] },
+      { headers: { "set-cookie": folded } });
+    Object.defineProperty(response.headers, "getSetCookie", { value: hasArray ? () => [folded] : undefined });
+    const transport = vi.fn(async () => response);
+    vi.stubGlobal("fetch", transport);
+    try {
+      const client = new QuarkCookieClient({ cookie: "__puus=old", credentials: "omit" });
+      await expect(client.getDownloadUrl({ fileId: "file" })).resolves.toMatchObject({ headers: { Cookie: "__puus=new; sid=1" } });
+      expect(transport).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ credentials: "omit" }));
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("preserves the stream cookie on malformed empty Max-Age= but not a valid zero", () => {
+    expect(mergeCookies("__puus=old", ["__puus=; Max-Age= "])).toBe("__puus=old");
+    expect(mergeCookies("__puus=old", ["__puus=; Max-Age=+0"])).toBe("");
+  });
+
   it("mergeCookies preserves valid cookies on empty Set-Cookie values and removes expired ones", () => {
     const merged = mergeCookies("a=1; b=2; c=3", [
       "a=; Path=/",

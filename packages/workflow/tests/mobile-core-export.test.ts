@@ -1,0 +1,151 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cp, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import vector from "./fixtures/mobile-core-golden-vectors.json" with { type: "json" };
+
+type Sync = typeof import("../src/sync/index.js");
+type DirectPlay = typeof import("../src/direct-play/index.js");
+const exec = promisify(execFile);
+const exporter = resolve("scripts/export-mobile-core.mjs");
+const fromHex = (hex: string) => Uint8Array.from(Buffer.from(hex, "hex"));
+const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
+
+// Import real files built by a separate process rather than asking Vite to
+// re-bundle the export and potentially hide a broken subpath or chunk import.
+const importOutput = async <T>(file: string) => await import(/* @vite-ignore */ pathToFileURL(file).href) as T;
+
+describe("generated @mediary/core package", () => {
+  let out: string;
+  let temp: string;
+  beforeAll(async () => {
+    const staging = resolve("node_modules/.cache");
+    await mkdir(staging, { recursive: true });
+    temp = await mkdtemp(join(staging, "mobile-export-test-"));
+    out = join(temp, "marked");
+    await mkdir(out);
+    await writeFile(join(out, ".mediary-core-target"), "test fixture\n");
+    const result = await exec(process.execPath, [exporter, "--out", out]);
+    expect(result.stdout).toMatch(/AST gate passed/);
+  }, 30_000);
+  afterAll(async () => { if (temp) await rm(temp, { recursive: true, force: true }); });
+
+  it("has isolated ESM exports, reproducible bytes, and a runnable real-Worker testing subpath", async () => {
+    const pkg = JSON.parse(await readFile(join(out, "package.json"), "utf8"));
+    expect(pkg).toMatchObject({ name: "@mediary/core", type: "module", dependencies: {},
+      exports: { "./sync": { default: "./sync.js" }, "./direct-play": { default: "./direct-play.js" }, "./testing": { default: "./testing.js" } },
+    });
+    expect((await exec(process.execPath, [exporter, "--out", out, "--check"])).stdout).toMatch(/verified.*AST gate passed/);
+    const check = await exec(process.execPath, ["--input-type=module", "-e", `
+      import { createInProcessSyncWorker, MEDIARY_CORE_TESTING_ONLY_SENTINEL } from './testing.js';
+      import { deriveVaultKeys, MediarySyncHttpClient } from './sync.js';
+      const worker = createInProcessSyncWorker();
+      try {
+        const keys = await deriveVaultKeys(new Uint8Array(32));
+        const client = new MediarySyncHttpClient('https://example.com', keys, worker.transport);
+        console.log(MEDIARY_CORE_TESTING_ONLY_SENTINEL, (await client.hello()).protocol, (await client.status()).exists);
+      } finally { worker.close(); }
+    `], { cwd: out });
+    expect(check.stdout.trim()).toBe("__MEDIARY_CORE_TESTING_ONLY_DO_NOT_SHIP__ 1 false");
+    await expect(exec(process.execPath, [exporter, "--out", join(temp, "unmarked")])).rejects.toThrow(/Refusing unmarked/);
+  }, 30_000);
+
+  it.each(["directory", "unowned file"])("rejects a colliding %s without writing anything", async kind => {
+    const target = join(temp, kind);
+    await mkdir(target);
+    await writeFile(join(target, ".mediary-core-target"), "test fixture\n");
+    const collision = join(target, "sync.js");
+    if (kind === "directory") await mkdir(collision);
+    else await writeFile(collision, "original content");
+    await expect(exec(process.execPath, [exporter, "--out", target])).rejects.toThrow(/Unexpected file in mobile export target: sync.js/);
+    expect((await readdir(target)).sort()).toEqual([".mediary-core-target", "sync.js"]);
+    if (kind !== "directory") expect(await readFile(collision, "utf8")).toBe("original content");
+  }, 30_000);
+
+  it("recovers an interrupted publication without treating newer owned chunks as foreign files", async () => {
+    const target = join(temp, "interrupted");
+    await cp(out, target, { recursive: true });
+    const pending = join(target, ".mediary-core-publication");
+    await mkdir(pending);
+    const intermediate = "export const partiallyPublished = true;\n";
+    const owned = createHash("sha256").update(intermediate).digest("hex");
+    await writeFile(join(pending, "plan.json"), JSON.stringify({ files: { "sync.js": [owned], "stale-module.js": [owned] } }));
+    await writeFile(join(target, "sync.js"), intermediate);
+    await writeFile(join(target, "stale-module.js"), intermediate);
+    await expect(exec(process.execPath, [exporter, "--out", target])).resolves.toMatchObject({ stdout: expect.stringContaining("AST gate passed") });
+    await expect(exec(process.execPath, [exporter, "--out", target, "--check"])).resolves.toMatchObject({ stdout: expect.stringContaining("verified") });
+  }, 30_000);
+
+  it("tests the emitted crypto/AAD, decoding, big IDs and provider vectors, not just fixture contents", async () => {
+    const sync = await importOutput<Sync>(join(out, "sync.js"));
+    const direct = await importOutput<DirectPlay>(join(out, "direct-play.js"));
+    expect(JSON.parse(await readFile(join(out, "fixtures/golden-vectors.json"), "utf8"))).toEqual(vector);
+    const master = fromHex(vector.masterKeyHex);
+    const keys = await sync.deriveVaultKeys(master);
+    expect(keys).toMatchObject({ vaultId: vector.vaultId, authToken: vector.authToken, authHash: vector.authHash });
+    expect(hex(keys.kRecord)).toBe(vector.recordRootHex);
+    expect(hex(keys.kBlob)).toBe(vector.blobRootHex);
+    const random = vi.spyOn(crypto, "getRandomValues").mockImplementation(array => {
+      const bytes = array as Uint8Array;
+      bytes.set(fromHex(bytes.length === 16 ? vector.nonceFixture.saltHex : vector.nonceFixture.ivHex));
+      return array;
+    });
+    try {
+      const offset = fromHex(vector.nonzeroOffsetBlob.backingHex).subarray(...vector.nonzeroOffsetBlob.subarray as [number, number]);
+      for (const [blob, bytes] of [[vector.emptyBlob, new Uint8Array()], [vector.nonzeroOffsetBlob, offset]] as const) {
+        expect(hex(bytes)).toBe(blob.plaintextHex);
+        expect(await sync.sha256Hex(bytes)).toBe(blob.sha256);
+        expect(await sync.deriveBlobId(keys.kId, blob.sha256)).toBe(blob.blobId);
+        const sealed = await sync.sealSyncBlob(keys, blob.blobId, bytes);
+        expect(sealed).toHaveLength(blob.envelopeBytes);
+        expect(hex(sealed.subarray(29))).toBe(blob.ciphertextAndTagHex);
+        expect(sync.bytesToBase64Url(sealed)).toBe(blob.envelopeBase64Url);
+        await expect(sync.openSyncBlob(keys, blob.blobId, sealed, blob.sha256)).resolves.toEqual(bytes);
+        await expect(sync.openSyncBlob(keys, `${blob.blobId}x`, sealed)).rejects.toMatchObject({ name: "SyncCryptoError" });
+      }
+      const { aad: _aad, ct, ...record } = vector.record;
+      const coll = "title" as const;
+      expect(await sync.deriveEntityKey(keys.kId, coll, record.logicalKey)).toBe(record.ek);
+      expect(await sync.sealSyncRecord(keys, { ...record, coll })).toBe(ct);
+      await expect(sync.openSyncRecord(keys, { ...record, coll, rev: record.targetRev, ct })).resolves.toMatchObject({ payload: record.payload });
+      await expect(sync.openSyncRecord(keys, { ...record, coll, rev: record.targetRev + 1, ct })).rejects.toMatchObject({ name: "SyncCryptoError" });
+    } finally { random.mockRestore(); }
+    expect(sync.formatSyncPairingUri(master, vector.pairing.serverUrl)).toBe(vector.pairing.uri);
+    expect(sync.parseSyncPairingUri(vector.pairing.uri).masterBytes).toEqual(master);
+    expect(() => direct.utf8Decode(fromHex(vector.malformedUtf8.hex), { fatal: true })).toThrow();
+    expect(direct.crc32(direct.utf8Encode(vector.crc32.utf8))).toBe(vector.crc32.unsigned);
+    expect(direct.signPath(vector.signPath.path, vector.signPath)).toEqual({ k: vector.signPath.k, v: vector.signPath.v });
+    expect(await direct.hmacSha1HexUpper(vector.hmacSha1.key, vector.hmacSha1.message)).toBe(vector.hmacSha1.hexUpper);
+    expect(hex(direct.base64DecodeLenient(vector.base64.input))).toBe(vector.base64.hex);
+    expect(direct.base64EncodeStd(fromHex(vector.base64.hex))).toBe(vector.base64.standard);
+    expect(hex(direct.m115Decode(vector.m115.ciphertext, fromHex(vector.m115.requestKeyHex)))).toBe(vector.m115.plaintextHex);
+    for (const parse of [direct.parsePan115Json, direct.parseTianyiJson, direct.parsePan123Json]) {
+      expect(parse(vector.bigId.json)).toEqual({ fileId: vector.bigId.value });
+    }
+    expect(() => direct.parsePan115Json('{"fid":1.2345678901234568e17}')).toThrow(/NOT_INTEGER_LITERAL/);
+    const cookie = vector.quarkCookie;
+    expect(direct.mergeCookies(cookie.base, direct.splitSetCookieHeader(cookie.folded))).toBe(cookie.afterFolded);
+    expect(direct.mergeCookies(cookie.base, [cookie.malformedMaxAge])).toBe(cookie.base);
+  });
+});
+
+it("rejects the negative AST fixtures before they can enter an export", async () => {
+  const { assertPortableJavaScript } = await importOutput<{ assertPortableJavaScript: (source: string, path: string) => Set<string> }>(exporter);
+  for (const [source, message] of [
+    ["export const x = Buffer.from('x')", /free identifier Buffer/],
+    ["export * from 'node:fs'", /external/],
+    ["export const x = () => import('node:fs')", /external/],
+    ["export const x = AbortSignal.timeout(1)", /AbortSignal.timeout/],
+    ["export const x = globalThis.AbortSignal['any']([])", /AbortSignal.any/],
+    ["const { Buffer: Bytes } = globalThis; export { Bytes }", /global Buffer/],
+    ["const { timeout } = AbortSignal; export { timeout }", /AbortSignal.timeout/],
+    ["export const x = /(?<!x)y/", /lookbehind/],
+    ["export const x = new RegExp('(?<=x)y')", /lookbehind/],
+    ["export const x = import.meta.url", /import.meta/],
+    ["export const x = '__MEDIARY_CORE_TESTING_ONLY_DO_NOT_SHIP__'", /sentinel/],
+  ] as const) expect(() => assertPortableJavaScript(source, "bad.js")).toThrow(message);
+  expect(() => assertPortableJavaScript("const Buffer = 1; export const data = { Buffer, process: 'a field' }", "ok.js")).not.toThrow();
+});

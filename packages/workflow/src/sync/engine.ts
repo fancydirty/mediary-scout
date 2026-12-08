@@ -2,7 +2,7 @@ import {
   hashSyncEnvelope, type LocalSyncRecord, type RemoteSyncApplication, type SyncApplyBatch, type SyncCheckpoint,
   type SyncStorageAdapter,
 } from "./adapter.js";
-import { MediarySyncHttpClient, SYNC_BATCH_LIMIT, SyncHttpError, type DevicePresence, type SyncBatchWrite, type SyncStoredRecord } from "./client.js";
+import { MAX_ENCRYPTED_BLOB_BYTES, MediarySyncHttpClient, SYNC_BATCH_LIMIT, SyncHttpError, type DevicePresence, type SyncBatchWrite, type SyncStoredRecord } from "./client.js";
 import { assertDeviceNotTombstoned, openSyncBlob, openSyncRecord, sealSyncBlob, sealSyncRecord, SyncCryptoError, type SyncEnvelope } from "./codec.js";
 import { sanitizeDriveEnvelope } from "./drive.js";
 import { advanceHlcLocal, deriveBlobId, deriveDeviceSlot, deriveEntityKey, isSyncCollection, receiveHlcRemote, type Hlc, type SyncCollection } from "./identity.js";
@@ -14,7 +14,6 @@ import {
 
 const MAX_RETRY_ROUNDS = 3;
 const MAX_RECORD_BYTES = 262_144;
-const DEFAULT_MAX_BLOB_BYTES = 20 * 1024 * 1024 + 64;
 const MAX_BATCH_CT_BYTES = 4 * 1024 * 1024;
 
 export class SyncVaultResetError extends Error {
@@ -110,14 +109,25 @@ const applyBatch = (adapter: SyncStorageAdapter, work: PageWork, checkpoint: Syn
 
 type SlotHeader = { deviceSlot: string };
 
+/** Fetch an encrypted subtitle by its plaintext address and authenticate both
+ * the wire envelope (including its AAD) and the resulting plaintext digest. */
+export async function downloadSyncBlob({ client, keys, sha256, deviceSlot }: Pick<SyncCycleOptions, "client" | "keys"> & {
+  sha256: string; deviceSlot?: string;
+}): Promise<Uint8Array> {
+  assertVault({ client, keys });
+  if (!/^[a-f0-9]{64}$/.test(sha256)) throw new SyncCryptoError("Invalid subtitle content address");
+  const blobId = await deriveBlobId(keys.kId, sha256);
+  const envelope = await client.getBlob(blobId, deviceSlot === undefined ? undefined : { deviceSlot })
+    .catch((error: unknown) => { throw mapSyncHttpError(error); });
+  return openSyncBlob(keys, blobId, envelope, sha256);
+}
+
 async function reconcile(options: SyncCycleOptions, slot: SlotHeader, work: PageWork, coll: SyncCollection, ek: string, remote: SyncStoredRecord): Promise<RemoteSyncApplication> {
   const { adapter, keys, client } = options;
   const decoded = await recordEnvelope(keys, coll, ek, remote);
   const sha256 = subtitleHash(coll, decoded);
-  if (sha256 && !work.blobs.has(sha256) && await adapter.hasBlob?.(sha256) !== true) {
-    const blobId = await deriveBlobId(keys.kId, sha256);
-    const envelope = await client.getBlob(blobId, slot).catch((error: unknown) => { throw mapSyncHttpError(error); });
-    work.blobs.set(sha256, await openSyncBlob(keys, blobId, envelope, sha256));
+  if (sha256 && !work.blobs.has(sha256) && await adapter.deferBlob?.(sha256) !== true && await adapter.hasBlob?.(sha256) !== true) {
+    work.blobs.set(sha256, await downloadSyncBlob({ client, keys, sha256, ...slot }));
   }
   const local = await adapter.getLocalRecord(coll, decoded.logicalKey);
   const localEnvelope = local && exportEnvelope(coll, local.envelope);
@@ -136,7 +146,7 @@ async function reconcile(options: SyncCycleOptions, slot: SlotHeader, work: Page
 }
 
 async function ensureRemoteBlob(
-  { keys, client, adapter, maxBlobBytes = DEFAULT_MAX_BLOB_BYTES }: SyncCycleOptions, slot: SlotHeader, sha256: string, vaultExists: boolean,
+  { keys, client, adapter, maxBlobBytes = MAX_ENCRYPTED_BLOB_BYTES }: SyncCycleOptions, slot: SlotHeader, sha256: string, vaultExists: boolean,
 ): Promise<{ oversized: true } | { oversized: false; serverTime?: number }> {
   const blobId = await deriveBlobId(keys.kId, sha256);
   if (vaultExists) {

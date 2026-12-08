@@ -1,3 +1,4 @@
+import { randomUuid } from "../portable-bytes.js";
 import { SyncHttpError, type MediarySyncHttpClient } from "./client.js";
 import { openSyncRecord, sealSyncRecord, type SyncEnvelope } from "./codec.js";
 import { mapSyncHttpError, SyncVaultResetError } from "./engine.js";
@@ -107,7 +108,7 @@ export function isTicketClaimLive(ticket: AcquireTicketPayload, serverNowMs: num
 }
 
 export function generateClaimNonce(): string {
-  return globalThis.crypto.randomUUID();
+  return randomUuid();
 }
 
 export type CasLeaseOutcome =

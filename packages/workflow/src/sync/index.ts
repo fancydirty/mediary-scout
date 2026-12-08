@@ -2,6 +2,11 @@ export * from "./adapter.js";
 export * from "./client.js";
 export * from "./codec.js";
 export * from "./engine.js";
+export * from "./drive-credentials.js";
+export {
+  authorReplicaRecord, EnvelopeReplicaAdapter, ReplicaRaceError, type ReplicaAuthorInput,
+  type ReplicaBlobs, type ReplicaHooks, type ReplicaReader, type ReplicaRow, type ReplicaStore, type ReplicaWriter,
+} from "./replica.js";
 export * from "./identity.js";
 export {
   base64UrlToBytes, bytesToBase64Url, deriveVaultKeys, formatMasterSyncKey, formatSyncPairingUri, generateMasterSyncKey,

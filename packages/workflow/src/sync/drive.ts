@@ -25,7 +25,7 @@ function stripStreamCookie(cookie: string): string {
 
 function cookieCredentialForSync(parsed: object): string {
   const { cookie, meta } = parsed as { cookie?: unknown; meta?: unknown };
-  if (typeof cookie !== "string" || !Object.hasOwn(parsed, "cookie")) throw new TypeError("Expected a sync cookie credential");
+  if (typeof cookie !== "string" || !Object.prototype.hasOwnProperty.call(parsed, "cookie")) throw new TypeError("Expected a sync cookie credential");
   // Quark/UC bindings use only a Cookie header. Do not sync alternate or
   // streaming credentials hidden among arbitrary JSON fields or metadata.
   const metadata = meta && typeof meta === "object" ? meta as Record<string, unknown> : {};

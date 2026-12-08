@@ -1,3 +1,4 @@
+import { withRequestTimeout } from "../fetch-with-timeout.js";
 import { readResponseBytes } from "../web-response.js";
 import type { Hlc, SyncCollection } from "./identity.js";
 import { validateSyncServerUrl, type VaultKeys } from "./key.js";
@@ -80,34 +81,35 @@ type DeviceSlotOptions = { deviceSlot?: string };
 export interface SyncHttpClientOptions extends DeviceSlotOptions {
   /** For explicitly trusted deployments only. Never opt in based on a pairing URL. */
   allowInsecureHttp?: boolean;
+  /** Only for a legacy transport that enforces its own size limit before it
+   * buffers control responses. Subtitle downloads always require streaming. */
+  trustSizedControlResponses?: boolean;
 }
 const ERROR_BODY_LIMIT = 1024;
+// A legitimate CAS conflict can carry an entire maximum-sized encrypted record.
+const CONFLICT_BODY_LIMIT = 262_144 + 4_096;
+export const MAX_ENCRYPTED_BLOB_BYTES = 20 * 1024 * 1024 + 64;
+const BLOB_DOWNLOAD_TIMEOUT_MS = 60_000;
 const knownErrorCode = (value: unknown): SyncErrorCode | null =>
   (SYNC_ERROR_CODES as readonly unknown[]).includes(value) ? value as SyncErrorCode : null;
+const headerErrorCode = (response: Response) => knownErrorCode(response.headers.get("X-Mediary-Sync-Error"));
 
-async function readErrorCode(response: Response): Promise<SyncErrorCode | null> {
-  const header = response.headers.get("X-Mediary-Sync-Error");
-  if (header !== null) return knownErrorCode(header);
-  if (!response.body) return null;
-  const reader = response.body.getReader();
+async function readBoundedJson(response: Response, maxBytes: number, allowSizedControl: boolean, signal?: AbortSignal): Promise<unknown> {
   try {
-    const bytes = new Uint8Array(ERROR_BODY_LIMIT);
-    let offset = 0;
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (value.byteLength > bytes.length - offset) return null;
-      bytes.set(value, offset);
-      offset += value.byteLength;
-    }
-    const body = JSON.parse(new TextDecoder().decode(bytes.subarray(0, offset))) as { error?: unknown } | null;
-    return knownErrorCode(body?.error);
+    const bytes = await readResponseBytes(response, maxBytes, { allowSizedControl, ...(signal ? { signal } : {}) });
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
   } catch {
     return null;
-  } finally {
-    // Do not block on cancelling a branch of a cloned response stream.
-    void reader.cancel().catch(() => undefined);
   }
+}
+
+function bodyErrorCode(body: unknown): SyncErrorCode | null {
+  return body && typeof body === "object" && "error" in body ? knownErrorCode(body.error) : null;
+}
+
+async function readErrorCode(response: Response, allowSizedControl: boolean, signal?: AbortSignal): Promise<SyncErrorCode | null> {
+  const header = response.headers.get("X-Mediary-Sync-Error");
+  return header === null ? bodyErrorCode(await readBoundedJson(response, ERROR_BODY_LIMIT, allowSizedControl, signal)) : knownErrorCode(header);
 }
 
 function validateDeviceSlot(slot: string): string {
@@ -120,6 +122,7 @@ export class MediarySyncHttpClient {
   readonly vaultId: string;
   readonly #authToken: string;
   private readonly deviceSlot: string | undefined;
+  private readonly allowSizedControl: boolean;
 
   constructor(serverUrl: string, keys: AuthKeys, private readonly transport: typeof fetch = globalThis.fetch.bind(globalThis), options?: SyncHttpClientOptions) {
     const url = validateSyncServerUrl(serverUrl);
@@ -131,10 +134,11 @@ export class MediarySyncHttpClient {
     this.server = url.href.replace(/\/+$/, "");
     this.vaultId = keys.vaultId;
     this.#authToken = keys.authToken;
+    this.allowSizedControl = options?.trustSizedControlResponses === true;
     this.deviceSlot = options?.deviceSlot === undefined ? undefined : validateDeviceSlot(options.deviceSlot);
   }
 
-  private request(path: string, method: string, config?: DeviceSlotOptions & { json?: unknown; bytes?: Uint8Array }, authenticated = true) {
+  private request(path: string, method: string, config?: DeviceSlotOptions & { json?: unknown; bytes?: Uint8Array; signal?: AbortSignal }, authenticated = true) {
     const headers: Record<string, string> = {};
     if (authenticated) {
       headers.Authorization = `Bearer ${this.#authToken}`;
@@ -149,16 +153,18 @@ export class MediarySyncHttpClient {
       headers["Content-Type"] = "application/octet-stream";
       body = new Uint8Array(config.bytes);
     }
-    return this.transport(`${this.server}${path}`, { method, headers, body, redirect: "error", credentials: "omit" });
+    return this.transport(`${this.server}${path}`, { method, headers, body, redirect: "error", credentials: "omit",
+      ...(config?.signal ? { signal: config.signal } : {}),
+    });
   }
 
   private vaultPath(suffix = ""): string { return `/v1/vaults/${encodeURIComponent(this.vaultId)}${suffix}`; }
   private recordPath(coll: SyncCollection, ek: string): string { return this.vaultPath(`/records/${coll}/${encodeURIComponent(ek)}`); }
   private blobPath(blobId: string): string { return this.vaultPath(`/blobs/${encodeURIComponent(blobId)}`); }
 
-  private async check(response: Response, allowed?: number): Promise<void> {
+  private async check(response: Response, allowed?: number, signal?: AbortSignal): Promise<void> {
     if (!response.ok && response.status !== allowed) {
-      throw new SyncHttpError(response.status, response.headers.get("Retry-After"), await readErrorCode(response));
+      throw new SyncHttpError(response.status, response.headers.get("Retry-After"), await readErrorCode(response, this.allowSizedControl, signal));
     }
   }
 
@@ -166,15 +172,20 @@ export class MediarySyncHttpClient {
     const received = await response;
     await this.check(received, allowed);
     if (!received.ok && received.status === 409) {
-      // A revision conflict is a normal CAS reply; a coded 409 (e.g. vault_reset) is not.
-      const code = await readErrorCode(received.clone());
-      const error = new SyncHttpError(received.status, received.headers.get("Retry-After"), code);
-      if (code && code !== "conflict") {
-        void received.body?.cancel().catch(() => undefined);
-        throw error;
+      // Read exactly once: a revision conflict is a CAS reply, not an HTTP error
+      // envelope. Native fetch doesn't always implement Response.clone().
+      const header = headerErrorCode(received);
+      const retryAfter = received.headers.get("Retry-After");
+      if (header && header !== "conflict") {
+        void received.body?.cancel?.().catch(() => undefined);
+        throw new SyncHttpError(409, retryAfter, header);
       }
-      const result: unknown = await received.json().catch(() => { throw error; });
-      if (!result || typeof result !== "object" || !("ok" in result) || result.ok !== false || !("conflict" in result)) throw error;
+      const result = await readBoundedJson(received, CONFLICT_BODY_LIMIT, this.allowSizedControl);
+      const code = bodyErrorCode(result) ?? header;
+      if ((code && code !== "conflict") || !result || typeof result !== "object" || !("ok" in result) || result.ok !== false ||
+          !("conflict" in result) || !("serverTime" in result) || !Number.isSafeInteger(result.serverTime)) {
+        throw new SyncHttpError(409, retryAfter, code);
+      }
       return result as T;
     }
     return await received.json() as T;
@@ -225,9 +236,15 @@ export class MediarySyncHttpClient {
     return response.status !== 404;
   }
   async getBlob(blobId: string, options?: DeviceSlotOptions) {
-    const response = await this.request(this.blobPath(blobId), "GET", options);
-    await this.check(response);
-    return readResponseBytes(response);
+    return withRequestTimeout(BLOB_DOWNLOAD_TIMEOUT_MS, undefined, async signal => {
+      const response = await this.request(this.blobPath(blobId), "GET", { ...options, signal });
+      if (signal.aborted) {
+        void response.body?.cancel().catch(() => undefined);
+        throw signal.reason;
+      }
+      await this.check(response, undefined, signal);
+      return readResponseBytes(response, MAX_ENCRYPTED_BLOB_BYTES, { signal });
+    });
   }
   putBlob(blobId: string, bytes: Uint8Array, options?: DeviceSlotOptions) {
     return this.json<{ ok: true; sizeBytes: number; serverTime: number }>(this.request(this.blobPath(blobId), "PUT", { ...options, bytes }));
