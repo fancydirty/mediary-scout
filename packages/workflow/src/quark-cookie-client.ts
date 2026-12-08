@@ -96,6 +96,7 @@ export const UC_PROFILE: CloudDriveProfile = {
 };
 
 const DEFAULT_LIST_PAGE_SIZE = 50;
+const MAX_AUTO_LIST_PAGES = 100;
 const DEFAULT_POLL_ATTEMPTS = 12;
 const DEFAULT_POLL_DELAY_MS = 800;
 const DEFAULT_HTTP_TIMEOUT_MS = 20_000;
@@ -205,17 +206,9 @@ export class QuarkCookieClient {
     this.pollDelayMs = options.pollDelayMs ?? DEFAULT_POLL_DELAY_MS;
   }
 
-  /** Immediate children of a directory (file/sort, one page; size covers a media leaf). */
+  /** Immediate children of a directory; auto-paginate unless `page` is specified. */
   async listItems(input: { directoryId: string; page?: number; size?: number }): Promise<QuarkItem[]> {
-    const response = await this.getJson("/1/clouddrive/file/sort", [
-      ["pdir_fid", input.directoryId],
-      ["_page", String(input.page ?? 1)],
-      ["_size", String(input.size ?? DEFAULT_LIST_PAGE_SIZE)],
-      ["_fetch_total", "1"],
-      ["_sort", "file_type:asc,updated_at:desc"],
-    ]);
-    const data = unwrap(response, this.errCode("LIST_ITEMS_FAILED"));
-    return listFrom(data);
+    return this.listPages("/1/clouddrive/file/sort", [["pdir_fid", input.directoryId]], "LIST_ITEMS_FAILED", input);
   }
 
   /** A single file/directory's identity incl. its immediate parent (pdir_fid).
@@ -261,7 +254,7 @@ export class QuarkCookieClient {
     return stoken;
   }
 
-  /** Step 2: list the files inside a share (each carries share_fid_token for save). */
+  /** Step 2: list share files and their save tokens; auto-paginate unless `page` is specified. */
   async listShareDetail(input: {
     pwd_id: string;
     stoken: string;
@@ -269,20 +262,14 @@ export class QuarkCookieClient {
     page?: number;
     size?: number;
   }): Promise<QuarkShareItem[]> {
-    const response = await this.getJson("/1/clouddrive/share/sharepage/detail", [
+    return this.listPages("/1/clouddrive/share/sharepage/detail", [
       ["pwd_id", input.pwd_id],
       ["stoken", input.stoken],
       ["pdir_fid", input.pdirFid ?? "0"],
       ["force", "0"],
-      ["_page", String(input.page ?? 1)],
-      ["_size", String(input.size ?? DEFAULT_LIST_PAGE_SIZE)],
       ["_fetch_banner", "0"],
       ["_fetch_share", "0"],
-      ["_fetch_total", "1"],
-      ["_sort", "file_type:asc,updated_at:desc"],
-    ]);
-    const data = unwrap(response, this.errCode("SHARE_DETAIL_FAILED"));
-    return listFrom(data) as QuarkShareItem[];
+    ], "SHARE_DETAIL_FAILED", input);
   }
 
   /** Step 3: save selected share files into a destination directory; returns task_id. */
@@ -444,6 +431,67 @@ export class QuarkCookieClient {
       ...(Number.isFinite(fileSize) && fileSize > 0 ? { fileSize } : {}),
       ttlMs: 10 * 60 * 1000,
     };
+  }
+
+  private async listPages(
+    path: string,
+    params: Array<[string, string]>,
+    failureSuffix: string,
+    input: { page?: number; size?: number },
+  ): Promise<QuarkItem[]> {
+    const pageSize = input.size ?? DEFAULT_LIST_PAGE_SIZE;
+    const failureCode = this.errCode(failureSuffix);
+    const fetchPage = async (page: number) => {
+      const response = await this.getJson(path, [
+        ...params,
+        ["_page", String(page)],
+        ["_size", String(pageSize)],
+        ["_fetch_total", "1"],
+        ["_sort", "file_type:asc,updated_at:desc"],
+      ]);
+      const list = recordValue(unwrap(response, failureCode), "list");
+      return { list, total: recordValue(recordValue(response, "metadata"), "_total") };
+    };
+    if (input.page !== undefined) {
+      const { list } = await fetchPage(input.page);
+      return arrayValue(list).filter(isRecord) as QuarkItem[];
+    }
+
+    const items: QuarkItem[] = [];
+    const seenFids = new Set<string>();
+    let rawCount = 0;
+    let total: number | undefined;
+    for (let page = 1; page <= MAX_AUTO_LIST_PAGES; page += 1) {
+      const { list, total: reported } = await fetchPage(page);
+      if (!Array.isArray(list)) throw new Error(`${failureCode}: missing data.list on page ${page}`);
+      if (typeof reported === "number" && Number.isInteger(reported) && reported >= 0) total = reported;
+
+      const priorCount = items.length;
+      for (const item of list as unknown[]) {
+        if (!isRecord(item) || Array.isArray(item)) throw new Error(`${failureCode}: malformed data.list entry on page ${page}`);
+        const fid = stringValue(item.fid);
+        if (fid) {
+          if (seenFids.has(fid)) continue;
+          seenFids.add(fid);
+        }
+        items.push(item);
+      }
+      // Stop on an empty or replayed page. Do not return a partial directory or
+      // share as complete when the server explicitly says there are more items.
+      if (items.length === priorCount) {
+        if (total !== undefined && rawCount < total) {
+          throw new Error(`${failureCode}: incomplete listing on page ${page} (${rawCount}/${total} entries)`);
+        }
+        return items;
+      }
+
+      // `_total` describes the server's raw listing, not our deduplicated output.
+      rawCount += list.length;
+      if (total === undefined ? list.length < pageSize : rawCount >= total) return items;
+    }
+
+    // Partial success could cause a transfer to omit files or cleanup to see a false empty directory.
+    throw new Error(`${this.errCode("LIST_PAGE_LIMIT")}: ${path} exceeded ${MAX_AUTO_LIST_PAGES} pages`);
   }
 
   private async getJson(path: string, params: Array<[string, string]>): Promise<unknown> {
@@ -643,10 +691,6 @@ function isAuthFailure(code: number, message: string): boolean {
 
 function responseMessage(response: unknown): string {
   return stringValue(recordValue(response, "message") ?? recordValue(response, "msg"));
-}
-
-function listFrom(data: unknown): QuarkItem[] {
-  return arrayValue(recordValue(data, "list")).filter(isRecord) as QuarkItem[];
 }
 
 function normalizeCookie(cookie: string | undefined): string {

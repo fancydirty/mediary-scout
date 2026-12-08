@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { APICallError } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import {
   createLlmPlaybackIndexMapper,
@@ -29,7 +30,115 @@ const BASE_INPUT: PlaybackIndexMapperInput = {
   ],
 };
 
+const VALID_MAPPING = {
+  episodeCode: "S01E01", videoFileIds: ["180000000000000001"], subtitleFileIds: [],
+};
+const ANSWER_JSON = JSON.stringify({ mappings: [VALID_MAPPING] });
+const DRAFT_JSON = JSON.stringify({ mappings: [{ ...VALID_MAPPING, episodeCode: "S01E02" }] });
+const THINK_BLOCK = `<think>\nTentative draft:\n\`\`\`json\n${DRAFT_JSON}\n\`\`\`\n</think>`;
+
+function waitingModel() {
+  return new MockLanguageModelV3({
+    doGenerate: async ({ abortSignal }) => {
+      if (!abortSignal) throw new Error("Missing mapper abort signal");
+      abortSignal.throwIfAborted();
+      return new Promise((_, reject) => {
+        abortSignal.addEventListener("abort", () => reject(abortSignal.reason), { once: true });
+      });
+    },
+  });
+}
+
 describe("playback-index-mapper — deterministic verification & LLM JSON parsing (§2.6.3)", () => {
+  it.each([
+    `${THINK_BLOCK}\n${ANSWER_JSON}`,
+    `${THINK_BLOCK}\n\`\`\`json\n${ANSWER_JSON}\n\`\`\``,
+    `思考过程：${THINK_BLOCK}\n\`\`\`json\n${ANSWER_JSON}\n\`\`\``,
+    `The draft begins with "but ${THINK_BLOCK}\n\`\`\`json\n${ANSWER_JSON}\n\`\`\``,
+    `Use [ for arrays; the draft starts with "${THINK_BLOCK}\n\`\`\`json\n${ANSWER_JSON}\n\`\`\``,
+    `<think>Consider {"note":"</think>"}\n\`\`\`json\n${DRAFT_JSON}\n\`\`\`\n</think>\n${ANSWER_JSON}`,
+    `<think>The example says "a literal </think> marker".\n\`\`\`json\n${DRAFT_JSON}\n\`\`\`\n</think>\n${ANSWER_JSON}`,
+    `Note: <think>The literal sequence is "</think> {".\n\`\`\`json\n${DRAFT_JSON}\n\`\`\`\n</think>\n\`\`\`json\n${ANSWER_JSON}\n\`\`\``,
+    `Note: <think>The marker is '</think>'.\n\`\`\`json\n${DRAFT_JSON}\n\`\`\`\n</think>\n\`\`\`json\n${ANSWER_JSON}\n\`\`\``,
+    `<think>There is an unmatched quote " here.</think>${ANSWER_JSON}`,
+    `<think>There is an unmatched quote " here.</think>${JSON.stringify({ mappings: [VALID_MAPPING], note: "</think>" })}`,
+    `<think>My incomplete draft is {"mappings": "</think>${ANSWER_JSON}`,
+    `The relay marker is "<think>".\n\`\`\`json\n${ANSWER_JSON}\n\`\`\``,
+    `{draft} discarded\n\`\`\`json\n${ANSWER_JSON}\n\`\`\``,
+    `<think>Do not emit another literal <think> marker.</think>\n${ANSWER_JSON}`,
+    `思考过程：${THINK_BLOCK}\n${ANSWER_JSON}`,
+    `\`\`\`json\n<think>brief inline reasoning</think>\n${ANSWER_JSON}\n\`\`\``,
+  ])("verifies only the JSON outside reasoning blocks (case %#)", (text) => {
+    expect(verifyPlaybackIndexMappings(BASE_INPUT, text)).toEqual({ accepted: [VALID_MAPPING], rejected: [] });
+  });
+
+  it("does not accept a draft from an unfinished reasoning block or rewrite an ID inside JSON", () => {
+    const truncated = `<think>\n\`\`\`json\n${DRAFT_JSON}\n\`\`\``;
+    expect(verifyPlaybackIndexMappings(BASE_INPUT, DRAFT_JSON).accepted).toHaveLength(1);
+    expect(verifyPlaybackIndexMappings(BASE_INPUT, truncated)).toEqual({
+      accepted: [], rejected: [{ entry: truncated, reason: "invalid_json" }],
+    });
+    for (const suffix of ["<think>suffix</think>", "<think>unmatched"]) {
+      const videoFileIds = [`180000000000000001${suffix}`];
+      const mapping = { ...VALID_MAPPING, videoFileIds };
+      const response = `${THINK_BLOCK}\n${JSON.stringify({ mappings: [mapping] })}`;
+      expect(verifyPlaybackIndexMappings(BASE_INPUT, response)).toEqual({
+        accepted: [], rejected: [{ entry: mapping, reason: "invalid_video_ids" }],
+      });
+    }
+  });
+
+  it.each([true, false])("times out after 180 seconds (caller signal provided: %s)", async (hasCallerSignal) => {
+    vi.useFakeTimers();
+    // Native AbortSignal.timeout uses timers that Vitest does not fake.
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((delay) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException("Mapper deadline", "TimeoutError")), delay);
+      return controller.signal;
+    });
+    try {
+      const model = waitingModel();
+      const callerSignal = hasCallerSignal ? new AbortController().signal : undefined;
+      const pending = createLlmPlaybackIndexMapper(model)(BASE_INPUT, callerSignal);
+      const rejected = expect(pending).rejects.toMatchObject({ name: "TimeoutError" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(timeout).toHaveBeenCalledWith(180_000);
+      const modelSignal = model.doGenerateCalls[0]?.abortSignal;
+      expect(modelSignal).toBeDefined();
+      await vi.advanceTimersByTimeAsync(179_999);
+      expect(modelSignal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await rejected;
+      expect(modelSignal?.aborted).toBe(true);
+    } finally {
+      timeout.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not multiply a budgeted mapper call with hidden SDK retries", async () => {
+    const failure = new APICallError({
+      message: "provider throttled", url: "https://example.test/v1/chat/completions",
+      requestBodyValues: {}, statusCode: 429, isRetryable: true, responseHeaders: { "retry-after-ms": "1" },
+    });
+    const model = new MockLanguageModelV3({ doGenerate: async () => { throw failure; } });
+    await expect(createLlmPlaybackIndexMapper(model)(BASE_INPUT)).rejects.toBe(failure);
+    expect(model.doGenerateCalls).toHaveLength(1);
+  });
+
+  it("honors immediate caller cancellation before and during a model call", async () => {
+    const model = waitingModel();
+    const mapper = createLlmPlaybackIndexMapper(model);
+    const controller = new AbortController();
+    const pending = mapper(BASE_INPUT, controller.signal);
+    await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+    const reason = new DOMException("Caller cancelled", "AbortError");
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    await expect(mapper(BASE_INPUT, controller.signal)).rejects.toBe(reason);
+    expect(model.doGenerateCalls).toHaveLength(1);
+  });
+
   it("verifies whitelist, role match, non-zero video size, targetEpisodeCodes, duplicate video drop, and conflicting subtitle pruning", () => {
     const verdict = verifyPlaybackIndexMappings(BASE_INPUT, {
       mappings: [

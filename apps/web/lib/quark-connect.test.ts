@@ -7,14 +7,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  */
 
 let quarkClientConstructions = 0;
+const listRequests: Array<{ provider: string; directoryId: string; page?: number }> = [];
 
 class FakeQuarkCookieClient {
   private readonly cookie: string;
-  constructor(opts: { cookie: string }) {
+  private readonly provider: string;
+  constructor(opts: { cookie: string; profile?: { key: string } }) {
     quarkClientConstructions++;
     this.cookie = opts.cookie;
+    this.provider = opts.profile?.key ?? "quark";
   }
-  async listItems(_input: { directoryId: string }) {
+  async listItems(input: { directoryId: string; page?: number }) {
+    listRequests.push({ provider: this.provider, ...input });
     if (this.cookie.includes("DEAD")) {
       throw new Error("QUARK_AUTH_FAILED: cookie dead");
     }
@@ -27,23 +31,20 @@ const prevPg = process.env.MEDIA_TRACK_POSTGRES_URL;
 const LIVE_COOKIE = "__uid=quark_uid_live; __kps=abc";
 const DEAD_COOKIE = "__uid=quark_uid_dead; __kps=DEAD";
 
-const boot = async (opts: { failProvision?: boolean } = {}) => {
+const boot = async () => {
   process.env.MEDIA_TRACK_SQLITE_PATH = ":memory:";
   delete process.env.MEDIA_TRACK_POSTGRES_URL;
   quarkClientConstructions = 0;
+  listRequests.length = 0;
   vi.resetModules();
   vi.doMock("@media-track/workflow", async () => {
     const actual = await vi.importActual<typeof import("@media-track/workflow")>("@media-track/workflow");
     return {
       ...actual,
       QuarkCookieClient: FakeQuarkCookieClient,
-      ...(opts.failProvision
-        ? {
-            createExecutorForBrand: () => {
-              throw new Error("PROVISION_BOOM: no network in test");
-            },
-          }
-        : {}),
+      createExecutorForBrand: () => {
+        throw new Error("PROVISION_BOOM: no network in test");
+      },
     };
   });
   return import("./workflow-runtime");
@@ -74,8 +75,6 @@ describe("connectQuarkCookie (C10 live-check before bind)", () => {
   });
 
   it("live cookie → binds with providerUid from __uid", async () => {
-    // Re-boot with provision stubbed to throw; warm, since beforeEach already paid the cold import.
-    rt = await boot({ failProvision: true });
     const { providerUid } = await rt.connectQuarkCookie(`  ${LIVE_COOKIE}  `);
     expect(providerUid).toBe("quark_uid_live");
     const drives = await rt.getWorkflowRepository().listConnectedStorages("acct_default");
@@ -83,6 +82,12 @@ describe("connectQuarkCookie (C10 live-check before bind)", () => {
     expect(drives[0]?.provider).toBe("quark");
     expect(drives[0]?.providerUid).toBe("quark_uid_live");
     expect((drives[0]?.payload as { cookie?: string }).cookie).toContain("__uid=quark_uid_live");
+  });
+
+  it.each(["quark", "uc"] as const)("uses only page one for the %s cookie probe", async (provider) => {
+    const connect = provider === "uc" ? rt.connectUcCookie : rt.connectQuarkCookie;
+    await connect(LIVE_COOKIE);
+    expect(listRequests).toEqual([{ provider, directoryId: "0", page: 1 }]);
   });
 
   it("re-binding the same account on a 掉线 (frozen) drive brings it back: active, reason cleared", async () => {

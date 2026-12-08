@@ -549,9 +549,10 @@ describe("Virtual Emby historical library backfill", () => {
     expect(result.cancelled).toBe(true);
     expect(result.totalSeasons).toBe(2);
     expect(result.scannedSeasons).toBe(2);
-    expect(result.indexedSeasons).toBe(1);
-    expect(result.failedSeasons).toBe(1);
+    expect(result.indexedSeasons).toBe(0);
+    expect(result.failedSeasons).toBe(2);
     expect(result.errors[0]).toMatch(/已取消/);
+    expect(await repo.listEpisodeCopies("ts_c1")).toEqual([]);
   });
 
   it("enforces identical insertEpisodeCopiesIfAbsent and compareAndSetAccountSetting semantics across InMemory and SQLite repositories", async () => {

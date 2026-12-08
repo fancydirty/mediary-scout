@@ -4345,14 +4345,10 @@ async function probeStorageConnection(
     await new Pan123Client({ token: blob.token ?? "" }).listFiles("0", { maxPages: 1 });
     return;
   }
-  if (provider === "quark") {
-    await new QuarkCookieClient({ cookie }).listItems({ directoryId: rootCid ?? "0" });
-    return;
-  }
-  if (provider === "uc") {
-    // Same family client, UC profile. A dead cookie throws the family auth error
-    // (code 31001) → registry isAuthError freezes the drive.
-    await new QuarkCookieClient({ cookie, profile: UC_PROFILE }).listItems({ directoryId: rootCid ?? "0" });
+  if (provider === "quark" || provider === "uc") {
+    // An auth probe needs only the first page; don't crawl a user's entire root.
+    const client = new QuarkCookieClient({ cookie, ...(provider === "uc" ? { profile: UC_PROFILE } : {}) });
+    await client.listItems({ directoryId: rootCid ?? "0", page: 1 });
     return;
   }
   if (provider === "pan115") {
