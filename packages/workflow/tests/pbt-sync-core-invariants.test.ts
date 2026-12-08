@@ -117,6 +117,17 @@ describe("portable key and identity wire contract", () => {
   });
 });
 
+async function recordFixture(coll: SyncCollection, ek: string, deleted: boolean, inner: unknown) {
+  const salt = new Uint8Array(16).fill(7), iv = new Uint8Array(12).fill(21);
+  const ikm = await crypto.subtle.importKey("raw", new Uint8Array(keys.kRecord), "HKDF", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt,
+    info: utf8.encode("mediary-sync/v1/record-seal") }, ikm, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv,
+    additionalData: utf8.encode(`mediary-sync/v1/record|${keys.vaultId}|${coll}|${ek}|4|${Number(deleted)}`), tagLength: 128 },
+  key, utf8.encode(JSON.stringify(inner))));
+  return { coll, ek, rev: 4, deleted, ct: bytesToBase64Url(Uint8Array.of(1, ...salt, ...iv, ...ct)) };
+}
+
 describe("authenticated record and blob framing", () => {
   it("sorts recursively, omits object undefined, and forbids non-finite or rounded integers", () => {
     expect(canonicalJsonStringify({ z: [undefined, { z: 1, a: 2 }], y: undefined, "2": "b", "10": "a" }))
@@ -145,16 +156,7 @@ describe("authenticated record and blob framing", () => {
     const coll = "title" as const;
     const logicalKey = "tv:7";
     const ek = await deriveEntityKey(keys.kId, coll, logicalKey);
-    const fixture = async (inner: unknown) => {
-      const salt = new Uint8Array(16).fill(7), iv = new Uint8Array(12).fill(21);
-      const ikm = await crypto.subtle.importKey("raw", new Uint8Array(keys.kRecord), "HKDF", false, ["deriveKey"]);
-      const key = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt,
-        info: utf8.encode("mediary-sync/v1/record-seal") }, ikm, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
-      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv,
-        additionalData: utf8.encode(`mediary-sync/v1/record|${keys.vaultId}|${coll}|${ek}|4|0`), tagLength: 128 },
-      key, utf8.encode(JSON.stringify(inner))));
-      return { coll, ek, rev: 4, deleted: false, ct: bytesToBase64Url(Uint8Array.of(1, ...salt, ...iv, ...ct)) };
-    };
+    const fixture = (inner: unknown) => recordFixture(coll, ek, false, inner);
     const inner = { v: 1, coll, ...env({ title: "one" }, 3, "alice", logicalKey) };
     expect(await openSyncRecord(keys, await fixture(inner))).toEqual(inner);
     for (const wrongInner of [{ ...inner, logicalKey: "tv:8" }, { ...inner, coll: "season" },
@@ -167,6 +169,36 @@ describe("authenticated record and blob framing", () => {
     const two = await Promise.all([sealSyncRecord(keys, sealInput), sealSyncRecord(keys, sealInput)]);
     expect(base64UrlToBytes(two[0]!).slice(1, 17)).not.toEqual(base64UrlToBytes(two[1]!).slice(1, 17));
     expect(base64UrlToBytes(two[0]!).slice(17, 29)).not.toEqual(base64UrlToBytes(two[1]!).slice(17, 29));
+  });
+
+  it("validates tombstones and merge evidence symmetrically, before drive sanitization", async () => {
+    const live = env({ title: "primary" }, 8);
+    const version = { payload: { title: "old" }, hlc: h(4), deviceId: "alice", deleted: false };
+    const tombstone = { ...version, payload: null, deleted: true };
+    const invalid = [
+      { coll: "title", envelope: { ...live, deleted: true }, wire: version.payload },
+      { coll: "drive", envelope: { ...live, deleted: true, payload: drive() }, wire: drive() },
+      { coll: "title", envelope: { ...live, payload: null, deleted: true, mergeState: [version, tombstone] }, wire: { $mediarySyncV1: [version, tombstone] } },
+      { coll: "lease", envelope: { ...live, mergeState: [version, tombstone] }, wire: { $mediarySyncV1: [version, tombstone] } },
+      { coll: "title", envelope: { ...live, mergeState: [version, { ...tombstone, payload: {} }] }, wire: { $mediarySyncV1: [version, { ...tombstone, payload: {} }] } },
+      { coll: "title", envelope: { ...live, mergeState: [version, { ...version, payload: { $mediarySyncV1: [] } }] },
+        wire: { $mediarySyncV1: [version, { ...version, payload: { $mediarySyncV1: [] } }] } },
+      { coll: "title", envelope: { ...live, mergeState: { length: 2 } }, wire: { $mediarySyncV1: { length: 2 } } },
+      { coll: "title", envelope: { ...live, mergeState: [version] }, wire: { $mediarySyncV1: [version] } },
+    ] as const;
+    for (const { coll, envelope, wire } of invalid) {
+      const ek = await deriveEntityKey(keys.kId, coll, live.logicalKey);
+      const { mergeState: _state, ...rest } = envelope as SyncEnvelope;
+      await expect(sealSyncRecord(keys, { ...(envelope as SyncEnvelope), coll, ek, targetRev: 4 })).rejects.toBeInstanceOf(SyncCryptoError);
+      const fixture = await recordFixture(coll, ek, rest.deleted, { ...rest, v: 1, coll, payload: wire });
+      await expect(openSyncRecord(keys, fixture)).rejects.toBeInstanceOf(SyncCryptoError);
+    }
+    const coll = "title", ek = await deriveEntityKey(keys.kId, coll, live.logicalKey);
+    const merged = { ...live, mergeState: [version, tombstone] };
+    const ct = await sealSyncRecord(keys, { ...merged, coll, ek, targetRev: 4 });
+    expect(await openSyncRecord(keys, { coll, ek, rev: 4, deleted: false, ct })).toEqual({ ...merged, coll, v: 1 });
+    const unframed = await recordFixture(coll, ek, true, { ...live, v: 1, coll, deleted: true, payload: null, mergeState: [version, tombstone] });
+    await expect(openSyncRecord(keys, unframed)).rejects.toBeInstanceOf(SyncCryptoError);
   });
 
   it("authenticates binary blob identity, length and optional plaintext digest", async () => {
@@ -348,8 +380,8 @@ describe("typed joins", () => {
       expect(JSON.parse(sanitizeCredentialForSync(provider, '{"cookie":"__uid=1; __puus=2","streamHeaders":{"Cookie":"stream"},"meta":{"download_headers":{"Cookie":"cdn"},"keep":42}}')))
         .toEqual({ cookie: "__uid=1", meta: { keep: 42 } });
     }
-    expect(JSON.parse(sanitizeCredentialForSync("tianyi", '{"sessionKey":"ip","sessionSecret":"secret","familySessionKey":"family","accessToken":"a","refreshToken":"r","sson":"s","meta":{"loginName":"n"}}')))
-      .toEqual({ accessToken: "a", refreshToken: "r", sson: "s", meta: { loginName: "n" } });
+    expect(JSON.parse(sanitizeCredentialForSync("tianyi", '{"sessionKey":"ip","sessionSecret":"secret","familySessionKey":"family","familySessionSecret":"familySecret","accessToken":"a","refreshToken":"r","sson":"s","meta":{"loginName":"n"},"sessions":[{"FamilySessionSECRET":"nested-secret","keep":true}]}')))
+      .toEqual({ accessToken: "a", refreshToken: "r", sson: "s", meta: { loginName: "n" }, sessions: [{ keep: true }] });
     expect(() => sanitizeCredentialForSync("tianyi", "sessionKey=unstructured")).toThrow();
     const tuple = '{ "accessToken": "a", "refreshToken": "b", "deviceId": "did" }';
     expect(sanitizeCredentialForSync("guangya", tuple)).toBe(tuple);
@@ -565,14 +597,38 @@ describe("engine against the exact Worker HTTP contract", () => {
     await a.edit("setting", env({ value: "new" }, 5, "alice", "present"), 8);
     await a.edit("setting", env(null, 6, "alice", "gone", true), 7);
     const result = await sync(relay, a, "alice");
-    expect(result).toMatchObject({ pushed: 1, remainingConflicts: 0 });
-    expect(a.get("setting", "gone")?.remoteRev).toBe(0);
+    expect(result).toMatchObject({ pushed: 2, remainingConflicts: 0 });
+    expect(a.get("setting", "gone")?.remoteRev).toBe(1);
+    const deletedKey = await deriveEntityKey(keys.kId, "setting", "gone");
+    expect(await openSyncRecord(keys, relay.current("setting", deletedKey)!)).toMatchObject({ deleted: true, payload: null });
     const ek = await deriveEntityKey(keys.kId, "setting", "present");
     const record = relay.current("setting", ek)!;
     expect(record.rev).toBe(1);
     expect((await openSyncRecord(keys, record)).payload).toEqual({ value: "new" });
     expect(await a.listDirtyRecords()).toEqual([]);
   });
+
+  it.each(["lost write access", "missing incarnation", "changed incarnation", "unpinned tombstone"] as const)(
+    "refuses to acknowledge an ambiguous batch: %s", async scenario => {
+      const replica = new Replica();
+      const unpinned = scenario === "unpinned tombstone";
+      const incarnation = "pinned";
+      const remoteRev = unpinned ? 7 : 0;
+      await replica.edit("setting", env(null, 50, "alice", "gone", true), remoteRev);
+      let writes = 0;
+      const client = new MediarySyncHttpClient("https://relay.example.test", keys, async input => {
+        const json = (body: unknown) => Response.json(body);
+        if (String(input).includes("/changes?")) return json({ exists: true, changes: [], nextSeq: 0, hasMore: false, serverTime: 100,
+          ...(unpinned ? {} : { incarnation }) });
+        writes++;
+        const missing = scenario === "missing incarnation";
+        return json({ serverTime: 100, ...(unpinned || missing ? {} : { incarnation: scenario === "changed incarnation" ? "other" : incarnation }),
+          results: [missing ? { ok: true, rev: 1, seq: 1 } : { ok: false, conflict: null }] });
+      });
+      await expect(runSyncCycle({ client, adapter: replica, deviceId: "alice", keys })).rejects.toBeInstanceOf(SyncVaultResetError);
+      expect(writes).toBe(1);
+      expect(await replica.listDirtyRecords()).toMatchObject([{ remoteRev, pushedHash: null }]);
+    });
 
   it("bounds CAS retries to three additional rounds and leaves unresolved edits dirty", async () => {
     const relay = new Mailbox(), a = new Replica();

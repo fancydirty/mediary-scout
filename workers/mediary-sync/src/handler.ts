@@ -2,7 +2,7 @@ import { OPAQUE_ID, requestHash, sameHash } from "./auth.js";
 import { blobKey, deleteBlob, putBlob, requireTouched, takeLock, wipe } from "./blobs.js";
 import {
   COLLECTIONS, MAX_RECORDS, MAX_BLOB_BYTES, MAX_BATCH_BODY_BYTES, MAX_BATCH_SIZE, MAX_DEVICES, MAX_RECORD_BYTES,
-  MAX_VAULT_BLOB_BYTES, MINUTE, HttpError, busy, deviceEvicted, devicePresence, envelope, paymentRequired, unauthorized,
+  MAX_VAULT_BLOB_BYTES, MINUTE, HttpError, busy, deviceEvicted, devicePresence, deviceUnregistered, envelope, paymentRequired, unauthorized,
   type BlobBucket, type RecordInput, type SyncStore, type Vault, type VaultKey,
 } from "./store.js";
 
@@ -145,12 +145,16 @@ export async function handleSync(
     if (parts[1] !== "v1" || parts[2] !== "vaults") throw notFound();
     const [, , , id, resource, identifier, ek] = parts;
     if (!id || !VAULT_ID.test(id)) throw badRequest();
-    const key = { id, authHash: await requestHash(request) };
-    if (resource === "records" && (!identifier || !COLLECTIONS.has(identifier) || !ek || !OPAQUE_ID.test(ek))) {
-      throw badRequest();
-    }
-    if (resource === "blobs" && (!identifier || !OPAQUE_ID.test(identifier))) throw badRequest();
     const isVaultDelete = parts.length === 4 && method === "DELETE";
+    const isRead = parts.length === 5 && method === "GET" && (resource === "status" || resource === "changes" || resource === "devices");
+    const isDeviceWrite = resource === "devices" && parts.length === 6 && (method === "PUT" || method === "DELETE");
+    const batch = resource === "records:batch" && parts.length === 5 && method === "POST";
+    const isRecordWrite = resource === "records" && parts.length === 7 && (method === "PUT" || method === "DELETE");
+    const isBlob = resource === "blobs" && parts.length === 6 && (method === "GET" || method === "HEAD" || method === "PUT" || method === "DELETE");
+    if (!(isVaultDelete || isRead || isDeviceWrite || batch || isRecordWrite || isBlob)) throw notFound();
+    if (isRecordWrite && (!identifier || !COLLECTIONS.has(identifier) || !ek || !OPAQUE_ID.test(ek))) throw badRequest();
+    if ((isBlob || isDeviceWrite) && (!identifier || !OPAQUE_ID.test(identifier))) throw badRequest();
+    const key = { id, authHash: await requestHash(request) };
     const initial = await store.getVault(id);
     if (initial) {
       if (!sameHash(initial.auth_hash, key.authHash)) throw unauthorized();
@@ -171,11 +175,10 @@ export async function handleSync(
       if (!initial) await createVault(store, key, serverTime);
     };
     const requireDeviceAccess = async (write: boolean) => {
+      if (callerSlot && initial && await store.isDeviceEvicted(id, callerSlot)) throw deviceEvicted();
       if (write && options?.requireDeviceHeader) {
         if (!callerSlot) throw badRequest();
-        if (!initial || !await store.isDeviceLive(id, callerSlot)) throw deviceEvicted();
-      } else if (callerSlot && initial && await store.isDeviceEvicted(id, callerSlot)) {
-        throw deviceEvicted();
+        if (!initial || !await store.isDeviceLive(id, callerSlot)) throw deviceUnregistered();
       }
     };
     const charge = async () => {
@@ -217,9 +220,9 @@ export async function handleSync(
       if (!devices) { await checkAccess(); throw busy(); }
       return json({ serverTime, maxDevices: MAX_DEVICES, devices: devices.map(devicePresence) });
     }
-    if (resource === "devices" && parts.length === 6 && (method === "PUT" || method === "DELETE")) {
-      if (!identifier || !OPAQUE_ID.test(identifier)) throw badRequest();
+    if (isDeviceWrite && identifier) {
       if (method === "DELETE") {
+        if (identifier !== callerSlot) await requireDeviceAccess(true);
         if (!initial) throw unauthorized();
         await charge();
         if (!await store.evictDevice(key, identifier, serverTime)) { await checkAccess(); throw busy(); }
@@ -245,8 +248,7 @@ export async function handleSync(
       return json({ ok: true, device: devicePresence(claim.device), liveCount: claim.liveCount, maxDevices: MAX_DEVICES,
         incarnation: claim.incarnation, serverTime });
     }
-    const batch = resource === "records:batch" && parts.length === 5 && method === "POST";
-    if (batch || (resource === "records" && parts.length === 7 && identifier && ek && (method === "PUT" || method === "DELETE"))) {
+    if (batch || isRecordWrite) {
       await requireDeviceAccess(true);
       // Throttle authenticated attempts before reading large bodies. A
       // malformed request must not claim a previously unregistered vault.
@@ -284,10 +286,8 @@ export async function handleSync(
       return json({ ...result, serverTime: writeTime, ...leaseMetadata }, result.ok ? 200 : 409);
     }
 
-    if (resource === "blobs" && parts.length === 6 && identifier) {
-      if (method === "PUT" || method === "DELETE" || method === "GET" || method === "HEAD") {
-        await requireDeviceAccess(method === "PUT" || method === "DELETE");
-      }
+    if (isBlob && identifier) {
+      await requireDeviceAccess(method === "PUT" || method === "DELETE");
       if (method === "PUT") {
         if (initial) await charge();
         const data = await boundedBody(request, MAX_BLOB_BYTES).arrayBuffer();
@@ -333,7 +333,7 @@ export async function handleSync(
         } finally { await store.unlock(lock); }
       }
     }
-    if (parts.length === 4 && method === "DELETE") {
+    if (isVaultDelete) {
       if (!initial) throw unauthorized();
       const checkWipeAccess = async () => {
         const vault = await store.getVault(id);

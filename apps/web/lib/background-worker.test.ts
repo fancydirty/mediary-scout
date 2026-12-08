@@ -467,6 +467,20 @@ async function settle(): Promise<void> {
 }
 
 describe("drainQueueOnce — several queued runs at once (the 同时处理 setting)", () => {
+  it("ticks sync while a claimed run is still draining", async () => {
+    const q = fakeQueue([{ id: "long", drive: "cs_115" }]);
+    const sync = vi.fn(async () => { q.events.push("sync"); });
+    const drain = drainQueueOnce({ runNext: q.runNext, sync, runScheduled: async () => undefined, sleep: poll });
+    try {
+      await until(() => sync.mock.calls.length >= 2);
+      expect(q.events.slice(0, 3)).toEqual(["sync", "start long", "sync"]);
+      expect(q.events).not.toContain("finish long");
+    } finally {
+      q.finish("long");
+      await drain;
+    }
+  });
+
   it("runs queued runs on different drives side by side, up to the setting", async () => {
     const q = fakeQueue([
       { id: "a", drive: "cs_115" },

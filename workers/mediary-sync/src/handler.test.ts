@@ -48,6 +48,18 @@ it("returns exact empty vault shapes without creating storage", async () => {
   expect(f.snapshot().device_slots).toEqual([]);
 });
 
+it("rejects unknown route shapes before auth or a vault lookup", async () => {
+  const lookup = vi.spyOn(f.store, "getVault");
+  for (const [method, path] of [["GET", "/unknown"], ["POST", "/status"], ["GET", "/changes/extra"],
+    ["PUT", "/devices"], ["GET", recordPath()], ["POST", `${blobPath()}/extra`], ["GET", ""]] as const) {
+    for (const headers of [undefined, { Authorization: `Bearer ${token}` }]) {
+      const request = new Request(`https://sync.example/v1/vaults/${vaultId}${path}`, { method, ...(headers ? { headers } : {}) });
+      expect((await handleSync(request, f.store, f.bucket)).status).toBe(404);
+    }
+  }
+  expect(lookup).not.toHaveBeenCalled();
+});
+
 it("rejects malformed IDs, tokens, query parameters and write envelopes", async () => {
   for (const id of ["a".repeat(25), "A".repeat(26), "i".repeat(26), "o".repeat(26), "u".repeat(26), "l".repeat(26)]) {
     expect((await f.call("GET", "/status", { vaultId: id })).status).toBe(400);
@@ -226,6 +238,7 @@ it("round-trips a sealed 15 MiB subtitle through the blind mailbox", async () =>
 });
 
 it("starts the production blob lock clock after the slow upload body arrives", async () => {
+  await f.call("PUT", devicePath());
   let clock = now;
   const timer = vi.spyOn(Date, "now").mockImplementation(() => clock);
   try {
@@ -235,7 +248,7 @@ it("starts the production blob lock clock after the slow upload body arrives", a
       controller.close();
     } });
     const init: RequestInit & { duplex: "half" } = {
-      method: "PUT", body, duplex: "half", headers: { Authorization: `Bearer ${token}` },
+      method: "PUT", body, duplex: "half", headers: { Authorization: `Bearer ${token}`, "X-Mediary-Device": encodeId(1) },
     };
     const request = new Request(`https://sync.example/v1/vaults/${vaultId}${blobPath()}`, init);
     const put = f.bucket.put.bind(f.bucket);
@@ -334,6 +347,7 @@ it("does not reveal a recreated vault's ciphertext to a GET that started before 
 });
 
 it("retains the R2 object when D1 committed the blob index but lost its reply", async () => {
+  await f.call("PUT", devicePath());
   const binding = f.db;
   const original = binding.prepare.bind(binding);
   const patch = vi.spyOn(binding, "prepare").mockImplementation(sql => {
@@ -352,7 +366,7 @@ it("retains the R2 object when D1 committed the blob index but lost its reply", 
     };
   });
   const request = new Request(`https://sync.example/v1/vaults/${vaultId}${blobPath()}`, {
-    method: "PUT", body: Uint8Array.of(7, 42), headers: { Authorization: `Bearer ${token}` },
+    method: "PUT", body: Uint8Array.of(7, 42), headers: { Authorization: `Bearer ${token}`, "X-Mediary-Device": encodeId(1) },
   });
   expect((await worker.fetch(request, { DB: binding, BLOBS: f.bucket })).status).toBe(500);
   patch.mockRestore();
@@ -517,22 +531,48 @@ it("requires a live device header for record and blob writes in opt-in mode", as
     expect(await missing.json()).toEqual({ error: "bad_request" });
     const unknown = await f.call(method, path, { ...body, syncOptions, deviceSlot });
     expect(unknown.status).toBe(403);
-    expect(await unknown.json()).toEqual({ error: "device_evicted" });
+    expect(await unknown.json()).toEqual({ error: "device_unregistered" });
   }
   expect(f.snapshot()).toEqual(baseline);
   expect((await f.call("PUT", devicePath(), { syncOptions })).status).toBe(200);
-  const request = () => new Request(`https://sync.example/v1/vaults/${vaultId}${recordPath(4)}`, {
-    method: "PUT", headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify(item(4)),
+  const request = (slot?: string) => new Request(`https://sync.example/v1/vaults/${vaultId}${recordPath(4)}`, {
+    method: "PUT", headers: { Authorization: `Bearer ${token}`, ...(slot ? { "X-Mediary-Device": slot } : {}) },
+    body: JSON.stringify(item(4)),
   });
-  expect((await worker.fetch(request(), { DB: f.db, BLOBS: f.bucket, MEDIARY_SYNC_REQUIRE_DEVICE: "1" })).status).toBe(400);
-  expect((await worker.fetch(request(), { DB: f.db, BLOBS: f.bucket, MEDIARY_SYNC_REQUIRE_DEVICE: "0" })).status).toBe(200);
+  const bindings = { DB: f.db, BLOBS: f.bucket };
+  expect((await worker.fetch(request(), bindings)).status).toBe(400);
+  expect((await worker.fetch(request(encodeId(2)), bindings)).headers.get("X-Mediary-Sync-Error")).toBe("device_unregistered");
+  expect((await worker.fetch(request(), { ...bindings, MEDIARY_SYNC_REQUIRE_DEVICE: "1" })).status).toBe(400);
+  expect((await worker.fetch(request(), { ...bindings, MEDIARY_SYNC_REQUIRE_DEVICE: "0" })).status).toBe(200);
   for (const [method, path, body] of writes) {
     expect((await f.call(method, path, { ...body, syncOptions, deviceSlot })).status).toBe(200);
   }
   expect((await upload()).status).toBe(200);
   expect((await f.call("GET", blobPath(), { syncOptions })).status).toBe(200);
-  expect((await f.call("DELETE", devicePath(), { syncOptions })).status).toBe(200);
-  expect((await f.call("PUT", blobPath(), { syncOptions, deviceSlot, body: "blob" })).status).toBe(403);
+  expect((await f.call("DELETE", devicePath(), { syncOptions, deviceSlot })).status).toBe(200);
+  const evicted = await f.call("PUT", blobPath(), { syncOptions, deviceSlot, body: "blob" });
+  expect(evicted.status).toBe(403);
+  expect(await evicted.json()).toEqual({ error: "device_evicted" });
+});
+
+it("does not let evicted or unregistered slots remove other devices", async () => {
+  await f.call("PUT", devicePath(1));
+  await f.call("PUT", devicePath(2));
+  await f.call("DELETE", devicePath(1));
+  const strict = { requireDeviceHeader: true };
+  const baseline = f.snapshot();
+  for (const syncOptions of [undefined, strict]) {
+    const reply = await f.call("DELETE", devicePath(2), { deviceSlot: encodeId(1), ...(syncOptions ? { syncOptions } : {}) });
+    expect(reply.status).toBe(403);
+    expect(await reply.json()).toEqual({ error: "device_evicted" });
+  }
+  const unregistered = await f.call("DELETE", devicePath(2), { deviceSlot: encodeId(3), syncOptions: strict });
+  expect(unregistered.status).toBe(403);
+  expect(await unregistered.json()).toEqual({ error: "device_unregistered" });
+  expect((await f.call("DELETE", devicePath(2), { syncOptions: strict })).status).toBe(400);
+  expect(f.snapshot()).toEqual(baseline);
+  expect((await f.call("DELETE", devicePath(1), { deviceSlot: encodeId(1), syncOptions: strict })).status).toBe(200);
+  expect((await f.call("PUT", devicePath(1), { deviceSlot: encodeId(1), syncOptions: strict })).headers.get("X-Mediary-Sync-Error")).toBe("device_evicted");
 });
 
 it("prunes only expired or surplus device tombstones, independently per vault", async () => {

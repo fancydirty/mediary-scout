@@ -33,7 +33,7 @@ export class SyncPaymentRequiredError extends Error {
 const evictedDeviceError = () => new SyncDeviceEvictedError("This device was removed from the sync group");
 const vaultResetError = () => new SyncVaultResetError("Remote sync vault was wiped or recreated");
 
-function mapSyncHttpError(error: unknown): unknown {
+export function mapSyncHttpError(error: unknown): unknown {
   if (!(error instanceof SyncHttpError)) return error;
   if ((error.status === 403 || error.status === 410) && error.code === "device_evicted") return evictedDeviceError();
   if (error.status === 403 && error.code === "device_limit_reached") return new SyncDeviceLimitError("The sync group has reached its device limit");
@@ -296,7 +296,7 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
         const chunkItems = items.slice(chunkStart, chunkEnd);
         chunkStart = chunkEnd;
         const reply = await client.pushBatch(chunkItems, incarnation, slot).catch(failSyncWrite);
-        if (incarnation && reply.incarnation && reply.incarnation !== incarnation) throw vaultResetError();
+        if (incarnation !== null && reply.incarnation !== incarnation) throw vaultResetError();
         incarnation = reply.incarnation ?? incarnation;
         vaultExists = true;
         observe(reply.serverTime);
@@ -321,15 +321,15 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
             if (coll === "device" && logicalKey === deviceId && (await ownEvictedAt()) != null) throw evictedDeviceError();
             if (applied.localHash !== applied.pushedHash) pending.push({ ek, local: applied, uploadedHash: applied.localHash });
           } else {
+            // An insert cannot conflict with an absent row unless vault write access was lost.
+            if (local.remoteRev === 0) throw vaultResetError();
             const current = await adapter.getLocalRecord(coll, logicalKey);
             if (!current) continue;
-            if (current.envelope.deleted) {
-              await adapter.markPushed({ coll, logicalKey, remoteRev: 0, pushedHash: current.localHash });
-            } else {
-              const absent = { ...current, remoteRev: 0, pushedHash: null, expectedLocalHash: current.localHash };
-              await applyBatch(adapter, { ...pageWork(), records: [absent] }, { cursor, hlc, incarnation });
-              pending.push({ ek, local: absent, uploadedHash: absent.localHash });
-            }
+            // Without a pinned incarnation, absence could be a reset, not a pruned tombstone.
+            if (current.envelope.deleted && incarnation === null) throw vaultResetError();
+            const absent = { ...current, remoteRev: 0, pushedHash: null, expectedLocalHash: current.localHash };
+            await applyBatch(adapter, { ...pageWork(), records: [absent] }, { cursor, hlc, incarnation });
+            pending.push({ ek, local: absent, uploadedHash: absent.localHash });
           }
         }
       }

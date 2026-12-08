@@ -4,7 +4,7 @@ import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import { checkQueueDiscovery, getCurrentAccountId, getWorkflowRepository, resolveQueueStorage } from "../../../../lib/workflow-runtime";
 import { isQueueClaimableKind, isUserVisibleWorkflowKind } from "@media-track/workflow";
 import { routeMediarySyncAcquisition } from "../../../../lib/sync";
-import { describeAcquisitionReceipt, isRemoteAcquisitionReceipt } from "../../../../lib/sync/acquisition-router";
+import { describeAcquisitionReceipt } from "../../../../lib/sync/acquisition-router";
 import type { RetryRefusalReason } from "../../../../lib/activity-view";
 
 /**
@@ -58,8 +58,13 @@ export async function POST(request: NextRequest) {
         return { ...result, workflowRunId: result.status === "retried" ? runId : null };
       },
     });
-    if (isRemoteAcquisitionReceipt(result)) return NextResponse.json({ status: "retried", message: describeAcquisitionReceipt(result),
-      ...("peer" in result ? { delegatedToLabel: result.peer.label } : {}) }, { status: 202 });
+    if (result.status === "dispatched_to_peer" || result.status === "queued_waiting_for_peer") {
+      return NextResponse.json({ status: "retried", message: describeAcquisitionReceipt(result),
+        ...(result.status === "dispatched_to_peer" ? { delegatedToLabel: result.peer.label } : {}) }, { status: 202 });
+    }
+    if (result.status === "already_running_on_peer" || result.status === "already_queued") {
+      return NextResponse.json({ status: "not_retriable", reason: "not_failed", message: describeAcquisitionReceipt(result) });
+    }
     if (result.status === "unsupported") return NextResponse.json({ status: "not_retriable", reason: "discovery_unavailable", message: result.message });
     return NextResponse.json(result.status === "retried" ? { status: "retried" } : { status: "not_retriable", reason: "not_failed" });
   }

@@ -1,6 +1,6 @@
 import {
   ACQUIRE_TICKET_RENEW_AT_MS, ACQUIRE_TICKET_TTL_MS, DISPATCH_GRACE_MS,
-  acquireTicketLogicalKey, casLeaseRecord, generateClaimNonce, isTicketClaimLive, parseAcquireTicket,
+  acquireTicketLogicalKey, casLeaseRecord, generateClaimNonce, isHlc, isTicketClaimLive, parseAcquireTicket,
   planOrder, rankExecutors, titleLogicalKey, toMediaNamespace,
   type AcquireOp, type AcquireTicketPayload, type AcquireTicketTarget, type CasLeaseOutcome,
   type RosterDevice, type SyncEnvelope, type SyncVaultStatus, type TicketOutcomeCode,
@@ -71,11 +71,17 @@ export function ticketKeyFor(driveKey: string, target: Pick<AcquireTicketTarget,
   return acquireTicketLogicalKey(driveKey, titleLogicalKey(toMediaNamespace(target.mediaType), target.tmdbId));
 }
 
-export function localTicket(row?: SyncStateRow): AcquireTicketPayload | null {
+function localLeaseEnvelope(row?: SyncStateRow): SyncEnvelope | null {
   if (row?.coll !== "lease" || !row.logicalKey.startsWith("acquire:")) return null;
-  const ticket = parseAcquireTicket(JSON.parse(row.envelopeJson) as SyncEnvelope);
+  try { return JSON.parse(row.envelopeJson) as SyncEnvelope | null; }
+  catch { return null; }
+}
+
+export function localTicket(row?: SyncStateRow): AcquireTicketPayload | null {
+  const envelope = localLeaseEnvelope(row);
+  const ticket = envelope && parseAcquireTicket(envelope);
   if (!ticket) return null;
-  try { return row.logicalKey === ticketKeyFor(ticket.driveKey, ticket.target) ? ticket : null; }
+  try { return row?.logicalKey === ticketKeyFor(ticket.driveKey, ticket.target) ? ticket : null; }
   catch { return null; }
 }
 
@@ -92,7 +98,8 @@ Promise<{ result: T } | { updated: AcquireTicketPayload; receipt: CasSuccess }> 
   const row = initial?.row ?? (await records(runtime)).find(r => r.coll === "lease" && r.logicalKey === key);
   const seed: LeaseRow = { row, ticket: initial?.ticket ?? localTicket(row) };
   let expectedRev = seed.row?.remoteRev ?? 0;
-  let hlc = seed.row ? (JSON.parse(seed.row.envelopeJson) as SyncEnvelope).hlc : null;
+  const previousClock = localLeaseEnvelope(seed.row)?.hlc;
+  let hlc = isHlc(previousClock) ? previousClock : null;
   let ticket = seed.ticket;
   const status = await runtime.status();
   let now = status.serverTime, incarnation = status.incarnation ?? null;
@@ -207,6 +214,19 @@ export async function routeOrder<T extends LocalAcquisitionResult>(runtime: Orde
     waitingFor: plan.kind === "queue" ? plan.waitingFor.map(({ label, lastSeenAt }) => ({ label, lastSeenAt })) : [] };
 }
 
+export async function renewHeldTicket(runtime: OrderRuntime, key: string, held: HeldTicket): Promise<HeldTicket | null> {
+  const self = runtime.roster.find(device => device.deviceId === runtime.deviceId);
+  if (self?.role !== "primary" || self.platformKind === "mobile" || self.evictedAt != null) return null;
+  const result = await changeTicket(runtime, key, ({ ticket, now }) => matches(ticket, runtime, held.claimNonce)
+    ? { write: { ...ticket, expiresAt: now + ACQUIRE_TICKET_TTL_MS } }
+    : { result: false });
+  if (!("updated" in result)) return null;
+  const renewed = { ...held, rev: result.receipt.rev, hlc: result.receipt.hlc,
+    localDeadlineMs: result.receipt.requestStartedAt + Math.max(0, result.updated.expiresAt! - result.receipt.serverTime) };
+  await runtime.saveHeld(key, renewed);
+  return renewed;
+}
+
 export async function reconcileOrderTickets(runtime: OrderRuntime): Promise<boolean> {
   let completed = false;
   for (const [key, held] of Object.entries(await runtime.held())) {
@@ -214,15 +234,12 @@ export async function reconcileOrderTickets(runtime: OrderRuntime): Promise<bool
     const status: string | undefined = snap?.workflowRun.status;
     if (status === "queued" || status === "running") {
       if (held.localDeadlineMs - Date.now() >= ACQUIRE_TICKET_RENEW_AT_MS) continue;
-      const result = await changeTicket(runtime, key, ({ ticket, now }) => matches(ticket, runtime, held.claimNonce)
-        ? { write: { ...ticket, expiresAt: now + ACQUIRE_TICKET_TTL_MS } }
-        : { result: false });
-      if ("updated" in result) await runtime.saveHeld(key, { ...held, rev: result.receipt.rev, hlc: result.receipt.hlc,
-        localDeadlineMs: result.receipt.requestStartedAt + Math.max(0, result.updated.expiresAt! - result.receipt.serverTime) });
-      else {
-        // A peer owns the newer claim. A leftover local queue row must not
-        // start after a sleeping/offline executor comes back.
-        if (snap?.workflowRun.status === "queued") await runtime.repo.saveWorkflowRunSnapshot({ ...snap, keepCurrentEpisodes: true,
+      if (await renewHeldTicket(runtime, key, held)) continue;
+      // A queued run may not start without this claim. Keep the binding for a
+      // running row until admission or settlement: the DB marks it running
+      // *before* the admission gate, which must not mistake it for standalone.
+      if (snap?.workflowRun.status === "queued") {
+        await runtime.repo.saveWorkflowRunSnapshot({ ...snap, keepCurrentEpisodes: true,
           workflowRun: { ...snap.workflowRun, status: "failed", finishedAt: new Date().toISOString(),
             auditEvents: [...snap.workflowRun.auditEvents, { type: "sync_order_reassigned", message: "同步组已将任务交给其他设备。" }] },
         });

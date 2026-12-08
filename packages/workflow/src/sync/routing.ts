@@ -1,12 +1,14 @@
 import type { DevicePayload, SyncPlatformKind } from "./merge.js";
 
+export const PRESENCE_MAX_FUTURE_SKEW_MS = 60_000;
 export const PRESENCE_ONLINE_WINDOW_MS = 180_000;
 export const PRESENCE_RECENT_WINDOW_MS = 86_400_000;
 export type PresenceTier = "online" | "recent" | "offline" | "unknown";
 
 export function classifyDevicePresence(lastSeenAt: number | null | undefined, referenceNowMs: number): PresenceTier {
-  if (lastSeenAt == null || !Number.isFinite(lastSeenAt)) return "unknown";
+  if (lastSeenAt == null || !Number.isFinite(lastSeenAt) || !Number.isFinite(referenceNowMs)) return "unknown";
   const age = referenceNowMs - lastSeenAt;
+  if (age < -PRESENCE_MAX_FUTURE_SKEW_MS) return "unknown";
   if (age <= PRESENCE_ONLINE_WINDOW_MS) return "online";
   if (age <= PRESENCE_RECENT_WINDOW_MS) return "recent";
   return "offline";

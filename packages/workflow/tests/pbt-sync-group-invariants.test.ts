@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
-  ACQUIRE_TICKET_TTL_MS, MAX_GROUP_DEVICES, MediarySyncHttpClient, PRESENCE_ONLINE_WINDOW_MS, PRESENCE_RECENT_WINDOW_MS,
+  ACQUIRE_TICKET_TTL_MS, MAX_GROUP_DEVICES, MediarySyncHttpClient, PRESENCE_MAX_FUTURE_SKEW_MS, PRESENCE_ONLINE_WINDOW_MS, PRESENCE_RECENT_WINDOW_MS,
   SyncCryptoError, SyncDeviceEvictedError, SyncDeviceLimitError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
   acquireTicketLogicalKey, advanceHlcLocal, bytesToBase64Url, canonicalJsonStringify, casLeaseRecord, classifyDevicePresence,
   deriveDeviceSlot, deriveEntityKey, deriveVaultKeys, generateClaimNonce, hashSyncEnvelope, isTicketClaimLive,
@@ -266,6 +266,39 @@ describe("P2: revision-bound acquisition tickets", () => {
     expect(generateClaimNonce()).not.toBe(generateClaimNonce());
   });
 
+  it("validates every acquisition field, including optional target and outcome data", () => {
+    const ticket = { ...queuedTicket("id", 100), note: "note", outcome: { code: "completed", message: "", at: 101, workflowRunId: null },
+      target: { ...queuedTicket("id", 100).target, seasonNumber: 0, seasonNumbers: [0, 1], episodeTags: ["MOVIE"], replaceMessageId: "m1" } };
+    const parse = (payload: unknown) => parseAcquireTicket(envelope(payload, logicalKey, 100, "author"));
+    expect(parse(ticket)).toEqual(ticket);
+    for (const change of [{ requestId: "" }, { op: "other" }, { driveKey: 1 }, { titleKey: "" }, { requestedBy: undefined },
+      { requestedAt: NaN }, { requestedAt: Number.MAX_SAFE_INTEGER + 1 }, { targetDeviceId: "" }, { targetDeviceId: undefined },
+      { attempt: -1 }, { attempt: 1.1 }, { note: null }, { target: null }, { outcome: null }]) {
+      expect(parse({ ...ticket, ...change })).toBeNull();
+    }
+    for (const change of [{ mediaType: "book" }, { tmdbId: 0 }, { tmdbId: 1.5 }, { tmdbId: Number.MAX_SAFE_INTEGER + 1 },
+      { candidateId: false }, { title: "" }, { seasonNumber: -1 }, { seasonNumbers: [0, "2"] }, { seasonNumbers: [1, -1] },
+      { replaceMessageId: true }, { episodeTags: [null] }]) {
+      expect(parse({ ...ticket, target: { ...ticket.target, ...change } })).toBeNull();
+    }
+    for (const change of [{ code: "bad" }, { message: null }, { at: 1.5 }, { workflowRunId: 1 }]) {
+      expect(parse({ ...ticket, outcome: { ...ticket.outcome, ...change } })).toBeNull();
+    }
+  });
+
+  it.each([
+    [409, "conflict", SyncVaultResetError], [409, null, SyncVaultResetError], [403, "vault_reset", SyncVaultResetError],
+    [403, "device_evicted", SyncDeviceEvictedError], [403, "device_limit_reached", SyncDeviceLimitError],
+    [402, "payment_required", SyncPaymentRequiredError], [409, "busy", SyncHttpError],
+    [403, "device_unregistered", SyncHttpError],
+  ] as const)("maps lease HTTP %s (%s) to the correct error", async (status, code, Type) => {
+    const client = new MediarySyncHttpClient(serverUrl, keys, async () => json(code ? { error: code } : {}, status));
+    const result = casLeaseRecord({ client, keys, logicalKey, deviceId: "author", expectedRev: 0, serverTimeHint: 5,
+      next: { payload: queuedTicket("id", 5) } });
+    await expect(result).rejects.toBeInstanceOf(Type);
+    if (Type === SyncHttpError) await expect(result).rejects.toMatchObject({ status, code });
+  });
+
   it("fails closed if an incarnation changed before status or before the write", async () => {
     const relay = new BlindCasRelay();
     const start = queuedTicket("id", relay.now);
@@ -322,6 +355,14 @@ describe("P3: deterministic order routing", () => {
     expect(classifyDevicePresence(lastSeen, lastSeen + PRESENCE_ONLINE_WINDOW_MS + 1)).toBe("recent");
     expect(classifyDevicePresence(lastSeen, lastSeen + PRESENCE_RECENT_WINDOW_MS)).toBe("recent");
     expect(classifyDevicePresence(lastSeen, lastSeen + PRESENCE_RECENT_WINDOW_MS + 1)).toBe("offline");
+    expect(classifyDevicePresence(lastSeen, lastSeen - PRESENCE_MAX_FUTURE_SKEW_MS)).toBe("online");
+    for (const n of [NaN, Infinity, -Infinity]) {
+      expect(classifyDevicePresence(n, lastSeen)).toBe("unknown");
+      expect(classifyDevicePresence(lastSeen, n)).toBe("unknown");
+    }
+    fc.assert(fc.property(fc.integer(), fc.integer({ min: PRESENCE_MAX_FUTURE_SKEW_MS + 1, max: 1_000_000_000 }), (now, skew) => {
+      expect(classifyDevicePresence(now + skew, now)).toBe("unknown");
+    }), properties);
   });
 });
 

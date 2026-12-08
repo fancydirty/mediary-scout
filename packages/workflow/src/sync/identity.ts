@@ -14,6 +14,9 @@ export function isSyncCollection(value: unknown): value is SyncCollection {
   return typeof value === "string" && (SYNC_COLLECTIONS as readonly string[]).includes(value);
 }
 
+const JOINED = new Set<SyncCollection>(["title", "season", "episode", "copy", "progress", "workspace", "drive", "msg", "device"]);
+export const isJoinedSyncCollection = (coll: SyncCollection) => JOINED.has(coll);
+
 export function toMediaNamespace(mediaType: SyncMediaType): MediaNamespace {
   return mediaType === "anime" ? "tv" : mediaType;
 }

@@ -15,9 +15,16 @@ export const platformKind = () => process.env.MEDIA_TRACK_PLATFORM_KIND === "mob
 
 export function deviceProfile(row?: SyncStateRow): DevicePayload | null {
   if (row?.coll !== "device") return null;
-  const envelope = JSON.parse(row.envelopeJson) as SyncEnvelope<DevicePayload>;
-  const profile = envelope.deleted ? null : envelope.payload;
-  return profile?.v === 1 && profile.deviceId === row.logicalKey && Array.isArray(profile.acquireTargets) ? profile : null;
+  try {
+    const envelope = JSON.parse(row.envelopeJson) as SyncEnvelope<DevicePayload> | null;
+    const profile = envelope?.deleted === false ? envelope.payload : null;
+    return profile?.v === 1 && profile.deviceId === row.logicalKey && typeof profile.label === "string" &&
+      (profile.role === "primary" || profile.role === "follower") &&
+      (profile.platformKind === "server" || profile.platformKind === "desktop" || profile.platformKind === "mobile") &&
+      Number.isSafeInteger(profile.joinedAt) && profile.routingProtocol === 1 && Array.isArray(profile.acquireTargets) &&
+      profile.acquireTargets.every(target => typeof target?.driveKey === "string" && Array.isArray(target.channels) &&
+        target.channels.every((channel: unknown) => typeof channel === "string")) ? profile : null;
+  } catch { return null; }
 }
 
 export function baseProfile(config: DeviceIdentity): DevicePayload {

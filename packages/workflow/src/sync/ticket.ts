@@ -1,6 +1,6 @@
 import { SyncHttpError, type MediarySyncHttpClient } from "./client.js";
 import { openSyncRecord, sealSyncRecord, type SyncEnvelope } from "./codec.js";
-import { SyncVaultResetError } from "./engine.js";
+import { mapSyncHttpError, SyncVaultResetError } from "./engine.js";
 import { advanceHlcLocal, deriveEntityKey, type Hlc } from "./identity.js";
 import type { VaultKeys } from "./key.js";
 
@@ -51,10 +51,40 @@ export interface AcquireTicketPayload {
   };
 }
 
+const OPS: readonly AcquireOp[] = ["track_movie", "track_season", "track_series", "track_remaining", "replace", "patrol"];
+const OUTCOMES: readonly TicketOutcomeCode[] = ["queued_locally", "already_tracked", "completed", "no_coverage", "drive_frozen",
+  "failed", "unsupported", "abandoned"];
+const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+const nonEmptyString = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+const nonNegativeInt = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+function isTarget(value: unknown): value is AcquireTicketTarget {
+  if (!isObject(value)) return false;
+  const { mediaType, tmdbId, seasonNumber, seasonNumbers, candidateId, title, replaceMessageId, episodeTags } = value;
+  return (mediaType === "movie" || mediaType === "tv" || mediaType === "anime") && nonNegativeInt(tmdbId) && tmdbId > 0 &&
+    typeof candidateId === "string" && nonEmptyString(title) &&
+    (seasonNumber === undefined || nonNegativeInt(seasonNumber)) &&
+    (seasonNumbers === undefined || (Array.isArray(seasonNumbers) && Array.from(seasonNumbers).every(nonNegativeInt))) &&
+    (replaceMessageId === undefined || typeof replaceMessageId === "string") &&
+    (episodeTags === undefined || (Array.isArray(episodeTags) && Array.from(episodeTags).every(tag => typeof tag === "string")));
+}
+
+function isOutcome(value: unknown): value is NonNullable<AcquireTicketPayload["outcome"]> {
+  if (!isObject(value)) return false;
+  const { code, message, at, workflowRunId } = value;
+  return (OUTCOMES as readonly unknown[]).includes(code) && typeof message === "string" && Number.isSafeInteger(at) &&
+    (workflowRunId === undefined || workflowRunId === null || typeof workflowRunId === "string");
+}
+
 export function parseAcquireTicket(envelope: SyncEnvelope): AcquireTicketPayload | null {
-  if (envelope.deleted || !envelope.payload || typeof envelope.payload !== "object" || Array.isArray(envelope.payload)) return null;
+  if (!isObject(envelope) || envelope.deleted !== false || !isObject(envelope.payload)) return null;
   const ticket = envelope.payload as Partial<AcquireTicketPayload>;
-  if (ticket.kind !== "acquire" || ticket.v !== 1) return null;
+  if (ticket.kind !== "acquire" || ticket.v !== 1 || !nonEmptyString(ticket.requestId) ||
+      !(OPS as readonly unknown[]).includes(ticket.op) || !nonEmptyString(ticket.driveKey) || !nonEmptyString(ticket.titleKey) ||
+      !nonEmptyString(ticket.requestedBy) || !Number.isSafeInteger(ticket.requestedAt) ||
+      (ticket.targetDeviceId !== null && !nonEmptyString(ticket.targetDeviceId)) || !nonNegativeInt(ticket.attempt) ||
+      (ticket.note !== undefined && typeof ticket.note !== "string") || !isTarget(ticket.target) ||
+      (ticket.outcome !== undefined && !isOutcome(ticket.outcome))) return null;
   const { state, holderDeviceId, claimNonce, expiresAt } = ticket;
   switch (state) {
     case "claimed":
@@ -99,9 +129,14 @@ export async function casLeaseRecord(options: {
   const { client, keys, deviceId, logicalKey, expectedRev, next, prevHlc, now } = options;
   if (client.vaultId !== keys.vaultId) throw new TypeError("Sync client and encryption keys address different vaults");
   const reset = () => new SyncVaultResetError("Remote sync vault was wiped or recreated");
+  const fail = (error: unknown): never => {
+    if (error instanceof SyncHttpError && (error.code === "vault_reset" ||
+        (error.status === 409 && (error.code === null || error.code === "conflict")))) throw reset();
+    throw mapSyncHttpError(error);
+  };
   let { serverTimeHint: serverTime, expectedIncarnation: incarnation = null } = options;
   if (serverTime === undefined) {
-    const status = await client.status();
+    const status = await client.status().catch(fail);
     if (incarnation !== null && (!status.exists || status.incarnation !== incarnation)) throw reset();
     serverTime = status.serverTime;
     incarnation = status.incarnation ?? incarnation;
@@ -114,10 +149,7 @@ export async function casLeaseRecord(options: {
     hlc, deviceId, deleted, payload: deleted ? null : next.payload });
   const requestStartedAt = now?.() ?? Date.now();
   const result = await client.putRecord("lease", ek, { expectedRev, deleted, hlc, device: deviceId, ct }, incarnation)
-    .catch((error: unknown) => {
-      if (error instanceof SyncHttpError && (error.status === 409 || error.code === "vault_reset")) throw reset();
-      throw error;
-    });
+    .catch(fail);
   if (incarnation !== null && (result.incarnation !== undefined ? result.incarnation !== incarnation : !result.ok && result.conflict === null)) {
     // Older Workers signal a lease incarnation mismatch as an empty conflict without an incarnation.
     throw reset();

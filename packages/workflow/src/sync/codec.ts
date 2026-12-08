@@ -1,5 +1,5 @@
 import { sanitizeDriveEnvelope } from "./drive.js";
-import { deriveEntityKey, isHlc, isSyncCollection, type Hlc, type SyncCollection } from "./identity.js";
+import { deriveEntityKey, isHlc, isJoinedSyncCollection, isSyncCollection, type Hlc, type SyncCollection } from "./identity.js";
 import { base64UrlToBytes, bytesToBase64Url, importHkdf, sha256Hex, type VaultKeys } from "./key.js";
 import { canonicalJsonStringify } from "./json.js";
 export { canonicalJsonStringify } from "./json.js";
@@ -110,20 +110,31 @@ function isObject(value: unknown): value is Record<string, unknown> {
 function isVersion(value: unknown): value is SyncVersion<unknown> {
   return isObject(value) && isHlc(value.hlc) && typeof value.deviceId === "string" &&
     value.deviceId.length > 0 && value.deviceId.length <= 64 && typeof value.deleted === "boolean" &&
-    Object.hasOwn(value, "payload");
+    Object.hasOwn(value, "payload") && (!value.deleted || value.payload === null);
+}
+
+function hasMergeMarker(payload: unknown): boolean {
+  return isObject(payload) && Object.hasOwn(payload, EVIDENCE);
+}
+
+function assertMergeState(coll: SyncCollection, deleted: boolean, payload: unknown, state: unknown): asserts state is SyncVersion<unknown>[] {
+  if (!isJoinedSyncCollection(coll) || deleted || !isObject(payload) || !Array.isArray(state) || state.length < 2) {
+    throw new SyncCryptoError("Invalid merge evidence");
+  }
+  for (const version of state) {
+    if (!isVersion(version) || hasMergeMarker(version.payload)) throw new SyncCryptoError("Invalid merge evidence");
+  }
 }
 
 export async function sealSyncRecord<T>(keys: Pick<VaultKeys, "vaultId" | "kRecord">, input: SealSyncRecordInput<T>): Promise<string> {
   const { coll, ek, targetRev } = input;
-  const { logicalKey, hlc, deviceId, deleted, mergeState, payload } = coll === "drive" ? sanitizeDriveEnvelope(input) : input;
-  checkAddress(coll, ek, targetRev, deleted);
-  if (!logicalKey || !isVersion(input) || (isObject(payload) && Object.hasOwn(payload, EVIDENCE))) {
+  checkAddress(coll, ek, targetRev, input.deleted);
+  if (typeof input.logicalKey !== "string" || !input.logicalKey || !isVersion(input) || hasMergeMarker(input.payload)) {
     throw new SyncCryptoError("Invalid sync record envelope");
   }
+  if (input.mergeState !== undefined) assertMergeState(coll, input.deleted, input.payload, input.mergeState);
   if (coll === "device") assertDeviceNotTombstoned(input);
-  if (mergeState !== undefined && (!isObject(payload) || mergeState.length < 2 || !mergeState.every(isVersion))) {
-    throw new SyncCryptoError("Invalid merge evidence");
-  }
+  const { logicalKey, hlc, deviceId, deleted, mergeState, payload } = coll === "drive" ? sanitizeDriveEnvelope(input) : input;
   const wirePayload = mergeState === undefined ? payload : { ...(payload as object), [EVIDENCE]: mergeState };
   const bytes = utf8.encode(canonicalJsonStringify({ v: 1, coll, logicalKey, hlc, deviceId, deleted, payload: wirePayload }));
   return bytesToBase64Url(await seal(keys.kRecord, "record", bytes, recordAad(keys.vaultId, coll, ek, targetRev, deleted)));
@@ -136,7 +147,7 @@ export async function openSyncRecord<T = unknown>(keys: Pick<VaultKeys, "vaultId
     if (coll === "device" && deleted) throw new SyncCryptoError("Device records cannot be tombstoned");
     const bytes = await open(keys.kRecord, "record", base64UrlToBytes(ct), recordAad(keys.vaultId, coll, ek, rev, deleted));
     const inner: unknown = JSON.parse(utf8Decode.decode(bytes));
-    if (!isObject(inner) || !isVersion(inner) || inner.v !== 1 || inner.coll !== coll ||
+    if (!isObject(inner) || !isVersion(inner) || Object.hasOwn(inner, "mergeState") || inner.v !== 1 || inner.coll !== coll ||
         Boolean(inner.deleted) !== Boolean(deleted) || typeof inner.logicalKey !== "string" || !inner.logicalKey ||
         (input.hlc !== undefined && inner.hlc !== input.hlc) || (input.device !== undefined && inner.deviceId !== input.device) ||
         await deriveEntityKey(keys.kId, coll, inner.logicalKey) !== ek) {
@@ -148,7 +159,7 @@ export async function openSyncRecord<T = unknown>(keys: Pick<VaultKeys, "vaultId
     let mergeState: readonly SyncVersion<T>[] | undefined;
     if (isObject(payload) && Object.hasOwn(payload, EVIDENCE)) {
       const { [EVIDENCE]: state, ...projected } = payload;
-      if (!Array.isArray(state) || state.length < 2 || !state.every(isVersion)) throw new SyncCryptoError("Invalid merge evidence");
+      assertMergeState(coll, inner.deleted, projected, state);
       payload = projected;
       mergeState = state as SyncVersion<T>[];
     }

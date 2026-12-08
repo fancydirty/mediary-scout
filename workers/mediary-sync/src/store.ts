@@ -76,6 +76,7 @@ export const busy = () => new HttpError(503, "busy", 1);
 export const mailboxFull = () => new HttpError(507, "mailbox_full");
 export const deviceLimitReached = () => new HttpError(403, "device_limit_reached");
 export const deviceEvicted = () => new HttpError(403, "device_evicted");
+export const deviceUnregistered = () => new HttpError(403, "device_unregistered");
 export const paymentRequired = () => new HttpError(402, "payment_required");
 
 export interface SyncStore {

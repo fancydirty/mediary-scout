@@ -30,7 +30,14 @@ vi.mock("../lib/use-demo-session", () => ({
   useDemoInProgress: () => demoState.inProgress,
 }));
 
-import { ActivityFeed, cancelCopy } from "./activity-feed";
+import { ActivityFeed, cancelCopy, retryRefusalCopy } from "./activity-feed";
+
+it("shows the peer's retry status before generic refusal copy", () => {
+  const message = "设备「客厅」正在处理中，无需重复提交。";
+  expect(retryRefusalCopy("电影", { reason: "not_failed", message })).toBe(message);
+  expect(retryRefusalCopy("电影", { reason: "not_failed", message: "  " })).toContain("无法重试");
+  expect(retryRefusalCopy("电影", { reason: "kind_not_retriable" })).toContain("是巡检任务");
+});
 
 describe("cancelCopy — what cancelling a queued run says it does", () => {
   it("an acquisition goes with its title: 取消并移出", () => {

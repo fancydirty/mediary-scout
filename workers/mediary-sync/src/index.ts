@@ -12,7 +12,7 @@ export interface Env {
 export default {
   fetch(request: Request, env: Env): Promise<Response> {
     return handleSync(request, createD1Store(env.DB), env.BLOBS, undefined, {
-      requireDeviceHeader: env.MEDIARY_SYNC_REQUIRE_DEVICE === "1",
+      requireDeviceHeader: env.MEDIARY_SYNC_REQUIRE_DEVICE !== "0",
     });
   },
   scheduled(event: { scheduledTime: number }, env: Env, ctx: { waitUntil(promise: Promise<unknown>): void }): void {

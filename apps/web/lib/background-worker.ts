@@ -211,6 +211,8 @@ async function drainQueue(deps: DrainDeps): Promise<number> {
     }
     if (running.size === 0) break;
     await Promise.race([...running, sleep(pollMs)]);
+    // Long-running acquisitions still need their sync tickets renewed.
+    if (running.size > 0) await checkSync(deps);
   }
   return started;
 }

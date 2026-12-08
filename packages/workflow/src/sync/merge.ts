@@ -1,7 +1,7 @@
 import { assertDeviceNotTombstoned, canonicalJsonStringify, type SyncEnvelope, type SyncVersion } from "./codec.js";
 import type { DrivePayload } from "./drive.js";
 export { sanitizeCredentialForSync, type DrivePayload, type SyncDriveProvider } from "./drive.js";
-import { compareHlc, deviceShortId, type Hlc, type SyncCollection } from "./identity.js";
+import { compareHlc, deviceShortId, isJoinedSyncCollection, type Hlc, type SyncCollection } from "./identity.js";
 
 export interface TitlePayload {
   title?: string | null;
@@ -364,15 +364,13 @@ function dominates(coll: SyncCollection, newest: SyncVersion<unknown>, older: Sy
   }
 }
 
-const JOINED = new Set<SyncCollection>(["title", "season", "episode", "copy", "progress", "workspace", "drive", "msg", "device"]);
-
 export function mergeSyncEnvelope<C extends SyncCollection>(coll: C, a: SyncEnvelope<SyncPayloads[C]>, b: SyncEnvelope<SyncPayloads[C]>): SyncEnvelope<SyncPayloads[C]> {
   if (coll === "device") {
     assertDeviceNotTombstoned(a);
     assertDeviceNotTombstoned(b);
   }
   if (a.logicalKey !== b.logicalKey) throw new TypeError("Cannot merge different sync entities");
-  if (!JOINED.has(coll)) return totalOrder(a, b) >= 0 ? a : b;
+  if (!isJoinedSyncCollection(coll)) return totalOrder(a, b) >= 0 ? a : b;
   if (canonicalJsonStringify(a) === canonicalJsonStringify(b)) return a;
 
   const values = [...(a.mergeState ?? [snapshot(a)]), ...(b.mergeState ?? [snapshot(b)])];

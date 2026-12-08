@@ -21,7 +21,10 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
   checkQueueDiscovery: (...args: unknown[]) => checkQueueDiscovery(...args),
 }));
 
+vi.mock("../../../../lib/sync", { spy: true });
+
 import { isDemoMode } from "../../../../lib/demo-mode";
+import { routeMediarySyncAcquisition } from "../../../../lib/sync";
 import { POST } from "./route";
 
 function post(body: unknown, headers?: Record<string, string>) {
@@ -43,6 +46,7 @@ function post(body: unknown, headers?: Record<string, string>) {
 describe("POST /api/activity/retry", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(routeMediarySyncAcquisition).mockReset();
     vi.mocked(isDemoMode).mockReturnValue(false);
     getCurrentAccountId.mockResolvedValue("acct_default");
     resolveQueueStorage.mockResolvedValue({ id: "drive", provider: "quark", frozen: false, unknown: false });
@@ -63,6 +67,21 @@ describe("POST /api/activity/retry", () => {
     checkQueueDiscovery.mockResolvedValue({ status: "unsupported", message: "Configure a connector" });
     expect(await (await post({ runId: "r1" })).json()).toEqual({ status: "not_retriable", reason: "discovery_unavailable", message: "Configure a connector" });
     expect(checkQueueDiscovery).toHaveBeenCalledWith(expect.anything(), "acct_default", expect.objectContaining({ id: "drive" }), "drive");
+    expect(retryFailedWorkflowRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ status: "already_running_on_peer", peer: { deviceId: "peer", label: "客厅" }, since: 1 }, 200, "设备「客厅」正在处理中，无需重复提交。"],
+    [{ status: "already_queued", ticketKey: "key" }, 200, "这项任务已在同步组队列中，无需重复提交。"],
+    [{ status: "dispatched_to_peer", peer: { deviceId: "peer", label: "客厅" }, ticketKey: "key" }, 202, "已交给主处理设备「客厅」处理。"],
+    [{ status: "queued_waiting_for_peer", waitingFor: [], ticketKey: "key" }, 202, "主处理设备当前离线，已排入同步组队列，上线后自动接手。"],
+  ] as const)("reports remote receipt %j with the correct admission result", async (receipt, status, message) => {
+    getWorkflowRunSnapshot.mockResolvedValue({ connectedStorageId: "drive", workflowRun: { kind: "type2_init", status: "failed" } });
+    vi.mocked(routeMediarySyncAcquisition).mockResolvedValueOnce(receipt.status === "queued_waiting_for_peer" ? { ...receipt, waitingFor: [] } : receipt);
+    const response = await post({ runId: "r1" });
+    expect(response.status).toBe(status);
+    expect(await response.json()).toEqual(status === 200 ? { status: "not_retriable", reason: "not_failed", message }
+      : { status: "retried", message, ...(receipt.status === "dispatched_to_peer" ? { delegatedToLabel: receipt.peer.label } : {}) });
     expect(retryFailedWorkflowRun).not.toHaveBeenCalled();
   });
 

@@ -349,6 +349,14 @@ function CompletedRow({ item }: { item: ActivityCompletedItem }) {
   );
 }
 
+export function retryRefusalCopy(title: string, { reason, message }: { reason?: RetryRefusalReason; message?: string }): string {
+  if (message?.trim()) return message;
+  // A patrol is not queue-claimable; guide the user to the next sweep instead.
+  return reason === "kind_not_retriable"
+    ? `「${title}」是巡检任务，不能单独重试。请在设置里触发一次巡检，或等待下一次自动巡检。`
+    : `「${title}」无法重试（可能已在处理）。`;
+}
+
 function RetryButton({ runId, title }: { runId: string; title: string }) {
   const [busy, setBusy] = useState(false);
 
@@ -366,15 +374,7 @@ function RetryButton({ runId, title }: { runId: string; title: string }) {
         message?: string;
       };
       if (result.status !== "retried") {
-        // Distinguish the refusal causes. "可能已在处理" is wrong — and
-        // misleading — for a patrol run: patrols are not queue-claimable, so they
-        // can never be retried this way; the user should re-trigger a patrol.
-        window.alert(
-          result.reason === "discovery_unavailable" && result.message ? result.message
-          : result.reason === "kind_not_retriable"
-            ? `「${title}」是巡检任务，不能单独重试。请在设置里触发一次巡检，或等待下一次自动巡检。`
-            : `「${title}」无法重试（可能已在处理）。`,
-        );
+        window.alert(retryRefusalCopy(title, result));
       }
       // The next poll reconciles: the run re-appears in 排队中/获取中.
     } catch {

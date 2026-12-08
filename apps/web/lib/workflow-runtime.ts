@@ -155,8 +155,8 @@ import { findDemoCandidateById, findDemoCandidateByTmdbId } from "./demo-candida
 import { seedDemoWorkflowRepository } from "./demo-workflow";
 import { isDemoMode } from "./demo-mode";
 import { isUpdateHoldActive, whileInFlight } from "./update-hold";
-import { canCurrentDeviceRunScheduledPatrol, canStartMediarySyncWorkflowRun, isMediarySyncAcquisitionHeldByPeer,
-  isMediarySyncFollower, isMediarySyncQuarantined,
+import { canCurrentDeviceRunScheduledPatrol, canStartMediarySyncWorkflowRun, canStartMediarySyncWorkflowRunUnderLock,
+  isMediarySyncAcquisitionHeldByPeer, isMediarySyncFollower, isMediarySyncQuarantined,
   PATROL_LEASE_TTL_MS, routeMediarySyncAcquisition, runMediarySyncNow, tryRefreshDriveCredentialFromSyncBeforeFreeze,
   withMediarySyncAccountLock } from "./sync";
 import { isRemoteAcquisitionReceipt, type AcquisitionUnavailableCode, type LocalAcquisitionResult, type RemoteAcquisitionReceipt } from "./sync/acquisition-router";
@@ -1504,7 +1504,8 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
             }
             const claimed = await target.claimNextQueuedWorkflowRun({ ...arg, excludeConnectedStorageIds: [...excluded], excludeUnbound });
             if (claimed) {
-              if (!await canStartMediarySyncWorkflowRun(claimed.accountId, claimed.workflowRun.id)) {
+              const canStart = claimed.accountId === accountId ? canStartMediarySyncWorkflowRunUnderLock : canStartMediarySyncWorkflowRun;
+              if (!await canStart(claimed.accountId, claimed.workflowRun.id)) {
                 await target.saveWorkflowRunSnapshot({ ...claimed, keepCurrentEpisodes: true, workflowRun: { ...claimed.workflowRun, status: "failed",
                   finishedAt: new Date().toISOString(), auditEvents: [...claimed.workflowRun.auditEvents,
                     { type: "sync_order_refused", message: "同步组当前不允许本机开始这项任务。" }] } });
@@ -4026,16 +4027,21 @@ export async function checkQueueDiscovery(
 
 type LocalReplaceResult = Awaited<ReturnType<typeof queueReplaceRequest<string>>>;
 
+function replacementAdmission(repo: WorkflowRepository): ReplacementAcquisitionGuard {
+  const discovery = buildReplacementDiscoveryGuard(repo);
+  return async work => {
+    const blocked = await discovery(work);
+    if (!blocked.allowed) return blocked;
+    const missing = await acquireLlmPreflightError({ settings: getAccountScopedSettings(work.accountId, repo) });
+    return missing ? { allowed: false, message: missing, code: "llm_not_configured" } : { allowed: true };
+  };
+}
+
 export async function queueReplaceForWork(repo: WorkflowRepository, work: UserMessageScope, options?: {
   automatic?: boolean; messageId?: string; runLocal?: () => Promise<LocalReplaceResult>;
 }) {
-  const runLocal = options?.runLocal ?? (() => queueReplaceRequest<string>({ repository: repo, work, origin: "user",
-    checkAcquisition: async current => {
-      const blocked = await buildReplacementDiscoveryGuard(repo)(current);
-      if (!blocked.allowed) return blocked;
-      const missing = await acquireLlmPreflightError({ settings: getAccountScopedSettings(current.accountId, repo) });
-      return missing ? { allowed: false, message: missing, code: "llm_not_configured" } : { allowed: true };
-    } }));
+  const runLocal = options?.runLocal ?? (() => queueReplaceRequest({ repository: repo, work, origin: "user",
+    checkAcquisition: replacementAdmission(repo) }));
   return routeMediarySyncAcquisition({ repo, accountId: work.accountId, storageId: work.drive || null, runLocal,
     prepare: async () => {
       const state = (await repo.listTrackedSeasonStates({ accountId: work.accountId, connectedStorageId: work.drive || null }))
@@ -4086,8 +4092,17 @@ export async function executeMediarySyncAcquisition(repo: WorkflowRepository, ac
         const state = (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: drive.id })).find(s =>
           s.title.tmdbId === target.tmdbId && (s.title.type === "movie") === (target.mediaType === "movie"));
         if (!state) return { status: "unsupported", message: "这部作品尚未在该网盘上追踪。" };
-        return queueReplaceRequest({ repository: repo, work: { accountId, drive: drive.id, titleKey: state.title.id }, origin: "user",
-          checkAcquisition: buildReplacementDiscoveryGuard(repo) });
+        const work = { accountId, drive: drive.id, titleKey: state.title.id };
+        if (ticket.note !== undefined || target.replaceMessageId !== undefined) {
+          const messages = await repo.listUserMessages(work);
+          if (!messages.some(message => message.status === "pending" || message.id === target.replaceMessageId)) {
+            const now = new Date().toISOString();
+            const body = ticket.note?.trim() || `请为《${state.title.title}》更换更清晰的画质或更稳定的片源版本`;
+            await repo.createUserMessage({ ...work, body, episodeTags: [...(target.episodeTags ?? [])], now });
+            await repo.markUserMessagesUrgent({ ...work, now });
+          }
+        }
+        return queueReplaceRequest({ repository: repo, work, origin: "user", checkAcquisition: replacementAdmission(repo) });
       }
       default: return { status: "unsupported", message: "不支持该获取操作。" };
     }

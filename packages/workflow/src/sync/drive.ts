@@ -32,7 +32,7 @@ export function sanitizeCredentialForSync(provider: SyncDriveProvider, raw: stri
     if (Array.isArray(value)) return value.map(scrub);
     if (!value || typeof value !== "object") return value;
     return Object.fromEntries(Object.entries(value).flatMap(([key, field]) => {
-      if (provider === "tianyi" ? /^(?:sessionKey|sessionSecret|familySessionKey)$/i.test(key)
+      if (provider === "tianyi" ? /^(?:sessionKey|sessionSecret|familySessionKey|familySessionSecret)$/i.test(key)
         : STREAM_HEADERS.test(key.replace(/[_-]/g, "")) || key === "__puus") return [];
       if (provider !== "tianyi" && key.toLowerCase() === "cookie" && typeof field === "string") return [[key, stripStreamCookie(field)]];
       return [[key, scrub(field)]];

@@ -4,7 +4,7 @@ import { validateSyncServerUrl, type VaultKeys } from "./key.js";
 export const SYNC_BATCH_LIMIT = 200;
 export const SYNC_ERROR_CODES = [
   "unauthorized", "bad_request", "not_found", "conflict", "vault_reset",
-  "device_limit_reached", "device_evicted", "payment_required",
+  "device_limit_reached", "device_evicted", "device_unregistered", "payment_required",
   "rate_limited", "busy", "at_capacity", "mailbox_full", "internal_error",
 ] as const;
 export type SyncErrorCode = typeof SYNC_ERROR_CODES[number];

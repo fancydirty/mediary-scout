@@ -20,7 +20,7 @@ import { CONFIG_KEY } from "./projection";
 import { commitRuntimeRecord, RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
 import { baseProfile, buildRoster, deviceProfile, estimatedServerTime, localDeviceProfile, platformKind, type PresenceCache } from "./roster";
 import {
-  cancelOrder, localTicket, QUARANTINED_ACQUISITION_MESSAGE, reconcileOrderTickets, requeueHeldOrders, routeOrder, ticketKeyFor, viewOrders,
+  cancelOrder, localTicket, QUARANTINED_ACQUISITION_MESSAGE, reconcileOrderTickets, renewHeldTicket, requeueHeldOrders, routeOrder, ticketKeyFor, viewOrders,
   type AcquisitionOrder, type AcquisitionRefusal, type HeldTicket, type LocalAcquisitionResult, type OrderRuntime, type RemoteAcquisitionReceipt,
 } from "./acquisition-router";
 
@@ -148,13 +148,34 @@ const transport: typeof fetch = async (input, init) => {
   } catch { throw new SyncNetworkError(); }
 };
 
+class RegisteredSyncClient extends MediarySyncHttpClient {
+  constructor(protected readonly config: LocalConfig, keys: Awaited<ReturnType<typeof deriveVaultKeys>>, private readonly slot: string) {
+    super(config.serverUrl, keys, transport, { deviceSlot: slot });
+  }
+  override async putRecord(...args: Parameters<MediarySyncHttpClient["putRecord"]>) {
+    try { return await super.putRecord(...args); }
+    catch (error) {
+      if (args[0] !== "lease" || !(error instanceof SyncHttpError) || error.code !== "device_unregistered") throw error;
+      const expected = args[3] ?? this.config.incarnation;
+      const claim = await this.claimDevice(this.slot, expected).catch((claimError: unknown) => {
+        if (claimError instanceof SyncHttpError && (claimError.code === "vault_reset" ||
+            (claimError.status === 409 && (claimError.code === null || claimError.code === "conflict")))) {
+          throw new SyncVaultResetError(VAULT_RESET_MESSAGE);
+        }
+        throw claimError;
+      });
+      if (claim.device.evictedAt != null) throw new SyncDeviceEvictedError();
+      if (expected && claim.incarnation !== expected) throw new SyncVaultResetError(VAULT_RESET_MESSAGE);
+      // Retry once, pinned to the vault that registered the slot.
+      return super.putRecord(args[0], args[1], args[2], claim.incarnation);
+    }
+  }
+}
+
 // The core grant exposes its absolute server deadline but not the server clock
 // from the successful CAS. Capture that clock here, without another network RTT.
-class PatrolClient extends MediarySyncHttpClient {
+class PatrolClient extends RegisteredSyncClient {
   leaseClock: { serverTime: number; requestStartedAt: number } | undefined;
-  constructor(private readonly config: LocalConfig, keys: Awaited<ReturnType<typeof deriveVaultKeys>>, deviceSlot: string) {
-    super(config.serverUrl, keys, transport, { deviceSlot });
-  }
   override async status() {
     const status = await super.status();
     if (((this.config.cursor > 0 || this.config.incarnation) && !status.exists) ||
@@ -174,7 +195,7 @@ async function connection(config: LocalConfig) {
   const keys = await deriveVaultKeys(base64UrlToBytes(config.masterKeyBase64Url));
   if (keys.vaultId !== config.vaultId) throw new Error("Invalid local Mediary Sync config");
   const slot = await deriveDeviceSlot(keys.kId, config.deviceId);
-  return { client: new MediarySyncHttpClient(config.serverUrl, keys, transport, { deviceSlot: slot }), keys, slot,
+  return { client: new RegisteredSyncClient(config, keys, slot), keys, slot,
     deviceId: config.deviceId, purpose: LEASE_PURPOSE };
 }
 
@@ -211,7 +232,7 @@ async function writeDevice(ctx: AccountContext, config: LocalConfig, profile: De
   const prior = (await syncRows(ctx)).find(row => row.coll === "device" && row.logicalKey === key);
   const before = deviceProfile(prior);
   if (before?.evictedAt != null || canonicalJsonStringify(before) === canonicalJsonStringify(profile)) return;
-  const prev = prior ? JSON.parse(prior.envelopeJson) as SyncEnvelope<DevicePayload> : null;
+  const prev = prior && before ? JSON.parse(prior.envelopeJson) as SyncEnvelope<DevicePayload> : null;
   const clock = live.hlc && live.hlc > (prev?.hlc ?? "") ? live.hlc : prev?.hlc;
   const hlc = advanceHlcLocal(clock, wall, config.deviceId);
   const authored: SyncEnvelope<DevicePayload> = { logicalKey: key, deviceId: config.deviceId, hlc, deleted: false, payload: profile };
@@ -251,7 +272,7 @@ async function quarantine(ctx: AccountContext, config: LocalConfig, at: string) 
 async function orderRuntime(ctx: AccountContext, config: LocalConfig, conn: Awaited<ReturnType<typeof connection>>, capabilities = true): Promise<OrderRuntime> {
   const roster = capabilities ? (await buildRoster({ keys: conn.keys, rows: await syncRows(ctx),
     self: await localDeviceProfile(ctx.repo, ctx.accountId, config), presence: config.presence, patrolHolder: patrolHolder(config), selfOnline: true })).roster : [];
-  if (roster.find(device => device.deviceId === config.deviceId)?.evictedAt != null) throw new SyncDeviceEvictedError();
+  if (roster.some(device => device.deviceId === config.deviceId && device.evictedAt != null)) throw new SyncDeviceEvictedError();
   return {
     ...ctx, deviceId: config.deviceId, deviceLabel: config.deviceLabel, roster, connection: conn,
     status: async () => {
@@ -650,20 +671,36 @@ export async function isMediarySyncEnabled(accountId: string, repo?: WorkflowRep
   return !!(await configOf(await context(accountId, repo)))?.enabled;
 }
 
-/** Local-only check immediately before beginning a reserved run. Existing
- * standalone runs have no binding; routed runs must still have their claim. */
-export async function canStartMediarySyncWorkflowRun(accountId: string, workflowRunId: string): Promise<boolean> {
+/** Admit a reserved run, renewing its claim when the local deadline has expired. */
+export function canStartMediarySyncWorkflowRun(accountId: string, workflowRunId: string): Promise<boolean> {
+  return serial(accountId, () => canStartMediarySyncWorkflowRunUnderLock(accountId, workflowRunId));
+}
+
+/** Only for callers already holding this account's lock around queue admission. */
+export async function canStartMediarySyncWorkflowRunUnderLock(accountId: string, workflowRunId: string): Promise<boolean> {
   const ctx = await context(accountId);
   const config = await configOf(ctx);
   if (!config?.enabled) return !config?.evictionNotice?.quarantined;
-  if (config.role !== "primary" || platformKind() === "mobile") return false;
   const binding = Object.entries(config.heldTickets).find(([, held]) => held.workflowRunId === workflowRunId);
-  if (!binding) return true;
+  const primary = config.role === "primary" && platformKind() !== "mobile";
+  if (!binding) return primary;
   const [logicalKey, held] = binding;
-  if (held.localDeadlineMs <= Date.now()) return false;
-  const row = await ctx.repo.getSyncStateRecord?.({ accountId, coll: "lease", logicalKey });
-  const ticket = localTicket(row ?? undefined);
-  return ticket?.state === "claimed" && ticket.holderDeviceId === config.deviceId && ticket.claimNonce === held.claimNonce;
+  try {
+    if (primary && held.localDeadlineMs > Date.now()) {
+      const row = await ctx.repo.getSyncStateRecord?.({ accountId, coll: "lease", logicalKey });
+      const ticket = localTicket(row ?? undefined);
+      if (ticket?.state === "claimed" && ticket.holderDeviceId === config.deviceId && ticket.claimNonce === held.claimNonce) return true;
+    }
+    const runtime = await orderRuntime(ctx, config, await connection(config));
+    if (primary && held.localDeadlineMs <= Date.now()) {
+      const renewed = await renewHeldTicket(runtime, logicalKey, held);
+      if (renewed) return renewed.localDeadlineMs > Date.now();
+    }
+    await runtime.forgetHeld(logicalKey, held.claimNonce);
+  } catch (error) {
+    await recordCycleFailure(ctx, config, error);
+  }
+  return false;
 }
 
 export async function tryRefreshDriveCredentialFromSyncBeforeFreeze(storageId: string, failedEpoch?: number): Promise<boolean> {
@@ -771,8 +808,7 @@ export async function evictMediarySyncDevice(input: { deviceId: string; accountI
     if (!target || target === config.deviceId) return failure("invalid_device", "请选择要移除的其他设备。");
     const conn = await connection(config);
     try {
-      // Check the caller slot too: the Worker accepts DELETE with the group
-      // token, even on installations that require a live slot for record CAS.
+      // Check the caller slot locally too, for legacy Workers.
       const presence = await conn.client.listDevices();
       if (presence.devices.some(d => d.slot === conn.slot && d.evictedAt != null)) throw new SyncDeviceEvictedError();
       const opaque = /^slot:([A-Za-z0-9_-]{43})$/.exec(target)?.[1];
@@ -810,7 +846,8 @@ export async function reconcileMediarySyncOrdersNow(accountId?: string): Promise
     if (!config?.enabled) return notEnabled();
     try {
       const conn = await connection(config);
-      if (await reconcileOrderTickets(await orderRuntime(ctx, config, conn))) await syncReplica(ctx, config, conn);
+      const active = await syncReplica(ctx, config, conn);
+      if (await reconcileOrderTickets(await orderRuntime(ctx, active, conn))) await syncReplica(ctx, active, conn);
       return success(ctx);
     } catch (error) { return recordCycleFailure(ctx, config, error); }
   });
