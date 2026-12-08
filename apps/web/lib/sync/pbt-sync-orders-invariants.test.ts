@@ -189,7 +189,7 @@ describe("Mediary sync group across real SQLite replicas", () => {
       const config = JSON.parse((await a.raw())!);
       const keys = await deriveVaultKeys(base64UrlToBytes(config.masterKeyBase64Url));
       const adminSlot = await deriveDeviceSlot(keys.kId, config.deviceId);
-      const admin = new MediarySyncHttpClient(serverUrl, keys, fixture.transport, { deviceSlot: adminSlot });
+      const admin = new MediarySyncHttpClient(serverUrl, keys, fixture.transport, { deviceSlot: adminSlot, allowInsecureHttp: true });
       // Mimic upgrading a replica that already has a vault but lacks a slot.
       const deviceId = randomUUID(), slot = await deriveDeviceSlot(keys.kId, deviceId);
       await a.repo.setAccountSetting(a.accountId, CONFIG_KEY, JSON.stringify({ ...config, deviceId }));
@@ -528,9 +528,14 @@ describe("Mediary sync group across real SQLite replicas", () => {
   it("defaults all six drive credentials to synced and never overwrites an existing opt-out", async () => {
     const { replica } = replicas();
     const a = replica("主机"), b = replica("其他设备");
-    for (const provider of ["pan115", "quark", "uc", "guangya", "pan123", "tianyi"]) {
+    const tokenPair = { accessToken: "fake-access", refreshToken: "fake-refresh" };
+    for (const [provider, payload] of [
+      ["pan115", { cookie: "UID=fake-cookie" }], ["quark", { cookie: "__uid=quark; __pus=fake-quark" }],
+      ["uc", { cookie: "__uid=uc; __pus=fake-uc" }], ["guangya", tokenPair],
+      ["pan123", { token: "fake-token" }], ["tianyi", tokenPair],
+    ] as const) {
       await a.repo.upsertConnectedStorage({ id: `cs_${provider}`, provider, providerUid: provider, accountId: a.accountId,
-        payload: { cookie: "fake-cookie", token: "fake-token", accessToken: "fake-access", refreshToken: "fake-refresh" }, createdAt: new Date().toISOString() });
+        payload, createdAt: new Date().toISOString() });
     }
     const invite = await enable(a);
     expect((await a.status()).drives.map(d => d.credentialMode)).toEqual(Array(6).fill("synced"));

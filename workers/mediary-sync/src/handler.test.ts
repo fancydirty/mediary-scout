@@ -575,6 +575,31 @@ it("does not let evicted or unregistered slots remove other devices", async () =
   expect((await f.call("PUT", devicePath(1), { deviceSlot: encodeId(1), syncOptions: strict })).headers.get("X-Mediary-Sync-Error")).toBe("device_evicted");
 });
 
+it("puts all five live slots first in the capped roster after 80 newer evictions", async () => {
+  for (const [id, offset] of [[1, 0], [4, 2], [3, 2], [2, 1], [5, 0]] as const) {
+    expect((await f.call("PUT", devicePath(id), { time: now + offset })).status).toBe(200);
+  }
+  for (let id = 100; id < 180; id++) {
+    expect((await f.call("DELETE", devicePath(id), { time: now + id })).status).toBe(200);
+  }
+  const roster = await f.call("GET", "/devices", { time: now + 200 });
+  expect(roster.status).toBe(200);
+  const { devices } = await roster.json();
+  const live = [3, 4, 2, 1, 5].map(encodeId);
+  expect(devices).toHaveLength(70);
+  expect(devices.slice(0, 5).map((row: { slot: string }) => row.slot)).toEqual(live);
+  expect(devices.slice(0, 5)).toEqual(live.map((slot) => expect.objectContaining({ slot, evictedAt: null })));
+  expect(devices[5]).toMatchObject({ slot: encodeId(179), evictedAt: now + 179 });
+
+  // The oldest tombstone is off the roster, but its own poll must still see it.
+  const caller = encodeId(100);
+  expect(devices.map((row: { slot: string }) => row.slot)).not.toContain(caller);
+  const poll = await f.call("GET", "/changes", { deviceSlot: caller, time: now + 200 });
+  const page = await poll.json();
+  expect(page).toMatchObject({ device: "evicted", nextSeq: 0 });
+  expect(page.devices.slice(0, 6).map((row: { slot: string }) => row.slot)).toEqual([...live, caller]);
+});
+
 it("prunes only expired or surplus device tombstones, independently per vault", async () => {
   await f.call("PUT", devicePath());
   await f.call("PUT", devicePath(), { vaultId: otherVault });

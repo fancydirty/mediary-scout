@@ -8,7 +8,8 @@ import { ConnectorManifestSchema, type ConnectorManifest } from "./connector-pro
 
 export const DISCOVERY_LIMITS = {
   manifest: { maxBytes: 16 * 1024, timeoutMs: 8_000 },
-  mediaSearch: { maxBytes: 2 * 1024 * 1024, timeoutMs: 20_000, maxRequestBytes: 4 * 1024 },
+  // Allow time for media searches queued behind a connector's concurrency limit.
+  mediaSearch: { maxBytes: 2 * 1024 * 1024, timeoutMs: 60_000, maxRequestBytes: 4 * 1024 },
   subtitleSearch: { maxBytes: 128 * 1024, timeoutMs: 15_000 },
   subtitleFetch: { maxBytes: 8 * 1024 * 1024, timeoutMs: 20_000 },
 } as const;

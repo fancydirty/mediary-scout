@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV3 } from "ai/test";
+import { attachStagingKeptUnmoved, attachStagingLeaks } from "../src/acquisition-v2/directory-lifecycle.js";
+import { attachTransferAttemptedOnThrow } from "../src/acquisition-v2/orchestrator.js";
+import { FREE_LLM_PRESET } from "../src/agent-model.js";
 import {
   createEpisodeStates,
   FakeResourceProvider,
@@ -1378,84 +1381,158 @@ describe("runScheduledType3Monitoring — user requests", () => {
 });
 
 describe("runScheduledType3Monitoring — transient retry & failure logging", () => {
-  it("retries once in-patrol when a season patrol hits a transient free-preset LLM 503 error and succeeds on attempt 2", async () => {
-    const { FREE_LLM_PRESET } = await import("../src/agent-model.js");
-    const repository = new InMemoryWorkflowRepository();
-    const { title, season } = trackedFixture("retry_tv");
-    // E02 is missing so the agent actually runs.
-    await seedTrackedSeason({ repository, title, season, obtainedCodes: ["S01E01"] });
-    const storage = new FakeStorageExecutor();
-    await seedV2Season(storage, title, season, ["S01E01"]);
+  const byoLlm = { baseURL: "https://model.example/v1", modelId: "byo-model" };
+  const throttled = () => new Error("Failed after 3 attempts. Last error: 您的账户已达到速率限制，请您控制请求频率");
+  const overloaded = () => Object.assign(new Error("Service temporarily overloaded"), { statusCode: 503 });
 
-    let attempts = 0;
-    const flakyModel = new MockLanguageModelV3({
-      doGenerate: async () => {
-        attempts += 1;
-        if (attempts === 1) {
-          throw Object.assign(new Error("Upstream error from Nvidia: Service temporarily overloaded"), {
-            statusCode: 503,
-          });
-        }
-        if (attempts === 2) {
-          return {
-            content: [
-              {
-                type: "tool-call" as const,
-                toolCallId: "c1",
-                toolName: "searchResources",
-                input: JSON.stringify({ keyword: "Show retry_tv" }),
-              },
-            ],
-            finishReason: { unified: "tool-calls" as const, raw: "tool-calls" as const },
-            usage: USAGE,
-            warnings: [],
-          };
-        }
-        if (attempts === 3) {
-          return {
-            content: [
-              {
-                type: "tool-call" as const,
-                toolCallId: "c2",
-                toolName: "reportNoCoverage",
-                input: JSON.stringify({ reason: "still missing" }),
-              },
-            ],
-            finishReason: { unified: "tool-calls" as const, raw: "tool-calls" as const },
-            usage: USAGE,
-            warnings: [],
-          };
-        }
-        return {
-          content: [{ type: "text" as const, text: "done" }],
-          finishReason: { unified: "stop" as const, raw: "stop" as const },
-          usage: USAGE,
-          warnings: [],
-        };
+  async function retryPatrol(type: "tv" | "movie" = "tv") {
+    const repository = new InMemoryWorkflowRepository();
+    const storage = new FakeStorageExecutor();
+    const { title, season } = trackedFixture(`retry_${type}`);
+    if (type === "movie") {
+      await reserveMovie({ title: { ...title, type, releaseDate: "2026-01-01" }, repository, now: fixedNow });
+    } else {
+      await seedTrackedSeason({ repository, title, season, obtainedCodes: ["S01E01"] });
+      await seedV2Season(storage, title, season, ["S01E01"]);
+    }
+    const reserve = vi.spyOn(repository, "reserveWorkflowRun");
+    return {
+      repository, storage, reserve, resourceProvider: emptyProvider(), llmConfig: byoLlm,
+      storageParentDirectoryId: "library_root", moviesParentDirectoryId: "movies_root",
+      now: fixedNow, createWorkflowRunId: () => "run_patrol_retry",
+    };
+  }
+
+  it.each(["tv", "movie"] as const)("waits both jittered production delays and recovers %s patrol after GLM 429", async (kind) => {
+    const patrol = await retryPatrol(kind);
+    const generate = vi.fn(noCoverageModel().doGenerate).mockRejectedValueOnce(throttled()).mockRejectedValueOnce(throttled());
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    try {
+      const pending = runScheduledType3Monitoring({ ...patrol, model: new MockLanguageModelV3({ doGenerate: generate }) });
+      await vi.advanceTimersByTimeAsync(8_499);
+      expect(generate).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(generate).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(generate).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(generate.mock.calls.length).toBeGreaterThan(2);
+      expect(await pending).toEqual([expect.objectContaining({ status: "ran", workflowRunId: "run_patrol_retry" })]);
+      expect(patrol.reserve).toHaveBeenCalledOnce();
+      expect((await patrol.repository.getWorkflowRunSnapshot("run_patrol_retry"))?.workflowRun.status).not.toBe("failed");
+    } finally {
+      random.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("renews the reservation after backoff before retrying a free-preset 503", async () => {
+    const patrol = await retryPatrol();
+    const generate = vi.fn(noCoverageModel().doGenerate).mockRejectedValueOnce(overloaded());
+    const save = vi.spyOn(patrol.repository, "saveWorkflowRunSnapshot");
+    let clock = fixedNow();
+    const renewedAt = new Date(Date.now() + 60_000).toISOString();
+    const patrolRetryDelay = vi.fn(async () => { clock = renewedAt; });
+    const outcomes = await runScheduledType3Monitoring({
+      ...patrol, llmConfig: FREE_LLM_PRESET, model: new MockLanguageModelV3({ doGenerate: generate }),
+      now: () => clock, patrolRetryDelay,
+    });
+    expect(outcomes).toEqual([expect.objectContaining({ status: "ran" })]);
+    expect(patrolRetryDelay).toHaveBeenCalledOnce();
+    expect(save).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      expectedRunning: expect.objectContaining({ startedAt: fixedNow() }), keepCurrentEpisodes: true,
+      workflowRun: expect.objectContaining({ status: "running", progress: expect.objectContaining({ updatedAt: renewedAt }) }),
+    }));
+  });
+
+  it("stops after two retries and reports provider-agnostic guidance for the last throttle", async () => {
+    const patrol = await retryPatrol();
+    const generate = vi.fn().mockRejectedValue(throttled());
+    const patrolRetryDelay = vi.fn(async () => {});
+    const outcomes = await runScheduledType3Monitoring({
+      ...patrol, model: new MockLanguageModelV3({ doGenerate: generate }), patrolRetryDelay,
+    });
+    expect(generate).toHaveBeenCalledTimes(3);
+    expect(patrolRetryDelay).toHaveBeenCalledTimes(2);
+    expect(outcomes).toEqual([expect.objectContaining({
+      status: "failed", errorMessage: expect.stringContaining("AI 模型请求被限流"),
+    })]);
+  });
+
+  it.each(["tv", "movie"] as const)("does not replay the %s engine after a transient persistence failure", async (kind) => {
+    const patrol = await retryPatrol(kind);
+    const save = vi.spyOn(patrol.repository, "saveWorkflowRunSnapshot").mockRejectedValueOnce(new Error("fetch failed during persistence"));
+    const patrolRetryDelay = vi.fn(async () => {});
+    const outcomes = await runScheduledType3Monitoring({ ...patrol, model: noCoverageModel(), patrolRetryDelay });
+    expect(outcomes).toEqual([expect.objectContaining({ status: "failed" })]);
+    expect(patrolRetryDelay).not.toHaveBeenCalled();
+    expect(save).toHaveBeenCalledTimes(2); // one terminal result write, one fenced failure write
+  });
+
+  it("does not restart the agent if the patrol loses its lease during backoff", async () => {
+    const patrol = await retryPatrol();
+    const generate = vi.fn().mockRejectedValue(throttled());
+    let mayStart = true;
+    const outcomes = await runScheduledType3Monitoring({
+      ...patrol, model: new MockLanguageModelV3({ doGenerate: generate }),
+      mayStartRun: () => mayStart,
+      patrolRetryDelay: async () => { mayStart = false; },
+    });
+    expect(generate).toHaveBeenCalledOnce();
+    expect(outcomes).toEqual([expect.objectContaining({ status: "failed" })]);
+  });
+
+  it("does not replay or overwrite an expired reservation reclaimed during backoff", async () => {
+    const patrol = await retryPatrol();
+    const generate = vi.fn().mockRejectedValue(throttled());
+    const outcomes = await runScheduledType3Monitoring({
+      ...patrol, model: new MockLanguageModelV3({ doGenerate: generate }),
+      patrolRetryDelay: async () => {
+        const expired = (await patrol.repository.getWorkflowRunSnapshot("run_patrol_retry"))!;
+        const lastLive = Date.parse(expired.workflowRun.progress?.updatedAt ?? expired.workflowRun.startedAt);
+        const later = new Date(lastLive + 31 * 60_000).toISOString();
+        const replacement = await patrol.repository.reserveWorkflowRun({
+          ...expired,
+          workflowRun: { ...expired.workflowRun, id: "replacement_owner", startedAt: later },
+          staleActiveRunStartedBefore: new Date(lastLive + 60_000).toISOString(), staleFinishedAt: later,
+        });
+        expect(replacement.status).toBe("reserved");
       },
     });
+    expect(generate).toHaveBeenCalledOnce();
+    expect(outcomes).toEqual([expect.objectContaining({ status: "skipped_active" })]);
+    expect((await patrol.repository.getWorkflowRunSnapshot("replacement_owner"))?.workflowRun.status).toBe("running");
+    const expired = await patrol.repository.getWorkflowRunSnapshot("run_patrol_retry");
+    expect(expired?.workflowRun.auditEvents).toContainEqual(expect.objectContaining({ type: "workflow_expired" }));
+  });
 
-    const outcomes = await runScheduledType3Monitoring({
-      repository,
-      resourceProvider: emptyProvider(),
-      storage,
-      model: flakyModel,
-      llmConfig: FREE_LLM_PRESET,
-      storageParentDirectoryId: "library_root",
-      now: fixedNow,
-      createWorkflowRunId: () => "run_patrol_retry_ok",
+  it.each(["backoff", "liveness renewal", "terminal failure"] as const)("fences a movie reclaimed under the same run id during %s", async (when) => {
+    const patrol = await retryPatrol("movie");
+    const reclaim = async () => {
+      const at = "2026-06-12T00:01:00.000Z";
+      expect(await patrol.repository.requeueRunningWorkflowRuns(at)).toBe(1);
+      const claimed = await patrol.repository.claimNextQueuedWorkflowRun({ kind: "movie_init", now: at });
+      expect(claimed?.workflowRun).toMatchObject({ id: "run_patrol_retry", startedAt: fixedNow(), status: "running" });
+    };
+    if (when === "liveness renewal") {
+      const save = patrol.repository.saveWorkflowRunSnapshot.bind(patrol.repository);
+      vi.spyOn(patrol.repository, "saveWorkflowRunSnapshot").mockImplementationOnce(async (snapshot) => {
+        await reclaim();
+        return save(snapshot);
+      });
+    }
+    const generate = vi.fn(async () => {
+      if (when !== "terminal failure") throw throttled();
+      await reclaim();
+      throw new Error("Terminal error from old owner");
     });
-
-    expect(attempts).toBeGreaterThanOrEqual(3);
-    expect(outcomes).toEqual([
-      expect.objectContaining({
-        trackedSeasonId: season.id,
-        status: "ran",
-        workflowRunId: "run_patrol_retry_ok",
-      }),
-    ]);
-    const saved = await repository.getWorkflowRunSnapshot("run_patrol_retry_ok");
-    expect(saved?.workflowRun.status).not.toBe("failed");
+    expect(await runScheduledType3Monitoring({
+      ...patrol, model: new MockLanguageModelV3({ doGenerate: generate }),
+      patrolRetryDelay: async () => { if (when === "backoff") await reclaim(); },
+    })).toEqual([expect.objectContaining({ status: "skipped_active" })]);
+    expect(generate).toHaveBeenCalledOnce();
+    expect((await patrol.repository.getWorkflowRunSnapshot("run_patrol_retry"))?.workflowRun.status).toBe("running");
   });
 
   it("logs [workflow] run <id> type3_monitor failed when a patrol run terminally fails", async () => {
@@ -1493,49 +1570,26 @@ describe("runScheduledType3Monitoring — transient retry & failure logging", ()
     }
   });
 
-  it("does NOT replay a patrol run when the first attempt preserved unmoved staging files or already attempted a transfer", async () => {
-    const { FREE_LLM_PRESET } = await import("../src/agent-model.js");
-    const { attachStagingKeptUnmoved } = await import("../src/acquisition-v2/directory-lifecycle.js");
-    const repository = new InMemoryWorkflowRepository();
-    const { title, season } = trackedFixture("no_replay_kept");
-    await seedTrackedSeason({ repository, title, season, obtainedCodes: ["S01E01"] });
-    const storage = new FakeStorageExecutor();
-    await seedV2Season(storage, title, season, ["S01E01"]);
-
-    let attempts = 0;
-    const model = new MockLanguageModelV3({
-      doGenerate: async () => {
-        attempts += 1;
-        const err = Object.assign(new Error("Upstream error from Nvidia: Service temporarily overloaded"), {
-          statusCode: 503,
-        });
-        throw attachStagingKeptUnmoved(err, [
-          { stagingDirectoryId: "stg-1", showDirectoryId: "show-1", fileCount: 2 },
-        ]);
-      },
-    });
-
+  it.each([
+    ["staging_kept_unmoved_files", () => attachStagingKeptUnmoved(overloaded(), [
+      { stagingDirectoryId: "stg-1", showDirectoryId: "show-1", fileCount: 2 },
+    ])],
+    ["staging_leaked", () => attachStagingLeaks(overloaded(), [{ stagingDirectoryId: "stg-1", showDirectoryId: "show-1" }])],
+    ["transfer attempted", () => attachTransferAttemptedOnThrow(overloaded(), true)],
+  ] as const)("does not replay a transient patrol failure with %s, even on the second attempt", async (guard, finalError) => {
+    const patrol = await retryPatrol();
+    const generate = vi.fn().mockRejectedValueOnce(overloaded()).mockRejectedValue(finalError());
+    const patrolRetryDelay = vi.fn(async () => {});
     const outcomes = await runScheduledType3Monitoring({
-      repository,
-      resourceProvider: emptyProvider(),
-      storage,
-      model,
-      llmConfig: FREE_LLM_PRESET,
-      storageParentDirectoryId: "library_root",
-      now: fixedNow,
-      createWorkflowRunId: () => "run_no_replay_kept",
+      ...patrol, model: new MockLanguageModelV3({ doGenerate: generate }), patrolRetryDelay,
     });
-
-    expect(attempts).toBe(1);
-    expect(outcomes).toEqual([
-      expect.objectContaining({
-        trackedSeasonId: season.id,
-        status: "failed",
-        workflowRunId: "run_no_replay_kept",
-      }),
-    ]);
-    const saved = await repository.getWorkflowRunSnapshot("run_no_replay_kept");
-    expect(saved?.workflowRun.auditEvents.some((e) => e.type === "staging_kept_unmoved_files")).toBe(true);
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(patrolRetryDelay).toHaveBeenCalledOnce();
+    expect(outcomes).toEqual([expect.objectContaining({ status: "failed" })]);
+    if (guard !== "transfer attempted") {
+      const saved = await patrol.repository.getWorkflowRunSnapshot("run_patrol_retry");
+      expect(saved?.workflowRun.auditEvents.some((e) => e.type === guard)).toBe(true);
+    }
   });
 });
 

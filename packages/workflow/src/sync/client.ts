@@ -1,3 +1,4 @@
+import { readResponseBytes } from "../web-response.js";
 import type { Hlc, SyncCollection } from "./identity.js";
 import { validateSyncServerUrl, type VaultKeys } from "./key.js";
 
@@ -75,6 +76,11 @@ export class SyncHttpError extends Error {
 
 type AuthKeys = Pick<VaultKeys, "vaultId" | "authToken">;
 type DeviceSlotOptions = { deviceSlot?: string };
+
+export interface SyncHttpClientOptions extends DeviceSlotOptions {
+  /** For explicitly trusted deployments only. Never opt in based on a pairing URL. */
+  allowInsecureHttp?: boolean;
+}
 const ERROR_BODY_LIMIT = 1024;
 const knownErrorCode = (value: unknown): SyncErrorCode | null =>
   (SYNC_ERROR_CODES as readonly unknown[]).includes(value) ? value as SyncErrorCode : null;
@@ -115,8 +121,11 @@ export class MediarySyncHttpClient {
   readonly #authToken: string;
   private readonly deviceSlot: string | undefined;
 
-  constructor(serverUrl: string, keys: AuthKeys, private readonly transport: typeof fetch = globalThis.fetch.bind(globalThis), options?: DeviceSlotOptions) {
+  constructor(serverUrl: string, keys: AuthKeys, private readonly transport: typeof fetch = globalThis.fetch.bind(globalThis), options?: SyncHttpClientOptions) {
     const url = validateSyncServerUrl(serverUrl);
+    if (url.protocol === "http:" && options?.allowInsecureHttp !== true) {
+      throw new TypeError("Sync transport requires HTTPS unless explicitly allowed by the operator");
+    }
     url.search = "";
     url.hash = "";
     this.server = url.href.replace(/\/+$/, "");
@@ -218,7 +227,7 @@ export class MediarySyncHttpClient {
   async getBlob(blobId: string, options?: DeviceSlotOptions) {
     const response = await this.request(this.blobPath(blobId), "GET", options);
     await this.check(response);
-    return response.bytes();
+    return readResponseBytes(response);
   }
   putBlob(blobId: string, bytes: Uint8Array, options?: DeviceSlotOptions) {
     return this.json<{ ok: true; sizeBytes: number; serverTime: number }>(this.request(this.blobPath(blobId), "PUT", { ...options, bytes }));

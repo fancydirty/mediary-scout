@@ -1,6 +1,8 @@
 import { describe, it, expect, afterEach } from "vitest";
 import {
   DuplicateUsernameError,
+  failWorkflowRun,
+  WorkflowRunReservationLostError,
   type ReserveWorkflowRunInput,
   type TrackedSeasonState,
   type WorkflowRepository,
@@ -1111,6 +1113,32 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         expect((await repo.reserveWorkflowRun(reIded("run_a"))).status).toBe("reserved");
         const again = await repo.reserveWorkflowRun(reIded("run_b"));
         expect(again.status).toBe("already_active");
+      });
+
+      it("fences late failure writes when a queue claim reuses the same run id and startedAt", async () => {
+        const repo = await fresh();
+        const queued = reIded("run_reclaimed");
+        const kind = queued.workflowRun.kind;
+        await repo.saveWorkflowRunSnapshot(queued);
+        const at = "2026-06-11T09:00:00.000Z";
+        const first = (await repo.claimNextQueuedWorkflowRun({ kind, now: at }))!;
+        expect(await repo.requeueRunningWorkflowRuns(at)).toBe(1);
+        const next = (await repo.claimNextQueuedWorkflowRun({ kind, now: at }))!;
+        expect(next.workflowRun).toMatchObject({ id: first.workflowRun.id, startedAt: first.workflowRun.startedAt, status: "running" });
+
+        await expect(repo.saveWorkflowRunSnapshot({ ...first,
+          workflowRun: failWorkflowRun(first.workflowRun, "stale failure", at),
+          expectedRunning: first.workflowRun, keepCurrentEpisodes: true, episodes: [],
+        })).rejects.toBeInstanceOf(WorkflowRunReservationLostError);
+        expect((await repo.getWorkflowRunSnapshot(first.workflowRun.id))?.workflowRun).toEqual(next.workflowRun);
+
+        await repo.saveWorkflowRunSnapshot({ ...next,
+          workflowRun: failWorkflowRun(next.workflowRun, "current failure", at),
+          expectedRunning: next.workflowRun, keepCurrentEpisodes: true, episodes: [],
+        });
+        const failed = await repo.getWorkflowRunSnapshot(next.workflowRun.id);
+        expect(failed?.workflowRun.status).toBe("failed");
+        expect(failed?.episodes).toEqual(next.episodes);
       });
 
       it("two concurrent title-locked reservations for the same title: exactly one is reserved", async () => {

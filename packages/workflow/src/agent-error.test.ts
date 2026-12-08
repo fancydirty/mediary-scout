@@ -64,9 +64,31 @@ describe("describeAgentRunError", () => {
     ).toBe(LLM_RATE_LIMIT_GUIDANCE);
   });
 
+  it.each([
+    "您的账户已达到速率限制，请您控制请求频率",
+    "速率限制", "请求频率", "频率超限", "并发数超限", "访问过于频繁",
+  ])("gives LLM guidance for message-only throttling: %s", (message) => {
+    expect(describeAgentRunError(new Error(`Failed after 3 attempts. Last error: ${message}`)))
+      .toBe(LLM_RATE_LIMIT_GUIDANCE);
+  });
+
+  it.each(["UC_LIST_ITEMS_FAILED", "QUARK_API_FAILED", "网盘", "CONNECTOR_RATE_LIMITED"])(
+    "keeps %s upstream errors out of LLM guidance even when a wrapper carries 429", (code) => {
+      const error = Object.assign(new Error("访问过于频繁", { cause: { code } }), { statusCode: 429 });
+      expect(describeAgentRunError(error)).toBe(error.message);
+      expect(isLlmHttpStatusError(error)).toBe(false);
+    },
+  );
+
   it("maps a 429 status-code APICallError-shaped error to the rate-limit guidance", () => {
     const apiError = Object.assign(new Error("Too Many Requests"), { statusCode: 429 });
     expect(describeAgentRunError(apiError)).toBe(LLM_RATE_LIMIT_GUIDANCE);
+  });
+
+  it("maps explicit message-only HTTP 429 but not unrelated numeric identifiers", () => {
+    expect(describeAgentRunError(new Error("Request failed with status code 429"))).toBe(LLM_RATE_LIMIT_GUIDANCE);
+    expect(describeAgentRunError({ message: "请求频率超限" })).toBe(LLM_RATE_LIMIT_GUIDANCE);
+    expect(describeAgentRunError(new Error("Resource 429 not found"))).toBe("Resource 429 not found");
   });
 
   it("maps a 'rate limit exceeded' message to the rate-limit guidance", () => {
@@ -321,11 +343,7 @@ describe("isLlmServerError — LLM 网关 5xx（服务波动）", () => {
   });
 });
 
-describe("isLlmHttpStatusError — message-only 状态形态（免费档退避门控，Copilot r6 M）", () => {
-  // 与 isLlmServerError 的分工：那边是「免费档失败文案」的短语分类器（刻意
-  // 不认裸数字），这边是 worker 退避门控的形态判定 —— 必须与 transient 层
-  // （httpStatusClassified 开启后）实际匹配的形态同源（transient-error.ts 的
-  // nodeCarriesHttpStatusShape），message-only 的 LLM 错才不会过不了门。
+describe("isLlmHttpStatusError — typed and message-only LLM backoff", () => {
   it("matches a message-only 'status code 429' (no numeric field — axios-style wrapper)", () => {
     expect(isLlmHttpStatusError(new Error("Request failed with status code 429"))).toBe(true);
   });

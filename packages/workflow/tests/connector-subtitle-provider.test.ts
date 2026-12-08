@@ -39,7 +39,9 @@ const mediaContext = { tmdbId: 77, imdbId: "tt0123456", mediaType: "movie", year
 
 function transport(file: unknown = { filename, text }) {
   return vi.fn<typeof fetch>(async (url) => {
-    if (String(url).endsWith("/search")) return Response.json({ status: "degraded", reason: "upstream", results: [hit, hit] });
+    if (String(url).endsWith("/search")) {
+      return Response.json({ status: "degraded", reason: "upstream", results: [hit, { ...hit, ref: "../bad" }, hit] });
+    }
     return Response.json(file);
   });
 }

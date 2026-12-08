@@ -50,6 +50,7 @@ import {
   retriedWorkflowRun,
   isActiveWorkflowStatus,
   isQueueClaimableKind,
+  isSameRunningReservation,
   isStaleActiveWorkflowRun,
   MUSE_THREAD_EPOCH_SETTING_KEY,
   MUSE_TOOL_CALL_SETTING_PREFIX,
@@ -70,10 +71,12 @@ import {
   type PersistWorkflowRunSnapshotInput,
   type QueuedRunDriveFilter,
   type ReserveWorkflowRunInput,
+  type SaveWorkflowRunSnapshotInput,
   type TrackedSeasonState,
   validateWorkflowRunSnapshot,
   findStagingRecoveryIn,
   withDerivedEpisodeSummaries,
+  WorkflowRunReservationLostError,
   workflowSnapshotFromReservation,
   DuplicateUsernameError,
   UNSCOPED_STORAGE,
@@ -620,10 +623,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return this.schemaReady;
   }
 
-  async saveWorkflowRunSnapshot(
-    input: PersistWorkflowRunSnapshotInput & { keepCurrentEpisodes?: boolean; requireTrackedSeason?: boolean },
-  ): Promise<void> {
-    const { keepCurrentEpisodes, requireTrackedSeason, ...rest } = input;
+  async saveWorkflowRunSnapshot(input: SaveWorkflowRunSnapshotInput): Promise<void> {
+    const { keepCurrentEpisodes, requireTrackedSeason, expectedRunning, ...rest } = input;
     validateWorkflowRunSnapshot(rest);
     const snapshot = cloneWorkflowValue(rest);
     const requireTracked = reservationRequiresTrackedSeason({
@@ -631,12 +632,19 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       ...(keepCurrentEpisodes === true ? { keepCurrentEpisodes: true } : {}),
     });
     await this.withTransaction(async (client) => {
-      if (requireTracked) {
-        const accountId = snapshot.accountId ?? DEFAULT_ACCOUNT_ID;
-        const connectedStorageId = snapshot.connectedStorageId ?? UNSCOPED_STORAGE;
-        // Same lock untrackTitle takes, then a row lock, so this write cannot
-        // recreate a season the user has just dropped.
+      const accountId = snapshot.accountId ?? DEFAULT_ACCOUNT_ID;
+      const connectedStorageId = snapshot.connectedStorageId ?? UNSCOPED_STORAGE;
+      if (requireTracked || expectedRunning) {
+        // Match reservation/untrack lock ordering before checking either row.
         await lockWorkflowTitle(client, accountId, snapshot.connectedStorageId, snapshot.season.mediaTitleId);
+      }
+      if (expectedRunning) {
+        const current = await this.selectOne<WorkflowRun>(client,
+          "SELECT payload FROM workflow_runs WHERE id = $1 AND account_id = $2 AND connected_storage_id = $3 FOR UPDATE",
+          [snapshot.workflowRun.id, accountId, connectedStorageId]);
+        if (!isSameRunningReservation(current, expectedRunning)) throw new WorkflowRunReservationLostError();
+      }
+      if (requireTracked) {
         const tracked = await client.query(
           "SELECT 1 FROM tracked_seasons WHERE id = $1 AND connected_storage_id = $2 FOR KEY SHARE",
           [snapshot.season.id, connectedStorageId],

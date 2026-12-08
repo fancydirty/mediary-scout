@@ -2,7 +2,10 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { brandOfUrl, canonicalizeInfoHash, canonicalizeShareCandidateUrl, resourceLinkKey } from "../src/acquisition-v2/resource-link.js";
 import { ConnectorSubtitleProvider, signConnectorSubtitleTicket, verifyConnectorSubtitleTicket } from "../src/connector-subtitle-provider.js";
-import type { ShareBrand } from "../src/connector-protocol.js";
+import {
+  ConnectorMediaReplySchema, ConnectorSubtitleReplySchema,
+  type ConnectorMediaHit, type ConnectorSubtitleHit, type ShareBrand,
+} from "../src/connector-protocol.js";
 import { fetchDiscoveryJson, validateAndResolveDiscoveryEndpoint, type DiscoveryAddress } from "../src/discovery-endpoint.js";
 import { Pan123Client, parsePan123Json, type Pan123Fetch } from "../src/pan123-client.js";
 import { QUARK_QR_PROFILE, QuarkQrLoginClient, UC_QR_PROFILE } from "../src/quark-qrcode-login.js";
@@ -28,6 +31,52 @@ const int64 = fc.oneof(
 );
 const decimalId = fc.oneof(fc.constantFrom(minId, maxId), int64).map(String);
 const word = fc.stringMatching(/^[a-zA-Z0-9]{1,12}$/);
+
+const mediaHit: fc.Arbitrary<ConnectorMediaHit> = fc.oneof(
+  fc.record({ kind: fc.constant("share" as const), brand: fc.constantFrom("115", "quark", "uc"),
+    url: word.map((id) => `https://115.com/s/${id}`), title: word, sizeBytes: fc.nat() }),
+  fc.record({ kind: fc.constant("magnet" as const), infoHash: fc.stringMatching(/^[a-f0-9]{40}$/), title: word, seeders: fc.nat() }),
+);
+const subtitleHit: fc.Arbitrary<ConnectorSubtitleHit> = fc.record({
+  ref: word, title: word, lang: fc.constantFrom("zh", "en"), voteScore: fc.nat(),
+});
+
+const connectorReplies = [
+  { name: "media", schema: ConnectorMediaReplySchema, hits: mediaHit },
+  { name: "subtitle", schema: ConnectorSubtitleReplySchema, hits: subtitleHit },
+];
+
+it.each(connectorReplies)("salvages valid $name hits, in order, among malformed JSON neighbours", ({ schema, hits }) => {
+  // Every valid hit requires a title. Also mix in near-valid objects with bad field types.
+  const malformed = fc.oneof(
+    fc.jsonValue().filter((item) => item === null || typeof item !== "object" || !("title" in item)),
+    hits.map((item) => ({ ...item, title: null })),
+  );
+  fc.assert(fc.property(fc.array(fc.tuple(hits, malformed), { minLength: 2, maxLength: 25 }), (pairs) => {
+    const expected = pairs.map(([hit]) => hit);
+    const results = pairs.flatMap(([hit, bad]) => [bad, { ...hit, ignoredExtension: true }]);
+    for (const envelope of [{ status: "ok" }, { status: "degraded", reason: "timeout" }]) {
+      expect(schema.parse({ ...envelope, results })).toEqual({ ...envelope, results: expected });
+    }
+  }), pbt);
+});
+
+it.each(connectorReplies)("keeps $name reply envelopes strict", ({ schema, hits }) => {
+  const nonArray = fc.jsonValue().filter((value) => !Array.isArray(value));
+  const invalidStatus = fc.jsonValue().filter((value) => value !== "ok" && value !== "degraded" && value !== "fault");
+  fc.assert(fc.property(nonArray, invalidStatus, hits, (results, status, hit) => {
+    for (const reply of [
+      { status: "ok", results },
+      { status: "degraded", reason: "timeout", results },
+      { status: "fault", reason: "timeout", results },
+      { status, results: [hit] },
+      { results: [hit] },
+      { status: "fault", reason: "timeout", results: [hit] },
+    ]) {
+      expect(schema.safeParse(reply).success).toBe(false);
+    }
+  }), pbt);
+});
 
 it.each([
   { name: "Tianyi", parse: parseTianyiJson, keys: ["id", "fileId", "shareId", "taskId", "targetFolderId", "parentId", "pId", "shareDirFileId"] },

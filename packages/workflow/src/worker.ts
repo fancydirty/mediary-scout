@@ -17,7 +17,9 @@ import {
   AUTO_REQUEUE_MAX,
   claimNextQueuedRun,
   failWorkflowRun,
+  isSameRunningReservation,
   requeueWorkflowRunForRetry,
+  WorkflowRunReservationLostError,
 } from "./repository.js";
 import { isTransientAcquisitionError } from "./acquisition-v2/transient-error.js";
 import type { JevJudge } from "./jev-judge.js";
@@ -192,10 +194,7 @@ export interface AccountWorkerContext {
   metadataProvider?: MetadataProvider;
   model?: LanguageModel;
   /** The config (baseURL/modelId only, never the key) that built `model`.
-   *  Informational: the worker consults it only for free-preset-gated
-   *  presentation/recovery (isFreeLlmPreset — failure copy, and the HTTP-status
-   *  transient layer of the free pool's backoff, Copilot r5 M) — it never
-   *  affects execution. Absent → agnostic copy. */
+   *  Used for free-preset failure copy, not retry eligibility. */
   llmConfig?: { baseURL?: string; modelId?: string };
   preferredLanguage?: string;
   qualityPreference?: "high" | "medium";
@@ -304,22 +303,11 @@ function failureHeadline(input: {
   return null;
 }
 
-function isTransientForRun(
-  error: unknown,
-  llmConfig: { baseURL?: string; modelId?: string } | undefined,
-): boolean {
-  const httpStatusClassified =
-    isFreeLlmPreset(llmConfig ?? {}) &&
-    (isLlmModelGoneError(error) ||
-      isLlmRateLimitError(error) ||
-      isLlmAuthError(error) ||
-      isLlmServerError(error) ||
-      isLlmHttpStatusError(error));
-  return isTransientAcquisitionError(
-    error,
-    0,
-    httpStatusClassified ? { httpStatusClassified: true } : undefined,
-  );
+function isTransientForRun(error: unknown): boolean {
+  // The HTTP shape check includes rate-limit/server phrases and status codes,
+  // excluding drive/search errors anywhere in the cause chain. Auth/model-gone
+  // checks belong to the free-preset headline above, not retry eligibility.
+  return isTransientAcquisitionError(error, 0, { httpStatusClassified: isLlmHttpStatusError(error) });
 }
 
 /**
@@ -340,34 +328,14 @@ export async function handleWorkflowRunFailure(input: {
    *  A patrol-origin replace run passes "scheduled" so its failure joins the daily digest,
    *  matching the success path (stampReplaceNotification). */
   notificationTrigger?: "user" | "scheduled";
-  /** The effective LLM config of the model THIS run used (base or per-account
-   *  resolver). Consulted ONLY for free-preset-gated presentation/recovery — the
-   *  failure copy (isFreeLlmPreset) and the HTTP-status transient layer (429/5xx
-   *  backoff is the free pool's recovery strategy, Copilot r5 M); never affects
-   *  execution. Absent → agnostic copy + legacy connection-class transient. */
+  /** The effective config of the model THIS run used. Absent → agnostic failure copy. */
   llmConfig?: { baseURL?: string; modelId?: string };
 }): Promise<{ status: "auto_requeued" | "failed"; workflowRunId: string; errorMessage: string }> {
   const { claimed, error, repository } = input;
   const nowIso = input.now();
-  // describeAgentRunError maps an LLM auth/401 failure (the agent dying on its
-  // first model call when the BYO LLM key is missing/invalid, issue #49) onto
-  // actionable, provider-agnostic guidance; every other error keeps its original
-  // message. The raw `error` object is untouched, so transient classification +
-  // any logging stay accurate.
   const errorMessage = describeAgentRunError(error);
   const priorCount = claimed.workflowRun.autoRequeueCount ?? 0;
-  // HTTP 状态类退避（429/5xx）是免费池专属恢复策略（spec：已配置 DB/env 的
-  // 用户行为不变）：仅当「当前生效配置 == 出厂免费预设（isFreeLlmPreset）且
-  // 错误能明确识别为 LLM 调用失败」时，才让 transient 判定追加 HTTP 状态类
-  // 匹配。识别 = agent-error.ts 的 isLlm* 分类器任一命中，**或**
-  // isLlmHttpStatusError —— message-only 的状态形态（"Request failed with
-  // status code 429" / "HTTP 520 from gateway"，isLlm* 的短语/数值分类器
-  // 刻意不认裸数字）与 transient 层（开关打开后）实际匹配的形态同源
-  // （nodeCarriesHttpStatusShape），保证门控不再比被门控的能力窄（Copilot
-  // r6 M）。非 LLM 排除保留：网盘/connector/Prowlarr 的 429/5xx 不因此进门，
-  // BYO 维持既有保守连接类分类 —— Kilo 免费池的恢复策略不扩大到别人的
-  // 失败上（Copilot r5 M）。
-  const transient = isTransientForRun(error, input.llmConfig);
+  const transient = isTransientForRun(error);
   const willRetry = transient && priorCount < AUTO_REQUEUE_MAX;
 
   // A staging dir that survived the harness cleanup on this failed body rides on
@@ -396,8 +364,9 @@ export async function handleWorkflowRunFailure(input: {
     // 免费档 + 可明确识别的 LLM 调用失败 → 首行换成点名 Kilo 的指引；其余
     // （含重试耗尽的网络中断）保持 agnostic 现状。
     const headline = failureHeadline({ error, llmConfig: input.llmConfig });
+    const retryCause = isLlmHttpStatusError(error) ? "AI 模型调用失败" : "网络中断";
     report = failureReport(claimed, "failed", [
-      headline ?? (transient ? `网络中断,已自动重试 ${priorCount} 次仍失败` : "获取失败"),
+      headline ?? (transient ? `${retryCause},已自动重试 ${priorCount} 次仍失败` : "获取失败"),
       // Pushed verbatim by formatReportPushText, so the same redaction as the retry
       // line; the raw message stays in the run row (failWorkflowRun) for forensics.
       summarizeErrorForNotification(errorMessage),
@@ -622,7 +591,7 @@ export async function runScheduledType3Monitoring(input: {
   resourceProvider: ResourceProvider;
   storage: StorageExecutor;
   model: LanguageModel;
-  /** Config that built `model` (used for free-preset HTTP-status transient classification). */
+  /** Config that built `model` (used only for free-preset failure copy). */
   llmConfig?: { baseURL?: string; modelId?: string };
   preferredLanguage?: string;
   qualityPreference?: "high" | "medium";
@@ -640,6 +609,8 @@ export async function runScheduledType3Monitoring(input: {
   now?: () => string;
   createWorkflowRunId?: () => string;
   staleActiveRunTimeoutMs?: number;
+  /** Override the timer for in-patrol backoff (e.g. deterministic tests). */
+  patrolRetryDelay?: (delayMs: number) => Promise<void>;
   syncSeasonMetadata?: SeasonMetadataSync;
   /** §7: resolve each patrolled season's per-account 115 creds + landing CIDs.
    *  The sweep is cross-account; each show runs under its owner's credentials. */
@@ -652,8 +623,7 @@ export async function runScheduledType3Monitoring(input: {
    *  to keep those shows off the same drive as its bound ones when running in
    *  parallel; null when the account has no drive. */
   resolveDriveId?: (accountId: string) => Promise<string | null>;
-  /** Checked before each show's run is reserved; a false stops the rest of the sweep
-   *  from starting (those shows are reported skipped_active). */
+  /** Checked before reservations and again after retry backoff. False stops new work. */
   mayStartRun?: MayStartRun;
   /** Configuration gate for both ordinary and replacement patrol reservations. */
   checkAcquisition?: ReplacementAcquisitionGuard;
@@ -806,6 +776,94 @@ export async function runScheduledType3Monitoring(input: {
 
 type ScheduledType3Input = Parameters<typeof runScheduledType3Monitoring>[0];
 
+const PATROL_RETRY_BACKOFF = [
+  { baseMs: 5_000, jitterMs: 7_000 },
+  { baseMs: 15_000, jitterMs: 10_000 },
+] as const;
+const PATROL_RESERVATION_LOST = Symbol("patrol reservation lost");
+
+async function runPatrolWithRetry<T>(
+  runOnce: (onBeforePersist: () => void) => Promise<T>,
+  { repository, mayStartRun, patrolRetryDelay = (ms) => new Promise(resolve => setTimeout(resolve, ms)) }:
+    Pick<ScheduledType3Input, "repository" | "mayStartRun" | "patrolRetryDelay">,
+  reservation: PersistedWorkflowRunSnapshot,
+  now: () => string,
+): Promise<T | typeof PATROL_RESERVATION_LOST> {
+  // Keep the same reservation. Never replay a body that may have written files.
+  for (let attempt = 0; ; attempt++) {
+    let engineFinished = false;
+    try {
+      return await runOnce(() => { engineFinished = true; });
+    } catch (error) {
+      const backoff = PATROL_RETRY_BACKOFF[attempt];
+      if (!backoff || engineFinished || !isTransientForRun(error) ||
+          stagingFailureAuditEvents(error).length > 0 || hasTransferAttemptedOnThrow(error)) {
+        throw error;
+      }
+      await patrolRetryDelay(backoff.baseMs + Math.floor(Math.random() * backoff.jitterMs));
+      // Another worker can reclaim an expired reservation during the wait. In
+      // that case neither replay nor persist a failure over the new owner's work.
+      const current = await repository.getWorkflowRunSnapshot(reservation.workflowRun.id, {
+        accountId: reservation.accountId, connectedStorageId: reservation.connectedStorageId,
+      });
+      if (!current || !isSameRunningReservation(current.workflowRun, reservation.workflowRun)) return PATROL_RESERVATION_LOST;
+      if (mayStartRun && !mayStartRun()) throw error;
+      // Renew liveness under the reservation fence. A reclaimer may have won
+      // between the read above and this write; never replay in that case.
+      const at = now();
+      const progress = current.workflowRun.progress;
+      const updatedAt = progress && progress.updatedAt > at ? progress.updatedAt : at;
+      try {
+        await repository.saveWorkflowRunSnapshot({
+          ...current,
+          expectedRunning: reservation.workflowRun,
+          keepCurrentEpisodes: true,
+          workflowRun: { ...current.workflowRun, progress: {
+            activity: "重试中", phase: "search", percent: 0, ...progress, updatedAt,
+          } },
+        });
+      } catch (cause) {
+        if (cause instanceof WorkflowRunReservationLostError) return PATROL_RESERVATION_LOST;
+        throw cause;
+      }
+      if (mayStartRun && !mayStartRun()) throw error;
+    }
+  }
+}
+
+async function persistPatrolFailure(
+  input: Pick<ScheduledType3Input, "repository" | "onAuthErrorFreeze">,
+  reservation: PersistedWorkflowRunSnapshot,
+  error: unknown,
+  llmConfig: AccountWorkerContext["llmConfig"],
+  now: () => string,
+): Promise<ScheduledType3Outcome> {
+  const { workflowRun: expectedRunning, title, season, episodes, accountId, connectedStorageId } = reservation;
+  const errorMessage = failureHeadline({ error, llmConfig }) ?? describeAgentRunError(error);
+  const workflowRun = failWorkflowRun({
+    ...expectedRunning, auditEvents: [...expectedRunning.auditEvents, ...stagingFailureAuditEvents(error)],
+  }, errorMessage, now());
+  try {
+    await input.repository.saveWorkflowRunSnapshot({
+      accountId, connectedStorageId, title, season, episodes, workflowRun,
+      expectedRunning, keepCurrentEpisodes: true,
+      resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+    });
+  } catch (cause) {
+    if (cause instanceof WorkflowRunReservationLostError) return { trackedSeasonId: season.id, status: "skipped_active" };
+    throw cause;
+  }
+  console.log(
+    `[workflow] run ${workflowRun.id} ${workflowRun.kind} failed` +
+      ` (storage ${connectedStorageId ?? "-"}): ${summarizeErrorForNotification(error instanceof Error ? error.message : String(error))}`,
+  );
+  await maybeFreezeOnBrandAuthError({
+    connectedStorageId, error,
+    ...(input.onAuthErrorFreeze === undefined ? {} : { onAuthErrorFreeze: input.onAuthErrorFreeze }),
+  });
+  return { trackedSeasonId: season.id, status: "failed", workflowRunId: workflowRun.id, errorMessage };
+}
+
 /** Which of a season's per-drive rows the patrol runs on: first one it acts on, then
  *  the one holding the most episodes. Higher wins. */
 function patrolRank(state: {
@@ -941,9 +999,10 @@ async function patrolTrackedState(args: {
     const completionAlreadyNotified =
       (await input.repository.hasSeasonCompletionNotification?.(season.id, state.accountId)) ?? false;
 
-    const runOnce = () =>
+    const runOnce = (onBeforePersist: () => void) =>
       runType3MonitoringV2AndPersist({
         title: state.title,
+        onBeforePersist,
         season,
         episodes,
         crossDriveObtained,
@@ -996,19 +1055,8 @@ async function patrolTrackedState(args: {
       });
 
     try {
-      let result;
-      try {
-        result = await runOnce();
-      } catch (firstError) {
-        if (
-          !isTransientForRun(firstError, deps.llmConfig) ||
-          stagingFailureAuditEvents(firstError).length > 0 ||
-          hasTransferAttemptedOnThrow(firstError)
-        ) {
-          throw firstError;
-        }
-        result = await runOnce();
-      }
+      const result = await runPatrolWithRetry(runOnce, input, reservation.snapshot, now);
+      if (result === PATROL_RESERVATION_LOST) return { trackedSeasonId: season.id, status: "skipped_active" };
       return {
         trackedSeasonId: state.season.id,
         status: "ran",
@@ -1016,52 +1064,7 @@ async function patrolTrackedState(args: {
         workflowStatus: result.status,
       };
     } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : "Workflow failed";
-      console.log(
-        `[workflow] run ${workflowRunId} type3_monitor failed` +
-          ` (storage ${state.connectedStorageId ?? "-"}): ${summarizeErrorForNotification(errorMessage)}`,
-      );
-      await input.repository.saveWorkflowRunSnapshot({
-        accountId: state.accountId,
-        connectedStorageId: state.connectedStorageId,
-        title: state.title,
-        season: state.season,
-        workflowRun: {
-          id: workflowRunId,
-          kind: "type3_monitor",
-          status: "failed",
-          trackedSeasonId: state.season.id,
-          startedAt,
-          finishedAt: now(),
-          auditEvents: [
-            {
-              type: "type3_scheduled",
-              message: "Scheduled Type 3 monitoring reserved",
-            },
-            ...stagingFailureAuditEvents(error),
-            { type: "workflow_failed", message: errorMessage },
-          ],
-        },
-        episodes: state.episodes,
-        resourceSnapshots: [],
-        decisions: [],
-        transferAttempts: [],
-        notifications: [],
-      });
-      await maybeFreezeOnBrandAuthError({
-        connectedStorageId: state.connectedStorageId,
-        error,
-        ...(input.onAuthErrorFreeze === undefined
-          ? {}
-          : { onAuthErrorFreeze: input.onAuthErrorFreeze }),
-      });
-      return {
-        trackedSeasonId: state.season.id,
-        status: "failed",
-        workflowRunId,
-        errorMessage,
-      };
+      return persistPatrolFailure(input, reservation.snapshot, error, deps.llmConfig, now);
     }
   }
 }
@@ -1072,13 +1075,8 @@ async function patrolTrackedState(args: {
  * or no movies parent configured). A reservation guards against a concurrent run.
  */
 async function patrolMovie(args: {
-  input: {
-    repository: WorkflowRepository;
-    createWorkflowRunId?: () => string;
-    staleActiveRunTimeoutMs?: number;
-    onAuthErrorFreeze?: (storageId: string, reason: string) => Promise<void>;
-    mayStartRun?: MayStartRun;
-  };
+  input: Pick<ScheduledType3Input,
+    "repository" | "createWorkflowRunId" | "staleActiveRunTimeoutMs" | "onAuthErrorFreeze" | "mayStartRun" | "patrolRetryDelay">;
   deps: {
     resourceProvider: ResourceProvider;
     storage: StorageExecutor;
@@ -1177,9 +1175,10 @@ async function patrolMovie(args: {
     return { trackedSeasonId: state.season.id, status: "skipped_active" };
   }
 
-  const runOnce = () =>
+  const runOnce = (onBeforePersist: () => void) =>
     runMovieAcquisitionV2AndPersist({
       title: state.title,
+      onBeforePersist,
       categoryParentId: moviesParent,
       resourceProvider: deps.resourceProvider,
       ...(deps.metadataProvider ? { metadataProvider: deps.metadataProvider } : {}),
@@ -1224,19 +1223,8 @@ async function patrolMovie(args: {
     });
 
   try {
-    let result;
-    try {
-      result = await runOnce();
-    } catch (firstError) {
-      if (
-        !isTransientForRun(firstError, deps.llmConfig) ||
-        stagingFailureAuditEvents(firstError).length > 0 ||
-        hasTransferAttemptedOnThrow(firstError)
-      ) {
-        throw firstError;
-      }
-      result = await runOnce();
-    }
+    const result = await runPatrolWithRetry(runOnce, input, reservation.snapshot, now);
+    if (result === PATROL_RESERVATION_LOST) return { trackedSeasonId: state.season.id, status: "skipped_active" };
     return {
       trackedSeasonId: state.season.id,
       status: "ran",
@@ -1244,52 +1232,7 @@ async function patrolMovie(args: {
       workflowStatus: result.status,
     };
   } catch (error) {
-    const errorMessage =
-      error instanceof Error ? error.message : "Workflow failed";
-    console.log(
-      `[workflow] run ${workflowRunId} movie_init failed` +
-        ` (storage ${state.connectedStorageId ?? "-"}): ${summarizeErrorForNotification(errorMessage)}`,
-    );
-    await input.repository.saveWorkflowRunSnapshot({
-      accountId: state.accountId,
-      connectedStorageId: state.connectedStorageId,
-      title: state.title,
-      season: state.season,
-      workflowRun: {
-        id: workflowRunId,
-        kind: "movie_init",
-        status: "failed",
-        trackedSeasonId: state.season.id,
-        startedAt,
-        finishedAt: now(),
-        auditEvents: [
-          {
-            type: "movie_patrol_scheduled",
-            message: "Scheduled movie patrol reserved",
-          },
-          ...stagingFailureAuditEvents(error),
-          { type: "workflow_failed", message: errorMessage },
-        ],
-      },
-      episodes: state.episodes,
-      resourceSnapshots: [],
-      decisions: [],
-      transferAttempts: [],
-      notifications: [],
-    });
-    await maybeFreezeOnBrandAuthError({
-      connectedStorageId: state.connectedStorageId,
-      error,
-      ...(input.onAuthErrorFreeze === undefined
-        ? {}
-        : { onAuthErrorFreeze: input.onAuthErrorFreeze }),
-    });
-    return {
-      trackedSeasonId: state.season.id,
-      status: "failed",
-      workflowRunId,
-      errorMessage,
-    };
+    return persistPatrolFailure(input, reservation.snapshot, error, deps.llmConfig, now);
   }
 }
 

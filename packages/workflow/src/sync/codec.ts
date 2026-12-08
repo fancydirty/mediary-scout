@@ -110,7 +110,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 function isVersion(value: unknown): value is SyncVersion<unknown> {
   return isObject(value) && isHlc(value.hlc) && typeof value.deviceId === "string" &&
     value.deviceId.length > 0 && value.deviceId.length <= 64 && typeof value.deleted === "boolean" &&
-    Object.hasOwn(value, "payload") && (!value.deleted || value.payload === null);
+    Object.hasOwn(value, "payload") && (value.deleted ? value.payload === null : value.payload != null);
 }
 
 function hasMergeMarker(payload: unknown): boolean {
@@ -129,11 +129,11 @@ function assertMergeState(coll: SyncCollection, deleted: boolean, payload: unkno
 export async function sealSyncRecord<T>(keys: Pick<VaultKeys, "vaultId" | "kRecord">, input: SealSyncRecordInput<T>): Promise<string> {
   const { coll, ek, targetRev } = input;
   checkAddress(coll, ek, targetRev, input.deleted);
+  if (input.mergeState !== undefined) assertMergeState(coll, input.deleted, input.payload, input.mergeState);
+  if (coll === "device") assertDeviceNotTombstoned(input);
   if (typeof input.logicalKey !== "string" || !input.logicalKey || !isVersion(input) || hasMergeMarker(input.payload)) {
     throw new SyncCryptoError("Invalid sync record envelope");
   }
-  if (input.mergeState !== undefined) assertMergeState(coll, input.deleted, input.payload, input.mergeState);
-  if (coll === "device") assertDeviceNotTombstoned(input);
   const { logicalKey, hlc, deviceId, deleted, mergeState, payload } = coll === "drive" ? sanitizeDriveEnvelope(input) : input;
   const wirePayload = mergeState === undefined ? payload : { ...(payload as object), [EVIDENCE]: mergeState };
   const bytes = utf8.encode(canonicalJsonStringify({ v: 1, coll, logicalKey, hlc, deviceId, deleted, payload: wirePayload }));

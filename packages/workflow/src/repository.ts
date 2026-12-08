@@ -182,6 +182,27 @@ export interface PersistWorkflowRunSnapshotInput {
   notifications: NotificationEvent[];
 }
 
+type WorkflowRunReservationVersion = Pick<WorkflowRun, "startedAt" | "auditEvents">;
+
+export function isSameRunningReservation(run: WorkflowRun | null | undefined, expected: WorkflowRunReservationVersion): boolean {
+  // A queue claim can reuse both id and startedAt. Every reclaim appends audit events.
+  return run?.status === "running" && run.startedAt === expected.startedAt &&
+    run.auditEvents.length === expected.auditEvents.length;
+}
+
+export class WorkflowRunReservationLostError extends Error {
+  override name = "WorkflowRunReservationLostError";
+}
+
+export interface SaveWorkflowRunSnapshotInput extends PersistWorkflowRunSnapshotInput {
+  /** Write only the run, preserving existing title/season/episodes. Implies requireTrackedSeason. */
+  keepCurrentEpisodes?: boolean;
+  /** Write nothing if this (season, drive) is no longer tracked. */
+  requireTrackedSeason?: boolean;
+  /** Fence the write to this reservation. Throws WorkflowRunReservationLostError on mismatch. */
+  expectedRunning?: WorkflowRunReservationVersion;
+}
+
 export interface PersistedWorkflowRunSnapshot extends PersistWorkflowRunSnapshotInput {
   /** Resolved owning account (always set — the worker uses it to load per-run
    *  credentials when it claims the run). */
@@ -425,16 +446,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   readSyncProjection?(accountId: string): Promise<SyncProjection>;
   commitSyncProjection?(batch: SyncProjectionCommit): Promise<SyncProjection | null>;
   listAllLocalSubtitles?(accountId: string): Promise<LocalSubtitle[]>;
-  saveWorkflowRunSnapshot(
-    input: PersistWorkflowRunSnapshotInput & {
-      /** Write the run only. The season's episode bucket stays as stored.
-       *  Implies requireTrackedSeason: an untracked season has nothing to keep. */
-      keepCurrentEpisodes?: boolean;
-      /** Write nothing at all when this (season, drive) is no longer tracked.
-       *  A recovery's late sibling write must not undo the user's untrack. */
-      requireTrackedSeason?: boolean;
-    },
-  ): Promise<void>;
+  saveWorkflowRunSnapshot(input: SaveWorkflowRunSnapshotInput): Promise<void>;
   reserveWorkflowRun(input: ReserveWorkflowRunInput): Promise<WorkflowRunReservationResult>;
   /** (account, storage)-scoped: returns null if the run belongs to a different
    *  account, or to a different storage when the scope pins one. Accepts a bare
@@ -2562,10 +2574,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return out;
   }
 
-  async saveWorkflowRunSnapshot(
-    input: PersistWorkflowRunSnapshotInput & { keepCurrentEpisodes?: boolean; requireTrackedSeason?: boolean },
-  ): Promise<void> {
-    const { keepCurrentEpisodes, requireTrackedSeason: _requireTrackedSeason, ...snapshot } = input;
+  async saveWorkflowRunSnapshot(input: SaveWorkflowRunSnapshotInput): Promise<void> {
+    const { keepCurrentEpisodes, requireTrackedSeason: _requireTrackedSeason, expectedRunning, ...snapshot } = input;
     validateWorkflowRunSnapshot(snapshot);
 
     const cloned = cloneWorkflowValue(snapshot);
@@ -2575,6 +2585,11 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     // doesn't re-thread it) must keep the storage the run was queued onto, not
     // null it out. This is the storage analogue of §7's account-ownership lesson.
     const existing = this.workflowRuns.get(cloned.workflowRun.id);
+    if (expectedRunning && (!existing || existing.accountId !== cloned.accountId ||
+        (existing.connectedStorageId ?? null) !== (cloned.connectedStorageId ?? null) ||
+        !isSameRunningReservation(existing.workflowRun, expectedRunning))) {
+      throw new WorkflowRunReservationLostError();
+    }
     cloned.connectedStorageId =
       cloned.connectedStorageId ?? existing?.connectedStorageId ?? null;
     // Synchronous with the write below: no await, so an untrack cannot land between them.

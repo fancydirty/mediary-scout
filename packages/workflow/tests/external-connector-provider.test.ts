@@ -57,22 +57,25 @@ describe("Connector protocol v1 schemas", () => {
     expect(ConnectorSearchRequestSchema.safeParse({ keyword: "x".repeat(257) }).success).toBe(false);
   });
 
-  it("enforces discriminants, fault reasons and result count caps", () => {
-    expect(ConnectorMediaReplySchema.safeParse({ status: "ok", results: Array(500).fill(hit) }).success).toBe(true);
-    expect(ConnectorMediaReplySchema.safeParse({ status: "ok", results: Array(501).fill(hit) }).success).toBe(false);
-    expect(ConnectorMediaReplySchema.safeParse({ status: "fault", reason: "auth", results: [hit] }).success).toBe(false);
+  it("caps valid results after salvage, without charging malformed neighbours against the cap", () => {
+    const media = Array.from({ length: 501 }, (_, i) => ({ ...hit, title: `电影 🎬 ${i}` }));
+    const subtitles = Array.from({ length: 31 }, (_, i) => ({ ref: `valid_ref-${i}`, title: "Title", lang: "zh" }));
+    expect(ConnectorMediaReplySchema.parse({ status: "ok", results: [{ ...hit, brand: "magnet" }, ...media] }).results)
+      .toEqual(media.slice(0, 500));
+    expect(ConnectorSubtitleReplySchema.parse({ status: "degraded", reason: "timeout", results: [null, ...subtitles] }).results)
+      .toEqual(subtitles.slice(0, 30));
+  });
+
+  it("rejects invalid envelopes while dropping individual hits with invalid UTF-16 or refs", () => {
+    expect(ConnectorMediaReplySchema.safeParse({ status: "fault", reason: "auth", results: [null] }).success).toBe(false);
     expect(ConnectorMediaReplySchema.safeParse({ status: "degraded", reason: "secret prose", results: [] }).success).toBe(false);
-    expect(ConnectorMediaReplySchema.safeParse({ status: "ok", results: [{ ...hit, brand: "magnet" }] }).success).toBe(false);
     for (const field of ["title", "url", "password", "postedAt"]) {
       for (const bad of ["\0", "\ud800", "\udfff"]) {
-        expect(ConnectorMediaReplySchema.safeParse({ status: "ok", results: [{ ...hit, [field]: bad }] }).success).toBe(false);
+        expect(ConnectorMediaReplySchema.parse({ status: "ok", results: [{ ...hit, [field]: bad }, hit] }).results).toEqual([hit]);
       }
     }
-    expect(ConnectorMediaReplySchema.safeParse({ status: "ok", results: [{ ...hit, title: "电影 🎬" }] }).success).toBe(true);
     const subtitle = { ref: "valid_ref-2", title: "Title", lang: "zh" };
-    expect(ConnectorSubtitleReplySchema.safeParse({ status: "ok", results: Array(30).fill(subtitle) }).success).toBe(true);
-    expect(ConnectorSubtitleReplySchema.safeParse({ status: "ok", results: Array(31).fill(subtitle) }).success).toBe(false);
-    expect(ConnectorSubtitleReplySchema.safeParse({ status: "ok", results: [{ ...subtitle, ref: "../ref" }] }).success).toBe(false);
+    expect(ConnectorSubtitleReplySchema.parse({ status: "ok", results: [subtitle, { ...subtitle, ref: "../ref" }] }).results).toEqual([subtitle]);
   });
 });
 
@@ -158,6 +161,32 @@ describe("ExternalConnectorProvider", () => {
     ]);
   });
 
+  it("uses a valid hit next to a malformed one instead of failing the whole search", async () => {
+    const snapshot = await provider({ status: "ok", results: [null, hit, { kind: "bad" }] }).search({ keyword: "x" });
+    expect(snapshot.candidates).toMatchObject([{ title: hit.title }]);
+    expect(snapshot.sourceHealth).toEqual({ status: "healthy", unhealthySources: [] });
+  });
+
+  it("does not mistake an entirely malformed result array for a healthy zero", async () => {
+    const snapshot = await provider({ status: "ok", results: [{ kind: "bad" }] }).search({ keyword: "x" });
+    expect(snapshot.candidates).toEqual([]);
+    expect(snapshot.sourceHealth).toMatchObject({ status: "protocol_error", errorCode: "CONNECTOR_BAD_HITS" });
+  });
+
+  it("allows a search to wait longer than the old 20s deadline in a connector queue", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchImpl: typeof fetch = () => new Promise((resolve) => {
+        setTimeout(() => resolve(Response.json({ status: "ok", results: [hit] })), 45_000);
+      });
+      const pending = provider(null, { fetchImpl }).search({ keyword: "x" });
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect((await pending).candidates).toMatchObject([{ title: hit.title }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("flags a reply that had in-channel hits but none could be canonicalized", async () => {
     const snapshot = await provider({ status: "ok", results: [{ ...hit, url: "https://incorrect.example/s/Scope" }] }, { channels: ["115"] }).search({ keyword: "x" });
     expect(snapshot.candidates).toEqual([]);
@@ -180,7 +209,7 @@ describe("ExternalConnectorProvider", () => {
 
   it.each([
     [async () => new Response("bad json"), "protocol_error", "CONNECTOR_INVALID_JSON"],
-    [async () => Response.json({ status: "ok", results: [{ kind: "bad" }] }), "protocol_error", "CONNECTOR_INVALID_JSON"],
+    [async () => Response.json({ status: "ok", results: { kind: "bad" } }), "protocol_error", "CONNECTOR_INVALID_JSON"],
     [async () => new Response(null, { status: 401 }), "unreachable", "CONNECTOR_AUTH"],
     [async () => new Response(null, { status: 500 }), "unreachable", "CONNECTOR_HTTP_ERROR"],
     [async () => { throw new Error("socket disconnected"); }, "unreachable", "CONNECTOR_UNREACHABLE"],

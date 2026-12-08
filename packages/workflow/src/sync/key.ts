@@ -71,6 +71,7 @@ export interface SyncPairing {
   serverUrl?: string;
 }
 
+/** Syntax only. A pairing URI never grants permission to use insecure transport. */
 export function validateSyncServerUrl(input: string): URL {
   const url = new URL(input);
   if (!/^https?:\/\//i.test(input) || !["http:", "https:"].includes(url.protocol) ||

@@ -60,6 +60,8 @@ function snapshot(run: Partial<WorkflowRun> = {}): PersistedWorkflowRunSnapshot 
 }
 
 const now = () => "2026-06-21T05:30:00.000Z";
+const byoLlm = { baseURL: "https://model.example/v1", modelId: "byo-model" };
+const glmThrottle = () => new Error("Failed after 3 attempts. Last error: 您的账户已达到速率限制，请您控制请求频率");
 
 describe("handleWorkflowRunFailure", () => {
   it("auto-requeues a transient error under the cap (queued + retrying notification)", async () => {
@@ -322,8 +324,7 @@ describe("handleWorkflowRunFailure — 免费档失败文案（isFreeLlmPreset �
     const save = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
     const out = await handleWorkflowRunFailure({
       claimed: snapshot(),
-      // isLlmRateLimitError 命中形态（AI SDK APICallError 的数值 statusCode）：
-      // 免费档 × LLM 类错误才解锁 HTTP 状态退避（Copilot r5 M）。
+      // AI SDK APICallError numeric statusCode.
       error: Object.assign(new Error("Request failed with status code 429"), { statusCode: 429 }),
       repository: { saveWorkflowRunSnapshot: save },
       now,
@@ -367,40 +368,64 @@ describe("handleWorkflowRunFailure — 免费档失败文案（isFreeLlmPreset �
     expect(report?.lines[0]).toBe(FREE_LLM_POOL_FAILURE_LINE);
   });
 
-  it("BYO model (自带服务) keeps the AGNOSTIC copy even on an LLM 429 — 不点名厂商", async () => {
-    const save = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
-    await handleWorkflowRunFailure({
-      claimed: snapshot({ autoRequeueCount: 3 }),
-      error: new Error("Failed after 3 attempts. Last error: Too Many Requests"),
-      repository: { saveWorkflowRunSnapshot: save },
-      now,
-      llmConfig: { baseURL: "https://api.deepseek.com/v1", modelId: "deepseek-chat" },
-    });
-    const report = save.mock.calls[0]![0].notifications[0]?.report;
-    expect(report?.lines[0]).not.toContain("Kilo");
-    // Copilot r5 M：BYO 的 LLM 429 不再进退避（HTTP 状态判定是免费池专属），
-    // count=3 也不会出现「已自动重试」措辞 —— agnostic 的「获取失败」。
-    expect(report?.lines[0]).toBe("获取失败");
-  });
-
-  // ---- Copilot r5 M：HTTP 状态退避收窄为「免费预设 × LLM 类错误」专属 ----
-  //
-  // 免费池 429/5xx 的退避重排是免费档专属恢复策略（spec：已配置 DB/env 的
-  // 用户行为不变）。BYO 与非 LLM（网盘/搜索源）的 429/5xx 维持既有保守连接
-  // 类分类 —— 不重排，直接终止失败。
-  it("BYO model + the SAME numeric LLM 429 → NOT requeued (legacy behavior, spec 承诺不变)", async () => {
+  it("gives provider-agnostic LLM guidance after BYO model throttling exhausts retries", async () => {
     const save = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
     const out = await handleWorkflowRunFailure({
-      claimed: snapshot(),
-      error: Object.assign(new Error("Request failed with status code 429"), { statusCode: 429 }),
+      claimed: snapshot({ autoRequeueCount: 3 }),
+      error: glmThrottle(),
       repository: { saveWorkflowRunSnapshot: save },
       now,
-      llmConfig: { baseURL: "https://api.deepseek.com/v1", modelId: "deepseek-chat" },
+      llmConfig: byoLlm,
+    });
+    expect(out).toMatchObject({ status: "failed", errorMessage: expect.stringContaining("AI 模型请求被限流") });
+    const report = save.mock.calls[0]![0].notifications[0]?.report;
+    expect(report?.lines[0]).toBe("AI 模型调用失败,已自动重试 3 次仍失败");
+    expect(report?.lines[1]).toContain("请稍后重试");
+    expect(report?.lines.join("\n")).not.toContain("Kilo");
+  });
+
+  it.each([
+    ["numeric 429", Object.assign(new Error("Request failed"), { statusCode: 429 })],
+    ["message-only 429", new Error("Request failed with status code 429")],
+    ["Chinese GLM 429", glmThrottle()],
+    ["numeric 503", Object.assign(new Error("Request failed"), { statusCode: 503 })],
+    ["message-only 503", new Error("Service Unavailable")],
+    ["serialized HTTP 503", { message: "Request failed with HTTP status code 503" }],
+    ["gateway 524", new Error("HTTP 524 from gateway")],
+  ] as const)("requeues BYO LLM %s with backoff", async (_label, error) => {
+    const save = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
+    const out = await handleWorkflowRunFailure({
+      claimed: snapshot(), error, repository: { saveWorkflowRunSnapshot: save }, now, llmConfig: byoLlm,
+    });
+    expect(out.status).toBe("auto_requeued");
+    expect(save.mock.calls[0]![0].workflowRun).toMatchObject({
+      status: "queued", autoRequeueCount: 1, nextAttemptAt: "2026-06-21T05:31:00.000Z",
+    });
+  });
+
+  it.each([
+    ["401 wrong key", Object.assign(new Error("Invalid API key for model-503"), { statusCode: 401 })],
+    ["403 forbidden", Object.assign(new Error("Forbidden"), { statusCode: 403 })],
+    ["404 wrong model", Object.assign(new Error("Model not found: model-503"), { statusCode: 404 })],
+    ["message-only model gone", new Error("Model not found: model-503")],
+    ["401 in cause text", new Error("fetch failed", { cause: new Error("Request failed with status code 401") })],
+    ["404 in cause text", new Error("network error", { cause: new Error("HTTP 404: model not found") })],
+    ["501 unsupported", Object.assign(new Error("Not Implemented"), { statusCode: 501 })],
+    ["drive numeric 429", Object.assign(new Error("UC_LIST_ITEMS_FAILED: 访问过于频繁"), { statusCode: 429 })],
+    ["drive 503", new Error("PAN115_LIST_FAILED: service unavailable (HTTP 503)")],
+    ["connector 429", new Error("RESOURCE_SOURCE_FAULT: CONNECTOR_RATE_LIMITED 请求频率超限")],
+    ["search 503", Object.assign(new Error("Service unavailable"), { statusCode: 503, code: "SOURCE_REQUEST_ERROR" })],
+    ["connector 504", new Error("fetch failed", { cause: new Error("CONNECTOR_HTTP_ERROR: HTTP 504 Gateway Timeout") })],
+  ] as const)("fails fast for %s, without entering the BYO LLM backoff", async (_label, error) => {
+    const save = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
+    const out = await handleWorkflowRunFailure({
+      claimed: snapshot(), error, repository: { saveWorkflowRunSnapshot: save }, now, llmConfig: byoLlm,
     });
     expect(out.status).toBe("failed");
     const saved = save.mock.calls[0]![0];
     expect(saved.workflowRun.status).toBe("failed");
     expect(saved.workflowRun.autoRequeueCount).toBeUndefined();
+    expect(saved.workflowRun.nextAttemptAt).toBeUndefined();
   });
 
   it("free preset + a NON-LLM 5xx (brand error carrying statusCode 503) → NOT requeued", async () => {
@@ -474,31 +499,16 @@ describe("handleWorkflowRunFailure — 免费档失败文案（isFreeLlmPreset �
     expect(saved.workflowRun.autoRequeueCount).toBeUndefined();
   });
 
-  it("BYO model + message-only 'Request failed with status code 429' → NOT requeued（回归，spec 承诺不变）", async () => {
-    const save = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
-    const out = await handleWorkflowRunFailure({
-      claimed: snapshot(),
-      error: new Error("Request failed with status code 429"),
-      repository: { saveWorkflowRunSnapshot: save },
-      now,
-      llmConfig: { baseURL: "https://api.deepseek.com/v1", modelId: "deepseek-chat" },
-    });
-    expect(out.status).toBe("failed");
-    const saved = save.mock.calls[0]![0];
-    expect(saved.workflowRun.status).toBe("failed");
-    expect(saved.workflowRun.autoRequeueCount).toBeUndefined();
-  });
-
   it("connection-class (fetch failed) stays requeued for ANY tier (regression, 旧行为不变)", async () => {
     for (const llmConfig of [
       undefined,
       { ...FREE_LLM_PRESET },
-      { baseURL: "https://api.deepseek.com/v1", modelId: "deepseek-chat" },
+      byoLlm,
     ]) {
       const save = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
       const out = await handleWorkflowRunFailure({
         claimed: snapshot(),
-        error: new Error("fetch failed"),
+        error: new Error("fetch failed", { cause: new Error("PAN115 request for folder 503 disconnected") }),
         repository: { saveWorkflowRunSnapshot: save },
         now,
         ...(llmConfig === undefined ? {} : { llmConfig }),
@@ -530,8 +540,8 @@ describe("handleWorkflowRunFailure — 免费档失败文案（isFreeLlmPreset �
       now,
     });
     const report = save.mock.calls[0]![0].notifications[0]?.report;
-    // 看不到配置 → 不猜免费档：HTTP 状态退避不生效，不重试，agnostic 文案。
-    expect(report?.lines[0]).toBe("获取失败");
+    // Unknown config still gets LLM backoff; only Kilo-specific copy is gated.
+    expect(report?.lines[0]).toBe("AI 模型调用失败,已自动重试 3 次仍失败");
     expect(report?.lines.join("\n")).not.toContain("Kilo");
   });
 

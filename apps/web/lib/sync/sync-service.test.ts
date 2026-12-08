@@ -63,7 +63,7 @@ async function setup(options?: { clockOffsetMs?: number }) {
   const repo = runtime.getWorkflowRepository();
   async function peerSync(master: Uint8Array) {
     const keys = await deriveVaultKeys(master);
-    const client = new MediarySyncHttpClient(serverUrl, keys);
+    const client = new MediarySyncHttpClient(serverUrl, keys, undefined, { allowInsecureHttp: true });
     return runSyncCycle({ keys, client, deviceId: "peer", adapter: new RepositorySyncAdapter(peer, accountId, "peer", { rootDir: join(folder, "peer") }) });
   }
   return { service, runtime, repo, peer, peerSync, fetchStub, worker, observations: () => observations,
@@ -105,7 +105,8 @@ describe("Mediary Sync runtime", () => {
     const parsed = parseSyncPairingUri(activation.reveal.pairingUri);
     expect(parsed.serverUrl).toBe(serverUrl);
     const keys = await deriveVaultKeys(parsed.masterBytes);
-    const primary = { client: new MediarySyncHttpClient(serverUrl, keys), keys, deviceId: "remote-primary", purpose: "patrol" };
+    const primary = { client: new MediarySyncHttpClient(serverUrl, keys, undefined, { allowInsecureHttp: true }),
+      keys, deviceId: "remote-primary", purpose: "patrol" };
     const lease = await tryAcquireOrRenewLease({ ...primary, ttlMs: 120_000 });
     expect(lease).not.toBeNull();
     expect(await service.canCurrentDeviceRunScheduledPatrol()).toEqual({ allowed: false, reason: "not_primary" });
@@ -299,7 +300,8 @@ describe("Mediary Sync runtime", () => {
     const { service, repo, readConfig } = await setup();
     const enabled = await service.enableMediarySync({ accountId, serverUrl, role });
     if (!enabled.ok) throw new Error(enabled.message);
-    const client = new MediarySyncHttpClient(serverUrl, await deriveVaultKeys(parseSyncPairingUri(enabled.reveal.pairingUri).masterBytes));
+    const keys = await deriveVaultKeys(parseSyncPairingUri(enabled.reveal.pairingUri).masterBytes);
+    const client = new MediarySyncHttpClient(serverUrl, keys, undefined, { allowInsecureHttp: true });
     await repo.setAccountSetting(accountId, "patrol_concurrency", "3");
     expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true });
     const before = await readConfig();

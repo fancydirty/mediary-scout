@@ -45,12 +45,13 @@ export class ExternalConnectorProvider implements ResourceProvider {
         channels: this.options.channels,
       });
       if (!body.success) throw new DiscoveryEndpointError("invalid_json", "Invalid connector search request");
-      const reply = ConnectorMediaReplySchema.safeParse(await fetchDiscoveryJson(`${baseUrl}/search`, {
+      const raw = await fetchDiscoveryJson(`${baseUrl}/search`, {
         ...this.options,
         ...DISCOVERY_LIMITS.mediaSearch,
         expectedOrigin: this.options.expectedOrigin ?? new URL(baseUrl).origin,
         body: body.data,
-      }));
+      });
+      const reply = ConnectorMediaReplySchema.safeParse(raw);
       if (!reply.success) throw new DiscoveryEndpointError("invalid_json", "Invalid connector media reply");
       const data = reply.data;
       if (data.status === "fault") {
@@ -91,7 +92,11 @@ export class ExternalConnectorProvider implements ResourceProvider {
             if ((value === undefined || value === "") && next !== undefined && next !== "") prior.providerPayload[field] = next;
           }
         }
-        if (inChannel > 0 && facts.length === 0) {
+        // An "ok" reply whose entire non-empty array was discarded is not
+        // authoritative zero-result evidence. `safeParse` already checked the array shape.
+        const allMalformed = data.status === "ok" && data.results.length === 0 &&
+          (raw as { results: unknown[] }).results.length > 0;
+        if (allMalformed || (inChannel > 0 && facts.length === 0)) {
           sourceHealth = { status: "protocol_error", unhealthySources, errorCode: "CONNECTOR_BAD_HITS", message: "Connector returned no valid hits for the requested channels" };
         }
       }

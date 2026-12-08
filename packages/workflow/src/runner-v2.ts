@@ -1119,6 +1119,8 @@ export async function runType3MonitoringV2AndPersist(
     crossDriveObtained?: string[];
     /** This account already published tracking_completed for the season. */
     completionAlreadyNotified?: boolean;
+    /** The engine returned; a persistence failure must not replay its storage effects. */
+    onBeforePersist?: () => void;
   },
 ): Promise<BridgedV2Result> {
   const now = resolveNow(input);
@@ -1160,6 +1162,7 @@ export async function runType3MonitoringV2AndPersist(
     ...linkHistoryOption({ ...input, workflowRunId: input.workflowRun.id, now }),
   });
 
+  input.onBeforePersist?.();
   const elsewhereOnly = new Set([...obtainedAnywhere].filter((code) => !localObtained.has(code)));
   await persistSingleSeason({
     kind: "type3_monitor",
@@ -1815,6 +1818,8 @@ export async function runMovieAcquisitionV2AndPersist(input: {
   /** How the notification is pushed (see stampReplaceNotification): replace runs, and
    *  the patrol's film runs (scheduled, into the daily digest). */
   notice?: ReplaceNotice;
+  /** The engine returned; a persistence failure must not replay its storage effects. */
+  onBeforePersist?: () => void;
   /** Replace runs: see HeldLockRun. */
   holdLockOpen?: boolean;
   /** See TvV2Common.now — finishedAt is stamped post-run from this clock. */
@@ -1858,6 +1863,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
     ...(input.drives === undefined ? {} : { drives: input.drives }),
   });
 
+  input.onBeforePersist?.();
   const accountId = input.accountId ?? DEFAULT_ACCOUNT_ID;
   const effectiveStorageId =
     input.connectedStorageId ?? result.touchedTargetDrives?.[0]?.storageId ?? null;

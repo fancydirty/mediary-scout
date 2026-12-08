@@ -45,9 +45,11 @@ export function createD1Store(db: D1Database): SyncStore {
     `SELECT ${vaultFields}, NOT (${notWiping}) AS wiping FROM vaults v WHERE id = ?`, id,
   );
 
+  // Keep all live slots in the capped roster. Polls also reserve a place within
+  // the caller's group so an older eviction still reports "evicted", not "unknown".
   const deviceRows = (key: VaultKey, callerSlot: string | null = null) => stmt(`SELECT ${deviceFields} FROM device_slots
     WHERE vault_id = ? AND EXISTS (SELECT 1 FROM vaults v WHERE ${access})
-    ORDER BY (slot = ?) DESC, (evicted_at IS NOT NULL) ASC, evicted_at DESC, created_at ASC, slot ASC LIMIT 70`,
+    ORDER BY CASE WHEN evicted_at IS NULL THEN 0 ELSE 1 END ASC, (slot = ?) DESC, last_seen_at DESC, slot ASC LIMIT 70`,
   key.id, key.id, key.authHash, callerSlot);
 
   return {

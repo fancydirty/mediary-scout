@@ -95,6 +95,7 @@ import {
   isActiveWorkflowStatus,
   isPrunableFinishedRun,
   isQueueClaimableKind,
+  isSameRunningReservation,
   isStaleActiveWorkflowRun,
   MUSE_THREAD_EPOCH_SETTING_KEY,
   MUSE_TOOL_CALL_SETTING_PREFIX,
@@ -119,6 +120,7 @@ import {
   validateWorkflowRunSnapshot,
   findStagingRecoveryIn,
   withDerivedEpisodeSummaries,
+  WorkflowRunReservationLostError,
   workflowSnapshotFromReservation,
   type MuseMessageSearchHit,
 } from "./repository.js";
@@ -127,6 +129,7 @@ import type {
   PersistWorkflowRunSnapshotInput,
   QueuedRunDriveFilter,
   ReserveWorkflowRunInput,
+  SaveWorkflowRunSnapshotInput,
   TrackedSeasonState,
   WorkflowRepository,
   WorkflowRunReservationResult,
@@ -509,10 +512,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     this.db.close();
   }
 
-  async saveWorkflowRunSnapshot(
-    input: PersistWorkflowRunSnapshotInput & { keepCurrentEpisodes?: boolean; requireTrackedSeason?: boolean },
-  ): Promise<void> {
-    const { keepCurrentEpisodes, requireTrackedSeason, ...rest } = input;
+  async saveWorkflowRunSnapshot(input: SaveWorkflowRunSnapshotInput): Promise<void> {
+    const { keepCurrentEpisodes, requireTrackedSeason, expectedRunning, ...rest } = input;
     validateWorkflowRunSnapshot(rest);
     const snapshot = cloneWorkflowValue(rest);
     const requireTracked = reservationRequiresTrackedSeason({
@@ -521,16 +522,24 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     });
     // better-sqlite3 transactions are synchronous — the check and the write
     // commit together, so an untrack cannot land between them.
-    this.db.transaction(() => {
+    const save = this.db.transaction(() => {
+      const connectedStorageId = snapshot.connectedStorageId ?? UNSCOPED_STORAGE;
+      if (expectedRunning) {
+        const row = this.db.prepare("SELECT payload FROM workflow_runs WHERE id = ? AND account_id = ? AND connected_storage_id = ?")
+          .get(snapshot.workflowRun.id, snapshot.accountId ?? DEFAULT_ACCOUNT_ID, connectedStorageId) as { payload: string } | undefined;
+        const current = row && JSON.parse(row.payload) as WorkflowRun;
+        if (!isSameRunningReservation(current, expectedRunning)) throw new WorkflowRunReservationLostError();
+      }
       if (requireTracked) {
-        const connectedStorageId = snapshot.connectedStorageId ?? UNSCOPED_STORAGE;
         const tracked = this.db
           .prepare("SELECT 1 FROM tracked_seasons WHERE id = ? AND connected_storage_id = ?")
           .get(snapshot.season.id, connectedStorageId);
         if (tracked === undefined) return;
       }
       this.replaceWorkflowRunSnapshot(snapshot, { runOnly: keepCurrentEpisodes === true });
-    })();
+    });
+    if (expectedRunning) save.immediate();
+    else save();
   }
 
   async reserveWorkflowRun(input: ReserveWorkflowRunInput): Promise<WorkflowRunReservationResult> {

@@ -4,8 +4,7 @@ import {
   isTransientAcquisitionError,
 } from "../src/acquisition-v2/transient-error.js";
 
-// HTTP 状态类判定（429/5xx 文本 token + 5xx 正则 + 数值状态码）的显式开关 ——
-// 免费池专属恢复策略（Copilot r5 M）：缺省 false 时只认旧的连接类 pattern。
+// Workers enable HTTP backoff only for LLM (not drive/search) failures.
 const httpOn = { httpStatusClassified: true } as const;
 
 describe("isTransientAcquisitionError", () => {
@@ -47,13 +46,6 @@ describe("isTransientAcquisitionError", () => {
     expect(isTransientAcquisitionError(undefined)).toBe(false);
   });
 
-  // ---- HTTP 限流/服务端波动（免费池 Kilo 高峰 429/5xx，2026-10）----
-  //
-  // 免费池高峰的 429/5xx 会以传输层错误冒出来（AI SDK RetryError 的 message、
-  // 网关直出的状态码短语）。它们与 socket 断连同类：等 1/5/15 分钟再跑大概率
-  // 就好，所以必须走自动退避重排，而不是终止失败。但这是**免费池专属恢复
-  // 策略**（Copilot r5 M）：只有调用侧（worker 的免费档×LLM 分类器门控）显式
-  // 传 httpStatusClassified:true 时才生效 —— 下面的用例全部带开关。
   it("matches HTTP throttle / server-fluctuation errors (429 / 5xx) when the flag is on", () => {
     for (const msg of [
       "Request failed with status code 429",
@@ -67,6 +59,15 @@ describe("isTransientAcquisitionError", () => {
     ]) {
       expect(isTransientAcquisitionError(new Error(msg), 0, httpOn), msg).toBe(true);
     }
+  });
+
+  it.each([
+    "您的账户已达到速率限制，请您控制请求频率",
+    "速率限制", "请求频率", "频率超限", "并发数超限", "访问过于频繁",
+  ])("detects a message-only throttle %s only with HTTP backoff enabled", (message) => {
+    const error = new Error(`Failed after 3 attempts. Last error: ${message}`);
+    expect(isTransientAcquisitionError(error, 0, httpOn)).toBe(true);
+    expect(isTransientAcquisitionError(error)).toBe(false);
   });
 
   it("detects a 429 wrapped in the error cause chain (AI SDK wrapping) when the flag is on", () => {
@@ -139,7 +140,7 @@ describe("isTransientAcquisitionError", () => {
   // 文本匹配原来只枚举 "500"/"502"/"503"/"504" 子串，message 含 "HTTP 520"
   // （Cloudflare 网关常见 520/522/524）不匹配 → 不退避。现在改为词边界正则
   // 提取独立三位 5xx token，同样排除 501。
-  it("matches any standalone 3-digit 5xx token in the message (520/522/524 Cloudflare band)", () => {
+  it("matches message-only HTTP 5xx, including the Cloudflare 52x band", () => {
     for (const msg of [
       "HTTP 520 from gateway",
       "HTTP 522 Connection timed out (Cloudflare)",
@@ -158,25 +159,26 @@ describe("isTransientAcquisitionError", () => {
     expect(isTransientAcquisitionError(new Error("任务 5030 号处理失败"), 0, httpOn)).toBe(false);
   });
 
-  it("treats a standalone 503 inside business text as transient — the documented bounded cost", () => {
-    // 有界代价的如实断言：「任务 503 处理失败」的 503 是独立三位 token → 退避。
-    // 最多多吃 3 次 1/5/15min 退避后仍会终止失败，不会把失败藏成永久重试
-    // （见实现侧注释的保守性论证）。
-    expect(isTransientAcquisitionError(new Error("任务 503 处理失败"), 0, httpOn)).toBe(true);
+  it("requires HTTP context for numbers that can be resource identifiers", () => {
+    expect(isTransientAcquisitionError(new Error("任务 503 处理失败"), 0, httpOn)).toBe(false);
+    expect(isTransientAcquisitionError(new Error("PAN115_LIST_FAILED: fetch failed for folder 503"))).toBe(true);
   });
 
-  // ---- Copilot r5 M：HTTP 状态类判定分层门控（免费池专属）----
-  //
-  // 缺省（不传 opts）时只认旧的连接类 pattern —— BYO 模型、网盘/搜索源等非
-  // LLM 的 429/5xx 失败维持既有保守分类（不退避重排），spec 承诺「已配置
-  // （DB/env）用户行为不变」。只有调用侧确认「免费预设 × LLM 类错误」后传
-  // httpStatusClassified:true 才追加 HTTP 状态判定。
-  it("WITHOUT the flag, HTTP status shapes are NOT transient (legacy connection-class only)", () => {
+  it.each(["status code 401", "HTTP/1.1 403", "HTTP 404", "501 Not Implemented"])(
+    "fails fast for message-only %s despite incidental transport wording", (status) => {
+      const error = new Error("fetch failed", { cause: new Error(status) });
+      expect(isTransientAcquisitionError(error, 0, httpOn)).toBe(false);
+    },
+  );
+
+  it("WITHOUT the flag, HTTP status shapes are NOT transient, even with transport wording", () => {
     for (const [label, error] of [
       ["429 text", new Error("Request failed with status code 429")] as const,
       ["rate-limit phrase", new Error("Too Many Requests")] as const,
       ["5xx text", new Error("Service Unavailable (HTTP 503)")] as const,
       ["Cloudflare 5xx text", new Error("HTTP 520 from gateway")] as const,
+      ["wrapped HTTP timeout", new Error("fetch failed", { cause: new Error("HTTP 504 Gateway Timeout") })] as const,
+      ["gateway timeout phrase", new Error("CONNECTOR_HTTP_ERROR: Gateway Timeout")] as const,
       ["numeric statusCode", { statusCode: 503, message: "Request failed" }] as const,
       ["numeric 429 on an Error", Object.assign(new Error("Request failed"), { statusCode: 429 })] as const,
       ["numeric status in cause chain", (() => {
@@ -190,7 +192,12 @@ describe("isTransientAcquisitionError", () => {
     }
   });
 
-  it("the flag only ADDS classifications — connection-class errors stay transient with or without it", () => {
+  it("keeps transport retries when the wrapper has only generic service-failure wording", () => {
+    const error = new Error("PAN115_REQUEST_FAILED: service unavailable", { cause: new Error("connect ETIMEDOUT") });
+    expect(isTransientAcquisitionError(error)).toBe(true);
+  });
+
+  it("connection-class errors stay transient with or without HTTP backoff", () => {
     expect(isTransientAcquisitionError(new Error("fetch failed"))).toBe(true);
     expect(isTransientAcquisitionError(new Error("read ECONNRESET"), 0, httpOn)).toBe(true);
     expect(isTransientAcquisitionError(new Error("Cannot connect to API: socket disconnected"), 0, httpOn)).toBe(true);

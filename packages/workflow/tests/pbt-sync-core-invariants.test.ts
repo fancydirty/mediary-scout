@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   advanceHlcLocal, appendWorkspaceAncestor, base64UrlToBytes, bytesToBase64Url, canonicalJsonStringify, compareHlc, copyLogicalKey,
   deriveBlobId, deriveEntityKey, deriveVaultKeys, detectWorkspaceConflict, driveLogicalKey, episodeLogicalKey,
@@ -73,6 +73,27 @@ describe("portable key and identity wire contract", () => {
     expect(() => parseMasterSyncKey(`MS1-${"0".repeat(51)}`)).toThrow();
     expect(() => base64UrlToBytes("Zg==")).toThrow();
     expect(() => base64UrlToBytes("Zh")).toThrow();
+  });
+
+  it("requires explicit operator permission before pairing can send bearer auth over HTTP", async () => {
+    const server = "http://sync.example.test";
+    const { serverUrl } = parseSyncPairingUri(formatSyncPairingUri(master, server));
+    expect(serverUrl).toBe(server);
+    const transport = vi.fn<typeof fetch>(async () => Response.json({ exists: false }));
+    expect(() => new MediarySyncHttpClient(serverUrl!, keys, transport)).toThrow("requires HTTPS");
+    expect(transport).not.toHaveBeenCalled();
+    await new MediarySyncHttpClient(server, keys, transport, { allowInsecureHttp: true }).status();
+    expect(transport).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^http:/), expect.objectContaining({
+      headers: { Authorization: `Bearer ${keys.authToken}` }, redirect: "error",
+    }));
+  });
+
+  it("can pull subtitle bytes on a fetch runtime without Response.bytes", async () => {
+    const expected = Uint8Array.of(0, 49, 255);
+    const response = new Response(expected);
+    Object.defineProperty(response, "bytes", { value: undefined });
+    const client = new MediarySyncHttpClient("https://relay.example.test", keys, async () => response);
+    await expect(client.getBlob("blob-fixture")).resolves.toEqual(expected);
   });
 
   it("canonically encodes arbitrary bytes in unpadded base64url", () => {
@@ -176,11 +197,14 @@ describe("authenticated record and blob framing", () => {
     const version = { payload: { title: "old" }, hlc: h(4), deviceId: "alice", deleted: false };
     const tombstone = { ...version, payload: null, deleted: true };
     const invalid = [
+      { coll: "title", envelope: { ...live, payload: null }, wire: null },
+      { coll: "title", envelope: { ...live, payload: undefined }, wire: undefined },
       { coll: "title", envelope: { ...live, deleted: true }, wire: version.payload },
       { coll: "drive", envelope: { ...live, deleted: true, payload: drive() }, wire: drive() },
       { coll: "title", envelope: { ...live, payload: null, deleted: true, mergeState: [version, tombstone] }, wire: { $mediarySyncV1: [version, tombstone] } },
       { coll: "lease", envelope: { ...live, mergeState: [version, tombstone] }, wire: { $mediarySyncV1: [version, tombstone] } },
       { coll: "title", envelope: { ...live, mergeState: [version, { ...tombstone, payload: {} }] }, wire: { $mediarySyncV1: [version, { ...tombstone, payload: {} }] } },
+      { coll: "title", envelope: { ...live, mergeState: [version, { ...version, payload: null }] }, wire: { $mediarySyncV1: [version, { ...version, payload: null }] } },
       { coll: "title", envelope: { ...live, mergeState: [version, { ...version, payload: { $mediarySyncV1: [] } }] },
         wire: { $mediarySyncV1: [version, { ...version, payload: { $mediarySyncV1: [] } }] } },
       { coll: "title", envelope: { ...live, mergeState: { length: 2 } }, wire: { $mediarySyncV1: { length: 2 } } },
@@ -377,8 +401,14 @@ describe("typed joins", () => {
       rootCid: a.payload?.rootCid, tvCid: b.payload?.tvCid });
     for (const provider of ["quark", "uc"] as const) {
       expect(sanitizeCredentialForSync(provider, "__puus=x; __pus=y; __kps=a; __uid=b; __puus =c")).toBe("__pus=y; __kps=a; __uid=b");
-      expect(JSON.parse(sanitizeCredentialForSync(provider, '{"cookie":"__uid=1; __puus=2","streamHeaders":{"Cookie":"stream"},"meta":{"download_headers":{"Cookie":"cdn"},"keep":42}}')))
-        .toEqual({ cookie: "__uid=1", meta: { keep: 42 } });
+      const connectedAt = "2026-04-01T01:02:03.000Z";
+      const upstream = JSON.stringify({ cookie: "__uid=1; __puus=2", Authorization: "private-bearer", token: "private-token",
+        streamHeaders: { Cookie: "stream" }, meta: { download_headers: { Cookie: "cdn" }, token: "nested", connectedAt, credentialEpoch: 42 } });
+      expect(JSON.parse(sanitizeCredentialForSync(provider, upstream)))
+        .toEqual({ cookie: "__uid=1", meta: { connectedAt, credentialEpoch: 42 } });
+      for (const invalid of ['{"Authorization":"Bearer secret"}', "Authorization: Bearer secret", "Cookie: __uid=1\nAuthorization: Bearer secret"]) {
+        expect(() => sanitizeCredentialForSync(provider, invalid)).toThrow(TypeError);
+      }
     }
     expect(JSON.parse(sanitizeCredentialForSync("tianyi", '{"sessionKey":"ip","sessionSecret":"secret","familySessionKey":"family","familySessionSecret":"familySecret","accessToken":"a","refreshToken":"r","sson":"s","meta":{"loginName":"n"},"sessions":[{"FamilySessionSECRET":"nested-secret","keep":true}]}')))
       .toEqual({ accessToken: "a", refreshToken: "r", sson: "s", meta: { loginName: "n" }, sessions: [{ keep: true }] });
@@ -519,7 +549,10 @@ class Replica implements SyncStorageAdapter {
   }
   async loadCheckpoint() { return { ...this.checkpoint }; }
   async getLocalRecord(coll: SyncCollection, logicalKey: string) { return this.get(coll, logicalKey); }
-  async hasBlob(sha256: string) { return this.blobs.has(sha256); }
+  async hasBlob(sha256: string) {
+    const bytes = this.blobs.get(sha256);
+    return bytes !== undefined && await sha256Hex(bytes) === sha256;
+  }
   async readBlob(sha256: string) { return this.blobs.get(sha256) ?? null; }
   async isBlobReferenced(sha256: string) {
     return [...this.records.values()].some(r => r.coll === "subtitle" && !r.envelope.deleted &&
@@ -661,8 +694,12 @@ describe("engine against the exact Worker HTTP contract", () => {
     expect(await a.listDirtyRecords()).toHaveLength(0);
   });
 
-  it("uploads subtitle blobs first even for a new vault, verifies/downloads them before applying, and rejects tampering", async () => {
+  it.each(["with", "without"])("validates subtitle bytes before applying, %s an adapter cache probe", async cache => {
     const relay = new Mailbox(), a = new Replica(), b = new Replica(), c = new Replica();
+    if (cache === "without") {
+      Object.defineProperty(b, "hasBlob", { value: undefined });
+      Object.defineProperty(c, "hasBlob", { value: undefined });
+    }
     const bytes = utf8.encode("字幕\nhello");
     const sha256 = await sha256Hex(bytes);
     const blobId = await deriveBlobId(keys.kId, sha256);
@@ -673,6 +710,7 @@ describe("engine against the exact Worker HTTP contract", () => {
     expect(await sync(relay, a, "alice")).toMatchObject({ pushed: 1 });
     expect(relay.operations.indexOf(`PUT /blobs/${blobId}`)).toBeLessThan(relay.operations.indexOf("POST /records:batch"));
     expect(relay.blobs.get(blobId)).not.toEqual(bytes);
+    b.blobs.set(sha256, utf8.encode("corrupt local cache"));
     expect(await sync(relay, b, "bob")).toMatchObject({ pulled: 1 });
     expect(b.blobs.get(sha256)).toEqual(bytes);
     expect(b.get("subtitle", logicalKey)?.envelope.payload).toEqual({ sha256, language: "zh" });
@@ -682,12 +720,12 @@ describe("engine against the exact Worker HTTP contract", () => {
     expect(c.records.size).toBe(0);
   });
 
-  it.each(["record", "blob", "server 413", "configured record", "configured blob"])("isolates an oversized %s from sibling writes", async kind => {
+  it.each(["record", "blob", "server 413", "configured record", "configured blob", "advertised-over-v1 record"])("isolates an oversized %s from sibling writes", async kind => {
     const relay = new Mailbox(), a = new Replica();
     const tooLarge = "oversized";
     await a.edit("setting", env({ value: 1 }, 1, "alice", "first"));
     if (kind.endsWith("record")) {
-      const length = kind === "record" ? 262_144 : 1_024;
+      const length = kind === "configured record" ? 1_024 : 262_144;
       await a.edit("setting", env({ value: "x".repeat(length) }, 2, "alice", tooLarge));
     } else {
       const bytes = new Uint8Array(kind === "blob" ? 20 * 1024 * 1024 + 64 : 32);
@@ -699,6 +737,7 @@ describe("engine against the exact Worker HTTP contract", () => {
     await a.edit("setting", env({ value: 2 }, 3, "alice", "last"));
     const opts = { client: relay.client(), adapter: a, deviceId: "alice", keys,
       ...(kind === "configured record" ? { maxRecordBytes: 1_024 } : {}),
+      ...(kind === "advertised-over-v1 record" ? { maxRecordBytes: 4 * 1024 * 1024 } : {}),
       ...(kind === "configured blob" ? { maxBlobBytes: 32 } : {}) };
     expect(await runSyncCycle(opts)).toMatchObject({ pushed: 2, skippedOversized: 1, remainingConflicts: 0 });
     expect(await a.listDirtyRecords()).toMatchObject([{ envelope: { logicalKey: tooLarge } }]);

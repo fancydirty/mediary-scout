@@ -13,7 +13,7 @@ import {
 } from "./merge.js";
 
 const MAX_RETRY_ROUNDS = 3;
-const DEFAULT_MAX_RECORD_BYTES = 262_144;
+const MAX_RECORD_BYTES = 262_144;
 const DEFAULT_MAX_BLOB_BYTES = 20 * 1024 * 1024 + 64;
 const MAX_BATCH_CT_BYTES = 4 * 1024 * 1024;
 
@@ -114,7 +114,7 @@ async function reconcile(options: SyncCycleOptions, slot: SlotHeader, work: Page
   const { adapter, keys, client } = options;
   const decoded = await recordEnvelope(keys, coll, ek, remote);
   const sha256 = subtitleHash(coll, decoded);
-  if (sha256 && !work.blobs.has(sha256) && await adapter.hasBlob?.(sha256) === false) {
+  if (sha256 && !work.blobs.has(sha256) && await adapter.hasBlob?.(sha256) !== true) {
     const blobId = await deriveBlobId(keys.kId, sha256);
     const envelope = await client.getBlob(blobId, slot).catch((error: unknown) => { throw mapSyncHttpError(error); });
     work.blobs.set(sha256, await openSyncBlob(keys, blobId, envelope, sha256));
@@ -170,7 +170,9 @@ function deviceEvictedAt(envelope: SyncEnvelope | undefined): number | null | un
 
 /** Run serially per adapter/vault; local edits may race but must respect the adapter's guarded apply contract. */
 export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycleResult> {
-  const { client, adapter, keys, deviceId, pageSize, maxRecordBytes = DEFAULT_MAX_RECORD_BYTES } = options;
+  const { client, adapter, keys, deviceId, pageSize } = options;
+  // Server hints may lower the v1 limit, not make an oversized item poison its whole batch.
+  const maxRecordBytes = Math.min(options.maxRecordBytes ?? MAX_RECORD_BYTES, MAX_RECORD_BYTES);
   assertVault(options);
   const slot = { deviceSlot: await deriveDeviceSlot(keys.kId, deviceId) };
   const ownEvictedAt = async () => deviceEvictedAt((await adapter.getLocalRecord("device", deviceId))?.envelope);

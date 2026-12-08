@@ -150,7 +150,10 @@ const transport: typeof fetch = async (input, init) => {
 
 class RegisteredSyncClient extends MediarySyncHttpClient {
   constructor(protected readonly config: LocalConfig, keys: Awaited<ReturnType<typeof deriveVaultKeys>>, private readonly slot: string) {
-    super(config.serverUrl, keys, transport, { deviceSlot: slot });
+    const url = new URL(config.serverUrl);
+    const policy = endpointPolicy(url);
+    if (policy.requireHttps && url.protocol === "http:") throw new SyncEndpointError();
+    super(config.serverUrl, keys, transport, { deviceSlot: slot, allowInsecureHttp: !policy.requireHttps });
   }
   override async putRecord(...args: Parameters<MediarySyncHttpClient["putRecord"]>) {
     try { return await super.putRecord(...args); }

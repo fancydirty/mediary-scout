@@ -53,6 +53,8 @@ export interface SyncStorageAdapter {
   listDirtyRecords(): Promise<readonly LocalSyncRecord[]>;
   /** Update sync metadata only: do not overwrite a local edit that raced the upload. */
   markPushed(receipt: SyncPushReceipt): Promise<void>;
+  /** Return true only if local bytes exist and their digest matches sha256.
+   * Without a verified cache hit, the engine downloads and verifies the blob. */
   hasBlob?(sha256: string): Promise<boolean>;
   readBlob?(sha256: string): Promise<Uint8Array | null>;
   /** Return false only when this digest has no remaining subtitle references. */

@@ -26,10 +26,9 @@ it("P1 conserves slots under arbitrary claims, evictions, heartbeats and wrong-b
       const model = new Map<string, Device>();
       const byCreated = () => [...model.values()].sort((a, b) => a.createdAt - b.createdAt || (a.slot < b.slot ? -1 : 1));
       const roster = (caller?: string) => [...model.values()].sort((a, b) =>
-        Number(b.slot === caller) - Number(a.slot === caller)
-        || Number(a.evictedAt !== null) - Number(b.evictedAt !== null)
-        || (b.evictedAt ?? 0) - (a.evictedAt ?? 0)
-        || a.createdAt - b.createdAt
+        Number(a.evictedAt !== null) - Number(b.evictedAt !== null)
+        || Number(b.slot === caller) - Number(a.slot === caller)
+        || b.lastSeenAt - a.lastSeenAt
         || (a.slot < b.slot ? -1 : 1));
       const liveCount = () => byCreated().filter(device => device.evictedAt === null).length;
       let time = now;

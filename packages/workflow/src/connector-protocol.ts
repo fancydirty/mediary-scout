@@ -51,7 +51,16 @@ export const ConnectorMediaHitSchema = z.discriminatedUnion("kind", [
 export type ConnectorMediaHit = z.infer<typeof ConnectorMediaHitSchema>;
 
 function replySchema<T extends z.ZodType>(hit: T, maxHits: number) {
-  const results = z.array(hit).max(maxHits);
+  const results = z.array(z.unknown()).transform((items) => {
+    const valid: z.output<T>[] = [];
+    for (const item of items) {
+      const parsed = hit.safeParse(item);
+      if (!parsed.success) continue;
+      valid.push(parsed.data);
+      if (valid.length === maxHits) break;
+    }
+    return valid;
+  });
   return z.discriminatedUnion("status", [
     z.object({ status: z.literal("ok"), results }),
     z.object({ status: z.literal("degraded"), results, reason: ConnectorFaultCodeSchema }),

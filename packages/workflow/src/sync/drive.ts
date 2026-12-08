@@ -15,10 +15,27 @@ export interface DrivePayload {
   credential?: string | null;
 }
 
-const STREAM_HEADERS = /^(?:headers|(?:stream|streaming|playback|download)(?:request)?headers)$/i;
 function stripStreamCookie(cookie: string): string {
-  return cookie.replace(/^\s*Cookie:\s*/i, "").split(";").map(pair => pair.trim())
-    .filter(pair => pair && !/^__puus\s*=/.test(pair)).join("; ");
+  const pairs = cookie.replace(/^\s*Cookie:\s*/i, "").split(";").map(pair => pair.trim()).filter(Boolean);
+  if (/[\r\n]/.test(cookie) || pairs.some(pair => !/^[\w!#$%&'*+.^`|~\-]+[ \t]*=/.test(pair))) {
+    throw new TypeError("Expected a sync Cookie header");
+  }
+  return pairs.filter(pair => !/^__puus\s*=/.test(pair)).join("; ");
+}
+
+function cookieCredentialForSync(parsed: object): string {
+  const { cookie, meta } = parsed as { cookie?: unknown; meta?: unknown };
+  if (typeof cookie !== "string" || !Object.hasOwn(parsed, "cookie")) throw new TypeError("Expected a sync cookie credential");
+  // Quark/UC bindings use only a Cookie header. Do not sync alternate or
+  // streaming credentials hidden among arbitrary JSON fields or metadata.
+  const metadata = meta && typeof meta === "object" ? meta as Record<string, unknown> : {};
+  const connectedAt = typeof metadata.connectedAt === "string" &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(metadata.connectedAt) ? metadata.connectedAt : undefined;
+  const credentialEpoch = typeof metadata.credentialEpoch === "number" &&
+    Number.isSafeInteger(metadata.credentialEpoch) && metadata.credentialEpoch >= 0 ? metadata.credentialEpoch : undefined;
+  return canonicalJsonStringify({ cookie: stripStreamCookie(cookie),
+    ...(connectedAt !== undefined || credentialEpoch !== undefined ? { meta: { connectedAt, credentialEpoch } } : {}),
+  });
 }
 
 /** Sanitizes an explicitly opted-in credential. Deciding whether to sync it is the adapter's job. */
@@ -28,13 +45,12 @@ export function sanitizeCredentialForSync(provider: SyncDriveProvider, raw: stri
   let parsed: unknown;
   try { parsed = JSON.parse(raw); } catch { throw new TypeError("Invalid sync credential JSON"); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new TypeError("Expected a sync credential object");
+  if (provider !== "tianyi") return cookieCredentialForSync(parsed);
   function scrub(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(scrub);
     if (!value || typeof value !== "object") return value;
     return Object.fromEntries(Object.entries(value).flatMap(([key, field]) => {
-      if (provider === "tianyi" ? /^(?:sessionKey|sessionSecret|familySessionKey|familySessionSecret)$/i.test(key)
-        : STREAM_HEADERS.test(key.replace(/[_-]/g, "")) || key === "__puus") return [];
-      if (provider !== "tianyi" && key.toLowerCase() === "cookie" && typeof field === "string") return [[key, stripStreamCookie(field)]];
+      if (/^(?:sessionKey|sessionSecret|familySessionKey|familySessionSecret)$/i.test(key)) return [];
       return [[key, scrub(field)]];
     }));
   }
