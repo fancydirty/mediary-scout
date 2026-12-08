@@ -13,6 +13,7 @@ import type {
   SyncStatusSnapshot,
 } from "../../lib/sync-types";
 import { ServiceBlock } from "../service-block";
+import { settingsNoAutofill } from "../../lib/settings-inputs";
 import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { ROLE_LABEL, SyncRoster } from "./sync-roster";
@@ -426,7 +427,7 @@ function SetupSync({ serverUrl, drives, notice, pending, mutate, noticeFeedback,
           <fieldset disabled={busy} className="min-w-0 space-y-3">
             <label className="block">
               <span className="m2-field-label">邀请码或邀请链接</span>
-              <input aria-describedby={pairOrigin ? "sync-pair-server" : undefined} className="m2-input w-full font-mono" type="password" placeholder="邀请码（MS1-…）或邀请链接" value={keyOrUri} onChange={(event) => setKeyOrUri(event.currentTarget.value)} maxLength={2500} autoComplete="off" spellCheck={false} required />
+              <input aria-describedby={pairOrigin ? "sync-pair-server" : undefined} className="m2-input w-full font-mono m2-secret-masked" type="text" placeholder="邀请码（MS1-…）或邀请链接" value={keyOrUri} onChange={(event) => setKeyOrUri(event.currentTarget.value)} maxLength={2500} {...settingsNoAutofill} required />
             </label>
             {pairOrigin ? (
               <p id="sync-pair-server" role="status" className="break-all text-xs leading-relaxed text-[var(--m2-ink-2)]">

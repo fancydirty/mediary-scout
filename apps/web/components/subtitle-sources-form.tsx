@@ -7,6 +7,7 @@ import {
   saveSubdlApiKeyAction,
 } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { settingsNoAutofill } from "../lib/settings-inputs";
 import { useRouter } from "../lib/use-router";
 import { Button } from "./ui/button";
 
@@ -68,13 +69,13 @@ export function SubdlApiKeyForm({ apiKeySet }: { apiKeySet: boolean }) {
     <div className="flex flex-col gap-2.5">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <input
-          type="password"
-          className="m2-input flex-1"
+          type="text"
+          className="m2-input flex-1 m2-secret-masked"
           value={apiKey}
           onChange={(e) => setApiKey(e.target.value)}
           placeholder={hasKey ? "已设置(留空不改)" : "SubDL API Key"}
           aria-label="SubDL API Key"
-          autoComplete="off"
+          {...settingsNoAutofill}
         />
         <div className="flex shrink-0 items-center gap-2">
           <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={isPending}>

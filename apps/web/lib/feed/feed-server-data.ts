@@ -1053,7 +1053,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
             ? "暂未搜到可用片源，后续巡检继续跟进"
             : attKind === "partial"
               ? "部分已播集数暂未搜到片源"
-              : "获取受阻，可点击重试或让影伴协助换源",
+              : retriableRunId ? "获取受阻，可点击重试" : "本次获取受阻",
         ];
       }
 

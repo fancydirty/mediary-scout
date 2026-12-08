@@ -5,6 +5,7 @@ import { useRouter } from "../lib/use-router";
 import { Check, LoaderCircle, Trash2 } from "lucide-react";
 import { saveAssrtTokenAction, clearAssrtTokenAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { settingsNoAutofill } from "../lib/settings-inputs";
 import { Button } from "./ui/button";
 
 export function AssrtTokenForm({ tokenSet }: { tokenSet: boolean }) {
@@ -73,13 +74,13 @@ export function AssrtTokenForm({ tokenSet }: { tokenSet: boolean }) {
     <div className="flex flex-col gap-2.5">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <input
-          type="password"
-          className="m2-input flex-1"
+          type="text"
+          className="m2-input flex-1 m2-secret-masked"
           value={token}
           onChange={(event) => setToken(event.target.value)}
           placeholder={hasToken ? "已设置(留空不改)" : "assrt Token"}
           aria-label="assrt Token"
-          autoComplete="off"
+          {...settingsNoAutofill}
         />
         <div className="flex shrink-0 items-center gap-2">
           <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={isPending}>

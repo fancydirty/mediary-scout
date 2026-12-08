@@ -10,6 +10,7 @@ import {
   type MediaServerFormInput,
 } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { settingsNoAutofill } from "../lib/settings-inputs";
 import { Button } from "./ui/button";
 
 export interface MediaServerFormState {
@@ -221,17 +222,18 @@ export function MediaServerRefreshForm({ initial }: { initial: MediaServerFormSt
                 }
                 placeholder={labels.urlPlaceholder}
                 aria-label={`${labels.name} 服务地址`}
+                {...settingsNoAutofill}
               />
               <input
-                type="password"
-                className="m2-input"
+                type="text"
+                className="m2-input m2-secret-masked"
                 value={secrets[channel]}
                 onChange={(event) =>
                   setSecrets((prev) => ({ ...prev, [channel]: event.target.value }))
                 }
                 placeholder={keySet[channel] ? "密钥已保存（留空不改）" : labels.secretPlaceholder}
                 aria-label={`${labels.name} 密钥`}
-                autoComplete="off"
+                {...settingsNoAutofill}
               />
             </div>
           </div>
@@ -257,13 +259,13 @@ export function MediaServerRefreshForm({ initial }: { initial: MediaServerFormSt
           ) : null}
         </div>
         <input
-          type="password"
-          className="m2-input"
+          type="text"
+          className="m2-input m2-secret-masked"
           value={webhookUrl}
           onChange={(event) => setWebhookUrl(event.target.value)}
           placeholder={webhookSet ? "Webhook 已保存（留空不改）" : "https://你的接收端/library-landed（仅新文件落盘时 POST JSON）"}
           aria-label="自定义入库 Webhook 地址"
-          autoComplete="off"
+          {...settingsNoAutofill}
         />
       </div>
 

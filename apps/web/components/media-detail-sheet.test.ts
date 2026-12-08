@@ -182,6 +182,38 @@ describe("Theater playback and acquisitions", () => {
     expect(trackUrl(swapped)).toContain("chosen");
   });
 
+  it("uses a native IINA link with clipboard fallback in both playback menus", async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.assign(window, { isSecureContext: true });
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const getIinaLink = (tree: ReactNode) => find<ComponentProps<"a">>(tree, ({ type, props }) =>
+      type === "a" && props.href?.startsWith("iina://weblink?url=") === true,
+    )!;
+
+    const tree = await open(makePayload("movie"));
+    const link = getIinaLink(tree);
+    expect(link).toBeDefined();
+    const stream = "http://localhost/emby/Videos/mov_42/stream?Static=true&api_key=tok&MediaSourceId=a";
+    expect(new URL(link.props.href!).searchParams.get("url")).toBe(stream);
+    link.props.onClick!({} as React.MouseEvent<HTMLAnchorElement>);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writeText).toHaveBeenLastCalledWith(stream);
+    expect(overlay.showToast).toHaveBeenLastCalledWith("正在拉起 IINA（播放地址已同步复制）");
+
+    click(renderSheet(), "在网页中播放");
+    const playerTree = renderPlayer(playerElement(renderSheet()).props);
+    const webLink = getIinaLink(playerTree);
+    expect(webLink.props.href).toBe(link.props.href);
+    const pause = vi.fn();
+    videoProps(playerTree).ref.current = { paused: false, currentTime: 0, duration: 300, pause } as unknown as HTMLVideoElement;
+    webLink.props.onClick!({} as React.MouseEvent<HTMLAnchorElement>);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pause).toHaveBeenCalledOnce();
+    expect(writeText).toHaveBeenCalledTimes(2);
+    expect(writeText).toHaveBeenLastCalledWith(stream);
+    expect(overlay.showToast).toHaveBeenLastCalledWith("正在拉起 IINA（播放地址已同步复制）");
+  });
+
   it("switches a playing episode in-place from the guide and keeps the fullscreen host on next episode", async () => {
     const series = await open(makePayload("tv"));
     const guide = (tree: ReactNode) => find<ComponentProps<typeof EpisodeGuide>>(tree, ({ type }) => type === EpisodeGuide)!.props;

@@ -50,6 +50,19 @@ describe("Kilo provider preset", () => {
     expect(html).not.toMatch(/<button\b[^>]* disabled=""[^>]*>(?:(?!<\/button>).)*实测连通与工具能力/s);
   });
 
+  it("keeps API credentials out of password-manager login detection", () => {
+    const html = renderForm("amazon/ergo-1.0");
+    expect(html).not.toContain('type="password"');
+    const inputs = html.match(/<input\b[^>]*>/g) ?? [];
+    for (const label of ["LLM API Key", "LLM Base URL", "LLM Model ID"]) {
+      const field = inputs.find((input) => input.includes(`aria-label="${label}"`));
+      for (const attr of ['type="text"', 'autoComplete="off"', 'data-1p-ignore="true"', 'data-lpignore="true"', 'data-form-type="other"']) {
+        expect(field).toContain(attr);
+      }
+      expect(field?.includes("m2-secret-masked")).toBe(label === "LLM API Key");
+    }
+  });
+
   it("reopens an authenticated Kilo free model in Custom with the saved key available", () => {
     const html = renderForm("nvidia/nemotron-3.5-lightning:free", true);
     expect(html).toMatch(/<button\b[^>]*id="llm-provider-pill-custom"[^>]*aria-pressed="true"/);

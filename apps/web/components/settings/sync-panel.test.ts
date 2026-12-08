@@ -87,8 +87,8 @@ describe("SyncPanel", () => {
     expect(html).toContain("加入已有同步组");
     expect(html).toContain("加入同步组");
     expect(html).toContain("邀请码或邀请链接");
-    expect(html).toContain('placeholder="邀请码（MS1-…）或邀请链接"');
-    expect(html).toContain('type="password"');
+    expect(html).toMatch(/<input\b[^>]*m2-secret-masked[^>]*type="text"[^>]*placeholder="邀请码（MS1-…）或邀请链接"/);
+    expect(html).not.toContain('type="password"');
     expect(html).toContain('method="post"');
     expect(html).toContain('<option value="follower" selected="">观影与下单（推荐 · 交给主处理设备下载入库）</option>');
     expect(html).toContain("主处理设备（常开在线 · 负责自动追更、获取和换源）");

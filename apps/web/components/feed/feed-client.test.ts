@@ -125,20 +125,36 @@ function makeDays(): FeedTimelineDay[] {
           {
             key: "today:tv:88001",
             notificationId: "n_1",
-            workflowRunId: "run_fail_1",
+            workflowRunId: "run_no_coverage_1",
             tmdbId: 88001,
             mediaType: "tv" as const,
             title: "迷雾追凶",
             seasonLabel: "第 1 季",
             posterPath: null,
-            summary: "已播至 E09，当前缺 E09；暂无可用分享源",
+            summary: "暂未找到可用资源 · 将持续尝试",
             missingBadge: "仍缺 E09",
             missingRanges: ["E09"],
-            agentLines: ["已播至 E09，当前缺 E09；暂无可用分享源"],
+            agentLines: ["暂未找到可用资源", "将持续尝试"],
             selectionPreference: "4K HDR 双语字幕",
             kind: "no_coverage" as const,
-            retriableRunId: "run_fail_1",
             createdAt: "2026-12-02T07:00:00Z",
+          },
+          {
+            key: "today:movie:88002",
+            notificationId: "n_2",
+            workflowRunId: "run_fail_1",
+            tmdbId: 88002,
+            mediaType: "movie" as const,
+            title: "失败待重试",
+            seasonLabel: null,
+            posterPath: null,
+            summary: "获取失败，连接暂时中断",
+            missingBadge: null,
+            missingRanges: [],
+            agentLines: [],
+            kind: "failed" as const,
+            retriableRunId: "run_fail_1",
+            createdAt: "2026-12-02T06:55:00Z",
           },
         ]
       : [];
@@ -322,24 +338,29 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
     expect(html).toContain("仍缺集");
     expect(html).toContain(">E09<");
     expect(html).toContain("仅夸克有源但空间已满");
-    expect(html).toContain("让影伴补齐/换源");
+    expect(html).not.toContain("让影伴补齐/换源");
     expect(html).toContain(">夸克 · 约 1.4 GB<");
     expect(html).not.toContain("选源要求");
     expect(html).not.toContain("优先 1080p 简繁内封字幕");
 
-    // 4. Attention row preserves agent's real report.lines verbatim + retry + 让影伴换源
-    expect(html).toContain("迷雾追凶 · 第 1 季");
-    expect(html).toContain("已播至 E09，当前缺 E09；暂无可用分享源");
+    // 4. No-coverage is status only; a genuinely failed run retains its retry action.
+    const gapRow = html.split('data-created-at="2026-12-02T07:00:00Z"')[1]!.split('data-created-at=')[0]!;
+    const failedRow = html.split('data-created-at="2026-12-02T06:55:00Z"')[1]!.split('06:00 例行巡检')[0]!;
+    expect(gapRow).toContain("迷雾追凶 · 第 1 季");
+    expect(gapRow).toContain("仍缺集");
+    expect(gapRow).toContain("暂未找到可用资源</span><span>将持续尝试");
+    expect(gapRow).not.toContain(">重试</button>");
+    expect(failedRow).toContain("获取失败，连接暂时中断");
+    expect(failedRow).toContain(">重试</button>");
     expect(html).not.toContain("4K HDR 双语字幕");
-    expect(html).toContain("让影伴换源");
-    expect(html).toContain("重试");
+    expect(html).not.toContain("让影伴换源");
 
-    // 5. Collapsible 例行巡检 bar doesn't inflate the count of 3 landed + 1 attention item.
+    // 5. Collapsible 例行巡检 bar doesn't inflate the count of 3 landed + 2 attention items.
     expect(html).toContain("06:00 例行巡检 · 其余 2 部追更剧已核查无新集");
     expect(html).toContain("葬送的芙莉莲 · 第 1 季");
     expect(html).toContain("已收齐 9/9 集");
-    expect(html).toContain(">4<");
-    expect(html).not.toContain(">6<");
+    expect(html).toContain(">5<");
+    expect(html).not.toContain(">7<");
 
     // Section B: 本期为你挑的 + 活体片单
     expect(html).toContain("本期为你挑的");
@@ -390,7 +411,6 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
         createElement(TrackingTimeline, {
           days: [routineOnlyDay],
           isDemo: false,
-          onOpenSideChat: () => undefined,
         }),
       ),
     );

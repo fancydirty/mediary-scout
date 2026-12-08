@@ -8,7 +8,6 @@ import {
   ChevronRight,
   Film,
   Loader2,
-  MessageCircle,
   Play,
   RotateCcw,
 } from "lucide-react";
@@ -22,18 +21,15 @@ import type {
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { useCinemaOverlay } from "../cinema-overlay-context";
 import { Button } from "../ui/button";
-import type { SideChatTopic } from "./feed-side-chat";
 
 const MAX_INLINE_EPISODE_RANGES = 6;
 
 export function TrackingTimeline({
   days,
   isDemo,
-  onOpenSideChat,
 }: {
   days: readonly FeedTimelineDay[];
   isDemo: boolean;
-  onOpenSideChat: (topic: SideChatTopic) => void;
 }) {
   const { openMediaSheet, refreshActivity, showToast } = useCinemaOverlay();
   const todayDefault = days.find((d) => d.isToday)?.dateIso ?? days[0]?.dateIso ?? "";
@@ -92,71 +88,6 @@ export function TrackingTimeline({
         return next;
       });
     }
-  };
-
-  const openAttentionSideChat = (item: FeedAttentionItem) => {
-    const label = item.seasonLabel ? `${item.title} ${item.seasonLabel}` : item.title;
-    const missingRanges = item.missingRanges ?? [];
-    const agentLines = item.agentLines?.length ? item.agentLines : [item.summary].filter(Boolean);
-    onOpenSideChat({
-      sessionKey: `att:${item.key}`,
-      title: label,
-      subtitle: agentLines.join(" · ") || item.summary,
-      seedContext: [
-        `作品：${label}`,
-        item.tmdbId
-          ? `类型：${item.mediaType === "movie" ? "电影" : item.mediaType === "anime" ? "动画" : "剧集"} (tmdbId=${item.tmdbId})`
-          : "",
-        `当前异常/待补状态：${agentLines.join("；") || item.summary}`,
-        missingRanges.length > 0
-          ? `仍缺集：${missingRanges.join("、")}`
-          : item.missingBadge
-            ? `缺集情况：${item.missingBadge}`
-            : "",
-        item.selectionPreference ? `当前选源要求：${item.selectionPreference}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n"),
-      starterPrompts: [
-        `帮我为《${item.title}》换一版更稳定的片源，先发确认卡`,
-        `帮我核查一下《${item.title}》目前为什么受阻，有没有其他可用源？`,
-      ],
-    });
-  };
-
-  const openPartialLandedSideChat = (item: FeedLandedItem) => {
-    const label = item.seasonLabel ? `${item.title} ${item.seasonLabel}` : item.title;
-    const addedRanges = item.addedRanges ?? [];
-    const missingRanges = item.missingRanges ?? [];
-    const agentLines = item.agentLines ?? [];
-    const subtitleParts: string[] = [];
-    if (addedRanges.length > 0) subtitleParts.push(`已入库 ${addedRanges.join("、")}`);
-    if (missingRanges.length > 0) subtitleParts.push(`仍缺 ${missingRanges.join("、")}`);
-    if (agentLines.length > 0) subtitleParts.push(agentLines.join(" · "));
-
-    onOpenSideChat({
-      sessionKey: `landed-gap:${item.key}`,
-      title: label,
-      subtitle: subtitleParts.join(" · ") || item.summary,
-      seedContext: [
-        `作品：${label}`,
-        item.tmdbId
-          ? `类型：${item.mediaType === "movie" ? "电影" : item.mediaType === "anime" ? "动画" : "剧集"} (tmdbId=${item.tmdbId})`
-          : "",
-        addedRanges.length > 0 ? `本次已入库：${addedRanges.join("、")}` : "",
-        missingRanges.length > 0 ? `仍缺集：${missingRanges.join("、")}` : "",
-        agentLines.length > 0 ? `巡检说明：${agentLines.join("；")}` : "",
-        item.selectionPreference ? `当前选源要求：${item.selectionPreference}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n"),
-      starterPrompts: [
-        missingRanges.length > 0
-          ? `帮我补齐《${item.title}》缺失的 ${missingRanges.join("、")}，先搜其他可用源并发确认卡`
-          : `帮我补齐《${item.title}》缺失集数，先发确认卡`,
-        `帮我为《${item.title}》换一版更完整的全集片源，先发确认卡`,
-      ],
-    });
   };
 
   const monthDayText = (() => {
@@ -255,11 +186,6 @@ export function TrackingTimeline({
                     ? () => void handleRetryRun(item.retriableRunId!, item.title)
                     : undefined
                 }
-                onAskCue={
-                  (item.missingRanges?.length ?? 0) > 0
-                    ? () => openPartialLandedSideChat(item)
-                    : undefined
-                }
                 onPlay={
                   item.playable && item.tmdbId != null
                     ? () =>
@@ -293,7 +219,6 @@ export function TrackingTimeline({
                     ? () => void handleRetryRun(item.retriableRunId!, item.title)
                     : undefined
                 }
-                onAskCue={() => openAttentionSideChat(item)}
                 onOpenDetail={
                   item.tmdbId != null
                     ? () => openMediaSheet({ tmdbId: item.tmdbId!, mediaType: item.mediaType })
@@ -436,7 +361,6 @@ function LandedRow({
   retrying,
   retried,
   onRetry,
-  onAskCue,
   onPlay,
   onOpenDetail,
 }: {
@@ -444,7 +368,6 @@ function LandedRow({
   retrying: boolean;
   retried: boolean;
   onRetry?: (() => void) | undefined;
-  onAskCue?: (() => void) | undefined;
   onPlay?: (() => void) | undefined;
   onOpenDetail?: (() => void) | undefined;
 }) {
@@ -521,32 +444,8 @@ function LandedRow({
       </div>
 
       <div className="flex shrink-0 flex-wrap items-center gap-2">
-        {hasMissing ? (
-          <>
-            {onRetry ? (
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={retrying || retried}
-                className="h-8 px-3"
-                onClick={onRetry}
-              >
-                {retrying ? (
-                  <Loader2 size={12} className="animate-spin" aria-hidden="true" />
-                ) : (
-                  <RotateCcw size={12} aria-hidden="true" />
-                )}
-                {retried ? "已入队" : "重试"}
-              </Button>
-            ) : null}
-            {onAskCue ? (
-              <Button variant="secondary" size="sm" className="h-8 px-3" onClick={onAskCue}>
-                <MessageCircle size={12} aria-hidden="true" />
-                让影伴补齐/换源
-              </Button>
-            ) : null}
-          </>
-        ) : onOpenDetail && onPlay ? (
+        {hasMissing && onRetry ? <RetryButton {...{ onRetry, retrying, retried }} /> : null}
+        {!hasMissing && onOpenDetail && onPlay ? (
           <Button variant="ghost" size="sm" className="h-8 px-3" onClick={onOpenDetail}>
             详情
           </Button>
@@ -571,14 +470,12 @@ function AttentionRow({
   retrying,
   retried,
   onRetry,
-  onAskCue,
   onOpenDetail,
 }: {
   item: FeedAttentionItem;
   retrying: boolean;
   retried: boolean;
   onRetry?: (() => void) | undefined;
-  onAskCue: () => void;
   onOpenDetail?: (() => void) | undefined;
 }) {
   const heading = item.seasonLabel ? `${item.title} · ${item.seasonLabel}` : item.title;
@@ -631,41 +528,35 @@ function AttentionRow({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
-        {item.foreignWorkHref ? (
-          <Link
-            href={item.foreignWorkHref}
-            className="inline-flex h-8 items-center gap-1 rounded-full border border-[var(--m2-accent-ring)] bg-[var(--m2-accent-soft)] px-3.5 text-xs font-medium text-[var(--m2-accent-text)] no-underline transition-colors hover:border-[var(--m2-accent)]"
-          >
-            确认文件
-            <ArrowRight size={12} aria-hidden="true" />
-          </Link>
-        ) : (
-          <>
-            {onRetry ? (
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={retrying || retried}
-                className="h-8 px-3"
-                onClick={onRetry}
-              >
-                {retrying ? (
-                  <Loader2 size={12} className="animate-spin" aria-hidden="true" />
-                ) : (
-                  <RotateCcw size={12} aria-hidden="true" />
-                )}
-                {retried ? "已入队" : "重试"}
-              </Button>
-            ) : null}
-            <Button variant="secondary" size="sm" className="h-8 px-3" onClick={onAskCue}>
-              <MessageCircle size={12} aria-hidden="true" />
-              让影伴换源
-            </Button>
-          </>
-        )}
-      </div>
+      {item.foreignWorkHref ? (
+        <Link
+          href={item.foreignWorkHref}
+          className="inline-flex h-8 items-center gap-1 rounded-full border border-[var(--m2-accent-ring)] bg-[var(--m2-accent-soft)] px-3.5 text-xs font-medium text-[var(--m2-accent-text)] no-underline transition-colors hover:border-[var(--m2-accent)]"
+        >
+          确认文件
+          <ArrowRight size={12} aria-hidden="true" />
+        </Link>
+      ) : onRetry ? <RetryButton {...{ onRetry, retrying, retried }} /> : null}
     </div>
+  );
+}
+
+function RetryButton({ onRetry, retrying, retried }: { onRetry: () => void; retrying: boolean; retried: boolean }) {
+  return (
+    <Button
+      variant="secondary"
+      size="sm"
+      disabled={retrying || retried}
+      className="h-8 px-3"
+      onClick={onRetry}
+    >
+      {retrying ? (
+        <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+      ) : (
+        <RotateCcw size={12} aria-hidden="true" />
+      )}
+      {retried ? "已入队" : "重试"}
+    </Button>
   );
 }
 

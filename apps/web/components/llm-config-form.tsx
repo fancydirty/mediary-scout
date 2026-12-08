@@ -30,6 +30,7 @@ import {
 } from "@media-track/workflow/model-gate-shared";
 import { saveLlmConfigAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { settingsNoAutofill } from "../lib/settings-inputs";
 import {
   LLM_PROVIDER_PRESETS,
   detectLlmProviderPreset,
@@ -549,8 +550,8 @@ export function LlmConfigForm({
         <div className="relative flex w-full items-center">
           <input
             ref={apiKeyInputRef}
-            type={showApiKey ? "text" : "password"}
-            className="m2-input pr-10"
+            type="text"
+            className={`m2-input pr-10${showApiKey ? "" : " m2-secret-masked"}`}
             value={apiKey}
             onChange={(event) => {
               probeGenRef.current += 1;
@@ -560,7 +561,7 @@ export function LlmConfigForm({
             }}
             placeholder={apiKeyPlaceholder}
             aria-label="LLM API Key"
-            autoComplete="off"
+            {...settingsNoAutofill}
           />
           <button
             type="button"
@@ -601,6 +602,7 @@ export function LlmConfigForm({
             aria-activedescendant={activeOptionId}
             aria-autocomplete="list"
             aria-label="LLM Model ID"
+            {...settingsNoAutofill}
             className="m2-input pr-10"
             value={modelId}
             onFocus={() => {
@@ -801,6 +803,7 @@ export function LlmConfigForm({
               }}
               placeholder="https://api.deepseek.com/v1"
               aria-label="LLM Base URL"
+              {...settingsNoAutofill}
             />
           </div>
         )}

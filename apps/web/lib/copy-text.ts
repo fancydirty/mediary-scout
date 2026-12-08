@@ -11,14 +11,18 @@ export async function copyText(text: string): Promise<boolean> {
   }
   // Plain http on the LAN — a common self-hosted setup — has no Clipboard API.
   const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  // Keep the temporary field inside Radix's focus scope (or the fullscreen
+  // element) so selecting it doesn't dismiss the playback popover or sheet.
+  const host = previous?.closest('[role="dialog"]') ?? document.fullscreenElement ?? document.body;
   const area = document.createElement("textarea");
   area.value = text;
-  area.setAttribute("readonly", "");
+  area.readOnly = true;
+  area.tabIndex = -1;
   area.style.position = "fixed";
   area.style.opacity = "0";
-  document.body.append(area);
-  area.select();
+  host.append(area);
   try {
+    area.select();
     return document.execCommand("copy");
   } catch {
     return false;

@@ -5,6 +5,7 @@ import { useRouter } from "../lib/use-router";
 import { Check, LoaderCircle, Trash2 } from "lucide-react";
 import { saveProwlarrConfigAction, clearProwlarrConfigAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { settingsNoAutofill } from "../lib/settings-inputs";
 import { Button } from "./ui/button";
 
 export function ProwlarrConfigForm({ baseURL: initialBaseURL, apiKeySet }: { baseURL: string; apiKeySet: boolean }) {
@@ -74,18 +75,19 @@ export function ProwlarrConfigForm({ baseURL: initialBaseURL, apiKeySet }: { bas
           onChange={(event) => setBaseURL(event.target.value)}
           placeholder="形如 http://192.168.x.x:9696"
           aria-label="Prowlarr Base URL"
+          {...settingsNoAutofill}
         />
       </div>
       <div className="flex flex-col gap-1.5">
         <label className="m2-field-label !mb-0">API Key（Prowlarr 设置 → General 里获取）</label>
         <input
-          type="password"
-          className="m2-input"
+          type="text"
+          className="m2-input m2-secret-masked"
           value={apiKey}
           onChange={(event) => setApiKey(event.target.value)}
           placeholder={hasKey ? "已设置(留空不改)" : "粘贴 Prowlarr API Key"}
           aria-label="Prowlarr API Key"
-          autoComplete="off"
+          {...settingsNoAutofill}
         />
       </div>
       <div className="flex flex-wrap items-center gap-2.5 pt-1">

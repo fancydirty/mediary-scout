@@ -26,6 +26,7 @@ import {
   requestSeriesAction,
   requestTrackingAction,
 } from "../app/actions";
+import { copyPlaybackAddress, EXTERNAL_PLAYERS, externalPlayerHref, type ExternalPlayer } from "../lib/player-handoff";
 import type { LocalSubtitleClientItem } from "../lib/subtitle-api-auth";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
@@ -112,7 +113,7 @@ function getDesktopBridge(): DesktopMpvBridge | null {
   return w.mediaryDesktop ?? null;
 }
 
-type PlayerMode = "mpv" | "iina" | "infuse" | "potplayer" | "web" | "copy";
+type PlayerMode = "mpv" | "web" | "copy";
 
 function buildPlayUrl(embyItemId: string, token: string, mediaSourceId?: string): string {
   const origin = typeof window !== "undefined" ? window.location.origin : "";
@@ -538,6 +539,17 @@ export function MediaDetailSheet({
     }
   }, [view?.kind]);
 
+  const resolvePlaybackSource = useCallback((seasonNumber: number, episodeNumber: number, mediaSourceId?: string) => {
+    const sources = sourcesForItem(seasonNumber, episodeNumber);
+    return sources.find((option) => option.mediaSourceId === mediaSourceId) ??
+      (view?.kind === "movie" ? activeMovieSource : pickPlaybackSource(
+        sources, preferredStorageId, episodeSourceOverrides[`${seasonNumber}:${episodeNumber}`],
+      ));
+  }, [activeMovieSource, episodeSourceOverrides, preferredStorageId, sourcesForItem, view?.kind]);
+  const primaryPlayUrl = primaryPlay ? buildPlayUrl(
+    primaryPlay.embyItemId, primaryPlay.token, resolvePlaybackSource(primaryPlay.seasonNumber, primaryPlay.episodeNumber)?.mediaSourceId,
+  ) : "";
+
   const launchPlayer = useCallback(
     (
       embyItemId: string,
@@ -558,11 +570,7 @@ export function MediaDetailSheet({
       const seasonNumber = meta?.seasonNumber ?? 1;
       const episodeNumber = meta?.episodeNumber ?? 1;
       const startSeconds = meta?.startSeconds ?? 0;
-      const sources = sourcesForItem(seasonNumber, episodeNumber);
-      const source = sources.find((option) => option.mediaSourceId === meta?.mediaSourceId) ??
-        (view?.kind === "movie" ? activeMovieSource : pickPlaybackSource(
-          sources, preferredStorageId, episodeSourceOverrides[`${seasonNumber}:${episodeNumber}`],
-        ));
+      const source = resolvePlaybackSource(seasonNumber, episodeNumber, meta?.mediaSourceId);
       const queuePreferredStorage = meta?.rememberSource && source ? source.storageId : preferredStorageId;
       if (meta?.rememberSource && source) rememberPlaybackSource(source, seasonNumber, episodeNumber);
       const url = buildPlayUrl(embyItemId, token, source?.mediaSourceId);
@@ -669,28 +677,25 @@ export function MediaDetailSheet({
         setPlayMenuOpen(false);
         return;
       }
-      if (mode === "copy") {
-        navigator.clipboard?.writeText(url).then(
-          () => {
-            setCopied(true);
-            showToast("已复制播放地址");
-            setTimeout(() => setCopied(false), 1500);
-          },
-          () => showToast("当前环境不支持自动复制"),
-        );
-        return;
-      }
-      setPlayMenuOpen(false);
-      if (mode === "iina") window.location.href = `iina://weblink?url=${encodeURIComponent(url)}`;
-      else if (mode === "infuse") window.location.href = `infuse://x-callback-url/play?url=${encodeURIComponent(url)}`;
-      else window.location.href = `potplayer://${url}`;
+      void copyPlaybackAddress(url, showToast).then((ok) => {
+        if (!ok) return;
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      });
     },
-    [activeMovieSource, effectiveSubtitles, episodeSourceOverrides, payload?.playbackTokens,
-      payload?.progressByEpisode, preferredStorageId, rememberPlaybackSource, showToast, sourcesForItem, view],
+    [effectiveSubtitles, episodeSourceOverrides, payload?.playbackTokens, payload?.progressByEpisode,
+      preferredStorageId, rememberPlaybackSource, resolvePlaybackSource, showToast, sourcesForItem, view],
   );
 
   const launchPrimaryPlayer = (mode: PlayerMode) => {
     if (primaryPlay) launchPlayer(primaryPlay.embyItemId, primaryPlay.token, primaryPlay.title, mode, primaryPlay);
+  };
+
+  const launchPrimaryExternalPlayer = (player: ExternalPlayer) => {
+    // Let the anchor take the native navigation; copy that exact URL too.
+    pendingAutoPlayTargetRef.current = null;
+    void copyPlaybackAddress(primaryPlayUrl, showToast, player);
+    setPlayMenuOpen(false);
   };
 
   // Auto-play once per `mediaTarget` — including seamlessly after silent playback-index heal completes!
@@ -1145,8 +1150,8 @@ export function MediaDetailSheet({
                       desktopMpvReady={desktopMpvReady}
                       nextEpisode={nextEp}
                       onClose={() => setWebPlayItem(null)}
-                      onHandoff={(mode, liveSeconds) => {
-                        launchPlayer(webPlayItem.embyItemId, webPlayItem.token, webPlayItem.title, mode, {
+                      onDesktopHandoff={(liveSeconds) => {
+                        launchPlayer(webPlayItem.embyItemId, webPlayItem.token, webPlayItem.title, "mpv", {
                           seasonNumber: webPlayItem.seasonNumber,
                           episodeNumber: webPlayItem.episodeNumber,
                           startSeconds: liveSeconds,
@@ -1209,30 +1214,17 @@ export function MediaDetailSheet({
                             </button>
                           </div>
                         ) : null}
-                        <button
-                          type="button"
-                          onClick={() => launchPrimaryPlayer("iina")}
-                          className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
-                        >
-                          <ExternalLink size={13} aria-hidden="true" />
-                          用 IINA 打开
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => launchPrimaryPlayer("infuse")}
-                          className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
-                        >
-                          <ExternalLink size={13} aria-hidden="true" />
-                          用 Infuse 打开
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => launchPrimaryPlayer("potplayer")}
-                          className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
-                        >
-                          <ExternalLink size={13} aria-hidden="true" />
-                          用 PotPlayer 打开
-                        </button>
+                        {EXTERNAL_PLAYERS.map((player) => (
+                          <a
+                            key={player}
+                            href={externalPlayerHref(player, primaryPlayUrl)}
+                            onClick={() => launchPrimaryExternalPlayer(player)}
+                            className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] no-underline hover:bg-[var(--m2-paper-3)]"
+                          >
+                            <ExternalLink size={13} aria-hidden="true" />
+                            {`用 ${player} 打开`}
+                          </a>
+                        ))}
                         <button
                           type="button"
                           onClick={() => launchPrimaryPlayer("web")}

@@ -171,11 +171,7 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
         }`}
       >
         <div className="min-w-0 flex-1 flex flex-col gap-12">
-          <TrackingTimeline
-            days={initialData.timelineDays}
-            isDemo={isDemo}
-            onOpenSideChat={setSideChatTopic}
-          />
+          <TrackingTimeline days={initialData.timelineDays} isDemo={isDemo} />
 
           <div className="border-t border-[var(--m2-rule-subtle)] pt-10">
             <CurationStream

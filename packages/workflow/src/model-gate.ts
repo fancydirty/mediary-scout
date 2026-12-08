@@ -15,6 +15,7 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import * as http from "node:http";
 import * as https from "node:https";
 import { isIP } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import * as zlib from "node:zlib";
 import { isPrivateOrReservedIp, isTransparentProxyFakeIp } from "./safe-external-url.js";
 import {
@@ -964,24 +965,69 @@ export async function fetchDistilledModelCatalog(options?: {
   return full.models;
 }
 
-function diagnoseHttpError(status: number, errText: string): string {
-  const compact = errText.replace(/\s+/g, " ").trim().slice(0, 140);
+function readProbeThrottle(errText: string) {
+  let code = "";
+  let type = "";
+  let detail = errText.trim();
+  try {
+    const error = (JSON.parse(errText) as { error?: { code?: unknown; type?: unknown; message?: unknown } } | null)?.error;
+    if (typeof error?.code === "string" || typeof error?.code === "number") code = String(error.code).trim();
+    if (typeof error?.type === "string") type = error.type.trim();
+    const message = typeof error?.message === "string" ? error.message.trim() : "";
+    const label = code || type;
+    if (label || message) detail = [label ? `[${label}]` : "", message].filter(Boolean).join(" ");
+  } catch {
+    // Gateways and proxies also return plain text.
+  }
+  const description = `${type} ${detail}`;
+  const rateWindow = code === "1302" ||
+    /每\s*(?:\d+\s*)?(?:秒|分钟)|per[-_ ](?:second|minute)\b|\bresets? in \d+\s*(?:seconds?|minutes?)\b/i.test(description);
+  const hardQuota = [code, type].some((value) => /^(?:1113|1308|1309)$/.test(value)) ||
+    /(?:^|\[)(?:1113|1308|1309)(?=\s|[:：\]]|$)/.test(detail) ||
+    /\binsufficient[_ ](?:quota|balance)\b|套餐已到期|余额不足/i.test(description) ||
+    (!rateWindow && description.includes("使用上限"));
+  const quotaHint = hardQuota || (!rateWindow && /\b(?:balance|quota)\b|余额|配额|额度/i.test(description));
+  return { detail, hardQuota, quotaHint };
+}
+
+function compactProbeDetail(text: string, apiKey?: string | null): string {
+  if (apiKey) text = text.replaceAll(apiKey, "[已隐藏]");
+  return text.replace(/\s+/g, " ").trim().slice(0, 140);
+}
+
+function diagnoseHttpError(status: number, errText: string, apiKey?: string): string {
   if (status === 401) {
     return "API Key 无效或已过期（HTTP 401），请核对密钥后重试。";
   }
   if (status === 403) {
     return "接口拒绝访问（HTTP 403），请检查账号权限或地区限制。";
   }
-  if (status === 404) {
-    return `模型名称或接口地址不存在（HTTP 404），请确认 Model ID 与 Base URL 是否匹配${compact ? `：${compact}` : ""}。`;
-  }
   if (status === 429) {
-    return "触发服务商限流或余额不足（HTTP 429），请检查配额或稍后重试。";
+    const { detail, quotaHint } = readProbeThrottle(errText);
+    if (!detail) return "触发服务商限流或余额/配额不足（HTTP 429），请检查配额或稍后重试。";
+    const label = quotaHint ? "服务商余额或配额不足" : "触发服务商限流";
+    return `${label}（HTTP 429）：${compactProbeDetail(detail, apiKey)}`;
   }
   if (status >= 500) {
     return `模型服务商网关暂时异常（HTTP ${status}），请稍后重试。`;
   }
+  const compact = compactProbeDetail(errText, apiKey);
+  if (status === 404) {
+    return `模型名称或接口地址不存在（HTTP 404），请确认 Model ID 与 Base URL 是否匹配${compact ? `：${compact}` : ""}。`;
+  }
   return `接口返回 HTTP ${status}${compact ? `：${compact}` : ""}`;
+}
+
+const PROBE_USER_AGENT = "Mediary/2.0 ai-sdk/provider-utils";
+const PROBE_RETRY_DELAYS_MS = [1_200, 2_800] as const;
+const PROBE_MAX_RETRY_DELAY_MS = 5_000;
+
+function retryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined;
+  if (/^\d+$/.test(header)) return Number(header) * 1_000;
+  if (!/^[a-z]{3}/i.test(header)) return undefined;
+  const date = Date.parse(header);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
 }
 
 const PROBE_TOOL_NAME = "ping_mediary_probe";
@@ -1019,63 +1065,85 @@ function probeSchemaMismatch(startedAt: number): LiveToolProbeResult {
   };
 }
 
+interface ProbeBudget {
+  signal: AbortSignal;
+  startedAt: number;
+  deadlineAt: number;
+}
+
 async function postProbe<T extends { error?: { message?: string; type?: string; code?: number | string } }>(
   fetchImpl: typeof fetch,
   endpoint: string,
   headers: Record<string, string>,
-  signal: AbortSignal,
+  { signal, startedAt, deadlineAt }: ProbeBudget,
   payload: object,
-  startedAt: number,
   retry?: (errorText: string) => object | undefined,
 ): Promise<{ body: T } | { failure: LiveToolProbeResult }> {
-  const send = (body: object) => {
+  const apiKey = headers["api-key"] ?? headers["x-api-key"];
+  let requestBody = payload;
+  let rateLimitRetries = 0;
+  let retryBadRequest = retry;
+  while (true) {
     signal.throwIfAborted();
-    return fetchImpl(endpoint, { method: "POST", headers, redirect: "error", signal, body: JSON.stringify(body) });
-  };
-  let res = await send(payload);
-  let errText = !res.ok ? await res.text().catch(() => "") : "";
-  if (res.status === 400) {
-    const retryPayload = retry?.(errText);
-    if (retryPayload) {
-      res = await send(retryPayload);
-      errText = !res.ok ? await res.text().catch(() => "") : "";
+    const res = await fetchImpl(endpoint, {
+      method: "POST", headers, redirect: "error", signal, body: JSON.stringify(requestBody),
+    });
+    let status = res.status;
+    let reason = `http_${status}`;
+    let errText: string;
+    if (res.ok) {
+      const body = (await res.json()) as T;
+      signal.throwIfAborted();
+      if (!body.error) return { body };
+      const { code, message, type } = body.error;
+      // OpenAI-compatible gateways can send a status in an HTTP 200 envelope.
+      status = /^[45]\d{2}$/.test(String(code)) ? Number(code) : 0;
+      reason = "gateway_error";
+      const fallbackDetail = typeof type === "string" ? type : "未知错误";
+      const detail = typeof message === "string" ? message : fallbackDetail;
+      errText = status === 429 ? JSON.stringify({ error: body.error }) : detail;
+    } else {
+      errText = await res.text().catch(() => "");
+      signal.throwIfAborted();
+      if (res.status === 400 && retryBadRequest) {
+        const retryPayload = retryBadRequest(errText);
+        retryBadRequest = undefined;
+        if (retryPayload) {
+          requestBody = retryPayload;
+          continue;
+        }
+      }
     }
+    const backoff = PROBE_RETRY_DELAYS_MS[rateLimitRetries];
+    if (status === 429 && backoff !== undefined && !readProbeThrottle(errText).hardQuota) {
+      const delayMs = retryAfterMs(res.headers.get("retry-after")) ?? backoff;
+      // Preserve the known 429 if the delay cannot fit the interactive probe.
+      if (delayMs <= PROBE_MAX_RETRY_DELAY_MS && Date.now() + delayMs < deadlineAt) {
+        rateLimitRetries += 1;
+        try {
+          await delay(delayMs, undefined, { signal });
+        } catch (error) {
+          if (!signal.aborted) throw error;
+        }
+        if (!signal.aborted) continue;
+      }
+    }
+    const summary = status ? diagnoseHttpError(status, errText, apiKey) : `接口返回错误：${compactProbeDetail(errText, apiKey)}`;
+    return { failure: { ok: false, latencyMs: Date.now() - startedAt, summary, reason } };
   }
-  signal.throwIfAborted();
-  if (!res.ok) {
-    return { failure: {
-      ok: false,
-      latencyMs: Date.now() - startedAt,
-      summary: diagnoseHttpError(res.status, errText),
-      reason: `http_${res.status}`,
-    } };
-  }
-  const body = (await res.json()) as T;
-  signal.throwIfAborted();
-  if (body.error) {
-    const code = typeof body.error.code === "number" ? body.error.code : 0;
-    return { failure: {
-      ok: false,
-      latencyMs: Date.now() - startedAt,
-      summary: code >= 400 ? diagnoseHttpError(code, body.error.message ?? "") : `接口返回错误：${body.error.message ?? body.error.type ?? "未知错误"}`,
-      reason: "gateway_error",
-    } };
-  }
-  return { body };
 }
 
-async function probeAnthropicMessages(params: {
+async function probeAnthropicMessages(params: ProbeBudget & {
   base: string;
   modelId: string;
   apiKey?: string | null | undefined;
   nonce: string;
-  signal: AbortSignal;
-  startedAt: number;
   fetchImpl: typeof fetch;
 }): Promise<LiveToolProbeResult> {
   const endpoint = params.base.endsWith("/messages") ? params.base : `${params.base}/messages`;
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
+    "User-Agent": PROBE_USER_AGENT,
     "anthropic-version": "2023-06-01",
   };
   if (params.apiKey?.trim()) {
@@ -1099,7 +1167,7 @@ async function probeAnthropicMessages(params: {
     content: `Call the tool ${PROBE_TOOL_NAME} once with nonce="${params.nonce}" and ok=true. Do not reply with plain text yet.`,
   };
   const post = (messages: object[]) => postProbe<AnthropicReply>(
-    params.fetchImpl, endpoint, headers, params.signal, { ...request, messages }, params.startedAt,
+    params.fetchImpl, endpoint, headers, params, { ...request, messages },
   );
   const phase1 = await post([userMessage]);
   if ("failure" in phase1) return phase1.failure;
@@ -1157,8 +1225,12 @@ export async function probeModelToolCapability(input: {
   if (!base) {
     return { ok: false, latencyMs: 0, summary: "缺少接口地址（Base URL）", reason: "missing_base_url" };
   }
-  const timeoutMs = input.timeoutMs ?? 30_000;
-  const signal = AbortSignal.timeout(Math.max(1, timeoutMs));
+  const timeoutMs = Math.max(1, input.timeoutMs ?? 30_000);
+  const budget: ProbeBudget = {
+    signal: AbortSignal.timeout(Math.max(1, startedAt + timeoutMs - Date.now())),
+    startedAt,
+    deadlineAt: startedAt + timeoutMs,
+  };
   const nonce = `m2_${(startedAt % 100_000).toString(36)}`;
 
   let fetchImpl: typeof fetch;
@@ -1212,19 +1284,11 @@ export async function probeModelToolCapability(input: {
 
   try {
     if (protocol === "anthropic") {
-      return await probeAnthropicMessages({
-        base,
-        modelId: input.modelId,
-        apiKey: input.apiKey,
-        nonce,
-        signal,
-        startedAt,
-        fetchImpl,
-      });
+      return await probeAnthropicMessages({ ...budget, base, modelId: input.modelId, apiKey: input.apiKey, nonce, fetchImpl });
     }
 
     const endpoint = base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const headers: Record<string, string> = { "Content-Type": "application/json", "User-Agent": PROBE_USER_AGENT };
     const cleanKey = input.apiKey?.trim();
     if (cleanKey) {
       headers.Authorization = `Bearer ${cleanKey}`;
@@ -1260,7 +1324,7 @@ export async function probeModelToolCapability(input: {
         // Avoid forced-tool 400s on Claude 5.x and reasoning models.
         tool_choice: "auto",
       });
-      return postProbe<OpenAiReply>(fetchImpl, endpoint, headers, signal, buildBody(), startedAt, (errText) => {
+      return postProbe<OpenAiReply>(fetchImpl, endpoint, headers, budget, buildBody(), (errText) => {
         if (useMaxCompletionTokens || !/max_tokens|max_completion_tokens/i.test(errText)) return;
         useMaxCompletionTokens = true;
         return buildBody();
@@ -1320,7 +1384,7 @@ export async function probeModelToolCapability(input: {
       latencyMs,
       summary: isTimeout
         ? `能力探针超时（>${Math.round(timeoutMs / 1000)} 秒），模型响应过慢或网络/代理不通`
-        : `连接失败（请检查网络、代理或接口地址）：${error instanceof Error ? error.message : String(error)}`,
+        : `连接失败（请检查网络、代理或接口地址）：${compactProbeDetail(error instanceof Error ? error.message : String(error), input.apiKey?.trim())}`,
       reason: isTimeout ? "timeout" : "network",
     };
   }

@@ -10,6 +10,7 @@ import {
 } from "../app/actions";
 import type { StoredConnectorItem } from "../lib/connector-registry";
 import { runAction } from "../lib/run-action";
+import { settingsNoAutofill } from "../lib/settings-inputs";
 import { useRouter } from "../lib/use-router";
 import { Button } from "./ui/button";
 import { Switch } from "./ui/switch";
@@ -113,11 +114,11 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
         <div className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
           <label className="min-w-0">
             <span className="m2-field-label">连接器地址 URL</span>
-            <input className="m2-input w-full" type="url" name="baseUrl" aria-label="资源连接器地址" placeholder="https://example.com 或 http://127.0.0.1:8787" autoComplete="off" required disabled={pending} />
+            <input className="m2-input w-full" type="url" name="baseUrl" aria-label="资源连接器地址" placeholder="https://example.com 或 http://127.0.0.1:8787" {...settingsNoAutofill} required disabled={pending} />
           </label>
           <label className="min-w-0">
             <span className="m2-field-label">访问密钥（Bearer Token，可选）</span>
-            <input className="m2-input w-full" type="password" aria-label="资源连接器访问密钥" placeholder="无鉴权留空；更新同地址时留空保留原密钥" value={bearerToken} onChange={(event) => setBearerToken(event.currentTarget.value)} autoComplete="off" disabled={pending} />
+            <input className="m2-input w-full m2-secret-masked" type="text" aria-label="资源连接器访问密钥" placeholder="无鉴权留空；更新同地址时留空保留原密钥" value={bearerToken} onChange={(event) => setBearerToken(event.currentTarget.value)} {...settingsNoAutofill} disabled={pending} />
           </label>
           <Button variant="primary" size="sm" type="submit" className="justify-self-start" disabled={pending}>{pending ? "处理中…" : "接入连接器"}</Button>
         </div>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
+import { useCallback, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref, type SyntheticEvent } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
   Container,
@@ -37,6 +37,7 @@ import {
 } from "lucide-react";
 import type ASS from "assjs";
 import type { MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
+import { copyPlaybackAddress, EXTERNAL_PLAYERS, externalPlayerHref, type ExternalPlayer } from "../lib/player-handoff";
 import { formatSourceLabel, handleSourceMenuNavigation } from "./media-sheet/playback-target";
 import { Button } from "./ui/button";
 
@@ -48,6 +49,19 @@ const SUB_OFFSET_MAX_ENTRIES = 100;
 const AUTO_ADVANCE_SECONDS = 5;
 const MAX_AUTO_NETWORK_RETRIES = 2;
 const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
+
+// React portals still bubble to Video.js, whose pointerup focuses the player
+// and dismisses the popover before click. Leave pointerdown alone: Radix needs
+// it to reach its document listener to reset outside-click tracking.
+const stopPlayerEvent = (event: SyntheticEvent) => event.stopPropagation();
+const popoverEvents = {
+  onPointerUp: stopPlayerEvent,
+  onMouseDown: stopPlayerEvent,
+  onMouseUp: stopPlayerEvent,
+  onClick: stopPlayerEvent,
+  onWheel: stopPlayerEvent,
+  onTouchMove: stopPlayerEvent,
+};
 
 type SubtitleSize = "sm" | "md" | "lg";
 
@@ -106,7 +120,7 @@ export interface CinemaWebPlayerProps {
   desktopMpvReady: boolean;
   nextEpisode?: CinemaWebPlayerNextEpisode | null | undefined;
   onClose: () => void;
-  onHandoff: (mode: "mpv" | "iina" | "infuse" | "potplayer" | "copy", liveSeconds: number) => void;
+  onDesktopHandoff: (liveSeconds: number) => void;
   onProgressSynced?: (info: CinemaWebPlayerSyncInfo) => void;
   onToast?: (msg: string) => void;
 }
@@ -201,7 +215,7 @@ export function CinemaWebPlayer({
   desktopMpvReady,
   nextEpisode,
   onClose,
-  onHandoff,
+  onDesktopHandoff,
   onProgressSynced,
   onToast,
 }: CinemaWebPlayerProps) {
@@ -211,6 +225,7 @@ export function CinemaWebPlayer({
   const fullscreenShellRef = useRef<HTMLDivElement | null>(null);
   const [portalContainer, setPortalContainer] = useState<HTMLDivElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [handoffOpen, setHandoffOpen] = useState(false);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -785,15 +800,17 @@ export function CinemaWebPlayer({
 
   // Safe external handoff: pause web video + flush progress BEFORE opening desktop/external player
   const handleHandoff = useCallback(
-    (mode: "mpv" | "iina" | "infuse" | "potplayer" | "copy") => {
+    (mode: "mpv" | "copy" | ExternalPlayer) => {
       const liveSeconds = getLiveSeconds();
       if (mode !== "copy" && videoRef.current && !videoRef.current.paused) {
         videoRef.current.pause();
       }
       sendProgress("pause", { force: true });
-      onHandoff(mode, liveSeconds);
+      if (mode === "mpv") onDesktopHandoff(liveSeconds);
+      else void copyPlaybackAddress(url, onToast, mode === "copy" ? undefined : mode);
+      setHandoffOpen(false);
     },
-    [getLiveSeconds, onHandoff, sendProgress],
+    [getLiveSeconds, onDesktopHandoff, onToast, sendProgress, url],
   );
 
   const toggleFullscreen = useCallback(() => {
@@ -1112,7 +1129,7 @@ export function CinemaWebPlayer({
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               {/* External player handoff Popover (Desktop mpv / IINA / Infuse / PotPlayer / Copy) */}
-              <Popover.Root>
+              <Popover.Root open={handoffOpen} onOpenChange={setHandoffOpen}>
                 <Popover.Trigger asChild>
                   <Button
                     variant="secondary"
@@ -1139,8 +1156,7 @@ export function CinemaWebPlayer({
                     align="end"
                     sideOffset={6}
                     collisionPadding={12}
-                    onWheel={(e) => e.stopPropagation()}
-                    onTouchMove={(e) => e.stopPropagation()}
+                    {...popoverEvents}
                     className="pointer-events-auto z-[600] w-44 rounded-[12px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-1.5 text-xs text-[var(--m2-ink)] shadow-2xl"
                   >
                     {desktopMpvReady ? (
@@ -1153,30 +1169,17 @@ export function CinemaWebPlayer({
                         巡影桌面硬解（续播）
                       </button>
                     ) : null}
-                    <button
-                      type="button"
-                      onClick={() => handleHandoff("iina")}
-                      className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] px-2.5 py-2 text-left hover:bg-[var(--m2-paper-1)]"
-                    >
-                      <ExternalLink size={13} />
-                      用 IINA 打开
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleHandoff("infuse")}
-                      className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] px-2.5 py-2 text-left hover:bg-[var(--m2-paper-1)]"
-                    >
-                      <ExternalLink size={13} />
-                      用 Infuse 打开
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleHandoff("potplayer")}
-                      className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] px-2.5 py-2 text-left hover:bg-[var(--m2-paper-1)]"
-                    >
-                      <ExternalLink size={13} />
-                      用 PotPlayer 打开 (Win)
-                    </button>
+                    {EXTERNAL_PLAYERS.map((player) => (
+                      <a
+                        key={player}
+                        href={externalPlayerHref(player, url)}
+                        onClick={() => handleHandoff(player)}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] px-2.5 py-2 text-left no-underline hover:bg-[var(--m2-paper-1)]"
+                      >
+                        <ExternalLink size={13} aria-hidden="true" />
+                        {`用 ${player} 打开${player === "PotPlayer" ? " (Win)" : ""}`}
+                      </a>
+                    ))}
                     <div className="my-1 h-px bg-[var(--m2-rule-subtle)]" />
                     <button
                       type="button"
@@ -1345,7 +1348,8 @@ export function CinemaWebPlayer({
                         align="end"
                         sideOffset={10}
                         collisionPadding={12}
-                        onKeyDown={(e) => e.stopPropagation()}
+                        {...popoverEvents}
+                        onKeyDown={stopPlayerEvent}
                         className="pointer-events-auto z-[600] max-h-[var(--radix-popover-content-available-height)] w-[min(280px,calc(100vw-24px))] overflow-y-auto rounded-[14px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-1.5 text-xs text-[var(--m2-ink)] shadow-2xl"
                       >
                         <div role="menu" aria-label="选择播放片源" onKeyDown={handleSourceMenuNavigation}>
@@ -1397,8 +1401,7 @@ export function CinemaWebPlayer({
                       align="end"
                       sideOffset={10}
                       collisionPadding={12}
-                      onWheel={(e) => e.stopPropagation()}
-                      onTouchMove={(e) => e.stopPropagation()}
+                      {...popoverEvents}
                       className="pointer-events-auto z-[600] w-[min(304px,calc(100vw-24px))] rounded-[14px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-3 text-xs text-[var(--m2-ink)] shadow-2xl"
                     >
                       <div className="mb-2 flex items-center justify-between">
@@ -1604,15 +1607,13 @@ export function CinemaWebPlayer({
                 巡影桌面硬解
               </Button>
             ) : null}
-            <Button variant="secondary" size="sm" onClick={() => handleHandoff("iina")}>
-              IINA
-            </Button>
-            <Button variant="secondary" size="sm" onClick={() => handleHandoff("infuse")}>
-              Infuse
-            </Button>
-            <Button variant="secondary" size="sm" onClick={() => handleHandoff("potplayer")}>
-              PotPlayer
-            </Button>
+            {EXTERNAL_PLAYERS.map((player) => (
+              <Button key={player} asChild variant="secondary" size="sm" className="no-underline">
+                <a href={externalPlayerHref(player, url)} onClick={() => handleHandoff(player)}>
+                  {player}
+                </a>
+              </Button>
+            ))}
             {errorBanner.kind === "silent" || errorBanner.kind === "black" ? (
               <button
                 type="button"

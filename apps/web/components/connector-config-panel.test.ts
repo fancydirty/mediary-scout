@@ -17,8 +17,18 @@ describe("ConnectorConfigPanel", () => {
   it("shows an empty state and accessible address and write-only token inputs", () => {
     const html = renderToStaticMarkup(createElement(ConnectorConfigPanel, { connectors: [] }));
     expect(html).toContain("尚未接入资源连接器");
-    expect(html).toContain('aria-label="资源连接器地址"');
-    expect(html).toMatch(/<input[^>]+type="password"[^>]+aria-label="资源连接器访问密钥"/);
+    expect(html).not.toContain('type="password"');
+    const inputs = html.match(/<input\b[^>]*>/g) ?? [];
+    const url = inputs.find((input) => input.includes('aria-label="资源连接器地址"'));
+    const key = inputs.find((input) => input.includes('aria-label="资源连接器访问密钥"'));
+    expect(url).toContain('type="url"');
+    expect(key).toContain('type="text"');
+    expect(key).toContain("m2-secret-masked");
+    for (const input of [url, key]) {
+      for (const attr of ['autoComplete="off"', 'data-1p-ignore="true"', 'data-lpignore="true"', 'data-form-type="other"']) {
+        expect(input).toContain(attr);
+      }
+    }
     expect(html).toContain("接入连接器");
     expect(html).not.toContain('role="switch"');
   });

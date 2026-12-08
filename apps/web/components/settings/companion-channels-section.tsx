@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { settingsNoAutofill } from "../../lib/settings-inputs";
 import { Button } from "../ui/button";
 import { parseTelegramBotTokenInput } from "../../lib/telegram-token";
 
@@ -706,7 +707,7 @@ export function CompanionChannelsSection() {
                   <div className="flex items-center gap-2">
                     <input
                       id="tg-bot-token"
-                      type={tgTokenVisible ? "text" : "password"}
+                      type="text"
                       value={tgToken}
                       onChange={(e) => {
                         const parsed = parseTelegramBotTokenInput(e.target.value);
@@ -726,8 +727,8 @@ export function CompanionChannelsSection() {
                       placeholder={
                         tg?.tokenMask ? `已保存 ${tg.tokenMask}（留空则沿用已存密钥）` : "粘贴 123456:ABC-DEF..."
                       }
-                      autoComplete="off"
-                      className="min-w-0 flex-1 rounded-xl border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-3 py-2 text-xs text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-accent)] focus:outline-none"
+                      {...settingsNoAutofill}
+                      className={`min-w-0 flex-1 rounded-xl border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] px-3 py-2 text-xs text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)] focus:border-[var(--m2-accent)] focus:outline-none${tgTokenVisible ? "" : " m2-secret-masked"}`}
                     />
                     <button
                       type="button"

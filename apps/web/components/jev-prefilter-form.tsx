@@ -5,6 +5,7 @@ import { useRouter } from "../lib/use-router";
 import { Check, LoaderCircle, Trash2 } from "lucide-react";
 import { saveJevConfigAction, clearJevConfigAction, setJevPrefilterEnabledAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { settingsNoAutofill } from "../lib/settings-inputs";
 import { Button } from "./ui/button";
 import { Switch } from "./ui/switch";
 
@@ -115,18 +116,19 @@ export function JevPrefilterForm({
           onChange={(event) => setBaseUrl(event.target.value)}
           placeholder={inheritedBaseUrl}
           aria-label="Jev Base URL"
+          {...settingsNoAutofill}
         />
       </div>
       <div className="flex flex-col gap-1.5">
         <label className="m2-field-label !mb-0">Jev API Key</label>
         <input
-          type="password"
-          className="m2-input"
+          type="text"
+          className="m2-input m2-secret-masked"
           value={apiKey}
           onChange={(event) => setApiKey(event.target.value)}
           placeholder={hasKey ? "已设置(留空不改)" : "粘贴 Jev API Key"}
           aria-label="Jev API Key"
-          autoComplete="off"
+          {...settingsNoAutofill}
         />
       </div>
       <div className="flex flex-wrap items-center gap-2.5 pt-1">

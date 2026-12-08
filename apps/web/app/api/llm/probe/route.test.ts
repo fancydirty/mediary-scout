@@ -173,7 +173,7 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
       if (String(input) !== `${FREE_LLM_PRESET.baseURL}/chat/completions`) return new Response(null, { status: 404 });
       const hdrs = new Headers(init?.headers);
       seen.push({ apiKey: hdrs.get("api-key"), auth: hdrs.get("authorization"), modelId: JSON.parse(String(init?.body)).model });
-      return new Response(null, { status: 429 });
+      return new Response(null, { status: 429, headers: { "Retry-After": "0" } });
     });
 
     const res = await probePost(makeJsonReq("http://localhost:3000/api/llm/probe", {
@@ -181,7 +181,7 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
       modelId: requestedModelId,
       apiKey: "",
     }));
-    expect(seen).toEqual([{ apiKey: null, auth: null, modelId: upstreamModelId }]);
+    expect(seen).toEqual(Array.from({ length: 3 }, () => ({ apiKey: null, auth: null, modelId: upstreamModelId })));
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({
       verdict: { source: upstreamModelId === FREE_LLM_PRESET.modelId ? "preset" : "catalog" },
@@ -204,7 +204,7 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
       if (String(input) !== `${baseURL}/chat/completions`) return new Response(null, { status: 404 });
       const headers = new Headers(init?.headers);
       seen.push([headers.get("authorization"), headers.get("api-key")]);
-      return new Response(null, { status: 429 });
+      return new Response(null, { status: 429, headers: { "Retry-After": "0" } });
     });
 
     for (const draft of [
@@ -222,7 +222,7 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
       ["Bearer sk-kilo-new", "sk-kilo-new"],
       [null, null],
       [null, null],
-    ]);
+    ].flatMap((headers) => [headers, headers, headers]));
   });
 
   it("does not probe blank or unauthenticated paid Kilo drafts that save would reject", async () => {

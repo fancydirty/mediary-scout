@@ -575,6 +575,7 @@ describe("probeModelToolCapability", () => {
     expect(capturedUrl).toBe("https://api.deepseek.com/v1/chat/completions");
     expect(capturedHeaders.Authorization).toBe("Bearer sk-test-12345678");
     expect(capturedHeaders["api-key"]).toBe("sk-test-12345678");
+    expect(capturedHeaders["User-Agent"]).toBe("Mediary/2.0 ai-sdk/provider-utils");
     expect(capturedBody.tool_choice).toBe("auto");
     expect(capturedBody.max_tokens).toBe(8192);
   });
@@ -636,6 +637,84 @@ describe("probeModelToolCapability", () => {
     }
   });
 
+  it.each([
+    { status: 429, code: "1302" },
+    { status: 200, code: "429" },
+  ])("recovers from two transient $status/$code responses and completes both phases", async ({ status, code }) => {
+    const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (fetchImpl.mock.calls.length <= 2) {
+        return Response.json({ error: { code, message: "您的账户已达到速率限制，请您控制请求频率" } }, {
+          status, headers: { "Retry-After": "0" },
+        });
+      }
+      if (body.messages.length === 4) {
+        return Response.json({ choices: [{ message: { content: "Probe succeeded." }, finish_reason: "stop" }] });
+      }
+      const nonce = /nonce="([^"]+)"/.exec(body.messages[1].content)?.[1];
+      return Response.json({ choices: [{ message: { tool_calls: [{
+        id: "ping", function: { name: "ping_mediary_probe", arguments: JSON.stringify({ nonce, ok: true }) },
+      }] } }] });
+    });
+
+    const result = await probeModelToolCapability({
+      baseURL: "https://open.bigmodel.cn/api/paas/v4", modelId: "glm-test", timeoutMs: 1_000, fetchImpl,
+    });
+    expect(result.ok).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+    expect(fetchImpl.mock.calls[1]![1]?.body).toBe(fetchImpl.mock.calls[0]![1]?.body);
+    expect(fetchImpl.mock.calls[2]![1]?.body).toBe(fetchImpl.mock.calls[0]![1]?.body);
+    expect(new Set(fetchImpl.mock.calls.map((call) => call[1]?.signal)).size).toBe(1);
+  });
+
+  it.each([
+    [JSON.stringify({ error: { code: 1302, message: "您的账户已达到速率限制，请您控制请求频率" } }), "触发服务商限流（HTTP 429）：[1302] 您的账户已达到速率限制，请您控制请求频率", 3],
+    [JSON.stringify({ error: { code: "1113", message: "账户余额不足" } }), "服务商余额或配额不足（HTTP 429）：[1113] 账户余额不足", 1],
+    [JSON.stringify({ error: { code: 1308 } }), "服务商余额或配额不足（HTTP 429）：[1308]", 1],
+    [JSON.stringify({ error: { code: "1309", message: "套餐已到期" } }), "服务商余额或配额不足（HTTP 429）：[1309] 套餐已到期", 1],
+    [JSON.stringify({ error: { type: "insufficient_quota", message: "Current plan exhausted" } }), "服务商余额或配额不足（HTTP 429）：[insufficient_quota] Current plan exhausted", 1],
+    ["请升级套餐：已达到使用上限", "服务商余额或配额不足（HTTP 429）：请升级套餐：已达到使用上限", 1],
+    ["已达到每分钟使用上限", "触发服务商限流（HTTP 429）：已达到每分钟使用上限", 3],
+    ["Quota exceeded; resets in 30 seconds", "触发服务商限流（HTTP 429）：Quota exceeded; resets in 30 seconds", 3],
+    ["  Too many   requests for sk-test-probe  ", "触发服务商限流（HTTP 429）：Too many requests for [已隐藏]", 3],
+    ["", "触发服务商限流或余额/配额不足（HTTP 429），请检查配额或稍后重试。", 3],
+  ] as const)("reports a 429 body %s without retrying known quota failures", async (body, summary, calls) => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body, { status: 429, headers: { "Retry-After": "0" } }));
+    const result = await probeModelToolCapability({
+      baseURL: "https://probe.example.com/v1", modelId: "test-probe", apiKey: "sk-test-probe", fetchImpl,
+    });
+    expect(result).toMatchObject({ ok: false, reason: "http_429", summary });
+    expect(fetchImpl).toHaveBeenCalledTimes(calls);
+  });
+
+  it.each(["30", new Date(Date.now() + 60 * 60_000).toUTCString()])("doesn't retry before a long Retry-After (%s)", async (retryAfter) => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response("Too many requests", {
+      status: 429, headers: { "Retry-After": retryAfter },
+    }));
+    const result = await probeModelToolCapability({
+      baseURL: "https://probe.example.com/v1", modelId: "test-probe", timeoutMs: 1_000, fetchImpl,
+    });
+    expect(result).toMatchObject({ ok: false, reason: "http_429" });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("redacts a key echoed by a gateway error without an HTTP code", async () => {
+    const result = await probeModelToolCapability({
+      baseURL: "https://probe.example.com/v1", modelId: "test-probe", apiKey: "sk-example-test",
+      fetchImpl: async () => Response.json({ error: { code: "rejected", message: "Rejected key sk-example-test" } }),
+    });
+    expect(result).toMatchObject({ reason: "gateway_error", summary: "接口返回错误：Rejected key [已隐藏]" });
+  });
+
+  it("preserves the upstream 429 when a short Retry-After won't fit the shared deadline", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response("Too many requests", { status: 429, headers: { "Retry-After": "2" } }));
+    const result = await probeModelToolCapability({
+      baseURL: "https://probe.example.com/v1", modelId: "test-probe", timeoutMs: 1_000, fetchImpl,
+    });
+    expect(result).toMatchObject({ ok: false, reason: "http_429", summary: "触发服务商限流（HTTP 429）：Too many requests" });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
   it("detects HTTP 200 { error } fake-success gateway envelopes", async () => {
     const mockFetch: typeof fetch = async () =>
       new Response(JSON.stringify({ error: { code: 503, message: "Upstream provider overloaded" } }), {
@@ -695,6 +774,7 @@ describe("probeModelToolCapability", () => {
     expect(capturedUrl).toBe("https://api.anthropic.com/v1/messages");
     expect(capturedHeaders["x-api-key"]).toBe("sk-ant-test-9999");
     expect(capturedHeaders["anthropic-version"]).toBe("2023-06-01");
+    expect(capturedHeaders["User-Agent"]).toBe("Mediary/2.0 ai-sdk/provider-utils");
     expect(capturedHeaders.Authorization).toBeUndefined();
     expect(capturedBody.tool_choice).toEqual({ type: "auto" });
   });
@@ -727,7 +807,7 @@ describe("probeModelToolCapability", () => {
             return Response.json(anthropic ? assistantEcho : { choices: [{ message: assistantEcho }] });
           }
           if (status !== 200 || behavior === "gateway envelope") {
-            return Response.json({ error: { message: "upstream busy" } }, { status });
+            return Response.json({ error: { message: "upstream busy" } }, { status, headers: { "Retry-After": "0" } });
           }
           const text = behavior === "whitespace" ? "   " : behavior === "tools without text" ? "" : "The probe succeeded.";
           const callsAgain = behavior === "tools without text" || behavior === "text mixed with tools";
@@ -742,7 +822,11 @@ describe("probeModelToolCapability", () => {
       });
       expect(result.ok).toBe(reason === undefined);
       expect(result.reason).toBe(reason);
-      expect(calls).toHaveLength(2);
+      expect(calls).toHaveLength(status === 429 ? 4 : 2);
+      if (status === 429) {
+        expect(result.summary).toBe("触发服务商限流（HTTP 429）：upstream busy");
+        expect(calls.slice(2)).toEqual([calls[1], calls[1]]);
+      }
       expect(calls[0]!.signal).toBe(calls[1]!.signal);
       expect(calls[1]!.body).toMatchObject({
         tool_choice: anthropic ? { type: "auto" } : "auto",

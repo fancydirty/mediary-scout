@@ -850,6 +850,25 @@ body {
     color: var(--m2-ink-3);
   }
 
+  .m2-secret-masked {
+    -webkit-text-security: disc;
+  }
+
+  .m2-secret-masked::placeholder {
+    -webkit-text-security: none;
+  }
+
+  @supports not (-webkit-text-security: disc) {
+    /* Old webviews may not draw dots; still don't show the secret. */
+    .m2-secret-masked {
+      color: transparent !important;
+      caret-color: var(--m2-ink);
+    }
+    .m2-secret-masked::selection {
+      color: transparent;
+    }
+  }
+
   .m2-input:hover:not(:disabled),
   .m2-select:hover:not(:disabled),
   .m2-textarea:hover:not(:disabled) {
