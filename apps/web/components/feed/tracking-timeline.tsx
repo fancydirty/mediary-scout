@@ -20,9 +20,8 @@ import type {
 } from "../../lib/feed/feed-server-data";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { useCinemaOverlay } from "../cinema-overlay-context";
+import { EpisodeRangePills } from "../episode-range-pills";
 import { Button } from "../ui/button";
-
-const MAX_INLINE_EPISODE_RANGES = 6;
 
 export function TrackingTimeline({
   days,
@@ -306,56 +305,6 @@ function PosterThumb({
   return inner;
 }
 
-function EpisodeRangePills({
-  label,
-  ranges,
-  tone,
-}: {
-  label: "本次新增" | "仍缺集";
-  ranges: readonly string[];
-  tone: "added" | "missing";
-}) {
-  const [expanded, setExpanded] = useState(false);
-  if (ranges.length === 0) return null;
-
-  const hasOverflow = ranges.length > MAX_INLINE_EPISODE_RANGES;
-  const visible = hasOverflow && !expanded ? ranges.slice(0, MAX_INLINE_EPISODE_RANGES) : ranges;
-  const hiddenCount = ranges.length - MAX_INLINE_EPISODE_RANGES;
-
-  const labelToneClass =
-    tone === "added" ? "text-[var(--m2-ok)]" : "text-[var(--m2-warn)]";
-  const pillToneClass =
-    tone === "added"
-      ? "bg-[var(--m2-ok-soft)] text-[var(--m2-ok)]"
-      : "bg-[var(--m2-warn-soft)] text-[var(--m2-warn)]";
-
-  return (
-    <span className="inline-flex flex-wrap items-center gap-1.5">
-      <span className={`text-[11px] font-medium leading-none ${labelToneClass}`}>
-        {label}
-      </span>
-      {visible.map((range) => (
-        <span
-          key={range}
-          className={`m2-tabular inline-flex h-5 items-center rounded-md px-1.5 text-[11px] font-semibold leading-none ${pillToneClass}`}
-        >
-          {range}
-        </span>
-      ))}
-      {hasOverflow ? (
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((prev) => !prev)}
-          className="m2-tabular inline-flex h-5 cursor-pointer items-center rounded-md bg-[var(--m2-paper-3)] px-1.5 text-[11px] font-medium leading-none text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-active)] hover:text-[var(--m2-ink)]"
-        >
-          {expanded ? "收起" : `+${hiddenCount} 段`}
-        </button>
-      ) : null}
-    </span>
-  );
-}
-
 function LandedRow({
   item,
   retrying,
@@ -412,8 +361,8 @@ function LandedRow({
 
           {hasPills ? (
             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
-              <EpisodeRangePills label="本次新增" ranges={addedRanges} tone="added" />
-              <EpisodeRangePills label="仍缺集" ranges={missingRanges} tone="missing" />
+              <EpisodeRangePills ranges={addedRanges} tone="added" />
+              <EpisodeRangePills ranges={missingRanges} tone="missing" />
               {inlineTail ? (
                 <span className="m2-tabular text-xs text-[var(--m2-ink-3)]">
                   {inlineTail}
@@ -514,7 +463,7 @@ function AttentionRow({
 
           {missingRanges.length > 0 ? (
             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
-              <EpisodeRangePills label="仍缺集" ranges={missingRanges} tone="missing" />
+              <EpisodeRangePills ranges={missingRanges} tone="missing" />
             </div>
           ) : null}
 

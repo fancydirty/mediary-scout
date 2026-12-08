@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { CheckCircle2, Film, X } from "lucide-react";
 import type { ActivityActiveRun, ActivityCompletedItem, ActivityView } from "../lib/activity-view";
+import { activityCompletionStatus } from "../lib/activity-completion-status";
 import { activeRunLabel } from "../lib/activity-season-label";
 import { isDemoModeClient } from "../lib/demo-mode";
 import { demoCompletedItems, demoInProgressActivityItems } from "../lib/demo-session";
@@ -326,24 +327,9 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
           {completed.length > 0 || demoDone.length > 0 ? (
             <>
               <div className="px-5 pt-3 pb-1.5 text-[11px] font-semibold text-[var(--m2-ink-3)]">刚刚完成</div>
-              {[...demoDone, ...completed].slice(0, 4).map((item) => {
-                const src = tmdbImageUrl(item.posterPath, "w342");
-                return (
-                  <div
-                    key={item.workflowRunId}
-                    className="grid grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-3 last:border-b-0"
-                  >
-                    <PosterThumb src={src} title={item.title} />
-                    <div className="min-w-0">
-                      <div className="truncate text-[13px] font-semibold text-[var(--m2-ink)]">{item.title}</div>
-                      <div className="mt-0.5 text-xs text-[var(--m2-ink-2)]">
-                        {[item.seasonLabel, item.sizeText, "已入库"].filter(Boolean).join(" · ")}
-                      </div>
-                    </div>
-                    <span className="text-xs font-medium text-[var(--m2-ok)]">就绪</span>
-                  </div>
-                );
-              })}
+              {[...demoDone, ...completed].slice(0, 4).map((item) => (
+                <RecentlyCompletedRow key={item.workflowRunId} item={item} />
+              ))}
             </>
           ) : null}
 
@@ -352,8 +338,7 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
           ) : null}
         </div>
 
-        <div className="flex items-center justify-between border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-2.5 text-xs text-[var(--m2-ink-3)]">
-          <span>有任务时自动出现，空闲自动隐藏</span>
+        <div className="flex items-center justify-end border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-2.5 text-xs">
           <Link
             href={activityHref}
             onClick={() => handleOpenChange(false)}
@@ -364,6 +349,36 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
         </div>
       </PopoverContent>
     </Popover>
+  );
+}
+
+function compactRanges(ranges: readonly string[]): string {
+  const maxInline = 3;
+  const visible = ranges.slice(0, maxInline).join("、");
+  return ranges.length > maxInline ? `${visible} +${ranges.length - maxInline} 段` : visible;
+}
+
+function RecentlyCompletedRow({ item }: { item: ActivityCompletedItem }) {
+  const { ok, label } = activityCompletionStatus[item.status];
+  const subtitle = [
+    item.seasonLabel,
+    item.addedRanges.length > 0 ? `新增 ${compactRanges(item.addedRanges)}` : null,
+    item.missingRanges.length > 0 ? `缺 ${compactRanges(item.missingRanges)}` : null,
+    item.driveLabels.join(" / "),
+    item.sizeText,
+    ok ? label : null,
+  ].filter(Boolean).join(" · ");
+  return (
+    <div className="grid grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-3 last:border-b-0">
+      <PosterThumb src={tmdbImageUrl(item.posterPath, "w342")} title={item.title} />
+      <div className="min-w-0">
+        <div className="truncate text-[13px] font-semibold text-[var(--m2-ink)]">{item.title}</div>
+        {subtitle ? <div className="m2-tabular mt-0.5 text-xs break-words text-[var(--m2-ink-2)]">{subtitle}</div> : null}
+      </div>
+      <span className={`m2-badge whitespace-nowrap text-[11px] ${ok ? "m2-badge-ok" : "m2-badge-warn"}`}>
+        {ok ? "就绪" : label}
+      </span>
+    </div>
   );
 }
 

@@ -120,6 +120,9 @@ export function demoCompletedItems(entries: DemoAcquisitionEntry[]): ActivityCom
     seasonLabel: null,
     status: "complete",
     posterPath: e.posterPath,
+    addedRanges: [],
+    missingRanges: [],
+    driveLabels: [],
     sizeText: null,
     createdAt: "2026-06-12T08:00:00.000Z",
   }));

@@ -11,7 +11,7 @@
  */
 export const DEFAULT_LOCAL_ORIGIN = "http://localhost:3300";
 
-const HOST_RE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:(\d{1,5}))?$/i;
+const HOST_RE = /^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.?|\[[a-f0-9:.]+\])(?::(\d{1,5}))?$/i;
 
 export function resolveRequestOrigin(headers: {
   get(name: string): string | null;
@@ -38,12 +38,18 @@ export function resolveRequestOriginOrNull(headers: {
   if (match) {
     // 端口还得落在合法区间：\d{1,5} 本身放行 :0 和 :99999，那种 origin 会被
     // 原样写进升级提示词，让冷启动的 agent 去连一个不存在的地址。
-    const port = match[3];
+    const port = match[1];
     if (port !== undefined) {
       const n = Number(port);
       if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
     }
-    return `${proto}://${hostRaw}`;
+    // Match serialized browser origins, including compressed IPv6 literals
+    // and implicit default ports (HTTPS :443, HTTP :80).
+    try {
+      return new URL(`${proto}://${hostRaw}`).origin;
+    } catch {
+      return null;
+    }
   }
   return null;
 }

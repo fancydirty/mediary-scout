@@ -3009,63 +3009,143 @@ export async function runTmdbEnrichmentWarmIfDue(): Promise<void> {
   }
 }
 
-/**
- * 每日巡检（per-slot 认领 + 合并补跑）。任何触发源（worker tick / cron / 手动）都
- * 打这里：每次找出「已到点且今天未认领」的时间点，一次性全部认领并只跑一次 sweep
- * ——常开机器各 slot 准点触发；迟启动（桌面）自动补跑一次；错过整天不重放。桌面与
- * 容器同一语义（原 ignoreTimeGate 特例已退役）。`force` 跑完整 sweep 但不认领任何
- * slot（run-now 不得吞掉计划任务）。
- */
+type PatrolStartRefusal = "update_in_progress" | "already_running" | "not_primary";
 type ScheduledType3Result = {
   outcomes: Awaited<ReturnType<typeof runScheduledType3Monitoring>>;
-  skipped?: "already_swept_today" | "before_scheduled_time" | "update_in_progress" | "not_primary";
+  skipped?: "already_swept_today" | "before_scheduled_time" | PatrolStartRefusal;
   scheduledFor?: string;
 };
+type PatrolRefused = { started: false; reason: PatrolStartRefusal };
+type PatrolStart = PatrolRefused | { started: true; completion: Promise<ScheduledType3Result> };
+type ManualPatrolStart = PatrolRefused | { started: true };
+type PatrolSchedule = { date: string; priorClaims: string[]; due: string[] };
 
-export async function runScheduledType3(options?: { force?: boolean }): Promise<ScheduledType3Result> {
-  // Checked before any slot is claimed, so a scheduled patrol skipped here still runs
-  // on the new version once the update is done.
-  if (isUpdateHoldActive(Date.now())) {
-    return { skipped: "update_in_progress", outcomes: [] };
-  }
-  // In flight for the updater's busy check: reservations and staging cleanup must not
-  // be cut by a swap. The manual 立即巡检 and cron routes come through here too.
-  return whileInFlight(() => runScheduledType3Now(options));
+// Like the updater hold, this must be shared by the separately bundled Next.js
+// instrumentation worker and route handlers in the same Node process.
+const PATROL_STATE_KEY = Symbol.for("mediary-scout.patrol-state");
+const patrolProcess = globalThis as typeof globalThis & {
+  [PATROL_STATE_KEY]?: {
+    checkingSchedule: boolean;
+    patrolSweepInFlight: boolean;
+    manualAdmission: Promise<ManualPatrolStart> | null;
+  };
+};
+const patrolState = patrolProcess[PATROL_STATE_KEY] ??= {
+  checkingSchedule: false, patrolSweepInFlight: false, manualAdmission: null,
+};
+
+export async function getPatrolStatus(): Promise<{ running: boolean; lastCompletedAt: string | null }> {
+  // Sample running before the DB read: a sweep that finishes during the read
+  // should cause one additional poll, not an early stop with a stale timestamp.
+  const running = patrolState.patrolSweepInFlight;
+  const lastCompletedAt = await getWorkflowRepository().getSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY);
+  return { running, lastCompletedAt };
 }
 
-async function runScheduledType3Now(options?: { force?: boolean }): Promise<ScheduledType3Result> {
-  const gate = await canCurrentDeviceRunScheduledPatrol();
-  if (!gate.allowed) return { skipped: "not_primary", outcomes: [] };
-  let syncEnabled = gate.leaseDeadlineMs !== undefined;
-  let currentLeaseDeadlineMs = gate.leaseDeadlineMs ?? 0;
+function patrolStartRefusal(): PatrolStartRefusal | null {
+  if (isUpdateHoldActive(Date.now())) return "update_in_progress";
+  return patrolState.patrolSweepInFlight ? "already_running" : null;
+}
+
+async function checkPatrolAdmission() {
+  const blocked = patrolStartRefusal();
+  if (blocked) return { allowed: false as const, reason: blocked };
+  // The lease gate can persist a renewed grant. Don't let the updater swap the
+  // process between the cloud renewal and its local write.
+  return whileInFlight(() => canCurrentDeviceRunScheduledPatrol());
+}
+
+function startPatrolSweep(leaseDeadlineMs: number | undefined, schedule?: PatrolSchedule): PatrolStart {
+  // Recheck after all awaits, then take the slot synchronously. A hold or another
+  // sweep may have started while this request was checking eligibility.
+  const blocked = patrolStartRefusal();
+  if (blocked) return { started: false, reason: blocked };
+  if (leaseDeadlineMs !== undefined && Date.now() >= leaseDeadlineMs) return { started: false, reason: "not_primary" };
+  patrolState.patrolSweepInFlight = true;
+  const completion = whileInFlight(() => runScheduledType3Now(leaseDeadlineMs, schedule)).finally(() => {
+    patrolState.patrolSweepInFlight = false;
+  });
+  return { started: true, completion };
+}
+
+function patrolResult(start: PatrolStart): ScheduledType3Result | Promise<ScheduledType3Result> {
+  return start.started ? start.completion : { skipped: start.reason, outcomes: [] };
+}
+
+async function checkPatrolSchedule(): Promise<PatrolSchedule | ScheduledType3Result> {
   const repository = getWorkflowRepository();
-  let claimedNow: string[] = [];
-  let priorClaims: string[] = [];
-  let claimDate = "";
-  if (!options?.force) {
-    const times = await getDailySweepTimes(repository);
-    const { date, hhmm } = beijingDateTime();
-    priorClaims = await readSweepClaims(repository, date);
-    const due = times.filter((slot) => hhmm >= slot && !priorClaims.includes(slot));
-    if (due.length === 0) {
-      // 还有未到点的 slot → 今天还会再跑，如实报 before_scheduled_time + 下一个
-      // 时间点；只有过了最后一个 slot 且全部认领过才是 already_swept_today。
-      const next = times.find((slot) => slot > hhmm);
-      if (next) {
-        return { skipped: "before_scheduled_time", scheduledFor: next, outcomes: [] };
-      }
-      return { skipped: "already_swept_today", outcomes: [] };
-    }
-    // 先认领后跑（含本次到期的全部 slot）。认领是普通 setSetting（非原子 CAS），
-    // 极端并发双触发理论上可能都读到旧认领而各跑一次——进程内 worker 是单例串行
-    // tick，外部 ping 撞车时下游 per-season reserveWorkflowRun 保证幂等（重复
-    // sweep 的 run 全部 skipped_active），故不为此引入跨引擎原子机制。整体失败在
-    // catch 里回滚到 priorClaims，下一个 tick 重试今天而不是等到明天。
-    claimDate = date;
-    claimedNow = due;
+  const times = await getDailySweepTimes(repository);
+  const { date, hhmm } = beijingDateTime();
+  const priorClaims = await readSweepClaims(repository, date);
+  const due = times.filter((slot) => hhmm >= slot && !priorClaims.includes(slot));
+  if (due.length > 0) return { date, priorClaims, due };
+  const next = times.find((slot) => slot > hhmm);
+  return next
+    ? { skipped: "before_scheduled_time", scheduledFor: next, outcomes: [] }
+    : { skipped: "already_swept_today", outcomes: [] };
+}
+
+/** Run all due, unclaimed slots as one sweep. `force` runs without consuming any
+ *  scheduled slot. Cron and the worker can await the result; Settings only needs
+ *  a receipt, so use startManualPatrolInBackground for its request path. */
+export async function runScheduledType3(options?: { force?: boolean }): Promise<ScheduledType3Result> {
+  const gate = await checkPatrolAdmission();
+  if (!gate.allowed) return { skipped: gate.reason, outcomes: [] };
+  if (options?.force) return patrolResult(startPatrolSweep(gate.leaseDeadlineMs));
+
+  // Recheck here because the lease gate yielded. A second scheduler must not
+  // read the claims while the first is still writing them. An idle schedule
+  // read alone does not take the sweep slot away from a manual caller.
+  const blocked = patrolStartRefusal();
+  if (blocked || patrolState.checkingSchedule) return { skipped: blocked ?? "already_running", outcomes: [] };
+  patrolState.checkingSchedule = true;
+  try {
+    const schedule = await whileInFlight(checkPatrolSchedule);
+    if ("outcomes" in schedule) return schedule;
+    return patrolResult(startPatrolSweep(gate.leaseDeadlineMs, schedule));
+  } finally {
+    patrolState.checkingSchedule = false;
+  }
+}
+
+async function admitManualPatrol(): Promise<ManualPatrolStart> {
+  const gate = await checkPatrolAdmission();
+  if (!gate.allowed) return { started: false, reason: gate.reason };
+  const start = startPatrolSweep(gate.leaseDeadlineMs);
+  if (!start.started) return start;
+  // Self-hosted Node process; whileInFlight still covers the entire detached sweep.
+  void start.completion.catch((error: unknown) => {
+    console.error("[patrol-now] background sweep failed:", error);
+  });
+  return { started: true };
+}
+
+export async function startManualPatrolInBackground(): Promise<ManualPatrolStart> {
+  const blocked = patrolStartRefusal();
+  if (blocked) return { started: false, reason: blocked };
+  if (patrolState.manualAdmission) {
+    // A concurrent click shares the lease check. It never queues a second
+    // sweep, even if the first one finishes before a second check would finish.
+    const first = await patrolState.manualAdmission;
+    return first.started ? { started: false, reason: "already_running" } : first;
+  }
+  patrolState.manualAdmission = admitManualPatrol();
+  try {
+    return await patrolState.manualAdmission;
+  } finally {
+    patrolState.manualAdmission = null;
+  }
+}
+
+async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedule?: PatrolSchedule): Promise<ScheduledType3Result> {
+  let syncEnabled = leaseDeadlineMs !== undefined;
+  let currentLeaseDeadlineMs = leaseDeadlineMs ?? 0;
+  const repository = getWorkflowRepository();
+  const { date: claimDate, priorClaims, due: claimedNow } = schedule ?? { date: "", priorClaims: [], due: [] };
+  if (schedule) {
     await repository.setSetting(
       LAST_SWEEP_CLAIMS_SETTING_KEY,
-      JSON.stringify({ date, slots: [...new Set([...priorClaims, ...due])].sort() }),
+      JSON.stringify({ date: claimDate, slots: [...new Set([...priorClaims, ...claimedNow])].sort() }),
     );
   }
   const startedAt = new Date().toISOString();
@@ -3094,7 +3174,9 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
   const heartbeat = setInterval(() => {
     if (renewing || lostLease) return;
     renewing = true;
-    void canCurrentDeviceRunScheduledPatrol().then(result => {
+    // A renewal can outlive the sweep that started it; keep the updater busy
+    // until its remote and local writes have both settled.
+    void whileInFlight(() => canCurrentDeviceRunScheduledPatrol()).then(result => {
       if (!result.allowed || leaseExpired() || (syncEnabled && result.leaseDeadlineMs === undefined)) lostLease = true;
       else if (result.leaseDeadlineMs !== undefined) {
         syncEnabled = true;

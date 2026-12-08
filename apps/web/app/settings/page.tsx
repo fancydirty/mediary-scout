@@ -889,19 +889,6 @@ async function DailySweepSection() {
   const { hhmm } = beijingDateTime();
 
   const nextSlot = times.find((slot) => slot > hhmm) ?? times[0]!;
-  // 坏 ISO 串（手改/旧版遗留）会让 format() 抛 RangeError 炸掉整页 SSR——先验有效性。
-  const lastSweepDate = lastSweepAt ? new Date(lastSweepAt) : null;
-  const lastLabel =
-    lastSweepDate && Number.isFinite(lastSweepDate.getTime())
-      ? new Intl.DateTimeFormat("zh-CN", {
-          timeZone: "Asia/Shanghai",
-          month: "numeric",
-          day: "numeric",
-          hour: "2-digit",
-          minute: "2-digit",
-        }).format(lastSweepDate)
-      : "尚未巡检";
-
   return (
     <section className="m2-card m2-form-col">
       <div className="mb-5">
@@ -916,10 +903,7 @@ async function DailySweepSection() {
         <PatrolConcurrencyForm initial={concurrency} max={MAX_PATROL_CONCURRENCY} />
       </div>
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] pt-4">
-        <PatrolNowButton />
-        <span className="m2-tabular text-xs text-[var(--m2-ink-3)]">
-          上次巡检 {lastLabel} · 下次巡检 {nextSlot}
-        </span>
+        <PatrolNowButton initialLastSweepAt={lastSweepAt} nextSlot={nextSlot} />
       </div>
     </section>
   );

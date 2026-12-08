@@ -882,6 +882,165 @@ describe("runScheduledType3（per-slot 认领 + 合并补跑）", () => {
     expect(inFlightCount()).toBe(0);
   });
 
+  it("acknowledges manual patrol while monitoring is pending, deduplicates, and holds the updater busy", async () => {
+    const repository = await boot({ daily_sweep_times: TIMES }, "2026-07-09T06:30");
+    const { inFlightCount, setUpdateHold, clearUpdateHold } = await import("./update-hold");
+    let finish!: (outcomes: []) => void;
+    const monitorPending = new Promise<[]>((resolve) => { finish = resolve; });
+    monitor.mockReturnValueOnce(monitorPending);
+    try {
+      const starts = Promise.all([rt.startManualPatrolInBackground(), rt.startManualPatrolInBackground()]);
+      const acknowledged = vi.fn();
+      void starts.then(acknowledged, acknowledged);
+      await vi.waitFor(() => {
+        expect(monitor).toHaveBeenCalledTimes(1);
+        expect(acknowledged).toHaveBeenCalledOnce();
+      });
+      expect(await starts).toEqual(expect.arrayContaining([
+        { started: true }, { started: false, reason: "already_running" },
+      ]));
+      expect(inFlightCount()).toBe(1);
+      expect(await rt.getPatrolStatus()).toEqual({ running: true, lastCompletedAt: null });
+      expect(janitor).not.toHaveBeenCalled();
+      expect(await repository.getSetting(rt.LAST_SWEEP_CLAIMS_SETTING_KEY)).toBeNull();
+
+      // Next bundles instrumentation and route handlers separately. Simulate a
+      // second evaluation of the module while the first still owns the sweep.
+      vi.resetModules();
+      const scheduledRuntime = await import("./workflow-runtime");
+      expect(await scheduledRuntime.runScheduledType3()).toEqual({ skipped: "already_running", outcomes: [] });
+      setUpdateHold(Date.now(), 60_000);
+      expect(await scheduledRuntime.startManualPatrolInBackground()).toEqual({ started: false, reason: "update_in_progress" });
+    } finally {
+      clearUpdateHold();
+      finish([]);
+      await vi.waitFor(() => expect(inFlightCount()).toBe(0));
+    }
+    expect(monitor).toHaveBeenCalledTimes(1);
+    expect(await rt.getPatrolStatus()).toEqual({ running: false, lastCompletedAt: expect.any(String) });
+    expect(await rt.runScheduledType3()).toEqual({ outcomes: [] });
+    expect(await claims(repository)).toEqual({ date: "2026-07-09", slots: ["06:00"] });
+  });
+
+  it("coalesces concurrent manual clicks even before a short sweep has been admitted", async () => {
+    const repository = await boot({}, "2026-07-09T06:30");
+    const { inFlightCount } = await import("./update-hold");
+    let allowFirstGate!: () => void;
+    let allowLaterRead!: () => void;
+    const firstGate = new Promise<void>((resolve) => { allowFirstGate = resolve; });
+    const laterRead = new Promise<void>((resolve) => { allowLaterRead = resolve; });
+    let reads = 0;
+    const get = repository.getAccountSetting.bind(repository);
+    const probe = vi.spyOn(repository, "getAccountSetting").mockImplementation(async (id, key) => {
+      if (key === "sync:v1:local_config") await (++reads === 1 ? firstGate : laterRead);
+      return get(id, key);
+    });
+    const first = rt.startManualPatrolInBackground();
+    const secondReceipt = vi.fn();
+    const second = rt.startManualPatrolInBackground();
+    void second.then(secondReceipt, secondReceipt);
+    try {
+      await vi.waitFor(() => expect(reads).toBe(1));
+      allowFirstGate();
+      // Even though a second lease read would still be blocked, the overlapping
+      // caller must get the first admission's receipt, not authorize a second run.
+      await vi.waitFor(() => expect(secondReceipt).toHaveBeenCalledWith({ started: false, reason: "already_running" }));
+      expect(await first).toEqual({ started: true });
+    } finally {
+      allowFirstGate();
+      allowLaterRead();
+      await Promise.allSettled([first, second]);
+      await vi.waitFor(() => expect(inFlightCount()).toBe(0));
+      probe.mockRestore();
+    }
+    expect(monitor).toHaveBeenCalledOnce();
+  });
+
+  it("lets a manual sweep start while the worker is only checking its future schedule", async () => {
+    const repository = await boot({ daily_sweep_times: TIMES }, "2026-07-09T05:00");
+    const { inFlightCount } = await import("./update-hold");
+    let releaseSchedule!: (times: string) => void;
+    const paused = new Promise<string>((resolve) => { releaseSchedule = resolve; });
+    const getSetting = repository.getSetting.bind(repository);
+    const spy = vi.spyOn(repository, "getSetting").mockImplementation(key =>
+      key === rt.DAILY_SWEEP_TIMES_SETTING_KEY ? paused : getSetting(key));
+    const scheduled = rt.runScheduledType3();
+    let manual: ReturnType<typeof rt.startManualPatrolInBackground> | undefined;
+    try {
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledWith(rt.DAILY_SWEEP_TIMES_SETTING_KEY));
+      manual = rt.startManualPatrolInBackground();
+      const receipt = vi.fn();
+      void manual.then(receipt, receipt);
+      await vi.waitFor(() => expect(receipt).toHaveBeenCalledWith({ started: true }));
+    } finally {
+      releaseSchedule(TIMES);
+      await Promise.allSettled([scheduled, manual]);
+      await vi.waitFor(() => expect(inFlightCount()).toBe(0));
+      spy.mockRestore();
+    }
+    expect(await scheduled).toEqual({ skipped: "before_scheduled_time", scheduledFor: "06:00", outcomes: [] });
+    expect(monitor).toHaveBeenCalledTimes(1);
+    expect(await repository.getSetting(rt.LAST_SWEEP_CLAIMS_SETTING_KEY)).toBeNull();
+  });
+
+  it("does not read stale slot claims after a concurrent scheduled caller passes its lease check", async () => {
+    const repository = await boot({ daily_sweep_times: TIMES }, "2026-07-09T06:30");
+    let allowSecondGate!: () => void;
+    let allowClaim!: () => void;
+    const secondGate = new Promise<void>((resolve) => { allowSecondGate = resolve; });
+    const claim = new Promise<void>((resolve) => { allowClaim = resolve; });
+    let gateReads = 0;
+    const getAccountSetting = repository.getAccountSetting.bind(repository);
+    const accountRead = vi.spyOn(repository, "getAccountSetting").mockImplementation(async (id, key) => {
+      if (key === "sync:v1:local_config" && ++gateReads === 2) await secondGate;
+      return getAccountSetting(id, key);
+    });
+    const writeSetting = repository.setSetting.bind(repository);
+    const write = vi.spyOn(repository, "setSetting").mockImplementation(async (key, value) => {
+      if (key === rt.LAST_SWEEP_CLAIMS_SETTING_KEY) await claim;
+      return writeSetting(key, value);
+    });
+    const read = vi.spyOn(repository, "getSetting");
+    const first = rt.runScheduledType3();
+    const second = rt.runScheduledType3();
+    const secondReceipt = vi.fn();
+    void second.then(secondReceipt, secondReceipt);
+    try {
+      await vi.waitFor(() => {
+        expect(gateReads).toBe(2);
+        expect(write).toHaveBeenCalledWith(rt.LAST_SWEEP_CLAIMS_SETTING_KEY, expect.any(String));
+      });
+      allowSecondGate();
+      await vi.waitFor(() => expect(secondReceipt).toHaveBeenCalledWith({ skipped: "already_running", outcomes: [] }));
+      expect(read.mock.calls.filter(([key]) => key === rt.LAST_SWEEP_CLAIMS_SETTING_KEY)).toHaveLength(1);
+    } finally {
+      allowSecondGate();
+      allowClaim();
+      await Promise.allSettled([first, second]);
+      read.mockRestore();
+      write.mockRestore();
+      accountRead.mockRestore();
+    }
+    expect(monitor).toHaveBeenCalledOnce();
+  });
+
+  it("logs a detached sweep error and releases the single-flight guard", async () => {
+    await boot({}, "2026-07-09T06:30");
+    const { inFlightCount } = await import("./update-hold");
+    const error = new Error("background infra failure");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    monitor.mockRejectedValueOnce(error);
+    try {
+      expect(await rt.startManualPatrolInBackground()).toEqual({ started: true });
+      await vi.waitFor(() => expect(consoleError).toHaveBeenCalledWith("[patrol-now] background sweep failed:", error));
+      expect(inFlightCount()).toBe(0);
+      expect(await rt.runScheduledType3({ force: true })).toEqual({ outcomes: [] });
+      expect(monitor).toHaveBeenCalledTimes(2);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
   it("成功后写 last_sweep_completed_at（含定时路径）", async () => {
     const repository = await boot({ daily_sweep_times: TIMES }, "2026-07-09T06:30");
     await rt.runScheduledType3();

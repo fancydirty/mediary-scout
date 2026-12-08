@@ -51,14 +51,9 @@ async function ActivitySurface({ searchParams }: { searchParams: Promise<{ w?: s
       }
     >
       <div className="m2-container">
-        <div className="mx-auto mb-6 w-full max-w-[860px]">
-          <h1 className="m2-display m-0 mb-1.5 text-2xl font-semibold text-[var(--m2-ink)]">
-            后台获取队列
-          </h1>
-          <p className="m-0 text-sm leading-relaxed text-[var(--m2-ink-2)]">
-            平时可直接在右上角任务胶囊查看，这里保留完整队列、排队顺序与取消重试操作。
-          </p>
-        </div>
+        <h1 className="m2-display mx-auto mt-0 mb-6 w-full max-w-[860px] text-2xl font-semibold text-[var(--m2-ink)]">
+          后台获取队列
+        </h1>
         <ActivityFeed storageId={workspace.activeStorageId} />
       </div>
     </CinemaShell>

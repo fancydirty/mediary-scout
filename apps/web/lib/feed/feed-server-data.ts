@@ -1,11 +1,7 @@
 import {
-  STORAGE_BRANDS,
-  getStorageBrand,
   isQueueClaimableKind,
-  isRegisteredStorageProvider,
   isTmdbEnrichmentFresh,
   landedSize,
-  shortDriveLabel,
   type NotificationEvent,
   type TmdbEnrichmentRecord,
   type TmdbEnrichmentTarget,
@@ -18,7 +14,14 @@ import {
 } from "../cinema-library";
 import { loadCueBrainDocs, type CueBrainDocRecord } from "../cue/brain-files";
 import { isDemoMode } from "../demo-mode";
-import { collapseToRanges } from "../episode-ranges";
+import { collapseToRanges, formatDisplayEpisodeCode, parseDisplaySeasonNumber, parseEpisodeCodeParts, reportedMissingEpisodes } from "../episode-ranges";
+import {
+  buildNotificationDriveLookups,
+  hasLandedContent,
+  isInitializedWithFiles,
+  isReportlessLanded,
+  resolveDestinationDriveLabels,
+} from "../notification-drive-labels";
 import {
   ensureVirtualEmbyTmdbEnrichment,
   getCurrentAccountId,
@@ -44,22 +47,6 @@ export const FEED_TIMELINE_FUTURE_DAYS = 3;
 const SHANGHAI_OFFSET_MS = 8 * 3600 * 1000;
 const WEEKDAYS_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
 const MAX_FEED_SEASON_ENRICHMENT_WARM = 8;
-const LANDED_DRIVE_BRAND_BY_UPPER = new Map(
-  STORAGE_BRANDS.map((brand) => {
-    const short = shortDriveLabel(brand.label);
-    return [short.toUpperCase(), short] as const;
-  }),
-);
-
-const LANDED_REPORTLESS_KINDS = new Set([
-  "series_initialized",
-  "package_initialized",
-  "tracking_initialized",
-  "episodes_restored",
-  "tracking_completed",
-  "replacement_done",
-]);
-
 export interface FeedLandedItem {
   key: string;
   notificationId?: string | undefined;
@@ -260,60 +247,8 @@ function mediaNamespaceKey(mediaType: string, tmdbId: number): string {
   return `${mediaType === "movie" ? "movie" : "tv"}:${tmdbId}`;
 }
 
-function parseSeasonNumber(
-  seasonLabel: string | null | undefined,
-  fallbackText?: string | undefined,
-): number | null {
-  if (seasonLabel) {
-    const zh = /第\s*(\d+)\s*季/.exec(seasonLabel);
-    if (zh) return Number(zh[1]);
-    const en = /(?:^s|season\s*)0*(\d+)$/i.exec(seasonLabel.trim());
-    if (en) return Number(en[1]);
-  }
-  if (fallbackText) {
-    const zh = /第\s*(\d+)\s*季/.exec(fallbackText);
-    if (zh) return Number(zh[1]);
-  }
-  return null;
-}
-
 function stripTrailingSeasonLabel(rawTitle: string): string {
   return rawTitle.replace(/\s*第\s*\d+\s*季\s*$/, "").trim() || rawTitle.trim();
-}
-
-function parseEpisodeCodeParts(rawCode: string): {
-  seasonNumber: number | null;
-  episodeNumber: number | null;
-} {
-  const trimmed = rawCode.trim();
-  const sxe = /^S0*(\d+)E0*(\d+)$/i.exec(trimmed);
-  if (sxe) {
-    return { seasonNumber: Number(sxe[1]), episodeNumber: Number(sxe[2]) };
-  }
-  const eOnly = /^E0*(\d+)$/i.exec(trimmed);
-  if (eOnly) {
-    return { seasonNumber: null, episodeNumber: Number(eOnly[1]) };
-  }
-  const trailing = /(\d+)\s*$/.exec(trimmed);
-  if (trailing) {
-    return { seasonNumber: null, episodeNumber: Number(trailing[1]) };
-  }
-  return { seasonNumber: null, episodeNumber: null };
-}
-
-function formatDisplayEpisodeCode(rawCode: string, knownSeasonNumber: number | null): string {
-  const { seasonNumber, episodeNumber } = parseEpisodeCodeParts(rawCode);
-  if (episodeNumber === null || !Number.isFinite(episodeNumber)) {
-    return rawCode.trim();
-  }
-  const epPadded = String(episodeNumber).padStart(2, "0");
-  if (knownSeasonNumber !== null) {
-    return `E${epPadded}`;
-  }
-  if (seasonNumber !== null) {
-    return `S${String(seasonNumber).padStart(2, "0")}E${epPadded}`;
-  }
-  return `E${epPadded}`;
 }
 
 function formatEpisodeBadgeCode(seasonNumber: number, rawCode: string): string {
@@ -357,66 +292,6 @@ function isDriveCapacityOrOfflineLine(line: string): boolean {
 function mentionsAnyDriveName(line: string, driveLabel: string | undefined): boolean {
   if (driveLabel && line.includes(driveLabel)) return true;
   return /115|夸克|quark|天翼|123|光鸭|阿里云|alipan|百度|UC\s*网盘|\bUC\b/i.test(line);
-}
-
-function normalizeDriveBrand(
-  label: string,
-  brandByShortNickname?: ReadonlyMap<string, string | null>,
-): string | undefined {
-  const short = shortDriveLabel(label.trim());
-  if (!short) return undefined;
-  const canonical = LANDED_DRIVE_BRAND_BY_UPPER.get(short.toUpperCase());
-  if (canonical) return canonical;
-  const mappedNickname = brandByShortNickname?.get(short);
-  return mappedNickname ?? undefined;
-}
-
-function hasReportedDestinationDrives(
-  report: NotificationEvent["report"],
-  brandByShortNickname?: ReadonlyMap<string, string | null>,
-): boolean {
-  return Boolean(
-    report?.driveLabels?.some((label) => Boolean(normalizeDriveBrand(label, brandByShortNickname))),
-  );
-}
-
-function isInitializedWithFiles(
-  { kind, report }: NotificationEvent,
-  brandByShortNickname?: ReadonlyMap<string, string | null>,
-): boolean {
-  if (
-    kind !== "series_initialized" &&
-    kind !== "package_initialized" &&
-    kind !== "tracking_initialized"
-  ) {
-    return false;
-  }
-  return (report?.fileCount ?? 0) > 0 || hasReportedDestinationDrives(report, brandByShortNickname);
-}
-
-function hasLandedContent(
-  item: NotificationEvent,
-  brandByShortNickname?: ReadonlyMap<string, string | null>,
-): boolean {
-  const { kind, report } = item;
-  if (report?.newlyObtained?.some((code) => code.trim())) return true;
-  const status = report?.status;
-  if (
-    kind === "no_coverage" || kind === "transfer_failed" || kind === "failed" ||
-    status === "no_coverage" || status === "failed" || status === "retrying"
-  ) {
-    return false;
-  }
-
-  return (
-    status === "complete" ||
-    status === "acquired" ||
-    status === "replaced" ||
-    kind === "replacement_done" ||
-    isInitializedWithFiles(item, brandByShortNickname) ||
-    hasReportedDestinationDrives(report, brandByShortNickname) ||
-    (!report && LANDED_REPORTLESS_KINDS.has(kind))
-  );
 }
 
 function resolveEnrichedEpisodeInfo(
@@ -559,7 +434,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
 
   const resolveSubject = (notif: NotificationEvent) => {
     const rep = notif.report;
-    const seasonNum = parseSeasonNumber(rep?.seasonLabel, !rep ? notif.title : undefined);
+    const seasonNum = parseDisplaySeasonNumber(rep?.seasonLabel, !rep ? notif.title : undefined);
     const rawTitleCandidate = (rep?.titleName ?? notif.title).trim();
     const baseTitleCandidate = stripTrailingSeasonLabel(rawTitleCandidate);
     const meta =
@@ -754,7 +629,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
 
       if (!anySeasonComplete) {
         for (const item of latestPerDrive) {
-          for (const rawMissing of item.report?.realMissing ?? []) {
+          for (const rawMissing of reportedMissingEpisodes(item.report)) {
             const clean = rawMissing.trim();
             if (!clean) continue;
             const parts = parseEpisodeCodeParts(clean);
@@ -830,9 +705,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
       const anyInitWithFiles = latestPerDrive.some((it) =>
         isInitializedWithFiles(it, input.driveBrandByNickname),
       );
-      const anyReportlessLanded = latestPerDrive.some(
-        (it) => !it.report && LANDED_REPORTLESS_KINDS.has(it.kind),
-      );
+      const anyReportlessLanded = latestPerDrive.some(isReportlessLanded);
 
       const isLanded =
         addedRanges.length > 0 ||
@@ -884,27 +757,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
         const landedRuns = list.filter((it) => hasLandedContent(it, input.driveBrandByNickname));
         const driveBrands = new Set<string>();
         for (const item of landedRuns.length > 0 ? landedRuns : cleanAiringItems) {
-          // Prefer destination `report.driveLabels` attached from verified EpisodeCopy rows
-          // (`appendMultiDriveBreakdownToNotifications`), since a run scoped to drive A may
-          // land files onto drive B (or both A and B); fall back to `connectedStorageId` only
-          // when the report carries no recognized destination brands.
-          let addedFromReport = false;
-          for (const label of item.report?.driveLabels ?? []) {
-            const reportBrand = normalizeDriveBrand(label, input.driveBrandByNickname);
-            if (reportBrand) {
-              driveBrands.add(reportBrand);
-              addedFromReport = true;
-            }
-          }
-          if (!addedFromReport) {
-            const mappedBrand = item.connectedStorageId
-              ? input.driveBrandById?.get(item.connectedStorageId)
-              : undefined;
-            const fallbackBrand = mappedBrand
-              ? normalizeDriveBrand(mappedBrand, input.driveBrandByNickname)
-              : undefined;
-            if (fallbackBrand) driveBrands.add(fallbackBrand);
-          }
+          for (const brand of resolveDestinationDriveLabels(item, input)) driveBrands.add(brand);
         }
 
         // Find real landed size from any run in this group that landed files
@@ -1420,29 +1273,7 @@ export async function getFeedPageData(): Promise<FeedPageData> {
         : Promise.resolve(null),
     ]);
 
-  const driveLabelById = new Map<string, string>();
-  const driveBrandById = new Map<string, string>();
-  const driveBrandByNickname = new Map<string, string | null>();
-  for (const s of lib.rawStorages) {
-    const nickname = s.label?.trim();
-    const brandName = isRegisteredStorageProvider(s.provider)
-      ? shortDriveLabel(getStorageBrand(s.provider).label)
-      : undefined;
-    driveLabelById.set(s.id, nickname || brandName || s.provider);
-    if (brandName) {
-      driveBrandById.set(s.id, brandName);
-      if (nickname) {
-        const shortNick = shortDriveLabel(nickname);
-        if (shortNick && !LANDED_DRIVE_BRAND_BY_UPPER.has(shortNick.toUpperCase())) {
-          const prev = driveBrandByNickname.get(shortNick);
-          driveBrandByNickname.set(
-            shortNick,
-            prev === undefined || prev === brandName ? brandName : null,
-          );
-        }
-      }
-    }
-  }
+  const { driveLabelById, driveBrandById, driveBrandByNickname } = buildNotificationDriveLookups(lib.rawStorages);
 
   // Batch-load `tmdb_enrichment_cache` for tracked TV/anime seasons so Today & +1..+3 upcoming
   // schedules populate from real TMDB episode `airDate` & `name`, and warm up to 8 uncached active seasons.

@@ -2,18 +2,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 
-const runScheduledType3 = vi.fn();
-const workerHasConfiguredDrive = vi.fn(async () => true);
-const requireAuthenticatedAccountId = vi.fn(async () => "acct_default");
-const resolveCurrentIsOwner = vi.fn(async () => true);
+const { startManualPatrolInBackground, workerHasConfiguredDrive, requireAuthenticatedAccountId,
+  resolveCurrentIsOwner, UnauthenticatedAccountError } = vi.hoisted(() => ({
+  startManualPatrolInBackground: vi.fn(),
+  workerHasConfiguredDrive: vi.fn(async () => true),
+  requireAuthenticatedAccountId: vi.fn(async () => "acct_default"),
+  resolveCurrentIsOwner: vi.fn(async () => true),
+  UnauthenticatedAccountError: class extends Error {},
+}));
 vi.mock("../lib/workflow-runtime", () => ({
-  requireAuthenticatedAccountId: () => requireAuthenticatedAccountId(),
-  runScheduledType3: (...args: unknown[]) => runScheduledType3(...args),
-  workerHasConfiguredDrive: () => workerHasConfiguredDrive(),
+  requireAuthenticatedAccountId,
+  startManualPatrolInBackground,
+  workerHasConfiguredDrive,
+  UnauthenticatedAccountError,
 }));
-vi.mock("../lib/settings-attention-server", () => ({
-  resolveCurrentIsOwner: () => resolveCurrentIsOwner(),
-}));
+vi.mock("../lib/settings-attention-server", () => ({ resolveCurrentIsOwner }));
 
 import { runPatrolNowAction } from "./actions";
 
@@ -35,15 +38,14 @@ describe("runPatrolNowAction", () => {
       success: false,
       message: "尚未连接任何网盘，请先在「设置 → 网盘」中绑定网盘后再巡检。",
     });
-    expect(runScheduledType3).not.toHaveBeenCalled();
+    expect(startManualPatrolInBackground).not.toHaveBeenCalled();
   });
 
   it("refuses unauthenticated callers before running patrol", async () => {
     delete process.env.MEDIA_TRACK_DEMO_MODE;
-    requireAuthenticatedAccountId.mockRejectedValueOnce(new Error("请先登录"));
-    const res = await runPatrolNowAction();
-    expect(res.success).toBe(false);
-    expect(runScheduledType3).not.toHaveBeenCalled();
+    requireAuthenticatedAccountId.mockRejectedValueOnce(new UnauthenticatedAccountError("请先登录"));
+    expect(await runPatrolNowAction()).toEqual({ success: false, message: "请先登录" });
+    expect(startManualPatrolInBackground).not.toHaveBeenCalled();
   });
 
   it("refuses non-owner callers before running patrol", async () => {
@@ -51,19 +53,21 @@ describe("runPatrolNowAction", () => {
     resolveCurrentIsOwner.mockResolvedValueOnce(false);
     const res = await runPatrolNowAction();
     expect(res.success).toBe(false);
-    expect(runScheduledType3).not.toHaveBeenCalled();
+    expect(startManualPatrolInBackground).not.toHaveBeenCalled();
   });
 
   it("says so plainly when an update is holding new runs", async () => {
     delete process.env.MEDIA_TRACK_DEMO_MODE;
-    runScheduledType3.mockResolvedValue({ skipped: "update_in_progress", outcomes: [] });
+    startManualPatrolInBackground.mockResolvedValueOnce({ started: false, reason: "update_in_progress" });
     expect(await runPatrolNowAction()).toEqual({ success: false, message: "正在更新，更新完成后再巡检。" });
-    expect(runScheduledType3).toHaveBeenCalledWith({ force: true });
   });
 
-  it("reports how many items it checked otherwise", async () => {
+  it("acknowledges the background start rather than claiming it finished", async () => {
     delete process.env.MEDIA_TRACK_DEMO_MODE;
-    runScheduledType3.mockResolvedValue({ outcomes: [{}, {}] });
-    expect(await runPatrolNowAction()).toEqual({ success: true, checked: 2 });
+    startManualPatrolInBackground.mockResolvedValueOnce({ started: true });
+    expect(await runPatrolNowAction()).toEqual({
+      success: true, started: true, message: "已在后台启动巡检，可在右上角任务队列查看实时进度。",
+    });
+    expect(startManualPatrolInBackground).toHaveBeenCalledOnce();
   });
 });

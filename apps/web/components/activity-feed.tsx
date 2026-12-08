@@ -19,17 +19,16 @@ import type {
   ActivityView,
   RetryRefusalReason,
 } from "../lib/activity-view";
-// The run kind via the view type, NOT the workflow root barrel: the barrel `export *`s
-// ./postgres.js (pg), and a type-only barrel import can drag pg into this client bundle
-// (see request-track-button.tsx).
-type RunKind = ActivityActiveRun["kind"];
+import { activityCompletionStatus } from "../lib/activity-completion-status";
 import { activeRunLabel } from "../lib/activity-season-label";
 import { isDemoModeClient } from "../lib/demo-mode";
 import { demoCompletedItems, demoInProgressActivityItems } from "../lib/demo-session";
 import { useDemoAcquisitions, useDemoInProgress } from "../lib/use-demo-session";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
+import { EpisodeRangePills } from "./episode-range-pills";
 import { Button } from "./ui/button";
 
+type RunKind = ActivityActiveRun["kind"];
 const POLL_MS = 2600;
 
 export function ActivityFeed({ storageId }: { storageId?: string | undefined }) {
@@ -299,27 +298,10 @@ function QueuedRow({ run }: { run: ActivityActiveRun }) {
   );
 }
 
-function completedPillLabel(status: ActivityCompletedItem["status"]): string {
-  switch (status) {
-    case "no_coverage":
-      return "暂无资源";
-    case "partial":
-      return "部分入库";
-    case "failed":
-      return "获取失败";
-    case "retrying":
-      return "重试中…";
-    case "replaced":
-      return "已换源";
-    default:
-      return "已入库";
-  }
-}
-
 function CompletedRow({ item }: { item: ActivityCompletedItem }) {
-  const ok =
-    item.status === "complete" || item.status === "acquired" || item.status === "airing" || item.status === "replaced";
+  const { ok, label } = activityCompletionStatus[item.status];
   const failed = item.status === "failed";
+  const driveAndSize = [item.driveLabels.join(" / "), item.sizeText].filter(Boolean).join(" · ");
   return (
     <div className="flex items-center gap-3.5 py-3.5 first:pt-0 last:pb-0">
       <PosterThumb posterPath={item.posterPath} title={item.title} tone={ok ? "success" : "warn"} />
@@ -332,10 +314,12 @@ function CompletedRow({ item }: { item: ActivityCompletedItem }) {
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
             <span className={`m2-badge text-[11px] ${ok ? "m2-badge-ok" : "m2-badge-warn"}`}>
               {ok ? <CheckCircle2 size={11} aria-hidden /> : <TriangleAlert size={11} aria-hidden />}
-              {completedPillLabel(item.status)}
+              {label}
             </span>
-            {item.sizeText ? (
-              <span className="m2-tabular text-xs text-[var(--m2-ink-3)]">{item.sizeText}</span>
+            <EpisodeRangePills ranges={item.addedRanges} tone="added" maxInline={4} />
+            <EpisodeRangePills ranges={item.missingRanges} tone="missing" maxInline={4} />
+            {driveAndSize ? (
+              <span className="m2-tabular text-xs text-[var(--m2-ink-3)]">{driveAndSize}</span>
             ) : null}
           </div>
         </div>

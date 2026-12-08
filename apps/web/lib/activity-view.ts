@@ -1,13 +1,18 @@
 import {
+  DEFAULT_ACCOUNT_ID,
   isUserVisibleWorkflowKind,
   landedSize,
   type MediaType,
+  type NotificationReport,
   type NotificationReportStatus,
+  type TrackedSeasonState,
   type WorkflowKind,
   type WorkflowRepository,
   type WorkflowRunProgress,
 } from "@media-track/workflow";
 import { activeRunLabel, distinctSeasons, seasonLabelText } from "./activity-season-label";
+import { collapseToRanges, formatDisplayEpisodeCode, parseDisplaySeasonNumber, parseEpisodeCodeParts, reportedMissingEpisodes } from "./episode-ranges";
+import { buildNotificationDriveLookups, hasLandedContent, resolveDestinationDriveLabels } from "./notification-drive-labels";
 
 // Re-export the pure season-label helpers so existing server-side imports from
 // this module keep working. The CANONICAL home is the runtime-free
@@ -56,6 +61,9 @@ export interface ActivityCompletedItem {
   seasonLabel: string | null;
   status: NotificationReportStatus;
   posterPath: string | null;
+  addedRanges: string[];
+  missingRanges: string[];
+  driveLabels: string[];
   /** "每集 约 410 MB" / "体积 1.4 GB"; null when unknown. */
   sizeText: string | null;
   createdAt: string;
@@ -69,6 +77,47 @@ export interface ActivityView {
   recentCompleted: ActivityCompletedItem[];
 }
 
+function episodeKey(code: string, fallbackSeason: number | null): string {
+  const { seasonNumber, episodeNumber } = parseEpisodeCodeParts(code);
+  return episodeNumber === null ? code.trim().toUpperCase() : `${seasonNumber ?? fallbackSeason}:${episodeNumber}`;
+}
+
+interface TrackedActivitySeries {
+  seasons: TrackedSeasonState[];
+  obtained?: Set<string>;
+}
+
+function completedEpisodeRanges(report: NotificationReport, series?: TrackedActivitySeries) {
+  const season = parseDisplaySeasonNumber(report.seasonLabel);
+  const rangeLabels = (codes: readonly string[]) =>
+    collapseToRanges([...new Set(codes.map((code) => formatDisplayEpisodeCode(code, season)))]);
+  const added = report.newlyObtained ?? [];
+  const missing = report.status === "complete" ? [] : reportedMissingEpisodes(report);
+  const addedRanges = rangeLabels(added);
+  if (missing.length === 0) return { addedRanges, missingRanges: [] };
+
+  const newlyObtained = new Set(added.map((code) => episodeKey(code, season)));
+  const addedNumbers = season === null ? new Set(added.map((code) => parseEpisodeCodeParts(code).episodeNumber)) : null;
+  if (series && !series.obtained) {
+    series.obtained = new Set();
+    for (const state of series.seasons) {
+      for (const episode of state.episodes) {
+        if (episode.obtained) series.obtained.add(episodeKey(episode.episodeCode, state.season.seasonNumber));
+      }
+    }
+  }
+  const unresolved = missing.filter((code) => {
+    const key = episodeKey(code, season);
+    if (newlyObtained.has(key) || series?.obtained?.has(key)) return false;
+    if (!addedNumbers) return true;
+    // Legacy whole-show reports sometimes omit the season in a missing code.
+    // Match its number against this run's additions, as the feed does.
+    const { seasonNumber, episodeNumber } = parseEpisodeCodeParts(code);
+    return seasonNumber !== null || episodeNumber === null || !addedNumbers.has(episodeNumber);
+  });
+  return { addedRanges, missingRanges: rangeLabels(unresolved) };
+}
+
 /**
  * Assemble the activity page view: the live queue+running set, plus the recent
  * completed runs (the client decides which to show in 已完成 by matching against
@@ -78,7 +127,7 @@ export async function getActivityView(input: {
   repository: Pick<
     WorkflowRepository,
     "listActiveWorkflowRuns" | "listNotifications" | "listTrackedSeasonStates"
-  >;
+  > & Partial<Pick<WorkflowRepository, "listConnectedStorages">>;
   /** Scope the queue/notifications to one account (§7). Omitted → default. */
   accountId?: string;
   /** Tree model: scope queue/completed to one drive. Omitted/null → account-wide. */
@@ -88,21 +137,44 @@ export async function getActivityView(input: {
     input.accountId === undefined
       ? undefined
       : { accountId: input.accountId, connectedStorageId: input.connectedStorageId ?? null };
-  const activeRuns = (await input.repository.listActiveWorkflowRuns(scope)).filter((snapshot) =>
-    isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
-  );
+  const [snapshots, notifications] = await Promise.all([
+    input.repository.listActiveWorkflowRuns(scope),
+    input.repository.listNotifications({ limit: 30, ...scope }),
+  ]);
+  const completedNotices = notifications.flatMap((notification) => {
+    const { report } = notification;
+    return report && notification.kind !== "already_current" ? [{ notification, report }] : [];
+  });
+  const needsGapCheck = completedNotices.some(({ report }) => report.status !== "complete" && reportedMissingEpisodes(report).length > 0);
+  const needsPoster = completedNotices.some(({ report }) => report.posterPath === undefined || report.posterPath === null);
+  const [trackedStates, storages] = await Promise.all([
+    // Gaps use the account-wide library; poster-only backfill stays drive-scoped.
+    needsGapCheck || needsPoster ? input.repository.listTrackedSeasonStates(needsGapCheck ? input.accountId : scope) : [],
+    completedNotices.length > 0 ? input.repository.listConnectedStorages?.(input.accountId ?? DEFAULT_ACCOUNT_ID) ?? [] : [],
+  ]);
+  const activeRuns = snapshots.filter((snapshot) => isUserVisibleWorkflowKind(snapshot.workflowRun.kind));
+  const driveLookups = buildNotificationDriveLookups(storages);
 
-  // Poster backfill source: older notifications predate report.posterPath, so a
-  // completed item can lack a poster. The title is still tracked → source the
-  // poster from it (by tmdbId, falling back to title name) so 已完成 shows the
-  // real poster instead of the text fallback.
-  const trackedStates = await input.repository.listTrackedSeasonStates(scope);
+  // Backfill posters on older reports and index tracked seasons for missing-episode reconciliation.
   const posterByTmdb = new Map<number, string>();
   const posterByName = new Map<string, string>();
+  const seriesByTmdb = new Map<number, TrackedActivitySeries>();
+  const seriesIdByName = new Map<string, number | null>();
   for (const state of trackedStates) {
-    if (state.title.posterPath) {
-      posterByTmdb.set(state.title.tmdbId, state.title.posterPath);
-      posterByName.set(state.title.title, state.title.posterPath);
+    const { tmdbId, title, posterPath, type } = state.title;
+    if (posterPath && (!scope?.connectedStorageId || scope.connectedStorageId === state.connectedStorageId)) {
+      posterByTmdb.set(tmdbId, posterPath);
+      posterByName.set(title, posterPath);
+    }
+    if (needsGapCheck && type !== "movie") {
+      const series = seriesByTmdb.get(tmdbId);
+      if (series) series.seasons.push(state);
+      else seriesByTmdb.set(tmdbId, { seasons: [state] });
+      // A title-only legacy report can't distinguish two unrelated series with
+      // the same name. Don't suppress real gaps based on an ambiguous match.
+      const name = title.trim();
+      const prev = seriesIdByName.get(name);
+      seriesIdByName.set(name, prev === undefined || prev === tmdbId ? tmdbId : null);
     }
   }
 
@@ -142,32 +214,31 @@ export async function getActivityView(input: {
   // no-op patrol checks. NO time filter — the client session-scopes by matching
   // against the runIds it observed active (notification createdAt ≈ run-start, so
   // a server-side since filter wrongly drops runs the user opened the page after).
-  const notifications = await input.repository.listNotifications({
-    limit: 30,
-    ...(input.accountId
-      ? { accountId: input.accountId, connectedStorageId: input.connectedStorageId ?? null }
-      : {}),
-  });
-  const recentCompleted: ActivityCompletedItem[] = notifications
-    .filter((notification) => notification.kind !== "already_current" && notification.report !== undefined)
-    .map((notification) => {
-      const report = notification.report!;
-      const size = landedSize(report);
-      const posterPath =
-        report.posterPath ??
-        (report.tmdbId != null ? posterByTmdb.get(report.tmdbId) : undefined) ??
-        posterByName.get(report.titleName) ??
-        null;
-      return {
-        workflowRunId: notification.workflowRunId,
-        title: report.titleName,
-        seasonLabel: report.seasonLabel,
-        status: report.status,
-        posterPath,
-        sizeText: size ? `${size.label} ${size.value}` : null,
-        createdAt: notification.createdAt,
-      };
+  const recentCompleted: ActivityCompletedItem[] = [];
+  for (const { notification, report } of completedNotices) {
+    const size = landedSize(report);
+    const posterPath =
+      report.posterPath ??
+      (typeof report.tmdbId === "number" ? posterByTmdb.get(report.tmdbId) : undefined) ??
+      posterByName.get(report.titleName) ??
+      null;
+    const seriesId = report.tmdbId ?? seriesIdByName.get(report.titleName.trim());
+    const series = report.mediaType !== "movie" && typeof seriesId === "number" ? seriesByTmdb.get(seriesId) : undefined;
+    recentCompleted.push({
+      workflowRunId: notification.workflowRunId,
+      title: report.titleName,
+      seasonLabel: report.seasonLabel,
+      status: report.status,
+      posterPath,
+      ...completedEpisodeRanges(report, series),
+      // Unlike a day-level feed group, this row can only attribute files to
+      // a drive if this particular report has evidence of a landing.
+      driveLabels: hasLandedContent(notification, driveLookups.driveBrandByNickname)
+        ? resolveDestinationDriveLabels(notification, driveLookups) : [],
+      sizeText: size ? `${size.label} ${size.value}` : null,
+      createdAt: notification.createdAt,
     });
+  }
 
   return { active, recentCompleted };
 }

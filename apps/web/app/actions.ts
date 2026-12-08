@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { queueCandidateSeries, queueCandidateTracking, reserveCandidate } from "../lib/workflow-runtime";
 import { assertNotDemo } from "../lib/demo-mode";
 import { addOrUpdateConnector, removeConnector, reprobeConnector, setConnectorEnabled } from "../lib/connector-registry";
+import type { ManualPatrolResponse } from "../lib/manual-patrol";
 import type { CandidateTrackingRequestResult, DiscoveryEligibilityFailureCode } from "../lib/workflow-runtime";
 import { describeAcquisitionReceipt, isRemoteAcquisitionReceipt, QUARANTINED_ACQUISITION_MESSAGE, type AcquisitionUnavailableCode } from "../lib/sync/acquisition-router";
 
@@ -589,29 +590,11 @@ export async function savePatrolConcurrencyAction(value: number): Promise<PushSe
   }
 }
 
-/** 手动触发一次全量巡检（force：跑完整 sweep 但不认领定时 slot，run-now 不吞计划）。 */
-export async function runPatrolNowAction(): Promise<PushSettingsActionResult & { checked?: number }> {
+/** Legacy caller: acknowledge the background sweep without waiting for its results. */
+export async function runPatrolNowAction(): Promise<ManualPatrolResponse> {
   assertNotDemo();
-  try {
-    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
-    if (!(await resolveCurrentIsOwner())) {
-      return { success: false, message: "请先登录后再手动触发全量巡检。" };
-    }
-    const { requireAuthenticatedAccountId, runScheduledType3, workerHasConfiguredDrive } = await import(
-      "../lib/workflow-runtime"
-    );
-    await requireAuthenticatedAccountId();
-    if (typeof workerHasConfiguredDrive === "function" && !(await workerHasConfiguredDrive())) {
-      return { success: false, message: "尚未连接任何网盘，请先在「设置 → 网盘」中绑定网盘后再巡检。" };
-    }
-    const result = await runScheduledType3({ force: true });
-    if (result.skipped === "update_in_progress") {
-      return { success: false, message: "正在更新，更新完成后再巡检。" };
-    }
-    return { success: true, checked: result.outcomes.length };
-  } catch (error) {
-    return { success: false, message: `巡检失败：${String(error)}` };
-  }
+  const { requestManualPatrol } = await import("../lib/manual-patrol");
+  return (await requestManualPatrol()).body;
 }
 
 export async function savePreferredLanguageAction(

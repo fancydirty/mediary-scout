@@ -44,6 +44,10 @@
     "./model-gate-shared": {
       "types": "./dist/model-gate-shared.d.ts",
       "default": "./dist/model-gate-shared.js"
+    },
+    "./storage-brand-labels": {
+      "types": "./dist/storage-brand-labels.d.ts",
+      "default": "./dist/storage-brand-labels.js"
     }
   },
   "dependencies": {

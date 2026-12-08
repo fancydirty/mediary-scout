@@ -84,6 +84,7 @@ describe("Mediary Sync runtime", () => {
     expect(await service.pairMediarySync({ accountId, keyOrUri: formatSyncPairingUri(master, serverUrl) })).toMatchObject({ ok: true, status: { role: "follower", serverUrl } });
     expect(await runtime.runScheduledType3()).toEqual({ skipped: "not_primary", outcomes: [] });
     expect(await runtime.runScheduledType3({ force: true })).toEqual({ skipped: "not_primary", outcomes: [] });
+    expect(await runtime.startManualPatrolInBackground()).toEqual({ started: false, reason: "not_primary" });
     expect(await runtime.recoverOrphanedRuns()).toBe(0);
     const { drainQueueOnce } = await import("../background-worker");
     const runNext = vi.fn(async () => ({ status: "idle" }));
@@ -153,8 +154,69 @@ describe("Mediary Sync runtime", () => {
     expect(await runtime.runScheduledType3({ force: true })).toEqual({ skipped: "not_primary", outcomes: [] });
   });
 
+  it("keeps the updater busy during the manual lease gate and rechecks the hold after it", async () => {
+    const { runtime, repo } = await setup();
+    const { inFlightCount, setUpdateHold, clearUpdateHold } = await import("../update-hold");
+    let release!: () => void;
+    const paused = new Promise<void>((resolve) => { release = resolve; });
+    const getSetting = repo.getAccountSetting.bind(repo);
+    const read = vi.spyOn(repo, "getAccountSetting").mockImplementation(async (id, key) => {
+      if (key === configKey) await paused;
+      return getSetting(id, key);
+    });
+    const start = runtime.startManualPatrolInBackground();
+    try {
+      await vi.waitFor(() => expect(read).toHaveBeenCalledWith(accountId, configKey));
+      expect(inFlightCount()).toBe(1);
+      setUpdateHold(Date.now());
+      release();
+      expect(await start).toEqual({ started: false, reason: "update_in_progress" });
+      expect(inFlightCount()).toBe(0);
+    } finally {
+      release();
+      try {
+        await start;
+      } finally {
+        clearUpdateHold();
+        read.mockRestore();
+      }
+    }
+  });
+
+  it("does not claim a schedule or prune history if its lease expires during the schedule read", async () => {
+    const { service, runtime, repo, readConfig } = await setup();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    expect(await service.enableMediarySync({ accountId, serverUrl })).toMatchObject({ ok: true });
+    let releaseSchedule!: () => void;
+    const schedule = new Promise<void>((resolve) => { releaseSchedule = resolve; });
+    const getSetting = repo.getSetting.bind(repo);
+    const read = vi.spyOn(repo, "getSetting").mockImplementation(async (key) => {
+      if (key !== runtime.DAILY_SWEEP_TIMES_SETTING_KEY) return getSetting(key);
+      await schedule;
+      return JSON.stringify(["00:00"]);
+    });
+    const write = vi.spyOn(repo, "setSetting");
+    const prune = vi.spyOn(repo, "pruneFinishedWorkflowRuns");
+    const patrol = runtime.runScheduledType3();
+    try {
+      await vi.waitFor(() => expect(read).toHaveBeenCalledWith(runtime.DAILY_SWEEP_TIMES_SETTING_KEY));
+      vi.setSystemTime((await readConfig()).leaseValidUntilLocalMs);
+      releaseSchedule();
+      expect(await patrol).toEqual({ skipped: "not_primary", outcomes: [] });
+      expect(write).not.toHaveBeenCalledWith(runtime.LAST_SWEEP_CLAIMS_SETTING_KEY, expect.any(String));
+      expect(prune).not.toHaveBeenCalled();
+    } finally {
+      releaseSchedule();
+      await Promise.allSettled([patrol]);
+      read.mockRestore();
+      write.mockRestore();
+      prune.mockRestore();
+    }
+  });
+
   it("heartbeats during forced patrol and stops when its deadline passes before renewal completes", async () => {
     const { service, runtime, repo, afterSyncFetch, readConfig } = await setup();
+    const { inFlightCount } = await import("../update-hold");
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     expect(await service.enableMediarySync({ accountId, serverUrl })).toMatchObject({ ok: true });
     let walkStarted!: () => void, continueWalk!: () => void, renewStarted!: () => void, continueRenew!: () => void;
@@ -174,12 +236,14 @@ describe("Mediary Sync runtime", () => {
       vi.setSystemTime((await readConfig()).leaseValidUntilLocalMs);
       continueWalk();
       expect(await patrol).toEqual({ skipped: "not_primary", outcomes: [] });
+      expect(inFlightCount()).toBe(1); // the blocked renewal has not written its result yet
     } finally {
       continueWalk();
       continueRenew();
       afterSyncFetch(undefined);
       await service.canCurrentDeviceRunScheduledPatrol(); // drain the account lock before teardown
     }
+    expect(inFlightCount()).toBe(0);
   });
 
   it.each(["enable", "pair"] as const)("applies drive consent before the first %s sync", async action => {

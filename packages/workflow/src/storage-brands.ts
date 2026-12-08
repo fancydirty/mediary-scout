@@ -17,9 +17,11 @@ import { isGuangYaAuthError, parseGuangYaUid } from "./guangya-client.js";
 import { isPan115AuthError } from "./pan115-cookie-client.js";
 import { isPan123AuthError, parsePan123Uid } from "./pan123-client.js";
 import { isQuarkAuthError, parseCloudDriveUid, parseQuarkUid } from "./quark-cookie-client.js";
+import { STORAGE_BRAND_LABELS } from "./storage-brand-labels.js";
 import { isTianyiAuthError, parseTianyiUid } from "./tianyi-client.js";
 
-export type StorageProvider = "pan115" | "quark" | "uc" | "guangya" | "tianyi" | "pan123";
+export { shortDriveLabel } from "./storage-brand-labels.js";
+export type StorageProvider = keyof typeof STORAGE_BRAND_LABELS;
 export type ResourceProviderKind =
   | "connector-115"
   | "connector-quark"
@@ -101,7 +103,7 @@ export interface StorageBrand {
 export const STORAGE_BRANDS: StorageBrand[] = [
   {
     provider: "pan115",
-    label: "115 网盘",
+    label: STORAGE_BRAND_LABELS.pan115,
     parseUid: parsePan115Uid,
     isAuthError: isPan115AuthError,
     resourceProviderKinds: ["connector-115", "prowlarr"],
@@ -112,7 +114,7 @@ export const STORAGE_BRANDS: StorageBrand[] = [
   },
   {
     provider: "quark",
-    label: "夸克网盘",
+    label: STORAGE_BRAND_LABELS.quark,
     parseUid: parseQuarkUid,
     isAuthError: isQuarkAuthError,
     resourceProviderKinds: ["connector-quark"],
@@ -128,7 +130,7 @@ export const STORAGE_BRANDS: StorageBrand[] = [
     // only, like 夸克: UC's magnet/offline API is gated behind a runtime-injected
     // window.encryption, so magnets fail loud rather than being attempted.
     provider: "uc",
-    label: "UC网盘",
+    label: STORAGE_BRAND_LABELS.uc,
     parseUid: parseCloudDriveUid,
     isAuthError: isQuarkAuthError, // same error class — one family, one signal
     resourceProviderKinds: ["connector-uc"],
@@ -139,7 +141,7 @@ export const STORAGE_BRANDS: StorageBrand[] = [
   },
   {
     provider: "guangya",
-    label: "光鸭云盘",
+    label: STORAGE_BRAND_LABELS.guangya,
     parseUid: parseGuangYaUid,
     isAuthError: isGuangYaAuthError,
     // Own share links (restore_share, 2026-09) + magnet/offline — dual path like 123.
@@ -152,7 +154,7 @@ export const STORAGE_BRANDS: StorageBrand[] = [
   },
   {
     provider: "tianyi",
-    label: "天翼云盘",
+    label: STORAGE_BRAND_LABELS.tianyi,
     parseUid: parseTianyiUid,
     isAuthError: isTianyiAuthError,
     resourceProviderKinds: ["connector-tianyi"],
@@ -164,7 +166,7 @@ export const STORAGE_BRANDS: StorageBrand[] = [
   },
   {
     provider: "pan123",
-    label: "123网盘",
+    label: STORAGE_BRAND_LABELS.pan123,
     parseUid: parsePan123Uid,
     isAuthError: isPan123AuthError,
     // Share links + native offline (magnet/ed2k) — OpenList drivers/123 OfflineDownload.
@@ -285,10 +287,5 @@ export function brandsSupportingProwlarr(): string[] {
   return STORAGE_BRANDS.filter((brand) => brand.resourceProviderKinds.includes("prowlarr")).map(
     (brand) => brand.label,
   );
-}
-
-/** Strip trailing "网盘" / "云盘" from a drive display label ("夸克网盘" → "夸克"). */
-export function shortDriveLabel(label: string): string {
-  return label.replace(/\s*(?:网盘|云盘)$/, "");
 }
 

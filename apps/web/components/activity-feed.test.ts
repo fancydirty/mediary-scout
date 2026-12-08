@@ -1,6 +1,7 @@
-import { createElement } from "react";
+import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ActivityCompletedItem } from "../lib/activity-view";
 
 let demoState = {
   isDemo: false,
@@ -30,7 +31,45 @@ vi.mock("../lib/use-demo-session", () => ({
   useDemoInProgress: () => demoState.inProgress,
 }));
 
+let completedOverride: ActivityCompletedItem[] | undefined;
+vi.mock("../lib/demo-session", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/demo-session")>();
+  return {
+    ...actual,
+    demoCompletedItems: (entries: Parameters<typeof actual.demoCompletedItems>[0]) => completedOverride ?? actual.demoCompletedItems(entries),
+  };
+});
+
+// Render the popover body on the server without its client-only portal.
+vi.mock("./ui/popover", () => {
+  const body = ({ children }: { children: ReactNode }) => children;
+  return { Popover: body, PopoverTrigger: body, PopoverContent: body };
+});
+
 import { ActivityFeed, cancelCopy, retryRefusalCopy } from "./activity-feed";
+import { ActivityIsland } from "./activity-island";
+import { CinemaOverlayProvider } from "./cinema-overlay-context";
+
+afterEach(() => {
+  demoState = { isDemo: false, acquisitions: [], inProgress: [] };
+  completedOverride = undefined;
+});
+
+const landed: ActivityCompletedItem = {
+  workflowRunId: "r_landed", title: "追更剧", seasonLabel: "第 1 季", posterPath: null,
+  status: "airing", addedRanges: ["E28–E29"], missingRanges: [], driveLabels: ["光鸭"],
+  sizeText: "每集 约 4.2 GB", createdAt: "2026-12-08T08:00:00Z",
+};
+const noCoverage: ActivityCompletedItem = {
+  ...landed, workflowRunId: "r_missing", title: "待补剧", status: "no_coverage",
+  addedRanges: [], missingRanges: ["E05"], driveLabels: [], sizeText: null,
+};
+
+function renderCompleted(surface: typeof ActivityFeed | typeof ActivityIsland, items: ActivityCompletedItem[]) {
+  demoState.isDemo = true;
+  completedOverride = items;
+  return renderToStaticMarkup(createElement(CinemaOverlayProvider, { children: createElement(surface, {}) }));
+}
 
 it("shows the peer's retry status before generic refusal copy", () => {
   const message = "设备「客厅」正在处理中，无需重复提交。";
@@ -98,5 +137,46 @@ describe("ActivityFeed surface & /feed route links", () => {
     expect(html).toContain("divide-y divide-[var(--m2-rule-subtle)]");
     expect(html).not.toContain("m2-card-subtle");
     expect(html).not.toContain("rounded-2xl border");
+  });
+
+  it("renders the landing, actual status, range pills, and drive and size in completed rows", () => {
+    const html = renderCompleted(ActivityFeed, [landed, noCoverage]);
+    expect(html).toContain("已入库");
+    expect(html).toContain("本次新增");
+    expect(html).toContain("E28–E29");
+    expect(html).toContain("bg-[var(--m2-ok-soft)]");
+    expect(html).toContain("光鸭 · 每集 约 4.2 GB");
+    expect(html).toContain("暂无资源");
+    expect(html).toContain("仍缺集");
+    expect(html).toContain("E05");
+    expect(html).toContain("bg-[var(--m2-warn-soft)]");
+  });
+
+  it("offers a range expansion control above four ranges", () => {
+    const html = renderCompleted(ActivityFeed, [{ ...landed, addedRanges: ["E01", "E03", "E06", "E08", "E10", "E12"] }]);
+    expect(html).toContain("E08");
+    expect(html).not.toContain("E10");
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain("+2 段");
+  });
+
+  it("shows the completed metadata and a real warning in the capsule, with the full-queue link alone", () => {
+    const html = renderCompleted(ActivityIsland, [landed, noCoverage]);
+    expect(html).toContain("刚刚完成");
+    expect(html).toContain("新增 E28–E29 · 光鸭 · 每集 约 4.2 GB");
+    expect(html).toContain("缺 E05");
+    expect(html).toContain("m2-badge-warn\">暂无资源");
+    expect(html.match(/就绪/g)).toHaveLength(1);
+    expect(html).toContain('href="/activity"');
+    expect(html).toContain("justify-end border-t");
+    expect(html).not.toContain("有任务时自动出现，空闲自动隐藏");
+  });
+
+  it("bounds long range lists in the capsule so one completion cannot crowd out the queue", () => {
+    const html = renderCompleted(ActivityIsland, [{
+      ...noCoverage, missingRanges: ["E05", "E09", "E15–E16", "E33", "E50"],
+    }]);
+    expect(html).toContain("缺 E05、E09、E15–E16 +2 段");
+    expect(html).not.toContain("E50");
   });
 });
