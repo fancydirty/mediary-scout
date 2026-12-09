@@ -7,6 +7,7 @@ import {
   llmConfigError,
   type NotificationEvent,
   type PlaybackProgress,
+  type ReasoningProviderOptions,
   type TmdbAccess,
   type TrackedSeasonState,
   type UserMemoryRecord,
@@ -29,6 +30,7 @@ const MAX_DISMISSED_KEYS = 200;
 const TMDB_HOP_TIMEOUT_MS = 4500;
 const STEP1_ANGLE_TIMEOUT_MS = 18_000;
 const STEP2_SELECTION_TIMEOUT_MS = 25_000;
+const EDITION_PROVIDER_NAME = "mediary-cue-edition";
 const MAX_CANDIDATE_POOL_SIZE = 20;
 const MAX_CANDIDATES_PER_SEED_IN_POOL = 3;
 
@@ -676,6 +678,7 @@ async function planCuratorialAnglesWithLlm(input: {
   proactiveDoc: string;
   memories: ReadonlyArray<Pick<UserMemoryRecord, "key" | "content"> & { path?: string; title?: string }>;
   librarySummary: string;
+  providerOptions?: ReasoningProviderOptions | undefined;
   signal?: AbortSignal | undefined;
 }): Promise<CuratorialAngle[]> {
   const memoryLines =
@@ -690,6 +693,7 @@ async function planCuratorialAnglesWithLlm(input: {
   const res = await generateText({
     model: input.model,
     abortSignal: input.signal ? AbortSignal.any([timeoutSig, input.signal]) : timeoutSig,
+    ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
     system: [
       "你是懂主人口味的私人看片搭子「影伴 Cue」，在给今天的片单想几个选片方向。",
       "参考主人的记忆、口味和片库，想 3 到 4 个不重样的方向：既有主人平常爱看的，也有值得试试的。兼顾 movie / tv / anime，跳过主人在 `<memories>` 里明确不想看的类别。",
@@ -1055,7 +1059,7 @@ export async function generateCueEdition(
     repo.getAccountSetting(accountId, CUE_FEED_DISMISSED_SETTING_KEY).catch(() => null),
     options.accesses
       ? Promise.resolve(options.accesses)
-      : getTmdbAccesses(getAccountScopedSettings(accountId)).catch(() => [] as TmdbAccess[]),
+      : getTmdbAccesses(getAccountScopedSettings(accountId, repo)).catch(() => [] as TmdbAccess[]),
   ]);
 
   const stateFingerprint = computeCueEditionStateFingerprint({
@@ -1136,6 +1140,7 @@ export async function generateCueEdition(
 
   // Resolve LLM model before Step 1 when TMDB recall or candidates can run
   let model: LanguageModel | null = options.model ?? null;
+  let providerOptions: ReasoningProviderOptions | undefined;
   if (
     model === null &&
     options.model === undefined &&
@@ -1144,15 +1149,25 @@ export async function generateCueEdition(
     (accesses.length > 0 || candidatePool.length > 0)
   ) {
     try {
-      const llmCfg = await resolveAgentModelConfig(getAccountScopedSettings(accountId));
+      const llmCfg = await resolveAgentModelConfig(getAccountScopedSettings(accountId, repo));
       if (!llmConfigError(llmCfg)) {
         model = createAgentModel({
           ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
           ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
           ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
-          providerName: "mediary-cue-edition",
+          providerName: EDITION_PROVIDER_NAME,
           ssrfPolicy: { blockPrivateAndLoopback: false, requireHttps: false },
         });
+        const endpoint = URL.parse(llmCfg.baseURL ?? "");
+        // Native MiMo reasoning can outlast the two short editorial deadlines.
+        // Only these requests use the quick path; chat, acquisition and relays keep their defaults.
+        if (
+          llmCfg.modelId === "mimo-v2.6-pro" &&
+          endpoint?.protocol === "https:" &&
+          endpoint.hostname.endsWith(".xiaomimimo.com")
+        ) {
+          providerOptions = { [EDITION_PROVIDER_NAME]: { thinking: { type: "disabled" } } };
+        }
       }
     } catch {
       model = null;
@@ -1176,6 +1191,7 @@ export async function generateCueEdition(
         proactiveDoc,
         memories,
         librarySummary,
+        providerOptions,
         signal: options.signal,
       });
     } catch {
@@ -1356,6 +1372,7 @@ export async function generateCueEdition(
       const res = await generateText({
         model,
         abortSignal: options.signal ? AbortSignal.any([step2Timeout, options.signal]) : step2Timeout,
+        ...(providerOptions ? { providerOptions } : {}),
         system: [
           "你是主人熟悉的私人看片搭子「影伴 Cue」，正在为动态页「本期为你挑的」挑出今天最值得看的 4 到 6 部片子。像懂片子的熟人面对面聊天一样说人话，不要端着影评人或策展人的架子。",
           "严格遵守以下规则：",

@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MockLanguageModelV3 } from "ai/test";
 import { describe, expect, it, vi } from "vitest";
+import * as workflow from "@media-track/workflow";
 import {
   InMemoryWorkflowRepository,
   type NotificationEvent,
@@ -590,6 +591,52 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
     );
     expect(persisted?.source).toBe("llm");
     expect(persisted?.units).toHaveLength(4);
+  });
+
+  it.each([
+    { baseURL: "https://token-plan-sgp.xiaomimimo.com/v1", modelId: "mimo-v2.6-pro", quick: true },
+    { baseURL: "https://api.xiaomimimo.com/v1", modelId: "mimo-v2.6-flash", quick: false },
+    { baseURL: "https://token-plan-sgp.xiaomimimo.com.example.test/v1", modelId: "mimo-v2.6-pro", quick: false },
+  ])("scopes the MiMo fast path to both feed requests for the supported model and endpoint ($baseURL, $modelId)", async ({ baseURL, modelId, quick }) => {
+    const repo = new InMemoryWorkflowRepository();
+    await repo.setAccountSetting("acct_1", "llm_base_url", baseURL);
+    await repo.setAccountSetting("acct_1", "llm_model_id", modelId);
+    const bodies: Array<{ model?: string; thinking?: unknown }> = [];
+    const createModel = workflow.createAgentModel;
+    const factory = vi.spyOn(workflow, "createAgentModel").mockImplementation((options) => createModel({
+      ...options,
+      fetchImpl: async (_url, init) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return Response.json({
+          choices: [{
+            finish_reason: "stop",
+            message: {
+              role: "assistant",
+              content: bodies.length === 1
+                ? '{"angles":[{"angleLabel":"下班放松看的喜剧","mediaKind":"movie","withGenres":[35]}]}'
+                : '{"picks":[{"key":"movie:123","anchorLabel":"下班放松不费脑","reason":"只是替室友看一晚狗，结果全街坊都来帮忙，忙里出错的地方不少，适合吃着晚饭看。"}]}',
+            },
+          }],
+        });
+      },
+    }));
+    try {
+      const generated = await generateCueEdition({
+        repo,
+        accountId: "acct_1",
+        trackedStates: [],
+        accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
+        fetchImpl: async (url) => Response.json({
+          results: String(url).includes("discover/movie") ? [{ id: 123, title: "晚饭时间" }] : [],
+        }),
+      });
+      expect(generated.source).toBe("llm");
+      expect(bodies.map(({ model, thinking }) => [model, thinking])).toEqual(
+        Array.from({ length: 2 }, () => [modelId, quick ? { type: "disabled" } : undefined]),
+      );
+    } finally {
+      factory.mockRestore();
+    }
   });
 
   it("enforces hard <= 1 item per seed anchor (both when LLM tries to pick 3 from one seed and in fallback) and spreads selectEditionSeeds across franchises/types", async () => {
