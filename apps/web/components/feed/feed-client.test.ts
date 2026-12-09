@@ -378,7 +378,7 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
     expect(html).not.toContain("/cue?ask=");
   });
 
-  it("renders RoutineCheckedBar instead of empty-day copy when badgeCount === 0 && routineChecked.length > 0", () => {
+  it.each([false, true])("confirms a quiet sweep without saying 'remaining' (scheduled rows: %s)", (hasScheduled) => {
     const routineOnlyDay: FeedTimelineDay = {
       dateIso: "2026-12-03",
       offset: 0,
@@ -387,10 +387,11 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
       relativeSubtitle: null,
       isToday: true,
       isFuture: false,
-      badgeCount: 0,
+      badgeCount: hasScheduled ? 1 : 0,
       landed: [],
       attention: [],
-      scheduled: [],
+      scheduled: hasScheduled ? [{ key: "premiere", tmdbId: 42, mediaType: "movie", title: "即将上映的电影",
+        posterPath: null, label: "上映", obtained: false, playable: false }] : [],
       routineChecked: [
         {
           key: "2026-12-03:routine:anime:209867|s1",
@@ -401,7 +402,7 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
           line: "已收齐 9/9 集",
         },
       ],
-      routineTimeLabel: "06:00",
+      routineTimeLabel: hasScheduled ? null : "06:00",
     };
 
     const html = renderToStaticMarkup(
@@ -415,7 +416,9 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
       ),
     );
 
-    expect(html).toContain("06:00 例行巡检 · 其余 1 部追更剧已核查无新集");
+    expect(html).toContain(`>${hasScheduled ? "" : "06:00 "}定时巡检已完成 · 1 部追更剧核查时暂无新集<`);
+    if (hasScheduled) expect(html).toContain("即将上映的电影");
+    expect(html).not.toContain("其余");
     expect(html).toContain("葬送的芙莉莲 · 第 1 季");
     expect(html).toContain("已收齐 9/9 集");
     expect(html).not.toContain("这一天没有巡检入库记录");

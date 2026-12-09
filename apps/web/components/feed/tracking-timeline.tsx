@@ -251,6 +251,7 @@ export function TrackingTimeline({
             <RoutineCheckedBar
               key={`${activeDay.dateIso}:routine`}
               items={routineChecked}
+              hasOtherSweepResults={activeDay.landed.length > 0 || activeDay.attention.length > 0}
               timeLabel={activeDay.routineTimeLabel ?? null}
               onOpenItemDetail={(entry) => {
                 if (entry.tmdbId != null) {
@@ -554,15 +555,20 @@ function ScheduledRow({
 
 function RoutineCheckedBar({
   items,
+  hasOtherSweepResults,
   timeLabel,
   onOpenItemDetail,
 }: {
   items: readonly FeedRoutineCheckedItem[];
+  hasOtherSweepResults: boolean;
   timeLabel: string | null;
   onOpenItemDetail: (item: FeedRoutineCheckedItem) => void;
 }) {
   if (items.length === 0) return null;
-  const barText = `${timeLabel ? `${timeLabel} ` : ""}例行巡检 · 其余 ${items.length} 部追更剧已核查无新集`;
+  const summary = hasOtherSweepResults
+    ? `例行巡检 · 其余 ${items.length} 部追更剧已核查无新集`
+    : `定时巡检已完成 · ${items.length} 部追更剧核查时暂无新集`;
+  const barText = timeLabel ? `${timeLabel} ${summary}` : summary;
 
   return (
     <details className="group/routine bg-[var(--m2-paper-1)]">

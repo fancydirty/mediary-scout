@@ -287,7 +287,7 @@ describe("DualSearchModal", () => {
     await searchForDune();
     expect(clickButton((props) => props.children === "一键获取")).toHaveBeenCalledTimes(1);
     expect(requestTrackingAction).toHaveBeenCalledExactlyOnceWith({
-      candidateId: dune.id, currentState: "can_request", storageId: "drive-1",
+      candidateId: `tmdb_movie_${dune.tmdbId}`, currentState: "can_request", storageId: "drive-1",
     });
     expect(find(render(), "button", (props) => props.children === "获取中")?.disabled).toBe(true);
     await vi.advanceTimersByTimeAsync(0);
@@ -295,6 +295,25 @@ describe("DualSearchModal", () => {
     expect(searchState.refreshActivity).toHaveBeenCalledTimes(1);
     expect(searchState.showToast).toHaveBeenCalledExactlyOnceWith("已加入后台队列");
     expect(searchState.closeSearch).not.toHaveBeenCalled();
+    expect(searchState.openMediaSheet).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { seasonNumbers: [1], anchor: 1 },
+    { seasonNumbers: [0, 2, 3], anchor: 2 },
+    { seasonNumbers: [0], anchor: 0 },
+    { seasonNumbers: [], anchor: 1 },
+  ])("anchors a title-level TV result with seasons $seasonNumbers to S$anchor", async ({ seasonNumbers, anchor }) => {
+    const item: DualSearchExternalItem = { ...dune, id: "tmdb_tv_224810", tmdbId: 224810, title: "漫长的季节", mediaType: "tv", seasonNumbers };
+    fetchSearch.mockResolvedValueOnce(response(item.title, [item]));
+    vi.mocked(requestSeriesAction).mockResolvedValueOnce({ status: "requested", message: "已加入后台队列" });
+    await openSearch(item.title);
+    pressKey("Enter");
+    await vi.advanceTimersByTimeAsync(0);
+    clickButton((props) => props.children === "获取全剧");
+    expect(requestSeriesAction).toHaveBeenCalledExactlyOnceWith({ candidateId: `tmdb_tv_224810_s${anchor}`, storageId: "drive-1" });
+    expect(requestTrackingAction).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(0);
     expect(searchState.openMediaSheet).not.toHaveBeenCalled();
   });
 

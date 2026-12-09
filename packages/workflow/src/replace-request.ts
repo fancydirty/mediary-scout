@@ -639,7 +639,7 @@ async function syncedSeasons(
     let entry = { season: state.season, episodes: state.episodes };
     if (sync) {
       try {
-        const meta = await sync({ tmdbId, seasonNumber: state.season.seasonNumber });
+        const meta = await sync({ tmdbId, seasonNumber: state.season.seasonNumber, accountId: state.accountId });
         if (meta) {
           const synced = syncSeasonAgainstMetadata({ ...entry, latestAiredEpisode: meta.latestAiredEpisode, totalEpisodes: meta.totalEpisodes });
           entry = { season: synced.season, episodes: synced.episodes };

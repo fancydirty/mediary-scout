@@ -255,6 +255,39 @@ describe("Mediary sync group across real SQLite replicas", () => {
     expect(projected.settings.get(secretKey(privateItem!.id))).toContain("private-home-token");
   });
 
+  it.each(["primary", "follower"] as const)("accepts a seasonless TV acquisition from a %s and writes a compatible ticket", async (origin) => {
+    const { replica, fetch, fixture } = replicas();
+    const a = replica("主机"), b = replica("观影机");
+    const rawId = "tmdb_tv_224810", storageKey = "acquire:115:shared:tv:224810";
+    const api = "https://tmdb.fixture.test/3";
+    vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
+    vi.stubEnv("TMDB_PROXY_BASE_URL", api);
+    vi.stubEnv("TMDB_READ_TOKEN", "");
+    fetch.mockImplementation((input, init) => String(input).startsWith(`${api}/tv/224810?`)
+      ? Promise.resolve(Response.json({ id: 224810, name: "漫长的季节", original_name: "漫长的季节",
+        first_air_date: "2023-04-22", seasons: [{ season_number: 1, episode_count: 12 }],
+        last_episode_to_air: { season_number: 1, episode_number: 12 } })) : fixture.transport(input, init));
+    await configure(a);
+    const invite = await enable(a);
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    const requester = origin === "primary" ? a : b;
+    if (origin === "follower") {
+      expect(await b.pair(invite)).toMatchObject({ ok: true });
+      expect(await b.cycle()).toMatchObject({ ok: true });
+    }
+    const storage = await requester.storage();
+    const result = await requester.run(() => queueCandidateSeries(rawId, storage, requester.accountId));
+    expect(result).toMatchObject({ status: origin === "primary" ? "queued" : "dispatched_to_peer" });
+    expect(await foundTicket(requester, storageKey)).toMatchObject({ op: "track_series", target: { candidateId: `${rawId}_s1`, tmdbId: 224810 } });
+    expect((await foundTicket(requester, storageKey)).target.seasonNumber).toBeUndefined();
+    if (origin === "follower") {
+      expect(await b.active()).toHaveLength(0);
+      expect(await a.cycle()).toMatchObject({ ok: true });
+    }
+    expect(await a.active()).toMatchObject([{ title: { tmdbId: 224810 }, workflowRun: { status: "queued" } }]);
+    expect(await foundTicket(a, storageKey)).toMatchObject({ state: "claimed" });
+  });
+
   it.each(["movie", "season", "series", "remaining", "replace"] as const)("dispatches %s from a connector-free Follower, runs locally only on the Primary, then publishes completion", async op => {
     const { replica, fetch } = replicas();
     const a = replica("客厅电脑"), b = replica("手机<>【】&\n");

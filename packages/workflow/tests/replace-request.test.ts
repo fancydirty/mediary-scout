@@ -1377,7 +1377,7 @@ describe("runQueuedReplaceRequest — scope, metadata and bookkeeping", () => {
     await seedV2Season(storage, title, season, ["S01E01", "S01E02"]);
     await repository.addPendingReplacements({ ...WORK, episodes: ["S01E01"], messageId: "msg_old", now: NOW });
     await queueReplaceRequest({ repository, work: WORK, now: fixedNow, createWorkflowRunId: () => "run_rr_sync" });
-    const synced: Array<{ tmdbId: number; seasonNumber: number }> = [];
+    const synced: Array<{ tmdbId: number; seasonNumber: number; accountId?: string }> = [];
     const seen: { prompt?: string } = {};
 
     await runQueuedReplaceRequest({
@@ -1388,7 +1388,7 @@ describe("runQueuedReplaceRequest — scope, metadata and bookkeeping", () => {
       },
     });
 
-    expect(synced).toEqual([{ tmdbId: 42, seasonNumber: 1 }]);
+    expect(synced).toEqual([{ tmdbId: 42, seasonNumber: 1, accountId: SCOPE.accountId }]);
     expect(seen.prompt).toContain("S01E03");
     const state = await repository.getTrackedSeasonState(season.id, SCOPE);
     expect(state?.season).toMatchObject({ totalEpisodes: 3, latestAiredEpisode: 3 });

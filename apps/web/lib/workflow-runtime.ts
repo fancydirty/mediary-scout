@@ -1096,14 +1096,18 @@ async function queueAccount(accountId?: string) {
 
 interface OrderDetails { title?: string; note?: string; mediaType?: MediaType }
 function candidateOrder(candidateId: string, op: "tracking" | "series", details?: OrderDetails) {
-  const movie = parseMovieCandidateId(candidateId);
-  const tv = parseTvCandidateId(candidateId);
-  const tmdbId = op === "series" ? tv?.tmdbId : movie ?? tv?.tmdbId;
+  const movie = op === "tracking" ? parseMovieCandidateId(candidateId) : null;
+  const tv = op === "series" ? parseSeriesCandidateId(candidateId) : parseTvCandidateId(candidateId);
+  const tmdbId = movie ?? tv?.tmdbId;
   if (!tmdbId || !Number.isSafeInteger(tmdbId)) return null;
   const mediaType: MediaType = movie != null ? "movie" : details?.mediaType === "anime" ? "anime" : "tv";
   return { op: op === "series" ? "track_series" as const : movie != null ? "track_movie" as const : "track_season" as const,
-    target: { candidateId, tmdbId, mediaType, title: details?.title || findDemoCandidateByTmdbId(tmdbId)?.title || (movie != null ? "电影" : "剧集"),
-      ...(tv ? { seasonNumber: tv.seasonNumber } : {}) }, ...(details?.note ? { note: details.note } : {}) };
+    target: {
+      // Older Sync executors expect a season suffix. For a whole-series order it is only an anchor.
+      candidateId: op === "series" ? `tmdb_tv_${tmdbId}_s${tv?.seasonNumber ?? 1}` : candidateId,
+      tmdbId, mediaType, title: details?.title || findDemoCandidateByTmdbId(tmdbId)?.title || (movie != null ? "电影" : "剧集"),
+      ...(tv?.seasonNumber !== undefined ? { seasonNumber: tv.seasonNumber } : {}),
+    }, ...(details?.note ? { note: details.note } : {}) };
 }
 
 async function withTitleIntent<T extends LocalAcquisitionResult>(repo: WorkflowRepository, accountId: string,
@@ -2738,7 +2742,7 @@ export async function queueCandidateSeries(candidateId: string, connectedStorage
 
 export async function queueCandidateSeriesLocal(candidateId: string, connectedStorageId: string | null | undefined,
   accountId: string): Promise<LocalTrackingRequestResult> {
-  const parsed = parseTvCandidateId(candidateId);
+  const parsed = parseSeriesCandidateId(candidateId);
   if (!parsed) return { status: "unsupported", message: "暂时只支持剧集的全剧获取。" };
   const llmError = await acquireLlmPreflightError(accountId);
   if (llmError) return { status: "unsupported", code: "llm_not_configured", message: llmError };
@@ -2766,7 +2770,7 @@ export async function queueCandidateSeriesLocal(candidateId: string, connectedSt
     };
   }
 
-  const candidate = findDemoCandidateById(candidateId);
+  const candidate = findDemoCandidateById(candidateId) ?? findDemoCandidateByTmdbId(parsed.tmdbId);
   if (!candidate || candidate.mediaType !== "tv") {
     return { status: "unsupported", message: "暂时只支持剧集的全剧获取。" };
   }
@@ -3443,13 +3447,14 @@ function tmdbSeasonMetadataSync(): SeasonMetadataSync | undefined {
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER !== "tmdb") {
     return undefined;
   }
-  return async ({ tmdbId, seasonNumber }) => {
+  return async ({ tmdbId, seasonNumber, accountId }) => {
+    const settings = getAccountScopedSettings(accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID ? accountId : DEFAULT_ACCOUNT_ID);
     const target = await prepareTrackingTarget({
       tmdbId,
       mediaType: "tv",
       seasonNumber,
       qualityPreference: defaultQuality(),
-      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(await getCurrentAccountId()))),
+      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(settings)),
     });
     return {
       latestAiredEpisode: target.season.latestAiredEpisode,
@@ -3591,6 +3596,16 @@ function targetFromSearchCandidate(
     season: trackedSeason,
     keyword: candidate.title.trim(), // quality NEVER in the keyword (search-methodology law)
   };
+}
+
+function parseSeriesCandidateId(candidateId: string): { tmdbId: number; seasonNumber?: number } | null {
+  const match = /^tmdb_tv_(\d+)(?:_s(\d+))?$/.exec(candidateId);
+  if (!match) return null;
+  const tmdbId = Number(match[1]);
+  if (!Number.isSafeInteger(tmdbId) || tmdbId <= 0) return null;
+  if (match[2] === undefined) return { tmdbId };
+  const seasonNumber = Number(match[2]);
+  return Number.isSafeInteger(seasonNumber) && seasonNumber >= 0 ? { tmdbId, seasonNumber } : null;
 }
 
 function parseTvCandidateId(candidateId: string): { tmdbId: number; seasonNumber: number } | null {

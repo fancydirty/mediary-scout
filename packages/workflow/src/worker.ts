@@ -173,6 +173,7 @@ export async function resolveWorkerDeps(
 export type SeasonMetadataSync = (input: {
   tmdbId: number;
   seasonNumber: number;
+  accountId?: string;
 }) => Promise<{ latestAiredEpisode: number; totalEpisodes: number } | null>;
 
 /**
@@ -910,6 +911,7 @@ async function patrolTrackedState(args: {
         const meta = await input.syncSeasonMetadata({
           tmdbId: state.title.tmdbId,
           seasonNumber: state.season.seasonNumber,
+          accountId: state.accountId,
         });
         if (meta) {
           const synced = syncSeasonAgainstMetadata({

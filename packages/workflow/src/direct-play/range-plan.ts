@@ -1,4 +1,5 @@
 export const MAX_UPSTREAM_SPAN = 16 * 1024 * 1024;
+const MAX_UPSTREAM_SPAN_COUNT = 65_536;
 export const DISCOVERY_RANGE = "bytes=0-255";
 
 export type ClientRange =
@@ -59,7 +60,7 @@ export function upstreamSpans(start: number, end: number, maxSpan = MAX_UPSTREAM
   if (start === 0 && end === -1) return [];
   if (!isByteIndex(start) || !isByteIndex(end) || end < start) throw new RangeError("Invalid upstream span bounds");
   const limit = Math.min(maxSpan, MAX_UPSTREAM_SPAN);
-  if (end - start >= limit * 65_536) throw new RangeError("Too many upstream spans");
+  if (end - start >= limit * MAX_UPSTREAM_SPAN_COUNT) throw new RangeError("Too many upstream spans");
   const spans: UpstreamSpan[] = [];
   for (let cursor = start;;) {
     // Bound the delta before adding so offsets stay safe even at MAX_SAFE_INTEGER.

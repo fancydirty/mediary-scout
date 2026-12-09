@@ -98,6 +98,7 @@ async function seedTrackedSeason(input: {
   title: MediaTitle;
   season: TrackedSeason;
   obtainedCodes: string[];
+  accountId?: string;
 }) {
   const files = input.obtainedCodes.map((code, index) =>
     verifiedFile(input.season.storageDirectoryId, `seed_${index}`, code),
@@ -113,6 +114,7 @@ async function seedTrackedSeason(input: {
     files,
   });
   await input.repository.saveWorkflowRunSnapshot({
+    ...(input.accountId ? { accountId: input.accountId } : {}),
     title: input.title,
     season: input.season,
     workflowRun: {
@@ -282,10 +284,13 @@ describe("runScheduledType3Monitoring (V2 engine)", () => {
     const repository = new InMemoryWorkflowRepository();
     const { title } = trackedFixture("airing");
     const season: TrackedSeason = { ...trackedFixture("airing").season, totalEpisodes: 4, latestAiredEpisode: 2 };
-    await seedTrackedSeason({ repository, title, season, obtainedCodes: ["S01E01", "S01E02"] });
+    const accountId = "acct_season_owner";
+    await seedTrackedSeason({ repository, title, season, accountId, obtainedCodes: ["S01E01", "S01E02"] });
     const storage = new FakeStorageExecutor();
     await seedV2Season(storage, title, season, ["S01E01", "S01E02"]);
 
+    // TMDB now reports episode 4 as the latest aired.
+    const syncSeasonMetadata = vi.fn(async () => ({ latestAiredEpisode: 4, totalEpisodes: 4 }));
     const outcomes = await runScheduledType3Monitoring({
       repository,
       resourceProvider: emptyProvider(),
@@ -294,12 +299,12 @@ describe("runScheduledType3Monitoring (V2 engine)", () => {
       storageParentDirectoryId: "library_root",
       now: fixedNow,
       createWorkflowRunId: () => "run_sync_type3",
-      // TMDB now reports episode 4 as the latest aired.
-      syncSeasonMetadata: async () => ({ latestAiredEpisode: 4, totalEpisodes: 4 }),
+      syncSeasonMetadata,
     });
 
+    expect(syncSeasonMetadata).toHaveBeenCalledExactlyOnceWith({ tmdbId: title.tmdbId, seasonNumber: season.seasonNumber, accountId });
     expect(outcomes[0]).toMatchObject({ trackedSeasonId: season.id, status: "ran" });
-    const saved = await repository.getWorkflowRunSnapshot("run_sync_type3");
+    const saved = await repository.getWorkflowRunSnapshot("run_sync_type3", accountId);
     // The sync refreshed the season's aired cursor so E03/E04 became the need.
     expect(saved?.season.latestAiredEpisode).toBe(4);
   });

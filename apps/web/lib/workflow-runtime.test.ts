@@ -665,6 +665,9 @@ describe("runScheduledType3（per-slot 认领 + 合并补跑）", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.doUnmock("next/headers");
     vi.doUnmock("@media-track/workflow");
     delete process.env.MEDIA_TRACK_SQLITE_PATH;
     if (prevPg !== undefined) process.env.MEDIA_TRACK_POSTGRES_URL = prevPg;
@@ -693,6 +696,34 @@ describe("runScheduledType3（per-slot 认领 + 合并补跑）", () => {
     expect(result.scheduledFor).toBe("21:00");
     expect(monitor).not.toHaveBeenCalled();
     expect(await claims(repository)).toEqual({ date: "2026-07-09", slots: ["06:00"] });
+  });
+
+  it("uses the tracked account's TMDB settings without consulting request headers", async () => {
+    const accountId = "acct_tracking_owner";
+    vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
+    vi.stubEnv("TMDB_READ_TOKEN", "");
+    const headers = vi.fn(() => { throw new Error("no request context"); });
+    const cookies = vi.fn(() => { throw new Error("no request context"); });
+    vi.doMock("next/headers", () => ({ headers, cookies }));
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input) => Response.json(String(input).includes("/season/")
+      ? { season_number: 1, episodes: [{ episode_number: 1, air_date: "2026-06-01" }] }
+      : { id: 42, name: "演示剧集", first_air_date: "2026-06-01", seasons: [{ season_number: 1, episode_count: 2 }] }));
+    vi.stubGlobal("fetch", fetch);
+    const repo = await boot({ [TMDB_API_KEY_SETTING_KEY]: "fixture-default" }, "2026-07-09T06:30");
+    await repo.createAccount({ id: accountId, username: "tracked-owner", passwordHash: "not-a-password", groupId: null,
+      isOwner: false, createdAt: "2026-07-01T00:00:00.000Z" });
+    await repo.setAccountSetting(accountId, TMDB_API_KEY_SETTING_KEY, "fixture-owner");
+    await rt.runScheduledType3();
+    const [{ syncSeasonMetadata }] = monitor.mock.calls[0] as unknown as [Parameters<typeof import("@media-track/workflow").runScheduledType3Monitoring>[0]];
+    for (const [scope, key] of [[{ accountId }, "fixture-owner"], [{}, "fixture-default"],
+      [{ accountId: rt.UNAUTHENTICATED_ACCOUNT_ID }, "fixture-default"]] as const) {
+      fetch.mockClear();
+      await expect(syncSeasonMetadata!({ tmdbId: 42, seasonNumber: 1, ...scope })).resolves.toEqual({ latestAiredEpisode: 1, totalEpisodes: 2 });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      for (const [, init] of fetch.mock.calls) expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${key}`);
+    }
+    expect(headers).not.toHaveBeenCalled();
+    expect(cookies).not.toHaveBeenCalled();
   });
 
   it("最后一个 slot 之后且全部已认领 → already_swept_today", async () => {
@@ -1824,6 +1855,56 @@ describe("runAutoUpdateIfDue（每日自动更新）", () => {
       await rt.runAutoUpdateIfDue();
       expect(requestUpdate).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe("queueCandidateSeries without a sync group", () => {
+  afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.resetModules(); });
+
+  it("queues a seasonless TMDB result and still rejects non-series IDs", async () => {
+    const api = "https://tmdb.fixture.test/3";
+    vi.stubEnv("MEDIA_TRACK_POSTGRES_URL", "");
+    vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+    vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
+    vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "fake");
+    vi.stubEnv("MEDIA_TRACK_AGENT_ADAPTER", "fake");
+    vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
+    vi.stubEnv("TMDB_READ_TOKEN", "");
+    vi.stubEnv("TMDB_PROXY_BASE_URL", api);
+    vi.resetModules();
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input) => {
+      expect(String(input)).toContain(`${api}/tv/224810?`);
+      return Response.json({ id: 224810, name: "漫长的季节", original_name: "漫长的季节", first_air_date: "2023-04-22",
+        seasons: [{ season_number: 1, episode_count: 12 }], last_episode_to_air: { season_number: 1, episode_number: 12 } });
+    });
+    vi.stubGlobal("fetch", fetch);
+    const rt = await import("./workflow-runtime");
+    for (const invalid of ["tmdb_movie_224810", "tmdb_tv_0", "tmdb_tv_9007199254740992", "tmdb_tv_224810_s-1", "tmdb_tv_224810_s9007199254740992"]) {
+      await expect(rt.queueCandidateSeries(invalid, null, "acct_default")).resolves.toMatchObject({ status: "unsupported" });
+    }
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(rt.queueCandidateSeries("tmdb_tv_224810", null, "acct_default")).resolves.toMatchObject({ status: "queued", trackedSeasonId: "tmdb_tv_224810_s1" });
+    expect(fetch).toHaveBeenCalledOnce();
+    const [run] = await rt.getWorkflowRepository().listActiveWorkflowRuns({ accountId: "acct_default", connectedStorageId: null });
+    expect(run?.title.tmdbId).toBe(224810);
+  });
+
+  it("keeps title-level demo fallback multi-season", async () => {
+    vi.stubEnv("MEDIA_TRACK_POSTGRES_URL", "");
+    vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+    vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
+    vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "fake");
+    vi.stubEnv("MEDIA_TRACK_AGENT_ADAPTER", "fake");
+    vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "demo");
+    vi.resetModules();
+    const rt = await import("./workflow-runtime");
+    const queued = await rt.queueCandidateSeries("tmdb_tv_1396", null, "acct_default");
+    if (queued.status !== "queued" || !queued.workflowRunId) throw new Error("Expected a queued demo series run");
+    const snapshot = await rt.getWorkflowRepository().getWorkflowRunSnapshot(queued.workflowRunId, "acct_default");
+    expect(snapshot?.workflowRun.kind).toBe("type1_package_init");
+    expect(snapshot?.workflowRun.auditEvents).toContainEqual(expect.objectContaining({ data: expect.objectContaining({
+      seasons: expect.arrayContaining([expect.objectContaining({ seasonNumber: 1 }), expect.objectContaining({ seasonNumber: 5 })]),
+    }) }));
   });
 });
 

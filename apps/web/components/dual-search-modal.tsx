@@ -131,9 +131,12 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
     try {
       const result =
         item.mediaType === "tv"
-          ? await requestSeriesAction({ candidateId: item.id, storageId })
+          ? await requestSeriesAction({
+              candidateId: `tmdb_tv_${item.tmdbId}_s${item.seasonNumbers.find((season) => season > 0) ?? item.seasonNumbers[0] ?? 1}`,
+              storageId,
+            })
           : await requestTrackingAction({
-              candidateId: item.id,
+              candidateId: `tmdb_movie_${item.tmdbId}`,
               currentState: item.actionState,
               ...(storageId ? { storageId } : {}),
             });
