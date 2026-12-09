@@ -21,6 +21,14 @@ export function createMemoryReplicaStore(): ReplicaStore {
     },
     async listDirtyRecords() { return structuredClone([...source.values()].filter(row => row.localHash !== row.pushedHash)); },
     async getCheckpoint() { return { ...clock }; },
+    async isSubtitleBlobShared(sha256: string, excludingLogicalKey: string) {
+      for (const row of source.values()) {
+        if (row.coll !== "subtitle") continue;
+        const { logicalKey, deleted, payload } = (row as ReplicaRow<"subtitle">).envelope;
+        if (logicalKey !== excludingLogicalKey && !deleted && payload?.sha256 === sha256) return true;
+      }
+      return false;
+    },
   });
   return {
     async read(fn) { return fn(reader(data, checkpoint)); },

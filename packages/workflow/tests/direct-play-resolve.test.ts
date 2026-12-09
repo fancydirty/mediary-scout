@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createDirectPlayBroker, createFetchDirectPlayHttp, resolveDirectLink, type DirectPlayHttp, type DirectPlayHttpRequest } from "../src/direct-play/index.js";
+import { createDirectPlayBroker, createFetchDirectPlayHttp, DirectPlayError, resolveDirectLink, type DirectPlayHttp, type DirectPlayHttpRequest } from "../src/direct-play/index.js";
 import * as cipher from "../src/pan115-lixian-cipher.js";
 import { credentialFingerprint } from "../src/direct-play/resolve.js";
 import { QUARK_PROFILE, UC_PROFILE } from "../src/quark-cookie-client.js";
@@ -50,7 +50,7 @@ describe("six-provider direct link resolution", () => {
   });
 
   it("uses the actual player UA on the 115 downurl request and returns a UA-bound link", async () => {
-    const cdn = "https://cdnfhnfile.115cdn.net/video";
+    const cdn = "https://media.example/video";
     // The server's private RSA key is unavailable; the independent exported
     // m115 golden vector exercises the real decoder, this stub isolates the UA.
     vi.spyOn(cipher, "m115Decode").mockReturnValue(new TextEncoder().encode(`{"${fileId}":{"fid":${fileId},"url":{"url":"${cdn}"}}}`));
@@ -66,9 +66,9 @@ describe("six-provider direct link resolution", () => {
       expect(new URLSearchParams(req.body).get("data")).toBeTruthy();
       return jsonReply({ state: true, data: "placeholder ciphertext" });
     });
-    await expect(resolveDirectLink({ ...base, http, credential: { provider: "115", credentialEpoch: 1, cookie: "UID=owner" } })).resolves.toMatchObject({
-      url: cdn, userAgentBound: true, headers: { Cookie: "UID=owner", "User-Agent": playerUserAgent }, overlay: null,
-    });
+    const link = await resolveDirectLink({ ...base, http, credential: { provider: "115", credentialEpoch: 1, cookie: "UID=owner" } });
+    expect(link).toMatchObject({ url: cdn, userAgentBound: true, supportsRedirect: true, overlay: null });
+    expect(link.headers).toEqual({ "User-Agent": playerUserAgent });
     expect(http).toHaveBeenCalledTimes(2);
   });
 
@@ -186,6 +186,19 @@ describe("six-provider direct link resolution", () => {
     await expect(resolveDirectLink({ ...base, credential, http: async () => jsonReply({ code: 0, data: { signedURL: "http://127.0.0.1/" } }) })).rejects.toMatchObject({ code: "protocol" });
   });
 
+  it.each(["http", "beforeRefresh", "onDurableRotation"] as const)("normalizes an untrusted typed error from %s", async source => {
+    const credential = { provider: "guangya", credentialEpoch: 1, accessToken: "current", refreshToken: "refresh" } as const;
+    const fail = () => { throw new DirectPlayError("auth", "private provider diagnostic"); };
+    const http: DirectPlayHttp = async request => {
+      if (source === "http") return fail();
+      return request.url.endsWith("/v1/auth/token") ? jsonReply({ access_token: "next", refresh_token: "next-refresh" }) : jsonReply({ code: 110 });
+    };
+    await expect(resolveDirectLink({ ...base, credential, http,
+      beforeRefresh: async () => source === "beforeRefresh" ? fail() : null,
+      onDurableRotation: async () => fail(),
+    })).rejects.toMatchObject({ code: "auth", message: "Drive rejected its credential" });
+  });
+
   it("forwards 302 Location but does not read its body, and sniffs untyped JSON before a bounded read", async () => {
     const cancel = vi.fn();
     const native = vi.fn(async () => new Response(new ReadableStream({ cancel }), { status: 302, headers: { Location: cdn } }));
@@ -276,6 +289,39 @@ it("clears auth fast-failure for a different synced pair at the same epoch", asy
   await broker.onReplicaDriveChanged(driveKey, 1);
   expect(await local.getHealth(driveKey)).toEqual({ state: "ready", epoch: 1 });
   await expect(play()).resolves.toMatchObject({ headers: {} });
+});
+
+it.each([undefined, 250])("retries transient auth after the cooldown (%s) without a new synced credential", async cooldown => {
+  const driveKey = "quark:example-uid";
+  const store = createMemoryReplicaStore();
+  const local = new LocalDriveState();
+  let time = nowMs;
+  let serviceReady = false;
+  await authorReplicaRecord({ store, coll: "drive", logicalKey: driveKey, deviceId: "phone", nowMs,
+    payload: makeDrive("quark", { cookie: "__uid=owner" }),
+  });
+  const http = vi.fn(async () => serviceReady ? jsonReply({ code: 0, data: [{ download_url: "https://dl.drive.quark.cn/video" }] }) : jsonReply({}, 401));
+  const pullNow = vi.fn();
+  const broker = createDirectPlayBroker({ store, local, http, deviceId: "phone", pullNow, pushNow: vi.fn(), peerBackoffMs: [],
+    nowMs: () => time, ...(cooldown === undefined ? {} : { reauthCooldownMs: cooldown }),
+  });
+  const play = () => broker.resolve({ ...base, driveKey });
+  await expect(play()).rejects.toMatchObject({ code: "auth" });
+  expect(await local.getHealth(driveKey)).toMatchObject({ state: "reauth_required", checkedAtMs: nowMs });
+  serviceReady = true;
+  time += (cooldown ?? 60_000) - 1;
+  await expect(play()).rejects.toMatchObject({ code: "auth" });
+  expect(pullNow).toHaveBeenCalledOnce();
+  expect(http).toHaveBeenCalledOnce();
+  time++;
+  await expect(play()).resolves.toMatchObject({ url: "https://dl.drive.quark.cn/video" });
+  expect(await local.getHealth(driveKey)).toEqual({ state: "ready", epoch: 1 });
+  expect(http).toHaveBeenCalledTimes(2);
+  await local.setHealth(driveKey, { state: "reauth_required", epoch: 1,
+    credentialHash: await credentialFingerprint({ provider: "quark", credentialEpoch: 1, cookie: "__uid=owner" }),
+  });
+  await expect(play()).resolves.toMatchObject({ url: "https://dl.drive.quark.cn/video" });
+  expect(http).toHaveBeenCalledTimes(3);
 });
 
 it("drops a same-epoch cookie overlay when the underlying credential is replaced", async () => {

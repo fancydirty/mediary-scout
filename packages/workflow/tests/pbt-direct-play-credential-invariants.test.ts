@@ -3,7 +3,7 @@ import { expect, it, vi } from "vitest";
 import { createDirectPlayBroker, resolveDirectLink, type DirectPlayHttp, type DirectPlayHttpRequest } from "../src/direct-play/index.js";
 import { createInProcessSyncWorker, createMemoryReplicaStore } from "../src/mobile-testing/index.js";
 import {
-  authorDriveCredentialRotation, authorReplicaRecord, deriveVaultKeys, EnvelopeReplicaAdapter, MediarySyncHttpClient, runSyncCycle,
+  authorDriveCredentialRotation, authorReplicaRecord, deriveVaultKeys, EnvelopeReplicaAdapter, MediarySyncHttpClient, parseSyncedDriveCredential, runSyncCycle,
   type ReplicaStore,
 } from "../src/sync/index.js";
 import { access, guangyaLink, jsonReply, LocalDriveState, makeDrive, nowMs } from "./fixtures/mobile-core.js";
@@ -40,12 +40,12 @@ it("I1: Guangya waits for the durable CAS before placing a rotated token in a ne
       expect(row?.envelope.payload?.credential).toContain(newToken);
       return guangyaLink();
     });
-    const playback = resolveDirectLink({ ...base, http,
-      credential: { provider: "guangya", credentialEpoch, accessToken: "expired", refreshToken: "single-use", deviceId: "device" },
+    const credential = { provider: "guangya", credentialEpoch, accessToken: "expired", refreshToken: "single-use", deviceId: "device" } as const;
+    const playback = resolveDirectLink({ ...base, http, credential,
       onDurableRotation: async (rotated, expectedEpoch) => {
         firstRefreshAttempt.resolve();
         await mayPersist.promise;
-        const result = await authorDriveCredentialRotation({ store, driveKey, deviceId, expectedEpoch, nowMs, rotated });
+        const result = await authorDriveCredentialRotation({ store, driveKey, deviceId, expectedEpoch, expectedCredential: credential, nowMs, rotated });
         if (result.status !== "rotated") throw new Error("unexpected race");
         return result.epoch;
       },
@@ -88,8 +88,9 @@ it("I3: concurrent refreshes advance the replica epoch exactly once, regardless 
   await fc.assert(fc.asyncProperty(epoch, fc.array(token, { minLength: 2, maxLength: 8 }), async (credentialEpoch, attempts) => {
     const store = createMemoryReplicaStore();
     const first = await guangyaRecord(store, credentialEpoch);
+    const expectedCredential = parseSyncedDriveCredential(first.envelope.payload!)!;
     const results = await Promise.all(attempts.map((id, i) => authorDriveCredentialRotation({
-      store, deviceId, driveKey, expectedEpoch: credentialEpoch, rotated: { accessToken: `token-${id}` }, nowMs: nowMs - i - 1,
+      store, deviceId, driveKey, expectedEpoch: credentialEpoch, expectedCredential, rotated: { accessToken: `token-${id}` }, nowMs: nowMs - i - 1,
     })));
     expect(results.map(result => result.status)).toEqual(["rotated", ...attempts.slice(1).map(() => "superseded")]);
     expect(results.every(result => result.epoch === credentialEpoch + 1)).toBe(true);
@@ -97,6 +98,29 @@ it("I3: concurrent refreshes advance the replica epoch exactly once, regardless 
     expect(row.envelope.hlc > first.envelope.hlc).toBe(true);
     expect(row.envelope.payload?.credentialEpoch).toBe(credentialEpoch + 1);
     expect(JSON.parse(row.envelope.payload?.credential ?? "{}")).toMatchObject({ accessToken: `token-${attempts[0]}`, meta: { credentialEpoch: credentialEpoch + 1 } });
+  }), { seed, numRuns: 100 });
+});
+
+it("cannot rotate a credential without the initiating snapshot even when called from JS", async () => {
+  const store = createMemoryReplicaStore();
+  const row = await guangyaRecord(store, 1);
+  const invalid = { store, deviceId, driveKey, expectedEpoch: 1, rotated: { accessToken: "new" } };
+  // Simulate a JS caller that bypasses the type requirement.
+  await expect(Promise.resolve().then(() => authorDriveCredentialRotation(invalid as Parameters<typeof authorDriveCredentialRotation>[0])))
+    .rejects.toThrow(TypeError);
+  expect(await store.read(tx => tx.getRecord("drive", driveKey))).toEqual(row);
+});
+
+it("never rotates a same-epoch CRDT winner using its predecessor's refresh result", async () => {
+  await fc.assert(fc.asyncProperty(epoch, token, async (credentialEpoch, suffix) => {
+    const store = createMemoryReplicaStore();
+    const source = await guangyaRecord(store, credentialEpoch);
+    const expectedCredential = parseSyncedDriveCredential(source.envelope.payload!)!;
+    const winner = await guangyaRecord(store, credentialEpoch, `winner-${suffix}`);
+    await expect(authorDriveCredentialRotation({ store, deviceId, driveKey, expectedEpoch: credentialEpoch, expectedCredential,
+      rotated: { accessToken: `losing-refresh-${suffix}` },
+    })).resolves.toEqual({ status: "superseded", epoch: credentialEpoch });
+    expect(await store.read(tx => tx.getRecord("drive", driveKey))).toEqual(winner);
   }), { seed, numRuns: 100 });
 });
 

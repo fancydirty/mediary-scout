@@ -37,7 +37,7 @@ async function incoming(key: string, payload: string) {
 }
 
 describe("portable envelope replica", () => {
-  it("guards the whole page atomically and leaves the other row, blob and checkpoint untouched on a local race", async () => {
+  it("guards records and checkpoint on a local race while allowing staged immutable bytes in cache", async () => {
     const { adapter, store, blobs } = replica();
     const changed = await authorReplicaRecord({ store, ...author, coll: "setting", logicalKey: "b", payload: "local" });
     const observed = await adapter.loadCheckpoint();
@@ -48,7 +48,22 @@ describe("portable envelope replica", () => {
     expect(await adapter.getLocalRecord("setting", "a")).toBeNull();
     expect(await adapter.getLocalRecord("setting", "b")).toEqual(changed);
     expect(await adapter.loadCheckpoint()).toEqual(observed);
-    expect(await blobs.read("digest")).toBeNull();
+    expect(await blobs.read("digest")).toEqual(Uint8Array.of(1));
+  });
+
+  it("does not hold the replica write lock during cache IO", async () => {
+    const { store, blobs } = replica();
+    const write = vi.spyOn(store, "write");
+    const adapter = new EnvelopeReplicaAdapter({ store, ...author, blobs: {
+      read: blobs.read,
+      async put(sha, bytes) {
+        expect(write).not.toHaveBeenCalled();
+        await blobs.put(sha, bytes);
+        await authorReplicaRecord({ store, ...author, coll: "setting", logicalKey: "duringIO", payload: true });
+      },
+    } });
+    await adapter.applyRemoteBatch({ ...empty, blobs: [{ sha256: "new", bytes: Uint8Array.of(1) }] });
+    expect(await adapter.getLocalRecord("setting", "duringIO")).toMatchObject({ envelope: { payload: true } });
   });
 
   it("rolls back rows and checkpoint when a transactional projector fails", async () => {
@@ -127,12 +142,55 @@ describe("portable envelope replica", () => {
     expect(await adapter.listDirtyRecords()).toEqual(dirty);
   });
 
+  it("uses a content-specific copy when the original path was deleted, but honors deletion of that copy on replay", async () => {
+    const { adapter, store } = replica();
+    const path = "memories/watch-conflict-remote00.md";
+    const conflict = { conflictCopyPath: path, losingContent: "first branch", losingHlc: hlc, losingDeviceId: "remote" };
+    await adapter.applyRemoteBatch({ ...empty, workspaceConflicts: [conflict] });
+    const remove = (logicalKey: string) => authorReplicaRecord({ store, ...author, coll: "workspace", logicalKey, deleted: true });
+    const firstTombstone = await remove(path);
+    conflict.losingContent = "different branch";
+    const digest = await sha256Hex(conflict.losingContent);
+    const secondPath = `memories/watch-conflict-remote00-${digest.slice(0, 12)}.md`;
+    await adapter.applyRemoteBatch({ ...empty, workspaceConflicts: [conflict] });
+    expect(await adapter.getLocalRecord("workspace", path)).toEqual(firstTombstone);
+    expect(await adapter.getLocalRecord("workspace", secondPath)).toMatchObject({ envelope: { deleted: false, payload: { content: conflict.losingContent } } });
+    const secondTombstone = await remove(secondPath);
+    await adapter.applyRemoteBatch({ ...empty, workspaceConflicts: [conflict] });
+    expect(await adapter.getLocalRecord("workspace", secondPath)).toEqual(secondTombstone);
+    expect(await adapter.listDirtyRecords()).toHaveLength(2);
+  });
+
+  it.each([1, 2])("reclaims a real mailbox subtitle blob only after the last of %s references is removed", async count => {
+    const { worker, keys, client } = await wire();
+    const local = replica();
+    const bytes = Uint8Array.of(1, 2, 3);
+    const sha256 = await sha256Hex(bytes);
+    await local.blobs.put(sha256, bytes);
+    const refs = Array.from({ length: count }, (_, i) => ({ store: local.store, ...author, coll: "subtitle" as const,
+      logicalKey: `movie:${i}:s0:MOVIE:${sha256}`,
+      payload: { mediaType: "movie", tmdbId: i, sha256, fileName: "test.srt" } as SubtitlePayload,
+    }));
+    for (const ref of refs) await authorReplicaRecord(ref);
+    const sync = () => runSyncCycle({ ...local, keys, client });
+    await sync();
+    expect(worker.blobs.size).toBe(1);
+    for (const [i, { payload: _payload, ...ref }] of refs.entries()) {
+      const tombstone = await authorReplicaRecord({ ...ref, deleted: true });
+      const last = i === refs.length - 1;
+      expect(tombstone.reclaimBlobSha256).toBe(last ? sha256 : undefined);
+      await sync();
+      expect(worker.blobs.size).toBe(last ? 0 : 1);
+    }
+  });
+
   it("only rotates durable tokens and preserves both epochs and other credential fields", async () => {
     const { adapter, store } = replica();
     const payload = makeDrive("tianyi", { accessToken: "old", refreshToken: "old refresh", sson: "keep sso", sessionKey: "private", sessionSecret: "private" }, 3);
     const driveKey = "tianyi:example-uid";
     await authorReplicaRecord({ store, ...author, coll: "drive", logicalKey: driveKey, payload });
-    const rotate = (expectedEpoch: number) => authorDriveCredentialRotation({ store, ...author, driveKey, expectedEpoch, rotated: { accessToken: "new" } });
+    const expectedCredential = parseSyncedDriveCredential(payload)!;
+    const rotate = (expectedEpoch: number) => authorDriveCredentialRotation({ store, ...author, driveKey, expectedEpoch, expectedCredential, rotated: { accessToken: "new" } });
     await expect(rotate(3)).resolves.toEqual({ status: "rotated", epoch: 4 });
     await expect(rotate(3)).resolves.toEqual({ status: "superseded", epoch: 4 });
     const stored = (await adapter.getLocalRecord("drive", driveKey))!.envelope.payload!;

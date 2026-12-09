@@ -44,6 +44,30 @@ it("never rolls the stored HLC backwards when clock, checkpoint and local author
   }), { numRuns: 100, seed });
 });
 
+it("replays new conflicts after a deletion, but never restores a deleted digest-specific copy", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.string({ maxLength: 40 }), { minLength: 1, maxLength: 6 }), async notes => {
+    const store = createMemoryReplicaStore();
+    const adapter = new EnvelopeReplicaAdapter({ store, deviceId });
+    const path = "memories/watch-conflict-peer.md";
+    const apply = (losingContent: string) => adapter.applyRemoteBatch({ records: [], blobs: [], checkpoint: { cursor: 1, hlc: clock(1) },
+      workspaceConflicts: [{ conflictCopyPath: path, losingContent, losingHlc: clock(0), losingDeviceId: "peer" }],
+    });
+    const remove = (logicalKey: string) => authorReplicaRecord({ store, coll: "workspace", logicalKey, deviceId, deleted: true });
+    await apply("first note");
+    await remove(path);
+    for (const [i, note] of notes.entries()) {
+      const content = `${i}:${note}`;
+      const digestPath = `memories/watch-conflict-peer-${(await sha256Hex(content)).slice(0, 12)}.md`;
+      await apply(content);
+      expect(await adapter.getLocalRecord("workspace", digestPath)).toMatchObject({ envelope: { payload: { content } } });
+      await remove(digestPath);
+      const before = await adapter.listDirtyRecords();
+      await apply(content);
+      expect(await adapter.listDirtyRecords()).toEqual(before);
+    }
+  }), { numRuns: 100, seed });
+});
+
 it("a deferred R2 body never blocks acceptance of its subtitle envelope", async () => {
   await fc.assert(fc.asyncProperty(fc.uint8Array({ minLength: 1, maxLength: 80 }), async bytes => {
     const worker = createInProcessSyncWorker({ clock: () => 1_800_000_000_000 });

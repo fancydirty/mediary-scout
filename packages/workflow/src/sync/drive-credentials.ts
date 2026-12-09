@@ -61,10 +61,11 @@ export type DriveRotationResult = { status: "rotated"; epoch: number } | { statu
 export function authorDriveCredentialRotation(input: {
   store: ReplicaStore; driveKey: string; expectedEpoch: number; deviceId: string; nowMs?: number; rotated: DriveTokenRotation;
   /** Check the initiating credential as well: concurrent peers can tie on epoch. */
-  expectedCredential?: SyncedDriveCredential;
+  expectedCredential: SyncedDriveCredential;
 }): Promise<DriveRotationResult> {
   const { store, driveKey, expectedEpoch, expectedCredential, rotated, ...author } = input;
   if (!validEpoch(expectedEpoch) || expectedEpoch === Number.MAX_SAFE_INTEGER) throw new RangeError("Invalid drive rotation epoch");
+  if (!expectedCredential) throw new TypeError("Drive rotation needs its initiating credential");
   return store.write(async writer => {
     const row = await writer.getRecord("drive", driveKey);
     const payload = row?.envelope.payload;
@@ -72,7 +73,7 @@ export function authorDriveCredentialRotation(input: {
       return { status: "superseded", epoch: payload?.credentialEpoch ?? null };
     }
     const current = parseSyncedDriveCredential(payload);
-    if (expectedCredential && canonicalJsonStringify(current) !== canonicalJsonStringify(expectedCredential)) {
+    if (canonicalJsonStringify(current) !== canonicalJsonStringify(expectedCredential)) {
       return { status: "superseded", epoch: payload.credentialEpoch };
     }
     if (!current || (current.provider !== "guangya" && current.provider !== "tianyi") ||

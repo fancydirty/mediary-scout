@@ -153,7 +153,7 @@ export function assertSafeExternalHttpUrl(rawUrl: string, errorPrefix: string): 
     throw new Error(`${errorPrefix}: download URL must not contain embedded credentials`);
   }
   const host = normalizeHostname(parsed.hostname);
-  if (isBlockedInternalHostname(host) || (detectIpVersion(host) !== 0 && isPrivateOrReservedIp(host))) {
+  if (detectIpVersion(host) === 0 ? !isPublicFqdnHostname(host) : isPrivateOrReservedIp(host)) {
     throw new Error(`${errorPrefix}: disallowed private/internal download host ${host}`);
   }
   return parsed.toString();

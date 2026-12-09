@@ -44,9 +44,9 @@ export interface SyncStorageAdapter {
   loadCheckpoint(): Promise<SyncCheckpoint>;
   getLocalRecord(coll: SyncCollection, logicalKey: string): Promise<LocalSyncRecord | null>;
   /**
-   * Atomic apply callback: guard expectedLocalHash before storing records (including mergeState),
-   * verified blobs, workspace conflict copies and the checkpoint (including incarnation). A conflict copy must not replace
-   * unrelated existing content at that path; replay of the same copy should be harmless.
+   * Guard expectedLocalHash before atomically storing records (including mergeState), workspace conflict copies,
+   * and the checkpoint (including incarnation). Verified, immutable blobs may be staged before the transaction.
+   * A conflict copy must not replace unrelated content; replay of the same copy should be harmless.
    */
   applyRemoteBatch(batch: SyncApplyBatch): Promise<void>;
   /** Return at most one snapshot per (collection, logical key). Lease writes use the lease API. */

@@ -693,6 +693,7 @@ describe("OCR hardening regressions (cipher, SSRF, transport errors, Set-Cookie)
     expect(() => assertSafeExternalHttpUrl("http://169.254.169.254.nip.io/latest/meta-data/", "TEST")).toThrow(/private\/internal/);
     expect(() => assertSafeExternalHttpUrl("http://127.0.0.1.sslip.io/secret", "TEST")).toThrow(/private\/internal/);
     expect(() => assertSafeExternalHttpUrl("http://router.lan/admin", "TEST")).toThrow(/private\/internal/);
+    expect(() => assertSafeExternalHttpUrl("http://nas/video.mkv", "TEST")).toThrow(/private\/internal/);
     expect(isPrivateOrReservedIp("192.0.2.1")).toBe(true);
     expect(isPrivateOrReservedIp("198.51.100.1")).toBe(true);
     expect(isPrivateOrReservedIp("203.0.113.1")).toBe(true);

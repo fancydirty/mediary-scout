@@ -3,6 +3,7 @@ import { withRequestTimeout } from "../fetch-with-timeout.js";
 import { utf8Decode, utf8Encode } from "../portable-bytes.js";
 import { assertSafeExternalHttpUrl } from "../safe-url.js";
 import { declaredByteLength } from "../web-response.js";
+import { safePlayError } from "./errors.js";
 import { DirectPlayError, type DirectPlayHttp, type DirectPlayHttpRequest, type DirectPlayHttpResponse } from "./types.js";
 
 type FetchResponse = {
@@ -14,7 +15,7 @@ type FetchResponse = {
 };
 type FetchTransport = (url: string, init: RequestInit) => Promise<FetchResponse>;
 
-const responseTooLarge = () => new DirectPlayError("protocol", "Drive response exceeds its size limit");
+const responseTooLarge = () => safePlayError("protocol", "Drive response exceeds its size limit");
 const utf8Bom = [0xef, 0xbb, 0xbf];
 const whitespace = (byte: number) => byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d;
 
@@ -37,7 +38,7 @@ export function createFetchDirectPlayHttp(transport: FetchTransport = (url, init
     }
     if (response.redirected || status === 0) {
       cancel();
-      throw new DirectPlayError("protocol", "Drive transport did not expose a manual redirect");
+      throw safePlayError("protocol", "Drive transport did not expose a manual redirect");
     }
     const contentType = headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
     const isControl = contentType === "application/json" || contentType?.endsWith("+json") || contentType?.startsWith("text/");
@@ -123,21 +124,21 @@ export function bindDriveHttp(http: DirectPlayHttp, external?: AbortSignal) {
         http({ ...request, url, signal, credentials: "omit", redirect: "manual" }));
     } catch (error) {
       if (error instanceof DirectPlayError) throw error;
-      throw new DirectPlayError("transport", "Drive request failed or was interrupted");
+      throw safePlayError("transport", "Drive request failed or was interrupted");
     }
     if (!Number.isInteger(response.status) || response.status < 200 || response.status > 599 ||
       typeof response.text !== "string" || response.text.length > request.maxBodyBytes || utf8Encode(response.text).byteLength > request.maxBodyBytes) {
-      throw new DirectPlayError("protocol", "Invalid drive response");
+      throw safePlayError("protocol", "Invalid drive response");
     }
     if (response.status === 408 || response.status === 425 || response.status === 429 || response.status >= 500) {
-      throw new DirectPlayError("transport", "Drive service temporarily unavailable");
+      throw safePlayError("transport", "Drive service temporarily unavailable");
     }
     return response;
   };
   const api = async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string; timeoutMs?: number }) => {
     const { timeoutMs = DEFAULT_TIMEOUT_MS, ...request } = init;
     const reply = await send(url, { ...request, destination: "provider_api", readBody: "text", maxBodyBytes: API_BODY_LIMIT }, timeoutMs);
-    if (reply.status >= 300 && reply.status < 400) throw new DirectPlayError("protocol", "Unexpected drive API redirect");
+    if (reply.status >= 300 && reply.status < 400) throw safePlayError("protocol", "Unexpected drive API redirect");
     return reply;
   };
   const manualGet: DriveManualGet = async input => {

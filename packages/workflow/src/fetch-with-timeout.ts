@@ -57,16 +57,27 @@ export async function withRequestTimeout<T>(timeoutMs: number, external: AbortSi
   }
 }
 
+function cancelUnreadBody(response: Response): void {
+  const body = response.body;
+  if (body && !body.locked) {
+    try { void body.cancel().catch(() => undefined); } catch { /* cancellation is best effort */ }
+  }
+}
+
 export function withResponseBodyTimeout<T>(url: string, init: RequestInit, timeoutMs: number,
   read: (response: Response) => Promise<T>, transport: WebFetch = (target, request) => fetch(target, request)): Promise<T> {
   return withRequestTimeout(timeoutMs, init.signal, async signal => {
     const response = await transport(url, { ...init, signal });
+    const cancel = () => cancelUnreadBody(response);
+    signal.addEventListener("abort", cancel, { once: true });
     try {
       if (signal.aborted) throw signal.reason;
       return await read(response);
     } catch (error) {
-      if (response.body && !response.body.locked) void response.body.cancel().catch(() => undefined);
+      cancel();
       throw error;
+    } finally {
+      signal.removeEventListener("abort", cancel);
     }
   });
 }
@@ -99,7 +110,7 @@ export async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs
         } finally {
           // A different reader/clone already using the native stream still
           // needs its deadline. Unconsumed/streamed bodies are bounded by it.
-          if (ownsDeadline && !finished) {
+          if (ownsDeadline && !finished && (target.bodyUsed || !target.body)) {
             finished = true;
             if (--pendingBranches === 0) deadline.close();
           }
@@ -109,7 +120,13 @@ export async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs
     } });
   };
   try {
-    return wrap(await deadline.run(() => fetch(url, { ...init, signal: deadline.signal })));
+    return wrap(await deadline.run(() => fetch(url, { ...init, signal: deadline.signal }).then(response => {
+      if (deadline.signal.aborted) {
+        cancelUnreadBody(response);
+        throw deadline.signal.reason;
+      }
+      return response;
+    })));
   } catch (error) {
     deadline.close();
     throw error;

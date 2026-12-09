@@ -8,6 +8,7 @@ import type { DriveTokenRotation, SyncedDriveCredential } from "../sync/drive-cr
 import { canonicalJsonStringify } from "../sync/json.js";
 import { sha256Hex } from "../sync/key.js";
 import { TianyiClient, isTianyiAuthError } from "../tianyi-client.js";
+import { publicPlayError, safePlayError } from "./errors.js";
 import { bindDriveHttp, responseCookies } from "./http-adapters.js";
 import { DirectPlayError, type DirectPlayHttpResponse, type DirectPlayLink, type ResolveDirectLinkOptions, type RotatingDriveCredential, type VolatileOverlay } from "./types.js";
 
@@ -41,11 +42,11 @@ function cookieDelta(base: string, effective: string): NonNullable<VolatileOverl
 }
 
 function parseReply(reply: DirectPlayHttpResponse, parse: (text: string) => unknown = JSON.parse): unknown {
-  if (reply.status === 401) throw new DirectPlayError("auth", "Drive rejected its credential");
+  if (reply.status === 401) throw safePlayError("auth", "Drive rejected its credential");
   try {
     return parse(reply.text);
   } catch {
-    throw new DirectPlayError("protocol", "Drive returned an invalid JSON response");
+    throw safePlayError("protocol", "Drive returned an invalid JSON response");
   }
 }
 
@@ -64,10 +65,10 @@ function tokenHooks(options: ResolveDirectLinkOptions, initial: RotatingDriveCre
     async persist(rotated: DriveTokenRotation) {
       const refreshToken = rotated.refreshToken || current.refreshToken;
       if (rotated.accessToken === current.accessToken && refreshToken === current.refreshToken) return;
-      if (!options.onDurableRotation) throw new DirectPlayError("auth", "Drive rotation needs a durable credential writer");
+      if (!options.onDurableRotation) throw safePlayError("auth", "Drive rotation needs a durable credential writer");
       const epoch = await options.onDurableRotation({ accessToken: rotated.accessToken, ...(refreshToken ? { refreshToken } : {}) }, current.credentialEpoch);
       if (!Number.isSafeInteger(epoch) || epoch !== current.credentialEpoch + 1) {
-        throw new DirectPlayError("protocol", "Drive rotation returned an invalid epoch");
+        throw safePlayError("protocol", "Drive rotation returned an invalid epoch");
       }
       current = { ...current, credentialEpoch: epoch, accessToken: rotated.accessToken,
         ...(refreshToken ? { refreshToken } : {}),
@@ -83,7 +84,7 @@ async function resolve(options: ResolveDirectLinkOptions): Promise<DirectPlayLin
   // Once a token-consuming operation is sent, allow its reply (and the
   // durable write) to finish under its own deadline even if playback stops.
   const rotateRequest: typeof api = (url, init) => {
-    if (options.signal?.aborted) throw new DirectPlayError("transport", "Drive request was interrupted");
+    if (options.signal?.aborted) throw safePlayError("transport", "Drive request was interrupted");
     return rotationApi(url, init);
   };
   let overlay = options.overlay?.durableEpoch === credential.credentialEpoch ? options.overlay : null;
@@ -92,7 +93,7 @@ async function resolve(options: ResolveDirectLinkOptions): Promise<DirectPlayLin
     case "quark": case "uc": {
       const profile = credential.provider === "quark" ? QUARK_PROFILE : UC_PROFILE;
       const getLink = async (cookie: string) => {
-        if (!cookie) throw new DirectPlayError("auth", "Volatile cookies expired");
+        if (!cookie) throw safePlayError("auth", "Volatile cookies expired");
         return new QuarkCookieClient({
           cookie, profile, credentials: "omit",
           fetchDownloadResponse: async (url, init) => {
@@ -113,17 +114,17 @@ async function resolve(options: ResolveDirectLinkOptions): Promise<DirectPlayLin
       } : null };
     }
     case "115": {
-      if (!playerUserAgent.trim() || /[\r\n\0]/.test(playerUserAgent)) throw new DirectPlayError("protocol", "A valid player User-Agent is required for 115");
+      if (!playerUserAgent.trim() || /[\r\n\0]/.test(playerUserAgent)) throw safePlayError("protocol", "A valid player User-Agent is required for 115");
       const client = new Pan115CookieClient({ cookie: credential.cookie, userAgent: playerUserAgent,
         fetchJson: async (url, init) => parseReply(await api(url, init), parsePan115Json),
       });
       const link = await client.getDownloadUrl({ fileId, userAgent: playerUserAgent });
-      return { ...link, headers: { ...link.headers, Cookie: credential.cookie }, supportsRedirect: false, overlay: null };
+      return { ...link, overlay: null };
     }
     case "123": {
       const client = new Pan123Client({ token: credential.token, manualGet, fetchImpl: async (url, init) => {
         const { status, text } = await api(url, init);
-        if (status === 401) throw new DirectPlayError("auth", "123 rejected its credential");
+        if (status === 401) throw safePlayError("auth", "123 rejected its credential");
         return { status, text };
       } });
       return { ...await client.getDownloadUrl({ fileId }), overlay: null };
@@ -176,11 +177,12 @@ async function resolve(options: ResolveDirectLinkOptions): Promise<DirectPlayLin
 
 // The player must scope these credentials to the returned origin, and drop
 // them on cross-origin redirects. Do not hand out cookies for arbitrary URLs.
+const cookieDomains = new Map([["quark", "quark.cn"], ["uc", "uc.cn"]]);
 function assertCookieDestination(raw: string, provider: ResolveDirectLinkOptions["credential"]["provider"]): void {
-  const suffixes = provider === "115" ? ["115.com", "115cdn.com", "115cdn.net"] : provider === "quark" ? ["quark.cn"] : provider === "uc" ? ["uc.cn"] : [];
+  const domain = cookieDomains.get(provider);
   const { protocol, hostname, port } = new URL(raw);
-  if (protocol !== "https:" || port || !suffixes.some(domain => hostname === domain || hostname.endsWith(`.${domain}`))) {
-    throw new DirectPlayError("protocol", "Drive download URL is outside the credential's HTTPS scope");
+  if (protocol !== "https:" || port || !domain || (hostname !== domain && !hostname.endsWith(`.${domain}`))) {
+    throw safePlayError("protocol", "Drive download URL is outside the credential's HTTPS scope");
   }
 }
 
@@ -190,19 +192,19 @@ export async function resolveDirectLink(options: ResolveDirectLinkOptions): Prom
   }
   try {
     const link = await resolve(options);
-    if (options.signal?.aborted) throw new DirectPlayError("transport", "Drive request was interrupted");
+    if (options.signal?.aborted) throw safePlayError("transport", "Drive request was interrupted");
     const url = assertSafeExternalHttpUrl(link.url, "DIRECT_PLAY");
     if (link.headers.Cookie) assertCookieDestination(url, options.credential.provider);
     return { ...link, url };
   } catch (error) {
     // Only the known safe messages below cross the boundary. Provider errors
     // may echo signed URLs, headers or credential material.
-    if (error instanceof DirectPlayError) throw error;
+    if (error instanceof DirectPlayError) throw publicPlayError(error);
+    if (error instanceof Error && error.cause instanceof DirectPlayError) throw publicPlayError(error.cause);
     if (isQuarkAuthError(error) || isPan115AuthError(error) || isGuangYaAuthError(error) || isPan123AuthError(error) || isTianyiAuthError(error)) {
       throw new DirectPlayError("auth", "Drive rejected its credential");
     }
     if (isDriveFileNotFoundError(error)) throw new DirectPlayError("file_not_found", "Drive file no longer exists");
-    if (error instanceof Error && error.cause instanceof DirectPlayError) throw error.cause;
     throw new DirectPlayError("protocol", "Could not resolve a playable drive link");
   }
 }

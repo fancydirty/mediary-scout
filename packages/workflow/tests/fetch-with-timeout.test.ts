@@ -26,6 +26,46 @@ describe("portable request deadline", () => {
     expect(transport).toHaveBeenCalledTimes(1);
   });
 
+  it("cancels an unlocked stream even when the reader ignores abort forever", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    const read = vi.fn(never);
+    const transport = async () => new Response(new ReadableStream({ cancel }));
+    const error = expect(withResponseBodyTimeout("https://drive.example", {}, 10, read, transport)).rejects.toMatchObject({ name: "TimeoutError" });
+    await vi.advanceTimersByTimeAsync(10);
+    await error;
+    expect(read).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the fallback text read bounded after a non-consuming formData error", async () => {
+    vi.useFakeTimers();
+    const native = new Response(new ReadableStream(), { headers: { "Content-Type": "text/plain" } });
+    // Some adapters reject before taking the lock; Node versions differ.
+    Object.defineProperty(native, "formData", { configurable: true, value: () => { throw new TypeError("unsupported Content-Type"); } });
+    vi.stubGlobal("fetch", async () => native);
+    const response = await fetchWithTimeout("https://drive.example", {}, 10);
+    await expect(response.formData()).rejects.toBeInstanceOf(TypeError);
+    expect(native.bodyUsed).toBe(false);
+    const errors = Promise.allSettled([response.text()]);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(await Promise.race([errors, Promise.resolve("still reading")])).toEqual([
+      { status: "rejected", reason: expect.objectContaining({ name: "TimeoutError" }) },
+    ]);
+  });
+
+  it("cancels a late native fetch response after the header deadline", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    vi.stubGlobal("fetch", () => new Promise<Response>(resolve => {
+      setTimeout(() => resolve(new Response(new ReadableStream({ cancel }))), 20);
+    }));
+    const error = expect(fetchWithTimeout("https://drive.example", {}, 10)).rejects.toMatchObject({ name: "TimeoutError" });
+    await vi.advanceTimersByTimeAsync(20);
+    await error;
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it("returns TimeoutError for a real fetch body stalled after the headers", async () => {
     const server = createServer((_req, res) => { res.writeHead(200, { "Content-Type": "text/plain" }); res.write("partial"); });
     await new Promise<void>(resolve => { server.listen(0, "127.0.0.1", resolve); });

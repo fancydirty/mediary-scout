@@ -15,12 +15,22 @@ const MOBILE_ROOT = "/Volumes/ssd/projects/mediary-mobile";
 const DEFAULT_OUT = join(MOBILE_ROOT, "vendor/mediary-core");
 const MARKER = ".mediary-core-target";
 const PUBLICATION = ".mediary-core-publication";
+const LOCK = ".mediary-core-lock";
+const LOCK_NAME = /^\.mediary-core-lock(?:-[a-f0-9-]{36})?$/;
+const MANIFEST = "BUILD_INFO.json";
+const GENERATOR = "@mediary/core-exporter";
+const SCHEMA_VERSION = 1;
+const CORE_PATHS = ["packages/workflow", "workers/mediary-sync/schema.sql", "workers/mediary-sync/src", "scripts/export-mobile-core.mjs"];
 const SENTINEL = "__MEDIARY_CORE_TESTING_ONLY_DO_NOT_SHIP__";
 const LIMIT = 600 * 1024;
 const FILES = { sync: "sync/index.ts", "direct-play": "direct-play/index.ts", testing: "mobile-testing/index.ts" };
-const banned = new Set(["Buffer", "process", "require", "__dirname", "__filename"]);
+const banned = new Set(["Buffer", "process", "require", "__dirname", "__filename", "global"]);
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const json = value => `${JSON.stringify(value, null, 2)}\n`;
+const slash = path => path.split(sep).join("/");
+const manifestShape = info => info?.generator === GENERATOR && info.schemaVersion === SCHEMA_VERSION &&
+  info.files && typeof info.files === "object" && !Array.isArray(info.files);
+const differences = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(name => a[name] !== b[name]);
 
 /** Returns the relative imports (including re-exports) after verifying the AST. */
 export function assertPortableJavaScript(code, file, { testing = false } = {}) {
@@ -103,11 +113,57 @@ async function targetDir(raw, check) {
   return { requested, path, marker };
 }
 
+class ExportBusyError extends Error {
+  constructor() { super("Mobile core export is locked by another publisher"); }
+}
+
+async function lockOwner(path) {
+  const entry = await stat(path);
+  if (!entry) return null;
+  if (!entry.isFile()) throw new ExportBusyError();
+  let owner;
+  try { owner = JSON.parse(await readFile(path, "utf8")); }
+  catch (error) {
+    if (error.code === "ENOENT") return null;
+    if (error instanceof SyntaxError) throw new ExportBusyError();
+    throw error;
+  }
+  if (!Number.isSafeInteger(owner?.pid) || owner.pid < 1 || typeof owner.token !== "string" || !/^[a-f0-9-]{36}$/.test(owner.token)) {
+    throw new ExportBusyError();
+  }
+  return owner;
+}
+
+async function acquireLock(path) {
+  const owner = { pid: process.pid, token: randomUUID() };
+  for (;;) {
+    try {
+      await writeFile(path, json(owner), { flag: "wx" });
+      return () => rm(path);
+    } catch (error) { if (error.code !== "EEXIST") throw error; }
+    const stale = await lockOwner(path);
+    if (!stale) continue;
+    try { process.kill(stale.pid, 0); }
+    catch (error) {
+      if (error.code !== "ESRCH") throw new ExportBusyError();
+      // Serialize reclamation for this generation. A competing reaper can
+      // never unlink the replacement beneath a new, live publisher.
+      const releaseRecovery = await acquireLock(join(dirname(path), `${LOCK}-${stale.token}`));
+      try {
+        const current = await lockOwner(path);
+        if (current?.token === stale.token && current.pid === stale.pid) await rm(path);
+      } finally { await releaseRecovery(); }
+      continue;
+    }
+    throw new ExportBusyError();
+  }
+}
+
 async function inventory(directory, prefix = "", publishing = false) {
   const files = Object.create(null);
   for (const item of (await readdir(join(directory, prefix), { withFileTypes: true })).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
     const name = prefix + item.name;
-    if (name === MARKER || (publishing && name === PUBLICATION)) continue;
+    if (name === MARKER || LOCK_NAME.test(name) || (publishing && name === PUBLICATION)) continue;
     if (item.isDirectory()) Object.assign(files, await inventory(directory, `${name}/`));
     else if (item.isFile()) files[name] = sha(await readFile(join(directory, name)));
     else throw new Error(`Unexpected non-file in export ${name}`);
@@ -115,13 +171,17 @@ async function inventory(directory, prefix = "", publishing = false) {
   return files;
 }
 
+const RAW_SCHEMA = "\0mediary-sync-schema-raw:";
 const withRawSchema = {
   name: "mobile-test-worker-schema",
   resolveId(source, importer) {
-    if (importer && source.endsWith("/mediary-sync/schema.sql?raw")) return resolve(dirname(importer), source);
+    const normalized = source.replaceAll("\\", "/");
+    if (importer && normalized.endsWith("/mediary-sync/schema.sql?raw")) {
+      return RAW_SCHEMA + resolve(dirname(importer), normalized.slice(0, -4));
+    }
   },
   async load(id) {
-    if (id.endsWith("/mediary-sync/schema.sql?raw")) return `export default ${JSON.stringify(await readFile(id.slice(0, -4), "utf8"))};`;
+    if (id.startsWith(RAW_SCHEMA)) return `export default ${JSON.stringify(await readFile(id.slice(RAW_SCHEMA.length), "utf8"))};`;
   },
 };
 
@@ -139,7 +199,7 @@ async function bundle(directory) {
     const code = bytes.toString("utf8");
     if (testing && !code.includes(SENTINEL)) throw new Error("Testing export lost its sentinel");
     for (const specifier of assertPortableJavaScript(code, file, { testing })) {
-      const dep = relative(directory, resolve(directory, dirname(file), specifier));
+      const dep = slash(relative(directory, resolve(directory, dirname(file), specifier)));
       if (isAbsolute(dep) || !Object.hasOwn(files, dep) || !dep.endsWith(".js")) throw new Error(`${file}: invalid bundled dependency ${specifier}`);
     }
     if (!testing) portableBytes += bytes.byteLength;
@@ -155,9 +215,11 @@ async function bundle(directory) {
   await mkdir(join(directory, "fixtures"));
   await copyFile(join(ROOT, "packages/workflow/tests/fixtures/mobile-core-golden-vectors.json"), join(directory, "fixtures/golden-vectors.json"));
   const manifest = await inventory(directory);
-  const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
-  await writeFile(join(directory, "BUILD_INFO.json"), json({ commit, portableBytes, files: manifest }));
-  return portableBytes;
+  const git = (...args) => execFileSync("git", args, { cwd: ROOT, encoding: "utf8" }).trim();
+  const commit = git("rev-parse", "HEAD");
+  const dirty = git("status", "--porcelain", "--", ...CORE_PATHS) !== "";
+  await writeFile(join(directory, MANIFEST), json({ generator: GENERATOR, schemaVersion: SCHEMA_VERSION, commit, dirty, portableBytes, files: manifest }));
+  return { portableBytes, dirty };
 }
 
 async function publish(source, target, expected) {
@@ -181,15 +243,16 @@ async function publish(source, target, expected) {
   const planStat = await stat(planPath);
   if (planStat && !planStat.isFile()) throw new Error(`Invalid publication plan: ${planPath}`);
   const old = await stat(out) ? await inventory(out, "", true) : {};
-  const previous = Object.hasOwn(old, "BUILD_INFO.json") ? JSON.parse(await readFile(join(out, "BUILD_INFO.json"), "utf8")) : {};
+  const previous = Object.hasOwn(old, MANIFEST) ? JSON.parse(await readFile(join(out, MANIFEST), "utf8")) : null;
+  const ownsManifest = manifestShape(previous);
   const recovery = planStat ? JSON.parse(await readFile(planPath, "utf8")) : {};
-  const previouslyOwned = name => previous.files?.[name] === old[name] ||
+  const previouslyOwned = name => (ownsManifest && previous.files[name] === old[name]) ||
     (Array.isArray(recovery.files?.[name]) && recovery.files[name].includes(old[name]));
   for (const name of Object.keys(expected)) {
     const destination = await stat(join(out, name));
     // First exports may only claim absent files. Later exports must never
     // overwrite an unowned or manually edited file even in a marked folder.
-    const owned = name === "BUILD_INFO.json" ? typeof previous.commit === "string" : previouslyOwned(name);
+    const owned = name === MANIFEST ? ownsManifest : previouslyOwned(name);
     if (destination && (!destination.isFile() || !Object.hasOwn(old, name) || !owned)) {
       throw new Error(`Unexpected file in mobile export target: ${name}`);
     }
@@ -219,8 +282,8 @@ async function publish(source, target, expected) {
     }
   }
   const entries = new Set(Object.keys(FILES).flatMap(name => [`${name}.js`, `${name}.d.ts`]));
-  const others = Object.keys(expected).filter(name => !entries.has(name) && name !== "BUILD_INFO.json");
-  for (const name of [...others, ...entries, "BUILD_INFO.json"]) {
+  const others = Object.keys(expected).filter(name => !entries.has(name) && name !== MANIFEST);
+  for (const name of [...others, ...entries, MANIFEST]) {
     if (old[name] === expected[name]) continue;
     const destination = join(out, name);
     const temporary = join(staging, `${randomUUID()}.tmp`);
@@ -244,18 +307,27 @@ async function run(target, check) {
   // Keep staging on this repository's filesystem (works with an external SSD).
   const stagingRoot = join(ROOT, "node_modules/.cache");
   await mkdir(stagingRoot, { recursive: true });
-  const directory = await mkdtemp(join(stagingRoot, "mediary-mobile-core-"));
+  if (!check) await mkdir(out, { recursive: true });
+  const release = await acquireLock(join(out, LOCK));
+  let directory;
   try {
-    const portableBytes = await bundle(directory);
+    directory = await mkdtemp(join(stagingRoot, "mediary-mobile-core-"));
+    const { portableBytes, dirty } = await bundle(directory);
     const expected = await inventory(directory);
     if (check) {
       const actual = await inventory(out);
-      const different = [...new Set([...Object.keys(expected), ...Object.keys(actual)])].filter(name => expected[name] !== actual[name]);
+      const info = Object.hasOwn(actual, MANIFEST) ? JSON.parse(await readFile(join(out, MANIFEST), "utf8")) : null;
+      delete expected[MANIFEST];
+      delete actual[MANIFEST];
+      const different = differences(expected, actual);
+      if (!manifestShape(info) || info.portableBytes !== portableBytes || typeof info.dirty !== "boolean" ||
+          (!dirty && info.dirty) || differences(info.files, actual).length) different.unshift(MANIFEST);
       if (different.length) throw new Error(`Mobile core export is out of date: ${different.join(", ")}`);
     } else await publish(directory, target, expected);
     console.log(`@mediary/core ${check ? "verified" : "exported"}: ${portableBytes} bytes, AST gate passed (${out})`);
   } finally {
-    await rm(directory, { recursive: true, force: true });
+    try { if (directory) await rm(directory, { recursive: true, force: true }); }
+    finally { await release(); }
   }
 }
 
@@ -272,7 +344,11 @@ async function main() {
     active = true;
     while (dirty) {
       dirty = false;
-      try { await run(out, false); } catch (error) { console.error(error); }
+      try { await run(out, false); }
+      catch (error) {
+        if (error instanceof ExportBusyError) changed();
+        else console.error(error);
+      }
     }
     active = false;
   }

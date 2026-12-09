@@ -8,7 +8,8 @@ import { credentialFingerprint as fingerprint, resolveDirectLink } from "./resol
 import { DirectPlayError, type DirectPlayHttp, type DirectPlayLink, type RotatingDriveCredential, type VolatileOverlay } from "./types.js";
 
 export type DriveHealth = { state: "not_shared"; epoch: null } |
-  { state: "ready" | "awaiting_peer" | "reauth_required"; epoch: number; credentialHash?: string };
+  { state: "ready" | "awaiting_peer"; epoch: number; credentialHash?: string } |
+  { state: "reauth_required"; epoch: number; credentialHash?: string; checkedAtMs?: number };
 
 /** Device-private tables only. These values must never be used as sync rows. */
 export interface DirectPlayLocalState {
@@ -29,6 +30,7 @@ export interface DirectPlayBrokerOptions {
   networkTag?: string;
   peerPullTimeoutMs?: number;
   peerBackoffMs?: readonly number[];
+  reauthCooldownMs?: number;
   nowMs?: () => number;
 }
 
@@ -56,7 +58,8 @@ function localQueues() {
 const queuesByStore = new WeakMap<ReplicaStore, ReturnType<typeof localQueues>>();
 
 export function createDirectPlayBroker(options: DirectPlayBrokerOptions) {
-  const { store, deviceId, local, http, peerPullTimeoutMs = 1_500 } = options;
+  const { store, deviceId, local, http, peerPullTimeoutMs = 1_500, reauthCooldownMs = 60_000, nowMs: now = Date.now } = options;
+  if (!Number.isSafeInteger(reauthCooldownMs) || reauthCooldownMs < 0) throw new RangeError("Invalid reauthentication cooldown");
   const peerBackoffMs = [...(options.peerBackoffMs ?? [0, 150, 400])];
   if (!Number.isInteger(peerPullTimeoutMs) || peerPullTimeoutMs < 1 || peerPullTimeoutMs > 10_000 || peerBackoffMs.length > 5 ||
       peerBackoffMs.some(ms => !Number.isInteger(ms) || ms < 0 || ms > 5_000)) throw new RangeError("Invalid peer pull budget");
@@ -151,8 +154,10 @@ export function createDirectPlayBroker(options: DirectPlayBrokerOptions) {
       } else pendingRotations.delete(driveKey);
     }
     const health = await local.getHealth(driveKey);
+    const checkedAt = health?.state === "reauth_required" ? health.checkedAtMs : undefined;
+    const age = checkedAt === undefined ? Infinity : now() - checkedAt;
     if (health?.state === "reauth_required" && health.epoch === credential.credentialEpoch &&
-        (health.credentialHash === undefined || health.credentialHash === await fingerprint(credential))) {
+        age >= 0 && age < reauthCooldownMs && health.credentialHash === await fingerprint(credential)) {
       await pull(signal);
       const next = await readCredential(driveKey);
       if (!next) throw notShared();
@@ -212,7 +217,9 @@ export function createDirectPlayBroker(options: DirectPlayBrokerOptions) {
           }
         }
         if (!peer) {
-          await updateHealth(driveKey, { state: "reauth_required", epoch: used.credentialEpoch, credentialHash: await fingerprint(used) });
+          await updateHealth(driveKey, { state: "reauth_required", epoch: used.credentialEpoch,
+            credentialHash: await fingerprint(used), checkedAtMs: now(),
+          });
           peer = await freshAfter(used);
           if (!peer) throw reauth();
         }

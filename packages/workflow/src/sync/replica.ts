@@ -13,6 +13,8 @@ export interface ReplicaReader {
   getRecord<C extends SyncCollection>(coll: C, logicalKey: string): Promise<ReplicaRow<C> | null>;
   listDirtyRecords(): Promise<readonly ReplicaRow[]>;
   getCheckpoint(): Promise<SyncCheckpoint>;
+  /** Check live subtitle references; an empty exclusion checks all keys. */
+  isSubtitleBlobShared?(sha256: string, excludingLogicalKey: string): Promise<boolean>;
 }
 
 export interface ReplicaWriter extends ReplicaReader {
@@ -74,12 +76,15 @@ export class EnvelopeReplicaAdapter implements SyncStorageAdapter {
 
   async applyRemoteBatch(batch: SyncApplyBatch): Promise<void> {
     const { store, blobs, hooks, deviceId } = this.options;
+    // Immutable cache entries may outlive a failed apply. Stage them outside
+    // the transaction so slow cache IO cannot block local replica edits.
+    if (blobs) for (const { sha256, bytes } of batch.blobs) await blobs.put(sha256, bytes);
     await store.write(async writer => {
       const current = await writer.getCheckpoint();
       const { cursor, incarnation } = batch.checkpoint;
       if (cursor < current.cursor || (current.incarnation && incarnation && current.incarnation !== incarnation)) throw new ReplicaRaceError();
       let hlc = maxClock(current.hlc, batch.checkpoint.hlc);
-      // Check the whole page's preconditions before any projection or cache work.
+      // Check the whole page's preconditions before mutating the replica.
       for (const record of batch.records) {
         const existing = await writer.getRecord(record.coll, record.envelope.logicalKey);
         if ((existing?.localHash ?? null) !== record.expectedLocalHash) throw new ReplicaRaceError();
@@ -98,7 +103,8 @@ export class EnvelopeReplicaAdapter implements SyncStorageAdapter {
           const n = attempt > 1 ? `-${(attempt - 1).toString(36)}` : "";
           const path = attempt === 0 ? original : `memories/${stem.slice(0, 30 - n.length)}-${digest.slice(0, 12)}${n}.md`;
           const existing = await writer.getRecord("workspace", path);
-          if (existing?.envelope.deleted || existing?.envelope.payload?.content === content) break;
+          // Only digest-suffixed tombstones identify this branch's content.
+          if (existing?.envelope.payload?.content === content || (attempt > 0 && existing?.envelope.deleted)) break;
           if (existing) continue;
           await authorReplicaRecordInTransaction(writer, {
             coll: "workspace", logicalKey: path, deviceId, nowMs: 0, payload: { path, content, contentHash: digest },
@@ -106,7 +112,6 @@ export class EnvelopeReplicaAdapter implements SyncStorageAdapter {
           break;
         }
       }
-      if (blobs) for (const { sha256, bytes } of batch.blobs) await blobs.put(sha256, bytes);
       await hooks?.applyRemoteBatch?.(writer, batch);
     });
   }
@@ -122,6 +127,10 @@ export class EnvelopeReplicaAdapter implements SyncStorageAdapter {
   async hasBlob(sha256: string): Promise<boolean> {
     const bytes = await this.readBlob(sha256);
     return bytes !== null && await sha256Hex(bytes) === sha256;
+  }
+  async isBlobReferenced(sha256: string): Promise<boolean> {
+    // Without reference tracking, keep the blob rather than risk deleting it.
+    return this.options.store.read(async reader => await reader.isSubtitleBlobShared?.(sha256, "") !== false);
   }
 }
 
@@ -141,7 +150,7 @@ export function authorReplicaRecord<C extends SyncCollection>(input: ReplicaAuth
 export async function authorReplicaRecordInTransaction<C extends SyncCollection>(writer: ReplicaWriter, input: ReplicaAuthorInput<C>): Promise<ReplicaRow<C>> {
   const { coll, logicalKey, deviceId, nowMs = Date.now() } = input;
   if (coll === "lease" || (coll === "device" && input.deleted) || !logicalKey || !deviceId || deviceId.length > 64 ||
-      (!input.deleted && input.payload == null)) throw new TypeError("Invalid local replica edit");
+      (!input.deleted && (input.payload === null || input.payload === undefined))) throw new TypeError("Invalid local replica edit");
   const previous = await writer.getRecord(coll, logicalKey);
   const checkpoint = await writer.getCheckpoint();
   const hlc = advanceHlcLocal(previous ? observeEnvelope(checkpoint.hlc, previous.envelope) : checkpoint.hlc, nowMs, deviceId);
@@ -151,6 +160,11 @@ export async function authorReplicaRecordInTransaction<C extends SyncCollection>
   const row: ReplicaRow<C> = {
     coll, envelope, localHash: await hashSyncEnvelope(envelope), remoteRev: previous?.remoteRev ?? 0, pushedHash: previous?.pushedHash ?? null,
   };
+  if (coll === "subtitle" && input.deleted === true && envelope.deleted) {
+    const old = previous as ReplicaRow<"subtitle"> | null;
+    const sha = old?.envelope.payload?.sha256 ?? old?.reclaimBlobSha256;
+    if (sha && /^[a-f0-9]{64}$/.test(sha) && await writer.isSubtitleBlobShared?.(sha, logicalKey) === false) row.reclaimBlobSha256 = sha;
+  }
   await writer.putRecord(row);
   await writer.setCheckpoint({ ...checkpoint, hlc });
   return row;

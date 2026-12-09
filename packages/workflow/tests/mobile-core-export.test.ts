@@ -65,6 +65,52 @@ describe("generated @mediary/core package", () => {
     if (kind !== "directory") expect(await readFile(collision, "utf8")).toBe("original content");
   }, 30_000);
 
+  it("leaves unrelated BUILD_INFO.json untouched even in a marked target", async () => {
+    const target = join(temp, "foreign-manifest");
+    await mkdir(target);
+    await writeFile(join(target, ".mediary-core-target"), "test fixture\n");
+    const manifest = join(target, "BUILD_INFO.json");
+    const unrelated = '{"commit":"abc"}';
+    await writeFile(manifest, unrelated);
+    await expect(exec(process.execPath, [exporter, "--out", target])).rejects.toThrow(/Unexpected file in mobile export target: BUILD_INFO\.json/);
+    expect((await readdir(target)).sort()).toEqual([".mediary-core-target", "BUILD_INFO.json"]);
+    expect(await readFile(manifest, "utf8")).toBe(unrelated);
+  }, 30_000);
+
+  it("checks bytes rather than the repository commit, but requires an authentic manifest shape", async () => {
+    const target = join(temp, "unrelated-commit");
+    await cp(out, target, { recursive: true });
+    const manifest = join(target, "BUILD_INFO.json");
+    const info = JSON.parse(await readFile(manifest, "utf8"));
+    expect(info).toMatchObject({ generator: "@mediary/core-exporter", schemaVersion: 1, dirty: expect.any(Boolean) });
+    const check = () => exec(process.execPath, [exporter, "--out", target, "--check"]);
+    await writeFile(manifest, JSON.stringify({ ...info, commit: "0".repeat(40) }));
+    await expect(check()).resolves.toMatchObject({ stdout: expect.stringContaining("verified") });
+    await writeFile(manifest, JSON.stringify({ ...info, files: {} }));
+    await expect(check()).rejects.toThrow(/out of date: BUILD_INFO\.json/);
+  }, 30_000);
+
+  it("refuses an active publisher and recovers a stale lock only after its PID exits", async () => {
+    const target = join(temp, "locked");
+    await cp(out, target, { recursive: true });
+    const lock = join(target, ".mediary-core-lock");
+    const apply = () => exec(process.execPath, [exporter, "--out", target]);
+    const token = "00000000-0000-4000-8000-000000000000";
+    const active = JSON.stringify({ pid: process.pid, token });
+    await writeFile(lock, active);
+    await expect(apply()).rejects.toThrow(/export is locked/);
+    expect(await readFile(lock, "utf8")).toBe(active);
+    const expired = Number((await exec(process.execPath, ["-p", "process.pid"])).stdout);
+    await writeFile(lock, JSON.stringify({ pid: expired, token }));
+    // Two contenders can see the same dead owner. At least one must publish;
+    // the other may succeed in sequence or encounter the live lock.
+    const results = await Promise.allSettled([apply(), apply()]);
+    expect(results.some(result => result.status === "fulfilled")).toBe(true);
+    for (const result of results) if (result.status === "rejected") expect(result.reason).toMatchObject({ message: expect.stringMatching(/export is locked/) });
+    expect((await readdir(target)).some(name => name.startsWith(".mediary-core-lock"))).toBe(false);
+    await expect(exec(process.execPath, [exporter, "--out", target, "--check"])).resolves.toMatchObject({ stdout: expect.stringContaining("verified") });
+  }, 30_000);
+
   it("recovers an interrupted publication without treating newer owned chunks as foreign files", async () => {
     const target = join(temp, "interrupted");
     await cp(out, target, { recursive: true });
@@ -136,6 +182,7 @@ it("rejects the negative AST fixtures before they can enter an export", async ()
   const { assertPortableJavaScript } = await importOutput<{ assertPortableJavaScript: (source: string, path: string) => Set<string> }>(exporter);
   for (const [source, message] of [
     ["export const x = Buffer.from('x')", /free identifier Buffer/],
+    ["export const host = global;", /free identifier global/],
     ["export * from 'node:fs'", /external/],
     ["export const x = () => import('node:fs')", /external/],
     ["export const x = AbortSignal.timeout(1)", /AbortSignal.timeout/],
