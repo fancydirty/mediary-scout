@@ -16,7 +16,7 @@ const isByteIndex = (value: number) => Number.isSafeInteger(value) && value >= 0
 
 /** Parse exactly one byte-range-spec or suffix-range (RFC 9110 §14). */
 export function parseClientRange(header: string | null | undefined): ClientRange {
-  if (header == null) return { kind: "none" };
+  if (header === null || header === undefined) return { kind: "none" };
   const match = /^bytes=(\d*)-(\d*)$/i.exec(header);
   if (!match) return { kind: "invalid" };
   const [, first, last] = match;
@@ -55,9 +55,11 @@ export function resolveClientRange(range: ClientRange, totalBytes: number): Reso
 
 /** Plan closed upstream requests only. An override can tighten, never raise, the cap. */
 export function upstreamSpans(start: number, end: number, maxSpan = MAX_UPSTREAM_SPAN): UpstreamSpan[] {
-  if (end < start) return [];
-  if (!isByteIndex(start) || !isByteIndex(end) || !isByteIndex(maxSpan) || maxSpan === 0) throw new RangeError("Invalid upstream span bounds");
+  if (!isByteIndex(maxSpan) || maxSpan === 0) throw new RangeError("Invalid upstream span size");
+  if (start === 0 && end === -1) return [];
+  if (!isByteIndex(start) || !isByteIndex(end) || end < start) throw new RangeError("Invalid upstream span bounds");
   const limit = Math.min(maxSpan, MAX_UPSTREAM_SPAN);
+  if (end - start >= limit * 65_536) throw new RangeError("Too many upstream spans");
   const spans: UpstreamSpan[] = [];
   for (let cursor = start;;) {
     // Bound the delta before adding so offsets stay safe even at MAX_SAFE_INTEGER.
@@ -70,7 +72,7 @@ export function upstreamSpans(start: number, end: number, maxSpan = MAX_UPSTREAM
 
 /** Accept a concrete satisfiable 206 Content-Range, not unknown totals or 416 forms. */
 export function parseUpstreamContentRange(header: string | null | undefined): { start: number; end: number; total: number } | null {
-  if (header == null) return null;
+  if (header === null || header === undefined) return null;
   const match = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(header);
   if (!match) return null;
   const start = Number(match[1]);

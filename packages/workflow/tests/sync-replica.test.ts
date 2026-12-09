@@ -51,7 +51,7 @@ describe("portable envelope replica", () => {
     expectTypeOf(skip).toEqualTypeOf<Promise<ReplicaRow<"setting"> | null>>();
     const [one, unchanged, two] = await Promise.all([first, skip, increment]);
     const next = advanceHlcLocal(one.envelope.hlc, nowMs, author.deviceId);
-    expect(unchanged).toEqual(one);
+    expect(unchanged).toBeNull();
     expect(two?.envelope).toMatchObject({ hlc: next, payload: { count: 2, clock: next } });
     expect((await adapter.loadCheckpoint()).hlc).toBe(next);
   });

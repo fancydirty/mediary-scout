@@ -76,12 +76,12 @@ export function planProgress(input: PlaybackProgressInput & { nowMs: number }, h
       played, playCount: count, lastPlayedAt: input.lastPlayedAt ?? new Date(input.nowMs).toISOString(), resetAt };
   };
 
-  if (input.intent === "ended" || hasReachedWatchedThreshold(posSec, durSec)) {
-    if (prev?.played && prev.positionTicks === "0" && duration === prevDurTicks) return null;
-    return emit(0n, true, prev?.played ? playCount : playCount + 1, hlc);
-  }
   if (input.intent === "restart") {
     return prev?.positionTicks === "0" ? null : emit(0n, Boolean(prev?.played), playCount, hlc);
+  }
+  if (input.intent === "ended" || (input.intent === "checkpoint" && hasReachedWatchedThreshold(posSec, durSec))) {
+    if (prev?.played && prev.positionTicks === "0" && duration === prevDurTicks) return null;
+    return emit(0n, true, prev?.played ? playCount : playCount + 1, hlc);
   }
   if (prev?.played) {
     // Ignore opening noise, but keep a real rewatch position even below the ordinary resume floor.

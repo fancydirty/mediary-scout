@@ -148,7 +148,7 @@ it("keeps 600 one-Hz samples within 16 revisions at a 40s caller cadence and wri
     const before = { ...writes };
     const checkpoint = await phone.loadCheckpoint();
     for (let t = 600; t < 640; t++) {
-      expect((await sample(t, startAt + 599))?.localHash).toBe(final.localHash);
+      expect(await sample(t, startAt + 599)).toBeNull();
     }
     expect(await phone.listDirtyRecords()).toEqual([]);
     expect(await phone.loadCheckpoint()).toEqual(checkpoint);
@@ -166,9 +166,9 @@ it("distinguishes restart, startup noise, explicit rewind and forward checkpoint
   expect(writes).toEqual({ rows: 0, checkpoints: 0 });
   const initialRestart = (await author({ intent: "restart", positionSeconds: 0 }))!;
   expect(initialRestart.envelope.payload).toMatchObject({ played: false, positionTicks: "0", resetAt: initialRestart.envelope.hlc });
-  expect(await author({ intent: "restart", positionSeconds: 0 })).toEqual(initialRestart);
-  const checkpoint = await author({});
-  expect(await author({ positionSeconds: 29 })).toEqual(checkpoint);
+  expect(await author({ intent: "restart", positionSeconds: 0 })).toBeNull();
+  expect(await author({})).not.toBeNull();
+  expect(await author({ positionSeconds: 29 })).toBeNull();
   // New duration metadata does not turn a checkpoint into an implicit backward seek.
   const durationOnly = (await author({ positionSeconds: 35, durationSeconds: 1300 }))!;
   expect(durationOnly.envelope.payload).toMatchObject({ positionTicks: String(ticks(200)), durationTicks: String(ticks(1300)), resetAt: initialRestart.envelope.hlc });
@@ -176,12 +176,26 @@ it("distinguishes restart, startup noise, explicit rewind and forward checkpoint
   expect(rewind.envelope.payload).toMatchObject({ positionTicks: "0", resetAt: rewind.envelope.hlc });
   const ended = (await author({ positionSeconds: 1170, durationSeconds: 1300 }))!; // exact 90%
   expect(ended.envelope.payload).toMatchObject({ played: true, positionTicks: "0", playCount: 1, resetAt: ended.envelope.hlc });
-  expect(await author({ intent: "ended" })).toEqual(ended);
-  expect(await author({ intent: "restart", positionSeconds: 0 })).toEqual(ended);
-  expect(await author({ positionSeconds: 14.999_999_99 })).toEqual(ended);
+  expect(await author({ intent: "ended" })).toBeNull();
+  expect(await author({ intent: "restart", positionSeconds: 0 })).toBeNull();
+  expect(await author({ positionSeconds: 14.999_999_99 })).toBeNull();
   expect(writes).toEqual({ rows: 5, checkpoints: 5 });
   const rewatch = (await author({ positionSeconds: 15 }))!;
   expect(rewatch.envelope.payload).toMatchObject({ played: false, positionTicks: String(ticks(15)), playCount: 1, resetAt: rewatch.envelope.hlc });
+});
+
+it("never auto-completes explicit restart or rewind intents in the watched tail", () => {
+  const resetAt = advanceHlcLocal(null, nowMs, "phone");
+  fc.assert(fc.property(fc.integer({ min: 90, max: 99 }), n => {
+    const durationSeconds = 2000, positionSeconds = durationSeconds * n / 100;
+    const previous = { positionTicks: String(ticks(2000)), durationTicks: String(ticks(durationSeconds)), played: false, playCount: 2 };
+    const input = { ...sample, positionSeconds, durationSeconds };
+    expect(planProgress({ ...input, intent: "rewind" }, resetAt, previous)).toMatchObject({
+      positionTicks: String(ticks(positionSeconds)), played: false, playCount: 2, resetAt,
+    });
+    expect(planProgress({ ...input, intent: "restart" }, resetAt, previous)).toMatchObject({ positionTicks: "0", played: false, playCount: 2, resetAt });
+    expect(planProgress({ ...input, intent: "checkpoint" }, resetAt, previous)).toMatchObject({ positionTicks: "0", played: true, playCount: 3, resetAt });
+  }), { seed: 52021, examples: [[91]] });
 });
 
 it("rounds fractional seconds, clamps known-duration offsets, rejects invalid identities and refuses overflow", () => {

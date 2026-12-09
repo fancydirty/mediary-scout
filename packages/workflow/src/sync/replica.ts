@@ -164,14 +164,14 @@ export function authorReplicaRecordInTransaction<C extends SyncCollection>(write
 export async function authorReplicaRecordInTransaction<C extends SyncCollection>(writer: ReplicaWriter, input: ReplicaAuthorInput<C>): Promise<ReplicaRow<C> | null> {
   const { coll, logicalKey, deviceId, nowMs = Date.now(), payload: edit } = input;
   if (coll === "lease" || (coll === "device" && input.deleted) || !logicalKey || !deviceId || deviceId.length > 64 ||
-      (!input.deleted && edit == null)) throw new TypeError("Invalid local replica edit");
+      (!input.deleted && (edit === null || edit === undefined))) throw new TypeError("Invalid local replica edit");
   const previous = await writer.getRecord(coll, logicalKey);
   const checkpoint = await writer.getCheckpoint();
   const hlc = advanceHlcLocal(previous ? observeEnvelope(checkpoint.hlc, previous.envelope) : checkpoint.hlc, nowMs, deviceId);
   let payload: SyncPayloads[C] | null;
   if (typeof edit === "function") {
     payload = (edit as DerivedReplicaAuthorInput<C>["payload"])(hlc, previous);
-    if (payload === null) return previous;
+    if (payload === null) return null;
     if (payload === undefined) throw new TypeError("Invalid local replica edit");
   } else {
     payload = edit ?? null;

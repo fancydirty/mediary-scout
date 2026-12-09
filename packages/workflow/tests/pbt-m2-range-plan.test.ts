@@ -77,6 +77,18 @@ it("allows tightening the span cap, but cannot raise it; keeps arithmetic exact 
   expect(() => upstreamSpans(0, maxOffset + 1)).toThrow(RangeError);
 });
 
+it("validates the cap even for empty input and rejects reversal or an oversized materialized plan", () => {
+  expect(upstreamSpans(0, -1)).toEqual([]);
+  expect(() => upstreamSpans(0, -1, 0)).toThrow(RangeError);
+  for (const [start, end] of [[1, 0], [1, -1], [-1, -2], [Infinity, -1], [0, NaN]] as const) {
+    expect(() => upstreamSpans(start, end)).toThrow(RangeError);
+  }
+  expect(upstreamSpans(0, 65_535, 1)).toHaveLength(65_536);
+  // The old implementation can materialize this counterexample without OOM.
+  expect(() => upstreamSpans(0, 65_536, 1)).toThrow(RangeError);
+  expect(() => upstreamSpans(0, 65_536 * MAX_UPSTREAM_SPAN)).toThrow(RangeError);
+});
+
 it("fails closed on smuggled whitespace, malformed decimals and unsupported units", () => {
   expect(parseClientRange(undefined)).toEqual({ kind: "none" });
   expect(parseClientRange("bytes=0001-0002")).toEqual({ kind: "closed", start: 1, end: 2 });

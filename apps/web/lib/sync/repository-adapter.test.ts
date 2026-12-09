@@ -76,6 +76,21 @@ function workspaceEdit(repo: SqliteWorkflowRepository, name: string, content: st
 }
 
 describe("two SQLite replicas through the real Worker", () => {
+  it("authors a reset on first Web completion and drops the older peer's checkpoint", async () => {
+    const { a, b, rootA, cycleA, cycleB } = await setupSync();
+    await b.repo.upsertPlaybackProgress({ ...watch, played: false, positionTicks: 7_000_000, playCount: 0 });
+    await cycleB(); // The other device publishes without A collecting any progress yet.
+    await a.repo.upsertPlaybackProgress({ ...watch, positionTicks: 0 });
+    const adapter = new RepositorySyncAdapter(a.repo, accountId, "device-a", { rootDir: rootA });
+    await adapter.loadCheckpoint();
+    const [record] = (await adapter.listDirtyRecords()).filter(row => row.coll === "progress");
+    expect(record?.envelope?.payload).toMatchObject({ played: true, positionTicks: "0", resetAt: record?.envelope?.hlc });
+    expect(await a.repo.getPlaybackProgress(watch)).toMatchObject({ played: true, positionTicks: 0, resetAt: record?.envelope?.hlc });
+    await cycleA(); await cycleB();
+    expect(await a.repo.getPlaybackProgress(watch)).toMatchObject({ played: true, positionTicks: 0 });
+    expect(await b.repo.getPlaybackProgress(watch)).toMatchObject({ played: true, positionTicks: 0 });
+  });
+
   it("remaps a multi-drive library, progress resets, subtitle blobs, Cue files, connectors and drive policy across small pages", async () => {
     const { a, b, rootA, rootB, worker, cycleA, cycleB } = await setupSync();
     for (const [provider, payload] of driveList) await a.repo.upsertConnectedStorage({ id: `cs_a_${provider}`, accountId, provider,
