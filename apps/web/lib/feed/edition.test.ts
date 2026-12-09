@@ -562,6 +562,7 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
     }
     expect(plannerSystem).toContain("不要套「强在……：」开头");
     expect(plannerSystem).toContain("不要写「关联自…」");
+    expect(selectorSystem).toContain("没给集数或片长就别猜");
     expect(selectorSystem).toContain("严禁多张卡片套用同一起手式");
     expect(selectorSystem).toContain("严禁使用「强在……：」「胜在……：」「主打……：」「亮点在于……」");
     expect(prompts.every((prompt) => prompt.includes("有审美立场，说人话且零剧透"))).toBe(true);
