@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { createInProcessSyncWorker, createMemoryReplicaBlobs, createMemoryReplicaStore } from "../src/mobile-testing/index.js";
 import {
-  authorReplicaRecord, authorDriveCredentialRotation, deriveVaultKeys, downloadSyncBlob, EnvelopeReplicaAdapter, parseSyncedDriveCredential,
+  advanceHlcLocal, authorReplicaRecord, authorDriveCredentialRotation, deriveVaultKeys, downloadSyncBlob, EnvelopeReplicaAdapter, parseSyncedDriveCredential,
   hashSyncEnvelope, MediarySyncHttpClient, ReplicaRaceError, runSyncCycle, sha256Hex, sealSyncBlob, deriveBlobId, deriveDeviceSlot,
   type SyncApplyBatch, type ReplicaRow, type SubtitlePayload,
 } from "../src/sync/index.js";
@@ -37,6 +37,25 @@ async function incoming(key: string, payload: string) {
 }
 
 describe("portable envelope replica", () => {
+  it("derives edits from the latest transactional row and does not consume a clock on no-op", async () => {
+    const { store, adapter } = replica();
+    const input = { ...author, store, coll: "setting" as const, logicalKey: "counter" };
+    const first = authorReplicaRecord({ ...input, payload: 1 });
+    const skip = authorReplicaRecord({ ...input, payload: (clock, previous) => {
+      expect(previous?.envelope.payload).toBe(1);
+      expect(clock).toBe(advanceHlcLocal(previous!.envelope.hlc, nowMs, author.deviceId));
+      return null;
+    } });
+    const increment = authorReplicaRecord({ ...input, payload: (clock, previous) => ({ count: Number(previous?.envelope.payload) + 1, clock }) });
+    expectTypeOf(first).toEqualTypeOf<Promise<ReplicaRow<"setting">>>();
+    expectTypeOf(skip).toEqualTypeOf<Promise<ReplicaRow<"setting"> | null>>();
+    const [one, unchanged, two] = await Promise.all([first, skip, increment]);
+    const next = advanceHlcLocal(one.envelope.hlc, nowMs, author.deviceId);
+    expect(unchanged).toEqual(one);
+    expect(two?.envelope).toMatchObject({ hlc: next, payload: { count: 2, clock: next } });
+    expect((await adapter.loadCheckpoint()).hlc).toBe(next);
+  });
+
   it("guards records and checkpoint on a local race while allowing staged immutable bytes in cache", async () => {
     const { adapter, store, blobs } = replica();
     const changed = await authorReplicaRecord({ store, ...author, coll: "setting", logicalKey: "b", payload: "local" });

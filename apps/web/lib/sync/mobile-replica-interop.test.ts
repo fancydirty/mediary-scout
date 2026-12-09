@@ -2,7 +2,10 @@ import Database from "better-sqlite3";
 import { afterEach, expect, it } from "vitest";
 import { DEFAULT_ACCOUNT_ID, SqliteWorkflowRepository } from "@media-track/workflow";
 import { createDirectPlayBroker, type DirectPlayHttp, type DriveHealth, type VolatileOverlay } from "@media-track/workflow/direct-play";
-import { deriveVaultKeys, EnvelopeReplicaAdapter, MediarySyncHttpClient, parseSyncedDriveCredential, runSyncCycle } from "@media-track/workflow/sync";
+import {
+  authorPlaybackProgress, deriveVaultKeys, EnvelopeReplicaAdapter, MediarySyncHttpClient, parseSyncedDriveCredential,
+  PLAYBACK_TICKS_PER_SECOND, runSyncCycle,
+} from "@media-track/workflow/sync";
 import { createMemoryReplicaStore, createInProcessSyncWorker } from "../../../../packages/workflow/src/mobile-testing/index.js";
 import { RepositorySyncAdapter } from "./repository-adapter";
 
@@ -83,6 +86,59 @@ it("converges Web and mobile through the real mailbox, unfreezes a rotated share
   expect(synced?.localHash).toBe(synced?.pushedHash);
   expect((await repo.getSyncStateRecord!({ accountId, coll: "drive", logicalKey: driveKey }))?.localHash).toBe(synced?.localHash);
   expect((await repo.getSyncStateRecord!({ accountId, coll: "drive", logicalKey: localKey }))?.envelopeJson).not.toContain("secret-only-on-web");
+});
+
+it.each([
+  { mediaType: "movie", tmdbId: 37, seasonNumber: 0, episodeNumber: 42, logicalKey: "movie:37:s1:e1" },
+  { mediaType: "tv", tmdbId: 37, seasonNumber: 2, episodeNumber: 4, logicalKey: "tv:37:s2:e4" },
+  { mediaType: "anime", tmdbId: 37, seasonNumber: 0, episodeNumber: 4, logicalKey: "tv:37:s0:e4" },
+] as const)("syncs $mediaType progress both ways through completion, rewatch and rewind", async ({ logicalKey, ...item }) => {
+  const db = new Database(":memory:");
+  clean.push(() => { db.close(); });
+  const repo = new SqliteWorkflowRepository(db);
+  const worker = createInProcessSyncWorker({ clock: () => nowMs, syncOptions: { requireDeviceHeader: true } });
+  clean.push(worker.close);
+  const keys = await deriveVaultKeys(new Uint8Array(32));
+  const client = new MediarySyncHttpClient("https://sync.example", keys, worker.transport);
+  const store = createMemoryReplicaStore();
+  const phone = new EnvelopeReplicaAdapter({ store, deviceId: "phone" });
+  const syncWeb = () => runSyncCycle({ client, keys, deviceId: "web", adapter: new RepositorySyncAdapter(repo, accountId, "web") });
+  const syncPhone = () => runSyncCycle({ client, keys, deviceId: "phone", adapter: phone });
+  const wire = () => phone.getLocalRecord("progress", logicalKey);
+  const webItem = { accountId, ...item, ...(item.mediaType === "movie" ? { seasonNumber: 1, episodeNumber: 1 } : {}) };
+  const durationSeconds = 1800;
+  const ticks = (seconds: number) => seconds * PLAYBACK_TICKS_PER_SECOND;
+  const author = (positionSeconds: number) => authorPlaybackProgress({ store, deviceId: "phone", ...item,
+    nowMs, positionSeconds, durationSeconds, intent: "checkpoint" });
+
+  await author(600);
+  expect((await syncPhone()).pushed).toBe(1);
+  expect((await syncWeb()).pushed).toBe(0);
+  expect(await repo.getPlaybackProgress(webItem)).toMatchObject({ positionTicks: ticks(600), played: false });
+
+  await repo.upsertPlaybackProgress({ ...webItem, lastPlayedAt: now, positionTicks: 0, durationTicks: ticks(durationSeconds), played: true, playCount: 1 });
+  expect((await syncWeb()).pushed).toBe(1);
+  expect((await syncPhone()).pushed).toBe(0);
+  const completed = (await wire())!.envelope;
+  expect(completed.payload).toMatchObject({ positionTicks: "0", played: true, playCount: 1, resetAt: completed.hlc, mediaType: item.mediaType });
+
+  await author(120);
+  expect((await syncPhone()).pushed).toBe(1);
+  expect((await syncWeb()).pushed).toBe(0);
+  const rewatch = (await wire())!.envelope;
+  expect(await repo.getPlaybackProgress(webItem)).toMatchObject({ positionTicks: ticks(120), played: false, playCount: 1, resetAt: rewatch.hlc });
+  expect(rewatch.hlc > completed.hlc).toBe(true);
+
+  await repo.upsertPlaybackProgress({ ...webItem, lastPlayedAt: now, positionTicks: ticks(45), durationTicks: ticks(durationSeconds), played: false, playCount: 1 });
+  expect((await syncWeb()).pushed).toBe(1);
+  expect((await syncPhone()).pushed).toBe(0);
+  const result = (await wire())!;
+  expect(result.envelope.payload).toMatchObject({ positionTicks: String(ticks(45)), played: false, playCount: 1, resetAt: result.envelope.hlc });
+  expect(result.envelope.hlc > rewatch.hlc).toBe(true);
+  expect(result.envelope.mergeState).toBeUndefined();
+  expect(result.remoteRev).toBe(4);
+  expect((await repo.getSyncStateRecord({ accountId, coll: "progress", logicalKey }))?.localHash).toBe(result.localHash);
+  expect((await syncWeb()).pushed).toBe(0);
 });
 
 function reply(body: unknown) {

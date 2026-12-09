@@ -13,5 +13,6 @@ export {
   parseMasterSyncKey, parseMasterSyncKeyOrUri, parseSyncPairingUri, sha256Hex, type SyncPairing, type VaultKeys,
 } from "./key.js";
 export * from "./merge.js";
+export * from "./progress.js";
 export * from "./routing.js";
 export * from "./ticket.js";

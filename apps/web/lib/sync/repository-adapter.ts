@@ -103,10 +103,17 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       } else if (data.coll === "progress") {
         const current = payload as ProgressPayload;
         const previous = prev?.payload as ProgressPayload | null | undefined;
-        if (!current.played && current.positionTicks === "0" && previous && (previous.played || previous.positionTicks !== "0")) {
-          payload = { ...current, resetAt: clock };
-          projectionHash = payloadHash(payload);
-          this.projection.apply("progress", { logicalKey: data.key, hlc: clock, deviceId: this.deviceId, deleted: false, payload }, data);
+        if (previous) {
+          // A new epoch must cut off both watched and high-water position witnesses.
+          const reset = current.played !== previous.played ||
+            (!current.played && current.positionTicks === "0" && previous.positionTicks !== "0") ||
+            BigInt(current.positionTicks) < BigInt(previous.positionTicks);
+          const resetAt = reset ? clock : current.resetAt ?? previous.resetAt ?? null;
+          if (reset || resetAt !== current.resetAt) {
+            payload = { ...current, resetAt };
+            projectionHash = payloadHash(payload);
+            this.projection.apply("progress", { logicalKey: data.key, hlc: clock, deviceId: this.deviceId, deleted: false, payload }, data);
+          }
         }
       } else if (data.coll === "episode") {
         payload = projectEpisodeChanges(payload as EpisodePayload, prev?.payload as EpisodePayload | null, clock);

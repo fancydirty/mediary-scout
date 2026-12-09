@@ -171,16 +171,19 @@ describe("two SQLite replicas through the real Worker", () => {
     await cycleB();
     expect(await b.repo.listUserMessages(work)).toEqual([expect.objectContaining({ status: "done", processedAt: now, reply })]);
 
-    // B's position moves backward without reset; the merge retains the high copy.
+    // Rewatch must clear the completed witness, including its legacy high position.
     await b.repo.upsertPlaybackProgress({ ...watch, played: false, positionTicks: 7_000_000 });
     await cycleB();
     await cycleA();
-    expect(await a.repo.getPlaybackProgress(watch)).toMatchObject({ positionTicks: 15_000_000 });
+    const rewatch = await a.repo.getPlaybackProgress(watch);
+    expect(rewatch).toMatchObject({ played: false, positionTicks: 7_000_000, resetAt: expect.any(String) });
     // A later explicit reset survives out-of-order old progress and a new adapter.
     await a.repo.upsertPlaybackProgress({ ...watch, positionTicks: 0, played: false });
     await cycleA();
     await cycleB();
-    expect(await b.repo.getPlaybackProgress(watch)).toMatchObject({ played: false, positionTicks: 0, resetAt: expect.any(String) });
+    const restart = await b.repo.getPlaybackProgress(watch);
+    expect(restart).toMatchObject({ played: false, positionTicks: 0, resetAt: expect.any(String) });
+    expect(restart!.resetAt! > rewatch!.resetAt!).toBe(true);
 
     await workspaceEdit(a.repo, "films", "# Films\n\nBranch A");
     await workspaceEdit(b.repo, "films", "# Films\n\nBranch B");

@@ -1,5 +1,6 @@
 export * from "./types.js";
 export * from "./broker.js";
+export * from "./range-plan.js";
 export { resolveDirectLink } from "./resolve.js";
 export { createFetchDirectPlayHttp } from "./http-adapters.js";
 export * from "../portable-bytes.js";

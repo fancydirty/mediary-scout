@@ -10,5 +10,7 @@
     "declaration": true,
     "outDir": "dist"
   },
-  "include": ["packages/**/*.ts", "vitest.config.ts"]
+  "include": ["packages/**/*.ts", "vitest.config.ts"],
+  // The progress interop property imports Next.js sources; typecheck it with apps/web/tsconfig.json.
+  "exclude": ["node_modules", "dist", "packages/workflow/tests/pbt-m2-progress-author.test.ts"]
 }

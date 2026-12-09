@@ -1,0 +1,139 @@
+{
+  "version": 1,
+  "maxUpstreamSpan": 16777216,
+  "discoveryRange": "bytes=0-255",
+  "ranges": [
+    {
+      "name": "empty file without Range",
+      "header": null,
+      "totalBytes": 0,
+      "parsed": { "kind": "none" },
+      "resolved": { "status": 200, "start": 0, "end": -1, "contentLength": 0, "contentRange": null },
+      "spans": []
+    },
+    {
+      "name": "empty file with discovery Range",
+      "header": "bytes=0-255",
+      "totalBytes": 0,
+      "parsed": { "kind": "closed", "start": 0, "end": 255 },
+      "resolved": { "status": 416, "contentRange": "bytes */0" },
+      "spans": []
+    },
+    {
+      "name": "discovery clips to EOF on a sub-256B file",
+      "header": "bytes=0-255",
+      "totalBytes": 128,
+      "parsed": { "kind": "closed", "start": 0, "end": 255 },
+      "resolved": { "status": 206, "start": 0, "end": 127, "contentLength": 128, "contentRange": "bytes 0-127/128" },
+      "spans": [{ "start": 0, "end": 127, "length": 128, "header": "bytes=0-127" }]
+    },
+    {
+      "name": "one byte below 16 MiB",
+      "header": null,
+      "totalBytes": 16777215,
+      "parsed": { "kind": "none" },
+      "resolved": { "status": 200, "start": 0, "end": 16777214, "contentLength": 16777215, "contentRange": null },
+      "spans": [{ "start": 0, "end": 16777214, "length": 16777215, "header": "bytes=0-16777214" }]
+    },
+    {
+      "name": "exactly 16 MiB",
+      "header": "bytes=0-",
+      "totalBytes": 16777216,
+      "parsed": { "kind": "from", "start": 0 },
+      "resolved": { "status": 206, "start": 0, "end": 16777215, "contentLength": 16777216, "contentRange": "bytes 0-16777215/16777216" },
+      "spans": [{ "start": 0, "end": 16777215, "length": 16777216, "header": "bytes=0-16777215" }]
+    },
+    {
+      "name": "one byte above 16 MiB",
+      "header": "bytes=0-16777216",
+      "totalBytes": 16777217,
+      "parsed": { "kind": "closed", "start": 0, "end": 16777216 },
+      "resolved": { "status": 206, "start": 0, "end": 16777216, "contentLength": 16777217, "contentRange": "bytes 0-16777216/16777217" },
+      "spans": [
+        { "start": 0, "end": 16777215, "length": 16777216, "header": "bytes=0-16777215" },
+        { "start": 16777216, "end": 16777216, "length": 1, "header": "bytes=16777216-16777216" }
+      ]
+    },
+    {
+      "name": "500-byte suffix above 4 GiB",
+      "header": "bytes=-500",
+      "totalBytes": 5368709120,
+      "parsed": { "kind": "suffix", "length": 500 },
+      "resolved": { "status": 206, "start": 5368708620, "end": 5368709119, "contentLength": 500, "contentRange": "bytes 5368708620-5368709119/5368709120" },
+      "spans": [{ "start": 5368708620, "end": 5368709119, "length": 500, "header": "bytes=5368708620-5368709119" }]
+    },
+    {
+      "name": "oversized suffix above 4 GiB (seed 19762)",
+      "header": "bytes=-16777217",
+      "totalBytes": 5368709120,
+      "parsed": { "kind": "suffix", "length": 16777217 },
+      "resolved": { "status": 206, "start": 5351931903, "end": 5368709119, "contentLength": 16777217, "contentRange": "bytes 5351931903-5368709119/5368709120" },
+      "spans": [
+        { "start": 5351931903, "end": 5368709118, "length": 16777216, "header": "bytes=5351931903-5368709118" },
+        { "start": 5368709119, "end": 5368709119, "length": 1, "header": "bytes=5368709119-5368709119" }
+      ]
+    },
+    {
+      "name": "suffix longer than the representation",
+      "header": "bytes=-500",
+      "totalBytes": 20,
+      "parsed": { "kind": "suffix", "length": 500 },
+      "resolved": { "status": 206, "start": 0, "end": 19, "contentLength": 20, "contentRange": "bytes 0-19/20" },
+      "spans": [{ "start": 0, "end": 19, "length": 20, "header": "bytes=0-19" }]
+    },
+    {
+      "name": "closed range near the largest safe offset, with case-insensitive unit and EOF clamp",
+      "header": "Bytes=9007199254740989-9007199254740991",
+      "totalBytes": 9007199254740991,
+      "parsed": { "kind": "closed", "start": 9007199254740989, "end": 9007199254740991 },
+      "resolved": { "status": 206, "start": 9007199254740989, "end": 9007199254740990, "contentLength": 2, "contentRange": "bytes 9007199254740989-9007199254740990/9007199254740991" },
+      "spans": [{ "start": 9007199254740989, "end": 9007199254740990, "length": 2, "header": "bytes=9007199254740989-9007199254740990" }]
+    },
+    {
+      "name": "offset at EOF",
+      "header": "bytes=5368709120-",
+      "totalBytes": 5368709120,
+      "parsed": { "kind": "from", "start": 5368709120 },
+      "resolved": { "status": 416, "contentRange": "bytes */5368709120" },
+      "spans": []
+    },
+    {
+      "name": "reversed endpoints",
+      "header": "bytes=9-1",
+      "totalBytes": 20,
+      "parsed": { "kind": "invalid" },
+      "resolved": { "status": 416, "contentRange": "bytes */20" },
+      "spans": []
+    },
+    {
+      "name": "multi-range unsupported",
+      "header": "bytes=0-1, 3-4",
+      "totalBytes": 20,
+      "parsed": { "kind": "invalid" },
+      "resolved": { "status": 416, "contentRange": "bytes */20" },
+      "spans": []
+    },
+    {
+      "name": "unsafe offset",
+      "header": "bytes=9007199254740992-",
+      "totalBytes": 9007199254740991,
+      "parsed": { "kind": "invalid" },
+      "resolved": { "status": 416, "contentRange": "bytes */9007199254740991" },
+      "spans": []
+    }
+  ],
+  "upstreamContentRanges": [
+    { "header": "bytes 0-127/128", "parsed": { "start": 0, "end": 127, "total": 128 } },
+    { "header": "bytes 5368708620-5368709119/5368709120", "parsed": { "start": 5368708620, "end": 5368709119, "total": 5368709120 } },
+    { "header": "bytes 9007199254740990-9007199254740990/9007199254740991", "parsed": { "start": 9007199254740990, "end": 9007199254740990, "total": 9007199254740991 } },
+    { "header": "bytes */0", "parsed": null },
+    { "header": "bytes 0-255/*", "parsed": null },
+    { "header": "bytes 0-256/256", "parsed": null },
+    { "header": "bytes 255-0/256", "parsed": null },
+    { "header": "bytes 0-1/9007199254740992", "parsed": null },
+    { "header": "bytes 0-0/0", "parsed": null },
+    { "header": "bytes  0-1/2", "parsed": null },
+    { "header": "bytes 0-1/2\r\n", "parsed": null },
+    { "header": null, "parsed": null }
+  ]
+}

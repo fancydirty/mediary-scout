@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import vector from "./fixtures/mobile-core-golden-vectors.json" with { type: "json" };
+import rangeVectors from "./fixtures/mobile-range-plan-vectors.json" with { type: "json" };
 
 type Sync = typeof import("../src/sync/index.js");
 type DirectPlay = typeof import("../src/direct-play/index.js");
@@ -124,6 +125,24 @@ describe("generated @mediary/core package", () => {
     await expect(exec(process.execPath, [exporter, "--out", target])).resolves.toMatchObject({ stdout: expect.stringContaining("AST gate passed") });
     await expect(exec(process.execPath, [exporter, "--out", target, "--check"])).resolves.toMatchObject({ stdout: expect.stringContaining("verified") });
   }, 30_000);
+
+  it("exports playback authoring and the same range contract used by native consumers", async () => {
+    const sync = await importOutput<Sync>(join(out, "sync.js"));
+    const direct = await importOutput<DirectPlay>(join(out, "direct-play.js"));
+    expect(sync.PLAYBACK_TICKS_PER_SECOND).toBe(10_000_000);
+    expect(typeof sync.authorPlaybackProgress).toBe("function");
+    const input = { mediaType: "movie", tmdbId: 1, seasonNumber: 0, episodeNumber: 1, intent: "checkpoint",
+      positionSeconds: 45, durationSeconds: 600, nowMs: 1000 } as const;
+    expect(sync.planProgress(input, sync.advanceHlcLocal(null, input.nowMs, "phone"), null)).toMatchObject({
+      seasonNumber: 1, episodeNumber: 1, positionTicks: "450000000", played: false,
+    });
+    expect(JSON.parse(await readFile(join(out, "fixtures/range-plan-vectors.json"), "utf8"))).toEqual(rangeVectors);
+    for (const { header, totalBytes, resolved, spans } of rangeVectors.ranges) {
+      const range = direct.resolveClientRange(direct.parseClientRange(header), totalBytes);
+      expect(range).toEqual(resolved);
+      expect(range.status === 416 ? [] : direct.upstreamSpans(range.start, range.end)).toEqual(spans);
+    }
+  });
 
   it("tests the emitted crypto/AAD, decoding, big IDs and provider vectors, not just fixture contents", async () => {
     const sync = await importOutput<Sync>(join(out, "sync.js"));

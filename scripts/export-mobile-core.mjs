@@ -214,6 +214,7 @@ async function bundle(directory) {
   }));
   await mkdir(join(directory, "fixtures"));
   await copyFile(join(ROOT, "packages/workflow/tests/fixtures/mobile-core-golden-vectors.json"), join(directory, "fixtures/golden-vectors.json"));
+  await copyFile(join(ROOT, "packages/workflow/tests/fixtures/mobile-range-plan-vectors.json"), join(directory, "fixtures/range-plan-vectors.json"));
   const manifest = await inventory(directory);
   const git = (...args) => execFileSync("git", args, { cwd: ROOT, encoding: "utf8" }).trim();
   const commit = git("rev-parse", "HEAD");

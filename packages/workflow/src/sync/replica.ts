@@ -134,27 +134,49 @@ export class EnvelopeReplicaAdapter implements SyncStorageAdapter {
   }
 }
 
-export type ReplicaAuthorInput<C extends SyncCollection> = {
+type ReplicaAuthorBase<C extends SyncCollection> = {
   coll: C;
   logicalKey: string;
   deviceId: string;
   nowMs?: number;
-} & ({ deleted?: false; payload: SyncPayloads[C] } | { deleted: true; payload?: null });
+};
+type ConcreteReplicaAuthorInput<C extends SyncCollection> = ReplicaAuthorBase<C> &
+  ({ deleted?: false; payload: SyncPayloads[C] } | { deleted: true; payload?: null });
+type DerivedReplicaAuthorInput<C extends SyncCollection> = ReplicaAuthorBase<C> & {
+  deleted?: false;
+  /** Derive a payload from the transactional snapshot. Return null to skip the edit and its clock. */
+  payload: (hlc: Hlc, previous: ReplicaRow<C> | null) => SyncPayloads[C] | null;
+};
+export type ReplicaAuthorInput<C extends SyncCollection> = ConcreteReplicaAuthorInput<C> | DerivedReplicaAuthorInput<C>;
 
 /** Author a local edit and its clock in a single transaction. */
-export function authorReplicaRecord<C extends SyncCollection>(input: ReplicaAuthorInput<C> & { store: ReplicaStore }): Promise<ReplicaRow<C>> {
+export function authorReplicaRecord<C extends SyncCollection>(input: DerivedReplicaAuthorInput<C> & { store: ReplicaStore }): Promise<ReplicaRow<C> | null>;
+export function authorReplicaRecord<C extends SyncCollection>(input: ConcreteReplicaAuthorInput<C> & { store: ReplicaStore }): Promise<ReplicaRow<C>>;
+export function authorReplicaRecord<C extends SyncCollection>(input: ReplicaAuthorInput<C> & { store: ReplicaStore }): Promise<ReplicaRow<C> | null>;
+export function authorReplicaRecord<C extends SyncCollection>(input: ReplicaAuthorInput<C> & { store: ReplicaStore }): Promise<ReplicaRow<C> | null> {
   return input.store.write(writer => authorReplicaRecordInTransaction(writer, input));
 }
 
 // Also used by the epoch CAS, whose read and edit must share one transaction.
-export async function authorReplicaRecordInTransaction<C extends SyncCollection>(writer: ReplicaWriter, input: ReplicaAuthorInput<C>): Promise<ReplicaRow<C>> {
-  const { coll, logicalKey, deviceId, nowMs = Date.now() } = input;
+export function authorReplicaRecordInTransaction<C extends SyncCollection>(writer: ReplicaWriter, input: DerivedReplicaAuthorInput<C>): Promise<ReplicaRow<C> | null>;
+export function authorReplicaRecordInTransaction<C extends SyncCollection>(writer: ReplicaWriter, input: ConcreteReplicaAuthorInput<C>): Promise<ReplicaRow<C>>;
+export function authorReplicaRecordInTransaction<C extends SyncCollection>(writer: ReplicaWriter, input: ReplicaAuthorInput<C>): Promise<ReplicaRow<C> | null>;
+export async function authorReplicaRecordInTransaction<C extends SyncCollection>(writer: ReplicaWriter, input: ReplicaAuthorInput<C>): Promise<ReplicaRow<C> | null> {
+  const { coll, logicalKey, deviceId, nowMs = Date.now(), payload: edit } = input;
   if (coll === "lease" || (coll === "device" && input.deleted) || !logicalKey || !deviceId || deviceId.length > 64 ||
-      (!input.deleted && (input.payload === null || input.payload === undefined))) throw new TypeError("Invalid local replica edit");
+      (!input.deleted && edit == null)) throw new TypeError("Invalid local replica edit");
   const previous = await writer.getRecord(coll, logicalKey);
   const checkpoint = await writer.getCheckpoint();
   const hlc = advanceHlcLocal(previous ? observeEnvelope(checkpoint.hlc, previous.envelope) : checkpoint.hlc, nowMs, deviceId);
-  const authored: SyncEnvelope<SyncPayloads[C]> = { logicalKey, hlc, deviceId, deleted: input.deleted === true, payload: input.payload ?? null };
+  let payload: SyncPayloads[C] | null;
+  if (typeof edit === "function") {
+    payload = (edit as DerivedReplicaAuthorInput<C>["payload"])(hlc, previous);
+    if (payload === null) return previous;
+    if (payload === undefined) throw new TypeError("Invalid local replica edit");
+  } else {
+    payload = edit ?? null;
+  }
+  const authored: SyncEnvelope<SyncPayloads[C]> = { logicalKey, hlc, deviceId, deleted: input.deleted === true, payload };
   const clean = coll === "drive" ? sanitizeDriveEnvelope(authored) as typeof authored : authored;
   const envelope = previous ? mergeSyncEnvelope(coll, previous.envelope, clean) : clean;
   const row: ReplicaRow<C> = {
