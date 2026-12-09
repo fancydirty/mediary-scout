@@ -210,6 +210,28 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
     expect(edition.units[0]?.anchorLabel).toContain("沙丘 2");
   });
 
+  it("uses plain fallback copy when TMDB has no synopsis", async () => {
+    const edition = await generateCueEdition({
+      repo: new InMemoryWorkflowRepository(),
+      accountId: "acct_1",
+      trackedStates: [],
+      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
+      fetchImpl: async (input) => Response.json({
+        results: String(input).includes("discover/movie") ? [
+          { id: 1, title: "有评分", vote_average: 8 },
+          { id: 2, title: "没评分" },
+        ] : [],
+      }),
+      skipLlm: true,
+    });
+
+    expect(edition.source).toBe("fallback");
+    expect(edition.units.map((unit) => unit.reason)).toEqual([
+      "TMDB 评分 8.0。没找到简介，可以先点开详情看看。",
+      "这部暂时没有简介，想看看合不合口味，可以点开详情。",
+    ]);
+  });
+
   it("keeps daily Asia/Shanghai stateFingerprint stable across routine episode landings & notices, and invalidates on next Shanghai day or memory edit", async () => {
     const baseStateMorning = makeTrackedState({
       tmdbId: 95396,
@@ -340,7 +362,7 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
     );
   });
 
-  it("executes Two-Step LLM auteur curation across Movie, TV, and Anime discover channels + library gem and persists source='llm'", async () => {
+  it("uses conversational prompts in both LLM steps and persists picks across Movie, TV, Anime and the library", async () => {
     const repo = new InMemoryWorkflowRepository();
     await repo.upsertUserMemory({
       id: "m_taste_scifi",
@@ -529,6 +551,19 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
     expect(prompts[0]).toContain("library_summary");
     expect(prompts[0]).toContain("葬送的芙莉莲");
     expect(prompts[1]).toContain("curatorial_angles");
+
+    const [plannerSystem, selectorSystem] = model.doGenerateCalls.map(({ prompt }) =>
+      prompt.find((message) => message.role === "system")?.content,
+    );
+    for (const system of [plannerSystem, selectorSystem]) {
+      expect(system).not.toMatch(/主厨|情绪回甘|强在叙事张力|高密度社会派推理|冷峻近未来科幻/);
+      expect(system).toContain("看片搭子「影伴 Cue」");
+    }
+    expect(plannerSystem).toContain("不要套「强在……：」开头");
+    expect(plannerSystem).toContain("不要写「关联自…」");
+    expect(selectorSystem).toContain("严禁多张卡片套用同一起手式");
+    expect(selectorSystem).toContain("严禁使用「强在……：」「胜在……：」「主打……：」「亮点在于……」");
+    expect(prompts.every((prompt) => prompt.includes("有审美立场，说人话且零剧透"))).toBe(true);
 
     expect(calledUrls.some((u) => u.includes("discover/movie") && u.includes("vote_count.gte=150"))).toBe(true);
     expect(

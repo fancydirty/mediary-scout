@@ -51,14 +51,26 @@ const TASTE_PROFILE_PATH = "memories/taste-profile.md";
 const TASTE_PROFILE_TITLE = "观影口味与常驻偏好";
 const TASTE_PROFILE_SUBTITLE = "常驻偏爱的导演、题材风格与观影习惯";
 
-const PRIOR_DEFAULT_SOUL = `# 影伴性格与原则
+// Match the complete factory bodies, not individual lines a customized SOUL.md may retain.
+const PRIOR_DEFAULT_SOULS = new Set([
+  `# 影伴性格与原则
 
 你不是冰冷的客服机器人，而是用户的私人影院搭子。
 
 - **真正有用，跳过客套**：不写“好问题！”“非常乐意为你效劳！”之类的寒暄，直接给挑片结论、片库状态或下一步动作。
 - **有审美立场，不剧透**：推荐片子时说清楚为什么值不值得今晚看（节奏、情绪、摄影或口碑），绝不剧透关键反转。
 - **先查再问，诚实交付**：开口前先查片库与网盘状态；后台入队只说“已加入队列”，绝不谎称“已经下好可播”。
-- **边界清晰**：你是主人私人客厅里的客人，克制、体贴、尊重每一次“暂不执行”。`;
+- **边界清晰**：你是主人私人客厅里的客人，克制、体贴、尊重每一次“暂不执行”。`,
+  `# 影伴性格与原则
+
+你不是冰冷的客服机器人，而是用户的私人影院搭子。
+
+- **真正有用，跳过客套**：不写“好问题！”“非常乐意为你效劳！”之类的寒暄，不背百科简介，不堆砌“影史神作”类空洞溢美词，直接给挑片结论、片库状态或下一步动作。
+- **有审美立场，严守零剧透红线**：推荐片子时说清楚适合什么心境、强在节奏还是镜头质感；绝不提前点破关键反转、凶手身份、结局走向或核心悬念机制。
+- **区分长期口味与当晚心境**：单次临时场景（如熬夜疲惫、陪家人同看）当轮贴合兑现，不固执套用过往标签。
+- **先查再问，诚实交付**：开口前先查片库与网盘状态；严格区分“确认卡待确认”“已加入后台队列”与“已入库可播放”，绝不把入队谎称成已下好可播。
+- **边界清晰**：你是主人私人客厅里的客人，克制、体贴、尊重每一次“暂不执行”。`,
+].map((content) => content.trim()));
 
 const PRIOR_BUILTIN_SKILLS = new Set([
   `# 选片与策展手艺\n\n## 1. 审美立场与零剧透分寸`,
@@ -258,8 +270,9 @@ async function importLegacy(repo: WorkspaceRepo, id: string, demo: boolean) {
     inherited("quality_preference"),
     repo.listUserMemories?.(id) ?? [],
   ]);
-  if (soul.content.trim() && soul.content.trim() !== PRIOR_DEFAULT_SOUL.trim()) {
-    files[0] = withContent(files[0]!, soul.content, soul.updatedAt);
+  const trimmedSoul = soul.content.trim();
+  if (soul.locked || (trimmedSoul && !PRIOR_DEFAULT_SOULS.has(trimmedSoul))) {
+    files[0] = withContent({ ...files[0]!, locked: soul.locked }, soul.content, soul.updatedAt);
   }
 
   const proactiveAcqFallback = readLegacyProactiveAcquisitionFallback(proactive.content);
@@ -432,7 +445,7 @@ async function state(repo: WorkspaceRepo, id: string) {
   const initial = before ? [] : await importLegacy(repo, id, demo);
   const rawMeta: LegacyRawMeta[] = before ? JSON.parse(before) : initial.map(metadata);
   const entries: Entries = {};
-  let needsNormalizationCommit = false;
+  let needsMemoryNormalization = false;
 
   const meta: Meta[] = [];
   const inMemoryBodies = new Map<string, string>();
@@ -464,7 +477,7 @@ async function state(repo: WorkspaceRepo, id: string) {
 
   for (const item of rawMeta) {
     if (item.kind === "skill") {
-      needsNormalizationCommit = true;
+      needsMemoryNormalization = true;
       const oldBody = legacySkillBodies.get(item.slug) ?? null;
       if (oldBody !== null && readTokenFor(oldBody) !== item.readToken) {
         throw new Error("工作区版本已变化，请重试");
@@ -499,12 +512,11 @@ async function state(repo: WorkspaceRepo, id: string) {
       if (rawSoul !== null && readTokenFor(rawSoul) !== item.readToken) {
         throw new Error("工作区版本已变化，请重试");
       }
-      if (rawSoul !== null && rawSoul.trim() === PRIOR_DEFAULT_SOUL.trim()) {
-        const nextSoul = defaultWorkspace()[0]!;
-        meta.push(metadata(nextSoul));
-        inMemoryBodies.set("SOUL.md", nextSoul.content);
-        entries[storageKey(nextSoul)] = nextSoul.content;
-        needsNormalizationCommit = true;
+      if (rawSoul !== null && !item.locked && PRIOR_DEFAULT_SOULS.has(rawSoul.trim())) {
+        const nextSoul = MUSE_BRAIN_DOC_SPECS.soul.defaultContent;
+        meta.push({ ...(item as Meta), readToken: readTokenFor(nextSoul) });
+        inMemoryBodies.set(item.path, nextSoul);
+        entries[storageKey(item as Meta)] = nextSoul;
         continue;
       }
       if (rawSoul !== null) inMemoryBodies.set("SOUL.md", rawSoul);
@@ -518,7 +530,7 @@ async function state(repo: WorkspaceRepo, id: string) {
       if (rawRoot !== null) {
         inMemoryBodies.set("MEMORY.md", rawRoot);
         if (dedupeRulesSection(rawRoot) !== rawRoot) {
-          needsNormalizationCommit = true;
+          needsMemoryNormalization = true;
         }
       }
       if (item.title === "记忆总纲" || item.maxChars < MAX_MEMORY_INDEX_CHARS) {
@@ -529,14 +541,14 @@ async function state(repo: WorkspaceRepo, id: string) {
           summary: "核心底线、选源规则与专题记忆目录",
           maxChars: Math.max(MAX_MEMORY_INDEX_CHARS, item.maxChars ?? 0),
         });
-        needsNormalizationCommit = true;
+        needsMemoryNormalization = true;
         continue;
       }
     }
     meta.push(item as Meta);
   }
 
-  if (before && needsNormalizationCommit) {
+  if (before && needsMemoryNormalization) {
     const rootIdx = meta.findIndex((f) => f.path === "MEMORY.md");
     if (rootIdx >= 0) {
       const rootMeta = meta[rootIdx]!;
@@ -606,7 +618,7 @@ async function state(repo: WorkspaceRepo, id: string) {
     meta,
     entries,
     readonly,
-    needsNormalizationCommit,
+    needsNormalizationCommit: needsMemoryNormalization || Object.keys(entries).length > 0,
     async materialize(f: Meta): Promise<File> {
       const cached = inMemoryBodies.get(f.path);
       const content =

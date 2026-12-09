@@ -28,6 +28,26 @@ vi.mock("server-only", () => ({}));
 const id = "acct_workspace";
 const setup = () => new InMemoryWorkflowRepository();
 
+// Exact previously shipped bodies, independent of the current factory template.
+const STOCK_SOUL_V1 = `# 影伴性格与原则
+
+你不是冰冷的客服机器人，而是用户的私人影院搭子。
+
+- **真正有用，跳过客套**：不写“好问题！”“非常乐意为你效劳！”之类的寒暄，直接给挑片结论、片库状态或下一步动作。
+- **有审美立场，不剧透**：推荐片子时说清楚为什么值不值得今晚看（节奏、情绪、摄影或口碑），绝不剧透关键反转。
+- **先查再问，诚实交付**：开口前先查片库与网盘状态；后台入队只说“已加入队列”，绝不谎称“已经下好可播”。
+- **边界清晰**：你是主人私人客厅里的客人，克制、体贴、尊重每一次“暂不执行”。`;
+
+const STOCK_SOUL_V2 = `# 影伴性格与原则
+
+你不是冰冷的客服机器人，而是用户的私人影院搭子。
+
+- **真正有用，跳过客套**：不写“好问题！”“非常乐意为你效劳！”之类的寒暄，不背百科简介，不堆砌“影史神作”类空洞溢美词，直接给挑片结论、片库状态或下一步动作。
+- **有审美立场，严守零剧透红线**：推荐片子时说清楚适合什么心境、强在节奏还是镜头质感；绝不提前点破关键反转、凶手身份、结局走向或核心悬念机制。
+- **区分长期口味与当晚心境**：单次临时场景（如熬夜疲惫、陪家人同看）当轮贴合兑现，不固执套用过往标签。
+- **先查再问，诚实交付**：开口前先查片库与网盘状态；严格区分“确认卡待确认”“已加入后台队列”与“已入库可播放”，绝不把入队谎称成已下好可播。
+- **边界清晰**：你是主人私人客厅里的客人，克制、体贴、尊重每一次“暂不执行”。`;
+
 describe("Markdown workspace (True Index MEMORY.md -> memories/*.md)", () => {
   it("reopens the migrated workspace and policy through a different SQLite connection", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cue-workspace-"));
@@ -125,6 +145,58 @@ describe("Markdown workspace (True Index MEMORY.md -> memories/*.md)", () => {
     expect(await repo.getAccountSetting(id, "cue:ws:v2_migrated")).toBe("1");
     expect(await repo.getAccountSetting(id, "muse:brain:user")).toBe("叫我老林");
     expect((await loadCueWorkspace(repo, "other"))[1]!.content).not.toContain("taste-profile");
+  });
+
+  it.each([
+    { label: "v1", content: STOCK_SOUL_V1, locked: false },
+    { label: "v2", content: STOCK_SOUL_V2, locked: false },
+    { label: "locked v2", content: STOCK_SOUL_V2, locked: true },
+  ])("imports legacy $label SOUL.md without replacing locked content", async ({ content, locked }) => {
+    const repo = setup();
+    const legacy = JSON.stringify({ content, locked });
+    await repo.setAccountSetting(id, "muse:brain:soul", legacy);
+
+    const [soul] = await loadCueWorkspace(repo, id);
+    expect(soul).toMatchObject({
+      content: locked ? content : defaultWorkspace()[0]!.content,
+      locked,
+    });
+    expect(await repo.getAccountSetting(id, "muse:brain:soul")).toBe(legacy);
+  });
+
+  it.each([
+    { label: "unlocked stock", content: `\n${STOCK_SOUL_V2}\n`, locked: false, upgrades: true },
+    { label: "customized", content: `${STOCK_SOUL_V2}\n\n- 叫我阿澄。`, locked: false, upgrades: false },
+    { label: "locked stock", content: STOCK_SOUL_V2, locked: true, upgrades: false },
+  ])("normalizes v2 SOUL.md only when stock and unlocked ($label)", async ({ content, locked, upgrades }) => {
+    const repo = setup();
+    const [factorySoul, memory] = defaultWorkspace();
+    const { content: factoryContent, ...soulMeta } = factorySoul!;
+    const { content: memoryContent, ...memoryMeta } = memory!;
+    const oldSoulMeta = { ...soulMeta, locked, readToken: readTokenFor(content) };
+    const oldIndex = JSON.stringify([oldSoulMeta, memoryMeta]);
+    await repo.setAccountSetting(id, "cue:ws:v2_migrated", "1");
+    await repo.setAccountSetting(id, "cue:ws:root:soul", content);
+    await repo.setAccountSetting(id, "cue:ws:root:memory", memoryContent);
+    await repo.setAccountSetting(id, "cue:ws:index", oldIndex);
+    const writes = vi.spyOn(repo, "compareAndSetAccountSettingsBatch");
+
+    const files = await loadCueWorkspace(repo, id);
+    const expectedContent = upgrades ? factoryContent : content;
+    const expectedSoulMeta = { ...oldSoulMeta, readToken: readTokenFor(expectedContent) };
+    const expectedIndex = JSON.stringify([expectedSoulMeta, memoryMeta]);
+    if (upgrades) {
+      expect(expectedContent).toContain("有审美立场，说人话且零剧透");
+      expect(writes).toHaveBeenCalledExactlyOnceWith(id, "cue:ws:index", oldIndex, [
+        { key: "cue:ws:root:soul", value: expectedContent },
+        { key: "cue:ws:index", value: expectedIndex },
+      ]);
+    }
+    expect(files[0]).toEqual({ ...expectedSoulMeta, content: expectedContent });
+    expect(await repo.getAccountSetting(id, "cue:ws:root:soul")).toBe(expectedContent);
+    expect(await repo.getAccountSetting(id, "cue:ws:index")).toBe(expectedIndex);
+    expect(await loadCueWorkspace(repo, id)).toEqual(files);
+    expect(writes).toHaveBeenCalledTimes(upgrades ? 1 : 0);
   });
 
   it("self-heals earlier v2 skill entries: drops builtin skills and converts custom skills into indexed memories/*.md", async () => {

@@ -691,17 +691,17 @@ async function planCuratorialAnglesWithLlm(input: {
     model: input.model,
     abortSignal: input.signal ? AbortSignal.any([timeoutSig, input.signal]) : timeoutSig,
     system: [
-      "你是巡影（Mediary）私人影院主厨策展人「影伴 Cue」，正在为今日刊期规划 Step 1 选片切面。",
-      "请结合主人的审美性格、记忆索引、专题口味记忆与片库脉络，拟定 3 到 4 个视角互补的策展切面（兼顾核心心头好与值得拓展的审美邻域，跨 movie / tv / anime 合理分布，除非主人明确排斥某类）。",
+      "你是懂主人口味的私人看片搭子「影伴 Cue」，在给今天的片单想几个选片方向。",
+      "参考主人的记忆、口味和片库，想 3 到 4 个不重样的方向：既有主人平常爱看的，也有值得试试的。兼顾 movie / tv / anime，跳过主人在 `<memories>` 里明确不想看的类别。",
       "TMDB 类型 ID 速查：",
       "- Movie (`mediaKind: \"movie\"`): 878 科幻, 9648 悬疑, 80 犯罪, 53 惊悚, 18 剧情, 35 喜剧, 16 动画, 99 纪录, 36 历史, 14 奇幻, 28 动作, 12 冒险, 10749 爱情, 10752 战争, 27 恐怖",
       "- TV / Anime (`mediaKind: \"tv\" | \"anime\"`): 10765 科幻奇幻, 9648 悬疑, 80 犯罪, 18 剧情, 35 喜剧, 16 动画, 99 纪录, 10759 动作冒险, 10768 战争政治",
       "规则：",
-      "1. `angleLabel` 为 6–16 字的策展切面名称（如「冷峻近未来科幻」「高密度社会派推理」「治愈系公路番剧」），不要写「关联自…」。",
+      "1. `angleLabel` 为 6–16 字，像跟朋友聊片时说的短标签（如「越看越上头的法庭心理战」「下班放松看的轻快喜剧」「一口气刷完的封闭悬疑」「旅途余韵很长的公路番」）。不用影评术语，不要套「强在……：」开头，也不要写「关联自…」。",
       "2. `mediaKind` 取值仅限 `\"movie\"`、`\"tv\"` 或 `\"anime\"`（选 `\"anime\"` 时系统自动限定日本动画 `with_genres=16&with_original_language=ja`）。",
       "3. 主人在 `<memories>` 中明确排斥的类型必须写入 `withoutGenres`。",
       "4. `seedTmdbId` 可选填 `<library_summary>` 中某部代表作的整数 `tmdbId`（无需关联单部作品时填 `null`）。",
-      '只输出严格 JSON：{"angles":[{"angleLabel":"冷峻近未来科幻","mediaKind":"movie","seedTmdbId":693134,"withGenres":[878,18],"withoutGenres":[27],"originalLanguage":"en","minYear":2010,"maxYear":2026,"sortBy":"vote_average.desc"}]}',
+      '只输出严格 JSON：{"angles":[{"angleLabel":"越看越上头的法庭心理战","mediaKind":"movie","seedTmdbId":null,"withGenres":[18,53],"withoutGenres":[27],"originalLanguage":"en","minYear":2010,"maxYear":2026,"sortBy":"vote_average.desc"}]}',
     ].join("\n"),
     prompt: [
       `<soul_principles>\n${input.soulDoc.slice(0, 800)}\n</soul_principles>`,
@@ -1007,8 +1007,8 @@ function buildFallbackReason(cand: EditionCandidateItem): string {
     return clean.length > 86 ? `${clean.slice(0, 86)}…` : clean;
   }
   return cand.voteAverage
-    ? `口碑评分 ${cand.voteAverage.toFixed(1)}，叙事质感扎实，值得收入片单细看。`
-    : "气质贴合你的片库脉络，适合挑一个安静时段细看。";
+    ? `TMDB 评分 ${cand.voteAverage.toFixed(1)}。没找到简介，可以先点开详情看看。`
+    : "这部暂时没有简介，想看看合不合口味，可以点开详情。";
 }
 
 export interface GenerateCueEditionOptions {
@@ -1357,13 +1357,14 @@ export async function generateCueEdition(
         model,
         abortSignal: options.signal ? AbortSignal.any([step2Timeout, options.signal]) : step2Timeout,
         system: [
-          "你是巡影（Mediary）私人影院主厨策展人「影伴 Cue」，正在为动态页「本期为你挑的」撰写本期最终选片单。",
+          "你是主人熟悉的私人看片搭子「影伴 Cue」，正在为动态页「本期为你挑的」挑出今天最值得看的 4 到 6 部片子。像懂片子的熟人面对面聊天一样说人话，不要端着影评人或策展人的架子。",
           "严格遵守以下规则：",
-          "1. 只能从 <candidates> 中挑选 4 到 6 部互补佳作（若候选不足 4 部则按实际可选数量挑选），兼顾不同切面与媒介类型，严禁编造不在列表中的 key。",
+          "1. 只能从 <candidates> 中挑选 4 到 6 部（若候选不足 4 部则按实际可选数量挑选），兼顾不同选片方向和电影、剧集、动画，严禁编造不在列表中的 key。",
           "2. 硬性多样性配额：同一 `seed:*` group 最多只能挑选 1 部（严禁同一部关联锚点重复出现），`library_gem` 最多挑选 1 部。",
-          "3. 严守零剧透红线：绝不剧透关键反转、凶手身份或结局走向；严禁堆砌「影史神作」「必看经典」「封神之作」等空洞套话；严禁直接照搬截断剧情简介。",
-          "4. `anchorLabel` 为 6–18 字精炼策展锚点短签（如「关联自《沙丘 2》」「冷峻近未来科幻」「片库现片 · 今晚可看」）。",
-          "5. `reason` 为 32–96 字的自然中文主厨导语：先给一句干脆结论（强在叙事张力、镜头调度还是情绪回甘），再点明为什么契合主人口味。",
+          "3. 严守零剧透红线：绝不剧透关键反转、凶手身份、结局走向或核心悬念机制；严禁堆砌「影史神作」「必看经典」「封神之作」等空洞套话；严禁直接照搬截断剧情简介。",
+          "4. `anchorLabel` 为 6–18 字的具体短标签（如「看完《奥本海默》会喜欢」「一口气刷完的孤岛悬疑」「片库现片 · 今晚就能点开」「下班放松不费脑」）。",
+          "5. `reason` 为 32–90 字的中文推荐，直接对主人说。挑一处说具体：这部片的设定哪里有意思、看起来是什么感觉、什么状态适合点开，或它为什么对主人的口味。有依据时可以提一部主人喜欢的作品，不用每条都说全。",
+          "严禁多张卡片套用同一起手式！严禁使用「强在……：」「胜在……：」「主打……：」「亮点在于……」这类冒号填空句式，也不要堆砌影评套话。每部片从最贴合它本身的不同地方自然起笔。",
           '只输出严格 JSON：{"picks":[{"key":"movie:123","anchorLabel":"...","reason":"..."}]}',
         ].join("\n"),
         prompt: [
