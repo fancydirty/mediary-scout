@@ -5,7 +5,7 @@ import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEpisodeStates, reserveMovie, SqliteWorkflowRepository, type WorkflowRepository } from "@media-track/workflow";
 import { ACQUIRE_TICKET_TTL_MS, base64UrlToBytes, buildMobileAcquireOrder, casLeaseRecord, deriveDeviceSlot, deriveEntityKey, deriveVaultKeys,
-  MediarySyncHttpClient, PRESENCE_ONLINE_WINDOW_MS, type AcquireTicketPayload } from "@media-track/workflow/sync";
+  MediarySyncHttpClient, msgLogicalKey, PRESENCE_ONLINE_WINDOW_MS, type AcquireTicketPayload } from "@media-track/workflow/sync";
 import { workerFixture } from "./test-worker";
 import { CONFIG_KEY, Projection } from "./projection";
 import { DRIVE_MODES_KEY } from "./drive-policy";
@@ -402,6 +402,140 @@ describe("Mediary sync group across real SQLite replicas", () => {
     expect(await a.active()).toEqual([]);
   });
 
+  it.each(["route", "reconcile"] as const)("settles a replicated done message without a local run snapshot: %s", async path => {
+    const { replica } = replicas();
+    const a = replica("主机"), b = replica("观影机");
+    await configure(a);
+    const invite = await enable(a);
+    await reserveAnchor(a);
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(await b.pair(invite)).toMatchObject({ ok: true });
+    expect(await b.cycle()).toMatchObject({ ok: true });
+
+    const work = { accountId: b.accountId, drive: await b.storage(), titleKey: title.id };
+    const now = new Date().toISOString(), runId = "foreign-run";
+    const message = await b.repo.createUserMessage({ ...work, now, body: "只换原声", episodeTags: ["MOVIE"] });
+    await b.repo.claimUserMessages({ ...work, now, runId });
+    await b.repo.finishUserMessages({ now, runId, reply: { results: [], oldFiles: [], runId } });
+    expect(await b.run(() => queueReplaceForWork(b.repo, work, { messageId: message.id })))
+      .toMatchObject({ status: "dispatched_to_peer" });
+
+    const localWork = { ...work, accountId: a.accountId, drive: await a.storage() };
+    if (path === "route") {
+      expect(await a.run(() => queueReplaceForWork(a.repo, localWork))).toMatchObject({ status: "already_queued" });
+    } else expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(await a.repo.listUserMessages(localWork)).toMatchObject([{ id: message.id, status: "done", runId }]);
+    expect(await a.repo.getWorkflowRunSnapshot(runId, a.accountId)).toBeNull();
+    expect(await foundTicket(a)).toMatchObject({ state: "done", outcome: { code: "completed", workflowRunId: runId } });
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(await b.cycle()).toMatchObject({ ok: true });
+    expect(await foundTicket(b)).toMatchObject({ state: "done", outcome: { code: "completed", workflowRunId: runId } });
+    expect(JSON.parse((await a.raw())!).heldTickets).toEqual({});
+    expect(await a.active()).toEqual([]);
+  });
+
+  it.each(["local", "synced", "late synced"] as const)("refuses a withdrawn message (even with a fallback note): %s", async kind => {
+    const { replica } = replicas();
+    const a = replica("主机");
+    await configure(a);
+    await reserveAnchor(a);
+    const author = kind === "local" ? a : replica("观影机");
+    if (author !== a) {
+      const invite = await enable(a);
+      expect(await a.cycle()).toMatchObject({ ok: true });
+      expect(await author.pair(invite)).toMatchObject({ ok: true });
+      expect(await author.cycle()).toMatchObject({ ok: true });
+    }
+    const work = { accountId: author.accountId, drive: await author.storage(), titleKey: title.id };
+    const now = new Date().toISOString();
+    const { id } = await author.repo.createUserMessage({ ...work, now, body: "只换原声", episodeTags: ["MOVIE"] });
+    if (author !== a) expect(await author.cycle()).toMatchObject({ ok: true });
+    expect(await author.repo.withdrawUserMessage({ ...work, id, now })).toBe(true);
+    if (author !== a) expect(await author.cycle()).toMatchObject({ ok: true });
+    if (kind === "synced") expect(await a.cycle()).toMatchObject({ ok: true });
+
+    const reserve = vi.spyOn(a.repo, "reserveWorkflowRun");
+    const refresh = vi.fn(async () => { if (kind === "late synced") await a.cycle(); });
+    expect(await a.run(() => executeMediarySyncAcquisition(a.repo, a.accountId,
+      replacementTicket({ replaceMessageId: id }, "换非杜比P5"), refresh)))
+      .toEqual({ status: "unsupported", message: "换源说明已撤回。" });
+    if (author !== a) {
+      const row = await a.repo.getSyncStateRecord({ accountId: a.accountId, coll: "msg", logicalKey: msgLogicalKey(id) });
+      expect(JSON.parse(row!.envelopeJson)).toMatchObject({ deleted: true });
+    }
+    expect(refresh).toHaveBeenCalledTimes(kind === "late synced" ? 1 : 0);
+    expect(await a.repo.listUserMessages({ ...work, accountId: a.accountId, drive: await a.storage() })).toEqual([]);
+    expect(reserve).not.toHaveBeenCalled();
+  });
+
+  it("does not use an exact message from another work in the same account", async () => {
+    const { replica } = replicas();
+    const a = replica("主机");
+    await configure(a);
+    await reserveAnchor(a);
+    const drive = await a.storage(), otherTitle = { ...title, id: "tmdb_movie_238", tmdbId: 238, title: "教父" };
+    await reserveMovie({ repository: a.repo, accountId: a.accountId, connectedStorageId: drive, title: otherTitle });
+    const { id } = await a.repo.createUserMessage({ accountId: a.accountId, drive, titleKey: otherTitle.id,
+      now: new Date().toISOString(), body: "换个原声", episodeTags: ["MOVIE"] });
+    expect(await a.run(() => executeMediarySyncAcquisition(a.repo, a.accountId, replacementTicket({ replaceMessageId: id }, "备份留言"))))
+      .toEqual({ status: "unsupported", message: "换源说明不属于该作品或网盘。" });
+    expect(await a.active()).toEqual([]);
+  });
+
+  it.each(["processing", "done", "run succeeded"] as const)("replays a note-only replacement without another message or run: %s", async stage => {
+    const { replica } = replicas();
+    const a = replica("主机");
+    await configure(a);
+    await reserveAnchor(a);
+    const work = { accountId: a.accountId, drive: await a.storage(), titleKey: title.id };
+    const ticket = { ...replacementTicket({}, "只换原声"), requestId: " stable-request " };
+    const execute = () => a.run(() => executeMediarySyncAcquisition(a.repo, a.accountId, ticket));
+    const queued = await execute();
+    if (queued.status !== "queued" || !queued.workflowRunId) throw new Error("replacement did not queue");
+    const runId = queued.workflowRunId, now = new Date().toISOString();
+    const snap = (await a.repo.getWorkflowRunSnapshot(runId, a.accountId))!;
+    await a.repo.claimUserMessages({ ...work, now, runId });
+    if (stage === "done") await a.repo.finishUserMessages({ now, runId, reply: { results: [], oldFiles: [], runId } });
+    await a.repo.saveWorkflowRunSnapshot({ ...snap, keepCurrentEpisodes: true, workflowRun: stage === "processing"
+      ? { ...snap.workflowRun, status: "running" } : { ...snap.workflowRun, status: "succeeded", finishedAt: now } });
+
+    const reserve = vi.spyOn(a.repo, "reserveWorkflowRun");
+    const retry = await execute();
+    expect(await a.repo.listUserMessages(work)).toMatchObject([{ id: "msg_order_stable-request", runId,
+      status: stage === "done" ? "done" : "processing" }]);
+    expect(retry).toEqual({ status: stage === "processing" ? "already_running" : "already_completed", workflowRunId: runId });
+    expect(reserve).not.toHaveBeenCalled();
+  });
+
+  it("dedupes the same fallback note only when normalized episode tags also match", async () => {
+    const { replica } = replicas();
+    await fc.assert(fc.asyncProperty(fc.boolean(), async swap => {
+      const a = replica("主机");
+      await configure(a);
+      const drive = await a.storage();
+      const tracked = await a.run(() => queueCandidateTracking(tvCandidate, drive, a.accountId));
+      if (tracked.status !== "queued" || !tracked.workflowRunId) throw new Error("series did not queue");
+      const snap = (await a.repo.getWorkflowRunSnapshot(tracked.workflowRunId, a.accountId))!;
+      await a.repo.saveWorkflowRunSnapshot({ ...snap, keepCurrentEpisodes: true, workflowRun: { ...snap.workflowRun,
+        status: "succeeded", finishedAt: new Date().toISOString() } });
+      const work = { accountId: a.accountId, drive, titleKey: snap.title.id };
+      const [first, second] = swap ? ["S01E02", "S01E01"] as const : ["S01E01", "S01E02"] as const;
+      const execute = (requestId: string, episodeTags: string[]) => a.run(() => executeMediarySyncAcquisition(a.repo, a.accountId, {
+        ...replacementTicket({ mediaType: "tv", tmdbId: snap.title.tmdbId, title: snap.title.title, candidateId: tvCandidate, episodeTags }, "画质不对"),
+        titleKey: `tv:${snap.title.tmdbId}`, requestId,
+      }));
+      expect(await execute("first", [` ${first.toLowerCase()} `, first, "invalid"])).toMatchObject({ status: "queued" });
+      expect(await execute("second", [second])).toMatchObject({ status: "already_running" });
+      expect(await execute("duplicate", [first])).toMatchObject({ status: "already_running" });
+      const messages = await a.repo.listUserMessages(work);
+      expect(messages).toHaveLength(2);
+      expect(messages).toEqual(expect.arrayContaining([
+        expect.objectContaining({ status: "pending", episodeTags: [first] }),
+        expect.objectContaining({ status: "pending", episodeTags: [second] }),
+      ]));
+    }), { examples: [[true], [false]], numRuns: 6 });
+  });
+
   it("retains distinct notes despite older pending work, without changing standing title intent", async () => {
     const { replica } = replicas();
     await fc.assert(fc.asyncProperty(fc.boolean(), fc.integer({ min: 1, max: 650 }), async (withMessageId, length) => {
@@ -421,11 +555,12 @@ describe("Mediary sync group across real SQLite replicas", () => {
       expect(result).toMatchObject({ status: "queued" });
       const messages = await a.repo.listUserMessages(work);
       expect(messages).toHaveLength(2);
-      expect(messages.find(message => message.id !== older.id)).toMatchObject({ body: "换".repeat(Math.min(length, 500)), episodeTags: ["MOVIE"], urgent: true });
+      expect(messages.find(message => message.id !== older.id)).toMatchObject({ id: withMessageId ? "msg_missing" : "msg_order_request",
+        body: "换".repeat(Math.min(length, 500)), episodeTags: ["MOVIE"], urgent: true });
       expect(await a.repo.getAccountSetting(a.accountId, intentKey)).toBe(intent);
       expect(await execute()).toEqual({ ...result, status: "already_running" });
       expect(await a.repo.listUserMessages(work)).toHaveLength(2);
-      expect(refresh).toHaveBeenCalledTimes(withMessageId ? 2 : 0);
+      expect(refresh).toHaveBeenCalledTimes(Number(withMessageId));
     }), { numRuns: 30 });
   });
 
@@ -443,11 +578,11 @@ describe("Mediary sync group across real SQLite replicas", () => {
       if (hasOtherPending) await a.repo.createUserMessage({ ...work, now, body: "另外的请求", episodeTags: [] });
       const before = await a.repo.listUserMessages(work);
       // Only the timing of the first read is stubbed; status and run ID are the real SQL projection.
-      if (late) vi.spyOn(a.repo, "listUserMessages").mockResolvedValueOnce(before.filter(message => message.id !== exact.id));
+      if (late) vi.spyOn(a.repo, "getUserMessage").mockResolvedValueOnce(null);
       const refresh = vi.fn(async () => {});
       expect(await a.run(() => executeMediarySyncAcquisition(a.repo, a.accountId,
         replacementTicket({ replaceMessageId: ` ${exact.id} ` }, "不得重建"), refresh)))
-        .toEqual({ status: "already_running", workflowRunId: runId });
+        .toEqual({ status: finished ? "already_completed" : "already_running", workflowRunId: runId });
       expect(refresh).toHaveBeenCalledTimes(Number(late));
       expect(await a.repo.listUserMessages(work)).toEqual(before);
       expect(await a.active()).toEqual([]);

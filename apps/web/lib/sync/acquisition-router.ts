@@ -17,7 +17,7 @@ export type RemoteAcquisitionReceipt =
   | { status: "already_queued"; ticketKey: string };
 export type AcquisitionRefusal = { status: "unsupported"; message: string; code?: AcquisitionUnavailableCode };
 export type LocalAcquisitionResult =
-  | { status: "queued" | "already_running" | "already_tracked" | "not_tracked" | "retried" | "not_retriable"; workflowRunId: string | null }
+  | { status: "queued" | "already_running" | "already_completed" | "already_tracked" | "not_tracked" | "retried" | "not_retriable"; workflowRunId: string | null }
   | { status: "unsupported"; message: string; code?: string };
 
 export function isRemoteAcquisitionReceipt(result: { status: string }): result is RemoteAcquisitionReceipt {
@@ -183,6 +183,9 @@ async function executeClaim<T extends LocalAcquisitionResult>(runtime: OrderRunt
     await runtime.saveHeld(key, { ...held, workflowRunId: result.workflowRunId });
   } else if (result.status === "already_tracked") {
     await settle(runtime, key, held.claimNonce, "done", "already_tracked", "已在片库中");
+  } else if (result.status === "already_completed") {
+    // A replicated completion may refer to a run that only exists on its executor.
+    await settle(runtime, key, held.claimNonce, "done", "completed", "换源已处理", result.workflowRunId ?? undefined);
   } else {
     await settle(runtime, key, held.claimNonce, "failed", "unsupported", result.status === "unsupported" ? result.message : "未能启动获取任务");
   }

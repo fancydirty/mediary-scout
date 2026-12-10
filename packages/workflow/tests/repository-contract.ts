@@ -87,6 +87,26 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         expect(await repo.withdrawUserMessage({ accountId: "acct_a", id: a.id, now: t1 })).toBe(false);
       });
 
+      it("reuses a supplied message ID without overwriting or resurrecting the existing row", async () => {
+        const repo = await fresh();
+        const id = "msg_order_stable-request";
+        const input = { ...scope, id: ` ${id} `, body: "原留言", episodeTags: ["S01E01"], now: t0 };
+        const [first, second] = await Promise.all([repo.createUserMessage(input), repo.createUserMessage(input)]);
+        expect(first.id).toBe(id);
+        expect(second).toEqual(first);
+        expect(await repo.listUserMessages(scope)).toEqual([first]);
+        expect(await repo.getUserMessage({ accountId: "acct_b", id })).toBeNull();
+        await expect(repo.createUserMessage({ ...input, accountId: "acct_b" })).rejects.toThrow();
+        await expect(repo.createUserMessage({ ...input, titleKey: "tmdb_tv_999" })).rejects.toThrow();
+
+        expect(await repo.withdrawUserMessage({ ...scope, id, now: t1 })).toBe(true);
+        const withdrawn = { ...first, status: "withdrawn", updatedAt: t1 };
+        expect(await repo.getUserMessage({ ...scope, id })).toEqual(withdrawn);
+        expect(await repo.createUserMessage({ ...input, body: "重试时的不同留言", now: t1 })).toEqual(withdrawn);
+        expect(await repo.listUserMessages(scope)).toEqual([]);
+        expect((await repo.createUserMessage({ ...input, id: " " })).id).toMatch(/^msg_[\da-f-]{36}$/);
+      });
+
       it("never lets another account touch a message", async () => {
         const repo = await fresh();
         const a = await repo.createUserMessage({ ...scope, body: "hi", episodeTags: [], now: t0 });

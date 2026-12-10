@@ -3204,6 +3204,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
 
   // ---- user requests (see user-requests.ts)
   async createUserMessage(input: Parameters<UserRequestStore["createUserMessage"]>[0]): Promise<UserMessage> {
+    const id = input.id?.trim() || `msg_${globalThis.crypto.randomUUID()}`;
     return this.withTransaction(async (client) => {
       // The EXISTS sees only the statement snapshot, so on its own a claim committing
       // concurrently could leave this message non-urgent (harmless: it would wait for
@@ -3211,11 +3212,26 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       await lockUserMessageWork(client, input);
       const result = await client.query<UserMessageRow>(
         "INSERT INTO user_messages (id, account_id, drive, title_key, body, episode_tags, status, urgent, run_id, reply, created_at, updated_at, processed_at) " +
-          "VALUES ($1, $2, $3, $4, $5, $6, 'pending', EXISTS (SELECT 1 FROM user_messages WHERE account_id = $2 AND drive = $3 AND title_key = $4 AND status = 'processing'), NULL, NULL, $7, $7, NULL) RETURNING *",
-        [`msg_${globalThis.crypto.randomUUID()}`, input.accountId, input.drive, input.titleKey, input.body, JSON.stringify(input.episodeTags), input.now],
+          "VALUES ($1, $2, $3, $4, $5, $6, 'pending', EXISTS (SELECT 1 FROM user_messages WHERE account_id = $2 AND drive = $3 AND title_key = $4 AND status = 'processing'), NULL, NULL, $7, $7, NULL) " +
+          "ON CONFLICT (id) DO NOTHING RETURNING *",
+        [id, input.accountId, input.drive, input.titleKey, input.body, JSON.stringify(input.episodeTags), input.now],
       );
-      return userMessageFromRow(result.rows[0]!);
+      // Read the winner in a separate statement, after any concurrent insert commits.
+      const row = result.rows[0] ?? (await client.query<UserMessageRow>(
+        "SELECT * FROM user_messages WHERE id = $1 AND account_id = $2 AND drive = $3 AND title_key = $4",
+        [id, input.accountId, input.drive, input.titleKey],
+      )).rows[0];
+      if (!row) throw new Error("User message ID is unavailable");
+      return userMessageFromRow(row);
     });
+  }
+
+  async getUserMessage(input: Parameters<UserRequestStore["getUserMessage"]>[0]): Promise<UserMessage | null> {
+    await this.ensureSchema();
+    const { rows } = await this.pool.query<UserMessageRow>(
+      "SELECT * FROM user_messages WHERE id = $1 AND account_id = $2", [input.id, input.accountId],
+    );
+    return rows[0] ? userMessageFromRow(rows[0]) : null;
   }
 
   async listUserMessages(scope: UserMessageScope): Promise<UserMessage[]> {

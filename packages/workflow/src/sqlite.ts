@@ -3320,20 +3320,31 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
 
   // ---- user requests (see user-requests.ts)
   async createUserMessage(input: Parameters<UserRequestStore["createUserMessage"]>[0]): Promise<UserMessage> {
-    const id = `msg_${globalThis.crypto.randomUUID()}`;
+    const id = input.id?.trim() || `msg_${globalThis.crypto.randomUUID()}`;
     // INSERT … VALUES (…, EXISTS (…), …): the "is another message of this work
     // processing?" read happens inside the INSERT; SQLite has a single writer, so no
     // claim can land between that read and the write.
     this.db
       .prepare(
         "INSERT INTO user_messages (id, account_id, drive, title_key, body, episode_tags, status, urgent, run_id, reply, created_at, updated_at, processed_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, 'pending', EXISTS (SELECT 1 FROM user_messages WHERE account_id = ? AND drive = ? AND title_key = ? AND status = 'processing'), NULL, NULL, ?, ?, NULL)",
+          "VALUES (?, ?, ?, ?, ?, ?, 'pending', EXISTS (SELECT 1 FROM user_messages WHERE account_id = ? AND drive = ? AND title_key = ? AND status = 'processing'), NULL, NULL, ?, ?, NULL) " +
+          "ON CONFLICT (id) DO NOTHING",
       )
       .run(
         id, input.accountId, input.drive, input.titleKey, input.body, JSON.stringify(input.episodeTags),
         input.accountId, input.drive, input.titleKey, input.now, input.now,
       );
-    return userMessageFromRow(this.db.prepare("SELECT * FROM user_messages WHERE id = ?").get(id) as UserMessageRow);
+    const message = await this.getUserMessage({ accountId: input.accountId, id });
+    if (!message || message.drive !== input.drive || message.titleKey !== input.titleKey) {
+      throw new Error("User message ID is unavailable");
+    }
+    return message;
+  }
+
+  async getUserMessage(input: Parameters<UserRequestStore["getUserMessage"]>[0]): Promise<UserMessage | null> {
+    const row = this.db.prepare("SELECT * FROM user_messages WHERE id = ? AND account_id = ?")
+      .get(input.id, input.accountId) as UserMessageRow | undefined;
+    return row ? userMessageFromRow(row) : null;
   }
 
   async listUserMessages(scope: UserMessageScope): Promise<UserMessage[]> {

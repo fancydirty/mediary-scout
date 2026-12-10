@@ -149,7 +149,10 @@ export function linkHistoryFromStored(row: {
 /** Persistence port, implemented by all three repositories. Every state transition
  *  that can race (edit vs claim, claim vs claim) is atomic in the store. */
 export interface UserRequestStore {
-  createUserMessage(input: UserMessageScope & { body: string; episodeTags: string[]; now: string }): Promise<UserMessage>;
+  /** A supplied ID makes creation idempotent within the account. */
+  createUserMessage(input: UserMessageScope & { id?: string; body: string; episodeTags: string[]; now: string }): Promise<UserMessage>;
+  /** Exact lookup, including withdrawn messages. */
+  getUserMessage(input: { accountId: string; id: string }): Promise<UserMessage | null>;
   /** Newest first; withdrawn excluded. */
   listUserMessages(scope: UserMessageScope): Promise<UserMessage[]>;
   /** Only while pending. Returns the updated row, or null when it is no longer pending. */

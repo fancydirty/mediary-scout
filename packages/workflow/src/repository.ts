@@ -2352,9 +2352,15 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
   // ---- user requests (see user-requests.ts). No await between read and write → atomic.
   async createUserMessage(input: Parameters<UserRequestStore["createUserMessage"]>[0]): Promise<UserMessage> {
+    const id = input.id?.trim() || `msg_${globalThis.crypto.randomUUID()}`;
+    const existing = this.userMessages.get(id);
+    if (existing) {
+      if (!sameWork(existing, input)) throw new Error("User message ID is unavailable");
+      return structuredClone(existing);
+    }
     const busy = [...this.userMessages.values()].some((m) => sameWork(m, input) && m.status === "processing");
     const row: UserMessage = {
-      id: `msg_${globalThis.crypto.randomUUID()}`,
+      id,
       accountId: input.accountId, drive: input.drive, titleKey: input.titleKey,
       body: input.body, episodeTags: [...input.episodeTags],
       status: "pending", urgent: busy, runId: null, reply: null,
@@ -2362,6 +2368,11 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     };
     this.userMessages.set(row.id, row);
     return structuredClone(row);
+  }
+
+  async getUserMessage(input: Parameters<UserRequestStore["getUserMessage"]>[0]): Promise<UserMessage | null> {
+    const row = this.userMessages.get(input.id);
+    return row?.accountId === input.accountId ? structuredClone(row) : null;
   }
 
   async listUserMessages(scope: UserMessageScope): Promise<UserMessage[]> {

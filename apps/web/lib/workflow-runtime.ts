@@ -161,7 +161,7 @@ import { canCurrentDeviceRunScheduledPatrol, canStartMediarySyncWorkflowRun, can
   PATROL_LEASE_TTL_MS, routeMediarySyncAcquisition, runMediarySyncNow, tryRefreshDriveCredentialFromSyncBeforeFreeze,
   withMediarySyncAccountLock } from "./sync";
 import { isRemoteAcquisitionReceipt, type AcquisitionUnavailableCode, type LocalAcquisitionResult, type RemoteAcquisitionReceipt } from "./sync/acquisition-router";
-import type { AcquireTicketPayload } from "@media-track/workflow/sync";
+import { msgLogicalKey, normalizeEpisodeTags, type AcquireTicketPayload } from "@media-track/workflow/sync";
 import { credentialEpoch, driveStorageIdForBinding, objectValue, portableDriveKey } from "./sync/drive-policy";
 import { DEFAULT_AUTO_UPDATE_TIME, isAutoUpdateTime, shouldAutoUpdate } from "./auto-update-schedule";
 
@@ -4192,30 +4192,63 @@ export async function executeMediarySyncAcquisition(repo: WorkflowRepository, ac
         s.title.tmdbId === target.tmdbId && (s.title.type === "movie") === (target.mediaType === "movie"));
       if (!state) return { status: "unsupported", message: "这部作品尚未在该网盘上追踪。" };
       const work = { accountId, drive: drive.id, titleKey: state.title.id };
-      const messageId = target.replaceMessageId?.trim();
-      if (messageId || ticket.note !== undefined) {
-        let messages = await repo.listUserMessages(work);
-        let exact = messageId ? messages.find(message => message.id === messageId) : undefined;
-        if (messageId && !exact) {
+      const explicitId = target.replaceMessageId?.trim() || undefined;
+      if (explicitId || ticket.note !== undefined) {
+        const requestId = ticket.requestId?.trim();
+        const deterministicId = explicitId ?? (requestId ? `msg_order_${requestId}` : undefined);
+        let exact = deterministicId ? await repo.getUserMessage({ accountId, id: deterministicId }) : null;
+        const isDeletedSyncedMsg = async (id: string) => {
+          // The current projection uses a bare ID; also recognize a prefixed tombstone.
+          for (const logicalKey of [msgLogicalKey(id), `msg:${id}`]) {
+            const row = await repo.getSyncStateRecord?.({ accountId, coll: "msg", logicalKey });
+            if (!row) continue;
+            try { if (JSON.parse(row.envelopeJson)?.deleted === true) return true; }
+            catch { /* A malformed state row is not a tombstone. */ }
+          }
+          return false;
+        };
+        const withdrawn = { status: "unsupported", message: "换源说明已撤回。" } as const;
+        if (deterministicId && !exact && await isDeletedSyncedMsg(deterministicId)) return withdrawn;
+        if (explicitId && !exact) {
           const refreshed = await refreshReplica();
           if (refreshed?.ok === false) {
             return { status: "unsupported", message: refreshed.message ?? "同步换源说明失败，请稍后重试。" };
           }
-          messages = await repo.listUserMessages(work);
-          exact = messages.find(message => message.id === messageId);
+          exact = await repo.getUserMessage({ accountId, id: explicitId });
         }
-        // Wire `processed` is projected into the application's `done` status.
-        if (exact?.status === "done" || exact?.status === "processing") {
-          return { status: "already_running", workflowRunId: exact.runId ?? null };
+        const settleExisting = async (row: NonNullable<typeof exact>): Promise<LocalAcquisitionResult | null> => {
+          if (row.status === "withdrawn") return withdrawn;
+          if (row.drive !== work.drive || row.titleKey !== work.titleKey) {
+            return { status: "unsupported", message: "换源说明不属于该作品或网盘。" };
+          }
+          if (row.status === "done") return { status: "already_completed", workflowRunId: row.runId ?? null };
+          if (row.status === "processing") {
+            const localSnap = row.runId ? await repo.getWorkflowRunSnapshot(row.runId, accountId) : null;
+            const status: string | undefined = localSnap?.workflowRun.status;
+            if (status === "completed" || status === "succeeded") return { status: "already_completed", workflowRunId: row.runId };
+            // A foreign claim is not completion and must not start another run.
+            return { status: "already_running", workflowRunId: row.runId ?? null };
+          }
+          return null;
+        };
+        if (deterministicId && await isDeletedSyncedMsg(deterministicId)) return withdrawn;
+        if (exact) {
+          const existingOutcome = await settleExisting(exact);
+          if (existingOutcome) return existingOutcome;
         }
-        const note = ticket.note?.trim().slice(0, 500);
-        if (messageId && !exact && !note) return { status: "unsupported", message: "换源说明尚未同步到位，请稍后重试。" };
         const now = new Date().toISOString();
         if (!exact) {
-          // Note-only compatibility and fallback retries dedupe by pending body, not by work.
+          const note = ticket.note?.trim().slice(0, 500);
+          if (explicitId && !note) return { status: "unsupported", message: "换源说明尚未同步到位，请稍后重试。" };
           const body = note || `请为《${state.title.title}》更换更清晰的画质或更稳定的片源版本`;
-          if (!messages.some(message => message.status === "pending" && message.body === body)) {
-            await repo.createUserMessage({ ...work, body, episodeTags: [...(target.episodeTags ?? [])], now });
+          const requestedTags = normalizeEpisodeTags(target.episodeTags);
+          const requestedTagsJson = JSON.stringify(requestedTags);
+          const messages = await repo.listUserMessages(work);
+          if (!messages.some(message => message.status === "pending" && message.body === body &&
+              JSON.stringify(normalizeEpisodeTags(message.episodeTags)) === requestedTagsJson)) {
+            const created = await repo.createUserMessage({ ...work, body, episodeTags: requestedTags, now, ...(deterministicId ? { id: deterministicId } : {}) });
+            const createdOutcome = await settleExisting(created);
+            if (createdOutcome) return createdOutcome;
           }
         }
         await repo.markUserMessagesUrgent({ ...work, now });
