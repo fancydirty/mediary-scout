@@ -532,6 +532,69 @@ describe("Virtual Emby Server", () => {
     expect(saved?.positionTicks).toBe(0);
   });
 
+  it("supports marking whole series and seasons played/unplayed via PlayedItems", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    const ctx = {
+      repository: repo,
+      resolveDownloadLink: vi.fn(),
+      now: () => "2026-12-10T06:00:00.000Z",
+    };
+
+    // Mark whole season played
+    const markSeason = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Users/u1/PlayedItems/sea_tv_1399_1", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(markSeason)).toBe(200);
+    if (markSeason.kind === "json") {
+      expect((markSeason.body as { Played: boolean; UnplayedItemCount: number }).Played).toBe(true);
+      expect((markSeason.body as { Played: boolean; UnplayedItemCount: number }).UnplayedItemCount).toBe(0);
+    }
+    const ep1 = await repo.getPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 1399,
+      mediaType: "tv",
+      seasonNumber: 1,
+      episodeNumber: 1,
+    });
+    const ep2 = await repo.getPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 1399,
+      mediaType: "tv",
+      seasonNumber: 1,
+      episodeNumber: 2,
+    });
+    expect(ep1?.played).toBe(true);
+    expect(ep2?.played).toBe(true);
+
+    // Mark whole series unplayed
+    const unmarkSeries = await handleVirtualEmbyRequest(
+      makeReq("DELETE", "/Users/u1/PlayedItems/tv_1399", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(unmarkSeries)).toBe(200);
+    if (unmarkSeries.kind === "json") {
+      expect((unmarkSeries.body as { Played: boolean; UnplayedItemCount: number }).Played).toBe(false);
+      expect((unmarkSeries.body as { Played: boolean; UnplayedItemCount: number }).UnplayedItemCount).toBe(2);
+    }
+    const ep2After = await repo.getPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 1399,
+      mediaType: "tv",
+      seasonNumber: 1,
+      episodeNumber: 2,
+    });
+    expect(ep2After?.played).toBe(false);
+
+    // Unknown series still returns 404
+    const missing = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Users/u1/PlayedItems/tv_999999", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(missing)).toBe(404);
+  });
+
   it("enforces item-scoped playback tokens, login throttle 429, and accurate playable counts", async () => {
     const repo = new InMemoryWorkflowRepository();
     const { ownerToken } = await seedCatalog(repo);

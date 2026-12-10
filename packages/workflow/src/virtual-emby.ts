@@ -3554,8 +3554,53 @@ async function handleSetPlayed(
   repo: WorkflowRepository,
   nowIso: string,
 ): Promise<VirtualEmbyResult> {
-  const ref = parseEmbyItemId(itemId);
-  if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
+  const normalizedId = itemId.trim();
+  const ref = parseEmbyItemId(normalizedId);
+  if (!ref) {
+    return { kind: "json", status: 404, body: { error: `Unknown item: ${itemId}` } };
+  }
+
+  if (ref.kind === "series" || ref.kind === "season") {
+    const catalog = await loadAccountCatalog(repo, accountId);
+    const episodes =
+      ref.kind === "series"
+        ? catalog.seriesById.get(normalizedId)?.seasons.flatMap((s) => s.episodes)
+        : catalog.seasonById.get(normalizedId)?.episodes;
+    if (!episodes) {
+      return { kind: "json", status: 404, body: { error: `Unknown item: ${itemId}` } };
+    }
+    if (repo.upsertPlaybackProgress) {
+      for (const ep of episodes) {
+        const existing = ep.progress;
+        await repo.upsertPlaybackProgress({
+          accountId,
+          tmdbId: ep.tmdbId,
+          mediaType: ep.mediaType,
+          seasonNumber: ep.seasonNumber,
+          episodeNumber: ep.episodeNumber,
+          positionTicks: 0,
+          durationTicks: existing?.durationTicks ?? 0,
+          played,
+          playCount: played ? Math.max(1, (existing?.playCount ?? 0) + (existing?.played ? 0 : 1)) : 0,
+          lastPlayedAt: nowIso,
+        });
+      }
+    }
+    return {
+      kind: "json",
+      status: 200,
+      body: {
+        PlaybackPositionTicks: 0,
+        PlayCount: 0,
+        IsFavorite: false,
+        Played: played && episodes.length > 0,
+        UnplayedItemCount: played ? 0 : episodes.length,
+        LastPlayedDate: nowIso,
+      },
+    };
+  }
+
+  if (ref.kind !== "movie" && ref.kind !== "episode") {
     return { kind: "json", status: 404, body: { error: `Unknown item: ${itemId}` } };
   }
   const mediaType: MediaType = ref.kind === "movie" ? "movie" : ref.mediaType;
