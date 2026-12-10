@@ -49,7 +49,14 @@ export interface AcquisitionOrder {
   automatic?: boolean;
 }
 
-export interface HeldTicket { rev: number; hlc: string; claimNonce: string; workflowRunId: string | null; localDeadlineMs: number }
+export interface HeldTicket {
+  rev: number; hlc: string; claimNonce: string; workflowRunId: string | null; localDeadlineMs: number;
+  retryAfterRefresh?: true;
+}
+
+/** A replace claim failed to refresh its message before making any local writes. */
+export class RetryUnstartedOrderError extends Error {}
+
 interface LeaseRow { row?: SyncStateRow | undefined; ticket: AcquireTicketPayload | null }
 type CasSuccess = Extract<CasLeaseOutcome, { ok: true }>;
 export interface OrderRuntime {
@@ -151,6 +158,11 @@ async function settle(runtime: OrderRuntime, key: string, nonce: string, state: 
   return "updated" in result;
 }
 
+async function requeueHeldOrder(runtime: OrderRuntime, key: string, held: HeldTicket): Promise<void> {
+  await changeTicket(runtime, key, ({ ticket }) => matches(ticket, runtime, held.claimNonce)
+    ? { write: queued(ticket) } : { result: false });
+}
+
 async function executeClaim<T extends LocalAcquisitionResult>(runtime: OrderRuntime, key: string, ticket: AcquireTicketPayload,
   run: () => Promise<T>): Promise<T> {
   const held = (await runtime.held())[key];
@@ -158,6 +170,12 @@ async function executeClaim<T extends LocalAcquisitionResult>(runtime: OrderRunt
   let result: T;
   try { result = await run(); }
   catch (error) {
+    if (error instanceof RetryUnstartedOrderError) {
+      // The vault may still be unreachable; record the retry locally before
+      // trying to give back the claim on the next successful replica cycle.
+      await runtime.saveHeld(key, { ...held, retryAfterRefresh: true });
+      throw error.cause;
+    }
     await settle(runtime, key, held.claimNonce, "failed", "failed", "未能启动获取任务");
     throw error;
   }
@@ -230,6 +248,11 @@ export async function renewHeldTicket(runtime: OrderRuntime, key: string, held: 
 export async function reconcileOrderTickets(runtime: OrderRuntime): Promise<boolean> {
   let completed = false;
   for (const [key, held] of Object.entries(await runtime.held())) {
+    if (held.retryAfterRefresh) {
+      await requeueHeldOrder(runtime, key, held);
+      await runtime.forgetHeld(key, held.claimNonce);
+      continue;
+    }
     const snap = held.workflowRunId ? await runtime.repo.getWorkflowRunSnapshot(held.workflowRunId, runtime.accountId) : null;
     const status: string | undefined = snap?.workflowRun.status;
     if (status === "queued" || status === "running") {
@@ -292,8 +315,7 @@ export async function cancelOrder(runtime: OrderRuntime, key: string) {
 
 export async function requeueHeldOrders(runtime: OrderRuntime) {
   for (const [key, held] of Object.entries(await runtime.held())) {
-    try { await changeTicket(runtime, key, ({ ticket }) => matches(ticket, runtime, held.claimNonce)
-      ? { write: queued(ticket) } : { result: false }); }
+    try { await requeueHeldOrder(runtime, key, held); }
     catch { /* The server will expire the claim if we cannot release it. */ }
   }
 }

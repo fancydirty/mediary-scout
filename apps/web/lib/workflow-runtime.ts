@@ -4173,38 +4173,57 @@ export async function enqueueMediaryUrgentReplaceRequests(repository: WorkflowRe
 }
 
 export async function executeMediarySyncAcquisition(repo: WorkflowRepository, accountId: string,
-  ticket: AcquireTicketPayload): Promise<LocalAcquisitionResult> {
+  ticket: AcquireTicketPayload,
+  refreshReplica: () => Promise<void | { ok: boolean; message?: string }> = () => runMediarySyncNow(accountId)): Promise<LocalAcquisitionResult> {
   const drive = (await repo.listConnectedStorages(accountId)).find(d => portableDriveKey(d.provider, d.providerUid) === ticket.driveKey);
   const { op, target } = ticket;
   if (!drive) return { status: "unsupported", message: "主处理设备未连接该网盘。" };
-  return withTitleIntent(repo, accountId, target, ticket.note, async () => {
-    switch (op) {
-      case "track_movie":
-      case "track_season": return queueCandidateTrackingLocal(target.candidateId, drive.id, accountId);
-      case "track_series": return queueCandidateSeriesLocal(target.candidateId, drive.id, accountId);
-      case "track_remaining": {
-        const { queueRemainingSeasonsLocal } = await import("./library-catalog");
-        return queueRemainingSeasonsLocal(target.tmdbId, drive.id, accountId, target.seasonNumbers);
-      }
-      case "replace": {
-        const state = (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: drive.id })).find(s =>
-          s.title.tmdbId === target.tmdbId && (s.title.type === "movie") === (target.mediaType === "movie"));
-        if (!state) return { status: "unsupported", message: "这部作品尚未在该网盘上追踪。" };
-        const work = { accountId, drive: drive.id, titleKey: state.title.id };
-        if (ticket.note !== undefined || target.replaceMessageId !== undefined) {
-          const messages = await repo.listUserMessages(work);
-          if (!messages.some(message => message.status === "pending" || message.id === target.replaceMessageId)) {
-            const now = new Date().toISOString();
-            const body = ticket.note?.trim() || `请为《${state.title.title}》更换更清晰的画质或更稳定的片源版本`;
+  const track = (run: () => Promise<LocalAcquisitionResult>) => withTitleIntent(repo, accountId, target, ticket.note, run);
+  switch (op) {
+    case "track_movie":
+    case "track_season": return track(() => queueCandidateTrackingLocal(target.candidateId, drive.id, accountId));
+    case "track_series": return track(() => queueCandidateSeriesLocal(target.candidateId, drive.id, accountId));
+    case "track_remaining": return track(async () => {
+      const { queueRemainingSeasonsLocal } = await import("./library-catalog");
+      return queueRemainingSeasonsLocal(target.tmdbId, drive.id, accountId, target.seasonNumbers);
+    });
+    case "replace": {
+      const state = (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: drive.id })).find(s =>
+        s.title.tmdbId === target.tmdbId && (s.title.type === "movie") === (target.mediaType === "movie"));
+      if (!state) return { status: "unsupported", message: "这部作品尚未在该网盘上追踪。" };
+      const work = { accountId, drive: drive.id, titleKey: state.title.id };
+      const messageId = target.replaceMessageId?.trim();
+      if (messageId || ticket.note !== undefined) {
+        let messages = await repo.listUserMessages(work);
+        let exact = messageId ? messages.find(message => message.id === messageId) : undefined;
+        if (messageId && !exact) {
+          const refreshed = await refreshReplica();
+          if (refreshed?.ok === false) {
+            return { status: "unsupported", message: refreshed.message ?? "同步换源说明失败，请稍后重试。" };
+          }
+          messages = await repo.listUserMessages(work);
+          exact = messages.find(message => message.id === messageId);
+        }
+        // Wire `processed` is projected into the application's `done` status.
+        if (exact?.status === "done" || exact?.status === "processing") {
+          return { status: "already_running", workflowRunId: exact.runId ?? null };
+        }
+        const note = ticket.note?.trim().slice(0, 500);
+        if (messageId && !exact && !note) return { status: "unsupported", message: "换源说明尚未同步到位，请稍后重试。" };
+        const now = new Date().toISOString();
+        if (!exact) {
+          // Note-only compatibility and fallback retries dedupe by pending body, not by work.
+          const body = note || `请为《${state.title.title}》更换更清晰的画质或更稳定的片源版本`;
+          if (!messages.some(message => message.status === "pending" && message.body === body)) {
             await repo.createUserMessage({ ...work, body, episodeTags: [...(target.episodeTags ?? [])], now });
-            await repo.markUserMessagesUrgent({ ...work, now });
           }
         }
-        return queueReplaceRequest({ repository: repo, work, origin: "user", checkAcquisition: replacementAdmission(repo) });
+        await repo.markUserMessagesUrgent({ ...work, now });
       }
-      default: return { status: "unsupported", message: "不支持该获取操作。" };
+      return queueReplaceRequest({ repository: repo, work, origin: "user", checkAcquisition: replacementAdmission(repo) });
     }
-  });
+    default: return { status: "unsupported", message: "不支持该获取操作。" };
+  }
 }
 
 export function buildReplacementDiscoveryGuard(repo: WorkflowRepository): ReplacementAcquisitionGuard<DiscoveryEligibilityFailureCode> {

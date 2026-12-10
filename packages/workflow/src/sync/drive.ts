@@ -1,7 +1,11 @@
 import type { SyncEnvelope } from "./codec.js";
 import { canonicalJsonStringify } from "./json.js";
 
-export type SyncDriveProvider = "quark" | "uc" | "tianyi" | "guangya" | "115" | "123";
+const SYNC_DRIVE_PROVIDERS = ["115", "123", "quark", "uc", "guangya", "tianyi"] as const;
+export type SyncDriveProvider = typeof SYNC_DRIVE_PROVIDERS[number];
+export const isSyncDriveProvider = (provider: string): provider is SyncDriveProvider =>
+  (SYNC_DRIVE_PROVIDERS as readonly string[]).includes(provider);
+
 export interface DrivePayload {
   provider: SyncDriveProvider;
   providerUid: string;

@@ -1,3 +1,4 @@
+import { isSyncDriveProvider } from "./sync/drive.js";
 import {
   DEFAULT_ACCOUNT_ID,
   assertValidTmdbEnrichmentRecord,
@@ -331,14 +332,14 @@ export const SYNC_DRIVE_ALIASES_KEY = "sync:v1:drive_aliases";
 export function syncPortableDriveKey(provider: string, uid: string): string | undefined {
   if (!uid.trim()) return undefined;
   const brand = provider === "pan115" ? "115" : provider === "pan123" ? "123" : provider;
-  return ["115", "123", "quark", "uc", "guangya", "tianyi"].includes(brand) ? `${brand}:${uid.trim()}` : undefined;
+  return isSyncDriveProvider(brand) ? `${brand}:${uid.trim()}` : undefined;
 }
 export interface SyncStateResetGuard {
   expectedConfig: string | null;
   settings?: ReadonlyArray<{ key: string; value: string }>;
 }
 export const SYNC_PREFERENCE_KEYS = ["quality_preference", "subtitle_preference", "preferred_language", "selection_preference",
-  "daily_sweep_times", "patrol_concurrency", "virtual_emby_enabled", "agent_memory_enabled", "drive_order"] as const;
+  "daily_sweep_times", "patrol_concurrency", "virtual_emby_enabled", "agent_memory_enabled", "drive_order", "cue:feed:edition"] as const;
 export type SyncProjectionTable = keyof typeof SYNC_PROJECTION_TABLES;
 export type SyncProjectionRow = Record<string, unknown>;
 export type SyncProjection = Record<SyncProjectionTable, SyncProjectionRow[]>;

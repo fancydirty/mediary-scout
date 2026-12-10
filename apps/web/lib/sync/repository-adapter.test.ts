@@ -4,19 +4,25 @@ import pg from "pg";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  DEFAULT_ACCOUNT_ID, PostgresWorkflowRepository, SqliteWorkflowRepository, saveLocalSubtitleFile, readLocalSubtitleFile,
+  DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, PostgresWorkflowRepository, SqliteWorkflowRepository, saveLocalSubtitleFile, readLocalSubtitleFile,
   deleteLocalSubtitleFileAndRecord, type WorkflowRepository,
 } from "@media-track/workflow";
 import { deriveVaultKeys, generateMasterSyncKey, MediarySyncHttpClient, runSyncCycle } from "@media-track/workflow/sync";
 import { workerFixture } from "./test-worker";
 import { RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
-import { defaultWorkspace, loadCueWorkspace, readTokenFor } from "../cue/cue-workspace";
+import { defaultWorkspace, loadCueWorkspace, loadCueWorkspacePrefix, readTokenFor } from "../cue/cue-workspace";
+import { computeCueEditionStateFingerprint, CUE_FEED_EDITION_SETTING_KEY, loadOrGenerateCueEdition,
+  regenerateCueEditionIfDirty, toShanghaiIssueDate, type StoredCueEdition } from "../feed/edition";
+
+vi.mock("server-only", () => ({}));
 
 const accountId = DEFAULT_ACCOUNT_ID;
 const configKey = "sync:v1:local_config";
 const now = "2026-03-11T12:00:00.000Z";
+const cueEdition: StoredCueEdition = { generatedAt: now, issueDate: toShanghaiIssueDate(now), source: "llm", stateFingerprint: "fingerprint",
+  units: [{ tmdbId: 42, mediaType: "movie", title: "今日看片 🎬", year: 2026, posterPath: null, anchorLabel: "本期精选", reason: "今晚下班后看。" }] };
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const clean of cleanups.splice(0).reverse()) await clean(); });
 
@@ -76,6 +82,41 @@ function workspaceEdit(repo: SqliteWorkflowRepository, name: string, content: st
 }
 
 describe("two SQLite replicas through the real Worker", () => {
+  it("reads the curator's current issue on a new replica without requesting another edition", async () => {
+    const { a, b, cycleA, cycleB } = await setupSync();
+    const edition = { ...cueEdition, stateFingerprint: computeCueEditionStateFingerprint({ nowIso: now, trackedStates: [],
+      workspaceFiles: await loadCueWorkspacePrefix(a.repo, accountId) }) };
+    const raw = JSON.stringify(edition);
+    await a.repo.setAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY, raw);
+    await cycleA(); await cycleB();
+    const received = await b.repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY);
+    expect(received).toBe(raw);
+    const receipt = await a.repo.getSyncStateRecord({ accountId, coll: "setting", logicalKey: CUE_FEED_EDITION_SETTING_KEY });
+    expect(receipt).toMatchObject({ remoteRev: 1, pushedHash: receipt?.localHash });
+
+    // The memory repository is used by feed tests, not by the durable sync adapter.
+    const memory = new InMemoryWorkflowRepository();
+    await memory.setAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY, received!);
+    const options = { nowIso: now, trackedStates: [], accesses: [], model: null };
+    for (const repo of [b.repo, memory]) {
+      // Generation always loads playback progress; this detects it even with no providers.
+      const generationRead = vi.spyOn(repo, "listPlaybackProgress");
+      expect(await loadOrGenerateCueEdition({ ...options, accountId, repo })).toEqual(edition);
+      await regenerateCueEditionIfDirty(repo, accountId, options);
+      expect(generationRead).not.toHaveBeenCalled();
+      expect(await repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY)).toBe(raw);
+      generationRead.mockRestore();
+    }
+    const dirtyGeneration = vi.spyOn(memory, "listPlaybackProgress");
+    await memory.setAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY, JSON.stringify({ ...edition, stateFingerprint: "stale" }));
+    await regenerateCueEditionIfDirty(memory, accountId, options);
+    expect(dirtyGeneration).toHaveBeenCalledOnce();
+    dirtyGeneration.mockRestore();
+    await cycleB();
+    expect(await b.repo.getSyncStateRecord({ accountId, coll: "setting", logicalKey: CUE_FEED_EDITION_SETTING_KEY }))
+      .toMatchObject({ remoteRev: 1, pushedHash: receipt?.localHash });
+  });
+
   it("authors a reset on first Web completion and drops the older peer's checkpoint", async () => {
     const { a, b, rootA, cycleA, cycleB } = await setupSync();
     await b.repo.upsertPlaybackProgress({ ...watch, played: false, positionTicks: 7_000_000, playCount: 0 });
@@ -398,8 +439,14 @@ describe("two SQLite replicas through the real Worker", () => {
     await a.repo.upsertPlaybackProgress(watch);
     // Decimal ticks use the same wire representation even outside Number's safe range.
     a.sql.prepare("UPDATE playback_progress SET duration_ticks = ?").run(987654321234567890n);
+    const rawCueEdition = JSON.stringify(cueEdition);
+    await a.repo.setAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY, rawCueEdition);
     await cycleA();
     await run(postgres, "postgres", rootB);
+    expect(await postgres.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY)).toBe(rawCueEdition);
+    expect((await postgres.readSyncProjection(accountId)).account_settings).toContainEqual({ account_id: accountId, key: CUE_FEED_EDITION_SETTING_KEY, value: rawCueEdition });
+    const editedCueEdition = JSON.stringify({ ...cueEdition, units: cueEdition.units.map(unit => ({ ...unit, reason: "换一期。" })) });
+    await postgres.setAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY, editedCueEdition);
     const drive = (await postgres.listConnectedStorages(accountId))[0]!;
     expect(drive).toMatchObject({ provider: "pan115", providerUid: "1234", rootCid: "001", status: "active" });
     expect(await postgres.listTrackedSeasonStates(accountId)).toEqual([expect.objectContaining({ connectedStorageId: drive.id })]);
@@ -411,6 +458,7 @@ describe("two SQLite replicas through the real Worker", () => {
     await run(postgres, "postgres", rootB);
     await cycleA();
     expect(await a.repo.findConnectedStorageByUid("pan115", "1234")).toMatchObject({ id: "cs_sqlite", payload: { meta: { credentialEpoch: 2 } } });
+    expect(await a.repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY)).toBe(editedCueEdition);
     expect(await postgres.tryUnbindConnectedStorage(accountId, drive.id)).toMatchObject({ ok: true });
     await run(postgres, "postgres", rootB); await cycleA();
     expect(await a.repo.listConnectedStorages(accountId)).toEqual([]);

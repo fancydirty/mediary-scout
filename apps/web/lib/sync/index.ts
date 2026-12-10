@@ -20,7 +20,8 @@ import { CONFIG_KEY } from "./projection";
 import { commitRuntimeRecord, RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
 import { baseProfile, buildRoster, deviceProfile, estimatedServerTime, localDeviceProfile, platformKind, type PresenceCache } from "./roster";
 import {
-  cancelOrder, localTicket, QUARANTINED_ACQUISITION_MESSAGE, reconcileOrderTickets, renewHeldTicket, requeueHeldOrders, routeOrder, ticketKeyFor, viewOrders,
+  cancelOrder, localTicket, QUARANTINED_ACQUISITION_MESSAGE, reconcileOrderTickets, renewHeldTicket, requeueHeldOrders,
+  RetryUnstartedOrderError, routeOrder, ticketKeyFor, viewOrders,
   type AcquisitionOrder, type AcquisitionRefusal, type HeldTicket, type LocalAcquisitionResult, type OrderRuntime, type RemoteAcquisitionReceipt,
 } from "./acquisition-router";
 
@@ -315,7 +316,18 @@ async function orderRuntime(ctx: AccountContext, config: LocalConfig, conn: Awai
     },
     execute: async ticket => {
       const runtime = await import("../workflow-runtime");
-      return runtime.executeMediarySyncAcquisition(ctx.repo, ctx.accountId, ticket);
+      // This executor already holds the account mutex. Refresh replica data, not
+      // the public sync action (which would re-lock and reconcile this same order).
+      return runtime.executeMediarySyncAcquisition(ctx.repo, ctx.accountId, ticket, async () => {
+        try { await syncReplica(ctx, config, conn); }
+        catch (error) {
+          if (error instanceof SyncNetworkError || error instanceof SyncLocalRaceError ||
+              (error instanceof SyncHttpError && (error.status === 408 || error.status === 429 || error.status >= 500))) {
+            throw new RetryUnstartedOrderError("Could not refresh the replacement message", { cause: error });
+          }
+          throw error;
+        }
+      });
     },
   };
 }
