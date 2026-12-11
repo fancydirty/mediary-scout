@@ -3,6 +3,7 @@ import type { MuseSpaceRecord, WorkflowRepository } from "@media-track/workflow"
 import { z } from "zod";
 import { isCinemaEntryPlayable, type CinemaPosterEntry } from "../cinema-library";
 import type { CollectionItemV3, CollectionSpecV3 } from "../cue/shared";
+import { feedTitleKey, indexBackdrops, readFeedEnrichment, tmdbArtworkPath } from "./artwork";
 
 export type { CollectionItemV3, CollectionSpecV3 };
 
@@ -15,6 +16,7 @@ export const CollectionItemV3Schema = z.object({
   title: z.string().trim().min(1).max(160),
   year: z.number().int().nullable().optional(),
   posterPath: z.string().trim().max(320).nullable().optional(),
+  backdropPath: z.string().trim().max(320).nullable().optional(),
   note: z.string().trim().max(240).optional(),
 });
 
@@ -55,15 +57,11 @@ export interface CollectionView {
   updatedAt: string;
 }
 
-function mediaNamespaceKey(mediaType: string, tmdbId: number): string {
-  return `${mediaType === "movie" ? "movie" : "tv"}:${tmdbId}`;
-}
-
 function normalizeCollectionItems(items: readonly CollectionItemV3[]): CollectionItemV3[] {
   const seen = new Set<string>();
   const out: CollectionItemV3[] = [];
   for (const raw of items) {
-    const key = mediaNamespaceKey(raw.mediaType, raw.tmdbId);
+    const key = feedTitleKey(raw.mediaType, raw.tmdbId);
     if (seen.has(key)) continue;
     seen.add(key);
     const cleanYear =
@@ -81,6 +79,7 @@ function normalizeCollectionItems(items: readonly CollectionItemV3[]): Collectio
       title: raw.title.trim().slice(0, 160),
       year: cleanYear,
       posterPath: cleanPoster,
+      ...(raw.backdropPath !== undefined ? { backdropPath: tmdbArtworkPath(raw.backdropPath) } : {}),
       ...(cleanNote ? { note: cleanNote } : {}),
     });
     if (out.length >= 24) break;
@@ -158,7 +157,7 @@ export interface UpsertCollectionInput {
 }
 
 export async function upsertCollection(
-  repo: Pick<WorkflowRepository, "listMuseSpaces" | "upsertMuseSpace">,
+  repo: Pick<WorkflowRepository, "listMuseSpaces" | "upsertMuseSpace" | "listTrackedSeasonStates" | "listTmdbEnrichments">,
   accountId: string,
   input: UpsertCollectionInput,
   nowIso: string = new Date().toISOString(),
@@ -199,11 +198,23 @@ export async function upsertCollection(
     targetSlug = generateUniqueSlug(existingSlugs);
   }
 
+  const missingArtwork = normalizedItems.filter(item => !item.backdropPath);
+  const previous = new Map((existingRow ? parseStoredCollectionRecord(existingRow)?.items ?? [] : []).map(item =>
+    [feedTitleKey(item.mediaType, item.tmdbId), item.backdropPath]));
+  const [tracked, cache] = missingArtwork.length ? await Promise.all([
+    repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
+    readFeedEnrichment(repo, missingArtwork).catch(() => []),
+  ]) : [[], []];
+  const known = indexBackdrops(tracked, cache);
   const spec: CollectionSpecV3 = {
     version: 3,
     kind: "collection",
     description: cleanDescription,
-    items: normalizedItems,
+    items: normalizedItems.map(item => {
+      const key = feedTitleKey(item.mediaType, item.tmdbId);
+      const backdropPath = item.backdropPath ?? known.get(key) ?? previous.get(key);
+      return backdropPath ? { ...item, backdropPath } : item;
+    }),
   };
   const validated = CollectionSpecV3Schema.parse(spec);
 
@@ -255,21 +266,15 @@ export async function deleteCollection(
   return true;
 }
 
+type CollectionLibraryEntry = Pick<CinemaPosterEntry, "tmdbId" | "type" | "state" | "airing" | "obtainedEpisodes" | "posterPath" | "year"> &
+  Partial<Pick<CinemaPosterEntry, "backdropPath">>;
+
 export function resolveCollectionLiveStatus(
   collections: readonly StoredCollection[],
-  libraryEntries: readonly Pick<
-    CinemaPosterEntry,
-    "tmdbId" | "type" | "state" | "airing" | "obtainedEpisodes" | "posterPath" | "year"
-  >[],
+  libraryEntries: readonly CollectionLibraryEntry[],
   activeRunTmdbKeys: ReadonlySet<string> = new Set(),
 ): CollectionView[] {
-  const entryByKey = new Map<
-    string,
-    Pick<CinemaPosterEntry, "tmdbId" | "type" | "state" | "airing" | "obtainedEpisodes" | "posterPath" | "year">
-  >();
-  for (const entry of libraryEntries) {
-    entryByKey.set(mediaNamespaceKey(entry.type, entry.tmdbId), entry);
-  }
+  const entryByKey = new Map(libraryEntries.map(entry => [feedTitleKey(entry.type, entry.tmdbId), entry]));
 
   return collections.map((col) => {
     let playableCount = 0;
@@ -277,7 +282,7 @@ export function resolveCollectionLiveStatus(
     let unownedCount = 0;
 
     const itemsWithStatus: CollectionItemWithStatus[] = col.items.map((item) => {
-      const key = mediaNamespaceKey(item.mediaType, item.tmdbId);
+      const key = feedTitleKey(item.mediaType, item.tmdbId);
       const entry = entryByKey.get(key);
       let liveStatus: CollectionItemLiveStatus;
       if (entry && isCinemaEntryPlayable(entry)) {
@@ -298,6 +303,7 @@ export function resolveCollectionLiveStatus(
         ...item,
         mediaType: entry?.type === "anime" && item.mediaType === "tv" ? "anime" : item.mediaType,
         posterPath: item.posterPath ?? entry?.posterPath ?? null,
+        ...(entry?.backdropPath && !item.backdropPath ? { backdropPath: entry.backdropPath } : {}),
         year: item.year ?? entry?.year ?? null,
         liveStatus,
       };

@@ -693,6 +693,7 @@ export interface TmdbEnrichedPerson {
 
 export interface TmdbTitleEnrichment {
   overview?: string;
+  backdropPath?: string | null;
   tagline?: string;
   voteAverage?: number;
   runtimeMinutes?: number;
@@ -792,6 +793,7 @@ function isValidTitleEnrichmentPayload(value: unknown): value is TmdbTitleEnrich
   for (const key of ["voteAverage", "runtimeMinutes"] as const) {
     if (value[key] !== undefined && (typeof value[key] !== "number" || !Number.isFinite(value[key]))) return false;
   }
+  if (value["backdropPath"] != null && typeof value["backdropPath"] !== "string") return false;
   if (!Array.isArray(value["genres"]) || !value["genres"].every((g) => typeof g === "string")) return false;
   if (!Array.isArray(value["studios"]) || !value["studios"].every((s) => typeof s === "string")) return false;
   if (!Array.isArray(value["people"])) return false;

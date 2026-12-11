@@ -1446,6 +1446,40 @@ export async function resolveAccountActiveDrives(
   }
 }
 
+const MOBILE_PROGRESS_SYNC_INTERVAL_MS = 4_000;
+const mobileProgressSync = new Map<string, { pending: boolean }>();
+
+function publishMobileRunProgress(accountId: string) {
+  const inFlight = mobileProgressSync.get(accountId);
+  if (inFlight) { inFlight.pending = true; return; }
+  const state = { pending: false };
+  mobileProgressSync.set(accountId, state);
+  const flush = () => {
+    state.pending = false;
+    const pause = new Promise<void>(resolve => { setTimeout(resolve, MOBILE_PROGRESS_SYNC_INTERVAL_MS).unref(); });
+    // One outstanding sync and at most one trailing update. Do not build up
+    // a queue of sync calls behind a busy mutex or an offline transport.
+    void Promise.all([pause, runMediarySyncNow(accountId, { primaryOnly: true }).catch(() => undefined)]).then(() => {
+      if (state.pending) flush();
+      else mobileProgressSync.delete(accountId);
+    });
+  };
+  flush();
+}
+
+export function withMobileProgressSync(repo: WorkflowRepository): WorkflowRepository {
+  return new Proxy(repo, {
+    get(target, prop) {
+      if (prop === "updateWorkflowRunProgress") return async (...[runId, progress, accountId]: Parameters<WorkflowRepository["updateWorkflowRunProgress"]>) => {
+        await target.updateWorkflowRunProgress(runId, progress);
+        if (accountId) publishMobileRunProgress(accountId);
+      };
+      const member = Reflect.get(target, prop, target);
+      return typeof member === "function" ? member.bind(target) : member;
+    },
+  });
+}
+
 /** Claim and run the next queued run. The in-process worker passes `claim` (its drive
  *  filter and claim callback) so several runs can go at once, never two on one drive;
  *  without it the oldest claimable run is taken, as before. */
@@ -1492,7 +1526,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
   // default account's registry and secrets on every idle queue scan.
   const resourceProvider: ResourceProvider = { search: async (input) => (await getWorkerResourceProvider()).search(input) };
   let claimedTarget: { mediaType: MediaType; tmdbId: number } | undefined;
-  const claimingRepository: WorkflowRepository = new Proxy(repository, {
+  const claimingRepository: WorkflowRepository = new Proxy(withMobileProgressSync(repository), {
     get(target, prop) {
       if (prop === "claimNextQueuedWorkflowRun") {
         return async (arg: Parameters<WorkflowRepository["claimNextQueuedWorkflowRun"]>[0]) => {
@@ -3225,7 +3259,7 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
       s.episodes.filter((ep) => ep.obtained).length;
     const patrolWorkKey = (acct: string, drive: string | null | undefined, titleKey: string) =>
       JSON.stringify([acct, drive ?? "", titleKey]);
-    const patrolRepository: WorkflowRepository = new Proxy(repository, {
+    const patrolRepository: WorkflowRepository = new Proxy(withMobileProgressSync(repository), {
       get(target, prop) {
         if (prop === "reserveWorkflowRun") {
           // Replacement requests and janitor recovery also reserve runs, and

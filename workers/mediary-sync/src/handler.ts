@@ -2,7 +2,8 @@ import { OPAQUE_ID, requestHash, sameHash } from "./auth.js";
 import { blobKey, deleteBlob, putBlob, requireTouched, takeLock, wipe } from "./blobs.js";
 import {
   COLLECTIONS, MAX_RECORDS, MAX_BLOB_BYTES, MAX_BATCH_BODY_BYTES, MAX_BATCH_SIZE, MAX_DEVICES, MAX_RECORD_BYTES,
-  MAX_VAULT_BLOB_BYTES, MINUTE, HttpError, busy, deviceEvicted, devicePresence, deviceUnregistered, envelope, paymentRequired, unauthorized,
+  MAX_VAULT_BLOB_BYTES, MINUTE, HttpError, busy, deviceEvicted, devicePresence, deviceUnregistered, envelope, notVaultOwner,
+  paymentRequired, unauthorized,
   type BlobBucket, type RecordInput, type SyncStore, type Vault, type VaultKey,
 } from "./store.js";
 
@@ -19,6 +20,7 @@ const HEADERS = {
 };
 
 const badRequest = () => new HttpError(400, "bad_request");
+const conflict = () => new HttpError(409, "conflict");
 const tooLarge = () => new HttpError(413, "too_large");
 const notFound = () => new HttpError(404, "not_found");
 const json = (value: object, status = 200) => Response.json(value, { status });
@@ -222,17 +224,25 @@ export async function handleSync(
     }
     if (isDeviceWrite && identifier) {
       if (method === "DELETE") {
-        if (identifier !== callerSlot) await requireDeviceAccess(true);
+        if (!callerSlot) throw badRequest();
         if (!initial) throw unauthorized();
+        const isPeerEviction = identifier !== callerSlot;
+        if (isPeerEviction) {
+          await requireDeviceAccess(true);
+          if (initial.owner_slot !== callerSlot) throw notVaultOwner();
+        }
         await charge();
-        if (!await store.evictDevice(key, identifier, serverTime)) { await checkAccess(); throw busy(); }
+        if (!await store.evictDevice(key, identifier, serverTime, callerSlot, initial.incarnation)) {
+          if ((await checkAccess()).incarnation !== initial.incarnation) throw conflict();
+          if (isPeerEviction) throw notVaultOwner();
+          throw busy();
+        }
         return json({ ok: true, evicted: true, serverTime });
       }
       const body = await readJson(request, 4096, true);
       if (!isObject(body)) throw badRequest();
       const { expectedIncarnation } = body;
       if (expectedIncarnation !== undefined && !isLabel(expectedIncarnation)) throw badRequest();
-      const conflict = () => new HttpError(409, "conflict");
       if (expectedIncarnation !== undefined && initial?.incarnation !== expectedIncarnation) throw conflict();
       await ensureVault("claim_device");
       await charge();

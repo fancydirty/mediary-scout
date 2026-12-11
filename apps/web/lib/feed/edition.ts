@@ -22,6 +22,7 @@ import {
   getTmdbAccesses,
   resolveAgentModelConfig,
 } from "../workflow-runtime";
+import { indexBackdrops, readFeedEnrichment, tmdbArtworkPath } from "./artwork";
 import type { CollectionItemLiveStatus } from "./collections";
 
 export const CUE_FEED_EDITION_SETTING_KEY = "cue:feed:edition";
@@ -57,6 +58,7 @@ export const CueEditionUnitSchema = z.object({
   title: z.string().trim().min(1).max(160),
   year: z.number().int().nullable(),
   posterPath: z.string().nullable(),
+  backdropPath: z.string().nullable().optional(),
   voteAverage: z.number().nullable().optional(),
   anchorLabel: z.string().trim().min(1).max(48),
   reason: z.string().trim().min(1).max(260),
@@ -187,6 +189,7 @@ interface TmdbListRawItem {
   release_date?: unknown;
   first_air_date?: unknown;
   poster_path?: unknown;
+  backdrop_path?: unknown;
   overview?: unknown;
   vote_average?: unknown;
   vote_count?: unknown;
@@ -203,6 +206,7 @@ export interface EditionCandidateItem {
   title: string;
   year: number | null;
   posterPath: string | null;
+  backdropPath: string | null;
   overview: string;
   voteAverage: number | null;
   genreIds: number[];
@@ -928,6 +932,7 @@ function parseRawTmdbCandidate(
     title: rawTitle,
     year,
     posterPath,
+    backdropPath: tmdbArtworkPath(raw.backdrop_path),
     overview,
     voteAverage,
     genreIds,
@@ -1123,6 +1128,7 @@ export async function generateCueEdition(
         title: entry.title,
         year: entry.year || null,
         posterPath: entry.posterPath,
+        backdropPath: tmdbArtworkPath(entry.backdropPath),
         overview: entry.overview ?? "",
         voteAverage: null,
         genreIds: [],
@@ -1428,6 +1434,7 @@ export async function generateCueEdition(
               title: cand.title,
               year: cand.year,
               posterPath: cand.posterPath,
+              backdropPath: cand.backdropPath,
               voteAverage: cand.voteAverage,
               anchorLabel: anchor,
               reason,
@@ -1465,6 +1472,7 @@ export async function generateCueEdition(
       title: cand.title,
       year: cand.year,
       posterPath: cand.posterPath,
+      backdropPath: cand.backdropPath,
       voteAverage: cand.voteAverage,
       anchorLabel: cand.defaultAnchorLabel,
       reason: buildFallbackReason(cand),
@@ -1472,12 +1480,14 @@ export async function generateCueEdition(
     source = "fallback";
   }
 
+  const cache = await readFeedEnrichment(repo, units.filter(unit => !unit.backdropPath)).catch(() => []);
+  const backdrops = indexBackdrops(trackedStates, cache);
   return {
     generatedAt: nowIso,
     issueDate,
     stateFingerprint,
     source,
-    units,
+    units: units.map(unit => ({ ...unit, backdropPath: unit.backdropPath ?? backdrops.get(mediaNamespaceKey(unit.mediaType, unit.tmdbId)) ?? null })),
   };
 }
 

@@ -164,6 +164,7 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
                 title: "降临",
                 release_date: "2016-11-11",
                 poster_path: "/arrival.jpg",
+                backdrop_path: "/arrival-wide.jpg",
                 overview: "语言学家与外星访客建立沟通的冷峻科幻佳作。",
                 vote_average: 7.9,
                 genre_ids: [878, 18],
@@ -208,6 +209,7 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
     expect(calledUrls.some((u) => u.includes("without_genres=27"))).toBe(true);
     expect(edition.source).toBe("fallback");
     expect(edition.units.map((u) => u.tmdbId)).toEqual([329865, 335984]);
+    expect(edition.units[0]).toMatchObject({ posterPath: "/arrival.jpg", backdropPath: "/arrival-wide.jpg" });
     expect(edition.units[0]?.anchorLabel).toContain("沙丘 2");
   });
 
@@ -1046,6 +1048,7 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
               title: "银翼杀手 2049",
               release_date: "2017-10-06",
               poster_path: "/br.jpg",
+              backdrop_path: "/br-wide.jpg",
               vote_average: 8.1,
               genre_ids: [878],
             },
@@ -1067,7 +1070,7 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
     expect(prompts).toHaveLength(2);
     expect(freshToday.issueDate).toBe("2026-12-03");
     expect(freshToday.source).toBe("llm");
-    expect(freshToday.units[0]?.title).toBe("银翼杀手 2049");
+    expect(freshToday.units[0]).toMatchObject({ title: "银翼杀手 2049", backdropPath: "/br-wide.jpg" });
 
     // 2) Same Shanghai day (2026-12-03 23:30 CST = 15:30Z) hits 0ms cache without calling LLM again
     const hitSameDay = await loadOrGenerateCueEdition({

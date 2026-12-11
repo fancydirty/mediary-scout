@@ -26,6 +26,7 @@ interface InFlightEntry {
 export function makeProgressSink(input: {
   repository: Pick<WorkflowRepository, "updateWorkflowRunProgress">;
   workflowRunId: string;
+  accountId?: string | undefined;
   neededHint?: number;
   now?: () => string;
 }): (event: AgentToolEvent) => void {
@@ -47,7 +48,9 @@ export function makeProgressSink(input: {
     let writeTask: Promise<unknown>;
     try {
       writeTask = Promise.resolve(
-        input.repository.updateWorkflowRunProgress(input.workflowRunId, progress),
+        input.accountId === undefined
+          ? input.repository.updateWorkflowRunProgress(input.workflowRunId, progress)
+          : input.repository.updateWorkflowRunProgress(input.workflowRunId, progress, input.accountId),
       );
     } catch {
       writeTask = Promise.resolve();

@@ -69,6 +69,7 @@ export function exportDrive(row: SyncProjectionRow, modes: DriveModes): DrivePay
     provider, providerUid: String(row.provider_uid), label: String(row.label ?? ""), createdAt: String(row.created_at),
     rootCid: row.root_cid as string | null, moviesCid: row.movies_cid as string | null,
     tvCid: row.tv_cid as string | null, animeCid: row.anime_cid as string | null,
+    ...(row.status === "frozen" ? { frozen: true } : {}),
     // An override-only refresh must not outrank a synced credential from another device.
     credentialEpoch: override || !hasUsableCredential(String(row.provider), raw) ? 0 : credentialEpoch(payload),
     ...(!override && hasUsableCredential(String(row.provider), raw) ? { credential: sanitizeCredentialForSync(provider, JSON.stringify(raw)) } : {}),

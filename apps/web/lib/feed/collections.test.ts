@@ -93,6 +93,31 @@ describe("collections — CollectionSpecV3 round-trip & 3-state live status reso
     expect(await listCollections(repo, "acct_1")).toHaveLength(1);
   });
 
+  it("persists genuine candidate, library title and cached backdrops independently of poster art", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const accountId = "acct_1";
+    const now = "2026-12-03T10:00:00.000Z";
+    const movie = { tmdbId: 101, mediaType: "movie" as const, title: "电影", posterPath: "/poster.jpg" };
+    const tv = { tmdbId: 101, mediaType: "tv" as const, title: "剧集", posterPath: "/tv.jpg" };
+    const cached = { tmdbId: 202, mediaType: "anime" as const, title: "动画", posterPath: "/anime.jpg" };
+    await repo.upsertTmdbEnrichment({ tmdbKind: "tv", tmdbId: cached.tmdbId, seasonNumber: 0, fetchedAt: now,
+      titleData: { genres: [], studios: [], people: [], backdropPath: "/anime-cached.jpg" } });
+    const title = { ...tv, id: "tmdb_tv_101", type: "tv" as const, originalTitle: tv.title, year: 2026, aliases: [], backdropPath: "/from-library.jpg" };
+    const season = { id: `${title.id}_s1`, mediaTitleId: title.id, seasonNumber: 1, status: "active" as const, qualityPreference: "any",
+      storageDirectoryId: "dir", totalEpisodes: 1, latestAiredEpisode: 0, latestAiredSource: "metadata" as const };
+    await repo.saveWorkflowRunSnapshot({ title, season, accountId, workflowRun: { id: "saved", kind: "type2_init", status: "succeeded",
+      trackedSeasonId: season.id, startedAt: now, finishedAt: now, auditEvents: [] }, episodes: [], resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [] });
+    const saved = await upsertCollection(repo, accountId, { title: "片单", items: [
+      { ...movie, backdropPath: "/movie-candidate.jpg" }, tv, cached,
+    ] }, now);
+    expect(saved.items.map(item => item.backdropPath)).toEqual(["/movie-candidate.jpg", "/from-library.jpg", "/anime-cached.jpg"]);
+    await upsertCollection(repo, accountId, { slug: saved.slug, title: "再次保存", items: [movie, tv, cached] }, now);
+    const [reloaded] = await listCollections(repo, accountId);
+    expect(reloaded?.items.map(item => [item.posterPath, item.backdropPath])).toEqual([
+      ["/poster.jpg", "/movie-candidate.jpg"], ["/tv.jpg", "/from-library.jpg"], ["/anime.jpg", "/anime-cached.jpg"],
+    ]);
+  });
+
   it("resolves live 3-state status (playable / acquiring / unowned) with movie vs tv namespace isolation", () => {
     const collections = [
       {

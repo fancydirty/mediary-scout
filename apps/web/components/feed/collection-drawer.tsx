@@ -57,6 +57,7 @@ export function CollectionDrawer({
           title: it.title,
           year: it.year ?? null,
           posterPath: it.posterPath ?? null,
+          backdropPath: it.backdropPath ?? null,
           ...(it.note ? { note: it.note } : {}),
         })),
       );
@@ -141,6 +142,7 @@ export function CollectionDrawer({
         title: hit.title,
         year: hit.year || null,
         posterPath: hit.posterPath ?? null,
+        backdropPath: hit.backdropPath ?? null,
       },
     ]);
   };

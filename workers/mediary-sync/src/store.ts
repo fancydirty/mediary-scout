@@ -25,6 +25,7 @@ export interface VaultKey { id: string; authHash: string }
 export interface Vault {
   auth_hash: string;
   incarnation: string;
+  owner_slot: string | null;
   next_seq: number;
   record_count: number;
   record_bytes: number;
@@ -77,6 +78,7 @@ export const mailboxFull = () => new HttpError(507, "mailbox_full");
 export const deviceLimitReached = () => new HttpError(403, "device_limit_reached");
 export const deviceEvicted = () => new HttpError(403, "device_evicted");
 export const deviceUnregistered = () => new HttpError(403, "device_unregistered");
+export const notVaultOwner = () => new HttpError(403, "not_vault_owner");
 export const paymentRequired = () => new HttpError(402, "payment_required");
 
 export interface SyncStore {
@@ -87,7 +89,7 @@ export interface SyncStore {
     Promise<{ vault: Vault; rows: RecordRow[]; devices?: DeviceSlotRow[] } | null>;
   claimDevice(key: VaultKey, slot: string, now: number, expectedIncarnation?: string):
     Promise<{ incarnation: string; device: DeviceSlotRow; liveCount: number; devices: DeviceSlotRow[] } | null>;
-  evictDevice(key: VaultKey, slot: string, now: number): Promise<boolean>;
+  evictDevice(key: VaultKey, slot: string, now: number, callerSlot: string, expectedIncarnation: string): Promise<boolean>;
   listDevices(key: VaultKey, now: number): Promise<DeviceSlotRow[] | null>;
   isDeviceEvicted(vaultId: string, slot: string): Promise<boolean>;
   isDeviceLive(vaultId: string, slot: string): Promise<boolean>;

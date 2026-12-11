@@ -92,6 +92,9 @@ import {
   compareTrackedSeasonStates,
   DuplicateUsernameError,
   expireWorkflowRun,
+  workflowRunActivitySql,
+  type WorkflowRunActivity,
+  type WorkflowRunActivityQuery,
   isActiveWorkflowStatus,
   isPrunableFinishedRun,
   isQueueClaimableKind,
@@ -1020,6 +1023,14 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       }
     }
     return snapshots;
+  }
+
+  async listWorkflowRunActivity({ accountId, finishedSince, limit }: WorkflowRunActivityQuery): Promise<WorkflowRunActivity[]> {
+    const rows = this.db.prepare(workflowRunActivitySql(true)).all(accountId, finishedSince, limit) as Array<{
+      payload: string; title: string; season_number: number; connected_storage_id: string;
+    }>;
+    return rows.map(row => ({ workflowRun: JSON.parse(row.payload) as WorkflowRun, title: JSON.parse(row.title) as MediaTitle,
+      seasonNumber: row.season_number, connectedStorageId: row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id }));
   }
 
   async findActiveStagingRecovery(input: {

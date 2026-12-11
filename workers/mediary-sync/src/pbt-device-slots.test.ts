@@ -99,7 +99,7 @@ it("P2 never revives claimed or pre-tombstoned slots or lets them write cipherte
       expect((await f.call("PUT", recordPath(99), { json: item(99) })).status).toBe(200);
       if (claimed) expect((await f.call("PUT", path)).status).toBe(200);
       const evictedAt = now + 1;
-      expect((await f.call("DELETE", path, { time: evictedAt })).status).toBe(200);
+      expect((await f.call("DELETE", path, { deviceSlot: slot, time: evictedAt })).status).toBe(200);
       const old = { slot, createdAt: claimed ? now : evictedAt, lastSeenAt: claimed ? now : evictedAt, evictedAt };
       const records = f.snapshot().records;
       for (const i of ids.filter(i => i !== id).slice(0, 5)) expect((await f.call("PUT", devicePath(i))).status).toBe(200);
@@ -200,9 +200,39 @@ it("P4 denies provisioning and claims before any D1 writes, then wipes both live
         402, "payment_required");
       expect(calls).toEqual(["claim_device"]);
       expect(f.snapshot()).toEqual(before);
-      expect((await f.call("DELETE", devicePath(id + 1))).status).toBe(200);
+      expect((await f.call("DELETE", devicePath(id + 1), { deviceSlot: encodeId(id) })).status).toBe(200);
       expect((await f.call("DELETE", "")).status).toBe(200);
       expect(f.snapshot()).toEqual(retained);
+    } finally { f.close(); }
+  }), options);
+}, timeout);
+
+it("P5 permits owner peer evictions and follower self-unlinks in any claim order", async () => {
+  const order = fc.shuffledSubarray([...ids], { minLength: 4, maxLength: 4 });
+  await fc.assert(fc.asyncProperty(order, fc.boolean(), elapsed, async (slots, requireDeviceHeader, delta) => {
+    const f = fixture();
+    try {
+      const [owner, ...followers] = slots;
+      const syncOptions = { requireDeviceHeader };
+      const time = now + delta;
+      const evict = (caller: number, target: number) => f.call("DELETE", devicePath(target), {
+        deviceSlot: encodeId(caller), syncOptions, time,
+      });
+      for (const id of slots) expect((await f.call("PUT", devicePath(id), { syncOptions })).status).toBe(200);
+      expect(await f.store.getVault(vaultId)).toMatchObject({ owner_slot: encodeId(owner!) });
+      const before = f.snapshot();
+      for (const caller of followers) {
+        for (const target of slots.filter(id => id !== caller)) {
+          await expectError(await evict(caller, target), 403, "not_vault_owner");
+        }
+      }
+      expect(f.snapshot()).toEqual(before);
+
+      const [self, ...peers] = followers;
+      expect((await evict(self!, self!)).status).toBe(200);
+      for (const peer of peers) expect((await evict(owner!, peer)).status).toBe(200);
+      const live = f.sql.prepare("SELECT slot FROM device_slots WHERE evicted_at IS NULL").pluck().all();
+      expect(live).toEqual([encodeId(owner!)]);
     } finally { f.close(); }
   }), options);
 }, timeout);

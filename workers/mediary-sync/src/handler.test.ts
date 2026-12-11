@@ -42,7 +42,7 @@ it("returns exact empty vault shapes without creating storage", async () => {
   });
   expect(await (await f.call("GET", "/devices")).json()).toEqual({ serverTime: now, maxDevices: 5, devices: [] });
   expect((await f.call("DELETE", "")).status).toBe(401);
-  expect((await f.call("DELETE", devicePath())).status).toBe(401);
+  expect((await f.call("DELETE", devicePath(), { deviceSlot: encodeId(1) })).status).toBe(401);
   expect((await f.call("HEAD", blobPath())).status).toBe(401);
   expect(f.snapshot().vaults).toEqual([]);
   expect(f.snapshot().device_slots).toEqual([]);
@@ -302,6 +302,7 @@ it("serializes blob retries and prevents uploads escaping a concurrent vault wip
 it.each(["retry", "maintenance"])("fails closed after a partial R2 wipe and resumes immediately via %s", async recovery => {
   for (const i of [1, 2, 3]) expect((await upload(i)).status).toBe(200);
   await put();
+  expect((await f.call("PUT", devicePath())).status).toBe(200);
   const remove = f.bucket.delete.bind(f.bucket);
   const failure = vi.spyOn(f.bucket, "delete")
     .mockImplementationOnce(async keys => { await remove(keys); })
@@ -309,7 +310,7 @@ it.each(["retry", "maintenance"])("fails closed after a partial R2 wipe and resu
   const failed = await f.call("DELETE", "");
   expect(failed.status).toBe(500);
   expect(await failed.json()).toEqual({ error: "internal_error" });
-  expect(f.snapshot().vaults).toMatchObject([{ wiping: 1, record_count: 1 }]);
+  expect(f.snapshot().vaults).toMatchObject([{ wiping: 1, record_count: 1, owner_slot: null }]);
   expect(f.snapshot().vault_locks).toEqual([]);
   expect([...f.bucket.objects.keys()]).toEqual([key(3)]);
   for (const response of await Promise.all([f.call("GET", "/status"), f.call("GET", "/changes"), put(2),
@@ -434,6 +435,29 @@ it("ships the same schema for fresh installs and the sorted Wrangler migrations"
   expect(migrations.map(file => readFileSync(new URL(file, dir), "utf8")).join("")).toBe(schema);
 });
 
+it("backfills the earliest live owner per vault with a slot tie-breaker", () => {
+  const migration = (file: string) => readFileSync(new URL(`../migrations/${file}.sql`, import.meta.url), "utf8");
+  const before = fixture(migration("0001_init") + migration("0002_device_slots"));
+  try {
+    const evictedOnlyVault = "c".repeat(26);
+    const emptyVault = "d".repeat(26);
+    const create = before.sql.prepare("INSERT INTO vaults (id, auth_hash, created_at, last_seen_at) VALUES (?, 'hash', 0, 0)");
+    for (const id of [vaultId, otherVault, evictedOnlyVault, emptyVault]) create.run(id);
+    const seed = before.sql.prepare(`INSERT INTO device_slots (vault_id, slot, created_at, last_seen_at, evicted_at)
+      VALUES (?, ?, ?, ?, ?)`);
+    seed.run(vaultId, encodeId(4), 2, 2, null);
+    seed.run(vaultId, encodeId(3), 2, 2, null);
+    seed.run(vaultId, encodeId(2), 1, 1, 3);
+    seed.run(vaultId, encodeId(1), 3, 3, null);
+    seed.run(otherVault, encodeId(2), 1, 1, null);
+    seed.run(evictedOnlyVault, encodeId(5), 1, 1, 3);
+
+    before.sql.exec(migration("0003_vault_owner_slot"));
+    expect(before.sql.prepare("SELECT owner_slot FROM vaults ORDER BY id").pluck().all())
+      .toEqual([encodeId(3), encodeId(2), null, null]);
+  } finally { before.close(); }
+});
+
 it("validates the opaque device ID and optional bounded claim body", async () => {
   for (const deviceSlot of ["", "a".repeat(42), "a".repeat(44), "!".repeat(43)]) {
     expect((await f.call("GET", "/changes", { deviceSlot })).status).toBe(400);
@@ -493,14 +517,74 @@ it("serializes simultaneous claims at the five-device limit", async () => {
   for (const reply of replies.filter(reply => !reply.ok)) {
     expect(await reply.json()).toEqual({ error: "device_limit_reached" });
   }
-  expect(f.snapshot().device_slots).toHaveLength(5);
+  const slots = f.sql.prepare("SELECT slot FROM device_slots ORDER BY rowid").pluck().all();
+  expect(slots).toHaveLength(5);
+  expect(await f.store.getVault(vaultId)).toMatchObject({ owner_slot: slots[0] });
+});
+
+it.each([true, false])("reserves peer eviction for the first claimant (strict headers: %s)", async requireDeviceHeader => {
+  const syncOptions = { requireDeviceHeader };
+  for (const id of [1, 2, 3]) expect((await f.call("PUT", devicePath(id), { syncOptions })).status).toBe(200);
+  expect(await f.store.getVault(vaultId)).toMatchObject({ owner_slot: encodeId(1) });
+  const before = f.snapshot();
+  const missing = await f.call("DELETE", devicePath(1), { syncOptions });
+  expect(missing.status).toBe(400);
+  expect(await missing.json()).toEqual({ error: "bad_request" });
+  for (const [caller, target] of [[2, 1], [2, 3], [3, 1], [3, 2]] as const) {
+    const denied = await f.call("DELETE", devicePath(target), { deviceSlot: encodeId(caller), syncOptions });
+    expect(denied.status).toBe(403);
+    expect(denied.headers.get("X-Mediary-Sync-Error")).toBe("not_vault_owner");
+    expect(await denied.json()).toEqual({ error: "not_vault_owner" });
+  }
+  expect(f.snapshot()).toEqual(before);
+  expect((await f.call("DELETE", devicePath(2), { deviceSlot: encodeId(1), syncOptions })).status).toBe(200);
+  expect((await f.call("DELETE", devicePath(3), { deviceSlot: encodeId(3), syncOptions })).status).toBe(200);
+  expect(f.snapshot().device_slots).toMatchObject([{ evicted_at: null }, { evicted_at: now }, { evicted_at: now }]);
+});
+
+it.each([false, true])("reassigns a departed owner on the next successful claim (tombstone pruned: %s)", async pruned => {
+  expect((await f.call("PUT", devicePath(1))).status).toBe(200);
+  expect((await f.call("PUT", devicePath(2))).status).toBe(200);
+  expect((await f.call("DELETE", devicePath(1), { deviceSlot: encodeId(1) })).status).toBe(200);
+  expect((await f.call("PUT", devicePath(1))).headers.get("X-Mediary-Sync-Error")).toBe("device_evicted");
+  expect(await f.store.getVault(vaultId)).toMatchObject({ owner_slot: encodeId(1) });
+  if (pruned) {
+    await f.store.prune(0, Math.floor(now / MINUTE), now + 1);
+    expect(f.snapshot().device_slots).toHaveLength(1);
+  }
+  expect((await f.call("PUT", devicePath(2))).status).toBe(200);
+  expect((await f.call("PUT", devicePath(3))).status).toBe(200);
+  expect(await f.store.getVault(vaultId)).toMatchObject({ owner_slot: encodeId(2) });
+  expect((await f.call("DELETE", devicePath(3), { deviceSlot: encodeId(2) })).status).toBe(200);
+});
+
+it.each(["owner unlinks", "vault is recreated"] as const)("fences an in-flight peer eviction when the %s", async event => {
+  const owner = encodeId(1);
+  const target = encodeId(2);
+  for (const id of [1, 2]) expect((await f.call("PUT", devicePath(id))).status).toBe(200);
+  const store = { ...f.store, async evictDevice(...args: Parameters<typeof f.store.evictDevice>) {
+    if (event === "owner unlinks") {
+      expect((await f.call("DELETE", devicePath(1), { deviceSlot: owner })).status).toBe(200);
+    } else {
+      expect((await f.call("DELETE", "")).status).toBe(200);
+      for (const id of [1, 2]) expect((await f.call("PUT", devicePath(id))).status).toBe(200);
+    }
+    return f.store.evictDevice(...args);
+  } };
+  const request = new Request(`https://sync.example/v1/vaults/${vaultId}${devicePath(2)}`, {
+    method: "DELETE", headers: { Authorization: `Bearer ${token}`, "X-Mediary-Device": owner },
+  });
+  const response = await handleSync(request, store, f.bucket, now, { requireDeviceHeader: true });
+  expect(response.status).toBe(event === "owner unlinks" ? 403 : 409);
+  expect(await response.json()).toEqual({ error: event === "owner unlinks" ? "not_vault_owner" : "conflict" });
+  expect(await f.store.isDeviceLive(vaultId, target)).toBe(true);
 });
 
 it("blocks an evicted caller's record and blob I/O without charging or touching R2, even for HEAD", async () => {
   const slot = encodeId(1);
   await put();
   await upload();
-  expect((await f.call("DELETE", devicePath())).status).toBe(200);
+  expect((await f.call("DELETE", devicePath(), { deviceSlot: slot })).status).toBe(200);
   const baseline = f.snapshot();
   const bucketCalls = f.bucket.calls;
   for (const [method, path] of [["PUT", recordPath()], ["DELETE", recordPath()], ["POST", "/records:batch"],
@@ -558,7 +642,7 @@ it("requires a live device header for record and blob writes in opt-in mode", as
 it("does not let evicted or unregistered slots remove other devices", async () => {
   await f.call("PUT", devicePath(1));
   await f.call("PUT", devicePath(2));
-  await f.call("DELETE", devicePath(1));
+  expect((await f.call("DELETE", devicePath(1), { deviceSlot: encodeId(1) })).status).toBe(200);
   const strict = { requireDeviceHeader: true };
   const baseline = f.snapshot();
   for (const syncOptions of [undefined, strict]) {
@@ -580,7 +664,7 @@ it("puts all five live slots first in the capped roster after 80 newer evictions
     expect((await f.call("PUT", devicePath(id), { time: now + offset })).status).toBe(200);
   }
   for (let id = 100; id < 180; id++) {
-    expect((await f.call("DELETE", devicePath(id), { time: now + id })).status).toBe(200);
+    expect((await f.call("DELETE", devicePath(id), { deviceSlot: encodeId(1), time: now + id })).status).toBe(200);
   }
   const roster = await f.call("GET", "/devices", { time: now + 200 });
   expect(roster.status).toBe(200);
@@ -619,12 +703,13 @@ it("prunes only expired or surplus device tombstones, independently per vault", 
 });
 
 it("rejects direct SQLite updates that clear or change an eviction timestamp", async () => {
+  const deviceSlot = encodeId(1);
   await f.call("PUT", devicePath());
-  await f.call("DELETE", devicePath());
+  expect((await f.call("DELETE", devicePath(), { deviceSlot })).status).toBe(200);
   const update = f.sql.prepare("UPDATE device_slots SET evicted_at = ? WHERE slot = ?");
   for (const timestamp of [null, now + 1, now - 1]) {
-    expect(() => update.run(timestamp, encodeId(1))).toThrow("mediary_device_evicted");
+    expect(() => update.run(timestamp, deviceSlot)).toThrow("mediary_device_evicted");
   }
-  expect((await f.call("DELETE", devicePath(), { time: now + MINUTE })).status).toBe(200);
+  expect((await f.call("DELETE", devicePath(), { deviceSlot, time: now + MINUTE })).status).toBe(200);
   expect(f.snapshot().device_slots).toMatchObject([{ evicted_at: now }]);
 });

@@ -11,6 +11,7 @@ export interface DualSearchExternalItem {
   year: number;
   mediaType: "movie" | "tv";
   posterPath: string | null;
+  backdropPath?: string | null;
   overview: string;
   seasonNumbers: number[];
   acquiring: boolean;
@@ -88,6 +89,7 @@ export async function GET(request: NextRequest) {
             year: c.year,
             mediaType: c.mediaType,
             posterPath: c.posterPath,
+            backdropPath: c.backdropPath,
             overview: c.overview,
             seasonNumbers: c.seasonNumbers,
             acquiring:

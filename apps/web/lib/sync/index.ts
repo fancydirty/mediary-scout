@@ -246,8 +246,13 @@ async function writeDevice(ctx: AccountContext, config: LocalConfig, profile: De
 
 async function syncReplica(ctx: AccountContext, config: LocalConfig, conn: Awaited<ReturnType<typeof connection>>) {
   await writeDevice(ctx, config, await localDeviceProfile(ctx.repo, ctx.accountId, config), Date.now());
-  const adapter = new RepositorySyncAdapter(ctx.repo, ctx.accountId, config.deviceId,
-    { configGeneration: config.configGeneration, vaultId: config.vaultId });
+  const adapter = new RepositorySyncAdapter(ctx.repo, ctx.accountId, config.deviceId, {
+    configGeneration: config.configGeneration, vaultId: config.vaultId,
+    ...(config.role === "primary" ? { primaryMobileSettings: async (previousRuns: unknown) => {
+      const { loadPrimaryMobileSettings } = await import("./mobile-snapshots");
+      return loadPrimaryMobileSettings(ctx.repo, ctx.accountId, previousRuns);
+    } } : {}),
+  });
   const result = await runSyncCycle({ ...conn, adapter });
   const at = new Date().toISOString();
   return updateLiveConfig(ctx, config, latest => ({ ...latest, lastSyncAt: at,
@@ -604,9 +609,9 @@ async function recordCycleFailure(ctx: AccountContext, config: LocalConfig, erro
   return result;
 }
 
-async function cycle(ctx: AccountContext): Promise<SyncActionResult> {
+async function cycle(ctx: AccountContext, primaryOnly = false): Promise<SyncActionResult> {
   const config = await configOf(ctx);
-  if (!config?.enabled) return notEnabled();
+  if (!config?.enabled || (primaryOnly && config.role !== "primary")) return notEnabled();
   lastTick.set(ctx.accountId, Date.now());
   try {
     const conn = await connection(config);
@@ -620,8 +625,8 @@ async function cycle(ctx: AccountContext): Promise<SyncActionResult> {
   }
 }
 
-export async function runMediarySyncNow(accountId?: string): Promise<SyncActionResult> {
-  return action(accountId, cycle);
+export async function runMediarySyncNow(accountId?: string, options?: { primaryOnly?: boolean }): Promise<SyncActionResult> {
+  return action(accountId, ctx => cycle(ctx, options?.primaryOnly));
 }
 
 export async function runMediarySyncTickIfDue(): Promise<void> {

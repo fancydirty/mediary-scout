@@ -87,8 +87,10 @@ export function authorDriveCredentialRotation(input: {
     const credential = canonicalJsonStringify({ ...raw, accessToken, ...(refreshToken ? { refreshToken } : {}),
       meta: { ...asObject(raw.meta), credentialEpoch: epoch },
     });
+    // Successful rotation replaces the credential that was frozen.
+    const { frozen: _priorHealth, ...drive } = payload;
     await authorReplicaRecordInTransaction(writer, {
-      ...author, coll: "drive", logicalKey: driveKey, payload: { ...payload, credentialEpoch: epoch, credential },
+      ...author, coll: "drive", logicalKey: driveKey, payload: { ...drive, credentialEpoch: epoch, credential },
     });
     return { status: "rotated", epoch };
   });

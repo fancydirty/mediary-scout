@@ -1,4 +1,4 @@
-import { FREE_LLM_PRESET as sharedPreset, isFreeLlmPreset as isSharedFreePreset } from "../model-gate-shared.js";
+import { isFreeLlmPreset as isSharedFreePreset } from "../model-gate-shared.js";
 import type { DevicePresence } from "./client.js";
 import type { SyncEnvelope } from "./codec.js";
 import { isSyncDriveProvider } from "./drive.js";
@@ -7,7 +7,7 @@ import type { DevicePayload, LeasePayload, SyncPlatformKind } from "./merge.js";
 import { classifyDevicePresence, type PresenceTier, type RosterDevice } from "./routing.js";
 import type { AcquireOp, AcquireTicketTarget } from "./ticket.js";
 
-export const FREE_LLM_PRESET = { baseUrl: sharedPreset.baseURL, model: sharedPreset.modelId } as const;
+export * from "./mobile-snapshots.js";
 
 export function isFreeLlmPreset(input: { baseUrl?: string | null; model?: string | null }): boolean {
   return isSharedFreePreset({ baseURL: input.baseUrl ?? "", modelId: input.model ?? "" });

@@ -216,6 +216,36 @@ export interface PersistedWorkflowRunSnapshot extends PersistWorkflowRunSnapshot
   providerAheadEpisodes: string[];
 }
 
+export interface WorkflowRunActivity {
+  workflowRun: WorkflowRun;
+  title: MediaTitle;
+  seasonNumber: number;
+  connectedStorageId: string | null;
+}
+
+export interface WorkflowRunActivityQuery {
+  accountId: string;
+  finishedSince: string;
+  limit: number;
+}
+
+/** The feed needs run/title/season headers, not full episode and agent snapshots. */
+export function workflowRunActivitySql(sqlite: boolean): string {
+  const param = (index: number) => sqlite ? "?" : `$${index}`;
+  const field = (name: string) => sqlite ? `json_extract(w.payload, '$.${name}')` : `(w.payload->>'${name}')`;
+  const active = `${field("status")} IN ('queued', 'running')`;
+  const seasonNumber = sqlite ? "json_extract(s.payload, '$.seasonNumber')" : "(s.payload->>'seasonNumber')::integer";
+  return `SELECT w.payload, w.connected_storage_id, t.payload AS title, ${seasonNumber} AS season_number
+    FROM workflow_runs w
+    JOIN tracked_seasons s ON s.id = w.tracked_season_id AND s.connected_storage_id = w.connected_storage_id AND s.account_id = w.account_id
+    JOIN media_titles t ON t.id = s.media_title_id
+    WHERE w.account_id = ${param(1)} AND ${field("kind")} <> 'staging_recovery'
+    AND w.id NOT LIKE 'staging-janitor%' AND w.tracked_season_id NOT LIKE 'staging-janitor%'
+    AND (${active} OR (${field("status")} IN ('succeeded', 'partial', 'failed', 'no_coverage') AND ${field("finishedAt")} >= ${param(2)}))
+    ORDER BY CASE WHEN ${active} THEN 0 ELSE 1 END, COALESCE(${field("finishedAt")}, ${field("startedAt")}) DESC, w.id
+    LIMIT ${param(3)}`;
+}
+
 export interface TrackedSeasonState {
   /** Resolved owning account of this tracking record. */
   accountId: string;
@@ -489,6 +519,8 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   /** Every queued/running run for the (account, storage) scope, newest first —
    *  drives the library "获取中" placeholders. Accepts accountId or WorkflowScope. */
   listActiveWorkflowRuns(scope?: ScopeArg): Promise<PersistedWorkflowRunSnapshot[]>;
+  /** Visible queued/running and recently finished headers, active first. */
+  listWorkflowRunActivity(input: WorkflowRunActivityQuery): Promise<WorkflowRunActivity[]>;
   /** Queued or running `staging_recovery` for this exact leftover dir, or null.
    *  The janitor uses it so one staging dir is not queued twice. */
   findActiveStagingRecovery(input: {
@@ -499,7 +531,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   /** Lightweight mid-run update of the live agent progress shown on the activity
    *  page; `percent` is clamped monotonic so retries never rewind the bar. No-op
    *  for an unknown run. */
-  updateWorkflowRunProgress(workflowRunId: string, progress: WorkflowRunProgress): Promise<void>;
+  updateWorkflowRunProgress(workflowRunId: string, progress: WorkflowRunProgress, accountId?: string): Promise<void>;
   /** Append one live agent tool-call step to the run's durable trace. Best-effort,
    *  fire-and-forget at the call site (a trace write must never fail an acquisition). */
   appendAgentStep(workflowRunId: string, step: AgentStep): Promise<void>;
@@ -2852,6 +2884,18 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       )
       .sort((a, b) => b.workflowRun.startedAt.localeCompare(a.workflowRun.startedAt))
       .map((snapshot) => withDerivedEpisodeSummaries(cloneWorkflowValue(snapshot)));
+  }
+
+  async listWorkflowRunActivity({ accountId, finishedSince, limit }: WorkflowRunActivityQuery): Promise<WorkflowRunActivity[]> {
+    return Array.from(this.workflowRuns.values()).filter(({ accountId: owner, workflowRun: run }) =>
+      owner === accountId && isUserVisibleWorkflowKind(run.kind) && !isStagingJanitorId(run.id) && !isStagingJanitorId(run.trackedSeasonId) &&
+      (isActiveWorkflowStatus(run.status) || (run.status !== "reserved" && run.finishedAt !== null && run.finishedAt >= finishedSince)),
+    ).sort(({ workflowRun: a }, { workflowRun: b }) =>
+      Number(isActiveWorkflowStatus(b.status)) - Number(isActiveWorkflowStatus(a.status)) ||
+      (b.finishedAt ?? b.startedAt).localeCompare(a.finishedAt ?? a.startedAt) || a.id.localeCompare(b.id),
+    ).slice(0, limit).map(({ workflowRun, title, season, connectedStorageId }) => cloneWorkflowValue({
+      workflowRun, title, seasonNumber: season.seasonNumber, connectedStorageId: connectedStorageId ?? null,
+    }));
   }
 
   async findActiveStagingRecovery(input: {

@@ -4,15 +4,18 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_ACCOUNT_ID, SqliteWorkflowRepository } from "@media-track/workflow";
-import { deriveVaultKeys, generateMasterSyncKey, formatSyncPairingUri, parseSyncPairingUri, MediarySyncHttpClient,
-  runSyncCycle, tryAcquireOrRenewLease, releaseLease } from "@media-track/workflow/sync";
+import { createEpisodeStates, DEFAULT_ACCOUNT_ID, SqliteWorkflowRepository, type NotificationEvent, type WorkflowRun } from "@media-track/workflow";
+import { authorReplicaRecord, deriveVaultKeys, EnvelopeReplicaAdapter, generateMasterSyncKey, formatSyncPairingUri, parseSyncPairingUri, MediarySyncHttpClient,
+  MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, MOBILE_SYNCED_LLM_SETTING_KEY, parseMobileActiveRuns, parseMobileFeedDigest,
+  parseMobileSyncedLlm, runSyncCycle, tryAcquireOrRenewLease, releaseLease } from "@media-track/workflow/sync";
+import { createMemoryReplicaStore } from "../../../../packages/workflow/src/mobile-testing/index.js";
 import { workerFixture } from "./test-worker";
 
 const accountId = DEFAULT_ACCOUNT_ID;
 const serverUrl = "http://sync.example:8484";
 const configKey = "sync:v1:local_config";
 const dnsLookup = vi.hoisted(() => vi.fn());
+vi.mock("server-only", () => ({}));
 vi.mock("node:dns/promises", async importOriginal => ({ ...await importOriginal<typeof import("node:dns/promises")>(), lookup: dnsLookup }));
 
 const time = "2026-03-11T12:00:00.000Z";
@@ -74,6 +77,151 @@ async function setup(options?: { clockOffsetMs?: number }) {
 }
 
 describe("Mediary Sync runtime", () => {
+  it("exports Primary-only snapshots through the encrypted Worker and does not write on idle cycles", async () => {
+    const { service, runtime, repo, worker, fetchStub, offline, online } = await setup();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const now = Date.parse(time);
+    vi.setSystemTime(now);
+    const iso = (delta: number) => new Date(now + delta).toISOString();
+    await repo.setAccountSetting(accountId, "llm_base_url", "https://token-plan-sgp.xiaomimimo.com/v1/");
+    await repo.setAccountSetting(accountId, "llm_model_id", "mimo-v2.6-pro");
+    await repo.setAccountSetting(accountId, "llm_api_key", "fake-mimo-key");
+    const storage = { accountId, provider: "pan123", id: "drive-one", providerUid: "home-drive", label: "家里云盘", payload: { token: "fake" }, createdAt: iso(-2 * 86_400_000) };
+    await repo.upsertConnectedStorage(storage);
+    await repo.setConnectedStorageStatus(storage.id, "frozen", "private internal error", iso(-15_000));
+    await repo.setSetting(runtime.LAST_SWEEP_COMPLETED_AT_SETTING_KEY, iso(-240_000));
+
+    type FixtureRun = Pick<WorkflowRun, "id" | "status"> & Partial<Pick<WorkflowRun, "kind" | "progress" | "finishedAt">>;
+    const save = async (tmdbId: number, titleName: string, run: FixtureRun, notices: NotificationEvent[] = []) => {
+      const title = { id: `tmdb_tv_${tmdbId}`, tmdbId, type: "anime" as const, title: titleName, originalTitle: titleName, year: 2026,
+        aliases: [], posterPath: "/poster.jpg", ...(tmdbId === 42 ? { backdropPath: "/registered.jpg" } : {}) };
+      const season = { id: `${title.id}_s1`, mediaTitleId: title.id, seasonNumber: 1, status: "active" as const, qualityPreference: "any",
+        storageDirectoryId: "folder", totalEpisodes: 1, latestAiredEpisode: 1, latestAiredSource: "metadata" as const };
+      const episodes = createEpisodeStates({ trackedSeasonId: season.id, seasonNumber: 1, totalEpisodes: 1, latestAiredEpisode: 1 });
+      await repo.saveWorkflowRunSnapshot({ title, season, accountId, connectedStorageId: storage.id, episodes,
+        workflowRun: { kind: "type2_init", finishedAt: null, trackedSeasonId: season.id, startedAt: run.finishedAt ?? iso(-30_000), auditEvents: [], ...run },
+        resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: notices });
+    };
+    await save(42, "落盘剧", { id: "notice-run", status: "succeeded", finishedAt: iso(-13 * 86_400_000) }, [{
+      id: "landed-test", workflowRunId: "notice-run", kind: "season_updated", title: "落盘剧", body: "新增一集", createdAt: iso(-13 * 86_400_000),
+      report: { tmdbId: 42, mediaType: "anime", titleName: "落盘剧", seasonLabel: "第 1 季", status: "airing", lines: ["新增 1 集"],
+        newlyObtained: ["S01E01"], realMissing: [], fileCount: 1, totalBytes: 2 * 1000 ** 3, driveLabels: ["123"] },
+    }]);
+    await save(43, "失败剧", { id: "failed-run", status: "failed", finishedAt: iso(-300_000) }, [{
+      id: "failed-test", workflowRunId: "failed-run", kind: "transfer_failed", title: "失败剧", body: "转存失败", createdAt: iso(-300_000), trigger: "scheduled",
+      report: { tmdbId: 43, mediaType: "tv", titleName: "失败剧", seasonLabel: "第 1 季", status: "failed", lines: ["转存失败"], newlyObtained: [], realMissing: [] },
+    }]);
+    await save(44, "巡检剧", { id: "check-run", status: "succeeded", finishedAt: iso(-25 * 60_000), kind: "type3_monitor" }, [{
+      id: "routine-test", workflowRunId: "check-run", kind: "already_current", title: "巡检剧", body: "已是最新", createdAt: iso(-25 * 60_000), trigger: "scheduled",
+      report: { tmdbId: 44, mediaType: "anime", titleName: "巡检剧", seasonLabel: "第 1 季", status: "airing", lines: ["已是最新"], newlyObtained: [], realMissing: [] },
+    }]);
+    await repo.upsertTmdbEnrichment!({ tmdbKind: "tv", tmdbId: 44, seasonNumber: 1, fetchedAt: time,
+      seasonData: { seasonNumber: 1, name: "第一季", overview: "", airDate: null, posterPath: null, episodes: [{
+        episodeNumber: 2, name: "回家", overview: "", airDate: "2026-03-14", runtimeMinutes: null, stillPath: null, voteAverage: null,
+      }] } });
+    const running = { id: "watch-run", status: "running" as const, progress: { activity: "搜索", phase: "search", percent: 17, updatedAt: iso(-1000) } };
+    await save(45, "进行剧", running);
+    await save(46, "隐身清理", { id: "background-cleanup", kind: "staging_recovery", status: "queued" });
+
+    const enabled = await service.enableMediarySync({ accountId, serverUrl });
+    if (!enabled.ok) throw new Error(enabled.message);
+    const keys = await deriveVaultKeys(parseSyncPairingUri(enabled.reveal.pairingUri).masterBytes);
+    const client = new MediarySyncHttpClient(serverUrl, keys, worker.transport, { allowInsecureHttp: true });
+    const store = createMemoryReplicaStore();
+    const deviceId = "mobile";
+    const mobile = new EnvelopeReplicaAdapter({ store, deviceId });
+    const syncMobile = () => runSyncCycle({ client, keys, deviceId, adapter: mobile });
+    const remote = async (key: string) => (await mobile.getLocalRecord("setting", key))?.envelope.payload;
+    const mobileLlm = async () => parseMobileSyncedLlm(await remote(MOBILE_SYNCED_LLM_SETTING_KEY));
+    const mobileRuns = async () => parseMobileActiveRuns(await remote(MOBILE_ACTIVE_RUNS_SETTING_KEY));
+    const sync = () => service.runMediarySyncNow(accountId);
+    expect(await sync()).toMatchObject({ ok: true });
+    expect(await syncMobile()).toMatchObject({ pushed: 0 });
+    expect(await mobileLlm()).toEqual({ v: 1, mode: "synced_primary", baseUrl: "https://token-plan-sgp.xiaomimimo.com/v1",
+      apiKey: "fake-mimo-key", model: "mimo-v2.6-pro", displayLabel: "mimo-v2.6-pro" });
+    const digest = parseMobileFeedDigest(await remote(MOBILE_FEED_DIGEST_SETTING_KEY));
+    expect(digest).toMatchObject({ generatedAt: iso(-15_000), patrol: { checkedCount: 2, lastCheckedAt: iso(-240_000) },
+      attention: [{ id: "drive_frozen:123:home-drive", kind: "drive_frozen", driveLabel: "家里云盘" },
+        { id: "failed-test", kind: "transfer_failed", titleKey: "tv:43", driveKey: "123:home-drive" }],
+      landed: [{ id: "landed-test", titleKey: "tv:42", posterPath: "/poster.jpg", backdropPath: "/registered.jpg", driveLabels: ["123"], sizeLabel: expect.stringMatching(/^约 .* GB$/) }],
+      scheduled: [{ titleKey: "tv:44", dateIso: "2026-03-14", label: "更新 S01E02 · 回家", obtained: false }],
+    });
+    expect((await mobile.getLocalRecord("drive", "123:home-drive"))?.envelope.payload?.frozen).toBe(true);
+    expect(await mobileRuns()).toMatchObject({ updatedAt: iso(-1000), runs: [
+      { runId: running.id, kind: "acquire", status: "running", phase: "searching", percent: 17 },
+      { runId: "failed-run", status: "failed", phase: "failed" }, { runId: "check-run", kind: "patrol", status: "succeeded", phase: "completed", percent: 100 },
+    ] });
+    const idleSeq = (await client.status()).nextSeq;
+    vi.setSystemTime(now + 1000);
+    expect(await sync()).toMatchObject({ ok: true, status: { lastSyncResult: { pushed: 0 } } });
+    expect((await client.status()).nextSeq).toBe(idleSeq);
+    expect(fetchStub.mock.calls.every(([url]) => new URL(String(url)).host === new URL(serverUrl).host)).toBe(true);
+
+    const progressRepo = runtime.withMobileProgressSync(repo);
+    const update = (phase: string, percent: number) => progressRepo.updateWorkflowRunProgress(running.id,
+      { phase, percent, activity: "工具调用", updatedAt: new Date().toISOString() }, accountId);
+    await update("transfer", 40);
+    await vi.waitFor(async () => {
+      await syncMobile();
+      expect((await mobileRuns())?.runs[0]).toMatchObject({ phase: "transferring", percent: 40 });
+    });
+    const afterFirstProgress = (await client.status()).nextSeq;
+    await update("verify", 65);
+    await update("verify", 81);
+    expect((await client.status()).nextSeq).toBe(afterFirstProgress);
+    await vi.advanceTimersByTimeAsync(4000);
+    await vi.waitFor(async () => {
+      await syncMobile();
+      expect((await mobileRuns())?.runs[0]).toMatchObject({ phase: "verifying", percent: 81 });
+    });
+    expect((await client.status()).nextSeq).toBe(afterFirstProgress + 1);
+
+    await save(45, "进行剧", { id: running.id, status: "succeeded", finishedAt: iso(6000) });
+    vi.setSystemTime(now + 6000);
+    await sync();
+    await syncMobile();
+    const completed = await mobileRuns();
+    expect(completed?.runs.find(r => r.runId === running.id)).toMatchObject({ phase: "completed", percent: 100 });
+    vi.setSystemTime(now + 6 * 60_000);
+    expect(await sync()).toMatchObject({ ok: true, status: { lastSyncResult: { pushed: 0 } } });
+    await syncMobile();
+    expect(await mobileRuns()).toEqual(completed);
+    vi.setSystemTime(now + 31 * 60_000);
+    expect(await sync()).toMatchObject({ ok: true, status: { lastSyncResult: { pushed: 1 } } });
+    await syncMobile();
+    expect(await mobileRuns()).toEqual({ v: 1, updatedAt: null, runs: [] });
+    expect(await sync()).toMatchObject({ ok: true, status: { lastSyncResult: { pushed: 0 } } });
+
+    await repo.setAccountSetting(accountId, "llm_base_url", "http://192.168.1.5:11434");
+    await repo.setAccountSetting(accountId, "llm_api_key", "test-lan-secret");
+    await sync();
+    await syncMobile();
+    const fallback = await mobileLlm();
+    expect(fallback).toMatchObject({ mode: "kilo_free", fallbackReason: "private_primary_endpoint" });
+    expect(JSON.stringify(await remote(MOBILE_SYNCED_LLM_SETTING_KEY))).not.toMatch(/192\.168\.1\.5|test-lan-secret/);
+
+    // A pending Primary write created before demotion may not leak after it.
+    await repo.setAccountSetting(accountId, "llm_base_url", "https://other-model.example.com/v1");
+    await repo.setAccountSetting(accountId, "llm_api_key", "follower-only");
+    offline();
+    expect(await sync()).toMatchObject({ ok: false });
+    const staged = await repo.getSyncStateRecord!({ accountId, coll: "setting", logicalKey: MOBILE_SYNCED_LLM_SETTING_KEY });
+    expect(staged?.localHash).not.toBe(staged?.pushedHash);
+    expect(await service.updateMediarySyncRole({ accountId, role: "follower" })).toMatchObject({ ok: true });
+    online();
+    for (const key of [MOBILE_SYNCED_LLM_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, MOBILE_ACTIVE_RUNS_SETTING_KEY]) {
+      await repo.setAccountSetting(accountId, key, "local override attempt");
+      await expect(authorReplicaRecord({ coll: "setting", logicalKey: key, payload: { value: "mobile override attempt" }, store, deviceId })).rejects.toThrow(TypeError);
+    }
+    expect(await sync()).toMatchObject({ ok: true });
+    expect(await syncMobile()).toMatchObject({ pushed: 0 });
+    expect(await mobileLlm()).toEqual(fallback);
+    expect(parseMobileFeedDigest(await remote(MOBILE_FEED_DIGEST_SETTING_KEY))).toEqual(digest);
+    expect(await mobileRuns()).toEqual({ v: 1, updatedAt: null, runs: [] });
+    expect(await repo.getAccountSetting(accountId, "llm_base_url")).toBe("https://other-model.example.com/v1");
+    expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("follower-only");
+  });
+
   it("pairs a custom endpoint on a fresh 0-drive follower and pulls before the queue's drive gate", async () => {
     const { service, runtime, repo, peer, peerSync, fetchStub } = await setup();
     const master = generateMasterSyncKey();

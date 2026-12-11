@@ -17,6 +17,7 @@ export interface DrivePayload {
   createdAt: string;
   credentialEpoch: number;
   credential?: string | null;
+  frozen?: boolean;
 }
 
 function stripStreamCookie(cookie: string): string {
@@ -64,6 +65,7 @@ export function sanitizeCredentialForSync(provider: SyncDriveProvider, raw: stri
 export function sanitizeDrivePayload(payload: DrivePayload): DrivePayload {
   const { provider, providerUid, label, rootCid, moviesCid, tvCid, animeCid, createdAt, credentialEpoch, credential } = payload;
   return { provider, providerUid, label, rootCid, moviesCid, tvCid, animeCid, createdAt, credentialEpoch,
+    ...(payload.frozen === true ? { frozen: true } : {}),
     ...(credential === undefined ? {} : { credential: credential === null ? null : sanitizeCredentialForSync(provider, credential) }) };
 }
 

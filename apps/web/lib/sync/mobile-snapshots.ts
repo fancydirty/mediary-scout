@@ -1,0 +1,212 @@
+import {
+  DEFAULT_ACCOUNT_ID, isFreeLlmPreset, llmConfigError,
+  type ConnectedStorage, type NotificationEvent, type WorkflowRepository, type WorkflowRunActivity,
+} from "@media-track/workflow";
+import {
+  canonicalJsonStringify, FREE_LLM_PRESET, MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY,
+  MOBILE_SYNCED_LLM_SETTING_KEY, normalizeMobileLlmBaseUrl, parseMobileActiveRuns, parseMobileSyncedLlm,
+  type MobileActiveRunItem, type MobileActiveRunsPayload, type MobileFeedAttentionItem, type MobileFeedDigestPayload,
+  type MobileFeedLandedItem, type MobileFeedScheduledItem, type MobileSyncedLlmPayload,
+} from "@media-track/workflow/sync";
+import { parseDisplaySeasonNumber } from "../episode-ranges";
+import { feedTitleKey, indexBackdrops, readFeedEnrichment, tmdbArtworkPath } from "../feed/artwork";
+import { buildEpisodeAirDateLookup, buildFeedTimelineDays, shanghaiDateKeyFromIso } from "../feed/feed-server-data";
+import { buildNotificationDriveLookups, hasLandedContent } from "../notification-drive-labels";
+import { getAccountScopedSettings, LAST_SWEEP_COMPLETED_AT_SETTING_KEY, LLM_BASE_URL_SETTING_KEY, resolveAgentModelConfig } from "../workflow-runtime";
+import { portableDriveKey } from "./drive-policy";
+
+const DAY_MS = 86_400_000;
+const FEED_DAYS = 14;
+const RUN_WINDOW_MS = 30 * 60_000;
+const MAX_RUNS = 100;
+// Includes the JSON escaping of setting.value, leaving room for the envelope,
+// seal overhead and base64url expansion even at the largest allowed snapshot.
+const SETTING_BUDGET_BYTES = 35_500;
+const EPOCH = "1970-01-01T00:00:00.000Z";
+const utf8 = new TextEncoder();
+const settingSize = (value: unknown) => utf8.encode(JSON.stringify({ value: JSON.stringify(value) })).byteLength;
+const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+const timestamp = (value: string | null | undefined): string | null => {
+  const ms = Date.parse(value ?? "");
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+};
+const newest = (values: readonly (string | null | undefined)[]) => values.reduce<string | null>((latest, value) =>
+  value && (!latest || value > latest) ? value : latest, null);
+const text = (value: string, max = 144) => value.trim().slice(0, max).replace(/[\ud800-\udbff]$/, "").trimEnd();
+const optionalText = (value: string | null | undefined, max = 144) => value == null ? null : text(value, max) || null;
+const eligibleId = (id: number | null): id is number => id !== null && Number.isSafeInteger(id) && id > 0;
+const validSeason = (season: number | null) => season !== null && Number.isSafeInteger(season) && season >= 0 ? season : null;
+
+async function buildLlm(repo: WorkflowRepository, accountId: string): Promise<MobileSyncedLlmPayload> {
+  const settings = getAccountScopedSettings(accountId, repo);
+  const config = await resolveAgentModelConfig(settings);
+  const free = { v: 1, mode: "kilo_free", ...FREE_LLM_PRESET, displayLabel: "Kilo 免费池" } as const;
+  // Legacy secondary accounts may use the installation's key on Web but must
+  // never get a copy of that key in a separate account's vault.
+  if (llmConfigError(config) || (accountId !== DEFAULT_ACCOUNT_ID && config.apiKey && !await settings.getOwnSetting(LLM_BASE_URL_SETTING_KEY))) {
+    return { ...free, fallbackReason: "unconfigured" };
+  }
+  if (isFreeLlmPreset(config)) return config.source === "free-preset" ? { ...free, fallbackReason: "unconfigured" } : free;
+  const model = config.modelId!.trim();
+  const baseUrl = normalizeMobileLlmBaseUrl(config.baseURL);
+  if (!baseUrl) return parseMobileSyncedLlm({ ...free, displayLabel: `${model}（主设备内网模型，手机自动回落免费池）`, fallbackReason: "private_primary_endpoint" });
+  const apiKey = config.apiKey?.trim();
+  return parseMobileSyncedLlm({ v: 1, mode: "synced_primary", baseUrl, model, displayLabel: model, ...(apiKey ? { apiKey } : {}) });
+}
+
+function patrolSummary(notifications: readonly NotificationEvent[], completedAt: string | null): MobileFeedDigestPayload["patrol"] {
+  const checks = notifications.filter(n => n.kind === "already_current" || n.trigger === "scheduled");
+  // The local completion stamp also covers a sweep that had nothing to run.
+  // Installations without it (including older hosts) still have routine notices.
+  const lastCheckedAt = timestamp(completedAt) ?? timestamp(checks[0]?.createdAt);
+  if (!lastCheckedAt) return null;
+  const lastDay = shanghaiDateKeyFromIso(lastCheckedAt);
+  const subjects = new Set(checks.filter(n => (timestamp(n.createdAt) ?? "") <= lastCheckedAt && shanghaiDateKeyFromIso(n.createdAt) === lastDay &&
+    (n.report || n.title !== "例行巡检")).map(n => {
+    const report = n.report;
+    return eligibleId(report?.tmdbId ?? null) && report?.mediaType
+      ? feedTitleKey(report.mediaType, report.tmdbId!) : (report?.titleName ?? n.title).trim();
+  }));
+  return { lastCheckedAt, checkedCount: subjects.size };
+}
+
+const relevantNotices = new Set(["already_current", "no_coverage", "partial", "transfer_failed", "failed", "workflow_failed"]);
+const problemStatuses = new Set(["no_coverage", "partial", "failed", "retrying"]);
+
+async function buildFeed(repo: WorkflowRepository, accountId: string, storages: ConnectedStorage[], now: number): Promise<MobileFeedDigestPayload> {
+  const [rawNotices, trackedStates, completedAt] = await Promise.all([
+    repo.listNotifications({ accountId, connectedStorageId: null, since: new Date(now - FEED_DAYS * DAY_MS).toISOString(), limit: 10_000 }),
+    repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
+    accountId === DEFAULT_ACCOUNT_ID ? repo.getSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY) : null,
+  ]);
+  const notifications = rawNotices.filter(n => n.kind !== "daily_digest" && timestamp(n.createdAt))
+    .sort((a, b) => compareText(b.createdAt, a.createdAt) || compareText(a.id, b.id));
+  const noticesById = new Map(notifications.map(n => [n.id, n]));
+  const driveLabels = buildNotificationDriveLookups(storages);
+  const drivesById = new Map(storages.map(d => [d.id, d]));
+  const notes = notifications.filter(n => relevantNotices.has(n.kind) || problemStatuses.has(n.report?.status ?? "") || hasLandedContent(n, driveLabels.driveBrandByNickname));
+  const cache = await readFeedEnrichment(repo, [
+    ...trackedStates.map(({ title }) => ({ mediaType: title.type, tmdbId: title.tmdbId })),
+    ...notes.flatMap(({ report }) => report?.mediaType && report.tmdbId ? [{ mediaType: report.mediaType, tmdbId: report.tmdbId }] : []),
+  ]);
+  const backdrops = indexBackdrops(trackedStates, cache);
+  const days = buildFeedTimelineDays({ trackedStates, notifications: notes, nowMs: now, pastDays: FEED_DAYS,
+    episodeAirDateLookup: buildEpisodeAirDateLookup(cache), ...driveLabels });
+  const patrol = patrolSummary(notifications, completedAt);
+
+  const driveAlerts: MobileFeedAttentionItem[] = storages.flatMap(drive => {
+    const driveKey = portableDriveKey(drive.provider, drive.providerUid);
+    if (drive.status !== "frozen" || !driveKey) return [];
+    const driveLabel = optionalText(driveLabels.driveLabelById.get(drive.id));
+    return [{ id: `drive_frozen:${driveKey}`, kind: "drive_frozen", title: driveLabel ?? "网盘已掉线", titleKey: null, tmdbId: null, mediaType: null,
+      seasonNumber: null, posterPath: null, backdropPath: null, driveKey, driveLabel, summary: "网盘已掉线，请在主设备重新绑定。",
+      createdAt: timestamp(drive.frozenAt ?? drive.createdAt) ?? EPOCH }];
+  });
+  const driveOfNotice = (id: string | undefined) => {
+    const storageId = id ? noticesById.get(id)?.connectedStorageId : null;
+    const drive = storageId ? drivesById.get(storageId) : undefined;
+    return { driveKey: drive ? portableDriveKey(drive.provider, drive.providerUid) ?? null : null,
+      driveLabel: storageId ? optionalText(driveLabels.driveLabelById.get(storageId)) : null };
+  };
+  const attention: MobileFeedAttentionItem[] = [];
+  const landed: MobileFeedLandedItem[] = [];
+  const scheduled: MobileFeedScheduledItem[] = [];
+  for (const day of days) {
+    for (const entry of day.landed) {
+      if (!eligibleId(entry.tmdbId)) continue;
+      const titleKey = feedTitleKey(entry.mediaType, entry.tmdbId);
+      const common = { tmdbId: entry.tmdbId, titleKey, mediaType: entry.mediaType, title: text(entry.title) || "影视作品",
+        seasonNumber: validSeason(parseDisplaySeasonNumber(entry.seasonLabel)), posterPath: tmdbArtworkPath(entry.posterPath),
+        backdropPath: backdrops.get(titleKey) ?? null, createdAt: timestamp(entry.createdAt) ?? EPOCH };
+      landed.push({ ...common, id: entry.notificationId ?? entry.key, dateIso: day.dateIso, summary: text(entry.summary, 280) || "已入库",
+        addedBadge: optionalText(entry.addedEpisodeBadge), driveLabels: entry.driveLabels.slice(0, 6).map(label => text(label, 64)), sizeLabel: optionalText(entry.sizeLabel) });
+      // Newly landed files and a remaining aired gap are both real evidence.
+      if (entry.missingRanges.length) attention.push({ ...common, ...driveOfNotice(entry.notificationId),
+        id: `${entry.notificationId ?? entry.key}:partial`, kind: "partial", summary: text(`仍缺 ${entry.missingRanges.join(" · ")}`, 280) });
+    }
+    for (const entry of day.attention) {
+      if (entry.kind === "foreign_work") continue;
+      const tmdbId = eligibleId(entry.tmdbId) ? entry.tmdbId : null;
+      const titleKey = tmdbId !== null ? feedTitleKey(entry.mediaType, tmdbId) : null;
+      const notice = noticesById.get(entry.notificationId);
+      attention.push({ id: entry.notificationId, kind: notice?.kind === "failed" || notice?.kind === "workflow_failed" ? "failed" : entry.kind,
+        tmdbId, titleKey, mediaType: entry.mediaType, title: text(entry.title) || "获取提醒", seasonNumber: validSeason(parseDisplaySeasonNumber(entry.seasonLabel)),
+        posterPath: tmdbArtworkPath(entry.posterPath), backdropPath: titleKey ? backdrops.get(titleKey) ?? null : null,
+        summary: text(entry.summary, 280) || "获取未完成", ...driveOfNotice(entry.notificationId), createdAt: timestamp(entry.createdAt) ?? EPOCH });
+    }
+    for (const entry of day.scheduled) if (eligibleId(entry.tmdbId)) {
+      scheduled.push({ key: entry.key, dateIso: day.dateIso, titleKey: feedTitleKey(entry.mediaType, entry.tmdbId), tmdbId: entry.tmdbId,
+        mediaType: entry.mediaType, title: text(entry.title) || "影视作品", posterPath: tmdbArtworkPath(entry.posterPath), label: text(entry.label, 180), obtained: entry.obtained });
+    }
+  }
+
+  const latestFirst = (a: { createdAt: string; id: string }, b: typeof a) => compareText(b.createdAt, a.createdAt) || compareText(a.id, b.id);
+  const digest: MobileFeedDigestPayload = { v: 1, generatedAt: EPOCH, patrol, attention: [...driveAlerts.sort(latestFirst), ...attention.sort(latestFirst)].slice(0, 20),
+    landed: landed.sort(latestFirst).slice(0, 35), scheduled: scheduled.sort((a, b) => compareText(a.dateIso, b.dateIso) || compareText(a.key, b.key)).slice(0, 20) };
+  while (settingSize(digest) >= SETTING_BUDGET_BYTES) {
+    // Keep high-priority drive alerts and the nearest upcoming airings first.
+    if (digest.landed.length >= digest.scheduled.length && digest.landed.length > 0) digest.landed.pop();
+    else if (digest.scheduled.length > 0) digest.scheduled.pop();
+    else digest.attention.pop();
+  }
+  digest.generatedAt = newest([patrol?.lastCheckedAt, ...digest.attention.map(n => n.createdAt), ...digest.landed.map(n => n.createdAt)]) ?? EPOCH;
+  return digest;
+}
+
+function runToItem(row: WorkflowRunActivity, drives: ReadonlyMap<string, ConnectedStorage>, labels: ReadonlyMap<string, string>): MobileActiveRunItem | null {
+  const { workflowRun: run, title, seasonNumber, connectedStorageId } = row;
+  if (!eligibleId(title.tmdbId) || run.status === "reserved") return null;
+  const drive = connectedStorageId ? drives.get(connectedStorageId) : undefined;
+  const status = run.status === "partial" ? "failed" : run.status;
+  const phase = status === "queued" ? "queued" : status === "succeeded" ? "completed" : status !== "running" ? "failed"
+    : run.progress?.phase === "transfer" ? "transferring"
+      : run.progress?.phase && ["verify", "organize", "mark", "finalize"].includes(run.progress.phase) ? "verifying" : "searching";
+  const phaseLabel = status === "no_coverage" ? "未找到合适片源" : {
+    queued: "排队等待中", searching: "正在搜索片源", transferring: "正在转存落盘", verifying: "正在校验文件", completed: "已入库", failed: "获取未完成",
+  }[phase];
+  const fraction = run.progress?.percent ?? 0;
+  const percent = status === "succeeded" ? 100 : status === "queued" || !Number.isFinite(fraction) ? 0 : Math.min(100, Math.max(0, fraction));
+  const updatedAt = timestamp(run.finishedAt) ?? newest([timestamp(run.progress?.updatedAt), timestamp(run.startedAt)]) ?? EPOCH;
+  return { runId: run.id, titleKey: feedTitleKey(title.type, title.tmdbId), tmdbId: title.tmdbId, mediaType: title.type,
+    title: text(title.title) || "影视作品", seasonNumber: title.type === "movie" ? null : validSeason(seasonNumber), posterPath: tmdbArtworkPath(title.posterPath),
+    driveKey: drive ? portableDriveKey(drive.provider, drive.providerUid) ?? null : null, driveLabel: drive ? optionalText(labels.get(drive.id)) : null,
+    kind: run.kind === "replace_request" ? "replace" : run.kind === "type3_monitor" || run.auditEvents.some(e => e.type === "movie_patrol_scheduled") ? "patrol" : "acquire",
+    status, phase, phaseLabel, percent, updatedAt };
+}
+
+async function buildRuns(repo: WorkflowRepository, accountId: string, storages: ConnectedStorage[], now: number, previous: unknown): Promise<MobileActiveRunsPayload> {
+  const finishedSince = new Date(now - RUN_WINDOW_MS).toISOString();
+  const rows = await repo.listWorkflowRunActivity({ accountId, finishedSince, limit: MAX_RUNS });
+  const drives = new Map(storages.map(d => [d.id, d]));
+  const { driveLabelById } = buildNotificationDriveLookups(storages);
+  const runs = rows.flatMap(row => runToItem(row, drives, driveLabelById) ?? []);
+  const active = (r: MobileActiveRunItem) => r.status === "queued" || r.status === "running";
+  const payload: MobileActiveRunsPayload = { v: 1, updatedAt: null, runs: runs.sort((a, b) => +active(b) - +active(a) ||
+    compareText(b.updatedAt, a.updatedAt) || compareText(a.runId, b.runId)) };
+  payload.updatedAt = newest(runs.map(r => r.updatedAt));
+  while (settingSize(payload) >= SETTING_BUDGET_BYTES) runs.pop();
+  payload.updatedAt = newest(runs.map(r => r.updatedAt));
+
+  const prior = parseMobileActiveRuns(previous);
+  if (prior && runs.length > 0 && !runs.some(active) && prior.runs.length > runs.length) {
+    const currentById = new Map(runs.map(run => [run.runId, canonicalJsonStringify(run)]));
+    // Don't emit a sequence of cleanup-only updates as terminal rows age out.
+    // Post new/changed terminal rows, and publish the empty snapshot exactly once.
+    if (prior.runs.every(run => !active(run) && (currentById.has(run.runId)
+      ? currentById.get(run.runId) === canonicalJsonStringify(run) : run.updatedAt < finishedSince)) &&
+        runs.every(run => prior.runs.some(old => old.runId === run.runId))) return prior;
+  }
+  return payload;
+}
+
+export async function loadPrimaryMobileSettings(repo: WorkflowRepository, accountId: string, previousActiveRuns: unknown, now = Date.now()) {
+  const storages = await repo.listConnectedStorages(accountId);
+  const [llm, digest, runs] = await Promise.all([buildLlm(repo, accountId), buildFeed(repo, accountId, storages, now),
+    buildRuns(repo, accountId, storages, now, previousActiveRuns)]);
+  const boundedLlm = settingSize(llm) < SETTING_BUDGET_BYTES ? llm : parseMobileSyncedLlm(null);
+  return new Map([
+    [MOBILE_SYNCED_LLM_SETTING_KEY, canonicalJsonStringify(boundedLlm)],
+    [MOBILE_FEED_DIGEST_SETTING_KEY, canonicalJsonStringify(digest)],
+    [MOBILE_ACTIVE_RUNS_SETTING_KEY, canonicalJsonStringify(runs)],
+  ]);
+}

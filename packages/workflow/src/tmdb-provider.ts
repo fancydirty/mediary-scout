@@ -1221,9 +1221,11 @@ function parseTitleEnrichment(value: unknown, kind: "movie" | "tv"): TmdbTitleEn
   const studios =
     networks.length > 0 ? networks : uniqueNonEmptyNames(value["production_companies"], 5);
   const people = parseEnrichedPeople(value, kind);
+  const backdropPath = sanitizeTmdbImagePath(value["backdrop_path"]);
 
   return {
     ...(overview !== undefined ? { overview } : {}),
+    ...(backdropPath ? { backdropPath } : {}),
     ...(tagline !== undefined ? { tagline } : {}),
     ...(voteAverage !== undefined ? { voteAverage } : {}),
     ...(runtimeMinutes !== undefined ? { runtimeMinutes } : {}),

@@ -6,6 +6,7 @@ import { sanitizeDriveEnvelope } from "./drive.js";
 import { advanceHlcLocal, type Hlc, type SyncCollection } from "./identity.js";
 import { sha256Hex } from "./key.js";
 import { mergeSyncEnvelope, type SyncPayloads } from "./merge.js";
+import { isPrimaryMobileSettingKey } from "./mobile-snapshots.js";
 
 export type ReplicaRow<C extends SyncCollection = SyncCollection> = LocalSyncRecord<C>;
 
@@ -63,7 +64,10 @@ export class EnvelopeReplicaAdapter implements SyncStorageAdapter {
   getLocalRecord<C extends SyncCollection>(coll: C, logicalKey: string) {
     return this.options.store.read(reader => reader.getRecord(coll, logicalKey));
   }
-  listDirtyRecords() { return this.options.store.read(reader => reader.listDirtyRecords()); }
+  listDirtyRecords() {
+    return this.options.store.read(async reader => (await reader.listDirtyRecords()).filter(row =>
+      row.coll !== "setting" || !isPrimaryMobileSettingKey(row.envelope.logicalKey)));
+  }
 
   async markPushed(receipt: SyncPushReceipt): Promise<void> {
     await this.options.store.write(async writer => {
@@ -163,7 +167,8 @@ export function authorReplicaRecordInTransaction<C extends SyncCollection>(write
 export function authorReplicaRecordInTransaction<C extends SyncCollection>(writer: ReplicaWriter, input: ReplicaAuthorInput<C>): Promise<ReplicaRow<C> | null>;
 export async function authorReplicaRecordInTransaction<C extends SyncCollection>(writer: ReplicaWriter, input: ReplicaAuthorInput<C>): Promise<ReplicaRow<C> | null> {
   const { coll, logicalKey, deviceId, nowMs = Date.now(), payload: edit } = input;
-  if (coll === "lease" || (coll === "device" && input.deleted) || !logicalKey || !deviceId || deviceId.length > 64 ||
+  if (coll === "lease" || (coll === "device" && input.deleted) || (coll === "setting" && isPrimaryMobileSettingKey(logicalKey)) ||
+      !logicalKey || !deviceId || deviceId.length > 64 ||
       (!input.deleted && (edit === null || edit === undefined))) throw new TypeError("Invalid local replica edit");
   const previous = await writer.getRecord(coll, logicalKey);
   const checkpoint = await writer.getCheckpoint();

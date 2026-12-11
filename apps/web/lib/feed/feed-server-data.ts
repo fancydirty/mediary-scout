@@ -323,10 +323,11 @@ export interface BuildFeedTimelineInput {
   episodeAirDateLookup?: EpisodeAirDateLookup | undefined;
   storageId?: string | undefined;
   nowMs?: number | undefined;
+  pastDays?: number;
 }
 
 /**
- * Pure server-side 11-day timeline builder (`-7 .. 今天 .. +3` in Asia/Shanghai):
+ * Pure server-side timeline builder (default `-7 .. 今天 .. +3` in Asia/Shanghai):
  * - Past & Today (`-7 .. 0`): unified cross-drive outcome war-report (`landed`, `attention`,
  *   and quiet collapsible `routineChecked`), plus Today's scheduled episodes/releases.
  * - Future (`+1 .. +3`): real `EpisodeState.airDate` + `tmdb_enrichment_cache` episode `airDate`
@@ -341,7 +342,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
   const days: FeedTimelineDay[] = [];
   const dayByIso = new Map<string, FeedTimelineDay>();
 
-  for (let offset = -FEED_TIMELINE_PAST_DAYS; offset <= FEED_TIMELINE_FUTURE_DAYS; offset += 1) {
+  for (let offset = -(input.pastDays ?? FEED_TIMELINE_PAST_DAYS); offset <= FEED_TIMELINE_FUTURE_DAYS; offset += 1) {
     const info = shanghaiDateIso(nowMs, offset);
     const relativeSubtitle =
       offset === -1 ? "昨天" : offset === 1 ? "明天" : null;

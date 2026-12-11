@@ -281,15 +281,12 @@ function rejectedLookupOption(input: {
 function progressAndTraceSink(input: {
   repository: WorkflowRepository;
   workflowRunId: string;
+  accountId?: string | undefined;
   neededHint: number;
   storage: StorageExecutor;
 }): ReturnType<typeof combineToolEventSinks> {
   return combineToolEventSinks(
-    makeProgressSink({
-      repository: input.repository,
-      workflowRunId: input.workflowRunId,
-      neededHint: input.neededHint,
-    }),
+    makeProgressSink(input),
     makeAgentTraceSink({
       repository: input.repository,
       workflowRunId: input.workflowRunId,
@@ -1086,6 +1083,7 @@ export async function runType2InitializationV2AndPersist(
     onProgress: progressAndTraceSink({
       repository: input.repository,
       workflowRunId: input.workflowRun.id,
+      accountId: input.accountId ?? DEFAULT_ACCOUNT_ID,
       neededHint: Math.min(input.season.latestAiredEpisode, input.season.totalEpisodes),
       storage: input.storage,
     }),
@@ -1153,6 +1151,7 @@ export async function runType3MonitoringV2AndPersist(
     onProgress: progressAndTraceSink({
       repository: input.repository,
       workflowRunId: input.workflowRun.id,
+      accountId: input.accountId ?? DEFAULT_ACCOUNT_ID,
       neededHint: input.episodes.filter((episode) => episode.airStatus === "aired" && !obtainedAnywhere.has(episode.episodeCode)).length,
       storage: input.storage,
     }),
@@ -1237,6 +1236,7 @@ export async function runSeriesInitializationV2AndPersist(
     onProgress: progressAndTraceSink({
       repository: input.repository,
       workflowRunId: input.workflowRun.id,
+      accountId: input.accountId ?? DEFAULT_ACCOUNT_ID,
       neededHint: input.seasons.reduce(
         (sum, season) => sum + Math.min(season.latestAiredEpisode, season.totalEpisodes),
         0,
@@ -1390,6 +1390,7 @@ export async function runReplaceRequestV2AndPersist(
     onProgress: progressAndTraceSink({
       repository: input.repository,
       workflowRunId: input.workflowRun.id,
+      accountId: input.accountId ?? DEFAULT_ACCOUNT_ID,
       neededHint: Math.max(1, missing + input.userRequest.requestedEpisodes.length),
       storage: input.storage,
     }),
@@ -1840,6 +1841,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
     onProgress: progressAndTraceSink({
       repository: input.repository,
       workflowRunId: input.workflowRun.id,
+      accountId: input.accountId ?? DEFAULT_ACCOUNT_ID,
       neededHint: 1,
       storage: input.storage,
     }),

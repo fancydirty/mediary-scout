@@ -79,9 +79,9 @@ export class MemoryBucket implements BlobBucket {
   }
 }
 
-export function fixture() {
+export function fixture(schemaSql = schema) {
   const sql = new Database(":memory:");
-  sql.exec(schema);
+  sql.exec(schemaSql);
   const db: D1Database = new SQLiteD1(sql);
   const store = createD1Store(db);
   const bucket = new MemoryBucket();

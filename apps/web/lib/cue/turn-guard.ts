@@ -11,6 +11,7 @@ export const VerifiedCueMediaSchema = z.object({
   title: z.string().min(1).optional(),
   year: z.number().int().nullish(),
   posterPath: z.string().nullish(),
+  backdropPath: z.string().nullish(),
   candidateId: z.string().optional(),
 });
 export type VerifiedCueMedia = z.infer<typeof VerifiedCueMediaSchema>;
@@ -120,6 +121,7 @@ export function createCueTurnGuard(options?: {
         title: item.title ?? previous?.title,
         year: item.year !== undefined ? item.year : previous?.year,
         posterPath: item.posterPath !== undefined ? item.posterPath : previous?.posterPath,
+        backdropPath: item.backdropPath ?? previous?.backdropPath,
         candidateId: item.candidateId ?? previous?.candidateId,
       };
       verified.set(key, merged);

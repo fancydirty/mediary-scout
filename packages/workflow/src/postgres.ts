@@ -76,6 +76,9 @@ import {
   validateWorkflowRunSnapshot,
   findStagingRecoveryIn,
   withDerivedEpisodeSummaries,
+  workflowRunActivitySql,
+  type WorkflowRunActivity,
+  type WorkflowRunActivityQuery,
   WorkflowRunReservationLostError,
   workflowSnapshotFromReservation,
   DuplicateUsernameError,
@@ -901,6 +904,15 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       }
     }
     return snapshots;
+  }
+
+  async listWorkflowRunActivity({ accountId, finishedSince, limit }: WorkflowRunActivityQuery): Promise<WorkflowRunActivity[]> {
+    await this.ensureSchema();
+    const { rows } = await this.pool.query<{ payload: WorkflowRun; title: MediaTitle; season_number: number; connected_storage_id: string }>(
+      workflowRunActivitySql(false), [accountId, finishedSince, limit],
+    );
+    return rows.map(row => ({ workflowRun: row.payload, title: row.title, seasonNumber: row.season_number,
+      connectedStorageId: storageFromColumn(row.connected_storage_id) }));
   }
 
   async findActiveStagingRecovery(input: {

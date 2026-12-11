@@ -47,6 +47,7 @@ it("converges Web and mobile through the real mailbox, unfreezes a rotated share
   expect(privateDrive.credentialEpoch).toBe(0);
   expect(privateDrive.credential).toBeUndefined();
   expect(parseSyncedDriveCredential(privateDrive)).toBeNull();
+  expect((await mobile.getLocalRecord("drive", driveKey))?.envelope.payload?.frozen).toBe(true);
   expect((await repo.listConnectedStorages(accountId)).find(row => row.id === "shared-id")?.status).toBe("frozen");
 
   const health = new Map<string, DriveHealth>();
@@ -83,6 +84,7 @@ it("converges Web and mobile through the real mailbox, unfreezes a rotated share
   });
   expect(storages.find(row => row.id === "local-id")?.payload).toMatchObject({ token: "secret-only-on-web", meta: { credentialEpoch: 82 } });
   const synced = await mobile.getLocalRecord("drive", driveKey);
+  expect(synced?.envelope.payload?.frozen).toBeUndefined();
   expect(synced?.localHash).toBe(synced?.pushedHash);
   expect((await repo.getSyncStateRecord!({ accountId, coll: "drive", logicalKey: driveKey }))?.localHash).toBe(synced?.localHash);
   expect((await repo.getSyncStateRecord!({ accountId, coll: "drive", logicalKey: localKey }))?.envelopeJson).not.toContain("secret-only-on-web");

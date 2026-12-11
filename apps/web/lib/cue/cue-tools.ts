@@ -17,6 +17,7 @@ import {
 import { getCinemaLibraryData } from "../cinema-library";
 import { getSearchView } from "../search-page";
 import { notificationWindowSince } from "../workflow-runtime";
+import { tmdbArtworkPath } from "../feed/artwork";
 import { getSyncStatusSnapshot } from "../sync";
 import { cueSyncGroupFacts } from "./sync-telemetry";
 import { CUE_ATTACHMENT_ID_RE } from "./attachments-shared";
@@ -211,7 +212,7 @@ export function createCueAgentGuard(repo: WorkflowRepository, accountId: string,
   return createCueTurnGuard({
     verifiedMedia,
     loadTrackedMedia: async () => (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }))
-      .map(({ title }) => ({ tmdbId: title.tmdbId, mediaType: title.type, title: title.title, year: title.year, posterPath: title.posterPath })),
+      .map(({ title }) => ({ tmdbId: title.tmdbId, mediaType: title.type, title: title.title, year: title.year, posterPath: title.posterPath, backdropPath: title.backdropPath })),
   });
 }
 
@@ -373,6 +374,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
             year: e.year,
             mediaType: e.type,
             posterPath: e.posterPath,
+            ...(e.backdropPath ? { backdropPath: e.backdropPath } : {}),
             state: e.state,
             airing: e.airing,
             seasonCount: e.seasonCount,
@@ -406,6 +408,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
             year: c.year,
             mediaType: c.mediaType,
             posterPath: c.posterPath,
+            ...(c.backdropPath ? { backdropPath: c.backdropPath } : {}),
             overview: c.overview.slice(0, 140),
             seasonCount: c.seasonNumbers.length,
             inLibrary: c.action.state === "already_tracked",
@@ -823,13 +826,17 @@ export function createCueTools(opts: CreateCueToolsOptions) {
         return {
           title: input.title.trim().slice(0, 48),
           description: input.description.trim().slice(0, 240),
-          items: input.items.map((item) => ({
-            tmdbId: item.tmdbId,
-            mediaType: item.mediaType,
-            title: item.title.trim().slice(0, 160),
-            ...(item.year !== undefined ? { year: item.year } : {}),
-            ...(item.posterPath !== undefined ? { posterPath: item.posterPath } : {}),
-            ...(item.note?.trim() ? { note: item.note.trim().slice(0, 160) } : {}),
+          items: await Promise.all(input.items.map(async (item) => {
+            const backdropPath = tmdbArtworkPath((await guard.verifyMedia(item))?.backdropPath);
+            return {
+              tmdbId: item.tmdbId,
+              mediaType: item.mediaType,
+              title: item.title.trim().slice(0, 160),
+              ...(item.year !== undefined ? { year: item.year } : {}),
+              ...(item.posterPath !== undefined ? { posterPath: item.posterPath } : {}),
+              ...(backdropPath ? { backdropPath } : {}),
+              ...(item.note?.trim() ? { note: item.note.trim().slice(0, 160) } : {}),
+            };
           })),
         };
       },

@@ -18,9 +18,11 @@ export interface D1Database {
   batch<T>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]>;
 }
 
-const vaultFields = "auth_hash, incarnation, next_seq, record_count, record_bytes, blob_bytes";
+const vaultFields = "auth_hash, incarnation, owner_slot, next_seq, record_count, record_bytes, blob_bytes";
 const notWiping = `v.wiping = 0 AND NOT EXISTS (SELECT 1 FROM vault_locks WHERE vault_id = v.id AND kind = 'wipe')`;
 const access = `v.id = ? AND v.auth_hash = ? AND ${notWiping}`;
+const ownerIsLive = `EXISTS (SELECT 1 FROM device_slots d WHERE d.vault_id = v.id
+  AND d.slot = v.owner_slot AND d.evicted_at IS NULL)`;
 const recordFields = "coll, ek, rev, seq, deleted, hlc, device, ct";
 const deviceFields = "slot, created_at, last_seen_at, evicted_at";
 const locked = `EXISTS (SELECT 1 FROM vault_locks WHERE vault_id = ? AND owner = ?)`;
@@ -102,6 +104,11 @@ export function createD1Store(db: D1Database): SyncStore {
             SELECT v.id, ?, ?, ? FROM vaults v WHERE ${writeAccess}
             ON CONFLICT(vault_id, slot) DO UPDATE SET last_seen_at = MAX(device_slots.last_seen_at, excluded.last_seen_at)
             WHERE device_slots.evicted_at IS NULL RETURNING ${deviceFields}`, slot, now, now, ...writeKey),
+          // The first successful claimant owns the vault. An old owner may be
+          // evicted or already pruned; a live owner is never replaced.
+          stmt(`UPDATE vaults AS v SET owner_slot = ? WHERE ${writeAccess} AND NOT ${ownerIsLive}
+            AND EXISTS (SELECT 1 FROM device_slots WHERE vault_id = v.id AND slot = ? AND evicted_at IS NULL)`,
+          slot, ...writeKey, slot),
           stmt(`SELECT incarnation, (SELECT COUNT(*) FROM device_slots WHERE vault_id = v.id AND evicted_at IS NULL) AS liveCount
             FROM vaults v WHERE ${access}`, key.id, key.authHash),
           deviceRows(key),
@@ -110,18 +117,21 @@ export function createD1Store(db: D1Database): SyncStore {
         if (error instanceof Error && error.message.includes("mediary_device_limit")) throw deviceLimitReached();
         throw error;
       }
-      const vault = results[1]?.results[0] as { incarnation: string; liveCount: number } | undefined;
+      const [claimed, , head, roster] = results;
+      const vault = head?.results[0] as { incarnation: string; liveCount: number } | undefined;
       if (!vault || (expectedIncarnation !== undefined && expectedIncarnation !== vault.incarnation)) return null;
-      const device = results[0]?.results[0] as DeviceSlotRow | undefined;
+      const device = claimed?.results[0] as DeviceSlotRow | undefined;
       // With access and incarnation confirmed, only a tombstone suppresses RETURNING.
       if (!device) throw deviceEvicted();
-      return { ...vault, device, devices: results[2]!.results as DeviceSlotRow[] };
+      return { ...vault, device, devices: roster!.results as DeviceSlotRow[] };
     },
-    async evictDevice(key, slot, now) {
+    async evictDevice(key, slot, now, callerSlot, expectedIncarnation) {
+      // Fence the mutation against concurrent owner unlink and vault recreation.
       const result = await all(stmt(`INSERT INTO device_slots (vault_id, slot, created_at, last_seen_at, evicted_at)
-        SELECT v.id, ?, ?, ?, ? FROM vaults v WHERE ${access}
+        SELECT v.id, ?, ?, ?, ? FROM vaults v WHERE ${access} AND v.incarnation = ?
+          AND (? = ? OR (v.owner_slot = ? AND ${ownerIsLive}))
         ON CONFLICT(vault_id, slot) DO UPDATE SET evicted_at = COALESCE(device_slots.evicted_at, excluded.evicted_at)`,
-      slot, now, now, now, key.id, key.authHash));
+      slot, now, now, now, key.id, key.authHash, expectedIncarnation, callerSlot, slot, callerSlot));
       return result.meta.changes > 0;
     },
     async listDevices(key, now) {
@@ -217,7 +227,7 @@ export function createD1Store(db: D1Database): SyncStore {
       await all(stmt("DELETE FROM vault_locks WHERE vault_id = ? AND owner = ?", lock.vaultId, lock.owner));
     },
     async markWiping(lock) {
-      const result = await all(stmt(`UPDATE vaults SET wiping = 1 WHERE id = ? AND EXISTS (
+      const result = await all(stmt(`UPDATE vaults SET wiping = 1, owner_slot = NULL WHERE id = ? AND EXISTS (
         SELECT 1 FROM vault_locks WHERE vault_id = ? AND owner = ? AND kind = 'wipe'
       ) RETURNING id`, lock.vaultId, lock.vaultId, lock.owner));
       if (!result.results.length) throw busy();

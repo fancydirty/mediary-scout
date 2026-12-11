@@ -3,8 +3,9 @@ import { describe, expect, it } from "vitest";
 import {
   advanceHlcLocal, buildMobileAcquireOrder, buildPortableRoster, deriveDeviceSlot, deriveVaultKeys, FREE_LLM_PRESET,
   isFreeLlmPreset, MAX_GROUP_DEVICES, normalizeEpisodeTags, normalizeOrderNote, normalizeReplaceMessageBody,
-  parseAcquireTicket, planOrder, PRESENCE_ONLINE_WINDOW_MS,
-  type AcquireTicketPayload, type DevicePayload, type DevicePresence, type MobileAcquireOrderInput, type SyncEnvelope,
+  parseAcquireTicket, parseMobileActiveRuns, parseMobileFeedDigest, parseMobileSyncedLlm, planOrder, PRESENCE_ONLINE_WINDOW_MS,
+  type AcquireTicketPayload, type DevicePayload, type DevicePresence, type MobileAcquireOrderInput, type MobileActiveRunItem, type SyncEnvelope,
+
 } from "../src/sync/index.js";
 
 const driveKey = "115:shared";
@@ -25,6 +26,52 @@ it("shares the Kilo preset values and does not treat other gateways as the prese
   expect(isFreeLlmPreset({ ...FREE_LLM_PRESET, baseUrl: "https://api.kilo.ai.example/api/gateway" })).toBe(false);
   expect(isFreeLlmPreset({ ...FREE_LLM_PRESET, model: "custom-model" })).toBe(false);
   expect(isFreeLlmPreset({ baseUrl: null, model: null })).toBe(false);
+});
+
+describe("mobile Primary snapshot parsing", () => {
+  const miMo = { v: 1, mode: "synced_primary", baseUrl: "https://token-plan-sgp.xiaomimimo.com/v1", model: "mimo-v2.6-pro",
+    apiKey: "test-secret", displayLabel: "mimo-v2.6-pro" } as const;
+  it("decodes the synced endpoint without changing the MiMo model or auth", () => {
+    expect(parseMobileSyncedLlm({ value: JSON.stringify({ ...miMo, baseUrl: `${miMo.baseUrl}///` }) })).toEqual(miMo);
+    expect(parseMobileSyncedLlm({ ...miMo, apiKey: "bad\r\nheader" })).toMatchObject({ mode: "kilo_free" });
+    expect(parseMobileSyncedLlm({ ...miMo, mode: "kilo_free", ...FREE_LLM_PRESET, fallbackReason: "private_primary_endpoint" }))
+      .toEqual({ v: 1, mode: "kilo_free", ...FREE_LLM_PRESET, displayLabel: miMo.displayLabel, fallbackReason: "private_primary_endpoint" });
+  });
+
+  it("does not retain a credential or endpoint in the fallback for any private or ambiguous URL", () => {
+    const label = fc.stringMatching(/^[a-z]{1,24}$/);
+    const privateSuffix = fc.constantFrom("localhost", "LOCAL", "lan", "internal", "home", "home.arpa", "localdomain", "test", "example");
+    const invalid = fc.oneof(
+      fc.tuple(label, privateSuffix, fc.boolean()).map(([host, suffix, dot]) => `https://${host}.${suffix}${dot ? "." : ""}/v1`),
+      fc.tuple(fc.integer({ min: 1, max: 254 }), fc.integer({ min: 0, max: 255 })).map(([a, b]) => `https://192.168.${a}.${b}:11434/v1`),
+      fc.tuple(label, fc.constantFrom("?", "#x", "?apiKey=x", "#")).map(([host, tail]) => `https://${host}.com/v1${tail}`),
+      fc.constantFrom("http://192.168.1.5:11434/v1", "https://localhost/v1", "https://[::1]/v1", "https://0x7f000001/v1",
+        "https://router/v1", "https://10.0.0.2.nip.io.invalid/v1", "https://@api.example.com/v1", "https://user:pass@api.example.com/v1"),
+    );
+    fc.assert(fc.property(invalid, fc.string({ minLength: 1, maxLength: 60 }), (baseUrl, apiKey) => {
+      expect(parseMobileSyncedLlm({ ...miMo, baseUrl, apiKey })).toEqual({ v: 1, mode: "kilo_free", ...FREE_LLM_PRESET,
+        displayLabel: "Kilo 免费池", fallbackReason: "unconfigured" });
+    }));
+  });
+
+  it("clips percentages, drops malformed rows, preserves valid rows and rejects incompatible versions", () => {
+    const updatedAt = new Date(now).toISOString();
+    const base: MobileActiveRunItem = { runId: "run-1", titleKey: "tv:53", tmdbId: 53, mediaType: "anime", title: "动画",
+      seasonNumber: 1, posterPath: null, driveKey, driveLabel: "115", kind: "acquire", status: "running", phase: "searching",
+      phaseLabel: "正在搜索片源", percent: 0, updatedAt };
+    const scheduled = { key: "sched", dateIso: "2026-12-03", titleKey: "tv:53", tmdbId: 53, mediaType: "anime", title: "动画",
+      posterPath: null, label: "更新 S01E02", obtained: false };
+    fc.assert(fc.property(fc.double({ noNaN: true, noDefaultInfinity: true }), fc.jsonValue(), (percent, bad) => {
+      const run = { ...base, percent };
+      expect(parseMobileActiveRuns({ v: 1, updatedAt, runs: [run, { ...base, titleKey: "movie:53" }, { ...base, phase: bad, status: 2 }, null] }))
+        .toEqual({ v: 1, updatedAt, runs: [{ ...base, percent: Math.max(0, Math.min(100, percent)) }] });
+      const feed = { v: 1, generatedAt: updatedAt, patrol: { lastCheckedAt: updatedAt, checkedCount: 2 },
+        attention: [null], landed: [{ tmdbId: bad }], scheduled: [scheduled, { ...scheduled, dateIso: "2026-02-30" }] };
+      expect(parseMobileFeedDigest({ value: JSON.stringify(feed) })).toEqual({ ...feed, attention: [], landed: [], scheduled: [scheduled] });
+      expect(parseMobileFeedDigest({ ...feed, v: 2 })).toBeNull();
+      expect(parseMobileActiveRuns({ v: 1, updatedAt: bad, runs: null })).toBeNull();
+    }));
+  });
 });
 
 it("keeps prose and replacement line breaks, not control chars or order pseudo-tags", () => {

@@ -27,6 +27,7 @@ export interface CollectionItemV3 {
   title: string;
   year?: number | null | undefined;
   posterPath?: string | null | undefined;
+  backdropPath?: string | null | undefined;
   note?: string | undefined;
 }
 

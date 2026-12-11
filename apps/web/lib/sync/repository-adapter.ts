@@ -5,7 +5,8 @@ import {
   type SyncProjectionCommit, type SyncStateRow, type SyncStateWrite, type WorkflowRepository,
 } from "@media-track/workflow";
 import {
-  advanceHlcLocal, appendWorkspaceAncestor, canonicalJsonStringify, isHlc, isSyncCollection, mergeSyncEnvelope,
+  advanceHlcLocal, appendWorkspaceAncestor, canonicalJsonStringify, isHlc, isPrimaryMobileSettingKey, isSyncCollection, mergeSyncEnvelope,
+  MOBILE_ACTIVE_RUNS_SETTING_KEY,
   type DrivePayload, type EpisodePayload, type LeaseGrant, type LeasePayload, type LocalSyncRecord, type ProgressPayload,
   type SyncApplyBatch, type SyncCheckpoint, type SyncCollection, type SyncEnvelope, type SyncPushReceipt,
   type SyncStorageAdapter, type WorkspacePayload,
@@ -20,6 +21,7 @@ const decode = (row: SyncStateRow) => JSON.parse(row.envelopeJson) as SyncEnvelo
 const updatedAt = (hlc: string) => new Date(Number(hlc.slice(0, 15))).toISOString();
 const rank: Partial<Record<SyncCollection, number>> = { drive: 0, title: 1, season: 2, connector: 3, connector_secret: 4, setting: 6 };
 const UNPROJECTED = null;
+const primaryMobileRecord = (coll: string, key: string) => coll === "setting" && isPrimaryMobileSettingKey(key);
 
 export class SyncLocalRaceError extends Error {
   constructor() { super("Local data changed during sync; retry the cycle"); }
@@ -57,7 +59,8 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
   private readonly rootDir: string;
 
   constructor(private readonly repo: WorkflowRepository, private readonly accountId: string,
-    private readonly deviceId: string, private readonly options?: { rootDir?: string; configGeneration?: number; vaultId?: string }) {
+    private readonly deviceId: string, private readonly options?: { rootDir?: string; configGeneration?: number; vaultId?: string;
+      primaryMobileSettings?: (previousRuns: unknown) => Promise<ReadonlyMap<string, string>> }) {
     if (!repo.readSyncProjection || !repo.commitSyncProjection || !repo.listSyncStateRecords || !repo.markSyncStatePushed) {
       throw new Error("Repository does not support Mediary Sync");
     }
@@ -80,6 +83,28 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     const writes: SyncStateWrite[] = [];
     const current = this.projection.collect();
     const nextClock = () => (hlc = advanceHlcLocal(hlc, Date.now(), this.deviceId));
+    const mobileSettings = this.canAuthorMobileSettings() ? this.options!.primaryMobileSettings! : undefined;
+    if (mobileSettings) {
+      const activeRow = this.states.get(entity("setting", MOBILE_ACTIVE_RUNS_SETTING_KEY));
+      const lastActive = activeRow && decode(activeRow);
+      const previousRuns = lastActive?.deviceId === this.deviceId && !lastActive.deleted ? lastActive.payload : null;
+      for (const [key, value] of await mobileSettings(previousRuns)) {
+        if (!isPrimaryMobileSettingKey(key)) continue;
+        const prior = this.states.get(entity("setting", key));
+        const prev = prior && decode(prior);
+        const payload = { value };
+        const baseline = payloadHash(payload);
+        // Unlike editable preferences, snapshots never materialize in the
+        // account_settings projection or feed Web's own settings readers.
+        if (prev && !prev.deleted && baseline === prior?.projectionHash) continue;
+        if (prior && prev && !prev.deleted && baseline === payloadHash(prev.payload)) {
+          writes.push({ ...prior, projectionHash: baseline, expectedLocalHash: prior.localHash });
+        } else {
+          const envelope = { logicalKey: key, hlc: nextClock(), deviceId: this.deviceId, deleted: false, payload };
+          writes.push(this.state("setting", envelope, baseline, prior, prior?.remoteRev ?? 0, prior?.pushedHash ?? null));
+        }
+      }
+    }
     const changedEpisodes = new Map<SyncStateWrite, string>();
     for (const [id, data] of current) {
       const prior = this.states.get(id);
@@ -128,7 +153,8 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       for (const [write, id] of changedEpisodes) write.projectionHash = payloadHash(projected.get(id)!.payload);
     }
     for (const [id, prior] of this.states) {
-      if (!isSyncCollection(prior.coll) || prior.coll === "lease" || prior.coll === "device" || current.has(id) || prior.projectionHash == null) continue;
+      if (!isSyncCollection(prior.coll) || prior.coll === "lease" || prior.coll === "device" || current.has(id) || prior.projectionHash == null ||
+          primaryMobileRecord(prior.coll, prior.logicalKey)) continue;
       const prev = decode(prior);
       if (prev.deleted) continue;
       writes.push(this.state(prior.coll, { logicalKey: prior.logicalKey, hlc: nextClock(), deviceId: this.deviceId, deleted: true, payload: null }, null,
@@ -147,6 +173,11 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     return config;
   }
 
+  private canAuthorMobileSettings(): boolean {
+    const config = this.config();
+    return config.enabled === true && config.role === "primary" && this.options?.primaryMobileSettings !== undefined;
+  }
+
   private state(coll: SyncCollection, envelope: SyncEnvelope, projectionHash: string | null,
     prior: SyncStateRow | undefined, remoteRev: number, pushedHash: string | null): SyncStateWrite {
     return { accountId: this.accountId, coll, logicalKey: envelope.logicalKey, remoteRev, localHash: envelopeHash(envelope),
@@ -159,6 +190,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
   }
 
   private mergeCandidate(coll: SyncCollection, logicalKey: string): SyncStateRow | undefined {
+    if (primaryMobileRecord(coll, logicalKey) && !this.canAuthorMobileSettings()) return undefined;
     const row = this.states.get(entity(coll, logicalKey));
     // A clean local override is a metadata mirror, not a second credential
     // author. Joining its scrubbed history into every new remote credential
@@ -170,7 +202,9 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
   async listDirtyRecords(): Promise<LocalSyncRecord[]> {
     const dirty: LocalSyncRecord[] = [];
     const projected = this.projection.collect();
+    const canAuthorMobile = this.canAuthorMobileSettings();
     for (const [id, row] of this.states) if (isSyncCollection(row.coll) && row.localHash !== row.pushedHash) {
+      if (!canAuthorMobile && primaryMobileRecord(row.coll, row.logicalKey)) continue;
       const record = localRecord(row.coll, row);
       // A pre-upgrade dirty row must not leak credentials even if it no longer
       // has a projection baseline from which to author a tombstone.
@@ -203,7 +237,8 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       const envelope = decode(row);
       // Rows received before a parent (e.g. a drive or title) remain durable and
       // are retried after that parent arrives on a subsequent Worker page.
-      return envelope.deleted || !deferredCollections.has(row.coll) ? [] : [[id, { coll: row.coll, envelope }] as const];
+      return envelope.deleted || !deferredCollections.has(row.coll) || primaryMobileRecord(row.coll, row.logicalKey)
+        ? [] : [[id, { coll: row.coll, envelope }] as const];
     }));
     const work = [...new Map([...pending, ...incoming]).entries()].sort(([, a], [, b]) => (rank[a.coll] ?? 5) - (rank[b.coll] ?? 5));
     const workspace: Parameters<typeof applyWorkspaceProjection>[1][number][] = [];
@@ -245,7 +280,12 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
         record.localHash = envelopeHash(envelope);
       }
       const data = projected.get(id);
-      writes.push(this.state(coll, envelope, data ? payloadHash(data.payload) : UNPROJECTED, this.states.get(id), record.remoteRev, record.pushedHash));
+      const prior = this.states.get(id);
+      // An ack/peer observation must not reset a locally computed baseline:
+      // otherwise every self-echo or second Primary generates another upload.
+      const baseline = primaryMobileRecord(coll, envelope.logicalKey) ? (this.canAuthorMobileSettings() ? prior?.projectionHash ?? UNPROJECTED : UNPROJECTED)
+        : data ? payloadHash(data.payload) : UNPROJECTED;
+      writes.push(this.state(coll, envelope, baseline, prior, record.remoteRev, record.pushedHash));
     }
     // A parent tombstone, connector change, or the derived topic index can also
     // change materialized data for an entity that was not on this page. Update

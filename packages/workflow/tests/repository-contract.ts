@@ -1972,6 +1972,30 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
     });
 
     describe("agent_steps + progress", () => {
+      it("lists account-scoped active and recent terminal headers without staging runs, before the limit", async () => {
+        const repo = await fresh();
+        const sample = workflowPersistenceFixture();
+        const accountId = "acct_mobile";
+        const now = "2026-06-22T00:15:00.000Z";
+        const older = "2026-06-22T00:00:00.000Z";
+        const progress = { activity: "转存", phase: "transfer", percent: 70, updatedAt: now };
+        const save = (workflowRun: typeof sample.workflowRun, owner = accountId) => {
+          const season = owner === accountId ? sample.season : { ...sample.season, id: `${sample.season.id}_other` };
+          return repo.saveWorkflowRunSnapshot({ ...sample, accountId: owner, season,
+            workflowRun: { ...workflowRun, trackedSeasonId: season.id },
+            episodes: sample.episodes.map(ep => ({ ...ep, trackedSeasonId: season.id })), notifications: [], resourceSnapshots: [], decisions: [], transferAttempts: [] });
+        };
+        await save({ ...sample.workflowRun, id: "visible", kind: "type3_monitor", status: "running", startedAt: older, finishedAt: null, progress });
+        await save({ ...sample.workflowRun, id: "recent", kind: "type2_init", status: "failed", finishedAt: now });
+        await save({ ...sample.workflowRun, id: "too-old", kind: "type2_init", status: "succeeded", finishedAt: older });
+        await save({ ...sample.workflowRun, id: "hidden", kind: "staging_recovery", status: "queued", startedAt: now, finishedAt: null });
+        await save({ ...sample.workflowRun, id: "other", kind: "replace_request", status: "running", startedAt: now, finishedAt: null }, "acct_other");
+        const rows = await repo.listWorkflowRunActivity({ accountId, finishedSince: "2026-06-22T00:10:00.000Z", limit: 2 });
+        expect(rows.map(r => r.workflowRun.id)).toEqual(["visible", "recent"]);
+        expect(rows[0]).toMatchObject({ title: { tmdbId: sample.title.tmdbId }, seasonNumber: sample.season.seasonNumber,
+          connectedStorageId: null, workflowRun: { progress } });
+      });
+
       const step = (ordinal: number, toolName: string) => ({
         ordinal,
         toolName,

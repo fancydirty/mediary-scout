@@ -15,6 +15,7 @@ it("round-trips a daily Cue edition through the scoped setting projection withou
   const now = "2026-12-10T08:00:00.000Z";
   const unit = fc.record({ tmdbId: fc.integer({ min: 1, max: 1_000_000 }), mediaType: fc.constantFrom("movie", "tv", "anime"),
     title: fc.constant("看电影 🎬"), year: fc.option(fc.integer({ min: 1930, max: 2026 })), posterPath: fc.constant(null),
+    backdropPath: fc.option(fc.constantFrom("/wide-movie.jpg", "/wide-tv.png")),
     anchorLabel: fc.constant("本期精选"), reason: fc.array(fc.constantFrom("科幻", "夜晚", "🛋️", '"原声"', "\n"), { maxLength: 30 }).map(p => `片单：${p.join("")}。`),
   });
   try {
