@@ -6,7 +6,6 @@ import {
   Film,
   Heart,
   Loader2,
-  MessageCircle,
   Pencil,
   Play,
   Plus,
@@ -28,6 +27,7 @@ import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { useCinemaOverlay } from "../cinema-overlay-context";
 import { BrainDocEditorModal } from "../cue/cue-companion-inspector";
 import { Button } from "../ui/button";
+import { CueFace } from "../mediary-brand";
 import type { SideChatTopic } from "./feed-side-chat";
 
 export interface DirectAcquireTarget {
@@ -239,17 +239,16 @@ export function CurationStream({
     onOpenSideChat({
       sessionKey: `ed:${unit.mediaType}:${unit.tmdbId}`,
       title: unit.title,
-      subtitle: `${unit.anchorLabel} · ${unit.reason}`,
+      mediaContext: { tmdbId: unit.tmdbId, mediaType: unit.mediaType, title: unit.title, year: unit.year },
+      posterPath: unit.posterPath,
+      subtitle: unit.reason,
       seedContext: [
         `当前策展推荐作品：《${unit.title}》${unit.year ? ` (${unit.year})` : ""}`,
         `类型：${unit.mediaType === "movie" ? "电影" : unit.mediaType === "anime" ? "动画" : "剧集"} (tmdbId=${unit.tmdbId})`,
         `策展锚点：${unit.anchorLabel}`,
         `推荐理由：${unit.reason}`,
       ].join("\n"),
-      starterPrompts: [
-        `不剧透地聊聊《${unit.title}》适合什么心情看，节奏怎么样？`,
-        `围绕《${unit.title}》的气质，帮我编排一份 5 部左右的活体片单提案`,
-      ],
+      starterPrompts: ["不剧透，跟我聊聊看点", "还有气质相近的电影吗？"],
     });
   };
 
@@ -270,12 +269,12 @@ export function CurationStream({
       <section aria-label="本期为你挑的" className="flex flex-col gap-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-            <h2 className="m2-display m-0 text-[22px] font-semibold tracking-[-0.02em] text-[var(--m2-ink)]">
-              本期为你挑的
+            <h2 className="m2-display m-0 flex items-center gap-2 text-[22px] font-semibold tracking-[-0.02em] text-[var(--m2-ink)]">
+              <CueFace size={26} /> 本期为你挑的
             </h2>
             {!isDemo && edition?.source === "fallback" ? (
               <span className="text-xs text-[var(--m2-ink-3)]">
-                基础关联简版 · 配置可用 AI 模型后解锁深度策展
+                根据片库推荐
               </span>
             ) : null}
           </div>
@@ -459,7 +458,7 @@ export function CurationStream({
                         className="h-8 px-3"
                         onClick={() => openUnitSideChat(unit)}
                       >
-                        <MessageCircle size={12} aria-hidden="true" />
+                        <CueFace size={18} />
                         聊聊这部
                       </Button>
 

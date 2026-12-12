@@ -221,6 +221,14 @@ describe("getActivityView", () => {
     const [swap] = (await getActivityView({ repository: repo })).active;
 
     expect(swap).toMatchObject({ kind: "replace_request", seasonNumber: null, seasonNumbers: [], missingCount: 0 });
+    const now = "2026-06-17T00:00:01Z";
+    const work = { accountId: "acct_default", drive: "", titleKey: "t2" };
+    await repo.createUserMessage({ ...work, id: "msg_cue_replace_one", episodeTags: ["S02E01"], body: "private note", now });
+    const [target] = (await getActivityView({ repository: repo })).active;
+    expect(target).toMatchObject({ requestLabel: "第 2 季第 1 集 · 换源", requestSeason: 2, seasonNumber: null, missingCount: 0 });
+    expect(JSON.stringify(target)).not.toContain("private note");
+    await repo.createUserMessage({ ...work, id: "msg_cue_replace_more", episodeTags: ["S02E02"], body: "private note", now });
+    expect((await getActivityView({ repository: repo })).active[0]?.requestLabel).toBeUndefined();
   });
 
   it("recentCompleted carries finished runs with runId + size, excluding no-op patrol checks (client scopes by observed runs)", async () => {

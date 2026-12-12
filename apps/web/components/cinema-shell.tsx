@@ -12,8 +12,10 @@ import {
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { motion, useReducedMotion } from "motion/react";
-import { Film, LayoutGrid, MessageCircle, Play, Search, Settings } from "lucide-react";
-import { CinemaOverlayProvider, useCinemaOverlay } from "./cinema-overlay-context";
+import { CalendarDays, Search, Settings } from "lucide-react";
+import { CueFace, LibraryMark, MediaryWordmark } from "./mediary-brand";
+import type { ActivityActiveRun } from "../lib/activity-view";
+import { ActiveRunsContext, CinemaOverlayProvider, useCinemaOverlay } from "./cinema-overlay-context";
 import { ActivityIsland } from "./activity-island";
 import { DualSearchModal } from "./dual-search-modal";
 import { MediaDetailSheet } from "./media-detail-sheet";
@@ -165,6 +167,7 @@ function CinemaShellFrame({
   children: ReactNode;
 }) {
   const [scrolled, setScrolled] = useState(false);
+  const [activeRuns, setActiveRuns] = useState<readonly ActivityActiveRun[]>([]);
   const { openSearch } = useCinemaOverlay();
   const prefersReducedMotion = useReducedMotion();
 
@@ -215,11 +218,7 @@ function CinemaShellFrame({
       <header className={`m2-topbar${scrolled ? " is-scrolled" : ""}`}>
         <div className="m2-topbar-inner">
           <Link href={libraryHref} className="m2-brand" aria-label="巡影首页">
-            <span className="m2-brand-mark" aria-hidden="true">
-              <Play size={12} fill="currentColor" strokeWidth={0} />
-            </span>
-            <span className="m2-brand-word">巡影</span>
-            <span className="m2-brand-sub">Mediary</span>
+            <MediaryWordmark />
           </Link>
 
           <nav className="m2-nav-center" aria-label="主导航">
@@ -242,7 +241,13 @@ function CinemaShellFrame({
                     }
                   />
                 ) : null}
-                <span className="m2-nav-tab-label">{item.label}</span>
+                <span className="m2-nav-tab-label">
+                  {item.id === "library" ? <LibraryMark size={20} active={active === item.id} />
+                    : item.id === "cue" ? <CueFace size={23} muted={active !== item.id} />
+                    : item.id === "feed" ? <CalendarDays size={17} aria-hidden="true" />
+                    : <Settings size={17} aria-hidden="true" />}
+                  {item.label}
+                </span>
                 {item.dot ? <span className="m2-nav-dot" aria-hidden="true" /> : null}
               </Link>
             ))}
@@ -262,13 +267,15 @@ function CinemaShellFrame({
               </span>
             </button>
 
-            <ActivityIsland storageId={storageId} />
+            <ActivityIsland storageId={storageId} onActiveRuns={setActiveRuns} />
             {accountSlot ? <div className="flex shrink-0 items-center">{accountSlot}</div> : null}
           </div>
         </div>
       </header>
 
-      <main className="m2-main">{children}</main>
+      <main className="m2-main">
+        <ActiveRunsContext.Provider value={activeRuns}>{children}</ActiveRunsContext.Provider>
+      </main>
 
       {active !== "cue" ? (
         <footer className="m2-footer">
@@ -287,16 +294,16 @@ function CinemaShellFrame({
 
       <nav className="m2-mobile-bar" aria-label="底部导航">
         <Link href={libraryHref} className={`m2-mobile-tab${active === "library" ? " is-active" : ""}`}>
-          <Film size={18} aria-hidden="true" />
+          <LibraryMark active={active === "library"} />
           片库
         </Link>
         <Link href={feedHref} className={`m2-mobile-tab${active === "feed" ? " is-active" : ""}`}>
-          <LayoutGrid size={18} aria-hidden="true" />
+          <CalendarDays size={19} aria-hidden="true" />
           动态
         </Link>
         <Link href={cueHref} className={`m2-mobile-tab${active === "cue" ? " is-active" : ""}`}>
           <span className="relative inline-flex">
-            <MessageCircle size={18} aria-hidden="true" />
+            <CueFace size={24} muted={active !== "cue"} />
             {hasSpaceAttention ? (
               <span className="m2-nav-dot absolute -top-0.5 -right-1.5" aria-hidden="true" />
             ) : null}

@@ -54,6 +54,7 @@ export function activeRunLabel(run: {
   type: MediaType;
   seasonNumbers: readonly number[];
   seasonNumber: number | null;
+  requestLabel?: string;
 }): string {
-  return run.kind === "replace_request" ? "换源" : seasonLabelText(run.type, run.seasonNumbers, run.seasonNumber);
+  return run.kind === "replace_request" ? run.requestLabel ?? "换源" : seasonLabelText(run.type, run.seasonNumbers, run.seasonNumber);
 }

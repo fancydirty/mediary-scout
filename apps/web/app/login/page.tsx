@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState, useTransition } from "react";
-import { LoaderCircle, Play, ShieldAlert } from "lucide-react";
+import { MediaryWordmark } from "../../components/mediary-brand";
+import { LoaderCircle, ShieldAlert } from "lucide-react";
 import { Button } from "../../components/ui/button";
 
 /**
@@ -96,13 +97,7 @@ export default function LoginPage() {
 
   const brandHeader = (
     <div className="mb-6 flex flex-col items-center gap-2">
-      <div className="inline-flex items-center gap-2.5">
-        <span className="m2-brand-mark" aria-hidden="true">
-          <Play size={12} fill="currentColor" strokeWidth={0} />
-        </span>
-        <span className="m2-brand-word text-lg">巡影</span>
-        <span className="text-xs font-medium tracking-wide text-[var(--m2-ink-3)]">Mediary</span>
-      </div>
+      <MediaryWordmark />
     </div>
   );
 

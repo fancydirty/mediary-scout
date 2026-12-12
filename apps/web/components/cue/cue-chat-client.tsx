@@ -36,6 +36,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import type { CueLookupResult } from "@media-track/workflow/sync";
 import type { UserMemoryRecord } from "@media-track/workflow";
 import type {
   CueAttentionItem,
@@ -117,9 +118,10 @@ const TOOL_LABELS: Record<string, { running: string; done: string }> = {
   updateAcquisitionPreferences: { running: "正在更新找片选源偏好…", done: "更新找片选源偏好" },
   presentMediaChoices: { running: "正在整理候选片单…", done: "整理候选片单" },
   askUserChoice: { running: "正在准备互动选项…", done: "互动单选" },
-  acquireMovie: { running: "正在准备获取电影确认…", done: "处理获取电影" },
-  acquireSeries: { running: "正在准备全剧追更确认…", done: "处理全剧追更" },
-  replaceSource: { running: "正在准备换源确认…", done: "处理换源请求" },
+  checkEpisodeResources: { running: "正在查片源…", done: "核对片源" },
+  acquireMovie: { running: "正在核实这部电影…", done: "处理获取电影" },
+  acquireSeries: { running: "正在核实追更信息…", done: "处理全剧追更" },
+  replaceSource: { running: "正在核实换源目标…", done: "处理换源请求" },
   fetchSubtitles: { running: "正在准备配字幕确认…", done: "处理字幕导入" },
   mountUploadedSubtitle: { running: "正在准备字幕挂载确认…", done: "处理字幕挂载" },
 };
@@ -2133,6 +2135,43 @@ function SegmentBoundaryDivider({ label }: { label: string }) {
   );
 }
 
+function lookupLine(result: CueLookupResult) {
+  const status = {
+    found: `找到 ${result.count} 个候选`,
+    empty: "未找到匹配资源",
+    unconfigured: "未接入搜索源",
+    unavailable: "暂时查不到资源状态",
+    offline: "主设备离线",
+    inconclusive: "候选尚未核实完",
+    unknown_episode: "未核实到播出信息",
+  }[result.status];
+  return [
+    result.aired ? "已播" : "未播",
+    result.playable ? "可以播放" : result.obtained ? "在库，暂不可播" : "未入库",
+    status,
+  ].join(" · ");
+}
+
+function CueReceipt({ title, line, activity, storageId }: {
+  title?: string | undefined; line: string; activity?: boolean; storageId?: string | undefined;
+}) {
+  const { dismissMediaSheetForNavigation } = useCinemaOverlay();
+  return (
+    <div role="status" className="flex w-fit max-w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-2xl bg-[var(--m2-paper-2)]/80 px-4 py-3 text-[13px] leading-relaxed">
+      <div className="min-w-0">
+        {title ? <strong className="mb-0.5 block font-medium">{title}</strong> : null}
+        <span className="text-[var(--m2-ink-2)]">{line}</span>
+      </div>
+      {activity ? (
+        <Link href={storageId ? `/feed?w=${encodeURIComponent(storageId)}` : "/feed"}
+          onNavigate={dismissMediaSheetForNavigation} className="whitespace-nowrap font-medium text-[var(--m2-accent-text)] hover:underline">
+          查看动态
+        </Link>
+      ) : null}
+    </div>
+  );
+}
+
 export function CueMessageBubble({
   message,
   storageId,
@@ -2275,6 +2314,7 @@ export function CueMessageBubble({
     | { kind: "toolSteps"; steps: typeof toolSteps }
     | { kind: "userChoice"; index: number }
     | { kind: "choice"; index: number }
+    | { kind: "receipt"; line: string; title?: string; activity?: boolean }
     | { kind: "approval"; items: PendingApprovalCardItem[] }
     | { kind: "profileEvent"; index: number }
     | { kind: "memoryEvent"; index: number }
@@ -2320,6 +2360,25 @@ export function CueMessageBubble({
       const name = p.toolName ?? p.type.replace(/^tool-/, "");
       const callId = p.toolCallId ?? `${name}-${partIndex}`;
 
+      if (name === "checkEpisodeResources" && p.state === "output-available") {
+        const result = p.output as (CueLookupResult & { message?: string }) | undefined;
+        if (result?.episodeNumber && result.seasonNumber) {
+          orderedBlocks.push({ kind: "receipt", title: `第 ${result.seasonNumber} 季第 ${result.episodeNumber} 集`, line: lookupLine(result) });
+        } else {
+          orderedBlocks.push({ kind: "receipt", line: result?.message ?? "暂时没查到这集的资源状态。" });
+        }
+        continue;
+      }
+      if (!p.approval && ["acquireMovie", "acquireSeries", "replaceSource"].includes(name) && p.state === "output-available") {
+        const result = p.output as { ok?: boolean; status?: string; message?: string } | undefined;
+        if (result?.message && result.status !== CUE_UNVERIFIED_MEDIA) {
+          orderedBlocks.push({
+            kind: "receipt", line: result.message,
+            activity: ["queued", "already_queued", "dispatched_to_peer", "already_running_on_peer", "already_running", "queued_waiting_for_peer"].includes(result.status ?? ""),
+          });
+          continue;
+        }
+      }
       if (CUE_APPROVAL_TOOL_NAMES.has(name) &&
           (p.output as { status?: string } | undefined)?.status !== CUE_UNVERIFIED_MEDIA) {
         const inp = p.input as PendingApprovalCardItem["input"] | undefined;
@@ -2619,6 +2678,8 @@ export function CueMessageBubble({
                 </Streamdown>
               </div>
             );
+          case "receipt":
+            return <CueReceipt key={`receipt-${blockIndex}`} {...block} storageId={storageId} />;
           case "toolSteps":
             return <AgentStepsDisclosure key={`steps-${blockIndex}`} steps={block.steps} />;
           case "userChoice": {

@@ -1,0 +1,98 @@
+import { generateText, type LanguageModel } from "ai";
+import {
+  CUE_DECISION_SYSTEM, cueDecisionPrompt, cueTitleKey, parseCueIntent, sameCueEpisode,
+  type CueIntent, type CueLookupResult, type CueTitle,
+} from "@media-track/workflow/sync";
+import type { WorkflowRepository, WorkflowScope } from "@media-track/workflow";
+import { executeCueAction, type CueActionInput } from "./execute-action";
+import { checkCueResources } from "./resource-check";
+import { cueMediaKey, type VerifiedCueMedia, type createCueTurnGuard } from "./turn-guard";
+
+export interface DirectCueTurn {
+  id: string;
+  current: string;
+  previous: string[];
+  model: () => LanguageModel;
+  signal: AbortSignal;
+  focus?: VerifiedCueMedia | undefined;
+  previousEvidence: VerifiedCueMedia[];
+  allowProxyStreams: boolean;
+}
+
+const named = (item: VerifiedCueMedia): item is VerifiedCueMedia & CueTitle => !!item.title?.trim();
+const refused = (message: string, status = "not_requested") => ({ ok: false, status, message });
+const recentLookup = (items: VerifiedCueMedia[]) => [...items].reverse().find(item => item.lookup)?.lookup;
+
+export function directCueActions(
+  turn: DirectCueTurn, guard: ReturnType<typeof createCueTurnGuard>, repo: WorkflowRepository, scope: WorkflowScope,
+) {
+  const { accountId } = scope;
+  const lastLookup = recentLookup(turn.previousEvidence);
+  let intent: Promise<CueIntent> | undefined;
+  let dispatched = false;
+  const decide = async (media: VerifiedCueMedia & CueTitle) => {
+    const titles = new Map([media, ...guard.getFreshMedia(), ...turn.previousEvidence, ...(turn.focus ? [turn.focus] : [])]
+      .filter(named).map(t => [cueTitleKey(t), t]));
+    const context = {
+      current: turn.current, previous: turn.previous, titles: [...titles.values()].slice(0, 48),
+      focused: turn.focus && named(turn.focus) ? turn.focus : undefined,
+      presented: turn.previousEvidence.filter(t => t.presentedRank).sort((a, b) => a.presentedRank! - b.presentedRank!).map(cueMediaKey),
+      lastLookup: recentLookup(guard.getFreshMedia()) ?? lastLookup,
+    };
+    const result = await generateText({ model: turn.model(), maxRetries: 0, system: CUE_DECISION_SYSTEM,
+      abortSignal: AbortSignal.any([turn.signal, AbortSignal.timeout(20_000)]), prompt: cueDecisionPrompt(context) });
+    return parseCueIntent(result.text, context);
+  };
+
+  return async (input: CueActionInput, media: VerifiedCueMedia) => {
+    if (!named(media) || !turn.current || guard.tainted || turn.signal.aborted) {
+      return refused("没有核实到本次交办，未执行。请在对话里说清要处理的作品。");
+    }
+    const decision = await (intent ??= decide(media)).catch(() => null);
+    if (!decision) return refused("暂时没法核实这次交办，没有派单。", "unavailable");
+    if (!("key" in decision)) return refused(decision.question ?? "用户没有明确交办这件事，只回答问题，不要派单。", decision.action);
+    const key = cueMediaKey(media);
+    if (decision.key !== key || (turn.focus && cueMediaKey(turn.focus) !== key)) {
+      return refused("作品与当前交办不一致，请核实片名和年份。");
+    }
+    const replacing = input.action === "replace_source";
+    const filling = decision.action === "acquire_episode";
+    if (replacing !== (decision.action === "replace") || (input.action === "acquire_series" && media.mediaType === "movie")) {
+      return refused("当前操作与交办不一致，未执行。");
+    }
+    const episode = decision.episode;
+    if (episode && ((input.episodeNumber !== undefined && input.episodeNumber !== episode.episodeNumber) ||
+      (input.seasonNumber !== undefined && input.seasonNumber !== episode.seasonNumber) ||
+      (turn.focus?.seasonNumber && turn.focus.seasonNumber !== episode.seasonNumber))) {
+      return refused("集数与当前选择不一致，请核实要处理的季和集。");
+    }
+    if (!episode && (input.episodeNumber != null || input.seasonNumber != null)) return refused("不能把单集请求扩大到全剧。");
+    if (input.storageId && input.storageId !== scope.connectedStorageId) return refused("请先选定要处理的网盘。");
+    if (decision.conditional || filling) {
+      if (!episode || media.mediaType === "movie") return refused("没有核实到满足条件的资源，未派单。");
+      let proof: CueLookupResult | undefined = recentLookup(guard.getFreshMedia()) ?? lastLookup;
+      if (proof && (cueTitleKey(proof) !== key || !sameCueEpisode(proof, episode))) return refused("与刚才查询的集数不一致，未派单。");
+      if (!proof || Date.now() - proof.checkedAt > 60_000) {
+        const checked = await checkCueResources({ accountId, repo, target: { ...episode, tmdbId: media.tmdbId, mediaType: media.mediaType },
+          model: turn.model(), signal: turn.signal, allowProxyStreams: turn.allowProxyStreams });
+        if (!("checkedAt" in checked)) return refused(checked.message, checked.status);
+        proof = checked;
+      }
+      if (proof.busy) return refused("这部作品正在处理，没重复派单。", "already_running");
+      if (filling && proof.obtained) return refused("这一集已在片库，没重复获取。", "already_tracked");
+      if (proof.status !== "found" || proof.count < 1) return refused("还没查到能确认的匹配资源，没有派单。", proof.status);
+    }
+    if (dispatched || guard.tainted || turn.signal.aborted) return refused("没有重复派单。");
+    dispatched = true;
+    const actionInput: CueActionInput = {
+      action: replacing || filling ? "replace_source" : media.mediaType === "movie" ? "acquire_movie" : "acquire_series",
+      tmdbId: media.tmdbId, mediaType: media.mediaType, title: media.title,
+      ...(filling ? { fillMissing: true } : {}), ...episode,
+      ...(input.reason ? { reason: input.reason } : {}),
+    };
+    // Keep a stable, account-scoped request ID across stream retries and
+    // provider-generated call IDs, including the same ID reused on another title.
+    return executeCueAction({ accountId, scope, input: actionInput, signal: turn.signal,
+      toolCallId: `cue:${turn.id}:${key}:${episode?.seasonNumber ?? ""}:${episode?.episodeNumber ?? ""}` });
+  };
+}

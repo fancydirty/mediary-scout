@@ -19,17 +19,14 @@ function humanProgressText(run: ActivityActiveRun): string {
     const raw = run.progress.activity.trim();
     if (raw.length > 0) return raw;
   }
-  if (run.kind === "replace_request") return "正在为你寻找更好的清晰版本…";
+  if (run.kind === "replace_request") return "正在核对可用片源…";
   if (run.missingCount > 0) return `正在寻找并核对 ${run.missingCount} 集片源与字幕…`;
   return "正在搜索高清片源并核对字幕…";
 }
 
-function progressPercent(run: ActivityActiveRun): number {
+function progressPercent(run: ActivityActiveRun) {
   const pct = run.progress?.percent;
-  if (typeof pct === "number" && Number.isFinite(pct) && pct > 0) {
-    return Math.min(96, Math.max(10, Math.round(pct)));
-  }
-  return 36;
+  return typeof pct === "number" && Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : null;
 }
 
 function resolveSummaryLabel(input: {
@@ -45,7 +42,10 @@ function resolveSummaryLabel(input: {
   return "最近已完成";
 }
 
-export function ActivityIsland({ storageId }: { storageId?: string | undefined }) {
+export function ActivityIsland({ storageId, onActiveRuns }: {
+  storageId?: string | undefined;
+  onActiveRuns?: (runs: readonly ActivityActiveRun[]) => void;
+}) {
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<ActivityView>({ active: [], recentCompleted: [] });
   const [cancellingId, setCancellingId] = useState<string | null>(null);
@@ -118,6 +118,10 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
       pollAbort.current = null;
     };
   }, [poll]);
+
+  useEffect(() => {
+    onActiveRuns?.(view.active);
+  }, [view.active, onActiveRuns]);
 
   const activeCount = view.active.length;
 
@@ -248,6 +252,7 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
                 );
               })}
               {running.map((run) => {
+                const percent = progressPercent(run);
                 const src = tmdbImageUrl(run.posterPath, "w342");
                 const subLabel = activeRunLabel(run);
                 return (
@@ -262,19 +267,18 @@ export function ActivityIsland({ storageId }: { storageId?: string | undefined }
                         {subLabel ? <span className="ml-1.5 font-normal text-[var(--m2-ink-3)]">{subLabel}</span> : null}
                       </div>
                       <div className="mt-0.5 text-xs text-[var(--m2-ink-2)]">{humanProgressText(run)}</div>
-                      <div className="mt-2 h-[3px] overflow-hidden rounded-full bg-[var(--m2-paper-3)]">
-                        <div
-                          className="h-full rounded-full bg-[var(--m2-accent)] transition-[width] duration-300"
-                          style={{ width: `${progressPercent(run)}%` }}
-                        />
-                      </div>
+                      {percent !== null ? (
+                        <div className="mt-2 h-[3px] overflow-hidden rounded-full bg-[var(--m2-paper-3)]">
+                          <div className="h-full rounded-full bg-[var(--m2-accent)] transition-[width] duration-300" style={{ width: `${percent}%` }} />
+                        </div>
+                      ) : null}
                     </div>
                     <Button
                       variant="ghost"
                       size="sm"
                       onClick={() => {
                         setOpen(false);
-                        openMediaSheet({ tmdbId: run.tmdbId, mediaType: run.type });
+                        openMediaSheet({ tmdbId: run.tmdbId, mediaType: run.type, seasonNumber: run.requestSeason });
                       }}
                     >
                       查看

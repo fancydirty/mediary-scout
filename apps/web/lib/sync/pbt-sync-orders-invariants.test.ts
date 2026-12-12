@@ -4,8 +4,10 @@ import Database from "better-sqlite3";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEpisodeStates, reserveMovie, SqliteWorkflowRepository, type WorkflowRepository } from "@media-track/workflow";
-import { ACQUIRE_TICKET_TTL_MS, base64UrlToBytes, buildMobileAcquireOrder, casLeaseRecord, deriveDeviceSlot, deriveEntityKey, deriveVaultKeys,
+import { ACQUIRE_TICKET_TTL_MS, authorReplicaRecord, base64UrlToBytes, buildMobileAcquireOrder, casLeaseRecord, cueAnswerKey, cueQueryKey,
+  deriveDeviceSlot, deriveEntityKey, deriveVaultKeys, EnvelopeReplicaAdapter, readCueAnswer, runSyncCycle,
   MediarySyncHttpClient, msgLogicalKey, PRESENCE_ONLINE_WINDOW_MS, type AcquireTicketPayload } from "@media-track/workflow/sync";
+import { createMemoryReplicaStore } from "../../../../packages/workflow/src/mobile-testing/index.js";
 import { workerFixture } from "./test-worker";
 import { CONFIG_KEY, Projection } from "./projection";
 import { DRIVE_MODES_KEY } from "./drive-policy";
@@ -505,6 +507,91 @@ describe("Mediary sync group across real SQLite replicas", () => {
       status: stage === "done" ? "done" : "processing" }]);
     expect(retry).toEqual({ status: stage === "processing" ? "already_running" : "already_completed", workflowRunId: runId });
     expect(reserve).not.toHaveBeenCalled();
+  });
+
+  it("round trips a mobile lookup through the encrypted mailbox, with no ticket, early request replay or raw source data", async () => {
+    const { replica, fixture } = replicas();
+    const a = replica("主机");
+    await configure(a);
+    const drive = await a.storage();
+    const tracked = await a.run(() => queueCandidateTracking(tvCandidate, drive, a.accountId));
+    if (tracked.status !== "queued" || !tracked.workflowRunId) throw Error("missing series");
+    const snap = (await a.repo.getWorkflowRunSnapshot(tracked.workflowRunId, a.accountId))!;
+    await a.repo.saveWorkflowRunSnapshot({ ...snap, keepCurrentEpisodes: true, workflowRun: {
+      ...snap.workflowRun, status: "succeeded", finishedAt: new Date().toISOString(),
+    } });
+    await enable(a);
+    const config = JSON.parse((await a.raw())!);
+    const keys = await deriveVaultKeys(base64UrlToBytes(config.masterKeyBase64Url));
+    const deviceId = "mobile-probe", store = createMemoryReplicaStore();
+    const client = new MediarySyncHttpClient(serverUrl, keys, fixture.transport,
+      { deviceSlot: await deriveDeviceSlot(keys.kId, deviceId), allowInsecureHttp: true });
+    const adapter = new EnvelopeReplicaAdapter({ store, deviceId });
+    const sync = () => runSyncCycle({ client, keys, deviceId, adapter });
+    await sync();
+    await authorReplicaRecord({ store, deviceId, coll: "device", logicalKey: deviceId, payload: {
+      deviceId, v: 1, label: "手机", platformKind: "mobile", role: "follower", routingProtocol: 1, joinedAt: Date.now(), acquireTargets: [],
+    } });
+    const query = { tmdbId: snap.title.tmdbId, mediaType: "tv" as const, seasonNumber: 1, episodeNumber: 1, hostId: config.deviceId,
+      sentAt: Date.now(), requestId: "lookup-test-1" };
+    const submit = (payload: typeof query) => authorReplicaRecord({ store, deviceId, coll: "setting", logicalKey: cueQueryKey(deviceId),
+      payload: { value: JSON.stringify(payload) } });
+    await submit(query);
+    await sync();
+    vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "fake");
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    await sync();
+    const answer = await adapter.getLocalRecord("setting", cueAnswerKey(deviceId));
+    expect(answer?.envelope.deviceId).toBe(config.deviceId);
+    const value = (answer!.envelope.payload as { value: string }).value;
+    expect(readCueAnswer(value, query)).toMatchObject({ status: "empty", seasonNumber: 1, episodeNumber: 1, count: 0 });
+    expect(value).not.toMatch(/reel-hub|private-home|candidate|token|credential|title|http/);
+    expect(readCueAnswer(value, { ...query, requestId: "lookup-test-2" })).toBeNull();
+    await submit({ ...query, requestId: "lookup-stale", sentAt: Date.now() - 90_000 });
+    await sync();
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    await sync();
+    expect((await adapter.getLocalRecord("setting", cueAnswerKey(deviceId)))?.remoteRev).toBe(answer!.remoteRev);
+    expect(await a.active()).toEqual([]);
+    expect(await a.ticket("acquire:115:shared:tv:" + snap.title.tmdbId)).toBeFalsy();
+    expect(await a.repo.listUserMessages({ accountId: a.accountId, drive, titleKey: snap.title.id })).toEqual([]);
+  });
+
+  it("delivers an exact mobile S02E01 once, even with no note, and refuses conflicting season or message identities", async () => {
+    const a = replicas().replica("主机");
+    await configure(a);
+    const drive = await a.storage();
+    const work = { accountId: a.accountId, drive, titleKey: "tmdb_tv_283428" };
+    for (const seasonNumber of [1, 2]) {
+      const season = { id: work.titleKey + "_s" + seasonNumber, mediaTitleId: work.titleKey, seasonNumber,
+        status: "active" as const, totalEpisodes: 14, latestAiredEpisode: 11, latestAiredSource: "metadata" as const,
+        storageDirectoryId: "dir_" + seasonNumber, qualityPreference: "4K" as const };
+      await a.repo.saveWorkflowRunSnapshot({ accountId: a.accountId, connectedStorageId: drive, season,
+        title: { id: work.titleKey, tmdbId: 283428, type: "anime", title: "冰之城墙", originalTitle: "氷の城壁", year: 2026, aliases: [] },
+        episodes: createEpisodeStates({ ...season, trackedSeasonId: season.id }).map((ep, i) =>
+          i < 11 ? { ...ep, obtained: true, verifiedFileIds: ["original-" + ep.episodeCode] } : ep),
+        workflowRun: { id: "seed" + seasonNumber, kind: "type2_init", status: "succeeded", trackedSeasonId: season.id,
+          startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), auditEvents: [] },
+        notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [] });
+    }
+    const order = buildMobileAcquireOrder({ driveKey: "115:shared", op: "replace", mediaType: "anime", tmdbId: 283428,
+      title: "冰之城墙", seasonNumber: 2, episodeTags: ["S02E01"] });
+    const deliver = (requestId: string, override: Partial<AcquireTicketPayload["target"]> = {}) =>
+      a.run(() => executeMediarySyncAcquisition(a.repo, a.accountId, {
+        ...replacementTicket(), ...order, requestId, target: { ...order.target, ...override },
+      }));
+    const before = (await a.repo.listTrackedSeasonStates({ accountId: a.accountId, connectedStorageId: drive })).map(s => s.episodes);
+    for (const [i, episodeTags] of [["S01E01"], ["S02E16"], ["bad"]].entries()) {
+      expect(await deliver("invalid-" + i, { episodeTags })).toMatchObject({ status: "unsupported" });
+    }
+    expect(await a.active()).toHaveLength(0);
+    expect(await deliver("first")).toMatchObject({ status: "queued" });
+    expect(await deliver("first")).toMatchObject({ status: "already_running" });
+    const messages = await a.repo.listUserMessages(work);
+    expect(messages).toMatchObject([{ urgent: true, episodeTags: ["S02E01"] }]);
+    expect(await deliver("shift", { replaceMessageId: messages[0]!.id, episodeTags: ["S02E02"] })).toMatchObject({ status: "unsupported" });
+    expect(await a.active()).toHaveLength(1);
+    expect((await a.repo.listTrackedSeasonStates({ accountId: a.accountId, connectedStorageId: drive })).map(s => s.episodes)).toEqual(before);
   });
 
   it("dedupes the same fallback note only when normalized episode tags also match", async () => {

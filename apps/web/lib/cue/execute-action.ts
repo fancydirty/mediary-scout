@@ -12,13 +12,14 @@ import {
   llmConfigError,
   normalizeTitleIntentNote,
   parseDurableMuseToolCallSetting,
+  userMessageDrive,
   type DurableMuseToolCallRecord,
   type DurableMuseToolCallUncertainResult,
   type MediaType,
   type WorkflowScope,
 } from "@media-track/workflow";
 import { z } from "zod";
-import { resolveMessageWork } from "../user-message-server";
+import { resolveMessageWorksWithStates } from "../user-message-server";
 import { isMediarySyncEnabled, isMediarySyncQuarantined } from "../sync";
 import { describeAcquisitionReceipt, isRemoteAcquisitionReceipt, QUARANTINED_ACQUISITION_MESSAGE } from "../sync/acquisition-router";
 import {
@@ -58,6 +59,7 @@ export const MuseActionInputSchema = z.object({
   storageId: z.string().max(120).optional(),
   seasonNumber: z.number().int().min(0).max(200).optional(),
   episodeNumber: z.number().int().min(1).max(9999).optional(),
+  fillMissing: z.boolean().optional(),
   attachmentIds: z.array(z.string().regex(MUSE_ATTACHMENT_ID_RE)).min(1).max(3).optional(),
   episodeCode: z.string().regex(/^S\d{2}E\d{2,4}$/).optional(),
 }).refine((input) => input.action !== "fetch_subtitles" || hasSubtitleEpisodeSeason(input), {
@@ -505,12 +507,40 @@ async function performMuseAction(
   }
 
   if (action === "replace_source") {
-    const work = await resolveMessageWork({
+    const { works, states } = await resolveMessageWorksWithStates({
       repo,
       scope: effectiveScope,
       tmdbId,
       mediaType: mediaType === "movie" ? "movie" : "tv",
     });
+    let work = works[0];
+    const fill = input.fillMissing === true;
+    if (fill && (mediaType === "movie" || !input.episodeNumber || !seasonNumber)) {
+      return { ok: false, status: "invalid_episode", httpStatus: 400, message: "请指定要补的季和集。" };
+    }
+    const episodeTags = mediaType === "movie" ? ["MOVIE"] : [];
+    let label = `《${title}》`;
+    if (input.episodeNumber !== undefined || seasonNumber !== undefined) {
+      const n = input.episodeNumber;
+      if (mediaType === "movie" || seasonNumber === undefined || !Number.isInteger(seasonNumber) ||
+          seasonNumber < 1 || seasonNumber > 99 || n === undefined || !Number.isInteger(n) || n < 1 || n > 9999) {
+        return { ok: false, status: "invalid_episode", httpStatus: 400, message: "请指定要换的季和集。" };
+      }
+      const tag = episodeCode(seasonNumber, n);
+      label += `第 ${seasonNumber} 季第 ${n} 集`;
+      if (fill && states.some(row => row.episodes.some(e => e.episodeCode === tag && e.obtained))) {
+        return { ok: true, status: "already_tracked", httpStatus: 200, message: `${label}已在片库，没重复获取。` };
+      }
+      // The first drive holding this show can be a different one from the drive
+      // holding this episode. Never broaden a stale or ambiguous selection.
+      const matches = works.filter(candidate => states.some(row =>
+        row.season.seasonNumber === seasonNumber && userMessageDrive(row.connectedStorageId) === candidate.drive &&
+        row.episodes.some(e => e.episodeCode === tag && (fill ? !e.obtained : e.obtained))));
+      if (!matches.length) return { ok: false, status: "not_obtained", httpStatus: 409, message: `${label}在当前网盘没有可替换的版本。` };
+      if (matches.length > 1) return { ok: false, status: "ambiguous_drive", httpStatus: 409, message: `${label}在多个网盘里都有，想换哪一个？` };
+      work = matches[0];
+      episodeTags.push(tag);
+    }
     if (!work) {
       return {
         ok: false,
@@ -519,24 +549,32 @@ async function performMuseAction(
         message: `《${title}》尚未在当前片库追踪，请先入库后再换源。`,
       };
     }
+    if (episodeTags.length) {
+      const pending = (await repo.listUserMessages(work)).find(m =>
+        (m.status === "pending" || m.status === "processing") && m.episodeTags.includes(episodeTags[0]!));
+      if (pending) return { ok: true, status: "already_running", httpStatus: 200, message: `${label}已有请求在处理，没重复派单。` };
+    }
     if (!await isMediarySyncEnabled(accountId)) {
       const eligibility = await buildReplacementDiscoveryGuard(repo)(work);
       if (!eligibility.allowed) return { ok: false, status: "failed", httpStatus: 409, message: eligibility.message };
     }
     if (signal?.aborted) return leaseLostResult();
     markSideEffectStarted?.();
-    const body = (reason ?? "").trim() || `请为《${title}》更换更清晰的画质或更稳定的片源版本`;
+    const body = fill ? `只补缺少的${label}，保留已有文件。` :
+      (reason ?? "").trim() || `请为《${title}》更换更清晰的画质或更稳定的片源版本`;
     const now = new Date().toISOString();
-    const message = await repo.createUserMessage({ ...work, body, episodeTags: mediaType === "movie" ? ["MOVIE"] : [], now });
+    const message = await repo.createUserMessage({ ...work, body, episodeTags, now,
+      ...(input.episodeNumber ? { id: `msg_cue_${fill ? "fill" : "replace"}_${randomUUID()}` } : {}) });
     await repo.markUserMessagesUrgent({ ...work, now });
-    const queued = await queueReplaceForWork(repo, work, { messageId: message.id });
-    if (isRemoteAcquisitionReceipt(queued)) return { ok: true, status: queued.status, httpStatus: 202, message: describeAcquisitionReceipt(queued) };
+    const queued = await queueReplaceForWork(repo, work, { messageId: message.id, ...(seasonNumber !== undefined ? { seasonNumber, episodeTags } : {}) });
+    if (isRemoteAcquisitionReceipt(queued)) return { ok: true, status: queued.status, httpStatus: 202, message: label + describeAcquisitionReceipt(queued) };
     if (queued.status === "unsupported") return { ok: false, status: "failed", httpStatus: 409, message: queued.message };
+    if (queued.status === "not_tracked") return { ok: false, status: queued.status, httpStatus: 409, message: `${label}已不再追踪，未排队。` };
     return {
       ok: true,
       status: queued.status,
       httpStatus: 200,
-      message: `已登记《${title}》的换源要求并唤醒后台换源任务（右上角可见进度）。`,
+      message: queued.status === "already_running" ? `${label}的要求已登记，当前任务还在处理。` : `${label}已排队${fill ? "获取" : "换源"}。`,
     };
   }
 

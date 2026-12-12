@@ -285,6 +285,22 @@ describe("CueMessageBubble & CueChatClient", () => {
     expect(findAdjacentCueToolStepBlock([steps, { kind }, boundary])).toBeUndefined();
   });
 
+  it("shows the actual episode query and confirmed dispatch without an approval step", () => {
+    const message = { id: "reply", role: "assistant", parts: [
+      { type: "tool-checkEpisodeResources", toolCallId: "probe", state: "output-available", input: {},
+        output: { seasonNumber: 2, episodeNumber: 11, status: "found", count: 2, aired: true, playable: false, obtained: false } },
+      { type: "tool-replaceSource", toolCallId: "order", state: "output-available", input: { title: "冰之城墙", tmdbId: 283428 },
+        output: { ok: true, status: "queued", message: "《冰之城墙》S02E01 已排队换源。" } },
+    ] } as CueUIMessage;
+    const html = renderToStaticMarkup(createElement(CueMessageBubble, bubbleProps(message)));
+    expect(html).toContain("第 2 季第 11 集");
+    expect(html).toContain("已播 · 未入库 · 找到 2 个候选");
+    expect(html).toContain("《冰之城墙》S02E01 已排队换源。");
+    expect(html).toContain("查看动态");
+    expect(html).not.toContain("approval-card");
+    expect(html).not.toContain("已入库可播");
+  });
+
   it("does not render an unverified media rejection as an approval card", () => {
     const message = { id: "a_blocked", role: "assistant", parts: [{
       type: "tool-acquireMovie", toolCallId: "blocked", state: "output-available",

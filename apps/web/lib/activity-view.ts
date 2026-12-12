@@ -1,6 +1,9 @@
 import {
   DEFAULT_ACCOUNT_ID,
   isUserVisibleWorkflowKind,
+  isCueEpisodeMessage,
+  isCueFill,
+  userMessageDrive,
   landedSize,
   type MediaType,
   type NotificationReport,
@@ -49,6 +52,8 @@ export interface ActivityActiveRun {
   /** Aired-but-not-obtained episodes still needed. 0 for a replace_request run:
    *  its snapshot holds only the lock season's episodes, not what it looks for. */
   missingCount: number;
+  requestLabel?: string;
+  requestSeason?: number;
   /** Live agent progress (running only). */
   progress: WorkflowRunProgress | null;
 }
@@ -127,7 +132,7 @@ export async function getActivityView(input: {
   repository: Pick<
     WorkflowRepository,
     "listActiveWorkflowRuns" | "listNotifications" | "listTrackedSeasonStates"
-  > & Partial<Pick<WorkflowRepository, "listConnectedStorages">>;
+  > & Partial<Pick<WorkflowRepository, "listConnectedStorages" | "listUserMessages">>;
   /** Scope the queue/notifications to one account (§7). Omitted → default. */
   accountId?: string;
   /** Tree model: scope queue/completed to one drive. Omitted/null → account-wide. */
@@ -184,11 +189,31 @@ export async function getActivityView(input: {
     .sort((a, b) => a.workflowRun.startedAt.localeCompare(b.workflowRun.startedAt))
     .map((snapshot) => snapshot.workflowRun.id);
 
-  const active: ActivityActiveRun[] = activeRuns.map((snapshot) => {
+  const active = await Promise.all(activeRuns.map(async (snapshot): Promise<ActivityActiveRun> => {
     const status = snapshot.workflowRun.status === "running" ? "running" : "queued";
     // A replace run covers the whole title; its snapshot is only the lock season's
     // (an S02E01 request would read 「第 1 季」 with S01's missing count).
     const titleLevel = snapshot.workflowRun.kind === "replace_request";
+    let requestLabel: string | undefined;
+    let requestSeason: number | undefined;
+    if (titleLevel && snapshot.title.type !== "movie" && input.repository.listUserMessages) {
+      const messages = (await input.repository.listUserMessages({
+        accountId: snapshot.accountId ?? input.accountId ?? DEFAULT_ACCOUNT_ID,
+        drive: userMessageDrive(snapshot.connectedStorageId),
+        titleKey: snapshot.title.id,
+      })).filter(m => status === "queued" ? m.status === "pending" :
+        m.status === "processing" && m.runId === snapshot.workflowRun.id);
+      const first = messages[0];
+      if (first && isCueEpisodeMessage(first) && first.episodeTags.length === 1 &&
+          messages.every(m => isCueEpisodeMessage(m) && m.episodeTags.length === 1 &&
+            m.episodeTags[0] === first.episodeTags[0] && isCueFill(m.id) === isCueFill(first.id))) {
+        const target = parseEpisodeCodeParts(first.episodeTags[0]!);
+        if (target.seasonNumber && target.episodeNumber) {
+          requestSeason = target.seasonNumber;
+          requestLabel = `第 ${target.seasonNumber} 季第 ${target.episodeNumber} 集 · ${isCueFill(first.id) ? "补集" : "换源"}`;
+        }
+      }
+    }
     const missingCount = titleLevel
       ? 0
       : snapshot.episodes.filter((episode) => episode.airStatus === "aired" && !episode.obtained).length;
@@ -207,8 +232,9 @@ export async function getActivityView(input: {
       queuePosition: status === "queued" && queueIndex >= 0 ? queueIndex + 1 : null,
       missingCount,
       progress: snapshot.workflowRun.progress ?? null,
+      ...(requestLabel && requestSeason ? { requestLabel, requestSeason } : {}),
     };
-  });
+  }));
 
   // recentCompleted = recent finished-run notifications (one per run), skipping
   // no-op patrol checks. NO time filter — the client session-scopes by matching

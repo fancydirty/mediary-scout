@@ -31,7 +31,7 @@ export class SyncLocalRaceError extends Error {
  * receipt and its local execution metadata must become visible together. */
 export async function commitRuntimeRecord(input: {
   repo: WorkflowRepository; accountId: string; expectedConfig: string;
-  nextConfig?: string; coll: "device" | "lease"; envelope: SyncEnvelope;
+  nextConfig?: string; coll: "device" | "lease" | "setting"; envelope: SyncEnvelope;
   prior?: SyncStateRow | undefined; remoteRev: number; acknowledged: boolean;
 }): Promise<void> {
   const { repo, accountId, expectedConfig, nextConfig, coll, envelope, prior, remoteRev, acknowledged } = input;

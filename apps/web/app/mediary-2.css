@@ -282,8 +282,8 @@ body {
   outline: none;
 }
 
-.m2-shell form:has(.m2-no-outline:focus-visible),
-.m2-dialog form:has(.m2-no-outline:focus-visible),
+.m2-shell form:not(:has(.m2-cue-input)):has(.m2-no-outline:focus-visible),
+.m2-dialog form:not(:has(.m2-cue-input)):has(.m2-no-outline:focus-visible),
 .m2-shell .m2-search-capsule:has(.m2-no-outline:focus-visible),
 .m2-dialog:not(:has(form .m2-no-outline:focus-visible)):has(.m2-no-outline:focus-visible) {
   border-color: color-mix(in oklab, var(--m2-accent) 52%, var(--m2-rule));
@@ -384,32 +384,6 @@ body {
   white-space: nowrap;
 }
 
-.m2-brand-mark {
-  width: 26px;
-  height: 26px;
-  border-radius: 999px;
-  background-color: var(--m2-accent);
-  color: var(--m2-accent-ink);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.m2-brand-word {
-  font-family: var(--font-display);
-  font-size: 17px;
-  font-weight: 600;
-  font-style: normal;
-  letter-spacing: -0.02em;
-}
-
-.m2-brand-sub {
-  font-size: 12px;
-  color: var(--m2-ink-3);
-  font-weight: 500;
-}
-
 .m2-nav-center {
   justify-self: center;
   display: inline-flex;
@@ -462,6 +436,9 @@ body {
 }
 
 .m2-nav-tab-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   position: relative;
   z-index: 1;
 }
@@ -1031,12 +1008,18 @@ body {
   }
 }
 
+@media (min-width: 769px) and (max-width: 1080px) {
+  .m2-nav-tab { padding-inline: 10px; }
+  .m2-search-text, .m2-search-kbd { display: none; }
+  .m2-search-pill { padding-inline: 11px; }
+}
+
 @media (max-width: 768px) {
+  .m2-brand svg { width: 96px; }
   .m2-topbar-inner {
     grid-template-columns: auto minmax(0, 1fr);
   }
   .m2-nav-center,
-  .m2-brand-sub,
   .m2-search-text,
   .m2-search-kbd {
     display: none;
@@ -1117,5 +1100,22 @@ body {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+.m2-cue-input {
+  border: 1px solid var(--m2-rule);
+  background: var(--m2-paper-2);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 5%);
+  transition: border-color 160ms var(--m2-ease-out), box-shadow 160ms var(--m2-ease-out);
+}
+.m2-cue-input:focus-within {
+  border-color: color-mix(in srgb, var(--m2-ink-2) 45%, transparent);
+  box-shadow: 0 6px 22px rgb(0 0 0 / 10%);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .m2-film-chat { animation: m2-film-enter .24s var(--m2-ease-out); }
+  @keyframes m2-film-enter {
+    from { opacity: 0.2; transform: translate3d(20px,0,0); }
   }
 }

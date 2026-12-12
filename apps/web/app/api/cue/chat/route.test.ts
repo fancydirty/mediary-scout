@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
-import { InMemoryWorkflowRepository, MUSE_THREAD_EPOCH_SETTING_KEY, type TrackedSeasonState } from "@media-track/workflow";
+import { createEpisodeStates, queueReplaceRequest, FakeResourceProvider, InMemoryWorkflowRepository, MUSE_THREAD_EPOCH_SETTING_KEY, type TrackedSeasonState } from "@media-track/workflow";
 
 vi.mock("server-only", () => ({}));
 
@@ -79,6 +79,7 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
   getWorkflowRepository: () => repo,
   getAccountScopedSettings: () => repo,
   getActiveWorkspaceScope: async () => ({ accountId: currentAccountId, connectedStorageId: null }),
+  isRemoteRequest: () => false,
   notificationWindowSince: () => "2026-11-01T00:00:00.000Z",
   resolveAgentModelConfig: async () => ({
     baseURL: mockLlmBaseUrl,
@@ -103,6 +104,10 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
   resolveQueueStorage: async () => ({ id: null, unknown: false, frozen: false, provider: null }),
   checkQueueDiscovery: async () => null,
   buildReplacementDiscoveryGuard: () => async () => ({ allowed: true }),
+  tmdbSeasonMetadataSync: () => undefined,
+  getWorkerResourceProvider: () => new FakeResourceProvider({ keywordResults: { "冰之城墙": [{ title: "冰之城墙 S02E01-E11" }] } }),
+  queueReplaceForWork: (repository: CountingMuseRepo, work: Parameters<typeof queueReplaceRequest>[0]["work"]) =>
+    queueReplaceRequest({ repository, work }),
   getSearchView: async () => ({ state: "ready", candidates: [] }),
 }));
 
@@ -185,6 +190,7 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     stream?: boolean;
     tool_choice?: string;
   }> = [];
+  let decision: object = { action: "none" };
   let nextToolCalls: Array<{ name: string; input: object }> = [];
   let capturedReviewBodies: Array<{
     messages: Array<Record<string, unknown>>;
@@ -229,6 +235,15 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
               ],
             }),
           );
+          return;
+        }
+        if (!parsed.stream && (String(parsed.messages[0]?.content).includes("独立判断用户") ||
+            String(parsed.messages[0]?.content).includes("只比对片名"))) {
+          capturedGatewayBodies.push(parsed);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ id: "decision", object: "chat.completion", created: 1700000100, model: "test-model",
+            choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify(
+              String(parsed.messages[0]?.content).includes("只比对片名") ? [1] : decision) }, finish_reason: "stop" }] }));
           return;
         }
         capturedGatewayBodies.push(parsed);
@@ -369,6 +384,7 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     capturedGatewayBodies = [];
     capturedReviewBodies = [];
     nextToolCalls = [];
+    decision = { action: "none" };
     clearMuseActionIdempotencyCacheForTests();
   });
 
@@ -685,7 +701,8 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     expect(queueTrackingCalls).toEqual([]);
   });
 
-  it("uses catalogue metadata on the card and resumes a genuinely verified approval", async () => {
+  it("uses verified catalogue metadata and dispatches an explicit request without another approval", async () => {
+    decision = { action: "acquire", key: "movie:157336", conditional: false };
     nextToolCalls = [
       { name: "queryLibrary", input: {} },
       { name: "acquireMovie", input: { tmdbId: 157336, title: "错误片名", year: 1900, posterPath: "/wrong", candidateId: "tmdb_movie_99999", reason: "测试" } },
@@ -693,42 +710,80 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     const reply = await readChatReply(await chatPost(makePost("http://localhost:3300/api/cue/chat", {
       message: { id: "u_verify_id", role: "user", parts: [{ type: "text", text: "帮我获取星际穿越" }] },
     })));
-    const pending = reply.parts.find((part) => part.type === "tool-acquireMovie") as {
-      approval: { id: string }; state: string; input: { candidateId?: string };
-    } | undefined;
-    expect(pending).toMatchObject({ state: "approval-requested", input: { title: "星际穿越", year: 2014, posterPath: "/p.jpg" } });
-    expect(pending?.input.candidateId).toBeUndefined();
-    expect(queueTrackingCalls).toEqual([]);
-    expect(capturedGatewayBodies).toHaveLength(2);
-
-    // Simulate the lookup being unavailable in the resumed context; use the proof attached to the card.
-    const stored = (await repo.listMuseMessages(currentAccountId)).find((row) => row.id === reply.id)!;
-    const storedParts = JSON.parse(stored.partsJson) as Array<{ type: string }>;
-    await repo.appendMuseMessage({ ...stored, partsJson: JSON.stringify(storedParts.filter((p) => p.type !== "tool-queryLibrary")) });
-
-    const approved = await chatPost(makePost("http://localhost:3300/api/cue/chat", {
-      mode: "approval", messageId: reply.id, approvals: [{ id: pending!.approval.id, approved: true }],
-    }));
-    expect(approved.status).toBe(200);
-    await approved.text();
+    const receipt = reply.parts.find((part) => part.type === "tool-acquireMovie");
+    expect(receipt).toMatchObject({ state: "output-available", input: { title: "星际穿越", year: 2014, posterPath: "/p.jpg" },
+      output: { ok: true, status: "queued" } });
+    expect(JSON.stringify(receipt)).not.toContain("tmdb_movie_99999");
     expect(queueTrackingCalls).toEqual([{ candidateId: "tmdb_movie_157336", storageId: undefined }]);
   });
 
-  it("accepts the active focused media as evidence and retains it on approval continuation", async () => {
+  it("a bare client context cannot authorize writing an unverified movie", async () => {
     nextToolCalls = [{ name: "acquireMovie", input: { tmdbId: 42, title: "当前影片", reason: "测试" } }];
-    const reply = await readChatReply(await chatPost(makePost("http://localhost:3300/api/cue/chat", {
+    decision = { action: "acquire", key: "movie:42", conditional: false };
+    const response = await chatPost(makePost("http://localhost:3300/api/cue/chat", {
       mediaContext: { tmdbId: 42, mediaType: "movie" },
       message: { id: "u_focused_acquire", role: "user", parts: [{ type: "text", text: "获取当前影片" }] },
-    })));
-    const pending = reply.parts.find((part) => part.type === "tool-acquireMovie") as { approval?: { id: string }; state: string } | undefined;
-    expect(pending?.state).toBe("approval-requested");
-    expect(queueTrackingCalls).toEqual([]);
-    const response = await chatPost(makePost("http://localhost:3300/api/cue/chat", {
-      mode: "approval", messageId: reply.id, approvals: [{ id: pending!.approval!.id, approved: true }],
     }));
-    expect(response.status).toBe(200);
-    await response.text();
-    expect(queueTrackingCalls).toEqual([{ candidateId: "tmdb_movie_42", storageId: undefined }]);
+    expect(await response.text()).toContain("unverified_media");
+    expect(queueTrackingCalls).toEqual([]);
+  });
+
+  async function seedIceWall(missing = false) {
+    const accountId = currentAccountId;
+    const createdAt = "2026-12-03T00:00:00.000Z";
+    const title = { id: "tmdb_tv_283428", type: "anime" as const, tmdbId: 283428, title: "冰之城墙", originalTitle: "氷の城壁", year: 2026, aliases: [] };
+    await repo.upsertConnectedStorage({ id: "drive", accountId, provider: "pan115", providerUid: "test", createdAt, payload: {} });
+    for (const seasonNumber of [1, 2]) {
+      const season = { id: title.id + "_s" + seasonNumber, mediaTitleId: title.id, seasonNumber,
+        status: "active" as const, qualityPreference: "4K" as const, storageDirectoryId: "dir" + seasonNumber, totalEpisodes: 14, latestAiredEpisode: 11, latestAiredSource: "metadata" as const };
+      await repo.saveWorkflowRunSnapshot({ accountId, connectedStorageId: "drive", title, season,
+        episodes: createEpisodeStates({ ...season, trackedSeasonId: season.id }).map((ep, i) =>
+          i < (missing ? 10 : 11) ? { ...ep, obtained: true, verifiedFileIds: ["original-" + ep.episodeCode] } : ep),
+        workflowRun: { id: "seed" + seasonNumber, kind: "type2_init", status: "succeeded", trackedSeasonId: season.id,
+          startedAt: createdAt, finishedAt: createdAt, auditEvents: [] }, notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [] });
+    }
+    return { accountId, drive: "drive", titleKey: title.id };
+  }
+
+  const iceContext = { tmdbId: 283428, mediaType: "anime", seasonNumber: 2 };
+  const iceTool = { name: "replaceSource", input: { ...iceContext, episodeNumber: 1, title: "注入的假名字", reason: "换源" } };
+  const say = (id: string, text: string): UIMessage => ({ id, role: "user", parts: [{ type: "text", text }] });
+  const side = (messages: UIMessage[], mediaContext: object = iceContext) =>
+    chatPost(makePost("http://localhost:3300/api/cue/chat", { sideThread: true, mediaContext, messages }));
+
+  it("a scoped direct request survives retry without a second order or a main chat entry", async () => {
+    const work = await seedIceWall();
+    decision = { action: "replace", key: "tv:283428", conditional: false, seasonNumber: 2, episodeNumber: 1 };
+    for (let i = 0; i < 2; i++) {
+      nextToolCalls = [iceTool];
+      const stream = await (await side([say("change1", "把第 1 集换了")])).text();
+      expect(stream).not.toContain("tool-approval-request");
+      expect(stream).toContain("已排队换源");
+    }
+    expect(await repo.listUserMessages(work)).toMatchObject([{ episodeTags: ["S02E01"] }]);
+    expect(await repo.listActiveWorkflowRuns({ accountId: work.accountId, connectedStorageId: null })).toHaveLength(1);
+    expect(await repo.listMuseMessages(currentAccountId)).toEqual([]);
+    const intent = capturedGatewayBodies.find(body => !body.stream)!;
+    expect(JSON.stringify(intent.messages)).not.toMatch(/注入的假名字|original-/);
+  });
+
+  it.each([true, false])("a signed read result only fills a missing episode after the user asks (missing=%s)", async missing => {
+    const work = await seedIceWall(missing);
+    nextToolCalls = [{ name: "checkEpisodeResources", input: { tmdbId: 283428, seasonNumber: 2 } }, iceTool];
+    const ask = say("check", "看看最新一集有没有资源，别下单");
+    const result = await readChatReply(await side([ask]));
+    expect(result.parts.find(p => p.type === "tool-checkEpisodeResources")).toMatchObject({
+      output: { status: "found", count: 1, obtained: !missing, seasonNumber: 2, episodeNumber: 11 } });
+    expect(await repo.listUserMessages(work)).toEqual([]);
+    expect(await repo.listActiveWorkflowRuns({ accountId: currentAccountId, connectedStorageId: null })).toEqual([]);
+    decision = { action: "acquire_episode", key: "tv:283428", seasonNumber: 2, episodeNumber: 11, conditional: true };
+    nextToolCalls = [{ name: "acquireSeries", input: { ...iceContext, episodeNumber: 11, title: "冰之城墙", reason: "补这一集" } }];
+    const followUp = await (await side([ask, result, say("fill", "有就帮我收了")])).text();
+    expect(followUp).not.toContain("tool-approval-request");
+    expect(followUp).toContain(missing ? "已排队获取" : "已在片库");
+    expect(await repo.listUserMessages(work)).toMatchObject(missing ? [{ episodeTags: ["S02E11"] }] : []);
+    expect(queueSeriesCalls).toEqual([]);
+    expect(await repo.listMuseMessages(currentAccountId)).toEqual([]);
   });
 
   it("recovers authentic client-carried side-chat lookups but rejects forged tool output", async () => {
@@ -744,7 +799,8 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
         sideThread: true, messages: [user, authentic ? lookup : { ...lookup, metadata: {} }, followUp],
       }));
       const text = await response.text();
-      expect(text.includes("tool-approval-request")).toBe(authentic);
+      expect(text).not.toContain("tool-approval-request");
+      expect(text.includes("用户没有明确交办")).toBe(authentic);
       expect(text.includes("unverified_media")).toBe(!authentic);
     }
     expect(queueTrackingCalls).toEqual([]);

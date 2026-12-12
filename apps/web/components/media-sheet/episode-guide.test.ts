@@ -23,7 +23,7 @@ vi.mock("../ui/button", async (importOriginal) => {
     Button: (props: React.ComponentProps<typeof actual.Button>) => {
       if (props.onClick) {
         const handleClick = props.onClick;
-        const text = isValidElement<{ children: ReactNode }>(props.children) ? props.children.props.children : props.children;
+        const text = props["aria-label"] ?? (isValidElement<{ children: ReactNode }>(props.children) ? props.children.props.children : props.children);
         if (typeof text === "string") {
           capturedActions.set(text, () => handleClick({} as React.MouseEvent<HTMLButtonElement>));
         }
@@ -628,7 +628,7 @@ describe("MediaDetailSheet theater layout & acquisition", () => {
 
     // Primary CTA prepares E01 instead of jumping to E06!
     expect(html).toContain("正在准备第 1 季第 1 集…");
-    expect(html).not.toContain("第 1 季第 6 集");
+    expect(html.split('data-testid="sheet-episode-guide"')[0]).not.toContain("第 1 季第 6 集");
 
     // Zero "补建播放索引" button or banner anywhere in DOM!
     expect(html).not.toContain("补建播放索引");
@@ -643,7 +643,9 @@ describe("MediaDetailSheet theater layout & acquisition", () => {
     expect(html).toContain("动画 · 奇幻 / 喜剧");
     expect(html).toContain("追更中（已入库 9 / 已播 10 / 共 12 集）");
     expect(html).toContain("缺 1 集待补");
-    expect(html).toContain("@ 交给影伴");
+    expect(html).toContain("聊聊这部");
+    expect(html).toContain('aria-label="和 Cue 聊第 1 季第 1 集"');
+    expect(html).not.toContain("@ 交给影伴");
     expect(html).toContain("m2-theater-scroll");
     expect(html).not.toContain("片源详情");
 
@@ -681,10 +683,12 @@ describe("MediaDetailSheet theater layout & acquisition", () => {
     expect(html).toContain('checked="" value="ms_115"');
     expect(html).toContain("光鸭 · 4K · 10.0 GB");
     expect(html).not.toContain("(private)");
-    capturedActions.get("@ 交给影伴")?.();
+    const chat = capturedActions.get("聊聊这部");
+    expect(chat).toBeTypeOf("function");
+    chat!();
     expect(closeMediaSheet).not.toHaveBeenCalled();
-    expect(dismissForNavigation).toHaveBeenCalledBefore(routerPush);
-    expect(routerPush).toHaveBeenCalledWith(`/cue?${new URLSearchParams({ media: "157336:movie", title: "星际穿越", year: "2014", w: "cs_115" })}`);
+    expect(dismissForNavigation).not.toHaveBeenCalled();
+    expect(routerPush).not.toHaveBeenCalled();
   });
 
   it("sends a season-qualified _s1 candidate ID for one-click series acquisition", async () => {

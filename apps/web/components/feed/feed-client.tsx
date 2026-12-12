@@ -1,13 +1,17 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useContext, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import { ChevronRight, Film } from "lucide-react";
+import { activeRunLabel } from "../../lib/activity-season-label";
+import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { requestSeriesAction, requestTrackingAction } from "../../app/actions";
 import type { CueBrainDocRecord } from "../../lib/cue/brain-files";
 import { isDemoModeClient } from "../../lib/demo-mode";
 import { recordDemoAcquisition } from "../../lib/demo-session";
 import type { CollectionView } from "../../lib/feed/collections";
 import type { FeedPageData } from "../../lib/feed/feed-server-data";
-import { useCinemaOverlay } from "../cinema-overlay-context";
+import { ACTIVITY_REFRESH_EVENT, ActiveRunsContext, useCinemaOverlay } from "../cinema-overlay-context";
 import { CollectionDrawer } from "./collection-drawer";
 import { CurationStream, type DirectAcquireTarget } from "./curation-stream";
 import { FeedSideChat, type SideChatTopic } from "./feed-side-chat";
@@ -15,6 +19,49 @@ import { TrackingTimeline } from "./tracking-timeline";
 
 function mediaNamespaceKey(mediaType: string, tmdbId: number): string {
   return `${mediaType === "movie" ? "movie" : "tv"}:${tmdbId}`;
+}
+
+function ActiveRequests() {
+  const runs = useContext(ActiveRunsContext);
+  const { openMediaSheet } = useCinemaOverlay();
+  const router = useRouter();
+  useEffect(() => {
+    const refreshCompleted = (event: Event) => {
+      if ((event as CustomEvent).detail?.source === "completed") router.refresh();
+    };
+    window.addEventListener(ACTIVITY_REFRESH_EVENT, refreshCompleted);
+    return () => window.removeEventListener(ACTIVITY_REFRESH_EVENT, refreshCompleted);
+  }, [router]);
+
+  if (!runs.length) return null;
+  return (
+    <section aria-label="正在处理" className="flex flex-col gap-1">
+      <h2 className="m-0 mb-2 text-[21px] font-semibold tracking-tight">正在处理</h2>
+      {runs.map(run => {
+        const poster = tmdbImageUrl(run.posterPath);
+        const label = activeRunLabel(run);
+        const state = run.status === "queued" ? (run.queuePosition ? `排队第 ${run.queuePosition} 位` : "已排队")
+          : run.progress?.activity || "核对片源中";
+        return (
+          <button type="button" key={run.runId} onClick={() => openMediaSheet({ tmdbId: run.tmdbId, mediaType: run.type, seasonNumber: run.requestSeason })}
+            className="-mx-2 flex cursor-pointer items-center gap-4 rounded-xl p-2 text-left transition-colors hover:bg-[var(--m2-paper-2)]">
+            {poster ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={poster} alt="" className="h-[69px] w-[46px] shrink-0 rounded-md object-cover" />
+            ) : <Film size={26} aria-hidden="true" />}
+            <span className="min-w-0 flex-1">
+              <span className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                <strong className="text-[16px] font-semibold">{run.title}</strong>
+                {label && <span className="m2-tabular text-[13px] text-[var(--m2-ink-2)]">{label}</span>}
+              </span>
+              <span className="mt-1.5 block text-[13px] text-[var(--m2-ink-2)]">{state}</span>
+            </span>
+            <ChevronRight size={17} className="shrink-0 text-[var(--m2-ink-3)]" aria-hidden="true" />
+          </button>
+        );
+      })}
+    </section>
+  );
 }
 
 export function FeedClient({ initialData }: { initialData: FeedPageData }) {
@@ -171,6 +218,7 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
         }`}
       >
         <div className="min-w-0 flex-1 flex flex-col gap-12">
+          <ActiveRequests />
           <TrackingTimeline days={initialData.timelineDays} isDemo={isDemo} />
 
           <div className="border-t border-[var(--m2-rule-subtle)] pt-10">

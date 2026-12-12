@@ -2,10 +2,16 @@
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
+import type { ActivityActiveRun } from "../lib/activity-view";
+
+// The activity island is the single polling owner. The feed reuses its current snapshot.
+export const ActiveRunsContext = createContext<readonly ActivityActiveRun[]>([]);
+
 export interface MediaSheetTarget {
   tmdbId: number;
   mediaType?: "movie" | "tv" | "anime";
   autoPlay?: boolean;
+  seasonNumber?: number | undefined;
 }
 
 interface CinemaOverlayContextValue {

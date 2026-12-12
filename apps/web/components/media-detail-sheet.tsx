@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import * as Popover from "@radix-ui/react-popover";
@@ -31,8 +31,10 @@ import type { LocalSubtitleClientItem } from "../lib/subtitle-api-auth";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { Button } from "./ui/button";
-import { useCinemaOverlay, type MediaSheetTarget } from "./cinema-overlay-context";
+import { ACTIVITY_REFRESH_EVENT, useCinemaOverlay, type MediaSheetTarget } from "./cinema-overlay-context";
 import type { CinemaWebPlayerHandle, CinemaWebPlayerSyncInfo, MediaSourceOption } from "./cinema-web-player";
+import { CueFace } from "./mediary-brand";
+import type { SideChatTopic } from "./feed/feed-side-chat";
 import { EpisodeGuide } from "./media-sheet/episode-guide";
 import {
   episodeNumFromCode,
@@ -171,6 +173,10 @@ interface ActivePlayTarget {
   startSeconds: number;
 }
 
+const TitleChat = dynamic(() => import("./feed/feed-side-chat").then((module) => module.FeedSideChatSession), {
+  loading: () => <div className="m-auto" role="status"><CueFace size={42} /><span className="sr-only">打开影伴…</span></div>,
+});
+
 export function MediaDetailSheet({
   storageId,
   initialPayload = null,
@@ -179,7 +185,18 @@ export function MediaDetailSheet({
   initialPayload?: MediaSheetResponse | null;
 }) {
   const router = useRouter();
-  const { mediaTarget, closeMediaSheet, dismissMediaSheetForNavigation, refreshActivity, showToast } = useCinemaOverlay();
+  const { mediaTarget, closeMediaSheet, refreshActivity, showToast } = useCinemaOverlay();
+  const [chat, setChat] = useState<SideChatTopic | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const returnPoint = useRef<{ trigger: HTMLButtonElement; scrollTop: number } | null>(null);
+  useLayoutEffect(() => {
+    if (chat || !returnPoint.current) return;
+    const { trigger, scrollTop } = returnPoint.current;
+    returnPoint.current = null;
+    if (!trigger?.isConnected) return;
+    if (scrollRef.current) scrollRef.current.scrollTop = scrollTop;
+    trigger.focus({ preventScroll: true });
+  }, [chat]);
   const [loading, setLoading] = useState(false);
   const [payload, setPayload] = useState<MediaSheetResponse | null>(initialPayload);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -325,6 +342,8 @@ export function MediaDetailSheet({
 
   useEffect(() => {
     openSessionSeqRef.current += 1;
+    returnPoint.current = null;
+    setChat(null);
     setBusyAction(null);
     if (!mediaTarget) {
       setPlayMenuOpen(false);
@@ -360,7 +379,9 @@ export function MediaDetailSheet({
       .then((json) => {
         if (!alive) return;
         setPayload(json);
-        setActiveSeason(pickInitialSeasonNumber(json));
+        const selectedSeason = mediaTarget.seasonNumber;
+        setActiveSeason(selectedSeason && json.view.kind === "tv" && json.view.seasons.some(s => s.seasonNumber === selectedSeason)
+          ? selectedSeason : pickInitialSeasonNumber(json));
         const mt: "movie" | "tv" | "anime" =
           json.view.kind === "movie" ? "movie" : (json.view.mediaType ?? "tv");
         fetchSubtitleDetails(json.view.tmdbId, mt, json.isDemo);
@@ -383,6 +404,13 @@ export function MediaDetailSheet({
       ? "movie"
       : (view.mediaType ?? "tv")
     : "movie";
+
+  useEffect(() => {
+    if (!view?.acquiring) return;
+    const onChange = () => reloadMediaSheet();
+    window.addEventListener(ACTIVITY_REFRESH_EVENT, onChange);
+    return () => window.removeEventListener(ACTIVITY_REFRESH_EVENT, onChange);
+  }, [view?.acquiring, reloadMediaSheet]);
 
   const currentSessionKey = view ? `${openSessionSeqRef.current}:${mediaType}:${view.tmdbId}` : null;
   const indexAttemptSettled = Boolean(currentSessionKey && indexSettledSessionKey === currentSessionKey);
@@ -947,6 +975,28 @@ export function MediaDetailSheet({
     };
   }, [allObtainedMissingOnDrive, isTracked, payload?.genres, payload?.progressByEpisode, payload?.runtimeMinutes, view]);
 
+  const discuss = (trigger: HTMLButtonElement, episodeNumber?: number) => {
+    if (!view) return;
+    const seasonNumber = currentSeasonObj?.seasonNumber;
+    const episode = currentSeasonObj?.episodes.find(ep => episodeNumFromCode(ep.episodeCode) === episodeNumber);
+    returnPoint.current = { trigger, scrollTop: scrollRef.current?.scrollTop ?? 0 };
+    setChat({
+      sessionKey: `detail:${currentSessionKey}:${seasonNumber ?? ""}:${episodeNumber ?? ""}`,
+      title: view.title,
+      mediaContext: {
+        tmdbId: view.tmdbId, mediaType, title: view.title.slice(0, 160),
+        ...(view.year > 0 ? { year: view.year } : {}),
+        ...(seasonNumber && seasonNumber > 0 ? { seasonNumber, episodeNumber } : {}),
+      },
+      posterPath: view.posterPath,
+      subtitle: episode?.realTitle ?? undefined,
+      starterPrompts: view.kind === "movie"
+        ? ["不剧透，聊聊这部的看点", "还有气质相近的电影吗？"]
+        : episodeNumber ? ["这集有别的片源吗？", "帮我回顾一下前情"]
+          : ["看看最新一集有没有资源", "帮我回顾一下前情"],
+    });
+  };
+
   const navigateToEnablePlayback = useCallback(() => {
     handleCloseSheet();
     const qs = new URLSearchParams({ tab: "playback" });
@@ -959,8 +1009,19 @@ export function MediaDetailSheet({
   }, [showToast]);
 
   return (
-    <Dialog open={mediaTarget !== null} onOpenChange={(open) => (!open ? handleCloseSheet() : undefined)}>
-      <DialogContent size="theater" data-testid="media-detail-sheet" className="flex flex-col p-0">
+    <Dialog open={mediaTarget !== null} onOpenChange={(open) => {
+      if (!open) {
+        if (chat) setChat(null);
+        else handleCloseSheet();
+      }
+    }}>
+      <DialogContent
+        size="theater"
+        data-testid="media-detail-sheet"
+        className={chat
+          ? "flex h-[min(88dvh,920px)] w-[min(1480px,calc(100vw-32px))] flex-row p-0 max-md:h-[92dvh]"
+          : "flex flex-col p-0"}
+      >
         <DialogTitle className="sr-only">{view?.title ?? "影片详情"}</DialogTitle>
 
         {loading ? (
@@ -977,7 +1038,7 @@ export function MediaDetailSheet({
             </Button>
           </div>
         ) : (
-          <div className="flex-1 overflow-y-auto m2-theater-scroll">
+          <div ref={scrollRef} className={`m2-theater-scroll min-w-0 flex-1 overflow-y-auto${chat ? " max-lg:invisible" : ""}`}>
             {/* Wide Theater Backdrop Banner */}
             <div
               className={`relative bg-[var(--m2-paper-2)] ${
@@ -1291,18 +1352,11 @@ export function MediaDetailSheet({
                 <Button
                   variant="secondary"
                   className="w-full justify-center sm:w-auto"
-                  onClick={() => {
-                    dismissMediaSheetForNavigation();
-                    const qs = new URLSearchParams({
-                      media: `${view.tmdbId}:${mediaType}`,
-                      title: view.title,
-                      ...(view.year > 0 ? { year: String(view.year) } : {}),
-                      ...(storageId ? { w: storageId } : {}),
-                    });
-                    router.push(`/cue?${qs.toString()}`);
-                  }}
+                  aria-label="聊聊这部"
+                  aria-expanded={Boolean(chat)}
+                  onClick={(event) => chat ? setChat(null) : discuss(event.currentTarget)}
                 >
-                  <span className="truncate">@ 交给影伴</span>
+                  <CueFace size={23} /> 聊聊这部
                 </Button>
               </div>
 
@@ -1323,7 +1377,14 @@ export function MediaDetailSheet({
                   playbackIndexRepairable={Boolean(payload?.playbackIndex.repairable)}
                   isIndexingPlayback={isIndexingPlayback}
                   indexAttemptSettled={indexAttemptSettled}
-                  onSelectSeason={setActiveSeason}
+                  onSelectSeason={(seasonNumber) => {
+                    if (chat && seasonNumber !== activeSeason) {
+                      returnPoint.current = null;
+                      setChat(null);
+                    }
+                    setActiveSeason(seasonNumber);
+                  }}
+                  onDiscuss={(episodeNumber, trigger) => discuss(trigger, episodeNumber)}
                   onAcquireSeason={(seasonNumber) => void acquireSeason(seasonNumber)}
                   onPlayEpisode={(epTarget) => {
                     if (epTarget.rememberSource && epTarget.mediaSourceId && epTarget.embyItemId === webPlayItem?.embyItemId &&
@@ -1389,6 +1450,21 @@ export function MediaDetailSheet({
             </div>
           </div>
         )}
+        {chat && view && !loading ? (
+          <aside
+            aria-label={`和 Cue 聊《${chat.title}》`}
+            className="m2-film-chat flex min-h-0 flex-col bg-[var(--m2-paper)] max-lg:absolute max-lg:inset-0 lg:w-[clamp(370px,32vw,448px)] lg:shrink-0 lg:border-l lg:border-[var(--m2-rule-subtle)]"
+          >
+            <TitleChat
+              key={chat.sessionKey}
+              topic={chat}
+              storageId={storageId}
+              isDemo={Boolean(payload?.isDemo)}
+              onClose={() => setChat(null)}
+              onAction={reloadMediaSheet}
+            />
+          </aside>
+        ) : null}
       </DialogContent>
     </Dialog>
   );

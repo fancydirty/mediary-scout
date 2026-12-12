@@ -3,6 +3,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { FeedPageData, FeedTimelineDay } from "../../lib/feed/feed-server-data";
 
+vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
+
 vi.mock("next/link", () => ({
   default: ({ children, ...props }: Record<string, unknown>) =>
     createElement("a", props, children as never),
@@ -434,6 +436,7 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
             sessionKey: "ed:movie:329865",
             title: "降临",
             subtitle: "关联自《沙丘 2》",
+            mediaContext: { title: "降临", tmdbId: 329865, mediaType: "movie", year: 2016 },
             seedContext: "作品：《降临》",
             starterPrompts: ["不剧透聊聊看点"],
           },
@@ -443,7 +446,8 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
       ),
     );
 
-    expect(html).toContain("临时侧聊 · 不记入主对话");
+    expect(html).toContain("仅在这里聊");
+    expect(html).toContain("2016");
     expect(html).toContain("降临");
     expect(html).toContain("不剧透聊聊看点");
   });

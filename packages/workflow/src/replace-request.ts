@@ -684,10 +684,10 @@ function messageFor(messages: UserMessage[], episode: string): UserMessage | und
 
 // The mobile receiver prefixes order IDs with msg_order_. This purpose survives
 // sync, a worker restart and edits to the human-readable reason.
-function isCueFill(id: string) {
+export function isCueFill(id: string) {
   return id.startsWith("msg_cue_fill_") || id.startsWith("msg_order_cue_fill_");
 }
-function isCueEpisodeMessage(message: UserMessage) {
+export function isCueEpisodeMessage(message: UserMessage) {
   return isCueFill(message.id) || message.id.startsWith("msg_cue_replace_") || message.id.startsWith("msg_order_cue_replace_");
 }
 

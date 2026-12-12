@@ -3477,7 +3477,7 @@ function syncOption(): { syncSeasonMetadata?: SeasonMetadataSync } {
   return sync ? { syncSeasonMetadata: sync } : {};
 }
 
-function tmdbSeasonMetadataSync(): SeasonMetadataSync | undefined {
+export function tmdbSeasonMetadataSync(): SeasonMetadataSync | undefined {
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER !== "tmdb") {
     return undefined;
   }
@@ -3674,6 +3674,7 @@ export async function getWorkerResourceProvider(
   provider: string | readonly string[] = "pan115",
   accountId = settings?.accountId ?? (settings ? undefined : DEFAULT_ACCOUNT_ID),
   repository?: WorkflowRepository,
+  options?: { readOnly?: boolean },
 ): Promise<ResourceProvider> {
   if (!isFakeWorkflowAdapter()) {
     settings ??= getAccountScopedSettings(accountId ?? DEFAULT_ACCOUNT_ID, repository);
@@ -3692,6 +3693,7 @@ export async function getWorkerResourceProvider(
             ...(item.networkClass ? { expectedNetworkClass: item.networkClass } : {}),
             ...(bearerToken ? { bearerToken } : {}),
             onSourceHealth: async (health) => {
+              if (options?.readOnly) return;
               const status = health.status === "healthy" ? "ok" : health.status === "degraded" ? "degraded" : "fault";
               await recordConnectorSearchHealth(repo, accountId, item.id, item.rev, status, health.message ?? health.reason)
                 .catch(() => undefined); // Health is advisory, not a search failure.
@@ -4171,17 +4173,20 @@ function replacementAdmission(repo: WorkflowRepository): ReplacementAcquisitionG
 
 export async function queueReplaceForWork(repo: WorkflowRepository, work: UserMessageScope, options?: {
   automatic?: boolean; messageId?: string; runLocal?: () => Promise<LocalReplaceResult>;
+  seasonNumber?: number; episodeTags?: readonly string[];
 }) {
   const runLocal = options?.runLocal ?? (() => queueReplaceRequest({ repository: repo, work, origin: "user",
     checkAcquisition: replacementAdmission(repo) }));
   return routeMediarySyncAcquisition({ repo, accountId: work.accountId, storageId: work.drive || null, runLocal,
     prepare: async () => {
       const state = (await repo.listTrackedSeasonStates({ accountId: work.accountId, connectedStorageId: work.drive || null }))
-        .find(s => userMessageDrive(s.connectedStorageId) === work.drive && s.title.id === work.titleKey);
+        .find(s => userMessageDrive(s.connectedStorageId) === work.drive && s.title.id === work.titleKey &&
+          (options?.seasonNumber === undefined || options.seasonNumber === s.season.seasonNumber));
       if (!state) return null;
       const { title, season } = state;
       return { op: "replace", target: { mediaType: title.type, tmdbId: title.tmdbId, title: title.title, candidateId: title.id,
-        seasonNumber: season.seasonNumber, ...(options?.messageId ? { replaceMessageId: options.messageId } : {}) },
+        seasonNumber: season.seasonNumber, ...(options?.episodeTags ? { episodeTags: options.episodeTags } : {}),
+        ...(options?.messageId ? { replaceMessageId: options.messageId } : {}) },
         ...(options?.automatic ? { automatic: true } : {}) };
     } });
 }
@@ -4222,12 +4227,20 @@ export async function executeMediarySyncAcquisition(repo: WorkflowRepository, ac
       return queueRemainingSeasonsLocal(target.tmdbId, drive.id, accountId, target.seasonNumbers);
     });
     case "replace": {
-      const state = (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: drive.id })).find(s =>
+      const states = (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: drive.id })).filter(s =>
         s.title.tmdbId === target.tmdbId && (s.title.type === "movie") === (target.mediaType === "movie"));
+      const requestedTags = normalizeEpisodeTags(target.episodeTags);
+      const scopedEpisode = target.mediaType !== "movie" && target.seasonNumber !== undefined && !!target.episodeTags?.length;
+      const state = scopedEpisode ? states.find(s => s.season.seasonNumber === target.seasonNumber) : states[0];
       if (!state) return { status: "unsupported", message: "这部作品尚未在该网盘上追踪。" };
+      if ((target.episodeTags?.length && !requestedTags.length) ||
+          (scopedEpisode && (target.episodeTags!.length !== requestedTags.length ||
+            requestedTags.some(code => !state.episodes.some(e => e.episodeCode === code))))) {
+        return { status: "unsupported", message: "这次请求的季集与当前片库不符，没有派单。" };
+      }
       const work = { accountId, drive: drive.id, titleKey: state.title.id };
       const explicitId = target.replaceMessageId?.trim() || undefined;
-      if (explicitId || ticket.note !== undefined) {
+      if (explicitId || ticket.note !== undefined || scopedEpisode) {
         const requestId = ticket.requestId?.trim();
         const deterministicId = explicitId ?? (requestId ? `msg_order_${requestId}` : undefined);
         let exact = deterministicId ? await repo.getUserMessage({ accountId, id: deterministicId }) : null;
@@ -4255,6 +4268,10 @@ export async function executeMediarySyncAcquisition(repo: WorkflowRepository, ac
           if (row.drive !== work.drive || row.titleKey !== work.titleKey) {
             return { status: "unsupported", message: "换源说明不属于该作品或网盘。" };
           }
+          if (requestedTags.length && target.mediaType !== "movie" &&
+              JSON.stringify(normalizeEpisodeTags(row.episodeTags).sort()) !== JSON.stringify([...requestedTags].sort())) {
+            return { status: "unsupported", message: "留言指定的集数与这次请求不一致，未执行。" };
+          }
           if (row.status === "done") return { status: "already_completed", workflowRunId: row.runId ?? null };
           if (row.status === "processing") {
             const localSnap = row.runId ? await repo.getWorkflowRunSnapshot(row.runId, accountId) : null;
@@ -4275,7 +4292,6 @@ export async function executeMediarySyncAcquisition(repo: WorkflowRepository, ac
           const note = ticket.note?.trim().slice(0, 500);
           if (explicitId && !note) return { status: "unsupported", message: "换源说明尚未同步到位，请稍后重试。" };
           const body = note || `请为《${state.title.title}》更换更清晰的画质或更稳定的片源版本`;
-          const requestedTags = normalizeEpisodeTags(target.episodeTags);
           const requestedTagsJson = JSON.stringify(requestedTags);
           const messages = await repo.listUserMessages(work);
           if (!messages.some(message => message.status === "pending" && message.body === body &&

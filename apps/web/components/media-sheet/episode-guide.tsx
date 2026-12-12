@@ -11,6 +11,7 @@ import type { EpisodePlaybackInfo } from "../../app/api/media/[tmdbId]/route";
 import type { TitleHubSeason } from "../../lib/library-catalog";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { Button } from "../ui/button";
+import { CueFace } from "../mediary-brand";
 import {
   currentShanghaiYear,
   episodeNumFromCode,
@@ -40,6 +41,7 @@ export interface EpisodeGuideProps {
   isIndexingPlayback: boolean;
   indexAttemptSettled?: boolean;
   onSelectSeason: (seasonNumber: number) => void;
+  onDiscuss?: (episodeNumber: number, trigger: HTMLButtonElement) => void;
   onAcquireSeason: (seasonNumber: number) => void;
   onPlayEpisode: (input: {
     embyItemId: string;
@@ -71,6 +73,7 @@ export function EpisodeGuide({
   isIndexingPlayback,
   indexAttemptSettled = false,
   onSelectSeason,
+  onDiscuss,
   onAcquireSeason,
   onPlayEpisode,
   onDemoPlay,
@@ -370,7 +373,7 @@ export function EpisodeGuide({
                 key={ep.episodeCode}
                 data-episode-code={ep.episodeCode}
                 data-episode-state={rowState}
-                className={`flex items-start gap-3.5 px-4 py-3.5 sm:items-center sm:gap-4 ${
+                className={`group/episode flex items-start gap-3 px-3 py-3.5 sm:items-center sm:gap-4 sm:px-4 ${
                   isUnaired ? "opacity-60" : ""
                 }`}
               >
@@ -417,7 +420,19 @@ export function EpisodeGuide({
                   ) : null}
                 </div>
 
-                <div className="flex shrink-0 items-center self-center">
+                <div className="flex shrink-0 flex-col items-end gap-2 self-center sm:flex-row sm:items-center">
+                  {onDiscuss && epNum > 0 ? (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      aria-label={`和 Cue 聊第 ${currentSeason.seasonNumber} 季第 ${epNum} 集`}
+                      title="聊聊这集"
+                      className="opacity-80 transition-opacity focus-visible:opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/episode:opacity-100"
+                      onClick={(event) => onDiscuss(epNum, event.currentTarget)}
+                    >
+                      <CueFace size={23} />
+                    </Button>
+                  ) : null}
                   {playable ? (
                     <Button
                       variant={isWatching ? "primary" : isWatched ? "ghost" : "secondary"}

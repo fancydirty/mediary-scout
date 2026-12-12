@@ -7,7 +7,9 @@ import {
   createIdGenerator,
   lastAssistantMessageIsCompleteWithApprovalResponses,
 } from "ai";
-import { ArrowUp, Loader2, RefreshCw, Sparkles, Square, X } from "lucide-react";
+import { ArrowUp, ArrowUpRight, Loader2, RefreshCw, Square, X } from "lucide-react";
+import { CueFace } from "../mediary-brand";
+import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import type { AskUserChoiceOption, AskUserChoiceOutput } from "../../lib/cue/cue-tools";
 import type { CueUIMessage } from "../../lib/cue/shared";
 import { useCinemaOverlay } from "../cinema-overlay-context";
@@ -20,7 +22,16 @@ export interface SideChatTopic {
   sessionKey: string;
   title: string;
   subtitle?: string | undefined;
-  seedContext: string;
+  mediaContext: {
+    tmdbId: number;
+    mediaType: "movie" | "tv" | "anime";
+    title: string;
+    year?: number | null | undefined;
+    seasonNumber?: number | undefined;
+    episodeNumber?: number | undefined;
+  };
+  posterPath?: string | null | undefined;
+  seedContext?: string | undefined;
   starterPrompts: string[];
 }
 
@@ -105,12 +116,14 @@ export function FeedSideChat({
   );
 }
 
-function FeedSideChatSession({
+export function FeedSideChatSession({
   topic,
   storageId,
   isDemo,
   onClose,
+  onAction,
 }: {
+  onAction?: () => void;
   topic: SideChatTopic;
   storageId?: string | undefined;
   isDemo: boolean;
@@ -124,8 +137,14 @@ function FeedSideChatSession({
   const pendingApprovalOverridesRef = useRef<Map<string, ApprovalDecisionOverrides>>(new Map());
   const pendingClientToolOutputIdsRef = useRef<Set<string>>(new Set());
 
-  const seedContextRef = useRef(topic.seedContext);
-  seedContextRef.current = topic.seedContext;
+  const topicRef = useRef(topic);
+  topicRef.current = topic;
+  const { seasonNumber, episodeNumber, year } = topic.mediaContext;
+  const poster = tmdbImageUrl(topic.posterPath);
+  const detail = [
+    year, seasonNumber && `第 ${seasonNumber} 季`, episodeNumber && `第 ${episodeNumber} 集`,
+    episodeNumber && topic.subtitle,
+  ].filter(Boolean).join(" · ");
   const storageIdRef = useRef(storageId);
   storageIdRef.current = storageId;
 
@@ -136,7 +155,8 @@ function FeedSideChatSession({
         prepareSendMessagesRequest: ({ messages: outgoing, trigger }) => {
           const base = {
             sideThread: true as const,
-            seedContext: seedContextRef.current,
+            seedContext: topicRef.current.seedContext?.slice(0, 1500),
+            mediaContext: topicRef.current.mediaContext,
             ...(storageIdRef.current ? { storageId: storageIdRef.current } : {}),
           };
 
@@ -288,7 +308,10 @@ function FeedSideChatSession({
         );
       });
     },
-    onFinish: () => {
+    onFinish: ({ message }) => {
+      if (message.parts.some(part => "output" in part &&
+        (part.type === "tool-acquireMovie" || part.type === "tool-acquireSeries" || part.type === "tool-replaceSource") &&
+        (part.output as { ok?: boolean } | null)?.ok)) onAction?.();
       pendingApprovalOverridesRef.current.clear();
       pendingClientToolOutputIdsRef.current.clear();
       refreshActivity();
@@ -298,9 +321,14 @@ function FeedSideChatSession({
   const isBusy = status === "submitted" || status === "streaming";
 
   useEffect(() => {
+    if (window.matchMedia("(pointer: fine)").matches) textareaRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  const following = useRef(true);
+  useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
+    if (following.current) el.scrollTop = el.scrollHeight;
   }, [messages, status]);
 
   useEffect(() => {
@@ -315,6 +343,7 @@ function FeedSideChatSession({
       const clean = raw.trim();
       if (!clean || isBusy) return;
       clearError();
+      following.current = true;
       setInput("");
       void sendMessage({ text: clean });
     },
@@ -343,62 +372,46 @@ function FeedSideChatSession({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* Header */}
-      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--m2-rule-subtle)] px-4 py-3.5">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]">
-              <Sparkles size={11} aria-hidden="true" />
-            </span>
-            <span className="truncate text-[14px] font-semibold text-[var(--m2-ink)]">
-              {topic.title}
-            </span>
-          </div>
-          <div className="mt-0.5 truncate pl-7 text-[11px] text-[var(--m2-ink-3)]">
-            临时侧聊 · 不记入主对话
-          </div>
+      <div className="flex shrink-0 items-center gap-3 px-5 py-4">
+        {poster ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img src={poster} alt="" className="h-[57px] w-[38px] shrink-0 rounded-md object-cover" />
+        ) : <CueFace size={35} />}
+        <div className="min-w-0 flex-1">
+          <h3 className="m-0 truncate text-base font-semibold text-[var(--m2-ink)]">{topic.title}</h3>
+          {detail ? <div className="m2-tabular mt-0.5 truncate text-xs text-[var(--m2-ink-2)]">{detail}</div> : null}
         </div>
-        <button
-          type="button"
-          aria-label="关闭侧聊"
-          onClick={onClose}
-          className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
-        >
-          <X size={15} aria-hidden="true" />
-        </button>
+        <Button variant="ghost" size="icon" aria-label="关闭侧聊" onClick={onClose}>
+          <X size={18} aria-hidden="true" />
+        </Button>
       </div>
-
-      {/* Messages area */}
       <div
         ref={scrollContainerRef}
-        className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-4"
+        onScroll={(event) => {
+          const el = event.currentTarget;
+          following.current = el.scrollHeight - el.clientHeight - el.scrollTop < 64;
+        }}
+        className="m2-theater-scroll flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain px-5 py-3"
       >
-        <div className="flex flex-col gap-3.5">
-          {topic.subtitle ? (
-            <div className="rounded-[14px] bg-[var(--m2-paper-2)]/70 px-3.5 py-2.5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-              {topic.subtitle}
+        {messages.length === 0 ? (
+          <div className="m-auto flex w-full max-w-[310px] flex-col items-center gap-3 py-4">
+            <CueFace size={62} />
+            <h4 className="m-0 text-[21px] font-semibold tracking-tight">想聊点什么？</h4>
+            {topic.subtitle && !episodeNumber ? (
+              <p className="m-0 line-clamp-3 text-center text-sm leading-relaxed text-[var(--m2-ink-2)]">{topic.subtitle}</p>
+            ) : null}
+            <div className="mt-2 flex w-full flex-col divide-y divide-[var(--m2-rule-subtle)]">
+              {topic.starterPrompts.map((prompt) => (
+                <button key={prompt} type="button" disabled={isBusy} onClick={() => submitPrompt(prompt)}
+                  className="group flex min-h-12 cursor-pointer items-center justify-between gap-2 border-x-0 border-t-0 bg-transparent px-1 py-3 text-left text-[14px] text-[var(--m2-ink-2)] transition-colors hover:text-[var(--m2-ink)]">
+                  {prompt}
+                  <ArrowUpRight size={16} aria-hidden="true" className="shrink-0 opacity-60 transition-transform motion-safe:group-hover:-translate-y-0.5 motion-safe:group-hover:translate-x-0.5" />
+                </button>
+              ))}
             </div>
-          ) : null}
-
-          {messages.length === 0 ? (
-            <div className="flex flex-col gap-2 pt-1">
-              <span className="text-xs text-[var(--m2-ink-3)]">点选快捷追问，或直接输入你的要求：</span>
-              <div className="flex flex-col items-start gap-2">
-                {topic.starterPrompts.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => submitPrompt(prompt)}
-                    className="cursor-pointer rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)]/80 px-3.5 py-2 text-left text-xs leading-relaxed text-[var(--m2-ink)] transition-colors hover:border-[var(--m2-rule-strong)] hover:bg-[var(--m2-paper-3)] disabled:opacity-50"
-                  >
-                    {prompt}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
+          </div>
+        ) : null}
+        <div className="flex flex-col gap-5">
           {messages.map((msg, idx) => {
             const isHistoricalAssistant =
               msg.role === "assistant" && messages.slice(idx + 1).some((later) => later.role === "user");
@@ -460,7 +473,7 @@ function FeedSideChatSession({
                   submitPrompt(
                     `帮我把《${choice.title}》（${choice.year}，${
                       choice.mediaType === "movie" ? "电影" : "剧集"
-                    }）加入获取队列，先发确认卡`,
+                    }）加入片库`,
                   );
                 }}
                 onUndoMemory={handleUndoMemory}
@@ -509,9 +522,9 @@ function FeedSideChatSession({
           e.preventDefault();
           submitPrompt(input);
         }}
-        className="shrink-0 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-3.5 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+        className="shrink-0 px-4 pt-3 pb-[max(0.85rem,env(safe-area-inset-bottom))]"
       >
-        <div className="flex items-end gap-2 rounded-[22px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] px-3 py-1.5">
+        <div className="m2-cue-input flex items-end gap-2 rounded-[25px] px-2.5 py-2">
           <textarea
             ref={textareaRef}
             rows={1}
@@ -524,9 +537,9 @@ function FeedSideChatSession({
                 submitPrompt(input);
               }
             }}
-            placeholder="围绕当前影片问影伴…"
+            placeholder="和 Cue 聊聊…"
             aria-label="在临时侧聊向影伴提问"
-            className="m2-no-outline max-h-[120px] min-h-[34px] flex-1 resize-none border-0 bg-transparent py-1.5 text-[14px] leading-[20px] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
+            className="m2-no-outline max-h-[120px] min-h-[34px] min-w-0 flex-1 resize-none border-0 bg-transparent py-1.5 pl-1.5 text-base md:text-[15px] leading-[20px] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
           />
           {isBusy ? (
             <button
@@ -548,6 +561,7 @@ function FeedSideChatSession({
             </button>
           )}
         </div>
+        <div className="mt-2 text-center text-[11px] text-[var(--m2-ink-3)]">仅在这里聊，不加入日常对话</div>
       </form>
     </div>
   );

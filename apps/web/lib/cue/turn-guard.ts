@@ -13,6 +13,16 @@ export const VerifiedCueMediaSchema = z.object({
   posterPath: z.string().nullish(),
   backdropPath: z.string().nullish(),
   candidateId: z.string().optional(),
+  seasonNumber: z.number().int().positive().optional(),
+  episodeNumber: z.number().int().positive().optional(),
+  presentedRank: z.number().int().min(1).max(4).optional(),
+  lookup: z.object({
+    tmdbId: z.number().int().positive(), mediaType: z.enum(["tv", "anime"]),
+    seasonNumber: z.number().int().positive(), episodeNumber: z.number().int().positive(),
+    status: z.enum(["found", "empty", "inconclusive", "unavailable", "unconfigured", "offline", "unknown_episode"]),
+    count: z.number().int().nonnegative(), checkedAt: z.number().int().positive(),
+    obtained: z.boolean(), playable: z.boolean(), busy: z.boolean(), aired: z.boolean(),
+  }).optional(),
 });
 export type VerifiedCueMedia = z.infer<typeof VerifiedCueMediaSchema>;
 
@@ -29,7 +39,7 @@ export function parseCueMediaList(value: unknown): VerifiedCueMedia[] {
   });
 }
 
-type ReadTool = "queryLibrary" | "searchTmdb" | "searchPastConversations" | "webSearchMedia" |
+type ReadTool = "queryLibrary" | "searchTmdb" | "checkEpisodeResources" | "searchPastConversations" | "webSearchMedia" |
   "readWebPage" | "inspectDrivesAndQueue"; // Workspace views are live reads, never memoize a stale token.
 
 export function cueMediaFromReadResult(name: string, output: unknown): VerifiedCueMedia[] {
@@ -61,6 +71,8 @@ function readKey(name: ReadTool, input: Record<string, unknown>): string {
       return JSON.stringify([name, text(input.keyword), input.mediaType ?? "all", input.onlyUnwatched ?? false, input.limit ?? 10]);
     case "inspectDrivesAndQueue":
       return name;
+    case "checkEpisodeResources":
+      return JSON.stringify([name, input.tmdbId, input.seasonNumber, input.episodeNumber ?? "latest"]);
     case "readWebPage": {
       const rawUrl = String(input.url).trim();
       try {
@@ -134,6 +146,7 @@ export function createCueTurnGuard(options?: {
     get tainted() { return tainted; },
     taint() { tainted = true; },
     getFreshMedia: () => [...freshMedia.values()],
+    getVerifiedMedia: () => [...verified.values()],
     rememberApprovalMedia: (media: VerifiedCueMedia) => approvalMedia.set(cueMediaKey(media), media),
     getApprovalMedia: () => [...approvalMedia.values()],
     async verifyMedia(input: Pick<VerifiedCueMedia, "tmdbId" | "mediaType">) {

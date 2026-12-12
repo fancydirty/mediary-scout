@@ -102,6 +102,7 @@ import {
   ensureDemoSeeded,
   getAccountScopedSettings,
   getActiveWorkspaceScope,
+  isRemoteRequest,
   getCurrentAccountId,
   getSessionSecret,
   getWorkflowRepository,
@@ -152,6 +153,8 @@ const FocusedMediaContextSchema = z.object({
   mediaType: z.enum(["movie", "tv", "anime"]),
   title: z.string().trim().max(160).optional(),
   year: z.number().int().min(1).max(9999).nullish(),
+  seasonNumber: z.number().int().min(1).max(99).optional(),
+  episodeNumber: z.number().int().min(1).max(9999).optional(),
 });
 
 type FocusedMediaContext = z.infer<typeof FocusedMediaContextSchema>;
@@ -178,6 +181,10 @@ const SIDE_THREAD_WINDOW_CAP = 16;
 // only the server-produced evidence prevents a forged tool output from verifying an ID.
 function sideMediaSignature(key: string, accountId: string, payload: string) {
   return createHmac("sha256", key).update(JSON.stringify(["cue-side-media-v1", accountId, payload])).digest();
+}
+
+function sideTurnProof(key: string, accountId: string, user: CueUIMessage) {
+  return createHmac("sha256", key).update(JSON.stringify(["cue-side-turn-v1", accountId, user.id, extractUserPlainText(user)])).digest("base64url");
 }
 
 function readSideMediaReceipt(key: string, accountId: string, metadata: unknown): VerifiedCueMedia[] {
@@ -1118,6 +1125,7 @@ export async function POST(request: NextRequest) {
   let focusedSnapshot: Awaited<ReturnType<typeof buildCueFocusedMediaSnapshot>> | undefined;
   const sideMediaKey = isSideThread ? await getSessionSecret() : undefined;
   const sideMediaByMessage = new Map<string, VerifiedCueMedia[]>();
+  const verifiedSideUsers = new Set<CueUIMessage>();
 
   if (isSideThread) {
     // ---- Ephemeral Side-Chat Isolation (§3.3) ----
@@ -1161,6 +1169,11 @@ export async function POST(request: NextRequest) {
         const id = typeof rawMsg.id === "string" && rawMsg.id.trim()
           ? rawMsg.id.trim().slice(0, 120) : generateAssistantMessageId();
         if (sideMediaKey) sideMediaByMessage.set(id, readSideMediaReceipt(sideMediaKey, accountId, rawMsg.metadata));
+        const previousUser = canonicalMessages.at(-1);
+        if (sideMediaKey && previousUser?.role === "user" &&
+            (rawMsg.metadata as { cueTurnProof?: unknown } | null)?.cueTurnProof === sideTurnProof(sideMediaKey, accountId, previousUser)) {
+          verifiedSideUsers.add(previousUser);
+        }
         canonicalMessages.push({
           id,
           role: "assistant",
@@ -1359,6 +1372,7 @@ export async function POST(request: NextRequest) {
         // an approval or askUserChoice continuation cannot reopen write tools.
         cleanParts.push({ type: CUE_FOCUSED_MEDIA_PART, data: {
           tmdbId: focused.tmdbId, mediaType: focused.mediaType,
+          seasonNumber: focusedSnapshot.media.seasonNumber, episodeNumber: focusedSnapshot.media.episodeNumber,
           ...(focusedSnapshot.untrustedContext ? { untrustedHints: true } : {}),
         } });
       }
@@ -1424,7 +1438,13 @@ export async function POST(request: NextRequest) {
     // continuations; expose only the verified snapshot there.
     const untrustedFocusedContext = !isSideThread ? focusedSnapshot?.untrustedContext : undefined;
     const availableSubtitleAttachmentIds = collectRecentSubtitleAttachmentIds(canonicalMessages);
+    const newUserTurn = !!lastUser && latest?.role === "user" && explicitMode !== "regenerate" &&
+      !isApprovalContinuation && !isToolOutputContinuation;
+    const previousAssistant = workingSlice.slice(0, -1).reverse().find(m => m.role === "assistant");
+    const previousEvidence = !previousAssistant ? [] : isSideThread ? sideMediaByMessage.get(previousAssistant.id) ?? []
+      : cueMediaFromStoredParts(previousAssistant.role, previousAssistant.parts);
     const baseSystemPrompt = buildCueSystemPrompt({
+      direct: newUserTurn,
       workspaceFiles,
       operationalLessons,
       threadState: isSideThread ? null : threadState,
@@ -1452,6 +1472,13 @@ export async function POST(request: NextRequest) {
     ]);
     const tools = createCueTools({
       activeUserText: extractUserPlainText(lastUser),
+      ...(newUserTurn ? { direct: {
+        id: lastUser.id, current: extractUserPlainText(lastUser),
+        previous: workingSlice.slice(0, -1).filter(m => m.role === "user" && (!isSideThread || verifiedSideUsers.has(m)))
+          .slice(-3).map(extractUserPlainText),
+        previousEvidence, focus: focusedMedia, model: () => model, signal: request.signal,
+        allowProxyStreams: !isRemoteRequest(request.headers),
+      } } : {}),
       turnGuard,
       repo,
       accountId,
@@ -1651,6 +1678,7 @@ export async function POST(request: NextRequest) {
             createdAt: startedAtIso,
             channel: "web" as const,
             ...(inputTokens !== undefined ? { inputTokens } : {}),
+            ...(sideMediaKey && lastUser ? { cueTurnProof: sideTurnProof(sideMediaKey, accountId, lastUser) } : {}),
             ...(sideMediaKey && payload ? {
               cueMediaReceipt: `${payload}.${sideMediaSignature(sideMediaKey, accountId, payload).toString("base64url")}`,
             } : {}),

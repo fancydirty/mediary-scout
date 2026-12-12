@@ -7,6 +7,7 @@ import {
 } from "@media-track/workflow";
 import {
   advanceHlcLocal, base64UrlToBytes, bytesToBase64Url, canonicalJsonStringify, deriveDeviceSlot, deriveVaultKeys, deviceLogicalKey,
+  CUE_QUERY_PREFIX, cueAnswerKey, cueQueryKey, parseCueQuery, readCueAnswer,
   formatMasterSyncKey, formatSyncPairingUri, generateMasterSyncKey, isTicketClaimLive, mergeSyncEnvelope,
   MediarySyncHttpClient, parseMasterSyncKeyOrUri, releaseLease, runSyncCycle, SyncDeviceEvictedError, SyncDeviceLimitError,
   SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError, tryAcquireOrRenewLease, type DevicePayload, type LeaseGrant, type SyncEnvelope,
@@ -609,6 +610,43 @@ async function recordCycleFailure(ctx: AccountContext, config: LocalConfig, erro
   return result;
 }
 
+// A viewer asks for facts about one tracked episode. This never claims an
+// acquisition ticket and only the addressed primary may answer. No polling job
+// survives a disconnect. A later query replaces this device's previous slot.
+async function answerCueQueries(ctx: AccountContext, config: LocalConfig) {
+  if (config.role !== "primary" || platformKind() === "mobile" || isDemoMode()) return false;
+  const rows = await syncRows(ctx);
+  const pending = rows.filter(r => r.coll === "setting" && r.logicalKey.startsWith(CUE_QUERY_PREFIX));
+  if (!pending.length) return false;
+  const peers = new Set(rows.map(deviceProfile).filter(d => d && !d.evictedAt).map(d => d!.deviceId));
+  const read = (json: string) => JSON.parse(json) as SyncEnvelope<{ value: string }>;
+  let changed = false;
+  for (const row of pending) {
+    const envelope = read(row.envelopeJson);
+    const sender = envelope.deviceId;
+    if (envelope.deleted || !peers.has(sender) || sender === config.deviceId || row.logicalKey !== cueQueryKey(sender)) continue;
+    const query = parseCueQuery(envelope.payload?.value, config.deviceId, Date.now());
+    if (!query) continue;
+    const logicalKey = cueAnswerKey(sender);
+    const prior = rows.find(r => r.coll === "setting" && r.logicalKey === logicalKey);
+    const prev = prior && read(prior.envelopeJson);
+    if (prev?.deviceId === config.deviceId && readCueAnswer(prev.payload?.value, query)) continue;
+    const { checkCueResources } = await import("../cue/resource-check");
+    const result = await checkCueResources({ ...ctx, target: query, allowProxyStreams: false, nativePlayback: true });
+    const { raw, config: live } = await readConfig(ctx);
+    if (!raw || !sameGroup(live, config)) return changed;
+    const reply = "checkedAt" in result ? result : { tmdbId: query.tmdbId, mediaType: query.mediaType,
+      seasonNumber: query.seasonNumber, episodeNumber: query.episodeNumber, status: result.status, checkedAt: Date.now(),
+      count: 0, busy: false, obtained: false, playable: false, aired: false };
+    const clock = live.hlc && live.hlc > (prev?.hlc ?? "") ? live.hlc : prev?.hlc;
+    await commitRuntimeRecord({ ...ctx, expectedConfig: raw, coll: "setting", prior, remoteRev: prior?.remoteRev ?? 0,
+      acknowledged: false, envelope: { logicalKey, deviceId: config.deviceId, deleted: false,
+        hlc: advanceHlcLocal(clock, Date.now(), config.deviceId), payload: { value: JSON.stringify({ ...reply, requestId: query.requestId }) } } });
+    changed = true;
+  }
+  return changed;
+}
+
 async function cycle(ctx: AccountContext, primaryOnly = false): Promise<SyncActionResult> {
   const config = await configOf(ctx);
   if (!config?.enabled || (primaryOnly && config.role !== "primary")) return notEnabled();
@@ -618,7 +656,8 @@ async function cycle(ctx: AccountContext, primaryOnly = false): Promise<SyncActi
     const active = await syncReplica(ctx, config, conn);
     if (active.role === "primary") await renew(ctx, active, conn);
     const latest = (await configOf(ctx))!;
-    if (await reconcileOrderTickets(await orderRuntime(ctx, latest, conn))) await syncReplica(ctx, latest, conn);
+    const ordersChanged = await reconcileOrderTickets(await orderRuntime(ctx, latest, conn));
+    if (await answerCueQueries(ctx, latest) || ordersChanged) await syncReplica(ctx, latest, conn);
     return success(ctx);
   } catch (error) {
     return recordCycleFailure(ctx, config, error);
