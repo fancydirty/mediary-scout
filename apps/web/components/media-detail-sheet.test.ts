@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { Children, isValidElement, type ComponentProps, type ReactElement, type ReactNode, type RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { requestTrackingAction } from "../app/actions";
@@ -7,6 +8,7 @@ import type { MediaSheetTarget } from "./cinema-overlay-context";
 import { MediaDetailSheet } from "./media-detail-sheet";
 import { EpisodeGuide } from "./media-sheet/episode-guide";
 import { Button } from "./ui/button";
+import { Dialog } from "./ui/dialog";
 
 vi.mock("next/dynamic", () => ({ default: () => "mock-player" }));
 vi.mock("next/navigation", () => ({ useRouter: () => router }));
@@ -48,10 +50,11 @@ function hookHarness() {
   }
   return {
     slot, memo, effect, slots,
-    render<T>(run: () => T) {
+    render<T>(run: () => T, attach?: (tree: T) => void) {
       current = this;
       cursor = 0;
       const tree = run();
+      attach?.(tree);
       for (const execute of pending.splice(0)) execute();
       return tree;
     },
@@ -128,8 +131,8 @@ let sheet: ReturnType<typeof hookHarness>;
 let player: ReturnType<typeof hookHarness>;
 const renderSheet = () => sheet.render(() => MediaDetailSheet({}));
 const renderPlayer = (props: CinemaWebPlayerProps) => player.render(() => CinemaWebPlayer(props));
-async function open(payload: MediaSheetResponse) {
-  overlay.mediaTarget = { tmdbId: payload.view.tmdbId, mediaType: payload.view.kind };
+async function open(payload: MediaSheetResponse, target?: Partial<MediaSheetTarget>) {
+  overlay.mediaTarget = { tmdbId: payload.view.tmdbId, mediaType: payload.view.kind, ...target };
   fetchMock.mockImplementation(async (url) => String(url).startsWith("/api/media/") ? Response.json(payload) : Response.json({}));
   renderSheet();
   await vi.advanceTimersByTimeAsync(0);
@@ -162,8 +165,101 @@ afterEach(() => {
 });
 
 describe("Theater playback and acquisitions", () => {
+  it("starts from the main play button and dismisses the video before the underlying details", async () => {
+    const details = await open(makePayload("movie"));
+    expect(playerElement(details)).toBeUndefined();
+    click(details, "立即播放");
+    const playing = renderSheet();
+    expect(playerElement(playing).props.itemId).toBe("mov_42");
+    const dialog = find<ComponentProps<typeof Dialog>>(playing, ({ type }) => type === Dialog)!;
+    dialog.props.onOpenChange!(false);
+    expect(playerElement(renderSheet())).toBeUndefined();
+    expect(overlay.closeMediaSheet).not.toHaveBeenCalled();
+  });
+
+  it("reserves unreleased movies and does not submit again while waiting for release", async () => {
+    const payload = makePayload("movie", false);
+    if (payload.view.kind !== "movie") throw Error();
+    payload.view.canReserve = true;
+    payload.view.releaseDate = "2100-01-01";
+    vi.mocked(requestTrackingAction).mockResolvedValueOnce({ status: "reserved", message: "已预定" });
+    click(await open(payload), "预约上映");
+    expect(requestTrackingAction).toHaveBeenCalledWith({ candidateId: "tmdb_movie_42", title: "Title", currentState: "can_reserve" });
+    payload.view.state = "reserved";
+    payload.view.canReserve = false;
+    const reserved = await open(payload);
+    expect(find<ComponentProps<"button">>(reserved, ({props}) => props.children === "等待上映")?.props.disabled).toBe(true);
+  });
+
+  it("never starts a different episode when the rail and refreshed title disagree", async () => {
+    const payload = makePayload("tv");
+    await open(payload, { autoPlay: true, seasonNumber: 1, episodeNumber: 2 });
+    expect(playerElement(renderSheet())).toBeUndefined();
+    expect(overlay.showToast).toHaveBeenCalledWith(expect.stringContaining("选择分集"));
+  });
+
+  it("reopening the same title never autoplays a file from the previous sheet while revalidating", async () => {
+    await fc.assert(fc.asyncProperty(fc.boolean(), fc.integer({ min: 1, max: 2 }), async (closeFirst, episodeNumber) => {
+      sheet.unmount();
+      sheet = hookHarness();
+      const target = { fromTimeline: true, seasonNumber: 1, episodeNumber };
+      await open(makePayload("tv"), target);
+      if (closeFirst) {
+        overlay.mediaTarget = null;
+        renderSheet();
+      }
+      const now = makePayload("tv");
+      if (now.view.kind !== "tv") throw Error();
+      now.view.seasons[0]!.episodes[episodeNumber - 1]!.allMissingOnDrive = true;
+      await open(now, { ...target, autoPlay: true });
+      expect(playerElement(renderSheet())).toBeUndefined();
+    }), { numRuns: 12 });
+  });
+
+  it("opens the specific arrival even when it differs from continue-watching", async () => {
+    const payload = makePayload("tv");
+    await open(payload, { autoPlay: true, fromTimeline: true, seasonNumber: 1, episodeNumber: 2 });
+    expect(playerElement(renderSheet()).props.itemId).toBe("ep_tv_42_1_2");
+  });
+
+  it.each([{ seasonNumber: 2, episodeNumber: 1 }, { seasonNumber: 1, episodeNumber: 3 }, { seasonNumber: 1 }])(
+    "requires a choice when a timeline row is stale or covers a batch (%j)", async focus => {
+      await open(makePayload("tv"), { autoPlay: true, fromTimeline: true, ...focus });
+      const sheet = renderSheet();
+      expect(playerElement(sheet)).toBeUndefined();
+      expect(find<ComponentProps<typeof Button>>(sheet, ({props}) => props.children === "选择分集")).toBeDefined();
+    },
+  );
+
+  it("switching seasons changes the primary button, including which episode it actually launches", async () => {
+    const payload = makePayload("tv");
+    if (payload.view.kind !== "tv") throw Error();
+    const s = payload.view.seasons[0]!;
+    payload.view.seasons.push({ ...s, seasonNumber: 2, episodes: [
+      { ...s.episodes[0]!, episodeCode: "S02E01", embyItemId: "ep_tv_42_2_1" },
+    ] });
+    payload.playbackTokens["ep_tv_42_2_1"] = "next";
+    const details = await open(payload);
+    find<ComponentProps<typeof EpisodeGuide>>(details, ({ type }) => type === EpisodeGuide)!.props.onSelectSeason(2);
+    click(renderSheet(), "播放 · 第 2 季第 1 集");
+    expect(playerElement(renderSheet()).props.itemId).toBe("ep_tv_42_2_1");
+  });
+
+  it("attaches a cold stream at commit, then seeks on its first metadata event", async () => {
+    click(await open(makePayload("movie")), "立即播放");
+    const props = { ...playerElement(renderSheet()).props, startSeconds: 71 };
+    const media = { src: "", currentTime: 0, duration: 240, textTracks: [] } as unknown as HTMLVideoElement;
+    const node = player.render(() => CinemaWebPlayer(props), tree => {
+      expect(videoProps(tree).src).toBeUndefined();
+      videoProps(tree).ref.current = media;
+    });
+    expect(media.src).toBe(props.url);
+    videoProps(node).onLoadedMetadata({ currentTarget: media });
+    expect(media.currentTime).toBe(71);
+  });
+
   it("hot-swaps the movie from the hero radio at the live position, preserving captions and pause", async () => {
-    click(await open(makePayload("movie")), "在网页中播放");
+    click(await open(makePayload("movie")), "立即播放");
     const active = playerElement(renderSheet());
     const props = { ...active.props, preferredSubSelection: { seq: 1, id: "chosen" } };
     renderPlayer(props);
@@ -200,7 +296,7 @@ describe("Theater playback and acquisitions", () => {
     expect(writeText).toHaveBeenLastCalledWith(stream);
     expect(overlay.showToast).toHaveBeenLastCalledWith("正在拉起 IINA（播放地址已同步复制）");
 
-    click(renderSheet(), "在网页中播放");
+    click(renderSheet(), "立即播放");
     const playerTree = renderPlayer(playerElement(renderSheet()).props);
     const webLink = getIinaLink(playerTree);
     expect(webLink.props.href).toBe(link.props.href);

@@ -1,6 +1,4 @@
 import {
-  PLAYBACK_TICKS_PER_SECOND,
-  isMeaningfulResumePosition,
   type PlaybackProgress,
   type TmdbEnrichmentKind,
 } from "@media-track/workflow";
@@ -12,6 +10,7 @@ import {
   getWorkflowRepository,
   notificationWindowSince,
 } from "./workflow-runtime";
+import { continuation, episodeInSeason, recentFirst, resumeSeconds, type SeasonEvidence } from "./episode-continuation";
 import { getInProgressTitles, getLibraryWall, type InProgressTitle, type LibraryWallEntry } from "./library-catalog";
 
 export interface CinemaHeroItem {
@@ -24,6 +23,10 @@ export interface CinemaHeroItem {
   backdropPath: string | null;
   metaLine: string;
   playable: boolean;
+  chooseEpisode?: boolean;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  isUpNext?: boolean;
   progressPercent: number;
   remainingLabel: string | null;
 }
@@ -63,7 +66,7 @@ const ACQUISITION_NOTICE_KINDS = new Set([
 ]);
 
 /**
- * Restrained attention-dot rule for `影伴 → 待确认` (`/cue`):
+ * Restrained attention-dot rule for the feed:
  * ONLY flag genuine human-actionable incidents within the last 7 days
  * (`transfer_failed` / `foreign_work_detected`). Routine `no_coverage` / `partial`
  * patrol outcomes stay visible inside `/feed` without permanently lighting up top-nav dots.
@@ -120,7 +123,7 @@ export interface CinemaLibraryData {
 
 function formatRemainingLabel(row: PlaybackProgress): string {
   if (row.durationTicks > row.positionTicks && row.durationTicks > 0) {
-    const mins = Math.max(1, Math.round((row.durationTicks - row.positionTicks) / 600_000_000));
+    const mins = Math.max(1, Math.ceil((row.durationTicks - row.positionTicks) / 600_000_000));
     if (mins >= 60) {
       const h = Math.floor(mins / 60);
       const m = mins % 60;
@@ -139,47 +142,6 @@ function calcPercent(row: PlaybackProgress): number {
 
 function mediaKey(type: string, tmdbId: number): string {
   return `${type === "movie" ? "movie" : "tv"}:${tmdbId}`;
-}
-
-function parseObtainedEpisodeCoord(
-  seasonNumberFallback: number | null,
-  ep: unknown,
-): { seasonNumber: number; episodeNumber: number } | null {
-  if (!ep || typeof ep !== "object") return null;
-  const rec = ep as {
-    obtained?: unknown;
-    episodeCode?: unknown;
-    seasonNumber?: unknown;
-    episodeNumber?: unknown;
-  };
-  if (rec.obtained !== true) return null;
-
-  if (typeof rec.episodeCode === "string") {
-    const code = rec.episodeCode.trim();
-    const fullMatch = /^S(\d+)E(\d+)$/i.exec(code);
-    if (fullMatch) {
-      const sNum = Number(fullMatch[1]);
-      const eNum = Number(fullMatch[2]);
-      if (sNum > 0 && eNum > 0) return { seasonNumber: sNum, episodeNumber: eNum };
-    }
-    const epOnlyMatch = /^E(\d+)$/i.exec(code);
-    if (epOnlyMatch && seasonNumberFallback !== null && seasonNumberFallback > 0) {
-      const eNum = Number(epOnlyMatch[1]);
-      if (eNum > 0) return { seasonNumber: seasonNumberFallback, episodeNumber: eNum };
-    }
-  }
-
-  if (typeof rec.episodeNumber === "number" && Number.isInteger(rec.episodeNumber) && rec.episodeNumber > 0) {
-    const sNum =
-      typeof rec.seasonNumber === "number" && Number.isInteger(rec.seasonNumber) && rec.seasonNumber > 0
-        ? rec.seasonNumber
-        : seasonNumberFallback;
-    if (sNum !== null && sNum > 0) {
-      return { seasonNumber: sNum, episodeNumber: rec.episodeNumber };
-    }
-  }
-
-  return null;
 }
 
 export function isCinemaEntryPlayable(
@@ -265,7 +227,7 @@ export function selectCinemaHeroEntries(
 /**
  * Assemble all live data for the Mediary 2.0 Cinema Library (`/`) from the real
  * repository: tracked titles, backdrops/overviews, playback progress (including Up Next),
- * recently added timestamps, active runs, and whether `影伴 → 待确认` has pending attention items.
+ * recently added timestamps, active runs and issues needing attention in the feed.
  */
 export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLibraryData> {
   const repository = getWorkflowRepository();
@@ -310,7 +272,9 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
   const enrichmentKeys: Array<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }> = [];
   const seenEnrichmentKeys = new Set<string>();
   const seasonKeyById = new Map<string, string>();
-  const obtainedMapByKey = new Map<string, Map<string, { seasonNumber: number; episodeNumber: number }>>();
+  const seasonsByKey = new Map<string, SeasonEvidence[]>();
+  const available = new Set<string>();
+  const seasonNumberById = new Map<string, number>();
 
   for (const state of states) {
     if (!state?.title) continue;
@@ -326,22 +290,15 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
       seasonKeyById.set(seasonId, key);
     }
 
-    const rawSeasonNumber = state.season?.seasonNumber;
-    const seasonNumberFallback =
-      typeof rawSeasonNumber === "number" && Number.isInteger(rawSeasonNumber) && rawSeasonNumber > 0
-        ? rawSeasonNumber
-        : null;
-    if (Array.isArray(state.episodes)) {
-      let epMap = obtainedMapByKey.get(key);
-      if (!epMap) {
-        epMap = new Map();
-        obtainedMapByKey.set(key, epMap);
-      }
-      for (const ep of state.episodes) {
-        const coord = parseObtainedEpisodeCoord(seasonNumberFallback, ep);
-        if (coord) {
-          epMap.set(`${coord.seasonNumber}:${coord.episodeNumber}`, coord);
-        }
+    if (state.season && state.title.type !== "movie") {
+      const n = state.season.seasonNumber;
+      seasonNumberById.set(state.season.id, n);
+      const seasons = seasonsByKey.get(key) ?? [];
+      seasons.push({ ...state.season, episodes: state.episodes });
+      seasonsByKey.set(key, seasons);
+      for (const episode of state.episodes) {
+        const e = episodeInSeason(episode.episodeCode, n);
+        if (e && episode.obtained) available.add(`${key}:${n}:${e}`);
       }
     }
 
@@ -373,16 +330,6 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
         originCountries,
       });
     }
-  }
-
-  const obtainedEpisodesByKey = new Map<string, Array<{ seasonNumber: number; episodeNumber: number }>>();
-  for (const [key, epMap] of obtainedMapByKey.entries()) {
-    obtainedEpisodesByKey.set(
-      key,
-      Array.from(epMap.values()).sort(
-        (a, b) => a.seasonNumber - b.seasonNumber || a.episodeNumber - b.episodeNumber,
-      ),
-    );
   }
 
   const seasonIds = Array.from(seasonKeyById.keys());
@@ -439,12 +386,18 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
     }
   };
 
+  // One remaining copy is enough. Never let a stale "obtained" flag overrule
+  // evidence that every indexed file for that exact episode has gone missing.
+  const present = new Map<string, boolean>();
   for (const copy of episodeCopies) {
-    if (copy.fileStatus === "missing_on_drive") continue;
     const key = seasonKeyById.get(copy.trackedSeasonId);
-    if (key && copy.recordedAt) {
-      bumpAddedAt(key, copy.recordedAt);
-    }
+    if (!key || (scope.connectedStorageId && scope.connectedStorageId !== copy.storageId)) continue;
+    const n = seasonNumberById.get(copy.trackedSeasonId);
+    const e = n ? episodeInSeason(copy.episodeCode, n) : null;
+    const slot = e ? `${key}:${n}:${e}` : key;
+    const exists = copy.fileStatus !== "missing_on_drive" && copy.fileIds.some(Boolean);
+    present.set(slot, exists || Boolean(present.get(slot)));
+    if (exists) bumpAddedAt(key, copy.recordedAt);
   }
 
   const wallKeys = new Set(rawWall.map((e) => mediaKey(e.type, e.tmdbId)));
@@ -484,19 +437,15 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
     }
   }
 
-  // Sort playback progress rows by recency (`lastPlayedAt` desc, then season desc, episode desc)
-  const sortedProgressRows = [...progressRows].sort((a, b) => {
-    const tA = a.lastPlayedAt ?? "";
-    const tB = b.lastPlayedAt ?? "";
-    if (tA !== tB) return tA > tB ? -1 : 1;
-    if (a.seasonNumber !== b.seasonNumber) return b.seasonNumber - a.seasonNumber;
-    return b.episodeNumber - a.episodeNumber;
-  });
-
+  const sortedProgressRows = [...progressRows].sort(recentFirst);
+  const historyByKey = new Map<string, PlaybackProgress[]>();
   const lastPlayedAtByKey = new Map<string, string>();
   const runtimeFromProgressByKey = new Map<string, number>();
   for (const row of sortedProgressRows) {
     const key = mediaKey(row.mediaType, row.tmdbId);
+    const history = historyByKey.get(key) ?? [];
+    history.push(row);
+    historyByKey.set(key, history);
     if (!lastPlayedAtByKey.has(key) && row.lastPlayedAt) {
       lastPlayedAtByKey.set(key, row.lastPlayedAt);
     }
@@ -544,96 +493,34 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
     (entry) => !inProgressKeys.has(mediaKey(entry.type, entry.tmdbId)) || isCinemaEntryPlayable(entry),
   );
 
-  // Build Continue Watching + Up Next rail (max 15 items):
-  // - Case A: Latest meaningful watch event is mid-episode/mid-movie -> resumable item (`isUpNext: false`)
-  // - Case B: Latest meaningful watch event is finished (`played` or >=95% duration) on a series ->
-  //   promote the first obtained episode strictly after `(seasonNumber, episodeNumber)` as Up Next (`isUpNext: true`).
-  //   If no subsequent episode is obtained yet, preserve anti-resurrection (never surface older half-watched rows).
-  const finishedLatestKeys = new Set<string>();
-  const seenLatestKeys = new Set<string>();
-  const bestResumableByKey = new Map<string, PlaybackProgress>();
-  const continueCandidates: CinemaContinueItem[] = [];
-
-  for (const row of sortedProgressRows) {
-    const key = mediaKey(row.mediaType, row.tmdbId);
-    if (finishedLatestKeys.has(key) || bestResumableByKey.has(key)) continue;
-
-    const isFinished = Boolean(
-      row.played || (row.durationTicks > 0 && row.positionTicks >= row.durationTicks * 0.95),
-    );
-    const isResumable =
-      !isFinished &&
-      row.positionTicks > 0 &&
-      isMeaningfulResumePosition(
-        row.positionTicks / PLAYBACK_TICKS_PER_SECOND,
-        row.durationTicks / PLAYBACK_TICKS_PER_SECOND,
-      );
-
-    if (!isFinished && !isResumable) {
+  const chooseEpisode = new Set<string>();
+  const continueByKey = new Map<string, CinemaContinueItem>();
+  for (const [key, history] of historyByKey) {
+    const entry = entryByKey.get(key);
+    if (!entry || !isCinemaEntryPlayable(entry)) continue;
+    const series = entry.type !== "movie";
+    const target = series ? continuation(history, seasonsByKey.get(key) ?? []) : null;
+    const row = history[0]!;
+    if (series && !target) continue;
+    const seasonNumber = target?.seasonNumber ?? row.seasonNumber;
+    const episodeNumber = target?.episodeNumber ?? row.episodeNumber;
+    const slot = series ? `${key}:${seasonNumber}:${episodeNumber}` : key;
+    if (series && (target?.mode === "choose" || !available.has(slot) || present.get(slot) === false)) {
+      chooseEpisode.add(key);
       continue;
     }
-
-    if (!seenLatestKeys.has(key)) {
-      seenLatestKeys.add(key);
-      if (isFinished) {
-        finishedLatestKeys.add(key);
-        const entry = entryByKey.get(key);
-        if (entry && entry.type !== "movie" && isCinemaEntryPlayable(entry)) {
-          const obtainedList = obtainedEpisodesByKey.get(key) ?? [];
-          const nextEp = obtainedList.find(
-            (ep) =>
-              ep.seasonNumber > row.seasonNumber ||
-              (ep.seasonNumber === row.seasonNumber && ep.episodeNumber > row.episodeNumber),
-          );
-          if (nextEp) {
-            continueCandidates.push({
-              tmdbId: entry.tmdbId,
-              title: entry.title,
-              subtitle: `${entry.title} · 第 ${nextEp.seasonNumber} 季第 ${nextEp.episodeNumber} 集`,
-              type: entry.type,
-              backdropPath: entry.backdropPath,
-              posterPath: entry.posterPath,
-              progressPercent: 0,
-              remainingLabel: `接着看第 ${nextEp.episodeNumber} 集`,
-              isUpNext: true,
-              seasonNumber: nextEp.seasonNumber,
-              episodeNumber: nextEp.episodeNumber,
-              lastPlayedAt: row.lastPlayedAt ?? null,
-            });
-          }
-        }
-        continue;
-      }
-    }
-
-    if (isResumable) {
-      bestResumableByKey.set(key, row);
-      const entry = entryByKey.get(key);
-      if (entry) {
-        continueCandidates.push({
-          tmdbId: entry.tmdbId,
-          title: entry.title,
-          subtitle:
-            entry.type === "movie"
-              ? entry.title
-              : `${entry.title} · 第 ${row.seasonNumber} 季第 ${row.episodeNumber} 集`,
-          type: entry.type,
-          backdropPath: entry.backdropPath,
-          posterPath: entry.posterPath,
-          progressPercent: calcPercent(row),
-          remainingLabel: formatRemainingLabel(row),
-          isUpNext: false,
-          seasonNumber: row.seasonNumber,
-          episodeNumber: row.episodeNumber,
-          lastPlayedAt: row.lastPlayedAt ?? null,
-        });
-      }
-    }
+    if (!series && (!resumeSeconds(row) || present.get(key) === false)) continue;
+    const isUpNext = target?.mode === "next";
+    continueByKey.set(key, {
+      tmdbId: entry.tmdbId, title: entry.title, type: entry.type,
+      subtitle: series ? `${entry.title} · 第 ${seasonNumber} 季第 ${episodeNumber} 集` : entry.title,
+      backdropPath: entry.backdropPath, posterPath: entry.posterPath,
+      progressPercent: isUpNext ? 0 : calcPercent(row),
+      remainingLabel: isUpNext ? `接着看第 ${episodeNumber} 集` : formatRemainingLabel(row),
+      isUpNext, seasonNumber, episodeNumber, lastPlayedAt: row.lastPlayedAt ?? null,
+    });
   }
-
-  const continueWatching = continueCandidates
-    .sort((a, b) => (b.lastPlayedAt ?? "").localeCompare(a.lastPlayedAt ?? ""))
-    .slice(0, HOME_RAIL_MAX_ITEMS);
+  const continueWatching = [...continueByKey.values()].slice(0, HOME_RAIL_MAX_ITEMS);
 
   // Build Recently Added rail (playable entries prioritized by real `addedAt` desc, fallback `releaseDate` desc, max 15)
   const recentlyAdded = posterEntries
@@ -660,7 +547,8 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
   const heroPool = selectCinemaHeroEntries(continueWatching, heroCandidates, 4);
 
   const heroItems: CinemaHeroItem[] = heroPool.map((entry) => {
-    const activeProg = bestResumableByKey.get(mediaKey(entry.type, entry.tmdbId)) ?? null;
+    const key = mediaKey(entry.type, entry.tmdbId);
+    const active = continueByKey.get(key);
     const playable = isCinemaEntryPlayable(entry);
     const typeLabel =
       entry.type === "movie"
@@ -669,24 +557,22 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
           ? `动画 · 共 ${entry.seasonCount} 季`
           : `剧集 · 共 ${entry.seasonCount} 季`;
     const stateLabel = formatCinemaHeroStateLabel(entry);
-    const defaultOverview = playable
-      ? entry.type === "movie"
-        ? `${entry.title} 已收进你的私人片库，点开即可直接播放。`
-        : `${entry.title} 已收进你的私人片库，点开即可直接播放或选择集数。`
-      : `${entry.title} 已加入追踪片单，点开可查看状态或发起获取。`;
-
     return {
       tmdbId: entry.tmdbId,
       title: entry.title,
       year: entry.year,
       type: entry.type,
-      overview: entry.overview.trim() || defaultOverview,
+      overview: entry.overview.trim(),
       posterPath: entry.posterPath,
       backdropPath: entry.backdropPath,
       metaLine: `${entry.year} · ${typeLabel} · ${stateLabel}`,
       playable,
-      progressPercent: activeProg ? calcPercent(activeProg) : 0,
-      remainingLabel: activeProg ? `已看 ${calcPercent(activeProg)}% · ${formatRemainingLabel(activeProg)}` : null,
+      ...(chooseEpisode.has(key) ? { chooseEpisode: true } : {}),
+      ...(active && entry.type !== "movie" && active.seasonNumber && active.episodeNumber ? {
+        seasonNumber: active.seasonNumber, episodeNumber: active.episodeNumber, isUpNext: Boolean(active.isUpNext),
+      } : {}),
+      progressPercent: active?.progressPercent ?? 0,
+      remainingLabel: active && !active.isUpNext ? `已看 ${active.progressPercent}% · ${active.remainingLabel}` : null,
     };
   });
 

@@ -48,7 +48,35 @@ export const FEED_TIMELINE_FUTURE_DAYS = 3;
 const SHANGHAI_OFFSET_MS = 8 * 3600 * 1000;
 const WEEKDAYS_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
 const MAX_FEED_SEASON_ENRICHMENT_WARM = 8;
-export interface FeedLandedItem {
+interface FeedPosition {
+  seasonNumber?: number;
+  episodeNumber?: number;
+}
+
+// Only canonical inventory codes can identify a playback target. A combined
+// batch may identify a season, but it doesn't pick an episode for the viewer.
+function feedPosition(season: number | null, codes: readonly string[]): FeedPosition {
+  let seasonNumber = season;
+  const episodes = new Set<number>();
+  let complete = true;
+  for (const code of codes) {
+    const match = /^(?:S(\d+))?E(\d+)$/i.exec(code.trim());
+    const s = match?.[1] ? Number(match[1]) : season;
+    const n = Number(match?.[2]);
+    if (s && seasonNumber && s !== seasonNumber) return {};
+    if (!s || !Number.isSafeInteger(s) || !n || !Number.isSafeInteger(n)) {
+      complete = false;
+      continue;
+    }
+    seasonNumber = s;
+    episodes.add(n);
+  }
+  if (!seasonNumber || !Number.isSafeInteger(seasonNumber) || seasonNumber < 1) return {};
+  if (!complete || episodes.size !== 1) return { seasonNumber };
+  return { seasonNumber, episodeNumber: [...episodes][0]! };
+}
+
+export interface FeedLandedItem extends FeedPosition {
   key: string;
   notificationId?: string | undefined;
   workflowRunId?: string | undefined;
@@ -92,7 +120,7 @@ export interface FeedAttentionItem {
   createdAt: string;
 }
 
-export interface FeedScheduledItem {
+export interface FeedScheduledItem extends FeedPosition {
   key: string;
   tmdbId: number;
   mediaType: "movie" | "tv" | "anime";
@@ -621,6 +649,8 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
         }
       }
 
+      const focus = resolvedMediaType === "movie" ? {} :
+        feedPosition(seasonNum, list.flatMap(item => item.report?.newlyObtained ?? []));
       const addedRanges = collapseToRanges(mergedNewlyCodes);
       const addedBadge = addedRanges.length > 0 ? addedRanges.join(" · ") : null;
 
@@ -818,19 +848,14 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
         if (anyReplaced) {
           const repLine =
             primaryRep?.lines.find((l) => l.trim() && !/^跨盘分布[：:]/.test(l.trim()))?.trim() ||
-            "已更换更高清片源版本";
+            "已更换片源";
           summary = repLine;
           statusNote = addedRanges.length > 0 ? repLine : null;
         } else if (anySeasonComplete) {
           statusNote = "全季已收齐";
           summary = addedBadge ? `新增 ${addedBadge} · 全季已收齐` : "全季已收齐";
         } else if (anyAcquired) {
-          summary =
-            resolvedMediaType === "movie"
-              ? "高清片源已就位"
-              : addedBadge
-                ? `新增 ${addedBadge}`
-                : "已入库可播放";
+          summary = resolvedMediaType !== "movie" && addedBadge ? `新增 ${addedBadge}` : "已入库";
         } else if (addedBadge) {
           if (missingBadge) {
             summary = `新增 ${addedBadge} · 仍缺 ${missingBadge}`;
@@ -848,6 +873,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
         }
 
         day.landed.push({
+          ...focus,
           key: `${dateKey}:${subjectKey}`,
           notificationId: latest.id,
           workflowRunId: latest.workflowRunId,
@@ -867,13 +893,9 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
           ...(missingRanges.length > 0 && retriableRunId ? { retriableRunId } : {}),
           driveLabels: [...driveBrands],
           sizeLabel,
-          playable: Boolean(
-            meta?.playable ||
-              anySeasonComplete ||
-              anyAcquired ||
-              anyInitWithFiles ||
-              addedRanges.length > 0,
-          ),
+          playable: focus.episodeNumber
+            ? unifiedObtainedEpisodeKeys.has(`${identity}|s${focus.seasonNumber}|e${focus.episodeNumber}`)
+            : Boolean(meta?.playable),
           createdAt: latest.createdAt,
         });
         continue;
@@ -1013,6 +1035,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
         title: string;
         posterPath: string | null;
         isMovie: boolean;
+        seasonNumber: number | null;
         codes: string[];
         obtainedByCode: Map<string, boolean>;
         episodeTitleByCode: Map<string, string>;
@@ -1049,6 +1072,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
           title: title.title,
           posterPath,
           isMovie: true,
+          seasonNumber: null,
           codes: [],
           obtainedByCode: new Map(),
           episodeTitleByCode: new Map(),
@@ -1095,6 +1119,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
           title: title.title,
           posterPath,
           isMovie: false,
+          seasonNumber: season.seasonNumber,
           codes: [],
           obtainedByCode: new Map(),
           episodeTitleByCode: new Map(),
@@ -1219,6 +1244,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
             : `更新 ${codeText}${epTitleSuffix}`;
 
       day.scheduled.push({
+        ...feedPosition(group.seasonNumber, group.codes),
         key: `${dateStr}:sched:${groupKey}`,
         tmdbId: group.tmdbId,
         mediaType: group.mediaType,

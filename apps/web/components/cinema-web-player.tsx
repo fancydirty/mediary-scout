@@ -98,7 +98,7 @@ export interface MediaSourceOption {
 
 export interface CinemaWebPlayerHandle {
   selectSource: (mediaSourceId: string) => boolean;
-  flushProgress: () => void;
+  flushProgress: (notifyUi?: boolean) => void;
 }
 
 export interface CinemaWebPlayerProps {
@@ -226,6 +226,10 @@ export function CinemaWebPlayer({
   const [portalContainer, setPortalContainer] = useState<HTMLDivElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [handoffOpen, setHandoffOpen] = useState(false);
+
+  useEffect(() => {
+    fullscreenShellRef.current?.focus({ preventScroll: true });
+  }, [itemId]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -539,8 +543,8 @@ export function CinemaWebPlayer({
 
   useImperativeHandle(ref, () => ({
     selectSource: selectPlaybackSource,
-    flushProgress: () => {
-      if (!videoRef.current?.ended) sendProgress("close", { keepalive: true, force: true });
+    flushProgress: (notifyUi = false) => {
+      if (!videoRef.current?.ended) sendProgress("close", { keepalive: true, force: true, notifyUi });
     },
   }));
 
@@ -847,7 +851,7 @@ export function CinemaWebPlayer({
       if (!v) return;
       const key = e.key.toLowerCase();
       if (key === " ") {
-        if (target?.closest("button, a, select, [role='dialog'], [data-radix-popper-content-wrapper]")) {
+        if (target?.closest("button, a, select, [role='slider'], [data-radix-popper-content-wrapper]")) {
           return;
         }
         e.preventDefault();
@@ -913,11 +917,19 @@ export function CinemaWebPlayer({
 
   const srcWithReload = reload?.url === url ? `${url}${url.includes("?") ? "&" : "?"}_r=${reload.nonce}` : url;
 
+  // Suspense may construct the detached <video> hundreds of milliseconds
+  // before it commits. A local stream can already fire loadedmetadata and
+  // autoplay in that gap. Attach the source only once the handlers are live.
+  useLayoutEffect(() => {
+    const video = videoRef.current;
+    if (video && video.src !== srcWithReload) video.src = srcWithReload;
+  }, [srcWithReload]);
+
   return (
     <div
       ref={fullscreenShellRef}
       data-testid="cinema-web-player"
-      className={`mb-6 overflow-hidden rounded-[16px] border border-[var(--m2-rule)] bg-black ${cueSizeClass}`}
+      className={`overflow-hidden bg-black outline-none ${cueSizeClass}`}
       onMouseMove={bumpControls}
       onKeyDown={handleKeyDown}
       tabIndex={0}
@@ -927,7 +939,6 @@ export function CinemaWebPlayer({
           {/* NOTE: NEVER set crossOrigin="use-credentials" — 115/123/Tianyi/Guangya 302 CDN redirects fail CORS */}
           <Video
             ref={videoRef}
-            src={srcWithReload}
             playsInline
             autoPlay={shouldAutoPlay}
             className="h-full w-full bg-black object-contain"
@@ -1196,10 +1207,7 @@ export function CinemaWebPlayer({
               <button
                 type="button"
                 aria-label="收起播放器"
-                onClick={() => {
-                  sendProgress("close", { keepalive: true, force: true, notifyUi: true });
-                  onClose();
-                }}
+                onClick={onClose}
                 className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-black/50 text-white/80 hover:bg-black/80 hover:text-white"
               >
                 <X size={14} />

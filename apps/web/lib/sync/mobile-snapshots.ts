@@ -117,7 +117,8 @@ async function buildFeed(repo: WorkflowRepository, accountId: string, storages: 
       if (!eligibleId(entry.tmdbId)) continue;
       const titleKey = feedTitleKey(entry.mediaType, entry.tmdbId);
       const common = { tmdbId: entry.tmdbId, titleKey, mediaType: entry.mediaType, title: text(entry.title) || "影视作品",
-        seasonNumber: validSeason(parseDisplaySeasonNumber(entry.seasonLabel)), posterPath: tmdbArtworkPath(entry.posterPath),
+        seasonNumber: entry.seasonNumber ?? null, ...(entry.episodeNumber ? { episodeNumber: entry.episodeNumber } : {}),
+        posterPath: tmdbArtworkPath(entry.posterPath),
         backdropPath: backdrops.get(titleKey) ?? null, createdAt: timestamp(entry.createdAt) ?? EPOCH };
       landed.push({ ...common, id: entry.notificationId ?? entry.key, dateIso: day.dateIso, summary: text(entry.summary, 280) || "已入库",
         addedBadge: optionalText(entry.addedEpisodeBadge), driveLabels: entry.driveLabels.slice(0, 6).map(label => text(label, 64)), sizeLabel: optionalText(entry.sizeLabel) });
@@ -137,7 +138,9 @@ async function buildFeed(repo: WorkflowRepository, accountId: string, storages: 
     }
     for (const entry of day.scheduled) if (eligibleId(entry.tmdbId)) {
       scheduled.push({ key: entry.key, dateIso: day.dateIso, titleKey: feedTitleKey(entry.mediaType, entry.tmdbId), tmdbId: entry.tmdbId,
-        mediaType: entry.mediaType, title: text(entry.title) || "影视作品", posterPath: tmdbArtworkPath(entry.posterPath), label: text(entry.label, 180), obtained: entry.obtained });
+        mediaType: entry.mediaType, ...(entry.seasonNumber ? { seasonNumber: entry.seasonNumber } : {}),
+        ...(entry.episodeNumber ? { episodeNumber: entry.episodeNumber } : {}),
+        title: text(entry.title) || "影视作品", posterPath: tmdbArtworkPath(entry.posterPath), label: text(entry.label, 180), obtained: entry.obtained });
     }
   }
 

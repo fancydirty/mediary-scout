@@ -105,10 +105,12 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
         const result =
           target.mediaType === "movie"
             ? await requestTrackingAction({
+                title: target.title,
                 candidateId: `tmdb_movie_${target.tmdbId}`,
                 ...(storageId ? { storageId } : {}),
               })
             : await requestSeriesAction({
+                title: target.title,
                 candidateId: `tmdb_tv_${target.tmdbId}_s1`,
                 storageId,
               });

@@ -143,8 +143,8 @@ describe("Mediary Sync runtime", () => {
     expect(digest).toMatchObject({ generatedAt: iso(-15_000), patrol: { checkedCount: 2, lastCheckedAt: iso(-240_000) },
       attention: [{ id: "drive_frozen:123:home-drive", kind: "drive_frozen", driveLabel: "家里云盘" },
         { id: "failed-test", kind: "transfer_failed", titleKey: "tv:43", driveKey: "123:home-drive" }],
-      landed: [{ id: "landed-test", titleKey: "tv:42", posterPath: "/poster.jpg", backdropPath: "/registered.jpg", driveLabels: ["123"], sizeLabel: expect.stringMatching(/^约 .* GB$/) }],
-      scheduled: [{ titleKey: "tv:44", dateIso: "2026-03-14", label: "更新 S01E02 · 回家", obtained: false }],
+      landed: [{ id: "landed-test", titleKey: "tv:42", seasonNumber: 1, episodeNumber: 1, posterPath: "/poster.jpg", backdropPath: "/registered.jpg", driveLabels: ["123"], sizeLabel: expect.stringMatching(/^约 .* GB$/) }],
+      scheduled: [{ titleKey: "tv:44", seasonNumber: 1, episodeNumber: 2, dateIso: "2026-03-14", label: "更新 S01E02 · 回家", obtained: false }],
     });
     expect((await mobile.getLocalRecord("drive", "123:home-drive"))?.envelope.payload?.frozen).toBe(true);
     expect(await mobileRuns()).toMatchObject({ updatedAt: iso(-1000), runs: [

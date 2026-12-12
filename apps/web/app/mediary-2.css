@@ -219,6 +219,25 @@ body {
   font-family: var(--font-body);
 }
 
+.m2-dialog[data-playing="true"] {
+  width: min(100vw - 32px, 160dvh, 1680px);
+  max-height: min(56.25vw - 18px, 90dvh, 945px);
+  border: 0;
+  border-radius: 16px;
+  background: black;
+}
+
+@media (max-width: 767px) {
+  .m2-dialog[data-playing="true"] {
+    top: 50%;
+    bottom: auto;
+    translate: -50% -50%;
+    width: min(100vw, 177.7778dvh);
+    max-height: min(56.25vw, 100dvh);
+    border-radius: 0;
+  }
+}
+
 .m2-theater-scroll {
   --theater-scroll-thumb: rgba(255, 255, 255, 0.10);
   --theater-scroll-hover: rgba(255, 255, 255, 0.24);

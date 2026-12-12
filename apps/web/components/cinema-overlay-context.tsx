@@ -12,6 +12,9 @@ export interface MediaSheetTarget {
   mediaType?: "movie" | "tv" | "anime";
   autoPlay?: boolean;
   seasonNumber?: number | undefined;
+  episodeNumber?: number | undefined;
+  /** Timeline links name an episode. Continue-watching links must recheck the latest progress. */
+  fromTimeline?: boolean;
 }
 
 interface CinemaOverlayContextValue {

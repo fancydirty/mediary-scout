@@ -11,9 +11,18 @@ import type {
   TitleHubSeason,
   TitleHubView,
 } from "../../lib/library-catalog";
+import { consecutiveEpisode, continuation, episodeInSeason, finished, resumeSeconds } from "../../lib/episode-continuation";
 import type { MediaSourceOption } from "../cinema-web-player";
 
 export type PrimaryPlaybackTarget =
+  | {
+      status: "choose_episode";
+      kind: "tv";
+      seasonNumber: number;
+      episodeNumber: number | null;
+      played: boolean;
+      fromTimeline?: true;
+    }
   | {
       status: "playable";
       kind: "movie" | "tv";
@@ -158,15 +167,11 @@ export function pickPlaybackSource(
     sources.find((source) => source.storageId === preferredStorageId) ?? sources[0];
 }
 
-/**
- * Deterministic Primary Play Target Resolver (Grill 1 — NEVER skips unindexed obtained episodes!):
- *  1) Latest half-watched `obtained` episode (`isMeaningfulResumePosition && !played`), OR
- *  2) Next `obtained` episode immediately after the highest/latest `played: true` episode, OR
- *  3) Very first `obtained` episode in chronological `(seasonNumber, episodeNumber)` order (`S01E01`).
- */
+// The primary action, home rail and auto-advance agree on the exact episode.
+// Source indexing happens after selecting it, never as a reason to skip ahead.
 export function resolvePrimaryPlaybackTarget(
   payload: MediaSheetResponse | null,
-  options?: { isIndexingPlayback?: boolean; indexAttemptSettled?: boolean },
+  options?: { isIndexingPlayback?: boolean; indexAttemptSettled?: boolean; seasonNumber?: number; timelineEpisode?: number | null },
 ): PrimaryPlaybackTarget | null {
   if (!payload) return null;
   const { view } = payload;
@@ -210,110 +215,43 @@ export function resolvePrimaryPlaybackTarget(
     return null;
   }
 
-  interface ChronologicalCandidate {
-    seasonNumber: number;
-    episodeNumber: number;
-    ep: TitleHubEpisode;
-    prog: EpisodePlaybackInfo | undefined;
-    posSec: number;
-    durSec: number;
-    canResume: boolean;
-    played: boolean;
+  const history = Object.values(payload.progressByEpisode);
+  const plan = continuation(history, view.seasons);
+  const selected = options?.seasonNumber;
+  const candidates = view.seasons.flatMap(s =>
+    s.episodes.flatMap(ep => {
+      const episodeNumber = episodeInSeason(ep.episodeCode, s.seasonNumber);
+      if (!episodeNumber || !ep.obtained || ep.allMissingOnDrive || s.seasonNumber <= 0) return [];
+      return [{ seasonNumber: s.seasonNumber, episodeNumber, ep,
+        progress: payload.progressByEpisode[`${s.seasonNumber}:${episodeNumber}`] }];
+    }),
+  ).sort((a, b) => a.seasonNumber - b.seasonNumber || a.episodeNumber - b.episodeNumber);
+  const forSeason = selected == null ? candidates : candidates.filter(c => c.seasonNumber === selected);
+  const planned = plan && plan.mode !== "choose" ? candidates.find(c =>
+    c.seasonNumber === plan.seasonNumber && c.episodeNumber === plan.episodeNumber) : undefined;
+  const sameSeason = selected == null || selected === plan?.seasonNumber;
+  // Explicitly selecting a different season changes the primary button, never the saved history.
+  const manual = selected != null && selected !== plan?.latest.seasonNumber && !sameSeason;
+  const rewatch = forSeason.length > 0 && !plan?.latest.lastPlayedAt && forSeason.every(c => c.progress && finished(c.progress));
+  const requested = options?.timelineEpisode;
+  const pinned = requested && selected ? forSeason.find(c => c.episodeNumber === requested) : undefined;
+  if (requested !== undefined && !pinned) {
+    return { status: "choose_episode", kind: "tv", fromTimeline: true, seasonNumber: selected ?? 0,
+      episodeNumber: requested, played: false };
   }
-
-  const obtainedCandidates: ChronologicalCandidate[] = [];
-  const sortedSeasons = [...view.seasons].sort((a, b) => a.seasonNumber - b.seasonNumber);
-  for (const season of sortedSeasons) {
-    const sortedEps = [...season.episodes].sort(
-      (a, b) => episodeNumFromCode(a.episodeCode) - episodeNumFromCode(b.episodeCode),
-    );
-    for (const ep of sortedEps) {
-      if (!ep.obtained || ep.allMissingOnDrive) continue;
-      const episodeNumber = episodeNumFromCode(ep.episodeCode);
-      const prog = payload.progressByEpisode[`${season.seasonNumber}:${episodeNumber}`];
-      const posSec = prog ? Math.floor(prog.positionTicks / PLAYBACK_TICKS_PER_SECOND) : 0;
-      const durSec = prog ? prog.durationTicks / PLAYBACK_TICKS_PER_SECOND : 0;
-      const canResume = Boolean(prog && !prog.played && isMeaningfulResumePosition(posSec, durSec));
-      obtainedCandidates.push({
-        seasonNumber: season.seasonNumber,
-        episodeNumber,
-        ep,
-        prog,
-        posSec,
-        durSec,
-        canResume,
-        played: Boolean(prog?.played),
-      });
-    }
+  if (!pinned && plan && (!planned || !sameSeason) && !manual && !rewatch) {
+    return { status: "choose_episode", kind: "tv", seasonNumber: plan.latest.seasonNumber,
+      episodeNumber: plan.latest.episodeNumber, played: finished(plan.latest) };
   }
-
-  if (obtainedCandidates.length === 0) return null;
-
-  const isAfter = (
-    cand: { seasonNumber: number; episodeNumber: number },
-    anchor: { seasonNumber: number; episodeNumber: number },
-  ): boolean =>
-    cand.seasonNumber > anchor.seasonNumber ||
-    (cand.seasonNumber === anchor.seasonNumber && cand.episodeNumber > anchor.episodeNumber);
-
-  // 1) Latest half-watched obtained episode (`isMeaningfulResumePosition && !played`)
-  const resumable = obtainedCandidates.filter((c) => c.canResume && !c.played);
-  let chosen: ChronologicalCandidate | undefined;
-  let tier: "resume" | "next" | "first" | "rewatch" = "first";
-
-  if (resumable.length > 0) {
-    resumable.sort((a, b) => {
-      const timeA = a.prog?.lastPlayedAt ?? "";
-      const timeB = b.prog?.lastPlayedAt ?? "";
-      if (timeA !== timeB) return timeB.localeCompare(timeA);
-      if (a.seasonNumber !== b.seasonNumber) return b.seasonNumber - a.seasonNumber;
-      return b.episodeNumber - a.episodeNumber;
-    });
-    chosen = resumable[0];
-    tier = "resume";
-  }
-
-  // 2) Next obtained episode immediately after the highest/latest `played: true` episode
-  if (!chosen) {
-    const playedEntries = Object.values(payload.progressByEpisode).filter((p) => p.played);
-    if (playedEntries.length > 0) {
-      const byRecent = [...playedEntries].sort((a, b) => {
-        const timeA = a.lastPlayedAt ?? "";
-        const timeB = b.lastPlayedAt ?? "";
-        if (timeA !== timeB) return timeB.localeCompare(timeA);
-        if (a.seasonNumber !== b.seasonNumber) return b.seasonNumber - a.seasonNumber;
-        return b.episodeNumber - a.episodeNumber;
-      });
-      const mostRecentPlayed = byRecent[0]!;
-      const nextAfterRecent = obtainedCandidates.find((c) => isAfter(c, mostRecentPlayed));
-      if (nextAfterRecent && !nextAfterRecent.played) {
-        chosen = nextAfterRecent;
-        tier = "next";
-      } else {
-        const byHighest = [...playedEntries].sort((a, b) =>
-          a.seasonNumber !== b.seasonNumber ? b.seasonNumber - a.seasonNumber : b.episodeNumber - a.episodeNumber,
-        );
-        const highestPlayed = byHighest[0]!;
-        const nextAfterHighest = obtainedCandidates.find((c) => isAfter(c, highestPlayed));
-        if (nextAfterHighest) {
-          chosen = nextAfterHighest;
-          tier = "next";
-        }
-      }
-    }
-  }
-
-  // 3) Very first obtained episode in chronological `(seasonNumber, episodeNumber)` order (`S01E01`)
-  if (!chosen) {
-    chosen = obtainedCandidates[0]!;
-    tier = chosen.played ? "rewatch" : "first";
-  }
-
-  const { seasonNumber, episodeNumber, ep, posSec } = chosen;
+  const chosen = pinned ?? (planned && sameSeason ? planned :
+    forSeason.find(c => !c.progress || !finished(c.progress)) ?? forSeason[0]);
+  if (!chosen) return null;
+  const { seasonNumber, episodeNumber, ep } = chosen;
   const id = ep.embyItemId;
   const token = id ? payload.playbackTokens[id] : undefined;
   const epTitle = `${view.title} S${seasonNumber}E${episodeNumber}`;
-  const startSeconds = tier === "resume" ? posSec : 0;
+  const startSeconds = resumeSeconds(chosen.progress);
+  const tier = startSeconds ? "resume" : chosen.progress && finished(chosen.progress) ? "rewatch" : "first";
 
   if (id && token) {
     const label =
@@ -379,28 +317,15 @@ export function resolveNextConsecutivePlayableEpisode(
   label: string;
   title: string;
 } | null {
-  const flatAll: Array<{ seasonNumber: number; episodeNumber: number; ep: TitleHubEpisode }> = [];
-  const sortedSeasons = [...view.seasons].sort((a, b) => a.seasonNumber - b.seasonNumber);
-  for (const s of sortedSeasons) {
-    const sortedEps = [...s.episodes].sort(
-      (a, b) => episodeNumFromCode(a.episodeCode) - episodeNumFromCode(b.episodeCode),
-    );
-    for (const ep of sortedEps) {
-      flatAll.push({
-        seasonNumber: s.seasonNumber,
-        episodeNumber: episodeNumFromCode(ep.episodeCode),
-        ep,
-      });
-    }
-  }
-  const curIdx = flatAll.findIndex(
-    (x) => x.seasonNumber === currentSeason && x.episodeNumber === currentEpisode,
-  );
-  const nxt = curIdx >= 0 ? flatAll[curIdx + 1] : undefined;
-  if (!nxt || !nxt.ep.obtained || nxt.ep.allMissingOnDrive || !nxt.ep.embyItemId) {
-    return null;
-  }
-  const tok = playbackTokens[nxt.ep.embyItemId];
+  const seasonNow = view.seasons.find(s => s.seasonNumber === currentSeason);
+  if (!seasonNow?.episodes.some(ep => episodeInSeason(ep.episodeCode, currentSeason) === currentEpisode)) return null;
+  const next = consecutiveEpisode({ seasonNumber: currentSeason, episodeNumber: currentEpisode }, view.seasons, Object.values(progressByEpisode));
+  if (!next) return null;
+  const season = view.seasons.find(s => s.seasonNumber === next.seasonNumber);
+  const ep = season?.episodes.find(item => episodeInSeason(item.episodeCode, next.seasonNumber) === next.episodeNumber);
+  if (!ep?.obtained || ep.allMissingOnDrive || !ep.embyItemId) return null;
+  const nxt = { ...next, ep };
+  const tok = playbackTokens[ep.embyItemId];
   if (!tok) return null;
   const nxtProg = progressByEpisode[`${nxt.seasonNumber}:${nxt.episodeNumber}`];
   const nxtPos = nxtProg ? Math.floor(nxtProg.positionTicks / PLAYBACK_TICKS_PER_SECOND) : 0;
@@ -409,7 +334,7 @@ export function resolveNextConsecutivePlayableEpisode(
   return {
     seasonNumber: nxt.seasonNumber,
     episodeNumber: nxt.episodeNumber,
-    embyItemId: nxt.ep.embyItemId,
+    embyItemId: ep.embyItemId,
     token: tok,
     startSeconds: nxtStart,
     label: `第 ${nxt.seasonNumber} 季第 ${nxt.episodeNumber} 集`,

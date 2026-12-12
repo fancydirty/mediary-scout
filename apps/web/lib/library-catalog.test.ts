@@ -82,6 +82,21 @@ describe("getInProgressTitles", () => {
     hub = await import("./library-catalog");
   }, 30_000);
 
+  it("keeps a movie and series with the same numeric TMDB id separate in the library and queue", async () => {
+    const show = title(40, "同名剧");
+    const film = { ...title(40, "同名电影"), id: "tmdb_movie_40", type: "movie" as const };
+    await saveRun(repo, show, season(show, 2), { id: "show", kind: "type2_init", status: "running", obtained: true });
+    await saveRun(repo, film, season(film, 1), { id: "film", kind: "movie_init", status: "queued", obtained: false });
+    expect((await hub.getLibraryWall()).map(t => [t.type, t.seasonCount, t.obtainedEpisodes]).sort()).toEqual([
+      ["movie", 1, 0], ["tv", 1, 2],
+    ]);
+    expect((await hub.getInProgressTitles()).map(t => [t.type, t.status]).sort()).toEqual([
+      ["movie", "queued"], ["tv", "running"],
+    ]);
+    expect(await hub.getDetailView(40, undefined, "tv")).toMatchObject({ acquiring: true, acquisitionStatus: "running" });
+    expect(await hub.getDetailView(40, undefined, "movie")).toMatchObject({ acquiring: true, acquisitionStatus: "queued" });
+  });
+
   it("a title whose only active run is a replace request stays a normal, clickable library card", async () => {
     // In the library already; the user's message queued a replace run (they queue last
     // and pile up after each sweep). The card must still open the page, to edit or

@@ -18,10 +18,24 @@ import type {
   FeedScheduledItem,
   FeedTimelineDay,
 } from "../../lib/feed/feed-server-data";
+import { parseDisplaySeasonNumber } from "../../lib/episode-ranges";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { useCinemaOverlay } from "../cinema-overlay-context";
 import { EpisodeRangePills } from "../episode-range-pills";
 import { Button } from "../ui/button";
+
+function timelineTarget(item: FeedLandedItem | FeedScheduledItem | FeedAttentionItem | FeedRoutineCheckedItem) {
+  const seasonNumber = "seasonNumber" in item ? item.seasonNumber :
+    "seasonLabel" in item ? parseDisplaySeasonNumber(item.seasonLabel) ?? undefined : undefined;
+  return {
+    tmdbId: item.tmdbId!, mediaType: item.mediaType, fromTimeline: true, seasonNumber,
+    episodeNumber: "episodeNumber" in item ? item.episodeNumber : undefined,
+  };
+}
+
+function canPlay(item: FeedLandedItem | FeedScheduledItem) {
+  return item.tmdbId != null && item.playable && (item.mediaType === "movie" || !!(item.seasonNumber && item.episodeNumber));
+}
 
 export function TrackingTimeline({
   days,
@@ -191,19 +205,10 @@ export function TrackingTimeline({
                     ? () => void handleRetryRun(item.retriableRunId!, item.title)
                     : undefined
                 }
-                onPlay={
-                  item.playable && item.tmdbId != null
-                    ? () =>
-                        openMediaSheet({
-                          tmdbId: item.tmdbId!,
-                          mediaType: item.mediaType,
-                          autoPlay: true,
-                        })
-                    : undefined
-                }
+                onPlay={canPlay(item) ? () => openMediaSheet({ ...timelineTarget(item), autoPlay: true }) : undefined}
                 onOpenDetail={
                   item.tmdbId != null
-                    ? () => openMediaSheet({ tmdbId: item.tmdbId!, mediaType: item.mediaType })
+                    ? () => openMediaSheet(timelineTarget(item))
                     : undefined
                 }
               />
@@ -226,7 +231,7 @@ export function TrackingTimeline({
                 }
                 onOpenDetail={
                   item.tmdbId != null
-                    ? () => openMediaSheet({ tmdbId: item.tmdbId!, mediaType: item.mediaType })
+                    ? () => openMediaSheet(timelineTarget(item))
                     : undefined
                 }
               />
@@ -237,19 +242,8 @@ export function TrackingTimeline({
             <ScheduledRow
               key={item.key}
               item={item}
-              onPlay={
-                item.playable
-                  ? () =>
-                      openMediaSheet({
-                        tmdbId: item.tmdbId,
-                        mediaType: item.mediaType,
-                        autoPlay: true,
-                      })
-                  : undefined
-              }
-              onOpenDetail={() =>
-                openMediaSheet({ tmdbId: item.tmdbId, mediaType: item.mediaType })
-              }
+              onPlay={canPlay(item) ? () => openMediaSheet({ ...timelineTarget(item), autoPlay: true }) : undefined}
+              onOpenDetail={() => openMediaSheet(timelineTarget(item))}
             />
           ))}
 
@@ -261,7 +255,7 @@ export function TrackingTimeline({
               timeLabel={activeDay.routineTimeLabel ?? null}
               onOpenItemDetail={(entry) => {
                 if (entry.tmdbId != null) {
-                  openMediaSheet({ tmdbId: entry.tmdbId, mediaType: entry.mediaType });
+                  openMediaSheet(timelineTarget(entry));
                 }
               }}
             />

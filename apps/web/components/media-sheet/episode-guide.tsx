@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import type { ReactNode, Ref } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { Check, ChevronDown, Loader2, Play } from "lucide-react";
 import {
@@ -26,6 +26,7 @@ import {
 } from "./playback-target";
 
 export interface EpisodeGuideProps {
+  ref?: Ref<HTMLElement>;
   showTitle: string;
   preferredStorageId?: string | undefined;
   episodeSourceOverrides?: Readonly<Record<string, string>>;
@@ -58,6 +59,7 @@ export interface EpisodeGuideProps {
 }
 
 export function EpisodeGuide({
+  ref,
   showTitle,
   preferredStorageId,
   episodeSourceOverrides,
@@ -86,6 +88,8 @@ export function EpisodeGuide({
 
   return (
     <section
+      ref={ref}
+      tabIndex={-1}
       data-testid="sheet-episode-guide"
       aria-label="分集指南"
       className="mt-7 border-t border-[var(--m2-rule-subtle)] pt-6"

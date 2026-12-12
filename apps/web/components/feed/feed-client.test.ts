@@ -107,7 +107,7 @@ function makeDays(): FeedTimelineDay[] {
             seasonLabel: null,
             year: 1999,
             posterPath: "/matrix.jpg",
-            summary: "高清片源已就位",
+            summary: "已入库",
             addedEpisodeBadge: null,
             addedRanges: [],
             missingRanges: [],
@@ -319,7 +319,7 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
 
     // 2. Landed metadata uses short brands for both pill rows and movie rows.
     expect(html).toContain("已跟至最新 · 115 / 夸克 · 约 1.8 GB");
-    expect(html).toContain(">高清片源已就位</span>");
+    expect(html).toContain(">已入库</span>");
     expect(html).toContain(">· 光鸭 · 约 12.4 GB<");
     expect(html).not.toMatch(/115隔离测试|网盘|云盘|来自\s*(?:115|夸克|光鸭)/);
 

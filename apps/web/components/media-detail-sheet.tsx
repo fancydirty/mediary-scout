@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import * as Popover from "@radix-ui/react-popover";
 import {
   Check,
+  ChevronDown,
   Copy,
   ExternalLink,
   Film,
@@ -51,7 +52,7 @@ import { UntrackFooter } from "./media-sheet/untrack-footer";
 
 const CinemaWebPlayer = dynamic(
   () => import("./cinema-web-player").then((m) => m.CinemaWebPlayer),
-  { ssr: false },
+  { ssr: false, loading: () => <div className="grid aspect-video w-full place-items-center bg-black" role="status"><Loader2 className="animate-spin" /><span className="sr-only">准备播放…</span></div> },
 );
 
 interface DesktopMpvEvent {
@@ -189,9 +190,10 @@ export function MediaDetailSheet({
   initialPayload?: MediaSheetResponse | null;
 }) {
   const router = useRouter();
-  const { mediaTarget, closeMediaSheet, refreshActivity, showToast } = useCinemaOverlay();
+  const { mediaTarget, closeMediaSheet, dismissMediaSheetForNavigation, refreshActivity, showToast } = useCinemaOverlay();
   const [chat, setChat] = useState<SideChatTopic | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const guideRef = useRef<HTMLElement>(null);
   const returnPoint = useRef<{ trigger: HTMLButtonElement; scrollTop: number } | null>(null);
   useLayoutEffect(() => {
     if (chat || !returnPoint.current) return;
@@ -211,6 +213,7 @@ export function MediaDetailSheet({
   const [playMenuOpen, setPlayMenuOpen] = useState(false);
   const [webPlayItem, setWebPlayItem] = useState<ActivePlayTarget | null>(null);
   const webPlayerRef = useRef<CinemaWebPlayerHandle>(null);
+  const playerOrigin = useRef<{ top: number; trigger: Element | null; auto: boolean } | null>(null);
   const [selectedMovieSource, setSelectedMovieSource] = useState<string>();
   const [preferredStorageId, setPreferredStorageId] = useState<string>();
   const [episodeSourceOverrides, setEpisodeSourceOverrides] = useState<Record<string, string>>({});
@@ -234,9 +237,7 @@ export function MediaDetailSheet({
   const playbackIndexPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoIndexedKeyRef = useRef<string | null>(null);
   const openSessionSeqRef = useRef(0);
-  const pendingAutoPlayTargetRef = useRef<MediaSheetTarget | null>(
-    mediaTarget?.autoPlay ? mediaTarget : null,
-  );
+  const pendingAutoPlayTargetRef = useRef<MediaSheetTarget | null>(null);
 
   const probeDesktopMpv = useCallback(async (): Promise<boolean> => {
     const bridge = getDesktopBridge();
@@ -318,15 +319,6 @@ export function MediaDetailSheet({
   }, [mediaTarget]);
 
   useEffect(() => {
-    if (mediaTarget?.autoPlay) {
-      pendingAutoPlayTargetRef.current = mediaTarget;
-      void import("./cinema-web-player");
-    } else {
-      pendingAutoPlayTargetRef.current = null;
-    }
-  }, [mediaTarget]);
-
-  useEffect(() => {
     const bridge = getDesktopBridge();
     if (!bridge?.onMpvEvent) return;
     return bridge.onMpvEvent((ev) => {
@@ -346,10 +338,14 @@ export function MediaDetailSheet({
 
   useEffect(() => {
     openSessionSeqRef.current += 1;
+    pendingAutoPlayTargetRef.current = null;
+    if (mediaTarget?.autoPlay) void import("./cinema-web-player");
+    playerOrigin.current = null;
     returnPoint.current = null;
     setChat(null);
     setBusyAction(null);
     if (!mediaTarget) {
+      setPayload(null);
       setPlayMenuOpen(false);
       setWebPlayItem(null);
       setIsIndexingPlayback(false);
@@ -383,6 +379,9 @@ export function MediaDetailSheet({
       .then((json) => {
         if (!alive) return;
         if (!json.view || !matchesTarget(mediaTarget, json.view)) throw new Error("无法核实这部作品，请重试。");
+        // A second open can render with the previous response for this same title.
+        // Only this request can arm autoplay, after the current files have been checked.
+        pendingAutoPlayTargetRef.current = mediaTarget.autoPlay ? mediaTarget : null;
         setPayload(json);
         const selectedSeason = mediaTarget.seasonNumber;
         setActiveSeason(selectedSeason && json.view.kind === "tv" && json.view.seasons.some(s => s.seasonNumber === selectedSeason)
@@ -497,9 +496,13 @@ export function MediaDetailSheet({
     [payload],
   );
 
+  const timelineEpisode = mediaTarget?.fromTimeline && view?.kind === "tv"
+    ? mediaTarget.seasonNumber === activeSeason ? mediaTarget.episodeNumber ?? null : null
+    : undefined;
   const primaryTarget = useMemo(
-    () => resolvePrimaryPlaybackTarget(payload, { isIndexingPlayback, indexAttemptSettled }),
-    [indexAttemptSettled, isIndexingPlayback, payload],
+    () => resolvePrimaryPlaybackTarget(payload, { isIndexingPlayback, indexAttemptSettled, seasonNumber: activeSeason,
+      ...(timelineEpisode !== undefined ? { timelineEpisode } : {}) }),
+    [activeSeason, indexAttemptSettled, isIndexingPlayback, payload, timelineEpisode],
   );
   const primaryPlay = primaryTarget?.status === "playable" ? primaryTarget : null;
 
@@ -595,6 +598,7 @@ export function MediaDetailSheet({
         startSeconds?: number;
         mediaSourceId?: string | undefined;
         rememberSource?: boolean | undefined;
+        auto?: boolean;
       },
     ) => {
       if (mode !== "copy") {
@@ -696,6 +700,9 @@ export function MediaDetailSheet({
       }
 
       if (mode === "web") {
+        if (!getDesktopBridge()?.isDesktop && !playerOrigin.current) {
+          playerOrigin.current = { top: scrollRef.current?.scrollTop ?? 0, trigger: document.activeElement, auto: Boolean(meta?.auto) };
+        }
         webPlayerRef.current?.flushProgress();
         setWebPlayItem({
           embyItemId,
@@ -733,10 +740,20 @@ export function MediaDetailSheet({
 
   // Auto-play once per `mediaTarget` — including seamlessly after silent playback-index heal completes!
   useEffect(() => {
-    if (!mediaTarget?.autoPlay || loading || !payload || !view || !primaryPlay) return;
-    if (view.tmdbId !== mediaTarget.tmdbId) return;
-    if (pendingAutoPlayTargetRef.current !== mediaTarget) return;
+    if (!mediaTarget?.autoPlay || loading || !payload || !view || !matchesTarget(mediaTarget, view)) return;
+    if (pendingAutoPlayTargetRef.current !== mediaTarget || primaryTarget?.status === "preparing") return;
     pendingAutoPlayTargetRef.current = null;
+    if (mediaTarget.fromTimeline && view.kind === "tv") {
+      if (primaryPlay?.seasonNumber !== mediaTarget.seasonNumber || primaryPlay?.episodeNumber !== mediaTarget.episodeNumber) return;
+    } else if (mediaTarget.episodeNumber != null) {
+      const fresh = resolvePrimaryPlaybackTarget(payload, { isIndexingPlayback, indexAttemptSettled });
+      if (!primaryPlay || fresh?.status !== "playable" || fresh.episodeNumber !== mediaTarget.episodeNumber ||
+          fresh.seasonNumber !== mediaTarget.seasonNumber || primaryPlay.embyItemId !== fresh.embyItemId) {
+        showToast("观看进度或片源已更新，请重新选择分集。");
+        return;
+      }
+    }
+    if (!primaryPlay) return;
     launchPlayer(
       primaryPlay.embyItemId,
       primaryPlay.token,
@@ -746,15 +763,19 @@ export function MediaDetailSheet({
         seasonNumber: primaryPlay.seasonNumber,
         episodeNumber: primaryPlay.episodeNumber,
         startSeconds: primaryPlay.startSeconds,
+        auto: true,
       },
     );
-  }, [desktopMpvReady, launchPlayer, loading, mediaTarget, payload, primaryPlay, view]);
+  }, [desktopMpvReady, indexAttemptSettled, isIndexingPlayback, launchPlayer, loading, mediaTarget, payload, primaryPlay, primaryTarget, showToast, view]);
 
   const handleAcquisitionResult = (status: string, session: number) => {
     refreshActivity();
     if (session !== openSessionSeqRef.current) return;
-    if (["requested", "queued", "reserved", "active_workflow"].includes(status)) {
-      setPayload((prev) => prev ? { ...prev, view: { ...prev.view, acquiring: true } } : prev);
+    if (status === "reserved") {
+      reloadMediaSheet();
+    } else if (["requested", "queued", "active_workflow"].includes(status)) {
+      setPayload((prev) => prev ? { ...prev, view: { ...prev.view, acquiring: true,
+        acquisitionStatus: status === "active_workflow" ? "running" : "queued" } } : prev);
       reloadMediaSheet();
     }
   };
@@ -767,7 +788,7 @@ export function MediaDetailSheet({
     const session = openSessionSeqRef.current;
     setBusyAction(`season-${seasonNumber}`);
     try {
-      const res = await requestSeasonAction({ tmdbId: view.tmdbId, seasonNumber, storageId });
+      const res = await requestSeasonAction({ tmdbId: view.tmdbId, title: view.title, seasonNumber, storageId });
       showToast(res.message);
       handleAcquisitionResult(res.status, session);
     } catch (error) {
@@ -788,11 +809,13 @@ export function MediaDetailSheet({
       const res =
         view.kind === "movie"
           ? await requestTrackingAction({
+              title: view.title,
               candidateId: `tmdb_movie_${view.tmdbId}`,
-              currentState: view.state === "untracked" || view.state === "missing" ? "can_request" : "already_tracked",
+              currentState: view.canReserve ? "can_reserve" : view.state === "untracked" || view.state === "missing" ? "can_request" : "already_tracked",
               ...(storageId ? { storageId } : {}),
             })
           : await requestSeriesAction({
+              title: view.title,
               candidateId: `tmdb_tv_${view.tmdbId}_s${view.seasons[0]?.seasonNumber ?? 1}`,
               storageId,
             });
@@ -871,6 +894,24 @@ export function MediaDetailSheet({
     }
   }, [closeMediaSheet, router]);
 
+  const closeWebPlayer = () => {
+    webPlayerRef.current?.flushProgress(true);
+    if (playerOrigin.current?.auto) handleCloseSheet();
+    else setWebPlayItem(null);
+  };
+
+  // Keep the same video element through source changes and automatic next episodes.
+  // Returning from the player restores the exact row which opened it.
+  useLayoutEffect(() => {
+    const origin = playerOrigin.current;
+    if (!origin || !scrollRef.current) return;
+    scrollRef.current.scrollTop = webPlayItem?.embyItemId ? 0 : origin.top;
+    if (!webPlayItem?.embyItemId) {
+      playerOrigin.current = null;
+      if (origin.trigger?.isConnected && origin.trigger instanceof HTMLElement) origin.trigger.focus({ preventScroll: true });
+    }
+  }, [webPlayItem?.embyItemId]);
+
   const liveWebSubtitles = useMemo(() => {
     if (!webPlayItem || !view) return [];
     return matchSubtitlesForPlay(
@@ -922,7 +963,7 @@ export function MediaDetailSheet({
         : view.progressLabel;
 
       const statusText = view.acquiring
-        ? "正在获取中"
+        ? view.acquisitionStatus === "queued" ? "排队中" : "正在获取"
         : view.obtained && !view.allMissingOnDrive
           ? "已入库"
           : view.state === "reserved"
@@ -960,7 +1001,7 @@ export function MediaDetailSheet({
     const statusLine = !isTracked
       ? `未追踪（共 ${totalEpisodes} 集）`
       : view.acquiring
-        ? `正在获取新集（已入库 ${totalObtained} / 已播 ${totalAired} / 共 ${totalEpisodes} 集）`
+        ? `${view.acquisitionStatus === "queued" ? "排队中" : "正在获取新集"}（已入库 ${totalObtained} / 已播 ${totalAired} / 共 ${totalEpisodes} 集）`
         : view.airing
           ? `追更中（已入库 ${totalObtained} / 已播 ${totalAired} / 共 ${totalEpisodes} 集）`
           : view.aggregate === "complete"
@@ -974,11 +1015,15 @@ export function MediaDetailSheet({
         `共 ${view.seasons.length} 季`,
         statusLine,
       ].filter((v): v is string => Boolean(v)),
-      watchProgress: null,
+      watchProgress: primaryTarget?.status === "choose_episode" && primaryTarget.episodeNumber
+        ? primaryTarget.fromTimeline
+          ? `第 ${primaryTarget.seasonNumber} 季第 ${primaryTarget.episodeNumber} 集暂时不可播放`
+          : `${primaryTarget.played ? "已看完" : "上次看到"} · 第 ${primaryTarget.seasonNumber} 季第 ${primaryTarget.episodeNumber} 集`
+        : null,
       missingAiredCount: isTracked ? totalMissingAired : 0,
       missingOnDrive: allObtainedMissingOnDrive,
     };
-  }, [allObtainedMissingOnDrive, isTracked, payload?.genres, payload?.progressByEpisode, payload?.runtimeMinutes, view]);
+  }, [allObtainedMissingOnDrive, isTracked, payload?.genres, payload?.progressByEpisode, payload?.runtimeMinutes, primaryTarget, view]);
 
   const discuss = (trigger: HTMLButtonElement, episodeNumber?: number) => {
     if (!view) return;
@@ -1013,16 +1058,88 @@ export function MediaDetailSheet({
     showToast("演示站不连接真实网盘，自部署后可一键呼起 IINA / Infuse / 网页播放");
   }, [showToast]);
 
+  const webPlayer = webPlayItem && view ? (() => {
+    const sources = sourcesForItem(webPlayItem.seasonNumber, webPlayItem.episodeNumber);
+    let nextEp: { label: string; title: string; onPlay: () => void } | null = null;
+    if (view.kind === "tv" && payload) {
+      const resolved = resolveNextConsecutivePlayableEpisode(
+        view,
+        payload.playbackTokens,
+        payload.progressByEpisode,
+        webPlayItem.seasonNumber,
+        webPlayItem.episodeNumber,
+      );
+      if (resolved) {
+        nextEp = {
+          label: resolved.label,
+          title: resolved.title,
+          onPlay: () =>
+            launchPlayer(resolved.embyItemId, resolved.token, resolved.title, "web", {
+              seasonNumber: resolved.seasonNumber,
+              episodeNumber: resolved.episodeNumber,
+              startSeconds: resolved.startSeconds,
+            }),
+        };
+      }
+    }
+    return (
+      <div className={isDesktopEnv ? "mt-5 mb-6" : "aspect-video w-full bg-black"}>
+        <CinemaWebPlayer
+          ref={webPlayerRef}
+          itemId={webPlayItem.embyItemId}
+          url={webPlayItem.url}
+          title={webPlayItem.title}
+          tmdbId={view.tmdbId}
+          mediaType={mediaType}
+          seasonNumber={webPlayItem.seasonNumber}
+          episodeNumber={webPlayItem.episodeNumber}
+          startSeconds={webPlayItem.startSeconds}
+          subtitles={liveWebSubtitles}
+          sources={sources}
+          activeMediaSourceId={webPlayItem.mediaSourceId}
+          onSelectSource={(mediaSourceId) => {
+            const source = sources.find((option) => option.mediaSourceId === mediaSourceId);
+            if (!source) return;
+            rememberPlaybackSource(source, webPlayItem.seasonNumber, webPlayItem.episodeNumber);
+            setWebPlayItem((prev) => prev && prev.embyItemId === webPlayItem.embyItemId ? {
+              ...prev, mediaSourceId, url: buildPlayUrl(prev.embyItemId, prev.token, mediaSourceId),
+            } : prev);
+          }}
+          preferredSubSelection={preferredSubSelection}
+          isDemo={Boolean(payload?.isDemo)}
+          desktopMpvReady={desktopMpvReady}
+          nextEpisode={nextEp}
+          onClose={closeWebPlayer}
+          onDesktopHandoff={(liveSeconds) => {
+            launchPlayer(webPlayItem.embyItemId, webPlayItem.token, webPlayItem.title, "mpv", {
+              seasonNumber: webPlayItem.seasonNumber,
+              episodeNumber: webPlayItem.episodeNumber,
+              startSeconds: liveSeconds,
+              mediaSourceId: webPlayItem.mediaSourceId,
+            });
+          }}
+          onProgressSynced={handleWebProgressSynced}
+          onToast={showToast}
+        />
+      </div>
+    );
+  })() : null;
+
   return (
     <Dialog open={mediaTarget !== null} onOpenChange={(open) => {
       if (!open) {
         if (chat) setChat(null);
+        else if (webPlayItem && !isDesktopEnv) closeWebPlayer();
         else handleCloseSheet();
       }
     }}>
       <DialogContent
         size="theater"
         data-testid="media-detail-sheet"
+        data-playing={webPlayItem && !isDesktopEnv && !chat ? "true" : undefined}
+        onEscapeKeyDown={event => {
+          if (document.fullscreenElement) event.preventDefault();
+        }}
         className={chat
           ? "flex h-[min(88dvh,920px)] w-[min(1480px,calc(100vw-32px))] flex-row p-0 max-md:h-[92dvh]"
           : "flex flex-col p-0"}
@@ -1044,8 +1161,9 @@ export function MediaDetailSheet({
           </div>
         ) : (
           <div ref={scrollRef} className={`m2-theater-scroll min-w-0 flex-1 overflow-y-auto${chat ? " max-lg:invisible" : ""}`}>
-            {/* Wide Theater Backdrop Banner */}
+            {!isDesktopEnv ? webPlayer : null}
             <div
+              hidden={Boolean(webPlayItem && !isDesktopEnv)}
               className={`relative bg-[var(--m2-paper-2)] ${
                 backdropUrl
                   ? "h-[210px] sm:h-[270px] md:h-[310px]"
@@ -1163,84 +1281,32 @@ export function MediaDetailSheet({
                 </div>
               ) : null}
 
-              {/* Inline Web Video Player */}
-              {webPlayItem && view ? (() => {
-                const sources = sourcesForItem(webPlayItem.seasonNumber, webPlayItem.episodeNumber);
-                let nextEp: { label: string; title: string; onPlay: () => void } | null = null;
-                if (view.kind === "tv" && payload) {
-                  const resolved = resolveNextConsecutivePlayableEpisode(
-                    view,
-                    payload.playbackTokens,
-                    payload.progressByEpisode,
-                    webPlayItem.seasonNumber,
-                    webPlayItem.episodeNumber,
-                  );
-                  if (resolved) {
-                    nextEp = {
-                      label: resolved.label,
-                      title: resolved.title,
-                      onPlay: () =>
-                        launchPlayer(resolved.embyItemId, resolved.token, resolved.title, "web", {
-                          seasonNumber: resolved.seasonNumber,
-                          episodeNumber: resolved.episodeNumber,
-                          startSeconds: resolved.startSeconds,
-                        }),
-                    };
-                  }
-                }
-                return (
-                  <div className="mt-5">
-                    <CinemaWebPlayer
-                      ref={webPlayerRef}
-                      itemId={webPlayItem.embyItemId}
-                      url={webPlayItem.url}
-                      title={webPlayItem.title}
-                      tmdbId={view.tmdbId}
-                      mediaType={mediaType}
-                      seasonNumber={webPlayItem.seasonNumber}
-                      episodeNumber={webPlayItem.episodeNumber}
-                      startSeconds={webPlayItem.startSeconds}
-                      subtitles={liveWebSubtitles}
-                      sources={sources}
-                      activeMediaSourceId={webPlayItem.mediaSourceId}
-                      onSelectSource={(mediaSourceId) => {
-                        const source = sources.find((option) => option.mediaSourceId === mediaSourceId);
-                        if (!source) return;
-                        rememberPlaybackSource(source, webPlayItem.seasonNumber, webPlayItem.episodeNumber);
-                        setWebPlayItem((prev) => prev && prev.embyItemId === webPlayItem.embyItemId ? {
-                          ...prev, mediaSourceId, url: buildPlayUrl(prev.embyItemId, prev.token, mediaSourceId),
-                        } : prev);
-                      }}
-                      preferredSubSelection={preferredSubSelection}
-                      isDemo={Boolean(payload?.isDemo)}
-                      desktopMpvReady={desktopMpvReady}
-                      nextEpisode={nextEp}
-                      onClose={() => setWebPlayItem(null)}
-                      onDesktopHandoff={(liveSeconds) => {
-                        launchPlayer(webPlayItem.embyItemId, webPlayItem.token, webPlayItem.title, "mpv", {
-                          seasonNumber: webPlayItem.seasonNumber,
-                          episodeNumber: webPlayItem.episodeNumber,
-                          startSeconds: liveSeconds,
-                          mediaSourceId: webPlayItem.mediaSourceId,
-                        });
-                      }}
-                      onProgressSynced={handleWebProgressSynced}
-                      onToast={showToast}
-                    />
-                  </div>
-                );
-              })() : null}
+              {isDesktopEnv ? webPlayer : null}
 
               {/* Primary Action Row */}
               <div className="mt-5 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
                 {primaryPlay ? (
                   <Popover.Root open={playMenuOpen} onOpenChange={setPlayMenuOpen}>
-                    <Popover.Trigger asChild>
-                      <Button variant="primary" className="w-full justify-center sm:w-auto">
-                        <Play size={14} className="shrink-0" fill="currentColor" aria-hidden="true" />
-                        <span>{primaryPlay.label}</span>
-                      </Button>
-                    </Popover.Trigger>
+                    {isDesktopEnv ? (
+                      <Popover.Trigger asChild>
+                        <Button variant="primary" className="w-full justify-center sm:w-auto">
+                          <Play size={14} fill="currentColor" aria-hidden="true" />
+                          <span>{primaryPlay.label}</span>
+                        </Button>
+                      </Popover.Trigger>
+                    ) : (
+                      <div className="flex items-center gap-px">
+                        <Button variant="primary" className="flex-1 rounded-r-none sm:flex-none" onClick={() => launchPrimaryPlayer("web")}>
+                          <Play size={14} fill="currentColor" aria-hidden="true" />
+                          {primaryPlay.label}
+                        </Button>
+                        <Popover.Trigger asChild>
+                          <Button variant="primary" className="w-11 rounded-l-none p-0" aria-label="其他播放方式">
+                            <ChevronDown size={16} aria-hidden="true" />
+                          </Button>
+                        </Popover.Trigger>
+                      </div>
+                    )}
                     <Popover.Portal>
                       <Popover.Content
                         side="bottom"
@@ -1291,14 +1357,14 @@ export function MediaDetailSheet({
                             {`用 ${player} 打开`}
                           </a>
                         ))}
-                        <button
+                        {isDesktopEnv && <button
                           type="button"
                           onClick={() => launchPrimaryPlayer("web")}
                           className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
                         >
                           <Play size={13} aria-hidden="true" />
                           在网页中播放
-                        </button>
+                        </button>}
                         <button
                           type="button"
                           onClick={() => launchPrimaryPlayer("copy")}
@@ -1315,24 +1381,36 @@ export function MediaDetailSheet({
                     <Loader2 size={14} className="shrink-0 animate-spin" aria-hidden="true" />
                     <span>{primaryTarget.preparingLabel}</span>
                   </Button>
+                ) : primaryTarget?.status === "choose_episode" && hasUsableObtainedMedia && currentSeasonObj ? (
+                  <Button variant="primary" className="w-full sm:w-auto" onClick={() => {
+                    guideRef.current?.focus({ preventScroll: true });
+                    guideRef.current?.scrollIntoView({ block: "start" });
+                  }}>选择分集</Button>
+                ) : view.acquiring ? (
+                  <Button variant="secondary" className="w-full justify-center sm:w-auto" onClick={() => {
+                    dismissMediaSheetForNavigation();
+                    router.push("/feed");
+                  }}>查看动态</Button>
+                ) : view.kind === "movie" && view.state === "reserved" && !view.obtained ? (
+                  <Button variant="secondary" className="w-full justify-center sm:w-auto" disabled>等待上映</Button>
                 ) : primaryTarget?.status === "unplayable_target" ? (
                   <Button
                     variant="primary"
                     className="w-full justify-center sm:w-auto"
-                    disabled={busyAction === `season-${primaryTarget.seasonNumber}` || view.acquiring}
+                    disabled={busyAction === `season-${primaryTarget.seasonNumber}`}
                     onClick={() => void acquireSeason(primaryTarget.seasonNumber)}
                   >
-                    <span>{view.acquiring ? "正在获取中…" : primaryTarget.unplayableLabel}</span>
+                    <span>{primaryTarget.unplayableLabel}</span>
                   </Button>
                 ) : !hasUsableObtainedMedia ? (
                   <Button
                     variant="primary"
                     className="w-full justify-center sm:w-auto"
-                    disabled={busyAction === "title" || view.acquiring}
+                    disabled={busyAction === "title"}
                     onClick={() => void acquireTitle()}
                   >
-                    {view.acquiring
-                      ? "正在获取中…"
+                    {view.kind === "movie" && view.canReserve
+                      ? "预约上映"
                       : allObtainedMissingOnDrive
                         ? "立即补齐"
                         : view.kind === "tv" && view.aggregate !== "untracked"
@@ -1359,7 +1437,7 @@ export function MediaDetailSheet({
                   className="w-full justify-center sm:w-auto"
                   aria-label="聊聊这部"
                   aria-expanded={Boolean(chat)}
-                  onClick={(event) => chat ? setChat(null) : discuss(event.currentTarget)}
+                  onClick={(event) => chat ? setChat(null) : discuss(event.currentTarget, timelineEpisode ?? undefined)}
                 >
                   <CueFace size={23} /> 聊聊这部
                 </Button>
@@ -1368,6 +1446,7 @@ export function MediaDetailSheet({
               {/* Paramount+ / Infuse-Grade Episode Guide */}
               {view.kind === "tv" && currentSeasonObj ? (
                 <EpisodeGuide
+                  ref={guideRef}
                   showTitle={view.title}
                   preferredStorageId={preferredStorageId}
                   episodeSourceOverrides={episodeSourceOverrides}
@@ -1383,6 +1462,7 @@ export function MediaDetailSheet({
                   isIndexingPlayback={isIndexingPlayback}
                   indexAttemptSettled={indexAttemptSettled}
                   onSelectSeason={(seasonNumber) => {
+                    pendingAutoPlayTargetRef.current = null;
                     if (chat && seasonNumber !== activeSeason) {
                       returnPoint.current = null;
                       setChat(null);

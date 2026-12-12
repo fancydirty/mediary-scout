@@ -298,6 +298,8 @@ describe("getCinemaLibraryData anime enrichment, Up Next promotion, 15-item caps
           overview: "维斯特洛大陆",
           originCountries: ["US"],
         },
+        season: { id: "ts_got_s1", seasonNumber: 1, totalEpisodes: 10 },
+        episodes: [{ episodeCode: "S01E03", obtained: true }],
       },
     );
     mockEnrichments.push({
@@ -404,7 +406,7 @@ describe("getCinemaLibraryData anime enrichment, Up Next promotion, 15-item caps
       },
       {
         title: { tmdbId: 209867, type: "anime", title: "葬送的芙莉莲", backdropPath: "/fr-bd.jpg" },
-        season: { id: "ts_fr_s1", seasonNumber: 1 },
+        season: { id: "ts_fr_s1", seasonNumber: 1, totalEpisodes: 12 },
         episodes: [{ episodeCode: "S01E12", obtained: true }],
       },
       {

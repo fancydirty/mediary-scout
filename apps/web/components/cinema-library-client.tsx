@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { ChevronLeft, ChevronRight, Film, Info, Play, Search, Sparkles } from "lucide-react";
+import { CueFace } from "./mediary-brand";
+import { ChevronLeft, ChevronRight, Film, Info, Play, Search } from "lucide-react";
 import type {
   CinemaContinueItem,
   CinemaLibraryData,
@@ -247,22 +248,19 @@ export function CinemaLibraryClient({
   if (data.posterEntries.length === 0 && data.inProgress.length === 0) {
     return (
       <div className="m2-container">
-        <section className="flex min-h-[460px] flex-col items-start justify-center rounded-[24px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-8 py-14 sm:px-14">
+        <section className="flex min-h-[60dvh] flex-col items-center justify-center gap-5 text-center">
           <h1 className="m2-display mb-3 max-w-[18ch] text-3xl font-semibold tracking-[-0.025em] text-[var(--m2-ink)] sm:text-5xl">
-            开始收藏你的第一部影片
+            想先看哪部？
           </h1>
-          <p className="mb-8 max-w-[52ch] text-[15px] leading-relaxed text-[var(--m2-ink-2)]">
-            点顶部搜索（桌面端可按 ⌘K）输入确切片名即可直接一键入库；也可以打开影伴，说说你喜欢的导演或今晚的心情，让它帮你挑片、入库并配齐字幕。
-          </p>
           <div className="flex flex-wrap items-center gap-3">
             <Button variant="primary" onClick={() => openSearch("")}>
               <Search size={15} aria-hidden="true" />
-              搜片直接获取
+              搜索片名
             </Button>
             <Button variant="secondary" asChild>
               <Link href="/cue">
-                <Sparkles size={15} aria-hidden="true" />
-                打开影伴挑片
+                <CueFace size={22} />
+                让影伴推荐
               </Link>
             </Button>
           </div>
@@ -295,9 +293,11 @@ export function CinemaLibraryClient({
               <h1 className="m2-display mb-2.5 text-[clamp(1.75rem,4.5vw,3.375rem)] font-semibold leading-[1.1] tracking-[-0.025em] text-[var(--m2-ink)] sm:mb-3">
                 {activeHero.title}
               </h1>
-              <p className="mb-5 line-clamp-2 max-w-[50ch] text-[14px] leading-[1.6] text-[var(--m2-ink-2)] sm:mb-6 sm:text-[15px]">
-                {activeHero.overview}
-              </p>
+              {activeHero.overview ? (
+                <p className="mb-5 line-clamp-2 max-w-[50ch] text-[14px] leading-[1.6] text-[var(--m2-ink-2)] sm:mb-6 sm:text-[15px]">
+                  {activeHero.overview}
+                </p>
+              ) : null}
 
               {activeHero.progressPercent > 0 && activeHero.remainingLabel ? (
                 <div className="mb-5 flex max-w-[320px] items-center gap-3 sm:mb-6">
@@ -314,7 +314,11 @@ export function CinemaLibraryClient({
               ) : null}
 
               <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
-                {activeHero.playable ? (
+                {activeHero.chooseEpisode ? (
+                  <Button variant="primary" onClick={() => openMediaSheet({ tmdbId: activeHero.tmdbId, mediaType: activeHero.type })}>
+                    选择分集
+                  </Button>
+                ) : activeHero.playable ? (
                   <>
                     <Button
                       variant="primary"
@@ -324,12 +328,15 @@ export function CinemaLibraryClient({
                         openMediaSheet({
                           tmdbId: activeHero.tmdbId,
                           mediaType: activeHero.type,
+                          seasonNumber: activeHero.seasonNumber,
+                          episodeNumber: activeHero.episodeNumber,
                           autoPlay: true,
                         })
                       }
                     >
                       <Play size={14} fill="currentColor" aria-hidden="true" />
-                      {activeHero.progressPercent > 0 ? "继续观看" : "立即播放"}
+                      {activeHero.isUpNext ? "接着看" : activeHero.progressPercent > 0 ? "继续观看" : "立即播放"}
+                      {activeHero.seasonNumber && activeHero.episodeNumber ? ` · 第 ${activeHero.seasonNumber} 季第 ${activeHero.episodeNumber} 集` : null}
                     </Button>
                     <Button
                       variant="heroGhost"
@@ -398,12 +405,12 @@ export function CinemaLibraryClient({
       <div className="m2-container">
         {/* Shelf 0: In-Progress Acquisitions (visible even before first title lands in library) */}
         {data.inProgress.length > 0 ? (
-          <section className="mb-10" aria-label="正在获取中">
+          <section className="mb-10" aria-label="获取进度">
             <div className="mb-4 flex items-center justify-between gap-4">
               <div className="flex items-center gap-2.5">
                 <span className="m2-pulse" aria-hidden="true" />
                 <h2 className="m-0 text-xl font-semibold tracking-[-0.015em] text-[var(--m2-ink)]">
-                  正在获取中
+                  获取进度
                 </h2>
                 <span className="m2-tabular rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-2 py-0.5 text-xs text-[var(--m2-ink-2)]">
                   {data.inProgress.length}
@@ -414,6 +421,7 @@ export function CinemaLibraryClient({
               <div className="m2-shelf-grid m2-shelf-grid-6">
                 {data.inProgress.map((item) => {
                   const poster = tmdbImageUrl(item.posterPath, "w342");
+                  const status = item.status === "queued" ? "排队中" : "获取中";
                   const cardInner = (
                     <>
                       <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[12px] border border-[var(--m2-accent-ring)] bg-[var(--m2-paper-1)]">
@@ -432,13 +440,13 @@ export function CinemaLibraryClient({
                           </div>
                         )}
                         <span className="absolute right-2 bottom-2 inline-flex items-center gap-1.5 rounded-full bg-black/75 px-2.5 py-1 text-[11px] font-medium text-[var(--m2-accent-text)] backdrop-blur-sm">
-                          <span className="m2-pulse" aria-hidden="true" />
-                          获取中
+                          {item.status === "running" && <span className="m2-pulse" aria-hidden="true" />}
+                          {status}
                         </span>
                       </div>
                       <div className="min-w-0">
                         <p className="m-0 truncate text-sm font-medium text-[var(--m2-ink)]">{item.title}</p>
-                        <p className="m2-tabular m-0 text-xs text-[var(--m2-ink-3)]">{item.year || "片源寻找中"}</p>
+                        <p className="m2-tabular m-0 text-xs text-[var(--m2-ink-3)]">{item.year || status}</p>
                       </div>
                     </>
                   );
@@ -449,7 +457,7 @@ export function CinemaLibraryClient({
                         type="button"
                         onClick={() => openMediaSheet({ tmdbId: item.tmdbId, mediaType: item.type })}
                         className="flex min-w-0 cursor-pointer flex-col gap-2 text-left"
-                        aria-label={`${item.title} 正在获取中，点击查看详情`}
+                        aria-label={`${item.title} ${status}，点击查看详情`}
                       >
                         {cardInner}
                       </button>
@@ -459,7 +467,7 @@ export function CinemaLibraryClient({
                     <div
                       key={`${item.type}-${item.tmdbId}`}
                       className="flex min-w-0 flex-col gap-2"
-                      aria-label={`${item.title} 正在获取中`}
+                      aria-label={`${item.title} ${status}`}
                     >
                       {cardInner}
                     </div>
@@ -492,7 +500,7 @@ export function CinemaLibraryClient({
         ) : null}
 
         {/* Rail 2: Recently Added (Horizontal 2:3 Poster Scroll Rail, up to 15 items) */}
-        {recentlyAdded.length > 0 ? (
+        {recentlyAdded.length > 0 && recentlyAdded.length < data.posterEntries.length ? (
           <section className="mb-12" aria-label="最近入库">
             <div className="mb-4 flex items-center justify-between gap-4">
               <h2 className="m-0 text-xl font-semibold tracking-[-0.015em] text-[var(--m2-ink)]">最近入库</h2>
@@ -624,25 +632,6 @@ export function CinemaLibraryClient({
           )}
         </section>
 
-        {/* Quiet Dual-Entry Bridge */}
-        <section className="flex flex-col items-start justify-between gap-6 rounded-[20px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-6 py-6 sm:flex-row sm:items-center sm:px-8">
-          <div>
-            <h2 className="m-0 mb-1 text-[17px] font-semibold text-[var(--m2-ink)]">
-              知道片名直接搜，不知道片名问影伴
-            </h2>
-            <p className="m-0 text-[13px] text-[var(--m2-ink-2)]">
-              点顶部搜索（桌面端按 ⌘K）可直接检索全网影视并一键入库，不走对话；拿不定主意或想定制片单再交给影伴。
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            <Button variant="secondary" onClick={() => openSearch("")}>
-              搜片直接获取
-            </Button>
-            <Button variant="primary" asChild>
-              <Link href="/cue">打开影伴</Link>
-            </Button>
-          </div>
-        </section>
       </div>
     </>
   );
@@ -737,6 +726,7 @@ export function ContinueWatchingCard({
           onOpenSheet({
             tmdbId: item.tmdbId,
             mediaType: item.type,
+            ...(item.type !== "movie" ? { seasonNumber: item.seasonNumber, episodeNumber: item.episodeNumber } : {}),
             autoPlay: true,
           })
         }
@@ -795,6 +785,7 @@ export function ContinueWatchingCard({
           onOpenSheet({
             tmdbId: item.tmdbId,
             mediaType: item.type,
+            ...(item.type !== "movie" ? { seasonNumber: item.seasonNumber } : {}),
             autoPlay: false,
           });
         }}

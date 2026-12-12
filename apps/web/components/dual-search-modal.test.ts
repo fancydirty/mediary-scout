@@ -262,6 +262,15 @@ describe("DualSearchModal", () => {
     expect(renderToStaticMarkup(render())).toContain('aria-label="查看 沙丘 详情"');
   });
 
+  it("keeps the local row available on Enter during an external search outage", async () => {
+    fetchSearch.mockResolvedValueOnce(Response.json({ query: "沙丘", external: [owned], providerError: "offline" }));
+    const html = renderToStaticMarkup(await searchForDune());
+    expect(html).toContain("片库里");
+    pressKey("Enter");
+    expectOpenDetail(owned);
+    expect(fetchSearch).toHaveBeenCalledTimes(1);
+  });
+
   it.each([dune, owned])("opens the detail sheet from the $title row body", async (item) => {
     fetchSearch.mockResolvedValueOnce(response());
     const tree = await searchForDune();
@@ -287,11 +296,11 @@ describe("DualSearchModal", () => {
     await searchForDune();
     expect(clickButton((props) => props.children === "一键获取")).toHaveBeenCalledTimes(1);
     expect(requestTrackingAction).toHaveBeenCalledExactlyOnceWith({
-      candidateId: `tmdb_movie_${dune.tmdbId}`, currentState: "can_request", storageId: "drive-1",
+      candidateId: `tmdb_movie_${dune.tmdbId}`, title: dune.title, currentState: "can_request", storageId: "drive-1",
     });
-    expect(find(render(), "button", (props) => props.children === "获取中")?.disabled).toBe(true);
+    expect(find(render(), "button", (props) => props.children === "提交中")?.disabled).toBe(true);
     await vi.advanceTimersByTimeAsync(0);
-    expect(find(render(), "button", (props) => props.children === "队列中")?.disabled).toBe(true);
+    expect(find(render(), "button", (props) => props.children === "已排队")?.disabled).toBe(true);
     expect(searchState.refreshActivity).toHaveBeenCalledTimes(1);
     expect(searchState.showToast).toHaveBeenCalledExactlyOnceWith("已加入后台队列");
     expect(searchState.closeSearch).not.toHaveBeenCalled();
@@ -311,7 +320,7 @@ describe("DualSearchModal", () => {
     pressKey("Enter");
     await vi.advanceTimersByTimeAsync(0);
     clickButton((props) => props.children === "获取全剧");
-    expect(requestSeriesAction).toHaveBeenCalledExactlyOnceWith({ candidateId: `tmdb_tv_224810_s${anchor}`, storageId: "drive-1" });
+    expect(requestSeriesAction).toHaveBeenCalledExactlyOnceWith({ candidateId: `tmdb_tv_224810_s${anchor}`, title: item.title, storageId: "drive-1" });
     expect(requestTrackingAction).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(0);
     expect(searchState.openMediaSheet).not.toHaveBeenCalled();

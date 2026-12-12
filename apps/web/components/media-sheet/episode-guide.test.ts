@@ -712,7 +712,7 @@ describe("MediaDetailSheet theater layout & acquisition", () => {
       expect(acquireTitleClick).toBeTypeOf("function");
       acquireTitleClick?.();
       await Promise.resolve();
-      expect(requestSeriesAction).toHaveBeenCalledWith({ candidateId: "tmdb_tv_99001_s1", storageId: undefined });
+      expect(requestSeriesAction).toHaveBeenCalledWith({ candidateId: "tmdb_tv_99001_s1", title: view.title, storageId: undefined });
       expect(fetchStub).toHaveBeenCalledWith("/api/media/99001?t=anime", expect.objectContaining({ cache: "no-store" }));
     } finally {
       vi.unstubAllGlobals();

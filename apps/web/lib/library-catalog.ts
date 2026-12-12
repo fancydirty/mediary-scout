@@ -1,3 +1,4 @@
+import { titleLogicalKey, toMediaNamespace } from "@media-track/workflow/sync";
 import {
   DRIVE_ORDER_SETTING_KEY,
   buildEmbyItemId,
@@ -100,6 +101,22 @@ export interface TitleHubSeason {
 
 export type { TitleAggregateState };
 
+type AcquisitionStatus = "queued" | "running";
+
+function activeAcquisitionStatus(
+  runs: Awaited<ReturnType<WorkflowRepository["listActiveWorkflowRuns"]>>,
+  tmdbId: number,
+  namespace: "tv" | "movie",
+): AcquisitionStatus | undefined {
+  let queued = false;
+  for (const { title, workflowRun } of runs) {
+    if (title.tmdbId !== tmdbId || toMediaNamespace(title.type) !== namespace || !isUserVisibleWorkflowKind(workflowRun.kind)) continue;
+    if (workflowRun.status === "running") return "running";
+    if (workflowRun.status === "queued") queued = true;
+  }
+  return queued ? "queued" : undefined;
+}
+
 export interface TitleHubView {
   kind: "tv";
   mediaType?: "tv" | "anime";
@@ -120,6 +137,7 @@ export interface TitleHubView {
   untrackedSeasonNumbers: number[];
   /** A queued/running acquisition for this title — disables all acquire buttons. */
   acquiring: boolean;
+  acquisitionStatus?: AcquisitionStatus;
 }
 
 /** A movie has no seasons — its detail page is a single status, not a season grid. */
@@ -135,9 +153,11 @@ export interface MovieHubView {
   releaseDate: string | null;
   genres?: string[];
   runtimeMinutes?: number | null;
+  canReserve?: boolean;
   /** acquired=已入库, reserved=未上映已预定, acquiring=获取中, missing=已上映未获取, untracked=未追踪. */
   state: "acquired" | "reserved" | "acquiring" | "missing" | "untracked";
   acquiring: boolean;
+  acquisitionStatus?: AcquisitionStatus;
   /** The film's file is in the library. Not the same as state "acquired": while a run
    *  of the film is queued or running (a user's replace request keeps the old file)
    *  the state reads 获取中. */
@@ -549,9 +569,7 @@ export async function getTitleHubView(
   const aggregate = aggregateStateFromSeasons(seasons);
   const airing = aggregateAiring(seasons);
 
-  const acquiring = (await repository.listActiveWorkflowRuns(scope)).some(
-    (snapshot) => snapshot.title.tmdbId === tmdbId && snapshot.title.type !== "movie" && isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
-  );
+  const acquisitionStatus = activeAcquisitionStatus(await repository.listActiveWorkflowRuns(scope), tmdbId, "tv");
 
   return {
     kind: "tv",
@@ -562,7 +580,8 @@ export async function getTitleHubView(
     airing,
     seasons,
     untrackedSeasonNumbers,
-    acquiring,
+    acquiring: Boolean(acquisitionStatus),
+    ...(acquisitionStatus ? { acquisitionStatus } : {}),
   };
 }
 
@@ -588,9 +607,7 @@ export async function getDetailView(
   const movieStates = trackedForTitle.filter((state) => state.title.type === "movie");
   if (movieStates.length > 0) {
     const movieState = movieStates[0]!;
-    const acquiring = (await repository.listActiveWorkflowRuns(scope)).some(
-      (snapshot) => snapshot.title.tmdbId === tmdbId && snapshot.title.type === "movie" && isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
-    );
+    const acquisitionStatus = activeAcquisitionStatus(await repository.listActiveWorkflowRuns(scope), tmdbId, "movie");
     const inventory = await detailSourceInventory(repository, scope.accountId, movieStates, allowProxyStreams, true);
     const driveBadges = inventory.badgesFor("MOVIE");
     const { obtained, hasPlayableFile, allMissingOnDrive } = detailPlaybackAvailability(
@@ -613,8 +630,8 @@ export async function getDetailView(
         ? buildEmbyItemId({ kind: "movie", tmdbId })
         : undefined;
     const reserved = isMovieUnreleased(movieState.title.releaseDate, now);
-    const state = acquiring ? "acquiring" : reserved ? "reserved" : obtained ? "acquired" : "missing";
-    return movieHubViewFromTitle(movieState.title, state, acquiring, obtained, driveBadges, {
+    const state = acquisitionStatus ? "acquiring" : reserved ? "reserved" : obtained ? "acquired" : "missing";
+    return movieHubViewFromTitle(movieState.title, state, acquisitionStatus, obtained, driveBadges, {
       ...(embyItemId ? { embyItemId } : {}),
       ...(allMissingOnDrive ? { allMissingOnDrive: true } : {}),
       ...(progressLabel ? { progressLabel } : {}),
@@ -627,7 +644,8 @@ export async function getDetailView(
       return null;
     }
     // Untracked stays untracked even if unreleased — `reserved` means tracked + waiting.
-    return movieHubViewFromTitle(movieTarget.title, "untracked", false, false);
+    return { ...movieHubViewFromTitle(movieTarget.title, "untracked", undefined, false),
+      canReserve: isMovieUnreleased(movieTarget.title.releaseDate, now) };
   };
 
   if (typeHint === "movie") return untrackedMovie();
@@ -637,7 +655,7 @@ export async function getDetailView(
 function movieHubViewFromTitle(
   title: MediaTitle,
   state: MovieHubView["state"],
-  acquiring: boolean,
+  acquisitionStatus: AcquisitionStatus | undefined,
   obtained: boolean,
   driveBadges?: EpisodeDriveBadge[],
   playback?: {
@@ -657,7 +675,8 @@ function movieHubViewFromTitle(
     backdropPath: title.backdropPath ?? null,
     releaseDate: title.releaseDate ?? null,
     state,
-    acquiring,
+    acquiring: Boolean(acquisitionStatus),
+    ...(acquisitionStatus ? { acquisitionStatus } : {}),
     obtained,
     ...(driveBadges && driveBadges.length > 0 ? { driveBadges } : {}),
     ...(playback?.embyItemId ? { embyItemId: playback.embyItemId } : {}),
@@ -670,9 +689,10 @@ export async function queueSeasonTracking(
   tmdbId: number,
   seasonNumber: number,
   storageId?: string,
+  details?: { title: string },
 ): Promise<CandidateTrackingRequestResult> {
   const scope = await getActiveWorkspaceScope(storageId);
-  return queueCandidateTracking(`tmdb_tv_${tmdbId}_s${seasonNumber}`, storageId, scope.accountId);
+  return queueCandidateTracking(`tmdb_tv_${tmdbId}_s${seasonNumber}`, storageId, scope.accountId, details);
 }
 
 /**
@@ -773,16 +793,18 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
   await ensureDemoSeeded(repository);
   const now = new Date().toISOString();
   const states = await repository.listTrackedSeasonStates(scope);
-  const byTitle = new Map<number, typeof states>();
+  const byTitle = new Map<string, typeof states>();
   for (const state of states) {
-    const list = byTitle.get(state.title.tmdbId) ?? [];
+    const key = titleLogicalKey(toMediaNamespace(state.title.type), state.title.tmdbId);
+    const list = byTitle.get(key) ?? [];
     list.push(state);
-    byTitle.set(state.title.tmdbId, list);
+    byTitle.set(key, list);
   }
 
   const entries: LibraryWallEntry[] = [];
-  for (const [tmdbId, titleStates] of byTitle) {
+  for (const titleStates of byTitle.values()) {
     const title = titleStates[0]!.title;
+    const { tmdbId } = title;
     let posterPath = title.posterPath ?? null;
     if (posterPath === null) {
       // Titles tracked before artwork persistence landed: enrich lazily
@@ -851,6 +873,7 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
 }
 
 export interface InProgressTitle {
+  status?: "queued" | "running";
   tmdbId: number;
   title: string;
   year: number;
@@ -866,26 +889,30 @@ export interface InProgressTitle {
  * after each sweep — the card must still open the page, where the user edits or
  * withdraws the message (design §1 G2).
  */
-export async function getInProgressTitles(storageId?: string): Promise<InProgressTitle[]> {
+export async function getInProgressTitles(storageId?: string, { fetchPosters = true } = {}): Promise<InProgressTitle[]> {
   const repository = getWorkflowRepository();
   const scope = await getActiveWorkspaceScope(storageId);
   const active = (await repository.listActiveWorkflowRuns(scope)).filter(
     (snapshot) => snapshot.workflowRun.kind !== "replace_request" && isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
   );
-  const byTmdb = new Map<number, InProgressTitle>();
+  const byTmdb = new Map<string, InProgressTitle>();
   for (const snapshot of active) {
     const title = snapshot.title;
-    if (byTmdb.has(title.tmdbId)) {
+    const key = titleLogicalKey(toMediaNamespace(title.type), title.tmdbId);
+    const previous = byTmdb.get(key);
+    if (previous) {
+      if (snapshot.workflowRun.status === "running") previous.status = "running";
       continue;
     }
     let posterPath = title.posterPath ?? null;
-    if (posterPath === null) {
+    if (posterPath === null && fetchPosters) {
       posterPath =
         title.type === "movie"
           ? (await movieTargetFromTmdbId(title.tmdbId))?.title.posterPath ?? null
           : (await seriesTargetFor(title.tmdbId))?.title.posterPath ?? null;
     }
-    byTmdb.set(title.tmdbId, {
+    byTmdb.set(key, {
+      status: snapshot.workflowRun.status === "running" ? "running" : "queued",
       tmdbId: title.tmdbId,
       title: title.title,
       year: title.year,

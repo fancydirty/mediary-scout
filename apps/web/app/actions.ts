@@ -8,9 +8,16 @@ import type { ManualPatrolResponse } from "../lib/manual-patrol";
 import type { CandidateTrackingRequestResult, DiscoveryEligibilityFailureCode } from "../lib/workflow-runtime";
 import { describeAcquisitionReceipt, isRemoteAcquisitionReceipt, QUARANTINED_ACQUISITION_MESSAGE, type AcquisitionUnavailableCode } from "../lib/sync/acquisition-router";
 
+// Display-only metadata for Sync. The host resolves the actual work from the candidate ID.
+function orderLabel(title: unknown) {
+  return typeof title === "string" && title.trim() ? { title: title.trim().slice(0, 200) } : undefined;
+}
+
 function trackingReceipt(request: CandidateTrackingRequestResult): RequestTrackingActionResult | null {
   if (isRemoteAcquisitionReceipt(request)) return { status: request.status === "already_running_on_peer" ? "active_workflow" : "requested",
-    message: describeAcquisitionReceipt(request) };
+    message: describeAcquisitionReceipt(request),
+    queueLabel: request.status === "queued_waiting_for_peer" ? "等待主设备上线" :
+      request.status === "dispatched_to_peer" ? "已派单" : request.status === "already_running_on_peer" ? "主设备处理中" : "已排队" };
   if (request.status !== "unsupported") return null;
   return request.code === "llm_not_configured" ? { status: "llm_not_configured", message: request.message } :
     { status: "unsupported", message: request.message, ...(request.code ? { code: request.code } : {}) };
@@ -206,6 +213,7 @@ export async function connectPan123TokenAction(token: string): Promise<ConnectQu
 }
 
 export interface RequestTrackingActionResult {
+  queueLabel?: string;
   status:
     | "requested"
     | "already_tracked"
@@ -222,6 +230,7 @@ export interface RequestTrackingActionResult {
 
 export async function requestTrackingAction(input?: {
   candidateId?: string;
+  title?: string;
   currentState?: "can_request" | "already_tracked" | "active_workflow" | "can_reserve" | "reserved";
   /** Tree model: the active workspace drive — acquisition lands HERE, not the primary. */
   storageId?: string;
@@ -265,7 +274,7 @@ export async function requestTrackingAction(input?: {
   }
 
   if (input?.candidateId) {
-    const request = await queueCandidateTracking(input.candidateId, input.storageId);
+    const request = await queueCandidateTracking(input.candidateId, input.storageId, undefined, orderLabel(input.title));
     const receipt = trackingReceipt(request);
     if (receipt) return receipt;
     if (request.status === "already_tracked") {
@@ -295,13 +304,14 @@ export async function requestTrackingAction(input?: {
 
 export async function requestSeriesAction(input: {
   candidateId: string;
+  title?: string;
   // Tree model: the active workspace drive — REQUIRED (value may be undefined =
   // primary) so a non-primary acquisition can't silently mis-route. See note on
   // requestSeasonAction.
   storageId: string | undefined;
 }): Promise<RequestTrackingActionResult> {
   assertNotDemo();
-  const request = await queueCandidateSeries(input.candidateId, input.storageId);
+  const request = await queueCandidateSeries(input.candidateId, input.storageId, undefined, orderLabel(input.title));
   const receipt = trackingReceipt(request);
   if (receipt) return receipt;
   if (request.status === "already_tracked") {
@@ -369,6 +379,7 @@ export async function importForeignWorkAction(input: {
 
 export async function requestSeasonAction(input: {
   tmdbId: number;
+  title?: string;
   seasonNumber: number;
   // Tree model: the active workspace drive — acquisition lands HERE, not the
   // primary. REQUIRED (value may be undefined = primary) so every call site must
@@ -379,7 +390,7 @@ export async function requestSeasonAction(input: {
 }): Promise<RequestTrackingActionResult> {
   assertNotDemo();
   const { queueSeasonTracking } = await import("../lib/library-catalog");
-  const request = await queueSeasonTracking(input.tmdbId, input.seasonNumber, input.storageId);
+  const request = await queueSeasonTracking(input.tmdbId, input.seasonNumber, input.storageId, orderLabel(input.title));
   const receipt = trackingReceipt(request);
   if (receipt) return receipt;
   if (request.status === "already_tracked") {
@@ -2026,4 +2037,3 @@ export async function getVirtualEmbyBackfillStatusAction(): Promise<VirtualEmbyB
     return { ok: false, message: error instanceof Error ? error.message : String(error) };
   }
 }
-

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Film, Loader2, Search, X } from "lucide-react";
 import type { DualSearchExternalItem, DualSearchResponse } from "../app/api/search/route";
 import { requestSeriesAction, requestTrackingAction } from "../app/actions";
@@ -27,8 +27,9 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
   const [data, setData] = useState(EMPTY_SEARCH);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [acquiringIds, setAcquiringIds] = useState<Set<string>>(new Set());
-  const [queuedIds, setQueuedIds] = useState<Set<string>>(new Set());
+  const [receipts, setReceipts] = useState<Map<string, string>>(new Map());
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const resultsRef = useRef<HTMLDivElement | null>(null);
   const activeSearchRef = useRef<{ query: string; controller: AbortController } | null>(null);
   const dataRef = useRef(EMPTY_SEARCH);
   const loadingRef = useRef(false);
@@ -39,6 +40,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
     loadingRef.current = false;
     dataRef.current = EMPTY_SEARCH;
     setPendingQuery(null);
+    setReceipts(new Map());
     setData(EMPTY_SEARCH);
     setSelectedIndex(0);
   }, []);
@@ -51,6 +53,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
     loadingRef.current = true;
     dataRef.current = EMPTY_SEARCH;
     setPendingQuery(trimmed);
+    setReceipts(new Map());
     setData(EMPTY_SEARCH);
     setSelectedIndex(0);
     try {
@@ -94,17 +97,18 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
     // A legacy ?q= deep link is a draft, just like text the user typed.
     setQuery(searchOpen ? searchInitialQuery.trim() : "");
     return () => activeSearchRef.current?.controller.abort();
-  }, [searchOpen, searchInitialQuery, resetSearch]);
+  }, [searchOpen, searchInitialQuery, storageId, resetSearch]);
 
   const trimmed = query.trim();
   const searchingCurrentQuery = pendingQuery === trimmed;
   const resultsReady = Boolean(trimmed) && !searchingCurrentQuery && data.query === trimmed;
   const rows = resultsReady ? data.external : [];
   const providerError = resultsReady ? data.providerError : null;
+  const localCount = rows.filter(row => row.inLibrary).length;
 
   const openItem = (item: DualSearchExternalItem) => {
     closeSearch();
-    openMediaSheet({ tmdbId: item.tmdbId, mediaType: item.mediaType });
+    openMediaSheet({ tmdbId: item.tmdbId, mediaType: item.libraryType ?? item.mediaType });
   };
 
   const handleDirectAcquire = async (item: DualSearchExternalItem) => {
@@ -112,7 +116,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
       openItem(item);
       return;
     }
-    if (acquiringIds.has(item.id) || queuedIds.has(item.id) || item.acquiring || item.actionDisabled) return;
+    if (acquiringIds.has(item.id) || receipts.has(item.id) || item.acquiring || item.actionDisabled) return;
     if (isDemoModeClient()) {
       recordDemoAcquisition({
         tmdbId: item.tmdbId,
@@ -121,7 +125,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
         type: item.mediaType,
         posterPath: item.posterPath,
       });
-      setQueuedIds((prev) => new Set(prev).add(item.id));
+      setReceipts((prev) => new Map(prev).set(item.id, "已排队"));
       refreshActivity();
       showToast(`已将《${item.title}》加入演示获取队列`);
       return;
@@ -132,16 +136,19 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
       const result =
         item.mediaType === "tv"
           ? await requestSeriesAction({
+              title: item.title,
               candidateId: `tmdb_tv_${item.tmdbId}_s${item.seasonNumbers.find((season) => season > 0) ?? item.seasonNumbers[0] ?? 1}`,
               storageId,
             })
           : await requestTrackingAction({
+              title: item.title,
               candidateId: `tmdb_movie_${item.tmdbId}`,
               currentState: item.actionState,
               ...(storageId ? { storageId } : {}),
             });
       if (result.status === "requested" || result.status === "reserved" || result.status === "active_workflow") {
-        setQueuedIds((prev) => new Set(prev).add(item.id));
+        const label = result.queueLabel ?? (result.status === "reserved" ? "已预定" : result.status === "active_workflow" ? "处理中" : "已排队");
+        setReceipts((prev) => new Map(prev).set(item.id, label));
         refreshActivity();
       }
       showToast(result.message);
@@ -161,14 +168,16 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
     if (rows.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       event.preventDefault();
       const step = event.key === "ArrowDown" ? 1 : -1;
-      setSelectedIndex((prev) => (prev + step + rows.length) % rows.length);
+      const index = (selectedIndex + step + rows.length) % rows.length;
+      setSelectedIndex(index);
+      resultsRef.current?.querySelectorAll("[data-search-item]")[index]?.scrollIntoView({ block: "nearest" });
     } else if (event.key === "Enter") {
       const currentQuery = event.currentTarget.value.trim();
       if (!currentQuery) return;
       event.preventDefault();
       const result = dataRef.current;
       if (shouldSearchBeforeEnter({ query: currentQuery, loading: loadingRef.current,
-        resultsQuery: result.providerError ? "" : result.query })) {
+        resultsQuery: result.providerError && !result.external.length ? "" : result.query })) {
         void runSearch(currentQuery);
         return;
       }
@@ -229,17 +238,17 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
           </button>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden p-2">
+        <div ref={resultsRef} className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden p-2">
           {providerError ? (
             <div className="mx-3 my-2 rounded-[12px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-4 py-3 text-xs text-[var(--m2-warn)]">
-              元数据搜索暂时不可用：{providerError}
+              {localCount ? "暂时无法搜索片库外的作品，已显示片库结果。" : `元数据搜索暂时不可用：${providerError}`}
             </div>
           ) : null}
 
           {rows.length > 0 ? (
             <div className="mb-1">
               <div className="flex flex-wrap items-center justify-between gap-1 px-3 py-2 text-[11px] font-semibold text-[var(--m2-ink-3)]">
-                <span>搜索结果</span>
+                <span>{rows[0]?.inLibrary ? "片库里" : "搜索结果"}</span>
                 {data.interpretedQuery ? (
                   <span className="font-normal text-[var(--m2-ink-2)]">已按「{data.interpretedQuery}」匹配</span>
                 ) : null}
@@ -249,13 +258,20 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
                 const poster = tmdbImageUrl(item.posterPath, "w342");
                 const owned = isAlreadyOwnedSearchItem(item);
                 const isBusy = acquiringIds.has(item.id);
-                const isQueued = queuedIds.has(item.id) || item.acquiring;
+                const receipt = receipts.get(item.id);
+                const isQueued = Boolean(receipt) || item.acquiring;
+                const kind = item.libraryType === "anime" ? "动画" : item.mediaType === "tv" ? "剧集" : "电影";
+                const seasons = item.seasonNumbers.filter(n => n > 0).length;
+                const detail = [item.year || null, kind,
+                  seasons ? `${item.inLibrary ? "片库 " : "共 "}${seasons} 季` : null,
+                  item.acquisitionStatus === "queued" ? "排队中" : item.acquisitionStatus === "running" ? "获取中" : null,
+                ].filter(Boolean).join(" · ");
                 const label = owned
                   ? "打开详情"
                   : isBusy
-                    ? "获取中"
+                    ? "提交中"
                     : isQueued
-                      ? "队列中"
+                      ? receipt ?? (item.acquisitionStatus === "queued" ? "已排队" : "处理中")
                       : item.actionState === "can_reserve"
                         ? "预约上映"
                         : item.mediaType === "tv"
@@ -263,8 +279,12 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
                           : "一键获取";
 
                 return (
+                  <Fragment key={`ext-${item.id}`}>
+                    {idx > 0 && !item.inLibrary && rows[idx - 1]?.inLibrary ? (
+                      <div className="px-3 pt-3 pb-2 text-[11px] font-semibold text-[var(--m2-ink-3)]">更多作品</div>
+                    ) : null}
                   <div
-                    key={`ext-${item.id}`}
+                    data-search-item
                     onMouseEnter={() => setSelectedIndex(idx)}
                     className={`flex w-full items-center rounded-[12px] transition-colors duration-150 ${
                       active ? "bg-[var(--m2-paper-2)]" : "hover:bg-[var(--m2-paper-2)]"
@@ -280,7 +300,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
                       <span className="min-w-0">
                         <span className="block truncate text-[13px] font-semibold text-[var(--m2-ink)]">{item.title}</span>
                         <span className="m2-tabular mt-0.5 block truncate text-xs text-[var(--m2-ink-3)]">
-                          {item.year} · {item.mediaType === "tv" ? `剧集 · 共 ${Math.max(1, item.seasonNumbers.length)} 季` : "电影"}
+                          {detail}
                         </span>
                       </span>
                     </button>
@@ -300,6 +320,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
                       {label}
                     </button>
                   </div>
+                  </Fragment>
                 );
               })}
             </div>

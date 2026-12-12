@@ -162,6 +162,17 @@ describe("CinemaLibraryClient streaming rails, wall filters, and URL helpers", (
 
     const html = renderToStaticMarkup(createElement(CinemaLibraryClient, { data }));
 
+    const tinyLibrary = renderToStaticMarkup(createElement(CinemaLibraryClient, {
+      data: { ...data, recentlyAdded: posters, inProgress: [
+        { tmdbId: 41, title: "海街日记", type: "movie", year: 2015, posterPath: null, status: "queued" },
+        { tmdbId: 42, title: "小森林", type: "movie", year: 2014, posterPath: null, status: "running" },
+      ] },
+    }));
+    expect(tinyLibrary).not.toContain('aria-label="最近入库"');
+    expect(tinyLibrary).not.toContain("知道片名直接搜");
+    expect(tinyLibrary).toContain("海街日记 排队中");
+    expect(tinyLibrary).toContain("小森林 获取中");
+
     // Both horizontal rails render cleanly
     expect(html).toContain('aria-label="继续观看"');
     expect(html).toContain('aria-label="最近入库"');
@@ -200,6 +211,8 @@ describe("CinemaLibraryClient streaming rails, wall filters, and URL helpers", (
     expect(cardSpy).toHaveBeenCalledWith({
       tmdbId: 95396,
       mediaType: "tv",
+      seasonNumber: 1,
+      episodeNumber: 6,
       autoPlay: true,
     });
 
@@ -210,6 +223,7 @@ describe("CinemaLibraryClient streaming rails, wall filters, and URL helpers", (
     expect(cardSpy).toHaveBeenCalledWith({
       tmdbId: 95396,
       mediaType: "tv",
+      seasonNumber: 1,
       autoPlay: false,
     });
   });
