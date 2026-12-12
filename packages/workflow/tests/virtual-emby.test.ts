@@ -595,6 +595,95 @@ describe("Virtual Emby Server", () => {
     expect(statusOf(missing)).toBe(404);
   });
 
+  it("scopes bulk PlayedItems updates to visible catalog when allowProxyStreams=false", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+
+    // Add a 3rd episode available ONLY on Quark (proxy-only drive)
+    await repo.upsertEpisodeCopies([
+      {
+        trackedSeasonId: "tmdb_tv_1399_s1",
+        episodeCode: "S01E03",
+        storageId: "cs_quark",
+        fileIds: ["f_qk_S01E03"],
+        sizeBytes: 3_000_000_000,
+        quality: "4K",
+        runId: "run_tv_qk",
+        recordedAt: "2026-11-23T00:00:00.000Z",
+      },
+    ]);
+    await repo.upsertPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 1399,
+      mediaType: "tv",
+      seasonNumber: 1,
+      episodeNumber: 3,
+      positionTicks: 123_456,
+      durationTicks: 600_000,
+      played: true,
+      playCount: 1,
+      lastPlayedAt: "2026-12-09T00:00:00.000Z",
+    });
+
+    // Confirm LAN sees 3 episodes while remote sees 2
+    expect(await loadVirtualEmbyPlayableCounts(repo, DEFAULT_ACCOUNT_ID, { allowProxyStreams: true })).toMatchObject({
+      episodes: 3,
+    });
+    expect(await loadVirtualEmbyPlayableCounts(repo, DEFAULT_ACCOUNT_ID, { allowProxyStreams: false })).toMatchObject({
+      episodes: 2,
+    });
+
+    const remoteCtx = {
+      repository: repo,
+      resolveDownloadLink: vi.fn(),
+      allowProxyStreams: false,
+      now: () => "2026-12-12T03:00:00.000Z",
+    };
+
+    // Remote bulk mark played + unplayed should only affect the 2 visible direct-drive episodes
+    const markPlayed = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Users/u1/PlayedItems/tv_1399", { token: ownerToken }),
+      remoteCtx,
+    );
+    expect(statusOf(markPlayed)).toBe(200);
+    if (markPlayed.kind === "json") {
+      expect(markPlayed.body).toMatchObject({ Played: true, UnplayedItemCount: 0 });
+    }
+
+    const markUnplayed = await handleVirtualEmbyRequest(
+      makeReq("DELETE", "/Users/u1/PlayedItems/tv_1399", { token: ownerToken }),
+      remoteCtx,
+    );
+    expect(statusOf(markUnplayed)).toBe(200);
+    if (markUnplayed.kind === "json") {
+      expect(markUnplayed.body).toMatchObject({ Played: false, UnplayedItemCount: 2 });
+    }
+
+    // Series GET under the same remote scope agrees on UnplayedItemCount === 2
+    const seriesGet = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items/tv_1399", { token: ownerToken }),
+      remoteCtx,
+    );
+    expect(statusOf(seriesGet)).toBe(200);
+    if (seriesGet.kind === "json") {
+      expect((seriesGet.body as { UserData: { UnplayedItemCount: number } }).UserData.UnplayedItemCount).toBe(2);
+    }
+
+    // Hidden Quark-only episode's playback progress was NOT modified or cleared
+    const ep3Progress = await repo.getPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 1399,
+      mediaType: "tv",
+      seasonNumber: 1,
+      episodeNumber: 3,
+    });
+    expect(ep3Progress).toMatchObject({
+      played: true,
+      positionTicks: 123_456,
+      playCount: 1,
+    });
+  });
+
   it("enforces item-scoped playback tokens, login throttle 429, and accurate playable counts", async () => {
     const repo = new InMemoryWorkflowRepository();
     const { ownerToken } = await seedCatalog(repo);

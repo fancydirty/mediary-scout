@@ -2362,7 +2362,14 @@ export async function handleVirtualEmbyRequest(
   // Mark Played / Unplayed: POST/DELETE /Users/{uid}/PlayedItems/{itemId}
   if (lower[0] === "users" && lower[2] === "playeditems" && segments[3]) {
     if (method === "POST" || method === "DELETE") {
-      const res = await handleSetPlayed(segments[3], method === "POST", account.id, ctx.repository, nowIso);
+      const res = await handleSetPlayed(
+        segments[3],
+        method === "POST",
+        account.id,
+        ctx.repository,
+        nowIso,
+        allowProxyStreams,
+      );
       ctx.catalogCache?.invalidate(account.id);
       return res;
     }
@@ -3553,6 +3560,7 @@ async function handleSetPlayed(
   accountId: string,
   repo: WorkflowRepository,
   nowIso: string,
+  allowProxyStreams = true,
 ): Promise<VirtualEmbyResult> {
   const normalizedId = itemId.trim();
   const ref = parseEmbyItemId(normalizedId);
@@ -3561,7 +3569,7 @@ async function handleSetPlayed(
   }
 
   if (ref.kind === "series" || ref.kind === "season") {
-    const catalog = await loadAccountCatalog(repo, accountId);
+    const catalog = await loadAccountCatalog(repo, accountId, { allowProxyStreams });
     const episodes =
       ref.kind === "series"
         ? catalog.seriesById.get(normalizedId)?.seasons.flatMap((s) => s.episodes)
