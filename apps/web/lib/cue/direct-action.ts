@@ -6,7 +6,7 @@ import {
 import type { WorkflowRepository, WorkflowScope } from "@media-track/workflow";
 import { executeCueAction, type CueActionInput } from "./execute-action";
 import { checkCueResources } from "./resource-check";
-import { cueMediaKey, type VerifiedCueMedia, type createCueTurnGuard } from "./turn-guard";
+import { cueMediaKey, presentedCueMedia, type VerifiedCueMedia, type createCueTurnGuard } from "./turn-guard";
 
 export interface DirectCueTurn {
   id: string;
@@ -36,7 +36,7 @@ export function directCueActions(
     const context = {
       current: turn.current, previous: turn.previous, titles: [...titles.values()].slice(0, 48),
       focused: turn.focus && named(turn.focus) ? turn.focus : undefined,
-      presented: turn.previousEvidence.filter(t => t.presentedRank).sort((a, b) => a.presentedRank! - b.presentedRank!).map(cueMediaKey),
+      presented: presentedCueMedia(turn.previousEvidence).map(cueMediaKey),
       lastLookup: recentLookup(guard.getFreshMedia()) ?? lastLookup,
     };
     const result = await generateText({ model: turn.model(), maxRetries: 0, system: CUE_DECISION_SYSTEM,

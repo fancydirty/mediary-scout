@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
-import { createEpisodeStates, queueReplaceRequest, FakeResourceProvider, InMemoryWorkflowRepository, MUSE_THREAD_EPOCH_SETTING_KEY, type TrackedSeasonState } from "@media-track/workflow";
+import { createEpisodeStates, setVirtualEmbyEnabled, queueReplaceRequest, FakeResourceProvider, InMemoryWorkflowRepository, MUSE_THREAD_EPOCH_SETTING_KEY, type TrackedSeasonState } from "@media-track/workflow";
 
 vi.mock("server-only", () => ({}));
 
@@ -709,6 +709,9 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     expect(receipt).toMatchObject({ state: "output-available", input: { title: "星际穿越", year: 2014, posterPath: "/p.jpg" },
       output: { ok: true, status: "queued" } });
     expect(JSON.stringify(receipt)).not.toContain("tmdb_movie_99999");
+    expect(receipt).toMatchObject({ output: { message: "《星际穿越》已排队获取。" } });
+    expect(capturedGatewayBodies.filter(call => call.stream)).toHaveLength(2);
+    expect(reply.parts.filter(part => part.type === "text")).toEqual([]);
     expect(queueTrackingCalls).toEqual([{ candidateId: "tmdb_movie_157336", storageId: undefined }]);
   });
 
@@ -745,6 +748,58 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
   const say = (id: string, text: string): UIMessage => ({ id, role: "user", parts: [{ type: "text", text }] });
   const side = (messages: UIMessage[], mediaContext: object = iceContext) =>
     chatPost(makePost("http://localhost:3300/api/cue/chat", { sideThread: true, mediaContext, messages }));
+
+  const pickMovie = { tmdbId: 157336, mediaType: "movie", subtitle: "书架背后的父女约定。" };
+  const pickIce = { tmdbId: 283428, mediaType: "tv", subtitle: "用球场的喧闹衬出她的安静。" };
+  const daily = (id: string, prompt: string) => chatPost(makePost("http://localhost:3300/api/cue/chat", { message: say(id, prompt) }));
+  const picks = (choices: object[]) => ({ name: "presentMediaChoices", input: { choices } });
+  const showPicks = async () => {
+    await seedIceWall();
+    await setVirtualEmbyEnabled(repo, true);
+    nextToolCalls = [{ name: "queryLibrary", input: {} }, picks([pickIce, { ...pickMovie, title: "冒牌", year: 1901,
+      inLibrary: true, playable: true, posterPath: "/wrong.jpg", candidateId: "tmdb_movie_123" }])];
+    const answer = await readChatReply(await daily("pick", "今晚想看点安静的，推荐两部吧"));
+    expect(answer.parts.find(p => p.type === "tool-presentMediaChoices")).toMatchObject({ state: "output-available",
+      output: { choices: [
+        { ...pickIce, title: "冰之城墙", year: 2026, inLibrary: true, playable: true },
+        { ...pickMovie, title: "星际穿越", year: 2014, posterPath: "/p.jpg", backdropPath: "/b.jpg", inLibrary: false, playable: false },
+      ] } });
+    expect(queueTrackingCalls).toEqual([]);
+  };
+  it("uses the presented order instead of tool order for a second read and an explicit acquisition", async () => {
+    await showPicks();
+    nextToolCalls = [picks([{ rank: 2, subtitle: "想念家人的时候看，会有另一种感受。" }])];
+    const picked = await readChatReply(await daily("pick2", "就第二部"));
+    expect(picked.parts.find(p => p.type === "tool-presentMediaChoices")).toMatchObject({ state: "output-available",
+      output: { choices: [{ tmdbId: 157336, title: "星际穿越" }] } });
+    expect(queueTrackingCalls).toEqual([]);
+    const system = capturedGatewayBodies.find(body => String(body.messages[0]?.content).includes("上一轮展示"));
+    expect(JSON.stringify(system?.messages[0])).toContain("movie:157336");
+    decision = { action: "acquire", key: "movie:157336", conditional: false, rank: 1 };
+    nextToolCalls = [{ name: "acquireMovie", input: { tmdbId: 157336, title: "随便", reason: "交办" } }];
+    const receipt = await readChatReply(await daily("get", "帮我把这部收了"));
+    expect(receipt.parts.find(p => p.type === "tool-acquireMovie")).toMatchObject({ output: { ok: true, status: "queued" } });
+    expect(queueTrackingCalls).toEqual([{ candidateId: "tmdb_movie_157336", storageId: undefined }]);
+    const review = capturedGatewayBodies.find(body => !body.stream)!;
+    expect(JSON.parse(gatewayText(review.messages[1]!.content)).presented).toEqual(["movie:157336"]);
+  });
+  it.each([1, 2])("validates spoken rank against the only displayed list before dispatch (rank %i)", async rank => {
+    await showPicks();
+    decision = { action: "acquire", key: "movie:157336", conditional: false, rank };
+    nextToolCalls = [{ name: "acquireMovie", input: { tmdbId: 157336, title: "任意", reason: "第二部" } }];
+    await (await daily("order1", "帮我收了第二部")).text();
+    const review = capturedGatewayBodies.find(body => !body.stream)!;
+    expect(JSON.parse(gatewayText(review.messages[1]!.content)).presented).toEqual(["tv:283428", "movie:157336"]);
+    expect(queueTrackingCalls).toHaveLength(rank === 2 ? 1 : 0);
+  });
+  it("rejects a partial list, accepts a corrected one and never publishes a second order of picks in one reply", async () => {
+    nextToolCalls = [{ name: "queryLibrary", input: {} }, picks([{ ...pickMovie, tmdbId: 404 }, pickMovie]), picks([pickMovie]), picks([pickMovie])];
+    const result = await readChatReply(await daily("bad-list", "那部片有个书架，能帮我找一下吗？"));
+    const rendered = result.parts.filter(p => p.type === "tool-presentMediaChoices" && "state" in p && p.state === "output-available");
+    expect(rendered).toHaveLength(1);
+    expect(rendered[0]).toMatchObject({ output: { choices: [{ tmdbId: 157336, title: "星际穿越" }] } });
+    expect(queueTrackingCalls).toEqual([]);
+  });
 
   it("a scoped direct request survives retry without a second order or a main chat entry", async () => {
     const work = await seedIceWall();

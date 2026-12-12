@@ -10,7 +10,13 @@ export type CueActionType =
   | "mount_subtitle";
 export type MuseActionType = CueActionType;
 
-export type CueChoiceCardItem = ChannelMediaChoice;
+export type CueChoiceCardItem = ChannelMediaChoice & {
+  backdropPath?: string | null | undefined;
+  runtimeMinutes?: number | null | undefined;
+  playable?: boolean | undefined;
+  acquiring?: boolean | undefined;
+  anime?: boolean | undefined;
+};
 export type MuseChoiceCardItem = CueChoiceCardItem;
 
 export interface CueChoiceCardPayload {

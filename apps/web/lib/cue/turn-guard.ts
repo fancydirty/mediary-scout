@@ -15,6 +15,7 @@ export const VerifiedCueMediaSchema = z.object({
   candidateId: z.string().optional(),
   seasonNumber: z.number().int().positive().optional(),
   episodeNumber: z.number().int().positive().optional(),
+  runtimeMinutes: z.number().int().positive().max(1440).nullish(),
   presentedRank: z.number().int().min(1).max(4).optional(),
   lookup: z.object({
     tmdbId: z.number().int().positive(), mediaType: z.enum(["tv", "anime"]),
@@ -29,6 +30,12 @@ export type VerifiedCueMedia = z.infer<typeof VerifiedCueMediaSchema>;
 export function cueMediaKey({ tmdbId, mediaType }: Pick<VerifiedCueMedia, "tmdbId" | "mediaType">): string {
   // TV and anime share the same TMDB namespace, distinct from movies.
   return `${mediaType === "movie" ? "movie" : "tv"}:${tmdbId}`;
+}
+
+export function presentedCueMedia(items: readonly VerifiedCueMedia[]) {
+  const sorted = items.filter((item): item is VerifiedCueMedia & { title: string; presentedRank: number } =>
+    !!item.title?.trim() && item.presentedRank != null).sort((a, b) => a.presentedRank - b.presentedRank);
+  return sorted.every((t, i) => t.presentedRank === i + 1) && new Set(sorted.map(cueMediaKey)).size === sorted.length ? sorted : [];
 }
 
 export function parseCueMediaList(value: unknown): VerifiedCueMedia[] {
@@ -134,20 +141,26 @@ export function createCueTurnGuard(options?: {
         year: item.year !== undefined ? item.year : previous?.year,
         posterPath: item.posterPath !== undefined ? item.posterPath : previous?.posterPath,
         backdropPath: item.backdropPath ?? previous?.backdropPath,
+        runtimeMinutes: item.runtimeMinutes ?? previous?.runtimeMinutes,
         candidateId: item.candidateId ?? previous?.candidateId,
       };
       verified.set(key, merged);
       if (fresh) freshMedia.set(key, merged);
     }
   }
-  rememberMedia(options?.verifiedMedia ?? []);
+  // A prior rank belongs only to the reply that displayed it. Referencing
+  // the same title for approval later must not resurrect that earlier list.
+  rememberMedia((options?.verifiedMedia ?? []).map(({ presentedRank: _rank, ...media }) => media));
   return {
     rememberMedia,
     get tainted() { return tainted; },
     taint() { tainted = true; },
     getFreshMedia: () => [...freshMedia.values()],
     getVerifiedMedia: () => [...verified.values()],
-    rememberApprovalMedia: (media: VerifiedCueMedia) => approvalMedia.set(cueMediaKey(media), media),
+    rememberApprovalMedia(media: VerifiedCueMedia) {
+      const key = cueMediaKey(media);
+      approvalMedia.set(key, { ...approvalMedia.get(key), ...media });
+    },
     getApprovalMedia: () => [...approvalMedia.values()],
     async verifyMedia(input: Pick<VerifiedCueMedia, "tmdbId" | "mediaType">) {
       const key = cueMediaKey(input);

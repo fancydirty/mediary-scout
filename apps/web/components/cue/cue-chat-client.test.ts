@@ -115,6 +115,28 @@ afterEach(() => {
 });
 
 describe("CueMessageBubble & CueChatClient", () => {
+  it("shows only completed recommendations, never a radio quiz or an unverified stream preview", () => {
+    const ice = { tmdbId: 283428, mediaType: "tv", title: "冰之城墙", year: 2026, posterPath: "/ice.jpg", backdropPath: "/still.jpg",
+      subtitle: "心思藏在球场边。", inLibrary: true, playable: false };
+    const other = { ...ice, tmdbId: 157336, title: "星际穿越", year: 2014, mediaType: "movie", subtitle: "书架的一面", playable: true };
+    const render = (choices: object[], state = "output-available") => renderToStaticMarkup(createElement(CueMessageBubble,
+      bubbleProps({ id: "cue", role: "assistant", parts: [{ type: "tool-presentMediaChoices", toolCallId: "1",
+        input: { choices: [other] }, state, output: state === "output-available" ? { choices } : undefined } as never] })));
+    expect(render([], "input-available")).not.toContain("星际穿越");
+    expect(render([], "output-error")).not.toContain("星际穿越");
+    const single = render([ice]);
+    expect(single).toContain("/api/tmdb-image/w1280/still.jpg");
+    expect(single).toContain("心思藏在球场边。");
+    expect(single).not.toMatch(/role="radio|>播放<|>获取<|选一部看看/);
+    const pair = render([ice, other]);
+    expect(pair).not.toContain('role="radio');
+    expect(pair.indexOf("冰之城墙")).toBeLessThan(pair.indexOf("星际穿越"));
+    expect(pair).toContain("/api/tmdb-image/w342/ice.jpg");
+    expect(pair).toContain("播放《星际穿越》");
+    expect(pair).toContain("查看《冰之城墙》详情");
+    expect(pair).toContain('aria-label="第 2 部');
+  });
+
   it("opens one quiet daily thread, gives the greeting only to new visitors and keeps old requests", () => {
     const empty = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: emptyCueHistory }));
     expect(empty).toContain("今晚想看什么？");

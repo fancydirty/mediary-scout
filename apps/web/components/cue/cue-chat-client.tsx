@@ -34,6 +34,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type { CueLookupResult } from "@media-track/workflow/sync";
+import { CueChoiceCard } from "./cue-picks";
 import { CueFace } from "../mediary-brand";
 import type {
   CueHistoryActionResponse,
@@ -772,13 +773,15 @@ export function CueChatClient({
     ],
   );
 
-  const submitDirectPrompt = useCallback(
-    (prompt: string) => {
-      const clean = prompt.trim();
-      if (!clean || isBusy || withdrawInFlightRef.current) return;
+  const requestFromChoice = useCallback(
+    (choice: CueChoiceCardItem) => {
+      if (isBusy || withdrawInFlightRef.current) return;
       clearError();
       statusRef.current = "submitted";
-      void sendMessage({ text: clean });
+      const kind = choice.mediaType === "movie" ? "电影" : "剧集";
+      const mediaContext = { tmdbId: choice.tmdbId, mediaType: choice.anime ? "anime" : choice.mediaType };
+      void sendMessage({ text: `帮我获取《${choice.title}》（${choice.year ? choice.year + " 年，" : ""}${kind}）` },
+        { body: { mediaContext } });
       void scrollToBottom();
     },
     [clearError, isBusy, scrollToBottom, sendMessage],
@@ -1119,13 +1122,7 @@ export function CueChatClient({
                           pendingClientToolOutputIdsRef.current.add(toolCallId);
                           void sendMessage();
                         }}
-                        onRequestFromChoice={(choice) => {
-                          submitDirectPrompt(
-                            `帮我把《${choice.title}》（${choice.year}，${
-                              choice.mediaType === "movie" ? "电影" : "剧集"
-                            }）加入片库`,
-                          );
-                        }}
+                        onRequestFromChoice={requestFromChoice}
                         onUndoMemory={handleUndoMemory}
                         onRegenerate={() => {
                           if (slashBusy || topicChangeInFlightRef.current) return;
@@ -1492,7 +1489,7 @@ export function CueMessageBubble({
   onRetryInterrupted: () => void;
   onSelectUserChoice: (toolCallId: string, option: AskUserChoiceOption) => void;
   onRetryUserChoice: (toolCallId: string) => void;
-  onRequestFromChoice: (choice: CueChoiceCardItem) => void;
+  onRequestFromChoice?: (choice: CueChoiceCardItem) => void;
   onUndoMemory: (key: string) => void;
   onRegenerate: () => void;
   onDelete: () => void;
@@ -1714,12 +1711,12 @@ export function CueMessageBubble({
       }
 
       if (name === "presentMediaChoices") {
-        const candidate = (p.output ?? p.input) as Partial<CueChoiceCardPayload> | undefined;
+        const candidate = (p.state === "output-available" ? p.output : undefined) as Partial<CueChoiceCardPayload> | undefined;
         if (candidate && Array.isArray(candidate.choices) && candidate.choices.length > 0) {
           choiceCards.push({
             id: callId,
             payload: {
-              question: candidate.question ?? "选一部看看？",
+              question: candidate.question ?? "",
               note: candidate.note ?? "",
               choices: candidate.choices,
             },
@@ -2409,148 +2406,6 @@ export function CueUserChoiceCard({
           </button>
         </div>
       ) : null}
-    </div>
-  );
-}
-
-export function CueChoiceCard({
-  payload,
-  busy,
-  onRequestFromChoice,
-}: {
-  payload: CueChoiceCardPayload;
-  busy: boolean;
-  onRequestFromChoice: (choice: CueChoiceCardItem) => void;
-}) {
-  const { openMediaSheet } = useCinemaOverlay();
-  const [selectedIdx, setSelectedIdx] = useState(0);
-  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
-
-  const selected: CueChoiceCardItem | undefined = payload.choices[selectedIdx] ?? payload.choices[0];
-
-  const handlePrimaryAction = () => {
-    if (!selected) return;
-    if (selected.inLibrary) {
-      openMediaSheet({ tmdbId: selected.tmdbId, mediaType: selected.mediaType, autoPlay: true });
-      return;
-    }
-    onRequestFromChoice(selected);
-  };
-
-  return (
-    <div
-      className="w-full max-w-[580px] rounded-[22px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] p-5"
-      role="radiogroup"
-      aria-label={payload.question}
-    >
-      <div className="mb-4 flex items-center justify-between gap-3">
-        <h2 className="m-0 text-[15px] font-semibold text-[var(--m2-ink)]">{payload.question}</h2>
-      </div>
-
-      <div className="mb-4 flex flex-col gap-1">
-        {payload.choices.map((item, idx) => {
-          const checked = idx === selectedIdx;
-          const poster = tmdbImageUrl(item.posterPath, "w342");
-          return (
-            <button
-              key={`${item.mediaType}-${item.tmdbId}`}
-              ref={(el) => {
-                optionRefs.current[idx] = el;
-              }}
-              type="button"
-              role="radio"
-              aria-checked={checked}
-              tabIndex={checked ? 0 : -1}
-              onClick={() => setSelectedIdx(idx)}
-              onKeyDown={(e) => {
-                if (payload.choices.length === 0) return;
-                if (e.key === "ArrowDown" || e.key === "ArrowRight") {
-                  e.preventDefault();
-                  const next = (idx + 1) % payload.choices.length;
-                  setSelectedIdx(next);
-                  optionRefs.current[next]?.focus();
-                } else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
-                  e.preventDefault();
-                  const prev = (idx - 1 + payload.choices.length) % payload.choices.length;
-                  setSelectedIdx(prev);
-                  optionRefs.current[prev]?.focus();
-                }
-              }}
-              className={`grid w-full cursor-pointer grid-cols-[auto_40px_minmax(0,1fr)] items-center gap-3 rounded-[14px] border p-3 text-left transition-[background-color,border-color] duration-150 sm:grid-cols-[auto_40px_minmax(0,1fr)_auto] ${
-                checked
-                  ? "border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)]"
-                  : "border-transparent hover:bg-[var(--m2-paper-2)]"
-              }`}
-            >
-              <span
-                className={`inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border-[1.5px] ${
-                  checked ? "border-[var(--m2-accent)]" : "border-[var(--m2-rule-strong)]"
-                }`}
-                aria-hidden="true"
-              >
-                <span
-                  className={`h-2 w-2 rounded-full bg-[var(--m2-accent)] transition-opacity duration-150 ${
-                    checked ? "opacity-100" : "opacity-0"
-                  }`}
-                />
-              </span>
-
-              {poster ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={poster}
-                  alt={item.title}
-                  className="h-[58px] w-[40px] rounded-[6px] bg-[var(--m2-paper-2)] object-cover"
-                />
-              ) : (
-                <div className="flex h-[58px] w-[40px] items-center justify-center rounded-[6px] bg-[var(--m2-paper-2)] text-[var(--m2-ink-3)]">
-                  <Film size={15} aria-hidden="true" />
-                </div>
-              )}
-
-              <div className="min-w-0">
-                <div className="flex items-baseline gap-1.5">
-                  <span className="truncate text-[13px] font-semibold text-[var(--m2-ink)]">{item.title}</span>
-                  {item.meta ? (
-                    <span className="m2-tabular shrink-0 text-[11px] text-[var(--m2-ink-3)] sm:hidden">
-                      {item.meta}
-                    </span>
-                  ) : null}
-                </div>
-                <div className="mt-0.5 line-clamp-2 text-xs text-[var(--m2-ink-2)]">{item.subtitle}</div>
-              </div>
-
-              <span className="m2-tabular hidden whitespace-nowrap text-xs text-[var(--m2-ink-3)] sm:inline">
-                {item.meta}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-
-      <div className="flex items-center justify-end border-t border-[var(--m2-rule-subtle)] pt-3.5">
-        <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:items-center">
-          {selected ? (
-            <Button
-              variant="secondary"
-              size="sm"
-              className="h-9 w-full justify-center sm:h-8 sm:w-auto"
-              onClick={() => openMediaSheet({ tmdbId: selected.tmdbId, mediaType: selected.mediaType })}
-            >
-              看详情
-            </Button>
-          ) : null}
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={!selected?.inLibrary && busy}
-            className="h-9 w-full justify-center sm:h-8 sm:w-auto"
-            onClick={handlePrimaryAction}
-          >
-            {selected?.inLibrary ? "立即播放" : "让影伴发起获取"}
-          </Button>
-        </div>
-      </div>
     </div>
   );
 }

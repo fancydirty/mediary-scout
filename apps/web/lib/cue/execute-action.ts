@@ -479,7 +479,7 @@ async function performMuseAction(
     const errMsg = res.status === "unsupported" ? res.message : undefined;
     const msg =
       res.status === "queued"
-        ? `已将《${title}》加入后台获取队列，右上角可实时看到找片与字幕进度。`
+        ? `《${title}》已排队获取。`
         : res.status === "already_tracked"
           ? `《${title}》已经在你的片库里了。`
           : res.status === "already_running"
@@ -497,7 +497,7 @@ async function performMuseAction(
     const errMsg = res.status === "unsupported" ? res.message : undefined;
     const msg =
       res.status === "queued"
-        ? `已将《${title}》全剧加入后台获取队列，右上角可实时看到每季入库进度。`
+        ? `《${title}》全剧已排队获取。`
         : res.status === "already_tracked"
           ? `《${title}》已经在追更片库里了。`
           : res.status === "already_running"

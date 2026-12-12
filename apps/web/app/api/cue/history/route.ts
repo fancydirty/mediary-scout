@@ -37,6 +37,7 @@ import {
 import {
   getAccountScopedSettings,
   getCurrentAccountId,
+  isRemoteRequest,
   getWorkflowRepository,
   resolveAgentModelConfig,
 } from "../../../../lib/workflow-runtime";
@@ -319,6 +320,7 @@ export async function GET(request: NextRequest) {
 
   const data = await loadCueHistoryData({
     daily: sp.get("daily") === "1",
+    allowProxyStreams: !isRemoteRequest(request.headers),
     storageId,
     limit,
     ...(beforeCreatedAt && beforeId

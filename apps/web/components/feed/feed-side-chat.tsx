@@ -469,13 +469,6 @@ export function FeedSideChatSession({
                   pendingClientToolOutputIdsRef.current.add(toolCallId);
                   void sendMessage();
                 }}
-                onRequestFromChoice={(choice) => {
-                  submitPrompt(
-                    `帮我把《${choice.title}》（${choice.year}，${
-                      choice.mediaType === "movie" ? "电影" : "剧集"
-                    }）加入片库`,
-                  );
-                }}
                 onUndoMemory={handleUndoMemory}
                 onRegenerate={() => {
                   clearError();

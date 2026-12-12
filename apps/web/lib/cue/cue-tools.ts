@@ -14,6 +14,8 @@ import {
   type WorkflowRepository,
   type WorkflowScope,
 } from "@media-track/workflow";
+import { CUE_PRESENTATION, verifiedCuePicks } from "@media-track/workflow/sync";
+import { updateCueAvailability } from "./pick-availability";
 import { getCinemaLibraryData } from "../cinema-library";
 import { getSearchView } from "../search-page";
 import { notificationWindowSince } from "../workflow-runtime";
@@ -41,6 +43,7 @@ import {
   canonicalCueMutationInput,
   createCueTurnGuard,
   cueMediaFromReadResult,
+  presentedCueMedia,
   type VerifiedCueMedia,
 } from "./turn-guard";
 
@@ -108,7 +111,7 @@ export function buildCueSystemPrompt(input: {
       "2. 如果用户只记得零碎剧情、演员片段、导演风格或动画分季/新番别称，先调 `webSearchMedia` 联网核实确切片名；若摘要太短无法定夺，可再调 `readWebPage` 读公开百科/影评正文，随后调 `searchTmdb` 拿到真实海报与片库状态。",
       input.supportsInteractiveChoice === false
         ? "3. 当你要给用户推荐 2–4 部具体影片供挑选或发起入库时，调用 `presentMediaChoices`；当需要在同名多版本、观影气氛、画质/字幕倾向或冷启动选项中让用户二选一/多选一时，直接在回复正文用清晰的 1 / 2 / 3 编号列出选项让用户回复编号（当前文字渠道无交互选卡工具）。"
-        : "3. 当你要给用户推荐 1–4 部具体影片供点开播放或发起入库时，调用 `presentMediaChoices` 渲染带海报的影片卡；当需要在同名多版本、观影气氛、画质/字幕倾向或冷启动选项中让用户二选一/多选一时，优先调用 `askUserChoice` 弹出交互式单选卡，等用户点选后再继续。",
+        : "3. " + CUE_PRESENTATION + "同名作品先展示可区分的真实版本，等用户回答。只有非作品的选择才需要 askUserChoice。",
       input.direct
         ? "4. 用户只是问有没有资源时用 checkEpisodeResources 只查，严格按回执区分播出、已在库、能否播放、匹配候选；unavailable、offline、unconfigured、inconclusive 都不能说没找到。用户明确交办获取、追更或换源，在核实目标之后直接调用 acquireMovie、acquireSeries 或 replaceSource，无需再问是否允许；第 2 季详情里的第 1 集是 S02E01。缺少会改变结果的信息才问，例如只问哪一季。全剧多季一起获取，条件补集只交办查到且缺少的那一集。必须先等工具回执，排队不是已入库。文字简单说结果，不重复卡片。字幕仍需审批，不能删除原文件或变更权限。"
         : "4. 【安全铁律与交付诚实】凡是涉及实际改写片库/网盘/字幕的动作（`acquireMovie` 入库电影、`acquireSeries` 全剧追更、`replaceSource` 换更高清版本、`fetchSubtitles` 自动下载导入字幕），必须先核实准确影片信息再调用对应工具；系统会自动向用户弹出可视化审批卡，等待用户亲手确认后才真正执行。严格区分「已准备好确认卡」「已加入后台队列」和「已入库可播放」——绝不把入队谎称成已经下载完成。",
@@ -225,6 +228,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
   const requireApproval = onInterceptMutatingAction ? false : opts.requireApproval !== false;
   const guard = opts.turnGuard ?? createCueAgentGuard(repo, accountId);
   const dispatch = opts.direct && !onInterceptMutatingAction ? directCueActions(opts.direct, guard, repo, scope) : undefined;
+  let presenting = false;
   const skippedApprovalCalls = new Set<string>();
   const needsVerifiedApproval = async (
     input: Pick<VerifiedCueMedia, "tmdbId" | "mediaType">,
@@ -708,49 +712,49 @@ export function createCueTools(opts: CreateCueToolsOptions) {
     }),
 
     presentMediaChoices: tool({
-      description:
-        "展示本轮核实过的 1–4 部具体作品。单片讲清推荐理由，多片按用户能引用的顺序展示",
+      description: "按展示顺序给出已从片库或片目核实过的具体影片。复指上一轮的第几部可只给 rank 和 subtitle。",
       inputSchema: z.object({
-        question: z.string().min(1).max(60).describe("简洁的卡片提问标题，例如「今晚看哪一部？」"),
-        note: z.string().max(80).default(""),
-        choices: z
-          .array(
-            z.object({
-              tmdbId: z.number().int(),
-              mediaType: z.enum(["movie", "tv"]),
-              title: z.string(),
-              year: z.number().int(),
-              posterPath: z.string().nullable(),
-              subtitle: z.string().describe("一行简短人话说明，如「已在片库 · 适合今晚静静看」"),
-              meta: z.string().describe("简短右侧信息，如「2016」或「共 2 季」"),
-              inLibrary: z.boolean(),
-              candidateId: z.string().optional(),
-            }),
-          )
-          .min(1)
-          .max(4),
+        question: z.string().max(100).default(""),
+        note: z.string().max(160).default(""),
+        choices: z.array(z.object({
+          tmdbId: z.number().int().positive().optional(),
+          mediaType: z.enum(["movie", "tv", "anime"]).optional(),
+          rank: z.number().int().min(1).max(4).optional().describe("仅指上一轮展示序号，从 1 开始。"),
+          subtitle: z.string().trim().min(1).max(160).describe("一句具体的推荐理由或能辨认这部作品的线索"),
+        })).min(1).max(4),
       }),
       execute: async (payload): Promise<CueChoiceCardPayload> => {
-        if (!opts.direct) return payload;
-        const choices: CueChoiceCardPayload["choices"] = [];
-        for (const item of payload.choices) {
-          const media = await guard.verifyMedia(item);
-          if (!media?.title || choices.some(c => c.tmdbId === item.tmdbId && c.mediaType === item.mediaType)) continue;
-          const canonical = canonicalCueMutationInput(item, media);
-          choices.push({ ...canonical, posterPath: media.posterPath ?? null, year: media.year ?? 0 });
-          const evidence = { ...media, presentedRank: choices.length };
-          guard.rememberMedia([evidence], true);
-          guard.rememberApprovalMedia(evidence);
+        if (presenting) throw new Error("本轮已展示过作品，请直接回答。");
+        presenting = true;
+        try {
+          const found = await Promise.all(payload.choices.map(item =>
+            item.tmdbId && item.mediaType ? guard.verifyMedia({ tmdbId: item.tmdbId, mediaType: item.mediaType }) : undefined));
+          const known = found.filter((item): item is VerifiedCueMedia & { title: string } => !!item?.title);
+          const picks = verifiedCuePicks(payload.choices, known, presentedCueMedia(opts.direct?.previousEvidence ?? []));
+          if (!picks) throw new Error("作品未核实、重复或与刚才的顺序不符。请先通过片库或片目核实再展示。");
+          const choices: CueChoiceCardPayload["choices"] = picks.map(({ title: media, reason }) => ({
+            tmdbId: media.tmdbId, mediaType: media.mediaType === "movie" ? "movie" : "tv", anime: media.mediaType === "anime",
+            title: media.title, year: media.year ?? 0, posterPath: tmdbArtworkPath(media.posterPath),
+            backdropPath: tmdbArtworkPath(media.backdropPath), runtimeMinutes: media.runtimeMinutes,
+            subtitle: reason, meta: media.year ? String(media.year) : "", candidateId: media.candidateId, inLibrary: false,
+          }));
+          await updateCueAvailability(repo, accountId, choices, opts.direct?.allowProxyStreams ?? false);
+          for (const [index, { title }] of picks.entries()) {
+            const { lookup: _lookup, seasonNumber: _season, episodeNumber: _episode, ...identity } = title;
+            const evidence = { ...identity, presentedRank: index + 1 };
+            guard.rememberMedia([evidence], true);
+            guard.rememberApprovalMedia(evidence);
+          }
+          return { question: payload.question || "影伴推荐", note: payload.note, choices };
+        } catch (error) {
+          presenting = false;
+          throw error;
         }
-        if (!choices.length) throw new Error("未核实推荐作品，请先通过片库或片目搜索核实。");
-        return { ...payload, choices };
       },
-      // Keep UI posters intact while returning compact text summary to the LLM context.
       toModelOutput: ({ output }) => ({
         type: "text",
-        value: `已向用户展示选片卡「${output.question}」：${output.choices
-          .map((c) => `《${c.title}》(${c.year}, ${c.inLibrary ? "片库已有" : "未入库"})`)
-          .join("、")}`,
+        value: JSON.stringify({ shown: output.choices.map(({ tmdbId, mediaType, title, year, inLibrary, playable, acquiring }, i) =>
+          ({ rank: i + 1, tmdbId, mediaType, title, year, inLibrary, playable, acquiring })) }),
       }),
     }),
 

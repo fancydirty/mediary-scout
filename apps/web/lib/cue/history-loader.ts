@@ -10,6 +10,7 @@ import {
   type UserMemoryRecord,
   type WorkflowRepository,
 } from "@media-track/workflow";
+import { refreshCueHistoryChoices } from "./pick-availability";
 import { isSpaceAttentionNotice } from "../cinema-library";
 import { isDemoMode } from "../demo-mode";
 import {
@@ -151,6 +152,7 @@ export async function resolveCueModelLabel(accountId: string, demo = isDemoMode(
 export async function loadCueHistoryData(options?: {
   storageId?: string | undefined;
   daily?: boolean;
+  allowProxyStreams?: boolean;
   before?: { createdAt: string; id: string } | undefined;
   limit?: number | undefined;
 }): Promise<CueHistoryPayload> {
@@ -190,6 +192,7 @@ export async function loadCueHistoryData(options?: {
     const hasMore = rawRecords.length > limit;
     const pageRecords = hasMore ? rawRecords.slice(rawRecords.length - limit) : rawRecords;
     const messages = pageRecords.map(recordToCueUIMessage);
+    if (authed && !demo) await refreshCueHistoryChoices(repo, accountId, messages, options?.allowProxyStreams ?? false);
     const oldest = pageRecords[0];
     const nextBeforeCursor =
       hasMore && oldest ? { createdAt: oldest.createdAt, id: oldest.id } : null;
@@ -276,6 +279,7 @@ export async function loadCueHistoryData(options?: {
   }
 
   const messages = pageRecords.map(recordToCueUIMessage);
+  if (authed && !demo) await refreshCueHistoryChoices(repo, accountId, messages, options?.allowProxyStreams ?? false);
 
   const storages = authed ? await repo.listConnectedStorages(accountId) : [];
   const drives: CueDriveOption[] = storages

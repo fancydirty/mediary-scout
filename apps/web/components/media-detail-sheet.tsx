@@ -177,6 +177,10 @@ const TitleChat = dynamic(() => import("./feed/feed-side-chat").then((module) =>
   loading: () => <div className="m-auto" role="status"><CueFace size={42} /><span className="sr-only">打开影伴…</span></div>,
 });
 
+function matchesTarget(target: MediaSheetTarget, view: MediaSheetResponse["view"]) {
+  return target.tmdbId === view.tmdbId && (!target.mediaType || (target.mediaType === "movie") === (view.kind === "movie"));
+}
+
 export function MediaDetailSheet({
   storageId,
   initialPayload = null,
@@ -292,7 +296,7 @@ export function MediaDetailSheet({
     })
       .then((res) => (res.ok ? (res.json() as Promise<MediaSheetResponse>) : null))
       .then((json) => {
-        if (!ctrl.signal.aborted && json && json.view?.tmdbId === expectedTmdbId) {
+        if (!ctrl.signal.aborted && json?.view && matchesTarget(mediaTarget, json.view)) {
           setPayload(json);
           const mt: "movie" | "tv" | "anime" =
             json.view.kind === "movie" ? "movie" : (json.view.mediaType ?? "tv");
@@ -378,6 +382,7 @@ export function MediaDetailSheet({
       })
       .then((json) => {
         if (!alive) return;
+        if (!json.view || !matchesTarget(mediaTarget, json.view)) throw new Error("无法核实这部作品，请重试。");
         setPayload(json);
         const selectedSeason = mediaTarget.seasonNumber;
         setActiveSeason(selectedSeason && json.view.kind === "tv" && json.view.seasons.some(s => s.seasonNumber === selectedSeason)
@@ -471,7 +476,7 @@ export function MediaDetailSheet({
 
   useEffect(() => {
     if (!mediaTarget || loading || !payload || !view || payload.isDemo || !currentSessionKey) return;
-    if (view.tmdbId !== mediaTarget.tmdbId) return;
+    if (!matchesTarget(mediaTarget, view)) return;
     if (!payload.virtualEmbyEnabled || !payload.playbackIndex.repairable) return;
     if (payload.playbackIndex.unindexedEpisodes <= 0) return;
 

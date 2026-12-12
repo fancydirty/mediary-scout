@@ -1,4 +1,6 @@
 import { Suspense } from "react";
+import { headers } from "next/headers";
+import { isRemoteRequest } from "../../lib/workflow-runtime";
 import { connection } from "next/server";
 import { AccountIdentityLoader } from "../../components/account-identity-loader";
 import { CinemaShell } from "../../components/cinema-shell";
@@ -32,9 +34,10 @@ async function CueSurface({
   await connection();
   const params = searchParams ? await searchParams : undefined;
   const storageId = params?.w?.trim() || undefined;
+  const allowProxyStreams = !isRemoteRequest(await headers());
   const [lib, initialHistory] = await Promise.all([
     getCinemaLibraryData(storageId),
-    loadCueHistoryData({ storageId, daily: true }),
+    loadCueHistoryData({ storageId, daily: true, allowProxyStreams }),
   ]);
   const initialNowIso = new Date().toISOString();
   return (
