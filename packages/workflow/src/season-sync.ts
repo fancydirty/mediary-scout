@@ -25,6 +25,7 @@ export function syncSeasonAgainstMetadata(input: {
   episodes: EpisodeState[];
   latestAiredEpisode: number;
   totalEpisodes: number;
+  airingOngoing?: boolean;
 }): { season: TrackedSeason; episodes: EpisodeState[]; changed: boolean } {
   const newTotal = Math.max(input.season.totalEpisodes, input.totalEpisodes);
   const highestObtained = Math.max(
@@ -37,12 +38,23 @@ export function syncSeasonAgainstMetadata(input: {
     newTotal,
     Math.max(input.latestAiredEpisode, Math.min(input.season.latestAiredEpisode, highestObtained)),
   );
-  const changed = newTotal !== input.season.totalEpisodes || newLatest !== input.season.latestAiredEpisode;
-  if (!changed) {
+  const prevOngoing = Boolean(input.season.airingOngoing);
+  const nextOngoing = input.airingOngoing === undefined ? prevOngoing : Boolean(input.airingOngoing);
+  const countsChanged = newTotal !== input.season.totalEpisodes || newLatest !== input.season.latestAiredEpisode;
+  const ongoingChanged = nextOngoing !== prevOngoing;
+  if (!countsChanged && !ongoingChanged) {
     return { season: input.season, episodes: input.episodes, changed: false };
   }
 
   const season: TrackedSeason = { ...input.season, totalEpisodes: newTotal, latestAiredEpisode: newLatest };
+  if (nextOngoing) {
+    season.airingOngoing = true;
+  } else {
+    delete season.airingOngoing;
+  }
+  if (!countsChanged) {
+    return { season, episodes: input.episodes, changed: true };
+  }
   const baseline = createEpisodeStates({
     trackedSeasonId: input.season.id,
     seasonNumber: input.season.seasonNumber,

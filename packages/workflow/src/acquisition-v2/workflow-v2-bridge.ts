@@ -56,6 +56,8 @@ export interface V2BridgeSeasonIntent {
    *  completed iff fully acquired), so a stale "completed" never sticks a season
    *  that still has a real gap. Kept only so callers can pass their row through. */
   status?: SeasonStatus;
+  /** True when TMDB still reports this latest season as actively airing. */
+  airingOngoing?: boolean;
 }
 
 export interface BridgedSeasonResult {
@@ -229,7 +231,10 @@ function bridgeSeason(input: {
   // promises ("only the finale — all obtained — graduates it to completed")
   // happens here: an active season that becomes fully obtained turns completed
   // so the patrol stops re-sweeping a finished show and the library drops 追更中.
-  const fullyAired = intent.totalEpisodes > 0 && intent.latestAiredEpisode >= intent.totalEpisodes;
+  const fullyAired =
+    intent.totalEpisodes > 0 &&
+    intent.latestAiredEpisode >= intent.totalEpisodes &&
+    intent.airingOngoing !== true;
   const fullyObtained =
     fullyAired &&
     episodes.filter((episode) => episode.airStatus === "aired").every((episode) => episode.obtained) &&
@@ -246,6 +251,7 @@ function bridgeSeason(input: {
     totalEpisodes: intent.totalEpisodes,
     latestAiredEpisode: intent.latestAiredEpisode,
     latestAiredSource: "metadata",
+    ...(intent.airingOngoing ? { airingOngoing: true } : {}),
   };
 
   return { season, episodes };

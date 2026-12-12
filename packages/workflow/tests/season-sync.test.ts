@@ -192,4 +192,30 @@ describe("syncSeasonAgainstMetadata", () => {
     // need acquiring; only the finale (all obtained) graduates it.
     expect(result.season.status).toBe("active");
   });
+
+  it("propagates airingOngoing flag changes even when episode counts are unchanged", () => {
+    const s = season({ latestAiredEpisode: 2, totalEpisodes: 2, status: "active" });
+    const eps = episodes(s, ["S01E01", "S01E02"]);
+
+    const marked = syncSeasonAgainstMetadata({
+      season: s,
+      episodes: eps,
+      latestAiredEpisode: 2,
+      totalEpisodes: 2,
+      airingOngoing: true,
+    });
+    expect(marked.changed).toBe(true);
+    expect(marked.season.airingOngoing).toBe(true);
+    expect(marked.episodes).toBe(eps);
+
+    const cleared = syncSeasonAgainstMetadata({
+      season: marked.season,
+      episodes: marked.episodes,
+      latestAiredEpisode: 2,
+      totalEpisodes: 2,
+      airingOngoing: false,
+    });
+    expect(cleared.changed).toBe(true);
+    expect(cleared.season.airingOngoing).toBeUndefined();
+  });
 });

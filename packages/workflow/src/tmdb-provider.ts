@@ -206,9 +206,16 @@ interface TmdbTvDetails {
   overview: string;
   poster_path: string | null;
   backdrop_path: string | null;
+  status?: string;
   last_episode_to_air?: {
     season_number?: number;
     episode_number?: number;
+    air_date?: string | null;
+  } | null;
+  next_episode_to_air?: {
+    season_number?: number;
+    episode_number?: number;
+    air_date?: string | null;
   } | null;
   seasons?: Array<{
     season_number?: number;
@@ -474,13 +481,15 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
   }
   const titleId = `tmdb_tv_${details.id}`;
   const title = normalizeTitle(details.name);
+  const now = input.now ?? new Date();
   const totalEpisodes = totalEpisodesForSeason(details, seasonDetails, input.seasonNumber);
   const latestAiredEpisode = latestAiredEpisodeForSeason(
     details,
     seasonDetails,
     input.seasonNumber,
-    input.now ?? new Date(),
+    now,
   );
+  const airingOngoing = isSeasonAiringOngoing(details, seasonDetails, input.seasonNumber, now);
   const latestAiredSource: LatestAiredSource = "metadata";
 
   return {
@@ -511,6 +520,7 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
       totalEpisodes,
       latestAiredEpisode,
       latestAiredSource,
+      ...(airingOngoing ? { airingOngoing: true } : {}),
     },
     // Quality preference NEVER enters the keyword (search-methodology law): it
     // filters out title matches and drifts to same-quality wrong works. Quality
@@ -599,7 +609,12 @@ export async function prepareMovieTarget(input: {
 
 export interface PreparedSeriesTarget {
   title: MediaTitle;
-  seasons: Array<{ seasonNumber: number; totalEpisodes: number; latestAiredEpisode: number }>;
+  seasons: Array<{
+    seasonNumber: number;
+    totalEpisodes: number;
+    latestAiredEpisode: number;
+    airingOngoing?: boolean;
+  }>;
   keyword: string;
 }
 
@@ -612,8 +627,10 @@ export async function prepareSeriesTarget(input: {
   tmdbId: number;
   qualityPreference: string;
   metadataProvider: TmdbMetadataProvider;
+  now?: Date;
 }): Promise<PreparedSeriesTarget> {
   const details = await input.metadataProvider.getTvDetails(input.tmdbId);
+  const now = input.now ?? new Date();
   const titleId = `tmdb_tv_${details.id}`;
   const title = normalizeTitle(details.name);
   const lastAiredSeason = details.last_episode_to_air?.season_number ?? 0;
@@ -626,16 +643,20 @@ export async function prepareSeriesTarget(input: {
     }))
     .filter((season) => season.seasonNumber > 0 && season.totalEpisodes > 0)
     .sort((left, right) => left.seasonNumber - right.seasonNumber)
-    .map((season) => ({
-      seasonNumber: season.seasonNumber,
-      totalEpisodes: season.totalEpisodes,
-      latestAiredEpisode:
-        season.seasonNumber < lastAiredSeason
-          ? season.totalEpisodes
-          : season.seasonNumber === lastAiredSeason
-            ? lastAiredEpisode
-            : 0,
-    }));
+    .map((season) => {
+      const airingOngoing = isSeasonAiringOngoing(details, null, season.seasonNumber, now);
+      return {
+        seasonNumber: season.seasonNumber,
+        totalEpisodes: season.totalEpisodes,
+        latestAiredEpisode:
+          season.seasonNumber < lastAiredSeason
+            ? season.totalEpisodes
+            : season.seasonNumber === lastAiredSeason
+              ? lastAiredEpisode
+              : 0,
+        ...(airingOngoing ? { airingOngoing: true } : {}),
+      };
+    });
   if (seasons.length === 0) {
     throw new Error(`TMDB tv/${input.tmdbId} exposes no seasons with episodes`);
   }
@@ -700,8 +721,14 @@ function parseTvDetails(value: unknown): TmdbTvDetails {
     overview: stringValue(value["overview"]),
     poster_path: optionalStringOrNull(value["poster_path"]),
     backdrop_path: optionalStringOrNull(value["backdrop_path"]),
+    ...(typeof value["status"] === "string" && value["status"].trim()
+      ? { status: value["status"].trim() }
+      : {}),
     last_episode_to_air: isRecord(value["last_episode_to_air"])
       ? optionalEpisodePointer(value["last_episode_to_air"])
+      : null,
+    next_episode_to_air: isRecord(value["next_episode_to_air"])
+      ? optionalEpisodePointer(value["next_episode_to_air"])
       : null,
     seasons: Array.isArray(value["seasons"])
       ? value["seasons"].filter(isRecord).map(optionalSeasonSummary)
@@ -925,10 +952,12 @@ function searchSeasonsFromTvDetails(details: TmdbTvDetails): MediaSearchCandidat
 function optionalEpisodePointer(value: Record<string, unknown>): {
   season_number?: number;
   episode_number?: number;
+  air_date?: string | null;
 } {
   const pointer: {
     season_number?: number;
     episode_number?: number;
+    air_date?: string | null;
   } = {};
   const seasonNumber = optionalNumberValue(value["season_number"]);
   if (seasonNumber !== undefined) {
@@ -937,6 +966,9 @@ function optionalEpisodePointer(value: Record<string, unknown>): {
   const episodeNumber = optionalNumberValue(value["episode_number"]);
   if (episodeNumber !== undefined) {
     pointer.episode_number = episodeNumber;
+  }
+  if (typeof value["air_date"] === "string") {
+    pointer.air_date = value["air_date"];
   }
   return pointer;
 }
@@ -1011,6 +1043,69 @@ function latestAiredEpisodeForSeason(
       )
       .map((episode) => episode.episode_number ?? 0),
   );
+}
+
+const ONGOING_SERIES_STATUSES = new Set(["Returning Series", "In Production"]);
+const ONGOING_RECENT_AIR_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * Whether TMDB indicates this season is still actively airing with an open-ended
+ * episode list (e.g. domestic variety shows where TMDB adds episodes as they air).
+ * Only applies to the latest positive season of a Returning Series / In Production
+ * title that either has a scheduled next episode in this season or aired an episode
+ * within the past 30 days. Historical seasons of returning shows return false so
+ * they still graduate to `completed` normally.
+ */
+function isSeasonAiringOngoing(
+  details: TmdbTvDetails,
+  seasonDetails: TmdbSeasonDetails | null,
+  seasonNumber: number,
+  now: Date,
+): boolean {
+  if (!details.status || !ONGOING_SERIES_STATUSES.has(details.status)) {
+    return false;
+  }
+  const positiveSeasons = (details.seasons ?? [])
+    .filter((season) => (season.season_number ?? 0) > 0 && (season.episode_count ?? 0) > 0)
+    .map((season) => season.season_number!);
+  const maxSeasonNumber = positiveSeasons.length > 0 ? Math.max(...positiveSeasons) : seasonNumber;
+  if (seasonNumber < maxSeasonNumber) {
+    return false;
+  }
+  if (details.next_episode_to_air) {
+    const nextSeason = details.next_episode_to_air.season_number;
+    if (nextSeason === seasonNumber) {
+      return true;
+    }
+    if (nextSeason !== undefined && nextSeason > seasonNumber) {
+      return false;
+    }
+  }
+  const utcToday = now.toISOString().slice(0, 10);
+  const cutoffDate = new Date(now.getTime() - ONGOING_RECENT_AIR_WINDOW_MS).toISOString().slice(0, 10);
+  const recentDates: string[] = [];
+  if (
+    details.last_episode_to_air?.season_number === seasonNumber &&
+    typeof details.last_episode_to_air.air_date === "string" &&
+    /^\d{4}-\d{2}-\d{2}$/.test(details.last_episode_to_air.air_date) &&
+    details.last_episode_to_air.air_date <= utcToday
+  ) {
+    recentDates.push(details.last_episode_to_air.air_date);
+  }
+  for (const episode of seasonDetails?.episodes ?? []) {
+    if (
+      typeof episode.air_date === "string" &&
+      /^\d{4}-\d{2}-\d{2}$/.test(episode.air_date) &&
+      episode.air_date <= utcToday
+    ) {
+      recentDates.push(episode.air_date);
+    }
+  }
+  if (recentDates.length === 0) {
+    return false;
+  }
+  const latestAirDate = recentDates.sort().at(-1)!;
+  return latestAirDate >= cutoffDate && latestAirDate <= utcToday;
 }
 
 function normalizeTitle(value: string): string {
