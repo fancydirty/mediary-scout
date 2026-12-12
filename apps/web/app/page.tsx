@@ -309,9 +309,12 @@ function trackedSummaryLabel(states: TrackedSeasonState[], totalSeasonCount: num
     const totalEpisodes = primary.season.totalEpisodes;
     const latestAired = primary.season.latestAiredEpisode;
     const airedCount = Math.min(latestAired, totalEpisodes);
+    const airingOngoing = group.some(
+      (s) => s.season.status === "active" && s.season.airingOngoing === true,
+    );
     const allCompleted =
       group.every((s) => s.season.status === "completed") ||
-      (totalEpisodes > 0 && latestAired >= totalEpisodes && obtainedCodes.size >= airedCount);
+      (!airingOngoing && totalEpisodes > 0 && latestAired >= totalEpisodes && obtainedCodes.size >= airedCount);
     if (allCompleted && obtainedCodes.size >= totalEpisodes) {
       complete.push(seasonNumber);
     } else if (!allCompleted && group.some((s) => s.season.status === "active")) {

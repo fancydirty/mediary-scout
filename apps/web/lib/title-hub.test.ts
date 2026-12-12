@@ -117,3 +117,74 @@ describe("getInProgressTitles", () => {
     expect(inProgress.find((t) => t.tmdbId === 7)).toMatchObject({ title: "Fresh", posterPath: "/p7.jpg" });
   });
 });
+
+describe("ongoing Returning Series projections", () => {
+  let repo: InMemoryWorkflowRepository;
+  let hub: typeof import("./title-hub");
+
+  beforeEach(async () => {
+    repo = new InMemoryWorkflowRepository();
+    vi.resetModules();
+    vi.doMock("./workflow-runtime", async () => {
+      const actual = await vi.importActual<typeof import("./workflow-runtime")>("./workflow-runtime");
+      return { ...actual, getWorkflowRepository: () => repo, getActiveWorkspaceScope: async () => scope };
+    });
+    hub = await import("./title-hub");
+  }, 30_000);
+
+  it("keeps a caught-up airingOngoing season as tracking/airing in getTitleHubView and getLibraryWall", async () => {
+    const ongoing = title(344809, "哈哈哈哈哈·特别篇");
+    const ongoingSeason: TrackedSeason = {
+      ...season(ongoing, 1),
+      status: "active",
+      airingOngoing: true,
+    };
+    await saveRun(repo, ongoing, ongoingSeason, {
+      id: "run_ongoing",
+      kind: "type2_init",
+      status: "succeeded",
+      obtained: true,
+    });
+
+    const detail = await hub.getTitleHubView(344809);
+    expect(detail).not.toBeNull();
+    expect(detail?.aggregate).toBe("tracking");
+    expect(detail?.airing).toBe(true);
+    expect(detail?.seasons[0]?.status).toBe("active");
+
+    const wall = await hub.getLibraryWall();
+    expect(wall).toHaveLength(1);
+    expect(wall[0]).toMatchObject({
+      tmdbId: 344809,
+      state: "tracking",
+      airing: true,
+    });
+  });
+
+  it("still projects a caught-up finished season (airingOngoing absent) as complete", async () => {
+    const finished = title(87108, "切尔诺贝利");
+    const staleActive: TrackedSeason = {
+      ...season(finished, 1),
+      status: "active",
+    };
+    await saveRun(repo, finished, staleActive, {
+      id: "run_finished",
+      kind: "type2_init",
+      status: "succeeded",
+      obtained: true,
+    });
+
+    const detail = await hub.getTitleHubView(87108);
+    expect(detail?.aggregate).toBe("complete");
+    expect(detail?.airing).toBe(false);
+    expect(detail?.seasons[0]?.status).toBe("completed");
+
+    const wall = await hub.getLibraryWall();
+    expect(wall).toHaveLength(1);
+    expect(wall[0]).toMatchObject({
+      tmdbId: 87108,
+      state: "complete",
+      airing: false,
+    });
+  });
+});
