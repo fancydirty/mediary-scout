@@ -561,6 +561,20 @@ describe("Mediary sync group across real SQLite replicas", () => {
     await sync();
     const before = await file(topic.path);
     expect(before.locked).toBe(false);
+    const setLock = async (locked: boolean) => {
+      const latest = await file(topic.path);
+      const receipt = await authorCueMemory({ ...author, docs: [await root(), latest],
+        change: { op: "lock", id: topic.path, revision: latest.revision, locked } });
+      expect(receipt.map(r => r.path)).toEqual([topic.path]);
+      await sync();
+      expect(await checkCueMemoryReceipts(store, receipt)).toBe("synced");
+      await a.cycle();
+      expect((await host()).find(f => f.path === topic.path)).toMatchObject({ locked, content: before.content });
+    };
+    await setLock(true);
+    await expect(authorCueMemory({ ...author, docs: [await root(), before], change: { ...change, op: "lock", locked: false } }))
+      .rejects.toThrow("更新");
+    await setLock(false);
     const corrected = await authorCueMemory({ ...author, docs: [await root(), before], change: { ...change, op: "correct", text: "喜欢悬疑剧" } });
     await sync();
     expect(await checkCueMemoryReceipts(store, corrected)).toBe("synced");

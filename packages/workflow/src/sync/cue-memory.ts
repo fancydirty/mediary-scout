@@ -157,16 +157,23 @@ export function cueMemoryDecision(raw: string, prefs: readonly CuePreference[]):
   return validText(text) ? { op: "correct", id, revision, text } : null;
 }
 
+export type CueMemoryEdit = CueMemoryChange | { op: "clear" }
+  | { op: "lock"; id: string; revision: string; locked: boolean };
+
 /** Persist the document and the index together. The caller verifies the receipt after the next push. */
 export async function authorCueMemory(input: {
   store: ReplicaStore; deviceId: string; docs: readonly CueMemoryDocument[];
-  change: CueMemoryChange | { op: "clear" }; guard?: (() => void) | undefined;
+  change: CueMemoryEdit; guard?: (() => void) | undefined;
 }) {
   const { store, deviceId, docs, change, guard } = input;
   const root = docs.find(file => file.path === "MEMORY.md");
   if (!root) throw new Error("记忆还未同步，请同步后再试。");
   const edits = new Map<string, string | null>();
-  if (change.op === "clear") {
+  if (change.op === "lock") {
+    const target = docs.find(d => d.path === change.id && topic.test(d.path) && d.revision === change.revision);
+    if (!target) throw new Error("记忆已更新，请重新查看。");
+    edits.set(target.path, target.content);
+  } else if (change.op === "clear") {
     for (const doc of docs) if (topic.test(doc.path)) edits.set(doc.path, null);
     edits.set(root.path, preserveRulesOnMemoryReset(root.content));
   } else {
@@ -184,6 +191,15 @@ export async function authorCueMemory(input: {
       if ((before ? !previous || previous.content !== before.content || !previous.contentHash.startsWith(before.revision) : !!previous) ||
         (previous && (previous.path !== path || previous.contentHash !== await sha256Hex(previous.content)))) {
         throw new Error("记忆已更新，请重新查看。");
+      }
+      if (!!previous?.locked !== !!before?.locked) throw new Error("记忆已更新，请重新查看。");
+      if (change.op === "lock") {
+        if (!previous || !!previous.locked === change.locked) continue;
+        const row = await authorReplicaRecordInTransaction(writer, { coll: "workspace", deviceId, logicalKey: path,
+          payload: { ...previous, locked: change.locked } });
+        if (row.envelope.payload?.locked !== change.locked) throw new Error("记忆有更新，请同步后重试。");
+        receipts.push({ path, localHash: row.localHash });
+        continue;
       }
       if (content === previous?.content) continue;
       if (previous?.locked && change.op !== "clear") throw new Error("这条偏好已锁定，请先解锁。");

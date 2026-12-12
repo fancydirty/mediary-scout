@@ -61,6 +61,27 @@ describe("Cue private preferences share the same document edits across devices",
     expect(cueMemoryDecision(JSON.stringify({ action: "forget", item: target + 1 }), items))
       .toEqual({ op: "forget", id: items[target]!.id, revision: items[target]!.revision });
   });
+  it("checks topic identity, content revision and lock state independently", async () => {
+    const store = createMemoryReplicaStore();
+    const deviceId = "test-phone";
+    const docs = await Promise.all([...initial, { path: "memories/taste.md", content: "喜欢公路片" }].map(async file => {
+      const revision = await sha256Hex(file.content);
+      await authorReplicaRecord({ store, deviceId, coll: "workspace", logicalKey: file.path,
+        payload: { path: file.path, content: file.content, contentHash: revision } });
+      return { ...file, revision, locked: false };
+    }));
+    const lock = (i: number, locked: boolean, revision = docs[i]!.revision) => authorCueMemory({
+      store, deviceId, docs, change: { op: "lock", id: docs[i]!.path, locked, revision },
+    });
+    for (const n of [0, 1]) await expect(lock(n, true)).rejects.toThrow("更新");
+    await expect(lock(2, true, "stale")).rejects.toThrow("更新");
+    expect(await lock(2, true)).toHaveLength(1);
+    await expect(lock(2, false)).rejects.toThrow("更新");
+    docs[2]!.locked = true;
+    expect(await lock(2, false)).toHaveLength(1);
+    const payload = await store.read(async r => (await r.getRecord("workspace", docs[2]!.path))?.envelope.payload);
+    expect(payload).toMatchObject({ locked: false, contentHash: docs[2]!.revision, content: "喜欢公路片" });
+  });
   it("commits multiple documents atomically and refuses a changed snapshot, even during clear", async () => {
     const store = createMemoryReplicaStore();
     const deviceId = "test-phone";
