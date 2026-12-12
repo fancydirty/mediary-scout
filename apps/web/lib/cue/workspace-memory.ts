@@ -1,28 +1,15 @@
 import { cleanSelectionPreferenceForPrompt } from "@media-track/workflow";
 import type { CueWorkspaceFileRecord } from "./shared";
 
-export const PROFILE = "核心底线与称呼";
-export const AVOID = "明确避雷";
-export const RULES = "选源、字幕与免打扰规则";
-export const TOPIC_INDEX = "专题记忆索引";
-export const MAX_SOUL_CHARS = 4000;
-export const MAX_MEMORY_INDEX_CHARS = 4800;
-export const MAX_TOPIC_MEMORY_CHARS = 6000;
-export const MAX_TOPIC_FILES = 32;
-export const STRATEGY = "剧集与新番以已播集数完整收齐优先；电影优先高画质稳定片源";
-const LANGUAGE = "中文（优先原声双语/中文字幕）";
-export const DEFAULT_MEMORY = `# 记忆索引
+import {
+  CUE_DEFAULT_LANGUAGE as LANGUAGE, DEFAULT_MEMORY, RULES, STRATEGY, addSectionText, demoteEmbeddedHeadings, readRulesSection, replaceRulesSection,
+} from "@media-track/workflow/sync";
 
-## ${PROFILE}
-- （仅记怎么称呼你；具体导演、类型、长期场景习惯与私人推荐规矩一律建入 memories/*.md 并在下方索引）
-
-## ${AVOID}
-- （仅记绝不触碰的硬雷区，如血腥恐怖、虐待动物、严禁剧透）
-
-## ${RULES}
-- 字幕与语言偏好：${LANGUAGE}
-- 画质与选源策略：${STRATEGY}
-- 免打扰与安静时段：未启用安静时段；毫无变化的例行巡检不打扰`;
+export {
+  AVOID, DEFAULT_MEMORY, MAX_MEMORY_INDEX_CHARS, MAX_SOUL_CHARS, MAX_TOPIC_FILES, MAX_TOPIC_MEMORY_CHARS, PROFILE, RULES,
+  STRATEGY, TOPIC_INDEX, addSectionText, demoteEmbeddedHeadings, preserveRulesOnMemoryReset, readRulesSection,
+  reconcileTopicIndex, replaceRulesSection, stripTopicIndexSection, type TopicIndexEntry,
+} from "@media-track/workflow/sync";
 
 const DEFAULT_RULE_BULLETS = new Set(
   DEFAULT_MEMORY.split("\n")
@@ -30,132 +17,6 @@ const DEFAULT_RULE_BULLETS = new Set(
     .map((l) => l.slice(2).trim()),
 );
 
-export function demoteEmbeddedHeadings(text: string): string {
-  return text.replace(/^(#{1,4})\s+/gm, (_m, hashes: string) => `${"#".repeat(Math.min(6, hashes.length + 2))} `);
-}
-
-export function addSectionText(md: string, heading: string, text: string) {
-  const re = new RegExp(`(^## ${heading} *$)([\\s\\S]*?)(?=^## |(?![\\s\\S]))`, "m");
-  if (!re.test(md)) return `${md.trimEnd()}\n\n## ${heading}\n${text}`;
-  return md
-    .replace(
-      re,
-      (_, h: string, body: string) => `${h}\n${body.trim().replace(/^- （[^\n]*）$/, "")}\n${text}\n\n`,
-    )
-    .trimEnd();
-}
-
-export type TopicIndexEntry =
-  | string
-  | {
-      path: string;
-      title?: string | undefined;
-      subtitle?: string | undefined;
-    };
-
-function normalizeTopicEntry(item: TopicIndexEntry): { path: string; title: string; subtitle: string } {
-  if (typeof item === "string") return { path: item, title: "", subtitle: "" };
-  return {
-    path: item.path,
-    title: (item.title ?? "").replace(/[\r\n[\]]+/g, " ").trim(),
-    // A summary is plain text in the index; only the file entry is a link.
-    subtitle: (item.subtitle ?? "").replace(/[\r\n[\]]+/g, " ").trim(),
-  };
-}
-
-function formatTopicBullet(entry: { path: string; title: string; subtitle: string }): string {
-  if (!entry.title) return `- ${entry.path}`;
-  return `- [${entry.title}](${entry.path})${entry.subtitle ? ` — ${entry.subtitle}` : ""}`;
-}
-
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-const INDEX_SECTION_RE = /^## (?:专题索引|专题记忆索引) *$[\s\S]*?(?=^## |(?![\s\S]))/m;
-
-export function stripTopicIndexSection(md: string): string {
-  return md.replace(INDEX_SECTION_RE, "").trimEnd();
-}
-
-/**
- * Keep `MEMORY.md`'s `## 专题记忆索引` synchronized with `memories/*.md` files.
- * Strictly scoped to the `## 专题记忆索引` (or legacy `## 专题索引`) section so user prose
- * and intentional whitespace outside the managed index section are NEVER altered.
- */
-export function reconcileTopicIndex(
-  md: string,
-  topicsInput: readonly TopicIndexEntry[],
-  removed?: string,
-) {
-  const topics = topicsInput
-    .map(normalizeTopicEntry)
-    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  const activeMap = new Map(topics.map((t) => [t.path, t]));
-  const removedEsc = removed ? escapeRegExp(removed) : "";
-  const removedLineRe = removedEsc
-    ? new RegExp(
-        `^\\s*[-*]\\s+(?:\\[[^\\]]*\\]\\(${removedEsc}\\)|${removedEsc})(?:$|\\s|[—:：·（(])`,
-      )
-    : null;
-
-  const existingMatch = INDEX_SECTION_RE.exec(md);
-  if (!existingMatch) {
-    if (topics.length === 0) return md;
-    return `${md.trimEnd()}\n\n## ${TOPIC_INDEX}\n${topics.map(formatTopicBullet).join("\n")}`;
-  }
-
-  const sectionLines = existingMatch[0].split("\n").slice(1);
-  const keptLines: string[] = [];
-  const seenPaths = new Set<string>();
-
-  for (const line of sectionLines) {
-    if (!line.trim()) continue;
-    if (removedLineRe && removedLineRe.test(line)) continue;
-    const linkMatch = /^\s*[-*]\s+\[[^\]]*\]\((memories\/[a-z0-9][a-z0-9-]{1,47}\.md)\)(?:\s*—\s*.*)?$/.exec(
-      line,
-    );
-    const bareMatch = /^\s*[-*]\s+(memories\/[a-z0-9][a-z0-9-]{1,47}\.md)(?:\s*[—:：·（(].*)?\s*$/.exec(
-      line,
-    );
-    const matchedPath = linkMatch?.[1] ?? bareMatch?.[1];
-    if (matchedPath) {
-      const entry = activeMap.get(matchedPath);
-      if (!entry || seenPaths.has(matchedPath)) continue;
-      seenPaths.add(matchedPath);
-      if (entry.title && (linkMatch || /^\s*[-*]\s+memories\/[a-z0-9][a-z0-9-]{1,47}\.md\s*$/.test(line))) {
-        keptLines.push(formatTopicBullet(entry));
-      } else {
-        keptLines.push(line);
-      }
-      continue;
-    }
-    keptLines.push(line);
-  }
-
-  for (const topic of topics) {
-    if (!seenPaths.has(topic.path)) {
-      keptLines.push(formatTopicBullet(topic));
-    }
-  }
-
-  const before = md.slice(0, existingMatch.index).trimEnd();
-  const after = md.slice(existingMatch.index + existingMatch[0].length).replace(/^\n+/, "");
-
-  if (keptLines.length === 0) {
-    if (!before) return after;
-    if (!after) return before;
-    return `${before}\n\n${after}`;
-  }
-
-  const renderedSection = `## ${TOPIC_INDEX}\n${keptLines.join("\n")}`;
-  const head = before ? `${before}\n\n${renderedSection}` : renderedSection;
-  return after ? `${head}\n\n${after}` : head;
-}
-
-export function readRulesSection(md: string) {
-  return /^## 选源、字幕与免打扰规则 *$[\s\S]*?(?=^## |(?![\s\S]))/m.exec(md)?.[0]?.trimEnd() ?? "";
-}
 function effectiveRulesScope(md: string) {
   const explicit = readRulesSection(md);
   if (explicit) return explicit;
@@ -166,17 +27,6 @@ function effectiveRulesScope(md: string) {
     )
     .trim();
 }
-export function replaceRulesSection(md: string, rules: string) {
-  const current = readRulesSection(md);
-  const value = rules.startsWith(`## ${RULES}`) ? rules : `## ${RULES}\n${rules}`;
-  return current ? md.replace(current, () => value) : `${md.trimEnd()}\n\n${value}`;
-}
-
-export function preserveRulesOnMemoryReset(currentMd: string): string {
-  const currentRules = readRulesSection(currentMd);
-  return currentRules ? replaceRulesSection(DEFAULT_MEMORY, currentRules) : DEFAULT_MEMORY;
-}
-
 const ACQUISITION_FIELD_LABELS = [
   "字幕与语言偏好",
   "默认画质偏好",

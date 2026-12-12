@@ -124,7 +124,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       let payload = data.payload;
       if (data.coll === "workspace") {
         const next = payload as WorkspacePayload;
-        payload = { ...appendWorkspaceAncestor(prev?.payload as WorkspacePayload | null | undefined, next.content, next.contentHash), path: data.key };
+        payload = { ...appendWorkspaceAncestor(prev?.payload as WorkspacePayload | null | undefined, next.content, next.contentHash), path: data.key, ...(next.locked !== undefined ? { locked: next.locked } : {}) };
       } else if (data.coll === "progress") {
         const current = payload as ProgressPayload;
         const previous = prev?.payload as ProgressPayload | null | undefined;

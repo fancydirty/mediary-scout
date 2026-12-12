@@ -52,6 +52,7 @@ export interface SubtitlePayload {
 }
 export interface WorkspacePayload {
   path: string;
+  locked?: boolean;
   content: string;
   contentHash: string;
   baseHash?: string | null;

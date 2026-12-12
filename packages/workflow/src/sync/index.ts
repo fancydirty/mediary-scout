@@ -15,6 +15,8 @@ export {
 export * from "./merge.js";
 export * from "./mobile-helpers.js";
 export * from "./cue.js";
+export * from "./cue-memory-text.js";
+export * from "./cue-memory.js";
 export * from "./progress.js";
 export * from "./routing.js";
 export * from "./ticket.js";

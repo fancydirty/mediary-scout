@@ -656,7 +656,13 @@ async function cycle(ctx: AccountContext, primaryOnly = false): Promise<SyncActi
     if (active.role === "primary") await renew(ctx, active, conn);
     const latest = (await configOf(ctx))!;
     const ordersChanged = await reconcileOrderTickets(await orderRuntime(ctx, latest, conn));
-    if (await answerCueQueries(ctx, latest) || ordersChanged) await syncReplica(ctx, latest, conn);
+    // Pull first. A newly joined primary must not publish defaults over an existing group.
+    const initializeMemory = latest.role === "primary" && !await ctx.repo.getAccountSetting(ctx.accountId, "cue:ws:v2_migrated");
+    if (initializeMemory) {
+      const { ensureCueWorkspaceMigrated } = await import("../cue/cue-workspace");
+      await ensureCueWorkspaceMigrated(ctx.repo, ctx.accountId);
+    }
+    if (await answerCueQueries(ctx, latest) || ordersChanged || initializeMemory) await syncReplica(ctx, latest, conn);
     return success(ctx);
   } catch (error) {
     return recordCycleFailure(ctx, config, error);

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import type { WorkspaceConflict, WorkspacePayload } from "@media-track/workflow/sync";
+import { cueTopicMetadata, type WorkspaceConflict, type WorkspacePayload } from "@media-track/workflow/sync";
 import { defaultWorkspace, readTokenFor, type CueWorkspaceFileRecord } from "../cue/cue-workspace";
-import { MAX_TOPIC_MEMORY_CHARS, reconcileTopicIndex, syncRuntimeSettingsFromMemoryMd } from "../cue/workspace-memory";
+import { MAX_TOPIC_MEMORY_CHARS, readRulesSection, reconcileTopicIndex, syncRuntimeSettingsFromMemoryMd } from "../cue/workspace-memory";
 
 const INDEX = "cue:ws:index";
 const MIGRATED = "cue:ws:v2_migrated";
@@ -22,8 +22,8 @@ export function readWorkspaceProjection(settings: Map<string, string>) {
   }));
 }
 
-export function workspacePayload(path: string, content: string): WorkspacePayload {
-  return { path, content, contentHash: contentHash(content) };
+export function workspacePayload(path: string, content: string, locked = false): WorkspacePayload {
+  return { path, content, contentHash: contentHash(content), ...(slugOf(path) ? { locked } : {}) };
 }
 
 export function applyWorkspaceProjection(settings: Map<string, string>, changes: readonly {
@@ -31,11 +31,15 @@ export function applyWorkspaceProjection(settings: Map<string, string>, changes:
 }[], conflicts: readonly WorkspaceConflict[]) {
   if (!changes.length && !conflicts.length) return;
   const files = readWorkspaceProjection(settings);
+  const priorRules = readRulesSection(files.get("MEMORY.md")?.content ?? "");
   for (const { path, payload, updatedAt } of changes) {
     if (!workspacePath(path) || (payload && (payload.path !== path || contentHash(payload.content) !== payload.contentHash))) {
       throw new Error("Invalid synced workspace file");
     }
-    if (payload) write(path, payload.content, updatedAt);
+    if (payload) {
+      write(path, payload.content, updatedAt);
+      if (slugOf(path) && typeof payload.locked === "boolean") files.get(path)!.meta.locked = payload.locked;
+    }
     else files.delete(path);
   }
   for (const conflict of conflicts) {
@@ -56,9 +60,18 @@ export function applyWorkspaceProjection(settings: Map<string, string>, changes:
   const memory = files.get("MEMORY.md");
   if (memory) {
     const topics = [...files.values()].filter(file => file.meta.kind === "memory").map(({ meta }) => meta);
+    // A phone can update a topic and its title in the same encrypted batch.
+    // Do not reinsert the old summary when projecting the new index.
+    if (changes.some(change => change.path === "MEMORY.md")) {
+      for (const meta of topics) {
+        const label = cueTopicMetadata(memory.content, meta.path);
+        if (label) Object.assign(meta, label, { summary: label.subtitle });
+      }
+    }
     const content = reconcileTopicIndex(memory.content, topics);
     if (content !== memory.content) write("MEMORY.md", content, memory.meta.updatedAt);
-    if (changes.some(change => change.path === "MEMORY.md")) {
+    // A self-echo or a change in taste must not publish default acquisition settings.
+    if (changes.some(change => change.path === "MEMORY.md") && readRulesSection(content) !== priorRules) {
       for (const [key, value] of Object.entries(syncRuntimeSettingsFromMemoryMd(content))) settings.set(key, value);
     }
   }

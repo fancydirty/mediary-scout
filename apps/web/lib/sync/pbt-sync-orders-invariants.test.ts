@@ -4,7 +4,8 @@ import Database from "better-sqlite3";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEpisodeStates, reserveMovie, SqliteWorkflowRepository, type WorkflowRepository } from "@media-track/workflow";
-import { ACQUIRE_TICKET_TTL_MS, authorReplicaRecord, base64UrlToBytes, buildMobileAcquireOrder, casLeaseRecord, cueAnswerKey, cueQueryKey,
+import { loadCueWorkspace, editWorkspaceFromUser } from "../cue/cue-workspace";
+import { authorCueMemory, checkCueMemoryReceipts, ACQUIRE_TICKET_TTL_MS, authorReplicaRecord, base64UrlToBytes, buildMobileAcquireOrder, casLeaseRecord, cueAnswerKey, cueQueryKey,
   deriveDeviceSlot, deriveEntityKey, deriveVaultKeys, EnvelopeReplicaAdapter, readCueAnswer, runSyncCycle,
   MediarySyncHttpClient, msgLogicalKey, PRESENCE_ONLINE_WINDOW_MS, type AcquireTicketPayload } from "@media-track/workflow/sync";
 import { createMemoryReplicaStore } from "../../../../packages/workflow/src/mobile-testing/index.js";
@@ -507,6 +508,76 @@ describe("Mediary sync group across real SQLite replicas", () => {
       status: stage === "done" ? "done" : "processing" }]);
     expect(retry).toEqual({ status: stage === "processing" ? "already_running" : "already_completed", workflowRunId: runId });
     expect(reserve).not.toHaveBeenCalled();
+  });
+
+  it("round trips a phone preference, Web correction, unlock and forgetting through encrypted workspace records only", async () => {
+    const { replica, fixture } = replicas();
+    const a = replica("主机");
+    await configure(a);
+    await enable(a);
+    await a.cycle();
+    const config = JSON.parse((await a.raw())!);
+    const keys = await deriveVaultKeys(base64UrlToBytes(config.masterKeyBase64Url));
+    const deviceId = "phone-memory", store = createMemoryReplicaStore();
+    const client = new MediarySyncHttpClient(serverUrl, keys, fixture.transport,
+      { deviceSlot: await deriveDeviceSlot(keys.kId, deviceId), allowInsecureHttp: true });
+    const adapter = new EnvelopeReplicaAdapter({ store, deviceId });
+    const sync = () => runSyncCycle({ client, keys, deviceId, adapter });
+    const file = async (path: string) => {
+      const payload = (await adapter.getLocalRecord("workspace", path))?.envelope.payload;
+      if (!payload) throw Error("missing synced " + path);
+      return { ...payload, revision: payload.contentHash };
+    };
+    const root = () => file("MEMORY.md");
+    const host = () => a.run(() => loadCueWorkspace(a.repo, a.accountId));
+    await sync();
+    expect((await root()).content).toContain("选源、字幕");
+    const persona = await file("SOUL.md");
+    const author = { store, deviceId };
+    const first = await authorCueMemory({ ...author, docs: [await root()],
+      change: { op: "save", kind: "taste", text: "偏爱慢节奏的法语片" } });
+    expect(await checkCueMemoryReceipts(store, first)).toBe("pending");
+    expect((await adapter.listDirtyRecords()).map(r => r.coll)).toEqual(["workspace", "workspace"]);
+    await sync();
+    expect(await checkCueMemoryReceipts(store, first)).toBe("synced");
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    const topic = (await host()).find(f => f.kind === "memory")!;
+    expect(topic.content).toContain("偏爱慢节奏的法语片");
+    const update = (op: "write" | "lock", fields: { content?: string; locked?: boolean; title?: string }) =>
+      a.run(() => editWorkspaceFromUser(a.repo, a.accountId, { path: topic.path, op, ...fields }));
+    expect(await update("write", { title: "只看喜剧", content: "# 只看喜剧\n\n只看喜剧" })).toMatchObject({ ok: true });
+    expect(await update("lock", { locked: true })).toMatchObject({ ok: true });
+    await a.cycle();
+    await sync();
+    const locked = await file(topic.path);
+    const current = await root();
+    expect(current.content).toContain("只看喜剧");
+    expect(current.content).not.toContain("法语片");
+    expect(locked.locked).toBe(true);
+    const change = { op: "forget" as const, id: topic.path, revision: locked.revision };
+    await expect(authorCueMemory({ ...author, docs: [current, locked], change })).rejects.toThrow("锁定");
+    expect(await update("lock", { locked: false })).toMatchObject({ ok: true });
+    await a.cycle();
+    await sync();
+    const before = await file(topic.path);
+    expect(before.locked).toBe(false);
+    const corrected = await authorCueMemory({ ...author, docs: [await root(), before], change: { ...change, op: "correct", text: "喜欢悬疑剧" } });
+    await sync();
+    expect(await checkCueMemoryReceipts(store, corrected)).toBe("synced");
+    await a.cycle();
+    const web = await host();
+    expect(web.find(f => f.path === "MEMORY.md")!.content).toContain("喜欢悬疑剧");
+    expect(JSON.stringify(web)).not.toContain("只看喜剧");
+    await sync();
+    const activeTopic = await file(topic.path);
+    await authorCueMemory({ ...author, docs: [await root(), activeTopic], change: { ...change, revision: activeTopic.revision } });
+    await sync();
+    await a.cycle();
+    await sync();
+    expect((await host()).map(d => d.path).sort()).toEqual(["MEMORY.md", "SOUL.md"]);
+    expect((await root()).content).not.toContain("喜欢悬疑剧");
+    expect((await file("SOUL.md")).content).toBe(persona.content);
+    expect(await a.repo.listMuseMessages(a.accountId, { limit: 10 })).toEqual([]);
   });
 
   it("round trips a mobile lookup through the encrypted mailbox, with no ticket, early request replay or raw source data", async () => {

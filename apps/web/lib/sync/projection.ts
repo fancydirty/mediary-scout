@@ -188,7 +188,9 @@ export class Projection {
     for (const row of this.tables.local_subtitles.values()) add("subtitle", subtitleKey(row), {
       ...omit(row, "account_id", "id", "storage_key"), is_forced: Boolean(row.is_forced), is_hearing_impaired: Boolean(row.is_hearing_impaired), size_bytes: Number(row.size_bytes),
     }, row);
-    for (const [path, { content }] of readWorkspaceProjection(this.settings)) add("workspace", workspaceLogicalKey(path), workspacePayload(path, content));
+    for (const [path, { content, meta }] of readWorkspaceProjection(this.settings)) {
+      add("workspace", workspaceLogicalKey(path), workspacePayload(path, content, meta.locked));
+    }
     for (const coll of Object.keys(auxiliaries) as Aux[]) for (const row of this.tables[auxiliaries[coll]].values()) {
       const payload = omit(row, "account_id");
       for (const [key, v] of Object.entries(payload)) if (flags.has(key)) payload[key] = Boolean(v);
