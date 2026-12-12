@@ -48,6 +48,7 @@ export interface MobileFeedLandedItem extends MobileTitleIdentity {
   id: string;
   dateIso: string;
   seasonNumber: number | null;
+  episodeNumber?: number;
   backdropPath: string | null;
   addedBadge: string | null;
   summary: string;
@@ -59,6 +60,8 @@ export interface MobileFeedLandedItem extends MobileTitleIdentity {
 export interface MobileFeedScheduledItem extends MobileTitleIdentity {
   key: string;
   dateIso: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
   label: string;
   obtained: boolean;
 }
@@ -180,20 +183,27 @@ function parseAttention(row: Record<string, unknown>): MobileFeedAttentionItem |
     title, seasonNumber, posterPath, backdropPath, summary, driveKey, driveLabel, createdAt };
 }
 
+// Older v1 snapshots have no episode coordinates. Never infer them from display text.
+function feedPosition(row: Record<string, unknown>) {
+  const { seasonNumber, episodeNumber } = row;
+  if (row.mediaType === "movie" || !nonnegative(seasonNumber) || !seasonNumber) return {};
+  return nonnegative(episodeNumber) && episodeNumber ? { seasonNumber, episodeNumber } : { seasonNumber };
+}
+
 function parseLanded(row: Record<string, unknown>): MobileFeedLandedItem | null {
   const title = titleIdentity(row);
   const { id, dateIso, seasonNumber, addedBadge, backdropPath, summary, driveLabels, sizeLabel, createdAt } = row;
   if (!title || !nonempty(id) || !date(dateIso) || !nullableNumber(seasonNumber) || !nullableText(addedBadge) || !nullableText(backdropPath) ||
       !nonempty(summary) || !Array.isArray(driveLabels) || driveLabels.length > 16 || !Array.from(driveLabels).every(nonempty) ||
       !nullableText(sizeLabel) || !timestamp(createdAt)) return null;
-  return { ...title, id, dateIso, seasonNumber, addedBadge, backdropPath, summary, driveLabels: [...driveLabels], sizeLabel, createdAt };
+  return { ...title, id, dateIso, seasonNumber, ...feedPosition(row), addedBadge, backdropPath, summary, driveLabels: [...driveLabels], sizeLabel, createdAt };
 }
 
 function parseScheduled(row: Record<string, unknown>): MobileFeedScheduledItem | null {
   const title = titleIdentity(row);
   const { key, dateIso, label, obtained } = row;
   return title && nonempty(key) && date(dateIso) && nonempty(label) && typeof obtained === "boolean"
-    ? { ...title, key, dateIso, label, obtained } : null;
+    ? { ...title, key, dateIso, label, obtained, ...feedPosition(row) } : null;
 }
 
 function parseRun(row: Record<string, unknown>): MobileActiveRunItem | null {

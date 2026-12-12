@@ -212,3 +212,15 @@ describe("portable Worker roster", () => {
     expect(planOrder("mobile", driveKey, executors)).toMatchObject({ kind: "queue", waitingFor: [{ deviceId: "replacement" }] });
   });
 });
+
+it("preserves well-formed episode coordinates and ignores invalid targets without discarding a feed entry", () => {
+  const row = { key: "cal", dateIso: "2026-12-03", titleKey: "tv:53", tmdbId: 53, mediaType: "tv", title: "剧集",
+    posterPath: null, label: "更新", obtained: true };
+  fc.assert(fc.property(fc.integer({ min: 1, max: 60 }), fc.integer({ min: 1, max: 300 }), (seasonNumber, episodeNumber) => {
+    const single = { ...row, seasonNumber, episodeNumber };
+    const feed = { v: 1, generatedAt: "2026-12-03T01:24:00Z", landed: [], attention: [], scheduled: [
+      single, { ...single, seasonNumber: 0 }, { ...single, episodeNumber: -1 }, { ...row, episodeNumber },
+    ] };
+    expect(parseMobileFeedDigest(feed)?.scheduled).toEqual([single, row, { ...row, seasonNumber }, row]);
+  }));
+});
