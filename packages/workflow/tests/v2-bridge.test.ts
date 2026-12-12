@@ -283,6 +283,36 @@ describe("bridgeV2WorkflowToResult — V2 facts → per-season WorkflowResult sh
     expect(result.seasons[0]!.season.status).toBe("active");
   });
 
+  it("type3 patrol: airingOngoing with latestAired === total stays active and emits already_current (not 追完)", () => {
+    const result = bridgeV2WorkflowToResult({
+      title,
+      mode: "type3",
+      seasons: [
+        {
+          seasonNumber: 1,
+          totalEpisodes: 2,
+          latestAiredEpisode: 2,
+          qualityPreference: "4K",
+          status: "active",
+          airingOngoing: true,
+        },
+      ],
+      v2: v2Result({
+        missingBefore: [],
+        obtained: ["S01E01", "S01E02"],
+        stillMissing: [],
+      }),
+      workflowRunId: "run-ongoing-variety",
+      now: () => "2026-12-12T06:00:00.000Z",
+    });
+
+    expect(result.seasons[0]!.season.status).toBe("active");
+    expect(result.seasons[0]!.season.airingOngoing).toBe(true);
+    expect(result.notification.kind).toBe("already_current");
+    expect(result.notification.report?.status).toBe("airing");
+    expect(result.notification.report?.lines[0]).toContain("已获取至最新第 2 集");
+  });
+
   it("multi-season series, partial coverage → status partial, series-level rollup notification", () => {
     const result = bridgeV2WorkflowToResult({
       title,

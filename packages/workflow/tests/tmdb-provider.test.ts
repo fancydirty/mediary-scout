@@ -1145,3 +1145,150 @@ describe("per-access timeout + timeout retry (2026-07-02 压测发现:软路由�
     expect(calls).toBe(3);
   });
 });
+
+describe("prepareTrackingTarget airingOngoing detection", () => {
+  it("marks latest season of a Returning Series with recent air_date as airingOngoing even when episode_count equals aired count", async () => {
+    const provider = new TmdbMetadataProvider({
+      readToken: "tok",
+      fetchJson: async (url) => {
+        if (url.includes("/season/1")) {
+          return {
+            season_number: 1,
+            episodes: [
+              { episode_number: 1, air_date: "2026-12-06" },
+              { episode_number: 2, air_date: "2026-12-07" },
+            ],
+          };
+        }
+        return {
+          id: 344809,
+          name: "哈哈哈哈哈·特别篇",
+          original_name: "哈哈哈哈哈·特别篇",
+          first_air_date: "2026-12-06",
+          status: "Returning Series",
+          number_of_episodes: 2,
+          overview: "",
+          poster_path: null,
+          backdrop_path: null,
+          last_episode_to_air: { season_number: 1, episode_number: 2, air_date: "2026-12-07" },
+          next_episode_to_air: null,
+          seasons: [{ season_number: 1, episode_count: 2 }],
+          genres: [{ id: 10764 }],
+          origin_country: ["CN"],
+        };
+      },
+    });
+
+    const target = await prepareTrackingTarget({
+      tmdbId: 344809,
+      mediaType: "tv",
+      seasonNumber: 1,
+      qualityPreference: "4K",
+      metadataProvider: provider,
+      now: new Date("2026-12-12T00:00:00Z"),
+    });
+
+    expect(target.season.totalEpisodes).toBe(2);
+    expect(target.season.latestAiredEpisode).toBe(2);
+    expect(target.season.airingOngoing).toBe(true);
+  });
+
+  it("does NOT mark a Returning Series season as airingOngoing when its latest air_date is older than 30 days or it is an earlier season", async () => {
+    const provider = new TmdbMetadataProvider({
+      readToken: "tok",
+      fetchJson: async (url) => {
+        if (url.includes("/season/5")) {
+          return {
+            season_number: 5,
+            episodes: [{ episode_number: 24, air_date: "2025-06-29" }],
+          };
+        }
+        if (url.includes("/season/1")) {
+          return {
+            season_number: 1,
+            episodes: [{ episode_number: 1, air_date: "2026-12-07" }],
+          };
+        }
+        return {
+          id: 112732,
+          name: "哈哈哈哈哈",
+          original_name: "哈哈哈哈哈",
+          first_air_date: "2020-11-06",
+          status: "Returning Series",
+          number_of_episodes: 120,
+          overview: "",
+          poster_path: null,
+          backdrop_path: null,
+          last_episode_to_air: { season_number: 5, episode_number: 24, air_date: "2025-06-29" },
+          next_episode_to_air: null,
+          seasons: [
+            { season_number: 1, episode_count: 25 },
+            { season_number: 5, episode_count: 24 },
+          ],
+          genres: [{ id: 10764 }],
+          origin_country: ["CN"],
+        };
+      },
+    });
+
+    const s5 = await prepareTrackingTarget({
+      tmdbId: 112732,
+      mediaType: "tv",
+      seasonNumber: 5,
+      qualityPreference: "4K",
+      metadataProvider: provider,
+      now: new Date("2026-12-12T00:00:00Z"),
+    });
+    expect(s5.season.airingOngoing).toBeUndefined();
+
+    const s1 = await prepareTrackingTarget({
+      tmdbId: 112732,
+      mediaType: "tv",
+      seasonNumber: 1,
+      qualityPreference: "4K",
+      metadataProvider: provider,
+      now: new Date("2026-12-12T00:00:00Z"),
+    });
+    expect(s1.season.airingOngoing).toBeUndefined();
+  });
+
+  it("does NOT mark an Ended series as airingOngoing even if its finale aired recently", async () => {
+    const provider = new TmdbMetadataProvider({
+      readToken: "tok",
+      fetchJson: async (url) => {
+        if (url.includes("/season/1")) {
+          return {
+            season_number: 1,
+            episodes: [{ episode_number: 1, air_date: "2026-12-10" }],
+          };
+        }
+        return {
+          id: 999999,
+          name: "完结剧",
+          original_name: "完结剧",
+          first_air_date: "2026-12-10",
+          status: "Ended",
+          number_of_episodes: 1,
+          overview: "",
+          poster_path: null,
+          backdrop_path: null,
+          last_episode_to_air: { season_number: 1, episode_number: 1, air_date: "2026-12-10" },
+          next_episode_to_air: null,
+          seasons: [{ season_number: 1, episode_count: 1 }],
+          genres: [],
+          origin_country: ["CN"],
+        };
+      },
+    });
+
+    const target = await prepareTrackingTarget({
+      tmdbId: 999999,
+      mediaType: "tv",
+      seasonNumber: 1,
+      qualityPreference: "4K",
+      metadataProvider: provider,
+      now: new Date("2026-12-12T00:00:00Z"),
+    });
+    expect(target.season.airingOngoing).toBeUndefined();
+  });
+});

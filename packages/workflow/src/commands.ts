@@ -209,6 +209,7 @@ export async function queueSeriesInitialization(input: {
     totalEpisodes: firstSeason.totalEpisodes,
     latestAiredEpisode: firstSeason.latestAiredEpisode,
     latestAiredSource: "metadata",
+    ...(firstSeason.airingOngoing ? { airingOngoing: true } : {}),
   };
 
   const reservation = await input.repository.reserveWorkflowRun({

@@ -458,7 +458,7 @@ async function actionForTrackedSeason(
 }
 
 function isFullyAcquired(state: { season: TrackedSeason; episodes: EpisodeState[] }): boolean {
-  const finished = state.season.latestAiredEpisode >= state.season.totalEpisodes;
+  const finished = !state.season.airingOngoing && state.season.latestAiredEpisode >= state.season.totalEpisodes;
   const airedMissing = state.episodes.some(
     (episode) => episode.airStatus === "aired" && !episode.obtained,
   );

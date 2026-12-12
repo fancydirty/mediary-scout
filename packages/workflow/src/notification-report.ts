@@ -56,7 +56,7 @@ function seasonFacts(season: TrackedSeason, episodes: EpisodeState[]): SeasonFac
   const aired = episodes.filter((episode) => episode.airStatus === "aired");
   const realMissing = aired.filter((episode) => !episode.obtained).map((episode) => shortCode(episode.episodeCode));
   const obtained = episodes.filter((episode) => episode.obtained);
-  const seasonFinished = season.latestAiredEpisode >= season.totalEpisodes;
+  const seasonFinished = !season.airingOngoing && season.latestAiredEpisode >= season.totalEpisodes;
   const fullyObtained = seasonFinished && realMissing.length === 0 && obtained.length >= season.totalEpisodes;
   const maxObtainedEpisode = obtained.reduce(
     (max, episode) => Math.max(max, episodeNumberFromCode(episode.episodeCode)),

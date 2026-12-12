@@ -166,7 +166,7 @@ export async function resolveWorkerDeps(
 export type SeasonMetadataSync = (input: {
   tmdbId: number;
   seasonNumber: number;
-}) => Promise<{ latestAiredEpisode: number; totalEpisodes: number } | null>;
+}) => Promise<{ latestAiredEpisode: number; totalEpisodes: number; airingOngoing?: boolean } | null>;
 
 /**
  * §7: per-account worker context. After a run is claimed, the worker resolves the
@@ -813,6 +813,7 @@ async function patrolTrackedState(args: {
             episodes,
             latestAiredEpisode: meta.latestAiredEpisode,
             totalEpisodes: meta.totalEpisodes,
+            ...(meta.airingOngoing === undefined ? {} : { airingOngoing: meta.airingOngoing }),
           });
           season = synced.season;
           episodes = synced.episodes;

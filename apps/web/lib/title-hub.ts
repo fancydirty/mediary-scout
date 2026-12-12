@@ -384,7 +384,14 @@ export async function getTitleHubView(
       const latestAiredEpisode = tracked.season.latestAiredEpisode;
       const airedCount = Math.min(latestAiredEpisode, totalEpisodes);
       const obtainedCount = view?.obtainedCount ?? 0;
-      const allAiredObtained = totalEpisodes > 0 && latestAiredEpisode >= totalEpisodes && obtainedCount >= airedCount;
+      const airingOngoing = seasonGroup.some(
+        (s) => s.season.status === "active" && s.season.airingOngoing === true,
+      );
+      const allAiredObtained =
+        !airingOngoing &&
+        totalEpisodes > 0 &&
+        latestAiredEpisode >= totalEpisodes &&
+        obtainedCount >= airedCount;
       const allCompleted = seasonGroup.every((s) => s.season.status === "completed");
       seasons.push({
         seasonNumber,
@@ -765,7 +772,11 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
       }
       const seasonObtained = obtainedCodes.size;
       obtained += seasonObtained;
+      const airingOngoing = seasonStates.some(
+        (s) => s.season.status === "active" && s.season.airingOngoing === true,
+      );
       const allAiredObtained =
+        !airingOngoing &&
         primary.season.totalEpisodes > 0 &&
         primary.season.latestAiredEpisode >= primary.season.totalEpisodes &&
         seasonObtained >= seasonAired;

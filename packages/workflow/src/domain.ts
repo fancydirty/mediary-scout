@@ -90,6 +90,11 @@ export interface TrackedSeason {
   totalEpisodes: number;
   latestAiredEpisode: number;
   latestAiredSource: LatestAiredSource;
+  /** True when TMDB reports the series is still ongoing (Returning Series / In Production)
+   *  and this latest season recently aired or has an upcoming episode, so
+   *  `latestAiredEpisode >= totalEpisodes` must not prematurely graduate it to `completed`
+   *  (e.g. variety shows where TMDB adds episodes one by one). */
+  airingOngoing?: boolean;
 }
 
 export interface EpisodeState {
@@ -501,6 +506,7 @@ export interface AcquisitionSeasonScope {
   seasonNumber: number;
   totalEpisodes: number;
   latestAiredEpisode: number;
+  airingOngoing?: boolean;
 }
 
 /** A file in a (recursively listed) provider package tree: path + handle + size. */

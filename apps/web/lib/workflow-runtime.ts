@@ -2465,6 +2465,7 @@ function tmdbSeasonMetadataSync(): SeasonMetadataSync | undefined {
     return {
       latestAiredEpisode: target.season.latestAiredEpisode,
       totalEpisodes: target.season.totalEpisodes,
+      airingOngoing: Boolean(target.season.airingOngoing),
     };
   };
 }

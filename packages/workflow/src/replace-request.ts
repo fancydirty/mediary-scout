@@ -612,7 +612,12 @@ async function syncedSeasons(
       try {
         const meta = await sync({ tmdbId, seasonNumber: state.season.seasonNumber });
         if (meta) {
-          const synced = syncSeasonAgainstMetadata({ ...entry, latestAiredEpisode: meta.latestAiredEpisode, totalEpisodes: meta.totalEpisodes });
+          const synced = syncSeasonAgainstMetadata({
+            ...entry,
+            latestAiredEpisode: meta.latestAiredEpisode,
+            totalEpisodes: meta.totalEpisodes,
+            ...(meta.airingOngoing === undefined ? {} : { airingOngoing: meta.airingOngoing }),
+          });
           entry = { season: synced.season, episodes: synced.episodes };
         }
       } catch {
