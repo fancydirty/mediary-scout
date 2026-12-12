@@ -10,16 +10,14 @@
  *    + `approval` / `tool-result` pair.
  *  - Per-account Singleflight mutex preventing concurrent requests / approval continuations
  *    from racing and clobbering `muse_threads`.
- *  - Pre-Compaction Memory Flush: durable likes/dislikes/constraints discovered in folding
- *    messages are merged into MEMORY.md only after the fold wins its epoch/cursor CAS.
+ *  - A summary is local conversation history. It cannot republish a forgotten preference.
  *  - Structured deterministic fallback that NEVER slices away leading negative constraints.
  */
 
 import { generateText, type LanguageModel } from "ai";
 import { estimateTokenCount } from "tokenx";
 import type { MuseMessageRecord, MuseThreadRecord, WorkflowRepository } from "@media-track/workflow";
-import { mergeWorkspaceNotes, type WorkspaceRepo } from "./cue-workspace";
-import { inferMemoryPrefix } from "./brain-files";
+import type { WorkspaceRepo } from "./cue-workspace";
 import {
   CUE_SEGMENT_BOUNDARY_SETTING_KEY,
   parseCueSegmentBoundary,
@@ -323,7 +321,6 @@ export interface CompactMuseThreadInput {
 
 interface StructuredCompactionPayload {
   summary?: string;
-  memoriesToSave?: Array<{ key?: string; content?: string }>;
 }
 
 function parseCompactionJson(raw: string): StructuredCompactionPayload | null {
@@ -351,8 +348,8 @@ export interface ForceCompactCueThreadResult {
 
 /**
  * Inspect the account's single Muse timeline using a monotonic DB cursor; when active
- * uncompacted context crosses token or message hysteresis thresholds, flush durable
- * preferences to `MEMORY.md` and fold older complete turns into `muse_threads.summary`.
+ * uncompacted context crosses token or message hysteresis thresholds, fold older
+ * complete turns into the local thread summary.
  *
  * Protected by a per-account Singleflight mutex.
  */
@@ -378,8 +375,7 @@ export async function maybeCompactMuseThread(
 /**
  * Explicit `/compact` command handler: compacts active-segment messages down to the most
  * recent `MUSE_MIN_RECENT_MESSAGES` (= 6) messages aligned to a user turn boundary even
- * when below automatic 24-message / 12k-token hysteresis thresholds, flushing durable
- * preferences into `MEMORY.md`.
+ * when below automatic 24-message / 12k-token hysteresis thresholds.
  */
 export async function forceCompactCueThread(
   input: CompactMuseThreadInput,
@@ -535,7 +531,6 @@ async function runCompactMuseThreadCore(
   const nowIso = input.nowIso ?? new Date().toISOString();
   const priorSummary = effectiveThreadState?.summary ?? "";
   let nextSummary = "";
-  let notes: Array<{ key: string; content: string }> = [];
 
   if (input.model && transcript) {
     try {
@@ -545,12 +540,9 @@ async function runCompactMuseThreadCore(
         system: [
           "你是巡影（Mediary）单主对话的记忆整理与压缩器。",
           "只返回一个严格 JSON 对象（不要额外解释）：",
-          '{"memoriesToSave":[{"key":"avoid:horror","content":"绝不看恐怖片"}],"summary":"..."}',
-          "",
-          "规则：",
-          "1. `memoriesToSave`（Pre-Compaction Memory Flush）：只提取新增对话中明确出现的长期观影口味、避雷、语言字幕习惯（绝不记录单晚心情）（最多 4 条，key 前缀必须为 `taste:` / `avoid:` / `language:`，若无则空数组 []）。",
-          "2. `summary`：将【已有滚动摘要】与【新增早期对话】增量合并为 ≤650 字的高密度中文状态摘要，严格分成 4 节：",
-          "   【明确约束与口味】保留所有既有否定约束与偏好，绝不改写丢弃",
+          '{"summary":"..."}',
+          "将【已有滚动摘要】与【新增早期对话】增量合并为 ≤650 字的中文对话摘要。只保留具体谈话和仍相关的事务，不推断或恢复长期偏好、已撤销的要求或授权。分成以下几节：",
+          "   【这次对话的要求】本次找片仍需要的条件",
           "   【当前关注与待办】近期在找/在追的片目或未完事项",
           "   【已做决定与执行动作】已确认想看、拒绝、入库、换源、下字幕或建过空间的记录",
           "   【早期对话要点】方便无缝衔接最新对话的关键锚点",
@@ -562,22 +554,6 @@ async function runCompactMuseThreadCore(
       });
 
       const structured = parseCompactionJson(res.text);
-      // A folded web/image turn remains untrusted even after the live turn guard is gone.
-      const hasUntrustedInDelta = delta.some((m) =>
-        /(?:tool-|")(?:readWebPage|webSearchMedia)"|"(?:file|image)"|untrusted_(?:web|media)|data-cue-(?:focused-media|external-read)/.test(
-          m.partsJson,
-        ),
-      );
-      if (!hasUntrustedInDelta && Array.isArray(structured?.memoriesToSave)) {
-        notes = structured.memoriesToSave.slice(0, 4).flatMap((m) => {
-          if (!m || typeof m.content !== "string") return [];
-          const cleanContent = m.content.replace(/[\r\n]+/g, " ").trim();
-          const rawKey = typeof m.key === "string" ? m.key : "";
-          if (!cleanContent || rawKey.startsWith("device:")) return [];
-          const key = rawKey.match(/^(taste|avoid|language):/)?.[0] ?? `${inferMemoryPrefix(cleanContent)}:`;
-          return [{ key, content: cleanContent }];
-        });
-      }
       let candidateSummary = "";
       if (structured && typeof structured.summary === "string" && structured.summary.trim()) {
         candidateSummary = structured.summary.trim();
@@ -647,12 +623,6 @@ async function runCompactMuseThreadCore(
       thread: current,
       message: "上下文刚已完成更新，无需重复浓缩。",
     };
-  }
-
-  // Flush only the winning fold. Never let a lost epoch/CAS resurrect a discarded preference.
-  if (notes.length) {
-    const flushed = await mergeWorkspaceNotes(input.repo, input.accountId, notes, epochBefore);
-    if (!flushed.ok) console.warn(`[cue] memory flush skipped: ${flushed.reason}`);
   }
 
   return {

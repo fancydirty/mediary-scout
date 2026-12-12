@@ -41,7 +41,6 @@ import {
   notificationWindowSince,
   resolveAgentModelConfig,
 } from "../workflow-runtime";
-import { cancelBackgroundReviewForLiveTurn, shouldRunBackgroundReview, startBackgroundReview } from "./background-review";
 import {
   clearPendingConfirmationsForUser,
   consumeLatestPendingConfirmationForUser,
@@ -480,7 +479,6 @@ export async function runCueChannelTurn(opts: RunCueChannelTurnOptions): Promise
   if (!cleanText) {
     return { text: "请告诉我你想看什么，或者需要帮片库做什么。" };
   }
-  cancelBackgroundReviewForLiveTurn(accountId);
 
   const storages = await repo.listConnectedStorages(accountId);
   const activeStorage =
@@ -618,7 +616,6 @@ async function executeCueChannelTurnInner(params: {
       externalUserId: input.externalUserId,
       workspaceFiles,
       onCancelBackgroundWork: async () => {
-        cancelBackgroundReviewForLiveTurn(accountId);
         await clearPendingConfirmationsForUser({
           repo,
           accountId,
@@ -808,7 +805,7 @@ async function executeCueChannelTurnInner(params: {
 
   // Freeze the same root documents and compact index used by the web channel.
   const settings = getAccountScopedSettings(accountId);
-  const [workspaceFiles, operationalLessons, rawThreadState, segmentBoundary] =
+  const [workspaceFiles, operationalLessons, rawThreadState, segmentBoundary, expectedThreadEpoch] =
     await Promise.all([
       loadCueWorkspacePrefix(repo, accountId),
       repo.listAgentMemories
@@ -816,6 +813,7 @@ async function executeCueChannelTurnInner(params: {
         : Promise.resolve([]),
       repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
       readCueSegmentBoundary(repo, accountId),
+      repo.getAccountSetting(accountId, "muse:thread_epoch"),
     ]);
   const { effectiveThreadState: threadState, effectiveAfter } = resolveActiveSegmentThreadState(
     rawThreadState,
@@ -864,7 +862,12 @@ async function executeCueChannelTurnInner(params: {
     }
   }));
   const tools = createCueTools({
-    activeUserText: effectiveCleanText,
+    preferenceTurn: {
+      current: effectiveCleanText, model: () => model, signal: turnSignal,
+      previous: windowRows.filter(row => row.role === "user" && row.channel === input.channel)
+        .slice(-2).map(row => extractPlainTextFromPartsJson(row.partsJson)),
+      indexRevision: workspaceFiles.find(f => f.path === "MEMORY.md")?.readToken, expectedThreadEpoch,
+    },
     turnGuard,
     repo,
     accountId,
@@ -987,11 +990,6 @@ async function executeCueChannelTurnInner(params: {
     });
   }
   await persistAssistantTurn(replyText, extraParts);
-
-  const turnIndex = Math.floor((threadState?.compactedCount ?? 0) / 2) + historyMessages.filter(m => m.role === "user").length;
-  if (!stagedConfirmation && shouldRunBackgroundReview({ latestUserText: cleanText, turnIndex, activeTurnWebTainted: webTainted, activeTurnHasUntrustedMedia: false })) {
-    void startBackgroundReview({ repo, accountId, model, systemPrompt, modelMessages: [...historyMessages, ...result.response.messages], turnIndex }).done;
-  }
 
   // Trigger unified single-thread rolling compaction asynchronously (same as Web `/cue`)
   const promptTokens =

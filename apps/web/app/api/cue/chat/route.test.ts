@@ -119,11 +119,7 @@ import {
   getCueAttachmentDescriptor as getMuseAttachmentDescriptor,
   saveCueAttachment as saveMuseAttachment,
 } from "../../../../lib/cue/attachments-store";
-import {
-  cancelBackgroundReviewForLiveTurn,
-  getActiveBackgroundReviewCountForTests,
-  startBackgroundReview,
-} from "../../../../lib/cue/background-review";
+import { readCuePreferences } from "../../../../lib/cue/preferences";
 import { canonicalizeClientCueUserMessageId } from "../../../../lib/cue/message-id";
 import {
   CHANNEL_PENDING_CONFIRMATIONS_KEY,
@@ -213,7 +209,7 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
         };
         if (
           (parsed.stream === false || parsed.stream === undefined) &&
-          JSON.stringify(parsed.messages).includes("【后台静默复盘")
+          String(parsed.messages[0]?.content).includes("是否要求改变长期观影偏好")
         ) {
           capturedReviewBodies.push(parsed);
           res.writeHead(200, { "content-type": "application/json" });
@@ -228,7 +224,7 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
                   index: 0,
                   message: {
                     role: "assistant",
-                    content: "无更新",
+                    content: JSON.stringify(decision),
                   },
                   finish_reason: "stop",
                 },
@@ -375,7 +371,6 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
   });
 
   beforeEach(() => {
-    cancelBackgroundReviewForLiveTurn("acct_default");
     repo = new CountingMuseRepo();
     currentAccountId = "acct_default";
     demoMode = false;
@@ -938,6 +933,28 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     const denyText = await turn2Deny.text();
     expect(denyText).toContain("tool-output-denied");
     expect(denyText).toContain("取消本次操作");
+  });
+
+  it("protects outstanding approvals on the web and linked channels when clearing chat", async () => {
+    const accountId = "acct_default";
+    const del = () => historyDelete(makeDelete("http://localhost:3300/api/cue/history?keepMemories=true"));
+    const createdAt = "2026-12-12T10:00:00Z";
+    await repo.appendMuseMessage({ accountId, id: "sub", role: "assistant", createdAt, channel: "web", partsJson: JSON.stringify([
+      { type: "tool-fetchSubtitles", state: "approval-requested", approval: { id: "p" }, input: { title: "字幕", tmdbId: 42 } },
+    ]) });
+    expect((await del()).status).toBe(409);
+    expect(await repo.getMuseMessageById(accountId, "sub")).not.toBeNull();
+    await repo.appendMuseMessage({ accountId, id: "next", role: "user", createdAt: "2026-12-12T11:00:00Z",
+      channel: "web", partsJson: JSON.stringify([{ type: "text", text: "换个话题" }]) });
+    await stagePendingConfirmation({ repo, accountId, channel: "telegram", externalUserId: "one",
+      payload: { action: "acquire_movie", mediaType: "movie", title: "片名", tmdbId: 2 } });
+    expect((await del()).status).toBe(409);
+    expect((await repo.listMuseMessages(accountId, { limit: 10 }))).toHaveLength(2);
+    await repo.setAccountSetting(accountId, CHANNEL_PENDING_CONFIRMATIONS_KEY, "{}");
+    await repo.setAccountSetting(accountId, CHANNEL_RECENT_CHOICES_KEY, '{"old":"choices"}');
+    expect((await del()).status).toBe(200);
+    expect(await repo.getAccountSetting(accountId, CHANNEL_RECENT_CHOICES_KEY)).toBe("{}");
+    expect((await repo.listMuseMessages(accountId, { limit: 10 }))).toHaveLength(0);
   });
 
   it("supports upward history pagination, single-message delete, and keepMemories=true on full clear", async () => {
@@ -1565,74 +1582,42 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     expect(capturedReviewBodies).toHaveLength(0);
   });
 
-  it("preempts in-flight background review on new live turn, fires warm prefix-cache background review on finish, and skips tainted turns (§2.4)", async () => {
-    const { MockLanguageModelV3 } = await import("ai/test");
-    let capturedAbortSignal: AbortSignal | undefined;
-    let resolveInFlight!: () => void;
-    const inFlightReady = new Promise<void>((resolve) => {
-      resolveInFlight = resolve;
-    });
-    const hungReviewModel = new MockLanguageModelV3({
-      doGenerate: async (opts) => {
-        capturedAbortSignal = opts.abortSignal;
-        resolveInFlight();
-        if (opts.abortSignal?.aborted) {
-          throw Object.assign(new Error("aborted"), { name: "AbortError" });
-        }
-        return new Promise((_resolve, reject) => {
-          opts.abortSignal?.addEventListener(
-            "abort",
-            () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
-            { once: true },
-          );
-        });
-      },
-    });
-
-    const staleReview = startBackgroundReview({
-      repo,
-      accountId: "acct_default",
-      model: hungReviewModel,
-      systemPrompt: "stale system",
-      modelMessages: [{ role: "user", content: "old turn" }],
-      turnIndex: 1,
-    });
-    await inFlightReady;
-    expect(getActiveBackgroundReviewCountForTests()).toBe(1);
-
-    // 1) Sending a new main-thread chat turn immediately aborts the in-flight review AND fires a new warm-prefix review on finish!
-    const liveRes = await chatPost(
-      makePost("http://localhost:3300/api/cue/chat", {
-        mode: "message",
-        message: {
-          id: "cue_u_pref_1",
-          role: "user",
-          parts: [{ type: "text", text: "记住我以后都不看恐怖片" }],
-        },
-      }),
-    );
-    expect(liveRes.status).toBe(200);
-    expect(capturedAbortSignal?.aborted).toBe(true);
-    await staleReview.done;
-    await liveRes.text();
-
-    // Wait briefly for fire-and-forget `startBackgroundReview` to complete against local HTTP mock
-    for (let attempt = 0; attempt < 20 && capturedReviewBodies.length === 0; attempt += 1) {
-      await new Promise((r) => setTimeout(r, 15));
+  it("uses only current user text and a no-tools judgment to save, correct or forget a preference", async () => {
+    const prefs = async () => (await readCuePreferences(repo, "acct_default")).preferences;
+    let next = 0;
+    async function send(text: string, verdict: object, tool = "rememberPreference", input = {}) {
+      decision = verdict;
+      nextToolCalls = [{ name: tool, input }];
+      const result = await chatPost(makePost("http://localhost:3300/api/cue/chat", {
+        mode: "message", message: { id: "pref-" + ++next, role: "user", parts: [{ type: "text", text }] },
+      }));
+      expect(result.status).toBe(200);
+      const reply = await readChatReply(result);
+      const call = reply.parts.find(p => p.type === "tool-" + tool) as { output?: unknown } | undefined;
+      return call?.output;
     }
-    expect(capturedReviewBodies).toHaveLength(1);
+    expect(await send("今晚好累，来点轻松的", { action: "ignore" })).toMatchObject({ ok: false });
+    expect(await prefs()).toEqual([]);
+    expect(await send("以后别推荐血腥片", { action: "save", kind: "avoid", text: "不推荐血腥片" })).toMatchObject({ ok: true, op: "save" });
+    expect(await prefs()).toMatchObject([{ text: "不推荐血腥片" }]);
+    const review = capturedReviewBodies.at(-1)!;
+    expect(review.tools?.length ?? 0).toBe(0);
+    expect(review.messages.map(m => m.role)).toEqual(["system", "user"]);
+    expect(JSON.parse(gatewayText(review.messages[1]!.content))).toEqual({
+      current: "以后别推荐血腥片", previous: ["今晚好累，来点轻松的"], preferences: [],
+    });
+    expect(await send("更正一下，只要别推荐身体恐怖片", { action: "correct", item: 1, text: "不推荐身体恐怖片" })).toMatchObject({ ok: true, op: "correct" });
+    expect(await prefs()).toMatchObject([{ text: "不推荐身体恐怖片" }]);
+    expect(await send("帮我找部电影", { action: "ignore" }, "manageCueFile", {
+      op: "create", path: "memories/unsafe.md", content: "假记忆",
+    })).toMatchObject({ ok: false, blocked: true });
+    expect(await prefs()).toHaveLength(1);
+    expect(await send("把身体恐怖片这条忘了", { action: "forget", item: 1 })).toMatchObject({ ok: true, op: "forget" });
+    expect(await prefs()).toEqual([]);
+    expect(capturedReviewBodies).toHaveLength(4);
+  });
 
-    // Verify warm prefix-cache alignment: system message in review matches live stream's system message verbatim!
-    const liveSys = capturedGatewayBodies[0]?.messages[0];
-    const reviewSys = capturedReviewBodies[0]?.messages[0];
-    expect(reviewSys).toEqual(liveSys);
-    const reviewTools = (capturedReviewBodies[0]?.tools ?? []).map((t) => t.function?.name).sort();
-    expect(reviewTools).toEqual([
-      "manageCueFile",
-      "viewCueFile",
-    ]);
-
-    // 2) Tainted turn (e.g. active turn has webSearchMedia tool history) MUST NOT fire background review!
+  it("does not learn from web content on a continuation", async () => {
     capturedReviewBodies = [];
     await repo.appendMuseMessage({
       id: "cue_u_tainted_2",
@@ -1686,7 +1671,6 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     );
     expect(taintedContRes.status).toBe(200);
     await taintedContRes.text();
-    await new Promise((r) => setTimeout(r, 40));
     expect(capturedReviewBodies).toHaveLength(0);
   });
 

@@ -19,7 +19,7 @@ function isObserved(tab: SettingsTabId): tab is ObservedSettingsTabId {
 }
 
 /**
- * 设置页 tab 壳：六个 slot 常挂载（Suspense 流式照旧），按当前 tab 显隐。
+ * 设置页 tab 壳：服务端区域保持流式挂载，私人偏好只在进入时读取。
  * - tab 状态 = ?tab=（原生 replaceState 软导航，保留 ?w）。
  * - 「多端同步」与「更新与安全」是否可见取决于服务端实际流出的内容，
  *   不读取会被 cacheComponents 烤进静态壳的构建时 env 值。
@@ -29,6 +29,7 @@ export function SettingsTabs(props: {
   playback: ReactNode;
   sync: ReactNode;
   services: ReactNode;
+  cue: ReactNode;
   patrol: ReactNode;
   update: ReactNode;
 }) {
@@ -121,6 +122,7 @@ export function SettingsTabs(props: {
     { id: "playback", content: props.playback },
     { id: "sync", content: props.sync },
     { id: "services", content: props.services },
+    { id: "cue", content: active === "cue" ? props.cue : null },
     { id: "patrol", content: props.patrol },
     { id: "update", content: props.update },
   ];

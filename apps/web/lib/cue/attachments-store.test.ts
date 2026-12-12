@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -27,6 +27,13 @@ const GIF_MAGIC = Buffer.from("GIF89a\x01\x00\x01\x00\x80\x00\x00", "binary");
 
 describe("attachments-store", () => {
   let rootDir: string;
+
+  it("distinguishes an empty bucket from an inaccessible attachment store when clearing chats", async () => {
+    expect(await deleteAllMuseAttachments({ accountId: "acct_privacy", rootDir })).toBe(0);
+    const file = path.join(rootDir, "blocked");
+    await writeFile(file, "");
+    await expect(deleteAllMuseAttachments({ accountId: "acct_privacy", rootDir: file })).rejects.toMatchObject({ code: "ENOTDIR" });
+  });
 
   beforeEach(async () => {
     rootDir = await mkdtemp(path.join(os.tmpdir(), "muse-att-store-"));

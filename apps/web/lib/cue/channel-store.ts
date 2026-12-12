@@ -352,6 +352,11 @@ function prunePendingConfirmations(
   return Object.fromEntries(alive.slice(0, PENDING_CONFIRM_MAX_ENTRIES));
 }
 
+export async function hasPendingChannelConfirmation(repo: WorkflowRepository, accountId: string) {
+  const raw = await repo.getAccountSetting(accountId, CHANNEL_PENDING_CONFIRMATIONS_KEY);
+  return Object.keys(prunePendingConfirmations(safeParseJson(raw, {}))).length > 0;
+}
+
 export async function stagePendingConfirmation(params: {
   repo: WorkflowRepository;
   accountId: string;

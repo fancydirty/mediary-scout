@@ -12,6 +12,7 @@ describe("resolveSettingsTab", () => {
     expect(resolveSettingsTab("playback", false)).toBe("playback");
     expect(resolveSettingsTab("patrol", false)).toBe("patrol");
     expect(resolveSettingsTab("services", false)).toBe("services");
+    expect(resolveSettingsTab("cue", false)).toBe("cue");
   });
 
   it("已退休 preferences/account/remote 书签安全回落到默认 drives", () => {
@@ -66,12 +67,13 @@ describe("sync tab", () => {
 });
 
 describe("SETTINGS_TABS", () => {
-  it("六个 tab、顺序与标签固定", () => {
+  it("影伴隐私与模型服务分开，顺序与标签固定", () => {
     expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual([
       "drives",
       "playback",
       "sync",
       "services",
+      "cue",
       "patrol",
       "update",
     ]);
@@ -80,6 +82,7 @@ describe("SETTINGS_TABS", () => {
       "播放与直连",
       "多端同步",
       "AI 与服务",
+      "记忆与隐私",
       "巡检与提醒",
       "更新与安全",
     ]);

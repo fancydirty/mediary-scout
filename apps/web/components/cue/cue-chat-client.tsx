@@ -96,7 +96,8 @@ const TOOL_LABELS: Record<string, { running: string; done: string }> = {
   saveUserMemory: { running: "正在记住你的观影偏好…", done: "记住观影偏好" },
   deleteUserMemory: { running: "正在更新你的观影偏好…", done: "更新观影偏好" },
   viewCueFile: { running: "正在查阅记忆档案…", done: "查阅记忆档案" },
-  manageCueFile: { running: "正在整理记忆档案…", done: "更新记忆档案" },
+  manageCueFile: { running: "正在调整聊天风格…", done: "调整聊天风格" },
+  rememberPreference: { running: "正在核对偏好…", done: "核对偏好" },
   updateCueProfile: { running: "正在更新影伴档案…", done: "更新影伴档案" },
   updateMuseProfile: { running: "正在更新影伴档案…", done: "更新影伴档案" },
   updateAcquisitionPreferences: { running: "正在更新找片选源偏好…", done: "更新找片选源偏好" },
@@ -1752,6 +1753,21 @@ export function CueMessageBubble({
             },
           });
           orderedBlocks.push({ kind: "collectionProposal", index: collectionProposals.length - 1 });
+        }
+        continue;
+      }
+
+      if (name === "rememberPreference" && p.state === "output-available") {
+        const result = p.output as { ok?: boolean; op?: string; message?: string; status?: string } | undefined;
+        if (result?.status === "unchanged") continue;
+        if (result?.ok) {
+          if (!profileEvents.some(event => event.id === "preference")) {
+            profileEvents.push({ id: "preference", label: result.op === "forget" ? "已忘记这条偏好"
+              : result.op === "correct" ? "已更正观影偏好" : "已记住观影偏好" });
+            orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
+          }
+        } else if (result?.message) {
+          appendToolStep({ id: callId, label: "没有修改长期偏好", detail: result.message, status: "error" });
         }
         continue;
       }

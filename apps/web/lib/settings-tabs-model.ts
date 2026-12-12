@@ -5,6 +5,7 @@ export const SETTINGS_TABS = [
   { id: "playback", label: "播放与直连" },
   { id: "sync", label: "多端同步" },
   { id: "services", label: "AI 与服务" },
+  { id: "cue", label: "记忆与隐私" },
   { id: "patrol", label: "巡检与提醒" },
   { id: "update", label: "更新与安全" },
 ] as const;

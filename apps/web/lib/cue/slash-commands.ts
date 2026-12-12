@@ -599,7 +599,7 @@ export interface CueSegmentRolloverResult {
  *  - ZERO SQL deletions on `muse_messages` (`searchMuseMessages` keeps full lifelong recall!)
  *  - Records `cue:segment_boundary` + appends bounded `cue:segment_markers` (max 50)
  *  - Resets `muse_threads` active rolling summary (`summary: ""`, `compactedCount: 0`)
- *  - Bumps `muse:thread_epoch`, aborts background review, and clears pending confirmations
+ *  - Bumps `muse:thread_epoch` and clears pending confirmations
  */
 export async function executeCueSegmentRollover(
   options: ExecuteCueSegmentRolloverOptions,

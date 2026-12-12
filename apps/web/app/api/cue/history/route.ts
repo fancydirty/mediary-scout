@@ -8,9 +8,8 @@ import {
   deleteAllCueAttachments,
   deleteCueAttachment,
 } from "../../../../lib/cue/attachments-store";
-import { cancelBackgroundReviewForLiveTurn } from "../../../../lib/cue/background-review";
 import { clearWorkspaceMemories, loadCueWorkspace } from "../../../../lib/cue/cue-workspace";
-import { clearWithdrawnChannelState } from "../../../../lib/cue/channel-store";
+import { CHANNEL_RECENT_CHOICES_KEY, clearWithdrawnChannelState, hasPendingChannelConfirmation } from "../../../../lib/cue/channel-store";
 import { forceCompactCueThread } from "../../../../lib/cue/compaction";
 import {
   loadCueHistoryData,
@@ -138,7 +137,6 @@ async function withdrawCueMessage(
       toDelete.unshift(...tied.filter((row) => row.role === "assistant"));
     }
 
-    cancelBackgroundReviewForLiveTurn(accountId);
     // Fence off late stream/compaction writebacks before removing their turn.
     await advanceThreadEpoch(repo, accountId);
     try {
@@ -248,7 +246,6 @@ export async function POST(request: NextRequest) {
     storageId: storageId?.trim() || null,
     modelLabel,
     workspaceFiles,
-    onCancelBackgroundWork: () => cancelBackgroundReviewForLiveTurn(accountId),
     forceCompact:
       action === "compact"
         ? async () => {
@@ -402,18 +399,35 @@ export async function DELETE(request: NextRequest) {
   if (!keepMemories && !repo.compareAndSetAccountSettingsBatch && (!repo.listUserMemories || !repo.deleteUserMemory)) {
     return NextResponse.json({ error: "当前存储不支持清空偏好记忆" }, { status: 501 });
   }
-  await repo.clearMuseMessages(accountId);
-  await Promise.all([
-    repo.setAccountSetting(accountId, CUE_SEGMENT_BOUNDARY_SETTING_KEY, "").catch(() => undefined),
-    repo.setAccountSetting(accountId, CUE_SEGMENT_MARKERS_SETTING_KEY, "").catch(() => undefined),
+  // An old approval is inert once the user has moved on. Protect the current
+  // card and active channel confirmations without stranding an archived thread.
+  const [latest, boundary, channelPending] = await Promise.all([
+    repo.listMuseMessages?.(accountId, { limit: 1 }),
+    readCueSegmentBoundaryStrict(repo, accountId),
+    hasPendingChannelConfirmation(repo, accountId),
   ]);
-  await deleteAllCueAttachments({ accountId }).catch((err) => {
-    console.warn(
-      `[cue] failed to delete attachments during full history clear for ${accountId}: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    );
-  });
+  if (channelPending) {
+    return NextResponse.json({ error: "还有消息渠道发来的待确认请求。请先在原渠道处理，或等它过期。" }, { status: 409 });
+  }
+  const last = latest?.at(-1);
+  if (last?.role === "assistant" && (!boundary || compareCueMessageCursors(last, boundary) > 0)) {
+    let parts: unknown;
+    try { parts = JSON.parse(last.partsJson); } catch { /* unreadable legacy replies have no interactive card */ }
+    if (Array.isArray(parts) && parts.some(part => part?.state === "approval-requested" && part.approval?.id)) {
+      return NextResponse.json({ error: "影伴里还有待确认的请求。请先确认或取消，再清空聊天。" }, { status: 409 });
+    }
+  }
+  await repo.clearMuseMessages(accountId);
+  try {
+    await Promise.all([
+      repo.setAccountSetting(accountId, CHANNEL_RECENT_CHOICES_KEY, "{}"),
+      repo.setAccountSetting(accountId, CUE_SEGMENT_BOUNDARY_SETTING_KEY, ""),
+      repo.setAccountSetting(accountId, CUE_SEGMENT_MARKERS_SETTING_KEY, ""),
+      deleteAllCueAttachments({ accountId }),
+    ]);
+  } catch {
+    return NextResponse.json({ error: "聊天正文已清空，但附件或相关记录未能全部清除，请重试。" }, { status: 503 });
+  }
   if (!keepMemories) {
     if (repo.compareAndSetAccountSettingsBatch) {
       await clearWorkspaceMemories(repo, accountId);

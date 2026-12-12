@@ -677,10 +677,18 @@ export const loadCueWorkspace = (repo: WorkspaceRepo, id: string) => readWorkspa
 export const loadCueWorkspaceMemories = (repo: WorkspaceRepo, id: string) =>
   readWorkspace(repo, id, (f) => f.path === "MEMORY.md" || f.kind === "memory");
 
-export async function clearWorkspaceMemories(repo: WorkspaceRepo, id: string) {
+export function cuePreferenceRevision(files: readonly Meta[]) {
+  return readTokenFor(JSON.stringify(files.filter(file => file.path !== "SOUL.md")
+    .map(({ path, readToken, locked }) => [path, readToken, locked]).sort()));
+}
+
+export async function clearWorkspaceMemories(repo: WorkspaceRepo, id: string, expectedRevision?: string) {
   return serial(id, async () => {
     if (isDemoMode() || unauthenticated(id)) throw new Error("工作区只读");
     const s = await state(repo, id);
+    if (expectedRevision !== undefined && expectedRevision !== cuePreferenceRevision(s.meta)) {
+      throw new Error("工作区版本已变化，请重试");
+    }
     const defaultRoot = defaultWorkspace().find((f) => f.path === "MEMORY.md")!;
     const existingMeta = s.meta.find((f) => f.path === "MEMORY.md");
     const existingRoot = existingMeta ? await s.materialize(existingMeta) : defaultRoot;
@@ -735,6 +743,7 @@ export const ManageCueFileSchema = z.object({
 });
 type Input = z.infer<typeof ManageCueFileSchema>;
 interface Context {
+  expectedPreferenceRevision?: string | undefined;
   expectedThreadEpoch?: string | null | undefined;
   user?: boolean;
   allowSoul?: boolean;
@@ -760,6 +769,7 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
     if (!validPath(path)) return failure("invalid_path");
     if (path === "SOUL.md" && !(ctx.user || ctx.allowSoul)) return failure("forbidden_doc");
     const s = await state(repo, id);
+    if (ctx.expectedPreferenceRevision && ctx.expectedPreferenceRevision !== cuePreferenceRevision(s.meta)) return failure("stale_token");
     const existing = s.meta.find((f) => f.path === path);
     const old = existing && (await s.materialize(existing));
     if (op === "create" && old) return failure("already_exists");

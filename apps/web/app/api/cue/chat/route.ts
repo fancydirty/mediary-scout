@@ -30,11 +30,6 @@ import {
   prepareCueAttachmentContext,
   resolveIncomingAttachmentParts,
 } from "../../../../lib/cue/attachments-context";
-import {
-  cancelBackgroundReviewForLiveTurn,
-  shouldRunBackgroundReview,
-  startBackgroundReview,
-} from "../../../../lib/cue/background-review";
 import { cancelBackgroundEditionForLiveTurn } from "../../../../lib/feed/edition";
 import { loadCueWorkspace, loadCueWorkspacePrefix } from "../../../../lib/cue/cue-workspace";
 import {
@@ -608,25 +603,6 @@ function hasAskUserChoiceContinuation(parts: readonly unknown[], idx: number): b
   return false;
 }
 
-function hasPendingInteractivePause(parts: readonly unknown[] | undefined): boolean {
-  if (!Array.isArray(parts)) return false;
-  for (let idx = 0; idx < parts.length; idx += 1) {
-    const p = parts[idx] as { type?: string; toolName?: string; state?: string } | undefined;
-    if (!p) continue;
-    if (p.state === "approval-requested") return true;
-    const name =
-      p.type === "dynamic-tool"
-        ? (p.toolName ?? "")
-        : typeof p.type === "string" && p.type.startsWith("tool-")
-          ? p.type.slice("tool-".length)
-          : "";
-    if (name === "askUserChoice" && p.state === "input-available" && !hasAskUserChoiceContinuation(parts, idx)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function extractUserPlainText(msg: CueUIMessage | undefined): string {
   if (!msg || msg.role !== "user" || !Array.isArray(msg.parts)) return "";
   const chunks: string[] = [];
@@ -934,12 +910,8 @@ export async function POST(request: NextRequest) {
     return buildDemoReplyStream(clientMessages, lib.posterEntries, isDemoApproval, isDemoToolOutput);
   }
 
-  // Preempt any in-flight background review or background feed edition curation immediately
-  // so 1-concurrency models (e.g. glm-5.3-flash) always prioritize live user chat turns!
+  // Keep single-concurrency models available to the active conversation.
   cancelBackgroundEditionForLiveTurn(accountId);
-  if (!isSideThread) {
-    cancelBackgroundReviewForLiveTurn(accountId);
-  }
 
   const settings = getAccountScopedSettings(accountId);
   const llmCfg = await resolveAgentModelConfig(settings);
@@ -961,7 +933,7 @@ export async function POST(request: NextRequest) {
       await executeCueSegmentRollover({
         repo,
         accountId,
-        onCancelBackgroundWork: () => cancelBackgroundReviewForLiveTurn(accountId),
+
       });
       const rewrittenUser: UIMessage = {
         ...(incomingSlashTarget ?? { id: generateUserMessageId(), role: "user", parts: [] }),
@@ -1009,7 +981,7 @@ export async function POST(request: NextRequest) {
         storageId: storageId ?? null,
         modelLabel: cmdModelLabel,
         workspaceFiles,
-        onCancelBackgroundWork: () => cancelBackgroundReviewForLiveTurn(accountId),
+
         forceCompact:
           parsedSlash.kind === "known" && parsedSlash.command === "compact"
             ? async () => {
@@ -1470,15 +1442,23 @@ export async function POST(request: NextRequest) {
       ...workingSlice.flatMap((m) => isSideThread ? sideMediaByMessage.get(m.id) ?? [] : cueMediaFromStoredParts(m.role, m.parts)),
       ...(focusedMedia ? [focusedMedia] : []),
     ]);
+    const submitted = newUserTurn ? {
+      current: extractUserPlainText(lastUser),
+      previous: workingSlice.slice(0, -1).filter(m => m.role === "user" && (!isSideThread || verifiedSideUsers.has(m)))
+        .slice(-3).map(extractUserPlainText),
+      model: () => model, signal: request.signal,
+    } : undefined;
     const tools = createCueTools({
-      activeUserText: extractUserPlainText(lastUser),
-      ...(newUserTurn ? { direct: {
-        id: lastUser.id, current: extractUserPlainText(lastUser),
-        previous: workingSlice.slice(0, -1).filter(m => m.role === "user" && (!isSideThread || verifiedSideUsers.has(m)))
-          .slice(-3).map(extractUserPlainText),
-        previousEvidence, focus: focusedMedia, model: () => model, signal: request.signal,
-        allowProxyStreams: !isRemoteRequest(request.headers),
-      } } : {}),
+      ...(submitted ? {
+        direct: {
+          ...submitted, id: lastUser!.id, previousEvidence, focus: focusedMedia,
+          allowProxyStreams: !isRemoteRequest(request.headers),
+        },
+        preferenceTurn: {
+          ...submitted, indexRevision: workspaceFiles.find(f => f.path === "MEMORY.md")?.readToken,
+          expectedThreadEpoch: isSideThread ? undefined : threadEpochAtStart,
+        },
+      } : {}),
       turnGuard,
       repo,
       accountId,
@@ -1733,46 +1713,6 @@ export async function POST(request: NextRequest) {
             model,
             latestPromptTokens: observedInputTokens,
           }).catch(() => undefined);
-
-          // Non-blocking warm prefix-cache post-turn background review fork (§2.4):
-          // Reuses exact `systemPrompt` + `prunedModelMessages` prefix from the completed turn.
-          if (meaningful && !hasPendingInteractivePause(responseMessage.parts)) {
-            const lastUserMsg = [...canonicalMessages].reverse().find((m) => m.role === "user");
-            const latestUserText = extractUserPlainText(lastUserMsg);
-            const compactedUserTurns = Math.floor((threadState?.compactedCount ?? 0) / 2);
-            const windowUserTurns = canonicalMessages.filter((m) => m.role === "user").length;
-            const turnIndex = compactedUserTurns + windowUserTurns;
-            const finalWebTainted =
-              turnGuard.tainted || activeTurnWebTainted || hasExternalWebContentInParts(responseMessage.parts);
-
-            if (
-              shouldRunBackgroundReview({
-                latestUserText,
-                turnIndex,
-                activeTurnWebTainted: finalWebTainted,
-                activeTurnHasUntrustedMedia,
-                sideThread: false,
-              })
-            ) {
-              const sanitizedAssistant = sanitizePendingToolsForModel(
-                [responseMessage as CueUIMessage],
-                { preserveLastAssistant: false },
-              );
-              const assistantTail = await convertToModelMessages(sanitizedAssistant, {
-                tools,
-                ignoreIncompleteToolCalls: true,
-              }).catch(() => []);
-              if (request.signal.aborted || await repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY) !== threadEpochAtStart) return;
-              void startBackgroundReview({
-                repo,
-                accountId,
-                model,
-                systemPrompt,
-                modelMessages: [...prunedModelMessages, ...assistantTail],
-                turnIndex,
-              }).done.catch(() => undefined);
-            }
-          }
         } finally {
           for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
         }

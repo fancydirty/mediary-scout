@@ -240,7 +240,7 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
     expect(constraintSection).not.toContain("测试影片B0");
   });
 
-  it("runs LLM compaction + Pre-Compaction Memory Flush with a class-based this-bound repo and degrades cleanly on malformed JSON", async () => {
+  it("keeps LLM compaction local even when old models return memories with a class-based this-bound repo and degrades cleanly on malformed JSON", async () => {
     // Class-based repo wrapper exercising `this`-binding on every method call
     class ThisBoundMuseRepo extends InMemoryWorkflowRepository {
       writes = 0;
@@ -308,10 +308,10 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
         nowIso: "2026-11-30T03:00:00.000Z",
       });
       expect(compacted?.summary).toContain("绝不看恐怖片");
-      expect(repo.writes).toBe(1);
+      expect(repo.writes).toBe(0);
       const memory = (await loadCueWorkspace(repo, "acct_llm_flush")).find(f => f.path === "MEMORY.md")!;
-      expect(memory.content).toContain("绝不看恐怖和血腥片");
-      expect(memory.content).toContain("动画偏好日语原声中字");
+      expect(memory.content).not.toContain("绝不看恐怖和血腥片");
+      expect(memory.content).not.toContain("动画偏好日语原声中字");
       expect(await repo.listUserMemories("acct_llm_flush")).toEqual([]);
 
       // Malformed JSON starting with `{` must gracefully fall back to deterministic rolling summary
@@ -340,7 +340,7 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
     }
   });
 
-  it("adopts valid model-provided memory prefixes directly in compaction without overriding via inferMemoryPrefix (B2-5)", async () => {
+  it("never recreates deleted preferences or alters selection defaults from an old conversation", async () => {
     const replyContent = JSON.stringify({
       memoriesToSave: [
         // Content contains "不要" which would infer "avoid", but model explicitly gave valid `taste:` prefix!
@@ -395,6 +395,14 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
         });
       }
 
+      const { changeCuePreference, readCuePreferences } = await import("./preferences");
+      const id = "acct_prefix_keep";
+      const text = "喜欢快节奏恐怖片，不要拖沓铺垫";
+      expect((await changeCuePreference(repo, id, { op: "save", kind: "taste", text })).ok).toBe(true);
+      const [item] = (await readCuePreferences(repo, id)).preferences;
+      expect((await changeCuePreference(repo, id, { op: "forget", id: item!.id, revision: item!.revision })).ok).toBe(true);
+      const before = await loadCueWorkspace(repo, id);
+      expect((await readCuePreferences(repo, id)).preferences).toEqual([]);
       await maybeCompactMuseThread({
         repo,
         accountId: "acct_prefix_keep",
@@ -402,16 +410,8 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
         nowIso: "2026-12-02T00:00:00.000Z",
       });
 
-      const wsFiles = await loadCueWorkspace(repo, "acct_prefix_keep");
-      const memory = wsFiles.find((f) => f.path === "MEMORY.md")!;
-      const tasteProfile = wsFiles.find((f) => f.path === "memories/taste-profile.md")!;
-      expect(memory.content).toContain("[观影口味与常驻偏好](memories/taste-profile.md)");
-      expect(tasteProfile.content).toContain("喜欢快节奏恐怖片，不要拖沓铺垫");
-      expect(tasteProfile.content).toContain("最爱经典血腥 cult 片");
-      expect(memory.content.split("## 明确避雷")[1]?.split("## 选源")[0] ?? "").not.toContain("喜欢快节奏恐怖片");
-      expect(memory.content.split("## 选源、字幕与免打扰规则")[1]).toContain("不要国配，只看原声中字");
-      expect(memory.content).not.toContain("客厅的播放器");
-      expect(tasteProfile.content).not.toContain("客厅的播放器");
+      expect(await loadCueWorkspace(repo, id)).toEqual(before);
+      expect((await readCuePreferences(repo, id)).preferences).toEqual([]);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

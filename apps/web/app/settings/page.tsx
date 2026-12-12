@@ -63,6 +63,7 @@ import {
 import { DailySweepForm } from "../../components/daily-sweep-form";
 import { PatrolConcurrencyForm } from "../../components/patrol-concurrency-form";
 import { PatrolNowButton } from "../../components/patrol-now-button";
+import { CuePrivacySettings } from "../../components/settings/cue-privacy";
 import { SettingsTabs } from "../../components/settings-tabs";
 import { AccessPasswordSection } from "../../components/settings/access-password-section";
 import { MediaServerRefreshSection } from "../../components/settings/media-server-refresh-section";
@@ -139,9 +140,6 @@ export default function SettingsPage({
           <h1 className="m2-display text-[clamp(26px,3vw,34px)] font-semibold tracking-[-0.02em] text-[var(--m2-ink)]">
             设置
           </h1>
-          <p className="mt-1.5 text-sm text-[var(--m2-ink-2)]">
-            网盘连接、播放直连、AI 模型与系统运行配置
-          </p>
         </header>
 
         <SettingsModeContent>
@@ -188,6 +186,7 @@ export default function SettingsPage({
                     </Suspense>
                   </>
                 }
+                cue={<CuePrivacySettings />}
                 patrol={
                   <>
                     <Suspense fallback={<SectionSkeleton />}>

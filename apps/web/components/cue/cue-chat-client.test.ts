@@ -135,6 +135,17 @@ describe("CueMessageBubble & CueChatClient", () => {
     }
   });
 
+  it("does not label a temporary mood as a failed task or saved preference", () => {
+    const msg = { role: "assistant", id: "mood", parts: [
+      { type: "tool-rememberPreference", toolCallId: "mood", input: {}, state: "output-available",
+        output: { ok: false, status: "unchanged", message: "未写入" } },
+      { type: "text", text: "那就找点轻松的。" },
+    ] } as CueUIMessage;
+    const html = renderToStaticMarkup(CueMessageBubble(bubbleProps(msg)));
+    expect(html).toContain("那就找点轻松的");
+    expect(html).not.toMatch(/未完成|未写入|已记住|没有修改|已核对/);
+  });
+
   it("merges Hermes reads and blocked writes into tool steps, and links changes to human-readable privacy settings", () => {
     const tool = (name: string, id: string, output: object) => ({
       type: `tool-${name}`, toolCallId: id, state: "output-available", input: {}, output,
@@ -148,6 +159,8 @@ describe("CueMessageBubble & CueChatClient", () => {
       tool("manageCueFile", "created", { ok: true, path: workspaceTopic.path, kind: "memory", op: "create", title: workspaceTopic.title, changeSummary: `已新建 ${workspaceTopic.path}` }),
       tool("manageCueFile", "deleted", { ok: true, path: "memories/obsolete.md", kind: "memory", op: "delete", changeSummary: "已删除 memories/obsolete.md" }),
       tool("updateAcquisitionPreferences", "prefs", { ok: true }),
+      tool("rememberPreference", "pref-1", { ok: true, op: "correct" }),
+      tool("rememberPreference", "pref-2", { ok: true, op: "correct" }),
     ] } as CueUIMessage;
     const props = bubbleProps(message);
     const rendered = CueMessageBubble(props);
@@ -161,6 +174,7 @@ describe("CueMessageBubble & CueChatClient", () => {
     expect(html).toContain("已更新观影偏好");
     expect(html).toContain("已忘记这条偏好");
     expect(html).toContain("已更新选源偏好");
+    expect(html.match(/已更正观影偏好/g)).toHaveLength(1);
     expect(html).toContain('href="/settings?tab=cue"');
     for (const label of ["记忆索引", "MEMORY.md", "memories/", ".md", "SOUL"]) expect(html).not.toContain(label);
   });

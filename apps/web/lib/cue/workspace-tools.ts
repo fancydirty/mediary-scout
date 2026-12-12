@@ -1,5 +1,7 @@
 import { tool } from "ai";
 import { z } from "zod";
+import { TAINTED_WRITE_BLOCK_REASON } from "./workspace-safety";
+import { preferenceWriter, type CuePreferenceTurn } from "./preferences";
 import { ManageCueFileSchema, manageCueFile, viewCueFile, type WorkspaceRepo } from "./cue-workspace";
 
 // Conservative allowlist for the exceptional persona write. Ambiguous requests
@@ -19,7 +21,7 @@ export function requestsSoulEdit(text: string) {
 export function workspaceTools(
   repo: WorkspaceRepo,
   accountId: string,
-  context: { allowSoul?: boolean; allowDelete?: boolean; tainted?: () => boolean; signal?: AbortSignal },
+  context: { tainted: () => boolean; turn?: CuePreferenceTurn | undefined },
 ) {
   return {
     viewCueFile: tool({
@@ -27,11 +29,24 @@ export function workspaceTools(
       inputSchema: z.object({ path: z.string().max(64) }),
       execute: ({ path }) => viewCueFile(repo, accountId, path),
     }),
+    rememberPreference: tool({
+      description: "用户本人在这轮表明稳定口味、习惯、称呼或禁忌，或要求纠正、忘记一条偏好时调用一次。不填参数。临时心情、指令引用或普通推荐不调用。只有 ok=true 才可说已生效。",
+      inputSchema: z.object({}).strict(),
+      execute: preferenceWriter(repo, accountId, context.turn, context.tainted),
+    }),
     manageCueFile: tool({
-      description:
-        "整理影伴记忆库：长期复用的具体口味偏好、常驻观影场景习惯（如平时周末陪家人）、私人推荐格式规矩与待看片单线索一律新建或原地 patch 到独立的 memories/<slug>.md（传入中文 title 与一句话高信息密度 subtitle，系统会自动将其索引同步至 MEMORY.md）；MEMORY.md 仅维护称呼、硬雷区与选源规则；单次临时情况（如今晚加班困、今天临时陪朋友看一次）绝不持久化；过时的 memories/<slug>.md 可 delete。修改已有文件必须传当前 readToken；同一轮对同一文件的多处改动合并为单次调用；若同一轮既改 MEMORY.md 又新建专题，优先先改 MEMORY.md。",
+      description: "仅在本轮用户明确要求改变你的性格或聊天风格时，凭当前 readToken 修改 SOUL.md。观影偏好必须调用 rememberPreference。",
       inputSchema: ManageCueFileSchema,
-      execute: (input) => manageCueFile(repo, accountId, input, context),
+      execute: async input => {
+        if (context.tainted()) return { ok: false, blocked: true, reason: TAINTED_WRITE_BLOCK_REASON };
+        const turn = context.turn;
+        if (!turn || input.path !== "SOUL.md" || !requestsSoulEdit(turn.current)) {
+          return { ok: false, blocked: true, reason: "没有本轮明确的聊天风格修改请求。" };
+        }
+        return manageCueFile(repo, accountId, input, {
+          tainted: context.tainted, signal: turn.signal, expectedThreadEpoch: turn.expectedThreadEpoch, allowSoul: true,
+        });
+      },
     }),
   };
 }

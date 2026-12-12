@@ -20,7 +20,6 @@ import {
   updateWorkspacePreferences,
   viewCueFile,
 } from "./cue-workspace";
-import { createBackgroundReviewTools } from "./background-review";
 import { buildCueSystemPrompt } from "./cue-tools";
 import { requestsSoulEdit } from "./workspace-tools";
 import { DEFAULT_MEMORY } from "./workspace-memory";
@@ -609,14 +608,9 @@ describe("Markdown workspace (True Index MEMORY.md -> memories/*.md)", () => {
     });
     if (!createdTopic.ok) throw new Error(createdTopic.reason);
 
-    const bgTools = createBackgroundReviewTools({
-      repo,
-      accountId: id,
-      signal: new AbortController().signal,
-    });
-    const bgDel = await bgTools.manageCueFile.execute!(
+    const bgDel = await manageCueFile(repo, id,
       { path: "memories/noir-directors.md", op: "delete", readToken: createdTopic.readToken },
-      { toolCallId: "tc1", messages: [] },
+      { allowDelete: false },
     );
     expect(bgDel).toMatchObject({ ok: false, reason: "forbidden_op" });
 

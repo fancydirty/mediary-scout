@@ -433,15 +433,16 @@ export async function deleteAllMuseAttachments(input: {
   let entries: string[];
   try {
     entries = await readdir(/*turbopackIgnore: true*/ bucketDir);
-  } catch {
-    return 0;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw err;
   }
   const jsonIds = entries
     .filter((name) => name.endsWith(".json"))
     .map((name) => name.slice(0, -".json".length))
     .filter((id) => MUSE_ATTACHMENT_ID_RE.test(id));
 
-  await rm(/*turbopackIgnore: true*/ bucketDir, { recursive: true, force: true }).catch(() => undefined);
+  await rm(/*turbopackIgnore: true*/ bucketDir, { recursive: true, force: true });
   return jsonIds.length;
 }
 
