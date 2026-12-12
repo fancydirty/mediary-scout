@@ -462,6 +462,7 @@ interface CatalogSeason {
   overview: string | null;
   airDate: string | null;
   posterPath: string | null;
+  seriesPosterPath: string | null;
   backdropPath: string | null;
   episodes: CatalogEpisode[];
   recordedAt: string;
@@ -1166,6 +1167,7 @@ async function loadAccountCatalog(
         overview: seasonEnrichment?.overview || null,
         airDate: seasonEnrichment?.airDate ?? null,
         posterPath: seasonEnrichment?.posterPath ?? title.posterPath ?? null,
+        seriesPosterPath: title.posterPath ?? null,
         backdropPath: title.backdropPath ?? null,
         episodes,
         recordedAt: seasonRecordedAt,
@@ -1926,8 +1928,33 @@ function buildSeriesDto(
   };
 }
 
+function buildParentSeriesImageTags(
+  seriesId: string,
+  seriesPosterPath: string | null | undefined,
+  backdropPath: string | null | undefined,
+): Record<string, unknown> {
+  const seriesPrimaryTag = seriesPosterPath ? imageTagHash(seriesPosterPath) : undefined;
+  const parentThumbSource = backdropPath ?? seriesPosterPath;
+  const parentThumbTag = parentThumbSource ? imageTagHash(parentThumbSource) : undefined;
+  const parentBackdropTag = backdropPath ? imageTagHash(backdropPath) : undefined;
+  return {
+    ...(seriesPrimaryTag ? { SeriesPrimaryImageTag: seriesPrimaryTag } : {}),
+    ...(parentThumbTag
+      ? { ParentThumbItemId: seriesId, ParentThumbImageTag: parentThumbTag }
+      : {}),
+    ...(parentBackdropTag
+      ? { ParentBackdropItemId: seriesId, ParentBackdropImageTags: [parentBackdropTag] }
+      : {}),
+  };
+}
+
 function buildSeasonDto(season: CatalogSeason, serverId: string): Record<string, unknown> {
   const images = imageTagsFor(season.posterPath, season.backdropPath);
+  const parentSeriesImages = buildParentSeriesImageTags(
+    season.seriesId,
+    season.seriesPosterPath,
+    season.backdropPath,
+  );
   const unplayedCount = season.episodes.filter((e) => !e.progress?.played).length;
   return {
     Name: season.name,
@@ -1944,6 +1971,7 @@ function buildSeasonDto(season: CatalogSeason, serverId: string): Record<string,
     ...(season.airDate ? { PremiereDate: `${season.airDate.slice(0, 10)}T00:00:00.000Z` } : {}),
     DateCreated: season.recordedAt || undefined,
     ...images,
+    ...parentSeriesImages,
     UserData: {
       PlaybackPositionTicks: 0,
       PlayCount: 0,
@@ -1970,6 +1998,11 @@ function buildEpisodeDto(
         BackdropImageTags: episode.backdropPath ? [imageTagHash(episode.backdropPath)] : [],
       }
     : imageTagsFor(episode.posterPath, episode.backdropPath);
+  const parentSeriesImages = buildParentSeriesImageTags(
+    episode.seriesId,
+    episode.posterPath,
+    episode.backdropPath,
+  );
   const mediaSources = episode.copies.map((c) =>
     buildMediaSourceDto(
       episode.id,
@@ -2013,6 +2046,7 @@ function buildEpisodeDto(
       : undefined,
     CanDownload: true,
     ...images,
+    ...parentSeriesImages,
     MediaSources: mediaSources,
     UserData: buildUserDataDto(episode.progress),
   };

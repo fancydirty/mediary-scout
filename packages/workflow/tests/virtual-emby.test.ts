@@ -1465,4 +1465,55 @@ describe("Virtual Emby Server", () => {
       expect(poster.tmdbImage).toEqual({ size: "w500", fileName: "fc-poster.jpg" });
     }
   });
+
+  it("includes standard parent series artwork tags on Season and Episode DTOs for Infuse Direct Mode", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    const ctx: VirtualEmbyContext = {
+      repository: repo,
+      resolveDownloadLink: vi.fn(),
+    };
+
+    const seriesRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items/tv_1399", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(seriesRes)).toBe(200);
+    const seriesBody = seriesRes.kind === "json" ? (seriesRes.body as Record<string, unknown>) : {};
+    const seriesImageTags = seriesBody["ImageTags"] as Record<string, string>;
+    const seriesBackdrops = seriesBody["BackdropImageTags"] as string[];
+    expect(seriesImageTags["Primary"]).toBeTruthy();
+
+    const seasonsRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Shows/tv_1399/Seasons", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(seasonsRes)).toBe(200);
+    const firstSeason = (seasonsRes.kind === "json"
+      ? (seasonsRes.body as { Items: Array<Record<string, unknown>> }).Items[0]
+      : undefined) as Record<string, unknown>;
+    expect(firstSeason["SeriesPrimaryImageTag"]).toBe(seriesImageTags["Primary"]);
+    expect(firstSeason["ParentThumbItemId"]).toBe("tv_1399");
+    expect(firstSeason["ParentThumbImageTag"]).toBe(seriesImageTags["Thumb"]);
+    if (seriesBackdrops.length > 0) {
+      expect(firstSeason["ParentBackdropItemId"]).toBe("tv_1399");
+      expect(firstSeason["ParentBackdropImageTags"]).toEqual(seriesBackdrops);
+    }
+
+    const episodesRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Shows/tv_1399/Episodes", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(episodesRes)).toBe(200);
+    const firstEp = (episodesRes.kind === "json"
+      ? (episodesRes.body as { Items: Array<Record<string, unknown>> }).Items[0]
+      : undefined) as Record<string, unknown>;
+    expect(firstEp["SeriesPrimaryImageTag"]).toBe(seriesImageTags["Primary"]);
+    expect(firstEp["ParentThumbItemId"]).toBe("tv_1399");
+    expect(firstEp["ParentThumbImageTag"]).toBe(seriesImageTags["Thumb"]);
+    if (seriesBackdrops.length > 0) {
+      expect(firstEp["ParentBackdropItemId"]).toBe("tv_1399");
+      expect(firstEp["ParentBackdropImageTags"]).toEqual(seriesBackdrops);
+    }
+  });
 });
