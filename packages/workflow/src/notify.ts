@@ -163,6 +163,35 @@ function assertDelivered(channelId: string, result: { ok: boolean; status: numbe
   }
 }
 
+/** Format push text for Bark's plain-text `body`:
+ *  - strip redundant leading `📺 <title>` header already shown in Bark's `title`
+ *  - convert markdown list bullets (`- `) to `• ` and strip inline markdown syntax
+ *    (`**bold**`, `` `code` ``, `[label](url)`, heading `# `). */
+function toBarkPlainText(text: string, title?: string): string {
+  const lines = text.split("\n");
+  if (title && lines.length > 0 && lines[0]!.startsWith("📺 ")) {
+    const header = lines[0]!.slice("📺 ".length).trim();
+    const normTitle = title.trim();
+    const titleWithoutYear = normTitle.replace(/\s*\(\d{4}\)$/, "");
+    if (header === normTitle || header === titleWithoutYear) {
+      lines.shift();
+      while (lines.length > 0 && lines[0]!.trim() === "") {
+        lines.shift();
+      }
+    }
+  }
+  return lines
+    .map((line) =>
+      line
+        .replace(/^#{1,6}\s+/, "")
+        .replace(/^- /, "• ")
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1")
+        .replace(/\*\*(.+?)\*\*/g, "$1")
+        .replace(/`([^`]+)`/g, "$1"),
+    )
+    .join("\n");
+}
+
 /** Bark (iOS, APNs). 3-step user setup: install app, copy key, paste. */
 export function createBarkChannel(options: {
   key: string;
@@ -179,7 +208,7 @@ export function createBarkChannel(options: {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           title: message.title,
-          body: message.text,
+          body: toBarkPlainText(message.text, message.title),
           group: "media-track",
           ...(message.url === undefined ? {} : { url: message.url }),
           ...(message.imageUrl === undefined ? {} : { icon: message.imageUrl }),

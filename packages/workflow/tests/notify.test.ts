@@ -175,6 +175,28 @@ describe("notify channels", () => {
     expect(JSON.parse(requests[0]!.body)).toMatchObject({ icon: "https://img/p.jpg", url: "https://app/show/1" });
   });
 
+  it("bark strips markdown bullets, inline syntax, and duplicate leading title header", async () => {
+    const requests: RecordedRequest[] = [];
+    const channel = createBarkChannel({ key: "k", fetchImpl: recordingFetch(requests) });
+    await channel.send({
+      title: "每日巡检",
+      text: "- **哈哈哈哈哈·特别篇 第 1 季** — 新增 `E03` · [详情](https://example.com) · 来自夸克网盘\n\n其余已是最新：信号",
+    });
+    expect(JSON.parse(requests[0]!.body)).toMatchObject({
+      title: "每日巡检",
+      body: "• 哈哈哈哈哈·特别篇 第 1 季 — 新增 E03 · 详情 · 来自夸克网盘\n\n其余已是最新：信号",
+    });
+
+    await channel.send({
+      title: "唐朝诡事录 (2022)",
+      text: "📺 唐朝诡事录\n\n🎉 第 4 季已完整获取\n🎞 每集：约 1.5 GB\n📦 来源网盘：115 网盘",
+    });
+    expect(JSON.parse(requests[1]!.body)).toMatchObject({
+      title: "唐朝诡事录 (2022)",
+      body: "🎉 第 4 季已完整获取\n🎞 每集：约 1.5 GB\n📦 来源网盘：115 网盘",
+    });
+  });
+
   it("wecom uses a news card (poster + link) when an image and url are present", async () => {
     const requests: RecordedRequest[] = [];
     const channel = createWeComChannel({ webhookUrl: "https://q/send?key=K", fetchImpl: recordingFetch(requests) });
