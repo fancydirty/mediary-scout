@@ -150,6 +150,7 @@ export async function resolveCueModelLabel(accountId: string, demo = isDemoMode(
 
 export async function loadCueHistoryData(options?: {
   storageId?: string | undefined;
+  daily?: boolean;
   before?: { createdAt: string; id: string } | undefined;
   limit?: number | undefined;
 }): Promise<CueHistoryPayload> {
@@ -276,9 +277,30 @@ export async function loadCueHistoryData(options?: {
 
   const messages = pageRecords.map(recordToCueUIMessage);
 
+  const storages = authed ? await repo.listConnectedStorages(accountId) : [];
+  const drives: CueDriveOption[] = storages
+    .filter((s) => isRegisteredStorageProvider(s.provider))
+    .map((s) => ({
+      id: s.id,
+      label: s.label?.trim() || getStorageBrand(s.provider).label,
+      status: s.status === "frozen" ? "frozen" : "active",
+      frozenReason: typeof s.frozenReason === "string" ? s.frozenReason : null,
+    }));
+
+  // The active conversation needs drive choices for old requests, never the private workspace.
+  if (options?.daily) {
+    return {
+      accountId, messages, hasMore, nextBeforeCursor, drives, isDemo: demo,
+      ...(threadEpoch !== undefined ? { threadEpoch } : {}),
+      segmentBoundary, segmentMarkers, hasArchivedSegments,
+      workspaceFiles: [], memories: [], brainDocs: [], recaps: [], attentionItems: [],
+      activeQueueCount: 0, modelLabel: "", compactedCount: 0, rollingSummary: null,
+    };
+  }
+
   const scope = authed ? await getActiveWorkspaceScope(options?.storageId) : { accountId, connectedStorageId: null };
 
-  const [notifications, workspaceFiles, storages, activeRuns, thread] = await Promise.all([
+  const [notifications, workspaceFiles, activeRuns, thread] = await Promise.all([
     authed
       ? repo.listNotifications({
           limit: 16,
@@ -293,7 +315,6 @@ export async function loadCueHistoryData(options?: {
       }
       throw err;
     }),
-    authed ? repo.listConnectedStorages(accountId) : Promise.resolve([]),
     authed ? repo.listActiveWorkflowRuns(scope) : Promise.resolve([]),
     authed && repo.getMuseThread ? repo.getMuseThread(accountId) : Promise.resolve(null),
   ]);
@@ -314,15 +335,6 @@ export async function loadCueHistoryData(options?: {
         createdAt: n.createdAt,
       };
     });
-
-  const drives: CueDriveOption[] = storages
-    .filter((s) => isRegisteredStorageProvider(s.provider))
-    .map((s) => ({
-      id: s.id,
-      label: s.label?.trim() || getStorageBrand(s.provider).label,
-      status: s.status === "frozen" ? "frozen" : "active",
-      frozenReason: typeof s.frozenReason === "string" ? s.frozenReason : null,
-    }));
 
   const attentionItems: CueAttentionItem[] = [];
   for (const d of drives) {

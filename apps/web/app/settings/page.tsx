@@ -775,7 +775,8 @@ async function Pan115Section() {
             return (
               <article
                 key={drive.id}
-                className={`flex min-w-0 flex-col gap-3 rounded-2xl border p-4 transition-colors ${
+                id={`drive-${drive.id}`}
+                className={`flex min-w-0 scroll-mt-32 flex-col gap-3 rounded-2xl border p-4 transition-colors ${
                   frozen
                     ? "border-[color-mix(in_oklch,var(--m2-warn)_45%,transparent)] bg-[var(--m2-paper-2)]"
                     : "border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)]"

@@ -12,7 +12,8 @@ import {
   isCinemaEntryPlayable,
   type CinemaPosterEntry,
 } from "../cinema-library";
-import { loadCueBrainDocs, type CueBrainDocRecord } from "../cue/brain-files";
+import { loadCueBrainDocs } from "../cue/brain-files";
+import { curationNotes } from "../cue/workspace-memory";
 import { isDemoMode } from "../demo-mode";
 import { collapseToRanges, formatDisplayEpisodeCode, parseDisplaySeasonNumber, parseEpisodeCodeParts, reportedMissingEpisodes } from "../episode-ranges";
 import {
@@ -131,6 +132,7 @@ export interface FeedTimelineDay {
 }
 
 export interface FeedPageData {
+  frozenDrives?: { id: string; label: string }[];
   storageId?: string | undefined;
   libraryCount: number;
   hasSpaceAttention: boolean;
@@ -138,8 +140,7 @@ export interface FeedPageData {
   collections: CollectionView[];
   edition: CueEditionView | null;
   editionNeedsLazyLoad: boolean;
-  proactiveDoc: CueBrainDocRecord;
-  userDoc: CueBrainDocRecord;
+  proactiveDoc: ReturnType<typeof curationNotes>;
   isDemo: boolean;
 }
 
@@ -1422,20 +1423,18 @@ export async function getFeedPageData(): Promise<FeedPageData> {
     editionNeedsLazyLoad = true;
   }
 
-  const proactiveDoc =
-    brainDocs.find((d) => d.id === "proactive") ?? brainDocs[0]!;
-  const userDoc =
-    brainDocs.find((d) => d.id === "user") ?? brainDocs[0]!;
+  const proactiveDoc = curationNotes(brainDocs.find((d) => d.id === "proactive")?.content ?? "");
 
   return {
     libraryCount: lib.libraryCount,
     hasSpaceAttention: lib.hasSpaceAttention,
+    frozenDrives: lib.rawStorages.filter((drive) => drive.status === "frozen")
+      .map(({ id, label }) => ({ id, label: label?.trim() || driveLabelById.get(id) || "网盘" })),
     timelineDays,
     collections,
     edition: editionView,
     editionNeedsLazyLoad,
     proactiveDoc,
-    userDoc,
     isDemo: demo,
   };
 }

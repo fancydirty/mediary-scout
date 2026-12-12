@@ -27,9 +27,6 @@ vi.mock("../media-detail-sheet", () => ({
 vi.mock("../theme-switcher", () => ({
   ThemeSwitcher: () => createElement("span", null, "主题切换"),
 }));
-vi.mock("../cue/cue-companion-inspector", () => ({
-  BrainDocEditorModal: () => null,
-}));
 vi.mock("../cue/cue-chat-client", () => ({
   CueMessageBubble: () => null,
 }));
@@ -215,7 +212,7 @@ function makeDays(): FeedTimelineDay[] {
 }
 
 describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat", () => {
-  it("renders CinemaShell with 片库 · 动态 · 影伴 · 设置 order, clean ?w=-free links, attention dot on 影伴 (/cue), and unified footer", () => {
+  it("renders CinemaShell with 片库 · 动态 · 影伴 · 设置 order, clean ?w=-free links, attention dot on 动态 (/feed), and unified footer", () => {
     const html = renderToStaticMarkup(
       createElement(CinemaShell, {
         active: "feed",
@@ -237,7 +234,9 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
     expect(html).toContain('href="/feed"');
     expect(html).toContain('href="/cue"');
     expect(html).not.toContain("?w=");
-    expect(html).toContain("m2-nav-dot");
+    const navLinks = html.match(/<a\b[^>]*href="\/(?:feed|cue)"[^>]*>[\s\S]*?<\/a>/g) ?? [];
+    expect(navLinks).toHaveLength(4);
+    for (const link of navLinks) expect(link.includes("m2-nav-dot")).toBe(link.includes('href="/feed"'));
     expect(html).toContain("主题切换");
     expect(html).not.toContain("/spaces");
     expect(html).not.toContain("/notifications");
@@ -288,25 +287,7 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
         },
       ],
       proactiveDoc: {
-        id: "proactive",
-        filename: "PROACTIVE.md",
-        title: "主动提醒与边界",
-        shortTitle: "边界",
-        subtitle: "",
-        aboutThisFile: "",
         content: "# 主动提醒与边界",
-        updatedAt: null,
-        isCustomized: false,
-      },
-      userDoc: {
-        id: "user",
-        filename: "USER.md",
-        title: "我的观影画像",
-        shortTitle: "画像",
-        subtitle: "",
-        aboutThisFile: "",
-        content: "# 我的观影画像",
-        updatedAt: null,
         isCustomized: false,
       },
       isDemo: false,
@@ -316,6 +297,14 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
       createElement(CinemaOverlayProvider, null, createElement(FeedClient, { initialData: data })),
     );
 
+    const offline = renderToStaticMarkup(
+      createElement(CinemaOverlayProvider, null, createElement(FeedClient, {
+        initialData: { ...data, frozenDrives: [{ id: "one", label: "家庭网盘" }] },
+      })),
+    );
+    expect(offline).toContain("家庭网盘已掉线");
+    expect(offline).toContain('href="/settings?tab=drives#drive-one"');
+    expect(html).not.toContain("重新绑定");
     // 1. >3 ranges not truncated at 3: 6 ranges rendered inline + "+1 段" toggle!
     expect(html).toContain("追更与入库");
     expect(html).toContain("人生切割术 · 第 2 季");

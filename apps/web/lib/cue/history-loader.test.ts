@@ -126,6 +126,13 @@ describe("loadCueHistoryData attentionItems + skills SSR payload (§2.3, §2.6)"
     ];
     vi.spyOn(repo, "listNotifications").mockResolvedValue(notifications);
 
+    const daily = await loadCueHistoryData({ daily: true });
+    expect(daily.drives.map((d) => d.id)).toContain("cs_frozen_1");
+    expect(daily.workspaceFiles).toEqual([]);
+    expect(daily.memories).toEqual([]);
+    expect(daily.modelLabel).toBe("");
+    expect(daily.rollingSummary).toBeNull();
+    expect(repo.listNotifications).not.toHaveBeenCalled();
     const payload = await loadCueHistoryData();
 
     // Core root workspace docs loaded on SSR without extra roundtrip

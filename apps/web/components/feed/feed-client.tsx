@@ -2,11 +2,11 @@
 
 import { useCallback, useContext, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ChevronRight, Film } from "lucide-react";
+import Link from "next/link";
+import { ChevronRight, CloudOff, Film } from "lucide-react";
 import { activeRunLabel } from "../../lib/activity-season-label";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { requestSeriesAction, requestTrackingAction } from "../../app/actions";
-import type { CueBrainDocRecord } from "../../lib/cue/brain-files";
 import { isDemoModeClient } from "../../lib/demo-mode";
 import { recordDemoAcquisition } from "../../lib/demo-session";
 import type { CollectionView } from "../../lib/feed/collections";
@@ -70,7 +70,7 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
   const storageId = initialData.storageId;
 
   const [collections, setCollections] = useState<CollectionView[]>(initialData.collections);
-  const [proactiveDoc, setProactiveDoc] = useState<CueBrainDocRecord>(initialData.proactiveDoc);
+  const [proactiveDoc, setProactiveDoc] = useState<FeedPageData["proactiveDoc"]>(initialData.proactiveDoc);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editingCollection, setEditingCollection] = useState<CollectionView | null>(null);
   const [sideChatTopic, setSideChatTopic] = useState<SideChatTopic | null>(null);
@@ -218,6 +218,19 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
         }`}
       >
         <div className="min-w-0 flex-1 flex flex-col gap-12">
+          {initialData.frozenDrives?.length ? (
+            <section aria-label="需要重新连接的网盘">
+              {initialData.frozenDrives.map(({ id, label }) => (
+                <Link key={id} href={`/settings?tab=drives#drive-${encodeURIComponent(id)}`}
+                  className="flex min-h-12 items-center gap-3 text-sm text-[var(--m2-ink)] no-underline hover:underline">
+                  <CloudOff size={18} className="shrink-0 text-[var(--m2-warn)]" aria-hidden />
+                  <span className="min-w-0 flex-1 truncate">{label}已掉线</span>
+                  <span className="text-[var(--m2-accent-text)]">重新绑定</span>
+                  <ChevronRight size={15} aria-hidden />
+                </Link>
+              ))}
+            </section>
+          ) : null}
           <ActiveRequests />
           <TrackingTimeline days={initialData.timelineDays} isDemo={isDemo} />
 

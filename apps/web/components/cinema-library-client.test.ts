@@ -442,7 +442,7 @@ describe("CinemaLibraryClient streaming rails, wall filters, and URL helpers", (
     expect(deriveCinemaNavTab("/w/sto_1")).toBe("library");
     expect(deriveCinemaNavTab("/feed")).toBe("feed");
     expect(deriveCinemaNavTab("/cue")).toBe("cue");
-    expect(deriveCinemaNavTab("/foreign-work/run_1")).toBe("cue");
+    expect(deriveCinemaNavTab("/foreign-work/run_1")).toBe("feed");
     expect(deriveCinemaNavTab("/settings")).toBe("settings");
     expect(deriveCinemaNavTab("/activity")).toBe("none");
 

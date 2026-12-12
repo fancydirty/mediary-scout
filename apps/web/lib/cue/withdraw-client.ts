@@ -12,7 +12,7 @@ export async function loadCueHistoryWindow(
   storageId?: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<CueHistoryResponse | null> {
-  const qs = new URLSearchParams({ limit: "40" });
+  const qs = new URLSearchParams({ limit: "40", daily: "1" });
   if (storageId) qs.set("w", storageId);
   try {
     const res = await fetchImpl(`/api/cue/history?${qs.toString()}`, { cache: "no-store" });

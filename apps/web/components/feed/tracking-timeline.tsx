@@ -122,6 +122,8 @@ export function TrackingTimeline({
       >
         {days.map((day) => {
           const selected = day.dateIso === activeDay.dateIso;
+          const needsReview = day.attention.some((item) =>
+            item.kind === "foreign_work" || item.kind === "transfer_failed" || item.retriableRunId);
           return (
             <button
               key={day.dateIso}
@@ -129,6 +131,7 @@ export function TrackingTimeline({
               type="button"
               role="tab"
               aria-selected={selected}
+              title={needsReview ? "有待核查或获取失败的作品" : undefined}
               onClick={() => setSelectedIso(day.dateIso)}
               className={`group relative flex min-w-[62px] shrink-0 cursor-pointer flex-col items-center justify-center gap-1 rounded-[16px] px-3 py-2.5 transition-[background-color,border-color,color] duration-150 sm:flex-1 ${
                 selected
@@ -149,11 +152,14 @@ export function TrackingTimeline({
               {day.badgeCount > 0 ? (
                 <span
                   className={`m2-tabular mt-0.5 inline-flex h-4 min-w-[18px] items-center justify-center rounded-full px-1.5 text-[10px] font-semibold leading-none ${
-                    selected
+                    needsReview
+                      ? "bg-[var(--m2-paper-3)] text-[var(--m2-warn)]"
+                      : selected
                       ? "bg-[var(--m2-accent)] text-[var(--m2-accent-ink)]"
                       : "bg-[var(--m2-paper-3)] text-[var(--m2-ink-2)]"
                   }`}
                 >
+                  {needsReview ? <span className="sr-only">有待处理作品，</span> : null}
                   {day.badgeCount}
                 </span>
               ) : (

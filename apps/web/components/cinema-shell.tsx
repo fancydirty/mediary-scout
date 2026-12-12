@@ -37,8 +37,8 @@ const CinemaPersistentContext = createContext<CinemaPersistentContextValue | nul
 export function deriveCinemaNavTab(pathname: string | null | undefined): CinemaNavTab {
   if (!pathname) return "none";
   if (pathname === "/" || pathname.startsWith("/w/")) return "library";
-  if (pathname.startsWith("/feed")) return "feed";
-  if (pathname.startsWith("/cue") || pathname.startsWith("/foreign-work")) return "cue";
+  if (pathname.startsWith("/feed") || pathname.startsWith("/foreign-work")) return "feed";
+  if (pathname.startsWith("/cue")) return "cue";
   if (pathname.startsWith("/settings")) return "settings";
   return "none";
 }
@@ -208,8 +208,8 @@ function CinemaShellFrame({
 
   const navItems: Array<{ id: CinemaNavTab; label: string; href: string; dot?: boolean }> = [
     { id: "library", label: "片库", href: libraryHref },
-    { id: "feed", label: "动态", href: feedHref },
-    { id: "cue", label: "影伴", href: cueHref, dot: hasSpaceAttention },
+    { id: "feed", label: "动态", href: feedHref, dot: hasSpaceAttention },
+    { id: "cue", label: "影伴", href: cueHref },
     { id: "settings", label: "设置", href: settingsHref },
   ];
 
@@ -298,16 +298,16 @@ function CinemaShellFrame({
           片库
         </Link>
         <Link href={feedHref} className={`m2-mobile-tab${active === "feed" ? " is-active" : ""}`}>
-          <CalendarDays size={19} aria-hidden="true" />
-          动态
-        </Link>
-        <Link href={cueHref} className={`m2-mobile-tab${active === "cue" ? " is-active" : ""}`}>
           <span className="relative inline-flex">
-            <CueFace size={24} muted={active !== "cue"} />
+            <CalendarDays size={19} aria-hidden="true" />
             {hasSpaceAttention ? (
               <span className="m2-nav-dot absolute -top-0.5 -right-1.5" aria-hidden="true" />
             ) : null}
           </span>
+          动态
+        </Link>
+        <Link href={cueHref} className={`m2-mobile-tab${active === "cue" ? " is-active" : ""}`}>
+          <CueFace size={24} muted={active !== "cue"} />
           影伴
         </Link>
         <Link href={settingsHref} className={`m2-mobile-tab${active === "settings" ? " is-active" : ""}`}>

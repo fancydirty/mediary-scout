@@ -477,7 +477,6 @@ export function FeedSideChatSession({
                   );
                 }}
                 onUndoMemory={handleUndoMemory}
-                onOpenBrain={() => undefined}
                 onRegenerate={() => {
                   clearError();
                   void regenerate();

@@ -13,9 +13,6 @@ import { loadCueWorkspace, editWorkspaceFromUser } from "../cue/cue-workspace";
 import type { CinemaPosterEntry } from "../cinema-library";
 
 vi.mock("server-only", () => ({}));
-vi.mock("../../components/cue/cue-companion-inspector", () => ({
-  BrainDocEditorModal: () => null,
-}));
 
 import { CinemaOverlayProvider } from "../../components/cinema-overlay-context";
 import { CurationStream } from "../../components/feed/curation-stream";
@@ -964,14 +961,7 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
           editionNeedsLazyLoad: false,
           collections: [],
           proactiveDoc: {
-            id: "proactive",
-            filename: "PROACTIVE.md",
-            title: "主动提醒与边界",
-            shortTitle: "边界",
-            subtitle: "",
-            aboutThisFile: "",
             content: "# 边界",
-            updatedAt: null,
             isCustomized: false,
           },
           isDemo: false,

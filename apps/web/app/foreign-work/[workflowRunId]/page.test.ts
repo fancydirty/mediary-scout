@@ -60,7 +60,7 @@ describe("ForeignWorkPage stagingDirectoryId redaction", () => {
     const html = renderToStaticMarkup(resolvedTree as React.ReactElement);
     expect(html).toContain("待确认影片目录");
     expect(html).not.toContain("stg_internal_9876543210");
-    expect(html).toContain('href="/cue?w=sto_1"');
+    expect(html).toContain('href="/feed?w=sto_1"');
     expect(html).not.toContain("/spaces");
   });
 });

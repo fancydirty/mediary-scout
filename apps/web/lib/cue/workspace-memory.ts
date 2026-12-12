@@ -261,6 +261,14 @@ export function readLegacyProactiveAcquisitionFallback(raw: string): Acquisition
   };
 }
 
+/** The feed edits the free-form part only. Selecting sources and subtitles has its own controls. */
+export function curationNotes(rules: string) {
+  const plain = (text: string) => stripAcquisitionLinesFromRules(readRulesSection(text))
+    .replace(`## ${RULES}`, "").trim().replace(/^[-*] /gm, "");
+  const content = plain(rules) || plain(DEFAULT_MEMORY);
+  return { content, isCustomized: content !== plain(DEFAULT_MEMORY) };
+}
+
 export function mergeProactiveIntoRulesSection(currentMd: string, nextProactiveRaw: string): string {
   const acqLines = extractAcquisitionLinesFromRules(currentMd);
   const defaultAcqLines = extractAcquisitionLinesFromRules(DEFAULT_MEMORY);

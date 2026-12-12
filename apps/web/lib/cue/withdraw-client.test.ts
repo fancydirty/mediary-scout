@@ -13,7 +13,7 @@ describe("Cue withdraw reconciliation", () => {
       else fetchImpl.mockRejectedValueOnce(new Error("network error after submit"));
       fetchImpl.mockResolvedValueOnce(Response.json(history));
       await expect(withdrawCueTurn("u1", "drive_a", fetchImpl)).resolves.toEqual({ withdrawn: false, history });
-      expect(fetchImpl).toHaveBeenNthCalledWith(2, "/api/cue/history?limit=40&w=drive_a", { cache: "no-store" });
+      expect(fetchImpl).toHaveBeenNthCalledWith(2, "/api/cue/history?limit=40&daily=1&w=drive_a", { cache: "no-store" });
     },
   );
 

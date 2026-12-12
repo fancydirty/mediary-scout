@@ -14,20 +14,17 @@ import { Streamdown } from "streamdown";
 import { useStickToBottom } from "use-stick-to-bottom";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import {
-  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Brain,
   Check,
   ChevronDown,
   ChevronUp,
-  FileText,
   Film,
   History,
   LayoutGrid,
   Loader2,
-  PanelRight,
-  Plus,
+  Paperclip,
   RefreshCw,
   Sparkles,
   Square,
@@ -37,14 +34,11 @@ import {
   XCircle,
 } from "lucide-react";
 import type { CueLookupResult } from "@media-track/workflow/sync";
-import type { UserMemoryRecord } from "@media-track/workflow";
+import { CueFace } from "../mediary-brand";
 import type {
-  CueAttentionItem,
   CueHistoryActionResponse,
   CueHistoryResponse,
-  CueRecapItem,
 } from "../../app/api/cue/history/route";
-import type { CueBrainDocRecord } from "../../lib/cue/brain-files";
 import type {
   AskUserChoiceInput,
   AskUserChoiceOption,
@@ -67,16 +61,11 @@ import { CUE_UNVERIFIED_MEDIA, findAdjacentCueToolStepBlock, summarizeCueToolRes
 import { loadCueHistoryWindow, shouldReplaceCueHistoryWindow, withdrawCueTurn } from "../../lib/cue/withdraw-client";
 import {
   compareCueMessageCursors,
-  filterCueSlashCommands,
-  formatCueHelpDigest,
-  formatCueMemoriesDigest,
-  formatCueStatusDigest,
   formatUnknownCueSlashCommandHint,
   parseCueSlashCommand,
   type CueSegmentBoundary,
   type CueSegmentMarker,
   type CueSlashCommandName,
-  type CueSlashCommandSpec,
 } from "../../lib/cue/slash-commands";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { Button } from "../ui/button";
@@ -87,11 +76,6 @@ import {
   type ApprovalDecisionOverrides,
   type PendingApprovalCardItem,
 } from "./cue-approval-deck";
-import {
-  CueCompanionInspector,
-  fetchCueWorkspaceFiles,
-  type CompanionInspectorTab,
-} from "./cue-companion-inspector";
 import {
   CueAttachmentTray,
   extractClipboardImageFiles,
@@ -125,13 +109,6 @@ const TOOL_LABELS: Record<string, { running: string; done: string }> = {
   fetchSubtitles: { running: "正在准备配字幕确认…", done: "处理字幕导入" },
   mountUploadedSubtitle: { running: "正在准备字幕挂载确认…", done: "处理字幕挂载" },
 };
-
-const ONBOARDING_PROMPTS = [
-  "花 30 秒聊聊我的观影口味、避雷和字幕习惯",
-  "今晚只有两个小时，帮我从片库挑一部高分电影",
-  "检查一下我所有网盘和后台队列有没有异常",
-  "帮我挑一份「周末陪家人看」的高分轻松片单",
-];
 
 const SHANGHAI_OFFSET_MS = 8 * 3600 * 1000;
 
@@ -282,24 +259,12 @@ export function CueChatClient({
     return Number.isFinite(parsed) ? parsed : Date.now();
   }, [initialNowIso]);
   const searchParams = useSearchParams();
-  const { openMediaSheet, refreshActivity, showToast } = useCinemaOverlay();
+  const { refreshActivity, showToast } = useCinemaOverlay();
   const isDemo = initialHistory.isDemo || isDemoModeClient();
   const [attachedMediaContext, setAttachedMediaContext] = useState(() => readAttachedMediaContext(searchParams));
   const [input, setInput] = useState(attachedMediaContext ? "" : initialInput);
-  const [recaps, setRecaps] = useState<CueRecapItem[]>(initialHistory.recaps);
-  const [memories, setMemories] = useState<UserMemoryRecord[]>(initialHistory.memories);
-  const [brainDocs, setBrainDocs] = useState<CueBrainDocRecord[]>(initialHistory.brainDocs ?? []);
-  const [workspaceFiles, setWorkspaceFiles] = useState<CueWorkspaceFileRecord[]>(initialHistory.workspaceFiles ?? []);
   const [drives, setDrives] = useState<CueHistoryResponse["drives"]>(initialHistory.drives);
-  const [activeQueueCount, setActiveQueueCount] = useState<number>(initialHistory.activeQueueCount);
-  const [attentionItems, setAttentionItems] = useState<CueAttentionItem[]>(initialHistory.attentionItems);
   const [undoneMemoryKeys, setUndoneMemoryKeys] = useState<Record<string, boolean>>({});
-  const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [inspectorTab, setInspectorTab] = useState<CompanionInspectorTab>("brain");
-  const [focusedFilePath, setFocusedFilePath] = useState<string | null>(null);
-  const [summaryOpen, setSummaryOpen] = useState(false);
-  const [compactedCount, setCompactedCount] = useState(initialHistory.compactedCount);
-  const [rollingSummary, setRollingSummary] = useState<string | null>(initialHistory.rollingSummary);
   const [hasMore, setHasMore] = useState(initialHistory.hasMore);
   const [nextBeforeCursor, setNextBeforeCursor] = useState(initialHistory.nextBeforeCursor);
   const [segmentMarkers, setSegmentMarkers] = useState<CueSegmentMarker[]>(
@@ -308,8 +273,6 @@ export function CueChatClient({
   const [hasArchivedSegments, setHasArchivedSegments] = useState<boolean>(
     Boolean(initialHistory.hasArchivedSegments),
   );
-  const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
-  const [slashDismissedInput, setSlashDismissedInput] = useState<string | null>(null);
   const [slashBusy, setSlashBusy] = useState(false);
   const [localNotices, setLocalNotices] = useState<LocalSlashNotice[]>([]);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -323,7 +286,6 @@ export function CueChatClient({
   const withdrawInFlightRef = useRef(false);
   const withdrawStoppedStreamRef = useRef(false);
   const historyRevisionRef = useRef(0);
-  const workspaceRevisionRef = useRef(0);
   const topicChangeInFlightRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -350,61 +312,6 @@ export function CueChatClient({
   const statusRef = useRef<"submitted" | "streaming" | "ready" | "error">("ready");
   const setMessagesRef = useRef<((updater: (previous: CueUIMessage[]) => CueUIMessage[]) => void) | null>(null);
   const historyPollInFlightRef = useRef(false);
-
-  // Open desktop Inspector automatically on wide screens (`>= 1240px`) unless user previously collapsed it
-  useEffect(() => {
-    try {
-      const saved =
-        window.localStorage.getItem("m2_cue_inspector_open") ??
-        window.localStorage.getItem("m2_muse_inspector_open");
-      if (saved === "1" && window.innerWidth >= 1024) {
-        setInspectorOpen(true);
-      } else if (saved === null && window.innerWidth >= 1240) {
-        setInspectorOpen(true);
-      }
-    } catch {
-      // ignore
-    }
-    const panelParam = searchParams.get("panel");
-    if (panelParam === "brain" || panelParam === "activity" || panelParam === "attention") {
-      setInspectorTab(panelParam);
-      setInspectorOpen(true);
-      const url = new URL(window.location.href);
-      url.searchParams.delete("panel");
-      window.history.replaceState(window.history.state, "", url);
-    }
-  }, [searchParams]);
-
-  const setInspectorVisible = useCallback((next: boolean) => {
-    setInspectorOpen(next);
-    try {
-      if (window.innerWidth >= 1024) {
-        window.localStorage.setItem("m2_cue_inspector_open", next ? "1" : "0");
-      }
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  const openInspectorTo = useCallback(
-    (tab: CompanionInspectorTab) => {
-      setInspectorTab(tab);
-      setInspectorVisible(true);
-    },
-    [setInspectorVisible],
-  );
-
-  const openWorkspaceFile = useCallback((path?: string) => {
-    openInspectorTo("brain");
-    setFocusedFilePath(path ?? null);
-  }, [openInspectorTo]);
-  const handleFocusedFilePath = useCallback(() => setFocusedFilePath(null), []);
-  const updateWorkspaceFiles = useCallback((files: CueWorkspaceFileRecord[]) => {
-    // Bump only workspace revision so in-flight pagination (`loadOlderMessages`) stays intact,
-    // while stale background history polls skip overwriting newer workspace tokens.
-    workspaceRevisionRef.current += 1;
-    setIfStructurallyChanged(setWorkspaceFiles, files);
-  }, []);
 
   useEffect(() => {
     return () => {
@@ -539,9 +446,6 @@ export function CueChatClient({
     setHasMore(Boolean(data.hasMore));
     setNextBeforeCursor(data.nextBeforeCursor ?? null);
     if (Array.isArray(data.segmentMarkers)) setSegmentMarkers(data.segmentMarkers);
-    if (Array.isArray(data.workspaceFiles)) setIfStructurallyChanged(setWorkspaceFiles, data.workspaceFiles);
-    setCompactedCount(data.compactedCount);
-    setRollingSummary(data.rollingSummary);
     seenAssistantIdsRef.current = new Set(data.messages.filter((msg) => msg.role === "assistant").map((msg) => msg.id));
     setUnseenCount(0);
     setMessagesRef.current?.(() => data.messages);
@@ -557,7 +461,6 @@ export function CueChatClient({
       topicChangeInFlightRef.current
     ) return;
     const revision = historyRevisionRef.current;
-    const wsRevision = workspaceRevisionRef.current;
     historyPollInFlightRef.current = true;
     void loadCueHistoryWindow(storageIdRef.current)
       .then((data) => {
@@ -584,17 +487,7 @@ export function CueChatClient({
         if (Array.isArray(data.segmentMarkers)) {
           setIfStructurallyChanged(setSegmentMarkers, data.segmentMarkers);
         }
-        if (Array.isArray(data.workspaceFiles) && wsRevision === workspaceRevisionRef.current) {
-          setIfStructurallyChanged(setWorkspaceFiles, data.workspaceFiles);
-        }
-        if (Array.isArray(data.memories)) setIfStructurallyChanged(setMemories, data.memories);
-        if (Array.isArray(data.brainDocs)) setIfStructurallyChanged(setBrainDocs, data.brainDocs);
-        if (Array.isArray(data.recaps)) setIfStructurallyChanged(setRecaps, data.recaps);
-        if (Array.isArray(data.attentionItems)) setIfStructurallyChanged(setAttentionItems, data.attentionItems);
         if (Array.isArray(data.drives)) setIfStructurallyChanged(setDrives, data.drives);
-        if (typeof data.activeQueueCount === "number") setActiveQueueCount((prev) => prev === data.activeQueueCount ? prev : data.activeQueueCount!);
-        if (typeof data.compactedCount === "number") setCompactedCount((prev) => prev === data.compactedCount ? prev : data.compactedCount!);
-        if (data.rollingSummary !== undefined) setRollingSummary((prev) => prev === data.rollingSummary ? prev : data.rollingSummary);
       })
       .catch(() => undefined)
       .finally(() => {
@@ -668,16 +561,6 @@ export function CueChatClient({
         return;
       }
       statusRef.current = "ready";
-      if (
-        !isDemoRef.current &&
-        message.parts.some(
-          (p) =>
-            p.type === "tool-manageCueFile" ||
-            (p as { toolName?: string }).toolName === "manageCueFile",
-        )
-      ) {
-        void fetchCueWorkspaceFiles().then(updateWorkspaceFiles).catch(() => undefined);
-      }
       refreshActivity();
       refreshThreadSnapshotSilently();
       if (compactionRefreshTimerRef.current) {
@@ -785,246 +668,58 @@ export function CueChatClient({
     });
   }, [messages]);
 
+  // Old clients and people who already use commands can still submit them explicitly.
   const executeSlashFromClient = useCallback(
-    async (command: CueSlashCommandName, rawArgs = "", options?: { preserveComposer?: boolean }) => {
-      if (withdrawInFlightRef.current || topicChangeInFlightRef.current || slashBusy) return;
-      const args = rawArgs.trim();
-      if (!options?.preserveComposer) {
-        setInput("");
-        setSlashDismissedInput(null);
-        setSlashSelectedIndex(0);
-      }
+    async (command: CueSlashCommandName, args: string) => {
+      if (withdrawInFlightRef.current || topicChangeInFlightRef.current || slashBusy || isBusy) return;
       clearError();
-
-      if (command === "help") {
-        appendLocalNotice("/help · 快捷指令说明", formatCueHelpDigest());
-        return;
-      }
-
       if (command === "retry") {
-        if (isBusy) return;
-        if (messages.length === 0) {
-          appendLocalNotice("/retry", "当前新话题还没有可重试的回复。");
-          return;
-        }
+        if (messages.length === 0) return;
         statusRef.current = "submitted";
-        if (hasUnfinishedApprovalOnLastAssistant) {
-          void sendMessage();
-        } else {
-          void regenerate();
-        }
+        if (hasUnfinishedApprovalOnLastAssistant) void sendMessage();
+        else void regenerate();
         return;
       }
-
-      if (command === "memory") {
-        if (!args) {
-          openWorkspaceFile("MEMORY.md");
-          return;
-        }
-        if (isDemo) {
-          const digest = formatCueMemoriesDigest({
-            memories,
-            query: args,
-            userBrainDoc: brainDocs.find((d) => d.id === "user") ?? null,
-          });
-          appendLocalNotice(`/memory ${args}`, digest);
-          return;
-        }
-        setSlashBusy(true);
-        try {
-          const res = await fetch("/api/cue/history", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              action: "memory",
-              arg: args,
-              ...(storageId ? { storageId } : {}),
-            }),
-          });
-          if (!res.ok) throw new Error("memory lookup failed");
-          const data = (await res.json()) as CueHistoryActionResponse;
-          appendLocalNotice(`/memory ${args}`, data.text);
-        } catch {
-          showToast("查询记忆失败，请稍后重试");
-        } finally {
-          setSlashBusy(false);
-        }
+      if (isDemo) {
+        showToast("演示模式不支持这项操作");
         return;
       }
-
-      if (command === "status") {
-        if (isDemo) {
-          appendLocalNotice(
-            "/status · 系统快照",
-            formatCueStatusDigest({
-              modelLabel: initialHistory.modelLabel || "演示模式",
-              drives,
-              activeQueueCount,
-              segmentMessageCount: messages.length,
-              compactedCount,
-              hasRollingSummary: Boolean(rollingSummary),
-              hasArchivedSegments,
-              memoriesCount: memories.length,
-            }),
-          );
+      topicChangeInFlightRef.current = true;
+      historyRevisionRef.current += 1;
+      setSlashBusy(true);
+      try {
+        const res = await fetch("/api/cue/history", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action: command === "new" ? "new_segment" : command,
+            ...(args && command !== "new" ? { arg: args } : {}), storageId }),
+        });
+        if (!res.ok) throw new Error();
+        const data = await res.json() as CueHistoryActionResponse;
+        if (command !== "new") {
+          appendLocalNotice("Cue", data.text);
           return;
         }
-        setSlashBusy(true);
-        try {
-          const res = await fetch("/api/cue/history", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              action: "status",
-              ...(storageId ? { storageId } : {}),
-            }),
-          });
-          if (!res.ok) {
-            showToast("获取系统状态失败，请稍后重试");
-            return;
-          }
-          const data = (await res.json()) as CueHistoryActionResponse;
-          appendLocalNotice("/status · 系统与网盘状态快照", data.text);
-        } catch {
-          showToast("获取系统状态失败，请检查网络连接");
-        } finally {
-          setSlashBusy(false);
+        const history = await loadCueHistoryWindow(storageId);
+        if (!history) {
+          historyReloadRequiredRef.current = true;
+          throw new Error();
         }
-        return;
-      }
-
-      if (command === "compact") {
-        if (isDemo) {
-          appendLocalNotice(
-            "/compact · 上下文浓缩",
-            "演示模式暂不执行真实上下文浓缩；自部署后可随时用 `/compact` 将较早对话提炼进长期摘要。",
-          );
-          return;
+        replaceThreadWindow(history);
+        if (args) {
+          statusRef.current = "submitted";
+          void sendMessage({ text: args });
+          void scrollToBottom();
         }
-        if (isBusy || slashBusy) return;
-        setSlashBusy(true);
-        try {
-          const res = await fetch("/api/cue/history", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              action: "compact",
-              ...(storageId ? { storageId } : {}),
-            }),
-          });
-          if (!res.ok) {
-            showToast("浓缩上下文失败，请稍后重试");
-            return;
-          }
-          const data = (await res.json()) as CueHistoryActionResponse;
-          if (typeof data.compactedCount === "number") {
-            setCompactedCount(data.compactedCount);
-          }
-          if (data.rollingSummary !== undefined) {
-            setRollingSummary(data.rollingSummary ?? null);
-          }
-          appendLocalNotice("/compact · 上下文浓缩", data.text);
-        } catch {
-          showToast("浓缩上下文失败，请检查网络连接");
-        } finally {
-          setSlashBusy(false);
-        }
-        return;
-      }
-
-      if (command === "new") {
-        if (isDemo) {
-          if (isBusy) await stop();
-          setLocalNotices([]);
-          setSummaryOpen(false);
-          setMessages([]);
-          setCompactedCount(0);
-          setRollingSummary(null);
-          if (args) {
-            statusRef.current = "submitted";
-            void sendMessage({ text: args });
-            void scrollToBottom();
-          } else {
-            showToast("演示模式下已开启新话题");
-          }
-          return;
-        }
-
-        topicChangeInFlightRef.current = true;
-        historyRevisionRef.current += 1;
-        setSlashBusy(true);
-        try {
-          if (isBusy) await stop();
-          const res = await fetch("/api/cue/history", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              action: "new_segment",
-              ...(storageId ? { storageId } : {}),
-            }),
-          });
-          if (!res.ok) {
-            showToast("开启新话题失败，请稍后重试");
-            return;
-          }
-          const data = (await res.json()) as CueHistoryActionResponse;
-          lastSegmentBoundaryIdRef.current = data.segmentBoundary?.id ?? null;
-          setLocalNotices([]);
-          setSummaryOpen(false);
-          setSegmentBoundary(data.segmentBoundary ?? null);
-          setMessages([]);
-          setCompactedCount(0);
-          setRollingSummary(null);
-          if (Array.isArray(data.segmentMarkers)) {
-            setSegmentMarkers(data.segmentMarkers);
-          }
-          const hasArch = Boolean(data.hasArchivedSegments);
-          setHasArchivedSegments(hasArch);
-          setHasMore(hasArch);
-          setNextBeforeCursor(data.nextBeforeCursor ?? null);
-
-          if (args) {
-            statusRef.current = "submitted";
-            void sendMessage({ text: args });
-            void scrollToBottom();
-          } else {
-            showToast("已开启新话题，旧对话已无损归档保留");
-          }
-        } catch {
-          showToast("开启新话题失败，请检查网络连接");
-        } finally {
-          topicChangeInFlightRef.current = false;
-          setSlashBusy(false);
-        }
+      } catch {
+        showToast("未能完成这项操作，请稍后重试");
+      } finally {
+        topicChangeInFlightRef.current = false;
+        setSlashBusy(false);
       }
     },
-    [
-      activeQueueCount,
-      appendLocalNotice,
-      brainDocs,
-      clearError,
-      compactedCount,
-      drives,
-      hasArchivedSegments,
-      hasUnfinishedApprovalOnLastAssistant,
-      initialHistory.modelLabel,
-      isBusy,
-      isDemo,
-      memories,
-      messages.length,
-      openWorkspaceFile,
-      regenerate,
-      rollingSummary,
-      scrollToBottom,
-      sendMessage,
-      setMessages,
-      showToast,
-      slashBusy,
-      stop,
-      storageId,
-      updateWorkspaceFiles,
-      workspaceFiles,
-    ],
+    [appendLocalNotice, clearError, hasUnfinishedApprovalOnLastAssistant, isBusy, isDemo, messages.length,
+      regenerate, replaceThreadWindow, scrollToBottom, sendMessage, showToast, slashBusy, storageId],
   );
 
   const submitText = useCallback(
@@ -1042,8 +737,6 @@ export function CueChatClient({
         const parsedSlash = parseCueSlashCommand(clean);
         if (parsedSlash) {
           setInput("");
-          setSlashDismissedInput(null);
-          setSlashSelectedIndex(0);
           if (parsedSlash.kind === "unknown") {
             appendLocalNotice(
               `/${parsedSlash.rawCommand}`,
@@ -1058,7 +751,6 @@ export function CueChatClient({
 
       clearError();
       setInput("");
-      setSlashDismissedInput(null);
       statusRef.current = "submitted";
       const options = attachedMediaContext ? { body: { mediaContext: attachedMediaContext } } : undefined;
       void sendMessage(clean ? { text: clean, files } : { files }, options);
@@ -1103,7 +795,7 @@ export function CueChatClient({
       });
       if (storageId) qs.set("w", storageId);
       const res = await fetch(`/api/cue/history?${qs.toString()}`, { cache: "no-store" });
-      if (!res.ok) return;
+      if (!res.ok) throw new Error("history");
       const data = (await res.json()) as CueHistoryResponse;
       if (revision !== historyRevisionRef.current) return;
       if (data.messages.length > 0) {
@@ -1130,51 +822,6 @@ export function CueChatClient({
     }
   }, [hasMore, loadingOlder, nextBeforeCursor, setMessages, showToast, storageId]);
 
-  const handleClearHistory = useCallback(async (keepMemories: boolean) => {
-    if (withdrawInFlightRef.current || topicChangeInFlightRef.current || slashBusy) {
-      throw new Error("请等待当前对话操作结束后再清空记录。");
-    }
-    topicChangeInFlightRef.current = true;
-    historyRevisionRef.current += 1;
-    setSlashBusy(true);
-    try {
-      if (isBusy) await stop();
-      const qs = new URLSearchParams({ keepMemories: String(keepMemories) });
-      if (storageId) qs.set("w", storageId);
-      const res = await fetch(`/api/cue/history?${qs}`, { method: "DELETE" });
-      if (!res.ok) throw new Error("清空聊天记录失败，请稍后重试。");
-
-      lastSegmentBoundaryIdRef.current = null;
-      setSegmentBoundary(null);
-      setMessages([]);
-      setLocalNotices([]);
-      setSummaryOpen(false);
-      setCompactedCount(0);
-      setRollingSummary(null);
-      setSegmentMarkers([]);
-      setHasArchivedSegments(false);
-      setHasMore(false);
-      setNextBeforeCursor(null);
-      setUnseenCount(0);
-      seenAssistantIdsRef.current.clear();
-      setUndoneMemoryKeys({});
-      if (!keepMemories) {
-        setMemories([]);
-        try {
-          updateWorkspaceFiles(await fetchCueWorkspaceFiles());
-        } catch {
-          updateWorkspaceFiles(workspaceFiles.filter((f) => f.kind !== "memory" && f.path !== "MEMORY.md"));
-          showToast("聊天已清空，未能刷新记忆档案。");
-          return;
-        }
-      }
-      showToast(keepMemories ? "已清空聊天记录，档案已保留" : "已清空聊天记录与观影记忆");
-    } finally {
-      topicChangeInFlightRef.current = false;
-      setSlashBusy(false);
-    }
-  }, [isBusy, setMessages, showToast, slashBusy, stop, storageId, updateWorkspaceFiles]);
-
   const handleWithdrawMessage = useCallback(async (messageId: string) => {
     if (withdrawInFlightRef.current || slashBusy) return;
     const target = messages.find((msg) => msg.id === messageId);
@@ -1190,8 +837,6 @@ export function CueChatClient({
     const restoredText = getWithdrawnMessageText(target);
     clearError();
     setInput(restoredText);
-    setSlashDismissedInput(null);
-    setSlashSelectedIndex(0);
     requestAnimationFrame(() => {
       const textarea = textareaRef.current;
       textarea?.focus();
@@ -1251,7 +896,6 @@ export function CueChatClient({
   const handleUndoMemory = useCallback(
     async (key: string) => {
       if (isDemo) {
-        setMemories((prev) => prev.filter((m) => m.key !== key));
         setUndoneMemoryKeys((prev) => ({ ...prev, [key]: true }));
         showToast("演示模式已撤销该条记忆");
         return;
@@ -1259,7 +903,6 @@ export function CueChatClient({
       try {
         const res = await fetch(`/api/cue/memories?key=${encodeURIComponent(key)}`, { method: "DELETE" });
         if (res.ok) {
-          setMemories((prev) => prev.filter((m) => m.key !== key));
           setUndoneMemoryKeys((prev) => ({ ...prev, [key]: true }));
           showToast("已撤销该条记忆");
         }
@@ -1306,53 +949,8 @@ export function CueChatClient({
       }
       return { tone: "accent" as const, label: "正在思考…" };
     }
-    if (lastMsg?.role === "assistant") {
-      const pendingCount = lastMsg.parts.filter((part) => {
-        const p = part as { type?: string; state?: string };
-        return p.type?.startsWith("tool-") && p.state === "approval-requested";
-      }).length;
-      if (pendingCount > 0) {
-        return { tone: "warn" as const, label: `待你确认 ${pendingCount} 项` };
-      }
-      const waitingChoice = lastMsg.parts.some((part) => {
-        const p = part as { type?: string; toolName?: string; state?: string };
-        return (
-          (p.type === "tool-askUserChoice" || (p.type === "dynamic-tool" && p.toolName === "askUserChoice")) &&
-          p.state === "input-available"
-        );
-      });
-      if (waitingChoice) {
-        return { tone: "accent" as const, label: "等你挑一个选项" };
-      }
-    }
-    if (activeQueueCount > 0) {
-      return {
-        tone: "ok" as const,
-        label: `后台寻找 ${activeQueueCount} 部影片`,
-      };
-    }
-    return {
-      tone: "ok" as const,
-      label: compactedCount > 0 ? `已整理 ${compactedCount} 条更早对话` : "",
-    };
-  }, [activeQueueCount, compactedCount, isBusy, messages, status]);
-
-  const filteredSlashCommands = useMemo(() => {
-    if (composerAttachments.items.length > 0) return [];
-    return filterCueSlashCommands(input);
-  }, [composerAttachments.items.length, input]);
-
-  const isSlashPaletteOpen =
-    composerAttachments.items.length === 0 &&
-    input.startsWith("/") &&
-    !input.includes("\n") &&
-    input !== slashDismissedInput &&
-    filteredSlashCommands.length > 0;
-
-  const activeSlashIndex =
-    filteredSlashCommands.length > 0
-      ? Math.min(slashSelectedIndex, filteredSlashCommands.length - 1)
-      : 0;
+    return { tone: "ok" as const, label: "" };
+  }, [isBusy, messages, status]);
 
   const hasExpandedArchivedMessages = useMemo(() => {
     const latestMarker = segmentMarkers[segmentMarkers.length - 1];
@@ -1414,87 +1012,15 @@ export function CueChatClient({
     });
   }, [messages, referenceNowMs, segmentMarkers]);
 
-  const inspectorBadgeCount = attentionItems.length + activeQueueCount;
+  const welcome = !messages.length && !localNotices.length && !isBusy && !error;
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="flex min-h-0 w-full flex-1 overflow-hidden">
-        {/* Main Calm Companion Chat Stage */}
-        <div className="relative flex min-w-0 flex-1 flex-col">
-          {/* UI-2: Floating Glass Companion Pills over Top Gradient Scrim (ZERO double border line below CinemaShell) */}
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-20 bg-[linear-gradient(to_bottom,var(--m2-paper)_0%,color-mix(in_srgb,var(--m2-paper)_86%,transparent)_58%,transparent_100%)] pt-3 pb-6">
-            <div className="mx-auto flex w-full max-w-[780px] items-center justify-between gap-2 px-[var(--m2-page-gutter)]">
-              <div className="flex min-w-0 flex-1 items-center">
-                <button
-                  type="button"
-                  onClick={() => openInspectorTo(attentionItems.length > 0 ? "attention" : "brain")}
-                  className="pointer-events-auto inline-flex h-9 min-w-0 max-w-[min(100%,340px)] cursor-pointer items-center gap-2 rounded-full border border-[var(--m2-rule-subtle)] bg-[color-mix(in_srgb,var(--m2-paper-1)_88%,transparent)] pr-3.5 pl-1.5 text-xs shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md transition-colors hover:bg-[var(--m2-paper-2)]"
-                >
-                  <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[radial-gradient(circle_at_30%_25%,var(--m2-accent),var(--m2-paper-3)_80%)]">
-                    <Sparkles size={11} className="text-[var(--m2-accent-ink)]" aria-hidden="true" />
-                  </span>
-                  <span className="shrink-0 font-semibold text-[var(--m2-ink)]">影伴</span>
-                  {livePresence.label ? (
-                    <>
-                      <span
-                        className={`h-[6px] w-[6px] shrink-0 rounded-full ${
-                          livePresence.tone === "warn"
-                            ? "bg-[var(--m2-warn)]"
-                            : livePresence.tone === "accent"
-                              ? "animate-pulse bg-[var(--m2-accent)]"
-                              : "bg-[var(--m2-ok)]"
-                        }`}
-                        aria-hidden="true"
-                      />
-                      <span className="truncate text-[var(--m2-ink-2)]">{livePresence.label}</span>
-                    </>
-                  ) : null}
-                </button>
-              </div>
-
-              <div className="flex shrink-0 items-center gap-1.5">
-                {messages.length > 0 ? (
-                  <button
-                    type="button"
-                    aria-label="开启新话题"
-                    title="开启新话题 (/new)"
-                    data-testid="cue-new-topic-button"
-                    disabled={slashBusy}
-                    onClick={() => void executeSlashFromClient("new", "", { preserveComposer: true })}
-                    className="pointer-events-auto inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--m2-rule-subtle)] bg-[color-mix(in_srgb,var(--m2-paper-1)_88%,transparent)] px-3 text-xs font-medium text-[var(--m2-ink-2)] shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)] disabled:cursor-wait disabled:opacity-60"
-                  >
-                    <Plus size={13} aria-hidden="true" />
-                    <span>新话题</span>
-                  </button>
-                ) : null}
-
-                <button
-                  type="button"
-                  aria-label={inspectorOpen ? "收起影伴档案面板" : "打开影伴档案面板"}
-                  onClick={() => setInspectorVisible(!inspectorOpen)}
-                  className={`pointer-events-auto relative inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--m2-rule-subtle)] px-3 text-xs font-medium shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md transition-colors ${
-                    inspectorOpen
-                      ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
-                      : "bg-[color-mix(in_srgb,var(--m2-paper-1)_88%,transparent)] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
-                  }`}
-                >
-                  <PanelRight size={14} aria-hidden="true" />
-                  <span className="hidden sm:inline">档案</span>
-                  {inspectorBadgeCount > 0 ? (
-                    <span className="m2-tabular inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--m2-warn)] px-1 text-[10px] font-semibold text-[var(--m2-accent-ink)]">
-                      {inspectorBadgeCount}
-                    </span>
-                  ) : null}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Scrollable Single Lifelong Timeline */}
-          <div ref={scrollRef} className="relative min-h-0 min-w-0 max-w-full flex-1 overflow-x-hidden overflow-y-auto">
+      <div className={`relative flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden ${welcome ? "sm:justify-center sm:pb-[9dvh]" : ""}`}>
+          <div ref={scrollRef} className={`relative min-h-0 min-w-0 max-w-full overflow-x-hidden overflow-y-auto ${welcome ? "flex-1 sm:flex-initial" : "flex-1"}`}>
             <div
               ref={contentRef}
-              className="mx-auto flex min-w-0 w-full max-w-[780px] flex-col gap-4 px-[var(--m2-page-gutter)] pt-14 pb-6"
+              className={`mx-auto flex min-w-0 w-full max-w-[780px] flex-col gap-5 px-[var(--m2-page-gutter)] py-7 ${welcome ? "min-h-full justify-center sm:min-h-0" : ""}`}
             >
               {/* Upward History / Archived Segment Expansion */}
               {hasMore ? (
@@ -1522,67 +1048,10 @@ export function CueChatClient({
                 </div>
               ) : null}
 
-              {/* Compaction Boundary Marker */}
-              {compactedCount > 0 ? (
-                <div className="rounded-[18px] bg-[var(--m2-paper-1)]/80 px-4 py-2.5 text-xs text-[var(--m2-ink-3)]">
-                  <button
-                    type="button"
-                    onClick={() => setSummaryOpen((v) => !v)}
-                    className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-[var(--m2-ink-2)]"
-                  >
-                    <span className="inline-flex items-center gap-2">
-                      <Sparkles size={12} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
-                      更早 {compactedCount} 条对话已浓缩进长期摘要
-                    </span>
-                    {rollingSummary ? (
-                      <span className="inline-flex items-center gap-1 text-[11px] text-[var(--m2-ink-3)]">
-                        {summaryOpen ? "收起摘要" : "查看摘要"}
-                        {summaryOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                      </span>
-                    ) : null}
-                  </button>
-                  {summaryOpen && rollingSummary ? (
-                    <div className="mt-2.5 whitespace-pre-wrap border-t border-[var(--m2-rule-subtle)] pt-2.5 leading-relaxed text-[var(--m2-ink-2)]">
-                      {rollingSummary}
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-
-              {/* Zero-Hallucination First-Run Onboarding (Shown ONLY when timeline & local notices are empty!) */}
-              {messages.length === 0 && localNotices.length === 0 ? (
-                <div className="my-auto flex flex-col gap-5 py-6">
-                  <TimelineDivider label="今天" />
-                  <div className="rounded-[24px] bg-[var(--m2-paper-1)] px-6 py-6">
-                    <div className="mb-2 inline-flex items-center gap-2 text-xs font-medium text-[var(--m2-accent-text)]">
-                      <Sparkles size={14} aria-hidden="true" />
-                      你的私人影院搭子已就位
-                    </div>
-                    <p className="m-0 max-w-[58ch] text-[15px] leading-[1.68] text-[var(--m2-ink)]">
-                      告诉我今晚想看什么心情的电影、只记得零碎剧情的剧集，或者让我替你检查网盘状态、挑一份专属「活体片单」。
-                    </p>
-                    <p className="m-0 mt-2 text-xs leading-relaxed text-[var(--m2-ink-3)]">
-                      <span className="hidden sm:inline">
-                        确定片名想直接下也可以随时按 <span className="m2-kbd">⌘K</span>；
-                      </span>
-                      <span className="sm:hidden">确定片名想直接下可点右上角搜索；</span>
-                      随时点左上角「影伴」或右上角「档案」可以查看、编辑我的性格与观影记忆库。
-                    </p>
-
-                    <div className="mt-4 flex flex-wrap gap-2">
-                      {ONBOARDING_PROMPTS.map((prompt) => (
-                        <button
-                          key={prompt}
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => submitDirectPrompt(prompt)}
-                          className="cursor-pointer rounded-full bg-[var(--m2-paper-2)] px-3.5 py-2 text-left text-xs text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)] disabled:opacity-50"
-                        >
-                          {prompt}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+              {welcome ? (
+                <div className="flex flex-col items-center gap-4 text-center" data-testid="cue-welcome">
+                  <CueFace size={76} />
+                  <h1 className="text-[clamp(1.45rem,3.2vw,2rem)] font-semibold tracking-tight text-[var(--m2-ink)]">今晚想看什么？</h1>
                 </div>
               ) : null}
 
@@ -1653,12 +1122,10 @@ export function CueChatClient({
                           submitDirectPrompt(
                             `帮我把《${choice.title}》（${choice.year}，${
                               choice.mediaType === "movie" ? "电影" : "剧集"
-                            }）加入获取队列，先给我发确认卡`,
+                            }）加入片库`,
                           );
                         }}
                         onUndoMemory={handleUndoMemory}
-                        onOpenBrain={() => openWorkspaceFile()}
-                        onOpenWorkspaceFile={openWorkspaceFile}
                         onRegenerate={() => {
                           if (slashBusy || topicChangeInFlightRef.current) return;
                           clearError();
@@ -1763,35 +1230,7 @@ export function CueChatClient({
             </AnimatePresence>
           </div>
 
-          {/* Slim Single-Row Frosted Glass Composer + Floating "/" Command Palette + Tucked Background Approval Cap */}
-          <div className="relative mx-auto w-full max-w-[780px] shrink-0 px-[var(--m2-page-gutter)] pt-1.5 pb-2.5 md:pb-[calc(12px+env(safe-area-inset-bottom))]">
-            {isSlashPaletteOpen ? (
-              <CueSlashCommandPalette
-                commands={filteredSlashCommands}
-                activeIndex={activeSlashIndex}
-                onHoverIndex={setSlashSelectedIndex}
-                onSelectCommand={(cmd) => {
-                  void executeSlashFromClient(cmd.name, "");
-                }}
-              />
-            ) : null}
-
-            {attentionItems.length > 0 ? (
-              <div className="mx-3 -mb-6 flex items-center justify-between gap-3 rounded-t-[24px] border border-b-0 border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-4 pt-2.5 pb-8 text-xs">
-                <span className="inline-flex min-w-0 items-center gap-2 truncate text-[var(--m2-ink-2)]">
-                  <AlertTriangle size={13} className="shrink-0 text-[var(--m2-warn)]" aria-hidden="true" />
-                  <span className="truncate">有 {attentionItems.length} 项后台网盘/片源事项待处理</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => openInspectorTo("attention")}
-                  className="shrink-0 cursor-pointer font-medium text-[var(--m2-accent-text)] hover:underline"
-                >
-                  查看
-                </button>
-              </div>
-            ) : null}
-
+          <div className={`relative mx-auto w-full shrink-0 px-[var(--m2-page-gutter)] pt-1.5 pb-3 md:pb-6 ${welcome ? "max-w-[740px]" : "max-w-[780px]"}`}>
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1830,7 +1269,7 @@ export function CueChatClient({
                   composerAttachments.addFiles(dropped);
                 }
               }}
-              className={`relative z-10 flex flex-col gap-1.5 rounded-[28px] bg-[var(--m2-paper-2)]/90 px-2.5 py-2 shadow-[0_10px_36px_rgba(0,0,0,0.34)] backdrop-blur-2xl transition-[box-shadow,background-color] duration-150 ${
+              className={`relative z-10 flex flex-col gap-1.5 rounded-[26px] bg-[var(--m2-paper-2)]/80 px-3 py-2.5 shadow-[0_8px_32px_rgba(0,0,0,0.08)] ring-1 ring-[var(--m2-rule-subtle)] transition-[box-shadow,background-color] duration-150 ${
                 isDraggingFiles
                   ? "bg-[var(--m2-paper-2)] ring-2 ring-[var(--m2-accent)]"
                   : "focus-within:bg-[var(--m2-paper-2)] focus-within:ring-1 focus-within:ring-[var(--m2-rule-strong)]"
@@ -1875,7 +1314,27 @@ export function CueChatClient({
                 <div className="px-2 text-[11px] text-[var(--m2-ink-3)]">附件上传中…</div>
               ) : null}
 
-              <div className="flex w-full items-end gap-2">
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onPaste={(e) => {
+                  const images = extractClipboardImageFiles(e.clipboardData);
+                  if (!images.length) return;
+                  e.preventDefault();
+                  composerAttachments.addFiles(images);
+                }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key !== "Enter" || e.shiftKey) return;
+                  e.preventDefault();
+                  submitText(input);
+                }}
+                placeholder={attachedMediaContext ? `围绕《${attachedMediaContext.title}》聊聊…` : "和 Cue 聊聊…"}
+                aria-label="发消息给影伴"
+                className="m2-no-outline max-h-[168px] min-h-[34px] w-full resize-none border-0 bg-transparent px-1.5 py-1.5 text-base leading-[22px] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
+              />
+              <div className="flex w-full items-center justify-between gap-2">
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -1900,88 +1359,8 @@ export function CueChatClient({
                   onClick={() => fileInputRef.current?.click()}
                   className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
                 >
-                  <Plus size={17} aria-hidden="true" />
+                  <Paperclip size={19} aria-hidden="true" />
                 </button>
-
-                <textarea
-                  ref={textareaRef}
-                  rows={1}
-                  value={input}
-                  onChange={(e) => {
-                    const nextVal = e.target.value;
-                    setInput(nextVal);
-                    setSlashSelectedIndex(0);
-                    if (slashDismissedInput !== null && nextVal !== slashDismissedInput) {
-                      setSlashDismissedInput(null);
-                    }
-                  }}
-                  onPaste={(e) => {
-                    const pastedImages = extractClipboardImageFiles(e.clipboardData);
-                    if (pastedImages.length > 0) {
-                      e.preventDefault();
-                      composerAttachments.addFiles(pastedImages);
-                    }
-                  }}
-                  onKeyDown={(e) => {
-                    // Critical Chinese/CJK IME composition guard: Enter while selecting Hanzi must NOT submit!
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    if (isSlashPaletteOpen && filteredSlashCommands.length > 0) {
-                      if (e.key === "ArrowDown") {
-                        e.preventDefault();
-                        setSlashSelectedIndex((prev) => (prev + 1) % filteredSlashCommands.length);
-                        return;
-                      }
-                      if (e.key === "ArrowUp") {
-                        e.preventDefault();
-                        setSlashSelectedIndex(
-                          (prev) =>
-                            (prev - 1 + filteredSlashCommands.length) %
-                            filteredSlashCommands.length,
-                        );
-                        return;
-                      }
-                      if (e.key === "Tab") {
-                        e.preventDefault();
-                        const picked = filteredSlashCommands[activeSlashIndex];
-                        if (picked) {
-                          setInput(`${picked.command} `);
-                          setSlashDismissedInput(null);
-                          setSlashSelectedIndex(0);
-                        }
-                        return;
-                      }
-                      if (e.key === "Escape") {
-                        e.preventDefault();
-                        setSlashDismissedInput(input);
-                        return;
-                      }
-                      if (e.key === "Enter" && !e.shiftKey) {
-                        e.preventDefault();
-                        const picked = filteredSlashCommands[activeSlashIndex];
-                        if (picked) {
-                          void executeSlashFromClient(picked.name, "");
-                        }
-                        return;
-                      }
-                    }
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      e.preventDefault();
-                      submitText(input);
-                    }
-                  }}
-                  placeholder={attachedMediaContext
-                    ? `围绕《${attachedMediaContext.title}》想让影伴做什么？（如：找 4K 源、补中英字幕…）`
-                    : "发消息给影伴，输入 / 唤起快捷指令…"}
-                  aria-label="发消息给影伴"
-                  aria-expanded={isSlashPaletteOpen ? true : undefined}
-                  aria-controls={isSlashPaletteOpen ? "cue-slash-listbox" : undefined}
-                  aria-activedescendant={
-                    isSlashPaletteOpen && filteredSlashCommands[activeSlashIndex]
-                      ? `cue-slash-opt-${filteredSlashCommands[activeSlashIndex]!.name}`
-                      : undefined
-                  }
-                  className="m2-no-outline max-h-[168px] min-h-[34px] flex-1 resize-none border-0 bg-transparent py-1.5 text-[15px] leading-[22px] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
-                />
 
                 {isBusy ? (
                   <button
@@ -2009,108 +1388,11 @@ export function CueChatClient({
               </div>
             </form>
           </div>
-        </div>
-
-        {/* Unified Collapsible Companion Inspector */}
-        <CueCompanionInspector
-          open={inspectorOpen}
-          onOpenChange={setInspectorVisible}
-          activeTab={inspectorTab}
-          onTabChange={setInspectorTab}
-          livePresence={livePresence}
-          modelLabel={initialHistory.modelLabel}
-          activeQueueCount={activeQueueCount}
-          recaps={recaps}
-          attentionItems={attentionItems}
-          memories={memories}
-          brainDocs={brainDocs}
-          workspaceFiles={workspaceFiles}
-          onWorkspaceFilesChange={updateWorkspaceFiles}
-          focusedFilePath={focusedFilePath}
-          onFocusedFilePathHandled={handleFocusedFilePath}
-          onRequestClearHistory={isDemo ? undefined : handleClearHistory}
-          isDemo={isDemo}
-          busy={isBusy || slashBusy}
-          onAttentionItemRetried={(id) => {
-            setAttentionItems((prev) => prev.filter((item) => item.id !== id));
-            refreshActivity();
-          }}
-          onSubmitPrompt={submitDirectPrompt}
-          onOpenMedia={openMediaSheet}
-          onToast={showToast}
-        />
-
       </div>
     </MotionConfig>
   );
 }
 export { CueChatClient as MuseChatClient };
-
-export function CueSlashCommandPalette({
-  commands,
-  activeIndex,
-  onHoverIndex,
-  onSelectCommand,
-}: {
-  commands: readonly CueSlashCommandSpec[];
-  activeIndex: number;
-  onHoverIndex: (idx: number) => void;
-  onSelectCommand: (cmd: CueSlashCommandSpec) => void;
-}) {
-  return (
-    <div
-      id="cue-slash-listbox"
-      role="listbox"
-      aria-label="快捷斜杠指令"
-      data-testid="cue-slash-palette"
-      className="mb-2 overflow-hidden rounded-[22px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)]/95 p-1.5 shadow-[var(--m2-shadow-overlay)] backdrop-blur-2xl"
-    >
-      {commands.map((cmd, idx) => {
-        const selected = idx === activeIndex;
-        return (
-          <button
-            key={cmd.name}
-            id={`cue-slash-opt-${cmd.name}`}
-            type="button"
-            role="option"
-            aria-selected={selected}
-            onMouseEnter={() => onHoverIndex(idx)}
-            onMouseDown={(e) => {
-              // Keep textarea focus while triggering immediate command selection
-              e.preventDefault();
-            }}
-            onClick={() => onSelectCommand(cmd)}
-            className={`flex w-full cursor-pointer items-center justify-between gap-3 rounded-[14px] px-3 py-2 text-left transition-colors ${
-              selected
-                ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
-                : "text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)]/60 hover:text-[var(--m2-ink)]"
-            }`}
-          >
-            <div className="flex min-w-0 flex-1 flex-col gap-0.5 sm:flex-row sm:items-baseline sm:gap-2.5">
-              <div className="flex shrink-0 items-center gap-1.5">
-                <span className="font-mono text-[13px] font-semibold text-[var(--m2-accent-text)]">
-                  {cmd.command}
-                </span>
-                {cmd.aliases.length > 0 ? (
-                  <span className="font-mono text-[11px] text-[var(--m2-ink-3)]">
-                    /{cmd.aliases[0]}
-                  </span>
-                ) : null}
-                <span className="text-xs font-medium text-[var(--m2-ink)]">{cmd.label}</span>
-              </div>
-              <span className="truncate text-xs text-[var(--m2-ink-3)]">{cmd.description}</span>
-            </div>
-            {selected ? (
-              <span className="hidden shrink-0 text-[11px] text-[var(--m2-ink-3)] sm:inline">
-                {cmd.acceptsArgs ? "Tab 补全 · ↵ 执行" : "↵ 执行"}
-              </span>
-            ) : null}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
 
 /** Borderless centered timestamp caption */
 function TimelineDivider({ label }: { label: string }) {
@@ -2189,8 +1471,6 @@ export function CueMessageBubble({
   onRetryUserChoice,
   onRequestFromChoice,
   onUndoMemory,
-  onOpenBrain,
-  onOpenWorkspaceFile,
   onRegenerate,
   onDelete,
   onWithdraw,
@@ -2213,8 +1493,6 @@ export function CueMessageBubble({
   onRetryUserChoice: (toolCallId: string) => void;
   onRequestFromChoice: (choice: CueChoiceCardItem) => void;
   onUndoMemory: (key: string) => void;
-  onOpenBrain: () => void;
-  onOpenWorkspaceFile?: ((path?: string) => void) | undefined;
   onRegenerate: () => void;
   onDelete: () => void;
   onWithdraw?: (() => void) | undefined;
@@ -2237,7 +1515,7 @@ export function CueMessageBubble({
         ) : null}
         <CueMessageAttachments parts={message.parts} />
         {text.trim().length > 0 ? (
-          <div className="rounded-[22px] rounded-br-[6px] bg-[var(--m2-accent)] px-[15px] py-[11px] text-[15px] leading-[1.52] font-medium whitespace-pre-wrap text-[var(--m2-accent-ink)] shadow-[0_6px_20px_-10px_rgba(0,0,0,0.45)]">
+          <div className="rounded-[22px] rounded-br-[8px] bg-[var(--m2-paper-2)] px-4 py-3 text-[15px] leading-[1.6] whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--m2-ink)]">
             {text}
           </div>
         ) : null}
@@ -2295,14 +1573,7 @@ export function CueMessageBubble({
     key: string;
     content?: string;
   }> = [];
-  const profileEvents: Array<{
-    id: string;
-    filename: string;
-    title: string;
-    changeSummary: string;
-    isMemory?: boolean | undefined;
-    deleted?: boolean | undefined;
-  }> = [];
+  const profileEvents: Array<{ id: string; label: string }> = [];
   const collectionProposals: Array<{
     id: string;
     ready: boolean;
@@ -2500,23 +1771,11 @@ export function CueMessageBubble({
           changeSummary?: string;
         } | undefined;
         if (name === "manageCueFile" && out?.ok === true && !out.blocked && typeof out.path === "string" && out.path) {
-          profileEvents.push({
-            id: callId,
-            filename: out.path,
-            title: out.title || out.path,
-            changeSummary: out.changeSummary || `已更新 ${out.path}`,
-            isMemory: out.path === "MEMORY.md" || out.kind === "memory",
-            deleted: out.op === "delete",
-          });
+          profileEvents.push({ id: callId, label: out.path === "SOUL.md" ? "已更新聊天风格"
+            : out.op === "delete" ? "已忘记这条偏好" : "已更新观影偏好" });
           orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
         } else if (name === "updateAcquisitionPreferences" && out?.ok === true && !out.blocked) {
-          profileEvents.push({
-            id: callId,
-            filename: "MEMORY.md",
-            title: "记忆索引",
-            changeSummary: out.summary || out.message || "已同步选源与语言偏好",
-            isMemory: true,
-          });
+          profileEvents.push({ id: callId, label: "已更新选源偏好" });
           orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
         } else {
           const reason = out?.message || out?.reason;
@@ -2546,12 +1805,7 @@ export function CueMessageBubble({
           changeSummary?: string;
         } | undefined;
         if (out?.ok !== false && !out?.blocked && out?.title) {
-          profileEvents.push({
-            id: callId,
-            filename: out.filename ?? "",
-            title: out.title,
-            changeSummary: out.changeSummary ?? "已保存更改",
-          });
+          profileEvents.push({ id: callId, label: out.filename === "SOUL.md" ? "已更新聊天风格" : "已更新观影偏好" });
           orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
         } else {
           appendToolStep({
@@ -2660,7 +1914,8 @@ export function CueMessageBubble({
   }
 
   return (
-    <div className="group/msg flex flex-col items-start gap-2.5">
+    <div className="group/msg flex min-w-0 flex-col items-start gap-2.5">
+      <CueFace size={29} />
       {channelBadge ? (
         <span className="px-2 text-[11px] text-[var(--m2-ink-3)]">{channelBadge} · 影伴回复</span>
       ) : null}
@@ -2671,7 +1926,7 @@ export function CueMessageBubble({
             return (
               <div
                 key={`text-${blockIndex}`}
-                className="max-w-[min(92%,640px)] rounded-[22px] rounded-bl-[6px] bg-[var(--m2-paper-1)] px-[16px] py-[12px] text-[15px] leading-[1.64] text-[var(--m2-ink)] [&_a]:text-[var(--m2-accent-text)] [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--m2-rule)] [&_blockquote]:pl-3 [&_blockquote]:text-[var(--m2-ink-2)] [&_li]:my-1 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_strong]:font-semibold [&_strong]:text-[var(--m2-ink)] [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
+                className="max-w-full text-[15px] leading-[1.78] [overflow-wrap:anywhere] sm:text-base text-[var(--m2-ink)] [&_a]:text-[var(--m2-accent-text)] [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--m2-rule)] [&_blockquote]:pl-3 [&_blockquote]:text-[var(--m2-ink-2)] [&_li]:my-1 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_strong]:font-semibold [&_strong]:text-[var(--m2-ink)] [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
               >
                 <Streamdown mode={isStreamingThis ? "streaming" : "static"} isAnimating={isStreamingThis}>
                   {textBlocks[block.index]}
@@ -2712,23 +1967,12 @@ export function CueMessageBubble({
           }
           case "profileEvent": {
             const ev = profileEvents[block.index]!;
-            const Icon = ev.isMemory ? Brain : FileText;
-            const mentionsPath = ev.filename && ev.changeSummary.includes(ev.filename);
-            const label = mentionsPath
-              ? `${ev.changeSummary}${ev.title === ev.filename || ev.changeSummary.includes(ev.title) ? "" : ` · ${ev.title}`}`
-              : `${ev.deleted ? "已删除" : "已更新"} ${ev.title}${ev.filename && ev.filename !== ev.title ? ` (${ev.filename})` : ""}`;
-            const path = !ev.deleted && /^(?:SOUL\.md|MEMORY\.md|memories\/[a-z0-9][a-z0-9-]{1,47}\.md)$/.test(ev.filename) ? ev.filename : undefined;
             return (
-              <button
-                key={ev.id}
-                type="button"
-                onClick={() => onOpenWorkspaceFile ? onOpenWorkspaceFile(path) : onOpenBrain()}
-                className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-full bg-[var(--m2-paper-2)] px-3 py-1.5 text-left text-xs text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
-                title={ev.changeSummary}
-              >
-                <Icon size={13} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
-                <span className="min-w-0 break-words">{label}</span>
-              </button>
+              <Link key={ev.id} href="/settings?tab=cue"
+                className="inline-flex items-center gap-2 text-xs text-[var(--m2-ink-2)] no-underline hover:underline">
+                <Check size={14} aria-hidden className="text-[var(--m2-accent-text)]" />
+                {ev.label}
+              </Link>
             );
           }
           case "memoryEvent": {

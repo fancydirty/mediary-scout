@@ -18,7 +18,7 @@ export default function ForeignWorkPage({
   return (
     <Suspense
       fallback={
-        <CinemaShell active="cue">
+        <CinemaShell active="feed">
           <div className="m2-container pt-8 pb-16" aria-busy="true">
             <div className="mx-auto w-full max-w-[820px]">
               <div className="mb-6 h-9 w-28 animate-pulse rounded-full bg-[var(--m2-paper-1)]" />
@@ -55,8 +55,8 @@ async function ForeignWorkSurface({
   const workspace = await resolveGlobalWorkspace(w);
   const libraryHref = "/";
   const backHref = workspace.activeStorageId
-    ? `/cue?w=${encodeURIComponent(workspace.activeStorageId)}`
-    : "/cue";
+    ? `/feed?w=${encodeURIComponent(workspace.activeStorageId)}`
+    : "/feed";
   const { workflowRunId } = await params;
   const [review, hasSpaceAttention] = await Promise.all([
     getForeignWorkReview(safeDecodeParam(workflowRunId)).catch(() => null),
@@ -65,7 +65,7 @@ async function ForeignWorkSurface({
 
   return (
     <CinemaShell
-      active="cue"
+      active="feed"
       storageId={workspace.activeStorageId}
       hasSpaceAttention={hasSpaceAttention}
       accountSlot={
@@ -81,7 +81,7 @@ async function ForeignWorkSurface({
             href={backHref}
           >
             <ArrowLeft size={14} aria-hidden />
-            返回影伴
+            返回动态
           </Link>
           <Link
             className="inline-flex h-9 items-center gap-2 rounded-full border border-[var(--m2-rule-subtle)] bg-transparent px-3.5 text-xs font-medium text-[var(--m2-ink-3)] no-underline transition hover:bg-[var(--m2-ghost-bg)] hover:text-[var(--m2-ink)]"
@@ -115,7 +115,7 @@ async function ForeignWorkSurface({
                 href={backHref}
                 className="inline-flex h-9 items-center justify-center rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] px-4 text-xs font-semibold text-[var(--m2-ink)] no-underline transition hover:border-[var(--m2-rule-strong)] hover:bg-[var(--m2-paper-3)]"
               >
-                前往影伴
+                前往动态
               </Link>
             </div>
           </div>

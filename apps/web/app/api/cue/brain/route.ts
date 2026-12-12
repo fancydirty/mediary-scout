@@ -1,4 +1,5 @@
 import { loadCueWorkspace, legacyMemoryRecords } from "../../../../lib/cue/cue-workspace";
+import { curationNotes } from "../../../../lib/cue/workspace-memory";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { isDemoMode } from "../../../../lib/demo-mode";
@@ -64,7 +65,7 @@ export async function PUT(request: NextRequest) {
   const repo = getWorkflowRepository();
   try {
     const doc = await saveCueBrainDoc(repo, accountId, parsed.data.docId, parsed.data.content);
-    return NextResponse.json({ ok: true, doc }, { headers: { "Cache-Control": "no-store" } });
+    return NextResponse.json({ ok: true, doc, ...(doc.id === "proactive" ? { notes: curationNotes(doc.content) } : {}) }, { headers: { "Cache-Control": "no-store" } });
   } catch (err) {
     if (err instanceof BrainDocMutationError) {
       const status = err.reason === "stale_token" || err.reason === "locked" ? 409 : 400;
@@ -93,7 +94,7 @@ export async function DELETE(request: NextRequest) {
   const repo = getWorkflowRepository();
   try {
     const doc = await resetCueBrainDoc(repo, accountId, docId);
-    return NextResponse.json({ ok: true, doc }, { headers: { "Cache-Control": "no-store" } });
+    return NextResponse.json({ ok: true, doc, ...(doc.id === "proactive" ? { notes: curationNotes(doc.content) } : {}) }, { headers: { "Cache-Control": "no-store" } });
   } catch (err) {
     if (err instanceof BrainDocMutationError) {
       const status = err.reason === "stale_token" || err.reason === "locked" ? 409 : 400;

@@ -14,7 +14,6 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { CueBrainDocRecord } from "../../lib/cue/brain-files";
 import type {
   CollectionItemLiveStatus,
   CollectionView,
@@ -25,7 +24,8 @@ import type {
 } from "../../lib/feed/edition";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { useCinemaOverlay } from "../cinema-overlay-context";
-import { BrainDocEditorModal } from "../cue/cue-companion-inspector";
+import type { FeedPageData } from "../../lib/feed/feed-server-data";
+import { CurationPreferences } from "./curation-preferences";
 import { Button } from "../ui/button";
 import { CueFace } from "../mediary-brand";
 import type { SideChatTopic } from "./feed-side-chat";
@@ -62,7 +62,7 @@ export function CurationStream({
   initialEdition: CueEditionView | null;
   editionNeedsLazyLoad: boolean;
   collections: readonly CollectionView[];
-  proactiveDoc: CueBrainDocRecord;
+  proactiveDoc: FeedPageData["proactiveDoc"];
   storageId?: string | undefined;
   isDemo: boolean;
   busyAcquireKeys: ReadonlySet<string>;
@@ -72,7 +72,7 @@ export function CurationStream({
   onOpenCreateCollection: () => void;
   onOpenEditCollection: (collection: CollectionView) => void;
   onDeleteCollection: (slug: string, title: string) => Promise<void>;
-  onProactiveDocSaved: (doc: CueBrainDocRecord) => void;
+  onProactiveDocSaved: (doc: FeedPageData["proactiveDoc"]) => void;
   onOpenSideChat: (topic: SideChatTopic) => void;
 }) {
   const { openMediaSheet, showToast } = useCinemaOverlay();
@@ -728,10 +728,9 @@ export function CurationStream({
       </section>
 
       {prefsModalOpen ? (
-        <BrainDocEditorModal
+        <CurationPreferences
           doc={proactiveDoc}
           isDemo={isDemo}
-          initialMode="edit"
           onClose={() => setPrefsModalOpen(false)}
           onSaved={(updated) => {
             onProactiveDocSaved(updated);

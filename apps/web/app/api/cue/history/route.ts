@@ -321,6 +321,7 @@ export async function GET(request: NextRequest) {
   const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? rawLimit : 50;
 
   const data = await loadCueHistoryData({
+    daily: sp.get("daily") === "1",
     storageId,
     limit,
     ...(beforeCreatedAt && beforeId

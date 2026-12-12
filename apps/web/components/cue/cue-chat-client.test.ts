@@ -3,10 +3,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CueHistoryResponse } from "../../app/api/cue/history/route";
 import type { CueUIMessage, CueWorkspaceFileRecord } from "../../lib/cue/shared";
-import type { CueCompanionInspectorProps } from "./cue-companion-inspector";
 import { findAdjacentCueToolStepBlock } from "../../lib/cue/tool-step-blocks";
 
-const inspectorSpy = vi.fn<(props: CueCompanionInspectorProps) => void>();
 const sendMessage = vi.fn();
 const captureMountEffect = vi.fn<(effect: () => void) => void>();
 let searchParams = new URLSearchParams();
@@ -66,16 +64,7 @@ vi.mock("./cue-approval-deck", () => ({
   LegacyConfirmationBadge: () => null,
   CueApprovalDeck: () => createElement("div", { "data-testid": "approval" }, "approval-card"),
 }));
-vi.mock("./cue-companion-inspector", async (importOriginal) => ({
-  ...await importOriginal<typeof import("./cue-companion-inspector")>(),
-  CueCompanionInspector: (props: CueCompanionInspectorProps) => {
-    inspectorSpy(props);
-    return null;
-  },
-}));
-
-import { CueChatClient, CueMessageBubble, CueSlashCommandPalette } from "./cue-chat-client";
-import { filterCueSlashCommands } from "../../lib/cue/slash-commands";
+import { CueChatClient, CueMessageBubble } from "./cue-chat-client";
 
 const noop = () => undefined;
 
@@ -114,12 +103,11 @@ function bubbleProps(message: CueUIMessage): Parameters<typeof CueMessageBubble>
     message, drives: [], undoneMemoryKeys: {}, isHistoricalAssistant: false, isStreamingThis: false,
     isLatestAssistant: true, busy: false, isDemo: false, onApprove: noop, onReject: noop,
     onRetryInterrupted: noop, onSelectUserChoice: noop, onRetryUserChoice: noop, onRequestFromChoice: noop,
-    onUndoMemory: noop, onOpenBrain: noop, onRegenerate: noop, onDelete: noop, onToast: noop,
+    onUndoMemory: noop, onRegenerate: noop, onDelete: noop, onToast: noop,
   };
 }
 
 afterEach(() => {
-  inspectorSpy.mockClear();
   searchParams = new URLSearchParams();
   captureMountEffect.mockClear();
   sendMessage.mockClear();
@@ -127,45 +115,27 @@ afterEach(() => {
 });
 
 describe("CueMessageBubble & CueChatClient", () => {
-  it("keeps idle presence and onboarding quiet, and uses a non-destructive one-click topic action", () => {
-    const html = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: emptyCueHistory }));
-    expect(html).not.toContain("在线 · 随时可聊");
-    expect(html).toContain("花 30 秒聊聊我的观影口味、避雷和字幕习惯");
-    expect(html).not.toContain("常用设备");
-    expect(html).not.toContain("cue-new-topic-button");
-    expect(inspectorSpy.mock.lastCall?.[0].livePresence).toEqual({ tone: "ok", label: "" });
-
+  it("opens one quiet daily thread, gives the greeting only to new visitors and keeps old requests", () => {
+    const empty = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: emptyCueHistory }));
+    expect(empty).toContain("今晚想看什么？");
+    expect(empty).toContain("和 Cue 聊聊…");
     const messages: CueUIMessage[] = [{ id: "u1", role: "user", parts: [{ type: "text", text: "聊聊电影" }] }];
-    const populatedHtml = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: {
-      ...emptyCueHistory, messages, compactedCount: 3, workspaceFiles: [workspaceTopic],
+    const daily = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: {
+      ...emptyCueHistory, messages, compactedCount: 3, rollingSummary: "本地摘要", workspaceFiles: [workspaceTopic],
     } }));
-    expect(populatedHtml).toContain('data-testid="cue-new-topic-button"');
-    expect(populatedHtml).toContain('aria-label="开启新话题"');
-    expect(populatedHtml).toContain('title="开启新话题 (/new)"');
-    expect(populatedHtml).toContain("已整理 3 条更早对话");
-    expect(populatedHtml).not.toContain("在线 ·");
-    expect(populatedHtml).not.toContain("彻底清空历史记录");
-    expect(populatedHtml).not.toContain('role="dialog"');
-    expect(inspectorSpy.mock.lastCall?.[0]).toMatchObject({
-      workspaceFiles: [workspaceTopic], onRequestClearHistory: expect.any(Function),
-    });
+    expect(daily).toContain("聊聊电影");
+    expect(daily).not.toContain("今晚想看什么？");
+    for (const html of [empty, daily]) {
+      for (const removed of ["花 30 秒", "开启新话题", "长期摘要", "本地摘要", "指令", "影伴工作区", "档案面板", "导演回顾", "Gemini", "SOUL.md"]) {
+        expect(html).not.toContain(removed);
+      }
+      expect(html.match(/<textarea/g)).toHaveLength(1);
+      expect(html).toContain('aria-label="添加图片或字幕文件"');
+      expect(html).toContain('accept="image/jpeg,image/png,image/webp,.srt,.ass,.ssa,.vtt"');
+    }
   });
 
-  it("refreshes the workspace when confirmed history deletion also clears memories", async () => {
-    const fetchMock = vi.fn(async (url: string) => Response.json(url === "/api/cue/workspace" ? { files: [] } : { ok: true }));
-    vi.stubGlobal("fetch", fetchMock);
-    renderToStaticMarkup(createElement(CueChatClient, { initialHistory: emptyCueHistory }));
-    const clear = inspectorSpy.mock.lastCall![0].onRequestClearHistory!;
-    await clear(true);
-    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/cue/history?keepMemories=true"]);
-    await clear(false);
-    expect(fetchMock).toHaveBeenCalledWith("/api/cue/history?keepMemories=false", { method: "DELETE" });
-    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      "/api/cue/history?keepMemories=true", "/api/cue/history?keepMemories=false", "/api/cue/workspace",
-    ]);
-  });
-
-  it("merges Hermes reads and blocked writes into tool steps, and makes evolution chips open exact Markdown paths", () => {
+  it("merges Hermes reads and blocked writes into tool steps, and links changes to human-readable privacy settings", () => {
     const tool = (name: string, id: string, output: object) => ({
       type: `tool-${name}`, toolCallId: id, state: "output-available", input: {}, output,
     });
@@ -179,9 +149,7 @@ describe("CueMessageBubble & CueChatClient", () => {
       tool("manageCueFile", "deleted", { ok: true, path: "memories/obsolete.md", kind: "memory", op: "delete", changeSummary: "已删除 memories/obsolete.md" }),
       tool("updateAcquisitionPreferences", "prefs", { ok: true }),
     ] } as CueUIMessage;
-    const onOpenWorkspaceFile = vi.fn();
-    const onOpenBrain = vi.fn();
-    const props = { ...bubbleProps(message), onOpenWorkspaceFile, onOpenBrain };
+    const props = bubbleProps(message);
     const rendered = CueMessageBubble(props);
     const elements = elementTree(rendered);
     expect(elements.flatMap((el) => el.props.steps ? [el.props.steps] : [])).toEqual([[
@@ -189,20 +157,12 @@ describe("CueMessageBubble & CueChatClient", () => {
       expect.objectContaining({ id: "read", label: "查阅记忆档案", status: "done" }),
       expect.objectContaining({ id: "blocked", detail: "记忆档案已锁定，不会被自动改写。", status: "error" }),
     ]]);
-    const chips = elements.filter((el) => el.type === "button" && el.props.title);
-    expect(chips).toHaveLength(5);
-    chips.forEach((chip) => chip.props.onClick!());
-    expect(onOpenWorkspaceFile.mock.calls).toEqual([
-      ["MEMORY.md"], ["memories/slow-cinema.md"], [workspaceTopic.path], [undefined], ["MEMORY.md"],
-    ]);
-    expect(onOpenBrain).not.toHaveBeenCalled();
-    elementTree(CueMessageBubble({ ...props, onOpenWorkspaceFile: undefined })).find((el) => el.props.title === "已更新 MEMORY.md")!.props.onClick!();
-    expect(onOpenBrain).toHaveBeenCalledOnce();
     const html = renderToStaticMarkup(rendered);
-    expect(html).toContain("已更新 MEMORY.md · 记忆索引");
-    expect(html).toContain("已更新 记忆索引 (MEMORY.md)");
-    expect(html).toContain(`已新建 ${workspaceTopic.path} · ${workspaceTopic.title}`);
-    expect(html).not.toContain("已更新「记忆索引」(MEMORY.md)：已更新 MEMORY.md");
+    expect(html).toContain("已更新观影偏好");
+    expect(html).toContain("已忘记这条偏好");
+    expect(html).toContain("已更新选源偏好");
+    expect(html).toContain('href="/settings?tab=cue"');
+    for (const label of ["记忆索引", "MEMORY.md", "memories/", ".md", "SOUL"]) expect(html).not.toContain(label);
   });
 
   it("renders a media context chip above an empty composer and consumes the link without sending a message", () => {
@@ -374,7 +334,6 @@ describe("CueMessageBubble & CueChatClient", () => {
         onRetryUserChoice: noop,
         onRequestFromChoice: noop,
         onUndoMemory: noop,
-        onOpenBrain: noop,
         onRegenerate: noop,
         onDelete: noop,
         onToast: noop,
@@ -396,47 +355,6 @@ describe("CueMessageBubble & CueChatClient", () => {
     // proposeCollection card renders "保存片单" and zero legacy /spaces links
     expect(html).toContain("保存片单");
     expect(html).not.toContain("/spaces");
-  });
-
-  it("renders floating glass pills without double border-b header bar (UI-2) and passes initial workspaceFiles to CueCompanionInspector", () => {
-    inspectorSpy.mockClear();
-    const emptyHistory: CueHistoryResponse = {
-      accountId: "acct_1",
-      messages: [],
-      hasMore: false,
-      nextBeforeCursor: null,
-      recaps: [],
-      memories: [],
-      brainDocs: [],
-      workspaceFiles: [workspaceTopic],
-      drives: [],
-      activeQueueCount: 0,
-      attentionItems: [],
-      modelLabel: "Gemini",
-      compactedCount: 0,
-      rollingSummary: null,
-      isDemo: false,
-    };
-
-    const html = renderToStaticMarkup(
-      createElement(CueChatClient, {
-        initialHistory: emptyHistory,
-        initialNowIso: "2026-12-02T00:00:00.000Z",
-      }),
-    );
-
-    expect(html).toContain('aria-label="添加图片或字幕文件"');
-    expect(html).not.toContain('aria-label="打开影伴档案与记忆"');
-    expect(html).toContain('accept="image/jpeg,image/png,image/webp,.srt,.ass,.ssa,.vtt"');
-    // UI-2: floating top gradient scrim + glass pills instead of border-b top header bar
-    expect(html).toContain("pointer-events-none absolute inset-x-0 top-0");
-    expect(html).not.toContain("border-b border-[var(--m2-rule-subtle)]/70 bg-[var(--m2-paper)]/95");
-    expect(inspectorSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        open: false,
-        workspaceFiles: [workspaceTopic],
-      }),
-    );
   });
 
   it("normalizes legacy /api/muse/attachments/... and renders /api/cue/attachments/... while rejecting external/data URLs (§2.2)", () => {
@@ -493,7 +411,6 @@ describe("CueMessageBubble & CueChatClient", () => {
         onRetryUserChoice: noop,
         onRequestFromChoice: noop,
         onUndoMemory: noop,
-        onOpenBrain: noop,
         onRegenerate: noop,
         onDelete: noop,
         onToast: noop,
@@ -511,7 +428,7 @@ describe("CueMessageBubble & CueChatClient", () => {
     expect(html).not.toContain("data:image/png");
   });
 
-  it("renders floating '/' command palette (role=listbox, data-testid=cue-slash-palette) and archived segment dividers", () => {
+  it("keeps older turns accessible without teaching slash commands", () => {
     const baseHistory: CueHistoryResponse = {
       accountId: "acct_slash",
       messages: [
@@ -558,11 +475,9 @@ describe("CueMessageBubble & CueChatClient", () => {
       }),
     );
 
-    expect(htmlWithPalette).toContain('placeholder="发消息给影伴，输入 / 唤起快捷指令…"');
-    expect(htmlWithPalette).toContain('data-testid="cue-slash-palette"');
-    expect(htmlWithPalette).toContain('role="listbox"');
-    expect(htmlWithPalette).toContain('aria-selected="true"');
-    expect(htmlWithPalette).toContain("/new");
+    expect(htmlWithPalette).not.toContain("cue-slash-palette");
+    expect(htmlWithPalette).not.toContain("/new");
+    expect(htmlWithPalette).toContain("上一轮归档的最后一条回复");
     // Segment boundary divider rendered right after `arch_a1` (14:15 UTC -> 22:15 Shanghai)
     expect(htmlWithPalette).toContain('data-testid="cue-segment-divider"');
     expect(htmlWithPalette).toContain("新话题 · 22:15");
@@ -582,16 +497,5 @@ describe("CueMessageBubble & CueChatClient", () => {
     expect(unexpandedHtml).toContain('data-testid="cue-expand-archived-segment"');
     expect(unexpandedHtml).toContain("查看上一轮对话记录");
 
-    // Standalone palette highlights active index accurately
-    const allCmds = filterCueSlashCommands("/");
-    const standalonePalette = renderToStaticMarkup(
-      createElement(CueSlashCommandPalette, {
-        commands: allCmds,
-        activeIndex: 2,
-        onHoverIndex: noop,
-        onSelectCommand: noop,
-      }),
-    );
-    expect(standalonePalette).toContain('id="cue-slash-opt-memory"');
   });
 });

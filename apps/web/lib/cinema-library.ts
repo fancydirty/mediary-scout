@@ -85,7 +85,7 @@ export function isSpaceAttentionNotice(
 }
 
 /**
- * Single source of truth for top-nav `影伴` (`/cue`) attention dot across `/`, `/feed`, `/cue`, `/settings`.
+ * Single source of truth for top-nav `动态` (`/feed`) attention dot across `/`, `/feed`, `/cue`, `/settings`.
  * Lights up ONLY when at least one connected drive is frozen/offline OR there is a 7-day
  * `transfer_failed` / `foreign_work_detected` notice needing human attention.
  */

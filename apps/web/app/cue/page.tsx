@@ -34,7 +34,7 @@ async function CueSurface({
   const storageId = params?.w?.trim() || undefined;
   const [lib, initialHistory] = await Promise.all([
     getCinemaLibraryData(storageId),
-    loadCueHistoryData({ storageId }),
+    loadCueHistoryData({ storageId, daily: true }),
   ]);
   const initialNowIso = new Date().toISOString();
   return (
