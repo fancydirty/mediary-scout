@@ -169,6 +169,8 @@ export interface RunAcquisitionV2Request {
   userRequest?: {
     /** Episodes the user named or that are still pending (movie: ["MOVIE"]). Added to the need. */
     requestedEpisodes: string[];
+    /** Present on an explicit episode job. Other gaps stay with the normal patrol. */
+    episodeFiles?: ReadonlyMap<string, readonly string[]>;
     prompt: UserRequestPromptInput;
     /** Episode → link key of the copy an earlier replace run put in place (the
      *  episode_sources rows). A rejection of that episode carries the link, so the same
@@ -343,8 +345,8 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
       );
     }
   }
-  const need = request.target.kind === "tv" ? needForTvTarget(request.target) : needForMovie();
   const userRequest = request.userRequest;
+  const need = userRequest?.episodeFiles ? [] : request.target.kind === "tv" ? needForTvTarget(request.target) : needForMovie();
   const protectExisting =
     request.protectExisting && (request.protectExisting.episodes === "unknown" || request.protectExisting.episodes.length > 0)
       ? request.protectExisting
@@ -465,6 +467,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
       ? {
           replace: {
             requestedEpisodes: userRequest.requestedEpisodes,
+            ...(userRequest.episodeFiles ? { episodeFiles: userRequest.episodeFiles } : {}),
             // A message is words to read episodes from (an untagged TV message requests
             // none up front); a pending-only re-check has only its 待换 episodes.
             hasMessages: userRequest.prompt.messages.length > 0,
@@ -749,7 +752,10 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   try {
     result =
       request.target.kind === "tv"
-        ? await runTvAnimeTaskAgent({ ...common, target: stripKind(request.target) })
+        ? await runTvAnimeTaskAgent({ ...common, target: {
+            ...stripKind(request.target),
+            ...(userRequest?.episodeFiles ? { missingEpisodes: [] } : {}),
+          } })
         : await runMovieTaskAgent({ ...common, target: stripKind(request.target) });
   } catch (error) {
     didThrow = true;

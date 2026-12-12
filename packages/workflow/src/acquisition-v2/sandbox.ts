@@ -310,6 +310,7 @@ export interface TaskSandboxOptions {
    *  per-episode outcomes. Absent = the replace tools refuse. */
   replace?: {
     requestedEpisodes: string[];
+    episodeFiles?: ReadonlyMap<string, readonly string[]>;
     /** Whether the run carries at least one user message (false = a pending-only
      *  re-check of 待换 episodes). With a message and nothing requested at all,
      *  declareFinish refuses until the agent has identified at least one episode. */
@@ -476,7 +477,7 @@ export class TaskSandbox {
   /** Replace runs: every file in a target dir when the run started (the user's
    *  current copy — it must survive the run), keyed by id, with its dir label
    *  ("Season 01", or "" for the movie dir). Only these can be rejected. */
-  private readonly protectedFiles = new Map<string, { file: SimTreeFile; dirLabel: string }>();
+  private readonly protectedFiles = new Map<string, { file: SimTreeFile; dirLabel: string; season?: number }>();
   /** Episodes already reported this run, with the outcome recorded. */
   private readonly reportedEpisodes = new Map<string, "replaced" | "not_found">();
   /** Episodes the agent rejected via rejectCurrentSource (in order). */
@@ -1236,6 +1237,9 @@ export class TaskSandbox {
     // target assignments before any move.
     const seenTargetByFileId = new Map<string, string>();
     const resolved = input.moves.map((move) => {
+      if (this.replace?.episodeFiles && !this.replace.requestedEpisodes.some(code => this.seasonOfEpisode(code) === move.season)) {
+        throw new Error(`SANDBOX_NO_SEASON_DIR: season ${move.season} was not requested`);
+      }
       const targetDir = this.resolveTargetDir(move.season);
       if (!targetDir) {
         throw new Error(
@@ -1442,6 +1446,7 @@ export class TaskSandbox {
     const episodes = input.episodes ?? [];
     if (codes.length === 0 && episodes.length === 0) throw new Error("SANDBOX_MARK_EMPTY: pass codes or episodes");
     const episodeCodes = episodes.map((episode) => episode.code);
+    if (this.replace?.episodeFiles) this.assertEpisodeTokens([...codes, ...episodeCodes]);
     const movie = this.isMovieRun();
     for (const code of episodeCodes) {
       if (movie ? code !== "MOVIE" : this.seasonOfEpisode(code) === undefined) {
@@ -1788,7 +1793,7 @@ export class TaskSandbox {
     if ((!this.replace && !this.protectExistingFiles) || !this.storage) return;
     for (const [season, directoryId] of this.seasonDirs) {
       const dirLabel = `Season ${String(season).padStart(2, "0")}`;
-      for (const file of await this.listTreeOf(directoryId)) this.protectedFiles.set(file.id, { file, dirLabel });
+      for (const file of await this.listTreeOf(directoryId)) this.protectedFiles.set(file.id, { file, dirLabel, season });
     }
     if (this.movieDir !== undefined) {
       for (const file of await this.listTreeOf(this.movieDir)) {
@@ -1882,6 +1887,9 @@ export class TaskSandbox {
   private assertEpisodeTokens(episodes: string[]): void {
     const movieRun = this.isMovieRun();
     for (const episode of episodes) {
+      if (this.replace?.episodeFiles && !this.replace.requestedEpisodes.includes(episode)) {
+        throw new Error(`SANDBOX_EPISODE_NOT_REQUESTED: ${episode}`);
+      }
       if (movieRun) {
         if (episode === "MOVIE") continue;
       } else {
@@ -1980,7 +1988,12 @@ export class TaskSandbox {
     const reason = input.reason.slice(0, 200);
     const items = withFiles.flatMap((group) =>
       group.fileIds.map((id) => {
-        const { file, dirLabel: dir } = this.protectedFiles.get(id)!;
+        const { file, dirLabel: dir, season } = this.protectedFiles.get(id)!;
+        const owners = this.replace?.episodeFiles;
+        if (owners && (season !== this.seasonOfEpisode(group.episode) ||
+            (!owners.get(group.episode)?.includes(id) && [...owners.values()].some(ids => ids.includes(id))))) {
+          throw new Error(`SANDBOX_FILE_OUT_OF_SCOPE: ${id} belongs to another episode`);
+        }
         const path = dir ? `${dir}/${file.path}` : file.path;
         return {
           episode: group.episode,

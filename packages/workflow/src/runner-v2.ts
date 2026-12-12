@@ -1391,7 +1391,7 @@ export async function runReplaceRequestV2AndPersist(
       repository: input.repository,
       workflowRunId: input.workflowRun.id,
       accountId: input.accountId ?? DEFAULT_ACCOUNT_ID,
-      neededHint: Math.max(1, missing + input.userRequest.requestedEpisodes.length),
+      neededHint: Math.max(1, (input.userRequest.episodeFiles ? 0 : missing) + input.userRequest.requestedEpisodes.length),
       storage: input.storage,
     }),
     ...passthrough(input, input.seasons.map(({ season }) => season.seasonNumber)),
@@ -1418,6 +1418,12 @@ export async function runReplaceRequestV2AndPersist(
   const replaced = new Set(
     (bridged.replacement?.results ?? []).filter((r) => r.outcome === "replaced").map((r) => r.episode),
   );
+  // The bridge rebuilds episode rows from obtained codes. An exact request cannot
+  // drop a previous playback binding or rewrite metadata when nothing landed.
+  const original = new Map(input.seasons.flatMap(s => s.episodes.map(e => [e.episodeCode, e] as const)));
+  const keepUntouched = (episodes: EpisodeState[]) => input.userRequest.episodeFiles
+    ? episodes.map(e => replaced.has(e.episodeCode) ? e : original.get(e.episodeCode) ?? e)
+    : episodes;
   const heldBefore = (seasonNumber: number): ReadonlySet<string> =>
     new Set(
       (input.seasons.find((entry) => entry.season.seasonNumber === seasonNumber)?.episodes ?? [])
@@ -1464,7 +1470,7 @@ export async function runReplaceRequestV2AndPersist(
         finishedAt,
         auditEvents: [],
       },
-      episodes: primaryEpisodes,
+      episodes: keepUntouched(primaryEpisodes),
       resourceSnapshots: [],
       decisions: [],
       transferAttempts: [],
@@ -1535,7 +1541,7 @@ export async function runReplaceRequestV2AndPersist(
         startedAt: input.workflowRun.startedAt,
         auditEvents: [...input.lockAuditEvents, ...bridged.auditEvents],
       },
-      episodes: lockPrimaryEpisodes,
+      episodes: keepUntouched(lockPrimaryEpisodes),
       resourceSnapshots: bridged.resourceSnapshots,
       decisions: bridged.decisions,
       transferAttempts: bridged.transferAttempts,

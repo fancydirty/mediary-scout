@@ -271,8 +271,23 @@ export async function runQueuedReplaceRequest(
     // old tag or a 待换 row of a season untracked since would only be refused by the
     // sandbox; the stale 待换 rows are dropped for good.
     const inScope = episodeScope(movie, states);
+    // A stale explicit selection must never become an untagged "infer from prose" job.
+    const targeted = !movie && messages.length > 0 && messages.every(m => m.episodeTags.length > 0) &&
+      (queuedBy(claimed.workflowRun.auditEvents) === "user" || messages.some(isCueEpisodeMessage));
+    const explicitCue = targeted && messages.every(isCueEpisodeMessage);
+    if (targeted && !messages.some(m => m.episodeTags.some(inScope))) {
+      throw new Error("REPLACE_REQUEST_NOT_TRACKED: selected season is no longer tracked");
+    }
+    // A fill may have waited offline while another device acquired the episode.
+    // Never turn a satisfied fill into a request to reject that new copy.
+    const alreadyHere = new Set(states.flatMap(s => s.episodes.filter(e => e.obtained).map(e => e.episodeCode)));
+    const outstanding = messages.filter(m => !isCueFill(m.id) || !m.episodeTags.every(tag => alreadyHere.has(tag)));
+    if (messages.length && !outstanding.length) {
+      await repository.finishUserMessages({ runId, reply: { runId, oldFiles: [], results: [] }, now: now() });
+    }
+    messages = outstanding;
     const allPending = await repository.listPendingReplacements(work);
-    pendingRows = allPending.filter((p) => inScope(p.episode));
+    pendingRows = allPending.filter(p => inScope(p.episode) && (!explicitCue || messages.some(m => m.episodeTags.includes(p.episode))));
     const stale = allPending.filter((p) => !inScope(p.episode)).map((p) => p.episode);
     if (stale.length > 0) await repository.removePendingReplacements({ ...work, episodes: stale });
     const pending = pendingRows.map((p) => p.episode);
@@ -313,6 +328,9 @@ export async function runQueuedReplaceRequest(
     sources = await repository.listEpisodeSources(work);
     const userRequest: UserRequest = {
       requestedEpisodes,
+      ...(targeted ? { episodeFiles: new Map(states.flatMap(s => s.episodes.map(e =>
+        [e.episodeCode, e.verifiedFileIds.flatMap(id => [id, `${work.drive}::${id}`])] as const,
+      ))) } : {}),
       prompt: {
         messages: messages.map((m) => ({ body: m.body, episodeTags: m.episodeTags.filter(inScope), createdAt: m.createdAt })),
         rejected: rejected.map((r) => ({ episode: r.episode, label: r.label, sizeBytes: r.sizeBytes, reason: r.reason })),
@@ -412,7 +430,7 @@ export async function runQueuedReplaceRequest(
       workflowStatus = result.status;
       finishLockRun = result.finishLockRun;
     } else {
-      const seasons = await syncedSeasons(states, claimed.title.tmdbId, input.syncSeasonMetadata);
+      const seasons = await syncedSeasons(states, claimed.title.tmdbId, targeted ? undefined : input.syncSeasonMetadata);
       const result = await runReplaceRequestV2AndPersist({
         ...common,
         title: claimed.title,
@@ -662,6 +680,15 @@ function queuedBy(events: AuditEvent[]): ReplaceRequestOrigin {
 /** The message that named this episode, else the oldest one claimed. */
 function messageFor(messages: UserMessage[], episode: string): UserMessage | undefined {
   return messages.find((m) => m.episodeTags.includes(episode)) ?? messages[0];
+}
+
+// The mobile receiver prefixes order IDs with msg_order_. This purpose survives
+// sync, a worker restart and edits to the human-readable reason.
+function isCueFill(id: string) {
+  return id.startsWith("msg_cue_fill_") || id.startsWith("msg_order_cue_fill_");
+}
+function isCueEpisodeMessage(message: UserMessage) {
+  return isCueFill(message.id) || message.id.startsWith("msg_cue_replace_") || message.id.startsWith("msg_order_cue_replace_");
 }
 
 /** The per-account options the runners take, present only when resolved. */
