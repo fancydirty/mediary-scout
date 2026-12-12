@@ -274,7 +274,7 @@ export function CurationStream({
             </h2>
             {!isDemo && edition?.source === "fallback" ? (
               <span className="text-xs text-[var(--m2-ink-3)]">
-                根据片库推荐
+                Cue 暂未选出新片，先看看相关作品
               </span>
             ) : null}
           </div>

@@ -91,7 +91,9 @@ export const CUE_ANSWER_PREFIX = "cue:lookup:reply:v1:";
 export const CUE_QUERY_TTL = 60_000;
 export const cueQueryKey = (id: string) => CUE_QUERY_PREFIX + id;
 export const cueAnswerKey = (id: string) => CUE_ANSWER_PREFIX + id;
-export interface CueQuery extends CueLookup {
+export interface CueQuery extends Omit<CueLookup, "episodeNumber"> {
+  /** Omitted means the primary should resolve the latest airing in this season. */
+  episodeNumber?: number | undefined;
   hostId: string;
   requestId: string;
   sentAt: number;
@@ -104,14 +106,19 @@ export function parseCueQuery(value: unknown, hostId: string, now: number): CueQ
   const v = json(value);
   if (!v || v.hostId !== hostId || !positive(v.sentAt) || v.sentAt > now + 5000 || now - v.sentAt > CUE_QUERY_TTL ||
     typeof v.requestId !== "string" || !/^[A-Za-z0-9_-]{8,80}$/.test(v.requestId) ||
-    !positive(v.tmdbId) || (v.mediaType !== "tv" && v.mediaType !== "anime") || !isCueEpisode(v)) return null;
+    !positive(v.tmdbId) || (v.mediaType !== "tv" && v.mediaType !== "anime") ||
+    !positive(v.seasonNumber, 99) || (v.episodeNumber !== undefined && !positive(v.episodeNumber, 9999))) return null;
   const { sentAt, requestId, tmdbId, mediaType, seasonNumber, episodeNumber } = v as CueQuery;
-  return { hostId, sentAt, requestId, tmdbId, mediaType, seasonNumber, episodeNumber };
+  return { hostId, sentAt, requestId, tmdbId, mediaType, seasonNumber, ...(episodeNumber ? { episodeNumber } : {}) };
 }
-export function readCueAnswer(value: unknown, request: CueQuery): CueLookupResult | null {
+export type CueAnswer = CueLookupResult | { error: "unknown_episode" | "unavailable" };
+export function readCueAnswer(value: unknown, request: CueQuery): CueAnswer | null {
   const v = json(value);
   if (!v || v.requestId !== request.requestId || v.tmdbId !== request.tmdbId || v.mediaType !== request.mediaType ||
-    !sameCueEpisode(v, request) || !positive(v.checkedAt) || Math.abs(v.checkedAt - request.sentAt) > CUE_QUERY_TTL ||
+    v.seasonNumber !== request.seasonNumber || (request.episodeNumber !== undefined && v.episodeNumber !== request.episodeNumber) ||
+    !positive(v.checkedAt) || v.checkedAt < request.sentAt - 5000 || v.checkedAt > request.sentAt + CUE_QUERY_TTL) return null;
+  if (v.error === "unknown_episode" || v.error === "unavailable") return { error: v.error };
+  if (!positive(v.episodeNumber, 9999) || (v.playable && !v.obtained) ||
     !["found", "empty", "inconclusive", "unconfigured", "unavailable", "offline", "unknown_episode"].includes(v.status) ||
     ![v.aired, v.obtained, v.playable, v.busy].every(b => typeof b === "boolean") ||
     !Number.isSafeInteger(v.count) || v.count < 0 || (v.status === "found") !== (v.count > 0)) return null;

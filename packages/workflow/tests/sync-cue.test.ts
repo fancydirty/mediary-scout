@@ -19,6 +19,20 @@ describe("portable Cue contracts", () => {
     }
     expect(parseCueIntent("不是结构化结果", context)).toEqual({ action: "none" });
   });
+  it("lets only the primary resolve the latest episode and preserves an unknown state", () => {
+    const { episodeNumber: _, ...latest } = request;
+    expect(parseCueQuery(JSON.stringify(latest), request.hostId, request.sentAt)).toEqual(latest);
+    expect(parseCueQuery(JSON.stringify({ ...request, episodeNumber: 0 }), request.hostId, request.sentAt)).toBeNull();
+    const result = JSON.stringify({ ...reply, episodeNumber: 11 });
+    expect(readCueAnswer(result, latest)).toMatchObject({ episodeNumber: 11, count: 1 });
+    expect(readCueAnswer(result, request)).toBeNull();
+    for (const other of [{ seasonNumber: 1 }, { episodeNumber: 0 }, { episodeNumber: undefined }, { obtained: false, playable: true }]) {
+      expect(readCueAnswer(JSON.stringify({ ...reply, ...other }), latest)).toBeNull();
+    }
+    const error = { ...latest, checkedAt: request.sentAt + 80, error: "unavailable" };
+    expect(readCueAnswer(JSON.stringify(error), latest)).toEqual({ error: "unavailable" });
+    expect(readCueAnswer(JSON.stringify(error), request)).toBeNull();
+  });
   it("checks host, freshness, episode and request binding and projects only safe result fields", () => {
     const raw = JSON.stringify({ ...request, notes: "不能离开本机" });
     expect(parseCueQuery(raw, request.hostId, request.sentAt)).toEqual(request);

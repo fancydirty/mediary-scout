@@ -636,8 +636,7 @@ async function answerCueQueries(ctx: AccountContext, config: LocalConfig) {
     const { raw, config: live } = await readConfig(ctx);
     if (!raw || !sameGroup(live, config)) return changed;
     const reply = "checkedAt" in result ? result : { tmdbId: query.tmdbId, mediaType: query.mediaType,
-      seasonNumber: query.seasonNumber, episodeNumber: query.episodeNumber, status: result.status, checkedAt: Date.now(),
-      count: 0, busy: false, obtained: false, playable: false, aired: false };
+      seasonNumber: query.seasonNumber, episodeNumber: query.episodeNumber, error: result.status, checkedAt: Date.now() };
     const clock = live.hlc && live.hlc > (prev?.hlc ?? "") ? live.hlc : prev?.hlc;
     await commitRuntimeRecord({ ...ctx, expectedConfig: raw, coll: "setting", prior, remoteRev: prior?.remoteRev ?? 0,
       acknowledged: false, envelope: { logicalKey, deviceId: config.deviceId, deleted: false,

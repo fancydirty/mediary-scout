@@ -987,7 +987,8 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
         }),
       ),
     );
-    expect(fallbackHtml).toContain("基础关联简版 · 配置可用 AI 模型后解锁深度策展");
+    expect(fallbackHtml).toContain("Cue 暂未选出新片，先看看相关作品");
+    expect(fallbackHtml).not.toContain("配置可用 AI 模型");
   });
 
   it("invalidates legacy pre-1.7-F or yesterday cached editions while serving today's LLM edition in 0ms", async () => {

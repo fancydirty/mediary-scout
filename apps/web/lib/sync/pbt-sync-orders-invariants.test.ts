@@ -534,7 +534,7 @@ describe("Mediary sync group across real SQLite replicas", () => {
     } });
     const query = { tmdbId: snap.title.tmdbId, mediaType: "tv" as const, seasonNumber: 1, episodeNumber: 1, hostId: config.deviceId,
       sentAt: Date.now(), requestId: "lookup-test-1" };
-    const submit = (payload: typeof query) => authorReplicaRecord({ store, deviceId, coll: "setting", logicalKey: cueQueryKey(deviceId),
+    const submit = (payload: Omit<typeof query, "episodeNumber"> & { episodeNumber?: number }) => authorReplicaRecord({ store, deviceId, coll: "setting", logicalKey: cueQueryKey(deviceId),
       payload: { value: JSON.stringify(payload) } });
     await submit(query);
     await sync();
@@ -552,6 +552,16 @@ describe("Mediary sync group across real SQLite replicas", () => {
     expect(await a.cycle()).toMatchObject({ ok: true });
     await sync();
     expect((await adapter.getLocalRecord("setting", cueAnswerKey(deviceId)))?.remoteRev).toBe(answer!.remoteRev);
+    const { episodeNumber: _, ...withoutEpisode } = query;
+    const latest = { ...withoutEpisode, requestId: "lookup-newest", sentAt: Date.now() };
+    await submit(latest);
+    await sync();
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    await sync();
+    const updated = await adapter.getLocalRecord("setting", cueAnswerKey(deviceId));
+    expect(snap.season.latestAiredEpisode).toBeGreaterThan(1);
+    expect(readCueAnswer((updated!.envelope.payload as {value: string}).value, latest))
+      .toMatchObject({ seasonNumber: 1, episodeNumber: snap.season.latestAiredEpisode });
     expect(await a.active()).toEqual([]);
     expect(await a.ticket("acquire:115:shared:tv:" + snap.title.tmdbId)).toBeFalsy();
     expect(await a.repo.listUserMessages({ accountId: a.accountId, drive, titleKey: snap.title.id })).toEqual([]);
