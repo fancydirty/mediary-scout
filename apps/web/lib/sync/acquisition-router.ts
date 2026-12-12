@@ -249,7 +249,7 @@ export async function renewHeldTicket(runtime: OrderRuntime, key: string, held: 
 }
 
 export async function reconcileOrderTickets(runtime: OrderRuntime): Promise<boolean> {
-  let completed = false;
+  let publish = false;
   for (const [key, held] of Object.entries(await runtime.held())) {
     if (held.retryAfterRefresh) {
       await requeueHeldOrder(runtime, key, held);
@@ -272,7 +272,7 @@ export async function reconcileOrderTickets(runtime: OrderRuntime): Promise<bool
         await runtime.forgetHeld(key, held.claimNonce);
       }
     } else if (status === "completed" || status === "succeeded") {
-      completed = await settle(runtime, key, held.claimNonce, "done", "completed", "已完成获取", held.workflowRunId) || completed;
+      publish = await settle(runtime, key, held.claimNonce, "done", "completed", "已完成获取", held.workflowRunId) || publish;
     } else {
       const drive = snap?.connectedStorageId && (await runtime.repo.listConnectedStorages(runtime.accountId)).find(d => d.id === snap.connectedStorageId);
       const code = status === "no_coverage" || snap?.workflowRun.auditEvents.some(e => /no_coverage/.test(e.type)) ? "no_coverage"
@@ -282,7 +282,7 @@ export async function reconcileOrderTickets(runtime: OrderRuntime): Promise<bool
     }
   }
   const self = runtime.roster.find(d => d.deviceId === runtime.deviceId);
-  if (self?.role !== "primary" || self.platformKind === "mobile" || self.evictedAt != null || !self.acquireTargets.length) return completed;
+  if (self?.role !== "primary" || self.platformKind === "mobile" || self.evictedAt != null || !self.acquireTargets.length) return publish;
   for (const row of await records(runtime)) {
     const pending = localTicket(row);
     if (!pending || (pending.state !== "queued" && pending.state !== "claimed")) continue;
@@ -305,9 +305,14 @@ export async function reconcileOrderTickets(runtime: OrderRuntime): Promise<bool
       if (ticket.targetDeviceId !== self.deviceId && !(preferred && (ticket.targetDeviceId === null || targetOfflinePastGrace))) return { result: false };
       return { write: claim(ticket, self.deviceId, now), hold: true };
     }, { row, ticket: pending });
-    if ("updated" in result && result.updated.state === "claimed") await executeClaim(runtime, row.logicalKey, result.updated, () => runtime.execute(result.updated));
+    if ("updated" in result && result.updated.state === "claimed") {
+      const local = await executeClaim(runtime, row.logicalKey, result.updated, () => runtime.execute(result.updated));
+      // The ticket CAS publishes ownership only. Include the newly queued run
+      // and its title in this cycle, before the next phone refresh.
+      if ((local.status === "queued" || local.status === "retried") && local.workflowRunId) publish = true;
+    }
   }
-  return completed;
+  return publish;
 }
 
 export async function cancelOrder(runtime: OrderRuntime, key: string) {

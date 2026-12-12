@@ -5,7 +5,7 @@ import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEpisodeStates, reserveMovie, SqliteWorkflowRepository, type WorkflowRepository } from "@media-track/workflow";
 import { loadCueWorkspace, editWorkspaceFromUser } from "../cue/cue-workspace";
-import { authorCueMemory, checkCueMemoryReceipts, ACQUIRE_TICKET_TTL_MS, authorReplicaRecord, base64UrlToBytes, buildMobileAcquireOrder, casLeaseRecord, cueAnswerKey, cueQueryKey,
+import { MOBILE_ACTIVE_RUNS_SETTING_KEY, parseMobileActiveRuns, authorCueMemory, checkCueMemoryReceipts, ACQUIRE_TICKET_TTL_MS, authorReplicaRecord, base64UrlToBytes, buildMobileAcquireOrder, casLeaseRecord, cueAnswerKey, cueQueryKey,
   deriveDeviceSlot, deriveEntityKey, deriveVaultKeys, EnvelopeReplicaAdapter, readCueAnswer, runSyncCycle,
   MediarySyncHttpClient, msgLogicalKey, PRESENCE_ONLINE_WINDOW_MS, type AcquireTicketPayload } from "@media-track/workflow/sync";
 import { createMemoryReplicaStore } from "../../../../packages/workflow/src/mobile-testing/index.js";
@@ -343,6 +343,13 @@ describe("Mediary sync group across real SQLite replicas", () => {
       expect(await a.repo.getAccountSetting(a.accountId, "title_intent_note:movie:1311031")).toContain("只要原声");
       expect(await b.repo.getAccountSetting(b.accountId, "title_intent_note:movie:1311031")).toBeNull();
     }
+    // The phone's first read after the claim must already know the actual phase.
+    // Otherwise it shows an empty poster and treats a queued run as fetching.
+    expect(await b.cycle()).toMatchObject({ ok: true });
+    const active = await b.repo.getSyncStateRecord({ accountId: b.accountId, coll: "setting", logicalKey: MOBILE_ACTIVE_RUNS_SETTING_KEY });
+    const published = parseMobileActiveRuns(JSON.parse(active!.envelopeJson).payload.value);
+    const runId = (await a.active())[0]!.workflowRun.id;
+    expect(published?.runs).toContainEqual(expect.objectContaining({ runId, phase: "queued", status: "queued" }));
     await a.settle();
     expect(await b.cycle()).toMatchObject({ ok: true, status: { orders: [expect.objectContaining({ state: "done", message: "已完成获取" })] } });
     if (op === "movie") expect((await b.repo.listTrackedSeasonStates(b.accountId))[0]?.episodes).toMatchObject([{ obtained: true, verifiedFileIds: ["12345"] }]);
@@ -800,7 +807,7 @@ describe("Mediary sync group across real SQLite replicas", () => {
     expect(await casLeaseRecord({ client, keys, deviceId: config.deviceId, logicalKey, expectedRev: 0, next: { payload: ticket } }))
       .toMatchObject({ ok: true });
     const ek = await deriveEntityKey(keys.kId, "lease", logicalKey);
-    let published = false, refreshes = 0;
+    let published = false, refreshes = 0, queuedPublications = 0;
     fetch.mockImplementation(async (input, init) => {
       const url = String(input);
       if (!published && init?.method === "PUT" && url.endsWith(`/records/lease/${ek}`)) {
@@ -810,14 +817,20 @@ describe("Mediary sync group across real SQLite replicas", () => {
         expect(await b.cycle()).toMatchObject({ ok: true });
       }
       if (published && url.includes("/changes?") && new Headers(init?.headers).get("X-Mediary-Device") === aSlot) {
-        refreshes++;
-        if (failFirstRefresh && refreshes === 1) throw new Error("Network unavailable");
+        // The single pre-queue retry resolves the missing message. The later
+        // pass must only occur once a local run actually exists to publish.
+        if ((await a.active()).length) queuedPublications++;
+        else {
+          refreshes++;
+          if (failFirstRefresh && refreshes === 1) throw new Error("Network unavailable");
+        }
       }
       return fixture.transport(input, init);
     });
     const first = await a.cycle();
     expect(published).toBe(true);
     expect(refreshes).toBe(1);
+    expect(queuedPublications).toBe(failFirstRefresh ? 0 : 1);
     if (failFirstRefresh) {
       expect(first).toMatchObject({ ok: false, code: "remote_unreachable" });
       expect(await a.repo.listUserMessages(aWork)).toEqual([older]);

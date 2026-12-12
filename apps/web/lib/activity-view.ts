@@ -1,9 +1,6 @@
 import {
   DEFAULT_ACCOUNT_ID,
   isUserVisibleWorkflowKind,
-  isCueEpisodeMessage,
-  isCueFill,
-  userMessageDrive,
   landedSize,
   type MediaType,
   type NotificationReport,
@@ -13,6 +10,7 @@ import {
   type WorkflowRepository,
   type WorkflowRunProgress,
 } from "@media-track/workflow";
+import { replacementTarget } from "./replacement-target";
 import { activeRunLabel, distinctSeasons, seasonLabelText } from "./activity-season-label";
 import { collapseToRanges, formatDisplayEpisodeCode, parseDisplaySeasonNumber, parseEpisodeCodeParts, reportedMissingEpisodes } from "./episode-ranges";
 import { buildNotificationDriveLookups, hasLandedContent, resolveDestinationDriveLabels } from "./notification-drive-labels";
@@ -194,26 +192,8 @@ export async function getActivityView(input: {
     // A replace run covers the whole title; its snapshot is only the lock season's
     // (an S02E01 request would read 「第 1 季」 with S01's missing count).
     const titleLevel = snapshot.workflowRun.kind === "replace_request";
-    let requestLabel: string | undefined;
-    let requestSeason: number | undefined;
-    if (titleLevel && snapshot.title.type !== "movie" && input.repository.listUserMessages) {
-      const messages = (await input.repository.listUserMessages({
-        accountId: snapshot.accountId ?? input.accountId ?? DEFAULT_ACCOUNT_ID,
-        drive: userMessageDrive(snapshot.connectedStorageId),
-        titleKey: snapshot.title.id,
-      })).filter(m => status === "queued" ? m.status === "pending" :
-        m.status === "processing" && m.runId === snapshot.workflowRun.id);
-      const first = messages[0];
-      if (first && isCueEpisodeMessage(first) && first.episodeTags.length === 1 &&
-          messages.every(m => isCueEpisodeMessage(m) && m.episodeTags.length === 1 &&
-            m.episodeTags[0] === first.episodeTags[0] && isCueFill(m.id) === isCueFill(first.id))) {
-        const target = parseEpisodeCodeParts(first.episodeTags[0]!);
-        if (target.seasonNumber && target.episodeNumber) {
-          requestSeason = target.seasonNumber;
-          requestLabel = `第 ${target.seasonNumber} 季第 ${target.episodeNumber} 集 · ${isCueFill(first.id) ? "补集" : "换源"}`;
-        }
-      }
-    }
+    const request = titleLevel ? await replacementTarget(input.repository,
+      snapshot.accountId ?? input.accountId ?? DEFAULT_ACCOUNT_ID, snapshot) : null;
     const missingCount = titleLevel
       ? 0
       : snapshot.episodes.filter((episode) => episode.airStatus === "aired" && !episode.obtained).length;
@@ -232,7 +212,7 @@ export async function getActivityView(input: {
       queuePosition: status === "queued" && queueIndex >= 0 ? queueIndex + 1 : null,
       missingCount,
       progress: snapshot.workflowRun.progress ?? null,
-      ...(requestLabel && requestSeason ? { requestLabel, requestSeason } : {}),
+      ...(request && { requestLabel: request.label, requestSeason: request.seasonNumber }),
     };
   }));
 

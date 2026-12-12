@@ -13,6 +13,7 @@ import { feedTitleKey, indexBackdrops, readFeedEnrichment, tmdbArtworkPath } fro
 import { buildEpisodeAirDateLookup, buildFeedTimelineDays, shanghaiDateKeyFromIso } from "../feed/feed-server-data";
 import { buildNotificationDriveLookups, hasLandedContent } from "../notification-drive-labels";
 import { getAccountScopedSettings, LAST_SWEEP_COMPLETED_AT_SETTING_KEY, LLM_BASE_URL_SETTING_KEY, resolveAgentModelConfig } from "../workflow-runtime";
+import { replacementTarget } from "../replacement-target";
 import { portableDriveKey } from "./drive-policy";
 
 const DAY_MS = 86_400_000;
@@ -153,8 +154,9 @@ async function buildFeed(repo: WorkflowRepository, accountId: string, storages: 
   return digest;
 }
 
-function runToItem(row: WorkflowRunActivity, drives: ReadonlyMap<string, ConnectedStorage>, labels: ReadonlyMap<string, string>): MobileActiveRunItem | null {
-  const { workflowRun: run, title, seasonNumber, connectedStorageId } = row;
+function runToItem(row: WorkflowRunActivity, drives: ReadonlyMap<string, ConnectedStorage>, labels: ReadonlyMap<string, string>,
+  seasonNumber: number | null): MobileActiveRunItem | null {
+  const { workflowRun: run, title, connectedStorageId } = row;
   if (!eligibleId(title.tmdbId) || run.status === "reserved") return null;
   const drive = connectedStorageId ? drives.get(connectedStorageId) : undefined;
   const status = run.status === "partial" ? "failed" : run.status;
@@ -179,7 +181,11 @@ async function buildRuns(repo: WorkflowRepository, accountId: string, storages: 
   const rows = await repo.listWorkflowRunActivity({ accountId, finishedSince, limit: MAX_RUNS });
   const drives = new Map(storages.map(d => [d.id, d]));
   const { driveLabelById } = buildNotificationDriveLookups(storages);
-  const runs = rows.flatMap(row => runToItem(row, drives, driveLabelById) ?? []);
+  const runs = (await Promise.all(rows.map(async row => {
+    const season = row.workflowRun.kind === "replace_request"
+      ? (await replacementTarget(repo, accountId, row))?.seasonNumber ?? null : row.seasonNumber;
+    return runToItem(row, drives, driveLabelById, season);
+  }))).filter(item => item !== null);
   const active = (r: MobileActiveRunItem) => r.status === "queued" || r.status === "running";
   const payload: MobileActiveRunsPayload = { v: 1, updatedAt: null, runs: runs.sort((a, b) => +active(b) - +active(a) ||
     compareText(b.updatedAt, a.updatedAt) || compareText(a.runId, b.runId)) };
