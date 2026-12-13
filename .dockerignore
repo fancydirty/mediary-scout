@@ -3,6 +3,9 @@ node_modules
 .next
 **/.next
 **/dist
+apps/desktop/dist-app
+apps/desktop/.player
+scratchpad
 .git
 .github
 .env

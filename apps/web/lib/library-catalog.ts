@@ -1,3 +1,4 @@
+import { episodeInSeason } from "./episode-continuation";
 import { titleLogicalKey, toMediaNamespace } from "@media-track/workflow/sync";
 import {
   DRIVE_ORDER_SETTING_KEY,
@@ -427,10 +428,16 @@ async function detailSourceInventory(
   });
 }
 
+interface DetailOptions {
+  allowProxyStreams?: boolean;
+  /** Direct play uses only the tracked seasons. Browsing still discovers new ones. */
+  playbackOnly?: boolean;
+}
+
 export async function getTitleHubView(
   tmdbId: number,
   storageId?: string,
-  options?: { allowProxyStreams?: boolean },
+  options?: DetailOptions,
 ): Promise<TitleHubView | null> {
   const allowProxyStreams = options?.allowProxyStreams ?? true;
   const repository = getWorkflowRepository();
@@ -440,7 +447,7 @@ export async function getTitleHubView(
     // tv AND anime are season-shaped detail pages; only movies are excluded.
     (state) => state.title.tmdbId === tmdbId && state.title.type !== "movie",
   );
-  const target = await seriesTargetFor(tmdbId);
+  const target = options?.playbackOnly && trackedStates.length > 0 ? null : await seriesTargetFor(tmdbId);
   if (trackedStates.length === 0 && target === null) {
     return null;
   }
@@ -534,8 +541,8 @@ export async function getTitleHubView(
       const totalEpisodes = tracked.season.totalEpisodes;
       const latestAiredEpisode = tracked.season.latestAiredEpisode;
       const airedCount = Math.min(latestAiredEpisode, totalEpisodes);
-      const obtainedCount = episodesWithBadges.filter((ep) => ep.obtained).length;
-      const allAiredObtained = totalEpisodes > 0 && latestAiredEpisode >= totalEpisodes && obtainedCount >= airedCount;
+      const { count: obtainedCount, missing } = seriesCoverage(episodesWithBadges, seasonNumber, airedCount);
+      const allAiredObtained = totalEpisodes > 0 && latestAiredEpisode >= totalEpisodes && !missing;
       const allCompleted = seasonGroup.every((s) => s.season.status === "completed");
       seasons.push({
         seasonNumber,
@@ -544,7 +551,7 @@ export async function getTitleHubView(
         tracked: true,
         status: allCompleted || allAiredObtained ? "completed" : "active",
         obtainedCount,
-        missingAiredCount: episodesWithBadges.filter((ep) => !ep.obtained && ep.displayState === "missing_aired").length,
+        missingAiredCount: missing,
         trackedSeasonId: tracked.season.id,
         episodes: episodesWithBadges,
       });
@@ -591,7 +598,7 @@ export async function getDetailView(
   tmdbId: number,
   storageId?: string,
   typeHint?: "movie" | "tv" | "anime",
-  options?: { allowProxyStreams?: boolean },
+  options?: DetailOptions,
 ): Promise<DetailView | null> {
   const allowProxyStreams = options?.allowProxyStreams ?? true;
   const repository = getWorkflowRepository();
@@ -599,7 +606,7 @@ export async function getDetailView(
   await ensureDemoSeeded(repository);
   const now = new Date().toISOString();
 
-  if (typeHint === "tv" || typeHint === "anime") return getTitleHubView(tmdbId, storageId, { allowProxyStreams });
+  if (typeHint === "tv" || typeHint === "anime") return getTitleHubView(tmdbId, storageId, options);
 
   const trackedForTitle = (await repository.listTrackedSeasonStates(scope)).filter(
     (state) => state.title.tmdbId === tmdbId,
@@ -649,7 +656,7 @@ export async function getDetailView(
   };
 
   if (typeHint === "movie") return untrackedMovie();
-  return await getTitleHubView(tmdbId, storageId, { allowProxyStreams }) ?? untrackedMovie();
+  return await getTitleHubView(tmdbId, storageId, options) ?? untrackedMovie();
 }
 
 function movieHubViewFromTitle(
@@ -761,6 +768,21 @@ export async function queueRemainingSeasonsLocal(tmdbId: number, storageId: stri
   };
 }
 
+/** Count a numbered episode once across drives. Extra, unaired files are part
+ * of the library, but cannot fill a different slot in this season or another. */
+function seriesCoverage(episodes: readonly { episodeCode: string; obtained: boolean }[], season: number, aired: number) {
+  const numbers = new Set<number>();
+  let covered = 0;
+  for (const ep of episodes) {
+    if (!ep.obtained) continue;
+    const n = episodeInSeason(ep.episodeCode, season);
+    if (n === null || numbers.has(n)) continue;
+    numbers.add(n);
+    if (n <= aired) covered++;
+  }
+  return { count: numbers.size, missing: Math.max(0, aired - covered) };
+}
+
 export interface LibraryWallEntry {
   tmdbId: number;
   title: string;
@@ -770,6 +792,7 @@ export interface LibraryWallEntry {
   seasonCount: number;
   obtainedEpisodes: number;
   totalAiredEpisodes: number;
+  missingAiredCount?: number;
   /** Full season episode count (sum across seasons) — the "9" in 已获取/已播/共 6/6/9. */
   totalEpisodes: number;
   /** Set for an unreleased (reserved) movie; drives the 预定 badge + air date. */
@@ -818,6 +841,7 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
     }
     let obtained = 0;
     let aired = 0;
+    let missing = 0;
     let total = 0;
     let anyActive = false;
     // Group by seasonNumber so a season split across multiple drives is counted once,
@@ -835,18 +859,15 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
       const seasonAired = Math.min(primary.season.latestAiredEpisode, primary.season.totalEpisodes);
       aired += seasonAired;
       total += primary.season.totalEpisodes;
-      const obtainedCodes = new Set<string>();
-      for (const s of seasonStates) {
-        for (const ep of s.episodes) {
-          if (ep.obtained) obtainedCodes.add(ep.episodeCode);
-        }
-      }
-      const seasonObtained = obtainedCodes.size;
-      obtained += seasonObtained;
-      const allAiredObtained =
-        primary.season.totalEpisodes > 0 &&
+      const episodes = seasonStates.flatMap(state => state.episodes);
+      const coverage = title.type === "movie"
+        ? { count: Number(episodes.some(ep => ep.obtained)), missing: 0 }
+        : seriesCoverage(episodes, primary.season.seasonNumber, seasonAired);
+      obtained += coverage.count;
+      missing += coverage.missing;
+      const allAiredObtained = primary.season.totalEpisodes > 0 &&
         primary.season.latestAiredEpisode >= primary.season.totalEpisodes &&
-        seasonObtained >= seasonAired;
+        (title.type === "movie" ? coverage.count >= seasonAired : !coverage.missing);
       if (!allAiredObtained && seasonStates.some((s) => s.season.status === "active")) {
         anyActive = true;
       }
@@ -865,7 +886,8 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
       totalAiredEpisodes: aired,
       totalEpisodes: total,
       releaseDate: title.releaseDate ?? null,
-      state: libraryWallState({ obtained, aired, anyActive, unreleased }),
+      ...(title.type !== "movie" ? { missingAiredCount: missing } : {}),
+      state: libraryWallState({ obtained: title.type === "movie" ? obtained : aired - missing, aired, anyActive, unreleased }),
       airing: libraryWallAiring({ anyActive, unreleased }),
     });
   }

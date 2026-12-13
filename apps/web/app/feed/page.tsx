@@ -36,7 +36,6 @@ async function FeedSurface() {
   return (
     <CinemaShell
       active="feed"
-      libraryCount={data.libraryCount}
       hasSpaceAttention={data.hasSpaceAttention}
       accountSlot={
         <Suspense fallback={null}>

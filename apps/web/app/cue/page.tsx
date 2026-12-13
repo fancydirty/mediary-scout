@@ -5,7 +5,7 @@ import { connection } from "next/server";
 import { AccountIdentityLoader } from "../../components/account-identity-loader";
 import { CinemaShell } from "../../components/cinema-shell";
 import { CueChatClient } from "../../components/cue/cue-chat-client";
-import { getCinemaLibraryData } from "../../lib/cinema-library";
+import { getHasSpaceAttention } from "../../lib/cinema-library";
 import { loadCueHistoryData } from "../../lib/cue/history-loader";
 
 export default function CuePage({
@@ -35,8 +35,8 @@ async function CueSurface({
   const params = searchParams ? await searchParams : undefined;
   const storageId = params?.w?.trim() || undefined;
   const allowProxyStreams = !isRemoteRequest(await headers());
-  const [lib, initialHistory] = await Promise.all([
-    getCinemaLibraryData(storageId),
+  const [hasSpaceAttention, initialHistory] = await Promise.all([
+    getHasSpaceAttention(storageId),
     loadCueHistoryData({ storageId, daily: true, allowProxyStreams }),
   ]);
   const initialNowIso = new Date().toISOString();
@@ -44,8 +44,7 @@ async function CueSurface({
     <CinemaShell
       active="cue"
       storageId={storageId}
-      libraryCount={lib.libraryCount}
-      hasSpaceAttention={lib.hasSpaceAttention}
+      hasSpaceAttention={hasSpaceAttention}
       accountSlot={
         <Suspense fallback={null}>
           <AccountIdentityLoader />

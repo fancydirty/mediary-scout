@@ -14,6 +14,7 @@ import {
   hashPassword,
   loadVirtualEmbyPlayableCounts,
   normalizeSubtitleScopeKey,
+  resolveScopedPlayback,
   regenerateVirtualEmbyToken,
   setVirtualEmbyEnabled,
   subtitleDefaultsSettingKey,
@@ -248,6 +249,32 @@ function statusOf(res: Awaited<ReturnType<typeof handleVirtualEmbyRequest>>): nu
 }
 
 describe("Virtual Emby Server", () => {
+  it("uses a per-item ticket for the local player with the server off, including proxy and failover", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repository);
+    await setVirtualEmbyEnabled(repository, false);
+    const ctx: VirtualEmbyContext = {
+      repository,
+      resolveDownloadLink: vi.fn(async ({ fileId, storage }) => ({
+        url: "https://media.example/" + fileId, headers: {}, supportsRedirect: storage.provider === "pan115",
+      })),
+    };
+    const itemId = "mov_550";
+    const ticket = createVirtualEmbyPlaybackToken({ masterToken: ownerToken, itemId, accountId: DEFAULT_ACCOUNT_ID });
+    expect(await resolveScopedPlayback({ itemId, ticket }, ctx)).toMatchObject({ kind: "redirect", location: "https://media.example/f_115_fc" });
+    expect(await resolveScopedPlayback({ itemId, ticket, mediaSourceId: encodeEmbyMediaSourceId("cs_quark", "f_qk_fc") }, ctx))
+      .toMatchObject({ kind: "proxy", fileId: "f_qk_fc" });
+    expect(await resolveScopedPlayback({ itemId, ticket, excludeCopyKeys: new Set(["cs_115::f_115_fc"]) }, ctx))
+      .toMatchObject({ kind: "proxy", fileId: "f_qk_fc" });
+    expect(statusOf(await handleVirtualEmbyRequest(makeReq("GET", "/System/Info/Public"), ctx))).toBe(404);
+    expect(statusOf(await handleVirtualEmbyRequest(makeReq("GET", "/Videos/mov_550/stream", { token: ticket }), ctx))).toBe(404);
+    expect(statusOf(await resolveScopedPlayback({ itemId: "mov_551", ticket }, ctx))).toBe(401);
+    expect(statusOf(await resolveScopedPlayback({ itemId, ticket: ownerToken }, ctx))).toBe(401);
+    await regenerateVirtualEmbyToken(repository, DEFAULT_ACCOUNT_ID);
+    expect(statusOf(await resolveScopedPlayback({ itemId, ticket }, ctx))).toBe(401);
+    expect(ctx.resolveDownloadLink).toHaveBeenCalledTimes(3);
+  });
+
   it("returns 404 for all endpoints when disabled", async () => {
     const repo = new InMemoryWorkflowRepository();
     const res = await handleVirtualEmbyRequest(makeReq("GET", "/System/Info/Public"), {

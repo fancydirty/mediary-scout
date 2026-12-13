@@ -177,6 +177,25 @@ describe("Theater playback and acquisitions", () => {
     expect(overlay.closeMediaSheet).not.toHaveBeenCalled();
   });
 
+  it("opens the desktop player directly from the primary action and the rail, with a private stream per episode", async () => {
+    const playWithMpv = vi.fn(async () => ({ ok: true }));
+    Object.assign(window, { mediaryDesktop: { isDesktop: true, isMpvAvailable: async () => ({available:true}), playWithMpv } });
+    const payload = { ...makePayload("tv"), virtualEmbyEnabled: false, desktopPlayback: true };
+    const details = await open(payload);
+    expect(playerElement(details)).toBeUndefined();
+    expect(playWithMpv).not.toHaveBeenCalled();
+    click(details, "播放 · 第 1 季第 1 集");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(playWithMpv).toHaveBeenCalledWith(expect.objectContaining({
+      url: "http://localhost/api/playback/local/ep_tv_42_1_1?ticket=tok1&MediaSourceId=a",
+      queue: [expect.objectContaining({url: "http://localhost/api/playback/local/ep_tv_42_1_2?ticket=tok2&MediaSourceId=a"})],
+    }));
+    expect(playerElement(renderSheet())).toBeUndefined();
+    await open(payload, {autoPlay: true, seasonNumber: 1, episodeNumber: 1});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(playWithMpv).toHaveBeenCalledTimes(2);
+  });
+
   it("reserves unreleased movies and does not submit again while waiting for release", async () => {
     const payload = makePayload("movie", false);
     if (payload.view.kind !== "movie") throw Error();
@@ -196,6 +215,8 @@ describe("Theater playback and acquisitions", () => {
     await open(payload, { autoPlay: true, seasonNumber: 1, episodeNumber: 2 });
     expect(playerElement(renderSheet())).toBeUndefined();
     expect(overlay.showToast).toHaveBeenCalledWith(expect.stringContaining("选择分集"));
+    expect(fetchMock.mock.calls.map(([url]) => url).filter(url => String(url).includes("/api/media/")))
+      .toEqual(["/api/media/42?t=tv&intent=play", "/api/media/42?t=tv"]);
   });
 
   it("reopening the same title never autoplays a file from the previous sheet while revalidating", async () => {

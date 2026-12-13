@@ -25,7 +25,6 @@ import {
   ExternalLink,
   Maximize,
   Minimize,
-  MonitorPlay,
   Pause,
   PictureInPicture2,
   Play,
@@ -117,10 +116,8 @@ export interface CinemaWebPlayerProps {
   onSelectSource?: (mediaSourceId: string) => void;
   preferredSubSelection?: { id: string; seq: number } | null | undefined;
   isDemo: boolean;
-  desktopMpvReady: boolean;
   nextEpisode?: CinemaWebPlayerNextEpisode | null | undefined;
   onClose: () => void;
-  onDesktopHandoff: (liveSeconds: number) => void;
   onProgressSynced?: (info: CinemaWebPlayerSyncInfo) => void;
   onToast?: (msg: string) => void;
 }
@@ -212,10 +209,8 @@ export function CinemaWebPlayer({
   onSelectSource,
   preferredSubSelection,
   isDemo,
-  desktopMpvReady,
   nextEpisode,
   onClose,
-  onDesktopHandoff,
   onProgressSynced,
   onToast,
 }: CinemaWebPlayerProps) {
@@ -804,17 +799,15 @@ export function CinemaWebPlayer({
 
   // Safe external handoff: pause web video + flush progress BEFORE opening desktop/external player
   const handleHandoff = useCallback(
-    (mode: "mpv" | "copy" | ExternalPlayer) => {
-      const liveSeconds = getLiveSeconds();
+    (mode: "copy" | ExternalPlayer) => {
       if (mode !== "copy" && videoRef.current && !videoRef.current.paused) {
         videoRef.current.pause();
       }
       sendProgress("pause", { force: true });
-      if (mode === "mpv") onDesktopHandoff(liveSeconds);
-      else void copyPlaybackAddress(url, onToast, mode === "copy" ? undefined : mode);
+      void copyPlaybackAddress(url, onToast, mode === "copy" ? undefined : mode);
       setHandoffOpen(false);
     },
-    [getLiveSeconds, onDesktopHandoff, onToast, sendProgress, url],
+    [onToast, sendProgress, url],
   );
 
   const toggleFullscreen = useCallback(() => {
@@ -1139,7 +1132,7 @@ export function CinemaWebPlayer({
               ) : null}
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
-              {/* External player handoff Popover (Desktop mpv / IINA / Infuse / PotPlayer / Copy) */}
+              {/* External player handoff */}
               <Popover.Root open={handoffOpen} onOpenChange={setHandoffOpen}>
                 <Popover.Trigger asChild>
                   <Button
@@ -1147,17 +1140,8 @@ export function CinemaWebPlayer({
                     size="sm"
                     className="h-7 rounded-full border-white/15 bg-black/50 px-2.5 text-[11px] text-white hover:bg-black/75"
                   >
-                    {desktopMpvReady ? (
-                      <>
-                        <MonitorPlay size={12} aria-hidden="true" />
-                        切换播放器
-                      </>
-                    ) : (
-                      <>
-                        <ExternalLink size={12} aria-hidden="true" />
-                        外部播放
-                      </>
-                    )}
+                    <ExternalLink size={12} aria-hidden="true" />
+                    外部播放
                     <ChevronDown size={11} aria-hidden="true" />
                   </Button>
                 </Popover.Trigger>
@@ -1170,16 +1154,6 @@ export function CinemaWebPlayer({
                     {...popoverEvents}
                     className="pointer-events-auto z-[600] w-44 rounded-[12px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-1.5 text-xs text-[var(--m2-ink)] shadow-2xl"
                   >
-                    {desktopMpvReady ? (
-                      <button
-                        type="button"
-                        onClick={() => handleHandoff("mpv")}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] px-2.5 py-2 text-left hover:bg-[var(--m2-paper-1)]"
-                      >
-                        <MonitorPlay size={13} className="text-[var(--m2-accent-text)]" />
-                        巡影桌面硬解（续播）
-                      </button>
-                    ) : null}
                     {EXTERNAL_PLAYERS.map((player) => (
                       <a
                         key={player}
@@ -1608,11 +1582,6 @@ export function CinemaWebPlayer({
                 }}
               >
                 重试加载
-              </Button>
-            ) : null}
-            {desktopMpvReady ? (
-              <Button variant="primary" size="sm" onClick={() => handleHandoff("mpv")}>
-                巡影桌面硬解
               </Button>
             ) : null}
             {EXTERNAL_PLAYERS.map((player) => (

@@ -57,6 +57,16 @@ describe("MediaServerRefreshSection fail-closed auth guard", () => {
     expect(state.readMediaServerConfig).not.toHaveBeenCalled();
   });
 
+  it("hides setup on a new desktop but keeps already configured destinations editable", async () => {
+    state.isOwner = true;
+    const { MediaServerRefreshSection } = await import("./media-server-refresh-section");
+    expect(await MediaServerRefreshSection({ configuredOnly: true })).not.toBeNull();
+    state.getAccountScopedSettings.mockReturnValue({ getSetting: vi.fn(async () => null) });
+    state.readMediaServerConfig.mockResolvedValue({});
+    expect(await MediaServerRefreshSection({ configuredOnly: true })).toBeNull();
+    expect(await MediaServerRefreshSection()).not.toBeNull();
+  });
+
   it("renders media server refresh settings when caller is authenticated owner/LAN", async () => {
     state.isOwner = true;
     const { MediaServerRefreshSection } = await import("./media-server-refresh-section");

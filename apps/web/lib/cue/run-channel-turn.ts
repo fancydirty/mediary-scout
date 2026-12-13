@@ -331,7 +331,6 @@ async function loadLibraryForAccount(
   }
 
   return {
-    heroItems: [],
     continueWatching,
     posterEntries,
     inProgress: [],

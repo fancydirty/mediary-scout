@@ -73,7 +73,9 @@ function findSettingsElement(node: unknown, matches: (el: SettingsElement) => bo
   }
   if (!isValidElement<Record<string, unknown>>(node)) return;
   if (matches(node)) return node;
-  return findSettingsElement(node.props.children, matches) ?? findSettingsElement(node.props.services, matches);
+  return findSettingsElement(node.props.children, matches)
+    ?? findSettingsElement(node.props.services, matches)
+    ?? findSettingsElement(node.props.playback, matches);
 }
 
 describe("SettingsPage top-level fail-closed auth gate", () => {
@@ -136,12 +138,41 @@ describe("SettingsPage sync slot", () => {
     const { SettingsTabs } = await import("../../components/settings-tabs");
     const { SyncSection } = await import("../../components/settings/sync-section");
     const page = SettingsPage({ searchParams: Promise.resolve({}) });
-    const tabs = findSettingsElement(page, (el) => el.type === SettingsTabs);
+    const boundary = findSettingsElement(page, el => typeof el.type === "function" && el.type.name === "DeviceSettingsTabs");
+    if (!boundary || typeof boundary.type !== "function") throw new Error("Expected request-time device settings");
+    const rendered = await (boundary.type as (props: unknown) => Promise<ReactElement>)(boundary.props);
+    const tabs = findSettingsElement(rendered, el => el.type === SettingsTabs);
     const slot = tabs?.props.sync;
     if (!isValidElement<{ children: unknown; fallback: ReactElement }>(slot)) throw new Error("Expected sync slot");
     expect(slot.type).toBe(Suspense);
     expect(findSettingsElement(slot, (el) => el.type === SyncSection)).toBeDefined();
     expect(renderToStaticMarkup(slot.props.fallback)).toContain("data-settings-placeholder");
+  });
+
+  it.each([true, false])("uses the device at request time for settings and skips Emby controls on desktop (%s)", async desktop => {
+    const { default: SettingsPage } = await import("./page");
+    const { DesktopPlayback } = await import("../../components/settings/desktop-playback");
+    const { MediaServerRefreshSection } = await import("../../components/settings/media-server-refresh-section");
+    state.demo = false;
+    state.repo = new InMemoryWorkflowRepository();
+    await state.repo.setSetting("desktop_autoplay_next", "0");
+    await state.repo.setSetting("virtual_emby_enabled", "1");
+    const page = SettingsPage({ searchParams: Promise.resolve({}) });
+    vi.stubEnv("MEDIA_TRACK_DESKTOP", desktop ? "1" : "0");
+    try {
+      const section = findSettingsElement(page, el => typeof el.type === "function" && el.type.name === "PlaybackSection");
+      if (!section || typeof section.type !== "function") throw new Error("Expected playback section");
+      const content = await (section.type as (props: unknown) => Promise<ReactElement>)(section.props);
+      const player = findSettingsElement(content, el => el.type === DesktopPlayback);
+      const virtual = findSettingsElement(content, el => typeof el.type === "function" && el.type.name === "VirtualEmbySection");
+      const external = findSettingsElement(content, el => el.type === MediaServerRefreshSection);
+      expect(!!player).toBe(desktop);
+      if (desktop) expect(player?.props.autoplayNext).toBe(false);
+      expect(!!virtual).toBe(!desktop);
+      expect(!!external?.props.configuredOnly).toBe(desktop);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("selects the readonly content at request time, not when constructing the shell", async () => {

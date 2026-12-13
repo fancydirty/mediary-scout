@@ -269,7 +269,7 @@ export function CurationStream({
       <section aria-label="本期为你挑的" className="flex flex-col gap-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-            <h2 className="m2-display m-0 flex items-center gap-2 text-[22px] font-semibold tracking-[-0.02em] text-[var(--m2-ink)]">
+            <h2 className="flex items-center gap-2 text-[22px] font-semibold tracking-tight">
               <CueFace size={26} /> 本期为你挑的
             </h2>
             {!isDemo && edition?.source === "fallback" ? (
@@ -320,10 +320,10 @@ export function CurationStream({
           </div>
         ) : visibleUnits.length === 0 ? (
           <div className="py-6 text-sm text-[var(--m2-ink-3)]">
-            向片库添加几部作品或点击「换一期」，影伴会结合你的观影口味生成专属杂志选片。
+            还没有推荐。试试「换一期」，或去片库挑一部先看。
           </div>
         ) : (
-          <div className="flex flex-col divide-y divide-[var(--m2-rule-subtle)]">
+          <div className="m2-edition">
             {visibleUnits.map((unit) => {
               const key = mediaNamespaceKey(unit.mediaType, unit.tmdbId);
               const poster = tmdbImageUrl(unit.posterPath, "w342");
@@ -344,7 +344,7 @@ export function CurationStream({
               return (
                 <article
                   key={key}
-                  className="grid grid-cols-[84px_minmax(0,1fr)] items-start gap-4 py-6 first:pt-2 last:pb-0 sm:grid-cols-[100px_minmax(0,1fr)] sm:gap-6"
+                  className="m2-pick"
                 >
                   <button
                     type="button"
@@ -371,10 +371,6 @@ export function CurationStream({
                   </button>
 
                   <div className="min-w-0 flex flex-col gap-2">
-                    <div className="text-xs font-medium text-[var(--m2-accent-text)]">
-                      {unit.anchorLabel}
-                    </div>
-
                     <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
                       <button
                         type="button"
@@ -392,7 +388,8 @@ export function CurationStream({
                       </span>
                     </div>
 
-                    <p className="m-0 max-w-[64ch] text-[14px] leading-[1.68] text-[var(--m2-ink-2)]">
+                    <span className="text-[13px] text-ink-3">{unit.anchorLabel}</span>
+                    <p className="m-0 max-w-[64ch] text-[15px] leading-relaxed text-ink-2">
                       {unit.reason}
                     </p>
 
@@ -503,7 +500,7 @@ export function CurationStream({
       {/* Part 2 — 活体片单 (Living Collections) */}
       <section aria-label="活体片单" className="flex flex-col gap-5 border-t border-[var(--m2-rule-subtle)] pt-10">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="m2-display m-0 text-[22px] font-semibold tracking-[-0.02em] text-[var(--m2-ink)]">
+          <h2 className="text-[22px] font-semibold tracking-tight">
             活体片单
           </h2>
           <Button
@@ -518,20 +515,7 @@ export function CurationStream({
         </div>
 
         {collections.length === 0 ? (
-          <div className="flex flex-wrap items-center justify-between gap-4 rounded-[20px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-5 py-6">
-            <div className="min-w-0">
-              <div className="text-sm font-semibold text-[var(--m2-ink)]">
-                还没有活体片单
-              </div>
-              <p className="m-0 mt-1 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-                将想看的导演作品集、周末合家欢或补番计划收成片单，实时追踪每部是否已入库可播。
-              </p>
-            </div>
-            <Button variant="primary" size="sm" onClick={onOpenCreateCollection}>
-              <Plus size={14} aria-hidden="true" />
-              创建片单
-            </Button>
-          </div>
+          <p className="m-0 text-sm text-ink-2">可以按导演、主题或观影计划建一份片单，随时查看哪些已经入库。</p>
         ) : (
           <div className="flex flex-col gap-8">
             {collections.map((col) => {
@@ -555,7 +539,7 @@ export function CurationStream({
               return (
                 <article
                   key={col.slug}
-                  className="flex flex-col gap-4 rounded-[22px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] p-5 sm:p-6"
+                  className="flex flex-col gap-4"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0">

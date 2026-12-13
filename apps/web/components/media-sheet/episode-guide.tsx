@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode, Ref } from "react";
+import { useEffect, useRef, type ReactNode, type Ref } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { Check, ChevronDown, Loader2, Play } from "lucide-react";
 import {
@@ -37,7 +37,7 @@ export interface EpisodeGuideProps {
   playbackTokens: Record<string, string>;
   progressByEpisode: Record<string, EpisodePlaybackInfo>;
   isDemo: boolean;
-  virtualEmbyEnabled: boolean;
+  playbackEnabled: boolean;
   playbackIndexRepairable: boolean;
   isIndexingPlayback: boolean;
   indexAttemptSettled?: boolean;
@@ -70,7 +70,7 @@ export function EpisodeGuide({
   playbackTokens,
   progressByEpisode,
   isDemo,
-  virtualEmbyEnabled,
+  playbackEnabled,
   playbackIndexRepairable,
   isIndexingPlayback,
   indexAttemptSettled = false,
@@ -81,6 +81,14 @@ export function EpisodeGuide({
   onDemoPlay,
   onEnablePlayback,
 }: EpisodeGuideProps) {
+  const picker = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const strip = picker.current;
+    const active = strip?.querySelector<HTMLElement>('[aria-pressed="true"]');
+    if (!strip || !active || strip.scrollWidth <= strip.clientWidth) return;
+    strip.scrollLeft += active.getBoundingClientRect().left - strip.getBoundingClientRect().left
+      + (active.offsetWidth - strip.clientWidth) / 2;
+  }, [currentSeason.seasonNumber, seasons.length]);
   const airedInSeason = Math.min(currentSeason.latestAiredEpisode, currentSeason.totalEpisodes);
   const seasonBusy = busyAction === `season-${currentSeason.seasonNumber}` || acquiring;
   const currentYear = currentShanghaiYear();
@@ -92,36 +100,30 @@ export function EpisodeGuide({
       tabIndex={-1}
       data-testid="sheet-episode-guide"
       aria-label="分集指南"
-      className="mt-7 border-t border-[var(--m2-rule-subtle)] pt-6"
+      className="m2-episode-guide"
     >
-      <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-        <div
-          className="flex max-w-full flex-nowrap items-center gap-1 self-start overflow-x-auto rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] p-[3px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-          role="group"
-          aria-label="切换季数"
-        >
-          {seasons.map((s) => (
-            <button
-              key={s.seasonNumber}
-              type="button"
-              aria-pressed={s.seasonNumber === currentSeason.seasonNumber}
-              onClick={() => onSelectSeason(s.seasonNumber)}
-              className={`m2-tabular h-[32px] shrink-0 cursor-pointer whitespace-nowrap rounded-full px-3.5 text-xs font-medium transition-[background-color,color] duration-150 ${
-                s.seasonNumber === currentSeason.seasonNumber
-                  ? "bg-[var(--m2-paper-3)] text-[var(--m2-ink)]"
-                  : "text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)]"
-              }`}
-            >
-              第 {s.seasonNumber} 季
-            </button>
-          ))}
-        </div>
+      <div className="m2-guide-heading">
+        {seasons.length === 1 ? <h3>分集</h3> : (
+          <div ref={picker} className="m2-season-picker" role="group" aria-label="切换季数">
+            {seasons.map((s) => (
+              <button
+                key={s.seasonNumber}
+                type="button"
+                aria-pressed={s.seasonNumber === currentSeason.seasonNumber}
+                onClick={() => onSelectSeason(s.seasonNumber)}
+                className="m2-tabular"
+              >
+                第 {s.seasonNumber} 季
+              </button>
+            ))}
+          </div>
+        )}
 
-        <div className="m2-tabular flex flex-wrap items-center gap-3 text-xs text-[var(--m2-ink-2)]">
-          <span>
-            已入库 {currentSeason.obtainedCount} · 已播 {airedInSeason} · 共 {currentSeason.totalEpisodes} 集
-          </span>
-          {!currentSeason.tracked || currentSeason.missingAiredCount > 0 ? (
+        <div className="m2-guide-count m2-tabular">
+          <span>{currentSeason.totalEpisodes === currentSeason.obtainedCount && currentSeason.totalEpisodes > 0
+            ? `共 ${currentSeason.totalEpisodes} 集`
+            : `已入库 ${currentSeason.obtainedCount} · 已播 ${airedInSeason} · 共 ${currentSeason.totalEpisodes} 集`}</span>
+          {currentSeason.episodes.length > 0 && (!currentSeason.tracked || currentSeason.missingAiredCount > 0) ? (
             <Button
               variant="secondary"
               size="sm"
@@ -149,7 +151,7 @@ export function EpisodeGuide({
           </Button>
         </div>
       ) : (
-        <div className="divide-y divide-[var(--m2-rule-subtle)] overflow-hidden rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)]">
+        <div className="m2-guide-episodes">
           {currentSeason.episodes.map((ep) => {
             const epNum = episodeNumFromCode(ep.episodeCode);
             const paddedNum = String(epNum).padStart(2, "0");
@@ -161,7 +163,7 @@ export function EpisodeGuide({
               season: currentSeason,
               hasPlayToken: playable,
               isIndexingPlayback,
-              virtualEmbyEnabled,
+              playbackEnabled,
               repairable: playbackIndexRepairable,
               indexAttemptSettled,
             });
@@ -268,7 +270,7 @@ export function EpisodeGuide({
                 </Popover.Root>,
               );
             } else if (inlineSource) {
-              metaSegments.push(<span key="source">{formatSourceLabel(inlineSource, badges)}</span>);
+              metaSegments.push(<span className="m2-episode-source" key="source">{formatSourceLabel(inlineSource, badges)}</span>);
             }
             if (isWatched) {
               metaSegments.push(
@@ -304,7 +306,7 @@ export function EpisodeGuide({
                   准备播放中…
                 </span>,
               );
-            } else if (ep.obtained && !playable && virtualEmbyEnabled && !isDemo) {
+            } else if (ep.obtained && !playable && playbackEnabled && !isDemo) {
               metaSegments.push(
                 <span key="unindexed-offline" className="text-[var(--m2-warn)]">
                   暂未建立播放直连
@@ -333,6 +335,7 @@ export function EpisodeGuide({
                     alt={displayTitle}
                     loading="lazy"
                     className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                    onError={event => { event.currentTarget.hidden = true; }}
                   />
                 ) : (
                   <div className="flex h-full w-full items-center justify-center bg-[var(--m2-paper-2)]">
@@ -340,21 +343,16 @@ export function EpisodeGuide({
                   </div>
                 )}
 
-                {playable ? (
-                  <div
-                    aria-hidden="true"
-                    className="m2-still-play pointer-events-none absolute inset-0 flex items-center justify-center bg-black/28"
-                  >
-                    <span className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-[var(--m2-hero-btn-bg)] text-[var(--m2-ink)] backdrop-blur-sm">
-                      <Play size={13} fill="currentColor" />
-                    </span>
-                  </div>
-                ) : null}
+                {playable && !isWatched && (
+                  <span aria-hidden="true" className={`m2-frame-play${isWatching ? " is-watching" : ""}`}>
+                    <Play size={13} fill="currentColor" />
+                  </span>
+                )}
 
                 {isWatching && prog ? (
                   <div
                     aria-hidden="true"
-                    className="absolute inset-x-0 bottom-0 h-[3px] bg-[var(--m2-progress-track)]"
+                    className="absolute inset-x-2 bottom-1.5 h-[3px] overflow-hidden rounded-full bg-white/35"
                   >
                     <div
                       className="h-full bg-[var(--m2-accent)]"
@@ -377,61 +375,49 @@ export function EpisodeGuide({
                 key={ep.episodeCode}
                 data-episode-code={ep.episodeCode}
                 data-episode-state={rowState}
-                className={`group/episode flex items-start gap-3 px-3 py-3.5 sm:items-center sm:gap-4 sm:px-4 ${
-                  isUnaired ? "opacity-60" : ""
-                }`}
+                className="m2-episode-row group/episode"
               >
                 {playable ? (
                   <button
                     type="button"
                     onClick={() => triggerPlay()}
                     aria-label={`播放 ${paddedNum} ${displayTitle}`}
-                    className="m2-still-card group relative aspect-video w-[112px] shrink-0 cursor-pointer overflow-hidden rounded-[8px] border-0 bg-[var(--m2-paper-2)] p-0 text-left sm:w-[136px]"
+                    className="m2-episode-frame group cursor-pointer"
                   >
                     {thumbnailInner}
                   </button>
                 ) : (
-                  <div className="relative aspect-video w-[112px] shrink-0 overflow-hidden rounded-[8px] bg-[var(--m2-paper-2)] sm:w-[136px]">
+                  <div className="m2-episode-frame">
                     {thumbnailInner}
                   </div>
                 )}
 
                 <div className="min-w-0 flex-1">
-                  <div className="min-w-0 text-[14px] font-medium leading-snug text-[var(--m2-ink)]">
-                    <span className="m2-tabular mr-2 text-[var(--m2-ink-3)]">{paddedNum}</span>
-                    <span>{displayTitle}</span>
-                  </div>
+                  <h4>{playable ? (
+                    <button type="button" className="cursor-pointer text-left hover:text-accent-text" onClick={() => triggerPlay()}>
+                      {ep.realTitle ? `${epNum}.  ${displayTitle}` : displayTitle}
+                    </button>
+                  ) : ep.realTitle ? `${epNum}.  ${displayTitle}` : displayTitle}</h4>
 
                   {metaSegments.length > 0 ? (
-                    <div className="m2-tabular mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--m2-ink-3)]">
-                      {metaSegments.map((seg, idx) => (
-                        <span key={idx} className="inline-flex items-center gap-2">
-                          {idx > 0 ? (
-                            <span className="text-[var(--m2-ink-3)]/65" aria-hidden="true">
-                              ·
-                            </span>
-                          ) : null}
-                          {seg}
-                        </span>
-                      ))}
-                    </div>
+                    <div className="m2-episode-meta m2-tabular">{metaSegments}</div>
                   ) : null}
 
                   {ep.overview ? (
-                    <p className="mt-1 mb-0 line-clamp-2 max-w-[68ch] text-xs leading-relaxed text-[var(--m2-ink-2)]">
+                    <p className="m2-episode-overview line-clamp-2">
                       {ep.overview}
                     </p>
                   ) : null}
                 </div>
 
-                <div className="flex shrink-0 flex-col items-end gap-2 self-center sm:flex-row sm:items-center">
+                <div className="m2-episode-actions">
                   {onDiscuss && epNum > 0 ? (
                     <Button
                       variant="ghost"
                       size="icon"
                       aria-label={`和 Cue 聊第 ${currentSeason.seasonNumber} 季第 ${epNum} 集`}
                       title="聊聊这集"
-                      className="opacity-80 transition-opacity focus-visible:opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/episode:opacity-100"
+                      className="m2-episode-cue"
                       onClick={(event) => onDiscuss(epNum, event.currentTarget)}
                     >
                       <CueFace size={23} />
@@ -439,7 +425,8 @@ export function EpisodeGuide({
                   ) : null}
                   {playable ? (
                     <Button
-                      variant={isWatching ? "primary" : isWatched ? "ghost" : "secondary"}
+                      variant={isWatching ? "primary" : "ghost"}
+                      className="m2-episode-play"
                       size="sm"
                       onClick={() => triggerPlay()}
                     >
@@ -449,7 +436,7 @@ export function EpisodeGuide({
                           <span>继续播放</span>
                         </>
                       ) : isWatched ? (
-                        "✓ 重播"
+                        "重播"
                       ) : (
                         <>
                           <Play size={12} fill="currentColor" aria-hidden="true" />
@@ -480,7 +467,7 @@ export function EpisodeGuide({
                       <Play size={12} aria-hidden="true" />
                       <span>播放</span>
                     </Button>
-                  ) : !virtualEmbyEnabled ? (
+                  ) : !playbackEnabled ? (
                     <Button variant="ghost" size="sm" onClick={onEnablePlayback}>
                       开启直连
                     </Button>

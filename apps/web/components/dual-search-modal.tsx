@@ -19,7 +19,7 @@ const EMPTY_SEARCH: DualSearchResponse = {
 };
 
 export function DualSearchModal({ storageId }: { storageId?: string | undefined }) {
-  const { searchOpen, searchInitialQuery, closeSearch, openMediaSheet, refreshActivity, showToast } =
+  const { mediaTarget, searchOpen, searchInitialQuery, closeSearch, openMediaSheet, refreshActivity, showToast } =
     useCinemaOverlay();
 
   const [query, setQuery] = useState("");
@@ -28,6 +28,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [acquiringIds, setAcquiringIds] = useState<Set<string>>(new Set());
   const [receipts, setReceipts] = useState<Map<string, string>>(new Map());
+  const scrollTop = useRef(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const resultsRef = useRef<HTMLDivElement | null>(null);
   const activeSearchRef = useRef<{ query: string; controller: AbortController } | null>(null);
@@ -39,6 +40,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
     activeSearchRef.current = null;
     loadingRef.current = false;
     dataRef.current = EMPTY_SEARCH;
+    scrollTop.current = 0;
     setPendingQuery(null);
     setReceipts(new Map());
     setData(EMPTY_SEARCH);
@@ -107,7 +109,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
   const localCount = rows.filter(row => row.inLibrary).length;
 
   const openItem = (item: DualSearchExternalItem) => {
-    closeSearch();
+    scrollTop.current = resultsRef.current?.scrollTop ?? 0;
     openMediaSheet({ tmdbId: item.tmdbId, mediaType: item.libraryType ?? item.mediaType });
   };
 
@@ -187,15 +189,17 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
   };
 
   return (
-    <Dialog open={searchOpen} onOpenChange={(next) => (!next ? closeSearch() : undefined)}>
+    <Dialog open={searchOpen && !mediaTarget} onOpenChange={(next) => (!next ? closeSearch() : undefined)}>
       <DialogContent
         position="top"
+        aria-describedby={undefined}
         onOpenAutoFocus={(event) => {
           if (!inputRef.current) return;
           event.preventDefault();
-          inputRef.current.focus();
+          inputRef.current.focus({ preventScroll: true });
+          if (resultsRef.current) resultsRef.current.scrollTop = scrollTop.current;
         }}
-        className="flex max-h-[82dvh] w-[min(580px,calc(100vw-24px))] flex-col rounded-[24px] border-0 shadow-[0_12px_40px_rgba(0,0,0,0.55)]"
+        className="m2-search-dialog flex max-h-[80dvh] w-[min(680px,calc(100vw-24px))] flex-col rounded-[24px] border-0"
       >
         <DialogTitle className="sr-only">输入片名搜索并一键获取</DialogTitle>
         <div className="flex shrink-0 items-center gap-3 border-b border-[var(--m2-rule-subtle)] px-4 py-3.5 sm:px-5 sm:py-4">
@@ -214,31 +218,32 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
             }}
             onKeyDown={onInputKeyDown}
             aria-label="片名"
-            placeholder="输入片名搜索…"
-            className="m2-no-outline min-w-0 flex-1 border-0 bg-transparent text-[15px] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
+            placeholder="搜片名或原名"
+            enterKeyHint="search"
+            autoComplete="off"
+            className="m2-no-outline min-w-0 flex-1 border-0 bg-transparent text-base text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
           />
           {trimmed ? (
             <button
               type="button"
               aria-label="执行搜索"
               onClick={() => void runSearch(trimmed)}
-              className="h-8 shrink-0 cursor-pointer rounded-full bg-[var(--m2-paper-2)] px-3 text-xs font-semibold text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
+              className="h-9 shrink-0 cursor-pointer rounded-full bg-accent px-4 text-sm font-semibold text-accent-ink hover:bg-[var(--m2-accent-hover)]"
             >
               搜索
             </button>
           ) : null}
-          <span className="m2-kbd hidden sm:inline-flex">ESC</span>
           <button
             type="button"
             aria-label="关闭搜索"
             onClick={closeSearch}
-            className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)] sm:hidden"
+            className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
           >
             <X size={16} aria-hidden="true" />
           </button>
         </div>
 
-        <div ref={resultsRef} className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden p-2">
+        <div ref={resultsRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2 [scrollbar-width:none]">
           {providerError ? (
             <div className="mx-3 my-2 rounded-[12px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-4 py-3 text-xs text-[var(--m2-warn)]">
               {localCount ? "暂时无法搜索片库外的作品，已显示片库结果。" : `元数据搜索暂时不可用：${providerError}`}
@@ -298,8 +303,8 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
                     >
                       <Thumb src={poster} />
                       <span className="min-w-0">
-                        <span className="block truncate text-[13px] font-semibold text-[var(--m2-ink)]">{item.title}</span>
-                        <span className="m2-tabular mt-0.5 block truncate text-xs text-[var(--m2-ink-3)]">
+                        <span className="line-clamp-2 text-[15px] font-semibold leading-snug text-ink">{item.title}</span>
+                        <span className="m2-tabular mt-1 block text-[13px] text-ink-2">
                           {detail}
                         </span>
                       </span>
@@ -311,7 +316,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
                         event.stopPropagation();
                         void handleDirectAcquire(item);
                       }}
-                      className={`mr-3 inline-flex h-8 shrink-0 cursor-pointer items-center rounded-full px-3.5 text-xs font-semibold whitespace-nowrap transition-[background-color,color] duration-150 disabled:cursor-not-allowed disabled:opacity-55 ${
+                      className={`mr-2 inline-flex h-9 shrink-0 cursor-pointer items-center rounded-full px-3 text-[13px] font-semibold whitespace-nowrap transition-[background-color,color] duration-150 disabled:cursor-not-allowed disabled:opacity-55 ${
                         isQueued || owned
                           ? "border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)]"
                           : "bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] hover:bg-[var(--m2-cta-hover)]"
@@ -325,24 +330,20 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
               })}
             </div>
           ) : !providerError ? (
-            <div className="px-3 py-10 text-center text-xs text-[var(--m2-ink-3)]">
+            <div className="px-3 py-7 text-center text-sm text-ink-2" role="status">
               {!trimmed
-                ? "输入片名后按回车搜索"
+                ? "同时搜索片库和 TMDB"
                 : searchingCurrentQuery
                   ? `正在搜索「${trimmed}」…`
                   : resultsReady
                     ? "暂时没有匹配的影视结果"
-                    : `按 Enter 搜索「${trimmed}」`}
+                    : `搜索「${trimmed}」`}
             </div>
           ) : null}
         </div>
 
         <div className="hidden items-center justify-end gap-2 border-t border-[var(--m2-rule-subtle)] px-4 py-2.5 text-[11px] text-[var(--m2-ink-3)] sm:flex sm:px-5">
-          {rows.length > 0
-            ? "↑↓ 选择 · Enter 查看详情 · 点右侧按钮直接获取 · Esc 关闭"
-            : resultsReady || searchingCurrentQuery
-              ? "Esc 关闭"
-              : "Enter 搜索 · Esc 关闭"}
+          {rows.length > 0 ? "↑↓ 选择 · Enter 查看详情 · Esc 关闭" : "Enter 搜索 · Esc 关闭"}
         </div>
       </DialogContent>
     </Dialog>
@@ -352,10 +353,10 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
 function Thumb({ src }: { src: string | null }) {
   if (src) {
     // eslint-disable-next-line @next/next/no-img-element
-    return <img src={src} alt="" className="h-[52px] w-[36px] shrink-0 rounded-[6px] bg-[var(--m2-paper-2)] object-cover" />;
+    return <img src={src} alt="" className="h-[72px] w-12 shrink-0 rounded-lg bg-[var(--m2-paper-2)] object-cover" />;
   }
   return (
-    <span className="flex h-[52px] w-[36px] shrink-0 items-center justify-center rounded-[6px] bg-[var(--m2-paper-2)] text-[var(--m2-ink-3)]">
+    <span className="flex h-[72px] w-12 shrink-0 items-center justify-center rounded-lg bg-[var(--m2-paper-2)] text-[var(--m2-ink-3)]">
       <Film size={14} aria-hidden="true" />
     </span>
   );

@@ -1,4 +1,5 @@
-import { isVirtualEmbyEnabled, isUserVisibleWorkflowKind, type WorkflowRepository } from "@media-track/workflow";
+import { isUserVisibleWorkflowKind, type WorkflowRepository } from "@media-track/workflow";
+import { playbackMode } from "../playback-mode";
 import { createDetailSourceInventory, loadDetailEpisodeCopies } from "../library-catalog";
 import type { CueChoiceCardItem, CueUIMessage } from "./shared";
 import { cueMediaKey } from "./turn-guard";
@@ -11,9 +12,10 @@ export async function updateCueAvailability(
   if (!choices.length) return;
   const keys = new Set(choices.map(cueMediaKey));
   const scope = { accountId, connectedStorageId: null };
-  const [states, active, enabled] = await Promise.all([
-    repo.listTrackedSeasonStates(scope), repo.listActiveWorkflowRuns(scope), isVirtualEmbyEnabled(repo),
+  const [states, active, mode] = await Promise.all([
+    repo.listTrackedSeasonStates(scope), repo.listActiveWorkflowRuns(scope), playbackMode(repo, allowProxyStreams),
   ]);
+  const enabled = mode !== "off";
   const tracked = states.filter(({ title }) => keys.has(cueMediaKey({ tmdbId: title.tmdbId, mediaType: title.type })));
   const busy = new Set(active.filter(r => isUserVisibleWorkflowKind(r.workflowRun.kind)).map(({ title }) => cueMediaKey({ tmdbId: title.tmdbId, mediaType: title.type })));
   const [storages, copies] = enabled && tracked.length ? await Promise.all([

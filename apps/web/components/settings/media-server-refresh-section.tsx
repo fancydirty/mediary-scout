@@ -14,7 +14,7 @@ import { getAccountScopedSettings, getCurrentAccountId } from "../../lib/workflo
  * Fail-closed: returns null for unauthenticated remote callers so global settings and
  * MEDIA_TRACK_{EMBY,JELLYFIN,PLEX,MEDIA_WEBHOOK}_* env vars are never leaked.
  */
-export async function MediaServerRefreshSection() {
+export async function MediaServerRefreshSection({ configuredOnly = false }: { configuredOnly?: boolean } = {}) {
   await connection();
   if (!(await resolveCurrentIsOwner())) return null;
   const repository = getAccountScopedSettings(await getCurrentAccountId());
@@ -34,6 +34,9 @@ export async function MediaServerRefreshSection() {
   const hasAnyMediaServerConfigured = Boolean(
     effective.emby || effective.jellyfin || effective.plex || effective.webhookUrl,
   );
+
+  // Preserve controls for existing targets so their owner can still disable them.
+  if (configuredOnly && !hasAnyMediaServerConfigured && !embyUrl && !jellyfinUrl && !plexUrl && !webhookUrl) return null;
 
   return (
     <section className="m2-card m2-form-col">

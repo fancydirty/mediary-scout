@@ -9,6 +9,12 @@ at it.
 > Developer account. It cannot be produced on Linux/Windows (no code-signing, no
 > `.dmg` target, native modules must match the target ABI).
 
+## Desktop playback
+
+The desktop app starts an independent mpv window. Its Next server listens on loopback and serves short-lived, item-scoped playback URLs. The public Emby endpoints are disabled on desktop, including upgrades with the previous switch enabled. The Docker instance keeps the configurable Emby server.
+
+`npm run dist` verifies the upstream mpv 0.42.0 archive before packaging. macOS 15+ arm64 uses the complete app bundle with its own MoltenVK driver. Windows x64 uses `mpv.exe`. Older Macs can use a compatible system mpv. For a development launch, run `node apps/desktop/scripts/prepare-mpv.cjs` to stage the same player. The local archive cache lives in `apps/desktop/.player`. The build includes upstream notices in `bin/notices`.
+
 ## Layout that packaging relies on
 
 `resolveServerEntry` (in `src/server-launch.ts`) resolves the packaged server to:
@@ -42,6 +48,8 @@ npm run build:web
 
 Produces `apps/web/.next/standalone/apps/web/server.js` (plus a traced
 `node_modules`, including `better-sqlite3`).
+
+Also run `npm run build --workspace @media-track/desktop` to compile the main process and preload script.
 
 ### 3. ⚠️ Rebuild the BUNDLED better-sqlite3 for Electron's ABI (the key gotcha)
 

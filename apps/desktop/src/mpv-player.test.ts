@@ -98,6 +98,16 @@ describe("resolveMpvBinary & install guidance", () => {
     expect(getMpvInstallHint("win32")).toContain("winget install shinchiro.mpv");
   });
 
+  it("prefers the app's complete player bundle and avoids incompatible binaries on older macOS", () => {
+    const bin = path.join("Resources", "bin");
+    const app = path.join(bin, "mpv.app", "Contents", "MacOS", "mpv");
+    const deps = { resourcesPath: "Resources", env: {}, isExecutable: (file: string) =>
+      [app, "/opt/homebrew/bin/mpv", path.join(bin, "mpv.exe")].includes(file) };
+    expect(resolveMpvBinary({ ...deps, platform: "darwin", darwinMajor: 24 })).toBe(app);
+    expect(resolveMpvBinary({ ...deps, platform: "darwin", darwinMajor: 23 })).toBe("/opt/homebrew/bin/mpv");
+    expect(resolveMpvBinary({ ...deps, platform: "win32" })).toBe(path.join(bin, "mpv.exe"));
+  });
+
   it("rejects directories as non-executable using real filesystem statSync.isFile()", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mpv-dir-check-"));
     try {
@@ -174,12 +184,13 @@ describe("Security invariants: IPC dir 0o700, symlink rejection, header strippin
         "Authorization: Basic dXNlcjpwYXNz",
         'Authorization: MediaBrowser Client="Mediary", Token="emby_secret_99"',
         "X-Emby-Token: emby_hdr_secret",
-        "http://127.0.0.1:3000/stream?api_key=k1&auth_key=k2&sig=k3",
+        "http://127.0.0.1:3000/stream?api_key=k1&auth_key=k2&sig=k3&ticket=local-example",
       ].join("\n"),
     );
     expect(redacted).not.toContain("dXNlcjpwYXNz");
     expect(redacted).not.toContain("emby_secret_99");
     expect(redacted).not.toContain("emby_hdr_secret");
+    expect(redacted).not.toContain("local-example");
     expect(redacted).not.toContain("k1");
     expect(redacted).not.toContain("k2");
     expect(redacted).not.toContain("k3");
@@ -189,6 +200,8 @@ describe("Security invariants: IPC dir 0o700, symlink rejection, header strippin
     const args = buildMpvArgs({ ipcPath: "/tmp/mt-501/m-1234.sock", userAgent: "MediaryDesktop/2.0" });
     const joined = args.join(" ");
     expect(joined).toContain("--idle=once");
+    expect(args).toContain("--no-config");
+    expect(args).toContain("--resume-playback=no");
     expect(joined).toContain("--force-window=immediate");
     expect(joined).toContain("--hwdec=auto-safe");
     expect(joined).toContain("--cache=yes");
@@ -598,6 +611,8 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
     const loadedUrls: string[] = [];
     const subAddCalls: string[] = [];
     let e1Cleaned = false;
+    let resolveLate!: (ok: boolean) => void;
+    const late = new Promise<boolean>(resolve => { resolveLate = resolve; });
     let e2Cleaned = false;
     let activeConn: net.Socket | null = null;
     let spawnedChild: FakeMpvChild | null = null;
@@ -648,7 +663,10 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
         mediaType: "anime",
         seasonNumber: 1,
         episodeNumber: 1,
-        localSubtitles: [{ localPath: "/tmp/sub_ep1.ass", displayTitle: "简中", language: "chi", isDefault: true }],
+        localSubtitles: [
+          { localPath: "/tmp/sub_ep1.ass", displayTitle: "简中", language: "chi", isDefault: true },
+          { localPath: "/tmp/late.ass", displayTitle: "English", language: "eng", ready: late },
+        ],
       },
       {
         binaryPath: "/usr/local/bin/mpv",
@@ -691,6 +709,9 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
     await vi.waitFor(() => expect(loadedUrls).toContain("http://127.0.0.1:3000/emby/Videos/ep2/stream"));
     await vi.waitFor(() => expect(subAddCalls).toContain("/tmp/sub_ep2.ass"));
 
+    resolveLate(true);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(subAddCalls).toEqual(["/tmp/sub_ep1.ass", "/tmp/sub_ep2.ass"]);
     expect(e1Cleaned).toBe(true);
     expect(e2Cleaned).toBe(false);
     expect(spawnedChild!.exitCode).toBeNull(); // Same mpv process stayed open!
@@ -707,5 +728,6 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
     ).toBe(true);
     expect(uiEvents.some((e) => e.type === "ended" && e.reason === "eof_next" && e.episodeNumber === 1)).toBe(true);
     expect(uiEvents.some((e) => e.type === "ended" && e.reason === "eof" && e.episodeNumber === 2)).toBe(true);
+    expect(subAddCalls).not.toContain("/tmp/late.ass");
   });
 });

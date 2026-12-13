@@ -160,15 +160,16 @@ describe("ActivityFeed surface & /feed route links", () => {
     expect(html).toContain("+2 段");
   });
 
-  it("shows the completed metadata and a real warning in the capsule, with the full-queue link alone", () => {
+  it("shows completed metadata and warnings under the bell with paths to the feed and the full queue", () => {
     const html = renderCompleted(ActivityIsland, [landed, noCoverage]);
-    expect(html).toContain("刚刚完成");
+    expect(html).toContain("最近完成");
     expect(html).toContain("新增 E28–E29 · 光鸭 · 每集 约 4.2 GB");
     expect(html).toContain("缺 E05");
     expect(html).toContain("m2-badge-warn\">暂无资源");
     expect(html.match(/就绪/g)).toHaveLength(1);
     expect(html).toContain('href="/activity"');
-    expect(html).toContain("justify-end border-t");
+    expect(html).toContain('href="/feed"');
+    expect(html).toContain("通知与获取队列");
     expect(html).not.toContain("有任务时自动出现，空闲自动隐藏");
   });
 

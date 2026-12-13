@@ -487,7 +487,7 @@ describe("EpisodeGuide dates, states and sources", () => {
           },
         },
         isDemo: false,
-        virtualEmbyEnabled: true,
+        playbackEnabled: true,
         playbackIndexRepairable: true,
         isIndexingPlayback: true,
         onSelectSeason: vi.fn(),
@@ -554,7 +554,7 @@ describe("Season date consistency", () => {
     return renderToStaticMarkup(createElement(EpisodeGuide, {
       showTitle: "机动战士高达00", seasons: [season], currentSeason: season,
       acquiring: false, busyAction: null, playbackTokens: {}, progressByEpisode: {}, isDemo: false,
-      virtualEmbyEnabled: false, playbackIndexRepairable: false, isIndexingPlayback: false,
+      playbackEnabled: false, playbackIndexRepairable: false, isIndexingPlayback: false,
       onSelectSeason: vi.fn(), onAcquireSeason: vi.fn(), onPlayEpisode: vi.fn(),
     }));
   };
@@ -641,7 +641,8 @@ describe("MediaDetailSheet theater layout & acquisition", () => {
 
     // Cinema metadata, missing-aired count and handoff, without the old details popover.
     expect(html).toContain("动画 · 奇幻 / 喜剧");
-    expect(html).toContain("追更中（已入库 9 / 已播 10 / 共 12 集）");
+    expect(html).toContain("追更中");
+    expect(html).toContain("已入库 9 · 已播 10 · 共 12 集");
     expect(html).toContain("缺 1 集待补");
     expect(html).toContain("聊聊这部");
     expect(html).toContain('aria-label="和 Cue 聊第 1 季第 1 集"');

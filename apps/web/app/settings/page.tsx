@@ -64,6 +64,9 @@ import { DailySweepForm } from "../../components/daily-sweep-form";
 import { PatrolConcurrencyForm } from "../../components/patrol-concurrency-form";
 import { PatrolNowButton } from "../../components/patrol-now-button";
 import { CuePrivacySettings } from "../../components/settings/cue-privacy";
+import { DesktopPlayback } from "../../components/settings/desktop-playback";
+import { DESKTOP_AUTOPLAY_KEY, resolveIsDesktop } from "../../lib/playback-mode";
+import { ThemeSwitcher } from "../../components/theme-switcher";
 import { SettingsTabs } from "../../components/settings-tabs";
 import { AccessPasswordSection } from "../../components/settings/access-password-section";
 import { MediaServerRefreshSection } from "../../components/settings/media-server-refresh-section";
@@ -136,10 +139,11 @@ export default function SettingsPage({
   const content = (
     <div className="m2-container pt-10 pb-16">
       <div className="m2-settings-shell">
-        <header className="mb-8 border-b border-[var(--m2-rule-subtle)] pb-6">
+        <header className="mb-7 flex flex-wrap items-center justify-between gap-4">
           <h1 className="m2-display text-[clamp(26px,3vw,34px)] font-semibold tracking-[-0.02em] text-[var(--m2-ink)]">
             设置
           </h1>
+          <ThemeSwitcher />
         </header>
 
         <SettingsModeContent>
@@ -148,21 +152,16 @@ export default function SettingsPage({
               <SettingsAttentionSection searchParams={searchParams} />
             </Suspense>
             <Suspense fallback={<SectionSkeleton fullWidth />}>
-              <SettingsTabs
+              <DeviceSettingsTabs
                 drives={
                   <Suspense fallback={<SectionSkeleton fullWidth />}>
                     <Pan115Section />
                   </Suspense>
                 }
                 playback={
-                  <>
-                    <Suspense fallback={<SectionSkeleton />}>
-                      <VirtualEmbySection />
-                    </Suspense>
-                    <Suspense fallback={<SectionSkeleton />}>
-                      <MediaServerRefreshSection />
-                    </Suspense>
-                  </>
+                  <Suspense fallback={<SectionSkeleton />}>
+                    <PlaybackSection />
+                  </Suspense>
                 }
                 sync={
                   <Suspense fallback={<SectionSkeleton />}>
@@ -229,6 +228,11 @@ export default function SettingsPage({
       <SettingsWorkspaceShell searchParams={searchParams}>{content}</SettingsWorkspaceShell>
     </Suspense>
   );
+}
+
+async function DeviceSettingsTabs(props: React.ComponentProps<typeof SettingsTabs>) {
+  await connection();
+  return <SettingsTabs {...props} desktop={resolveIsDesktop()} />;
 }
 
 async function SettingsModeContent({ children }: { children: React.ReactNode }) {
@@ -715,7 +719,6 @@ async function Pan115Section() {
             <Cable size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
             <span>网盘连接</span>
           </h2>
-          <p className="m2-card-note">多块网盘统一协作：根据资源画质与剩余空间自动入库，单盘能收齐绝不拆盘</p>
         </div>
         <span className={headerBadge.tone === "green" ? "m2-badge m2-badge-ok" : "m2-badge m2-badge-warn"}>
           {headerBadge.tone === "green" ? (
@@ -861,11 +864,11 @@ async function Pan115Section() {
       <div className="mt-6 border-t border-[var(--m2-rule-subtle)] pt-6">
         <div className="mb-3.5">
           <h3 className="m-0 text-sm font-semibold text-[var(--m2-ink)]">
-            {drives.length > 0 ? "添加网盘 · 选择品牌开始连接" : "添加你的第一块网盘"}
+            {drives.length > 0 ? "添加网盘" : "添加你的第一块网盘"}
           </h3>
           {drives.length > 0 ? (
             <p className="mt-1 mb-0 text-xs text-[var(--m2-ink-3)]">
-              不同账号即新增一块可用网盘；绑已连的同一账号会自动刷新登录
+              重新绑定同一账号可以刷新登录。
             </p>
           ) : null}
         </div>
@@ -896,7 +899,7 @@ async function DailySweepSection() {
           <CalendarClock size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
           <span>每日定时巡检</span>
         </h2>
-        <p className="m2-card-note">在这些时间点自动追更：检查已追踪剧集，获取新播出或仍缺失的集数</p>
+        <p className="m2-card-note">按设定时间检查追更中的剧集，补齐新播出和仍缺失的集数。</p>
       </div>
       <div className="space-y-4">
         <DailySweepForm initial={times} max={MAX_DAILY_SWEEP_TIMES} />
@@ -976,6 +979,27 @@ async function PushNotificationSection() {
         </div>
       </details>
     </section>
+  );
+}
+
+async function PlaybackSection() {
+  await connection();
+  if (resolveIsDesktop()) {
+    const accountId = await getCurrentAccountId();
+    if (!accountId || accountId === "acct_unauthenticated") return null;
+    const enabled = await getWorkflowRepository().getSetting(DESKTOP_AUTOPLAY_KEY);
+    return (
+      <>
+        <DesktopPlayback autoplayNext={enabled !== "0"} />
+        <MediaServerRefreshSection configuredOnly />
+      </>
+    );
+  }
+  return (
+    <>
+      <Suspense fallback={<SectionSkeleton />}><VirtualEmbySection /></Suspense>
+      <Suspense fallback={<SectionSkeleton />}><MediaServerRefreshSection /></Suspense>
+    </>
   );
 }
 

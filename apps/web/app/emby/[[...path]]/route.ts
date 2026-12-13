@@ -13,6 +13,8 @@ import {
   recordLoginSuccess,
 } from "../../../lib/login-throttle";
 import { resolveRequestOrigin } from "../../../lib/request-origin";
+import { resolveIsDesktop } from "../../../lib/playback-mode";
+import { MAX_PROXY_FAILOVER_ATTEMPTS, proxyVideoOrRetry } from "../../../lib/playback-response";
 import { isDemoMode } from "../../../lib/demo-mode";
 import {
   ensureVirtualEmbyTmdbEnrichment,
@@ -26,12 +28,10 @@ import {
   getVirtualEmbyCatalogCache,
   listCachedDriveDirectoryTree,
   resolveCachedDriveDownloadLink,
-  streamProxiedDownload,
   streamProxiedSubtitle,
 } from "../../../lib/virtual-emby-proxy";
 
 const MAX_REQUEST_BODY_BYTES = 64 * 1024;
-const MAX_PROXY_FAILOVER_ATTEMPTS = 6;
 
 const BASE_CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Methods": "GET, POST, DELETE, HEAD, OPTIONS",
@@ -148,6 +148,8 @@ async function dispatch(
   request: NextRequest,
   context: { params: Promise<{ path?: string[] }> },
 ): Promise<Response> {
+  // Desktop upgrades may still have the old server switch saved.
+  if (resolveIsDesktop()) return new Response(null, { status: 404 });
   const requestOrigin = resolveRequestOrigin(request.headers);
   const corsHeaders = buildCorsHeaders(request, requestOrigin);
 
@@ -309,60 +311,9 @@ async function dispatch(
             { status: 403, headers: corsHeaders },
           );
         }
-        const userAgent = request.headers.get("user-agent") ?? undefined;
-        try {
-          return await streamProxiedDownload({
-            method: request.method,
-            rangeHeader: request.headers.get("range"),
-            signal: request.signal,
-            link: result.link,
-            storageId: result.storage.id,
-            fileId: result.fileId,
-            cache,
-            corsHeaders,
-            resolveFreshLink: (signal) =>
-              resolveCachedDriveDownloadLink({
-                storage: result.storage,
-                fileId: result.fileId,
-                ...(userAgent ? { userAgent } : {}),
-                cache,
-                signal,
-              }),
-          });
-        } catch (error) {
-          if (isDriveFileNotFoundError(error)) {
-            const nowIso = new Date().toISOString();
-            if (repository.markEpisodeCopyFileMissing) {
-              await repository
-                .markEpisodeCopyFileMissing({
-                  trackedSeasonId: result.trackedSeasonId,
-                  episodeCode: result.episodeCode,
-                  storageId: result.storage.id,
-                  fileId: result.fileId,
-                  verifiedAt: nowIso,
-                })
-                .catch(() => undefined);
-            } else {
-              await repository
-                .setEpisodeCopyFileStatus?.({
-                  trackedSeasonId: result.trackedSeasonId,
-                  episodeCode: result.episodeCode,
-                  storageId: result.storage.id,
-                  fileStatus: "missing_on_drive",
-                  verifiedAt: nowIso,
-                })
-                .catch(() => undefined);
-            }
-            excludeCopyKeys.add(`${result.storage.id}::${result.fileId}`);
-            catalogCache.invalidate(result.storage.accountId);
-            // Retry dispatch excluding this newly-tombstoned copy so sibling drives can serve it.
-            continue;
-          }
-          return new Response("Upstream media stream unavailable", {
-            status: 502,
-            headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
-          });
-        }
+        const response = await proxyVideoOrRetry(request, repository, result, excludeCopyKeys, corsHeaders);
+        if (response) return response;
+        continue;
       }
       case "subtitle-proxy": {
         try {

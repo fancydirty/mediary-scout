@@ -2147,6 +2147,28 @@ export async function resolveDriveSubtitleForWebPlayer(input: {
   }
 }
 
+/** Resolve exactly one signed title for the local player. This entry point never
+ * dispatches server routes, creates a server identity or accepts master tokens. */
+export async function resolveScopedPlayback(
+  input: {
+    itemId: string;
+    ticket: string;
+    mediaSourceId?: string | undefined;
+    userAgent?: string | undefined;
+    excludeCopyKeys?: ReadonlySet<string>;
+  },
+  ctx: VirtualEmbyContext,
+) {
+  const now = ctx.now?.() ?? new Date().toISOString();
+  const account = await verifyVirtualEmbyPlaybackToken({
+    repo: ctx.repository, itemId: input.itemId, token: input.ticket, nowMs: Date.parse(now),
+  });
+  if (!account) return { kind: "json" as const, status: 401, body: { error: "Invalid playback ticket" } };
+  const copies = await loadPlayableCopiesForItem(ctx.repository, account.id, input.itemId);
+  return handleVideoStream(copies, input.itemId, input.mediaSourceId, input.userAgent, ctx, now,
+    input.excludeCopyKeys, ctx.allowProxyStreams);
+}
+
 export async function handleVirtualEmbyRequest(
   req: VirtualEmbyRequest,
   ctx: VirtualEmbyContext,
@@ -3464,7 +3486,7 @@ async function handleVideoStream(
   nowIso: string,
   excludeCopyKeys?: ReadonlySet<string>,
   allowProxyStreams = true,
-): Promise<VirtualEmbyResult> {
+): Promise<Extract<VirtualEmbyResult, { kind: "json" | "redirect" | "proxy" }>> {
   const filteredCopies = excludeCopyKeys?.size
     ? baseCopies.filter((c) => !excludeCopyKeys.has(`${c.storage.id}::${c.fileId}`))
     : [...baseCopies];

@@ -35,6 +35,8 @@ import path from "node:path";
 
 export interface MpvLocalSubtitleFile {
   localPath: string;
+  /** Main-process only. A missing track must never hold up playback. */
+  ready?: Promise<boolean>;
   displayTitle: string;
   language: string;
   isDefault?: boolean;
@@ -119,6 +121,7 @@ export interface MpvUiEvent {
 
 export interface MpvResolutionDeps {
   platform?: NodeJS.Platform;
+  darwinMajor?: number;
   env?: NodeJS.ProcessEnv;
   resourcesPath?: string;
   customBinaryPath?: string;
@@ -167,12 +170,12 @@ function defaultIsExecutable(candidate: string): boolean {
 
 export function getMpvInstallHint(platform: NodeJS.Platform = process.platform): string {
   if (platform === "darwin") {
-    return "macOS：在终端运行 brew install mpv，安装后点击「重新检测」即可启用桌面 4K 硬解。";
+    return "macOS：在终端运行 brew install mpv，安装后再次点击播放。";
   }
   if (platform === "win32") {
-    return "Windows：在终端运行 winget install shinchiro.mpv（或 scoop install mpv），安装后点击「重新检测」。";
+    return "Windows：在终端运行 winget install shinchiro.mpv（或 scoop install mpv），安装后再次点击播放。";
   }
-  return "Linux：使用系统包管理器安装 mpv（如 sudo apt install mpv），安装后点击「重新检测」。";
+  return "Linux：使用系统包管理器安装 mpv（如 sudo apt install mpv），安装后再次点击播放。";
 }
 
 /**
@@ -193,6 +196,10 @@ export function resolveMpvBinary(deps: MpvResolutionDeps = {}): string | null {
   if (customPath) candidates.push(customPath);
 
   if (deps.resourcesPath) {
+    // mpv's official arm64 build for macOS 15+ needs its adjacent dylibs.
+    if (platform === "darwin" && (deps.darwinMajor ?? Number.parseInt(os.release(), 10)) >= 24) {
+      candidates.push(path.join(deps.resourcesPath, "bin", "mpv.app", "Contents", "MacOS", "mpv"));
+    }
     candidates.push(path.join(deps.resourcesPath, "bin", exeName));
   }
 
@@ -259,7 +266,7 @@ export function sanitizeMpvHeaderValue(raw: string): string {
 export function redactSensitiveText(raw: string): string {
   return raw
     .replace(
-      /([?&](?:api_key|token|access_token|auth|auth_key|sign|signature|sig|secret|password)=)[^&\s"'<>]+/gi,
+      /([?&](?:api_key|ticket|token|access_token|auth|auth_key|sign|signature|sig|secret|password)=)[^&\s"'<>]+/gi,
       "$1[REDACTED]",
     )
     .replace(/(Authorization\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]")
@@ -439,6 +446,10 @@ export function buildMpvArgs(input: {
 }): string[] {
   const ua = sanitizeMpvHeaderValue(input.userAgent || "MediaryDesktop/2.0");
   return [
+    "--no-config",
+    "--load-scripts=no",
+    "--resume-playback=no",
+    "--title=${media-title} · Mediary",
     "--idle=once",
     "--force-window=immediate",
     "--no-terminal",
@@ -1107,8 +1118,14 @@ export class MpvPlayerManager {
     const state = createInitialSessionState(request.startSeconds ?? 0);
 
     let stderrRing = "";
+    // The macOS Vulkan loader otherwise also discovers system/Homebrew
+    // MoltenVK drivers. Loading two Obj-C implementations can abort at launch.
+    const bundledMac = options.resourcesPath &&
+      binary === path.join(options.resourcesPath, "bin", "mpv.app", "Contents", "MacOS", "mpv");
+    const driver = path.resolve(path.dirname(binary), "../Resources/vulkan/icd.d/MoltenVK_icd.json");
     const proc = spawnFn(binary, args, {
       stdio: ["ignore", "ignore", "pipe"],
+      ...(bundledMac ? { env: { ...process.env, VK_DRIVER_FILES: driver } } : {}),
     });
 
     let activeTrack: MpvQueueTrack = {
@@ -1213,6 +1230,7 @@ export class MpvPlayerManager {
     let progressAnchorPos = -1;
     let lastObservedPos = -1;
     let subtitlesAttached = false;
+    let subtitleLoad = 0;
     let urlRefreshRetries = 0;
     const maxRetries = options.maxUrlRefreshRetries ?? DEFAULT_MAX_URL_REFRESH_RETRIES;
 
@@ -1263,13 +1281,20 @@ export class MpvPlayerManager {
       if (subtitlesAttached || !ipc.connected || abortController.signal.aborted) return;
       subtitlesAttached = true;
 
-      const locals = activeTrack.localSubtitles ?? [];
+      const track = activeTrack;
+      const load = ++subtitleLoad;
+      const current = () => load === subtitleLoad && track === activeTrack &&
+        !abortController.signal.aborted && ipc.connected && !session.endedEventEmitted;
+      const locals = track.localSubtitles ?? [];
       if (locals.length > 0) {
-        const hasExplicitDefault = locals.some((s) => Boolean(s.isDefault));
+        const hasExplicitDefault = locals.some(s => s.isDefault);
+        let selected = false;
         for (let i = 0; i < locals.length; i++) {
-          if (abortController.signal.aborted || !ipc.connected) return;
           const sub = locals[i]!;
-          const flag = hasExplicitDefault ? (sub.isDefault ? "select" : "auto") : i === 0 ? "select" : "auto";
+          if (sub.ready && !(await sub.ready)) continue;
+          if (!current()) return;
+          const flag = !selected && (sub.isDefault || !hasExplicitDefault) ? "select" : "auto";
+          if (flag === "select") selected = true;
           const safeTitle = sanitizeMpvHeaderValue(sub.displayTitle || `字幕 ${i + 1}`);
           const safeLang = sanitizeMpvHeaderValue(sub.language || "chi");
           await ipc
@@ -1279,20 +1304,20 @@ export class MpvPlayerManager {
         return;
       }
 
-      for (const subUrl of activeTrack.subtitleUrls ?? []) {
-        if (abortController.signal.aborted || !ipc.connected) return;
+      for (const subUrl of track.subtitleUrls ?? []) {
+        if (!current()) return;
         if (isAllowedMpvMediaUrl(subUrl)) {
           await ipc.sendCommand(["sub-add", subUrl, "auto"], 3_000).catch(() => undefined);
         }
       }
     };
 
+    // A track has exactly one terminal outcome. An acknowledged loadfile
+    // command does not mean mpv has opened that track.
     const failStreamAndQuit = (fallbackMsg: string) => {
-      const tail = stderrRing.trim().split("\n").slice(-2).join(" · ");
-      options.onEvent?.({
-        type: "error",
-        message: tail ? `桌面播放器加载视频失败：${tail.slice(0, 140)}` : fallbackMsg,
-      });
+      if (session.endedEventEmitted || this.session?.id !== sessionId) return;
+      session.endedEventEmitted = true;
+      options.onEvent?.({ type: "error", ...session.currentTrack, message: fallbackMsg });
       if (ipc.connected) {
         void ipc.sendCommand(["quit"], 1_000).catch(() => undefined);
       }
@@ -1301,7 +1326,7 @@ export class MpvPlayerManager {
     const attemptStreamRecovery = async () => {
       if (abortController.signal.aborted) return;
       if (urlRefreshRetries >= maxRetries || !ipc.connected) {
-        failStreamAndQuit("桌面播放器加载视频失败，可尝试切换 IINA 或网页播放。");
+        failStreamAndQuit("桌面播放器加载视频失败，请重试或选择其他片源。");
         return;
       }
       urlRefreshRetries += 1;
@@ -1312,11 +1337,11 @@ export class MpvPlayerManager {
           ? await Promise.resolve(options.resolveFreshUrl(activeTrack.url, urlRefreshRetries))
           : appendCacheBustAttempt(activeTrack.url, urlRefreshRetries);
       } catch {
-        failStreamAndQuit("刷新视频直链失败，可尝试重新点击播放或切换 IINA。");
+        failStreamAndQuit("刷新视频直链失败，请重新点击播放。");
         return;
       }
       if (!isAllowedMpvMediaUrl(freshUrl) || !ipc.connected) {
-        failStreamAndQuit("桌面播放器连接已断开，可尝试切换 IINA 或网页播放。");
+        failStreamAndQuit("桌面播放器连接已断开，请重试或选择其他片源。");
         return;
       }
 
@@ -1329,14 +1354,14 @@ export class MpvPlayerManager {
         );
         await ipc.sendCommand(["loadfile", freshUrl, "replace"], 5_000);
       } catch {
-        failStreamAndQuit("桌面播放器重试加载片源失败，可尝试切换 IINA 或网页播放。");
+        failStreamAndQuit("桌面播放器重试加载片源失败，请重试或选择其他片源。");
       }
     };
 
     let advancingTrack = false;
 
     ipc.onEvent((msg) => {
-      if (this.session?.id !== sessionId) return;
+      if (this.session?.id !== sessionId || session.endedEventEmitted) return;
       const kind = applyMpvIpcMessage(state, msg);
       if (kind === "file_loaded") {
         advancingTrack = false;
@@ -1364,7 +1389,7 @@ export class MpvPlayerManager {
         return;
       }
       if (kind === "eof") {
-        if (advancingTrack) return;
+        if (advancingTrack || !state.fileLoaded) return;
         advancingTrack = true;
         void (async () => {
           await this.flushFinalProgress(session, 2_500);
@@ -1383,12 +1408,7 @@ export class MpvPlayerManager {
               this.session?.id === sessionId
             ) {
               // Notify UI that the finished episode completed (`played: true`) before swapping track
-              options.onEvent?.({
-                type: "ended",
-                ...session.currentTrack,
-                reason: "eof_next",
-                played: true,
-              });
+              emitEndedOnce("eof_next", true);
 
               const prevCleanup = activeTrackCleanup;
               activeTrack = nextResolved.track;
@@ -1432,7 +1452,8 @@ export class MpvPlayerManager {
                 await ipc.sendCommand(["loadfile", nextResolved.track.url, "replace"], 5_000);
                 return;
               } catch {
-                // Fall through to clean session close if IPC loadfile fails
+                failStreamAndQuit("下一集未能打开，请重新选择片源或重试。");
+                return;
               }
             } else if (nextResolved?.onCleanup) {
               try {
@@ -1452,6 +1473,10 @@ export class MpvPlayerManager {
       }
       if (kind === "end_quit") {
         if (advancingTrack) return;
+        if (!state.fileLoaded) {
+          failStreamAndQuit("播放已取消。");
+          return;
+        }
         const played = computePlayedFlag(state);
         const reason = state.endFileReason ?? "quit";
         void this.flushFinalProgress(session, 2_500).finally(() => {
@@ -1464,7 +1489,7 @@ export class MpvPlayerManager {
           void attemptStreamRecovery();
         } else {
           // Never loaded — surface actionable error, close idle window, and DO NOT overwrite DB progress
-          failStreamAndQuit("桌面播放器无法打开该片源，可尝试切换 IINA 或网页播放。");
+          failStreamAndQuit("桌面播放器无法打开该片源，请重试或选择其他片源。");
         }
       }
     });
@@ -1476,10 +1501,14 @@ export class MpvPlayerManager {
       void (async () => {
         await this.flushFinalProgress(session, 2_500);
         if (this.session?.id === sessionId) {
-          this.session = null;
-          if (state.fileLoaded && state.endFileReason !== "error") {
+          if (!state.fileLoaded) {
+            failStreamAndQuit(code === 0 ? "播放已取消。" : "播放器在载入视频前退出，请重试。");
+          } else if (state.endFileReason !== "error") {
             emitEndedOnce(state.endFileReason ?? "quit", computePlayedFlag(state));
+          } else {
+            failStreamAndQuit("视频连接已断开，请重试。");
           }
+          this.session = null;
         }
         ipc.close();
         this.cleanupSessionFiles(session);

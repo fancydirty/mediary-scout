@@ -161,9 +161,9 @@ async function searchForDune() {
 }
 
 function expectOpenDetail(item: DualSearchExternalItem) {
-  expect(searchState.closeSearch).toHaveBeenCalledTimes(1);
+  // Details cover the results until dismissed, so Back restores this exact list.
+  expect(searchState.closeSearch).not.toHaveBeenCalled();
   expect(searchState.openMediaSheet).toHaveBeenCalledExactlyOnceWith({ tmdbId: item.tmdbId, mediaType: item.mediaType });
-  expect(searchState.closeSearch.mock.invocationCallOrder[0]!).toBeLessThan(searchState.openMediaSheet.mock.invocationCallOrder[0]!);
   expect(requestTrackingAction).not.toHaveBeenCalled();
   expect(requestSeriesAction).not.toHaveBeenCalled();
 }
@@ -189,7 +189,7 @@ describe("DualSearchModal", () => {
   it("stays idle while typing or composing and submits only on Enter or the search button", async () => {
     fetchSearch.mockResolvedValueOnce(response());
     const idle = renderToStaticMarkup(await openSearch("  "));
-    expect(idle).toContain("输入片名后按回车搜索");
+    expect(idle).toContain("同时搜索片库和 TMDB");
     expect(idle).toContain("Enter 搜索 · Esc 关闭");
     expect(idle).not.toContain('aria-label="执行搜索"');
     expect(idle).toContain("scrollbar-width:none");
@@ -201,7 +201,7 @@ describe("DualSearchModal", () => {
     pressKey("Enter", false, 229);
     await vi.advanceTimersByTimeAsync(1000);
     expect(fetchSearch).not.toHaveBeenCalled();
-    expect(renderToStaticMarkup(render())).toContain("按 Enter 搜索「沙丘」");
+    expect(renderToStaticMarkup(render())).toContain("搜索「沙丘」");
 
     pressKey("Enter");
     await vi.advanceTimersByTimeAsync(0);
@@ -212,7 +212,7 @@ describe("DualSearchModal", () => {
     typeQuery("银翼杀手");
     await vi.advanceTimersByTimeAsync(1000);
     const draft = renderToStaticMarkup(render());
-    expect(draft).toContain("按 Enter 搜索「银翼杀手」");
+    expect(draft).toContain("搜索「银翼杀手」");
     expect(draft).not.toContain("搜索结果");
     expect(fetchSearch).toHaveBeenCalledTimes(1);
     fetchSearch.mockResolvedValueOnce(response("银翼杀手", []));
@@ -227,7 +227,7 @@ describe("DualSearchModal", () => {
     fetchSearch.mockImplementationOnce(() => new Promise((resolve) => { completeSearch = resolve; }));
     const initial = await openSearch("  沙丘 ");
     expect(find(initial, "input")?.value).toBe("沙丘");
-    expect(renderToStaticMarkup(initial)).toContain("按 Enter 搜索「沙丘」");
+    expect(renderToStaticMarkup(initial)).toContain("搜索「沙丘」");
     await vi.advanceTimersByTimeAsync(1000);
     expect(fetchSearch).not.toHaveBeenCalled();
     pressKey("Enter");
@@ -242,10 +242,10 @@ describe("DualSearchModal", () => {
     expect(signal?.aborted).toBe(true);
     completeSearch(response());
     await vi.advanceTimersByTimeAsync(0);
-    expect(renderToStaticMarkup(render())).toContain("输入片名后按回车搜索");
+    expect(renderToStaticMarkup(render())).toContain("同时搜索片库和 TMDB");
     expect(renderToStaticMarkup(render())).not.toContain("正在搜索");
     typeQuery("沙丘");
-    expect(renderToStaticMarkup(render())).toContain("按 Enter 搜索「沙丘」");
+    expect(renderToStaticMarkup(render())).toContain("搜索「沙丘」");
     expect(fetchSearch).toHaveBeenCalledTimes(1);
   });
 
@@ -275,7 +275,7 @@ describe("DualSearchModal", () => {
     fetchSearch.mockResolvedValueOnce(response());
     const tree = await searchForDune();
     const html = renderToStaticMarkup(tree);
-    expect(html).toContain("↑↓ 选择 · Enter 查看详情 · 点右侧按钮直接获取 · Esc 关闭");
+    expect(html).toContain("↑↓ 选择 · Enter 查看详情 · Esc 关闭");
     expect(html).not.toMatch(/<button\b[^>]*>(?:(?!<\/button>)[\s\S])*<button\b/);
     clickButton((props) => props["aria-label"] === `查看 ${item.title} 详情`);
     expectOpenDetail(item);

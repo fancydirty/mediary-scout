@@ -2,8 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { CueFace } from "./mediary-brand";
-import { ChevronLeft, ChevronRight, Film, Info, Play, Search } from "lucide-react";
+import { CueFace, LibraryMark } from "./mediary-brand";
+import { Check, ChevronLeft, ChevronRight, Film, Info, ListFilterPlus, Play, Search, X } from "lucide-react";
+import { useReducedMotion } from "motion/react";
+import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import type {
   CinemaContinueItem,
   CinemaLibraryData,
@@ -17,132 +19,14 @@ import {
   type MediaSheetTarget,
 } from "./cinema-overlay-context";
 
-export type WallTypeFilter = "all" | "movie" | "tv" | "anime";
-export type WallStateFilter = "all" | "airing" | "missing" | "complete";
-export type WallSortMode = "added" | "watched" | "year" | "title";
-
-export interface WallFilterState {
-  type: WallTypeFilter;
-  state: WallStateFilter;
-  sort: WallSortMode;
-}
+import {
+  buildWallQueryUrl, filterAndSortLibraryPosters, isCinemaEntryPlayable, isPosterEntryMissing, parseWallQueryState,
+  posterSummary, type WallFilterState,
+} from "../lib/library-wall";
 
 export interface InitialOpenMediaTarget {
   tmdbId: number;
   mediaType?: "movie" | "tv" | "anime";
-}
-
-const VALID_WALL_TYPES = new Set<WallTypeFilter>(["all", "movie", "tv", "anime"]);
-const VALID_WALL_STATES = new Set<WallStateFilter>(["all", "airing", "missing", "complete"]);
-const VALID_WALL_SORTS = new Set<WallSortMode>(["added", "watched", "year", "title"]);
-
-function isPlayablePosterEntry(
-  entry: Pick<CinemaPosterEntry, "type" | "state" | "obtainedEpisodes">,
-): boolean {
-  return entry.type === "movie"
-    ? entry.state === "complete" || entry.obtainedEpisodes > 0
-    : entry.obtainedEpisodes > 0;
-}
-
-export function isPosterEntryMissing(entry: CinemaPosterEntry): boolean {
-  if (entry.type !== "movie") {
-    return entry.totalAiredEpisodes > entry.obtainedEpisodes;
-  }
-  return !isPlayablePosterEntry(entry) && entry.state !== "reserved";
-}
-
-export function parseWallQueryState(search: string): WallFilterState {
-  const raw = search.startsWith("?") ? search.slice(1) : search;
-  const params = new URLSearchParams(raw);
-  const typeParam = (params.get("type") ?? "").trim() as WallTypeFilter;
-  const stateParam = (params.get("state") ?? "").trim() as WallStateFilter;
-  const sortParam = (params.get("sort") ?? "").trim() as WallSortMode;
-  return {
-    type: VALID_WALL_TYPES.has(typeParam) ? typeParam : "all",
-    state: VALID_WALL_STATES.has(stateParam) ? stateParam : "all",
-    sort: VALID_WALL_SORTS.has(sortParam) ? sortParam : "added",
-  };
-}
-
-export function buildWallQueryUrl(currentHref: string, next: WallFilterState): string {
-  const url = new URL(currentHref, "http://localhost");
-  if (next.type !== "all") {
-    url.searchParams.set("type", next.type);
-  } else {
-    url.searchParams.delete("type");
-  }
-  if (next.state !== "all") {
-    url.searchParams.set("state", next.state);
-  } else {
-    url.searchParams.delete("state");
-  }
-  if (next.sort !== "added") {
-    url.searchParams.set("sort", next.sort);
-  } else {
-    url.searchParams.delete("sort");
-  }
-  const qs = url.searchParams.toString();
-  return `${url.pathname}${qs ? `?${qs}` : ""}${url.hash}`;
-}
-
-function compareByAddedDesc(a: CinemaPosterEntry, b: CinemaPosterEntry): number {
-  const hasA = Boolean(a.addedAt);
-  const hasB = Boolean(b.addedAt);
-  if (hasA !== hasB) return hasA ? -1 : 1;
-  if (a.addedAt && b.addedAt && a.addedAt !== b.addedAt) {
-    return b.addedAt.localeCompare(a.addedAt);
-  }
-  if (a.year !== b.year) return b.year - a.year;
-  const relA = a.releaseDate ?? "";
-  const relB = b.releaseDate ?? "";
-  if (relA !== relB) return relB.localeCompare(relA);
-  return a.title.localeCompare(b.title, "zh-CN");
-}
-
-export function filterAndSortLibraryPosters(
-  entries: readonly CinemaPosterEntry[],
-  filters: WallFilterState,
-): CinemaPosterEntry[] {
-  const filtered = entries.filter((entry) => {
-    if (filters.type !== "all" && entry.type !== filters.type) {
-      return false;
-    }
-    if (filters.state === "airing" && !entry.airing) {
-      return false;
-    }
-    if (filters.state === "missing" && !isPosterEntryMissing(entry)) {
-      return false;
-    }
-    if (filters.state === "complete" && entry.state !== "complete") {
-      return false;
-    }
-    return true;
-  });
-
-  return [...filtered].sort((a, b) => {
-    if (filters.sort === "watched") {
-      const hasW_A = Boolean(a.lastPlayedAt);
-      const hasW_B = Boolean(b.lastPlayedAt);
-      if (hasW_A !== hasW_B) return hasW_A ? -1 : 1;
-      if (a.lastPlayedAt && b.lastPlayedAt && a.lastPlayedAt !== b.lastPlayedAt) {
-        return b.lastPlayedAt.localeCompare(a.lastPlayedAt);
-      }
-      return compareByAddedDesc(a, b);
-    }
-    if (filters.sort === "year") {
-      if (a.year !== b.year) return b.year - a.year;
-      const relA = a.releaseDate ?? "";
-      const relB = b.releaseDate ?? "";
-      if (relA !== relB) return relB.localeCompare(relA);
-      return a.title.localeCompare(b.title, "zh-CN");
-    }
-    if (filters.sort === "title") {
-      const cmp = a.title.localeCompare(b.title, "zh-CN");
-      if (cmp !== 0) return cmp;
-      return b.year - a.year;
-    }
-    return compareByAddedDesc(a, b);
-  });
 }
 
 export function CinemaLibraryClient({
@@ -151,16 +35,15 @@ export function CinemaLibraryClient({
   initialOpen = null,
   initialWallFilters,
 }: {
-  data: CinemaLibraryData;
+  data: Pick<CinemaLibraryData, "continueWatching" | "posterEntries" | "recentlyAdded" | "inProgress">;
   initialQuery?: string;
   initialOpen?: InitialOpenMediaTarget | null;
   initialWallFilters?: Partial<WallFilterState>;
 }) {
   const { mediaTarget, openMediaSheet, openSearch } = useCinemaOverlay();
-  const [heroIndex, setHeroIndex] = useState(0);
-  const [typeFilter, setTypeFilter] = useState<WallTypeFilter>(initialWallFilters?.type ?? "all");
-  const [stateFilter, setStateFilter] = useState<WallStateFilter>(initialWallFilters?.state ?? "all");
-  const [sortMode, setSortMode] = useState<WallSortMode>(initialWallFilters?.sort ?? "added");
+  const [filters, setFilters] = useState<WallFilterState>({
+    type: "all", state: "all", sort: "added", ...initialWallFilters,
+  });
   const openedInitialKeyRef = useRef<string | null>(null);
   const openedQueryRef = useRef<string>("");
 
@@ -203,59 +86,37 @@ export function CinemaLibraryClient({
     openSearch(trimmed);
   }, [initialOpenKey, initialQuery, openSearch]);
 
-  // Initialize and sync wall filters (`type`, `state`, `sort`) with URL query parameters
   useEffect(() => {
-    const syncWallFromUrl = () => {
-      const parsed = parseWallQueryState(window.location.search);
-      setTypeFilter(parsed.type);
-      setStateFilter(parsed.state);
-      setSortMode(parsed.sort);
-    };
-    if (!initialWallFilters) {
-      syncWallFromUrl();
-    }
+    const syncWallFromUrl = () => setFilters(parseWallQueryState(window.location.search));
+    if (!initialWallFilters) syncWallFromUrl();
     window.addEventListener("popstate", syncWallFromUrl);
     return () => window.removeEventListener("popstate", syncWallFromUrl);
   }, [initialWallFilters]);
 
   const applyWallFilters = useCallback((next: WallFilterState) => {
-    setTypeFilter(next.type);
-    setStateFilter(next.state);
-    setSortMode(next.sort);
-    if (typeof window !== "undefined") {
-      const nextUrl = buildWallQueryUrl(window.location.href, next);
-      window.history.replaceState(window.history.state, "", nextUrl);
-    }
+    setFilters(next);
+    window.history.replaceState(window.history.state, "", buildWallQueryUrl(window.location.href, next));
   }, []);
 
-  const resetWallFilters = useCallback(() => {
-    applyWallFilters({ type: "all", state: "all", sort: sortMode });
-  }, [applyWallFilters, sortMode]);
+  const resetWallFilters = () => applyWallFilters({ type: "all", state: "all", sort: filters.sort });
 
-  const activeHero = data.heroItems[heroIndex] ?? data.heroItems[0] ?? null;
-  const recentlyAdded = data.recentlyAdded ?? [];
+  const posters = useMemo(() => filterAndSortLibraryPosters(
+    data.posterEntries, filters, data.recentlyAdded,
+  ), [data.posterEntries, data.recentlyAdded, filters]);
 
-  const filteredPosters = useMemo(
-    () =>
-      filterAndSortLibraryPosters(data.posterEntries, {
-        type: typeFilter,
-        state: stateFilter,
-        sort: sortMode,
-      }),
-    [data.posterEntries, sortMode, stateFilter, typeFilter],
-  );
+  const open = (entry: CinemaPosterEntry, autoPlay = false) =>
+    openMediaSheet({ tmdbId: entry.tmdbId, mediaType: entry.type, autoPlay });
 
-  if (data.posterEntries.length === 0 && data.inProgress.length === 0) {
+  if (!data.posterEntries.length && !data.inProgress.length) {
     return (
       <div className="m2-container">
-        <section className="flex min-h-[60dvh] flex-col items-center justify-center gap-5 text-center">
-          <h1 className="m2-display mb-3 max-w-[18ch] text-3xl font-semibold tracking-[-0.025em] text-[var(--m2-ink)] sm:text-5xl">
-            想先看哪部？
-          </h1>
-          <div className="flex flex-wrap items-center gap-3">
+        <section className="flex min-h-[60dvh] flex-col items-center justify-center gap-7 text-center">
+          <LibraryMark size={52} active />
+          <h1 className="text-3xl font-semibold tracking-tight">想先看哪部？</h1>
+          <div className="flex flex-wrap items-center justify-center gap-3">
             <Button variant="primary" onClick={() => openSearch("")}>
-              <Search size={15} aria-hidden="true" />
-              搜索片名
+              <Search size={17} aria-hidden="true" />
+              搜片名
             </Button>
             <Button variant="secondary" asChild>
               <Link href="/cue">
@@ -270,590 +131,271 @@ export function CinemaLibraryClient({
   }
 
   return (
-    <>
-      {/* Full-Bleed Photographic Cinema Hero */}
-      {activeHero ? (
-        <section className="m2-hero" aria-label="精选影片">
-          {tmdbImageUrl(activeHero.backdropPath ?? activeHero.posterPath, "w1280") ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={tmdbImageUrl(activeHero.backdropPath ?? activeHero.posterPath, "w1280")!}
-              alt={activeHero.title}
-              className="absolute inset-0 h-full w-full object-cover object-[center_22%] opacity-90 transition-opacity duration-300"
-            />
-          ) : null}
-          <div className="m2-hero-scrim-bottom" aria-hidden="true" />
-          <div className="m2-hero-scrim-left" aria-hidden="true" />
+    <div className="m2-container m2-library">
+      <h1 className="sr-only">片库</h1>
+      {data.continueWatching.length > 0 && (
+        <ContinueRail>
+          {data.continueWatching.map(item => (
+            <ContinueWatchingCard key={`${item.type}-${item.tmdbId}`} item={item} onOpenSheet={openMediaSheet} />
+          ))}
+        </ContinueRail>
+      )}
 
-          <div className="relative z-[2] mx-auto grid w-full max-w-[var(--m2-page-max)] grid-cols-1 items-end gap-6 px-[var(--m2-page-gutter)] pt-12 pb-8 sm:gap-8 sm:pt-10 sm:pb-12 md:grid-cols-[minmax(0,1fr)_auto]">
-            <div className="min-w-0 max-w-[56ch]">
-              <p className="m2-tabular mb-2.5 text-xs font-medium text-[var(--m2-ink-2)] sm:mb-3">
-                {activeHero.metaLine}
-              </p>
-              <h1 className="m2-display mb-2.5 text-[clamp(1.75rem,4.5vw,3.375rem)] font-semibold leading-[1.1] tracking-[-0.025em] text-[var(--m2-ink)] sm:mb-3">
-                {activeHero.title}
-              </h1>
-              {activeHero.overview ? (
-                <p className="mb-5 line-clamp-2 max-w-[50ch] text-[14px] leading-[1.6] text-[var(--m2-ink-2)] sm:mb-6 sm:text-[15px]">
-                  {activeHero.overview}
-                </p>
-              ) : null}
-
-              {activeHero.progressPercent > 0 && activeHero.remainingLabel ? (
-                <div className="mb-5 flex max-w-[320px] items-center gap-3 sm:mb-6">
-                  <div className="h-[3px] flex-1 overflow-hidden rounded-full bg-[var(--m2-progress-track)]">
-                    <div
-                      className="h-full rounded-full bg-[var(--m2-accent)]"
-                      style={{ width: `${activeHero.progressPercent}%` }}
-                    />
-                  </div>
-                  <span className="m2-tabular whitespace-nowrap text-xs text-[var(--m2-ink-2)]">
-                    {activeHero.remainingLabel}
-                  </span>
-                </div>
-              ) : null}
-
-              <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
-                {activeHero.chooseEpisode ? (
-                  <Button variant="primary" onClick={() => openMediaSheet({ tmdbId: activeHero.tmdbId, mediaType: activeHero.type })}>
-                    选择分集
-                  </Button>
-                ) : activeHero.playable ? (
-                  <>
-                    <Button
-                      variant="primary"
-                      data-testid="hero-play-btn"
-                      className="max-sm:h-10 max-sm:px-4"
-                      onClick={() =>
-                        openMediaSheet({
-                          tmdbId: activeHero.tmdbId,
-                          mediaType: activeHero.type,
-                          seasonNumber: activeHero.seasonNumber,
-                          episodeNumber: activeHero.episodeNumber,
-                          autoPlay: true,
-                        })
-                      }
-                    >
-                      <Play size={14} fill="currentColor" aria-hidden="true" />
-                      {activeHero.isUpNext ? "接着看" : activeHero.progressPercent > 0 ? "继续观看" : "立即播放"}
-                      {activeHero.seasonNumber && activeHero.episodeNumber ? ` · 第 ${activeHero.seasonNumber} 季第 ${activeHero.episodeNumber} 集` : null}
-                    </Button>
-                    <Button
-                      variant="heroGhost"
-                      className="max-sm:h-10 max-sm:px-4"
-                      onClick={() =>
-                        openMediaSheet({
-                          tmdbId: activeHero.tmdbId,
-                          mediaType: activeHero.type,
-                          autoPlay: false,
-                        })
-                      }
-                    >
-                      {activeHero.type === "movie" ? "影片详情" : "选集与详情"}
-                    </Button>
-                  </>
-                ) : (
-                  <Button
-                    variant="primary"
-                    className="max-sm:h-10 max-sm:px-4"
-                    onClick={() =>
-                      openMediaSheet({
-                        tmdbId: activeHero.tmdbId,
-                        mediaType: activeHero.type,
-                      })
-                    }
-                  >
-                    查看详情与获取
-                  </Button>
-                )}
-              </div>
-            </div>
-
-            {data.heroItems.length > 1 ? (
-              <div
-                className="flex min-w-0 max-w-full flex-row flex-nowrap items-center gap-1.5 overflow-x-auto pr-6 pb-0.5 [mask-image:linear-gradient(to_right,black_84%,transparent)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:pr-0 sm:[mask-image:none] md:flex-col md:items-end md:overflow-visible"
-                role="group"
-                aria-label="切换精选影片"
-              >
-                {data.heroItems.map((item, idx) => (
-                  <button
-                    key={`${item.type}-${item.tmdbId}`}
-                    type="button"
-                    aria-pressed={idx === heroIndex}
-                    onClick={() => setHeroIndex(idx)}
-                    className={`inline-flex shrink-0 cursor-pointer items-center gap-2.5 whitespace-nowrap rounded-full px-3.5 py-2 text-xs font-medium leading-none backdrop-blur-md transition-[background-color,color] duration-150 md:rounded-[12px] ${
-                      idx === heroIndex
-                        ? "bg-[var(--m2-hero-btn-bg)] text-[var(--m2-ink)] ring-1 ring-white/15"
-                        : "bg-black/35 text-white/75 hover:bg-[var(--m2-ghost-bg)] hover:text-[var(--m2-ink)] md:bg-transparent md:text-[var(--m2-ink-3)]"
-                    }`}
-                  >
-                    <span className="max-w-[160px] truncate md:max-w-[220px]">{item.title}</span>
-                    <span
-                      className={`h-[2px] w-4 shrink-0 rounded-full ${
-                        idx === heroIndex ? "bg-[var(--m2-accent)]" : "bg-[var(--m2-rule-strong)]"
-                      }`}
-                      aria-hidden="true"
-                    />
-                  </button>
-                ))}
-              </div>
-            ) : null}
+      {data.inProgress.length > 0 && (
+        <section className="m2-pending" aria-label="获取进度">
+          <Link href="/activity" className="inline-flex shrink-0 items-center gap-2">
+            <span className="m2-pulse" aria-hidden="true" />
+            获取进度
+            <ChevronRight size={16} aria-hidden="true" />
+          </Link>
+          <div className="m2-rail-track">
+            {data.inProgress.map(item => {
+              const status = item.status === "queued" ? "排队中" : "获取中";
+              return (
+                <button
+                  key={`${item.type}-${item.tmdbId}-${item.title}`}
+                  type="button"
+                  disabled={!item.tmdbId}
+                  className="inline-flex max-w-full shrink-0 items-center gap-2 enabled:cursor-pointer enabled:hover:text-accent-text"
+                  onClick={() => openMediaSheet({ tmdbId: item.tmdbId, mediaType: item.type })}
+                  aria-label={`${item.title} ${status}`}
+                >
+                  <span className="truncate">{item.title}</span>
+                  <span className="shrink-0 text-ink-2">{status}</span>
+                </button>
+              );
+            })}
           </div>
         </section>
-      ) : null}
+      )}
 
-      <div className="m2-container">
-        {/* Shelf 0: In-Progress Acquisitions (visible even before first title lands in library) */}
-        {data.inProgress.length > 0 ? (
-          <section className="mb-10" aria-label="获取进度">
-            <div className="mb-4 flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2.5">
-                <span className="m2-pulse" aria-hidden="true" />
-                <h2 className="m-0 text-xl font-semibold tracking-[-0.015em] text-[var(--m2-ink)]">
-                  获取进度
-                </h2>
-                <span className="m2-tabular rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-2 py-0.5 text-xs text-[var(--m2-ink-2)]">
-                  {data.inProgress.length}
-                </span>
-              </div>
-            </div>
-            <div className="m2-shelf-container">
-              <div className="m2-shelf-grid m2-shelf-grid-6">
-                {data.inProgress.map((item) => {
-                  const poster = tmdbImageUrl(item.posterPath, "w342");
-                  const status = item.status === "queued" ? "排队中" : "获取中";
-                  const cardInner = (
-                    <>
-                      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[12px] border border-[var(--m2-accent-ring)] bg-[var(--m2-paper-1)]">
-                        {poster ? (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img
-                            src={poster}
-                            alt={item.title}
-                            loading="lazy"
-                            decoding="async"
-                            className="h-full w-full object-cover opacity-75"
-                          />
-                        ) : (
-                          <div className="flex h-full w-full items-center justify-center px-3 text-center text-xs text-[var(--m2-ink-3)]">
-                            {item.title}
-                          </div>
-                        )}
-                        <span className="absolute right-2 bottom-2 inline-flex items-center gap-1.5 rounded-full bg-black/75 px-2.5 py-1 text-[11px] font-medium text-[var(--m2-accent-text)] backdrop-blur-sm">
-                          {item.status === "running" && <span className="m2-pulse" aria-hidden="true" />}
-                          {status}
-                        </span>
-                      </div>
-                      <div className="min-w-0">
-                        <p className="m-0 truncate text-sm font-medium text-[var(--m2-ink)]">{item.title}</p>
-                        <p className="m2-tabular m-0 text-xs text-[var(--m2-ink-3)]">{item.year || status}</p>
-                      </div>
-                    </>
-                  );
-                  if (item.tmdbId) {
-                    return (
-                      <button
-                        key={`${item.type}-${item.tmdbId}`}
-                        type="button"
-                        onClick={() => openMediaSheet({ tmdbId: item.tmdbId, mediaType: item.type })}
-                        className="flex min-w-0 cursor-pointer flex-col gap-2 text-left"
-                        aria-label={`${item.title} ${status}，点击查看详情`}
-                      >
-                        {cardInner}
-                      </button>
-                    );
-                  }
-                  return (
-                    <div
-                      key={`${item.type}-${item.tmdbId}`}
-                      className="flex min-w-0 flex-col gap-2"
-                      aria-label={`${item.title} ${status}`}
-                    >
-                      {cardInner}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </section>
-        ) : null}
-
-        {/* Rail 1: Continue Watching & Up Next (Horizontal 16:9 Scroll Rail, up to 15 items) */}
-        {data.continueWatching.length > 0 ? (
-          <section className="mb-12" aria-label="继续观看">
-            <div className="mb-4 flex items-center justify-between gap-4">
-              <h2 className="m-0 text-xl font-semibold tracking-[-0.015em] text-[var(--m2-ink)]">继续观看</h2>
-              <Button variant="ghost" size="sm" asChild>
-                <Link href="/feed">去动态看看</Link>
-              </Button>
-            </div>
-            <HorizontalScrollRail label="继续观看" itemCount={data.continueWatching.length}>
-              {data.continueWatching.map((item) => (
-                <ContinueWatchingCard
-                  key={`${item.type}-${item.tmdbId}`}
-                  item={item}
-                  onOpenSheet={openMediaSheet}
-                />
-              ))}
-            </HorizontalScrollRail>
-          </section>
-        ) : null}
-
-        {/* Rail 2: Recently Added (Horizontal 2:3 Poster Scroll Rail, up to 15 items) */}
-        {recentlyAdded.length > 0 && recentlyAdded.length < data.posterEntries.length ? (
-          <section className="mb-12" aria-label="最近入库">
-            <div className="mb-4 flex items-center justify-between gap-4">
-              <h2 className="m-0 text-xl font-semibold tracking-[-0.015em] text-[var(--m2-ink)]">最近入库</h2>
-            </div>
-            <HorizontalScrollRail label="最近入库" itemCount={recentlyAdded.length}>
-              {recentlyAdded.map((entry) => (
-                <div
-                  key={`recent-${entry.type}-${entry.tmdbId}`}
-                  className="w-[152px] shrink-0 snap-start sm:w-[172px]"
-                >
-                  <PosterCard
-                    entry={entry}
-                    onOpen={() => openMediaSheet({ tmdbId: entry.tmdbId, mediaType: entry.type })}
-                  />
-                </div>
-              ))}
-            </HorizontalScrollRail>
-          </section>
-        ) : null}
-
-        {/* Full Library Wall: Split Type + Status Filters + Sort + Live Count */}
-        <section className="mb-12" aria-label="全部片库">
-          <div className="mb-5 flex flex-col gap-3.5 lg:flex-row lg:items-center lg:justify-between">
-            <div className="flex items-baseline gap-2.5">
-              <h2 className="m-0 text-xl font-semibold tracking-[-0.015em] text-[var(--m2-ink)]">片库收藏</h2>
-              <span className="m2-tabular text-xs font-medium text-[var(--m2-ink-3)]">
-                共 {filteredPosters.length} 部
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-              <div className="flex flex-wrap items-center gap-1" role="group" aria-label="类型筛选">
-                {(
-                  [
-                    { id: "all", label: "全部" },
-                    { id: "movie", label: "电影" },
-                    { id: "tv", label: "剧集" },
-                    { id: "anime", label: "动画" },
-                  ] as const
-                ).map((pill) => (
-                  <button
-                    key={pill.id}
-                    type="button"
-                    aria-pressed={typeFilter === pill.id}
-                    onClick={() => applyWallFilters({ type: pill.id, state: stateFilter, sort: sortMode })}
-                    className={`h-8 cursor-pointer whitespace-nowrap rounded-full px-3 text-xs font-medium leading-none transition-[background-color,color] duration-150 ${
-                      typeFilter === pill.id
-                        ? "bg-[var(--m2-paper-2)] text-[var(--m2-ink)]"
-                        : "text-[var(--m2-ink-2)] hover:bg-[var(--m2-ghost-bg)] hover:text-[var(--m2-ink)]"
-                    }`}
-                  >
-                    {pill.label}
-                  </button>
-                ))}
-              </div>
-
-              <span className="hidden h-4 w-px bg-[var(--m2-rule-subtle)] sm:inline-block" aria-hidden="true" />
-
-              <div className="flex flex-wrap items-center gap-1" role="group" aria-label="状态筛选">
-                {(
-                  [
-                    { id: "all", label: "全部状态" },
-                    { id: "airing", label: "追更中" },
-                    { id: "missing", label: "有缺集" },
-                    { id: "complete", label: "已收齐" },
-                  ] as const
-                ).map((pill) => (
-                  <button
-                    key={pill.id}
-                    type="button"
-                    aria-pressed={stateFilter === pill.id}
-                    onClick={() => applyWallFilters({ type: typeFilter, state: pill.id, sort: sortMode })}
-                    className={`h-8 cursor-pointer whitespace-nowrap rounded-full px-3 text-xs font-medium leading-none transition-[background-color,color] duration-150 ${
-                      stateFilter === pill.id
-                        ? "bg-[var(--m2-paper-2)] text-[var(--m2-ink)]"
-                        : "text-[var(--m2-ink-2)] hover:bg-[var(--m2-ghost-bg)] hover:text-[var(--m2-ink)]"
-                    }`}
-                  >
-                    {pill.label}
-                  </button>
-                ))}
-              </div>
-
-              <span className="hidden h-4 w-px bg-[var(--m2-rule-subtle)] sm:inline-block" aria-hidden="true" />
-
-              <label className="inline-flex items-center gap-1.5 text-xs text-[var(--m2-ink-3)]">
-                <span className="sr-only">排序方式</span>
-                <select
-                  aria-label="排序方式"
-                  value={sortMode}
-                  onChange={(e) =>
-                    applyWallFilters({
-                      type: typeFilter,
-                      state: stateFilter,
-                      sort: e.target.value as WallSortMode,
-                    })
-                  }
-                  className="m2-select !min-h-8 !w-auto !rounded-full !bg-[var(--m2-paper-1)] !py-1 !pr-7 !pl-3 text-xs font-medium text-[var(--m2-ink-2)]"
-                >
-                  <option value="added">最近入库</option>
-                  <option value="watched">最近观看</option>
-                  <option value="year">年份</option>
-                  <option value="title">片名</option>
-                </select>
-              </label>
-            </div>
-          </div>
-
-          {filteredPosters.length === 0 ? (
-            <div className="flex flex-col items-center justify-center gap-3 rounded-[20px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-6 py-12 text-center">
-              <p className="m-0 text-sm text-[var(--m2-ink-3)]">当前筛选条件下暂无影片</p>
-              {typeFilter !== "all" || stateFilter !== "all" ? (
-                <Button variant="secondary" size="sm" onClick={resetWallFilters}>
-                  重置筛选
-                </Button>
-              ) : null}
+      {data.posterEntries.length > 0 && (
+        <section aria-label="全部片库" className="min-w-0">
+          <WallControls filters={filters} change={applyWallFilters} count={posters.length} />
+          {posters.length === 0 ? (
+            <div className="flex min-h-44 flex-col items-center justify-center gap-4 text-ink-2">
+              <p>没有符合条件的作品</p>
+              <Button variant="secondary" size="sm" onClick={resetWallFilters}>重置筛选</Button>
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 lg:gap-5">
-              {filteredPosters.map((entry) => (
-                <PosterCard
-                  key={`${entry.type}-${entry.tmdbId}`}
-                  entry={entry}
-                  wallCard
-                  onOpen={() => openMediaSheet({ tmdbId: entry.tmdbId, mediaType: entry.type })}
-                />
+            <div className="m2-poster-grid">
+              {posters.map(entry => (
+                <PosterCard key={`${entry.type}-${entry.tmdbId}`} entry={entry} open={open} />
               ))}
             </div>
           )}
         </section>
-
-      </div>
-    </>
-  );
-}
-
-function HorizontalScrollRail({
-  label,
-  itemCount,
-  children,
-}: {
-  label: string;
-  itemCount: number;
-  children: ReactNode;
-}) {
-  const trackRef = useRef<HTMLDivElement | null>(null);
-  const [canPrev, setCanPrev] = useState(false);
-  const [canNext, setCanNext] = useState(false);
-
-  const updateScrollBounds = useCallback(() => {
-    const el = trackRef.current;
-    if (!el) return;
-    setCanPrev(el.scrollLeft > 4);
-    setCanNext(el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
-  }, []);
-
-  useEffect(() => {
-    updateScrollBounds();
-    const el = trackRef.current;
-    if (!el) return;
-    el.addEventListener("scroll", updateScrollBounds, { passive: true });
-    let ro: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined") {
-      ro = new ResizeObserver(() => updateScrollBounds());
-      ro.observe(el);
-    }
-    return () => {
-      el.removeEventListener("scroll", updateScrollBounds);
-      ro?.disconnect();
-    };
-  }, [itemCount, updateScrollBounds]);
-
-  const scrollByPage = (dir: -1 | 1) => {
-    const el = trackRef.current;
-    if (!el) return;
-    const step = Math.max(280, Math.round(el.clientWidth * 0.82));
-    el.scrollBy({ left: dir * step, behavior: "smooth" });
-  };
-
-  return (
-    <div className="m2-rail-wrap">
-      {canPrev ? (
-        <button
-          type="button"
-          onClick={() => scrollByPage(-1)}
-          aria-label={`向左滚动${label}`}
-          className="m2-rail-arrow m2-rail-arrow-prev"
-        >
-          <ChevronLeft size={16} aria-hidden="true" />
-        </button>
-      ) : null}
-      <div ref={trackRef} className="m2-rail-track">
-        {children}
-      </div>
-      {canNext ? (
-        <button
-          type="button"
-          onClick={() => scrollByPage(1)}
-          aria-label={`向右滚动${label}`}
-          className="m2-rail-arrow m2-rail-arrow-next"
-        >
-          <ChevronRight size={16} aria-hidden="true" />
-        </button>
-      ) : null}
+      )}
     </div>
   );
 }
 
-export function ContinueWatchingCard({
-  item,
-  onOpenSheet,
-}: {
+const types = [
+  ["all", "全部"], ["movie", "电影"], ["tv", "剧集"], ["anime", "动漫"],
+] as const;
+const states = [
+  ["all", "全部状态"], ["recent", "最近入库"], ["airing", "追更中"], ["missing", "有缺集"], ["complete", "已收齐"],
+] as const;
+const sorts = [
+  ["added", "最近入库"], ["watched", "最近观看"], ["year", "上映年份"], ["title", "片名"],
+] as const;
+
+function WallControls({ filters, change, count }: {
+  filters: WallFilterState;
+  change: (next: WallFilterState) => void;
+  count: number;
+}) {
+  const [options, setOptions] = useState(false);
+  const stateLabel = states.find(([id]) => id === filters.state)?.[1];
+  const sortLabel = sorts.find(([id]) => id === filters.sort)?.[1];
+  const stateButtons = (
+    <div role="group" aria-label="状态筛选" className="m2-wall-states">
+      {states.map(([state, label]) => (
+        <button key={state} type="button" aria-pressed={state === filters.state}
+          onClick={() => {
+            change({ ...filters, state: filters.state === state ? "all" : state });
+            setOptions(false);
+          }}>
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+
+  return (
+    <div className="m2-wall-controls">
+      <div className="m2-wall-types" role="group" aria-label="类型筛选">
+        {types.map(([type, label]) => (
+          <button key={type} type="button" aria-pressed={filters.type === type} onClick={() => change({ ...filters, type })}>
+            {label}
+          </button>
+        ))}
+      </div>
+      <span className="m2-wall-count m2-tabular" role="status">共 {count} 部</span>
+      <div className="m2-wall-wide">{stateButtons}</div>
+      <Popover open={options} onOpenChange={setOptions}>
+        <PopoverTrigger asChild>
+          <button className="m2-wall-sort" type="button" aria-label={`筛选和排序，${stateLabel}，按${sortLabel}`}
+            data-filtered={filters.state !== "all" || filters.sort !== "added"}>
+            <ListFilterPlus size={21} aria-hidden="true" />
+            {filters.sort !== "added" && <span>{sortLabel}</span>}
+          </button>
+        </PopoverTrigger>
+        <PopoverContent className="m2-wall-options w-[204px] rounded-2xl p-2" collisionPadding={12}>
+          <div className="m2-wall-compact">
+            <h3>筛选</h3>
+            {stateButtons}
+          </div>
+          <h3>排序方式</h3>
+          <div role="group" aria-label="排序方式">
+            {sorts.map(([sort, label]) => (
+              <button key={sort} type="button" aria-pressed={sort === filters.sort}
+                onClick={() => { change({ ...filters, sort }); setOptions(false); }}>
+                {label}
+                {filters.sort === sort && <Check size={17} aria-hidden="true" />}
+              </button>
+            ))}
+          </div>
+        </PopoverContent>
+      </Popover>
+      {filters.state !== "all" && (
+        <button className="m2-wall-clear m2-wall-compact" type="button" onClick={() => change({ ...filters, state: "all" })}>
+          {stateLabel} · {count} 部 <X size={14} aria-label="清除筛选" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+function ContinueRail({ children }: { children: ReactNode }) {
+  const track = useRef<HTMLDivElement>(null);
+  const [bounds, setBounds] = useState({ prev: false, next: false });
+  const reduce = useReducedMotion();
+
+  useEffect(() => {
+    const el = track.current;
+    if (!el) return;
+    const update = () => {
+      const prev = el.scrollLeft > 3;
+      const next = el.scrollLeft + el.clientWidth < el.scrollWidth - 3;
+      setBounds(last => last.prev === prev && last.next === next ? last : { prev, next });
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    el.addEventListener("scroll", update, { passive: true });
+    return () => {
+      el.removeEventListener("scroll", update);
+      observer.disconnect();
+    };
+  }, [children]);
+
+  const page = (dir: number) => {
+    const el = track.current;
+    if (!el) return;
+    const item = el.firstElementChild;
+    if (!item) return;
+    const stride = item.getBoundingClientRect().width + parseFloat(getComputedStyle(el).columnGap);
+    const count = Math.max(1, Math.round(el.clientWidth / stride));
+    el.scrollBy({ left: dir * stride * count, behavior: reduce ? "instant" : "smooth" });
+  };
+
+  return (
+    <section aria-label="继续观看" className="m2-continue">
+      <div className="m2-continue-heading">
+        <h2>继续观看</h2>
+        {(bounds.prev || bounds.next) && (
+          <div className="inline-flex gap-1">
+            <Button variant="ghost" size="icon" aria-label="向左滚动继续观看" disabled={!bounds.prev} onClick={() => page(-1)}>
+              <ChevronLeft size={21} aria-hidden="true" />
+            </Button>
+            <Button variant="ghost" size="icon" aria-label="向右滚动继续观看" disabled={!bounds.next} onClick={() => page(1)}>
+              <ChevronRight size={21} aria-hidden="true" />
+            </Button>
+          </div>
+        )}
+      </div>
+      <div ref={track} className="m2-rail-track">{children}</div>
+    </section>
+  );
+}
+
+export function ContinueWatchingCard({ item, onOpenSheet }: {
   item: CinemaContinueItem;
   onOpenSheet: (target: MediaSheetTarget) => void;
 }) {
-  const still = tmdbImageUrl(item.backdropPath ?? item.posterPath, "w1280");
+  const target = { tmdbId: item.tmdbId, mediaType: item.type,
+    ...(item.type !== "movie" ? { seasonNumber: item.seasonNumber } : {}) };
   return (
-    <div className="m2-still-card relative w-[78vw] max-w-[320px] shrink-0 snap-start sm:w-[296px] md:w-[312px]">
+    <div className="m2-continue-item">
       <button
         type="button"
         data-testid={`continue-play-${item.type}-${item.tmdbId}`}
-        onClick={() =>
-          onOpenSheet({
-            tmdbId: item.tmdbId,
-            mediaType: item.type,
-            ...(item.type !== "movie" ? { seasonNumber: item.seasonNumber, episodeNumber: item.episodeNumber } : {}),
-            autoPlay: true,
-          })
-        }
-        className="flex w-full cursor-pointer flex-col gap-3 text-left"
+        aria-label={`${item.subtitle}，${item.remainingLabel}`}
+        onClick={() => onOpenSheet({ ...target,
+          ...(item.type !== "movie" ? { episodeNumber: item.episodeNumber } : {}), autoPlay: true })}
+        className="m2-continue-play"
       >
-        <div className="relative aspect-video w-full overflow-hidden rounded-[16px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] transition-[border-color] duration-150 hover:border-[var(--m2-rule-strong)]">
-          {still ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={still}
-              alt={item.title}
-              loading="lazy"
-              decoding="async"
-              className="h-full w-full object-cover"
-            />
-          ) : (
-            <div className="flex h-full w-full items-center justify-center px-4 text-center text-xs text-[var(--m2-ink-3)]">
-              {item.title}
-            </div>
+        <span className="m2-continue-art">
+          <Artwork path={item.backdropPath ?? item.posterPath} wide />
+          <span className="m2-continue-time m2-tabular">
+            <Play size={19} fill="currentColor" aria-hidden="true" />
+            {item.isUpNext ? "下一集" : item.remainingLabel}
+          </span>
+          {!item.isUpNext && item.progressPercent > 0 && (
+            <span className="m2-continue-meter"><span style={{ width: `${item.progressPercent}%` }} /></span>
           )}
-          <div className="m2-still-scrim" aria-hidden="true" />
-          {item.isUpNext ? (
-            <span className="m2-badge m2-badge-ok absolute bottom-3 left-3 z-[1]">接着看</span>
+        </span>
+        <span className="m2-continue-caption">
+          <strong className="truncate">{item.title}</strong>
+          {item.type !== "movie" && item.seasonNumber && item.episodeNumber ? (
+            <span className="m2-tabular shrink-0 text-ink-2">第 {item.seasonNumber} 季 · 第 {item.episodeNumber} 集</span>
           ) : null}
-          <span
-            className="m2-still-play absolute right-3 bottom-4 z-[1] flex h-[38px] w-[38px] items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] shadow-[var(--m2-shadow-subtle)]"
-            aria-hidden="true"
-          >
-            <Play size={14} fill="currentColor" />
-          </span>
-          {!item.isUpNext && item.progressPercent > 0 ? (
-            <div className="absolute right-0 bottom-0 left-0 h-[3px] bg-[var(--m2-progress-track)]">
-              <div
-                className="h-full bg-[var(--m2-accent)]"
-                style={{ width: `${item.progressPercent}%` }}
-              />
-            </div>
-          ) : null}
-        </div>
-        <div className="flex min-w-0 items-baseline justify-between gap-3">
-          <span className="truncate text-[15px] font-medium text-[var(--m2-ink)]">
-            {item.subtitle}
-          </span>
-          <span className="m2-tabular shrink-0 whitespace-nowrap text-xs text-[var(--m2-ink-3)]">
-            {item.remainingLabel}
-          </span>
-        </div>
+        </span>
       </button>
-
       <button
         type="button"
         data-testid={`continue-info-${item.type}-${item.tmdbId}`}
         aria-label={`查看《${item.title}》详情与选集`}
-        onClick={(e) => {
-          e.stopPropagation();
-          onOpenSheet({
-            tmdbId: item.tmdbId,
-            mediaType: item.type,
-            ...(item.type !== "movie" ? { seasonNumber: item.seasonNumber } : {}),
-            autoPlay: false,
-          });
+        title="查看详情"
+        onClick={event => {
+          event.stopPropagation();
+          onOpenSheet({ ...target, autoPlay: false });
         }}
-        className="absolute top-2.5 right-2.5 z-[2] flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-[var(--m2-rule)] bg-[var(--m2-hero-btn-bg)] text-[var(--m2-ink-2)] backdrop-blur-md transition-[background-color,color,border-color] duration-150 hover:border-[var(--m2-rule-strong)] hover:bg-[var(--m2-hero-btn-hover)] hover:text-[var(--m2-ink)]"
+        className="m2-continue-info"
       >
-        <Info size={15} aria-hidden="true" />
+        <Info size={18} aria-hidden="true" />
       </button>
     </div>
   );
 }
 
-function PosterCard({
-  entry,
-  wallCard = false,
-  onOpen,
-}: {
-  entry: CinemaPosterEntry;
-  wallCard?: boolean;
-  onOpen: () => void;
-}) {
-  const posterSrc = tmdbImageUrl(entry.posterPath, "w342");
-  const isSeries = entry.type !== "movie";
-  const isPlayable = isPlayablePosterEntry(entry);
-  const subMeta = isSeries
-    ? `${entry.year} · ${entry.seasonCount} 季 · ${entry.obtainedEpisodes}/${Math.max(entry.totalAiredEpisodes, entry.obtainedEpisodes)} 集`
-    : `${entry.year} · ${entry.state === "reserved" ? "上映预定" : isPlayable ? "电影" : "待获取"}`;
+function Artwork({ path, wide = false }: { path: string | null; wide?: boolean }) {
+  const src = tmdbImageUrl(path, wide ? "w500" : "w342");
+  const [failed, setFailed] = useState<string>();
+  return src && failed !== src ? (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img src={src} loading="lazy" alt="" decoding="async" onError={() => setFailed(src)} />
+  ) : <Film size={27} className="text-ink-3" aria-hidden="true" />;
+}
 
+function PosterCard({ entry, open }: {
+  entry: CinemaPosterEntry;
+  open: (entry: CinemaPosterEntry, autoPlay?: boolean) => void;
+}) {
   return (
-    <button
-      type="button"
-      onClick={onOpen}
-      className={`m2-poster-card${wallCard ? " m2-wall-card" : ""} flex w-full min-w-0 cursor-pointer flex-col gap-2.5 text-left`}
-    >
-      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[12px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] transition-[border-color] duration-150 hover:border-[var(--m2-rule-strong)]">
-        {posterSrc ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={posterSrc}
-            alt={entry.title}
-            loading="lazy"
-            decoding="async"
-            className="h-full w-full object-cover"
-          />
-        ) : (
-          <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-3 text-center text-[var(--m2-ink-3)]">
-            <Film size={20} aria-hidden="true" />
-            <span className="line-clamp-2 text-xs font-medium">{entry.title}</span>
-          </div>
-        )}
-        <div className="m2-poster-hover" aria-hidden="true">
-          <span className="text-xs font-medium text-[var(--m2-ink)]">
-            {isPlayable && isSeries ? "选集播放" : "查看详情"}
-          </span>
-          {isPlayable ? (
-            <span className="inline-flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] shadow-[var(--m2-shadow-subtle)]">
-              <Play size={13} fill="currentColor" />
-            </span>
-          ) : (
-            <span className="inline-flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-2)]/90 text-[var(--m2-ink)] shadow-[var(--m2-shadow-subtle)] backdrop-blur-sm">
-              <ChevronRight size={15} />
-            </span>
-          )}
-        </div>
-      </div>
-      <div className="truncate text-[13px] font-medium leading-[1.35] text-[var(--m2-ink)]">
-        {entry.title}
-      </div>
-      <div className="m2-tabular -mt-1.5 truncate text-xs text-[var(--m2-ink-3)]">{subMeta}</div>
-    </button>
+    <div className="m2-wall-card">
+      <button type="button" className="m2-poster-card" onClick={() => open(entry)}>
+        <span className="m2-poster-art"><Artwork path={entry.posterPath} /></span>
+        <strong>{entry.title}</strong>
+        <span className="m2-poster-meta m2-tabular" data-missing={isPosterEntryMissing(entry)}>{posterSummary(entry)}</span>
+      </button>
+      {isCinemaEntryPlayable(entry) && !entry.chooseEpisode && (
+        <button type="button" className="m2-poster-play" onClick={() => open(entry, true)}
+          aria-label={`播放《${entry.title}》`} title="播放">
+          <Play size={17} fill="currentColor" aria-hidden="true" />
+        </button>
+      )}
+    </div>
   );
 }

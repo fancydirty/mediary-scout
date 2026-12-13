@@ -78,7 +78,7 @@ it("the rail and the sheet never resurrect an older season or skip an absent, mi
         expect(target).toMatchObject({ status: "playable", seasonNumber: 2, episodeNumber: n + 1 });
       } else {
         expect(lib.continueWatching).toHaveLength(0);
-        expect(lib.heroItems[0]).toMatchObject({ chooseEpisode: true });
+        expect(lib.posterEntries[0]).toMatchObject({ chooseEpisode: true });
         expect(target?.status).toBe("choose_episode");
         if (kind === "absent" || kind === "removed") expect(next(2, n)).toBeNull();
       }
@@ -124,7 +124,7 @@ it("offers episode one to a first-time viewer from the library and unnumbered ba
       expect(resolvePrimaryPlaybackTarget(payload, { seasonNumber: s, timelineEpisode: null })).toMatchObject(expected);
       expect(resolvePrimaryPlaybackTarget(payload, { seasonNumber: s, timelineEpisode: n })).toMatchObject({ episodeNumber: n });
       const lib = await getCinemaLibraryData();
-      expect(lib.heroItems[0]?.chooseEpisode).not.toBe(true);
+      expect(lib.posterEntries[0]?.chooseEpisode).not.toBe(true);
       expect(lib.continueWatching).toHaveLength(0);
     }), { numRuns: 32 });
 });

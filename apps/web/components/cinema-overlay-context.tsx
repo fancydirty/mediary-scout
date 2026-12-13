@@ -145,7 +145,7 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const openMediaSheet = useCallback((target: MediaSheetTarget) => {
-    setSearchOpen(false);
+    // A result opens above its search. Keep the list and query alive for Back.
     setMediaTarget({ ...target });
 
     if (typeof window !== "undefined") {
@@ -186,6 +186,7 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
 
   const dismissMediaSheetForNavigation = useCallback(() => {
     // Leave ?open= in this history entry so Back can restore the sheet.
+    setSearchOpen(false);
     setMediaTarget(null);
     pushedHistoryRef.current = false;
   }, []);
@@ -203,6 +204,10 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
   const closeSearch = useCallback(() => {
     setSearchOpen(false);
     setSearchInitialQuery("");
+  }, []);
+
+  useEffect(() => () => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
   }, []);
 
   const refreshActivity = useCallback(() => {
@@ -256,23 +261,18 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
-        setSearchInitialQuery("");
-        setSearchOpen((prev) => {
-          const next = !prev;
-          if (next) {
-            setMediaTarget(null);
-            clearOpenFromUrlReplace();
-          }
-          return next;
-        });
+        if (mediaTarget && searchOpen) {
+          closeMediaSheet();
+        } else if (searchOpen) {
+          closeSearch();
+        } else {
+          openSearch("");
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      if (toastTimer.current) clearTimeout(toastTimer.current);
-    };
-  }, [clearOpenFromUrlReplace]);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [closeMediaSheet, closeSearch, mediaTarget, openSearch, searchOpen]);
 
   return (
     <CinemaOverlayContext.Provider

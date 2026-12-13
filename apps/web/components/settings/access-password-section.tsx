@@ -1,4 +1,5 @@
 import { connection } from "next/server";
+import { resolveIsDesktop } from "../../lib/playback-mode";
 import { isDemoMode } from "../../lib/demo-mode";
 import { resolveCurrentIsOwner } from "../../lib/settings-attention-server";
 import { hasLoginPassword } from "../../lib/workflow-runtime";
@@ -11,7 +12,7 @@ import { AccessPasswordCard } from "./access-password-card";
  */
 export async function AccessPasswordSection() {
   await connection();
-  if (isDemoMode() || !(await resolveCurrentIsOwner())) return null;
+  if (resolveIsDesktop() || isDemoMode() || !(await resolveCurrentIsOwner())) return null;
   const passwordSet = (await hasLoginPassword()) !== false;
   return <AccessPasswordCard initialPasswordSet={passwordSet} />;
 }

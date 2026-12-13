@@ -9,7 +9,7 @@ it("a detached player must not start video before React can handle loadedmetadat
     const markup = renderToStaticMarkup(createElement(CinemaWebPlayer, {
       itemId: "episode", url: `https://media.invalid/episode-${episodeNumber}.mp4`,
       title: "测试", tmdbId: 1, mediaType: "tv", seasonNumber: 1, episodeNumber, startSeconds,
-      subtitles: [], isDemo: false, desktopMpvReady: false, onDesktopHandoff() {}, onToast() {}, onClose() {},
+      subtitles: [], isDemo: false, onToast() {}, onClose() {},
     }));
     expect(markup).toContain("<video");
     expect(markup).not.toMatch(/<(?:video|source)\b[^>]*\bsrc=/);

@@ -59,6 +59,7 @@ let tray: Tray | null = null;
 let isQuitting = false;
 let serverBooted = false;
 const mpvManager = new MpvPlayerManager();
+const playerResources = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, "..", ".player");
 // A newer published release, once a check has found one (tray item + notification).
 let offeredUpdate: LatestRelease | null = null;
 let lastUpdateCheckAt: number | null = null;
@@ -148,7 +149,7 @@ async function bootstrap(): Promise<void> {
 }
 
 const ALLOWED_SUBTITLE_EXTS = new Set(["srt", "ass", "ssa", "vtt", "sup"]);
-const VALID_SUBTITLE_ID_RE = /^lsub_[a-f0-9]{16,64}$/i;
+const VALID_SUBTITLE_ID_RE = /^(?:lsub_[a-fA-F0-9]{16,64}|dsub_[A-Za-z0-9_-]{16,512})$/;
 const MAX_SUBTITLE_BYTES = 20 * 1024 * 1024;
 let playRequestSeq = 0;
 
@@ -268,79 +269,54 @@ function isLoopbackBaseUrl(rawUrl: string | null): rawUrl is string {
  * into a per-session `0o700` temp directory with real file extensions (`.ass`/`.srt`/`.sup`).
  * NEVER passes `serverAgentToken` to `mpv` HTTP headers (prevents 302 CDN credential leak!).
  */
-async function prefetchSubtitlesForMpv(
-  subs: readonly MpvStructuredSubtitleRef[] | undefined,
-): Promise<{ tempDir: string | null; files: MpvLocalSubtitleFile[] }> {
-  if (!subs || subs.length === 0 || !isLoopbackBaseUrl(serverBaseUrl)) {
-    return { tempDir: null, files: [] };
-  }
-
-  let tempDir: string;
-  try {
-    const parent = path.join(os.tmpdir(), "mediary-mpv-subs-");
-    tempDir = mkdtempSync(parent);
-    if (process.platform !== "win32") {
-      try {
-        mkdirSync(tempDir, { recursive: true, mode: 0o700 });
-      } catch {
-        // mkdtempSync already creates with 0o700 on POSIX
-      }
-    }
-  } catch {
-    return { tempDir: null, files: [] };
-  }
-
+function prefetchSubtitlesForMpv(subs: readonly MpvStructuredSubtitleRef[] | undefined) {
   const files: MpvLocalSubtitleFile[] = [];
+  const base = serverBaseUrl;
+  const cancel = new AbortController();
+  let dir: string | undefined;
+  const cleanup = () => {
+    cancel.abort();
+    if (dir) {
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+  };
+  if (!subs?.length || !isLoopbackBaseUrl(base)) return { files, cleanup };
+  try {
+    dir = mkdtempSync(path.join(os.tmpdir(), "mediary-mpv-subs-"));
+  } catch {
+    return { files, cleanup };
+  }
   const headers: Record<string, string> = {};
-  if (serverAgentToken) {
-    headers.Authorization = `Bearer ${serverAgentToken}`;
-  }
+  if (serverAgentToken) headers.Authorization = `Bearer ${serverAgentToken}`;
 
-  for (let i = 0; i < Math.min(subs.length, 12); i++) {
-    const sub = subs[i]!;
-    if (!sub.id || typeof sub.id !== "string" || !VALID_SUBTITLE_ID_RE.test(sub.id)) continue;
-    const rawExt = (sub.ext ?? "").replace(/^\./, "").toLowerCase().trim();
-    const safeExt = ALLOWED_SUBTITLE_EXTS.has(rawExt) ? rawExt : "srt";
-
-    try {
-      const subUrl = `${serverBaseUrl}api/subtitles/${encodeURIComponent(sub.id)}`;
-      const res = await net.fetch(subUrl, {
-        method: "GET",
-        headers,
-        // Never follow redirects when sending the local Agent API Bearer token!
-        redirect: "manual",
-        signal: AbortSignal.timeout(8_000),
+  // Start the preferred track alongside the video. Queue alternatives behind
+  // it so a subtitle pack never buffers twelve downloads at once.
+  let previous = Promise.resolve(true);
+  const ordered = [...subs].sort((a, b) => Number(!!b.isDefault) - Number(!!a.isDefault));
+  for (const [i, sub] of ordered.entries()) {
+    const ext = sub.ext.toLowerCase().replace(/^\./, "");
+    if (!VALID_SUBTITLE_ID_RE.test(sub.id) || !ALLOWED_SUBTITLE_EXTS.has(ext)) continue;
+    const localPath = path.join(dir, `${String(i).padStart(2, "0")}.${ext}`);
+    const ready = previous.then(async () => {
+      if (cancel.signal.aborted) return false;
+      const res = await net.fetch(`${base}api/subtitles/${encodeURIComponent(sub.id)}`, {
+        headers, redirect: "manual",
+        signal: AbortSignal.any([cancel.signal, AbortSignal.timeout(8_000)]),
       });
-      if (res.status !== 200) continue;
-      const declaredLen = Number(res.headers.get("content-length") ?? "0");
-      if (Number.isFinite(declaredLen) && declaredLen > MAX_SUBTITLE_BYTES) continue;
-
+      if (res.status !== 200 || Number(res.headers.get("content-length")) > MAX_SUBTITLE_BYTES) {
+        await res.body?.cancel();
+        return false;
+      }
       const arr = await res.arrayBuffer();
-      if (arr.byteLength === 0 || arr.byteLength > MAX_SUBTITLE_BYTES) continue;
-
-      const localPath = path.join(tempDir, `${String(i).padStart(2, "0")}.${safeExt}`);
+      if (cancel.signal.aborted || !arr.byteLength || arr.byteLength > MAX_SUBTITLE_BYTES) return false;
       writeFileSync(localPath, Buffer.from(arr), { mode: 0o600 });
-      files.push({
-        localPath,
-        displayTitle: sub.displayTitle || `字幕 ${i + 1}`,
-        language: sub.language || "chi",
-        ...(sub.isDefault ? { isDefault: true } : {}),
-      });
-    } catch {
-      // Skip individual failing subtitle without blocking video playback
-    }
+      return true;
+    }).catch(() => false);
+    files.push({ localPath, ready, displayTitle: sub.displayTitle || `字幕 ${i + 1}`,
+      language: sub.language || "chi", isDefault: !!sub.isDefault });
+    previous = ready;
   }
-
-  if (files.length === 0) {
-    try {
-      rmSync(tempDir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
-    return { tempDir: null, files: [] };
-  }
-
-  return { tempDir, files };
+  return { files, cleanup };
 }
 
 function sendMpvEventToRenderer(ev: MpvUiEvent): void {
@@ -351,7 +327,7 @@ function sendMpvEventToRenderer(ev: MpvUiEvent): void {
 
 function registerMpvIpcHandlers(): void {
   ipcMain.handle("mediary:mpv-status", () => {
-    const binary = resolveMpvBinary({ resourcesPath: process.resourcesPath });
+    const binary = resolveMpvBinary({ resourcesPath: playerResources });
     return {
       available: binary !== null,
       binary,
@@ -372,7 +348,7 @@ function registerMpvIpcHandlers(): void {
     if (!input || typeof input.url !== "string" || !isAllowedMpvMediaUrl(input.url)) {
       return { ok: false, error: "播放地址无效，仅支持 http/https 媒体流。" };
     }
-    const binary = resolveMpvBinary({ resourcesPath: process.resourcesPath });
+    const binary = resolveMpvBinary({ resourcesPath: playerResources });
     if (!binary) {
       return {
         ok: false,
@@ -382,23 +358,7 @@ function registerMpvIpcHandlers(): void {
 
     const reqSeq = ++playRequestSeq;
     const safeSubtitles = sanitizeSubtitleRefs(input.subtitles);
-    const prefetched = await prefetchSubtitlesForMpv(safeSubtitles);
-    const cleanupSubs = () => {
-      if (prefetched.tempDir) {
-        try {
-          rmSync(prefetched.tempDir, { recursive: true, force: true });
-        } catch {
-          // ignore cleanup errors
-        }
-      }
-    };
-
-    // Fence against superseded rapid clicks or app quit during subtitle prefetch!
-    if (reqSeq !== playRequestSeq || isQuitting) {
-      cleanupSubs();
-      return { ok: false, error: isQuitting ? "应用正在退出" : "已切换至新的播放任务" };
-    }
-
+    const prefetched = prefetchSubtitlesForMpv(safeSubtitles);
     const safeHeaders = filterAllowedMpvHeaders(input.headers);
     const startSeconds =
       typeof input.startSeconds === "number" && Number.isFinite(input.startSeconds) && input.startSeconds >= 0
@@ -444,35 +404,22 @@ function registerMpvIpcHandlers(): void {
 
     return mpvManager.launch(launchRequest, {
       binaryPath: binary,
-      resourcesPath: process.resourcesPath,
+      resourcesPath: playerResources,
       userAgent: `MediaryDesktop/${app.getVersion()}`,
-      onCleanup: cleanupSubs,
+      onCleanup: prefetched.cleanup,
       resolveNextTrack: async () => {
         if (isQuitting || reqSeq !== playRequestSeq || queueCursor >= sanitizedQueue.length) {
           return null;
         }
         const nextItem = sanitizedQueue[queueCursor++];
         if (!nextItem) return null;
-        const nextPrefetched = await prefetchSubtitlesForMpv(nextItem.subtitles);
-        const cleanupNextSubs = () => {
-          if (nextPrefetched.tempDir) {
-            try {
-              rmSync(nextPrefetched.tempDir, { recursive: true, force: true });
-            } catch {
-              // ignore cleanup errors
-            }
-          }
-        };
-        if (isQuitting || reqSeq !== playRequestSeq) {
-          cleanupNextSubs();
-          return null;
-        }
+        const nextPrefetched = prefetchSubtitlesForMpv(nextItem.subtitles);
         return {
           track: {
             ...nextItem,
             ...(nextPrefetched.files.length > 0 ? { localSubtitles: nextPrefetched.files } : {}),
           },
-          onCleanup: cleanupNextSubs,
+          onCleanup: nextPrefetched.cleanup,
         };
       },
       onEvent: (ev) => {
@@ -600,15 +547,38 @@ async function startServer(): Promise<string> {
 }
 
 function createWindow(url: string): void {
+  const themeFile = path.join(app.getPath("userData"), "theme");
+  let theme = "spotify";
+  try {
+    if (readFileSync(themeFile, "utf8").trim() === "obsidian") theme = "obsidian";
+  } catch {
+    // A first launch has no theme preference.
+  }
+  ipcMain.on("mediary:theme", (event, next: unknown) => {
+    if (event.sender !== mainWindow?.webContents || (next !== "spotify" && next !== "obsidian")) return;
+    try {
+      writeFileSync(themeFile, next, { mode: 0o600 });
+    } catch {
+      console.warn("[desktop] 无法保存本机配色");
+    }
+  });
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 840,
+    minWidth: 720,
+    minHeight: 520,
+    backgroundColor: "#0a0d0c",
+    ...(process.platform === "darwin" ? {
+      titleBarStyle: "hiddenInset",
+      trafficLightPosition: { x: 18, y: 30 },
+    } : { autoHideMenuBar: true }),
     // 显示用中文主名;技术标识(appId / productName)保持英文不变 —— 改那些会让
     // 系统认成另一个应用,老用户升级时装出两份、数据还不通。
-    title: "巡影 · Mediary Scout",
-    show: true,
+    title: "巡影 · Mediary",
+    show: false,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
+      additionalArguments: [`--mediary-theme=${theme}`],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -635,6 +605,7 @@ function createWindow(url: string): void {
     if (decision.preventDefault) event.preventDefault();
     if (decision.hideWindow) mainWindow?.hide();
   });
+  mainWindow.once("ready-to-show", () => mainWindow?.show());
   void mainWindow.loadURL(url);
 }
 

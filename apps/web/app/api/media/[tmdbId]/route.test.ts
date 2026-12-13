@@ -189,6 +189,51 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
     ];
   });
 
+  it.each([
+    { desktop: true, enabled: false, remote: false, demo: false, local: true, server: false },
+    { desktop: true, enabled: true, remote: false, demo: false, local: true, server: false },
+    { desktop: true, enabled: true, remote: true, demo: false, local: false, server: false },
+    { desktop: true, enabled: false, remote: false, demo: true, local: false, server: false },
+    { desktop: false, enabled: false, remote: false, demo: false, local: false, server: false },
+    { desktop: false, enabled: true, remote: true, demo: false, local: false, server: true },
+  ])("separates desktop playback from the server switch (%j)", async ({ desktop, enabled, remote, demo, local, server }) => {
+    vi.stubEnv("MEDIA_TRACK_DESKTOP", desktop ? "1" : "0");
+    try {
+      mockVirtualEmbyEnabled = enabled;
+      mockRemoteRequest = remote;
+      mockDemoMode = demo;
+      mockDetailResult = { ...mockDetailResult, obtained: true, embyItemId: "mov_157336" };
+      const response = await GET(new NextRequest("http://127.0.0.1:3300/api/media/157336"), {
+        params: Promise.resolve({ tmdbId: "157336" }),
+      });
+      const payload = await response.json() as MediaSheetResponse;
+      expect(payload.virtualEmbyEnabled).toBe(server);
+      expect(!!payload.desktopPlayback).toBe(local);
+      expect(Object.keys(payload.playbackTokens)).toEqual(local || server ? ["mov_157336"] : []);
+      if (local || server) expect(payload.playbackTokens.mov_157336).toMatch(/^pt_/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("prepares an autoplay request from the library without waiting for a TMDB artwork warm", async () => {
+    vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
+    try {
+      mockVirtualEmbyEnabled = true;
+      mockDetailResult = { ...mockDetailResult, obtained: true, embyItemId: "mov_157336" };
+      const res = await GET(new NextRequest("http://localhost/api/media/157336?t=movie&intent=play"), {
+        params: Promise.resolve({ tmdbId: "157336" }),
+      });
+      const json = await res.json() as MediaSheetResponse;
+      expect(ensureTmdbEnrichmentMock).not.toHaveBeenCalled();
+      expect(json.playbackTokens.mov_157336).toMatch(/^pt_/);
+      expect(json.subtitles.length).toBeGreaterThan(0);
+      expect(getDetailViewMock).toHaveBeenCalledWith(157336, undefined, "movie", { allowProxyStreams: true, playbackOnly: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("derives deduplicated displayTitle, picks first Chinese text track as isDefault, sets Cache-Control: no-store, and honors playback-thresholds", async () => {
     const res = await GET(new NextRequest("http://localhost:3300/api/media/157336"), {
       params: Promise.resolve({ tmdbId: "157336" }),

@@ -51,19 +51,17 @@ export function TrackingTimeline({
   const [retriedRunIds, setRetriedRunIds] = useState<Set<string>>(new Set());
 
   const stripRef = useRef<HTMLDivElement | null>(null);
-  const todayBtnRef = useRef<HTMLButtonElement | null>(null);
+  const activeDay = days.find(d => d.dateIso === selectedIso) ?? days.find(d => d.isToday) ?? days[0];
 
-  // Center Today pill horizontally inside the strip on mount without scrolling the page vertically
+  // Center the selected day on small screens without disturbing page scroll.
   useEffect(() => {
     const strip = stripRef.current;
-    const todayEl = todayBtnRef.current;
-    if (!strip || !todayEl) return;
-    const targetLeft =
-      todayEl.offsetLeft - strip.clientWidth / 2 + todayEl.offsetWidth / 2;
-    strip.scrollLeft = Math.max(0, targetLeft);
-  }, []);
+    const selected = strip?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!strip || !selected) return;
+    strip.scrollLeft += selected.getBoundingClientRect().left - strip.getBoundingClientRect().left
+      + (selected.offsetWidth - strip.clientWidth) / 2;
+  }, [activeDay?.dateIso]);
 
-  const activeDay = days.find((d) => d.dateIso === selectedIso) ?? days.find((d) => d.isToday) ?? days[0];
   if (!activeDay) return null;
 
   const handleRetryRun = async (runId: string, title: string) => {
@@ -115,10 +113,10 @@ export function TrackingTimeline({
   return (
     <section aria-label="追更与入库动态" className="flex flex-col gap-5">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h1 className="m2-display m-0 text-[24px] font-semibold tracking-[-0.02em] text-[var(--m2-ink)]">
+        <h1 className="text-2xl font-semibold tracking-tight">
           追更与入库
         </h1>
-        <span className="m2-tabular text-xs text-[var(--m2-ink-3)]">
+        <span className="m2-tabular text-sm text-ink-2">
           {activeDay.isToday
             ? `今天 · ${monthDayText}`
             : activeDay.relativeSubtitle
@@ -127,70 +125,51 @@ export function TrackingTimeline({
         </span>
       </div>
 
-      {/* 11-day horizontal pill strip (-7 .. 今天 .. +3) */}
       <div
-        ref={stripRef}
-        role="tablist"
-        aria-label="选择日期查看动态"
-        className="-mx-1 flex items-center gap-1.5 overflow-x-auto px-1 py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        ref={stripRef} role="tablist" aria-label="选择日期查看动态" className="m2-calendar"
+        onKeyDown={event => {
+          const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
+          if (!keys.includes(event.key)) return;
+          event.preventDefault();
+          const pos = days.indexOf(activeDay);
+          const next = event.key === "Home" ? 0 : event.key === "End" ? days.length - 1
+            : (pos + (event.key === "ArrowRight" ? 1 : -1) + days.length) % days.length;
+          setSelectedIso(days[next]!.dateIso);
+          event.currentTarget.querySelectorAll("button")[next]?.focus({ preventScroll: true });
+        }}
       >
-        {days.map((day) => {
+        {days.map(day => {
           const selected = day.dateIso === activeDay.dateIso;
-          const needsReview = day.attention.some((item) =>
+          const needsReview = day.attention.some(item =>
             item.kind === "foreign_work" || item.kind === "transfer_failed" || item.retriableRunId);
+          const label = [day.dateIso, day.weekdayLabel, needsReview && "有待处理作品",
+            day.badgeCount > 0 && `${day.badgeCount} 条动态`].filter(Boolean).join("，");
           return (
             <button
-              key={day.dateIso}
-              ref={day.isToday ? todayBtnRef : undefined}
-              type="button"
-              role="tab"
-              aria-selected={selected}
-              title={needsReview ? "有待核查或获取失败的作品" : undefined}
+              key={day.dateIso} type="button" role="tab" tabIndex={selected ? 0 : -1}
+              id={`day-${day.dateIso}`} aria-controls="day-content" aria-selected={selected}
+              aria-label={label} title={label} aria-current={day.isToday ? "date" : undefined}
               onClick={() => setSelectedIso(day.dateIso)}
-              className={`group relative flex min-w-[62px] shrink-0 cursor-pointer flex-col items-center justify-center gap-1 rounded-[16px] px-3 py-2.5 transition-[background-color,border-color,color] duration-150 sm:flex-1 ${
-                selected
-                  ? "border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)] text-[var(--m2-ink)]"
-                  : "border border-transparent bg-[var(--m2-paper-1)]/65 text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)]/70 hover:text-[var(--m2-ink-2)]"
-              }`}
             >
-              <span
-                className={`text-[11px] font-medium leading-none ${
-                  day.isToday && !selected ? "text-[var(--m2-accent-text)]" : ""
-                }`}
-              >
+              <span className="m2-date-chip">
                 {day.weekdayLabel}
-              </span>
-              <span className="m2-tabular text-[15px] font-semibold leading-none text-[var(--m2-ink)]">
-                {day.dayNumber}
-              </span>
-              {day.badgeCount > 0 ? (
-                <span
-                  className={`m2-tabular mt-0.5 inline-flex h-4 min-w-[18px] items-center justify-center rounded-full px-1.5 text-[10px] font-semibold leading-none ${
-                    needsReview
-                      ? "bg-[var(--m2-paper-3)] text-[var(--m2-warn)]"
-                      : selected
-                      ? "bg-[var(--m2-accent)] text-[var(--m2-accent-ink)]"
-                      : "bg-[var(--m2-paper-3)] text-[var(--m2-ink-2)]"
-                  }`}
-                >
-                  {needsReview ? <span className="sr-only">有待处理作品，</span> : null}
-                  {day.badgeCount}
+                <strong className="m2-tabular">{day.dayNumber}</strong>
+                <span data-count={day.badgeCount} data-attention={needsReview} aria-hidden="true">
+                  {day.badgeCount > 0 ? day.badgeCount : null}
                 </span>
-              ) : (
-                <span className="mt-0.5 h-4" aria-hidden="true" />
-              )}
+              </span>
             </button>
           );
         })}
       </div>
 
-      {/* Selected Day War-Report */}
+      <div role="tabpanel" tabIndex={0} id="day-content" aria-labelledby={`day-${activeDay.dateIso}`}>
       {!hasAnyReportCard ? (
         <div className="py-6 text-sm text-[var(--m2-ink-3)]">
           {activeDay.isFuture ? "这天暂无追更剧集排期" : "这一天没有巡检入库记录"}
         </div>
       ) : (
-        <div className="overflow-hidden rounded-[20px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] divide-y divide-[var(--m2-rule-subtle)]">
+        <div className="m2-day-list" key={activeDay.dateIso}>
           {activeDay.landed.map((item) => {
             const retrying = Boolean(item.retriableRunId && retryingRunIds.has(item.retriableRunId));
             const retried = Boolean(item.retriableRunId && retriedRunIds.has(item.retriableRunId));
@@ -262,6 +241,7 @@ export function TrackingTimeline({
           ) : null}
         </div>
       )}
+      </div>
     </section>
   );
 }
@@ -283,10 +263,10 @@ function PosterThumb({
       alt={title}
       loading="lazy"
       decoding="async"
-      className="aspect-[2/3] w-[46px] shrink-0 rounded-[8px] bg-[var(--m2-paper-2)] object-cover"
+      className="aspect-[2/3] w-[54px] shrink-0 rounded-[8px] bg-[var(--m2-paper-2)] object-cover"
     />
   ) : (
-    <div className="flex aspect-[2/3] w-[46px] shrink-0 items-center justify-center rounded-[8px] bg-[var(--m2-paper-2)] text-[var(--m2-ink-3)]">
+    <div className="flex aspect-[2/3] w-[54px] shrink-0 items-center justify-center rounded-[8px] bg-[var(--m2-paper-2)] text-[var(--m2-ink-3)]">
       <Film size={15} aria-hidden="true" />
     </div>
   );
@@ -338,7 +318,7 @@ function LandedRow({
   return (
     <div
       data-created-at={item.createdAt}
-      className="flex flex-wrap items-center justify-between gap-3.5 px-4 py-3.5 sm:px-5"
+      className="m2-day-row"
     >
       <div className="flex min-w-0 flex-1 items-center gap-3.5">
         <PosterThumb posterPath={item.posterPath} title={item.title} onClick={onOpenDetail} />
@@ -349,7 +329,7 @@ function LandedRow({
               <button
                 type="button"
                 onClick={onOpenDetail}
-                className="min-w-0 cursor-pointer truncate text-left text-[14px] font-semibold text-[var(--m2-ink)] hover:underline"
+                className="min-w-0 cursor-pointer text-left text-base font-semibold text-[var(--m2-ink)] hover:underline"
               >
                 {heading}
               </button>
@@ -393,20 +373,20 @@ function LandedRow({
         </div>
       </div>
 
-      <div className="flex shrink-0 flex-wrap items-center gap-2">
+      <div className="m2-day-actions flex shrink-0 flex-wrap items-center gap-2">
         {hasMissing && onRetry ? <RetryButton {...{ onRetry, retrying, retried }} /> : null}
         {!hasMissing && onOpenDetail && onPlay ? (
-          <Button variant="ghost" size="sm" className="h-8 px-3" onClick={onOpenDetail}>
+          <Button variant="ghost" size="sm" className="hidden h-9 px-3 text-[13px] sm:inline-flex" onClick={onOpenDetail}>
             详情
           </Button>
         ) : null}
         {onPlay ? (
-          <Button variant="primary" size="sm" className="h-8 px-3.5" onClick={onPlay}>
+          <Button variant="primary" size="sm" className="h-9 px-4 text-[13px]" onClick={onPlay}>
             <Play size={12} fill="currentColor" aria-hidden="true" />
             播放
           </Button>
         ) : onOpenDetail ? (
-          <Button variant="secondary" size="sm" className="h-8 px-3.5" onClick={onOpenDetail}>
+          <Button variant="secondary" size="sm" className="h-9 px-4 text-[13px]" onClick={onOpenDetail}>
             查看
           </Button>
         ) : null}
@@ -440,7 +420,7 @@ function AttentionRow({
   return (
     <div
       data-created-at={item.createdAt}
-      className="flex flex-wrap items-center justify-between gap-3.5 px-4 py-3.5 sm:px-5"
+      className="m2-day-row"
     >
       <div className="flex min-w-0 flex-1 items-center gap-3.5">
         <PosterThumb posterPath={item.posterPath} title={item.title} onClick={onOpenDetail} />
@@ -451,7 +431,7 @@ function AttentionRow({
               <button
                 type="button"
                 onClick={onOpenDetail}
-                className="min-w-0 cursor-pointer truncate text-left text-[14px] font-semibold text-[var(--m2-ink)] hover:underline"
+                className="min-w-0 cursor-pointer text-left text-base font-semibold text-[var(--m2-ink)] hover:underline"
               >
                 {heading}
               </button>
@@ -520,14 +500,14 @@ function ScheduledRow({
   onOpenDetail: () => void;
 }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3.5 px-4 py-3.5 sm:px-5">
+    <div className="m2-day-row">
       <div className="flex min-w-0 flex-1 items-center gap-3.5">
         <PosterThumb posterPath={item.posterPath} title={item.title} onClick={onOpenDetail} />
         <div className="min-w-0 flex-1">
           <button
             type="button"
             onClick={onOpenDetail}
-            className="min-w-0 cursor-pointer truncate text-left text-[14px] font-semibold text-[var(--m2-ink)] hover:underline"
+            className="min-w-0 cursor-pointer text-left text-base font-semibold text-[var(--m2-ink)] hover:underline"
           >
             {item.title}
           </button>
@@ -539,12 +519,12 @@ function ScheduledRow({
 
       <div className="flex shrink-0 items-center gap-2">
         {onPlay ? (
-          <Button variant="primary" size="sm" className="h-8 px-3.5" onClick={onPlay}>
+          <Button variant="primary" size="sm" className="h-9 px-4 text-[13px]" onClick={onPlay}>
             <Play size={12} fill="currentColor" aria-hidden="true" />
             播放
           </Button>
         ) : (
-          <Button variant="ghost" size="sm" className="h-8 px-3" onClick={onOpenDetail}>
+          <Button variant="ghost" size="sm" className="h-9 px-3 text-[13px]" onClick={onOpenDetail}>
             详情
           </Button>
         )}

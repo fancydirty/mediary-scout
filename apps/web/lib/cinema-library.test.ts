@@ -34,34 +34,12 @@ vi.mock("./workflow-runtime", () => ({
 
 import {
   computeHasSpaceAttention,
-  formatCinemaHeroStateLabel,
   getCinemaLibraryData,
   isCinemaEntryPlayable,
   isSpaceAttentionNotice,
-  selectCinemaHeroEntries,
-  type CinemaPosterEntry,
 } from "./cinema-library";
 
-function makeEntry(overrides: Partial<CinemaPosterEntry> & { tmdbId: number; title: string }): CinemaPosterEntry {
-  return {
-    tmdbId: overrides.tmdbId,
-    title: overrides.title,
-    year: overrides.year ?? 2025,
-    type: overrides.type ?? "movie",
-    posterPath: overrides.posterPath ?? "/poster.jpg",
-    backdropPath: overrides.backdropPath ?? null,
-    overview: overrides.overview ?? "",
-    seasonCount: overrides.seasonCount ?? 1,
-    obtainedEpisodes: overrides.obtainedEpisodes ?? 0,
-    totalAiredEpisodes: overrides.totalAiredEpisodes ?? 1,
-    totalEpisodes: overrides.totalEpisodes ?? 1,
-    releaseDate: overrides.releaseDate ?? null,
-    state: overrides.state ?? "partial",
-    airing: overrides.airing ?? false,
-  };
-}
-
-describe("cinema-library hero selection & metadata", () => {
+describe("cinema-library availability & metadata", () => {
   it("computes playable accurately for movies, tv, and anime", () => {
     expect(isCinemaEntryPlayable({ type: "movie", state: "complete", obtainedEpisodes: 0 })).toBe(true);
     expect(isCinemaEntryPlayable({ type: "movie", state: "partial", obtainedEpisodes: 1 })).toBe(true);
@@ -71,90 +49,6 @@ describe("cinema-library hero selection & metadata", () => {
     expect(isCinemaEntryPlayable({ type: "tv", state: "partial", obtainedEpisodes: 0 })).toBe(false);
     expect(isCinemaEntryPlayable({ type: "anime", state: "complete", obtainedEpisodes: 0 })).toBe(false);
     expect(isCinemaEntryPlayable({ type: "anime", state: "complete", obtainedEpisodes: 12 })).toBe(true);
-  });
-
-  it("never formats a movie or 0-episode title as '已入库 0 集'", () => {
-    expect(
-      formatCinemaHeroStateLabel({ type: "movie", state: "partial", airing: false, obtainedEpisodes: 0 }),
-    ).toBe("待入库");
-    expect(
-      formatCinemaHeroStateLabel({ type: "movie", state: "reserved", airing: false, obtainedEpisodes: 0 }),
-    ).toBe("上映前预定");
-    expect(
-      formatCinemaHeroStateLabel({ type: "movie", state: "complete", airing: false, obtainedEpisodes: 1 }),
-    ).toBe("已入库");
-    expect(
-      formatCinemaHeroStateLabel({ type: "tv", state: "partial", airing: false, obtainedEpisodes: 0 }),
-    ).toBe("待入库");
-    expect(
-      formatCinemaHeroStateLabel({ type: "tv", state: "partial", airing: false, obtainedEpisodes: 4 }),
-    ).toBe("已入库 4 集");
-    expect(
-      formatCinemaHeroStateLabel({ type: "tv", state: "partial", airing: true, obtainedEpisodes: 4 }),
-    ).toBe("自动追更中");
-    expect(
-      formatCinemaHeroStateLabel({ type: "tv", state: "complete", airing: false, obtainedEpisodes: 10 }),
-    ).toBe("已全部入库");
-  });
-
-  it("prioritizes playable continue-watching → playable+backdrop → playable → backdrop → rest", () => {
-    const unplayableWithBackdrop = makeEntry({
-      tmdbId: 1,
-      title: "未入库大片",
-      type: "movie",
-      state: "reserved",
-      obtainedEpisodes: 0,
-      backdropPath: "/unplayable-bd.jpg",
-    });
-    const unplayableNoBackdrop = makeEntry({
-      tmdbId: 2,
-      title: "待入库电影",
-      type: "movie",
-      state: "partial",
-      obtainedEpisodes: 0,
-      backdropPath: null,
-    });
-    const playableNoBackdrop = makeEntry({
-      tmdbId: 3,
-      title: "无剧照可播剧集",
-      type: "tv",
-      state: "partial",
-      obtainedEpisodes: 2,
-      backdropPath: null,
-    });
-    const playableWithBackdrop = makeEntry({
-      tmdbId: 4,
-      title: "火星救援",
-      type: "movie",
-      state: "complete",
-      obtainedEpisodes: 1,
-      backdropPath: "/martian.jpg",
-    });
-    const playableContinue = makeEntry({
-      tmdbId: 5,
-      title: "切尔诺贝利",
-      type: "tv",
-      state: "complete",
-      obtainedEpisodes: 5,
-      backdropPath: null,
-    });
-
-    const picked = selectCinemaHeroEntries(
-      [
-        { type: "movie", tmdbId: 1 }, // unplayable in continueWatching must NOT win slot 0
-        { type: "tv", tmdbId: 5 },
-      ],
-      [
-        unplayableWithBackdrop,
-        unplayableNoBackdrop,
-        playableNoBackdrop,
-        playableWithBackdrop,
-        playableContinue,
-      ],
-      5,
-    );
-
-    expect(picked.map((e) => e.tmdbId)).toEqual([5, 4, 3, 1, 2]);
   });
 
   it("narrows hasSpaceAttention strictly to frozen drives or 7-day transfer_failed / foreign_work_detected (ignoring routine no_coverage / partial / stale notices)", () => {
@@ -211,7 +105,7 @@ describe("getCinemaLibraryData anime enrichment, Up Next promotion, 15-item caps
     mockNotifications.length = 0;
   });
 
-  it("enriches anime via tv:<tmdbId> key and preserves playable in-progress series across Poster Wall, Continue Watching, and Hero while hiding unplayable brand-new in-progress titles from Poster Wall", async () => {
+  it("enriches anime via tv:<tmdbId> key and preserves playable in-progress series across the poster wall and Continue Watching while hiding unplayable brand-new in-progress titles from Poster Wall", async () => {
     mockWall.push(
       {
         tmdbId: 95479,
@@ -331,8 +225,7 @@ describe("getCinemaLibraryData anime enrichment, Up Next promotion, 15-item caps
 
     expect(data.continueWatching.map((c) => c.tmdbId)).toEqual([1399]);
     expect(data.continueWatching[0]?.isUpNext).toBe(false);
-    expect(data.heroItems[0]?.tmdbId).toBe(1399);
-    expect(data.heroItems.map((h) => h.tmdbId)).toEqual([1399, 95479]);
+    expect(data.recentlyAdded?.map(item => item.tmdbId).sort()).toEqual([1399, 95479]);
   });
 
   it("promotes finished series episodes to Up Next when a subsequent obtained episode exists (including cross-season) while never resurrecting older half-watched episodes when caught up", async () => {

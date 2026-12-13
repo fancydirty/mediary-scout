@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { resolveIsDesktop } from "./playback-mode";
 import type { LanguageModel } from "ai";
 import { isAgentMemoryEnabled } from "./agent-memory-server";
 import { createPinnedEndpointFetch, sameLlmOrigin } from "./llm-endpoint-guard";
@@ -28,7 +29,6 @@ import {
   resolveLocalImageCacheMaxBytes,
   resolveLocalImageCacheRootDir,
   warmLibraryTmdbEnrichment,
-  isVirtualEmbyEnabled,
   type TmdbAccess,
   type TmdbEnrichmentTarget,
   type ConnectedStorage,
@@ -2102,10 +2102,7 @@ export async function getTmdbAccesses(
   return accesses;
 }
 
-/** True when the app runs inside the Electron desktop shell (MEDIA_TRACK_DESKTOP=1). */
-export function resolveIsDesktop(env: Record<string, string | undefined> = process.env): boolean {
-  return env.MEDIA_TRACK_DESKTOP === "1";
-}
+export { resolveIsDesktop };
 
 const LEGACY_DISCOVERY_CONFIG_KEYS = ["pansou_base_url", "haisou_api_key"] as const;
 export const LEGACY_DISCOVERY_HINT_DISMISSED_KEY = "discovery:v1:legacy_hint_dismissed";
@@ -2849,8 +2846,10 @@ interface SweepClaims {
 /** 今天已认领的时间点。升级迁移：只有 legacy last_sweep_date=今天时，视「已到点
  *  的 slot 全部已认领」，避免升级当日按新语义重扫一遍。 */
 async function readSweepClaims(
-  repository: { getSetting(key: string): Promise<string | null> },
+  repository: Pick<WorkflowRepository, "getSetting" | "setSetting">,
   today: string,
+  hhmm: string,
+  times: readonly string[],
 ): Promise<string[]> {
   const raw = (await repository.getSetting(LAST_SWEEP_CLAIMS_SETTING_KEY))?.trim();
   if (raw) {
@@ -2867,9 +2866,11 @@ async function readSweepClaims(
   }
   const legacyDate = (await repository.getSetting(LAST_SWEEP_DATE_SETTING_KEY))?.trim();
   if (legacyDate === today) {
-    const times = await getDailySweepTimes(repository);
-    const { hhmm } = beijingDateTime();
-    return times.filter((slot) => hhmm >= slot);
+    // Freeze the migration once. Recalculating this set at every tick
+    // would silently absorb later slots as they became due.
+    const slots = times.filter(slot => hhmm >= slot);
+    await repository.setSetting(LAST_SWEEP_CLAIMS_SETTING_KEY, JSON.stringify({ date: today, slots }));
+    return slots;
   }
   return [];
 }
@@ -3115,7 +3116,7 @@ async function checkPatrolSchedule(): Promise<PatrolSchedule | ScheduledType3Res
   const repository = getWorkflowRepository();
   const times = await getDailySweepTimes(repository);
   const { date, hhmm } = beijingDateTime();
-  const priorClaims = await readSweepClaims(repository, date);
+  const priorClaims = await readSweepClaims(repository, date, hhmm, times);
   const due = times.filter((slot) => hhmm >= slot && !priorClaims.includes(slot));
   if (due.length > 0) return { date, priorClaims, due };
   const next = times.find((slot) => slot > hhmm);
@@ -3181,12 +3182,13 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
   let currentLeaseDeadlineMs = leaseDeadlineMs ?? 0;
   const repository = getWorkflowRepository();
   const { date: claimDate, priorClaims, due: claimedNow } = schedule ?? { date: "", priorClaims: [], due: [] };
-  if (schedule) {
-    await repository.setSetting(
-      LAST_SWEEP_CLAIMS_SETTING_KEY,
-      JSON.stringify({ date: claimDate, slots: [...new Set([...priorClaims, ...claimedNow])].sort() }),
-    );
-  }
+  // Electron has a single-instance lock and one in-flight sweep. Keep the
+  // durable checkpoint at the last completed slot until this run finishes,
+  // so closing the app mid-sweep leaves the missed slots due on restart.
+  const desktop = resolveIsDesktop();
+  const saveClaims = () => repository.setSetting(LAST_SWEEP_CLAIMS_SETTING_KEY,
+    JSON.stringify({ date: claimDate, slots: [...new Set([...priorClaims, ...claimedNow])].sort() }));
+  if (schedule && !desktop) await saveClaims();
   const startedAt = new Date().toISOString();
   // Opportunistic history GC: drop finished runs (and children) older than 30d so
   // the claim/activity paths stay lean. Best-effort — never blocks the sweep.
@@ -3415,7 +3417,7 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
     // Release this call's slots (as on a failure) and do not stamp a completed sweep,
     // so the new version patrols the rest today. Seasons that did run are only re-checked.
     const stopForUpdate = async () => {
-      if (claimedNow.length > 0) {
+      if (claimedNow.length > 0 && !desktop) {
         await repository.setSetting(
           LAST_SWEEP_CLAIMS_SETTING_KEY,
           JSON.stringify({ date: claimDate, slots: priorClaims }),
@@ -3441,6 +3443,7 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
     // The janitor stopped for an update, or the hold started after both had passed their
     // checks: either way the new version should run today's sweep, so do not mark it done.
     if (heldBack || !mayContinuePatrol()) return await stopForUpdate();
+    if (schedule && desktop) await saveClaims();
     await repository.setSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY, new Date().toISOString());
     await pushNotificationsSince(repository, startedAt, { sweep: true });
     return { outcomes: result };
@@ -3449,7 +3452,7 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
     // prior ones) so the next ping retries today's due slots instead of skipping
     // until tomorrow. Per-season failures are swallowed inside the monitor, so
     // this only fires on infra-level errors.
-    if (claimedNow.length > 0) {
+    if (claimedNow.length > 0 && !desktop) {
       try {
         await repository.setSetting(
           LAST_SWEEP_CLAIMS_SETTING_KEY,

@@ -212,11 +212,10 @@ function makeDays(): FeedTimelineDay[] {
 }
 
 describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat", () => {
-  it("renders CinemaShell with 片库 · 动态 · 影伴 · 设置 order, clean ?w=-free links, attention dot on 动态 (/feed), and unified footer", () => {
+  it("renders CinemaShell with 片库 · 动态 · 影伴 · 设置 order, clean ?w=-free links, attention dot on 动态 (/feed), and search access", () => {
     const html = renderToStaticMarkup(
       createElement(CinemaShell, {
         active: "feed",
-        libraryCount: 42,
         hasSpaceAttention: true,
         children: createElement("div", null, "feed-body"),
       }),
@@ -237,7 +236,8 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
     const navLinks = html.match(/<a\b[^>]*href="\/(?:feed|cue)"[^>]*>[\s\S]*?<\/a>/g) ?? [];
     expect(navLinks).toHaveLength(4);
     for (const link of navLinks) expect(link.includes("m2-nav-dot")).toBe(link.includes('href="/feed"'));
-    expect(html).toContain("主题切换");
+    expect(html).toContain("搜片名");
+    expect(html).not.toContain("m2-footer");
     expect(html).not.toContain("/spaces");
     expect(html).not.toContain("/notifications");
     expect(html).not.toContain("/muse");

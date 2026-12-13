@@ -34,6 +34,9 @@ files:
 # and packages/workflow/dist etc. — all land under app/. Next does NOT copy
 # .next/static or public into standalone, so those are mapped explicitly.
 extraResources:
+  # The signed mpv bundle is copied by afterPack so hidden resources survive.
+  - from: build/mpv-notices
+    to: bin/notices
   - from: ../web/.next/standalone
     to: app
     filter:

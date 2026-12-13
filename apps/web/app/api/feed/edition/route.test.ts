@@ -23,7 +23,6 @@ vi.mock("../../../../lib/cinema-library", async () => {
   return {
     ...actual,
     getCinemaLibraryData: vi.fn().mockResolvedValue({
-      heroItems: [],
       continueWatching: [],
       posterEntries: [],
       inProgress: [],
@@ -181,7 +180,6 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
   it("rotates via currentKeys on refresh, reports source='fallback' without locking DB cache, and flags exhausted=true when pool is depleted", async () => {
     const { getCinemaLibraryData } = await import("../../../../lib/cinema-library");
     vi.mocked(getCinemaLibraryData).mockResolvedValueOnce({
-      heroItems: [],
       continueWatching: [],
       posterEntries: [
         {
@@ -235,7 +233,6 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
 
     // 2. Refresh again passing currentKeys=["movie:792307"] when no other candidates exist -> exhausted = true!
     vi.mocked(getCinemaLibraryData).mockResolvedValueOnce({
-      heroItems: [],
       continueWatching: [],
       posterEntries: [
         {

@@ -1,6 +1,8 @@
 # 内置虚拟 Emby 服务端
 
-巡影内置了一套零扫库的虚拟 Emby 服务端（`/emby`）。开启后，**不用另外部署 Emby / Jellyfin，不用生成 STRM，不用装 CloudDrive2 / OpenList / rclone，也不用等媒体库扫库**——巡影库里已经入盘的电影、剧集、动漫，直接打开第三方 Emby 播放器就能看。
+本文适用于巡影 2.0 的 Docker 实例。桌面版直接用本机播放器，局域网里的其他设备可连接 Docker 实例。
+
+Docker 实例内置了一套零扫库的虚拟 Emby 服务端（`/emby`）。开启后，**不用另外部署 Emby / Jellyfin，不用生成 STRM，不用装 CloudDrive2 / OpenList / rclone，也不用等媒体库扫库**——巡影库里已经入盘的电影、剧集、动漫，直接打开第三方 Emby 播放器就能看。
 
 支持任意兼容 Emby 协议的客户端：
 

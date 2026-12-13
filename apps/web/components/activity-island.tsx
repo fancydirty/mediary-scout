@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { CheckCircle2, Film, X } from "lucide-react";
+import { Bell, Film, X } from "lucide-react";
 import type { ActivityActiveRun, ActivityCompletedItem, ActivityView } from "../lib/activity-view";
 import { activityCompletionStatus } from "../lib/activity-completion-status";
 import { activeRunLabel } from "../lib/activity-season-label";
@@ -39,7 +39,7 @@ function resolveSummaryLabel(input: {
   if (input.leadDemo) return `正在找《${input.leadDemo.title}》`;
   if (input.firstQueued) return `排队中《${input.firstQueued.title}》`;
   if (input.completedCount > 0) return `刚完成 ${input.completedCount} 部`;
-  return "最近已完成";
+  return "查看获取记录";
 }
 
 export function ActivityIsland({ storageId, onActiveRuns }: {
@@ -148,13 +148,9 @@ export function ActivityIsland({ storageId, onActiveRuns }: {
 
   const totalActive = running.length + queued.length + demoActive.length;
   const totalUnseenCompleted = unseenCompleted.length + unseenDemoDone.length;
-  if (totalActive === 0 && totalUnseenCompleted === 0 && !open) {
-    return null;
-  }
 
   const leadRun = running[0];
   const leadDemo = demoActive[0];
-  const restCount = Math.max(0, totalActive - 1);
 
   const summaryLabel = resolveSummaryLabel({
     leadRun,
@@ -203,20 +199,16 @@ export function ActivityIsland({ storageId, onActiveRuns }: {
   return (
     <Popover open={open} onOpenChange={handleOpenChange}>
       <PopoverTrigger asChild>
-        <button type="button" className="m2-activity-pill" aria-label="查看后台找片队列">
-          {totalActive > 0 ? <span className="m2-pulse" aria-hidden="true" /> : <CheckCircle2 size={13} className="text-[var(--m2-ok)]" aria-hidden="true" />}
-          <span className="truncate">{summaryLabel}</span>
-          {restCount > 0 ? (
-            <span className="m2-tabular shrink-0 rounded-full bg-[var(--m2-paper-2)] px-1.5 py-[2px] text-[11px] font-semibold text-[var(--m2-accent-text)]">
-              +{restCount}
-            </span>
-          ) : null}
+        <button type="button" className="m2-activity-bell" aria-label={`通知与获取队列，${summaryLabel}`} title={summaryLabel}>
+          <Bell size={22} strokeWidth={1.8} aria-hidden="true" />
+          {totalActive ? <span className="m2-tabular" aria-hidden="true">{totalActive}</span>
+            : totalUnseenCompleted > 0 && <span aria-hidden="true" />}
         </button>
       </PopoverTrigger>
 
       <PopoverContent align="end" sideOffset={10} collisionPadding={12}>
         <div className="flex items-center justify-between border-b border-[var(--m2-rule-subtle)] px-5 py-3.5">
-          <h2 className="m-0 text-[13px] font-semibold text-[var(--m2-ink)]">后台获取队列</h2>
+          <h2 className="m-0 text-[13px] font-semibold text-[var(--m2-ink)]">通知与获取队列</h2>
           <button
             type="button"
             onClick={() => handleOpenChange(false)}
@@ -328,21 +320,22 @@ export function ActivityIsland({ storageId, onActiveRuns }: {
             </>
           ) : null}
 
-          {completed.length > 0 || demoDone.length > 0 ? (
+          {view.recentCompleted.length > 0 || demoDone.length > 0 ? (
             <>
-              <div className="px-5 pt-3 pb-1.5 text-[11px] font-semibold text-[var(--m2-ink-3)]">刚刚完成</div>
-              {[...demoDone, ...completed].slice(0, 4).map((item) => (
+              <div className="px-5 pt-3 pb-1.5 text-[11px] font-semibold text-[var(--m2-ink-3)]">最近完成</div>
+              {[...demoDone, ...view.recentCompleted].slice(0, 4).map((item) => (
                 <RecentlyCompletedRow key={item.workflowRunId} item={item} />
               ))}
             </>
           ) : null}
 
-          {totalActive === 0 && completed.length === 0 && demoDone.length === 0 ? (
-            <div className="px-5 py-8 text-center text-xs text-[var(--m2-ink-3)]">当前没有正在处理的获取任务</div>
+          {totalActive === 0 && view.recentCompleted.length === 0 && demoDone.length === 0 ? (
+            <div className="px-5 py-8 text-center text-xs text-[var(--m2-ink-3)]">暂时没有获取记录</div>
           ) : null}
         </div>
 
-        <div className="flex items-center justify-end border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-5 py-2.5 text-xs">
+        <div className="flex items-center justify-between border-t border-[var(--m2-rule-subtle)] px-5 py-3 text-sm">
+          <Link href="/feed" onClick={() => handleOpenChange(false)} className="font-medium text-accent-text">查看动态</Link>
           <Link
             href={activityHref}
             onClick={() => handleOpenChange(false)}

@@ -4,6 +4,7 @@ import { AcquiringPoller } from "../components/acquiring-poller";
 import { CinemaLibraryClient, type InitialOpenMediaTarget } from "../components/cinema-library-client";
 import { CinemaShell } from "../components/cinema-shell";
 import { DemoSessionLibrary } from "../components/demo-session-library";
+import { parseWallQueryState } from "../lib/library-wall";
 import { getCinemaLibraryData } from "../lib/cinema-library";
 import { resolveGlobalWorkspace } from "../lib/workflow-runtime";
 
@@ -33,7 +34,11 @@ function HomeShell() {
   return (
     <CinemaShell active="library">
       <div className="m2-container" aria-busy="true">
-        <div className="h-[460px] rounded-[24px] bg-[var(--m2-paper-1)]" />
+        <div className="m2-poster-grid">
+          {Array.from({ length: 12 }, (_, i) =>
+            <div key={i} className="aspect-[2/3] rounded-xl bg-[var(--m2-paper-1)]" />
+          )}
+        </div>
       </div>
     </CinemaShell>
   );
@@ -71,14 +76,25 @@ async function HomeSurface({
   return (
     <CinemaShell
       active="library"
-      libraryCount={data.libraryCount}
       hasSpaceAttention={data.hasSpaceAttention}
     >
       {data.inProgress.length > 0 ? <AcquiringPoller /> : null}
       <div className="mx-auto max-w-[var(--m2-page-max)] px-[var(--m2-page-gutter)]">
         <DemoSessionLibrary />
       </div>
-      <CinemaLibraryClient data={data} initialQuery={query} initialOpen={initialOpen} />
+      <CinemaLibraryClient
+        data={{
+          continueWatching: data.continueWatching,
+          recentlyAdded: data.recentlyAdded ?? [],
+          posterEntries: data.posterEntries,
+          inProgress: data.inProgress,
+        }}
+        initialWallFilters={parseWallQueryState({
+          type: stringParam(params.type), state: stringParam(params.state), sort: stringParam(params.sort),
+        })}
+        initialQuery={query}
+        initialOpen={initialOpen}
+      />
     </CinemaShell>
   );
 }

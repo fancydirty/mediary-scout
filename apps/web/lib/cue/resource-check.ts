@@ -1,6 +1,7 @@
 import { generateText, type LanguageModel } from "ai";
-import { createAgentModel, isVirtualEmbyEnabled, type ResourceProvider, type WorkflowRepository } from "@media-track/workflow";
+import { createAgentModel, type ResourceProvider, type WorkflowRepository } from "@media-track/workflow";
 import { cueEpisodeCode, isCueEpisode, type CueLookupResult, type CueLookup } from "@media-track/workflow/sync";
+import { playbackMode } from "../playback-mode";
 import { createDetailSourceInventory, loadDetailEpisodeCopies } from "../library-catalog";
 import { getAccountScopedSettings, getWorkerResourceProvider, resolveAgentModelConfig, tmdbSeasonMetadataSync } from "../workflow-runtime";
 
@@ -57,7 +58,7 @@ export async function checkCueResources(input: {
       tmdbId: title.tmdbId, mediaType: target.mediaType, seasonNumber: target.seasonNumber, episodeNumber,
       obtained: live.length > 0 || (!badges.length && rows.some(s => s.episodes.some(e => e.episodeCode === code && e.obtained))),
       // A usable file alone does not give the web player a playback token.
-      playable: live.some(b => b.playable) && (input.nativePlayback === true || await isVirtualEmbyEnabled(repo)),
+      playable: live.some(b => b.playable) && (input.nativePlayback === true || await playbackMode(repo, input.allowProxyStreams ?? true) !== "off"),
       aired: episodeNumber <= aired,
       busy: active.some(r => r.title.tmdbId === title.tmdbId && r.title.type !== "movie"),
     };

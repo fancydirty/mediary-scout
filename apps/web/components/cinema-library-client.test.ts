@@ -62,11 +62,13 @@ import {
 import {
   CinemaLibraryClient,
   ContinueWatchingCard,
+} from "./cinema-library-client";
+import {
   buildWallQueryUrl,
   filterAndSortLibraryPosters,
   isPosterEntryMissing,
   parseWallQueryState,
-} from "./cinema-library-client";
+} from "../lib/library-wall";
 
 function makePoster(overrides: Partial<CinemaPosterEntry> & { tmdbId: number; title: string }): CinemaPosterEntry {
   return {
@@ -147,7 +149,6 @@ describe("CinemaLibraryClient streaming rails, wall filters, and URL helpers", (
     ];
 
     const data: CinemaLibraryData = {
-      heroItems: [],
       continueWatching: [upNextItem, resumableItem],
       recentlyAdded: [posters[1]!, posters[0]!],
       posterEntries: posters,
@@ -168,14 +169,15 @@ describe("CinemaLibraryClient streaming rails, wall filters, and URL helpers", (
         { tmdbId: 42, title: "小森林", type: "movie", year: 2014, posterPath: null, status: "running" },
       ] },
     }));
-    expect(tinyLibrary).not.toContain('aria-label="最近入库"');
+    expect(tinyLibrary.match(/class="m2-wall-card/g)).toHaveLength(3);
     expect(tinyLibrary).not.toContain("知道片名直接搜");
     expect(tinyLibrary).toContain("海街日记 排队中");
     expect(tinyLibrary).toContain("小森林 获取中");
 
-    // Both horizontal rails render cleanly
+    // Recent additions are a dedicated view in the same wall. Each poster occurs only once.
     expect(html).toContain('aria-label="继续观看"');
-    expect(html).toContain('aria-label="最近入库"');
+    expect(html).toContain(">最近入库<");
+    expect(html.match(/class="m2-wall-card/g)).toHaveLength(3);
     expect(html).toContain("m2-rail-track");
     expect(html).toContain("接着看");
     expect(html).toContain("接着看第 6 集");
@@ -187,7 +189,7 @@ describe("CinemaLibraryClient streaming rails, wall filters, and URL helpers", (
     expect(html).toContain(">全部<");
     expect(html).toContain(">电影<");
     expect(html).toContain(">剧集<");
-    expect(html).toContain(">动画<");
+    expect(html).toContain(">动漫<");
     expect(html).not.toContain("剧集与动画");
     expect(html).toContain(">全部状态<");
     expect(html).toContain(">追更中<");
@@ -228,38 +230,26 @@ describe("CinemaLibraryClient streaming rails, wall filters, and URL helpers", (
     });
   });
 
-  it.each([
-    { type: "movie", playable: true, detail: "影片详情" },
-    { type: "tv", playable: true, detail: "选集与详情" },
-    { type: "movie", playable: false, detail: "查看详情与获取" },
-  ] as const)("keeps the $type Home Hero focused on $detail without 问影伴", ({ type, playable, detail }) => {
-    const poster = makePoster({ tmdbId: 1, title: "精选片名", type });
-    const data: CinemaLibraryData = {
-      heroItems: [{
-        ...poster,
-        metaLine: "2024",
-        playable,
-        progressPercent: playable ? 40 : 0,
-        remainingLabel: playable ? "还剩 40 分钟" : null,
-      }],
-      continueWatching: [],
-      recentlyAdded: [],
-      posterEntries: [poster],
-      inProgress: [],
-      libraryCount: 1,
-      hasSpaceAttention: false,
-      rawProgressRows: [],
-      rawStorages: [],
-      rawNotifications: [],
-      rawTrackedStates: [],
+  it("gives the first screen to playback, keeps one wall, and filters real arrivals independently of movie reservations", () => {
+    const series = makePoster({ tmdbId: 1, title: "追更剧", type: "tv", state: "partial", airing: true, totalAiredEpisodes: 5 });
+    const reserved = makePoster({ tmdbId: 1, title: "同号预定电影", state: "reserved", obtainedEpisodes: 0 });
+    const data = {
+      continueWatching: [], recentlyAdded: [series], posterEntries: [series, reserved], inProgress: [],
     };
-    const html = renderToStaticMarkup(createElement(CinemaLibraryClient, { data }));
-    const hero = html.match(/<section[^>]*aria-label="精选影片"[^>]*>[\s\S]*?<\/section>/)?.[0] ?? "";
-    expect(hero).toContain("精选片名");
-    expect(hero).toContain(detail);
-    expect(hero).not.toContain("问影伴");
-    expect(hero.match(/<button\b/g)).toHaveLength(playable ? 2 : 1);
-    expect(hero.includes("继续观看")).toBe(playable);
+    const render = (initialWallFilters: Parameters<typeof CinemaLibraryClient>[0]["initialWallFilters"] = {}) =>
+      renderToStaticMarkup(createElement(CinemaLibraryClient, { data, initialWallFilters }));
+    const all = render();
+    expect(all).not.toContain("精选影片");
+    expect(all).toContain("追更剧");
+    expect(all).toContain("缺 4 集");
+    expect(all).toContain("同号预定电影");
+    expect(all).toContain("已预定");
+    expect(all).not.toContain("播放《同号预定电影》");
+    expect(all).toContain("播放《追更剧》");
+    expect(render({ state: "recent" })).not.toContain("同号预定电影");
+    expect(render({ state: "recent" })).toContain("追更剧");
+    expect(render({ state: "recent", type: "movie" })).toContain("重置筛选");
+    expect(parseWallQueryState("?state=recent").state).toBe("recent");
   });
 
   it("filters accurately across 电影 / 剧集 / 动画 + 有缺集 / 追更中 / 已收齐 and sorts by added / watched / year / title", () => {
@@ -355,17 +345,10 @@ describe("CinemaLibraryClient streaming rails, wall filters, and URL helpers", (
     const emptyFilterHtml = renderToStaticMarkup(
       createElement(CinemaLibraryClient, {
         data: {
-          heroItems: [],
           continueWatching: [],
           recentlyAdded: [],
           posterEntries: [animeAiringCaughtUp],
           inProgress: [],
-          libraryCount: 1,
-          hasSpaceAttention: false,
-          rawProgressRows: [],
-          rawStorages: [],
-          rawNotifications: [],
-          rawTrackedStates: [],
         },
         initialWallFilters: { type: "anime", state: "missing", sort: "added" },
       }),
@@ -467,7 +450,6 @@ describe("CinemaLibraryClient streaming rails, wall filters, and URL helpers", (
         children: createElement(CinemaShell, {
           active: "feed",
           storageId: "sto_legacy",
-          libraryCount: 88,
           hasSpaceAttention: true,
           children: createElement("div", null, "nested-feed-content"),
         }),

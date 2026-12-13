@@ -165,7 +165,7 @@ export function DailySweepForm({ initial, max }: { initial: string[]; max: numbe
         </Button>
       </div>
       <p className="m-0 text-xs leading-relaxed text-[var(--m2-ink-3)]">
-        最多 {max} 个时间点（北京时间）。到点时应用未运行？下次启动会自动补跑一次。
+        按北京时间，最多 {max} 个时间点。启动时，负责巡检的设备会把今天错过的巡检合并补跑一次。
       </p>
       {note ? <p className="m-0 text-xs text-[var(--m2-ink-2)]">{note}</p> : null}
     </div>

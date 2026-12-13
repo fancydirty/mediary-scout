@@ -8,7 +8,6 @@ import {
   encodeDriveSubtitleId,
   ensureVirtualEmbyToken,
   isMeaningfulResumePosition,
-  isVirtualEmbyEnabled,
   countUnindexedVirtualEmbySeasons,
   parseSubtitleMetadata,
   normalizeSubtitleScopeKey,
@@ -19,7 +18,9 @@ import {
   type TmdbEnrichmentRecord,
   type TmdbEnrichmentTarget,
   type TmdbEpisodeEnrichment,
+  type TmdbEnrichedPerson,
 } from "@media-track/workflow";
+import { DESKTOP_AUTOPLAY_KEY, playbackMode } from "../../../../lib/playback-mode";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
   createDetailSourceInventory,
@@ -70,6 +71,10 @@ export interface MediaSheetResponse {
   progressByEpisode: Record<string, EpisodePlaybackInfo>;
   isDemo: boolean;
   virtualEmbyEnabled: boolean;
+  desktopPlayback?: boolean;
+  autoplayNext?: boolean;
+  credits?: TmdbEnrichedPerson[];
+  voteAverage?: number | null;
   playbackIndex: { obtainedEpisodes: number; indexedEpisodes: number; unindexedEpisodes: number; repairable: boolean };
 }
 
@@ -112,9 +117,11 @@ export async function GET(
     tRaw === "movie" || tRaw === "tv" || tRaw === "anime" ? tRaw : undefined;
 
   const allowProxyStreams = !isRemoteRequest(await headers());
+  const playbackOnly = request.nextUrl.searchParams.get("intent") === "play";
   // Theater and Virtual Emby both resolve titles across the account, even for old ?w= links.
   let view = await getDetailView(tmdbId, undefined, typeHint, {
     allowProxyStreams,
+    ...(playbackOnly ? { playbackOnly: true } : {}),
   });
 
   if (!view) {
@@ -124,7 +131,8 @@ export async function GET(
   const repo = getWorkflowRepository();
   const playbackTokens: Record<string, string> = {};
   const hasAuthenticatedAccount = Boolean(accountId && accountId !== "acct_unauthenticated");
-  const virtualEmbyEnabled = !demo && hasAuthenticatedAccount && (await isVirtualEmbyEnabled(repo));
+  const mode = !demo && hasAuthenticatedAccount ? await playbackMode(repo, allowProxyStreams) : "off";
+  const canStream = mode !== "off";
 
   const mediaType: MediaType = view.kind === "movie" ? "movie" : (view.mediaType ?? "tv");
   const progressRows =
@@ -226,7 +234,7 @@ export async function GET(
     }
   }
 
-  if (virtualEmbyEnabled && accountId) {
+  if (canStream && accountId) {
     const masterToken = await ensureVirtualEmbyToken(repo, accountId);
     const mint = (itemId?: string) => {
       if (!itemId || playbackTokens[itemId]) return;
@@ -339,14 +347,14 @@ export async function GET(
         );
   const unindexedEpisodes = Math.max(0, obtainedEpisodes - indexedEpisodes);
   const backfillCounts =
-    virtualEmbyEnabled && accountId
+    canStream && accountId
       ? await countUnindexedVirtualEmbySeasons(repo, accountId, { tmdbId, mediaType }).catch(() => ({
           unindexedSeasons: 0,
           unindexedMovies: 0,
           unindexedSeriesSeasons: 0,
         }))
       : { unindexedSeasons: 0, unindexedMovies: 0, unindexedSeriesSeasons: 0 };
-  const repairable = virtualEmbyEnabled && backfillCounts.unindexedSeasons > 0;
+  const repairable = canStream && backfillCounts.unindexedSeasons > 0;
 
   const enrichmentTargets: TmdbEnrichmentTarget[] =
     view.kind === "movie"
@@ -373,6 +381,7 @@ export async function GET(
   const missingTargets = enrichmentTargets.filter((target) => !cachedSeasonNums.has(target.seasonNumber));
   if (
     missingTargets.length > 0 &&
+    !playbackOnly &&
     !demo &&
     process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb" &&
     typeof ensureVirtualEmbyTmdbEnrichment === "function" &&
@@ -402,17 +411,20 @@ export async function GET(
   const runtimeMinutes = titleEnrichment?.runtimeMinutes ?? null;
   const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai", dateStyle: "short" }).format();
 
+  const backdropPath = view.backdropPath || titleEnrichment?.backdropPath || null;
   const enrichedView: DetailView =
     view.kind === "movie"
       ? {
           ...view,
           driveBadges: view.driveBadges ?? [],
+          backdropPath,
           overview: view.overview || titleEnrichment?.overview || "",
           genres,
           runtimeMinutes,
         }
       : {
           ...view,
+          backdropPath,
           overview: view.overview || titleEnrichment?.overview || "",
           genres,
           runtimeMinutes,
@@ -507,7 +519,11 @@ export async function GET(
       subtitles: formattedSubtitles,
       progressByEpisode,
       isDemo: demo,
-      virtualEmbyEnabled,
+      virtualEmbyEnabled: mode === "server",
+      desktopPlayback: mode === "desktop",
+      ...(mode === "desktop" ? { autoplayNext: await repo.getSetting(DESKTOP_AUTOPLAY_KEY) !== "0" } : {}),
+      voteAverage: titleEnrichment?.voteAverage ?? null,
+      credits: titleEnrichment?.people?.slice(0, 12) ?? [],
       playbackIndex: {
         obtainedEpisodes,
         indexedEpisodes,

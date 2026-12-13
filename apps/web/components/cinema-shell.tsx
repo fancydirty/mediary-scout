@@ -2,37 +2,46 @@
 
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
-  useMemo,
   useState,
   type ReactNode,
 } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { motion, useReducedMotion } from "motion/react";
-import { CalendarDays, Search, Settings } from "lucide-react";
+import { Search, Settings } from "lucide-react";
 import { CueFace, LibraryMark, MediaryWordmark } from "./mediary-brand";
 import type { ActivityActiveRun } from "../lib/activity-view";
 import { ActiveRunsContext, CinemaOverlayProvider, useCinemaOverlay } from "./cinema-overlay-context";
 import { ActivityIsland } from "./activity-island";
 import { DualSearchModal } from "./dual-search-modal";
 import { MediaDetailSheet } from "./media-detail-sheet";
-import { ThemeSwitcher } from "./theme-switcher";
 
 export type CinemaNavTab = "library" | "feed" | "cue" | "settings" | "none";
 
-interface ShellMetaUpdate {
-  libraryCount?: number;
-  hasSpaceAttention?: boolean;
-}
+const CinemaPersistentContext = createContext<((attention: boolean) => void) | null>(null);
 
-interface CinemaPersistentContextValue {
-  setShellMeta: (meta: ShellMetaUpdate) => void;
+function useFeedDate() {
+  const [day, setDay] = useState<number>();
+  useEffect(() => {
+    // The feed and mobile app publish on the same day in Asia/Shanghai.
+    let timer: ReturnType<typeof setTimeout>;
+    const update = () => {
+      clearTimeout(timer);
+      const now = Date.now() + 8 * 3_600_000;
+      setDay(new Date(now).getUTCDate());
+      timer = setTimeout(update, 86_400_000 - now % 86_400_000 + 100);
+    };
+    update();
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, []);
+  return day;
 }
-
-const CinemaPersistentContext = createContext<CinemaPersistentContextValue | null>(null);
 
 export function deriveCinemaNavTab(pathname: string | null | undefined): CinemaNavTab {
   if (!pathname) return "none";
@@ -51,27 +60,7 @@ export function CinemaPersistentShell({
   children: ReactNode;
 }) {
   const pathname = usePathname();
-  const [shellMeta, setShellMetaState] = useState<{
-    libraryCount?: number;
-    hasSpaceAttention: boolean;
-  }>({ hasSpaceAttention: false });
-
-  const setShellMeta = useCallback((meta: ShellMetaUpdate) => {
-    setShellMetaState((prev) => {
-      const nextCount = typeof meta.libraryCount === "number" ? meta.libraryCount : prev.libraryCount;
-      const nextAttention =
-        typeof meta.hasSpaceAttention === "boolean" ? meta.hasSpaceAttention : prev.hasSpaceAttention;
-      if (nextCount === prev.libraryCount && nextAttention === prev.hasSpaceAttention) {
-        return prev;
-      }
-      return {
-        ...(typeof nextCount === "number" ? { libraryCount: nextCount } : {}),
-        hasSpaceAttention: nextAttention,
-      };
-    });
-  }, []);
-
-  const persistentCtxValue = useMemo(() => ({ setShellMeta }), [setShellMeta]);
+  const [hasAttention, setAttention] = useState(false);
 
   if (pathname?.startsWith("/login")) {
     return <>{children}</>;
@@ -80,15 +69,13 @@ export function CinemaPersistentShell({
   const active = deriveCinemaNavTab(pathname);
 
   return (
-    <CinemaPersistentContext.Provider value={persistentCtxValue}>
+    <CinemaPersistentContext.Provider value={setAttention}>
       <CinemaOverlayProvider>
         <CinemaShellFrame
           active={active}
           pathname={pathname}
-          libraryCount={shellMeta.libraryCount}
-          hasSpaceAttention={shellMeta.hasSpaceAttention}
+          hasSpaceAttention={hasAttention}
           accountSlot={accountSlot}
-          pillLayoutId="m2-nav-active-pill"
         >
           {children}
         </CinemaShellFrame>
@@ -102,42 +89,30 @@ export function CinemaPersistentShell({
 export function CinemaShell({
   active,
   storageId,
-  libraryCount,
   hasSpaceAttention,
   accountSlot,
   children,
 }: {
   active: CinemaNavTab;
   storageId?: string | undefined;
-  libraryCount?: number | undefined;
   hasSpaceAttention?: boolean | undefined;
   accountSlot?: ReactNode;
   children: ReactNode;
 }) {
-  const persistentCtx = useContext(CinemaPersistentContext);
-
+  const setAttention = useContext(CinemaPersistentContext);
   useEffect(() => {
-    if (!persistentCtx) return;
-    if (typeof libraryCount !== "number" && typeof hasSpaceAttention !== "boolean") return;
-    persistentCtx.setShellMeta({
-      ...(typeof libraryCount === "number" ? { libraryCount } : {}),
-      ...(typeof hasSpaceAttention === "boolean" ? { hasSpaceAttention } : {}),
-    });
-  }, [persistentCtx, libraryCount, hasSpaceAttention]);
+    if (typeof hasSpaceAttention === "boolean") setAttention?.(hasSpaceAttention);
+  }, [setAttention, hasSpaceAttention]);
 
-  if (persistentCtx) {
-    return <>{children}</>;
-  }
+  if (setAttention) return <>{children}</>;
 
   return (
     <CinemaOverlayProvider>
       <CinemaShellFrame
         active={active}
         storageId={storageId}
-        libraryCount={libraryCount}
         hasSpaceAttention={hasSpaceAttention ?? false}
         accountSlot={accountSlot}
-        pillLayoutId="m2-nav-active-pill"
       >
         {children}
       </CinemaShellFrame>
@@ -151,25 +126,26 @@ function CinemaShellFrame({
   active,
   pathname,
   storageId,
-  libraryCount,
   hasSpaceAttention,
   accountSlot,
-  pillLayoutId,
   children,
 }: {
   active: CinemaNavTab;
   pathname?: string | null | undefined;
   storageId?: string | undefined;
-  libraryCount?: number | undefined;
   hasSpaceAttention: boolean;
   accountSlot?: ReactNode;
-  pillLayoutId: string;
   children: ReactNode;
 }) {
   const [scrolled, setScrolled] = useState(false);
   const [activeRuns, setActiveRuns] = useState<readonly ActivityActiveRun[]>([]);
   const { openSearch } = useCinemaOverlay();
   const prefersReducedMotion = useReducedMotion();
+  const day = useFeedDate();
+  const [shortcut, setShortcut] = useState("Ctrl K");
+  useEffect(() => {
+    if (navigator.platform.includes("Mac")) setShortcut("⌘ K");
+  }, []);
 
   useEffect(() => {
     setScrolled(typeof window !== "undefined" ? window.scrollY > 18 : false);
@@ -213,6 +189,13 @@ function CinemaShellFrame({
     { id: "settings", label: "设置", href: settingsHref },
   ];
 
+  const navIcon = (id: CinemaNavTab, mobile: boolean) => {
+    if (id === "library") return <LibraryMark size={mobile ? 27 : 23} active={active === id} />;
+    if (id === "cue") return <CueFace size={mobile ? 29 : 25} muted={active !== id} />;
+    if (id === "feed") return <span className="m2-date-mark" aria-hidden="true">{day}</span>;
+    return <Settings size={mobile ? 23 : 20} strokeWidth={1.8} aria-hidden="true" />;
+  };
+
   return (
     <div className={`m2-shell${active === "cue" ? " m2-shell-cue" : ""}`}>
       <header className={`m2-topbar${scrolled ? " is-scrolled" : ""}`}>
@@ -231,8 +214,8 @@ function CinemaShellFrame({
               >
                 {active === item.id ? (
                   <motion.span
-                    layoutId={pillLayoutId}
-                    className="m2-nav-pill"
+                    layoutId="m2-nav-indicator"
+                    className="m2-nav-indicator"
                     aria-hidden="true"
                     transition={
                       prefersReducedMotion
@@ -242,10 +225,7 @@ function CinemaShellFrame({
                   />
                 ) : null}
                 <span className="m2-nav-tab-label">
-                  {item.id === "library" ? <LibraryMark size={20} active={active === item.id} />
-                    : item.id === "cue" ? <CueFace size={23} muted={active !== item.id} />
-                    : item.id === "feed" ? <CalendarDays size={17} aria-hidden="true" />
-                    : <Settings size={17} aria-hidden="true" />}
+                  {navIcon(item.id, false)}
                   {item.label}
                 </span>
                 {item.dot ? <span className="m2-nav-dot" aria-hidden="true" /> : null}
@@ -258,12 +238,12 @@ function CinemaShellFrame({
               type="button"
               onClick={() => openSearch("")}
               className="m2-search-pill"
-              aria-label="搜片库或全网直接获取"
+              aria-label="搜索片库和新片" aria-keyshortcuts="Meta+k Control+k"
             >
-              <Search size={15} aria-hidden="true" />
-              <span className="m2-search-text">搜片直接获取…</span>
+              <Search size={18} strokeWidth={1.8} aria-hidden="true" />
+              <span className="m2-search-text">搜片名</span>
               <span className="m2-kbd m2-search-kbd" aria-hidden="true">
-                ⌘K
+                {shortcut}
               </span>
             </button>
 
@@ -277,43 +257,17 @@ function CinemaShellFrame({
         <ActiveRunsContext.Provider value={activeRuns}>{children}</ActiveRunsContext.Provider>
       </main>
 
-      {active !== "cue" ? (
-        <footer className="m2-footer">
-          <span>巡影 Mediary · 私人影院</span>
-          <div className="m2-tabular flex flex-wrap items-center gap-3">
-            {typeof libraryCount === "number" ? (
-              <>
-                <span>共 {libraryCount} 部影视</span>
-                <span aria-hidden="true">·</span>
-              </>
-            ) : null}
-            <ThemeSwitcher />
-          </div>
-        </footer>
-      ) : null}
-
       <nav className="m2-mobile-bar" aria-label="底部导航">
-        <Link href={libraryHref} className={`m2-mobile-tab${active === "library" ? " is-active" : ""}`}>
-          <LibraryMark active={active === "library"} />
-          片库
-        </Link>
-        <Link href={feedHref} className={`m2-mobile-tab${active === "feed" ? " is-active" : ""}`}>
-          <span className="relative inline-flex">
-            <CalendarDays size={19} aria-hidden="true" />
-            {hasSpaceAttention ? (
-              <span className="m2-nav-dot absolute -top-0.5 -right-1.5" aria-hidden="true" />
-            ) : null}
-          </span>
-          动态
-        </Link>
-        <Link href={cueHref} className={`m2-mobile-tab${active === "cue" ? " is-active" : ""}`}>
-          <CueFace size={24} muted={active !== "cue"} />
-          影伴
-        </Link>
-        <Link href={settingsHref} className={`m2-mobile-tab${active === "settings" ? " is-active" : ""}`}>
-          <Settings size={18} aria-hidden="true" />
-          设置
-        </Link>
+        {navItems.map(item => (
+          <Link key={item.id} href={item.href} aria-current={active === item.id ? "page" : undefined}
+            className={`m2-mobile-tab${active === item.id ? " is-active" : ""}`}>
+            <span className="relative inline-flex h-7 items-center">
+              {navIcon(item.id, true)}
+              {item.dot && <span className="m2-nav-dot absolute -right-1.5 top-0" aria-hidden="true" />}
+            </span>
+            {item.label}
+          </Link>
+        ))}
       </nav>
     </div>
   );

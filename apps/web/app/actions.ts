@@ -1,5 +1,6 @@
 "use server";
 
+import { DESKTOP_AUTOPLAY_KEY, resolveIsDesktop } from "../lib/playback-mode";
 import { revalidatePath } from "next/cache";
 import { queueCandidateSeries, queueCandidateTracking, reserveCandidate } from "../lib/workflow-runtime";
 import { assertNotDemo } from "../lib/demo-mode";
@@ -540,6 +541,16 @@ export async function clearPushChannelAction(key: string): Promise<PushSettingsA
   } catch (error) {
     return { success: false, message: `清除失败：${String(error)}` };
   }
+}
+
+export async function saveDesktopAutoplayAction(enabled: boolean): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  if (!resolveIsDesktop() || typeof enabled !== "boolean") return { success: false, message: "仅支持在本机修改。" };
+  const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+  await requireAuthenticatedAccountId();
+  await getWorkflowRepository().setSetting(DESKTOP_AUTOPLAY_KEY, enabled ? "1" : "0");
+  revalidatePath("/settings");
+  return { success: true };
 }
 
 export async function saveDailySweepTimesAction(times: string[]): Promise<PushSettingsActionResult> {
@@ -1947,6 +1958,7 @@ export interface VirtualEmbyActionResult {
 /** Enable or disable the built-in Virtual Emby server (owner-only instance switch). */
 export async function setVirtualEmbyEnabledAction(enabled: boolean): Promise<VirtualEmbyActionResult> {
   assertNotDemo();
+  if (resolveIsDesktop()) return { ok: false, message: "桌面端使用本机播放器。" };
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {
@@ -1979,6 +1991,7 @@ export async function setVirtualEmbyEnabledAction(enabled: boolean): Promise<Vir
 /** Regenerate the current account's Virtual Emby token (immediately revokes prior tokens). */
 export async function regenerateVirtualEmbyTokenAction(): Promise<VirtualEmbyActionResult> {
   assertNotDemo();
+  if (resolveIsDesktop()) return { ok: false, message: "桌面端使用本机播放器。" };
   try {
     const { regenerateVirtualEmbyToken } = await import("@media-track/workflow");
     const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
@@ -2003,6 +2016,7 @@ export interface VirtualEmbyBackfillActionResult {
  *  for the current account so pre-existing media appears in Virtual Emby (owner-only). */
 export async function startVirtualEmbyBackfillAction(): Promise<VirtualEmbyBackfillActionResult> {
   assertNotDemo();
+  if (resolveIsDesktop()) return { ok: false, message: "桌面端使用本机播放器。" };
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {

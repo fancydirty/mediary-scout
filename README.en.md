@@ -38,6 +38,8 @@ Community: this project takes part in and endorses the [LINUX DO community](http
 
 Install the app, connect a drive in Settings, and import your existing media. The app notifies you when a new version is available.
 
+Desktop 2.0 on this branch opens a separate player window with resume, continuous playback, and external subtitles. Turn off automatic episode changes under **Settings → 播放**. The bundled player supports Apple Silicon on macOS 15 or later and Windows x64. The links above point to the latest public release.
+
 ### Docker (NAS / router / server)
 
 ```bash
@@ -50,7 +52,8 @@ Open `http://<host>:3000` and configure it in Settings. Later updates are one cl
 | | Desktop app | Docker |
 |---|---|---|
 | Best for | Personal use on Mac / Windows | NAS or server, always on |
-| Optional scheduled tracking | While the app is open | 24/7 |
+| Playback | Native player | Web, external players, optional Virtual Emby |
+| Scheduled tracking | On startup, runs one check for missed times today | 24/7 |
 | Phone / remote access | This machine only | Tailscale (private mesh) |
 
 **Resource search is not configured by default.** Bring your own resource connectors if you want automated tracking. Library management and playback don't require them.

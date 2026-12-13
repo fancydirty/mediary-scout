@@ -177,7 +177,7 @@ export function resolvePrimaryPlaybackTarget(
   const { view } = payload;
   const canPrepare = Boolean(
     options?.isIndexingPlayback ||
-      (payload.virtualEmbyEnabled && payload.playbackIndex.repairable && !options?.indexAttemptSettled),
+      ((payload.virtualEmbyEnabled || payload.desktopPlayback) && payload.playbackIndex.repairable && !options?.indexAttemptSettled),
   );
 
   if (view.kind === "movie") {
@@ -291,7 +291,7 @@ export function resolvePrimaryPlaybackTarget(
     };
   }
 
-  if (payload.virtualEmbyEnabled && !payload.isDemo) {
+  if ((payload.virtualEmbyEnabled || payload.desktopPlayback) && !payload.isDemo) {
     return {
       status: "unplayable_target",
       kind: "tv",
@@ -411,7 +411,7 @@ export function resolveEpisodeRowState(input: {
   season: Pick<TitleHubSeason, "latestAiredEpisode">;
   hasPlayToken: boolean;
   isIndexingPlayback: boolean;
-  virtualEmbyEnabled: boolean;
+  playbackEnabled: boolean;
   repairable: boolean;
   indexAttemptSettled?: boolean;
 }): SheetEpisodeDisplayState {
@@ -420,7 +420,7 @@ export function resolveEpisodeRowState(input: {
     season,
     hasPlayToken,
     isIndexingPlayback,
-    virtualEmbyEnabled,
+    playbackEnabled,
     repairable,
     indexAttemptSettled,
   } = input;
@@ -431,7 +431,7 @@ export function resolveEpisodeRowState(input: {
   if (episode.obtained) {
     if (
       !hasPlayToken &&
-      (isIndexingPlayback || (virtualEmbyEnabled && repairable && !indexAttemptSettled))
+      (isIndexingPlayback || (playbackEnabled && repairable && !indexAttemptSettled))
     ) {
       return "preparing";
     }

@@ -8,6 +8,7 @@ export interface AggregateSeasonInput {
   tracked: boolean;
   status: "active" | "completed" | null;
   obtainedCount: number;
+  missingAiredCount?: number;
   latestAiredEpisode: number;
   totalEpisodes: number;
 }
@@ -23,9 +24,7 @@ export type SeasonBadgeState = "untracked" | "missing" | "airing" | "complete";
  * The single source of truth for "how complete is this one season".
  *
  * A season is fully in storage only when its obtained count reaches its aired
- * count — the SAME aired-vs-obtained test the library wall and search surface
- * use (`obtained < aired`). Do NOT decide completeness from materialized
- * episode states (e.g. missingAiredCount): a failed or never-materialized
+ * count and there are no known gaps hidden by early releases. A failed or never-materialized
  * acquisition leaves a "completed" season with 0 episode states, which reads
  * as "nothing missing" and falsely reports 已全部入库/已完结 for a 0/N show.
  * Both the title aggregate and the per-season row badge derive from this, so
@@ -35,7 +34,7 @@ export function seasonBadgeState(season: AggregateSeasonInput): SeasonBadgeState
   if (!season.tracked) {
     return "untracked";
   }
-  if (season.obtainedCount < airedEpisodes(season)) {
+  if (season.obtainedCount < airedEpisodes(season) || (season.missingAiredCount ?? 0) > 0) {
     return "missing";
   }
   return season.status === "active" ? "airing" : "complete";

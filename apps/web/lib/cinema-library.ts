@@ -11,25 +11,8 @@ import {
   notificationWindowSince,
 } from "./workflow-runtime";
 import { continuation, episodeInSeason, recentFirst, resumeSeconds, type SeasonEvidence } from "./episode-continuation";
+import { isCinemaEntryPlayable } from "./library-wall";
 import { getInProgressTitles, getLibraryWall, type InProgressTitle, type LibraryWallEntry } from "./library-catalog";
-
-export interface CinemaHeroItem {
-  tmdbId: number;
-  title: string;
-  year: number;
-  type: "movie" | "tv" | "anime";
-  overview: string;
-  posterPath: string | null;
-  backdropPath: string | null;
-  metaLine: string;
-  playable: boolean;
-  chooseEpisode?: boolean;
-  seasonNumber?: number;
-  episodeNumber?: number;
-  isUpNext?: boolean;
-  progressPercent: number;
-  remainingLabel: string | null;
-}
 
 export interface CinemaContinueItem {
   tmdbId: number;
@@ -47,6 +30,8 @@ export interface CinemaContinueItem {
 }
 
 export interface CinemaPosterEntry extends LibraryWallEntry {
+  /** A hole in the viewing sequence needs an explicit episode choice. */
+  chooseEpisode?: boolean;
   backdropPath: string | null;
   overview: string;
   genres?: string[] | undefined;
@@ -107,7 +92,6 @@ export function computeHasSpaceAttention(
 }
 
 export interface CinemaLibraryData {
-  heroItems: CinemaHeroItem[];
   continueWatching: CinemaContinueItem[];
   recentlyAdded?: CinemaPosterEntry[];
   posterEntries: CinemaPosterEntry[];
@@ -127,9 +111,9 @@ function formatRemainingLabel(row: PlaybackProgress): string {
     if (mins >= 60) {
       const h = Math.floor(mins / 60);
       const m = mins % 60;
-      return m > 0 ? `还剩 ${h} 小时 ${m} 分` : `还剩 ${h} 小时`;
+      return m > 0 ? `剩 ${h} 小时 ${m} 分钟` : `剩 ${h} 小时`;
     }
-    return `还剩 ${mins} 分钟`;
+    return `剩 ${mins} 分钟`;
   }
   return "继续观看";
 }
@@ -144,85 +128,7 @@ function mediaKey(type: string, tmdbId: number): string {
   return `${type === "movie" ? "movie" : "tv"}:${tmdbId}`;
 }
 
-export function isCinemaEntryPlayable(
-  entry: Pick<LibraryWallEntry, "type" | "state" | "obtainedEpisodes">,
-): boolean {
-  return entry.type === "movie"
-    ? entry.state === "complete" || entry.obtainedEpisodes > 0
-    : entry.obtainedEpisodes > 0;
-}
-
-export function formatCinemaHeroStateLabel(
-  entry: Pick<LibraryWallEntry, "type" | "state" | "airing" | "obtainedEpisodes">,
-): string {
-  if (entry.type === "movie") {
-    if (entry.state === "complete" || entry.obtainedEpisodes > 0) return "已入库";
-    if (entry.state === "reserved") return "上映前预定";
-    return "待入库";
-  }
-  if (entry.state === "complete") return "已全部入库";
-  if (entry.airing) return "自动追更中";
-  if (entry.state === "reserved") return "上映前预定";
-  return entry.obtainedEpisodes > 0 ? `已入库 ${entry.obtainedEpisodes} 集` : "待入库";
-}
-
-export function selectCinemaHeroEntries(
-  continueWatching: readonly Pick<CinemaContinueItem, "type" | "tmdbId">[],
-  posterEntries: readonly CinemaPosterEntry[],
-  limit = 4,
-): CinemaPosterEntry[] {
-  const entryByKey = new Map<string, CinemaPosterEntry>();
-  for (const entry of posterEntries) {
-    entryByKey.set(mediaKey(entry.type, entry.tmdbId), entry);
-  }
-
-  const heroPool: CinemaPosterEntry[] = [];
-  const usedHero = new Set<string>();
-  const tryPush = (entry: CinemaPosterEntry | undefined) => {
-    if (!entry || heroPool.length >= limit) return;
-    const key = mediaKey(entry.type, entry.tmdbId);
-    if (usedHero.has(key)) return;
-    usedHero.add(key);
-    heroPool.push(entry);
-  };
-
-  // 1) Playable titles currently in Continue Watching
-  for (const item of continueWatching) {
-    if (heroPool.length >= limit) break;
-    const entry = entryByKey.get(mediaKey(item.type, item.tmdbId));
-    if (entry && isCinemaEntryPlayable(entry)) {
-      tryPush(entry);
-    }
-  }
-  // 2) Playable titles with a real backdrop
-  for (const entry of posterEntries) {
-    if (heroPool.length >= limit) break;
-    if (isCinemaEntryPlayable(entry) && entry.backdropPath) {
-      tryPush(entry);
-    }
-  }
-  // 3) Remaining playable titles
-  for (const entry of posterEntries) {
-    if (heroPool.length >= limit) break;
-    if (isCinemaEntryPlayable(entry)) {
-      tryPush(entry);
-    }
-  }
-  // 4) Unplayable titles with a real backdrop
-  for (const entry of posterEntries) {
-    if (heroPool.length >= limit) break;
-    if (entry.backdropPath) {
-      tryPush(entry);
-    }
-  }
-  // 5) Remaining titles
-  for (const entry of posterEntries) {
-    if (heroPool.length >= limit) break;
-    tryPush(entry);
-  }
-
-  return heroPool;
-}
+export { isCinemaEntryPlayable };
 
 /**
  * Assemble all live data for the Mediary 2.0 Cinema Library (`/`) from the real
@@ -493,7 +399,6 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
     (entry) => !inProgressKeys.has(mediaKey(entry.type, entry.tmdbId)) || isCinemaEntryPlayable(entry),
   );
 
-  const chooseEpisode = new Set<string>();
   const continueByKey = new Map<string, CinemaContinueItem>();
   for (const [key, history] of historyByKey) {
     const entry = entryByKey.get(key);
@@ -506,7 +411,7 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
     const episodeNumber = target?.episodeNumber ?? row.episodeNumber;
     const slot = series ? `${key}:${seasonNumber}:${episodeNumber}` : key;
     if (series && (target?.mode === "choose" || !available.has(slot) || present.get(slot) === false)) {
-      chooseEpisode.add(key);
+      entry.chooseEpisode = true;
       continue;
     }
     if (!series && (!resumeSeconds(row) || present.get(key) === false)) continue;
@@ -540,46 +445,9 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
     })
     .slice(0, HOME_RAIL_MAX_ITEMS);
 
-  // Hero items: prioritize playable titles (in-progress → playable+backdrop → playable → backdrop → rest).
-  const heroCandidates = allEntries.filter(
-    (entry) => !inProgressKeys.has(mediaKey(entry.type, entry.tmdbId)) || isCinemaEntryPlayable(entry),
-  );
-  const heroPool = selectCinemaHeroEntries(continueWatching, heroCandidates, 4);
-
-  const heroItems: CinemaHeroItem[] = heroPool.map((entry) => {
-    const key = mediaKey(entry.type, entry.tmdbId);
-    const active = continueByKey.get(key);
-    const playable = isCinemaEntryPlayable(entry);
-    const typeLabel =
-      entry.type === "movie"
-        ? "电影"
-        : entry.type === "anime"
-          ? `动画 · 共 ${entry.seasonCount} 季`
-          : `剧集 · 共 ${entry.seasonCount} 季`;
-    const stateLabel = formatCinemaHeroStateLabel(entry);
-    return {
-      tmdbId: entry.tmdbId,
-      title: entry.title,
-      year: entry.year,
-      type: entry.type,
-      overview: entry.overview.trim(),
-      posterPath: entry.posterPath,
-      backdropPath: entry.backdropPath,
-      metaLine: `${entry.year} · ${typeLabel} · ${stateLabel}`,
-      playable,
-      ...(chooseEpisode.has(key) ? { chooseEpisode: true } : {}),
-      ...(active && entry.type !== "movie" && active.seasonNumber && active.episodeNumber ? {
-        seasonNumber: active.seasonNumber, episodeNumber: active.episodeNumber, isUpNext: Boolean(active.isUpNext),
-      } : {}),
-      progressPercent: active?.progressPercent ?? 0,
-      remainingLabel: active && !active.isUpNext ? `已看 ${active.progressPercent}% · ${active.remainingLabel}` : null,
-    };
-  });
-
   const hasSpaceAttention = computeHasSpaceAttention(storages, notifications);
 
   return {
-    heroItems,
     continueWatching,
     recentlyAdded,
     posterEntries,

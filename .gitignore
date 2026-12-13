@@ -48,6 +48,7 @@ docs/blog/
 # OhMyOpenCode runtime session artifacts
 .omo/
 apps/desktop/dist-app/
+apps/desktop/.player/
 .playwright-cli/
 .superpowers/
 .wrangler/

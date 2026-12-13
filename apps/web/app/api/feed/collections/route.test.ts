@@ -23,7 +23,6 @@ vi.mock("../../../../lib/cinema-library", async () => {
   return {
     ...actual,
     getCinemaLibraryData: vi.fn().mockResolvedValue({
-      heroItems: [],
       continueWatching: [],
       posterEntries: [
         {

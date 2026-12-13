@@ -854,7 +854,6 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
       .spyOn(workflowRuntimeMod, "ensureVirtualEmbyTmdbEnrichment")
       .mockResolvedValue();
     const libSpy = vi.spyOn(cinemaLibraryMod, "getCinemaLibraryData").mockResolvedValue({
-      heroItems: [],
       continueWatching: [],
       posterEntries: [],
       inProgress: [],

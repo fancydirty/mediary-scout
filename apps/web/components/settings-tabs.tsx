@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Bell, Cloud, MonitorPlay, RefreshCw, Settings2, ShieldCheck } from "lucide-react";
+import { CueFace } from "./mediary-brand";
 import { usePathname, useSearchParams } from "next/navigation";
 import {
   OBSERVED_SETTINGS_TABS,
@@ -12,6 +14,11 @@ import {
   type SettingsTabVisibility,
 } from "../lib/settings-tabs-model";
 import { useIsDesktop } from "../lib/use-is-desktop";
+
+const tabIcons = {
+  drives: Cloud, playback: MonitorPlay, sync: RefreshCw, services: Settings2,
+  cue: CueFace, patrol: Bell, update: ShieldCheck,
+};
 
 /** 「内容为空即隐藏」的受观察 tab？（narrowing 供 ref map / 可见性查表用） */
 function isObserved(tab: SettingsTabId): tab is ObservedSettingsTabId {
@@ -25,6 +32,7 @@ function isObserved(tab: SettingsTabId): tab is ObservedSettingsTabId {
  *   不读取会被 cacheComponents 烤进静态壳的构建时 env 值。
  */
 export function SettingsTabs(props: {
+  desktop?: boolean;
   drives: ReactNode;
   playback: ReactNode;
   sync: ReactNode;
@@ -159,27 +167,25 @@ export function SettingsTabs(props: {
         aria-label="设置分区"
         onKeyDown={onTablistKeyDown}
       >
-        {visibleTabs.map((tab) => (
-          <button
-            key={tab.id}
-            id={`settings-tab-${tab.id}`}
-            type="button"
-            role="tab"
-            className={`m2-settings-rail-tab${active === tab.id ? " is-active" : ""}`}
-            aria-selected={active === tab.id}
-            aria-controls={`settings-panel-${tab.id}`}
-            tabIndex={active === tab.id ? 0 : -1}
-            onClick={() => select(tab.id)}
-          >
-            <span>{tab.label}</span>
-            {active === tab.id ? (
-              <span
-                aria-hidden
-                className="hidden h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--m2-accent)] min-[1025px]:inline-block"
-              />
-            ) : null}
-          </button>
-        ))}
+        {visibleTabs.map((tab) => {
+          const Icon = tabIcons[tab.id];
+          return (
+            <button
+              key={tab.id}
+              id={`settings-tab-${tab.id}`}
+              type="button"
+              role="tab"
+              className={`m2-settings-rail-tab${active === tab.id ? " is-active" : ""}`}
+              aria-selected={active === tab.id}
+              aria-controls={`settings-panel-${tab.id}`}
+              tabIndex={active === tab.id ? 0 : -1}
+              onClick={() => select(tab.id)}
+            >
+              <Icon size={tab.id === "cue" ? 22 : 18} aria-hidden />
+              <span>{props.desktop && tab.id === "playback" ? "播放" : props.desktop && tab.id === "update" ? "更新" : tab.label}</span>
+            </button>
+          );
+        })}
       </div>
       <div className="m2-settings-content min-w-0">
         {panels.map((panel) => (
