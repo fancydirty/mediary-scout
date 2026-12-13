@@ -153,23 +153,19 @@ function countType3Runs(db: Database.Database): number {
 
 const scheduleCaseArb = fc
   .record({
-    aDesktop: fc.boolean(),
-    bDesktop: fc.boolean(),
     customSchedule: fc.boolean(),
     halfHourSlots: fc.uniqueArray(fc.integer({ min: 0, max: 44 }), { minLength: 1, maxLength: 4 }),
     slotChoiceSeed: fc.nat({ max: 16 }),
     aRunOffsetMin: fc.integer({ min: 0, max: 5 }),
     leaseWaitExtraSec: fc.integer({ min: 1, max: 600 }),
   })
-  .map(({ aDesktop, bDesktop, customSchedule, halfHourSlots, slotChoiceSeed, aRunOffsetMin, leaseWaitExtraSec }) => {
+  .map(({ customSchedule, halfHourSlots, slotChoiceSeed, aRunOffsetMin, leaseWaitExtraSec }) => {
     const slotMinutes = customSchedule
       ? [...halfHourSlots].sort((a, b) => a - b).map((idx) => idx * 30)
       : [6 * 60];
     const slots = slotMinutes.map(formatHhmm);
     const slotIdx = slotChoiceSeed % slots.length;
     return {
-      aDesktop,
-      bDesktop,
       customSchedule,
       slotMinutes,
       slots,
@@ -189,8 +185,16 @@ afterEach(() => {
 });
 
 describe("Mediary Sync 双主备巡检租约接管属性测试", () => {
-  it("甲先完成今日当前时段巡检并同步，甲离线后有资格的乙接管租约，乙不应在已完成的同一时段再跑一轮", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
+  // Exercise every pairing, including a full return to A.
+  // Re-importing after a restart isolates process-local leases and schedulers.
+  // Budget for all cold starts here without changing the simulated lease TTL.
+  it.each([
+    ["container", "container"], ["container", "desktop"],
+    ["desktop", "container"], ["desktop", "desktop"],
+  ] as const)("%s → %s 接管追更，交接前后都不重复已完成时段", { timeout: 30_000 }, async (host, standby) => {
+    // Progress publishes schedule a trailing flush after four seconds.
+    // A suspended process cannot keep publishing on another device's clock.
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
 
     await fc.assert(
       fc.asyncProperty(scheduleCaseArb, async (scenario) => {
@@ -228,12 +232,29 @@ describe("Mediary Sync 双主备巡检租约接管属性测试", () => {
         async function loadDeviceProcess(which: "A" | "B") {
           currentDevice = which;
           activeRepo = which === "A" ? repoA : repoB;
-          const desktop = which === "A" ? scenario.aDesktop : scenario.bDesktop;
+          const desktop = (which === "A" ? host : standby) === "desktop";
           vi.stubEnv("MEDIA_TRACK_DESKTOP", desktop ? "1" : "0");
           Reflect.deleteProperty(globalThis, PATROL_STATE_SYMBOL);
           vi.resetModules();
           const [sync, rt] = await Promise.all([import("./index"), import("../workflow-runtime")]);
-          return { sync, rt };
+          // A finished sweep publishes asynchronously. Await that actual
+          // promise before switching the test's process, network or clock.
+          // A separate manual sync can overtake the background publication.
+          async function runAndPublish() {
+            const publish = vi.spyOn(sync, "runMediarySyncNow");
+            try {
+              const result = await rt.runScheduledType3();
+              expect(publish).toHaveBeenCalledWith(DEFAULT_ACCOUNT_ID);
+              for (const [index, call] of publish.mock.results.entries()) {
+                if (call.type !== "return") throw new Error("Missing patrol publication");
+                const hostSnapshot = publish.mock.calls[index]![1]?.primaryOnly;
+                expect(await call.value).toMatchObject(hostSnapshot && which === "B"
+                  ? { ok: false, code: "not_enabled" } : { ok: true });
+              }
+              return result;
+            } finally { publish.mockRestore(); }
+          }
+          return { sync, rt, runAndPublish };
         }
 
         try {
@@ -286,12 +307,10 @@ describe("Mediary Sync 双主备巡检租约接管属性测试", () => {
 
           // 3. 甲在当前时段完成今日巡检，并在离线前把最新状态同步到 Sync Worker。
           procA = await loadDeviceProcess("A");
-          const aFirstSweep = await procA.rt.runScheduledType3();
+          const aFirstSweep = await procA.runAndPublish();
           expect(aFirstSweep.skipped).toBeUndefined();
           expect(aFirstSweep.outcomes).toHaveLength(1);
           expect(countType3Runs(dbA)).toBe(1);
-          expect(await procA.sync.runMediarySyncNow(DEFAULT_ACCOUNT_ID)).toMatchObject({ ok: true });
-
           const hasLaterSlotToday = scenario.slotIdx + 1 < scenario.slots.length;
           const expectedSameSlotSkip = hasLaterSlotToday
             ? { skipped: "before_scheduled_time", scheduledFor: scenario.slots[scenario.slotIdx + 1], outcomes: [] }
@@ -308,6 +327,7 @@ describe("Mediary Sync 双主备巡检租约接管属性测试", () => {
           expect(await procB.sync.runMediarySyncNow(DEFAULT_ACCOUNT_ID)).toMatchObject({ ok: true });
           const bHandoffSweep = await procB.rt.runScheduledType3();
           const bStatusAfter = await procB.sync.getSyncStatusSnapshot(DEFAULT_ACCOUNT_ID);
+          expect(bStatusAfter.group?.devices.find(d => d.deviceId === enabled.status.deviceId)?.lastSeenAt).toBe(tAMs);
           expect(bStatusAfter.patrolLease).toMatchObject({ holderIsSelf: true, active: true });
 
           expect(bHandoffSweep).toEqual(expectedSameSlotSkip);
@@ -320,11 +340,10 @@ describe("Mediary Sync 双主备巡检租约接管属性测试", () => {
             const tNextMs = beijingEpochMs(nextSlotMin + 1);
             vi.setSystemTime(tNextMs);
             expect(await procB.sync.runMediarySyncNow(DEFAULT_ACCOUNT_ID)).toMatchObject({ ok: true });
-            const bNextSlotSweep = await procB.rt.runScheduledType3();
+            const bNextSlotSweep = await procB.runAndPublish();
             expect(bNextSlotSweep.skipped).toBeUndefined();
             expect(bNextSlotSweep.outcomes).toHaveLength(1);
             expect(countType3Runs(dbB)).toBe(1);
-            expect(await procB.sync.runMediarySyncNow(DEFAULT_ACCOUNT_ID)).toMatchObject({ ok: true });
 
             online.delete("B");
             online.add("A");
@@ -347,7 +366,11 @@ describe("Mediary Sync 双主备巡检租约接管属性测试", () => {
           dbB.close();
         }
       }),
-      { numRuns: 15 },
+      { numRuns: 7, examples: [
+        [{ customSchedule: false, slotMinutes: [360], slots: ["06:00"], slotIdx: 0, aRunOffsetMin: 0, leaseWaitExtraSec: 1 }],
+        [{ customSchedule: false, slotMinutes: [360], slots: ["06:00"], slotIdx: 0, aRunOffsetMin: 2, leaseWaitExtraSec: 593 }],
+        [{ customSchedule: true, slotMinutes: [360, 720], slots: ["06:00", "12:00"], slotIdx: 0, aRunOffsetMin: 5, leaseWaitExtraSec: 10 }],
+      ] },
     );
   });
 });

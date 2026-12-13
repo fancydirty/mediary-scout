@@ -29,18 +29,10 @@ const ACCOUNT_ID = DEFAULT_ACCOUNT_ID;
 const T0_ISO = "2026-12-13T08:00:00.000Z";
 const T0_MS = Date.parse(T0_ISO);
 
-async function settleWebCrypto(ticks = 25): Promise<void> {
-  for (let i = 0; i < ticks; i += 1) {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  }
-}
-
-async function waitUntil(predicate: () => boolean | Promise<boolean>, maxTicks = 200): Promise<void> {
-  for (let i = 0; i < maxTicks; i += 1) {
-    if (await predicate()) return;
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  }
-  throw new Error("Timed out waiting for async WebCrypto state to settle");
+// WebCrypto runs on native threads. Poll the committed receipt with real
+// timers while the fake clock controls only the protocol's own deadlines.
+async function waitUntil(predicate: () => boolean | Promise<boolean>) {
+  await expect.poll(predicate, { interval: 5, timeout: 3_000 }).toBe(true);
 }
 
 type DeviceTag = "host" | "standby" | "viewer";
@@ -334,7 +326,9 @@ afterEach(() => {
   vi.resetModules();
 });
 
-describe("Cinema viewer & unpromoted standby remote Cue resource lookup", () => {
+// Each case starts independent SQLite replicas and the Worker. Leave time
+// for their cold imports without relaxing the per-receipt or query deadline.
+describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { timeout: 15_000 }, () => {
   it("routes both viewer and unpromoted standby episode & latest-episode lookups to the online official host without leaking extra fields, running local search, or creating orders", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(T0_MS);
@@ -446,7 +440,6 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", () => 
         expect(await hProc.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
         await cluster.switchTo(requester);
         await vi.advanceTimersByTimeAsync(2_500);
-        await settleWebCrypto();
 
         const answer = await lookupPromise;
         expect(answer).toMatchObject({
@@ -574,7 +567,6 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", () => 
         await hp.sync.runMediarySyncNow(ACCOUNT_ID);
         await cluster.switchTo("viewer", { desktop: opts.desktop });
         await vi.advanceTimersByTimeAsync(2_500);
-        await settleWebCrypto();
         return promise;
       };
 
@@ -680,7 +672,6 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", () => 
       await (await cluster.switchTo("host")).sync.runMediarySyncNow(ACCOUNT_ID);
       await cluster.switchTo("viewer");
       await vi.advanceTimersByTimeAsync(2_500);
-      await settleWebCrypto();
       expect(await unknownSeasonPromise).toMatchObject({ status: "unknown_episode" });
 
       // 2. Healthy search with 0 matches -> empty, and leaves a real reply in cueAnswerKey(viewerId)
@@ -695,7 +686,6 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", () => 
       await (await cluster.switchTo("host")).sync.runMediarySyncNow(ACCOUNT_ID);
       await cluster.switchTo("viewer");
       await vi.advanceTimersByTimeAsync(2_500);
-      await settleWebCrypto();
       expect(await emptyPromise).toMatchObject({ status: "empty", episodeNumber: 4, count: 0 });
 
       // 3. Stale reply & spoofed sender immunity + bounded timeout:
@@ -759,11 +749,19 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", () => 
       });
       await sb.sync.runMediarySyncNow(ACCOUNT_ID);
 
-      // Advance past lookup deadline step-by-step so each poll's WebCrypto cycle completes deterministically
+      // Prove the stale answer actually reached the viewer before expiry.
+      // Advancing the fake clock must not outrun its decryption.
       await cluster.switchTo("viewer");
-      for (let elapsed = 0; elapsed < CUE_QUERY_TTL; elapsed += 5_000) {
+      await vi.advanceTimersByTimeAsync(2_500);
+      await waitUntil(async () => {
+        const row = await cluster.repos.viewer.getSyncStateRecord({
+          accountId: ACCOUNT_ID, coll: "setting", logicalKey: cueAnswerKey(viewerId),
+        });
+        return !!row && JSON.parse(row.envelopeJson).deviceId === standbyPaired.status.deviceId;
+      });
+      for (let elapsed = 2_500; elapsed < CUE_QUERY_TTL; elapsed += 5_000) {
         await vi.advanceTimersByTimeAsync(5_000);
-        await settleWebCrypto(15);
+        await viewerProc.sync.withMediarySyncAccountLock(ACCOUNT_ID, async () => undefined);
       }
       const timedOut = await timeoutPromise;
       expect(timedOut).toMatchObject({ status: "unavailable", episodeNumber: 5, obtained: false });
@@ -784,7 +782,6 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", () => 
       await expect(abortedPromise).rejects.toThrow(/User stopped generation|AbortError/);
       const countAfterAbort = cluster.workerRequests.length;
       await vi.advanceTimersByTimeAsync(15_000);
-      await settleWebCrypto(10);
       expect(cluster.workerRequests.length).toBe(countAfterAbort);
 
       // 5. Official host offline (even while standby is still online!) -> reports offline, never empty/unavailable
@@ -905,7 +902,6 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", () => 
       await (await cluster.switchTo("host")).sync.runMediarySyncNow(ACCOUNT_ID);
       await cluster.switchTo("viewer");
       await vi.advanceTimersByTimeAsync(2_500);
-      await settleWebCrypto();
 
       // Now second queued lookup (S02E04) automatically takes the slot and pushes rev 2
       await waitUntil(async () => {
@@ -919,7 +915,6 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", () => 
       await (await cluster.switchTo("host")).sync.runMediarySyncNow(ACCOUNT_ID);
       await cluster.switchTo("viewer");
       await vi.advanceTimersByTimeAsync(2_500);
-      await settleWebCrypto();
 
       const [resEp3, resEp4] = await Promise.all([pEp3, pEp4]);
       expect(resEp3).toMatchObject({ episodeNumber: 3, status: "found", count: 1 });
@@ -962,7 +957,6 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", () => 
       expect(await standbyProc.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
       await cluster.switchTo("viewer");
       await vi.advanceTimersByTimeAsync(2_500);
-      await settleWebCrypto();
       expect(await afterTransferPromise).toMatchObject({ episodeNumber: 3, status: "found", count: 1 });
 
       // Promoted standby itself now uses the local host path directly without writing any cueQueryKey
