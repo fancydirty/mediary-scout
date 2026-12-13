@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
+import type { DevicePreferences } from "./device-preferences.js";
 
 export interface DesktopMpvSubtitleRef {
   id: string;
@@ -76,6 +77,13 @@ if (process.platform === "darwin") {
 
 contextBridge.exposeInMainWorld("mediaryDesktop", {
   isDesktop: true,
+  getDevicePreferences: async (): Promise<DevicePreferences> =>
+    ipcRenderer.invoke("mediary:get-device-preferences"),
+  setDevicePreference: async (
+    key: keyof DevicePreferences,
+    value: boolean | number | string,
+  ): Promise<DevicePreferences> =>
+    ipcRenderer.invoke("mediary:set-device-preference", key, value),
   isMpvAvailable: (): Promise<{ available: boolean; binary: string | null; installHint: string }> =>
     ipcRenderer.invoke("mediary:mpv-status"),
   playWithMpv: (

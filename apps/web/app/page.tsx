@@ -1,12 +1,14 @@
 import { Suspense } from "react";
 import { connection } from "next/server";
+import { redirect } from "next/navigation";
+import { shouldOfferCinemaSetup } from "../lib/cinema-start";
 import { AcquiringPoller } from "../components/acquiring-poller";
 import { CinemaLibraryClient, type InitialOpenMediaTarget } from "../components/cinema-library-client";
 import { CinemaShell } from "../components/cinema-shell";
 import { DemoSessionLibrary } from "../components/demo-session-library";
 import { parseWallQueryState } from "../lib/library-wall";
 import { getCinemaLibraryData } from "../lib/cinema-library";
-import { resolveGlobalWorkspace } from "../lib/workflow-runtime";
+import { getWorkflowRepository, resolveGlobalWorkspace } from "../lib/workflow-runtime";
 
 export default function Page({
   searchParams,
@@ -72,6 +74,8 @@ async function HomeSurface({
       : null;
 
   const data = await getCinemaLibraryData(activeStorageId);
+  if (!requestedW && !query && !initialOpen && !data.posterEntries.length && !data.inProgress.length &&
+      await shouldOfferCinemaSetup(getWorkflowRepository(), workspace.accountId)) redirect("/welcome");
 
   return (
     <CinemaShell

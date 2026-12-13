@@ -37,7 +37,7 @@
 | macOS（Apple 芯片） | [.dmg](https://github.com/fancydirty/mediary-scout/releases/latest) | 已签名公证，直接打开 |
 | Windows（x64） | [.exe](https://github.com/fancydirty/mediary-scout/releases/latest) | 未签名，SmartScreen 弹窗时点「仍要运行」 |
 
-安装后在设置里连接你的网盘，再导入已有媒体。应用会提示你下载新版本。
+2.0 首次打开可[连接已有影院或在本机开始](docs/deploy.md#连接已有影院)。独立使用时，在设置里连接网盘并导入已有媒体。
 
 本分支的 2.0 桌面版在独立窗口播放，支持选集、续看和外挂字幕。「设置 → 播放」可关闭自动连播。内置播放器适用于 Apple 芯片的 macOS 15 及以上和 Windows x64。上方下载链接指向已发布版本。
 
@@ -59,7 +59,7 @@ docker compose up -d
 
 **资源搜索默认未配置。** 桌面和 Docker 均可在设置里接入你自己的资源连接器，为自动追踪提供候选；不配置也能整理和播放已有媒体。
 
-AI 功能可接入你自己的 OpenAI 兼容模型（密钥保存在实例中）。未配置时使用 Kilo Code 的免费模型池；AI 功能所需的上下文会发送给 Kilo 及其上游模型提供商。
+AI 功能可接入自己的 OpenAI 兼容模型。开启同步后，公网模型的配置和密钥会加密共享给影院内的设备，内网模型留在本机。使用 Kilo Code 免费模型池时，相关上下文会发送给 Kilo 及其上游模型提供商。
 
 ## 支持的网盘
 

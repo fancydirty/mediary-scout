@@ -11,11 +11,13 @@ export function syncHttpStatus(result: { ok: true } | { ok: false; code: string 
   if (result.ok) return 200;
   if (result.code === "payment_required") return 402;
   if (result.code === "unauthorized") return 401;
-  if (["device_limit_reached", "device_evicted", "demo_mode"].includes(result.code)) return 403;
+  if (["device_limit_reached", "device_evicted", "demo_mode", "host_required"].includes(result.code)) return 403;
   return /^(remote_|sync_failed$|not_wired$)/.test(result.code) ? 502 : 400;
 }
 
 export const pairingFailureMessage: Readonly<Record<string, string>> = {
+  merge_required: "这台设备已有片库或网盘。请确认合并范围和每个网盘的登录方式。",
+  drive_consent_required: "请刷新页面，为每个本机网盘确认登录方式。",
   invalid_key: "无法识别这个邀请码或邀请链接，请重新复制或扫码。",
   vault_not_found: "未找到该邀请码对应的同步组，请确认创建它的设备已完成首次同步。",
   invalid_endpoint: "自定义同步服务必须使用公网 HTTPS 地址，除非部署方已明确允许。",

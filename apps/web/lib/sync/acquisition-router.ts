@@ -34,7 +34,7 @@ export function describeAcquisitionReceipt(receipt: RemoteAcquisitionReceipt): s
   }
 }
 
-export const QUARANTINED_ACQUISITION_MESSAGE = "这台设备已被移出同步组，请先在「设置 → 多端同步」中恢复为本机独立使用或重新加入同步组。";
+export const QUARANTINED_ACQUISITION_MESSAGE = "这台设备已被移出同步组，请先在「设置 → 设备与同步」中恢复为本机独立使用或重新加入同步组。";
 const unavailable: Record<AcquisitionUnavailableCode, string> = {
   no_primary: "同步组里还没有主处理设备，请先将常开的那台电脑或主路由设为「主处理设备」。",
   no_connector_in_group: "同步组的主处理设备尚未配置可用的资源连接器。",
@@ -65,6 +65,7 @@ export interface OrderRuntime {
   deviceId: string;
   deviceLabel: string;
   roster: readonly RosterDevice[];
+  canFinishHeld?: boolean;
   connection: Pick<Parameters<typeof casLeaseRecord>[0], "client" | "keys" | "deviceId">;
   status: () => Promise<SyncVaultStatus>;
   held: () => Promise<Record<string, HeldTicket>>;
@@ -163,6 +164,23 @@ async function requeueHeldOrder(runtime: OrderRuntime, key: string, held: HeldTi
     ? { write: queued(ticket) } : { result: false });
 }
 
+/** A rejected local queue entry is not a failed group order. Remember the
+ * return before the network call so an interrupted response is retryable. */
+export async function returnUnstartedOrder(runtime: OrderRuntime, key: string, held: HeldTicket) {
+  if (!held.retryAfterRefresh) await runtime.saveHeld(key, { ...held, retryAfterRefresh: true });
+  await requeueHeldOrder(runtime, key, held);
+  if (held.workflowRunId) {
+    const snap = await runtime.repo.getWorkflowRunSnapshot(held.workflowRunId, runtime.accountId);
+    if (snap?.workflowRun.status === "queued") {
+      await runtime.repo.saveWorkflowRunSnapshot({ ...snap, keepCurrentEpisodes: true,
+        workflowRun: { ...snap.workflowRun, status: "failed", finishedAt: new Date().toISOString(),
+          auditEvents: [...snap.workflowRun.auditEvents, { type: "sync_order_reassigned", message: "任务已退回影院队列。" }] },
+      });
+    }
+  }
+  await runtime.forgetHeld(key, held.claimNonce);
+}
+
 async function executeClaim<T extends LocalAcquisitionResult>(runtime: OrderRuntime, key: string, ticket: AcquireTicketPayload,
   run: () => Promise<T>): Promise<T> {
   const held = (await runtime.held())[key];
@@ -203,7 +221,7 @@ export async function routeOrder<T extends LocalAcquisitionResult>(runtime: Orde
     if (ticket?.state === "claimed") {
       // Never replace a claim just because its lease expired. Only the executor
       // reconciler can take it over, and only when the previous holder is offline.
-      if (!isTicketClaimLive(ticket, now) && !runtime.roster.some(d => d.deviceId === ticket.holderDeviceId && d.online)) {
+      if (!isTicketClaimLive(ticket, now) && !runtime.roster.some(d => d.deviceId === ticket.holderDeviceId && d.online && d.role === "primary")) {
         return { result: { status: "already_queued", ticketKey: key } };
       }
       const holder = runtime.roster.find(d => d.deviceId === ticket.holderDeviceId);
@@ -227,7 +245,12 @@ export async function routeOrder<T extends LocalAcquisitionResult>(runtime: Orde
     if (result.updated.requestId === requestId) return executeClaim(runtime, key, result.updated, runLocal);
     // The pending order could be a different operation on the same title.
     // Execute its original payload, never substitute the new caller's input.
-    await executeClaim(runtime, key, result.updated, () => runtime.execute(result.updated));
+    const previous = await executeClaim(runtime, key, result.updated, () => runtime.execute(result.updated));
+    // An earlier request to add a title can be a no-op on the host. Its
+    // terminal receipt must not swallow a concurrent replacement request.
+    if (previous.status === "already_tracked" && result.updated.op !== "replace" && order.op === "replace") {
+      return routeOrder(runtime, driveKey, order, runLocal);
+    }
     return { status: "already_queued", ticketKey: key };
   }
   if (plan.kind === "dispatch") return { status: "dispatched_to_peer", peer: peerOf(plan.to), ticketKey: key };
@@ -237,8 +260,9 @@ export async function routeOrder<T extends LocalAcquisitionResult>(runtime: Orde
 
 export async function renewHeldTicket(runtime: OrderRuntime, key: string, held: HeldTicket): Promise<HeldTicket | null> {
   const self = runtime.roster.find(device => device.deviceId === runtime.deviceId);
-  if (self?.role !== "primary" || self.platformKind === "mobile" || self.evictedAt != null) return null;
-  const result = await changeTicket(runtime, key, ({ ticket, now }) => matches(ticket, runtime, held.claimNonce)
+  if (!self || (self.role !== "primary" && !runtime.canFinishHeld) || self.platformKind === "mobile" || self.evictedAt != null) return null;
+  const result = await changeTicket(runtime, key, ({ ticket, now }) => matches(ticket, runtime, held.claimNonce) &&
+      (isTicketClaimLive(ticket, now) || (self.role === "primary" && self.acquireTargets.some(t => t.driveKey === ticket.driveKey)))
     ? { write: { ...ticket, expiresAt: now + ACQUIRE_TICKET_TTL_MS } }
     : { result: false });
   if (!("updated" in result)) return null;
@@ -252,25 +276,22 @@ export async function reconcileOrderTickets(runtime: OrderRuntime): Promise<bool
   let publish = false;
   for (const [key, held] of Object.entries(await runtime.held())) {
     if (held.retryAfterRefresh) {
-      await requeueHeldOrder(runtime, key, held);
-      await runtime.forgetHeld(key, held.claimNonce);
+      await returnUnstartedOrder(runtime, key, held);
       continue;
     }
     const snap = held.workflowRunId ? await runtime.repo.getWorkflowRunSnapshot(held.workflowRunId, runtime.accountId) : null;
     const status: string | undefined = snap?.workflowRun.status;
     if (status === "queued" || status === "running") {
+      if (status === "queued" && runtime.canFinishHeld === false) {
+        await returnUnstartedOrder(runtime, key, held);
+        continue;
+      }
       if (held.localDeadlineMs - Date.now() >= ACQUIRE_TICKET_RENEW_AT_MS) continue;
       if (await renewHeldTicket(runtime, key, held)) continue;
       // A queued run may not start without this claim. Keep the binding for a
       // running row until admission or settlement: the DB marks it running
       // *before* the admission gate, which must not mistake it for standalone.
-      if (snap?.workflowRun.status === "queued") {
-        await runtime.repo.saveWorkflowRunSnapshot({ ...snap, keepCurrentEpisodes: true,
-          workflowRun: { ...snap.workflowRun, status: "failed", finishedAt: new Date().toISOString(),
-            auditEvents: [...snap.workflowRun.auditEvents, { type: "sync_order_reassigned", message: "同步组已将任务交给其他设备。" }] },
-        });
-        await runtime.forgetHeld(key, held.claimNonce);
-      }
+      if (status === "queued") await returnUnstartedOrder(runtime, key, held);
     } else if (status === "completed" || status === "succeeded") {
       publish = await settle(runtime, key, held.claimNonce, "done", "completed", "已完成获取", held.workflowRunId) || publish;
     } else {
@@ -288,19 +309,19 @@ export async function reconcileOrderTickets(runtime: OrderRuntime): Promise<bool
     if (!pending || (pending.state !== "queued" && pending.state !== "claimed")) continue;
     const ranked = rankExecutors(pending.driveKey, runtime.roster);
     if (pending.state === "claimed" && (pending.holderDeviceId === self.deviceId ||
-        runtime.roster.some(d => d.deviceId === pending.holderDeviceId && d.online))) continue;
+        runtime.roster.some(d => d.deviceId === pending.holderDeviceId && d.online && d.role === "primary"))) continue;
     if (!ranked.some(d => d.deviceId === self.deviceId)) continue;
     const preferred = ranked[0]?.online && ranked[0].deviceId === self.deviceId;
     const result = await changeTicket(runtime, row.logicalKey, ({ ticket, now }) => {
       if (!ticket || ticket.requestId !== pending.requestId) return { result: false };
       if (ticket.state === "claimed" && !isTicketClaimLive(ticket, now) && preferred &&
-          !runtime.roster.some(d => d.deviceId === ticket.holderDeviceId && d.online)) {
+          !runtime.roster.some(d => d.deviceId === ticket.holderDeviceId && d.online && d.role === "primary")) {
         return ticket.attempt >= 3
           ? { write: terminal(ticket, "failed", { code: "abandoned", message: "执行多次中断，请手动重试", at: now }) }
           : { write: claim(ticket, self.deviceId, now), hold: true };
       }
       if (ticket.state !== "queued") return { result: false };
-      const target = runtime.roster.find(d => d.deviceId === ticket.targetDeviceId);
+      const target = ranked.find(d => d.deviceId === ticket.targetDeviceId);
       const targetOfflinePastGrace = !target?.online && now - ticket.requestedAt >= DISPATCH_GRACE_MS;
       if (ticket.targetDeviceId !== self.deviceId && !(preferred && (ticket.targetDeviceId === null || targetOfflinePastGrace))) return { result: false };
       return { write: claim(ticket, self.deviceId, now), hold: true };

@@ -52,7 +52,7 @@ export async function GET(request: NextRequest) {
   const subtitleCfg = await getAccountSubtitleConfig(getAccountScopedSettings(auth.accountId));
   if (!hasAnySubtitleSource(subtitleCfg)) {
     return NextResponse.json(
-      { error: "当前所有字幕来源均已关闭，请前往「设置 → 资源与服务」添加字幕连接器或配置其他字幕来源。" },
+      { error: "当前所有字幕来源均已关闭，请前往「设置 → 网盘与片源」添加字幕连接器或配置其他字幕来源。" },
       { status: 400, headers: SUBTITLE_NO_STORE },
     );
   }
@@ -165,7 +165,7 @@ export async function POST(request: NextRequest) {
   });
   if (!provider) {
     return NextResponse.json(
-      { error: "当前所有字幕来源均已关闭，请前往「设置 → 资源与服务」添加字幕连接器或配置其他字幕来源。" },
+      { error: "当前所有字幕来源均已关闭，请前往「设置 → 网盘与片源」添加字幕连接器或配置其他字幕来源。" },
       { status: 400, headers: SUBTITLE_NO_STORE },
     );
   }

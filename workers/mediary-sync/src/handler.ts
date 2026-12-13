@@ -143,17 +143,25 @@ export async function handleSync(
       features: ["devices-v1"], maxDevices: MAX_DEVICES,
     });
 
+    if (pathname === "/v1/links/collect" && method === "POST") {
+      const body = await readJson(request, 256);
+      if (!isObject(body) || typeof body.id !== "string" || !/^[a-f0-9]{64}$/.test(body.id)) throw badRequest();
+      // A single-use ciphertext. Only the requesting computer has the private key.
+      return json({ sealed: await store.collectLink(body.id, lockTime()) });
+    }
     const parts = pathname.split("/");
     if (parts[1] !== "v1" || parts[2] !== "vaults") throw notFound();
     const [, , , id, resource, identifier, ek] = parts;
     if (!id || !VAULT_ID.test(id)) throw badRequest();
+    const isOffer = resource === "links" && parts.length === 5 && method === "POST";
+    const isHandoff = resource === "handoff" && parts.length === 5 && method === "POST";
     const isVaultDelete = parts.length === 4 && method === "DELETE";
     const isRead = parts.length === 5 && method === "GET" && (resource === "status" || resource === "changes" || resource === "devices");
     const isDeviceWrite = resource === "devices" && parts.length === 6 && (method === "PUT" || method === "DELETE");
     const batch = resource === "records:batch" && parts.length === 5 && method === "POST";
     const isRecordWrite = resource === "records" && parts.length === 7 && (method === "PUT" || method === "DELETE");
     const isBlob = resource === "blobs" && parts.length === 6 && (method === "GET" || method === "HEAD" || method === "PUT" || method === "DELETE");
-    if (!(isVaultDelete || isRead || isDeviceWrite || batch || isRecordWrite || isBlob)) throw notFound();
+    if (!(isOffer || isHandoff || isVaultDelete || isRead || isDeviceWrite || batch || isRecordWrite || isBlob)) throw notFound();
     if (isRecordWrite && (!identifier || !COLLECTIONS.has(identifier) || !ek || !OPAQUE_ID.test(ek))) throw badRequest();
     if ((isBlob || isDeviceWrite) && (!identifier || !OPAQUE_ID.test(identifier))) throw badRequest();
     const key = { id, authHash: await requestHash(request) };
@@ -258,6 +266,38 @@ export async function handleSync(
       return json({ ok: true, device: devicePresence(claim.device), liveCount: claim.liveCount, maxDevices: MAX_DEVICES,
         incarnation: claim.incarnation, serverTime });
     }
+    if (isOffer) {
+      if (!initial || !callerSlot || callerSlot !== initial.owner_slot) throw notVaultOwner();
+      await requireDeviceAccess(true);
+      await charge();
+      const body = await readJson(request, 1024);
+      if (!isObject(body)) throw badRequest();
+      const { id: link, sealed, expiresAt, expectedIncarnation } = body;
+      const now = lockTime();
+      if (typeof link !== "string" || !/^[a-f0-9]{64}$/.test(link) || typeof sealed !== "string" ||
+          !CIPHERTEXT.test(sealed) || sealed.length > 384 || typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) ||
+          expiresAt <= now || expiresAt > now + 2 * MINUTE + 5000 || !isLabel(expectedIncarnation)) throw badRequest();
+      if (!await store.offerLink(key, callerSlot, expectedIncarnation, link, sealed, expiresAt)) throw notVaultOwner();
+      return json({ ok: true });
+    }
+    if (isHandoff) {
+      if (!initial || !callerSlot) throw unauthorized();
+      await requireDeviceAccess(true);
+      await charge();
+      const body = await readJson(request, MAX_RECORD_BYTES + 4096);
+      if (!isObject(body)) throw badRequest();
+      const { previousSlot, nextSlot, expectedIncarnation } = body;
+      const record = itemInput(body.record);
+      if (!isLabel(expectedIncarnation) || !isLabel(previousSlot) || !isLabel(nextSlot) ||
+          !OPAQUE_ID.test(previousSlot) || !OPAQUE_ID.test(nextSlot) || previousSlot === nextSlot ||
+          record.coll !== "lease" || record.deleted || record.expectedRev < 1) throw badRequest();
+      if (initial.incarnation !== expectedIncarnation) throw new HttpError(409, "vault_reset");
+      if (callerSlot !== previousSlot && callerSlot !== nextSlot) throw notVaultOwner();
+      const now = lockTime();
+      const result = await store.handoff(key, { record, previousSlot, nextSlot, caller: callerSlot, expectedIncarnation, now });
+      if (!result) throw new HttpError(409, "assignment_changed");
+      return json({ ok: true, ...result, incarnation: expectedIncarnation, serverTime: now });
+    }
     if (batch || isRecordWrite) {
       await requireDeviceAccess(true);
       // Throttle authenticated attempts before reading large bodies. A
@@ -281,7 +321,12 @@ export async function handleSync(
       if (expectedIncarnation !== undefined && initial?.incarnation !== expectedIncarnation) return staleIncarnation();
       const writeTime = lockTime();
       if (!initial) { await ensureVault(); await charge(); }
-      const write = await store.writeRecords(key, items, writeTime, expectedIncarnation);
+      const initialize = !batch && isObject(body) && body.initializeCinema === true;
+      if (initialize && (identifier !== "lease" || items[0]!.deleted || items[0]!.expectedRev !== 0 || !callerSlot)) throw badRequest();
+      const ownerOnly = initialize || (batch && isObject(body) && body.requireCinemaOwner === true);
+      if (ownerOnly && !callerSlot) throw badRequest();
+      const write = await store.writeRecords(key, items, writeTime, expectedIncarnation,
+        ownerOnly ? { slot: callerSlot!, initialize } : undefined);
       if (!write) {
         if (expectedIncarnation !== undefined) {
           const current = await store.getVault(id);
@@ -350,8 +395,19 @@ export async function handleSync(
         if (!vault || !sameHash(vault.auth_hash, key.authHash)) throw unauthorized();
         return vault;
       };
+      const checkOwner = (vault: Vault) => {
+        if (vault.incarnation !== initial.incarnation) throw conflict();
+        if (vault.owner_slot && (options?.requireDeviceHeader || callerSlot) && vault.owner_slot !== callerSlot) throw notVaultOwner();
+      };
+      checkOwner(initial);
+      if (initial.owner_slot && callerSlot) await requireDeviceAccess(true);
       const lock = await takeLock(store, key, "wipe", lockTime, checkWipeAccess);
-      try { await wipe(store, bucket, lock); } finally { await store.unlock(lock); }
+      try {
+        // The lock fences a concurrent handoff while this request checks the
+        // owner again. Maintenance can still finish a previously started wipe.
+        checkOwner(await checkWipeAccess());
+        await wipe(store, bucket, lock);
+      } finally { await store.unlock(lock); }
       return json({ ok: true, deleted: true, serverTime });
     }
     throw notFound();

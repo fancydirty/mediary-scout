@@ -266,7 +266,7 @@ function formatRecentImageBlock(filename: string, obs: CueImageObservation | und
     return `<image_observation file="${safeFile}" status="failed">这次识图没有成功（上游超时或出错），请让用户稍后重试，或用文字描述。</image_observation>`;
   }
   if (obs.status === "unsupported") {
-    return `<image_observation file="${safeFile}" status="unsupported">当前配置的 AI 模型不支持识别图片。请用中文如实告诉用户：当前模型不支持识图，可在「设置 → AI 模型」换用支持视觉的模型，或直接用文字描述海报 / 片名。</image_observation>`;
+    return `<image_observation file="${safeFile}" status="unsupported">当前配置的 AI 模型不支持识别图片。请用中文如实告诉用户：当前模型不支持识图，可在「设置 → 影伴与隐私 → 主模型」换用支持视觉的模型，或直接用文字描述海报 / 片名。</image_observation>`;
   }
   const safeKind = escapeXmlAttr(obs.kind ?? "other");
   const payload = {

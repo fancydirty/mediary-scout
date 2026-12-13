@@ -1,12 +1,12 @@
 "use client";
 
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { Bell, Cloud, MonitorPlay, RefreshCw, Settings2, ShieldCheck } from "lucide-react";
+import { Bell, Cloud, MonitorPlay, MonitorSmartphone, ShieldCheck } from "lucide-react";
 import { CueFace } from "./mediary-brand";
 import { usePathname, useSearchParams } from "next/navigation";
 import {
   OBSERVED_SETTINGS_TABS,
-  SETTINGS_TABS,
+  visibleSettingsTabs,
   resolveSettingsTab,
   settingsTabQuery,
   type ObservedSettingsTabId,
@@ -16,7 +16,7 @@ import {
 import { useIsDesktop } from "../lib/use-is-desktop";
 
 const tabIcons = {
-  drives: Cloud, playback: MonitorPlay, sync: RefreshCw, services: Settings2,
+  drives: Cloud, playback: MonitorPlay, sync: MonitorSmartphone,
   cue: CueFace, patrol: Bell, update: ShieldCheck,
 };
 
@@ -28,7 +28,7 @@ function isObserved(tab: SettingsTabId): tab is ObservedSettingsTabId {
 /**
  * 设置页 tab 壳：服务端区域保持流式挂载，私人偏好只在进入时读取。
  * - tab 状态 = ?tab=（原生 replaceState 软导航，保留 ?w）。
- * - 「多端同步」与「更新与安全」是否可见取决于服务端实际流出的内容，
+ * - 「设备与同步」与「更新与安全」是否可见取决于服务端实际流出的内容，
  *   不读取会被 cacheComponents 烤进静态壳的构建时 env 值。
  */
 export function SettingsTabs(props: {
@@ -36,7 +36,7 @@ export function SettingsTabs(props: {
   drives: ReactNode;
   playback: ReactNode;
   sync: ReactNode;
-  services: ReactNode;
+  viewer?: boolean;
   cue: ReactNode;
   patrol: ReactNode;
   update: ReactNode;
@@ -82,12 +82,31 @@ export function SettingsTabs(props: {
     };
   }, []);
 
-  const active = resolveSettingsTab(searchParams.get("tab"), observedVisible, hash);
+  const active = resolveSettingsTab(searchParams.get("tab"), observedVisible, hash, props.viewer);
   const isDesktopRail = useIsDesktop(1025);
 
-  const visibleTabs = SETTINGS_TABS.filter(
-    (tab) => !isObserved(tab.id) || observedVisible[tab.id] === true,
-  );
+  const visibleTabs = visibleSettingsTabs(observedVisible, props.viewer);
+
+  useEffect(() => {
+    if (!hash) return;
+    const panel = document.getElementById(`settings-panel-${active}`);
+    if (!panel) return;
+    const reveal = () => {
+      const target = document.getElementById(hash.slice(1));
+      if (!target || !panel.contains(target)) return false;
+      let current: HTMLElement | null = target;
+      while (current && current !== panel) {
+        if (current instanceof HTMLDetailsElement) current.open = true;
+        current = current.parentElement;
+      }
+      target.scrollIntoView({ block: "start" });
+      return true;
+    };
+    if (reveal()) return;
+    const observer = new MutationObserver(() => { if (reveal()) observer.disconnect(); });
+    observer.observe(panel, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [active, hash]);
 
   // Horizontally center the active tab in the mobile rail without hijacking vertical page scroll
   useEffect(() => {
@@ -126,12 +145,11 @@ export function SettingsTabs(props: {
   };
 
   const panels: Array<{ id: SettingsTabId; content: ReactNode }> = [
-    { id: "drives", content: props.drives },
+    ...(!props.viewer ? [{ id: "drives" as const, content: props.drives }] : []),
     { id: "playback", content: props.playback },
     { id: "sync", content: props.sync },
-    { id: "services", content: props.services },
     { id: "cue", content: active === "cue" ? props.cue : null },
-    { id: "patrol", content: props.patrol },
+    ...(!props.viewer ? [{ id: "patrol" as const, content: props.patrol }] : []),
     { id: "update", content: props.update },
   ];
 
@@ -182,7 +200,7 @@ export function SettingsTabs(props: {
               onClick={() => select(tab.id)}
             >
               <Icon size={tab.id === "cue" ? 22 : 18} aria-hidden />
-              <span>{props.desktop && tab.id === "playback" ? "播放" : props.desktop && tab.id === "update" ? "更新" : tab.label}</span>
+              <span>{props.desktop && tab.id === "update" ? "更新" : tab.label}</span>
             </button>
           );
         })}

@@ -241,7 +241,8 @@ export class Projection {
     return { v: 1, rev: Number(raw.rev ?? 0), items: array(raw.items).map(objectValue) };
   }
 
-  apply(coll: SyncCollection, envelope: SyncEnvelope, current: Projected | undefined, titleEnvelope?: SyncEnvelope): void {
+  apply(coll: SyncCollection, envelope: SyncEnvelope, current: Projected | undefined, titleEnvelope?: SyncEnvelope,
+    adoptGroupLogin = false): void {
     const key = envelope.logicalKey;
     const raw = envelope.deleted ? null : envelope.payload;
     const payload = objectValue(raw);
@@ -290,14 +291,17 @@ export class Projection {
         const p = raw as DrivePayload;
         const provider = toDbProvider(p.provider);
         if (!provider || driveLogicalKey(p.provider, p.providerUid) !== key) throw new Error("Invalid synced drive identity");
-        const update = override ? null : receiveDriveCredential(provider, p, prior);
+        // An old standalone login has its own epoch, unrelated to the
+        // cinema's. Respect the join choice once, then compare group epochs.
+        const update = override ? null : receiveDriveCredential(provider, p, adoptGroupLogin ? undefined : prior);
+        const unfreeze = update && (update.unfreeze || adoptGroupLogin);
         const row = {
           ...prior, id: this.driveAliases.get(key) ?? newStorageId(), account_id: this.accountId,
           provider, provider_uid: p.providerUid, label: p.label, created_at: prior?.created_at ?? p.createdAt,
           root_cid: p.rootCid, movies_cid: p.moviesCid, tv_cid: p.tvCid, anime_cid: p.animeCid,
           payload: update ? JSON.stringify(update.payload) : prior?.payload ?? "{}",
-          status: update?.unfreeze ? "active" : prior?.status ?? "active",
-          frozen_reason: update?.unfreeze ? null : prior?.frozen_reason ?? null, frozen_at: update?.unfreeze ? null : prior?.frozen_at ?? null,
+          status: unfreeze ? "active" : prior?.status ?? "active",
+          frozen_reason: unfreeze ? null : prior?.frozen_reason ?? null, frozen_at: unfreeze ? null : prior?.frozen_at ?? null,
         };
         // pg needs JSON text for new rows; a pre-existing override payload is never updated.
         this.put("connected_storages", row);

@@ -3,10 +3,100 @@ import { createAgentModel, type ResourceProvider, type WorkflowRepository } from
 import { cueEpisodeCode, isCueEpisode, type CueLookupResult, type CueLookup } from "@media-track/workflow/sync";
 import { playbackMode } from "../playback-mode";
 import { createDetailSourceInventory, loadDetailEpisodeCopies } from "../library-catalog";
+import { getCinemaRole } from "../sync/access";
+import { hasUsableCredential } from "../sync/drive-policy";
+import { lookupCueResourcesViaHost } from "../sync/viewer-lookup";
 import { getAccountScopedSettings, getWorkerResourceProvider, resolveAgentModelConfig, tmdbSeasonMetadataSync } from "../workflow-runtime";
 
 export type CueResourceTarget = Omit<CueLookup, "episodeNumber"> & { episodeNumber?: number | undefined };
-export type CueResourceAnswer = CueLookupResult | { status: "unknown_episode" | "unavailable"; message: string };
+export type CueResourceAnswer =
+  | CueLookupResult
+  | { status: "unknown_episode" | "unavailable" | "offline" | "unconfigured"; message: string };
+
+async function readViewerLocalSnapshot(
+  repo: WorkflowRepository,
+  accountId: string,
+  target: CueLookup,
+  allowProxyStreams: boolean,
+) {
+  const scope = { accountId, connectedStorageId: null };
+  const [states, drives, active, mode] = await Promise.all([
+    repo.listTrackedSeasonStates(scope),
+    repo.listConnectedStorages(accountId),
+    repo.listActiveWorkflowRuns(scope),
+    playbackMode(repo, allowProxyStreams),
+  ]);
+  const rows = states.filter(
+    (s) => s.title.type !== "movie" && s.title.tmdbId === target.tmdbId && s.season.seasonNumber === target.seasonNumber,
+  );
+  const code = cueEpisodeCode(target);
+  const fakeStorage = process.env.MEDIA_TRACK_STORAGE_ADAPTER === "fake";
+  const accessibleDrives = fakeStorage ? drives : drives.filter((d) => hasUsableCredential(d.provider, d.payload));
+  const copies = rows.length ? await loadDetailEpisodeCopies(repo, [...new Set(rows.map((s) => s.season.id))]) : [];
+  const allBadges = createDetailSourceInventory({
+    copies,
+    storages: drives,
+    trackedStates: rows,
+    driveOrderRaw: null,
+    allowProxyStreams,
+    isMovie: false,
+  }).badgesFor(code);
+  const playableBadges = createDetailSourceInventory({
+    copies,
+    storages: accessibleDrives,
+    trackedStates: rows,
+    driveOrderRaw: null,
+    allowProxyStreams,
+    isMovie: false,
+  }).badgesFor(code);
+  const liveAll = allBadges.filter((b) => b.fileId && b.fileStatus !== "missing_on_drive");
+  const livePlayable = playableBadges.filter((b) => b.fileId && b.fileStatus !== "missing_on_drive");
+  const localObtained =
+    liveAll.length > 0 || (!allBadges.length && rows.some((s) => s.episodes.some((e) => e.episodeCode === code && e.obtained)));
+  const localPlayable = mode !== "off" && livePlayable.some((b) => b.playable);
+  const localBusy = active.some((r) => r.title.tmdbId === target.tmdbId && r.title.type !== "movie");
+  const aired = rows.length ? Math.max(...rows.map((s) => s.season.latestAiredEpisode)) : 0;
+  const total = rows.length ? Math.max(...rows.map((s) => s.season.totalEpisodes)) : 0;
+  return {
+    hasTrackedSeason: rows.length > 0,
+    aired,
+    total,
+    liveCopyCount: liveAll.length,
+    localObtained,
+    localPlayable,
+    localBusy,
+  };
+}
+
+async function resolveViewerFallbackFacts(
+  repo: WorkflowRepository,
+  accountId: string,
+  target: CueResourceTarget,
+  allowProxyStreams: boolean,
+  status: "offline" | "unconfigured" | "unavailable",
+  message: string,
+): Promise<CueResourceAnswer> {
+  if (target.episodeNumber === undefined) return { status, message };
+  const episode: CueLookup = {
+    tmdbId: target.tmdbId,
+    mediaType: target.mediaType,
+    seasonNumber: target.seasonNumber,
+    episodeNumber: target.episodeNumber,
+  };
+  if (!isCueEpisode(episode)) return { status: "unknown_episode", message: "没有核实到对应的已播集数。" };
+  const local = await readViewerLocalSnapshot(repo, accountId, episode, allowProxyStreams);
+  if (!local.hasTrackedSeason || episode.episodeNumber > local.total) return { status, message };
+  return {
+    ...episode,
+    obtained: local.localObtained,
+    playable: local.localObtained && local.localPlayable,
+    aired: episode.episodeNumber <= local.aired,
+    busy: local.localBusy,
+    status,
+    count: 0,
+    checkedAt: Date.now(),
+  };
+}
 
 async function matchCandidates(model: LanguageModel, target: object, titles: string[], signal?: AbortSignal) {
   const result = await generateText({
@@ -24,10 +114,53 @@ async function matchCandidates(model: LanguageModel, target: object, titles: str
 export async function checkCueResources(input: {
   repo: WorkflowRepository; accountId: string; target: CueResourceTarget; signal?: AbortSignal | undefined;
   provider?: ResourceProvider; model?: LanguageModel; allowProxyStreams?: boolean; nativePlayback?: boolean;
+  localOnly?: boolean;
 }): Promise<CueResourceAnswer> {
   const { accountId, repo, target, signal } = input;
+  const allowProxyStreams = input.allowProxyStreams ?? true;
   const scope = { accountId, connectedStorageId: null };
   try {
+    if (!input.localOnly && !input.nativePlayback) {
+      const role = await getCinemaRole(accountId, repo);
+      if (role === "quarantined") {
+        return await resolveViewerFallbackFacts(
+          repo,
+          accountId,
+          target,
+          allowProxyStreams,
+          "unavailable",
+          "这台设备已被移出同步组，暂时无法查源。",
+        );
+      }
+      if (role === "viewer" || role === "standby") {
+        const remote = await lookupCueResourcesViaHost({ accountId, repo, target, signal });
+        if (remote.kind === "result") {
+          const local = await readViewerLocalSnapshot(repo, accountId, remote.result, allowProxyStreams);
+          const obtained = remote.result.obtained || local.liveCopyCount > 0;
+          return {
+            ...remote.result,
+            obtained,
+            playable: obtained && local.localPlayable,
+            busy: remote.result.busy || local.localBusy,
+          };
+        }
+        if (remote.kind === "failure") {
+          if (remote.status === "unknown_episode") {
+            return { status: "unknown_episode", message: remote.message };
+          }
+          return await resolveViewerFallbackFacts(
+            repo,
+            accountId,
+            target,
+            allowProxyStreams,
+            remote.status,
+            remote.message,
+          );
+        }
+        // remote.kind === "local_host": device was promoted to host or unlinked to standalone during sync;
+        // fall through once to the local host/standalone path below without re-entering viewer lookup.
+      }
+    }
     const [states, drives, active] = await Promise.all([
       repo.listTrackedSeasonStates(scope), repo.listConnectedStorages(accountId), repo.listActiveWorkflowRuns(scope),
     ]);

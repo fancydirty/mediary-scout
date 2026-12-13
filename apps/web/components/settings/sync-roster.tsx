@@ -1,94 +1,108 @@
-import { Laptop, Server, Smartphone } from "lucide-react";
+import { ChevronRight, Laptop, Server, Smartphone } from "lucide-react";
 import { useId, useRef, useState } from "react";
-import type { SyncDeviceRole, SyncDeviceView, SyncStatusSnapshot } from "../../lib/sync-types";
+import type { SyncDeviceView, SyncStatusSnapshot } from "../../lib/sync-types";
 import { Button } from "../ui/button";
+import { Switch } from "../ui/switch";
 
-export const ROLE_LABEL = { primary: "主处理设备", follower: "观影设备" } satisfies Record<SyncDeviceRole, string>;
+const PLATFORM_ICON = { server: Server, desktop: Laptop, mobile: Smartphone };
+const PRESENCE_LABEL = { online: "在线", recent: "近期活跃", offline: "离线", unknown: "状态未知" };
+type Device = Pick<SyncDeviceView, "deviceId" | "label" | "role" | "platformKind" | "isSelf" | "holdsPatrol" | "presence" | "evicted">
+  & Partial<Pick<SyncDeviceView, "supportsHandoff" | "registered" | "canAcquire">>;
 
-const PLATFORM_ICON = { server: Server, desktop: Laptop, mobile: Smartphone } satisfies Record<SyncDeviceView["platformKind"], typeof Server>;
-const PRESENCE_LABEL = { online: "在线", recent: "近期活跃", offline: "离线", unknown: "状态未知" } satisfies Record<SyncDeviceView["presence"], string>;
-
-type RosterDevice = Pick<SyncDeviceView, "deviceId" | "label" | "role" | "platformKind" | "isSelf" | "holdsPatrol" | "presence" | "evicted">;
-
-export function SyncRoster({ status, holdsPatrol, pending, onRemove }: {
+interface RosterProps {
   status: SyncStatusSnapshot;
-  holdsPatrol: boolean;
   pending: boolean;
   onRemove: (deviceId: string) => void;
-}) {
-  const [confirmingId, setConfirmingId] = useState<string | null>(null);
-  const devices: RosterDevice[] = status.group?.devices.length ? status.group.devices : [{
-    deviceId: status.deviceId,
-    label: status.deviceLabel,
-    role: status.role,
-    platformKind: status.role === "primary" ? "server" : "desktop",
-    isSelf: true,
-    holdsPatrol,
-    presence: "unknown",
-    evicted: false,
-  }];
+  onStandby: (deviceId: string, enabled: boolean) => void;
+  onTransfer: (deviceId: string) => void;
+}
 
+export function SyncRoster(props: RosterProps) {
+  const { status } = props;
+  const devices: Device[] = status.group?.devices.length ? status.group.devices : [{
+    deviceId: status.deviceId, label: status.deviceLabel, role: status.role, platformKind: "desktop",
+    isSelf: true, holdsPatrol: status.patrolLease.holderIsSelf && status.patrolLease.active, presence: "unknown", evicted: false,
+  }];
+  const current = devices.filter(d => !d.evicted);
+  const order = (d: Device) => d.role === "primary" ? 0 : d.isSelf ? 1 : 2;
   return (
-    <ul className="divide-y divide-[var(--m2-rule-subtle)]">
-      {devices.map((device) => (
-        <DeviceRow
-          key={device.deviceId}
-          device={device}
-          confirming={confirmingId === device.deviceId}
-          pending={pending}
-          onConfirmingChange={(open) => setConfirmingId(open ? device.deviceId : null)}
-          onRemove={() => onRemove(device.deviceId)}
-        />
-      ))}
+    <ul className="divide-y divide-rule-subtle" aria-label="影院设备">
+      {current.sort((a,b) => order(a) - order(b)).map(d => <DeviceRow key={d.deviceId} {...props} device={d} />)}
     </ul>
   );
 }
 
-function DeviceRow({ device, confirming, pending, onConfirmingChange, onRemove }: {
-  device: RosterDevice;
-  confirming: boolean;
-  pending: boolean;
-  onConfirmingChange: (open: boolean) => void;
-  onRemove: () => void;
-}) {
-  const confirmId = useId();
-  const removeButton = useRef<HTMLButtonElement>(null);
+function DeviceRow({ status, device, pending, onRemove, onStandby, onTransfer }: RosterProps & { device: Device }) {
+  const [open, setOpen] = useState(false);
+  const [confirm, setConfirm] = useState<"remove" | "move">();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const id = useId();
   const Icon = PLATFORM_ICON[device.platformKind];
   const label = device.label.trim() || "未命名设备";
-  const canRemove = !device.isSelf && !device.evicted;
+  const host = device.role === "primary" && device.platformKind !== "mobile";
+  const standby = status.cinema?.standbyIds.includes(device.deviceId);
+  const canEdit = status.role === "primary" && !device.isSelf && !device.evicted;
+  const assignable = !!status.cinema && !!device.supportsHandoff && device.registered && device.platformKind !== "mobile";
+  const statusText = device.holdsPatrol && (host || standby) ? "正在负责追更" :
+    standby && device.presence === "online" && !device.canAcquire ? "缺少可用片源或网盘" : null;
 
-  function closeConfirmation() {
-    onConfirmingChange(false);
-    removeButton.current?.focus();
+  function close() {
+    setOpen(false);
+    setConfirm(undefined);
+    trigger.current?.focus();
   }
 
   return (
-    <li className="py-2.5 first:pt-0 last:pb-0">
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <div className="flex min-w-0 items-start gap-2.5">
-          <Icon size={17} aria-hidden className="mt-0.5 shrink-0 text-[var(--m2-ink-2)]" />
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="text-sm font-medium [overflow-wrap:anywhere]">{label}</span>
-            {device.isSelf ? <span className="m2-badge">本机</span> : null}
-            <span className="m2-badge">{ROLE_LABEL[device.role]}</span>
-            {device.holdsPatrol ? <span className="m2-badge m2-badge-ok">负责自动追更</span> : null}
-            {device.evicted ? <span className="m2-badge m2-badge-warn">已移出</span> : null}
-            <span className="text-xs text-[var(--m2-ink-2)]">{PRESENCE_LABEL[device.presence]}</span>
+    <li>
+      <div className="m2-pref-row">
+        <Icon size={23} strokeWidth={1.65} aria-hidden className="shrink-0 text-ink-2" />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 font-medium">
+            {label}{device.isSelf && <span className="text-xs font-normal text-ink-2">本机</span>}
           </div>
+          <p className="m2-pref-note">
+            <span>{host ? "影院主机" : standby ? "备用设备" : "观影设备"}</span>
+            {" · "}<span>{PRESENCE_LABEL[device.presence]}</span>
+            {statusText && <span className={device.holdsPatrol ? "text-accent-text" : "text-warn"}> · {statusText}</span>}
+          </p>
         </div>
-        {canRemove ? (
-          <Button ref={removeButton} size="sm" variant="ghost" aria-label={`移除「${label}」`} aria-expanded={confirming} aria-controls={confirming ? confirmId : undefined} disabled={pending} onClick={() => onConfirmingChange(!confirming)}>移除</Button>
-        ) : null}
+        {canEdit && <Button ref={trigger} size="sm" variant="ghost" aria-label={`管理「${label}」`}
+          aria-expanded={open} aria-controls={open ? id : undefined} disabled={pending}
+          onClick={() => open ? close() : setOpen(true)}>管理<ChevronRight size={15} aria-hidden className={open ? "rotate-90" : ""} /></Button>}
       </div>
-      {canRemove && confirming ? (
-        <div id={confirmId} className="mt-2 space-y-2 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] p-3">
-          <p id={`${confirmId}-description`} className="text-xs leading-relaxed text-[var(--m2-ink-2)] [overflow-wrap:anywhere]">{`移除「${label}」？它下次联网时会自动退出同步组，那台设备上的片库不会被删除。若设备遗失，请同时更换同步组密钥。`}</p>
-          <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="danger" aria-describedby={`${confirmId}-description`} disabled={pending} onClick={() => { closeConfirmation(); onRemove(); }}>确认移除</Button>
-            <Button size="sm" variant="ghost" onClick={closeConfirmation}>取消</Button>
-          </div>
+      {canEdit && open && (
+        <div id={id} className="pb-5 sm:pl-9">
+          {!confirm && assignable && (
+            <div className="m2-pref-row">
+              <label htmlFor={id + "-standby"} className="min-w-0">
+                允许在主机离线时接手
+                <span className="m2-pref-note">仅在有可用网盘和片源时处理任务。影院设置仍由主机管理。</span>
+              </label>
+              <Switch id={id + "-standby"} checked={!!standby} disabled={pending} onCheckedChange={value => onStandby(device.deviceId, value)} />
+            </div>
+          )}
+          {confirm ? <>
+            <p id={id + "-confirm"} className="mb-3 text-sm leading-6 text-ink-2 [overflow-wrap:anywhere]">
+              {confirm === "move"
+                ? `将影院交给「${label}」？这台设备会变为观影设备。新主机沿用追更时间，内网片源和消息通道需要在新主机连接。`
+                : `移除「${label}」？它下次联网时会退出影院，原有片库保留。设备遗失时，请同时更换恢复密钥。`}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant={confirm === "move" ? "primary" : "danger"} disabled={pending} aria-describedby={id + "-confirm"}
+                onClick={() => { if (confirm === "move") onTransfer(device.deviceId); else onRemove(device.deviceId); close(); }}>
+                {confirm === "move" ? "确认移交" : "确认移除"}
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setConfirm(undefined)}>取消</Button>
+            </div>
+          </> : (
+            <div className="flex flex-wrap items-center gap-2">
+              {assignable && device.presence === "online" && <Button size="sm" variant="secondary"
+                disabled={pending} onClick={() => setConfirm("move")}>移交主机</Button>}
+              <Button size="sm" variant="ghost" className="text-danger" disabled={pending} onClick={() => setConfirm("remove")}>移除设备</Button>
+            </div>
+          )}
         </div>
-      ) : null}
+      )}
     </li>
   );
 }

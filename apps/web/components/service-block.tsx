@@ -10,14 +10,8 @@ const PILL_TONE_CLASS: Record<ServicePillTone, string> = {
   off: "m2-badge bg-transparent text-[var(--m2-ink-3)]",
 };
 
-/**
- * 设置 → AI 与服务 的服务块：面板内每个服务一段固定节奏 ——
- *   名称 + 状态胶囊 →（头部行尾操作位）→ 一句话用途 → （可折叠的长说明）→ 字段 + 动作行（children）。
- * 服务端组件、无 hooks：胶囊由 Section 用 lib/service-status 的纯函数算好传入；
- * 表单（client）保存成功后 router.refresh()，胶囊随之更新。
- * 传 `collapsible={true}` 时，将表单主体收入可展开的 `<details open={defaultOpen}>` 中实现渐进披露。
- */
 export function ServiceBlock({
+  id,
   name,
   pills = [],
   headerAction,
@@ -27,6 +21,7 @@ export function ServiceBlock({
   defaultOpen = false,
   children,
 }: {
+  id?: string;
   name: string;
   pills?: ServicePill[];
   /** 头部行尾的操作位（如「换回免费模型」按钮），不传则不占位。client 组件可放心传入。 */
@@ -43,83 +38,49 @@ export function ServiceBlock({
   const detailsBoxClass =
     "space-y-2 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3.5 py-3 text-xs leading-relaxed text-[var(--m2-ink-2)] [&_a]:inline-flex [&_a]:items-center [&_a]:gap-1 [&_a]:text-[var(--m2-accent-text)] [&_a]:underline [&_a]:underline-offset-4 [&_a:hover]:opacity-90 [&_b]:font-medium [&_b]:text-[var(--m2-ink)]";
 
-  return (
-    <section className="[&:not(:first-of-type)]:mt-6 [&:not(:first-of-type)]:border-t [&:not(:first-of-type)]:border-[var(--m2-rule-subtle)] [&:not(:first-of-type)]:pt-6">
-      <div className="flex flex-wrap items-center gap-2" data-slot="service-head">
-        <h3 className="m-0 text-[15px] font-semibold tracking-[-0.01em] text-[var(--m2-ink)]">
-          {name}
-        </h3>
-        {pills.map((pill) => (
-          // title：胶囊超宽时截断（用户填的模型名可以很长），全文靠悬停看。
-          <span
-            key={`${pill.tone}:${pill.label}`}
-            data-service-pill={pill.tone}
-            className={`${PILL_TONE_CLASS[pill.tone]} max-w-[240px] truncate`}
-            title={pill.label}
-          >
-            {pill.label}
+  const badges = pills.map(pill => (
+    <span key={`${pill.tone}:${pill.label}`} data-service-pill={pill.tone}
+      className={`${PILL_TONE_CLASS[pill.tone]} max-w-[min(55vw,240px)] truncate`} title={pill.label}>
+      {pill.label}
+    </span>
+  ));
+  const help = details && (
+    <details className="group/help mt-3">
+      <summary aria-label={`${name} 说明`} className="m2-quiet-disclosure">
+        <ChevronRight size={14} aria-hidden />说明
+      </summary>
+      <div data-slot="service-details" className={`mt-2 ${detailsBoxClass}`}>{details}</div>
+    </details>
+  );
+  if (collapsible && !headerAction && (children || details)) {
+    return (
+      <details className="m2-setting-fold" id={id} open={defaultOpen} data-slot="service-collapsible">
+        <summary>
+          <span className="min-w-0 flex-1">
+            <span className="font-medium">{name}</span>
+            {summary && <span className="m2-pref-note">{summary}</span>}
           </span>
-        ))}
-        {headerAction ? (
-          <div className="ml-auto flex shrink-0 items-center" data-slot="service-header-action">
-            {headerAction}
-          </div>
-        ) : null}
+          <span className="flex min-w-0 flex-wrap justify-end gap-1.5">{badges}</span>
+          <ChevronRight size={17} aria-hidden />
+        </summary>
+        <div className="pb-5">
+          {children}
+          {details && <div data-slot="service-details" className="m2-pref-note mt-4 space-y-2 [&_a]:text-accent-text [&_a]:underline">{details}</div>}
+        </div>
+      </details>
+    );
+  }
+
+  return (
+    <section id={id} className="m2-setting-block">
+      <div className="flex flex-wrap items-center gap-2" data-slot="service-head">
+        <h3 className="m-0 text-[15px] font-semibold">{name}</h3>
+        {badges}
+        {headerAction && <div className="ml-auto shrink-0" data-slot="service-header-action">{headerAction}</div>}
       </div>
-      <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">{summary}</p>
-      {collapsible ? (
-        children || details ? (
-          <details
-            open={defaultOpen}
-            className="group/cfg mt-3"
-            data-slot="service-collapsible"
-          >
-            <summary
-              aria-label={`展开 ${name} 配置`}
-              className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3 py-1.5 text-xs font-medium text-[var(--m2-ink-2)] transition-colors hover:border-[var(--m2-rule-strong)] hover:text-[var(--m2-ink)] [&::-webkit-details-marker]:hidden"
-            >
-              <ChevronRight
-                size={13}
-                aria-hidden
-                className="shrink-0 transition-transform duration-150 group-open/cfg:rotate-90"
-              />
-              <span className="group-open/cfg:hidden">展开配置</span>
-              <span className="hidden group-open/cfg:inline">收起配置</span>
-            </summary>
-            <div className="mt-3.5 space-y-3.5">
-              {details ? (
-                <div data-slot="service-details" className={detailsBoxClass}>
-                  {details}
-                </div>
-              ) : null}
-              {children ? <div>{children}</div> : null}
-            </div>
-          </details>
-        ) : null
-      ) : (
-        <>
-          {details ? (
-            <details className="group mt-2.5">
-              {/* 每个块都有一个「说明」：可访问名带上服务名，读屏时才分得清是谁的说明。 */}
-              <summary
-                aria-label={`${name} 说明`}
-                className="inline-flex cursor-pointer list-none items-center gap-1.5 text-xs font-medium text-[var(--m2-ink-3)] transition-colors hover:text-[var(--m2-ink-2)] [&::-webkit-details-marker]:hidden"
-              >
-                <ChevronRight
-                  size={13}
-                  aria-hidden
-                  className="shrink-0 transition-transform duration-150 group-open:rotate-90"
-                />
-                说明
-              </summary>
-              <div className={`mt-2.5 ${detailsBoxClass}`}>
-                {details}
-              </div>
-            </details>
-          ) : null}
-          {children ? <div className="mt-4">{children}</div> : null}
-        </>
-      )}
+      {summary && <p className="m2-pref-note">{summary}</p>}
+      {children && <div className="mt-4">{children}</div>}
+      {help}
     </section>
   );
 }

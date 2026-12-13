@@ -10,7 +10,17 @@ interface DesktopMpvEvent {
   message?: string;
 }
 
+export interface DevicePreferences {
+  openAtLogin: boolean;
+  keepRunning: boolean;
+  speed: 1 | 1.25 | 1.5 | 2;
+  subtitles: "preferred" | "zh" | "off";
+  subtitleSize: "sm" | "md" | "lg";
+}
+
 interface DesktopMpvBridge {
+  getDevicePreferences?: () => Promise<DevicePreferences>;
+  setDevicePreference?: (key: keyof DevicePreferences, value: boolean | number | string) => Promise<DevicePreferences>;
   isDesktop?: boolean;
   isMpvAvailable?: () => Promise<{ available: boolean; binary: string | null; installHint?: string }>;
   playWithMpv?: (input: {

@@ -3,23 +3,16 @@ import { getHasSpaceAttention } from "../../lib/cinema-library";
 import { maskLlmApiKey } from "../../lib/llm-endpoint-guard";
 import { maskProviderUid } from "../../lib/mask-provider-uid";
 import { resolveRequestOrigin } from "../../lib/request-origin";
-import Link from "next/link";
+import { canManageCinema, getCinemaRole } from "../../lib/sync/access";
 import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { headers } from "next/headers";
 import { Suspense } from "react";
 import {
   Bell,
-  Bot,
-  Cable,
-  CalendarClock,
   ChevronRight,
-  Clapperboard,
   ExternalLink,
-  Radio,
   ShieldCheck,
-  Sparkles,
-  Subtitles,
   TriangleAlert,
   Tv,
 } from "lucide-react";
@@ -64,7 +57,7 @@ import { DailySweepForm } from "../../components/daily-sweep-form";
 import { PatrolConcurrencyForm } from "../../components/patrol-concurrency-form";
 import { PatrolNowButton } from "../../components/patrol-now-button";
 import { CuePrivacySettings } from "../../components/settings/cue-privacy";
-import { DesktopPlayback } from "../../components/settings/desktop-playback";
+import { PlaybackPreferences } from "../../components/settings/playback-preferences";
 import { DESKTOP_AUTOPLAY_KEY, resolveIsDesktop } from "../../lib/playback-mode";
 import { ThemeSwitcher } from "../../components/theme-switcher";
 import { SettingsTabs } from "../../components/settings-tabs";
@@ -153,58 +146,33 @@ export default function SettingsPage({
             </Suspense>
             <Suspense fallback={<SectionSkeleton fullWidth />}>
               <DeviceSettingsTabs
-                drives={
-                  <Suspense fallback={<SectionSkeleton fullWidth />}>
-                    <Pan115Section />
-                  </Suspense>
-                }
-                playback={
-                  <Suspense fallback={<SectionSkeleton />}>
-                    <PlaybackSection />
-                  </Suspense>
-                }
-                sync={
-                  <Suspense fallback={<SectionSkeleton />}>
-                    <SyncSection />
-                  </Suspense>
-                }
-                services={
-                  <>
-                    <Suspense fallback={<SectionSkeleton />}>
-                      <LlmConfigSection />
-                    </Suspense>
+                drives={<>
+                  <Suspense fallback={<SectionSkeleton fullWidth />}><DriveSection /></Suspense>
+                  <Suspense fallback={<SectionSkeleton />}><ResourceProviderSection /></Suspense>
+                  <Suspense fallback={<SectionSkeleton />}><SubtitleSourceSection /></Suspense>
+                  <details className="m2-setting-fold">
+                    <summary>高级设置<ChevronRight size={17} aria-hidden /></summary>
+                    <Suspense fallback={<SectionSkeleton />}><TmdbApiKeySection /></Suspense>
+                  </details>
+                </>}
+                playback={<Suspense fallback={<SectionSkeleton />}><PlaybackSection /></Suspense>}
+                sync={<Suspense fallback={<SectionSkeleton />}><SyncSection /></Suspense>}
+                services={<>
+                  <Suspense fallback={<SectionSkeleton />}><LlmConfigSection /></Suspense>
+                  <details id="companion-channels" className="m2-setting-fold">
+                    <summary>微信与 Telegram<ChevronRight size={17} aria-hidden /></summary>
                     <CompanionChannelsSection />
-                    <Suspense fallback={<SectionSkeleton />}>
-                      <TmdbApiKeySection />
-                    </Suspense>
-                    <Suspense fallback={<SectionSkeleton />}>
-                      <ResourceProviderSection />
-                    </Suspense>
-                    <Suspense fallback={<SectionSkeleton />}>
-                      <SubtitleSourceSection />
-                    </Suspense>
-                  </>
-                }
+                  </details>
+                </>}
                 cue={<CuePrivacySettings />}
-                patrol={
-                  <>
-                    <Suspense fallback={<SectionSkeleton />}>
-                      <DailySweepSection />
-                    </Suspense>
-                    <Suspense fallback={null}>
-                      <CuePreferenceBridgeSection searchParams={searchParams} />
-                    </Suspense>
-                    <Suspense fallback={<SectionSkeleton />}>
-                      <PushNotificationSection />
-                    </Suspense>
-                  </>
-                }
-                update={
-                  <>
-                    <Suspense fallback={null}><AccessPasswordSection /></Suspense>
-                    <Suspense fallback={null}><UpdateSection /></Suspense>
-                  </>
-                }
+                patrol={<>
+                  <Suspense fallback={<SectionSkeleton />}><DailySweepSection /></Suspense>
+                  <Suspense fallback={<SectionSkeleton />}><PushNotificationSection /></Suspense>
+                </>}
+                update={<>
+                  <Suspense fallback={null}><AccessPasswordSection /></Suspense>
+                  <Suspense fallback={null}><UpdateSection /></Suspense>
+                </>}
               />
             </Suspense>
           </>
@@ -230,9 +198,15 @@ export default function SettingsPage({
   );
 }
 
-async function DeviceSettingsTabs(props: React.ComponentProps<typeof SettingsTabs>) {
+async function DeviceSettingsTabs({ services, ...props }: React.ComponentProps<typeof SettingsTabs> & { services: React.ReactNode }) {
   await connection();
-  return <SettingsTabs {...props} desktop={resolveIsDesktop()} />;
+  const role = await getCinemaRole(await getCurrentAccountId(), getWorkflowRepository());
+  const viewer = role !== "host" && role !== "standalone";
+  // Omit the server sections entirely so hidden forms do not fetch credentials
+  // or start their own channel polling on a viewing device.
+  return <SettingsTabs {...props} viewer={viewer} desktop={resolveIsDesktop()}
+    drives={viewer ? null : props.drives} patrol={viewer ? null : props.patrol}
+    cue={<>{props.cue}{viewer ? null : services}</>} />;
 }
 
 async function SettingsModeContent({ children }: { children: React.ReactNode }) {
@@ -323,7 +297,7 @@ async function LlmConfigSection() {
   const fromFreePreset = isFreeLlmPreset(effectiveLlm);
   // The Kilo pill has its own label; only report env backing for the other providers.
   const llmFromEnv =
-    !fromFreePreset &&
+    !fromFreePreset && effectiveLlm.source !== "synced" &&
     (isEnvBackedValue(baseURL, effectiveLlm.baseURL) ||
       isEnvBackedValue(modelId, effectiveLlm.modelId) ||
       (!apiKeySet && Boolean(effectiveLlm.apiKey?.trim())));
@@ -357,43 +331,17 @@ async function LlmConfigSection() {
   const memoryStats = await memoryStatsForUi(getWorkflowRepository(), accountId, memoryNow);
 
   return (
-    <section className="m2-card m2-form-col">
-      <div id="llm" className="mb-5 scroll-mt-20">
-        <h2 className="m2-card-title">
-          <Bot size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
-          <span>AI 模型配置</span>
-        </h2>
-        <p className="m2-card-note">用于影伴对话、智能识片与自动追更，以及协助快速筛选候选的预筛模型</p>
-      </div>
-      <div>
-        <ServiceBlock
-          name="主模型"
-          collapsible={false}
+    <section className="m2-form-col">
+        <ServiceBlock id="llm" name="主模型" collapsible
           pills={llmPills({
             baseURL: effectiveLlm.baseURL ?? "",
             modelId: effectiveLlm.modelId ?? "",
             fromEnv: llmFromEnv,
             fromFreePreset,
           })}
-          summary={
-            fromFreePreset
-              ? "当前使用 Kilo 免费池，可直接切换为自己的 OpenAI 兼容服务。"
-              : "任意 OpenAI 兼容服务；Key 只存你本机。"
-          }
-          details={
-            fromFreePreset ? (
-              <p className="m-0">
-                Kilo 公共免费模型池无需注册或填写 Key，约每小时 200 次共享请求，默认使用 {FREE_LLM_PRESET.modelId} 自动调度。第三方免费服务可能限速或变动。
-              </p>
-            ) : (
-              <p className="m-0">
-                自带 API Key 仅存于本机。若不想使用自己的 Key，请选「Kilo 免费池」并保存；本地模型的 Key 也可留空。
-              </p>
-            )
-          }
+          summary={effectiveLlm.source === "synced" ? "沿用原主机的模型。保存后将改用本机设置。" : "用于影伴对话、找片和追更。"}
+          details={<p>使用公网模型时，模型配置和密钥会加密同步给影院内的设备。内网模型只在主机使用。</p>}
         >
-          {/* Show the effective keyless selection, including inherited and migrated IDs.
-              The form only writes changes; refreshing resets it to the saved selection. */}
           <LlmConfigForm
             key={`${formBaseURL}|${formModelId}|${formApiKeyMask}`}
             baseURL={formBaseURL}
@@ -403,10 +351,11 @@ async function LlmConfigSection() {
             hasEffectiveConfig={Boolean(effectiveLlm.baseURL && effectiveLlm.modelId)}
           />
         </ServiceBlock>
-        <ServiceBlock
+        <details className="m2-setting-fold">
+          <summary>找片高级设置<ChevronRight size={17} aria-hidden /></summary>
+          <ServiceBlock
           name="Jev 候选预筛"
           collapsible
-          defaultOpen={Boolean(jev.apiKey || jevBaseUrlOverride)}
           pills={jevPills({
             apiKeySet: Boolean(jev.apiKey),
             healthy: jev.health === "ok",
@@ -414,7 +363,7 @@ async function LlmConfigSection() {
             model: jevModel,
             fromEnv: jevFromEnv,
           })}
-          summary="搜索结果进入智能选源前先剔除无关候选、标记存疑；每次搜索约 1–3 秒，成本可忽略。未配置时不产生任何调用。"
+          summary="找片时先过滤无关结果。使用你配置的服务，可能产生费用。"
           details={
             <>
               <p className="m-0">
@@ -454,12 +403,7 @@ async function LlmConfigSection() {
                 ]
               : [{ label: "已关闭", tone: "off" }]
           }
-          summary="每次找片或补缺集前先参考这部作品的笔记，结束后把搜不到的词、假资源、好用的字幕组记下来。"
-          details={
-            <p className="m-0">
-              为了避免重复踩坑，系统会把找片教训写成笔记，比如「带 2025 搜不到，这部 2026 年才开播」。每部作品的笔记在详情中可查、记错了可一键删除；对所有作品都适用的通用经验列在这里。
-            </p>
-          }
+          summary="找片时参考过去的转存结果。与影伴记住的观影偏好分开保存。"
         >
           <AgentMemoryStats stats={memoryStats} enabled={memoryEnabled} now={memoryNow.toISOString()} />
           <AgentMemoryNotes
@@ -469,7 +413,7 @@ async function LlmConfigSection() {
             now={memoryNow.toISOString()}
           />
         </ServiceBlock>
-      </div>
+      </details>
     </section>
   );
 }
@@ -482,26 +426,10 @@ async function TmdbApiKeySection() {
   const envKeySet = Boolean(process.env.TMDB_READ_TOKEN?.trim());
 
   return (
-    <section className="m2-card m2-form-col">
-      <div className="mb-5">
-        <h2 className="m2-card-title">
-          <Clapperboard size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
-          <span>TMDB 元数据</span>
-        </h2>
-        <p className="m2-card-note">影视资料、海报与播出排期来源</p>
-      </div>
-      <div>
-        <ServiceBlock
-          name="TMDB"
-          collapsible
-          defaultOpen={apiKeySet}
-          pills={tmdbPills({ userKeySet: apiKeySet, envKeySet })}
-          summary="海报、简介、集数的来源；默认走内置代理兜底，填自己的 Token 可直连。"
-          details={
-            <>
-              <p className="m-0">
-                你在页面上看到的电影、剧集海报、简介、集数等数据，都来自 The Movie Database (TMDB)。默认由代理服务兜底（已缓存、开箱即用，无需任何配置）。想更稳定可申请自己的 API Read Token 填入直连你自己的额度；调不通时会自动回退到代理。留空不改动已保存的值。
-              </p>
+    <section className="m2-form-col pb-5">
+      <ServiceBlock name="TMDB 影视资料" pills={tmdbPills({ userKeySet: apiKeySet, envKeySet })}
+        summary="默认使用内置服务获取海报与排期，也可以填入自己的 Token。"
+        details={
               <p className="m-0">
                 了解 TMDB{" "}
                 <a href="https://www.themoviedb.org/" target="_blank" rel="noopener noreferrer">
@@ -512,12 +440,10 @@ async function TmdbApiKeySection() {
                   获取方法 <ExternalLink size={12} aria-hidden />
                 </a>
               </p>
-            </>
-          }
-        >
-          <TmdbApiKeyForm apiKeySet={apiKeySet} />
-        </ServiceBlock>
-      </div>
+        }
+      >
+        <TmdbApiKeyForm apiKeySet={apiKeySet} />
+      </ServiceBlock>
     </section>
   );
 }
@@ -548,21 +474,16 @@ async function ResourceProviderSection() {
   const magnetBrands = brandsSupportingProwlarr().join(" / ");
 
   return (
-    <section className="m2-card m2-form-col">
-      <div className="mb-5">
-        <h2 className="m2-card-title">
-          <Radio size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
-          <span>资源连接器</span>
-        </h2>
-        <p className="m2-card-note">接入兼容 Mediary Connector 协议的外部搜索服务；官方默认不内置任何片源搜索源。</p>
-      </div>
+    <section className="m2-card m2-form-col scroll-mt-24" id="sources">
+      <h2 className="m2-card-title">片源</h2>
       <LegacyDiscoveryUpgradeNotice legacyHint={legacyHint} connectorCount={connectors.length} />
       <div>
         <ServiceBlock
-          name="外部资源连接器"
-          collapsible={false}
+          name="资源连接器"
+          collapsible
+          defaultOpen={connectors.some(c => c.enabled && c.lastHealth?.status === "fault")}
           pills={connectorOverviewPills(connectors)}
-          summary="粘贴连接器地址即可自动识别支持的网盘频道、磁力与免 Key 字幕能力。"
+          summary={connectors.length ? connectors.map(c => c.manifest.name).join("、") : "添加自己的搜索服务，巡影不内置片源。"}
         >
           <ConnectorConfigPanel connectors={connectors} />
         </ServiceBlock>
@@ -570,13 +491,12 @@ async function ResourceProviderSection() {
           <ServiceBlock
             name="Prowlarr 磁力 / PT"
             collapsible
-            defaultOpen={Boolean(prowlarrBaseURL || prowlarrApiKeySet)}
             pills={prowlarrPills({
               baseURL: prowlarr.baseURL ?? "",
               apiKeySet: Boolean(prowlarr.apiKey),
               fromEnv: prowlarrFromEnv,
             })}
-            summary={`把你的种子站聚合成一个 API，磁力靠秒传瞬时落盘；仅对支持磁力的盘生效（${magnetBrands}）。`}
+            summary={`通过已接入的索引器搜索磁力资源，适用于${magnetBrands}。`}
             details={
               <>
                 <p className="m-0">
@@ -615,14 +535,12 @@ async function SubtitleSourceSection() {
   const subdlKeySet = Boolean(subdlApiKey);
 
   return (
-    <section className="m2-card m2-form-col">
-      <div className="mb-5">
-        <h2 className="m2-card-title">
-          <Subtitles size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
-          <span>字幕来源</span>
-        </h2>
-        <p className="m2-card-note">可选的外挂字幕服务。启用或配置后才会查询，字幕保存到本地。</p>
-      </div>
+    <details id="subtitle-sources" className="m2-setting-fold">
+      <summary>
+        <span>字幕来源</span>
+        <span className="ml-auto text-sm text-ink-2">{[...subtitleConnectorNames, tokenSet && "assrt.net", subdlKeySet && "SubDL"].filter(Boolean).join("、") || "未设置"}</span>
+        <ChevronRight size={17} aria-hidden />
+      </summary>
       <div>
         {subtitleConnectorNames.length > 0 ? (
           <ServiceBlock
@@ -639,7 +557,7 @@ async function SubtitleSourceSection() {
           collapsible
           defaultOpen={tokenSet}
           pills={assrtPills({ tokenSet })}
-          summary="伪射手官方免费 API：自动搜非国产内容中文字幕，支持自动解压 .zip 并将 GB18030/UTF-16 转码为 UTF-8。"
+          summary="自动查找中文字幕。"
           details={
             <>
               <p className="m-0">
@@ -662,11 +580,11 @@ async function SubtitleSourceSection() {
         </ServiceBlock>
 
         <ServiceBlock
-          name="SubDL 官方免费字幕"
+          name="SubDL 字幕"
           collapsible
           defaultOpen={subdlKeySet}
           pills={subdlPills({ apiKeySet: subdlKeySet })}
-          summary="官方免费 REST API，支持按 TMDB ID 精准匹配海外电影/美剧中文字幕，与伪射手互补。"
+          summary="按影片编号匹配字幕，可与 assrt.net 一起使用。"
           details={
             <>
               <p className="m-0">
@@ -684,7 +602,7 @@ async function SubtitleSourceSection() {
           <SubdlApiKeyForm apiKeySet={subdlKeySet} />
         </ServiceBlock>
       </div>
-    </section>
+    </details>
   );
 }
 
@@ -703,7 +621,7 @@ function providerLabel(provider: string): string {
   return isRegisteredStorageProvider(provider) ? getStorageBrand(provider).label : provider;
 }
 
-async function Pan115Section() {
+async function DriveSection() {
   await connection();
   const status = await getPan115ConnectionStatus();
   const drives = await getAccountConnectedStorages({ includeSpace: true });
@@ -715,10 +633,7 @@ async function Pan115Section() {
     <section className="m2-card">
       <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <h2 className="m2-card-title">
-            <Cable size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
-            <span>网盘连接</span>
-          </h2>
+          <h2 className="m2-card-title">网盘</h2>
         </div>
         <span className={headerBadge.tone === "green" ? "m2-badge m2-badge-ok" : "m2-badge m2-badge-warn"}>
           {headerBadge.tone === "green" ? (
@@ -732,7 +647,7 @@ async function Pan115Section() {
 
       {drives.length === 0 ? (
         <p className="mt-0 mb-5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-          还没有连接任何网盘，选择下方品牌完成连接后即可开始获取资源。
+          选择用来保存影片的网盘。
         </p>
       ) : (
         <div className="m2-drive-grid">
@@ -861,24 +776,12 @@ async function Pan115Section() {
         </div>
       )}
 
-      <div className="mt-6 border-t border-[var(--m2-rule-subtle)] pt-6">
-        <div className="mb-3.5">
-          <h3 className="m-0 text-sm font-semibold text-[var(--m2-ink)]">
-            {drives.length > 0 ? "添加网盘" : "添加你的第一块网盘"}
-          </h3>
-          {drives.length > 0 ? (
-            <p className="mt-1 mb-0 text-xs text-[var(--m2-ink-3)]">
-              重新绑定同一账号可以刷新登录。
-            </p>
-          ) : null}
-        </div>
-        <AddDriveBrandTabs defaultBrand={drives.length > 0 ? null : "pan115"} />
-      </div>
-
-      <p className="mt-5 mb-0 flex items-center gap-2 border-t border-[var(--m2-rule-subtle)] pt-4 text-xs leading-relaxed text-[var(--m2-ink-3)]">
-        <TriangleAlert size={14} aria-hidden className="shrink-0 text-[var(--m2-warn)]" />
-        <span>同一网盘账号勿在多个实例同时绑定，易触发风控。</span>
-      </p>
+      {drives.length > 0 ? (
+        <details className="m2-setting-fold">
+          <summary>添加或重新登录网盘<ChevronRight size={17} aria-hidden /></summary>
+          <AddDriveBrandTabs defaultBrand={null} />
+        </details>
+      ) : <AddDriveBrandTabs defaultBrand={null} />}
     </section>
   );
 }
@@ -896,44 +799,19 @@ async function DailySweepSection() {
     <section className="m2-card m2-form-col">
       <div className="mb-5">
         <h2 className="m2-card-title">
-          <CalendarClock size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
-          <span>每日定时巡检</span>
+          每日追更
         </h2>
-        <p className="m2-card-note">按设定时间检查追更中的剧集，补齐新播出和仍缺失的集数。</p>
+        <p className="m2-card-note">定时检查新集，补齐片库中缺少的集数。</p>
       </div>
-      <div className="space-y-4">
-        <DailySweepForm initial={times} max={MAX_DAILY_SWEEP_TIMES} />
-        <PatrolConcurrencyForm initial={concurrency} max={MAX_PATROL_CONCURRENCY} />
-      </div>
+      <DailySweepForm initial={times} max={MAX_DAILY_SWEEP_TIMES} />
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] pt-4">
         <PatrolNowButton initialLastSweepAt={lastSweepAt} nextSlot={nextSlot} />
       </div>
+      <details className="m2-setting-fold mt-5">
+        <summary>高级设置<ChevronRight size={17} aria-hidden /></summary>
+        <PatrolConcurrencyForm initial={concurrency} max={MAX_PATROL_CONCURRENCY} />
+      </details>
     </section>
-  );
-}
-
-async function CuePreferenceBridgeSection({
-  searchParams,
-}: {
-  searchParams: Promise<{ w?: string }>;
-}) {
-  await connection();
-  const { w } = await searchParams;
-  const trimmedW = w?.trim();
-  const cueHref = trimmedW ? `/cue?w=${encodeURIComponent(trimmedW)}` : "/cue";
-  return (
-    <div className="m2-form-col flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-[14px] bg-[var(--m2-paper-1)] px-4 py-3 text-[13px] text-[var(--m2-ink-2)]">
-      <span className="inline-flex items-center gap-2">
-        <Sparkles size={14} aria-hidden className="shrink-0 text-[var(--m2-accent-text)]" />
-        <span>选源、画质与字幕偏好已交由影伴管理</span>
-      </span>
-      <Link
-        href={cueHref}
-        className="shrink-0 text-xs font-medium text-[var(--m2-accent-text)] no-underline transition-opacity hover:underline"
-      >
-        去影伴调整 →
-      </Link>
-    </div>
   );
 }
 
@@ -957,10 +835,10 @@ async function PushNotificationSection() {
           <div className="min-w-0 flex-1">
             <h2 className="m2-card-title">
               <Bell size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
-              <span>单向推送渠道（Bark / Server酱 / 企业微信 / Webhook）</span>
+              <span>获取通知</span>
             </h2>
             <p className="m2-card-note">
-              微信 / Telegram 影伴已支持双向对话与主动播报；如仍需纯单向推送可在此配置
+              通过 Bark、Server酱、企业微信或 Webhook 接收进展。
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2 pt-0.5">
@@ -984,21 +862,17 @@ async function PushNotificationSection() {
 
 async function PlaybackSection() {
   await connection();
-  if (resolveIsDesktop()) {
-    const accountId = await getCurrentAccountId();
-    if (!accountId || accountId === "acct_unauthenticated") return null;
-    const enabled = await getWorkflowRepository().getSetting(DESKTOP_AUTOPLAY_KEY);
-    return (
-      <>
-        <DesktopPlayback autoplayNext={enabled !== "0"} />
-        <MediaServerRefreshSection configuredOnly />
-      </>
-    );
-  }
+  const accountId = await getCurrentAccountId();
+  if (!accountId || accountId === "acct_unauthenticated") return null;
+  const desktop = resolveIsDesktop();
+  const repository = getWorkflowRepository();
+  const manager = await canManageCinema(accountId, repository);
+  const autoplay = !desktop || (await repository.getSetting(DESKTOP_AUTOPLAY_KEY)) !== "0";
   return (
     <>
-      <Suspense fallback={<SectionSkeleton />}><VirtualEmbySection /></Suspense>
-      <Suspense fallback={<SectionSkeleton />}><MediaServerRefreshSection /></Suspense>
+      <PlaybackPreferences desktop={desktop} autoplayNext={autoplay} />
+      {!desktop && <Suspense fallback={<SectionSkeleton />}><VirtualEmbySection /></Suspense>}
+      {manager && <Suspense fallback={<SectionSkeleton />}><MediaServerRefreshSection configuredOnly={desktop} /></Suspense>}
     </>
   );
 }

@@ -4,6 +4,7 @@ import { isDemoMode } from "../../../../lib/demo-mode";
 import { resolveCurrentIsOwner } from "../../../../lib/settings-attention-server";
 import { isSameOriginMutation, readBoundedBodyBytes } from "../../../../lib/subtitle-api-auth";
 import { setMediarySyncDriveMode } from "../../../../lib/sync";
+import { syncHttpStatus } from "../mutation";
 
 const headers = { "Cache-Control": "no-store" };
 const inputSchema = z.object({
@@ -31,7 +32,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ ok: false, code: "invalid_input", message: "请检查网盘及其登录态同步策略。" }, { status: 400, headers });
     }
     const result = await setMediarySyncDriveMode(input.data);
-    return NextResponse.json(result, { status: result.ok ? 200 : 400, headers });
+    return NextResponse.json(result, { status: syncHttpStatus(result), headers });
   } catch {
     return NextResponse.json({ ok: false, code: "internal_error", message: "无法保存网盘登录态策略，请重试。" }, { status: 500, headers });
   }

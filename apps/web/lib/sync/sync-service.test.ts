@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEpisodeStates, DEFAULT_ACCOUNT_ID, SqliteWorkflowRepository, type NotificationEvent, type WorkflowRun } from "@media-track/workflow";
-import { authorReplicaRecord, deriveVaultKeys, EnvelopeReplicaAdapter, generateMasterSyncKey, formatSyncPairingUri, parseSyncPairingUri, MediarySyncHttpClient,
+import { casLeaseRecord, CINEMA_KEY, authorReplicaRecord, deriveVaultKeys, EnvelopeReplicaAdapter, generateMasterSyncKey, formatSyncPairingUri, parseSyncPairingUri, MediarySyncHttpClient,
   MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, MOBILE_SYNCED_LLM_SETTING_KEY, parseMobileActiveRuns, parseMobileFeedDigest,
   parseMobileSyncedLlm, runSyncCycle, tryAcquireOrRenewLease, releaseLease } from "@media-track/workflow/sync";
 import { createMemoryReplicaStore } from "../../../../packages/workflow/src/mobile-testing/index.js";
@@ -123,7 +123,7 @@ describe("Mediary Sync runtime", () => {
     await save(45, "进行剧", running);
     await save(46, "隐身清理", { id: "background-cleanup", kind: "staging_recovery", status: "queued" });
 
-    const enabled = await service.enableMediarySync({ accountId, serverUrl });
+    const enabled = await service.enableMediarySync({ accountId, serverUrl, driveModes: { [storage.id]: "synced" } });
     if (!enabled.ok) throw new Error(enabled.message);
     const keys = await deriveVaultKeys(parseSyncPairingUri(enabled.reveal.pairingUri).masterBytes);
     const client = new MediarySyncHttpClient(serverUrl, keys, worker.transport, { allowInsecureHttp: true });
@@ -207,7 +207,10 @@ describe("Mediary Sync runtime", () => {
     expect(await sync()).toMatchObject({ ok: false });
     const staged = await repo.getSyncStateRecord!({ accountId, coll: "setting", logicalKey: MOBILE_SYNCED_LLM_SETTING_KEY });
     expect(staged?.localHash).not.toBe(staged?.pushedHash);
-    expect(await service.updateMediarySyncRole({ accountId, role: "follower" })).toMatchObject({ ok: true });
+    // A second device recovered the cinema while the old host was asleep.
+    const cinema = (await service.getSyncStatusSnapshot(accountId)).cinema!;
+    expect(await casLeaseRecord({ client, keys, deviceId, logicalKey: CINEMA_KEY, expectedRev: cinema.rev,
+      next: { payload: { v: 1, hostId: "new-host", standbyIds: [], times: cinema.times, completed: null } } })).toMatchObject({ ok: true });
     online();
     for (const key of [MOBILE_SYNCED_LLM_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, MOBILE_ACTIVE_RUNS_SETTING_KEY]) {
       await repo.setAccountSetting(accountId, key, "local override attempt");
@@ -246,7 +249,7 @@ describe("Mediary Sync runtime", () => {
     expect(fetchStub.mock.calls.every(([url]) => String(url).startsWith(serverUrl))).toBe(true);
   });
 
-  it("serializes cycles, denies a second Primary, distinguishes offline denial, and releases on demotion", async () => {
+  it("serializes cycles, denies a second Primary, distinguishes offline denial, and requires explicit handoff for demotion", async () => {
     const { service, offline, online, observations } = await setup();
     const activation = await service.enableMediarySync({ accountId, serverUrl });
     if (!activation.ok) throw new Error(activation.message);
@@ -271,11 +274,8 @@ describe("Mediary Sync runtime", () => {
     offline();
     expect(await service.canCurrentDeviceRunScheduledPatrol()).toEqual({ allowed: true, leaseDeadlineMs: expect.any(Number) });
     online();
-    expect(await service.updateMediarySyncRole({ accountId, role: "follower" })).toMatchObject({ ok: true });
-    expect(await tryAcquireOrRenewLease({ ...primary, ttlMs: 120_000 })).not.toBeNull();
-    offline();
-    expect(await service.canCurrentDeviceRunScheduledPatrol()).toEqual({ allowed: false, reason: "not_primary" });
-    online();
+    expect(await service.updateMediarySyncRole({ accountId, role: "follower" })).toMatchObject({ ok: false, code: "host_required" });
+    expect(await tryAcquireOrRenewLease({ ...primary, ttlMs: 120_000 })).toBeNull();
     const rotated = await service.rotateMediarySyncKey({ accountId, wipePreviousRemoteVault: true });
     if (!rotated.ok) throw new Error(rotated.message);
     expect(rotated.reveal.vaultId).not.toBe(activation.reveal.vaultId);
@@ -300,6 +300,32 @@ describe("Mediary Sync runtime", () => {
     expect(await service.canCurrentDeviceRunScheduledPatrol()).toMatchObject({ allowed: true });
     vi.setSystemTime(config.leaseValidUntilLocalMs);
     expect(await runtime.runScheduledType3({ force: true })).toEqual({ skipped: "not_primary", outcomes: [] });
+  });
+
+  it("pulls the previous executor's last completion even if the host synced six seconds before reacquiring patrol", async () => {
+    const { service, runtime, repo } = await setup();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(time));
+    const start = Date.now();
+    const enabled = await service.enableMediarySync({ accountId, serverUrl });
+    if (!enabled.ok) throw new Error(enabled.message);
+    const keys = await deriveVaultKeys(parseSyncPairingUri(enabled.reveal.pairingUri).masterBytes);
+    const peer = { client: new MediarySyncHttpClient(serverUrl, keys, undefined, { allowInsecureHttp: true }), keys, deviceId: "prior" };
+    expect(await tryAcquireOrRenewLease({ ...peer, purpose: "patrol", ttlMs: 120_000 })).not.toBeNull();
+    const active = await service.runMediarySyncNow(accountId);
+    if (!active.ok) throw new Error(active.message);
+    vi.setSystemTime(start + 115_000);
+    expect(await service.reconcileMediarySyncOrdersNow(accountId)).toMatchObject({ ok: true });
+    vi.setSystemTime(start + 118_000);
+    const finished = await casLeaseRecord({ ...peer, logicalKey: CINEMA_KEY, expectedRev: active.status.cinema!.rev,
+      next: { payload: { v: 1, hostId: active.status.deviceId, standbyIds: [], times: ["06:00"],
+        completed: { date: "2026-03-11", slots: ["06:00"] } } } });
+    expect(finished.ok).toBe(true);
+    vi.setSystemTime(start + 121_000);
+    const prune = vi.spyOn(repo, "pruneFinishedWorkflowRuns");
+    expect(await runtime.runScheduledType3()).toEqual({ skipped: "already_swept_today", outcomes: [] });
+    expect(prune).not.toHaveBeenCalled();
+    expect((await service.getSyncStatusSnapshot(accountId)).patrolLease.holderIsSelf).toBe(true);
   });
 
   it("keeps the updater busy during the manual lease gate and rechecks the hold after it", async () => {
@@ -400,19 +426,22 @@ describe("Mediary Sync runtime", () => {
     await repo.upsertConnectedStorage({ accountId, id: "cs_private", provider: "pan123", providerUid: "private", label: "Private",
       payload: { token: "not-for-peers", meta: { credentialEpoch: 50 } }, createdAt: time });
     if (action === "pair") {
-      await peer.setAccountSetting(accountId, "patrol_concurrency", "2");
+      await peer.setAccountSetting(accountId, "patrol_paused_tv_ids", "2");
       await peerSync(master);
     }
     const enabled = action === "enable"
       ? await service.enableMediarySync({ accountId, serverUrl, driveModes: { cs_private: "local_override" } })
-      : await service.pairMediarySync({ accountId, keyOrUri: formatSyncPairingUri(master, serverUrl), driveModes: { "123:private": "local_override" } });
+      : await service.pairMediarySync({ accountId, confirmMerge: true, keyOrUri: formatSyncPairingUri(master, serverUrl), driveModes: { "123:private": "local_override" } });
     expect(enabled).toMatchObject({ ok: true, status: { drives: [{ credentialMode: "local_override", credentialModeExplicit: true }] } });
     expect(JSON.parse((await repo.getAccountSetting(accountId, "sync:v1:drive_modes"))!)).toEqual({ "123:private": "local_override" });
     expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true });
     const state = await repo.getSyncStateRecord!({ accountId, coll: "drive", logicalKey: "123:private" });
-    expect(state!.envelopeJson).not.toContain("not-for-peers");
+    if (action === "enable") expect(state!.envelopeJson).not.toContain("not-for-peers");
+    else expect(state).toBeNull(); // A viewer never adds an old standalone drive to the group.
     await peerSync("reveal" in enabled ? parseSyncPairingUri(enabled.reveal.pairingUri).masterBytes : master);
-    expect(await peer.findConnectedStorageByUid("pan123", "private")).toMatchObject({ label: "Private", payload: {} });
+    const mirrored = await peer.findConnectedStorageByUid("pan123", "private");
+    if (action === "enable") expect(mirrored).toMatchObject({ label: "Private", payload: {} });
+    else expect(mirrored).toBeNull();
     expect(await repo.findConnectedStorageByUid("pan123", "private")).toMatchObject({ payload: { token: "not-for-peers" } });
   });
 
@@ -420,19 +449,45 @@ describe("Mediary Sync runtime", () => {
     const { service, repo, peer, peerSync } = await setup();
     await repo.upsertConnectedStorage({ accountId, id: "cs_123", provider: "pan123", providerUid: "u123", label: "123盘",
       payload: { token: "synced-token", meta: { credentialEpoch: 9 } }, createdAt: time });
-    const enabled = await service.enableMediarySync({ accountId, serverUrl });
+    expect((await service.getSyncStatusSnapshot(accountId)).drives[0]).toMatchObject({
+      credentialMode: "synced", credentialModeExplicit: false, credentialEpoch: 9,
+    });
+    const enabled = await service.enableMediarySync({ accountId, serverUrl, driveModes: { cs_123: "synced" } });
     if (!enabled.ok) throw new Error(enabled.message);
-    expect(enabled.status.drives[0]).toMatchObject({ credentialMode: "synced", credentialModeExplicit: false, credentialEpoch: 9 });
+    expect(enabled.status.drives[0]).toMatchObject({ credentialMode: "synced", credentialModeExplicit: true, credentialEpoch: 9 });
     expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true });
     const { masterBytes } = parseSyncPairingUri(enabled.reveal.pairingUri);
     await peerSync(masterBytes);
     expect(await peer.findConnectedStorageByUid("pan123", "u123")).toMatchObject({ payload: { token: "synced-token", meta: { credentialEpoch: 9 } } });
   });
 
+  it("initializes a fresh assignment when moving an active cinema to an empty relay", async () => {
+    const { service, repo, driveFetch } = await setup();
+    const destination = workerFixture(undefined, { requireDeviceHeader: true });
+    cleanups.push(destination.close);
+    const otherUrl = "http://127.0.0.1:8486";
+    driveFetch(async (url, init) => {
+      expect(url.origin).toBe(otherUrl);
+      return destination.transport(url, init);
+    });
+    const enabled = await service.enableMediarySync({ accountId, serverUrl });
+    if (!enabled.ok) throw new Error(enabled.message);
+    await service.runMediarySyncNow(accountId);
+    await repo.setSetting("daily_sweep_times", '["07:40"]');
+    expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true, status: { cinema: { rev: 2 } } });
+    expect(await service.updateMediarySyncRole({ accountId, serverUrl: otherUrl })).toMatchObject({ ok: true });
+    const current = await service.runMediarySyncNow(accountId);
+    expect(current).toMatchObject({ ok: true, status: { cinema: { rev: 1, hostId: enabled.status.deviceId, times: ["07:40"] } } });
+    const keys = await deriveVaultKeys(parseSyncPairingUri(enabled.reveal.pairingUri).masterBytes);
+    const client = new MediarySyncHttpClient(otherUrl, keys, destination.transport, { allowInsecureHttp: true });
+    const page = await client.changes();
+    expect(page.changes.filter(c => c.coll === "lease")).toHaveLength(2);
+  });
+
   it.each(["unlink", "rotate", "endpoint reset"] as const)("cannot overwrite a config generation changed by a concurrent %s", async action => {
     const { service, repo, readConfig, afterSyncFetch } = await setup();
     expect(await service.enableMediarySync({ accountId, role: "follower", serverUrl })).toMatchObject({ ok: true });
-    await repo.setAccountSetting(accountId, "patrol_concurrency", "3");
+    await repo.setAccountSetting(accountId, "patrol_paused_tv_ids", "3");
     const before = await readConfig();
     let replacement: string | null = null;
     afterSyncFetch(async url => {
@@ -457,7 +512,7 @@ describe("Mediary Sync runtime", () => {
   it("does not commit a stale push receipt into a rotated generation", async () => {
     const { service, repo, afterSyncFetch, readConfig } = await setup();
     expect(await service.enableMediarySync({ accountId, role: "follower", serverUrl })).toMatchObject({ ok: true });
-    await repo.setAccountSetting(accountId, "patrol_concurrency", "3");
+    await repo.setAccountSetting(accountId, "patrol_paused_tv_ids", "3");
     afterSyncFetch(async url => {
       if (!url.pathname.endsWith("/records:batch")) return;
       afterSyncFetch(undefined);
@@ -500,6 +555,27 @@ describe("Mediary Sync runtime", () => {
     expect(await repo.findConnectedStorageByUid(drive.provider, drive.providerUid)).toMatchObject({ status: "active", payload: { accessToken: "raced-access" } });
   });
 
+  it("gives back a newly claimed slot if a drive appears while joining", async () => {
+    const { service, repo, peer, peerSync, afterSyncFetch } = await setup();
+    const master = generateMasterSyncKey();
+    await peer.setAccountSetting(accountId, "patrol_paused_tv_ids", "[1]");
+    await peerSync(master);
+    const keys = await deriveVaultKeys(master);
+    const client = new MediarySyncHttpClient(serverUrl, keys, undefined, { allowInsecureHttp: true });
+    const slots = async () => (await client.listDevices()).devices.filter(d => d.evictedAt == null).map(d => d.slot);
+    const original = await slots();
+    afterSyncFetch(async url => {
+      if (!url.pathname.includes("/devices/")) return;
+      afterSyncFetch(undefined);
+      await repo.upsertConnectedStorage({ accountId, id: "new_drive", provider: "uc", providerUid: "new", createdAt: time,
+        payload: { cookie: "local-fixture" } });
+    });
+    const result = await service.pairMediarySync({ accountId, keyOrUri: formatSyncPairingUri(master, serverUrl) });
+    expect(result).toMatchObject({ ok: false, code: "local_changed" });
+    expect(await repo.getAccountSetting(accountId, configKey)).toBeNull();
+    expect(await slots()).toEqual(original);
+  });
+
   it("rejects a nonexistent vault without activating or changing consent", async () => {
     const { service, repo } = await setup();
     const keyOrUri = formatSyncPairingUri(generateMasterSyncKey(), serverUrl);
@@ -510,11 +586,13 @@ describe("Mediary Sync runtime", () => {
 
   it.each(["primary", "follower"] as const)("latches the incarnation and reports a wiped vault without recreating it (%s)", async role => {
     const { service, repo, readConfig } = await setup();
-    const enabled = await service.enableMediarySync({ accountId, serverUrl, role });
+    const enabled = await service.enableMediarySync({ accountId, serverUrl });
     if (!enabled.ok) throw new Error(enabled.message);
     const keys = await deriveVaultKeys(parseSyncPairingUri(enabled.reveal.pairingUri).masterBytes);
     const client = new MediarySyncHttpClient(serverUrl, keys, undefined, { allowInsecureHttp: true });
-    await repo.setAccountSetting(accountId, "patrol_concurrency", "3");
+    // Exercise a v1 follower that hasn't pulled anything yet.
+    if (role === "follower") await repo.setAccountSetting(accountId, configKey, JSON.stringify({ ...await readConfig(), role }));
+    await repo.setAccountSetting(accountId, "patrol_paused_tv_ids", "3");
     expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true });
     const before = await readConfig();
     expect(before.incarnation).toEqual((await client.status()).incarnation);
@@ -538,11 +616,12 @@ describe("Mediary Sync runtime", () => {
   );
 
   it("reports oversized changes without marking them pushed", async () => {
-    const { service, repo } = await setup();
-    expect(await service.enableMediarySync({ accountId, serverUrl, role: "follower" })).toMatchObject({ ok: true });
-    await repo.setAccountSetting(accountId, "patrol_concurrency", "1".repeat(280_000));
+    const { service, repo, readConfig } = await setup();
+    expect(await service.enableMediarySync({ accountId, serverUrl })).toMatchObject({ ok: true });
+    await repo.setAccountSetting(accountId, configKey, JSON.stringify({ ...await readConfig(), role: "follower" }));
+    await repo.setAccountSetting(accountId, "patrol_paused_tv_ids", "1".repeat(280_000));
     expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true, status: { lastSyncResult: { pushed: 1, skippedOversized: 1 } } });
-    expect(await repo.getSyncStateRecord!({ accountId, coll: "setting", logicalKey: "patrol_concurrency" })).toMatchObject({ pushedHash: null, remoteRev: 0 });
+    expect(await repo.getSyncStateRecord!({ accountId, coll: "setting", logicalKey: "patrol_paused_tv_ids" })).toMatchObject({ pushedHash: null, remoteRev: 0 });
   });
 
   it("allows an operator origin but still blocks link-local and metadata endpoints", async () => {
@@ -650,7 +729,7 @@ describe("Mediary Sync runtime", () => {
     await expect(runtime.connectGuangYa("expired-access", "single-use")).resolves.toEqual({ providerUid: "uid" });
     expect(await repo.findConnectedStorageByUid("guangya", "uid")).toMatchObject({ payload: { accessToken: "refreshed-access",
       refreshToken: "refreshed-refresh", deviceId: "pinned", meta: { credentialEpoch: 2 } } });
-    const activated = await service.enableMediarySync({ accountId, serverUrl });
+    const activated = await service.enableMediarySync({ accountId, serverUrl, driveModes: { cs_guangya: "synced" } });
     if (!activated.ok) throw new Error(activated.message);
     expect(await service.runMediarySyncNow(accountId)).toMatchObject({ ok: true });
     const { masterBytes } = parseSyncPairingUri(activated.reveal.pairingUri);

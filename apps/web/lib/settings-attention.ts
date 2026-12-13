@@ -15,7 +15,7 @@ export interface SettingsAttentionItem {
   title: string;
   body: string;
   actionLabel: string;
-  /** Settings deep-link path+query (no origin), e.g. `/settings?tab=services`. */
+  /** Settings deep-link path+query (no origin), e.g. `/settings?tab=cue#llm`. */
   href: string;
   /** First sight of the CURRENT occurrence (per-account state_since). Set by
    *  applySettingsAttentionState; absent on items straight from the builder. */
@@ -53,6 +53,7 @@ export function buildSettingsAttentionItems(input: {
     status: "active" | "frozen";
   }>;
   brandLabel: (provider: string) => string;
+  viewer?: boolean;
   llmConfigured: boolean;
   /** Recorded connector health only; the settings badge must never probe on poll. */
   faultedConnectors?: ReadonlyArray<{ id: string; name: string }>;
@@ -80,7 +81,7 @@ export function buildSettingsAttentionItems(input: {
       title: `${name} 已失效`,
       body: "重新扫码或重新绑定即可恢复，不影响已有媒体库。",
       actionLabel: "去处理",
-      href: href("drives"),
+      href: href(input.viewer ? "sync" : "drives"),
     });
   }
 
@@ -92,7 +93,7 @@ export function buildSettingsAttentionItems(input: {
       title: "还没配置 AI 模型",
       body: "填写 Base URL 和模型名后才能自动搜索与获取。",
       actionLabel: "去填写",
-      href: href("services"),
+      href: href("cue") + "#llm",
     });
   }
 
@@ -104,7 +105,7 @@ export function buildSettingsAttentionItems(input: {
       title: `${name} 连接异常`,
       body: "最近一次请求失败，请检查连接器服务状态、地址或访问密钥。",
       actionLabel: "去检查",
-      href: href("services"),
+      href: href("drives") + "#sources",
     });
   }
 

@@ -7,10 +7,11 @@ import {
   getWorkflowRepository,
   getAccountScopedSettings,
   getLlmConfig,
+  resolveAgentModelConfig,
   getQualityPreference,
   getSelectionPreference,
   getPreferredLanguage,
-  getDailySweepTime,
+  getDailySweepTimes,
   getProwlarrConfig,
   LLM_BASE_URL_SETTING_KEY,
   LLM_API_KEY_SETTING_KEY,
@@ -18,14 +19,19 @@ import {
   QUALITY_PREFERENCE_SETTING_KEY,
   SELECTION_PREFERENCE_SETTING_KEY,
   PREFERRED_LANGUAGE_SETTING_KEY,
-  DAILY_SWEEP_TIME_SETTING_KEY,
+  DAILY_SWEEP_TIMES_SETTING_KEY,
+  DEFAULT_DAILY_SWEEP_TIME,
   writeAccountProwlarrConfig,
   TMDB_API_KEY_SETTING_KEY,
 } from "../workflow-runtime";
 
 import { listConnectorsForUi, type StoredConnectorItem } from "../connector-registry";
+import { canManageCinema, getCinemaAccess, CINEMA_MANAGED_MESSAGE } from "../sync/access";
 
 const PUSH_CHANNEL_KEYS = ["bark", "serverchan", "wecom", "webhook"] as const;
+const PERSONAL_CONFIG_FIELDS: ReadonlySet<string> = new Set([
+  "qualityPreference", "selectionPreference", "preferredLanguage",
+]);
 type PushChannelKey = (typeof PUSH_CHANNEL_KEYS)[number];
 
 export interface AgentConfigView {
@@ -56,14 +62,16 @@ export function isMaskedPlaceholder(value: string): boolean {
 }
 
 export async function readAgentConfig(accountId: string): Promise<AgentConfigView> {
-  const settings = getAccountScopedSettings(accountId);
   const repository = getWorkflowRepository();
-  const [llm, quality, selectionPreference, language, sweepTime, prowlarr, storageRows, connectors] = await Promise.all([
-    getLlmConfig(settings),
+  const settings = getAccountScopedSettings(accountId, repository);
+  const { role, sharedTimes } = await getCinemaAccess(accountId, repository);
+  const followsHost = role === "viewer" || role === "standby";
+  const [llm, quality, selectionPreference, language, sweepTimes, prowlarr, storageRows, connectors] = await Promise.all([
+    followsHost ? resolveAgentModelConfig(settings) : getLlmConfig(settings),
     getQualityPreference(settings),
     getSelectionPreference(settings),
     getPreferredLanguage(settings),
-    getDailySweepTime(repository),
+    sharedTimes ?? getDailySweepTimes(repository),
     getProwlarrConfig(settings),
     repository.listConnectedStorages(accountId),
     listConnectorsForUi(repository, accountId),
@@ -90,7 +98,7 @@ export async function readAgentConfig(accountId: string): Promise<AgentConfigVie
     qualityPreference: quality,
     selectionPreference,
     preferredLanguage: language,
-    dailySweepTime: sweepTime,
+    dailySweepTime: sweepTimes[0] ?? DEFAULT_DAILY_SWEEP_TIME,
     prowlarr: prowlarr.baseURL
       ? { baseURL: prowlarr.baseURL, apiKey: maskSecret(prowlarr.apiKey) }
       : null,
@@ -118,7 +126,7 @@ export interface AgentConfigWriteInput {
 
 export type AgentConfigWriteResult =
   | { ok: true; updated: string[] }
-  | { ok: false; field: string; message: string };
+  | { ok: false; field: string; message: string; status?: 403 };
 
 const QUALITY_VALUES = ["high", "medium"];
 
@@ -132,6 +140,14 @@ export async function writeAgentConfig(
   input: AgentConfigWriteInput,
 ): Promise<AgentConfigWriteResult> {
   const repository = getWorkflowRepository();
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { ok: false, field: "", message: "请求体必须是 JSON 对象" };
+  }
+  const restrictedField = Object.keys(input).find((key) => !PERSONAL_CONFIG_FIELDS.has(key));
+  if (restrictedField !== undefined && !(await canManageCinema(accountId, repository))) {
+    return { ok: false, field: restrictedField, message: CINEMA_MANAGED_MESSAGE, status: 403 };
+  }
+
   const updated: string[] = [];
 
   const setAccount = (key: string, value: string) =>
@@ -153,6 +169,24 @@ export async function writeAgentConfig(
         message: `拒绝写入脱敏占位值（含 ***）。请提供完整的新值，或不传该字段保持不变。`,
       };
     }
+  }
+
+  let nextSweepTimes: string[] | undefined;
+  if (input.dailySweepTime !== undefined) {
+    const time = input.dailySweepTime;
+    if (typeof time !== "string" || !/^\d{2}:\d{2}$/.test(time)) {
+      return { ok: false, field: "dailySweepTime", message: "时间格式应为 HH:MM" };
+    }
+    const [hours, minutes] = time.split(":").map(Number);
+    if (hours! > 23 || minutes! > 59) {
+      return { ok: false, field: "dailySweepTime", message: "时间超出范围" };
+    }
+    // The legacy field edits the slot that GET exposes. Keep every other active slot.
+    const [, ...otherTimes] = await getDailySweepTimes(repository);
+    if (otherTimes.includes(time)) {
+      return { ok: false, field: "dailySweepTime", message: "该时间已用于另一个巡检时段" };
+    }
+    nextSweepTimes = [time, ...otherTimes].sort();
   }
 
   if (input.qualityPreference !== undefined) {
@@ -185,15 +219,8 @@ export async function writeAgentConfig(
     updated.push("preferredLanguage");
   }
 
-  if (input.dailySweepTime !== undefined) {
-    if (!/^\d{2}:\d{2}$/.test(input.dailySweepTime)) {
-      return { ok: false, field: "dailySweepTime", message: "时间格式应为 HH:MM" };
-    }
-    const [hours, minutes] = input.dailySweepTime.split(":").map(Number);
-    if (hours! > 23 || minutes! > 59) {
-      return { ok: false, field: "dailySweepTime", message: "时间超出范围" };
-    }
-    await repository.setSetting(DAILY_SWEEP_TIME_SETTING_KEY, input.dailySweepTime);
+  if (nextSweepTimes) {
+    await repository.setSetting(DAILY_SWEEP_TIMES_SETTING_KEY, JSON.stringify(nextSweepTimes));
     updated.push("dailySweepTime");
   }
 

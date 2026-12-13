@@ -22,7 +22,9 @@ import {
   type ClaimWeixinQrSessionResult,
 } from "../../../../../../lib/cue/wechat-qr-sessions";
 import { isSameOriginMutation } from "../../../../../../lib/subtitle-api-auth";
+import { canManageCinema } from "../../../../../../lib/sync/access";
 import { getCurrentAccountId, getWorkflowRepository } from "../../../../../../lib/workflow-runtime";
+import { cinemaChannelForbiddenResponse, requireCinemaChannelHost } from "../../../cinema-access";
 
 export async function POST(request: NextRequest) {
   await connection();
@@ -37,6 +39,10 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "请先登录" }, { status: 401 });
   }
 
+  const repo = getWorkflowRepository();
+  const forbidden = await requireCinemaChannelHost(accountId, repo);
+  if (forbidden) return forbidden;
+
   const body = (await request.json().catch(() => ({}))) as {
     sessionId?: string;
     verifyCode?: string;
@@ -46,7 +52,6 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "缺少扫码会话标识" }, { status: 400 });
   }
 
-  const repo = getWorkflowRepository();
   const session = await getWeixinQrSessionForAccount(sessionId, accountId, repo);
   if (!session) {
     return NextResponse.json({ status: "expired", message: "二维码已过期，请点击重新生成" }, { status: 200 });
@@ -141,12 +146,15 @@ export async function POST(request: NextRequest) {
     let claimedToken: string | null = null;
     let enteredFinalize = false;
 
-    let outcome: ClaimWeixinQrSessionResult;
+    let outcome: ClaimWeixinQrSessionResult | { status: "forbidden" };
     try {
       outcome = await withAccountChannelTransition(
         accountId,
         "wechat",
-        async () => {
+        async (): Promise<ClaimWeixinQrSessionResult | { status: "forbidden" }> => {
+          if (!(await canManageCinema(accountId, repo))) {
+            return { status: "forbidden" as const };
+          }
           const claimRes = await claimAndPersistWeixinBinding({
             sessionId,
             accountId,
@@ -204,6 +212,10 @@ export async function POST(request: NextRequest) {
         );
       }
       throw transitionErr;
+    }
+
+    if (outcome.status === "forbidden") {
+      return cinemaChannelForbiddenResponse();
     }
 
     if (outcome.status === "expired") {

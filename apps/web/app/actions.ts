@@ -7,7 +7,10 @@ import { assertNotDemo } from "../lib/demo-mode";
 import { addOrUpdateConnector, removeConnector, reprobeConnector, setConnectorEnabled } from "../lib/connector-registry";
 import type { ManualPatrolResponse } from "../lib/manual-patrol";
 import type { CandidateTrackingRequestResult, DiscoveryEligibilityFailureCode } from "../lib/workflow-runtime";
+import { canManageCinema, canRefreshCinemaDrive, CINEMA_MANAGED_MESSAGE } from "../lib/sync/access";
 import { describeAcquisitionReceipt, isRemoteAcquisitionReceipt, QUARANTINED_ACQUISITION_MESSAGE, type AcquisitionUnavailableCode } from "../lib/sync/acquisition-router";
+
+const cinemaManagedFailure = { success: false, message: CINEMA_MANAGED_MESSAGE } as const;
 
 // Display-only metadata for Sync. The host resolves the actual work from the candidate ID.
 function orderLabel(title: unknown) {
@@ -26,6 +29,7 @@ function trackingReceipt(request: CandidateTrackingRequestResult): RequestTracki
 
 async function mutateConnectorForOwner<T>(
   mutate: (repository: ReturnType<typeof import("../lib/workflow-runtime").getWorkflowRepository>, accountId: string) => Promise<T>,
+  requiresCinemaManagement = true,
 ): Promise<T | { ok: false; message: string }> {
   assertNotDemo();
   try {
@@ -33,6 +37,9 @@ async function mutateConnectorForOwner<T>(
     const accountId = await requireAuthenticatedAccountId();
     const repo = getWorkflowRepository();
     if (!(await isAccountOwner(accountId, repo))) return { ok: false, message: "仅站点所有者可以管理资源连接器。" };
+    if (requiresCinemaManagement && !(await canManageCinema(accountId, repo))) {
+      return { ok: false, message: CINEMA_MANAGED_MESSAGE };
+    }
     const result = await mutate(repo, accountId);
     revalidatePath("/settings");
     return result;
@@ -62,7 +69,7 @@ export async function dismissLegacyDiscoveryUpgradeHintAction() {
     const { LEGACY_DISCOVERY_HINT_DISMISSED_KEY } = await import("../lib/workflow-runtime");
     await repo.setAccountSetting(accountId, LEGACY_DISCOVERY_HINT_DISMISSED_KEY, "1");
     return { ok: true } as const;
-  });
+  }, false);
 }
 
 export interface TestStorageConnectionResult {
@@ -77,8 +84,12 @@ export async function testStorageConnectionAction(
   storageId: string,
 ): Promise<TestStorageConnectionResult> {
   assertNotDemo();
-  const { testConnection, getCurrentAccountId } = await import("../lib/workflow-runtime");
-  const result = await testConnection(await getCurrentAccountId(), storageId);
+  const { testConnection, getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+  const accountId = await requireAuthenticatedAccountId();
+  if (!(await canRefreshCinemaDrive(accountId, storageId, getWorkflowRepository()))) {
+    return { ok: false, status: "frozen", message: CINEMA_MANAGED_MESSAGE };
+  }
+  const result = await testConnection(accountId, storageId);
   revalidatePath("/settings");
   return result;
 }
@@ -105,6 +116,7 @@ export async function unbindStorageAction(storageId: string): Promise<UnbindStor
     return { ok: false, message: error instanceof Error ? error.message : String(error) };
   }
   const repository = getWorkflowRepository();
+  if (!(await canManageCinema(accountId, repository))) return { ok: false, message: CINEMA_MANAGED_MESSAGE };
 
   // Atomic ownership + active-run guard (closes TOCTOU between check and delete).
   const result = await repository.tryUnbindConnectedStorage(accountId, storageId);
@@ -494,6 +506,7 @@ export async function savePushSettingsAction(
     const { validatePushChannelInput } = await import("../lib/llm-endpoint-guard");
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
     const isOwner = await resolveCurrentIsOwner();
 
     const keys = ["bark", "serverchan", "wecom", "webhook"] as const;
@@ -536,11 +549,26 @@ export async function clearPushChannelAction(key: string): Promise<PushSettingsA
   }
   try {
     const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
-    await getWorkflowRepository().setAccountSetting(await requireAuthenticatedAccountId(), `push_${key}`, "");
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
+    await repository.setAccountSetting(accountId, `push_${key}`, "");
     return { success: true };
   } catch (error) {
     return { success: false, message: `清除失败：${String(error)}` };
   }
+}
+
+export async function beginStandaloneCinemaAction(): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  const { requireAuthenticatedAccountId, getWorkflowRepository } = await import("../lib/workflow-runtime");
+  const { CINEMA_STARTED_KEY, shouldOfferCinemaSetup } = await import("../lib/cinema-start");
+  const accountId = await requireAuthenticatedAccountId();
+  const repo = getWorkflowRepository();
+  if (!await shouldOfferCinemaSetup(repo, accountId)) return { success: false, message: "本机设置已更改，请重新打开片库。" };
+  await repo.setAccountSetting(accountId, CINEMA_STARTED_KEY, "1");
+  revalidatePath("/");
+  return { success: true };
 }
 
 export async function saveDesktopAutoplayAction(enabled: boolean): Promise<PushSettingsActionResult> {
@@ -577,11 +605,13 @@ export async function saveDailySweepTimesAction(times: string[]): Promise<PushSe
       DAILY_SWEEP_TIMES_SETTING_KEY,
       MAX_DAILY_SWEEP_TIMES,
     } = await import("../lib/workflow-runtime");
-    await requireAuthenticatedAccountId();
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
     if (clean.length > MAX_DAILY_SWEEP_TIMES) {
       return { success: false, message: `最多 ${MAX_DAILY_SWEEP_TIMES} 个时间点` };
     }
-    await getWorkflowRepository().setSetting(DAILY_SWEEP_TIMES_SETTING_KEY, JSON.stringify(clean));
+    await repository.setSetting(DAILY_SWEEP_TIMES_SETTING_KEY, JSON.stringify(clean));
     return { success: true };
   } catch (error) {
     return { success: false, message: `保存失败：${String(error)}` };
@@ -601,11 +631,13 @@ export async function savePatrolConcurrencyAction(value: number): Promise<PushSe
       PATROL_CONCURRENCY_SETTING_KEY,
       MAX_PATROL_CONCURRENCY,
     } = await import("../lib/workflow-runtime");
-    await requireAuthenticatedAccountId();
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
     if (!Number.isInteger(value) || value < 1 || value > MAX_PATROL_CONCURRENCY) {
       return { success: false, message: `只能是 1 到 ${MAX_PATROL_CONCURRENCY}` };
     }
-    await getWorkflowRepository().setSetting(PATROL_CONCURRENCY_SETTING_KEY, String(value));
+    await repository.setSetting(PATROL_CONCURRENCY_SETTING_KEY, String(value));
     return { success: true };
   } catch (error) {
     return { success: false, message: `保存失败：${String(error)}` };
@@ -804,6 +836,7 @@ export async function saveLlmConfigAction(input: {
     } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
     const isOwner = true;
     const baseURL = input.keylessKilo ? FREE_LLM_PRESET.baseURL : normalizeLlmBaseUrl(input.baseURL);
 
@@ -907,9 +940,12 @@ export async function queueSpaceFillAction(input: {
   storageId?: string | undefined;
 }): Promise<{ ok: boolean; status: string; message: string }> {
   assertNotDemo();
-  const { getActiveWorkspaceScope, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
-  const { CueActionInputSchema, executeCueAction } = await import("../lib/cue/execute-action");
+  const { getActiveWorkspaceScope, getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
   const accountId = await requireAuthenticatedAccountId();
+  if (!(await canManageCinema(accountId, getWorkflowRepository()))) {
+    return { ok: false, status: "forbidden", message: CINEMA_MANAGED_MESSAGE };
+  }
+  const { CueActionInputSchema, executeCueAction } = await import("../lib/cue/execute-action");
   const parsed = CueActionInputSchema.safeParse(input);
   if (!parsed.success || (parsed.data.action !== "acquire_movie" && parsed.data.action !== "replace_source")) {
     return { ok: false, status: "invalid", message: "操作参数无效" };
@@ -947,6 +983,7 @@ export async function restoreFreeLlmAction(): Promise<PushSettingsActionResult> 
     } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
     resolvedAccountId = accountId;
     previousBaseUrl = await repository.getAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY);
     // baseURL 走与 saveLlmConfigAction 相同的 normalize，保证写库值与
@@ -990,6 +1027,7 @@ export async function saveTmdbApiKeyAction(apiKey: string): Promise<PushSettings
     );
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
     // Blank submit keeps the stored key (the form never echoes it back).
     const trimmed = apiKey.trim();
     if (trimmed) {
@@ -1007,11 +1045,10 @@ export async function clearTmdbApiKeyAction(): Promise<PushSettingsActionResult>
     const { getWorkflowRepository, requireAuthenticatedAccountId, TMDB_API_KEY_SETTING_KEY } = await import(
       "../lib/workflow-runtime"
     );
-    await getWorkflowRepository().setAccountSetting(
-      await requireAuthenticatedAccountId(),
-      TMDB_API_KEY_SETTING_KEY,
-      "",
-    );
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
+    await repository.setAccountSetting(accountId, TMDB_API_KEY_SETTING_KEY, "");
     return { success: true };
   } catch (error) {
     return { success: false, message: `清除失败：${String(error)}` };
@@ -1037,6 +1074,7 @@ export async function saveAssrtTokenAction(token: string): Promise<PushSettingsA
       throw err;
     }
     const repository = getWorkflowRepository();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
     const trimmed = token.trim();
     if (trimmed) {
       await repository.setAccountSetting(accountId, ASSRT_TOKEN_SETTING_KEY, trimmed);
@@ -1065,7 +1103,9 @@ export async function clearAssrtTokenAction(): Promise<PushSettingsActionResult>
       }
       throw err;
     }
-    await getWorkflowRepository().setAccountSetting(accountId, ASSRT_TOKEN_SETTING_KEY, "");
+    const repository = getWorkflowRepository();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
+    await repository.setAccountSetting(accountId, ASSRT_TOKEN_SETTING_KEY, "");
     return { success: true };
   } catch (error) {
     return { success: false, message: `清除失败：${String(error)}` };
@@ -1090,9 +1130,11 @@ export async function saveSubdlApiKeyAction(apiKey: string): Promise<PushSetting
       }
       throw err;
     }
+    const repository = getWorkflowRepository();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
     const trimmed = apiKey.trim();
     if (trimmed) {
-      await getWorkflowRepository().setAccountSetting(accountId, SUBDL_API_KEY_SETTING_KEY, trimmed);
+      await repository.setAccountSetting(accountId, SUBDL_API_KEY_SETTING_KEY, trimmed);
     }
     return { success: true };
   } catch (error) {
@@ -1118,7 +1160,9 @@ export async function clearSubdlApiKeyAction(): Promise<PushSettingsActionResult
       }
       throw err;
     }
-    await getWorkflowRepository().setAccountSetting(accountId, SUBDL_API_KEY_SETTING_KEY, "");
+    const repository = getWorkflowRepository();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
+    await repository.setAccountSetting(accountId, SUBDL_API_KEY_SETTING_KEY, "");
     return { success: true };
   } catch (error) {
     return { success: false, message: `清除失败：${String(error)}` };
@@ -1144,6 +1188,7 @@ export async function saveProwlarrConfigAction(input: {
     const { normalizeDiscoveryBaseUrl } = await import("@media-track/workflow");
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
     const trimmedBaseURL = input.baseURL.trim();
     const apiKey = input.apiKey.trim();
 
@@ -1176,7 +1221,10 @@ export async function clearProwlarrConfigAction(): Promise<PushSettingsActionRes
       return { success: false, message: "请先登录后再修改 Prowlarr 搜索源配置。" };
     }
     const { getWorkflowRepository, requireAuthenticatedAccountId, writeAccountProwlarrConfig } = await import("../lib/workflow-runtime");
-    await writeAccountProwlarrConfig(getWorkflowRepository(), await requireAuthenticatedAccountId(), { baseURL: "", apiKey: "" });
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
+    await writeAccountProwlarrConfig(repository, accountId, { baseURL: "", apiKey: "" });
     return { success: true };
   } catch (error) {
     return { success: false, message: `清除失败：${String(error)}` };
@@ -1207,6 +1255,7 @@ export async function saveJevConfigAction(input: {
     const { sameLlmOrigin } = await import("../lib/llm-endpoint-guard");
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
     // 留空 = 沿用当前**生效**的配置(account → 全局 → env) —— 与表单上「已设置」
     // 占位符同一条规则。只读 account 行的话,一个存在于全局作用域或 env 的 key
     // 会在这里被判成「没有 key」;而 enabled/health 只有这个 action 会写,于是
@@ -1307,6 +1356,7 @@ export async function clearJevConfigAction(): Promise<PushSettingsActionResult> 
     } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
     for (const key of [JEV_API_KEY_SETTING_KEY, JEV_BASE_URL_SETTING_KEY, JEV_HEALTH_SETTING_KEY, JEV_PROBED_FOR_SETTING_KEY, JEV_MODEL_SETTING_KEY]) {
       await repository.setAccountSetting(accountId, key, "");
     }
@@ -1328,6 +1378,7 @@ export async function setJevPrefilterEnabledAction(enabled: boolean): Promise<Pu
     );
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
     await repository.setAccountSetting(accountId, JEV_PREFILTER_ENABLED_SETTING_KEY, enabled ? "1" : "0");
     return { success: true };
   } catch (error) {
@@ -1340,10 +1391,11 @@ export async function testPushNotificationAction(
 ): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { getAccountScopedSettings, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const { getAccountScopedSettings, getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     const { createPinnedEndpointFetch, validatePushChannelInput } = await import("../lib/llm-endpoint-guard");
     const accountId = await requireAuthenticatedAccountId();
+    if (!(await canManageCinema(accountId, getWorkflowRepository()))) return cinemaManagedFailure;
     const isOwner = await resolveCurrentIsOwner();
     const { sendPushNotifications } = await import("@media-track/workflow");
 
@@ -1413,7 +1465,10 @@ export async function setAgentMemoryEnabledAction(enabled: boolean): Promise<Pus
   try {
     const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const { AGENT_MEMORY_ENABLED_SETTING_KEY } = await import("../lib/agent-memory-server");
-    await getWorkflowRepository().setAccountSetting(await requireAuthenticatedAccountId(), AGENT_MEMORY_ENABLED_SETTING_KEY, enabled ? "1" : "0");
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
+    await repository.setAccountSetting(accountId, AGENT_MEMORY_ENABLED_SETTING_KEY, enabled ? "1" : "0");
     return { success: true };
   } catch (error) {
     return { success: false, message: `保存失败：${String(error)}` };
@@ -1425,7 +1480,10 @@ export async function deleteAgentMemoryAction(address: MemoryAddressInput, name:
   try {
     const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const { deleteMemoryFromUi } = await import("../lib/agent-memory-server");
-    const result = await deleteMemoryFromUi(getWorkflowRepository(), await requireAuthenticatedAccountId(), address, name);
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
+    const result = await deleteMemoryFromUi(repository, accountId, address, name);
     return result.success ? { success: true } : { success: false, message: result.message };
   } catch (error) {
     return { success: false, message: `删除没成功：${String(error)}` };
@@ -1694,6 +1752,7 @@ export async function saveMediaServerSettingsAction(
     const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
 
     const urlEntries: Array<[string | undefined, string, string, boolean]> = [
       [input.embyUrl, MEDIA_SERVER_SETTING_KEYS.embyUrl, "Emby 地址", false],
@@ -1847,6 +1906,7 @@ export async function clearMediaServerChannelAction(
     const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
     const accountId = await requireAuthenticatedAccountId();
+    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
 
     if (channel === "emby") {
       await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.embyUrl, "");
@@ -1877,8 +1937,9 @@ export async function testMediaServerRefreshAction(
     }
     const { MEDIA_SERVER_SETTING_KEYS, refreshConfiguredMediaServers } = await import("@media-track/workflow");
     const { sameLlmOrigin } = await import("../lib/llm-endpoint-guard");
-    const { getAccountScopedSettings, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const { getAccountScopedSettings, getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const accountId = await requireAuthenticatedAccountId();
+    if (!(await canManageCinema(accountId, getWorkflowRepository()))) return cinemaManagedFailure;
     const scoped = getAccountScopedSettings(accountId);
     if (draft) {
       const checks: Array<{

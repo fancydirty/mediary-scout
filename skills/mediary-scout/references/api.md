@@ -10,11 +10,11 @@ GET 返回脱敏配置。PUT 只传要改的字段，成功返回 `{updated, con
 |---|---|
 | `qualityPreference` | `high` 或 `medium`，不是 `4K` / `1080p` |
 | `selectionPreference` / `preferredLanguage` | 选源要求文本 / 首选语言字符串 |
-| `dailySweepTime` | 实例巡检时间，`HH:MM`（00:00–23:59） |
+| `dailySweepTime` | 首个追更时间，`HH:MM`（北京时间）。修改后保留其他时段并重新排序，时段重复返回 400 |
 | `llm` / `prowlarr` | `llm.{baseURL,modelId,apiKey}`；`prowlarr.{baseURL,apiKey}`。切换服务 origin 时旧密钥不会沿用 |
 | `tmdbApiKey` / `push` | TMDB 密钥；`push` 支持 `bark`、`serverchan`、`wecom`、`webhook` |
 | `storages` **只读** | 条目为 `{id,brand,name}`，不含网盘凭据 |
-| `connectors` **只读** | 条目含 `id`、`baseUrl`、`enabled`、`manifest.capabilities`（`media` / `subtitles`）、`hasToken`，可含 `lastHealth`；不含 bearer token。去「设置 → AI 与服务 → 资源连接器」管理 |
+| `connectors` **只读** | 条目含 `id`、`baseUrl`、`enabled`、`manifest.capabilities`（`media` / `subtitles`）、`hasToken`，可含 `lastHealth`。去主机的「设置 → 网盘与片源 → 资源连接器」管理 |
 
 不要把 GET 结果当 PUT 模板。秘密字段的非空值显示为 `***` 或 `***` 加末四位；PUT 拒绝含 `***` 的秘密值。仅在用户明确提供新值时写入。遇 `400 {error,field}` 按字段修正；多字段写入不是整体事务，重试前先 GET 确认。
 
@@ -41,11 +41,11 @@ GET 返回脱敏配置。PUT 只传要改的字段，成功返回 `{updated, con
 
 - `GET library[?storageId=…]` → `{count,items}`。每项含 `title, tmdbId, type, year, seasonNumber, status, totalEpisodes, obtainedCount, missingAired, connectedStorageId`；`missingAired` 只列已播未得集号。
 - `GET activity[?limit=20]` → `{active,recent}`。`active` 为用户可见的活跃任务，`recent` 为近期通知而非已完成任务列表；`limit` 只限制通知（默认 20，上限 100）。
-- `POST patrol`（无需 body）→ `{outcomes,…}`。强制巡检跳过定时限制；遇更新暂停时返回 `skipped: "update_in_progress"`。
+- `POST patrol`（无需 body）→ `{outcomes,…}`。立即巡检跳过定时限制。返回 `skipped: "not_primary"` 说明本机没有执行资格，`skipped: "update_in_progress"` 表示正在更新。
 
 ## 通用错误
 
 - `404 {"error":"not found"}`：token 未配置，整个 API 隐身；与 `acquire` 的 `status: "not_found"` 不同。
 - `401`：Bearer 头缺失或 token 不匹配。重新读取发现文件；Docker 检查实例与文件的 token 是否一致，不要回显密钥。
-- `403`：demo 禁止写操作（`PUT config`、`POST acquire/patrol`）；GET 仍需正常鉴权。
+- `403`：demo 禁止写操作。观影设备和备机只能修改 `qualityPreference`、`selectionPreference` 和 `preferredLanguage`，请求包含主机管理字段时整批拒绝。
 - `400`：检查 JSON、配置字段或获取参数（`query` 和 `tmdbId` 不能同时缺失）。

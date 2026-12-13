@@ -35,7 +35,7 @@ async function resolveOptionalModel(accountId: string): Promise<LanguageModel | 
       ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
       ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
       providerName: "mediary-cue-memory",
-      ssrfPolicy: {
+      ssrfPolicy: llmCfg.ssrfPolicy ?? {
         blockPrivateAndLoopback: !isOwner,
         requireHttps: !isOwner,
       },

@@ -488,31 +488,19 @@ export function CompanionChannelsSection() {
   })();
 
   return (
-    <section id="companion-channels" className="m2-card m2-form-col scroll-mt-20">
-      <div className="mb-5">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <h2 className="m2-card-title">影伴远程通道</h2>
-          <span className="m2-badge text-[11px]">
-            双向对话 · 免公网端口
-          </span>
-        </div>
-        <p className="m2-card-note">
-          在微信或 Telegram 里直接和影伴聊片、查追更进度、一键确认入库或补字幕；聊天记录与网页端「影伴」同一条主线实时同步，仅限主人本人使用。
-        </p>
-      </div>
-
+    <section className="m2-form-col pb-4">
       {loading ? (
         <div className="h-24 animate-pulse rounded-xl bg-[var(--m2-paper-2)]" />
       ) : (
-        <div className="grid gap-4 lg:grid-cols-2">
+        <div className="divide-y divide-rule-subtle">
           {/* ---- WeChat Card ---- */}
-          <div className="flex flex-col justify-between rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)]/70 p-4 sm:p-5">
+          <div className="flex flex-col justify-between gap-2 py-5">
             <div>
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <h3 className="m-0 text-sm font-semibold text-[var(--m2-ink)]">微信影伴</h3>
                   <p className="mt-1 text-xs leading-relaxed text-[var(--m2-ink-3)]">
-                    手机微信扫码即用，入库/换源前通过回复「确认」安全拍板
+                    用微信扫码，随时和影伴对话。
                   </p>
                 </div>
                 <span className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${wxStatusBadge.cls}`}>
@@ -679,13 +667,13 @@ export function CompanionChannelsSection() {
           </div>
 
           {/* ---- Telegram Card ---- */}
-          <div className="flex flex-col justify-between rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)]/70 p-4 sm:p-5">
+          <div className="flex flex-col justify-between gap-2 py-5">
             <div>
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <h3 className="m-0 text-sm font-semibold text-[var(--m2-ink)]">Telegram 影伴</h3>
                   <p className="mt-1 text-xs leading-relaxed text-[var(--m2-ink-3)]">
-                    支持电影海报与一键确认按钮，通过配对码严格锁定主人账号
+                    用配对码关联你的 Telegram 账号。
                   </p>
                 </div>
                 <span className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${tgStatusBadge.cls}`}>

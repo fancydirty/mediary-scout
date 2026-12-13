@@ -14,19 +14,21 @@ import { CONFIG_KEY, Projection } from "./projection";
 import { DRIVE_MODES_KEY } from "./drive-policy";
 import {
   canCurrentDeviceRunScheduledPatrol, canStartMediarySyncWorkflowRun, canStartMediarySyncWorkflowRunUnderLock,
-  cancelMediarySyncOrder, dismissMediarySyncNotice,
+  cancelMediarySyncOrder, changeMediaryCinema, dismissMediarySyncNotice,
   enableMediarySync, evictMediarySyncDevice, getSyncStatusSnapshot, isMediarySyncQuarantined, pairMediarySync,
   reconcileMediarySyncOrdersNow, runMediarySyncNow, setMediarySyncDriveMode, unlinkMediarySync, withMediarySyncAccountLock,
 } from "./index";
 import { localTicket } from "./acquisition-router";
-import { queueCandidateSeries, queueCandidateTracking, queueReplaceForWork, enqueueMediaryUrgentReplaceRequests, executeMediarySyncAcquisition } from "../workflow-runtime";
+import { getAccountScopedSettings, resolveAgentModelConfig, queueCandidateSeries, queueCandidateTracking, queueReplaceForWork, enqueueMediaryUrgentReplaceRequests, executeMediarySyncAcquisition } from "../workflow-runtime";
 import { queueRemainingSeasons } from "../library-catalog";
 import { loadCueSyncTelemetrySection } from "../cue/sync-telemetry";
 
 vi.mock("server-only", () => ({}));
-const state = vi.hoisted(() => ({ repo: null as null | (() => WorkflowRepository), account: null as null | (() => string) }));
+const state = vi.hoisted(() => ({ sourceReachable: true, repo: null as null | (() => WorkflowRepository), account: null as null | (() => string) }));
 vi.mock("@media-track/workflow", async importOriginal => ({
   ...await importOriginal<typeof import("@media-track/workflow")>(),
+  probeConnectorManifest: async () => state.sourceReachable
+    ? { ok: true, manifest: { capabilities: { media: ["115"] } } } : { ok: false, reason: "unreachable" },
   // Every production entrypoint sees its own replica, even across concurrent awaits.
   createSqliteWorkflowRepository: () => new Proxy({}, {
     get(_target, key) {
@@ -52,6 +54,7 @@ const secretKey = (id: string) => `discovery:v1:secret:${id}`;
 const cleanup: Array<() => void> = [];
 
 beforeEach(() => {
+  state.sourceReachable = true;
   state.repo = () => store.getStore()!.repo;
   state.account = () => store.getStore()!.accountId;
   vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
@@ -86,8 +89,13 @@ function replicas(options?: Parameters<typeof workerFixture>[1]) {
     return { repo, sql, accountId, run, label,
       cycle: () => run(() => runMediarySyncNow(accountId)),
       status: (probeRemote = false) => run(() => getSyncStatusSnapshot(accountId, { probeRemote })),
-      pair: (keyOrUri: string, role: "primary" | "follower" = "follower") => run(() => pairMediarySync({ accountId, keyOrUri, deviceLabel: label, role })),
-      enable: () => run(() => enableMediarySync({ accountId, deviceLabel: label })),
+      pair: (keyOrUri: string, role: "primary" | "follower" = "follower") => run(async () => pairMediarySync({
+        accountId, keyOrUri, deviceLabel: label, role, confirmMerge: true,
+        driveModes: Object.fromEntries((await repo.listConnectedStorages(accountId)).map(d => [d.id, "synced" as const])),
+      })),
+      enable: () => run(async () => enableMediarySync({ accountId, deviceLabel: label,
+        driveModes: Object.fromEntries((await repo.listConnectedStorages(accountId)).map(d => [d.id, "synced" as const])),
+      })),
       raw: () => repo.getAccountSetting(accountId, CONFIG_KEY),
       active: () => repo.listActiveWorkflowRuns({ accountId, connectedStorageId: null }),
       storage: async () => (await repo.listConnectedStorages(accountId))[0]!.id,
@@ -135,6 +143,17 @@ async function configure(a: Replica, publicConnector = false) {
   return items;
 }
 
+async function assignStandby(host: Replica, standby: Replica, invite: string) {
+  expect(await standby.pair(invite)).toMatchObject({ ok: true });
+  expect(await standby.cycle()).toMatchObject({ ok: true });
+  expect(await host.cycle()).toMatchObject({ ok: true });
+  const { cinema } = await host.status();
+  const { deviceId } = await standby.status();
+  expect(await host.run(() => changeMediaryCinema({ operation: "standby", deviceId, enabled: true,
+    revision: cinema!.rev, accountId: host.accountId }))).toMatchObject({ ok: true });
+  expect(await standby.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "standby" } });
+}
+
 async function replacementWork(a: Replica) {
   const drive = await a.storage();
   const work = { accountId: a.accountId, drive, titleKey: title.id };
@@ -164,6 +183,280 @@ async function foundTicket(replica: Replica, key?: string): Promise<AcquireTicke
 }
 
 describe("Mediary sync group across real SQLite replicas", () => {
+  it("never creates a group from a stale form that omits a local drive's sharing choice", async () => {
+    await fc.assert(fc.asyncProperty(fc.constantFrom("pan115", "pan123", "tianyi", "uc", "quark", "guangya"), async provider => {
+      const { replica, fetch } = replicas();
+      const a = replica("新主机");
+      await configure(a);
+      await a.repo.upsertConnectedStorage({ id: "another", provider, providerUid: "another", accountId: a.accountId,
+        payload: {}, createdAt: new Date().toISOString() });
+      const result = await a.run(() => enableMediarySync({ accountId: a.accountId, driveModes: { ["cs_" + a.accountId]: "synced" } }));
+      expect(result).toMatchObject({ ok: false, code: "drive_consent_required" });
+      expect(await a.raw()).toBeNull();
+      expect(fetch).not.toHaveBeenCalled();
+    }), { numRuns: 6, examples: [["pan115"], ["pan123"], ["tianyi"], ["uc"], ["quark"], ["guangya"]] });
+  });
+
+  it("joining can never confer management, even with a stale role form", async () => {
+    await fc.assert(fc.asyncProperty(fc.constantFrom("primary" as const, "follower" as const), async requested => {
+      const { replica } = replicas();
+      const a = replica("客厅"), b = replica("书房");
+      await configure(a);
+      const uri = await enable(a);
+      expect(await a.cycle()).toMatchObject({ ok: true });
+      expect(await b.pair(uri, requested)).toMatchObject({ ok: true, status: { role: "follower" } });
+      expect(await b.cycle()).toMatchObject({ ok: true });
+      const { updateMediarySyncRole, rotateMediarySyncKey, revealMediarySyncPairing } = await import("./index");
+      const forbidden = { ok: false, code: "host_required" };
+      expect(await b.run(() => updateMediarySyncRole({ accountId: b.accountId, role: "primary" }))).toMatchObject(forbidden);
+      expect(await b.run(() => updateMediarySyncRole({ accountId: b.accountId, serverUrl: "https://another.test" }))).toMatchObject(forbidden);
+      expect(await b.run(() => evictMediarySyncDevice({ accountId: b.accountId, deviceId: "other" }))).toMatchObject(forbidden);
+      expect(await b.run(() => revealMediarySyncPairing(b.accountId))).toMatchObject(forbidden);
+      expect(await b.run(() => rotateMediarySyncKey({ accountId: b.accountId }))).toMatchObject(forbidden);
+      expect(await b.run(() => unlinkMediarySync({ accountId: b.accountId, wipeRemoteVault: true }))).toMatchObject(forbidden);
+      expect(await b.run(() => updateMediarySyncRole({ accountId: b.accountId, deviceLabel: "我的电脑" })))
+        .toMatchObject({ ok: true, status: { deviceLabel: "我的电脑" } });
+      expect(await b.run(() => unlinkMediarySync({ accountId: b.accountId }))).toMatchObject({ ok: true });
+      expect(await a.cycle()).toMatchObject({ ok: true });
+    }), { numRuns: 2, examples: [["primary"], ["follower"]] });
+  });
+
+  it("moves authority once, adopts the host schedule and public model, and rejects a stale second handoff", async () => {
+    const { replica } = replicas();
+    const a = replica("Mac"), b = replica("家里的 NAS"), c = replica("另一台电脑");
+    await configure(a, true);
+    await a.repo.setAccountSetting(a.accountId, "llm_base_url", "https://model.example.com/v1");
+    await a.repo.setAccountSetting(a.accountId, "llm_model_id", "test-model");
+    await a.repo.setAccountSetting(a.accountId, "llm_api_key", "group-bound-key");
+    await a.repo.setSetting("daily_sweep_times", '["07:12","14:05"]');
+    await b.repo.setSetting("daily_sweep_times", '["23:00"]');
+    await b.repo.setAccountSetting(b.accountId, "llm_api_key", "stale-local-key");
+    const uri = await enable(a);
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    for (const d of [b, c]) {
+      expect(await d.pair(uri)).toMatchObject({ ok: true });
+      expect(await d.cycle()).toMatchObject({ ok: true });
+    }
+    const model = (d: Replica) => resolveAgentModelConfig(getAccountScopedSettings(d.accountId, d.repo), { NODE_ENV: "test" });
+    const shared = { source: "synced", baseURL: "https://model.example.com/v1", modelId: "test-model",
+      apiKey: "group-bound-key", ssrfPolicy: { blockPrivateAndLoopback: true, requireHttps: true } };
+    expect(await model(b)).toEqual(shared);
+    expect(await b.repo.getAccountSetting(b.accountId, "llm_api_key")).toBe("stale-local-key");
+    await a.cycle();
+    const revision = (await a.status()).cinema!.rev;
+    const transfer = (deviceId: string) => a.run(() => changeMediaryCinema({ operation: "transfer", deviceId, revision, accountId: a.accountId }));
+    const bId = (await b.status()).deviceId, cId = (await c.status()).deviceId;
+    const [one, two] = await Promise.all([transfer(bId), transfer(cId)]);
+    expect(one).toMatchObject({ ok: true, status: { cinemaRole: "viewer", patrolLease: { active: false } } });
+    expect(two.ok).toBe(false);
+    expect(await b.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "host", patrolLease: { holderIsSelf: true } } });
+    expect(await b.repo.getSetting("daily_sweep_times")).toBe('["07:12","14:05"]');
+    expect(await model(b)).toEqual(shared);
+    await b.cycle();
+    for (const d of [a, c]) {
+      expect(await d.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "viewer", cinema: { hostId: bId } } });
+      expect(await model(d)).toEqual(shared);
+      expect(await d.run(() => canCurrentDeviceRunScheduledPatrol(d.accountId))).toMatchObject({ allowed: false });
+    }
+    await b.repo.setAccountSetting(b.accountId, "llm_base_url", "http://192.168.0.2:1234/v1");
+    await b.repo.setAccountSetting(b.accountId, "llm_model_id", "local-model");
+    await b.cycle();
+    await c.cycle();
+    expect(await model(c)).toMatchObject({ source: "free-preset" });
+    expect((await model(c)).apiKey).toBeUndefined();
+    expect(await b.run(() => evictMediarySyncDevice({ accountId: b.accountId, deviceId: cId }))).toMatchObject({ ok: true });
+    expect(await c.cycle()).toMatchObject({ ok: false, code: "device_evicted" });
+  });
+
+  it("recovers an offline host with the saved key and fences returning owners and stale recoveries", async () => {
+    const { replica } = replicas();
+    const a = replica("旧主机"), b = replica("新主机"), c = replica("第三台电脑");
+    await configure(a, true);
+    const uri = await enable(a);
+    await a.cycle();
+    for (const d of [b, c]) {
+      expect(await d.pair(uri)).toMatchObject({ ok: true });
+      expect(await d.cycle()).toMatchObject({ ok: true });
+    }
+    const revision = (await b.status()).cinema!.rev;
+    const recover = (d: Replica, keyOrUri: string) => d.run(() => changeMediaryCinema({ operation: "recover", keyOrUri, revision, accountId: d.accountId }));
+    expect(await recover(b, uri)).toMatchObject({ ok: false, code: "host_online" });
+    advance(PRESENCE_ONLINE_WINDOW_MS + 1);
+    expect(await recover(b, "invalid")).toMatchObject({ ok: false, code: "invalid_key" });
+    expect(await recover(b, uri)).toMatchObject({ ok: true, status: { cinemaRole: "host" } });
+    expect(await recover(c, uri)).toMatchObject({ ok: false, code: "cinema_changed" });
+    expect(await a.run(() => unlinkMediarySync({ accountId: a.accountId, wipeRemoteVault: true }))).toMatchObject({ ok: false, code: "host_required" });
+    expect(await a.run(() => canCurrentDeviceRunScheduledPatrol(a.accountId))).toMatchObject({ allowed: false });
+    expect(await a.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "viewer" } });
+    expect(await b.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "host" } });
+    const oldId = (await a.status()).deviceId;
+    expect(await b.run(() => evictMediarySyncDevice({ accountId: b.accountId, deviceId: oldId }))).toMatchObject({ ok: true });
+    expect(await a.cycle()).toMatchObject({ ok: false, code: "device_evicted" });
+  });
+
+  it("discards a former host's in-flight configuration batch after recovery without losing ordinary edits", async () => {
+    const { replica, fixture, fetch } = replicas();
+    const a = replica("旧主机"), b = replica("接手机");
+    await configure(a, true);
+    const invite = await enable(a);
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(await b.pair(invite)).toMatchObject({ ok: true });
+    expect(await b.cycle()).toMatchObject({ ok: true });
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    const revision = (await b.status()).cinema!.rev;
+    // Pause after the last pull, but before D1 sees the mutation. The local
+    // drive removal must not be applied after the new host takes over.
+    a.sql.prepare("DELETE FROM connected_storages WHERE account_id=?").run(a.accountId);
+    await a.repo.setAccountSetting(a.accountId, "patrol_paused_tv_ids", "[1396]");
+    let recovered = false;
+    fetch.mockImplementation(async (...args) => {
+      if (!recovered && String(args[0]).endsWith("/records:batch") && state.account!() === a.accountId) {
+        recovered = true;
+        advance(PRESENCE_ONLINE_WINDOW_MS + 1);
+        expect(await b.run(() => changeMediaryCinema({ operation: "recover", accountId: b.accountId, keyOrUri: invite, revision })))
+          .toMatchObject({ ok: true, status: { cinemaRole: "host" } });
+      }
+      return fixture.transport(...args);
+    });
+    await a.cycle();
+    expect(recovered).toBe(true);
+    expect(await b.cycle()).toMatchObject({ ok: true });
+    expect(await b.repo.listConnectedStorages(b.accountId)).toHaveLength(1);
+    expect(await a.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "viewer" } });
+    expect(await b.cycle()).toMatchObject({ ok: true });
+    expect(await b.repo.listConnectedStorages(b.accountId)).toHaveLength(1);
+    expect(await b.repo.getAccountSetting(b.accountId, "patrol_paused_tv_ids")).toBe("[1396]");
+    // The superseded edit must not linger locally and spring back into
+    // existence when the previous machine is deliberately promoted again.
+    expect(await a.repo.listConnectedStorages(a.accountId)).toHaveLength(1);
+    const returning = (await a.status()).deviceId;
+    const current = (await b.status()).cinema!.rev;
+    expect(await b.run(() => changeMediaryCinema({ operation: "transfer", accountId: b.accountId,
+      deviceId: returning, revision: current }))).toMatchObject({ ok: true });
+    expect(await a.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "host" } });
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(await b.cycle()).toMatchObject({ ok: true });
+    expect(await b.repo.listConnectedStorages(b.accountId)).toHaveLength(1);
+  });
+
+  it("keeps standby assignments within the live roster across evictions and departures", async () => {
+    await fc.assert(fc.asyncProperty(fc.boolean(), async evicted => {
+      const { replica } = replicas();
+      const a = replica("主机"), old = replica("旧备机"), replacement = replica("新备机");
+      const invite = await enable(a);
+      await a.cycle();
+      await assignStandby(a, old, invite);
+      const { deviceId } = await old.status();
+      const left = evicted
+        ? await a.run(() => evictMediarySyncDevice({ accountId: a.accountId, deviceId }))
+        : await old.run(() => unlinkMediarySync({ accountId: old.accountId }));
+      expect(left.ok).toBe(true);
+      expect(await a.cycle()).toMatchObject({ ok: true });
+      await assignStandby(a, replacement, invite);
+      expect((await a.status()).cinema?.standbyIds).toEqual([(await replacement.status()).deviceId]);
+    }), { numRuns: 2, examples: [[true], [false]] });
+  });
+
+  it("does not consume a ticket or patrol slot on a standby with a configured but unreachable source", async () => {
+    const { replica } = replicas();
+    const a = replica("主机"), b = replica("备机"), c = replica("观影电脑");
+    await configure(a, true);
+    const uri = await enable(a);
+    await a.cycle();
+    await assignStandby(a, b, uri);
+    await c.pair(uri);
+    state.sourceReachable = false;
+    advance(PRESENCE_ONLINE_WINDOW_MS + 1);
+    await c.cycle();
+    await c.track();
+    await b.cycle();
+    expect(await b.active()).toHaveLength(0);
+    expect(await b.ticket()).toMatchObject({ state: "queued", attempt: 0 });
+    expect(await b.run(() => canCurrentDeviceRunScheduledPatrol(b.accountId))).toMatchObject({ allowed: false });
+    state.sourceReachable = true;
+    advance(PRESENCE_ONLINE_WINDOW_MS + 1);
+    await b.cycle();
+    expect(await b.active()).toHaveLength(1);
+    expect(await b.ticket()).toMatchObject({ state: "claimed", attempt: 1 });
+    await a.cycle();
+    advance(ACQUIRE_TICKET_TTL_MS / 2 + 1);
+    await a.cycle();
+    await b.cycle();
+    expect(await b.ticket()).toMatchObject({ state: "claimed", attempt: 1 });
+    expect(await b.active()).toHaveLength(1);
+    expect(await a.active()).toHaveLength(0);
+  });
+
+  it("keeps the only order queued if the nominated spare has no home source", async () => {
+    const { replica } = replicas();
+    const a = replica("主机"), b = replica("备机"), c = replica("观影电脑");
+    await configure(a);
+    const uri = await enable(a);
+    await a.cycle();
+    await assignStandby(a, b, uri);
+    expect(await c.pair(uri)).toMatchObject({ ok: true });
+    advance(PRESENCE_ONLINE_WINDOW_MS + 1);
+    await c.cycle();
+    expect(await c.track()).toMatchObject({ status: "queued_waiting_for_peer" });
+    expect(await b.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "standby", patrolLease: { active: false } } });
+    expect(await b.run(() => canCurrentDeviceRunScheduledPatrol(b.accountId))).toMatchObject({ allowed: false });
+    expect(await b.active()).toHaveLength(0);
+    expect(await b.ticket()).toMatchObject({ state: "queued", attempt: 0 });
+    await a.cycle();
+    expect(await a.active()).toHaveLength(1);
+    expect(await a.ticket()).toMatchObject({ state: "claimed", attempt: 1 });
+  });
+
+  it("does not hand administration to a new arrival after the host left", async () => {
+    const { replica } = replicas();
+    const a = replica("影院"), b = replica("旧设备"), c = replica("新设备");
+    const invite = await enable(a);
+    await a.cycle();
+    await b.pair(invite); await b.cycle();
+    expect(await a.run(() => unlinkMediarySync({ accountId: a.accountId }))).toMatchObject({ ok: true });
+    await c.pair(invite); await c.cycle();
+    const revision = (await b.status()).cinema!.rev;
+    expect(await b.run(() => changeMediaryCinema({ operation: "recover", keyOrUri: invite, revision, accountId: b.accountId })))
+      .toMatchObject({ ok: true, status: { cinemaRole: "host" } });
+    const cId = (await c.status()).deviceId;
+    expect(await b.run(() => evictMediarySyncDevice({ deviceId: cId, accountId: b.accountId }))).toMatchObject({ ok: true });
+  });
+
+  it("preserves existing administration when a second v1 primary upgrades first", async () => {
+    const { replica } = replicas();
+    const a = replica("最初主机"), b = replica("旧版处理设备");
+    const invite = await enable(a);
+    await b.pair(invite);
+    const old = JSON.parse((await b.raw())!);
+    await b.repo.setAccountSetting(b.accountId, CONFIG_KEY, JSON.stringify({ ...old, role: "primary" }));
+    expect(await b.cycle()).toMatchObject({ ok: true });
+    expect(await a.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "host" } });
+    expect(await b.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "viewer" } });
+    const deviceId = (await b.status()).deviceId;
+    expect(await a.run(() => evictMediarySyncDevice({ deviceId, accountId: a.accountId }))).toMatchObject({ ok: true });
+  });
+
+  it("viewer changes cannot remove the cinema's drive or republish private settings", async () => {
+    const { replica } = replicas();
+    const a = replica("影院"), b = replica("观影设备");
+    const [, source] = await configure(a, true);
+    const uri = await enable(a);
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(await b.pair(uri)).toMatchObject({ ok: true });
+    expect(await b.cycle()).toMatchObject({ ok: true });
+    expect(await b.storage()).toBeTruthy();
+    b.sql.prepare("DELETE FROM connected_storages WHERE account_id=?").run(b.accountId);
+    await b.repo.setAccountSetting(b.accountId, registryKey, JSON.stringify({ v: 1, rev: 2, items: [] }));
+    await b.repo.setAccountSetting(b.accountId, "agent_memory_enabled", "0");
+    await b.repo.setAccountSetting(b.accountId, "patrol_paused_tv_ids", "[1396]");
+    expect(await b.cycle()).toMatchObject({ ok: true });
+    expect(await a.cycle()).toMatchObject({ ok: true });
+    expect(await a.repo.listConnectedStorages(a.accountId)).toHaveLength(1);
+    expect(await a.repo.getAccountSetting(a.accountId, registryKey)).toContain(source!.id);
+    expect(await a.repo.getAccountSetting(a.accountId, "agent_memory_enabled")).toBeNull();
+    expect(await a.repo.getAccountSetting(a.accountId, "patrol_paused_tv_ids")).toBe("[1396]");
+  });
+
   it("caps the roster at five, counts unprofiled slots, quarantines eviction, and rejoins with a fresh slot", async () => {
     const { replica } = replicas();
     const a = replica("主机"), x = replica("旧设备"), y = replica("新设备");
@@ -934,7 +1227,7 @@ describe("Mediary sync group across real SQLite replicas", () => {
     await Promise.all([configure(a), configure(b)]);
     const invite = await enable(a);
     await a.cycle();
-    await b.pair(invite, "primary");
+    await assignStandby(a, b, invite);
     await b.cycle();
     const result = await a.track();
     expect(result).toMatchObject({ status: "queued", workflowRunId: expect.any(String) });
@@ -972,7 +1265,7 @@ describe("Mediary sync group across real SQLite replicas", () => {
     await Promise.all([configure(a), configure(b)]);
     const invite = await enable(a);
     await a.cycle();
-    await b.pair(invite, "primary");
+    await assignStandby(a, b, invite);
     await b.cycle();
     expect(await a.track()).toMatchObject({ status: "queued" });
     const old = await foundTicket(a);
@@ -1007,7 +1300,10 @@ describe("Mediary sync group across real SQLite replicas", () => {
       const a = replica("主机甲"), b = replica("主机乙");
       await Promise.all([configure(a), configure(b)]);
       const invite = await enable(a);
-      await b.pair(invite, "primary");
+      await assignStandby(a, b, invite);
+      // Both devices have been asleep long enough to consider the other offline.
+      // The ticket, not an uncontested presence hint, must break this tie.
+      advance(PRESENCE_ONLINE_WINDOW_MS + 1);
       const [first, other] = swap ? [b, a] : [a, b];
       if (opponent !== "track") await reserveAnchor(other);
       const work = opponent === "track" ? null : await replacementWork(other);
@@ -1029,13 +1325,60 @@ describe("Mediary sync group across real SQLite replicas", () => {
     const a = replica("主机甲"), b = replica("主机乙");
     await Promise.all([configure(a), configure(b)]);
     const invite = await enable(a);
-    await b.pair(invite, "primary");
+    await assignStandby(a, b, invite);
     await reserveAnchor(b);
     expect(await a.track()).toMatchObject({ status: "queued" });
     const work = await replacementWork(b);
     expect(await b.run(() => enqueueMediaryUrgentReplaceRequests(b.repo))).toBe(0);
     expect(await b.active()).toHaveLength(0);
     expect(await b.repo.listUserMessages(work)).toMatchObject([{ urgent: true, status: "pending" }]);
+  });
+
+  it("honors the selected login when an existing computer joins, even with a newer standalone login", async () => {
+    await fc.assert(fc.asyncProperty(fc.boolean(), fc.integer({ min: 2, max: 100 }), async (retain, epoch) => {
+      const { replica } = replicas();
+      const host = replica("家庭影院"), viewer = replica("旧电脑");
+      await configure(host);
+      const invite = await enable(host);
+      await host.cycle();
+      const id = "viewer_115";
+      await viewer.repo.upsertConnectedStorage({ id, provider: "pan115", providerUid: "shared", accountId: viewer.accountId,
+        payload: { cookie: "own-login", meta: { credentialEpoch: epoch } }, createdAt: new Date().toISOString() });
+      await viewer.repo.setConnectedStorageStatus(id, "frozen", "old", new Date().toISOString());
+      expect(await viewer.run(() => pairMediarySync({ keyOrUri: invite, accountId: viewer.accountId,
+        confirmMerge: true, driveModes: { [id]: retain ? "local_override" : "synced" } }))).toMatchObject({ ok: true });
+      expect(await viewer.cycle()).toMatchObject({ ok: true });
+      expect(await viewer.repo.listConnectedStorages(viewer.accountId)).toMatchObject([{
+        id, status: retain ? "frozen" : "active", payload: { cookie: retain ? "own-login" : "local-fake" },
+      }]);
+      expect(await host.cycle()).toMatchObject({ ok: true });
+      expect(await host.repo.listConnectedStorages(host.accountId)).toMatchObject([{ payload: { cookie: "local-fake" } }]);
+    }), { numRuns: 4, examples: [[false, 98], [true, 100]] });
+  });
+
+  it("rejoins shared login despite a higher local epoch, without publishing a viewing device's login", async () => {
+    const { replica } = replicas();
+    const host = replica("影院"), viewer = replica("电脑");
+    await configure(host);
+    const uri = await enable(host);
+    await host.cycle();
+    await viewer.pair(uri);
+    await viewer.cycle();
+    const drive = (await viewer.repo.listConnectedStorages(viewer.accountId))[0]!;
+    const { canRefreshCinemaDrive } = await import("./access");
+    const login = () => canRefreshCinemaDrive(viewer.accountId, drive.id, viewer.repo);
+    const set = (credentialMode: "synced" | "local_override") => viewer.run(() =>
+      setMediarySyncDriveMode({ storageId: drive.id, credentialMode, accountId: viewer.accountId }));
+    expect(await login()).toBe(false);
+    expect(await set("local_override")).toMatchObject({ ok: true });
+    expect(await login()).toBe(true);
+    await viewer.repo.upsertConnectedStorage({ ...drive, payload: { cookie: "UID=private", meta: { credentialEpoch: 100 } } });
+    await viewer.cycle();
+    await host.cycle();
+    expect((await host.repo.listConnectedStorages(host.accountId))[0]?.payload).toMatchObject({ cookie: "local-fake" });
+    expect(await set("synced")).toMatchObject({ ok: true });
+    expect(await login()).toBe(false);
+    expect((await viewer.repo.listConnectedStorages(viewer.accountId))[0]?.payload).toMatchObject({ cookie: "local-fake" });
   });
 
   it("defaults all six drive credentials to synced and never overwrites an existing opt-out", async () => {
@@ -1078,5 +1421,101 @@ describe("Mediary sync group across real SQLite replicas", () => {
     expect(await a.cycle()).toMatchObject({ ok: true });
     expect(writeCount()).toBe(baseline + 2); // Patrol's revision-zero CAS discovery, then its renewal.
     expect(fetch.mock.calls.filter(([url]) => String(url).includes("/v1/vaults/")).every(([, init]) => new Headers(init?.headers).has("x-mediary-device"))).toBe(true);
+  });
+
+  it.each(["before TTL", "after TTL"] as const)(
+    "fences an unsynced deposed host (%s) and returns unstarted work once to the recovered host", async phase => {
+      const range = phase === "before TTL"
+        ? { min: PRESENCE_ONLINE_WINDOW_MS + 1, max: ACQUIRE_TICKET_TTL_MS - 1_000 }
+        : { min: ACQUIRE_TICKET_TTL_MS + 1, max: ACQUIRE_TICKET_TTL_MS + 180_000 };
+      await fc.assert(fc.asyncProperty(fc.boolean(), fc.boolean(), fc.integer(range), async (admitFirst, bCycleFirst, sleepMs) => {
+        const { replica } = replicas();
+        const a = replica("旧主机"), b = replica("新主机");
+        await configure(a, true);
+        const invite = await enable(a);
+        expect(await a.cycle()).toMatchObject({ ok: true });
+        expect(await b.pair(invite)).toMatchObject({ ok: true });
+        expect(await b.cycle()).toMatchObject({ ok: true });
+        expect(await a.cycle()).toMatchObject({ ok: true });
+        const tracked = await a.track();
+        if (!("workflowRunId" in tracked) || !tracked.workflowRunId) throw new Error("expected queued movie run");
+        const aRunId = tracked.workflowRunId;
+
+        advance(sleepMs);
+        expect(await b.run(async () => changeMediaryCinema({
+          operation: "recover", keyOrUri: invite, revision: (await b.status()).cinema!.rev, accountId: b.accountId,
+        }))).toMatchObject({ ok: true, status: { cinemaRole: "host" } });
+        if (bCycleFirst) expect(await b.cycle()).toMatchObject({ ok: true });
+
+        if (admitFirst) expect(await a.run(() => canStartMediarySyncWorkflowRun(a.accountId, aRunId))).toBe(false);
+        expect(await a.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "viewer" } });
+        if (!admitFirst) expect(await a.active()).toHaveLength(0);
+        expect(await a.run(() => canStartMediarySyncWorkflowRun(a.accountId, aRunId))).toBe(false);
+
+        const bId = (await b.status()).deviceId;
+        expect(await b.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "host" } });
+        const claimed = await foundTicket(b);
+        expect(claimed).toMatchObject({ state: "claimed", holderDeviceId: bId });
+        expect(await b.active()).toHaveLength(1);
+        expect(await a.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "viewer" } });
+        expect(await b.cycle()).toMatchObject({ ok: true });
+        expect(await b.active()).toHaveLength(1);
+        expect(await foundTicket(b)).toMatchObject({ state: "claimed", holderDeviceId: bId, claimNonce: claimed.claimNonce, attempt: claimed.attempt });
+        await b.settle();
+        expect(await a.cycle()).toMatchObject({ ok: true });
+        expect(await foundTicket(a)).toMatchObject({ state: "done" });
+      }), { numRuns: 8, examples: [[true, false, range.min], [false, false, range.min], [true, false, range.max], [false, true, range.min]] });
+    });
+
+  it("refuses to renew a standby's expired queued ticket when the host returns online, without double-dispatching live running work", async () => {
+    const tvKey = "acquire:115:shared:tv:1396";
+    await fc.assert(fc.asyncProperty(
+      fc.boolean(), fc.integer({ min: 150_000, max: 290_000 }), fc.integer({ min: 20_000, max: 100_000 }), fc.integer({ min: 1, max: 50_000 }),
+      async (admitFirst, staggerMs, hostLeadMs, pastMovieTtlMs) => {
+        const { replica } = replicas();
+        const a = replica("主机"), b = replica("备机");
+        await Promise.all([configure(a), configure(b)]);
+        const invite = await enable(a);
+        expect(await a.cycle()).toMatchObject({ ok: true });
+        await assignStandby(a, b, invite);
+        expect(await b.cycle()).toMatchObject({ ok: true });
+
+        advance(PRESENCE_ONLINE_WINDOW_MS + 1);
+        const movie = await b.track();
+        if (!("workflowRunId" in movie) || !movie.workflowRunId) throw new Error("expected standby movie queue");
+        const movieRunId = movie.workflowRunId;
+        advance(staggerMs);
+        const [bDrive, aDrive] = await Promise.all([b.storage(), a.storage()]);
+        const tv = await b.run(() => queueCandidateTracking(tvCandidate, bDrive, b.accountId));
+        if (tv.status !== "queued" || !tv.workflowRunId) throw new Error("expected standby tv queue");
+        const tvRunId = tv.workflowRunId;
+        expect(await b.run(() => canStartMediarySyncWorkflowRun(b.accountId, tvRunId))).toBe(true);
+        const tvSnap = (await b.repo.getWorkflowRunSnapshot(tvRunId, b.accountId))!;
+        await b.repo.saveWorkflowRunSnapshot({ ...tvSnap, keepCurrentEpisodes: true, workflowRun: { ...tvSnap.workflowRun, status: "running" } });
+        const tvInitialExpiry = (await foundTicket(b, tvKey)).expiresAt!;
+
+        advance(ACQUIRE_TICKET_TTL_MS - staggerMs - hostLeadMs);
+        expect(await a.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "host" } });
+        expect(await a.active()).toHaveLength(0);
+
+        advance(hostLeadMs + pastMovieTtlMs);
+        if (admitFirst) expect(await b.run(() => canStartMediarySyncWorkflowRun(b.accountId, movieRunId))).toBe(false);
+        expect(await b.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "standby" } });
+        if (!admitFirst) expect((await b.active()).map(r => r.workflowRun.id)).toEqual([tvRunId]);
+        expect((await foundTicket(b, tvKey)).expiresAt).toBeGreaterThan(tvInitialExpiry);
+        expect((await foundTicket(b)).expiresAt ?? 0).toBeLessThanOrEqual(Date.now());
+
+        const aId = (await a.status()).deviceId, bId = (await b.status()).deviceId;
+        expect(await a.cycle()).toMatchObject({ ok: true, status: { cinemaRole: "host" } });
+        expect(await a.run(() => queueCandidateTracking(tvCandidate, aDrive, a.accountId)))
+          .toMatchObject({ status: "already_running_on_peer", peer: { deviceId: bId } });
+        expect((await a.active()).map(r => r.title.tmdbId)).toEqual([title.tmdbId]);
+        expect(await foundTicket(a)).toMatchObject({ state: "claimed", holderDeviceId: aId });
+
+        for (const step of [150_000, 150_000]) { advance(step); await a.cycle(); await b.cycle(); }
+        expect((await a.active()).map(r => r.title.tmdbId)).toEqual([title.tmdbId]);
+        expect(await foundTicket(a, tvKey)).toMatchObject({ state: "claimed", holderDeviceId: bId, attempt: 1 });
+      },
+    ), { numRuns: 8, examples: [[true, 240_000, 60_000, 1], [false, 240_000, 60_000, 1]] });
   });
 });

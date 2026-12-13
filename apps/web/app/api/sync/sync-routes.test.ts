@@ -1,6 +1,7 @@
 import { NextRequest, connection } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SyncPairingReveal, SyncStatusSnapshot } from "../../../lib/sync-types";
+import { POST as cinema } from "./cinema/route";
 import { POST as driveMode } from "./drive-mode/route";
 import { POST as evictDevice } from "./evict-device/route";
 import { POST as cancelOrder } from "./cancel-order/route";
@@ -24,6 +25,7 @@ const mocks = vi.hoisted(() => ({
     revealMediarySyncPairing: vi.fn(),
     runMediarySyncNow: vi.fn(),
     updateMediarySyncRole: vi.fn(),
+    changeMediaryCinema: vi.fn(),
     setMediarySyncDriveMode: vi.fn(),
     unlinkMediarySync: vi.fn(),
     rotateMediarySyncKey: vi.fn(),
@@ -69,6 +71,7 @@ function request(path: string, body?: unknown, origin: string | null = ORIGIN, f
 }
 
 const mutations = [
+  { path: "cinema", handler: cinema, service: "changeMediaryCinema", input: { operation: "standby", revision: 1, deviceId: "nas", enabled: true }, output: ok },
   { path: "enable", handler: enable, service: "enableMediarySync", input: { serverUrl: "http://127.0.0.1:8787", deviceLabel: "客厅", role: "primary", driveModes: { cs_test: "local_override" } }, output: withReveal },
   { path: "pair", handler: pair, service: "pairMediarySync", input: { keyOrUri: pairing.pairingUri, role: "follower", deviceLabel: "移动端", driveModes: { "123:foo": "synced" } }, output: ok },
   { path: "reveal", handler: reveal, service: "revealMediarySyncPairing", input: undefined, output: withReveal },

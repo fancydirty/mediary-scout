@@ -62,7 +62,7 @@ export function CinemaPersistentShell({
   const pathname = usePathname();
   const [hasAttention, setAttention] = useState(false);
 
-  if (pathname?.startsWith("/login")) {
+  if (pathname?.startsWith("/login") || pathname === "/welcome") {
     return <>{children}</>;
   }
 

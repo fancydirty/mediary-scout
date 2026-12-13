@@ -5,6 +5,7 @@ import {
   probeModelToolCapability,
 } from "@media-track/workflow";
 import { FREE_LLM_PRESET, normalizeKiloModelId } from "@media-track/workflow/model-gate-shared";
+import { canManageCinema, CINEMA_MANAGED_MESSAGE } from "../../../../lib/sync/access";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
   getLlmPinnedFetchForTests,
@@ -15,6 +16,7 @@ import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
   getAccountScopedSettings,
   getCurrentAccountId,
+  getWorkflowRepository,
   resolveAgentModelConfig,
   resolveLlmProbeApiKey,
 } from "../../../../lib/workflow-runtime";
@@ -35,6 +37,7 @@ export async function POST(request: NextRequest) {
   if (!accountId || accountId === "acct_unauthenticated") {
     return NextResponse.json({ error: "请先登录" }, { status: 401 });
   }
+  if (!await canManageCinema(accountId, getWorkflowRepository())) return NextResponse.json({ error: CINEMA_MANAGED_MESSAGE }, { status: 403 });
 
   const body = (await request.json().catch(() => ({}))) as {
     baseURL?: string;

@@ -141,6 +141,7 @@ async function open(payload: MediaSheetResponse, target?: Partial<MediaSheetTarg
 function videoProps(node: ReactNode) {
   return find<{
     src: string; autoPlay: boolean; ref: RefObject<HTMLVideoElement>; onLoadedMetadata: (event: { currentTarget: HTMLVideoElement }) => void;
+    onEnded: () => void; onError: (event: { currentTarget: HTMLVideoElement }) => void;
   }>(node, ({ props }) => !!props.onLoadedMetadata)!.props;
 }
 function trackUrl(node: ReactNode) {
@@ -291,6 +292,81 @@ describe("Theater playback and acquisitions", () => {
     expect(media.src).toBe(props.url);
     videoProps(node).onLoadedMetadata({ currentTarget: media });
     expect(media.currentTime).toBe(71);
+  });
+
+  it("applies the saved rate at launch, keeps a temporary rate through reload, and resets it for the next episode", async () => {
+    window.localStorage.getItem = (key) => key === "mediary.webPlayer.subPrefs.v1" ? '{"speed":1.5}' : null;
+    click(await open(makePayload("tv")), "播放 · 第 1 季第 1 集");
+    const props = playerElement(renderSheet()).props;
+    const video = { src: "", currentTime: 71, duration: 240, textTracks: [], error: { code: 2 } } as unknown as HTMLVideoElement;
+    let tree = player.render(() => CinemaWebPlayer(props), node => { videoProps(node).ref.current = video; });
+    expect(video.playbackRate).toBe(1.5);
+    videoProps(tree).onLoadedMetadata({ currentTarget: video });
+    const speedButton = find<ComponentProps<"button">>(tree, ({ props }) => props.title === "切换倍速")!;
+    speedButton.props.onClick!({} as React.MouseEvent<HTMLButtonElement>);
+    expect(video.playbackRate).toBe(2);
+    tree = renderPlayer(props);
+    videoProps(tree).onError({ currentTarget: video });
+    await vi.advanceTimersByTimeAsync(1000);
+    tree = renderPlayer(props);
+    expect(video.src).toContain("_r=1");
+    video.currentTime = 0;
+    videoProps(tree).onLoadedMetadata({ currentTarget: video });
+    expect(video.playbackRate).toBe(2);
+    expect(video.currentTime).toBe(71);
+    props.nextEpisode!.onPlay();
+    const next = playerElement(renderSheet()).props;
+    videoProps(renderPlayer(next)).onLoadedMetadata({ currentTarget: video });
+    expect(video.playbackRate).toBe(1.5);
+  });
+
+  it("uses actual Chinese track metadata, honors manual selection and persists existing subtitle controls", async () => {
+    let raw = '{"subtitles":"zh","preferStyledAss":false,"size":"lg","speed":1.25,"autoplayNext":false}';
+    window.localStorage.getItem = (key) => key === "mediary.webPlayer.subPrefs.v1" ? raw : null;
+    window.localStorage.setItem = (key, value) => { if (key === "mediary.webPlayer.subPrefs.v1") raw = value; };
+    click(await open(makePayload("tv")), "播放 · 第 1 季第 1 集");
+    const props = playerElement(renderSheet()).props;
+    const chinese: MediaSheetSubtitle = { ...subtitle("chinese", 1), language: "zho-Hant" };
+    const fakeChinese = { ...subtitle("caption", 1, true), displayTitle: "中文字幕", language: "en" };
+    const bitmap: MediaSheetSubtitle = { ...chinese, id: "bitmap", ext: "sup", isDefault: true };
+    const withTracks = { ...props, subtitles: [fakeChinese, bitmap, chinese] };
+    const tree = renderPlayer(withTracks);
+    expect(trackUrl(tree)).toContain("chinese");
+    expect(find<ComponentProps<"div">>(tree, ({ props }) => props.className?.includes("text-[24px]") === true)).toBeDefined();
+    click(tree, "小");
+    expect(JSON.parse(raw)).toMatchObject({ subtitles: "zh", preferStyledAss: false, size: "sm", speed: 1.25, autoplayNext: false });
+    const turnOff = find<ComponentProps<"button">>(renderPlayer(withTracks), ({ type, props }) =>
+      type === "button" && Children.toArray(props.children).some(
+        child => isValidElement<ComponentProps<"span">>(child) && child.props.children === "关闭字幕",
+      ),
+    );
+    turnOff!.props.onClick!({} as React.MouseEvent<HTMLButtonElement>);
+    expect(trackUrl(renderPlayer(withTracks))).toBeUndefined();
+    player.unmount();
+    player = hookHarness();
+    expect(trackUrl(renderPlayer(withTracks))).toBeUndefined();
+    const manuallySelected = { ...withTracks, preferredSubSelection: { seq: 1, id: fakeChinese.id } };
+    renderPlayer(manuallySelected);
+    expect(trackUrl(renderPlayer(manuallySelected))).toContain("caption");
+    expect(JSON.parse(raw)).toMatchObject({ subtitles: "zh", disabled: false, size: "sm", speed: 1.25, autoplayNext: false });
+  });
+
+  it.each([true, false])("gates only episode auto-advance when autoplayNext is %s", async (autoplayNext) => {
+    window.localStorage.getItem = (key) => key === "mediary.webPlayer.subPrefs.v1" ? JSON.stringify({ autoplayNext }) : null;
+    click(await open(makePayload("tv")), "播放 · 第 1 季第 1 集");
+    const active = playerElement(renderSheet()).props;
+    const next = vi.fn();
+    const props = { ...active, nextEpisode: { ...active.nextEpisode!, onPlay: next } };
+    let tree = renderPlayer(props);
+    expect(videoProps(tree).autoPlay).toBe(true);
+    videoProps(tree).onEnded();
+    tree = renderPlayer(props);
+    expect(Boolean(find<ComponentProps<"button">>(tree, ({ type, props }) => type === "button" && props.children === "取消"))).toBe(autoplayNext);
+    for (let sec = 0; sec < 5; sec += 1) {
+      await vi.advanceTimersByTimeAsync(1000);
+      tree = renderPlayer(props);
+    }
+    expect(next).toHaveBeenCalledTimes(autoplayNext ? 1 : 0);
   });
 
   it("hot-swaps the movie from the hero radio at the live position, preserving captions and pause", async () => {

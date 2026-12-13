@@ -1162,7 +1162,7 @@ export async function generateCueEdition(
           ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
           ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
           providerName: EDITION_PROVIDER_NAME,
-          ssrfPolicy: { blockPrivateAndLoopback: false, requireHttps: false },
+          ssrfPolicy: llmCfg.ssrfPolicy ?? { blockPrivateAndLoopback: false, requireHttps: false },
         });
         const endpoint = URL.parse(llmCfg.baseURL ?? "");
         // Native MiMo reasoning can outlast the two short editorial deadlines.

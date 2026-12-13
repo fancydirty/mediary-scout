@@ -509,7 +509,7 @@ export class TelegramMuseBot {
       if (result.status === "created") {
         const msg = [
           "此影伴已开启主人专属保护。",
-          `请打开巡影「设置 → AI 与服务 → 影伴远程通道 → Telegram」点击批准配对码：<code>${result.entry.code}</code>`,
+          `请打开巡影「设置 → 影伴与隐私 → 微信与 Telegram」点击批准配对码：<code>${result.entry.code}</code>`,
           `你的数字 ID：<code>${escapeTelegramHtml(senderId)}</code>（1 小时内有效）。`,
         ].join("\n");
         await ctx.reply(msg, { parse_mode: "HTML" }).catch(() => undefined);

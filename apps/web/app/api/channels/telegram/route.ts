@@ -20,6 +20,7 @@ import {
 } from "../../../../lib/cue/channel-store";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import { getCurrentAccountId, getWorkflowRepository } from "../../../../lib/workflow-runtime";
+import { requireCinemaChannelHost } from "../cinema-access";
 
 async function requireAuthedAccount(): Promise<string | NextResponse> {
   if (isDemoMode()) {
@@ -50,6 +51,9 @@ export async function GET() {
   if (accountOrErr instanceof NextResponse) return accountOrErr;
 
   const repo = getWorkflowRepository();
+  const forbidden = await requireCinemaChannelHost(accountOrErr, repo);
+  if (forbidden) return forbidden;
+
   const cfg = await getTelegramConfig(repo, accountOrErr);
   return NextResponse.json(buildPublicTelegramState(cfg), {
     headers: { "Cache-Control": "no-store" },
@@ -65,6 +69,10 @@ export async function POST(request: NextRequest) {
   if (accountOrErr instanceof NextResponse) return accountOrErr;
   const accountId = accountOrErr;
 
+  const repo = getWorkflowRepository();
+  const forbidden = await requireCinemaChannelHost(accountId, repo);
+  if (forbidden) return forbidden;
+
   const body = (await request.json().catch(() => ({}))) as {
     action?: string;
     token?: string;
@@ -74,7 +82,6 @@ export async function POST(request: NextRequest) {
     userId?: string;
   };
 
-  const repo = getWorkflowRepository();
   const current = await getTelegramConfig(repo, accountId);
   const action = body.action ?? "save";
 
@@ -125,6 +132,9 @@ export async function POST(request: NextRequest) {
     if (!verified.ok) {
       return NextResponse.json({ error: verified.error }, { status: 400 });
     }
+
+    const postProbeForbidden = await requireCinemaChannelHost(accountId, repo);
+    if (postProbeForbidden) return postProbeForbidden;
 
     const nextEnabled = body.enabled !== undefined ? Boolean(body.enabled) : true;
     const updates = [
@@ -289,6 +299,9 @@ export async function DELETE(request: NextRequest) {
   const accountId = accountOrErr;
 
   const repo = getWorkflowRepository();
+  const forbidden = await requireCinemaChannelHost(accountId, repo);
+  if (forbidden) return forbidden;
+
   await Promise.all([
     repo.setAccountSetting(accountId, CHANNEL_TG_BOT_TOKEN_KEY, ""),
     repo.setAccountSetting(accountId, CHANNEL_TG_API_ROOT_KEY, ""),

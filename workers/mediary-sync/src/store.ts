@@ -89,12 +89,17 @@ export interface SyncStore {
     Promise<{ vault: Vault; rows: RecordRow[]; devices?: DeviceSlotRow[] } | null>;
   claimDevice(key: VaultKey, slot: string, now: number, expectedIncarnation?: string):
     Promise<{ incarnation: string; device: DeviceSlotRow; liveCount: number; devices: DeviceSlotRow[] } | null>;
+  offerLink(key: VaultKey, ownerSlot: string, incarnation: string, id: string, sealed: string, expiresAt: number): Promise<boolean>;
+  collectLink(id: string, now: number): Promise<string | null>;
+  handoff(key: VaultKey, input: { record: RecordInput; previousSlot: string; nextSlot: string; caller: string;
+    now: number; expectedIncarnation: string }): Promise<{ rev: number; seq: number } | null>;
   evictDevice(key: VaultKey, slot: string, now: number, callerSlot: string, expectedIncarnation: string): Promise<boolean>;
   listDevices(key: VaultKey, now: number): Promise<DeviceSlotRow[] | null>;
   isDeviceEvicted(vaultId: string, slot: string): Promise<boolean>;
   isDeviceLive(vaultId: string, slot: string): Promise<boolean>;
   chargeWrite(key: VaultKey, now: number): Promise<"ok" | "limited" | "unavailable">;
-  writeRecords(key: VaultKey, items: RecordInput[], now: number, expectedIncarnation?: string):
+  writeRecords(key: VaultKey, items: RecordInput[], now: number, expectedIncarnation?: string,
+    owner?: { slot: string; initialize: boolean }):
     Promise<{ incarnation: string; results: CasResult[] } | null>;
   getBlob(vaultId: string, blobId: string): Promise<BlobRow | null>;
   insertBlob(lock: VaultLock, blobId: string, size: number, now: number): Promise<boolean>;

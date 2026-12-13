@@ -44,7 +44,7 @@ async function buildLlm(repo: WorkflowRepository, accountId: string): Promise<Mo
   const free = { v: 1, mode: "kilo_free", ...FREE_LLM_PRESET, displayLabel: "Kilo 免费池" } as const;
   // Legacy secondary accounts may use the installation's key on Web but must
   // never get a copy of that key in a separate account's vault.
-  if (llmConfigError(config) || (accountId !== DEFAULT_ACCOUNT_ID && config.apiKey && !await settings.getOwnSetting(LLM_BASE_URL_SETTING_KEY))) {
+  if (llmConfigError(config) || (accountId !== DEFAULT_ACCOUNT_ID && config.source !== "synced" && config.apiKey && !await settings.getOwnSetting(LLM_BASE_URL_SETTING_KEY))) {
     return { ...free, fallbackReason: "unconfigured" };
   }
   if (isFreeLlmPreset(config)) return config.source === "free-preset" ? { ...free, fallbackReason: "unconfigured" } : free;

@@ -19,4 +19,5 @@ export * from "./cue-memory-text.js";
 export * from "./cue-memory.js";
 export * from "./progress.js";
 export * from "./routing.js";
+export * from "./cinema.js";
 export * from "./ticket.js";

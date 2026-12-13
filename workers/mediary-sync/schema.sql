@@ -120,3 +120,14 @@ UPDATE vaults SET owner_slot = (
   SELECT d.slot FROM device_slots d WHERE d.vault_id = vaults.id AND d.evicted_at IS NULL
   ORDER BY d.created_at ASC, d.slot ASC LIMIT 1
 ) WHERE owner_slot IS NULL;
+-- The opaque key of the first explicit cinema assignment. Legacy groups
+-- keep their original slot-claim behavior until their host upgrades.
+ALTER TABLE vaults ADD COLUMN cinema_ek TEXT;
+-- At most one short-lived, encrypted device invitation per cinema.
+CREATE TABLE IF NOT EXISTS cinema_links (
+  vault_id TEXT PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
+  sealed TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cinema_links_expiry ON cinema_links (expires_at);

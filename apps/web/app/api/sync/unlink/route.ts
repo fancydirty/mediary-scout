@@ -4,6 +4,7 @@ import { isDemoMode } from "../../../../lib/demo-mode";
 import { resolveCurrentIsOwner } from "../../../../lib/settings-attention-server";
 import { isSameOriginMutation, readBoundedBodyBytes } from "../../../../lib/subtitle-api-auth";
 import { unlinkMediarySync } from "../../../../lib/sync";
+import { syncHttpStatus } from "../mutation";
 
 const headers = { "Cache-Control": "no-store" };
 const inputSchema = z.object({ wipeRemoteVault: z.boolean().optional() });
@@ -29,7 +30,7 @@ export async function POST(request: NextRequest) {
     }
     const { wipeRemoteVault } = input.data;
     const result = await unlinkMediarySync(wipeRemoteVault === undefined ? {} : { wipeRemoteVault });
-    return NextResponse.json(result, { status: result.ok ? 200 : 400, headers });
+    return NextResponse.json(result, { status: syncHttpStatus(result), headers });
   } catch {
     return NextResponse.json({ ok: false, code: "internal_error", message: "无法断开本机同步，请重试。" }, { status: 500, headers });
   }

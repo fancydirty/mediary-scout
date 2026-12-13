@@ -1,6 +1,6 @@
 import {
   EVICTED_SLOT_RETENTION_MS, MAX_EVICTED_SLOTS_PER_VAULT, MAX_VAULTS, MAX_VAULT_BLOB_BYTES, MINUTE,
-  PRESENCE_COALESCE_MS, STALE_LOCK_MS, WRITE_LIMIT, busy, deviceEvicted, deviceLimitReached, envelope, mailboxFull,
+  PRESENCE_COALESCE_MS, STALE_LOCK_MS, notVaultOwner, WRITE_LIMIT, busy, deviceEvicted, deviceLimitReached, envelope, mailboxFull,
   type BlobRow, type CasResult, type DeviceSlotRow, type RecordInput, type RecordRow, type SyncStore, type Vault, type VaultKey,
 } from "./store.js";
 
@@ -106,7 +106,7 @@ export function createD1Store(db: D1Database): SyncStore {
             WHERE device_slots.evicted_at IS NULL RETURNING ${deviceFields}`, slot, now, now, ...writeKey),
           // The first successful claimant owns the vault. An old owner may be
           // evicted or already pruned; a live owner is never replaced.
-          stmt(`UPDATE vaults AS v SET owner_slot = ? WHERE ${writeAccess} AND NOT ${ownerIsLive}
+          stmt(`UPDATE vaults AS v SET owner_slot = ? WHERE ${writeAccess} AND v.cinema_ek IS NULL AND NOT ${ownerIsLive}
             AND EXISTS (SELECT 1 FROM device_slots WHERE vault_id = v.id AND slot = ? AND evicted_at IS NULL)`,
           slot, ...writeKey, slot),
           stmt(`SELECT incarnation, (SELECT COUNT(*) FROM device_slots WHERE vault_id = v.id AND evicted_at IS NULL) AS liveCount
@@ -124,6 +124,40 @@ export function createD1Store(db: D1Database): SyncStore {
       // With access and incarnation confirmed, only a tombstone suppresses RETURNING.
       if (!device) throw deviceEvicted();
       return { ...vault, device, devices: roster!.results as DeviceSlotRow[] };
+    },
+    async offerLink(key, ownerSlot, incarnation, id, sealed, expiresAt) {
+      const result = await all(stmt(`INSERT INTO cinema_links (vault_id, id, sealed, expires_at)
+        SELECT v.id, ?, ?, ? FROM vaults v WHERE ${access} AND v.owner_slot = ? AND v.incarnation = ? AND ${ownerIsLive}
+        ON CONFLICT(vault_id) DO UPDATE SET id = excluded.id, sealed = excluded.sealed, expires_at = excluded.expires_at`,
+      id, sealed, expiresAt, key.id, key.authHash, ownerSlot, incarnation));
+      return result.meta.changes === 1;
+    },
+    async collectLink(id, now) {
+      return (await stmt(`DELETE FROM cinema_links WHERE id = ? AND expires_at > ?
+        AND EXISTS (SELECT 1 FROM vaults v WHERE v.id = cinema_links.vault_id AND ${notWiping} AND ${ownerIsLive})
+        RETURNING sealed`, id, now).first<{ sealed: string }>())?.sealed ?? null;
+    },
+    async handoff(key, { record, previousSlot, nextSlot, caller, now, expectedIncarnation }) {
+      // D1 executes the guarded record update and owner change as one
+      // transaction. changes() counts the UPDATE, excluding its seq trigger.
+      const recent = now - 3 * MINUTE;
+      const [write] = await transaction([
+        stmt(`UPDATE records SET rev = rev + 1, seq = (SELECT next_seq + 1 FROM vaults WHERE id = ?),
+            hlc = ?, device = ?, ct = ?, updated_at = ?
+          WHERE vault_id = ? AND coll = 'lease' AND ek = ? AND deleted = 0 AND rev = ?
+            AND EXISTS (SELECT 1 FROM vaults v WHERE ${access} AND v.incarnation = ? AND v.owner_slot = ? AND v.cinema_ek = records.ek
+              AND EXISTS (SELECT 1 FROM device_slots d WHERE d.vault_id = v.id
+                AND d.slot = ? AND d.evicted_at IS NULL AND d.last_seen_at >= ?)
+              AND ((? = v.owner_slot AND ${ownerIsLive})
+                OR (? = ? AND NOT EXISTS (SELECT 1 FROM device_slots d WHERE d.vault_id = v.id
+                  AND d.slot = v.owner_slot AND d.evicted_at IS NULL AND d.last_seen_at >= ?))))
+          RETURNING rev, seq`,
+        key.id, record.hlc, record.device, record.ct, now, key.id, record.ek, record.expectedRev,
+        key.id, key.authHash, expectedIncarnation, previousSlot, nextSlot, recent, caller, caller, nextSlot, recent),
+        stmt("UPDATE vaults SET owner_slot = ? WHERE id = ? AND changes() = 1", nextSlot, key.id),
+        stmt("DELETE FROM cinema_links WHERE vault_id = ? AND changes() = 1", key.id),
+      ]);
+      return (write?.results[0] as { rev: number; seq: number } | undefined) ?? null;
     },
     async evictDevice(key, slot, now, callerSlot, expectedIncarnation) {
       // Fence the mutation against concurrent owner unlink and vault recreation.
@@ -157,10 +191,19 @@ export function createD1Store(db: D1Database): SyncStore {
       ]);
       return !vault?.results.length ? "unavailable" : rate?.results.length ? "ok" : "limited";
     },
-    async writeRecords(key, items, now, expectedIncarnation) {
+    async writeRecords(key, items, now, expectedIncarnation, owner) {
       // Incarnation and revision must both match in the same transaction.
-      const writeAccess = expectedIncarnation === undefined ? access : `${access} AND v.incarnation = ?`;
+      let writeAccess = expectedIncarnation === undefined ? access : `${access} AND v.incarnation = ?`;
       const writeKey = expectedIncarnation === undefined ? [key.id, key.authHash] : [key.id, key.authHash, expectedIncarnation];
+      if (owner) {
+        // Also guard each write inside the transaction, not just the
+        // asynchronous request preflight. Preserve pre-assignment sync.
+        writeAccess += owner.initialize
+          ? ` AND v.owner_slot = ? AND ${ownerIsLive} AND (v.cinema_ek IS NULL OR v.cinema_ek = ?)`
+          : ` AND (v.cinema_ek IS NULL OR (v.owner_slot = ? AND ${ownerIsLive}))`;
+        writeKey.push(owner.slot);
+        if (owner.initialize) writeKey.push(items[0]!.ek);
+      }
       const statements = [stmt(`SELECT incarnation FROM vaults v WHERE ${writeAccess}`, ...writeKey)];
       for (const item of items) {
         // The INSERT path is legal only at rev 0. For existing rows, the
@@ -179,6 +222,11 @@ export function createD1Store(db: D1Database): SyncStore {
           WHERE vault_id = ? AND coll = ? AND ek = ? AND changes() = 0
             AND EXISTS (SELECT 1 FROM vaults v WHERE ${writeAccess})`, key.id, item.coll, item.ek, ...writeKey));
       }
+      if (owner?.initialize) {
+        statements.push(stmt(`UPDATE vaults AS v SET cinema_ek = ? WHERE ${writeAccess}
+          AND EXISTS (SELECT 1 FROM records r WHERE r.vault_id = v.id AND r.coll = 'lease' AND r.ek = ? AND r.deleted = 0)`,
+        items[0]!.ek, ...writeKey, items[0]!.ek));
+      }
       let results;
       try {
         results = await transaction(statements);
@@ -187,6 +235,7 @@ export function createD1Store(db: D1Database): SyncStore {
         throw error;
       }
       const vault = results[0]?.results[0] as Pick<Vault, "incarnation"> | undefined;
+      if (!vault && owner) throw notVaultOwner();
       if (!vault) return null;
       return { incarnation: vault.incarnation, results: items.map((_, i): CasResult => {
         const write = results[i * 2 + 1]?.results[0] as { rev: number; seq: number } | undefined;
@@ -234,7 +283,7 @@ export function createD1Store(db: D1Database): SyncStore {
     },
     async removeVault(lock) {
       await transaction([
-        ...["blobs", "records", "rate_limits", "device_slots"].map(table => stmt(`DELETE FROM ${table} WHERE vault_id = ? AND ${locked}`,
+        ...["blobs", "records", "rate_limits", "device_slots", "cinema_links"].map(table => stmt(`DELETE FROM ${table} WHERE vault_id = ? AND ${locked}`,
           lock.vaultId, lock.vaultId, lock.owner)),
         stmt(`DELETE FROM vaults WHERE id = ? AND ${locked}`, lock.vaultId, lock.vaultId, lock.owner),
         stmt("DELETE FROM vault_locks WHERE vault_id = ? AND owner = ?", lock.vaultId, lock.owner),
@@ -262,6 +311,7 @@ export function createD1Store(db: D1Database): SyncStore {
           SELECT rowid, ROW_NUMBER() OVER (PARTITION BY vault_id ORDER BY evicted_at DESC, slot DESC) AS newest_rank
           FROM device_slots WHERE evicted_at IS NOT NULL
         ) WHERE newest_rank > ? LIMIT 1000)`, MAX_EVICTED_SLOTS_PER_VAULT),
+        stmt("DELETE FROM cinema_links WHERE rowid IN (SELECT rowid FROM cinema_links WHERE expires_at <= ? LIMIT 1000)", windowMinute * MINUTE),
       ]);
       return results.some((result, index) => result.meta.changes >= (index === 1 ? 10000 : 1000));
     },

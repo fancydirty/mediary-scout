@@ -37,7 +37,7 @@ export async function PUT(request: NextRequest) {
   const accountId = await getOwnerAccountId();
   const result = await writeAgentConfig(accountId, body);
   if (!result.ok) {
-    return NextResponse.json({ error: result.message, field: result.field }, { status: 400 });
+    return NextResponse.json({ error: result.message, field: result.field }, { status: result.status ?? 400 });
   }
   const config = await readAgentConfig(accountId);
   return NextResponse.json({ updated: result.updated, config });

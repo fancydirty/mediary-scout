@@ -5,13 +5,15 @@ import {
   SETTINGS_TABS,
   resolveSettingsTab,
   settingsTabQuery,
+  visibleSettingsTabs,
 } from "./settings-tabs-model";
 
 describe("resolveSettingsTab", () => {
   it("已知 tab 原样返回", () => {
     expect(resolveSettingsTab("playback", false)).toBe("playback");
     expect(resolveSettingsTab("patrol", false)).toBe("patrol");
-    expect(resolveSettingsTab("services", false)).toBe("services");
+    expect(resolveSettingsTab("services", false)).toBe("drives");
+    expect(resolveSettingsTab("services", true, "#llm")).toBe("cue");
     expect(resolveSettingsTab("cue", false)).toBe("cue");
   });
 
@@ -46,7 +48,7 @@ describe("settingsTabQuery", () => {
 });
 
 describe("update tab", () => {
-  it("is listed after 巡检与提醒", () => {
+  it("is listed after 追更与通知", () => {
     const ids = SETTINGS_TABS.map((tab) => tab.id);
     expect(ids.indexOf("update")).toBe(ids.indexOf("patrol") + 1);
   });
@@ -67,25 +69,17 @@ describe("sync tab", () => {
 });
 
 describe("SETTINGS_TABS", () => {
-  it("影伴隐私与模型服务分开，顺序与标签固定", () => {
-    expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual([
-      "drives",
-      "playback",
-      "sync",
-      "services",
-      "cue",
-      "patrol",
-      "update",
-    ]);
-    expect(SETTINGS_TABS.map((tab) => tab.label)).toEqual([
-      "网盘",
-      "播放与直连",
-      "多端同步",
-      "AI 与服务",
-      "记忆与隐私",
-      "巡检与提醒",
-      "更新与安全",
-    ]);
+  it("groups source settings with drives and model settings with Cue", () => {
+    expect(SETTINGS_TABS.map(tab => tab.id)).toEqual(["drives", "playback", "sync", "cue", "patrol", "update"]);
+    expect(SETTINGS_TABS.map(tab => tab.label)).toEqual(["网盘与片源", "播放", "设备与同步", "影伴与隐私", "追更与通知", "更新与安全"]);
+  });
+
+  it("shows local controls only to a viewer and routes stale administration bookmarks to devices", () => {
+    const all = { sync: true, update: true };
+    expect(visibleSettingsTabs(all, true).map(t => t.id)).toEqual(["playback", "sync", "cue", "update"]);
+    expect(resolveSettingsTab(null, all, undefined, true)).toBe("playback");
+    for (const tab of ["drives", "patrol", "services"]) expect(resolveSettingsTab(tab, all, undefined, true)).toBe("sync");
+    expect(resolveSettingsTab("update", {}, undefined, true)).toBe("playback");
   });
 
   it("仅观察 sync 和 update tab 是否有内容", () => {

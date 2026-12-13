@@ -600,8 +600,8 @@ export function SubtitleSection({
                     <Link
                       href={
                         storageId
-                          ? `/settings?tab=services&w=${encodeURIComponent(storageId)}`
-                          : "/settings?tab=services"
+                          ? `/settings?tab=drives&w=${encodeURIComponent(storageId)}#subtitle-sources`
+                          : "/settings?tab=drives#subtitle-sources"
                       }
                       onClick={onCloseSheet}
                       className="font-medium underline underline-offset-2"

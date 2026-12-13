@@ -94,7 +94,7 @@ describe("POST /api/patrol/now", () => {
     hasDrive.mockResolvedValueOnce(false);
     const response = await POST(request());
     expect(response.status).toBe(409);
-    expect(await response.json()).toEqual({ success: false, message: "尚未连接任何网盘，请先在「设置 → 网盘」中绑定网盘后再巡检。" });
+    expect(await response.json()).toEqual({ success: false, message: "尚未连接任何网盘，请先在「设置 → 网盘与片源」中绑定网盘后再巡检。" });
     expect(start).not.toHaveBeenCalled();
   });
 

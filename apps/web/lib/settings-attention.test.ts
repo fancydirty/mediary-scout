@@ -58,7 +58,7 @@ describe("buildSettingsAttentionItems", () => {
     });
     expect(items.map((i) => i.kind)).toEqual(["missing_llm"]);
     expect(items[0]?.severity).toBe("warning");
-    expect(items[0]?.href).toBe("/settings?tab=services");
+    expect(items[0]?.href).toBe("/settings?tab=cue#llm");
   });
 
   it("warns when an enabled connector reported a fault", () => {
@@ -73,7 +73,7 @@ describe("buildSettingsAttentionItems", () => {
     });
     expect(items.map((i) => i.kind)).toEqual(["search_source_unreachable"]);
     expect(items[0]?.severity).toBe("warning");
-    expect(items[0]?.href).toBe("/settings?tab=services");
+    expect(items[0]?.href).toBe("/settings#sources");
     expect(items[0]?.title).toBe("家庭索引 连接异常");
     expect(items[0]?.body).toBe("最近一次请求失败，请检查连接器服务状态、地址或访问密钥。");
   });
@@ -193,7 +193,7 @@ describe("buildSettingsAttentionItems", () => {
     });
     expect(items.map((i) => i.href)).toEqual([
       "/settings?w=cs_other",
-      "/settings?tab=services&w=cs_other",
+      "/settings?tab=cue&w=cs_other#llm",
     ]);
   });
 });

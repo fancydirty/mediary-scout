@@ -23,7 +23,7 @@ import {
 export class AgentContentFilterError extends Error {
   constructor() {
     super(
-      "AI 模型的内容审查中断了回答(content-filter),本次还没有转存任何资源 —— 这不是没有资源。可以稍后重试,或到 设置 → AI 与服务 换一个审查较宽松的模型渠道。",
+      "AI 模型的内容审查中断了回答(content-filter),本次还没有转存任何资源 —— 这不是没有资源。可以稍后重试,或到 设置 → 影伴与隐私 → 主模型 换一个审查较宽松的模型渠道。",
     );
     this.name = "AgentContentFilterError";
   }
@@ -31,7 +31,7 @@ export class AgentContentFilterError extends Error {
 
 /** The actionable, model-agnostic message shown when the agent's LLM call fails auth. */
 export const LLM_AUTH_GUIDANCE =
-  "AI 模型鉴权失败(401):请到 设置 → AI 与服务 检查 API Key 是否有效、模型是否有权限(任意 OpenAI 兼容服务,自带 key)。";
+  "AI 模型鉴权失败(401):请到 设置 → 影伴与隐私 → 主模型 检查 API Key 是否有效、模型是否有权限(任意 OpenAI 兼容服务,自带 key)。";
 
 /**
  * Shown when the agent's LLM calls exhaust the AI SDK's retries on 429.
@@ -45,7 +45,7 @@ export const LLM_AUTH_GUIDANCE =
  * 换一个额度充足的模型渠道或稍后重试。所以这条指引必须明确「与网盘和本程序无关」。
  */
 export const LLM_RATE_LIMIT_GUIDANCE =
-  "AI 模型请求被限流（429），不是网盘故障。请稍后重试或降低同时处理数；若反复出现，请到 设置 → AI 与服务 检查模型渠道的额度。";
+  "AI 模型请求被限流（429），不是网盘故障。请稍后重试或降低同时处理数；若反复出现，请到 设置 → 影伴与隐私 → 主模型 检查模型渠道的额度。";
 
 // LLM-SPECIFIC auth markers (case-insensitive). Deliberately NOT the bare numeric
 // "401"/"403" substrings — those over-match netdisk (brand) auth errors whose

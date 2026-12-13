@@ -75,6 +75,8 @@ export interface DevicePayload {
   role: "primary" | "follower";
   /** Empty iff cannot execute acquisition orders locally (mobile is always []). */
   acquireTargets: readonly DeviceAcquireTarget[];
+  /** Understands explicit cinema assignments and can be a handoff target. */
+  cinemaProtocol?: 1;
   homeConnectorIds?: readonly string[];
   routingProtocol: 1;
   joinedAt: number;

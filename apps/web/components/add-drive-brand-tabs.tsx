@@ -103,48 +103,54 @@ export function AddDriveBrandTabs({ defaultBrand = "pan115" }: { defaultBrand?: 
         })}
       </div>
 
-      {brand ? (
-        <div className="m2-form-col mt-5 border-t border-[var(--m2-rule-subtle)] pt-5">
-          {brand === "pan115" ? (
-            <Pan115QrConnect />
-          ) : brand === "uc" ? (
-            <>
-              <CloudFamilyQrConnect brand="uc" />
-              <FallbackDisclosure label="扫码不行？手动粘 cookie">
-                <CloudFamilyCookieConnect brand="uc" />
-              </FallbackDisclosure>
-            </>
-          ) : brand === "guangya" ? (
-            <>
-              <GuangYaQrConnect />
-              <FallbackDisclosure label="扫码不行？手动粘 token">
-                <GuangYaTokenConnect />
-              </FallbackDisclosure>
-            </>
-          ) : brand === "tianyi" ? (
-            <>
-              <TianyiQrConnect />
-              <FallbackDisclosure label="扫码不行？手动粘 SSON cookie">
-                <TianyiSsonConnect />
-              </FallbackDisclosure>
-            </>
-          ) : brand === "pan123" ? (
-            <>
-              <Pan123QrConnect />
-              <FallbackDisclosure label="扫码不行？手动粘 token">
-                <Pan123TokenConnect />
-              </FallbackDisclosure>
-            </>
-          ) : (
-            <>
-              <QuarkQrConnect />
-              <FallbackDisclosure label="扫码不行？手动粘 cookie">
-                <QuarkCookieConnect />
-              </FallbackDisclosure>
-            </>
-          )}
-        </div>
-      ) : null}
+      {brand && <div className="m2-form-col mt-5 border-t border-[var(--m2-rule-subtle)] pt-5"><DriveLogin provider={brand} /></div>}
+    </div>
+  );
+}
+
+/** Re-authenticate a single synced drive without mounting every QR client. */
+export function DriveLogin({ provider: brand }: { provider: string }) {
+  if (!BRAND_TILES.some(tile => tile.key === brand)) return null;
+  return (
+    <div className="m2-form-col">
+    {brand === "pan115" ? (
+      <Pan115QrConnect />
+    ) : brand === "uc" ? (
+      <>
+        <CloudFamilyQrConnect brand="uc" />
+        <FallbackDisclosure label="扫码不行？手动粘 cookie">
+          <CloudFamilyCookieConnect brand="uc" />
+        </FallbackDisclosure>
+      </>
+    ) : brand === "guangya" ? (
+      <>
+        <GuangYaQrConnect />
+        <FallbackDisclosure label="扫码不行？手动粘 token">
+          <GuangYaTokenConnect />
+        </FallbackDisclosure>
+      </>
+    ) : brand === "tianyi" ? (
+      <>
+        <TianyiQrConnect />
+        <FallbackDisclosure label="扫码不行？手动粘 SSON cookie">
+          <TianyiSsonConnect />
+        </FallbackDisclosure>
+      </>
+    ) : brand === "pan123" ? (
+      <>
+        <Pan123QrConnect />
+        <FallbackDisclosure label="扫码不行？手动粘 token">
+          <Pan123TokenConnect />
+        </FallbackDisclosure>
+      </>
+    ) : (
+      <>
+        <QuarkQrConnect />
+        <FallbackDisclosure label="扫码不行？手动粘 cookie">
+          <QuarkCookieConnect />
+        </FallbackDisclosure>
+      </>
+    )}
     </div>
   );
 }

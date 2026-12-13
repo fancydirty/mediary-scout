@@ -307,7 +307,9 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
         const chunkReady = ready.slice(chunkStart, chunkEnd);
         const chunkItems = items.slice(chunkStart, chunkEnd);
         chunkStart = chunkEnd;
-        const reply = await client.pushBatch(chunkItems, incarnation, slot).catch(failSyncWrite);
+        const requireCinemaOwner = chunkReady.some(({ local }) => adapter.requiresCinemaOwner?.(local.coll, local.envelope.logicalKey));
+        const reply = await client.pushBatch(chunkItems, incarnation, requireCinemaOwner ? { ...slot, requireCinemaOwner } : slot)
+          .catch(failSyncWrite);
         if (incarnation !== null && reply.incarnation !== incarnation) throw vaultResetError();
         incarnation = reply.incarnation ?? incarnation;
         vaultExists = true;

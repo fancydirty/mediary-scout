@@ -156,12 +156,13 @@ import { findDemoCandidateById, findDemoCandidateByTmdbId } from "./demo-candida
 import { seedDemoWorkflowRepository } from "./demo-workflow";
 import { isDemoMode } from "./demo-mode";
 import { isUpdateHoldActive, whileInFlight } from "./update-hold";
-import { canCurrentDeviceRunScheduledPatrol, canStartMediarySyncWorkflowRun, canStartMediarySyncWorkflowRunUnderLock,
+import { getCinemaSchedule, completeCinemaSchedule, type CinemaSchedule, canCurrentDeviceRunScheduledPatrol, canStartMediarySyncWorkflowRun, canStartMediarySyncWorkflowRunUnderLock,
   isMediarySyncAcquisitionHeldByPeer, isMediarySyncFollower, isMediarySyncQuarantined,
   PATROL_LEASE_TTL_MS, routeMediarySyncAcquisition, runMediarySyncNow, tryRefreshDriveCredentialFromSyncBeforeFreeze,
   withMediarySyncAccountLock } from "./sync";
 import { isRemoteAcquisitionReceipt, type AcquisitionUnavailableCode, type LocalAcquisitionResult, type RemoteAcquisitionReceipt } from "./sync/acquisition-router";
 import { msgLogicalKey, normalizeEpisodeTags, type AcquireTicketPayload } from "@media-track/workflow/sync";
+import { canManageCinema, canRefreshCinemaDrive, CINEMA_MANAGED_MESSAGE, readCinemaModel } from "./sync/access";
 import { credentialEpoch, driveStorageIdForBinding, objectValue, portableDriveKey } from "./sync/drive-policy";
 import { DEFAULT_AUTO_UPDATE_TIME, isAutoUpdateTime, shouldAutoUpdate } from "./auto-update-schedule";
 
@@ -485,6 +486,7 @@ export async function resolveSessionAccountId(signedCookie: string): Promise<str
  */
 export interface ScopedSettingsReader {
   accountId?: string;
+  getCinemaModel?: () => ReturnType<typeof readCinemaModel>;
   getSetting(key: string): Promise<string | null>;
   getOwnSetting?(key: string): Promise<string | null>;
   getGlobalSetting?(key: string): Promise<string | null>;
@@ -495,9 +497,10 @@ export function getAccountScopedSettings(
   /** Injectable for callers that already hold the repository (a server action
    *  that also writes through it, a test with a swapped repo). Defaults to the
    *  process-wide one, so every existing call site is unchanged. */
-  repo?: Pick<WorkflowRepository, "getAccountSetting" | "getSetting">,
+  repo?: Pick<WorkflowRepository, "getAccountSetting" | "getSetting" | "getSyncStateRecord">,
 ): {
   accountId: string;
+  getCinemaModel?: () => ReturnType<typeof readCinemaModel>;
   getSetting(key: string): Promise<string | null>;
   getOwnSetting(key: string): Promise<string | null>;
   getGlobalSetting(key: string): Promise<string | null>;
@@ -521,6 +524,7 @@ export function getAccountScopedSettings(
   const repository = repo ?? getWorkflowRepository();
   return {
     accountId,
+    getCinemaModel: () => readCinemaModel(accountId, repository),
     async getSetting(key: string): Promise<string | null> {
       const own = await repository.getAccountSetting(accountId, key);
       if (own !== null && own !== "") {
@@ -1884,7 +1888,7 @@ export async function resolveLlmProbeApiKey(
   });
 }
 
-/** The user's configured OpenAI-compatible LLM (Settings → AI 与服务). Each field is
+/** The user's configured OpenAI-compatible LLM (Settings → 影伴与隐私). Each field is
  *  undefined when unset/blank, so `getAgentModel` cleanly falls back to .env.
  *
  *  Security invariant (multi-user cross-origin isolation):
@@ -1949,7 +1953,7 @@ export async function getAgentModelForSearch(
   // effective values ARE the preset even though the source reads "db").
   if (resolved.source === "free-preset" || isFreeLlmPreset(resolved)) return null;
   if (llmConfigError(resolved)) return null;
-  const isOwner = true;
+  const isOwner = resolved.source !== "synced";
   try {
     return createAgentModel({
       ...resolved,
@@ -2299,20 +2303,20 @@ export async function resolveDiscoveryEligibility(
   if (sourceChannels.size > 0) return {
     eligible: false, code: "drive_channel_mismatch",
     message: sourceChannels.size === 1 && sourceChannels.has("magnet")
-      ? "当前已接入的搜索源仅提供磁力候选，但已连接的网盘不支持磁力离线转存；请前往「设置 → 资源与服务」接入支持对应网盘分享链的资源连接器。"
-      : "当前资源连接器不支持目标网盘的资源类型；请前往「设置 → 资源与服务」添加兼容的连接器，或切换到支持的网盘。",
+      ? "当前已接入的搜索源仅提供磁力候选，但已连接的网盘不支持磁力离线转存；请前往「设置 → 网盘与片源」接入支持对应网盘分享链的资源连接器。"
+      : "当前资源连接器不支持目标网盘的资源类型；请前往「设置 → 网盘与片源」添加兼容的连接器，或切换到支持的网盘。",
   };
   if (connectors.length > 0 && enabled.length === 0) return {
     eligible: false, code: "all_connectors_disabled",
-    message: "资源连接器已全部停用，无法自动搜索片源；请前往「设置 → 资源与服务」启用支持片源搜索的连接器。",
+    message: "资源连接器已全部停用，无法自动搜索片源；请前往「设置 → 网盘与片源」启用支持片源搜索的连接器。",
   };
   if (enabled.some((item) => item.manifest.capabilities.subtitles === "text-v1")) return {
     eligible: false, code: "subtitle_only_connector",
-    message: "当前启用的资源连接器只提供字幕，无法自动搜索片源；请前往「设置 → 资源与服务」添加支持片源搜索的连接器。",
+    message: "当前启用的资源连接器只提供字幕，无法自动搜索片源；请前往「设置 → 网盘与片源」添加支持片源搜索的连接器。",
   };
   return {
     eligible: false, code: "no_connector_configured",
-    message: "尚未接入资源连接器，无法自动搜索片源；请先前往「设置 → 资源与服务」添加资源连接器。",
+    message: "尚未接入资源连接器，无法自动搜索片源；请先前往「设置 → 网盘与片源」添加资源连接器。",
   };
 }
 
@@ -2875,6 +2879,13 @@ async function readSweepClaims(
   return [];
 }
 
+/** Seed a newly shared schedule once, including upgrades from the single daily slot. */
+export async function initialCinemaSweepClaims(repository: WorkflowRepository, times: readonly string[]) {
+  const { date, hhmm } = beijingDateTime();
+  const slots = await readSweepClaims(repository, date, hhmm, times);
+  return slots.length ? { date, slots } : null;
+}
+
 /** Beijing wall-clock "date" (YYYY-MM-DD) and "HH:MM" right now. */
 export function beijingDateTime(): { date: string; hhmm: string } {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -3058,7 +3069,7 @@ type ScheduledType3Result = {
 type PatrolRefused = { started: false; reason: PatrolStartRefusal };
 type PatrolStart = PatrolRefused | { started: true; completion: Promise<ScheduledType3Result> };
 type ManualPatrolStart = PatrolRefused | { started: true };
-type PatrolSchedule = { date: string; priorClaims: string[]; due: string[] };
+type PatrolSchedule = { date: string; priorClaims: string[]; due: string[]; cinema?: CinemaSchedule };
 
 // Like the updater hold, this must be shared by the separately bundled Next.js
 // instrumentation worker and route handlers in the same Node process.
@@ -3112,13 +3123,16 @@ function patrolResult(start: PatrolStart): ScheduledType3Result | Promise<Schedu
   return start.started ? start.completion : { skipped: start.reason, outcomes: [] };
 }
 
-async function checkPatrolSchedule(): Promise<PatrolSchedule | ScheduledType3Result> {
+async function checkPatrolSchedule(shared: boolean): Promise<PatrolSchedule | ScheduledType3Result> {
   const repository = getWorkflowRepository();
-  const times = await getDailySweepTimes(repository);
+  const cinema = shared ? await getCinemaSchedule() : null;
+  if (shared && !cinema) return { skipped: "not_primary", outcomes: [] };
+  const times = cinema?.times ?? await getDailySweepTimes(repository);
   const { date, hhmm } = beijingDateTime();
-  const priorClaims = await readSweepClaims(repository, date, hhmm, times);
+  const priorClaims = cinema ? (cinema.completed?.date === date ? [...cinema.completed.slots] : [])
+    : await readSweepClaims(repository, date, hhmm, times);
   const due = times.filter((slot) => hhmm >= slot && !priorClaims.includes(slot));
-  if (due.length > 0) return { date, priorClaims, due };
+  if (due.length > 0) return { date, priorClaims, due, ...(cinema ? { cinema } : {}) };
   const next = times.find((slot) => slot > hhmm);
   return next
     ? { skipped: "before_scheduled_time", scheduledFor: next, outcomes: [] }
@@ -3140,7 +3154,7 @@ export async function runScheduledType3(options?: { force?: boolean }): Promise<
   if (blocked || patrolState.checkingSchedule) return { skipped: blocked ?? "already_running", outcomes: [] };
   patrolState.checkingSchedule = true;
   try {
-    const schedule = await whileInFlight(checkPatrolSchedule);
+    const schedule = await whileInFlight(() => checkPatrolSchedule(gate.leaseDeadlineMs !== undefined));
     if ("outcomes" in schedule) return schedule;
     return patrolResult(startPatrolSweep(gate.leaseDeadlineMs, schedule));
   } finally {
@@ -3185,10 +3199,10 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
   // Electron has a single-instance lock and one in-flight sweep. Keep the
   // durable checkpoint at the last completed slot until this run finishes,
   // so closing the app mid-sweep leaves the missed slots due on restart.
-  const desktop = resolveIsDesktop();
+  const deferClaims = resolveIsDesktop() || !!schedule?.cinema;
   const saveClaims = () => repository.setSetting(LAST_SWEEP_CLAIMS_SETTING_KEY,
     JSON.stringify({ date: claimDate, slots: [...new Set([...priorClaims, ...claimedNow])].sort() }));
-  if (schedule && !desktop) await saveClaims();
+  if (schedule && !deferClaims) await saveClaims();
   const startedAt = new Date().toISOString();
   // Opportunistic history GC: drop finished runs (and children) older than 30d so
   // the claim/activity paths stay lean. Best-effort — never blocks the sweep.
@@ -3417,7 +3431,7 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
     // Release this call's slots (as on a failure) and do not stamp a completed sweep,
     // so the new version patrols the rest today. Seasons that did run are only re-checked.
     const stopForUpdate = async () => {
-      if (claimedNow.length > 0 && !desktop) {
+      if (claimedNow.length > 0 && !deferClaims) {
         await repository.setSetting(
           LAST_SWEEP_CLAIMS_SETTING_KEY,
           JSON.stringify({ date: claimDate, slots: priorClaims }),
@@ -3443,7 +3457,11 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
     // The janitor stopped for an update, or the hold started after both had passed their
     // checks: either way the new version should run today's sweep, so do not mark it done.
     if (heldBack || !mayContinuePatrol()) return await stopForUpdate();
-    if (schedule && desktop) await saveClaims();
+    if (schedule?.cinema && !await completeCinemaSchedule(schedule.cinema, claimDate, claimedNow)) {
+      lostLease = true;
+      return await stopForUpdate();
+    }
+    if (schedule && deferClaims) await saveClaims();
     await repository.setSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY, new Date().toISOString());
     await pushNotificationsSince(repository, startedAt, { sweep: true });
     return { outcomes: result };
@@ -3452,7 +3470,7 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
     // prior ones) so the next ping retries today's due slots instead of skipping
     // until tomorrow. Per-season failures are swallowed inside the monitor, so
     // this only fires on infra-level errors.
-    if (claimedNow.length > 0 && !desktop) {
+    if (claimedNow.length > 0 && !deferClaims) {
       try {
         await repository.setSetting(
           LAST_SWEEP_CLAIMS_SETTING_KEY,
@@ -4043,7 +4061,8 @@ async function getAccountStorageCredentials(
     // persisted so subsequent runs skip. Best-effort: a failure leaves the CIDs
     // null and the scoped executor still fails loud (surfaced, not silent).
     const liveMode = process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115";
-    if (liveMode && drive.status === "active" && !(rootCid && moviesCid && tvCid && animeCid)) {
+    if (liveMode && drive.status === "active" && !(rootCid && moviesCid && tvCid && animeCid) &&
+        await canManageCinema(accountId, getWorkflowRepository())) {
       let latestBlob: TokenCredential | null = null;
       let provisioned: Awaited<ReturnType<typeof provisionDriveCategoryDirs>> | undefined;
       try {
@@ -4507,7 +4526,7 @@ export async function workerHasConfiguredDrive(): Promise<boolean> {
 }
 
 const NO_CONNECTED_DRIVE_MESSAGE =
-  "尚未连接可用网盘，请先在「设置 → 网盘」中绑定网盘后再试。";
+  "尚未连接可用网盘，请先在「设置 → 网盘与片源」中绑定网盘后再试。";
 
 function createUnconfiguredStorageExecutor(): StorageExecutor {
   const fail = async (): Promise<never> => {
@@ -4663,7 +4682,15 @@ async function getWorkerStorageParents(
 export async function resolveAgentModelConfig(
   repository: ScopedSettingsReader,
   env: NodeJS.ProcessEnv = process.env,
-): Promise<{ apiKey?: string; baseURL?: string; modelId?: string; source: "db" | "env" | "free-preset" }> {
+): Promise<{ apiKey?: string; baseURL?: string; modelId?: string; source: "db" | "env" | "free-preset" | "synced";
+  ssrfPolicy?: { requireHttps: true; blockPrivateAndLoopback: true } }> {
+  const cinema = await repository.getCinemaModel?.();
+  const shared = cinema?.shared;
+  const inherited = shared?.mode === "synced_primary" ? {
+    baseURL: shared.baseUrl, modelId: shared.model, ...(shared.apiKey ? { apiKey: shared.apiKey } : {}),
+    source: "synced" as const, ssrfPolicy: { requireHttps: true, blockPrivateAndLoopback: true } as const,
+  } : null;
+  if (cinema && !cinema.host) return inherited ?? { ...FREE_LLM_PRESET, source: "free-preset" };
   const llm = await getLlmConfig(repository);
   // env 内部的 modern→legacy 兜底 blank-aware（Copilot r2 B）：出厂 .env.example
   // 带三个空串 AGENT_MODEL_* 键，与有值的 XIAOMI_MIMO_* 并存时空串不能遮蔽
@@ -4702,7 +4729,7 @@ export async function resolveAgentModelConfig(
   // 出厂回落：只看 baseURL 与 modelId（都比 env 层的「三键全空」宽一档，理由见上）。
   if (isBlankEnvValue(baseURL) && isBlankEnvValue(modelId)) {
     // 不带 apiKey：FREE_LLM_PRESET 本就只有 baseURL/modelId，残留 key 就地丢弃（②）。
-    return { ...FREE_LLM_PRESET, source: "free-preset" };
+    return inherited ?? { ...FREE_LLM_PRESET, source: "free-preset" };
   }
   const source =
     llm.apiKey !== undefined || llm.baseURL !== undefined || llm.modelId !== undefined ? "db" : "env";
@@ -4783,7 +4810,7 @@ async function getAgentModel(repository: ScopedSettingsReader): Promise<{
       throw new Error(configError);
     }
   }
-  const isOwner = true;
+  const isOwner = resolved.source !== "synced";
   // Cache per resolved config + SSRF privilege signature (so a Settings edit takes effect
   // without a restart AND owner vs non-owner policies never cross-contaminate).
   const signature = `${adapter}|${isOwner ? "owner" : "member"}|${baseURL ?? ""}|${modelId ?? ""}|${apiKey ?? ""}`;
@@ -5221,6 +5248,7 @@ async function refreshConnectedStorage(
   await withMediarySyncAccountLock(row.accountId, async () => {
     const latest = await repository.findConnectedStorageByUid(row.provider, row.providerUid);
     if (latest && latest.accountId !== row.accountId) throw new StorageOwnedByOtherAccountError();
+    if (!await canRefreshCinemaDrive(row.accountId, latest?.id ?? "", repository)) throw new Error(CINEMA_MANAGED_MESSAGE);
     const payload = objectValue(row.payload);
     await repository.upsertConnectedStorage({ ...row, id: latest?.id ?? row.id,
       rootCid: latest ? latest.rootCid : row.rootCid ?? null, moviesCid: latest ? latest.moviesCid : row.moviesCid ?? null,
@@ -5274,6 +5302,7 @@ async function bindTokenConnectedStorage(input: {
   if (decision.action === "reject") {
     throw new StorageOwnedByOtherAccountError();
   }
+  if (!await canRefreshCinemaDrive(accountId, existing?.id ?? "", repository)) throw new Error(CINEMA_MANAGED_MESSAGE);
   const payload = { ...credentialBlob, meta: { ...meta, credentialEpoch: credentialEpoch(existing?.payload, 0) + 1 } };
   if (decision.action === "refresh" && existing) {
     // Same account re-login → refresh the credential blob, keep the resolved CIDs.
@@ -5352,6 +5381,7 @@ async function bindPan115ConnectedStorage(input: {
   if (decision.action === "reject") {
     throw new StorageOwnedByOtherAccountError();
   }
+  if (!await canRefreshCinemaDrive(input.accountId, existing?.id ?? "", repository)) throw new Error(CINEMA_MANAGED_MESSAGE);
   const payload = {
     cookie: input.cookie,
     meta: { userName: input.userName, app: input.app, connectedAt: new Date().toISOString(), credentialEpoch: credentialEpoch(existing?.payload, 0) + 1 },
@@ -5447,7 +5477,7 @@ export async function completePan115QrLogin(input: {
   // Back-compat: single-user (default account) still mirrors the cookie into the
   // global setting + env so the legacy env path keeps working. Multi-user accounts
   // do NOT pollute the shared global cookie.
-  if (accountId === DEFAULT_ACCOUNT_ID) {
+  if (accountId === DEFAULT_ACCOUNT_ID && await canManageCinema(accountId, repository)) {
     await repository.setSetting(PAN115_COOKIE_KEY, result.cookie);
     await repository.setSetting(
       PAN115_META_KEY,
@@ -5508,6 +5538,7 @@ async function connectCloudFamilyCookie(
   if (decision.action === "reject") {
     throw new StorageOwnedByOtherAccountError();
   }
+  if (!await canRefreshCinemaDrive(accountId, existing?.id ?? "", repository)) throw new Error(CINEMA_MANAGED_MESSAGE);
   // Live-check BEFORE bind (parity with 123/天翼/光鸭): dead/revoked cookie must
   // not land in connected_storages. Always probe the account root ("0"), not
   // existing.rootCid (that is the mediary category tree — user may have deleted

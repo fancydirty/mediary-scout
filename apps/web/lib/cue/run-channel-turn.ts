@@ -634,7 +634,7 @@ async function executeCueChannelTurnInner(params: {
                     ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
                     ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
                     ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
-                    ssrfPolicy: {
+                    ssrfPolicy: llmCfg.ssrfPolicy ?? {
                       blockPrivateAndLoopback: false,
                       requireHttps: false,
                     },
@@ -840,7 +840,7 @@ async function executeCueChannelTurnInner(params: {
       ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
       ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
       ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
-      ssrfPolicy: {
+      ssrfPolicy: llmCfg.ssrfPolicy ?? {
         blockPrivateAndLoopback: !isOwner,
         requireHttps: !isOwner,
       },

@@ -21,7 +21,7 @@ export async function requestManualPatrol(): Promise<{ body: ManualPatrolRespons
       return refuse(403, "仅站点所有者可以手动触发全量巡检。");
     }
     if (!(await workerHasConfiguredDrive())) {
-      return refuse(409, "尚未连接任何网盘，请先在「设置 → 网盘」中绑定网盘后再巡检。");
+      return refuse(409, "尚未连接任何网盘，请先在「设置 → 网盘与片源」中绑定网盘后再巡检。");
     }
     const result = await startManualPatrolInBackground();
     if (result.started) {

@@ -69,6 +69,7 @@ const orders: SyncOrderView[] = [
 ];
 
 const renderPanel = (initialStatus: SyncStatusSnapshot) => renderToStaticMarkup(createElement(SyncPanel, { initialStatus }));
+const renderJoin = (initialStatus: SyncStatusSnapshot) => renderToStaticMarkup(createElement(SyncPanel, { initialStatus, onBack: () => {} }));
 const forbidden = /零知识|盲信箱|Vault|E2EE|巡检租约|轮换密钥|密文/i;
 
 beforeEach(() => {
@@ -81,17 +82,20 @@ afterEach(() => vi.unstubAllGlobals());
 
 describe("SyncPanel", () => {
   it("renders the two unpaired paths and defaults new peers to follower", () => {
-    const html = renderPanel(unpaired);
-    expect(html).toContain("多端同步组");
-    expect(html).toContain("创建同步组");
-    expect(html).toContain("加入已有同步组");
-    expect(html).toContain("加入同步组");
+    const choices = renderPanel(unpaired);
+    expect(choices).toContain("邀请其他设备");
+    expect(choices).toContain("连接已有影院");
+    expect(choices).not.toContain("邀请码或邀请链接");
+    const html = renderJoin(unpaired);
     expect(html).toContain("邀请码或邀请链接");
     expect(html).toMatch(/<input\b[^>]*m2-secret-masked[^>]*type="text"[^>]*placeholder="邀请码（MS1-…）或邀请链接"/);
     expect(html).not.toContain('type="password"');
     expect(html).toContain('method="post"');
-    expect(html).toContain('<option value="follower" selected="">观影与下单（推荐 · 交给主处理设备下载入库）</option>');
-    expect(html).toContain("主处理设备（常开在线 · 负责自动追更、获取和换源）");
+    expect(html).not.toContain('name="role"');
+    expect(html).not.toContain("主处理设备");
+    const fields = new FormData();
+    fields.set("role", "primary");
+    expect(setupCommand("pair", fields, "", "", reveal.formattedKey, {})).toMatchObject({ input: { role: "follower" } });
     expect(html).toMatch(/<details[^>]*>.*同步服务地址.*<input[^>]+aria-label="同步服务地址"[^>]+type="url"[^>]+value="https:\/\/sync\.example\.test"/);
     expect(html).not.toContain("立即同步");
   });
@@ -99,16 +103,17 @@ describe("SyncPanel", () => {
   it("defaults every drive to group sharing and preserves a saved local-only choice", () => {
     const defaults = initialDriveModes(drives);
     expect(defaults).toEqual({ cs_pan115: "synced", cs_quark: "synced", cs_uc: "synced", cs_guangya: "synced", cs_tianyi: "synced", cs_pan123: "synced" });
-    const html = renderPanel({ ...unpaired, drives });
-    expect(html.indexOf("创建同步组")).toBeLessThan(html.indexOf(">网盘登录</h3>"));
-    expect(html.indexOf(">网盘登录</h3>")).toBeLessThan(html.indexOf("加入已有同步组"));
+    const html = renderJoin({ ...unpaired, drives });
+    expect(html).toContain('name="confirmMerge"');
+    expect(html).toMatch(/<input[^>]*required=""[^>]*name="confirmMerge"|<input[^>]*name="confirmMerge"[^>]*required=""/);
+    expect(html.indexOf(">网盘登录</h3>")).toBeLessThan(html.indexOf("合并并连接"));
     expect(html.match(/<option value="synced" selected="">组内共用<\/option>/g)).toHaveLength(6);
     expect(html).toContain(singleSessionNotes.synced);
     expect(html).not.toContain(singleSessionNotes.local_override);
 
     const localOnly = { ...pan123, credentialMode: "local_override", credentialModeExplicit: true } as const;
     expect(initialDriveModes([localOnly])).toEqual({ cs_pan123: "local_override" });
-    const saved = renderPanel({ ...unpaired, drives: [localOnly] });
+    const saved = renderJoin({ ...unpaired, drives: [localOnly] });
     expect(saved).toContain('aria-label="家庭盘：网盘登录方式"');
     expect(saved).toContain('<option value="local_override" selected="">仅本机登录</option>');
     expect(saved).toContain(singleSessionNotes.local_override);
@@ -151,8 +156,8 @@ describe("SyncPanel", () => {
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
     const html = renderPanel(paired);
-    for (const label of ["多端同步组", "已加入同步组", "本机：主处理设备", "负责自动追更", "立即同步", "最近同步：", "拉取 8 / 推送 3",
-      "同步记录 320 / 50,000", "字幕空间 2 MB / 512 MB", paired.maskedKey!, "这台设备", "保存设置", "更换密钥与退出",
+    for (const label of ["影院设备", "影院主机", "正在负责追更", "立即同步", "上次同步", "拉取 8 / 推送 3",
+      "同步记录 320 / 50,000", "字幕空间 2 MB / 512 MB", paired.maskedKey!, "本机名称", "保存设置", "更换密钥与退出",
       "更换同步组密钥", "同时清空旧同步组的云端数据", "退出同步组", "同时清空云端同步组数据（组内所有设备都将停止同步）"]) {
       expect(html).toContain(label);
     }
@@ -165,15 +170,21 @@ describe("SyncPanel", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("only shows the local auto-tracking pill for the main device actively doing that work", () => {
-    const pill = 'data-service-pill="on"[^>]*>负责自动追更';
-    expect(renderPanel(paired)).toMatch(new RegExp(pill));
-    const other = { ...paired, patrolLease: { ...paired.patrolLease, holderDeviceId: "other", holderIsSelf: false } };
-    expect(renderPanel(other)).not.toMatch(new RegExp(pill));
-    const follower = renderPanel({ ...paired, role: "follower" });
-    expect(follower).toContain("本机：观影设备");
-    expect(follower).not.toMatch(new RegExp(pill));
-    expect(renderPanel({ ...paired, patrolLease: { ...paired.patrolLease, active: false } })).not.toMatch(new RegExp(pill));
+  it("keeps host actions out of viewer and standby pages, even while holding patrol", () => {
+    expect(renderPanel(paired)).toContain("正在负责追更");
+    expect(renderPanel({ ...paired, patrolLease: { ...paired.patrolLease, active: false } })).not.toContain("正在负责追更");
+    for (const standby of [true, false]) {
+      const status: SyncStatusSnapshot = { ...paired, role: "follower", cinemaRole: standby ? "standby" : "viewer",
+        cinema: { hostId: "host", times: ["06:00"], rev: 1, standbyIds: standby ? [paired.deviceId] : [] },
+        group: { ...fullGroup, devices: [{ ...self, role: "follower" }, { ...self, deviceId: "host", label: "远端", isSelf: false, holdsPatrol: false }] } };
+      const html = renderPanel(status);
+      expect(html).toContain(standby ? "备用设备" : "观影设备");
+      expect(html.includes("正在负责追更")).toBe(standby);
+      expect(html).toContain("退出影院");
+      expect(html).toContain("本机名称");
+      for (const term of ["邀请新设备", "更换同步组密钥", "清空云端", "管理「", "同步服务地址", "同步记录", "拉取 ", paired.maskedKey!])
+        expect(html).not.toContain(term);
+    }
   });
 
   it("renders only plain-language copy and never exposes the internal sync identifier", () => {
@@ -190,7 +201,7 @@ describe("SyncPanel", () => {
   it("shows the local-only frozen state and the matching 123 note in each mode", () => {
     const drive = { ...pan123, status: "frozen", credentialMode: "local_override" } as const;
     const html = renderPanel({ ...paired, drives: [drive] });
-    for (const text of ["123 云盘", "家庭盘", "本机掉线", "仅本机登录", "掉线仅影响本机，不会冻结组内其他设备上的网盘。", singleSessionNotes.local_override]) expect(html).toContain(text);
+    for (const text of ["123 云盘", "家庭盘", "本机掉线", "仅本机登录", "在本机登录", "测试连接", singleSessionNotes.local_override]) expect(html).toContain(text);
     expect(html).not.toContain(drive.providerUid);
     expect(html).not.toContain(singleSessionNotes.synced);
     expect(html).toContain('aria-checked="false"');
@@ -219,7 +230,7 @@ describe("SyncPanel", () => {
     if (!result.ok || !result.reveal) throw new Error("Expected explicit reveal payload");
     const open = renderPairing(result.reveal);
     for (const text of [reveal.formattedKey, reveal.qrDataUrl, 'alt="同步组邀请二维码"', 'width="176"', "复制邀请码", "复制邀请链接", "收起邀请码",
-      "邀请码就是同步组的钥匙，拿到它的人能访问你的片库，请勿发到公开群聊。在任意已加入的设备上随时可以再次查看。"]) expect(open).toContain(text);
+      "邀请码也是恢复密钥。持有人能访问片库和共享的网盘登录，请妥善保管，只给自己的设备使用。"]) expect(open).toContain(text);
     expect(open).not.toContain(reveal.pairingUri); // Only copied on demand, never used as an href.
     expect(open).not.toContain(reveal.vaultId);
     expect(open).not.toMatch(forbidden);
@@ -250,9 +261,9 @@ describe("SyncPanel group management", () => {
   it("falls back to a non-removable row for this device when no roster is available", () => {
     for (const status of [paired, { ...paired, group: { ...fullGroup, devices: [], liveCount: 1, full: false } }]) {
       const html = renderPanel(status);
-      expect(html).toMatch(/data-service-pill="neutral"[^>]*>1 \/ 5 台/);
-      expect(html).toMatch(/<li[^>]*>.*家里 NAS.*>本机<.*>主处理设备<.*>状态未知<.*<\/li>/);
-      expect(html).not.toContain('aria-label="移除「');
+      expect(html).toContain("1 / 5 台");
+      expect(html).toMatch(/<li[^>]*>.*家里 NAS.*>本机<.*>影院主机<.*>状态未知<.*<\/li>/);
+      expect(html).not.toContain('aria-label="管理「');
     }
   });
 
@@ -260,19 +271,16 @@ describe("SyncPanel group management", () => {
     const away = { ...peer("old-phone", "旧手机", "offline", "mobile"), evicted: true };
     const group = { ...fullGroup, devices: [...devices, away] };
     const html = renderPanel({ ...paired, group });
-    expect(html).toMatch(/data-service-pill="warn"[^>]*>5 \/ 5 台/);
-    for (const text of ["组内设备", "同步组已满 5 台设备，移除不用的旧设备后即可邀请新设备。", "未命名设备", "负责自动追更", "近期活跃", "离线", "状态未知",
-      "当前已满 5 台设备，新设备扫码会提示名额已满，请先移除一台旧设备。", "显示邀请码"]) expect(html).toContain(text);
-    expect(html).toMatch(/<li[^>]*>.*lucide-server.*家里 NAS.*>本机<.*>主处理设备<.*>在线<.*<\/li>/);
-    expect(html).toMatch(/<li[^>]*>.*lucide-laptop.*书房电脑.*>观影设备<.*>近期活跃<.*<\/li>/);
-    expect(html).toContain("lucide-smartphone");
-    expect(html).toContain('aria-label="移除「书房电脑」"');
-    expect(html).not.toContain('aria-label="移除「家里 NAS」"');
-    expect(html).not.toContain('aria-label="移除「旧手机」"');
+    expect(html).toContain("5 / 5 台");
+    for (const text of ["影院设备", "未命名设备", "正在负责追更", "近期活跃", "离线", "状态未知",
+      "当前已满 5 台设备", "显示邀请码", "lucide-smartphone", "lucide-laptop"]) expect(html).toContain(text);
+    expect(html).toContain('aria-label="管理「书房电脑」"');
+    expect(html).not.toContain('aria-label="管理「家里 NAS」"');
+    expect(html).not.toContain("旧手机");
     expect(html).not.toContain("确认移除");
 
     const available = renderPanel({ ...paired, group: { ...group, devices: devices.slice(0, 3), liveCount: 3, full: false } });
-    expect(available).toMatch(/data-service-pill="neutral"[^>]*>3 \/ 5 台/);
+    expect(available).toContain("3 / 5 台");
     expect(available).toContain("邀请新设备");
     expect(available).not.toContain("当前已满");
   });
@@ -289,9 +297,9 @@ describe("SyncPanel group management", () => {
 
   it("puts the quarantine notice first and only allows resuming while paused", () => {
     const html = renderPanel(evicted);
-    expect(html.indexOf("已移出同步组")).toBeLessThan(html.indexOf("多端同步组"));
+    expect(html.indexOf("已移出同步组")).toBeLessThan(html.indexOf("设备与同步"));
     expect(html).toMatch(/data-service-pill="warn"[^>]*>自动追更已暂停/);
-    expect(html).toContain("这台设备已被「书房电脑」移出同步组。本机已有片库完整保留；为避免与同步组冲突，本机后台自动追更已暂停。");
+    expect(html).toContain("这台设备已被「书房电脑」移出同步组。片库仍保留在本机。");
     expect(html).toContain("恢复为本机独立使用");
     const noLongerPaused = renderPanel({ ...evicted, notice: { ...evictionNotice, byLabel: null, quarantined: false } });
     expect(noLongerPaused).toMatch(/data-service-pill="warn"[^>]*>已移出/);
@@ -349,8 +357,7 @@ describe("SyncSection", () => {
     expect(connection).toHaveBeenCalledBefore(mocks.getSyncStatusSnapshot);
     const html = renderToStaticMarkup(section);
     expect(html).toContain('id="mediary-sync"');
-    expect(html).toContain("多端同步组");
-    expect(html).toContain("组内设备");
+    expect(html).toContain("影院设备");
     expect(html).not.toContain("零知识");
     expect(html).not.toContain("密文");
     expect(html).toContain(paired.maskedKey);

@@ -69,7 +69,7 @@ export function classifySearchSourceFault(
     ...(codes.has("CONNECTOR_AUTH") || codes.has("CONNECTOR_AUTH_FAILED") ? ["连接器访问密钥"] : []),
   ];
   const reason = keys.length > 0
-    ? `${named}鉴权失败，没能取回候选。请前往「设置 → 资源与服务」检查${keys.join("和")}后重试。`
+    ? `${named}鉴权失败，没能取回候选。请前往「设置 → 网盘与片源」检查${keys.join("和")}后重试。`
     : isProtocol
       ? `${named} 的响应不符合预期的接口格式（地址可能指向了别的服务），本轮没能取回任何候选。请检查搜索源地址后重试。`
       : `${named} 本轮连不上，没能取回任何候选。已按「搜索源不可用」收尾，资源留待源恢复后自动重试。`;

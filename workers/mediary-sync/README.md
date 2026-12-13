@@ -39,6 +39,16 @@ WHERE incarnation = '';
 
 ## Concurrency and maintenance
 
+- Apply migrations `0004` and `0005` before upgrading the relay, then upgrade
+  the host before inviting more devices. A cinema records its host, standby
+  list, schedule and completed slots in the encrypted `cinema:v1` lease
+  record. D1 keeps its opaque address alongside the existing owner slot.
+  A handoff moves both in one transaction. Upgraded hosts flag batches that
+  require the current owner, so a delayed upload cannot undo that handoff.
+  Upgrade all previously active processors before using standby mode.
+- A new computer shows a public challenge for two minutes. A paired phone
+  requests confirmation from the host over sync. The relay holds at most
+  one encrypted invitation per vault, consumed once or discarded on expiry.
 - D1 assigns sequences inside the CAS statement's transaction. Rejected CAS
   attempts consume no sequence; conflict ciphertext and the verdict come from
   the same transaction. `changes` returns the latest row per key, not a history

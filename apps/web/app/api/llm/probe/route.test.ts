@@ -100,6 +100,13 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
     vi.restoreAllMocks();
   });
 
+  it.each([probePost, discoverPost])("blocks real model requests on a viewer", async send => {
+    await repo.setAccountSetting(ACCOUNT_ID, "sync:v1:local_config", JSON.stringify({ enabled: true, role: "follower" }));
+    const response = await send(makeJsonReq("http://localhost:3000/api/llm/probe", {}));
+    expect(response.status).toBe(403);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
   it("NEVER leaks the saved DeepSeek API key when probing a different host (cross-origin protection)", async () => {
     const seenKeys: Array<[string | null, string | null]> = [];
     globalThis.fetch = vi.fn(async (input, init) => {

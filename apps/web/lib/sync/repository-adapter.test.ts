@@ -186,7 +186,7 @@ describe("two SQLite replicas through the real Worker", () => {
     expect(byProvider.tianyi!.payload).toEqual({ accessToken: "TAT", refreshToken: "TRT", sson: "SSO", meta: { credentialEpoch: 2 } });
     expect((await b.repo.getSyncStateRecord({ accountId, coll: "drive", logicalKey: "123:pan123-uid" }))!.envelopeJson).not.toContain("LOCAL ONLY");
     expect(await b.repo.getAccountSetting(accountId, "virtual_emby_token")).toBeNull();
-    expect(await b.repo.getAccountSetting(accountId, "patrol_concurrency")).toBe("4");
+    expect(await b.repo.getAccountSetting(accountId, "patrol_concurrency")).toBeNull();
     expect(JSON.parse((await b.repo.getAccountSetting(accountId, "drive_order"))!)).toEqual([byProvider.tianyi!.id, byProvider.pan115!.id]);
     expect(await b.repo.getAccountSetting(accountId, `discovery:v1:secret:${connectorId}`)).toContain("private-token");
     expect(await b.repo.getAccountSetting(accountId, "discovery:v1:registry")).toContain(connectorId);
@@ -472,17 +472,17 @@ describe("two SQLite replicas through the real Worker", () => {
 
   it("does not commit a remote page when an application row raced the snapshot", async () => {
     const { a } = await setupSync();
-    await a.repo.setAccountSetting(accountId, "patrol_concurrency", "2");
+    await a.repo.setAccountSetting(accountId, "patrol_paused_tv_ids", "2");
     const adapter = new RepositorySyncAdapter(a.repo, accountId, "racer");
     const checkpoint = await adapter.loadCheckpoint();
-    const local = (await adapter.getLocalRecord("setting", "patrol_concurrency"))!;
+    const local = (await adapter.getLocalRecord("setting", "patrol_paused_tv_ids"))!;
     const envelope = { ...local.envelope, payload: { value: "8" } };
-    await a.repo.setAccountSetting(accountId, "patrol_concurrency", "3");
+    await a.repo.setAccountSetting(accountId, "patrol_paused_tv_ids", "3");
     await expect(adapter.applyRemoteBatch({ blobs: [], workspaceConflicts: [], checkpoint: { ...checkpoint, cursor: 20 }, records: [
       { ...local, envelope, expectedLocalHash: local.localHash, remoteRev: 8, pushedHash: "remote" },
     ] })).rejects.toBeInstanceOf(SyncLocalRaceError);
-    expect(await a.repo.getAccountSetting(accountId, "patrol_concurrency")).toBe("3");
+    expect(await a.repo.getAccountSetting(accountId, "patrol_paused_tv_ids")).toBe("3");
     expect(JSON.parse((await a.repo.getAccountSetting(accountId, configKey))!).cursor).toBe(0);
-    expect(await a.repo.getSyncStateRecord({ accountId, coll: "setting", logicalKey: "patrol_concurrency" })).toMatchObject({ remoteRev: 0 });
+    expect(await a.repo.getSyncStateRecord({ accountId, coll: "setting", logicalKey: "patrol_paused_tv_ids" })).toMatchObject({ remoteRev: 0 });
   });
 });

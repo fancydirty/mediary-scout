@@ -717,7 +717,7 @@ async function performMuseAction(
       ok: false,
       status: "missing_assrt_token",
       httpStatus: 400,
-      message: "当前字幕来源已全部关闭，请前往「设置 → 资源与服务」添加字幕连接器或配置其他字幕来源。",
+      message: "当前字幕来源已全部关闭，请前往「设置 → 网盘与片源」添加字幕连接器或配置其他字幕来源。",
     };
   }
   if (signal?.aborted) return leaseLostResult();
@@ -756,7 +756,7 @@ async function performMuseAction(
         ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
         ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
         providerName: "mediary-muse-subtitle",
-        ssrfPolicy: {
+        ssrfPolicy: llmCfg.ssrfPolicy ?? {
           blockPrivateAndLoopback: !isOwner,
           requireHttps: !isOwner,
         },

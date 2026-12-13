@@ -11,12 +11,10 @@ export interface TrayMenuState {
   items: TrayItem[];
 }
 
-/** Decide what happens when the user closes the main window. Normal use = hide (keep the
- *  server + patrol alive); only a real quit lets the window actually close. */
-export function onWindowClose(input: { isQuitting: boolean }): { preventDefault: boolean; hideWindow: boolean } {
-  return input.isQuitting
-    ? { preventDefault: false, hideWindow: false }
-    : { preventDefault: true, hideWindow: true };
+/** A close that should exit still goes through Electron's before-quit cleanup. */
+export function onWindowClose(input: { isQuitting: boolean; keepRunning: boolean }): "close" | "hide" | "quit" {
+  if (input.isQuitting) return "close";
+  return input.keepRunning ? "hide" : "quit";
 }
 
 /** Build the tray menu descriptor from current state. Labels are user-facing (Chinese, to

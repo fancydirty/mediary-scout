@@ -10,7 +10,7 @@ import { resolveCurrentIsOwner } from "../../lib/settings-attention-server";
 import { getAccountScopedSettings, getCurrentAccountId } from "../../lib/workflow-runtime";
 
 /**
- * External Emby / Jellyfin / Plex / Webhook refresh section under Settings -> 播放与直连.
+ * External Emby / Jellyfin / Plex / Webhook refresh section under Settings -> 播放.
  * Fail-closed: returns null for unauthenticated remote callers so global settings and
  * MEDIA_TRACK_{EMBY,JELLYFIN,PLEX,MEDIA_WEBHOOK}_* env vars are never leaked.
  */

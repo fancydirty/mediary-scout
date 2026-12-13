@@ -133,7 +133,7 @@ export function isMergedSourceEvidenceUsable(health: MergedSourceHealth | undefi
   return !health || health.status === "healthy" || health.status === "degraded";
 }
 
-export const NO_SEARCH_SOURCE_MESSAGE = "未配置与当前网盘兼容的资源搜索服务。请前往「设置 → 资源与服务」接入资源连接器后重试。";
+export const NO_SEARCH_SOURCE_MESSAGE = "未配置与当前网盘兼容的资源搜索服务。请前往「设置 → 网盘与片源」接入资源连接器后重试。";
 
 export function mergeSourceHealth(healths: readonly SourceHealth[]): MergedSourceHealth {
   if (healths.length === 0) {

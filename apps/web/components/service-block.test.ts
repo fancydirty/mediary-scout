@@ -78,8 +78,7 @@ describe("ServiceBlock", () => {
       children: createElement("input", { "aria-label": "HaisouKey" }),
     });
     expect(collapsed).toContain('data-slot="service-collapsible"');
-    expect(collapsed).toContain('aria-label="展开 海搜 (haisou) 配置"');
-    expect(collapsed).toContain("展开配置");
+    expect(collapsed).toMatch(/<summary>.*海搜 \(haisou\).*未配置.*<\/summary>/);
     expect(collapsed).toContain("配额说明");
     expect(collapsed).toContain('aria-label="HaisouKey"');
     // Closed by default & strictly ONE <details> element (no awkward nested disclosure)

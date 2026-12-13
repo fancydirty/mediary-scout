@@ -1,10 +1,19 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
+
+const accessHooks = vi.hoisted(() => ({
+  canManageCinema: vi.fn(async (_accountId: string, _repo?: unknown) => true),
+}));
+
+vi.mock("./sync/access", () => ({
+  canManageCinema: (accountId: string, repo?: unknown) => accessHooks.canManageCinema(accountId, repo),
+}));
 
 import {
   getActiveChannelCountForTests,
   pollUpdateHoldOnce,
+  reconcileCinemaChannels,
   reloadChannel,
   setChannelSupervisorFactoriesForTests,
   stopAllChannels,
@@ -17,6 +26,11 @@ vi.mock("./demo-mode", () => ({
 }));
 
 describe("channel-supervisor lifecycle & concurrency guarantees", () => {
+  beforeEach(() => {
+    accessHooks.canManageCinema.mockReset();
+    accessHooks.canManageCinema.mockResolvedValue(true);
+  });
+
   afterEach(async () => {
     clearUpdateHold();
     await stopAllChannels();
@@ -198,5 +212,191 @@ describe("channel-supervisor lifecycle & concurrency guarantees", () => {
       ),
     ).rejects.toThrow("系统正在更新");
     expect(afterCalled).toBe(false);
+  });
+
+  it("blocks non-host starts, stops running pollers on demotion, and avoids unconditional restart when already running", async () => {
+    let tgStarts = 0;
+    let tgStops = 0;
+    let wxStarts = 0;
+    let wxStops = 0;
+
+    setChannelSupervisorFactoriesForTests({
+      createTelegram: async () => {
+        tgStarts += 1;
+        return {
+          isActive: () => true,
+          stop: async () => {
+            tgStops += 1;
+          },
+        };
+      },
+      createWeixin: async () => {
+        wxStarts += 1;
+        return {
+          isActive: () => true,
+          stop: async () => {
+            wxStops += 1;
+          },
+        };
+      },
+    });
+
+    // Non-host cannot start either channel
+    accessHooks.canManageCinema.mockResolvedValue(false);
+    await reloadChannel("acct_role", "telegram");
+    await reconcileCinemaChannels("acct_role");
+    expect(tgStarts).toBe(0);
+    expect(wxStarts).toBe(0);
+    expect(getActiveChannelCountForTests()).toBe(0);
+
+    // Promote to host -> reconcile starts both channels
+    accessHooks.canManageCinema.mockResolvedValue(true);
+    await reconcileCinemaChannels("acct_role");
+    expect(tgStarts).toBe(1);
+    expect(wxStarts).toBe(1);
+    expect(getActiveChannelCountForTests()).toBe(2);
+
+    // Calling reconcileCinemaChannels again while still eligible MUST NOT restart live pollers
+    await reconcileCinemaChannels("acct_role");
+    expect(tgStarts).toBe(1);
+    expect(tgStops).toBe(0);
+    expect(wxStarts).toBe(1);
+    expect(wxStops).toBe(0);
+    expect(getActiveChannelCountForTests()).toBe(2);
+
+    // Demote back to standby/viewer/evicted -> reliably stops both pollers
+    accessHooks.canManageCinema.mockResolvedValue(false);
+    await reconcileCinemaChannels("acct_role");
+    expect(tgStops).toBe(1);
+    expect(wxStops).toBe(1);
+    expect(getActiveChannelCountForTests()).toBe(0);
+
+    // Restore host -> starts both again
+    accessHooks.canManageCinema.mockResolvedValue(true);
+    await reconcileCinemaChannels("acct_role");
+    expect(tgStarts).toBe(2);
+    expect(wxStarts).toBe(2);
+    expect(getActiveChannelCountForTests()).toBe(2);
+  });
+
+  it("stops a concurrently starting poller when role demotes mid-startup", async () => {
+    let markCreateEntered!: () => void;
+    const createEntered = new Promise<void>((resolve) => {
+      markCreateEntered = resolve;
+    });
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    let createdStops = 0;
+    let allowed = true;
+    accessHooks.canManageCinema.mockImplementation(async () => allowed);
+
+    setChannelSupervisorFactoriesForTests({
+      createTelegram: async () => {
+        markCreateEntered();
+        await createGate;
+        return {
+          isActive: () => true,
+          stop: async () => {
+            createdStops += 1;
+          },
+        };
+      },
+    });
+
+    const startPromise = reloadChannel("acct_race", "telegram");
+    try {
+      await createEntered;
+      // Demote while createTelegram is genuinely in flight and trigger reconcile concurrently
+      allowed = false;
+      const demotePromise = reconcileCinemaChannels("acct_race");
+      releaseCreate();
+      await Promise.all([startPromise, demotePromise]);
+    } finally {
+      releaseCreate();
+    }
+    expect(createdStops).toBe(1);
+    expect(getActiveChannelCountForTests()).toBe(0);
+  });
+
+  it("re-verifies canManageCinema on update-hold resume and defers promotion during active hold until hold clears", async () => {
+    let tgStarts = 0;
+    let wxStarts = 0;
+    let allowed = true;
+    accessHooks.canManageCinema.mockImplementation(async () => allowed);
+
+    setChannelSupervisorFactoriesForTests({
+      createTelegram: async () => {
+        tgStarts += 1;
+        return { isActive: () => true, stop: async () => undefined };
+      },
+      createWeixin: async () => {
+        wxStarts += 1;
+        return { isActive: () => true, stop: async () => undefined };
+      },
+    });
+
+    // 1. Host running -> update hold -> demoted during hold -> hold clears => MUST stay stopped
+    await reconcileCinemaChannels("acct_hold");
+    expect(getActiveChannelCountForTests()).toBe(2);
+
+    const now1 = Date.now();
+    setUpdateHold(now1, 60_000);
+    expect(await pollUpdateHoldOnce(now1 + 100)).toBe(true);
+    expect(getActiveChannelCountForTests()).toBe(0);
+
+    allowed = false;
+    await pollUpdateHoldOnce(now1 + 65_000);
+    expect(getActiveChannelCountForTests()).toBe(0);
+    expect(tgStarts).toBe(1);
+    expect(wxStarts).toBe(1);
+
+    // 2. Non-host -> update hold active -> promoted during hold -> reconcile defers start until hold clears
+    const now2 = Date.now();
+    setUpdateHold(now2, 60_000);
+    allowed = true;
+    await reconcileCinemaChannels("acct_hold", now2 + 100);
+    expect(getActiveChannelCountForTests()).toBe(0);
+    expect(tgStarts).toBe(1);
+    expect(wxStarts).toBe(1);
+
+    clearUpdateHold();
+    await pollUpdateHoldOnce(now2 + 200);
+    expect(getActiveChannelCountForTests()).toBe(2);
+    expect(tgStarts).toBe(2);
+    expect(wxStarts).toBe(2);
+  });
+
+  it("stops live handles registered by another Next.js bundle via globalThis state and still stops sibling channel if one stop() fails", async () => {
+    setChannelSupervisorFactoriesForTests({});
+    const key = Symbol.for("mediary-scout.channel-supervisor");
+    const globalStore = globalThis as typeof globalThis & {
+      [key]?: { handles: Map<string, { handle: { stop: () => Promise<void>; isActive?: () => boolean }; stopPromise: Promise<void> | null }> };
+    };
+    let wxStopped = false;
+    globalStore[key]!.handles.set("acct_bundle:telegram", {
+      handle: {
+        isActive: () => false,
+        stop: async () => {
+          throw new Error("tg stop failed");
+        },
+      },
+      stopPromise: null,
+    });
+    globalStore[key]!.handles.set("acct_bundle:wechat", {
+      handle: {
+        isActive: () => true,
+        stop: async () => {
+          wxStopped = true;
+        },
+      },
+      stopPromise: null,
+    });
+
+    accessHooks.canManageCinema.mockResolvedValue(false);
+    await expect(reconcileCinemaChannels("acct_bundle")).rejects.toThrow("tg stop failed");
+    expect(wxStopped).toBe(true);
+    expect(getActiveChannelCountForTests()).toBe(0);
   });
 });

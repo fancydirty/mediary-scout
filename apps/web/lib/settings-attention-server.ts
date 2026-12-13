@@ -5,6 +5,8 @@ import {
   resolveWorkspaceFromParam,
   type WorkflowRepository,
 } from "@media-track/workflow";
+import { canManageCinema } from "./sync/access";
+import { drivePolicy, objectValue, DRIVE_MODES_KEY, type DriveModes } from "./sync/drive-policy";
 import { listConnectorsForUi } from "./connector-registry";
 import { isDemoMode } from "./demo-mode";
 import { loadUpdateView } from "./update-view-server";
@@ -92,19 +94,14 @@ export async function loadSettingsAttentionSummary(options?: {
     options?.w ?? undefined,
   );
 
-  // 「未配置 AI 模型」提醒的口径必须与获取链路一致：resolveAgentModelConfig
-  // 会经 DB → env → 出厂免费预设（Kilo 免费池）回落，零配置出厂态下生效配置
-  // 依然存在（baseURL/modelId 永远有值）——看原始 DB 配置（getLlmConfig）会把
-  // 开箱即用的出厂态误报成「还没配置 AI 模型」。提醒只剩一个真语义：生效配置
-  // 真的无法构造模型（半截配置：只有地址没模型名，回落分支不接这种用户错误）。
-  // 判定用 llmConfigError === null（Copilot r2 C）：Boolean(baseURL && modelId)
-  // 会把纯空白串当 truthy —— 空白 baseURL + 有值 modelId 的形态会被误标
-  // configured、抑制提醒，而获取链路的 llmConfigError 会拒绝这种配置。
-  const [llm, isOwner, connectors] = await Promise.all([
-    resolveAgentModelConfig(getAccountScopedSettings(accountId)),
+  const manager = await canManageCinema(accountId, repository);
+  const [llm, isOwner, connectors, modes] = await Promise.all([
+    manager ? resolveAgentModelConfig(getAccountScopedSettings(accountId)) : null,
     resolveIsOwner(repository, accountId),
-    listConnectorsForUi(repository, accountId), // Read recorded health; never probe on poll.
+    manager ? listConnectorsForUi(repository, accountId) : [],
+    manager ? null : repository.getAccountSetting(accountId, DRIVE_MODES_KEY),
   ]);
+  const localModes = objectValue(modes) as DriveModes;
   // update_available 只对站主存在（见 buildSettingsAttentionItems 的 isOwner
   // 门控），所以非站主不该付这份代价。徽章每 8s 轮询：传 updaterStatus:false 跳过
   // 更新助手往返，只问发布视图有没有更新的发行版。桌面也算——loadUpdateView 在桌面
@@ -117,14 +114,15 @@ export async function loadSettingsAttentionSummary(options?: {
   const items = buildSettingsAttentionItems({
     demo: false,
     isOwner,
-    drives: drives.map((drive) => ({
+    viewer: !manager,
+    drives: drives.filter(d => manager || drivePolicy(d, localModes).credentialMode === "local_override").map((drive) => ({
       id: drive.id,
       provider: drive.provider,
       label: drive.label,
       status: drive.status,
     })),
     brandLabel,
-    llmConfigured: llmConfigError(llm) === null,
+    llmConfigured: !llm || llmConfigError(llm) === null,
     faultedConnectors: connectors.filter((item) => item.enabled && item.lastHealth?.status === "fault")
       .map((item) => ({ id: item.id, name: item.manifest.name })),
     availableUpdate,

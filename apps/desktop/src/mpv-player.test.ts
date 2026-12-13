@@ -32,9 +32,9 @@ class FakeMpvChild extends EventEmitter {
   killedWith: Array<NodeJS.Signals | number | undefined> = [];
   ignoreTerm = false;
 
-  reply(conn: net.Socket, msg: { command: unknown[]; request_id: number }): void {
+  reply(conn: net.Socket, msg: { command: unknown[]; request_id: number }, data?: unknown): void {
     if (conn.destroyed || conn.writableEnded) return;
-    const ack = JSON.stringify({ error: "success", request_id: msg.request_id }) + "\n";
+    const ack = JSON.stringify({ error: "success", request_id: msg.request_id, data }) + "\n";
     if (msg.command[0] !== "quit" || this.ignoreTerm) {
       conn.write(ack);
       return;
@@ -219,6 +219,15 @@ describe("Security invariants: IPC dir 0o700, symlink rejection, header strippin
     expect(applyMpvIpcLine(st, '{"event":"end-file","reason":"eof"}')).toBe(true);
     expect(computePlayedFlag(st)).toBe(true);
   });
+
+  it.each([["sm", "--sub-scale=0.8"], ["md", undefined], ["lg", "--sub-scale=1.25"]] as const)(
+    "applies subtitle size %s without changing the default ASS styling mode", (subtitleSize, scaleArg) => {
+      const args = buildMpvArgs({ ipcPath: "/tmp/mpv.sock", playbackPreferences: { speed: 1, subtitles: "preferred", subtitleSize } });
+      expect(args.filter(arg => arg.startsWith("--sub-scale="))).toEqual(scaleArg ? [scaleArg] : []);
+      expect(args.some(arg => arg.startsWith("--sub-ass-override="))).toBe(false);
+      expect(args).toContain("--sub-ass-force-margins=yes");
+    },
+  );
 });
 
 describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", () => {
@@ -286,7 +295,19 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
     expect(closeCalls).toBe(1);
   });
 
-  it("switches idle=yes on file-loaded, picks ONLY explicit default subtitle, awaits slow onProgress BEFORE ended, and quits cleanly", async () => {
+  it.each([
+    { label: "preferred selects only the explicit default", preference: "preferred", englishDefault: false,
+      embedded: undefined, chineseUnavailable: false, expectedEnglish: "auto", expectedChinese: "select" },
+    { label: "Chinese download outranks an English default", preference: "zh", englishDefault: true,
+      embedded: undefined, chineseUnavailable: false, expectedEnglish: "auto", expectedChinese: "select" },
+    { label: "Chinese embedded track outranks the downloaded default", preference: "zh", englishDefault: true,
+      embedded: { type: "sub", id: 8, lang: "zho-Hans", selected: false }, chineseUnavailable: false,
+      expectedEnglish: "auto", expectedChinese: "auto" },
+    { label: "Chinese mode falls back when the download fails", preference: "zh", englishDefault: true,
+      embedded: undefined, chineseUnavailable: true, expectedEnglish: "select", expectedChinese: null },
+  ] as const)("$label and flushes progress before quitting", async ({
+    preference, englishDefault, embedded, expectedEnglish, expectedChinese, chineseUnavailable
+  }) => {
     const commandsSeen: unknown[][] = [];
     const timeline: string[] = [];
     let activeConn: net.Socket | null = null;
@@ -309,13 +330,17 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
         startSeconds: 120,
         knownDurationSeconds: 7200,
         localSubtitles: [
-          { localPath: sub0, displayTitle: "English", language: "eng", isDefault: false },
-          { localPath: sub1, displayTitle: "简中特效", language: "chi", isDefault: true },
+          { localPath: sub0, displayTitle: "English", language: "eng", isDefault: englishDefault },
+          {
+            localPath: sub1, displayTitle: "中文字幕", language: "zh-Hant", isDefault: !englishDefault,
+            ...(chineseUnavailable ? { ready: Promise.resolve(false) } : {}),
+          },
         ],
         embyItemId: "m1",
       },
       {
         binaryPath: "/usr/local/bin/mpv",
+        playbackPreferences: { speed: 1.25, subtitles: preference, subtitleSize: "md" },
         connectTimeoutMs: 3_000,
         onProgress: async (ev) => {
           if (ev.ended) {
@@ -333,6 +358,8 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
           rmSync(tempSubDir, { recursive: true, force: true });
         },
         spawnImpl: ((_bin: string, args: readonly string[]) => {
+          expect(args).toContain("--speed=1.25");
+          if (preference === "zh") expect(args).toContainEqual(expect.stringMatching(/^--slang=zh,chi,zho,/));
           const ipcArg = args.find((a) => a.startsWith("--input-ipc-server="))!;
           const sockPath = ipcArg.replace("--input-ipc-server=", "");
           pathsToClean.push(sockPath);
@@ -347,7 +374,7 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
                 const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
                 buf = buf.slice(nl + 1);
                 commandsSeen.push(msg.command);
-                fakeChild!.reply(conn, msg);
+                fakeChild!.reply(conn, msg, msg.command[0] === "get_property" && embedded ? [embedded] : undefined);
                 nl = buf.indexOf("\n");
               }
             });
@@ -362,14 +389,15 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
     expect(res.ok).toBe(true);
     activeConn!.write('{"event":"file-loaded"}\n');
     await vi.waitFor(() => {
-      expect(commandsSeen.some((c) => c[0] === "sub-add" && c[1] === sub1)).toBe(true);
+      const expected = [["sub-add", sub0, expectedEnglish, "English", "eng"]];
+      if (expectedChinese) expected.push(["sub-add", sub1, expectedChinese, "中文字幕", "zh-Hant"]);
+      const ordered = preference === "zh" && expectedChinese ? expected.reverse() : expected;
+      expect(commandsSeen.filter(c => c[0] === "sub-add")).toEqual(ordered);
     });
 
     // Must switch idle=yes so real mpv survives transient stream errors!
     expect(commandsSeen).toContainEqual(["set_property", "idle", "yes"]);
-    // Index 0 must be "auto" because index 1 has explicit isDefault: true!
-    expect(commandsSeen).toContainEqual(["sub-add", sub0, "auto", "English", "eng"]);
-    expect(commandsSeen).toContainEqual(["sub-add", sub1, "select", "简中特效", "chi"]);
+    if (embedded) expect(commandsSeen).toContainEqual(["set_property", "sid", embedded.id]);
 
     activeConn!.write('{"event":"property-change","name":"duration","data":7200}\n');
     activeConn!.write('{"event":"property-change","name":"time-pos","data":7195}\n');
@@ -604,11 +632,12 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
     expect(uiEvents.some((e) => e.type === "error")).toBe(true);
   });
 
-  it("seamless EOF auto-advance hot-loads the next episode inside the same mpv window, flushing per-episode progress accurately", async () => {
+  it.each(["preferred", "off"] as const)("seamless EOF advances with subtitles %s and flushes progress per episode", async (subtitles) => {
     const manager = new MpvPlayerManager();
     const progressFlushes: MpvProgressEvent[] = [];
     const uiEvents: MpvUiEvent[] = [];
     const loadedUrls: string[] = [];
+    const commandsSeen: unknown[][] = [];
     const subAddCalls: string[] = [];
     let e1Cleaned = false;
     let resolveLate!: (ok: boolean) => void;
@@ -618,6 +647,9 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
     let spawnedChild: FakeMpvChild | null = null;
 
     const spawnAuto = ((_bin: string, args: readonly string[]) => {
+      expect(args.includes("--sid=no")).toBe(subtitles === "off");
+      expect(args).toContain("--speed=2");
+      expect(args).toContain("--sub-scale=1.25");
       const sockPath = args.find((a) => a.startsWith("--input-ipc-server="))!.replace("--input-ipc-server=", "");
       pathsToClean.push(sockPath);
       const child = new FakeMpvChild();
@@ -631,6 +663,7 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
           while (nl >= 0) {
             const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
             buf = buf.slice(nl + 1);
+            commandsSeen.push(msg.command);
             child.reply(conn, msg);
             if (msg.command[0] === "loadfile") {
               loadedUrls.push(String(msg.command[1]));
@@ -670,6 +703,7 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
       },
       {
         binaryPath: "/usr/local/bin/mpv",
+        playbackPreferences: { speed: 2, subtitles, subtitleSize: "lg" },
         spawnImpl: spawnAuto,
         onCleanup: () => {
           e1Cleaned = true;
@@ -712,6 +746,16 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
     resolveLate(true);
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(subAddCalls).toEqual(["/tmp/sub_ep1.ass", "/tmp/sub_ep2.ass"]);
+    const attachFlag = subtitles === "off" ? "auto" : "select";
+    expect(commandsSeen.filter(c => c[0] === "sub-add")).toEqual(
+      ["/tmp/sub_ep1.ass", "/tmp/sub_ep2.ass"].map(file => ["sub-add", file, attachFlag, "简中", "chi"]),
+    );
+    if (subtitles === "off") {
+      const nextLoad = commandsSeen.findIndex(c => c[0] === "loadfile" && String(c[1]).includes("/ep2/"));
+      expect(commandsSeen.slice(nextLoad - 2, nextLoad)).toEqual([
+        ["set_property", "sid", "no"], ["set_property", "secondary-sid", "no"],
+      ]);
+    }
     expect(e1Cleaned).toBe(true);
     expect(e2Cleaned).toBe(false);
     expect(spawnedChild!.exitCode).toBeNull(); // Same mpv process stayed open!

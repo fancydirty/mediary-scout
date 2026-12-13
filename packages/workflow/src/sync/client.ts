@@ -5,7 +5,7 @@ import { validateSyncServerUrl, type VaultKeys } from "./key.js";
 
 export const SYNC_BATCH_LIMIT = 200;
 export const SYNC_ERROR_CODES = [
-  "unauthorized", "bad_request", "not_found", "conflict", "vault_reset",
+  "not_vault_owner", "assignment_changed", "unauthorized", "bad_request", "not_found", "conflict", "vault_reset",
   "device_limit_reached", "device_evicted", "device_unregistered", "payment_required",
   "rate_limited", "busy", "at_capacity", "mailbox_full", "internal_error",
 ] as const;
@@ -212,20 +212,29 @@ export class MediarySyncHttpClient {
     return this.json<{ serverTime: number; maxDevices: number; devices: DevicePresence[] }>(
       this.request(this.vaultPath("/devices"), "GET"));
   }
-  pushBatch(items: readonly SyncBatchWrite[], expectedIncarnation?: string | null, options?: DeviceSlotOptions) {
+  pushBatch(items: readonly SyncBatchWrite[], expectedIncarnation?: string | null, options?: DeviceSlotOptions & { requireCinemaOwner?: boolean }) {
     if (!items.length || items.length > SYNC_BATCH_LIMIT) throw new RangeError("Invalid sync batch size");
     return this.json<SyncBatchResult>(this.request(this.vaultPath("/records:batch"), "POST",
-      { ...options, json: { items, ...(expectedIncarnation ? { expectedIncarnation } : {}) } }));
+      { ...options, json: { items, ...(options?.requireCinemaOwner ? { requireCinemaOwner: true } : {}),
+        ...(expectedIncarnation ? { expectedIncarnation } : {}) } }));
   }
-  putRecord(coll: SyncCollection, ek: string, write: SyncWrite, expectedIncarnation?: string | null) {
+  putRecord(coll: SyncCollection, ek: string, write: SyncWrite & { initializeCinema?: boolean }, expectedIncarnation?: string | null) {
     const { expectedRev, deleted, hlc, device, ct } = write;
     return this.json<SyncSingleWriteResult>(this.request(this.recordPath(coll, ek), "PUT",
-      { json: { expectedRev, deleted, hlc, device, ct, ...(expectedIncarnation ? { expectedIncarnation } : {}) } }), 409);
+      { json: { expectedRev, deleted, hlc, device, ct, ...(write.initializeCinema ? { initializeCinema: true } : {}), ...(expectedIncarnation ? { expectedIncarnation } : {}) } }), 409);
   }
   deleteRecord(coll: SyncCollection, ek: string, write: Omit<SyncWrite, "deleted">) {
     const { expectedRev, hlc, device, ct } = write;
     return this.json<SyncSingleWriteResult>(this.request(this.recordPath(coll, ek), "DELETE",
       { json: { expectedRev, hlc, device, ct } }), 409);
+  }
+  handoff(record: SyncBatchWrite, previousSlot: string, nextSlot: string, expectedIncarnation: string) {
+    return this.json<Extract<SyncSingleWriteResult, { ok: true }>>(this.request(this.vaultPath("/handoff"), "POST",
+      { json: { record, previousSlot: validateDeviceSlot(previousSlot), nextSlot: validateDeviceSlot(nextSlot), expectedIncarnation } }));
+  }
+  offerCinemaLink(id: string, sealed: string, expiresAt: number, expectedIncarnation: string) {
+    return this.json<{ ok: true }>(this.request(this.vaultPath("/links"), "POST",
+      { json: { id, sealed, expiresAt, expectedIncarnation } }));
   }
   destroyVault() {
     return this.json<{ ok: true; deleted: true; serverTime: number }>(this.request(this.vaultPath(), "DELETE"));

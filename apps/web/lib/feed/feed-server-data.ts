@@ -243,8 +243,10 @@ export function shanghaiTimeLabelFromIso(iso: string): string | null {
 
 export function formatFeedFailureReason(raw: string): string {
   const normalized = raw
-    .replace(/设置\s*→\s*网盘连接/g, "设置 → 网盘")
-    .replace(/「网盘连接」/g, "「设置 → 网盘」")
+    .replace(/设置\s*→\s*网盘连接/g, "设置 → 网盘与片源")
+    .replace(/「网盘连接」/g, "「设置 → 网盘与片源」")
+    .replaceAll("设置 → 资源与服务", "设置 → 网盘与片源")
+    .replaceAll("设置 → AI 与服务", "设置 → 影伴与隐私")
     .trim();
   if (!normalized) return "获取受阻，可点击重试或让影伴协助换源";
 
@@ -258,7 +260,7 @@ export function formatFeedFailureReason(raw: string): string {
     return "模型请求触发限流，可稍后重试";
   }
   if (/\b(?:401|403)\b|unauthorized|invalid.*api[_\s-]?key|authentication/i.test(normalized)) {
-    return "模型鉴权未通过，请在「设置 → AI 与服务」核对密钥";
+    return "模型鉴权未通过，请在「设置 → 影伴与隐私 → 主模型」核对密钥";
   }
   if (/\b(?:500|502|503|504)\b|bad gateway|service unavailable|overloaded/i.test(normalized)) {
     return "上游服务暂时波动，下次巡检会自动重试";

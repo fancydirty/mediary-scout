@@ -6,6 +6,7 @@ import { getWeixinConfig } from "../../../../../../lib/cue/channel-store";
 import { createWeixinQrSession } from "../../../../../../lib/cue/wechat-qr-sessions";
 import { isSameOriginMutation } from "../../../../../../lib/subtitle-api-auth";
 import { getCurrentAccountId, getWorkflowRepository } from "../../../../../../lib/workflow-runtime";
+import { requireCinemaChannelHost } from "../../../cinema-access";
 
 export async function POST(request: NextRequest) {
   await connection();
@@ -20,12 +21,18 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "请先登录" }, { status: 401 });
   }
 
+  const repo = getWorkflowRepository();
+  const forbidden = await requireCinemaChannelHost(accountId, repo);
+  if (forbidden) return forbidden;
+
   try {
-    const repo = getWorkflowRepository();
     const existing = await getWeixinConfig(repo, accountId);
     const localTokenList = existing.credentials?.botToken ? [existing.credentials.botToken] : [];
 
     const started = await startWeixinQrLogin({ localTokenList });
+    const postStartForbidden = await requireCinemaChannelHost(accountId, repo);
+    if (postStartForbidden) return postStartForbidden;
+
     const qrDataUrl = await QRCode.toDataURL(started.qrcodeUrl, {
       width: 260,
       margin: 2,

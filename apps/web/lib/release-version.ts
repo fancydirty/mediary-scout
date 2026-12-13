@@ -53,20 +53,26 @@ export function parseReleaseNotes(markdown: string): ReleaseNote[] {
  */
 export function humanizeReleaseNoteText(text: string): string {
   return text
-    .replaceAll("设置 → 虚拟 Emby 服务端", "设置 → 播放与直连")
-    .replaceAll("设置 → 网盘连接", "设置 → 网盘")
-    .replaceAll("设置 → 获取偏好", "影伴 → 影伴档案")
+    .replaceAll("设置 → 虚拟 Emby 服务端", "设置 → 播放")
+    .replaceAll("设置 → 网盘连接", "设置 → 网盘与片源")
+    .replaceAll("可在「设置 → 获取偏好」直接编写或套用模板", "可以直接告诉影伴你的选源要求")
+    .replaceAll("设置 → 获取偏好", "影伴")
+    .replaceAll("设置 → 播放与直连", "设置 → 播放")
+    .replaceAll("设置 → 巡检与提醒", "设置 → 追更与通知")
+    .replaceAll("设置 → AI 与服务", "设置 → 影伴与隐私")
+    .replaceAll("设置 → 多端同步", "设置 → 设备与同步")
+    .replaceAll("设置 → 资源与服务", "设置 → 网盘与片源")
     .replaceAll(
       "在「设置 → 巡检与通知」配置 Emby、Jellyfin、Plex 或自定义入库 Webhook",
-      "在「设置 → 播放与直连」配置外部媒体服务器自动刷新或自定义入库 Webhook",
+      "在「设置 → 播放」配置外部媒体服务器自动刷新或自定义入库 Webhook",
     )
-    .replaceAll("设置 → 巡检与通知", "设置 → 巡检与提醒")
+    .replaceAll("设置 → 巡检与通知", "设置 → 追更与通知")
     .replaceAll("通过 CloudDrive2 / OpenList / rclone 挂载网盘时", "使用外部网盘挂载工具时")
     .replaceAll("给 agent 留言后", "给影伴留言后")
     .replaceAll("agent 的经验笔记", "找片经验笔记")
     .replaceAll("导致 agent 误以为", "导致系统误以为")
     .replace(/(?:内置)?零扫库虚拟\s*Emby\s*服务端/g, "内置零扫库私人影院直连服务")
-    .replace(/虚拟\s*Emby\s*设置卡片/g, "「播放与直连」设置卡片")
+    .replace(/虚拟\s*Emby\s*设置卡片/g, "「播放」设置")
     .replace(/虚拟\s*Emby\s*外挂字幕支持/g, "私人影院直连外挂字幕支持")
     .replace(/虚拟\s*Emby(?:\s*服务端)?/g, "私人影院直连服务")
     .replaceAll("无需另外部署 Emby、无需配置 STRM 或挂载网盘", "无需额外搭建媒体服务器或手动挂载网盘")

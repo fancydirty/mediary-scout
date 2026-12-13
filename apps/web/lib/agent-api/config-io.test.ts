@@ -8,6 +8,12 @@ const accounts = new Map<string, { id: string; isOwner: boolean }>();
 let disableBatchWrites = false;
 let failOnSettingKey: string | null = null;
 const writeOrder: Array<{ key: string; value: string }> = [];
+const canManageCinema = vi.hoisted(() => vi.fn(async () => true));
+
+vi.mock("../sync/access", () => ({
+  CINEMA_MANAGED_MESSAGE: "由影院主机管理",
+  canManageCinema,
+}));
 
 vi.mock("@media-track/workflow", async () => {
   const actual = await vi.importActual<typeof import("@media-track/workflow")>("@media-track/workflow");
@@ -36,6 +42,7 @@ vi.mock("../workflow-runtime", async () => {
         setSetting: async (key: string, value: string) => {
           globalSettings.set(key, value);
         },
+        getSetting: async (key: string) => globalSettings.get(key) ?? null,
         listConnectedStorages: async () => [],
       };
       if (disableBatchWrites) {
@@ -58,6 +65,7 @@ vi.mock("../workflow-runtime", async () => {
 });
 
 import {
+  getDailySweepTimes,
   LLM_API_KEY_SETTING_KEY,
   LLM_BASE_URL_SETTING_KEY,
   LLM_MODEL_ID_SETTING_KEY,
@@ -65,6 +73,55 @@ import {
   PROWLARR_API_KEY_SETTING_KEY,
 } from "../workflow-runtime";
 import { maskSecret, isMaskedPlaceholder, writeAgentConfig } from "./config-io";
+
+describe("writeAgentConfig cinema permissions and legacy schedule writes", () => {
+  const acct = "acct_default";
+  const getSetting = async (key: string) => globalSettings.get(key) ?? null;
+
+  beforeEach(() => {
+    canManageCinema.mockResolvedValue(true);
+    accountSettings.clear();
+    globalSettings.clear();
+    writeOrder.length = 0;
+  });
+
+  it.each([
+    ["llm", { llm: { apiKey: "" } }],
+    ["llm", { llm: null }],
+    ["tmdbApiKey", { tmdbApiKey: "" }],
+    ["prowlarr", { prowlarr: { baseURL: "" } }],
+    ["push", { push: { webhook: "" } }],
+    ["dailySweepTime", { dailySweepTime: "09:00" }],
+    ["connectors", { connectors: [] }],
+  ])("rejects restricted config %s before saving personal preferences", async (field, patch) => {
+    canManageCinema.mockResolvedValue(false);
+    expect(await writeAgentConfig(acct, { ...patch, selectionPreference: "fixture" } as Parameters<typeof writeAgentConfig>[1]))
+      .toMatchObject({ ok: false, status: 403, field });
+    expect(writeOrder).toEqual([]);
+    expect(globalSettings.size).toBe(0);
+  });
+
+  it("migrates a legacy single slot to the effective plural setting", async () => {
+    globalSettings.set("daily_sweep_time", "06:00");
+    expect(await writeAgentConfig(acct, { dailySweepTime: "08:15" }))
+      .toEqual({ ok: true, updated: ["dailySweepTime"] });
+    expect(await getDailySweepTimes({ getSetting })).toEqual(["08:15"]);
+    expect(globalSettings.get("daily_sweep_times")).toBe('["08:15"]');
+  });
+
+  it("updates the earliest slot and preserves other effective slots", async () => {
+    globalSettings.set("daily_sweep_times", '["19:00","06:00","12:00"]');
+    expect(await writeAgentConfig(acct, { dailySweepTime: "15:30" })).toMatchObject({ ok: true });
+    expect(await getDailySweepTimes({ getSetting })).toEqual(["12:00", "15:30", "19:00"]);
+  });
+
+  it("refuses to drop a slot when the new time duplicates an existing slot", async () => {
+    globalSettings.set("daily_sweep_times", '["06:00","12:00"]');
+    expect(await writeAgentConfig(acct, { dailySweepTime: "12:00" }))
+      .toMatchObject({ ok: false, field: "dailySweepTime" });
+    expect(await getDailySweepTimes({ getSetting })).toEqual(["06:00", "12:00"]);
+  });
+});
 
 describe("maskSecret", () => {
   it("masks a long secret keeping the last 4 chars", () => {

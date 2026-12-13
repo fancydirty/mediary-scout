@@ -1,3 +1,5 @@
+export type CinemaRole = "standalone" | "host" | "standby" | "viewer" | "quarantined";
+
 export type SyncDeviceRole = "primary" | "follower";
 
 export type SyncDriveCredentialMode = "synced" | "local_override";
@@ -56,6 +58,7 @@ export interface SyncDeviceView {
   isPreferredExecutor: boolean;
   presence: SyncDevicePresenceTier;
   lastSeenAt: number | null;
+  supportsHandoff?: boolean;
   registered: boolean;
   evicted: boolean;
 }
@@ -110,6 +113,9 @@ export interface SyncStatusSnapshot {
   lastSyncResult: SyncLastCycleSummary | null;
   remoteQuota: SyncRemoteQuotaSummary | null;
   patrolLease: SyncLeaseView;
+  cinemaRole?: CinemaRole;
+  cinema?: { hostId: string; standbyIds: readonly string[]; times: readonly string[]; rev: number };
+  hasLocalLibrary?: boolean;
   drives: SyncDrivePolicyItem[];
   group?: SyncGroupView;
   orders?: SyncOrderView[];

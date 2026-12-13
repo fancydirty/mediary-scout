@@ -36,7 +36,7 @@ describe("runPatrolNowAction", () => {
     workerHasConfiguredDrive.mockResolvedValue(false);
     expect(await runPatrolNowAction()).toEqual({
       success: false,
-      message: "尚未连接任何网盘，请先在「设置 → 网盘」中绑定网盘后再巡检。",
+      message: "尚未连接任何网盘，请先在「设置 → 网盘与片源」中绑定网盘后再巡检。",
     });
     expect(startManualPatrolInBackground).not.toHaveBeenCalled();
   });

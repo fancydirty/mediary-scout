@@ -36,7 +36,7 @@ Community: this project takes part in and endorses the [LINUX DO community](http
 | macOS (Apple Silicon) | [.dmg](https://github.com/fancydirty/mediary-scout/releases/latest) | Signed and notarized |
 | Windows (x64) | [.exe](https://github.com/fancydirty/mediary-scout/releases/latest) | Unsigned: when SmartScreen prompts, click "Run anyway" |
 
-Install the app, connect a drive in Settings, and import your existing media. The app notifies you when a new version is available.
+On first launch in 2.0, [join an existing cinema or start on this machine](docs/deploy.md#连接已有影院). For standalone use, connect a drive in Settings and import your media.
 
 Desktop 2.0 on this branch opens a separate player window with resume, continuous playback, and external subtitles. Turn off automatic episode changes under **Settings → 播放**. The bundled player supports Apple Silicon on macOS 15 or later and Windows x64. The links above point to the latest public release.
 
@@ -58,7 +58,7 @@ Open `http://<host>:3000` and configure it in Settings. Later updates are one cl
 
 **Resource search is not configured by default.** Bring your own resource connectors if you want automated tracking. Library management and playback don't require them.
 
-AI features can use your own OpenAI-compatible endpoint (the key stays in your instance). Without one, the app uses Kilo Code's free model pool and sends the relevant AI context to Kilo and its upstream providers.
+AI features can use your own OpenAI-compatible endpoint. With sync enabled, the cinema shares public model settings and keys in encrypted form. Private network endpoints stay local. When you use Kilo Code's free model pool, the relevant context goes to Kilo and its upstream providers.
 
 ## Supported drives
 

@@ -134,6 +134,7 @@ describe("SettingsPage top-level fail-closed auth gate", () => {
 describe("SettingsPage sync slot", () => {
   it("streams SyncSection into the owner tabs with a non-content placeholder", async () => {
     state.demo = false;
+    state.repo = new InMemoryWorkflowRepository();
     const { default: SettingsPage } = await import("./page");
     const { SettingsTabs } = await import("../../components/settings-tabs");
     const { SyncSection } = await import("../../components/settings/sync-section");
@@ -149,9 +150,27 @@ describe("SettingsPage sync slot", () => {
     expect(renderToStaticMarkup(slot.props.fallback)).toContain("data-settings-placeholder");
   });
 
+  it.each(["standby", "viewer"] as const)("does not ship administrative sections to a %s", async role => {
+    state.demo = false;
+    state.repo = new InMemoryWorkflowRepository();
+    await state.repo.setAccountSetting(ACCOUNT_ID, "sync:v1:local_config", JSON.stringify({
+      enabled: true, deviceId: "b", role: "follower", cinema: { hostId: "a", standbyIds: role === "standby" ? ["b"] : [] },
+    }));
+    const { default: SettingsPage } = await import("./page");
+    const { SettingsTabs } = await import("../../components/settings-tabs");
+    const page = SettingsPage({ searchParams: Promise.resolve({}) });
+    const boundary = findSettingsElement(page, el => typeof el.type === "function" && el.type.name === "DeviceSettingsTabs");
+    if (!boundary || typeof boundary.type !== "function") throw new Error("Missing device boundary");
+    const rendered = await (boundary.type as (p: unknown) => Promise<ReactElement>)(boundary.props);
+    const tabs = findSettingsElement(rendered, el => el.type === SettingsTabs)!;
+    expect(tabs.props).toMatchObject({ drives: null, patrol: null, viewer: true });
+    expect(findSettingsElement(tabs.props.cue, el => typeof el.type === "function" && el.type.name === "LlmConfigSection")).toBeUndefined();
+    expect(findSettingsElement(tabs.props.cue, el => typeof el.type === "function" && el.type.name === "CuePrivacySettings")).toBeDefined();
+  });
+
   it.each([true, false])("uses the device at request time for settings and skips Emby controls on desktop (%s)", async desktop => {
     const { default: SettingsPage } = await import("./page");
-    const { DesktopPlayback } = await import("../../components/settings/desktop-playback");
+    const { PlaybackPreferences } = await import("../../components/settings/playback-preferences");
     const { MediaServerRefreshSection } = await import("../../components/settings/media-server-refresh-section");
     state.demo = false;
     state.repo = new InMemoryWorkflowRepository();
@@ -163,10 +182,10 @@ describe("SettingsPage sync slot", () => {
       const section = findSettingsElement(page, el => typeof el.type === "function" && el.type.name === "PlaybackSection");
       if (!section || typeof section.type !== "function") throw new Error("Expected playback section");
       const content = await (section.type as (props: unknown) => Promise<ReactElement>)(section.props);
-      const player = findSettingsElement(content, el => el.type === DesktopPlayback);
+      const player = findSettingsElement(content, el => el.type === PlaybackPreferences);
       const virtual = findSettingsElement(content, el => typeof el.type === "function" && el.type.name === "VirtualEmbySection");
       const external = findSettingsElement(content, el => el.type === MediaServerRefreshSection);
-      expect(!!player).toBe(desktop);
+      expect(player?.props.desktop).toBe(desktop);
       if (desktop) expect(player?.props.autoplayNext).toBe(false);
       expect(!!virtual).toBe(!desktop);
       expect(!!external?.props.configuredOnly).toBe(desktop);

@@ -2,11 +2,14 @@ import { describe, it, expect } from "vitest";
 import { onWindowClose, trayMenuState, type TrayItem } from "../src/lifecycle.js";
 
 describe("onWindowClose", () => {
-  it("hides the window (prevents close) during normal use", () => {
-    expect(onWindowClose({ isQuitting: false })).toEqual({ preventDefault: true, hideWindow: true });
+  it("hides the window when background operation is enabled", () => {
+    expect(onWindowClose({ isQuitting: false, keepRunning: true })).toBe("hide");
   });
-  it("allows the real close when the app is quitting", () => {
-    expect(onWindowClose({ isQuitting: true })).toEqual({ preventDefault: false, hideWindow: false });
+  it("requests a graceful app quit when background operation is disabled", () => {
+    expect(onWindowClose({ isQuitting: false, keepRunning: false })).toBe("quit");
+  });
+  it.each([true, false])("allows an app quit to close the window with keepRunning=%s", (keepRunning) => {
+    expect(onWindowClose({ isQuitting: true, keepRunning })).toBe("close");
   });
 });
 

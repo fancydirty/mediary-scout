@@ -5,6 +5,8 @@ import { resolveCurrentIsOwner } from "../../../../lib/settings-attention-server
 import { isSameOriginMutation, readBoundedBodyBytes } from "../../../../lib/subtitle-api-auth";
 import { updateMediarySyncRole } from "../../../../lib/sync";
 
+import { syncHttpStatus } from "../mutation";
+
 const headers = { "Cache-Control": "no-store" };
 const inputSchema = z.object({
   role: z.enum(["primary", "follower"]).optional(),
@@ -37,7 +39,7 @@ export async function POST(request: NextRequest) {
       ...(deviceLabel !== undefined ? { deviceLabel } : {}),
       ...(serverUrl !== undefined ? { serverUrl } : {}),
     });
-    return NextResponse.json(result, { status: result.ok ? 200 : 400, headers });
+    return NextResponse.json(result, { status: syncHttpStatus(result), headers });
   } catch {
     return NextResponse.json({ ok: false, code: "internal_error", message: "无法保存本机同步设置，请重试。" }, { status: 500, headers });
   }

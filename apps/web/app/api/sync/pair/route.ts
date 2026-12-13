@@ -8,6 +8,7 @@ import { pairingFailureMessage, syncHttpStatus } from "../mutation";
 
 const headers = { "Cache-Control": "no-store" };
 const inputSchema = z.object({
+  confirmMerge: z.boolean().optional(),
   keyOrUri: z.string().max(2500).trim().min(1),
   serverUrl: z.string().trim().max(2048).regex(/^https?:\/\/[^/?#@]+(?:[/?#]|$)/i).pipe(z.url()).optional(),
   deviceLabel: z.string().trim().max(128).optional(),
@@ -37,6 +38,7 @@ export async function POST(request: NextRequest) {
     const { keyOrUri, serverUrl, deviceLabel, role, driveModes } = input.data;
     const result = await pairMediarySync({
       keyOrUri,
+      ...(input.data.confirmMerge ? { confirmMerge: true } : {}),
       ...(serverUrl !== undefined ? { serverUrl } : {}),
       ...(deviceLabel !== undefined ? { deviceLabel } : {}),
       ...(role !== undefined ? { role } : {}),

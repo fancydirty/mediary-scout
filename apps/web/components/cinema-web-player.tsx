@@ -37,10 +37,10 @@ import {
 import type ASS from "assjs";
 import type { MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
 import { copyPlaybackAddress, EXTERNAL_PLAYERS, externalPlayerHref, type ExternalPlayer } from "../lib/player-handoff";
+import { readWebPlaybackPreferences, readWebPlayerPreferences, saveWebPlayerSubtitlePreferences } from "../lib/web-playback-preferences";
 import { formatSourceLabel, handleSourceMenuNavigation } from "./media-sheet/playback-target";
 import { Button } from "./ui/button";
 
-const SUB_PREFS_KEY = "mediary.webPlayer.subPrefs.v1";
 const SUB_OFFSETS_KEY = "mediary.webPlayer.subOffsets.v1";
 const SUB_OFFSET_MIN = -180;
 const SUB_OFFSET_MAX = 180;
@@ -48,6 +48,7 @@ const SUB_OFFSET_MAX_ENTRIES = 100;
 const AUTO_ADVANCE_SECONDS = 5;
 const MAX_AUTO_NETWORK_RETRIES = 2;
 const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
+const CHINESE_SUBTITLE_LANGUAGES = new Set(["zh", "chi", "zho", "cmn", "yue", "chs", "cht"]);
 
 // React portals still bubble to Video.js, whose pointerup focuses the player
 // and dismisses the popover before click. Leave pointerdown alone: Radix needs
@@ -61,14 +62,6 @@ const popoverEvents = {
   onWheel: stopPlayerEvent,
   onTouchMove: stopPlayerEvent,
 };
-
-type SubtitleSize = "sm" | "md" | "lg";
-
-interface SavedSubPrefs {
-  size: SubtitleSize;
-  preferStyledAss: boolean;
-  disabled: boolean;
-}
 
 export interface CinemaWebPlayerSyncInfo {
   seasonNumber: number;
@@ -127,30 +120,16 @@ function clampSubOffset(val: number): number {
   return Math.round(clamped * 100) / 100;
 }
 
-function loadSubPrefs(): SavedSubPrefs {
-  if (typeof window === "undefined") {
-    return { size: "md", preferStyledAss: true, disabled: false };
+function defaultSubtitleId(subtitles: MediaSheetSubtitle[], language: "preferred" | "zh"): string | null {
+  if (language === "zh") {
+    const chinese = subtitles.filter((subtitle) => {
+      const [primary = ""] = subtitle.language.trim().toLowerCase().split(/[-_]/, 1);
+      return CHINESE_SUBTITLE_LANGUAGES.has(primary);
+    });
+    const choice = chinese.find((subtitle) => subtitle.isDefault) ?? chinese[0];
+    if (choice) return choice.id;
   }
-  try {
-    const raw = window.localStorage.getItem(SUB_PREFS_KEY);
-    if (!raw) return { size: "md", preferStyledAss: true, disabled: false };
-    const parsed = JSON.parse(raw) as Partial<SavedSubPrefs>;
-    return {
-      size: parsed.size === "sm" || parsed.size === "lg" ? parsed.size : "md",
-      preferStyledAss: parsed.preferStyledAss !== false,
-      disabled: parsed.disabled === true,
-    };
-  } catch {
-    return { size: "md", preferStyledAss: true, disabled: false };
-  }
-}
-
-function saveSubPrefs(prefs: SavedSubPrefs): void {
-  try {
-    window.localStorage.setItem(SUB_PREFS_KEY, JSON.stringify(prefs));
-  } catch {
-    // ignore storage quota errors
-  }
+  return (subtitles.find((subtitle) => subtitle.isDefault) ?? subtitles[0])?.id ?? null;
 }
 
 function loadSubOffsetForId(subId: string | null): number {
@@ -268,15 +247,16 @@ export function CinemaWebPlayer({
   const vttRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const [prefs, setPrefs] = useState<SavedSubPrefs>(() => loadSubPrefs());
+  const [prefs, setPrefs] = useState(readWebPlayerPreferences);
   const playableSubs = useMemo(() => subtitles.filter((s) => s.ext !== "sup"), [subtitles]);
   const bitmapSubs = useMemo(() => subtitles.filter((s) => s.ext === "sup"), [subtitles]);
 
   const defaultSubId = useMemo(
-    () => (playableSubs.find((s) => s.isDefault) ?? playableSubs[0])?.id ?? null,
-    [playableSubs],
+    () => defaultSubtitleId(playableSubs, prefs.subtitleLanguage),
+    [playableSubs, prefs.subtitleLanguage],
   );
 
+  const manualSubSelectionRef = useRef(false);
   const [selectedSubId, setSelectedSubId] = useState<string | null>(() =>
     prefs.disabled ? null : defaultSubId,
   );
@@ -286,7 +266,9 @@ export function CinemaWebPlayer({
   const subOffsetRef = useRef<number>(subOffsetSec);
   subOffsetRef.current = subOffsetSec;
 
-  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [temporaryRate, setTemporaryRate] = useState<{ itemId: string; rate: number } | null>(null);
+  const playbackRate = temporaryRate?.itemId === itemId ? temporaryRate.rate : prefs.speed;
+  useLayoutEffect(() => { setTemporaryRate(null); }, [itemId]);
   const [shouldAutoPlay, setShouldAutoPlay] = useState(true);
   const [controlsVisible, setControlsVisible] = useState<boolean>(true);
   const [reload, setReload] = useState<{ url: string; nonce: number } | null>(null);
@@ -307,13 +289,21 @@ export function CinemaWebPlayer({
   );
   const useNativeVtt = Boolean(selectedSub && !useAssRenderer);
 
-  const updatePrefs = useCallback((patch: Partial<SavedSubPrefs>) => {
-    setPrefs((prev) => {
-      const next = { ...prev, ...patch };
-      saveSubPrefs(next);
-      return next;
-    });
+  const updatePrefs = useCallback((patch: Parameters<typeof saveWebPlayerSubtitlePreferences>[0]) => {
+    try {
+      saveWebPlayerSubtitlePreferences(patch);
+    } catch {
+      // In-player changes remain available for the session when storage is blocked.
+    }
+    setPrefs((prev) => ({ ...prev, ...patch }));
   }, []);
+
+  const selectSubtitle = useCallback((id: string | null) => {
+    manualSubSelectionRef.current = true;
+    setSelectedSubId(id);
+    setSubOffsetSec(loadSubOffsetForId(id));
+    updatePrefs({ disabled: id === null });
+  }, [updatePrefs]);
 
   const updateSubOffset = useCallback(
     (updater: number | ((prev: number) => number)) => {
@@ -378,6 +368,7 @@ export function CinemaWebPlayer({
     setAutoAdvanceCountdown(null);
 
     if (!isSourceSwitch) {
+      manualSubSelectionRef.current = false;
       const nextSub = prefsDisabledRef.current ? null : defaultSubIdRef.current;
       setSelectedSubId(nextSub);
       setSubOffsetSec(loadSubOffsetForId(nextSub));
@@ -385,14 +376,15 @@ export function CinemaWebPlayer({
     }
   }, [itemId, url, startSeconds, activeMediaSourceId, clearTransientTimers]);
 
-  // Keep selectedSubId valid when `subtitles` list updates asynchronously without overriding explicit user selection
+  // Refresh automatic selection as tracks arrive, and keep any valid manual choice.
   useEffect(() => {
-    if (selectedSubId && !playableSubs.some((s) => s.id === selectedSubId)) {
-      const fallback = prefsDisabledRef.current ? null : defaultSubId;
-      setSelectedSubId(fallback);
-      setSubOffsetSec(loadSubOffsetForId(fallback));
-    }
-  }, [playableSubs, selectedSubId, defaultSubId]);
+    if (manualSubSelectionRef.current && (selectedSubId === null || playableSubs.some((s) => s.id === selectedSubId))) return;
+    manualSubSelectionRef.current = false;
+    const fallback = prefs.disabled ? null : defaultSubId;
+    if (fallback === selectedSubId) return;
+    setSelectedSubId(fallback);
+    setSubOffsetSec(loadSubOffsetForId(fallback));
+  }, [playableSubs, selectedSubId, defaultSubId, prefs.disabled]);
 
   // Honor explicit subtitle switch requests initiated from the parent detail sheet
   const lastAppliedSubSelectionSeqRef = useRef<number>(0);
@@ -400,10 +392,8 @@ export function CinemaWebPlayer({
     if (!preferredSubSelection || preferredSubSelection.seq <= lastAppliedSubSelectionSeqRef.current) return;
     if (!playableSubs.some((s) => s.id === preferredSubSelection.id)) return;
     lastAppliedSubSelectionSeqRef.current = preferredSubSelection.seq;
-    setSelectedSubId(preferredSubSelection.id);
-    setSubOffsetSec(loadSubOffsetForId(preferredSubSelection.id));
-    updatePrefs({ disabled: false });
-  }, [preferredSubSelection, playableSubs, updatePrefs]);
+    selectSubtitle(preferredSubSelection.id);
+  }, [preferredSubSelection, playableSubs, selectSubtitle]);
 
   const getLiveSeconds = useCallback(() => {
     const v = videoRef.current;
@@ -769,6 +759,10 @@ export function CinemaWebPlayer({
   // Uses `nextEpisodeRef` so parent re-renders NEVER reset the 1-second timer!
   useEffect(() => {
     if (autoAdvanceCountdown === null) return;
+    if (!readWebPlaybackPreferences().autoplayNext) {
+      setAutoAdvanceCountdown(null);
+      return;
+    }
     if (autoAdvanceCountdown <= 0) {
       setAutoAdvanceCountdown(null);
       nextEpisodeRef.current?.onPlay();
@@ -882,12 +876,9 @@ export function CinemaWebPlayer({
       } else if (key === "c") {
         e.preventDefault();
         if (selectedSubId) {
-          setSelectedSubId(null);
-          updatePrefs({ disabled: true });
+          selectSubtitle(null);
         } else if (defaultSubId) {
-          setSelectedSubId(defaultSubId);
-          setSubOffsetSec(loadSubOffsetForId(defaultSubId));
-          updatePrefs({ disabled: false });
+          selectSubtitle(defaultSubId);
         }
       } else if (key === "g") {
         e.preventDefault();
@@ -898,7 +889,7 @@ export function CinemaWebPlayer({
       }
       bumpControls();
     },
-    [bumpControls, defaultSubId, selectedSubId, toggleFullscreen, updatePrefs, updateSubOffset],
+    [bumpControls, defaultSubId, selectedSubId, selectSubtitle, toggleFullscreen, updateSubOffset],
   );
 
   const cueSizeClass =
@@ -909,6 +900,13 @@ export function CinemaWebPlayer({
         : "[&_video::cue]:text-[19px]";
 
   const srcWithReload = reload?.url === url ? `${url}${url.includes("?") ? "&" : "?"}_r=${reload.nonce}` : url;
+
+  useLayoutEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.defaultPlaybackRate = playbackRate;
+    video.playbackRate = playbackRate;
+  }, [playbackRate]);
 
   // Suspense may construct the detached <video> hundreds of milliseconds
   // before it commits. A local stream can already fire loadedmetadata and
@@ -1032,7 +1030,7 @@ export function CinemaWebPlayer({
             onEnded={() => {
               setControlsVisible(true);
               sendProgress("ended", { explicitPlayed: true, force: true });
-              if (nextEpisodeRef.current) {
+              if (nextEpisodeRef.current && readWebPlaybackPreferences().autoplayNext) {
                 setAutoAdvanceCountdown(AUTO_ADVANCE_SECONDS);
               }
             }}
@@ -1096,7 +1094,7 @@ export function CinemaWebPlayer({
                 key={selectedSub.id}
                 kind="subtitles"
                 label={selectedSub.displayTitle}
-                srcLang={selectedSub.language || "zh"}
+                srcLang={selectedSub.language || "und"}
                 src={`/api/subtitles/${encodeURIComponent(selectedSub.id)}?format=vtt`}
                 default
                 onLoad={(ev) => {
@@ -1303,7 +1301,7 @@ export function CinemaWebPlayer({
                   onClick={() => {
                     const idx = PLAYBACK_RATES.indexOf(playbackRate as (typeof PLAYBACK_RATES)[number]);
                     const next = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length] ?? 1;
-                    setPlaybackRate(next);
+                    setTemporaryRate({ itemId, rate: next });
                     if (videoRef.current) videoRef.current.playbackRate = next;
                   }}
                   className="m2-tabular inline-flex h-8 min-w-8 cursor-pointer items-center justify-center rounded-full px-2.5 text-xs text-white/85 hover:bg-white/15"
@@ -1402,10 +1400,7 @@ export function CinemaWebPlayer({
                       <div className="max-h-40 space-y-1 overflow-y-auto">
                         <button
                           type="button"
-                          onClick={() => {
-                            setSelectedSubId(null);
-                            updatePrefs({ disabled: true });
-                          }}
+                          onClick={() => selectSubtitle(null)}
                           className={`flex w-full cursor-pointer items-center justify-between rounded-[8px] px-2.5 py-1.5 text-left ${
                             selectedSubId === null
                               ? "bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
@@ -1420,11 +1415,7 @@ export function CinemaWebPlayer({
                           <button
                             key={sub.id}
                             type="button"
-                            onClick={() => {
-                              setSelectedSubId(sub.id);
-                              setSubOffsetSec(loadSubOffsetForId(sub.id));
-                              updatePrefs({ disabled: false });
-                            }}
+                            onClick={() => selectSubtitle(sub.id)}
                             className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left ${
                               selectedSubId === sub.id
                                 ? "bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"

@@ -93,7 +93,7 @@ describe("executeMuseAction single-key durable CAS lock", () => {
       const createMessage = vi.spyOn(repo, "createUserMessage");
       const mediaType = action === "acquire_series" ? "tv" : "movie";
       const result = await executeMuseAction({ accountId, scope, input: { ...SAMPLE_INPUT, action, mediaType, reason: "找更清晰的版本" } });
-      expect(result).toEqual({ ok: false, status: "failed", httpStatus: 409, message: expect.stringContaining("设置 → 资源与服务") });
+      expect(result).toEqual({ ok: false, status: "failed", httpStatus: 409, message: expect.stringContaining("设置 → 网盘与片源") });
       expect(await repo.getAccountSetting(accountId, buildTitleIntentNoteSettingKey(mediaType, SAMPLE_INPUT.tmdbId))).toBeNull();
       expect(createMessage).not.toHaveBeenCalled();
       expect(reserve).not.toHaveBeenCalled();

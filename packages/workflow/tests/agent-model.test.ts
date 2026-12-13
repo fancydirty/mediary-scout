@@ -279,7 +279,7 @@ describe("llmConfigError — agnostic, BYO required-config predicate", () => {
   // C2 (Copilot #51): clean, user-facing wording.
   it("uses the approved cleaned-up wording", () => {
     expect(llmConfigError({})).toBe(
-      "未配置 AI 模型。请到「设置 → AI 与服务」填写 Base URL 和模型名(任意 OpenAI 兼容服务,自带);云端服务还需 API Key,本地模型可留空。",
+      "未配置 AI 模型。请到「设置 → 影伴与隐私 → 主模型」填写 Base URL 和模型名(任意 OpenAI 兼容服务,自带);云端服务还需 API Key,本地模型可留空。",
     );
   });
 });

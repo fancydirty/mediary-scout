@@ -213,7 +213,7 @@ describe("discovery configuration at the queue and provider boundaries", () => {
     await trackedMovie(repo, drive, accountId, 2); // ordinary patrol target, with no pending replacement
     const reserve = vi.spyOn(repo, "reserveWorkflowRun");
     const sourceFetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network"));
-    const blocked = { status: "unsupported", code: "no_connector_configured", message: expect.stringContaining("设置 → 资源与服务") };
+    const blocked = { status: "unsupported", code: "no_connector_configured", message: expect.stringContaining("设置 → 网盘与片源") };
     await expect(rt.queueCandidateTracking("tmdb_movie_1", drive, accountId)).resolves.toEqual(blocked);
     await expect(rt.queueCandidateTracking("tmdb_tv_1_s1", drive, accountId)).resolves.toEqual(blocked);
     await expect(rt.queueCandidateSeries("tmdb_tv_1_s1", drive, accountId)).resolves.toEqual(blocked);
@@ -258,7 +258,7 @@ describe("discovery configuration at the queue and provider boundaries", () => {
       method: "POST", body: JSON.stringify({ tmdbId: 1, type: "movie", storageId: ownerDrive }),
     }));
     expect(response.status).toBe(409);
-    expect(await response.json()).toEqual({ error: "no_connector_configured", message: expect.stringContaining("设置 → 资源与服务") });
+    expect(await response.json()).toEqual({ error: "no_connector_configured", message: expect.stringContaining("设置 → 网盘与片源") });
     expect(reserve).not.toHaveBeenCalled();
   });
 

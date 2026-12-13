@@ -50,7 +50,7 @@ describe("humanizeReleaseNoteText", () => {
     expect(out).not.toContain("302 直链");
     expect(out).not.toContain("STRM");
     expect(out).not.toContain("16 MiB 分片流式代理");
-    expect(out).toContain("设置 → 播放与直连");
+    expect(out).toContain("设置 → 播放");
     expect(out).toContain("私人影院直连服务");
   });
 
@@ -58,20 +58,20 @@ describe("humanizeReleaseNoteText", () => {
     const pref = humanizeReleaseNoteText(
       "通用选源要求：可在「设置 → 获取偏好」直接编写或套用模板",
     );
-    expect(pref).toBe("通用选源要求：可在「影伴 → 影伴档案」直接编写或套用模板");
+    expect(pref).toBe("通用选源要求：可以直接告诉影伴你的选源要求");
 
     const mediaRefresh = humanizeReleaseNoteText(
       "影视服务器入库自动刷新：可在「设置 → 巡检与通知」配置 Emby、Jellyfin、Plex 或自定义入库 Webhook，新视频落盘后自动触发媒体库扫描，通过 CloudDrive2 / OpenList / rclone 挂载网盘时无需再手动扫库",
     );
     expect(mediaRefresh).toContain(
-      "可在「设置 → 播放与直连」配置外部媒体服务器自动刷新或自定义入库 Webhook",
+      "可在「设置 → 播放」配置外部媒体服务器自动刷新或自定义入库 Webhook",
     );
     expect(mediaRefresh).toContain("使用外部网盘挂载工具时无需再手动扫库");
     expect(mediaRefresh).not.toContain("CloudDrive2");
     expect(mediaRefresh).not.toContain("设置 → 巡检与通知");
 
     const genericPatrol = humanizeReleaseNoteText("请在「设置 → 巡检与通知」查看巡检时间");
-    expect(genericPatrol).toBe("请在「设置 → 巡检与提醒」查看巡检时间");
+    expect(genericPatrol).toBe("请在「设置 → 追更与通知」查看巡检时间");
   });
 
   it("normalizes v2026.11.05 agent wording into consumer-facing copy", () => {

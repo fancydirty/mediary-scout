@@ -544,7 +544,7 @@ describe("live resource search without an endpoint", () => {
         status: "unhealthy",
         reason: "unreachable",
         errorCode: "NO_SEARCH_SOURCE",
-        message: expect.stringContaining("设置 → 资源与服务"),
+        message: expect.stringContaining("设置 → 网盘与片源"),
       },
     });
     expect(fetch).not.toHaveBeenCalled();

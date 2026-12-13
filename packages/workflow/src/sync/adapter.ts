@@ -51,6 +51,9 @@ export interface SyncStorageAdapter {
   applyRemoteBatch(batch: SyncApplyBatch): Promise<void>;
   /** Return at most one snapshot per (collection, logical key). Lease writes use the lease API. */
   listDirtyRecords(): Promise<readonly LocalSyncRecord[]>;
+  /** The relay cannot classify encrypted settings. Fence batches that contain
+   * host-published state against a handoff after the last pull. */
+  requiresCinemaOwner?(coll: SyncCollection, logicalKey: string): boolean;
   /** Update sync metadata only: do not overwrite a local edit that raced the upload. */
   markPushed(receipt: SyncPushReceipt): Promise<void>;
   /** Return true only if local bytes exist and their digest matches sha256.

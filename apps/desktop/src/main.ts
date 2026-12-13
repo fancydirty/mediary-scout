@@ -25,6 +25,14 @@ import {
 } from "./server-launch.js";
 import { onWindowClose, trayMenuState, type TrayItem } from "./lifecycle.js";
 import {
+  assertDevicePreferenceSender,
+  defaultLocalDevicePreferences,
+  parseDevicePreferenceChange,
+  readLocalDevicePreferences,
+  writeLocalDevicePreferences,
+  type DevicePreferences,
+} from "./device-preferences.js";
+import {
   loadOrCreateAgentToken,
   buildAgentManifest,
   agentManifestPath,
@@ -43,6 +51,7 @@ import {
   MpvPlayerManager,
   getMpvInstallHint,
   isAllowedMpvMediaUrl,
+  orderMpvSubtitles,
   resolveMpvBinary,
   type MpvLaunchRequest,
   type MpvLocalSubtitleFile,
@@ -141,11 +150,67 @@ if (!gotLock) {
 }
 
 async function bootstrap(): Promise<void> {
+  registerDevicePreferenceIpcHandlers();
   registerMpvIpcHandlers();
   const url = await startServer();
   createWindow(url);
   createTray();
   startUpdateChecks();
+}
+
+function devicePreferencesPath(): string {
+  return path.join(app.getPath("userData"), "device-preferences.json");
+}
+
+function localPreferencesForRuntime() {
+  try {
+    return readLocalDevicePreferences(devicePreferencesPath());
+  } catch {
+    console.warn("[desktop] 无法读取本机偏好");
+    return defaultLocalDevicePreferences;
+  }
+}
+
+function setOpenAtLogin(openAtLogin: boolean): boolean {
+  try {
+    if (app.getLoginItemSettings().openAtLogin !== openAtLogin) {
+      app.setLoginItemSettings({ openAtLogin });
+    }
+    const current = app.getLoginItemSettings().openAtLogin;
+    if (current !== openAtLogin) throw new Error("系统未能保存开机自启设置");
+    return current;
+  } finally {
+    refreshTray();
+  }
+}
+
+function registerDevicePreferenceIpcHandlers(): void {
+  const requireAppWindow = (event: Electron.IpcMainInvokeEvent) => {
+    const contents = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined;
+    assertDevicePreferenceSender(event, contents, serverBaseUrl);
+  };
+
+  ipcMain.handle("mediary:get-device-preferences", (event): DevicePreferences => {
+    requireAppWindow(event);
+    return {
+      ...readLocalDevicePreferences(devicePreferencesPath()),
+      openAtLogin: app.getLoginItemSettings().openAtLogin,
+    };
+  });
+
+  ipcMain.handle("mediary:set-device-preference", (event, key: unknown, value: unknown): DevicePreferences => {
+    requireAppWindow(event);
+    const change = parseDevicePreferenceChange(key, value);
+    const file = devicePreferencesPath();
+    const local = readLocalDevicePreferences(file);
+    if (change.key === "openAtLogin") {
+      return { ...local, openAtLogin: setOpenAtLogin(change.value) };
+    }
+    const openAtLogin = app.getLoginItemSettings().openAtLogin;
+    const next = { ...local, [change.key]: change.value };
+    writeLocalDevicePreferences(file, next);
+    return { ...next, openAtLogin };
+  });
 }
 
 const ALLOWED_SUBTITLE_EXTS = new Set(["srt", "ass", "ssa", "vtt", "sup"]);
@@ -192,7 +257,7 @@ function sanitizeSubtitleRefs(raw: unknown): MpvStructuredSubtitleRef[] | undefi
       id: rec.id,
       ext: typeof rec.ext === "string" ? rec.ext : "srt",
       displayTitle: typeof rec.displayTitle === "string" ? rec.displayTitle.slice(0, 120) : "",
-      language: typeof rec.language === "string" ? rec.language.slice(0, 24) : "chi",
+      language: typeof rec.language === "string" ? rec.language.slice(0, 24) : "und",
       ...(typeof rec.isDefault === "boolean" ? { isDefault: rec.isDefault } : {}),
     });
     if (out.length >= 12) break;
@@ -269,7 +334,10 @@ function isLoopbackBaseUrl(rawUrl: string | null): rawUrl is string {
  * into a per-session `0o700` temp directory with real file extensions (`.ass`/`.srt`/`.sup`).
  * NEVER passes `serverAgentToken` to `mpv` HTTP headers (prevents 302 CDN credential leak!).
  */
-function prefetchSubtitlesForMpv(subs: readonly MpvStructuredSubtitleRef[] | undefined) {
+function prefetchSubtitlesForMpv(
+  subs: readonly MpvStructuredSubtitleRef[] | undefined,
+  preference: DevicePreferences["subtitles"],
+) {
   const files: MpvLocalSubtitleFile[] = [];
   const base = serverBaseUrl;
   const cancel = new AbortController();
@@ -292,7 +360,7 @@ function prefetchSubtitlesForMpv(subs: readonly MpvStructuredSubtitleRef[] | und
   // Start the preferred track alongside the video. Queue alternatives behind
   // it so a subtitle pack never buffers twelve downloads at once.
   let previous = Promise.resolve(true);
-  const ordered = [...subs].sort((a, b) => Number(!!b.isDefault) - Number(!!a.isDefault));
+  const ordered = orderMpvSubtitles(subs, preference);
   for (const [i, sub] of ordered.entries()) {
     const ext = sub.ext.toLowerCase().replace(/^\./, "");
     if (!VALID_SUBTITLE_ID_RE.test(sub.id) || !ALLOWED_SUBTITLE_EXTS.has(ext)) continue;
@@ -313,7 +381,7 @@ function prefetchSubtitlesForMpv(subs: readonly MpvStructuredSubtitleRef[] | und
       return true;
     }).catch(() => false);
     files.push({ localPath, ready, displayTitle: sub.displayTitle || `字幕 ${i + 1}`,
-      language: sub.language || "chi", isDefault: !!sub.isDefault });
+      language: sub.language || "und", isDefault: !!sub.isDefault });
     previous = ready;
   }
   return { files, cleanup };
@@ -357,8 +425,9 @@ function registerMpvIpcHandlers(): void {
     }
 
     const reqSeq = ++playRequestSeq;
+    const playbackPreferences = localPreferencesForRuntime();
     const safeSubtitles = sanitizeSubtitleRefs(input.subtitles);
-    const prefetched = prefetchSubtitlesForMpv(safeSubtitles);
+    const prefetched = prefetchSubtitlesForMpv(safeSubtitles, playbackPreferences.subtitles);
     const safeHeaders = filterAllowedMpvHeaders(input.headers);
     const startSeconds =
       typeof input.startSeconds === "number" && Number.isFinite(input.startSeconds) && input.startSeconds >= 0
@@ -406,6 +475,7 @@ function registerMpvIpcHandlers(): void {
       binaryPath: binary,
       resourcesPath: playerResources,
       userAgent: `MediaryDesktop/${app.getVersion()}`,
+      playbackPreferences,
       onCleanup: prefetched.cleanup,
       resolveNextTrack: async () => {
         if (isQuitting || reqSeq !== playRequestSeq || queueCursor >= sanitizedQueue.length) {
@@ -413,7 +483,7 @@ function registerMpvIpcHandlers(): void {
         }
         const nextItem = sanitizedQueue[queueCursor++];
         if (!nextItem) return null;
-        const nextPrefetched = prefetchSubtitlesForMpv(nextItem.subtitles);
+        const nextPrefetched = prefetchSubtitlesForMpv(nextItem.subtitles, playbackPreferences.subtitles);
         return {
           track: {
             ...nextItem,
@@ -601,9 +671,14 @@ function createWindow(url: string): void {
     if (kind === "external") void shell.openExternal(event.url).catch(() => undefined);
   });
   mainWindow.on("close", (event) => {
-    const decision = onWindowClose({ isQuitting });
-    if (decision.preventDefault) event.preventDefault();
-    if (decision.hideWindow) mainWindow?.hide();
+    const decision = onWindowClose({
+      isQuitting,
+      keepRunning: isQuitting || localPreferencesForRuntime().keepRunning,
+    });
+    if (decision === "close") return;
+    event.preventDefault();
+    if (decision === "hide") mainWindow?.hide();
+    else app.quit();
   });
   mainWindow.once("ready-to-show", () => mainWindow?.show());
   void mainWindow.loadURL(url);
@@ -654,9 +729,11 @@ function handleTrayClick(id: TrayItem["id"]): void {
   } else if (id === "update") {
     if (offeredUpdate) void shell.openExternal(offeredUpdate.pageUrl).catch(() => undefined);
   } else if (id === "openAtLogin") {
-    const next = !app.getLoginItemSettings().openAtLogin;
-    app.setLoginItemSettings({ openAtLogin: next });
-    refreshTray();
+    try {
+      setOpenAtLogin(!app.getLoginItemSettings().openAtLogin);
+    } catch {
+      console.warn("[desktop] 无法保存开机自启设置");
+    }
   } else if (id === "quit") {
     isQuitting = true;
     app.quit();
