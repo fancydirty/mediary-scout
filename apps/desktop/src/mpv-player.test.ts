@@ -32,6 +32,20 @@ class FakeMpvChild extends EventEmitter {
   killedWith: Array<NodeJS.Signals | number | undefined> = [];
   ignoreTerm = false;
 
+  reply(conn: net.Socket, msg: { command: unknown[]; request_id: number }): void {
+    if (conn.destroyed || conn.writableEnded) return;
+    const ack = JSON.stringify({ error: "success", request_id: msg.request_id }) + "\n";
+    if (msg.command[0] !== "quit" || this.ignoreTerm) {
+      conn.write(ack);
+      return;
+    }
+    // This mock runs in the same event loop as its client. Emitting exit
+    // synchronously destroys the client before it can read the last reply,
+    // which resets the server socket on Linux. Let the IPC half-close finish.
+    conn.once("close", () => this.simulateExit(0));
+    conn.end(ack);
+  }
+
   kill(signal?: NodeJS.Signals | number): boolean {
     this.killedWith.push(signal);
     if (signal === "SIGKILL") {
@@ -320,8 +334,7 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
                 const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
                 buf = buf.slice(nl + 1);
                 commandsSeen.push(msg.command);
-                conn.write(`${JSON.stringify({ error: "success", request_id: msg.request_id })}\n`);
-                if (msg.command[0] === "quit") fakeChild?.simulateExit(0);
+                fakeChild!.reply(conn, msg);
                 nl = buf.indexOf("\n");
               }
             });
@@ -402,7 +415,7 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
                 buf = buf.slice(nl + 1);
                 commandsSeen.push(msg.command);
                 // Ignore quit command so stop() must escalate!
-                conn.write(`${JSON.stringify({ error: "success", request_id: msg.request_id })}\n`);
+                fakeChild!.reply(conn, msg);
                 nl = buf.indexOf("\n");
               }
             });
@@ -470,8 +483,7 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
           while (nl >= 0) {
             const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
             buf = buf.slice(nl + 1);
-            conn.write(`${JSON.stringify({ error: "success", request_id: msg.request_id })}\n`);
-            if (msg.command[0] === "quit") child.simulateExit(0);
+            child.reply(conn, msg);
             nl = buf.indexOf("\n");
           }
         });
@@ -520,12 +532,7 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
           while (nl >= 0) {
             const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
             buf = buf.slice(nl + 1);
-            const reply = () => {
-              if (!conn.destroyed) {
-                conn.write(`${JSON.stringify({ error: "success", request_id: msg.request_id })}\n`);
-              }
-              if (msg.command[0] === "quit") child.simulateExit(0);
-            };
+            const reply = () => child.reply(conn, msg);
             if (idx === 1 && msg.command[0] === "observe_property" && !releaseFirstCommandReply) {
               releaseFirstCommandReply = reply;
             } else {
@@ -609,7 +616,7 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
           while (nl >= 0) {
             const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
             buf = buf.slice(nl + 1);
-            conn.write(`${JSON.stringify({ error: "success", request_id: msg.request_id })}\n`);
+            child.reply(conn, msg);
             if (msg.command[0] === "loadfile") {
               loadedUrls.push(String(msg.command[1]));
               setTimeout(() => {
@@ -621,8 +628,6 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
               }, 10);
             } else if (msg.command[0] === "sub-add") {
               subAddCalls.push(String(msg.command[1]));
-            } else if (msg.command[0] === "quit") {
-              child.simulateExit(0);
             }
             nl = buf.indexOf("\n");
           }
