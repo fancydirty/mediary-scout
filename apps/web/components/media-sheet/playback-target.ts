@@ -171,7 +171,7 @@ export function pickPlaybackSource(
 // Source indexing happens after selecting it, never as a reason to skip ahead.
 export function resolvePrimaryPlaybackTarget(
   payload: MediaSheetResponse | null,
-  options?: { isIndexingPlayback?: boolean; indexAttemptSettled?: boolean; seasonNumber?: number; timelineEpisode?: number | null },
+  options?: { isIndexingPlayback?: boolean; indexAttemptSettled?: boolean; seasonNumber?: number; timelineEpisode?: number | null; timelineSeason?: number | undefined },
 ): PrimaryPlaybackTarget | null {
   if (!payload) return null;
   const { view } = payload;
@@ -234,14 +234,20 @@ export function resolvePrimaryPlaybackTarget(
   const manual = selected != null && selected !== plan?.latest.seasonNumber && !sameSeason;
   const rewatch = forSeason.length > 0 && !plan?.latest.lastPlayedAt && forSeason.every(c => c.progress && finished(c.progress));
   const requested = options?.timelineEpisode;
-  const pinned = requested && selected ? forSeason.find(c => c.episodeNumber === requested) : undefined;
-  if (requested !== undefined && !pinned) {
+  const inRequestedSeason = options?.timelineSeason === undefined || options.timelineSeason === selected;
+  const pinned = requested && inRequestedSeason && selected ? forSeason.find(c => c.episodeNumber === requested) : undefined;
+  // An unnumbered arrival is a title entry point for a new viewer. A specific
+  // missing episode must never turn into permission to play another file.
+  if ((requested != null || (requested === null && plan)) && !pinned) {
     return { status: "choose_episode", kind: "tv", fromTimeline: true, seasonNumber: selected ?? 0,
       episodeNumber: requested, played: false };
   }
   if (!pinned && plan && (!planned || !sameSeason) && !manual && !rewatch) {
     return { status: "choose_episode", kind: "tv", seasonNumber: plan.latest.seasonNumber,
       episodeNumber: plan.latest.episodeNumber, played: finished(plan.latest) };
+  }
+  if (!pinned && !plan && forSeason.length && forSeason[0]!.episodeNumber !== 1) {
+    return { status: "choose_episode", kind: "tv", seasonNumber: forSeason[0]!.seasonNumber, episodeNumber: 1, played: false };
   }
   const chosen = pinned ?? (planned && sameSeason ? planned :
     forSeason.find(c => !c.progress || !finished(c.progress)) ?? forSeason[0]);

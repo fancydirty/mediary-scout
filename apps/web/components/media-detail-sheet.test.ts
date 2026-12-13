@@ -222,8 +222,22 @@ describe("Theater playback and acquisitions", () => {
     expect(playerElement(renderSheet()).props.itemId).toBe("ep_tv_42_1_2");
   });
 
-  it.each([{ seasonNumber: 2, episodeNumber: 1 }, { seasonNumber: 1, episodeNumber: 3 }, { seasonNumber: 1 }])(
-    "requires a choice when a timeline row is stale or covers a batch (%j)", async focus => {
+  it("uses a single accessible Cue icon next to the primary action", async () => {
+    const details = await open(makePayload("tv"));
+    const cue = find<ComponentProps<typeof Button>>(details, ({ type, props }) => type === Button && props["aria-label"] === "聊聊这部");
+    expect(cue?.props.size).toBe("icon");
+    expect(Children.toArray(cue?.props.children).filter(child => typeof child === "string")).toEqual([]);
+  });
+
+  it.each([true, false])("shows the premiere for a first-time batch and waits for a play tap (autoplay %s)", async autoPlay => {
+    const details = await open(makePayload("tv"), { fromTimeline: true, seasonNumber: 1, autoPlay });
+    expect(playerElement(details)).toBeUndefined();
+    click(details, "播放 · 第 1 季第 1 集");
+    expect(playerElement(renderSheet()).props.itemId).toBe("ep_tv_42_1_1");
+  });
+
+  it.each([{ seasonNumber: 2, episodeNumber: 1 }, { seasonNumber: 1, episodeNumber: 3 }])(
+    "requires a choice when a named timeline episode is stale (%j)", async focus => {
       await open(makePayload("tv"), { autoPlay: true, fromTimeline: true, ...focus });
       const sheet = renderSheet();
       expect(playerElement(sheet)).toBeUndefined();

@@ -62,7 +62,9 @@ export function consecutiveEpisode(
 // permission to resume a different episode or to skip to a later one.
 export function continuation(history: readonly Watch[], seasons: readonly SeasonEvidence[]) {
   const latest = history.filter(row => row.played || row.positionTicks > 0 || row.lastPlayedAt).sort(recentFirst)[0];
-  if (!latest) return null;
+  // A client can publish an opening timestamp (or a few seconds of probing)
+  // before it has a real resume point. Keep a later reset from exposing older history.
+  if (!latest || !history.some(row => finished(row) || resumeSeconds(row) > 0)) return null;
   const next = finished(latest) ? consecutiveEpisode(latest, seasons, history) : null;
   const target = next ?? latest;
   const saved = next ? history.find(p => p.seasonNumber === target.seasonNumber && p.episodeNumber === target.episodeNumber) : latest;

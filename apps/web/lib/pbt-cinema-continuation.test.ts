@@ -113,3 +113,26 @@ it("a single feed episode is independent of the rail and never silently changes 
     expect(resolvePrimaryPlaybackTarget(payload)).toMatchObject({ seasonNumber: 1, episodeNumber: 1, startSeconds: 75 });
   }));
 });
+
+it("offers episode one to a first-time viewer from the library and unnumbered batches, even with a zero-position timestamp", async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 7 }), fc.integer({ min: 2, max: 100 }),
+    fc.constantFrom("empty", "timestamp", "preview"), async (s, n, kind) => {
+      const rows = kind === "empty" ? [] : [{ ...progress(s, 1, false), positionTicks: kind === "preview" ? 30_000_000 : 0 }];
+      const { payload } = fixture([season(s, [n, 1])], rows);
+      const expected = { status: "playable", seasonNumber: s, episodeNumber: 1, embyItemId: `ep_${s}_1`, startSeconds: 0 };
+      expect(resolvePrimaryPlaybackTarget(payload)).toMatchObject(expected);
+      expect(resolvePrimaryPlaybackTarget(payload, { seasonNumber: s, timelineEpisode: null })).toMatchObject(expected);
+      expect(resolvePrimaryPlaybackTarget(payload, { seasonNumber: s, timelineEpisode: n })).toMatchObject({ episodeNumber: n });
+      const lib = await getCinemaLibraryData();
+      expect(lib.heroItems[0]?.chooseEpisode).not.toBe(true);
+      expect(lib.continueWatching).toHaveLength(0);
+    }), { numRuns: 32 });
+});
+
+it("does not substitute a later episode for a missing premiere", () => {
+  fc.assert(fc.property(fc.integer({ min: 2, max: 150 }), fc.boolean(), (n, absent) => {
+    const { payload } = fixture([season(1, absent ? [n] : [1, n], n, 1)], []);
+    expect(resolvePrimaryPlaybackTarget(payload)?.status).toBe("choose_episode");
+    expect(resolvePrimaryPlaybackTarget(payload, { seasonNumber: 1, timelineEpisode: n })).toMatchObject({ episodeNumber: n });
+  }));
+});

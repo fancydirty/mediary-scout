@@ -501,8 +501,8 @@ export function MediaDetailSheet({
     : undefined;
   const primaryTarget = useMemo(
     () => resolvePrimaryPlaybackTarget(payload, { isIndexingPlayback, indexAttemptSettled, seasonNumber: activeSeason,
-      ...(timelineEpisode !== undefined ? { timelineEpisode } : {}) }),
-    [activeSeason, indexAttemptSettled, isIndexingPlayback, payload, timelineEpisode],
+      ...(mediaTarget?.fromTimeline ? { timelineEpisode: mediaTarget.episodeNumber ?? null, timelineSeason: mediaTarget.seasonNumber } : {}) }),
+    [activeSeason, indexAttemptSettled, isIndexingPlayback, payload, mediaTarget],
   );
   const primaryPlay = primaryTarget?.status === "playable" ? primaryTarget : null;
 
@@ -1284,7 +1284,7 @@ export function MediaDetailSheet({
               {isDesktopEnv ? webPlayer : null}
 
               {/* Primary Action Row */}
-              <div className="mt-5 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
+              <div className="mt-5 grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 sm:flex sm:gap-2.5">
                 {primaryPlay ? (
                   <Popover.Root open={playMenuOpen} onOpenChange={setPlayMenuOpen}>
                     {isDesktopEnv ? (
@@ -1296,7 +1296,7 @@ export function MediaDetailSheet({
                       </Popover.Trigger>
                     ) : (
                       <div className="flex items-center gap-px">
-                        <Button variant="primary" className="flex-1 rounded-r-none sm:flex-none" onClick={() => launchPrimaryPlayer("web")}>
+                        <Button variant="primary" className="min-w-0 flex-1 rounded-r-none px-2 sm:flex-none sm:px-5" onClick={() => launchPrimaryPlayer("web")}>
                           <Play size={14} fill="currentColor" aria-hidden="true" />
                           {primaryPlay.label}
                         </Button>
@@ -1434,12 +1434,14 @@ export function MediaDetailSheet({
 
                 <Button
                   variant="secondary"
-                  className="w-full justify-center sm:w-auto"
+                  size="icon"
+                  className="size-11 shrink-0"
+                  title="聊聊这部"
                   aria-label="聊聊这部"
                   aria-expanded={Boolean(chat)}
                   onClick={(event) => chat ? setChat(null) : discuss(event.currentTarget, timelineEpisode ?? undefined)}
                 >
-                  <CueFace size={23} /> 聊聊这部
+                  <CueFace size={26} />
                 </Button>
               </div>
 
