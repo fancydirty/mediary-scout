@@ -626,8 +626,11 @@ export function getAccountScopedSettings(
  * that to a 404. With no drives bound yet, connectedStorageId is null (single-user
  * fresh; reads then fall back to account-only, unchanged behavior).
  */
-export async function getActiveWorkspaceScope(storageId?: string): Promise<WorkflowScope> {
-  const accountId = await getCurrentAccountId();
+export async function getActiveWorkspaceScope(
+  storageId?: string,
+  explicitAccountId?: string,
+): Promise<WorkflowScope> {
+  const accountId = explicitAccountId ?? (await getCurrentAccountId());
   if (storageId === undefined) {
     return { accountId, connectedStorageId: null };
   }
@@ -654,8 +657,9 @@ export async function untrackTrackedTitle(
   storageId: string | undefined,
   mediaKind: "movie" | "tv",
   seasonNumber?: number,
+  explicitAccountId?: string,
 ): Promise<{ status: "untracked" | "not_found" | "in_flight"; removedSeasons: number }> {
-  const scope = await getActiveWorkspaceScope(storageId);
+  const scope = await getActiveWorkspaceScope(storageId, explicitAccountId);
   const repo = getWorkflowRepository();
   if (scope.connectedStorageId !== null) {
     return repo.untrackTitle(tmdbId, scope, mediaKind, seasonNumber);
@@ -881,15 +885,20 @@ export async function getWorkflowStatusView(
 export async function queueCandidateTracking(
   candidateId: string,
   connectedStorageId?: string | null,
+  explicitAccountId?: string,
 ): Promise<CandidateTrackingRequestResult> {
   let accountId: string;
-  try {
-    accountId = await requireAuthenticatedAccountId();
-  } catch (error) {
-    return {
-      status: "unsupported",
-      message: error instanceof Error ? error.message : "未登录，无法获取。",
-    };
+  if (explicitAccountId) {
+    accountId = explicitAccountId;
+  } else {
+    try {
+      accountId = await requireAuthenticatedAccountId();
+    } catch (error) {
+      return {
+        status: "unsupported",
+        message: error instanceof Error ? error.message : "未登录，无法获取。",
+      };
+    }
   }
   const workspace = await resolveQueueStorage(accountId, connectedStorageId);
   if (workspace.unknown) {
@@ -900,7 +909,7 @@ export async function queueCandidateTracking(
   }
   const movieTmdbId = parseMovieCandidateId(candidateId);
   if (movieTmdbId !== null) {
-    const movie = await movieTargetFromTmdbId(movieTmdbId);
+    const movie = await movieTargetFromTmdbId(movieTmdbId, accountId);
     if (!movie) {
       return { status: "unsupported", message: "无法获取该电影的信息。" };
     }
@@ -918,7 +927,7 @@ export async function queueCandidateTracking(
     };
   }
 
-  const target = await trackingTargetFromCandidateId(candidateId);
+  const target = await trackingTargetFromCandidateId(candidateId, accountId);
   if (!target) {
     return {
       status: "unsupported",
@@ -1802,12 +1811,14 @@ function parseMovieCandidateId(candidateId: string): number | null {
 
 export async function movieTargetFromTmdbId(
   tmdbId: number,
+  explicitAccountId?: string,
 ): Promise<{ title: MediaTitle; keyword: string } | null> {
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb") {
+    const accountId = explicitAccountId ?? (await getCurrentAccountId());
     return prepareMovieTarget({
       tmdbId,
       qualityPreference: defaultQuality(),
-      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(await getCurrentAccountId()))),
+      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(accountId))),
     });
   }
   const candidate = findDemoCandidateByTmdbId(tmdbId);
@@ -1843,21 +1854,26 @@ export type CandidateReserveRequestResult =
 export async function reserveCandidate(
   candidateId: string,
   connectedStorageId?: string | null,
+  explicitAccountId?: string,
 ): Promise<CandidateReserveRequestResult> {
   let accountId: string;
-  try {
-    accountId = await requireAuthenticatedAccountId();
-  } catch (error) {
-    return {
-      status: "unsupported",
-      message: error instanceof Error ? error.message : "未登录，无法预定。",
-    };
+  if (explicitAccountId) {
+    accountId = explicitAccountId;
+  } else {
+    try {
+      accountId = await requireAuthenticatedAccountId();
+    } catch (error) {
+      return {
+        status: "unsupported",
+        message: error instanceof Error ? error.message : "未登录，无法预定。",
+      };
+    }
   }
   const movieTmdbId = parseMovieCandidateId(candidateId);
   if (movieTmdbId === null) {
     return { status: "unsupported", message: "只有电影可以预定。" };
   }
-  const movie = await movieTargetFromTmdbId(movieTmdbId);
+  const movie = await movieTargetFromTmdbId(movieTmdbId, accountId);
   if (!movie) {
     return { status: "unsupported", message: "无法获取该电影的信息。" };
   }
@@ -1996,19 +2012,24 @@ async function pushNotificationsSince(
 export async function queueCandidateSeries(
   candidateId: string,
   connectedStorageId?: string | null,
+  explicitAccountId?: string,
 ): Promise<CandidateTrackingRequestResult> {
   const parsed = parseTvCandidateId(candidateId);
   if (!parsed) {
     return { status: "unsupported", message: "暂时只支持剧集的全剧获取。" };
   }
   let accountId: string;
-  try {
-    accountId = await requireAuthenticatedAccountId();
-  } catch (error) {
-    return {
-      status: "unsupported",
-      message: error instanceof Error ? error.message : "未登录，无法获取。",
-    };
+  if (explicitAccountId) {
+    accountId = explicitAccountId;
+  } else {
+    try {
+      accountId = await requireAuthenticatedAccountId();
+    } catch (error) {
+      return {
+        status: "unsupported",
+        message: error instanceof Error ? error.message : "未登录，无法获取。",
+      };
+    }
   }
   const workspace = await resolveQueueStorage(accountId, connectedStorageId);
   if (workspace.unknown) {
@@ -2298,7 +2319,7 @@ type ScheduledType3Result = {
   scheduledFor?: string;
 };
 
-export async function runScheduledType3(options?: { force?: boolean }): Promise<ScheduledType3Result> {
+export async function runScheduledType3(options?: { force?: boolean; accountId?: string }): Promise<ScheduledType3Result> {
   // Checked before any slot is claimed, so a scheduled patrol skipped here still runs
   // on the new version once the update is done.
   if (isUpdateHoldActive(Date.now())) {
@@ -2309,7 +2330,7 @@ export async function runScheduledType3(options?: { force?: boolean }): Promise<
   return whileInFlight(() => runScheduledType3Now(options));
 }
 
-async function runScheduledType3Now(options?: { force?: boolean }): Promise<ScheduledType3Result> {
+async function runScheduledType3Now(options?: { force?: boolean; accountId?: string }): Promise<ScheduledType3Result> {
   const repository = getWorkflowRepository();
   let claimedNow: string[] = [];
   let priorClaims: string[] = [];
@@ -2360,8 +2381,8 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
   let heldBack = false;
   try {
     await hydratePan115CookieFromDb();
-    const sync = tmdbSeasonMetadataSync();
-    const accountId = await getCurrentAccountId();
+    const accountId = options?.accountId ?? (await getCurrentAccountId());
+    const sync = tmdbSeasonMetadataSync(accountId);
     const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(getAccountScopedSettings(accountId));
     const parents = await getWorkerStorageParents(accountId);
     result = await runScheduledType3Monitoring({
@@ -2450,17 +2471,18 @@ function syncOption(): { syncSeasonMetadata?: SeasonMetadataSync } {
   return sync ? { syncSeasonMetadata: sync } : {};
 }
 
-function tmdbSeasonMetadataSync(): SeasonMetadataSync | undefined {
+function tmdbSeasonMetadataSync(explicitAccountId?: string): SeasonMetadataSync | undefined {
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER !== "tmdb") {
     return undefined;
   }
   return async ({ tmdbId, seasonNumber }) => {
+    const accountId = explicitAccountId ?? (await getCurrentAccountId());
     const target = await prepareTrackingTarget({
       tmdbId,
       mediaType: "tv",
       seasonNumber,
       qualityPreference: defaultQuality(),
-      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(await getCurrentAccountId()))),
+      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(accountId))),
     });
     return {
       latestAiredEpisode: target.season.latestAiredEpisode,
@@ -2517,7 +2539,10 @@ async function seedDemoIfEmpty(targetRepository: WorkflowRepository): Promise<vo
   await seedDemoWorkflowRepository(targetRepository);
 }
 
-async function trackingTargetFromCandidateId(candidateId: string): Promise<{
+async function trackingTargetFromCandidateId(
+  candidateId: string,
+  explicitAccountId?: string,
+): Promise<{
   title: MediaTitle;
   season: TrackedSeason;
   keyword: string;
@@ -2528,13 +2553,14 @@ async function trackingTargetFromCandidateId(candidateId: string): Promise<{
   }
 
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb") {
+    const accountId = explicitAccountId ?? (await getCurrentAccountId());
     return prepareTrackingTarget({
       tmdbId: parsed.tmdbId,
       mediaType: "tv",
       seasonNumber: parsed.seasonNumber,
       qualityPreference: defaultQuality(),
       storageDirectoryId: storageDirectoryIdForCandidate(candidateId),
-      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(await getCurrentAccountId()))),
+      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(accountId))),
     });
   }
 
@@ -3527,9 +3553,13 @@ export interface ForeignWorkReview {
 }
 
 /** Foreign-work findings recorded by a run, for the user-confirmation page. */
-export async function getForeignWorkReview(workflowRunId: string): Promise<ForeignWorkReview | null> {
+export async function getForeignWorkReview(
+  workflowRunId: string,
+  explicitAccountId?: string,
+): Promise<ForeignWorkReview | null> {
   const repository = getWorkflowRepository();
-  const snapshot = await repository.getWorkflowRunSnapshot(workflowRunId, await getCurrentAccountId());
+  const accountId = explicitAccountId ?? (await getCurrentAccountId());
+  const snapshot = await repository.getWorkflowRunSnapshot(workflowRunId, accountId);
   if (!snapshot) {
     return null;
   }
@@ -3540,11 +3570,14 @@ export async function getForeignWorkReview(workflowRunId: string): Promise<Forei
   return { workflowRunId, titleName: snapshot.title.title, findings };
 }
 
-export async function importForeignWorkFiles(input: {
-  providerFileIds: string[];
-  movieTitle: string;
-  year: number;
-}): Promise<{ movieDirectoryId: string; movedFileIds: string[] }> {
+export async function importForeignWorkFiles(
+  input: {
+    providerFileIds: string[];
+    movieTitle: string;
+    year: number;
+  },
+  explicitAccountId?: string,
+): Promise<{ movieDirectoryId: string; movedFileIds: string[] }> {
   // Count as in flight: this creates a folder and moves files on the drive. A container
   // swap mid-way would leave the folder made and the files half moved, and the retry
   // then fails. /api/update/busy waits for this to settle before the updater swaps.
@@ -3557,7 +3590,7 @@ export async function importForeignWorkFiles(input: {
     // Foreign-work UI is free-text title/year only (no TMDB id). Folder stays the
     // legacy `Title (Year)` form on purpose — `importForeignWorkAsMovie` supports
     // `{tmdb-N}` only when a caller passes tmdbId.
-    const accountId = await getCurrentAccountId();
+    const accountId = explicitAccountId ?? (await getCurrentAccountId());
     const parents = await getWorkerStorageParents(accountId);
     return importForeignWorkAsMovie({
       storage: await getWorkerStorageExecutor(accountId),
@@ -3685,8 +3718,9 @@ export interface ConnectedStorageView {
  */
 export async function getAccountConnectedStorages(options?: {
   includeSpace?: boolean;
+  accountId?: string;
 }): Promise<ConnectedStorageView[]> {
-  const accountId = await getCurrentAccountId();
+  const accountId = options?.accountId ?? (await getCurrentAccountId());
   const repository = getWorkflowRepository();
   const rawRows = await repository.listConnectedStorages(accountId);
   const order = await getAccountDriveOrder(accountId, repository);

@@ -167,20 +167,21 @@ export async function loadSeriesTargetWithCache(
   return value;
 }
 
-async function loadSeriesTarget(tmdbId: number): Promise<PreparedSeriesTarget | null> {
-  return loadSeriesTargetWithCache(tmdbId, getDurableTargetCache(), async (id) =>
-    prepareSeriesTarget({
+async function loadSeriesTarget(tmdbId: number, explicitAccountId?: string): Promise<PreparedSeriesTarget | null> {
+  return loadSeriesTargetWithCache(tmdbId, getDurableTargetCache(), async (id) => {
+    const accountId = explicitAccountId ?? (await getCurrentAccountId());
+    return prepareSeriesTarget({
       tmdbId: id,
       qualityPreference: "4K",
-      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(await getCurrentAccountId()))),
-    }),
-  );
+      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(accountId))),
+    });
+  });
 }
 
 const seriesTargetMemo = createTtlMemo<PreparedSeriesTarget>({
   successTtlMs: SERIES_TARGET_TTL_MS,
   failureTtlMs: SERIES_TARGET_MISS_TTL_MS,
-  load: loadSeriesTarget,
+  load: (tmdbId) => loadSeriesTarget(tmdbId),
 });
 
 /**
@@ -191,9 +192,9 @@ const seriesTargetMemo = createTtlMemo<PreparedSeriesTarget>({
  * write failure does not discard a live result. Demo candidates otherwise;
  * null when the title was never known.
  */
-async function seriesTargetFor(tmdbId: number): Promise<PreparedSeriesTarget | null> {
+async function seriesTargetFor(tmdbId: number, explicitAccountId?: string): Promise<PreparedSeriesTarget | null> {
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb") {
-    return seriesTargetMemo(tmdbId);
+    return explicitAccountId ? loadSeriesTarget(tmdbId, explicitAccountId) : seriesTargetMemo(tmdbId);
   }
 
   const candidate = findDemoCandidateByTmdbId(tmdbId);
@@ -239,17 +240,17 @@ function driveBadgeLabel(provider: string | undefined, fallbackLabel?: string | 
 export async function getTitleHubView(
   tmdbId: number,
   storageId?: string,
-  options?: { allowProxyStreams?: boolean },
+  options?: { allowProxyStreams?: boolean; accountId?: string },
 ): Promise<TitleHubView | null> {
   const allowProxyStreams = options?.allowProxyStreams ?? true;
   const repository = getWorkflowRepository();
-  const scope = await getActiveWorkspaceScope(storageId);
+  const scope = await getActiveWorkspaceScope(storageId, options?.accountId);
   await ensureDemoSeeded(repository);
   const trackedStates = (await repository.listTrackedSeasonStates(scope)).filter(
     // tv AND anime are season-shaped detail pages; only movies are excluded.
     (state) => state.title.tmdbId === tmdbId && state.title.type !== "movie",
   );
-  const target = await seriesTargetFor(tmdbId);
+  const target = await seriesTargetFor(tmdbId, scope.accountId);
   if (trackedStates.length === 0 && target === null) {
     return null;
   }
@@ -446,11 +447,11 @@ export async function getDetailView(
   tmdbId: number,
   storageId?: string,
   typeHint?: "movie" | "tv" | "anime",
-  options?: { allowProxyStreams?: boolean },
+  options?: { allowProxyStreams?: boolean; accountId?: string },
 ): Promise<DetailView | null> {
   const allowProxyStreams = options?.allowProxyStreams ?? true;
   const repository = getWorkflowRepository();
-  const scope = await getActiveWorkspaceScope(storageId);
+  const scope = await getActiveWorkspaceScope(storageId, options?.accountId);
   await ensureDemoSeeded(repository);
   const now = new Date().toISOString();
 
@@ -565,7 +566,7 @@ export async function getDetailView(
   // movie, resolve the MOVIE namespace FIRST — otherwise the season-shaped hub's
   // TMDB tv lookup spuriously matches an unrelated show with the same numeric id.
   const untrackedMovie = async (): Promise<DetailView | null> => {
-    const movieTarget = await movieTargetFromTmdbId(tmdbId);
+    const movieTarget = await movieTargetFromTmdbId(tmdbId, scope.accountId);
     if (!movieTarget) {
       return null;
     }
@@ -581,7 +582,7 @@ export async function getDetailView(
   }
 
   // Season-shaped (tv/anime) hub — same drive scope. Covers tracked tv + TMDB tv target.
-  const tv = await getTitleHubView(tmdbId, storageId, { allowProxyStreams });
+  const tv = await getTitleHubView(tmdbId, storageId, { allowProxyStreams, accountId: scope.accountId });
   if (tv) {
     return tv;
   }
@@ -626,9 +627,10 @@ export async function queueSeasonTracking(
   tmdbId: number,
   seasonNumber: number,
   storageId?: string,
+  explicitAccountId?: string,
 ): Promise<CandidateTrackingRequestResult> {
-  const scope = await getActiveWorkspaceScope(storageId);
-  return queueCandidateTracking(`tmdb_tv_${tmdbId}_s${seasonNumber}`, scope.connectedStorageId);
+  const scope = await getActiveWorkspaceScope(storageId, explicitAccountId);
+  return queueCandidateTracking(`tmdb_tv_${tmdbId}_s${seasonNumber}`, scope.connectedStorageId, scope.accountId);
 }
 
 /**
@@ -640,11 +642,12 @@ export async function queueSeasonTracking(
 export async function queueRemainingSeasons(
   tmdbId: number,
   storageId?: string,
+  explicitAccountId?: string,
 ): Promise<CandidateTrackingRequestResult> {
   const repository = getWorkflowRepository();
-  const scope = await getActiveWorkspaceScope(storageId);
+  const scope = await getActiveWorkspaceScope(storageId, explicitAccountId);
   await ensureDemoSeeded(repository);
-  const target = await seriesTargetFor(tmdbId);
+  const target = await seriesTargetFor(tmdbId, scope.accountId);
   if (!target) {
     return { status: "unsupported", message: "无法获取该剧的季信息。" };
   }

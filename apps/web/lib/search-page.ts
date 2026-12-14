@@ -30,18 +30,22 @@ let sqliteSearchCache: InMemoryMediaSearchCache | null = null;
 // re-renders every 5s while an acquisition runs, so this must outlive one render.
 let interpretationCache: SearchInterpretationCache | null = null;
 
-export async function getSearchView(query: string, storageId?: string): Promise<SearchPageView> {
+export async function getSearchView(
+  query: string,
+  storageId?: string,
+  explicitAccountId?: string,
+): Promise<SearchPageView> {
   const repository = getWorkflowRepository();
   await ensureDemoSeeded(repository);
   // Tree model: scope a movie's 已获取/获取 state to the active drive — obtained on
   // one drive must stay acquirable on another's workspace.
-  const scope = await getActiveWorkspaceScope(storageId);
+  const scope = await getActiveWorkspaceScope(storageId, explicitAccountId);
   const liveTmdb = process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb";
-  const settings = liveTmdb ? getAccountScopedSettings(await getCurrentAccountId()) : null;
+  const settings = liveTmdb ? getAccountScopedSettings(scope.accountId) : null;
   const searchModel = settings ? await getAgentModelForSearch(settings) : null;
   return getSearchPageView({
     query,
-    provider: await getMediaSearchProvider(),
+    provider: await getMediaSearchProvider(scope.accountId),
     cache: getSearchCache(),
     repository,
     scope,
@@ -104,11 +108,12 @@ function getSearchCache() {
   return demoSearchCache;
 }
 
-async function getMediaSearchProvider(): Promise<MediaSearchProvider> {
+async function getMediaSearchProvider(explicitAccountId?: string): Promise<MediaSearchProvider> {
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER !== "tmdb") {
     return demoMediaSearchProvider;
   }
+  const accountId = explicitAccountId ?? (await getCurrentAccountId());
   // Built per-call scoped to the current account (its TMDB key → global → proxy),
   // not module-cached — a singleton would lock to the first account's key.
-  return createTmdbSearchProvider(await getTmdbAccesses(getAccountScopedSettings(await getCurrentAccountId())));
+  return createTmdbSearchProvider(await getTmdbAccesses(getAccountScopedSettings(accountId)));
 }

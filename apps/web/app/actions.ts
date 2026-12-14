@@ -1723,3 +1723,88 @@ export async function getVirtualEmbyBackfillStatusAction(): Promise<VirtualEmbyB
   }
 }
 
+
+export interface AgentTokenActionResult {
+  success: boolean;
+  token?: string;
+  message?: string;
+}
+
+/** Generate or rotate the DB-backed static Bearer token for `/api/mcp` and `/api/agent/*` (owner-only). */
+export async function generateOrRotateAgentTokenAction(): Promise<AgentTokenActionResult> {
+  assertNotDemo();
+  try {
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以管理 Agent 访问令牌。" };
+    }
+    const { isAgentTokenEnvManaged } = await import("../lib/agent-api/auth");
+    if (isAgentTokenEnvManaged()) {
+      return {
+        success: false,
+        message: "当前令牌由环境变量 MEDIA_TRACK_AGENT_TOKEN 托管，无法在此生成或重置。",
+      };
+    }
+    const { randomBytes } = await import("node:crypto");
+    const { getWorkflowRepository } = await import("../lib/workflow-runtime");
+    const token = randomBytes(32).toString("hex");
+    await getWorkflowRepository().setSetting("agent_api_token", token);
+    revalidatePath("/settings");
+    return { success: true, token };
+  } catch (error) {
+    return { success: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** Clear the DB-backed static Bearer token (owner-only; refused if env-managed). */
+export async function clearAgentTokenAction(): Promise<AgentTokenActionResult> {
+  assertNotDemo();
+  try {
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以清除 Agent 访问令牌。" };
+    }
+    const { isAgentTokenEnvManaged } = await import("../lib/agent-api/auth");
+    if (isAgentTokenEnvManaged()) {
+      return {
+        success: false,
+        message: "当前令牌由环境变量 MEDIA_TRACK_AGENT_TOKEN 托管，无法在此清除。",
+      };
+    }
+    const { getWorkflowRepository } = await import("../lib/workflow-runtime");
+    await getWorkflowRepository().deleteSetting("agent_api_token");
+    revalidatePath("/settings");
+    return { success: true };
+  } catch (error) {
+    return { success: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export interface McpAdminModeActionResult {
+  success: boolean;
+  status?: import("../lib/agent-services/types").McpAdminStatus;
+  message?: string;
+}
+
+/** Update the 3-state `mcp:admin` gate (`off` | `timed` | `on`, owner-only). */
+export async function setMcpAdminModeAction(
+  mode: "off" | "timed" | "on",
+): Promise<McpAdminModeActionResult> {
+  assertNotDemo();
+  try {
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以修改 mcp:admin 权限模式。" };
+    }
+    if (mode !== "off" && mode !== "timed" && mode !== "on") {
+      return { success: false, message: "无效的 mcp:admin 模式。" };
+    }
+    const { setMcpAdminMode } = await import("../lib/agent-services/types");
+    const { getWorkflowRepository } = await import("../lib/workflow-runtime");
+    const status = await setMcpAdminMode(getWorkflowRepository(), mode, 15);
+    revalidatePath("/settings");
+    return { success: true, status };
+  } catch (error) {
+    return { success: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}

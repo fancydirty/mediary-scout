@@ -77,7 +77,7 @@ docker compose up -d
 - [官网指南中心](https://mediaryscout.app/guides/)：[NAS / Docker 部署教程](https://mediaryscout.app/guides/docker-nas-deploy/) · [网盘与搜索源配置](https://mediaryscout.app/guides/cloud-drive-setup/) · [与 MoviePilot / Sonarr 对比](https://mediaryscout.app/compare/mediary-scout-vs-moviepilot-sonarr/)
 - [内置虚拟 Emby](docs/virtual-emby.md)：零 STRM、零挂载、零扫库，播放器直连六大网盘与外挂字幕
 - [部署指南](docs/deploy.md)
-- [Agent API](https://mediaryscout.app/features/agent-api/)（[仓库文档](docs/agent-api.md)）：让 Claude Code、Codex、OpenClaw 等 agent 直接操作巡影
+- [Remote MCP 与 Agent API](https://mediaryscout.app/features/agent-api/)（[仓库文档](docs/agent-api.md)）：支持 Streamable HTTP（`POST /api/mcp`，Static Bearer Token）、19 个 MCP 工具与 `mcp:admin` 权限门禁，让 Claude Code、Codex、OpenClaw、Claude Desktop、Meta Muse 等 agent 直接操作巡影
 - [AI 选源与外挂字幕](https://mediaryscout.app/features/smart-search-and-subtitles/) · [搜索与网页查证](docs/web-research.md)：描述也能找片；官方不分季的作品怎么对集号
 - [架构速览](docs/architecture.md)
 

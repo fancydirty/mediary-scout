@@ -28,6 +28,7 @@ const HANDLER_GUARDED_API_PREFIXES = [
   "/api/health",
   "/api/workflows/",
   "/api/agent/",
+  "/api/mcp",
   "/api/update/busy",
   "/api/update/hold",
 ];
@@ -171,7 +172,13 @@ export function proxy(request: NextRequest): NextResponse {
   if (!gated) {
     return NextResponse.next();
   }
-  if (HANDLER_GUARDED_API_PREFIXES.some((prefix) => request.nextUrl.pathname.startsWith(prefix))) {
+  if (
+    HANDLER_GUARDED_API_PREFIXES.some((prefix) =>
+      prefix === "/api/mcp"
+        ? request.nextUrl.pathname === "/api/mcp" || request.nextUrl.pathname.startsWith("/api/mcp/")
+        : request.nextUrl.pathname.startsWith(prefix),
+    )
+  ) {
     return NextResponse.next();
   }
   const hasSession = Boolean(request.cookies.get(SESSION_COOKIE_NAME)?.value);
