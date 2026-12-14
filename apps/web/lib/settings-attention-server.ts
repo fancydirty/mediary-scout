@@ -82,12 +82,13 @@ const MAX_DISMISSALS = 100;
  *  Resolves account + drives once; optional `w` preserves workspace on deep-links. */
 export async function loadSettingsAttentionSummary(options?: {
   w?: string | null;
+  accountId?: string;
 }): Promise<SettingsAttentionSummary> {
   if (isDemoMode()) {
     return { count: 0, severity: null, items: [] };
   }
 
-  const accountId = await getCurrentAccountId();
+  const accountId = options?.accountId ?? (await getCurrentAccountId());
   const repository = getWorkflowRepository();
   const drives = await repository.listConnectedStorages(accountId);
   const workspace = resolveWorkspaceFromParam(

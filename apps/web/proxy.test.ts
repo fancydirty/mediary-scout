@@ -125,6 +125,13 @@ describe("proxy gate — single-user mode (multi-user off)", () => {
     expect(redirectsToLogin(makeRequest({ cf: true, path: "/emby-other" }))).toBe(true);
   });
 
+  it("远程（cf: true）下 /api/mcp 与 /api/mcp/* 放行，/api/mcp-unrelated 仍重定向到 /login", () => {
+    for (const path of ["/api/mcp", "/api/mcp/health"]) {
+      expect(redirectsToLogin(makeRequest({ cf: true, path }))).toBe(false);
+    }
+    expect(redirectsToLogin(makeRequest({ cf: true, path: "/api/mcp-unrelated" }))).toBe(true);
+  });
+
   it("无 /emby 前缀的标准 Emby/Jellyfin 根路径（网易爆米花等）在局域网与远程均内部重写到 /emby/... 且保留查询参数", () => {
     const cases: Array<[string, string]> = [
       ["/System/Info/Public", "http://localhost:3000/emby/System/Info/Public"],
@@ -227,6 +234,18 @@ describe("proxy gate — multi-user mode", () => {
       expect(redirectsToLogin(makeRequest({ path: "/api/update/busy" }))).toBe(false);
       expect(redirectsToLogin(makeRequest({ path: "/api/update/hold" }))).toBe(false);
       expect(redirectsToLogin(makeRequest({ path: "/api/update/status" }))).toBe(true);
+    } finally {
+      delete process.env.MEDIA_TRACK_MULTI_USER;
+    }
+  });
+
+  it("多用户、无 session：/api/mcp 与 /api/mcp/* 放行，/api/mcp-unrelated 仍重定向到 /login", () => {
+    process.env.MEDIA_TRACK_MULTI_USER = "1";
+    try {
+      for (const path of ["/api/mcp", "/api/mcp/health"]) {
+        expect(redirectsToLogin(makeRequest({ path }))).toBe(false);
+      }
+      expect(redirectsToLogin(makeRequest({ path: "/api/mcp-unrelated" }))).toBe(true);
     } finally {
       delete process.env.MEDIA_TRACK_MULTI_USER;
     }

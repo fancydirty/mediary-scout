@@ -4,7 +4,7 @@ import { resolveRequestOrigin } from "../../lib/request-origin";
 import { connection } from "next/server";
 import { headers } from "next/headers";
 import { Suspense } from "react";
-import { Bell, Bot, Cable, CalendarClock, Clapperboard, ExternalLink, Gauge, KeyRound, Languages, Radio, RefreshCw, ShieldCheck, Subtitles, TriangleAlert, Tv, Users } from "lucide-react";
+import { Bell, Bot, Cable, CalendarClock, Clapperboard, ExternalLink, Gauge, KeyRound, Languages, Plug, Radio, RefreshCw, ShieldCheck, Subtitles, TriangleAlert, Tv, Users } from "lucide-react";
 import { AppSidebar } from "../../components/app-sidebar";
 import { AddDriveBrandTabs } from "../../components/add-drive-brand-tabs";
 import { TestConnectionButton } from "../../components/test-connection-button";
@@ -40,7 +40,12 @@ import { SettingsTabs } from "../../components/settings-tabs";
 import { PasswordChangeForm } from "../../components/password-change-form";
 import { AccountAdminPanel } from "../../components/account-admin-panel";
 import { RemoteAccessSection } from "../../components/settings/remote-access-section";
+import { McpAgentCard } from "../../components/settings/mcp-agent-card";
 import { UpdateSection } from "../../components/settings/update-section";
+import { getAgentApiToken, isAgentTokenEnvManaged } from "../../lib/agent-api/auth";
+import { maskSecret } from "../../lib/agent-api/config-io";
+import { getMcpAdminStatus } from "../../lib/agent-services/types";
+import { resolveInstanceConnectHostname } from "../../lib/remote-access";
 import { GitHubNameplate } from "../../components/github-nameplate";
 import { SettingsActionInbox } from "../../components/settings-action-inbox";
 import {
@@ -163,6 +168,9 @@ export default function SettingsPage({
                   </Suspense>
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
                     <SubtitleSourceSection />
+                  </Suspense>
+                  <Suspense fallback={null}>
+                    <McpAgentSection />
                   </Suspense>
                 </>
               }
@@ -1028,6 +1036,42 @@ async function MediaServerRefreshSection() {
           webhookSet: Boolean(webhookUrl?.trim()),
           delaySeconds: parseMediaServerDelaySeconds(delayRaw),
         }}
+      />
+    </section>
+  );
+}
+
+async function McpAgentSection() {
+  await connection();
+  if (isDemoMode() || !(await resolveCurrentIsOwner())) return null;
+  const [hdrs, connectHostname, configuredToken] = await Promise.all([
+    headers(),
+    resolveInstanceConnectHostname().catch(() => null),
+    getAgentApiToken(),
+  ]);
+  const repository = getWorkflowRepository();
+  const adminStatus = await getMcpAdminStatus(repository);
+
+  return (
+    <section id="mcp-agent" className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
+      <div className="panel-header">
+        <div>
+          <h2 className="panel-title">
+            <Plug size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
+            Agent &amp; MCP 接入
+          </h2>
+          <p className="panel-note">
+            将本实例作为远程 MCP 服务接入 Meta Muse、xAI Grok Bot、Claude Code、Codex、Claude Desktop 等 AI 助手
+          </p>
+        </div>
+      </div>
+      <McpAgentCard
+        connectHostname={connectHostname}
+        initialOrigin={resolveRequestOrigin(hdrs)}
+        envManagedToken={isAgentTokenEnvManaged()}
+        tokenConfigured={Boolean(configuredToken)}
+        tokenHint={maskSecret(configuredToken)}
+        initialAdminStatus={adminStatus}
       />
     </section>
   );

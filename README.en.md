@@ -76,7 +76,7 @@ Per-drive resource counts, and why only these six: [Cloud drive comparison](http
 - [Official Website (English)](https://mediaryscout.app/en/) · [Guides & Tutorials Hub](https://mediaryscout.app/guides/) · [Mediary Scout vs. MoviePilot / Sonarr](https://mediaryscout.app/compare/mediary-scout-vs-moviepilot-sonarr/)
 - [Built-in Virtual Emby](docs/virtual-emby.md) (Chinese): zero STRM, zero FUSE mounts, zero library scans — stream all six drives and external subtitles directly
 - [Deploy guide](https://mediaryscout.app/guides/docker-nas-deploy/) ([repo docs](docs/deploy.md))
-- [Agent API](https://mediaryscout.app/features/agent-api/) ([repo docs](docs/agent-api.md)): let coding agents such as Claude Code, Codex, or OpenClaw drive Mediary Scout
+- [Remote MCP & Agent API](https://mediaryscout.app/features/agent-api/) ([repo docs](docs/agent-api.md)): Streamable HTTP (`POST /api/mcp` with Static Bearer auth), 19 MCP tools, and `mcp:admin` gate so Claude Code, Codex, OpenClaw, Claude Desktop, and Meta Muse can drive Mediary Scout
 - [Smart Search & Subtitles](https://mediaryscout.app/features/smart-search-and-subtitles/) · [Search and web research](docs/web-research.md) (Chinese): describe a plot, or how shows without official seasons map to episode numbers
 - [Architecture overview](docs/architecture.md)
 

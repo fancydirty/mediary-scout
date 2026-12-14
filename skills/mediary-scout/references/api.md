@@ -1,147 +1,130 @@
-# Mediary Scout Agent API — 完整端点文档
+# Mediary Scout Agent API & Remote MCP — 完整文档
 
-本机 Mediary Scout（自托管媒体获取 agent）的本地 HTTP API。任意 coding agent 无需打开桌面客户端，即可改配置、找片、查库存与进度。所有端点前缀 `/api/agent/`。
+本机或远程 Mediary Scout（自托管媒体获取 agent）的接口参考，涵盖 **Remote MCP（`POST /api/mcp`）**、**Static Bearer Token 认证**、**`mcp:admin` 三态门禁** 与 **Agent REST API（`/api/agent/*`）**。
 
-> 与 `SKILL.md` 同仓同版本。API 变更应同 PR 更新本文件。
+> 与 `SKILL.md` 和 `docs/agent-api.md` 同仓同版本。接口变更应同步更新本文件。
 
 ---
 
-## 认证与发现
+## 一、认证与发现
 
-### 发现文件
+### 1. 发现文件（`~/.mediary/agent.json`）
 
-桌面 app boot 成功后写入 `~/.mediary/agent.json`（权限 0600）；Docker 实例没有这一步，由用户在跑 agent 的电脑上按仓库 `docs/agent-api.md` 手动建同样格式的文件：
+桌面 app boot 成功后写入 `~/.mediary/agent.json`（权限 `0600`）；Docker 实例可手动创建同格式文件：
 
 ```json
-{ "baseUrl": "http://127.0.0.1:<port>", "token": "<hex>", "version": "<app version>" }
+{
+  "baseUrl": "http://127.0.0.1:<port>",
+  "mcpUrl": "http://127.0.0.1:<port>/api/mcp",
+  "token": "<64位hex>",
+  "version": "<app version>"
+}
 ```
 
-- App 退出**不**删除此文件。
-- 遇 `connection refused` → 桌面版：app 未运行（不是没配置）。Docker：实例没在跑，或文件里的 `baseUrl` 从这台电脑连不上。
-- 文件缺失 → 桌面版：app 从未成功启动过，让用户打开桌面 app。Docker：用户还没建这个文件，按 `docs/agent-api.md` 建。
+- 退出 app **不**删除此文件；遇 `connection refused` 说明进程未启动。
+- **stdio 桥接脚本**：`scripts/mediary-scout-mcp-stdio.mjs` 每次处理 JSON-RPC 消息时动态读取 `MEDIARY_MCP_URL` / `MEDIARY_AGENT_TOKEN` 或 `~/.mediary/agent.json`（未显式写 `mcpUrl` 时自动从 `baseUrl` 推导），无需重启客户端即可跟随桌面版端口变化。
 
-Token 由 Electron 主进程首启生成（32 字节 hex），持久化在 userData（`agent-token` 文件），通过环境变量 `MEDIA_TRACK_AGENT_TOKEN` 注入 server。容器版由运维显式设同名 env——desktop 与容器完全对称。
+### 2. Static Bearer Token 认证
 
-### 鉴权头
+- 请求头：`Authorization: Bearer <token>`（`MEDIA_TRACK_AGENT_TOKEN` env 优先，否则读取设置页生成的 `app_settings["agent_api_token"]`）。
+- 服务端使用 SHA-256 + `crypto.timingSafeEqual` 常量时间比较，直接以站主账号（`getOwnerAccountId()`）身份放行。
 
-所有 `/api/agent/*` 请求必须带：
+### 3. `401` / `404` / `403` 语义
 
-```
-Authorization: Bearer <token>
-```
+| 状态码 | 触发条件 | 响应特征 |
+|---|---|---|
+| `404` | 未配置 Static Bearer Token（端点隐身） | 端点不可用 |
+| `401` | 未带或无效 Bearer | `WWW-Authenticate: Bearer` |
+| `403` | `Origin` 非同源且不在 `MEDIA_TRACK_MCP_ALLOWED_ORIGINS` / demo 模式写操作 | 拒绝访问 |
 
-Token 用常量时间比较。标准调用模板：
+### 4. `mcp:admin` 三态门禁
 
-```bash
-TOKEN=$(jq -r .token ~/.mediary/agent.json)
-BASE=$(jq -r .baseUrl ~/.mediary/agent.json)
-curl -H "Authorization: Bearer $TOKEN" "$BASE/api/agent/<endpoint>"
-```
+高危管理能力受 `app_settings["mcp_admin_mode"]`（与 `mcp_admin_until`）控制：
 
-### 账号语义
+- `off`（默认）：拒绝并在 `tools/list` 中隐藏 `admin_manage_endpoints` 与 `admin_destructive_action`，直接调用返回 `ADMIN_DISABLED`。
+- `timed`：开启 15 分钟限时窗口，超时自动失效回 `off`。
+- `on`：常开模式。
 
-- 绑定 owner 账号（v1 只服务 owner，无多用户 agent 授权）。
-- demo 模式下**全端点返回 403**。
+安全约束：
+- **禁止空秘钥换 URL（`URL_SWAP_REQUIRES_NEW_SECRET`）**：修改已存有密钥的 `llm.baseURL`、`prowlarr.baseURL`、`jev.baseUrl` 或媒体服务器 URL 时，必须同时传入新明文密钥或显式清空旧密钥。
+- **二次覆写确认（`OVERWRITE_CONFIRMATION_REQUIRED`）**：修改或清空已有服务配置需传 `overwriteExisting: true` 与 `confirm: true`。
+- **破坏性操作确认（`CONFIRMATION_REQUIRED`）**：解绑网盘、取消追更、重置 Virtual Emby Token、Docker 更新均需传 `confirm: true`。
 
 ---
 
-## 错误码总表
+## 二、Remote MCP 协议与传输（`POST /api/mcp`）
+
+- **传输方式**：无状态 Streamable HTTP（JSON-first）。
+  - `POST /api/mcp`：请求返回 `200 application/json`；通知（`notifications/initialized`、`notifications/cancelled`）返回 `202 Accepted` 空响应体；请求体上限 `128 KiB`（超限返回 `413`）。
+  - `GET /api/mcp`、`DELETE /api/mcp`：返回 `405 Method Not Allowed`（`Allow: POST, OPTIONS`）。
+  - 协议版本协商：`2025-11-25`、`2025-06-18`、`2025-03-26`（省略 `MCP-Protocol-Version` 默认按 `2025-03-26` 处理）。
+- **Next.js Proxy 放行**：`/api/mcp` 与 `/api/mcp/*` 已加入 `apps/web/proxy.ts` 白名单，远程请求与多用户模式下不会被重定向到 `/login`；`/api/mcp-unrelated` 等非 MCP 路径仍受 `/login` 门禁保护。
+- **Resources & Prompts**：
+  - Resources：`mediary://library/summary`、`mediary://activity/recent`、`mediary://config/current`、`mediary://title/{mediaType}/{tmdbId}`。
+  - Prompts：`find-and-acquire(query?, mediaType?)`、`report-bad-resource(title?, issue?)`、`troubleshoot-download(runId?, title?)`。
+
+### MCP 工具清单（19 个）
+
+当 `mcp:admin` 为 `off` 时，`tools/list` 仅返回前 17 个工具；2 个高危管理工具会隐藏，直接调用返回 `ADMIN_DISABLED`。
+
+| 权限级别 | 工具名 | 核心参数 / 作用 |
+|---|---|---|
+| 只读 | `search_media` | `query`, `mediaType?`, `storageId?`, `limit?`；TMDB 搜片与入库状态 |
+| 只读 | `list_library` | `storageId?`, `filter?`, `query?`, `limit?`；追踪列表与缺集统计 |
+| 只读 | `inspect_title` | `tmdbId`, `mediaType`, `storageId?`；分季分集、各盘副本、换源线程、字幕与记忆 |
+| 只读 | `search_subtitles` | `source: 'assrt' \| 'local'`；在线搜射手网或列本地外挂字幕 |
+| 只读 | `get_activity` | `runId?`, `limit?`；活动队列、通知或单次运行诊断（含 `foreign_work_detected`） |
+| 只读 | `get_system_status` | 无参；系统健康、网盘状态、Virtual Emby、更新状态与 `mcp:admin` 状态 |
+| 只读 | `get_config_and_memory` | `scope?: 'global' \| 'title'`, `tmdbId?`, `mediaType?`；脱敏配置与记忆 |
+| 安全写入 | `acquire_media` | `mode: 'auto'\|'movie'\|'season'\|'remaining'\|'series'\|'reserve'` 等；入队获取或预约 |
+| 安全写入 | `import_foreign_work` | `workflowRunId`, `providerFileIds`, `movieTitle`, `movieYear?`, `storageId?`；导入跨作品文件 |
+| 安全写入 | `request_replacement` | `tmdbId`, `mediaType`, `message`, `episodeTags?`；提交对话式换源（保留旧文件） |
+| 安全写入 | `manage_replacement` | `action: 'edit'\|'withdraw'\|'process_now'\|'keep_as_is'\|'restore'`；管理换源请求 |
+| 安全写入 | `install_subtitle` | `source: 'assrt' \| 'text'`, `tmdbId`, `mediaType`；安装 assrt 或内联 UTF-8/Base64 字幕 |
+| 安全写入 | `run_workflow_action` | `action: 'patrol_now' \| 'retry_run'`, `runId?`；全量巡检或重试失败运行 |
+| 安全写入 | `update_preferences` | 改画质/选源/语言/巡检时间/并发，或执行安全维护 `action`（测速、排序、刷新、检查/自动更新等） |
+| 媒体破坏性 | `cancel_run` | `runId`；取消排队任务（初始入库取消会移除追踪；换源取消恢复待巡检） |
+| 媒体破坏性 | `delete_subtitle` | `subtitleId`（`lsub_<hex>`）；删除本地外挂字幕文件与记录 |
+| 媒体破坏性 | `delete_agent_memory` | `scope: 'global' \| 'title'`, `name`；删除指定记忆条目 |
+| `mcp:admin` | `admin_manage_endpoints` | 修改/清空端点与密钥；强制 `MASKED_SECRET_REJECTED`、`URL_SWAP_REQUIRES_NEW_SECRET`、`OVERWRITE_CONFIRMATION_REQUIRED` |
+| `mcp:admin` | `admin_destructive_action` | `action: 'untrack_title'\|'unbind_drive'\|'regenerate_virtual_emby_token'\|'start_docker_update'`，需 `confirm: true` |
+
+### MCP 结构化错误码（`structuredContent.code`）
+
+常见错误码包括：`VALIDATION_ERROR`、`AMBIGUOUS_MATCH`、`NOT_FOUND`、`NOT_TRACKED`、`DEMO_READ_ONLY`、`DRIVE_FROZEN`、`LLM_NOT_CONFIGURED`、`ASSRT_NOT_CONFIGURED`、`MESSAGE_ALREADY_CLAIMED`、`REPLACE_IN_FLIGHT`、`IN_FLIGHT_CONFLICT`、`NOT_CANCELLABLE`、`NOT_RETRIABLE`、`UNSUPPORTED_IN_DESKTOP`、`ADMIN_DISABLED`、`MASKED_SECRET_REJECTED`、`URL_SWAP_REQUIRES_NEW_SECRET`、`OVERWRITE_CONFIRMATION_REQUIRED`、`CONFIRMATION_REQUIRED`、`INTERNAL_ERROR`。
+
+---
+
+## 三、Agent REST API 端点（`/api/agent/*`）
+
+### 错误码总表
 
 | 状态码 | 触发条件 | 响应要点 | agent 应对 |
 |---|---|---|---|
-| `404` | 环境未配置 agent token（端点隐身） | 端点整体不存在/不可用 | 桌面版：提示用户启动桌面 app；Docker：提示用户在 `.env` 设 `MEDIA_TRACK_AGENT_TOKEN` 后 `docker compose up -d` |
-| `404` | `acquire` TMDB 无匹配 | 无 `candidates`、无 `matched` | 告诉用户没搜到，建议换关键词/补 `type` |
-| `401` | token 错误 | `WWW-Authenticate: Bearer` | 桌面版：token 失效，让用户重开桌面 app 重新生成 agent.json；Docker：agent.json 里的 token 和 `.env` 的 `MEDIA_TRACK_AGENT_TOKEN` 不一致，让用户改成同一个 |
+| `404` | 未配置 agent token（端点隐身） | 端点不可用 | 提示启动桌面 app、在设置页生成或配置 `MEDIA_TRACK_AGENT_TOKEN` |
+| `404` | `acquire` TMDB 无匹配 | 无 `candidates`、无 `matched` | 建议换关键词或补 `type` |
+| `401` | token 错误或缺失 | `WWW-Authenticate: Bearer` | 核对 `~/.mediary/agent.json` 与服务端 token |
 | `409` | `acquire` 多个高分候选 | `{ "candidates": [top5] }` | 列候选给用户挑，带 `tmdbId` 重发。**绝不瞎猜** |
-| `403` | demo 模式 | 全端点拒绝 | 告诉用户这是只读 demo，无法执行写操作 |
-| `400` | 校验失败 / 回写脱敏占位值 | 具体字段与原因 | 修正 body 后重试；脱敏值禁止回写 |
-
-> **区分两种 404**：无 token 的 404 是「端点隐身/未启用」；`acquire` 的 404 是「片没搜到」。用其它端点是否也 404、以及响应体结构区分。
+| `403` | demo 模式 | 全端点拒绝 | 告知用户当前为只读 demo |
+| `400` | 校验失败 / 回写 `***` | 具体字段与原因 | 修正 body 后重试；含 `***` 的值禁止回写 |
 
 ---
 
-## GET /api/agent/config
+### `GET /api/agent/config`
 
 导出配置 JSON，秘密字段脱敏。
-
-**请求**
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" "$BASE/api/agent/config"
 ```
 
-**响应 200**
+### `PUT /api/agent/config`
 
-```json
-{
-  "llm": { "baseURL": "…", "modelId": "…", "apiKey": "sk-***7f2a" },
-  "qualityPreference": "4K",
-  "preferredLanguage": "zh",
-  "dailySweepTime": "09:30",
-  "pansouBaseUrl": "…",
-  "prowlarr": { "baseURL": "…", "apiKey": "***" },
-  "tmdbApiKey": "***",
-  "push": { "bark": "…", "serverchan": "***" },
-  "storages": [ { "id": "cs_…", "brand": "pan115", "name": "…" } ]
-}
-```
+部分更新配置：body 传哪些字段就改哪些字段；拒绝包含 `***` 的脱敏占位值，不接受 `storages`。
 
-**字段说明**
+### `POST /api/agent/acquire`
 
-- **秘密字段脱敏**：apiKey / token / 推送密钥只露尾 4 位或显示为 `***`。这些值**不可用于回写**（见 PUT）。
-- `storages`：只读列出 `id` / `brand` / `name`，**不含凭据**。`brand` 取值如 `pan115` / `quark` / `guangya`。
-- `qualityPreference`：如 `"4K"` / `"1080p"`。
-- `preferredLanguage`：如 `"zh"`。
-- `dailySweepTime`：`HH:MM`，每日巡检时间。
-
----
-
-## PUT /api/agent/config
-
-部分更新配置：body 传哪些字段就改哪些字段，底层复用桌面 app 既有 save 函数的校验逻辑。
-
-**请求**
-
-```bash
-curl -X PUT \
-  -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"qualityPreference":"4K","preferredLanguage":"zh"}' \
-  "$BASE/api/agent/config"
-```
-
-**响应 200**
-
-```json
-{ "updated": ["qualityPreference", "preferredLanguage"], "config": { "…": "脱敏后的新全量配置" } }
-```
-
-**规则**
-
-- **拒绝脱敏占位值回写**：任何秘密字段值以 `***` 开头或含 `***` → `400`。防止 agent 把 GET 读到的脱敏值写回、毁掉真凭据。
-- **秘密字段仅在用户明确提供新明文值时才写**：LLM `apiKey`、`tmdbApiKey`、`prowlarr.apiKey`、`push.*` 密钥等，用户没给新值就不要放进 body。
-- **不接受 `storages`**：改盘绑定要在桌面 app 做（QR/凭据交互无法 agent 化）。
-- **校验失败 → 400**：响应含具体字段名与失败原因，据此修正后重试。
-
-**可写字段（示例）**：`qualityPreference`、`preferredLanguage`、`dailySweepTime`、`pansouBaseUrl`、`llm.{baseURL,modelId,apiKey}`、`prowlarr.{baseURL,apiKey}`、`tmdbApiKey`、`push.{bark,serverchan,…}`。以 GET 返回的结构为准。
-
----
-
-## POST /api/agent/acquire
-
-「帮我找 / 下 XX」——服务端 TMDB 搜索 → 打分选最佳匹配 → 与 UI 同路入队。
-
-**请求 body**
-
-```json
-{
-  "query": "进击的巨人",
-  "type": "tv",
-  "season": 2,
-  "storageId": "cs_…",
-  "tmdbId": 123
-}
-```
+服务端 TMDB 搜索 → 打分选最佳匹配 → 与 UI 同路入队。
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -151,94 +134,14 @@ curl -X PUT \
 | `storageId` | `"cs_…"` / `null` | 否 | 缺省用 primary drive |
 | `tmdbId` | number / `null` | 否 | 消歧重发时带上用户所选候选的 tmdbId |
 
-```bash
-curl -X POST \
-  -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"query":"进击的巨人","type":"tv","season":2}' \
-  "$BASE/api/agent/acquire"
-```
+### `POST /api/agent/patrol`
 
-**响应 200（唯一高分匹配，直接入队）**
+手动触发一次全量巡检（`runScheduledType3({ force: true })`）。
 
-```json
-{
-  "status": "requested",
-  "matched": { "tmdbId": 1429, "title": "进击的巨人", "year": 2013 },
-  "message": "…"
-}
-```
+### `GET /api/agent/library`
 
-`status` 取值：`"requested"` / `"already_tracked"` / `"reserved"` 等。
+返回追踪的剧/影列表及缺集状态，支持可选 `?storageId=cs_…`。
 
-**响应 409（多个高分候选，歧义）**
+### `GET /api/agent/activity`
 
-```json
-{ "candidates": [
-  { "tmdbId": 1429, "title": "进击的巨人", "year": 2013, "type": "tv" },
-  { "tmdbId": 12345, "title": "…", "year": 2020, "type": "movie" }
-] }
-```
-
-处理：把 `candidates`（标题/年份/tmdbId）列给用户，让用户选一个，再带 `"tmdbId": <所选>` 重发本端点。**绝不替用户拍板。**
-
-**响应 404（无匹配）**：TMDB 搜不到。告诉用户没搜到，建议换关键词或补 `type`。
-
----
-
-## POST /api/agent/patrol
-
-手动触发一次巡检（force 路径）。内部走 `runScheduledType3({ force: true })`，返回其结果。
-
-**请求**
-
-```bash
-curl -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/agent/patrol"
-```
-
-**响应 200**：巡检运行结果摘要（本次扫描/入队情况）。用户说「触发一次巡检」「跑一遍巡检」时用。
-
----
-
-## GET /api/agent/library
-
-追踪列表 + 缺集状态，复用 library 页查询。
-
-**请求**
-
-```bash
-curl -H "Authorization: Bearer $TOKEN" "$BASE/api/agent/library"
-# 指定盘：
-curl -H "Authorization: Bearer $TOKEN" "$BASE/api/agent/library?storageId=cs_…"
-```
-
-**查询参数**：`storageId`（可选，指定某个盘）。
-
-**响应 200**：追踪的剧/影列表，每季 obtained / missing 集数与状态。用户问「我在追哪些剧」「缺哪几集」「我的库存」时用。
-
----
-
-## GET /api/agent/activity
-
-队列中 / 运行中 / 最近完成 run + 结果摘要，复用 activity 查询。
-
-**请求**
-
-```bash
-curl -H "Authorization: Bearer $TOKEN" "$BASE/api/agent/activity?limit=20"
-```
-
-**查询参数**：`limit`（可选，返回条数，默认 20）。
-
-**响应 200**：队列/运行中任务 + 最近完成 run 的结果摘要。用户问「XX 下好了吗」「下载到哪了」「最近在忙啥」时用。
-
----
-
-## 范围说明（v1 明确不做）
-
-- 网盘绑定 API（QR 交互无法 agent 化，改盘在桌面 app 做）
-- 多用户 agent 授权（v1 只服务 owner）
-- 取消 / untrack / 重试等生命周期写操作
-- WebSocket 推送
-
-以上均非本 API 提供的端点，不要臆造。
+返回队列中 / 运行中任务及最近完成通知摘要，支持可选 `?limit=20`。
