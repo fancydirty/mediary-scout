@@ -37,6 +37,20 @@ function canPlay(item: FeedLandedItem | FeedScheduledItem) {
   return item.tmdbId != null && item.playable && (item.mediaType === "movie" || !!(item.seasonNumber && item.episodeNumber));
 }
 
+// Only scroll the calendar. A window resize or rotation can hide a previously visible selection.
+export function followSelectedDay(strip: HTMLDivElement) {
+  const center = () => {
+    const selected = strip.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!selected) return;
+    strip.scrollLeft += selected.getBoundingClientRect().left - strip.getBoundingClientRect().left
+      + (selected.offsetWidth - strip.clientWidth) / 2;
+  };
+  center();
+  const observer = new ResizeObserver(center);
+  observer.observe(strip);
+  return () => observer.disconnect();
+}
+
 export function TrackingTimeline({
   days,
   isDemo,
@@ -53,13 +67,9 @@ export function TrackingTimeline({
   const stripRef = useRef<HTMLDivElement | null>(null);
   const activeDay = days.find(d => d.dateIso === selectedIso) ?? days.find(d => d.isToday) ?? days[0];
 
-  // Center the selected day on small screens without disturbing page scroll.
   useEffect(() => {
     const strip = stripRef.current;
-    const selected = strip?.querySelector<HTMLElement>('[aria-selected="true"]');
-    if (!strip || !selected) return;
-    strip.scrollLeft += selected.getBoundingClientRect().left - strip.getBoundingClientRect().left
-      + (selected.offsetWidth - strip.clientWidth) / 2;
+    if (strip) return followSelectedDay(strip);
   }, [activeDay?.dateIso]);
 
   if (!activeDay) return null;

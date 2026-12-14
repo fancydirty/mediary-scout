@@ -953,7 +953,7 @@ export function CinemaWebPlayer({
       tabIndex={0}
     >
       <VideoPlayer title={title}>
-        <Container className="group relative aspect-video w-full bg-black select-none">
+        <Container className="group @container/player relative aspect-video w-full bg-black select-none">
           {/* NOTE: NEVER set crossOrigin="use-credentials" — 115/123/Tianyi/Guangya 302 CDN redirects fail CORS */}
           <Video
             ref={videoRef}
@@ -1269,7 +1269,7 @@ export function CinemaWebPlayer({
 
           {/* Bottom Cinema Controls powered by @videojs/react headless primitives */}
           <div
-            className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-3 transition-opacity duration-200 ${
+            className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-3 transition-opacity duration-200 @max-[420px]/player:px-2 @max-[420px]/player:pt-2 @max-[420px]/player:pb-1.5 ${
               (controlsVisible || subtitleOpen) ? "opacity-100" : "pointer-events-none opacity-0"
             }`}
           >
@@ -1282,8 +1282,8 @@ export function CinemaWebPlayer({
               <TimeSlider.Thumb className="absolute top-1/2 left-[var(--media-slider-fill,0%)] h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow transition-transform before:absolute before:-inset-2.5 before:content-[''] group-hover/slider:scale-125" />
             </TimeSlider.Root>
 
-            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-white">
-              <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-white @max-[420px]/player:gap-x-0">
+              <div className="flex items-center gap-1.5 @max-[420px]/player:gap-0.5">
                 <PlayButton
                   render={(btnProps, state) => (
                     <button
@@ -1310,7 +1310,7 @@ export function CinemaWebPlayer({
                       </button>
                     )}
                   />
-                  <VolumeSlider.Root className="group/vol relative hidden h-8 w-16 cursor-pointer touch-none items-center py-2 sm:flex">
+                  <VolumeSlider.Root className="group/vol relative hidden h-8 w-16 cursor-pointer touch-none items-center py-2 @min-[570px]/player:flex">
                     <VolumeSlider.Track className="relative h-1 w-full rounded-full bg-white/25 transition-all group-hover/vol:h-1.5">
                       <VolumeSlider.Fill className="absolute inset-y-0 left-0 w-[var(--media-slider-fill,0%)] rounded-full bg-white" />
                     </VolumeSlider.Track>
@@ -1318,14 +1318,14 @@ export function CinemaWebPlayer({
                   </VolumeSlider.Root>
                 </div>
 
-                <div className="m2-tabular ml-0.5 flex items-center gap-1 text-xs text-white/85">
+                <div className="m2-tabular ml-0.5 flex items-center gap-1 text-xs text-white/85 @max-[370px]/player:flex-col @max-[370px]/player:gap-0 @max-[420px]/player:text-[11px]">
                   <Time.Value type="current" />
-                  <span className="text-white/45">/</span>
-                  <Time.Value type="duration" />
+                  <span className="text-white/45 @max-[370px]/player:hidden">/</span>
+                  <span className="@max-[370px]/player:text-white/70"><Time.Value type="duration" /></span>
                 </div>
               </div>
 
-              <div className="ml-auto flex items-center gap-1.5">
+              <div className="ml-auto flex items-center gap-1.5 @max-[420px]/player:gap-0.5">
                 {/* Playback speed cycle */}
                 <button
                   type="button"
@@ -1335,7 +1335,7 @@ export function CinemaWebPlayer({
                     setTemporaryRate({ itemId, rate: next });
                     if (videoRef.current) videoRef.current.playbackRate = next;
                   }}
-                  className="m2-tabular inline-flex h-8 min-w-8 cursor-pointer items-center justify-center rounded-full px-2.5 text-xs text-white/85 hover:bg-white/15"
+                  className="m2-tabular inline-flex h-8 min-w-8 cursor-pointer items-center justify-center rounded-full px-2.5 text-xs text-white/85 hover:bg-white/15 @max-[420px]/player:px-1"
                   title="切换倍速"
                 >
                   {playbackRate}×
@@ -1348,9 +1348,9 @@ export function CinemaWebPlayer({
                         type="button"
                         aria-haspopup="menu"
                         aria-label="选择播放片源"
-                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs text-white/85 hover:bg-white/15"
+                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs text-white/85 hover:bg-white/15 @max-[420px]/player:px-1"
                       >
-                        片源 <ChevronDown size={12} aria-hidden="true" />
+                        片源 <ChevronDown size={12} aria-hidden="true" className="@max-[420px]/player:hidden" />
                       </button>
                     </Popover.Trigger>
                     <Popover.Portal container={isFullscreen ? (portalContainer ?? fullscreenShellRef.current ?? undefined) : undefined}>
@@ -1402,7 +1402,7 @@ export function CinemaWebPlayer({
                       }`}
                     >
                       <Captions size={15} />
-                      <span className="hidden sm:inline">字幕</span>
+                      <span className="hidden @min-[570px]/player:inline">字幕</span>
                     </button>
                   </Popover.Trigger>
                   <Popover.Portal container={isFullscreen ? (portalContainer ?? fullscreenShellRef.current ?? undefined) : undefined}>
@@ -1545,7 +1545,7 @@ export function CinemaWebPlayer({
                       {...btnProps}
                       type="button"
                       aria-label="画中画"
-                      className="hidden h-9 w-9 cursor-pointer items-center justify-center rounded-full text-white/85 hover:bg-white/15 sm:flex"
+                      className="hidden h-9 w-9 cursor-pointer items-center justify-center rounded-full text-white/85 hover:bg-white/15 @min-[570px]/player:flex"
                     >
                       <PictureInPicture2 size={15} />
                     </button>
