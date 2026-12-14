@@ -2674,7 +2674,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         const rows = this.db
           .prepare(
             `SELECT tmdb_kind, tmdb_id, season_number, ` +
-              `CASE WHEN json_valid(payload) = 1 AND json_type(payload, '$.status') = 'text' THEN json_extract(payload, '$.status') ELSE NULL END AS status, fetched_at ` +
+              `CASE WHEN json_valid(payload) = 1 AND json_type(payload, '$.status') = 'text' THEN json_extract(payload, '$.status') ELSE NULL END AS status, CASE WHEN json_valid(payload) THEN json_type(payload, '$.lastEpisodeToAir') IS NOT NULL ELSE 0 END AS broadcast_checked, fetched_at ` +
               `FROM tmdb_enrichment_cache WHERE tmdb_kind = ? AND tmdb_id IN (${placeholders}) AND ` +
               `CASE WHEN json_valid(payload) = 1 THEN (` +
               `(season_number = 0 AND json_type(payload, '$.genres') = 'array' AND json_type(payload, '$.studios') = 'array' AND json_type(payload, '$.people') = 'array' AND (json_type(payload, '$.status') IS NULL OR json_type(payload, '$.status') = 'text')) ` +
@@ -2686,6 +2686,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           tmdb_id: number;
           season_number: number;
           status: string | null;
+          broadcast_checked: number;
           fetched_at: string;
         }>;
         for (const row of rows) {
@@ -2698,6 +2699,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
             tmdbId,
             seasonNumber,
             ...(typeof row.status === "string" && row.status ? { status: row.status } : {}),
+            ...(row.broadcast_checked ? { broadcastChecked: true } : {}),
             fetchedAt: String(row.fetched_at),
           });
         }

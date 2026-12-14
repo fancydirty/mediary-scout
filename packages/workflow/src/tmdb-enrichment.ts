@@ -106,7 +106,14 @@ export function isTmdbEnrichmentFresh(
   }
   // Only the metadata for unfinished broadcasts needs a daily refresh. This
   // shares the bounded library warmer and never starts an acquisition.
-  if (options?.activeSchedule && ageMs >= 86_400_000) return false;
+  if (options?.activeSchedule) {
+    if (ageMs >= 86_400_000) return false;
+    if (record.seasonNumber === 0) {
+      const checked = "titleData" in record ? record.titleData?.lastEpisodeToAir !== undefined
+        : "broadcastChecked" in record && record.broadcastChecked;
+      if (!checked) return false;
+    }
+  }
   if (record.seasonNumber === 0) {
     const rawStatus =
       "titleData" in record && record.titleData ? record.titleData.status : "status" in record ? record.status : undefined;
@@ -256,7 +263,8 @@ export class TmdbEnrichmentCoordinator {
             tmdbKind: "tv",
             tmdbId: normalized.tmdbId,
             seasonNumber: 0,
-            titleData,
+            // Distinguish a verified absence from an entry written by an older client.
+            titleData: { ...titleData, lastEpisodeToAir: titleData.lastEpisodeToAir ?? null },
             fetchedAt,
           };
         } else {
@@ -419,6 +427,7 @@ export async function warmLibraryTmdbEnrichment(input: {
         tmdbKind: row.tmdbKind,
         tmdbId: row.tmdbId,
         seasonNumber: row.seasonNumber,
+        ...(row.titleData?.lastEpisodeToAir !== undefined ? { broadcastChecked: true } : {}),
         ...(row.titleData?.status ? { status: row.titleData.status } : {}),
         fetchedAt: row.fetchedAt,
       });

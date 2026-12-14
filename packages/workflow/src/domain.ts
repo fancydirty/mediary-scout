@@ -693,7 +693,7 @@ export interface TmdbEnrichedPerson {
 
 export interface TmdbTitleEnrichment {
   /** Exact last broadcast from the title endpoint, independent of a season's schedule. */
-  lastEpisodeToAir?: { seasonNumber: number; episodeNumber: number; airDate: string };
+  lastEpisodeToAir?: { seasonNumber: number; episodeNumber: number; airDate: string } | null;
   overview?: string;
   backdropPath?: string | null;
   tagline?: string;
@@ -751,6 +751,7 @@ export type TmdbEnrichmentRecord =
 
 /** Lightweight freshness projection for progressive background warming (avoids deserializing full payloads). */
 export interface TmdbEnrichmentMeta {
+  broadcastChecked?: boolean;
   tmdbKind: TmdbEnrichmentKind;
   tmdbId: number;
   seasonNumber: number;
@@ -792,7 +793,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function isValidTitleEnrichmentPayload(value: unknown): value is TmdbTitleEnrichment {
   if (!isPlainObject(value)) return false;
   const last = value["lastEpisodeToAir"];
-  if (last !== undefined && (!isPlainObject(last) || !Number.isSafeInteger(last.seasonNumber) ||
+  if (last != null && (!isPlainObject(last) || !Number.isSafeInteger(last.seasonNumber) ||
       !Number.isSafeInteger(last.episodeNumber) || typeof last.airDate !== "string")) return false;
   for (const key of ["overview", "tagline", "releaseDate", "status"] as const) {
     if (value[key] !== undefined && typeof value[key] !== "string") return false;

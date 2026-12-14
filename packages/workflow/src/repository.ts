@@ -1977,6 +1977,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
           tmdbKind: record.tmdbKind,
           tmdbId: record.tmdbId,
           seasonNumber: record.seasonNumber,
+          ...(record.titleData?.lastEpisodeToAir !== undefined ? { broadcastChecked: true } : {}),
           ...(record.titleData?.status ? { status: record.titleData.status } : {}),
           fetchedAt: record.fetchedAt,
         });

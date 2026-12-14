@@ -768,3 +768,33 @@ it("retains a changed or withdrawn release date across warm passes without addin
   }
   expect((await read(start+day*10))?.seasonData?.priorAirDates).toBeUndefined();
 });
+
+it("refreshes a legacy active title once even when its 72-hour snapshot is fresh, retaining an explicit no-broadcast result", async () => {
+  const now = Date.parse("2026-12-14T11:00:00Z");
+  const folder = await mkdtemp(path.join(os.tmpdir(), "airing-proof-"));
+  const fileRepo = createSqliteWorkflowRepository({ path: path.join(folder, "airing.db") });
+  try {
+    for (const repo of [new InMemoryWorkflowRepository(), fileRepo]) {
+      const key = { tmdbKind: "tv" as const, tmdbId: 283938, seasonNumber: 0 as const };
+      const target = { ...key, activeSchedule: true };
+      const legacy = { genres: [], studios: [], people: [], status: "Returning Series" };
+      const fetchedAt = new Date(now - 60_000).toISOString();
+      await repo.upsertTmdbEnrichment!({ ...key, titleData: legacy, fetchedAt });
+      const original = (await repo.listTmdbEnrichmentMeta!([key]))[0]!;
+      expect(isTmdbEnrichmentFresh(original, now)).toBe(true);
+      expect(isTmdbEnrichmentFresh(original, now, target)).toBe(false);
+      const fetchTitle = vi.fn(async () => legacy);
+      const coordinator = new TmdbEnrichmentCoordinator();
+      for (const nowMs of [now, now + 2000]) {
+        const row = await coordinator.ensureOne({ repository: repo, target, nowMs, getProvider: async () => ({
+          getMovieEnrichment: vi.fn(), getTvEnrichment: fetchTitle, getTvSeasonEnrichment: vi.fn(),
+        }) });
+        expect(row?.titleData?.lastEpisodeToAir).toBeNull();
+        expect(isTmdbEnrichmentFresh((await repo.listTmdbEnrichmentMeta!([key]))[0]!,nowMs,target)).toBe(true);
+      }
+      expect(fetchTitle).toHaveBeenCalledTimes(1);
+    }
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
