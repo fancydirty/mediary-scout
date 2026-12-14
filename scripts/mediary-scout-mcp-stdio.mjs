@@ -51,7 +51,12 @@ async function postJsonRpc(mcpUrl, token, rawLine) {
     Authorization: `Bearer ${token}`,
   };
   if (negotiatedProtocolVersion) headers["MCP-Protocol-Version"] = negotiatedProtocolVersion;
-  return fetch(mcpUrl, { method: "POST", headers, body: rawLine });
+  return fetch(mcpUrl, {
+    method: "POST",
+    headers,
+    body: rawLine,
+    signal: AbortSignal.timeout(60_000),
+  });
 }
 
 async function handleLine(rawLine) {

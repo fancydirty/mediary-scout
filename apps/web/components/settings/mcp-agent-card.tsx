@@ -208,7 +208,7 @@ export function McpAgentCard({
 
         {/* Static Bearer Token */}
         <div className="virtual-emby-row">
-          <label className="push-label">静态 Bearer Token（适用于本地 CLI / 无 OAuth 客户端）</label>
+          <label className="push-label">静态 Bearer Token</label>
           {envManagedToken ? (
             <p className="panel-note" style={{ margin: 0 }}>
               <KeyRound size={12} aria-hidden style={{ verticalAlign: "-2px", marginRight: 4 }} />

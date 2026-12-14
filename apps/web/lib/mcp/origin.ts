@@ -58,7 +58,7 @@ function extractRequestProtocol(request: NextRequest | Request): "http" | "https
 }
 
 /**
- * Resolve the canonical external origin for MCP OAuth issuer/audience/metadata URLs:
+ * Resolve the canonical external origin for MCP Origin validation:
  * 1) `MEDIA_TRACK_PUBLIC_BASE_URL` if configured as a valid http(s) origin;
  * 2) `https://${connectHostname}` when Cloudflare (`cf-ray` / `cdn-loop`) is present
  *    and `Host` matches `resolveInstanceConnectHostname()`;

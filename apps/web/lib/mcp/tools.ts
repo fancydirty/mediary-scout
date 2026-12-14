@@ -673,7 +673,7 @@ const TOOL_REGISTRY: RegisteredTool<z.ZodObject<z.ZodRawShape>>[] = [
   }),
   defineTool({
     name: "install_subtitle",
-    description: "Install external Chinese/other subtitles for a title either from an assrt.net candidateId or inline UTF-8/Base64 subtitle content.",
+    description: "Install external Chinese/other subtitles for a title either from an assrt.net candidateId or inline UTF-8/Base64 subtitle content (subject to the 128 KiB /api/mcp request limit; use source='assrt' for larger files).",
     annotations: SAFE_WRITE_ANNOTATIONS,
     schema: installSubtitleSchema,
     handler: (accountId, args) => installSubtitleService(accountId, stripUndefinedDeep<InstallSubtitleInput>(args)),
