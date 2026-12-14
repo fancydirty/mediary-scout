@@ -120,10 +120,10 @@ export function interpretTool(toolName: string, args: Record<string, unknown> = 
       ].filter((code): code is string => typeof code === "string" && code.trim().length > 0);
       const codes = Array.from(new Set(rawCodes));
       if (codes.length === 1 && codes[0] === "MOVIE") {
-        return { activity: "影片已入库", phase: "mark" };
+        return { activity: "正在核对影片文件…", phase: "mark" };
       }
       const episodeCount = codes.filter((code) => code !== "MOVIE").length;
-      return { activity: `已确认 ${episodeCount} 集入库`, phase: "mark" };
+      return { activity: episodeCount ? `正在核对 ${episodeCount} 集…` : "正在核对入库文件…", phase: "mark" };
     }
     case "viewSubtitleSnapshot":
       return { activity: "正在浏览字幕候选…", phase: "pick" };
@@ -150,6 +150,10 @@ export function interpretToolEnd(
   outcome: { ok: boolean },
 ): AgentActivity | null {
   switch (toolName) {
+    case "markObtained":
+      return outcome.ok
+        ? { activity: "正在整理入库结果…", phase: "mark" }
+        : { activity: "文件核对未通过，正在复查…", phase: "mark" };
     case "transferCandidate":
     case "transferUntilLanded":
       return outcome.ok

@@ -2,7 +2,6 @@ import { Suspense } from "react";
 import { connection } from "next/server";
 import { redirect } from "next/navigation";
 import { shouldOfferCinemaSetup } from "../lib/cinema-start";
-import { AcquiringPoller } from "../components/acquiring-poller";
 import { CinemaLibraryClient, type InitialOpenMediaTarget } from "../components/cinema-library-client";
 import { CinemaShell } from "../components/cinema-shell";
 import { DemoSessionLibrary } from "../components/demo-session-library";
@@ -82,11 +81,11 @@ async function HomeSurface({
       active="library"
       hasSpaceAttention={data.hasSpaceAttention}
     >
-      {data.inProgress.length > 0 ? <AcquiringPoller /> : null}
       <div className="mx-auto max-w-[var(--m2-page-max)] px-[var(--m2-page-gutter)]">
         <DemoSessionLibrary />
       </div>
       <CinemaLibraryClient
+        storageId={activeStorageId}
         data={{
           continueWatching: data.continueWatching,
           recentlyAdded: data.recentlyAdded ?? [],

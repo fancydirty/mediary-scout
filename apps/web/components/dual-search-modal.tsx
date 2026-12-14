@@ -2,12 +2,13 @@
 
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Film, Loader2, Search, X } from "lucide-react";
-import type { DualSearchExternalItem, DualSearchResponse } from "../app/api/search/route";
+import type { DualSearchExternalItem, DualSearchResponse, SearchItemStatus } from "../app/api/search/route";
 import { requestSeriesAction, requestTrackingAction } from "../app/actions";
 import { isDemoModeClient } from "../lib/demo-mode";
 import { recordDemoAcquisition } from "../lib/demo-session";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
-import { isAlreadyOwnedSearchItem, shouldSearchBeforeEnter } from "../lib/dual-search-modal-logic";
+import { ACTIVITY_CHANGE_EVENT, activityKey, type ActivityChange } from "../lib/activity-observation";
+import { isAlreadyOwnedSearchItem, reconcileSearchItem, shouldSearchBeforeEnter } from "../lib/dual-search-modal-logic";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { useCinemaOverlay } from "./cinema-overlay-context";
 
@@ -28,6 +29,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [acquiringIds, setAcquiringIds] = useState<Set<string>>(new Set());
   const [receipts, setReceipts] = useState<Map<string, string>>(new Map());
+  const [changedKeys, setChangedKeys] = useState<Set<string>>(new Set());
   const scrollTop = useRef(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const resultsRef = useRef<HTMLDivElement | null>(null);
@@ -43,6 +45,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
     scrollTop.current = 0;
     setPendingQuery(null);
     setReceipts(new Map());
+    setChangedKeys(new Set());
     setData(EMPTY_SEARCH);
     setSelectedIndex(0);
   }, []);
@@ -56,6 +59,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
     dataRef.current = EMPTY_SEARCH;
     setPendingQuery(trimmed);
     setReceipts(new Map());
+    setChangedKeys(new Set());
     setData(EMPTY_SEARCH);
     setSelectedIndex(0);
     try {
@@ -108,6 +112,45 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
   const providerError = resultsReady ? data.providerError : null;
   const localCount = rows.filter(row => row.inLibrary).length;
 
+  useEffect(() => {
+    if (!searchOpen || isDemoModeClient()) return;
+    const onChange = (event: Event) => {
+      const change = (event as CustomEvent<ActivityChange>).detail;
+      const keys = loadingRef.current ? change.changedKeys : dataRef.current.external
+        .filter(item => change.unidentified || change.changedKeys.includes(item.id))
+        .map(item => item.id);
+      if (keys.length) setChangedKeys(prev => new Set([...prev, ...keys]));
+    };
+    window.addEventListener(ACTIVITY_CHANGE_EVENT, onChange);
+    return () => window.removeEventListener(ACTIVITY_CHANGE_EVENT, onChange);
+  }, [searchOpen]);
+
+  useEffect(() => {
+    if (!searchOpen || mediaTarget || !resultsReady || !changedKeys.size) return;
+    const keys = data.external.filter(item => changedKeys.has(item.id)).map(item => item.id);
+    if (!keys.length) return;
+    const controller = new AbortController();
+    const qs = new URLSearchParams();
+    for (const key of keys) qs.append("status", key);
+    if (storageId) qs.set("w", storageId);
+    void fetch(`/api/search?${qs}`, { cache: "no-store", signal: controller.signal })
+      .then(async res => res.ok ? await res.json() as SearchItemStatus[] : null)
+      .then(statuses => {
+        if (!statuses || controller.signal.aborted || dataRef.current !== data) return;
+        const updates = new Map(statuses.map(row => [row.id, row]));
+        const next = { ...data, external: data.external.map(item => {
+          const status = updates.get(item.id);
+          return status ? reconcileSearchItem(item, status) : item;
+        }) };
+        dataRef.current = next;
+        setData(next);
+        setReceipts(prev => new Map([...prev].filter(([key]) => !updates.has(key))));
+        setChangedKeys(current => current === changedKeys ? new Set() : current);
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [searchOpen, mediaTarget, resultsReady, changedKeys, data, storageId]);
+
   const openItem = (item: DualSearchExternalItem) => {
     scrollTop.current = resultsRef.current?.scrollTop ?? 0;
     openMediaSheet({ tmdbId: item.tmdbId, mediaType: item.libraryType ?? item.mediaType });
@@ -151,7 +194,7 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
       if (result.status === "requested" || result.status === "reserved" || result.status === "active_workflow") {
         const label = result.queueLabel ?? (result.status === "reserved" ? "已预定" : result.status === "active_workflow" ? "处理中" : "已排队");
         setReceipts((prev) => new Map(prev).set(item.id, label));
-        refreshActivity();
+        refreshActivity(activityKey(item.mediaType, item.tmdbId));
       }
       showToast(result.message);
     } catch (error) {
@@ -269,14 +312,14 @@ export function DualSearchModal({ storageId }: { storageId?: string | undefined 
                 const seasons = item.seasonNumbers.filter(n => n > 0).length;
                 const detail = [item.year || null, kind,
                   seasons ? `${item.inLibrary ? "片库 " : "共 "}${seasons} 季` : null,
-                  item.acquisitionStatus === "queued" ? "排队中" : item.acquisitionStatus === "running" ? "获取中" : null,
+                  item.acquisitionStatus === "queued" ? item.queueLabel ?? "排队中" : item.acquisitionStatus === "running" ? "获取中" : null,
                 ].filter(Boolean).join(" · ");
                 const label = owned
                   ? "打开详情"
                   : isBusy
                     ? "提交中"
                     : isQueued
-                      ? receipt ?? (item.acquisitionStatus === "queued" ? "已排队" : "处理中")
+                      ? receipt ?? item.queueLabel ?? (item.acquisitionStatus === "queued" ? "已排队" : "处理中")
                       : item.actionState === "can_reserve"
                         ? "预约上映"
                         : item.mediaType === "tv"

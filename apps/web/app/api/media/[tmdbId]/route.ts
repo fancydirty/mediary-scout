@@ -1,3 +1,5 @@
+import { subtitleVariant } from "../../../../lib/subtitle-selection";
+import { readViewerActivity } from "../../../../lib/sync/viewer-activity";
 import { headers } from "next/headers";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
@@ -14,6 +16,7 @@ import {
   parseSubtitleDefaultsMap,
   subtitleDefaultsSettingKey,
   type LocalSubtitle,
+  type SubtitleVariant,
   type MediaType,
   type TmdbEnrichmentRecord,
   type TmdbEnrichmentTarget,
@@ -57,6 +60,12 @@ export interface MediaSheetSubtitle {
   seasonNumber: number;
   episodeCode: string;
   isDefault: boolean;
+  /** Only an explicit preference may override an embedded track. */
+  userDefault?: boolean;
+  variant?: SubtitleVariant;
+  isForced?: boolean;
+  isHearingImpaired?: boolean;
+  mediaSourceId?: string;
   source: "local" | "drive";
   deletable: boolean;
 }
@@ -129,6 +138,12 @@ export async function GET(
   }
 
   const repo = getWorkflowRepository();
+  if (!playbackOnly && !view.acquiring) {
+    const remote = await readViewerActivity(repo, accountId, undefined, true);
+    const movie = view.kind === "movie";
+    const match = remote?.active.find(run => run.tmdbId === tmdbId && (run.type === "movie") === movie);
+    if (match) view = { ...view, acquiring: true, acquisitionStatus: match.status };
+  }
   const playbackTokens: Record<string, string> = {};
   const hasAuthenticatedAccount = Boolean(accountId && accountId !== "acct_unauthenticated");
   const mode = !demo && hasAuthenticatedAccount ? await playbackMode(repo, allowProxyStreams) : "off";
@@ -246,6 +261,7 @@ export async function GET(
 
   const driveSubtitles: Array<{
     id: string;
+    mediaSourceId?: string;
     tmdbId: number;
     mediaType: MediaType;
     seasonNumber: number;
@@ -309,6 +325,7 @@ export async function GET(
         seenDriveSubtitleIds.add(id);
         driveSubtitles.push({
           id,
+          ...(badge.mediaSourceId ? { mediaSourceId: badge.mediaSourceId } : {}),
           tmdbId,
           mediaType,
           seasonNumber,
@@ -539,7 +556,7 @@ function isEpisodeAired(airDate: string | null | undefined, today: string, fallb
   return airDate && /^\d{4}-\d{2}-\d{2}$/.test(airDate) ? airDate <= today : fallback;
 }
 
-type SheetSubtitleInput = Pick<LocalSubtitle, "id" | "isForced" | "title" | "fileName" | "seasonNumber" | "episodeCode" | "language" | "isHearingImpaired"> & { ext: string; source: "local" | "drive"; deletable: boolean };
+type SheetSubtitleInput = Pick<LocalSubtitle, "id" | "isForced" | "title" | "fileName" | "seasonNumber" | "episodeCode" | "language" | "isHearingImpaired"> & { ext: string; source: "local" | "drive"; deletable: boolean; mediaSourceId?: string };
 
 function formatSheetSubtitles(
   subtitles: readonly SheetSubtitleInput[],
@@ -616,6 +633,11 @@ function formatSheetSubtitles(
       seasonNumber: sub.seasonNumber,
       episodeCode: sub.episodeCode,
       isDefault: defaultIdByScope.get(scopeKey) === sub.id,
+      userDefault: savedDefaults[scopeKey] === sub.id,
+      variant: subtitleVariant(sub.language, sub.title),
+      isForced: sub.isForced,
+      isHearingImpaired: sub.isHearingImpaired,
+      ...(sub.mediaSourceId ? { mediaSourceId: sub.mediaSourceId } : {}),
       source: sub.source ?? "local",
       deletable: sub.source !== "drive",
     };

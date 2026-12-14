@@ -1,9 +1,12 @@
 "use client";
 
 import { useCallback, useContext, useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
+import { ACTIVITY_CHANGE_EVENT, type ActivityChange } from "../../lib/activity-observation";
+import { ActivityContext, useActivityPageRefresh } from "../use-activity";
 import Link from "next/link";
 import { ChevronRight, CloudOff, Film } from "lucide-react";
+import { useRouter } from "../../lib/use-router";
+import { activityStage } from "../../lib/activity-stage";
 import { activeRunLabel } from "../../lib/activity-season-label";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { requestSeriesAction, requestTrackingAction } from "../../app/actions";
@@ -11,7 +14,7 @@ import { isDemoModeClient } from "../../lib/demo-mode";
 import { recordDemoAcquisition } from "../../lib/demo-session";
 import type { CollectionView } from "../../lib/feed/collections";
 import type { FeedPageData } from "../../lib/feed/feed-server-data";
-import { ACTIVITY_REFRESH_EVENT, ActiveRunsContext, useCinemaOverlay } from "../cinema-overlay-context";
+import { useCinemaOverlay } from "../cinema-overlay-context";
 import { CollectionDrawer } from "./collection-drawer";
 import { CurationStream, type DirectAcquireTarget } from "./curation-stream";
 import { FeedSideChat, type SideChatTopic } from "./feed-side-chat";
@@ -22,16 +25,8 @@ function mediaNamespaceKey(mediaType: string, tmdbId: number): string {
 }
 
 function ActiveRequests() {
-  const runs = useContext(ActiveRunsContext);
+  const runs = useContext(ActivityContext)?.snapshot?.active ?? [];
   const { openMediaSheet } = useCinemaOverlay();
-  const router = useRouter();
-  useEffect(() => {
-    const refreshCompleted = (event: Event) => {
-      if ((event as CustomEvent).detail?.source === "completed") router.refresh();
-    };
-    window.addEventListener(ACTIVITY_REFRESH_EVENT, refreshCompleted);
-    return () => window.removeEventListener(ACTIVITY_REFRESH_EVENT, refreshCompleted);
-  }, [router]);
 
   if (!runs.length) return null;
   return (
@@ -40,21 +35,31 @@ function ActiveRequests() {
       {runs.map(run => {
         const poster = tmdbImageUrl(run.posterPath);
         const label = activeRunLabel(run);
-        const state = run.status === "queued" ? (run.queuePosition ? `排队第 ${run.queuePosition} 位` : "已排队")
+        const progress = run.status === "running" ? activityStage(run.progress, run.type === "movie") : null;
+        const state = run.status === "queued" ? run.queueLabel ?? (run.queuePosition ? `排队第 ${run.queuePosition} 位` : "已排队")
           : run.progress?.activity || "核对片源中";
         return (
           <button type="button" key={run.runId} onClick={() => openMediaSheet({ tmdbId: run.tmdbId, mediaType: run.type, seasonNumber: run.requestSeason })}
-            className="-mx-2 flex cursor-pointer items-center gap-4 rounded-xl p-2 text-left transition-colors hover:bg-[var(--m2-paper-2)]">
+            className="-mx-2 flex min-w-0 cursor-pointer items-center gap-3.5 rounded-xl p-2 text-left transition-colors hover:bg-[var(--m2-paper-2)]">
             {poster ? (
               // eslint-disable-next-line @next/next/no-img-element
-              <img src={poster} alt="" className="h-[69px] w-[46px] shrink-0 rounded-md object-cover" />
-            ) : <Film size={26} aria-hidden="true" />}
+              <img src={poster} alt="" className="h-[81px] w-[54px] shrink-0 rounded-lg object-cover" />
+            ) : <span className="grid h-[81px] w-[54px] shrink-0 place-items-center rounded-lg bg-[var(--m2-paper-2)]"><Film size={19} aria-hidden="true" /></span>}
             <span className="min-w-0 flex-1">
               <span className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
                 <strong className="text-[16px] font-semibold">{run.title}</strong>
                 {label && <span className="m2-tabular text-[13px] text-[var(--m2-ink-2)]">{label}</span>}
               </span>
-              <span className="mt-1.5 block text-[13px] text-[var(--m2-ink-2)]">{state}</span>
+              <span className="mt-1 flex max-w-lg flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-[13px] text-[var(--m2-ink-2)]">
+                <span className="min-w-0 [overflow-wrap:anywhere]">{state}</span>
+                {progress && !run.remote && <span className="m2-tabular text-xs text-[var(--m2-accent-text)]">{progress.verified || progress.label}</span>}
+              </span>
+              {progress?.percent != null && (
+                <span aria-hidden="true" className="mt-2 block h-1 max-w-lg overflow-hidden rounded-full bg-[var(--m2-paper-3)]">
+                  <span className="block h-full origin-left rounded-full bg-[var(--m2-accent)] transition-transform duration-200 motion-reduce:transition-none"
+                    style={{ transform: `scaleX(${progress.percent / 100})` }} />
+                </span>
+              )}
             </span>
             <ChevronRight size={17} className="shrink-0 text-[var(--m2-ink-3)]" aria-hidden="true" />
           </button>
@@ -68,6 +73,19 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
   const { refreshActivity, showToast } = useCinemaOverlay();
   const isDemo = initialData.isDemo || isDemoModeClient();
   const storageId = initialData.storageId;
+  const today = initialData.timelineDays.find(day => day.isToday)?.dateIso;
+  const router = useRouter();
+  useEffect(() => {
+    if (!today) return;
+    const midnight = Date.parse(today + "T00:00:00+08:00") + 86_400_000;
+    const refreshDay = () => { if (!document.hidden && Date.now() >= midnight) router.refresh(); };
+    const timer = setTimeout(refreshDay, Math.max(0, midnight - Date.now() + 100));
+    document.addEventListener("visibilitychange", refreshDay);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refreshDay);
+    };
+  }, [router, today]);
 
   const [collections, setCollections] = useState<CollectionView[]>(initialData.collections);
   const [proactiveDoc, setProactiveDoc] = useState<FeedPageData["proactiveDoc"]>(initialData.proactiveDoc);
@@ -75,7 +93,20 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
   const [editingCollection, setEditingCollection] = useState<CollectionView | null>(null);
   const [sideChatTopic, setSideChatTopic] = useState<SideChatTopic | null>(null);
   const [busyAcquireKeys, setBusyAcquireKeys] = useState<Set<string>>(new Set());
-  const [queuedAcquireKeys, setQueuedAcquireKeys] = useState<Set<string>>(new Set());
+  const [pendingKeys, setQueuedAcquireKeys] = useState<Set<string>>(new Set());
+  const activity = useContext(ActivityContext)?.snapshot;
+  useActivityPageRefresh(initialData.activeMediaKeys);
+  const queuedAcquireKeys = new Set([...pendingKeys, ...(activity?.activeKeys ?? initialData.activeMediaKeys ?? [])]);
+  useEffect(() => {
+    if (isDemo) return;
+    const onChange = (event: Event) => {
+      const { changedKeys } = (event as CustomEvent<ActivityChange>).detail;
+      // Once observed, the live queue owns this title (including same-key retries).
+      setQueuedAcquireKeys(prev => prev.size ? new Set([...prev].filter(key => !changedKeys.includes(key))) : prev);
+    };
+    window.addEventListener(ACTIVITY_CHANGE_EVENT, onChange);
+    return () => window.removeEventListener(ACTIVITY_CHANGE_EVENT, onChange);
+  }, [isDemo]);
 
   const enqueueSingleTarget = useCallback(
     async (target: DirectAcquireTarget, silent = false): Promise<{ enqueued: boolean; discoveryBlock?: string }> => {
@@ -123,7 +154,7 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
 
         if (enqueued) {
           setQueuedAcquireKeys((prev) => new Set(prev).add(key));
-          refreshActivity();
+          refreshActivity(key);
         }
         if (!silent) {
           showToast(result.message);
@@ -234,7 +265,7 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
             </section>
           ) : null}
           <ActiveRequests />
-          <TrackingTimeline days={initialData.timelineDays} isDemo={isDemo} />
+          <TrackingTimeline key={today} days={initialData.timelineDays} isDemo={isDemo} />
 
           <div className="border-t border-[var(--m2-rule-subtle)] pt-10">
             <CurationStream
@@ -246,6 +277,7 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
               isDemo={isDemo}
               busyAcquireKeys={busyAcquireKeys}
               queuedAcquireKeys={queuedAcquireKeys}
+              libraryStatus={initialData.libraryStatus}
               onAcquireSingle={handleAcquireSingle}
               onAcquireBatch={handleAcquireBatch}
               onOpenCreateCollection={() => {

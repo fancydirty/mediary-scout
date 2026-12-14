@@ -28,11 +28,12 @@ import {
   requestTrackingAction,
 } from "../app/actions";
 import { copyPlaybackAddress, EXTERNAL_PLAYERS, externalPlayerHref, type ExternalPlayer } from "../lib/player-handoff";
-import type { LocalSubtitleClientItem } from "../lib/subtitle-api-auth";
+import { desktopSubtitle, playbackSubtitles } from "../lib/subtitle-selection";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { Button } from "./ui/button";
-import { ACTIVITY_REFRESH_EVENT, useCinemaOverlay, type MediaSheetTarget } from "./cinema-overlay-context";
+import { ACTIVITY_CHANGE_EVENT, activityKey, type ActivityChange } from "../lib/activity-observation";
+import { useCinemaOverlay, type MediaSheetTarget } from "./cinema-overlay-context";
 import type { CinemaWebPlayerHandle, CinemaWebPlayerSyncInfo, MediaSourceOption } from "./cinema-web-player";
 import { CueFace } from "./mediary-brand";
 import type { SideChatTopic } from "./feed/feed-side-chat";
@@ -48,7 +49,7 @@ import {
   resolveNextConsecutivePlayableEpisode,
   resolvePrimaryPlaybackTarget,
 } from "./media-sheet/playback-target";
-import { SubtitleSection } from "./media-sheet/subtitle-section";
+import { SubtitleManager } from "./media-sheet/subtitle-manager";
 import { UntrackFooter } from "./media-sheet/untrack-footer";
 
 const CinemaWebPlayer = dynamic(
@@ -63,29 +64,6 @@ function buildPlayUrl(embyItemId: string, token: string, mediaSourceId?: string,
   const source = mediaSourceId ? `&MediaSourceId=${encodeURIComponent(mediaSourceId)}` : "";
   if (local) return `${origin}/api/playback/local/${encodeURIComponent(embyItemId)}?ticket=${encodeURIComponent(token)}${source}`;
   return `${origin}/emby/Videos/${encodeURIComponent(embyItemId)}/stream?Static=true&api_key=${encodeURIComponent(token)}${source}`;
-}
-
-function normalizeSubtitleScopeKey(seasonNumber: number, episodeCode: string): string {
-  const cleaned = episodeCode.trim().toUpperCase();
-  const epMatch = /^(?:S\d{1,3})?E(\d{1,4})$/i.exec(cleaned);
-  const normCode = epMatch ? `E${String(Number(epMatch[1])).padStart(2, "0")}` : cleaned;
-  return `${Math.trunc(seasonNumber)}:${normCode}`;
-}
-
-function matchSubtitlesForPlay(
-  all: MediaSheetSubtitle[] | undefined,
-  kind: "movie" | "tv",
-  seasonNumber: number,
-  episodeNumber: number,
-): MediaSheetSubtitle[] {
-  if (!all || all.length === 0) return [];
-  if (kind === "movie") return all;
-  const padded = `S${String(seasonNumber).padStart(2, "0")}E${String(episodeNumber).padStart(2, "0")}`;
-  return all.filter(
-    (s) =>
-      (s.seasonNumber === seasonNumber && s.episodeCode.toUpperCase() === padded) ||
-      (s.seasonNumber === seasonNumber && episodeNumFromCode(s.episodeCode) === episodeNumber),
-  );
 }
 
 function pickInitialSeasonNumber(response: MediaSheetResponse): number {
@@ -167,39 +145,16 @@ export function MediaDetailSheet({
   const [isIndexingPlayback, setIsIndexingPlayback] = useState(false);
   const [indexSettledSessionKey, setIndexSettledSessionKey] = useState<string | null>(null);
 
-  const [subtitleDetailsById, setSubtitleDetailsById] = useState<Record<string, LocalSubtitleClientItem>>({});
+  const [desktopSubtitlesOpen, setDesktopSubtitlesOpen] = useState(false);
   const [preferredSubSelection, setPreferredSubSelection] = useState<{ id: string; seq: number } | null>(null);
 
   const playedDuringSessionRef = useRef(false);
   const reloadAbortRef = useRef<AbortController | null>(null);
-  const subDetailsAbortRef = useRef<AbortController | null>(null);
+  const activityChangedDuringLoad = useRef(false);
   const playbackIndexPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoIndexedKeyRef = useRef<string | null>(null);
   const openSessionSeqRef = useRef(0);
   const pendingAutoPlayTargetRef = useRef<MediaSheetTarget | null>(null);
-
-  const fetchSubtitleDetails = useCallback(
-    (tmdbId: number, mt: "movie" | "tv" | "anime", isDemo: boolean) => {
-      subDetailsAbortRef.current?.abort();
-      if (isDemo) {
-        setSubtitleDetailsById({});
-        return;
-      }
-      const ctrl = new AbortController();
-      subDetailsAbortRef.current = ctrl;
-      const qs = new URLSearchParams({ tmdbId: String(tmdbId), mediaType: mt });
-      void fetch(`/api/subtitles?${qs.toString()}`, { cache: "no-store", signal: ctrl.signal })
-        .then((res) => (res.ok ? (res.json() as Promise<{ subtitles?: LocalSubtitleClientItem[] }>) : null))
-        .then((data) => {
-          if (ctrl.signal.aborted || !data?.subtitles) return;
-          const next: Record<string, LocalSubtitleClientItem> = {};
-          for (const item of data.subtitles) next[item.id] = item;
-          setSubtitleDetailsById(next);
-        })
-        .catch(() => undefined);
-    },
-    [],
-  );
 
   const reloadMediaSheet = useCallback(() => {
     if (!mediaTarget) return;
@@ -218,18 +173,14 @@ export function MediaDetailSheet({
       .then((json) => {
         if (!ctrl.signal.aborted && json?.view && matchesTarget(mediaTarget, json.view)) {
           setPayload(json);
-          const mt: "movie" | "tv" | "anime" =
-            json.view.kind === "movie" ? "movie" : (json.view.mediaType ?? "tv");
-          fetchSubtitleDetails(json.view.tmdbId, mt, json.isDemo);
         }
       })
       .catch(() => undefined);
-  }, [fetchSubtitleDetails, mediaTarget, storageId]);
+  }, [mediaTarget, storageId]);
 
   useEffect(() => {
     return () => {
       reloadAbortRef.current?.abort();
-      subDetailsAbortRef.current?.abort();
       if (playbackIndexPollTimerRef.current) {
         clearTimeout(playbackIndexPollTimerRef.current);
         playbackIndexPollTimerRef.current = null;
@@ -265,6 +216,7 @@ export function MediaDetailSheet({
 
   useEffect(() => {
     openSessionSeqRef.current += 1;
+    activityChangedDuringLoad.current = false;
     pendingAutoPlayTargetRef.current = null;
     pendingNative.current = null;
     setOpeningNative(false);
@@ -293,7 +245,8 @@ export function MediaDetailSheet({
     setEpisodeSourceOverrides({});
     setIsIndexingPlayback(false);
     setIndexSettledSessionKey(null);
-    setSubtitleDetailsById({});
+    setDesktopSubtitlesOpen(false);
+    setPreferredSubSelection(null);
 
     const qs = new URLSearchParams();
     if (mediaTarget.mediaType) qs.set("t", mediaTarget.mediaType);
@@ -316,9 +269,6 @@ export function MediaDetailSheet({
         const selectedSeason = mediaTarget.seasonNumber;
         setActiveSeason(selectedSeason && json.view.kind === "tv" && json.view.seasons.some(s => s.seasonNumber === selectedSeason)
           ? selectedSeason : pickInitialSeasonNumber(json));
-        const mt: "movie" | "tv" | "anime" =
-          json.view.kind === "movie" ? "movie" : (json.view.mediaType ?? "tv");
-        fetchSubtitleDetails(json.view.tmdbId, mt, json.isDemo);
       })
       .catch((err) => {
         if (alive) setErrorText(err instanceof Error ? err.message : "加载失败");
@@ -331,7 +281,7 @@ export function MediaDetailSheet({
       alive = false;
       controller.abort();
     };
-  }, [fetchSubtitleDetails, mediaTarget, storageId]);
+  }, [mediaTarget, storageId]);
 
   const view = payload?.view ?? null;
   const mediaType: "movie" | "tv" | "anime" = view
@@ -341,11 +291,24 @@ export function MediaDetailSheet({
     : "movie";
 
   useEffect(() => {
-    if (!view?.acquiring) return;
-    const onChange = () => reloadMediaSheet();
-    window.addEventListener(ACTIVITY_REFRESH_EVENT, onChange);
-    return () => window.removeEventListener(ACTIVITY_REFRESH_EVENT, onChange);
-  }, [view?.acquiring, reloadMediaSheet]);
+    if (!mediaTarget) return;
+    const kind = mediaTarget.mediaType ?? view?.kind;
+    const onChange = (event: Event) => {
+      const { changedKeys, unidentified } = (event as CustomEvent<ActivityChange>).detail;
+      const relevant = kind ? changedKeys.includes(activityKey(kind, mediaTarget.tmdbId))
+        : changedKeys.some(key => key === activityKey("tv", mediaTarget.tmdbId) || key === activityKey("movie", mediaTarget.tmdbId));
+      if (!relevant && !(unidentified && view?.acquiring)) return;
+      // Never let the initial response overwrite a newer snapshot or re-arm autoplay.
+      if (loading || !view) activityChangedDuringLoad.current = true;
+      else reloadMediaSheet();
+    };
+    window.addEventListener(ACTIVITY_CHANGE_EVENT, onChange);
+    if (!loading && view && activityChangedDuringLoad.current) {
+      activityChangedDuringLoad.current = false;
+      reloadMediaSheet();
+    }
+    return () => window.removeEventListener(ACTIVITY_CHANGE_EVENT, onChange);
+  }, [mediaTarget, view, loading, reloadMediaSheet]);
 
   const currentSessionKey = view ? `${openSessionSeqRef.current}:${mediaType}:${view.tmdbId}` : null;
   const indexAttemptSettled = Boolean(currentSessionKey && indexSettledSessionKey === currentSessionKey);
@@ -543,7 +506,7 @@ export function MediaDetailSheet({
       if (meta?.rememberSource && source) rememberPlaybackSource(source, seasonNumber, episodeNumber);
       const url = buildPlayUrl(embyItemId, token, source?.mediaSourceId, desktop);
       const matchedSubs = view
-        ? matchSubtitlesForPlay(effectiveSubtitles, view.kind === "movie" ? "movie" : "tv", seasonNumber, episodeNumber)
+        ? playbackSubtitles(effectiveSubtitles, view.kind, seasonNumber, episodeNumber, source?.mediaSourceId)
         : [];
 
       if (mode === "mpv") {
@@ -579,12 +542,12 @@ export function MediaDetailSheet({
                 seasonNumber,
                 episodeNumber,
               ).map((q) => {
-                const qSubs = matchSubtitlesForPlay(effectiveSubtitles, "tv", q.seasonNumber, q.episodeNumber);
                 const queueSource = pickPlaybackSource(
                   sourcesForItem(q.seasonNumber, q.episodeNumber),
                   queuePreferredStorage,
                   episodeSourceOverrides[`${q.seasonNumber}:${q.episodeNumber}`],
                 );
+                const qSubs = playbackSubtitles(effectiveSubtitles, "tv", q.seasonNumber, q.episodeNumber, queueSource?.mediaSourceId);
                 return {
                   url: buildPlayUrl(q.embyItemId, q.token, queueSource?.mediaSourceId, desktop),
                   title: q.title,
@@ -592,13 +555,7 @@ export function MediaDetailSheet({
                   ...(q.knownDurationSeconds !== undefined ? { knownDurationSeconds: q.knownDurationSeconds } : {}),
                   ...(qSubs.length > 0
                     ? {
-                        subtitles: qSubs.map((s) => ({
-                          id: s.id,
-                          ext: s.ext,
-                          displayTitle: s.displayTitle,
-                          language: s.language,
-                          isDefault: s.isDefault,
-                        })),
+                        subtitles: qSubs.map(desktopSubtitle),
                       }
                     : {}),
                   embyItemId: q.embyItemId,
@@ -615,13 +572,7 @@ export function MediaDetailSheet({
             title,
             startSeconds,
             ...(knownDurationSeconds !== undefined ? { knownDurationSeconds } : {}),
-            subtitles: matchedSubs.map((s) => ({
-              id: s.id,
-              ext: s.ext,
-              displayTitle: s.displayTitle,
-              language: s.language,
-              isDefault: s.isDefault,
-            })),
+            subtitles: matchedSubs.map(desktopSubtitle),
             ...(queue.length > 0 ? { queue } : {}),
             embyItemId,
             tmdbId: view.tmdbId,
@@ -710,8 +661,10 @@ export function MediaDetailSheet({
     );
   }, [desktop, indexAttemptSettled, isIndexingPlayback, launchPlayer, loading, mediaTarget, payload, primaryPlay, primaryTarget, reloadMediaSheet, showToast, view]);
 
-  const handleAcquisitionResult = (status: string, session: number) => {
-    refreshActivity();
+  const handleAcquisitionResult = (result: Awaited<ReturnType<typeof requestTrackingAction>>, session: number) => {
+    const { status } = result;
+    const accepted = ["requested", "active_workflow", "reserved", "already_tracked"].includes(status);
+    refreshActivity(accepted && view ? activityKey(view.kind, view.tmdbId) : undefined);
     if (session !== openSessionSeqRef.current) return;
     if (status === "reserved") {
       reloadMediaSheet();
@@ -732,7 +685,7 @@ export function MediaDetailSheet({
     try {
       const res = await requestSeasonAction({ tmdbId: view.tmdbId, title: view.title, seasonNumber, storageId });
       showToast(res.message);
-      handleAcquisitionResult(res.status, session);
+      handleAcquisitionResult(res, session);
     } catch (error) {
       showToast(error instanceof Error ? error.message : "发起获取失败");
     } finally {
@@ -762,7 +715,7 @@ export function MediaDetailSheet({
               storageId,
             });
       showToast(res.message);
-      handleAcquisitionResult(res.status, session);
+      handleAcquisitionResult(res, session);
     } catch (error) {
       showToast(error instanceof Error ? error.message : "发起获取失败");
     } finally {
@@ -778,51 +731,6 @@ export function MediaDetailSheet({
   const trackedSeasons = useMemo(
     () => (view?.kind === "tv" ? view.seasons.filter((s) => s.tracked).map((s) => s.seasonNumber) : []),
     [view],
-  );
-
-  const applyReturnedSubtitles = useCallback((rows: LocalSubtitleClientItem[] | undefined) => {
-    if (!Array.isArray(rows)) return;
-    const next: Record<string, LocalSubtitleClientItem> = {};
-    for (const item of rows) next[item.id] = item;
-    setSubtitleDetailsById(next);
-  }, []);
-
-  const handleDeleteLocalSubtitleOptimistic = useCallback((id: string) => {
-    setSubtitleDetailsById((prev) => {
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-    setPayload((prev) =>
-      prev
-        ? {
-            ...prev,
-            subtitles: prev.subtitles.filter((s) => s.id !== id),
-            subtitleCount: Math.max(0, prev.subtitleCount - 1),
-          }
-        : prev,
-    );
-  }, []);
-
-  const handleDefaultSubtitleSaved = useCallback(
-    (targetScope: string, nextDefaultId: string, nextIsDefault: boolean, switchLive: boolean) => {
-      setPayload((prev) =>
-        prev
-          ? {
-              ...prev,
-              subtitles: prev.subtitles.map((item) =>
-                normalizeSubtitleScopeKey(item.seasonNumber, item.episodeCode) === targetScope
-                  ? { ...item, isDefault: nextIsDefault && item.id === nextDefaultId }
-                  : item,
-              ),
-            }
-          : prev,
-      );
-      if (switchLive) {
-        setPreferredSubSelection((prev) => ({ id: nextDefaultId, seq: (prev?.seq ?? 0) + 1 }));
-      }
-    },
-    [],
   );
 
   const handleCloseSheet = useCallback(() => {
@@ -856,11 +764,12 @@ export function MediaDetailSheet({
 
   const liveWebSubtitles = useMemo(() => {
     if (!webPlayItem || !view) return [];
-    return matchSubtitlesForPlay(
+    return playbackSubtitles(
       effectiveSubtitles,
       view.kind === "movie" ? "movie" : "tv",
       webPlayItem.seasonNumber,
       webPlayItem.episodeNumber,
+      webPlayItem.mediaSourceId,
     );
   }, [effectiveSubtitles, view, webPlayItem]);
 
@@ -991,6 +900,36 @@ export function MediaDetailSheet({
     showToast("演示站不连接真实网盘，自部署后可一键呼起 IINA / Infuse / 网页播放");
   }, [showToast]);
 
+  function subtitleManager(seasonNumber: number, episodeNumber: number, tracks: MediaSheetSubtitle[]) {
+    if (!view) return null;
+    const season = view.kind === "tv" ? view.seasons.find(s=>s.seasonNumber === seasonNumber) : null;
+    const session = openSessionSeqRef.current;
+    return (
+      <SubtitleManager
+        key={`${view.tmdbId}:${seasonNumber}:${episodeNumber}`}
+        tmdbId={view.tmdbId}
+        mediaType={mediaType}
+        title={view.title}
+        seasonNumber={seasonNumber}
+        episodeNumber={episodeNumber}
+        episodeNumbers={season?.episodes.flatMap(ep => episodeNumFromCode(ep.episodeCode) || []) ?? []}
+        subtitles={tracks}
+        tracksForEpisode={n => playbackSubtitles(effectiveSubtitles, view.kind, seasonNumber, n,
+          resolvePlaybackSource(seasonNumber, n)?.mediaSourceId)}
+        desktop={desktop}
+        isDemo={Boolean(payload?.isDemo)}
+        storageId={storageId}
+        onCloseSheet={handleCloseSheet}
+        onReload={() => { if (session === openSessionSeqRef.current) reloadMediaSheet(); }}
+        onDefault={(sub, enabled) => {
+          if (session === openSessionSeqRef.current && !desktop && enabled && sub.ext !== "sup") {
+            setPreferredSubSelection(old => ({ id: sub.id, seq: (old?.seq ?? 0) + 1 }));
+          }
+        }}
+      />
+    );
+  }
+
   const webPlayer = webPlayItem && view ? (() => {
     const sources = sourcesForItem(webPlayItem.seasonNumber, webPlayItem.episodeNumber);
     let nextEp: { label: string; title: string; onPlay: () => void } | null = null;
@@ -1028,6 +967,7 @@ export function MediaDetailSheet({
           episodeNumber={webPlayItem.episodeNumber}
           startSeconds={webPlayItem.startSeconds}
           subtitles={liveWebSubtitles}
+          subtitleManager={subtitleManager(webPlayItem.seasonNumber, webPlayItem.episodeNumber, liveWebSubtitles)}
           sources={sources}
           activeMediaSourceId={webPlayItem.mediaSourceId}
           onSelectSource={(mediaSourceId) => {
@@ -1118,11 +1058,31 @@ export function MediaDetailSheet({
               </div>
               <div className="m2-title-actions">
                 {primaryPlay && desktop ? (
-                  <Button variant="primary" disabled={openingNative} onClick={() => launchPrimaryPlayer("mpv")}>
-                    {openingNative ? <Loader2 size={17} className="animate-spin" aria-hidden="true" />
-                      : <Play size={17} fill="currentColor" aria-hidden="true" />}
-                    {openingNative ? "正在打开…" : primaryPlay.label}
-                  </Button>
+                  <div className="flex min-w-0 items-center gap-px">
+                    <Button variant="primary" disabled={openingNative} className="min-w-0 flex-1 rounded-r-none px-2 sm:flex-none sm:px-5" onClick={() => launchPrimaryPlayer("mpv")}>
+                      {openingNative ? <Loader2 size={17} className="animate-spin" aria-hidden="true" />
+                        : <Play size={17} fill="currentColor" aria-hidden="true" />}
+                      {openingNative ? "正在打开…" : primaryPlay.label}
+                    </Button>
+                    <Popover.Root open={desktopSubtitlesOpen} onOpenChange={setDesktopSubtitlesOpen}>
+                      <Popover.Trigger asChild>
+                        <Button variant="primary" aria-label="更多字幕" title="更多字幕" className="w-11 rounded-l-none p-0">
+                          <ChevronDown size={16} aria-hidden="true"/>
+                        </Button>
+                      </Popover.Trigger>
+                      <Popover.Portal>
+                        <Popover.Content align="start" sideOffset={8} collisionPadding={12} aria-label="更多字幕"
+                          onOpenAutoFocus={event=>{event.preventDefault();(event.currentTarget as HTMLElement)?.focus?.();}}
+                          className="m2-dialog z-[580] max-h-[min(68dvh,520px,var(--radix-popover-content-available-height))] w-[min(380px,calc(100vw-24px))] overflow-y-auto rounded-2xl bg-[var(--m2-paper-2)] p-4 text-sm shadow-[var(--m2-shadow-overlay)]">
+                          <h3 className="m-0 font-semibold">更多字幕</h3>
+                          <p className="mt-1 mb-4 text-[13px] text-[var(--m2-ink-2)]">播放时按 J 切换字幕，按 Z 或 X 调整时间。</p>
+                          {subtitleManager(primaryPlay.seasonNumber,primaryPlay.episodeNumber,playbackSubtitles(effectiveSubtitles,
+                            view.kind, primaryPlay.seasonNumber, primaryPlay.episodeNumber,
+                            resolvePlaybackSource(primaryPlay.seasonNumber,primaryPlay.episodeNumber)?.mediaSourceId))}
+                        </Popover.Content>
+                      </Popover.Portal>
+                    </Popover.Root>
+                  </div>
                 ) : primaryPlay ? (
                   <Popover.Root open={playMenuOpen} onOpenChange={setPlayMenuOpen}>
                     <div className="flex items-center gap-px">
@@ -1323,28 +1283,6 @@ export function MediaDetailSheet({
               <Credits people={payload?.credits} original={view.originalTitle !== view.title ? view.originalTitle : undefined} />
               {isTracked ? (
                 <>
-                  <SubtitleSection
-                    view={view}
-                    mediaType={mediaType}
-                    isDemo={Boolean(payload?.isDemo)}
-                    storageId={storageId}
-                    currentSeasonObj={currentSeasonObj}
-                    trackedSeasons={trackedSeasons}
-                    effectiveSubtitles={effectiveSubtitles}
-                    subtitleDetailsById={subtitleDetailsById}
-                    webPlayScope={
-                      webPlayItem
-                        ? { seasonNumber: webPlayItem.seasonNumber, episodeNumber: webPlayItem.episodeNumber }
-                        : null
-                    }
-                    onApplyReturnedSubtitles={applyReturnedSubtitles}
-                    onDeleteLocalSubtitleOptimistic={handleDeleteLocalSubtitleOptimistic}
-                    onDefaultSubtitleSaved={handleDefaultSubtitleSaved}
-                    onReloadSheet={reloadMediaSheet}
-                    onCloseSheet={closeMediaSheet}
-                    onToast={showToast}
-                  />
-
                   <UntrackFooter
                     view={view}
                     isDemo={Boolean(payload?.isDemo)}

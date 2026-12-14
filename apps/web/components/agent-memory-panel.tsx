@@ -63,9 +63,8 @@ function NotesForOneWork({
   // across pages, and a waiting delete must never land on the next work.
   const pending = useRef<{ name: string; address: Address; timer: ReturnType<typeof setTimeout> } | null>(null);
   // Every note the user deleted whose server delete has not resolved yet — waiting out
-  // the undo window OR in flight. The page refreshes on its own (AcquiringPoller,
-  // router.refresh) and fresh props still contain those rows; keep them hidden, or a
-  // deleted note would reappear (and 撤销 would then insert a duplicate).
+  // the undo window OR in flight. Fresh server props may still contain those rows.
+  // Hide them until deletion settles, or 撤销 could insert a duplicate.
   const deleting = useRef(new Set<string>());
   useEffect(() => {
     setItems(visibleAfterRefresh(initialItems, deleting.current));

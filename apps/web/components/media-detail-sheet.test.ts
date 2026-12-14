@@ -5,6 +5,7 @@ import { requestTrackingAction } from "../app/actions";
 import type { MediaSheetResponse, MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
 import { CinemaWebPlayer, type CinemaWebPlayerProps } from "./cinema-web-player";
 import type { MediaSheetTarget } from "./cinema-overlay-context";
+import { ACTIVITY_CHANGE_EVENT } from "../lib/activity-observation";
 import { MediaDetailSheet } from "./media-detail-sheet";
 import { EpisodeGuide } from "./media-sheet/episode-guide";
 import { Button } from "./ui/button";
@@ -333,7 +334,11 @@ describe("Theater playback and acquisitions", () => {
     const tree = renderPlayer(withTracks);
     expect(trackUrl(tree)).toContain("chinese");
     expect(find<ComponentProps<"div">>(tree, ({ props }) => props.className?.includes("text-[24px]") === true)).toBeDefined();
-    click(tree, "小");
+    expect(find<ComponentProps<"button">>(tree, ({ props })=>props.children==="小")).toBeUndefined();
+    const more = find<ComponentProps<"button">>(tree, ({ type, props })=>
+      type === "button" && Children.toArray(props.children).some(child=>isValidElement<ComponentProps<"span">>(child) && child.props.children==="更多字幕"));
+    more!.props.onClick!({} as React.MouseEvent<HTMLButtonElement>);
+    click(renderPlayer(withTracks), "小");
     expect(JSON.parse(raw)).toMatchObject({ subtitles: "zh", preferStyledAss: false, size: "sm", speed: 1.25, autoplayNext: false });
     const turnOff = find<ComponentProps<"button">>(renderPlayer(withTracks), ({ type, props }) =>
       type === "button" && Children.toArray(props.children).some(
@@ -446,6 +451,23 @@ describe("Theater playback and acquisitions", () => {
     expect(next.key).toBe(active.key);
     renderPlayer(next.props);
     expect(trackUrl(renderPlayer(next.props))).toContain("next");
+  });
+
+  it("refreshes the matching open title on completion even without an observed acquiring state", async () => {
+    vi.stubGlobal("window", Object.assign(new EventTarget(), { location: window.location }));
+    await open(makePayload("movie", false));
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValueOnce(Response.json(makePayload("movie")));
+    const notify = (key: string) => window.dispatchEvent(new CustomEvent(ACTIVITY_CHANGE_EVENT, {
+      detail: { completed: true, changedKeys: [key], activeKeys: [] },
+    }));
+    notify("tv:42");
+    expect(fetchMock).not.toHaveBeenCalled();
+    notify("movie:42");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).startsWith("/api/media/"))).toHaveLength(1);
+    click(renderSheet(), "立即播放");
+    expect(playerElement(renderSheet()).props.itemId).toBe("mov_42");
   });
 
   it.each(["closed", "switched"])("refreshes global activity after an acquisition from a %s sheet", async (change) => {

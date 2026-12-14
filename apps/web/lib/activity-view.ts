@@ -23,7 +23,10 @@ export { activeRunLabel, distinctSeasons, seasonLabelText };
 
 /** One title currently in the pipeline (queued or running). */
 export interface ActivityActiveRun {
+  remote?: true;
+  queueLabel?: string;
   runId: string;
+  connectedStorageId?: string | null;
   /** What the run does. Cancelling a queued acquisition takes the title out of the
    *  library; cancelling a replace_request only drops that attempt (the feed says so). */
   kind: WorkflowKind;
@@ -56,13 +59,15 @@ export interface ActivityActiveRun {
   progress: WorkflowRunProgress | null;
 }
 
-/** A recently-finished run. The client session-scopes 已完成 by matching these
- *  against the runIds it observed active (see ActivityView.recentCompleted). */
+/** A recently-finished run. Legacy reports may lack a verified title identity. */
 export interface ActivityCompletedItem {
+  remote?: true;
   workflowRunId: string;
+  tmdbId?: number;
+  mediaType?: MediaType;
   title: string;
   seasonLabel: string | null;
-  status: NotificationReportStatus;
+  status: NotificationReportStatus | "processed";
   posterPath: string | null;
   addedRanges: string[];
   missingRanges: string[];
@@ -74,9 +79,7 @@ export interface ActivityCompletedItem {
 
 export interface ActivityView {
   active: ActivityActiveRun[];
-  /** Recently-finished runs (newest first). The CLIENT scopes 已完成 to this
-   *  browser session by only showing the ones whose runId it observed active —
-   *  robust to notification createdAt timing (which ≈ run-start, not finish). */
+  /** Newest first. The browser compares snapshots rather than relying on createdAt. */
   recentCompleted: ActivityCompletedItem[];
 }
 
@@ -123,8 +126,7 @@ function completedEpisodeRanges(report: NotificationReport, series?: TrackedActi
 
 /**
  * Assemble the activity page view: the live queue+running set, plus the recent
- * completed runs (the client decides which to show in 已完成 by matching against
- * runs it watched go active → done; history lives in 通知).
+ * completed runs. The client decides which to show in 已完成.
  */
 export async function getActivityView(input: {
   repository: Pick<
@@ -200,6 +202,7 @@ export async function getActivityView(input: {
     const queueIndex = queuedOrder.indexOf(snapshot.workflowRun.id);
     return {
       runId: snapshot.workflowRun.id,
+      connectedStorageId: snapshot.connectedStorageId ?? null,
       kind: snapshot.workflowRun.kind,
       tmdbId: snapshot.title.tmdbId,
       title: snapshot.title.title,
@@ -217,9 +220,7 @@ export async function getActivityView(input: {
   }));
 
   // recentCompleted = recent finished-run notifications (one per run), skipping
-  // no-op patrol checks. NO time filter — the client session-scopes by matching
-  // against the runIds it observed active (notification createdAt ≈ run-start, so
-  // a server-side since filter wrongly drops runs the user opened the page after).
+  // no-op patrol checks. No time filter: createdAt can be the start of a long run.
   const recentCompleted: ActivityCompletedItem[] = [];
   for (const { notification, report } of completedNotices) {
     const size = landedSize(report);
@@ -232,6 +233,7 @@ export async function getActivityView(input: {
     const series = report.mediaType !== "movie" && typeof seriesId === "number" ? seriesByTmdb.get(seriesId) : undefined;
     recentCompleted.push({
       workflowRunId: notification.workflowRunId,
+      ...(report.tmdbId && report.mediaType ? { tmdbId: report.tmdbId, mediaType: report.mediaType } : {}),
       title: report.titleName,
       seasonLabel: report.seasonLabel,
       status: report.status,

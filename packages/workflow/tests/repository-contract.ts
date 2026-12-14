@@ -36,6 +36,19 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       return repo;
     }
 
+    it("reads only the current account's acquisition leases for activity polling", async () => {
+      const repo = await fresh();
+      const logicalKey = "acquire:115:owner:movie:23";
+      for (const [accountId, coll, key] of [
+        ["owner", "lease", logicalKey], ["other", "lease", logicalKey], ["owner", "setting", logicalKey],
+        ["owner", "lease", "patrol"], ["owner", "lease", "acquireX:other"], ["owner", "lease", "ACQUIRE:other"],
+      ] as const) {
+        await repo.upsertSyncStateRecord!({ accountId, coll, logicalKey: key, remoteRev: 2,
+          localHash: "a", pushedHash: "a", updatedAt: "2026-10-10T00:00:00Z", envelopeJson: "{}" });
+      }
+      expect(await repo.listSyncAcquisitionTickets!("owner")).toMatchObject([{ accountId: "owner", coll: "lease", logicalKey }]);
+    });
+
     describe("settings", () => {
       it("round-trips an instance setting and returns null for unknown keys", async () => {
         const repo = await fresh();

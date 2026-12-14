@@ -2,6 +2,7 @@ import { connection, NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../lib/demo-mode";
 import { getSearchView } from "../../../lib/search-page";
 import { titleLogicalKey, toMediaNamespace } from "@media-track/workflow/sync";
+import { readViewerActivity } from "../../../lib/sync/viewer-activity";
 import { getInProgressTitles } from "../../../lib/library-catalog";
 import { ensureDemoSeeded, getCurrentAccountId, getWorkflowRepository, resolveGlobalWorkspace } from "../../../lib/workflow-runtime";
 
@@ -22,7 +23,12 @@ export interface DualSearchExternalItem {
   inLibrary: boolean;
   libraryType?: "movie" | "tv" | "anime";
   acquisitionStatus?: "queued" | "running";
+  queueLabel?: string;
 }
+
+export type SearchItemStatus = Pick<DualSearchExternalItem, "id" | "inLibrary" | "libraryType" | "acquisitionStatus" | "queueLabel"> & {
+  seasonNumbers?: number[];
+};
 
 export interface DualSearchResponse {
   query: string;
@@ -45,7 +51,11 @@ export async function GET(request: NextRequest) {
 
   const q = (request.nextUrl.searchParams.get("q") ?? "").trim();
   const rawW = request.nextUrl.searchParams.get("w")?.trim() || undefined;
-  if (!q) {
+  const statusKeys = new Set(request.nextUrl.searchParams.getAll("status"));
+  if (statusKeys.size > 32 || [...statusKeys].some(key => !/^(movie|tv):[1-9]\d{0,14}$/.test(key))) {
+    return NextResponse.json({ error: "invalid_status_keys" }, { status: 400 });
+  }
+  if (!q && !statusKeys.size) {
     return NextResponse.json<DualSearchResponse>({
       query: q,
       external: [],
@@ -55,10 +65,10 @@ export async function GET(request: NextRequest) {
   }
 
   const workspace = await resolveGlobalWorkspace(rawW);
-  // If an explicit `?w=` was requested but could not resolve to any connected drive
-  // (e.g. account has zero drives), do NOT widen to cross-drive scope; omit `?w` for unified scope.
-  const unresolvedExplicitDrive = Boolean(rawW) && workspace.connectedStorageId === null;
+  // An unknown explicit drive must not fall back to another account-wide or primary result.
+  const unresolvedExplicitDrive = Boolean(rawW) && workspace.connectedStorageId !== rawW;
   if (unresolvedExplicitDrive) {
+    if (statusKeys.size) return NextResponse.json({ error: "unknown_drive" }, { status: 404 });
     return NextResponse.json<DualSearchResponse>({
       query: q,
       external: [],
@@ -70,13 +80,46 @@ export async function GET(request: NextRequest) {
   const storageId = workspace.connectedStorageId ?? undefined;
   const repo = getWorkflowRepository();
   await ensureDemoSeeded(repo);
-  const [searchView, states, inProgress] = await Promise.all([
-    getSearchView(q, storageId),
+  const [searchView, states, inProgress, viewer] = await Promise.all([
+    statusKeys.size ? null : getSearchView(q, storageId),
     repo.listTrackedSeasonStates({ accountId, connectedStorageId: storageId ?? null }),
     getInProgressTitles(storageId, { fetchPosters: false }),
+    readViewerActivity(repo, accountId, storageId, true),
   ]);
 
   const active = new Map(inProgress.map(t => [titleLogicalKey(toMediaNamespace(t.type), t.tmdbId), t.status]));
+  const labels = new Map<string, string>();
+  for (const run of viewer?.active ?? []) {
+    if (run.kind === "replace_request") continue;
+    const key = titleLogicalKey(toMediaNamespace(run.type), run.tmdbId);
+    if (active.get(key) === "running") continue;
+    active.set(key, run.status);
+    if (run.queueLabel) labels.set(key, run.queueLabel);
+    else labels.delete(key);
+  }
+  const progress = (id: string) => {
+    const acquisitionStatus = active.get(id);
+    const queueLabel = labels.get(id);
+    return { ...(acquisitionStatus && { acquisitionStatus }), ...(queueLabel && { queueLabel }) };
+  };
+  if (!searchView) {
+    // A queue update only needs local state. Keep the selected row and provider rankings intact.
+    const statuses = new Map<string, SearchItemStatus>();
+    for (const id of statusKeys) {
+      statuses.set(id, { id, inLibrary: false, ...progress(id) });
+    }
+    for (const { title, season } of states) {
+      const row = statuses.get(titleLogicalKey(toMediaNamespace(title.type), title.tmdbId));
+      if (!row) continue;
+      row.inLibrary = true;
+      row.libraryType = title.type;
+      if (title.type === "movie") continue;
+      row.seasonNumbers ??= [];
+      if (!row.seasonNumbers.includes(season.seasonNumber)) row.seasonNumbers.push(season.seasonNumber);
+    }
+    for (const row of statuses.values()) row.seasonNumbers?.sort((a, b) => a - b);
+    return NextResponse.json([...statuses.values()]);
+  }
   const candidates = new Map(searchView.candidates.map(c => [titleLogicalKey(c.mediaType, c.tmdbId), c]));
   const local = new Map<string, DualSearchExternalItem>();
   const term = q.normalize("NFKC").toLowerCase();
@@ -92,7 +135,7 @@ export async function GET(request: NextRequest) {
       id: key, mediaType, tmdbId: title.tmdbId, title: title.title, year: title.year, libraryType: title.type,
       posterPath: title.posterPath ?? match?.posterPath ?? null, backdropPath: title.backdropPath ?? match?.backdropPath ?? null,
       overview: title.overview ?? match?.overview ?? "", seasonNumbers: [],
-      acquiring: Boolean(status), ...(status ? { acquisitionStatus: status } : {}),
+      acquiring: Boolean(status), ...progress(key),
       actionState: "already_tracked", actionLabel: "打开详情", actionDisabled: true, inLibrary: true,
     };
     if (mediaType === "tv" && !item.seasonNumbers.includes(season.seasonNumber)) item.seasonNumbers.push(season.seasonNumber);
@@ -110,7 +153,7 @@ export async function GET(request: NextRequest) {
       id: key, tmdbId: c.tmdbId, title: c.title, year: c.year, mediaType: c.mediaType,
       posterPath: c.posterPath, backdropPath: c.backdropPath, overview: c.overview, seasonNumbers: c.seasonNumbers,
       acquiring: Boolean(status) || c.action.state === "active_workflow",
-      ...(status ? { acquisitionStatus: status } : {}),
+      ...progress(key),
       actionState: c.action.state, actionLabel: c.action.label, actionDisabled: c.action.disabled, inLibrary: false,
     });
     if (++extra === 8) break;

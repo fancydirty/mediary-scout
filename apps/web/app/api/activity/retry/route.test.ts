@@ -53,6 +53,11 @@ describe("POST /api/activity/retry", () => {
     checkQueueDiscovery.mockResolvedValue(null);
   });
 
+  it("never submits a read-only viewer reference to the local workflow", async () => {
+    expect((await post({ runId: "remote:1234567890abcdef12345678" })).status).toBe(403);
+    expect(getWorkflowRunSnapshot).not.toHaveBeenCalled();
+  });
+
   it("returns the retried result after checking the failed run's workspace", async () => {
     retryFailedWorkflowRun.mockResolvedValue({ status: "retried" });
     getWorkflowRunSnapshot.mockResolvedValue({ connectedStorageId: "drive", workflowRun: { kind: "type2_init", status: "failed" } });

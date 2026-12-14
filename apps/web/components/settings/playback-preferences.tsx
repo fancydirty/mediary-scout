@@ -81,6 +81,10 @@ export function PlaybackPreferences({ desktop, autoplayNext = true }: { desktop:
               onChange={e => change("subtitles", e.target.value as LocalPlayback["subtitles"])}>
               <option value="preferred">跟随影片</option>
               <option value="zh">中文优先</option>
+              <option value="hans">简体中文优先</option>
+              <option value="hant">繁体中文优先</option>
+              <option value="bilingual">双语优先</option>
+              <option value="embedded">内嵌优先</option>
               <option value="off">默认关闭</option>
             </select>
           </Row>

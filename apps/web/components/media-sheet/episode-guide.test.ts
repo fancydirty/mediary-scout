@@ -650,11 +650,11 @@ describe("MediaDetailSheet theater layout & acquisition", () => {
     expect(html).toContain("m2-theater-scroll");
     expect(html).not.toContain("片源详情");
 
-    // External subtitles collapsed by default into a clean summary bar
-    expect(html).toContain("外挂字幕");
-    expect(html).toContain("已挂 2 份");
-    expect(html).toContain("展开管理");
-    expect(html).toContain('aria-expanded="false"');
+    // No persistent file manager or file count in the details, even with multiple tracks.
+    expect(html).not.toContain("外挂字幕");
+    expect(html).not.toContain("已挂 2 份");
+    expect(html).not.toContain("展开管理");
+    expect(html).not.toContain('data-testid="sheet-subtitles-section"');
     expect(html).not.toContain("上传本地字幕");
   });
 

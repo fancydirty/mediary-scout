@@ -2,7 +2,7 @@ import type { LanguageModel } from "ai";
 import { runAcquisitionAgent, type AcquisitionAgentResult } from "./agent-loop.js";
 import type { AgentToolEvent } from "./activity.js";
 import type { TaskSandbox } from "./sandbox.js";
-import { buildMultiDriveAllocationBlock, buildPreloadedSkillBlock, type PromptDriveSummary } from "./skill.js";
+import { buildMultiDriveAllocationBlock, buildPreloadedSkillBlock, readSkillSection, type PromptDriveSummary } from "./skill.js";
 import { getStorageBrand } from "../storage-brands.js";
 import { stripMemoryFence, type AgentMemory } from "../agent-memory.js";
 import { LINK_HISTORY_PROMPT } from "./link-history.js";
@@ -109,7 +109,7 @@ export interface TaskAgentPromptOptions {
   /** When true, the agent loop registers the subtitle tools (viewSubtitleSnapshot +
    *  transferSubtitle). Set by orchestrator when the subtitle gates pass. */
   subtitle?: boolean;
-  /** How many subtitle packages the system's assrt pre-search found — renders the
+  /** How many subtitle packages the configured sources' pre-search found — renders the
    *  subtitle pointer line (the 活期文档 twin of prefetchedCandidateCount). */
   subtitleCandidateCount?: number;
   /** Movie-only: soften the 中文 floor into a last-resort fallback (land a
@@ -324,7 +324,10 @@ function subtitleSnapshotPointer(options: TaskAgentPromptOptions): string {
   if (!options.subtitle || !options.subtitleCandidateCount) {
     return "";
   }
-  return `\n📋 SUBTITLE SNAPSHOT (字幕活期文档): The system has already pre-searched assrt.net for this title and found ${options.subtitleCandidateCount} subtitle packages. After the video lands, call viewSubtitleSnapshot() (free, read-only) and follow the "subtitle" skill section — pick ONE package and call transferSubtitle(candidateId) to save it into the local subtitle volume (works for all 6 drives; no cloud upload or rename needed). Subtitles are a SOFT goal: never let them block or delay the video.\n`;
+  return `\n📋 SUBTITLE SNAPSHOT (字幕活期文档): ${options.subtitleCandidateCount} packages from configured sources. After step 7, read the markObtained result before finish. The following manual covers local subtitle backups, separate from video transfers.
+<skill_manual section="subtitle">
+${readSkillSection("subtitle")}
+</skill_manual>\n`;
 }
 
 export function buildTvAnimeSystemPrompt(options: TaskAgentPromptOptions): string {
@@ -338,7 +341,7 @@ The files already in each Season directory stay where they are. You judge which 
   return `${SANDBOX_BOUNDARY}
 
 ${preloadedSkillSection("tv")}
-${memoryBlock(options)}${userRequestBlock(options)}${protectExistingLine(options)}${rawSnapshotPointer(options)}${subtitleSnapshotPointer(options)}
+${memoryBlock(options)}${userRequestBlock(options)}${protectExistingLine(options)}${rawSnapshotPointer(options)}
 You own the COMPLETE acquisition judgment for one OR MORE seasons of a TV/anime title in scope: keyword strategy, target matching, season/episode coverage, package recognition + normalization, provider-ahead reasoning, staging→season extraction, residue classification, same-episode dedup grouping, and marking. It is ONE deliberation, not separate filters. The need is simply "应有 vs 实有 = which episodes are still missing"; it may span several seasons.
 
 Target matching:
@@ -365,7 +368,7 @@ ${searchHintsBlock(options)}
 ${qualityGuidanceBlock(options)}
 ${buildSelectionPreferenceBlock(options.selectionPreference)}
 ${fanSeasonBlock(options)}
-${tvLoopGuidance(options)}`;
+${tvLoopGuidance(options)}${subtitleSnapshotPointer(options)}`;
 }
 
 export function buildMovieSystemPrompt(options: TaskAgentPromptOptions): string {
@@ -373,7 +376,7 @@ export function buildMovieSystemPrompt(options: TaskAgentPromptOptions): string 
   return `${SANDBOX_BOUNDARY}
 
 ${preloadedSkillSection("movie")}
-${memoryBlock(options)}${userRequestBlock(options)}${protectExistingLine(options)}${rawSnapshotPointer(options)}${subtitleSnapshotPointer(options)}
+${memoryBlock(options)}${userRequestBlock(options)}${protectExistingLine(options)}${rawSnapshotPointer(options)}
 You own the COMPLETE acquisition judgment for ONE movie: target正片 identification (guard against remakes/wrong films — cross-check BOTH title AND year), main-file selection, quality tradeoff, rejection of extras/trailers/foreign works, import cleanup, and marking. A movie is a SINGLE video file — there are no seasons or episodes; its one synthetic coverage token is "MOVIE".
 
 Identity (the hard part): the candidate must be THIS film, not a remake, sequel, prequel, or same-IP different film. Reject "蝙蝠侠：黑暗骑士崛起" when the target is "蝙蝠侠：黑暗骑士"; reject a 1990 version when the target is a later remake. When identity is unclear, do not transfer speculatively.
@@ -395,7 +398,7 @@ ${loopEnds.first}1. searchResources — bare title first; re-keyword (add the or
 4. inspectStaging — read the TRUE landed files and confirm it IS the film.
 5. flattenMovie() — AUTOMATIC: pulls the film AND its subtitles up into the movie directory and removes the wrapper (one call, no per-file selection — subtitles land beside the video; covers/nfo are discarded with the wrapper).
 6. deleteFiles any extras (trailers / 花絮 / a bundled other work) AND any redundant quality/resolution versions of the same movie that came bundled in the share folder — keep ONLY the single video file best matching the user's quality preference (and its subtitles).
-${loopEnds.last}`;
+${loopEnds.last}${subtitleSnapshotPointer(options)}`;
 }
 
 /** Coverage tokens for a TV/anime task — exactly the missing episode codes. */

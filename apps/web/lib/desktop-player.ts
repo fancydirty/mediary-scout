@@ -1,3 +1,9 @@
+import type { MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
+import type { WebPlaybackPreferences } from "./web-playback-preferences";
+
+type SubtitleRef = Pick<MediaSheetSubtitle, "id" | "ext" | "displayTitle" | "language" | "isDefault"
+  | "isForced" | "isHearingImpaired" | "variant">;
+
 interface DesktopMpvEvent {
   type: "started" | "progress" | "ended" | "error";
   title?: string;
@@ -14,7 +20,7 @@ export interface DevicePreferences {
   openAtLogin: boolean;
   keepRunning: boolean;
   speed: 1 | 1.25 | 1.5 | 2;
-  subtitles: "preferred" | "zh" | "off";
+  subtitles: WebPlaybackPreferences["subtitles"];
   subtitleSize: "sm" | "md" | "lg";
 }
 
@@ -29,25 +35,13 @@ interface DesktopMpvBridge {
     startSeconds?: number;
     knownDurationSeconds?: number;
     subtitleUrls?: string[];
-    subtitles?: Array<{
-      id: string;
-      ext: string;
-      displayTitle: string;
-      language: string;
-      isDefault?: boolean;
-    }>;
+    subtitles?: SubtitleRef[];
     queue?: Array<{
       url: string;
       title: string;
       startSeconds?: number;
       knownDurationSeconds?: number;
-      subtitles?: Array<{
-        id: string;
-        ext: string;
-        displayTitle: string;
-        language: string;
-        isDefault?: boolean;
-      }>;
+      subtitles?: SubtitleRef[];
       embyItemId?: string;
       tmdbId?: number;
       mediaType?: "movie" | "tv" | "anime";

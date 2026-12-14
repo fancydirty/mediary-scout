@@ -1549,6 +1549,11 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return this.db.prepare(`${SYNC_STATE_SELECT} WHERE account_id = ? ORDER BY coll, logical_key`).all(accountId) as SyncStateRow[];
   }
 
+  async listSyncAcquisitionTickets(accountId: string): Promise<SyncStateRow[]> {
+    return this.db.prepare(`${SYNC_STATE_SELECT} WHERE account_id = ? AND coll = 'lease' AND logical_key GLOB 'acquire:*'`)
+      .all(accountId) as SyncStateRow[];
+  }
+
   async upsertSyncStateRecord(row: SyncStateWrite): Promise<boolean> {
     const { sql, values } = syncStateWriteStatement(row, true);
     return this.runSyncProjectionStatement(sql, values) === 1;

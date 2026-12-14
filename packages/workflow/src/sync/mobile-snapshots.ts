@@ -29,6 +29,7 @@ interface MobileTitleIdentity {
 }
 
 export interface MobileFeedAttentionItem {
+  resolved?: boolean;
   id: string;
   kind: "no_coverage" | "partial" | "transfer_failed" | "failed" | "drive_frozen";
   titleKey: string | null;
@@ -45,6 +46,7 @@ export interface MobileFeedAttentionItem {
 }
 
 export interface MobileFeedLandedItem extends MobileTitleIdentity {
+  followUp?: string;
   id: string;
   dateIso: string;
   seasonNumber: number | null;
@@ -58,6 +60,8 @@ export interface MobileFeedLandedItem extends MobileTitleIdentity {
 }
 
 export interface MobileFeedScheduledItem extends MobileTitleIdentity {
+  /** A past or current schedule with a result, not a prediction from an older host. */
+  outcome?: boolean;
   key: string;
   dateIso: string;
   seasonNumber?: number;
@@ -179,7 +183,7 @@ function parseAttention(row: Record<string, unknown>): MobileFeedAttentionItem |
   if (kind !== "no_coverage" && kind !== "partial" && kind !== "transfer_failed" && kind !== "failed" && kind !== "drive_frozen") return null;
   if (!nonempty(id) || !nonempty(title) || !nullableNumber(seasonNumber) || !nullableText(posterPath) || !nullableText(backdropPath) ||
       !nonempty(summary) || !nullableText(driveKey) || !nullableText(driveLabel) || !timestamp(createdAt)) return null;
-  return { id, kind, titleKey: subject?.titleKey ?? null, tmdbId: subject?.tmdbId ?? null, mediaType: subject?.mediaType ?? (mediaType(row.mediaType) ? row.mediaType : null),
+  return { id, kind, ...(row.resolved === true ? { resolved: true } : {}), titleKey: subject?.titleKey ?? null, tmdbId: subject?.tmdbId ?? null, mediaType: subject?.mediaType ?? (mediaType(row.mediaType) ? row.mediaType : null),
     title, seasonNumber, posterPath, backdropPath, summary, driveKey, driveLabel, createdAt };
 }
 
@@ -196,14 +200,14 @@ function parseLanded(row: Record<string, unknown>): MobileFeedLandedItem | null 
   if (!title || !nonempty(id) || !date(dateIso) || !nullableNumber(seasonNumber) || !nullableText(addedBadge) || !nullableText(backdropPath) ||
       !nonempty(summary) || !Array.isArray(driveLabels) || driveLabels.length > 16 || !Array.from(driveLabels).every(nonempty) ||
       !nullableText(sizeLabel) || !timestamp(createdAt)) return null;
-  return { ...title, id, dateIso, seasonNumber, ...feedPosition(row), addedBadge, backdropPath, summary, driveLabels: [...driveLabels], sizeLabel, createdAt };
+  return { ...title, id, dateIso, seasonNumber, ...(nonempty(row.followUp) ? { followUp: row.followUp } : {}), ...feedPosition(row), addedBadge, backdropPath, summary, driveLabels: [...driveLabels], sizeLabel, createdAt };
 }
 
 function parseScheduled(row: Record<string, unknown>): MobileFeedScheduledItem | null {
   const title = titleIdentity(row);
   const { key, dateIso, label, obtained } = row;
   return title && nonempty(key) && date(dateIso) && nonempty(label) && typeof obtained === "boolean"
-    ? { ...title, key, dateIso, label, obtained, ...feedPosition(row) } : null;
+    ? { ...title, key, dateIso, label, obtained, ...(row.outcome === true ? { outcome: true } : {}), ...feedPosition(row) } : null;
 }
 
 function parseRun(row: Record<string, unknown>): MobileActiveRunItem | null {

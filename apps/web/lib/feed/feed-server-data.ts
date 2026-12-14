@@ -1,5 +1,6 @@
 import {
   isQueueClaimableKind,
+  isUserVisibleWorkflowKind,
   isTmdbEnrichmentFresh,
   landedSize,
   type NotificationEvent,
@@ -12,6 +13,9 @@ import {
   isCinemaEntryPlayable,
   type CinemaPosterEntry,
 } from "../cinema-library";
+import { readViewerFeedDigest } from "../sync/viewer-activity";
+import { mergeViewerTimeline } from "./viewer-timeline";
+import { indexOutcomes, populateReleaseCalendar, recoveryNote } from "./episode-outcomes";
 import { loadCueBrainDocs } from "../cue/brain-files";
 import { curationNotes } from "../cue/workspace-memory";
 import { isDemoMode } from "../demo-mode";
@@ -87,6 +91,7 @@ export interface FeedLandedItem extends FeedPosition {
   year: number | null;
   posterPath: string | null;
   summary: string;
+  followUp?: string;
   statusNote?: string | null | undefined;
   addedEpisodeBadge: string | null;
   addedRanges: string[];
@@ -101,6 +106,7 @@ export interface FeedLandedItem extends FeedPosition {
 }
 
 export interface FeedAttentionItem {
+  resolved?: boolean;
   key: string;
   notificationId: string;
   workflowRunId: string;
@@ -160,6 +166,8 @@ export interface FeedTimelineDay {
 }
 
 export interface FeedPageData {
+  activeMediaKeys?: string[];
+  libraryStatus?: Record<string, "playable" | "acquiring">;
   frozenDrives?: { id: string; label: string }[];
   storageId?: string | undefined;
   libraryCount: number;
@@ -175,6 +183,8 @@ export interface FeedPageData {
 export interface EnrichedEpisodeAirInfo {
   airDate: string | null;
   name?: string | null | undefined;
+  confirmedAirDate?: string;
+  previousAirDate?: string;
 }
 
 export type EpisodeAirDateLookup = ReadonlyMap<string, EnrichedEpisodeAirInfo | string>;
@@ -192,14 +202,22 @@ export function buildEpisodeAirDateLookup(
 ): Map<string, EnrichedEpisodeAirInfo> {
   const map = new Map<string, EnrichedEpisodeAirInfo>();
   for (const rec of records) {
-    if (rec.tmdbKind !== "tv" || rec.seasonNumber < 1 || !rec.seasonData) continue;
+    if (rec.tmdbKind !== "tv") continue;
+    const last = rec.titleData?.lastEpisodeToAir;
+    if (last) {
+      const key = tmdbEpisodeLookupKey(rec.tmdbId, last.seasonNumber, last.episodeNumber);
+      map.set(key, { ...map.get(key), airDate: last.airDate, confirmedAirDate: last.airDate });
+    }
+    if (!rec.seasonData) continue;
     for (const ep of rec.seasonData.episodes) {
-      if (!Number.isFinite(ep.episodeNumber) || ep.episodeNumber < 1) continue;
-      if (!ep.airDate && !ep.name) continue;
-      map.set(tmdbEpisodeLookupKey(rec.tmdbId, rec.seasonNumber, ep.episodeNumber), {
-        airDate: ep.airDate ?? null,
-        name: ep.name ?? null,
-      });
+      if (!Number.isSafeInteger(ep.episodeNumber) || ep.episodeNumber < 1) continue;
+      const key = tmdbEpisodeLookupKey(rec.tmdbId, rec.seasonNumber, ep.episodeNumber);
+      const existing = map.get(key);
+      map.set(key, { ...existing, airDate: existing?.confirmedAirDate ?? ep.airDate ?? null, name: ep.name });
+    }
+    for (const ep of rec.seasonData.priorAirDates ?? []) {
+      const key = tmdbEpisodeLookupKey(rec.tmdbId, rec.seasonNumber, ep.episodeNumber);
+      map.set(key, { airDate: null, ...map.get(key), previousAirDate: ep.airDate });
     }
   }
   return map;
@@ -282,38 +300,6 @@ function stripTrailingSeasonLabel(rawTitle: string): string {
   return rawTitle.replace(/\s*第\s*\d+\s*季\s*$/, "").trim() || rawTitle.trim();
 }
 
-function formatEpisodeBadgeCode(seasonNumber: number, rawCode: string): string {
-  const trimmed = rawCode.trim();
-  const sxeMatch = trimmed.match(/^S0*(\d+)E0*(\d+)$/i);
-  if (sxeMatch) {
-    return `S${String(Number(sxeMatch[1])).padStart(2, "0")}E${String(Number(sxeMatch[2])).padStart(2, "0")}`;
-  }
-  const eOnlyMatch = trimmed.match(/^E0*(\d+)$/i);
-  if (eOnlyMatch) {
-    return `S${String(seasonNumber).padStart(2, "0")}E${String(Number(eOnlyMatch[1])).padStart(2, "0")}`;
-  }
-  return `S${String(seasonNumber).padStart(2, "0")} ${trimmed}`;
-}
-
-function isPlaceholderEpisodeTitle(
-  rawName: string | null | undefined,
-  episodeNumber: number,
-  episodeCode: string,
-): boolean {
-  const trimmed = rawName?.trim();
-  if (!trimmed) return true;
-  const upper = trimmed.toUpperCase();
-  if (upper === episodeCode.trim().toUpperCase()) return true;
-  if (upper === `E${episodeNumber}` || upper === `E${String(episodeNumber).padStart(2, "0")}`) {
-    return true;
-  }
-  if (/^episode\s*#?\s*\d+$/i.test(trimmed)) return true;
-  if (/^ep\.?\s*\d+$/i.test(trimmed)) return true;
-  if (/^第\s*\d+\s*[集话話回幕期]$/u.test(trimmed)) return true;
-  if (/^S\d+E\d+$/i.test(trimmed)) return true;
-  return false;
-}
-
 function isDriveCapacityOrOfflineLine(line: string): boolean {
   return /(?:空间|容量)(?:不足|已满|不够|耗尽)|配额不足|登录(?:已)?(?:失效|过期)|重新(?:登录|扫码|绑定|授权)|掉线|已冻结|账号异常/.test(
     line,
@@ -323,21 +309,6 @@ function isDriveCapacityOrOfflineLine(line: string): boolean {
 function mentionsAnyDriveName(line: string, driveLabel: string | undefined): boolean {
   if (driveLabel && line.includes(driveLabel)) return true;
   return /115|夸克|quark|天翼|123|光鸭|阿里云|alipan|百度|UC\s*网盘|\bUC\b/i.test(line);
-}
-
-function resolveEnrichedEpisodeInfo(
-  lookup: EpisodeAirDateLookup | undefined,
-  tmdbId: number,
-  seasonNumber: number,
-  episodeNumber: number,
-): EnrichedEpisodeAirInfo | null {
-  if (!lookup) return null;
-  const entry = lookup.get(tmdbEpisodeLookupKey(tmdbId, seasonNumber, episodeNumber));
-  if (!entry) return null;
-  if (typeof entry === "string") {
-    return { airDate: entry, name: null };
-  }
-  return entry;
 }
 
 export interface BuildFeedTimelineInput {
@@ -408,7 +379,11 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
 
   const metaByKey = new Map<string, MediaLookupMeta>();
   const metaByTmdbId = new Map<number, MediaLookupMeta>();
-  const metaByTitleName = new Map<string, MediaLookupMeta>();
+  const metaByTitleName = new Map<string, MediaLookupMeta | null>();
+  function rememberTitle(name: string, meta: MediaLookupMeta) {
+    const old = metaByTitleName.get(name);
+    metaByTitleName.set(name, old === undefined || (old && old.tmdbId === meta.tmdbId && (old.mediaType === "movie") === (meta.mediaType === "movie")) ? meta : null);
+  }
 
   // Unified storage pool obtained lookup: an episode obtained on ANY connected drive is resolved
   const unifiedObtainedEpisodeKeys = new Set<string>();
@@ -430,18 +405,14 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
     if (!metaByTmdbId.has(state.title.tmdbId)) {
       metaByTmdbId.set(state.title.tmdbId, merged);
     }
-    metaByTitleName.set(state.title.title.trim(), merged);
+    rememberTitle(state.title.title.trim(), merged);
 
     if (state.title.type !== "movie") {
-      const cleanName = state.title.title.trim();
       for (const ep of state.episodes) {
         if (!ep.obtained) continue;
         const { episodeNumber } = parseEpisodeCodeParts(ep.episodeCode);
         if (episodeNumber !== null) {
           unifiedObtainedEpisodeKeys.add(`${key}|s${state.season.seasonNumber}|e${episodeNumber}`);
-          unifiedObtainedEpisodeKeys.add(
-            `title:${cleanName}|s${state.season.seasonNumber}|e${episodeNumber}`,
-          );
         }
       }
     }
@@ -461,7 +432,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
     };
     metaByKey.set(key, merged);
     metaByTmdbId.set(entry.tmdbId, merged);
-    metaByTitleName.set(entry.title.trim(), merged);
+    rememberTitle(entry.title.trim(), merged);
   }
 
   const resolveSubject = (notif: NotificationEvent) => {
@@ -517,13 +488,13 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
     };
   };
 
-  // Bucket notifications into Past & Today (`offset <= 0`)
+  // Only dated receipts belong in the past. A schedule can never prove a landing.
   const eventNotifsByDate = new Map<string, NotificationEvent[]>();
   const routineNotifsByDate = new Map<string, NotificationEvent[]>();
 
   const sortedAllNotifs = [...input.notifications]
     .filter((n) => n.kind !== "daily_digest")
-    .sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""));
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || a.id.localeCompare(b.id));
 
   for (const notif of sortedAllNotifs) {
     const dateKey = shanghaiDateKeyFromIso(notif.createdAt);
@@ -542,6 +513,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
     }
   }
 
+  const history = indexOutcomes([...eventNotifsByDate.values()].flat(), shanghaiDateKeyFromIso);
   const activeSubjectKeysByDate = new Map<string, Set<string>>();
   const activeWholeTitleIdentitiesByDate = new Map<string, Set<string>>();
 
@@ -674,11 +646,9 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
               if (effSeason !== null) {
                 const sxeKey = `s${effSeason}e${parts.episodeNumber}`;
                 const nsEpKey = `${identity}|s${effSeason}|e${parts.episodeNumber}`;
-                const titleEpKey = `title:${resolvedTitle.trim()}|s${effSeason}|e${parts.episodeNumber}`;
                 if (
                   newlyObtainedSxeKeys.has(sxeKey) ||
-                  unifiedObtainedEpisodeKeys.has(nsEpKey) ||
-                  unifiedObtainedEpisodeKeys.has(titleEpKey)
+                  unifiedObtainedEpisodeKeys.has(nsEpKey)
                 ) {
                   isResolved = true;
                 }
@@ -874,11 +844,24 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
           summary = cleanFirstLine || latest.body.trim() || "已同步至最新集数";
         }
 
+        const arrival = landedRuns[0] ?? latest;
+        const recovery = landedRuns.find(n => history.previous.has(n.id));
+        const earlierMiss = recovery && history.previous.get(recovery.id);
+        const filled = earlierMiss && history.recoveryFor(earlierMiss.id);
+        const closed = !!filled && shanghaiDateKeyFromIso(filled.createdAt) === dateKey && !missingBadge;
+        const followUp = earlierMiss && recovery
+          ? recoveryNote(earlierMiss, closed ? filled : recovery, shanghaiDateKeyFromIso, shanghaiTimeLabelFromIso, closed)
+          : null;
+        if (followUp && addedBadge && !anyReplaced) {
+          summary = summary.replace(/^新增 /, closed ? "已补齐 " : "补到 ");
+          if (!anySeasonComplete) statusNote = closed ? "已补齐" : "部分补齐";
+        }
         day.landed.push({
           ...focus,
           key: `${dateKey}:${subjectKey}`,
-          notificationId: latest.id,
-          workflowRunId: latest.workflowRunId,
+          notificationId: arrival.id,
+          workflowRunId: arrival.workflowRunId,
+          ...(followUp ? {followUp} : {}),
           tmdbId: resolvedTmdbId,
           mediaType: resolvedMediaType,
           title: resolvedTitle,
@@ -898,7 +881,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
           playable: focus.episodeNumber
             ? unifiedObtainedEpisodeKeys.has(`${identity}|s${focus.seasonNumber}|e${focus.episodeNumber}`)
             : Boolean(meta?.playable),
-          createdAt: latest.createdAt,
+          createdAt: arrival.createdAt,
         });
         continue;
       }
@@ -936,6 +919,17 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
         ];
       }
 
+      const recovered = history.recoveryFor(latest.id);
+      const resolved = recovered && latestPerDrive.every(n => n === latest || history.recoveryFor(n.id));
+      if (resolved && recovered) {
+        const iso = shanghaiDateKeyFromIso(recovered.createdAt)!;
+        const when = `${Number(iso.slice(5,7))}月${Number(iso.slice(8,10))}日 ${shanghaiTimeLabelFromIso(recovered.createdAt)}`;
+        const reason = attKind === "no_coverage" ? "当时未找到合适片源" : attKind === "transfer_failed" ? "当时转存未成功" : "当时未收齐";
+        const gaps = collapseToRanges(reportedMissingEpisodes(latest.report).map(code=>formatDisplayEpisodeCode(code,seasonNum)));
+        const scope = gaps.length ? gaps.join("、") + " · " : "";
+        agentLines = [`${scope}${reason}，随后已${resolvedMediaType === "movie" ? "入库" : "补齐"} · ${when}`];
+        retriableRunId = undefined;
+      }
       const summary = agentLines.join(" · ");
 
       day.attention.push({
@@ -948,11 +942,12 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
         seasonLabel,
         posterPath: resolvedPoster,
         summary,
-        missingBadge: missingBadge ? `仍缺 ${missingBadge}` : null,
-        missingRanges,
+        missingBadge: !resolved && missingBadge ? `仍缺 ${missingBadge}` : null,
+        missingRanges: resolved ? [] : missingRanges,
         agentLines,
         ...(selectionPreference ? { selectionPreference } : {}),
         kind: attKind,
+        ...(resolved ? { resolved: true } : {}),
         ...(retriableRunId ? { retriableRunId } : {}),
         createdAt: latest.createdAt,
       });
@@ -1005,259 +1000,8 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
     }
   }
 
-  // Index extra enriched episodes per `tv:{tmdbId}:s{seasonNumber}` in case TMDB added
-  // newly-announced episodes beyond `state.episodes` on active airing seasons.
-  const enrichedEpisodesBySeasonKey = new Map<
-    string,
-    Array<{ episodeNumber: number; info: EnrichedEpisodeAirInfo }>
-  >();
-  if (input.episodeAirDateLookup) {
-    for (const [rawKey, rawVal] of input.episodeAirDateLookup) {
-      const m = /^tv:(\d+):s(\d+):e(\d+)$/.exec(rawKey);
-      if (!m) continue;
-      const seasonPrefix = `tv:${m[1]}:s${m[2]}`;
-      const epNum = Number(m[3]);
-      const info: EnrichedEpisodeAirInfo =
-        typeof rawVal === "string" ? { airDate: rawVal, name: null } : rawVal;
-      const arr = enrichedEpisodesBySeasonKey.get(seasonPrefix) ?? [];
-      arr.push({ episodeNumber: epNum, info });
-      enrichedEpisodesBySeasonKey.set(seasonPrefix, arr);
-    }
-  }
-
-  // Populate Today (`offset === 0`) & Future (`+1 .. +3`) scheduled releases/episodes
-  // using REAL `EpisodeState.airDate` with fallback to `tmdb_enrichment_cache` `airDate` & episode `name`
-  const scheduledGroupsByDate = new Map<
-    string,
-    Map<
-      string,
-      {
-        tmdbId: number;
-        mediaType: "movie" | "tv" | "anime";
-        title: string;
-        posterPath: string | null;
-        isMovie: boolean;
-        seasonNumber: number | null;
-        codes: string[];
-        obtainedByCode: Map<string, boolean>;
-        episodeTitleByCode: Map<string, string>;
-        movieObtained: boolean;
-        anyPlayable: boolean;
-      }
-    >
-  >();
-
-  const seenActiveEnrichedSeasonKeys = new Set<string>();
-
-  for (const state of input.trackedStates) {
-    const { title, season, episodes } = state;
-    const meta = metaByKey.get(mediaNamespaceKey(title.type, title.tmdbId));
-    const posterPath = title.posterPath ?? meta?.posterPath ?? null;
-
-    if (title.type === "movie") {
-      if (!title.releaseDate) continue;
-      const dateStr = title.releaseDate.slice(0, 10);
-      const day = dayByIso.get(dateStr);
-      if (!day || day.offset < 0) continue; // Only Today (0) and Future (+1..+3)
-      let byShow = scheduledGroupsByDate.get(dateStr);
-      if (!byShow) {
-        byShow = new Map();
-        scheduledGroupsByDate.set(dateStr, byShow);
-      }
-      const key = `movie:${title.tmdbId}`;
-      const obtained = episodes.some((e) => e.obtained);
-      const existing = byShow.get(key);
-      if (!existing) {
-        byShow.set(key, {
-          tmdbId: title.tmdbId,
-          mediaType: "movie",
-          title: title.title,
-          posterPath,
-          isMovie: true,
-          seasonNumber: null,
-          codes: [],
-          obtainedByCode: new Map(),
-          episodeTitleByCode: new Map(),
-          movieObtained: obtained,
-          anyPlayable: Boolean(obtained || meta?.playable),
-        });
-      } else {
-        existing.movieObtained = existing.movieObtained || obtained;
-        existing.anyPlayable = existing.anyPlayable || obtained;
-      }
-      continue;
-    }
-
-    const addScheduledEpisode = (
-      episodeCode: string,
-      episodeNumber: number | null,
-      airDateStr: string,
-      obtained: boolean,
-      candidateTitle: string | null,
-    ) => {
-      const dateStr = airDateStr.slice(0, 10);
-      const day = dayByIso.get(dateStr);
-      if (!day || day.offset < 0) return; // Only Today (0) and Future (+1..+3)
-
-      let byShow = scheduledGroupsByDate.get(dateStr);
-      if (!byShow) {
-        byShow = new Map();
-        scheduledGroupsByDate.set(dateStr, byShow);
-      }
-      const showKey = `${title.type}:${title.tmdbId}:s${season.seasonNumber}`;
-      const formattedCode = formatEpisodeBadgeCode(season.seasonNumber, episodeCode);
-      const realEpTitle =
-        episodeNumber !== null &&
-        candidateTitle &&
-        !isPlaceholderEpisodeTitle(candidateTitle, episodeNumber, formattedCode)
-          ? candidateTitle.trim()
-          : null;
-
-      let group = byShow.get(showKey);
-      if (!group) {
-        group = {
-          tmdbId: title.tmdbId,
-          mediaType: meta?.mediaType === "anime" ? "anime" : title.type,
-          title: title.title,
-          posterPath,
-          isMovie: false,
-          seasonNumber: season.seasonNumber,
-          codes: [],
-          obtainedByCode: new Map(),
-          episodeTitleByCode: new Map(),
-          movieObtained: false,
-          anyPlayable: Boolean(obtained || meta?.playable),
-        };
-        byShow.set(showKey, group);
-      }
-      if (!group.codes.includes(formattedCode)) {
-        group.codes.push(formattedCode);
-      }
-      group.obtainedByCode.set(
-        formattedCode,
-        Boolean(group.obtainedByCode.get(formattedCode) || obtained),
-      );
-      if (realEpTitle && !group.episodeTitleByCode.has(formattedCode)) {
-        group.episodeTitleByCode.set(formattedCode, realEpTitle);
-      }
-      group.anyPlayable = group.anyPlayable || obtained;
-    };
-
-    const seenEpisodeNumsInState = new Set<number>();
-    for (const ep of episodes) {
-      const { episodeNumber } = parseEpisodeCodeParts(ep.episodeCode);
-      if (episodeNumber !== null) {
-        seenEpisodeNumsInState.add(episodeNumber);
-      }
-      const enriched =
-        episodeNumber !== null
-          ? resolveEnrichedEpisodeInfo(
-              input.episodeAirDateLookup,
-              title.tmdbId,
-              season.seasonNumber,
-              episodeNumber,
-            )
-          : null;
-      const effectiveAirDate = ep.airDate ?? enriched?.airDate ?? null;
-      if (!effectiveAirDate) continue;
-
-      const candidateTitle = enriched?.name ?? ep.title ?? null;
-      addScheduledEpisode(
-        ep.episodeCode,
-        episodeNumber,
-        effectiveAirDate,
-        ep.obtained,
-        candidateTitle,
-      );
-    }
-
-    // Also include newly-announced upcoming episodes in `tmdb_enrichment_cache` for active seasons
-    const seasonLookupPrefix = `tv:${title.tmdbId}:s${season.seasonNumber}`;
-    if (season.status === "active" && !seenActiveEnrichedSeasonKeys.has(seasonLookupPrefix)) {
-      seenActiveEnrichedSeasonKeys.add(seasonLookupPrefix);
-      const extraList = enrichedEpisodesBySeasonKey.get(seasonLookupPrefix) ?? [];
-      for (const extra of extraList) {
-        if (seenEpisodeNumsInState.has(extra.episodeNumber)) continue;
-        if (!extra.info.airDate) continue;
-        const nsKey = mediaNamespaceKey(title.type, title.tmdbId);
-        const alreadyObtained = unifiedObtainedEpisodeKeys.has(
-          `${nsKey}|s${season.seasonNumber}|e${extra.episodeNumber}`,
-        );
-        const code = `S${String(season.seasonNumber).padStart(2, "0")}E${String(
-          extra.episodeNumber,
-        ).padStart(2, "0")}`;
-        addScheduledEpisode(
-          code,
-          extra.episodeNumber,
-          extra.info.airDate,
-          alreadyObtained,
-          extra.info.name ?? null,
-        );
-      }
-    }
-  }
-
-  for (const [dateStr, byShow] of scheduledGroupsByDate) {
-    const day = dayByIso.get(dateStr);
-    if (!day) continue;
-
-    // On Today (`offset === 0`), avoid duplicating titles that already produced a `landed` or `attention` card today
-    const alreadyReportedToday = new Set<string>();
-    if (day.isToday) {
-      for (const item of day.landed) {
-        if (item.tmdbId != null) {
-          alreadyReportedToday.add(mediaNamespaceKey(item.mediaType, item.tmdbId));
-        }
-      }
-      for (const item of day.attention) {
-        if (item.tmdbId != null) {
-          alreadyReportedToday.add(mediaNamespaceKey(item.mediaType, item.tmdbId));
-        }
-      }
-    }
-
-    for (const [groupKey, group] of byShow) {
-      const nsKey = mediaNamespaceKey(group.mediaType, group.tmdbId);
-      if (day.isToday && alreadyReportedToday.has(nsKey)) {
-        continue;
-      }
-      const collapsed = group.isMovie ? [] : collapseToRanges(group.codes);
-      const codeText = collapsed.join(" · ");
-      const singleCode = !group.isMovie && group.codes.length === 1 ? group.codes[0] : undefined;
-      const singleEpTitle = singleCode ? group.episodeTitleByCode.get(singleCode) : undefined;
-      const epTitleSuffix = singleEpTitle ? ` · ${singleEpTitle}` : "";
-      const allObtained = group.isMovie
-        ? group.movieObtained
-        : group.codes.length > 0 && group.codes.every((c) => group.obtainedByCode.get(c));
-      const anyScheduledObtained = group.isMovie
-        ? group.movieObtained
-        : group.codes.some((c) => Boolean(group.obtainedByCode.get(c)));
-
-      const label = group.isMovie
-        ? allObtained
-          ? "已入库"
-          : day.isToday
-            ? "今日院线 / 流媒体上映"
-            : "院线 / 流媒体上映"
-        : allObtained
-          ? `已入库 ${codeText}${epTitleSuffix}`
-          : day.isToday
-            ? `今日排期 · 更新 ${codeText}${epTitleSuffix}`
-            : `更新 ${codeText}${epTitleSuffix}`;
-
-      day.scheduled.push({
-        ...feedPosition(group.seasonNumber, group.codes),
-        key: `${dateStr}:sched:${groupKey}`,
-        tmdbId: group.tmdbId,
-        mediaType: group.mediaType,
-        title: group.title,
-        posterPath: group.posterPath,
-        label,
-        obtained: allObtained,
-        playable: anyScheduledObtained && group.anyPlayable,
-      });
-    }
-  }
+  populateReleaseCalendar({states: input.trackedStates, lookup: input.episodeAirDateLookup, days: dayByIso,
+    history, today: shanghaiDateIso(nowMs,0).dateIso, dateOf: shanghaiDateKeyFromIso});
 
   for (const day of days) {
     day.badgeCount = day.landed.length + day.attention.length + day.scheduled.length;
@@ -1275,13 +1019,13 @@ export async function getFeedPageData(): Promise<FeedPageData> {
   const eightDaysAgoIso = new Date(nowMs - 8 * 86_400_000).toISOString();
 
   // Unified account storage pool (`connectedStorageId: null`) — zero `?w=` workspace fragmentation
-  const [lib, feedNotifications, activeRuns, storedCollections, brainDocs, rawCachedEdition] =
+  const [lib, feedNotifications, activeRuns, storedCollections, brainDocs, rawCachedEdition, viewerFeed] =
     await Promise.all([
       getCinemaLibraryData(undefined),
       isAuth
         ? repo
             .listNotifications({
-              limit: 200,
+              limit: 10_000,
               accountId,
               connectedStorageId: null,
               since: eightDaysAgoIso,
@@ -1301,6 +1045,7 @@ export async function getFeedPageData(): Promise<FeedPageData> {
       isAuth && !demo
         ? repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY).catch(() => null)
         : Promise.resolve(null),
+      isAuth && !demo ? readViewerFeedDigest(repo,accountId).catch(() => null) : null,
     ]);
 
   const { driveLabelById, driveBrandById, driveBrandByNickname } = buildNotificationDriveLookups(lib.rawStorages);
@@ -1398,6 +1143,7 @@ export async function getFeedPageData(): Promise<FeedPageData> {
 
   const activeRunTmdbKeys = new Set<string>();
   for (const r of activeRuns) {
+    if (!isUserVisibleWorkflowKind(r.workflowRun.kind)) continue;
     activeRunTmdbKeys.add(mediaNamespaceKey(r.title.type, r.title.tmdbId));
   }
   for (const ip of lib.inProgress) {
@@ -1412,8 +1158,9 @@ export async function getFeedPageData(): Promise<FeedPageData> {
     driveLabelById,
     driveBrandById,
     driveBrandByNickname,
-    episodeAirDateLookup,
+    episodeAirDateLookup, nowMs,
   });
+  if (viewerFeed) mergeViewerTimeline(timelineDays,viewerFeed,lib.rawTrackedStates,shanghaiDateKeyFromIso);
 
   const collections = resolveCollectionLiveStatus(
     storedCollections,
@@ -1453,7 +1200,18 @@ export async function getFeedPageData(): Promise<FeedPageData> {
 
   const proactiveDoc = curationNotes(brainDocs.find((d) => d.id === "proactive")?.content ?? "");
 
+  // Lazy or locally refreshed editions may differ from the cached edition.
+  // Supply live availability independently so a refresh never swaps the user's selection.
+  const libraryStatus: NonNullable<FeedPageData["libraryStatus"]> = {};
+  for (const entry of lib.posterEntries) {
+    const key = mediaNamespaceKey(entry.type, entry.tmdbId);
+    if (isCinemaEntryPlayable(entry)) libraryStatus[key] = "playable";
+    else if (entry.airing || entry.state === "reserved") libraryStatus[key] = "acquiring";
+  }
+
   return {
+    activeMediaKeys: [...activeRunTmdbKeys],
+    libraryStatus,
     libraryCount: lib.libraryCount,
     hasSpaceAttention: lib.hasSpaceAttention,
     frozenDrives: lib.rawStorages.filter((drive) => drive.status === "frozen")

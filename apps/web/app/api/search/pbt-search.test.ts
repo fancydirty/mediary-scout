@@ -81,3 +81,31 @@ it("never widens a missing explicit drive and never claims a catalog match on un
   expect(provider).not.toHaveBeenCalled();
   expect((await search("千与千寻")).external).toEqual([]);
 });
+
+it("refreshes only the requested local keys without rerunning external search", async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 999999 }), async id => {
+    states.mockResolvedValue([local(id, 3), local(id, 2), local(id + 1, 1)]);
+    active.mockResolvedValue([{ tmdbId: id, type: "movie", status: "running" }]);
+    const url = new URL("https://example.test/api/search?w=disk");
+    url.searchParams.append("status", `movie:${id}`);
+    url.searchParams.append("status", `tv:${id}`);
+    const res = await GET(new NextRequest(url));
+    expect(await res.json()).toEqual([
+      { id: `movie:${id}`, inLibrary: false, acquisitionStatus: "running" },
+      { id: `tv:${id}`, inLibrary: true, libraryType: "anime", seasonNumbers: [2, 3] },
+    ]);
+    expect(provider).not.toHaveBeenCalled();
+    expect(states).toHaveBeenCalledWith(scope);
+    expect(active).toHaveBeenCalledWith("disk");
+  }), { numRuns: 12 });
+});
+
+it("never widens unknown drives or accepts unbounded local status batches", async () => {
+  const read = (query: string) => GET(new NextRequest("https://example.test/api/search?" + query));
+  expect((await read("status=movie:23&w=unknown")).status).toBe(404);
+  expect((await read("status=movie:0")).status).toBe(400);
+  expect((await read(Array.from({ length: 33 }, (_, i) => `status=movie:${i + 1}`).join("&"))).status).toBe(400);
+  expect(states).not.toHaveBeenCalled();
+  expect(active).not.toHaveBeenCalled();
+  expect(provider).not.toHaveBeenCalled();
+});

@@ -37,3 +37,38 @@ it("bounds UTF-8/JSON-escaped digest size and keeps idle output stable across cl
     expect(digest.landed.length).toBeLessThanOrEqual(35);
   }), { numRuns: 20 });
 });
+
+it("ages receipts out at Shanghai midnight but keeps a still-open gap until a second drive fills it", async () => {
+  const { createEpisodeStates } = await import("@media-track/workflow");
+  const repo = new InMemoryWorkflowRepository();
+  const accountId=DEFAULT_ACCOUNT_ID;
+  const now=Date.parse("2026-12-14T23:08:00+08:00");
+  const day=86_400_000;
+  const cutoff=Date.parse("2026-12-08T00:00:00+08:00");
+  const title={id:"series",tmdbId:99,title:"片库",originalTitle:"片库",type:"tv" as const,year:2026,aliases:[]};
+  const season={id:"s1",mediaTitleId:title.id,seasonNumber:1,status:"active" as const,qualityPreference:"any",storageDirectoryId:"root",
+    totalEpisodes:3,latestAiredEpisode:2,latestAiredSource:"metadata" as const};
+  const episodes=createEpisodeStates({trackedSeasonId:"s1",seasonNumber:1,totalEpisodes:3,latestAiredEpisode:2});
+  const copy={title,season,accountId,connectedStorageId:"first",episodes};
+  const list=vi.spyOn(repo,"listTrackedSeasonStates").mockResolvedValue([copy]);
+  const dates=[-1,0].map(offset=>new Date(cutoff+offset).toISOString());
+  const rows=dates.map((createdAt,i):NotificationEvent=>({id:"n"+i,workflowRunId:"r"+i,kind:"movie_init",title:"电影",body:"已入库",createdAt,
+    report:{tmdbId:i+1,titleName:"电影",mediaType:"movie",status:"acquired",seasonLabel:null,lines:[],newlyObtained:[],realMissing:[]}}));
+  rows.push({id:"gap",workflowRunId:"r3",kind:"no_coverage",title:title.title,body:"仍缺第 2 集",createdAt:dates[1]!,
+    report:{tmdbId:99,titleName:title.title,mediaType:"tv",status:"no_coverage",seasonLabel:"第 1 季",lines:["仍缺第 2 集"],newlyObtained:[],realMissing:["E02"]}});
+  const notices=vi.spyOn(repo,"listNotifications").mockResolvedValue(rows);
+  async function read(at:number,prev?:unknown) {
+    const payload = parseMobileFeedDigest((await loadPrimaryMobileSettings(repo,accountId,null,at,prev)).get(MOBILE_FEED_DIGEST_SETTING_KEY));
+    expect(payload).toBeTruthy();
+    return payload!;
+  }
+  const first=await read(now);
+  expect(first.landed.map(n=>n.id)).toEqual(["n1"]);
+  expect(first.attention.map(n=>n.id)).toEqual(["gap"]);
+  notices.mockResolvedValue([]);
+  const older=await read(now+11*day,first);
+  expect(older.landed).toEqual([]);
+  expect(older.attention.map(n=>n.id)).toEqual(["gap"]);
+  list.mockResolvedValue([copy,{...copy,connectedStorageId:"second",episodes:episodes.map(e=>({...e,obtained:e.airStatus==="aired"}))}]);
+  expect((await read(now+12*day,older)).attention).toEqual([]);
+});

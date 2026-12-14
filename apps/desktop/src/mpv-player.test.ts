@@ -34,6 +34,7 @@ class FakeMpvChild extends EventEmitter {
 
   reply(conn: net.Socket, msg: { command: unknown[]; request_id: number }, data?: unknown): void {
     if (conn.destroyed || conn.writableEnded) return;
+    if (msg.command[0] === "get_property" && msg.command[1] === "options/sid" && data === undefined) data = "auto";
     const ack = JSON.stringify({ error: "success", request_id: msg.request_id, data }) + "\n";
     if (msg.command[0] !== "quit" || this.ignoreTerm) {
       conn.write(ack);
@@ -374,7 +375,7 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
                 const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
                 buf = buf.slice(nl + 1);
                 commandsSeen.push(msg.command);
-                fakeChild!.reply(conn, msg, msg.command[0] === "get_property" && embedded ? [embedded] : undefined);
+                fakeChild!.reply(conn, msg, msg.command[1] === "track-list" && embedded ? [embedded] : undefined);
                 nl = buf.indexOf("\n");
               }
             });
@@ -391,7 +392,7 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
     await vi.waitFor(() => {
       const expected = [["sub-add", sub0, expectedEnglish, "English", "eng"]];
       if (expectedChinese) expected.push(["sub-add", sub1, expectedChinese, "中文字幕", "zh-Hant"]);
-      const ordered = preference === "zh" && expectedChinese ? expected.reverse() : expected;
+      const ordered = expectedChinese ? expected.reverse() : expected;
       expect(commandsSeen.filter(c => c[0] === "sub-add")).toEqual(ordered);
     });
 

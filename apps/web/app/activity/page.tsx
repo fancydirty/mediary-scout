@@ -54,7 +54,7 @@ async function ActivitySurface({ searchParams }: { searchParams: Promise<{ w?: s
         <h1 className="m2-display mx-auto mt-0 mb-6 w-full max-w-[860px] text-2xl font-semibold text-[var(--m2-ink)]">
           后台获取队列
         </h1>
-        <ActivityFeed storageId={workspace.activeStorageId} />
+        <ActivityFeed storageId={w || undefined} />
       </div>
     </CinemaShell>
   );

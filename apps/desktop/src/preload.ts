@@ -1,13 +1,8 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { DevicePreferences } from "./device-preferences.js";
+import type { MpvStructuredSubtitleRef } from "./mpv-subtitles.js";
 
-export interface DesktopMpvSubtitleRef {
-  id: string;
-  ext: string;
-  displayTitle: string;
-  language: string;
-  isDefault?: boolean;
-}
+export type DesktopMpvSubtitleRef = MpvStructuredSubtitleRef;
 
 export interface DesktopMpvQueueItem {
   url: string;

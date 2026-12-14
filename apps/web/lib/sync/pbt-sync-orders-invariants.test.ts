@@ -19,6 +19,7 @@ import {
   reconcileMediarySyncOrdersNow, runMediarySyncNow, setMediarySyncDriveMode, unlinkMediarySync, withMediarySyncAccountLock,
 } from "./index";
 import { localTicket } from "./acquisition-router";
+import { readViewerActivity } from "./viewer-activity";
 import { getAccountScopedSettings, resolveAgentModelConfig, queueCandidateSeries, queueCandidateTracking, queueReplaceForWork, enqueueMediaryUrgentReplaceRequests, executeMediarySyncAcquisition } from "../workflow-runtime";
 import { queueRemainingSeasons } from "../library-catalog";
 import { loadCueSyncTelemetrySection } from "../cue/sync-telemetry";
@@ -611,6 +612,9 @@ describe("Mediary sync group across real SQLite replicas", () => {
     expect(result).toMatchObject({ status: "dispatched_to_peer", peer: { label: a.label } });
     if (result.status !== "dispatched_to_peer") throw new Error("not dispatched");
     expect(await b.active()).toHaveLength(0);
+    const viewerRows = () => readViewerActivity(b.repo, b.accountId);
+    const beforeClaim = (await viewerRows())!.active;
+    expect(beforeClaim).toMatchObject([{ remote: true, status: "queued", queueLabel: "已派单" }]);
     const expectedOp = op === "replace" ? "replace" : `track_${op}`;
     expect(await foundTicket(b, result.ticketKey)).toMatchObject({ state: "queued", op: expectedOp });
     if (op === "remaining") expect((await foundTicket(b, result.ticketKey)).target.seasonNumbers).toEqual([1, 2, 3, 4, 5]);
@@ -643,8 +647,11 @@ describe("Mediary sync group across real SQLite replicas", () => {
     const published = parseMobileActiveRuns(JSON.parse(active!.envelopeJson).payload.value);
     const runId = (await a.active())[0]!.workflowRun.id;
     expect(published?.runs).toContainEqual(expect.objectContaining({ runId, phase: "queued", status: "queued" }));
+    expect((await viewerRows())?.active).toMatchObject([{ runId: beforeClaim[0]!.runId, status: "queued", queueLabel: "主设备排队中" }]);
+    expect(await readViewerActivity(a.repo, a.accountId)).toBeNull();
     await a.settle();
     expect(await b.cycle()).toMatchObject({ ok: true, status: { orders: [expect.objectContaining({ state: "done", message: "已完成获取" })] } });
+    expect((await viewerRows())?.active).toEqual([]);
     if (op === "movie") expect((await b.repo.listTrackedSeasonStates(b.accountId))[0]?.episodes).toMatchObject([{ obtained: true, verifiedFileIds: ["12345"] }]);
   });
 

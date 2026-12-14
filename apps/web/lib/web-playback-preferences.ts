@@ -2,7 +2,7 @@ const STORAGE_KEY = "mediary.webPlayer.subPrefs.v1";
 
 export type WebPlaybackPreferences = {
   speed: 1 | 1.25 | 1.5 | 2;
-  subtitles: "preferred" | "zh" | "off";
+  subtitles: "preferred" | "zh" | "hans" | "hant" | "bilingual" | "embedded" | "off";
   subtitleSize: "sm" | "md" | "lg";
   autoplayNext: boolean;
 };
@@ -33,7 +33,8 @@ function normalize(record: Record<string, unknown>): WebPlayerPreferences {
   const { speed, subtitles, size, autoplayNext, preferStyledAss, disabled } = record;
   return {
     speed: speed === 1.25 || speed === 1.5 || speed === 2 ? speed : 1,
-    subtitleLanguage: subtitles === "zh" ? "zh" : "preferred",
+    subtitleLanguage: subtitles === "zh" || subtitles === "hans" || subtitles === "hant" ||
+      subtitles === "bilingual" || subtitles === "embedded" ? subtitles : "preferred",
     size: size === "sm" || size === "lg" ? size : "md",
     autoplayNext: autoplayNext !== false,
     preferStyledAss: preferStyledAss !== false,
@@ -79,7 +80,7 @@ export function saveWebPlaybackPreferences(patch: Partial<WebPlaybackPreferences
     ...(subtitleSize !== undefined ? { size: subtitleSize } : {}),
     ...(subtitles !== undefined ? { disabled: subtitles === "off" } : {}),
     // Keep the last language so the existing player's subtitle toggle can restore it.
-    ...(subtitles === "preferred" || subtitles === "zh" ? { subtitles } : {}),
+    ...(subtitles !== undefined && subtitles !== "off" ? { subtitles } : {}),
   }));
 }
 

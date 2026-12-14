@@ -470,6 +470,7 @@ export function syncStateWriteStatement(row: SyncStateWrite, sqlite: boolean): S
 export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, UserRequestStore {
   getSyncStateRecord?(input: SyncStateKey): Promise<SyncStateRow | null>;
   listSyncStateRecords?(accountId: string): Promise<SyncStateRow[]>;
+  listSyncAcquisitionTickets?(accountId: string): Promise<SyncStateRow[]>;
   upsertSyncStateRecord?(row: SyncStateWrite): Promise<boolean>;
   markSyncStatePushed?(input: SyncStateReceipt): Promise<boolean>;
   /** Optionally replace the local vault config atomically with dropping its receipts. */
@@ -1220,6 +1221,11 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
   async listSyncStateRecords(accountId: string): Promise<SyncStateRow[]> {
     return [...this.syncStates.values()].filter(row => row.accountId === accountId).map(row => ({ ...row }));
+  }
+
+  async listSyncAcquisitionTickets(accountId: string): Promise<SyncStateRow[]> {
+    return [...this.syncStates.values()].filter(row => row.accountId === accountId &&
+      row.coll === "lease" && row.logicalKey.startsWith("acquire:")).map(row => ({ ...row }));
   }
 
   async upsertSyncStateRecord({ expectedLocalHash, ...row }: SyncStateWrite): Promise<boolean> {

@@ -2,10 +2,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
-import type { ActivityActiveRun } from "../lib/activity-view";
-
-// The activity island is the single polling owner. The feed reuses its current snapshot.
-export const ActiveRunsContext = createContext<readonly ActivityActiveRun[]>([]);
+import { ACTIVITY_REFRESH_EVENT } from "../lib/activity-poll";
 
 export interface MediaSheetTarget {
   tmdbId: number;
@@ -26,17 +23,15 @@ interface CinemaOverlayContextValue {
   searchInitialQuery: string;
   openSearch: (initialQuery?: string) => void;
   closeSearch: () => void;
-  refreshActivity: () => void;
+  refreshActivity: (requestKey?: string) => void;
   showToast: (message: string) => void;
 }
 
 const CinemaOverlayContext = createContext<CinemaOverlayContextValue | null>(null);
 
-export const ACTIVITY_REFRESH_EVENT = "mediary:activity-refresh";
-
-export function dispatchActivityRefresh(): void {
+export function dispatchActivityRefresh(requestKey?: string): void {
   if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent(ACTIVITY_REFRESH_EVENT));
+    window.dispatchEvent(new CustomEvent(ACTIVITY_REFRESH_EVENT, { detail: { requestKey } }));
   }
 }
 
@@ -210,10 +205,6 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
     if (toastTimer.current) clearTimeout(toastTimer.current);
   }, []);
 
-  const refreshActivity = useCallback(() => {
-    dispatchActivityRefresh();
-  }, []);
-
   const showToast = useCallback((message: string) => {
     setToastMsg(message);
     if (toastTimer.current) clearTimeout(toastTimer.current);
@@ -285,7 +276,7 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
         searchInitialQuery,
         openSearch,
         closeSearch,
-        refreshActivity,
+        refreshActivity: dispatchActivityRefresh,
         showToast,
       }}
     >

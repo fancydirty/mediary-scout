@@ -33,7 +33,7 @@ export function makeProgressSink(input: {
   const now = input.now ?? (() => new Date().toISOString());
   const needed = input.neededHint ?? 0;
   let percent = 0;
-  let obtained = 0;
+  const verified = new Set<string>();
   let currentPhase: AgentPhase | null = null;
   let stepsInPhase = 0;
 
@@ -80,6 +80,15 @@ export function makeProgressSink(input: {
 
   return (event: AgentToolEvent) => {
     if (event.stage === "end") {
+      // The sandbox validates every binding atomically. An intent, a rejected
+      // mark, or an unbound legacy code does not verify a playable file.
+      if (event.toolName === "markObtained" && event.ok && Array.isArray(event.args.episodes)) {
+        for (const binding of event.args.episodes) {
+          const code = binding?.code;
+          if (typeof code === "string" && code.trim() && code !== "MOVIE" &&
+              Array.isArray(binding.videoFileIds) && binding.videoFileIds.length) verified.add(code);
+        }
+      }
       for (const [key, item] of inFlight) {
         if (item.toolName === event.toolName) {
           inFlight.delete(key);
@@ -93,7 +102,7 @@ export function makeProgressSink(input: {
           phase: active.phase,
           percent,
           updatedAt: now(),
-          ...(needed > 0 ? { obtained, needed } : {}),
+          ...(needed > 0 ? { obtained: verified.size, needed } : {}),
         });
         return;
       }
@@ -102,7 +111,7 @@ export function makeProgressSink(input: {
       }
       const endSubFraction =
         event.phase === "mark" && needed > 0
-          ? obtained / needed
+          ? verified.size / needed
           : event.phase === currentPhase && stepsInPhase > 0
             ? stepsInPhase / (stepsInPhase + 2)
             : 0;
@@ -112,7 +121,7 @@ export function makeProgressSink(input: {
         phase: event.phase,
         percent,
         updatedAt: now(),
-        ...(needed > 0 ? { obtained, needed } : {}),
+        ...(needed > 0 ? { obtained: verified.size, needed } : {}),
       });
       return;
     }
@@ -132,35 +141,20 @@ export function makeProgressSink(input: {
       });
     }
 
-    if (event.toolName === "markObtained") {
-      const codes = Array.isArray(event.args.codes) ? event.args.codes : [];
-      const episodeCodes = Array.isArray(event.args.episodes)
-        ? event.args.episodes.map((episode) =>
-            episode && typeof episode === "object" ? (episode as { code?: unknown }).code : undefined,
-          )
-        : [];
-      const uniqueEpisodes = new Set(
-        [...codes, ...episodeCodes].filter(
-          (code): code is string => typeof code === "string" && code.trim().length > 0 && code !== "MOVIE",
-        ),
-      );
-      obtained += uniqueEpisodes.size;
-    }
-
     if (event.phase !== currentPhase) {
       currentPhase = event.phase;
       stepsInPhase = 0;
     }
     stepsInPhase += 1;
     const subFraction =
-      event.phase === "mark" && needed > 0 ? obtained / needed : stepsInPhase / (stepsInPhase + 2);
+      event.phase === "mark" && needed > 0 ? verified.size / needed : stepsInPhase / (stepsInPhase + 2);
     percent = Math.max(percent, phaseProgress(event.phase, subFraction));
     enqueueWrite({
       activity: event.activity,
       phase: event.phase,
       percent,
       updatedAt: now(),
-      ...(needed > 0 ? { obtained, needed } : {}),
+      ...(needed > 0 ? { obtained: verified.size, needed } : {}),
     });
   };
 }

@@ -59,6 +59,7 @@ import {
   type MpvStructuredSubtitleRef,
   type MpvUiEvent,
 } from "./mpv-player.js";
+import { sanitizeSubtitleRefs } from "./mpv-subtitles.js";
 
 let serverProc: ChildProcess | null = null;
 let serverBaseUrl: string | null = null;
@@ -213,8 +214,6 @@ function registerDevicePreferenceIpcHandlers(): void {
   });
 }
 
-const ALLOWED_SUBTITLE_EXTS = new Set(["srt", "ass", "ssa", "vtt", "sup"]);
-const VALID_SUBTITLE_ID_RE = /^(?:lsub_[a-fA-F0-9]{16,64}|dsub_[A-Za-z0-9_-]{16,512})$/;
 const MAX_SUBTITLE_BYTES = 20 * 1024 * 1024;
 let playRequestSeq = 0;
 
@@ -244,25 +243,6 @@ function filterAllowedMpvHeaders(raw: unknown): Record<string, string> | undefin
     if (count >= 8) break;
   }
   return count > 0 ? out : undefined;
-}
-
-function sanitizeSubtitleRefs(raw: unknown): MpvStructuredSubtitleRef[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const out: MpvStructuredSubtitleRef[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.id !== "string" || !VALID_SUBTITLE_ID_RE.test(rec.id)) continue;
-    out.push({
-      id: rec.id,
-      ext: typeof rec.ext === "string" ? rec.ext : "srt",
-      displayTitle: typeof rec.displayTitle === "string" ? rec.displayTitle.slice(0, 120) : "",
-      language: typeof rec.language === "string" ? rec.language.slice(0, 24) : "und",
-      ...(typeof rec.isDefault === "boolean" ? { isDefault: rec.isDefault } : {}),
-    });
-    if (out.length >= 12) break;
-  }
-  return out.length > 0 ? out : undefined;
 }
 
 function isAllowedMediaType(raw: unknown): raw is "movie" | "tv" | "anime" {
@@ -362,9 +342,7 @@ function prefetchSubtitlesForMpv(
   let previous = Promise.resolve(true);
   const ordered = orderMpvSubtitles(subs, preference);
   for (const [i, sub] of ordered.entries()) {
-    const ext = sub.ext.toLowerCase().replace(/^\./, "");
-    if (!VALID_SUBTITLE_ID_RE.test(sub.id) || !ALLOWED_SUBTITLE_EXTS.has(ext)) continue;
-    const localPath = path.join(dir, `${String(i).padStart(2, "0")}.${ext}`);
+    const localPath = path.join(dir, `${String(i).padStart(2, "0")}.${sub.ext}`);
     const ready = previous.then(async () => {
       if (cancel.signal.aborted) return false;
       const res = await net.fetch(`${base}api/subtitles/${encodeURIComponent(sub.id)}`, {
@@ -380,8 +358,7 @@ function prefetchSubtitlesForMpv(
       writeFileSync(localPath, Buffer.from(arr), { mode: 0o600 });
       return true;
     }).catch(() => false);
-    files.push({ localPath, ready, displayTitle: sub.displayTitle || `字幕 ${i + 1}`,
-      language: sub.language || "und", isDefault: !!sub.isDefault });
+    files.push({ ...sub, localPath, ready, displayTitle: sub.displayTitle || `字幕 ${i + 1}` });
     previous = ready;
   }
   return { files, cleanup };

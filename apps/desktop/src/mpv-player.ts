@@ -33,23 +33,16 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { DevicePreferences } from "./device-preferences.js";
+import {
+  CHINESE_SUBTITLE_LANGUAGES,
+  embeddedSubtitles,
+  orderMpvSubtitles,
+  selectedMpvSubtitle,
+  type MpvLocalSubtitleFile,
+  type MpvStructuredSubtitleRef,
+} from "./mpv-subtitles.js";
 
-export interface MpvLocalSubtitleFile {
-  localPath: string;
-  /** Main-process only. A missing track must never hold up playback. */
-  ready?: Promise<boolean>;
-  displayTitle: string;
-  language: string;
-  isDefault?: boolean;
-}
-
-export interface MpvStructuredSubtitleRef {
-  id: string;
-  ext: string;
-  displayTitle: string;
-  language: string;
-  isDefault?: boolean;
-}
+export { orderMpvSubtitles, type MpvLocalSubtitleFile, type MpvStructuredSubtitleRef };
 
 export interface MpvQueueTrack {
   url: string;
@@ -156,26 +149,7 @@ const STDERR_RING_MAX_CHARS = 4096;
 const DEFAULT_MAX_URL_REFRESH_RETRIES = 3;
 // Headers that MUST NEVER be forwarded to mpv (FFmpeg persists custom headers across 302 CDN redirects!)
 const BLOCKED_IPC_HEADERS = new Set(["authorization", "cookie", "host"]);
-const CHINESE_SUBTITLE_LANGUAGES = ["zh", "chi", "zho", "cmn", "yue", "chs", "cht"];
 type MpvPlaybackPreferences = Pick<DevicePreferences, "speed" | "subtitles" | "subtitleSize">;
-
-function isChineseSubtitle(language: unknown): boolean {
-  if (typeof language !== "string") return false;
-  const [primary = ""] = language.trim().toLowerCase().split(/[-_]/, 1);
-  return CHINESE_SUBTITLE_LANGUAGES.includes(primary);
-}
-
-export function orderMpvSubtitles<T extends { language: string; isDefault?: boolean }>(
-  subtitles: readonly T[],
-  preference: DevicePreferences["subtitles"],
-): T[] {
-  return [...subtitles].sort((a, b) => {
-    const languageOrder = preference === "zh"
-      ? Number(isChineseSubtitle(b.language)) - Number(isChineseSubtitle(a.language))
-      : 0;
-    return languageOrder || Number(!!b.isDefault) - Number(!!a.isDefault);
-  });
-}
 
 function defaultIsExecutable(candidate: string): boolean {
   try {
@@ -493,10 +467,13 @@ export function buildMpvArgs(input: {
     "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,rw_timeout=10000000,multiple_requests=1",
     "--tls-verify=yes",
     "--sub-codepage=auto",
+    "--sub-auto=no",
+    "--secondary-sid=no",
     "--sub-ass-force-margins=yes",
     ...(preferences ? [`--speed=${preferences.speed}`] : []),
     ...(subtitleScale !== 1 ? [`--sub-scale=${subtitleScale}`] : []),
-    ...(preferences?.subtitles === "zh" ? [`--slang=${CHINESE_SUBTITLE_LANGUAGES.join(",")}`] : []),
+    ...(preferences && ["zh", "hans", "hant", "bilingual"].includes(preferences.subtitles)
+      ? [`--slang=${CHINESE_SUBTITLE_LANGUAGES.join(",")}`] : []),
     ...(preferences?.subtitles === "off" ? ["--sid=no"] : []),
     `--user-agent=${ua}`,
     `--input-ipc-server=${input.ipcPath}`,
@@ -531,6 +508,7 @@ export type MpvLineMutationKind =
 export function applyMpvIpcMessage(state: MpvSessionState, msg: MpvIpcMessage): MpvLineMutationKind {
   if (msg.event === "file-loaded") {
     state.fileLoaded = true;
+    state.eofReached = false;
     state.endFileReason = null;
     return "file_loaded";
   }
@@ -538,6 +516,8 @@ export function applyMpvIpcMessage(state: MpvSessionState, msg: MpvIpcMessage): 
   if (msg.event === "end-file") {
     const reason = typeof msg.reason === "string" ? msg.reason : "unknown";
     state.endFileReason = reason;
+    // mpv can emit eof-reached=true just before a fatal output/stream
+    // error. Only the final end-file reason can confirm EOF and advance.
     if (reason === "eof") {
       state.eofReached = true;
       return "eof";
@@ -559,10 +539,6 @@ export function applyMpvIpcMessage(state: MpvSessionState, msg: MpvIpcMessage): 
     if (msg.name === "duration" && typeof msg.data === "number" && Number.isFinite(msg.data)) {
       state.durationSeconds = Math.max(0, msg.data);
       return "position";
-    }
-    if (msg.name === "eof-reached" && typeof msg.data === "boolean") {
-      state.eofReached = msg.data;
-      return msg.data ? "eof" : "none";
     }
     if (msg.name === "pause" && typeof msg.data === "boolean") {
       const wasPaused = state.paused;
@@ -1262,6 +1238,8 @@ export class MpvPlayerManager {
     let lastObservedPos = -1;
     let subtitlesAttached = false;
     let subtitleLoad = 0;
+    let manualSubtitle: string | null | undefined;
+    let watchSubtitle: ((tracks: unknown) => void) | undefined;
     let urlRefreshRetries = 0;
     const maxRetries = options.maxUrlRefreshRetries ?? DEFAULT_MAX_URL_REFRESH_RETRIES;
 
@@ -1316,47 +1294,57 @@ export class MpvPlayerManager {
       const load = ++subtitleLoad;
       const current = () => load === subtitleLoad && track === activeTrack &&
         !abortController.signal.aborted && ipc.connected && !session.endedEventEmitted;
-      let selected = false;
-      if (subtitlePreference === "zh") {
-        // Keep an embedded Chinese track before considering downloaded alternatives.
-        const tracks = await ipc.sendCommand(["get_property", "track-list"], 2_000).catch(() => undefined);
+      const tracks = await ipc.sendCommand(["get_property", "track-list"], 2_000).catch(() => undefined);
+      if (!current()) return;
+      const locals = track.localSubtitles ?? [];
+      const choices = orderMpvSubtitles([...embeddedSubtitles(tracks), ...locals], subtitlePreference);
+      const identity = (sub: (typeof choices)[number]) => "sid" in sub ? sub.identity : sub.localPath;
+      const matches = manualSubtitle ? choices.filter(s => identity(s) === manualSubtitle) : [];
+      const restore = matches.length === 1 ? matches[0] : undefined;
+      if (restore) choices.unshift(...choices.splice(choices.indexOf(restore), 1));
+      else if (manualSubtitle) manualSubtitle = undefined;
+      const retained = manualSubtitle;
+      let automatic = selectedMpvSubtitle(tracks) ?? null;
+      watchSubtitle = (updated) => {
         if (!current()) return;
-        if (Array.isArray(tracks)) {
-          const chineseTracks = (tracks as {
-            type?: unknown; id?: number; lang?: unknown; selected?: boolean; default?: boolean;
-          }[]).filter(t => t?.type === "sub" && Number.isInteger(t.id) && isChineseSubtitle(t.lang));
-          selected = chineseTracks.some(t => t.selected === true);
-          const choice = chineseTracks.find(t => t.default === true) ?? chineseTracks[0];
-          if (!selected && choice) {
-            selected = await ipc.sendCommand(["set_property", "sid", choice.id], 2_000)
+        const selected = selectedMpvSubtitle(updated);
+        if (selected !== undefined) manualSubtitle = selected === automatic ? retained : selected;
+      };
+      let decided = retained === null;
+      for (const [i, sub] of choices.entries()) {
+        if (!current()) return;
+        if (subtitlePreference === "off" && sub !== restore) decided = true;
+        if ("sid" in sub && (decided || sub.selected)) {
+          decided = true;
+          continue;
+        }
+        if ("ready" in sub && !(await sub.ready.catch(() => false))) continue;
+        if (!current()) return;
+        if (!decided) {
+          // mpv's sid reports a number even in automatic mode. options/sid
+          // stays "auto" until a person picks a track (or explicitly turns it
+          // off). Check after every download, right before changing selection.
+          const mode = await ipc.sendCommand(["get_property", "options/sid"], 2_000).catch(() => null);
+          if (!current()) return;
+          decided = mode !== (subtitlePreference === "off" ? false : "auto");
+        }
+        if ("sid" in sub) {
+          if (!decided) {
+            automatic = sub.identity;
+            decided = await ipc.sendCommand(["set_property", "sid", sub.sid], 2_000)
               .then(() => true, () => false);
           }
+          continue;
         }
+        const safeTitle = sanitizeMpvHeaderValue(sub.displayTitle || `字幕 ${i + 1}`);
+        const safeLang = sanitizeMpvHeaderValue(sub.language || "und");
+        if (!decided) automatic = sub.localPath;
+        const added = await ipc.sendCommand([
+          "sub-add", sub.localPath, decided ? "auto" : "select", safeTitle, safeLang,
+        ], 3_000).then(() => true, () => false);
+        if (added) decided = true;
       }
-
-      const locals = subtitlePreference === "zh"
-        ? orderMpvSubtitles(track.localSubtitles ?? [], subtitlePreference)
-        : track.localSubtitles ?? [];
-      if (locals.length > 0) {
-        const hasExplicitDefault = locals.some(s => s.isDefault);
-        for (let i = 0; i < locals.length; i++) {
-          const sub = locals[i]!;
-          if (!current()) return;
-          if (sub.ready && !(await sub.ready)) continue;
-          if (!current()) return;
-          const preferred = (subtitlePreference === "zh" && isChineseSubtitle(sub.language)) ||
-            sub.isDefault || !hasExplicitDefault;
-          const flag = subtitlePreference !== "off" && !selected && preferred ? "select" : "auto";
-          const safeTitle = sanitizeMpvHeaderValue(sub.displayTitle || `字幕 ${i + 1}`);
-          const safeLang = sanitizeMpvHeaderValue(sub.language || "und");
-          const added = await ipc
-            .sendCommand(["sub-add", sub.localPath, flag, safeTitle, safeLang], 3_000)
-            .then(() => true, () => false);
-          if (flag === "select" && added) selected = true;
-        }
-        return;
-      }
-
+      if (locals.length) return;
       for (const subUrl of track.subtitleUrls ?? []) {
         if (!current()) return;
         if (isAllowedMpvMediaUrl(subUrl)) {
@@ -1374,6 +1362,14 @@ export class MpvPlayerManager {
       if (ipc.connected) {
         void ipc.sendCommand(["quit"], 1_000).catch(() => undefined);
       }
+    };
+
+    // sid is a per-file track number. Even a refreshed stream for this
+    // episode may have different tracks in a different order.
+    const resetSubtitleTracks = async () => {
+      const off = manualSubtitle === null || subtitlePreference === "off";
+      await ipc.sendCommand(["set_property", "sid", off ? "no" : "auto"], 3_000);
+      await ipc.sendCommand(["set_property", "secondary-sid", "no"], 3_000);
     };
 
     const attemptStreamRecovery = async () => {
@@ -1405,6 +1401,7 @@ export class MpvPlayerManager {
           ["set_property", "start", shouldReset ? "none" : String(resumePos)],
           3_000,
         );
+        await resetSubtitleTracks();
         await ipc.sendCommand(["loadfile", freshUrl, "replace"], 5_000);
       } catch {
         failStreamAndQuit("桌面播放器重试加载片源失败，请重试或选择其他片源。");
@@ -1415,6 +1412,7 @@ export class MpvPlayerManager {
 
     ipc.onEvent((msg) => {
       if (this.session?.id !== sessionId || session.endedEventEmitted) return;
+      if (msg.event === "property-change" && msg.name === "track-list") watchSubtitle?.(msg.data);
       const kind = applyMpvIpcMessage(state, msg);
       if (kind === "file_loaded") {
         advancingTrack = false;
@@ -1478,6 +1476,7 @@ export class MpvPlayerManager {
               session.finalFlushPromise = null;
               session.endedEventEmitted = false;
               subtitlesAttached = false;
+              manualSubtitle = undefined;
               urlRefreshRetries = 0;
               progressAnchorAtMs = 0;
               progressAnchorPos = -1;
@@ -1503,12 +1502,8 @@ export class MpvPlayerManager {
                   ["set_property", "start", nextShouldReset ? "none" : String(Math.floor(nextResolved.track.startSeconds!))],
                   3_000,
                 );
-                if (subtitlePreference !== "preferred") {
-                  await ipc.sendCommand(["set_property", "sid", subtitlePreference === "off" ? "no" : "auto"], 3_000);
-                  if (subtitlePreference === "off") {
-                    await ipc.sendCommand(["set_property", "secondary-sid", "no"], 3_000);
-                  }
-                }
+                await ipc.sendCommand(["set_property", "sub-delay", 0], 3_000);
+                await resetSubtitleTracks();
                 await ipc.sendCommand(["loadfile", nextResolved.track.url, "replace"], 5_000);
                 return;
               } catch {
@@ -1595,8 +1590,7 @@ export class MpvPlayerManager {
       await ipc.sendCommand(["observe_property", 2, "duration"]);
       await ipc.sendCommand(["observe_property", 3, "pause"]);
       await ipc.sendCommand(["observe_property", 4, "seeking"]);
-      await ipc.sendCommand(["observe_property", 5, "eof-reached"]);
-      await ipc.sendCommand(["observe_property", 6, "track-list"]);
+      await ipc.sendCommand(["observe_property", 5, "track-list"]);
 
       // Set title, resume point (with 5s tail guard), and safe headers over IPC (ZERO argv leakage!)
       await ipc.sendCommand([

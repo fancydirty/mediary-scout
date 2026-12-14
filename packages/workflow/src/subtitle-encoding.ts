@@ -15,6 +15,21 @@
  */
 
 import chardet from "chardet";
+import {
+  repairSubtitleMojibake,
+  repairSubtitleMojibakeDetailed,
+  type SubtitleMojibakeKind,
+  type SubtitleMojibakeRepairResult,
+  type SubtitleMojibakeRepairStats,
+} from "./subtitle-mojibake.js";
+
+export {
+  repairSubtitleMojibake,
+  repairSubtitleMojibakeDetailed,
+  type SubtitleMojibakeKind,
+  type SubtitleMojibakeRepairResult,
+  type SubtitleMojibakeRepairStats,
+};
 
 const CHARDET_TO_WHATWG: Record<string, string> = {
   "utf-8": "utf-8",
@@ -198,10 +213,10 @@ export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string)
 
   // 1. Explicit BOM
   if (rawBytes.byteLength >= 2 && rawBytes[0] === 0xff && rawBytes[1] === 0xfe) {
-    return new TextDecoder("utf-16le").decode(rawBytes.subarray(2)).replace(/^\uFEFF/, "");
+    return repairSubtitleMojibake(new TextDecoder("utf-16le").decode(rawBytes.subarray(2)).replace(/^\uFEFF/, ""));
   }
   if (rawBytes.byteLength >= 2 && rawBytes[0] === 0xfe && rawBytes[1] === 0xff) {
-    return new TextDecoder("utf-16be").decode(rawBytes.subarray(2)).replace(/^\uFEFF/, "");
+    return repairSubtitleMojibake(new TextDecoder("utf-16be").decode(rawBytes.subarray(2)).replace(/^\uFEFF/, ""));
   }
   const utf8Start =
     rawBytes.byteLength >= 3 &&
@@ -218,7 +233,7 @@ export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string)
     const utf16 = detectBomlessUtf16(body);
     if (utf16) {
       const decoded = tryFatalDecode(body, utf16);
-      if (decoded !== null) return decoded;
+      if (decoded !== null) return repairSubtitleMojibake(decoded);
     }
 
     // ISO-2022-JP consists of 7-bit ASCII bytes with ESC $ B / ESC ( B sequences,
@@ -229,9 +244,9 @@ export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string)
     }
   }
 
-  // 3. Strict fatal UTF-8
+  // 3. Strict fatal UTF-8 (also conservatively repairs Big5-decoded-as-GB18030 UTF-8 mojibake)
   const asUtf8 = tryFatalDecode(body, "utf-8");
-  if (asUtf8 !== null) return asUtf8;
+  if (asUtf8 !== null) return repairSubtitleMojibake(asUtf8);
 
   const hintLabel = resolveFilenameHintLabel(fileNameHint);
 
@@ -271,7 +286,7 @@ export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string)
               hintDecoded !== null &&
               (!latinOverExplicitCjkHint || /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(hintDecoded))
             ) {
-              return hintDecoded;
+              return hintLabel === "gb18030" ? repairSubtitleMojibake(hintDecoded) : hintDecoded;
             }
           }
         }
@@ -285,10 +300,12 @@ export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string)
           const gbSample = tryFatalDecode(sample, "gb18030", truncated);
           if (gbSample !== null && shouldPreferGb18030OverLatin(sample, sampleDecoded, gbSample)) {
             const gbDecoded = tryFatalDecode(body, "gb18030");
-            if (gbDecoded !== null) return gbDecoded;
+            if (gbDecoded !== null) return repairSubtitleMojibake(gbDecoded);
           }
         }
-        return tryFatalDecode(body, candidate.label);
+        const decoded = tryFatalDecode(body, candidate.label);
+        if (decoded === null) return null;
+        return candidate.label === "gb18030" ? repairSubtitleMojibake(decoded) : decoded;
       };
 
       for (const candidate of ranked) {
@@ -310,9 +327,11 @@ export function decodeSubtitleBytes(rawBytes: Uint8Array, fileNameHint?: string)
   // 5. Short snippet (< 24 bytes) or low-confidence fallback: honor explicit filename hint if fatal-valid
   if (hintLabel) {
     const hintDecoded = tryFatalDecode(body, hintLabel);
-    if (hintDecoded !== null) return hintDecoded;
+    if (hintDecoded !== null) {
+      return hintLabel === "gb18030" ? repairSubtitleMojibake(hintDecoded) : hintDecoded;
+    }
   }
 
   // 6. Safe fallback for Chinese subtitle archives
-  return new TextDecoder("gb18030").decode(body).replace(/^\uFEFF/, "");
+  return repairSubtitleMojibake(new TextDecoder("gb18030").decode(body).replace(/^\uFEFF/, ""));
 }

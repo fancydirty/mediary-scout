@@ -102,8 +102,13 @@ describe("Mediary Sync runtime", () => {
         workflowRun: { kind: "type2_init", finishedAt: null, trackedSeasonId: season.id, startedAt: run.finishedAt ?? iso(-30_000), auditEvents: [], ...run },
         resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: notices });
     };
-    await save(42, "落盘剧", { id: "notice-run", status: "succeeded", finishedAt: iso(-13 * 86_400_000) }, [{
-      id: "landed-test", workflowRunId: "notice-run", kind: "season_updated", title: "落盘剧", body: "新增一集", createdAt: iso(-13 * 86_400_000),
+    await save(41, "上周的剧", { id: "expired", status: "succeeded", finishedAt: iso(-13 * 86_400_000) }, [{
+      id: "expired-receipt", workflowRunId: "expired", kind: "season_updated", title: "上周的剧", body: "新增一集", createdAt: iso(-13 * 86_400_000),
+      report: { tmdbId: 41, mediaType: "tv", titleName: "上周的剧", seasonLabel: "第 1 季", status: "airing", lines: [],
+        newlyObtained: ["S01E01"], realMissing: [] },
+    }]);
+    await save(42, "落盘剧", { id: "notice-run", status: "succeeded", finishedAt: iso(-6 * 86_400_000) }, [{
+      id: "landed-test", workflowRunId: "notice-run", kind: "season_updated", title: "落盘剧", body: "新增一集", createdAt: iso(-6 * 86_400_000),
       report: { tmdbId: 42, mediaType: "anime", titleName: "落盘剧", seasonLabel: "第 1 季", status: "airing", lines: ["新增 1 集"],
         newlyObtained: ["S01E01"], realMissing: [], fileCount: 1, totalBytes: 2 * 1000 ** 3, driveLabels: ["123"] },
     }]);
@@ -144,7 +149,12 @@ describe("Mediary Sync runtime", () => {
       attention: [{ id: "drive_frozen:123:home-drive", kind: "drive_frozen", driveLabel: "家里云盘" },
         { id: "failed-test", kind: "transfer_failed", titleKey: "tv:43", driveKey: "123:home-drive" }],
       landed: [{ id: "landed-test", titleKey: "tv:42", seasonNumber: 1, episodeNumber: 1, posterPath: "/poster.jpg", backdropPath: "/registered.jpg", driveLabels: ["123"], sizeLabel: expect.stringMatching(/^约 .* GB$/) }],
-      scheduled: [{ titleKey: "tv:44", seasonNumber: 1, episodeNumber: 2, dateIso: "2026-03-14", label: "更新 S01E02 · 回家", obtained: false }],
+      // The fixture includes an already_current receipt, yet E01 is aired and absent.
+      // It must remain distinct from the upcoming confirmed schedule for E02.
+      scheduled: [
+        { titleKey: "tv:44", seasonNumber: 1, episodeNumber: 1, dateIso: "2026-03-11", outcome: true, label: "S01E01 · 已播，等待获取", obtained: false },
+        { titleKey: "tv:44", seasonNumber: 1, episodeNumber: 2, dateIso: "2026-03-14", label: "更新 S01E02 · 回家", obtained: false },
+      ],
     });
     expect((await mobile.getLocalRecord("drive", "123:home-drive"))?.envelope.payload?.frozen).toBe(true);
     expect(await mobileRuns()).toMatchObject({ updatedAt: iso(-1000), runs: [

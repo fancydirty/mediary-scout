@@ -156,7 +156,15 @@ export async function POST(request: NextRequest) {
   const allowedSeasons = allowedSeasonsParsed.value;
   const rawEpisodeCode = typeof body["episodeCode"] === "string" ? body["episodeCode"].trim() : "";
   const targetEpisodeCode = rawEpisodeCode && rawEpisodeCode !== "auto" ? rawEpisodeCode : undefined;
-  const episodeNumber = parsePositiveInt(body["episodeNumber"] ?? /^S\d+E(\d+)$/i.exec(rawEpisodeCode)?.[1]);
+  const matchEpisodeCode = typeof body["matchEpisodeCode"] === "string" ? body["matchEpisodeCode"] : undefined;
+  if (body["matchEpisodeCode"] !== undefined) {
+    const match = /^S(\d{2,})E(\d{2,})$/.exec(matchEpisodeCode ?? "");
+    if (!match || !Number.isSafeInteger(Number(match[2])) || Number(match[2]) < 1 || Number(match[1]) !== seasonNumber ||
+        mediaType === "movie" || targetEpisodeCode) {
+      return NextResponse.json({ error: "无效的字幕目标集" }, { status:400, headers:SUBTITLE_NO_STORE });
+    }
+  }
+  const episodeNumber = parsePositiveInt(body["episodeNumber"] ?? /^S\d+E(\d+)$/i.exec(matchEpisodeCode ?? rawEpisodeCode)?.[1]);
   const subtitleCfg = await getAccountSubtitleConfig(getAccountScopedSettings(auth.accountId));
   const provider = createSubtitleProviderFromConfig({
     ...subtitleCfg, tmdbId, mediaType, signal: request.signal,
@@ -201,6 +209,7 @@ export async function POST(request: NextRequest) {
       ...(allowedSeasons ? { allowedSeasons } : {}),
       ...(seasonNumber !== null ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),
       ...(targetEpisodeCode ? { targetEpisodeCode } : {}),
+      ...(matchEpisodeCode ? { matchEpisodeCode } : {}),
     });
   } catch (err) {
     return NextResponse.json(

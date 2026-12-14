@@ -104,9 +104,9 @@ function renderVttCues(cues: VttCue[]): string {
   return out.join("\n");
 }
 
-function srtToWebVtt(raw: string): string {
+function readSrtCues(raw: string): VttCue[] {
   const normalized = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trim();
-  if (!normalized) return "WEBVTT\n\n";
+  if (!normalized) return [];
 
   // Split on blank OR whitespace-only separator lines (`\n   \n` is common in Assrt Windows SRTs)
   const blocks = normalized.split(/\n[ \t]*\n+/);
@@ -152,12 +152,12 @@ function srtToWebVtt(raw: string): string {
     });
   }
 
-  return renderVttCues(cues);
+  return cues;
 }
 
-function assToWebVtt(raw: string): string {
+function readAssCues(raw: string): VttCue[] {
   const normalized = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
-  if (!normalized.trim()) return "WEBVTT\n\n";
+  if (!normalized.trim()) return [];
 
   let compiled: ReturnType<typeof compileAss>;
   try {
@@ -228,7 +228,15 @@ function assToWebVtt(raw: string): string {
     });
   }
 
-  return renderVttCues(cues);
+  return cues;
+}
+
+/** Read timed, visible text only. Skip ASS styles, drawings and WebVTT headers. */
+export function subtitleTextCues(raw: string, ext: string): readonly Pick<VttCue, "start" | "end" | "text">[] {
+  const kind = ext.toLowerCase().replace(/^\./, "");
+  if (kind === "ass" || kind === "ssa") return readAssCues(raw);
+  if (kind === "srt" || kind === "vtt") return readSrtCues(raw);
+  return [];
 }
 
 function sanitizeVttPassthrough(raw: string): string {
@@ -306,7 +314,7 @@ export function convertSubtitleToWebVtt(raw: string, ext: string): string {
     return sanitizeVttPassthrough(raw);
   }
   if (kind === "ass" || kind === "ssa") {
-    return assToWebVtt(raw);
+    return renderVttCues(readAssCues(raw));
   }
-  return srtToWebVtt(raw);
+  return renderVttCues(readSrtCues(raw));
 }

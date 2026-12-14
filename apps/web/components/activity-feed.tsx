@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import Link from "next/link";
 import {
   CheckCircle2,
@@ -16,7 +16,6 @@ import { showHref } from "@media-track/workflow/scope";
 import type {
   ActivityActiveRun,
   ActivityCompletedItem,
-  ActivityView,
   RetryRefusalReason,
 } from "../lib/activity-view";
 import { activityCompletionStatus } from "../lib/activity-completion-status";
@@ -25,49 +24,21 @@ import { isDemoModeClient } from "../lib/demo-mode";
 import { demoCompletedItems, demoInProgressActivityItems } from "../lib/demo-session";
 import { useDemoAcquisitions, useDemoInProgress } from "../lib/use-demo-session";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
+import { dispatchActivityRefresh } from "./cinema-overlay-context";
+import { useActivityPoll } from "./use-activity";
 import { EpisodeRangePills } from "./episode-range-pills";
 import { Button } from "./ui/button";
 
 type RunKind = ActivityActiveRun["kind"];
-const POLL_MS = 2600;
 
 export function ActivityFeed({ storageId }: { storageId?: string | undefined }) {
-  // 已完成 is session-scoped by OBSERVATION: the runIds this browser saw active.
-  // Robust to notification createdAt timing (a since-filter wrongly dropped runs
-  // the user opened the page after — createdAt ≈ run-start, not finish).
-  const seenActive = useRef<Set<string>>(new Set());
-  const [view, setView] = useState<ActivityView>({ active: [], recentCompleted: [] });
-
-  useEffect(() => {
-    let alive = true;
-    const poll = async () => {
-      try {
-        const url = storageId ? `/api/activity?w=${encodeURIComponent(storageId)}` : "/api/activity";
-        const res = await fetch(url, { cache: "no-store" });
-        if (!res.ok) return;
-        const data = (await res.json()) as ActivityView;
-        for (const run of data.active) {
-          seenActive.current.add(run.runId);
-        }
-        if (alive) setView(data);
-      } catch {
-        // transient — keep the last view, retry next tick
-      }
-    };
-    void poll(); // immediate first load (the page renders this client component in the static shell)
-    const id = setInterval(() => void poll(), POLL_MS);
-    return () => {
-      alive = false;
-      clearInterval(id);
-    };
-  }, [storageId]);
-
+  const snapshot = useActivityPoll(storageId, false);
+  const view = snapshot ?? { active: [], recentCompleted: [] };
   const running = view.active.filter((run) => run.status === "running");
   const queued = view.active
     .filter((run) => run.status === "queued")
     .sort((a, b) => (a.queuePosition ?? 0) - (b.queuePosition ?? 0));
-  // Only show completions for runs THIS session watched go active → done.
-  const completed = view.recentCompleted.filter((item) => seenActive.current.has(item.workflowRunId));
+  const completed = view.recentCompleted.filter((item) => snapshot?.sessionIds.has(item.workflowRunId));
   // Demo: acquisitions are client-only (no DB run) → surface this session's
   // acquired titles as completed items, and in-progress playbacks as live 获取中
   // rows, so the activity page reflects them like production.
@@ -286,13 +257,15 @@ function QueuedRow({ run }: { run: ActivityActiveRun }) {
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
             <span className="m2-badge m2-tabular text-[11px]">
               <Clock3 size={11} aria-hidden />
-              第 {run.queuePosition} 位{run.missingCount > 0 ? ` · 缺 ${run.missingCount} 集` : ""}
+              {run.queueLabel ?? `第 ${run.queuePosition} 位`}{run.missingCount > 0 ? ` · 缺 ${run.missingCount} 集` : ""}
             </span>
           </div>
         </div>
-        <div className="shrink-0">
-          <CancelButton runId={run.runId} title={run.title} kind={run.kind} />
-        </div>
+        {!run.remote && (
+          <div className="shrink-0">
+            <CancelButton runId={run.runId} title={run.title} kind={run.kind} />
+          </div>
+        )}
       </div>
     </div>
   );
@@ -323,7 +296,7 @@ function CompletedRow({ item }: { item: ActivityCompletedItem }) {
             ) : null}
           </div>
         </div>
-        {failed ? (
+        {failed && !item.remote ? (
           <div className="shrink-0">
             <RetryButton runId={item.workflowRunId} title={item.title} />
           </div>
@@ -360,7 +333,7 @@ function RetryButton({ runId, title }: { runId: string; title: string }) {
       if (result.status !== "retried") {
         window.alert(retryRefusalCopy(title, result));
       }
-      // The next poll reconciles: the run re-appears in 排队中/获取中.
+      dispatchActivityRefresh();
     } catch {
       window.alert("重试失败，请稍后再试。");
     } finally {
@@ -415,7 +388,7 @@ function CancelButton({ runId, title, kind }: { runId: string; title: string; ki
     } catch {
       window.alert("取消失败，请重试。");
     }
-    // The next poll reconciles the list (removed if cancelled, or shown running).
+    dispatchActivityRefresh();
   };
 
   if (busy) {

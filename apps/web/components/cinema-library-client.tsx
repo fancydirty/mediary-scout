@@ -11,6 +11,8 @@ import type {
   CinemaLibraryData,
   CinemaPosterEntry,
 } from "../lib/cinema-library";
+import { activityKey, libraryActivityRuns } from "../lib/activity-observation";
+import { useActivityPageRefresh } from "./use-activity";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
 import { Button } from "./ui/button";
 import {
@@ -31,16 +33,20 @@ export interface InitialOpenMediaTarget {
 
 export function CinemaLibraryClient({
   data,
+  storageId,
   initialQuery = "",
   initialOpen = null,
   initialWallFilters,
 }: {
   data: Pick<CinemaLibraryData, "continueWatching" | "posterEntries" | "recentlyAdded" | "inProgress">;
+  storageId?: string | undefined;
   initialQuery?: string;
   initialOpen?: InitialOpenMediaTarget | null;
   initialWallFilters?: Partial<WallFilterState>;
 }) {
   const { mediaTarget, openMediaSheet, openSearch } = useCinemaOverlay();
+  const activity = useActivityPageRefresh(data.inProgress.map(item => activityKey(item.type, item.tmdbId)));
+  const inProgress = activity ? libraryActivityRuns(activity.active, storageId) : data.inProgress;
   const [filters, setFilters] = useState<WallFilterState>({
     type: "all", state: "all", sort: "added", ...initialWallFilters,
   });
@@ -107,7 +113,7 @@ export function CinemaLibraryClient({
   const open = (entry: CinemaPosterEntry, autoPlay = false) =>
     openMediaSheet({ tmdbId: entry.tmdbId, mediaType: entry.type, autoPlay });
 
-  if (!data.posterEntries.length && !data.inProgress.length) {
+  if (!data.posterEntries.length && !inProgress.length) {
     return (
       <div className="m2-container">
         <section className="flex min-h-[60dvh] flex-col items-center justify-center gap-7 text-center">
@@ -141,7 +147,7 @@ export function CinemaLibraryClient({
         </ContinueRail>
       )}
 
-      {data.inProgress.length > 0 && (
+      {inProgress.length > 0 && (
         <section className="m2-pending" aria-label="获取进度">
           <Link href="/activity" className="inline-flex shrink-0 items-center gap-2">
             <span className="m2-pulse" aria-hidden="true" />
@@ -149,8 +155,8 @@ export function CinemaLibraryClient({
             <ChevronRight size={16} aria-hidden="true" />
           </Link>
           <div className="m2-rail-track">
-            {data.inProgress.map(item => {
-              const status = item.status === "queued" ? "排队中" : "获取中";
+            {inProgress.map(item => {
+              const status = "queueLabel" in item && item.queueLabel ? item.queueLabel : item.status === "queued" ? "排队中" : "获取中";
               return (
                 <button
                   key={`${item.type}-${item.tmdbId}-${item.title}`}

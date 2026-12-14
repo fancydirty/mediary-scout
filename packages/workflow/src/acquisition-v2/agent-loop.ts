@@ -199,11 +199,7 @@ export function buildSandboxToolSet(
   sandbox: TaskSandbox,
   options: {
     movie?: boolean;
-    /** When true, register viewSubtitleSnapshot + transferSubtitle (the "tool
-     *  exists = this run needs subtitles" signal). Set by the orchestrator only
-     *  when assrtToken is configured AND the title is non-CN AND the executor
-     *  can land external subtitle urls (transferSubtitleUrl capability probe —
-     *  today 115; any brand lights up by implementing the method). */
+    /** The orchestrator found local subtitle gaps and candidates on a known non-CN run. */
     subtitle?: boolean;
     onToolCall?: (toolName: string, args: Record<string, unknown>) => void;
     onToolEnd?: (toolName: string, args: Record<string, unknown>, outcome: { ok: boolean }) => void;
@@ -333,14 +329,20 @@ export function buildSandboxToolSet(
     },
     markObtained: {
       description:
-        "Your FINAL action: use episodes to submit each code with videoFileIds (and same-directory subtitleFileIds), using IDs from the inspectTargetDir / moveToSeason results you just read. The system only verifies that the named files are in that season directory, non-empty and not claimed by another episode; it does not decide episode semantics. The legacy codes field still works but may leave playback indexing missing. MOVIE last-resort fallback: pass subtitleFallback:true when applicable." +
+        "Your FINAL video verification: use episodes to submit each code with videoFileIds (and same-directory subtitleFileIds), using IDs from the inspectTargetDir / moveToSeason results you just read. The system only verifies that the named files are in that season directory, non-empty and not claimed by another episode; it does not decide episode semantics. The legacy codes field still works but may leave playback indexing missing. MOVIE last-resort fallback: pass subtitleFallback:true when applicable." +
+        (options.subtitle ? " Read subtitleSnapshot in the result before finishing. Pick compatible backups with transferSubtitle for neededEpisodes." : "") +
         // `?.` like the replace tools below: partial test doubles typed as TaskSandbox.
         (sandbox.hasReplace?.()
           ? " User request run: not the last call — reportReplacement for the requested episodes, then finish, come after it."
           : ""),
       inputSchema: z.object({ codes: z.array(z.string()).optional(), episodes: z.array(z.object({ code: z.string(), videoFileIds: z.array(z.string()).min(1), subtitleFileIds: z.array(z.string()).optional(), multiEpisodeFile: z.boolean().optional() })).optional(), subtitleFallback: z.boolean().optional() }),
       execute: (args: { codes?: string[]; episodes?: Array<{ code: string; videoFileIds: string[]; subtitleFileIds?: string[]; multiEpisodeFile?: boolean }>; subtitleFallback?: boolean }) =>
-        asEvidence(() => sandbox.markObtained(args)),
+        asEvidence(async () => {
+          const mark = await sandbox.markObtained(args);
+          if (!options.subtitle || recover) return mark;
+          const subtitleSnapshot = sandbox.viewSubtitleSnapshot();
+          return subtitleSnapshot.neededEpisodes.length ? { ...mark, subtitleSnapshot } : mark;
+        }),
     },
     finish: {
       description:
@@ -414,16 +416,20 @@ export function buildSandboxToolSet(
   if (options.subtitle && !recover) {
     tools["viewSubtitleSnapshot"] = {
       description:
-        "View the system's pre-warmed assrt.net subtitle snapshot (活期文档). Read-only, free, repeatable. The system already searched assrt for this title's bare name; this returns the candidate subtitle packages (id + title + language tag, plus community evidence when available: ★vote score / 字幕组 / upload time). THIS TOOL APPEARING IN YOUR TOOLSET means this run needs external Chinese subtitles — read it and pick a package whose language covers your need (简/繁/双语), weighing higher ★ and a known 字幕组 as community-validated quality, then transferSubtitle to land its files.",
+        "Read the subtitleSnapshot returned by markObtained again. It lists confirmed videos needing a backup and existing tracks to recheck against replacements. Read-only.",
       inputSchema: z.object({}),
       execute: () => Promise.resolve(sandbox.viewSubtitleSnapshot()),
     };
     tools["transferSubtitle"] = {
       description:
-        "Download a chosen assrt subtitle package (single files OR whole-package .zip) directly into the server's local persistent subtitle volume, auto-normalized to UTF-8 and auto-matched to this title/episodes for Virtual Emby playback. Works identically across all 6 cloud drives with ZERO cloud API calls and ZERO staging files — no renaming or moving needed. Pass candidateId from viewSubtitleSnapshot. Returns { status, landedCount, episodes, landedFilenames }. Subtitle miss/empty/unsupported rar is a SOFT fail — never blocks video coverage.",
-      inputSchema: z.object({ candidateId: z.number().int().positive() }),
-      execute: (args: { candidateId: number }) =>
-        asEvidence(() => sandbox.transferSubtitle({ candidateId: args.candidateId })),
+        "After markObtained, save a matching external backup for neededEpisodes even when the video has embedded subtitles. Use a vetted candidateId from subtitleSnapshot and optionally one compatible fallbackCandidateId. Restrict episodes when different packs suit different releases. Saves locally without touching the cloud drive. A miss never blocks video coverage.",
+      inputSchema: z.object({
+        candidateId: z.number().int().positive(),
+        fallbackCandidateId: z.number().int().positive().optional(),
+        episodes: z.array(z.string()).min(1).optional(),
+      }),
+      execute: (args: Parameters<TaskSandbox["transferSubtitle"]>[0]) =>
+        asEvidence(() => sandbox.transferSubtitle(args)),
     };
   }
   const toolSet = tools as ToolSet;
@@ -501,7 +507,7 @@ export async function runAcquisitionAgent(
       : PRELOADED_SKILL_SECTIONS.tv;
   const tools = buildSandboxToolSet(request.sandbox, {
     movie: request.movie ?? false,
-    preloadedSkillSections,
+    preloadedSkillSections: request.subtitle ? [...preloadedSkillSections, "subtitle"] : preloadedSkillSections,
     ...(request.subtitle ? { subtitle: true } : {}),
     ...(request.stagingRecovery ? { stagingRecovery: true } : {}),
     ...(request.titleResearch === undefined ? {} : { titleResearch: request.titleResearch }),

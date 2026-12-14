@@ -1222,8 +1222,20 @@ function parseTitleEnrichment(value: unknown, kind: "movie" | "tv"): TmdbTitleEn
     networks.length > 0 ? networks : uniqueNonEmptyNames(value["production_companies"], 5);
   const people = parseEnrichedPeople(value, kind);
   const backdropPath = sanitizeTmdbImagePath(value["backdrop_path"]);
+  const last = value["last_episode_to_air"];
+  let lastEpisodeToAir: TmdbTitleEnrichment["lastEpisodeToAir"];
+  if (kind === "tv" && isRecord(last)) {
+    const { season_number: seasonNumber, episode_number: episodeNumber } = optionalEpisodePointer(last);
+    const airDate = stringValue(last["air_date"]);
+    if (seasonNumber && episodeNumber && Number.isSafeInteger(seasonNumber) && Number.isSafeInteger(episodeNumber)
+      && seasonNumber > 0 && episodeNumber > 0 && /^\d{4}-\d{2}-\d{2}$/.test(airDate)
+      && Number.isFinite(Date.parse(airDate)) && new Date(airDate).toISOString().slice(0, 10) === airDate) {
+      lastEpisodeToAir = { seasonNumber, episodeNumber, airDate };
+    }
+  }
 
   return {
+    ...(lastEpisodeToAir ? { lastEpisodeToAir } : {}),
     ...(overview !== undefined ? { overview } : {}),
     ...(backdropPath ? { backdropPath } : {}),
     ...(tagline !== undefined ? { tagline } : {}),

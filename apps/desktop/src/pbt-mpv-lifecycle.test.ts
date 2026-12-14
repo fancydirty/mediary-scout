@@ -4,7 +4,10 @@ import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { MpvPlayerManager, type MpvProgressEvent, type MpvUiEvent } from "./mpv-player.js";
+import {
+  applyMpvIpcMessage, computePlayedFlag, createInitialSessionState,
+  MpvPlayerManager, type MpvProgressEvent, type MpvUiEvent,
+} from "./mpv-player.js";
 
 const episode = (n: number) => ({
   url: `http://127.0.0.1:3000/emby/Videos/ep${n}/stream`,
@@ -104,4 +107,25 @@ it.each(advanceCommands)("rejecting %s during auto-advance cannot mark the unsta
       expect(events.some((ev) => ev.type === "error" && ev.message)).toBe(true);
     },
   ), { numRuns: 8, seed: 1213 });
+});
+
+it("a decoder reaching EOF before a stream error is not completion or permission to advance", () => {
+  fc.assert(fc.property(
+    fc.integer({ min: 61, max: 7200 }),
+    fc.array(fc.boolean(), { maxLength: 12 }),
+    (duration, seen) => {
+      const state = createInitialSessionState(Math.floor(duration / 3));
+      applyMpvIpcMessage(state, { event: "file-loaded" });
+      applyMpvIpcMessage(state, { event: "property-change", name: "duration", data: duration });
+      for (const data of [...seen, true]) {
+        expect(applyMpvIpcMessage(state, { event: "property-change", name: "eof-reached", data })).not.toBe("eof");
+        expect(computePlayedFlag(state)).toBe(false);
+      }
+      expect(applyMpvIpcMessage(state, { event: "end-file", reason: "error" })).toBe("end_error");
+      expect(computePlayedFlag(state)).toBe(false);
+      applyMpvIpcMessage(state, { event: "file-loaded" });
+      expect(applyMpvIpcMessage(state, { event: "end-file", reason: "eof" })).toBe("eof");
+      expect(computePlayedFlag(state)).toBe(true);
+    },
+  ), { seed: 1214 });
 });

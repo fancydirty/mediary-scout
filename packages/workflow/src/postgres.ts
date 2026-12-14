@@ -1432,6 +1432,12 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return (await this.pool.query<SyncStateRow>(`${SYNC_STATE_SELECT} WHERE account_id = $1 ORDER BY coll, logical_key`, [accountId])).rows;
   }
 
+  async listSyncAcquisitionTickets(accountId: string): Promise<SyncStateRow[]> {
+    await this.ensureSchema();
+    return (await this.pool.query<SyncStateRow>(
+      `${SYNC_STATE_SELECT} WHERE account_id = $1 AND coll = 'lease' AND logical_key LIKE 'acquire:%'`, [accountId])).rows;
+  }
+
   async upsertSyncStateRecord(row: SyncStateWrite): Promise<boolean> {
     await this.ensureSchema();
     const { sql, values } = syncStateWriteStatement(row, false);

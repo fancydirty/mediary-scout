@@ -19,6 +19,7 @@ import zlib from "node:zlib";
 import type { LocalSubtitle, LocalSubtitleSource, MediaType } from "./domain.js";
 import { assertSafeExternalHttpUrl, createGuardedDnsLookup } from "./safe-external-url.js";
 import type { AssrtSubtitleFile } from "./subtitle-provider.js";
+import { inspectSubtitleText, type SubtitleVariant } from "./subtitle-quality.js";
 import { decodeSubtitleBytes } from "./subtitle-encoding.js";
 import type { WorkflowRepository } from "./repository.js";
 import {
@@ -99,13 +100,26 @@ export interface LocalSubtitleLandResult {
   error?: string;
 }
 
+export interface LocalSubtitleEvidence {
+  episodeCode: string;
+  fileName: string;
+  endSeconds: number;
+  variant: SubtitleVariant;
+  sourceRef?: string;
+}
+
 export interface LocalSubtitleLandingPort {
+  /** Verified dialogue on disk for the current account and work, scoped to the requested episodes. */
+  inspectAvailable?(episodeCodes: readonly string[], preferredLanguage?: string): Promise<LocalSubtitleEvidence[]>;
   landAssrtFiles(input: {
     candidateId: number;
     files: AssrtSubtitleFile[];
     refreshFiles?: () => Promise<AssrtSubtitleFile[]>;
     source?: LocalSubtitleSource;
     sourceRef?: string;
+    preferredLanguage?: string;
+    defaultSeasonNumber?: number;
+    matchEpisodeCodes?: readonly string[];
   }): Promise<LocalSubtitleLandResult>;
 }
 
@@ -634,6 +648,7 @@ function partitionAutoSubtitleTargets<T>(input: {
   targetSeasonNumber?: number;
   targetEpisodeCode?: string;
   matchEpisodeCode?: string;
+  matchEpisodeCodes?: readonly string[];
 }): {
   accepted: Array<{
     item: T;
@@ -685,7 +700,8 @@ function partitionAutoSubtitleTargets<T>(input: {
       }
       continue;
     }
-    if (input.matchEpisodeCode && target.episodeCode !== input.matchEpisodeCode) {
+    if ((input.matchEpisodeCode && target.episodeCode !== input.matchEpisodeCode) ||
+        (input.matchEpisodeCodes && !input.matchEpisodeCodes.includes(target.episodeCode))) {
       skippedCount += 1;
       continue;
     }
@@ -749,6 +765,7 @@ export async function saveLocalSubtitleFile(input: {
   source: LocalSubtitleSource;
   sourceRef?: string;
   nowIso?: string;
+  requireTimedDialogue?: boolean;
 }): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }> {
   if (!input.repository.upsertLocalSubtitle || !input.repository.listLocalSubtitles) {
     throw new Error("LOCAL_SUBTITLE_UNSUPPORTED_REPO: repository does not implement local_subtitles");
@@ -764,6 +781,21 @@ export async function saveLocalSubtitleFile(input: {
     );
   }
   const normalized = normalizeSubtitlePayload(input.rawBytes, spec, cleanName);
+  const parsedMeta = parseSubtitleMetadata(cleanName);
+  // A connector may return a perfectly good subtitle named only after the movie.
+  // Derive missing metadata from timed dialogue, never from the film's origin.
+  const verifyDialogue = input.source === "connector" || input.requireTimedDialogue;
+  if (spec.isText && (parsedMeta.language === "und" || verifyDialogue)) {
+    const quality = inspectSubtitleText(normalized.toString("utf8"), spec.ext);
+    if (verifyDialogue && !quality.usable) {
+      throw new Error("LOCAL_SUBTITLE_INVALID_CONTENT: no usable timed dialogue");
+    }
+    if (parsedMeta.language === "und" && quality.chinese) {
+      parsedMeta.language = quality.variant === "hans" ? "zh-Hans" : quality.variant === "hant" ? "zh-Hant" : "zh";
+      parsedMeta.title = quality.variant === "hans" ? "简体中文" : quality.variant === "hant" ? "繁体中文"
+        : quality.variant === "bilingual" ? "双语字幕" : "中文";
+    }
+  }
   const sha256 = createHash("sha256").update(normalized).digest("hex");
   const rootDir = input.rootDir ?? resolveLocalSubtitlesRootDir();
 
@@ -771,7 +803,8 @@ export async function saveLocalSubtitleFile(input: {
     const existingPath = resolveLocalSubtitleFilePath(rootDir, storageKey);
     try {
       const info = await stat(existingPath);
-      if (info.isFile() && info.size > 0) return;
+      if (info.isFile() && info.size === normalized.byteLength &&
+          createHash("sha256").update(await readFile(existingPath)).digest("hex") === sha256) return;
     } catch {
       // Missing on disk (e.g. volume recreated) → self-heal by rewriting atomically.
     }
@@ -819,7 +852,6 @@ export async function saveLocalSubtitleFile(input: {
     throw err;
   }
 
-  const parsedMeta = parseSubtitleMetadata(cleanName);
   const record: LocalSubtitle = {
     id,
     accountId: input.accountId,
@@ -1023,6 +1055,7 @@ export async function ingestAssrtSubtitlePackage(input: {
   targetEpisodeCode?: string;
   /** Auto-match a specific episode by filename, including inside archives; never relabel files. */
   matchEpisodeCode?: string;
+  matchEpisodeCodes?: readonly string[];
   rootDir?: string;
   fetchBinary?: SubtitleBinaryFetcher;
   signal?: AbortSignal | undefined;
@@ -1058,6 +1091,7 @@ export async function ingestAssrtSubtitlePackage(input: {
       entries: directCandidates,
       mediaType: input.mediaType,
       ...(input.matchEpisodeCode ? { matchEpisodeCode: input.matchEpisodeCode } : {}),
+      ...(input.matchEpisodeCodes ? { matchEpisodeCodes: input.matchEpisodeCodes } : {}),
       ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
       ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
       ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
@@ -1168,6 +1202,7 @@ export async function ingestAssrtSubtitlePackage(input: {
           fileName: cleanName,
           rawBytes: data,
           source: effectiveSource,
+          requireTimedDialogue: !!input.matchEpisodeCodes,
           sourceRef: effectiveSourceRef,
         });
         return { kind: "saved" as const, saved };
@@ -1293,6 +1328,7 @@ export async function ingestAssrtSubtitlePackage(input: {
       tmdbId: input.tmdbId,
       mediaType: input.mediaType,
       ...(input.matchEpisodeCode ? { matchEpisodeCode: input.matchEpisodeCode } : {}),
+      ...(input.matchEpisodeCodes ? { matchEpisodeCodes: input.matchEpisodeCodes } : {}),
       payloads: extracted.map((entry) => ({
         fileName: entry.fileName,
         matchName: entry.archivePath,
@@ -1401,6 +1437,7 @@ async function persistSubtitlePayloads(input: {
   targetEpisodeCode?: string;
   rootDir?: string;
   matchEpisodeCode?: string;
+  matchEpisodeCodes?: readonly string[];
   fallbackError?: string;
 }): Promise<LocalSubtitleLandResult> {
   const savedSubtitles: LocalSubtitle[] = [];
@@ -1428,6 +1465,7 @@ async function persistSubtitlePayloads(input: {
     entries: validPayloads,
     mediaType: input.mediaType,
     ...(input.matchEpisodeCode ? { matchEpisodeCode: input.matchEpisodeCode } : {}),
+    ...(input.matchEpisodeCodes ? { matchEpisodeCodes: input.matchEpisodeCodes } : {}),
     ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
     ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
     ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
@@ -1447,6 +1485,7 @@ async function persistSubtitlePayloads(input: {
         episodeCode: target.episodeCode,
         fileName: cleanName,
         rawBytes: item.data,
+        requireTimedDialogue: !!input.matchEpisodeCodes,
         source: input.source,
         ...(input.sourceRef ? { sourceRef: input.sourceRef } : {}),
       });
@@ -1486,9 +1525,49 @@ export function createLocalSubtitleLandingPort(input: {
   rootDir?: string;
   fetchBinary?: SubtitleBinaryFetcher;
 }): LocalSubtitleLandingPort {
+  async function inspectRows(rows: LocalSubtitle[], episodeCodes: readonly string[], preferredLanguage?: string): Promise<LocalSubtitleEvidence[]> {
+    const wanted = new Set(episodeCodes);
+    // Settings language values, matched against stored ISO metadata. Free-form
+    // requests are interpreted by the acquisition agent, never parsed here.
+    const languages = preferredLanguage === "English" ? ["eng", "en"]
+      : preferredLanguage === "日本語" ? ["jpn", "ja"]
+        : preferredLanguage === "한국어" ? ["kor", "ko"] : undefined;
+    const available: LocalSubtitleEvidence[] = [];
+    for (const row of rows) {
+      // Match the exact episode scope used by playback, including season.
+      const code = row.episodeCode;
+      if (!wanted.has(code) || row.isForced || row.ext === "sup") continue;
+      if (input.mediaType === "movie" ? row.seasonNumber !== 0
+        : !code.startsWith(`S${String(row.seasonNumber).padStart(2, "0")}E`)) continue;
+      if (!(languages ?? ["chi", "zho", "zh", "zh-hans", "zh-hant", "und"]).includes(row.language.toLowerCase())) continue;
+      try {
+        const data = await readLocalSubtitleFile({
+          storageKey: row.storageKey, ...(input.rootDir ? { rootDir: input.rootDir } : {}),
+        });
+        if (!data || createHash("sha256").update(data).digest("hex") !== row.sha256) continue;
+        const quality = inspectSubtitleText(data.toString("utf8"), row.ext);
+        if (!quality.usable || (!languages && !quality.chinese)) continue;
+        available.push({
+          episodeCode: code, fileName: row.fileName, endSeconds: quality.endSeconds, variant: quality.variant,
+          ...(row.sourceRef ? { sourceRef: row.sourceRef } : {}),
+        });
+      } catch {
+        // A stale row or an unreadable file cannot prove coverage for this episode.
+      }
+    }
+    return available;
+  }
+
   return {
-    landAssrtFiles: ({ candidateId, files, refreshFiles, source, sourceRef }) =>
-      ingestAssrtSubtitlePackage({
+    async inspectAvailable(episodeCodes, preferredLanguage) {
+      if (!input.repository.listLocalSubtitles || !episodeCodes.length) return [];
+      return inspectRows(await input.repository.listLocalSubtitles({
+        accountId: input.accountId, tmdbId: input.tmdbId, mediaType: input.mediaType,
+      }), episodeCodes, preferredLanguage);
+    },
+    async landAssrtFiles({ candidateId, files, refreshFiles, source, sourceRef, matchEpisodeCodes, preferredLanguage, defaultSeasonNumber }) {
+      const season = input.defaultSeasonNumber ?? defaultSeasonNumber;
+      const result = await ingestAssrtSubtitlePackage({
         repository: input.repository,
         accountId: input.accountId,
         tmdbId: input.tmdbId,
@@ -1498,10 +1577,21 @@ export function createLocalSubtitleLandingPort(input: {
         ...(refreshFiles ? { refreshFiles } : {}),
         ...(source ? { source } : {}),
         ...(sourceRef ? { sourceRef } : {}),
+        ...(matchEpisodeCodes ? { matchEpisodeCodes } : {}),
         ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
-        ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
+        ...(season !== undefined ? { defaultSeasonNumber: season } : {}),
         ...(input.rootDir !== undefined ? { rootDir: input.rootDir } : {}),
         ...(input.fetchBinary !== undefined ? { fetchBinary: input.fetchBinary } : {}),
-      }),
+      });
+      if (!matchEpisodeCodes || result.status === "failed") return result;
+      // A valid archive may contain only signs, foreign tracks, or unusable dialogue.
+      // Keep every saved track for manual use, but count only verified backups.
+      const available = await inspectRows(result.savedSubtitles, matchEpisodeCodes, preferredLanguage);
+      const episodes = [...new Set(available.map(row => row.episodeCode))];
+      return {
+        ...result, episodes,
+        ...(episodes.length ? {} : { status: "failed" as const, error: "字幕包没有符合语言偏好的可用对白。" }),
+      };
+    },
   };
 }

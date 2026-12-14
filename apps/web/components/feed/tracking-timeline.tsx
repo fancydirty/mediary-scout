@@ -141,7 +141,7 @@ export function TrackingTimeline({
         {days.map(day => {
           const selected = day.dateIso === activeDay.dateIso;
           const needsReview = day.attention.some(item =>
-            item.kind === "foreign_work" || item.kind === "transfer_failed" || item.retriableRunId);
+            !item.resolved && (item.kind === "foreign_work" || item.kind === "transfer_failed" || item.retriableRunId));
           const label = [day.dateIso, day.weekdayLabel, needsReview && "有待处理作品",
             day.badgeCount > 0 && `${day.badgeCount} 条动态`].filter(Boolean).join("，");
           return (
@@ -166,7 +166,7 @@ export function TrackingTimeline({
       <div role="tabpanel" tabIndex={0} id="day-content" aria-labelledby={`day-${activeDay.dateIso}`}>
       {!hasAnyReportCard ? (
         <div className="py-6 text-sm text-[var(--m2-ink-3)]">
-          {activeDay.isFuture ? "这天暂无追更剧集排期" : "这一天没有巡检入库记录"}
+          {activeDay.isFuture ? "这天暂无追更剧集排期" : "这天暂无更新"}
         </div>
       ) : (
         <div className="m2-day-list" key={activeDay.dateIso}>
@@ -359,6 +359,7 @@ function LandedRow({
             </div>
           )}
 
+          {item.followUp && <div className="m2-tabular mt-1.5 text-[13px] text-[var(--m2-ink-2)]">{item.followUp}</div>}
           {retried ? (
             <div className="mt-1 text-xs leading-relaxed text-[var(--m2-ink-2)]">
               已重新加入获取队列，后台正在处理
@@ -426,7 +427,7 @@ function AttentionRow({
         <PosterThumb posterPath={item.posterPath} title={item.title} onClick={onOpenDetail} />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--m2-warn)]" aria-hidden="true" />
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${item.resolved ? "bg-[var(--m2-ok)]" : "bg-[var(--m2-warn)]"}`} aria-hidden="true" />
             {onOpenDetail ? (
               <button
                 type="button"
@@ -512,7 +513,8 @@ function ScheduledRow({
             {item.title}
           </button>
           <div className="m2-tabular mt-1 text-xs text-[var(--m2-ink-2)]">
-            {item.label}
+            {item.label.replace(/^更新 /, "预计播出 · ").replace(/\bS(\d+)E(\d+)(?:–S\d+E(\d+))?/gi,
+              (_code, s, first, last) => `${Number(s) > 1 ? `第 ${Number(s)} 季 ` : ""}第 ${Number(first)}${last ? `–${Number(last)}` : ""} 集`)}
           </div>
         </div>
       </div>
@@ -545,9 +547,10 @@ function RoutineCheckedBar({
   onOpenItemDetail: (item: FeedRoutineCheckedItem) => void;
 }) {
   if (items.length === 0) return null;
+  const total = new Set(items.map(item => item.tmdbId ? `${item.mediaType === "movie" ? "movie" : "tv"}:${item.tmdbId}` : item.key)).size;
   const summary = hasOtherSweepResults
-    ? `例行巡检 · 其余 ${items.length} 部追更剧已核查无新集`
-    : `定时巡检已完成 · ${items.length} 部追更剧核查时暂无新集`;
+    ? `例行巡检 · 其余 ${total} 部追更剧已核查无新集`
+    : `定时巡检已完成 · ${total} 部追更剧核查时暂无新集`;
   const barText = timeLabel ? `${timeLabel} ${summary}` : summary;
 
   return (

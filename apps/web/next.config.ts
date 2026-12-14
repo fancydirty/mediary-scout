@@ -41,8 +41,7 @@ const nextConfig: NextConfig = {
   // Keep a visited route (and its loading boundary) reusable in the client Router
   // Cache for a window, so re-entering a detail page you just opened doesn't
   // re-fetch the dynamic hole and flash a skeleton every time. Fresh data still
-  // arrives after the window / on a real change (the AcquiringPoller refreshes
-  // mid-acquisition regardless).
+  // arrives after the window or when a workflow leaves the live queue.
   experimental: {
     staleTimes: { dynamic: 60, static: 300 },
     serverActions: {

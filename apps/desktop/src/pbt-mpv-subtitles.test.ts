@@ -1,0 +1,217 @@
+import type { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { createServer, type Socket } from "node:net";
+import { createInterface } from "node:readline";
+import fc from "fast-check";
+import { expect, it, vi } from "vitest";
+import { MpvPlayerManager } from "./mpv-player.js";
+import {
+  embeddedSubtitles,
+  orderMpvSubtitles,
+  sanitizeSubtitleRefs,
+  selectedMpvSubtitle,
+  type MpvLocalSubtitleFile,
+} from "./mpv-subtitles.js";
+
+const local = (metadata: Partial<MpvLocalSubtitleFile> = {}): MpvLocalSubtitleFile => ({
+  language: "und", localPath: "00.srt", displayTitle: "简体中文 · 双语", ...metadata,
+});
+
+it("the IPC boundary keeps known metadata, drops duplicate downloads and rejects untrusted fields", () => {
+  const valid = {
+    id: "lsub_0123456789abcdef", ext: "ass", language: "zh", variant: "bilingual",
+    displayTitle: "中英双语", isDefault: true, isForced: false, isHearingImpaired: true,
+  };
+  const id = "dsub_0123456789abcdef";
+  expect(sanitizeSubtitleRefs([
+    { ...valid, ext: "../bad" }, { ...valid, id: "../bad" }, null, [], false,
+    { ...valid, ext: ".ASS", localPath: "/ignore", sid: 1, ready: false }, valid,
+    { id, variant: "zh-hant", isDefault: 1, isForced: "no", isHearingImpaired: {}, language: [] },
+  ])).toEqual([valid, { id, ext: "srt", language: "und", displayTitle: "" }]);
+  expect(sanitizeSubtitleRefs(Array.from({ length: 20 }, (_, i) => ({ id: id + i })))).toHaveLength(12);
+});
+
+it("an exact embedded match survives arbitrary ordering of downloaded backups, audio and forced tracks", () => {
+  fc.assert(fc.property(
+    fc.constantFrom("hans", "hant"),
+    fc.integer({ min: 1, max: 64 }),
+    fc.boolean(),
+    fc.array(fc.constantFrom("chi", "und", "eng", "zh-Hans", "zh-Hant", "yue"), { maxLength: 12 }),
+    (script, id, reverse, languages) => {
+      const lang = script === "hans" ? "zho-Hans" : "zh_Hant";
+      const embedded = embeddedSubtitles([
+        { type: "audio", id, lang, selected: true },
+        { type: "sub", id: id + 1, lang, default: true, forced: true },
+        { type: "sub", id: id + 2, lang, default: true, "hearing-impaired": true },
+        { type: "sub", id, lang },
+        { type: "sub", id: id + 3, lang, external: true, selected: true },
+      ]);
+      const pool = [...embedded, ...languages.map(language => local({ language }))];
+      if (reverse) pool.reverse();
+      const sorted = orderMpvSubtitles(pool, script);
+      expect(sorted[0]).toMatchObject({ sid: id });
+      expect(sorted).toHaveLength(3 + languages.length);
+    },
+  ), { seed: 1214 });
+});
+
+it("a container's vague language and title never trump a known variant, regardless of the filename", () => {
+  fc.assert(fc.property(
+    fc.constantFrom("hans", "hant", "bilingual"),
+    fc.constantFrom("zh", "zho", "yue", "chi", "und"),
+    fc.string(), fc.boolean(),
+    (variant, lang, title, isDefault) => {
+      const embedded = embeddedSubtitles([{ type: "sub", id: 1, lang, title, selected: true }]);
+      const correct = local({ variant, language: "zh", localPath: title });
+      const pool = [...embedded, local({ displayTitle: title, language: "eng", isDefault }), correct];
+      expect(orderMpvSubtitles(pool, variant)[0]).toBe(correct);
+    },
+  ), { seed: 1214 });
+});
+
+it("a manual default wins a tie except in embedded mode, and an ordinary embedded track beats a backup", () => {
+  const [embedded] = embeddedSubtitles([{ type: "sub", id: 7, lang: "zho-Hant", default: true }]);
+  const backup = local({ language: "zh-Hant" });
+  const picked = local({ language: "zh", variant: "hant", isDefault: true });
+  for (const pref of ["preferred", "zh", "hant"] as const) {
+    expect(orderMpvSubtitles([backup, embedded!], pref)[0]).toBe(embedded);
+    expect(orderMpvSubtitles([backup, embedded!, picked], pref)[0]).toBe(picked);
+  }
+  expect(orderMpvSubtitles([picked, embedded!], "embedded")[0]).toBe(embedded);
+  const explicit = { ...picked, isForced: true };
+  expect(orderMpvSubtitles([embedded!, explicit], "preferred")[0]).toBe(explicit);
+});
+
+it("unloading, disabling, selecting an embedded track and selecting a local file are distinct", () => {
+  const sub = { type: "sub", lang: "chi", codec: "ass", title: "中文", selected: true };
+  expect(selectedMpvSubtitle([])).toBeUndefined();
+  expect(selectedMpvSubtitle([{ ...sub, selected: false }])).toBeNull();
+  expect(selectedMpvSubtitle([{ ...sub, external: true, "external-filename": "00.ass" }])).toBe("00.ass");
+  expect(selectedMpvSubtitle([{ ...sub, id: 1 }])).toBe(selectedMpvSubtitle([{ ...sub, id: 3 }]));
+  expect(selectedMpvSubtitle([{ ...sub, id: 1 }])).not.toBe(selectedMpvSubtitle([{ ...sub, id: 1, lang: "eng" }]));
+});
+
+// Real IPC request/reply framing with a controlled stream error and track
+// order. The binary itself is exercised separately with a temporary MKV.
+type Track = Record<string, unknown>;
+type Player = {
+  tracks: Track[];
+  sid: number | false | "auto";
+  commands: unknown[][];
+  event: (msg: unknown) => void;
+};
+
+async function play(
+  subtitles: MpvLocalSubtitleFile[], tracks: Track[], check: (player: Player) => Promise<void>,
+) {
+  const manager = new MpvPlayerManager();
+  const child = Object.assign(new EventEmitter(), { exitCode: null as number | null, signalCode: null });
+  let conn!: Socket;
+  const p: Player = {
+    tracks, sid: "auto", commands: [],
+    event: msg => { if (!conn.writableEnded && !conn.destroyed) conn.write(JSON.stringify(msg) + "\n"); },
+  };
+  const server = createServer(socket => {
+    conn = socket;
+    socket.once("close", () => {
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+    });
+    createInterface({ input: socket }).on("line", line => {
+      const { command, request_id } = JSON.parse(line) as { command: unknown[]; request_id: number };
+      p.commands.push(command);
+      const [op, name, value] = command;
+      if (op === "set_property" && name === "sid") p.sid = value === "no" ? false : value as Player["sid"];
+      const data = op === "get_property" ? name === "track-list" ? p.tracks : p.sid : undefined;
+      const error = op === "sub-add" && name === "broken.srt" ? "error running command" : "success";
+      p.event({ request_id, error, data });
+      if (op === "loadfile") p.event({ event: "file-loaded" });
+      if (op === "quit") socket.end();
+    });
+  });
+  try {
+    const result = await manager.launch({
+      url: "http://127.0.0.1/movie", title: "测试片", localSubtitles: subtitles,
+    }, {
+      binaryPath: "test-mpv",
+      playbackPreferences: { speed: 1, subtitles: "hans", subtitleSize: "md" },
+      spawnImpl: ((_binary: string, args: readonly string[]) => {
+        const prefix = "--input-ipc-server=";
+        server.listen(args.find(arg => arg.startsWith(prefix))!.slice(prefix.length));
+        return child;
+      }) as unknown as typeof spawn,
+    });
+    expect(result.ok).toBe(true);
+    await check(p);
+  } finally {
+    await manager.stop();
+    server.close();
+  }
+}
+
+const added = (p: Player) => p.commands.filter(c => c[0] === "sub-add").map(c => [c[1], c[2]]);
+const selections = (p: Player) => p.commands.filter(c => c[0] === "set_property" && c[1] === "sid").map(c => c[2]);
+const queries = (p: Player) => p.commands.filter(c => c[0] === "get_property" && c[1] === "track-list").length;
+const waitFor = (predicate: () => boolean) => vi.waitFor(() => expect(predicate()).toBe(true), { interval: 5 });
+
+it("a late download cannot override an explicit selection or an explicit off, even with the same visible sid", async () => {
+  await fc.assert(fc.asyncProperty(fc.oneof(fc.constant(false), fc.integer({ min: 1, max: 8 })), async (sid) => {
+    let finish!: (ok: boolean) => void;
+    const ready = new Promise<boolean>(resolve => { finish = resolve; });
+    await play([local({ ready, variant: "hans" })], [{ type: "sub", id: sid || 1, selected: true, lang: "eng" }], async p => {
+      await waitFor(() => queries(p) === 1);
+      p.sid = sid;
+      finish(true);
+      await waitFor(() => added(p).length === 1);
+      expect(added(p)).toEqual([["00.srt", "auto"]]);
+      expect(selections(p)).toEqual([]);
+    });
+  }), { seed: 1214, numRuns: 12 });
+});
+
+it("a failed download or a file rejected by mpv falls through to the next usable track", async () => {
+  await play([
+    local({ variant: "hans", localPath: "missing.srt", isDefault: true, ready: Promise.resolve(false) }),
+    local({ variant: "hans", localPath: "broken.srt" }),
+    local({ language: "zh-Hant" }),
+    local({ language: "eng", localPath: "01.ass" }),
+  ], [], async p => {
+    await waitFor(() => added(p).length === 3);
+    expect(added(p)).toEqual([["broken.srt", "select"], ["00.srt", "select"], ["01.ass", "auto"]]);
+  });
+});
+
+it("a pending backup survives an address refresh exactly once and cannot preempt a newly available match", async () => {
+  let finish!: (ok: boolean) => void;
+  const ready = new Promise<boolean>(resolve => { finish = resolve; });
+  await play([local({ ready, variant: "hans" })], [{ type: "sub", id: 1, selected: true, lang: "eng" }], async p => {
+    await waitFor(() => queries(p) === 1);
+    p.tracks = [{ type: "sub", id: 1, selected: true, lang: "zh-Hans" }];
+    p.event({ event: "end-file", reason: "error" });
+    await waitFor(() => queries(p) === 2);
+    finish(true);
+    await waitFor(() => added(p).length > 0);
+    expect(added(p)).toEqual([["00.srt", "auto"]]);
+    expect(selections(p)).toEqual(["auto"]);
+  });
+});
+
+it("a URL refresh rematches manual intent by track metadata and never recycles an old sid", async () => {
+  const original = { type: "sub", id: 1, lang: "zh-Hans", selected: true };
+  const manual = { type: "sub", id: 2, lang: "jpn", title: "日语" };
+  await play([], [original, manual], async p => {
+    await waitFor(() => queries(p) === 1);
+    p.event({ event: "property-change", name: "track-list", data: [{ ...original, selected: false }, { ...manual, selected: true }] });
+    p.event({ event: "property-change", name: "track-list", data: [] });
+    p.tracks = [{ ...original, id: 2 }, { ...manual, id: 8 }];
+    p.event({ event: "property-change", name: "eof-reached", data: true });
+    p.event({ event: "end-file", reason: "error" });
+    await waitFor(() => selections(p).includes(8));
+    p.tracks = [{ ...original, id: 9, selected: false }, { ...manual, id: 10 }, { ...manual, id: 11 }];
+    p.event({ event: "end-file", reason: "error" });
+    await waitFor(() => selections(p).includes(9));
+    expect(queries(p)).toBe(3);
+    expect(selections(p)).toEqual(["auto", 8, "auto", 9]);
+    expect(p.commands.filter(c => c[1] === "secondary-sid").map(c => c[2])).toEqual(["no", "no"]);
+  });
+});

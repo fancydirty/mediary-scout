@@ -42,6 +42,11 @@ describe("POST /api/activity/cancel", () => {
     getCurrentAccountId.mockResolvedValue("acct_default");
   });
 
+  it("never submits a read-only viewer reference to the local workflow", async () => {
+    expect((await post({ runId: "remote:1234567890abcdef12345678" })).status).toBe(403);
+    expect(cancelQueuedWorkflowRun).not.toHaveBeenCalled();
+  });
+
   it("cancels a queued run on a valid same-origin JSON request", async () => {
     cancelQueuedWorkflowRun.mockResolvedValue({ status: "cancelled" });
 

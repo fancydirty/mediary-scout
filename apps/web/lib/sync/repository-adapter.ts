@@ -6,7 +6,7 @@ import {
 } from "@media-track/workflow";
 import {
   advanceHlcLocal, appendWorkspaceAncestor, canonicalJsonStringify, isHlc, isPrimaryMobileSettingKey, isSyncCollection, mergeSyncEnvelope,
-  MOBILE_ACTIVE_RUNS_SETTING_KEY, CINEMA_KEY, readCinemaPolicy,
+  MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, CINEMA_KEY, readCinemaPolicy,
   type DrivePayload, type EpisodePayload, type LeaseGrant, type LeasePayload, type LocalSyncRecord, type ProgressPayload,
   type SyncApplyBatch, type SyncCheckpoint, type SyncCollection, type SyncEnvelope, type SyncPushReceipt,
   type SyncStorageAdapter, type WorkspacePayload,
@@ -65,7 +65,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
 
   constructor(private readonly repo: WorkflowRepository, private readonly accountId: string,
     private readonly deviceId: string, private readonly options?: { rootDir?: string; configGeneration?: number; vaultId?: string;
-      primaryMobileSettings?: (previousRuns: unknown) => Promise<ReadonlyMap<string, string>> }) {
+      primaryMobileSettings?: (previousRuns: unknown, previousFeed?: unknown) => Promise<ReadonlyMap<string, string>> }) {
     if (!repo.readSyncProjection || !repo.commitSyncProjection || !repo.listSyncStateRecords || !repo.markSyncStatePushed) {
       throw new Error("Repository does not support Mediary Sync");
     }
@@ -101,7 +101,10 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       const activeRow = this.states.get(entity("setting", MOBILE_ACTIVE_RUNS_SETTING_KEY));
       const lastActive = activeRow && decode(activeRow);
       const previousRuns = lastActive?.deviceId === this.deviceId && !lastActive.deleted ? lastActive.payload : null;
-      for (const [key, value] of await mobileSettings(previousRuns)) {
+      const feedRow = this.states.get(entity("setting", MOBILE_FEED_DIGEST_SETTING_KEY));
+      const lastFeed = feedRow && decode(feedRow);
+      const previousFeed = lastFeed?.deviceId === this.deviceId && !lastFeed.deleted ? lastFeed.payload : null;
+      for (const [key, value] of await mobileSettings(previousRuns, previousFeed)) {
         if (!isPrimaryMobileSettingKey(key)) continue;
         const prior = this.states.get(entity("setting", key));
         const prev = prior && decode(prior);

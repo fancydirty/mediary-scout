@@ -36,7 +36,7 @@ import {
 import { budgetSoftThreshold } from "./agent-loop-guards.js";
 import { TaskSandbox } from "./sandbox.js";
 import { JANITOR_LIST_DEPTH } from "../staging-depth.js";
-import { AssrtSubtitleProvider, type AssrtProviderPort } from "../subtitle-provider.js";
+import type { AssrtProviderPort } from "../subtitle-provider.js";
 import {
   createSubtitleProviderFromConfig,
   hasAnySubtitleSource,
@@ -644,7 +644,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     }
   }
 
-  // Pre-warm the assrt subtitle snapshot when all three gates pass: token
+  // Pre-warm the subtitle snapshot when all three gates pass: source
   // configured, KNOWN non-CN origin, and a localSubtitlePort is wired.
   // Works identically across ALL 6 drives (115 / 夸克 / UC / 光鸭 / 123 / 天翼)
   // because subtitles download straight into the server's local persistent volume
@@ -666,26 +666,23 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     origins.length > 0 &&
     origins.every((c) => c !== "CN") &&
     Boolean(request.localSubtitlePort);
-  let subtitleCandidateCount: number | undefined;
+  let subtitleCandidateCount = 0;
   if (subtitleActive) {
-    if (effectiveSubtitleConfig.connectors?.length) {
-      const verifiedMediaContext = await provider.getMediaContext();
-      effectiveSubtitleConfig.connectors = effectiveSubtitleConfig.connectors.map(({ mediaContext: _staleContext, ...connector }) => ({
-        ...connector,
-        ...(verifiedMediaContext ? { mediaContext: verifiedMediaContext } : {}),
-      }));
-    }
-    const subtitleProvider: AssrtProviderPort =
-      request.assrtProvider ??
-      createSubtitleProviderFromConfig(effectiveSubtitleConfig) ??
-      new AssrtSubtitleProvider({ token: request.assrtToken ?? "" });
     try {
-      await sandbox.primeSubtitleSnapshot(request.target.title, subtitleProvider);
-      // Feed the prompt pointer line (the 活期文档 twin of prefetchedCandidateCount).
-      subtitleCandidateCount = sandbox.viewSubtitleSnapshot().candidateCount;
+      if (effectiveSubtitleConfig.connectors?.length) {
+        const verifiedMediaContext = await provider.getMediaContext();
+        effectiveSubtitleConfig.connectors = effectiveSubtitleConfig.connectors.map(({ mediaContext: _staleContext, ...connector }) => ({
+          ...connector,
+          ...(verifiedMediaContext ? { mediaContext: verifiedMediaContext } : {}),
+        }));
+      }
+      const subtitleProvider = request.assrtProvider ?? createSubtitleProviderFromConfig(effectiveSubtitleConfig);
+      if (subtitleProvider) {
+        await sandbox.primeSubtitleSnapshot(request.target.title, subtitleProvider, request.preferredLanguage);
+        subtitleCandidateCount = sandbox.viewSubtitleSnapshot().candidateCount;
+      }
     } catch {
-      // subtitle source unavailable → empty snapshot; the subtitle tools still register
-      // (viewSubtitleSnapshot will show "no snapshot"), agent decides from there.
+      // Subtitle source setup is optional. Never abort the video task.
     }
   }
 
@@ -717,8 +714,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ...(request.storageProvider === undefined ? {} : { storageProvider: request.storageProvider }),
     ...(request.drives && request.drives.length > 0 ? { drives: request.drives } : {}),
     ...(request.memory?.drive ? { primaryStorageId: request.memory.drive } : {}),
-    ...(subtitleActive ? { subtitle: true } : {}),
-    ...(subtitleCandidateCount ? { subtitleCandidateCount } : {}),
+    ...(subtitleCandidateCount ? { subtitle: true, subtitleCandidateCount } : {}),
     ...(request.onProgress ? { onProgress: request.onProgress } : {}),
     // Real 115 exposes its cumulative call count → drives the budget soft-warning
     // in the agent loop; fakes/sim omit apiCallCount → no nudge.

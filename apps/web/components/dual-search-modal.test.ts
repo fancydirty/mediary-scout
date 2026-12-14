@@ -12,6 +12,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { requestSeriesAction, requestTrackingAction } from "../app/actions";
 import type { DualSearchExternalItem, DualSearchResponse } from "../app/api/search/route";
+import { ACTIVITY_CHANGE_EVENT } from "../lib/activity-observation";
 import { DualSearchModal } from "./dual-search-modal";
 
 const searchState = {
@@ -173,6 +174,7 @@ describe("DualSearchModal", () => {
     vi.resetAllMocks();
     vi.useFakeTimers();
     vi.stubGlobal("fetch", fetchSearch);
+    vi.stubGlobal("window", new EventTarget());
     searchState.searchOpen = false;
     searchState.searchInitialQuery = "";
   });
@@ -305,6 +307,36 @@ describe("DualSearchModal", () => {
     expect(searchState.showToast).toHaveBeenCalledExactlyOnceWith("已加入后台队列");
     expect(searchState.closeSearch).not.toHaveBeenCalled();
     expect(searchState.openMediaSheet).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("reconciles a submitted row in place when inLibrary becomes %s", async (inLibrary) => {
+    fetchSearch.mockResolvedValueOnce(response());
+    vi.mocked(requestTrackingAction).mockResolvedValueOnce({ status: "requested", message: "已加入后台队列" });
+    await searchForDune();
+    clickButton(props => props.children === "一键获取");
+    await vi.advanceTimersByTimeAsync(0);
+    pressKey("ArrowDown");
+    expect(renderToStaticMarkup(render())).toContain("已排队");
+    const notify = (key: string) => window.dispatchEvent(new CustomEvent(ACTIVITY_CHANGE_EVENT, {
+      detail: { completed: true, changedKeys: [key], activeKeys: [] },
+    }));
+    notify("tv:" + dune.tmdbId);
+    render();
+    expect(fetchSearch).toHaveBeenCalledTimes(1);
+    fetchSearch.mockResolvedValueOnce(Response.json([{ id: dune.id, inLibrary }]));
+    notify(dune.id);
+    render();
+    await vi.advanceTimersByTimeAsync(0);
+    const html = renderToStaticMarkup(render());
+    expect(html).not.toContain("已排队");
+    expect(html.match(/打开详情/g)?.length).toBe(inLibrary ? 2 : 1);
+    if (!inLibrary) expect(find(render(), "button", props => props.children === "一键获取")?.disabled).toBe(false);
+    expect(fetchSearch).toHaveBeenCalledTimes(2);
+    expect(String(fetchSearch.mock.calls[1]?.[0])).toContain("status=movie%3A438631");
+    expect(String(fetchSearch.mock.calls[1]?.[0])).toContain("w=drive-1");
+    expect(find(render(), "input")!.value).toBe("沙丘");
+    pressKey("Enter");
+    expect(searchState.openMediaSheet).toHaveBeenCalledExactlyOnceWith({ tmdbId: owned.tmdbId, mediaType: owned.mediaType });
   });
 
   it.each([

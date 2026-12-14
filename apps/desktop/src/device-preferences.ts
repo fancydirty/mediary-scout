@@ -6,7 +6,7 @@ export interface DevicePreferences {
   openAtLogin: boolean;
   keepRunning: boolean;
   speed: 1 | 1.25 | 1.5 | 2;
-  subtitles: "preferred" | "zh" | "off";
+  subtitles: "preferred" | "zh" | "hans" | "hant" | "bilingual" | "embedded" | "off";
   subtitleSize: "sm" | "md" | "lg";
 }
 
@@ -27,7 +27,8 @@ function isPlaybackSpeed(value: unknown): value is DevicePreferences["speed"] {
 }
 
 function isSubtitlePreference(value: unknown): value is DevicePreferences["subtitles"] {
-  return value === "preferred" || value === "zh" || value === "off";
+  return value === "preferred" || value === "zh" || value === "hans" || value === "hant" ||
+    value === "bilingual" || value === "embedded" || value === "off";
 }
 
 function isSubtitleSize(value: unknown): value is DevicePreferences["subtitleSize"] {

@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Bell, Film, X } from "lucide-react";
-import type { ActivityActiveRun, ActivityCompletedItem, ActivityView } from "../lib/activity-view";
+import type { ActivityActiveRun, ActivityCompletedItem } from "../lib/activity-view";
+import type { ActivitySnapshot } from "../lib/activity-observation";
 import { activityCompletionStatus } from "../lib/activity-completion-status";
 import { activeRunLabel } from "../lib/activity-season-label";
 import { isDemoModeClient } from "../lib/demo-mode";
@@ -12,7 +13,7 @@ import { useDemoAcquisitions, useDemoInProgress } from "../lib/use-demo-session"
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
 import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import { Button } from "./ui/button";
-import { ACTIVITY_REFRESH_EVENT, useCinemaOverlay } from "./cinema-overlay-context";
+import { useCinemaOverlay } from "./cinema-overlay-context";
 
 function humanProgressText(run: ActivityActiveRun): string {
   if (run.progress?.activity) {
@@ -42,94 +43,16 @@ function resolveSummaryLabel(input: {
   return "查看获取记录";
 }
 
-export function ActivityIsland({ storageId, onActiveRuns }: {
+export function ActivityIsland({ storageId, snapshot }: {
   storageId?: string | undefined;
-  onActiveRuns?: (runs: readonly ActivityActiveRun[]) => void;
+  snapshot?: ActivitySnapshot | null;
 }) {
   const [open, setOpen] = useState(false);
-  const [view, setView] = useState<ActivityView>({ active: [], recentCompleted: [] });
+  const view = snapshot ?? { active: [], recentCompleted: [] };
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [dismissedDoneIds, setDismissedDoneIds] = useState<Set<string>>(() => new Set());
-  const seenActive = useRef<Set<string>>(new Set());
-  const notifiedCompleted = useRef<Set<string>>(new Set());
-  const pollAbort = useRef<AbortController | null>(null);
-  const { openMediaSheet, showToast } = useCinemaOverlay();
-
-  // Reset per-drive observation state whenever the workspace drive changes.
-  useEffect(() => {
-    pollAbort.current?.abort();
-    pollAbort.current = null;
-    seenActive.current = new Set();
-    notifiedCompleted.current = new Set();
-    setDismissedDoneIds(new Set());
-    setView({ active: [], recentCompleted: [] });
-  }, [storageId]);
-
-  const poll = useCallback(async (force = false) => {
-    if (typeof document !== "undefined" && document.hidden) return;
-    if (pollAbort.current) {
-      if (!force) return;
-      pollAbort.current.abort();
-    }
-    const ctrl = new AbortController();
-    pollAbort.current = ctrl;
-    try {
-      const url = storageId ? `/api/activity?w=${encodeURIComponent(storageId)}` : "/api/activity";
-      const res = await fetch(url, { cache: "no-store", signal: ctrl.signal });
-      if (!res.ok || ctrl.signal.aborted) return;
-      const data = (await res.json()) as ActivityView;
-      if (ctrl.signal.aborted || pollAbort.current !== ctrl) return;
-      for (const run of data.active) {
-        seenActive.current.add(run.runId);
-      }
-      // When any previously observed active run lands in `recentCompleted`, notify listeners
-      // (such as `/spaces`) so live views auto-refresh without waiting for manual reload.
-      let newlyCompleted = false;
-      for (const item of data.recentCompleted) {
-        if (seenActive.current.has(item.workflowRunId) && !notifiedCompleted.current.has(item.workflowRunId)) {
-          notifiedCompleted.current.add(item.workflowRunId);
-          newlyCompleted = true;
-        }
-      }
-      setView(data);
-      if (newlyCompleted && typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent(ACTIVITY_REFRESH_EVENT, { detail: { source: "completed" } }));
-      }
-    } catch {
-      // keep previous snapshot on transient failure or abort
-    } finally {
-      if (pollAbort.current === ctrl) {
-        pollAbort.current = null;
-      }
-    }
-  }, [storageId]);
-
-  useEffect(() => {
-    void poll(true);
-    const onRefresh = (evt: Event) => {
-      const detail = (evt as CustomEvent<{ source?: string }>).detail;
-      if (detail?.source === "completed") return;
-      void poll(true);
-    };
-    window.addEventListener(ACTIVITY_REFRESH_EVENT, onRefresh);
-    return () => {
-      window.removeEventListener(ACTIVITY_REFRESH_EVENT, onRefresh);
-      pollAbort.current?.abort();
-      pollAbort.current = null;
-    };
-  }, [poll]);
-
-  useEffect(() => {
-    onActiveRuns?.(view.active);
-  }, [view.active, onActiveRuns]);
-
-  const activeCount = view.active.length;
-
-  useEffect(() => {
-    const intervalMs = activeCount > 0 || open ? 3500 : 18000;
-    const id = setInterval(() => void poll(), intervalMs);
-    return () => clearInterval(id);
-  }, [activeCount, open, poll]);
+  const { openMediaSheet, showToast, refreshActivity } = useCinemaOverlay();
+  useEffect(() => setDismissedDoneIds(new Set()), [storageId]);
 
   const demoAcq = useDemoAcquisitions();
   const demoActive = demoInProgressActivityItems(useDemoInProgress());
@@ -142,7 +65,7 @@ export function ActivityIsland({ storageId, onActiveRuns }: {
     .filter((r) => r.status === "queued")
     .sort((a, b) => (a.queuePosition ?? 0) - (b.queuePosition ?? 0));
   const completed: ActivityCompletedItem[] = view.recentCompleted.filter((item) =>
-    seenActive.current.has(item.workflowRunId),
+    snapshot?.sessionIds.has(item.workflowRunId),
   );
   const unseenCompleted = completed.filter((item) => !dismissedDoneIds.has(item.workflowRunId));
 
@@ -161,6 +84,7 @@ export function ActivityIsland({ storageId, onActiveRuns }: {
 
   const handleOpenChange = (nextOpen: boolean) => {
     setOpen(nextOpen);
+    if (nextOpen) refreshActivity();
     if (!nextOpen && (completed.length > 0 || demoDone.length > 0)) {
       setDismissedDoneIds((prev) => {
         const next = new Set(prev);
@@ -182,11 +106,11 @@ export function ActivityIsland({ storageId, onActiveRuns }: {
       const data = (await res.json().catch(() => ({}))) as { status?: string; error?: string };
       if (!res.ok) {
         showToast(data.error ?? "取消失败，请稍后重试");
-        await poll();
+        refreshActivity();
         return;
       }
       showToast(data.status === "cancelled" ? "已移出获取队列" : "任务已在执行中，无法移出");
-      await poll();
+      refreshActivity();
     } catch {
       showToast("取消请求失败，请检查网络连接");
     } finally {
@@ -301,10 +225,10 @@ export function ActivityIsland({ storageId, onActiveRuns }: {
                         {subLabel ? <span className="ml-1.5 font-normal text-[var(--m2-ink-3)]">{subLabel}</span> : null}
                       </div>
                       <div className="m2-tabular mt-0.5 text-xs text-[var(--m2-ink-2)]">
-                        排队第 {run.queuePosition ?? 1} 位 · 等待自动处理
+                        {run.queueLabel ?? `排队第 ${run.queuePosition ?? 1} 位 · 等待自动处理`}
                       </div>
                     </div>
-                    {!isDemo ? (
+                    {!isDemo && !run.remote ? (
                       <Button
                         variant="ghost"
                         size="sm"
@@ -363,7 +287,7 @@ function RecentlyCompletedRow({ item }: { item: ActivityCompletedItem }) {
     item.missingRanges.length > 0 ? `缺 ${compactRanges(item.missingRanges)}` : null,
     item.driveLabels.join(" / "),
     item.sizeText,
-    ok ? label : null,
+    ok && item.status !== "processed" ? label : null,
   ].filter(Boolean).join(" · ");
   return (
     <div className="grid grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-3 last:border-b-0">
@@ -373,7 +297,7 @@ function RecentlyCompletedRow({ item }: { item: ActivityCompletedItem }) {
         {subtitle ? <div className="m2-tabular mt-0.5 text-xs break-words text-[var(--m2-ink-2)]">{subtitle}</div> : null}
       </div>
       <span className={`m2-badge whitespace-nowrap text-[11px] ${ok ? "m2-badge-ok" : "m2-badge-warn"}`}>
-        {ok ? "就绪" : label}
+        {ok && item.status !== "processed" ? "就绪" : label}
       </span>
     </div>
   );

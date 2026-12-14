@@ -378,9 +378,9 @@ async function syncReplica(ctx: AccountContext, config: LocalConfig, conn: SyncC
   await writeDevice(ctx, config, await executionProfile(ctx, config, conn), Date.now());
   const adapter = new RepositorySyncAdapter(ctx.repo, ctx.accountId, config.deviceId, {
     configGeneration: config.configGeneration, vaultId: config.vaultId,
-    ...(isHost(config) ? { primaryMobileSettings: async (previousRuns: unknown) => {
+    ...(isHost(config) ? { primaryMobileSettings: async (previousRuns: unknown, previousFeed?: unknown) => {
       const { loadPrimaryMobileSettings } = await import("./mobile-snapshots");
-      return loadPrimaryMobileSettings(ctx.repo, ctx.accountId, previousRuns);
+      return loadPrimaryMobileSettings(ctx.repo, ctx.accountId, previousRuns, Date.now(), previousFeed);
     } } : {}),
   });
   const result = await runSyncCycle({ ...conn, adapter }).catch(async (error: unknown) => {

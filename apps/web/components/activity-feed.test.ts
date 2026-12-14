@@ -48,6 +48,8 @@ vi.mock("./ui/popover", () => {
 
 import { ActivityFeed, cancelCopy, retryRefusalCopy } from "./activity-feed";
 import { ActivityIsland } from "./activity-island";
+import { ActivityContext } from "./use-activity";
+import { createActivityObserver } from "../lib/activity-observation";
 import { CinemaOverlayProvider } from "./cinema-overlay-context";
 
 afterEach(() => {
@@ -158,6 +160,25 @@ describe("ActivityFeed surface & /feed route links", () => {
     expect(html).not.toContain("E10");
     expect(html).toContain('aria-expanded="false"');
     expect(html).toContain("+2 段");
+  });
+
+  it("keeps viewer jobs read-only and never claims that a processed order is playable", () => {
+    const observe = createActivityObserver();
+    observe({ active: [], recentCompleted: [] });
+    const snapshot = observe({
+      active: [{ runId: "remote:queued", remote: true, tmdbId: 1, title: "异星", type: "movie", year: 2025, kind: "movie_init",
+        posterPath: null, seasonNumber: null, seasonNumbers: [], status: "queued", queuePosition: null,
+        missingCount: 0, progress: null, queueLabel: "等待主设备上线" }],
+      recentCompleted: [{ ...landed, remote: true, status: "failed" },
+        { ...noCoverage, remote: true, status: "processed" }],
+    });
+    const html = renderToStaticMarkup(createElement(CinemaOverlayProvider, {
+      children: createElement(ActivityContext.Provider, { value: { snapshot } },
+        createElement(ActivityFeed, {}), createElement(ActivityIsland, { snapshot })),
+    }));
+    expect(html.match(/等待主设备上线/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(html).toContain("已处理");
+    expect(html).not.toMatch(/重试获取|移出|取消获取|就绪/);
   });
 
   it("shows completed metadata and warnings under the bell with paths to the feed and the full queue", () => {

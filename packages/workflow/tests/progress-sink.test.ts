@@ -27,10 +27,14 @@ describe("makeProgressSink", () => {
     expect(repo.writes[0]!.runId).toBe("r1");
   });
 
-  it("accumulates obtained from markObtained and drives the mark band by obtained/needed", () => {
+  it("drives the mark band only after the sandbox verifies the video files", async () => {
     const repo = fakeRepo();
     const sink = makeProgressSink({ repository: repo, workflowRunId: "r", neededHint: 4, now: () => "t" });
-    sink({ toolName: "markObtained", args: { codes: ["S1E1", "S1E2"] }, activity: "已确认 2 集入库", phase: "mark" });
+    const args = { episodes: [{ code: "S01E01", videoFileIds: ["v1"] }, { code: "S01E02", videoFileIds: ["v2"] }] };
+    sink({ toolName: "markObtained", args, stage: "start", ...interpretTool("markObtained", args) });
+    expect(repo.writes.at(-1)!.progress.obtained).toBe(0);
+    sink({ toolName: "markObtained", args, stage: "end", ok: true, activity: "核对完成", phase: "mark" });
+    await flushMicrotasks();
     const p = repo.writes.at(-1)!.progress;
     expect(p.obtained).toBe(2);
     expect(p.needed).toBe(4);
@@ -49,7 +53,7 @@ describe("makeProgressSink", () => {
   it("ignores the MOVIE sentinel in the obtained count", () => {
     const repo = fakeRepo();
     const sink = makeProgressSink({ repository: repo, workflowRunId: "r", neededHint: 1, now: () => "t" });
-    sink({ toolName: "markObtained", args: { codes: ["MOVIE"] }, activity: "影片已入库", phase: "mark" });
+    sink({ toolName: "markObtained", args: { episodes: [{code: "MOVIE", videoFileIds: ["v"]}] }, stage: "end", ok: true, activity: "核对完成", phase: "mark" });
     expect(repo.writes.at(-1)!.progress.obtained).toBe(0);
   });
 

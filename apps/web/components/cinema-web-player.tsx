@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref, type SyntheticEvent } from "react";
+import { useCallback, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref, type SyntheticEvent } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
   Container,
@@ -19,6 +19,9 @@ import {
 } from "@media-track/workflow/playback-thresholds";
 import {
   AlertTriangle,
+  ArrowLeft,
+  Check,
+  ChevronRight,
   Captions,
   ChevronDown,
   Copy,
@@ -38,6 +41,8 @@ import type ASS from "assjs";
 import type { MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
 import { copyPlaybackAddress, EXTERNAL_PLAYERS, externalPlayerHref, type ExternalPlayer } from "../lib/player-handoff";
 import { readWebPlaybackPreferences, readWebPlayerPreferences, saveWebPlayerSubtitlePreferences } from "../lib/web-playback-preferences";
+import { rankPlaybackSubtitles, subtitleLabel, subtitleMenu } from "../lib/subtitle-selection";
+import { positionDialogue, showSingleTrack, useEmbeddedTracks } from "./media-sheet/browser-captions";
 import { formatSourceLabel, handleSourceMenuNavigation } from "./media-sheet/playback-target";
 import { Button } from "./ui/button";
 
@@ -48,7 +53,6 @@ const SUB_OFFSET_MAX_ENTRIES = 100;
 const AUTO_ADVANCE_SECONDS = 5;
 const MAX_AUTO_NETWORK_RETRIES = 2;
 const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
-const CHINESE_SUBTITLE_LANGUAGES = new Set(["zh", "chi", "zho", "cmn", "yue", "chs", "cht"]);
 
 // React portals still bubble to Video.js, whose pointerup focuses the player
 // and dismisses the popover before click. Leave pointerdown alone: Radix needs
@@ -104,6 +108,7 @@ export interface CinemaWebPlayerProps {
   episodeNumber: number;
   startSeconds: number;
   subtitles: MediaSheetSubtitle[];
+  subtitleManager?: ReactNode;
   sources?: MediaSourceOption[];
   activeMediaSourceId?: string | undefined;
   onSelectSource?: (mediaSourceId: string) => void;
@@ -118,18 +123,6 @@ export interface CinemaWebPlayerProps {
 function clampSubOffset(val: number): number {
   const clamped = Math.max(SUB_OFFSET_MIN, Math.min(SUB_OFFSET_MAX, val));
   return Math.round(clamped * 100) / 100;
-}
-
-function defaultSubtitleId(subtitles: MediaSheetSubtitle[], language: "preferred" | "zh"): string | null {
-  if (language === "zh") {
-    const chinese = subtitles.filter((subtitle) => {
-      const [primary = ""] = subtitle.language.trim().toLowerCase().split(/[-_]/, 1);
-      return CHINESE_SUBTITLE_LANGUAGES.has(primary);
-    });
-    const choice = chinese.find((subtitle) => subtitle.isDefault) ?? chinese[0];
-    if (choice) return choice.id;
-  }
-  return (subtitles.find((subtitle) => subtitle.isDefault) ?? subtitles[0])?.id ?? null;
 }
 
 function loadSubOffsetForId(subId: string | null): number {
@@ -183,6 +176,7 @@ export function CinemaWebPlayer({
   episodeNumber,
   startSeconds,
   subtitles,
+  subtitleManager,
   sources,
   activeMediaSourceId,
   onSelectSource,
@@ -248,20 +242,27 @@ export function CinemaWebPlayer({
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [prefs, setPrefs] = useState(readWebPlayerPreferences);
-  const playableSubs = useMemo(() => subtitles.filter((s) => s.ext !== "sup"), [subtitles]);
-  const bitmapSubs = useMemo(() => subtitles.filter((s) => s.ext === "sup"), [subtitles]);
+  const [subtitleOpen, setSubtitleOpen] = useState(false);
+  const [moreSubtitles, setMoreSubtitles] = useState(false);
+  const [failedTracks, setFailedTracks] = useState<string[]>([]);
+  const [plainTrack, setPlainTrack] = useState<string>();
+  const embedded = useEmbeddedTracks(videoRef, url);
+  const playableSubs = useMemo(() => rankPlaybackSubtitles([...embedded, ...subtitles], prefs.subtitleLanguage),
+    [embedded, subtitles, prefs.subtitleLanguage]);
+  const bitmapSubs = useMemo(() => subtitles.filter(s => s.ext === "sup"), [subtitles]);
+  const defaultSubId = playableSubs.find(sub => !failedTracks.includes(sub.id))?.id ?? null;
 
-  const defaultSubId = useMemo(
-    () => defaultSubtitleId(playableSubs, prefs.subtitleLanguage),
-    [playableSubs, prefs.subtitleLanguage],
-  );
-
+  const offsetKey = useCallback((id: string | null) => {
+    if (!id) return null;
+    if (id.startsWith("embedded:")) return null; // browser track numbers do not survive a reload
+    return activeMediaSourceId ? JSON.stringify([itemId,activeMediaSourceId,id]) : id;
+  },[itemId,activeMediaSourceId]);
   const manualSubSelectionRef = useRef(false);
   const [selectedSubId, setSelectedSubId] = useState<string | null>(() =>
     prefs.disabled ? null : defaultSubId,
   );
   const [subOffsetSec, setSubOffsetSec] = useState<number>(() =>
-    loadSubOffsetForId(prefs.disabled ? null : defaultSubId),
+    loadSubOffsetForId(offsetKey(prefs.disabled ? null : defaultSubId)),
   );
   const subOffsetRef = useRef<number>(subOffsetSec);
   subOffsetRef.current = subOffsetSec;
@@ -285,9 +286,20 @@ export function CinemaWebPlayer({
     [playableSubs, selectedSubId],
   );
   const useAssRenderer = Boolean(
-    selectedSub && (selectedSub.ext === "ass" || selectedSub.ext === "ssa") && prefs.preferStyledAss,
+    selectedSub && plainTrack !== selectedSub.id && (selectedSub.ext === "ass" || selectedSub.ext === "ssa") && prefs.preferStyledAss,
   );
-  const useNativeVtt = Boolean(selectedSub && !useAssRenderer);
+  const useNativeVtt = Boolean(selectedSub && !selectedSub.embedded && !useAssRenderer);
+  const quickTracks = subtitleMenu(playableSubs, selectedSub);
+
+  const handleTrackFailure = (id: string) => {
+    if (id !== selectedSubId || failedTracks.includes(id)) return;
+    setFailedTracks(old => [...old, id]);
+    const fallback = manualSubSelectionRef.current ? null :
+      playableSubs.find(s => s.id !== id && !failedTracks.includes(s.id))?.id ?? null;
+    setSelectedSubId(fallback);
+    setSubOffsetSec(loadSubOffsetForId(offsetKey(fallback)));
+    onToast?.(fallback ? "字幕不可用，已尝试备用字幕" : "这份字幕不可用，可在字幕菜单中更换");
+  };
 
   const updatePrefs = useCallback((patch: Parameters<typeof saveWebPlayerSubtitlePreferences>[0]) => {
     try {
@@ -300,21 +312,22 @@ export function CinemaWebPlayer({
 
   const selectSubtitle = useCallback((id: string | null) => {
     manualSubSelectionRef.current = true;
+    if (id) setFailedTracks(old => old.filter(track => track !== id));
     setSelectedSubId(id);
-    setSubOffsetSec(loadSubOffsetForId(id));
+    setSubOffsetSec(loadSubOffsetForId(offsetKey(id)));
     updatePrefs({ disabled: id === null });
-  }, [updatePrefs]);
+  }, [updatePrefs,offsetKey]);
 
   const updateSubOffset = useCallback(
     (updater: number | ((prev: number) => number)) => {
       setSubOffsetSec((prev) => {
         const raw = typeof updater === "function" ? updater(prev) : updater;
         const clamped = clampSubOffset(raw);
-        saveSubOffsetForId(selectedSubId, clamped);
+        saveSubOffsetForId(offsetKey(selectedSubId), clamped);
         return clamped;
       });
     },
-    [selectedSubId],
+    [selectedSubId,offsetKey],
   );
 
   const clearTransientTimers = useCallback(() => {
@@ -351,6 +364,10 @@ export function CinemaWebPlayer({
       hideTimerRef.current = null;
     }
     setControlsVisible(true);
+    setSubtitleOpen(false);
+    setMoreSubtitles(false);
+    setFailedTracks([]);
+    setPlainTrack(undefined);
     readyToSyncRef.current = !isSourceSwitch && startSeconds < PLAYBACK_RESUME_MIN_SECONDS;
     pendingInitialSeekRef.current = null;
     if (!isSourceSwitch) {
@@ -367,11 +384,13 @@ export function CinemaWebPlayer({
     setResumeBannerSeconds(null);
     setAutoAdvanceCountdown(null);
 
-    if (!isSourceSwitch) {
+    if (isSourceSwitch) {
+      setSubOffsetSec(loadSubOffsetForId(offsetKey(selectedSubId)));
+    } else {
       manualSubSelectionRef.current = false;
       const nextSub = prefsDisabledRef.current ? null : defaultSubIdRef.current;
       setSelectedSubId(nextSub);
-      setSubOffsetSec(loadSubOffsetForId(nextSub));
+      setSubOffsetSec(loadSubOffsetForId(offsetKey(nextSub)));
       setShouldAutoPlay(true);
     }
   }, [itemId, url, startSeconds, activeMediaSourceId, clearTransientTimers]);
@@ -383,8 +402,8 @@ export function CinemaWebPlayer({
     const fallback = prefs.disabled ? null : defaultSubId;
     if (fallback === selectedSubId) return;
     setSelectedSubId(fallback);
-    setSubOffsetSec(loadSubOffsetForId(fallback));
-  }, [playableSubs, selectedSubId, defaultSubId, prefs.disabled]);
+    setSubOffsetSec(loadSubOffsetForId(offsetKey(fallback)));
+  }, [playableSubs, selectedSubId, defaultSubId, prefs.disabled, offsetKey]);
 
   // Honor explicit subtitle switch requests initiated from the parent detail sheet
   const lastAppliedSubSelectionSeqRef = useRef<number>(0);
@@ -639,7 +658,7 @@ export function CinemaWebPlayer({
         }
       } catch {
         if (!cancelled) {
-          updatePrefs({ preferStyledAss: false });
+          setPlainTrack(selectedSub.id);
           onToast?.("特效字幕加载失败，已自动切换为简洁字幕");
         }
       }
@@ -663,7 +682,7 @@ export function CinemaWebPlayer({
         assInstanceRef.current = null;
       }
     };
-  }, [selectedSub, useAssRenderer, onToast, updatePrefs]);
+  }, [selectedSub, useAssRenderer, onToast, url]);
 
   // Apply lossless absolute subtitle offset to native WebVTT `<track>` (with Jellyfin Firefox activeCue fix)
   const applyVttOffsetToTrack = useCallback((track: TextTrack, targetOffset: number) => {
@@ -682,12 +701,13 @@ export function CinemaWebPlayer({
       cue.startTime = nextStart;
       cue.endTime = nextEnd;
     }
+    if (trackRef.current?.track !== track) { track.mode = "showing"; return; }
     // Jellyfin Web Firefox workaround: toggle disabled -> showing next tick to clear stale active cues
     track.mode = "disabled";
     if (vttRefreshTimerRef.current) clearTimeout(vttRefreshTimerRef.current);
     vttRefreshTimerRef.current = setTimeout(() => {
       vttRefreshTimerRef.current = null;
-      if (track.mode === "disabled") {
+      if (trackRef.current?.track === track && track.mode === "disabled") {
         track.mode = "showing";
       }
     }, 0);
@@ -698,25 +718,32 @@ export function CinemaWebPlayer({
       assInstanceRef.current.delay = subOffsetSec;
       return;
     }
-    if (useNativeVtt && trackRef.current?.track) {
+    if (selectedSub?.embedded) {
+      applyVttOffsetToTrack(selectedSub.embedded, subOffsetSec);
+    } else if (useNativeVtt && trackRef.current?.track) {
       const track = trackRef.current.track;
       if (track.cues && track.cues.length > 0) {
         applyVttOffsetToTrack(track, subOffsetSec);
       }
     }
-  }, [subOffsetSec, useAssRenderer, useNativeVtt, applyVttOffsetToTrack]);
+  }, [subOffsetSec, useAssRenderer, useNativeVtt, selectedSub?.embedded, applyVttOffsetToTrack]);
 
-  // Sync `<track>` visibility strictly via `trackRef` (immune to embedded container tracks)
   useEffect(() => {
-    const v = videoRef.current;
-    const managedTrack = trackRef.current?.track ?? null;
-    if (v) {
-      for (let i = 0; i < v.textTracks.length; i += 1) {
-        const track = v.textTracks[i]!;
-        track.mode = useNativeVtt && managedTrack && track === managedTrack ? "showing" : "disabled";
-      }
-    }
-  }, [useNativeVtt, selectedSub?.id]);
+    const tracks = videoRef.current?.textTracks;
+    if (!tracks) return;
+    const visible = selectedSub?.embedded ?? (useNativeVtt ? trackRef.current?.track : null);
+    showSingleTrack(tracks, visible ?? null);
+    if (selectedSub?.embedded) applyVttOffsetToTrack(selectedSub.embedded, subOffsetRef.current);
+  }, [embedded, useNativeVtt, selectedSub, applyVttOffsetToTrack]);
+
+  useEffect(() => {
+    const track = selectedSub?.embedded ?? (useNativeVtt ? trackRef.current?.track : null);
+    if (!track) return;
+    const position = () => positionDialogue(track, controlsVisible || subtitleOpen, prefs.size);
+    position();
+    track.addEventListener("cuechange", position);
+    return () => track.removeEventListener("cuechange", position);
+  }, [selectedSub, controlsVisible, subtitleOpen, prefs.size, useNativeVtt]);
 
   // Runtime Chrome silent-MKV (AC3/DTS/TrueHD) & black-screen HEVC/DV health probe
   useEffect(() => {
@@ -1097,9 +1124,13 @@ export function CinemaWebPlayer({
                 srcLang={selectedSub.language || "und"}
                 src={`/api/subtitles/${encodeURIComponent(selectedSub.id)}?format=vtt`}
                 default
+                onError={ev => { ev.stopPropagation(); if(ev.currentTarget === trackRef.current) handleTrackFailure(selectedSub.id); }}
                 onLoad={(ev) => {
+                  if (ev.currentTarget !== trackRef.current) return;
                   const track = ev.currentTarget.track;
+                  if (!track.cues?.length) { handleTrackFailure(selectedSub.id); return; }
                   track.mode = "showing";
+                  positionDialogue(track, controlsVisible || subtitleOpen, prefs.size);
                   if (Math.abs(subOffsetRef.current) >= 0.001) {
                     applyVttOffsetToTrack(track, subOffsetRef.current);
                   }
@@ -1117,14 +1148,14 @@ export function CinemaWebPlayer({
           {/* Top Cinema Bar */}
           <div
             className={`absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/40 to-transparent px-4 py-3 transition-opacity duration-200 ${
-              controlsVisible ? "opacity-100" : "pointer-events-none opacity-0"
+              (controlsVisible || subtitleOpen) ? "opacity-100" : "pointer-events-none opacity-0"
             }`}
           >
             <div className="flex min-w-0 items-center gap-2 text-xs text-white/90">
               <span className="truncate font-medium">{title}</span>
               {selectedSub ? (
-                <span className="shrink-0 rounded-full bg-white/15 px-2 py-0.5 text-[10px] text-white/80">
-                  {useAssRenderer ? "特效字幕" : "字幕"} · {selectedSub.displayTitle}
+                <span className="hidden max-w-44 truncate text-xs text-white/75 sm:block">
+                  {subtitleLabel(selectedSub)}
                   {subOffsetSec !== 0 ? ` (${subOffsetSec > 0 ? "+" : ""}${subOffsetSec.toFixed(2)}s)` : ""}
                 </span>
               ) : null}
@@ -1239,7 +1270,7 @@ export function CinemaWebPlayer({
           {/* Bottom Cinema Controls powered by @videojs/react headless primitives */}
           <div
             className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-3 transition-opacity duration-200 ${
-              controlsVisible ? "opacity-100" : "pointer-events-none opacity-0"
+              (controlsVisible || subtitleOpen) ? "opacity-100" : "pointer-events-none opacity-0"
             }`}
           >
             {/* Accessible Time Slider — >=32px pointer/touch hit target around sleek 4px track */}
@@ -1359,12 +1390,11 @@ export function CinemaWebPlayer({
                   </Popover.Root>
                 ) : null}
 
-                {/* Unified Subtitle & Offset Popover (Radix — Portaled inside fullscreen <Container>) */}
-                <Popover.Root>
+                <Popover.Root open={subtitleOpen} onOpenChange={open=>{setSubtitleOpen(open);setMoreSubtitles(false);bumpControls();}}>
                   <Popover.Trigger asChild>
                     <button
                       type="button"
-                      aria-label="字幕与偏移设置"
+                      aria-label="字幕"
                       className={`inline-flex h-8 min-w-8 cursor-pointer items-center justify-center gap-1 rounded-full px-2.5 text-xs transition-colors ${
                         selectedSub
                           ? "bg-[var(--m2-accent)]/25 text-[var(--m2-accent)] hover:bg-[var(--m2-accent)]/35"
@@ -1372,7 +1402,7 @@ export function CinemaWebPlayer({
                       }`}
                     >
                       <Captions size={15} />
-                      <span className="hidden sm:inline">{selectedSub ? "字幕" : "无字幕"}</span>
+                      <span className="hidden sm:inline">字幕</span>
                     </button>
                   </Popover.Trigger>
                   <Popover.Portal container={isFullscreen ? (portalContainer ?? fullscreenShellRef.current ?? undefined) : undefined}>
@@ -1382,63 +1412,48 @@ export function CinemaWebPlayer({
                       sideOffset={10}
                       collisionPadding={12}
                       {...popoverEvents}
-                      className="pointer-events-auto z-[600] w-[min(304px,calc(100vw-24px))] rounded-[14px] border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-3 text-xs text-[var(--m2-ink)] shadow-2xl"
+                      aria-label={moreSubtitles ? "更多字幕" : "字幕"}
+                      onKeyDown={stopPlayerEvent}
+                      className="pointer-events-auto z-[600] max-h-[min(72dvh,var(--radix-popover-content-available-height))] overflow-y-auto overscroll-contain rounded-2xl bg-[var(--m2-paper-2)] p-3 text-[13px] text-[var(--m2-ink)] shadow-[var(--m2-shadow-overlay)] outline-none"
+                      style={{width: moreSubtitles ? "min(380px,calc(100vw - 24px))" : "min(258px,calc(100vw - 24px))"}}
                     >
-                      <div className="mb-2 flex items-center justify-between">
-                        <span className="font-semibold text-[var(--m2-ink)]">外挂字幕</span>
-                        {selectedSub && (selectedSub.ext === "ass" || selectedSub.ext === "ssa") ? (
-                          <button
-                            type="button"
-                            onClick={() => updatePrefs({ preferStyledAss: !prefs.preferStyledAss })}
-                            className="cursor-pointer rounded-full border border-[var(--m2-rule)] px-2 py-0.5 text-[11px] text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)]"
-                          >
-                            {prefs.preferStyledAss ? "特效渲染：开" : "简洁字幕"}
-                          </button>
-                        ) : null}
-                      </div>
-
-                      <div className="max-h-40 space-y-1 overflow-y-auto">
-                        <button
-                          type="button"
-                          onClick={() => selectSubtitle(null)}
-                          className={`flex w-full cursor-pointer items-center justify-between rounded-[8px] px-2.5 py-1.5 text-left ${
-                            selectedSubId === null
-                              ? "bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
-                              : "text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-1)]"
-                          }`}
-                        >
-                          <span>关闭字幕</span>
-                          {selectedSubId === null ? <span>✓</span> : null}
+                      {moreSubtitles && (
+                        <button type="button" onClick={()=>setMoreSubtitles(false)}
+                          className="mb-1 flex min-h-10 w-full cursor-pointer items-center gap-2 px-2 text-left font-semibold">
+                          <ArrowLeft size={16} aria-hidden="true"/>更多字幕
                         </button>
-
-                        {playableSubs.map((sub) => (
-                          <button
-                            key={sub.id}
-                            type="button"
-                            onClick={() => selectSubtitle(sub.id)}
-                            className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left ${
-                              selectedSubId === sub.id
-                                ? "bg-[var(--m2-accent-soft)] text-[var(--m2-accent-text)]"
-                                : "text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-1)]"
-                            }`}
-                          >
-                            <span className="truncate">{sub.displayTitle}</span>
-                            <span className="shrink-0 text-[10px] uppercase opacity-70">{sub.ext}</span>
+                      )}
+                      <button type="button" onClick={()=>{selectSubtitle(null);setSubtitleOpen(false);}}
+                        className="flex min-h-10 w-full cursor-pointer items-center justify-between rounded-lg px-2.5 text-left hover:bg-[var(--m2-paper-3)]"
+                        aria-pressed={!selectedSub}>
+                        <span>关闭字幕</span>
+                        {!selectedSub && <Check size={16} aria-hidden="true" className="text-[var(--m2-accent-text)]"/>}
+                      </button>
+                      {(moreSubtitles ? playableSubs : quickTracks).map((sub,i) => (
+                        <button key={sub.id} type="button" aria-pressed={selectedSubId===sub.id}
+                          onClick={()=>{selectSubtitle(sub.id);setSubtitleOpen(false);}}
+                          className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--m2-paper-3)]">
+                          <span className="min-w-0 flex-1 truncate">{subtitleLabel(sub)}</span>
+                          {moreSubtitles && <span className="truncate text-xs text-[var(--m2-ink-2)]">
+                            {sub.embedded ? "内嵌" : sub.source==="drive" ? "随片" : "外挂"}
+                            {sub.embedded ? ` · 轨道 ${i+1}` : ` · ${sub.ext.toUpperCase()}${sub.displayTitle.match(/ #\d+$/)?.[0] ?? ""}`}
+                            {sub.isForced ? " · 强制" : sub.isHearingImpaired ? " · 听障" : ""}{sub.userDefault?" · 默认":""}
+                          </span>}
+                          {selectedSubId===sub.id && <Check size={16} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true"/>}
+                        </button>
+                      ))}
+                      {!moreSubtitles && <button type="button" onClick={()=>setMoreSubtitles(true)}
+                        className="mt-1 flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)]">
+                        <span>更多字幕</span><ChevronRight size={16} aria-hidden="true"/>
+                      </button>}
+                      {moreSubtitles && <>
+                        {bitmapSubs.length>0 && <p className="mx-2.5 text-xs text-[var(--m2-ink-2)]">另有 {bitmapSubs.length} 份图形字幕，可在桌面播放器使用。</p>}
+                        {selectedSub && (selectedSub.ext === "ass" || selectedSub.ext === "ssa") && (
+                          <button type="button" onClick={()=>{setPlainTrack(undefined);updatePrefs({preferStyledAss:!useAssRenderer});}}
+                            className="flex min-h-10 w-full cursor-pointer items-center justify-between px-2.5 text-[var(--m2-ink-2)]">
+                            <span>字幕样式</span><span>{useAssRenderer?"原版特效":"简洁"}</span>
                           </button>
-                        ))}
-
-                        {bitmapSubs.map((sub) => (
-                          <div
-                            key={sub.id}
-                            className="flex items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-[var(--m2-ink-3)] opacity-70"
-                            title="图形字幕请切换桌面播放器 / IINA / Infuse 播放"
-                          >
-                            <span className="truncate">{sub.displayTitle}</span>
-                            <span className="shrink-0 text-[10px]">图形字幕 · 外部播</span>
-                          </div>
-                        ))}
-                      </div>
-
+                        )}
                       {selectedSub ? (
                         <>
                           <div className="mt-3 border-t border-[var(--m2-rule-subtle)] pt-2.5">
@@ -1452,14 +1467,14 @@ export function CinemaWebPlayer({
                               <button
                                 type="button"
                                 onClick={() => updateSubOffset((prev) => prev - 2)}
-                                className="flex-1 cursor-pointer rounded-[7px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] py-1 text-center hover:border-[var(--m2-rule)]"
+                                className="min-h-9 flex-1 cursor-pointer rounded-[7px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] py-1 text-center hover:border-[var(--m2-rule)]"
                               >
                                 −2s
                               </button>
                               <button
                                 type="button"
                                 onClick={() => updateSubOffset((prev) => prev - 0.25)}
-                                className="flex-1 cursor-pointer rounded-[7px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] py-1 text-center hover:border-[var(--m2-rule)]"
+                                className="min-h-9 flex-1 cursor-pointer rounded-[7px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] py-1 text-center hover:border-[var(--m2-rule)]"
                               >
                                 −0.25s
                               </button>
@@ -1473,14 +1488,14 @@ export function CinemaWebPlayer({
                               <button
                                 type="button"
                                 onClick={() => updateSubOffset((prev) => prev + 0.25)}
-                                className="flex-1 cursor-pointer rounded-[7px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] py-1 text-center hover:border-[var(--m2-rule)]"
+                                className="min-h-9 flex-1 cursor-pointer rounded-[7px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] py-1 text-center hover:border-[var(--m2-rule)]"
                               >
                                 +0.25s
                               </button>
                               <button
                                 type="button"
                                 onClick={() => updateSubOffset((prev) => prev + 2)}
-                                className="flex-1 cursor-pointer rounded-[7px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] py-1 text-center hover:border-[var(--m2-rule)]"
+                                className="min-h-9 flex-1 cursor-pointer rounded-[7px] border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] py-1 text-center hover:border-[var(--m2-rule)]"
                               >
                                 +2s
                               </button>
@@ -1516,6 +1531,10 @@ export function CinemaWebPlayer({
                           ) : null}
                         </>
                       ) : null}
+                        <div className="mt-3 border-t border-[var(--m2-rule-subtle)] pt-3">
+                          {subtitleManager}
+                        </div>
+                      </>}
                     </Popover.Content>
                   </Popover.Portal>
                 </Popover.Root>

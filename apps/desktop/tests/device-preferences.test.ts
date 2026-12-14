@@ -33,6 +33,14 @@ describe("desktop preference persistence", () => {
     expect(readdirSync(userData)).toEqual(["device-preferences.json"]);
   });
 
+  it.each(["preferred", "zh", "hans", "hant", "bilingual", "embedded", "off"] as const)(
+    "round trips %s through the IPC validator and preference file", (subtitles) => {
+      expect(parseDevicePreferenceChange("subtitles", subtitles)).toEqual({ key: "subtitles", value: subtitles });
+      writeLocalDevicePreferences(file, { ...readLocalDevicePreferences(file), subtitles });
+      expect(readLocalDevicePreferences(file).subtitles).toBe(subtitles);
+    },
+  );
+
   it("restores valid fields from partial data and ignores any stored login item", () => {
     writeFileSync(file, '{"openAtLogin":true,"keepRunning":false,"speed":"2"}');
     expect(readLocalDevicePreferences(file)).toEqual({ keepRunning: false, speed: 1, subtitles: "preferred", subtitleSize: "md" });

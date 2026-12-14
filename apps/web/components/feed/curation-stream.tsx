@@ -51,6 +51,7 @@ export function CurationStream({
   isDemo,
   busyAcquireKeys,
   queuedAcquireKeys,
+  libraryStatus,
   onAcquireSingle,
   onAcquireBatch,
   onOpenCreateCollection,
@@ -67,6 +68,7 @@ export function CurationStream({
   isDemo: boolean;
   busyAcquireKeys: ReadonlySet<string>;
   queuedAcquireKeys: ReadonlySet<string>;
+  libraryStatus?: FeedPageData["libraryStatus"];
   onAcquireSingle: (target: DirectAcquireTarget) => Promise<void>;
   onAcquireBatch: (targets: readonly DirectAcquireTarget[], collectionTitle: string) => Promise<void>;
   onOpenCreateCollection: () => void;
@@ -257,10 +259,11 @@ export function CurationStream({
     tmdbId: number,
     serverStatus: CollectionItemLiveStatus,
   ): CollectionItemLiveStatus => {
-    if (serverStatus === "playable") return "playable";
     const key = mediaNamespaceKey(mediaType, tmdbId);
+    const current = libraryStatus ? libraryStatus[key] ?? "unowned" : serverStatus;
+    if (current === "playable") return "playable";
     if (queuedAcquireKeys.has(key) || busyAcquireKeys.has(key)) return "acquiring";
-    return serverStatus;
+    return current;
   };
 
   return (

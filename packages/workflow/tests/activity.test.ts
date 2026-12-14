@@ -87,9 +87,9 @@ describe("interpretTool — real agent tool names → cleaned 中文 + phase", (
     expect(interpretTool("discardStaging", {}).phase).toBe("finalize");
   });
 
-  it("markObtained counts codes and episodes bindings (deduplicating overlap and special-casing MOVIE)", () => {
+  it("markObtained distinguishes checking a movie or episode set from verified file bindings", async () => {
     expect(interpretTool("markObtained", { codes: ["S05E1", "S05E2"] })).toEqual({
-      activity: "已确认 2 集入库",
+      activity: "正在核对 2 集…",
       phase: "mark",
     });
     expect(
@@ -100,7 +100,7 @@ describe("interpretTool — real agent tool names → cleaned 中文 + phase", (
         ],
       }),
     ).toEqual({
-      activity: "已确认 2 集入库",
+      activity: "正在核对 2 集…",
       phase: "mark",
     });
     expect(
@@ -112,15 +112,15 @@ describe("interpretTool — real agent tool names → cleaned 中文 + phase", (
         ],
       }),
     ).toEqual({
-      activity: "已确认 2 集入库",
+      activity: "正在核对 2 集…",
       phase: "mark",
     });
-    expect(interpretTool("markObtained", { codes: ["MOVIE"] }).activity).toBe("影片已入库");
+    expect(interpretTool("markObtained", { codes: ["MOVIE"] }).activity).toBe("正在核对影片文件…");
     expect(
       interpretTool("markObtained", {
         episodes: [{ code: "MOVIE", videoFileIds: ["v_movie"] }],
       }).activity,
-    ).toBe("影片已入库");
+    ).toBe("正在核对影片文件…");
 
     const updates: Array<{ activity: string; percent: number; obtained?: number }> = [];
     const sink = makeProgressSink({
@@ -144,10 +144,14 @@ describe("interpretTool — real agent tool names → cleaned 中文 + phase", (
           { code: "S01E02", videoFileIds: ["v2"] },
         ],
       },
-      activity: "已确认 2 集入库",
+      activity: "正在核对 2 集…",
       phase: "mark",
     });
-    expect(updates.at(-1)).toEqual({ activity: "已确认 2 集入库", percent: 90, obtained: 2 });
+    expect(updates.at(-1)).toEqual({ activity: "正在核对 2 集…", percent: 85, obtained: 0 });
+    const args = { episodes: [{ code: "S01E01", videoFileIds: ["v1"] }, { code: "S01E02", videoFileIds: ["v2"] }] };
+    sink({ toolName: "markObtained", args, stage: "end", ok: true, ...interpretToolEnd("markObtained", args, { ok: true })! });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(updates.at(-1)).toEqual({ activity: "正在整理入库结果…", percent: 90, obtained: 2 });
   });
 
   it("finish / reportNoCoverage → finalize; readSkill is silent trace-only meta", () => {
@@ -272,7 +276,6 @@ describe("interpretToolEnd — honest deliberation status between tool end and n
       "inspectTargetDir",
       "deleteFiles",
       "discardStaging",
-      "markObtained",
       "finish",
       "reportNoCoverage",
       "viewSubtitleSnapshot",

@@ -1,6 +1,7 @@
 import type { ActivityCompletedItem } from "./activity-view";
 
 export const activityCompletionStatus = {
+  processed: { label: "已处理", ok: true },
   complete: { label: "已入库", ok: true },
   acquired: { label: "已入库", ok: true },
   airing: { label: "已入库", ok: true },

@@ -25,8 +25,14 @@ import {
   type AgentMemoryStore,
   type AgentMemoryWrite,
 } from "../agent-memory.js";
-import type { LocalSubtitleLandingPort } from "../local-subtitles.js";
+import type { LocalSubtitleEvidence, LocalSubtitleLandingPort, LocalSubtitleLandResult } from "../local-subtitles.js";
 import { candidateDriveLabel } from "./resource-link.js";
+
+type SubtitleTransfer = Omit<LocalSubtitleLandResult, "savedSubtitles" | "ambiguous" | "unmatched">;
+
+function subtitleMiss(error: string): SubtitleTransfer {
+  return { status: "failed", landedCount: 0, deduplicatedCount: 0, skippedCount: 0, landedFilenames: [], episodes: [], error };
+}
 
 /** Quality / subtitle / source tokens that share titles almost never carry,
  *  so appending them collapses recall (实测归零). Case-insensitive; word-ish so
@@ -453,6 +459,13 @@ export class TaskSandbox {
   /** Pre-warmed assrt candidates (id + title + lang), like rawSnapshot for video.
    *  Reassigned by primeSubtitleSnapshot, so NOT readonly. */
   private subtitleSnapshot: AssrtCandidate[] | null = null;
+  /** In acquisition runs, only the agent's confirmed videos can receive backups. */
+  private readonly subtitlePending: Set<string> | undefined;
+  private readonly subtitleCovered = new Set<string>();
+  private readonly subtitleAttempts = new Set<string>();
+  private subtitleLanguage: string | undefined;
+  private existingSubtitles: LocalSubtitleEvidence[] = [];
+  private subtitleQueue: Promise<unknown> = Promise.resolve();
   /** 病3: 待消化的上一大快照（换词搜索时提醒一次，随即清空）。 */
   private pendingDigest: { keyword: string; count: number } | null = null;
   /** 病4: 本任务的审计事件（no_coverage 上报/dedup 重复/禁忌词警告）。runner 持久化到 workflowRun.auditEvents。 */
@@ -541,6 +554,7 @@ export class TaskSandbox {
     );
     this.movieDir = options.targetMovieDirectoryId;
     this.need = [...(options.need ?? [])];
+    this.subtitlePending = options.need ? new Set() : undefined;
     this.titleTerms = options.titleTerms ?? [];
     this.subtitleProvider = options.subtitleProvider;
     this.localSubtitlePort = options.localSubtitlePort;
@@ -1539,6 +1553,18 @@ export class TaskSandbox {
     for (const code of codes) this.obtainedCodes.add(code);
     if (input.subtitleFallback) this.subtitleFallbackUsed = true;
     const confirmed = [...new Set([...codes, ...episodeCodes])];
+    if (this.subtitleSnapshot?.length && this.subtitlePending) {
+      const scoped = confirmed.filter(code => this.need.includes(code) || pending.has(code));
+      // A replacement can be identified only after the agent reads an untagged request.
+      // Recheck at mark time too: another device may have supplied a subtitle meanwhile.
+      const current = await this.inspectExistingSubtitles(scoped);
+      this.existingSubtitles = this.existingSubtitles.filter(row => !scoped.includes(row.episodeCode)).concat(current);
+      for (const code of scoped) {
+        if (this.subtitleCovered.has(code) || (!guarded.has(code) && current.some(row => row.episodeCode === code))) {
+          this.subtitlePending.delete(code);
+        } else this.subtitlePending.add(code);
+      }
+    }
     const notice = episodes.length === 0 && !movie && this.storage ? "已记录集数；未提供文件绑定时系统只能按文件名推断播放索引，番剧/非标准命名可能缺失。建议改用 episodes 提交 videoFileIds。" : undefined;
     return { confirmed, bound: [...pending.keys()], unbound: codes.filter((code) => !pending.has(code)), ...(droppedSubtitleIds.length ? { droppedSubtitleIds } : {}), ...(notice ? { notice } : {}) };
   }
@@ -2525,15 +2551,33 @@ export class TaskSandbox {
     return paginated && result.hasMore ? { ...result, nextOffset: offset + truncated.length } : result;
   }
 
-  /** Pre-warm the assrt subtitle snapshot (system-initiated, like primeRawSnapshot).
+  private async inspectExistingSubtitles(codes: string[]): Promise<LocalSubtitleEvidence[]> {
+    try {
+      return await this.localSubtitlePort?.inspectAvailable?.(codes, this.subtitleLanguage) ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Pre-warm the configured subtitle snapshot (system-initiated, like primeRawSnapshot).
    *  Stores candidates so viewSubtitleSnapshot can render them repeatedly for free.
    *  Soft-fails (empty snapshot) on any provider miss — never throws, so a flaky
    *  assrt / a no-result search never blocks the video task. */
   async primeSubtitleSnapshot(
     keyword: string,
     provider: AssrtProviderPort,
+    preferredLanguage?: string,
   ): Promise<void> {
     this.subtitleProvider = provider;
+    this.subtitleLanguage = preferredLanguage;
+    const replacing = this.replaceGuardedEpisodes();
+    if (this.need.length && !this.replace?.untaggedMessages && !replacing.size) {
+      const existing = new Set((await this.inspectExistingSubtitles(this.need)).map(row => row.episodeCode));
+      if (this.need.every(code => existing.has(code))) {
+        this.subtitleSnapshot = [];
+        return;
+      }
+    }
     try {
       this.subtitleSnapshot = await provider.search(keyword);
     } catch {
@@ -2543,11 +2587,16 @@ export class TaskSandbox {
 
   /** Read-only view of the pre-warmed subtitle candidates as a structured doc.
    *  Free, repeatable. The agent reads this to pick which subtitle package to land. */
-  viewSubtitleSnapshot(): { document: string; candidateCount: number } {
+  viewSubtitleSnapshot() {
+    const neededEpisodes = [...(this.subtitlePending ?? [])];
+    const recheck = this.existingSubtitles
+      .filter(row => neededEpisodes.includes(row.episodeCode))
+      .map(({ episodeCode, fileName, variant, endSeconds }) => ({ episodeCode, fileName, variant, endSeconds }));
     if (!this.subtitleSnapshot || this.subtitleSnapshot.length === 0) {
       return {
         document: "No subtitle candidates were found for this title from configured subtitle sources. Subtitles are optional — proceed with the video alone; do not block or retry on this.",
         candidateCount: 0,
+        neededEpisodes, recheck,
       };
     }
     const candidates = this.subtitleSnapshot;
@@ -2565,100 +2614,102 @@ export class TaskSandbox {
         .join(" · ");
       document += `[${candidate.id}] ${candidate.title}${lang}${evidence ? ` (${evidence})` : ""}\n`;
     }
-    return { document, candidateCount: candidates.length };
+    return { document, candidateCount: candidates.length, neededEpisodes, recheck };
   }
 
-  /** Download a chosen assrt subtitle package (single files OR whole-package `.zip`)
-   *  directly into the server's local persistent subtitle volume + DB. Works identically
-   *  across all 6 drives with zero cloud drive API calls, zero offline quota, and no
-   *  staging pollution or file renaming. */
-  async transferSubtitle(input: {
-    candidateId: number;
-  }): Promise<{
-    status: "succeeded" | "failed";
-    landedCount: number;
-    deduplicatedCount: number;
-    skippedCount: number;
-    landedFilenames: string[];
-    episodes: string[];
-    warning?: string;
-    error?: string;
-  }> {
-    if (!this.localSubtitlePort) {
-      throw new Error("SANDBOX_NO_LOCAL_SUBTITLE_PORT: local subtitle store was not configured");
-    }
-    if (!this.subtitleProvider) {
-      throw new Error("SANDBOX_NO_SUBTITLE_PROVIDER: subtitle flow was not primed");
-    }
-    const matchedCandidate = this.subtitleSnapshot?.find((c) => c.id === input.candidateId);
-    if (!matchedCandidate) {
-      throw new Error(
-        `SANDBOX_SUBTITLE_NOT_IN_SNAPSHOT: candidate ${input.candidateId} was not in the pre-warmed subtitle snapshot`,
-      );
-    }
+  /** SDK tool calls may race. Re-evaluate gaps after the preceding package has
+   *  landed so overlapping packs cannot redownload each other's episodes. */
+  transferSubtitle(input: { candidateId: number; fallbackCandidateId?: number; episodes?: string[] }): Promise<SubtitleTransfer> {
+    const run = this.subtitleQueue.then(async () => {
+      let result: SubtitleTransfer | undefined;
+      const choices = new Set([input.candidateId, input.fallbackCandidateId]);
+      const seasons = new Set(input.episodes?.map(code => this.seasonOfEpisode(code)));
+      const defaultSeason = seasons.size === 1 ? [...seasons][0] : undefined;
+      for (const id of choices) {
+        if (id === undefined) continue;
+        const targets = this.subtitlePending && [...this.subtitlePending].filter(code =>
+          (!input.episodes || input.episodes.includes(code)) && !this.subtitleAttempts.has(`${id}:${code}`));
+        if (targets?.length === 0) continue;
+        if (!targets && result?.status === "succeeded") break;
+        const candidate = this.subtitleSnapshot?.find(c => c.id === id);
+        if (!candidate) {
+          if (result) break;
+          throw new Error(`SANDBOX_SUBTITLE_NOT_IN_SNAPSHOT: candidate ${id} was not in the pre-warmed subtitle snapshot`);
+        }
+        for (const code of targets ?? []) this.subtitleAttempts.add(`${id}:${code}`);
+        const landed = await this.landSubtitleCandidate(candidate, targets, defaultSeason);
+        if (landed.status === "failed") {
+          if (!result || result.status === "failed") result = landed;
+          continue;
+        }
+        for (const code of landed.episodes) {
+          this.subtitlePending?.delete(code);
+          this.subtitleCovered.add(code);
+        }
+        if (result?.status === "succeeded") {
+          result.landedCount += landed.landedCount;
+          result.deduplicatedCount += landed.deduplicatedCount;
+          result.skippedCount += landed.skippedCount;
+          result.episodes.push(...landed.episodes);
+          result.landedFilenames.push(...landed.landedFilenames);
+        } else result = landed;
+      }
+      return result ?? subtitleMiss("没有已入库且待补字幕的视频，无需下载。");
+    });
+    this.subtitleQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async landSubtitleCandidate(candidate: AssrtCandidate, targets?: string[], defaultSeason?: number): Promise<SubtitleTransfer> {
     const provider = this.subtitleProvider;
-    const source = matchedCandidate.source ?? provider.resolveCandidateSource?.(input.candidateId) ?? "assrt";
-    // The connector candidate was returned by this exact provider instance.
+    if (!this.localSubtitlePort || !provider) return subtitleMiss("未启用本地字幕服务。");
+    const candidateId = candidate.id;
+    const source = candidate.source ?? provider.resolveCandidateSource?.(candidateId) ?? "assrt";
+    // Connector externalId is a short-lived credential. Never expose it to the agent or persist it.
+    const sourceRef = source !== "connector" && candidate.externalId
+      ? `${source}:${candidate.externalId}` : `${source}:${candidateId}`;
+    // On a replacement, selecting an already verified package confirms reuse.
+    const reused = new Set(this.existingSubtitles.filter(row =>
+      targets?.includes(row.episodeCode) && row.sourceRef === sourceRef).map(row => row.episodeCode));
+    for (const code of reused) {
+      this.subtitlePending?.delete(code);
+      this.subtitleCovered.add(code);
+    }
+    const matchEpisodeCodes = targets?.filter(code => !reused.has(code));
+    if (matchEpisodeCodes?.length === 0) {
+      return { status: "succeeded", landedCount: 0, deduplicatedCount: reused.size, skippedCount: 0,
+        landedFilenames: [], episodes: [...reused] };
+    }
     const loadFiles = () => source !== "connector" && provider.detailByCandidate
-      ? provider.detailByCandidate(matchedCandidate)
-      : provider.detail(input.candidateId);
+      ? provider.detailByCandidate(candidate)
+      : provider.detail(candidateId);
     let files: AssrtSubtitleFile[];
     try {
       files = await loadFiles();
     } catch {
-      return {
-        status: "failed",
-        landedCount: 0,
-        deduplicatedCount: 0,
-        skippedCount: 0,
-        landedFilenames: [],
-        episodes: [],
-        error: "无法获取字幕详情，请换一个候选或直接交付视频（字幕为软目标）。",
-      };
+      return subtitleMiss("无法获取字幕详情，请换一个候选或直接交付视频。");
     }
-    if (files.length === 0) {
-      return {
-        status: "failed",
-        landedCount: 0,
-        deduplicatedCount: 0,
-        skippedCount: 0,
-        landedFilenames: [],
-        episodes: [],
-        error: "该字幕包详情为空，请换一个候选或直接交付视频（字幕为软目标）。",
-      };
-    }
+    if (!files.length) return subtitleMiss("该字幕包详情为空，请换一个候选或直接交付视频。");
     try {
-      // A connector externalId is a short-lived credential, not a persistent source ID.
-      const sourceRef = source !== "connector" && matchedCandidate.externalId
-        ? `${source}:${matchedCandidate.externalId}`
-        : `${source}:${input.candidateId}`;
       const res = await this.localSubtitlePort.landAssrtFiles({
-        candidateId: input.candidateId,
-        files,
-        ...(files.some((file) => file.inlineText === undefined) ? { refreshFiles: loadFiles } : {}),
-        source,
-        sourceRef,
+        candidateId, files, source, sourceRef,
+        ...(defaultSeason === undefined ? {} : { defaultSeasonNumber: defaultSeason }),
+        ...(this.subtitleLanguage ? { preferredLanguage: this.subtitleLanguage } : {}),
+        ...(matchEpisodeCodes ? { matchEpisodeCodes } : {}),
+        ...(files.some(file => file.inlineText === undefined) ? { refreshFiles: loadFiles } : {}),
       });
       return {
         status: res.status,
         landedCount: res.landedCount,
-        deduplicatedCount: res.deduplicatedCount,
+        deduplicatedCount: res.deduplicatedCount + reused.size,
         skippedCount: res.skippedCount,
         landedFilenames: res.landedFilenames,
-        episodes: res.episodes,
+        episodes: [...reused, ...res.episodes],
         ...(res.warning ? { warning: res.warning } : {}),
         ...(res.error ? { error: res.error } : {}),
       };
     } catch (error) {
-      return {
-        status: "failed",
-        landedCount: 0,
-        deduplicatedCount: 0,
-        skippedCount: 0,
-        landedFilenames: [],
-        episodes: [],
-        error: error instanceof Error ? error.message : String(error),
-      };
+      return subtitleMiss(error instanceof Error ? error.message : String(error));
     }
   }
 }

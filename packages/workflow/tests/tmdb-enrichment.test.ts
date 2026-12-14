@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_ACCOUNT_ID,
   InMemoryWorkflowRepository,
@@ -77,6 +77,7 @@ describe("TmdbMetadataProvider cinema enrichment parsers", () => {
             genres: [{ id: 18, name: "剧情" }, { id: 80, name: "犯罪" }],
             networks: [{ id: 174, name: "AMC" }],
             production_companies: [{ id: 2, name: "Sony Pictures" }],
+            last_episode_to_air: { season_number: 5, episode_number: 16, air_date: "2013-09-29" },
             created_by: [{ id: 66633, name: "文斯·吉里根", profile_path: "/vince.jpg" }],
             credits: {
               cast: [{ id: 17419, name: "布莱恩·科兰斯顿", character: "Walter White", order: 0, profile_path: "/ww.jpg" }],
@@ -131,6 +132,7 @@ describe("TmdbMetadataProvider cinema enrichment parsers", () => {
     ]);
 
     const tv = await provider.getTvEnrichment(1396);
+    expect(tv.lastEpisodeToAir).toEqual({seasonNumber: 5, episodeNumber: 16, airDate: "2013-09-29"});
     expect(tv.studios).toEqual(["AMC"]); // networks preferred over production_companies for TV
     expect(tv.status).toBe("Ended");
     expect(mapTmdbSeriesStatusToEmby(tv.status)).toBe("Ended");
@@ -741,4 +743,28 @@ describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progres
     expect(seasonRefreshCalls).toBe(1);
     expect(res2.fetched).toBe(1);
   });
+});
+
+it("retains a changed or withdrawn release date across warm passes without adding phantom episodes",async()=>{
+  const repo=new InMemoryWorkflowRepository();
+  const target={tmdbKind:"tv" as const,tmdbId:55,seasonNumber:1,activeSchedule:true};
+  const coordinator=new TmdbEnrichmentCoordinator();
+  const start=Date.parse("2026-12-12T00:00:00Z"), day=86_400_000;
+  const airDate="2026-12-13";
+  const initial=[1,2].map(episodeNumber=>({episodeNumber,name:"",overview:"",airDate,runtimeMinutes:24,stillPath:null,voteAverage:null}));
+  const getTvSeasonEnrichment=vi.fn(async()=>({seasonNumber:1,name:"",overview:"",airDate,posterPath:null,episodes:initial}));
+  const read=(nowMs:number)=>coordinator.ensureOne({repository:repo,target,nowMs,getProvider:async()=>({
+    getTvSeasonEnrichment,getTvEnrichment:vi.fn(),getMovieEnrichment:vi.fn(),
+  })});
+  await read(start);
+  getTvSeasonEnrichment.mockResolvedValue({seasonNumber:1,name:"",overview:"",airDate,posterPath:null,
+    episodes:[{...initial[0]!,airDate:"2026-12-16"}]});
+  await read(start+day-1);
+  expect(getTvSeasonEnrichment).toHaveBeenCalledTimes(1);
+  for(const offset of [1,2]) {
+    const result=await read(start+day*offset);
+    expect(result?.seasonData?.episodes).toHaveLength(1);
+    expect(result?.seasonData?.priorAirDates).toEqual([{episodeNumber:1,airDate},{episodeNumber:2,airDate}]);
+  }
+  expect((await read(start+day*10))?.seasonData?.priorAirDates).toBeUndefined();
 });

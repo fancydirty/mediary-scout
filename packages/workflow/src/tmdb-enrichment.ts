@@ -13,6 +13,7 @@ import type {
   TmdbEnrichmentKind,
   TmdbEnrichmentMeta,
   TmdbEnrichmentRecord,
+  TmdbSeasonEnrichment,
 } from "./domain.js";
 import type { WorkflowRepository } from "./repository.js";
 import { TmdbNotFoundError, type TmdbMetadataProvider } from "./tmdb-provider.js";
@@ -34,6 +35,7 @@ export interface TmdbEnrichmentTarget {
   seasonNumber: number;
   /** Optional hint that a TV season is completed or its parent series has ended/canceled. */
   seasonSettled?: boolean;
+  activeSchedule?: boolean;
 }
 
 export function tmdbKindForMediaType(mediaType: MediaType): TmdbEnrichmentKind {
@@ -86,6 +88,7 @@ export interface TmdbEnrichmentFreshnessOptions {
   /** True when the tracked season is completed or its parent series has ended/canceled.
    *  Never overrides concrete episode air-date evidence in `seasonData` that the season is still airing. */
   seasonSettled?: boolean;
+  activeSchedule?: boolean;
 }
 
 /** True when a persisted enrichment record (or lightweight freshness projection) is still fresh under its TTL policy. */
@@ -101,6 +104,9 @@ export function isTmdbEnrichmentFresh(
   if (record.tmdbKind === "movie") {
     return ageMs < TMDB_MOVIE_ENRICHMENT_TTL_MS;
   }
+  // Only the metadata for unfinished broadcasts needs a daily refresh. This
+  // shares the bounded library warmer and never starts an acquisition.
+  if (options?.activeSchedule && ageMs >= 86_400_000) return false;
   if (record.seasonNumber === 0) {
     const rawStatus =
       "titleData" in record && record.titleData ? record.titleData.status : "status" in record ? record.status : undefined;
@@ -135,6 +141,21 @@ export type TmdbEnrichmentProviderLike = Pick<
   TmdbMetadataProvider,
   "getMovieEnrichment" | "getTvEnrichment" | "getTvSeasonEnrichment"
 >;
+
+function withScheduleChanges(next: TmdbSeasonEnrichment, old: TmdbSeasonEnrichment | undefined, now: number): TmdbSeasonEnrichment {
+  if (!old) return next;
+  const dates = new Map(next.episodes.map(ep => [ep.episodeNumber, ep.airDate]));
+  const prior = new Map(old.priorAirDates?.map(ep => [ep.episodeNumber, ep.airDate]));
+  for (const ep of old.episodes) {
+    if (ep.airDate && ep.airDate !== dates.get(ep.episodeNumber)) prior.set(ep.episodeNumber, ep.airDate);
+  }
+  const priorAirDates = [...prior].flatMap(([episodeNumber, airDate]) => {
+    const dateMs = Date.parse(airDate);
+    return dates.get(episodeNumber) !== airDate && dateMs >= now - 8 * 86_400_000 && dateMs <= now + 4 * 86_400_000
+      ? [{ episodeNumber, airDate }] : [];
+  });
+  return priorAirDates.length ? { ...next, priorAirDates } : next;
+}
 
 export class TmdbEnrichmentCoordinator {
   private readonly inFlight = new Map<string, Promise<TmdbEnrichmentRecord | null>>();
@@ -194,7 +215,7 @@ export class TmdbEnrichmentCoordinator {
       isTmdbEnrichmentFresh(
         existing,
         nowMs,
-        target.seasonSettled !== undefined ? { seasonSettled: target.seasonSettled } : undefined,
+        target,
       )
     ) {
       return existing;
@@ -244,7 +265,7 @@ export class TmdbEnrichmentCoordinator {
             tmdbKind: "tv",
             tmdbId: normalized.tmdbId,
             seasonNumber: normalized.seasonNumber,
-            seasonData,
+            seasonData: withScheduleChanges(seasonData, existing?.seasonData, nowMs),
             fetchedAt,
           };
         }
@@ -355,6 +376,7 @@ export async function warmLibraryTmdbEnrichment(input: {
 
   // Track whether every tracked copy of a TV season is already marked completed so
   // finished seasons share the 60-day TTL instead of re-fetching every 72 hours.
+  const activeSchedules = new Set<string>();
   const seasonHasActiveState = new Set<string>();
   const seasonHasAnyState = new Set<string>();
   for (const st of states) {
@@ -369,6 +391,10 @@ export async function warmLibraryTmdbEnrichment(input: {
       addTarget(seasonTarget);
       const sKey = tmdbEnrichmentCacheKey(seasonTarget);
       seasonHasAnyState.add(sKey);
+      if (st.season.status === "active" && st.season.latestAiredEpisode < st.season.totalEpisodes) {
+        activeSchedules.add(sKey);
+        activeSchedules.add(`tv:${st.title.tmdbId}:0`);
+      }
       if (st.season.status !== "completed") {
         seasonHasActiveState.add(sKey);
       }
@@ -413,7 +439,8 @@ export async function warmLibraryTmdbEnrichment(input: {
       const allTrackedCompleted = seasonHasAnyState.has(key) && !seasonHasActiveState.has(key);
       seasonSettled = parentEnded || allTrackedCompleted;
     }
-    const targetWithHint: TmdbEnrichmentTarget = seasonSettled ? { ...target, seasonSettled: true } : target;
+    const targetWithHint: TmdbEnrichmentTarget = seasonSettled ? { ...target, seasonSettled: true } :
+      activeSchedules.has(key) && !isTmdbSeriesStatusEnded(existing?.status) ? { ...target, activeSchedule: true } : target;
     if (!existing) {
       missing.push(targetWithHint);
     } else if (target.tmdbKind === "tv" && target.seasonNumber > 0) {
@@ -427,13 +454,13 @@ export async function warmLibraryTmdbEnrichment(input: {
         // and ensureOne always agree (neither skipping an actively airing season nor burning
         // a maxFetches slot on an already-settled season).
         const fullRecord = await repository.getTmdbEnrichment(target).catch(() => null);
-        if (!fullRecord || !isTmdbEnrichmentFresh(fullRecord, nowMs, seasonSettled ? { seasonSettled: true } : undefined)) {
+        if (!fullRecord || !isTmdbEnrichmentFresh(fullRecord, nowMs, targetWithHint)) {
           stale.push(targetWithHint);
         }
-      } else if (!isTmdbEnrichmentFresh(existing, nowMs, seasonSettled ? { seasonSettled: true } : undefined)) {
+      } else if (!isTmdbEnrichmentFresh(existing, nowMs, targetWithHint)) {
         stale.push(targetWithHint);
       }
-    } else if (!isTmdbEnrichmentFresh(existing, nowMs)) {
+    } else if (!isTmdbEnrichmentFresh(existing, nowMs, targetWithHint)) {
       stale.push(targetWithHint);
     }
   }

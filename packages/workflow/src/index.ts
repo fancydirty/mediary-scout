@@ -40,6 +40,7 @@ export * from "./multi-subtitle-provider.js";
 export * from "./connector-subtitle-provider.js";
 export * from "./subtitle-encoding.js";
 export * from "./subtitle-vtt.js";
+export * from "./subtitle-quality.js";
 export * from "./playback-thresholds.js";
 export * from "./model-gate.js";
 export * from "./local-subtitles.js";

@@ -12,8 +12,8 @@ import { usePathname } from "next/navigation";
 import { motion, useReducedMotion } from "motion/react";
 import { Search, Settings } from "lucide-react";
 import { CueFace, LibraryMark, MediaryWordmark } from "./mediary-brand";
-import type { ActivityActiveRun } from "../lib/activity-view";
-import { ActiveRunsContext, CinemaOverlayProvider, useCinemaOverlay } from "./cinema-overlay-context";
+import { ActivityContext, useActivityPoll } from "./use-activity";
+import { CinemaOverlayProvider, useCinemaOverlay } from "./cinema-overlay-context";
 import { ActivityIsland } from "./activity-island";
 import { DualSearchModal } from "./dual-search-modal";
 import { MediaDetailSheet } from "./media-detail-sheet";
@@ -138,7 +138,7 @@ function CinemaShellFrame({
   children: ReactNode;
 }) {
   const [scrolled, setScrolled] = useState(false);
-  const [activeRuns, setActiveRuns] = useState<readonly ActivityActiveRun[]>([]);
+  const snapshot = useActivityPoll(storageId);
   const { openSearch } = useCinemaOverlay();
   const prefersReducedMotion = useReducedMotion();
   const day = useFeedDate();
@@ -247,14 +247,14 @@ function CinemaShellFrame({
               </span>
             </button>
 
-            <ActivityIsland storageId={storageId} onActiveRuns={setActiveRuns} />
+            <ActivityIsland storageId={storageId} snapshot={snapshot} />
             {accountSlot ? <div className="flex shrink-0 items-center">{accountSlot}</div> : null}
           </div>
         </div>
       </header>
 
       <main className="m2-main">
-        <ActiveRunsContext.Provider value={activeRuns}>{children}</ActiveRunsContext.Provider>
+        <ActivityContext.Provider value={{ storageId, snapshot }}>{children}</ActivityContext.Provider>
       </main>
 
       <nav className="m2-mobile-bar" aria-label="底部导航">

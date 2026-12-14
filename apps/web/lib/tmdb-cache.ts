@@ -216,11 +216,8 @@ export class InMemoryJsonCache implements DurableJsonCache {
 /**
  * Description → title memory, over the same durable JSON store.
  *
- * This exists because the search page re-renders server-side every five seconds
- * while an acquisition runs (AcquiringPoller). Without it, one typed description
- * would buy a web search AND a model call on every poll for the whole run. A
- * resolved-to-nothing answer is stored too, so a dead description is not retried
- * either. TTL is short: a brand-new show must become findable within the hour.
+ * Repeated descriptions can reuse the web search and model result, including
+ * negative matches. The short TTL keeps brand-new shows discoverable.
  */
 export class SearchInterpretationCacheAdapter implements SearchInterpretationCache {
   private static readonly TTL_MS = 60 * 60 * 1000; // 1h

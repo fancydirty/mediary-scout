@@ -34,6 +34,7 @@ export async function POST(request: NextRequest) {
   }
   const body = (await request.json().catch(() => ({}))) as { runId?: unknown };
   const runId = typeof body.runId === "string" ? body.runId : null;
+  if (runId?.startsWith("remote:")) return NextResponse.json({ error: "远端任务仅供查看" }, { status: 403 });
   if (!runId) {
     return NextResponse.json({ error: "runId required" }, { status: 400 });
   }

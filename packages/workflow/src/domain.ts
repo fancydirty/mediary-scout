@@ -692,6 +692,8 @@ export interface TmdbEnrichedPerson {
 }
 
 export interface TmdbTitleEnrichment {
+  /** Exact last broadcast from the title endpoint, independent of a season's schedule. */
+  lastEpisodeToAir?: { seasonNumber: number; episodeNumber: number; airDate: string };
   overview?: string;
   backdropPath?: string | null;
   tagline?: string;
@@ -716,6 +718,8 @@ export interface TmdbEpisodeEnrichment {
 }
 
 export interface TmdbSeasonEnrichment {
+  /** Former dates of changed or withdrawn listings within the recent calendar. */
+  priorAirDates?: Array<{ episodeNumber: number; airDate: string }>;
   seasonNumber: number;
   name: string;
   overview: string;
@@ -787,6 +791,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function isValidTitleEnrichmentPayload(value: unknown): value is TmdbTitleEnrichment {
   if (!isPlainObject(value)) return false;
+  const last = value["lastEpisodeToAir"];
+  if (last !== undefined && (!isPlainObject(last) || !Number.isSafeInteger(last.seasonNumber) ||
+      !Number.isSafeInteger(last.episodeNumber) || typeof last.airDate !== "string")) return false;
   for (const key of ["overview", "tagline", "releaseDate", "status"] as const) {
     if (value[key] !== undefined && typeof value[key] !== "string") return false;
   }
@@ -827,6 +834,9 @@ function isValidSeasonEnrichmentPayload(value: unknown): value is TmdbSeasonEnri
   }
   if (value["airDate"] !== null && typeof value["airDate"] !== "string") return false;
   if (value["posterPath"] !== null && typeof value["posterPath"] !== "string") return false;
+  const prior = value["priorAirDates"];
+  if (prior !== undefined && (!Array.isArray(prior) || !prior.every(p => isPlainObject(p) &&
+    Number.isSafeInteger(p.episodeNumber) && typeof p.airDate === "string"))) return false;
   if (!Array.isArray(value["episodes"])) return false;
   for (const ep of value["episodes"]) {
     if (
