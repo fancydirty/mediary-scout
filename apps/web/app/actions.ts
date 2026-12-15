@@ -1,5 +1,7 @@
 "use server";
 
+import { assertHostSettingsAccess } from "../lib/tailnet-settings";
+
 import { DESKTOP_AUTOPLAY_KEY, resolveIsDesktop } from "../lib/playback-mode";
 import { revalidatePath } from "next/cache";
 import { queueCandidateSeries, queueCandidateTracking, reserveCandidate } from "../lib/workflow-runtime";
@@ -31,6 +33,7 @@ async function mutateConnectorForOwner<T>(
   mutate: (repository: ReturnType<typeof import("../lib/workflow-runtime").getWorkflowRepository>, accountId: string) => Promise<T>,
   requiresCinemaManagement = true,
 ): Promise<T | { ok: false; message: string }> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { requireAuthenticatedAccountId, isAccountOwner, getWorkflowRepository } = await import("../lib/workflow-runtime");
@@ -83,6 +86,7 @@ export interface TestStorageConnectionResult {
 export async function testStorageConnectionAction(
   storageId: string,
 ): Promise<TestStorageConnectionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   const { testConnection, getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
   const accountId = await requireAuthenticatedAccountId();
@@ -103,6 +107,7 @@ export interface UnbindStorageActionResult {
  *  drive + drops its cookie), keeping tracking data so re-binding the same drive
  *  restores it. Refused while the drive has an in-flight acquisition. */
 export async function unbindStorageAction(storageId: string): Promise<UnbindStorageActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   const {
     requireAuthenticatedAccountId,
@@ -148,12 +153,14 @@ export interface ConnectQuarkActionResult {
 
 /** Settings "添加网盘 → 夸克": bind a pasted 夸克 cookie as a new drive. */
 export async function connectQuarkAction(cookie: string): Promise<ConnectQuarkActionResult> {
+  await assertHostSettingsAccess();
   return connectCloudFamilyCookieAction(cookie, "quark");
 }
 
 /** Settings "添加网盘 → UC网盘": bind a pasted UC cookie as a new drive. Same
  *  family protocol as 夸克, so it reuses the whole connect/probe/provision path. */
 export async function connectUcAction(cookie: string): Promise<ConnectQuarkActionResult> {
+  await assertHostSettingsAccess();
   return connectCloudFamilyCookieAction(cookie, "uc");
 }
 
@@ -182,6 +189,7 @@ export async function connectGuangYaAction(
   accessToken: string,
   refreshToken: string,
 ): Promise<ConnectQuarkActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { connectGuangYa } = await import("../lib/workflow-runtime");
@@ -198,6 +206,7 @@ export async function connectGuangYaAction(
  *  family credentials) + bound in connectTianyiSson (workflow-runtime). QR-scan
  *  binds via the /api/tianyi/qrcode/confirm route (completeTianyiQrLogin). */
 export async function connectTianyiSsonAction(sson: string): Promise<ConnectQuarkActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { connectTianyiSson } = await import("../lib/workflow-runtime");
@@ -214,6 +223,7 @@ export async function connectTianyiSsonAction(sson: string): Promise<ConnectQuar
  *  bound in connectPan123Token (workflow-runtime). QR-scan binds via the
  *  /api/pan123/qrcode/confirm route (completePan123QrLogin, Task 8). */
 export async function connectPan123TokenAction(token: string): Promise<ConnectQuarkActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { connectPan123Token } = await import("../lib/workflow-runtime");
@@ -348,6 +358,7 @@ export async function importForeignWorkAction(input: {
   movieTitle: string;
   year: number;
 }): Promise<ForeignWorkImportActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   const workflowRunId = typeof input.workflowRunId === "string" ? input.workflowRunId.trim() : "";
   if (!workflowRunId) {
@@ -499,6 +510,7 @@ export interface PushSettingsActionResult {
 export async function savePushSettingsAction(
   settings: Record<string, string>,
 ): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
@@ -543,6 +555,7 @@ const PUSH_CHANNEL_KEYS = ["bark", "serverchan", "wecom", "webhook"] as const;
  * affordance. Storing "" makes the channel read back as unconfigured.
  */
 export async function clearPushChannelAction(key: string): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   if (!(PUSH_CHANNEL_KEYS as readonly string[]).includes(key)) {
     return { success: false, message: "未知的推送渠道" };
@@ -560,6 +573,7 @@ export async function clearPushChannelAction(key: string): Promise<PushSettingsA
 }
 
 export async function beginStandaloneCinemaAction(): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   const { requireAuthenticatedAccountId, getWorkflowRepository } = await import("../lib/workflow-runtime");
   const { CINEMA_STARTED_KEY, shouldOfferCinemaSetup } = await import("../lib/cinema-start");
@@ -572,6 +586,7 @@ export async function beginStandaloneCinemaAction(): Promise<PushSettingsActionR
 }
 
 export async function saveDesktopAutoplayAction(enabled: boolean): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   if (!resolveIsDesktop() || typeof enabled !== "boolean") return { success: false, message: "仅支持在本机修改。" };
   const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
@@ -582,6 +597,7 @@ export async function saveDesktopAutoplayAction(enabled: boolean): Promise<PushS
 }
 
 export async function saveDailySweepTimesAction(times: string[]): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   if (!Array.isArray(times) || times.length === 0) {
     return { success: false, message: "至少保留一个时间点" };
@@ -619,6 +635,7 @@ export async function saveDailySweepTimesAction(times: string[]): Promise<PushSe
 }
 
 export async function savePatrolConcurrencyAction(value: number): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
@@ -646,6 +663,7 @@ export async function savePatrolConcurrencyAction(value: number): Promise<PushSe
 
 /** Legacy caller: acknowledge the background sweep without waiting for its results. */
 export async function runPatrolNowAction(): Promise<ManualPatrolResponse> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   const { requestManualPatrol } = await import("../lib/manual-patrol");
   return (await requestManualPatrol()).body;
@@ -654,6 +672,7 @@ export async function runPatrolNowAction(): Promise<ManualPatrolResponse> {
 export async function savePreferredLanguageAction(
   language: string,
 ): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { getWorkflowRepository, requireAuthenticatedAccountId, PREFERRED_LANGUAGE_SETTING_KEY } = await import(
@@ -685,6 +704,7 @@ export async function savePreferredLanguageAction(
 export async function saveQualityPreferenceAction(
   quality: string,
 ): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const {
@@ -762,6 +782,7 @@ export async function toggleAutoChaseAction(input: {
 export async function saveSelectionPreferenceAction(
   preference: string,
 ): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { normalizeSelectionPreference, SELECTION_PREFERENCE_MAX_LENGTH } = await import(
@@ -808,6 +829,7 @@ export async function saveLlmConfigAction(input: {
   clearApiKey?: boolean;
   keylessKilo?: boolean;
 }): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const {
@@ -939,6 +961,7 @@ export async function queueSpaceFillAction(input: {
   reason?: string | undefined;
   storageId?: string | undefined;
 }): Promise<{ ok: boolean; status: string; message: string }> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   const { getActiveWorkspaceScope, getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
   const accountId = await requireAuthenticatedAccountId();
@@ -964,6 +987,7 @@ export async function queueSpaceFillAction(input: {
  *  API Key 不动 —— 免费池无 key 直连用不到它，用户以后再换成自己的服务时
  *  key 还在（与 saveLlmConfigAction 的 blank-keep 语义一致）。 */
 export async function restoreFreeLlmAction(): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   // 覆盖前记旧值，用于失败时的补偿回滚：两次 setSetting（baseURL、modelId）之间
   // 若第二次失败，baseURL 已是 Kilo、modelId 仍旧值 —— 持续生效的混合配置，用户
@@ -1020,6 +1044,7 @@ export async function restoreFreeLlmAction(): Promise<PushSettingsActionResult> 
 }
 
 export async function saveTmdbApiKeyAction(apiKey: string): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { getWorkflowRepository, requireAuthenticatedAccountId, TMDB_API_KEY_SETTING_KEY } = await import(
@@ -1040,6 +1065,7 @@ export async function saveTmdbApiKeyAction(apiKey: string): Promise<PushSettings
 }
 
 export async function clearTmdbApiKeyAction(): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { getWorkflowRepository, requireAuthenticatedAccountId, TMDB_API_KEY_SETTING_KEY } = await import(
@@ -1056,6 +1082,7 @@ export async function clearTmdbApiKeyAction(): Promise<PushSettingsActionResult>
 }
 
 export async function saveAssrtTokenAction(token: string): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const {
@@ -1086,6 +1113,7 @@ export async function saveAssrtTokenAction(token: string): Promise<PushSettingsA
 }
 
 export async function clearAssrtTokenAction(): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const {
@@ -1113,6 +1141,7 @@ export async function clearAssrtTokenAction(): Promise<PushSettingsActionResult>
 }
 
 export async function saveSubdlApiKeyAction(apiKey: string): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const {
@@ -1143,6 +1172,7 @@ export async function saveSubdlApiKeyAction(apiKey: string): Promise<PushSetting
 }
 
 export async function clearSubdlApiKeyAction(): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const {
@@ -1173,6 +1203,7 @@ export async function saveProwlarrConfigAction(input: {
   baseURL: string;
   apiKey: string;
 }): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
@@ -1214,6 +1245,7 @@ export async function saveProwlarrConfigAction(input: {
 }
 
 export async function clearProwlarrConfigAction(): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
@@ -1235,6 +1267,7 @@ export async function saveJevConfigAction(input: {
   apiKey: string;
   baseUrl: string;
 }): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const {
@@ -1342,6 +1375,7 @@ export async function saveJevConfigAction(input: {
 }
 
 export async function clearJevConfigAction(): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const {
@@ -1371,6 +1405,7 @@ export async function clearJevConfigAction(): Promise<PushSettingsActionResult> 
 }
 
 export async function setJevPrefilterEnabledAction(enabled: boolean): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { getWorkflowRepository, requireAuthenticatedAccountId, JEV_PREFILTER_ENABLED_SETTING_KEY } = await import(
@@ -1389,6 +1424,7 @@ export async function setJevPrefilterEnabledAction(enabled: boolean): Promise<Pu
 export async function testPushNotificationAction(
   settings: Record<string, string>,
 ): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { getAccountScopedSettings, getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
@@ -1461,6 +1497,7 @@ export async function testPushNotificationAction(
 type MemoryAddressInput = import("../lib/agent-memory-server").MemoryAddress;
 
 export async function setAgentMemoryEnabledAction(enabled: boolean): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
@@ -1736,6 +1773,7 @@ export interface MediaServerFormInput {
 export async function saveMediaServerSettingsAction(
   input: MediaServerFormInput,
 ): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
@@ -1893,6 +1931,7 @@ export async function saveMediaServerSettingsAction(
 export async function clearMediaServerChannelAction(
   channel: string,
 ): Promise<PushSettingsActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
@@ -1929,6 +1968,7 @@ export async function clearMediaServerChannelAction(
 export async function testMediaServerRefreshAction(
   draft?: MediaServerFormInput,
 ): Promise<PushSettingsActionResult & { refreshed?: string[] }> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
@@ -2018,6 +2058,7 @@ export interface VirtualEmbyActionResult {
 
 /** Enable or disable the built-in Virtual Emby server (owner-only instance switch). */
 export async function setVirtualEmbyEnabledAction(enabled: boolean): Promise<VirtualEmbyActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   if (resolveIsDesktop()) return { ok: false, message: "桌面端使用本机播放器。" };
   try {
@@ -2051,6 +2092,7 @@ export async function setVirtualEmbyEnabledAction(enabled: boolean): Promise<Vir
 
 /** Regenerate the current account's Virtual Emby token (immediately revokes prior tokens). */
 export async function regenerateVirtualEmbyTokenAction(): Promise<VirtualEmbyActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   if (resolveIsDesktop()) return { ok: false, message: "桌面端使用本机播放器。" };
   try {
@@ -2076,6 +2118,7 @@ export interface VirtualEmbyBackfillActionResult {
 /** Start asynchronous historical library indexing (`storageDirectoryId` -> `episode_copies`)
  *  for the current account so pre-existing media appears in Virtual Emby (owner-only). */
 export async function startVirtualEmbyBackfillAction(): Promise<VirtualEmbyBackfillActionResult> {
+  await assertHostSettingsAccess();
   assertNotDemo();
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
@@ -2098,6 +2141,7 @@ export async function startVirtualEmbyBackfillAction(): Promise<VirtualEmbyBackf
 
 /** Poll live status of the current account's historical Virtual Emby library backfill job. */
 export async function getVirtualEmbyBackfillStatusAction(): Promise<VirtualEmbyBackfillActionResult> {
+  await assertHostSettingsAccess();
   try {
     const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const { getVirtualEmbyBackfillStatus } = await import("../lib/virtual-emby-backfill-runner");

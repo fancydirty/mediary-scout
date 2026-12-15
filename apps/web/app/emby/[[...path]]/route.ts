@@ -1,3 +1,4 @@
+import { allowsTailnetMedia } from "../../../lib/tailnet-media";
 import { NextResponse, type NextRequest } from "next/server";
 import {
   handleVirtualEmbyRequest,
@@ -187,7 +188,7 @@ async function dispatch(
   const cache = getDownloadLinkCache();
   const catalogCache = getVirtualEmbyCatalogCache();
   const excludeCopyKeys = new Set<string>();
-  const allowProxyStreams = !isRemoteRequest(request.headers);
+  const allowProxyStreams = !isRemoteRequest(request.headers) || allowsTailnetMedia(request.headers);
   const tmdbImageBaseUrl = getVirtualEmbyTmdbImageBaseUrl();
 
   for (let attempt = 0; attempt < MAX_PROXY_FAILOVER_ATTEMPTS; attempt += 1) {
@@ -312,7 +313,10 @@ async function dispatch(
           );
         }
         const response = await proxyVideoOrRetry(request, repository, result, excludeCopyKeys, corsHeaders);
-        if (response) return response;
+        if (response) {
+          if (allowsTailnetMedia(request.headers)) response.headers.set("x-mediary-video", "1");
+          return response;
+        }
         continue;
       }
       case "subtitle-proxy": {

@@ -54,7 +54,7 @@ Open `http://<host>:3000` and configure it in Settings. Later updates are one cl
 | Best for | Personal use on Mac / Windows | NAS or server, always on |
 | Playback | Native player | Web, external players, optional Virtual Emby |
 | Scheduled tracking | On startup, runs one check for missed times today | 24/7 |
-| Phone / remote access | This machine only | OpenTunnel or Tailscale (private mesh) |
+| Phone / remote access | This machine only | OpenTunnel or [built-in Tailscale](docs/deploy.md#tailscale-私有组网) |
 
 **Resource search is not configured by default.** Bring your own resource connectors if you want automated tracking. Library management and playback don't require them.
 

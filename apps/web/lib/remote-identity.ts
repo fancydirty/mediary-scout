@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { DEFAULT_ACCOUNT_ID, hashPassword, type WorkflowRepository } from "@media-track/workflow";
-import { REMOTE_INGRESS_HEADER, REMOTE_INGRESS_VALUE, REMOTE_SESSION_COOKIE, isRemoteRequest, resolveVirtualEmbyRoute } from "./request-boundary";
+import { REMOTE_INGRESS_HEADER, REMOTE_INGRESS_VALUE, TAILNET_INGRESS, TAILNET_DEVICE_PREFIX, sessionCookieName, isRemoteRequest, resolveVirtualEmbyRoute } from "./request-boundary";
 import { normalizeEmbyOrigin } from "./emby-endpoints";
 
 export const PAIR_WINDOW_MS = 2 * 60_000;
@@ -21,7 +21,10 @@ export function localControlOrigin(h: Headers) {
   if (isRemoteRequest(h) || !h.get("host")) return null;
   const host = h.get("host")!;
   const proto = h.get("x-forwarded-proto") === "https" ? "https:" : "http:";
-  return normalizeEmbyOrigin(proto + "//" + host, "lan");
+  const origin = normalizeEmbyOrigin(proto + "//" + host, "lan");
+  if (!origin) return null;
+  if (/^(?:100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|\[fd7a:115c:a1e0:)/i.test(new URL(origin).hostname)) return null;
+  return origin;
 }
 
 export async function setGeneratedPasswordIfNeeded(repo: WorkflowRepository): Promise<string | null> {
@@ -35,13 +38,15 @@ export async function setGeneratedPasswordIfNeeded(repo: WorkflowRepository): Pr
   return password;
 }
 
-export async function remoteBrowsers(repo: WorkflowRepository) {
+export async function remoteBrowsers(repo: WorkflowRepository, tailnet = false) {
   const sessions = await repo.listRemoteSessions(DEFAULT_ACCOUNT_ID, new Date().toISOString());
-  return sessions.map(s => ({ key: deviceKey(s.id), label: s.remoteDevice!, createdAt: s.createdAt, expiresAt: s.expiresAt }));
+  return sessions.filter(s => !!s.remoteDevice && s.remoteDevice.startsWith(TAILNET_DEVICE_PREFIX) === tailnet)
+    .map(s => ({ key: deviceKey(s.id), label: tailnet ? s.remoteDevice!.slice(TAILNET_DEVICE_PREFIX.length) : s.remoteDevice!, createdAt: s.createdAt, expiresAt: s.expiresAt }));
 }
-export async function revokeRemoteBrowsers(repo: WorkflowRepository, key?: string) {
+export async function revokeRemoteBrowsers(repo: WorkflowRepository, key?: string, tailnet = false) {
   const sessions = await repo.listRemoteSessions(DEFAULT_ACCOUNT_ID, new Date().toISOString());
   for (const session of sessions) {
+    if (!session.remoteDevice || session.remoteDevice.startsWith(TAILNET_DEVICE_PREFIX) !== tailnet) continue;
     if (key === undefined || deviceKey(session.id) === key) await repo.deleteSession(session.id);
   }
 }
@@ -85,16 +90,22 @@ export class BrowserPairing {
 // surface, build assets and native player handlers with their own Emby auth.
 export async function authorizeRemoteRequest(req: Pick<IncomingMessage, "url" | "method" | "headers">,
   verify: (signed: string) => Promise<boolean>): Promise<boolean | "login"> {
-  if (req.headers[REMOTE_INGRESS_HEADER] !== REMOTE_INGRESS_VALUE) return false;
+  const privateEntry = req.headers[REMOTE_INGRESS_HEADER] === TAILNET_INGRESS;
+  if (!privateEntry && req.headers[REMOTE_INGRESS_HEADER] !== REMOTE_INGRESS_VALUE) return false;
   const path = req.url?.split("?", 1)[0] ?? "";
   const read = req.method === "GET" || req.method === "HEAD";
   const action = req.headers["next-action"] !== undefined;
   if (!path.startsWith("/") || path.startsWith("//")) return false;
   if (resolveVirtualEmbyRoute(path) !== null) return !action;
-  if (path === "/api/remote-access" || path.startsWith("/api/remote-access/") || path === "/api/auth/password") return false;
+  if (/^\/api\/(?:remote-access|tailnet|auth\/password)(?:\/|$)/i.test(path)) return false;
+  if (privateEntry && /^\/api\/(?:sync|update|115|quark|uc|guangya|tianyi|pan123|llm|channels|agent|patrol)(?:\/|$)/i.test(path) &&
+      (!read || path !== "/api/sync/status")) return false;
   if (!action && read && (path === "/login" || path === "/favicon.ico" || path === "/api/auth/bootstrap" || path.startsWith("/_next/static/"))) return true;
   if (!action && req.method === "POST" && (path === "/api/auth/login" || path === "/api/auth/pair")) return true;
-  const prefix = REMOTE_SESSION_COOKIE + "=";
+  const prefix = sessionCookieName({
+    has: key => req.headers[key] !== undefined,
+    get: key => typeof req.headers[key] === "string" ? req.headers[key] : null,
+  }) + "=";
   const cookies = (req.headers.cookie ?? "").split(";").map(v => v.trim()).filter(v => v.startsWith(prefix));
   if (cookies.length === 1 && await verify(cookies[0]!.slice(prefix.length))) return true;
   return read && !action && !path.startsWith("/api/") ? "login" : false;

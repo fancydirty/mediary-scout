@@ -1,4 +1,4 @@
-import { isRemoteRequest, REMOTE_INGRESS_HEADER, sessionCookieName } from "./request-boundary";
+import { isRemoteRequest, REMOTE_INGRESS_HEADER, sessionCookieName, sessionScope, TAILNET_DEVICE_PREFIX, TAILNET_INGRESS } from "./request-boundary";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { resolveIsDesktop } from "./playback-mode";
 import type { LanguageModel } from "ai";
@@ -364,6 +364,9 @@ export function isCookieSecure(request: {
   headers: { get(name: string): string | null };
   nextUrl?: { protocol?: string };
 }): boolean {
+  if (request.headers.get(REMOTE_INGRESS_HEADER) === TAILNET_INGRESS) {
+    return request.headers.get("x-forwarded-proto") !== "http" || process.env.MEDIA_TRACK_COOKIE_SECURE === "1";
+  }
   if (request.headers.get(REMOTE_INGRESS_HEADER) != null) return true;
   const explicit = process.env.MEDIA_TRACK_COOKIE_SECURE?.trim();
   if (explicit === "0") return false;
@@ -460,14 +463,16 @@ export async function getSessionSecret(): Promise<string> {
 
 /** Resolve a signed session cookie value to its account id, or null if the
  *  signature is bad, the session is unknown, or it has expired. */
-export async function resolveSessionAccountId(signedCookie: string, requireRemoteDevice = false): Promise<string | null> {
+export async function resolveSessionAccountId(signedCookie: string, requireRemoteDevice: boolean | "tailscale" = false): Promise<string | null> {
   const secret = await getSessionSecret();
   const sessionId = verifySession(signedCookie, secret);
   if (!sessionId) {
     return null;
   }
   const session = await getWorkflowRepository().getSession(sessionId);
-  if (!session || (requireRemoteDevice && !session.remoteDevice) || isSessionExpired(session.expiresAt, new Date().toISOString())) {
+  if (!session || (requireRemoteDevice && !session.remoteDevice) ||
+      (requireRemoteDevice === "tailscale") !== !!session.remoteDevice?.startsWith(TAILNET_DEVICE_PREFIX) ||
+      isSessionExpired(session.expiresAt, new Date().toISOString())) {
     return null;
   }
   return session.accountId;
@@ -1028,7 +1033,7 @@ export async function getCurrentAccountId(): Promise<string> {
   let sessionAccountId: string | null = null;
   if (sessionCookie) {
     try {
-      sessionAccountId = await resolveSessionAccountId(sessionCookie, hdrs.has(REMOTE_INGRESS_HEADER));
+      sessionAccountId = await resolveSessionAccountId(sessionCookie, sessionScope(hdrs));
     } catch {
       return UNAUTHENTICATED_ACCOUNT_ID;
     }

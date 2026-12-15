@@ -1,3 +1,4 @@
+import { tailnetPath } from "../../../../lib/tailnet-media";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { REMOTE_INGRESS_HEADER, REMOTE_INGRESS_VALUE } from "../../../../lib/request-boundary";
 import { hasLoginPassword, isRemoteRequest } from "../../../../lib/workflow-runtime";
@@ -27,7 +28,7 @@ export async function GET(request: NextRequest) {
     singleUser: true,
     // "unknown"（DB 读不出来）按已设密码上报，保持远程 fail-closed。
     passwordSet: (await hasLoginPassword()) !== false,
-    browserPairing: request.headers.get(REMOTE_INGRESS_HEADER) === REMOTE_INGRESS_VALUE,
+    browserPairing: request.headers.get(REMOTE_INGRESS_HEADER) === REMOTE_INGRESS_VALUE || !!tailnetPath(request.headers),
     remote,
   }, { headers: { "Cache-Control": "private, no-store" } });
 }

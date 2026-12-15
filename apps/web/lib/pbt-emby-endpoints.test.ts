@@ -75,7 +75,7 @@ const arbPublicDomain = fc
     fc.constantFrom("com", "app", "net", "org", "cn", "io", "sbs"),
   )
   .map(([sub, second, tld]) => `${sub}.${second}.${tld}`)
-  .filter((d) => !d.endsWith(".localtest.me"));
+  .filter((d) => !d.endsWith(".localtest.me") && !d.endsWith(".ts.net"));
 
 const arbPublicIpv4 = fc
   .tuple(

@@ -39,4 +39,11 @@ export async function register(): Promise<void> {
       console.warn("[remote-access] Could not restore the local access configuration");
     }
   }
+  if (process.env.MEDIA_TRACK_TAILNET === "1") {
+    try {
+      (await import("./lib/tailnet-access")).tailnetAccess();
+    } catch {
+      console.warn("[tailnet] Could not restore the private connection");
+    }
+  }
 }

@@ -1,8 +1,9 @@
-export type EmbyEndpointMode = "lan" | "public";
+export type EmbyEndpointMode = "lan" | "tailscale" | "public";
 
 export interface VirtualEmbyEndpoints {
   lan: string | null;
   public: string | null;
+  tailscale?: string | null | undefined;
 }
 
 export interface ParsedEmbyEndpoint {
@@ -28,11 +29,32 @@ export const INITIAL_EMBY_SELECTION_STATE: EmbyEndpointSelectionState = {
   manualOriginAtSelect: null,
 };
 
+function isTailscaleIpv4(host: string): boolean {
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
+  if (
+    host === "100.64.0.0" ||
+    host === "100.127.255.255" ||
+    host === "100.100.100.200"
+  ) {
+    return false;
+  }
+  const [a, b, c, d] = host.split(".").map(Number) as [number, number, number, number];
+  if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  return a === 100 && b >= 64 && b <= 127;
+}
+
+function isTailscaleMagicDnsHost(host: string): boolean {
+  if (host.length > 253 || !host.endsWith(".ts.net")) return false;
+  const labels = host.split(".");
+  if (labels.length !== 4 || labels[2] !== "ts" || labels[3] !== "net") return false;
+  return labels.every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+}
+
 function ipv4Scope(host: string): EmbyEndpointMode | null {
   // URL has already validated the four octets and normalized their spelling.
   const [a, b] = host.split(".").map(Number) as [number, number];
   if (!a || a >= 224 || (a === 198 && (b === 18 || b === 19)) ||
-      ["169.254.169.254", "169.254.170.2", "100.100.100.200"].includes(host)) return null;
+      ["169.254.169.254", "169.254.170.2", "100.100.100.200", "100.64.0.0", "100.127.255.255"].includes(host)) return null;
   const local = a === 10 || a === 127 || (a === 192 && b === 168) ||
     (a === 172 && b >= 16 && b <= 31) || (a === 100 && b >= 64 && b <= 127) ||
     (a === 169 && b === 254);
@@ -57,6 +79,9 @@ function hostScope(host: string): EmbyEndpointMode | null {
   if (host.length > 253 || host.split(".").some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
   if (host === "metadata" || host === "instance-data" ||
       /(?:^|\.)(?:metadata\.google\.internal|metadata\.goog|docker\.internal|nip\.io|sslip\.io|xip\.io|localtest\.me)$/.test(host)) return null;
+  if (host === "ts.net" || host.endsWith(".ts.net")) {
+    return isTailscaleMagicDnsHost(host) ? "tailscale" : null;
+  }
   if (!host.includes(".") || /\.(?:localhost|local|lan|home\.arpa|localdomain|internal|home)$/.test(host)) return "lan";
   return "public";
 }
@@ -79,13 +104,25 @@ export function normalizeEmbyOrigin(
 ): string | null {
   if (typeof raw !== "string") return null;
   const text = raw.trim();
-  const base = /^https?:\/\/(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::[1-9]\d{0,4})?\/?$/i.exec(text);
+  const base = /^https?:\/\/(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(:[1-9]\d{0,4})?\/?$/i.exec(text);
   if (!base) return null;
+  const explicitPort = base[2];
   try {
     const url = new URL(text);
     if (!url.hostname.startsWith("[") && base[1]!.toLowerCase() !== url.hostname) return null;
+    if (expectedMode === "tailscale") {
+      if (explicitPort !== undefined) return null;
+      if (url.protocol === "http:" && isTailscaleIpv4(url.hostname)) return url.origin;
+      if (url.protocol === "https:" && isTailscaleMagicDnsHost(url.hostname)) return url.origin;
+      return null;
+    }
     const scope = hostScope(url.hostname);
-    if (!scope || (expectedMode && scope !== expectedMode)) return null;
+    if (!scope) return null;
+    if (scope === "tailscale") {
+      if (explicitPort !== undefined || url.protocol !== "https:" || expectedMode) return null;
+      return url.origin;
+    }
+    if (expectedMode && scope !== expectedMode) return null;
     if (scope === "public" && url.protocol !== "https:") return null;
     return url.origin;
   } catch { return null; }
@@ -109,41 +146,64 @@ export function parseEmbyEndpoint(
 }
 
 /**
- * Composes `{ lan, public }` from known/configured origins and the current request origin
- * without inventing container-internal addresses or mislabeling public origins as LAN.
+ * Composes `{ lan, public }` (plus optional `tailscale`) from known/configured origins
+ * and the current request origin without inventing container-internal or tailnet addresses,
+ * or allowing confirmed tailnet requests to fall into LAN or public slots.
  */
 export function composeEmbyEndpoints(input: {
   lan?: string | null | undefined;
   public?: string | null | undefined;
+  tailscale?: string | null | undefined;
   requestOrigin?: string | null | undefined;
   isRemote?: boolean | undefined;
+  isTailnet?: boolean | undefined;
 }): VirtualEmbyEndpoints {
+  const tailscale = normalizeEmbyOrigin(input.tailscale, "tailscale");
+  const requestLan =
+    !input.isRemote && !input.isTailnet
+      ? normalizeEmbyOrigin(input.requestOrigin, "lan")
+      : null;
   const lan =
     normalizeEmbyOrigin(input.lan, "lan") ??
-    (!input.isRemote ? normalizeEmbyOrigin(input.requestOrigin, "lan") : null);
+    (requestLan && requestLan !== tailscale ? requestLan : null);
   const pub =
     normalizeEmbyOrigin(input.public, "public") ??
-    (input.isRemote ? normalizeEmbyOrigin(input.requestOrigin, "public") : null);
-  return { lan, public: pub };
+    (input.isRemote && !input.isTailnet
+      ? normalizeEmbyOrigin(input.requestOrigin, "public")
+      : null);
+  if (input.tailscale === undefined && input.isTailnet === undefined) {
+    return { lan, public: pub };
+  }
+  return { lan, tailscale, public: pub };
 }
 
 /**
- * Resolves `{ lan, public }` for `VirtualEmbyPanel`.
+ * Resolves `{ lan, public }` (plus optional `tailscale`) for `VirtualEmbyPanel`.
  * When `endpoints` is provided by the parent, uses it authoritatively (so dynamic changes
  * and address removals via props take effect immediately). When `endpoints` is omitted,
- * preserves backward compatibility from the current access origin.
+ * preserves backward compatibility from the current access origin without guessing Tailscale.
  */
 export function resolveEmbyEndpoints(input: {
   endpoints?: VirtualEmbyEndpoints | undefined;
   currentOrigin?: string | null | undefined;
   fallbackOrigin?: string | null | undefined;
   isRemote?: boolean | undefined;
+  isTailnet?: boolean | undefined;
 }): VirtualEmbyEndpoints {
   if (input.endpoints !== undefined) {
+    const lan = normalizeEmbyOrigin(input.endpoints.lan, "lan");
+    const pub = normalizeEmbyOrigin(input.endpoints.public, "public");
+    if (input.endpoints.tailscale === undefined) {
+      return { lan, public: pub };
+    }
     return {
-      lan: normalizeEmbyOrigin(input.endpoints.lan, "lan"),
-      public: normalizeEmbyOrigin(input.endpoints.public, "public"),
+      lan,
+      tailscale: normalizeEmbyOrigin(input.endpoints.tailscale, "tailscale"),
+      public: pub,
     };
+  }
+  if (input.isTailnet) {
+    return { lan: null, tailscale: null, public: null };
   }
   const candidate =
     normalizeEmbyOrigin(input.currentOrigin) ?? normalizeEmbyOrigin(input.fallbackOrigin);
@@ -155,31 +215,54 @@ export function resolveEmbyEndpoints(input: {
   return { lan: null, public: pub };
 }
 
+function endpointOriginForMode(
+  endpoints: VirtualEmbyEndpoints,
+  mode: EmbyEndpointMode,
+): string | null {
+  return normalizeEmbyOrigin(endpoints[mode], mode);
+}
+
 export function detectCurrentAccessMode(input: {
   endpoints: VirtualEmbyEndpoints;
   currentOrigin?: string | null | undefined;
   fallbackOrigin?: string | null | undefined;
   isRemote?: boolean | undefined;
+  isTailnet?: boolean | undefined;
 }): EmbyEndpointMode {
+  const lanOrigin = endpointOriginForMode(input.endpoints, "lan");
+  const tailscaleOrigin = endpointOriginForMode(input.endpoints, "tailscale");
+  const publicOrigin = endpointOriginForMode(input.endpoints, "public");
   const accessOrigin =
     normalizeEmbyOrigin(input.currentOrigin) ?? normalizeEmbyOrigin(input.fallbackOrigin);
-  if (accessOrigin && input.endpoints.public === accessOrigin) return "public";
-  if (accessOrigin && input.endpoints.lan === accessOrigin) return "lan";
+  if (accessOrigin && tailscaleOrigin === accessOrigin) return "tailscale";
+  if (accessOrigin && publicOrigin === accessOrigin) return "public";
+  if (accessOrigin && lanOrigin === accessOrigin) return "lan";
+  if (input.isTailnet) return "tailscale";
+  if (accessOrigin && classifyEmbyHostScope(new URL(accessOrigin).hostname) === "tailscale") {
+    return "tailscale";
+  }
   if (input.isRemote) return "public";
   if (accessOrigin && normalizeEmbyOrigin(accessOrigin, "public") !== null) return "public";
   return "lan";
 }
+
+const FALLBACK_PRIORITY: Record<EmbyEndpointMode, readonly EmbyEndpointMode[]> = {
+  lan: ["lan", "tailscale", "public"],
+  tailscale: ["tailscale", "public", "lan"],
+  public: ["public", "tailscale", "lan"],
+};
 
 export function selectPreferredEmbyMode(input: {
   endpoints: VirtualEmbyEndpoints;
   currentOrigin?: string | null | undefined;
   fallbackOrigin?: string | null | undefined;
   isRemote?: boolean | undefined;
+  isTailnet?: boolean | undefined;
 }): EmbyEndpointMode {
   const preferred = detectCurrentAccessMode(input);
-  const alternate: EmbyEndpointMode = preferred === "lan" ? "public" : "lan";
-  if (input.endpoints[preferred] !== null) return preferred;
-  if (input.endpoints[alternate] !== null) return alternate;
+  for (const candidate of FALLBACK_PRIORITY[preferred]) {
+    if (endpointOriginForMode(input.endpoints, candidate) !== null) return candidate;
+  }
   return preferred;
 }
 
@@ -189,7 +272,7 @@ export function chooseManualEmbyMode(
 ): EmbyEndpointSelectionState {
   return {
     manualMode: mode,
-    manualOriginAtSelect: endpoints[mode],
+    manualOriginAtSelect: endpointOriginForMode(endpoints, mode),
   };
 }
 
@@ -198,7 +281,7 @@ export function reconcileEmbySelection(
   nextEndpoints: VirtualEmbyEndpoints,
 ): EmbyEndpointSelectionState {
   if (state.manualMode === null) return state;
-  const currentOrigin = nextEndpoints[state.manualMode];
+  const currentOrigin = endpointOriginForMode(nextEndpoints, state.manualMode);
   if (state.manualOriginAtSelect !== null && currentOrigin === null) {
     return INITIAL_EMBY_SELECTION_STATE;
   }
@@ -218,14 +301,48 @@ export function resolveActiveEmbyMode(
     currentOrigin?: string | null | undefined;
     fallbackOrigin?: string | null | undefined;
     isRemote?: boolean | undefined;
+    isTailnet?: boolean | undefined;
   },
 ): EmbyEndpointMode {
   const reconciled = reconcileEmbySelection(state, context.endpoints);
   return reconciled.manualMode ?? selectPreferredEmbyMode(context);
 }
 
-export function describeEmbyDriveScope(mode: EmbyEndpointMode): EmbyDriveScopeCopy {
-  return mode === "lan"
-    ? { mode, driveCount: 6, addressHint: "支持全部 6 类网盘。夸克和 UC 通过家里的主机串流，其余网盘直连。" }
-    : { mode, driveCount: 4, addressHint: "支持 4 类直连网盘，包括 115、123、光鸭和天翼。夸克和 UC 仅限局域网。" };
+export function describeEmbyDriveScope(
+  mode: EmbyEndpointMode,
+  tailnetMedia?: boolean,
+): EmbyDriveScopeCopy {
+  if (mode === "lan") {
+    return {
+      mode,
+      driveCount: 6,
+      addressHint: "支持全部 6 类网盘。夸克和 UC 通过家里的主机串流，其余网盘直连。",
+    };
+  }
+  if (mode === "tailscale") {
+    if (tailnetMedia === true) {
+      return {
+        mode,
+        driveCount: 6,
+        addressHint: "当前支持 6 类网盘。夸克和 UC 通过家里的主机串流，其余网盘直连。",
+      };
+    }
+    if (tailnetMedia === false) {
+      return {
+        mode,
+        driveCount: 4,
+        addressHint: "当前支持 4 类直连网盘（115、123、光鸭和天翼）。夸克和 UC 需要设备直连或私人中继。",
+      };
+    }
+    return {
+      mode,
+      driveCount: 4,
+      addressHint: "115、123、光鸭和天翼可直连。设备直连或使用私人中继时，也能播放夸克和 UC。",
+    };
+  }
+  return {
+    mode,
+    driveCount: 4,
+    addressHint: "支持 4 类直连网盘，包括 115、123、光鸭和天翼。夸克和 UC 仅限局域网。",
+  };
 }

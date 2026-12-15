@@ -55,7 +55,7 @@ docker compose up -d
 | 适合 | 自己用，Mac / Windows | NAS、服务器，常开 |
 | 播放 | 本机播放器 | 网页、外部播放器、可选虚拟 Emby |
 | 定时追踪 | 启动时合并补跑当天已错过的巡检 | 可全天运行 |
-| 手机、出门访问 | 仅本机 | OpenTunnel 扫码登录或 Tailscale 私有组网 |
+| 手机、出门访问 | 仅本机 | OpenTunnel 扫码登录或[内置 Tailscale 私网](docs/deploy.md#tailscale-私有组网) |
 
 **资源搜索默认未配置。** 桌面和 Docker 均可在设置里接入你自己的资源连接器，为自动追踪提供候选；不配置也能整理和播放已有媒体。
 

@@ -44,6 +44,7 @@ export interface VirtualEmbyPanelProps {
   initialToken: string;
   isOwner: boolean;
   isRemote?: boolean;
+  tailnetMedia?: boolean;
   endpoints?: VirtualEmbyEndpoints | undefined;
   counts: Counts;
   publicCounts: Counts;
@@ -60,6 +61,7 @@ export function VirtualEmbyPanel({
   initialToken,
   isOwner,
   isRemote = false,
+  tailnetMedia,
   endpoints,
   counts: lanCounts,
   publicCounts,
@@ -123,13 +125,14 @@ export function VirtualEmbyPanel({
       const next = reconcileEmbySelection(prev, {
         lan: resolvedEndpoints.lan,
         public: resolvedEndpoints.public,
+        tailscale: resolvedEndpoints.tailscale,
       });
       return next.manualMode === prev.manualMode &&
         next.manualOriginAtSelect === prev.manualOriginAtSelect
         ? prev
         : next;
     });
-  }, [resolvedEndpoints.lan, resolvedEndpoints.public]);
+  }, [resolvedEndpoints.lan, resolvedEndpoints.public, resolvedEndpoints.tailscale]);
 
   const activeMode = resolveActiveEmbyMode(selectionState, {
     endpoints: resolvedEndpoints,
@@ -138,8 +141,9 @@ export function VirtualEmbyPanel({
     isRemote,
   });
   const activeEndpoint = parseEmbyEndpoint(resolvedEndpoints[activeMode], activeMode);
-  const driveScope = describeEmbyDriveScope(activeMode);
-  const counts = activeMode === "public" ? publicCounts : lanCounts;
+  const driveScope = describeEmbyDriveScope(activeMode, tailnetMedia);
+  const counts = activeMode === "public" || (activeMode === "tailscale" && tailnetMedia === false) ? publicCounts : lanCounts;
+  const label = activeMode === "tailscale" ? "私网" : activeMode === "public" ? "公网" : "局域网";
 
   const signatureForField = (field: "url" | "host" | "user" | "token"): string => {
     if (field === "url" || field === "host") {
@@ -227,8 +231,9 @@ export function VirtualEmbyPanel({
             {enabled ? "已开启" : "未开启"}
           </span>
           <span className="m2-tabular text-xs leading-relaxed text-[var(--m2-ink-2)]">
-            {countError ? "暂时无法统计可播数量" : <>
-              {activeMode === "public" ? "公网" : "局域网"}可播 {counts.movies} 部电影 · {counts.series} 部剧集（{counts.episodes} 集）
+            {countError ? "暂时无法统计可播数量" : activeMode === "tailscale" && tailnetMedia === undefined
+              ? "私网可播范围取决于观看设备的连接方式" : <>
+              {label}可播 {counts.movies} 部电影 · {counts.series} 部剧集（{counts.episodes} 集）
             </>}
           </span>
         </div>
@@ -252,11 +257,12 @@ export function VirtualEmbyPanel({
 
       {enabled ? (
         <div className="space-y-4">
-          <Tabs value={activeMode} onValueChange={value => handleSelectMode(value === "public" ? "public" : "lan")}>
+          <Tabs value={activeMode} onValueChange={value => handleSelectMode(value === "public" || value === "tailscale" ? value : "lan")}>
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <span className="m2-field-label mb-0">服务器地址</span>
               <TabsList aria-label="切换服务器连接地址">
                 <TabsTrigger value="lan">局域网</TabsTrigger>
+                {resolvedEndpoints.tailscale && <TabsTrigger value="tailscale">Tailscale</TabsTrigger>}
                 <TabsTrigger value="public">公网</TabsTrigger>
               </TabsList>
             </div>
@@ -301,7 +307,7 @@ export function VirtualEmbyPanel({
                 >
                   {activeMode === "lan"
                     ? "未记录局域网地址。请用主机的局域网 IP 打开巡影，复制当前地址。"
-                    : "公网地址尚未配置或当前未在线。"}
+                    : activeMode === "tailscale" ? "私网地址暂不可用，请检查 Tailscale 连接。" : "公网地址尚未配置或当前未在线。"}
                 </p>
               )}
               <p className="m-0 text-xs leading-relaxed text-[var(--m2-ink-2)]">{driveScope.addressHint}</p>
@@ -348,7 +354,7 @@ export function VirtualEmbyPanel({
                   {copiedField === "token" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
                   {copiedField === "token" ? "已复制" : "复制"}
                 </Button>
-                <Button
+                {isOwner && <Button
                   type="button"
                   variant="secondary"
                   size="sm"
@@ -358,7 +364,7 @@ export function VirtualEmbyPanel({
                 >
                   <RefreshCw size={13} aria-hidden />
                   重置
-                </Button>
+                </Button>}
               </div>
             </div>
           </div>

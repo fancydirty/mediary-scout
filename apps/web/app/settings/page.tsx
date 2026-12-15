@@ -1,3 +1,5 @@
+import { tailnetAccess } from "../../lib/tailnet-access";
+import { allowsTailnetMedia, tailnetPath } from "../../lib/tailnet-media";
 import { driveConnectionBadge } from "../../lib/settings-badge";
 import { getHasSpaceAttention } from "../../lib/cinema-library";
 import { maskLlmApiKey } from "../../lib/llm-endpoint-guard";
@@ -207,10 +209,12 @@ export default function SettingsPage({
 async function DeviceSettingsTabs({ services, ...props }: React.ComponentProps<typeof SettingsTabs> & { services: React.ReactNode }) {
   await connection();
   const role = await getCinemaRole(await getCurrentAccountId(), getWorkflowRepository());
-  const viewer = role !== "host" && role !== "standalone";
+  const privateViewer = !!tailnetPath(await headers());
+  const viewer = privateViewer || (role !== "host" && role !== "standalone");
   // Omit the server sections entirely so hidden forms do not fetch credentials
   // or start their own channel polling on a viewing device.
-  return <SettingsTabs {...props} viewer={viewer} desktop={resolveIsDesktop()}
+  return <SettingsTabs {...props} viewer={viewer} desktop={resolveIsDesktop()} privateViewer={privateViewer}
+    sync={privateViewer ? null : props.sync} update={privateViewer ? null : props.update}
     drives={viewer ? null : props.drives} patrol={viewer ? null : props.patrol}
     cue={<>{props.cue}{viewer ? null : services}</>} />;
 }
@@ -872,13 +876,14 @@ async function PlaybackSection() {
   if (!accountId || accountId === "acct_unauthenticated") return null;
   const desktop = resolveIsDesktop();
   const repository = getWorkflowRepository();
-  const manager = await canManageCinema(accountId, repository);
+  const manager = !tailnetPath(await headers()) && await canManageCinema(accountId, repository);
   const autoplay = !desktop || (await repository.getSetting(DESKTOP_AUTOPLAY_KEY)) !== "0";
   return (
     <>
       <PlaybackPreferences desktop={desktop} autoplayNext={autoplay} />
       {manager && !isDemoMode() && <Suspense fallback={<SectionSkeleton />}><CalibrationSection accountId={accountId} /></Suspense>}
       {!desktop && <Suspense fallback={<SectionSkeleton />}><RemoteAccessSection /></Suspense>}
+      {!desktop && <Suspense fallback={<SectionSkeleton />}><TailnetSection /></Suspense>}
       {!desktop && <Suspense fallback={<SectionSkeleton />}><VirtualEmbySection /></Suspense>}
       {manager && <Suspense fallback={<SectionSkeleton />}><MediaServerRefreshSection configuredOnly={desktop} /></Suspense>}
     </>
@@ -894,6 +899,7 @@ async function CalibrationSection({ accountId }: { accountId: string }) {
 async function RemoteAccessSection() {
   await connection();
   const [account, hdrs] = await Promise.all([getCurrentAccountId(), headers()]);
+  if (tailnetPath(hdrs)) return null;
   if (!account || account === "acct_unauthenticated") return null;
   let status;
   try {
@@ -909,10 +915,32 @@ async function RemoteAccessSection() {
   return <RemoteAccessPanel initial={{ ...status, devices }} local={local} passwordSet={await hasLoginPassword() !== false} />;
 }
 
+async function TailnetSection() {
+  await connection();
+  const [account, hdrs] = await Promise.all([getCurrentAccountId(), headers()]);
+  const local = !!localControlOrigin(hdrs);
+  const path = tailnetPath(hdrs);
+  if (!account || account === "acct_unauthenticated" || (!local && !path)) return null;
+  const repo = getWorkflowRepository();
+  try {
+    const service = tailnetAccess();
+    if (!service) return null;
+    const state = await service.reconcile();
+    if (!state.enabled && (!local || !await canManageCinema(account, repo))) return null;
+    // One-time authorization links only go to the LAN owner's uncached control request.
+    const { authUrl: _auth, lan: _lan, ...status } = state;
+    const devices = local ? await remoteBrowsers(repo, true) : [];
+    return <RemoteAccessPanel kind="tailscale" initial={{ ...status, ...(path && { lastPath: path }), devices }}
+      local={local} passwordSet={await hasLoginPassword() !== false} />;
+  } catch {
+    return <p role="alert" className="m2-pref-note">暂时读不到 Tailscale 配置，请检查主机数据目录。</p>;
+  }
+}
+
 async function VirtualEmbySection() {
   await connection();
   const [accountId, hdrs] = await Promise.all([getCurrentAccountId(), headers()]);
-  const isOwner = accountId !== "acct_unauthenticated";
+  const isOwner = !tailnetPath(hdrs) && accountId !== "acct_unauthenticated";
   if (!accountId || accountId === "acct_unauthenticated") return null;
   const repository = getWorkflowRepository();
   const isRemote = isRemoteRequest(hdrs);
@@ -935,11 +963,18 @@ async function VirtualEmbySection() {
   const initialServerUrl = resolveRequestOrigin(hdrs);
   let access;
   try { access = remoteAccess()?.status(); } catch { /* Keep existing addresses usable on a volume error. */ }
+  const privateEntry = !!tailnetPath(hdrs);
+  let privateAccess;
+  if (privateEntry || localControlOrigin(hdrs)) {
+    try { privateAccess = tailnetAccess()?.status(); } catch { /* Other addresses remain available. */ }
+  }
   const endpoints = composeEmbyEndpoints({
     isRemote,
+    isTailnet: privateEntry,
     requestOrigin: initialServerUrl,
-    lan: access?.lan,
+    lan: access?.lan ?? privateAccess?.lan,
     public: access?.address,
+    tailscale: privateAccess?.phase === "online" ? privateAccess.address : null,
   });
 
   return (
@@ -957,6 +992,7 @@ async function VirtualEmbySection() {
         initialEnabled={enabled}
         initialServerUrl={initialServerUrl}
         endpoints={endpoints}
+        {...(privateEntry && {tailnetMedia:allowsTailnetMedia(hdrs)})}
         username={account?.username ?? "default"}
         initialToken={token}
         isOwner={isOwner}

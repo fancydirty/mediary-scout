@@ -1,3 +1,4 @@
+import { tailnetPath } from "../../../../lib/tailnet-media";
 import { REMOTE_INGRESS_HEADER, sessionCookieName } from "../../../../lib/request-boundary";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { NextResponse, type NextRequest } from "next/server";
@@ -41,8 +42,15 @@ export async function POST(request: NextRequest) {
   // 限流形同虚设而每次仍要付一次 scrypt 的代价。
   const throttleIdentity = "";
   const key = buildThrottleKey(request.headers, throttleIdentity);
-  const result = request.headers.has(REMOTE_INGRESS_HEADER)
-    ? await (await import("../../../../lib/remote-access")).remoteAccess()?.login(
+  if (tailnetPath(request.headers) && request.headers.get("x-forwarded-proto") === "http" &&
+      process.env.MEDIA_TRACK_COOKIE_SECURE === "1") {
+    return NextResponse.json({ error: "主机要求 HTTPS，请在局域网启用私网 HTTPS 地址。" }, { status: 403 });
+  }
+  const gateway = !request.headers.has(REMOTE_INGRESS_HEADER) ? undefined : tailnetPath(request.headers)
+    ? (await import("../../../../lib/tailnet-access")).tailnetAccess()
+    : (await import("../../../../lib/remote-access")).remoteAccess();
+  const result = gateway !== undefined
+    ? await gateway?.login(
         password, key, request.headers.get("origin"), request.headers.get("user-agent") ?? "",
       )
     : await loginAccount(username, password, key);

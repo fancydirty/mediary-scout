@@ -221,4 +221,47 @@ describe("emby-endpoints concrete edge cases", () => {
       public: "https://home.example.com",
     });
   });
+
+  it("parses trusted tsnet IPv4 (HTTP:80) and MagicDNS (HTTPS:443), isolates isTailnet requests, and renders tailnetMedia drive scope", () => {
+    expect(parseEmbyEndpoint("http://100.88.1.2", "tailscale")).toEqual({
+      origin: "http://100.88.1.2",
+      protocol: "HTTP",
+      host: "100.88.1.2",
+      port: "80",
+    });
+    expect(parseEmbyEndpoint("https://mediary.tail1234.ts.net", "tailscale")).toEqual({
+      origin: "https://mediary.tail1234.ts.net",
+      protocol: "HTTPS",
+      host: "mediary.tail1234.ts.net",
+      port: "443",
+    });
+    expect(parseEmbyEndpoint("http://100.88.1.2:3300", "tailscale")).toBeNull();
+    expect(parseEmbyEndpoint("http://100.88.1.2:80", "tailscale")).toBeNull();
+    expect(parseEmbyEndpoint("https://100.88.1.2", "tailscale")).toBeNull();
+    expect(parseEmbyEndpoint("http://mediary.tail1234.ts.net", "tailscale")).toBeNull();
+    expect(parseEmbyEndpoint("https://mediary.tail1234.ts.net:443", "tailscale")).toBeNull();
+
+    // Confirmed isTailnet request never leaks requestOrigin into lan or public and never guesses tailscale
+    expect(
+      composeEmbyEndpoints({
+        lan: null,
+        tailscale: null,
+        public: null,
+        requestOrigin: "http://100.88.1.2",
+        isRemote: false,
+        isTailnet: true,
+      }),
+    ).toEqual({
+      lan: null,
+      tailscale: null,
+      public: null,
+    });
+
+    expect(describeEmbyDriveScope("tailscale", true).driveCount).toBe(6);
+    expect(describeEmbyDriveScope("tailscale", false).driveCount).toBe(4);
+    const unknownTailnet = describeEmbyDriveScope("tailscale");
+    expect(unknownTailnet.driveCount).toBe(4);
+    expect(unknownTailnet.addressHint).not.toContain("全部 6 类网盘");
+    expect(unknownTailnet.addressHint).toContain("设备直连");
+  });
 });

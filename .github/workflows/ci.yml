@@ -36,6 +36,13 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: services/tailnet/go.sum
+      - name: Test the private Tailscale bridge
+        working-directory: services/tailnet
+        run: go test -race -mod=readonly -tags ts_omit_logtail ./...
       - run: npm ci
       - run: npm run build:workflow
       - run: npm run lint

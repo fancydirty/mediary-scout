@@ -2328,6 +2328,18 @@ export async function handleVirtualEmbyRequest(
     const mediaSourceId = req.query.get("MediaSourceId") ?? req.query.get("mediaSourceId") ?? undefined;
     const userAgent = req.headers.get("user-agent") ?? undefined;
     const copies = await loadPlayableCopiesForItem(ctx.repository, account.id, itemId);
+    // A resume offset belongs to one physical file. When connectivity changes,
+    // do not append bytes from a different encode to the player's old stream.
+    const range = req.headers.get("range");
+    if (!allowProxyStreams && range) {
+      const selected = mediaSourceId ? decodeEmbyMediaSourceId(mediaSourceId) : null;
+      const requested = selected
+        ? copies.find(c => c.storage.id === selected.storageId && c.fileId === selected.fileId)
+        : /^bytes=0+-(?:[0-9]+)?$/i.test(range.trim()) ? undefined : copies[0];
+      if (requested && !isDirectRedirectProvider(requested.storage.provider)) {
+        return { kind: "json", status: 403, body: { error: "Selected source requires a private connection" } };
+      }
+    }
     return handleVideoStream(
       copies,
       itemId,

@@ -1,3 +1,4 @@
+import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   MAX_VIRTUAL_EMBY_SUBTITLE_BYTES,
@@ -127,7 +128,7 @@ export async function GET(
       videoFileId: token.m,
       subFileId: token.f,
       ctx,
-      allowProxyStreams: !isRemoteRequest(request.headers),
+      allowProxyStreams: !isRemoteRequest(request.headers) || allowsTailnetMedia(request.headers),
     });
     if (!resolved.ok) {
       return NextResponse.json({ error: resolved.error }, { status: resolved.status, headers: SUBTITLE_NO_STORE });

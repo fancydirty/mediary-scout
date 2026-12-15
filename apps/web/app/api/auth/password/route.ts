@@ -71,10 +71,16 @@ export async function POST(request: NextRequest) {
   if (body.clear === true) {
     const access = process.env.MEDIA_TRACK_REMOTE_ACCESS === "1"
       ? (await import("../../../../lib/remote-access")).remoteAccess() : null;
-    if (access && !await access.clearPasswordIfOff()) {
-      return NextResponse.json({ error: "请先在局域网的播放设置中关闭远程访问。" }, { status: 409 });
+    const privateAccess = process.env.MEDIA_TRACK_TAILNET === "1"
+      ? (await import("../../../../lib/tailnet-access")).tailnetAccess() : null;
+    const clear = async () => {
+      if (access) return access.clearPasswordIfOff();
+      await clearSingleUserPassword();
+      return true;
+    };
+    if (!(await (privateAccess ? privateAccess.whileDisabled(clear) : clear()))) {
+      return NextResponse.json({ error: "请先在局域网的播放设置中关闭远程访问和 Tailscale。" }, { status: 409 });
     }
-    if (!access) await clearSingleUserPassword();
     return NextResponse.json({ ok: true, passwordSet: false });
   }
 

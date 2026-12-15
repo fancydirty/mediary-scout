@@ -1,3 +1,4 @@
+import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
 import { subtitleVariant } from "../../../../lib/subtitle-selection";
 import { canManageCinema } from "../../../../lib/sync/access";
 import { readViewerActivity } from "../../../../lib/sync/viewer-activity";
@@ -126,7 +127,8 @@ export async function GET(
   const typeHint: MediaType | undefined =
     tRaw === "movie" || tRaw === "tv" || tRaw === "anime" ? tRaw : undefined;
 
-  const allowProxyStreams = !isRemoteRequest(await headers());
+  const mediaHeaders = await headers();
+  const allowProxyStreams = !isRemoteRequest(mediaHeaders) || allowsTailnetMedia(mediaHeaders);
   const playbackOnly = request.nextUrl.searchParams.get("intent") === "play";
   // Theater and Virtual Emby both resolve titles across the account, even for old ?w= links.
   let view = await getDetailView(tmdbId, undefined, typeHint, {

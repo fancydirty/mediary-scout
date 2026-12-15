@@ -1,3 +1,4 @@
+import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
@@ -1458,7 +1459,7 @@ export async function POST(request: NextRequest) {
       ...(submitted ? {
         direct: {
           ...submitted, id: lastUser!.id, previousEvidence, focus: focusedMedia,
-          allowProxyStreams: !isRemoteRequest(request.headers),
+          allowProxyStreams: !isRemoteRequest(request.headers) || allowsTailnetMedia(request.headers),
         },
         preferenceTurn: {
           ...submitted, indexRevision: workspaceFiles.find(f => f.path === "MEMORY.md")?.readToken,

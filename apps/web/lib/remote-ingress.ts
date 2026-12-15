@@ -1,3 +1,5 @@
+import { createHmac } from "node:crypto";
+import { stampTailnetHeaders } from "./tailnet-media";
 import http, { type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from "node:http";
 import { type Socket } from "node:net";
 import { pipeline } from "node:stream";
@@ -8,6 +10,8 @@ export interface RemoteIngressOptions {
   /** The SDK cannot tell us its hostname until the first certificate has been issued. */
   hostname: string | (() => string | undefined);
   port: number;
+  /** Only set for a dedicated loopback listener owned by the tsnet child. */
+  tailnet?: { secret: string; protocol: "http" | "https" };
   authorize: (req: IncomingMessage) => Promise<boolean | "login">;
 }
 
@@ -25,10 +29,10 @@ const HOP_HEADERS = new Set([
   "te", "trailer", "transfer-encoding", "upgrade", "expect",
 ]);
 const INTERNAL = new Set([
-  "via", "x-matched-path", "x-now-route-matches", REMOTE_INGRESS_HEADER,
+  "via", "x-matched-path", "x-now-route-matches", REMOTE_INGRESS_HEADER, "x-mediary-link", "x-mediary-proof", "x-mediary-path", "x-mediary-peer",
 ]);
 const INBOUND = new Set([
-  ...INTERNAL, "forwarded", "x-real-ip", "x-client-ip", "x-remote-ip", "x-remote-addr", "x-originating-ip",
+  ...INTERNAL, "x-mediary-video", "forwarded", "x-real-ip", "x-client-ip", "x-remote-ip", "x-remote-addr", "x-originating-ip",
   "true-client-ip", "fastly-client-ip", "x-cluster-client-ip", "cdn-loop", "x-original-url", "x-rewrite-url",
   "x-original-host", "x-host", "x-http-method-override", "x-method-override", "x-http-method",
   "x-media-track-worker-secret", "next-hmr-refresh", "next-instant-navigation-testing-prefetch",
@@ -61,9 +65,9 @@ export function normalizeAllowedHostname(raw: string) {
   return host;
 }
 
-export function validateHostHeader(raw: string, expected: string) {
+export function validateHostHeader(raw: string, expected: string, protocol = "https") {
   const host = raw.toLowerCase();
-  return host === expected || host === expected + ":443"
+  return host === expected || host === expected + (protocol === "https" ? ":443" : ":80")
     ? { ok: true as const, host: expected } : reject(421);
 }
 
@@ -143,9 +147,9 @@ function parseHeaders(raw: readonly string[], unique: Set<string>) {
   } catch { return null; }
 }
 
-function checkOrigin(headers: NonNullable<ReturnType<typeof parseHeaders>>, method: string, hostname: string, emby: boolean) {
+function checkOrigin(headers: NonNullable<ReturnType<typeof parseHeaders>>, method: string, hostname: string, emby: boolean, protocol = "https") {
   const { fields, first } = headers;
-  const expected = "https://" + hostname;
+  const expected = protocol + "://" + hostname;
   const action = fields.has("next-action");
   const site = first("sec-fetch-site")?.trim().toLowerCase();
   if (site !== undefined && !FETCH_SITES.has(site)) return reject(400);
@@ -162,7 +166,7 @@ function checkOrigin(headers: NonNullable<ReturnType<typeof parseHeaders>>, meth
   const foreign = !!origin && origin !== expected;
   if (foreign) {
     if (!emby || action || fields.has("rsc") || !EMBY_METHODS.has(method)) return reject(403);
-    if (parsed?.protocol === "http:" && parsed.hostname === hostname) return reject(403);
+    if (parsed?.hostname === hostname && parsed.protocol !== protocol + ":") return reject(403);
     const preflight = first("access-control-request-method");
     if (method === "OPTIONS" && preflight !== undefined && !EMBY_METHODS.has(preflight.trim().toUpperCase())) return reject(403);
   } else if (origin && site === "cross-site") return reject(403);
@@ -177,7 +181,7 @@ function checkOrigin(headers: NonNullable<ReturnType<typeof parseHeaders>>, meth
 
 export function validateAndSanitizeRequest(input: {
   method: string | undefined; rawUrl: string | undefined; httpVersionMajor: number; httpVersionMinor: number;
-  rawHeaders: readonly string[]; expectedHostname: string;
+  rawHeaders: readonly string[]; expectedHostname: string; protocol?: "http" | "https";
 }) {
   const { method, expectedHostname, rawHeaders, httpVersionMajor, httpVersionMinor } = input;
   if (httpVersionMajor !== 1 || ![0, 1].includes(httpVersionMinor)) return reject(505);
@@ -190,7 +194,7 @@ export function validateAndSanitizeRequest(input: {
   const { fields, first, hop, length, chunked } = headers;
   const rawHost = first("host");
   if (!rawHost) return reject(400);
-  const host = validateHostHeader(rawHost, expectedHostname);
+  const host = validateHostHeader(rawHost, expectedHostname, input.protocol);
   if (!host.ok) return host;
   const hasBody = chunked || !!length;
   const read = ["GET", "HEAD", "OPTIONS"].includes(method);
@@ -198,7 +202,7 @@ export function validateAndSanitizeRequest(input: {
   if (fields.has("expect") && first("expect")?.toLowerCase() !== "100-continue") return reject(417);
 
   const isEmbyRoute = isVirtualEmbyPathname(target.pathname);
-  const source = checkOrigin(headers, method, expectedHostname, isEmbyRoute);
+  const source = checkOrigin(headers, method, expectedHostname, isEmbyRoute, input.protocol);
   if (!source.ok) return source;
   const forwardHeaders: Record<string, string> = Object.create(null);
   for (const [key, values] of fields) {
@@ -211,7 +215,7 @@ export function validateAndSanitizeRequest(input: {
   if (!read && !chunked) forwardHeaders["content-length"] = String(length ?? 0);
   if (source.origin) forwardHeaders.origin = source.origin;
   forwardHeaders.host = forwardHeaders["x-forwarded-host"] = expectedHostname;
-  forwardHeaders["x-forwarded-proto"] = "https";
+  forwardHeaders["x-forwarded-proto"] = input.protocol ?? "https";
   forwardHeaders[REMOTE_INGRESS_HEADER] = REMOTE_INGRESS_VALUE;
 
   return {
@@ -222,7 +226,7 @@ export function validateAndSanitizeRequest(input: {
 
 /** Rewrite only redirects generated by the local web process. In particular
  * never reserialize signed cloud drive URLs, which may depend on byte order. */
-export function sanitizeRedirectTarget(raw: string, hostname: string, port: number) {
+export function sanitizeRedirectTarget(raw: string, hostname: string, port: number, protocol = "https") {
   const value = raw.trim();
   if (!value || /[\\\x00-\x1f\x7f]/.test(value)) return null;
   if (value.startsWith("/") && !value.startsWith("//")) return value;
@@ -234,16 +238,16 @@ export function sanitizeRedirectTarget(raw: string, hostname: string, port: numb
   if (host === "localhost" || host.endsWith(".localhost") || host === "0.0.0.0" || /^127\.\d+\.\d+\.\d+$/.test(host) ||
       host === "[::]" || host === "[::1]" || /^\[::ffff:7f[0-9a-f]{2}:/.test(host)) {
     if (url.protocol !== "http:" || Number(url.port || 80) !== port) return null;
-    return "https://" + hostname + url.pathname + url.search + url.hash;
+    return protocol + "://" + hostname + url.pathname + url.search + url.hash;
   }
   if (host === hostname && url.protocol === "http:" && !url.port) {
-    return "https://" + hostname + url.pathname + url.search + url.hash;
+    return protocol + "://" + hostname + url.pathname + url.search + url.hash;
   }
   return relative ? "https:" + value : value;
 }
 
 export function sanitizeUpstreamResponseHeaders(input: {
-  method: string; statusCode: number; rawHeaders: readonly string[]; expectedHostname: string; upstreamPort: number;
+  method: string; statusCode: number; rawHeaders: readonly string[]; expectedHostname: string; upstreamPort: number; protocol?: "http" | "https" | undefined;
 }) {
   const { rawHeaders, statusCode } = input;
   const parsed = rawHeaders.length <= 400 && parseHeaders(rawHeaders, SINGLE_RESPONSE);
@@ -256,7 +260,7 @@ export function sanitizeUpstreamResponseHeaders(input: {
     } else if (key === "location" || key === "content-location" || key === "x-action-redirect") {
       const value = values[0]!;
       const suffix = key === "x-action-redirect" ? value.match(/;(?:push|replace)$/i)?.[0] ?? "" : "";
-      const url = sanitizeRedirectTarget(value.slice(0, value.length - suffix.length), input.expectedHostname, input.upstreamPort);
+      const url = sanitizeRedirectTarget(value.slice(0, value.length - suffix.length), input.expectedHostname, input.upstreamPort, input.protocol);
       if (!url) return reject(502);
       headers[key] = url + suffix;
     } else headers[key] = key === "set-cookie" ? values : values.join(", ");
@@ -274,7 +278,23 @@ function closeAfterReply(socket: Socket) {
 /** Only the SDK targets this loopback listener. The upstream is fixed and
  * separate from the LAN port, even for requests that supply proxy headers. */
 export async function openRemoteIngress(opts: RemoteIngressOptions): Promise<RemoteIngressHandle> {
-  let pinned = typeof opts.hostname === "string" ? normalizeAllowedHostname(opts.hostname) : undefined;
+  const { tailnet } = opts;
+  const protocol = tailnet?.protocol ?? "https";
+  if (tailnet && tailnet.secret.length !== 43) throw new RangeError("Invalid bridge configuration");
+  const pin = (host: string) => {
+    if (tailnet && protocol === "http") {
+      const url = new URL("http://" + host);
+      const parts = host.split(".");
+      if (url.hostname !== host || parts.length !== 4 || parts[0] !== "100" ||
+          !/^100\.\d+\.\d+\.\d+$/.test(host) || Number(parts[1])<64 || Number(parts[1])>127) {
+        throw new RangeError("Invalid private address");
+      }
+      return host;
+    }
+    if (tailnet && !host.endsWith(".ts.net")) throw new RangeError("Invalid private name");
+    return normalizeAllowedHostname(host);
+  };
+  let pinned = typeof opts.hostname === "string" ? pin(opts.hostname) : undefined;
   const { port, authorize } = opts;
   if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof authorize !== "function") {
     throw new RangeError("Invalid remote ingress configuration");
@@ -303,19 +323,27 @@ export async function openRemoteIngress(opts: RemoteIngressOptions): Promise<Rem
     if (rejected.has(req.socket)) return;
     if (!pinned && typeof opts.hostname === "function") {
       const hostname = opts.hostname();
-      if (hostname) pinned = normalizeAllowedHostname(hostname);
+      if (hostname) pinned = pin(hostname);
     }
     const expectedHostname = pinned;
     if (closing || !expectedHostname) return deny(req, res, 503);
+    if (tailnet && req.headers["x-mediary-link"] !== tailnet.secret) return deny(req, res, 403);
     const validated = validateAndSanitizeRequest({
       method: req.method, rawUrl: req.url, rawHeaders: req.rawHeaders,
-      httpVersionMajor: req.httpVersionMajor, httpVersionMinor: req.httpVersionMinor, expectedHostname,
+      httpVersionMajor: req.httpVersionMajor, httpVersionMinor: req.httpVersionMinor, expectedHostname, protocol,
     });
     if (!validated.ok) return deny(req, res, validated.status);
     // Authorize the canonical request without letting callbacks change what is sent.
+    if (tailnet) {
+      stampTailnetHeaders(validated.forwardHeaders, req.headers["x-mediary-path"]);
+      const peer=req.headers["x-mediary-peer"];
+      if (typeof peer === "string") {
+        validated.forwardHeaders["x-mediary-peer"] = createHmac("sha256",tailnet.secret).update(peer).digest("hex").slice(0,24);
+      }
+    }
     req.url = validated.target;
     req.headers = { ...validated.forwardHeaders };
-    req.rawHeaders = validated.sanitizedRawHeaders;
+    req.rawHeaders = Object.entries(req.headers).flat().filter((v): v is string => typeof v === "string");
     let verdict;
     try { verdict = await authorize(req); } catch { verdict = false; }
     if (req.destroyed || res.destroyed || res.writableEnded || rejected.has(req.socket)) return;
@@ -338,7 +366,7 @@ export async function openRemoteIngress(opts: RemoteIngressOptions): Promise<Rem
     upstream.once("response", response => {
       const statusCode = response.statusCode ?? 502;
       const result = sanitizeUpstreamResponseHeaders({
-        method: validated.method, statusCode, rawHeaders: response.rawHeaders, expectedHostname, upstreamPort: port,
+        method: validated.method, statusCode, rawHeaders: response.rawHeaders, expectedHostname, upstreamPort: port, protocol,
       });
       if (closing || res.destroyed || !result.ok) {
         response.destroy();

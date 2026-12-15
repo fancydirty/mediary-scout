@@ -51,6 +51,7 @@ services:
     build:
       context: .
       args:
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
         MEDIA_TRACK_ALLOWED_ORIGINS: ${MEDIA_TRACK_ALLOWED_ORIGINS:-}
         # Per-commit build stamp (+ source-COPY cache-bust). scripts/deploy.sh sets
         # GIT_SHA=$(git rev-parse HEAD); the Dockerfile stamps it into the image as
@@ -80,6 +81,8 @@ services:
       MEDIA_TRACK_DATA_DIR: /app/data
       # Makes the control available. No tunnel is created until a local owner opts in.
       MEDIA_TRACK_REMOTE_ACCESS: ${MEDIA_TRACK_REMOTE_ACCESS:-1}
+      # Makes Tailscale available in Settings. No node until the owner opts in.
+      MEDIA_TRACK_TAILNET: ${MEDIA_TRACK_TAILNET:-1}
       # 可选的 Cloudflare Tunnel token（自建隧道时与 cloudflared 共用同一个 .env 变量）。
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
       # 可观测性:完整有序的 agent 逐步轨迹始终落 agent_steps 表(psql 即可复盘)。

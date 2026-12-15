@@ -1,3 +1,5 @@
+import { tailnetPath } from "./tailnet-media";
+
 /**
  * 登录限流（暴力破解防护）。单进程自托管，用进程内 Map 即可——无需 DB、天然可测。
  * 时钟以 `now` 参数注入，保证测试确定性。远程访问上线前这是登录入口的命门。
@@ -210,6 +212,10 @@ export function normalizeThrottleKey(key: string): string {
  * 限流形同虚设，而每次尝试仍会消耗一次 memory-hard 的 scrypt。
  */
 export function buildThrottleKey(headers: Headers, identity: string): string {
+  if (tailnetPath(headers)) {
+    const device = headers.get("x-mediary-peer") ?? "";
+    return boundedPart(identity.trim()) + "|tailscale:" + (/^[0-9a-f]{24}$/.test(device) ? device : "unknown");
+  }
   const cfIp = headers.get("cf-connecting-ip")?.trim();
   const xff = headers.get("x-forwarded-for")?.split(",")[0]?.trim();
   const ip = boundedPart((cfIp || xff || "unknown").trim());

@@ -17,6 +17,9 @@ const state = vi.hoisted(() => ({
   getHasSpaceAttention: vi.fn(async () => false),
 }));
 
+const requestHeaders = vi.hoisted(() => ({ value: new Headers() }));
+vi.mock("next/headers", () => ({ headers: async () => requestHeaders.value }));
+
 vi.mock("next/server", async () => {
   const actual = await vi.importActual<typeof import("next/server")>("next/server");
   return { ...actual, connection: vi.fn().mockResolvedValue(undefined) };
@@ -130,6 +133,22 @@ describe("SettingsPage top-level fail-closed auth gate", () => {
 });
 
 describe("SettingsPage sync slot", () => {
+  it("keeps private browser settings separate from the host that serves them",async()=>{
+    state.demo = false;
+    state.repo = new InMemoryWorkflowRepository();
+    const {stampTailnetHeaders} = await import("../../lib/tailnet-media");
+    const values:Record<string,string>={};
+    stampTailnetHeaders(values,"direct");
+    requestHeaders.value=new Headers(values);
+    try {
+      const page = SettingsPage({searchParams:Promise.resolve({})});
+      const component = findSettingsElement(page,el=>typeof el.type==="function" && el.type.name==="DeviceSettingsTabs");
+      if(!component || typeof component.type!=="function") throw new Error("Expected device tabs");
+      const restricted = await (component.type as (props: unknown)=>Promise<ReactElement>)(component.props);
+      expect(restricted.props).toMatchObject({privateViewer:true,viewer:true,drives:null,sync:null,patrol:null,update:null});
+    } finally { requestHeaders.value=new Headers(); }
+  });
+
   it("streams SyncSection into the owner tabs with a non-content placeholder", async () => {
     state.demo = false;
     state.repo = new InMemoryWorkflowRepository();

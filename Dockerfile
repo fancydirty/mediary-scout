@@ -22,6 +22,19 @@
 #
 # **必须在第一个 FROM 之前声明**——FROM 只能引用此前定义的 ARG。
 # 且它在每个构建阶段都要重新声明一次(ARG 的作用域到阶段结束)。
+ARG NODE_IMAGE=node:22-slim
+# Embedded tailnet node. Userspace networking, no host daemon, TUN, privileged
+# container or extra public listener. Keep the Go toolchain out of the runner.
+ARG DOCKER_MIRROR
+FROM ${DOCKER_MIRROR:+${DOCKER_MIRROR}/library/}golang:1.27.5-alpine AS tailnet
+WORKDIR /src
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV CGO_ENABLED=0 GOMAXPROCS=2
+COPY services/tailnet/go.mod services/tailnet/go.sum ./
+RUN go mod download
+COPY services/tailnet/*.go ./
+RUN go build -mod=readonly -trimpath -tags ts_omit_logtail -ldflags="-s -w" -o /mediary-tailnet .
+
 ARG DOCKER_MIRROR
 ARG NODE_IMAGE=node:22-slim
 
@@ -97,6 +110,8 @@ COPY --from=builder /app/scripts/reset-password.mjs ./scripts/reset-password.mjs
 # `git rev-parse HEAD` does NOT (a stale image can outlive a pulled HEAD). scripts/deploy.sh
 # compares the two and fails loudly on mismatch, so a silent rollback can't slip through.
 COPY --from=builder /app/BUILD_COMMIT ./BUILD_COMMIT
+COPY --from=tailnet /mediary-tailnet /app/bin/mediary-tailnet
+ENV MEDIA_TRACK_TAILNET_BIN=/app/bin/mediary-tailnet
 RUN mkdir -p /app/data
 EXPOSE 3000
 CMD ["node", "apps/web/server.js"]

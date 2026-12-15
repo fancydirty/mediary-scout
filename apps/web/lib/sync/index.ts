@@ -371,6 +371,13 @@ async function reconcileChannels(ctx: AccountContext) {
       console.warn("[remote-access] Could not reconcile the host's remote access");
     }
   }
+  if (ctx.accountId === DEFAULT_ACCOUNT_ID && process.env.MEDIA_TRACK_TAILNET === "1") {
+    try {
+      await (await import("../tailnet-access")).tailnetAccess()?.reconcile();
+    } catch {
+      console.warn("[tailnet] Could not reconcile host role");
+    }
+  }
   const { reconcileCinemaChannels } = await import("../channel-supervisor");
   await reconcileCinemaChannels(ctx.accountId);
 }

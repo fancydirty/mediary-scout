@@ -194,6 +194,26 @@ describe("VirtualEmbyPanel LAN / Public endpoint switcher", () => {
     expect(cfHtml).toContain("4 类直连网盘");
   });
 
+  it("uses the viewer's route for Tailscale counts and drops a disconnected address", () => {
+    const ip = "http://100.76.3.17";
+    vi.stubGlobal("window", { location: { origin: ip }, isSecureContext: false });
+    const endpoints = { lan: "http://192.168.10.10:3300", public: "https://cinema.example.net", tailscale: ip };
+    const props = baseProps({ endpoints, initialServerUrl: ip, isRemote: true });
+    const direct = renderToStaticMarkup(mountCycle({ ...props, tailnetMedia: true }));
+    expect(direct).toContain('data-endpoint-mode="tailscale"');
+    expect(direct).toContain("私网可播 12 部电影");
+    expect(direct).toContain(ip);
+    const relayed = renderToStaticMarkup(mountCycle({ ...props, tailnetMedia: false }));
+    expect(relayed).toContain("私网可播 8 部电影");
+    expect(relayed).not.toContain("12 部电影");
+    const unknown = renderToStaticMarkup(mountCycle(props));
+    expect(unknown).toContain("取决于观看设备");
+    expect(unknown).not.toContain("12 部电影");
+    const removed = renderToStaticMarkup(mountCycle({ ...props, endpoints: { ...endpoints, tailscale: null } }));
+    expect(removed).not.toContain(ip);
+    expect(removed).not.toContain('data-endpoint-mode="tailscale"');
+  });
+
   it("switches LAN <-> Public coherently (full URL, host/IP, protocol, port, 6-drive vs 4-drive copy) without touching token, backend service, or session permissions", async () => {
     vi.stubGlobal("window", { location: { origin: "http://192.168.10.10:3300" }, isSecureContext: true });
     const props = baseProps({

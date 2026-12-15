@@ -1,11 +1,22 @@
 /** Trusted ingress adds a restriction. No incoming header can grant LAN access. */
 export const REMOTE_INGRESS_HEADER = "x-mediary-remote";
 export const REMOTE_INGRESS_VALUE = "opentunnel";
+export const TAILNET_INGRESS = "tailscale";
+export const TAILNET_COOKIE = "mt_tailnet_session";
+export const TAILNET_TLS_COOKIE = "__Host-mt_tailnet_session";
+export const TAILNET_DEVICE_PREFIX = "Tailscale · ";
 export const REMOTE_SESSION_COOKIE = "__Host-mt_session";
+
+export function sessionScope(headers: Pick<Headers, "has" | "get">) {
+  return headers.get(REMOTE_INGRESS_HEADER) === TAILNET_INGRESS ? "tailscale" as const : headers.has(REMOTE_INGRESS_HEADER);
+}
 
 // Never accept a parent-domain cookie on a shared tunnel domain. Existing
 // self-hosted LAN and Connect logins retain their original cookie name.
-export function sessionCookieName(headers: Pick<Headers, "has">) {
+export function sessionCookieName(headers: Pick<Headers, "has" | "get">) {
+  if (headers.get(REMOTE_INGRESS_HEADER) === TAILNET_INGRESS) {
+    return headers.get("x-forwarded-proto") === "http" ? TAILNET_COOKIE : TAILNET_TLS_COOKIE;
+  }
   return headers.has(REMOTE_INGRESS_HEADER) ? REMOTE_SESSION_COOKIE : "mt_session";
 }
 
