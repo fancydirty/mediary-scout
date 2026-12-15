@@ -477,6 +477,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
 
   /** Idempotent column migrations for existing on-disk SQLite databases (e.g. Electron installs). */
   private ensureMigrations(): void {
+    const sessionCols = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
+    if (!sessionCols.some(c => c.name === "remote_device")) this.db.exec("ALTER TABLE sessions ADD COLUMN remote_device TEXT");
     const progressColumns = this.db.prepare("PRAGMA table_info(playback_progress)").all() as Array<{ name: string }>;
     if (!progressColumns.some(c => c.name === "reset_at")) this.db.exec("ALTER TABLE playback_progress ADD COLUMN reset_at TEXT");
     const copyCols = new Set(
@@ -2098,18 +2100,31 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return rows.map((row) => this.accountFromRow(row));
   }
 
+  async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
+    return !!hash && this.db.prepare("UPDATE accounts SET password_hash = ? WHERE id = ? AND password_hash = ''")
+      .run(hash, accountId).changes === 1;
+  }
+
+  async listRemoteSessions(accountId: string, now: string): Promise<Session[]> {
+    return this.db.prepare(
+      `SELECT id, account_id AS accountId, expires_at AS expiresAt, created_at AS createdAt, remote_device AS remoteDevice
+       FROM sessions WHERE account_id = ? AND expires_at > ? AND remote_device IS NOT NULL ORDER BY created_at DESC`,
+    ).all(accountId, now) as Session[];
+  }
+
   async createSession(session: Session): Promise<void> {
     this.db
-      .prepare("INSERT INTO sessions (id, account_id, expires_at, created_at) VALUES (?, ?, ?, ?)")
-      .run(session.id, session.accountId, session.expiresAt, session.createdAt);
+      .prepare("INSERT INTO sessions (id, account_id, expires_at, created_at, remote_device) VALUES (?, ?, ?, ?, ?)")
+      .run(session.id, session.accountId, session.expiresAt, session.createdAt, session.remoteDevice ?? null);
   }
 
   async getSession(id: string): Promise<Session | null> {
     const row = this.db
-      .prepare("SELECT id, account_id, expires_at, created_at FROM sessions WHERE id = ?")
+      .prepare("SELECT id, account_id, expires_at, created_at, remote_device FROM sessions WHERE id = ?")
       .get(id) as Record<string, unknown> | undefined;
     return row
       ? {
+          ...(row.remote_device ? { remoteDevice: String(row.remote_device) } : {}),
           id: String(row.id),
           accountId: String(row.account_id),
           expiresAt: String(row.expires_at),

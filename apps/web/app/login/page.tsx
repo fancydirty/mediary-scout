@@ -15,12 +15,14 @@ import { Button } from "../../components/ui/button";
  */
 export default function LoginPage() {
   const [password, setPassword] = useState("");
+  const [pair, setPair] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
   const [bootstrap, setBootstrap] = useState<{
     singleUser?: boolean;
     passwordSet?: boolean;
     remote?: boolean;
+    browserPairing?: boolean;
   } | null>(null);
 
   // 读完 bootstrap 之前不渲染表单：否则外网访客（以及服务端渲染出的首屏）会先看到一个
@@ -29,6 +31,12 @@ export default function LoginPage() {
   const [bootstrapLoaded, setBootstrapLoaded] = useState(false);
 
   useEffect(() => {
+    // A fragment is never sent in HTTP requests or access logs. Remove it before exchanging it.
+    const code = /^#pair=([a-zA-Z0-9_-]{43})$/.exec(location.hash)?.[1];
+    if (code) {
+      window.history.replaceState(window.history.state, "", location.pathname);
+      setPair(code);
+    }
     fetch("/api/auth/bootstrap")
       .then((res) => res.json())
       .then((data) => setBootstrap(data))
@@ -90,9 +98,11 @@ export default function LoginPage() {
   };
 
   const title = !settingPassword ? "输入密码" : "设置访问密码";
-  const note = !settingPassword
-    ? "这台实例已设置访问密码。局域网内无需登录，从外网访问需要输入密码。"
-    : "给这台实例设一个访问密码。局域网内依旧免登录；设置后从外网访问需要输入它。";
+  const note = settingPassword
+    ? "设置后，从外网访问需要登录。局域网内依然免登录。"
+    : bootstrap?.browserPairing
+      ? "也可以在家里的巡影打开「设置 → 播放 → 远程访问」，用手机扫码登录。"
+      : "这台实例已设置访问密码。局域网内无需登录，从外网访问需要输入密码。";
   const buttonText = settingPassword ? "设置密码并进入" : "进入";
 
   const brandHeader = (
@@ -111,6 +121,35 @@ export default function LoginPage() {
           {brandHeader}
           <LoaderCircle size={20} className="animate-spin text-[var(--m2-ink-2)]" aria-label="加载中" />
         </div>
+      </main>
+    );
+  }
+
+  if (pair && bootstrap?.browserPairing && bootstrap.passwordSet === true) {
+    return (
+      <main className="flex min-h-[100dvh] items-center justify-center bg-[var(--m2-paper)] px-5 py-12">
+        <section className="m2-card w-full max-w-[420px] p-6 text-center sm:p-8">
+          {brandHeader}
+          <h1 className="m-0 text-xl font-semibold">在此浏览器登录？</h1>
+          <p className="my-4 text-sm leading-relaxed text-[var(--m2-ink-2)]">
+            此浏览器可以访问你的私人影院，登录保留 30 天。请仅在自己的设备上确认。
+          </p>
+          <Button type="button" variant="primary" className="w-full" disabled={isPending} onClick={() => {
+            startTransition(async () => {
+              try {
+                const res = await fetch("/api/auth/pair", {
+                  method: "POST", redirect: "error", headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ code: pair }),
+                });
+                if (res.ok) { location.replace("/"); return; }
+                setError("登录码已失效，请重新扫码或使用访问密码。");
+              } catch { setError("暂时无法连接，请重新扫码或使用访问密码。"); }
+              setPair("");
+            });
+          }}>{isPending ? "登录中…" : "确认登录"}</Button>
+          <Button type="button" variant="ghost" className="mt-2 w-full" disabled={isPending}
+            onClick={() => setPair("")}>用密码登录</Button>
+        </section>
       </main>
     );
   }

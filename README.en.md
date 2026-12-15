@@ -47,14 +47,14 @@ git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout
 docker compose up -d
 ```
 
-Open `http://<host>:3000` and configure it in Settings. Later updates are one click in **Settings → 更新与安全**, or daily on a schedule you set. Build mirrors for mainland China, private remote access via Tailscale, remote access password, backups, and a prompt that lets an AI agent deploy it for you are all in the **[deploy guide](docs/deploy.md)** (Chinese).
+Open `http://<host>:3000` and configure it in Settings. Later updates are one click in **Settings → 更新与安全**, or daily on a schedule you set. Build mirrors for mainland China, OpenTunnel browser sign-in, Tailscale access, passwords, backups, and a prompt that lets an AI agent deploy it for you are all in the **[deploy guide](docs/deploy.md)** (Chinese).
 
 | | Desktop app | Docker |
 |---|---|---|
 | Best for | Personal use on Mac / Windows | NAS or server, always on |
 | Playback | Native player | Web, external players, optional Virtual Emby |
 | Scheduled tracking | On startup, runs one check for missed times today | 24/7 |
-| Phone / remote access | This machine only | Tailscale (private mesh) |
+| Phone / remote access | This machine only | OpenTunnel or Tailscale (private mesh) |
 
 **Resource search is not configured by default.** Bring your own resource connectors if you want automated tracking. Library management and playback don't require them.
 

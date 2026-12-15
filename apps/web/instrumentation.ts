@@ -31,4 +31,12 @@ export async function register(): Promise<void> {
   startBackgroundWorker();
   const { startChannelSupervisor } = await import("./lib/channel-supervisor");
   startChannelSupervisor();
+  // A broken or offline optional tunnel must never prevent local access.
+  if (process.env.MEDIA_TRACK_REMOTE_ACCESS === "1") {
+    try {
+      (await import("./lib/remote-access")).remoteAccess();
+    } catch {
+      console.warn("[remote-access] Could not restore the local access configuration");
+    }
+  }
 }

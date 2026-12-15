@@ -34,6 +34,8 @@ const nextConfig: NextConfig = {
   // Trace from the monorepo root so standalone captures the workspace package +
   // root-hoisted deps (the app is in apps/web; deps hoist to the repo root).
   outputFileTracingRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../.."),
+  // Load the SDK using its native Node entry point.
+  serverExternalPackages: ["@opentunnel/client"],
   transpilePackages: ["@media-track/workflow"],
   // Cache Components: PPR becomes the default rendering model. "use cache"
   // builds the static shell; runtime reads live inside Suspense holes.

@@ -363,6 +363,14 @@ async function pendingAssignment(config: LocalConfig, { client, keys }: SyncConn
 }
 
 async function reconcileChannels(ctx: AccountContext) {
+  if (ctx.accountId === DEFAULT_ACCOUNT_ID && process.env.MEDIA_TRACK_REMOTE_ACCESS === "1") {
+    try {
+      await (await import("../remote-access")).remoteAccess()?.reconcile();
+    } catch {
+      // An unavailable optional tunnel must not block a handoff or recovery.
+      console.warn("[remote-access] Could not reconcile the host's remote access");
+    }
+  }
   const { reconcileCinemaChannels } = await import("../channel-supervisor");
   await reconcileCinemaChannels(ctx.accountId);
 }

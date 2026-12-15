@@ -40,6 +40,15 @@ describe("POST /api/auth/login", () => {
     expect(runtime.loginAccount).not.toHaveBeenCalled();
   });
 
+  it("bounds the login payload even without Content-Length", async () => {
+    const req = new NextRequest("http://localhost:3000/api/auth/login", {
+      method: "POST", headers: post().headers,
+      body: JSON.stringify({ password: "x".repeat(100_000) }),
+    });
+    expect((await POST(req)).status).toBe(413);
+    expect(runtime.loginAccount).not.toHaveBeenCalled();
+  });
+
   it("sets session cookie on valid same-origin JSON login", async () => {
     const res = await POST(post());
     expect(res.status).toBe(200);

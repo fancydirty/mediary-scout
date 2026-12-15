@@ -695,6 +695,9 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   getAccountById(id: string): Promise<Account | null>;
   listAccounts(): Promise<Account[]>;
   createSession(session: Session): Promise<void>;
+  listRemoteSessions(accountId: string, now: string): Promise<Session[]>;
+  /** Atomic initial setup. Never replace an operator's existing password. */
+  setInitialPassword(accountId: string, hash: string): Promise<boolean>;
   getSession(id: string): Promise<Session | null>;
   deleteSession(id: string): Promise<void>;
   /** §7 bootstrap: claim the seeded acct_default in place (set username+hash);
@@ -1562,6 +1565,20 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
   async listAccounts(): Promise<Account[]> {
     return [...this.accounts.values()].map((account) => ({ ...account }));
+  }
+
+  async listRemoteSessions(accountId: string, now: string): Promise<Session[]> {
+    return Array.from(this.sessions.values())
+      .filter(s => s.accountId === accountId && s.remoteDevice && s.expiresAt > now)
+      .sort((a,b) => b.createdAt.localeCompare(a.createdAt))
+      .map(s => ({ ...s }));
+  }
+
+  async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
+    const account = this.accounts.get(accountId);
+    if (!account || account.passwordHash || !hash) return false;
+    this.accounts.set(accountId, { ...account, passwordHash: hash });
+    return true;
   }
 
   async createSession(session: Session): Promise<void> {

@@ -13,6 +13,7 @@ import {
   handleVirtualEmbyRequest,
   hashPassword,
   loadVirtualEmbyPlayableCounts,
+  loadVirtualEmbySettingsSummary,
   normalizeSubtitleScopeKey,
   resolveScopedPlayback,
   regenerateVirtualEmbyToken,
@@ -743,6 +744,14 @@ describe("Virtual Emby Server", () => {
       series: 1,
       episodes: 2,
     });
+    const readCopies = vi.spyOn(repo, "listEpisodeCopiesForSeasons");
+    const summary = await loadVirtualEmbySettingsSummary(repo, DEFAULT_ACCOUNT_ID);
+    expect(readCopies).toHaveBeenCalledTimes(1);
+    expect(summary).toMatchObject({
+      movies: 2, series: 1, episodes: 2,
+      publicCounts: { movies: 1, series: 1, episodes: 2 },
+    });
+    readCopies.mockRestore();
 
     const remoteMovies = await handleVirtualEmbyRequest(
       makeReq("GET", "/Users/u1/Items", {

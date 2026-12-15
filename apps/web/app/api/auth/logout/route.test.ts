@@ -28,6 +28,19 @@ describe("POST /api/auth/logout", () => {
     expect(runtime.logoutSession).not.toHaveBeenCalled();
   });
 
+  it("ends only the browser session for the exact tunnel host", async () => {
+    const res = await POST(new NextRequest("https://private.example/api/auth/logout", {
+      method: "POST",
+      headers: {
+        host: "private.example", origin: "https://private.example", "x-forwarded-proto": "https",
+        "x-mediary-remote": "opentunnel", cookie: "mt_session=legacy; __Host-mt_session=remote",
+      },
+    }));
+    expect(runtime.logoutSession).toHaveBeenCalledWith("remote");
+    expect(res.cookies.get("__Host-mt_session")?.value).toBe("");
+    expect(res.cookies.get("mt_session")).toBeUndefined();
+  });
+
   it("accepts same-origin empty POST without Content-Type (matching account-identity.tsx) and clears cookie", async () => {
     const req = new NextRequest("http://localhost:3000/api/auth/logout", {
       method: "POST",

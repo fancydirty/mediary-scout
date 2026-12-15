@@ -5,10 +5,13 @@ import { AccessPasswordCard, submitAccessPasswordRequest } from "./access-passwo
 import { shouldShowSignOut } from "../account-identity-loader";
 
 const sectionState = vi.hoisted(() => ({
+  headers: new Headers(),
   demo: false,
   isOwner: true,
   passwordSet: false as boolean | "unknown",
 }));
+
+vi.mock("next/headers", () => ({ headers: async () => sectionState.headers }));
 
 vi.mock("next/server", async () => {
   const actual = await vi.importActual<typeof import("next/server")>("next/server");
@@ -43,6 +46,13 @@ describe("AccessPasswordCard", () => {
     expect(html).toContain("已启用外网访问密码");
     expect(html).toContain("修改密码");
     expect(html).toContain("清除密码");
+  });
+
+  it("requires shutting down remote access before clearing the password", () => {
+    const html = renderToStaticMarkup(createElement(AccessPasswordCard, { initialPasswordSet: true, remoteEnabled: true }));
+    expect(html).toContain("修改密码");
+    expect(html).toContain("关闭远程访问");
+    expect(html).not.toContain(">清除密码</button>");
   });
 
   it("submits password set, clear, and maps 401/403/415/network errors accurately", async () => {
@@ -113,9 +123,19 @@ describe("AccessPasswordCard", () => {
 
 describe("AccessPasswordSection fail-closed auth guard", () => {
   beforeEach(() => {
+    sectionState.headers = new Headers();
     sectionState.demo = false;
     sectionState.isOwner = true;
     sectionState.passwordSet = false;
+  });
+
+  it("keeps the legacy owner form but hides password management over OpenTunnel", async () => {
+    sectionState.passwordSet = true;
+    const { AccessPasswordSection } = await import("./access-password-section");
+    sectionState.headers = new Headers({ "cf-ray": "legacy" });
+    expect(await AccessPasswordSection()).not.toBeNull();
+    sectionState.headers = new Headers({ "x-mediary-remote": "opentunnel" });
+    expect(await AccessPasswordSection()).toBeNull();
   });
 
   it("returns null in demo mode", async () => {

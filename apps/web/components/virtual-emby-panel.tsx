@@ -20,8 +20,26 @@ import {
   startVirtualEmbyBackfillAction,
 } from "../app/actions";
 import type { VirtualEmbyBackfillJobSnapshot } from "../lib/virtual-emby-backfill-runner";
+import { copyText as copyToClipboard } from "../lib/copy-text";
+import {
+  chooseManualEmbyMode,
+  describeEmbyDriveScope,
+  INITIAL_EMBY_SELECTION_STATE,
+  parseEmbyEndpoint,
+  reconcileEmbySelection,
+  resolveActiveEmbyMode,
+  resolveEmbyEndpoints,
+  type EmbyEndpointMode,
+  type EmbyEndpointSelectionState,
+  type VirtualEmbyEndpoints,
+} from "../lib/emby-endpoints";
 import { runAction } from "../lib/run-action";
 import { Button } from "./ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
+
+export type { VirtualEmbyEndpoints };
+
+type Counts = { movies: number; series: number; episodes: number };
 
 export interface VirtualEmbyPanelProps {
   initialEnabled: boolean;
@@ -30,11 +48,9 @@ export interface VirtualEmbyPanelProps {
   initialToken: string;
   isOwner: boolean;
   isRemote?: boolean;
-  counts: {
-    movies: number;
-    series: number;
-    episodes: number;
-  };
+  endpoints?: VirtualEmbyEndpoints | undefined;
+  counts: Counts;
+  publicCounts: Counts;
   unindexedSeasons?: number;
   unindexedCountError?: boolean;
   initialBackfillStatus?: VirtualEmbyBackfillJobSnapshot | undefined;
@@ -64,17 +80,6 @@ function formatBackfillMessage(
   return "为旧版入库影片补建直连播放索引，补建后可直接在播放器观看";
 }
 
-function parseServerEndpoint(rawUrl: string): { protocol: string; host: string; port: string } | null {
-  try {
-    const parsed = new URL(rawUrl);
-    const protocol = parsed.protocol === "https:" ? "HTTPS" : "HTTP";
-    const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
-    return { protocol, host: parsed.hostname, port };
-  } catch {
-    return null;
-  }
-}
-
 export function VirtualEmbyPanel({
   initialEnabled,
   initialServerUrl,
@@ -82,7 +87,9 @@ export function VirtualEmbyPanel({
   initialToken,
   isOwner,
   isRemote = false,
-  counts,
+  endpoints,
+  counts: lanCounts,
+  publicCounts,
   unindexedSeasons = 0,
   unindexedCountError = false,
   initialBackfillStatus,
@@ -92,9 +99,15 @@ export function VirtualEmbyPanel({
   const [enabled, setEnabled] = useState(initialEnabled);
   const [token, setToken] = useState(initialToken);
   const [showToken, setShowToken] = useState(false);
-  const [copiedField, setCopiedField] = useState<"url" | "host" | "user" | "token" | null>(null);
+  const [copiedState, setCopiedState] = useState<{
+    field: "url" | "host" | "user" | "token";
+    signature: string;
+  } | null>(null);
   const [statusMessage, setStatusMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [clientOrigin, setClientOrigin] = useState<string | null>(null);
+  const [selectionState, setSelectionState] = useState<EmbyEndpointSelectionState>(
+    INITIAL_EMBY_SELECTION_STATE,
+  );
   const [backfill, setBackfill] = useState<VirtualEmbyBackfillJobSnapshot | null>(
     initialBackfillStatus ?? null,
   );
@@ -109,7 +122,9 @@ export function VirtualEmbyPanel({
   }, [initialToken]);
 
   useEffect(() => {
-    setClientOrigin(window.location.origin);
+    if (typeof window !== "undefined") {
+      setClientOrigin(window.location.origin);
+    }
   }, []);
 
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -192,21 +207,69 @@ export function VirtualEmbyPanel({
     }
   };
 
-  const serverUrl = (clientOrigin ?? initialServerUrl).replace(/\/emby\/?$/i, "").replace(/\/+$/, "");
-  const endpoint = parseServerEndpoint(serverUrl);
+  const resolvedEndpoints = resolveEmbyEndpoints({
+    endpoints,
+    currentOrigin: clientOrigin,
+    fallbackOrigin: initialServerUrl,
+    isRemote,
+  });
 
-  const copyText = async (field: "url" | "host" | "user" | "token", value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopiedField(field);
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => {
-        copyTimerRef.current = null;
-        setCopiedField((prev) => (prev === field ? null : prev));
-      }, 2000);
-    } catch {
-      showStatus(false, "无法访问剪贴板，请手动复制");
+  useEffect(() => {
+    setSelectionState((prev) => {
+      const next = reconcileEmbySelection(prev, {
+        lan: resolvedEndpoints.lan,
+        public: resolvedEndpoints.public,
+      });
+      return next.manualMode === prev.manualMode &&
+        next.manualOriginAtSelect === prev.manualOriginAtSelect
+        ? prev
+        : next;
+    });
+  }, [resolvedEndpoints.lan, resolvedEndpoints.public]);
+
+  const activeMode = resolveActiveEmbyMode(selectionState, {
+    endpoints: resolvedEndpoints,
+    currentOrigin: clientOrigin,
+    fallbackOrigin: initialServerUrl,
+    isRemote,
+  });
+  const activeEndpoint = parseEmbyEndpoint(resolvedEndpoints[activeMode], activeMode);
+  const driveScope = describeEmbyDriveScope(activeMode);
+  const counts = activeMode === "public" ? publicCounts : lanCounts;
+
+  const signatureForField = (field: "url" | "host" | "user" | "token"): string => {
+    if (field === "url" || field === "host") {
+      return `${activeMode}:${activeEndpoint?.origin ?? ""}`;
     }
+    if (field === "user") return `user:${username}`;
+    return `token:${token}`;
+  };
+
+  const copiedField =
+    copiedState && copiedState.signature === signatureForField(copiedState.field)
+      ? copiedState.field
+      : null;
+
+  const handleSelectMode = (nextMode: EmbyEndpointMode) => {
+    setSelectionState(chooseManualEmbyMode(nextMode, resolvedEndpoints));
+  };
+
+  const handleCopy = async (field: "url" | "host" | "user" | "token", value: string) => {
+    if (!value) return;
+    const ok = await copyToClipboard(value);
+    if (!ok) {
+      showStatus(false, "无法访问剪贴板，请手动复制");
+      return;
+    }
+    const signature = signatureForField(field);
+    setCopiedState({ field, signature });
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedState((prev) =>
+        prev && prev.field === field && prev.signature === signature ? null : prev,
+      );
+    }, 2000);
   };
 
   const handleToggle = () => {
@@ -269,8 +332,9 @@ export function VirtualEmbyPanel({
             {enabled ? "已开启" : "未开启"}
           </span>
           <span className="m2-tabular text-xs leading-relaxed text-[var(--m2-ink-2)]">
-            当前可播：{counts.movies} 部电影 · {counts.series} 部剧集（{counts.episodes} 集）
-            {isRemote ? " · 外网仅展示支持高速直连的网盘" : ""}
+            {unindexedCountError ? "暂时无法统计可播数量" : <>
+              {activeMode === "public" ? "公网" : "局域网"}可播 {counts.movies} 部电影 · {counts.series} 部剧集（{counts.episodes} 集）
+            </>}
           </span>
         </div>
         {isOwner ? (
@@ -347,39 +411,61 @@ export function VirtualEmbyPanel({
             </div>
           ) : null}
 
-          <div className="space-y-1.5">
-            <label className="m2-field-label mb-0">服务器地址</label>
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-              <code className="min-w-0 flex-1 break-all rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3 py-2 font-mono text-xs text-[var(--m2-ink)]">
-                {serverUrl}
-              </code>
-              <div className="flex shrink-0 flex-wrap items-center gap-2">
-                <Button type="button" variant="secondary" size="sm" onClick={() => copyText("url", serverUrl)}>
-                  {copiedField === "url" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
-                  {copiedField === "url" ? "已复制" : "复制"}
-                </Button>
-                {endpoint ? (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => copyText("host", endpoint.host)}
-                    title="仅复制域名或 IP（适合网易爆米花、VidHub 等拆分填写协议、地址、端口的播放器）"
-                  >
-                    {copiedField === "host" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
-                    {copiedField === "host" ? "已复制域名" : "复制域名"}
-                  </Button>
-                ) : null}
-              </div>
+          <Tabs value={activeMode} onValueChange={value => handleSelectMode(value === "public" ? "public" : "lan")}>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <span className="m2-field-label mb-0">服务器地址</span>
+              <TabsList aria-label="切换服务器连接地址">
+                <TabsTrigger value="lan">局域网</TabsTrigger>
+                <TabsTrigger value="public">公网</TabsTrigger>
+              </TabsList>
             </div>
-            {endpoint ? (
-              <p className="text-xs leading-relaxed text-[var(--m2-ink-3)]">
-                拆分填写（网易爆米花 / VidHub）：协议 <code className={CODE_CHIP}>{endpoint.protocol}</code> ·
-                地址 <code className={CODE_CHIP}>{endpoint.host}</code> · 端口{" "}
-                <code className={CODE_CHIP}>{endpoint.port}</code>（路径留空即可）
-              </p>
-            ) : null}
-          </div>
+            <TabsContent value={activeMode} data-endpoint-mode={activeMode} className="space-y-2">
+              {activeEndpoint ? (
+                <>
+                  <div className="flex items-center gap-2">
+                    <code
+                      data-testid="virtual-emby-server-url"
+                      className="min-w-0 flex-1 select-all break-all rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3 py-2 font-mono text-xs text-[var(--m2-ink)]"
+                    >
+                      {activeEndpoint.origin}
+                    </code>
+                    <Button type="button" variant="secondary" size="sm" onClick={() => handleCopy("url", activeEndpoint.origin)}>
+                      {copiedField === "url" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
+                      {copiedField === "url" ? "已复制" : "复制"}
+                    </Button>
+                  </div>
+                  <details className="group text-xs leading-relaxed text-[var(--m2-ink-2)]">
+                    <summary className="inline-flex cursor-pointer list-none items-center gap-1 py-1 font-medium [&::-webkit-details-marker]:hidden">
+                      <ChevronRight size={13} aria-hidden className="transition-transform group-open:rotate-90" />
+                      分开填写协议、地址和端口
+                    </summary>
+                    <div className="my-2 flex flex-wrap items-center gap-x-4 gap-y-2">
+                      <span>协议 <code className={CODE_CHIP}>{activeEndpoint.protocol}</code></span>
+                      <span>端口 <code className={CODE_CHIP}>{activeEndpoint.port}</code></span>
+                      <span>路径留空</span>
+                    </div>
+                    <div className="mb-3 flex flex-wrap items-center gap-2">
+                      <code className="mr-auto min-w-0 select-all break-all">{activeEndpoint.host}</code>
+                      <Button type="button" variant="secondary" size="sm" onClick={() => handleCopy("host", activeEndpoint.host)}>
+                        {copiedField === "host" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
+                        {copiedField === "host" ? "已复制域名或 IP" : "复制域名或 IP"}
+                      </Button>
+                    </div>
+                  </details>
+                </>
+              ) : (
+                <p
+                  data-testid="virtual-emby-endpoint-unavailable"
+                  className="m-0 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3 py-2 text-xs leading-relaxed text-[var(--m2-ink-3)]"
+                >
+                  {activeMode === "lan"
+                    ? "未记录局域网地址。请用主机的局域网 IP 打开巡影，复制当前地址。"
+                    : "公网地址尚未配置或当前未在线。"}
+                </p>
+              )}
+              <p className="m-0 text-xs leading-relaxed text-[var(--m2-ink-2)]">{driveScope.addressHint}</p>
+            </TabsContent>
+          </Tabs>
 
           <div className="space-y-1.5">
             <label className="m2-field-label mb-0">用户名</label>
@@ -387,7 +473,7 @@ export function VirtualEmbyPanel({
               <code className="min-w-0 flex-1 break-all rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3 py-2 font-mono text-xs text-[var(--m2-ink)]">
                 {username}
               </code>
-              <Button type="button" variant="secondary" size="sm" onClick={() => copyText("user", username)}>
+              <Button type="button" variant="secondary" size="sm" onClick={() => handleCopy("user", username)}>
                 {copiedField === "user" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
                 {copiedField === "user" ? "已复制" : "复制"}
               </Button>
@@ -415,7 +501,7 @@ export function VirtualEmbyPanel({
                   type="button"
                   variant="secondary"
                   size="sm"
-                  onClick={() => copyText("token", token)}
+                  onClick={() => handleCopy("token", token)}
                   disabled={!token}
                 >
                   {copiedField === "token" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
@@ -436,25 +522,13 @@ export function VirtualEmbyPanel({
             </div>
           </div>
 
-          <div className="space-y-2.5 border-t border-[var(--m2-rule-subtle)] pt-4 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-            <p className="m-0">
-              <strong className="font-semibold text-[var(--m2-ink)]">
-                连接指南（Infuse / VidHub / 网易爆米花 / Yamby / AfuseKt）：
-              </strong>
-              在播放器里添加媒体服务器，类型选择 Emby 兼容协议，填入上方服务器地址（拆分填写表单的播放器按上方协议、地址、端口分别填入，端口设为{" "}
-              <code className={CODE_CHIP}>{endpoint?.port ?? "443"}</code>），用户名填{" "}
-              <code className={CODE_CHIP}>{username}</code>，密码填上方
-              <strong className="font-medium text-[var(--m2-ink)]">访问密钥</strong>（已设访问密码时也可直接用登录密码）。
-            </p>
-            <p className="m-0">
-              <strong className="font-semibold text-[var(--m2-ink)]">多盘直连策略：</strong>
-              115、123、光鸭、天翼支持局域网与外网直连秒播，不消耗服务器流量；夸克、UC 仅在局域网内可用（外网访问时自动隐藏）。同一影片在多个网盘共存时可自由切换版本，单盘文件缺失会自动切换备用片源，且巡检不会把你手动删掉的影片重新下回来。
-            </p>
-          </div>
+          <p className="m-0 border-t border-[var(--m2-rule-subtle)] pt-4 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+            在播放器中添加 Emby 服务器，填写上面的地址和用户名，密码粘贴访问密钥。配置后由播放器保存。
+          </p>
         </div>
       ) : (
         <p className="border-t border-[var(--m2-rule-subtle)] pt-4 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
-          开启后，无需额外搭建媒体服务器或手动挂载扫库，直接用 Infuse、VidHub、网易爆米花、Yamby 等播放器连接即可畅看你已连接网盘里的全部影视。
+          开启后会生成播放器专用的访问密钥。局域网支持六盘，公网支持 115、123、光鸭和天翼。
         </p>
       )}
 

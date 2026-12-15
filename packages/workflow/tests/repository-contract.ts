@@ -988,6 +988,32 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         );
       });
 
+      it("sets a generated password only once and never replaces a configured one", async () => {
+        const repo = await fresh();
+        await ensureDefaultAccount(repo);
+        const attempts = await Promise.all(["first", "second"].map(hash => repo.setInitialPassword("acct_default", hash)));
+        expect(attempts.filter(Boolean)).toHaveLength(1);
+        expect((await repo.getAccountById("acct_default"))?.passwordHash).toBe(attempts[0] ? "first" : "second");
+        expect(await repo.setInitialPassword("acct_default", "unexpected")).toBe(false);
+        expect(await repo.setInitialPassword("absent", "ignored")).toBe(false);
+      });
+
+      it("lists only live remote browsers for this account, keeping legacy sessions separate", async () => {
+        const repo = await fresh();
+        const base = { accountId: "acct_x", createdAt: "2026-01-01", expiresAt: "2026-01-03" };
+        await repo.createSession({ ...base, id: "existing" });
+        const current = { ...base, id: "here", remoteDevice: "Safari · iPhone" };
+        await repo.createSession(current);
+        await repo.createSession({ ...current, id: "peer", accountId: "acct_y" });
+        await repo.createSession({ ...current, id: "past", expiresAt: "2026-01-02" });
+        expect(await repo.listRemoteSessions("acct_x", "2026-01-02")).toEqual([current]);
+        expect(await repo.getSession("here")).toEqual(current);
+        await repo.deleteSession("here");
+        expect(await repo.listRemoteSessions("acct_x", "2026-01-02")).toEqual([]);
+        expect(await repo.getSession("existing")).toMatchObject(base);
+        expect(await repo.getSession("peer")).not.toBeNull();
+      });
+
       it("round-trips and deletes a session", async () => {
         const repo = await fresh();
         await repo.createSession({

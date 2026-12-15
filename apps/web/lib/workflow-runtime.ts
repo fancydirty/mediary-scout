@@ -1,3 +1,4 @@
+import { isRemoteRequest, REMOTE_INGRESS_HEADER, sessionCookieName } from "./request-boundary";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { resolveIsDesktop } from "./playback-mode";
 import type { LanguageModel } from "ai";
@@ -225,13 +226,14 @@ export function getWorkflowRepository(): WorkflowRepository {
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 /** Create a session row + signed httpOnly cookie value for an account. */
-async function createLoginSession(accountId: string): Promise<string> {
+export async function createLoginSession(accountId: string, remoteDevice?: string): Promise<string> {
   const repository = getWorkflowRepository();
   const sessionId = generateSessionId();
   const nowMs = Date.now();
   await repository.createSession({
     id: sessionId,
     accountId,
+    ...(remoteDevice ? { remoteDevice } : {}),
     expiresAt: new Date(nowMs + SESSION_TTL_MS).toISOString(),
     createdAt: new Date(nowMs).toISOString(),
   });
@@ -243,6 +245,7 @@ export async function loginAccount(
   username: string,
   password: string,
   throttleKey?: string,
+  remoteDevice?: string,
 ): Promise<{ ok: true; accountId: string; signedCookie: string } | { ok: false; error: string }> {
   // 无显式 throttleKey 时（库级调用，无请求上下文）退化为仅按身份。
   // 单用户模式忽略用户名（永远是 acct_default），故身份用常量——否则换个
@@ -277,7 +280,12 @@ export async function loginAccount(
   // 先建 session 再清限流桶：建 session 可能抛（DB 故障、取密钥失败），
   // 那种情况下这次登录并未成功，桶必须保留，否则服务端间歇故障期间
   // 反复尝试就能一直重置退避。
-  const signedCookie = await createLoginSession(account.id);
+  const signedCookie = await createLoginSession(account.id, remoteDevice);
+  // A reset may have invalidated sessions while scrypt was running.
+  if (remoteDevice && (await repo.getAccountById(account.id))?.passwordHash !== hash) {
+    await logoutSession(signedCookie);
+    return { ok: false, error: "访问密码已改变，请重新登录。" };
+  }
   recordLoginSuccess(key);
   return { ok: true, accountId: account.id, signedCookie };
 }
@@ -343,8 +351,6 @@ export async function isAccountOwner(
   return true;
 }
 
-export const SESSION_COOKIE_NAME = "mt_session";
-
 /** Whether the mt_session cookie should carry the Secure flag.
  *  MEDIA_TRACK_COOKIE_SECURE=0 → false (force off, HTTP-only operators).
  *  MEDIA_TRACK_COOKIE_SECURE=1 → true (force on, enforce HTTPS-only).
@@ -358,6 +364,7 @@ export function isCookieSecure(request: {
   headers: { get(name: string): string | null };
   nextUrl?: { protocol?: string };
 }): boolean {
+  if (request.headers.get(REMOTE_INGRESS_HEADER) != null) return true;
   const explicit = process.env.MEDIA_TRACK_COOKIE_SECURE?.trim();
   if (explicit === "0") return false;
   if (explicit === "1") return true;
@@ -453,14 +460,14 @@ export async function getSessionSecret(): Promise<string> {
 
 /** Resolve a signed session cookie value to its account id, or null if the
  *  signature is bad, the session is unknown, or it has expired. */
-export async function resolveSessionAccountId(signedCookie: string): Promise<string | null> {
+export async function resolveSessionAccountId(signedCookie: string, requireRemoteDevice = false): Promise<string | null> {
   const secret = await getSessionSecret();
   const sessionId = verifySession(signedCookie, secret);
   if (!sessionId) {
     return null;
   }
   const session = await getWorkflowRepository().getSession(sessionId);
-  if (!session || isSessionExpired(session.expiresAt, new Date().toISOString())) {
+  if (!session || (requireRemoteDevice && !session.remoteDevice) || isSessionExpired(session.expiresAt, new Date().toISOString())) {
     return null;
   }
   return session.accountId;
@@ -964,19 +971,7 @@ export async function getRegisteredDriveCount(): Promise<number> {
   return storages.filter((storage) => isRegisteredStorageProvider(storage.provider)).length;
 }
 
-/**
- * 远程判定：任一 Cloudflare 头存在即为经隧道的远程请求。
- *
- * 用 `cf-ray`/`cdn-loop` 而非仅 `cf-connecting-ip`——后者是唯一能被 zone
- * Transform Rules 删除的 cf-* 头，删掉会把远程误判成内网（fail-open 裸奔）；
- * `cf-ray` 访客删不掉。反方向（LAN 被误判成远程）只多要一次登录，fail-closed。
- *
- * 前提：实例只能经「局域网 + 隧道」两条路到达。部署文档须写明禁 UPnP、
- * 勿把 web 端口直接映射出公网（Emby「thousands hacked」的主要暴露面即 UPnP 打洞）。
- */
-export function isRemoteRequest(hdrs: Headers): boolean {
-  return hdrs.has("cf-ray") || hdrs.has("cdn-loop") || hdrs.has("cf-connecting-ip");
-}
+export { isRemoteRequest } from "./request-boundary";
 
 /**
  * 单用户账号判定（纯函数，本 plan 的安全核心）。**LAN 开放、远程一律需 session。**
@@ -1025,7 +1020,7 @@ export async function getCurrentAccountId(): Promise<string> {
   try {
     const { cookies, headers } = await import("next/headers");
     hdrs = await headers();
-    sessionCookie = (await cookies()).get(SESSION_COOKIE_NAME)?.value;
+    sessionCookie = (await cookies()).get(sessionCookieName(hdrs))?.value;
   } catch {
     return DEFAULT_ACCOUNT_ID;
   }
@@ -1033,7 +1028,7 @@ export async function getCurrentAccountId(): Promise<string> {
   let sessionAccountId: string | null = null;
   if (sessionCookie) {
     try {
-      sessionAccountId = await resolveSessionAccountId(sessionCookie);
+      sessionAccountId = await resolveSessionAccountId(sessionCookie, hdrs.has(REMOTE_INGRESS_HEADER));
     } catch {
       return UNAUTHENTICATED_ACCOUNT_ID;
     }

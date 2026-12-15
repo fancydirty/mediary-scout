@@ -1,6 +1,7 @@
 import { connection } from "next/server";
-import { cookies } from "next/headers";
-import { hasLoginPassword, resolveSessionAccountId, SESSION_COOKIE_NAME } from "../lib/workflow-runtime";
+import { cookies, headers } from "next/headers";
+import { hasLoginPassword, resolveSessionAccountId } from "../lib/workflow-runtime";
+import { sessionCookieName } from "../lib/request-boundary";
 import { DEFAULT_ACCOUNT_ID } from "@media-track/workflow";
 import { AccountIdentity } from "./account-identity";
 
@@ -12,7 +13,7 @@ export function shouldShowSignOut(input: { passwordSet: boolean; hasSession: boo
 export async function AccountIdentityLoader() {
   await connection();
   const passwordSet = (await hasLoginPassword().catch(() => false)) === true;
-  const sessionCookie = (await cookies()).get(SESSION_COOKIE_NAME)?.value;
+  const sessionCookie = (await cookies()).get(sessionCookieName(await headers()))?.value;
   const resolvedAccountId = sessionCookie
     ? await resolveSessionAccountId(sessionCookie).catch(() => null)
     : null;

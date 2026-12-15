@@ -1,3 +1,4 @@
+import { REMOTE_INGRESS_HEADER } from "../../../../lib/request-boundary";
 import { NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
@@ -26,6 +27,9 @@ import {
  * → `hasLoginPassword()`（login/page.tsx 用的就是它）。
  */
 export async function POST(request: NextRequest) {
+  if (request.headers.has(REMOTE_INGRESS_HEADER)) {
+    return NextResponse.json({ error: "请在局域网内管理访问密码。" }, { status: 403 });
+  }
   if (!isSameOriginMutation(request)) {
     return NextResponse.json({ error: "跨站写入请求已被拦截" }, { status: 403 });
   }
@@ -65,7 +69,12 @@ export async function POST(request: NextRequest) {
   }
 
   if (body.clear === true) {
-    await clearSingleUserPassword();
+    const access = process.env.MEDIA_TRACK_REMOTE_ACCESS === "1"
+      ? (await import("../../../../lib/remote-access")).remoteAccess() : null;
+    if (access && !await access.clearPasswordIfOff()) {
+      return NextResponse.json({ error: "请先在局域网的播放设置中关闭远程访问。" }, { status: 409 });
+    }
+    if (!access) await clearSingleUserPassword();
     return NextResponse.json({ ok: true, passwordSet: false });
   }
 

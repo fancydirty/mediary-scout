@@ -4,7 +4,9 @@
   "type": "module",
   "dependencies": {
     "@media-track/workflow": "*",
+    "@opentunnel/client": "0.7.0",
     "@vercel/analytics": "^2.0.1",
+    "effect": "4.2.1",
     "undici": "^7.28.0"
   }
 }

@@ -2,6 +2,7 @@ import { InMemoryWorkflowRepository } from "@media-track/workflow";
 import { Suspense, isValidElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import SettingsPage from "./page";
 
 const ACCOUNT_ID = "acct_settings_test";
 const state = vi.hoisted(() => ({
@@ -86,8 +87,7 @@ describe("SettingsPage top-level fail-closed auth gate", () => {
   });
 
   it("redirects unauthenticated remote callers (forged/expired cookie) to /login before loading workspace or sections", async () => {
-    const mod = await import("./page");
-    const pageEl = mod.default({ searchParams: Promise.resolve({}) });
+    const pageEl = SettingsPage({ searchParams: Promise.resolve({}) });
     const shell = (pageEl as { props?: { children?: { type: (p: unknown) => Promise<unknown>; props: unknown } } })
       .props?.children;
     if (!shell || typeof shell.type !== "function") {
@@ -101,8 +101,7 @@ describe("SettingsPage top-level fail-closed auth gate", () => {
 
   it("allows authenticated owner/LAN callers to render SettingsWorkspaceShell", async () => {
     state.isOwner = true;
-    const mod = await import("./page");
-    const pageEl = mod.default({ searchParams: Promise.resolve({}) });
+    const pageEl = SettingsPage({ searchParams: Promise.resolve({}) });
     const shell = (pageEl as { props?: { children?: { type: (p: unknown) => Promise<unknown>; props: unknown } } })
       .props?.children;
     if (!shell || typeof shell.type !== "function") {
@@ -117,8 +116,7 @@ describe("SettingsPage top-level fail-closed auth gate", () => {
   it("allows demo mode without redirecting to /login", async () => {
     state.demo = true;
     state.isOwner = false;
-    const mod = await import("./page");
-    const pageEl = mod.default({ searchParams: Promise.resolve({}) });
+    const pageEl = SettingsPage({ searchParams: Promise.resolve({}) });
     const shell = (pageEl as { props?: { children?: { type: (p: unknown) => Promise<unknown>; props: unknown } } })
       .props?.children;
     if (!shell || typeof shell.type !== "function") {
@@ -135,7 +133,6 @@ describe("SettingsPage sync slot", () => {
   it("streams SyncSection into the owner tabs with a non-content placeholder", async () => {
     state.demo = false;
     state.repo = new InMemoryWorkflowRepository();
-    const { default: SettingsPage } = await import("./page");
     const { SettingsTabs } = await import("../../components/settings-tabs");
     const { SyncSection } = await import("../../components/settings/sync-section");
     const page = SettingsPage({ searchParams: Promise.resolve({}) });
@@ -156,7 +153,6 @@ describe("SettingsPage sync slot", () => {
     await state.repo.setAccountSetting(ACCOUNT_ID, "sync:v1:local_config", JSON.stringify({
       enabled: true, deviceId: "b", role: "follower", cinema: { hostId: "a", standbyIds: role === "standby" ? ["b"] : [] },
     }));
-    const { default: SettingsPage } = await import("./page");
     const { SettingsTabs } = await import("../../components/settings-tabs");
     const page = SettingsPage({ searchParams: Promise.resolve({}) });
     const boundary = findSettingsElement(page, el => typeof el.type === "function" && el.type.name === "DeviceSettingsTabs");
@@ -169,7 +165,6 @@ describe("SettingsPage sync slot", () => {
   });
 
   it.each([true, false])("uses the device at request time for settings and skips Emby controls on desktop (%s)", async desktop => {
-    const { default: SettingsPage } = await import("./page");
     const { PlaybackPreferences } = await import("../../components/settings/playback-preferences");
     const { MediaServerRefreshSection } = await import("../../components/settings/media-server-refresh-section");
     state.demo = false;
@@ -183,6 +178,8 @@ describe("SettingsPage sync slot", () => {
       if (!section || typeof section.type !== "function") throw new Error("Expected playback section");
       const content = await (section.type as (props: unknown) => Promise<ReactElement>)(section.props);
       const player = findSettingsElement(content, el => el.type === PlaybackPreferences);
+      const access = findSettingsElement(content, el => typeof el.type === "function" && el.type.name === "RemoteAccessSection");
+      expect(!!access).toBe(!desktop);
       const virtual = findSettingsElement(content, el => typeof el.type === "function" && el.type.name === "VirtualEmbySection");
       const external = findSettingsElement(content, el => el.type === MediaServerRefreshSection);
       expect(player?.props.desktop).toBe(desktop);
@@ -196,7 +193,6 @@ describe("SettingsPage sync slot", () => {
 
   it("selects the readonly content at request time, not when constructing the shell", async () => {
     state.demo = false;
-    const { default: SettingsPage } = await import("./page");
     const page = SettingsPage({ searchParams: Promise.resolve({ w: "test", tab: "sync" }) });
     state.demo = true;
     const mode = findSettingsElement(page, (el) => typeof el.type === "function" && el.type.name === "SettingsModeContent");
@@ -216,7 +212,6 @@ describe("SettingsPage main model form", () => {
   });
 
   async function renderMainModelForm() {
-    const { default: SettingsPage } = await import("./page");
     const { LlmConfigForm } = await import("../../components/llm-config-form");
     const page = SettingsPage({ searchParams: Promise.resolve({}) });
     const section = findSettingsElement(page, (el) => typeof el.type === "function" && el.type.name === "LlmConfigSection");

@@ -214,6 +214,7 @@ const SCHEMA = `
     expires_at text NOT NULL,
     created_at text NOT NULL
   );
+  ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remote_device text;
   CREATE TABLE IF NOT EXISTS connected_storages (
     id text PRIMARY KEY,
     account_id text NOT NULL,
@@ -1990,23 +1991,43 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return result.rows.map((row) => accountFromRow(row));
   }
 
+  async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
+    if (!hash) return false;
+    await this.ensureSchema();
+    const updated = await this.pool.query(
+      "UPDATE accounts SET password_hash = $1 WHERE id = $2 AND password_hash = ''", [hash, accountId],
+    );
+    return updated.rowCount === 1;
+  }
+
+  async listRemoteSessions(accountId: string, now: string): Promise<Session[]> {
+    await this.ensureSchema();
+    const result = await this.pool.query<Session>(
+      `SELECT id, account_id AS "accountId", expires_at AS "expiresAt", created_at AS "createdAt", remote_device AS "remoteDevice"
+       FROM sessions WHERE account_id = $1 AND expires_at > $2 AND remote_device IS NOT NULL ORDER BY created_at DESC`,
+      [accountId, now],
+    );
+    return result.rows;
+  }
+
   async createSession(session: Session): Promise<void> {
     await this.ensureSchema();
     await this.pool.query(
-      "INSERT INTO sessions (id, account_id, expires_at, created_at) VALUES ($1, $2, $3, $4)",
-      [session.id, session.accountId, session.expiresAt, session.createdAt],
+      "INSERT INTO sessions (id, account_id, expires_at, created_at, remote_device) VALUES ($1, $2, $3, $4, $5)",
+      [session.id, session.accountId, session.expiresAt, session.createdAt, session.remoteDevice ?? null],
     );
   }
 
   async getSession(id: string): Promise<Session | null> {
     await this.ensureSchema();
     const result = await this.pool.query(
-      "SELECT id, account_id, expires_at, created_at FROM sessions WHERE id = $1",
+      "SELECT id, account_id, expires_at, created_at, remote_device FROM sessions WHERE id = $1",
       [id],
     );
     const row = result.rows[0];
     return row
       ? {
+          ...(row.remote_device ? { remoteDevice: String(row.remote_device) } : {}),
           id: String(row.id),
           accountId: String(row.account_id),
           expiresAt: String(row.expires_at),

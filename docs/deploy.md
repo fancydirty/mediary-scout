@@ -15,9 +15,9 @@ Mediary Scout 有两种部署方式:
 
 ---
 
-> **English summary.** `docker compose up -d` starts the web app, Postgres, and the update helper. Open `http://<host>:3000` and connect a personal drive in Settings. For optional automated tracking, configure your own resource connector. Use a private mesh such as **Tailscale** for remote access; don't expose `:3000` directly to the internet.
+> **English summary.** `docker compose up -d` starts the web app, Postgres, and the update helper. Open `http://<host>:3000` and connect a personal drive in Settings. For optional automated tracking, configure your own resource connector. For remote access, enable **OpenTunnel** from your LAN in **设置 → 播放 → 远程访问** or use a private mesh such as Tailscale. Keep `:3000` off the public internet.
 
-一行命令启动 Web、Postgres 和更新助手。本指南覆盖部署、网盘连接、私有远程访问、升级和备份。
+一行命令启动 Web、Postgres 和更新助手。本指南覆盖部署、网盘连接、远程访问、升级和备份。
 
 ## 目录
 - [让 AI agent 帮你部署](#让-ai-agent-帮你部署)
@@ -48,7 +48,8 @@ Mediary Scout 有两种部署方式:
 ## 建议问(有默认,但确认偏好)
 2. **只在局域网用,还是出门也要用?**
    - 只在局域网(默认——同一 WiFi 下的设备打开 `http://<主机IP>:3000`)
-   - Tailscale(私有 mesh——家用推荐,无需公网 IP、自动加密)
+   - OpenTunnel（公网 HTTPS 地址，需在家里主动开启，支持四盘直连）
+   - Tailscale（私有组网，主机和设备需加入同一网络，支持六盘）
 3. **要连接哪块网盘？** 可选夸克、UC、115、光鸭、123 或天翼。要使用自动追踪，再配置用户自己的资源连接器。
 
 ## 可选——一句话问,都不需要就跳过
@@ -62,7 +63,8 @@ Mediary Scout 有两种部署方式:
 - `git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout`
 - 国内构建加速(首次 `up` **之前**):按本文「国内构建加速」一节配镜像加速——Linux(软路由 / NAS 上直接装的 Docker)改 `/etc/docker/daemon.json`,Docker Desktop(macOS / Windows)在它自己的设置里改;npm 镜像用 `docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com`
 - `docker compose up -d`(首次构建要几分钟)
-- 单用户单实例：局域网内免密访问。远程访问优先推荐 Tailscale 私有组网；若经 Nginx / Caddy / Traefik / FRP 等非 Cloudflare 自建反代暴露，**必须在反代层启用前置鉴权（如 Basic Auth / Authelia / Authentik）**，切勿仅依赖内置访问密码（内置访问密码仅识别 Cloudflare 代理头）。
+- 单用户单实例：局域网内免密访问。若经 Nginx / Caddy / Traefik / FRP 等自建反代暴露，**必须在反代层启用前置鉴权**。
+- 选 OpenTunnel 时，由用户在可信局域网的「设置 → 播放 → 远程访问」开启。不要代用户在聊天里传密码、二维码或登录链接。
 - Tailscale：按本文「从你的设备访问」在宿主与终端设备加入同一 tailnet，通过私有 IP 访问，不要把 `:3000` 裸挂公网。
 - 打开 `http://<主机>:3000`,带用户走设置页(网盘 / AI 模型 / 可选项)
 - 确认跑起来,报出网址,并告诉用户:以后在「设置 → 更新与安全」里一键更新(也可以打开每天自动更新);命令行升级用 `./scripts/deploy.sh`
@@ -224,11 +226,21 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 ## 从你的设备访问
 
-默认 web 只监听宿主的 `:3000`（局域网内手机 / 电视浏览器直接开 `http://<宿主局域网IP>:3000` 即可）。想在外网（手机流量、出门在外）也能安全访问，推荐使用私有组网工具——**不需要公网 IP，也绝不要把 `:3000` 裸暴露到公网**。
+局域网内用浏览器打开 `http://<主机局域网IP>:3000`。如配置过 `WEB_PORT`，请填写实际端口。**不要把这个端口映射到公网**。
 
-### 推荐方式：Tailscale（私有 mesh，家用首选）
+### OpenTunnel 公网访问
 
-最简单也最安全。把宿主和你的手机 / 电脑 / 电视都加入同一个 Tailscale 网络（tailnet），设备之间用稳定私有 IP 互访，不经公网、自动端到端加密。
+Docker 主机默认关闭公网入口。在可信局域网中用主机 IP 打开 **设置 → 播放 → 远程访问**，打开开关并确认。主机会通过 [OpenTunnel](https://github.com/anomalyco/opentunnel) 建立一个 HTTPS 地址，无需注册账号、配置域名或开放路由器端口。主机需要保持在线，域名、中继服务和证书续期依赖第三方服务。
+
+- **浏览器**　原有访问密码继续有效。首次开启时如果没有密码，巡影会自动生成一个，只显示一次。也可在局域网点「扫码登录」，用自己的手机扫码并确认。二维码和登录链接只能使用一次，关闭弹窗或两分钟后失效，请勿转发。
+- **设备管理**　网页登录可保留 30 天。在局域网打开「已登录的浏览器」可单独撤销。关闭远程访问会断开隧道并撤销这些浏览器的授权，保留隧道身份与地址供下次开启。已经取得网盘直链的播放器可能继续播放到直链过期。
+- **播放器**　在同一页的「私人影院直连服务」选择「局域网」或「公网」，复制地址、用户名和访问密钥。公网支持 115、123、光鸭、天翼，夸克与 UC 在局域网播放。详见[虚拟 Emby](virtual-emby.md)。
+
+在 `.env` 设置 `MEDIA_TRACK_LAN_ORIGIN=http://<局域网IP>:<端口>` 可指定播放器使用的内网地址。只允许局域网访问的安装可用 `MEDIA_TRACK_REMOTE_ACCESS=0` 停用该功能。若希望以后恢复功能时仍然关闭，先在设置页关掉开关。修改环境变量后需重建 Web 容器。
+
+### Tailscale 私有组网
+
+把主机和手机、电脑或电视加入同一个 Tailscale 网络，通过私有 IP 访问。适合希望在外面播放全部六盘、且能在设备上安装 Tailscale 的家庭。
 
 1. 宿主装并登录：`curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up`（NAS 多有现成套件/插件）。
 2. 手机 / 电脑 / 电视装 Tailscale app，登同一账号。
@@ -236,23 +248,21 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 家人也想用：把他们的设备加进你的 tailnet（或用 Tailscale 分享）即可，无需开放任何公网端口。
 
-### 进阶：自有反代 / 门禁边界说明
+### 自建反代与原有 Cloudflare 入口
 
-> 说明：官方不再提供或推荐通过公网 CDN 隧道暴露 Web / 承载视频流（避免 CDN 条款限制与公网攻击面）。如果你自行通过反代或网关暴露实例，务必认清鉴权边界，切勿裸挂 `:3000`：
+普通反代（Nginx、Caddy、Traefik、FRP、NAS 网关等）直连 Web 端口时，巡影无法单凭域名识别外网用户。请在反代层启用前置鉴权，或改用上方的访问方式。
 
-1. **非 Cloudflare 自建反代（Nginx / Caddy / Traefik / FRP / NAS 反代等）**：**绝不可单独依赖应用内置的「访问密码」**——内置访问密码当前仅在请求携带 Cloudflare 代理头（`cf-ray` / `cdn-loop` / `cf-connecting-ip`）时触发，普通反代发来的请求不会被判作外网请求。此类部署**必须**在反代层配置前置鉴权（如 Basic Auth / Authelia / Authentik / 私有 VPN），或改用上方的 Tailscale。
-2. **仅当入站链路确实经过 Cloudflare 代理头时**：先在**局域网**里打开 `http://<主机IP>:<端口>/login`（或进入「设置 → 更新与安全 → 访问密码」，端口默认 3000，改过 `WEB_PORT` 就用那个）设置访问密码。第一次设置只能在局域网完成，防止外网访客抢先设密；设好后局域网直连 `:3000` 免登录，经 Cloudflare 代理头进入的外网请求需输入访问密码（会话保持 30 天）。
-3. 务必确认路由器未对 `:3000` 做端口映射 / DMZ，且关闭 UPnP 自动打洞；如部署在有公网 IP 的 VPS 上，请将 compose 端口改为仅监听本机（`127.0.0.1:3000:3000`）。
+原有 Cloudflare Tunnel 可继续使用。应先在局域网打开 **设置 → 更新与安全 → 访问密码** 完成设密，确保入站请求带有 Cloudflare 代理头，或使用 Cloudflare Access。切换到 OpenTunnel 不会自动删除原有隧道。如果原连接器还承担其他服务，可在确认新地址可用后，仅为这个实例设置 `MEDIA_TRACK_RETIRE_CF_WEB=1` 并重建 Web 容器。巡影会对带 Cloudflare 标记的请求返回 404，包括虚拟 Emby。移除该变量并重建即可恢复。
 
 ## 安全
 
-- 本项目是自部署软件，不托管影视内容。请只连接你有权访问的网盘及服务。
-- 当前为单用户单实例设计：局域网内始终免密；「设置 → 更新与安全 → 访问密码」仅在经 Cloudflare 代理头（`cf-ray` / `cdn-loop` / `cf-connecting-ip`）进入的外网链路上生效。
-- **别在公网裸暴露 `:3000`**。远程访问优先走上方的 **Tailscale（私有组网）**；若自行接入非 Cloudflare 反代域名，必须在反代层配置前置鉴权（如 Basic Auth / Authelia / Authentik），不可仅依赖内置访问密码。
+- 局域网访问始终免密，请限制能访问主机端口的设备。关闭路由器上的端口映射、DMZ 和 UPnP 自动打洞。公网 VPS 应限制宿主监听地址，例如 `127.0.0.1:3000:3000`。
+- 内置 OpenTunnel 有独立的远程鉴权入口。请勿用外部隧道工具直接转发局域网端口。
+- 只连接你有权访问的网盘及服务。
 
 ## 忘记访问密码怎么办
 
-本项目不发邮件，无需配 SMTP。如果在局域网内，直接打开「设置 → 更新与安全 → 访问密码」即可修改或清除密码；如果只能通过宿主机终端操作，可在部署目录里重设访问密码（请求从 `web` 容器内部带同源 `Origin` 发出，按局域网对待，重设后所有外网会话自动失效）：
+本项目不发邮件，无需配 SMTP。如果在局域网内，直接打开「设置 → 更新与安全 → 访问密码」即可修改密码。清除密码前请先在「播放」中关闭 OpenTunnel。如果只能通过宿主机终端操作，可在部署目录里重设访问密码（请求从 `web` 容器内部带同源 `Origin` 发出，按局域网对待，重设后所有外网会话自动失效）：
 
 ```bash
 printf '新密码: '; stty -echo; IFS= read -r PW; stty echo; echo
@@ -338,6 +348,8 @@ docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com
 只有更新助手容器挂 Docker socket。它不映射任何端口，只接受「更新到这个发布标签」，令牌只有 web 容器能读。更新助手不会更新自己：一键更新只替换 web 容器。某个版本如果改了 `updater/`，发布说明会写明，那时在部署目录运行 `docker compose up -d --build updater`；运行 `./scripts/deploy.sh` 时它也会一并重建。
 
 ## 备份与恢复（pgdata）
+
+使用 OpenTunnel 时还需备份 `mediary-data` 卷中完整的 `/app/data/remote-access/`。这里包含地址、路由和私钥，数据库备份不包含它们。请加密保管，迁移前关闭旧主机，在新主机首次启动前恢复原目录权限和内容。不要同时运行同一份身份。重建容器可沿用原地址，丢失身份文件后无法保证恢复原地址。
 
 自托管时 Postgres 数据在 compose 卷 `pgdata` 里，是媒体库/追踪状态的唯一真相。建议定期备份：
 

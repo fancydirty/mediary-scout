@@ -1,9 +1,9 @@
+import { REMOTE_INGRESS_HEADER, sessionCookieName } from "../../../../lib/request-boundary";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { NextResponse, type NextRequest } from "next/server";
 import { buildThrottleKey } from "../../../../lib/login-throttle";
-import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
+import { BodyTooLargeError, isSameOriginMutation, readBoundedBodyBytes } from "../../../../lib/subtitle-api-auth";
 import {
-  SESSION_COOKIE_NAME,
   isCookieSecure,
   hasLoginPassword,
   loginAccount,
@@ -27,23 +27,31 @@ export async function POST(request: NextRequest) {
   if ((await hasLoginPassword()) === false) {
     return NextResponse.json({ error: "这台实例未设置访问密码，无需登录。" }, { status: 404 });
   }
-  const body = (await request.json().catch(() => ({}))) as { username?: unknown; password?: unknown };
+  let body: { username?: unknown; password?: unknown } | null;
+  try {
+    body = JSON.parse(new TextDecoder().decode(await readBoundedBodyBytes(request, 16 * 1024)));
+  } catch (error) {
+    return NextResponse.json({ error: "请检查登录信息。" }, { status: error instanceof BodyTooLargeError ? 413 : 400 });
+  }
+  if (!body || typeof body !== "object") return NextResponse.json({ error: "请检查登录信息。" }, { status: 400 });
   const username = typeof body.username === "string" ? body.username : "";
   const password = typeof body.password === "string" ? body.password : "";
   // 限流身份必须与登录身份一致。单用户模式忽略用户名（永远登录 acct_default），
   // 所以限流也不能按用户名分桶——否则攻击者每次换个用户名就换一个桶，
   // 限流形同虚设而每次仍要付一次 scrypt 的代价。
   const throttleIdentity = "";
-  const result = await loginAccount(
-    username,
-    password,
-    buildThrottleKey(request.headers, throttleIdentity),
-  );
+  const key = buildThrottleKey(request.headers, throttleIdentity);
+  const result = request.headers.has(REMOTE_INGRESS_HEADER)
+    ? await (await import("../../../../lib/remote-access")).remoteAccess()?.login(
+        password, key, request.headers.get("origin"), request.headers.get("user-agent") ?? "",
+      )
+    : await loginAccount(username, password, key);
+  if (!result) return NextResponse.json({ error: "远程访问已关闭。" }, { status: 403 });
   if (!result.ok) {
     return NextResponse.json({ error: result.error }, { status: 401 });
   }
-  const response = NextResponse.json({ ok: true });
-  response.cookies.set(SESSION_COOKIE_NAME, result.signedCookie, {
+  const response = NextResponse.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+  response.cookies.set(sessionCookieName(request.headers), result.signedCookie, {
     httpOnly: true,
     sameSite: "lax",
     secure: isCookieSecure(request),

@@ -1368,18 +1368,32 @@ export async function loadVirtualEmbyPlayableCounts(
   };
 }
 
-/** Load both playable counts AND unindexed legacy season count in a single catalog pass
- *  so opening Settings never performs duplicate full-library queries. */
+/** Derive both address choices from one inventory read. Count titles, not copies. */
 export async function loadVirtualEmbySettingsSummary(
   repo: WorkflowRepository,
   accountId: string,
   options?: { allowProxyStreams?: boolean },
-): Promise<{ movies: number; series: number; episodes: number; unindexedSeasons: number }> {
+) {
   const catalog = await loadAccountCatalog(repo, accountId, options);
+  const direct = (copy: PlayableCopy) => isDirectRedirectProvider(copy.storage.provider);
+  const series = new Set<string>();
+  const episodes = new Set<string>();
+  for (const season of catalog.seasonById.values()) {
+    for (const episode of season.episodes) {
+      if (!episode.copies.some(direct)) continue;
+      series.add(episode.seriesId);
+      episodes.add(episode.id);
+    }
+  }
   return {
     movies: catalog.movies.length,
     series: catalog.tvSeries.length + catalog.animeSeries.length,
     episodes: catalog.episodeById.size,
+    publicCounts: {
+      movies: catalog.movies.filter(movie => movie.copies.some(direct)).length,
+      series: series.size,
+      episodes: episodes.size,
+    },
     unindexedSeasons: catalog.unindexedSeasons,
   };
 }

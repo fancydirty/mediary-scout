@@ -48,14 +48,14 @@ git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout
 docker compose up -d
 ```
 
-打开 `http://<主机IP>:3000`，在设置里配置。以后在 **设置 → 更新与安全** 里一键升级，也可以设成每天自动更新。国内构建加速、Tailscale 私有远程访问、外网访问密码、备份，以及让 AI agent 替你部署的提示词，都在 **[部署指南](docs/deploy.md)**。
+打开 `http://<主机IP>:3000`，在设置里配置。以后在 **设置 → 更新与安全** 里一键升级，也可以设成每天自动更新。国内构建加速、OpenTunnel 公网访问、Tailscale 私有组网、访问密码、备份，以及让 AI agent 替你部署的提示词，都在 **[部署指南](docs/deploy.md)**。
 
 | | 桌面版 | Docker |
 |---|---|---|
 | 适合 | 自己用，Mac / Windows | NAS、服务器，常开 |
 | 播放 | 本机播放器 | 网页、外部播放器、可选虚拟 Emby |
 | 定时追踪 | 启动时合并补跑当天已错过的巡检 | 可全天运行 |
-| 手机、出门访问 | 仅本机 | Tailscale 私有组网 |
+| 手机、出门访问 | 仅本机 | OpenTunnel 扫码登录或 Tailscale 私有组网 |
 
 **资源搜索默认未配置。** 桌面和 Docker 均可在设置里接入你自己的资源连接器，为自动追踪提供候选；不配置也能整理和播放已有媒体。
 

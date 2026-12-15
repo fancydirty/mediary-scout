@@ -78,6 +78,8 @@ services:
       MEDIA_TRACK_DEMO_SEED: "0"
       # 本地持久化数据目录（六盘统一外挂字幕等存放在命名卷 mediary-data 中，升级重建不丢）。
       MEDIA_TRACK_DATA_DIR: /app/data
+      # Makes the control available. No tunnel is created until a local owner opts in.
+      MEDIA_TRACK_REMOTE_ACCESS: ${MEDIA_TRACK_REMOTE_ACCESS:-1}
       # 可选的 Cloudflare Tunnel token（自建隧道时与 cloudflared 共用同一个 .env 变量）。
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
       # 可观测性:完整有序的 agent 逐步轨迹始终落 agent_steps 表(psql 即可复盘)。
@@ -134,8 +136,7 @@ services:
     restart: unless-stopped
 
   # Optional advanced compatibility profile (`--profile tunnel`, off by default).
-  # Tailscale private mesh is the recommended way to access your instance remotely
-  # (see docs/deploy.md → 「从你的设备访问」). If you still opt into a self-managed
+  # The built-in OpenTunnel option needs no connector container. For a self-managed
   # Cloudflare Tunnel, NEVER expose the hostname without setting an access password
   # on the LAN (`设置 → 更新与安全 → 访问密码`) or putting Cloudflare Access in front
   # (see docs/deploy.md → 「安全」).

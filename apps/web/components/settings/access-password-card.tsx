@@ -48,7 +48,7 @@ export async function submitAccessPasswordRequest(input: {
   }
 }
 
-export function AccessPasswordCard({ initialPasswordSet }: { initialPasswordSet: boolean }) {
+export function AccessPasswordCard({ initialPasswordSet, remoteEnabled = false }: { initialPasswordSet: boolean; remoteEnabled?: boolean }) {
   const [passwordSet, setPasswordSet] = useState(initialPasswordSet);
   const [password, setPassword] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
@@ -80,7 +80,7 @@ export function AccessPasswordCard({ initialPasswordSet }: { initialPasswordSet:
         </span>
         <div className="min-w-0">
           <h2 className="m2-card-title">访问密码</h2>
-          <p className="m2-card-note mt-1">局域网内始终免密；设置密码后，从外网访问需要输入它。</p>
+          <p className="m2-card-note mt-1">局域网内免登录。外网可用访问密码登录，开启远程访问后也可在家里扫码登录。</p>
         </div>
       </div>
 
@@ -122,9 +122,11 @@ export function AccessPasswordCard({ initialPasswordSet }: { initialPasswordSet:
         )}
         {passwordSet && !confirmClear ? (
           <div className="border-t border-[var(--m2-rule-subtle)] pt-4">
-            <Button variant="secondary" size="sm" onClick={() => { setError(null); setNotice(null); setConfirmClear(true); }}>
-              清除密码
-            </Button>
+            {remoteEnabled ? <p className="m2-pref-note">如需清除密码，请先在「播放」中关闭远程访问。</p> : (
+              <Button variant="secondary" size="sm" onClick={() => { setError(null); setNotice(null); setConfirmClear(true); }}>
+                清除密码
+              </Button>
+            )}
           </div>
         ) : null}
         {error ? <p role="alert" className="m-0 rounded-xl border border-[var(--m2-danger)]/35 bg-[var(--m2-danger-soft)] px-3 py-2 text-sm text-[var(--m2-danger)]">{error}</p> : null}

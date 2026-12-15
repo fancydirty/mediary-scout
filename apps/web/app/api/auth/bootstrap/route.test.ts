@@ -32,4 +32,13 @@ describe("GET /api/auth/bootstrap", () => {
     expect(await (await get()).json()).toMatchObject({ singleUser: true, passwordSet: false, remote: false });
   });
 
+  it("offers QR login only at the OpenTunnel address", async () => {
+    for (const headers of [{}, TUNNEL]) {
+      expect((await (await get(headers)).json()).browserPairing).toBe(false);
+    }
+    const response = await get({ "x-mediary-remote": "opentunnel" });
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(await response.json()).toMatchObject({ browserPairing: true, remote: true });
+  });
+
 });

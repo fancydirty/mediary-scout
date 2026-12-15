@@ -23,6 +23,10 @@ import { AddDriveBrandTabs } from "../../components/add-drive-brand-tabs";
 import { TestConnectionButton } from "../../components/test-connection-button";
 import { UnbindStorageButton } from "../../components/unbind-storage-button";
 import { PushNotificationForm } from "../../components/push-notification-form";
+import { RemoteAccessPanel } from "../../components/settings/remote-access-panel";
+import { remoteAccess } from "../../lib/remote-access";
+import { localControlOrigin, remoteBrowsers } from "../../lib/remote-identity";
+import { composeEmbyEndpoints } from "../../lib/emby-endpoints";
 import { VirtualEmbyPanel } from "../../components/virtual-emby-panel";
 import { getVirtualEmbyBackfillStatus } from "../../lib/virtual-emby-backfill-runner";
 import { LlmConfigForm } from "../../components/llm-config-form";
@@ -79,6 +83,7 @@ import {
   hasLegacyDiscoveryConfigHint,
   getCurrentAccountId,
   isRemoteRequest,
+  hasLoginPassword,
   getDailySweepTimes,
   getPatrolConcurrency,
   MAX_DAILY_SWEEP_TIMES,
@@ -871,10 +876,29 @@ async function PlaybackSection() {
   return (
     <>
       <PlaybackPreferences desktop={desktop} autoplayNext={autoplay} />
+      {!desktop && <Suspense fallback={<SectionSkeleton />}><RemoteAccessSection /></Suspense>}
       {!desktop && <Suspense fallback={<SectionSkeleton />}><VirtualEmbySection /></Suspense>}
       {manager && <Suspense fallback={<SectionSkeleton />}><MediaServerRefreshSection configuredOnly={desktop} /></Suspense>}
     </>
   );
+}
+
+async function RemoteAccessSection() {
+  await connection();
+  const [account, hdrs] = await Promise.all([getCurrentAccountId(), headers()]);
+  if (!account || account === "acct_unauthenticated") return null;
+  let status;
+  try {
+    status = await remoteAccess()?.reconcile();
+  } catch {
+    return <p role="alert" className="m2-pref-note">暂时读不到远程访问配置，请检查主机数据目录。</p>;
+  }
+  if (!status) return null;
+  const repository = getWorkflowRepository();
+  const local = !!localControlOrigin(hdrs);
+  if (!status.enabled && (!local || !await canManageCinema(account, repository))) return null;
+  const devices = local ? await remoteBrowsers(repository) : [];
+  return <RemoteAccessPanel initial={{ ...status, devices }} local={local} passwordSet={await hasLoginPassword() !== false} />;
 }
 
 async function VirtualEmbySection() {
@@ -887,10 +911,10 @@ async function VirtualEmbySection() {
   const [enabled, account, summaryState, initialBackfillStatus] = await Promise.all([
     isVirtualEmbyEnabled(repository),
     repository.getAccountById(accountId),
-    loadVirtualEmbySettingsSummary(repository, accountId, { allowProxyStreams: !isRemote })
+    loadVirtualEmbySettingsSummary(repository, accountId)
       .then((value) => ({ value, error: false }))
       .catch(() => ({
-        value: { movies: 0, series: 0, episodes: 0, unindexedSeasons: 0 },
+        value: { movies: 0, series: 0, episodes: 0, publicCounts: { movies: 0, series: 0, episodes: 0 }, unindexedSeasons: 0 },
         error: true,
       })),
     getVirtualEmbyBackfillStatus(accountId).catch(() => undefined),
@@ -902,6 +926,14 @@ async function VirtualEmbySection() {
   };
   const token = enabled ? await ensureVirtualEmbyToken(repository, accountId) : "";
   const initialServerUrl = resolveRequestOrigin(hdrs);
+  let access;
+  try { access = remoteAccess()?.status(); } catch { /* Keep existing addresses usable on a volume error. */ }
+  const endpoints = composeEmbyEndpoints({
+    isRemote,
+    requestOrigin: initialServerUrl,
+    lan: access?.lan,
+    public: access?.address,
+  });
 
   return (
     <section id="virtual-emby" className="m2-card m2-form-col">
@@ -911,17 +943,19 @@ async function VirtualEmbySection() {
           <span>私人影院直连服务</span>
         </h2>
         <p className="m2-card-note">
-          把已连接的网盘聚合成统一片库，供 Infuse、VidHub、网易爆米花、Yamby 等播放器零扫库直连观看
+          在 Infuse、VidHub、网易爆米花或 Yamby 里直接打开巡影片库。
         </p>
       </div>
       <VirtualEmbyPanel
         initialEnabled={enabled}
         initialServerUrl={initialServerUrl}
+        endpoints={endpoints}
         username={account?.username ?? "default"}
         initialToken={token}
         isOwner={isOwner}
         isRemote={isRemote}
         counts={counts}
+        publicCounts={summaryState.value.publicCounts}
         unindexedSeasons={summaryState.value.unindexedSeasons}
         unindexedCountError={summaryState.error}
         initialBackfillStatus={initialBackfillStatus}
