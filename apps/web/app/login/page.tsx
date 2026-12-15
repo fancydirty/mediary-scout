@@ -4,6 +4,7 @@ import { useEffect, useState, useTransition } from "react";
 import { MediaryWordmark } from "../../components/mediary-brand";
 import { LoaderCircle, ShieldAlert } from "lucide-react";
 import { Button } from "../../components/ui/button";
+import { watchLoginLink } from "./pairing";
 
 /**
  * Single-user LAN password setup and password-only remote login.
@@ -31,17 +32,17 @@ export default function LoginPage() {
   const [bootstrapLoaded, setBootstrapLoaded] = useState(false);
 
   useEffect(() => {
-    // A fragment is never sent in HTTP requests or access logs. Remove it before exchanging it.
-    const code = /^#pair=([a-zA-Z0-9_-]{43})$/.exec(location.hash)?.[1];
-    if (code) {
-      window.history.replaceState(window.history.state, "", location.pathname);
+    const stop = watchLoginLink(code => {
+      setPassword("");
+      setError(null);
       setPair(code);
-    }
+    });
     fetch("/api/auth/bootstrap")
       .then((res) => res.json())
       .then((data) => setBootstrap(data))
       .catch(() => setBootstrap(null))
       .finally(() => setBootstrapLoaded(true));
+    return stop;
   }, []);
 
   // 单用户且还没有密码 → 设置密码屏（而不是登录屏）。
