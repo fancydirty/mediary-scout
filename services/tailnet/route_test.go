@@ -76,6 +76,42 @@ func TestProxyStopsWhenPathChanges(t *testing.T) {
 	}
 }
 
+func TestBurstRechecksWithinOneMiB(t *testing.T) {
+	const limit = 1 << 20
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"proxy buffer", 32 << 10}, {"oversized read", 2 << 20}} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := direct
+			stream := newGuardedStream(t.Context(), io.NopCloser(strings.NewReader(strings.Repeat("v", 3*limit))), visitor,
+				func(context.Context, netip.Addr) route { return path })
+			defer stream.Close()
+			buf := make([]byte, tc.size)
+			n, err := stream.Read(buf)
+			if err != nil || n == 0 || n > limit {
+				t.Fatalf("first read: %d bytes, %v", n, err)
+			}
+			// Exercise the byte limit independently of the wall clock.
+			stream.next = time.Now().Add(time.Hour)
+			path = derp
+			for total := n; ; {
+				n, err = stream.Read(buf)
+				total += n
+				if total > limit {
+					t.Fatalf("delivered %d bytes under one route check", total)
+				}
+				if errors.Is(err, errRouteChanged) && n == 0 {
+					break
+				}
+				if err != nil || n == 0 {
+					t.Fatalf("expected a route change, got %d bytes, %v", n, err)
+				}
+			}
+		})
+	}
+}
+
 func TestIngressUsesRealPeerAndPinnedHost(t *testing.T) {
 	var calls int
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

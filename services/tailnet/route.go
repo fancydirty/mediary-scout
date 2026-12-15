@@ -21,15 +21,16 @@ import (
 type route string
 
 const (
-	direct         route = "direct"
-	peerRelay      route = "peer-relay"
-	privateDERP    route = "private-derp"
-	derp           route = "derp"
-	unknown        route = "unknown"
-	secretHeader         = "X-Mediary-Link"
-	pathHeader           = "X-Mediary-Path"
-	streamHeader         = "X-Mediary-Video"
-	streamInterval       = 750 * time.Millisecond
+	direct           route = "direct"
+	peerRelay        route = "peer-relay"
+	privateDERP      route = "private-derp"
+	derp             route = "derp"
+	unknown          route = "unknown"
+	secretHeader           = "X-Mediary-Link"
+	pathHeader             = "X-Mediary-Path"
+	streamHeader           = "X-Mediary-Video"
+	streamInterval         = 750 * time.Millisecond
+	streamCheckBytes       = 1 << 20
 )
 
 func (r route) streams() bool { return r == direct || r == peerRelay || r == privateDERP }
@@ -110,13 +111,13 @@ func newGuardedStream(ctx context.Context, body io.ReadCloser, ip netip.Addr, ch
 // Recheck as bytes leave the proxy. Stop a long stream even if no new Range
 // request is made. Checks are bounded by time and by data, including bursts.
 func (s *guardedStream) Read(p []byte) (int, error) {
-	n, err := s.ReadCloser.Read(p)
+	n, err := s.ReadCloser.Read(p[:min(len(p), streamCheckBytes)])
 	if n > 0 && (s.left < n || !time.Now().Before(s.next)) {
 		if !s.check(s.ctx, s.ip).streams() {
 			return 0, errRouteChanged
 		}
 		s.next = time.Now().Add(streamInterval)
-		s.left = 4 << 20
+		s.left = streamCheckBytes
 	}
 	s.left -= n
 	return n, err
