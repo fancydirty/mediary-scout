@@ -18,6 +18,7 @@ export interface SeasonPayload {
   qualityPreference?: string | null;
   latestAiredSource?: string | null;
   storageDirectoryId?: string | null;
+  directoryEpoch?: string;
   [field: string]: unknown;
 }
 export interface EpisodeStatePayload {
@@ -145,7 +146,15 @@ function mergeTitle(history: readonly Live<TitlePayload>[]): TitlePayload {
   };
 }
 function mergeSeason(history: readonly Live<SeasonPayload>[]): SeasonPayload {
-  const result = addPreferredStrings(history[0]!.payload, history, ["storageDirectoryId"]);
+  // An ordinary empty ID means unknown. A calibration can also explicitly
+  // disown a borrowed ID, even when a peer edits unrelated metadata offline.
+  const epoch = greatest(history.map(v => v.payload.directoryEpoch ?? ""), score);
+  const current = history.filter(v => (v.payload.directoryEpoch ?? "") === epoch);
+  const result = { ...history[0]!.payload };
+  const directory = current.find(v => present(v.payload.storageDirectoryId)) ?? current[0]!;
+  if (directory.payload.storageDirectoryId === undefined) delete result.storageDirectoryId;
+  else result.storageDirectoryId = directory.payload.storageDirectoryId;
+  if (epoch) result.directoryEpoch = epoch;
   const totals = history.flatMap(v => typeof v.payload.totalEpisodes === "number" ? [v.payload.totalEpisodes] : []);
   if (totals.length) result.totalEpisodes = Math.max(...totals);
   const latestAired = history.map(v => v.payload.latestAiredEpisode).find(value => typeof value === "number");
@@ -319,7 +328,9 @@ function dominates(coll: SyncCollection, newest: SyncVersion<unknown>, older: Sy
       const left = a as SeasonPayload, right = b as SeasonPayload;
       return (left.totalEpisodes ?? -Infinity) >= (right.totalEpisodes ?? -Infinity) &&
         (right.latestAiredEpisode === undefined || typeof left.latestAiredEpisode === "number") &&
-        stringsCover(left, right, ["storageDirectoryId"]);
+        ((left.directoryEpoch ?? "") > (right.directoryEpoch ?? "") ||
+          ((left.directoryEpoch ?? "") === (right.directoryEpoch ?? "") &&
+            stringsCover(left, right, ["storageDirectoryId"])));
     }
     case "episode": {
       const left = (a as EpisodePayload).episodes, right = (b as EpisodePayload).episodes;

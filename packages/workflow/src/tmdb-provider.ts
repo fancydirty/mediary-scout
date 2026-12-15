@@ -1,12 +1,13 @@
-import type {
-  LatestAiredSource,
-  MediaTitle,
-  MediaType,
-  TmdbEnrichedPerson,
-  TmdbEpisodeEnrichment,
-  TmdbSeasonEnrichment,
-  TmdbTitleEnrichment,
-  TrackedSeason,
+import {
+  episodeCode,
+  type LatestAiredSource,
+  type MediaTitle,
+  type MediaType,
+  type TmdbEnrichedPerson,
+  type TmdbEpisodeEnrichment,
+  type TmdbSeasonEnrichment,
+  type TmdbTitleEnrichment,
+  type TrackedSeason,
 } from "./domain.js";
 import type { MetadataProvider } from "./ports.js";
 import { classifyMediaType } from "./media-classification.js";
@@ -227,6 +228,8 @@ interface TmdbSeasonDetails {
   }>;
 }
 
+const TMDB_EPISODE_GROUP_TYPE_TV = 6;
+
 interface TmdbEpisodeGroupSummary {
   id: string;
   type?: number;
@@ -235,6 +238,9 @@ interface TmdbEpisodeGroupSummary {
 interface TmdbEpisodeGroupEpisode {
   order?: number;
   air_date?: string | null;
+  season_number?: number;
+  episode_number?: number;
+  show_id?: number;
 }
 
 interface TmdbEpisodeGroupSubgroup {
@@ -304,6 +310,19 @@ export class TmdbMetadataProvider implements MetadataProvider {
         language: this.language,
       }),
     );
+  }
+
+  async getSeasonEpisodeAliases(tmdbId: number): Promise<Map<string, string>> {
+    if (!isPositiveSafeInt(tmdbId)) {
+      return new Map();
+    }
+    const summaries = await this.getTvEpisodeGroups(tmdbId);
+    const tvSeasonGroups = summaries.filter((group) => group.type === TMDB_EPISODE_GROUP_TYPE_TV);
+    if (tvSeasonGroups.length !== 1) {
+      return new Map();
+    }
+    const details = await this.getTvEpisodeGroup(tvSeasonGroups[0]!.id);
+    return buildSeasonEpisodeAliases(tmdbId, details);
   }
 
   async getMovieDetails(tmdbId: number): Promise<TmdbMovieDetails> {
@@ -538,7 +557,7 @@ async function seasonFromEpisodeGroupFallback(input: {
   // Position can shift (e.g. Specials), and a group type cannot disambiguate
   // two matching names: alternate orders may assign different episodes to the season.
   const matches = groupDetails.flatMap(({ groups }) =>
-    groups.filter((group) => seasonGroupNameMatches(group.name, input.seasonNumber)),
+    groups.filter((group) => parseSeasonGroupNumber(group.name) === input.seasonNumber),
   );
   if (matches.length !== 1) {
     throw input.originalError;
@@ -549,9 +568,72 @@ async function seasonFromEpisodeGroupFallback(input: {
   return { season_number: input.seasonNumber, episodes };
 }
 
-function seasonGroupNameMatches(name: string, seasonNumber: number): boolean {
-  return new RegExp(`^season\\s*${seasonNumber}$`, "i").test(name) ||
-    new RegExp(`^第\\s*${seasonNumber}\\s*季$`).test(name);
+function parseSeasonGroupNumber(name: string): number | null {
+  const match = /^(?:season\s*([1-9]\d*)|第\s*([1-9]\d*)\s*季)$/i.exec(name.trim());
+  const digits = match?.[1] ?? match?.[2];
+  if (!digits) {
+    return null;
+  }
+  const seasonNumber = Number(digits);
+  return isPositiveSafeInt(seasonNumber) ? seasonNumber : null;
+}
+
+function isPositiveSafeInt(value: number | undefined): value is number {
+  return value !== undefined && Number.isSafeInteger(value) && value > 0;
+}
+
+function buildSeasonEpisodeAliases(tmdbId: number, details: TmdbEpisodeGroupDetails): Map<string, string> {
+  if (details.type !== TMDB_EPISODE_GROUP_TYPE_TV) {
+    return new Map();
+  }
+  const aliases = new Map<string, string>();
+  const seenSeasons = new Set<number>();
+  const seenCanonicalTargets = new Set<string>();
+
+  for (const subgroup of details.groups) {
+    for (const episode of subgroup.episodes) {
+      if (episode.show_id !== undefined && episode.show_id !== tmdbId) {
+        return new Map();
+      }
+    }
+
+    const aliasSeason = parseSeasonGroupNumber(subgroup.name);
+    if (aliasSeason === null) {
+      continue;
+    }
+    if (seenSeasons.has(aliasSeason)) {
+      return new Map();
+    }
+    seenSeasons.add(aliasSeason);
+
+    const seenOrders = new Set<number>();
+    for (const episode of subgroup.episodes) {
+      const order = episode.order;
+      if (order === undefined || !Number.isSafeInteger(order) || order < 0 || !Number.isSafeInteger(order + 1)) {
+        continue;
+      }
+      if (seenOrders.has(order)) {
+        return new Map();
+      }
+      seenOrders.add(order);
+
+      if (!isPositiveSafeInt(episode.season_number) || !isPositiveSafeInt(episode.episode_number)) {
+        continue;
+      }
+
+      const aliasKey = episodeCode(aliasSeason, order + 1);
+      const canonicalValue = episodeCode(episode.season_number, episode.episode_number);
+      if (seenCanonicalTargets.has(canonicalValue)) {
+        return new Map();
+      }
+      seenCanonicalTargets.add(canonicalValue);
+      if (aliasKey !== canonicalValue) {
+        aliases.set(aliasKey, canonicalValue);
+      }
+    }
+  }
+
+  return aliases;
 }
 
 export interface PreparedMovieTarget {
@@ -783,9 +865,15 @@ function parseEpisodeGroupDetails(value: unknown): TmdbEpisodeGroupDetails {
           episodes: Array.isArray(group["episodes"])
             ? group["episodes"].filter(isRecord).map((episode) => {
                 const episodeOrder = optionalNumberValue(episode["order"]);
+                const seasonNumber = optionalNumberValue(episode["season_number"]);
+                const episodeNumber = optionalNumberValue(episode["episode_number"]);
+                const showId = optionalNumberValue(episode["show_id"]);
                 return {
                   ...(episodeOrder === undefined ? {} : { order: episodeOrder }),
                   air_date: typeof episode["air_date"] === "string" ? episode["air_date"] : null,
+                  ...(seasonNumber === undefined ? {} : { season_number: seasonNumber }),
+                  ...(episodeNumber === undefined ? {} : { episode_number: episodeNumber }),
+                  ...(showId === undefined ? {} : { show_id: showId }),
                 };
               })
             : [],

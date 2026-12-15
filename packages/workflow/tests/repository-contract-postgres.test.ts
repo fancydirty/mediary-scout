@@ -51,6 +51,8 @@ const TABLES = [
   "tracked_seasons",
   "workflow_runs",
   "episode_states",
+  "episode_copies",
+  "playback_progress",
   "resource_snapshots",
   "agent_decisions",
   "agent_steps",

@@ -27,6 +27,7 @@ import { RemoteAccessPanel } from "../../components/settings/remote-access-panel
 import { remoteAccess } from "../../lib/remote-access";
 import { localControlOrigin, remoteBrowsers } from "../../lib/remote-identity";
 import { composeEmbyEndpoints } from "../../lib/emby-endpoints";
+import { LibraryCalibrationPanel } from "../../components/settings/library-calibration-panel";
 import { VirtualEmbyPanel } from "../../components/virtual-emby-panel";
 import { getVirtualEmbyBackfillStatus } from "../../lib/virtual-emby-backfill-runner";
 import { LlmConfigForm } from "../../components/llm-config-form";
@@ -876,11 +877,18 @@ async function PlaybackSection() {
   return (
     <>
       <PlaybackPreferences desktop={desktop} autoplayNext={autoplay} />
+      {manager && !isDemoMode() && <Suspense fallback={<SectionSkeleton />}><CalibrationSection accountId={accountId} /></Suspense>}
       {!desktop && <Suspense fallback={<SectionSkeleton />}><RemoteAccessSection /></Suspense>}
       {!desktop && <Suspense fallback={<SectionSkeleton />}><VirtualEmbySection /></Suspense>}
       {manager && <Suspense fallback={<SectionSkeleton />}><MediaServerRefreshSection configuredOnly={desktop} /></Suspense>}
     </>
   );
+}
+
+async function CalibrationSection({ accountId }: { accountId: string }) {
+  await connection();
+  const job = await getVirtualEmbyBackfillStatus(accountId).catch(() => null);
+  return <LibraryCalibrationPanel initial={job} />;
 }
 
 async function RemoteAccessSection() {
@@ -908,7 +916,7 @@ async function VirtualEmbySection() {
   if (!accountId || accountId === "acct_unauthenticated") return null;
   const repository = getWorkflowRepository();
   const isRemote = isRemoteRequest(hdrs);
-  const [enabled, account, summaryState, initialBackfillStatus] = await Promise.all([
+  const [enabled, account, summaryState] = await Promise.all([
     isVirtualEmbyEnabled(repository),
     repository.getAccountById(accountId),
     loadVirtualEmbySettingsSummary(repository, accountId)
@@ -917,7 +925,6 @@ async function VirtualEmbySection() {
         value: { movies: 0, series: 0, episodes: 0, publicCounts: { movies: 0, series: 0, episodes: 0 }, unindexedSeasons: 0 },
         error: true,
       })),
-    getVirtualEmbyBackfillStatus(accountId).catch(() => undefined),
   ]);
   const counts = {
     movies: summaryState.value.movies,
@@ -956,9 +963,7 @@ async function VirtualEmbySection() {
         isRemote={isRemote}
         counts={counts}
         publicCounts={summaryState.value.publicCounts}
-        unindexedSeasons={summaryState.value.unindexedSeasons}
-        unindexedCountError={summaryState.error}
-        initialBackfillStatus={initialBackfillStatus}
+        countError={summaryState.error}
       />
     </section>
   );

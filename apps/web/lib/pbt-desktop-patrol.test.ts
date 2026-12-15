@@ -4,6 +4,8 @@ import { afterEach, expect, it, vi } from "vitest";
 
 let db: Database.Database;
 const monitor = vi.fn(async () => []);
+const calibrate = vi.hoisted(() => vi.fn(async () => ({})));
+vi.mock("./virtual-emby-backfill-runner", () => ({startVirtualEmbyBackfill: calibrate}));
 
 vi.mock("@media-track/workflow", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@media-track/workflow")>();
@@ -27,6 +29,7 @@ async function boot(snapshot?: Buffer) {
 afterEach(() => {
   db?.close();
   monitor.mockReset();
+  calibrate.mockClear();
   vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.resetModules();
@@ -89,4 +92,23 @@ it("旧单日巡检记录只迁移已到点的时段，重启后不吞掉晚间�
     await evening.runScheduled();
     expect(monitor).toHaveBeenCalledTimes(1);
   }), { numRuns: 4 });
+});
+
+it("轮查跟随已完成的定时巡检，手动巡检不启动全库校准", async () => {
+  vi.stubEnv("MEDIA_TRACK_DESKTOP", "1");
+  vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+  vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "connector");
+  vi.stubEnv("MEDIA_TRACK_AGENT_ADAPTER", "vercel-ai");
+  vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
+  vi.useFakeTimers({toFake:["Date"]});
+  vi.setSystemTime(new Date("2026-12-13T06:05:00+08:00"));
+  const worker=await boot();
+  const runtime=await import("./workflow-runtime");
+  await runtime.getWorkflowRepository().setSetting(runtime.DAILY_SWEEP_TIMES_SETTING_KEY,JSON.stringify(["06:00"]));
+  await runtime.runScheduledType3({force:true});
+  expect(calibrate).not.toHaveBeenCalled();
+  await worker.runScheduled();
+  await vi.waitFor(()=>expect(calibrate).toHaveBeenCalledWith("acct_default",{dailyDate:"2026-12-13"}));
+  await worker.runScheduled();
+  expect(calibrate).toHaveBeenCalledTimes(1);
 });

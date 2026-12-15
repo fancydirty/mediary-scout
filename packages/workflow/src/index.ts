@@ -66,6 +66,7 @@ export * from "./storage-executor-factory.js";
 export * from "./drive-download-cache.js";
 export * from "./virtual-emby.js";
 export * from "./virtual-emby-backfill.js";
+export * from "./library-calibration.js";
 export * from "./playback-index-mapper.js";
 export * from "./virtual-emby-subtitles.js";
 export * from "./pan115-storage-factory.js";
@@ -120,3 +121,5 @@ export {
 export * from "./channels/types.js";
 export * from "./channels/telegram-bot.js";
 export * from "./channels/wechat-ilink.js";
+
+export * from "./calibration-store.js";

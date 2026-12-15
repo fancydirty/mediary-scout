@@ -1,4 +1,5 @@
 import { subtitleVariant } from "../../../../lib/subtitle-selection";
+import { canManageCinema } from "../../../../lib/sync/access";
 import { readViewerActivity } from "../../../../lib/sync/viewer-activity";
 import { headers } from "next/headers";
 import { connection, NextResponse, type NextRequest } from "next/server";
@@ -10,7 +11,7 @@ import {
   encodeDriveSubtitleId,
   ensureVirtualEmbyToken,
   isMeaningfulResumePosition,
-  countUnindexedVirtualEmbySeasons,
+  countUnindexedSeasonsFromLoadedData,
   parseSubtitleMetadata,
   normalizeSubtitleScopeKey,
   parseSubtitleDefaultsMap,
@@ -194,6 +195,7 @@ export async function GET(
         )
       : {};
 
+  let hasUnindexedSeason = false;
   let sourceInventory: ReturnType<typeof createDetailSourceInventory> | undefined;
   if (hasAuthenticatedAccount && accountId && (repo.listEpisodeCopiesForSeasons || repo.listEpisodeCopies)) {
     const [trackedStates, storages, driveOrderRaw] = await Promise.all([
@@ -213,8 +215,10 @@ export async function GET(
 
     const matchingStates = trackedStates.filter((st) => st.title.tmdbId === tmdbId && st.title.type === mediaType);
     if (matchingStates.length > 0) {
+      const copies = await loadDetailEpisodeCopies(repo, matchingStates.map(st => st.season.id));
+      hasUnindexedSeason = countUnindexedSeasonsFromLoadedData(matchingStates, storages, copies).unindexedSeasons > 0;
       sourceInventory = createDetailSourceInventory({
-        copies: await loadDetailEpisodeCopies(repo, matchingStates.map((st) => st.season.id)),
+        copies,
         storages,
         driveOrderRaw,
         trackedStates: matchingStates,
@@ -349,10 +353,8 @@ export async function GET(
   );
   const obtainedEpisodes =
     view.kind === "movie"
-      ? view.obtained
-        ? 1
-        : 0
-      : view.seasons.reduce((sum, season) => sum + season.episodes.filter((episode) => episode.obtained).length, 0);
+      ? Number(view.obtained && !view.allMissingOnDrive)
+      : view.seasons.reduce((sum, season) => sum + season.episodes.filter((episode) => episode.obtained && !episode.allMissingOnDrive).length, 0);
   const indexedEpisodes =
     view.kind === "movie"
       ? view.embyItemId
@@ -363,15 +365,8 @@ export async function GET(
           0,
         );
   const unindexedEpisodes = Math.max(0, obtainedEpisodes - indexedEpisodes);
-  const backfillCounts =
-    canStream && accountId
-      ? await countUnindexedVirtualEmbySeasons(repo, accountId, { tmdbId, mediaType }).catch(() => ({
-          unindexedSeasons: 0,
-          unindexedMovies: 0,
-          unindexedSeriesSeasons: 0,
-        }))
-      : { unindexedSeasons: 0, unindexedMovies: 0, unindexedSeriesSeasons: 0 };
-  const repairable = canStream && backfillCounts.unindexedSeasons > 0;
+  const repairable = canStream && hasUnindexedSeason && !view.acquiring &&
+    await canManageCinema(accountId, repo).catch(() => false);
 
   const enrichmentTargets: TmdbEnrichmentTarget[] =
     view.kind === "movie"
@@ -520,7 +515,7 @@ export async function GET(
             return {
               ...season,
               episodes,
-              obtainedCount: episodes.filter((ep) => ep.obtained).length,
+              obtainedCount: episodes.filter((ep) => ep.obtained && !ep.allMissingOnDrive).length,
               missingAiredCount: episodes.filter((ep) => ep.sheetState === "missing_aired").length,
             };
           }),

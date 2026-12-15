@@ -1,7 +1,7 @@
 import { parseFiniteMetric } from "./domain.js";
 import { lixianRsaEncrypt, m115Decode, m115Encode, m115GenerateKey } from "./pan115-lixian-cipher.js";
-import { withResponseBodyTimeout } from "./fetch-with-timeout.js";
-import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
+import { withResponseBodyTimeout, throwIfAborted } from "./fetch-with-timeout.js";
+import { confirmsFileAbsence, DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 import type {
   Pan115ActionResult,
   Pan115DirectoryInfo,
@@ -34,6 +34,7 @@ export interface Pan115HttpInit {
   method: "GET" | "POST";
   headers: Record<string, string>;
   body?: string;
+  signal?: AbortSignal;
 }
 
 export type Pan115FetchJson = (url: string, init: Pan115HttpInit) => Promise<unknown>;
@@ -329,7 +330,8 @@ export class Pan115CookieClient implements Pan115StorageApi {
   /** Fetch basic file metadata + pickcode (`pc`) for a 115 `file_id`.
    *  Returns null when 115 confirms the file does not exist (deleted/trashed);
    *  throws Pan115AuthError when the cookie expired and plain Error on transient failures. */
-  async getFileInfo(input: { fileId: string }): Promise<Pan115FileInfo | null> {
+  async getFileInfo(input: { fileId: string; signal?: AbortSignal }): Promise<Pan115FileInfo | null> {
+    throwIfAborted(input.signal);
     const response = await this.fetchJson(
       `${PAN115_WEBAPI_BASE_URL}/files/get_info?${new URLSearchParams([["file_id", input.fileId]]).toString()}`,
       {
@@ -338,13 +340,16 @@ export class Pan115CookieClient implements Pan115StorageApi {
           ...this.headers(),
           Referer: "https://115.com/",
         },
+        ...(input.signal ? { signal: input.signal } : {}),
       },
     );
+    throwIfAborted(input.signal);
     if (isAuthFailure(response)) {
       throwResponseFailure(response, `PAN115_FILE_INFO_FAILED: ${responseMessage(response)}`);
     }
     if (!responseState(response)) {
       if (isPan115NotFoundResponse(response)) {
+        this.pickcodeCache.delete(input.fileId);
         return null;
       }
       throwResponseFailure(response, `PAN115_FILE_INFO_FAILED: ${responseMessage(response)}`);
@@ -354,6 +359,16 @@ export class Pan115CookieClient implements Pan115StorageApi {
       throw new Error("PAN115_FILE_INFO_FAILED: unexpected empty or malformed data payload");
     }
     const first = rawData[0];
+    const returnedFid = stringValue(recordValue(first, "file_id") ?? recordValue(first, "fid"));
+    if (returnedFid && returnedFid !== input.fileId) throw new Error(`PAN115_FILE_INFO_FAILED: response file_id mismatch`);
+    if (first["fc"] === 0 || first["fc"] === "0" || first["file_category"] === 0 || first["file_category"] === "0") {
+      throw new Error("PAN115_FILE_INFO_FAILED: target is a directory");
+    }
+    if (first["is_delete"] === 1 || first["is_delete"] === "1") {
+      if (!returnedFid) throw new Error("PAN115_FILE_INFO_FAILED: missing file_id");
+      this.pickcodeCache.delete(input.fileId);
+      return null;
+    }
     // Live-verified 2026-11-28: /files/get_info returns pickcode in `data[0].pc`.
     const pickcode = stringValue(recordValue(first, "pc") ?? recordValue(first, "pick_code"));
     if (!pickcode) {
@@ -377,9 +392,11 @@ export class Pan115CookieClient implements Pan115StorageApi {
    * When no caller `userAgent` is supplied, `supportsRedirect` is set to `false` so the
    * caller proxies with our bound UA header rather than redirecting to a UA-mismatched URL.
    */
-  async getDownloadUrl(input: { fileId: string; userAgent?: string }): Promise<DriveDownloadLink> {
+  async getDownloadUrl(input: { fileId: string; userAgent?: string; signal?: AbortSignal }): Promise<DriveDownloadLink> {
+    throwIfAborted(input.signal);
+    const sig = input.signal ? { signal: input.signal } : {};
     const cached = this.pickcodeCache.get(input.fileId);
-    let info = cached ?? (await this.getFileInfo({ fileId: input.fileId }));
+    let info = cached ?? (await this.getFileInfo({ fileId: input.fileId, ...sig }));
     if (!info) {
       throw new DriveFileNotFoundError("pan115", input.fileId);
     }
@@ -398,6 +415,7 @@ export class Pan115CookieClient implements Pan115StorageApi {
           "User-Agent": effectiveUA,
           Referer: "https://115.com/",
         },
+        input.signal,
       );
       return { response, key };
     };
@@ -411,7 +429,7 @@ export class Pan115CookieClient implements Pan115StorageApi {
         // Never trust a potentially stale cached pickcode or endpoint-specific error:
         // evict cache and re-confirm existence via live /files/get_info.
         this.pickcodeCache.delete(input.fileId);
-        const rechecked = await this.getFileInfo({ fileId: input.fileId });
+        const rechecked = await this.getFileInfo({ fileId: input.fileId, ...sig });
         if (!rechecked) {
           throw new DriveFileNotFoundError("pan115", input.fileId, responseMessage(response));
         }
@@ -477,7 +495,7 @@ export class Pan115CookieClient implements Pan115StorageApi {
       // Confirm deletion via live /files/get_info before classifying as missing_on_drive
       // (a cached pickcode or 115 transient empty-url response must not falsely mark missing).
       this.pickcodeCache.delete(input.fileId);
-      const rechecked = await this.getFileInfo({ fileId: input.fileId });
+      const rechecked = await this.getFileInfo({ fileId: input.fileId, ...sig });
       if (!rechecked) {
         throw new DriveFileNotFoundError("pan115", input.fileId, "file removed from 115 drive");
       }
@@ -519,6 +537,7 @@ export class Pan115CookieClient implements Pan115StorageApi {
     url: string,
     fields: Array<[string, string]>,
     headers: Record<string, string> = {},
+    signal?: AbortSignal,
   ): Promise<unknown> {
     const body = new URLSearchParams(fields).toString();
     return this.fetchJson(url, {
@@ -529,6 +548,7 @@ export class Pan115CookieClient implements Pan115StorageApi {
         "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
       },
       body,
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -556,6 +576,7 @@ export function parsePan115Json(text: string): unknown {
 
 function defaultFetchJson(url: string, init: Pan115HttpInit): Promise<unknown> {
   return withResponseBodyTimeout(url, init, DEFAULT_HTTP_TIMEOUT_MS, async response => {
+    if (response.status === 401) throw new Pan115AuthError("PAN115_AUTH_FAILED: HTTP 401", 401);
     if (!response.ok) throw new Error(`PAN115_HTTP_FAILED: ${response.status}`);
     return parsePan115Json(await response.text());
   });
@@ -648,14 +669,10 @@ function isAuthFailure(response: unknown): boolean {
 }
 
 function isPan115NotFoundResponse(response: unknown): boolean {
-  if (!isRecord(response)) {
-    return false;
-  }
+  if (!isRecord(response) || responseState(response) || isAuthFailure(response)) return false;
+  const msg = responseMessage(response);
   const errno = response["errno"] ?? response["errNo"] ?? response["errcode"];
-  if (errno === 50003 || errno === "50003" || errno === 50004 || errno === "50004" || errno === 990009 || errno === "990009") {
-    return true;
-  }
-  return /文件不存在|目录不存在|已删除|找不到文件|pickcode.*不存在|not\s*found/i.test(responseMessage(response));
+  return confirmsFileAbsence(msg) || (!msg && [50003, 50004, 990009].includes(Number(errno)));
 }
 
 /** Throw a Pan115AuthError when the failure is a dead cookie, else the generic

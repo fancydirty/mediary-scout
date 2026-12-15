@@ -17,6 +17,9 @@ import {
   queueSeriesInitialization,
   queueTrackingInitialization,
   sortDrivesByOrder,
+  currentEpisodeCodes,
+  loadEpisodeCopies,
+  supersedesLegacyFiles,
   type ConnectedStorage,
   type EpisodeCopy,
   type EpisodeCopyFileStatus,
@@ -308,13 +311,7 @@ export function detailPlaybackAvailability(obtained: boolean, badges: readonly E
   };
 }
 
-export async function loadDetailEpisodeCopies(repository: WorkflowRepository, seasonIds: readonly string[]) {
-  const ids = [...new Set(seasonIds)];
-  if (ids.length === 0) return [];
-  if (repository.listEpisodeCopiesForSeasons) return repository.listEpisodeCopiesForSeasons(ids);
-  const list = repository.listEpisodeCopies?.bind(repository);
-  return list ? (await Promise.all(ids.map(list))).flat() : [];
-}
+export const loadDetailEpisodeCopies = loadEpisodeCopies;
 
 export function createDetailSourceInventory(input: {
   copies: readonly EpisodeCopy[];
@@ -365,7 +362,7 @@ export function createDetailSourceInventory(input: {
   const sourceKey = (code: string) => input.isMovie ? "MOVIE" : code.toUpperCase();
   const entriesByCode = new Map<string, Map<string, DetailSource>>();
   const identity = (storageId: string, value?: string) => JSON.stringify([storageId, value]);
-  const tombstones = new Set<string>();
+  const authoritativeCopies = new Set<string>();
   const add = (code: string, source: RankedCopy, fileId?: string, copy?: EpisodeCopy) => {
     const key = sourceKey(code);
     const entries = entriesByCode.get(key) ?? new Map<string, DetailSource>();
@@ -381,9 +378,8 @@ export function createDetailSourceInventory(input: {
   for (const copy of input.copies) {
     if (!byId.has(copy.storageId)) continue;
     const fileIds = copy.fileIds.filter(Boolean);
+    if (supersedesLegacyFiles(copy)) authoritativeCopies.add(identity(copy.storageId, copy.episodeCode));
     if (copy.fileStatus === "missing_on_drive") {
-      // Emby suppresses verified fallback on this drive for this episode code only.
-      tombstones.add(identity(copy.storageId, copy.episodeCode));
       if (fileIds.length === 0) add(copy.episodeCode, copy, undefined, copy);
     }
     for (const fileId of fileIds) add(copy.episodeCode, copy, fileId, copy);
@@ -393,7 +389,7 @@ export function createDetailSourceInventory(input: {
     const storage = storageId ? byId.get(storageId)?.drive : undefined;
     if (!storageId || !storage) continue;
     for (const ep of state.episodes) {
-      if (!ep.obtained || tombstones.has(identity(storageId, ep.episodeCode))) continue;
+      if (!ep.obtained || authoritativeCopies.has(identity(storageId, ep.episodeCode))) continue;
       const legacy = { storageId, fileIds: ep.verifiedFileIds, sizeBytes: null,
         quality: state.season.qualityPreference || null, recordedAt: storage.createdAt };
       for (const fileId of ep.verifiedFileIds) {
@@ -541,7 +537,7 @@ export async function getTitleHubView(
       const totalEpisodes = tracked.season.totalEpisodes;
       const latestAiredEpisode = tracked.season.latestAiredEpisode;
       const airedCount = Math.min(latestAiredEpisode, totalEpisodes);
-      const { count: obtainedCount, missing } = seriesCoverage(episodesWithBadges, seasonNumber, airedCount);
+      const { count: obtainedCount, missing } = seriesCoverage(episodesWithBadges.filter(ep => !ep.allMissingOnDrive), seasonNumber, airedCount);
       const allAiredObtained = totalEpisodes > 0 && latestAiredEpisode >= totalEpisodes && !missing;
       const allCompleted = seasonGroup.every((s) => s.season.status === "completed");
       seasons.push({
@@ -810,12 +806,22 @@ export interface LibraryTypeCounts {
 }
 
 /** Poster-wall view of every tracked title. */
-export async function getLibraryWall(storageId?: string): Promise<LibraryWallEntry[]> {
+export async function getLibraryWall(storageId?: string, loaded?: {
+  states: TrackedSeasonState[]; copies: EpisodeCopy[];
+}): Promise<LibraryWallEntry[]> {
   const repository = getWorkflowRepository();
   const scope = await getActiveWorkspaceScope(storageId);
   await ensureDemoSeeded(repository);
   const now = new Date().toISOString();
-  const states = await repository.listTrackedSeasonStates(scope);
+  const states = loaded?.states ?? await repository.listTrackedSeasonStates(scope);
+  const copies = loaded?.copies ?? await loadDetailEpisodeCopies(repository, states.map(s=>s.season.id));
+  const bySeason = new Map<string, EpisodeCopy[]>();
+  for (const copy of copies) {
+    if (scope.connectedStorageId && copy.storageId !== scope.connectedStorageId) continue;
+    const list = bySeason.get(copy.trackedSeasonId) ?? [];
+    list.push(copy);
+    bySeason.set(copy.trackedSeasonId, list);
+  }
   const byTitle = new Map<string, typeof states>();
   for (const state of states) {
     const key = titleLogicalKey(toMediaNamespace(state.title.type), state.title.tmdbId);
@@ -859,10 +865,13 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
       const seasonAired = Math.min(primary.season.latestAiredEpisode, primary.season.totalEpisodes);
       aired += seasonAired;
       total += primary.season.totalEpisodes;
+      const rows = [...new Set(seasonStates.map(s => s.season.id))].flatMap(id => bySeason.get(id) ?? []);
       const episodes = seasonStates.flatMap(state => state.episodes);
+      const inventory = currentEpisodeCodes(seasonStates, rows);
+      const visible = episodes.filter(ep => inventory.has(ep.episodeCode));
       const coverage = title.type === "movie"
-        ? { count: Number(episodes.some(ep => ep.obtained)), missing: 0 }
-        : seriesCoverage(episodes, primary.season.seasonNumber, seasonAired);
+        ? { count: Number(visible.some(ep => ep.obtained)), missing: 0 }
+        : seriesCoverage(visible, primary.season.seasonNumber, seasonAired);
       obtained += coverage.count;
       missing += coverage.missing;
       const allAiredObtained = primary.season.totalEpisodes > 0 &&

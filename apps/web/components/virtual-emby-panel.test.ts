@@ -12,18 +12,14 @@ import { Tabs } from "./ui/tabs";
 import { VirtualEmbyPanel, type VirtualEmbyPanelProps } from "./virtual-emby-panel";
 
 const actionsMock = vi.hoisted(() => ({
-  getVirtualEmbyBackfillStatusAction: vi.fn(),
   regenerateVirtualEmbyTokenAction: vi.fn(),
   setVirtualEmbyEnabledAction: vi.fn(),
-  startVirtualEmbyBackfillAction: vi.fn(),
   routerRefresh: vi.fn(),
 }));
 
 vi.mock("../app/actions", () => ({
-  getVirtualEmbyBackfillStatusAction: actionsMock.getVirtualEmbyBackfillStatusAction,
   regenerateVirtualEmbyTokenAction: actionsMock.regenerateVirtualEmbyTokenAction,
   setVirtualEmbyEnabledAction: actionsMock.setVirtualEmbyEnabledAction,
-  startVirtualEmbyBackfillAction: actionsMock.startVirtualEmbyBackfillAction,
 }));
 
 const mockRouter = {
@@ -114,7 +110,6 @@ function baseProps(overrides: Partial<VirtualEmbyPanelProps> = {}): VirtualEmbyP
     isRemote: false,
     counts: { movies: 12, series: 5, episodes: 84 },
     publicCounts: { movies: 8, series: 3, episodes: 57 },
-    unindexedSeasons: 2,
     ...overrides,
   };
 }
@@ -220,8 +215,8 @@ describe("VirtualEmbyPanel LAN / Public endpoint switcher", () => {
     expect(html).toContain(">192.168.10.10<");
     expect(html).toContain(">3300<");
     expect(html).toContain("全部 6 类网盘");
-    expect(html).toContain("历史片源索引");
-    expect(html).toContain("待补 2 个目录");
+    expect(html).not.toContain("历史片源索引");
+    expect(html).not.toContain("待补 2 个目录");
 
     // Copy LAN URL and LAN IP
     const lanButtons = findControls(tree);

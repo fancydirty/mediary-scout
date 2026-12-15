@@ -84,7 +84,8 @@ export interface GuangYaStorageClient {
   restoreShare?(input: { accessToken: string; fileIds: string[]; parentId: string }): Promise<string>;
   getTaskStatus?(taskId: string): Promise<{ status: number }>;
   getSpace?(): Promise<{ totalBytes: number; usedBytes: number } | null>;
-  getDownloadUrl?(input: { fileId: string }): Promise<DriveDownloadLink>;
+  getDownloadUrl?(input: { fileId: string; signal?: AbortSignal }): Promise<DriveDownloadLink>;
+  probeInventoryFile?(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown">;
 }
 
 export interface GuangYaStorageExecutorOptions {
@@ -143,11 +144,15 @@ export class GuangYaStorageExecutor implements StorageExecutor {
     return this.client.getSpace();
   }
 
-  async getDownloadUrl(input: { fileId: string; userAgent?: string }): Promise<DriveDownloadLink> {
+  async getDownloadUrl(input: { fileId: string; userAgent?: string; signal?: AbortSignal }): Promise<DriveDownloadLink> {
     if (!this.client.getDownloadUrl) {
       throw new Error("GUANGYA_DOWNLOAD_UNSUPPORTED: client does not implement getDownloadUrl");
     }
-    return this.client.getDownloadUrl({ fileId: input.fileId });
+    return this.client.getDownloadUrl({ fileId: input.fileId, ...(input.signal ? { signal: input.signal } : {}) });
+  }
+
+  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown"> {
+    return this.client.probeInventoryFile?.(input) ?? "unknown";
   }
 
   async createDirectory(input: { name: string; parentId: string }): Promise<string> {

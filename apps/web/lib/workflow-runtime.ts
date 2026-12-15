@@ -3459,6 +3459,13 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
     if (schedule && deferClaims) await saveClaims();
     await repository.setSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY, new Date().toISOString());
     await pushNotificationsSince(repository, startedAt, { sweep: true });
+    // One bounded, host-only rotation a day. It does not hold a patrol lease,
+    // queue an acquisition, or cause a successful sweep to run a second time.
+    if (schedule && !isFakeWorkflowAdapter() && !isDemoMode() && await canManageCinema(DEFAULT_ACCOUNT_ID, repository).catch(() => false)) {
+      void import("./virtual-emby-backfill-runner")
+        .then(({ startVirtualEmbyBackfill }) => startVirtualEmbyBackfill(DEFAULT_ACCOUNT_ID, { dailyDate: claimDate }))
+        .catch(() => console.warn("[library] daily calibration unavailable"));
+    }
     return { outcomes: result };
   } catch (error) {
     // The sweep failed before completing — release THIS call's claims (keep the
@@ -3849,7 +3856,7 @@ export function createScanExecutorForStorage(storage: ConnectedStorage): Storage
       MEDIA_TRACK_115_MAX_API_CALLS: "2000",
     },
     ...(brand?.authKind === "token"
-      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
+      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider, { expectedEpoch: credentialEpoch(storage.payload) }) }
       : {}),
   });
 }

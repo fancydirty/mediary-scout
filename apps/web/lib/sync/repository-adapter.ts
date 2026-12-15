@@ -9,7 +9,7 @@ import {
   MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, CINEMA_KEY, readCinemaPolicy,
   type DrivePayload, type EpisodePayload, type LeaseGrant, type LeasePayload, type LocalSyncRecord, type ProgressPayload,
   type SyncApplyBatch, type SyncCheckpoint, type SyncCollection, type SyncEnvelope, type SyncPushReceipt,
-  type SyncStorageAdapter, type WorkspacePayload,
+  type SyncStorageAdapter, type WorkspacePayload, type SeasonPayload,
 } from "@media-track/workflow/sync";
 import { CONFIG_KEY, Projection, entity, isShareablePublicConnector, projectEpisodeChanges, wireHash } from "./projection";
 import { objectValue } from "./drive-policy";
@@ -153,6 +153,12 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
           projectionHash = payloadHash(payload);
           this.projection.apply("progress", { logicalKey: data.key, hlc: clock, deviceId: this.deviceId, deleted: false, payload }, data);
         }
+      } else if (data.coll === "season" && prev?.payload) {
+        // A later acquisition can replace the whole season record. Its folder
+        // belongs to the last epoch this device actually observed.
+        const epoch = (prev.payload as SeasonPayload).directoryEpoch;
+        const season = payload as SeasonPayload;
+        if (epoch && !season.directoryEpoch) payload = { ...season, directoryEpoch: epoch };
       } else if (data.coll === "episode") {
         payload = projectEpisodeChanges(payload as EpisodePayload, prev?.payload as EpisodePayload | null, clock);
       }

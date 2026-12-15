@@ -174,10 +174,20 @@ describe("getInProgressTitles", () => {
     expect((await episode())?.driveBadges?.map((badge) => [badge.fileId, badge.playable])).toEqual([
       ["same", true], ["alternate", true], ["legacy", true],
     ]);
+    // Only a verified inventory supersedes the other historic IDs.
+    await repo.upsertEpisodeCopies([{ ...row, fileIds: ["same", "alternate"], verifiedAt: NOW }]);
+    expect((await episode())?.driveBadges?.map(badge => badge.fileId)).toEqual(["same", "alternate"]);
     await repo.upsertEpisodeCopies([{ ...row, fileStatus: "missing_on_drive" }]);
     const missing = await episode();
     expect(missing?.embyItemId).toBeUndefined();
     expect(missing?.allMissingOnDrive).toBe(true);
+    expect((await hub.getLibraryWall()).find(t=>t.tmdbId===43)).toMatchObject({
+      obtainedEpisodes: 1, missingAiredCount: 1, state:"partial", airing:false,
+    });
+    expect((await hub.getTitleHubView(43))?.seasons[0]).toMatchObject({
+      obtainedCount:1, missingAiredCount:1,
+    });
+    expect((await repo.getTrackedSeasonState(tracked.id,scope))?.episodes[0]?.obtained).toBe(true);
     expect(missing?.driveBadges?.map((badge) => [badge.fileId, badge.playable, badge.fileStatus])).toEqual([
       ["same", false, "missing_on_drive"], ["alternate", false, "missing_on_drive"],
     ]);

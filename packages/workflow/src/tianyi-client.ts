@@ -20,9 +20,9 @@
 
 import { parseFiniteMetric } from "./domain.js";
 import type { DriveManualGet } from "./drive-http.js";
-import { withResponseBodyTimeout } from "./fetch-with-timeout.js";
+import { withResponseBodyTimeout, throwIfAborted } from "./fetch-with-timeout.js";
 import { hmacSha1HexUpper, randomUuid } from "./portable-bytes.js";
-import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
+import { confirmsFileAbsence, DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 import { assertSafeExternalHttpUrl } from "./safe-url.js";
 
 const WEB_BASE = "https://cloud.189.cn";
@@ -109,6 +109,7 @@ export interface TianyiHttpInit {
   method: "GET" | "POST";
   headers: Record<string, string>;
   body?: string;
+  signal?: AbortSignal;
 }
 
 export type TianyiFetch = (url: string, init: TianyiHttpInit) => Promise<{ status: number; text: string }>;
@@ -248,14 +249,22 @@ export class TianyiClient {
     path: string,
     retry: () => Promise<Record<string, unknown>>,
     retried: boolean,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
+    throwIfAborted(signal);
     const parsed = parseTianyiJson(res.text);
     // Fail LOUD on a non-JSON body (transient 502/429, WAF/gateway HTML page).
     // Never collapse null → {} → "res_code undefined = success", or an upstream
     // outage would masquerade as an empty directory / "分享为空" (the TMDB-outage
     // -as-empty bug this codebase was burned by). A valid JSON object with no
     // res_code is still treated as success below (some endpoints omit it).
-    if (parsed === null) {
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      if (res.status === 401) {
+        if (retried) throw new TianyiAuthError("TIANYI_AUTH_FAILED: HTTP 401");
+        await this.renewSession();
+        throwIfAborted(signal);
+        return retry();
+      }
       throw new Error(`TIANYI_HTTP_FAILED: status=${res.status} non-JSON body`);
     }
     const data = parsed as Record<string, unknown>;
@@ -264,12 +273,16 @@ export class TianyiClient {
     // 只读 res_code 会让 code=undefined → 错误对象被当空目录返回(fail-quiet)。两套 envelope 都读。
     const code = data["res_code"] ?? data["errorCode"];
     const message = String(data["res_message"] ?? data["errorMsg"] ?? "");
-    if (isSessionDead(code, message)) {
+    if (isSessionDead(code, message) || res.status === 401) {
       if (retried) {
         throw new TianyiAuthError(`TIANYI_AUTH_FAILED: ${message || "session invalid"}`);
       }
       await this.renewSession(); // 失败会抛 TianyiAuthError;getSessionForPC 重签当前 IP
+      throwIfAborted(signal);
       return retry();
+    }
+    if (res.status === 404 || res.status === 429 || res.status >= 500) {
+      throw new Error(`TIANYI_HTTP_FAILED: status=${res.status} ${message || res.text.slice(0, 120)}`);
     }
     // 非 2xx 且无可识别成功 envelope(code 仍 undefined/null)→ 失败 loud,
     // 绝不把 4xx 错误体当成空目录 [] 返回。放在 isSessionDead 之后,故 400 InvalidSessionKey 仍走自愈。
@@ -279,7 +292,7 @@ export class TianyiClient {
       );
     }
     if (code !== 0 && code !== undefined && code !== "0") {
-      throw new Error(`TIANYI_${path.replace(/[^a-z]/gi, "_")}_FAILED: res_code=${String(code)} ${message}`);
+      throw new TianyiApiError(path, String(code), message);
     }
     return data;
   }
@@ -472,57 +485,53 @@ export class TianyiClient {
    * arbitrary video sizes. Lazily fetches and persists `sessionSecret` via `renewSession()` when an
    * older stored credential lacks it.
    */
-  async getDownloadUrl(input: { fileId: string }): Promise<DriveDownloadLink> {
-    if (!this.sessionSecret) {
-      await this.renewSession();
-    }
-    if (!this.sessionSecret) {
-      throw new TianyiAuthError("TIANYI_DOWNLOAD_FAILED: sessionSecret unavailable after session renewal");
-    }
-    let data: Record<string, unknown>;
-    try {
-      data = await this.pcSignedGet("/getFileDownloadUrl.action", [
-        ["fileId", input.fileId],
-        ["dt", "3"],
-        ["flag", "1"],
-      ]);
-    } catch (error) {
-      if (isTianyiAuthError(error)) {
-        throw error;
-      }
-      if (
-        error instanceof Error &&
-        /FileNotFound|文件不存在|不存在|已删除|not\s*found/i.test(error.message)
-      ) {
-        throw new DriveFileNotFoundError("tianyi", input.fileId, error.message);
-      }
-      throw error;
-    }
-    const rawUrl = String(data["fileDownloadUrl"] ?? "").replace(/&amp;/g, "&").trim();
-    if (!rawUrl) {
-      throw new Error("TIANYI_DOWNLOAD_FAILED: response missing fileDownloadUrl");
-    }
-    const normalizedUrl = assertSafeExternalHttpUrl(
-      rawUrl.startsWith("http://") ? `https://${rawUrl.slice("http://".length)}` : rawUrl,
-      "TIANYI_DOWNLOAD_FAILED",
-    );
+  async getDownloadUrl(input: { fileId: string; signal?: AbortSignal }): Promise<DriveDownloadLink> {
+    const normalizedUrl = await this.resolveDownloadTicketUrl(input.fileId, input.signal);
     const finalUrl = assertSafeExternalHttpUrl(
       await this.resolveRedirect(normalizedUrl, { "User-Agent": USER_AGENT }),
       "TIANYI_DOWNLOAD_FAILED",
     );
-    return {
-      url: finalUrl,
-      headers: {},
-      supportsRedirect: true,
-      ttlMs: 10 * 60 * 1000,
-    };
+    return { url: finalUrl, headers: {}, supportsRedirect: true, ttlMs: 10 * 60 * 1000 };
+  }
+
+  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown"> {
+    throwIfAborted(input.signal);
+    const fileId = input.fileId.trim();
+    if (!fileId) return "unknown";
+    try {
+      await this.resolveDownloadTicketUrl(fileId, input.signal);
+      return "present";
+    } catch (error) {
+      if (input.signal?.aborted || isTianyiAuthError(error)) throw error;
+      if (error instanceof DriveFileNotFoundError) return "missing";
+      if (error instanceof TianyiApiError && !/频繁|TooMany|rate\s*limit|throttl|busy|系统繁忙/i.test(error.apiMessage) && !/TooMany|RateLimit/i.test(error.resCode)) {
+        return "unknown";
+      }
+      if (error instanceof Error && error.message.startsWith("TIANYI_DOWNLOAD_FAILED:")) return "unknown";
+      throw error;
+    }
+  }
+
+  private async resolveDownloadTicketUrl(fileId: string, signal?: AbortSignal): Promise<string> {
+    throwIfAborted(signal);
+    if (!this.sessionSecret) { await this.renewSession(); throwIfAborted(signal); }
+    if (!this.sessionSecret) throw new TianyiAuthError("TIANYI_DOWNLOAD_FAILED: sessionSecret unavailable after session renewal");
+    const data = await this.pcSignedGet("/getFileDownloadUrl.action", [["fileId", fileId], ["dt", "3"], ["flag", "1"]], false, signal).catch((error: unknown) => {
+      if (!isTianyiAuthError(error) && isTianyiFileNotFoundError(error)) throw new DriveFileNotFoundError("tianyi", fileId, error.message);
+      throw error;
+    });
+    const rawUrl = String(data["fileDownloadUrl"] ?? "").replace(/&amp;/g, "&").trim();
+    if (!rawUrl) throw new Error("TIANYI_DOWNLOAD_FAILED: response missing fileDownloadUrl");
+    return assertSafeExternalHttpUrl(rawUrl.startsWith("http://") ? `https://${rawUrl.slice("http://".length)}` : rawUrl, "TIANYI_DOWNLOAD_FAILED");
   }
 
   private async pcSignedGet(
     requestUri: string,
     params: Array<[string, string]>,
     retried = false,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
+    throwIfAborted(signal);
     const secret = this.sessionSecret ?? "";
     if (!secret) {
       throw new TianyiAuthError("TIANYI_DOWNLOAD_FAILED: sessionSecret missing for PC HMAC signing");
@@ -530,6 +539,7 @@ export class TianyiClient {
     const date = new Date().toUTCString();
     const signStr = `SessionKey=${this.sessionKey}&Operate=GET&RequestURI=${requestUri}&Date=${date}`;
     const signature = await hmacSha1HexUpper(secret, signStr);
+    throwIfAborted(signal);
     const q = new URLSearchParams(params);
     const res = await this.fetchImpl(`${API_BASE}${requestUri}?${q.toString()}`, {
       method: "GET",
@@ -541,8 +551,9 @@ export class TianyiClient {
         Accept: "application/json;charset=UTF-8",
         "User-Agent": USER_AGENT,
       },
+      ...(signal ? { signal } : {}),
     });
-    return this.unwrap(res, requestUri, () => this.pcSignedGet(requestUri, params, true), retried);
+    return this.unwrap(res, requestUri, () => this.pcSignedGet(requestUri, params, true, signal), retried, signal);
   }
 
   // ── 转存链(SHARE_SAVE) ───────────────────────────────────────────────────
@@ -753,6 +764,19 @@ export class TianyiClient {
     }
     throw new Error(`TIANYI_${type}_FAILED: 轮询超时(任务未完成)`);
   }
+}
+
+class TianyiApiError extends Error {
+  constructor(path: string, readonly resCode: string, readonly apiMessage: string) {
+    super(`TIANYI_${path.replace(/[^a-z]/gi, "_")}_FAILED: res_code=${resCode} ${apiMessage}`);
+    this.name = "TianyiApiError";
+  }
+}
+
+function isTianyiFileNotFoundError(error: unknown): error is TianyiApiError {
+  if (!(error instanceof TianyiApiError)) return false;
+  if (/^(?:404|429|ShareNotFound|FolderNotFound|UserNotFound|FileTooLarge|InvalidArgument|BadRequest|NoPermission|AccessDenied)$/i.test(error.resCode)) return false;
+  return confirmsFileAbsence(error.apiMessage) || (!error.apiMessage && /^(?:FileNotFound|FileNotExist)$/i.test(error.resCode));
 }
 
 // ── module helpers ──────────────────────────────────────────────────────────

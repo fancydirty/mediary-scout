@@ -1,5 +1,6 @@
 import type { LanguageModel } from "ai";
 import type { QueueClaimOptions, TrackedSeasonState, WorkflowRepository } from "./repository.js";
+import { currentEpisodeCodes, loadEpisodeCopies } from "./queries.js";
 import { claimNextQueuedRun } from "./repository.js";
 import type { AuditEvent, EpisodeState, TrackedSeason } from "./domain.js";
 import { syncSeasonAgainstMetadata } from "./season-sync.js";
@@ -280,7 +281,12 @@ export async function runQueuedReplaceRequest(
     }
     // A fill may have waited offline while another device acquired the episode.
     // Never turn a satisfied fill into a request to reject that new copy.
-    const alreadyHere = new Set(states.flatMap(s => s.episodes.filter(e => e.obtained).map(e => e.episodeCode)));
+    let alreadyHere = new Set<string>();
+    if (messages.some(m => isCueFill(m.id))) {
+      const titleStates = (await repository.listTrackedSeasonStates({ accountId: work.accountId, connectedStorageId: null }))
+        .filter(s => s.title.id === work.titleKey);
+      alreadyHere = currentEpisodeCodes(titleStates, await loadEpisodeCopies(repository, titleStates.map(s => s.season.id)));
+    }
     const outstanding = messages.filter(m => !isCueFill(m.id) || !m.episodeTags.every(tag => alreadyHere.has(tag)));
     if (messages.length && !outstanding.length) {
       await repository.finishUserMessages({ runId, reply: { runId, oldFiles: [], results: [] }, now: now() });

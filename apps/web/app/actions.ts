@@ -2077,22 +2077,22 @@ export interface VirtualEmbyBackfillActionResult {
  *  for the current account so pre-existing media appears in Virtual Emby (owner-only). */
 export async function startVirtualEmbyBackfillAction(): Promise<VirtualEmbyBackfillActionResult> {
   assertNotDemo();
-  if (resolveIsDesktop()) return { ok: false, message: "桌面端使用本机播放器。" };
   try {
     const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
     if (!(await resolveCurrentIsOwner())) {
-      return { ok: false, message: "请先登录后再触发历史片源索引。" };
+      return { ok: false, message: "请先登录后再校准片库。" };
     }
     const { after } = await import("next/server");
     const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const { startVirtualEmbyBackfill } = await import("../lib/virtual-emby-backfill-runner");
     const accountId = await requireAuthenticatedAccountId();
+    if (!await canManageCinema(accountId)) return { ok: false, message: CINEMA_MANAGED_MESSAGE };
     const snapshot = await startVirtualEmbyBackfill(accountId, {
       schedule: (task) => after(() => task),
     });
     return { ok: true, snapshot };
-  } catch (error) {
-    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  } catch {
+    return { ok: false, message: "暂时无法校准片库，请稍后重试。" };
   }
 }
 
@@ -2102,13 +2102,14 @@ export async function getVirtualEmbyBackfillStatusAction(): Promise<VirtualEmbyB
     const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const { getVirtualEmbyBackfillStatus } = await import("../lib/virtual-emby-backfill-runner");
     const accountId = await requireAuthenticatedAccountId();
+    if (!await canManageCinema(accountId)) return { ok: false, message: CINEMA_MANAGED_MESSAGE };
     const snapshot = await getVirtualEmbyBackfillStatus(accountId);
     if (snapshot.status === "completed") {
       revalidatePath("/settings");
       revalidatePath("/show/[tmdbId]", "page");
     }
     return { ok: true, snapshot };
-  } catch (error) {
-    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  } catch {
+    return { ok: false, message: "暂时无法校准片库，请稍后重试。" };
   }
 }

@@ -1,19 +1,13 @@
-/**
- * Per-account non-blocking background runner for Virtual Emby historical library backfill.
- *
- * Listing 100+ legacy `storageDirectoryId` folders across gently-paced cloud drives
- * takes ~30–90 seconds, which can approach reverse-proxy / Cloudflare Tunnel timeouts
- * if awaited inside a synchronous HTTP POST. This runner coordinates single-active-job
- * ownership via a fenced database compare-and-set lease (`leaseId`) in `account_settings`:
- * every acquisition, heartbeat/progress update, terminal write, and stale-lease recovery
- * executes through `compareAndSetAccountSetting` against the worker's last-owned JSON,
- * and a worker whose lease is lost aborts its scan immediately instead of overwriting a
- * newer job.
- */
-
+/** One account-wide job for manual, focused and scheduled library checks.
+ * The existing lease key also fences an older job during a rolling upgrade. */
 import { randomUUID } from "node:crypto";
 import {
-  backfillVirtualEmbyCopies,
+  calibrationInventory,
+  commitCalibration,
+  createLlmPlaybackIndexMapper,
+  createTmdbMetadataProvider,
+  planLibraryCalibration,
+  type CalibrationSummary,
   createAgentModel,
   llmConfigError,
   type PlaybackIndexDirectoryMapper,
@@ -25,9 +19,12 @@ import {
 import {
   createScanExecutorForStorage,
   getAccountScopedSettings,
+  getTmdbAccesses,
   getWorkflowRepository,
   resolveAgentModelConfig,
 } from "./workflow-runtime";
+import { isDemoMode } from "./demo-mode";
+import { canManageCinema } from "./sync/access";
 import { getVirtualEmbyCatalogCache } from "./virtual-emby-proxy";
 
 const BACKFILL_STATUS_SETTING_KEY = "virtual_emby_backfill_status";
@@ -42,7 +39,40 @@ const VALID_STATUSES = new Set<VirtualEmbyBackfillJobSnapshot["status"]>([
   "failed",
 ]);
 
+export type CalibrationMode = "daily" | "title" | "full";
+const modes = new Set(["daily", "title", "full"]);
+const dailyLimit = 24;
+
+function parseSummary(value: unknown): CalibrationSummary | undefined {
+  if (!value || typeof value !== "object") return;
+  const data = value as CalibrationSummary;
+  const { checked, folders, correctedFolders, indexed, removedFiles, reassigned, unresolved, uncertain, notes } =
+    data;
+  if (
+    ![checked, folders, correctedFolders, indexed, removedFiles, reassigned, unresolved, uncertain].every(
+      isNonNegSafeInt,
+    ) ||
+    !Array.isArray(notes) ||
+    !notes.every((v) => typeof v === "string")
+  )
+    return;
+  return {
+    checked,
+    folders,
+    correctedFolders,
+    indexed,
+    removedFiles,
+    reassigned,
+    unresolved,
+    uncertain,
+    notes: notes.slice(0, 50),
+  };
+}
+
 export interface VirtualEmbyBackfillJobSnapshot extends VirtualEmbyBackfillProgress {
+  mode?: CalibrationMode;
+  dailyDate?: string;
+  summary?: CalibrationSummary;
   status: "idle" | "running" | "completed" | "failed";
   leaseId: string | null;
   startedAt: string | null;
@@ -101,7 +131,12 @@ function getActiveAborts(): Set<AbortController> {
 }
 
 function cloneSnapshot(s: VirtualEmbyBackfillJobSnapshot): VirtualEmbyBackfillJobSnapshot {
-  return { ...s, errors: [...s.errors], failures: [...(s.failures ?? [])] };
+  return {
+    ...s,
+    errors: [...s.errors],
+    failures: [...(s.failures ?? [])],
+    ...(s.summary && { summary: { ...s.summary, notes: [...s.summary.notes] } }),
+  };
 }
 
 function isNonNegSafeInt(v: unknown): v is number {
@@ -159,13 +194,37 @@ function parsePersistedSnapshot(raw: string | null): VirtualEmbyBackfillJobSnaps
   const rawErrors = obj["errors"];
   if (!Array.isArray(rawErrors) || !rawErrors.every((e) => typeof e === "string")) return null;
   const rawFailures = obj["failures"];
-  const failureCodes = new Set(["auth_expired", "directory_missing", "naming_needs_model", "mapper_limit", "mapper_failed", "list_failed", "cancelled"]);
-  const failures = Array.isArray(rawFailures) && rawFailures.every((entry) => {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
-    const item = entry as Record<string, unknown>;
-    return typeof item.title === "string" && (item.seasonNumber === null || isNonNegSafeInt(item.seasonNumber)) && typeof item.driveLabel === "string" && typeof item.reasonCode === "string" && failureCodes.has(item.reasonCode) && typeof item.reason === "string";
-  }) ? rawFailures.slice(0, 50) as VirtualEmbyBackfillFailure[] : [];
+  const failureCodes = new Set([
+    "auth_expired",
+    "directory_missing",
+    "naming_needs_model",
+    "mapper_limit",
+    "mapper_failed",
+    "list_failed",
+    "cancelled",
+  ]);
+  const failures =
+    Array.isArray(rawFailures) &&
+    rawFailures.every((entry) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+      const item = entry as Record<string, unknown>;
+      return (
+        typeof item.title === "string" &&
+        (item.seasonNumber === null || isNonNegSafeInt(item.seasonNumber)) &&
+        typeof item.driveLabel === "string" &&
+        typeof item.reasonCode === "string" &&
+        failureCodes.has(item.reasonCode) &&
+        typeof item.reason === "string"
+      );
+    })
+      ? (rawFailures.slice(0, 50) as VirtualEmbyBackfillFailure[])
+      : [];
+  const mode = obj["mode"];
+  const summary = parseSummary(obj["summary"]);
   return {
+    ...(typeof mode === "string" && modes.has(mode) && { mode: mode as CalibrationMode }),
+    ...(typeof obj["dailyDate"] === "string" && { dailyDate: obj["dailyDate"] }),
+    ...(summary && { summary }),
     status: status as VirtualEmbyBackfillJobSnapshot["status"],
     leaseId,
     totalSeasons: obj["totalSeasons"],
@@ -192,9 +251,7 @@ function isFreshRunning(snapshot: VirtualEmbyBackfillJobSnapshot, nowMs: number)
   return nowMs - ts < STALE_RUNNING_MS;
 }
 
-export async function getVirtualEmbyBackfillStatus(
-  accountId: string,
-): Promise<VirtualEmbyBackfillJobSnapshot> {
+export async function getVirtualEmbyBackfillStatus(accountId: string): Promise<VirtualEmbyBackfillJobSnapshot> {
   const nowMs = Date.now();
   const local = getJobsMap().get(accountId);
   if (local && isFreshRunning(local, nowMs)) {
@@ -220,7 +277,7 @@ export async function getVirtualEmbyBackfillStatus(
       status: "failed",
       updatedAt: new Date(nowMs).toISOString(),
       finishedAt: new Date(nowMs).toISOString(),
-      fatalError: "上次历史片源索引因服务重启中断，可点击重新同步",
+      fatalError: "上次片库校准已中断，可重新校准。",
     };
     if (repository && persistedRaw !== null) {
       const wonRecovery = await repository
@@ -252,33 +309,19 @@ export async function startVirtualEmbyBackfill(
   accountId: string,
   options?: {
     scope?: VirtualEmbyBackfillScope;
+    dailyDate?: string;
     /** Optional lifecycle hook (e.g. Next.js `after()`) to register the background task
      *  with the server runtime so request teardown does not recycle the worker mid-scan. */
     schedule?: (task: Promise<void>) => void;
   },
 ): Promise<VirtualEmbyBackfillJobSnapshot> {
+  const repository = getWorkflowRepository();
+  if (isDemoMode() || !(await canManageCinema(accountId, repository))) throw new Error("请在影院主机上校准片库。");
   const jobs = getJobsMap();
   const nowMs = Date.now();
   const local = jobs.get(accountId);
   if (local && isFreshRunning(local, nowMs)) {
     return cloneSnapshot(local);
-  }
-
-  let repository: WorkflowRepository;
-  try {
-    repository = getWorkflowRepository();
-  } catch (error) {
-    const failedAt = new Date().toISOString();
-    const failed: VirtualEmbyBackfillJobSnapshot = {
-      ...IDLE_SNAPSHOT,
-      status: "failed",
-      startedAt: failedAt,
-      updatedAt: failedAt,
-      finishedAt: failedAt,
-      fatalError: error instanceof Error ? error.message : String(error),
-    };
-    jobs.set(accountId, failed);
-    return cloneSnapshot(failed);
   }
 
   const prevRaw = await repository.getAccountSetting(accountId, BACKFILL_STATUS_SETTING_KEY);
@@ -288,10 +331,14 @@ export async function startVirtualEmbyBackfill(
     return cloneSnapshot(persisted);
   }
 
+  if (options?.dailyDate && persisted?.dailyDate === options.dailyDate) return cloneSnapshot(persisted);
+  const dailyDate = options?.dailyDate ?? persisted?.dailyDate;
   const leaseId = randomUUID();
   const startedAt = new Date(nowMs).toISOString();
   const initial: VirtualEmbyBackfillJobSnapshot = {
     ...IDLE_SNAPSHOT,
+    mode: options?.dailyDate ? "daily" : options?.scope ? "title" : "full",
+    ...(dailyDate && { dailyDate }),
     status: "running",
     leaseId,
     startedAt,
@@ -359,6 +406,7 @@ export async function startVirtualEmbyBackfill(
           // Another worker took over the lease after a stall — abort immediately so we
           // never clobber the newer job's state.
           leaseLost = true;
+          if (jobs.get(accountId)?.leaseId === leaseId) jobs.delete(accountId);
           stopHeartbeat();
           scanAbort.abort(new Error("Backfill lease superseded by another worker"));
           return;
@@ -400,80 +448,123 @@ export async function startVirtualEmbyBackfill(
   }
 
   let lastPersistedMs = nowMs;
-  let mapper: PlaybackIndexDirectoryMapper | null = null;
-  try {
-    const config = await resolveAgentModelConfig(getAccountScopedSettings(accountId));
-    if (llmConfigError(config) === null && process.env.MEDIA_TRACK_AGENT_ADAPTER === "vercel-ai") {
-      const { createLlmPlaybackIndexMapper } = await import("@media-track/workflow");
-      mapper = createLlmPlaybackIndexMapper(createAgentModel(config));
+  const run = async () => {
+    if (!repository.readSyncProjection) throw new Error("Library transactions unavailable");
+    const busySeasons = async () =>
+      new Set(
+        (
+          await repository.listActiveWorkflowRuns({
+            accountId,
+            connectedStorageId: null,
+          })
+        ).map((s) => s.season.id),
+      );
+    const observed = await repository.readSyncProjection(accountId);
+    const { states, storages, copies } = calibrationInventory(observed, accountId);
+    if (!(await canManageCinema(accountId, repository))) throw new Error("Host changed");
+    const settings = getAccountScopedSettings(accountId, repository);
+    let mapper: PlaybackIndexDirectoryMapper | null = null;
+    // A scheduled rotation never invokes a paid mapper. Explicit repair jobs
+    // may reuse the same configured mapper as historical indexing.
+    if (!options?.dailyDate && process.env.MEDIA_TRACK_AGENT_ADAPTER === "vercel-ai") {
+      try {
+        const config = await resolveAgentModelConfig(settings);
+        if (llmConfigError(config) === null) mapper = createLlmPlaybackIndexMapper(createAgentModel(config));
+      } catch {
+        /* ambiguous names are reported as unresolved */
+      }
     }
-  } catch { mapper = null; }
-  const runTask: Promise<void> = backfillVirtualEmbyCopies({
-    ...(options?.scope ? { scope: options.scope } : {}),
-    mapper,
-    repository,
-    accountId,
-    createExecutor: createScanExecutorForStorage,
-    signal: scanAbort.signal,
-    onProgress: (p) => {
+    let metadata: ReturnType<typeof createTmdbMetadataProvider> | undefined;
+    const signal = scanAbort.signal;
+    const result = await planLibraryCalibration({
+      accountId,
+      states,
+      storages,
+      copies,
+      mapper,
+      signal,
+      now: startedAt,
+      busy: await busySeasons(),
+      ...(options?.scope && { scope: options.scope }),
+      ...(options?.dailyDate && {
+        rotation: { day: Math.floor(Date.parse(options.dailyDate) / 86400000), limit: dailyLimit },
+      }),
+      createReader: createScanExecutorForStorage,
+      aliases: async (id) => {
+        metadata ??= createTmdbMetadataProvider(await getTmdbAccesses(settings));
+        return metadata.getSeasonEpisodeAliases(id);
+      },
+      onProgress(scannedSeasons, totalSeasons) {
+        const current = jobs.get(accountId);
+        if (leaseLost || current?.leaseId !== leaseId || current.status !== "running") return;
+        const tickMs = Date.now();
+        const snapshot = { ...current, scannedSeasons, totalSeasons, updatedAt: new Date(tickMs).toISOString() };
+        jobs.set(accountId, snapshot);
+        if (tickMs - lastPersistedMs >= PROGRESS_PERSIST_INTERVAL_MS) {
+          lastPersistedMs = tickMs;
+          void fencePersist(snapshot);
+        }
+      },
+    });
+    signal.throwIfAborted();
+    const { summary, updates } = result;
+    stopHeartbeat();
+    await writeChain;
+    if (leaseLost) return;
+    if (updates.length) {
+      const success = await commitCalibration({
+        repo: repository,
+        accountId,
+        observed,
+        updates,
+        guard: { key: BACKFILL_STATUS_SETTING_KEY, value: lastOwnedJson },
+        canCommit: async () => {
+          const busy = await busySeasons();
+          return (
+            !updates.some((u) => busy.has(u.seasonId)) &&
+            (await canManageCinema(accountId, repository)) &&
+            !signal.aborted
+          );
+        },
+      });
+      if (!success) throw new Error("Library changed");
+      getVirtualEmbyCatalogCache().invalidate(accountId);
+    }
+    const finishedAt = new Date().toISOString();
+    await fencePersist(
+      {
+        ...initial,
+        status: "completed",
+        totalSeasons: result.total,
+        scannedSeasons: result.total,
+        indexedSeasons: new Set(updates.map((u) => u.seasonId)).size,
+        indexedEpisodes: summary.indexed,
+        failedSeasons: summary.uncertain,
+        summary,
+        updatedAt: finishedAt,
+        finishedAt,
+        durationMs: Date.now() - nowMs,
+      },
+      { terminal: true },
+    );
+  };
+  const runTask = run()
+    .catch(async () => {
+      stopHeartbeat();
       if (leaseLost) return;
+      const finishedAt = new Date().toISOString();
       const current = jobs.get(accountId);
-      if (!current || current.leaseId !== leaseId || current.status !== "running") return;
-      const tickMs = Date.now();
-      const updated: VirtualEmbyBackfillJobSnapshot = {
-        ...current,
-        ...p,
-        updatedAt: new Date(tickMs).toISOString(),
-        errors: [...p.errors],
-        failures: [...(p.failures ?? [])],
-      };
-      jobs.set(accountId, updated);
-      if (tickMs - lastPersistedMs >= PROGRESS_PERSIST_INTERVAL_MS) {
-        lastPersistedMs = tickMs;
-        void fencePersist(updated);
-      }
-    },
-  })
-    .then(async (result) => {
-      stopHeartbeat();
-      if (result.indexedEpisodes > 0) {
-        getVirtualEmbyCatalogCache().invalidate(accountId);
-      }
-      if (leaseLost) return;
-      const finishedAt = new Date().toISOString();
-      const finalSnapshot: VirtualEmbyBackfillJobSnapshot = {
-        status: result.cancelled ? "failed" : "completed",
-        leaseId,
-        totalSeasons: result.totalSeasons,
-        scannedSeasons: result.scannedSeasons,
-        indexedSeasons: result.indexedSeasons,
-        indexedEpisodes: result.indexedEpisodes,
-        skippedEmptySeasons: result.skippedEmptySeasons,
-        failedSeasons: result.failedSeasons,
-        errors: [...result.errors],
-        failures: [...(result.failures ?? [])],
-        startedAt,
-        updatedAt: finishedAt,
-        finishedAt,
-        durationMs: result.durationMs,
-        fatalError: result.cancelled ? "历史片源索引已被取消" : null,
-      };
-      await fencePersist(finalSnapshot, { terminal: true });
-    })
-    .catch(async (error) => {
-      stopHeartbeat();
-      if (leaseLost) return;
-      const finishedAt = new Date().toISOString();
-      const current = jobs.get(accountId)?.leaseId === leaseId ? jobs.get(accountId)! : initial;
-      const failedSnapshot: VirtualEmbyBackfillJobSnapshot = {
-        ...current,
-        status: "failed",
-        leaseId,
-        updatedAt: finishedAt,
-        finishedAt,
-        fatalError: error instanceof Error ? error.message : String(error),
-      };
-      await fencePersist(failedSnapshot, { terminal: true });
+      await fencePersist(
+        {
+          ...(current?.leaseId === leaseId ? current : initial),
+          status: "failed",
+          updatedAt: finishedAt,
+          finishedAt,
+          durationMs: Date.now() - nowMs,
+          fatalError: scanAbort.signal.aborted ? "片库校准已中断，原记录保留。" : "本次校准未能提交，请稍后重试。",
+        },
+        { terminal: true },
+      );
     })
     .finally(() => {
       stopHeartbeat();

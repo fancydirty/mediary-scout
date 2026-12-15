@@ -263,7 +263,7 @@ describe("typed joins", () => {
     verifiedAt: fc.constantFrom(null, "0010", "0020"), recordedAt: fc.constantFrom(null, "0000", "0015") });
   assertLaws("title", fc.record({ title: text, poster: text, aliases: fc.array(fc.string({ maxLength: 3 }), { maxLength: 3 }) }));
   assertLaws("season", fc.record({ latestAiredEpisode: fc.oneof(fc.nat(6), fc.constant(null)), totalEpisodes: fc.nat(10), status: text,
-    qualityPreference: text, latestAiredSource: text, storageDirectoryId: text }, { requiredKeys: ["totalEpisodes"] }));
+    qualityPreference: text, latestAiredSource: text, storageDirectoryId: text, directoryEpoch: fc.constantFrom("001", "002") }, { requiredKeys: ["totalEpisodes"] }));
   assertLaws("episode", fc.dictionary(fc.constantFrom("E01", "E02", "E03"), fc.record({
     status: fc.constantFrom("obtained" as const, "pending" as const, "missing" as const, "failed" as const), verifiedFileIds: files,
     copyEpoch: fc.nat(3), resetAt: fc.nat(5).map(n => h(n)), deleted: fc.boolean(),
@@ -281,6 +281,17 @@ describe("typed joins", () => {
   assertLaws("msg", fc.record({ status: fc.constantFrom("pending" as const, "processed" as const), content: text }));
   assertLaws("subtitle", fc.record({ sha256: fc.constantFrom("a".repeat(64), "b".repeat(64)), language: text }));
   assertLaws("setting", fc.record({ value: text }));
+
+  it("does not borrow an invalidated directory from old or concurrent episodes of metadata", () => {
+    fc.assert(fc.property(fc.nat(15), fc.stringMatching(/^[a-z]{2,9}$/), (n, folder) => {
+      const borrowed = env<SeasonPayload>({storageDirectoryId:folder, totalEpisodes:16}, n);
+      const clear = env<SeasonPayload>({storageDirectoryId:"",directoryEpoch:"001",totalEpisodes:12}, 5);
+      const merged = mergeSyncEnvelope("season",clear,borrowed);
+      expect(merged.payload).toMatchObject({storageDirectoryId:"",totalEpisodes:16});
+      const later = env<SeasonPayload>({storageDirectoryId:"real",directoryEpoch:"002"}, 18);
+      expect(mergeSyncEnvelope("season",merged,later).payload?.storageDirectoryId).toBe("real");
+    }), options);
+  });
 
   it("keeps title facets and season maxima while resolving independently stamped scalars", () => {
     const a = env<TitlePayload>({ title: "original", poster: "art", aliases: ["b", "a", "a"] }, 1);

@@ -618,6 +618,45 @@ async function resolvePrimaryDriveSeasonEpisodes(input: {
   });
 }
 
+function realDirId(dirId: string | undefined | null): string | undefined {
+  return typeof dirId === "string" && dirId.trim().length > 0 && !dirId.startsWith("__multi_") ? dirId : undefined;
+}
+
+async function resolvePersistedSeason(input: {
+  repository: WorkflowRepository;
+  accountId: string;
+  workflowRunId?: string;
+  connectedStorageId: string | null | undefined;
+  season: TrackedSeason;
+  multiDrive: boolean;
+  touched?: BridgedV2Result["touchedTargetDrives"];
+  movie?: boolean;
+  touchedDirId?: string | undefined;
+  existingState?: Awaited<ReturnType<WorkflowRepository["getTrackedSeasonState"]>> | undefined;
+  priorDirId?: string | undefined;
+}): Promise<TrackedSeason> {
+  const storageId =
+    input.connectedStorageId ??
+    (input.workflowRunId
+      ? ((await input.repository.getWorkflowRunSnapshot(input.workflowRunId, input.accountId))?.connectedStorageId ?? null)
+      : null);
+  const touchedEntry = storageId ? input.touched?.find((d) => d.storageId === storageId) : undefined;
+  const confirmed = input.multiDrive
+    ? realDirId(input.touchedDirId ?? (input.movie ? touchedEntry?.directoryIds[0] : touchedEntry?.seasonDirectoryIds[input.season.seasonNumber]))
+    : realDirId(input.season.storageDirectoryId);
+  if (confirmed) {
+    return confirmed === input.season.storageDirectoryId ? input.season : { ...input.season, storageDirectoryId: confirmed };
+  }
+  const state =
+    input.existingState !== undefined
+      ? input.existingState
+      : storageId
+        ? await input.repository.getTrackedSeasonState(input.season.id, { accountId: input.accountId, connectedStorageId: storageId })
+        : ((await input.repository.listTrackedSeasonStates(input.accountId)).find((s) => s.season.id === input.season.id && s.connectedStorageId === null) ?? null);
+  const kept = realDirId(state?.season.storageDirectoryId) ?? realDirId(input.priorDirId) ?? "";
+  return kept === input.season.storageDirectoryId ? input.season : { ...input.season, storageDirectoryId: kept };
+}
+
 async function persistSecondarySeasonDriveSnapshot(input: {
   repository: WorkflowRepository;
   accountId: string;
@@ -662,10 +701,10 @@ async function persistSecondarySeasonDriveSnapshot(input: {
     accountId: input.accountId,
     connectedStorageId: input.storageId,
     title: input.title,
-    season: {
-      ...input.seasonResult.season,
-      storageDirectoryId: input.seasonDirId,
-    },
+    season: await resolvePersistedSeason({
+      repository: input.repository, accountId: input.accountId, connectedStorageId: input.storageId,
+      season: input.seasonResult.season, multiDrive: true, touchedDirId: input.seasonDirId, existingState: input.existingDriveState,
+    }),
     workflowRun: {
       id: sideRunId,
       kind: "type2_init",
@@ -996,11 +1035,17 @@ async function persistSingleSeason(input: {
   repository: WorkflowRepository;
   accountId?: string;
   connectedStorageId?: string | null;
+  multiDrive?: boolean;
+  priorDirectoryId?: string;
   /** See recordTouchedSeasonCopies. */
   priorObtained?: ReadonlySet<string>;
 }): Promise<void> {
   const seasonResult = input.bridged.seasons[0]!;
   const accountId = input.accountId ?? DEFAULT_ACCOUNT_ID;
+  const primarySeason = await resolvePersistedSeason({
+    repository: input.repository, accountId, workflowRunId: input.workflowRun.id, connectedStorageId: input.connectedStorageId,
+    season: seasonResult.season, multiDrive: Boolean(input.multiDrive), touched: input.bridged.touchedTargetDrives, priorDirId: input.priorDirectoryId,
+  });
   const primaryStorageId =
     input.connectedStorageId ?? input.bridged.touchedTargetDrives?.[0]?.storageId ?? null;
   const getScans = createLazySeasonScans(
@@ -1039,7 +1084,7 @@ async function persistSingleSeason(input: {
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId !== undefined ? { connectedStorageId: input.connectedStorageId } : {}),
     title: input.title,
-    season: seasonResult.season,
+    season: primarySeason,
     workflowRun: {
       id: input.workflowRun.id,
       kind: input.kind,
@@ -1103,6 +1148,8 @@ export async function runType2InitializationV2AndPersist(
     repository: input.repository,
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId != null ? { connectedStorageId: input.connectedStorageId } : {}),
+    multiDrive: Boolean(input.drives?.length || bridged.touchedTargetDrives !== undefined),
+    priorDirectoryId: input.season.storageDirectoryId,
   });
   return bridged;
 }
@@ -1174,6 +1221,8 @@ export async function runType3MonitoringV2AndPersist(
     repository: input.repository,
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId != null ? { connectedStorageId: input.connectedStorageId } : {}),
+    multiDrive: Boolean(input.drives?.length || bridged.touchedTargetDrives !== undefined),
+    priorDirectoryId: input.season.storageDirectoryId,
     priorObtained: localObtained,
   });
   return bridged;
@@ -1253,6 +1302,7 @@ export async function runSeriesInitializationV2AndPersist(
   // records (the title-level run finished once).
   const finishedAt = now();
   const accountId = input.accountId ?? DEFAULT_ACCOUNT_ID;
+  const multiDrive = Boolean(input.drives?.length || bridged.touchedTargetDrives !== undefined);
   const primaryStorageId =
     input.connectedStorageId ?? bridged.touchedTargetDrives?.[0]?.storageId ?? null;
   // One record per season under `${runId}_s${n}`, mirroring the old series
@@ -1260,12 +1310,16 @@ export async function runSeriesInitializationV2AndPersist(
   // only (title-level), not duplicated across N season records.
   const allCopies: EpisodeCopy[] = [];
   const preparedSeasons: Array<{
-    seasonResult: BridgedV2Result["seasons"][number];
+    primarySeason: TrackedSeason;
     seasonRunId: string;
     primaryEpisodes: EpisodeState[];
   }> = [];
   for (const seasonResult of bridged.seasons) {
     const seasonRunId = `${input.workflowRun.id}_s${seasonResult.season.seasonNumber}`;
+    const primarySeason = await resolvePersistedSeason({
+      repository: input.repository, accountId, workflowRunId: seasonRunId, connectedStorageId: input.connectedStorageId,
+      season: seasonResult.season, multiDrive, touched: bridged.touchedTargetDrives,
+    });
     const getScans = createLazySeasonScans(
       bridged.touchedTargetDrives,
       seasonResult.season.seasonNumber,
@@ -1292,24 +1346,24 @@ export async function runSeriesInitializationV2AndPersist(
       ...(bridged.episodeBindings ? { bindings: new Map(bridged.episodeBindings.filter((binding) => binding.season === seasonResult.season.seasonNumber).map((binding) => [binding.code, binding])) } : {}),
     });
     allCopies.push(...copies);
-    preparedSeasons.push({ seasonResult, seasonRunId, primaryEpisodes });
+    preparedSeasons.push({ primarySeason, seasonRunId, primaryEpisodes });
   }
   const enrichedNotifications = appendMultiDriveBreakdownToNotifications(
     bridged.notifications,
     bridged.touchedTargetDrives,
     allCopies,
   );
-  for (const [index, { seasonResult, seasonRunId, primaryEpisodes }] of preparedSeasons.entries()) {
+  for (const [index, { primarySeason, seasonRunId, primaryEpisodes }] of preparedSeasons.entries()) {
     await input.repository.saveWorkflowRunSnapshot({
       ...(input.accountId ? { accountId: input.accountId } : {}),
       ...(input.connectedStorageId !== undefined ? { connectedStorageId: input.connectedStorageId } : {}),
       title: input.title,
-      season: seasonResult.season,
+      season: primarySeason,
       workflowRun: {
         id: seasonRunId,
         kind: "type1_package_init",
         status: bridged.status,
-        trackedSeasonId: seasonResult.season.id,
+        trackedSeasonId: primarySeason.id,
         startedAt: input.workflowRun.startedAt,
         finishedAt,
         auditEvents: index === 0 ? bridged.auditEvents : [],
@@ -1406,6 +1460,13 @@ export async function runReplaceRequestV2AndPersist(
     throw new Error(`REPLACE_LOCK_SEASON_MISSING: season ${input.lockSeasonNumber} is not among the run's seasons`);
   }
   const accountId = input.accountId ?? DEFAULT_ACCOUNT_ID;
+  const multiDrive = Boolean(input.drives?.length || bridged.touchedTargetDrives !== undefined);
+  const priorDirBySeason = new Map(input.seasons.map(({ season }) => [season.seasonNumber, season.storageDirectoryId]));
+  const primarySeasonOf = (seasonResult: BridgedV2Result["seasons"][number], runId: string) =>
+    resolvePersistedSeason({
+      repository: input.repository, accountId, workflowRunId: runId, connectedStorageId: input.connectedStorageId,
+      season: seasonResult.season, multiDrive, touched: bridged.touchedTargetDrives, priorDirId: priorDirBySeason.get(seasonResult.season.seasonNumber),
+    });
   const primaryStorageId =
     input.connectedStorageId ?? bridged.touchedTargetDrives?.[0]?.storageId ?? null;
   const owner = {
@@ -1457,10 +1518,11 @@ export async function runReplaceRequestV2AndPersist(
       priorObtained: heldBefore(seasonResult.season.seasonNumber),
       ...(seasonBindings ? { bindings: seasonBindings } : {}),
     });
+    const primarySeason = await primarySeasonOf(seasonResult, runId);
     await input.repository.saveWorkflowRunSnapshot({
       ...owner,
       title: input.title,
-      season: seasonResult.season,
+      season: primarySeason,
       workflowRun: {
         id: runId,
         kind: "replace_request",
@@ -1506,6 +1568,7 @@ export async function runReplaceRequestV2AndPersist(
     priorObtained: heldBefore(lock.season.seasonNumber),
     ...(lockBindings ? { bindings: lockBindings } : {}),
   });
+  const lockPrimarySeason = await primarySeasonOf(lock, input.workflowRun.id);
   const lockCopies = await recordTouchedSeasonCopies({
     repository: input.repository,
     accountId,
@@ -1532,7 +1595,7 @@ export async function runReplaceRequestV2AndPersist(
     (run, notifications) => ({
       ...owner,
       title: input.title,
-      season: lock.season,
+      season: lockPrimarySeason,
       workflowRun: {
         ...run,
         id: input.workflowRun.id,
@@ -2010,11 +2073,19 @@ export async function runMovieAcquisitionV2AndPersist(input: {
       body: n.report.status === "replaced" ? formatReportPushText(nextReport) : n.body,
     };
   });
+  const multiDriveMovie = Boolean(input.drives?.length || result.touchedTargetDrives !== undefined);
+  const movieSeasonOf = (storageId: string | null | undefined, multi: boolean, runId?: string, dirId?: string) =>
+    resolvePersistedSeason({
+      repository: input.repository, accountId, ...(runId ? { workflowRunId: runId } : {}), connectedStorageId: storageId,
+      season: result.season, multiDrive: multi, touched: touchedMovieDrives, movie: true, touchedDirId: dirId,
+    });
+  const primaryMovieSeason = await movieSeasonOf(input.connectedStorageId, multiDriveMovie, input.workflowRun.id);
   const persistSecondaryMovieAndCopies = async () => {
     if (!input.repository.upsertEpisodeCopies || !effectiveStorageId) return;
     if (obtainedMovie.length === 0) return;
     if (isReplaceRun && replacedMovieDriveIds.size === 0 && !replacedMovieResult) return;
     const finishedAt = now();
+    const secondarySeason = (storageId: string, dirId?: string) => movieSeasonOf(storageId, true, undefined, dirId);
     if (hasBoundMovieVideos && boundMovieGroups) {
       const copiesToUpsert: EpisodeCopy[] = [];
       const secondaryWrites: Array<Promise<void>> = [];
@@ -2025,15 +2096,13 @@ export async function runMovieAcquisitionV2AndPersist(input: {
         const movieDirId = touchedDrive?.directoryIds[0];
         if (input.connectedStorageId && storageId !== input.connectedStorageId) {
           const sideRunId = `${input.workflowRun.id}_drv_${storageId.slice(-8)}`;
+          const season = await secondarySeason(storageId, movieDirId);
           secondaryWrites.push(
             input.repository.saveWorkflowRunSnapshot({
               accountId,
               connectedStorageId: storageId,
               title: input.title,
-              season: {
-                ...result.season,
-                ...(movieDirId ? { storageDirectoryId: movieDirId } : {}),
-              },
+              season,
               workflowRun: {
                 id: sideRunId,
                 kind: input.userRequest ? "replace_request" : "movie_init",
@@ -2086,7 +2155,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
           accountId,
           connectedStorageId: fallbackStorageId,
           title: input.title,
-          season: result.season,
+          season: await secondarySeason(fallbackStorageId),
           workflowRun: {
             id: sideRunId,
             kind: input.userRequest ? "replace_request" : "movie_init",
@@ -2130,15 +2199,13 @@ export async function runMovieAcquisitionV2AndPersist(input: {
           : null);
       if (input.connectedStorageId && drive.storageId !== input.connectedStorageId) {
         const sideRunId = `${input.workflowRun.id}_drv_${drive.storageId.slice(-8)}`;
+        const season = await secondarySeason(drive.storageId, movieDirId);
         secondaryWrites.push(
           input.repository.saveWorkflowRunSnapshot({
             accountId,
             connectedStorageId: drive.storageId,
             title: input.title,
-            season: {
-              ...result.season,
-              ...(movieDirId ? { storageDirectoryId: movieDirId } : {}),
-            },
+            season,
             workflowRun: {
               id: sideRunId,
               kind: input.userRequest ? "replace_request" : "movie_init",
@@ -2180,7 +2247,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId !== undefined ? { connectedStorageId: input.connectedStorageId } : {}),
     title: input.title,
-    season: result.season,
+    season: primaryMovieSeason,
     workflowRun: {
       ...run,
       id: input.workflowRun.id,

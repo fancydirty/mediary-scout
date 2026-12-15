@@ -2,12 +2,49 @@ import { normalizeScope, type WorkflowScope } from "./workflow-scope.js";
 import {
   DEFAULT_ACCOUNT_ID,
   episodeNumberFromCode,
+  ownershipFileIds,
   type AirStatus,
   type CrossDriveEpisodeOwnership,
   type EpisodeState,
+  type EpisodeCopy,
   type MetadataStatus,
 } from "./domain.js";
-import type { WorkflowRepository } from "./repository.js";
+import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
+
+export async function loadEpisodeCopies(repository: WorkflowRepository, seasonIds: readonly string[]) {
+  const ids = [...new Set(seasonIds)];
+  if (ids.length === 0) return [];
+  if (repository.listEpisodeCopiesForSeasons) return repository.listEpisodeCopiesForSeasons(ids);
+  const list = repository.listEpisodeCopies?.bind(repository);
+  return list ? (await Promise.all(ids.map(list))).flat() : [];
+}
+
+/** Inventory for one title within the supplied drive scope. Historical
+ * acquisition still protects an unindexed episode from duplicate downloads,
+ * but cannot override a confirmed loss of its last physical copy. */
+export function currentEpisodeCodes(states: readonly TrackedSeasonState[], copies: readonly EpisodeCopy[]) {
+  const buckets = new Set(states.map(s => JSON.stringify([s.season.id, s.connectedStorageId])));
+  const unavailable = new Set<string>();
+  const present = new Set<string>();
+  const missing = new Set<string>();
+  const key = (id: string | null, code: string) => JSON.stringify([id, code]);
+  for (const copy of copies) {
+    if (!buckets.has(JSON.stringify([copy.trackedSeasonId, copy.storageId]))) continue;
+    if (copy.fileStatus === "missing_on_drive") {
+      unavailable.add(key(copy.storageId, copy.episodeCode));
+      missing.add(copy.episodeCode);
+    } else if (copy.fileIds.some(Boolean)) {
+      present.add(copy.episodeCode);
+    }
+  }
+  for (const state of states) {
+    for (const ep of state.episodes) {
+      if (!ep.obtained || unavailable.has(key(state.connectedStorageId, ep.episodeCode))) continue;
+      if (!missing.has(ep.episodeCode) || ep.verifiedFileIds.some(Boolean)) present.add(ep.episodeCode);
+    }
+  }
+  return present;
+}
 
 export type EpisodeDisplayState = "obtained" | "provider_ahead" | "missing_aired" | "unaired" | "unknown";
 
@@ -116,7 +153,7 @@ export async function getTrackedSeasonStatusView(input: {
         driveMap.set(ep.episodeCode, [
           {
             storageId: normalized.connectedStorageId,
-            fileIds: copy && copy.fileIds.length > 0 ? [...copy.fileIds] : [...ep.verifiedFileIds],
+            fileIds: ownershipFileIds(copy, ep),
             sizeBytes: copy?.sizeBytes ?? null,
             quality: copy?.quality ?? null,
             ...(copy?.fileStatus ? { fileStatus: copy.fileStatus } : {}),

@@ -4,6 +4,7 @@ import {
   DEFAULT_ACCOUNT_ID,
   assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
+  pruneMissingFile,
   compareEpisodeCodes,
   decodeTmdbEnrichmentRow,
   episodeNumberFromCode,
@@ -1605,6 +1606,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     const raced = new Error("Sync projection changed during reconciliation");
     try {
       return this.db.transaction(() => {
+        if (batch.guard && !this.db.prepare("SELECT 1 FROM account_settings WHERE account_id=? AND key=? AND value=?")
+          .get(batch.accountId, batch.guard.key, batch.guard.value)) throw raced;
         if (JSON.stringify(this.readSyncProjectionRows(batch.accountId)) !== JSON.stringify(batch.expected)) throw raced;
         for (const state of batch.states) {
           const { sql, values } = syncStateWriteStatement(state, true);
@@ -2309,56 +2312,19 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     verifiedAt: string;
   }): Promise<void> {
     this.db.transaction(() => {
-      const row = this.db
-        .prepare(
-          "SELECT file_ids FROM episode_copies WHERE tracked_season_id = ? AND episode_code = ? AND storage_id = ?",
-        )
-        .get(input.trackedSeasonId, input.episodeCode, input.storageId) as { file_ids: string } | undefined;
-      if (row) {
-        let fileIds: string[] = [];
-        try {
-          const parsed: unknown = JSON.parse(row.file_ids);
-          if (Array.isArray(parsed)) fileIds = parsed.map(String);
-        } catch {
-          fileIds = [];
-        }
-        if (fileIds.length > 0 && !fileIds.includes(input.fileId)) {
-          // Ignore stale/mismatched 404 after the copy was refreshed with a different fileId.
-          return;
-        }
-        if (fileIds.length > 1) {
-          const remaining = fileIds.filter((id) => id !== input.fileId);
-          if (remaining.length > 0) {
-            this.db
-              .prepare(
-                "UPDATE episode_copies SET file_ids = ?, verified_at = ? WHERE tracked_season_id = ? AND episode_code = ? AND storage_id = ?",
-              )
-              .run(
-                JSON.stringify(remaining),
-                input.verifiedAt,
-                input.trackedSeasonId,
-                input.episodeCode,
-                input.storageId,
-              );
-            return;
-          }
-        }
-      }
-      this.db
-        .prepare(
-          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
-            "VALUES (?, ?, ?, '[]', NULL, NULL, '', ?, 'missing_on_drive', ?, '[]', NULL) " +
-            "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
-            "file_status = 'missing_on_drive', verified_at = excluded.verified_at",
-        )
-        .run(
-          input.trackedSeasonId,
-          input.episodeCode,
-          input.storageId,
-          input.verifiedAt,
-          input.verifiedAt,
-        );
-    })();
+      const params = [input.trackedSeasonId, input.episodeCode, input.storageId];
+      const state = this.db.prepare("SELECT payload FROM episode_states WHERE tracked_season_id=? AND episode_code=? AND connected_storage_id=?")
+        .get(...params) as { payload: string } | undefined;
+      const row = this.db.prepare("SELECT file_ids, file_status, verified_at FROM episode_copies WHERE tracked_season_id=? AND episode_code=? AND storage_id=?")
+        .get(...params) as { file_ids: string; file_status: EpisodeCopyFileStatus; verified_at: string | null } | undefined;
+      const next = pruneMissingFile(row && { fileIds: JSON.parse(row.file_ids), fileStatus: row.file_status, verifiedAt: row.verified_at },
+        state && JSON.parse(state.payload), input.fileId);
+      if (!next) return;
+      this.db.prepare("INSERT INTO episode_copies (tracked_season_id,episode_code,storage_id,file_ids,file_status,verified_at,recorded_at,run_id) " +
+        "VALUES (?,?,?,?,?,?,?,'') ON CONFLICT (tracked_season_id,episode_code,storage_id) DO UPDATE SET " +
+        "file_ids=excluded.file_ids,file_status=excluded.file_status,verified_at=excluded.verified_at")
+        .run(...params, JSON.stringify(next.fileIds), next.fileStatus, input.verifiedAt, input.verifiedAt);
+    }).immediate();
   }
 
   async setEpisodeCopyFileStatus(input: {

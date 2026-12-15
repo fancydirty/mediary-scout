@@ -104,9 +104,13 @@ export class TianyiStorageExecutor implements StorageExecutor {
     return this.client.getSpace();
   }
 
-  async getDownloadUrl(input: { fileId: string; userAgent?: string }): Promise<DriveDownloadLink> {
+  async getDownloadUrl(input: { fileId: string; userAgent?: string; signal?: AbortSignal }): Promise<DriveDownloadLink> {
     // Tianyi CDN links are UA-agnostic (supportsRedirect=true); PC HMAC API requires Tianyi's fixed UA.
-    return this.client.getDownloadUrl({ fileId: input.fileId });
+    return this.client.getDownloadUrl({ fileId: input.fileId, ...(input.signal ? { signal: input.signal } : {}) });
+  }
+
+  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown"> {
+    return this.client.probeInventoryFile?.(input) ?? "unknown";
   }
 
   async createDirectory(input: { name: string; parentId: string }): Promise<string> {

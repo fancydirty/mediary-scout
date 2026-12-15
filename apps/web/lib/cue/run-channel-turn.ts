@@ -16,6 +16,8 @@ import { createHash } from "node:crypto";
 import { generateText, stepCountIs, type LanguageModel, type ModelMessage } from "ai";
 import {
   PLAYBACK_TICKS_PER_SECOND,
+  currentEpisodeCodes,
+  loadEpisodeCopies,
   buildReasoningProviderOptions,
   createAgentModel,
   isMeaningfulResumePosition,
@@ -228,16 +230,18 @@ async function loadLibraryForAccount(
   ]);
 
   const now = new Date().toISOString();
-  const byTitle = new Map<number, typeof states>();
+  const copies = await loadEpisodeCopies(repo, states.map(s => s.season.id));
+  const byTitle = new Map<string, typeof states>();
   for (const state of states) {
-    const list = byTitle.get(state.title.tmdbId) ?? [];
+    const list = byTitle.get(state.title.id) ?? [];
     list.push(state);
-    byTitle.set(state.title.tmdbId, list);
+    byTitle.set(state.title.id, list);
   }
 
   const posterEntries: CinemaPosterEntry[] = [];
-  for (const [tmdbId, titleStates] of byTitle) {
+  for (const titleStates of byTitle.values()) {
     const title = titleStates[0]!.title;
+    const tmdbId = title.tmdbId;
     let obtained = 0;
     let aired = 0;
     let total = 0;
@@ -255,12 +259,7 @@ async function loadLibraryForAccount(
       const seasonAired = Math.min(primary.season.latestAiredEpisode, primary.season.totalEpisodes);
       aired += seasonAired;
       total += primary.season.totalEpisodes;
-      const obtainedCodes = new Set<string>();
-      for (const s of seasonStates) {
-        for (const ep of s.episodes) {
-          if (ep.obtained) obtainedCodes.add(ep.episodeCode);
-        }
-      }
+      const obtainedCodes = currentEpisodeCodes(seasonStates, copies);
       obtained += obtainedCodes.size;
       const allAiredObtained =
         primary.season.totalEpisodes > 0 &&

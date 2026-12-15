@@ -27,6 +27,7 @@ import {
   episodePartsFromCode,
   formatByteSize,
   sortDrivesByOrder,
+  supersedesLegacyFiles,
   type EpisodeCopy,
   type EpisodeCopySubtitleFile,
   type LocalSubtitle,
@@ -956,18 +957,15 @@ async function loadAccountCatalog(
     episodeCode: string,
   ): PlayableCopy[] => {
     const seen = new Set<string>();
-    const tombstoned = new Set<string>();
+    const authoritativeDrives = new Set<string>();
     const out: PlayableCopy[] = [];
     const distinctSeasonIds = [...new Set(seasonStates.map((st) => st.season.id))];
 
     // 1. Explicit episode_copies rows across ALL tracked-season rows in the group
     for (const seasonIdKey of distinctSeasonIds) {
       for (const c of copiesBySeasonEp.get(`${seasonIdKey}::${episodeCode}`) ?? []) {
-        if (c.fileStatus === "missing_on_drive") {
-          tombstoned.add(`${seasonIdKey}::${c.storageId}`);
-          tombstoned.add(`*::${c.storageId}`);
-          continue;
-        }
+        if (supersedesLegacyFiles(c)) authoritativeDrives.add(c.storageId);
+        if (c.fileStatus === "missing_on_drive") continue;
         const storage = storagesById.get(c.storageId);
         if (!storage) continue;
         for (const fileId of c.fileIds) {
@@ -994,12 +992,7 @@ async function loadAccountCatalog(
     // 2. Fallback to episode_states.verifiedFileIds for pre-C8 legacy rows
     for (const st of seasonStates) {
       if (!st.connectedStorageId) continue;
-      if (
-        tombstoned.has(`${st.season.id}::${st.connectedStorageId}`) ||
-        tombstoned.has(`*::${st.connectedStorageId}`)
-      ) {
-        continue;
-      }
+      if (authoritativeDrives.has(st.connectedStorageId)) continue;
       const storage = storagesById.get(st.connectedStorageId);
       if (!storage) continue;
       const ep = st.episodes.find((e) => e.episodeCode === episodeCode);
@@ -1483,15 +1476,12 @@ async function loadPlayableCopiesForItem(
   }
 
   const seen = new Set<string>();
-  const tombstoned = new Set<string>();
+  const authoritativeCopies = new Set<string>();
   const out: PlayableCopy[] = [];
   for (const c of rawCopies) {
     if (!targetCodes.has(c.episodeCode)) continue;
-    if (c.fileStatus === "missing_on_drive") {
-      tombstoned.add(`${c.trackedSeasonId}::${c.episodeCode}::${c.storageId}`);
-      tombstoned.add(`*::${c.episodeCode}::${c.storageId}`);
-      continue;
-    }
+    if (supersedesLegacyFiles(c)) authoritativeCopies.add(`${c.episodeCode}::${c.storageId}`);
+    if (c.fileStatus === "missing_on_drive") continue;
     const storage = storagesById.get(c.storageId);
     if (!storage) continue;
     for (const fileId of c.fileIds) {
@@ -1519,12 +1509,7 @@ async function loadPlayableCopiesForItem(
     if (!storage) continue;
     for (const ep of st.episodes) {
       if (!ep.obtained || !targetCodes.has(ep.episodeCode)) continue;
-      if (
-        tombstoned.has(`${st.season.id}::${ep.episodeCode}::${st.connectedStorageId}`) ||
-        tombstoned.has(`*::${ep.episodeCode}::${st.connectedStorageId}`)
-      ) {
-        continue;
-      }
+      if (authoritativeCopies.has(`${ep.episodeCode}::${st.connectedStorageId}`)) continue;
       for (const fileId of ep.verifiedFileIds) {
         if (!fileId) continue;
         const dedupKey = `${storage.id}::${fileId}`;

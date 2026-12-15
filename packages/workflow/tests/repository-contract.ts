@@ -1,3 +1,4 @@
+import { commitCalibration } from "../src/calibration-store.js";
 import { describe, it, expect, afterEach } from "vitest";
 import {
   DuplicateUsernameError,
@@ -35,6 +36,83 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       opened.push(repo);
       return repo;
     }
+
+    if (name !== "InMemory") describe("library calibration snapshots", () => {
+      const accountId = "acct_default";
+      const guard = { key: "virtual_emby_backfill_status", value: "our-lease" };
+      async function seed() {
+        const repo = await fresh();
+        for (const id of ["a", "b"]) await repo.upsertConnectedStorage({
+          id, accountId, provider: "pan115", providerUid: id, label: id, payload: {},
+          createdAt: "2026-12-01T00:00:00Z", rootCid: "root", tvCid: "tv", moviesCid: "movie", animeCid: "anime",
+        });
+        const fixture = workflowPersistenceFixture();
+        fixture.episodes[0]!.obtained = true;
+        fixture.episodes[0]!.verifiedFileIds = [];
+        await repo.saveWorkflowRunSnapshot({ ...fixture, accountId, connectedStorageId: "a" });
+        await repo.setAccountSetting(accountId, guard.key, guard.value);
+        const observed = await repo.readSyncProjection!(accountId);
+        const copy = { trackedSeasonId: fixture.season.id, episodeCode: "S01E01", storageId: "b",
+          fileIds: ["919988877766655544"], recordedAt: "2026-12-05T00:00:00Z", sizeBytes: 2_500_000_000,
+          quality: null, runId: "real_original", fileStatus: "present" as const, verifiedAt: "2026-12-15T00:00:00Z" };
+        const updates = [{ seasonId: fixture.season.id, storageId: "b", directoryId: "right", copies: [copy] }];
+        return { repo, fixture, copy, updates, save: () => commitCalibration({ repo, accountId, observed, updates, guard }) };
+      }
+      it("prunes just one dead legacy file, retains a sibling and ignores a stale failure", async () => {
+        const {repo,fixture}=await seed();
+        const ep = fixture.episodes[0]!;
+        ep.verifiedFileIds=["dead","good"];
+        await repo.saveWorkflowRunSnapshot({...fixture,accountId,connectedStorageId:"a"});
+        const mark = (fileId:string) => repo.markEpisodeCopyFileMissing!({trackedSeasonId:fixture.season.id,
+          episodeCode:ep.episodeCode, storageId:"a",fileId,verifiedAt:"2026-12-15T12:00:00Z"});
+        await mark("unknown");
+        expect(await repo.listEpisodeCopies!(fixture.season.id)).toEqual([]);
+        await mark("dead");
+        await mark("dead");
+        const [survivor] = await repo.listEpisodeCopies!(fixture.season.id);
+        expect(survivor?.fileIds).toEqual(["good"]);
+        expect(survivor?.fileStatus ?? "present").toBe("present");
+        expect((await repo.readSyncProjection!(accountId)).episode_copies[0]?.file_status).toBe("present");
+        await mark("good");
+        expect(await repo.listEpisodeCopies!(fixture.season.id)).toMatchObject([{fileIds:["good"],fileStatus:"missing_on_drive"}]);
+        expect((await repo.listEpisodeStates(fixture.season.id,{accountId,connectedStorageId:"a"}))[0]?.obtained).toBe(true);
+      });
+      it("persists cross-drive evidence without inventing an acquisition or changing tracking history", async () => {
+        const { repo, fixture, copy, save } = await seed();
+        const before = await repo.readSyncProjection!(accountId);
+        await repo.setSetting("unrelated", "unchanged");
+        expect(await save()).toBe(true);
+        const states = await repo.listTrackedSeasonStates({ accountId, connectedStorageId: null });
+        expect(states).toHaveLength(2);
+        expect(states.find(s => s.connectedStorageId === "a")?.episodes).toEqual(fixture.episodes);
+        const other = states.find(s => s.connectedStorageId === "b")!;
+        expect(other.season.storageDirectoryId).toBe("right");
+        expect(other.episodes.filter(e => e.obtained).map(e => e.episodeCode)).toEqual(["S01E01"]);
+        const after = await repo.readSyncProjection!(accountId);
+        expect(after.playback_progress).toEqual(before.playback_progress);
+        expect(after.episode_copies).toHaveLength(1);
+        expect((await repo.listEpisodeCopies!(fixture.season.id))[0]!.fileIds).toEqual(copy.fileIds);
+        expect(await save()).toBe(false);
+        expect(await repo.getSetting("unrelated")).toBe("unchanged");
+      });
+      it("never writes through a superseded lease or stale drive binding", async () => {
+        const { repo, fixture, save } = await seed();
+        await repo.setAccountSetting(accountId, guard.key, "different-lease");
+        expect(await save()).toBe(false);
+        await repo.setAccountSetting(accountId, guard.key, guard.value);
+        await repo.upsertConnectedStorage({ id: "b", accountId, provider: "pan115", providerUid: "b",
+          tvCid: "new-tv", payload: {}, createdAt: "2026-12-01T00:00:00Z" });
+        expect(await save()).toBe(false);
+        expect(await repo.listEpisodeCopies!(fixture.season.id)).toEqual([]);
+      });
+      it("does not undo an untrack while cloud listings were in progress", async () => {
+        const { repo, fixture, save } = await seed();
+        await repo.untrackTitle(fixture.title.tmdbId, { accountId, connectedStorageId: "a" }, "tv");
+        expect(await save()).toBe(false);
+        expect(await repo.listEpisodeCopies!(fixture.season.id)).toEqual([]);
+        expect(await repo.listTrackedSeasonStates({accountId, connectedStorageId:null})).toEqual([]);
+      });
+    });
 
     it("reads only the current account's acquisition leases for activity polling", async () => {
       const repo = await fresh();

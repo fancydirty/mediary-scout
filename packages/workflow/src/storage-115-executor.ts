@@ -5,8 +5,9 @@ import type {
   TransferStatus,
   VerifiedFile,
 } from "./domain.js";
+import { throwIfAborted } from "./fetch-with-timeout.js";
 import { episodeCodeFromFileName } from "./episode-code.js";
-import { isPan115AuthError } from "./pan115-cookie-client.js";
+import { isPan115AuthError, type Pan115FileInfo } from "./pan115-cookie-client.js";
 import type { DriveDownloadLink, StorageExecutor, UnparsedVideoFile } from "./ports.js";
 
 /**
@@ -129,7 +130,8 @@ export interface Pan115StorageApi {
   deleteItems(input: { fileIds: string[] }): Promise<Pan115ActionResult>;
   renameFile(input: { fileId: string; newName: string }): Promise<Pan115ActionResult>;
   getSpace?(): Promise<{ totalBytes: number; usedBytes: number } | null>;
-  getDownloadUrl?(input: { fileId: string; userAgent?: string }): Promise<DriveDownloadLink>;
+  getFileInfo?(input: { fileId: string; signal?: AbortSignal }): Promise<Pan115FileInfo | null>;
+  getDownloadUrl?(input: { fileId: string; userAgent?: string; signal?: AbortSignal }): Promise<DriveDownloadLink>;
 }
 
 export interface Storage115ExecutorOptions {
@@ -499,12 +501,31 @@ export class Storage115Executor implements StorageExecutor {
     return this.callApi("getSpace", () => getSpace.call(this.api));
   }
 
-  async getDownloadUrl(input: { fileId: string; userAgent?: string }): Promise<DriveDownloadLink> {
+  async getDownloadUrl(input: { fileId: string; userAgent?: string; signal?: AbortSignal }): Promise<DriveDownloadLink> {
     const getDownloadUrl = this.api.getDownloadUrl;
     if (!getDownloadUrl) {
       throw new Error("PAN115_DOWNLOAD_UNSUPPORTED: storage api does not implement getDownloadUrl");
     }
     return this.callApi("getDownloadUrl", () => getDownloadUrl.call(this.api, input));
+  }
+
+  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown"> {
+    throwIfAborted(input.signal);
+    const fileId = input.fileId.trim();
+    const getFileInfo = this.api.getFileInfo;
+    if (!fileId || !getFileInfo) return "unknown";
+    try {
+      const info = await this.callApi("getFileInfo", () =>
+        getFileInfo.call(this.api, { fileId, ...(input.signal ? { signal: input.signal } : {}) }),
+      );
+      return info ? "present" : "missing";
+    } catch (error) {
+      if (input.signal?.aborted || isPan115AuthError(error) || error instanceof Pan115RiskControlError) throw error;
+      if (error instanceof Error && error.message.startsWith("PAN115_FILE_INFO_FAILED:") && !/频繁|阻断|安全威胁|风控|频控|繁忙|busy|rate\s*limit|too\s*many|throttl/i.test(error.message)) {
+        return "unknown";
+      }
+      throw error;
+    }
   }
 
   async createDirectory(input: { name: string; parentId: string }): Promise<string> {

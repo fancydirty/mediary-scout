@@ -642,6 +642,21 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
       ["drive", false],
       ["drive", false],
     ]);
+
+    // The skin and the playback bootstrap must agree on the physical count,
+    // even though the patrol history still knows both episodes were acquired.
+    mockEpisodeCopies[1]!.fileStatus = "missing_on_drive";
+    for (const intent of ["", "&intent=play"]) {
+      const reread = await GET(new NextRequest("http://localhost:3300/api/media/14223?t=anime" + intent), {
+        params: Promise.resolve({ tmdbId: "14223" }),
+      });
+      const data = await reread.json() as MediaSheetResponse;
+      expect(data.playbackIndex).toEqual({obtainedEpisodes:1,indexedEpisodes:1,unindexedEpisodes:0,repairable:false});
+      expect(data.view.kind === "tv" && data.view.seasons[0]?.obtainedCount).toBe(1);
+      expect(data.view.kind === "tv" && data.view.seasons[0]?.episodes[1]).toMatchObject({
+        obtained:true, sheetState:"missing_on_drive", allMissingOnDrive:true,
+      });
+    }
   });
 
   it("ranks all movie copies across episode codes, mints tokens, and keeps each stream's subtitles", async () => {

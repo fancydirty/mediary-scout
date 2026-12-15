@@ -120,6 +120,10 @@ export class QuarkStorageExecutor implements StorageExecutor {
     });
   }
 
+  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown"> {
+    return this.client.probeInventoryFile?.(input) ?? "unknown";
+  }
+
   async createDirectory(input: { name: string; parentId: string }): Promise<string> {
     const safeParentId = await this.assertWithinWriteScope(input.parentId, "create directory");
     // Find-or-create: seasons of one title initialize at different times and must

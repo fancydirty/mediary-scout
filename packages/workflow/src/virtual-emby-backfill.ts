@@ -32,12 +32,11 @@ import {
   MAX_VIRTUAL_EMBY_SUBTITLE_BYTES,
   videoStemMatchSuffix,
 } from "./virtual-emby-subtitles.js";
-import { verifyPlaybackIndexMappings, type PlaybackIndexDirectoryMapper, type PlaybackIndexDirectoryFile, type PlaybackIndexMapperInput } from "./playback-index-mapper.js";
+import { limitMapper, verifyPlaybackIndexMappings, type PlaybackIndexDirectoryMapper, type PlaybackIndexDirectoryFile, type PlaybackIndexMapperInput } from "./playback-index-mapper.js";
+import { selectCalibrationGroups, unresolvedEpisodes } from "./library-calibration.js";
 import { isBrandStorageAuthError } from "./storage-auth-error.js";
 
 const DEFAULT_PER_DRIVE_DELAY_MS = 150;
-const MAX_CONCURRENT_MAPPER_CALLS = 2;
-const MAX_MAPPER_CALLS = 120;
 const MAIN_VIDEO_THRESHOLD_BYTES = 100 * 1024 * 1024;
 const SAMPLE_FILTER_BYTES = 20 * 1024 * 1024;
 const BACKFILL_RUN_ID = "virtual_emby_backfill";
@@ -158,21 +157,22 @@ export function countUnindexedSeasonsFromLoadedData(
   storages: readonly ConnectedStorage[],
   existingCopies: readonly EpisodeCopy[],
 ): VirtualEmbyUnindexedCounts {
-  const candidates = selectCandidateSeasons(allStates, storages, existingCopies);
-  let unindexedMovies = 0;
-  let unindexedSeriesSeasons = 0;
-  for (const c of candidates) {
-    if (c.state.title.type === "movie") {
-      unindexedMovies += 1;
-    } else {
-      unindexedSeriesSeasons += 1;
-    }
+  const active = new Set(storages.filter(s => s.status === "active").map(s => s.id));
+  const groups = selectCalibrationGroups(allStates.filter(s => s.connectedStorageId && active.has(s.connectedStorageId)));
+  const copies = new Map<string, EpisodeCopy[]>();
+  for (const copy of existingCopies) {
+    if (!active.has(copy.storageId)) continue;
+    const rows = copies.get(copy.trackedSeasonId) ?? [];
+    rows.push(copy);
+    copies.set(copy.trackedSeasonId, rows);
   }
-  return {
-    unindexedSeasons: candidates.length,
-    unindexedMovies,
-    unindexedSeriesSeasons,
-  };
+  let unindexedMovies = 0, unindexedSeriesSeasons = 0;
+  for (const group of groups) {
+    if (!unresolvedEpisodes(group, copies.get(group[0]!.season.id) ?? []).size) continue;
+    if (group[0]!.title.type === "movie") unindexedMovies++;
+    else unindexedSeriesSeasons++;
+  }
+  return { unindexedSeasons: unindexedMovies + unindexedSeriesSeasons, unindexedMovies, unindexedSeriesSeasons };
 }
 
 async function loadCandidateSeasons(
@@ -209,28 +209,23 @@ async function loadCandidateSeasons(
   return scope ? selected.filter((candidate) => candidate.state.title.tmdbId === scope.tmdbId && candidate.state.title.type === scope.mediaType) : selected;
 }
 
-/** Fast DB-only count of legacy tracked seasons with a known `storageDirectoryId` on an active
- *  drive that have obtained episodes lacking `episode_copies` rows. */
+/** Count episodes without a usable reference across the whole library, once
+ * per season. A known deletion is not an indexing job. */
 export async function countUnindexedVirtualEmbySeasons(
   repository: WorkflowRepository,
   accountId: string,
   scope?: VirtualEmbyBackfillScope,
 ): Promise<VirtualEmbyUnindexedCounts> {
-  const candidates = await loadCandidateSeasons(repository, accountId, scope);
-  let unindexedMovies = 0;
-  let unindexedSeriesSeasons = 0;
-  for (const c of candidates) {
-    if (c.state.title.type === "movie") {
-      unindexedMovies += 1;
-    } else {
-      unindexedSeriesSeasons += 1;
-    }
-  }
-  return {
-    unindexedSeasons: candidates.length,
-    unindexedMovies,
-    unindexedSeriesSeasons,
-  };
+  const [all, storages] = await Promise.all([
+    repository.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
+    repository.listConnectedStorages(accountId),
+  ]);
+  const states = all.filter(s => !scope || (s.title.tmdbId === scope.tmdbId && s.title.type === scope.mediaType));
+  const ids=[...new Set(states.map(s=>s.season.id))];
+  const copies=repository.listEpisodeCopiesForSeasons
+    ? await repository.listEpisodeCopiesForSeasons(ids)
+    : (await Promise.all(ids.map(id=>repository.listEpisodeCopies?.(id) ?? []))).flat();
+  return countUnindexedSeasonsFromLoadedData(states,storages,copies);
 }
 
 function sortVideosDesc<T extends { id: string; sizeBytes: number }>(files: readonly T[]): T[] {
@@ -460,50 +455,6 @@ function delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
     };
     signal?.addEventListener("abort", onAbort, { once: true });
   });
-}
-
-/** Per-backfill semaphore; only model calls wait, not drive listings. A null result
- *  means the job-wide call budget has been exhausted. */
-function limitMapper(mapper: PlaybackIndexDirectoryMapper, signal?: AbortSignal) {
-  let calls = 0;
-  let active = 0;
-  const waiting = new Set<() => void>();
-  const hasBudget = () => calls < MAX_MAPPER_CALLS;
-  const run = async (mapperInput: PlaybackIndexMapperInput) => {
-    signal?.throwIfAborted();
-    if (!hasBudget()) return null;
-    if (active < MAX_CONCURRENT_MAPPER_CALLS) {
-      active += 1;
-    } else {
-      await new Promise<void>((resolve, reject) => {
-        const onAbort = () => {
-          waiting.delete(grant);
-          reject(signal?.reason);
-        };
-        const grant = () => {
-          signal?.removeEventListener("abort", onAbort);
-          resolve();
-        };
-        waiting.add(grant);
-        signal?.addEventListener("abort", onAbort, { once: true });
-      });
-    }
-    try {
-      signal?.throwIfAborted();
-      if (!hasBudget()) return null;
-      calls += 1;
-      return await mapper(mapperInput, signal);
-    } finally {
-      const next = waiting.values().next().value;
-      if (next) {
-        waiting.delete(next);
-        next(); // hand over the slot without creating a window for a newcomer to take it
-      } else {
-        active -= 1;
-      }
-    }
-  };
-  return { hasBudget, run };
 }
 
 /** Backfill `episode_copies` for legacy tracked seasons by listing each season's

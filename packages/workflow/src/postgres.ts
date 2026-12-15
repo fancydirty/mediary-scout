@@ -4,6 +4,7 @@ import {
   DEFAULT_ACCOUNT_ID,
   assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
+  pruneMissingFile,
   compareEpisodeCodes,
   decodeTmdbEnrichmentRow,
   episodeNumberFromCode,
@@ -1495,6 +1496,16 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+      if (batch.guard) {
+        const lease = await client.query(
+          "SELECT 1 FROM account_settings WHERE account_id = $1 AND key = $2 AND value = $3 FOR SHARE",
+          [batch.accountId, batch.guard.key, batch.guard.value],
+        );
+        if (lease.rowCount !== 1) {
+          await client.query("ROLLBACK");
+          return null;
+        }
+      }
       for (const table of syncProjectionTables) {
         const { rows } = await client.query(readSyncProjectionSql(table, "$1"), [batch.accountId]);
         if (JSON.stringify(rows) !== JSON.stringify(batch.expected[table])) {
@@ -2207,35 +2218,23 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   }): Promise<void> {
     await this.ensureSchema();
     await this.withTransaction(async (client) => {
-      const existing = await client.query<{ file_ids: unknown }>(
-        "SELECT file_ids FROM episode_copies WHERE tracked_season_id = $1 AND episode_code = $2 AND storage_id = $3 FOR UPDATE",
-        [input.trackedSeasonId, input.episodeCode, input.storageId],
-      );
-      const row = existing.rows[0];
-      if (row) {
-        const fileIds = Array.isArray(row.file_ids) ? row.file_ids.map(String) : [];
-        if (fileIds.length > 0 && !fileIds.includes(input.fileId)) {
-          // Ignore stale/mismatched 404 after the copy was refreshed with a different fileId.
-          return;
-        }
-        if (fileIds.length > 1) {
-          const remaining = fileIds.filter((id) => id !== input.fileId);
-          if (remaining.length > 0) {
-            await client.query(
-              "UPDATE episode_copies SET file_ids = $1::jsonb, verified_at = $2 WHERE tracked_season_id = $3 AND episode_code = $4 AND storage_id = $5",
-              [JSON.stringify(remaining), input.verifiedAt, input.trackedSeasonId, input.episodeCode, input.storageId],
-            );
-            return;
-          }
-        }
+      const params = [input.trackedSeasonId, input.episodeCode, input.storageId];
+      const state = await client.query<{payload: EpisodeState}>(
+        "SELECT payload FROM episode_states WHERE tracked_season_id=$1 AND episode_code=$2 AND connected_storage_id=$3 FOR SHARE", params);
+      const { rows } = await client.query<Pick<EpisodeCopy, "fileIds" | "fileStatus" | "verifiedAt">>(
+        'SELECT file_ids AS "fileIds", file_status AS "fileStatus", verified_at AS "verifiedAt" FROM episode_copies ' +
+        "WHERE tracked_season_id=$1 AND episode_code=$2 AND storage_id=$3 FOR UPDATE", params);
+      const next = pruneMissingFile(rows[0], state.rows[0]?.payload, input.fileId);
+      if (!next) return;
+      const values = [...params, JSON.stringify(next.fileIds), next.fileStatus, input.verifiedAt];
+      if (rows.length) {
+        await client.query("UPDATE episode_copies SET file_ids=$4::jsonb,file_status=$5,verified_at=$6 " +
+          "WHERE tracked_season_id=$1 AND episode_code=$2 AND storage_id=$3", values);
+      } else {
+        // A new acquisition may have won the race to create this row.
+        await client.query("INSERT INTO episode_copies (tracked_season_id,episode_code,storage_id,file_ids,file_status,verified_at,recorded_at,run_id) " +
+          "VALUES ($1,$2,$3,$4::jsonb,$5,$6,$6,'') ON CONFLICT DO NOTHING", values);
       }
-      await client.query(
-        "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-          "VALUES ($1, $2, $3, '[]'::jsonb, NULL, NULL, '', $4, 'missing_on_drive', $5) " +
-          "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
-          "file_status = 'missing_on_drive', verified_at = EXCLUDED.verified_at",
-        [input.trackedSeasonId, input.episodeCode, input.storageId, input.verifiedAt, input.verifiedAt],
-      );
     });
   }
 

@@ -1,4 +1,6 @@
 import { after, connection, NextResponse, type NextRequest } from "next/server";
+import { isSameOriginMutation } from "../../../../../lib/subtitle-api-auth";
+import { canManageCinema } from "../../../../../lib/sync/access";
 import { isDemoMode } from "../../../../../lib/demo-mode";
 import { getCurrentAccountId } from "../../../../../lib/workflow-runtime";
 import {
@@ -17,6 +19,9 @@ export async function POST(request: NextRequest, context: { params: Promise<{ tm
   const accountId = await getCurrentAccountId();
   if (!accountId || accountId === "acct_unauthenticated") {
     return NextResponse.json({ error: "请先登录" }, { status: 401, headers: { "Cache-Control": "no-store" } });
+  }
+  if (!isSameOriginMutation(request) || !await canManageCinema(accountId)) {
+    return NextResponse.json({ error: "请在影院主机上操作。" }, { status: 403, headers: { "Cache-Control": "no-store" } });
   }
   const { tmdbId: raw } = await context.params;
   if (!/^\d+$/.test(raw)) {
@@ -37,7 +42,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ tm
   const current = await getVirtualEmbyBackfillStatus(accountId);
   if (current.status === "running") {
     return NextResponse.json(
-      { error: "正在补建全库播放索引，完成后本片会一并处理", snapshot: current },
+      { error: "已有校准任务在进行中。", snapshot: current },
       { status: 409, headers: { "Cache-Control": "no-store" } },
     );
   }

@@ -3,6 +3,7 @@ import {
   DEFAULT_ACCOUNT_ID,
   assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
+  pruneMissingFile,
   compareEpisodeCodes,
   isStagingJanitorId,
   isUserVisibleNotificationKind,
@@ -376,6 +377,8 @@ export type SyncProjection = Record<SyncProjectionTable, SyncProjectionRow[]>;
 export interface SyncProjectionCommit {
   accountId: string;
   expected: SyncProjection;
+  /** Optional local operation lease, checked in the same transaction. Never replicated. */
+  guard?: { key: string; value: string };
   changes: readonly { table: SyncProjectionTable; before?: SyncProjectionRow; after?: SyncProjectionRow }[];
   states: readonly SyncStateWrite[];
 }
@@ -1762,29 +1765,13 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   }): Promise<void> {
     const key = this.episodeCopyKey(input.trackedSeasonId, input.episodeCode, input.storageId);
     const existing = this.episodeCopies.get(key);
-    if (existing && existing.fileIds.length > 0 && !existing.fileIds.includes(input.fileId)) {
-      // Ignore stale/mismatched 404 after the copy was refreshed with a different fileId.
-      return;
-    }
-    if (existing && existing.fileIds.length > 1) {
-      const remaining = existing.fileIds.filter((id) => id !== input.fileId);
-      if (remaining.length > 0) {
-        this.episodeCopies.set(
-          key,
-          this.normalizeEpisodeCopy(existing, existing.fileStatus, input.verifiedAt, {
-            fileIds: remaining,
-          }),
-        );
-        return;
-      }
-    }
-    await this.setEpisodeCopyFileStatus({
-      trackedSeasonId: input.trackedSeasonId,
-      episodeCode: input.episodeCode,
-      storageId: input.storageId,
-      fileStatus: "missing_on_drive",
-      verifiedAt: input.verifiedAt,
-    });
+    const ep = this.episodesBySeason.get(seasonScopeKey(input.trackedSeasonId, input.storageId))
+      ?.find(e => e.episodeCode === input.episodeCode);
+    const next = pruneMissingFile(existing, ep, input.fileId);
+    if (!next) return;
+    const base = existing ?? { trackedSeasonId: input.trackedSeasonId, episodeCode: input.episodeCode,
+      storageId: input.storageId, fileIds: [], quality: null, sizeBytes: null, runId: "", recordedAt: input.verifiedAt };
+    this.episodeCopies.set(key, this.normalizeEpisodeCopy({ ...base, ...next }, next.fileStatus, input.verifiedAt));
   }
 
   async setEpisodeCopyFileStatus(input: {

@@ -142,8 +142,7 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
   const accountId = await getCurrentAccountId();
   const windowSince = notificationWindowSince();
 
-  const [rawWall, inProgress, states, progressRows, storages, recentNotifications] = await Promise.all([
-    getLibraryWall(storageId),
+  const [inProgress, states, progressRows, storages, recentNotifications] = await Promise.all([
     getInProgressTitles(storageId),
     repository.listTrackedSeasonStates(scope),
     accountId && accountId !== "acct_unauthenticated" && repository.listPlaybackProgress
@@ -250,6 +249,7 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
       : Promise.resolve([]),
   ]);
 
+  const rawWall = await getLibraryWall(storageId, { states, copies: episodeCopies });
   const enrichmentByKey = new Map<string, { genres: string[]; runtimeMinutes: number | null }>();
   for (const rec of enrichmentRecords) {
     if (rec.seasonNumber !== 0 || !rec.titleData) continue;

@@ -83,6 +83,15 @@ export function isDriveFileNotFoundError(error: unknown): error is DriveFileNotF
   return error instanceof DriveFileNotFoundError;
 }
 
+/** A transport message or part of a sentence is not a file verdict. Only
+ * compare complete provider messages, after checking the API envelope. */
+export function confirmsFileAbsence(message: string): boolean {
+  const normalized = message.trim().toLowerCase().replace(/[.!。！]+$/, "");
+  return ["文件不存在", "文件已删除", "文件已被删除", "该文件不存在", "找不到文件",
+    "file not found", "file does not exist", "file not exist", "file deleted",
+    "file was deleted", "file has been deleted"].includes(normalized);
+}
+
 /** One active drive available to a unified multi-drive acquisition run, ordered by
  *  the user's preference (`drive_order` setting, falling back to `created_at`). */
 export interface AcquisitionDriveContext {
@@ -151,4 +160,6 @@ export interface StorageExecutor {
     userAgent?: string;
     signal?: AbortSignal;
   }): Promise<DriveDownloadLink>;
+  /** Read-only single-file inventory check when directory listing missed a known fileId. */
+  probeInventoryFile?(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown">;
 }

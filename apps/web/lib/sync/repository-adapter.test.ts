@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, PostgresWorkflowRepository, SqliteWorkflowRepository, saveLocalSubtitleFile, readLocalSubtitleFile,
+  commitCalibration, DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, PostgresWorkflowRepository, SqliteWorkflowRepository, saveLocalSubtitleFile, readLocalSubtitleFile,
   deleteLocalSubtitleFileAndRecord, type WorkflowRepository,
 } from "@media-track/workflow";
 import { deriveVaultKeys, generateMasterSyncKey, MediarySyncHttpClient, runSyncCycle } from "@media-track/workflow/sync";
@@ -357,6 +357,45 @@ describe("two SQLite replicas through the real Worker", () => {
     expect((await cycleA()).pushed).toBe(1);
     expect((await a.repo.getSyncStateRecord({ accountId, coll: "drive", logicalKey: "123:shared" }))!.envelopeJson).not.toContain("from-peer-a");
     expect((await b.repo.findConnectedStorageByUid("pan123", "shared"))!.payload).toEqual(ownToken);
+  });
+
+  it("a calibrated empty directory stays empty on both replicas after a stale metadata edit", async () => {
+    const { a, b, cycleA, cycleB } = await setupSync();
+    const seasonId = title.id + "_s1";
+    await a.repo.upsertConnectedStorage({accountId,id:"first",provider:"pan115",providerUid:"first",
+      payload:{cookie:"UID=first"},createdAt:now});
+    await a.repo.upsertConnectedStorage({accountId,id:"second",provider:"quark",providerUid:"second",
+      payload:{cookie:"__puus=second"},createdAt:now});
+    seedSeason(a.sql,seasonId,"first");
+    const episode = { episodeCode:"S01E01",obtained:true,verifiedFileIds:[],title:"first",trackedSeasonId:seasonId };
+    a.sql.prepare("INSERT INTO episode_states VALUES (?, ?, ?, ?)").run(seasonId,"first",episode.episodeCode, JSON.stringify(episode));
+    await a.repo.upsertPlaybackProgress(watch);
+    await cycleA(); await cycleB();
+    const guard={key:"virtual_emby_backfill_status",value:"local-only"};
+    await a.repo.setAccountSetting(accountId,guard.key,guard.value);
+    const observed=await a.repo.readSyncProjection(accountId);
+    const copy={trackedSeasonId:seasonId,storageId:"second",episodeCode:episode.episodeCode,recordedAt:now,
+      verifiedAt:"2026-12-15T11:12:00.000Z",sizeBytes:1234,quality:null,runId:"original",fileIds:[longestId],fileStatus:"present" as const};
+    expect(await commitCalibration({accountId,repo:a.repo,observed,guard,updates:[
+      {seasonId,storageId:"first",directoryId:"",copies:[]},
+      {seasonId,storageId:"second",directoryId:"folder",copies:[copy]},
+    ]})).toBe(true);
+    await cycleA();
+    // A metadata change on B still includes the wrong folder that A just disowned.
+    b.sql.prepare("UPDATE tracked_seasons SET payload=json_set(payload, '$.latestAiredEpisode', 3)").run();
+    await cycleB(); await cycleA(); await cycleB();
+    for (const side of [a,b]) {
+      const first=await side.repo.findConnectedStorageByUid("pan115","first");
+      const second=await side.repo.findConnectedStorageByUid("quark","second");
+      const rows=await side.repo.listTrackedSeasonStates(accountId);
+      expect(rows.find(s=>s.connectedStorageId===first?.id)?.season.storageDirectoryId).toBe("");
+      expect(rows.find(s=>s.connectedStorageId===second?.id)?.season.storageDirectoryId).toBe("folder");
+      expect(await side.repo.listEpisodeCopies(seasonId)).toMatchObject([{storageId:second?.id,fileIds:[longestId]}]);
+      expect(await side.repo.listPlaybackProgress(accountId)).toMatchObject([{positionTicks:watch.positionTicks,played:true}]);
+    }
+    expect(await b.repo.getAccountSetting(accountId,guard.key)).toBeNull();
+    expect((await cycleA()).pushed).toBe(0);
+    expect((await cycleB()).pushed).toBe(0);
   });
 
   it("bumps and persists a copy epoch when an obtained episode replaces verified files", async () => {

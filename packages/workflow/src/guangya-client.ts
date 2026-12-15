@@ -1,7 +1,7 @@
 import { parseFiniteMetric } from "./domain.js";
-import { fetchWithTimeout } from "./fetch-with-timeout.js";
+import { fetchWithTimeout, throwIfAborted } from "./fetch-with-timeout.js";
 import { base64UrlDecodeToUtf8, randomUuid } from "./portable-bytes.js";
-import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
+import { confirmsFileAbsence, DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 import { assertSafeExternalHttpUrl } from "./safe-url.js";
 
 /**
@@ -371,31 +371,8 @@ export class GuangYaClient {
 
   /** Resolve a direct CDN download URL for a 光鸭 file id (`POST /nd.bizuserres.s/v1/get_res_download_url`).
    *  Rides `postAPI`, so expired access tokens auto-refresh once and persist via `onTokensRefreshed`. */
-  async getDownloadUrl(input: { fileId: string }): Promise<DriveDownloadLink> {
-    let data: unknown;
-    try {
-      data = await this.postAPI("/nd.bizuserres.s/v1/get_res_download_url", { fileId: input.fileId });
-    } catch (error) {
-      if (isGuangYaAuthError(error)) {
-        throw error;
-      }
-      if (
-        error instanceof Error &&
-        /文件不存在|不存在|已删除|not\s*found|deleted|\bcode=(?:143|203|204|404)\b/i.test(error.message)
-      ) {
-        throw new DriveFileNotFoundError("guangya", input.fileId, error.message);
-      }
-      throw error;
-    }
-    const rawUrl =
-      stringValue(recordValue(data, "signedURL")) ||
-      stringValue(recordValue(data, "signedUrl")) ||
-      stringValue(recordValue(data, "downloadUrl")) ||
-      stringValue(recordValue(data, "url"));
-    if (!rawUrl) {
-      throw new Error("GUANGYA_DOWNLOAD_FAILED: response missing signedURL/downloadUrl");
-    }
-    const url = assertSafeExternalHttpUrl(rawUrl, "GUANGYA_DOWNLOAD_FAILED");
+  async getDownloadUrl(input: { fileId: string; signal?: AbortSignal }): Promise<DriveDownloadLink> {
+    const { url, data } = await this.resolveSignedDownload(input.fileId, input.signal);
     const fileName = stringValue(recordValue(data, "fileName"));
     const fileSize = numberValue(recordValue(data, "fileSize"));
     const urlDurationSec = numberValue(recordValue(data, "urlDuration"));
@@ -413,22 +390,57 @@ export class GuangYaClient {
     };
   }
 
+  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown"> {
+    throwIfAborted(input.signal);
+    const fileId = input.fileId.trim();
+    if (!fileId) return "unknown";
+    try {
+      await this.resolveSignedDownload(fileId, input.signal);
+      return "present";
+    } catch (error) {
+      if (input.signal?.aborted || isGuangYaAuthError(error)) throw error;
+      if (error instanceof DriveFileNotFoundError) return "missing";
+      if (error instanceof GuangYaApiError && !/频繁|rate\s*limit|too\s*many|throttl|busy|系统繁忙/i.test(error.apiMessage)) return "unknown";
+      if (error instanceof Error && error.message.startsWith("GUANGYA_DOWNLOAD_FAILED:")) return "unknown";
+      throw error;
+    }
+  }
+
+  private async resolveSignedDownload(fileId: string, signal?: AbortSignal): Promise<{ url: string; data: Record<string, unknown> }> {
+    throwIfAborted(signal);
+    const data = await this.postAPI("/nd.bizuserres.s/v1/get_res_download_url", { fileId }, "initial", undefined, signal).catch((error: unknown) => {
+      if (!isGuangYaAuthError(error) && isGuangYaFileNotFoundError(error)) throw new DriveFileNotFoundError("guangya", fileId, error.message);
+      throw error;
+    });
+    if (!isRecord(data) || recordValue(data, "resType") === 2) throw new Error("GUANGYA_DOWNLOAD_FAILED: unexpected non-file data payload");
+    const returnedId = stringValue(recordValue(data, "fileId"));
+    if (returnedId && returnedId !== fileId) throw new Error("GUANGYA_DOWNLOAD_FAILED: response fileId mismatch");
+    const rawUrl = stringValue(recordValue(data, "signedURL")) || stringValue(recordValue(data, "signedUrl")) || stringValue(recordValue(data, "downloadUrl")) || stringValue(recordValue(data, "url"));
+    if (!rawUrl) throw new Error("GUANGYA_DOWNLOAD_FAILED: response missing signedURL/downloadUrl");
+    return { url: assertSafeExternalHttpUrl(rawUrl, "GUANGYA_DOWNLOAD_FAILED"), data };
+  }
+
   /**
    * POST to the api host with Bearer + Did + Dt:4. On 401 or HTTP 200 with
    * business auth code 110/117/118 (once) refresh and retry. Success =
    * `msg===""||msg==="success"`; otherwise throw (GuangYaAuthError on auth
    * failure, plain Error otherwise) carrying the server msg.
    */
-  private async postAPI(path: string, body: unknown, attempt: GuangYaAttempt = "initial", envelope?: { top?: unknown }): Promise<unknown> {
+  private async postAPI(path: string, body: unknown, attempt: GuangYaAttempt = "initial", envelope?: { top?: unknown }, signal?: AbortSignal): Promise<unknown> {
+    throwIfAborted(signal);
     const response = await this.fetchImpl(`${API_HOST}${path}`, {
       method: "POST",
       headers: this.apiHeaders(),
       body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
     });
+    throwIfAborted(signal);
+    let parseFailed = false;
     const json = (await response.json().catch((error: unknown) => {
-      if (error instanceof SyntaxError) return {};
+      if (error instanceof SyntaxError) { parseFailed = true; return {}; }
       throw error;
     })) as unknown;
+    throwIfAborted(signal);
     if (envelope) envelope.top = json;
     const numericCode = parseEnvelopeCode(recordValue(json, "code"));
     const authExpired =
@@ -440,14 +452,22 @@ export class GuangYaClient {
           `GUANGYA_AUTH_FAILED: ${response.status === 401 ? "401" : `code=${numericCode}`} after refresh (${path})`,
         );
       }
-      return this.postAPI(path, body, await this.refreshTokens(attempt === "initial"), envelope);
+      const nextAttempt = await this.refreshTokens(attempt === "initial");
+      throwIfAborted(signal);
+      return this.postAPI(path, body, nextAttempt, envelope, signal);
     }
     const msg = stringValue(recordValue(json, "msg"));
+    const codeSuffix = numericCode !== null && numericCode !== 0 ? ` code=${numericCode}` : "";
+    if (parseFailed || !isRecord(json) || Array.isArray(json) || (!("code" in json) && !("msg" in json) && !("data" in json))) {
+      throw new Error(`GUANGYA_HTTP_FAILED: ${path} status=${response.status} non-JSON or empty envelope`);
+    }
+    if (response.status === 404 || response.status === 429 || response.status >= 500) {
+      throw new Error(`GUANGYA_HTTP_FAILED: ${path} status=${response.status}${codeSuffix} msg=${msg}`);
+    }
     if (response.ok && (numericCode === null || numericCode === 0) && (msg === "" || msg.toLowerCase() === "success")) {
       return recordValue(json, "data");
     }
-    const codeSuffix = numericCode !== null && numericCode !== 0 ? ` code=${numericCode}` : "";
-    throw new Error(`GUANGYA_API_FAILED: ${path} status=${response.status}${codeSuffix} msg=${msg}`);
+    throw new GuangYaApiError(path, response.status, numericCode, msg);
   }
 
   /**
@@ -645,6 +665,21 @@ function numberValue(value: unknown): number {
     return Number.isFinite(parsed) ? parsed : 0;
   }
   return 0;
+}
+
+class GuangYaApiError extends Error {
+  constructor(path: string, readonly status: number, readonly code: number | null, readonly apiMessage: string) {
+    super(`GUANGYA_API_FAILED: ${path} status=${status}${code !== null && code !== 0 ? ` code=${code}` : ""} msg=${apiMessage}`);
+    this.name = "GuangYaApiError";
+  }
+}
+
+const GUANGYA_NON_MISSING_CODES = new Set([110, 112, 117, 118, 200, 201, 203, 204, 209, 403, 404, 429]);
+
+function isGuangYaFileNotFoundError(error: unknown): error is GuangYaApiError {
+  if (!(error instanceof GuangYaApiError) || error.status < 200 || error.status >= 300) return false;
+  if (error.code !== null && GUANGYA_NON_MISSING_CODES.has(error.code)) return false;
+  return confirmsFileAbsence(error.apiMessage) || (!error.apiMessage && error.code === 143);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

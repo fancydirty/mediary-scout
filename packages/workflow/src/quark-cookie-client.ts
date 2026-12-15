@@ -17,8 +17,8 @@
  */
 
 import { parseFiniteMetric } from "./domain.js";
-import { withResponseBodyTimeout } from "./fetch-with-timeout.js";
-import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
+import { withResponseBodyTimeout, throwIfAborted } from "./fetch-with-timeout.js";
+import { confirmsFileAbsence, DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 
 /** The per-brand half of the family protocol: everything that actually differs. */
 export interface CloudDriveProfile {
@@ -228,6 +228,26 @@ export class QuarkCookieClient {
     };
   }
 
+  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown"> {
+    throwIfAborted(input.signal);
+    const fileId = input.fileId.trim();
+    if (!fileId) return "unknown";
+    try {
+      const data = unwrap(await this.getJson("/1/clouddrive/file/info", [["fid", fileId]], input.signal), this.errCode("FILE_INFO_FAILED"));
+      throwIfAborted(input.signal);
+      if (!isRecord(data) || stringValue(recordValue(data, "fid")) !== fileId) return "unknown";
+      if (recordValue(data, "trashed") === true || recordValue(data, "in_trash") === true) return "missing";
+      return recordValue(data, "dir") === true ? "unknown" : "present";
+    } catch (error) {
+      if (input.signal?.aborted || isQuarkAuthError(error)) throw error;
+      if (isFamilyNotFoundError(error)) return "missing";
+      if (error instanceof QuarkApiError && error.code !== 429 && !/频繁|rate\s*limit|too\s*many|throttl|busy|系统繁忙/i.test(error.apiMessage)) {
+        return "unknown";
+      }
+      throw error;
+    }
+  }
+
   async createFolder(input: { name: string; parentId: string }): Promise<string> {
     const response = await this.postJson("/1/clouddrive/file", {
       pdir_fid: input.parentId,
@@ -381,6 +401,7 @@ export class QuarkCookieClient {
    *    bare players get 403/412, so `supportsRedirect` is `false` (served via Range proxy).
    */
   async getDownloadUrl(input: { fileId: string; signal?: AbortSignal }): Promise<DriveDownloadLink> {
+    throwIfAborted(input.signal);
     const downloadUserAgent = this.profile.downloadUserAgent ?? this.profile.userAgent;
     const { body, setCookies } = await this.fetchDownloadResponse(
       `${this.profile.baseUrl}/1/clouddrive/file/download?${this.profile.query}`,
@@ -394,27 +415,21 @@ export class QuarkCookieClient {
         ...(input.signal ? { signal: input.signal } : {}),
       },
     );
+    throwIfAborted(input.signal);
     let data: unknown;
     try {
       data = unwrap(body, this.errCode("DOWNLOAD_FAILED"));
     } catch (error) {
-      if (isQuarkAuthError(error)) {
-        throw error;
-      }
-      if (isFamilyNotFoundError(error)) {
-        throw new DriveFileNotFoundError(
-          this.profile.key,
-          input.fileId,
-          error instanceof Error ? error.message : String(error),
-        );
+      if (!isQuarkAuthError(error) && isFamilyNotFoundError(error)) {
+        throw new DriveFileNotFoundError(this.profile.key, input.fileId, error instanceof Error ? error.message : String(error));
       }
       throw error;
     }
     const items = Array.isArray(data) ? data.filter(isRecord) : isRecord(data) ? [data] : [];
     const first = items[0];
-    if (!first) {
-      throw new DriveFileNotFoundError(this.profile.key, input.fileId, "empty download response");
-    }
+    if (!first) throw new Error(`${this.errCode("DOWNLOAD_FAILED")}: empty download response`);
+    const returnedFid = stringValue(recordValue(first, "fid"));
+    if (returnedFid && returnedFid !== input.fileId) throw new Error(`${this.errCode("DOWNLOAD_FAILED")}: response fid mismatch`);
     const url = stringValue(recordValue(first, "download_url"));
     if (!url) {
       throw new Error(`${this.errCode("DOWNLOAD_FAILED")}: response missing download_url`);
@@ -497,7 +512,7 @@ export class QuarkCookieClient {
     throw new Error(`${this.errCode("LIST_PAGE_LIMIT")}: ${path} exceeded ${MAX_AUTO_LIST_PAGES} pages`);
   }
 
-  private async getJson(path: string, params: Array<[string, string]>): Promise<unknown> {
+  private async getJson(path: string, params: Array<[string, string]>, signal?: AbortSignal): Promise<unknown> {
     const query = new URLSearchParams(this.profile.query);
     for (const [key, value] of params) {
       query.set(key, value);
@@ -505,6 +520,7 @@ export class QuarkCookieClient {
     return this.fetchJson(`${this.profile.baseUrl}${path}?${query.toString()}`, {
       method: "GET",
       headers: this.headers(),
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -622,9 +638,18 @@ export function mergeCookies(baseCookie: string, setCookies: readonly string[]):
   return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
 }
 
+class QuarkApiError extends Error {
+  constructor(genericPrefix: string, readonly code: number, readonly apiMessage: string) {
+    super(`${genericPrefix}: code=${code} ${apiMessage}`);
+    this.name = "QuarkApiError";
+  }
+}
+
+const FAMILY_NON_MISSING_CODES = new Set([31001, 32003, 23000, 23008, 23018, 404, 429, 41006, 41011, 41027, 41031]);
+
 function isFamilyNotFoundError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return /\bcode=(?:41008|41002|23000|23001)\b|file\s*not\s*found|文件不存在|已删除/i.test(error.message);
+  if (!(error instanceof QuarkApiError) || FAMILY_NON_MISSING_CODES.has(error.code)) return false;
+  return confirmsFileAbsence(error.apiMessage) || (!error.apiMessage && error.code === 41008);
 }
 
 function defaultFetchJson(url: string, init: QuarkHttpInit): Promise<unknown> {
@@ -635,11 +660,20 @@ async function readQuarkJson(response: Response): Promise<unknown> {
   // Quark returns its {code:31001} auth body WITH HTTP 401, so parse the JSON
   // regardless of status — the code (not the HTTP status) is the real signal.
   const text = await response.text();
+  let parsed: unknown;
   try {
-    return JSON.parse(text) as unknown;
+    parsed = JSON.parse(text) as unknown;
   } catch {
+    if (response.status === 401) throw new QuarkAuthError("QUARK_AUTH_FAILED: HTTP 401", 401);
     throw new Error(`QUARK_HTTP_FAILED: ${response.status}`);
   }
+  if (response.status === 401 && (!isRecord(parsed) || !Number.isFinite(numberValue(parsed["code"])))) {
+    throw new QuarkAuthError("QUARK_AUTH_FAILED: HTTP 401", 401);
+  }
+  if (response.status === 404 || response.status === 429 || response.status >= 500) {
+    throw new Error(`QUARK_HTTP_FAILED: ${response.status}`);
+  }
+  return parsed;
 }
 
 /**
@@ -648,17 +682,24 @@ async function readQuarkJson(response: Response): Promise<unknown> {
  * generic Error carrying the server message (fail-loud — never a silent success).
  */
 function unwrap(response: unknown, genericPrefix: string): unknown {
-  const code = numberValue(recordValue(response, "code"));
-  if (code === 0) {
-    return recordValue(response, "data");
+  if (!isRecord(response) || Array.isArray(response)) throw new Error(`${genericPrefix}: malformed response`);
+  const status = response["status"];
+  if (status === 404 || status === 429 || (typeof status === "number" && status >= 500)) {
+    throw new Error(`${familyOf(genericPrefix)}_HTTP_FAILED: ${String(status)}`);
   }
+  const code = numberValue(recordValue(response, "code"));
+  if (!Number.isFinite(code)) {
+    if (status === 401) throw new QuarkAuthError(`${familyOf(genericPrefix)}_AUTH_FAILED: HTTP 401`, 401);
+    throw new Error(`${genericPrefix}: missing numeric code`);
+  }
+  if (code === 0) return recordValue(response, "data");
   const message = responseMessage(response);
   if (isAuthFailure(code, message)) {
     // One class for the whole family (see CloudDriveAuthError). The prefix's brand
     // half carries into the message, so logs read UC_AUTH_FAILED on a UC drive.
     throw new QuarkAuthError(`${familyOf(genericPrefix)}_AUTH_FAILED: ${message}`, code);
   }
-  throw new Error(`${genericPrefix}: code=${code} ${message}`);
+  throw new QuarkApiError(genericPrefix, code, message);
 }
 
 /** "QUARK_SHARE_SAVE_FAILED" → "QUARK" (the brand half of an error code). */

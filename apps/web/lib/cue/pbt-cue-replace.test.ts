@@ -84,6 +84,30 @@ describe("Cue only checks resources", () => {
     });
 });
 describe("Cue episode replacement", () => {
+  it("an explicit fill can restore a deleted episode, while an inquiry and a late copy never dispatch", async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 11 }), fc.boolean(), async (episodeNumber, restored) => {
+      const repo = await library();
+      const code = episodeCode(2, episodeNumber);
+      const trackedSeasonId = title.id + "_s2";
+      const target = { tmdbId: title.tmdbId, mediaType: title.type, seasonNumber: 2, episodeNumber };
+      await repo.setEpisodeCopyFileStatus({ trackedSeasonId, storageId: "cs_2", episodeCode: code,
+        verifiedAt: createdAt, fileStatus: "missing_on_drive" });
+      const provider = new FakeResourceProvider({ keywordResults: { [title.title]: [] } });
+      expect(await checkCueResources({ repo, accountId, target, provider })).toMatchObject({ obtained: false, playable: false });
+      expect(await repo.listActiveWorkflowRuns(scope)).toHaveLength(0);
+      if (restored) {
+        await repo.upsertEpisodeCopies([{ storageId: "cs_2", trackedSeasonId, episodeCode: code, fileIds: ["restored"],
+          fileStatus: "present", quality: null, sizeBytes: 100, runId: "restore", recordedAt: createdAt }]);
+      }
+      const action = await executeCueAction({ accountId, scope, input: { ...input, ...target, fillMissing: true } });
+      expect(action.status).toBe(restored ? "already_tracked" : "queued");
+      const messages = await repo.listUserMessages({ accountId, drive: "cs_2", titleKey: title.id });
+      expect(messages).toMatchObject(restored ? [] : [{ id: expect.stringMatching(/^msg_cue_fill_/), episodeTags: [code] }]);
+      const episode = (await repo.getTrackedSeasonState(trackedSeasonId, scope))?.episodes.find(e => e.episodeCode === code);
+      expect(episode?.obtained).toBe(true);
+    }), { examples: [[2, false], [2, true]], numRuns: 8 });
+  });
+
   it("keeps season identity across drives and retries, without changing inventory", async () => {
     await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 11 }), async episodeNumber => {
       const repo = await library();

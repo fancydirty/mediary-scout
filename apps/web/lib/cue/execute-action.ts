@@ -4,6 +4,8 @@ import type { LanguageModel } from "ai";
 import {
   MUSE_TOOL_CALL_SETTING_PREFIX,
   createAgentModel,
+  currentEpisodeCodes,
+  loadEpisodeCopies,
   createSubtitleProviderFromConfig,
   episodeCode,
   hasAnySubtitleSource,
@@ -528,14 +530,16 @@ async function performMuseAction(
       }
       const tag = episodeCode(seasonNumber, n);
       label += `第 ${seasonNumber} 季第 ${n} 集`;
-      if (fill && states.some(row => row.episodes.some(e => e.episodeCode === tag && e.obtained))) {
+      const season = states.filter(row => row.season.seasonNumber === seasonNumber);
+      const copies = await loadEpisodeCopies(repo, season.map(s => s.season.id));
+      if (fill && currentEpisodeCodes(season, copies).has(tag)) {
         return { ok: true, status: "already_tracked", httpStatus: 200, message: `${label}已在片库，没重复获取。` };
       }
       // The first drive holding this show can be a different one from the drive
       // holding this episode. Never broaden a stale or ambiguous selection.
-      const matches = works.filter(candidate => states.some(row =>
-        row.season.seasonNumber === seasonNumber && userMessageDrive(row.connectedStorageId) === candidate.drive &&
-        row.episodes.some(e => e.episodeCode === tag && (fill ? !e.obtained : e.obtained))));
+      const matches = works.filter(candidate => season.some(row =>
+        userMessageDrive(row.connectedStorageId) === candidate.drive &&
+        row.episodes.some(e => e.episodeCode === tag) && (fill || currentEpisodeCodes([row], copies).has(tag))));
       if (!matches.length) return { ok: false, status: "not_obtained", httpStatus: 409, message: `${label}在当前网盘没有可替换的版本。` };
       if (matches.length > 1) return { ok: false, status: "ambiguous_drive", httpStatus: 409, message: `${label}在多个网盘里都有，想换哪一个？` };
       work = matches[0];

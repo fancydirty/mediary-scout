@@ -22,9 +22,9 @@
 
 import { parseFiniteMetric } from "./domain.js";
 import type { DriveManualGet } from "./drive-http.js";
-import { withResponseBodyTimeout } from "./fetch-with-timeout.js";
+import { withResponseBodyTimeout, throwIfAborted } from "./fetch-with-timeout.js";
 import { base64UrlDecodeToUtf8, crc32, utf8Encode } from "./portable-bytes.js";
-import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
+import { confirmsFileAbsence, DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 import { assertSafeExternalHttpUrl } from "./safe-url.js";
 export { crc32 } from "./portable-bytes.js";
 
@@ -148,6 +148,7 @@ export type Pan123Fetch = (
     body?: string;
     timeoutMs?: number;
     redirect?: "follow" | "manual";
+    signal?: AbortSignal;
   },
 ) => Promise<{
   status: number;
@@ -216,8 +217,10 @@ export class Pan123Client {
       /** Pre-serialised JSON body (bigint-safe numeric ids spliced in). Wins over `body`. */
       rawBody?: string;
       timeoutMs?: number;
+      signal?: AbortSignal;
     },
   ): Promise<Record<string, unknown>> {
+    throwIfAborted(init.signal);
     const u = new URL(API_BASE + path);
     for (const [k, v] of Object.entries(init.query ?? {})) {
       if (v != null) {
@@ -240,6 +243,7 @@ export class Pan123Client {
           "user-agent": "Mozilla/5.0",
         },
         ...(init.timeoutMs !== undefined ? { timeoutMs: init.timeoutMs } : {}),
+        ...(init.signal ? { signal: init.signal } : {}),
         ...(init.rawBody !== undefined
           ? { body: init.rawBody }
           : init.body !== undefined
@@ -247,6 +251,7 @@ export class Pan123Client {
             : {}),
       });
     } catch (error) {
+      if (init.signal?.aborted) throw error;
       // A bare "The operation was aborted due to timeout" reads like the LLM timed out
       // (《出入平安》 2026-09-24: 123's API hung for hours and the user suspected the
       // model). Name the brand + host + path; keep the original message (the transient
@@ -262,26 +267,21 @@ export class Pan123Client {
       Object.defineProperty(wrapped, "cause", { value: error, configurable: true, writable: true });
       throw wrapped;
     }
+    throwIfAborted(init.signal);
     const parsed = parsePan123Json(res.text);
     // Fail LOUD on a non-JSON body (WAF/gateway/challenge HTML, transient 5xx) —
     // never null→{}→code=0=空成功, or an upstream outage / GFW block masquerades as
     // an empty directory / 「分享已失效」 (the TMDB-outage-as-empty 病, 天翼血泪).
     // ⚠️ Not gated on HTTP status: challenge pages ship HTTP 200 + HTML.
-    if (parsed === null || typeof parsed !== "object") {
-      throw new Error(`PAN123_HTTP_FAILED: status=${res.status} non-JSON body`);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed) || (parsed as Record<string, unknown>)["code"] === undefined) {
+      if (res.status === 401) throw new Pan123AuthError("PAN123_AUTH_FAILED: HTTP 401");
+      throw new Error(`PAN123_HTTP_FAILED: status=${res.status} ${isPlainRecord(parsed) ? "missing code" : "non-JSON body"}`);
     }
     const data = parsed as Record<string, unknown>;
-    // 123 每个 web 响应都带 code;缺 code = 非正常响应(不是 code:0 空成功)→ fail loud。
-    if (data["code"] === undefined) {
-      throw new Error(`PAN123_HTTP_FAILED: status=${res.status} missing code`);
-    }
     const code = numOf(data["code"]);
-    if (PAN123_AUTH_CODES.has(code)) {
-      throw new Pan123AuthError(`PAN123_AUTH_FAILED: ${strOf(data["message"])}`);
-    }
-    if (code !== 0) {
-      throw new Error(`PAN123_FAILED(${path}): code=${code} ${strOf(data["message"])}`);
-    }
+    if (PAN123_AUTH_CODES.has(code)) throw new Pan123AuthError(`PAN123_AUTH_FAILED: ${strOf(data["message"])}`);
+    if (res.status === 404 || res.status === 429 || res.status >= 500) throw new Error(`PAN123_HTTP_FAILED: status=${res.status}`);
+    if (code !== 0) throw new Pan123ApiError(path, code, strOf(data["message"]));
     return data;
   }
 
@@ -672,7 +672,7 @@ export class Pan123Client {
 
   /** Fetch file metadata (`POST /b/api/file/info`) with bigint-safe numeric FileId.
    *  Returns null when the file does not exist or is in the recycle bin (`Trashed === 1`). */
-  async getFileInfo(fileId: string): Promise<Pan123FileInfo | null> {
+  async getFileInfo(fileId: string, opts?: { signal?: AbortSignal }): Promise<Pan123FileInfo | null> {
     let resp: Record<string, unknown>;
     try {
       resp = await this.signed("/file/info", {
@@ -681,6 +681,7 @@ export class Pan123Client {
           { fileIdList: [{ FileId: numericIdPlaceholder(fileId) }] },
           [fileId],
         ),
+        ...(opts?.signal ? { signal: opts.signal } : {}),
       });
     } catch (error) {
       if (isPan123AuthError(error)) {
@@ -712,8 +713,8 @@ export class Pan123Client {
         `PAN123_FILE_INFO_FAILED: response FileId mismatch (expected ${fileId}, got ${returnedId || "empty"})`,
       );
     }
-    const trashed = numOf(first["Trashed"] ?? first["trashed"]);
-    if (trashed === 1) {
+    const rawTrashed = first["Trashed"] ?? first["trashed"];
+    if (rawTrashed === true || numOf(rawTrashed) === 1) {
       return null;
     }
     return {
@@ -726,14 +727,33 @@ export class Pan123Client {
     };
   }
 
+  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown"> {
+    throwIfAborted(input.signal);
+    const fileId = input.fileId.trim();
+    if (!/^(?:0|[1-9]\d*)$/.test(fileId)) return "unknown";
+    try {
+      const info = await this.getFileInfo(fileId, input.signal ? { signal: input.signal } : undefined);
+      return !info ? "missing" : info.type === 1 ? "unknown" : "present";
+    } catch (error) {
+      if (input.signal?.aborted || isPan123AuthError(error)) throw error;
+      if (error instanceof Pan123ApiError) {
+        if (error.code === 100011 || error.code === 429 || /请勿频繁操作|频繁|rate\s*limit|too\s*many|busy|系统繁忙/i.test(error.apiMessage)) throw error;
+        return "unknown";
+      }
+      if (error instanceof Error && error.message.startsWith("PAN123_FILE_INFO_FAILED:")) return "unknown";
+      throw error;
+    }
+  }
+
   /**
    * Resolve a direct CDN download URL for a 123Pan file id.
    * Live-verified 2026-11-28: `file/info` → `file/download_info` → base64-unwrap `?params=`
    * → single manual-redirect GET yields a clean CDN URL playable via bare HTTP 302 (no cookies,
    * any player User-Agent).
    */
-  async getDownloadUrl(input: { fileId: string }): Promise<DriveDownloadLink> {
-    const info = await this.getFileInfo(input.fileId);
+  async getDownloadUrl(input: { fileId: string; signal?: AbortSignal }): Promise<DriveDownloadLink> {
+    const sig = input.signal ? { signal: input.signal } : {};
+    const info = await this.getFileInfo(input.fileId, sig);
     if (!info) {
       throw new DriveFileNotFoundError("pan123", input.fileId);
     }
@@ -753,6 +773,7 @@ export class Pan123Client {
           },
           [info.fileId],
         ),
+        ...sig,
       });
     } catch (error) {
       if (isPan123AuthError(error)) {
@@ -869,11 +890,17 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+class Pan123ApiError extends Error {
+  constructor(path: string, readonly code: number, readonly apiMessage: string) {
+    super(`PAN123_FAILED(${path}): code=${code} ${apiMessage}`);
+    this.name = "Pan123ApiError";
+  }
+}
+
 function isPan123NotFoundError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  // Only classify explicit 123Pan API envelope errors — NEVER match DNS ENOTFOUND or transport failures.
-  if (!error.message.startsWith("PAN123_FAILED(")) return false;
-  return /文件不存在|已删除|\bcode=(?:5113|5050|404)\b/i.test(error.message);
+  if (!(error instanceof Pan123ApiError)) return false;
+  if (error.code === 5050 || error.code === 404 || error.code === 429 || error.code === 100011) return false;
+  return confirmsFileAbsence(error.apiMessage) || (!error.apiMessage && error.code === 5113);
 }
 
 /** 123Pan's DownloadUrl sometimes wraps the real dispatch URL inside a base64 `params` query arg.
@@ -941,21 +968,7 @@ async function resolvePan123Redirect(
   throw new Error(`PAN123_DOWNLOAD_FAILED: dispatch resolution returned HTTP ${res.status}`);
 }
 
-async function defaultPan123Fetch(
-  url: string,
-  init: {
-    method: "GET" | "POST";
-    headers: Record<string, string>;
-    body?: string;
-    timeoutMs?: number;
-    redirect?: "follow" | "manual";
-  },
-): Promise<{
-  status: number;
-  text: string;
-  location?: string | null;
-  contentType?: string | null;
-}> {
+async function defaultPan123Fetch(url: string, init: Parameters<Pan123Fetch>[1]): ReturnType<Pan123Fetch> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, ...request } = init;
   return withResponseBodyTimeout(url, request, timeoutMs, async res => {
     const location = res.headers.get("location");

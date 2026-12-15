@@ -87,6 +87,8 @@ export interface TrackedSeason {
   status: SeasonStatus;
   qualityPreference: string;
   storageDirectoryId: string;
+  /** Last calibrated directory assignment. An empty ID in this epoch is intentional. */
+  directoryEpoch?: string;
   totalEpisodes: number;
   latestAiredEpisode: number;
   latestAiredSource: LatestAiredSource;
@@ -572,6 +574,34 @@ export interface EpisodeCopy {
   subtitleFiles?: EpisodeCopySubtitleFile[];
   /** Source of the file-to-episode association; absent legacy rows behave as null. */
   bindingSource?: import("./episode-binding.js").EpisodeCopyBindingSource | null;
+}
+
+/** Legacy IDs can supplement an old partial receipt, but cannot override
+ * a verified replacement, a file-level prune or a confirmed missing copy. */
+export function supersedesLegacyFiles(copy: Pick<EpisodeCopy, "fileIds" | "fileStatus" | "verifiedAt">): boolean {
+  return copy.fileStatus === "missing_on_drive" || Boolean(copy.verifiedAt && copy.fileIds.some(Boolean));
+}
+
+export function ownershipFileIds(copy: EpisodeCopy | undefined, episode: EpisodeState): string[] {
+  return copy && (copy.fileStatus === "missing_on_drive" || copy.fileIds.length)
+    ? [...copy.fileIds] : [...episode.verifiedFileIds];
+}
+
+/** Compute a file-level invalidation from the current row, never the
+ * player's stale candidate list. A last-file tombstone retains its ID so a
+ * later restoration can be confirmed without parsing a new filename. */
+export function pruneMissingFile(
+  copy: Pick<EpisodeCopy, "fileIds" | "fileStatus" | "verifiedAt"> | undefined,
+  episode: EpisodeState | undefined,
+  fileId: string,
+): { fileIds: string[]; fileStatus: EpisodeCopyFileStatus } | null {
+  if (copy?.fileStatus === "missing_on_drive") return null;
+  const ids = new Set(copy?.fileIds ?? []);
+  if (episode?.obtained && !ids.size) {
+    for (const id of episode.verifiedFileIds ?? []) if (id) ids.add(id);
+  }
+  if (!ids.delete(fileId)) return null;
+  return ids.size ? { fileIds: [...ids], fileStatus: "present" } : { fileIds: [fileId], fileStatus: "missing_on_drive" };
 }
 
 /** Per-account watch progress & played state, synced by Virtual Emby and shown in the UI. */
@@ -1130,7 +1160,7 @@ export function buildCrossDriveEpisodeOwnership(input: {
           if (!entry.drives.some((d) => d.storageId === bucket.storageId)) {
             entry.drives.push({
               storageId: bucket.storageId,
-              fileIds: copy && copy.fileIds.length > 0 ? [...copy.fileIds] : [...ep.verifiedFileIds],
+              fileIds: ownershipFileIds(copy, ep),
               sizeBytes: copy?.sizeBytes ?? null,
               quality: copy?.quality ?? null,
               ...(copy?.fileStatus === "missing_on_drive"

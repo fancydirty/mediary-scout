@@ -1,5 +1,12 @@
 const deadlineError = (name: "TimeoutError" | "AbortError", message: string): Error => Object.assign(new Error(message), { name });
 
+/** Also works in native clients which lack AbortSignal.throwIfAborted. */
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw signal.reason === undefined ? deadlineError("AbortError", "The operation was aborted") : signal.reason;
+  }
+}
+
 type WebFetch = (url: string, init: RequestInit) => Promise<Response>;
 
 function startDeadline(timeoutMs: number, external?: AbortSignal | null) {
