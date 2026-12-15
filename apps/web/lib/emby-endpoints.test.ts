@@ -194,6 +194,10 @@ describe("emby-endpoints concrete edge cases", () => {
 
     expect(describeEmbyDriveScope("lan").driveCount).toBe(6);
     expect(describeEmbyDriveScope("public").driveCount).toBe(4);
+    const publicHint = describeEmbyDriveScope("public").addressHint;
+    expect(publicHint).toContain("Tailscale 设备直连");
+    expect(publicHint).toContain("私人中继");
+    expect(publicHint).not.toContain("仅限局域网");
   });
 
   it("composes known trusted LAN and CF access origins without inventing container IPs", () => {

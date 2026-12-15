@@ -308,6 +308,8 @@ export function resolveActiveEmbyMode(
   return reconciled.manualMode ?? selectPreferredEmbyMode(context);
 }
 
+export const PRIVATE_PLAYBACK_HINT = "夸克和 UC 需要家庭局域网、Tailscale 设备直连或私人中继。";
+
 export function describeEmbyDriveScope(
   mode: EmbyEndpointMode,
   tailnetMedia?: boolean,
@@ -331,7 +333,7 @@ export function describeEmbyDriveScope(
       return {
         mode,
         driveCount: 4,
-        addressHint: "当前支持 4 类直连网盘（115、123、光鸭和天翼）。夸克和 UC 需要设备直连或私人中继。",
+        addressHint: "当前支持 4 类直连网盘（115、123、光鸭和天翼）。" + PRIVATE_PLAYBACK_HINT,
       };
     }
     return {
@@ -343,6 +345,6 @@ export function describeEmbyDriveScope(
   return {
     mode,
     driveCount: 4,
-    addressHint: "支持 4 类直连网盘，包括 115、123、光鸭和天翼。夸克和 UC 仅限局域网。",
+    addressHint: "公网支持 4 类直连网盘（115、123、光鸭和天翼）。" + PRIVATE_PLAYBACK_HINT,
   };
 }

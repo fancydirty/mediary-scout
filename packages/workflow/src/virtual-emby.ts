@@ -88,10 +88,12 @@ const DEFAULT_TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p";
 const EMBY_TICKS_PER_SECOND = PLAYBACK_TICKS_PER_SECOND;
 
 const REDIRECT_PRIORITY_PROVIDERS = new Set(["pan115", "pan123", "guangya", "tianyi"]);
+export const PRIVATE_PLAYBACK_REQUIRED =
+  "This source requires LAN access, a direct Tailscale connection or a private relay";
 
 /** True when a storage provider delivers pure HTTP 302 CDN redirects (0 server proxy bandwidth).
  *  Proxy-only providers (Quark / UC) require our server to stream bytes with rotated `__puus`
- *  Cookie + Referer headers and are restricted to local-network access (`allowProxyStreams`). */
+ *  Cookie + Referer headers and require a private media path (`allowProxyStreams`). */
 export function isDirectRedirectProvider(provider: string): boolean {
   return REDIRECT_PRIORITY_PROVIDERS.has(provider);
 }
@@ -376,9 +378,8 @@ export interface VirtualEmbyContext {
   tmdbImageBaseUrl?: string;
   now?: () => string;
   loginThrottle?: VirtualEmbyLoginThrottle;
-  /** When false (remote tunnel access such as Mediary Connect), proxy-only drives
-   *  (Quark / UC) are excluded from the catalog and refused on stream routes so
-   *  large video bytes never traverse the tunnel. Defaults to true (LAN). */
+  /** Public tunnels, public relays and unconfirmed paths can only redirect.
+   *  LAN and confirmed private paths can also proxy Quark and UC. */
   allowProxyStreams?: boolean;
   /** Optional lazy TMDB enrichment warmer invoked ONLY on focused detail/season/episode/PlaybackInfo
    *  opens when cached metadata is missing or stale (never on library browse endpoints). */
@@ -2119,7 +2120,7 @@ export async function resolveDriveSubtitleForWebPlayer(input: {
   const copies = await loadPlayableCopiesForItem(input.ctx.repository, input.accountId, input.itemId);
   const copy = copies.find((entry) => entry.storage.id === input.storageId && entry.fileId === input.videoFileId);
   if (!copy) return { ok: false, status: 404, error: "Playback copy not found" };
-  if (!input.allowProxyStreams && !isDirectRedirectProvider(copy.storage.provider)) return { ok: false, status: 403, error: "Proxy-only drive subtitles are unavailable remotely" };
+  if (!input.allowProxyStreams && !isDirectRedirectProvider(copy.storage.provider)) return { ok: false, status: 403, error: PRIVATE_PLAYBACK_REQUIRED };
   let fileName: string | undefined;
   let ext: SubtitleFormatSpec["ext"] | undefined;
   const bound = copy.subtitleFiles?.find((file) => file.fileId === input.subFileId);
@@ -2337,7 +2338,7 @@ export async function handleVirtualEmbyRequest(
         ? copies.find(c => c.storage.id === selected.storageId && c.fileId === selected.fileId)
         : /^bytes=0+-(?:[0-9]+)?$/i.test(range.trim()) ? undefined : copies[0];
       if (requested && !isDirectRedirectProvider(requested.storage.provider)) {
-        return { kind: "json", status: 403, body: { error: "Selected source requires a private connection" } };
+        return { kind: "json", status: 403, body: { error: PRIVATE_PLAYBACK_REQUIRED } };
       }
     }
     return handleVideoStream(
@@ -3319,7 +3320,7 @@ async function handleSubtitleStream(input: {
     return {
       kind: "json",
       status: 403,
-      body: { error: "Proxy-only cloud drives are only available on local network" },
+      body: { error: PRIVATE_PLAYBACK_REQUIRED },
     };
   }
 
@@ -3513,7 +3514,7 @@ async function handleVideoStream(
     return {
       kind: "json",
       status: 403,
-      body: { error: "Proxy-only cloud drives are only available on local network" },
+      body: { error: PRIVATE_PLAYBACK_REQUIRED },
     };
   }
 
@@ -3601,7 +3602,7 @@ async function handleVideoStream(
     return {
       kind: "json",
       status: 403,
-      body: { error: "Proxy-only cloud drives are only available on local network" },
+      body: { error: PRIVATE_PLAYBACK_REQUIRED },
     };
   }
   if (allMissingOnDrive) {

@@ -4,6 +4,7 @@ import {
   handleVirtualEmbyRequest,
   isDriveFileNotFoundError,
   isVirtualEmbyEnabled,
+  PRIVATE_PLAYBACK_REQUIRED,
   readLocalSubtitleFile,
   type VirtualEmbyLoginThrottle,
 } from "@media-track/workflow";
@@ -308,7 +309,7 @@ async function dispatch(
       case "proxy": {
         if (!allowProxyStreams) {
           return NextResponse.json(
-            { error: "Proxy-only cloud drives (Quark/UC) are only available on local network" },
+            { error: PRIVATE_PLAYBACK_REQUIRED },
             { status: 403, headers: corsHeaders },
           );
         }

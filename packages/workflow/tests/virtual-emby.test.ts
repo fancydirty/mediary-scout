@@ -778,12 +778,16 @@ describe("Virtual Emby Server", () => {
       expect(sources[0]?.Name).not.toContain("代理");
     }
 
-    // Direct stream hit on a known Quark-only movie returns 403 (LAN-only) without calling resolveDownloadLink!
+    // A public path cannot proxy the Quark-only movie. The refusal should
+    // describe the available private paths without contacting the drive.
     const remoteQuarkStream = await handleVirtualEmbyRequest(
       makeReq("GET", "/Videos/mov_999/stream", { token: ownerToken }),
       { repository: repo, resolveDownloadLink: resolveLink, allowProxyStreams: false },
     );
     expect(statusOf(remoteQuarkStream)).toBe(403);
+    expect(remoteQuarkStream).toMatchObject({
+      kind: "json", body: { error: expect.stringMatching(/LAN.*Tailscale.*private relay/i) },
+    });
     expect(resolveLink).not.toHaveBeenCalled();
 
     // Belt-and-suspenders: even if a redirect-provider resolver returns supportsRedirect=false on remote, refuse with 403

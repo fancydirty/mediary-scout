@@ -39,6 +39,7 @@ import {
 } from "lucide-react";
 import type ASS from "assjs";
 import type { MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
+import { PRIVATE_PLAYBACK_HINT } from "../lib/emby-endpoints";
 import { copyPlaybackAddress, EXTERNAL_PLAYERS, externalPlayerHref, type ExternalPlayer } from "../lib/player-handoff";
 import { readWebPlaybackPreferences, readWebPlayerPreferences, saveWebPlayerSubtitlePreferences } from "../lib/web-playback-preferences";
 import { rankPlaybackSubtitles, subtitleLabel, subtitleMenu } from "../lib/subtitle-selection";
@@ -1089,7 +1090,7 @@ export function CinemaWebPlayer({
                   kind: "codec",
                   message: "当前浏览器不支持此视频封装或编码（如 MKV / 杜比视界 / 高码率无损音轨），请切换桌面硬解或外部播放器。",
                 });
-                // Probe stream status so 401 token expiry or 403 LAN-only proxy denial is reported honestly
+                // Probe stream status so 401 token expiry or 403 proxy denial is reported honestly
                 // instead of being mislabeled as a codec incompatibility.
                 if (!isDemo && url) {
                   void fetch(url, {
@@ -1106,7 +1107,7 @@ export function CinemaWebPlayer({
                       } else if (res.status === 403) {
                         setErrorBanner({
                           kind: "network",
-                          message: "当前网盘仅支持在家庭局域网内播放，外网环境暂不可代理串流。",
+                          message: "当前连接无法播放此片源。" + PRIVATE_PLAYBACK_HINT,
                         });
                       }
                     })
