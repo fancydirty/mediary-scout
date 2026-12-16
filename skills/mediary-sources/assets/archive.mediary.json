@@ -1,0 +1,31 @@
+{
+  "protocol": "mediary-source",
+  "schemaVersion": 1,
+  "id": "personal_archive",
+  "name": "我的短片档案",
+  "version": "1.0.0",
+  "channels": ["115"],
+  "auth": "bearer",
+  "request": {
+    "method": "GET",
+    "path": "/library/find",
+    "fields": { "keyword": "q", "year": "release_year" }
+  },
+  "response": {
+    "success": { "path": "ok", "equals": true },
+    "results": "data.items",
+    "total": "data.total",
+    "fields": { "title": "name", "url": "share.address", "sizeBytes": "size" }
+  },
+  "samples": [
+    { "expect": "found", "response": { "ok": true, "data": { "total": 1, "items": [
+      { "name": "$title", "share": { "address": "$share:115" }, "size": 4096 }
+    ] } } },
+    { "expect": "empty", "response": { "ok": true, "data": { "total": 0, "items": [] } } },
+    { "expect": "failed", "response": { "ok": false } },
+    { "expect": "failed", "response": { "ok": true, "data": { "total": 0, "renamed": [] } } },
+    { "expect": "partial", "response": { "ok": true, "data": { "total": 2, "items": [
+      { "name": "$title", "share": { "address": "$share:115" }, "size": 4096 }
+    ] } } }
+  ]
+}

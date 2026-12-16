@@ -14,9 +14,13 @@ GET 返回脱敏配置。PUT 只传要改的字段，成功返回 `{updated, con
 | `llm` / `prowlarr` | `llm.{baseURL,modelId,apiKey}`；`prowlarr.{baseURL,apiKey}`。切换服务 origin 时旧密钥不会沿用 |
 | `tmdbApiKey` / `push` | TMDB 密钥；`push` 支持 `bark`、`serverchan`、`wecom`、`webhook` |
 | `storages` **只读** | 条目为 `{id,brand,name}`，不含网盘凭据 |
-| `connectors` **只读** | 条目含 `id`、`baseUrl`、`enabled`、`manifest.capabilities`（`media` / `subtitles`）、`hasToken`，可含 `lastHealth`。去主机的「设置 → 网盘与片源 → 资源连接器」管理 |
+| `connectors` **只读** | 条目含 `id`、`baseUrl`、`enabled`、`manifest.capabilities`（`media` / `subtitles`）、`hasToken`，可含 `lastHealth`。去主机的「设置 → 网盘与片源 → 资源来源」管理 |
 
 不要把 GET 结果当 PUT 模板。秘密字段的非空值显示为 `***` 或 `***` 加末四位；PUT 拒绝含 `***` 的秘密值。仅在用户明确提供新值时写入。遇 `400 {error,field}` 按字段修正；多字段写入不是整体事务，重试前先 GET 确认。
+
+## `GET discovery` / `POST discovery`
+
+只读检索支持独立令牌。先 GET 查看来源和通道，再 POST `{"operation":"search","keyword":"示例剧"}`，按需附 `mediaContext` 和顶层 `episode`。只在 `empty` 时说明已查无命中。`failed`、`skipped`、`partial` 保留失败或未查完的事实。`found` 只代表候选。若 `nextOffset` 非空，携带 `snapshotId` 和新的 `offset` 继续查。具体见 mediary-sources 的查源与验收说明。
 
 ## `POST acquire`
 

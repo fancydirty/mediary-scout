@@ -21,6 +21,7 @@ curl -sS -H "Authorization: Bearer $TOKEN" "$BASE/api/agent/config"
 |---|---|
 | 查配置、网盘与连接器 | `GET config`；`storages` 和 `connectors` 只读，绑定、启停和改凭据在设置页操作 |
 | 改偏好、巡检时间或服务 | `PUT config`，只传改动，例如 `{"qualityPreference":"high"}`。不回写 GET 全量或脱敏值；只在用户明确提供新值时写秘密字段 |
+| 只查有没有资源 | `POST discovery`，例如 `{"operation":"search","keyword":"示例剧"}`。用 `GET discovery` 查看可用来源。不派单。接入和验收使用 mediary-sources |
 | 找片并获取 | `POST acquire`，例如 `{"query":"进击的巨人","type":"tv"}`。唯一精确匹配会直接尝试入队，**不是只读搜索** |
 | 查库存、已播缺集 | `GET library`，可指定 `?storageId=…` |
 | 查进度 | `GET activity`，看 `active` 与 `recent`；入队不等于已下完 |

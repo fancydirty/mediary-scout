@@ -70,6 +70,16 @@ afterEach(async () => {
   await new Promise<void>(resolve => server.close(() => resolve()));
   vi.unstubAllEnvs();
 });
+it("can enable discovery alone without enabling the management API", async () => {
+  vi.stubEnv("MEDIA_TRACK_AGENT_TOKEN", undefined);
+  expect((await agentApiGuard(request(search)))?.status).toBe(404);
+  expect((await GET(request(undefined, "control-token"))).status).toBe(401);
+  expect(await (await GET(request())).json()).toMatchObject({ sources: [{ id }] });
+  expect(await (await POST(request(search))).json()).toMatchObject({ status: "found", total: 2 });
+  expect(calls.map(call => call.path)).toEqual(["/search"]);
+  expect(await repo.listActiveWorkflowRuns(accountId)).toEqual([]);
+});
+
 it("only accepts scoped requests on the host and rejects untrusted query fields before network access", async () => {
   expect((await agentApiGuard(request(search)))?.status).toBe(401);
   expect((await GET(request(undefined, "control-token"))).status).toBe(200);

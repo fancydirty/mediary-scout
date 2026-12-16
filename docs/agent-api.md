@@ -8,6 +8,10 @@
 
 ## 开启
 
+如果只需要查候选、检验来源或校验定义，Docker 部署可只设置 `MEDIA_TRACK_DISCOVERY_TOKEN`。用 `openssl rand -hex 32` 单独生成随机值，在部署目录的 `.env` 中保存，运行 `docker compose up -d web` 使配置生效。在运行 Agent 的机器上给[查源工具](../skills/mediary-sources/references/verify.md)提供 `MEDIARY_BASE_URL` 和相同的只读令牌即可。它不需要管理令牌或管理配置文件。
+
+以下步骤适用于需要修改配置或获取影片的 Agent。
+
 **桌面版**：自动开启。第一次启动时会生成 token，并把地址和 token 写到 `~/.mediary/agent.json`，skill 就从这个文件读。
 
 **Docker**：
@@ -24,23 +28,24 @@ chmod 600 ~/.mediary/agent.json
 
 ## 装上 skill
 
-skill 在本仓库的 `skills/mediary-scout` 里。桌面版用户手上没有仓库，先拉一份：
+只读检索、制作或接入来源用 [mediary-sources](../skills/mediary-sources/SKILL.md)。管理影院用 [mediary-scout](../skills/mediary-scout/SKILL.md)。复制所需目录到编程工具的技能目录。下面以安装来源接入 Skill 为例。
 
 ```bash
-git clone --depth 1 https://github.com/fancydirty/mediary-scout /tmp/mediary-scout
-mkdir -p ~/.claude/skills/ && cp -r /tmp/mediary-scout/skills/mediary-scout ~/.claude/skills/      # 或 ~/.codex/skills/、~/.config/opencode/skills/
+git clone --depth 1 --branch feat/mediary-2 https://github.com/fancydirty/mediary-scout /tmp/mediary-scout
+mkdir -p ~/.claude/skills/ && cp -r /tmp/mediary-scout/skills/mediary-sources ~/.claude/skills/      # 或 ~/.codex/skills/、~/.config/opencode/skills/
 ```
 
-Windows 上在 Git Bash 里跑同样的命令，或者手动把 `skills/mediary-scout` 文件夹复制到 `%USERPROFILE%\.claude\skills\`。
+Windows 上在 Git Bash 里跑同样的命令，或者手动把相应文件夹复制到 `%USERPROFILE%\.claude\skills\`。
 
-skill 用 `curl` 和 `jq` 调接口。Git Bash 不带 `jq`，Windows 上先装一下（`winget install jqlang.jq`）；macOS / Linux 没有的话用 `brew install jq` 或 `apt install jq`。
+`mediary-sources` 的命令只需要 Node.js 22.13 以上。`mediary-scout` 用 `curl` 和 `jq` 调接口。Git Bash 不带 `jq`，Windows 可用 `winget install jqlang.jq`，macOS 或 Linux 可用 `brew install jq` 或 `apt install jq`。
 
-之后直接跟 agent 说「帮我找进击的巨人第二季」「蜘蛛侠下好了吗」「把画质改成 high」就行。能说哪些话见 [`skills/mediary-scout/SKILL.md`](../skills/mediary-scout/SKILL.md)。
+查源时可以说「查一下这部电影有哪些候选，不要获取」。装好管理 Skill 后也可以查库存、发起获取或调整偏好。
 
 ## 接口
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
+| `GET` / `POST` | `/api/agent/discovery` | [只读查源](#只读查源)，支持独立令牌 |
 | `GET` | `/api/agent/config` | 读设置（密钥打码） |
 | `PUT` | `/api/agent/config` | 改部分设置（拒绝写回打码的 `***`） |
 | `POST` | `/api/agent/acquire` | 查 TMDB 后入队获取（有歧义返回 409） |
@@ -52,13 +57,19 @@ skill 用 `curl` 和 `jq` 调接口。Git Bash 不带 `jq`，Windows 上先装�
 
 ## 只读查源
 
+[来源接入 Skill](../skills/mediary-sources/SKILL.md) 提供独立的[只读命令](../skills/mediary-sources/references/verify.md)，可直接校验定义、检验接入与查询候选。[接入指南](sources.md) 说明用户如何添加、导出和更新。
+
 在影院主机或独立实例使用 `/api/agent/discovery`。可以给查源工具单独设置随机的 `MEDIA_TRACK_DISCOVERY_TOKEN`，与管理令牌使用不同的值。它只适用于本节接口。原有管理令牌也能调用这些接口。未配置令牌时返回 404，错误令牌返回 401。观影设备、备机、被移出的设备和演示站返回 403。
 
 - `GET` 列出已安装来源的本地 ID、版本、启用状态、声明的通道、查询条件及本机已登录且未冻结的网盘通道。不会返回连接地址或密钥。
 - `POST` 使用 JSON。搜索只走本机可用的网盘通道。可用 `sourceIds` 和 `channels` 缩小范围。检验指定来源时可在尚未连盘前使用其声明的通道。
 - `GET ?runId=<工作流编号>` 从本机已有记录核对候选、实际转存与最终保留数量。同一候选命中多个来源只计一次。旧记录缺失去向时返回 `null`，不能当成零或推断可播。
 
-按已确认的作品身份搜索，可以只传片名。季集按需提供，电影不带季集。查询上下文由调用方提供。
+可只传片名。若已确认作品身份，调用方可以补充 `mediaContext`，它必须同时包含作品类型和 TMDB 编号。电影不带季号和集号。剧集或动画查单集时，季号放在 `mediaContext.season`，集号放在顶层 `episode`。把集号传给电影，或只给集号不给季号，都会返回 `400 invalid_query`。
+
+```json
+{"operation":"search","keyword":"示例电影","mediaContext":{"tmdbId":43,"mediaType":"movie"}}
+```
 
 ```json
 {"operation":"search","keyword":"示例剧","mediaContext":{"tmdbId":42,"mediaType":"tv","season":1},"episode":2,"channels":["quark"],"limit":100}
