@@ -37,6 +37,10 @@ function mediaNamespaceKey(mediaType: string, tmdbId: number): string {
   return `${mediaType === "movie" ? "movie" : "tv"}:${tmdbId}`;
 }
 
+function editionSnapshot(lib: Awaited<ReturnType<typeof getCinemaLibraryData>>) {
+  return { trackedStates: lib.rawTrackedStates, progressRows: lib.rawProgressRows, libraryEntries: lib.posterEntries };
+}
+
 export async function GET(request: NextRequest) {
   await connection();
   const demo = isDemoMode();
@@ -50,13 +54,14 @@ export async function GET(request: NextRequest) {
 
   const storageId = request.nextUrl.searchParams.get("w")?.trim() || undefined;
   const scope = await getActiveWorkspaceScope(storageId);
-  const [lib, activeRuns] = await Promise.all([
+  const [initial, activeRuns] = await Promise.all([
     getCinemaLibraryData(storageId),
     accountId && accountId !== "acct_unauthenticated"
       ? repo.listActiveWorkflowRuns(scope).catch(() => [])
       : Promise.resolve([]),
   ]);
 
+  let lib = initial;
   const activeRunKeys = new Set<string>();
   for (const r of activeRuns) {
     activeRunKeys.add(mediaNamespaceKey(r.title.type, r.title.tmdbId));
@@ -68,9 +73,11 @@ export async function GET(request: NextRequest) {
   const stored = await loadOrGenerateCueEdition({
     repo,
     accountId,
-    trackedStates: lib.rawTrackedStates,
-    progressRows: lib.rawProgressRows,
-    libraryEntries: lib.posterEntries,
+    ...editionSnapshot(lib),
+    reloadFreshSnapshot: async () => {
+      lib = await getCinemaLibraryData(storageId);
+      return editionSnapshot(lib);
+    },
     notifications: lib.rawNotifications,
     forceRefresh: false,
   });
@@ -125,13 +132,14 @@ export async function POST(request: NextRequest) {
 
   const storageId = parsed.data.storageId;
   const scope = await getActiveWorkspaceScope(storageId);
-  const [lib, activeRuns, rawPriorCached] = await Promise.all([
+  const [initial, activeRuns, rawPriorCached] = await Promise.all([
     getCinemaLibraryData(storageId),
     repo.listActiveWorkflowRuns(scope).catch(() => []),
     repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY).catch(() => null),
   ]);
   const priorCached = parseStoredCueEdition(rawPriorCached);
 
+  let lib = initial;
   const activeRunKeys = new Set<string>();
   for (const r of activeRuns) {
     activeRunKeys.add(mediaNamespaceKey(r.title.type, r.title.tmdbId));
@@ -143,9 +151,11 @@ export async function POST(request: NextRequest) {
   const refreshed = await loadOrGenerateCueEdition({
     repo,
     accountId,
-    trackedStates: lib.rawTrackedStates,
-    progressRows: lib.rawProgressRows,
-    libraryEntries: lib.posterEntries,
+    ...editionSnapshot(lib),
+    reloadFreshSnapshot: async () => {
+      lib = await getCinemaLibraryData(storageId);
+      return editionSnapshot(lib);
+    },
     notifications: lib.rawNotifications,
     forceRefresh: true,
     currentKeys: parsed.data.currentKeys,

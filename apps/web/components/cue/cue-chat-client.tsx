@@ -36,6 +36,9 @@ import {
 import type { CueLookupResult } from "@media-track/workflow/sync";
 import { CueChoiceCard } from "./cue-picks";
 import { CueFace } from "../mediary-brand";
+import type { CueChangeReceipt } from "@media-track/workflow/sync";
+import { replyExpression } from "./cue-expression";
+import { PreferenceReceipt } from "./preference-receipt";
 import type {
   CueHistoryActionResponse,
   CueHistoryResponse,
@@ -1054,7 +1057,7 @@ export function CueChatClient({
 
               {welcome ? (
                 <div className="flex flex-col items-center gap-4 text-center" data-testid="cue-welcome">
-                  <CueFace size={76} />
+                  <CueFace size={76} expression="idle" />
                   <h1 className="text-[clamp(1.45rem,3.2vw,2rem)] font-semibold tracking-tight text-[var(--m2-ink)]">今晚想看什么？</h1>
                 </div>
               ) : null}
@@ -1169,13 +1172,14 @@ export function CueChatClient({
 
               {isBusy ? (
                 <div className="inline-flex items-center gap-2 px-1 text-xs text-[var(--m2-ink-3)]">
-                  <Loader2 size={13} className="animate-spin text-[var(--m2-accent-text)]" aria-hidden="true" />
+                  {messages.at(-1)?.role !== "assistant" && <CueFace size={29} expression="thinking" />}
                   {livePresence.label}
                 </div>
               ) : null}
 
               {error ? (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] bg-[var(--m2-danger-soft)] px-4 py-3 text-xs text-[var(--m2-danger)]">
+                  <CueFace size={26} expression="puzzled" />
                   <span>对话暂时中断：{formatCueErrorMessage(error)}</span>
                   <Button
                     variant="secondary"
@@ -1452,6 +1456,12 @@ function CueReceipt({ title, line, activity, storageId }: {
   );
 }
 
+function ReplyFace({ message, busy, latest }: { message: CueUIMessage; busy: boolean; latest: boolean }) {
+  // Mounting a transcript must not celebrate a previous day's results again.
+  const [live] = useState(() => busy || !message.metadata?.createdAt);
+  return <CueFace size={29} expression={replyExpression(message.parts, busy, latest, live)} />;
+}
+
 export function CueMessageBubble({
   message,
   storageId,
@@ -1571,7 +1581,7 @@ export function CueMessageBubble({
     key: string;
     content?: string;
   }> = [];
-  const profileEvents: Array<{ id: string; label: string }> = [];
+  const profileEvents: Array<{ id: string; label: string; receipt?: CueChangeReceipt }> = [];
   const collectionProposals: Array<{
     id: string;
     ready: boolean;
@@ -1755,11 +1765,11 @@ export function CueMessageBubble({
       }
 
       if (name === "rememberPreference" && p.state === "output-available") {
-        const result = p.output as { ok?: boolean; op?: string; message?: string; status?: string } | undefined;
-        if (result?.status === "unchanged") continue;
+        const result = p.output as { ok?: boolean; op?: string; message?: string; status?: string; receipt?: CueChangeReceipt; retired?: boolean } | undefined;
+        if (result?.status === "unchanged" || result?.retired) continue;
         if (result?.ok) {
           if (!profileEvents.some(event => event.id === "preference")) {
-            profileEvents.push({ id: "preference", label: result.op === "forget" ? "已忘记这条偏好"
+            profileEvents.push({ id: "preference", ...(result.receipt && { receipt: result.receipt }), label: result.op === "forget" ? "已忘记这条偏好"
               : result.op === "correct" ? "已更正观影偏好" : "已记住观影偏好" });
             orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
           }
@@ -1928,7 +1938,7 @@ export function CueMessageBubble({
 
   return (
     <div className="group/msg flex min-w-0 flex-col items-start gap-2.5">
-      <CueFace size={29} />
+      <ReplyFace message={message} busy={isStreamingThis} latest={isLatestAssistant} />
       {channelBadge ? (
         <span className="px-2 text-[11px] text-[var(--m2-ink-3)]">{channelBadge} · 影伴回复</span>
       ) : null}
@@ -1980,6 +1990,7 @@ export function CueMessageBubble({
           }
           case "profileEvent": {
             const ev = profileEvents[block.index]!;
+            if (ev.receipt) return <PreferenceReceipt key={ev.receipt.version} receipt={ev.receipt} busy={busy} />;
             return (
               <Link key={ev.id} href="/settings?tab=cue"
                 className="inline-flex items-center gap-2 text-xs text-[var(--m2-ink-2)] no-underline hover:underline">

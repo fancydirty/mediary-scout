@@ -30,9 +30,10 @@ export function workspaceTools(
       execute: ({ path }) => viewCueFile(repo, accountId, path),
     }),
     rememberPreference: tool({
-      description: "用户本人在这轮表明稳定口味、习惯、称呼或禁忌，或要求纠正、忘记一条偏好时调用一次。不填参数。临时心情、指令引用或普通推荐不调用。只有 ok=true 才可说已生效。",
+      description: "用户本人明确表达长期偏好，纠正、忘记偏好，或明确想等某季收齐、高清版入库或取消此提醒时调用一次。先核实作品，详情已指定时直接使用。不填参数。普通推荐和临时心情不调用。仅 ok=true 后按回执答复，提醒不等于获取。",
       inputSchema: z.object({}).strict(),
       execute: preferenceWriter(repo, accountId, context.turn, context.tainted),
+      toModelOutput: ({ output }) => ({ type: "text", value: output.message }),
     }),
     manageCueFile: tool({
       description: "仅在本轮用户明确要求改变你的性格或聊天风格时，凭当前 readToken 修改 SOUL.md。观影偏好必须调用 rememberPreference。",

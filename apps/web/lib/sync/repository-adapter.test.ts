@@ -13,7 +13,7 @@ import { deriveVaultKeys, generateMasterSyncKey, MediarySyncHttpClient, runSyncC
 import { workerFixture } from "./test-worker";
 import { RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
 import { defaultWorkspace, loadCueWorkspace, loadCueWorkspacePrefix, readTokenFor } from "../cue/cue-workspace";
-import { computeCueEditionStateFingerprint, CUE_FEED_EDITION_SETTING_KEY, loadOrGenerateCueEdition,
+import { computeCueEditionPreferenceFingerprint, computeCueEditionStateFingerprint, CUE_FEED_EDITION_SETTING_KEY, loadOrGenerateCueEdition,
   regenerateCueEditionIfDirty, toShanghaiIssueDate, type StoredCueEdition } from "../feed/edition";
 
 vi.mock("server-only", () => ({}));
@@ -84,8 +84,11 @@ function workspaceEdit(repo: SqliteWorkflowRepository, name: string, content: st
 describe("two SQLite replicas through the real Worker", () => {
   it("reads the curator's current issue on a new replica without requesting another edition", async () => {
     const { a, b, cycleA, cycleB } = await setupSync();
-    const edition = { ...cueEdition, stateFingerprint: computeCueEditionStateFingerprint({ nowIso: now, trackedStates: [],
-      workspaceFiles: await loadCueWorkspacePrefix(a.repo, accountId) }) };
+    const workspaceFiles = await loadCueWorkspacePrefix(a.repo, accountId);
+    const edition = { ...cueEdition,
+      units: cueEdition.units.map(unit => ({ ...unit, evidence: { kind: "discover" as const }, anchorLabel: "TMDB 电影精选" })),
+      preferenceFingerprint: computeCueEditionPreferenceFingerprint({ workspaceFiles }),
+      stateFingerprint: computeCueEditionStateFingerprint({ nowIso: now, trackedStates: [], workspaceFiles }) };
     const raw = JSON.stringify(edition);
     await a.repo.setAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY, raw);
     await cycleA(); await cycleB();
@@ -97,21 +100,18 @@ describe("two SQLite replicas through the real Worker", () => {
     // The memory repository is used by feed tests, not by the durable sync adapter.
     const memory = new InMemoryWorkflowRepository();
     await memory.setAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY, received!);
-    const options = { nowIso: now, trackedStates: [], accesses: [], model: null };
+    // Playback reads are necessary even on cache hits. A fresh generation makes TMDB requests.
+    const fetchImpl = vi.fn(async () => Response.json({ results: [] }));
+    const options = { nowIso: now, trackedStates: [], accesses: [{ baseURL: "https://tmdb.example" }], fetchImpl, model: null };
     for (const repo of [b.repo, memory]) {
-      // Generation always loads playback progress; this detects it even with no providers.
-      const generationRead = vi.spyOn(repo, "listPlaybackProgress");
       expect(await loadOrGenerateCueEdition({ ...options, accountId, repo })).toEqual(edition);
       await regenerateCueEditionIfDirty(repo, accountId, options);
-      expect(generationRead).not.toHaveBeenCalled();
+      expect(fetchImpl).not.toHaveBeenCalled();
       expect(await repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY)).toBe(raw);
-      generationRead.mockRestore();
     }
-    const dirtyGeneration = vi.spyOn(memory, "listPlaybackProgress");
     await memory.setAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY, JSON.stringify({ ...edition, stateFingerprint: "stale" }));
     await regenerateCueEditionIfDirty(memory, accountId, options);
-    expect(dirtyGeneration).toHaveBeenCalledOnce();
-    dirtyGeneration.mockRestore();
+    expect(fetchImpl).toHaveBeenCalled();
     await cycleB();
     expect(await b.repo.getSyncStateRecord({ accountId, coll: "setting", logicalKey: CUE_FEED_EDITION_SETTING_KEY }))
       .toMatchObject({ remoteRev: 1, pushedHash: receipt?.localHash });

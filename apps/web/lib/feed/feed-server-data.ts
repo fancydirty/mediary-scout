@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   isQueueClaimableKind,
   isUserVisibleWorkflowKind,
@@ -16,7 +17,10 @@ import {
 import { readViewerFeedDigest } from "../sync/viewer-activity";
 import { mergeViewerTimeline } from "./viewer-timeline";
 import { indexOutcomes, populateReleaseCalendar, recoveryNote } from "./episode-outcomes";
-import { loadCueBrainDocs } from "../cue/brain-files";
+import type { CueNotice } from "@media-track/workflow/sync";
+import { readyCueNotice } from "../cue/ready-notice";
+import { legacyBrainDocs } from "../cue/brain-files";
+import { loadCueWorkspace } from "../cue/cue-workspace";
 import { curationNotes } from "../cue/workspace-memory";
 import { isDemoMode } from "../demo-mode";
 import { collapseToRanges, formatDisplayEpisodeCode, parseDisplaySeasonNumber, parseEpisodeCodeParts, reportedMissingEpisodes } from "../episode-ranges";
@@ -38,11 +42,14 @@ import {
   type CollectionView,
 } from "./collections";
 import {
+  CUE_FEED_DISMISSED_SETTING_KEY,
   CUE_FEED_EDITION_SETTING_KEY,
+  computeCueEditionPreferenceFingerprint,
+  hasSubstantivePlaybackProgress,
   generateCueEdition,
   parseStoredCueEdition,
+  reconcileCachedCueEditionForRead,
   resolveEditionLiveStatus,
-  toShanghaiIssueDate,
   type CueEditionView,
 } from "./edition";
 
@@ -166,6 +173,7 @@ export interface FeedTimelineDay {
 }
 
 export interface FeedPageData {
+  cueNotice?: CueNotice | null;
   activeMediaKeys?: string[];
   libraryStatus?: Record<string, "playable" | "acquiring">;
   frozenDrives?: { id: string; label: string }[];
@@ -176,6 +184,7 @@ export interface FeedPageData {
   collections: CollectionView[];
   edition: CueEditionView | null;
   editionNeedsLazyLoad: boolean;
+  editionRevision?: string;
   proactiveDoc: ReturnType<typeof curationNotes>;
   isDemo: boolean;
 }
@@ -1010,7 +1019,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
   return days;
 }
 
-export async function getFeedPageData(): Promise<FeedPageData> {
+export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPageData> {
   const repo = getWorkflowRepository();
   const demo = isDemoMode();
   const accountId = await getCurrentAccountId();
@@ -1019,34 +1028,46 @@ export async function getFeedPageData(): Promise<FeedPageData> {
   const eightDaysAgoIso = new Date(nowMs - 8 * 86_400_000).toISOString();
 
   // Unified account storage pool (`connectedStorageId: null`) — zero `?w=` workspace fragmentation
-  const [lib, feedNotifications, activeRuns, storedCollections, brainDocs, rawCachedEdition, viewerFeed] =
-    await Promise.all([
-      getCinemaLibraryData(undefined),
-      isAuth
-        ? repo
-            .listNotifications({
-              limit: 10_000,
-              accountId,
-              connectedStorageId: null,
-              since: eightDaysAgoIso,
-            })
-            .catch(() => [])
-        : Promise.resolve([]),
-      isAuth
-        ? repo
-            .listActiveWorkflowRuns({
-              accountId,
-              connectedStorageId: null,
-            })
-            .catch(() => [])
-        : Promise.resolve([]),
-      isAuth ? listCollections(repo, accountId).catch(() => []) : Promise.resolve([]),
-      loadCueBrainDocs(repo, accountId),
-      isAuth && !demo
-        ? repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY).catch(() => null)
-        : Promise.resolve(null),
-      isAuth && !demo ? readViewerFeedDigest(repo,accountId).catch(() => null) : null,
-    ]);
+  const [
+    lib,
+    feedNotifications,
+    activeRuns,
+    storedCollections,
+    workspaceFiles,
+    rawCachedEdition,
+    rawDismissedEdition,
+    viewerFeed,
+  ] = await Promise.all([
+    getCinemaLibraryData(undefined),
+    isAuth
+      ? repo
+          .listNotifications({
+            limit: 10_000,
+            accountId,
+            connectedStorageId: null,
+            since: eightDaysAgoIso,
+          })
+          .catch(() => [])
+      : Promise.resolve([]),
+    isAuth
+      ? repo
+          .listActiveWorkflowRuns({
+            accountId,
+            connectedStorageId: null,
+          })
+          .catch(() => [])
+      : Promise.resolve([]),
+    isAuth ? listCollections(repo, accountId).catch(() => []) : Promise.resolve([]),
+    loadCueWorkspace(repo, accountId),
+    isAuth && !demo
+      ? repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY).catch(() => null)
+      : Promise.resolve(null),
+    isAuth && !demo
+      ? repo.getAccountSetting(accountId, CUE_FEED_DISMISSED_SETTING_KEY).catch(() => null)
+      : Promise.resolve(null),
+    isAuth && !demo ? readViewerFeedDigest(repo,accountId).catch(() => null) : null,
+  ]);
+  const brainDocs = legacyBrainDocs(workspaceFiles);
 
   const { driveLabelById, driveBrandById, driveBrandByNickname } = buildNotificationDriveLookups(lib.rawStorages);
 
@@ -1168,20 +1189,28 @@ export async function getFeedPageData(): Promise<FeedPageData> {
     activeRunTmdbKeys,
   );
 
-  // Instant 0ms edition when cached! When uncached in production, let client fetch `/api/feed/edition`
-  // asynchronously so `/feed` SSR never blocks on a cold LLM call.
+  // Instant 0ms edition when cached & grounded! When uncached, emptied by withdrawals, or invalidated by
+  // preference edits in production, let client fetch `/api/feed/edition` asynchronously so `/feed` SSR never blocks.
   const cachedEdition = parseStoredCueEdition(rawCachedEdition);
-  const todayIssueDate = toShanghaiIssueDate();
+  const validCachedEdition =
+    isAuth && !demo
+      ? reconcileCachedCueEditionForRead({
+          cached: cachedEdition,
+          workspaceFiles,
+          trackedStates: lib.rawTrackedStates,
+          libraryEntries: lib.posterEntries,
+          progressRows: lib.rawProgressRows,
+          rawDismissed: rawDismissedEdition,
+          notifications: feedNotifications,
+          nowIso: new Date(nowMs).toISOString(),
+        })
+      : null;
+
   let editionView: CueEditionView | null = null;
   let editionNeedsLazyLoad = false;
 
-  if (
-    cachedEdition &&
-    cachedEdition.units.length > 0 &&
-    cachedEdition.source === "llm" &&
-    cachedEdition.issueDate === todayIssueDate
-  ) {
-    editionView = resolveEditionLiveStatus(cachedEdition, lib.posterEntries, activeRunTmdbKeys);
+  if (validCachedEdition && validCachedEdition.units.length > 0) {
+    editionView = resolveEditionLiveStatus(validCachedEdition, lib.posterEntries, activeRunTmdbKeys);
   } else if (demo) {
     const demoEdition = await generateCueEdition({
       repo,
@@ -1209,7 +1238,19 @@ export async function getFeedPageData(): Promise<FeedPageData> {
     else if (entry.airing || entry.state === "reserved") libraryStatus[key] = "acquiring";
   }
 
+  // A client-side refresh can be newer than the first server response. Retire it only
+  // when its inputs change. A clock tick or a few seconds of probing do not start a new issue.
+  const editionRevision = createHash("sha256").update(JSON.stringify([
+    timelineDays.find(day => day.isToday)?.dateIso,
+    computeCueEditionPreferenceFingerprint({ workspaceFiles }),
+    rawDismissedEdition,
+    lib.posterEntries.map(entry => [mediaNamespaceKey(entry.type, entry.tmdbId), entry.title, isCinemaEntryPlayable(entry)]).sort(),
+    [...new Set(lib.rawProgressRows.filter(hasSubstantivePlaybackProgress).map(p => mediaNamespaceKey(p.mediaType, p.tmdbId)))].sort(),
+    editionView?.generatedAt, editionView?.units.map(u => mediaNamespaceKey(u.mediaType, u.tmdbId)),
+  ])).digest("hex").slice(0, 16);
+
   return {
+    cueNotice: isAuth && !demo ? readyCueNotice(lib, workspaceFiles, allowProxyStreams) : null,
     activeMediaKeys: [...activeRunTmdbKeys],
     libraryStatus,
     libraryCount: lib.libraryCount,
@@ -1219,6 +1260,7 @@ export async function getFeedPageData(): Promise<FeedPageData> {
     timelineDays,
     collections,
     edition: editionView,
+    editionRevision,
     editionNeedsLazyLoad,
     proactiveDoc,
     isDemo: demo,

@@ -1463,6 +1463,9 @@ export async function POST(request: NextRequest) {
         },
         preferenceTurn: {
           ...submitted, indexRevision: workspaceFiles.find(f => f.path === "MEMORY.md")?.readToken,
+          subjects: () => (focusedMedia ? [focusedMedia] : [...turnGuard.getFreshMedia(), ...presented])
+            .flatMap(item => item.title ? [{ title: item.title, tmdbId: item.tmdbId, mediaType: item.mediaType,
+              year: item.year, seasonNumber: item.seasonNumber }] : []).slice(0, 20),
           expectedThreadEpoch: isSideThread ? undefined : threadEpochAtStart,
         },
       } : {}),

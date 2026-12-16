@@ -110,6 +110,8 @@ export interface CueWorkspaceFileRecord {
   maxChars: number;
   updatedAt: string | null;
   readToken: string;
+  /** Local write identity. Equal content after erasing and re-adding is a different edit. */
+  editStamp?: string;
 }
 
 export const CUE_MEMORY_IMPORT_PROMPT = `请把我平时聊过的影视观影偏好总结成一份简洁的中文清单，分成三类（没有的留空）：

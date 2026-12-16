@@ -9,7 +9,7 @@ import { getCurrentAccountId, getWorkflowRepository } from "../../../../lib/work
 
 const json = (data: unknown, status = 200) => NextResponse.json(data, { status, headers: { "Cache-Control": "no-store" } });
 const revision = z.string().regex(/^[a-f0-9]{16}$/);
-const target = { id: z.string().min(1).max(64), revision };
+const target = { id: z.string().min(1).max(64), revision, version: z.string().uuid().optional() };
 const mutation = z.discriminatedUnion("op", [
   z.object({ op: z.literal("save"), kind: z.enum(["avoid", "taste", "profile"]), text: z.string().trim().min(1).max(320) }).strict(),
   z.object({ op: z.literal("correct"), ...target, text: z.string().trim().min(1).max(6000) }).strict(),
@@ -54,7 +54,8 @@ export async function PUT(request: NextRequest) {
     const result = await editWorkspaceFromUser(repo, accountId, { op: "lock", path: change.id, readToken: change.revision, locked: change.locked });
     if (!result.ok) return json({ error: "偏好状态已有变化，请刷新后重试。" }, 409);
   } else {
-    const result = await changeCuePreference(repo, accountId, change);
+    const result = await changeCuePreference(repo, accountId, change,
+      "version" in change && change.version ? { expectedVersion: change.version } : undefined);
     if (!result.ok) return json({ error: result.message }, 409);
   }
   return snapshot(accountId);

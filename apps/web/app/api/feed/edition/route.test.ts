@@ -50,8 +50,13 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
   resolveAgentModelConfig: () => Promise.resolve({ baseURL: "", modelId: "", apiKey: "" }),
 }));
 
-import { CUE_FEED_EDITION_SETTING_KEY, toShanghaiIssueDate } from "../../../../lib/feed/edition";
-import { viewCueFile } from "../../../../lib/cue/cue-workspace";
+import {
+  CUE_FEED_EDITION_SETTING_KEY,
+  computeCueEditionPreferenceFingerprint,
+  computeCueEditionStateFingerprint,
+  toShanghaiIssueDate,
+} from "../../../../lib/feed/edition";
+import { editWorkspaceFromUser, loadCueWorkspacePrefix, viewCueFile } from "../../../../lib/cue/cue-workspace";
 import { GET, POST } from "./route";
 
 function makeJsonPost(url: string, body: unknown, origin = "http://localhost:3300"): NextRequest {
@@ -67,10 +72,22 @@ function makeJsonPost(url: string, body: unknown, origin = "http://localhost:330
 }
 
 describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security Guards", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     mockRepo = new InMemoryWorkflowRepository();
     mockAccountId = "acct_default";
     mockDemoMode = false;
+    const { getCinemaLibraryData } = await import("../../../../lib/cinema-library");
+    vi.mocked(getCinemaLibraryData).mockResolvedValue({
+      continueWatching: [],
+      posterEntries: [],
+      inProgress: [],
+      libraryCount: 0,
+      hasSpaceAttention: false,
+      rawProgressRows: [],
+      rawStorages: [],
+      rawNotifications: [],
+      rawTrackedStates: [],
+    });
   });
 
   it("enforces CSRF, auth, demo, and body validation on edition endpoints", async () => {
@@ -98,6 +115,39 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
   });
 
   it("returns cached edition in 0ms on GET and records like/dislike feedback into user memories & dismissed set", async () => {
+    const { getCinemaLibraryData } = await import("../../../../lib/cinema-library");
+    const duneSeedEntry = {
+      tmdbId: 693134,
+      type: "movie" as const,
+      title: "沙丘 2",
+      year: 2024,
+      posterPath: "/d2.jpg",
+      backdropPath: null,
+      overview: "沙丘 2",
+      seasonCount: 1,
+      obtainedEpisodes: 1,
+      totalAiredEpisodes: 1,
+      totalEpisodes: 1,
+      releaseDate: "2024-03-01",
+      state: "complete" as const,
+      airing: false,
+    };
+    vi.mocked(getCinemaLibraryData).mockResolvedValue({
+      continueWatching: [],
+      posterEntries: [duneSeedEntry],
+      inProgress: [],
+      libraryCount: 1,
+      hasSpaceAttention: false,
+      rawProgressRows: [],
+      rawStorages: [],
+      rawNotifications: [],
+      rawTrackedStates: [],
+    });
+
+    const ws = await loadCueWorkspacePrefix(mockRepo, "acct_default");
+    const prefFp = computeCueEditionPreferenceFingerprint({ workspaceFiles: ws });
+    const stateFp = computeCueEditionStateFingerprint({ trackedStates: [], workspaceFiles: ws });
+
     await mockRepo.setAccountSetting(
       "acct_default",
       CUE_FEED_EDITION_SETTING_KEY,
@@ -105,7 +155,8 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
         generatedAt: new Date().toISOString(),
         issueDate: toShanghaiIssueDate(),
         source: "llm",
-        stateFingerprint: "fp_abc",
+        stateFingerprint: stateFp,
+        preferenceFingerprint: prefFp,
         units: [
           {
             tmdbId: 329865,
@@ -115,6 +166,7 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
             posterPath: "/arrival.jpg",
             anchorLabel: "关联自《沙丘 2》",
             reason: "克制冷峻的语言学接触科幻。",
+            evidence: { kind: "seed", seedTmdbId: 693134, seedMediaType: "movie" },
           },
           {
             tmdbId: 335984,
@@ -124,6 +176,7 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
             posterPath: "/br2049.jpg",
             anchorLabel: "口碑精选",
             reason: "摄影美学极佳。",
+            evidence: { kind: "discover" },
           },
         ],
       }),
@@ -138,7 +191,7 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
     expect(getJson.edition.units).toHaveLength(2);
     expect(getJson.edition.units[0]?.liveStatus).toBe("unowned");
 
-    // Like feedback -> edits the canonical profile.
+    // Like feedback -> edits the canonical profile while keeping sibling cached units intact.
     const likeRes = await POST(
       makeJsonPost("http://localhost:3300/api/feed/edition", {
         action: "feedback",
@@ -179,7 +232,7 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
 
   it("rotates via currentKeys on refresh, reports source='fallback' without locking DB cache, and flags exhausted=true when pool is depleted", async () => {
     const { getCinemaLibraryData } = await import("../../../../lib/cinema-library");
-    vi.mocked(getCinemaLibraryData).mockResolvedValueOnce({
+    vi.mocked(getCinemaLibraryData).mockResolvedValue({
       continueWatching: [],
       posterEntries: [
         {
@@ -232,35 +285,6 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
     ).toBeNull();
 
     // 2. Refresh again passing currentKeys=["movie:792307"] when no other candidates exist -> exhausted = true!
-    vi.mocked(getCinemaLibraryData).mockResolvedValueOnce({
-      continueWatching: [],
-      posterEntries: [
-        {
-          tmdbId: 792307,
-          type: "movie",
-          title: "可怜的东西",
-          year: 2023,
-          posterPath: "/pt.jpg",
-          backdropPath: null,
-          overview: "片库未观看佳作。",
-          seasonCount: 1,
-          obtainedEpisodes: 1,
-          totalAiredEpisodes: 1,
-          totalEpisodes: 1,
-          releaseDate: "2023-12-08",
-          state: "complete",
-          airing: false,
-        },
-      ],
-      inProgress: [],
-      libraryCount: 1,
-      hasSpaceAttention: false,
-      rawProgressRows: [],
-      rawStorages: [],
-      rawNotifications: [],
-      rawTrackedStates: [],
-    });
-
     const secondRefresh = await POST(
       makeJsonPost("http://localhost:3300/api/feed/edition", {
         action: "refresh",
@@ -275,5 +299,109 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
     };
     expect(secondJson.exhausted).toBe(true);
     expect(secondJson.source).toBe("fallback");
+  });
+
+  it("withdraws ungrounded legacy '关联自《...》' units, substantively resumed units, and stale-preference cached editions on GET", async () => {
+    const { PLAYBACK_TICKS_PER_SECOND } = await import("@media-track/workflow");
+    const { getCinemaLibraryData } = await import("../../../../lib/cinema-library");
+
+    const ws = await loadCueWorkspacePrefix(mockRepo, "acct_default");
+    const stateFp = computeCueEditionStateFingerprint({ trackedStates: [], workspaceFiles: ws });
+    const prefFp = computeCueEditionPreferenceFingerprint({ workspaceFiles: ws });
+
+    await mockRepo.setAccountSetting(
+      "acct_default",
+      CUE_FEED_EDITION_SETTING_KEY,
+      JSON.stringify({
+        generatedAt: new Date().toISOString(),
+        issueDate: toShanghaiIssueDate(),
+        source: "llm",
+        stateFingerprint: stateFp,
+        preferenceFingerprint: prefFp,
+        units: [
+          {
+            tmdbId: 101,
+            mediaType: "movie",
+            title: "无依据关联旧卡",
+            year: 2020,
+            posterPath: null,
+            anchorLabel: "关联自《空库根本没有的片》",
+            reason: "旧缓存无真实种子依据。",
+          },
+          {
+            tmdbId: 102,
+            mediaType: "movie",
+            title: "已实质续看卡",
+            year: 2021,
+            posterPath: null,
+            anchorLabel: "口碑精选",
+            reason: "已看40秒达续看门槛。",
+            evidence: { kind: "discover" },
+          },
+          {
+            tmdbId: 103,
+            mediaType: "movie",
+            title: "仅秒开3秒仍保留卡",
+            year: 2022,
+            posterPath: null,
+            anchorLabel: "口碑精选",
+            reason: "测试性秒开3秒不应误撤。",
+            evidence: { kind: "discover" },
+          },
+        ],
+      }),
+    );
+
+    vi.mocked(getCinemaLibraryData).mockResolvedValue({
+      continueWatching: [],
+      posterEntries: [],
+      inProgress: [],
+      libraryCount: 0,
+      hasSpaceAttention: false,
+      rawProgressRows: [
+        {
+          accountId: "acct_default",
+          tmdbId: 102,
+          mediaType: "movie",
+          seasonNumber: 1,
+          episodeNumber: 1,
+          positionTicks: 40 * PLAYBACK_TICKS_PER_SECOND,
+          durationTicks: 7200 * PLAYBACK_TICKS_PER_SECOND,
+          played: false,
+          playCount: 0,
+          lastPlayedAt: new Date().toISOString(),
+        },
+        {
+          accountId: "acct_default",
+          tmdbId: 103,
+          mediaType: "movie",
+          seasonNumber: 1,
+          episodeNumber: 1,
+          positionTicks: 3 * PLAYBACK_TICKS_PER_SECOND,
+          durationTicks: 7200 * PLAYBACK_TICKS_PER_SECOND,
+          played: false,
+          playCount: 0,
+          lastPlayedAt: new Date().toISOString(),
+        },
+      ],
+      rawStorages: [],
+      rawNotifications: [],
+      rawTrackedStates: [],
+    });
+
+    const res1 = await GET(new NextRequest("http://localhost:3300/api/feed/edition"));
+    const json1 = (await res1.json()) as { edition: { units: Array<{ tmdbId: number }> } };
+    expect(json1.edition.units.map((u) => u.tmdbId)).toEqual([103]);
+
+    // Changing user preference invalidates the remaining cached edition even when regeneration returns empty
+    await editWorkspaceFromUser(mockRepo, "acct_default", {
+      path: "MEMORY.md",
+      op: "write",
+      content: "## 明确避雷\n- 以后别推荐悬疑惊悚",
+    });
+
+    const res2 = await GET(new NextRequest("http://localhost:3300/api/feed/edition"));
+    const json2 = (await res2.json()) as { edition: { units: Array<{ tmdbId: number }> } };
+    expect(json2.edition.units).toEqual([]);
   });
 });

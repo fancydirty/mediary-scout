@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "./library.css";
+@import "./cue-face.css";
 @import "./theater.css";
 @source "../../../node_modules/streamdown/dist/*.js";
 

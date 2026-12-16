@@ -116,11 +116,11 @@ export function CuePrivacySettings() {
         <ul className="mt-6 divide-y divide-[var(--m2-rule)]">
           {snapshot.preferences.map(pref => (
             <li key={pref.id}>
-              <button type="button" onClick={() => choose({ op: pref.locked ? "lock" : "correct", item: pref })}
+              <button type="button" onClick={() => choose({ op: pref.locked ? "lock" : pref.reminder ? "forget" : "correct", item: pref })}
                 className="group flex w-full cursor-pointer items-center justify-between gap-4 py-4 text-left">
                 <span className="min-w-0">
                   <span className="flex items-center gap-2 text-xs text-[var(--m2-ink-2)]">
-                    {pref.topic || kinds[pref.kind]}
+                    {pref.reminder ? "到片提醒" : pref.topic || kinds[pref.kind]}
                     {pref.locked && <><LockKeyhole size={12} aria-hidden />已锁定</>}
                   </span>
                   <span className="mt-1.5 line-clamp-3 text-[15px] leading-6 whitespace-pre-line [overflow-wrap:anywhere]">{pref.text}</span>

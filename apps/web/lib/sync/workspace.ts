@@ -88,6 +88,8 @@ export function applyWorkspaceProjection(settings: Map<string, string>, changes:
     const base: Metadata = { path, slug, title: root?.title ?? title, subtitle: root?.subtitle ?? "", summary: root?.summary ?? "",
       kind: root ? "root" : "memory", builtin: !!root, resettable: !!root, deletable: !root,
       maxChars: root?.maxChars ?? MAX_TOPIC_MEMORY_CHARS, locked: false, updatedAt, readToken: "" };
-    files.set(path, { content, meta: { ...base, ...prior, updatedAt, readToken: readTokenFor(content) } });
+    const meta = { ...base, ...prior, updatedAt, readToken: readTokenFor(content) };
+    if (prior?.readToken !== meta.readToken) delete meta.editStamp;
+    files.set(path, { content, meta });
   }
 }

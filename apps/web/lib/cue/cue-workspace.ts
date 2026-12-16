@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { WorkflowRepository } from "@media-track/workflow";
 import { z } from "zod";
 import { isDemoMode } from "../demo-mode";
@@ -743,6 +743,7 @@ export const ManageCueFileSchema = z.object({
 });
 type Input = z.infer<typeof ManageCueFileSchema>;
 interface Context {
+  expectedVersion?: string | undefined;
   expectedPreferenceRevision?: string | undefined;
   expectedThreadEpoch?: string | null | undefined;
   user?: boolean;
@@ -772,6 +773,7 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
     if (ctx.expectedPreferenceRevision && ctx.expectedPreferenceRevision !== cuePreferenceRevision(s.meta)) return failure("stale_token");
     const existing = s.meta.find((f) => f.path === path);
     const old = existing && (await s.materialize(existing));
+    if (ctx.expectedVersion !== undefined && old?.editStamp !== ctx.expectedVersion) return failure("stale_token");
     if (op === "create" && old) return failure("already_exists");
     if (!old && input.readToken !== undefined) return failure("stale_token");
     if (!old && op !== "create" && !(ctx.user && op === "write")) return failure("not_found");
@@ -790,8 +792,7 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
 
     if (
       old &&
-      !input.transform &&
-      (!ctx.user || effectiveReadToken !== undefined) &&
+      (effectiveReadToken !== undefined || (!ctx.user && !input.transform)) &&
       old.readToken !== effectiveReadToken
     )
       return failure("stale_token");
@@ -847,6 +848,7 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
       next = withContent(next, content, ctx.nowIso ?? new Date().toISOString());
     }
 
+    if (path !== "SOUL.md" && op !== "delete") next.editStamp = randomUUID();
     const topicMetas: Meta[] = s.meta.filter((f) => f.kind === "memory" && f.path !== path);
     if (next.kind === "memory" && op !== "delete") topicMetas.push(metadata(next));
 
@@ -1091,6 +1093,8 @@ export async function mergeWorkspaceNotes(
       updatedAt: primary.updatedAt,
       file: primary,
       insertedCount,
+      previousVersions: s.meta.map(({ path, readToken }) => ({ path, readToken })),
+      writtenVersions: afterMeta.map(({ path, readToken }) => ({ path, readToken })),
     };
   });
 }

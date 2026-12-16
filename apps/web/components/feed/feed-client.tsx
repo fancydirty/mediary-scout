@@ -18,6 +18,7 @@ import { useCinemaOverlay } from "../cinema-overlay-context";
 import { CollectionDrawer } from "./collection-drawer";
 import { CurationStream, type DirectAcquireTarget } from "./curation-stream";
 import { FeedSideChat, type SideChatTopic } from "./feed-side-chat";
+import { ReadyNotice } from "../cue/ready-notice";
 import { TrackingTimeline } from "./tracking-timeline";
 
 function mediaNamespaceKey(mediaType: string, tmdbId: number): string {
@@ -80,15 +81,16 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
     const midnight = Date.parse(today + "T00:00:00+08:00") + 86_400_000;
     const refreshDay = () => { if (!document.hidden && Date.now() >= midnight) router.refresh(); };
     const timer = setTimeout(refreshDay, Math.max(0, midnight - Date.now() + 100));
-    document.addEventListener("visibilitychange", refreshDay);
+    const onVisible = () => { if (!document.hidden && !isDemo) router.refresh(); };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       clearTimeout(timer);
-      document.removeEventListener("visibilitychange", refreshDay);
+      document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [router, today]);
+  }, [router, today, isDemo]);
 
   const [collections, setCollections] = useState<CollectionView[]>(initialData.collections);
-  const [proactiveDoc, setProactiveDoc] = useState<FeedPageData["proactiveDoc"]>(initialData.proactiveDoc);
+  const [demoDoc, setDemoDoc] = useState<FeedPageData["proactiveDoc"] | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editingCollection, setEditingCollection] = useState<CollectionView | null>(null);
   const [sideChatTopic, setSideChatTopic] = useState<SideChatTopic | null>(null);
@@ -264,15 +266,17 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
               ))}
             </section>
           ) : null}
+          {initialData.cueNotice && <ReadyNotice key={initialData.cueNotice.id + initialData.cueNotice.revision} notice={initialData.cueNotice} />}
           <ActiveRequests />
           <TrackingTimeline key={today} days={initialData.timelineDays} isDemo={isDemo} />
 
           <div className="border-t border-[var(--m2-rule-subtle)] pt-10">
             <CurationStream
               initialEdition={initialData.edition}
+              editionRevision={initialData.editionRevision}
               editionNeedsLazyLoad={initialData.editionNeedsLazyLoad}
               collections={collections}
-              proactiveDoc={proactiveDoc}
+              proactiveDoc={demoDoc ?? initialData.proactiveDoc}
               storageId={storageId}
               isDemo={isDemo}
               busyAcquireKeys={busyAcquireKeys}
@@ -289,7 +293,7 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
                 setDrawerOpen(true);
               }}
               onDeleteCollection={handleDeleteCollection}
-              onProactiveDocSaved={setProactiveDoc}
+              onProactiveDocSaved={doc => isDemo ? setDemoDoc(doc) : router.refresh()}
               onOpenSideChat={setSideChatTopic}
             />
           </div>

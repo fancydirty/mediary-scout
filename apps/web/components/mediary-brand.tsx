@@ -1,3 +1,5 @@
+import type { CueExpression } from "./cue/cue-expression";
+
 // The same vector originals as the native app. Let the wordmark follow the theme.
 export function MediaryWordmark() {
   return (
@@ -23,12 +25,21 @@ export function LibraryMark({ active, size = 22 }: { active: boolean; size?: num
   );
 }
 
-export function CueFace({ size = 28, muted = false }: { size?: number; muted?: boolean }) {
+export function CueFace({ size = 28, muted = false, expression = "still" }: {
+  size?: number; muted?: boolean; expression?: CueExpression;
+}) {
   return (
-    <svg aria-hidden="true" className="shrink-0" width={size} height={size} viewBox="0 0 48 48" opacity={muted ? 0.72 : 1}>
+    <svg aria-hidden="true" data-cue-face={expression} className="shrink-0" width={size} height={size}
+      viewBox="0 0 48 48" opacity={muted ? 0.72 : 1} fill="none">
       <path d="M5 20C10 10 34 13 39 25Q45 43 28 45L19 44Q5 47 4 34Z" fill="#688e82" />
-      <rect x={3} y={6} width={42} height={32} rx={16} fill="#d6fff0" transform="rotate(-11 24 22)" />
-      <path d="M17 21v5M29 19v5" stroke="#10221a" strokeWidth={5} strokeLinecap="round" />
+      <g className="cue-mask" stroke="#10221a" strokeWidth={5} strokeLinecap="round">
+        <rect x={3} y={6} width={42} height={32} rx={16} fill="#d6fff0" stroke="none" transform="rotate(-11 24 22)" />
+        <g className="cue-gaze">
+          <path className="cue-pupil" d="M17 21v5" />
+          <path className="cue-pupil" d="M29 19v5" />
+        </g>
+        <path className="cue-smile" opacity={0} strokeWidth={3.3} d="M13.6 24.6q2.4-5.5 6.6-1.1M25.8 22.5q2.4-5.5 6.6-1.1" />
+      </g>
     </svg>
   );
 }

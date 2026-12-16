@@ -1,0 +1,50 @@
+/* The face stays in its original 48-unit frame. Only the front plane and eyes move. */
+.cue-mask, .cue-gaze, .cue-pupil, .cue-smile {
+  transform-box: view-box;
+  transform-origin: 24px 22px;
+}
+.cue-pupil:first-child { transform-origin: 17px 23px; }
+.cue-pupil:last-child { transform-origin: 29px 21px; }
+.cue-smile { opacity: 0; }
+[data-cue-face="waiting"] .cue-mask { transform: translate(.8px, -.5px) rotate(10deg); }
+[data-cue-face="waiting"] .cue-gaze { transform: translate(1px, .8px); }
+[data-cue-face="working"] .cue-pupil { transform: scaleY(.76); }
+@media (prefers-reduced-motion: no-preference) {
+  .cue-mask,.cue-gaze,.cue-pupil { transition: transform 230ms cubic-bezier(.22,1,.36,1); }
+  [data-cue-face="idle"] .cue-pupil { animation: cue-blink 8.4s ease-in-out infinite; }
+  [data-cue-face="thinking"] .cue-gaze { animation: cue-glance 2.9s cubic-bezier(.65,0,.35,1) infinite; }
+  [data-cue-face="thinking"] .cue-mask { animation: cue-listen 2.9s ease-in-out infinite; }
+  [data-cue-face="working"] .cue-mask { animation: cue-focus 1.6s cubic-bezier(.65,0,.35,1) infinite; }
+  [data-cue-face="waiting"] .cue-pupil { animation: cue-blink 8.4s ease-in-out infinite; }
+  [data-cue-face="happy"] .cue-mask { animation: cue-lift 920ms cubic-bezier(.22,1,.36,1); }
+  [data-cue-face="happy"] .cue-gaze { animation: cue-squint 1.15s ease-out; }
+  [data-cue-face="happy"] .cue-smile { animation: cue-smile 1.15s ease-out; }
+  [data-cue-face="puzzled"] .cue-mask { animation: cue-pause 1.3s cubic-bezier(.22,1,.36,1); }
+  [data-cue-face="puzzled"] .cue-pupil:last-child { animation: cue-question 1.3s ease-out; }
+}
+@keyframes cue-blink {
+  0%,36%,38.5%,89%,91.5%,100% { transform: scaleY(1); }
+  37%,90% { transform: scaleY(.12); }
+}
+@keyframes cue-glance {
+  0%,100% { transform: translate(0,0); }
+  16%,42% { transform: translate(3px,-2.5px); }
+  59%,80% { transform: translate(-2px,-2px); }
+}
+@keyframes cue-listen {
+  0%,100% { transform: translateY(0); }
+  40%,65% { transform: translateY(-1.3px) rotate(-3deg); }
+}
+@keyframes cue-focus {
+  0%,100% { transform: translate(0,1px) rotate(2deg); }
+  45%,60% { transform: translate(1.6px,3px) rotate(6deg); }
+}
+@keyframes cue-lift {
+  0%,100% { transform: translateY(0); }
+  15% { transform: translateY(1.3px) scaleY(.95); }
+  43%,53% { transform: translateY(-3px) rotate(-5deg); }
+}
+@keyframes cue-squint { 0%,100% { opacity:1; } 12%,83% { opacity:0; } }
+@keyframes cue-smile { 0%,100% { opacity:0; } 13%,82% { opacity:1; } }
+@keyframes cue-pause { 0%,100% { transform: rotate(0); } 25%,60% { transform: rotate(13deg); } }
+@keyframes cue-question { 0%,100% { transform: scaleY(1); } 24%,62% { transform: scaleY(.54); } }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Download,
   Film,
@@ -22,6 +22,7 @@ import type {
   CueEditionUnitWithStatus,
   CueEditionView,
 } from "../../lib/feed/edition";
+import { hiddenByFeedback } from "../../lib/feed/edition-feedback";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { useCinemaOverlay } from "../cinema-overlay-context";
 import type { FeedPageData } from "../../lib/feed/feed-server-data";
@@ -44,6 +45,7 @@ function mediaNamespaceKey(mediaType: string, tmdbId: number): string {
 
 export function CurationStream({
   initialEdition,
+  editionRevision = "",
   editionNeedsLazyLoad,
   collections,
   proactiveDoc,
@@ -61,6 +63,7 @@ export function CurationStream({
   onOpenSideChat,
 }: {
   initialEdition: CueEditionView | null;
+  editionRevision?: string | undefined;
   editionNeedsLazyLoad: boolean;
   collections: readonly CollectionView[];
   proactiveDoc: FeedPageData["proactiveDoc"];
@@ -78,53 +81,36 @@ export function CurationStream({
   onOpenSideChat: (topic: SideChatTopic) => void;
 }) {
   const { openMediaSheet, showToast } = useCinemaOverlay();
-  const [edition, setEdition] = useState<CueEditionView | null>(initialEdition);
-  const [loadingInitialEdition, setLoadingInitialEdition] = useState<boolean>(
-    editionNeedsLazyLoad && !initialEdition,
-  );
+  const [local, setLocal] = useState<{ revision: string; edition: CueEditionView | null } | null>(null);
+  const hasLocal = local?.revision === editionRevision;
+  const edition = hasLocal ? local.edition : initialEdition;
+  const loadingInitialEdition = !hasLocal && editionNeedsLazyLoad && !initialEdition;
+  const [savingFeedback, setSavingFeedback] = useState(false);
   const [refreshingEdition, setRefreshingEdition] = useState(false);
   const [likedKeys, setLikedKeys] = useState<Set<string>>(new Set());
   const [dismissedKeys, setDismissedKeys] = useState<Set<string>>(new Set());
   const [prefsModalOpen, setPrefsModalOpen] = useState(false);
   const [batchBusySlug, setBatchBusySlug] = useState<string | null>(null);
   const [deletingSlug, setDeletingSlug] = useState<string | null>(null);
-  const lazyLoadedRef = useRef(false);
 
   useEffect(() => {
-    if (!editionNeedsLazyLoad || initialEdition || lazyLoadedRef.current) return;
-    lazyLoadedRef.current = true;
-    setLoadingInitialEdition(true);
+    if (!loadingInitialEdition) return;
+    const ctrl = new AbortController();
     const qs = storageId ? `?w=${encodeURIComponent(storageId)}` : "";
-    void fetch(`/api/feed/edition${qs}`, { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          data: {
-            ok?: boolean;
-            edition?: CueEditionView;
-            source?: "llm" | "fallback";
-          } | null,
-        ) => {
-          if (data?.ok && data.edition) {
-            setEdition({
-              ...data.edition,
-              ...(data.source && !data.edition.source ? { source: data.source } : {}),
-            });
-          }
-        },
-      )
-      .catch(() => undefined)
-      .finally(() => {
-        setLoadingInitialEdition(false);
-      });
-  }, [editionNeedsLazyLoad, initialEdition, storageId]);
+    const received = (edition: CueEditionView | null) => {
+      if (!ctrl.signal.aborted) setLocal({ revision: editionRevision, edition });
+    };
+    void fetch(`/api/feed/edition${qs}`, { cache: "no-store", signal: ctrl.signal })
+      .then(res => res.ok ? res.json() : null)
+      .then(data => received(data?.ok ? data.edition ?? null : null))
+      .catch(() => received(null));
+    return () => ctrl.abort();
+  }, [editionRevision, loadingInitialEdition, storageId]);
 
-  const visibleUnits = (edition?.units ?? []).filter(
-    (u) => !dismissedKeys.has(mediaNamespaceKey(u.mediaType, u.tmdbId)),
-  );
+  const visibleUnits = (edition?.units ?? []).filter(unit => !hiddenByFeedback(unit, dismissedKeys));
 
   const handleRefreshEdition = async () => {
-    if (refreshingEdition || loadingInitialEdition) return;
+    if (refreshingEdition || loadingInitialEdition || savingFeedback) return;
     if (isDemo) {
       showToast("演示站展示预设策展样例，自部署后可随时换一期");
       return;
@@ -153,24 +139,11 @@ export function CurationStream({
         return;
       }
       const resolvedSource = json.source ?? json.edition.source;
+      setLocal({ revision: editionRevision, edition: json.edition });
       if (json.exhausted) {
-        if (json.edition.units.length > 0) {
-          setDismissedKeys(new Set());
-          setEdition({
-            ...json.edition,
-            ...(resolvedSource ? { source: resolvedSource } : {}),
-          });
-        } else if (resolvedSource) {
-          setEdition((prev) => (prev ? { ...prev, source: resolvedSource } : prev));
-        }
-        showToast("当前候选池已展示完毕，添加更多藏片或调整偏好后可刷新更多");
+        showToast("暂时没有更多合适的作品，可以稍后再试。");
         return;
       }
-      setDismissedKeys(new Set());
-      setEdition({
-        ...json.edition,
-        ...(resolvedSource ? { source: resolvedSource } : {}),
-      });
       if (resolvedSource === "fallback") {
         showToast("当前模型暂不可用，已切换基础关联简版");
       } else {
@@ -188,52 +161,29 @@ export function CurationStream({
     sentiment: "like" | "dislike",
   ) => {
     const key = mediaNamespaceKey(unit.mediaType, unit.tmdbId);
-    if (sentiment === "like") {
-      setLikedKeys((prev) => new Set(prev).add(key));
-      if (isDemo) {
-        showToast(`演示模式已记录对《${unit.title}》的喜好`);
-        return;
-      }
-      try {
-        await fetch("/api/feed/edition", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            action: "feedback",
-            tmdbId: unit.tmdbId,
-            mediaType: unit.mediaType,
-            title: unit.title,
-            sentiment: "like",
-          }),
-        });
-        showToast(`已记住你喜欢《${unit.title}》这类作品`);
-      } catch {
-        showToast("记录偏好失败");
-      }
-      return;
-    }
-
-    // Dislike: immediately hide from stream and persist dismissal
-    setDismissedKeys((prev) => new Set(prev).add(key));
-    if (isDemo) {
-      showToast(`已移除《${unit.title}》`);
-      return;
-    }
+    if (savingFeedback || refreshingEdition) return;
+    const like = sentiment === "like";
+    setSavingFeedback(true);
     try {
-      await fetch("/api/feed/edition", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          action: "feedback",
-          tmdbId: unit.tmdbId,
-          mediaType: unit.mediaType,
-          title: unit.title,
-          sentiment: "dislike",
-        }),
-      });
-      showToast(`后续将减少推荐《${unit.title}》同类作品`);
+      let remembered = false;
+      if (!isDemo) {
+        const response = await fetch("/api/feed/edition", {
+          method: "POST", redirect: "error", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action: "feedback", tmdbId: unit.tmdbId, mediaType: unit.mediaType,
+            title: unit.title, sentiment }),
+        });
+        const data = response.ok && await response.json();
+        if (!data?.ok || data.sentiment !== sentiment || data.mediaKey !== key) throw new Error();
+        remembered = data.remembered === true;
+      }
+      if (like) setLikedKeys(prev => new Set(prev).add(key));
+      else setDismissedKeys(prev => new Set(prev).add(key));
+      showToast(isDemo ? "演示模式下暂时记录了反馈" : like ? `已记住你喜欢《${unit.title}》这类作品`
+        : remembered ? `后续将减少推荐《${unit.title}》同类作品` : "已移除这部，长期偏好未更改。");
     } catch {
-      showToast("反馈提交失败");
+      showToast("未能确认反馈已保存，请重试。");
+    } finally {
+      setSavingFeedback(false);
     }
   };
 
@@ -295,7 +245,7 @@ export function CurationStream({
               variant="secondary"
               size="sm"
               className="h-8 px-3.5"
-              disabled={refreshingEdition || loadingInitialEdition}
+              disabled={refreshingEdition || loadingInitialEdition || savingFeedback}
               onClick={() => void handleRefreshEdition()}
             >
               <RefreshCw
@@ -467,6 +417,7 @@ export function CurationStream({
                           type="button"
                           aria-label={`对《${unit.title}》感兴趣`}
                           aria-pressed={isLiked}
+                          disabled={savingFeedback || refreshingEdition}
                           onClick={() => void handleFeedback(unit, "like")}
                           className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs transition-colors ${
                             isLiked
@@ -484,6 +435,7 @@ export function CurationStream({
                         <button
                           type="button"
                           aria-label={`少推《${unit.title}》这类作品`}
+                          disabled={savingFeedback || refreshingEdition}
                           onClick={() => void handleFeedback(unit, "dislike")}
                           className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs text-[var(--m2-ink-3)] transition-colors hover:bg-[var(--m2-ghost-bg)] hover:text-[var(--m2-ink)]"
                         >
@@ -720,6 +672,7 @@ export function CurationStream({
           isDemo={isDemo}
           onClose={() => setPrefsModalOpen(false)}
           onSaved={(updated) => {
+            if (!isDemo) setLocal({ revision: editionRevision, edition: null });
             onProactiveDocSaved(updated);
           }}
           onToast={showToast}

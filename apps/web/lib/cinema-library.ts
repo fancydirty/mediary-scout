@@ -1,4 +1,5 @@
 import {
+  type EpisodeCopy,
   type PlaybackProgress,
   type TmdbEnrichmentKind,
 } from "@media-track/workflow";
@@ -99,6 +100,7 @@ export interface CinemaLibraryData {
   libraryCount: number;
   hasSpaceAttention: boolean;
   /** Shared raw account snapshots so `/feed` and `/cue` reuse one DB query pass without duplicating reads. */
+  rawEpisodeCopies?: readonly EpisodeCopy[];
   rawProgressRows: PlaybackProgress[];
   rawStorages: Awaited<ReturnType<ReturnType<typeof getWorkflowRepository>["listConnectedStorages"]>>;
   rawNotifications: Awaited<ReturnType<ReturnType<typeof getWorkflowRepository>["listNotifications"]>>;
@@ -454,6 +456,7 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
     inProgress,
     libraryCount: rawWall.length,
     hasSpaceAttention,
+    rawEpisodeCopies: episodeCopies,
     rawProgressRows: progressRows,
     rawStorages: storages,
     rawNotifications: notifications,

@@ -7,8 +7,9 @@ import {
   createIdGenerator,
   lastAssistantMessageIsCompleteWithApprovalResponses,
 } from "ai";
-import { ArrowUp, ArrowUpRight, Loader2, RefreshCw, Square, X } from "lucide-react";
+import { ArrowUp, ArrowUpRight, RefreshCw, Square, X } from "lucide-react";
 import { CueFace } from "../mediary-brand";
+import { useRouter } from "../../lib/use-router";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import type { AskUserChoiceOption, AskUserChoiceOutput } from "../../lib/cue/cue-tools";
 import type { CueUIMessage } from "../../lib/cue/shared";
@@ -130,6 +131,7 @@ export function FeedSideChatSession({
   onClose: () => void;
 }) {
   const { refreshActivity, showToast } = useCinemaOverlay();
+  const router = useRouter();
   const [input, setInput] = useState("");
   const [undoneMemoryKeys, setUndoneMemoryKeys] = useState<Record<string, boolean>>({});
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -309,6 +311,10 @@ export function FeedSideChatSession({
       });
     },
     onFinish: ({ message }) => {
+      if (window.location.pathname === "/feed" && message.parts.some(part =>
+        part.type === "tool-rememberPreference" && "output" in part && (part.output as { ok?: boolean } | null)?.ok)) {
+        router.refresh();
+      }
       if (message.parts.some(part => "output" in part &&
         (part.type === "tool-acquireMovie" || part.type === "tool-acquireSeries" || part.type === "tool-replaceSource") &&
         (part.output as { ok?: boolean } | null)?.ok)) onAction?.();
@@ -395,7 +401,7 @@ export function FeedSideChatSession({
       >
         {messages.length === 0 ? (
           <div className="m-auto flex w-full max-w-[310px] flex-col items-center gap-3 py-4">
-            <CueFace size={62} />
+            <CueFace size={62} expression="idle" />
             <h4 className="m-0 text-[21px] font-semibold tracking-tight">想聊点什么？</h4>
             {topic.subtitle && !episodeNumber ? (
               <p className="m-0 line-clamp-3 text-center text-sm leading-relaxed text-[var(--m2-ink-2)]">{topic.subtitle}</p>
@@ -484,13 +490,14 @@ export function FeedSideChatSession({
 
           {isBusy ? (
             <div className="inline-flex items-center gap-2 px-1 text-xs text-[var(--m2-ink-3)]">
-              <Loader2 size={12} className="animate-spin text-[var(--m2-accent-text)]" aria-hidden="true" />
+              {messages.at(-1)?.role !== "assistant" && <CueFace size={27} expression="thinking" />}
               影伴正在核对…
             </div>
           ) : null}
 
           {error ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] bg-[var(--m2-danger-soft)] px-3.5 py-2.5 text-xs text-[var(--m2-danger)]">
+              <CueFace size={25} expression="puzzled" />
               <span>{formatSideError(error)}</span>
               <Button
                 variant="secondary"

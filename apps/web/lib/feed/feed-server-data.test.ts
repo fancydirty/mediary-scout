@@ -901,4 +901,206 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
       libSpy.mockRestore();
     }
   });
+
+  it("getFeedPageData SSR prunes watched, substantively resumed, dismissed, and ungrounded cached units without burning LLM, and falls back to lazy load when preferences change", async () => {
+    const { PLAYBACK_TICKS_PER_SECOND } = await import("@media-track/workflow");
+    const { editWorkspaceFromUser, loadCueWorkspacePrefix } = await import("../cue/cue-workspace");
+    const {
+      CUE_FEED_DISMISSED_SETTING_KEY,
+      CUE_FEED_EDITION_SETTING_KEY,
+      computeCueEditionPreferenceFingerprint,
+      computeCueEditionStateFingerprint,
+      toShanghaiIssueDate,
+    } = await import("./edition");
+
+    const repo = new InMemoryWorkflowRepository();
+    const seedState: TrackedSeasonState = {
+      accountId: "acct_1",
+      connectedStorageId: null,
+      title: {
+        id: "tmdb_movie_693134",
+        tmdbId: 693134,
+        type: "movie",
+        title: "沙丘 2",
+        originalTitle: "Dune: Part Two",
+        year: 2024,
+        aliases: [],
+        posterPath: "/d2.jpg",
+      },
+      season: {
+        id: "tmdb_movie_693134_s1",
+        mediaTitleId: "tmdb_movie_693134",
+        seasonNumber: 1,
+        status: "completed",
+        qualityPreference: "high",
+        storageDirectoryId: "dir_1",
+        totalEpisodes: 1,
+        latestAiredEpisode: 1,
+        latestAiredSource: "metadata",
+      },
+      episodes: [
+        {
+          trackedSeasonId: "tmdb_movie_693134_s1",
+          episodeCode: "MOVIE",
+          airDate: "2024-03-01",
+          title: "沙丘 2",
+          airStatus: "aired",
+          obtained: true,
+          metadataStatus: "confirmed",
+          verifiedFileIds: ["f1"],
+        },
+      ],
+    };
+
+    const wsInitial = await loadCueWorkspacePrefix(repo, "acct_1");
+    const todayIssueDate = toShanghaiIssueDate();
+    const prefFpInitial = computeCueEditionPreferenceFingerprint({ workspaceFiles: wsInitial });
+    const stateFpInitial = computeCueEditionStateFingerprint({
+      trackedStates: [seedState],
+      workspaceFiles: wsInitial,
+    });
+
+    await repo.setAccountSetting(
+      "acct_1",
+      CUE_FEED_DISMISSED_SETTING_KEY,
+      JSON.stringify(["movie:335984"]),
+    );
+    await repo.setAccountSetting(
+      "acct_1",
+      CUE_FEED_EDITION_SETTING_KEY,
+      JSON.stringify({
+        generatedAt: new Date().toISOString(),
+        issueDate: todayIssueDate,
+        source: "llm",
+        stateFingerprint: stateFpInitial,
+        preferenceFingerprint: prefFpInitial,
+        units: [
+          {
+            tmdbId: 792307,
+            mediaType: "movie",
+            title: "可怜的东西",
+            year: 2023,
+            posterPath: "/pt.jpg",
+            anchorLabel: "片库现片 · 尚未观看",
+            reason: "仅测试秒开 5 秒，仍应保留。",
+            evidence: { kind: "library_unplayed" },
+          },
+          {
+            tmdbId: 329865,
+            mediaType: "movie",
+            title: "降临",
+            year: 2016,
+            posterPath: "/arr.jpg",
+            anchorLabel: "关联自《沙丘 2》",
+            reason: "已看 45 秒形成实质续看进度，应撤下。",
+            evidence: { kind: "seed", seedTmdbId: 693134, seedMediaType: "movie" },
+          },
+          {
+            tmdbId: 335984,
+            mediaType: "movie",
+            title: "银翼杀手 2049",
+            year: 2017,
+            posterPath: "/br.jpg",
+            anchorLabel: "口碑精选",
+            reason: "已点不感兴趣，应撤下。",
+            evidence: { kind: "discover" },
+          },
+          {
+            tmdbId: 155,
+            mediaType: "movie",
+            title: "黑暗骑士",
+            year: 2008,
+            posterPath: "/dk.jpg",
+            anchorLabel: "关联自《编造的不存在片》",
+            reason: "旧缓存无真实依据关联卡，应撤下。",
+          },
+        ],
+      }),
+    );
+
+    const getRepoSpy = vi.spyOn(workflowRuntimeMod, "getWorkflowRepository").mockReturnValue(repo);
+    const getAccountSpy = vi
+      .spyOn(workflowRuntimeMod, "getCurrentAccountId")
+      .mockResolvedValue("acct_1");
+    const warmSpy = vi
+      .spyOn(workflowRuntimeMod, "ensureVirtualEmbyTmdbEnrichment")
+      .mockResolvedValue();
+    const libSpy = vi.spyOn(cinemaLibraryMod, "getCinemaLibraryData").mockResolvedValue({
+      continueWatching: [],
+      posterEntries: [
+        {
+          tmdbId: 792307,
+          type: "movie",
+          title: "可怜的东西",
+          year: 2023,
+          posterPath: "/pt.jpg",
+          backdropPath: null,
+          overview: "现片",
+          seasonCount: 1,
+          obtainedEpisodes: 1,
+          totalAiredEpisodes: 1,
+          totalEpisodes: 1,
+          releaseDate: "2023-12-08",
+          state: "complete",
+          airing: false,
+        },
+      ],
+      inProgress: [],
+      libraryCount: 2,
+      hasSpaceAttention: false,
+      rawProgressRows: [
+        // 5s brief probe on 792307 -> NOT substantive, stays in edition!
+        {
+          accountId: "acct_1",
+          tmdbId: 792307,
+          mediaType: "movie",
+          seasonNumber: 1,
+          episodeNumber: 1,
+          positionTicks: 5 * PLAYBACK_TICKS_PER_SECOND,
+          durationTicks: 7200 * PLAYBACK_TICKS_PER_SECOND,
+          played: false,
+          playCount: 0,
+          lastPlayedAt: new Date().toISOString(),
+        },
+        // 45s substantive resume on 329865 -> withdrawn on SSR!
+        {
+          accountId: "acct_1",
+          tmdbId: 329865,
+          mediaType: "movie",
+          seasonNumber: 1,
+          episodeNumber: 1,
+          positionTicks: 45 * PLAYBACK_TICKS_PER_SECOND,
+          durationTicks: 7200 * PLAYBACK_TICKS_PER_SECOND,
+          played: false,
+          playCount: 0,
+          lastPlayedAt: new Date().toISOString(),
+        },
+      ],
+      rawStorages: [],
+      rawNotifications: [],
+      rawTrackedStates: [seedState],
+    });
+
+    try {
+      const ssr1 = await getFeedPageData();
+      expect(ssr1.editionNeedsLazyLoad).toBe(false);
+      expect(ssr1.edition?.units.map((u) => u.tmdbId)).toEqual([792307]);
+
+      // Edit topic memory (memories/taste-profile.md) without changing issueDate -> SSR withdraws stale cached edition and triggers lazy load!
+      await editWorkspaceFromUser(repo, "acct_1", {
+        path: "memories/taste-profile.md",
+        op: "write",
+        content: "# 观影口味\n- 近期偏爱轻松公路喜剧",
+      });
+
+      const ssr2 = await getFeedPageData();
+      expect(ssr2.edition).toBeNull();
+      expect(ssr2.editionNeedsLazyLoad).toBe(true);
+    } finally {
+      getRepoSpy.mockRestore();
+      getAccountSpy.mockRestore();
+      warmSpy.mockRestore();
+      libSpy.mockRestore();
+    }
+  });
 });

@@ -1,3 +1,6 @@
+import { headers } from "next/headers";
+import { allowsTailnetMedia } from "../../lib/tailnet-media";
+import { isRemoteRequest } from "../../lib/request-boundary";
 import { Suspense } from "react";
 import { connection } from "next/server";
 import { AccountIdentityLoader } from "../../components/account-identity-loader";
@@ -31,7 +34,8 @@ function FeedShellFallback() {
 
 async function FeedSurface() {
   await connection();
-  const data = await getFeedPageData();
+  const hdrs = await headers();
+  const data = await getFeedPageData(!isRemoteRequest(hdrs) || allowsTailnetMedia(hdrs));
 
   return (
     <CinemaShell

@@ -11,6 +11,7 @@ import {
   type WorkflowRepository,
 } from "@media-track/workflow";
 import { refreshCueHistoryChoices } from "./pick-availability";
+import { refreshCueReceipts } from "./preferences";
 import { isSpaceAttentionNotice } from "../cinema-library";
 import { isDemoMode } from "../demo-mode";
 import {
@@ -192,6 +193,7 @@ export async function loadCueHistoryData(options?: {
     const hasMore = rawRecords.length > limit;
     const pageRecords = hasMore ? rawRecords.slice(rawRecords.length - limit) : rawRecords;
     const messages = pageRecords.map(recordToCueUIMessage);
+    if (authed && !demo) await refreshCueReceipts(repo, accountId, messages);
     if (authed && !demo) await refreshCueHistoryChoices(repo, accountId, messages, options?.allowProxyStreams ?? false);
     const oldest = pageRecords[0];
     const nextBeforeCursor =
@@ -279,6 +281,7 @@ export async function loadCueHistoryData(options?: {
   }
 
   const messages = pageRecords.map(recordToCueUIMessage);
+  if (authed && !demo) await refreshCueReceipts(repo, accountId, messages);
   if (authed && !demo) await refreshCueHistoryChoices(repo, accountId, messages, options?.allowProxyStreams ?? false);
 
   const storages = authed ? await repo.listConnectedStorages(accountId) : [];
