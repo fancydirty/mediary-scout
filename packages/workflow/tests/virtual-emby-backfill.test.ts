@@ -339,6 +339,8 @@ describe("Virtual Emby historical library backfill", () => {
     const movieCopies = await repo.listEpisodeCopies("ts_interstellar");
     expect(movieCopies).toHaveLength(1);
     expect(movieCopies[0]?.fileIds).toEqual(["fid_interstellar_4k"]);
+    expect(movieCopies[0]?.quality).toBe("4K");
+    expect(movieCopies[0]?.runId).not.toBe("virtual_emby_backfill");
     expect(movieCopies[0]?.sizeBytes).toBe(114_000_000_000);
     expect(movieCopies[0]?.fileStatus ?? "present").toBe("present");
 

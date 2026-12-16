@@ -1,5 +1,5 @@
 import type { ConnectedStorage } from "./account-credentials.js";
-import { resolveCopyQualityFromVideos, sameFileIdSet } from "./copy-resolution.js";
+import { INDEXED_VIDEO_RUN_ID, knownCopyQuality, resolveCopyQualityFromVideos, sameFileIdSet } from "./copy-resolution.js";
 import { episodeCode, supersedesLegacyFiles, type EpisodeCopy, type PackageTreeFile } from "./domain.js";
 import { drivePacer } from "./drive-pacer.js";
 import { protectedDirectoryIdsFor } from "./library-cleanup.js";
@@ -426,6 +426,8 @@ async function inspect(input: {
     next.set(current.episodeCode, {
       ...current,
       ...extra,
+      ...(present && current.runId === "virtual_emby_backfill" && extra.quality !== undefined
+        ? { runId: INDEXED_VIDEO_RUN_ID } : {}),
       fileIds: present ? distinct : current.fileIds,
       sizeBytes,
       fileStatus: present ? "present" : "missing_on_drive",
@@ -459,7 +461,7 @@ async function inspect(input: {
       if (restored.length) {
         verified = true;
         const inferred = qualityFor(restored);
-        const existingQuality = c.quality?.trim() ? c.quality : null;
+        const existingQuality = knownCopyQuality(c);
         const quality = sameFileIdSet(restored, c.fileIds) ? existingQuality ?? inferred : inferred;
         update(c, restored, { quality });
       }
@@ -491,12 +493,12 @@ async function inspect(input: {
       removedFiles += removed;
     } else if (!unknown && c !== prior) {
       const inferred = qualityFor(retained);
-      const priorQuality = prior?.quality?.trim() ? prior.quality : null;
+      const priorQuality = knownCopyQuality(prior);
       const quality = prior && sameFileIdSet(retained, prior.fileIds) ? priorQuality ?? inferred : inferred;
       update(c, retained, { bindingSource: prior?.bindingSource ?? "legacy", quality });
-    } else if (!unknown && c === prior && !c.quality?.trim()) {
+    } else if (!unknown && c === prior && !knownCopyQuality(c)) {
       const inferred = qualityFor(retained);
-      if (inferred) {
+      if (inferred || (c.runId === "virtual_emby_backfill" && retained.every(id => found.has(id)))) {
         update(c, retained, { quality: inferred });
       }
     }
@@ -539,7 +541,7 @@ async function inspect(input: {
       subs.forEach((f) => listedSubs.add(f.fileId));
       const inferred = qualityFor(choice.files);
       const preserveExisting = !replacesLoss && Boolean(prior) && sameFileIdSet(choice.files, prior!.fileIds);
-      const priorQuality = prior?.quality?.trim() ? prior.quality : null;
+      const priorQuality = knownCopyQuality(prior);
       update(prior ?? receipt(state, storageId, choice.code, copies, now), choice.files, {
         bindingSource: choice.via,
         quality: preserveExisting ? priorQuality ?? inferred : inferred,

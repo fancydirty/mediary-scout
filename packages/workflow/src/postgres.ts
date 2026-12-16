@@ -2127,7 +2127,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
             "subtitle_files = CASE WHEN jsonb_array_length(EXCLUDED.file_ids) > 0 AND episode_copies.file_ids <> EXCLUDED.file_ids THEN EXCLUDED.subtitle_files WHEN jsonb_array_length(EXCLUDED.subtitle_files) > 0 THEN EXCLUDED.subtitle_files ELSE episode_copies.subtitle_files END, " +
             "binding_source = CASE WHEN jsonb_array_length(EXCLUDED.file_ids) > 0 AND episode_copies.file_ids <> EXCLUDED.file_ids THEN EXCLUDED.binding_source ELSE COALESCE(EXCLUDED.binding_source, episode_copies.binding_source) END, " +
             "size_bytes = COALESCE(EXCLUDED.size_bytes, episode_copies.size_bytes), " +
-            "quality = CASE WHEN jsonb_array_length(episode_copies.file_ids) > 0 AND jsonb_array_length(EXCLUDED.file_ids) > 0 AND episode_copies.file_ids <> EXCLUDED.file_ids THEN EXCLUDED.quality ELSE COALESCE(EXCLUDED.quality, episode_copies.quality) END, " +
+            "quality = CASE WHEN episode_copies.run_id = 'virtual_emby_backfill' THEN EXCLUDED.quality " +
+            "WHEN jsonb_array_length(episode_copies.file_ids) > 0 AND jsonb_array_length(EXCLUDED.file_ids) > 0 AND episode_copies.file_ids <> EXCLUDED.file_ids THEN EXCLUDED.quality ELSE COALESCE(EXCLUDED.quality, episode_copies.quality) END, " +
             "run_id = EXCLUDED.run_id, recorded_at = EXCLUDED.recorded_at, " +
             // Preserve existing missing_on_drive tombstone when an inventory refresh omits fileStatus
             // for the same physical fileIds; reset only when explicit or when genuinely new fileIds land.
@@ -2168,7 +2169,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         const res = await client.query(
           "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
             "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text, $11::jsonb, $12::text) " +
-            "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET file_ids = EXCLUDED.file_ids, size_bytes = COALESCE(EXCLUDED.size_bytes, episode_copies.size_bytes), quality = COALESCE(EXCLUDED.quality, episode_copies.quality), subtitle_files = EXCLUDED.subtitle_files, binding_source = EXCLUDED.binding_source, run_id = EXCLUDED.run_id, recorded_at = EXCLUDED.recorded_at, verified_at = EXCLUDED.verified_at " +
+            "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET file_ids = EXCLUDED.file_ids, size_bytes = COALESCE(EXCLUDED.size_bytes, episode_copies.size_bytes), quality = CASE WHEN episode_copies.run_id = 'virtual_emby_backfill' THEN EXCLUDED.quality ELSE COALESCE(EXCLUDED.quality, episode_copies.quality) END, subtitle_files = EXCLUDED.subtitle_files, binding_source = EXCLUDED.binding_source, run_id = EXCLUDED.run_id, recorded_at = EXCLUDED.recorded_at, verified_at = EXCLUDED.verified_at " +
             "WHERE episode_copies.file_status = 'present' AND jsonb_array_length(episode_copies.file_ids) = 0",
           [copy.trackedSeasonId, copy.episodeCode, copy.storageId, JSON.stringify(copy.fileIds), copy.sizeBytes, copy.quality, copy.runId, copy.recordedAt, copy.fileStatus ?? null, copy.verifiedAt ?? null, JSON.stringify(copy.subtitleFiles ?? []), copy.bindingSource ?? null],
         );

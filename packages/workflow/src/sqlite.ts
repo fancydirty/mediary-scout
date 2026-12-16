@@ -2205,7 +2205,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         "subtitle_files = CASE WHEN json_array_length(excluded.file_ids) > 0 AND episode_copies.file_ids <> excluded.file_ids THEN excluded.subtitle_files WHEN json_array_length(excluded.subtitle_files) > 0 THEN excluded.subtitle_files ELSE episode_copies.subtitle_files END, " +
         "binding_source = CASE WHEN json_array_length(excluded.file_ids) > 0 AND episode_copies.file_ids <> excluded.file_ids THEN excluded.binding_source ELSE COALESCE(excluded.binding_source, episode_copies.binding_source) END, " +
         "size_bytes = COALESCE(excluded.size_bytes, episode_copies.size_bytes), " +
-        "quality = CASE WHEN json_array_length(episode_copies.file_ids) > 0 AND json_array_length(excluded.file_ids) > 0 AND episode_copies.file_ids <> excluded.file_ids THEN excluded.quality ELSE COALESCE(excluded.quality, episode_copies.quality) END, " +
+        "quality = CASE WHEN episode_copies.run_id = 'virtual_emby_backfill' THEN excluded.quality " +
+        "WHEN json_array_length(episode_copies.file_ids) > 0 AND json_array_length(excluded.file_ids) > 0 AND episode_copies.file_ids <> excluded.file_ids THEN excluded.quality ELSE COALESCE(excluded.quality, episode_copies.quality) END, " +
         "run_id = excluded.run_id, recorded_at = excluded.recorded_at, " +
         // Preserve existing missing_on_drive tombstone when an inventory refresh omits fileStatus
         // for the same physical fileIds; reset only when explicit or when genuinely new fileIds land.
@@ -2285,7 +2286,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?, ?, ?) " +
         "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
         "file_ids = excluded.file_ids, size_bytes = COALESCE(excluded.size_bytes, episode_copies.size_bytes), " +
-        "quality = COALESCE(excluded.quality, episode_copies.quality), " +
+        "quality = CASE WHEN episode_copies.run_id = 'virtual_emby_backfill' THEN excluded.quality ELSE COALESCE(excluded.quality, episode_copies.quality) END, " +
         "subtitle_files = excluded.subtitle_files, binding_source = excluded.binding_source, " +
         "run_id = excluded.run_id, recorded_at = excluded.recorded_at, verified_at = excluded.verified_at " +
         "WHERE episode_copies.file_status = 'present' AND json_array_length(episode_copies.file_ids) = 0",

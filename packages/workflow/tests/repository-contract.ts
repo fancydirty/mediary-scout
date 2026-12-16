@@ -1180,6 +1180,18 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
     });
 
     describe("episode_copies", () => {
+      it("does not promote a historical requested resolution to file evidence on later patrols", async () => {
+        const repo = await fresh();
+        const row = { trackedSeasonId: "tmdb_movie_3_movie", episodeCode: "S01E01", storageId: "cs_2",
+          fileIds: ["same-file"], sizeBytes: 2100, quality: "4K", runId: "virtual_emby_backfill", recordedAt: "2026-11-08T00:00:00Z" };
+        for (const fileIds of [[], row.fileIds]) {
+          await repo.upsertEpisodeCopies!([row, { ...row, fileIds, quality: null, runId: "later_patrol" }]);
+          expect((await repo.listEpisodeCopies!(row.trackedSeasonId))[0]).toMatchObject({ fileIds: row.fileIds, quality: null });
+        }
+        await repo.upsertEpisodeCopies!([row, { ...row, quality: "1080P", runId: "verified" }]);
+        expect((await repo.listEpisodeCopies!(row.trackedSeasonId))[0]?.quality).toBe("1080P");
+      });
+
       it("does not apply a replaced file's resolution to a different unknown copy", async () => {
         const repo = await fresh();
         const row = { trackedSeasonId: "tmdb_tv_9_s1", episodeCode: "S01E01", storageId: "cs_1",

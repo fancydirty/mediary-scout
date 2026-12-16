@@ -1,5 +1,11 @@
 import { inferVideoContainerFromPath } from "./virtual-emby-subtitles.js";
 
+/** The original backfill copied the requested season quality even for unlabelled files. */
+export const INDEXED_VIDEO_RUN_ID = "virtual_emby_backfill_v2";
+export function knownCopyQuality(copy?: { runId: string; quality: string | null }): string | null {
+  return copy && copy.runId !== "virtual_emby_backfill" && copy.quality?.trim() ? copy.quality : null;
+}
+
 /** A label on every file in a copy, never a claim about decoded video. */
 export type CopyResolutionLabel = "4K" | "1080P" | "720P";
 export interface LandedVideoEvidence { path?: string | null | undefined }

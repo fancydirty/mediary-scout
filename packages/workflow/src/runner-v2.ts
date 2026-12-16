@@ -18,7 +18,7 @@ import { runTvAcquisitionV2, type RunTvAcquisitionV2Request } from "./acquisitio
 import type { TitleResearchOptions } from "./acquisition-v2/title-research.js";
 import type { BridgedV2Result } from "./acquisition-v2/workflow-v2-bridge.js";
 import { splitSandboxFileId, type VerifiedEpisodeBinding } from "./episode-binding.js";
-import { resolveCopyQualityFromVideos, sameFileIdSet } from "./copy-resolution.js";
+import { knownCopyQuality, resolveCopyQualityFromVideos, sameFileIdSet } from "./copy-resolution.js";
 import { explicitSeasonEpisodeCode } from "./virtual-emby-subtitles.js";
 
 export { explicitSeasonEpisodeCode };
@@ -522,8 +522,8 @@ function resolveUpsertQuality(
   inferred: string | null,
 ): string | null {
   // Never overwrite existing quality on an unchanged physical file set.
-  if (existing && nextFileIds.length > 0 && sameFileIdSet(existing.fileIds, nextFileIds) && existing.quality?.trim()) {
-    return existing.quality;
+  if (existing && nextFileIds.length > 0 && sameFileIdSet(existing.fileIds, nextFileIds)) {
+    return knownCopyQuality(existing) ?? inferred;
   }
   return inferred;
 }

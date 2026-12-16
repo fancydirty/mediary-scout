@@ -930,6 +930,21 @@ describe("real-path episode_copies.quality evidence (runner-v2 & library-calibra
     expect(multiLegacy.quality).toBeNull();
   });
 
+  it("replaces the old backfill's desired resolution only with evidence for this exact file", async () => {
+    await fc.assert(fc.asyncProperty(fc.constantFrom("1080p", "2160p", "WEB"), async tag => {
+      const copy = { trackedSeasonId: "tmdb_tv_700_s1", storageId: "a", episodeCode: "S01E01", fileIds: ["f1"],
+        sizeBytes: 2_000_000_000, quality: "4K", runId: "virtual_emby_backfill", recordedAt: OLD };
+      const result = await planLibraryCalibration({
+        accountId: "acct_default", now: NOW, delayMs: 0, states: [makeCalibrationState("a", 1, "4K")],
+        storages: [makeDrive("a")], copies: [copy],
+        createReader: () => makeCalibrationReader([{ providerFileId: "f1", path: `Clear.S01E01.${tag}.mkv`, sizeBytes: copy.sizeBytes }]),
+      });
+      const row = result.updates.flatMap(update => update.copies)[0];
+      expect(row).toMatchObject({ fileIds: copy.fileIds, quality: tag === "2160p" ? "4K" : tag === "1080p" ? "1080P" : null });
+      expect(row?.runId).not.toBe(copy.runId);
+    }), { numRuns: 10 });
+  });
+
   it("calibration derives quality strictly from matched video basenames, supplements null idempotently, preserves unchanged trusted quality, and handles split/prune/restore/replace cleanly", async () => {
     const files: PackageTreeFile[] = [
       // S01E01: newly indexed 1080P

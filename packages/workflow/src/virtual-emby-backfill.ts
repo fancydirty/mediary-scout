@@ -1,4 +1,3 @@
-import { resolveCopyQualityFromVideos } from "./copy-resolution.js";
 /**
  * Historical library backfill for Virtual Emby (`episode_copies`).
  *
@@ -20,6 +19,7 @@ import { resolveCopyQualityFromVideos } from "./copy-resolution.js";
  *     aborting sibling drives.
  */
 
+import { INDEXED_VIDEO_RUN_ID, resolveCopyQualityFromVideos } from "./copy-resolution.js";
 import type { ConnectedStorage } from "./account-credentials.js";
 import type { EpisodeCopy, MediaType, PackageTreeFile } from "./domain.js";
 import type { StorageExecutor } from "./ports.js";
@@ -40,7 +40,6 @@ import { isBrandStorageAuthError } from "./storage-auth-error.js";
 const DEFAULT_PER_DRIVE_DELAY_MS = 150;
 const MAIN_VIDEO_THRESHOLD_BYTES = 100 * 1024 * 1024;
 const SAMPLE_FILTER_BYTES = 20 * 1024 * 1024;
-const BACKFILL_RUN_ID = "virtual_emby_backfill";
 const EXTRA_OR_TRAILER_RE =
   /(?:^|[\s._\-[\]()])(?:trailer|teaser|sample|featurette|behind[\s._-]*the[\s._-]*scenes|making[\s._-]*of|deleted[\s._-]*scenes?|bonus|extras?|preview|promo|ncop|nced)(?:$|[\s._\-[\]()])|(?:预告片?|花絮|片花|特辑|幕后|删减片段|彩蛋)/i;
 
@@ -318,7 +317,7 @@ function buildCopiesFromDirectoryListing(
         fileIds: [primary.id],
         sizeBytes: Number.isFinite(primary.sizeBytes) && primary.sizeBytes > 0 ? primary.sizeBytes : null,
         quality: resolveCopyQualityFromVideos([{ path: primary.path ?? primary.name }]),
-        runId: BACKFILL_RUN_ID,
+        runId: INDEXED_VIDEO_RUN_ID,
         recordedAt: nowIso,
         fileStatus: "present",
         verifiedAt: nowIso,
@@ -405,7 +404,7 @@ function buildCopiesFromDirectoryListing(
       fileIds: dedupFiles.map((f) => f.id),
       sizeBytes: totalSize > 0 ? totalSize : null,
       quality: resolveCopyQualityFromVideos(dedupFiles),
-      runId: BACKFILL_RUN_ID,
+      runId: INDEXED_VIDEO_RUN_ID,
       recordedAt: nowIso,
       fileStatus: "present",
       verifiedAt: nowIso,
@@ -677,7 +676,7 @@ export async function backfillVirtualEmbyCopies(input: {
                       fileIds: boundVideos.map((file) => file.providerFileId),
                       sizeBytes: boundVideos.reduce((sum, file) => sum + file.sizeBytes, 0),
                       quality: resolveCopyQualityFromVideos(boundVideos),
-                      runId: BACKFILL_RUN_ID,
+                      runId: INDEXED_VIDEO_RUN_ID,
                       recordedAt: nowIso,
                       fileStatus: "present",
                       verifiedAt: nowIso,

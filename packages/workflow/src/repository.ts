@@ -1703,7 +1703,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       const next = this.normalizeEpisodeCopy(copy, resolvedStatus, resolvedVerifiedAt, {
         fileIds: mergedFileIds,
         sizeBytes: sizeBytes ?? existing?.sizeBytes ?? null,
-        quality: filesChanged && existing?.fileIds.length ? copy.quality : copy.quality ?? existing?.quality ?? null,
+        quality: (filesChanged && existing?.fileIds.length) || existing?.runId === "virtual_emby_backfill"
+          ? copy.quality : copy.quality ?? existing?.quality ?? null,
       });
       const nextSubtitleFiles = filesChanged || !existing
         ? (copy.subtitleFiles ?? [])
@@ -1735,7 +1736,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
           this.normalizeEpisodeCopy(copy, "present", copy.verifiedAt, {
             fileIds: [...copy.fileIds],
             sizeBytes: rawSize ?? existing.sizeBytes ?? null,
-            quality: copy.quality ?? existing.quality ?? null,
+            quality: existing.runId === "virtual_emby_backfill" ? copy.quality : copy.quality ?? existing.quality ?? null,
           }),
         );
         changed += 1;
