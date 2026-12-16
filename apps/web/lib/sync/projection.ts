@@ -20,7 +20,7 @@ const MAX_CONNECTORS = 8;
 const localChecks = ["lastHealth", "lastProbe", "lastSubtitleSearch", "lastSubtitleFetch"];
 
 export function isShareablePublicConnector(item: Record<string, unknown>): boolean {
-  return item.networkClass === "public" && /^https:\/\//i.test(String(item.baseUrl ?? "")) && /^https:\/\//i.test(String(item.origin ?? ""));
+  return !Object.hasOwn(item, "definition") && item.networkClass === "public" && /^https:\/\//i.test(String(item.baseUrl ?? "")) && /^https:\/\//i.test(String(item.origin ?? ""));
 }
 const prefs = new Set<string>(SYNC_PREFERENCE_KEYS);
 const mediaTypes = new Set(["movie", "tv", "anime"]);

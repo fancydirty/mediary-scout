@@ -168,3 +168,21 @@ it("links real candidate ids to retained files once without assigning success to
     origins: [{ sourceId: id }, { sourceId: "prowlarr" }] }]);
   expect(JSON.stringify(result)).not.toMatch(/private|secret|materializedFileIds/);
 });
+
+it("checks a source package offline without following URLs, reading secrets or changing the registry", async () => {
+  const definition = { protocol: "mediary-source", schemaVersion: 1, id: "collection", name: "Archive", version: "1.0.1",
+    channels: ["magnet"], auth: "none", request: { method: "POST", path: "/lookup", fields: { keyword: "title" } },
+    response: { results: "$", fields: { title: "name", infoHash: "hash" } },
+    samples: [{ expect: "found", response: [{ name: "$title", hash: "$hash" }] }] };
+  const before = await repo.getAccountSetting(accountId, CONNECTOR_REGISTRY_KEY);
+  expect(await (await POST(request({ operation: "validate", definition }))).json()).toEqual({
+    definitions: [{ id: "collection", version: "1.0.1", channels: ["magnet"], samplesPassed: 1 }],
+  });
+  for (const bad of [{ ...definition, url: "https://example.invalid" }, { ...definition, auth: key }, { ...definition, samples: [{ expect: "found", response: [] }] }]) {
+    const response = await POST(request({ operation: "validate", definition: bad }));
+    expect(response.status).toBe(400);
+    expect(await response.text()).not.toMatch(/secret-credential|https?:/);
+  }
+  expect(calls).toEqual([]);
+  expect(await repo.getAccountSetting(accountId, CONNECTOR_REGISTRY_KEY)).toBe(before);
+});

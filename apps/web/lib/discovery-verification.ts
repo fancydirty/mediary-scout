@@ -25,10 +25,12 @@ export async function verifyDiscoverySource(
     const { item, bearerToken } = binding;
     if (!item.enabled) return { sourceId, status: "skipped", reason: "disabled" };
     if (item.hasToken && !bearerToken) return { sourceId, status: "failed", reason: "missing_credential" };
-    const probe = await probeConnectorManifest(item.baseUrl, connectorOptions(binding, signal));
-    if (!probe.ok) return { sourceId, manifest: { status: "failed", reason: probe.reason } };
-    if (!isDeepStrictEqual(item.manifest, probe.manifest)) return { sourceId, manifest: { status: "changed" } };
-    result.manifest = { status: "ok" };
+    if (!item.definition) {
+      const probe = await probeConnectorManifest(item.baseUrl, connectorOptions(binding, signal));
+      if (!probe.ok) return { sourceId, manifest: { status: "failed", reason: probe.reason } };
+      if (!isDeepStrictEqual(item.manifest, probe.manifest)) return { sourceId, manifest: { status: "changed" } };
+      result.manifest = { status: "ok" };
+    }
   }
   const capabilities = binding?.item.manifest.capabilities;
   const selected = { connectors: binding ? [binding] : [], ...(prowlarr ? { prowlarr } : {}) };

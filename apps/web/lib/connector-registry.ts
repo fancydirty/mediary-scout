@@ -1,7 +1,8 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  ConnectorManifestSchema,
+  ConnectorManifestSchema, ConnectorSearchRequestSchema, ExternalConnectorProvider, JsonSourceDefinitionSchema,
+  parseSourcePackage, sourceManifest, SourcePackageError, validateAndResolveDiscoveryEndpoint, type JsonSourceDefinition,
   isRetiredDiscoveryBaseUrl,
   normalizeDiscoveryBaseUrl,
   probeConnectorManifest,
@@ -44,6 +45,7 @@ export interface StoredConnectorItem {
   networkClass?: DiscoveryNetworkClass;
   enabled: boolean;
   manifest: ConnectorManifest;
+  definition?: JsonSourceDefinition | undefined;
   hasToken: boolean;
   lastHealth?: ConnectorHealth | undefined;
   lastProbe?: ConnectorHealth | undefined;
@@ -64,12 +66,14 @@ type ItemResult = { ok: true; item: StoredConnectorItem } | Failure;
 
 const itemSchema = z.object({
   id: z.uuid(), rev: z.int().positive(), baseUrl: z.string(), origin: z.string(), enabled: z.boolean(),
-  manifest: ConnectorManifestSchema, hasToken: z.boolean(), networkClass: z.enum(["public", "private"]).optional(),
+  manifest: ConnectorManifestSchema, definition: JsonSourceDefinitionSchema.optional(), hasToken: z.boolean(), networkClass: z.enum(["public", "private"]).optional(),
   lastHealth: healthSchema.optional(), lastProbe: healthSchema.optional(),
   lastSubtitleSearch: healthSchema.optional(), lastSubtitleFetch: healthSchema.optional(),
   createdAt: z.string(), updatedAt: z.string(),
-}).refine(({ baseUrl, origin }) => {
+}).refine(({ baseUrl, origin, definition, manifest, networkClass, hasToken }) => {
   try {
+    if (definition && (!networkClass || !isDeepStrictEqual(sourceManifest(definition), manifest) ||
+      (definition.auth !== "none") !== hasToken)) return false;
     return normalizeDiscoveryBaseUrl(baseUrl) === baseUrl && new URL(baseUrl).origin === origin && !isRetiredDiscoveryBaseUrl(baseUrl);
   } catch {
     return false;
@@ -199,7 +203,7 @@ export async function addOrUpdateConnector(
     return { ok: false, message: "Bearer Token 最多 2048 个字符，且仅允许不含空白的可打印 ASCII 字符。" };
   }
   const { registry } = await readRegistry(repo, accountId);
-  const existing = registry?.items.find((item) => item.baseUrl === baseUrl);
+  const existing = registry?.items.find((item) => !item.definition && item.baseUrl === baseUrl);
   const limit = { ok: false, message: `每个账号最多添加 ${MAX_CONNECTORS} 个资源连接器。` } as const;
   if (!existing && (registry?.items.length ?? 0) >= MAX_CONNECTORS) return limit;
   const bearerToken = suppliedToken ?? (existing && await readSecret(repo, accountId, existing));
@@ -210,7 +214,7 @@ export async function addOrUpdateConnector(
   const now = new Date().toISOString();
   const id = existing?.id ?? randomUUID();
   return mutateRegistry<ItemResult>(repo, accountId, (current) => {
-    const latest = current.items.find((item) => item.baseUrl === baseUrl);
+    const latest = current.items.find((item) => !item.definition && item.baseUrl === baseUrl);
     if (latest?.id !== existing?.id || latest?.rev !== existing?.rev) return conflict;
     if (!latest && current.items.length >= MAX_CONNECTORS) return limit;
     const item: StoredConnectorItem = {
@@ -230,9 +234,108 @@ export async function addOrUpdateConnector(
   }, registry === null);
 }
 
+export interface JsonSourceInstall {
+  baseUrl: string;
+  definition: string;
+  accessKey?: string;
+  test: unknown;
+  replace?: { id: string; rev: number };
+}
+
+function newerRelease(next: string, prior: string) {
+  const parts = prior.split(".").map(Number);
+  for (const [i, n] of next.split(".").map(Number).entries()) if (n !== parts[i]) return n > parts[i]!;
+  return false;
+}
+
+export async function saveJsonSource(
+  repo: RegistryWriter, accountId: string, input: JsonSourceInstall, opts?: ProbeOptions,
+): Promise<ItemResult> {
+  let baseUrl: string;
+  let definition: JsonSourceDefinition;
+  try {
+    const parsed = parseSourcePackage(input.definition);
+    if (parsed.length !== 1) return { ok: false, message: "请一次选择一个来源。" };
+    definition = parsed[0]!;
+    baseUrl = normalizeDiscoveryBaseUrl(input.baseUrl.trim());
+    if (isRetiredDiscoveryBaseUrl(baseUrl) || baseUrl.length > 2048) throw new Error();
+  } catch (err) {
+    return { ok: false, message: err instanceof SourcePackageError ? err.message : "请检查服务地址，不要附带密钥、参数或片段。" };
+  }
+  const test = ConnectorSearchRequestSchema.safeParse(input.test);
+  if (!test.success || test.data.mediaContext?.mediaType === "movie" && test.data.mediaContext.season !== undefined) {
+    return { ok: false, message: "请填写有效的测试片名和作品信息。" };
+  }
+  const { registry } = await readRegistry(repo, accountId);
+  if (!registry) return conflict;
+  const { replace } = input;
+  const prior = replace ? registry.items.find(item => item.id === replace.id) : undefined;
+  const sameSource = (item: StoredConnectorItem) => item.definition?.id === definition.id && item.baseUrl === baseUrl;
+  if (replace && (!prior || !sameSource(prior) || prior.rev !== replace.rev)) return conflict;
+  if (!replace && registry.items.some(sameSource)) return { ok: false, message: "已接入该来源，请在原来源中更新。" };
+  if (!replace && registry.items.length >= MAX_CONNECTORS) return { ok: false, message: `每个账号最多添加 ${MAX_CONNECTORS} 个来源。` };
+  const previous = prior?.definition;
+  const changed = previous && !isDeepStrictEqual(previous, definition);
+  if (changed && !newerRelease(definition.version, previous.version)) {
+    return { ok: false, message: "新定义的版本必须高于当前版本。" };
+  }
+  const canReuse = previous && previous.auth === definition.auth &&
+    previous.request.path === definition.request.path && previous.request.method === definition.request.method;
+  if (input.accessKey !== undefined && typeof input.accessKey !== "string") return { ok: false, message: "访问密钥格式错误。" };
+  const supplied = input.accessKey?.trim();
+  if (supplied && definition.auth === "none") return { ok: false, message: "该来源不接受访问密钥。" };
+  const token = definition.auth === "none" ? undefined : supplied || (prior && canReuse ? await readSecret(repo, accountId, prior) : undefined);
+  if (token && !supplied && (await readRegistry(repo, accountId)).registry?.rev !== registry.rev) return conflict;
+  if (definition.auth !== "none" && (!token || !tokenSchema.safeParse(token).success)) {
+    return { ok: false, message: "请为当前服务和查询路径填写有效的访问密钥。" };
+  }
+  if (!claimProbe(accountId)) return rateLimited;
+  const manifest = sourceManifest(definition);
+  const origin = new URL(baseUrl).origin;
+  const id = prior?.id ?? randomUUID();
+  const revision = (prior?.rev ?? 0) + 1;
+  let networkClass: DiscoveryNetworkClass;
+  try {
+    networkClass = (await validateAndResolveDiscoveryEndpoint(baseUrl, {
+      ...opts, signal: AbortSignal.timeout(8000), ...(prior?.networkClass ? { expectedNetworkClass: prior.networkClass } : {}),
+    })).networkClass;
+  } catch {
+    return { ok: false, message: "无法确认服务的网络地址。请检查地址和网络范围。" };
+  }
+  const provider = new ExternalConnectorProvider({
+    ...opts, baseUrl, definition, expectedOrigin: origin, expectedNetworkClass: networkClass,
+    connectorId: id, connectorLabel: manifest.name, revision, ...(token ? { bearerToken: token } : {}),
+  });
+  const { keyword, mediaContext, episode } = test.data;
+  const result = await provider.search({ keyword, ...(mediaContext ? { mediaContext } : {}), ...(episode ? { episode } : {}) });
+  const observation = result.searches![0]!;
+  if (observation.status === "skipped") return { ok: false, message: "测试条件不符合定义，请核对作品类型、编号和季集。" };
+  if (observation.status === "empty" && (changed || !definition.samples?.some(s => s.expect === "found"))) {
+    return { ok: false, message: "已查询但未命中。请用能查到结果的片名验证字段后再保存。" };
+  }
+  if (observation.status !== "found" && observation.status !== "empty") return { ok: false,
+    message: observation.reason === "CONNECTOR_AUTH" ? "服务拒绝了访问密钥，请检查后重试。"
+      : observation.reason === "CONNECTOR_INVALID_URL" ? "公网服务使用密钥时必须使用 HTTPS。"
+      : "实测未通过。请检查服务、成功条件和结果字段，原设置未改变。" };
+  const now = new Date().toISOString();
+  const item: StoredConnectorItem = {
+    id, rev: revision, baseUrl, origin, networkClass, manifest, definition, enabled: prior?.enabled ?? true, hasToken: !!token,
+    createdAt: prior?.createdAt ?? now, updatedAt: now,
+    lastHealth: { status: "ok", outcome: observation.status, observedAt: now },
+  };
+  return mutateRegistry<ItemResult>(repo, accountId, current => {
+    const latest = current.items.find(sameSource);
+    if (latest?.id !== prior?.id || latest?.rev !== prior?.rev || (!prior && current.items.length >= MAX_CONNECTORS)) return conflict;
+    const items = prior ? current.items.map(i => i.id === id ? item : i) : [...current.items, item];
+    return { value: { ok: true, item }, registry: { ...current, rev: current.rev + 1, items },
+      extra: [{ key: secretKey(id), value: token ? JSON.stringify({ v: 1, origin, token }) : "" }] };
+  });
+}
+
 export async function reprobeConnector(repo: RegistryWriter, accountId: string, connectorId: string, probeOpts?: ProbeOptions): Promise<ItemResult> {
   const item = (await listConnectorsForUi(repo, accountId)).find((entry) => entry.id === connectorId);
   if (!item) return notFound;
+  if (item.definition) return { ok: false, message: "请导入新版来源定义进行更新。" };
   const bearerToken = await readSecret(repo, accountId, item);
   if (item.hasToken && !bearerToken) {
     await recordConnectorSearchHealth(repo, accountId, item.id, item.rev, "fault", missingSecretMessage);

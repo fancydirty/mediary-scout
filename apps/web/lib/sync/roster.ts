@@ -44,7 +44,9 @@ async function reachableChannels(deviceId: string, connectors: Awaited<ReturnTyp
   if (cached?.digest === digest && cached.until > Date.now()) return cached.channels;
   const channels = new Set<DiscoveryMediaChannel>();
   const probes = connectors.map(async ({ item, bearerToken }) => {
-    if (!item.manifest.capabilities.media.length) return;
+    // A JSON mapping has no manifest endpoint. Never send a made-up search
+    // (or its key) to infer readiness for an unattended host takeover.
+    if (item.definition || !item.manifest.capabilities.media.length) return;
     const response = await probeConnectorManifest(item.baseUrl, {
       ...(bearerToken ? { bearerToken } : {}), ...(item.networkClass ? { expectedNetworkClass: item.networkClass } : {}),
     });

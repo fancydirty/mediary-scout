@@ -55,37 +55,72 @@ export function DiscoveryResults({ check }: { check: DiscoveryCheck }) {
   );
 }
 
+export function testQuery(form: FormData) {
+  const text = (key: string) => String(form.get(key) ?? "").trim();
+  const keyword = text("keyword"), mediaType = text("mediaType"), tmdbId = text("tmdbId");
+  if (!keyword) return { error: "请输入测试片名。" } as const;
+  if ((mediaType || Object.keys(fields).some(k => text(k))) && (!tmdbId || !mediaType)) {
+    return { error: "按作品检测时，请填写 TMDB 编号并选择作品类型。" } as const;
+  }
+  const mediaContext = tmdbId ? {
+    mediaType, tmdbId: Number(tmdbId),
+    ...(text("imdbId") ? { imdbId: text("imdbId") } : {}),
+    ...(text("year") ? { year: Number(text("year")) } : {}),
+    ...(text("season") ? { season: Number(text("season")) } : {}),
+  } : undefined;
+  return { input: { keyword, mediaContext, ...(text("episode") ? { episode: Number(text("episode")) } : {}) } } as const;
+}
+
+export function TestQueryFields({ pending, submitText, note, showContext }: {
+  pending: boolean; submitText: string; note: string; showContext: boolean;
+}) {
+  const [advanced, setAdvanced] = useState(showContext);
+  return (
+    <>
+      <div className="flex flex-wrap items-end gap-2">
+        <label className="min-w-0 flex-1">
+          <span className="m2-field-label">测试片名</span>
+          <input className="m2-input" name="keyword" maxLength={256} required autoComplete="off" placeholder="输入一部作品的片名" />
+        </label>
+        <Button type="submit" disabled={pending}>{pending ? "检测中…" : submitText}</Button>
+      </div>
+      <p className="m2-pref-note">{note}</p>
+      <details className="group/help mt-2" open={advanced} onToggle={event => setAdvanced(event.currentTarget.open)}>
+        <summary className="m2-quiet-disclosure"><ChevronRight size={15} aria-hidden />按作品编号或季集检测</summary>
+        <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
+          <label className="min-w-0"><span className="m2-field-label">作品类型</span>
+            <select className="m2-select" name="mediaType" disabled={!advanced}>
+              <option value="">不指定</option><option value="movie">电影</option><option value="tv">剧集</option><option value="anime">动画</option>
+            </select>
+          </label>
+          {Object.entries(fields).map(([key, label]) => (
+            <label className="min-w-0" key={key}>
+              <span className="m2-field-label">{label}</span>
+              <input name={key} autoComplete="off" className="m2-input" disabled={!advanced} {...(key === "imdbId"
+                ? { placeholder: "tt…", pattern: "tt[0-9]{7,12}" }
+                : { type: "text", inputMode: "numeric" as const, pattern: "[0-9]+", maxLength: 12 })} />
+            </label>
+          ))}
+        </div>
+      </details>
+    </>
+  );
+}
+
 export function ConnectorCheckForm({ item }: { item: StoredConnectorItem }) {
   const router = useRouter();
-  const { mediaQuery, subtitleQuery } = item.manifest.capabilities;
+  const { mediaQuery, subtitleQuery, subtitles } = item.manifest.capabilities;
   const [pending, start] = useTransition();
   const [check, setCheck] = useState<DiscoveryCheck>();
   const [error, setError] = useState("");
-  const [advanced, setAdvanced] = useState(Boolean(mediaQuery?.requires?.length || mediaQuery?.types || subtitleQuery?.requires?.length || subtitleQuery?.types));
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    const text = (key: string) => String(form.get(key) ?? "").trim();
-    const keyword = text("keyword");
-    const mediaType = text("mediaType");
-    const tmdbId = text("tmdbId");
+    const query = testQuery(new FormData(event.currentTarget));
     setCheck(undefined);
     setError("");
-    if (!keyword) { setError("请输入测试片名。"); return; }
-    if (advanced && (mediaType || Object.keys(fields).some(k => text(k))) && (!tmdbId || !mediaType)) {
-      setError("按作品检测时，请填写 TMDB 编号并选择作品类型。");
-      return;
-    }
-    const mediaContext = advanced && tmdbId ? {
-      mediaType, tmdbId: Number(tmdbId),
-      ...(text("imdbId") ? { imdbId: text("imdbId") } : {}),
-      ...(text("year") ? { year: Number(text("year")) } : {}),
-      ...(text("season") ? { season: Number(text("season")) } : {}),
-    } : undefined;
+    if (query.error) { setError(query.error); return; }
     start(async () => {
-      const result = await runAction(() => verifyConnectorAction(item.id, item.rev, {
-        keyword, mediaContext, ...(advanced && text("episode") ? { episode: Number(text("episode")) } : {}),
-      }), setError);
+      const result = await runAction(() => verifyConnectorAction(item.id, item.rev, query.input), setError);
       if (!result.ok) return;
       if (!result.value.ok) { setError(result.value.message); return; }
       setCheck(result.value.check);
@@ -95,33 +130,10 @@ export function ConnectorCheckForm({ item }: { item: StoredConnectorItem }) {
 
   return (
     <form onSubmit={submit} aria-label="检测来源" className="mt-4" onChange={() => { setCheck(undefined); setError(""); }}>
-      <fieldset disabled={pending}>
-        <div className="flex flex-wrap items-end gap-2">
-          <label className="min-w-0 flex-1">
-            <span className="m2-field-label">测试片名</span>
-            <input className="m2-input" name="keyword" maxLength={256} required autoComplete="off" placeholder="输入一部作品的片名" />
-          </label>
-          <Button type="submit" disabled={pending}>{pending ? "检测中…" : "开始检测"}</Button>
-        </div>
-        <p className="m2-pref-note">只查询这个来源。若有字幕，抽取第一份核对正文，不保存文件。</p>
-        <details className="group/help mt-2" open={advanced} onToggle={event => setAdvanced(event.currentTarget.open)}>
-          <summary className="m2-quiet-disclosure"><ChevronRight size={15} aria-hidden />按作品编号或季集检测</summary>
-          <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
-            <label className="min-w-0"><span className="m2-field-label">作品类型</span>
-              <select className="m2-select" name="mediaType" disabled={!advanced}>
-                <option value="">不指定</option><option value="movie">电影</option><option value="tv">剧集</option><option value="anime">动画</option>
-              </select>
-            </label>
-            {Object.entries(fields).map(([key, label]) => (
-              <label className="min-w-0" key={key}>
-                <span className="m2-field-label">{label}</span>
-                <input name={key} autoComplete="off" className="m2-input" disabled={!advanced} {...(key === "imdbId"
-                  ? { placeholder: "tt…", pattern: "tt[0-9]{7,12}" }
-                  : { type: "text", inputMode: "numeric" as const, pattern: "[0-9]+", maxLength: 12 })} />
-              </label>
-            ))}
-          </div>
-        </details>
+      <fieldset className="min-w-0" disabled={pending}>
+        <TestQueryFields pending={pending} submitText="开始检测"
+          showContext={Boolean(mediaQuery?.requires?.length || mediaQuery?.types || subtitleQuery?.requires?.length || subtitleQuery?.types)}
+          note={subtitles === "text-v1" ? "只查询这个来源。若有字幕，抽取第一份核对正文，不保存文件。" : "只查询这个来源，不会获取影片。"} />
       </fieldset>
       {error && <p className="mt-2 text-sm text-[var(--m2-danger)]" role="alert">{error}</p>}
       {check && <DiscoveryResults check={check} />}

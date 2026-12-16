@@ -1,7 +1,7 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import {
-  ConnectorChannelSchema, VerifiedMediaContextSchema, discoveryChannelsForStorageBrand, discoveryStatus, isUserVisibleWorkflowKind,
+  ConnectorChannelSchema, MAX_SOURCE_PACKAGE_BYTES, VerifiedMediaContextSchema, discoveryChannelsForStorageBrand, discoveryStatus, isUserVisibleWorkflowKind,
   type ConnectorChannel, type DiscoveryObservation, type DiscoveryOrigin, type PersistedWorkflowRunSnapshot, type ResourceSearchInput,
 } from "@media-track/workflow";
 import { BodyTooLargeError, readBoundedBodyBytes } from "../bounded-body";
@@ -9,6 +9,7 @@ import { readConnectorBindings, claimProbe } from "../connector-registry";
 import { isDemoMode } from "../demo-mode";
 import { discoverySources, mediaProvider, type DiscoverySources } from "../discovery-sources";
 import { verifyDiscoverySource } from "../discovery-verification";
+import { readSourceImport } from "../source-import";
 import { canManageCinema } from "../sync/access";
 import { hasUsableCredential } from "../sync/drive-policy";
 import { getAccountScopedSettings, getProwlarrConfig, getWorkflowRepository } from "../workflow-runtime";
@@ -68,10 +69,11 @@ function publicLabel(value: string, secrets: readonly (string | undefined)[]) {
 function describeSources(sources: DiscoverySources) {
   return [
     ...sources.connectors.map(({ item, bearerToken }) => ({
-      id: item.id, revision: item.rev, name: publicLabel(item.manifest.name, [bearerToken]), kind: "connector",
+      id: item.id, revision: item.rev, name: publicLabel(item.manifest.name, [bearerToken]), kind: item.definition ? "http-json" : "connector",
+      ...(item.definition ? { definitionId: item.definition.id } : {}),
       enabled: item.enabled, capabilities: item.manifest.capabilities, version: item.manifest.version,
       ...(item.hasToken && item.enabled && !bearerToken ? { issue: "missing_credential" } : {}),
-      ...(item.lastHealth ? { lastMedia: { status: item.lastHealth.status, outcome: item.lastHealth.outcome, observedAt: item.lastHealth.observedAt } } : {}),
+      ...(item.lastHealth && (item.lastHealth.outcome || item.lastHealth.status !== "ok") ? { lastMedia: { status: item.lastHealth.status, outcome: item.lastHealth.outcome, observedAt: item.lastHealth.observedAt } } : {}),
     })),
     ...(sources.prowlarr ? [{ id: "prowlarr", kind: "prowlarr", name: "Prowlarr", enabled: true,
       capabilities: { media: ["magnet"] as ConnectorChannel[], subtitles: "none" } }] : []),
@@ -117,12 +119,21 @@ export async function POST(request: NextRequest) {
   const auth = await access(request);
   if (auth instanceof Response) return auth;
   let raw: unknown;
+  let length: number;
   try {
-    const bytes = await readBoundedBodyBytes(request, 16 * 1024);
+    const bytes = await readBoundedBodyBytes(request, MAX_SOURCE_PACKAGE_BYTES + 1024);
+    length = bytes.length;
     raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch (error) {
     return json({ error: "invalid_body" }, error instanceof BodyTooLargeError ? 413 : 400);
   }
+  const validation = z.strictObject({ operation: z.literal("validate"), definition: z.unknown() }).safeParse(raw);
+  if (validation.success) {
+    const preview = await readSourceImport({ kind: "text", value: JSON.stringify(validation.data.definition) });
+    if (!preview.ok) return json({ error: "invalid_definition", message: preview.message }, 400);
+    return json({ definitions: preview.definitions.map(d => ({ id: d.id, version: d.version, channels: d.channels, samplesPassed: d.samples?.length ?? 0 })) });
+  }
+  if (length > 16 * 1024) return json({ error: "invalid_body" }, 413);
   const parsed = requestSchema.safeParse(raw);
   if (!parsed.success) return json({ error: "invalid_query" }, 400);
   const body = parsed.data;

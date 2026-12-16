@@ -76,6 +76,20 @@ describe("connector subtitle search and detail", () => {
     expect(JSON.stringify(onObservation.mock.calls)).not.toContain(hit.ref);
   });
 
+  it("does not report a clean empty result when the only subtitle service cannot search this media type", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ status: "ok", results: [] }));
+    const forTv = new ConnectorSubtitleProvider(config(fetchImpl, { mediaContext, query: { types: ["tv"] } }));
+    const incomplete = vi.fn();
+    expect(await new CompositeSubtitleProvider({ connectors: [forTv] }).search("Test", incomplete)).toEqual([]);
+    expect(incomplete).toHaveBeenCalledOnce();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    incomplete.mockClear();
+    const all = new ConnectorSubtitleProvider(config(fetchImpl, { mediaContext }));
+    expect(await new CompositeSubtitleProvider({ connectors: [forTv, all] }).search("Test", incomplete)).toEqual([]);
+    expect(incomplete).not.toHaveBeenCalled();
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
   it("posts search context and fetches inline text with opaque ref only", async () => {
     const fetchImpl = transport({ filename, text, url: "https://unused.invalid/" });
     const provider = new ConnectorSubtitleProvider(config(fetchImpl, { mediaContext, episode: 2 }));

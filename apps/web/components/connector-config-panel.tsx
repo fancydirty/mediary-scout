@@ -15,6 +15,8 @@ import { runAction } from "../lib/run-action";
 import { settingsNoAutofill } from "../lib/settings-inputs";
 import { useRouter } from "../lib/use-router";
 import { Button } from "./ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
+import { downloadSource, SourceImportForm } from "./source-import-form";
 import { Switch } from "./ui/switch";
 import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import { channelNames, ConnectorCheckForm } from "./connector-check";
@@ -33,7 +35,7 @@ function ActionFeedback({ feedback }: { feedback: Feedback | null }) {
 export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnectorItem[] }) {
   const router = useRouter();
   const [adding, setAdding] = useState(false);
-  const [checking, setChecking] = useState<string>();
+  const [editor, setEditor] = useState<{ id: string; mode: "check" | "update" | "rotate" }>();
   const [menu, setMenu] = useState<string>();
   const [confirming, setConfirming] = useState<"remove" | "clear">();
   const [bearerToken, setBearerToken] = useState("");
@@ -53,6 +55,21 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
       // A failed probe also writes health, so re-read the list after either result.
       router.refresh();
     });
+  }
+
+  function saved(message: string) {
+    setEditor(undefined);
+    setAdding(false);
+    setFeedback({ ok: true, message });
+    router.refresh();
+  }
+
+  function edit(id: string, mode: "check" | "update" | "rotate") {
+    setAdding(false);
+    setFeedback(null);
+    setMenu(undefined);
+    setBearerToken("");
+    setEditor({ id, mode });
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -78,7 +95,8 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
           {connectors.map((item) => {
             const { name, version, capabilities } = item.manifest;
             const health = connectorLabel(item);
-            const showCheck = checking === item.id && item.enabled;
+            const mode = editor?.id === item.id ? editor.mode : undefined;
+            const showCheck = mode === "check" && item.enabled;
             const queryTypes = capabilities.mediaQuery?.types?.map(t => ({ movie: "电影", tv: "剧集", anime: "动画" })[t]);
             const support = [...new Set(capabilities.media.map(c => channelNames[c]))];
             if (capabilities.subtitles === "text-v1") support.push("文本字幕");
@@ -94,7 +112,7 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                   </div>
                   <div className="flex items-center gap-2">
                     <Button variant="ghost" size="sm" disabled={pending || !item.enabled} aria-label={`检测 ${name}`}
-                      aria-expanded={showCheck} onClick={() => { setFeedback(null); setAdding(false); setChecking(showCheck ? undefined : item.id); }}>{showCheck ? "收起" : "检测"}</Button>
+                      aria-expanded={showCheck} onClick={() => showCheck ? setEditor(undefined) : edit(item.id, "check")}>{showCheck ? "收起" : "检测"}</Button>
                     <Switch checked={item.enabled} disabled={pending} aria-label={`启用 ${name}`} onCheckedChange={(enabled) =>
                       mutate(() => toggleConnectorAction({ connectorId: item.id, enabled }), enabled ? "已启用。" : "已停用。")} />
                     <Popover open={menu === item.id} onOpenChange={open => { setMenu(open ? item.id : undefined); setConfirming(undefined); }}>
@@ -104,7 +122,7 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                       <PopoverContent className="w-[min(300px,calc(100vw-24px))] p-4" aria-label={`管理 ${name}`}>
                         <p className="m-0 text-sm font-medium [overflow-wrap:anywhere]">{name} · v{version}</p>
                         <p className="m2-pref-note [overflow-wrap:anywhere]">{item.baseUrl}</p>
-                        <p className="m2-pref-note">{[item.hasToken ? "已配密钥" : "未配密钥", item.networkClass === "private" && "仅本机"].filter(Boolean).join(" · ")}</p>
+                        <p className="m2-pref-note">{[item.hasToken ? "已配密钥" : "未配密钥", (item.definition || item.networkClass === "private") && "仅本机"].filter(Boolean).join(" · ")}</p>
                         {confirming ? (
                           <div className="mt-3">
                             <p className="text-[13px]">{confirming === "remove" ? "移除来源及本机保存的密钥？" : "清除密钥后，可能无法再查询这个服务。"}</p>
@@ -119,9 +137,19 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                           </div>
                         ) : (
                           <div className="mt-3 flex flex-col items-stretch">
-                            <Button className="justify-start" variant="ghost" size="sm" onClick={() =>
-                              mutate(() => reprobeConnectorAction(item.id), "已刷新服务声明，保留上次查询结果。")}>更新服务声明</Button>
-                            {item.hasToken && <Button className="justify-start" variant="ghost" size="sm" onClick={() => setConfirming("clear")}>清除密钥</Button>}
+                            {item.definition ? (
+                              <>
+                                <Button className="justify-start" variant="ghost" size="sm" onClick={() => { downloadSource(item.definition!); setMenu(undefined); }}>导出定义</Button>
+                                <Button className="justify-start" variant="ghost" size="sm" onClick={() => edit(item.id, "update")}>更新定义</Button>
+                                {item.hasToken && <Button className="justify-start" variant="ghost" size="sm" onClick={() => edit(item.id, "rotate")}>更换密钥</Button>}
+                              </>
+                            ) : (
+                              <>
+                                <Button className="justify-start" variant="ghost" size="sm" onClick={() =>
+                                  mutate(() => reprobeConnectorAction(item.id), "已刷新服务声明，保留上次查询结果。")}>更新服务声明</Button>
+                                {item.hasToken && <Button className="justify-start" variant="ghost" size="sm" onClick={() => setConfirming("clear")}>清除密钥</Button>}
+                              </>
+                            )}
                             <Button className="justify-start text-[var(--m2-danger)]" variant="ghost" size="sm" onClick={() => setConfirming("remove")}>移除来源</Button>
                           </div>
                         )}
@@ -130,31 +158,48 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                   </div>
                 </div>
                 {showCheck && <ConnectorCheckForm key={item.rev} item={item} />}
+                {item.definition && (mode === "update" || mode === "rotate") && (
+                  <div className="mt-4">
+                    <SourceImportForm key={mode + item.rev} item={item} rotateKey={mode === "rotate"}
+                      onSaved={saved} onCancel={() => setEditor(undefined)} />
+                  </div>
+                )}
               </li>
             );
           })}
         </ul>
-      ) : (
-        null
-      )}
+      ) : null}
       {!!connectors.length && (
         <Button variant="secondary" size="sm" aria-expanded={adding} disabled={pending} onClick={() => {
-          setFeedback(null); setChecking(undefined); setAdding(!adding); setBearerToken("");
+          setFeedback(null); setEditor(undefined); setAdding(!adding); setBearerToken("");
         }}>{adding ? "取消添加" : "添加来源"}</Button>
       )}
-      {(!connectors.length || adding) && <form onSubmit={submit} className={connectors.length ? "pt-4" : ""}>
-        <div className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
-          <label className="min-w-0">
-            <span className="m2-field-label">服务地址</span>
-            <input className="m2-input w-full" type="url" name="baseUrl" aria-label="资源连接器地址" placeholder="https://example.com/connector" {...settingsNoAutofill} required disabled={pending} />
-          </label>
-          <label className="min-w-0">
-            <span className="m2-field-label">访问密钥（可选）</span>
-            <input className="m2-input w-full m2-secret-masked" type="text" aria-label="资源连接器访问密钥" placeholder="无鉴权留空；更新同地址时留空保留原密钥" value={bearerToken} onChange={(event) => setBearerToken(event.currentTarget.value)} {...settingsNoAutofill} disabled={pending} />
-          </label>
-          <Button variant="primary" size="sm" type="submit" className="justify-self-start" disabled={pending}>{pending ? "处理中…" : "接入连接器"}</Button>
-        </div>
-      </form>}
+      {(!connectors.length || adding) && (
+        <Tabs defaultValue="service" className={connectors.length ? "mt-4" : ""} onValueChange={() => { setFeedback(null); setBearerToken(""); }}>
+          <TabsList aria-label="来源接入方式">
+            <TabsTrigger value="service" disabled={pending}>连接服务</TabsTrigger>
+            <TabsTrigger value="definition" disabled={pending}>导入定义</TabsTrigger>
+          </TabsList>
+          <TabsContent value="service" className="mt-4">
+            <form onSubmit={submit}>
+              <div className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+                <label className="min-w-0">
+                  <span className="m2-field-label">服务地址</span>
+                  <input className="m2-input w-full" type="url" name="baseUrl" aria-label="资源连接器地址" placeholder="https://example.com/connector" {...settingsNoAutofill} required disabled={pending} />
+                </label>
+                <label className="min-w-0">
+                  <span className="m2-field-label">访问密钥（可选）</span>
+                  <input className="m2-input w-full m2-secret-masked" type="text" aria-label="资源连接器访问密钥" placeholder="无鉴权留空；更新同地址时留空保留原密钥" value={bearerToken} onChange={(event) => setBearerToken(event.currentTarget.value)} {...settingsNoAutofill} disabled={pending} />
+                </label>
+                <Button variant="primary" size="sm" type="submit" className="justify-self-start" disabled={pending}>{pending ? "处理中…" : "接入连接器"}</Button>
+              </div>
+            </form>
+          </TabsContent>
+          <TabsContent value="definition" className="mt-4">
+            <SourceImportForm onSaved={saved} onCancel={() => setAdding(false)} />
+          </TabsContent>
+        </Tabs>
+      )}
       <ActionFeedback feedback={feedback} />
     </div>
   );

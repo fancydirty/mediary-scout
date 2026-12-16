@@ -1,3 +1,4 @@
+import { fetchJsonSource, sourceManifest, type JsonSourceDefinition } from "./json-source.js";
 import { createHash } from "node:crypto";
 import { canonicalizeInfoHash, canonicalizeShareCandidateUrl, resourceLinkKey } from "./acquisition-v2/resource-link.js";
 import {
@@ -29,6 +30,7 @@ export interface ExternalConnectorProviderOptions extends DiscoveryEndpointOptio
   revision?: number;
   query?: ConnectorQuery;
   requiresToken?: boolean;
+  definition?: JsonSourceDefinition;
   /** Supply the persisted token origin when loading a previously stored credential. */
   expectedOrigin?: string;
   channels?: readonly ConnectorChannel[];
@@ -43,10 +45,14 @@ export class ExternalConnectorProvider implements ResourceProvider {
 
   async search(input: ResourceSearchInput): Promise<ResourceSnapshot> {
     const source = this.options.connectorLabel ?? "Connector";
-    const { channels, query, revision, connectorId } = this.options;
+    const { revision, connectorId, definition } = this.options;
+    const query = definition ? sourceManifest(definition).capabilities.mediaQuery : this.options.query;
+    const channels = definition
+      ? definition.channels.filter(c => !this.options.channels || this.options.channels.includes(c))
+      : this.options.channels;
     const origin = { sourceId: connectorId ?? source, ...(revision !== undefined ? { revision } : {}) };
     const excluded = queryExclusion(query, input);
-    const facts: Array<CandidateFact & { origins: DiscoveryOrigin[] }> = [];
+    let facts: Array<CandidateFact & { origins: DiscoveryOrigin[] }> = [];
     let sourceHealth: MergedSourceHealth;
     let received: number | undefined;
     const body = ConnectorSearchRequestSchema.safeParse({
@@ -60,45 +66,13 @@ export class ExternalConnectorProvider implements ResourceProvider {
     } else {
       try {
         const baseUrl = normalizeDiscoveryBaseUrl(this.options.baseUrl);
-        const raw = await fetchDiscoveryJson(`${baseUrl}/search`, {
+        const raw = definition ? await fetchJsonSource(definition, body.data, this.options) : await fetchDiscoveryJson(`${baseUrl}/search`, {
           ...this.options, ...DISCOVERY_LIMITS.mediaSearch,
           expectedOrigin: this.options.expectedOrigin ?? new URL(baseUrl).origin, body: body.data,
         });
-        const reply = ConnectorMediaReplySchema.safeParse(raw);
-        if (!reply.success) throw new DiscoveryEndpointError("invalid_json", "Invalid connector media reply");
-        received = (raw as { results: unknown[] }).results.length;
-        const seen = new Map<string, typeof facts[number]>();
-        let accepted = 0;
-        for (const hit of reply.data.results) {
-          if (channels && !channels.includes(hit.kind === "magnet" ? "magnet" : hit.brand)) continue;
-          const fact = candidateFact(hit);
-          if (!fact) continue;
-          accepted++;
-          const url = String(fact.providerPayload["url"]);
-          const key = resourceLinkKey(url) ?? url;
-          const prior = seen.get(key);
-          const credit = hit.upstream ? { ...origin, upstream: hit.upstream } : origin;
-          if (!prior) {
-            const candidate = { ...fact, origins: [credit] };
-            seen.set(key, candidate);
-            facts.push(candidate);
-            continue;
-          }
-          prior.origins = mergeOrigins(prior.origins, [credit]);
-          if (fact.providerPayload["password"] && !prior.providerPayload["password"]) {
-            prior.title = fact.title;
-            prior.providerPayload["url"] = url;
-          }
-          for (const field of ["password", "seeders", "sizeBytes", "postedAt"] as const) {
-            const value = prior.providerPayload[field];
-            const next = fact.providerPayload[field];
-            if ((value === undefined || value === "") && next !== undefined && next !== "") prior.providerPayload[field] = next;
-          }
-        }
-        sourceHealth = replyHealth(source, reply.data, received, accepted, 500);
+        ({ facts, sourceHealth, received } = inspectConnectorReply(raw, channels, source, origin));
       } catch (error) {
         sourceHealth = connectorFailure(source, error);
-        facts.length = 0;
       }
     }
     const searches = [discoveryObservation(origin, sourceHealth, facts.length, {
@@ -134,4 +108,42 @@ function candidateFact(hit: ConnectorMediaHit): CandidateFact | null {
     title: hit.title,
     providerPayload: { ...metadata, url: magnet.magnetUri, infoHash: magnet.infoHash, ...(hit.seeders !== undefined ? { seeders: hit.seeders } : {}) },
   } : null;
+}
+
+/** The same validation and canonicalization path runs on samples and live responses. */
+export function inspectConnectorReply(raw: unknown, channels: readonly ConnectorChannel[] | undefined, source: string, origin: DiscoveryOrigin) {
+  const facts: Array<CandidateFact & { origins: DiscoveryOrigin[] }> = [];
+  const reply = ConnectorMediaReplySchema.safeParse(raw);
+  if (!reply.success) throw new DiscoveryEndpointError("invalid_json", "Invalid connector media reply");
+  const received = (raw as { results: unknown[] }).results.length;
+  const seen = new Map<string, typeof facts[number]>();
+  let accepted = 0;
+  for (const hit of reply.data.results) {
+    if (channels && !channels.includes(hit.kind === "magnet" ? "magnet" : hit.brand)) continue;
+    const fact = candidateFact(hit);
+    if (!fact) continue;
+    accepted++;
+    const url = String(fact.providerPayload["url"]);
+    const key = resourceLinkKey(url) ?? url;
+    const prior = seen.get(key);
+    const credit = hit.upstream ? { ...origin, upstream: hit.upstream } : origin;
+    if (!prior) {
+      const candidate = { ...fact, origins: [credit] };
+      seen.set(key, candidate);
+      facts.push(candidate);
+      continue;
+    }
+    prior.origins = mergeOrigins(prior.origins, [credit]);
+    if (fact.providerPayload["password"] && !prior.providerPayload["password"]) {
+      prior.title = fact.title;
+      prior.providerPayload["url"] = url;
+    }
+    for (const field of ["password", "seeders", "sizeBytes", "postedAt"] as const) {
+      const value = prior.providerPayload[field];
+      const next = fact.providerPayload[field];
+      if ((value === undefined || value === "") && next !== undefined && next !== "") prior.providerPayload[field] = next;
+    }
+  }
+  const sourceHealth = replyHealth(source, reply.data, received, accepted, 500);
+  return { facts, sourceHealth, received };
 }

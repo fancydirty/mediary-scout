@@ -82,6 +82,31 @@ function workspaceEdit(repo: SqliteWorkflowRepository, name: string, content: st
 }
 
 describe("two SQLite replicas through the real Worker", () => {
+  it("never replicates an imported definition or its local credential, even with a public HTTPS service", async () => {
+    const { a, b, cycleA, cycleB } = await setupSync();
+    const { saveJsonSource, listConnectorsForUi, resetConnectorProbeRateLimitForTests } = await import("../connector-registry");
+    resetConnectorProbeRateLimitForTests();
+    const saved = await saveJsonSource(a.repo, accountId, {
+      baseUrl: "https://archive.example", accessKey: "fixture-personal", test: { keyword: "sample" },
+      definition: JSON.stringify({
+        protocol: "mediary-source", schemaVersion: 1, id: "archive", version: "1.2.0", name: "Local", auth: "bearer",
+        channels: ["115"], request: { method: "GET", path: "/library", fields: { keyword: "name" } },
+        response: { results: "$", fields: { title: "title", url: "share" } },
+      }),
+    }, {
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchImpl: async () => Response.json([{ title: "Test", share: "https://115.com/s/Sample" }]),
+    });
+    if (!saved.ok) throw new Error(saved.message);
+    await cycleA(); await cycleB(); await cycleA();
+    expect((await listConnectorsForUi(a.repo, accountId))[0]).toEqual(saved.item);
+    expect(await listConnectorsForUi(b.repo, accountId)).toEqual([]);
+    expect(await b.repo.getAccountSetting(accountId, "discovery:v1:secret:" + saved.item.id)).toBeNull();
+    for (const coll of ["connector", "connector_secret"] as const) {
+      expect(await a.repo.getSyncStateRecord({ accountId, coll, logicalKey: saved.item.id })).toBeNull();
+    }
+  });
+
   it("reads the curator's current issue on a new replica without requesting another edition", async () => {
     const { a, b, cycleA, cycleB } = await setupSync();
     const workspaceFiles = await loadCueWorkspacePrefix(a.repo, accountId);

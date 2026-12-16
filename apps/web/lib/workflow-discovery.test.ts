@@ -264,7 +264,11 @@ describe("discovery configuration at the queue and provider boundaries", () => {
 
   it("refuses connector actions in demo mode before probing", async () => {
     vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "1");
-    const { addConnectorAction, toggleConnectorAction, reprobeConnectorAction, removeConnectorAction } = await import("../app/actions");
+    const { addConnectorAction, toggleConnectorAction, reprobeConnectorAction, removeConnectorAction,
+      previewSourceAction, installSourceAction, verifyConnectorAction } = await import("../app/actions");
+    await expect(previewSourceAction({ kind: "url", value: "https://no-request.example/index.json" })).rejects.toThrow();
+    await expect(installSourceAction({ baseUrl: "https://no-request.example", definition: "{}", test: {} })).rejects.toThrow();
+    await expect(verifyConnectorAction("source", 1, { keyword: "test" })).rejects.toThrow();
     await expect(addConnectorAction({ baseUrl: "https://no-request.example" })).rejects.toThrow();
     await expect(toggleConnectorAction({ connectorId: "test", enabled: true })).rejects.toThrow();
     await expect(reprobeConnectorAction("test")).rejects.toThrow();

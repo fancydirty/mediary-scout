@@ -202,11 +202,13 @@ async function fetchResolvedDiscoveryJson(url: string, options: FetchDiscoveryJs
     headers["Content-Type"] = "application/json";
     headers["Content-Length"] = String(Buffer.byteLength(body));
   }
+  if (options.rejectPublicHttpToken && (options.authHeader || options.bearerToken) &&
+      (options.expectedOrigin !== endpoint.url.origin || endpoint.url.protocol !== "https:" && !endpoint.privateNetwork)) {
+    throw new DiscoveryEndpointError("invalid_url", "访问密钥仅能发送到已确认的服务地址，公网服务必须使用 HTTPS。");
+  }
   if (options.bearerToken && options.expectedOrigin === endpoint.url.origin) {
     if (endpoint.url.protocol === "https:" || endpoint.privateNetwork) {
       headers["Authorization"] = `Bearer ${options.bearerToken}`;
-    } else if (options.rejectPublicHttpToken) {
-      throw new DiscoveryEndpointError("invalid_url", "公网资源连接器使用 Bearer Token 时必须使用 HTTPS。");
     }
   }
   if (options.authHeader && options.expectedOrigin === endpoint.url.origin && (endpoint.url.protocol === "https:" || endpoint.privateNetwork)) {

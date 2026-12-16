@@ -90,8 +90,10 @@ export class CompositeSubtitleProvider implements AssrtProviderPort {
     const tasks: Array<{ source: SubtitleCandidateSource; run: () => Promise<AssrtCandidate[]>; connector?: ConnectorSubtitleProvider }> = [];
     if (this.assrt) tasks.push({ source: "assrt", run: () => this.assrt!.search(keyword, onIncomplete) });
     if (this.subdl) tasks.push({ source: "subdl", run: () => this.subdl!.search(keyword, onIncomplete) });
-    for (const connector of this.connectors) tasks.push({ source: "connector", run: () => connector.search(keyword, onIncomplete), connector });
-    if (tasks.length === 0) return [];
+    for (const connector of this.connectors) {
+      if (connector.supportsCurrentType()) tasks.push({ source: "connector", run: () => connector.search(keyword, onIncomplete), connector });
+    }
+    if (tasks.length === 0) { onIncomplete?.(); return []; }
 
     const settled = await Promise.allSettled(tasks.map((t) => t.run()));
     const combined: AssrtCandidate[] = [];

@@ -6,7 +6,7 @@ import { DESKTOP_AUTOPLAY_KEY, resolveIsDesktop } from "../lib/playback-mode";
 import { revalidatePath } from "next/cache";
 import { queueCandidateSeries, queueCandidateTracking, reserveCandidate } from "../lib/workflow-runtime";
 import { assertNotDemo } from "../lib/demo-mode";
-import { addOrUpdateConnector, removeConnector, reprobeConnector, setConnectorEnabled } from "../lib/connector-registry";
+import { addOrUpdateConnector, saveJsonSource, type JsonSourceInstall, removeConnector, reprobeConnector, setConnectorEnabled } from "../lib/connector-registry";
 import type { ManualPatrolResponse } from "../lib/manual-patrol";
 import type { CandidateTrackingRequestResult, DiscoveryEligibilityFailureCode } from "../lib/workflow-runtime";
 import { canManageCinema, canRefreshCinemaDrive, CINEMA_MANAGED_MESSAGE } from "../lib/sync/access";
@@ -29,9 +29,9 @@ function trackingReceipt(request: CandidateTrackingRequestResult): RequestTracki
     { status: "unsupported", message: request.message, ...(request.code ? { code: request.code } : {}) };
 }
 
-async function mutateConnectorForOwner<T>(
+async function connectorActionForOwner<T>(
   mutate: (repository: ReturnType<typeof import("../lib/workflow-runtime").getWorkflowRepository>, accountId: string) => Promise<T>,
-  requiresCinemaManagement = true,
+  action: "manage" | "dismiss" | "preview" = "manage",
 ): Promise<T | { ok: false; message: string }> {
   await assertHostSettingsAccess();
   assertNotDemo();
@@ -40,11 +40,11 @@ async function mutateConnectorForOwner<T>(
     const accountId = await requireAuthenticatedAccountId();
     const repo = getWorkflowRepository();
     if (!(await isAccountOwner(accountId, repo))) return { ok: false, message: "仅站点所有者可以管理资源连接器。" };
-    if (requiresCinemaManagement && !(await canManageCinema(accountId, repo))) {
+    if (action !== "dismiss" && !(await canManageCinema(accountId, repo))) {
       return { ok: false, message: CINEMA_MANAGED_MESSAGE };
     }
     const result = await mutate(repo, accountId);
-    revalidatePath("/settings");
+    if (action !== "preview") revalidatePath("/settings");
     return result;
   } catch {
     return { ok: false, message: "无法更新资源连接器，请稍后重试。" };
@@ -52,11 +52,24 @@ async function mutateConnectorForOwner<T>(
 }
 
 export async function addConnectorAction(input: { baseUrl: string; bearerToken?: string }) {
-  return mutateConnectorForOwner((repo, accountId) => addOrUpdateConnector(repo, accountId, input));
+  return connectorActionForOwner((repo, accountId) => addOrUpdateConnector(repo, accountId, input));
+}
+
+export async function previewSourceAction(input: import("../lib/source-import").SourceImport) {
+  return connectorActionForOwner(async (_repo, accountId) => {
+    const { readSourceImport } = await import("../lib/source-import");
+    const { claimProbe } = await import("../lib/connector-registry");
+    if (input.kind === "url" && !claimProbe(accountId)) return { ok: false, message: "请求较频繁，请稍后重试。" } as const;
+    return readSourceImport(input);
+  }, "preview");
+}
+
+export async function installSourceAction(input: JsonSourceInstall) {
+  return connectorActionForOwner((repo, accountId) => saveJsonSource(repo, accountId, input));
 }
 
 export async function verifyConnectorAction(connectorId: string, revision: number, input: unknown) {
-  return mutateConnectorForOwner(async (repo, accountId) => {
+  return connectorActionForOwner(async (repo, accountId) => {
     const { ConnectorSearchRequestSchema } = await import("@media-track/workflow");
     const { claimProbe, readConnectorBindings, recordConnectorSearchHealth } = await import("../lib/connector-registry");
     const { verifyDiscoverySource } = await import("../lib/discovery-verification");
@@ -84,23 +97,23 @@ export async function verifyConnectorAction(connectorId: string, revision: numbe
 }
 
 export async function toggleConnectorAction(input: { connectorId: string; enabled: boolean }) {
-  return mutateConnectorForOwner((repo, accountId) => setConnectorEnabled(repo, accountId, input.connectorId, input.enabled));
+  return connectorActionForOwner((repo, accountId) => setConnectorEnabled(repo, accountId, input.connectorId, input.enabled));
 }
 
 export async function reprobeConnectorAction(connectorId: string) {
-  return mutateConnectorForOwner((repo, accountId) => reprobeConnector(repo, accountId, connectorId));
+  return connectorActionForOwner((repo, accountId) => reprobeConnector(repo, accountId, connectorId));
 }
 
 export async function removeConnectorAction(connectorId: string) {
-  return mutateConnectorForOwner((repo, accountId) => removeConnector(repo, accountId, connectorId));
+  return connectorActionForOwner((repo, accountId) => removeConnector(repo, accountId, connectorId));
 }
 
 export async function dismissLegacyDiscoveryUpgradeHintAction() {
-  return mutateConnectorForOwner(async (repo, accountId) => {
+  return connectorActionForOwner(async (repo, accountId) => {
     const { LEGACY_DISCOVERY_HINT_DISMISSED_KEY } = await import("../lib/workflow-runtime");
     await repo.setAccountSetting(accountId, LEGACY_DISCOVERY_HINT_DISMISSED_KEY, "1");
     return { ok: true } as const;
-  }, false);
+  }, "dismiss");
 }
 
 export interface TestStorageConnectionResult {

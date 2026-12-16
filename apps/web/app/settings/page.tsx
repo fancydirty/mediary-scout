@@ -489,11 +489,11 @@ async function ResourceProviderSection() {
       <LegacyDiscoveryUpgradeNotice legacyHint={legacyHint} connectorCount={connectors.length} />
       <div>
         <ServiceBlock
-          name="资源连接器"
+          name="资源来源"
           collapsible
           defaultOpen
           pills={connectorOverviewPills(connectors)}
-          summary={connectors.length ? "" : "添加自己的搜索服务，巡影不内置片源。"}
+          summary={connectors.length ? "" : "连接自己的服务，或导入一份来源定义。巡影不内置片源。"}
         >
           <ConnectorConfigPanel connectors={connectors} />
         </ServiceBlock>

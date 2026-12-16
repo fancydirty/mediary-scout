@@ -87,6 +87,11 @@ export class ConnectorSubtitleProvider implements AssrtProviderPort {
 
   constructor(private readonly options: ConnectorSubtitleProviderOptions) {}
 
+  supportsCurrentType() {
+    const { query, mediaContext } = this.options;
+    return !query?.types || !mediaContext || query.types.includes(mediaContext.mediaType);
+  }
+
   private async record(stage: "search" | "fetch", observation: DiscoveryObservation, onIncomplete?: () => void) {
     if (observation.status !== "empty" && observation.status !== "found") onIncomplete?.();
     try { await this.options.onObservation?.(stage, observation); } catch { /* Advisory only. */ }
@@ -97,8 +102,7 @@ export class ConnectorSubtitleProvider implements AssrtProviderPort {
     const input = { keyword, ...(mediaContext ? { mediaContext } : {}), ...(episode !== undefined ? { episode } : {}) };
     const excluded = queryExclusion(query, input);
     if (excluded) {
-      await this.record("search", { sourceId, status: "skipped", count: 0, ...excluded },
-        excluded.reason === "unsupported_type" ? undefined : onIncomplete);
+      await this.record("search", { sourceId, status: "skipped", count: 0, ...excluded }, onIncomplete);
       return [];
     }
     try {

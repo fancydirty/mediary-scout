@@ -58,7 +58,7 @@ export function mediaProvider(sources: DiscoverySources, allowed: readonly Conne
       id: item.id, name: item.manifest.name,
       provider: new ExternalConnectorProvider({
         ...connectorOptions(binding, signal), connectorLabel: item.manifest.name, channels,
-        revision: item.rev, requiresToken: item.hasToken, ...(mediaQuery ? { query: mediaQuery } : {}),
+        revision: item.rev, requiresToken: item.hasToken, ...(item.definition ? { definition: item.definition } : {}), ...(mediaQuery ? { query: mediaQuery } : {}),
         onSourceHealth: (_health, observation) => recordObservation(writer, item, "lastHealth", observation),
       }),
     });
