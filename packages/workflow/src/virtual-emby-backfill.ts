@@ -1,3 +1,4 @@
+import { resolveCopyQualityFromVideos } from "./copy-resolution.js";
 /**
  * Historical library backfill for Virtual Emby (`episode_copies`).
  *
@@ -279,7 +280,6 @@ function buildCopiesFromDirectoryListing(
 ): EpisodeCopy[] {
   if (videoFiles.length === 0) return [];
   const { state, storage, existingCodes } = candidate;
-  const quality = state.season.qualityPreference?.trim() || null;
 
   if (state.title.type === "movie") {
     if (existingCodes.size > 0) return [];
@@ -317,7 +317,7 @@ function buildCopiesFromDirectoryListing(
         storageId: storage.id,
         fileIds: [primary.id],
         sizeBytes: Number.isFinite(primary.sizeBytes) && primary.sizeBytes > 0 ? primary.sizeBytes : null,
-        quality,
+        quality: resolveCopyQualityFromVideos([{ path: primary.path ?? primary.name }]),
         runId: BACKFILL_RUN_ID,
         recordedAt: nowIso,
         fileStatus: "present",
@@ -404,7 +404,7 @@ function buildCopiesFromDirectoryListing(
       storageId: storage.id,
       fileIds: dedupFiles.map((f) => f.id),
       sizeBytes: totalSize > 0 ? totalSize : null,
-      quality,
+      quality: resolveCopyQualityFromVideos(dedupFiles),
       runId: BACKFILL_RUN_ID,
       recordedAt: nowIso,
       fileStatus: "present",
@@ -676,7 +676,7 @@ export async function backfillVirtualEmbyCopies(input: {
                       storageId: storage.id,
                       fileIds: boundVideos.map((file) => file.providerFileId),
                       sizeBytes: boundVideos.reduce((sum, file) => sum + file.sizeBytes, 0),
-                      quality: candidate.state.season.qualityPreference?.trim() || null,
+                      quality: resolveCopyQualityFromVideos(boundVideos),
                       runId: BACKFILL_RUN_ID,
                       recordedAt: nowIso,
                       fileStatus: "present",

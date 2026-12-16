@@ -1180,6 +1180,16 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
     });
 
     describe("episode_copies", () => {
+      it("does not apply a replaced file's resolution to a different unknown copy", async () => {
+        const repo = await fresh();
+        const row = { trackedSeasonId: "tmdb_tv_9_s1", episodeCode: "S01E01", storageId: "cs_1",
+          fileIds: ["hi"], sizeBytes: 2100, quality: "4K", runId: "known", recordedAt: "2026-11-08T00:00:00.000Z" };
+        await repo.upsertEpisodeCopies!([row, { ...row, quality: null }]);
+        expect((await repo.listEpisodeCopies!(row.trackedSeasonId))[0]?.quality).toBe("4K");
+        await repo.upsertEpisodeCopies!([{ ...row, runId: "replace", fileIds: ["unlabelled"], quality: null }]);
+        expect((await repo.listEpisodeCopies!(row.trackedSeasonId))[0]).toMatchObject({fileIds:["unlabelled"],quality:null});
+      });
+
       // issue #369: a later write that knows less (an already-current patrol carries no
       // file ids, size or quality) must never erase what an earlier write recorded.
       it("upsert keeps known file ids, size and quality when a later write lacks them, and takes them when it has them", async () => {

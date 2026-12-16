@@ -2205,7 +2205,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         "subtitle_files = CASE WHEN json_array_length(excluded.file_ids) > 0 AND episode_copies.file_ids <> excluded.file_ids THEN excluded.subtitle_files WHEN json_array_length(excluded.subtitle_files) > 0 THEN excluded.subtitle_files ELSE episode_copies.subtitle_files END, " +
         "binding_source = CASE WHEN json_array_length(excluded.file_ids) > 0 AND episode_copies.file_ids <> excluded.file_ids THEN excluded.binding_source ELSE COALESCE(excluded.binding_source, episode_copies.binding_source) END, " +
         "size_bytes = COALESCE(excluded.size_bytes, episode_copies.size_bytes), " +
-        "quality = COALESCE(excluded.quality, episode_copies.quality), " +
+        "quality = CASE WHEN json_array_length(episode_copies.file_ids) > 0 AND json_array_length(excluded.file_ids) > 0 AND episode_copies.file_ids <> excluded.file_ids THEN excluded.quality ELSE COALESCE(excluded.quality, episode_copies.quality) END, " +
         "run_id = excluded.run_id, recorded_at = excluded.recorded_at, " +
         // Preserve existing missing_on_drive tombstone when an inventory refresh omits fileStatus
         // for the same physical fileIds; reset only when explicit or when genuinely new fileIds land.

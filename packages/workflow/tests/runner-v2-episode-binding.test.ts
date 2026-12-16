@@ -524,7 +524,7 @@ describe("runner-v2 & movie-workflow-v2 â€” Agent episode & subtitle bindings (Â
         storageId: "cs_115",
         fileIds: ["mov_feature_4k"],
         sizeBytes: 65_000_000_000,
-        quality: null,
+        quality: "4K",
         runId: "run_oppenheimer",
         recordedAt: "2026-12-02T02:00:00.000Z",
         bindingSource: "agent",

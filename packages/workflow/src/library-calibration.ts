@@ -1,4 +1,5 @@
 import type { ConnectedStorage } from "./account-credentials.js";
+import { resolveCopyQualityFromVideos, sameFileIdSet } from "./copy-resolution.js";
 import { episodeCode, supersedesLegacyFiles, type EpisodeCopy, type PackageTreeFile } from "./domain.js";
 import { drivePacer } from "./drive-pacer.js";
 import { protectedDirectoryIdsFor } from "./library-cleanup.js";
@@ -431,6 +432,8 @@ async function inspect(input: {
       verifiedAt: now,
     });
   };
+  const qualityFor = (ids: readonly string[]) =>
+    resolveCopyQualityFromVideos(ids.map((id) => ({ path: found.get(id)?.path })));
   const owned = new Map(original);
   for (const ep of state.episodes) {
     if (!ep.obtained || !ep.verifiedFileIds.length) continue;
@@ -455,7 +458,10 @@ async function inspect(input: {
       }
       if (restored.length) {
         verified = true;
-        update(c, restored);
+        const inferred = qualityFor(restored);
+        const existingQuality = c.quality?.trim() ? c.quality : null;
+        const quality = sameFileIdSet(restored, c.fileIds) ? existingQuality ?? inferred : inferred;
+        update(c, restored, { quality });
       }
       continue;
     }
@@ -481,10 +487,18 @@ async function inspect(input: {
       }
     }
     if (removed) {
-      update(c, retained);
+      update(c, retained, retained.length ? { quality: qualityFor(retained) } : {});
       removedFiles += removed;
     } else if (!unknown && c !== prior) {
-      update(c, retained, { bindingSource: prior?.bindingSource ?? "legacy" });
+      const inferred = qualityFor(retained);
+      const priorQuality = prior?.quality?.trim() ? prior.quality : null;
+      const quality = prior && sameFileIdSet(retained, prior.fileIds) ? priorQuality ?? inferred : inferred;
+      update(c, retained, { bindingSource: prior?.bindingSource ?? "legacy", quality });
+    } else if (!unknown && c === prior && !c.quality?.trim()) {
+      const inferred = qualityFor(retained);
+      if (inferred) {
+        update(c, retained, { quality: inferred });
+      }
     }
   }
 
@@ -514,7 +528,7 @@ async function inspect(input: {
         const from = next.get(oldCode) ?? original.get(oldCode)!;
         const keep = from.fileIds.filter((f) => f !== id);
         if (!keep.length) throw new Error("unsafe split");
-        update(from, keep);
+        update(from, keep, { quality: qualityFor(keep) });
         reassigned++;
       }
       const subs = subtitleMatches(files, choice.files, listedSubs).map((f) => ({
@@ -523,9 +537,12 @@ async function inspect(input: {
         sizeBytes: f.sizeBytes,
       }));
       subs.forEach((f) => listedSubs.add(f.fileId));
+      const inferred = qualityFor(choice.files);
+      const preserveExisting = !replacesLoss && Boolean(prior) && sameFileIdSet(choice.files, prior!.fileIds);
+      const priorQuality = prior?.quality?.trim() ? prior.quality : null;
       update(prior ?? receipt(state, storageId, choice.code, copies, now), choice.files, {
         bindingSource: choice.via,
-        ...(replacesLoss && { quality: null }),
+        quality: preserveExisting ? priorQuality ?? inferred : inferred,
         subtitleFiles: replacesLoss ? subs : [...(prior?.subtitleFiles ?? []), ...subs],
       });
       verified = true;

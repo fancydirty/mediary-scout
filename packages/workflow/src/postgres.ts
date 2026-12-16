@@ -2127,7 +2127,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
             "subtitle_files = CASE WHEN jsonb_array_length(EXCLUDED.file_ids) > 0 AND episode_copies.file_ids <> EXCLUDED.file_ids THEN EXCLUDED.subtitle_files WHEN jsonb_array_length(EXCLUDED.subtitle_files) > 0 THEN EXCLUDED.subtitle_files ELSE episode_copies.subtitle_files END, " +
             "binding_source = CASE WHEN jsonb_array_length(EXCLUDED.file_ids) > 0 AND episode_copies.file_ids <> EXCLUDED.file_ids THEN EXCLUDED.binding_source ELSE COALESCE(EXCLUDED.binding_source, episode_copies.binding_source) END, " +
             "size_bytes = COALESCE(EXCLUDED.size_bytes, episode_copies.size_bytes), " +
-            "quality = COALESCE(EXCLUDED.quality, episode_copies.quality), " +
+            "quality = CASE WHEN jsonb_array_length(episode_copies.file_ids) > 0 AND jsonb_array_length(EXCLUDED.file_ids) > 0 AND episode_copies.file_ids <> EXCLUDED.file_ids THEN EXCLUDED.quality ELSE COALESCE(EXCLUDED.quality, episode_copies.quality) END, " +
             "run_id = EXCLUDED.run_id, recorded_at = EXCLUDED.recorded_at, " +
             // Preserve existing missing_on_drive tombstone when an inventory refresh omits fileStatus
             // for the same physical fileIds; reset only when explicit or when genuinely new fileIds land.

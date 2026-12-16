@@ -1703,7 +1703,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       const next = this.normalizeEpisodeCopy(copy, resolvedStatus, resolvedVerifiedAt, {
         fileIds: mergedFileIds,
         sizeBytes: sizeBytes ?? existing?.sizeBytes ?? null,
-        quality: copy.quality ?? existing?.quality ?? null,
+        quality: filesChanged && existing?.fileIds.length ? copy.quality : copy.quality ?? existing?.quality ?? null,
       });
       const nextSubtitleFiles = filesChanged || !existing
         ? (copy.subtitleFiles ?? [])
