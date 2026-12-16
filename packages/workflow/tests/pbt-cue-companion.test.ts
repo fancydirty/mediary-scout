@@ -35,6 +35,8 @@ describe("explicit Cue requests follow the copy and the exact edition", () => {
     const { item, doc } = await save("complete");
     expect(item.text).toContain("第 2 季");
     expect(cueNotice(item, facts)?.title).toBe("海边");
+    expect(cueNotice({ ...item, locked: true }, facts)).toBeNull();
+    expect(cueNotice(item, { ...facts, copies: [...facts.copies, { episode: 4, quality: null }] })).toBeNull();
     for (const changed of [{ watched: true }, { aired: 2 }, { total: 0 }, { seasonNumber: 1 }, { tmdbId: 29 }, { mediaType: "movie" as const }]) {
       expect(cueNotice(item, { ...facts, ...changed })).toBeNull();
     }
@@ -59,6 +61,12 @@ describe("explicit Cue requests follow the copy and the exact edition", () => {
         expect(cueNotice(item, { ...f, mediaType: "tv" })).toBeNull();
       }
     }
+  });
+  it("does not revoke a valid receipt for an identical correction", async () => {
+    const index = { ...root, content: "## 明确避雷\n- 不看恐怖片" };
+    const [pref] = cuePreferences([index]);
+    const correction = { op: "correct", id: pref!.id, revision: pref!.revision, text: pref!.text } as const;
+    expect(await planCueMemory([index], correction)).toHaveProperty("error");
   });
   it("undo targets only the written revision, and forget never emits a reversible copy", async () => {
     const { item, receipt, doc } = await save("complete");

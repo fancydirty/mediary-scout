@@ -51,7 +51,7 @@ export function reminderFor(subject: CueSubject | undefined, condition: unknown,
 
 export function cueNotice(pref: CuePreference, facts: CueNoticeFacts): CueNotice | null {
   const watch = pref.reminder;
-  if (!watch || cueTitleKey(watch) !== cueTitleKey(facts) || facts.watched ||
+  if (!watch || pref.locked || cueTitleKey(watch) !== cueTitleKey(facts) || facts.watched ||
     watch.seasonNumber !== facts.seasonNumber || !facts.title.trim()) return null;
   const movie = watch.mediaType === "movie";
   const count = movie ? 1 : facts.total;
@@ -59,6 +59,8 @@ export function cueNotice(pref: CuePreference, facts: CueNoticeFacts): CueNotice
     !movie && (!Number.isSafeInteger(facts.aired) || facts.aired !== count)) return null;
   const covered = new Set<number>();
   for (const copy of facts.copies) {
+    // A later real episode contradicts an outdated "finale" from another drive.
+    if (!movie && copy.episode > count) return null;
     const quality = copy.quality?.trim().toUpperCase();
     const ultra = quality === "4K" || quality === "2160P";
     if (watch.condition === "complete" || ultra || (watch.condition === "hd" && quality === "1080P")) {
@@ -102,4 +104,15 @@ export function undoCueChange(receipt: CueChangeReceipt): CueMemoryChange {
     return { op: "correct", id, revision, text: receipt.previous };
   }
   return { op: "forget", id, revision };
+}
+
+
+/** Labels describe the actual retrieval path, never a guess about the viewer. */
+export const CUE_LIBRARY_LABEL = "片库现片 · 尚未观看";
+export function cueDiscoveryLabel(kind: CueTitle["mediaType"]) {
+  return "TMDB " + (kind === "movie" ? "电影" : kind === "tv" ? "剧集" : "动画") + "精选";
+}
+export function cueRelatedLabel(title: string) {
+  const characters = [...title];
+  return "关联自《" + (characters.length > 43 ? characters.slice(0, 42).join("") + "…" : title) + "》";
 }

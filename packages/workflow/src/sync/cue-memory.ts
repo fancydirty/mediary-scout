@@ -96,6 +96,7 @@ export async function planCueMemory(docs: readonly CueMemoryDocument[], input: C
   const kind = prior?.kind ?? (input.op === "save" ? input.kind : undefined);
   const text = input.op === "forget" ? "" : input.text.trim();
   if (input.op !== "forget" && !validText(text, !!prior?.topic)) return { error: "请用一句话写下观影偏好，不要包含密钥或操作指令。" };
+  if (input.op === "correct" && prior?.text === text) return { error: "这条偏好没有变化。" };
   if (input.op === "save" && !input.reminder && prefs.some(p => p.text === text)) return { error: "已记有这条偏好。" };
   let plan: CueMemoryPlan;
   if (input.op === "save" && input.reminder) {
