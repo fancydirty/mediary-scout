@@ -31,6 +31,7 @@ export interface RealResourceProviderV2Options {
   /** Run-scopes content-addressed snapshot ids so re-acquisitions don't collide. */
   workflowRunId: string;
   mediaContext?: VerifiedMediaContext;
+  episode?: number;
   metadataProvider?: MetadataProvider;
   /** When set, candidates whose link is known-dead are dropped BEFORE the agent
    *  sees them (and never recorded/persisted), so it never re-transfers a dead
@@ -53,6 +54,7 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
   private readonly registry: CandidateRegistry;
   private readonly workflowRunId: string;
   private readonly mediaContext: VerifiedMediaContext | undefined;
+  private readonly episode: number | undefined;
   private readonly metadataProvider: MetadataProvider | undefined;
   private contextPromise?: Promise<VerifiedMediaContext | undefined>;
   private readonly deadLinkStore: DeadLinkStore | undefined;
@@ -68,6 +70,7 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     this.registry = options.registry;
     this.workflowRunId = options.workflowRunId;
     this.mediaContext = options.mediaContext;
+    this.episode = options.episode;
     this.metadataProvider = options.metadataProvider;
     this.deadLinkStore = options.deadLinkStore;
     this.rejectedResources = options.rejectedResources;
@@ -100,7 +103,8 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
 
   async search(keyword: string): Promise<ResourceSnapshotV2> {
     const mediaContext = await this.getMediaContext();
-    const snapshot = await this.provider.search({ keyword, workflowRunId: this.workflowRunId, ...(mediaContext ? { mediaContext } : {}) });
+    const snapshot = await this.provider.search({ keyword, workflowRunId: this.workflowRunId, ...(mediaContext ? { mediaContext } : {}),
+      ...(mediaContext && this.episode !== undefined ? { episode: this.episode } : {}) });
     // A dead-link read error fails the search. Filtering nothing instead would show
     // every link already proven dead — and let the agent transfer it again. Only the
     // rejected list below fails open (best effort by design).

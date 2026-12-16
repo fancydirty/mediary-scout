@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { DISCOVERY_LIMITS, DiscoveryEndpointError, fetchDiscoveryJson, normalizeDiscoveryBaseUrl, type DiscoveryEndpointOptions } from "./discovery-endpoint.js";
+import { discoveryObservation, type DiscoveryOrigin } from "./discovery-evidence.js";
 import type { ResourceCandidate, ResourceSnapshot } from "./domain.js";
 import type { ResourceProvider, ResourceSearchInput } from "./ports.js";
 import { canonicalizeInfoHash } from "./acquisition-v2/resource-link.js";
@@ -12,7 +13,7 @@ export interface ProwlarrFetchInit {
 
 export type ProwlarrFetchJson = (url: string, init: ProwlarrFetchInit) => Promise<unknown>;
 
-export interface ProwlarrResourceProviderOptions extends Pick<DiscoveryEndpointOptions, "lookupImpl" | "fetchImpl"> {
+export interface ProwlarrResourceProviderOptions extends Pick<DiscoveryEndpointOptions, "lookupImpl" | "fetchImpl" | "signal"> {
   baseURL: string;
   apiKey: string;
   fetchJson?: ProwlarrFetchJson;
@@ -23,6 +24,7 @@ export interface ProwlarrResourceProviderOptions extends Pick<DiscoveryEndpointO
 interface ProwlarrFact {
   title: string;
   indexer: string;
+  origins: DiscoveryOrigin[];
   magnet: string;
   infoHash: string;
   seeders: number | null;
@@ -79,7 +81,15 @@ export class ProwlarrResourceProvider implements ResourceProvider {
       };
     }
 
-    const facts = collectFacts(releases);
+    const { facts, unsupported, truncated } = collectFacts(releases);
+    if (sourceHealth.status === "healthy" && releases.length && !facts.length) {
+      sourceHealth = { status: "skipped", reason: "no_magnet", unhealthySources: ["Prowlarr"], errorCode: "PROWLARR_NO_MAGNET" };
+    } else if (unsupported || truncated) {
+      sourceHealth = { status: "degraded", reason: truncated ? "truncated" : "invalid_hits", unhealthySources: ["Prowlarr"] };
+    }
+    const searches = [discoveryObservation({ sourceId: "prowlarr" }, sourceHealth, facts.length, {
+      channels: ["magnet"], ...(sourceHealth.status === "unreachable" || sourceHealth.status === "protocol_error" ? {} : { received: releases.length }),
+    })];
     const snapshotId = createSnapshotId(input.keyword, facts, sourceHealth, input.workflowRunId);
     const candidates: ResourceCandidate[] = facts.map((fact, index) => ({
       id: `${snapshotId}_candidate_${index + 1}`,
@@ -87,7 +97,7 @@ export class ProwlarrResourceProvider implements ResourceProvider {
       index,
       title: fact.title,
       type: "magnet",
-      source: fact.indexer,
+      source: fact.indexer, origins: fact.origins,
       providerPayload: {
         url: fact.magnet,
         infoHash: fact.infoHash,
@@ -97,13 +107,14 @@ export class ProwlarrResourceProvider implements ResourceProvider {
       },
     }));
 
-    return { id: snapshotId, provider: "prowlarr", keyword: input.keyword, candidates, createdAt: this.now(), sourceHealth };
+    return { id: snapshotId, provider: "prowlarr", keyword: input.keyword, candidates, createdAt: this.now(), sourceHealth, searches };
   }
 
   private fetchPinned(keyword: string): Promise<unknown> {
     const baseURL = normalizeDiscoveryBaseUrl(this.baseURL);
-    const { lookupImpl, fetchImpl } = this.options;
+    const { lookupImpl, fetchImpl, signal } = this.options;
     return fetchDiscoveryJson(`${baseURL}/api/v1/search`, {
+      ...(signal ? { signal } : {}),
       ...(lookupImpl ? { lookupImpl } : {}),
       ...(fetchImpl ? { fetchImpl } : {}),
       maxBytes: DISCOVERY_LIMITS.mediaSearch.maxBytes,
@@ -115,9 +126,11 @@ export class ProwlarrResourceProvider implements ResourceProvider {
   }
 }
 
-function collectFacts(releases: unknown[]): ProwlarrFact[] {
-  const facts: ProwlarrFact[] = [];
-  const seen = new Set<string>();
+function collectFacts(releases: unknown[]) {
+  const byHash = new Map<string, ProwlarrFact>();
+  const credits = new Set<string>();
+  let unsupported = false;
+  let truncated = false;
   for (const release of releases) {
     if (!isRecord(release)) continue;
     if (stringValue(release["protocol"]) !== "torrent") continue; // usenet can't 秒传
@@ -125,19 +138,25 @@ function collectFacts(releases: unknown[]): ProwlarrFact[] {
     const link = stringValue(release["downloadUrl"]);
     const canonical = canonicalizeInfoHash(stringValue(release["infoHash"])) ??
       (/^magnet:\?/i.test(link) ? canonicalizeInfoHash(link) : null);
-    if (!canonical || seen.has(canonical.infoHash)) continue;
-    seen.add(canonical.infoHash);
-
-    facts.push({
-      title: stringValue(release["title"]),
-      indexer: stringValue(release["indexer"]),
+    const title = stringValue(release["title"]);
+    if (!canonical || !title.trim()) { unsupported = true; continue; }
+    const indexer = stringValue(release["indexer"]).slice(0, 128);
+    const key = canonical.infoHash + ":" + indexer;
+    if (credits.has(key)) continue;
+    credits.add(key);
+    const origin = { sourceId: "prowlarr", ...(indexer ? { upstream: indexer } : {}) };
+    const prior = byHash.get(canonical.infoHash);
+    if (prior) { prior.origins.push(origin); continue; }
+    if (byHash.size >= 500) { truncated = true; continue; }
+    byHash.set(canonical.infoHash, {
+      title, indexer, origins: [origin],
       magnet: canonical.magnetUri,
       infoHash: canonical.infoHash,
       seeders: numberOrNull(release["seeders"]),
       sizeBytes: numberOrNull(release["size"]),
     });
   }
-  return facts;
+  return { facts: [...byHash.values()], unsupported, truncated };
 }
 
 export function createProwlarrResourceProviderFromEnv(
@@ -157,7 +176,7 @@ function createSnapshotId(keyword: string, facts: ProwlarrFact[], sourceHealth: 
     keyword,
     status: sourceHealth.status,
     errorCode: sourceHealth.errorCode ?? null,
-    facts: facts.map((f) => ({ title: f.title, infoHash: f.infoHash, magnet: f.magnet, indexer: f.indexer })),
+    facts, reason: sourceHealth.reason,
   });
   const hash = createHash("sha1").update(material).digest("hex").slice(0, 12);
   return workflowRunId ? `prowlarr_${workflowRunId}_${hash}` : `prowlarr_${hash}`;

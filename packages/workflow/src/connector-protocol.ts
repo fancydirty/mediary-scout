@@ -9,6 +9,16 @@ export type ShareBrand = z.infer<typeof ShareBrandSchema>;
 // Unicode mode matches only lone surrogate code units, not valid astral characters.
 const jsonbString = z.string().refine((value) => !/[\u0000\uD800-\uDFFF]/u.test(value));
 const channels = z.array(ConnectorChannelSchema);
+const mediaType = z.enum(["movie", "tv", "anime"]);
+const queryField = z.enum(["tmdbId", "imdbId", "year", "season", "episode"]);
+/** Opt-in extensions. A strict v1 media endpoint never receives an undeclared episode field. */
+export const ConnectorQuerySchema = z.strictObject({
+  types: z.array(mediaType).min(1).max(3).optional(),
+  requires: z.array(queryField).max(5).optional(),
+  episode: z.boolean().optional(),
+}).refine(q => !q.requires?.includes("episode") || q.episode !== false);
+export type ConnectorQuery = z.infer<typeof ConnectorQuerySchema>;
+export type ConnectorQueryField = z.infer<typeof queryField>;
 const semver = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/;
 export const ConnectorManifestSchema = z.object({
   protocol: z.literal("mediary-connector"),
@@ -16,31 +26,38 @@ export const ConnectorManifestSchema = z.object({
   id: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/).optional(),
   name: jsonbString.min(1).max(64).refine((name) => name.trim().length > 0 && !/[\p{Cc}\p{Bidi_Control}]/u.test(name)),
   version: z.string().max(128).regex(semver),
-  capabilities: z.object({ media: channels, subtitles: z.enum(["none", "text-v1"]) }),
+  capabilities: z.object({
+    media: channels, subtitles: z.enum(["none", "text-v1"]),
+    mediaQuery: ConnectorQuerySchema.optional(), subtitleQuery: ConnectorQuerySchema.optional(),
+  }),
 });
 export type ConnectorManifest = z.infer<typeof ConnectorManifestSchema>;
 
 export const VerifiedMediaContextSchema = z.object({
   tmdbId: z.int().positive(),
   imdbId: z.string().regex(/^tt[0-9]{7,12}$/).optional(),
-  mediaType: z.enum(["movie", "tv", "anime"]),
+  mediaType,
   season: z.int().nonnegative().optional(),
   year: z.int().positive().optional(),
 });
 export type VerifiedMediaContext = z.infer<typeof VerifiedMediaContextSchema>;
 
 const searchContext = {
-  keyword: z.string().min(1).max(256),
+  keyword: jsonbString.min(1).max(256).refine(value => !!value.trim()),
   mediaContext: VerifiedMediaContextSchema.optional(),
 };
-export const ConnectorSearchRequestSchema = z.object({ ...searchContext, channels: channels.optional() });
+export const ConnectorSearchRequestSchema = z.object({
+  ...searchContext, channels: channels.optional(), episode: z.int().positive().optional(),
+}).refine(({ mediaContext, episode }) => episode === undefined ||
+  (mediaContext?.mediaType !== "movie" && mediaContext?.season !== undefined));
 export type ConnectorSearchRequest = z.infer<typeof ConnectorSearchRequestSchema>;
 
-export const ConnectorFaultCodeSchema = z.enum(["upstream", "timeout", "rate_limited", "auth", "protocol", "unsupported_context"]);
+export const ConnectorFaultCodeSchema = z.enum(["upstream", "timeout", "rate_limited", "auth", "protocol", "unsupported_context", "no_source", "truncated"]);
 export type ConnectorFaultCode = z.infer<typeof ConnectorFaultCodeSchema>;
 
 const mediaHitFields = {
-  title: jsonbString,
+  title: jsonbString.refine(value => value.trim().length > 0),
+  upstream: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/).optional(),
   sizeBytes: z.int().nonnegative().optional(),
   postedAt: jsonbString.optional(),
 };

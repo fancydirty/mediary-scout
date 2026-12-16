@@ -143,7 +143,7 @@ describe("ExternalConnectorProvider", () => {
     expect(fetchImpl.mock.calls[0]?.[0]).toBe(`${baseUrl}/search`);
     expect(fetchImpl.mock.calls[0]?.[1]?.method).toBe("POST");
     expect(JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body))).toEqual({ keyword: "动漫", mediaContext: context, channels });
-    expect(snapshot.sourceHealth).toEqual({ status: "healthy", unhealthySources: [] });
+    expect(snapshot.sourceHealth).toEqual({ status: "degraded", reason: "invalid_hits", unhealthySources: ["My Index"] });
     expect(snapshot.id).toMatch(/^connector_r1_/);
     expect(snapshot.candidates.map((c) => c.providerPayload.url)).toEqual([...fixture.map(([, , url]) => url), `magnet:?xt=urn:btih:${hash}`]);
     expect(snapshot.candidates.slice(0, 6).every((c) => c.providerPayload.password === "abcd")).toBe(true);
@@ -164,7 +164,7 @@ describe("ExternalConnectorProvider", () => {
   it("uses a valid hit next to a malformed one instead of failing the whole search", async () => {
     const snapshot = await provider({ status: "ok", results: [null, hit, { kind: "bad" }] }).search({ keyword: "x" });
     expect(snapshot.candidates).toMatchObject([{ title: hit.title }]);
-    expect(snapshot.sourceHealth).toEqual({ status: "healthy", unhealthySources: [] });
+    expect(snapshot.sourceHealth).toEqual({ status: "degraded", reason: "invalid_hits", unhealthySources: ["My Index"] });
   });
 
   it("does not mistake an entirely malformed result array for a healthy zero", async () => {

@@ -141,7 +141,7 @@ describe("connector registry", () => {
     if (!initial.ok) throw new Error(initial.message);
     const id = initial.item.id;
     await recordConnectorSearchHealth(repo, account, id, 1, "fault", "timeout");
-    await expect(reprobeConnector(repo, account, id, probe())).resolves.toMatchObject({ ok: true, item: { rev: 1, lastHealth: { status: "ok" } } });
+    await expect(reprobeConnector(repo, account, id, probe())).resolves.toMatchObject({ ok: true, item: { rev: 1, lastHealth: { status: "fault", message: "timeout" }, lastProbe: { status: "ok" } } });
     const lanProbe = { ...probe(), lookupImpl: async () => [{ address: "192.168.10.2", family: 4 }] };
     await expect(reprobeConnector(repo, account, id, lanProbe)).resolves.toMatchObject({ ok: true, item: { rev: 2, networkClass: "private" } });
     await expect(reprobeConnector(repo, account, id, { ...lanProbe, fetchImpl: probe("New name").fetchImpl })).resolves.toMatchObject({ ok: true, item: { rev: 3 } });
@@ -178,7 +178,7 @@ describe("connector registry", () => {
     opts.fetchImpl.mockResolvedValueOnce(new Response(null, { status: 401 }));
     expect(await reprobeConnector(repo, account, id, opts)).toMatchObject({ ok: false });
     expect(tokenSent(opts)).toBe("Bearer secret");
-    expect(await listConnectorsForUi(repo, account)).toMatchObject([{ rev: 2, lastHealth: { status: "fault" }, enabled: false }]);
+    expect(await listConnectorsForUi(repo, account)).toMatchObject([{ rev: 2, lastHealth: { status: "degraded" }, lastProbe: { status: "fault" }, enabled: false }]);
     expect(await removeConnector(repo, "acct_b", id)).toMatchObject({ ok: false });
     expect(await removeConnector(repo, account, id)).toEqual({ ok: true });
     expect(await repo.getAccountSetting(account, secretKey(id))).toBe("");

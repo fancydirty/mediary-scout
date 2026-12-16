@@ -113,7 +113,8 @@ export function SubtitleManager({
         return;
       }
       if (action === "search") {
-        setMatches(data.candidates ?? []);
+        if (data.warning) setNotice(data.warning);
+        setMatches(data.warning && !data.candidates?.length ? null : data.candidates ?? []);
         return;
       }
       if (track && init.method === "PATCH") {

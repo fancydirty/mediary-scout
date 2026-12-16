@@ -19,7 +19,10 @@ export async function getAgentApiToken(): Promise<string | null> {
  * If no token is configured, returns false (all requests fail → 404 semantics).
  */
 export async function verifyAgentApiToken(authHeader: string | null): Promise<boolean> {
-  const configured = await getAgentApiToken();
+  return matchesAgentBearer(authHeader, await getAgentApiToken());
+}
+
+export function matchesAgentBearer(authHeader: string | null, configured: string | null | undefined): boolean {
   if (!configured) {
     return false;
   }

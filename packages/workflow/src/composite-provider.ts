@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { discoveryObservation, mergeOrigins, type DiscoveryObservation } from "./discovery-evidence.js";
 import type { ResourceCandidate, ResourceSnapshot } from "./domain.js";
 import type { ResourceProvider, ResourceSearchInput } from "./ports.js";
 import { canonicalizeInfoHash, resourceLinkKey } from "./acquisition-v2/resource-link.js";
@@ -6,16 +7,15 @@ import {
   classifySourceFailure,
   mergeSourceHealth,
   type SourceHealth,
-  type SourceStatus,
 } from "./resource-source-health.js";
 
 export interface CompositeResourceProviderOptions {
-  providers: Array<{ name: string; provider: ResourceProvider }>;
+  providers: Array<{ id?: string; name: string; provider: ResourceProvider }>;
   now?: () => string;
 }
 
 export class CompositeResourceProvider implements ResourceProvider {
-  private readonly providers: Array<{ name: string; provider: ResourceProvider }>;
+  private readonly providers: CompositeResourceProviderOptions["providers"];
   private readonly now: () => string;
 
   constructor(options: CompositeResourceProviderOptions) {
@@ -24,42 +24,60 @@ export class CompositeResourceProvider implements ResourceProvider {
   }
 
   async search(input: ResourceSearchInput): Promise<ResourceSnapshot> {
-    const settled = await Promise.allSettled(
-      this.providers.map((entry) => entry.provider.search(input)),
-    );
-
-    const merged: ResourceCandidate[] = [];
-    const seen = new Map<string, number>();
-    const sourceSnapshotIds: string[] = [];
+    const settled = await Promise.allSettled(this.providers.map(async entry => entry.provider.search(input)));
+    const searches: DiscoveryObservation[] = [];
     const healths: SourceHealth[] = [];
+    const sourceSnapshotIds: string[] = [];
+    const groups: ResourceCandidate[][] = [];
     for (const [index, result] of settled.entries()) {
-      const name = this.providers[index]!.name;
-      if (result.status !== "fulfilled") {
-        // 以前这里直接 continue,失败就此消失 —— 部分搜索看起来和完整搜索一样。
-        // 用 classifySourceFailure 而非硬编码 unreachable:成员抛的可能是
-        // SourceProtocolError(地址指向了别的服务),那与「源挂了」要给用户不同
-        // 的处置建议,不能在这一层就压平。
-        healths.push({ status: classifySourceFailure(result.reason), source: name });
+      const { id, name } = this.providers[index]!;
+      const origin = { sourceId: id ?? name };
+      if (result.status === "rejected") {
+        const status = classifySourceFailure(result.reason);
+        healths.push({ status, source: name });
+        searches.push({ ...origin, count: 0, status: "failed", reason: status });
         continue;
       }
-      // 成员可能不抛错而是自报不健康(资源连接器 就是这样),所以要读字段而不是
-      // 只看 Promise 状态。缺字段的老 provider 视为 healthy(向后兼容)。
-      const own = result.value.sourceHealth;
-      healths.push({ ...own, status: memberStatus(own?.status), source: name });
+      const { candidates, sourceHealth: own } = result.value;
+      const status = own?.status === "unhealthy" ? "skipped" : own?.status ?? "healthy";
+      healths.push({ ...own, status, source: name });
+      const scope = <T extends { sourceId: string }>(credit: T) => id ? { ...credit, sourceId: id } : credit;
+      searches.push(...(result.value.searches?.map(scope) ?? [discoveryObservation(origin, own, candidates.length)]));
       sourceSnapshotIds.push(result.value.id);
-      for (const candidate of result.value.candidates) {
-        const key = dedupeKey(candidate);
-        const prior = seen.get(key);
-        if (prior === undefined) {
-          seen.set(key, merged.length);
-          merged.push(candidate);
-        } else if (candidate.type !== "magnet" && hasPassword(candidate) && !hasPassword(merged[prior]!)) {
-          merged[prior] = candidate;
+      groups.push(candidates.map(c => ({ ...c, origins: c.origins?.length ? c.origins.map(scope) : [origin] })));
+    }
+
+    // Take one *new* link per service per round. A long run of duplicates cannot
+    // spend that service's turn. Visit every row to preserve later credits.
+    const byLink = new Map<string, ResourceCandidate>();
+    const offsets = groups.map(() => 0);
+    let more = true;
+    while (more) {
+      more = false;
+      for (const [i, group] of groups.entries()) {
+        while (offsets[i]! < group.length) {
+          const candidate = group[offsets[i]!]!;
+          offsets[i] = offsets[i]! + 1;
+          const key = dedupeKey(candidate);
+          const prior = byLink.get(key);
+          if (!prior) {
+            byLink.set(key, candidate);
+            more = true;
+            break;
+          }
+          const preferred = candidate.type !== "magnet" && hasPassword(candidate) && !hasPassword(prior) ? candidate : prior;
+          const other = preferred === candidate ? prior : candidate;
+          const providerPayload = { ...preferred.providerPayload };
+          for (const field of ["sizeBytes", "seeders", "postedAt"]) {
+            const value = other.providerPayload[field];
+            if ((providerPayload[field] == null || providerPayload[field] === "") && value != null && value !== "") providerPayload[field] = value;
+          }
+          byLink.set(key, { ...preferred, providerPayload, origins: mergeOrigins(prior.origins!, candidate.origins!) });
         }
       }
     }
-
-    const snapshotId = createSnapshotId(input.keyword, sourceSnapshotIds, input.workflowRunId);
+    const merged = [...byLink.values()];
+    const snapshotId = createSnapshotId(input.keyword, sourceSnapshotIds, searches, input.workflowRunId);
     const candidates: ResourceCandidate[] = merged.map((candidate, index) => ({
       ...candidate,
       id: `${snapshotId}_candidate_${index + 1}`,
@@ -73,26 +91,9 @@ export class CompositeResourceProvider implements ResourceProvider {
       keyword: input.keyword,
       candidates,
       createdAt: this.now(),
-      sourceHealth: mergeSourceHealth(healths),
+      searches, sourceHealth: mergeSourceHealth(healths),
     };
   }
-}
-
-/** 把成员自报的合并态折回单源状态。
- *
- *  ⚠️ degraded **按可用处理**(不是不可用)。这是刻意的,别按「保守」的直觉改回去:
- *  degraded 意味着那个成员内部有子源挂了,但它确实答了话、确实返回了候选。若按
- *  不可用处理,一个「有候选」的成员会让整体合并出 unreachable,于是快照自相矛盾
- *  ——agent 会读到「一个候选都没能取回」而它手上明明有候选。 */
-function memberStatus(status: string | undefined): SourceStatus {
-  // degraded 必须**透传**而不是折向任何一端(两次 Copilot 评审的合流结论):
-  //  - 折成 unreachable →「有候选却说一个都没取回」的自相矛盾快照。
-  //  - 折成 healthy → 不完整证据看起来像完整证据,把「静默误导」从另一端放回来。
-  // degraded 意味着那个成员答了话、
-  // 给了候选,但证据不完整 —— 这个信号对上层判断「能不能下『没找到』结论」至关重要。
-  if (status === undefined || status === "healthy") return "healthy";
-  if (status === "degraded") return "degraded";
-  return status === "protocol_error" ? "protocol_error" : "unreachable";
 }
 
 function dedupeKey(candidate: ResourceCandidate): string {
@@ -112,8 +113,8 @@ function hasPassword(candidate: ResourceCandidate): boolean {
   return typeof password === "string" && password.trim().length > 0;
 }
 
-function createSnapshotId(keyword: string, sourceSnapshotIds: string[], workflowRunId?: string): string {
-  const material = JSON.stringify({ workflowRunId: workflowRunId ?? null, keyword, sourceSnapshotIds });
+function createSnapshotId(keyword: string, sourceSnapshotIds: string[], searches: DiscoveryObservation[], workflowRunId?: string): string {
+  const material = JSON.stringify({ workflowRunId: workflowRunId ?? null, keyword, sourceSnapshotIds, searches });
   const hash = createHash("sha1").update(material).digest("hex").slice(0, 12);
   return workflowRunId ? `composite_${workflowRunId}_${hash}` : `composite_${hash}`;
 }

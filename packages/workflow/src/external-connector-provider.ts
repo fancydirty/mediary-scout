@@ -5,6 +5,7 @@ import {
   ConnectorSearchRequestSchema,
   type ConnectorChannel,
   type ConnectorMediaHit,
+  type ConnectorQuery,
 } from "./connector-protocol.js";
 import {
   DISCOVERY_LIMITS,
@@ -13,6 +14,10 @@ import {
   normalizeDiscoveryBaseUrl,
   type DiscoveryEndpointOptions,
 } from "./discovery-endpoint.js";
+import {
+  connectorFailure, discoveryObservation, mergeOrigins, queryExclusion, replyHealth, skippedDiscovery,
+  type DiscoveryOrigin, type DiscoveryObservation,
+} from "./discovery-evidence.js";
 import type { ResourceCandidate, ResourceSnapshot } from "./domain.js";
 import type { ResourceProvider, ResourceSearchInput } from "./ports.js";
 import type { MergedSourceHealth } from "./resource-source-health.js";
@@ -20,11 +25,15 @@ import type { MergedSourceHealth } from "./resource-source-health.js";
 export interface ExternalConnectorProviderOptions extends DiscoveryEndpointOptions {
   baseUrl: string;
   connectorLabel?: string;
+  connectorId?: string;
+  revision?: number;
+  query?: ConnectorQuery;
+  requiresToken?: boolean;
   /** Supply the persisted token origin when loading a previously stored credential. */
   expectedOrigin?: string;
   channels?: readonly ConnectorChannel[];
   now?: () => string;
-  onSourceHealth?: (health: MergedSourceHealth) => void | Promise<void>;
+  onSourceHealth?: (health: MergedSourceHealth, observation: DiscoveryObservation) => void | Promise<void>;
 }
 
 type CandidateFact = Pick<ResourceCandidate, "title" | "type" | "providerPayload">;
@@ -34,55 +43,49 @@ export class ExternalConnectorProvider implements ResourceProvider {
 
   async search(input: ResourceSearchInput): Promise<ResourceSnapshot> {
     const source = this.options.connectorLabel ?? "Connector";
-    const unhealthySources = [source];
+    const { channels, query, revision, connectorId } = this.options;
+    const origin = { sourceId: connectorId ?? source, ...(revision !== undefined ? { revision } : {}) };
+    const excluded = queryExclusion(query, input);
+    const facts: Array<CandidateFact & { origins: DiscoveryOrigin[] }> = [];
     let sourceHealth: MergedSourceHealth;
-    const facts: CandidateFact[] = [];
-    try {
-      const baseUrl = normalizeDiscoveryBaseUrl(this.options.baseUrl);
-      const body = ConnectorSearchRequestSchema.safeParse({
-        keyword: input.keyword,
-        mediaContext: input.mediaContext,
-        channels: this.options.channels,
-      });
-      if (!body.success) throw new DiscoveryEndpointError("invalid_json", "Invalid connector search request");
-      const raw = await fetchDiscoveryJson(`${baseUrl}/search`, {
-        ...this.options,
-        ...DISCOVERY_LIMITS.mediaSearch,
-        expectedOrigin: this.options.expectedOrigin ?? new URL(baseUrl).origin,
-        body: body.data,
-      });
-      const reply = ConnectorMediaReplySchema.safeParse(raw);
-      if (!reply.success) throw new DiscoveryEndpointError("invalid_json", "Invalid connector media reply");
-      const data = reply.data;
-      if (data.status === "fault") {
-        sourceHealth = {
-          status: data.reason === "protocol" ? "protocol_error" : "unreachable",
-          unhealthySources,
-          errorCode: `CONNECTOR_${data.reason.toUpperCase()}`,
-          message: `Connector reported a search fault (${data.reason})`,
-        };
-      } else {
-        sourceHealth = data.status === "ok"
-          ? { status: "healthy", unhealthySources: [] }
-          : { status: "degraded", unhealthySources, reason: data.reason };
-        const channels = body.data.channels;
-        const seen = new Map<string, CandidateFact>();
-        let inChannel = 0;
-        for (const hit of data.results) {
+    let received: number | undefined;
+    const body = ConnectorSearchRequestSchema.safeParse({
+      keyword: input.keyword, mediaContext: input.mediaContext, channels,
+      ...(query?.episode || query?.requires?.includes("episode") ? { episode: input.episode } : {}),
+    });
+    if (excluded || channels?.length === 0 || !body.success) {
+      sourceHealth = skippedDiscovery(source, excluded?.reason ?? (!body.success ? "unsupported_context" : "channel_mismatch"));
+    } else if (this.options.requiresToken && !this.options.bearerToken) {
+      sourceHealth = connectorFailure(source, new DiscoveryEndpointError("auth_failed", "访问密钥缺失，请重新填写。"));
+    } else {
+      try {
+        const baseUrl = normalizeDiscoveryBaseUrl(this.options.baseUrl);
+        const raw = await fetchDiscoveryJson(`${baseUrl}/search`, {
+          ...this.options, ...DISCOVERY_LIMITS.mediaSearch,
+          expectedOrigin: this.options.expectedOrigin ?? new URL(baseUrl).origin, body: body.data,
+        });
+        const reply = ConnectorMediaReplySchema.safeParse(raw);
+        if (!reply.success) throw new DiscoveryEndpointError("invalid_json", "Invalid connector media reply");
+        received = (raw as { results: unknown[] }).results.length;
+        const seen = new Map<string, typeof facts[number]>();
+        let accepted = 0;
+        for (const hit of reply.data.results) {
           if (channels && !channels.includes(hit.kind === "magnet" ? "magnet" : hit.brand)) continue;
-          inChannel++;
           const fact = candidateFact(hit);
           if (!fact) continue;
+          accepted++;
           const url = String(fact.providerPayload["url"]);
           const key = resourceLinkKey(url) ?? url;
           const prior = seen.get(key);
+          const credit = hit.upstream ? { ...origin, upstream: hit.upstream } : origin;
           if (!prior) {
-            seen.set(key, fact);
-            facts.push(fact);
+            const candidate = { ...fact, origins: [credit] };
+            seen.set(key, candidate);
+            facts.push(candidate);
             continue;
           }
-          const hasPassword = (payload: CandidateFact["providerPayload"]) => Boolean(payload["password"]);
-          if (hasPassword(fact.providerPayload) && !hasPassword(prior.providerPayload)) {
+          prior.origins = mergeOrigins(prior.origins, [credit]);
+          if (fact.providerPayload["password"] && !prior.providerPayload["password"]) {
             prior.title = fact.title;
             prior.providerPayload["url"] = url;
           }
@@ -92,36 +95,23 @@ export class ExternalConnectorProvider implements ResourceProvider {
             if ((value === undefined || value === "") && next !== undefined && next !== "") prior.providerPayload[field] = next;
           }
         }
-        // An "ok" reply whose entire non-empty array was discarded is not
-        // authoritative zero-result evidence. `safeParse` already checked the array shape.
-        const allMalformed = data.status === "ok" && data.results.length === 0 &&
-          (raw as { results: unknown[] }).results.length > 0;
-        if (allMalformed || (inChannel > 0 && facts.length === 0)) {
-          sourceHealth = { status: "protocol_error", unhealthySources, errorCode: "CONNECTOR_BAD_HITS", message: "Connector returned no valid hits for the requested channels" };
-        }
+        sourceHealth = replyHealth(source, reply.data, received, accepted, 500);
+      } catch (error) {
+        sourceHealth = connectorFailure(source, error);
+        facts.length = 0;
       }
-    } catch (error) {
-      const failure = error instanceof DiscoveryEndpointError ? error : undefined;
-      const reason = failure?.reason ?? "unreachable";
-      sourceHealth = {
-        status: reason === "unreachable" || reason === "http_error" || reason === "auth_failed" ? "unreachable" : "protocol_error",
-        unhealthySources,
-        errorCode: reason === "auth_failed" ? "CONNECTOR_AUTH" : `CONNECTOR_${reason.toUpperCase()}`,
-        message: failure?.message ?? "Connector search failed",
-      };
-      facts.length = 0;
     }
-    try {
-      await this.options.onSourceHealth?.(sourceHealth);
-    } catch {
-      // Advisory persistence must never turn a valid search into a source fault.
+    const searches = [discoveryObservation(origin, sourceHealth, facts.length, {
+      ...(channels ? { channels } : {}), ...(received !== undefined ? { received } : {}),
+      ...(excluded?.missing ? { missing: excluded.missing } : {}),
+    })];
+    if (sourceHealth.status !== "skipped") {
+      try { await this.options.onSourceHealth?.(sourceHealth, searches[0]!); } catch { /* Advisory only. */ }
     }
-    const hash = createHash("sha256").update(JSON.stringify([this.options.baseUrl, source, input, facts, sourceHealth])).digest("hex").slice(0, 16);
+    const hash = createHash("sha256").update(JSON.stringify([origin, source, input, facts, sourceHealth, searches])).digest("hex").slice(0, 16);
     const id = input.workflowRunId ? `connector_${input.workflowRunId}_${hash}` : `connector_${hash}`;
     return {
-      id,
-      provider: "connector",
-      keyword: input.keyword,
+      id, provider: "connector", keyword: input.keyword, searches,
       candidates: facts.map((fact, index) => ({ ...fact, id: `${id}_candidate_${index + 1}`, snapshotId: id, index, source })),
       createdAt: this.options.now?.() ?? new Date().toISOString(),
       sourceHealth,
@@ -131,7 +121,7 @@ export class ExternalConnectorProvider implements ResourceProvider {
 
 function candidateFact(hit: ConnectorMediaHit): CandidateFact | null {
   const metadata = {
-    ...(hit.postedAt !== undefined ? { postedAt: hit.postedAt } : {}),
+    ...(hit.postedAt?.trim() ? { postedAt: hit.postedAt } : {}),
     ...(hit.sizeBytes !== undefined ? { sizeBytes: hit.sizeBytes } : {}),
   };
   if (hit.kind === "share") {

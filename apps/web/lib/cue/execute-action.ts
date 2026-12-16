@@ -738,14 +738,15 @@ async function performMuseAction(
     ...(episodeNumber > 0 ? { episodeNumber } : {}),
     ...(signal ? { signal } : {}),
   })!;
-  const candidates = await provider.search(title);
+  let incomplete = false;
+  const candidates = await provider.search(title, () => { incomplete = true; });
   if (signal?.aborted) return leaseLostResult();
   if (candidates.length === 0) {
     return {
       ok: false,
-      status: "no_subtitles_found",
+      status: incomplete ? "subtitle_search_incomplete" : "no_subtitles_found",
       httpStatus: 200,
-      message: `暂时没有在字幕库搜到《${title}》的匹配字幕包，你可以稍后在详情页手动上传。`,
+      message: incomplete ? "有字幕来源未能完成查询，暂时无法确认是否有匹配字幕。" : `暂时没有在字幕库搜到《${title}》的匹配字幕包，你可以稍后在详情页手动上传。`,
     };
   }
 

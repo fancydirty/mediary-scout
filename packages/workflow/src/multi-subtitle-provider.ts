@@ -86,11 +86,11 @@ export class CompositeSubtitleProvider implements AssrtProviderPort {
     return syntheticSource(id) ?? this.routeById.get(id)?.source;
   }
 
-  async search(keyword: string): Promise<AssrtCandidate[]> {
+  async search(keyword: string, onIncomplete?: () => void): Promise<AssrtCandidate[]> {
     const tasks: Array<{ source: SubtitleCandidateSource; run: () => Promise<AssrtCandidate[]>; connector?: ConnectorSubtitleProvider }> = [];
-    if (this.assrt) tasks.push({ source: "assrt", run: () => this.assrt!.search(keyword) });
-    if (this.subdl) tasks.push({ source: "subdl", run: () => this.subdl!.search(keyword) });
-    for (const connector of this.connectors) tasks.push({ source: "connector", run: () => connector.search(keyword), connector });
+    if (this.assrt) tasks.push({ source: "assrt", run: () => this.assrt!.search(keyword, onIncomplete) });
+    if (this.subdl) tasks.push({ source: "subdl", run: () => this.subdl!.search(keyword, onIncomplete) });
+    for (const connector of this.connectors) tasks.push({ source: "connector", run: () => connector.search(keyword, onIncomplete), connector });
     if (tasks.length === 0) return [];
 
     const settled = await Promise.allSettled(tasks.map((t) => t.run()));
@@ -101,7 +101,7 @@ export class CompositeSubtitleProvider implements AssrtProviderPort {
     for (let i = 0; i < settled.length; i += 1) {
       const res = settled[i]!;
       const { source, connector } = tasks[i]!;
-      if (res.status !== "fulfilled") continue;
+      if (res.status !== "fulfilled") { onIncomplete?.(); continue; }
       for (const item of res.value) {
         const effectiveSource = item.source ?? source;
         const declaredNamespace = syntheticSource(item.id);

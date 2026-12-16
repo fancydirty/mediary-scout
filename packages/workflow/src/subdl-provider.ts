@@ -125,17 +125,18 @@ export class SubdlSubtitleProvider implements AssrtProviderPort {
     this.pathById.set(id, { path, filename });
   }
 
-  private async queryApi(params: URLSearchParams): Promise<AssrtCandidate[]> {
+  private async queryApi(params: URLSearchParams, onIncomplete?: () => void): Promise<AssrtCandidate[]> {
+    const failed = () => { onIncomplete?.(); return []; };
     const url = `${SUBDL_API_BASE}?${params.toString()}`;
     let body: unknown;
     try {
       body = await this.fetchJson(url);
     } catch {
-      return [];
+      return failed();
     }
-    if (!isRecord(body) || body["status"] !== true) return [];
+    if (!isRecord(body) || body["status"] !== true) return failed();
     const subs = body["subtitles"];
-    if (!Array.isArray(subs)) return [];
+    if (!Array.isArray(subs)) return failed();
 
     const out: AssrtCandidate[] = [];
     const seenIds = new Set<number>();
@@ -169,10 +170,11 @@ export class SubdlSubtitleProvider implements AssrtProviderPort {
       });
       if (out.length >= 15) break;
     }
+    if (!out.length && subs.length) onIncomplete?.();
     return out;
   }
 
-  async search(keyword: string): Promise<AssrtCandidate[]> {
+  async search(keyword: string, onIncomplete?: () => void): Promise<AssrtCandidate[]> {
     if (!this.apiKey) return [];
 
     const applyMediaParams = (params: URLSearchParams) => {
@@ -195,7 +197,7 @@ export class SubdlSubtitleProvider implements AssrtProviderPort {
         subs_per_page: "15",
       });
       applyMediaParams(tmdbParams);
-      const byTmdb = await this.queryApi(tmdbParams);
+      const byTmdb = await this.queryApi(tmdbParams, onIncomplete);
       if (byTmdb.length > 0) return byTmdb;
     }
 
@@ -208,7 +210,7 @@ export class SubdlSubtitleProvider implements AssrtProviderPort {
       subs_per_page: "15",
     });
     applyMediaParams(kwParams);
-    return this.queryApi(kwParams);
+    return this.queryApi(kwParams, onIncomplete);
   }
 
   async detailByExternalId(externalPath: string): Promise<AssrtSubtitleFile[]> {

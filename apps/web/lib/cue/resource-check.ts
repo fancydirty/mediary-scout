@@ -197,24 +197,36 @@ export async function checkCueResources(input: {
     };
     const answer = (status: CueLookupResult["status"], count = 0): CueLookupResult =>
       ({ ...facts, status, count, checkedAt: Date.now() });
-    const providers = [...new Set(drives.filter(d => d.status !== "frozen").map(d => d.provider))];
+    const providers = [...new Set(drives.filter(d => d.status !== "frozen" && (process.env.MEDIA_TRACK_STORAGE_ADAPTER === "fake" || hasUsableCredential(d.provider, d.payload))).map(d => d.provider))];
     if (!providers.length && !input.provider) return answer("unconfigured");
     try {
       const settings = getAccountScopedSettings(accountId, repo);
-      const provider = input.provider ?? await getWorkerResourceProvider(settings, providers, accountId, repo, { readOnly: true });
+      const provider = input.provider ?? await getWorkerResourceProvider(settings, providers, accountId, repo, { readOnly: true, signal });
       signal?.throwIfAborted();
-      const snapshot = await provider.search({ keyword: title.title, mediaContext: {
+      const snapshot = await provider.search({ keyword: title.title, episode: episodeNumber, mediaContext: {
         tmdbId: title.tmdbId, mediaType: target.mediaType, season: target.seasonNumber, ...(title.year > 0 ? { year: title.year } : {}),
       } });
       if (snapshot.provider === "unconfigured") return answer("unconfigured");
-      if (snapshot.sourceHealth?.status === "unhealthy") return answer("unavailable");
-      const healthy = !snapshot.sourceHealth || snapshot.sourceHealth.status === "healthy";
-      if (!snapshot.candidates.length) return answer(healthy ? "empty" : "unavailable");
-      const titles = snapshot.candidates.slice(0, 100).map(c => c.title.slice(0, 180));
+      const status = snapshot.sourceHealth?.status ?? "healthy";
+      if (status === "skipped") return answer("inconclusive");
+      if (!snapshot.candidates.length) {
+        return answer(status === "healthy" ? "empty" : status === "degraded" ? "inconclusive" : "unavailable");
+      }
       const model = input.model ?? createAgentModel({ ...await resolveAgentModelConfig(settings), providerName: "mediary-cue" });
-      const count = await matchCandidates(model, { title: title.title, originalTitle: title.originalTitle,
-        year: title.year, episode: code }, titles, signal);
-      return count ? answer("found", count) : answer(!healthy || titles.length < snapshot.candidates.length ? "inconclusive" : "empty");
+      const identity = { title: title.title, originalTitle: title.originalTitle, year: title.year, episode: code };
+      const batchSize = 100;
+      const limit = Math.min(snapshot.candidates.length, 3 * batchSize);
+      let complete = status === "healthy" && limit === snapshot.candidates.length;
+      for (let offset = 0; offset < limit; offset += batchSize) {
+        signal?.throwIfAborted();
+        const titles = snapshot.candidates.slice(offset, offset + batchSize).map(c => {
+          if (c.title.length > 180) complete = false;
+          return c.title.slice(0, 180);
+        });
+        const count = await matchCandidates(model, identity, titles, signal);
+        if (count) return answer("found", count);
+      }
+      return answer(complete ? "empty" : "inconclusive");
     } catch {
       signal?.throwIfAborted();
       return answer("unavailable");

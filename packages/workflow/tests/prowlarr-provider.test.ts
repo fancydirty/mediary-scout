@@ -71,12 +71,12 @@ describe("ProwlarrResourceProvider", () => {
     expect(snap.candidates).toHaveLength(0);
   });
 
-  it("marks a valid usenet-only or empty response as healthy", async () => {
+  it("distinguishes an unsupported usenet-only result from a healthy empty response", async () => {
     const snap = await provider([
       { title: "Usenet", protocol: "usenet", infoHash: "AA", indexer: "NZB" },
     ]).search({ keyword: "x" });
     expect(snap.candidates).toHaveLength(0);
-    expect(snap.sourceHealth).toEqual({ status: "healthy", unhealthySources: [] });
+    expect(snap.sourceHealth).toMatchObject({ status: "skipped", reason: "no_magnet" });
     expect((await provider([]).search({ keyword: "x" })).sourceHealth).toEqual({ status: "healthy", unhealthySources: [] });
   });
 
@@ -129,7 +129,7 @@ describe("ProwlarrResourceProvider default transport", () => {
     const requests = vi.fn();
     server = createServer((request, response) => {
       requests(request.headers.host, request.headers["x-api-key"], request.method, request.url);
-      response.end(requests.mock.calls.length === 1 ? "[{}]" : '[{"protocol":"usenet","title":"No torrent"}]');
+      response.end(requests.mock.calls.length === 1 ? "[{}]" : "[]");
     });
     await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
     const { port } = server.address() as AddressInfo;

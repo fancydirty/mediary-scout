@@ -51,6 +51,31 @@ function config(fetchImpl: typeof fetch, overrides: Partial<ConnectorSubtitlePro
 }
 
 describe("connector subtitle search and detail", () => {
+  it("reports fault, partial, unsupported, empty and incompatible subtitle text separately without failing acquisition", async () => {
+    const replies = [
+      { status: "fault", reason: "timeout", results: [] }, { status: "ok", results: [] },
+      { status: "degraded", reason: "upstream", results: [hit] }, { filename, text: "<html>unsupported</html>" },
+    ];
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json(replies.shift()));
+    const onObservation = vi.fn();
+    const provider = new ConnectorSubtitleProvider(config(fetchImpl, { onObservation }));
+    expect(await provider.search("Test")).toEqual([]);
+    expect(await provider.search("Test")).toEqual([]);
+    const [partial] = await provider.search("Test");
+    expect(await provider.detail(partial!.id)).toEqual([]);
+    const limited = new ConnectorSubtitleProvider(config(fetchImpl, { query: { requires: ["imdbId"] }, onObservation }));
+    expect(await limited.search("Test")).toEqual([]);
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+    expect(onObservation.mock.calls).toMatchObject([
+      ["search", { status: "failed", reason: "timeout" }],
+      ["search", { status: "empty" }],
+      ["search", { status: "partial", count: 1 }],
+      ["fetch", { status: "failed", reason: "incompatible_text" }],
+      ["search", { status: "skipped", missing: ["imdbId"] }],
+    ]);
+    expect(JSON.stringify(onObservation.mock.calls)).not.toContain(hit.ref);
+  });
+
   it("posts search context and fetches inline text with opaque ref only", async () => {
     const fetchImpl = transport({ filename, text, url: "https://unused.invalid/" });
     const provider = new ConnectorSubtitleProvider(config(fetchImpl, { mediaContext, episode: 2 }));

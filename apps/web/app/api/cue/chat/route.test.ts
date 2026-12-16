@@ -730,7 +730,7 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     const accountId = currentAccountId;
     const createdAt = "2026-12-03T00:00:00.000Z";
     const title = { id: "tmdb_tv_283428", type: "anime" as const, tmdbId: 283428, title: "冰之城墙", originalTitle: "氷の城壁", year: 2026, aliases: [] };
-    await repo.upsertConnectedStorage({ id: "drive", accountId, provider: "pan115", providerUid: "test", createdAt, payload: {} });
+    await repo.upsertConnectedStorage({ id: "drive", accountId, provider: "pan115", providerUid: "test", createdAt, payload: { cookie: "synthetic-drive-login" } });
     for (const seasonNumber of [1, 2]) {
       const season = { id: title.id + "_s" + seasonNumber, mediaTitleId: title.id, seasonNumber,
         status: "active" as const, qualityPreference: "4K" as const, storageDirectoryId: "dir" + seasonNumber, totalEpisodes: 14, latestAiredEpisode: 11, latestAiredSource: "metadata" as const };
@@ -815,6 +815,18 @@ describe("Muse API routes (Server-Owned History, Approval Anti-Forgery, Override
     expect(await repo.listMuseMessages(currentAccountId)).toEqual([]);
     const intent = capturedGatewayBodies.find(body => !body.stream)!;
     expect(JSON.stringify(intent.messages)).not.toMatch(/注入的假名字|original-/);
+  });
+
+  it("does not use a synced drive that has no usable local login for a resource lookup", async () => {
+    const work = await seedIceWall(true);
+    await repo.upsertConnectedStorage({ id: "drive", accountId: work.accountId, provider: "pan115", providerUid: "test",
+      createdAt: "2026-12-03T00:00:00.000Z", payload: {} });
+    nextToolCalls = [{ name: "checkEpisodeResources", input: { tmdbId: 283428, seasonNumber: 2 } }];
+    const result = await readChatReply(await side([say("no-login", "看看最新一集有没有资源")]));
+    expect(result.parts.find(p => p.type === "tool-checkEpisodeResources")).toMatchObject({
+      output: { status: "unconfigured", count: 0, obtained: false, seasonNumber: 2, episodeNumber: 11 } });
+    expect(await repo.listUserMessages(work)).toEqual([]);
+    expect(await repo.listActiveWorkflowRuns({ accountId: currentAccountId, connectedStorageId: null })).toEqual([]);
   });
 
   it.each([true, false])("a signed read result only fills a missing episode after the user asks (missing=%s)", async missing => {

@@ -1,5 +1,6 @@
 "use client";
 
+import { Ellipsis } from "lucide-react";
 import { useState, useTransition, type FormEvent } from "react";
 import {
   addConnectorAction,
@@ -9,22 +10,14 @@ import {
   toggleConnectorAction,
 } from "../app/actions";
 import type { StoredConnectorItem } from "../lib/connector-registry";
+import { connectorLabel } from "../lib/service-status";
 import { runAction } from "../lib/run-action";
 import { settingsNoAutofill } from "../lib/settings-inputs";
 import { useRouter } from "../lib/use-router";
 import { Button } from "./ui/button";
 import { Switch } from "./ui/switch";
-
-type ConnectorHealth = NonNullable<StoredConnectorItem["lastHealth"]>["status"];
-const HEALTH_PILLS = {
-  ok: { label: "正常", className: "m2-badge-ok" },
-  degraded: { label: "部分降级", className: "m2-badge-warn" },
-  fault: { label: "连接异常", className: "m2-badge-danger" },
-} satisfies Record<ConnectorHealth, { label: string; className: string }>;
-
-const CHANNEL_LABELS = {
-  "115": "115", quark: "夸克", uc: "UC", guangya: "光鸭", "123": "123", tianyi: "天翼", magnet: "磁力",
-} satisfies Record<StoredConnectorItem["manifest"]["capabilities"]["media"][number], string>;
+import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
+import { channelNames, ConnectorCheckForm } from "./connector-check";
 
 type ActionResult = { ok: true } | { ok: false; message: string };
 type Feedback = { ok: boolean; message: string };
@@ -39,11 +32,17 @@ function ActionFeedback({ feedback }: { feedback: Feedback | null }) {
 
 export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnectorItem[] }) {
   const router = useRouter();
+  const [adding, setAdding] = useState(false);
+  const [checking, setChecking] = useState<string>();
+  const [menu, setMenu] = useState<string>();
+  const [confirming, setConfirming] = useState<"remove" | "clear">();
   const [bearerToken, setBearerToken] = useState("");
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [pending, startTransition] = useTransition();
 
   function mutate(action: () => Promise<ActionResult>, successMessage: string, onSuccess?: () => void) {
+    setMenu(undefined);
+    setConfirming(undefined);
     setFeedback(null);
     startTransition(async () => {
       const outcome = await runAction(action, (message) => setFeedback({ ok: false, message }));
@@ -63,8 +62,9 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
     const token = bearerToken.trim();
     mutate(
       () => addConnectorAction({ baseUrl, ...(token ? { bearerToken: token } : {}) }),
-      "连接器已保存。",
+      "已读取服务声明。可用片名检测查询结果。",
       () => {
+        setAdding(false);
         form.reset();
         setBearerToken("");
       },
@@ -77,52 +77,84 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
         <ul className="divide-y divide-[var(--m2-rule-subtle)]" aria-label="已接入的资源连接器">
           {connectors.map((item) => {
             const { name, version, capabilities } = item.manifest;
-            const status = item.lastHealth?.status;
-            const health = status ? HEALTH_PILLS[status] : { label: "尚未检测", className: "" };
+            const health = connectorLabel(item);
+            const showCheck = checking === item.id && item.enabled;
+            const queryTypes = capabilities.mediaQuery?.types?.map(t => ({ movie: "电影", tv: "剧集", anime: "动画" })[t]);
+            const support = [...new Set(capabilities.media.map(c => channelNames[c]))];
+            if (capabilities.subtitles === "text-v1") support.push("文本字幕");
             return (
-              <li key={item.id} className="flex flex-col gap-3 py-3 first:pt-0 sm:flex-row sm:items-start sm:justify-between">
-                <div className="min-w-0 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="text-sm font-semibold [overflow-wrap:anywhere]">{name}</span>
-                    <span className="m2-tabular text-xs text-[var(--m2-ink-2)]">v{version}</span>
-                    <span className={`m2-badge ${health.className}`}>{health.label}</span>
-                    {item.hasToken ? <span className="m2-badge">已配密钥</span> : null}
+              <li key={item.id} className="py-4 first:pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                  <div className="min-w-0 flex-[1_1_240px]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold [overflow-wrap:anywhere]">{name}</span>
+                      <span className={`m2-badge ${health.className}`}>{health.label}</span>
+                    </div>
+                    <p className="m2-pref-note [overflow-wrap:anywhere]">{[queryTypes?.join("、"), support.join("、") || "未声明搜索能力"].filter(Boolean).join(" · ")}</p>
                   </div>
-                  <div className="font-mono text-xs text-[var(--m2-ink-2)] [overflow-wrap:anywhere]">{item.baseUrl}</div>
-                  <div className="flex flex-wrap gap-1.5" aria-label="连接器能力">
-                    {capabilities.media.map((channel) => <span key={channel} className="m2-badge">{CHANNEL_LABELS[channel]}</span>)}
-                    {capabilities.subtitles === "text-v1" ? <span className="m2-badge">免Key字幕</span> : null}
+                  <div className="flex items-center gap-2">
+                    <Button variant="ghost" size="sm" disabled={pending || !item.enabled} aria-label={`检测 ${name}`}
+                      aria-expanded={showCheck} onClick={() => { setFeedback(null); setAdding(false); setChecking(showCheck ? undefined : item.id); }}>{showCheck ? "收起" : "检测"}</Button>
+                    <Switch checked={item.enabled} disabled={pending} aria-label={`启用 ${name}`} onCheckedChange={(enabled) =>
+                      mutate(() => toggleConnectorAction({ connectorId: item.id, enabled }), enabled ? "已启用。" : "已停用。")} />
+                    <Popover open={menu === item.id} onOpenChange={open => { setMenu(open ? item.id : undefined); setConfirming(undefined); }}>
+                      <PopoverTrigger asChild>
+                        <Button variant="ghost" size="icon" disabled={pending} aria-label={`管理 ${name}`}><Ellipsis size={18} aria-hidden /></Button>
+                      </PopoverTrigger>
+                      <PopoverContent className="w-[min(300px,calc(100vw-24px))] p-4" aria-label={`管理 ${name}`}>
+                        <p className="m-0 text-sm font-medium [overflow-wrap:anywhere]">{name} · v{version}</p>
+                        <p className="m2-pref-note [overflow-wrap:anywhere]">{item.baseUrl}</p>
+                        <p className="m2-pref-note">{[item.hasToken ? "已配密钥" : "未配密钥", item.networkClass === "private" && "仅本机"].filter(Boolean).join(" · ")}</p>
+                        {confirming ? (
+                          <div className="mt-3">
+                            <p className="text-[13px]">{confirming === "remove" ? "移除来源及本机保存的密钥？" : "清除密钥后，可能无法再查询这个服务。"}</p>
+                            <div className="mt-3 flex justify-end gap-2">
+                              <Button size="sm" variant="ghost" onClick={() => setConfirming(undefined)}>取消</Button>
+                              <Button size="sm" variant="danger" onClick={() => confirming === "remove"
+                                ? mutate(() => removeConnectorAction(item.id), "来源已移除。")
+                                : mutate(() => addConnectorAction({ baseUrl: item.baseUrl, bearerToken: "" }), "密钥已清除。")}>
+                                {confirming === "remove" ? "确认移除" : "确认清除"}
+                              </Button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="mt-3 flex flex-col items-stretch">
+                            <Button className="justify-start" variant="ghost" size="sm" onClick={() =>
+                              mutate(() => reprobeConnectorAction(item.id), "已刷新服务声明，保留上次查询结果。")}>更新服务声明</Button>
+                            {item.hasToken && <Button className="justify-start" variant="ghost" size="sm" onClick={() => setConfirming("clear")}>清除密钥</Button>}
+                            <Button className="justify-start text-[var(--m2-danger)]" variant="ghost" size="sm" onClick={() => setConfirming("remove")}>移除来源</Button>
+                          </div>
+                        )}
+                      </PopoverContent>
+                    </Popover>
                   </div>
-                  {status && status !== "ok" && item.lastHealth?.message ? (
-                    <p className="text-xs leading-relaxed text-[var(--m2-ink-2)] [overflow-wrap:anywhere]">{item.lastHealth.message}</p>
-                  ) : null}
                 </div>
-                <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:justify-end">
-                  <Button variant="ghost" size="sm" disabled={pending} aria-label={`检测 ${name}`} onClick={() => mutate(() => reprobeConnectorAction(item.id), "检测通过。")}>检测</Button>
-                  <Button variant="ghost" size="sm" disabled={pending} aria-label={`移除 ${name}`} onClick={() => mutate(() => removeConnectorAction(item.id), "连接器已移除。")}>移除</Button>
-                  {item.hasToken ? <Button variant="ghost" size="sm" disabled={pending} aria-label={`清除 ${name} 的密钥`} onClick={() => mutate(() => addConnectorAction({ baseUrl: item.baseUrl, bearerToken: "" }), "密钥已清除。")}>清除密钥</Button> : null}
-                  <Switch checked={item.enabled} disabled={pending} aria-label={`启用 ${name}`} onCheckedChange={(enabled) => mutate(() => toggleConnectorAction({ connectorId: item.id, enabled }), enabled ? "连接器已启用。" : "连接器已停用。")} />
-                </div>
+                {showCheck && <ConnectorCheckForm key={item.rev} item={item} />}
               </li>
             );
           })}
         </ul>
       ) : (
-        <p className="mb-3 text-sm text-[var(--m2-ink-2)]">尚未接入资源连接器。</p>
+        null
       )}
-      <form onSubmit={submit} className="border-t border-[var(--m2-rule-subtle)] pt-3">
+      {!!connectors.length && (
+        <Button variant="secondary" size="sm" aria-expanded={adding} disabled={pending} onClick={() => {
+          setFeedback(null); setChecking(undefined); setAdding(!adding); setBearerToken("");
+        }}>{adding ? "取消添加" : "添加来源"}</Button>
+      )}
+      {(!connectors.length || adding) && <form onSubmit={submit} className={connectors.length ? "pt-4" : ""}>
         <div className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
           <label className="min-w-0">
-            <span className="m2-field-label">连接器地址 URL</span>
-            <input className="m2-input w-full" type="url" name="baseUrl" aria-label="资源连接器地址" placeholder="https://example.com 或 http://127.0.0.1:8787" {...settingsNoAutofill} required disabled={pending} />
+            <span className="m2-field-label">服务地址</span>
+            <input className="m2-input w-full" type="url" name="baseUrl" aria-label="资源连接器地址" placeholder="https://example.com/connector" {...settingsNoAutofill} required disabled={pending} />
           </label>
           <label className="min-w-0">
-            <span className="m2-field-label">访问密钥（Bearer Token，可选）</span>
+            <span className="m2-field-label">访问密钥（可选）</span>
             <input className="m2-input w-full m2-secret-masked" type="text" aria-label="资源连接器访问密钥" placeholder="无鉴权留空；更新同地址时留空保留原密钥" value={bearerToken} onChange={(event) => setBearerToken(event.currentTarget.value)} {...settingsNoAutofill} disabled={pending} />
           </label>
           <Button variant="primary" size="sm" type="submit" className="justify-self-start" disabled={pending}>{pending ? "处理中…" : "接入连接器"}</Button>
         </div>
-      </form>
+      </form>}
       <ActionFeedback feedback={feedback} />
     </div>
   );
@@ -154,7 +186,7 @@ export function LegacyDiscoveryUpgradeNotice({
       <div className="min-w-0 flex-1 space-y-1 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
         <p>旧版内置搜索设置已停用。要继续自动搜索，请在下方添加兼容 Mediary Connector 协议的服务地址。</p>
         {legacyHint.hasEnvLegacy ? <p>可从部署环境移除 <code>PANSOU_BASE_URL</code> 和 <code>HAISOU_API_KEY</code>；应用已不再读取它们来搜索。</p> : null}
-        <p>从旧版 Docker 部署升级时，替换 Compose 文件后，运行 <code>docker compose up -d --remove-orphans</code> 启动新版并清理旧容器。</p>
+        <p>如果旧版搜索服务与巡影一起部署，请先保留原容器和配置。清理孤立容器可能会移除旧服务。</p>
         <ActionFeedback feedback={feedback} />
       </div>
       <Button variant="ghost" size="sm" disabled={pending} onClick={dismiss}>不再提示</Button>

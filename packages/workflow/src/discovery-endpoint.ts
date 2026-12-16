@@ -134,9 +134,10 @@ export async function validateAndResolveDiscoveryEndpoint(
   let addresses: DiscoveryAddress[];
   try {
     options.signal?.throwIfAborted();
+    const resolveAll: DiscoveryLookup = options.lookupImpl ?? lookup;
     addresses = literalFamily
       ? [{ address: hostname, family: literalFamily }]
-      : await abortable((options.lookupImpl ?? lookup)(hostname, { all: true }), options.signal);
+      : await abortable(resolveAll(hostname, { all: true }), options.signal);
   } catch {
     throw new DiscoveryEndpointError("unreachable", "Could not resolve the discovery host");
   }

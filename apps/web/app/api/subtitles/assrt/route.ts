@@ -72,8 +72,9 @@ export async function GET(request: NextRequest) {
   if (!provider) {
     return NextResponse.json({ candidates: [] }, { headers: SUBTITLE_NO_STORE });
   }
-  const candidates = await provider.search(keyword);
-  return NextResponse.json({ candidates }, { headers: SUBTITLE_NO_STORE });
+  let incomplete = false;
+  const candidates = await provider.search(keyword, () => { incomplete = true; });
+  return NextResponse.json({ candidates, ...(incomplete ? { warning: "有字幕来源未能完成查询。" } : {}) }, { headers: SUBTITLE_NO_STORE });
 }
 
 export async function POST(request: NextRequest) {

@@ -55,6 +55,34 @@ export async function addConnectorAction(input: { baseUrl: string; bearerToken?:
   return mutateConnectorForOwner((repo, accountId) => addOrUpdateConnector(repo, accountId, input));
 }
 
+export async function verifyConnectorAction(connectorId: string, revision: number, input: unknown) {
+  return mutateConnectorForOwner(async (repo, accountId) => {
+    const { ConnectorSearchRequestSchema } = await import("@media-track/workflow");
+    const { claimProbe, readConnectorBindings, recordConnectorSearchHealth } = await import("../lib/connector-registry");
+    const { verifyDiscoverySource } = await import("../lib/discovery-verification");
+    const { recordObservation } = await import("../lib/discovery-sources");
+    const parsed = ConnectorSearchRequestSchema.safeParse(input);
+    if (!parsed.success || parsed.data.mediaContext?.mediaType === "movie" && parsed.data.mediaContext.season !== undefined) {
+      return { ok: false, message: "请检查片名、作品编号和季集。" } as const;
+    }
+    const [binding] = await readConnectorBindings(repo, accountId, item => item.id === connectorId && item.enabled);
+    if (!binding || binding.item.rev !== revision) return { ok: false, message: "来源已变更，请刷新后重试。" } as const;
+    if (!claimProbe(accountId)) return { ok: false, message: "检测较频繁，请稍后重试。" } as const;
+    const { keyword, mediaContext, episode } = parsed.data;
+    const check = await verifyDiscoverySource({ connectors: [binding] }, connectorId, {
+      keyword, ...(mediaContext ? { mediaContext } : {}), ...(episode !== undefined ? { episode } : {}),
+    });
+    if (check.manifest) await recordConnectorSearchHealth(repo, accountId, connectorId, revision,
+      check.manifest.status === "ok" ? "ok" : check.manifest.status === "changed" ? "degraded" : "fault",
+      check.manifest.reason, "lastProbe");
+    for (const [key, result] of [["lastHealth", check.media], ["lastSubtitleSearch", check.subtitles?.search],
+      ["lastSubtitleFetch", check.subtitles?.fetch]] as const) {
+      if (result) await recordObservation({ repo, accountId }, binding.item, key, result);
+    }
+    return { ok: true, check } as const;
+  });
+}
+
 export async function toggleConnectorAction(input: { connectorId: string; enabled: boolean }) {
   return mutateConnectorForOwner((repo, accountId) => setConnectorEnabled(repo, accountId, input.connectorId, input.enabled));
 }

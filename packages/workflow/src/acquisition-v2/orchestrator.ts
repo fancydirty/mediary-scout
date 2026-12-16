@@ -2,7 +2,7 @@ import { memoryTitleKey, type AgentMemory, type AgentMemoryStore } from "../agen
 import { buildReflectionDigest, runMemoryReflection } from "./agent-loop.js";
 import { getStorageBrand, isRegisteredStorageProvider, shortDriveLabel } from "../storage-brands.js";
 import type { LanguageModel } from "ai";
-import type { AgentDecision, AuditEvent, ResourceSnapshot, TransferAttempt } from "../domain.js";
+import { episodePartsFromCode, type AgentDecision, type AuditEvent, type ResourceSnapshot, type TransferAttempt } from "../domain.js";
 import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "../ports.js";
 import { VerifiedMediaContextSchema, type VerifiedMediaContext } from "../connector-protocol.js";
 import type { AcquisitionAgentResult } from "./agent-loop.js";
@@ -306,6 +306,8 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     : request.provider;
   const target = request.target;
   const season = target.kind === "tv" && target.seasons.length === 1 ? target.seasons[0] : undefined;
+  const single = target.kind === "tv" && season !== undefined && target.missingEpisodes.length === 1
+    ? episodePartsFromCode(target.missingEpisodes[0]!) : undefined;
   const supplied = request.mediaContext;
   const mediaType = target.kind === "movie" ? "movie" : request.mediaType === "anime" ? "anime" : "tv";
   const matchingContext = supplied?.tmdbId === (target.tmdbId ?? supplied?.tmdbId) && supplied?.mediaType === mediaType ? supplied : undefined;
@@ -322,6 +324,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     registry,
     workflowRunId: request.workflowRunId,
     ...(parsedContext.success ? { mediaContext: parsedContext.data } : {}),
+    ...(single && single.seasonNumber === season && single.episodeNumber > 0 ? { episode: single.episodeNumber } : {}),
     ...(request.metadataProvider ? { metadataProvider: request.metadataProvider } : {}),
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
     // Re-read on every search (closure over the collectors declared below; first
@@ -653,6 +656,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   const effectiveSubtitleConfig: SubtitleProviderConfig = {
     ...(request.subtitleConfig ?? {}),
     deriveConnectorMediaContext: false,
+    ...(single && single.seasonNumber === season && single.episodeNumber > 0 ? { episodeNumber: single.episodeNumber } : {}),
     ...(request.assrtToken?.trim() ? { assrtToken: request.assrtToken.trim() } : {}),
     ...(request.target.tmdbId ? { tmdbId: request.target.tmdbId } : {}),
     ...(request.target.kind === "tv" && request.target.seasons.length === 1 && request.target.seasons[0]

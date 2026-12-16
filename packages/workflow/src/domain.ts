@@ -1,4 +1,5 @@
 import type { MergedSourceHealth } from "./resource-source-health.js";
+import type { DiscoveryObservation, DiscoveryOrigin } from "./discovery-evidence.js";
 
 /**
  * The implicit account that owns all data in a single-user (multi-user disabled)
@@ -155,6 +156,8 @@ export interface ResourceCandidate {
   title: string;
   type: ResourceType;
   source: string;
+  /** All installations that supplied this link, including non-selected duplicates. */
+  origins?: DiscoveryOrigin[];
   providerPayload: Record<string, unknown>;
 }
 
@@ -167,6 +170,7 @@ export interface ResourceSnapshot {
   /** 本次搜索各源的健康态。可选：老快照与不关心健康态的 provider 不带此字段。
    *  缺失时按 healthy 处理（向后兼容），因此新增判定必须显式检查而非假设存在。 */
   sourceHealth?: MergedSourceHealth;
+  searches?: DiscoveryObservation[];
   /** Optional pre-agent filter trace (see SnapshotPrefilter). Absent when no filter ran. */
   prefilter?: SnapshotPrefilter;
 }

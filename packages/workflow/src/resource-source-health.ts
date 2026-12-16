@@ -13,7 +13,7 @@
  *  候选**、但证据不完整。折成 healthy 会让不完整证据看起来像完整证据(把本 PR
  *  要消灭的「静默误导」从另一端放回来);折成 unreachable 又会与「它确实给了
  *  候选」自相矛盾。所以合并层必须**透传** degraded,而不是折向任何一端。 */
-export type SourceStatus = "healthy" | "degraded" | "unreachable" | "protocol_error";
+export type SourceStatus = "skipped" | "healthy" | "degraded" | "unreachable" | "protocol_error";
 
 export interface SourceHealth {
   status: SourceStatus;
@@ -119,16 +119,7 @@ export function isSourceUsable(health: SourceHealth): boolean {
   return health.status === "healthy" || health.status === "degraded";
 }
 
-/**
- * 合并态是否算「可用证据」——即基于它下「没有资源」的结论是否站得住。
- *
- * degraded 算可用：至少一个源答了，拿到的候选是真的。有意不把 degraded 归为
- * 不可用 —— 否则任何一个次要索引挂掉就再也报不出真实的「没有资源」，过于激进。
- * healthy 走 isSourceUsable，不在这里重述分类学。
- *
- * 调用方需要「缺字段=healthy」的向后兼容时，自己传 undefined 进来即可。
- * fallback-provider.ts 有一个同口径的本地谓词（它吃的是域快照，不是 V2 快照）。
- */
+/** A partial reply still has usable positive hits. Negative conclusions require a complete search. */
 export function isMergedSourceEvidenceUsable(health: MergedSourceHealth | undefined): boolean {
   return !health || health.status === "healthy" || health.status === "degraded";
 }
@@ -139,11 +130,15 @@ export function mergeSourceHealth(healths: readonly SourceHealth[]): MergedSourc
   if (healths.length === 0) {
     return { status: "unhealthy", reason: "unreachable", errorCode: "NO_SEARCH_SOURCE", message: NO_SEARCH_SOURCE_MESSAGE };
   }
-  // 两个集合要分开:
-  //  - `unusable` = 完全不可用的源(unreachable/protocol_error),决定「是否全挂」。
-  //  - `unhealthySources` = 所有「不是完全健康」的源,决定「点名谁」。degraded 的
-  //    源也必须能被点名,否则全 degraded 时报 [] → 上层只能
-  //    显示「未知」。
+  // A movie-only service has no bearing on a TV search. A missing required
+  // field, on the other hand, leaves a potentially relevant source unsearched.
+  const applicable = healths.filter(h => h.reason !== "unsupported_type" && h.reason !== "channel_mismatch");
+  if (applicable.length) healths = applicable;
+  if (healths.every(h => h.status === "skipped")) {
+    return { status: "skipped", unhealthySources: healths.map(h => h.source),
+      ...sourceHealthDetails(healths.length === 1 ? healths[0] : undefined) };
+  }
+  if (!healths.some(isSourceUsable)) healths = healths.filter(h => h.status !== "skipped");
   const unusable = healths.filter((h) => !isSourceUsable(h));
   const unhealthy = healths.filter((h) => h.status !== "healthy");
   const unhealthySources = [...new Set(unhealthy.flatMap((h) => h.unhealthySources?.length ? h.unhealthySources : [h.source]))];

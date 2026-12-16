@@ -54,6 +54,27 @@ describe("Cue only checks resources", () => {
     expect(await repo.listActiveWorkflowRuns(scope)).toHaveLength(0);
   });
 
+  it("keeps looking past the first hundred titles and never asserts absence after a bounded scan", async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 100, max: 198 }), async position => {
+      const repo = await library();
+      const target = { tmdbId: title.tmdbId, mediaType: title.type, seasonNumber: 2, episodeNumber: 11 };
+      const provider = new FakeResourceProvider({ keywordResults: { [title.title]: Array.from({ length: position + 1 },
+        (_, i) => ({ title: i === position ? "limited-edition" : "filler-" + i })) } });
+      const model = new MockLanguageModelV3({ doGenerate: async ({ prompt }) => ({
+        content: [{ type: "text", text: JSON.stringify(prompt).includes("limited-edition") ? JSON.stringify([position - 99]) : "[]" }],
+        finishReason: { unified: "stop", raw: undefined }, warnings: [],
+        usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } },
+      }) });
+      const reserve = vi.spyOn(repo, "reserveWorkflowRun");
+      expect(await checkCueResources({ repo, accountId, target, provider, model })).toMatchObject({ status: "found", count: 1 });
+      expect(model.doGenerateCalls).toHaveLength(2);
+      const long = new FakeResourceProvider({ keywordResults: { [title.title]: Array.from({ length: 301 }, (_, i) => ({ title: "row-" + i })) } });
+      expect(await checkCueResources({ repo, accountId, target, provider: long, model })).toMatchObject({ status: "inconclusive", count: 0 });
+      expect(model.doGenerateCalls).toHaveLength(5);
+      expect(reserve).not.toHaveBeenCalled();
+    }), { numRuns: 6 });
+  });
+
   it.each(["found", "empty", "unconfigured", "unavailable", "unverified"] as const)(
     "distinguishes %s from what has aired and what plays without writing anything", async state => {
       const repo = await library();
@@ -74,7 +95,7 @@ describe("Cue only checks resources", () => {
       }) });
       const result = await checkCueResources({ repo, accountId, provider, model,
         target: { tmdbId: title.tmdbId, mediaType: title.type, seasonNumber: 2 } });
-      expect(search).toHaveBeenCalledWith({ keyword: title.title, mediaContext: { tmdbId: title.tmdbId, mediaType: title.type, season: 2, year: title.year } });
+      expect(search).toHaveBeenCalledWith({ keyword: title.title, episode: 11, mediaContext: { tmdbId: title.tmdbId, mediaType: title.type, season: 2, year: title.year } });
       expect(result).toMatchObject({ status: state === "unverified" ? "unavailable" : state,
         count: state === "found" ? 1 : 0, episodeNumber: 11, aired: true, obtained: true, playable: true, busy: false });
       expect(JSON.stringify(result)).not.toMatch(/同名电影|private URL|original-|providerPayload/);

@@ -649,9 +649,7 @@ describe("证据全不健康时禁止上报「没有资源」（Task 10：从劝
     await expect(sandbox.reportNoCoverage("raw 快照无覆盖")).rejects.toThrow(/SANDBOX_SOURCE_UNHEALTHY/);
   });
 
-  it("degraded 算可用证据 → 放行", async () => {
-    // 有意的选择:degraded = 至少一个源答了。若连 degraded 都拦,那么任何一个
-    // 次要索引挂掉就再也报不出「没有资源」——过于激进,会把这道闸变成噪音。
+  it("部分查询不支持断言没有资源，即使有源答复", async () => {
     const sandbox = new TaskSandbox({
       provider: perKeywordProvider({
         攻壳机动队: { health: { status: "degraded", unhealthySources: ["prowlarr"] } },
@@ -660,7 +658,7 @@ describe("证据全不健康时禁止上报「没有资源」（Task 10：从劝
     });
     await sandbox.searchResources("攻壳机动队");
 
-    await expect(sandbox.reportNoCoverage("主源答了,确无")).resolves.toMatchObject({ searchesPerformed: 1 });
+    await expect(sandbox.reportNoCoverage("主源答了,确无")).rejects.toThrow(/查询不完整/);
   });
 
   it("拒绝会记审计事件（对齐 no_coverage_reported / search_taboo_warning 形制）,且不记成功上报", async () => {

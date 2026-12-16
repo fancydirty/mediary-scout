@@ -12,6 +12,7 @@ export interface ResourceSearchInput {
   keyword: string;
   workflowRunId?: string;
   mediaContext?: VerifiedMediaContext;
+  episode?: number;
 }
 
 export interface MetadataProvider {

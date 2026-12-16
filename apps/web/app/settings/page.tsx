@@ -491,9 +491,9 @@ async function ResourceProviderSection() {
         <ServiceBlock
           name="资源连接器"
           collapsible
-          defaultOpen={connectors.some(c => c.enabled && c.lastHealth?.status === "fault")}
+          defaultOpen
           pills={connectorOverviewPills(connectors)}
-          summary={connectors.length ? connectors.map(c => c.manifest.name).join("、") : "添加自己的搜索服务，巡影不内置片源。"}
+          summary={connectors.length ? "" : "添加自己的搜索服务，巡影不内置片源。"}
         >
           <ConnectorConfigPanel connectors={connectors} />
         </ServiceBlock>
@@ -554,10 +554,10 @@ async function SubtitleSourceSection() {
       <div>
         {subtitleConnectorNames.length > 0 ? (
           <ServiceBlock
-            name="连接器免 Key 字幕"
+            name="连接器字幕"
             collapsible={false}
             pills={connectorSubtitlePills(subtitleConnectorNames)}
-            summary={`已通过资源连接器（${subtitleConnectorNames.join("、")}）提供中文字幕检索与 UTF-8 直传落盘。`}
+            summary={`${subtitleConnectorNames.join("、")} 声明支持文本字幕。可在片源设置中检测搜索和正文读取。`}
             children={null}
           />
         ) : null}

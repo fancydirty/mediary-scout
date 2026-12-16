@@ -17,6 +17,7 @@ export const CONFIG_KEY = SYNC_LOCAL_CONFIG_KEY;
 const REGISTRY = "discovery:v1:registry";
 const SECRET = "discovery:v1:secret:";
 const MAX_CONNECTORS = 8;
+const localChecks = ["lastHealth", "lastProbe", "lastSubtitleSearch", "lastSubtitleFetch"];
 
 export function isShareablePublicConnector(item: Record<string, unknown>): boolean {
   return item.networkClass === "public" && /^https:\/\//i.test(String(item.baseUrl ?? "")) && /^https:\/\//i.test(String(item.origin ?? ""));
@@ -218,7 +219,7 @@ export class Projection {
       const id = text(item.id);
       if (!validConnectorId(id)) continue;
       const shareable = isShareablePublicConnector(item);
-      if (shareable) add("connector", connectorLogicalKey(id), omit(item, "lastHealth"));
+      if (shareable) add("connector", connectorLogicalKey(id), omit(item, ...localChecks));
       const raw = this.settings.get(SECRET + id);
       const secret = objectValue(raw);
       if (shareable && item.hasToken && secret.v === 1 && secret.origin === item.origin && typeof secret.token === "string" && secret.token) {
@@ -419,7 +420,9 @@ export class Projection {
         if (raw && !prior && registry.items.length >= MAX_CONNECTORS) break;
         registry.items = registry.items.filter(item => item.id !== key);
         if (raw) {
-          registry.items.push({ ...payload, ...(prior?.lastHealth && prior.origin === payload.origin ? { lastHealth: prior.lastHealth } : {}) });
+          const checks = prior && prior.origin === payload.origin && prior.rev === payload.rev
+            ? Object.fromEntries(localChecks.filter(k => prior[k]).map(k => [k, prior[k]])) : {};
+          registry.items.push({ ...omit(payload, ...localChecks), ...checks });
         } else this.settings.delete(SECRET + key);
         registry.rev++;
         this.settings.set(REGISTRY, JSON.stringify(registry));

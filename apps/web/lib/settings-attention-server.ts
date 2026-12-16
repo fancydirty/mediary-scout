@@ -1,3 +1,4 @@
+import { connectorLabel } from "./service-status";
 import {
   getStorageBrand,
   isRegisteredStorageProvider,
@@ -123,8 +124,8 @@ export async function loadSettingsAttentionSummary(options?: {
     })),
     brandLabel,
     llmConfigured: !llm || llmConfigError(llm) === null,
-    faultedConnectors: connectors.filter((item) => item.enabled && item.lastHealth?.status === "fault")
-      .map((item) => ({ id: item.id, name: item.manifest.name })),
+    faultedConnectors: connectors.filter((item) => item.enabled && [item.lastHealth, item.lastProbe, item.lastSubtitleSearch, item.lastSubtitleFetch].some(h => h?.status === "fault"))
+      .map((item) => ({ id: item.id, name: item.manifest.name, issue: connectorLabel(item).label })),
     availableUpdate,
     ...(workspace.activeStorageId ? { activeStorageId: workspace.activeStorageId } : {}),
   });

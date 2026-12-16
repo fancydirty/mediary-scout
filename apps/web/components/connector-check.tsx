@@ -1,0 +1,130 @@
+"use client";
+
+import { useState, useTransition, type FormEvent } from "react";
+import { ChevronRight } from "lucide-react";
+import type { ConnectorChannel, DiscoveryObservation } from "@media-track/workflow";
+import { verifyConnectorAction } from "../app/actions";
+import type { StoredConnectorItem } from "../lib/connector-registry";
+import type { DiscoveryCheck } from "../lib/discovery-verification";
+import { runAction } from "../lib/run-action";
+import { useRouter } from "../lib/use-router";
+import { Button } from "./ui/button";
+
+export const channelNames: Record<ConnectorChannel, string> = {
+  "115": "115", quark: "夸克", uc: "UC", guangya: "光鸭", "123": "123", tianyi: "天翼", magnet: "磁力",
+};
+const fields = { tmdbId: "TMDB 编号", imdbId: "IMDb 编号", year: "年份", season: "季号", episode: "集号" };
+const reasons: Record<string, string> = {
+  auth: "请检查访问密钥", auth_failed: "请检查访问密钥", missing_credential: "请重新填写密钥",
+  CONNECTOR_AUTH: "请检查访问密钥", CONNECTOR_BAD_HITS: "没有符合请求格式的结果",
+  CONNECTOR_UNREACHABLE: "暂时无法连接", CONNECTOR_INVALID_JSON: "返回格式有误",
+  timeout: "查询超时", rate_limited: "查询过于频繁", unsupported_type: "不支持这类作品",
+  no_source: "没有可用的上游", unsupported_context: "需补充作品信息", incompatible_text: "正文不符合文本字幕格式",
+  no_sample: "没有样本", truncated: "结果超过上限", invalid_hits: "部分条目格式有误", upstream: "上游服务异常",
+  disabled: "来源已停用", no_capability: "未声明可用能力", channel_mismatch: "网盘类型不匹配",
+};
+
+export function observationText(result: DiscoveryObservation & { matched?: ConnectorChannel[] }, file = false) {
+  const reason = result.reason && reasons[result.reason];
+  switch (result.status) {
+    case "found": return file ? "正文格式有效" : [`找到 ${result.count} 条候选`, result.matched?.map(c => channelNames[c]).join("、")].filter(Boolean).join(" · ");
+    case "empty": return "已查询，未命中";
+    case "partial": return `查询不完整，已返回 ${result.count} 条${reason ? " · " + reason : ""}`;
+    case "skipped": return result.missing?.length ? "缺少" + result.missing.map(k => fields[k]).join("、") : (reason ?? "未查询");
+    case "failed": return reason ?? "请求失败，请检查服务";
+  }
+}
+
+export function DiscoveryResults({ check }: { check: DiscoveryCheck }) {
+  const rows = [
+    ["服务声明", check.manifest?.status === "changed" ? "已变化，请更新声明后再试" : check.manifest?.status === "failed"
+      ? reasons[check.manifest.reason ?? ""] ?? "未能读取，请检查地址与服务" : check.manifest && "已读取"],
+    ["片源", check.media && observationText(check.media)],
+    ["字幕", check.subtitles?.search && observationText(check.subtitles.search)],
+    ["字幕正文", check.subtitles?.fetch && observationText(check.subtitles.fetch, true)],
+  ];
+  return (
+    <div role="status" className="mt-3 text-[13px] leading-6">
+      {check.reason && <p>{reasons[check.reason] ?? "无法检测该来源"}</p>}
+      <dl>{rows.map(([name, value]) => value && (
+        <div key={name} className="grid grid-cols-[5em_1fr] gap-3">
+          <dt className="text-[var(--m2-ink-2)]">{name}</dt><dd className="m2-tabular">{value}</dd>
+        </div>
+      ))}</dl>
+    </div>
+  );
+}
+
+export function ConnectorCheckForm({ item }: { item: StoredConnectorItem }) {
+  const router = useRouter();
+  const { mediaQuery, subtitleQuery } = item.manifest.capabilities;
+  const [pending, start] = useTransition();
+  const [check, setCheck] = useState<DiscoveryCheck>();
+  const [error, setError] = useState("");
+  const [advanced, setAdvanced] = useState(Boolean(mediaQuery?.requires?.length || mediaQuery?.types || subtitleQuery?.requires?.length || subtitleQuery?.types));
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const text = (key: string) => String(form.get(key) ?? "").trim();
+    const keyword = text("keyword");
+    const mediaType = text("mediaType");
+    const tmdbId = text("tmdbId");
+    setCheck(undefined);
+    setError("");
+    if (!keyword) { setError("请输入测试片名。"); return; }
+    if (advanced && (mediaType || Object.keys(fields).some(k => text(k))) && (!tmdbId || !mediaType)) {
+      setError("按作品检测时，请填写 TMDB 编号并选择作品类型。");
+      return;
+    }
+    const mediaContext = advanced && tmdbId ? {
+      mediaType, tmdbId: Number(tmdbId),
+      ...(text("imdbId") ? { imdbId: text("imdbId") } : {}),
+      ...(text("year") ? { year: Number(text("year")) } : {}),
+      ...(text("season") ? { season: Number(text("season")) } : {}),
+    } : undefined;
+    start(async () => {
+      const result = await runAction(() => verifyConnectorAction(item.id, item.rev, {
+        keyword, mediaContext, ...(advanced && text("episode") ? { episode: Number(text("episode")) } : {}),
+      }), setError);
+      if (!result.ok) return;
+      if (!result.value.ok) { setError(result.value.message); return; }
+      setCheck(result.value.check);
+      router.refresh();
+    });
+  }
+
+  return (
+    <form onSubmit={submit} aria-label="检测来源" className="mt-4" onChange={() => { setCheck(undefined); setError(""); }}>
+      <fieldset disabled={pending}>
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="min-w-0 flex-1">
+            <span className="m2-field-label">测试片名</span>
+            <input className="m2-input" name="keyword" maxLength={256} required autoComplete="off" placeholder="输入一部作品的片名" />
+          </label>
+          <Button type="submit" disabled={pending}>{pending ? "检测中…" : "开始检测"}</Button>
+        </div>
+        <p className="m2-pref-note">只查询这个来源。若有字幕，抽取第一份核对正文，不保存文件。</p>
+        <details className="group/help mt-2" open={advanced} onToggle={event => setAdvanced(event.currentTarget.open)}>
+          <summary className="m2-quiet-disclosure"><ChevronRight size={15} aria-hidden />按作品编号或季集检测</summary>
+          <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
+            <label className="min-w-0"><span className="m2-field-label">作品类型</span>
+              <select className="m2-select" name="mediaType" disabled={!advanced}>
+                <option value="">不指定</option><option value="movie">电影</option><option value="tv">剧集</option><option value="anime">动画</option>
+              </select>
+            </label>
+            {Object.entries(fields).map(([key, label]) => (
+              <label className="min-w-0" key={key}>
+                <span className="m2-field-label">{label}</span>
+                <input name={key} autoComplete="off" className="m2-input" disabled={!advanced} {...(key === "imdbId"
+                  ? { placeholder: "tt…", pattern: "tt[0-9]{7,12}" }
+                  : { type: "text", inputMode: "numeric" as const, pattern: "[0-9]+", maxLength: 12 })} />
+              </label>
+            ))}
+          </div>
+        </details>
+      </fieldset>
+      {error && <p className="mt-2 text-sm text-[var(--m2-danger)]" role="alert">{error}</p>}
+      {check && <DiscoveryResults check={check} />}
+    </form>
+  );
+}

@@ -6,9 +6,12 @@ import {
   ConnectorSubtitleRefSchema,
   ConnectorSubtitleReplySchema,
   ConnectorSubtitleSearchRequestSchema,
-  type VerifiedMediaContext,
+  type VerifiedMediaContext, type ConnectorQuery,
 } from "./connector-protocol.js";
-import { DISCOVERY_LIMITS, fetchDiscoveryJson, normalizeDiscoveryBaseUrl, type DiscoveryEndpointOptions } from "./discovery-endpoint.js";
+import {
+  connectorFailure, discoveryObservation, queryExclusion, replyHealth, type DiscoveryObservation,
+} from "./discovery-evidence.js";
+import { DISCOVERY_LIMITS, DiscoveryEndpointError, fetchDiscoveryJson, normalizeDiscoveryBaseUrl, type DiscoveryEndpointOptions } from "./discovery-endpoint.js";
 import type { AssrtCandidate, AssrtProviderPort, AssrtSubtitleFile, SubtitleCandidateRef } from "./subtitle-provider.js";
 
 export const CONNECTOR_SYNTHETIC_MIN_ID = 3_000_000_001;
@@ -70,6 +73,8 @@ export interface ConnectorSubtitleProviderOptions extends DiscoveryEndpointOptio
   expectedOrigin?: string;
   mediaContext?: VerifiedMediaContext;
   episode?: number;
+  query?: ConnectorQuery;
+  onObservation?: (stage: "search" | "fetch", observation: DiscoveryObservation) => void | Promise<void>;
   now?: () => number;
 }
 
@@ -82,13 +87,29 @@ export class ConnectorSubtitleProvider implements AssrtProviderPort {
 
   constructor(private readonly options: ConnectorSubtitleProviderOptions) {}
 
-  async search(keyword: string): Promise<AssrtCandidate[]> {
+  private async record(stage: "search" | "fetch", observation: DiscoveryObservation, onIncomplete?: () => void) {
+    if (observation.status !== "empty" && observation.status !== "found") onIncomplete?.();
+    try { await this.options.onObservation?.(stage, observation); } catch { /* Advisory only. */ }
+  }
+
+  async search(keyword: string, onIncomplete?: () => void): Promise<AssrtCandidate[]> {
+    const { mediaContext, episode, query, connectorId: sourceId } = this.options;
+    const input = { keyword, ...(mediaContext ? { mediaContext } : {}), ...(episode !== undefined ? { episode } : {}) };
+    const excluded = queryExclusion(query, input);
+    if (excluded) {
+      await this.record("search", { sourceId, status: "skipped", count: 0, ...excluded },
+        excluded.reason === "unsupported_type" ? undefined : onIncomplete);
+      return [];
+    }
     try {
-      const body = ConnectorSubtitleSearchRequestSchema.parse({ keyword, mediaContext: this.options.mediaContext, episode: this.options.episode });
-      const reply = ConnectorSubtitleReplySchema.parse(await this.post("search", body));
+      const body = ConnectorSubtitleSearchRequestSchema.parse(query?.episode === false ? { keyword, mediaContext } : input);
+      const raw = await this.post("search", body);
+      const reply = ConnectorSubtitleReplySchema.safeParse(raw);
+      if (!reply.success) throw new DiscoveryEndpointError("invalid_json", "Invalid connector subtitle reply");
+      const received = (raw as { results: unknown[] }).results.length;
       const candidates: AssrtCandidate[] = [];
       const seen = new Set<number>();
-      for (const { ref, title, lang, releaseSite, voteScore } of reply.results) {
+      for (const { ref, title, lang, releaseSite, voteScore } of reply.data.results) {
         const id = this.idForRef(ref);
         const cached = this.refs.get(id);
         if (seen.has(id) || (cached !== undefined && cached !== ref)) continue;
@@ -109,8 +130,11 @@ export class ConnectorSubtitleProvider implements AssrtProviderPort {
           ...(releaseSite !== undefined ? { releaseSite: sanitizeSubtitleLabel(releaseSite, 80) } : {}),
           ...(voteScore !== undefined ? { voteScore } : {}) });
       }
+      const health = replyHealth(sourceId, reply.data, received, reply.data.results.length, 30);
+      await this.record("search", discoveryObservation({ sourceId }, health, candidates.length, { received }), onIncomplete);
       return candidates;
-    } catch {
+    } catch (error) {
+      await this.record("search", discoveryObservation({ sourceId }, connectorFailure(sourceId, error), 0), onIncomplete);
       return []; // External subtitles remain a soft goal, not an acquisition failure.
     }
   }
@@ -147,11 +171,18 @@ export class ConnectorSubtitleProvider implements AssrtProviderPort {
 
   private async fetchRef(ref: string | undefined): Promise<AssrtSubtitleFile[]> {
     if (ref === undefined) return [];
+    const sourceId = this.options.connectorId;
     try {
       const body = ConnectorSubtitleFetchRequestSchema.parse({ ref });
-      const { filename, text } = ConnectorSubtitleFileSchema.parse(await this.post("fetch", body));
-      return [{ filename, url: "", inlineText: text }];
-    } catch {
+      const file = ConnectorSubtitleFileSchema.safeParse(await this.post("fetch", body));
+      if (!file.success) {
+        await this.record("fetch", { sourceId, status: "failed", count: 0, reason: "incompatible_text" });
+        return [];
+      }
+      await this.record("fetch", { sourceId, status: "found", count: 1 });
+      return [{ filename: file.data.filename, url: "", inlineText: file.data.text }];
+    } catch (error) {
+      await this.record("fetch", discoveryObservation({ sourceId }, connectorFailure(sourceId, error), 0));
       return [];
     }
   }

@@ -76,20 +76,21 @@ export class AssrtSubtitleProvider {
   }
 
   /** Search assrt for a keyword. Returns [] on ANY miss/error (never throws). */
-  async search(keyword: string): Promise<AssrtCandidate[]> {
+  async search(keyword: string, onIncomplete?: () => void): Promise<AssrtCandidate[]> {
+    const failed = () => { onIncomplete?.(); return []; };
     const url = `${ASSRT_BASE_URL}/sub/search?token=${encodeURIComponent(this.token)}&q=${encodeURIComponent(keyword)}&cnt=15`;
     let body: unknown;
     try {
       body = await this.fetchJson(url);
     } catch {
-      return [];
+      return failed();
     }
-    if (!isRecord(body) || body["status"] !== 0) return [];
+    if (!isRecord(body) || body["status"] !== 0) return failed();
     const sub = body["sub"];
-    if (!isRecord(sub)) return [];
+    if (!isRecord(sub)) return failed();
     const subs = sub["subs"];
     // No-result sends an empty OBJECT {}, a hit sends an ARRAY — so guard on Array.
-    if (!Array.isArray(subs)) return [];
+    if (!Array.isArray(subs)) return isRecord(subs) && Object.keys(subs).length === 0 ? [] : failed();
     const out: AssrtCandidate[] = [];
     for (const entry of subs) {
       if (!isRecord(entry)) continue;
@@ -115,6 +116,7 @@ export class AssrtSubtitleProvider {
         ...(uploadTime ? { uploadTime } : {}),
       });
     }
+    if (out.length !== subs.length) onIncomplete?.();
     return out;
   }
 

@@ -63,29 +63,12 @@ export const PRESEARCH_RETRY_DELAY_MS = 5000;
 const REPLACEMENT_NOT_IN_TARGET_NOTE =
   "新文件不在目标目录(季目录/电影目录)里:还在暂存,或移进去后又被删掉了。不算完成替换,本轮记为未找到,留待下次巡检。";
 
-/** 缓存快照能否当「已搜过」(dedup 的信任判据)。只有 healthy(含老快照缺字段)可信;
- *  unreachable / protocol_error / degraded 都不信,跳过缓存重打真实源。
- *
- *  degraded 不信的理由:它是 fallback 救回的「部分证据」——主源仍坏,重搜很可能
- *  拿回更全的结果;而且它的语义本身就是「证据不完整」,拿去当「已搜过、不会再变」
- *  自相矛盾。代价是一次多余的重搜(罕见且低频),换来坏快照不再永久钉死关键词。
- *
- *  与 reportNoCoverage 的证据闸( isMergedSourceEvidenceUsable,degraded 算可用)
- *  是两道边界,别互相抄:那边管「能不能报缺」——把 degraded 也拦会再也报不出真实
- *  的「没有资源」;这边只管「缓存可不可信」。 */
+/** Only complete searches support negative conclusions or suppress a repeat query. */
 function isSnapshotHealthTrusted(snapshot: ResourceSnapshotV2): boolean {
   return (snapshot.sourceHealth?.status ?? "healthy") === "healthy";
 }
 
-/** 快照算不算「有可用证据」——预搜重试的触发判据与落点择优都用它。
- *  unreachable / protocol_error(或 provider 直接抛错)才是「真的拿不到」;degraded /
- *  healthy(含老快照缺字段)都是可用证据,与 fallback-provider、reportNoCoverage 证据
- *  闸( isSourceUsable / isMergedSourceEvidenceUsable)同一套「degraded=可用」分类学。
- *  degraded 是 fallback 救回的可用快照(有候选):重试只为救「真的拿不到」,不为救
- *  「次优」——重试结果可能更坏,不得把可用结果换掉。
- *
- *  与 isSnapshotHealthTrusted(healthy-only,dedup 信任闸)是两道边界,别互相抄:
- *  那边管「缓存能不能当已搜过」,这边只管「结果值不值得为它退避重试/换掉手里的证据」。 */
+/** Keep a partial reply at pre-warm: it may contain valid candidates. */
 function isSnapshotEvidenceUsable(snapshot: ResourceSnapshotV2): boolean {
   return isMergedSourceEvidenceUsable(snapshot.sourceHealth);
 }
@@ -107,8 +90,10 @@ function sourceHealthWarning(health: MergedSourceHealth | undefined): string | u
   if (health.status === "unhealthy") return health.message;
   const sources = health.unhealthySources.length > 0 ? health.unhealthySources.join("、") : "未知";
   switch (health.status) {
+    case "skipped":
+      return `搜索源「${sources}」没有适用的查询条件或可用通道。本次未能搜索，不能据此判断没有资源。`;
     case "degraded":
-      return `搜索源「${sources}」本次未响应,只有部分源答复:本次结果是不完整证据。已返回的候选照常可用,可以正常筛选转存;但不要因为没搜到就下「没有资源」的结论,更不要据此 reportNoCoverage——缺的那部分源可能正好有。`;
+      return `搜索源「${sources}」只完成了部分查询:本次结果是不完整证据。已返回的候选照常可用,可以正常筛选转存;但不要因为没搜到就下「没有资源」的结论,更不要据此 reportNoCoverage——缺的那部分源可能正好有。`;
     case "protocol_error":
       return `搜索源「${sources}」返回了无法解析的响应：地址可能指向了错误的服务，或被网关或登录页拦截。本次等于没搜，不能据此判定「没有资源」，不要 reportNoCoverage；请如实说明是搜索源配置有问题。`;
     case "unreachable":
@@ -1732,9 +1717,7 @@ export class TaskSandbox {
    *  counting only seenKeywords refused a well-behaved agent's honest report on
    *  a truly-uncovered title and forced wasted turns (the 病1-style dead tail).
    *
-   *  Task 10: 光有搜索还不够——那些搜索还得是有效证据。证据基整体不健康时上报
-   *  被机械拒绝(SANDBOX_SOURCE_UNHEALTHY),因为「没有资源」这个结论不被一份
-   *  全是故障源的证据支持。只拦「全不健康」,不拦「部分不健康」。 */
+   *  Partial searches may supply useful hits but cannot prove absence. */
   async reportNoCoverage(reason: string): Promise<{ reason: string; searchesPerformed: number }> {
     const evidenceKeywords = new Set([...this.seenKeywords, ...this.snapshotByKeyword.keys()]);
     if (evidenceKeywords.size === 0) {
@@ -1742,15 +1725,8 @@ export class TaskSandbox {
         "SANDBOX_NO_PROVIDER_EVIDENCE: cannot report no-coverage before any real search ran (§9 infrastructure failure)",
       );
     }
-    // Task 10: 整个证据基都不健康 → 「没有资源」不是这份证据支持得起的结论。
-    // Task 9 已经把这件事告诉 agent 了,但那只是劝告;LLM 有时就是会无视警告,
-    // 于是源挂了 6 天、用户一直读到「暂未找到可用资源」。所以这里必须是机械的。
-    //
-    // 别甩锅(同 transfer-block.ts 的 systemicBlock):把系统故障报成「暂未找到
-    // 资源」是拿资源给系统问题背锅。这里只拦「全不健康」——只要有一份快照可用
-    // (healthy 或 degraded),就说明确实有源答过话,那是合法的「确实没有」,放行。
     const snapshots = [...this.snapshotByKeyword.values()];
-    const unusable = snapshots.filter((snapshot) => !isMergedSourceEvidenceUsable(snapshot.sourceHealth));
+    const unusable = snapshots.filter(s => !isSnapshotHealthTrusted(s));
     if (snapshots.length > 0 && unusable.length === snapshots.length) {
       const unhealthySources = [
         ...new Set(unusable.flatMap((snapshot) => snapshot.sourceHealth?.unhealthySources ?? [])),
@@ -1758,11 +1734,15 @@ export class TaskSandbox {
       const sources = unhealthySources.length > 0 ? unhealthySources.join("、") : "未知";
       const statuses = [...new Set(unusable.map((snapshot) => snapshot.sourceHealth!.status))].join("/");
       const errorCodes = [...new Set(unusable.flatMap(({ sourceHealth }) => sourceHealth?.errorCode ? [sourceHealth.errorCode] : []))];
+      const incomplete = unusable.some(s => s.sourceHealth?.status === "skipped" || s.sourceHealth?.status === "degraded");
       this.auditEvents.push({
         type: "no_coverage_refused_source_unhealthy",
-        message: `拒绝无覆盖上报:证据基 ${snapshots.length} 份快照全部来自不健康的搜索源(${statuses}): ${sources}`,
+        message: `拒绝无覆盖上报:证据基 ${snapshots.length} 份快照均不完整，搜索源(${statuses}): ${sources}`,
         data: { reason, status: statuses, unhealthySources, errorCodes, snapshotCount: snapshots.length },
       });
+      if (incomplete) throw new Error(
+        `SANDBOX_SOURCE_UNHEALTHY: 搜索源「${sources}」未完成查询。已返回的候选仍可用，但不能断言「没有资源」。请如实说明查询不完整。`,
+      );
       throw new Error(
         `SANDBOX_SOURCE_UNHEALTHY: 搜索源「${sources}」本次全程故障(${statuses}),你手上这 ${snapshots.length} 份快照没有一份是有效证据。「没有资源」这个结论不被这份证据支持,已拒绝上报——不要再改措辞重试。请直接结束本次任务并如实说明是搜索源故障(不是这部片子没有资源):本轮按「搜索源不可用」收尾,资源留待源恢复后重试。`,
       );
@@ -2440,7 +2420,7 @@ export class TaskSandbox {
     } catch (error) {
       searchError = error;
     }
-    if (snapshot === undefined || (snapshot.sourceHealth?.errorCode !== "NO_SEARCH_SOURCE" && !isSnapshotEvidenceUsable(snapshot))) {
+    if (snapshot === undefined || (snapshot.sourceHealth?.status !== "skipped" && snapshot.sourceHealth?.errorCode !== "NO_SEARCH_SOURCE" && !isSnapshotEvidenceUsable(snapshot))) {
       await new Promise((resolve) => setTimeout(resolve, this.presearchRetryDelayMs));
       try {
         const retried = await this.provider.search(keyword);

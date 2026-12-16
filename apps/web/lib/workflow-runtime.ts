@@ -12,14 +12,11 @@ import {
   normalizeThrottleKey,
 } from "./login-throttle";
 import {
-  ExternalConnectorProvider,
   NO_SEARCH_SOURCE_MESSAGE,
   discoveryChannelsForStorageBrand,
   resolveWorkflowSearchAdapter,
   createProtectedPan115CookieStorageExecutorFromEnv,
   createBootstrapPan115CookieStorageExecutor,
-  CompositeResourceProvider,
-  ProwlarrResourceProvider,
   createJevJudge,
   DEFAULT_JEV_BASE_URL,
   type JevJudge,
@@ -151,8 +148,9 @@ import {
   getOrCreateSubtitleTicketSecret,
   listConnectorsForUi,
   loadEnabledConnectorsWithSecrets,
-  recordConnectorSearchHealth,
+  readConnectorBindings,
 } from "./connector-registry";
+import { discoverySources, mediaProvider, subtitleOptions } from "./discovery-sources";
 import { findDemoCandidateById, findDemoCandidateByTmdbId } from "./demo-candidates";
 import { seedDemoWorkflowRepository } from "./demo-workflow";
 import { isDemoMode } from "./demo-mode";
@@ -2029,10 +2027,8 @@ export async function getAccountSubtitleConfig(
     const ticketSecret = await getOrCreateSubtitleTicketSecret(repo);
     return {
       ...config,
-      connectors: enabled.map(({ item, bearerToken }) => ({
-        baseUrl: item.baseUrl, expectedOrigin: item.origin, connectorId: item.id, configRev: item.rev, accountId, ticketSecret,
-        ...(item.networkClass ? { expectedNetworkClass: item.networkClass } : {}),
-        ...(bearerToken ? { bearerToken } : {}),
+      connectors: enabled.map(binding => ({
+        ...subtitleOptions(binding, { repo, accountId }), accountId, ticketSecret,
       })),
     };
   } catch {
@@ -3702,46 +3698,35 @@ export async function getWorkerResourceProvider(
   provider: string | readonly string[] = "pan115",
   accountId = settings?.accountId ?? (settings ? undefined : DEFAULT_ACCOUNT_ID),
   repository?: WorkflowRepository,
-  options?: { readOnly?: boolean },
+  options?: { readOnly?: boolean; signal?: AbortSignal | undefined },
 ): Promise<ResourceProvider> {
   if (!isFakeWorkflowAdapter()) {
     settings ??= getAccountScopedSettings(accountId ?? DEFAULT_ACCOUNT_ID, repository);
     const allowedTypes = discoveryChannelsForStorageBrand(provider);
     if (allowedTypes.length === 0) return unconfiguredResourceProvider;
-    const providers: Array<{ name: string; provider: ResourceProvider }> = [];
-    if (accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID) {
-      const repo = repository ?? getWorkflowRepository();
-      for (const { item, bearerToken } of await loadEnabledConnectorsWithSecrets(repo, accountId)) {
-        const channels = allowedTypes.filter((channel) => item.manifest.capabilities.media.includes(channel));
-        if (channels.length === 0) continue;
-        providers.push({
-          name: item.manifest.name,
-          provider: new ExternalConnectorProvider({
-            baseUrl: item.baseUrl, expectedOrigin: item.origin, connectorLabel: item.manifest.name, channels,
-            ...(item.networkClass ? { expectedNetworkClass: item.networkClass } : {}),
-            ...(bearerToken ? { bearerToken } : {}),
-            onSourceHealth: async (health) => {
-              if (options?.readOnly) return;
-              const status = health.status === "healthy" ? "ok" : health.status === "degraded" ? "degraded" : "fault";
-              await recordConnectorSearchHealth(repo, accountId, item.id, item.rev, status, health.message ?? health.reason)
-                .catch(() => undefined); // Health is advisory, not a search failure.
-            },
-          }),
-        });
+    const repo = repository ?? (accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID ? getWorkflowRepository() : undefined);
+    const connectors = repo && accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID
+      ? await readConnectorBindings(repo, accountId, item => item.enabled && item.manifest.capabilities.media.some(c => allowedTypes.includes(c)))
+      : [];
+    const prowlarr = allowedTypes.includes("magnet") ? await getProwlarrConfig(settings) : { baseURL: undefined, apiKey: undefined };
+    const writer = !options?.readOnly && repo && accountId ? { repo, accountId } : undefined;
+    const selected = mediaProvider(discoverySources(connectors, prowlarr), allowedTypes, options?.signal, writer);
+    if (!selected) return unconfiguredResourceProvider;
+    // Acquisition enriches its verified target once per run. Cue only needs a
+    // metadata lookup for a source that actually requires that identity.
+    if (!options?.readOnly || !connectors.some(({ item }) => item.manifest.capabilities.mediaQuery?.requires?.includes("imdbId"))) return selected;
+    const scoped = settings;
+    return { async search(input) {
+      const context = input.mediaContext;
+      if (context && !context.imdbId) {
+        try {
+          const metadata = createTmdbMetadataProvider(await getTmdbAccesses(scoped));
+          const { imdbId } = await metadata.getExternalIds(context.mediaType === "movie" ? "movie" : "tv", context.tmdbId);
+          if (imdbId && /^tt[0-9]{7,12}$/.test(imdbId)) input = { ...input, mediaContext: { ...context, imdbId } };
+        } catch { /* The provider reports the missing field; other sources remain eligible. */ }
       }
-    }
-    if (allowedTypes.includes("magnet")) {
-      const prowlarr = await getProwlarrConfig(settings);
-      if (prowlarr.baseURL && prowlarr.apiKey) {
-        providers.push({
-          name: "prowlarr",
-          provider: new ProwlarrResourceProvider({ baseURL: prowlarr.baseURL, apiKey: prowlarr.apiKey }),
-        });
-      }
-    }
-    return providers.length > 1
-      ? new CompositeResourceProvider({ providers })
-      : providers[0]?.provider ?? unconfiguredResourceProvider;
+      return selected.search(input);
+    } };
   }
   fakeResourceProvider ??= new FakeResourceProvider({
     keywordResults: {

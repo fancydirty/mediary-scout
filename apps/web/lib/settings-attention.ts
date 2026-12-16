@@ -56,7 +56,7 @@ export function buildSettingsAttentionItems(input: {
   viewer?: boolean;
   llmConfigured: boolean;
   /** Recorded connector health only; the settings badge must never probe on poll. */
-  faultedConnectors?: ReadonlyArray<{ id: string; name: string }>;
+  faultedConnectors?: ReadonlyArray<{ id: string; name: string; issue?: string }>;
   /** The newer release the 「更新」 tab offers, or null. Owner-only, never in demo mode. On
    *  desktop it is the newest release with both installers, which the tab offers to download. */
   availableUpdate: { tag: string; commit: string; currentLabel: string } | null;
@@ -97,13 +97,13 @@ export function buildSettingsAttentionItems(input: {
     });
   }
 
-  for (const { id, name } of input.faultedConnectors ?? []) {
+  for (const { id, name, issue } of input.faultedConnectors ?? []) {
     items.push({
       id: `connector_fault:${id}`,
       kind: "search_source_unreachable",
       severity: "warning",
-      title: `${name} 连接异常`,
-      body: "最近一次请求失败，请检查连接器服务状态、地址或访问密钥。",
+      title: `${name} ${issue ?? "连接异常"}`,
+      body: issue ? "用片名再次检测，查看对应步骤的结果。" : "最近一次请求失败，请检查连接器服务状态、地址或访问密钥。",
       actionLabel: "去检查",
       href: href("drives") + "#sources",
     });

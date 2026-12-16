@@ -29,7 +29,12 @@ type ProbeOptions = Omit<DiscoveryEndpointOptions, "bearerToken">;
 type RegistryReader = Pick<WorkflowRepository, "getAccountSetting">;
 type RegistryWriter = RegistryReader & Pick<WorkflowRepository, "compareAndSetAccountSettingsBatch">;
 type TicketSettings = Pick<WorkflowRepository, "getSetting" | "setSettingIfAbsent">;
-type ConnectorHealthStatus = "ok" | "degraded" | "fault";
+const healthSchema = z.object({
+  status: z.enum(["ok", "degraded", "fault"]), observedAt: z.string(), message: z.string().optional(),
+  outcome: z.enum(["found", "empty", "partial", "failed"]).optional(),
+});
+export type ConnectorHealth = z.infer<typeof healthSchema>;
+export type ConnectorCheck = "lastProbe" | "lastHealth" | "lastSubtitleSearch" | "lastSubtitleFetch";
 
 export interface StoredConnectorItem {
   id: string;
@@ -40,7 +45,10 @@ export interface StoredConnectorItem {
   enabled: boolean;
   manifest: ConnectorManifest;
   hasToken: boolean;
-  lastHealth?: { status: ConnectorHealthStatus; observedAt: string; message?: string };
+  lastHealth?: ConnectorHealth | undefined;
+  lastProbe?: ConnectorHealth | undefined;
+  lastSubtitleSearch?: ConnectorHealth | undefined;
+  lastSubtitleFetch?: ConnectorHealth | undefined;
   createdAt: string;
   updatedAt: string;
 }
@@ -57,7 +65,8 @@ type ItemResult = { ok: true; item: StoredConnectorItem } | Failure;
 const itemSchema = z.object({
   id: z.uuid(), rev: z.int().positive(), baseUrl: z.string(), origin: z.string(), enabled: z.boolean(),
   manifest: ConnectorManifestSchema, hasToken: z.boolean(), networkClass: z.enum(["public", "private"]).optional(),
-  lastHealth: z.object({ status: z.enum(["ok", "degraded", "fault"]), observedAt: z.string(), message: z.string().optional() }).optional(),
+  lastHealth: healthSchema.optional(), lastProbe: healthSchema.optional(),
+  lastSubtitleSearch: healthSchema.optional(), lastSubtitleFetch: healthSchema.optional(),
   createdAt: z.string(), updatedAt: z.string(),
 }).refine(({ baseUrl, origin }) => {
   try {
@@ -82,9 +91,7 @@ async function readRegistry(repo: RegistryReader, accountId: string) {
   // The schema strips unknown fields, including any mistakenly embedded secret.
   const registry: StoredConnectorRegistry = {
     ...parsed.data,
-    items: parsed.data.items.map(({ lastHealth, networkClass, ...item }) => ({ ...item, ...(networkClass ? { networkClass } : {}), ...(lastHealth ? {
-      lastHealth: { status: lastHealth.status, observedAt: lastHealth.observedAt, ...(lastHealth.message !== undefined ? { message: lastHealth.message } : {}) },
-    } : {}) })),
+    items: parsed.data.items.map(({ networkClass, ...item }) => ({ ...item, ...(networkClass ? { networkClass } : {}) })),
   };
   return { raw, registry };
 }
@@ -99,36 +106,44 @@ async function readSecret(repo: RegistryReader, accountId: string, item: StoredC
   return parsed.success && parsed.data.origin === item.origin ? parsed.data.token : undefined;
 }
 
-export async function loadEnabledConnectorsWithSecrets(
-  repo: RegistryWriter, accountId: string, include: (item: StoredConnectorItem) => boolean = () => true,
+/** A consistent, read-only view. A missing credential is evidence, not permission to search anonymously. */
+export async function readConnectorBindings(
+  repo: RegistryReader, accountId: string, include: (item: StoredConnectorItem) => boolean = () => true,
 ): Promise<Array<{ item: StoredConnectorItem; bearerToken?: string }>> {
   for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
     const { registry } = await readRegistry(repo, accountId);
     if (!registry) return [];
-    const items = registry.items.filter((item) => item.enabled && include(item));
+    const items = registry.items.filter(include);
     const enabled = await Promise.all(items.map(async (item) => {
-      const bearerToken = await readSecret(repo, accountId, item);
+      const bearerToken = item.enabled ? await readSecret(repo, accountId, item) : undefined;
       return { item, ...(bearerToken ? { bearerToken } : {}) };
     }));
     // A config write during the reads can pair a new secret with an old revision.
     // Health writes don't change the registry's configuration generation.
     if (items.some((item) => item.hasToken) && (await readRegistry(repo, accountId)).registry?.rev !== registry.rev) continue;
-    const usable: typeof enabled = [];
-    for (const entry of enabled) {
-      if (entry.item.hasToken && !entry.bearerToken) {
-        if (entry.item.lastHealth?.message !== missingSecretMessage) {
-          await recordConnectorSearchHealth(repo, accountId, entry.item.id, entry.item.rev, "fault", missingSecretMessage);
-        }
-      } else {
-        usable.push(entry);
-      }
-    }
-    return usable;
+    return enabled;
   }
   throw new Error("Connector configuration kept changing while loading credentials");
 }
 
-function claimProbe(accountId: string): boolean {
+export async function loadEnabledConnectorsWithSecrets(
+  repo: RegistryWriter, accountId: string, include: (item: StoredConnectorItem) => boolean = () => true,
+): Promise<Array<{ item: StoredConnectorItem; bearerToken?: string }>> {
+  const enabled = await readConnectorBindings(repo, accountId, item => item.enabled && include(item));
+  const usable: typeof enabled = [];
+  for (const entry of enabled) {
+    if (entry.item.hasToken && !entry.bearerToken) {
+      if (entry.item.lastHealth?.message !== missingSecretMessage) {
+        await recordConnectorSearchHealth(repo, accountId, entry.item.id, entry.item.rev, "fault", missingSecretMessage);
+      }
+    } else {
+      usable.push(entry);
+    }
+  }
+  return usable;
+}
+
+export function claimProbe(accountId: string): boolean {
   const now = Date.now();
   const cutoff = now - PROBE_WINDOW_MS;
   for (const [id, times] of probeHistory) {
@@ -202,7 +217,11 @@ export async function addOrUpdateConnector(
       id, rev: (latest?.rev ?? 0) + 1, baseUrl: probed.normalizedBaseUrl, origin: probed.origin,
       enabled: latest?.enabled ?? true, manifest: probed.manifest, networkClass: probed.networkClass,
       hasToken: suppliedToken === undefined ? latest?.hasToken ?? false : suppliedToken !== "",
-      lastHealth: probeOk(now), createdAt: latest?.createdAt ?? now, updatedAt: now,
+      lastProbe: probeOk(now),
+      ...(latest?.lastHealth ? { lastHealth: latest.lastHealth } : {}),
+      ...(latest?.lastSubtitleSearch ? { lastSubtitleSearch: latest.lastSubtitleSearch } : {}),
+      ...(latest?.lastSubtitleFetch ? { lastSubtitleFetch: latest.lastSubtitleFetch } : {}),
+      createdAt: latest?.createdAt ?? now, updatedAt: now,
     };
     const items = latest ? current.items.map((old) => old.id === id ? item : old) : [...current.items, item];
     return { value: { ok: true, item }, registry: { ...current, rev: current.rev + 1, items },
@@ -222,14 +241,14 @@ export async function reprobeConnector(repo: RegistryWriter, accountId: string, 
   if (!claimProbe(accountId)) return rateLimited;
   const probed = await probeConnectorManifest(item.baseUrl, { ...probeOpts, ...(bearerToken ? { bearerToken } : {}) });
   if (!probed.ok) {
-    await recordConnectorSearchHealth(repo, accountId, item.id, item.rev, "fault", probed.message);
+    await recordConnectorSearchHealth(repo, accountId, item.id, item.rev, "fault", probed.message, "lastProbe");
     return { ok: false, message: probed.message };
   }
   return updateItem(repo, accountId, connectorId, (current, now) => {
     if (current.rev !== item.rev) return null;
     const changed = current.networkClass !== probed.networkClass || !isDeepStrictEqual(current.manifest, probed.manifest);
     return {
-      ...current, manifest: probed.manifest, networkClass: probed.networkClass, lastHealth: probeOk(now),
+      ...current, manifest: probed.manifest, networkClass: probed.networkClass, lastProbe: probeOk(now),
       ...(changed ? { rev: current.rev + 1, updatedAt: now } : {}),
     };
   });
@@ -268,14 +287,15 @@ export async function removeConnector(repo: RegistryWriter, accountId: string, c
 
 export async function recordConnectorSearchHealth(
   repo: RegistryWriter, accountId: string, connectorId: string, expectedRev: number,
-  status: ConnectorHealthStatus, message?: string,
+  status: ConnectorHealth["status"], message?: string, check: ConnectorCheck = "lastHealth",
+  outcome?: ConnectorHealth["outcome"],
 ): Promise<void> {
   const observedAt = new Date().toISOString();
   await mutateRegistry(repo, accountId, (registry) => {
     const item = registry.items.find((entry) => entry.id === connectorId);
-    if (!item || item.rev !== expectedRev || (item.lastHealth?.observedAt ?? "") > observedAt) return conflict;
-    const lastHealth = { status, observedAt, ...(message ? { message: message.slice(0, 300) } : {}) };
-    const items = registry.items.map((entry) => entry.id === connectorId ? { ...entry, lastHealth } : entry);
+    if (!item || item.rev !== expectedRev || (item[check]?.observedAt ?? "") > observedAt) return conflict;
+    const result = { status, observedAt, ...(outcome ? { outcome } : {}), ...(message ? { message: message.slice(0, 300) } : {}) };
+    const items = registry.items.map((entry) => entry.id === connectorId ? { ...entry, [check]: result } : entry);
     return { value: undefined, registry: { ...registry, items } };
   });
 }

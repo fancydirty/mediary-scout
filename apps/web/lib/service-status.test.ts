@@ -20,7 +20,7 @@ describe("connector status pills", () => {
       .toEqual([{ label: "全部停用", tone: "off" }]);
   });
 
-  it.each([["ok", null], ["degraded", "部分降级"], ["fault", "连接异常"]] as const)(
+  it.each([["ok", null], ["degraded", "查询不完整"], ["fault", "需要检查"]] as const)(
     "summarizes enabled %s connectors", (status, warning) => {
       expect(connectorOverviewPills([
         connectorFixture({ status }), connectorFixture({ enabled: false, status: "fault" }),

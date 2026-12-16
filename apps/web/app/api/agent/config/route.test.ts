@@ -4,9 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GET, PUT } from "./route";
 import { CINEMA_MANAGED_MESSAGE } from "../../../../lib/sync/access";
 
-const { getAgentApiToken, verifyAgentApiToken } = vi.hoisted(() => ({
+const { getAgentApiToken } = vi.hoisted(() => ({
   getAgentApiToken: vi.fn<() => Promise<string | null>>(),
-  verifyAgentApiToken: vi.fn(async (header: string | null) => header === "Bearer config-fixture"),
 }));
 const accountId = "acct_cinema_owner";
 let repo: InMemoryWorkflowRepository;
@@ -15,7 +14,9 @@ vi.mock("next/server", async (importOriginal) => ({
   ...await importOriginal<typeof import("next/server")>(),
   connection: async () => undefined,
 }));
-vi.mock("../../../../lib/agent-api/auth", () => ({ getAgentApiToken, verifyAgentApiToken }));
+vi.mock("../../../../lib/agent-api/auth", async load => ({
+  ...await load<typeof import("../../../../lib/agent-api/auth")>(), getAgentApiToken,
+}));
 vi.mock("../../../../lib/workflow-runtime", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../../../lib/workflow-runtime")>();
   return {

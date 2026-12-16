@@ -23,6 +23,7 @@ export * from "./commands.js";
 export * from "./prowlarr-provider.js";
 export * from "./connector-protocol.js";
 export * from "./discovery-endpoint.js";
+export * from "./discovery-evidence.js";
 export * from "./external-connector-provider.js";
 export * from "./composite-provider.js";
 export * from "./jev-judge.js";

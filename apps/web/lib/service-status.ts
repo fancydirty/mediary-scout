@@ -79,16 +79,37 @@ export function tmdbPills(input: { userKeySet: boolean; envKeySet: boolean }): S
   return [{ label: "代理兜底", tone: "neutral" }];
 }
 
+export function connectorLabel(item: StoredConnectorItem) {
+  if (!item.enabled) return { label: "已停用", className: "" };
+  const media = item.lastHealth;
+  const sub = item.lastSubtitleSearch;
+  const file = item.lastSubtitleFetch;
+  const bad = [
+    [item.lastProbe, "服务声明"], [media, "片源搜索"], [sub, "字幕搜索"], [file, "字幕正文"],
+  ] as const;
+  for (const [check, name] of bad) {
+    if (check?.status === "fault") return { label: name + "异常", className: "m2-badge-danger" };
+  }
+  if (item.lastProbe?.status === "degraded") return { label: "声明有更新", className: "m2-badge-warn" };
+  if (media?.status === "degraded" || sub?.status === "degraded") return { label: "查询不完整", className: "m2-badge-warn" };
+  if (media?.outcome === "found") return { label: "已查到候选", className: "m2-badge-ok" };
+  if (media?.outcome === "empty") return { label: "上次未命中", className: "" };
+  if (file?.outcome === "found") return { label: "已读取字幕", className: "m2-badge-ok" };
+  if (sub?.outcome === "empty") return { label: "字幕未命中", className: "" };
+  return { label: "尚未实测", className: "" };
+}
+
 /** Summarize enabled connectors without allowing parked entries to trigger warnings. */
 export function connectorOverviewPills(items: StoredConnectorItem[]): ServicePill[] {
   if (items.length === 0) return [{ label: "未接入", tone: "off" }];
   const enabled = items.filter((item) => item.enabled);
   if (enabled.length === 0) return [{ label: "全部停用", tone: "off" }];
   const pills: ServicePill[] = [{ label: `${enabled.length} 个已启用`, tone: "on" }];
-  if (enabled.some((item) => item.lastHealth?.status === "fault")) {
-    pills.push({ label: "连接异常", tone: "warn" });
-  } else if (enabled.some((item) => item.lastHealth?.status === "degraded")) {
-    pills.push({ label: "部分降级", tone: "warn" });
+  const checks = enabled.flatMap(item => [item.lastHealth, item.lastProbe, item.lastSubtitleSearch, item.lastSubtitleFetch]);
+  if (checks.some(h => h?.status === "fault")) {
+    pills.push({ label: "需要检查", tone: "warn" });
+  } else if (checks.some(h => h?.status === "degraded")) {
+    pills.push({ label: "查询不完整", tone: "warn" });
   }
   return pills;
 }

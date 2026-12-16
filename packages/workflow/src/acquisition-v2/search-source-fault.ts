@@ -62,6 +62,11 @@ export function classifySearchSourceFault(
   const status = typeof refused.data?.["status"] === "string" ? refused.data["status"] : "unknown";
   const named = sources.length > 0 ? sources.join("、") : "搜索源";
   // 协议不匹配时应检查配置；网络不可用时应等恢复或换源。
+  if (status.includes("degraded") || status.includes("skipped")) {
+    return { reason: status === "skipped"
+      ? `${named} 本次没有适用的查询条件或可用通道，尚未查到结果。请检查来源的接入要求。`
+      : `${named} 本次查询不完整，暂时无法确认是否有合适的资源。`, sources, status };
+  }
   const isProtocol = status.includes("protocol_error") && !status.includes("unreachable");
   const codes = new Set([refused.data?.["errorCode"], ...stringArray(refused.data?.["errorCodes"])]);
   const keys = [
