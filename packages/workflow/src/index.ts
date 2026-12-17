@@ -25,6 +25,7 @@ export * from "./connector-protocol.js";
 export * from "./discovery-endpoint.js";
 export * from "./discovery-evidence.js";
 export * from "./json-source.js";
+export { PANSOU_MANIFEST, probePanSou, type PanSouAccount, type PanSouDiagnostics } from "./pansou.js";
 export * from "./source-package.js";
 export * from "./external-connector-provider.js";
 export * from "./composite-provider.js";

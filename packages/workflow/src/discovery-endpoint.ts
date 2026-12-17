@@ -25,6 +25,13 @@ export class DiscoveryEndpointError extends Error {
   }
 }
 
+/** A different representation may be available. Never parse or return damaged bytes. */
+export class DiscoveryEncodingError extends DiscoveryEndpointError {
+  constructor() {
+    super("invalid_json", "Discovery endpoint did not return valid UTF-8 JSON");
+  }
+}
+
 const RETIRED_HOST_SHA256 = "63f54cbd934d2b76de6c2d296651ee711c6bcdf112e6c7aa731b4c2fc12ea87f";
 
 /** Refuse the retired default without shipping its hostname in production. */
@@ -178,6 +185,8 @@ export interface FetchDiscoveryJsonOptions extends DiscoveryEndpointOptions {
   searchParams?: URLSearchParams;
   /** A configuration probe must refuse, not silently omit, a supplied token. */
   rejectPublicHttpToken?: boolean;
+  /** Protect login payloads as well as headers at the final pinned destination. */
+  requireSecureTransport?: boolean;
   body?: object;
   maxRequestBytes?: number;
   maxBytes: number;
@@ -188,7 +197,7 @@ export async function fetchDiscoveryJson(url: string, options: FetchDiscoveryJso
   return (await fetchResolvedDiscoveryJson(url, options)).json;
 }
 
-async function fetchResolvedDiscoveryJson(url: string, options: FetchDiscoveryJsonOptions): Promise<{ json: unknown; networkClass: DiscoveryNetworkClass }> {
+export async function fetchResolvedDiscoveryJson(url: string, options: FetchDiscoveryJsonOptions): Promise<{ json: unknown; networkClass: DiscoveryNetworkClass }> {
   const timeout = AbortSignal.timeout(options.timeoutMs);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   const body = options.body === undefined ? undefined : JSON.stringify(options.body);
@@ -202,7 +211,7 @@ async function fetchResolvedDiscoveryJson(url: string, options: FetchDiscoveryJs
     headers["Content-Type"] = "application/json";
     headers["Content-Length"] = String(Buffer.byteLength(body));
   }
-  if (options.rejectPublicHttpToken && (options.authHeader || options.bearerToken) &&
+  if ((options.requireSecureTransport || options.rejectPublicHttpToken && (options.authHeader || options.bearerToken)) &&
       (options.expectedOrigin !== endpoint.url.origin || endpoint.url.protocol !== "https:" && !endpoint.privateNetwork)) {
     throw new DiscoveryEndpointError("invalid_url", "访问密钥仅能发送到已确认的服务地址，公网服务必须使用 HTTPS。");
   }
@@ -223,8 +232,11 @@ async function fetchResolvedDiscoveryJson(url: string, options: FetchDiscoveryJs
         }), signal), options.maxBytes, signal)
       : await readPinnedResponse(await requestPinned(endpoint, { method, headers, body, signal }), options.maxBytes);
     signal.throwIfAborted();
+    let decoded: string;
+    try { decoded = new TextDecoder("utf-8", { fatal: true }).decode(json); }
+    catch { throw new DiscoveryEncodingError(); }
     try {
-      return { json: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(json)), networkClass: endpoint.networkClass };
+      return { json: JSON.parse(decoded), networkClass: endpoint.networkClass };
     } catch {
       throw new DiscoveryEndpointError("invalid_json", "Discovery endpoint did not return valid UTF-8 JSON");
     }
@@ -325,10 +337,14 @@ export async function probeConnectorManifest(baseUrl: string, options: Discovery
       ? { ok: true, normalizedBaseUrl, origin, networkClass, manifest: parsed.data }
       : { ok: false, reason: "invalid_manifest", message: "Response does not match Mediary Connector Protocol v1" };
   } catch (error) {
-    if (!(error instanceof DiscoveryEndpointError)) return { ok: false, reason: "unreachable", message: "Could not probe the discovery endpoint" };
-    const reason = error.reason === "redirect" ? "http_error"
-      : error.reason === "invalid_json" || error.reason === "body_too_large" || error.reason === "request_too_large" ? "invalid_manifest"
-      : error.reason;
-    return { ok: false, reason, message: error.message, ...(error.status !== undefined ? { status: error.status } : {}) };
+    return discoveryProbeFailure(error);
   }
+}
+
+export function discoveryProbeFailure(error: unknown): Extract<ConnectorManifestProbeResult, { ok: false }> {
+  if (!(error instanceof DiscoveryEndpointError)) return { ok: false, reason: "unreachable", message: "Could not probe the discovery endpoint" };
+  const reason = error.reason === "redirect" ? "http_error"
+    : error.reason === "invalid_json" || error.reason === "body_too_large" || error.reason === "request_too_large" ? "invalid_manifest"
+    : error.reason;
+  return { ok: false, reason, message: error.message, ...(error.status !== undefined ? { status: error.status } : {}) };
 }

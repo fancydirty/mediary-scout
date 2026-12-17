@@ -1,4 +1,5 @@
 import { fetchJsonSource, sourceManifest, type JsonSourceDefinition } from "./json-source.js";
+import { fetchPanSou, type PanSouAccount } from "./pansou.js";
 import { createHash } from "node:crypto";
 import { canonicalizeInfoHash, canonicalizeShareCandidateUrl, resourceLinkKey } from "./acquisition-v2/resource-link.js";
 import {
@@ -31,6 +32,8 @@ export interface ExternalConnectorProviderOptions extends DiscoveryEndpointOptio
   query?: ConnectorQuery;
   requiresToken?: boolean;
   definition?: JsonSourceDefinition;
+  driver?: "pansou";
+  panSouAccount?: PanSouAccount;
   /** Supply the persisted token origin when loading a previously stored credential. */
   expectedOrigin?: string;
   channels?: readonly ConnectorChannel[];
@@ -46,6 +49,7 @@ export class ExternalConnectorProvider implements ResourceProvider {
   async search(input: ResourceSearchInput): Promise<ResourceSnapshot> {
     const source = this.options.connectorLabel ?? "Connector";
     const { revision, connectorId, definition } = this.options;
+    const panSouPage = this.options.driver === "pansou" && !input.workflowRunId;
     const query = definition ? sourceManifest(definition).capabilities.mediaQuery : this.options.query;
     const channels = definition
       ? definition.channels.filter(c => !this.options.channels || this.options.channels.includes(c))
@@ -61,16 +65,20 @@ export class ExternalConnectorProvider implements ResourceProvider {
     });
     if (excluded || channels?.length === 0 || !body.success) {
       sourceHealth = skippedDiscovery(source, excluded?.reason ?? (!body.success ? "unsupported_context" : "channel_mismatch"));
-    } else if (this.options.requiresToken && !this.options.bearerToken) {
+    } else if (this.options.requiresToken && !this.options.bearerToken && !this.options.panSouAccount) {
       sourceHealth = connectorFailure(source, new DiscoveryEndpointError("auth_failed", "访问密钥缺失，请重新填写。"));
+    } else if (this.options.panSouAccount && this.options.driver !== "pansou" || this.options.driver && definition) {
+      sourceHealth = connectorFailure(source, new DiscoveryEndpointError("invalid_url", "资源来源配置不匹配。"));
     } else {
       try {
         const baseUrl = normalizeDiscoveryBaseUrl(this.options.baseUrl);
-        const raw = definition ? await fetchJsonSource(definition, body.data, this.options) : await fetchDiscoveryJson(`${baseUrl}/search`, {
+        const raw = this.options.driver === "pansou" ? await fetchPanSou(baseUrl, body.data, this.options, panSouPage)
+          : definition ? await fetchJsonSource(definition, body.data, this.options) : await fetchDiscoveryJson(`${baseUrl}/search`, {
           ...this.options, ...DISCOVERY_LIMITS.mediaSearch,
           expectedOrigin: this.options.expectedOrigin ?? new URL(baseUrl).origin, body: body.data,
         });
         ({ facts, sourceHealth, received } = inspectConnectorReply(raw, channels, source, origin));
+        if (panSouPage) received = facts.length;
       } catch (error) {
         sourceHealth = connectorFailure(source, error);
       }
@@ -82,7 +90,11 @@ export class ExternalConnectorProvider implements ResourceProvider {
     if (sourceHealth.status !== "skipped") {
       try { await this.options.onSourceHealth?.(sourceHealth, searches[0]!); } catch { /* Advisory only. */ }
     }
-    const hash = createHash("sha256").update(JSON.stringify([origin, source, input, facts, sourceHealth, searches])).digest("hex").slice(0, 16);
+    // A cached PanSou link can be attributed to different internal channels on
+    // each read. Only installation identity is public. Preserve full credits on
+    // the candidates and bind them to the snapshot of an actual acquisition.
+    const identity = panSouPage ? facts.map(({ type, title, providerPayload }) => [type, title, providerPayload]) : facts;
+    const hash = createHash("sha256").update(JSON.stringify([origin, source, input, identity, sourceHealth, searches])).digest("hex").slice(0, 16);
     const id = input.workflowRunId ? `connector_${input.workflowRunId}_${hash}` : `connector_${hash}`;
     return {
       id, provider: "connector", keyword: input.keyword, searches,
